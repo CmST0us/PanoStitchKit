@@ -136,6 +136,92 @@ void testPanoRectHalfToBgra8Mrt() {
                 reference.value().lower.pixels == fused.value().lower.pixels,
             "PanoRect 融合入口与 remap 参考入口数值不一致");
 
+    // 局部行入口必须与完整 raster 的对应行逐字节一致；
+    // 用空间渐变图排除错误复用局部 y 坐标仍能通过的假阳性。
+    panostitchkit::DjiEisDualCameraCpuMesh identity_mesh;
+    identity_mesh.width = 2U;
+    identity_mesh.height = 2U;
+    identity_mesh.master = {
+        {0.0F, 0.0F}, {1.0F, 0.0F}, {0.0F, 1.0F}, {1.0F, 1.0F}};
+    identity_mesh.slave = identity_mesh.master;
+    auto gradient_allocated =
+        panostitchkit::Rgba16FloatImage::allocate(4U, 4U);
+    require(gradient_allocated.ok(), "无法分配 PanoRect 局部行渐变图");
+    auto gradient = std::move(gradient_allocated).value();
+    for (std::size_t y = 0U; y < 4U; ++y) {
+        for (std::size_t x = 0U; x < 4U; ++x) {
+            const std::size_t offset = (y * 4U + x) * 4U;
+            gradient.half_bits[offset] = half(static_cast<float>(x) / 4.0F);
+            gradient.half_bits[offset + 1U] =
+                half(static_cast<float>(y) / 4.0F);
+            gradient.half_bits[offset + 2U] =
+                half(static_cast<float>(x + y) / 8.0F);
+            gradient.half_bits[offset + 3U] = half(1.0F);
+        }
+    }
+    const auto full_gradient = panostitchkit::renderDjiPanoRectCpuMeshBgra8(
+        identity_mesh,
+        masks,
+        5U,
+        6U,
+        gradient.view(),
+        gradient.view());
+    const auto middle_rows =
+        panostitchkit::renderDjiPanoRectCpuMeshBgra8Rows(
+            identity_mesh,
+            masks,
+            5U,
+            6U,
+            2U,
+            3U,
+            gradient.view(),
+            gradient.view());
+    require(full_gradient.ok() && middle_rows.ok(),
+            "PanoRect 局部行等价性 fixture 渲染失败");
+    require(middle_rows.value().upper.width == 5U &&
+                middle_rows.value().upper.height == 3U &&
+                middle_rows.value().lower.width == 5U &&
+                middle_rows.value().lower.height == 3U,
+            "PanoRect 局部行返回尺寸错误");
+    const auto require_matching_rows = [&](const panostitchkit::Image& full,
+                                           const panostitchkit::Image& rows,
+                                           const char* message) {
+        for (std::size_t y = 0U; y < rows.height; ++y) {
+            for (std::size_t byte = 0U; byte < rows.row_stride; ++byte) {
+                require(rows.pixels[y * rows.row_stride + byte] ==
+                            full.pixels[(y + 2U) * full.row_stride + byte],
+                        message);
+            }
+        }
+    };
+    require_matching_rows(full_gradient.value().upper,
+                          middle_rows.value().upper,
+                          "PanoRect upper 局部行与完整 raster 不一致");
+    require_matching_rows(full_gradient.value().lower,
+                          middle_rows.value().lower,
+                          "PanoRect lower 局部行与完整 raster 不一致");
+    require(!panostitchkit::renderDjiPanoRectCpuMeshBgra8Rows(
+                 identity_mesh,
+                 masks,
+                 5U,
+                 6U,
+                 2U,
+                 0U,
+                 gradient.view(),
+                 gradient.view())
+                 .ok() &&
+                !panostitchkit::renderDjiPanoRectCpuMeshBgra8Rows(
+                     identity_mesh,
+                     masks,
+                     5U,
+                     6U,
+                     5U,
+                     2U,
+                     gradient.view(),
+                     gradient.view())
+                     .ok(),
+            "PanoRect 局部行入口没有拒绝空或越界区间");
+
     // 物理顺序是 B,G,R,A；0.5*255 的 tie 必须按 RNE 得到偶数 128。
     constexpr std::array<std::uint8_t, 4> expected_master{
         191U, 128U, 64U, 255U};

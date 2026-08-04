@@ -9,6 +9,7 @@
 
 #include "panostitchkit/flow.hpp"
 #include "panostitchkit/image.hpp"
+#include "panostitchkit/metal_bgra8_frame.hpp"
 #include "panostitchkit/status.hpp"
 
 namespace panostitchkit {
@@ -50,6 +51,14 @@ struct DjiPisFlowAiSepOptions {
     // core seam 高度，可通过 coreSeamHeight() 查询。
     std::size_t seam_width = 0;
     std::size_t seam_height_wide = 0;
+
+    // compensate=true 时，getCpstFactorsResult 返回的 ext_alpha_h 与
+    // edge_ext_alpha_h 最终都以 Cylinder 两眼原图高度归一化。调用方必须
+    // 传入与后续 Cylinder slave/master 纹理一致的源图高度；Host 用它
+    // 在推进私有 selector 前预分配 alpha 读回缓冲，并作为两个高度的业务
+    // 上限。该值独立于 core seam 高度和 seam_height_wide，不能互相替代。
+    std::size_t cpst_source_height = 0;
+
     PixelFormat pixel_format = PixelFormat::bgra8;
 
     // setup 和 StitcherSharedContext 都使用 float 原值计算 core 高度。
@@ -166,6 +175,14 @@ struct DjiPisFlowAiSepCpstPayload {
     Status validate() const;
 };
 
+// 校验 Studio getter 返回的两个 CPST alpha 高度是否落在后续 Cylinder
+// 源图范围内。该业务校验明确不读取 core seam 高度或 seam_height_wide；
+// payload::validate() 仍只负责 payload 自身长度与数值有限性。
+Status validateDjiPisFlowAiSepCpstAlphaHeights(
+    std::int32_t ext_alpha_h,
+    std::int32_t edge_ext_alpha_h,
+    std::size_t cpst_source_height);
+
 struct DjiPisFlowAiSepResult {
     Image blended;
     std::optional<DjiPisFlowAiSepGammaImage> sun_glare_gamma;
@@ -200,6 +217,28 @@ struct DjiPisFlowAiSepResult {
 
     // 两阶段 ABI 仍要求调用方提供该尺寸的外部 RGBA32Float flowLr，
     // 但它不是上方 internal_flow 的来源。
+    std::size_t flow_width = 0;
+    std::size_t flow_height = 0;
+};
+
+// GPU 原生 seam 入口的逐帧控制。ordinary PISFlowAi_Sep 已证明不读取
+// enableSG/gamma，因此该最小生产入口只保留真正进入 WarpFusion 的两个开关；
+// 需要完整 SG/gamma/replay 诊断时继续使用上方 CPU 产品 API。
+struct DjiPisFlowAiSepMetalFrameOptions {
+    bool compensate = false;
+    bool use_lsc = false;
+};
+
+// GPU 原生 seam 入口只把当前 OQ101 后段真正需要的数据带回 CPU：同帧 CPST、
+// 产品状态与私有最终 flow 的范围诊断。blended 像素由调用方提供的 output lease
+// 持有；boundary/seam/replay/full-flow 不复制到该结果。
+struct DjiPisFlowAiSepMetalResult {
+    DjiPisFlowAiSepCpstPayload cylinder_cpst;
+    bool has_cylinder_cpst = false;
+    std::uint64_t stitch_status = 0;
+    float flow_min = 0.0F;
+    float flow_max = 0.0F;
+    std::size_t core_seam_height = 0;
     std::size_t flow_width = 0;
     std::size_t flow_height = 0;
 };
@@ -250,6 +289,29 @@ public:
         ConstImageView lower,
         std::uint64_t expected_generation,
         DjiPisFlowAiSepFrameOptions options = {});
+
+    // GPU 原生同步入口。upper/lower/output 都是调用方持有的
+    // MTLPixelFormatBGRA8Unorm lease；Host 不接管也不缓存它们。三张纹理必须来自
+    // initialize() 注入私有 Stitcher 的同一 MTLDevice，并至少声明
+    // ShaderRead|ShaderWrite|RenderTarget。upper/lower 几何为 W×Hwide，output 为
+    // W×coreH，且 output 不得与输入别名。
+    //
+    // Host 在内部同一 command queue 上依次提交 CalcFlow/WarpFusion，并在返回前
+    // 同步等待完成；成功后 output 可直接交给下游 Metal Cylinder。任何格式、
+    // device、usage、几何或 generation 错误都在产品时序推进前失败。
+    Result<DjiPisFlowAiSepMetalResult> stitchMetal(
+        const MetalBgra8UnormFrame& upper,
+        const MetalBgra8UnormFrame& lower,
+        MetalBgra8UnormFrame& output,
+        DjiPisFlowAiSepMetalFrameOptions options = {});
+
+    Result<DjiPisFlowAiSepMetalResult>
+    stitchMetalAtConfigurationGeneration(
+        const MetalBgra8UnormFrame& upper,
+        const MetalBgra8UnormFrame& lower,
+        MetalBgra8UnormFrame& output,
+        std::uint64_t expected_generation,
+        DjiPisFlowAiSepMetalFrameOptions options = {});
 
     // DJI 1.1.45 的 resetTemporalState 没有触及 PISFlowAi_Sep 内部指针，
     // 所以本方法返回 unsupported，且不伪造 frameCount 归零。需要

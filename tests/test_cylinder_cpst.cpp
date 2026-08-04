@@ -304,6 +304,21 @@ void testCpstValidationFailsClosed() {
     invalid = makeCpstFixture();
     invalid.edge_cr_00.pop_back();
     require(rejected(invalid), "CPST 未拒绝残缺 edge factor");
+
+    // seam/core 高度只有 4，alpha 业务范围则以 16 行 Cylinder 原图为
+    // 上限。这个夹具必须被接受，防止任一层重新把 ext_alpha_h 绑定到
+    // core seam 高度。
+    auto taller_than_core = makeCpstFixture();
+    taller_than_core.ext_alpha_h = 8;
+    taller_than_core.alpha00.resize(8U, 0.5F);
+    taller_than_core.alpha01.resize(8U, 0.5F);
+    require(taller_than_core.ext_alpha_h >
+                static_cast<std::int32_t>(seam.height) &&
+                static_cast<std::size_t>(taller_than_core.ext_alpha_h) <=
+                    height &&
+                !rejected(taller_than_core),
+            "CPST 错误拒绝了 coreH < ext_alpha_h <= 源图高度");
+
     invalid = makeCpstFixture();
     invalid.ext_alpha_h = static_cast<std::int32_t>(height + 1U);
     invalid.alpha00.resize(height + 1U, 0.5F);

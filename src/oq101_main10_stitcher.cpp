@@ -1,0 +1,1230 @@
+#include "panostitchkit/oq101_main10_stitcher.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "panostitchkit/dji_eis_runtime.hpp"
+#include "panostitchkit/dji_studio_resources.hpp"
+#include "panostitchkit/eis.hpp"
+#include "panostitchkit/eis_global_render.hpp"
+#include "panostitchkit/eis_mesh.hpp"
+#include "panostitchkit/metal_gpu.hpp"
+#include "panostitchkit/pano_rect.hpp"
+#include "panostitchkit/pis_flow_ai_sep.hpp"
+#include "panostitchkit/stitcher.hpp"
+
+namespace panostitchkit {
+namespace {
+
+constexpr std::size_t kAiFlowHeight = 48U;
+
+struct ResolvedInitialization {
+    DjiOq101Main10StitcherOptions options;
+    DjiOq101Main10StitcherConfiguration configuration;
+};
+
+Status validateOq101Metadata(const DjiVideoMetadata& metadata,
+                             std::size_t input_width,
+                             std::size_t input_height) {
+    if (metadata.product_schema != "oq101" ||
+        metadata.product_name != "Osmo 360") {
+        return Status::error(
+            ErrorCode::unsupported,
+            "该 OQ101 ordinary Main10 主链只接受 oq101 / Osmo 360 元数据");
+    }
+    if (!metadata.calibration || metadata.imu_frames.empty() ||
+        !metadata.sensor_width || !metadata.sensor_height ||
+        !metadata.readout_time || !metadata.imu_sampling_rate ||
+        !metadata.sensor_frame_rate || !metadata.eis_itd_value ||
+        !metadata.lro_value || !metadata.sensor_direction) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "OQ101 元数据缺少 EIS 所需标定、时序或 IMU 字段");
+    }
+    if (static_cast<std::size_t>(*metadata.sensor_width) != input_width ||
+        static_cast<std::size_t>(*metadata.sensor_height) != input_height) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "输入鱼眼尺寸与 OQ101 sensorWidth/sensorHeight 不一致");
+    }
+    return Status::success();
+}
+
+Result<ResolvedInitialization> resolveInitialization(
+    const DjiVideoMetadata& metadata,
+    const DjiOq101Main10StitcherOptions& requested) {
+    if (requested.ai_backend != DjiOq101Main10AiBackend::mnn &&
+        requested.ai_backend != DjiOq101Main10AiBackend::studio) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "OQ101 AI backend 枚举值无效");
+    }
+    if (requested.compute_backend !=
+            DjiOq101Main10ComputeBackend::metal &&
+        requested.compute_backend != DjiOq101Main10ComputeBackend::cpu) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "OQ101 compute backend 枚举值无效");
+    }
+    if (requested.input_width == 0U || requested.input_height == 0U) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "OQ101 单颗鱼眼输入宽高必须非零");
+    }
+    if ((requested.output_width == 0U) !=
+        (requested.output_height == 0U)) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "OQ101 输出宽高必须同时省略或同时给出");
+    }
+    if (requested.dji_studio_application.empty()) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "DJI Studio 应用包路径不能为空");
+    }
+
+    ResolvedInitialization resolved;
+    resolved.options = requested;
+    if (resolved.options.output_width == 0U) {
+        if (resolved.options.input_width >
+            std::numeric_limits<std::size_t>::max() / 2U) {
+            return Status::error(ErrorCode::out_of_bounds,
+                                 "OQ101 默认输出宽度计算溢出");
+        }
+        resolved.options.output_width = resolved.options.input_width * 2U;
+        resolved.options.output_height = resolved.options.input_height;
+    }
+    if (resolved.options.output_height >
+            std::numeric_limits<std::size_t>::max() / 2U ||
+        resolved.options.output_width != resolved.options.output_height * 2U) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "OQ101 正式全景输出必须严格为 2:1");
+    }
+    if (resolved.options.input_height >
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        return Status::error(ErrorCode::out_of_bounds,
+                             "OQ101 输入高度超出 Cylinder EffectControl 范围");
+    }
+
+    const Status metadata_status = validateOq101Metadata(
+        metadata, resolved.options.input_width,
+        resolved.options.input_height);
+    if (!metadata_status) {
+        return metadata_status;
+    }
+
+    DjiStudioSeamGeometryOptions geometry_options;
+    geometry_options.half_size =
+        static_cast<double>(resolved.options.output_width) * 0.5;
+    geometry_options.stitch_type = 3;
+    geometry_options.ai_crop_ratio_top = 1.0F;
+    geometry_options.ai_crop_ratio_bottom = 1.0F;
+    auto geometry = calculateDjiStudioSeamGeometry(geometry_options);
+    if (!geometry ||
+        geometry.value().width != resolved.options.output_width ||
+        geometry.value().extracted_height == 0U ||
+        geometry.value().extracted_height > resolved.options.output_height ||
+        geometry.value().core_height != geometry.value().extracted_height) {
+        return Status::error(
+            !geometry ? geometry.status().code : ErrorCode::invalid_argument,
+            !geometry
+                ? "计算 OQ101 ordinary AI seam 几何失败: " +
+                      geometry.status().message
+                : "SDK 恢复的 ordinary AI seam 几何与目标全景不一致");
+    }
+    if (resolved.options.output_width >
+            std::numeric_limits<std::size_t>::max() / kAiFlowHeight ||
+        (resolved.options.output_width * kAiFlowHeight) %
+                geometry.value().core_height !=
+            0U) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "OQ101 AI flow 宽度不能由正式 seam 几何整除得到");
+    }
+
+    auto& configuration = resolved.configuration;
+    configuration.input_width = resolved.options.input_width;
+    configuration.input_height = resolved.options.input_height;
+    configuration.output_width = resolved.options.output_width;
+    configuration.output_height = resolved.options.output_height;
+    configuration.mesh_width = kDjiStudio101PanoRectGridWidth1145;
+    configuration.mesh_height = kDjiStudio101PanoRectGridHeight1145;
+    configuration.seam_width = geometry.value().width;
+    configuration.seam_height = geometry.value().extracted_height;
+    configuration.seam_first_row =
+        (configuration.output_height - configuration.seam_height) / 2U;
+    configuration.flow_width =
+        configuration.seam_width * kAiFlowHeight /
+        configuration.seam_height;
+    configuration.flow_height = kAiFlowHeight;
+    configuration.ai_backend = resolved.options.ai_backend;
+    configuration.compute_backend = resolved.options.compute_backend;
+    return resolved;
+}
+
+DjiPisFlowAiSepOptions makeAiOptions(
+    const std::filesystem::path& application,
+    const DjiStudio1145ResourcePaths& resources,
+    const DjiOq101Main10StitcherConfiguration& configuration) {
+    const std::filesystem::path frameworks =
+        application / "Contents/Frameworks";
+    const std::filesystem::path dual =
+        frameworks / "DualStitcher.framework";
+    DjiPisFlowAiSepOptions options;
+    options.product_version = "10.1.0";
+    options.seam_width = configuration.seam_width;
+    options.seam_height_wide = configuration.seam_height;
+    options.cpst_source_height = configuration.input_height;
+    options.pixel_format = PixelFormat::bgra8;
+    options.crop_ratio_top = 1.0F;
+    options.crop_ratio_bottom = 1.0F;
+    options.use_dinfer =
+        configuration.ai_backend == DjiOq101Main10AiBackend::studio;
+    options.low_level_color_adjust = true;
+    options.paths.dual_stitcher_library =
+        (dual / "Versions/A/DualStitcher").string();
+    options.paths.openmcv_library =
+        (frameworks / "openmcv2.framework/openmcv2").string();
+    options.paths.ml_fis_library =
+        (frameworks / "ml_fis.framework/ml_fis").string();
+    options.paths.mnn_library =
+        (frameworks / "libMNN.3.1.2.dylib").string();
+    options.paths.dinfer_library =
+        (frameworks / "libdInfer.dylib").string();
+    options.paths.default_metallib =
+        (dual / "Resources/default.metallib").string();
+    // 模型固定依赖 SDK 内验签快照，不能因应用升级静默切换模型。
+    options.paths.model_root = resources.ai_model_root;
+    return options;
+}
+
+std::uint64_t meshSignature(const DjiEisDualCameraCpuMesh& mesh) noexcept {
+    std::uint64_t hash = UINT64_C(1469598103934665603);
+    const auto consume = [&](const std::vector<DjiPanoMeshTexCoord>& values) {
+        for (const auto& value : values) {
+            std::uint32_t words[2]{};
+            std::memcpy(&words[0], &value.u, sizeof(float));
+            std::memcpy(&words[1], &value.v, sizeof(float));
+            for (const std::uint32_t word : words) {
+                hash ^= word;
+                hash *= UINT64_C(1099511628211);
+            }
+        }
+    };
+    consume(mesh.master);
+    consume(mesh.slave);
+    return hash;
+}
+
+double matrixDifference(const std::array<double, 9U>& first,
+                        const std::array<double, 9U>& second) noexcept {
+    double maximum = 0.0;
+    for (std::size_t index = 0U; index < first.size(); ++index) {
+        maximum = std::max(maximum,
+                           std::abs(first[index] - second[index]));
+    }
+    return maximum;
+}
+
+Status withContext(const Status& status, const std::string& context) {
+    return Status::error(status.code, context + ": " + status.message);
+}
+
+// CPU selector 产品与 GPU 原生 PISFlowAi_Sep 产品先折叠到这一
+// 不含像素所有权的摘要，然后共用同一套 OQ101 严格契约。
+// GPU 直连入口不经过 selector，但它的静态路由仍显式写入摘要，
+// 不能因为绕过分发器就丢掉 AI_FLOW/DEVICE_TYPE=2/parallel 校验。
+struct Oq101SeamProductSummary {
+    DjiStudioStitchType resolved_type =
+        DjiStudioStitchType::dynamic_flow;
+    DjiStudioDeviceType device_type = DjiStudioDeviceType::type_3;
+    bool used_parallel_stitching = false;
+    std::uint64_t parallel_stitch_status = 0U;
+
+    bool seam_valid = false;
+    bool seam_is_bgra8 = false;
+    std::size_t seam_width = 0U;
+    std::size_t seam_height = 0U;
+
+    const DjiPisFlowAiSepCpstPayload* cylinder_cpst = nullptr;
+    bool has_cylinder_cpst = false;
+    std::size_t core_seam_height = 0U;
+    std::size_t flow_width = 0U;
+    std::size_t flow_height = 0U;
+    float flow_min = 0.0F;
+    float flow_max = 0.0F;
+};
+
+struct Oq101ValidatedSeamMetrics {
+    std::uint64_t parallel_stitch_status = 0U;
+    float flow_min = 0.0F;
+    float flow_max = 0.0F;
+};
+
+Result<Oq101ValidatedSeamMetrics> validateOq101SeamProductSummary(
+    const Oq101SeamProductSummary& summary,
+    const DjiOq101Main10StitcherConfiguration& configuration,
+    std::size_t input_height) {
+    if (summary.resolved_type != DjiStudioStitchType::ai_flow ||
+        summary.device_type != DjiStudioDeviceType::type_2 ||
+        !summary.used_parallel_stitching ||
+        (summary.parallel_stitch_status & UINT64_C(0x10)) == 0U ||
+        (summary.parallel_stitch_status & UINT64_C(0xa0)) != 0U) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "严格 10.1.0/DEVICE_TYPE=2 并行 AI 分发校验失败");
+    }
+    if (!summary.seam_valid || !summary.seam_is_bgra8 ||
+        summary.seam_width != configuration.seam_width ||
+        summary.seam_height != configuration.seam_height ||
+        summary.core_seam_height != configuration.seam_height) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "产品 AI seam 不是预期的 BGRA8 几何");
+    }
+    if (!summary.has_cylinder_cpst || summary.cylinder_cpst == nullptr) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "compensate=true 但缺失同帧 Cylinder CPST");
+    }
+    const Status cpst_status = summary.cylinder_cpst->validate();
+    if (!cpst_status) {
+        return withContext(cpst_status, "同帧 Cylinder CPST 校验失败");
+    }
+    if (summary.cylinder_cpst->factor_width != configuration.seam_width ||
+        summary.cylinder_cpst->factor_width != summary.seam_width) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "Cylinder CPST factor_width 与 seam 不一致");
+    }
+    if (summary.cylinder_cpst->ext_alpha_h < 0 ||
+        summary.cylinder_cpst->edge_ext_alpha_h < 0 ||
+        static_cast<std::size_t>(summary.cylinder_cpst->ext_alpha_h) >
+            input_height ||
+        static_cast<std::size_t>(
+            summary.cylinder_cpst->edge_ext_alpha_h) > input_height) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "Cylinder CPST alpha 高度超过原图高度");
+    }
+    if (summary.flow_width != configuration.flow_width ||
+        summary.flow_height != configuration.flow_height ||
+        !std::isfinite(summary.flow_min) ||
+        !std::isfinite(summary.flow_max) ||
+        summary.flow_min > summary.flow_max) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "产品私有 flow 几何或范围无效");
+    }
+    return Oq101ValidatedSeamMetrics{
+        summary.parallel_stitch_status,
+        summary.flow_min,
+        summary.flow_max,
+    };
+}
+
+// 共用管线只持有一个 seam carrier。CPU 入口使用 cpu_seam，
+// GPU-native 入口使用 metal_seam；两者都带同一严格校验后的
+// CPST/状态/flow 诊断，后段状态机因此不会分叉。
+struct Oq101ValidatedSeamProduct {
+    Image cpu_seam;
+    MetalBgra8UnormFrame metal_seam;
+    DjiPisFlowAiSepCpstPayload cylinder_cpst;
+    Oq101ValidatedSeamMetrics metrics;
+};
+
+}  // 命名空间
+
+class DjiOq101Main10Stitcher::Impl {
+public:
+    Status initialize(const DjiVideoMetadata& metadata,
+                      const DjiOq101Main10StitcherOptions& requested) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        try {
+            return initializeUnlocked(metadata, requested);
+        } catch (const std::exception& exception) {
+            return failInitializationUnlocked(Status::error(
+                ErrorCode::io_error,
+                std::string("初始化 OQ101 Stitcher 时发生异常: ") +
+                    exception.what()));
+        } catch (...) {
+            return failInitializationUnlocked(Status::error(
+                ErrorCode::io_error,
+                "初始化 OQ101 Stitcher 时发生未知异常"));
+        }
+    }
+
+    Result<DjiOq101Main10FrameResult> processFrame(
+        std::size_t frame_index,
+        ConstRgba16FloatImageView slave,
+        ConstRgba16FloatImageView master) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        try {
+            return processFrameUnlocked(frame_index, slave, master);
+        } catch (const std::exception& exception) {
+            if (state_ == DjiOq101Main10StitcherState::ready) {
+                return failFrameUnlocked(
+                    frame_index,
+                    Status::error(
+                        ErrorCode::io_error,
+                        std::string("OQ101 每帧算法发生异常: ") +
+                            exception.what()));
+            }
+            return Status::error(
+                ErrorCode::io_error,
+                std::string("OQ101 processFrame 发生异常: ") +
+                    exception.what());
+        } catch (...) {
+            if (state_ == DjiOq101Main10StitcherState::ready) {
+                return failFrameUnlocked(
+                    frame_index,
+                    Status::error(ErrorCode::io_error,
+                                  "OQ101 每帧算法发生未知异常"));
+            }
+            return Status::error(ErrorCode::io_error,
+                                 "OQ101 processFrame 发生未知异常");
+        }
+    }
+
+    Result<DjiOq101Main10GpuFrameResult> processGpuFrame(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        try {
+            return processGpuFrameUnlocked(frame_index, slave, master);
+        } catch (const std::exception& exception) {
+            if (state_ == DjiOq101Main10StitcherState::ready) {
+                return failFrameUnlocked(
+                    frame_index,
+                    Status::error(
+                        ErrorCode::io_error,
+                        std::string("OQ101 GPU-native 每帧算法发生异常: ") +
+                            exception.what()));
+            }
+            return Status::error(
+                ErrorCode::io_error,
+                std::string("OQ101 processGpuFrame 发生异常: ") +
+                    exception.what());
+        } catch (...) {
+            if (state_ == DjiOq101Main10StitcherState::ready) {
+                return failFrameUnlocked(
+                    frame_index,
+                    Status::error(
+                        ErrorCode::io_error,
+                        "OQ101 GPU-native 每帧算法发生未知异常"));
+            }
+            return Status::error(
+                ErrorCode::io_error,
+                "OQ101 processGpuFrame 发生未知异常");
+        }
+    }
+
+    void reset() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        releaseResourcesUnlocked();
+        state_ = DjiOq101Main10StitcherState::uninitialized;
+    }
+
+    DjiOq101Main10StitcherState state() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_;
+    }
+
+    DjiOq101Main10StitcherConfiguration configuration() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return configuration_;
+    }
+
+    std::size_t nextFrameIndex() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return next_frame_index_;
+    }
+
+    std::size_t metadataFrameCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return metadata_.imu_frames.size();
+    }
+
+    std::size_t rollingMeshChangedCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return changed_mesh_frames_;
+    }
+
+    std::size_t globalMatrixChangedCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return changed_global_frames_;
+    }
+
+private:
+    Status initializeUnlocked(
+        const DjiVideoMetadata& metadata,
+        const DjiOq101Main10StitcherOptions& requested) {
+        if (state_ != DjiOq101Main10StitcherState::uninitialized) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "OQ101 Stitcher 已初始化或已失败，重新初始化前必须 reset()");
+        }
+
+        auto resolved = resolveInitialization(metadata, requested);
+        if (!resolved) {
+            return failInitializationUnlocked(resolved.status());
+        }
+
+        auto resources = resolveDjiStudio1145Resources(
+            resolved.value().options.resource_root);
+        if (!resources) {
+            return failInitializationUnlocked(withContext(
+                resources.status(), "解析 DJI Studio 1.1.45 资源失败"));
+        }
+        auto masks = loadDjiStudio101PanoRectMasks1145(
+            resources.value().root);
+        if (!masks) {
+            return failInitializationUnlocked(withContext(
+                masks.status(), "读取 10.1 PanoRect mask 失败"));
+        }
+        auto base_cameras = makeDjiEisDualCameraParameters(
+            *metadata.calibration);
+        if (!base_cameras) {
+            return failInitializationUnlocked(withContext(
+                base_cameras.status(),
+                "把 OQ101 标定转换为 EIS 相机参数失败"));
+        }
+
+        options_ = std::move(resolved.value().options);
+        configuration_ = resolved.value().configuration;
+        metadata_ = metadata;
+        masks_ = std::move(masks).value();
+        base_cameras_ = std::move(base_cameras).value();
+
+        mesh_options_.grid_width = configuration_.mesh_width;
+        mesh_options_.grid_height = configuration_.mesh_height;
+        mesh_options_.sensor_width = configuration_.input_width;
+        mesh_options_.sensor_height = configuration_.input_height;
+        mesh_options_.camera_lens_type = DjiEisCameraLensType::ftheta_8;
+        mesh_options_.pano_lens_type = 0;
+        rolling_index_options_.source_height =
+            static_cast<std::size_t>(kDjiPanoRollingSliceExtent);
+        rolling_index_options_.slice_offset = kDjiPanoRollingSliceStart;
+        rolling_index_options_.slice_count = kDjiPanoRollingSliceCount;
+
+        DjiEisRuntimeOptions eis_options;
+        eis_options.bundle_path = resources.value().eis_runtime_bundle;
+        const Status eis_status = eis_runtime_.initialize(metadata_, eis_options);
+        if (!eis_status) {
+            return failInitializationUnlocked(withContext(
+                eis_status,
+                "初始化版本锁定 DJI EIS D/E Runtime Host 失败"));
+        }
+
+        const Status ai_status = ai_host_.initialize(makeAiOptions(
+            options_.dji_studio_application, resources.value(),
+            configuration_));
+        if (!ai_status) {
+            return failInitializationUnlocked(withContext(
+                ai_status, "初始化 DJI PISFlowAi_Sep 失败"));
+        }
+
+        if (configuration_.compute_backend ==
+            DjiOq101Main10ComputeBackend::metal) {
+            const Status metal_status = metal_session_.initialize();
+            if (!metal_status) {
+                return failInitializationUnlocked(withContext(
+                    metal_status,
+                    "初始化 Metal 拼接/增稳后端失败（不会隐式回退 CPU）"));
+            }
+        }
+
+        next_frame_index_ = 0U;
+        first_mesh_signature_.reset();
+        first_global_matrix_.reset();
+        changed_mesh_frames_ = 0U;
+        changed_global_frames_ = 0U;
+        state_ = DjiOq101Main10StitcherState::ready;
+        return Status::success();
+    }
+
+    template <typename FrameResult,
+              typename ValidateInputs,
+              typename RenderViews,
+              typename ProcessSeam,
+              typename RenderFinal>
+    Result<FrameResult> processFramePipelineUnlocked(
+        std::size_t frame_index,
+        bool gpu_native_input_output,
+        ValidateInputs&& validate_inputs,
+        RenderViews&& render_views,
+        ProcessSeam&& process_seam,
+        RenderFinal&& render_final) {
+        if (state_ != DjiOq101Main10StitcherState::ready) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "OQ101 Stitcher 未处于 ready；失败后必须 reset()+initialize()");
+        }
+        if (frame_index != next_frame_index_) {
+            return failFrameUnlocked(
+                frame_index,
+                Status::error(
+                    ErrorCode::invalid_argument,
+                    "frame_index 必须与 nextFrameIndex() 严格一致"));
+        }
+        if (frame_index >= metadata_.imu_frames.size()) {
+            return failFrameUnlocked(
+                frame_index,
+                Status::error(ErrorCode::out_of_bounds,
+                              "帧索引超过 OSV 元数据帧数"));
+        }
+        const Status input_status = validate_inputs();
+        if (!input_status) return failFrameUnlocked(frame_index, input_status);
+        if (configuration_.compute_backend ==
+            DjiOq101Main10ComputeBackend::metal) {
+            metal_session_.resetTransferCounters();
+        }
+
+        const auto* previous = frame_index == 0U
+            ? nullptr
+            : &metadata_.imu_frames[frame_index - 1U];
+        const auto* following =
+            frame_index + 1U < metadata_.imu_frames.size()
+            ? &metadata_.imu_frames[frame_index + 1U]
+            : nullptr;
+        auto slice_rotations = buildDjiEisVideoPanoRollingRotations(
+            metadata_, metadata_.imu_frames[frame_index], {}, previous,
+            following);
+        if (!slice_rotations) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(slice_rotations.status(),
+                            "构造正式 rolling 切片旋转失败"));
+        }
+
+        DjiEisCpuCameraParameters master_parameters = base_cameras_.master;
+        DjiEisCpuCameraParameters slave_parameters = base_cameras_.slave;
+        master_parameters.rotations =
+            std::move(slice_rotations.value().master);
+        slave_parameters.rotations =
+            std::move(slice_rotations.value().slave);
+        auto rolling_mesh = updateDjiEisPanoRollingCpuMesh(
+            rolling_state_, mesh_options_, master_parameters,
+            slave_parameters, 0, 0, rolling_index_options_);
+        if (!rolling_mesh) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(rolling_mesh.status(),
+                            "执行三轮 rolling mesh 失败"));
+        }
+        const std::uint64_t current_mesh_signature =
+            meshSignature(rolling_mesh.value());
+
+        auto global_matrices = eis_runtime_.matrices(metadata_, frame_index);
+        if (!global_matrices) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(global_matrices.status(),
+                            "调用 Direction/EIS D/E Runtime 失败"));
+        }
+        const auto& studio_view =
+            global_matrices.value().studio_view.row_major;
+        const double global_delta = first_global_matrix_
+            ? matrixDifference(*first_global_matrix_, studio_view)
+            : 0.0;
+
+        auto views = render_views(rolling_mesh.value());
+        if (!views) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(views.status(),
+                            "渲染 ordinary PanoRect half→BGRA8 MRT 失败"));
+        }
+        auto seam_product = process_seam(views.value());
+        if (!seam_product) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(seam_product.status(),
+                            "DJI PISFlowAi_Sep 产品失败"));
+        }
+        const auto& product = seam_product.value();
+        const auto& cylinder_cpst = product.cylinder_cpst;
+
+        const auto padding = buildDjiPanoRectPaddingParams(
+            static_cast<std::int32_t>(configuration_.input_height));
+        DjiEisCpuCylinderOptions cylinder_options;
+        cylinder_options.stitch_width =
+            static_cast<float>(configuration_.seam_height) /
+            static_cast<float>(configuration_.output_height);
+        cylinder_options.effect_control = {
+            padding.texture_height,
+            padding.padding,
+        };
+        cylinder_options.mesh_contains_intra_frame_stabilization = true;
+
+        auto global_rotation =
+            makeDjiOsmo360GlobalRotation(global_matrices.value());
+        if (!global_rotation) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(global_rotation.status(),
+                            "构造正式 Cylinder 固定坐标基失败"));
+        }
+
+        auto stabilized = render_final(
+            rolling_mesh.value(), product, cylinder_cpst,
+            global_rotation.value(), cylinder_options);
+        if (!stabilized) {
+            return failFrameUnlocked(
+                frame_index,
+                withContext(stabilized.status(),
+                            "ordinary RGBA16Float Cylinder→全局 D/E 增稳失败"));
+        }
+
+        MetalGpuTransferCounters transfer_counters;
+        if (configuration_.compute_backend ==
+            DjiOq101Main10ComputeBackend::metal) {
+            transfer_counters = metal_session_.transferCounters();
+        }
+        if (gpu_native_input_output &&
+            (transfer_counters.original_rgba16float_upload_count != 0U ||
+             transfer_counters.final_rgba16float_readback_count != 0U ||
+             transfer_counters.pano_bgra8_readback_count != 0U ||
+             transfer_counters.cylinder_seam_bgra8_upload_count != 0U)) {
+            return failFrameUnlocked(
+                frame_index,
+                Status::error(
+                    ErrorCode::io_error,
+                    "GPU-native OQ101 主链发生了 RGBA16Float 或 "
+                    "BGRA8 seam CPU upload/readback，已失败闭合"));
+        }
+
+        const bool mesh_differs = first_mesh_signature_ &&
+            current_mesh_signature != *first_mesh_signature_;
+        const bool global_differs =
+            first_global_matrix_ && global_delta > 1.0e-12;
+
+        FrameResult result;
+        result.panorama = std::move(stabilized).value();
+        result.diagnostics.frame_index = frame_index;
+        result.diagnostics.parallel_stitch_status =
+            product.metrics.parallel_stitch_status;
+        result.diagnostics.rolling_mesh_signature = current_mesh_signature;
+        result.diagnostics.global_delta_from_first = global_delta;
+        result.diagnostics.flow_min = product.metrics.flow_min;
+        result.diagnostics.flow_max = product.metrics.flow_max;
+        result.diagnostics.cpst_factor_width = cylinder_cpst.factor_width;
+        result.diagnostics.cpst_ext_alpha_height = cylinder_cpst.ext_alpha_h;
+        result.diagnostics.cpst_edge_ext_alpha_height =
+            cylinder_cpst.edge_ext_alpha_h;
+        result.diagnostics.rolling_mesh_differs_from_first = mesh_differs;
+        result.diagnostics.global_matrix_differs_from_first = global_differs;
+        result.diagnostics.gpu_native_input_output =
+            gpu_native_input_output;
+        result.diagnostics.original_rgba16float_upload_count =
+            transfer_counters.original_rgba16float_upload_count;
+        result.diagnostics.final_rgba16float_readback_count =
+            transfer_counters.final_rgba16float_readback_count;
+        result.diagnostics.pano_bgra8_readback_count =
+            transfer_counters.pano_bgra8_readback_count;
+        result.diagnostics.cylinder_seam_bgra8_upload_count =
+            transfer_counters.cylinder_seam_bgra8_upload_count;
+        result.diagnostics.studio_view_matrix = studio_view;
+        result.diagnostics.global_rotation_matrix =
+            global_rotation.value().values;
+
+        if (!first_mesh_signature_) {
+            first_mesh_signature_ = current_mesh_signature;
+        } else if (mesh_differs) {
+            ++changed_mesh_frames_;
+        }
+        if (!first_global_matrix_) {
+            first_global_matrix_ = studio_view;
+        } else if (global_differs) {
+            ++changed_global_frames_;
+        }
+        ++next_frame_index_;
+        return result;
+    }
+
+    Result<DjiOq101Main10FrameResult> processFrameUnlocked(
+        std::size_t frame_index,
+        ConstRgba16FloatImageView slave,
+        ConstRgba16FloatImageView master) {
+        const auto validate_inputs = [&]() -> Status {
+            const Status slave_status = slave.validate();
+            if (!slave_status) {
+                return withContext(
+                    slave_status,
+                    "Camera01/slave RGBA16Float 无效");
+            }
+            const Status master_status = master.validate();
+            if (!master_status) {
+                return withContext(
+                    master_status,
+                    "Camera00/master RGBA16Float 无效");
+            }
+            if (slave.width != configuration_.input_width ||
+                slave.height != configuration_.input_height ||
+                master.width != configuration_.input_width ||
+                master.height != configuration_.input_height) {
+                return Status::error(
+                    ErrorCode::invalid_argument,
+                    "两颗鱼眼 RGBA16Float 视图尺寸必须与 initialize() 配置一致");
+            }
+            return Status::success();
+        };
+        const auto render_views = [&](
+            const DjiEisDualCameraCpuMesh& rolling_mesh)
+            -> Result<DjiPanoRectBgra8Pair> {
+            if (configuration_.compute_backend ==
+                DjiOq101Main10ComputeBackend::metal) {
+                return metal_session_.renderDjiPanoRectBgra8Rows(
+                    rolling_mesh, masks_, configuration_.output_width,
+                    configuration_.output_height,
+                    configuration_.seam_first_row,
+                    configuration_.seam_height, master, slave);
+            }
+            return renderDjiPanoRectCpuMeshBgra8Rows(
+                rolling_mesh, masks_, configuration_.output_width,
+                configuration_.output_height,
+                configuration_.seam_first_row,
+                configuration_.seam_height, master, slave);
+        };
+        const auto process_seam = [&](DjiPanoRectBgra8Pair& views)
+            -> Result<Oq101ValidatedSeamProduct> {
+            DjiStudioStitchOptions dispatch;
+            dispatch.stitch_type = 3;
+            dispatch.product_version = "10.1.0";
+            dispatch.enable_parallel_stitching = true;
+            dispatch.parallel_stitching_mask = 0xffU;
+            dispatch.pis_flow_ai_sep_host = &ai_host_;
+            dispatch.ai_sep_use_dinfer =
+                configuration_.ai_backend ==
+                DjiOq101Main10AiBackend::studio;
+            dispatch.low_level_color_adjust = true;
+            dispatch.compensate = true;
+            dispatch.use_lsc = false;
+            auto stitched = stitchExtractedDjiSeamsWithDjiStudioDispatch(
+                views.upper.view(), views.lower.view(), dispatch);
+            if (!stitched) return stitched.status();
+
+            auto product = std::move(stitched).value();
+            const DjiPisFlowAiResult& flow = product.ai_sep_internal_flow;
+            const Status flow_grid_status = flow.alignment_grid.validate();
+            if (!flow_grid_status ||
+                flow.computation_width != configuration_.flow_width ||
+                flow.computation_height != configuration_.flow_height ||
+                flow.alignment_grid.width != configuration_.flow_width ||
+                flow.alignment_grid.height != configuration_.flow_height ||
+                flow.flow_thresholds.size() != configuration_.seam_width ||
+                !std::isfinite(flow.flow_scale_w) ||
+                !std::isfinite(flow.flow_scale_h) ||
+                flow.flow_scale_w <= 0.0F || flow.flow_scale_h <= 0.0F) {
+                return !flow_grid_status
+                    ? withContext(flow_grid_status,
+                                  "产品私有 flow grid 无效")
+                    : Status::error(
+                          ErrorCode::invalid_format,
+                          "产品私有 flow/threshold/scale 几何无效");
+            }
+            if (flow.alignment_grid.values.empty()) {
+                return Status::error(ErrorCode::invalid_format,
+                                     "产品私有 flow grid 为空");
+            }
+            float flow_min = std::numeric_limits<float>::infinity();
+            float flow_max = -std::numeric_limits<float>::infinity();
+            for (const float value : flow.alignment_grid.values) {
+                if (!std::isfinite(value)) {
+                    return Status::error(ErrorCode::invalid_format,
+                                         "产品私有 flow 含非有限值");
+                }
+                flow_min = std::min(flow_min, value);
+                flow_max = std::max(flow_max, value);
+            }
+
+            const Status seam_status = product.seam.view().validate();
+            Oq101SeamProductSummary summary;
+            summary.resolved_type = product.resolved_type;
+            summary.device_type = product.device_type;
+            summary.used_parallel_stitching =
+                product.used_parallel_stitching;
+            summary.parallel_stitch_status =
+                product.parallel_stitch_status;
+            summary.seam_valid = static_cast<bool>(seam_status);
+            summary.seam_is_bgra8 =
+                product.seam.format == PixelFormat::bgra8;
+            summary.seam_width = product.seam.width;
+            summary.seam_height = product.seam.height;
+            summary.cylinder_cpst = &product.ai_sep_cylinder_cpst;
+            summary.has_cylinder_cpst =
+                product.has_ai_sep_cylinder_cpst;
+            summary.core_seam_height = product.seam.height;
+            summary.flow_width = flow.computation_width;
+            summary.flow_height = flow.computation_height;
+            summary.flow_min = flow_min;
+            summary.flow_max = flow_max;
+            auto metrics = validateOq101SeamProductSummary(
+                summary, configuration_, slave.height);
+            if (!metrics) return metrics.status();
+
+            Oq101ValidatedSeamProduct validated;
+            validated.cpu_seam = std::move(product.seam);
+            validated.cylinder_cpst =
+                std::move(product.ai_sep_cylinder_cpst);
+            validated.metrics = std::move(metrics).value();
+            return validated;
+        };
+        const auto render_final = [&](
+            const DjiEisDualCameraCpuMesh& rolling_mesh,
+            const Oq101ValidatedSeamProduct& seam_product,
+            const DjiPisFlowAiSepCpstPayload& cylinder_cpst,
+            const DjiEisGlobalRotation3& global_rotation,
+            const DjiEisCpuCylinderOptions& cylinder_options)
+            -> Result<Rgba16FloatImage> {
+            const ConstImageView seam = seam_product.cpu_seam.view();
+            if (configuration_.compute_backend ==
+                DjiOq101Main10ComputeBackend::metal) {
+                return metal_session_
+                    .renderDjiEisCpstCylinderGlobalRotationRgba16Float(
+                        rolling_mesh, slave, master, seam,
+                        configuration_.output_width,
+                        configuration_.output_height, cylinder_cpst,
+                        global_rotation, cylinder_options,
+                        configuration_.output_width,
+                        configuration_.output_height);
+            }
+            return renderCpuBackEnd(
+                rolling_mesh, slave, master, seam, cylinder_cpst,
+                global_rotation, cylinder_options);
+        };
+        return processFramePipelineUnlocked<DjiOq101Main10FrameResult>(
+            frame_index, false, validate_inputs,
+            render_views, process_seam, render_final);
+    }
+
+    Result<DjiOq101Main10GpuFrameResult> processGpuFrameUnlocked(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master) {
+        const auto validate_inputs = [&]() -> Status {
+            if (configuration_.compute_backend !=
+                DjiOq101Main10ComputeBackend::metal) {
+                return Status::error(
+                    ErrorCode::invalid_argument,
+                    "processGpuFrame 只允许 compute_backend=metal");
+            }
+            const auto validate_frame = [&](
+                const MetalRgba16FloatFrame& frame,
+                const char* label) -> Status {
+                if (!frame.valid() || frame.deviceIdentity() == 0U) {
+                    return Status::error(
+                        ErrorCode::invalid_argument,
+                        std::string(label) + " GPU RGBA16Float frame 无效");
+                }
+                if (frame.pixelFormat() !=
+                        MetalRgba16FloatPixelFormat::rgba16_float ||
+                    !hasMetalRgba16FloatTextureUsage(
+                        frame.usage(),
+                        MetalRgba16FloatTextureUsage::shader_read)) {
+                    return Status::error(
+                        ErrorCode::invalid_format,
+                        std::string(label) +
+                            " 必须是带 ShaderRead usage 的 RGBA16Float");
+                }
+                if (frame.width() != configuration_.input_width ||
+                    frame.height() != configuration_.input_height) {
+                    return Status::error(
+                        ErrorCode::invalid_argument,
+                        std::string(label) +
+                            " GPU frame 尺寸与 initialize() 配置不一致");
+                }
+                return Status::success();
+            };
+            Status status = validate_frame(slave, "Camera01/slave");
+            if (!status) return status;
+            status = validate_frame(master, "Camera00/master");
+            if (!status) return status;
+            if (slave.deviceIdentity() != master.deviceIdentity()) {
+                return Status::error(
+                    ErrorCode::invalid_argument,
+                    "两颗鱼眼 GPU frame 必须来自同一 Metal device");
+            }
+            return Status::success();
+        };
+        const auto render_views = [&](
+            const DjiEisDualCameraCpuMesh& rolling_mesh)
+            -> Result<DjiPanoRectMetalBgra8Pair> {
+            return metal_session_.renderDjiPanoRectMetalBgra8Rows(
+                rolling_mesh, masks_, configuration_.output_width,
+                configuration_.output_height,
+                configuration_.seam_first_row,
+                configuration_.seam_height, master, slave);
+        };
+        const auto process_seam = [&](DjiPanoRectMetalBgra8Pair& views)
+            -> Result<Oq101ValidatedSeamProduct> {
+            // 与 CPU Studio dispatcher 一样，在推进产品时序前锁定
+            // Host 的版本、几何、后端和 low-level 初始化属性。
+            const std::uint64_t generation_before =
+                ai_host_.configurationGeneration();
+            const bool host_matches =
+                ai_host_.state() == DjiPisFlowAiSepState::ready &&
+                ai_host_.seamWidth() == configuration_.seam_width &&
+                ai_host_.seamHeightWide() == configuration_.seam_height &&
+                ai_host_.coreSeamHeight() == configuration_.seam_height &&
+                ai_host_.flowWidth() == configuration_.flow_width &&
+                ai_host_.flowHeight() == configuration_.flow_height &&
+                ai_host_.pixelFormat() == PixelFormat::bgra8 &&
+                ai_host_.productVersion() == "10.1.0" &&
+                ai_host_.cropRatioTop() == 1.0F &&
+                ai_host_.cropRatioBottom() == 1.0F &&
+                ai_host_.formalUseDInfer() ==
+                    (configuration_.ai_backend ==
+                     DjiOq101Main10AiBackend::studio) &&
+                !ai_host_.sunGlareLowLevel() &&
+                ai_host_.lowLevelColorAdjust() &&
+                !ai_host_.lowLevelColorBlend();
+            const std::uint64_t generation_after =
+                ai_host_.configurationGeneration();
+            if (generation_before != generation_after) {
+                return Status::error(
+                    ErrorCode::invalid_argument,
+                    "PISFlowAi_Sep Host 的初始化配置在 GPU 分发校验期间改变");
+            }
+            if (!host_matches) {
+                return Status::error(
+                    ErrorCode::invalid_argument,
+                    "PISFlowAi_Sep Host 未就绪，或其版本、几何、"
+                    "MNN/dInfer 与 low-level 属性与 GPU 分发不一致");
+            }
+
+            auto seam_output = metal_session_.acquireMetalBgra8UnormFrame(
+                configuration_.seam_width, configuration_.seam_height);
+            if (!seam_output) return seam_output.status();
+
+            DjiPisFlowAiSepMetalFrameOptions frame_options;
+            frame_options.compensate = true;
+            frame_options.use_lsc = false;
+            auto stitched = ai_host_.stitchMetalAtConfigurationGeneration(
+                views.upper, views.lower, seam_output.value(),
+                generation_after, frame_options);
+            if (!stitched) return stitched.status();
+            auto product = std::move(stitched).value();
+
+            const MetalBgra8UnormTextureUsage required_usage =
+                MetalBgra8UnormTextureUsage::shader_read |
+                MetalBgra8UnormTextureUsage::shader_write |
+                MetalBgra8UnormTextureUsage::render_target;
+            const auto& output = seam_output.value();
+
+            Oq101SeamProductSummary summary;
+            // 这三项是直接调用 PISFlowAi_Sep Metal Host 的静态
+            // 路由契约，不是用默认值跳过 CPU selector 校验。
+            summary.resolved_type = DjiStudioStitchType::ai_flow;
+            summary.device_type = DjiStudioDeviceType::type_2;
+            summary.used_parallel_stitching = true;
+            summary.parallel_stitch_status = product.stitch_status;
+            summary.seam_valid = output.valid() &&
+                output.deviceIdentity() != 0U &&
+                output.deviceIdentity() == master.deviceIdentity() &&
+                output.deviceIdentity() == slave.deviceIdentity() &&
+                hasMetalBgra8UnormTextureUsage(output.usage(),
+                                               required_usage);
+            summary.seam_is_bgra8 = output.pixelFormat() ==
+                MetalBgra8UnormPixelFormat::bgra8_unorm;
+            summary.seam_width = output.width();
+            summary.seam_height = output.height();
+            summary.cylinder_cpst = &product.cylinder_cpst;
+            summary.has_cylinder_cpst = product.has_cylinder_cpst;
+            summary.core_seam_height = product.core_seam_height;
+            summary.flow_width = product.flow_width;
+            summary.flow_height = product.flow_height;
+            summary.flow_min = product.flow_min;
+            summary.flow_max = product.flow_max;
+            auto metrics = validateOq101SeamProductSummary(
+                summary, configuration_, slave.height());
+            if (!metrics) return metrics.status();
+
+            Oq101ValidatedSeamProduct validated;
+            validated.metal_seam = std::move(seam_output).value();
+            validated.cylinder_cpst = std::move(product.cylinder_cpst);
+            validated.metrics = std::move(metrics).value();
+            return validated;
+        };
+        const auto render_final = [&](
+            const DjiEisDualCameraCpuMesh& rolling_mesh,
+            const Oq101ValidatedSeamProduct& seam_product,
+            const DjiPisFlowAiSepCpstPayload& cylinder_cpst,
+            const DjiEisGlobalRotation3& global_rotation,
+            const DjiEisCpuCylinderOptions& cylinder_options)
+            -> Result<MetalRgba16FloatFrame> {
+            return metal_session_
+                .renderDjiEisCpstCylinderGlobalRotationRgba16Float(
+                    rolling_mesh, slave, master, seam_product.metal_seam,
+                    configuration_.output_width,
+                    configuration_.output_height, cylinder_cpst,
+                    global_rotation, cylinder_options,
+                    configuration_.output_width,
+                    configuration_.output_height);
+        };
+        return processFramePipelineUnlocked<DjiOq101Main10GpuFrameResult>(
+            frame_index, true, validate_inputs,
+            render_views, process_seam, render_final);
+    }
+
+    Result<Rgba16FloatImage> renderCpuBackEnd(
+        const DjiEisDualCameraCpuMesh& rolling_mesh,
+        ConstRgba16FloatImageView slave,
+        ConstRgba16FloatImageView master,
+        ConstImageView seam,
+        const DjiPisFlowAiSepCpstPayload& cylinder_cpst,
+        const DjiEisGlobalRotation3& global_rotation,
+        const DjiEisCpuCylinderOptions& cylinder_options) {
+        auto panorama = renderDjiEisCpuCylinderRgba16Float(
+            rolling_mesh, slave, master, seam, configuration_.output_width,
+            configuration_.output_height, cylinder_cpst, cylinder_options);
+        if (!panorama) {
+            return panorama.status();
+        }
+        return renderDjiOsmo360GlobalRotationRgba16Float(
+            panorama.value().view(), global_rotation,
+            configuration_.output_width, configuration_.output_height);
+    }
+
+    Status failInitializationUnlocked(Status status) {
+        releaseResourcesUnlocked();
+        state_ = DjiOq101Main10StitcherState::initialization_failed;
+        return status;
+    }
+
+    Status failFrameUnlocked(std::size_t frame_index, Status status) {
+        // 只先关闭公开状态，不在仍有局部 product/texture 包装对象存活时销毁
+        // Host。它们均在本次调用退栈后析构；随后实例拒绝一切
+        // processFrame/processGpuFrame，reset()/析构再按 Host→metadata 顺序
+        // 释放资源，因而不会发生错帧续跑。
+        state_ = DjiOq101Main10StitcherState::execution_failed;
+        return Status::error(
+            status.code,
+            "第 " + std::to_string(frame_index) + " 帧处理失败: " +
+                status.message);
+    }
+
+    void releaseResourcesUnlocked() noexcept {
+        // Runtime Host 可能持有 metadata_ 的地址，必须先销毁 Host 再清空副本。
+        ai_host_.reset();
+        eis_runtime_.reset();
+        metal_session_.reset();
+        resetDjiEisPanoRollingCpuMeshState(rolling_state_);
+        metadata_ = {};
+        options_ = {};
+        configuration_ = {};
+        masks_ = {};
+        base_cameras_ = {};
+        mesh_options_ = {};
+        rolling_index_options_ = {};
+        next_frame_index_ = 0U;
+        first_mesh_signature_.reset();
+        first_global_matrix_.reset();
+        changed_mesh_frames_ = 0U;
+        changed_global_frames_ = 0U;
+    }
+
+    mutable std::mutex mutex_;
+    DjiOq101Main10StitcherState state_ =
+        DjiOq101Main10StitcherState::uninitialized;
+    DjiOq101Main10StitcherOptions options_;
+    DjiOq101Main10StitcherConfiguration configuration_;
+    DjiVideoMetadata metadata_;
+    DjiPanoRectMaskPair masks_;
+    DjiEisDualCameraParameters base_cameras_;
+    DjiEisCpuMeshOptions mesh_options_;
+    DjiEisPanoRollingIndexOptions rolling_index_options_;
+    DjiEisPanoRollingCpuMeshState rolling_state_;
+    DjiEisRuntimeHost eis_runtime_;
+    DjiPisFlowAiSepHost ai_host_;
+    MetalGpuSession metal_session_;
+    std::size_t next_frame_index_ = 0U;
+    std::optional<std::uint64_t> first_mesh_signature_;
+    std::optional<std::array<double, 9U>> first_global_matrix_;
+    std::size_t changed_mesh_frames_ = 0U;
+    std::size_t changed_global_frames_ = 0U;
+};
+
+DjiOq101Main10Stitcher::DjiOq101Main10Stitcher()
+    : impl_(std::make_unique<Impl>()) {}
+
+DjiOq101Main10Stitcher::~DjiOq101Main10Stitcher() = default;
+
+DjiOq101Main10Stitcher::DjiOq101Main10Stitcher(
+    DjiOq101Main10Stitcher&&) noexcept = default;
+
+DjiOq101Main10Stitcher& DjiOq101Main10Stitcher::operator=(
+    DjiOq101Main10Stitcher&&) noexcept = default;
+
+Status DjiOq101Main10Stitcher::initialize(
+    const DjiVideoMetadata& metadata,
+    const DjiOq101Main10StitcherOptions& options) {
+    if (!impl_) {
+        impl_ = std::make_unique<Impl>();
+    }
+    return impl_->initialize(metadata, options);
+}
+
+Result<DjiOq101Main10FrameResult> DjiOq101Main10Stitcher::processFrame(
+    std::size_t frame_index,
+    ConstRgba16FloatImageView slave,
+    ConstRgba16FloatImageView master) {
+    if (!impl_) {
+        return Status::error(ErrorCode::unsupported,
+                             "已移出的 OQ101 Stitcher 未初始化");
+    }
+    return impl_->processFrame(frame_index, slave, master);
+}
+
+Result<DjiOq101Main10GpuFrameResult>
+DjiOq101Main10Stitcher::processGpuFrame(
+    std::size_t frame_index,
+    const MetalRgba16FloatFrame& slave,
+    const MetalRgba16FloatFrame& master) {
+    if (!impl_) {
+        return Status::error(ErrorCode::unsupported,
+                             "已移出的 OQ101 Stitcher 未初始化");
+    }
+    return impl_->processGpuFrame(frame_index, slave, master);
+}
+
+void DjiOq101Main10Stitcher::reset() noexcept {
+    if (impl_) {
+        impl_->reset();
+    }
+}
+
+DjiOq101Main10StitcherState DjiOq101Main10Stitcher::state() const noexcept {
+    return impl_ ? impl_->state()
+                 : DjiOq101Main10StitcherState::uninitialized;
+}
+
+DjiOq101Main10StitcherConfiguration
+DjiOq101Main10Stitcher::configuration() const noexcept {
+    return impl_ ? impl_->configuration()
+                 : DjiOq101Main10StitcherConfiguration{};
+}
+
+std::size_t DjiOq101Main10Stitcher::nextFrameIndex() const noexcept {
+    return impl_ ? impl_->nextFrameIndex() : 0U;
+}
+
+std::size_t DjiOq101Main10Stitcher::metadataFrameCount() const noexcept {
+    return impl_ ? impl_->metadataFrameCount() : 0U;
+}
+
+std::size_t DjiOq101Main10Stitcher::rollingMeshChangedCount() const noexcept {
+    return impl_ ? impl_->rollingMeshChangedCount() : 0U;
+}
+
+std::size_t DjiOq101Main10Stitcher::globalMatrixChangedCount() const noexcept {
+    return impl_ ? impl_->globalMatrixChangedCount() : 0U;
+}
+
+}  // namespace panostitchkit

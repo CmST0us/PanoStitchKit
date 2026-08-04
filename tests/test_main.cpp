@@ -7548,6 +7548,29 @@ void testPisFlowAiSepContracts() {
     cpst.edge_alpha_00 = {0.5F};
     cpst.edge_alpha_01 = {1.0F};
     CHECK(cpst.validate().ok());
+
+    constexpr std::int32_t independent_core_height = 5;
+    constexpr std::int32_t independent_ext_alpha_height = 8;
+    constexpr std::size_t cpst_source_height = 16U;
+    auto independent_heights = cpst;
+    independent_heights.ext_alpha_h = independent_ext_alpha_height;
+    independent_heights.alpha00.resize(
+        static_cast<std::size_t>(independent_ext_alpha_height), 0.5F);
+    independent_heights.alpha01.resize(
+        static_cast<std::size_t>(independent_ext_alpha_height), 0.5F);
+    CHECK(independent_ext_alpha_height > independent_core_height);
+    CHECK(independent_heights.validate().ok());
+    CHECK(panostitchkit::validateDjiPisFlowAiSepCpstAlphaHeights(
+              independent_heights.ext_alpha_h,
+              independent_heights.edge_ext_alpha_h,
+              cpst_source_height)
+              .ok());
+    CHECK(!panostitchkit::validateDjiPisFlowAiSepCpstAlphaHeights(
+               static_cast<std::int32_t>(cpst_source_height + 1U),
+               independent_heights.edge_ext_alpha_h,
+               cpst_source_height)
+               .ok());
+
     cpst.edge_alpha_01[0] = 1.01F;
     CHECK(!cpst.validate().ok());
     cpst.edge_alpha_01[0] = 1.0F;
@@ -7558,6 +7581,7 @@ void testPisFlowAiSepContracts() {
     unsupported_product.product_version = "53.0.0";
     unsupported_product.seam_width = 960;
     unsupported_product.seam_height_wide = 96;
+    unsupported_product.cpst_source_height = 3840;
     const panostitchkit::Status product_status =
         panostitchkit::validateDjiPisFlowAiSep1145Resources(
             unsupported_product);
@@ -7568,6 +7592,7 @@ void testPisFlowAiSepContracts() {
     unsupported_format.product_version = "10.1.0";
     unsupported_format.seam_width = 960;
     unsupported_format.seam_height_wide = 96;
+    unsupported_format.cpst_source_height = 3840;
     unsupported_format.pixel_format = panostitchkit::PixelFormat::rgb8;
     const panostitchkit::Status format_status =
         panostitchkit::validateDjiPisFlowAiSep1145Resources(
@@ -7575,10 +7600,22 @@ void testPisFlowAiSepContracts() {
     CHECK(!format_status.ok());
     CHECK(format_status.code == panostitchkit::ErrorCode::invalid_format);
 
+    panostitchkit::DjiPisFlowAiSepOptions missing_cpst_source_height;
+    missing_cpst_source_height.product_version = "10.1.0";
+    missing_cpst_source_height.seam_width = 960;
+    missing_cpst_source_height.seam_height_wide = 96;
+    const panostitchkit::Status missing_cpst_source_status =
+        panostitchkit::validateDjiPisFlowAiSep1145Resources(
+            missing_cpst_source_height);
+    CHECK(!missing_cpst_source_status.ok());
+    CHECK(missing_cpst_source_status.code ==
+          panostitchkit::ErrorCode::invalid_argument);
+
     panostitchkit::DjiPisFlowAiSepOptions invalid_crop;
     invalid_crop.product_version = "10.2.0";
     invalid_crop.seam_width = 960;
     invalid_crop.seam_height_wide = 96;
+    invalid_crop.cpst_source_height = 3840;
     invalid_crop.crop_ratio_top = 0.5F;
     const panostitchkit::Status crop_status =
         panostitchkit::validateDjiPisFlowAiSep1145Resources(invalid_crop);
@@ -7589,6 +7626,7 @@ void testPisFlowAiSepContracts() {
     unsafe_active_crop.product_version = "10.1.0";
     unsafe_active_crop.seam_width = 960;
     unsafe_active_crop.seam_height_wide = 96;
+    unsafe_active_crop.cpst_source_height = 3840;
     unsafe_active_crop.crop_ratio_top = 1.9F;
     unsafe_active_crop.crop_ratio_bottom = 2.1F;
     const panostitchkit::Status active_crop_status =
@@ -7601,6 +7639,7 @@ void testPisFlowAiSepContracts() {
     unsafe_small.product_version = "10.1.0";
     unsafe_small.seam_width = 19;
     unsafe_small.seam_height_wide = 6;
+    unsafe_small.cpst_source_height = 24;
     const panostitchkit::Status small_status =
         panostitchkit::validateDjiPisFlowAiSep1145Resources(unsafe_small);
     CHECK(!small_status.ok());
@@ -7610,6 +7649,7 @@ void testPisFlowAiSepContracts() {
     unsafe_metal.product_version = "10.1.0";
     unsafe_metal.seam_width = 16385;
     unsafe_metal.seam_height_wide = 96;
+    unsafe_metal.cpst_source_height = 3840;
     const panostitchkit::Status metal_status =
         panostitchkit::validateDjiPisFlowAiSep1145Resources(unsafe_metal);
     CHECK(!metal_status.ok());
@@ -7619,6 +7659,7 @@ void testPisFlowAiSepContracts() {
     unsafe_nn_color.product_version = "10.2.0";
     unsafe_nn_color.seam_width = 320;
     unsafe_nn_color.seam_height_wide = 32;
+    unsafe_nn_color.cpst_source_height = 1280;
     unsafe_nn_color.low_level_color_adjust = true;
     const panostitchkit::Status nn_color_status =
         panostitchkit::validateDjiPisFlowAiSep1145Resources(unsafe_nn_color);

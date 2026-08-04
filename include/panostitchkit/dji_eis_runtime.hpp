@@ -67,7 +67,9 @@ struct DjiEisRuntimeOptions {
 // 维护跨帧状态，并按容器 PTS（微秒）的 [t-4000,t] 与 [t+1,t+4001]
 // 查询动态 first-physical 窗口：
 // 端点先最近邻映射到帧，再按半开帧区间展开其中全部物理姿态。metadata 必须
-// 与 initialize() 使用的是同一片段，且在 Host 生命周期内保持有效。
+// 与 initialize() 使用的是同一片段，且在 Host 生命周期内保持有效。首次进入
+// 私有 Runtime 后若本帧返回空指针或非有限矩阵，Host 会立即失效，必须 reset()
+// 或重新 initialize()，不能用同一帧号重试可能已经推进的私有时序。
 class DjiEisRuntimeHost {
 public:
     DjiEisRuntimeHost();

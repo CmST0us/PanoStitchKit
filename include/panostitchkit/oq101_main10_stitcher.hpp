@@ -1,0 +1,171 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "panostitchkit/image16.hpp"
+#include "panostitchkit/metal_rgba16f_frame.hpp"
+#include "panostitchkit/status.hpp"
+#include "panostitchkit/video_metadata.hpp"
+
+namespace panostitchkit {
+
+// OQ101 ordinary AI 的模型执行选择。mnn 是 SDK 默认路径，直接使用版本锁定
+// 的 .bin；studio 使用 DJI Studio 的 dInfer/Core ML 首选路由。两者都仍由
+// PISFlowAi_Sep 产品 Host 执行，不会退化成 portable seam 近似。
+enum class DjiOq101Main10AiBackend : std::int32_t {
+    mnn = 0,
+    studio = 1,
+};
+
+// PanoRect、CPST Cylinder 与全局旋转的执行后端。metal 是默认正式路径，
+// cpu 只供显式数值 oracle 使用；同一实例的帧序列中不允许切换。
+enum class DjiOq101Main10ComputeBackend : std::int32_t {
+    metal = 0,
+    cpu = 1,
+};
+
+enum class DjiOq101Main10StitcherState : std::int32_t {
+    uninitialized = -1,
+    ready = 0,
+    initialization_failed = 1,
+    execution_failed = 2,
+};
+
+struct DjiOq101Main10StitcherOptions {
+    // 单颗鱼眼的 RGBA16Float 尺寸。output_width/output_height 同时为 0 时，
+    // 默认解析为 2*input_width × input_height；只给其中一项会被拒绝。
+    std::size_t input_width = 0U;
+    std::size_t input_height = 0U;
+    std::size_t output_width = 0U;
+    std::size_t output_height = 0U;
+
+    DjiOq101Main10AiBackend ai_backend =
+        DjiOq101Main10AiBackend::mnn;
+    DjiOq101Main10ComputeBackend compute_backend =
+        DjiOq101Main10ComputeBackend::metal;
+
+    // Studio backend 的 framework/dylib 只从该应用包解析；SDK 不搜索其他
+    // 安装位置。resource_root 为空时使用构建期 1.1.45 build 26798 快照。
+    std::string dji_studio_application = "/Applications/DJI Studio.app";
+    std::string resource_root;
+};
+
+// initialize() 完成后可查询的已解析固定几何。该结构只描述本实例正式采用的
+// 配置，不暴露私有 Host 指针，也不允许逐帧修改。
+struct DjiOq101Main10StitcherConfiguration {
+    std::size_t input_width = 0U;
+    std::size_t input_height = 0U;
+    std::size_t output_width = 0U;
+    std::size_t output_height = 0U;
+    std::size_t mesh_width = 0U;
+    std::size_t mesh_height = 0U;
+    std::size_t seam_width = 0U;
+    std::size_t seam_height = 0U;
+    std::size_t seam_first_row = 0U;
+    std::size_t flow_width = 0U;
+    std::size_t flow_height = 0U;
+    DjiOq101Main10AiBackend ai_backend =
+        DjiOq101Main10AiBackend::mnn;
+    DjiOq101Main10ComputeBackend compute_backend =
+        DjiOq101Main10ComputeBackend::metal;
+};
+
+struct DjiOq101Main10FrameDiagnostics {
+    std::size_t frame_index = 0U;
+    std::uint64_t parallel_stitch_status = 0U;
+    std::uint64_t rolling_mesh_signature = 0U;
+    double global_delta_from_first = 0.0;
+    float flow_min = 0.0F;
+    float flow_max = 0.0F;
+    std::size_t cpst_factor_width = 0U;
+    std::int32_t cpst_ext_alpha_height = 0;
+    std::int32_t cpst_edge_ext_alpha_height = 0;
+    bool rolling_mesh_differs_from_first = false;
+    bool global_matrix_differs_from_first = false;
+    bool gpu_native_input_output = false;
+    std::size_t original_rgba16float_upload_count = 0U;
+    std::size_t final_rgba16float_readback_count = 0U;
+    std::size_t pano_bgra8_readback_count = 0U;
+    std::size_t cylinder_seam_bgra8_upload_count = 0U;
+
+    // D/E Runtime 的 Studio view 与乘入固定 Ry(-pi/2) 后真正交给最终
+    // rotate shader 的矩阵。前者为 double row-major，后者为 float row-major。
+    std::array<double, 9U> studio_view_matrix{};
+    std::array<float, 9U> global_rotation_matrix{};
+};
+
+struct DjiOq101Main10FrameResult {
+    Rgba16FloatImage panorama;
+    DjiOq101Main10FrameDiagnostics diagnostics;
+};
+
+// 与 CPU 结果具有相同算法诊断，但最终全景保留为带资源池 lease 的 GPU
+// RGBA16Float frame。调用方应在提交下一批超过池容量的帧前完成消费并释放它。
+struct DjiOq101Main10GpuFrameResult {
+    MetalRgba16FloatFrame panorama;
+    DjiOq101Main10FrameDiagnostics diagnostics;
+};
+
+// OQ101 ordinary Main10 的有状态 SDK 主链。initialize() 一次性完成 metadata
+// 与 2:1 几何校验、版本资源/mask、基础相机、EIS D/E Runtime、普通并行
+// PISFlowAi_Sep 以及默认 Metal Session 初始化。processFrame() 只接受已经是
+// RGBA16Float 的 Camera01/slave 与 Camera00/master，不包含裸流/P010 I/O 适配。
+//
+// 每帧严格依次执行 2400-slice rolling mesh、中央 PanoRect MRT、同一实例的
+// MNN/Studio 时域 seam、同帧完整 7 组 CPST、Cylinder 和 D/E 全局旋转。
+// frame_index 必须从 0 开始与 nextFrameIndex() 完全相等；任何一次帧处理失败
+// 都把实例置为 execution_failed，之后必须 reset()+initialize()，禁止继续消费
+// 下一帧而让 rolling、MNN、CPST 或 D/E 状态错位。
+//
+// 所有公开方法内部串行化。默认组合是 mnn+metal；CPU 或 Studio 路由必须在
+// initialize() 前通过 options 显式选择，运行中不会隐式回退或切换后端。
+class DjiOq101Main10Stitcher {
+public:
+    DjiOq101Main10Stitcher();
+    ~DjiOq101Main10Stitcher();
+
+    DjiOq101Main10Stitcher(const DjiOq101Main10Stitcher&) = delete;
+    DjiOq101Main10Stitcher& operator=(
+        const DjiOq101Main10Stitcher&) = delete;
+    DjiOq101Main10Stitcher(DjiOq101Main10Stitcher&&) noexcept;
+    DjiOq101Main10Stitcher& operator=(
+        DjiOq101Main10Stitcher&&) noexcept;
+
+    Status initialize(
+        const DjiVideoMetadata& metadata,
+        const DjiOq101Main10StitcherOptions& options);
+
+    Result<DjiOq101Main10FrameResult> processFrame(
+        std::size_t frame_index,
+        ConstRgba16FloatImageView slave,
+        ConstRgba16FloatImageView master);
+
+    // GPU 常驻入口。只允许 initialize(compute_backend=metal) 的实例调用；两眼
+    // 必须是同一物理 Metal device 上的 RGBA16Float ShaderRead frame。PanoRect
+    // 和 fused Cylinder→Global 直接消费原生纹理，最终返回 GPU frame。
+    // PanoRect→PISFlowAi_Sep→Cylinder 之间的 BGRA8 seam 也保持在 GPU；
+    // 不上传两眼完整 RGBA16F，不读回 seam 像素，也不把最终 8K
+    // 全景读回 CPU。CPST、产品状态和 flow 范围仍作为小型诊断返回。
+    Result<DjiOq101Main10GpuFrameResult> processGpuFrame(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master);
+
+    void reset() noexcept;
+    DjiOq101Main10StitcherState state() const noexcept;
+    DjiOq101Main10StitcherConfiguration configuration() const noexcept;
+    std::size_t nextFrameIndex() const noexcept;
+    std::size_t metadataFrameCount() const noexcept;
+    std::size_t rollingMeshChangedCount() const noexcept;
+    std::size_t globalMatrixChangedCount() const noexcept;
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace panostitchkit

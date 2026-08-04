@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -22,6 +23,24 @@
 #endif
 
 namespace panostitchkit {
+
+Status validateDjiPisFlowAiSepCpstAlphaHeights(
+    std::int32_t ext_alpha_h,
+    std::int32_t edge_ext_alpha_h,
+    std::size_t cpst_source_height) {
+    if (cpst_source_height == 0U) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "CPST 源图高度不能为零");
+    }
+    if (ext_alpha_h < 0 || edge_ext_alpha_h < 0 ||
+        static_cast<std::size_t>(ext_alpha_h) > cpst_source_height ||
+        static_cast<std::size_t>(edge_ext_alpha_h) > cpst_source_height) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "CPST alpha 高度超出 CPST 源图高度");
+    }
+    return Status::success();
+}
 
 Status DjiPisFlowAiSepCpstPayload::validate() const {
     if (!valid) {
@@ -609,6 +628,12 @@ Status validateOptions(const DjiPisFlowAiSepOptions& options) {
             ErrorCode::invalid_argument,
             "PISFlowAi_Sep seam 尺寸无法安全进入产品的 32 位 AI 网格公式");
     }
+    if (options.cpst_source_height == 0U ||
+        options.cpst_source_height > int_max) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "PISFlowAi_Sep CPST 源图高度必须可安全进入 32 位 alpha 高度标量");
+    }
     if (!std::isfinite(options.crop_ratio_top) ||
         !std::isfinite(options.crop_ratio_bottom) ||
         options.crop_ratio_top < 1.0F || options.crop_ratio_bottom < 1.0F) {
@@ -779,21 +804,35 @@ static_assert(offsetof(StitcherSetupInfo, low_level_color_adjust) == 0x7bU);
 class ObjcRuntime {
 public:
     using GetClass = void* (*)(const char*);
+    using GetProtocol = void* (*)(const char*);
     using RegisterSelector = void* (*)(const char*);
     using MessageSend = void (*)();
     using MetalCreateDevice = void* (*)();
 
-    Status resolve(void* metal_handle) {
+    Status resolveObjectiveC() {
         get_class_ = reinterpret_cast<GetClass>(
             dlsym(RTLD_DEFAULT, "objc_getClass"));
+        get_protocol_ = reinterpret_cast<GetProtocol>(
+            dlsym(RTLD_DEFAULT, "objc_getProtocol"));
         register_selector_ = reinterpret_cast<RegisterSelector>(
             dlsym(RTLD_DEFAULT, "sel_registerName"));
         message_send_ = reinterpret_cast<MessageSend>(
             dlsym(RTLD_DEFAULT, "objc_msgSend"));
+        if (get_class_ == nullptr || get_protocol_ == nullptr ||
+            register_selector_ == nullptr || message_send_ == nullptr) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "当前进程无法解析 Objective-C runtime ABI");
+        }
+        return Status::success();
+    }
+
+    Status resolve(void* metal_handle) {
+        Status objective_c = resolveObjectiveC();
+        if (!objective_c) return objective_c;
         create_device_ = reinterpret_cast<MetalCreateDevice>(
             dlsym(metal_handle, "MTLCreateSystemDefaultDevice"));
-        if (get_class_ == nullptr || register_selector_ == nullptr ||
-            message_send_ == nullptr || create_device_ == nullptr) {
+        if (create_device_ == nullptr) {
             return Status::error(
                 ErrorCode::unsupported,
                 "当前进程无法解析 Objective-C/Metal runtime ABI");
@@ -803,6 +842,10 @@ public:
 
     void* objectClass(const char* name) const noexcept {
         return get_class_ != nullptr ? get_class_(name) : nullptr;
+    }
+
+    void* objectProtocol(const char* name) const noexcept {
+        return get_protocol_ != nullptr ? get_protocol_(name) : nullptr;
     }
 
     void* selector(const char* name) const noexcept {
@@ -823,6 +866,7 @@ public:
 
 private:
     GetClass get_class_ = nullptr;
+    GetProtocol get_protocol_ = nullptr;
     RegisterSelector register_selector_ = nullptr;
     MessageSend message_send_ = nullptr;
     MetalCreateDevice create_device_ = nullptr;
@@ -865,6 +909,197 @@ std::atomic<bool> gRuntimeHostActive{false};
 #endif
 
 }  // 命名空间
+
+struct MetalBgra8UnormFrame::Impl {
+    ~Impl() {
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (texture != nullptr) {
+            runtime.send<void>(texture, "release");
+            texture = nullptr;
+        }
+#endif
+    }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    ObjcRuntime runtime;
+    void* texture = nullptr;
+#endif
+    std::shared_ptr<void> owner_lease;
+    std::size_t width = 0U;
+    std::size_t height = 0U;
+    MetalBgra8UnormTextureUsage usage =
+        MetalBgra8UnormTextureUsage::none;
+    std::uint64_t device_identity = 0U;
+};
+
+MetalBgra8UnormFrame::MetalBgra8UnormFrame() noexcept = default;
+MetalBgra8UnormFrame::~MetalBgra8UnormFrame() = default;
+MetalBgra8UnormFrame::MetalBgra8UnormFrame(
+    MetalBgra8UnormFrame&&) noexcept = default;
+MetalBgra8UnormFrame& MetalBgra8UnormFrame::operator=(
+    MetalBgra8UnormFrame&&) noexcept = default;
+
+MetalBgra8UnormFrame::MetalBgra8UnormFrame(
+    std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+bool MetalBgra8UnormFrame::valid() const noexcept {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return impl_ != nullptr && impl_->texture != nullptr &&
+        impl_->width != 0U && impl_->height != 0U &&
+        impl_->usage != MetalBgra8UnormTextureUsage::none &&
+        impl_->device_identity != 0U && impl_->owner_lease != nullptr;
+#else
+    return false;
+#endif
+}
+
+std::size_t MetalBgra8UnormFrame::width() const noexcept {
+    return valid() ? impl_->width : 0U;
+}
+
+std::size_t MetalBgra8UnormFrame::height() const noexcept {
+    return valid() ? impl_->height : 0U;
+}
+
+MetalBgra8UnormPixelFormat
+MetalBgra8UnormFrame::pixelFormat() const noexcept {
+    return MetalBgra8UnormPixelFormat::bgra8_unorm;
+}
+
+MetalBgra8UnormTextureUsage
+MetalBgra8UnormFrame::usage() const noexcept {
+    return valid() ? impl_->usage : MetalBgra8UnormTextureUsage::none;
+}
+
+std::uint64_t MetalBgra8UnormFrame::deviceIdentity() const noexcept {
+    return valid() ? impl_->device_identity : 0U;
+}
+
+Result<MetalBgra8UnormFrame>
+MetalBgra8UnormFrameAppleBridge::retainAppleTexture(
+    void* native_mtl_texture,
+    std::shared_ptr<void> owner_lease) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (native_mtl_texture == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "原生 BGRA8 MTLTexture 指针为空");
+    }
+    if (owner_lease == nullptr) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "GPU BGRA8 frame 必须携带非空资源池 lease");
+    }
+
+    ObjcRuntime runtime;
+    Status resolved = runtime.resolveObjectiveC();
+    if (!resolved) return resolved;
+    AutoreleasePool pool(runtime);
+    void* texture_protocol = runtime.objectProtocol("MTLTexture");
+    using Bool = signed char;
+    if (texture_protocol == nullptr ||
+        runtime.send<Bool>(native_mtl_texture,
+                           "conformsToProtocol:",
+                           texture_protocol) == 0) {
+        return Status::error(ErrorCode::invalid_format,
+                             "原生对象不符合 MTLTexture 协议");
+    }
+
+    void* device = runtime.send<void*>(native_mtl_texture, "device");
+    const std::size_t texture_type =
+        runtime.send<std::size_t>(native_mtl_texture, "textureType");
+    const std::uint64_t pixel_format =
+        runtime.send<std::uint64_t>(native_mtl_texture, "pixelFormat");
+    const std::size_t width =
+        runtime.send<std::size_t>(native_mtl_texture, "width");
+    const std::size_t height =
+        runtime.send<std::size_t>(native_mtl_texture, "height");
+    const std::size_t depth =
+        runtime.send<std::size_t>(native_mtl_texture, "depth");
+    const std::size_t array_length =
+        runtime.send<std::size_t>(native_mtl_texture, "arrayLength");
+    const std::size_t sample_count =
+        runtime.send<std::size_t>(native_mtl_texture, "sampleCount");
+    const std::size_t mipmap_levels =
+        runtime.send<std::size_t>(native_mtl_texture, "mipmapLevelCount");
+    if (texture_type != 2U || pixel_format != kPixelFormatBgra8Unorm ||
+        width == 0U || height == 0U || depth != 1U || array_length != 1U ||
+        sample_count != 1U || mipmap_levels != 1U || device == nullptr) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "GPU BGRA8 frame 只接受非空单层单采样 2D BGRA8Unorm 纹理");
+    }
+
+    const std::uint64_t native_usage =
+        runtime.send<std::uint64_t>(native_mtl_texture, "usage");
+    MetalBgra8UnormTextureUsage usage =
+        MetalBgra8UnormTextureUsage::none;
+    if ((native_usage & UINT64_C(1)) != 0U) {
+        usage = usage | MetalBgra8UnormTextureUsage::shader_read;
+    }
+    if ((native_usage & UINT64_C(2)) != 0U) {
+        usage = usage | MetalBgra8UnormTextureUsage::shader_write;
+    }
+    if ((native_usage & UINT64_C(4)) != 0U) {
+        usage = usage | MetalBgra8UnormTextureUsage::render_target;
+    }
+    const std::uint64_t device_identity =
+        runtime.send<std::uint64_t>(device, "registryID");
+    if (usage == MetalBgra8UnormTextureUsage::none ||
+        device_identity == 0U) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "GPU BGRA8 纹理缺少受支持 usage 或 device identity");
+    }
+
+    std::unique_ptr<MetalBgra8UnormFrame::Impl> impl(
+        new (std::nothrow) MetalBgra8UnormFrame::Impl);
+    if (impl == nullptr) {
+        return Status::error(ErrorCode::io_error,
+                             "无法分配 GPU BGRA8 frame 状态");
+    }
+    impl->runtime = runtime;
+    impl->texture = runtime.send<void*>(native_mtl_texture, "retain");
+    if (impl->texture == nullptr) {
+        return Status::error(ErrorCode::io_error,
+                             "无法 retain GPU BGRA8 texture");
+    }
+    impl->owner_lease = std::move(owner_lease);
+    impl->width = width;
+    impl->height = height;
+    impl->usage = usage;
+    impl->device_identity = device_identity;
+    return MetalBgra8UnormFrame(std::move(impl));
+#else
+    (void)native_mtl_texture;
+    (void)owner_lease;
+    return Status::error(
+        ErrorCode::unsupported,
+        "GPU BGRA8 Apple bridge 只支持 macOS arm64 Metal 平台");
+#endif
+}
+
+void* MetalBgra8UnormFrameAppleBridge::borrowedAppleTexture(
+    const MetalBgra8UnormFrame& frame) noexcept {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return frame.valid() ? frame.impl_->texture : nullptr;
+#else
+    (void)frame;
+    return nullptr;
+#endif
+}
+
+void* MetalBgra8UnormFrameAppleBridge::borrowedAppleDevice(
+    const MetalBgra8UnormFrame& frame) noexcept {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return frame.valid()
+        ? frame.impl_->runtime.send<void*>(frame.impl_->texture, "device")
+        : nullptr;
+#else
+    (void)frame;
+    return nullptr;
+#endif
+}
 
 class DjiPisFlowAiSepHost::Impl {
 public:
@@ -1167,8 +1402,8 @@ public:
                 for (std::vector<float>* values : cpst_factors) {
                     values->resize(options_.seam_width);
                 }
-                cylinder_cpst.alpha00.resize(core_seam_height_);
-                cylinder_cpst.alpha01.resize(core_seam_height_);
+                cylinder_cpst.alpha00.resize(options_.cpst_source_height);
+                cylinder_cpst.alpha01.resize(options_.cpst_source_height);
                 const std::array<std::vector<float>*, 6U> cpst_edge_factors{{
                     &cylinder_cpst.edge_y_00,
                     &cylinder_cpst.edge_cr_00,
@@ -1180,8 +1415,10 @@ public:
                 for (std::vector<float>* values : cpst_edge_factors) {
                     values->resize(options_.seam_width);
                 }
-                cylinder_cpst.edge_alpha_00.resize(core_seam_height_);
-                cylinder_cpst.edge_alpha_01.resize(core_seam_height_);
+                cylinder_cpst.edge_alpha_00.resize(
+                    options_.cpst_source_height);
+                cylinder_cpst.edge_alpha_01.resize(
+                    options_.cpst_source_height);
             }
 
             if (frame_options.sun_glare_gamma != nullptr) {
@@ -1365,14 +1602,13 @@ public:
                 return cpst_error(
                     "PISFlowAi_Sep CPST 缺少两个 NSNumber 高度标量");
             }
-            if (cylinder_cpst.ext_alpha_h < 0 ||
-                cylinder_cpst.edge_ext_alpha_h < 0 ||
-                static_cast<std::size_t>(cylinder_cpst.ext_alpha_h) >
-                    core_seam_height_ ||
-                static_cast<std::size_t>(cylinder_cpst.edge_ext_alpha_h) >
-                    core_seam_height_) {
-                return cpst_error(
-                    "PISFlowAi_Sep CPST alpha 高度超出本帧 core seam");
+            const Status cpst_height_status =
+                validateDjiPisFlowAiSepCpstAlphaHeights(
+                    cylinder_cpst.ext_alpha_h,
+                    cylinder_cpst.edge_ext_alpha_h,
+                    options_.cpst_source_height);
+            if (!cpst_height_status) {
+                return cpst_error(cpst_height_status.message);
             }
 
             const auto copy_buffer =
@@ -1460,13 +1696,13 @@ public:
                                         &cylinder_cpst.alpha00,
                                         alpha_width,
                                         alpha_width,
-                                        core_seam_height_);
+                                        options_.cpst_source_height);
             if (!copied) return cpst_error(copied.message);
             copied = copy_buffer("alpha01",
                                  &cylinder_cpst.alpha01,
                                  alpha_width,
                                  alpha_width,
-                                 core_seam_height_);
+                                 options_.cpst_source_height);
             if (!copied) return cpst_error(copied.message);
 
             const std::size_t edge_alpha_width =
@@ -1503,13 +1739,13 @@ public:
                                      &cylinder_cpst.edge_alpha_00,
                                      edge_alpha_width,
                                      edge_alpha_width,
-                                     core_seam_height_);
+                                     options_.cpst_source_height);
                 if (!copied) return cpst_error(copied.message);
                 copied = copy_buffer("edge_alpha_01",
                                      &cylinder_cpst.edge_alpha_01,
                                      edge_alpha_width,
                                      edge_alpha_width,
-                                     core_seam_height_);
+                                     options_.cpst_source_height);
                 if (!copied) return cpst_error(copied.message);
             }
 
@@ -1865,6 +2101,197 @@ public:
 #endif
     }
 
+    Result<DjiPisFlowAiSepMetalResult> stitchMetal(
+        const MetalBgra8UnormFrame& upper,
+        const MetalBgra8UnormFrame& lower,
+        MetalBgra8UnormFrame& output,
+        DjiPisFlowAiSepMetalFrameOptions frame_options,
+        bool require_configuration_generation,
+        std::uint64_t expected_configuration_generation) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (require_configuration_generation &&
+            !configuration_generation_.matches(
+                expected_configuration_generation)) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "PISFlowAi_Sep Metal Host 的初始化配置已在分发期间改变");
+        }
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (state_ != DjiPisFlowAiSepState::ready || stitcher_ == nullptr) {
+            return Status::error(ErrorCode::invalid_argument,
+                                 "PISFlowAi_Sep Host 尚未成功初始化");
+        }
+
+        void* upper_texture = nullptr;
+        Status texture_status = validateBorrowedBgraTexture(
+            upper,
+            options_.seam_width,
+            options_.seam_height_wide,
+            "upper",
+            upper_texture);
+        if (!texture_status) return texture_status;
+        void* lower_texture = nullptr;
+        texture_status = validateBorrowedBgraTexture(
+            lower,
+            options_.seam_width,
+            options_.seam_height_wide,
+            "lower",
+            lower_texture);
+        if (!texture_status) return texture_status;
+        void* output_texture = nullptr;
+        texture_status = validateBorrowedBgraTexture(
+            output,
+            options_.seam_width,
+            core_seam_height_,
+            "output",
+            output_texture);
+        if (!texture_status) return texture_status;
+        if (output_texture == upper_texture || output_texture == lower_texture) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "PISFlowAi_Sep Metal output 不得与 upper/lower 输入纹理别名");
+        }
+
+        if (flow_width_ >
+                std::numeric_limits<std::size_t>::max() / flow_height_ ||
+            flow_width_ * flow_height_ >
+                std::numeric_limits<std::size_t>::max() / 4U) {
+            return Status::error(ErrorCode::out_of_bounds,
+                                 "PISFlowAi_Sep Metal flow 缓冲尺寸溢出");
+        }
+
+        // 与 CPU 产品入口相同，所有可能分配失败的 CPU 结果缓冲都必须在两个
+        // selector 前完成，避免产品时序已推进而 Host frame_count 未推进。
+        DjiPisFlowAiSepCpstPayload cylinder_cpst;
+        std::vector<float> flow_rgba_scratch;
+        try {
+            flow_rgba_scratch.resize(flow_width_ * flow_height_ * 4U);
+            if (frame_options.compensate) {
+                allocateCylinderCpstScratch(cylinder_cpst);
+            }
+        } catch (const std::bad_alloc&) {
+            return Status::error(
+                ErrorCode::out_of_bounds,
+                "PISFlowAi_Sep Metal 在推进产品时序前无法分配 CPST/flow 缓冲");
+        } catch (const std::length_error&) {
+            return Status::error(
+                ErrorCode::out_of_bounds,
+                "PISFlowAi_Sep Metal CPST/flow 缓冲大小超出容器限制");
+        }
+
+        Status cached = ensureBorrowedResources(flow_rgba_scratch);
+        if (!cached) {
+            state_ = DjiPisFlowAiSepState::execution_failed;
+            return cached;
+        }
+
+        AutoreleasePool pool(runtime_);
+        using Bool = signed char;
+        runtime_.send<void>(
+            stitcher_,
+            "aiStitchCalcFlow:seam1:enableSG:sgGammaTex:flowLr:fence:",
+            upper_texture,
+            lower_texture,
+            static_cast<Bool>(0),
+            static_cast<void*>(nullptr),
+            borrowed_flow_texture_,
+            borrowed_fence_);
+        runtime_.send<void>(
+            stitcher_,
+            "aiStitchWarpFusion:seam1:flowLr:blended_out:fence:"
+            "isCompensate:useLSC:",
+            upper_texture,
+            lower_texture,
+            borrowed_flow_texture_,
+            output_texture,
+            borrowed_fence_,
+            static_cast<Bool>(frame_options.compensate ? 1 : 0),
+            static_cast<Bool>(frame_options.use_lsc ? 1 : 0));
+
+        Status queue_status = waitForQueue();
+        if (!queue_status) {
+            state_ = DjiPisFlowAiSepState::execution_failed;
+            return queue_status;
+        }
+
+        stitch_status_ = runtime_.send<std::uint64_t>(
+            stitcher_, "getStitchStatus");
+        if ((stitch_status_ & UINT64_C(0x10)) == 0U ||
+            (stitch_status_ & UINT64_C(0x20)) != 0U ||
+            (stitch_status_ & UINT64_C(0x80)) != 0U) {
+            std::ostringstream stream;
+            stream << "DJI PISFlowAi_Sep Metal 执行状态失败，stitch_status=0x"
+                   << std::hex << stitch_status_;
+            state_ = DjiPisFlowAiSepState::execution_failed;
+            return Status::error(ErrorCode::unsupported, stream.str());
+        }
+
+        bool has_cylinder_cpst = false;
+        if (frame_options.compensate) {
+            Status cpst_status = readCylinderCpst(cylinder_cpst);
+            if (!cpst_status) {
+                state_ = DjiPisFlowAiSepState::execution_failed;
+                return cpst_status;
+            }
+            has_cylinder_cpst = true;
+        }
+
+        texture_status = validateBorrowedBgraTexture(
+            output,
+            options_.seam_width,
+            core_seam_height_,
+            "output 完成态",
+            output_texture);
+        if (!texture_status) {
+            state_ = DjiPisFlowAiSepState::execution_failed;
+            return texture_status;
+        }
+        if (runtime_.send<std::uint64_t>(borrowed_flow_texture_,
+                                        "pixelFormat") !=
+                kPixelFormatRgba32Float ||
+            runtime_.send<std::size_t>(borrowed_flow_texture_, "width") !=
+                flow_width_ ||
+            runtime_.send<std::size_t>(borrowed_flow_texture_, "height") !=
+                flow_height_ ||
+            runtime_.send<void*>(borrowed_flow_texture_, "device") != device_ ||
+            runtime_.send<void*>(borrowed_fence_, "device") != device_) {
+            state_ = DjiPisFlowAiSepState::execution_failed;
+            return Status::error(
+                ErrorCode::invalid_format,
+                "PISFlowAi_Sep Metal 缓存 flow/fence 的设备或几何合同失配");
+        }
+
+        float flow_min = std::numeric_limits<float>::infinity();
+        float flow_max = -std::numeric_limits<float>::infinity();
+        Status summary = readFlowSummaryAndValidatePrivateResources(
+            flow_rgba_scratch, flow_min, flow_max);
+        if (!summary) {
+            state_ = DjiPisFlowAiSepState::execution_failed;
+            return summary;
+        }
+
+        ++frame_count_;
+        return DjiPisFlowAiSepMetalResult{
+            std::move(cylinder_cpst),
+            has_cylinder_cpst,
+            stitch_status_,
+            flow_min,
+            flow_max,
+            core_seam_height_,
+            flow_width_,
+            flow_height_,
+        };
+#else
+        (void)upper;
+        (void)lower;
+        (void)output;
+        (void)frame_options;
+        return Status::error(
+            ErrorCode::unsupported,
+            "DJI Studio 1.1.45 PISFlowAi_Sep Metal Host 只支持 macOS arm64");
+#endif
+    }
+
     Status resetTemporalState() {
         std::lock_guard<std::mutex> lock(mutex_);
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -2020,6 +2447,494 @@ private:
         return Status::success();
     }
 
+    Status validateBorrowedBgraTexture(
+        const MetalBgra8UnormFrame& frame,
+        std::size_t expected_width,
+        std::size_t expected_height,
+        const char* label,
+        void*& texture) const {
+        texture = nullptr;
+        if (!frame.valid()) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                std::string("PISFlowAi_Sep Metal ") + label +
+                    " lease 为空或已经被 move");
+        }
+        constexpr MetalBgra8UnormTextureUsage kRequiredUsage =
+            MetalBgra8UnormTextureUsage::shader_read |
+            MetalBgra8UnormTextureUsage::shader_write |
+            MetalBgra8UnormTextureUsage::render_target;
+        if (frame.pixelFormat() !=
+                MetalBgra8UnormPixelFormat::bgra8_unorm ||
+            frame.width() != expected_width ||
+            frame.height() != expected_height ||
+            !hasMetalBgra8UnormTextureUsage(frame.usage(), kRequiredUsage)) {
+            return Status::error(
+                ErrorCode::invalid_format,
+                std::string("PISFlowAi_Sep Metal ") + label +
+                    " 必须是预期几何且具备 usage=ShaderRead|ShaderWrite|"
+                    "RenderTarget 的 BGRA8Unorm lease");
+        }
+
+        texture = MetalBgra8UnormFrameAppleBridge::borrowedAppleTexture(frame);
+        void* frame_device =
+            MetalBgra8UnormFrameAppleBridge::borrowedAppleDevice(frame);
+        const std::uint64_t host_identity =
+            device_ != nullptr
+                ? runtime_.send<std::uint64_t>(device_, "registryID")
+                : 0U;
+        if (texture == nullptr || frame_device == nullptr ||
+            frame_device != device_ || host_identity == 0U ||
+            frame.deviceIdentity() != host_identity ||
+            runtime_.send<void*>(texture, "device") != device_) {
+            texture = nullptr;
+            return Status::error(
+                ErrorCode::invalid_argument,
+                std::string("PISFlowAi_Sep Metal ") + label +
+                    " 与 Host 不是同一个 MTLDevice");
+        }
+
+        const std::uint64_t native_usage =
+            runtime_.send<std::uint64_t>(texture, "usage");
+        if (runtime_.send<std::size_t>(texture, "textureType") != 2U ||
+            runtime_.send<std::uint64_t>(texture, "pixelFormat") !=
+                kPixelFormatBgra8Unorm ||
+            runtime_.send<std::size_t>(texture, "width") != expected_width ||
+            runtime_.send<std::size_t>(texture, "height") != expected_height ||
+            runtime_.send<std::size_t>(texture, "depth") != 1U ||
+            runtime_.send<std::size_t>(texture, "arrayLength") != 1U ||
+            runtime_.send<std::size_t>(texture, "sampleCount") != 1U ||
+            runtime_.send<std::size_t>(texture, "mipmapLevelCount") != 1U ||
+            (native_usage & UINT64_C(7)) != UINT64_C(7)) {
+            texture = nullptr;
+            return Status::error(
+                ErrorCode::invalid_format,
+                std::string("PISFlowAi_Sep Metal ") + label +
+                    " 的原生 MTLTexture 格式、几何或 usage 合同失配");
+        }
+        return Status::success();
+    }
+
+    void allocateCylinderCpstScratch(
+        DjiPisFlowAiSepCpstPayload& cpst) const {
+        cpst.factor_width = options_.seam_width;
+        const std::array<std::vector<float>*, 8U> base{{
+            &cpst.y00,
+            &cpst.cr00,
+            &cpst.cb00,
+            &cpst.y01,
+            &cpst.cr01,
+            &cpst.cb01,
+            &cpst.mean_gray00,
+            &cpst.mean_gray01,
+        }};
+        for (std::vector<float>* values : base) {
+            values->resize(options_.seam_width);
+        }
+        cpst.alpha00.resize(options_.cpst_source_height);
+        cpst.alpha01.resize(options_.cpst_source_height);
+        const std::array<std::vector<float>*, 6U> edges{{
+            &cpst.edge_y_00,
+            &cpst.edge_cr_00,
+            &cpst.edge_cb_00,
+            &cpst.edge_y_01,
+            &cpst.edge_cr_01,
+            &cpst.edge_cb_01,
+        }};
+        for (std::vector<float>* values : edges) {
+            values->resize(options_.seam_width);
+        }
+        cpst.edge_alpha_00.resize(options_.cpst_source_height);
+        cpst.edge_alpha_01.resize(options_.cpst_source_height);
+    }
+
+    Status ensureBorrowedResources(std::vector<float>& zero_scratch) {
+        if (borrowed_flow_texture_ != nullptr && borrowed_fence_ != nullptr) {
+            const std::uint64_t usage = runtime_.send<std::uint64_t>(
+                borrowed_flow_texture_, "usage");
+            if (runtime_.send<void*>(borrowed_flow_texture_, "device") !=
+                    device_ ||
+                runtime_.send<std::uint64_t>(borrowed_flow_texture_,
+                                             "pixelFormat") !=
+                    kPixelFormatRgba32Float ||
+                runtime_.send<std::size_t>(borrowed_flow_texture_, "width") !=
+                    flow_width_ ||
+                runtime_.send<std::size_t>(borrowed_flow_texture_, "height") !=
+                    flow_height_ ||
+                (usage & UINT64_C(7)) != UINT64_C(7) ||
+                runtime_.send<void*>(borrowed_fence_, "device") != device_) {
+                return Status::error(
+                    ErrorCode::invalid_format,
+                    "PISFlowAi_Sep Metal 缓存 flow/fence 合同失配");
+            }
+            return Status::success();
+        }
+        if (borrowed_flow_texture_ != nullptr || borrowed_fence_ != nullptr) {
+            releaseObject(borrowed_fence_);
+            borrowed_fence_ = nullptr;
+            releaseObject(borrowed_flow_texture_);
+            borrowed_flow_texture_ = nullptr;
+        }
+        if (zero_scratch.size() != flow_width_ * flow_height_ * 4U) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "PISFlowAi_Sep Metal flow 零初始化缓冲尺寸不一致");
+        }
+        std::fill(zero_scratch.begin(), zero_scratch.end(), 0.0F);
+        borrowed_flow_texture_ = makeTexture(
+            kPixelFormatRgba32Float,
+            flow_width_,
+            flow_height_,
+            zero_scratch.data(),
+            flow_width_ * 4U * sizeof(float),
+            kTextureUsageReadWriteRender,
+            "PISFlowAi-Sep-borrowed-flow");
+        borrowed_fence_ = runtime_.send<void*>(device_, "newFence");
+        if (borrowed_flow_texture_ == nullptr || borrowed_fence_ == nullptr) {
+            releaseObject(borrowed_fence_);
+            borrowed_fence_ = nullptr;
+            releaseObject(borrowed_flow_texture_);
+            borrowed_flow_texture_ = nullptr;
+            return Status::error(
+                ErrorCode::io_error,
+                "无法创建 PISFlowAi_Sep Metal 缓存 flow/fence");
+        }
+        void* string_class = runtime_.objectClass("NSString");
+        if (string_class != nullptr) {
+            void* label = runtime_.send<void*>(
+                string_class,
+                "stringWithUTF8String:",
+                "PISFlowAi-Sep-borrowed-fence");
+            if (label != nullptr) {
+                runtime_.send<void>(borrowed_fence_, "setLabel:", label);
+            }
+        }
+        return Status::success();
+    }
+
+    Status readCylinderCpst(DjiPisFlowAiSepCpstPayload& cpst) {
+        using Bool = signed char;
+        void* dictionary = runtime_.send<void*>(
+            stitcher_, "getCpstFactorsResult");
+        void* dictionary_class = runtime_.objectClass("NSDictionary");
+        void* string_class = runtime_.objectClass("NSString");
+        void* number_class = runtime_.objectClass("NSNumber");
+        if (dictionary == nullptr || dictionary_class == nullptr ||
+            string_class == nullptr || number_class == nullptr ||
+            runtime_.send<Bool>(dictionary,
+                                "isKindOfClass:",
+                                dictionary_class) == 0) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal getCpstFactorsResult 未返回 NSDictionary");
+        }
+
+        const auto value_for_key = [&](const char* key) -> void* {
+            void* key_string = runtime_.send<void*>(
+                string_class, "stringWithUTF8String:", key);
+            return key_string != nullptr
+                ? runtime_.send<void*>(
+                      dictionary, "objectForKey:", key_string)
+                : nullptr;
+        };
+        const auto number_for_key = [&](const char* key,
+                                        std::int32_t* destination) {
+            void* value = value_for_key(key);
+            if (value == nullptr ||
+                runtime_.send<Bool>(value,
+                                    "isKindOfClass:",
+                                    number_class) == 0) {
+                return false;
+            }
+            *destination = runtime_.send<std::int32_t>(value, "intValue");
+            return true;
+        };
+        if (!number_for_key("ext_alpha_h", &cpst.ext_alpha_h) ||
+            !number_for_key("edge_ext_alpha_h", &cpst.edge_ext_alpha_h)) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal CPST 缺少两个 NSNumber 高度标量");
+        }
+        const Status cpst_height_status =
+            validateDjiPisFlowAiSepCpstAlphaHeights(
+                cpst.ext_alpha_h,
+                cpst.edge_ext_alpha_h,
+                options_.cpst_source_height);
+        if (!cpst_height_status) {
+            return Status::error(
+                ErrorCode::unsupported,
+                std::string("PISFlowAi_Sep Metal ") +
+                    cpst_height_status.message);
+        }
+
+        const auto copy_buffer = [&](const char* key,
+                                     std::vector<float>& destination,
+                                     std::size_t copied_count,
+                                     std::size_t minimum_count,
+                                     std::size_t maximum_count) -> Status {
+            void* buffer = value_for_key(key);
+            if (buffer == nullptr ||
+                runtime_.send<Bool>(
+                    buffer,
+                    "respondsToSelector:",
+                    runtime_.selector("length")) == 0 ||
+                runtime_.send<Bool>(
+                    buffer,
+                    "respondsToSelector:",
+                    runtime_.selector("contents")) == 0) {
+                return Status::error(
+                    ErrorCode::unsupported,
+                    std::string("PISFlowAi_Sep Metal CPST 缺少 MTLBuffer key: ") +
+                        key);
+            }
+            const std::size_t length =
+                runtime_.send<std::size_t>(buffer, "length");
+            void* contents = runtime_.send<void*>(buffer, "contents");
+            if (minimum_count >
+                    std::numeric_limits<std::size_t>::max() /
+                        sizeof(float) ||
+                maximum_count >
+                    std::numeric_limits<std::size_t>::max() /
+                        sizeof(float)) {
+                return Status::error(
+                    ErrorCode::out_of_bounds,
+                    "PISFlowAi_Sep Metal CPST buffer 长度计算溢出");
+            }
+            const std::size_t minimum_bytes = minimum_count * sizeof(float);
+            const std::size_t maximum_bytes = maximum_count * sizeof(float);
+            if (contents == nullptr || length < minimum_bytes ||
+                length > maximum_bytes || (length % sizeof(float)) != 0U ||
+                destination.size() < copied_count) {
+                std::ostringstream stream;
+                stream << "PISFlowAi_Sep Metal CPST MTLBuffer 长度/contents 无效: "
+                       << key << "，length=" << length << "，期望范围=["
+                       << minimum_bytes << ',' << maximum_bytes << ']';
+                return Status::error(ErrorCode::unsupported, stream.str());
+            }
+            destination.resize(copied_count);
+            if (copied_count != 0U) {
+                std::memcpy(destination.data(),
+                            contents,
+                            copied_count * sizeof(float));
+            }
+            return Status::success();
+        };
+
+        const std::array<std::pair<const char*, std::vector<float>*>, 8U>
+            factors{{
+                {"y00", &cpst.y00},
+                {"cr00", &cpst.cr00},
+                {"cb00", &cpst.cb00},
+                {"y01", &cpst.y01},
+                {"cr01", &cpst.cr01},
+                {"cb01", &cpst.cb01},
+                {"mean_gray00", &cpst.mean_gray00},
+                {"mean_gray01", &cpst.mean_gray01},
+            }};
+        for (const auto& factor : factors) {
+            Status copied = copy_buffer(factor.first,
+                                        *factor.second,
+                                        options_.seam_width,
+                                        options_.seam_width,
+                                        options_.seam_width);
+            if (!copied) return copied;
+        }
+
+        const std::size_t alpha_width =
+            static_cast<std::size_t>(cpst.ext_alpha_h);
+        Status copied = copy_buffer("alpha00",
+                                    cpst.alpha00,
+                                    alpha_width,
+                                    alpha_width,
+                                    options_.cpst_source_height);
+        if (!copied) return copied;
+        copied = copy_buffer("alpha01",
+                             cpst.alpha01,
+                             alpha_width,
+                             alpha_width,
+                             options_.cpst_source_height);
+        if (!copied) return copied;
+
+        const std::size_t edge_alpha_width =
+            static_cast<std::size_t>(cpst.edge_ext_alpha_h);
+        if (edge_alpha_width == 0U) {
+            cpst.edge_y_00.clear();
+            cpst.edge_cr_00.clear();
+            cpst.edge_cb_00.clear();
+            cpst.edge_y_01.clear();
+            cpst.edge_cr_01.clear();
+            cpst.edge_cb_01.clear();
+            cpst.edge_alpha_00.clear();
+            cpst.edge_alpha_01.clear();
+        } else {
+            const std::array<
+                std::pair<const char*, std::vector<float>*>, 6U>
+                edge_factors{{
+                    {"edge_y_00", &cpst.edge_y_00},
+                    {"edge_cr_00", &cpst.edge_cr_00},
+                    {"edge_cb_00", &cpst.edge_cb_00},
+                    {"edge_y_01", &cpst.edge_y_01},
+                    {"edge_cr_01", &cpst.edge_cr_01},
+                    {"edge_cb_01", &cpst.edge_cb_01},
+                }};
+            for (const auto& factor : edge_factors) {
+                copied = copy_buffer(factor.first,
+                                     *factor.second,
+                                     options_.seam_width,
+                                     options_.seam_width,
+                                     options_.seam_width);
+                if (!copied) return copied;
+            }
+            copied = copy_buffer("edge_alpha_00",
+                                 cpst.edge_alpha_00,
+                                 edge_alpha_width,
+                                 edge_alpha_width,
+                                 options_.cpst_source_height);
+            if (!copied) return copied;
+            copied = copy_buffer("edge_alpha_01",
+                                 cpst.edge_alpha_01,
+                                 edge_alpha_width,
+                                 edge_alpha_width,
+                                 options_.cpst_source_height);
+            if (!copied) return copied;
+        }
+
+        cpst.valid = true;
+        return cpst.validate();
+    }
+
+    Status readFlowSummaryAndValidatePrivateResources(
+        std::vector<float>& flow_rgba_scratch,
+        float& flow_min,
+        float& flow_max) {
+        if (flow_rgba_scratch.size() != flow_width_ * flow_height_ * 4U) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "PISFlowAi_Sep Metal 私有 flow scratch 尺寸不一致");
+        }
+
+        const auto* stitcher_bytes =
+            static_cast<const std::uint8_t*>(stitcher_);
+        void* pis_flow_ai_sep = *reinterpret_cast<void* const*>(
+            stitcher_bytes + kStitcherPisFlowAiSepOffset);
+        if (pis_flow_ai_sep == nullptr) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal 没有已构造的私有 Sep 对象");
+        }
+        const auto* pis_bytes =
+            static_cast<const std::uint8_t*>(pis_flow_ai_sep);
+        if (pis_bytes[kPisFlowAiSepFilterBgraOffset] != 0U) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal filterBgra 已开启，超出 10.1.0 契约");
+        }
+
+        void* alignment_cv_texture = *reinterpret_cast<void* const*>(
+            pis_bytes + kPisFlowAiSepAlignmentCvTextureOffset);
+        void* threshold_buffer = *reinterpret_cast<void* const*>(
+            pis_bytes + kPisFlowAiSepThresholdBufferOffset);
+        void* blend_seam_buffer = *reinterpret_cast<void* const*>(
+            pis_bytes + kPisFlowAiSepBlendSeamBufferOffset);
+        void* image_l_boundary_buffer = *reinterpret_cast<void* const*>(
+            stitcher_bytes + kStitcherImageLBoundaryOffset);
+        void* image_r_boundary_buffer = *reinterpret_cast<void* const*>(
+            stitcher_bytes + kStitcherImageRBoundaryOffset);
+        if (alignment_cv_texture == nullptr || threshold_buffer == nullptr ||
+            blend_seam_buffer == nullptr ||
+            image_l_boundary_buffer == nullptr ||
+            image_r_boundary_buffer == nullptr) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal 私有 flow/threshold/boundary/seam 资源为空");
+        }
+
+        void* alignment_texture =
+            cv_metal_texture_get_texture_(alignment_cv_texture);
+        if (alignment_texture == nullptr ||
+            runtime_.send<void*>(alignment_texture, "device") != device_ ||
+            runtime_.send<std::uint64_t>(alignment_texture, "pixelFormat") !=
+                kPixelFormatRgba32Float ||
+            runtime_.send<std::size_t>(alignment_texture, "width") !=
+                flow_width_ ||
+            runtime_.send<std::size_t>(alignment_texture, "height") !=
+                flow_height_) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal 私有最终 flow 不是预期 RGBA32Float 几何");
+        }
+
+        const std::size_t column_bytes =
+            options_.seam_width * sizeof(std::int32_t);
+        const auto exact_buffer = [&](void* buffer) {
+            return runtime_.send<std::size_t>(buffer, "length") ==
+                       column_bytes &&
+                runtime_.send<void*>(buffer, "contents") != nullptr;
+        };
+        if (!exact_buffer(threshold_buffer) ||
+            !exact_buffer(blend_seam_buffer) ||
+            !exact_buffer(image_l_boundary_buffer) ||
+            !exact_buffer(image_r_boundary_buffer)) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal 私有逐列缓冲不是 seam_width×4 字节");
+        }
+
+        runtime_.send<void>(
+            alignment_texture,
+            "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            flow_rgba_scratch.data(),
+            flow_width_ * 4U * sizeof(float),
+            region2d(flow_width_, flow_height_),
+            static_cast<std::size_t>(0));
+        flow_min = std::numeric_limits<float>::infinity();
+        flow_max = -std::numeric_limits<float>::infinity();
+        for (std::size_t y = 0U; y < flow_height_; ++y) {
+            for (std::size_t x = 0U; x < flow_width_; ++x) {
+                const std::size_t source =
+                    (y * flow_width_ + x) * 4U;
+                const float flow_x = flow_rgba_scratch[source];
+                const float flow_y = flow_rgba_scratch[source + 1U];
+                if (!std::isfinite(flow_x) || !std::isfinite(flow_y)) {
+                    return Status::error(
+                        ErrorCode::unsupported,
+                        "PISFlowAi_Sep Metal 私有最终 flow 包含非有限值");
+                }
+                flow_min = std::min(flow_min, std::min(flow_x, flow_y));
+                flow_max = std::max(flow_max, std::max(flow_x, flow_y));
+            }
+        }
+        if (!std::isfinite(flow_min) || !std::isfinite(flow_max)) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "PISFlowAi_Sep Metal 私有最终 flow 为空");
+        }
+
+        const auto* thresholds = static_cast<const float*>(
+            runtime_.send<void*>(threshold_buffer, "contents"));
+        const auto* image_l = static_cast<const std::int32_t*>(
+            runtime_.send<void*>(image_l_boundary_buffer, "contents"));
+        const auto* image_r = static_cast<const std::int32_t*>(
+            runtime_.send<void*>(image_r_boundary_buffer, "contents"));
+        const auto* seam = static_cast<const std::int32_t*>(
+            runtime_.send<void*>(blend_seam_buffer, "contents"));
+        const std::int32_t last_row =
+            static_cast<std::int32_t>(core_seam_height_ - 1U);
+        const std::int32_t end_row =
+            static_cast<std::int32_t>(core_seam_height_);
+        for (std::size_t x = 0U; x < options_.seam_width; ++x) {
+            if (!std::isfinite(thresholds[x]) || thresholds[x] < 0.0F ||
+                image_l[x] < 0 || image_l[x] > last_row ||
+                image_r[x] < 0 || image_r[x] > end_row || seam[x] < 0 ||
+                seam[x] > last_row) {
+                return Status::error(
+                    ErrorCode::unsupported,
+                    "PISFlowAi_Sep Metal 私有 threshold/boundary/seam 数值越界");
+            }
+        }
+        return Status::success();
+    }
+
     void* makeTexture(std::uint64_t pixel_format,
                       std::size_t width,
                       std::size_t height,
@@ -2122,6 +3037,14 @@ private:
     void resetUnlocked() noexcept {
         configuration_generation_.advance();
 #if defined(__APPLE__) && defined(__aarch64__)
+        if (borrowed_fence_ != nullptr) {
+            runtime_.send<void>(borrowed_fence_, "release");
+            borrowed_fence_ = nullptr;
+        }
+        if (borrowed_flow_texture_ != nullptr) {
+            runtime_.send<void>(borrowed_flow_texture_, "release");
+            borrowed_flow_texture_ = nullptr;
+        }
         if (stitcher_ != nullptr) {
             runtime_.send<void>(stitcher_, "release");
             stitcher_ = nullptr;
@@ -2173,6 +3096,8 @@ private:
     void* device_ = nullptr;
     void* command_queue_ = nullptr;
     void* stitcher_ = nullptr;
+    void* borrowed_flow_texture_ = nullptr;
+    void* borrowed_fence_ = nullptr;
     CvMetalTextureGetTexture cv_metal_texture_get_texture_ = nullptr;
     bool owns_runtime_slot_ = false;
 #endif
@@ -2227,6 +3152,33 @@ DjiPisFlowAiSepHost::stitchAtConfigurationGeneration(
     }
     return impl_->stitch(
         upper, lower, options, true, expected_generation);
+}
+
+Result<DjiPisFlowAiSepMetalResult> DjiPisFlowAiSepHost::stitchMetal(
+    const MetalBgra8UnormFrame& upper,
+    const MetalBgra8UnormFrame& lower,
+    MetalBgra8UnormFrame& output,
+    DjiPisFlowAiSepMetalFrameOptions options) {
+    if (!impl_) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "PISFlowAi_Sep Host 已被移动且尚未重新初始化");
+    }
+    return impl_->stitchMetal(upper, lower, output, options, false, 0U);
+}
+
+Result<DjiPisFlowAiSepMetalResult>
+DjiPisFlowAiSepHost::stitchMetalAtConfigurationGeneration(
+    const MetalBgra8UnormFrame& upper,
+    const MetalBgra8UnormFrame& lower,
+    MetalBgra8UnormFrame& output,
+    std::uint64_t expected_generation,
+    DjiPisFlowAiSepMetalFrameOptions options) {
+    if (!impl_) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "PISFlowAi_Sep Host 已被移动且尚未重新初始化");
+    }
+    return impl_->stitchMetal(
+        upper, lower, output, options, true, expected_generation);
 }
 
 Status DjiPisFlowAiSepHost::resetTemporalState() {

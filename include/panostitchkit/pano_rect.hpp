@@ -117,6 +117,21 @@ Result<DjiPanoRectBgra8Pair> renderDjiPanoRectCpuMeshBgra8(
     const ConstRgba16FloatImageView& master,
     const ConstRgba16FloatImageView& slave);
 
+// 与 renderDjiPanoRectCpuMeshBgra8 使用完全相同的全幅 raster 坐标和采样
+// 语义，但只分配并渲染 [first_row, first_row + row_count) 行。返回图像高度为
+// row_count，局部第 0 行仍对应全幅 first_row。该入口用于产品只消费中央 seam
+// 的路径，避免先生成两张完整 8K MRT 再建立裁剪视图；它不是改变投影或 seam
+// 坐标的近似优化。row_count 必须非零且所选区间不得超过 output_height。
+Result<DjiPanoRectBgra8Pair> renderDjiPanoRectCpuMeshBgra8Rows(
+    const DjiEisDualCameraCpuMesh& mesh,
+    const DjiPanoRectMaskPair& masks,
+    std::size_t output_width,
+    std::size_t output_height,
+    std::size_t first_row,
+    std::size_t row_count,
+    const ConstRgba16FloatImageView& master,
+    const ConstRgba16FloatImageView& slave);
+
 // 条件 16UI 实验路径：复现 CPU mask fragment 的两张 uint16 MRT。
 // camera 0/master 写 lower，camera 1/slave 写 upper；RGB 用同一插值 UV
 // 采原始 ushort，alpha 单独取默认 mask.r，绝不预乘 RGB。该 API
