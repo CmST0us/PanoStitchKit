@@ -1,0 +1,554 @@
+#include "panostitchkit/hevc_mp4_muxer.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <sstream>
+#include <utility>
+#include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "panostitchkit/hevc_configuration.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavcodec/packet.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/common.h>
+#include <libavutil/error.h>
+#include <libavutil/mem.h>
+#include <libavutil/pixfmt.h>
+}
+
+namespace panostitchkit {
+namespace {
+
+constexpr std::size_t kMaximumSampleSize = 512U * 1024U * 1024U;
+
+bool pathEntryExists(const std::string& path) noexcept {
+    struct stat info {};
+    return ::lstat(path.c_str(), &info) == 0;
+}
+
+Status errnoStatus(const char* operation, int error_number) {
+    std::ostringstream message;
+    message << operation << " 失败（errno " << error_number << "）："
+            << std::strerror(error_number);
+    return Status::error(ErrorCode::io_error, message.str());
+}
+
+Result<std::string> createTemporaryOutput(const std::string& output_path) {
+    const std::filesystem::path target(output_path);
+    const std::string filename = target.filename().string();
+    if (filename.empty() || filename == "." || filename == "..") {
+        return Status::error(ErrorCode::invalid_argument,
+                             "MP4 输出路径必须包含普通文件名");
+    }
+    const std::filesystem::path parent = target.has_parent_path()
+        ? target.parent_path()
+        : std::filesystem::path(".");
+    std::string pattern =
+        (parent / ("." + filename + ".panostitchkit-XXXXXX")).string();
+    std::vector<char> writable(pattern.begin(), pattern.end());
+    writable.push_back('\0');
+    const int descriptor = ::mkstemp(writable.data());
+    if (descriptor < 0) {
+        return errnoStatus("在目标目录创建 MP4 临时文件", errno);
+    }
+    const std::string created(writable.data());
+    if (::close(descriptor) != 0) {
+        const int close_error = errno;
+        ::unlink(created.c_str());
+        return errnoStatus("关闭 MP4 临时文件描述符", close_error);
+    }
+    return created;
+}
+
+Status ffmpegStatus(const char* operation, int code) {
+    char detail[AV_ERROR_MAX_STRING_SIZE]{};
+    av_strerror(code, detail, sizeof(detail));
+    std::ostringstream message;
+    message << operation << " 失败（FFmpeg " << code << "）：" << detail;
+    return Status::error(ErrorCode::io_error, message.str());
+}
+
+bool sameColor(const VideoColorInfo& left,
+               const VideoColorInfo& right) noexcept {
+    return left.primaries == right.primaries &&
+           left.transfer == right.transfer && left.matrix == right.matrix;
+}
+
+bool sameParameterSets(const HevcParameterSets& left,
+                       const HevcParameterSets& right) noexcept {
+    return left.nal_length_size == right.nal_length_size &&
+           left.vps == right.vps && left.sps == right.sps &&
+           left.pps == right.pps;
+}
+
+bool main10ProfileCompatible(
+    const HevcDecoderConfigurationRecord& configuration) noexcept {
+    constexpr std::uint32_t kMain10ProfileIdc = 2U;
+    const bool compatibility =
+        (configuration.profile_compatibility_flags &
+         (1U << (31U - kMain10ProfileIdc))) != 0U;
+    return configuration.profile_idc == kMain10ProfileIdc || compatibility;
+}
+
+Status validateConfig(const HevcMp4MuxerConfig& config) {
+    if (config.output_path.empty()) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "MP4 输出路径不能为空");
+    }
+    if (config.output_path.find("://") != std::string::npos) {
+        return Status::error(ErrorCode::unsupported,
+                             "MP4 mux 第一版只允许本地文件路径");
+    }
+    if (!config.overwrite_existing && pathEntryExists(config.output_path)) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "MP4 输出路径已存在；必须显式允许原子覆盖");
+    }
+    if (config.width == 0U || config.height == 0U ||
+        (config.width % 2U) != 0U || (config.height % 2U) != 0U ||
+        config.width >
+            static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
+        config.height >
+            static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "MP4 视频宽高必须为 int 范围内的非零偶数");
+    }
+    if (!config.time_base.valid() || !config.frame_rate.valid()) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "MP4 time_base/frame_rate 必须为正有理数");
+    }
+    if (std::gcd(config.time_base.numerator,
+                 config.time_base.denominator) != 1 ||
+        std::gcd(config.frame_rate.numerator,
+                 config.frame_rate.denominator) != 1) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "MP4 time_base/frame_rate 必须使用最简分数");
+    }
+    const VideoColorInfo required_color;
+    if (config.pixel_format != VideoToolboxPixelFormat::p010_video_range ||
+        !sameColor(config.color, required_color)) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "MP4 mux 第一版只接受 P010 video-range 与 BT.709 色彩标签");
+    }
+    return Status::success();
+}
+
+Result<std::int64_t> exactTicks(VideoCodecTime time,
+                                const HevcMp4Rational& time_base,
+                                const char* label) {
+    if (!time.valid()) {
+        return Status::error(ErrorCode::invalid_argument,
+                             std::string(label) + " 缺失");
+    }
+    const __int128 numerator =
+        static_cast<__int128>(time.value) * time_base.denominator;
+    const __int128 denominator =
+        static_cast<__int128>(time.timescale) * time_base.numerator;
+    if (denominator <= 0 || numerator % denominator != 0) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            std::string(label) + " 无法无损换算到配置的 MP4 time_base");
+    }
+    const __int128 ticks = numerator / denominator;
+    if (ticks < std::numeric_limits<std::int64_t>::min() ||
+        ticks > std::numeric_limits<std::int64_t>::max()) {
+        return Status::error(ErrorCode::out_of_bounds,
+                             std::string(label) + " 换算后超过 int64");
+    }
+    return static_cast<std::int64_t>(ticks);
+}
+
+Result<bool> accessUnitHasIrap(const std::vector<std::uint8_t>& data) {
+    Status validation = validateLengthPrefixedHevcAccessUnit(data, 4U);
+    if (!validation) return validation;
+    bool found_irap = false;
+    std::size_t offset = 0U;
+    while (offset < data.size()) {
+        const std::uint32_t nal_size =
+            (static_cast<std::uint32_t>(data[offset]) << 24U) |
+            (static_cast<std::uint32_t>(data[offset + 1U]) << 16U) |
+            (static_cast<std::uint32_t>(data[offset + 2U]) << 8U) |
+            static_cast<std::uint32_t>(data[offset + 3U]);
+        offset += 4U;
+        const std::uint8_t nal_type =
+            static_cast<std::uint8_t>((data[offset] >> 1U) & 0x3fU);
+        if (nal_type >= 16U && nal_type <= 23U) found_irap = true;
+        offset += nal_size;
+    }
+    return found_irap;
+}
+
+Result<HevcDecoderConfigurationRecord> validateDecoderConfiguration(
+    const std::vector<std::uint8_t>& bytes) {
+    auto parsed = parseHevcDecoderConfigurationRecord(bytes);
+    if (!parsed) return parsed.status();
+    if (!main10ProfileCompatible(parsed.value()) ||
+        parsed.value().chroma_format_idc != 1U ||
+        parsed.value().bit_depth_luma_minus8 != 2U ||
+        parsed.value().bit_depth_chroma_minus8 != 2U ||
+        parsed.value().nal_length_size != 4U) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "MP4 hvcC 必须为 Main10 4:2:0 10-bit/4-byte NAL length");
+    }
+    auto sets = extractHevcParameterSets(parsed.value());
+    if (!sets) return sets.status();
+    return std::move(parsed).value();
+}
+
+}  // namespace
+
+struct HevcMp4Muxer::Impl {
+    explicit Impl(HevcMp4MuxerConfig value) : config(std::move(value)) {}
+
+    ~Impl() {
+        cleanup();
+    }
+
+    Status abort(Status status) {
+        if (!failed) {
+            failure_status = std::move(status);
+            failed = true;
+        }
+        cleanup();
+        return failure_status;
+    }
+
+    void cleanup() noexcept {
+        if (format != nullptr && format->pb != nullptr) {
+            avio_closep(&format->pb);
+        }
+        if (format != nullptr) {
+            avformat_free_context(format);
+            format = nullptr;
+            stream = nullptr;
+        }
+        if (!temporary_path.empty()) {
+            std::remove(temporary_path.c_str());
+            temporary_path.clear();
+        }
+    }
+
+    Status commitOutput() {
+        if (temporary_path.empty()) {
+            return Status::error(ErrorCode::io_error,
+                                 "MP4 临时输出路径为空，无法提交");
+        }
+        if (config.overwrite_existing) {
+            if (::rename(temporary_path.c_str(), config.output_path.c_str()) !=
+                0) {
+                return errnoStatus("原子替换 MP4 输出", errno);
+            }
+            temporary_path.clear();
+            return Status::success();
+        }
+
+        // 临时文件位于目标目录，因此 link+unlink 不跨文件系统。link 在目标已
+        // 存在时以 EEXIST 失败，提供没有检查/打开竞态的 no-replace 提交语义。
+        if (::link(temporary_path.c_str(), config.output_path.c_str()) != 0) {
+            return errnoStatus("原子提交未覆盖 MP4 输出", errno);
+        }
+        if (::unlink(temporary_path.c_str()) == 0) {
+            temporary_path.clear();
+        }
+        return Status::success();
+    }
+
+    Status initializeOutput(
+        const std::vector<std::uint8_t>& decoder_configuration,
+        const HevcDecoderConfigurationRecord& parsed) {
+        auto temporary = createTemporaryOutput(config.output_path);
+        if (!temporary) return abort(temporary.status());
+        temporary_path = std::move(temporary).value();
+
+        int result = avformat_alloc_output_context2(
+            &format, nullptr, "mp4", config.output_path.c_str());
+        if (result < 0 || format == nullptr) {
+            return abort(ffmpegStatus("创建 MP4 output context", result));
+        }
+        if (format->oformat == nullptr ||
+            (format->oformat->flags & AVFMT_NOFILE) != 0) {
+            return abort(Status::error(
+                ErrorCode::unsupported,
+                "FFmpeg 没有返回普通文件型 MP4 muxer"));
+        }
+        format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
+
+        stream = avformat_new_stream(format, nullptr);
+        if (stream == nullptr || stream->codecpar == nullptr) {
+            return abort(Status::error(ErrorCode::io_error,
+                                       "无法创建 MP4 HEVC stream"));
+        }
+        stream->time_base =
+            AVRational{config.time_base.numerator,
+                       config.time_base.denominator};
+        stream->r_frame_rate =
+            AVRational{config.frame_rate.numerator,
+                       config.frame_rate.denominator};
+        stream->avg_frame_rate = stream->r_frame_rate;
+        stream->sample_aspect_ratio = AVRational{1, 1};
+
+        AVCodecParameters* parameters = stream->codecpar;
+        parameters->codec_type = AVMEDIA_TYPE_VIDEO;
+        parameters->codec_id = AV_CODEC_ID_HEVC;
+        parameters->codec_tag = MKTAG('h', 'v', 'c', '1');
+        parameters->format = AV_PIX_FMT_P010LE;
+        parameters->profile = AV_PROFILE_HEVC_MAIN_10;
+        parameters->level = parsed.level_idc;
+        parameters->width = static_cast<int>(config.width);
+        parameters->height = static_cast<int>(config.height);
+        parameters->sample_aspect_ratio = AVRational{1, 1};
+        parameters->framerate = stream->r_frame_rate;
+        parameters->field_order = AV_FIELD_PROGRESSIVE;
+        parameters->bits_per_raw_sample = 10;
+        parameters->color_range = AVCOL_RANGE_MPEG;
+        parameters->color_primaries = AVCOL_PRI_BT709;
+        parameters->color_trc = AVCOL_TRC_BT709;
+        parameters->color_space = AVCOL_SPC_BT709;
+        parameters->chroma_location = AVCHROMA_LOC_LEFT;
+
+        if (decoder_configuration.size() >
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) -
+                AV_INPUT_BUFFER_PADDING_SIZE) {
+            return abort(Status::error(ErrorCode::out_of_bounds,
+                                       "MP4 hvcC 超过 FFmpeg int 范围"));
+        }
+        parameters->extradata = static_cast<std::uint8_t*>(av_mallocz(
+            decoder_configuration.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (parameters->extradata == nullptr) {
+            return abort(Status::error(ErrorCode::io_error,
+                                       "无法分配 MP4 hvcC extradata"));
+        }
+        std::memcpy(parameters->extradata, decoder_configuration.data(),
+                    decoder_configuration.size());
+        parameters->extradata_size =
+            static_cast<int>(decoder_configuration.size());
+
+        result = avio_open(&format->pb, temporary_path.c_str(),
+                           AVIO_FLAG_WRITE);
+        if (result < 0) {
+            return abort(ffmpegStatus("打开 MP4 输出文件", result));
+        }
+        result = avformat_write_header(format, nullptr);
+        if (result < 0) {
+            return abort(ffmpegStatus("写 MP4 header", result));
+        }
+        header_written = true;
+        if (stream->time_base.num != config.time_base.numerator ||
+            stream->time_base.den != config.time_base.denominator ||
+            parameters->codec_tag != MKTAG('h', 'v', 'c', '1')) {
+            return abort(Status::error(
+                ErrorCode::unsupported,
+                "MP4 muxer 改写了显式 time_base 或 hvc1 sample entry"));
+        }
+        return Status::success();
+    }
+
+    HevcMp4MuxerConfig config;
+    AVFormatContext* format = nullptr;
+    AVStream* stream = nullptr;
+    std::vector<std::uint8_t> decoder_configuration;
+    HevcParameterSets parameter_sets;
+    std::optional<std::int64_t> last_dts;
+    std::size_t sample_count = 0U;
+    std::string temporary_path;
+    bool header_written = false;
+    bool is_finished = false;
+    bool failed = false;
+    Status failure_status = Status::success();
+};
+
+bool ffmpegHevcMp4MuxAvailable() noexcept { return true; }
+
+HevcMp4Muxer::HevcMp4Muxer(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+HevcMp4Muxer::~HevcMp4Muxer() = default;
+HevcMp4Muxer::HevcMp4Muxer(HevcMp4Muxer&&) noexcept = default;
+HevcMp4Muxer& HevcMp4Muxer::operator=(HevcMp4Muxer&&) noexcept = default;
+
+Result<std::unique_ptr<HevcMp4Muxer>> HevcMp4Muxer::create(
+    const HevcMp4MuxerConfig& config) {
+    Status validation = validateConfig(config);
+    if (!validation) return validation;
+    return std::unique_ptr<HevcMp4Muxer>(
+        new HevcMp4Muxer(std::make_unique<Impl>(config)));
+}
+
+Status HevcMp4Muxer::writeSample(const EncodedVideoSample& sample) {
+    if (impl_ == nullptr) {
+        return Status::error(ErrorCode::invalid_argument, "MP4 muxer 为空");
+    }
+    if (impl_->failed) return impl_->failure_status;
+    if (impl_->is_finished) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "MP4 muxer 已经 finish");
+    }
+    if (sample.data.empty() || sample.data.size() > kMaximumSampleSize ||
+        sample.data.size() >
+            static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return impl_->abort(Status::error(
+            ErrorCode::out_of_bounds,
+            "HEVC access unit 为空、超过 512 MiB 或超过 FFmpeg int 范围"));
+    }
+    auto has_irap = accessUnitHasIrap(sample.data);
+    if (!has_irap) return impl_->abort(has_irap.status());
+    if (sample.keyframe != has_irap.value()) {
+        return impl_->abort(Status::error(
+            ErrorCode::invalid_format,
+            "HEVC keyframe 标志与 access unit 的 IRAP NAL 不一致"));
+    }
+    if (!sample.keyframe &&
+        (sample.parameter_sets.has_value() ||
+         sample.decoder_configuration_record.has_value())) {
+        return impl_->abort(Status::error(
+            ErrorCode::invalid_format,
+            "非同步样本不应携带 VPS/SPS/PPS 或 hvcC 配置"));
+    }
+
+    auto pts = exactTicks(sample.pts, impl_->config.time_base, "PTS");
+    if (!pts) return impl_->abort(pts.status());
+    auto dts = exactTicks(sample.dts, impl_->config.time_base, "DTS");
+    if (!dts) return impl_->abort(dts.status());
+    auto duration =
+        exactTicks(sample.duration, impl_->config.time_base, "duration");
+    if (!duration) return impl_->abort(duration.status());
+    if (duration.value() <= 0) {
+        return impl_->abort(Status::error(ErrorCode::invalid_argument,
+                                          "MP4 sample duration 必须大于零"));
+    }
+    if (impl_->last_dts.has_value() && dts.value() <= *impl_->last_dts) {
+        return impl_->abort(Status::error(
+            ErrorCode::invalid_argument,
+            "MP4 sample DTS 必须按 stream time_base 严格递增"));
+    }
+
+    if (impl_->sample_count == 0U) {
+        if (!sample.keyframe ||
+            !sample.decoder_configuration_record.has_value()) {
+            return impl_->abort(Status::error(
+                ErrorCode::invalid_format,
+                "MP4 首样本必须是携带完整 hvcC 的同步帧"));
+        }
+        auto parsed = validateDecoderConfiguration(
+            *sample.decoder_configuration_record);
+        if (!parsed) return impl_->abort(parsed.status());
+        auto parameter_sets = extractHevcParameterSets(parsed.value());
+        if (!parameter_sets) return impl_->abort(parameter_sets.status());
+        if (sample.parameter_sets.has_value() &&
+            !sameParameterSets(*sample.parameter_sets,
+                               parameter_sets.value())) {
+            return impl_->abort(Status::error(
+                ErrorCode::invalid_format,
+                "首同步样本的 VPS/SPS/PPS 与完整 hvcC 不一致"));
+        }
+        impl_->decoder_configuration =
+            *sample.decoder_configuration_record;
+        impl_->parameter_sets = std::move(parameter_sets).value();
+        Status initialization = impl_->initializeOutput(
+            impl_->decoder_configuration, parsed.value());
+        if (!initialization) return initialization;
+    } else {
+        if (sample.decoder_configuration_record.has_value()) {
+            auto parsed = validateDecoderConfiguration(
+                *sample.decoder_configuration_record);
+            if (!parsed) return impl_->abort(parsed.status());
+            if (*sample.decoder_configuration_record !=
+                impl_->decoder_configuration) {
+                return impl_->abort(Status::error(
+                    ErrorCode::invalid_format,
+                    "视频中途出现不同的 hvcC 配置"));
+            }
+        }
+        if (sample.parameter_sets.has_value() &&
+            !sameParameterSets(*sample.parameter_sets,
+                               impl_->parameter_sets)) {
+            return impl_->abort(Status::error(
+                ErrorCode::invalid_format,
+                "视频中途出现不同的 VPS/SPS/PPS"));
+        }
+    }
+
+    AVPacket* packet = av_packet_alloc();
+    if (packet == nullptr) {
+        return impl_->abort(Status::error(ErrorCode::io_error,
+                                          "无法分配 MP4 AVPacket"));
+    }
+    const int allocation = av_new_packet(
+        packet, static_cast<int>(sample.data.size()));
+    if (allocation < 0) {
+        av_packet_free(&packet);
+        return impl_->abort(ffmpegStatus("分配 MP4 packet payload", allocation));
+    }
+    std::memcpy(packet->data, sample.data.data(), sample.data.size());
+    packet->stream_index = impl_->stream->index;
+    packet->pts = pts.value();
+    packet->dts = dts.value();
+    packet->duration = duration.value();
+    packet->time_base = impl_->stream->time_base;
+    packet->pos = -1;
+    if (sample.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
+
+    const int write_result = av_write_frame(impl_->format, packet);
+    av_packet_free(&packet);
+    if (write_result < 0) {
+        return impl_->abort(ffmpegStatus("写 MP4 HEVC packet", write_result));
+    }
+    impl_->last_dts = dts.value();
+    ++impl_->sample_count;
+    return Status::success();
+}
+
+Status HevcMp4Muxer::finish() {
+    if (impl_ == nullptr) {
+        return Status::error(ErrorCode::invalid_argument, "MP4 muxer 为空");
+    }
+    if (impl_->failed) return impl_->failure_status;
+    if (impl_->is_finished) return Status::success();
+    if (!impl_->header_written || impl_->sample_count == 0U ||
+        impl_->format == nullptr) {
+        return impl_->abort(Status::error(ErrorCode::invalid_argument,
+                                          "空 MP4 不能 finish"));
+    }
+
+    const int trailer_result = av_write_trailer(impl_->format);
+    if (trailer_result < 0) {
+        return impl_->abort(ffmpegStatus("写 MP4 trailer", trailer_result));
+    }
+    int close_result = 0;
+    if (impl_->format->pb != nullptr) {
+        close_result = avio_closep(&impl_->format->pb);
+    }
+    avformat_free_context(impl_->format);
+    impl_->format = nullptr;
+    impl_->stream = nullptr;
+    if (close_result < 0) {
+        return impl_->abort(ffmpegStatus("关闭 MP4 输出文件", close_result));
+    }
+    const Status commit_status = impl_->commitOutput();
+    if (!commit_status) return impl_->abort(commit_status);
+    impl_->is_finished = true;
+    return Status::success();
+}
+
+std::size_t HevcMp4Muxer::sampleCount() const noexcept {
+    return impl_ != nullptr ? impl_->sample_count : 0U;
+}
+
+bool HevcMp4Muxer::finished() const noexcept {
+    return impl_ != nullptr && impl_->is_finished;
+}
+
+}  // namespace panostitchkit

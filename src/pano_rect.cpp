@@ -923,6 +923,26 @@ Result<DjiPanoRectBgra8Pair> renderDjiPanoRectCpuMeshBgra8(
     std::size_t output_height,
     const ConstRgba16FloatImageView& master,
     const ConstRgba16FloatImageView& slave) {
+    return renderDjiPanoRectCpuMeshBgra8Rows(
+        mesh,
+        masks,
+        output_width,
+        output_height,
+        0U,
+        output_height,
+        master,
+        slave);
+}
+
+Result<DjiPanoRectBgra8Pair> renderDjiPanoRectCpuMeshBgra8Rows(
+    const DjiEisDualCameraCpuMesh& mesh,
+    const DjiPanoRectMaskPair& masks,
+    std::size_t output_width,
+    std::size_t output_height,
+    std::size_t first_row,
+    std::size_t row_count,
+    const ConstRgba16FloatImageView& master,
+    const ConstRgba16FloatImageView& slave) {
     const Status master_status = master.validate();
     if (!master_status) return master_status;
     const Status slave_status = slave.validate();
@@ -936,24 +956,31 @@ Result<DjiPanoRectBgra8Pair> renderDjiPanoRectCpuMeshBgra8(
     const Status mask_1_status = validateMask(
         masks.camera_1_slave, "camera 1/slave mask");
     if (!mask_1_status) return mask_1_status;
+    if (row_count == 0U || first_row > output_height ||
+        row_count > output_height - first_row) {
+        return Status::error(
+            ErrorCode::out_of_bounds,
+            "ordinary PanoRect 行区间必须非空且位于完整输出高度内");
+    }
     auto lookup = buildRasterLookup(
         mesh.width, mesh.height, output_width, output_height);
     if (!lookup) return lookup.status();
 
     auto upper_allocated = Image::allocate(
-        output_width, output_height, PixelFormat::bgra8);
+        output_width, row_count, PixelFormat::bgra8);
     if (!upper_allocated) return upper_allocated.status();
     auto lower_allocated = Image::allocate(
-        output_width, output_height, PixelFormat::bgra8);
+        output_width, row_count, PixelFormat::bgra8);
     if (!lower_allocated) return lower_allocated.status();
     DjiPanoRectBgra8Pair output{
         std::move(upper_allocated).value(),
         std::move(lower_allocated).value()};
 
-    parallelForRows(output_height, [&](std::size_t begin, std::size_t end) {
-        for (std::size_t y = begin; y < end; ++y) {
-            const std::size_t row = lookup.value().y[y].cell;
-            const float ty = lookup.value().y[y].fraction;
+    parallelForRows(row_count, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t local_y = begin; local_y < end; ++local_y) {
+            const std::size_t full_y = first_row + local_y;
+            const std::size_t row = lookup.value().y[full_y].cell;
+            const float ty = lookup.value().y[full_y].fraction;
             for (std::size_t x = 0U; x < output_width; ++x) {
                 const std::size_t column = lookup.value().x[x].cell;
                 const float tx = lookup.value().x[x].fraction;
@@ -962,9 +989,9 @@ Result<DjiPanoRectBgra8Pair> renderDjiPanoRectCpuMeshBgra8(
                 const DjiPanoMeshTexCoord slave_uv = interpolateTexcoord(
                     mesh.slave, mesh.width, row, column, tx, ty);
                 std::uint8_t* upper = output.upper.pixels.data() +
-                    y * output.upper.row_stride + x * kChannels;
+                    local_y * output.upper.row_stride + x * kChannels;
                 std::uint8_t* lower = output.lower.pixels.data() +
-                    y * output.lower.row_stride + x * kChannels;
+                    local_y * output.lower.row_stride + x * kChannels;
                 float sampled[kChannels]{};
                 if (slave_uv.u >= 0.0F && slave_uv.u <= 1.0F &&
                     slave_uv.v >= 0.0F && slave_uv.v <= 1.0F) {

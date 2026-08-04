@@ -844,6 +844,8 @@ Result<DjiEisRuntimeFrameMatrices> DjiEisRuntimeHost::matrices(
         direction_label = "EisGetMatrixForDirection";
     }
     if (direction_values == nullptr) {
+        // 私有 Runtime 可能已经推进时域状态；失败后禁止以相同帧号重试。
+        impl_->initialized = false;
         return Status::error(ErrorCode::unsupported,
                              std::string(direction_label) + " 返回空指针");
     }
@@ -862,6 +864,7 @@ Result<DjiEisRuntimeFrameMatrices> DjiEisRuntimeHost::matrices(
         timestamp,
         0);
     if (horizontal_values == nullptr) {
+        impl_->initialized = false;
         return Status::error(ErrorCode::unsupported,
                              "EisGetMatrixForEisAndHorizontal 返回空指针");
     }
@@ -871,6 +874,7 @@ Result<DjiEisRuntimeFrameMatrices> DjiEisRuntimeHost::matrices(
     if (!finiteMatrix(output.direction_lock) ||
         !finiteMatrix(output.eis_and_horizontal) ||
         !finiteMatrix(output.studio_view)) {
+        impl_->initialized = false;
         return Status::error(ErrorCode::invalid_format,
                              "DJI EIS runtime 返回非有限矩阵");
     }

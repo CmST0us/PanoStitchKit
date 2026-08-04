@@ -13,6 +13,12 @@ PanoStitchKit 是面向 DJI Studio 1.1.45（build 26798）的 C++17 全景拼接
 
 ## 当前能力与边界
 
+- 已提供 OQ101 ordinary Main10 的公开有状态入口
+  `DjiOq101Main10Stitcher`，以及一条可直接处理 OSV 的 macOS
+  原生链：FFmpeg/libavformat 只做容器 demux/mux，双路 HEVC Main10
+  由 VideoToolbox 强制硬解，P010 通过 Metal 常驻纹理进入拼接/
+  增稳，最终由 VideoToolbox 硬编并原子提交 video-only MP4。
+  当前不处理音频，也不声称已达到 8K30 实时。
 - 已恢复 DNG/BigTIFF、DJI XMP、经典 ISO BMFF `djmd`/`xtmd` 和已观察到的
   ProductMeta 布局，并提供姿态、标定、曝光和滚动快门时序。
 - 已恢复静态 f-theta 重映射、传统 `PISFlowAB`、普通 `PISFlowAi`、动态 seam、
@@ -91,6 +97,13 @@ make verify-dji-resources
 ./build/pano_inspect /path/to/clip.mp4
 ```
 
+OSV demux 和 HEVC MP4 mux 分别受
+`PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX` 与
+`PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX` 控制；两者默认打开，并可独立
+关闭以验证无 FFmpeg 容器能力时的库构建。Apple 原生视频链还依赖
+Metal、CoreVideo、CoreMedia 和 VideoToolbox；不会在硬件不可用时静默
+退回软件编解码。
+
 CMake 使用方式：
 
 ```cmake
@@ -120,7 +133,48 @@ Host/loader 使用结束期间资源树不被并发替换。
 #include <panostitchkit/panostitchkit.hpp>
 ```
 
-### 静态 OSV 试跑工具
+### 推荐：原生 OQ101 Main10 硬件链
+
+`pano_stitch_dji_osv_main10` 是当前用于真实 OQ101 视频的参考集成入口：
+
+```sh
+./build/pano_stitch_dji_osv_main10 \
+  /absolute/path/input.OSV \
+  /absolute/path/output.mp4 \
+  --frames 300 \
+  --backend mnn \
+  --compute-backend metal \
+  --bitrate 170000000
+```
+
+该入口固定接受 Camera01/slave 与 Camera00/master 两路
+3840×3840、30000/1001、BT.709 limited P010，并要求两路 PTS 严格配对。
+当前 CLI 只接受 `PTS == DTS` 的无 B-frame 重排输入。输出为
+7680×3840 HEVC Main10 / `hvc1` / BT.709 limited 的单视频轨 MP4；
+不带音频。默认拒绝覆盖已有路径；`--overwrite` 也只在全部成功后
+原子替换目标，失败时不破坏原文件。
+
+默认 GPU 链不把双眼完整 RGBA16Float 上传到另一个会话，不把
+PanoRect BGRA8 中央带读回 CPU，不重新上传 AI seam，也不把最终
+8K RGBA16Float 读回 CPU。`MetalRgba16FloatFrame` 和
+`MetalBgra8UnormFrame` 是 move-only lease：双眼 RGBA 池固定两槽，
+BGRA seam 池固定三槽（upper/lower/output），最终全景池固定两槽。
+池满会失败闭合，不覆盖在用纹理，也不逐帧扩容。每帧还审计四类
+大图边界计数：原图 RGBA16F 上传、最终 RGBA16F 读回、PanoRect
+BGRA8 读回、Cylinder seam BGRA8 上传；GPU 常驻入口中任一计数
+非零都会直接失败。
+
+2026-08-05 在 Apple M4 上对指定的 OQ101 真实素材跑完前 300 帧：
+10.010000 秒、HEVC Main10/`hvc1`、7680×3840、30000/1001、BT.709
+limited/chroma-left，两路硬解与一路硬编均已确认。端到端耗时
+19.018 秒（约 15.775 fps），峰值 RSS 418,889,728 bytes；相比同一代码的
+CPU-visible RGBA 边界基线，耗时降低 55.92%，峰值 RSS 降低 80.58%。
+优化前后两个最终输出 MP4 解码所得 300 帧 YUV420P10 的聚合 SHA-256 同为
+`4648d2bff4554fb2728bf4f6c6b131549fcd94adde46e8e40e1956cdd51e4af5`，
+即该调度/传输优化未改变视频帧。这是特定机器和素材的实测，不是
+8K30 SLA。
+
+### 兼容/诊断：静态 OSV 试跑工具
 
 `pano_stitch_dji_remap_stream` 用版本锁定的 `remap_0.bin`、`remap_1.bin`
 调用 SDK 的重映射接口，便于把双路 3840×3840 鱼眼视频试拼成 3840×1920
@@ -132,10 +186,10 @@ Host/loader 使用结束期间资源树不被并发替换。
     > panorama.rgba64le
 ```
 
-Main 10/P010 视频的集成顺序应为“解码器直接把 P010 转为 RGBA64LE → 本工具
+Main 10/P010 视频的旧裸帧诊断顺序为“解码器直接把 P010 转为 RGBA64LE → 本工具
 `--rgba16le` → 编码器直接写回 10-bit YUV/P010”；中间不能出现 BGRA8、
-`yuv420p` 或其他 8 位像素格式。视频解码、色彩矩阵/范围选择、球面方向校正、
-编码和音频复用仍由调用方负责。
+`yuv420p` 或其他 8 位像素格式。它不再是 OQ101 Main10 的推荐集成方式；
+视频解码、色彩矩阵/范围选择、编码和封装在该兼容工具外由调用方负责。
 
 该入口是使用 DJI 静态 rect remap 与 NovelLinear 融合的诊断工具，不读取逐帧
 `oq101` EIS，也不运行 MNN seam 模型；即使使用 RGBA16，它也不能被描述成
@@ -204,9 +258,10 @@ ffmpeg -hwaccel videotoolbox -i input.OSV \
 因此它不能单独证明 EIS 或 10-bit 已跑通，也不能把整条视频链宣称为 Studio
 逐像素 1:1。
 
-### 10.1 EIS + 普通并行 AI + ordinary half/Main10 基础链
+### 兼容/诊断：10.1 EIS + 普通并行 AI 裸帧链
 
-`pano_stitch_dji_eis_mnn_10bit_stream` 使用 Osmo 360 对应的 `10.1.0`、
+`pano_stitch_dji_eis_mnn_10bit_stream` 是保留的 CPU-visible 裸帧 oracle/
+兼容工具，使用 Osmo 360 对应的 `10.1.0`、
 parallel mask `0xff` 和 PISFlowAi_Sep。产品静态证据表明，profile bitdepth
 为 10 时 PanoContext 的像素格式是 `MTLPixelFormatRGBA16Float`，普通
 PanoRect 用 half shader 写出 BGRA8 seam，再交给固定 BGRA8 的
@@ -257,7 +312,8 @@ AI seam 仍按产品默认 `low_level_color_adjust=true`、`compensate=true`、
 不命中也不回退到近似拼接。这个失败闭合边界只覆盖资源和已知 ABI；
 工具与 Studio 端到端像素差异仍只能作为诊断，不能由子阶段测试推导为零。
 
-从双路 HEVC Main10 OSV 取前 150 帧并编码为 8K Main10 的完整示例如下。
+从双路 HEVC Main10 OSV 取前 150 帧并编码为 8K Main10 的旧裸帧
+诊断示例如下。生产参考应优先使用上文的原生 P010/GPU 常驻工具。
 裸 `rgba64le` 管道不携带色彩元数据，因此编码端必须明确把 RGB full-range
 转换回 BT.709 limited-range P010；只写 `format=p010le` 会丢失矩阵语义。
 
@@ -460,10 +516,17 @@ RGBA32Float 对齐场位于 `PISFlowAi_Sep` 私有 CVMetalTexture。Host 只在�
 framework 指纹后读取它，并同时读取 threshold、左右边界与逐列 seam。输出只包含
 `W×coreH`；它与同步 selector 的 cap 重建不是同一职责。
 
+`coreH` 只决定 AI seam 纹理高度。CPST 的 `ext_alpha_h` 与
+`edge_ext_alpha_h` 是两段彼此独立的一维 alpha 范围；Host 通过必填的
+`cpst_source_height` 接收后续 Cylinder 双目原图高度，在 selector 前按该上限
+预分配，并只校验两个高度不超过源图。不得把它们绑定到 `coreH` 或
+`seam_height_wide`；OQ101 主链传入固定输入高度 3840。
+
 Host 默认锁定正式 `use_dinfer=true`、加密 ordinary `model_a` 与 MNN fallback、
 RGBA/BGRA、crop ratio、low-level 属性和 789×394 RGBA16Float gamma ABI。
 显式 `use_dinfer=false` 仅作为研究入口，已验证会直接加载
-`abc023446689def0.bin`；流式工具对应 `--backend studio|mnn`，默认 `studio`。
+`abc023446689def0.bin`；流式工具对应 `--backend studio|mnn`，为了显式验收
+随包 `.bin`，CLI 默认 `mnn`；使用 `studio` 才复制正式 dInfer 优先路由。
 10.2.0 开启 NNColor 时还同时校验 `abc223406389def0.mlmodelc` 首选模型和
 `abc223406689def0.bin` fallback，避免只锁普通 AI 模型而漏掉可达分支。
 普通 `PISFlowAi_Sep` 实测不读取 SG/gamma，但 compensate/useLSC/DEVICE_TYPE 4
@@ -483,7 +546,15 @@ NNColor 仍进入第二阶段产品逻辑。10.1.0 BGRA 与 10.2.0 RGBA 首帧�
 小 width/core/flow，以及小于 960×96 core 的 10.2.0 NNColor。普通 AI Sep
 两阶段成功后状态可保持 `0x10`；Host 以 Metal FIFO 完成、`0x10` 存在且
 `0x20/0x80` 均不存在为成功边界，不再误套同步 selector 的 `0x40`。两种 Sep
-Host 都在 selector 前分配 CPU 读回缓冲，避免 OOM 发生在产品时序已经推进之后。
+CPU 诊断 API 在 selector 前分配所有 CPU 读回缓冲，避免 OOM 发生在
+产品时序已经推进之后。生产用 `stitchMetal()` 则直接借用同一
+Metal device 上的 upper/lower/output BGRA8Unorm texture，跨帧复用内部
+RGBA32Float flow texture 与 fence，同步返回同帧 CPST、状态、flow 范围和
+几何摘要。融合 seam 仍由调用方的 GPU lease 持有，不把 PanoRect 或 seam
+图像像素读回 CPU。为执行 fail-closed 有限值和越界校验，Host 会把私有
+480×48 flow 读入可复用 CPU scratch，并在 CPU 检查共享存储中的逐列
+threshold/boundary/seam 控制数据；这些控制面读取不计入四项大图传输计数，
+也不会作为完整 replay 公开返回。
 
 `PISFlowAi_Sep` 的 `need_crop=true` 样本在 build 26798 当前 Apple GPU 上出现过
 flow 越界诊断，尚无覆盖 ratio/方向/backend 的稳定矩阵，因此版本锁定 Host 暂时
@@ -530,9 +601,9 @@ RGBA16Uint RAW seam，输出跟随 RAW 几何；`useLSC` 在 build 26798 中不�
 DualStitcher 执行 `StepA → ai_compensateWarpedSeams → StepB`。两者只接受
 物理 BGRA8，RGBA8 不会被自动解释成 BGRA8。DJIStudio 主程序调用的三参数
 HighPrecision selector 固定 `useLSC=false`，所以 dispatcher 会忽略顶层
-`use_lsc`；四参数底层 selector 只保留给直接研究调用。当前沙箱已完成 ABI、
-资源和状态位验证，但无法创建 Metal device，尚不能把补偿控制流证据外推为所有
-真实素材的逐字节数值证明。初始化或运行失败时不得退回普通 CPU 算法。
+`use_lsc`；四参数底层 selector 只保留给直接研究调用。当前已完成 ABI、
+资源、状态位与 Metal 实机初始化验证，但尚不能把补偿控制流证据外推为
+所有真实素材的逐字节数值证明。初始化或运行失败时不得退回普通 CPU 算法。
 
 ## 增稳与 DirectionLock
 
@@ -587,8 +658,10 @@ BGRA8。
 ## 证据等级与兼容限制
 
 子阶段 oracle、固定哈希和反汇编控制流只能证明相应版本、路径和输入范围。
-仓库不分发 DJI 或用户源媒体，也不包含媒体解码、DNG 去马赛克、色彩管理、分片
-BMFF、加密/压缩 ProductMeta 或所有未观察产品 schema。没有以同一真实素材、
+仓库不分发 DJI 或用户源媒体。它已包含当前 OQ101 所需的 OSV 容器
+demux、HEVC Main10/P010 VideoToolbox 硬编解码、Metal BT.709 limited 转换
+与 video-only MP4 mux，但不包含音频处理/AV 复用、DNG 去马赛克、通用
+播放/转码、加密/压缩 ProductMeta 或所有未观察产品 schema。没有以同一真实素材、
 同一解码像素、标定、元数据、运行时开关和产品 extractor/composer 完成的黄金图
 比较，就不能把子阶段结果外推为整条拼接与增稳链逐像素 1:1。
 
