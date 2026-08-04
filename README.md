@@ -1,0 +1,599 @@
+# PanoStitchKit
+
+PanoStitchKit 是面向 DJI Studio 1.1.45（build 26798）的 C++17 全景拼接与
+增稳兼容实现。项目以反汇编、运行时探针和数值 oracle 为依据；“已对齐”只表示
+相应子阶段在已记录输入上通过了对应验收，不表示整套应用对所有设备、素材和模式
+都已被证明逐像素一致。
+
+可移植 CPU 算法不链接 DJI framework 或 MNN。HighPrecision、PISFlowAiAB、
+并行 Sep、traditional 完整 selector 和 Raw 诊断 Host 与 CPU 实现明确隔离：
+它们只在 macOS arm64 上加载且 SHA-256 与 DJI Studio 1.1.45 一致的私有运行
+资源。framework、dylib 与 framework 实际使用的 metallib 仍须显式提供；模型、
+配置、标定、蒙版和 remap 已按版本锁定在仓库资源包中，也可由调用方显式覆盖。
+
+## 当前能力与边界
+
+- 已恢复 DNG/BigTIFF、DJI XMP、经典 ISO BMFF `djmd`/`xtmd` 和已观察到的
+  ProductMeta 布局，并提供姿态、标定、曝光和滚动快门时序。
+- 已恢复静态 f-theta 重映射、传统 `PISFlowAB`、普通 `PISFlowAi`、动态 seam、
+  光流 warp、曝光补偿和产品融合内核。
+- 新增独立 `RGBA16` 便携重映射/线性融合通路；10-bit/12-bit 解码码值从输入、
+  双线性采样、增益、融合到输出均不经过 8-bit `Image`。
+- 已恢复 EIS `getSliceRotations`、默认 `EisGetMatrixForDirection` 全局方向分支，
+  以及显式 DirectionLock 的 `panoramic=0` 和 `hyperlapse=3` 两套有状态算法。
+- 已恢复 Pano sphere/rect CPU 网格、`remap_0.bin`/`remap_1.bin` 的固定点解码与
+  rect GridInt/CSV 构建、LensType 0/1/2/3 的双相机射线、CamLensType 5/8
+  texture-coordinate mesh、温度状态、PanoRect 的 8 字节 padding 参数与产品
+  mask00/mask01 文件名选择，以及 Pano rolling 的整数索引 1/3 轮迭代、level-2
+  静态 cache 与 VideoMode 4 强制层级；OQ101 的条件 16UI 子链，以及 ordinary
+  Main10 的 RGBA16Float PanoRect、BGRA8 AI seam、带 CPST 颜色校正的
+  cylinder 和全局旋转消费链也已接入。`PISFlowAi_Sep` 每帧读取并严格校验
+  `getCpstFactorsResult` 的 7 路纹理数据；factor/alpha/edge 的分支和 YCrCb
+  公式已在直接 Metal 8×16 fixture 上实现 512/512 个 half 位型一致。
+  独立连续相位 derolling 不是该 Pano rolling 正式入口；上述子阶段验收也不
+  等同于整套 Studio 解码、色彩管理和编码结果逐像素 1:1。
+- `SunGlarePass` 在三组固定 GPU oracle 上的上下图和 gamma 均逐字节一致；
+  传统 simple/dynamic 的 `PISFlowAB::calcSunGlare` 宿主控制流也已接入，
+  包括抗锯齿 low、simple 正常档、dynamic 低档以及“SG 前 low 估流、SG 后
+  full image warp”的不可交换顺序。
+- 普通 `PISFlowAi` 与 `product_version == "53.0.0"` 使用的独立
+  `PISFlowAiAB` 不是同一个后端。后者已有版本锁定的 MNN runtime Host；
+  分派器绝不会用普通 AI 静默替代，Host 或资源不可用时返回明确错误。
+- HighPrecision 已提供版本锁定的两种 runtime Host，只支持产品发布的
+  `3840×384`、`6000×600`、`7680×768` BGRA8 seam；完整 Host 会按产品执行
+  `StepA → 可选 AI 补偿 → StepB`。Studio 应用层固定忽略 HighPrecision 的
+  `use_lsc`，外部曝光增益不能插入该链。
+- `00.1.0`/`10.1.0`/`10.2.0` 的并行 dynamic 与 ordinary AI 分别已有
+  `PISFlowAB_Sep`、`PISFlowAi_Sep` 两阶段 Host。framework 虽保留
+  `PISFlowAiAB_Sep`，但主程序并行白名单明确排除 `53.0.0`，所以正式分发继续走
+  同步 `PISFlowAiAB`；不能把这个私有不可达类当成“漏接”后挂进 dispatcher。
+- 非并行 dynamic 与 DEVICE_TYPE 2/4 ordinary AI 已有完整 traditional selector
+  Host，能够把 `useLSC`、Compensator apply 和 NNColor 分支交给产品运行时执行。
+- type 5 的四 seam Raw ABI、格式、几何、状态位及原包失败边界已锁定；随包
+  Raw 模型与产品固定解包协议不兼容，因此正式 Host 会安全返回 `unsupported`，
+  不能把研究派生模型描述成可发布的 Raw 拼接实现。
+
+### 已提取 seam 的接口边界
+
+DJI Studio 的正式图像路径可简化为：
+
+```text
+原始鱼眼 -> PanoRectPass（CSV/EIS mesh、mask、逐帧纹理坐标）
+          -> 两张已提取 seam -> 拼接内核
+          -> PanoSpherePass（原图、seam、EIS/matrix/gamma）-> 全景
+```
+
+本库的 `stitchDjiSimpleSeams`、`stitchDjiSeamsWithDjiPisFlow`、
+`stitchDjiSeamsWithDjiPisFlowAi`、`stitchDjiHighPrecisionSeams`、
+`stitchDjiHighPrecisionSeamsWithCompensation` 和
+`stitchExtractedDjiSeamsWithDjiStudioDispatch` 均以“两张已经由产品提取的 seam”
+为职责边界；每个后端是否达到逐字节或数值 oracle，以后文各自证据为准，不能
+由这个接口边界自动推导。最后一个入口可通过版本锁定 Host 分派 53.0.0 的
+PISFlowAiAB、HighPrecision、traditional selector 和已支持的并行 Sep 路径。
+四 seam `DjiRawStitcherHost` 是独立直接 API，不适配两 seam dispatcher。
+
+`stitchDualFisheyeWithDjiPisFlow`、`stitchDualFisheyeWithDjiPisFlowAi` 和
+`stitchDualFisheyeWithDjiStudioDispatch` 是整图便捷组合。它们使用本库静态
+f-theta 全景视图和中央裁剪，未复现产品 CSV mesh、mask、逐帧 EIS 纹理坐标及
+球面回填，所以不能据此宣称整图逐像素 1:1。Studio dispatcher 默认因此返回
+`unsupported`；只有显式设置 `allow_approximate_pano_passes=true` 才运行该便携
+近似链。两个直接便捷函数的函数名和注释同样明确限定为近似用途。
+
+## 构建与测试
+
+macOS 上可直接使用 Makefile：
+
+```sh
+make test
+make all
+make verify-dji-resources
+./build/pano_inspect /path/to/frame.dng
+./build/pano_inspect /path/to/clip.mp4
+```
+
+CMake 使用方式：
+
+```cmake
+add_subdirectory(PanoStitchKit)
+target_link_libraries(your_target PRIVATE PanoStitchKit::panostitchkit)
+```
+
+版本资源根默认是
+`resources/dji-studio/1.1.45-build26798`。Make 可通过
+`PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT=/absolute/path` 覆盖，CMake 使用同名
+cache path。Host 的 `model_root`（以及 HighPrecision 的 `model_root/config_root`）
+非空时显式路径优先；为空时才使用这个构建期根。解析器不会搜索
+`/Applications`、当前工作目录或环境变量。解析器只确认固定布局和对象类型；
+部署前仍须运行 `make verify-dji-resources` 完成 162 项内容验签，并保证从验签到
+Host/loader 使用结束期间资源树不被并发替换。
+
+资源包完整保留 `case_00` 与 `ml_fis.framework/Resources/{model,cfg}` 的原始
+相对结构，共 162 个资源文件；[资源说明与授权边界](resources/dji-studio/1.1.45-build26798/README.md)
+和 `SHA256SUMS` 一并版本锁定。模型副本可重定位，是因为产品从 setup 中的
+`resource_directory` 读取它们；`default.metallib` 不可用同样方式重定位，产品
+实际从所加载 DualStitcher framework 的相邻 `Resources` 目录读取，Host 因而
+继续强制校验其 framework 归属。
+
+总头文件：
+
+```cpp
+#include <panostitchkit/panostitchkit.hpp>
+```
+
+### 静态 OSV 试跑工具
+
+`pano_stitch_dji_remap_stream` 用版本锁定的 `remap_0.bin`、`remap_1.bin`
+调用 SDK 的重映射接口，便于把双路 3840×3840 鱼眼视频试拼成 3840×1920
+等距柱状全景。工具从标准输入读取“相机 0、相机 1 横向排列”的紧密原始帧；
+默认输入/输出是 BGRA8，增加 `--rgba16le` 后输入/输出均为 RGBA16LE：
+
+```sh
+./build/pano_stitch_dji_remap_stream 3840 3840 --rgba16le < dual.rgba64le \
+    > panorama.rgba64le
+```
+
+Main 10/P010 视频的集成顺序应为“解码器直接把 P010 转为 RGBA64LE → 本工具
+`--rgba16le` → 编码器直接写回 10-bit YUV/P010”；中间不能出现 BGRA8、
+`yuv420p` 或其他 8 位像素格式。视频解码、色彩矩阵/范围选择、球面方向校正、
+编码和音频复用仍由调用方负责。
+
+该入口是使用 DJI 静态 rect remap 与 NovelLinear 融合的诊断工具，不读取逐帧
+`oq101` EIS，也不运行 MNN seam 模型；即使使用 RGBA16，它也不能被描述成
+DJI Studio 完整视频导出的逐像素 1:1 替代。
+
+### RGBA16 SDK 通路与 Host 边界
+
+`ConstRgba16ImageView`/`Rgba16Image` 使用四个原生 `uint16_t` 通道，行跨度以
+字节计。以下 API 构成不降位的输入→remap/融合→输出链：
+
+- `renderPanoramaRemapViewsRgba16`：输出尚未融合的 imageL/imageR；
+- `applyPanoramaRemapRgba16`：双线性采样后直接融合，只在最终 uint16 写回时
+  舍入一次；
+- `blendDjiWarpedPanoramaRgba16`：融合调用方已有的 RGBA16 warp 图；
+- `stitchDualFisheyeRgba16`：建立静态 f-theta remap 后执行上述高位深链。
+
+需要 PIS/MNN seam 时采用“8 位代理、16 位主链”：从同帧 RGBA16 另行生成
+BGRA8 proxy，只把 proxy 送入现有 PIS/MNN Host；模型输出的 flow/threshold 是
+几何控制数据，再交给 `warpDjiFlowAlignedPairRgba16` 或
+`warpDjiPisFlowAiAlignedPairRgba16` 采样原始 RGBA16。随后用
+`updateDjiWarpedMaskBoundariesRgba16` 扫描 16 位 alpha，并由
+`blendDjiWarpedPanoramaRgba16` 完成最终融合。8 位 proxy 的 warp/blend 像素绝不
+进入输出，因此这不是把 AI seam 的 8 位结果简单升位。
+
+当前完整支持 NovelLinear、NovelLinearShrink、SeamLinear、EqualWeights 和
+EqualWeightsWithMask。现有 multiband、NNColor、PISFlow/MNN 与私有 Metal Host
+均按 DJI 1.1.45 的 BGRA8/RGBA8 ABI 实现，不能通过把枚举改成 16 位来获得真实
+高位深；RGBA16 API 对这些模式明确返回 `unsupported`。`DjiRawStitcherHost`
+虽有独立 RGBA16Uint seam ABI，但原包 Raw 模型已证实不兼容，且它不是这条便携
+整图通路的隐式后端。
+
+### 真实 MNN AI 拼缝试跑工具
+
+`pano_stitch_dji_mnn_stream` 在上述静态 rect remap 基础上，不再使用 simple
+融合冒充 AI：它先分别渲染 `imageL/upper` 与 `imageR/lower`，按 1.1.45 的
+4K AI 几何裁出中央 `3840×384` seam（全景行 `y=768..1151`），再通过严格
+Studio dispatcher 调用 `product=53.0.0` 的 `DjiPisFlowAiAbHost`。该 Host
+实际加载 `abc323446689def0.bin`，执行 PISFlowAiAB、时域状态与
+NovelLinearBlendShrink；成功帧必须返回包含 `0x40` 且不包含 `0x80` 的产品
+状态。本机素材连续三帧的状态均为 `0x1050`，Host 帧计数依次为 1、2、3。
+
+工具默认依赖 `/Applications/DJI Studio.app` 中同版本的
+`DualStitcher.framework`、`openmcv2.framework`、`ml_fis.framework`、
+`libMNN.3.1.2.dylib`、`libdInfer.dylib` 与 framework 自带
+`default.metallib`；`--dji-studio-app` 可显式指定另一绝对 app 路径。Host 会在
+运行前逐项校验 1.1.45 build 26798 的 SHA-256，未知或混装版本直接失败，不会
+回退到 portable PISFlowAi 或 simple blend。
+
+输入契约仍是“stream 0、stream 1 横向排列”的 BGRA8：stream 0 对应
+`remap_0`/slave/`imageL`，stream 1 对应 `remap_1`/master/`imageR`。同一视频的
+帧必须连续送入同一进程，才能延续产品的 MNN 时域状态。工具会隔离 DJI/MNN
+直接写到 stdout 的后端日志，保证标准输出只含完整 BGRA 帧。例如处理前三帧：
+
+```sh
+ffmpeg -hwaccel videotoolbox -i input.OSV \
+  -filter_complex \
+  '[0:v:0]format=bgra[c0];[0:v:1]format=bgra[c1];[c0][c1]hstack=inputs=2[stack]' \
+  -map '[stack]' -frames:v 3 -f rawvideo -pix_fmt bgra pipe:1 | \
+  ./build/pano_stitch_dji_mnn_stream 3840 3840 | \
+  ffmpeg -f rawvideo -pix_fmt bgra -video_size 3840x1920 \
+  -framerate 30000/1001 -i pipe:0 -c:v ffv1 output.mkv
+```
+
+该工具证明真实 MNN seam 已经执行，但它的上游仍是静态 remap，而不是产品的
+逐帧 CSV/EIS PanoRectPass；输出也仍为 BGRA8，并保持 remap 原始球面方向。
+因此它不能单独证明 EIS 或 10-bit 已跑通，也不能把整条视频链宣称为 Studio
+逐像素 1:1。
+
+### 10.1 EIS + 普通并行 AI + ordinary half/Main10 基础链
+
+`pano_stitch_dji_eis_mnn_10bit_stream` 使用 Osmo 360 对应的 `10.1.0`、
+parallel mask `0xff` 和 PISFlowAi_Sep。产品静态证据表明，profile bitdepth
+为 10 时 PanoContext 的像素格式是 `MTLPixelFormatRGBA16Float`，普通
+PanoRect 用 half shader 写出 BGRA8 seam，再交给固定 BGRA8 的
+DualStitcher。本工具现按该格式链执行：输入适配器把
+`rgba64le` UNORM16 收窄为 half，PanoRect 直接产生 BGRA8 MRT，
+MNN Host 返回 BGRA8 产品 seam，基础 cylinder 与全局旋转都保持
+RGBA16Float，最后再转成 `rgba64le` 交给编码器。这两个
+`rgba64le` 转换是 SDK 流式 I/O 适配器，不是 Studio 解码/上传
+与导出色彩链的黄金对照。
+
+默认 `--backend mnn` 强制同一 Host 加载版本锁定的
+`abc023446689def0.bin`；`--backend studio` 复制 dInfer 优先路由。标准
+输入固定为“camera 0/slave、camera 1/master”横向排列的
+`rgba64le`，第三个位置参数必须是同一素材的 `.OSV` 元数据；
+工具不提供会改变正式相机顺序的 swap 开关：
+
+```sh
+./build/pano_stitch_dji_eis_mnn_10bit_stream \
+  3840 3840 /absolute/path/input.OSV --backend mnn \
+  < dual.rgba64le > panorama.rgba64le
+```
+
+工具中可分别审计的构件包括：OQ101 元数据采样、2400-slice
+rolling mesh 三轮更新、240×120 half→BGRA8 PanoRect/mask 渲染、
+PISFlowAi_Sep/MNN 返回的 flow、threshold、boundary、BGRA8 seam 与 7 路
+CPST，RGBA16Float color-adjust cylinder，以及默认 Direction/EIS D·E 与固定
+`Ry(-pi/2)` cylinder 坐标基的全局旋转。
+
+它仍不是 DJI Studio Main10 端到端逐像素 1:1 声明，边界如下：
+
+- 该 OQ101 项目的 `panorama.stitcher.color_adjust=1` 已按每帧
+  `getCpstFactorsResult` 接入；直接 Metal fixture 已覆盖两侧 factor/alpha、
+  edge 和直通区，但尚无 Studio 同源 8K 最终帧作为全图黄金图。
+- `rgba64le` UNORM16↔RGBA16Float 和 ffmpeg BT.709/P010 转换是工具
+  的导入/导出适配器，尚未证明与 Studio 解码器、Metal 纹理上传
+  及编码色彩管理逐像素相同。
+- CPU 基础 renderer 保留了已有 Metal oracle 锁定的采样与 half 收窄
+  语义；global shader 的 `fast_*`/fast-math 与完整 8K off-center 采样
+  仍缺目标 GPU 黄金图，不把格式/拓扑对齐外推为数值 1:1。
+
+`--backend mnn` 是为验收 MNN 分支而显式关闭 dInfer；它不表示 DJI Studio
+对同一素材的默认 dInfer 优先路由已在运行时自动选中 MNN。要复制应用路由时
+应使用 `--backend studio`，要单独验收随包 `.bin` 则使用 `--backend mnn`。
+
+AI seam 仍按产品默认 `low_level_color_adjust=true`、`compensate=true`、
+`use_lsc=false` 执行；这些开关与上述最终 cylinder color-adjust 不是同一层。
+私有资源任一格式、尺寸、长度或数值校验失败都会终止，已知 ABI
+不命中也不回退到近似拼接。这个失败闭合边界只覆盖资源和已知 ABI；
+工具与 Studio 端到端像素差异仍只能作为诊断，不能由子阶段测试推导为零。
+
+从双路 HEVC Main10 OSV 取前 150 帧并编码为 8K Main10 的完整示例如下。
+裸 `rgba64le` 管道不携带色彩元数据，因此编码端必须明确把 RGB full-range
+转换回 BT.709 limited-range P010；只写 `format=p010le` 会丢失矩阵语义。
+
+```sh
+set -o pipefail
+input=/absolute/path/input.OSV
+output=/absolute/path/output_main10.mp4
+
+ffmpeg -v error -i "$input" \
+  -filter_complex \
+    '[0:v:0]format=rgba64le[c0];[0:v:1]format=rgba64le[c1];[c0][c1]hstack=inputs=2[stack]' \
+  -map '[stack]' -frames:v 150 -f rawvideo -pix_fmt rgba64le pipe:1 | \
+./build/pano_stitch_dji_eis_mnn_10bit_stream \
+  3840 3840 "$input" --backend mnn | \
+ffmpeg -v warning -f rawvideo -pixel_format rgba64le \
+  -video_size 7680x3840 -framerate 30000/1001 -i pipe:0 \
+  -frames:v 150 -an \
+  -vf 'setparams=field_mode=prog:range=full:color_primaries=bt709:color_trc=bt709:colorspace=gbr,scale=out_color_matrix=bt709:out_range=limited,format=p010le,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709:chroma_location=left,setsar=1' \
+  -c:v hevc_videotoolbox -profile:v main10 -tag:v hvc1 -b:v 170M \
+  -color_range tv -colorspace bt709 -color_primaries bt709 \
+  -color_trc bt709 -chroma_sample_location left -y "$output"
+```
+
+`30000/1001` 下 150 帧的自然 CFR 时长是 `5.005000` 秒：最后一帧 PTS
+为 `4.971633`，下一帧边界为 `5.005000`。验收时应使用
+`ffprobe -count_frames` 确认 `nb_read_frames=150`，而不是再用 `-t 5`
+产生帧数歧义。
+
+## 产品分派
+
+`DjiStudioStitchOptions` 复现应用层的两个独立选择维度。
+
+同步“已提取两 seam”入口的 `stitch_type` 映射：
+
+| 数值 | 路径 |
+| --- | --- |
+| `0` | dynamic flow |
+| `1` | simple |
+| `2` | equal weights |
+| `3` | AI flow |
+| `4` | equal weights with mask |
+| 其他（含 `5`） | 回退到 simple |
+
+正式整图 plane/cylinder render 的 default 分支不同：`5` 选择九参数、四 seam
+RawStitcher，其他未知值回退 dynamic。当前双鱼眼便捷 API 没有四 seam raw
+输入槽位，因此只在整图 `type=5` 时明确返回 `unsupported`。seam 几何又是第三
+套规则：`3` 与 `5` 都使用 wide 高度，其他未知值使用普通高度。
+
+产品字符串到 `DEVICE_TYPE` 的映射：
+
+| `product_version` | `DEVICE_TYPE` |
+| --- | --- |
+| `10.1.0` | `2` |
+| `10.2.0` | `4` |
+| `53.0.0` | `3` |
+| 其他 | `2` |
+
+`high_precision=true` 的优先级高于 `stitch_type`。dynamic 路径的
+`low_level_color_blend=false` 选择 `MultiBandLowHigh`；设为 `true` 时选择
+`NovelLinear`。`use_lsc`、`low_level_color_adjust` 和
+`low_level_color_blend` 是彼此独立的产品运行时开关。DEVICE_TYPE 4 且
+`compensate=true` 时，`low_level_color_adjust` 启用 `NNColorSeamProcessor`：
+普通 Compensator 被旁路，并根据 blend 低档选择 AI 颜色 MultiBand 或
+NovelLinear。传统 dynamic 在 DEVICE_TYPE 2/3 还会读取同一 setter，改变普通
+Compensator 的 apply/edge 阶段；ordinary AI 的 DEVICE_TYPE 2 则不读取它。
+严格 seam 分派中，非并行 ordinary AI 无条件由
+`DjiTraditionalCompensationHost` 执行，因为 portable MNN 只有数值误差级
+oracle；dynamic 则在
+`compensate=true` 时要求该 Host。即使 `use_lsc=false`，也不会用 portable
+增益或 NNColor 冒充完整产品 selector。
+
+严格 dispatcher 对产品 Host 采用配置代际“夹心”检查：先读取
+`configurationGeneration()`，核对全部初始化配置 getter，再读取一次代际；两次
+结果不同就拒绝分派。通过后以第二次读到的 token 调用
+`stitchAtConfigurationGeneration()`，Host 会在与执行共用的互斥锁内再次校验，
+因此并发 `reset()` 或重新 `initialize()` 即使发生在 getter 核对之后也会安全
+失败，不会让新配置消费旧分派结果。直接 `stitch()` 的行为保持不变，适用于由
+调用方自行同步配置生命周期的场景；`initialize()`/`reset()` 推进代际，
+`resetTemporalState()` 只清理跨帧状态，不推进代际。
+
+并行拼接还有两个独立的 AB 配置：配置读取失败时的代码 fallback 是
+`enable_parallel_stitch="0"`、`parallel_stitch_mask=0xff`；本次审查机器的
+1.1.45 `setting.ini/PerformanceSettings` 显式配置了总开关 `"1"`，且未覆盖
+mask，所以有效值为 `true/0xff`。只有总开关最终为 `"1"`、HighPrecision
+关闭、产品属于 `10.1.0`/`10.2.0`/`00.1.0`，且
+dynamic 命中 bit 0 或 AI 命中 bit 1 时，应用才选择两阶段 Sep 后端。SDK 用
+`enable_parallel_stitching` 和 `parallel_stitching_mask` 原样表达这两个输入；
+`DjiStudioStitchOptions` 默认采用本次已审计环境的有效 `true/0xff`，显式传 false
+可复现配置缺失时的二进制 fallback。
+绝不能只看到 mask 为 `0xff` 就推断并行默认开启，也不能把 Sep 静默降级为
+non-Sep。尤其 `53.0.0` 在 dynamic 和 AI 两种 stitch type 下都不会进入 Sep；
+framework 内可手工构造的 `PISFlowAiAB_Sep` 不属于应用正式可达路径。
+
+dynamic 的 PIS 尺度也由产品类型固定：`10.1.0`/`10.2.0` 使用
+`coarsest_scale=1`，`53.0.0` 使用 `2`，未知产品按 DEVICE_TYPE 2 使用 `1`。
+正式 dispatcher 会覆盖底层 flow 选项；直接 flow API 才采用调用方显式值。
+
+传统 simple/dynamic 的 gamma 是 RGBA8/BGRA8；只有 SG 开关和 gamma 同时存在
+才 render，非活跃的非空 gamma 原样返回。simple 固定正常档，顶层
+`sun_glare_low_level` 只影响 dynamic。普通 DEVICE_TYPE 2/4 AI 不接收 SG；
+DEVICE_TYPE 3 则使用 Host 自己的 RGBA16Float gamma 与初始化档位。
+
+严格 seam 分派示例：
+
+```cpp
+DjiStudioStitchOptions options;
+options.stitch_type = 3;
+options.product_version = "10.1.0";  // 普通 PISFlowAi，DEVICE_TYPE 2
+
+auto result = stitchExtractedDjiSeamsWithDjiStudioDispatch(
+    upper_seam, lower_seam, options);
+if (!result) {
+    // 错误会指出缺少的产品后端或输入契约。
+}
+```
+
+## 产品 seam 尺寸
+
+使用 `calculateDjiStudioSeamGeometry` 可以按产品的 double/float 收窄和舍入顺序
+计算尺寸。设 `S` 为 `PanoContext+0x98` 的半幅尺寸，宽度为
+`trunc(2*S)`：
+
+- 普通路径默认 `seam_overlap_ratio=0.038`，先计算
+  `float(S * float(2*ratio))`，再舍入到产品要求的偶数高度。
+- 普通 AI 默认 `inner=0.1`、`top=bottom=1`。它先对 `S*inner` 做
+  `fcvtas`，再对 `(top+bottom)*B` 做 `fcvtms`，经 float 比例回算并做偶数
+  舍入得到 `Hwide`；随后才按截断后的 top/bottom 比例计算内部 `H`，必要时
+  强制为偶数。不能把该过程简化成固定“10:1 中央条带”。
+- HighPrecision 默认 `high_precision_ratio=0.2`，按
+  `float(S*ratio)` 和产品偶数舍入得到 seam 高度。
+
+默认 `S=3840` 时，输出宽为 `7680`，普通、AI `Hwide`、HighPrecision
+高度分别为 `292`、`768`、`768`。
+
+## 普通 MNN AI 路径
+
+普通 `PISFlowAi` 的固定网络为两张 `960×96` RGB 输入、两路
+`480×48×2` 双向流输出；79 个卷积包含 716,076 个浮点参数。权重已作为 C++
+常量嵌入，不需要 MNN。固定非平凡输入上，两路输出对 MNN CPU 后端的最大绝对
+误差约为 `4.9e-5` 和 `8.7e-5`。
+
+宿主链包括产品的多级缩放、alpha 129 有效性规则、`FusionMaxFlow(maxclip=7)`、
+可选时域滤波、完整二维 5×5 box、环形边缘处理、动态 seam、AI warp 和
+`seam_linear` 融合。可直接检查固定模型输出：
+
+```cpp
+auto model_flow = runDjiPisFlowAiModel(first_960x96, second_960x96);
+```
+
+普通同步 `aiStitchSeams` 对非对称 top/bottom 还有独立的 runtime crop：用未截断
+的原始 float 比例计算 `coreH`，固定取 upper 尾部与 lower 头部进行 AI 拼接，
+再按 `upper 头部 + blended core + lower 尾部` 重建高度
+`2*Hwide-coreH` 的 seam。ratio 大小交换不会交换裁剪方向。严格 seam API 已
+实现这一布局；严格 Studio dispatcher 的 ordinary AI 则要求产品 Host，不会
+把该 portable 数值近似标成产品 runtime。整图便捷入口缺少产品
+PanoRectPass/PanoSpherePass 的扩展 seam 坐标映射，所以会拒绝非对称比例，
+而不是错误地贴回中央行带。
+
+这套普通 AI 链不等同于 `PISFlowAiAB`。后者有独立模型、输入翻转/交换、
+SunGlare 和 `NovelLinearBlendShrink` 行为，不能互换。
+
+## DEVICE_TYPE 3 的 MNN PISFlowAiAB
+
+`DjiPisFlowAiAbHost` 只接受 DJI Studio 1.1.45 arm64 的指纹资源，固定使用
+`product=53.0.0`、`stitchMethod=1`、物理 BGRA8、MNN 和专用模型
+`abc323446689def0.bin`。产品内部执行双输入 180° 翻转、上下换序、
+`PISFlowAiAB`、`NovelLinearBlendShrink`，最后把结果翻回；`isCompensate`
+在应用层对该设备固定为 false。
+
+960×96 固定输入的产品直连与 Host 输出哈希均为 `0x8216304a224858f5`。
+3840×384 的产品直连自身在独立进程中出现过 `0x9473b8648ab1f1bf` 与
+`0x7c9781f30249ee07` 两个结果，Host 命中同一已观察集合；现有证据不能解释
+DJI 内部为何选择不同结果，因此不能把该尺寸描述成跨进程单一确定哈希。
+
+SunGlare gamma 为 RGBA16Float。四种 bool/pointer 组合均按 selector 支持；只有
+`enable=true` 且 gamma 非空时真正运行，并要求 789×394，其余组合跳过，非空
+gamma 原样返回。一个视频流应顺序复用同一 Host，seek 或换流时调用
+`resetTemporalState()`。完整资源表与 oracle 见
+[PISFlowAiAB 对齐记录](tools/research_pis_flow_ai_ab_notes.md)。
+
+## 并行 PISFlowAB_Sep 后端
+
+`DjiPisFlowAbSepHost` 覆盖 `00.1.0`/`10.1.0`/`10.2.0` 的 parallel dynamic 路径。
+它按产品先写入 usage=7 的无边框 RGBA32Float flow，再通过同一 fence 执行
+WarpFusion；外部流尺寸为 `floor(W*30/H) × 30`，不能把内部左右边框的 10 列
+暴露出来。RGBA8/BGRA8、首帧/次帧、temporal reset、active/nil/disabled SG
+均已通过产品逐字节 oracle。反汇编和 runtime ivar 探针都确认 `00.1.0` 也构造
+PISFlowAB_Sep；二进制中的 PISFlow_Sep 不是该白名单产品的实际分支。并行 AI
+使用不同的 `PISFlowAi_Sep`。完整哈希与 ABI 见
+[PISFlowAB_Sep 对齐记录](tools/research_pis_flow_ab_sep_notes.md)；`00.1.0` 的
+纠错证据另见[并行 dynamic 后端核验](docs/research-pis-flow-ab-sep-001.md)。
+
+## 并行 PISFlowAi_Sep 后端
+
+`DjiPisFlowAiSepHost` 覆盖同一三个白名单产品的 parallel ordinary AI。产品先
+按原始 float ratio 得到 `coreH`，用固定方向裁出 upper 尾部/lower 头部，再把
+usage=7 的外部 RGBA32Float flow 和同一 fence 依次交给 CalcFlow、WarpFusion。
+该外部 `flowLr` 在 build 26798 中只是全零 ABI 占位纹理；真正用于 warp 的
+RGBA32Float 对齐场位于 `PISFlowAi_Sep` 私有 CVMetalTexture。Host 只在锁定
+framework 指纹后读取它，并同时读取 threshold、左右边界与逐列 seam。输出只包含
+`W×coreH`；它与同步 selector 的 cap 重建不是同一职责。
+
+Host 默认锁定正式 `use_dinfer=true`、加密 ordinary `model_a` 与 MNN fallback、
+RGBA/BGRA、crop ratio、low-level 属性和 789×394 RGBA16Float gamma ABI。
+显式 `use_dinfer=false` 仅作为研究入口，已验证会直接加载
+`abc023446689def0.bin`；流式工具对应 `--backend studio|mnn`，默认 `studio`。
+10.2.0 开启 NNColor 时还同时校验 `abc223406389def0.mlmodelc` 首选模型和
+`abc223406689def0.bin` fallback，避免只锁普通 AI 模型而漏掉可达分支。
+普通 `PISFlowAi_Sep` 实测不读取 SG/gamma，但 compensate/useLSC/DEVICE_TYPE 4
+NNColor 仍进入第二阶段产品逻辑。10.1.0 BGRA 与 10.2.0 RGBA 首帧固定哈希分别
+为 `8a4c62eeeefa2294`、`40bfe3b478ac3166`。完整裁剪、模型、状态和 oracle 见
+[PISFlowAi_Sep 对齐记录](tools/research_pis_flow_ai_sep_notes.md)。
+
+10.1.0 默认 `compensate=true` 的 DEVICE_TYPE 2 分支还会消费两组垂直 alpha、
+两组每列 HOR_FACTORS 和两组每列 EdgeGains。Host 对六个 MTLBuffer 的精确长度
+与有限值逐项校验，再由 `blendDjiPisFlowAiSepCompensatedRgba16` 按
+`AiCompensateAndSeamBlendShader` 的 YCrCb、边缘增益和 SeamBlend 顺序重放。
+合成 BGRA8 代理的 dInfer/MNN 两条 compensated oracle 降位后最大误差均为
+1 个 8 位码值；真实 10-bit 输入保留代理没有的低位，因此只把产品 BGRA8
+输出当诊断对照，不强制二者逐字节相同。
+
+正式 Host 还会拒绝超过 16384 的 Metal 2D 纹理、已知会产生零尺寸/越界的
+小 width/core/flow，以及小于 960×96 core 的 10.2.0 NNColor。普通 AI Sep
+两阶段成功后状态可保持 `0x10`；Host 以 Metal FIFO 完成、`0x10` 存在且
+`0x20/0x80` 均不存在为成功边界，不再误套同步 selector 的 `0x40`。两种 Sep
+Host 都在 selector 前分配 CPU 读回缓冲，避免 OOM 发生在产品时序已经推进之后。
+
+`PISFlowAi_Sep` 的 `need_crop=true` 样本在 build 26798 当前 Apple GPU 上出现过
+flow 越界诊断，尚无覆盖 ratio/方向/backend 的稳定矩阵，因此版本锁定 Host 暂时
+只开放产品阈值判定下的 non-crop；这不是把该异常输出升级成 1:1 golden。
+`PISFlowAB_Sep` 则按正式 method 0 setup 把 crop 固定为 `1.0/1.0`。
+
+## Traditional 完整 selector Host
+
+`DjiTraditionalCompensationHost` 直接调用产品
+`FlowStitchSeams` 或 `aiStitchSeams`，覆盖非并行 dynamic 的
+`00.1.0/10.1.0/10.2.0/53.0.0`，以及 ordinary AI 的前三个产品。它锁定
+128 字节 setup、正式应用保持为零的四个中间字段、crop/core/output 几何、
+setup `+0x7b` 与公开 color-adjust setter 的双重状态，并把 Compensator、
+EdgeCompensator、NNColor、SunGlare 和融合留在原产品 selector 内执行。
+
+在严格 seam dispatcher 中，非并行 ordinary AI 无条件要求该 Host；dynamic 在
+`compensate=true` 时同样必须提供。不再把非并行 ordinary AI、普通补偿、LSC
+或 DEVICE_TYPE 4 NNColor 静默改走 portable 实现。外部 exposure gain 和
+portable static boundary 不能插入产品 selector。Host 的固定输入/输出哈希、
+首帧/次帧/reset 与开关矩阵记录在
+[traditional selector 对齐记录](tools/research_traditional_compensation_notes.md)。
+
+## Raw 四 seam 边界
+
+`DjiRawStitcherHost` 的直接 ABI 固定接收两张 BGRA8 sRGB seam 和两张
+RGBA16Uint RAW seam，输出跟随 RAW 几何；`useLSC` 在 build 26798 中不读取。
+然而原包 `abc023446689def0.bin` 与 Raw 路径固定 XOR 解包协议不兼容，产品构造器
+会打印 `Invalid model` 并终止宿主进程。正式 Host 因而只校验原包模型精确
+指纹和失败边界后安全返回 `unsupported`，不接收研究重封装模型；将同一原包
+模型复制到仓库不会改变这项协议冲突。完整证据见
+[RawStitcher 审计](docs/research-raw-stitcher.md)。
+
+## HighPrecision 可选后端
+
+`DjiHighPrecisionHost` 与 `DjiHighPrecisionCompensationHost` 的 framework、
+动态库和可写日志根仍要求调用方显式提供绝对路径；模型与配置根可显式覆盖，
+留空则解析到版本锁定资源包。加载前仍逐文件校验完整清单。
+其中两个关键二进制的 SHA-256 为：
+
+- `ml_fis`：`308f663fa8e971e5134e73ddcba0f1faccffd830d250b99c744b962a8ad60278`
+- `libdInfer`：`ddcce3bb7a5e1a69cbc30d1961afc6586c9a93eaabdc3e26544026c7e0fd30d9`
+
+旧 Host 复现 `StepA → StepB`、首帧标志和失败状态；完整 Host 通过
+DualStitcher 执行 `StepA → ai_compensateWarpedSeams → StepB`。两者只接受
+物理 BGRA8，RGBA8 不会被自动解释成 BGRA8。DJIStudio 主程序调用的三参数
+HighPrecision selector 固定 `useLSC=false`，所以 dispatcher 会忽略顶层
+`use_lsc`；四参数底层 selector 只保留给直接研究调用。当前沙箱已完成 ABI、
+资源和状态位验证，但无法创建 Metal device，尚不能把补偿控制流证据外推为所有
+真实素材的逐字节数值证明。初始化或运行失败时不得退回普通 CPU 算法。
+
+## 增稳与 DirectionLock
+
+元数据和公开 API 四元数使用 `x,y,z,w`。滚动快门路径组合前一、当前、后一姿态
+组，并保留 ITD、LRO、vsync、曝光、float 舍入及 `53.0.0` 专属时序分支。
+
+DirectionLock 使用 `DjiDirectionLockVideoMode`，不是 VideoResource：
+
+- `panoramic=0`：以 `1.5×fps` 间隔维护四个锚点，在 `2×fps` 半径窗口执行
+  产品排除中心滤波并用 SQUAD 插值。
+- `hyperlapse=3`：使用前后各 25% 窗口构造 FTR，窗口最多 24 个样本，再按
+  实际帧号间隔执行 `0.95` 时序低通。
+
+`product_name == "53.0.0"` 的第二水平参考轴为 `+Y`，其他产品为 `-Y`；
+panoramic 首帧还会强制选择第二轴。元数据入口会自动传播该产品分支。
+
+跨帧调用必须复用 `DjiDirectionLockState`；几何或视频流变化时显式重置。
+但 DJI Studio 本素材项目的 `panorama.direction_lock=0`；正式默认分支不是
+有状态 DirectionLock，而是每帧用 frame 0 的整套元数据调用
+`EisGetMatrixForDirection` 得到固定 D，再把当前帧 E 组合为
+`C^T*(D*E)*C`。只有显式打开方向锁时才调用
+`EisGetMatrixForDirectionLock`。最终 cylinder 投影还会在右侧无条件乘固定
+`Ry(-pi/2)` 坐标基，完整顺序为
+`user_rotation * studio_view * Ry(-pi/2)`。
+
+当前 `DjiEisDualCameraSliceRotations` 已有 OQ101 rolling PanoRect ordinary
+half、带 7 路 CPST 的 color-adjust cylinder 与全局旋转消费者；但老的便捷
+重映射仍只持有一组 view-hold 姿态，不能替代双相机各自的 CSV/EIS mesh。
+端到端解码/编码色彩管理、global fast-math 全尺寸黄金图和 Studio 同源最终
+视频对照尚未闭合，因此现有子阶段证据不能外推成逐像素 1:1 声明。
+
+本库同时提供产品 sphere/rect CPU 网格、rect 的静态 remap GridInt/CSV、
+sphere 的活动 CSV1 与遗留 CSV2 静态构建，
+LensType 0 标准射线及 LensType 1/2/3 版本锁定角度表、CamLensType 5/8 投影、
+双相机温度状态，以及 Pano rolling 的 2400 张矩阵整数索引、1/3 轮迭代、
+level-2 静态 cache 与 VideoMode 4 强制分派。请求 level 只有 1/2 是独立分支，
+其他值都归一为三轮；level-2 没有逐帧 key，按 EIS 实例生命周期分别缓存两颗
+相机的首次静态 mesh。它们的精确 ABI、FMA 顺序，以及仍缺失的连续相位
+`derollingMapHex` 和 renderer 消费链见
+[PanoRect/PanoSphere 与 EIS 对齐审查](docs/research-pano-eis-renderer.md)。
+
+## RGBA/BGRA 契约
+
+`PixelFormat::bgra8` 表示内存字节顺序为 B、G、R、A；CPU 内核通过逻辑通道
+映射模拟 Metal 采样得到的 RGBA。RGBA8/BGRA8 均支持非紧密 `row_stride`，并
+检查紧密行宽和末行地址溢出。同一双图调用必须使用相同像素格式，混合 RGBA/BGRA
+会被拒绝。AI 诊断输入统一输出为物理 RGBA8。HighPrecision 则始终严格要求物理
+BGRA8。
+
+## 证据等级与兼容限制
+
+子阶段 oracle、固定哈希和反汇编控制流只能证明相应版本、路径和输入范围。
+仓库不分发 DJI 或用户源媒体，也不包含媒体解码、DNG 去马赛克、色彩管理、分片
+BMFF、加密/压缩 ProductMeta 或所有未观察产品 schema。没有以同一真实素材、
+同一解码像素、标定、元数据、运行时开关和产品 extractor/composer 完成的黄金图
+比较，就不能把子阶段结果外推为整条拼接与增稳链逐像素 1:1。
+
+旧 `DjiHighPrecisionHost` 与完整补偿 Host 已按产品证据在同一份
+PanoStitchKit 链接镜像内共用 `ml_fis` 租约，二者不能同时初始化。由于本项目
+产出静态库，若多个 dylib 分别静态链接它们，各镜像会各有一份守卫，应用仍须在
+模块边界统一串行化。其他 MNN/dInfer/Metal Host 的跨类型全局状态尚无产品
+oracle，因此代码不猜测性扩大互斥范围；混用时应逐个初始化并在切换前销毁旧 Host。
+
+详细证据、算法顺序和负向行为见[逆向工程说明](docs/reverse-engineering.md)。
