@@ -139,7 +139,8 @@ ordinary Main10 的 `RGBA16Float`/half 像素 oracle。
 `1/65536` 子像素偏置，不是用于隐藏方向错误的经验常数。
 
 最终全局旋转先使用版本锁定 Runtime Host 生成
-`C^T*(D*E)*C`，再按产品顺序组成
+`(C^T*(D*E)*C)^T`。最后一次转置由 wrapper 连续行值被原样作为
+GLK/Metal 列而产生，使 `M*d` 执行反向采样；再按产品顺序组成
 `user_rotation * runtime * Ry(-pi/2)`。最右侧固定坐标基的
 `cosf(pi/2)` 位型为 `-4.371138828673793e-08f`，它不是用户 Euler。
 直接 Metal oracle 已锁定 `eisCylinderRotatePass` 的坐标、边界与

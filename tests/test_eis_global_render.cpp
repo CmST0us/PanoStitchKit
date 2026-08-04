@@ -33,7 +33,9 @@ DjiEisMatrix4 matrix4FromRows(const std::array<float, 9>& rows) {
 }
 
 void testCompositionAndRowMajorContract() {
-    // D 绕 Z +90 度；经 Studio 的 C^T*D*C 后应成为绕 X +90 度。
+    // D 绕 Z +90 度；wrapper 的连续行值 C^T*D*C 是绕 X +90
+    // 度，但它们被原样当作 GLK/Metal 列，因此 shader 实际使用
+    // 转置后的 X -90 度。这个非对称用例专门防止漏掉该转置。
     const auto direction = matrix4FromRows({
         0.0F, -1.0F, 0.0F,
         1.0F, 0.0F, 0.0F,
@@ -54,13 +56,43 @@ void testCompositionAndRowMajorContract() {
         direction, eis, user);
     require(result.ok(), "有效的 D/E/Q 矩阵组合失败");
     constexpr std::array<float, 9> expected{
-        1.0F, 0.0F, 0.0F,
-        0.0F, 0.0F, -1.0F,
-        0.0F, 1.0F, 0.0F,
+        -1.0F, 0.0F, 0.0F,
+         0.0F, 0.0F, -1.0F,
+         0.0F, -1.0F, 0.0F,
     };
     for (std::size_t i = 0U; i < expected.size(); ++i) {
         require(std::abs(result.value().values[i] - expected[i]) < 1.0e-6F,
-                "D*E、C/B 基变换或 Q*M*B 的 row-major 顺序不正确");
+                "D*E、GLK/Metal 转置、C/B 基变换或 Q*M*B 顺序不正确");
+    }
+}
+
+void testRealOsvFrame0StudioFloatOrder() {
+    // OQ101 实机 frame 0 的 native D/E。两者先收窄为 float，
+    // 再按 Studio 的 inner=1、FMA(0)、FMA(2) 顺序相乘。固定 B 的
+    // 中列是 (0,1,0)，因此结果中列可直接锁定转置后 M 的对应
+    // float 位型，同时避免把 B 乘法的低位语义混入该 oracle。
+    const auto direction = matrix4FromRows({
+        -0.812746470852134F, -0.582617519576437F, -0.0F,
+         0.582617519576437F, -0.812746470852134F,  0.0F,
+         0.0F,               -0.0F,                1.0F,
+    });
+    const auto eis = matrix4FromRows({
+        -0.809489334768085F,  0.586343058241873F, 0.0304767936025119F,
+        -0.581771994023775F, -0.808014122101664F, 0.0930297019982188F,
+         0.0791729996041729F, 0.057576006598627F, 0.995196784358668F,
+    });
+    const auto result = panostitchkit::composeDjiOsmo360GlobalRotation(
+        direction, eis);
+    require(result.ok(), "实机 frame 0 D/E 组合失败");
+    constexpr std::array<float, 3> expected_middle_column{
+         0.0578532442450523F,
+         0.998324334621429F,
+        -0.00121047161519527F,
+    };
+    for (std::size_t row = 0U; row < 3U; ++row) {
+        require(result.value().values[row * 3U + 1U] ==
+                    expected_middle_column[row],
+                "实机 D/E 未按 Studio float/FMA 顺序得到精确中列");
     }
 }
 
@@ -176,6 +208,7 @@ void testParallelRowsPreserveUniformCode() {
 
 int main() {
     testCompositionAndRowMajorContract();
+    testRealOsvFrame0StudioFloatOrder();
     testMetalOracleIdentityAndLowBits();
     testMetalOracleRealOsvFrame0Matrix();
     testRejectsDegenerateMatrix();

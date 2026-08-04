@@ -28,7 +28,7 @@ struct DjiEisGlobalRotation3 {
 
 // 复现 PanoRenderer 的正式全局矩阵链：
 //   A = DirectionLock * EisAndHorizontal
-//   M = C^T * A * C
+//   M = (C^T * A * C)^T
 //   B = Ry(-pi/2)，其中 cos(pi/2) 保留产品 float 常量
 //   result = user_rotation * M * B
 // 其中 C = [[0,0,1],[0,-1,0],[1,0,0]]。两个 DjiEisMatrix4 虽以
@@ -41,7 +41,7 @@ Result<DjiEisGlobalRotation3> composeDjiOsmo360GlobalRotation(
     const DjiEisGlobalRotation3& user_rotation = {});
 
 // 把版本锁定 Runtime Host 已经算好的 double row-major
-// C^T*(D*E)*C 收窄为正式 renderer 的 float 矩阵，再按产品顺序组成
+// (C^T*(D*E)*C)^T 收窄为正式 renderer 的 float 矩阵，再按产品顺序组成
 // user_rotation * studio_view * Ry(-pi/2)。
 Result<DjiEisGlobalRotation3> makeDjiOsmo360GlobalRotation(
     const DjiEisRuntimeFrameMatrices& runtime,

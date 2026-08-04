@@ -254,6 +254,33 @@ std::array<double, 9> multiply(const std::array<double, 9>& left,
     return output;
 }
 
+std::array<double, 9> multiplyStudioDAndE(
+    const std::array<double, 9>& direction,
+    const std::array<double, 9>& eis) {
+    std::array<double, 9> output{};
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const auto index = [](int r, int c) {
+                return static_cast<std::size_t>(r * 3 + c);
+            };
+            // 与 EisWrapper arm64 一致：先收窄每项，再用
+            // inner=1 的普通乘法及 inner=0/2 的两次 FMA。
+            const float middle =
+                static_cast<float>(direction[index(row, 1)]) *
+                static_cast<float>(eis[index(1, column)]);
+            const float with_first = std::fma(
+                static_cast<float>(direction[index(row, 0)]),
+                static_cast<float>(eis[index(0, column)]),
+                middle);
+            output[index(row, column)] = static_cast<double>(std::fma(
+                static_cast<float>(direction[index(row, 2)]),
+                static_cast<float>(eis[index(2, column)]),
+                with_first));
+        }
+    }
+    return output;
+}
+
 std::array<double, 9> transpose(const std::array<double, 9>& value) {
     return {{value[0], value[3], value[6],
              value[1], value[4], value[7],
@@ -497,9 +524,13 @@ int main(int argc, char** argv) {
                 const auto eis = copyMatrix(get_eis(
                     handle, static_cast<int>(index), front, current, back,
                     exposure_0, exposure_1, timestamp, 0), "EIS+Horizontal");
-                const auto product = multiply(direction, eis);
-                const auto cylinder = multiply(
+                const auto product = multiplyStudioDAndE(direction, eis);
+                // Cylinder wrapper 先把下列 row-major 行值写入连续
+                // 9 floats；Matrix_GLKMatrix3Tofloat3x3 再把每三项
+                // 原样作为 Metal 一列，因而 shader M*d 看到其转置。
+                const auto cylinder_wrapper_rows = multiply(
                     transpose(coordinate), multiply(product, coordinate));
+                const auto metal_cylinder = transpose(cylinder_wrapper_rows);
 
                 std::cout << "\nframe=" << index
                           << " sequence=" << frame.frame_sequence
@@ -516,8 +547,11 @@ int main(int argc, char** argv) {
                 printMatrix("D", direction);
                 printMatrix("E", eis);
                 printMatrix("D_times_E", product);
-                printMatrix("C_transpose_D_times_E_C", cylinder);
-                printBasis(cylinder);
+                printMatrix("Cylinder_wrapper_row_values",
+                            cylinder_wrapper_rows);
+                printMatrix("Metal_transpose_C_transpose_D_times_E_C",
+                            metal_cylinder);
+                printBasis(metal_cylinder);
             }
         } catch (...) {
             eis_release(handle);

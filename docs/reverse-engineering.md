@@ -559,8 +559,9 @@ MLTEisNode 分路计算 rolling mesh 与全局矩阵；全局侧由项目的
 `panorama.direction_lock` 选择 D 分支。关闭时每帧都把 frame 0 的完整
 IMU/曝光/时间字段交给 `EisGetMatrixForDirection`；开启时才使用有状态
 `EisGetMatrixForDirectionLock`。随后由当前帧姿态、fine-tuned rotation
-和内外参链取得 E。wrapper 计算 `D*E`，经 `C^T*(D*E)*C`
-做坐标基变换；PanoRenderer 最终以
+和内外参链取得 E。wrapper 计算 `D*E`，并生成 row-major 连续值
+`C^T*(D*E)*C`；这些值在 GLK/Metal 中按列解释，所以 shader 的
+数学矩阵实际是 `(C^T*(D*E)*C)^T`。PanoRenderer 最终以
 `Q_user * M * Ry(-pi/2)` 投影，最右侧固定 cylinder 坐标基不是
 用户 Euler，也不能用导出后旋转代替。仓库的 `DjiEisRuntimeHost` 已用版本锁定的
 `PanoPreview.full.bundle` 对真实 OQ101 前五帧取得 D/E/M oracle；可移植
@@ -612,7 +613,9 @@ Main10 默认的 16F/half 渲染与补偿。
 `EisGetMatrixForEisAndHorizontal` 得到 E。只有显式
 `direction_lock=1` 时 Host 才改调有状态的
 `EisGetMatrixForDirectionLock`。正式 runtime 矩阵为
-`C^T*(D*E)*C`，其中 `C=[[0,0,1],[0,-1,0],[1,0,0]]`；最终有效矩阵为
+`(C^T*(D*E)*C)^T`，其中 `C=[[0,0,1],[0,-1,0],[1,0,0]]`；
+这个整体转置是 wrapper 行值到 GLK/Metal 列的存储语义，也是
+shader `M*d` 反向采样所需的逆旋转。最终有效矩阵为
 `user_rotation * runtime * B`，
 `B=[[c,0,-1],[0,1,0],[1,0,c]]`、`c=-4.371138828673793e-08f`，
 也就是产品 `cosf(pi/2)` 结果构造的 `Ry(-pi/2)`。Host 对

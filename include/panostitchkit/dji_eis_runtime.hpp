@@ -34,8 +34,9 @@ struct DjiEisRuntimeFrameMatrices {
     DjiEisRuntimeMatrix3 direction_lock;
     // EisGetMatrixForEisAndHorizontal 的正式输出 E。
     DjiEisRuntimeMatrix3 eis_and_horizontal;
-    // Studio cylinder/sphere 全局视图基变换：C^T*(D*E)*C，
-    // C=[[0,0,1],[0,-1,0],[1,0,0]]。
+    // Studio cylinder/sphere 交给 Metal M*d 的数学矩阵：
+    // (C^T*(D*E)*C)^T，C=[[0,0,1],[0,-1,0],[1,0,0]]。末尾
+    // 转置来自 wrapper row-major 连续值被原样解释为 GLK/Metal 列。
     DjiEisRuntimeMatrix3 studio_view;
 };
 

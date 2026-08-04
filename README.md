@@ -553,7 +553,9 @@ panoramic 首帧还会强制选择第二轴。元数据入口会自动传播该�
 但 DJI Studio 本素材项目的 `panorama.direction_lock=0`；正式默认分支不是
 有状态 DirectionLock，而是每帧用 frame 0 的整套元数据调用
 `EisGetMatrixForDirection` 得到固定 D，再把当前帧 E 组合为
-`C^T*(D*E)*C`。只有显式打开方向锁时才调用
+`(C^T*(D*E)*C)^T`。末尾转置来自 Studio 将 wrapper 的
+row-major 连续值原样解释为 GLK/Metal 列，是反向采样所需的
+逆旋转，不能省略。只有显式打开方向锁时才调用
 `EisGetMatrixForDirectionLock`。最终 cylinder 投影还会在右侧无条件乘固定
 `Ry(-pi/2)` 坐标基，完整顺序为
 `user_rotation * studio_view * Ry(-pi/2)`。

@@ -42,6 +42,46 @@ DjiEisRuntimeMatrix3 multiplyMatrix(const DjiEisRuntimeMatrix3& first,
     return output;
 }
 
+DjiEisRuntimeMatrix3 multiplyStudioFloatMatrix(
+    const DjiEisRuntimeMatrix3& first,
+    const DjiEisRuntimeMatrix3& second) noexcept {
+    DjiEisRuntimeMatrix3 output;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            // EisWrapper 会先把 native double D/E 的每项收窄为
+            // float，再以 inner=1 的普通乘法起始，依次融合
+            // inner=0 和 inner=2。顺序不同会让实机素材相差最多
+            // 数十 ULP，因此不能先用 double 乘完再统一收窄。
+            const float middle =
+                static_cast<float>(first(row, 1)) *
+                static_cast<float>(second(1, column));
+            const float with_first = std::fma(
+                static_cast<float>(first(row, 0)),
+                static_cast<float>(second(0, column)),
+                middle);
+            const float value = std::fma(
+                static_cast<float>(first(row, 2)),
+                static_cast<float>(second(2, column)),
+                with_first);
+            output.row_major[static_cast<std::size_t>(row * 3 + column)] =
+                static_cast<double>(value);
+        }
+    }
+    return output;
+}
+
+DjiEisRuntimeMatrix3 transposeMatrix(
+    const DjiEisRuntimeMatrix3& matrix) noexcept {
+    DjiEisRuntimeMatrix3 output;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            output.row_major[static_cast<std::size_t>(row * 3 + column)] =
+                matrix(column, row);
+        }
+    }
+    return output;
+}
+
 DjiEisRuntimeMatrix3 studioCoordinateChange(
     const DjiEisRuntimeMatrix3& direction_lock,
     const DjiEisRuntimeMatrix3& eis_horizontal) {
@@ -51,10 +91,16 @@ DjiEisRuntimeMatrix3 studioCoordinateChange(
         0.0, -1.0, 0.0,
         1.0, 0.0, 0.0,
     }};
-    // C 是对称正交矩阵，因此 C^T==C。
-    return multiplyMatrix(
-        multiplyMatrix(basis, multiplyMatrix(direction_lock, eis_horizontal)),
-        basis);
+    // Cylinder wrapper 先生成 row-major 的 C^T*(D*E)*C，但随后
+    // 把这 9 个 float 的每三项原样作为 GLK/Metal 的一列。
+    // shader 执行 M*d 时实际看到的数学矩阵因而是其转置；
+    // 对旋转矩阵来说这也就是用逆旋转做反向采样。C 对称且
+    // 正交，所以此处 C^T==C，但最后这次整体转置不能省略。
+    const DjiEisRuntimeMatrix3 product = multiplyStudioFloatMatrix(
+        direction_lock, eis_horizontal);
+    const DjiEisRuntimeMatrix3 wrapper_rows = multiplyMatrix(
+        multiplyMatrix(basis, product), basis);
+    return transposeMatrix(wrapper_rows);
 }
 
 bool finiteMatrix(const DjiEisRuntimeMatrix3& matrix) noexcept {
