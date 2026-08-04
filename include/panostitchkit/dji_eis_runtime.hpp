@@ -61,9 +61,11 @@ struct DjiEisRuntimeOptions {
 // 标定、Mach-O SHA-256 和导出 ABI；任何缺项均 fail-closed。
 //
 // matrices() 只允许从 0 开始严格递增调用。缺省方向矩阵每帧都严格使用
-// frame0 的 fusion vector/timestamp/exposure/frameTimestamp/vsync/offset，因此
-// D0 固定；E 仍按当前帧计算。DirectionLock 模式还会维护跨帧状态，并按容器
-// PTS（微秒）的 [t-4000,t] 与 [t+1,t+4001] 查询动态 first-physical 窗口：
+// frame0 的 fusion vector/timestamp/exposure/frameTimestamp/ImuVsyncPos/offset，
+// 因此 D0 固定；ImuVsyncPos 缺省按 proto3 语义取相位 0，绝不回退到
+// DeviceAttitude.vsync 累计计数。E 仍按当前帧计算。DirectionLock 模式还会
+// 维护跨帧状态，并按容器 PTS（微秒）的 [t-4000,t] 与 [t+1,t+4001]
+// 查询动态 first-physical 窗口：
 // 端点先最近邻映射到帧，再按半开帧区间展开其中全部物理姿态。metadata 必须
 // 与 initialize() 使用的是同一片段，且在 Host 生命周期内保持有效。
 class DjiEisRuntimeHost {

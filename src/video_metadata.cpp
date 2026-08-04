@@ -705,6 +705,21 @@ bool fixedFloat(const std::vector<ProtoField>& fields,
     return std::isfinite(value);
 }
 
+// proto3 的隐式 presence 标量不会序列化默认零值。调用方已经通过外层
+// message/schema 确认字段存在时，wire 中找不到 fixed32 必须按生成代码的
+// getter 语义读成 0，而不能误判为标定缺项。
+bool proto3FixedFloat(const std::vector<ProtoField>& fields,
+                      std::uint32_t number,
+                      float& value) noexcept {
+    const ProtoField* field = firstField(fields, number, 5);
+    if (field == nullptr) {
+        value = 0.0F;
+        return true;
+    }
+    value = littleFloat(field->bytes);
+    return std::isfinite(value);
+}
+
 Status calibrationQuaternion(const ProtoField* field,
                              Quaternion& output,
                              bool& found,
@@ -720,11 +735,11 @@ Status calibrationQuaternion(const ProtoField* field,
     }
     float wire[4]{};
     for (std::uint32_t number = 1U; number <= 4U; ++number) {
-        if (!fixedFloat(fields, number, wire[number - 1U])) {
+        if (!proto3FixedFloat(fields, number, wire[number - 1U])) {
             return Status::error(
                 ErrorCode::invalid_format,
                 std::string("OQ101 内置标定的 ") + label +
-                    " 不是完整 wxyz 四元数");
+                    " wxyz 四元数包含非有限值");
         }
     }
     // dvtm_library.proto 的 Quaternion 与 DeviceAttitude 一样按 wxyz
@@ -770,10 +785,10 @@ Status parseOq101Dewarp(const std::uint8_t* data,
         &output.fx, &output.fy, &output.cx, &output.cy,
     };
     for (std::uint32_t number = 1U; number <= 4U; ++number) {
-        if (!fixedFloat(fields, number, value)) {
+        if (!proto3FixedFloat(fields, number, value)) {
             return Status::error(
                 ErrorCode::invalid_format,
-                "OQ101 内置标定缺少有限的 fx/fy/cx/cy");
+                "OQ101 内置标定的 fx/fy/cx/cy 包含非有限值");
         }
         *required[number - 1U] = static_cast<double>(value);
     }
@@ -799,10 +814,10 @@ Status parseOq101Dewarp(const std::uint8_t* data,
 
     float width = 0.0F;
     float height = 0.0F;
-    if (!fixedFloat(fields, 10U, width) ||
-        !fixedFloat(fields, 11U, height)) {
+    if (!proto3FixedFloat(fields, 10U, width) ||
+        !proto3FixedFloat(fields, 11U, height)) {
         return Status::error(ErrorCode::invalid_format,
-                             "OQ101 内置标定缺少传感器宽高");
+                             "OQ101 内置标定的传感器宽高包含非有限值");
     }
     status = assignImageDimension(width, output.image_width, "width");
     if (!status.ok()) {
@@ -813,19 +828,19 @@ Status parseOq101Dewarp(const std::uint8_t* data,
         return status;
     }
 
-    if (!fixedFloat(fields, 12U, value)) {
+    if (!proto3FixedFloat(fields, 12U, value)) {
         return Status::error(ErrorCode::invalid_format,
-                             "OQ101 内置标定缺少 yaw");
+                             "OQ101 内置标定的 yaw 非有限");
     }
     output.yaw = static_cast<double>(value);
-    if (!fixedFloat(fields, 13U, value)) {
+    if (!proto3FixedFloat(fields, 13U, value)) {
         return Status::error(ErrorCode::invalid_format,
-                             "OQ101 内置标定缺少 pitch");
+                             "OQ101 内置标定的 pitch 非有限");
     }
     output.pitch = static_cast<double>(value);
-    if (!fixedFloat(fields, 14U, value)) {
+    if (!proto3FixedFloat(fields, 14U, value)) {
         return Status::error(ErrorCode::invalid_format,
-                             "OQ101 内置标定缺少 roll");
+                             "OQ101 内置标定的 roll 非有限");
     }
     output.roll = static_cast<double>(value);
 
@@ -1087,11 +1102,16 @@ Status nestedVarint(const std::vector<ProtoField>& parent,
                     std::uint32_t parent_number,
                     std::uint64_t& value,
                     bool& found) {
+    // 外层 message 仍有 presence；只有它存在时才说明该元数据项有效。
+    // 内层 proto3 数值标量采用隐式 presence，默认零值不会写入 wire，
+    // 此时生成代码 getter 的语义是 0，而不是“该元数据项缺失”。
+    value = 0U;
     found = false;
     const ProtoField* nested = firstField(parent, parent_number, 2);
     if (nested == nullptr) {
         return Status::success();
     }
+    found = true;
     std::vector<ProtoField> fields;
     Status status = protoFields(nested->bytes, nested->size, fields);
     if (!status.ok()) {
@@ -1100,9 +1120,27 @@ Status nestedVarint(const std::vector<ProtoField>& parent,
     const ProtoField* scalar = firstField(fields, 1, 0);
     if (scalar != nullptr) {
         value = scalar->scalar;
-        found = true;
     }
     return Status::success();
+}
+
+// clip 常量会在两个 djmd 轨及各帧 ProductMeta 中重复。空 wrapper 表示
+// proto3 getter 的候选默认值 0，但不能覆盖同一片段已经观察到的非零常量；
+// 反过来，后续非零值应替换较早的占位 0。两个不同非零值说明容器冲突。
+template <typename Value>
+Status mergeClipScalar(std::optional<Value>& destination,
+                       Value candidate,
+                       const char* label) {
+    if (!destination || *destination == Value{}) {
+        destination = candidate;
+        return Status::success();
+    }
+    if (candidate == Value{} || candidate == *destination) {
+        return Status::success();
+    }
+    return Status::error(
+        ErrorCode::invalid_format,
+        std::string("DJI metadata samples declare conflicting ") + label);
 }
 
 Status nestedFloat(const std::vector<ProtoField>& parent,
@@ -1192,14 +1230,21 @@ Status parseClipMetadata(const std::uint8_t* data,
         return status;
     }
     if (found) {
-        output.readout_time = value;
+        status = mergeClipScalar(output.readout_time, value, "readout times");
+        if (!status.ok()) {
+            return status;
+        }
     }
     status = nestedVarint(clip, 5, value, found);
     if (!status.ok()) {
         return status;
     }
     if (found) {
-        output.sensor_direction = lowSigned32(value);
+        status = mergeClipScalar(output.sensor_direction, lowSigned32(value),
+                                 "sensor directions");
+        if (!status.ok()) {
+            return status;
+        }
     }
     if (profile->clip_sampling_field != 0) {
         status = nestedVarint(clip, profile->clip_sampling_field, value, found);
@@ -1207,7 +1252,13 @@ Status parseClipMetadata(const std::uint8_t* data,
             return status;
         }
         if (found) {
-            output.imu_sampling_rate = static_cast<std::uint32_t>(value);
+            status = mergeClipScalar(
+                output.imu_sampling_rate,
+                static_cast<std::uint32_t>(value),
+                "IMU sampling rates");
+            if (!status.ok()) {
+                return status;
+            }
         }
     }
     if (profile->clip_sensor_fps_field != 0) {
@@ -1227,7 +1278,11 @@ Status parseClipMetadata(const std::uint8_t* data,
             return status;
         }
         if (found) {
-            output.itd_value = lowSigned32(value);
+            status = mergeClipScalar(output.itd_value, lowSigned32(value),
+                                     "ITD values");
+            if (!status.ok()) {
+                return status;
+            }
         }
     }
     if (profile->clip_lro_field != 0) {
@@ -1236,7 +1291,13 @@ Status parseClipMetadata(const std::uint8_t* data,
             return status;
         }
         if (found) {
-            output.lro_value = static_cast<std::uint32_t>(value);
+            status = mergeClipScalar(
+                output.lro_value,
+                static_cast<std::uint32_t>(value),
+                "LRO values");
+            if (!status.ok()) {
+                return status;
+            }
         }
     }
     if (profile->clip_sensor_res_field != 0) {
@@ -1507,6 +1568,9 @@ Status parseImuMessage(const std::uint8_t* data,
     }
     if (vsync_field != 0) {
         if (const ProtoField* vsync = firstField(fields, vsync_field, 2)) {
+            // 外层 ImuVsyncPos 保留 presence；其内部 vsync_pos 是 proto3
+            // 隐式 uint32，相位 0 不写入 wire，但 message 存在时语义仍是 0。
+            output.vsync_position = 0U;
             std::vector<ProtoField> nested;
             status = protoFields(vsync->bytes, vsync->size, nested);
             if (!status.ok()) {

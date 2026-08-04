@@ -225,8 +225,13 @@ FrameMetaOfIMU makeFrameMeta(
     output.next_timestamp = next->timestamp;
     output.next_attitudes = convert(next->imu_to_world);
     output.next_offset = next->offset;
-    output.vsync_position = static_cast<std::int32_t>(
-        frame.vsync_position.value_or(current->vsync));
+    // ImuVsyncPos.vsync_pos 的 proto3 默认值为 0；DeviceAttitude.vsync 是
+    // 另一套累计计数，不能作为相位缺省值，否则 oracle 会复制生产 bug。
+    const std::uint32_t vsync = frame.vsync_position.value_or(0U);
+    if (vsync > 7U) {
+        throw std::runtime_error("OQ101 vsync 相位超出 0..7");
+    }
+    output.vsync_position = static_cast<std::int32_t>(vsync);
     return output;
 }
 
