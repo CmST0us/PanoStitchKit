@@ -13,6 +13,7 @@
 
 #include "panostitchkit/panostitchkit.hpp"
 #include "../src/configuration_generation.hpp"
+#include "../src/dji_eis_runtime_internal.hpp"
 #include "../src/ml_fis_runtime_lease.hpp"
 
 namespace {
@@ -33,6 +34,38 @@ int failures = 0;
 void testDjiEisRuntimeOptionDefaults() {
     const panostitchkit::DjiEisRuntimeOptions options;
     CHECK(!options.direction_lock_enabled);
+}
+
+void testDjiEisRuntimeVsyncPhase() {
+    panostitchkit::VideoImuFrame frame;
+    panostitchkit::TimedVideoAttitude attitude;
+    attitude.vsync = 107353U;
+    frame.multi_current = attitude;
+
+    auto missing =
+        panostitchkit::internal::resolveDjiOq101RuntimeVsyncPhase(frame);
+    CHECK(missing.ok());
+    if (missing) CHECK(missing.value() == 0);
+
+    frame.vsync_position = 0U;
+    auto zero =
+        panostitchkit::internal::resolveDjiOq101RuntimeVsyncPhase(frame);
+    CHECK(zero.ok());
+    if (zero) CHECK(zero.value() == 0);
+
+    frame.vsync_position = 7U;
+    auto seven =
+        panostitchkit::internal::resolveDjiOq101RuntimeVsyncPhase(frame);
+    CHECK(seven.ok());
+    if (seven) CHECK(seven.value() == 7);
+
+    frame.vsync_position = 8U;
+    auto invalid =
+        panostitchkit::internal::resolveDjiOq101RuntimeVsyncPhase(frame);
+    CHECK(!invalid.ok());
+    if (!invalid) {
+        CHECK(invalid.status().code == panostitchkit::ErrorCode::out_of_bounds);
+    }
 }
 
 bool near(double a, double b, double tolerance = 1.0e-6) {
@@ -490,12 +523,16 @@ std::vector<std::uint8_t> protoScalar(std::uint64_t value) {
 std::vector<std::uint8_t> makeVideoQuaternion(float w,
                                               float x,
                                               float y,
-                                              float z) {
+                                              float z,
+                                              bool omit_proto3_zero = false) {
     std::vector<std::uint8_t> output;
-    appendProtoFloat(output, 1, w);
-    appendProtoFloat(output, 2, x);
-    appendProtoFloat(output, 3, y);
-    appendProtoFloat(output, 4, z);
+    const float values[] = {w, x, y, z};
+    for (std::uint32_t field = 1U; field <= 4U; ++field) {
+        const float value = values[field - 1U];
+        if (!omit_proto3_zero || value != 0.0F) {
+            appendProtoFloat(output, field, value);
+        }
+    }
     return output;
 }
 
@@ -520,21 +557,31 @@ std::vector<std::uint8_t> makeTimedVideoAttitude(
 std::vector<std::uint8_t> makeOq101Dewarp(float marker,
                                           float yaw,
                                           float pitch,
-                                          float roll) {
+                                          float roll,
+                                          bool omit_proto3_zero = false) {
     std::vector<std::uint8_t> output;
     appendProtoFloat(output, 1, marker + 1.0F);
     appendProtoFloat(output, 2, marker + 2.0F);
-    appendProtoFloat(output, 3, marker + 3.0F);
-    appendProtoFloat(output, 4, marker + 4.0F);
+    // cx/cy=0 是合法光心；proto3 生成代码不会把这两个默认值写入 wire。
+    if (!omit_proto3_zero) {
+        appendProtoFloat(output, 3, marker + 3.0F);
+        appendProtoFloat(output, 4, marker + 4.0F);
+    }
     appendProtoFloat(output, 5, 0.1F);
     appendProtoFloat(output, 6, -0.02F);
     appendProtoFloat(output, 7, 0.003F);
     appendProtoFloat(output, 8, -0.0004F);
     appendProtoFloat(output, 10, 3840.0F);
     appendProtoFloat(output, 11, 1920.0F);
-    appendProtoFloat(output, 12, yaw);
-    appendProtoFloat(output, 13, pitch);
-    appendProtoFloat(output, 14, roll);
+    if (!omit_proto3_zero || yaw != 0.0F) {
+        appendProtoFloat(output, 12, yaw);
+    }
+    if (!omit_proto3_zero || pitch != 0.0F) {
+        appendProtoFloat(output, 13, pitch);
+    }
+    if (!omit_proto3_zero || roll != 0.0F) {
+        appendProtoFloat(output, 14, roll);
+    }
     appendProtoFloat(output, 15, 0.00005F);
     appendProtoPackedFloats(output, 20, {0.001F, -0.002F});
     // DewarpParams.q 和 Quaternion message 均采用 wxyz。
@@ -551,12 +598,17 @@ std::vector<std::uint8_t> makeOq101Dewarp(float marker,
     appendProtoFloat(output, 25, -1000.0F);
     appendProtoPackedFloats(output, 27, {0.001F, -0.002F});
     appendProtoMessage(output, 28,
-                       makeVideoQuaternion(1.0F, 0.0F, 0.0F, 0.0F));
+                       makeVideoQuaternion(
+                           1.0F, 0.0F, 0.0F, 0.0F,
+                           omit_proto3_zero));
     return output;
 }
 
 std::vector<std::uint8_t> makeOqb101ProductMetaSample(
-    const std::string& proto_file_name = "dvtm_oqb101.proto") {
+    const std::string& proto_file_name = "dvtm_oqb101.proto",
+    bool proto3_zero_defaults = false,
+    bool omit_vsync_message = false,
+    bool omit_readout_message = false) {
     std::vector<std::uint8_t> clip_header;
     appendProtoString(clip_header, 1, proto_file_name);
     appendProtoString(clip_header, 2, "1.2.3");
@@ -569,18 +621,39 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
 
     std::vector<std::uint8_t> clip;
     appendProtoMessage(clip, 1, clip_header);
-    appendProtoMessage(clip, 4, protoScalar(123456));
-    appendProtoMessage(clip, 5,
-                       protoScalar(static_cast<std::uint64_t>(
-                           static_cast<std::int64_t>(-1))));
-    appendProtoMessage(clip, 10, protoScalar(400));
+    if (!omit_readout_message && proto3_zero_defaults) {
+        appendProtoMessage(clip, 4, {});
+    } else if (!omit_readout_message) {
+        appendProtoMessage(clip, 4, protoScalar(123456));
+    }
+    if (proto3_zero_defaults) {
+        // 外层 message 有 presence，但内部 uint32=0 按 proto3 规则省略。
+        appendProtoMessage(clip, 5, {});
+    } else {
+        appendProtoMessage(clip, 5,
+                           protoScalar(static_cast<std::uint64_t>(
+                               static_cast<std::int64_t>(-1))));
+    }
+    if (proto3_zero_defaults) {
+        appendProtoMessage(clip, 10, {});
+    } else {
+        appendProtoMessage(clip, 10, protoScalar(400));
+    }
     std::vector<std::uint8_t> sensor_fps;
     appendProtoFloat(sensor_fps, 1, 30.0F);
     appendProtoMessage(clip, 11, sensor_fps);
-    appendProtoMessage(clip, 12,
-                       protoScalar(static_cast<std::uint64_t>(
-                           static_cast<std::int64_t>(-37))));
-    appendProtoMessage(clip, 13, protoScalar(4702));
+    if (proto3_zero_defaults) {
+        appendProtoMessage(clip, 12, {});
+    } else {
+        appendProtoMessage(clip, 12,
+                           protoScalar(static_cast<std::uint64_t>(
+                               static_cast<std::int64_t>(-37))));
+    }
+    if (proto3_zero_defaults) {
+        appendProtoMessage(clip, 13, {});
+    } else {
+        appendProtoMessage(clip, 13, protoScalar(4702));
+    }
     appendProtoMessage(clip, 14, sensor_res);
 
     std::vector<std::uint8_t> frame_header;
@@ -600,7 +673,13 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
     std::vector<std::uint8_t> imu;
     appendProtoMessage(imu, 1, device_header);
     appendProtoMessage(imu, 2, multi);
-    appendProtoMessage(imu, 3, protoScalar(37));
+    if (!omit_vsync_message) {
+        if (proto3_zero_defaults) {
+            appendProtoMessage(imu, 3, {});
+        } else {
+            appendProtoMessage(imu, 3, protoScalar(37));
+        }
+    }
 
     std::vector<std::uint8_t> exposure_time;
     appendProtoVarint(exposure_time, 1, 1);
@@ -617,9 +696,17 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
     appendProtoMessage(product, 1, clip);
     std::vector<std::uint8_t> pano_dewarp;
     appendProtoMessage(pano_dewarp, 1,
-                       makeOq101Dewarp(1000.0F, -180.0F, 90.0F, 0.25F));
+                       makeOq101Dewarp(
+                           1000.0F, -180.0F, 90.0F,
+                           proto3_zero_defaults ? 0.0F : 0.25F,
+                           proto3_zero_defaults));
     appendProtoMessage(pano_dewarp, 2,
-                       makeOq101Dewarp(2000.0F, 0.5F, 90.25F, 0.75F));
+                       makeOq101Dewarp(
+                           2000.0F,
+                           proto3_zero_defaults ? 0.0F : 0.5F,
+                           90.25F,
+                           proto3_zero_defaults ? 0.0F : 0.75F,
+                           proto3_zero_defaults));
     std::vector<std::uint8_t> stream;
     appendProtoMessage(stream, 6, pano_dewarp);
     appendProtoMessage(product, 2, stream);
@@ -649,16 +736,16 @@ void appendBytes(std::vector<std::uint8_t>& destination,
     destination.insert(destination.end(), source.begin(), source.end());
 }
 
-std::vector<std::uint8_t> makeDjiMetadataMp4(
-    const std::string& proto_file_name = "dvtm_oqb101.proto") {
-    const auto sample = makeOqb101ProductMetaSample(proto_file_name);
-
+std::vector<std::uint8_t> makeDjiMetadataMp4FromSamples(
+    const std::vector<std::vector<std::uint8_t>>& samples) {
     std::vector<std::uint8_t> ftyp_payload{'i', 's', 'o', 'm', 0, 0, 0, 0,
                                            'i', 's', 'o', 'm'};
     const auto ftyp = makeBox("ftyp", ftyp_payload);
-    const std::uint32_t chunk_offset =
-        static_cast<std::uint32_t>(ftyp.size() + 8U);
-    const auto mdat = makeBox("mdat", sample);
+    std::vector<std::uint8_t> mdat_payload;
+    for (const auto& sample : samples) {
+        appendBytes(mdat_payload, sample);
+    }
+    const auto mdat = makeBox("mdat", mdat_payload);
 
     std::vector<std::uint8_t> stsd_payload(4);
     appendBe32(stsd_payload, 1);
@@ -667,8 +754,10 @@ std::vector<std::uint8_t> makeDjiMetadataMp4(
 
     std::vector<std::uint8_t> stsz_payload(4);
     appendBe32(stsz_payload, 0);
-    appendBe32(stsz_payload, 1);
-    appendBe32(stsz_payload, static_cast<std::uint32_t>(sample.size()));
+    appendBe32(stsz_payload, static_cast<std::uint32_t>(samples.size()));
+    for (const auto& sample : samples) {
+        appendBe32(stsz_payload, static_cast<std::uint32_t>(sample.size()));
+    }
 
     std::vector<std::uint8_t> stsc_payload(4);
     appendBe32(stsc_payload, 1);
@@ -677,8 +766,13 @@ std::vector<std::uint8_t> makeDjiMetadataMp4(
     appendBe32(stsc_payload, 1);
 
     std::vector<std::uint8_t> stco_payload(4);
-    appendBe32(stco_payload, 1);
-    appendBe32(stco_payload, chunk_offset);
+    appendBe32(stco_payload, static_cast<std::uint32_t>(samples.size()));
+    std::uint32_t chunk_offset =
+        static_cast<std::uint32_t>(ftyp.size() + 8U);
+    for (const auto& sample : samples) {
+        appendBe32(stco_payload, chunk_offset);
+        chunk_offset += static_cast<std::uint32_t>(sample.size());
+    }
 
     std::vector<std::uint8_t> stbl_payload;
     appendBytes(stbl_payload, makeBox("stsd", stsd_payload));
@@ -696,6 +790,16 @@ std::vector<std::uint8_t> makeDjiMetadataMp4(
     appendBytes(output, mdat);
     appendBytes(output, moov);
     return output;
+}
+
+std::vector<std::uint8_t> makeDjiMetadataMp4(
+    const std::string& proto_file_name = "dvtm_oqb101.proto",
+    bool proto3_zero_defaults = false,
+    bool omit_vsync_message = false,
+    bool omit_readout_message = false) {
+    return makeDjiMetadataMp4FromSamples({makeOqb101ProductMetaSample(
+        proto_file_name, proto3_zero_defaults, omit_vsync_message,
+        omit_readout_message)});
 }
 
 std::vector<std::uint8_t> makeClassicDng(ByteOrder order) {
@@ -3206,6 +3310,99 @@ void testVideoMetadata() {
         if (!oq101.value().imu_frames.empty()) {
             CHECK(oq101.value().imu_frames.front().multi_current.has_value());
             CHECK(oq101.value().imu_frames.front().vsync_position == 37U);
+        }
+    }
+
+    // DJI 的 proto3 生成器会省略隐式 presence 标量的零值。外层 wrapper/
+    // quaternion message 存在时，解析结果仍须与 Studio getter 一致地取 0；
+    // 外层 message 真正缺失时则继续保留 optional 的缺失语义。
+    const auto proto3_zero_mp4 = makeDjiMetadataMp4(
+        "dvtm_oq101.proto", true);
+    auto proto3_zero = panostitchkit::parseDjiVideoMetadata(
+        proto3_zero_mp4.data(), proto3_zero_mp4.size());
+    CHECK(proto3_zero.ok());
+    if (proto3_zero) {
+        const auto& zero_metadata = proto3_zero.value();
+        CHECK(zero_metadata.readout_time.has_value());
+        CHECK(zero_metadata.readout_time == 0U);
+        CHECK(zero_metadata.sensor_direction.has_value());
+        CHECK(zero_metadata.sensor_direction == 0);
+        CHECK(zero_metadata.imu_sampling_rate.has_value());
+        CHECK(zero_metadata.imu_sampling_rate == 0U);
+        CHECK(zero_metadata.itd_value.has_value());
+        CHECK(zero_metadata.itd_value == 0);
+        CHECK(zero_metadata.lro_value.has_value());
+        CHECK(zero_metadata.lro_value == 0U);
+        CHECK(zero_metadata.calibration.has_value());
+        if (zero_metadata.calibration) {
+            const auto& master = zero_metadata.calibration->master;
+            const auto& slave = zero_metadata.calibration->slave;
+            CHECK(near(master.cx, 0.0));
+            CHECK(near(master.cy, 0.0));
+            CHECK(near(master.yaw, 0.0));
+            CHECK(near(master.roll, 0.0));
+            CHECK(near(slave.cx, 0.0));
+            CHECK(near(slave.cy, 0.0));
+            CHECK(near(slave.roll, 0.0));
+            CHECK(near(master.camera_extrinsic.x, 0.0));
+            CHECK(near(master.camera_extrinsic.y, 0.0));
+            CHECK(near(master.camera_extrinsic.z, 0.0));
+            CHECK(near(master.camera_extrinsic.w, 1.0));
+        }
+        CHECK(zero_metadata.imu_frames.size() == 1U);
+        if (!zero_metadata.imu_frames.empty()) {
+            const auto& zero_frame = zero_metadata.imu_frames.front();
+            CHECK(zero_frame.vsync_position.has_value());
+            CHECK(zero_frame.vsync_position == 0U);
+            CHECK(zero_frame.multi_current.has_value());
+            if (zero_frame.multi_current) {
+                // DeviceAttitude.vsync 是另一套累计计数，不能填入相位字段。
+                CHECK(zero_frame.multi_current->vsync == 73U);
+            }
+        }
+    }
+
+    const auto missing_vsync_mp4 = makeDjiMetadataMp4(
+        "dvtm_oq101.proto", false, true);
+    auto missing_vsync = panostitchkit::parseDjiVideoMetadata(
+        missing_vsync_mp4.data(), missing_vsync_mp4.size());
+    CHECK(missing_vsync.ok());
+    if (missing_vsync && !missing_vsync.value().imu_frames.empty()) {
+        CHECK(!missing_vsync.value().imu_frames.front()
+                   .vsync_position.has_value());
+    }
+
+    const auto missing_readout_mp4 = makeDjiMetadataMp4(
+        "dvtm_oq101.proto", true, false, true);
+    auto missing_readout = panostitchkit::parseDjiVideoMetadata(
+        missing_readout_mp4.data(), missing_readout_mp4.size());
+    CHECK(missing_readout.ok());
+    if (missing_readout) {
+        CHECK(!missing_readout.value().readout_time.has_value());
+    }
+
+    const auto populated_sample = makeOqb101ProductMetaSample(
+        "dvtm_oq101.proto");
+    const auto placeholder_sample = makeOqb101ProductMetaSample(
+        "dvtm_oq101.proto", true);
+    for (const auto& samples : {
+             std::vector<std::vector<std::uint8_t>>{
+                 populated_sample, placeholder_sample},
+             std::vector<std::vector<std::uint8_t>>{
+                 placeholder_sample, populated_sample},
+         }) {
+        // 双 djmd 轨和逐帧 ProductMeta 会重复 clip wrapper：非零片段常量
+        // 必须优先于另一轨/后续帧的空 proto3 wrapper，与遍历顺序无关。
+        const auto merged_mp4 = makeDjiMetadataMp4FromSamples(samples);
+        auto merged = panostitchkit::parseDjiVideoMetadata(
+            merged_mp4.data(), merged_mp4.size());
+        CHECK(merged.ok());
+        if (merged) {
+            CHECK(merged.value().readout_time == 123456U);
+            CHECK(merged.value().sensor_direction == -1);
+            CHECK(merged.value().imu_sampling_rate == 400U);
+            CHECK(merged.value().itd_value == -37);
+            CHECK(merged.value().lro_value == 4702U);
         }
     }
 }
@@ -7750,6 +7947,7 @@ void testTraditionalCompensationContracts() {
 
 int main() {
     testDjiEisRuntimeOptionDefaults();
+    testDjiEisRuntimeVsyncPhase();
     testMetadataBlobs();
     testTiffReaders();
     testQuaternionMath();

@@ -30,6 +30,9 @@ struct VideoImuFrame {
     std::uint32_t stream_id = 0;
     std::optional<std::uint64_t> device_timestamp;
     std::optional<float> device_frequency;
+    // ImuVsyncPos 外层 message 的 presence。内部 vsync_pos 是 0..7 相位，
+    // proto3 会省略零值；message 存在但内部字段缺失时这里仍保存显式 0。
+    // 它与 TimedVideoAttitude::vsync 的持续递增 IMU 计数不是同一字段。
     std::optional<std::uint32_t> vsync_position;
 
     // FrameMetaOfCamera.ExposureTime.exposure_time。Studio 把元素 0、1

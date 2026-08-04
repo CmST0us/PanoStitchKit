@@ -4,6 +4,8 @@
 #include "panostitchkit/math.hpp"
 #include "panostitchkit/video_metadata.hpp"
 
+#include "dji_eis_runtime_internal.hpp"
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -21,6 +23,24 @@
 #endif
 
 namespace panostitchkit {
+
+namespace internal {
+
+Result<std::int32_t> resolveDjiOq101RuntimeVsyncPhase(
+    const VideoImuFrame& frame) {
+    // ImuVsyncPos.vsync_pos 是 8 相位的 proto3 隐式 uint32；相位 0 会从
+    // wire 省略。DeviceAttitude.vsync 则是持续递增的 IMU 计数，两者不是
+    // 同一字段，缺省时必须取 0，不能把累计计数传入 Runtime ABI。
+    const std::uint32_t vsync = frame.vsync_position.value_or(0U);
+    if (vsync > 7U) {
+        return Status::error(ErrorCode::out_of_bounds,
+                             "DJI OQ101 EIS runtime 的 vsync 相位必须在 0..7");
+    }
+    return static_cast<std::int32_t>(vsync);
+}
+
+}  // namespace internal
+
 namespace {
 
 constexpr char kRuntimeSha256[] =
@@ -384,13 +404,9 @@ Result<RuntimeFrameMetaOfImu> runtimeFrame(const VideoImuFrame& frame) {
         output.next_offset,
         "next");
     if (!status) return status;
-    const std::uint32_t vsync = frame.vsync_position.value_or(current->vsync);
-    if (vsync > static_cast<std::uint32_t>(
-                    std::numeric_limits<std::int32_t>::max())) {
-        return Status::error(ErrorCode::out_of_bounds,
-                             "DJI EIS runtime 的 vsync 超出 int32");
-    }
-    output.vsync_position = static_cast<std::int32_t>(vsync);
+    auto vsync = internal::resolveDjiOq101RuntimeVsyncPhase(frame);
+    if (!vsync) return vsync.status();
+    output.vsync_position = vsync.value();
     return output;
 }
 
@@ -512,6 +528,9 @@ Status DjiEisRuntimeHost::initialize(
         *metadata.sensor_height != 3840U ||
         !std::isfinite(*metadata.sensor_frame_rate) ||
         *metadata.sensor_frame_rate <= 0.0F ||
+        *metadata.readout_time == 0U ||
+        *metadata.imu_sampling_rate == 0U ||
+        *metadata.lro_value == 0U ||
         *metadata.readout_time > static_cast<std::uint64_t>(LONG_MAX) ||
         *metadata.imu_sampling_rate > static_cast<std::uint32_t>(INT_MAX) ||
         *metadata.lro_value > static_cast<std::uint32_t>(INT_MAX)) {
