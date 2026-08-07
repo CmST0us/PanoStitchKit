@@ -425,6 +425,44 @@ public:
         }
     }
 
+    Result<DjiOq101Main10GpuP010FrameResult>
+    processGpuFrameToEncoderP010(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master,
+        MetalP010Session& p010_session,
+        const VideoToolboxHevcEncoder& encoder) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        try {
+            return processGpuFrameToEncoderP010Unlocked(
+                frame_index, slave, master, p010_session, encoder);
+        } catch (const std::exception& exception) {
+            if (state_ == DjiOq101Main10StitcherState::ready) {
+                return failFrameUnlocked(
+                    frame_index,
+                    Status::error(
+                        ErrorCode::io_error,
+                        std::string("OQ101 GPU-native P010 每帧算法发生异常: ") +
+                            exception.what()));
+            }
+            return Status::error(
+                ErrorCode::io_error,
+                std::string("OQ101 processGpuFrameToEncoderP010 发生异常: ") +
+                    exception.what());
+        } catch (...) {
+            if (state_ == DjiOq101Main10StitcherState::ready) {
+                return failFrameUnlocked(
+                    frame_index,
+                    Status::error(
+                        ErrorCode::io_error,
+                        "OQ101 GPU-native P010 每帧算法发生未知异常"));
+            }
+            return Status::error(
+                ErrorCode::io_error,
+                "OQ101 processGpuFrameToEncoderP010 发生未知异常");
+        }
+    }
+
     void reset() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         releaseResourcesUnlocked();
@@ -904,10 +942,12 @@ private:
             render_views, process_seam, render_final);
     }
 
-    Result<DjiOq101Main10GpuFrameResult> processGpuFrameUnlocked(
+    template <typename FrameResult, typename RenderFinal>
+    Result<FrameResult> processGpuFramePipelineUnlocked(
         std::size_t frame_index,
         const MetalRgba16FloatFrame& slave,
-        const MetalRgba16FloatFrame& master) {
+        const MetalRgba16FloatFrame& master,
+        RenderFinal&& render_final) {
         const auto validate_inputs = [&]() -> Status {
             if (configuration_.compute_backend !=
                 DjiOq101Main10ComputeBackend::metal) {
@@ -960,7 +1000,7 @@ private:
                 rolling_mesh, masks_, configuration_.output_width,
                 configuration_.output_height,
                 configuration_.seam_first_row,
-                configuration_.seam_height, master, slave);
+                configuration_.seam_height, master, slave, true);
         };
         const auto process_seam = [&](DjiPanoRectMetalBgra8Pair& views)
             -> Result<Oq101ValidatedSeamProduct> {
@@ -1052,6 +1092,16 @@ private:
             validated.metrics = std::move(metrics).value();
             return validated;
         };
+        return processFramePipelineUnlocked<FrameResult>(
+            frame_index, true, validate_inputs,
+            render_views, process_seam,
+            std::forward<RenderFinal>(render_final));
+    }
+
+    Result<DjiOq101Main10GpuFrameResult> processGpuFrameUnlocked(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master) {
         const auto render_final = [&](
             const DjiEisDualCameraCpuMesh& rolling_mesh,
             const Oq101ValidatedSeamProduct& seam_product,
@@ -1068,9 +1118,39 @@ private:
                     configuration_.output_width,
                     configuration_.output_height);
         };
-        return processFramePipelineUnlocked<DjiOq101Main10GpuFrameResult>(
-            frame_index, true, validate_inputs,
-            render_views, process_seam, render_final);
+        return processGpuFramePipelineUnlocked<DjiOq101Main10GpuFrameResult>(
+            frame_index, slave, master, render_final);
+    }
+
+    Result<DjiOq101Main10GpuP010FrameResult>
+    processGpuFrameToEncoderP010Unlocked(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master,
+        MetalP010Session& p010_session,
+        const VideoToolboxHevcEncoder& encoder) {
+        const auto render_final = [&](
+            const DjiEisDualCameraCpuMesh& rolling_mesh,
+            const Oq101ValidatedSeamProduct& seam_product,
+            const DjiPisFlowAiSepCpstPayload& cylinder_cpst,
+            const DjiEisGlobalRotation3& global_rotation,
+            const DjiEisCpuCylinderOptions& cylinder_options)
+            -> Result<VideoToolboxPixelBuffer> {
+            auto cylinder = metal_session_.renderDjiEisCpstCylinderRgba16Float(
+                rolling_mesh, slave, master, seam_product.metal_seam,
+                configuration_.output_width,
+                configuration_.output_height, cylinder_cpst,
+                cylinder_options);
+            if (!cylinder) return cylinder.status();
+            return p010_session
+                .convertGlobalRotationGpuRgba16FloatToEncoderP010(
+                    cylinder.value(), global_rotation,
+                    configuration_.output_width,
+                    configuration_.output_height, encoder);
+        };
+        return processGpuFramePipelineUnlocked<
+            DjiOq101Main10GpuP010FrameResult>(
+                frame_index, slave, master, render_final);
     }
 
     Result<Rgba16FloatImage> renderCpuBackEnd(
@@ -1192,6 +1272,21 @@ DjiOq101Main10Stitcher::processGpuFrame(
                              "已移出的 OQ101 Stitcher 未初始化");
     }
     return impl_->processGpuFrame(frame_index, slave, master);
+}
+
+Result<DjiOq101Main10GpuP010FrameResult>
+DjiOq101Main10Stitcher::processGpuFrameToEncoderP010(
+    std::size_t frame_index,
+    const MetalRgba16FloatFrame& slave,
+    const MetalRgba16FloatFrame& master,
+    MetalP010Session& p010_session,
+    const VideoToolboxHevcEncoder& encoder) {
+    if (!impl_) {
+        return Status::error(ErrorCode::unsupported,
+                             "已移出的 OQ101 Stitcher 未初始化");
+    }
+    return impl_->processGpuFrameToEncoderP010(
+        frame_index, slave, master, p010_session, encoder);
 }
 
 void DjiOq101Main10Stitcher::reset() noexcept {

@@ -7,6 +7,7 @@
 #include <string>
 
 #include "panostitchkit/image16.hpp"
+#include "panostitchkit/metal_p010.hpp"
 #include "panostitchkit/metal_rgba16f_frame.hpp"
 #include "panostitchkit/status.hpp"
 #include "panostitchkit/video_metadata.hpp"
@@ -110,6 +111,13 @@ struct DjiOq101Main10GpuFrameResult {
     DjiOq101Main10FrameDiagnostics diagnostics;
 };
 
+// 与 GPU RGBA 结果使用完全相同的 rolling/AI/CPST/D/E 状态推进，但最终
+// Global 采样直接量化到编码器 P010 pool，不物化旋转后的 8K RGBA 纹理。
+struct DjiOq101Main10GpuP010FrameResult {
+    VideoToolboxPixelBuffer panorama;
+    DjiOq101Main10FrameDiagnostics diagnostics;
+};
+
 // OQ101 ordinary Main10 的有状态 SDK 主链。initialize() 一次性完成 metadata
 // 与 2:1 几何校验、版本资源/mask、基础相机、EIS D/E Runtime、普通并行
 // PISFlowAi_Sep 以及默认 Metal Session 初始化。processFrame() 只接受已经是
@@ -154,6 +162,17 @@ public:
         std::size_t frame_index,
         const MetalRgba16FloatFrame& slave,
         const MetalRgba16FloatFrame& master);
+
+    // 导出专用 GPU 常驻入口。算法与 processGpuFrame() 相同；只融合最后的
+    // Global→P010 边界。p010_session 与 encoder 必须和输入使用同一 Metal
+    // device，encoder 必须配置为目标尺寸的 BT.709 limited P010。
+    Result<DjiOq101Main10GpuP010FrameResult>
+    processGpuFrameToEncoderP010(
+        std::size_t frame_index,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master,
+        MetalP010Session& p010_session,
+        const VideoToolboxHevcEncoder& encoder);
 
     void reset() noexcept;
     DjiOq101Main10StitcherState state() const noexcept;

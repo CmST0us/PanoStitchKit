@@ -4,6 +4,7 @@
 #include <string>
 
 #include "panostitchkit/image16.hpp"
+#include "panostitchkit/eis_global_render.hpp"
 #include "panostitchkit/metal_rgba16f_frame.hpp"
 #include "panostitchkit/status.hpp"
 #include "panostitchkit/video_toolbox_codec.hpp"
@@ -33,10 +34,10 @@ struct MetalP010StagingCacheInfo {
     std::size_t encode_allocation_count = 0U;
 };
 
-// GPU-native 主链的有界池与传输计数。gpu_decode_pool_capacity 固定至少为 2，
-// 使 Camera01/slave 与 Camera00/master 两眼可同时持有 lease；池满时入口直接
-// 失败，不逐帧临时扩容。cpu_* 只统计显式兼容 API 的 CPU 物化/上传，新 GPU
-// 入口成功时这两个计数必须保持不变。
+// GPU-native 主链的有界池与传输计数。gpu_decode_pool_capacity 固定至少为 4，
+// 使当前双目输入和下一帧双目预取能同时持有 lease；池满时入口直接失败，
+// 不逐帧临时扩容。cpu_* 只统计显式兼容 API 的 CPU 物化/上传，新 GPU 入口
+// 成功时这两个计数必须保持不变。
 struct MetalP010GpuInteropInfo {
     std::size_t gpu_decode_pool_capacity = 0U;
     std::size_t gpu_decode_pool_width = 0U;
@@ -46,6 +47,7 @@ struct MetalP010GpuInteropInfo {
     std::size_t gpu_decode_pool_allocation_count = 0U;
     std::size_t gpu_decode_count = 0U;
     std::size_t gpu_encode_count = 0U;
+    std::size_t global_rotation_p010_encode_count = 0U;
     std::size_t encoder_pixel_buffer_allocation_count = 0U;
     std::size_t cpu_readback_count = 0U;
     std::size_t cpu_upload_count = 0U;
@@ -100,6 +102,18 @@ public:
     Result<VideoToolboxPixelBuffer>
     convertGpuRgba16FloatToEncoderP010(
         const MetalRgba16FloatFrame& input,
+        const VideoToolboxHevcEncoder& encoder);
+
+    // 把 DJI 后置全局旋转采样与 BT.709 limited P010 量化合并为一个
+    // half-resolution compute pass。输入通常是 Cylinder 的 RGBA16Float
+    // 输出；不物化旋转后的 8K RGBA 纹理。坐标、half sampler 边界和 2x2
+    // chroma 平均顺序与两个独立 pass 保持一致。
+    Result<VideoToolboxPixelBuffer>
+    convertGlobalRotationGpuRgba16FloatToEncoderP010(
+        const MetalRgba16FloatFrame& input,
+        const DjiEisGlobalRotation3& row_major_rotation,
+        std::size_t output_width,
+        std::size_t output_height,
         const VideoToolboxHevcEncoder& encoder);
 
     // 直接读取 VideoToolbox/CVPixelBuffer 的两个 P010 plane，在 GPU 上转换后把

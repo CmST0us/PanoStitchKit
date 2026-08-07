@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -12,9 +14,12 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -42,6 +47,7 @@ using panostitchkit::ErrorCode;
 using panostitchkit::HevcMp4Muxer;
 using panostitchkit::HevcMp4MuxerConfig;
 using panostitchkit::MetalP010Session;
+using panostitchkit::MetalRgba16FloatFrame;
 using panostitchkit::OsvCamera;
 using panostitchkit::OsvCameraStreamInfo;
 using panostitchkit::OsvCameraVideoPacket;
@@ -72,6 +78,7 @@ struct CommandLineOptions {
     std::string output_path;
     std::size_t frame_count = kDefaultFrameCount;
     std::uint32_t bitrate = kDefaultBitrate;
+    std::optional<double> encoder_quality;
     bool overwrite = false;
     DjiOq101Main10AiBackend ai_backend = DjiOq101Main10AiBackend::mnn;
     DjiOq101Main10ComputeBackend compute_backend =
@@ -104,6 +111,27 @@ bool parseUnsigned(const char* text, std::uint64_t maximum,
     return true;
 }
 
+bool parseEncoderQuality(const char* text, double* output) {
+    if (text == nullptr || output == nullptr || *text == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const double parsed = std::strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0' ||
+        !std::isfinite(parsed) || parsed < 0.0 || parsed > 1.0) {
+        return false;
+    }
+    *output = parsed;
+    return true;
+}
+
+std::string encoderQualityLabel(const std::optional<double>& quality) {
+    if (!quality.has_value()) return "default";
+    std::ostringstream output;
+    output << std::setprecision(std::numeric_limits<double>::max_digits10)
+           << *quality;
+    return output.str();
+}
+
 bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
     if (output == nullptr || argc < 3) return false;
     output->input_path = argv[1];
@@ -126,6 +154,10 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
                 return false;
             }
             output->bitrate = static_cast<std::uint32_t>(value);
+        } else if (argument == "--encoder-quality" && index + 1 < argc) {
+            double value = 0.0;
+            if (!parseEncoderQuality(argv[++index], &value)) return false;
+            output->encoder_quality = value;
         } else if (argument == "--backend" && index + 1 < argc) {
             const std::string value = argv[++index];
             if (value == "mnn") {
@@ -160,8 +192,10 @@ void printUsage() {
         << "usage: pano_stitch_dji_osv_main10 <input.OSV> <output.mp4>\n"
            "       [--frames N] [--backend mnn|studio]\n"
            "       [--compute-backend metal|cpu] [--bitrate bits_per_second]\n"
+           "       [--encoder-quality 0..1]\n"
            "       [--overwrite]\n"
-           "注意：当前原生工具只输出视频轨，不复用 OSV 音频。\n";
+           "注意：当前原生工具只输出视频轨，不复用 OSV 音频；未显式提供\n"
+           "--encoder-quality 时保留 VideoToolbox 默认码率/质量策略。\n";
 }
 
 bool sameColor(const VideoColorInfo& left,
@@ -200,6 +234,106 @@ panostitchkit::Result<bool> sameExistingFile(
     return left_info.st_dev == right_info.st_dev &&
            left_info.st_ino == right_info.st_ino;
 }
+
+// 导出流水线只保留第一个错误。失败会同时取消上下游队列，避免某个 worker
+// 因有界队列已满而永久等待。
+class PipelineFailure {
+public:
+    void set(Status status) {
+        if (status.ok()) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (failed_.load(std::memory_order_relaxed)) return;
+        status_ = std::move(status);
+        failed_.store(true, std::memory_order_release);
+    }
+
+    bool failed() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
+
+    Status status() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return status_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::atomic<bool> failed_{false};
+    Status status_ = Status::success();
+};
+
+template <typename T>
+class BoundedQueue {
+public:
+    explicit BoundedQueue(std::size_t capacity)
+        : capacity_(std::max<std::size_t>(1U, capacity)) {}
+
+    BoundedQueue(const BoundedQueue&) = delete;
+    BoundedQueue& operator=(const BoundedQueue&) = delete;
+
+    bool waitForSpace() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        not_full_.wait(lock, [&] {
+            return cancelled_ || closed_ || queue_.size() < capacity_;
+        });
+        return !cancelled_ && !closed_;
+    }
+
+    bool push(T&& value) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        not_full_.wait(lock, [&] {
+            return cancelled_ || closed_ || queue_.size() < capacity_;
+        });
+        if (cancelled_ || closed_) return false;
+        queue_.push_back(std::move(value));
+        maximum_size_ = std::max(maximum_size_, queue_.size());
+        not_empty_.notify_one();
+        return true;
+    }
+
+    bool pop(T* output) {
+        if (output == nullptr) return false;
+        std::unique_lock<std::mutex> lock(mutex_);
+        not_empty_.wait(lock, [&] {
+            return cancelled_ || !queue_.empty() || closed_;
+        });
+        if (cancelled_ || queue_.empty()) return false;
+        *output = std::move(queue_.front());
+        queue_.pop_front();
+        not_full_.notify_one();
+        return true;
+    }
+
+    void close() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        not_empty_.notify_all();
+        not_full_.notify_all();
+    }
+
+    void cancel() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_ = true;
+        queue_.clear();
+        not_empty_.notify_all();
+        not_full_.notify_all();
+    }
+
+    std::size_t maximumSize() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return maximum_size_;
+    }
+
+private:
+    const std::size_t capacity_;
+    mutable std::mutex mutex_;
+    std::condition_variable not_empty_;
+    std::condition_variable not_full_;
+    std::deque<T> queue_;
+    std::size_t maximum_size_ = 0U;
+    bool closed_ = false;
+    bool cancelled_ = false;
+};
 
 struct TimeKey {
     std::int64_t value = 0;
@@ -340,6 +474,22 @@ struct DecoderState {
     std::size_t compressed_bytes = 0U;
 };
 
+struct PreparedGpuFrame {
+    std::size_t frame_index = 0U;
+    std::int64_t pts_ticks = 0;
+    VideoCodecTime pts;
+    VideoCodecTime duration;
+    MetalRgba16FloatFrame slave;
+    MetalRgba16FloatFrame master;
+};
+
+struct StitchedGpuFrame {
+    std::size_t frame_index = 0U;
+    VideoCodecTime pts;
+    VideoCodecTime duration;
+    VideoToolboxPixelBuffer panorama;
+};
+
 struct NativePipeline {
     std::array<DecoderState, 2> decoders;
     OsvDualCameraFrameScheduler scheduler;
@@ -349,7 +499,9 @@ struct NativePipeline {
     std::unique_ptr<HevcMp4Muxer> muxer;
     EncodedOutputQueue encoded_output;
     std::size_t target_frame_count = 0U;
+    std::size_t prepared_frame_count = 0U;
     std::size_t processed_frame_count = 0U;
+    std::size_t scanned_packets = 0U;
     std::int32_t time_base_num = 1;
     std::int32_t time_base_den = 30000;
     std::int64_t expected_frame_duration_ticks = 1001;
@@ -357,6 +509,10 @@ struct NativePipeline {
     double p010_decode_ms = 0.0;
     double stitch_ms = 0.0;
     double p010_encode_ms = 0.0;
+    double video_encode_submit_ms = 0.0;
+    double mux_ms = 0.0;
+    std::size_t prepared_queue_max_depth = 0U;
+    std::size_t stitched_queue_max_depth = 0U;
 };
 
 Status validateDecodedFrame(const DecoderState& state,
@@ -371,6 +527,479 @@ Status validateDecodedFrame(const DecoderState& state,
         return Status::error(
             ErrorCode::invalid_format,
             "VideoToolbox 输出尺寸、P010 range、色彩或时间字段不一致");
+    }
+    return Status::success();
+}
+
+Status validatePairTiming(const OsvDecodedFramePair& pair,
+                          std::size_t frame_index,
+                          const NativePipeline& pipeline,
+                          std::int64_t* pts_ticks_output) {
+    if (pts_ticks_output == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "PTS tick 输出为空");
+    }
+    auto slave_duration = exactTicks(
+        pair.camera01_slave.duration, pipeline.time_base_num,
+        pipeline.time_base_den, "slave duration");
+    if (!slave_duration) return slave_duration.status();
+    auto master_duration = exactTicks(
+        pair.camera00_master.duration, pipeline.time_base_num,
+        pipeline.time_base_den, "master duration");
+    if (!master_duration) return master_duration.status();
+    auto pts_ticks = exactTicks(pair.pts, pipeline.time_base_num,
+                                pipeline.time_base_den, "pair PTS");
+    if (!pts_ticks) return pts_ticks.status();
+    const std::int64_t expected_pts =
+        static_cast<std::int64_t>(frame_index) *
+        pipeline.expected_frame_duration_ticks;
+    if (slave_duration.value() != pipeline.expected_frame_duration_ticks ||
+        master_duration.value() != pipeline.expected_frame_duration_ticks ||
+        pts_ticks.value() != expected_pts) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "双路 PTS/duration 与 30000/1001 metadata frame_index 不一致");
+    }
+    *pts_ticks_output = pts_ticks.value();
+    return Status::success();
+}
+
+Status prepareReadyGpuPairs(
+    NativePipeline* pipeline,
+    BoundedQueue<PreparedGpuFrame>* prepared_queue) {
+    if (pipeline == nullptr || prepared_queue == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "GPU 预取流水线参数为空");
+    }
+    while (true) {
+        auto ready = pipeline->scheduler.popReady();
+        if (!ready) return ready.status();
+        if (!ready.value().has_value()) return Status::success();
+        if (pipeline->prepared_frame_count >= pipeline->target_frame_count) {
+            return Status::error(ErrorCode::invalid_format,
+                                 "解码器输出超过请求帧数");
+        }
+
+        // 先等队列空位再占用下一组双目 RGBA16F 槽，保证四槽池严格只覆盖
+        // 当前拼接帧与一帧预取。
+        if (!prepared_queue->waitForSpace()) {
+            return Status::error(ErrorCode::io_error,
+                                 "GPU 预取队列已取消");
+        }
+
+        OsvDecodedFramePair pair = std::move(*ready.value());
+        std::int64_t pts_ticks = 0;
+        Status status = validatePairTiming(
+            pair, pipeline->prepared_frame_count, *pipeline, &pts_ticks);
+        if (!status) return status;
+
+        const auto decode_start = std::chrono::steady_clock::now();
+        auto slave_rgba =
+            pipeline->p010.convertP010Bt709LimitedToGpuRgba16Float(
+                pair.camera01_slave.pixel_buffer);
+        if (!slave_rgba) {
+            return withContext("slave P010→GPU RGBA16F",
+                               slave_rgba.status());
+        }
+        auto master_rgba =
+            pipeline->p010.convertP010Bt709LimitedToGpuRgba16Float(
+                pair.camera00_master.pixel_buffer);
+        if (!master_rgba) {
+            return withContext("master P010→GPU RGBA16F",
+                               master_rgba.status());
+        }
+        pipeline->p010_decode_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - decode_start)
+                .count();
+
+        PreparedGpuFrame prepared;
+        prepared.frame_index = pipeline->prepared_frame_count;
+        prepared.pts_ticks = pts_ticks;
+        prepared.pts = pair.pts;
+        prepared.duration = pair.camera01_slave.duration;
+        prepared.slave = std::move(slave_rgba).value();
+        prepared.master = std::move(master_rgba).value();
+        if (!prepared_queue->push(std::move(prepared))) {
+            return Status::error(ErrorCode::io_error,
+                                 "GPU 预取队列已关闭");
+        }
+        ++pipeline->prepared_frame_count;
+    }
+}
+
+Status consumeDecodedForGpuPipeline(
+    std::size_t slot,
+    std::vector<DecodedVideoFrame>* completed,
+    NativePipeline* pipeline,
+    BoundedQueue<PreparedGpuFrame>* prepared_queue) {
+    if (pipeline == nullptr || prepared_queue == nullptr ||
+        slot >= pipeline->decoders.size() || completed == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "GPU decode producer 参数非法");
+    }
+    DecoderState& decoder = pipeline->decoders[slot];
+    for (auto& frame : *completed) {
+        Status status = validateDecodedFrame(decoder, frame);
+        if (!status) return status;
+        status = pipeline->scheduler.pushDecodedFrame(
+            decoder.info->camera, std::move(frame));
+        if (!status) return status;
+        ++decoder.output_count;
+    }
+    completed->clear();
+    return prepareReadyGpuPairs(pipeline, prepared_queue);
+}
+
+Status finishDecoderForGpuPipeline(
+    std::size_t slot,
+    NativePipeline* pipeline,
+    BoundedQueue<PreparedGpuFrame>* prepared_queue) {
+    std::vector<DecodedVideoFrame> completed;
+    Status status = pipeline->decoders[slot].decoder->drain(&completed);
+    if (!status) return status;
+    status = consumeDecodedForGpuPipeline(
+        slot, &completed, pipeline, prepared_queue);
+    if (!status) return status;
+    status = pipeline->decoders[slot].decoder->finish(&completed);
+    if (!status) return status;
+    return consumeDecodedForGpuPipeline(
+        slot, &completed, pipeline, prepared_queue);
+}
+
+Status producePreparedGpuFrames(
+    OsvDemuxer* demuxer,
+    NativePipeline* pipeline,
+    BoundedQueue<PreparedGpuFrame>* prepared_queue,
+    const PipelineFailure* failure) {
+    if (demuxer == nullptr || pipeline == nullptr ||
+        prepared_queue == nullptr || failure == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "GPU decode producer 缺少依赖");
+    }
+
+    while ((pipeline->decoders[0].submitted_count <
+                pipeline->target_frame_count ||
+            pipeline->decoders[1].submitted_count <
+                pipeline->target_frame_count) &&
+           pipeline->scanned_packets < kMaximumPacketsToScan) {
+        if (failure->failed()) return Status::success();
+        auto packet_result = demuxer->readPacket();
+        if (!packet_result) return packet_result.status();
+        if (!packet_result.value().has_value()) break;
+        ++pipeline->scanned_packets;
+        OsvDemuxedPacket& packet = *packet_result.value();
+        auto* camera_packet = std::get_if<OsvCameraVideoPacket>(&packet);
+        if (camera_packet == nullptr) continue;
+        if (!sameTime(camera_packet->sample.pts,
+                      camera_packet->sample.dts)) {
+            return Status::error(
+                ErrorCode::invalid_format,
+                "原生 OQ101 工具只接受无 B-frame 重排的 PTS=DTS 视频流");
+        }
+        const std::size_t slot =
+            camera_packet->camera == OsvCamera::camera01_slave ? 0U : 1U;
+        DecoderState& decoder = pipeline->decoders[slot];
+        if (decoder.submitted_count >= pipeline->target_frame_count) continue;
+        if (decoder.submitted_count == 0U &&
+            !camera_packet->sample.keyframe) {
+            return Status::error(ErrorCode::invalid_format,
+                                 "双路 camera 首包必须为同步帧");
+        }
+        Status status = pipeline->scheduler.registerSubmittedFrame(
+            camera_packet->camera, camera_packet->sample.pts);
+        if (!status) return status;
+        std::vector<DecodedVideoFrame> completed;
+        status = decoder.decoder->decode(camera_packet->sample, &completed);
+        if (!status) return status;
+        ++decoder.submitted_count;
+        decoder.compressed_bytes += camera_packet->sample.data.size();
+        status = consumeDecodedForGpuPipeline(
+            slot, &completed, pipeline, prepared_queue);
+        if (!status) return status;
+    }
+    if (failure->failed()) return Status::success();
+    if (pipeline->decoders[0].submitted_count !=
+            pipeline->target_frame_count ||
+        pipeline->decoders[1].submitted_count !=
+            pipeline->target_frame_count) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "OSV 在 EOF/安全上限前没有足够的双路视频帧");
+    }
+
+    Status status = pipeline->scheduler.endInput(OsvCamera::camera01_slave);
+    if (!status) return status;
+    status = pipeline->scheduler.endInput(OsvCamera::camera00_master);
+    if (!status) return status;
+    for (std::size_t slot = 0U; slot < pipeline->decoders.size(); ++slot) {
+        status = finishDecoderForGpuPipeline(
+            slot, pipeline, prepared_queue);
+        if (!status) return status;
+    }
+    status = prepareReadyGpuPairs(pipeline, prepared_queue);
+    if (!status) return status;
+    status = pipeline->scheduler.finish();
+    if (!status) return status;
+    if (pipeline->prepared_frame_count != pipeline->target_frame_count ||
+        pipeline->decoders[0].output_count != pipeline->target_frame_count ||
+        pipeline->decoders[1].output_count != pipeline->target_frame_count) {
+        return Status::error(
+            ErrorCode::invalid_format,
+            "双路解码或 GPU 预取最终帧数不一致");
+    }
+    return Status::success();
+}
+
+Status finishEncoderAndMux(NativePipeline* pipeline) {
+    std::vector<EncodedVideoSample> completed;
+    Status status = pipeline->encoder->finish(&completed);
+    if (!status) return withContext("flush VideoToolbox Main10", status);
+    status = pipeline->encoded_output.ingest(&completed);
+    if (!status) return status;
+    status = pipeline->encoded_output.drain(pipeline->muxer.get());
+    if (!status) return withContext("写最终 MP4 样本", status);
+    status = pipeline->encoded_output.finish(pipeline->target_frame_count);
+    if (!status) return status;
+    status = pipeline->muxer->finish();
+    if (!status) return withContext("完成 video-only MP4", status);
+    return Status::success();
+}
+
+Status encodeStitchedGpuFrames(
+    NativePipeline* pipeline,
+    BoundedQueue<StitchedGpuFrame>* stitched_queue,
+    const PipelineFailure* failure) {
+    if (pipeline == nullptr || stitched_queue == nullptr ||
+        failure == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "GPU encode worker 缺少依赖");
+    }
+    std::size_t consumed_count = 0U;
+    StitchedGpuFrame frame;
+    while (stitched_queue->pop(&frame)) {
+        if (frame.frame_index != consumed_count || !frame.panorama.valid()) {
+            return Status::error(
+                ErrorCode::invalid_format,
+                "GPU encode worker 收到乱序或无效的全景帧");
+        }
+
+        Status status = pipeline->encoded_output.expect(frame.pts);
+        if (!status) return status;
+        std::vector<EncodedVideoSample> completed;
+        const auto encode_start = std::chrono::steady_clock::now();
+        status = pipeline->encoder->encode(
+            frame.panorama, frame.pts, frame.duration, &completed);
+        pipeline->video_encode_submit_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - encode_start)
+                .count();
+        if (!status) return withContext("VideoToolbox Main10 编码", status);
+
+        const auto mux_start = std::chrono::steady_clock::now();
+        status = pipeline->encoded_output.ingest(&completed);
+        if (!status) return status;
+        status = pipeline->encoded_output.drain(pipeline->muxer.get());
+        pipeline->mux_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - mux_start)
+                .count();
+        if (!status) return withContext("HEVC MP4 mux", status);
+        ++consumed_count;
+        frame = {};
+    }
+
+    if (failure->failed()) return Status::success();
+    if (consumed_count != pipeline->target_frame_count) {
+        return Status::error(ErrorCode::invalid_format,
+                             "GPU encode worker 在目标帧数前结束");
+    }
+    return finishEncoderAndMux(pipeline);
+}
+
+Status runMetalPipelinedExport(OsvDemuxer* demuxer,
+                               NativePipeline* pipeline) {
+    if (demuxer == nullptr || pipeline == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "Metal 流水线缺少 demuxer 或状态");
+    }
+    const auto interop = pipeline->p010.gpuInteropInfo();
+    if (interop.gpu_decode_pool_capacity < 4U) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "Metal 流水线要求至少四个有界 RGBA16F 双帧预取槽");
+    }
+
+    BoundedQueue<PreparedGpuFrame> prepared_queue(1U);
+    BoundedQueue<StitchedGpuFrame> stitched_queue(1U);
+    PipelineFailure failure;
+    const auto signal_failure = [&](Status status) {
+        failure.set(std::move(status));
+        prepared_queue.cancel();
+        stitched_queue.cancel();
+    };
+
+    std::thread producer;
+    std::thread encoder;
+    struct WorkerJoinGuard {
+        std::thread& producer;
+        std::thread& encoder;
+        BoundedQueue<PreparedGpuFrame>& prepared_queue;
+        BoundedQueue<StitchedGpuFrame>& stitched_queue;
+        bool armed = true;
+
+        ~WorkerJoinGuard() noexcept {
+            if (!armed) return;
+            prepared_queue.cancel();
+            stitched_queue.cancel();
+            if (producer.joinable()) producer.join();
+            if (encoder.joinable()) encoder.join();
+        }
+
+        void dismiss() noexcept { armed = false; }
+    } worker_guard{producer, encoder, prepared_queue, stitched_queue};
+    try {
+        producer = std::thread([&] {
+            @autoreleasepool {
+                try {
+                    Status status = producePreparedGpuFrames(
+                        demuxer, pipeline, &prepared_queue, &failure);
+                    if (!status) signal_failure(withContext(
+                        "双路 demux/硬解/P010 预取", status));
+                } catch (const std::exception& exception) {
+                    signal_failure(Status::error(
+                        ErrorCode::io_error,
+                        std::string("GPU decode producer 异常：") +
+                            exception.what()));
+                } catch (...) {
+                    signal_failure(Status::error(
+                        ErrorCode::io_error,
+                        "GPU decode producer 未知异常"));
+                }
+                prepared_queue.close();
+            }
+        });
+        encoder = std::thread([&] {
+            @autoreleasepool {
+                try {
+                    Status status = encodeStitchedGpuFrames(
+                        pipeline, &stitched_queue, &failure);
+                    if (!status) signal_failure(withContext(
+                        "P010/VideoToolbox/MP4 worker", status));
+                } catch (const std::exception& exception) {
+                    signal_failure(Status::error(
+                        ErrorCode::io_error,
+                        std::string("GPU encode worker 异常：") +
+                            exception.what()));
+                } catch (...) {
+                    signal_failure(Status::error(
+                        ErrorCode::io_error,
+                        "GPU encode worker 未知异常"));
+                }
+            }
+        });
+    } catch (const std::exception& exception) {
+        signal_failure(Status::error(
+            ErrorCode::io_error,
+            std::string("无法创建导出 worker：") + exception.what()));
+        return failure.status();
+    }
+
+    try {
+        while (pipeline->processed_frame_count <
+                   pipeline->target_frame_count &&
+               !failure.failed()) {
+            // 先等待下游空位，使编码器 P010 pool 的客户端在途帧严格有界。
+            if (!stitched_queue.waitForSpace()) break;
+            PreparedGpuFrame prepared;
+            if (!prepared_queue.pop(&prepared)) break;
+            if (prepared.frame_index != pipeline->processed_frame_count) {
+                signal_failure(Status::error(
+                    ErrorCode::invalid_format,
+                    "Stitcher 收到乱序的 GPU 预取帧"));
+                break;
+            }
+
+            const auto stitch_start = std::chrono::steady_clock::now();
+            auto stitched = pipeline->stitcher.processGpuFrameToEncoderP010(
+                prepared.frame_index, prepared.slave, prepared.master,
+                pipeline->p010, *pipeline->encoder);
+            const auto stitch_end = std::chrono::steady_clock::now();
+            const double frame_ms =
+                std::chrono::duration<double, std::milli>(
+                    stitch_end - stitch_start)
+                    .count();
+            pipeline->stitch_ms += frame_ms;
+            if (!stitched) {
+                signal_failure(withContext(
+                    "OQ101 Main10 GPU 常驻拼接/EIS", stitched.status()));
+                break;
+            }
+            auto result = std::move(stitched).value();
+            const auto stitch_config = pipeline->stitcher.configuration();
+            if (!result.panorama.valid() ||
+                result.panorama.width() != stitch_config.output_width ||
+                result.panorama.height() != stitch_config.output_height ||
+                result.panorama.pixelFormat() !=
+                    VideoToolboxPixelFormat::p010_video_range) {
+                signal_failure(Status::error(
+                    ErrorCode::invalid_format,
+                    "GPU Stitcher 的 P010 输出格式/尺寸与初始化配置不一致"));
+                break;
+            }
+
+            StitchedGpuFrame output;
+            output.frame_index = prepared.frame_index;
+            output.pts = prepared.pts;
+            output.duration = prepared.duration;
+            output.panorama = std::move(result.panorama);
+            pipeline->last_diagnostics = result.diagnostics;
+            if (!stitched_queue.push(std::move(output))) break;
+            ++pipeline->processed_frame_count;
+            // stderr 默认逐次 flush；每秒报告一次即可观察长任务进度，避免 8K
+            // 实时导出为每一帧支付同步终端 I/O。
+            if (pipeline->processed_frame_count == 1U ||
+                pipeline->processed_frame_count ==
+                    pipeline->target_frame_count ||
+                (pipeline->processed_frame_count % 30U) == 0U) {
+                std::cerr << "frame=" << pipeline->processed_frame_count << '/'
+                          << pipeline->target_frame_count
+                          << " pts=" << prepared.pts_ticks << '/'
+                          << pipeline->time_base_den
+                          << " stitch_ms=" << std::fixed
+                          << std::setprecision(3) << frame_ms << '\n';
+            }
+        }
+
+        if (!failure.failed() &&
+            pipeline->processed_frame_count != pipeline->target_frame_count) {
+            signal_failure(Status::error(
+                ErrorCode::invalid_format,
+                "GPU decode producer 在目标帧数前结束"));
+        }
+    } catch (const std::exception& exception) {
+        signal_failure(Status::error(
+            ErrorCode::io_error,
+            std::string("GPU stitch 主流水线异常：") + exception.what()));
+    } catch (...) {
+        signal_failure(Status::error(
+            ErrorCode::io_error,
+            "GPU stitch 主流水线未知异常"));
+    }
+    if (!failure.failed()) stitched_queue.close();
+    if (producer.joinable()) producer.join();
+    if (encoder.joinable()) encoder.join();
+    worker_guard.dismiss();
+    pipeline->prepared_queue_max_depth = prepared_queue.maximumSize();
+    pipeline->stitched_queue_max_depth = stitched_queue.maximumSize();
+
+    if (failure.failed()) return failure.status();
+    if (pipeline->prepared_frame_count != pipeline->target_frame_count ||
+        pipeline->processed_frame_count != pipeline->target_frame_count ||
+        pipeline->encoded_output.writtenCount() !=
+            pipeline->target_frame_count) {
+        return Status::error(ErrorCode::invalid_format,
+                             "有界 GPU 导出流水线最终帧数不一致");
     }
     return Status::success();
 }
@@ -727,7 +1356,15 @@ int run(const CommandLineOptions& options) {
     encoder_config.input_format =
         VideoToolboxPixelFormat::p010_video_range;
     encoder_config.color = VideoColorInfo{};
-    encoder_config.real_time = false;
+    // 有界 worker 会持续向 8K Main10 硬编提交帧。实时模式避免离线质量队列
+    // 在 VTCompressionSessionEncodeFrame 内形成约 50 ms/帧的同步背压；码率、
+    // profile、关键帧间隔与禁止重排契约保持不变。
+    const bool encoder_realtime =
+        options.compute_backend == DjiOq101Main10ComputeBackend::metal;
+    encoder_config.real_time = encoder_realtime;
+    // quality 会改变 VideoToolbox 的率控/画质语义，只接受调用方显式选择；
+    // 不把特定设备、特定素材上校准出的性能档位偷设为 SDK 默认值。
+    encoder_config.quality = options.encoder_quality;
     encoder_config.allow_frame_reordering = false;
     encoder_config.require_hardware = true;
     auto encoder = VideoToolboxHevcEncoder::create(encoder_config);
@@ -755,17 +1392,24 @@ int run(const CommandLineOptions& options) {
                  "->GPU_OQ101_PanoRect_AI_CPST_EIS->Metal_P010"
                  "->VT_hardware_encode->MP4\n"
               << "video_only=1 audio_mux=0 frames=" << options.frame_count
-              << " bitrate=" << options.bitrate << '\n';
+              << " bitrate=" << options.bitrate
+              << " encoder_realtime=" << (encoder_realtime ? 1 : 0)
+              << " encoder_quality="
+              << encoderQualityLabel(options.encoder_quality)
+              << '\n';
 
-    std::size_t scanned_packets = 0U;
+    if (options.compute_backend == DjiOq101Main10ComputeBackend::metal) {
+        status = runMetalPipelinedExport(demuxer.get(), &pipeline);
+        if (!status) return fail("执行有界 GPU 导出流水线", status);
+    } else {
     while ((pipeline.decoders[0].submitted_count < options.frame_count ||
             pipeline.decoders[1].submitted_count < options.frame_count) &&
-           scanned_packets < kMaximumPacketsToScan) {
+           pipeline.scanned_packets < kMaximumPacketsToScan) {
         auto packet_result = demuxer->readPacket();
         if (!packet_result) return fail("读取 OSV packet",
                                         packet_result.status());
         if (!packet_result.value().has_value()) break;
-        ++scanned_packets;
+        ++pipeline.scanned_packets;
         OsvDemuxedPacket& packet = *packet_result.value();
         auto* camera_packet = std::get_if<OsvCameraVideoPacket>(&packet);
         if (camera_packet == nullptr) continue;
@@ -830,6 +1474,7 @@ int run(const CommandLineOptions& options) {
     if (!status) return fail("完成编码输出调度", status);
     status = pipeline.muxer->finish();
     if (!status) return fail("完成 video-only MP4", status);
+    }
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - begin)
@@ -838,6 +1483,16 @@ int run(const CommandLineOptions& options) {
     const double duration_seconds =
         static_cast<double>(options.frame_count * 1001U) / 30000.0;
     const auto p010_interop = pipeline.p010.gpuInteropInfo();
+    if (options.compute_backend == DjiOq101Main10ComputeBackend::metal &&
+        (p010_interop.gpu_decode_count != options.frame_count * 2U ||
+         p010_interop.gpu_encode_count != options.frame_count ||
+         p010_interop.global_rotation_p010_encode_count !=
+             options.frame_count ||
+         p010_interop.cpu_readback_count != 0U ||
+         p010_interop.cpu_upload_count != 0U)) {
+        std::cerr << "GPU P010 主链计数不符合零 CPU 边界契约\n";
+        return 1;
+    }
     std::cout << "dji_osv_main10_ok=1"
               << " video_only=1 audio_mux=0"
               << " frames=" << pipeline.processed_frame_count
@@ -862,6 +1517,8 @@ int run(const CommandLineOptions& options) {
               << p010_interop.gpu_decode_count
               << " p010_gpu_encode_count="
               << p010_interop.gpu_encode_count
+              << " global_rotation_p010_encode_count="
+              << p010_interop.global_rotation_p010_encode_count
               << " p010_cpu_readbacks="
               << p010_interop.cpu_readback_count
               << " p010_cpu_uploads="
@@ -876,15 +1533,25 @@ int run(const CommandLineOptions& options) {
                       ? "metal"
                       : "cpu")
               << " bitrate=" << options.bitrate
+              << " encoder_realtime=" << (encoder_realtime ? 1 : 0)
+              << " encoder_quality="
+              << encoderQualityLabel(options.encoder_quality)
               << " decoded_compressed_bytes="
               << pipeline.decoders[0].compressed_bytes +
                      pipeline.decoders[1].compressed_bytes
               << " encoded_bytes=" << pipeline.encoded_output.compressedBytes()
-              << " scanned_packets=" << scanned_packets
+              << " scanned_packets=" << pipeline.scanned_packets
               << " p010_decode_ms=" << std::setprecision(3)
               << pipeline.p010_decode_ms
               << " stitch_ms=" << pipeline.stitch_ms
               << " p010_encode_ms=" << pipeline.p010_encode_ms
+              << " video_encode_submit_ms="
+              << pipeline.video_encode_submit_ms
+              << " mux_ms=" << pipeline.mux_ms
+              << " prepared_queue_max_depth="
+              << pipeline.prepared_queue_max_depth
+              << " stitched_queue_max_depth="
+              << pipeline.stitched_queue_max_depth
               << " elapsed_ms=" << elapsed_ms
               << " peak_rss_bytes=" << peak_rss
               << " rolling_changed="

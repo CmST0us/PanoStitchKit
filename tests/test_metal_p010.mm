@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "panostitchkit/image16.hpp"
+#include "panostitchkit/metal_gpu.hpp"
 #include "panostitchkit/metal_p010.hpp"
 #include "panostitchkit/p010_bt709.hpp"
 #include "panostitchkit/video_toolbox_codec.hpp"
@@ -416,6 +417,161 @@ void testAdversarialPaddedEncode(
     compareP010Exact(oracle, metal, "padded random encode");
 }
 
+void testFusedGlobalRotationP010(
+    panostitchkit::MetalP010Session& session) {
+    constexpr std::size_t width = 132U;
+    constexpr std::size_t height = 66U;
+    P010Frame source = allocateP010(width, height);
+    std::mt19937 random(0x610ba101U);
+    std::uniform_int_distribution<std::uint16_t> y_code(64U, 940U);
+    std::uniform_int_distribution<std::uint16_t> c_code(64U, 960U);
+    std::uniform_int_distribution<std::uint16_t> dirty_low_bits(0U, 63U);
+    for (std::uint16_t& word : source.y_plane) {
+        word = static_cast<std::uint16_t>(
+            (y_code(random) << 6U) | dirty_low_bits(random));
+    }
+    for (std::uint16_t& word : source.uv_plane) {
+        word = static_cast<std::uint16_t>(
+            (c_code(random) << 6U) | dirty_low_bits(random));
+    }
+
+    auto encoder = makeEncoder(width, height);
+    auto native_source = take(encoder->allocateInputPixelBuffer(),
+                              "分配 fused Global 输入 P010");
+    const Status copied = copyToNative(source, native_source);
+    require(copied.ok(), "上传 fused Global 输入失败：" + copied.message);
+    auto gpu_input = take(
+        session.convertP010Bt709LimitedToGpuRgba16Float(native_source),
+        "构造 fused Global GPU 输入");
+    const Rgba16FloatImage cpu_input = take(
+        gpu_input.copyToCpu(), "读取 fused Global CPU oracle 输入");
+
+    panostitchkit::MetalGpuSession global_session;
+    require(global_session.initialize().ok(),
+            "初始化 legacy Global Metal session 失败");
+    const std::array<panostitchkit::DjiEisGlobalRotation3, 2U> rotations{{
+        panostitchkit::DjiEisGlobalRotation3{},
+        panostitchkit::DjiEisGlobalRotation3{{
+            0.995196784359F, -0.057576006599F,  0.079172999604F,
+            0.063764090487F,  0.994912907697F, -0.077990043358F,
+           -0.074279883996F,  0.082663834673F,  0.993805408151F,
+        }},
+    }};
+    std::array<P010Frame, 2U> fused_outputs;
+    for (std::size_t index = 0U; index < rotations.size(); ++index) {
+        const auto legacy_rgba = take(
+            global_session.renderDjiOsmo360GlobalRotationRgba16Float(
+                cpu_input.view(), rotations[index], width, height),
+            "legacy Global RGBA oracle");
+        const auto legacy = take(
+            session.convertRgba16FloatToEncoderP010(
+                legacy_rgba.view(), *encoder),
+            "legacy Global RGBA→P010");
+        const auto before = session.gpuInteropInfo();
+        const auto fused = take(
+            session.convertGlobalRotationGpuRgba16FloatToEncoderP010(
+                gpu_input, rotations[index],
+                index == 0U ? 0U : width,
+                index == 0U ? 0U : height, *encoder),
+            "fused Global→P010");
+        require(legacy.nativeHandle() != fused.nativeHandle(),
+                "fused 覆盖了仍存活的 legacy encoder target");
+        const auto after = session.gpuInteropInfo();
+        require(after.gpu_encode_count == before.gpu_encode_count + 1U &&
+                    after.global_rotation_p010_encode_count ==
+                        before.global_rotation_p010_encode_count + 1U &&
+                    after.encoder_pixel_buffer_allocation_count ==
+                        before.encoder_pixel_buffer_allocation_count + 1U &&
+                    after.cpu_readback_count == before.cpu_readback_count &&
+                    after.cpu_upload_count == before.cpu_upload_count,
+                "fused Global→P010 的提交/分配/CPU 边界计数错误");
+        const P010Frame legacy_output = take(
+            legacy.copyToP010(), "读取 legacy Global P010");
+        fused_outputs[index] = take(
+            fused.copyToP010(), "读取 fused Global P010");
+        compareP010Exact(legacy_output, fused_outputs[index],
+                         "legacy/fused Global→P010");
+    }
+    require(fused_outputs[0].y_plane != fused_outputs[1].y_plane ||
+                fused_outputs[0].uv_plane != fused_outputs[1].uv_plane,
+            "Global 测试 fixture 没有观察到非单位旋转");
+
+    // 上面的输入来自合法 P010，half 取值仍是离散子集。再让 RGB 三通道遍历
+    // 全部 binary16 位型（含量化半格、subnormal、Inf/NaN），直接包装成 GPU
+    // 纹理，锁定 fast Global 坐标与 safe P010 算术在舍入边界上的逐码值一致。
+    constexpr std::size_t adversarial_width = 258U;
+    constexpr std::size_t adversarial_height = 256U;
+    const Rgba16FloatImage adversarial_input = makeExhaustiveHalfFixture(
+        adversarial_width, adversarial_height);
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    require(device != nil, "临界量化 fixture 没有 Metal device");
+    MTLTextureDescriptor* descriptor =
+        [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                         width:adversarial_width
+                                        height:adversarial_height
+                                     mipmapped:NO];
+    [descriptor setUsage:MTLTextureUsageShaderRead];
+    [descriptor setStorageMode:MTLStorageModeShared];
+    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
+    require(texture != nil, "无法创建临界量化 RGBA16Float 纹理");
+    [texture replaceRegion:MTLRegionMake2D(
+                               0U, 0U,
+                               adversarial_width, adversarial_height)
+              mipmapLevel:0U
+                withBytes:adversarial_input.half_bits.data()
+              bytesPerRow:adversarial_input.row_stride];
+    auto texture_owner = std::make_shared<int>(1);
+    auto adversarial_gpu = take(
+        panostitchkit::MetalRgba16FloatFrameAppleBridge::retainAppleTexture(
+            (__bridge void*)texture, texture_owner),
+        "包装临界量化 GPU fixture");
+    auto adversarial_encoder = makeEncoder(
+        adversarial_width, adversarial_height);
+    for (std::size_t index = 0U; index < rotations.size(); ++index) {
+        const auto legacy_rgba = take(
+            global_session.renderDjiOsmo360GlobalRotationRgba16Float(
+                adversarial_input.view(), rotations[index],
+                adversarial_width, adversarial_height),
+            "临界量化 legacy Global RGBA");
+        const auto legacy = take(
+            session.convertRgba16FloatToEncoderP010(
+                legacy_rgba.view(), *adversarial_encoder),
+            "临界量化 legacy P010");
+        const auto fused = take(
+            session.convertGlobalRotationGpuRgba16FloatToEncoderP010(
+                adversarial_gpu, rotations[index],
+                adversarial_width, adversarial_height,
+                *adversarial_encoder),
+            "临界量化 fused P010");
+        compareP010Exact(
+            take(legacy.copyToP010(), "读取临界量化 legacy P010"),
+            take(fused.copyToP010(), "读取临界量化 fused P010"),
+            "临界量化 legacy/fused Global→P010");
+    }
+    adversarial_gpu = {};
+#if !__has_feature(objc_arc)
+    [texture release];
+    [device release];
+#endif
+
+    auto invalid_rotation = rotations[0];
+    invalid_rotation.values[0] =
+        std::numeric_limits<float>::quiet_NaN();
+    const auto before_invalid = session.gpuInteropInfo();
+    auto rejected =
+        session.convertGlobalRotationGpuRgba16FloatToEncoderP010(
+            gpu_input, invalid_rotation, width, height, *encoder);
+    const auto after_invalid = session.gpuInteropInfo();
+    require(!rejected &&
+                rejected.status().code == ErrorCode::invalid_argument &&
+                after_invalid.gpu_encode_count ==
+                    before_invalid.gpu_encode_count &&
+                after_invalid.encoder_pixel_buffer_allocation_count ==
+                    before_invalid.encoder_pixel_buffer_allocation_count,
+            "退化 Global 矩阵没有在分配/提交前失败闭合");
+}
+
 void testGpuNativeFramePoolAndRoundTrip() {
     static_assert(
         !std::is_copy_constructible<
@@ -493,13 +649,33 @@ void testGpuNativeFramePoolAndRoundTrip() {
                 first_texture != second_texture,
             "双眼复用了同一张仍在 lease 的 texture");
 
+    auto third = take(
+        session.convertP010Bt709LimitedToGpuRgba16Float(first_native),
+        "P010→GPU 下一帧首眼");
+    auto fourth = take(
+        session.convertP010Bt709LimitedToGpuRgba16Float(second_native),
+        "P010→GPU 下一帧次眼");
+    void* third_texture =
+        panostitchkit::MetalRgba16FloatFrameAppleBridge::
+            borrowedAppleTexture(third);
+    void* fourth_texture =
+        panostitchkit::MetalRgba16FloatFrameAppleBridge::
+            borrowedAppleTexture(fourth);
+    require(third_texture != nullptr && fourth_texture != nullptr &&
+                third_texture != fourth_texture &&
+                third_texture != first_texture &&
+                third_texture != second_texture &&
+                fourth_texture != first_texture &&
+                fourth_texture != second_texture,
+            "双帧预取池复用了仍在 lease 的 texture");
+
     auto info = session.gpuInteropInfo();
-    require(info.gpu_decode_pool_capacity == 2U &&
-                info.gpu_decode_pool_allocated_slots == 2U &&
-                info.gpu_decode_pool_leased_slots == 2U &&
-                info.gpu_decode_pool_allocation_count == 2U &&
-                info.gpu_decode_count == 2U,
-            "GPU decode 双槽池统计错误");
+    require(info.gpu_decode_pool_capacity == 4U &&
+                info.gpu_decode_pool_allocated_slots == 4U &&
+                info.gpu_decode_pool_leased_slots == 4U &&
+                info.gpu_decode_pool_allocation_count == 4U &&
+                info.gpu_decode_count == 4U,
+            "GPU decode 双帧预取池统计错误");
     require(info.cpu_readback_count == 0U &&
                 info.cpu_upload_count == 0U,
             "GPU-native decode 错误经过 CPU 物化");
@@ -508,7 +684,7 @@ void testGpuNativeFramePoolAndRoundTrip() {
         session.convertP010Bt709LimitedToGpuRgba16Float(first_native);
     require(!over_capacity &&
                 over_capacity.status().code == ErrorCode::io_error,
-            "双槽均在 lease 时第三帧没有 fail closed");
+            "四槽均在 lease 时额外输入没有 fail closed");
     require(session.state() == panostitchkit::MetalP010SessionState::ready,
             "资源池耗尽不应毒化 Metal session");
 
@@ -523,7 +699,7 @@ void testGpuNativeFramePoolAndRoundTrip() {
     require(!first.valid() && moved.valid(), "GPU frame move 生命周期错误");
     moved = {};
     info = session.gpuInteropInfo();
-    require(info.gpu_decode_pool_leased_slots == 1U,
+    require(info.gpu_decode_pool_leased_slots == 3U,
             "GPU frame 析构没有归还 pool lease");
 
     auto reused = take(
@@ -534,9 +710,9 @@ void testGpuNativeFramePoolAndRoundTrip() {
             borrowedAppleTexture(reused) == first_texture,
         "释放 lease 后没有复用原槽 texture");
     info = session.gpuInteropInfo();
-    require(info.gpu_decode_pool_allocation_count == 2U &&
-                info.gpu_decode_pool_leased_slots == 2U &&
-                info.gpu_decode_count == 3U,
+    require(info.gpu_decode_pool_allocation_count == 4U &&
+                info.gpu_decode_pool_leased_slots == 4U &&
+                info.gpu_decode_count == 5U,
             "GPU 槽复用发生额外分配或计数错误");
 
     auto output_encoder = makeEncoder(width, height);
@@ -563,22 +739,24 @@ void testGpuNativeFramePoolAndRoundTrip() {
     require(!geometry_change &&
                 geometry_change.status().code == ErrorCode::io_error,
             "存活 lease 下的 pool 尺寸切换没有 fail closed");
-    require(session.gpuInteropInfo().gpu_decode_pool_allocation_count == 2U,
+    require(session.gpuInteropInfo().gpu_decode_pool_allocation_count == 4U,
             "失败的尺寸切换错误分配了新 pool");
 
     reused = {};
     second = {};
+    third = {};
+    fourth = {};
     require(session.gpuInteropInfo().gpu_decode_pool_leased_slots == 0U,
-            "释放双眼后仍残留 pool lease");
+            "释放双帧预取后仍残留 pool lease");
     auto resized = take(
         session.convertP010Bt709LimitedToGpuRgba16Float(other_native),
         "无 lease 后切换 GPU pool 尺寸");
     info = session.gpuInteropInfo();
     require(info.gpu_decode_pool_width == 64U &&
                 info.gpu_decode_pool_height == 68U &&
-                info.gpu_decode_pool_allocated_slots == 2U &&
+                info.gpu_decode_pool_allocated_slots == 4U &&
                 info.gpu_decode_pool_leased_slots == 1U &&
-                info.gpu_decode_pool_allocation_count == 4U,
+                info.gpu_decode_pool_allocation_count == 8U,
             "GPU pool 合法尺寸切换或累计分配计数错误");
     resized = {};
 
@@ -781,6 +959,7 @@ int main() {
         testAdversarialRandomDecode(session);
         testExhaustiveEncode(session);
         testAdversarialPaddedEncode(session);
+        testFusedGlobalRotationP010(session);
         testGpuNativeFramePoolAndRoundTrip();
         testGpuNativeBridgeValidation();
         testDecodeEncodeStagingSlotsDoNotThrash();

@@ -351,6 +351,17 @@ void testGpuNativeTextureChain() {
         cpu_master.view(),
         cpu_slave.view());
     require(cpu_core_pano.ok(), "CPU core PanoRect oracle 失败");
+    const auto cpu_core_cylinder =
+        session.renderDjiEisCpstCylinderRgba16Float(
+            mesh,
+            cpu_slave.view(),
+            cpu_master.view(),
+            cpu_core_pano.value().upper.view(),
+            width,
+            height,
+            cpst,
+            options);
+    require(cpu_core_cylinder.ok(), "CPU core seam Cylinder oracle 失败");
     const auto cpu_core_fused =
         session.renderDjiEisCpstCylinderGlobalRotationRgba16Float(
             mesh,
@@ -457,6 +468,78 @@ void testGpuNativeTextureChain() {
             session.cachedTextureCount() == full_bgra_pool_texture_count,
         "BGRA output lease 释放后没有原槽复用，或发生额外分配");
     reused_ai_output = {};
+
+    session.resetTransferCounters();
+    auto native_cylinder_first = take(
+        session.renderDjiEisCpstCylinderRgba16Float(
+            mesh,
+            gpu_slave,
+            gpu_master,
+            gpu_core_pano.upper,
+            width,
+            height,
+            cpst,
+            options),
+        "GPU-native Cylinder-only 首槽");
+    const auto native_cylinder_cpu = take(
+        native_cylinder_first.copyToCpu(),
+        "GPU-native Cylinder-only oracle readback");
+    require(native_cylinder_cpu.half_bits ==
+                cpu_core_cylinder.value().half_bits,
+            "GPU-native Cylinder-only 没有逐 half-bit 对齐 CPU 输入接口");
+    constexpr auto required_rgba_usage =
+        panostitchkit::MetalRgba16FloatTextureUsage::shader_read |
+        panostitchkit::MetalRgba16FloatTextureUsage::shader_write |
+        panostitchkit::MetalRgba16FloatTextureUsage::render_target;
+    require(panostitchkit::hasMetalRgba16FloatTextureUsage(
+                native_cylinder_first.usage(), required_rgba_usage),
+            "GPU-native Cylinder-only 输出缺少 read/write/render-target usage");
+    void* native_cylinder_first_texture =
+        panostitchkit::MetalRgba16FloatFrameAppleBridge::
+            borrowedAppleTexture(native_cylinder_first);
+    auto native_cylinder_second = take(
+        session.renderDjiEisCpstCylinderRgba16Float(
+            mesh,
+            gpu_slave,
+            gpu_master,
+            gpu_core_pano.upper,
+            width,
+            height,
+            cpst,
+            options),
+        "GPU-native Cylinder-only 第二槽");
+    require(
+        panostitchkit::MetalRgba16FloatFrameAppleBridge::
+                borrowedAppleTexture(native_cylinder_second) !=
+            native_cylinder_first_texture,
+        "GPU-native Cylinder-only 两个存活 lease 错误共用同一纹理");
+    const std::size_t cylinder_pool_texture_count =
+        session.cachedTextureCount();
+    const auto rejected_third_cylinder =
+        session.renderDjiEisCpstCylinderRgba16Float(
+            mesh,
+            gpu_slave,
+            gpu_master,
+            gpu_core_pano.upper,
+            width,
+            height,
+            cpst,
+            options);
+    require(!rejected_third_cylinder &&
+                rejected_third_cylinder.status().code ==
+                    panostitchkit::ErrorCode::out_of_bounds &&
+                session.state() ==
+                    panostitchkit::MetalGpuSessionState::ready &&
+                session.cachedTextureCount() == cylinder_pool_texture_count,
+            "GPU-native Cylinder-only 两槽满时没有有界失败闭合");
+    counters = session.transferCounters();
+    require(counters.original_rgba16float_upload_count == 0U &&
+                counters.final_rgba16float_readback_count == 0U &&
+                counters.pano_bgra8_readback_count == 0U &&
+                counters.cylinder_seam_bgra8_upload_count == 0U,
+            "GPU-native Cylinder-only 发生了原图/seam 上传或最终读回");
+    native_cylinder_first = {};
+    native_cylinder_second = {};
 
     require(gpu_core_pano.upper.height() !=
                 static_cast<std::size_t>(cpst.ext_alpha_h),

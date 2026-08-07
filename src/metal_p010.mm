@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -36,6 +37,33 @@ static_assert(
 static_assert(sizeof(P010Bt709LimitedShaderParameters) == 160U,
               "P010 CPU/Metal 参数块 ABI 必须固定为 160 字节");
 
+struct GlobalRotationP010Parameters {
+    std::array<float, 4> row0{};
+    std::array<float, 4> row1{};
+    std::array<float, 4> row2{};
+    std::uint32_t output_width = 0U;
+    std::uint32_t output_height = 0U;
+    std::uint32_t input_width = 0U;
+    std::uint32_t input_height = 0U;
+};
+
+static_assert(sizeof(GlobalRotationP010Parameters) == 64U,
+              "Global→P010 Metal 参数块 ABI 必须固定为 64 字节");
+
+bool isFiniteNonDegenerate(
+    const DjiEisGlobalRotation3& rotation) noexcept {
+    for (const float value : rotation.values) {
+        if (!std::isfinite(value)) return false;
+    }
+    const auto& m = rotation.values;
+    const float determinant =
+        m[0] * (m[4] * m[8] - m[5] * m[7]) -
+        m[1] * (m[3] * m[8] - m[5] * m[6]) +
+        m[2] * (m[3] * m[7] - m[4] * m[6]);
+    return std::isfinite(determinant) &&
+           std::abs(determinant) > 1.0e-8F;
+}
+
 // fastMath 在编译选项中关闭；shader 内部仍显式写出与 CPU oracle 相同的 FMA
 // 嵌套和 2x2 pairwise average 顺序，防止编译器重排改变量化边界。
 constexpr const char* kMetalSource = R"METAL(
@@ -53,6 +81,16 @@ struct P010Parameters {
     float4 encode_code;
     float4 code_limits;
     uint4 storage;
+};
+
+struct GlobalRotationParams {
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    uint output_width;
+    uint output_height;
+    uint input_width;
+    uint input_height;
 };
 
 inline float psk_dot3(float4 row, float first, float second, float third) {
@@ -209,6 +247,168 @@ kernel void psk_p010_encode(
         cb_average, parameters.encode_code.z, parameters.encode_code.w,
         parameters.code_limits.z, parameters.code_limits.w);
     uint cr = psk_quantize_code(
+        cr_average, parameters.encode_code.z, parameters.encode_code.w,
+        parameters.code_limits.z, parameters.code_limits.w);
+    cbcr_plane.write(float4(
+        psk_pack_unorm(cb, parameters.storage.x, parameters.storage.y),
+        psk_pack_unorm(cr, parameters.storage.x, parameters.storage.y),
+        0.0f, 1.0f), gid);
+}
+
+inline half4 psk_global_rotation_sample(
+    texture2d<half, access::sample> input,
+    float cos_longitude,
+    float sin_longitude,
+    float sin_theta,
+    float cos_theta,
+    constant GlobalRotationParams& params) {
+    constexpr float pi = 3.14159265358979323846f;
+    constexpr float two_pi = 2.0f * pi;
+    const float3 direction = float3(
+        cos_longitude * sin_theta,
+        sin_longitude * sin_theta,
+        cos_theta);
+
+    float3 rotated = float3(
+        dot(params.row0.xyz, direction),
+        dot(params.row1.xyz, direction),
+        dot(params.row2.xyz, direction));
+    const float length_squared = dot(rotated, rotated);
+    if (!(length_squared > 0.0f) || !all(isfinite(rotated))) {
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
+    }
+    rotated *= rsqrt(length_squared);
+
+    const float angle = atan2(rotated.y, rotated.x);
+    const float shifted = angle + pi;
+    float wrapped = shifted;
+    if (shifted < 0.0f) {
+        wrapped = angle + 3.0f * pi;
+    } else if (shifted > two_pi) {
+        wrapped = angle - pi;
+    }
+    const float2 source_uv = float2(
+        wrapped / two_pi,
+        acos(clamp(rotated.z, -1.0f, 1.0f)) / pi);
+    if (!all(isfinite(source_uv)) ||
+        any(source_uv < float2(0.0f)) ||
+        any(source_uv > float2(1.0f))) {
+        return half4(0.0h, 0.0h, 0.0h, 1.0h);
+    }
+
+    constexpr sampler linear_clamp_sampler(
+        coord::normalized, address::clamp_to_edge, filter::linear);
+    return input.sample(linear_clamp_sampler, source_uv);
+}
+
+inline float3 psk_global_rgb(
+    texture2d<half, access::sample> input,
+    float cos_longitude,
+    float sin_longitude,
+    float sin_theta,
+    float cos_theta,
+    constant GlobalRotationParams& global) {
+    const half4 value = psk_global_rotation_sample(
+        input, cos_longitude, sin_longitude, sin_theta, cos_theta, global);
+    return float3(
+        psk_clip_unit(float(value.r)),
+        psk_clip_unit(float(value.g)),
+        psk_clip_unit(float(value.b)));
+}
+
+kernel void psk_global_rotation_p010_encode(
+    texture2d<half, access::sample> rgba [[texture(0)]],
+    texture2d<float, access::write> y_plane [[texture(1)]],
+    texture2d<float, access::write> cbcr_plane [[texture(2)]],
+    constant P010Parameters& parameters [[buffer(0)]],
+    constant GlobalRotationParams& global [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= cbcr_plane.get_width() ||
+        gid.y >= cbcr_plane.get_height()) {
+        return;
+    }
+
+    const uint2 p00 = gid * 2u;
+    const uint2 p01 = p00 + uint2(1u, 0u);
+    const uint2 p10 = p00 + uint2(0u, 1u);
+    const uint2 p11 = p00 + uint2(1u, 1u);
+
+    // 一个线程负责同一 2x2 色度块。经纬方向分别只有两个坐标，显式共享
+    // sin/cos 可避免四个像素各自重复计算，且不改变逐像素采样公式。
+    constexpr float pi = 3.14159265358979323846f;
+    constexpr float two_pi = 2.0f * pi;
+    const float output_width = float(global.output_width);
+    const float output_height = float(global.output_height);
+    const float longitude0 =
+        two_pi - ((float(p00.x) + 0.5f) / output_width) * two_pi;
+    const float longitude1 =
+        two_pi - ((float(p01.x) + 0.5f) / output_width) * two_pi;
+    const float half_width = output_width * 0.5f;
+    const float vertical_offset =
+        (half_width - output_height) * 0.5f;
+    const float raster_v0 =
+        1.0f - (float(p00.y) + 0.5f) / output_height;
+    const float raster_v1 =
+        1.0f - (float(p10.y) + 0.5f) / output_height;
+    const float theta0 =
+        ((vertical_offset + output_height * raster_v0) / half_width) * pi;
+    const float theta1 =
+        ((vertical_offset + output_height * raster_v1) / half_width) * pi;
+    const float cos_longitude0 = cos(longitude0);
+    const float sin_longitude0 = sin(longitude0);
+    const float cos_longitude1 = cos(longitude1);
+    const float sin_longitude1 = sin(longitude1);
+    const float sin_theta0 = sin(theta0);
+    const float cos_theta0 = cos(theta0);
+    const float sin_theta1 = sin(theta1);
+    const float cos_theta1 = cos(theta1);
+
+    const float3 c00 = psk_y_cb_cr(psk_global_rgb(
+        rgba, cos_longitude0, sin_longitude0, sin_theta0, cos_theta0,
+        global), parameters);
+    const float3 c01 = psk_y_cb_cr(psk_global_rgb(
+        rgba, cos_longitude1, sin_longitude1, sin_theta0, cos_theta0,
+        global), parameters);
+    const float3 c10 = psk_y_cb_cr(psk_global_rgb(
+        rgba, cos_longitude0, sin_longitude0, sin_theta1, cos_theta1,
+        global), parameters);
+    const float3 c11 = psk_y_cb_cr(psk_global_rgb(
+        rgba, cos_longitude1, sin_longitude1, sin_theta1, cos_theta1,
+        global), parameters);
+
+    const uint y00 = psk_quantize_code(
+        c00.x, parameters.encode_code.x, parameters.encode_code.y,
+        parameters.code_limits.x, parameters.code_limits.y);
+    const uint y01 = psk_quantize_code(
+        c01.x, parameters.encode_code.x, parameters.encode_code.y,
+        parameters.code_limits.x, parameters.code_limits.y);
+    const uint y10 = psk_quantize_code(
+        c10.x, parameters.encode_code.x, parameters.encode_code.y,
+        parameters.code_limits.x, parameters.code_limits.y);
+    const uint y11 = psk_quantize_code(
+        c11.x, parameters.encode_code.x, parameters.encode_code.y,
+        parameters.code_limits.x, parameters.code_limits.y);
+    y_plane.write(float4(
+        psk_pack_unorm(y00, parameters.storage.x, parameters.storage.y),
+        0.0f, 0.0f, 1.0f), p00);
+    y_plane.write(float4(
+        psk_pack_unorm(y01, parameters.storage.x, parameters.storage.y),
+        0.0f, 0.0f, 1.0f), p01);
+    y_plane.write(float4(
+        psk_pack_unorm(y10, parameters.storage.x, parameters.storage.y),
+        0.0f, 0.0f, 1.0f), p10);
+    y_plane.write(float4(
+        psk_pack_unorm(y11, parameters.storage.x, parameters.storage.y),
+        0.0f, 0.0f, 1.0f), p11);
+
+    const float cb_average =
+        ((c00.y + c01.y) + (c10.y + c11.y)) * 0.25f;
+    const float cr_average =
+        ((c00.z + c01.z) + (c10.z + c11.z)) * 0.25f;
+    const uint cb = psk_quantize_code(
+        cb_average, parameters.encode_code.z, parameters.encode_code.w,
+        parameters.code_limits.z, parameters.code_limits.w);
+    const uint cr = psk_quantize_code(
         cr_average, parameters.encode_code.z, parameters.encode_code.w,
         parameters.code_limits.z, parameters.code_limits.w);
     cbcr_plane.write(float4(
@@ -637,7 +837,9 @@ void* MetalRgba16FloatFrameAppleBridge::borrowedAppleDevice(
 struct MetalP010Session::Impl {
     ~Impl() { clearResources(); }
 
-    static constexpr std::size_t kGpuDecodePoolCapacity = 2U;
+    // 两组双目输入槽允许导出器在拼接当前帧时预取下一帧。池仍然严格有界，
+    // 不会随视频长度增长。
+    static constexpr std::size_t kGpuDecodePoolCapacity = 4U;
 
     struct Staging {
         id<MTLBuffer> buffer = nil;
@@ -710,6 +912,8 @@ struct MetalP010Session::Impl {
         }
         releaseObject(encode_pipeline);
         encode_pipeline = nil;
+        releaseObject(global_encode_pipeline);
+        global_encode_pipeline = nil;
         releaseObject(decode_pipeline);
         decode_pipeline = nil;
         releaseObject(queue);
@@ -720,6 +924,7 @@ struct MetalP010Session::Impl {
         gpu_decode_pool_allocation_count = 0U;
         gpu_decode_count = 0U;
         gpu_encode_count = 0U;
+        global_rotation_p010_encode_count = 0U;
         encoder_pixel_buffer_allocation_count = 0U;
         cpu_readback_count = 0U;
         cpu_upload_count = 0U;
@@ -826,6 +1031,41 @@ struct MetalP010Session::Impl {
                         std::memory_order_release);
             return result;
         }
+
+        // Global 坐标链必须继续使用与 MetalGpuSession 相同的 fast-math；
+        // 普通 P010 decode/encode 仍由上面的 safe-math library 承担。
+        NSString* fast_source =
+            [[NSString alloc] initWithUTF8String:kMetalSource];
+        MTLCompileOptions* fast_options = [[MTLCompileOptions alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [fast_options setFastMathEnabled:YES];
+#pragma clang diagnostic pop
+        NSError* fast_library_error = nil;
+        id<MTLLibrary> fast_library =
+            [device newLibraryWithSource:fast_source
+                                 options:fast_options
+                                   error:&fast_library_error];
+        releaseObject(fast_options);
+        releaseObject(fast_source);
+        if (fast_library == nil) {
+            const std::string message = metalErrorMessage(
+                "编译 Global→P010 fast-math shader", fast_library_error);
+            clearResources();
+            state.store(MetalP010SessionState::initialization_failed,
+                        std::memory_order_release);
+            return Status::error(ErrorCode::unsupported, message);
+        }
+        result = createPipeline(
+            @"psk_global_rotation_p010_encode", fast_library,
+            &global_encode_pipeline);
+        releaseObject(fast_library);
+        if (!result) {
+            clearResources();
+            state.store(MetalP010SessionState::initialization_failed,
+                        std::memory_order_release);
+            return result;
+        }
         state.store(MetalP010SessionState::ready,
                     std::memory_order_release);
         return Status::success();
@@ -835,7 +1075,8 @@ struct MetalP010Session::Impl {
         if (state.load(std::memory_order_acquire) !=
                 MetalP010SessionState::ready ||
             device == nil || queue == nil || texture_cache == nullptr ||
-            decode_pipeline == nil || encode_pipeline == nil) {
+            decode_pipeline == nil || encode_pipeline == nil ||
+            global_encode_pipeline == nil) {
             return Status::error(
                 ErrorCode::invalid_argument,
                 "Metal P010 会话尚未成功 initialize，或已因 GPU 错误失效");
@@ -1085,6 +1326,7 @@ struct MetalP010Session::Impl {
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> decode_pipeline = nil;
     id<MTLComputePipelineState> encode_pipeline = nil;
+    id<MTLComputePipelineState> global_encode_pipeline = nil;
     CVMetalTextureCacheRef texture_cache = nullptr;
     std::string device_name;
 
@@ -1094,6 +1336,7 @@ struct MetalP010Session::Impl {
     std::size_t gpu_decode_pool_allocation_count = 0U;
     std::size_t gpu_decode_count = 0U;
     std::size_t gpu_encode_count = 0U;
+    std::size_t global_rotation_p010_encode_count = 0U;
     std::size_t encoder_pixel_buffer_allocation_count = 0U;
     std::size_t cpu_readback_count = 0U;
     std::size_t cpu_upload_count = 0U;
@@ -1171,6 +1414,8 @@ MetalP010GpuInteropInfo MetalP010Session::gpuInteropInfo() const {
         impl_->gpu_decode_pool_allocation_count;
     info.gpu_decode_count = impl_->gpu_decode_count;
     info.gpu_encode_count = impl_->gpu_encode_count;
+    info.global_rotation_p010_encode_count =
+        impl_->global_rotation_p010_encode_count;
     info.encoder_pixel_buffer_allocation_count =
         impl_->encoder_pixel_buffer_allocation_count;
     info.cpu_readback_count = impl_->cpu_readback_count;
@@ -1348,6 +1593,140 @@ MetalP010Session::convertGpuRgba16FloatToEncoderP010(
         status = impl_->finishCommand(command_buffer, "GPU-native P010 encode");
         if (!status) return status;
         ++impl_->gpu_encode_count;
+        return output;
+    }
+}
+
+Result<VideoToolboxPixelBuffer>
+MetalP010Session::convertGlobalRotationGpuRgba16FloatToEncoderP010(
+    const MetalRgba16FloatFrame& input,
+    const DjiEisGlobalRotation3& row_major_rotation,
+    std::size_t output_width,
+    std::size_t output_height,
+    const VideoToolboxHevcEncoder& encoder) {
+    if (impl_ == nullptr) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "Metal P010 会话已被 move");
+    }
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        Status status = impl_->requireReady();
+        if (!status) return status;
+        if (!input.valid() ||
+            !hasMetalRgba16FloatTextureUsage(
+                input.usage(),
+                MetalRgba16FloatTextureUsage::shader_read)) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "Global→P010 输入必须是有效的 ShaderRead RGBA16Float frame");
+        }
+        if (!isFiniteNonDegenerate(row_major_rotation)) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "Global→P010 旋转矩阵包含非有限值或已经退化");
+        }
+        if (output_width == 0U) output_width = input.width();
+        if (output_height == 0U) output_height = input.height();
+        constexpr std::size_t kMaximumDimension =
+            static_cast<std::size_t>(
+                std::numeric_limits<std::uint32_t>::max());
+        if (input.width() == 0U || input.height() == 0U ||
+            input.width() > kMaximumDimension ||
+            input.height() > kMaximumDimension ||
+            output_width > kMaximumDimension ||
+            output_height > kMaximumDimension ||
+            (output_width & 1U) != 0U ||
+            (output_height & 1U) != 0U) {
+            return Status::error(
+                ErrorCode::out_of_bounds,
+                "Global→P010 输入/输出尺寸必须是非零偶数且不超过 uint32");
+        }
+
+        id<MTLTexture> source = (__bridge id<MTLTexture>)
+            MetalRgba16FloatFrameAppleBridge::borrowedAppleTexture(input);
+        id<MTLDevice> source_device = (__bridge id<MTLDevice>)
+            MetalRgba16FloatFrameAppleBridge::borrowedAppleDevice(input);
+        const std::uint64_t session_identity =
+            static_cast<std::uint64_t>([impl_->device registryID]);
+        if (source == nil || source_device == nil ||
+            source_device != impl_->device ||
+            input.deviceIdentity() != session_identity ||
+            [source device] != impl_->device ||
+            [source textureType] != MTLTextureType2D ||
+            [source pixelFormat] != MTLPixelFormatRGBA16Float ||
+            [source width] != input.width() ||
+            [source height] != input.height() ||
+            [source sampleCount] != 1U ||
+            [source mipmapLevelCount] != 1U) {
+            return Status::error(
+                ErrorCode::invalid_format,
+                "Global→P010 输入的 device/format/size 元数据不一致");
+        }
+
+        auto target = encoder.allocateInputPixelBuffer();
+        if (!target) return target.status();
+        ++impl_->encoder_pixel_buffer_allocation_count;
+        VideoToolboxPixelBuffer output = std::move(target).value();
+        auto pixel_buffer =
+            static_cast<CVPixelBufferRef>(output.nativeHandle());
+        status = validateNativeP010(pixel_buffer, output_width, output_height);
+        if (!status) return status;
+        auto plane_textures = impl_->makePlaneTextures(pixel_buffer);
+        if (!plane_textures) return plane_textures.status();
+
+        GlobalRotationP010Parameters global{};
+        global.row0 = {row_major_rotation.values[0],
+                       row_major_rotation.values[1],
+                       row_major_rotation.values[2], 0.0F};
+        global.row1 = {row_major_rotation.values[3],
+                       row_major_rotation.values[4],
+                       row_major_rotation.values[5], 0.0F};
+        global.row2 = {row_major_rotation.values[6],
+                       row_major_rotation.values[7],
+                       row_major_rotation.values[8], 0.0F};
+        global.output_width = static_cast<std::uint32_t>(output_width);
+        global.output_height = static_cast<std::uint32_t>(output_height);
+        global.input_width = static_cast<std::uint32_t>(input.width());
+        global.input_height = static_cast<std::uint32_t>(input.height());
+
+        id<MTLCommandBuffer> command_buffer = [impl_->queue commandBuffer];
+        if (command_buffer == nil) {
+            impl_->state.store(MetalP010SessionState::execution_failed,
+                               std::memory_order_release);
+            return Status::error(
+                ErrorCode::io_error,
+                "无法创建 Global→P010 command buffer");
+        }
+        id<MTLComputeCommandEncoder> compute =
+            [command_buffer computeCommandEncoder];
+        if (compute == nil) {
+            impl_->state.store(MetalP010SessionState::execution_failed,
+                               std::memory_order_release);
+            return Status::error(
+                ErrorCode::io_error,
+                "无法创建 Global→P010 compute encoder");
+        }
+        NativePlaneTextures& planes = plane_textures.value();
+        const auto& parameters = p010Bt709LimitedShaderParameters();
+        [compute setComputePipelineState:impl_->global_encode_pipeline];
+        [compute setTexture:source atIndex:0U];
+        [compute setTexture:planes.y atIndex:1U];
+        [compute setTexture:planes.cbcr atIndex:2U];
+        [compute setBytes:&parameters length:sizeof(parameters) atIndex:0U];
+        [compute setBytes:&global length:sizeof(global) atIndex:1U];
+        [compute dispatchThreads:MTLSizeMake(
+                                     output_width / 2U,
+                                     output_height / 2U,
+                                     1U)
+              // 四像素球面反变换寄存器压力较高；128-thread group 保留更多
+              // 并发驻留空间，同时维持与原 16x16 相同的横向采样布局。
+              threadsPerThreadgroup:MTLSizeMake(16U, 8U, 1U)];
+        [compute endEncoding];
+        status = impl_->finishCommand(
+            command_buffer, "GPU-native Global→P010 encode");
+        if (!status) return status;
+        ++impl_->gpu_encode_count;
+        ++impl_->global_rotation_p010_encode_count;
         return output;
     }
 }

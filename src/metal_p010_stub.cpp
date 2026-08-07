@@ -116,6 +116,18 @@ MetalP010Session::convertGpuRgba16FloatToEncoderP010(
         "Metal P010 GPU-native 转换只支持 Apple 平台");
 }
 
+Result<VideoToolboxPixelBuffer>
+MetalP010Session::convertGlobalRotationGpuRgba16FloatToEncoderP010(
+    const MetalRgba16FloatFrame&,
+    const DjiEisGlobalRotation3&,
+    std::size_t,
+    std::size_t,
+    const VideoToolboxHevcEncoder&) {
+    return Status::error(
+        ErrorCode::unsupported,
+        "Metal Global→P010 融合转换只支持 Apple 平台");
+}
+
 Result<Rgba16FloatImage>
 MetalP010Session::readP010Bt709LimitedToRgba16Float(
     const VideoToolboxPixelBuffer&) {

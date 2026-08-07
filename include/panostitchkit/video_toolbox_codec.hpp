@@ -169,6 +169,12 @@ struct VideoToolboxEncoderConfig {
         VideoToolboxPixelFormat::p010_video_range;
     VideoColorInfo color;
     bool real_time = false;
+    // 可选的 VideoToolbox 编码质量，范围为 0..1。未设置时完全沿用编码器
+    // 在给定码率下的默认策略；调用方应在目标设备上同时校准质量、码率和吞吐。
+    std::optional<double> quality;
+    // HEVC 硬编在给定码率下优先吞吐而非额外搜索压缩质量。仅在调用方明确
+    // 选择时设置 VideoToolbox hint；不支持该属性时创建失败，不静默忽略。
+    bool prioritize_encoding_speed_over_quality = false;
     bool allow_frame_reordering = false;
     // true 时禁止 VideoToolbox 静默回退软件编码器。
     bool require_hardware = true;
@@ -216,8 +222,10 @@ public:
     static Result<std::unique_ptr<VideoToolboxHevcEncoder>> create(
         const VideoToolboxEncoderConfig& config);
 
-    // 同一实例的 allocate/encode/drain/finish 由调用方串行调用；异步回调队列在
-    // 实现内部加锁。输入 CVPixelBuffer 至少要存活到 encode 返回。
+    // 同一实例的 encode/drain/finish 由调用方串行调用；finish 开始前，
+    // allocateInputPixelBuffer 可与 encode 并发。实现只访问 prepare 后 retain 的
+    // CoreVideo pool，不在分配线程读取 VT session。异步回调队列在内部加锁。
+    // 输入 CVPixelBuffer 至少要存活到 encode 返回。
 
     bool hardwareAccelerated() const noexcept;
 
