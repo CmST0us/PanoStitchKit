@@ -1336,7 +1336,8 @@ public:
         std::size_t first_row,
         std::size_t row_count,
         const MetalRgba16FloatFrame& master,
-        const MetalRgba16FloatFrame& slave) {
+        const MetalRgba16FloatFrame& slave,
+        bool masks_are_immutable) {
         const Status master_status = validateMetalNativeFrame(
             master,
             MetalRgba16FloatTextureUsage::shader_read,
@@ -1430,7 +1431,8 @@ public:
             master_texture,
             slave_texture,
             upper_texture,
-            lower_texture);
+            lower_texture,
+            masks_are_immutable);
         if (!status) return executionStatusUnlocked(status.message);
 
         auto upper_frame =
@@ -1818,6 +1820,165 @@ public:
 #endif
     }
 
+    Result<MetalRgba16FloatFrame> renderCpstCylinder(
+        const DjiEisDualCameraCpuMesh& mesh,
+        const MetalRgba16FloatFrame& slave,
+        const MetalRgba16FloatFrame& master,
+        const MetalBgra8UnormFrame& seam,
+        std::size_t output_width,
+        std::size_t output_height,
+        const DjiPisFlowAiSepCpstPayload& cpst,
+        const DjiEisCpuCylinderOptions& options) {
+        const Status slave_status = validateMetalNativeFrame(
+            slave,
+            MetalRgba16FloatTextureUsage::shader_read,
+            "Metal Cylinder slave");
+        if (!slave_status) return slave_status;
+        const Status master_status = validateMetalNativeFrame(
+            master,
+            MetalRgba16FloatTextureUsage::shader_read,
+            "Metal Cylinder master");
+        if (!master_status) return master_status;
+        constexpr MetalBgra8UnormTextureUsage required_seam_usage =
+            MetalBgra8UnormTextureUsage::shader_read |
+            MetalBgra8UnormTextureUsage::shader_write |
+            MetalBgra8UnormTextureUsage::render_target;
+        const Status seam_status = validateMetalNativeBgraFrame(
+            seam, required_seam_usage, "Metal Cylinder seam");
+        if (!seam_status) return seam_status;
+        if (slave.width() != master.width() ||
+            slave.height() != master.height() ||
+            slave.deviceIdentity() != master.deviceIdentity() ||
+            slave.deviceIdentity() != seam.deviceIdentity()) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "Metal Cylinder 双眼与 seam 的尺寸/device 契约不一致");
+        }
+
+        float texture_scale = 1.0F;
+        const Status cylinder_status = validateMetalCpstCylinderMetadata(
+            mesh,
+            slave.height(),
+            master.height(),
+            seam.width(),
+            output_width,
+            output_height,
+            cpst,
+            options,
+            texture_scale);
+        if (!cylinder_status) return cylinder_status;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != MetalGpuSessionState::ready) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "Metal GPU Session 尚未成功初始化；GPU-native Cylinder 不会回退 CPU");
+        }
+#if defined(__APPLE__) && defined(__aarch64__)
+        AutoreleasePool pool(runtime_);
+        const auto cylinder_pipeline =
+            pipelines_.find(kCpstCylinderPipelineName);
+        if (cylinder_pipeline == pipelines_.end() ||
+            cylinder_pipeline->second == nullptr) {
+            return executionStatusUnlocked(
+                "Metal GPU-native Cylinder 缺少已缓存的 render pipeline");
+        }
+
+        void* slave_texture = nullptr;
+        Status status = validateNativeTextureForSessionUnlocked(
+            slave,
+            MetalRgba16FloatTextureUsage::shader_read,
+            "Metal Cylinder slave",
+            slave_texture);
+        if (!status) return status;
+        void* master_texture = nullptr;
+        status = validateNativeTextureForSessionUnlocked(
+            master,
+            MetalRgba16FloatTextureUsage::shader_read,
+            "Metal Cylinder master",
+            master_texture);
+        if (!status) return status;
+        void* seam_texture = nullptr;
+        status = validateNativeBgraTextureForSessionUnlocked(
+            seam,
+            required_seam_usage,
+            "Metal Cylinder seam",
+            seam_texture);
+        if (!status) return status;
+
+        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
+        if (!geometry) return geometry.status();
+        std::vector<DjiPanoMeshTexCoord> model_uv(
+            mesh.width * mesh.height);
+        for (std::size_t row = 0U; row < mesh.height; ++row) {
+            for (std::size_t column = 0U; column < mesh.width; ++column) {
+                model_uv[row * mesh.width + column] = {
+                    static_cast<float>(
+                        static_cast<double>(column) /
+                        static_cast<double>(mesh.width - 1U)),
+                    static_cast<float>(
+                        static_cast<double>(row) /
+                        static_cast<double>(mesh.height - 1U)),
+                };
+            }
+        }
+
+        // Cylinder-only 与 fused 路径共用同一个两槽池；不另建
+        // 临时纹理，也不在槽仍有 lease 时覆盖其内容。
+        void* output_texture = nullptr;
+        std::shared_ptr<void> output_lease;
+        status = nativeOutputTextureUnlocked(
+            output_width,
+            output_height,
+            output_texture,
+            output_lease);
+        if (!status) {
+            if (status.code == ErrorCode::out_of_bounds) return status;
+            return executionStatusUnlocked(status.message);
+        }
+
+        void* command_buffer =
+            runtime_.send<void*>(command_queue_, "commandBuffer");
+        if (command_buffer == nullptr) {
+            return executionStatusUnlocked(
+                "Metal GPU-native Cylinder 无法创建 command buffer");
+        }
+        status = encodeCpstCylinderTexturesUnlocked(
+            command_buffer,
+            cylinder_pipeline->second,
+            mesh,
+            slave_texture,
+            master_texture,
+            slave.height(),
+            seam_texture,
+            cpst,
+            options,
+            texture_scale,
+            geometry.value(),
+            model_uv,
+            output_width,
+            output_height,
+            output_texture);
+        if (!status) return executionStatusUnlocked(status.message);
+        status = commitAndWaitUnlocked(
+            command_buffer, "Metal GPU-native CPST Cylinder");
+        if (!status) return status;
+
+        auto frame = MetalRgba16FloatFrameAppleBridge::retainAppleTexture(
+            output_texture, std::move(output_lease));
+        if (!frame) {
+            return executionStatusUnlocked(
+                "Metal GPU-native Cylinder 输出 frame 封装失败: " +
+                frame.status().message);
+        }
+        return std::move(frame).value();
+#else
+        return Status::error(
+            ErrorCode::unsupported,
+            "PanoStitchKit Metal GPU 后端当前只支持 Apple arm64");
+#endif
+    }
+
     Result<Rgba16FloatImage> renderCpstCylinderGlobalRotation(
         const DjiEisDualCameraCpuMesh& mesh,
         ConstRgba16FloatImageView slave,
@@ -2085,13 +2246,17 @@ public:
             return executionStatusUnlocked(status.message);
         }
         void* intermediate_texture = nullptr;
+        // GPU-native fused 路径的 8K 中间图只会被随后的 Global kernel
+        // 采样，绝不做 CPU readback；使用 Private 避免 Shared 大纹理的
+        // CPU-visible 映射开销。其他兼容 API 继续使用原 Shared 槽。
         status = textureForSlotUnlocked(
-            "cpst_cylinder.output",
+            "cpst_cylinder.gpu_native_intermediate",
             cylinder_width,
             cylinder_height,
             kMtlPixelFormatRgba16Float,
             kMtlTextureUsageRenderTarget | kMtlTextureUsageShaderRead,
-            intermediate_texture);
+            intermediate_texture,
+            kMtlStorageModePrivate);
         if (!status) return executionStatusUnlocked(status.message);
 
         void* command_buffer =
@@ -2273,13 +2438,15 @@ public:
             return executionStatusUnlocked(status.message);
         }
         void* intermediate_texture = nullptr;
+        // 全 GPU seam 路径同样只在 GPU 内消费 8K 中间图。
         status = textureForSlotUnlocked(
-            "cpst_cylinder.output",
+            "cpst_cylinder.gpu_native_intermediate",
             cylinder_width,
             cylinder_height,
             kMtlPixelFormatRgba16Float,
             kMtlTextureUsageRenderTarget | kMtlTextureUsageShaderRead,
-            intermediate_texture);
+            intermediate_texture,
+            kMtlStorageModePrivate);
         if (!status) return executionStatusUnlocked(status.message);
 
         void* command_buffer =
@@ -2343,6 +2510,7 @@ private:
         std::size_t height = 0U;
         std::size_t pixel_format = 0U;
         std::size_t usage = 0U;
+        std::size_t storage_mode = kMtlStorageModeShared;
     };
 
     struct NativeOutputSlot {
@@ -2825,20 +2993,23 @@ private:
                                   std::size_t height,
                                   std::size_t pixel_format,
                                   std::size_t usage,
-                                  void*& texture) {
+                                  void*& texture,
+                                  std::size_t storage_mode =
+                                      kMtlStorageModeShared) {
         const auto existing = textures_.find(slot);
         if (existing != textures_.end() &&
             existing->second.object != nullptr &&
             existing->second.width == width &&
             existing->second.height == height &&
             existing->second.pixel_format == pixel_format &&
-            existing->second.usage == usage) {
+            existing->second.usage == usage &&
+            existing->second.storage_mode == storage_mode) {
             texture = existing->second.object;
             return Status::success();
         }
 
         void* created = createTextureUnlocked(
-            width, height, pixel_format, usage);
+            width, height, pixel_format, usage, storage_mode);
         if (created == nullptr) {
             return Status::error(
                 ErrorCode::io_error,
@@ -2849,12 +3020,13 @@ private:
                 runtime_.send<void>(existing->second.object, "release");
             }
             existing->second = {
-                created, width, height, pixel_format, usage};
+                created, width, height, pixel_format, usage, storage_mode};
         } else {
             textures_.emplace(
                 slot,
                 CachedTexture{
-                    created, width, height, pixel_format, usage});
+                    created, width, height, pixel_format, usage,
+                    storage_mode});
         }
         texture = created;
         return Status::success();
@@ -3016,7 +3188,8 @@ private:
 
     Status uploadSrgbMaskUnlocked(const std::string& slot,
                                   const DjiPanoRectSrgbMask& mask,
-                                  void*& texture) {
+                                  void*& texture,
+                                  bool immutable) {
         const Status texture_status = textureForSlotUnlocked(
             slot,
             mask.width,
@@ -3025,10 +3198,18 @@ private:
             kMtlTextureUsageShaderRead,
             texture);
         if (!texture_status) return texture_status;
-        const auto cached = mask_upload_cache_.find(slot);
-        if (cached != mask_upload_cache_.end() &&
-            cached->second == mask.encoded_red) {
-            return Status::success();
+        if (immutable) {
+            const auto cached = immutable_mask_texture_cache_.find(slot);
+            if (cached != immutable_mask_texture_cache_.end() &&
+                cached->second == texture) {
+                return Status::success();
+            }
+        } else {
+            const auto cached = mask_upload_cache_.find(slot);
+            if (cached != mask_upload_cache_.end() &&
+                cached->second == mask.encoded_red) {
+                return Status::success();
+            }
         }
         if (mask.encoded_red.size() >
             std::numeric_limits<std::size_t>::max() / 4U) {
@@ -3053,7 +3234,13 @@ private:
                             static_cast<std::size_t>(0U),
                             static_cast<const void*>(bgra.data()),
                             mask.width * 4U);
-        mask_upload_cache_[slot] = mask.encoded_red;
+        if (immutable) {
+            immutable_mask_texture_cache_[slot] = texture;
+            mask_upload_cache_.erase(slot);
+        } else {
+            mask_upload_cache_[slot] = mask.encoded_red;
+            immutable_mask_texture_cache_.erase(slot);
+        }
         return Status::success();
     }
 
@@ -3147,7 +3334,8 @@ private:
             master_texture,
             slave_texture,
             upper_texture,
-            lower_texture);
+            lower_texture,
+            false);
         if (!status) return status;
 
         const MtlRegion output_region{
@@ -3180,7 +3368,8 @@ private:
         void* master_texture,
         void* slave_texture,
         void* upper_texture,
-        void* lower_texture) {
+        void* lower_texture,
+        bool masks_are_immutable) {
         if (pipeline == nullptr || master_texture == nullptr ||
             slave_texture == nullptr || upper_texture == nullptr ||
             lower_texture == nullptr) {
@@ -3195,13 +3384,15 @@ private:
         Status status = uploadSrgbMaskUnlocked(
             "pano_rect.master_mask",
             masks.camera_0_master,
-            master_mask_texture);
+            master_mask_texture,
+            masks_are_immutable);
         if (!status) return status;
         void* slave_mask_texture = nullptr;
         status = uploadSrgbMaskUnlocked(
             "pano_rect.slave_mask",
             masks.camera_1_slave,
-            slave_mask_texture);
+            slave_mask_texture,
+            masks_are_immutable);
         if (!status) return status;
 
         void* position_buffer = nullptr;
@@ -3751,6 +3942,7 @@ private:
         }
         textures_.clear();
         mask_upload_cache_.clear();
+        immutable_mask_texture_cache_.clear();
         for (auto iterator = native_output_slots_.begin();
              iterator != native_output_slots_.end();) {
             const bool leased = iterator->lease_anchor &&
@@ -3808,6 +4000,8 @@ private:
     std::unordered_map<std::string, CachedBuffer> buffers_;
     std::unordered_map<std::string, std::vector<std::uint8_t>>
         mask_upload_cache_;
+    std::unordered_map<std::string, void*>
+        immutable_mask_texture_cache_;
 #endif
     mutable std::mutex mutex_;
     MetalGpuSessionState state_ = MetalGpuSessionState::uninitialized;
@@ -3903,7 +4097,8 @@ MetalGpuSession::renderDjiPanoRectMetalBgra8Rows(
     std::size_t first_row,
     std::size_t row_count,
     const MetalRgba16FloatFrame& master,
-    const MetalRgba16FloatFrame& slave) {
+    const MetalRgba16FloatFrame& slave,
+    bool masks_are_immutable) {
     if (!impl_) {
         return Status::error(
             ErrorCode::invalid_argument,
@@ -3916,7 +4111,8 @@ MetalGpuSession::renderDjiPanoRectMetalBgra8Rows(
                                           first_row,
                                           row_count,
                                           master,
-                                          slave);
+                                          slave,
+                                          masks_are_immutable);
 }
 
 Result<MetalBgra8UnormFrame>
@@ -3962,6 +4158,31 @@ MetalGpuSession::renderDjiEisCpstCylinderRgba16Float(
     ConstRgba16FloatImageView color_texture_0_slave,
     ConstRgba16FloatImageView color_texture_1_master,
     ConstImageView stitched_seam_bgra8,
+    std::size_t output_width,
+    std::size_t output_height,
+    const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisCpuCylinderOptions& options) {
+    if (!impl_) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "Metal GPU Session 已被移动且尚未重新初始化");
+    }
+    return impl_->renderCpstCylinder(mesh,
+                                     color_texture_0_slave,
+                                     color_texture_1_master,
+                                     stitched_seam_bgra8,
+                                     output_width,
+                                     output_height,
+                                     cpst,
+                                     options);
+}
+
+Result<MetalRgba16FloatFrame>
+MetalGpuSession::renderDjiEisCpstCylinderRgba16Float(
+    const DjiEisDualCameraCpuMesh& mesh,
+    const MetalRgba16FloatFrame& color_texture_0_slave,
+    const MetalRgba16FloatFrame& color_texture_1_master,
+    const MetalBgra8UnormFrame& stitched_seam_bgra8,
     std::size_t output_width,
     std::size_t output_height,
     const DjiPisFlowAiSepCpstPayload& cpst,

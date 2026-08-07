@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -605,6 +606,10 @@ struct VideoToolboxHevcEncoder::Impl {
             VTCompressionSessionInvalidate(session);
             CFRelease(session);
         }
+        if (input_pool != nullptr) {
+            CFRelease(input_pool);
+            input_pool = nullptr;
+        }
     }
 
     static void outputCallback(void* output_refcon,
@@ -750,6 +755,7 @@ struct VideoToolboxHevcEncoder::Impl {
     }
 
     VTCompressionSessionRef session = nullptr;
+    CVPixelBufferPoolRef input_pool = nullptr;
     VideoToolboxEncoderConfig config;
     bool hardware_accelerated = false;
     bool finished = false;
@@ -780,6 +786,12 @@ VideoToolboxHevcEncoder::create(const VideoToolboxEncoderConfig& config) {
             ErrorCode::invalid_argument,
             "bitrate、关键帧间隔与帧率分子分母必须大于零");
     }
+    if (config.quality.has_value() &&
+        (!std::isfinite(*config.quality) || *config.quality < 0.0 ||
+         *config.quality > 1.0)) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "编码质量必须位于 0..1");
+    }
 
     auto impl = std::make_unique<Impl>(config);
     CfRef<CFMutableDictionaryRef> specification(CFDictionaryCreateMutable(
@@ -799,7 +811,6 @@ VideoToolboxHevcEncoder::create(const VideoToolboxEncoderConfig& config) {
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
             kCFBooleanTrue);
     }
-
     auto attributes = makePixelBufferAttributes(
         config.width, config.height, config.input_format);
     if (!attributes) {
@@ -835,6 +846,19 @@ VideoToolboxHevcEncoder::create(const VideoToolboxEncoderConfig& config) {
             impl->session, kVTCompressionPropertyKey_RealTime,
             config.real_time ? kCFBooleanTrue : kCFBooleanFalse,
             "设置编码实时模式"));
+    }
+    if (!property_error &&
+        config.prioritize_encoding_speed_over_quality) {
+        property_error = set_required(setSessionProperty(
+            impl->session,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            kCFBooleanTrue,
+            "设置编码速度优先模式"));
+    }
+    if (!property_error && config.quality.has_value()) {
+        property_error = set_required(setSessionDouble(
+            impl->session, kVTCompressionPropertyKey_Quality,
+            *config.quality, "设置编码质量"));
     }
     if (!property_error) {
         property_error = set_required(setSessionProperty(
@@ -891,6 +915,15 @@ VideoToolboxHevcEncoder::create(const VideoToolboxEncoderConfig& config) {
         return Status::error(ErrorCode::unsupported,
                              "VideoToolbox 未确认使用硬件 HEVC 编码器");
     }
+    CVPixelBufferPoolRef input_pool =
+        VTCompressionSessionGetPixelBufferPool(impl->session);
+    if (input_pool == nullptr) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "VideoToolbox prepare 后没有提供 P010 pixel buffer pool");
+    }
+    CFRetain(input_pool);
+    impl->input_pool = input_pool;
     return std::unique_ptr<VideoToolboxHevcEncoder>(
         new VideoToolboxHevcEncoder(std::move(impl)));
 }
@@ -905,8 +938,7 @@ VideoToolboxHevcEncoder::allocateInputPixelBuffer() const {
         return Status::error(ErrorCode::invalid_argument,
                              "编码器为空或已经 finish，不能再分配输入缓冲");
     }
-    CVPixelBufferPoolRef pool =
-        VTCompressionSessionGetPixelBufferPool(impl_->session);
+    CVPixelBufferPoolRef pool = impl_->input_pool;
     if (pool == nullptr) {
         return Status::error(ErrorCode::io_error,
                              "VideoToolbox 没有提供 P010 pixel buffer pool");
@@ -955,8 +987,7 @@ Status VideoToolboxHevcEncoder::encode(
                              "P010 尺寸、range 或色彩标签与编码器配置不一致");
     }
 
-    CVPixelBufferPoolRef pool =
-        VTCompressionSessionGetPixelBufferPool(impl_->session);
+    CVPixelBufferPoolRef pool = impl_->input_pool;
     if (pool == nullptr) {
         return Status::error(ErrorCode::io_error,
                              "VideoToolbox 没有提供 P010 pixel buffer pool");

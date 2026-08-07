@@ -114,7 +114,9 @@ public:
     // GPU-native PanoRect MRT。两眼直接采样 GPU RGBA16Float，upper/lower
     // 以带 lease 的 BGRA8Unorm GPU frame 返回，不做 seam 行 CPU 读回。
     // BGRA 池固定三个槽，供 upper/lower 和随后 AiSep output 同时存活；槽满时
-    // 失败闭合，不覆盖仍在使用的纹理，也不临时扩容。
+    // 失败闭合，不覆盖仍在使用的纹理，也不临时扩容。masks_are_immutable=true
+    // 仅用于 initialize 后绝不再修改的资源，可跳过逐帧全量内容比较；普通调用
+    // 保持 false，以继续检测同一 vector 的原地修改。
     Result<DjiPanoRectMetalBgra8Pair>
     renderDjiPanoRectMetalBgra8Rows(
         const DjiEisDualCameraCpuMesh& mesh,
@@ -124,7 +126,8 @@ public:
         std::size_t first_row,
         std::size_t row_count,
         const MetalRgba16FloatFrame& master,
-        const MetalRgba16FloatFrame& slave);
+        const MetalRgba16FloatFrame& slave,
+        bool masks_are_immutable = false);
 
     // 从与本会话相同的 device 和三槽 BGRA 池取得一张未初始化的
     // ShaderRead|ShaderWrite|RenderTarget 纹理。主要作为 PISFlowAi-Sep
@@ -142,6 +145,21 @@ public:
         ConstRgba16FloatImageView color_texture_0_slave,
         ConstRgba16FloatImageView color_texture_1_master,
         ConstImageView stitched_seam_bgra8,
+        std::size_t output_width,
+        std::size_t output_height,
+        const DjiPisFlowAiSepCpstPayload& cpst,
+        const DjiEisCpuCylinderOptions& options = {});
+
+    // GPU-native Cylinder-only 路径。两眼与中央 AI seam 都直接采样同一 device
+    // 上的 Metal 纹理，结果保留为带 lease 的 RGBA16Float frame；不上传原图、
+    // 不读回/重传 seam，也不把 Cylinder 结果物化到 CPU。输出复用与 fused
+    // Cylinder→Global 相同的两个有界槽，槽满时失败闭合且不会覆盖仍在用的纹理。
+    Result<MetalRgba16FloatFrame>
+    renderDjiEisCpstCylinderRgba16Float(
+        const DjiEisDualCameraCpuMesh& mesh,
+        const MetalRgba16FloatFrame& color_texture_0_slave,
+        const MetalRgba16FloatFrame& color_texture_1_master,
+        const MetalBgra8UnormFrame& stitched_seam_bgra8,
         std::size_t output_width,
         std::size_t output_height,
         const DjiPisFlowAiSepCpstPayload& cpst,

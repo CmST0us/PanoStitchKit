@@ -1,5 +1,7 @@
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,15 @@ int main() {
     expect(invalid_encoder.status().code ==
                panostitchkit::ErrorCode::invalid_argument,
            "invalid encoder config error code");
+
+    invalid_config.width = 8;
+    invalid_config.quality = 1.01;
+    invalid_encoder =
+        panostitchkit::VideoToolboxHevcEncoder::create(invalid_config);
+    expect(!invalid_encoder, "out-of-range encoder quality must be rejected");
+    expect(invalid_encoder.status().code ==
+               panostitchkit::ErrorCode::invalid_argument,
+           "invalid encoder quality error code");
 
     auto capabilities = panostitchkit::queryVideoToolboxCapabilities();
     expect(capabilities.ok(), "Apple capability query");
@@ -136,9 +147,57 @@ int main() {
                    panostitchkit::ErrorCode::invalid_argument,
                "mismatched P010 dimensions error code");
 
-        std::vector<panostitchkit::EncodedVideoSample> unused_output;
-        const auto finish_status = pool_encoder->finish(&unused_output);
-        expect(finish_status.ok(), "finish empty encoder");
+        // 生产路径由拼接线程从 pool 分配/写入下一帧，同时编码线程提交上一帧。
+        // 用同一实例并发分配与 native encode，覆盖 retain 后 pool 的线程契约。
+        constexpr std::size_t kConcurrentFrameCount = 8U;
+        std::atomic<bool> allocation_failed{false};
+        std::atomic<std::size_t> allocation_count{0U};
+        std::atomic<bool> allocator_ready{false};
+        std::atomic<bool> start_concurrent_work{false};
+        std::thread allocator([&] {
+            allocator_ready.store(true, std::memory_order_release);
+            while (!start_concurrent_work.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (std::size_t index = 0; index < 32U; ++index) {
+                auto allocated = pool_encoder->allocateInputPixelBuffer();
+                if (!allocated || !allocated.value().valid()) {
+                    allocation_failed.store(true,
+                                            std::memory_order_release);
+                    return;
+                }
+                allocation_count.fetch_add(1U,
+                                           std::memory_order_relaxed);
+            }
+        });
+        std::vector<panostitchkit::EncodedVideoSample> concurrent_output;
+        panostitchkit::Status concurrent_encode_status =
+            panostitchkit::Status::success();
+        while (!allocator_ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        start_concurrent_work.store(true, std::memory_order_release);
+        for (std::size_t index = 0; index < kConcurrentFrameCount; ++index) {
+            concurrent_encode_status = pool_encoder->encode(
+                moved_buffer,
+                panostitchkit::VideoCodecTime{
+                    static_cast<std::int64_t>(index) * 1001, 30000},
+                panostitchkit::VideoCodecTime{1001, 30000},
+                &concurrent_output);
+            if (!concurrent_encode_status) break;
+        }
+        allocator.join();
+        expect(concurrent_encode_status.ok(),
+               "native encode concurrent with pool allocation");
+        expect(!allocation_failed.load(std::memory_order_acquire),
+               "concurrent pool allocation must not fail");
+        expect(allocation_count.load(std::memory_order_relaxed) == 32U,
+               "concurrent pool allocation count");
+
+        const auto finish_status = pool_encoder->finish(&concurrent_output);
+        expect(finish_status.ok(), "finish concurrent encoder");
+        expect(concurrent_output.size() == kConcurrentFrameCount,
+               "concurrent encoder output count");
         auto allocation_after_finish =
             pool_encoder->allocateInputPixelBuffer();
         expect(!allocation_after_finish,

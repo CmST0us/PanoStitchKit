@@ -144,7 +144,8 @@ Host/loader 使用结束期间资源树不被并发替换。
   --frames 300 \
   --backend mnn \
   --compute-backend metal \
-  --bitrate 170000000
+  --bitrate 170000000 \
+  --encoder-quality 0.45
 ```
 
 该入口固定接受 Camera01/slave 与 Camera00/master 两路
@@ -157,22 +158,23 @@ Host/loader 使用结束期间资源树不被并发替换。
 默认 GPU 链不把双眼完整 RGBA16Float 上传到另一个会话，不把
 PanoRect BGRA8 中央带读回 CPU，不重新上传 AI seam，也不把最终
 8K RGBA16Float 读回 CPU。`MetalRgba16FloatFrame` 和
-`MetalBgra8UnormFrame` 是 move-only lease：双眼 RGBA 池固定两槽，
-BGRA seam 池固定三槽（upper/lower/output），最终全景池固定两槽。
-池满会失败闭合，不覆盖在用纹理，也不逐帧扩容。每帧还审计四类
+`MetalBgra8UnormFrame` 是 move-only lease：双眼 RGBA 池固定四槽，供当前帧
+和下一帧预取同时存活；BGRA seam 池固定三槽（upper/lower/output），Cylinder
+RGBA 中间池固定两槽。Global 旋转直接写入编码器 P010 pool，不再物化旋转后的
+8K RGBA 纹理。池满会失败闭合，不覆盖在用纹理，也不逐帧扩容。每帧还审计四类
 大图边界计数：原图 RGBA16F 上传、最终 RGBA16F 读回、PanoRect
 BGRA8 读回、Cylinder seam BGRA8 上传；GPU 常驻入口中任一计数
 非零都会直接失败。
 
-2026-08-05 在 Apple M4 上对指定的 OQ101 真实素材跑完前 300 帧：
-10.010000 秒、HEVC Main10/`hvc1`、7680×3840、30000/1001、BT.709
-limited/chroma-left，两路硬解与一路硬编均已确认。端到端耗时
-19.019 秒（约 15.773 fps），峰值 RSS 418,627,584 bytes；相比同一代码的
-CPU-visible RGBA 边界基线，耗时降低 55.91%，峰值 RSS 降低 80.59%。
-优化前后两个最终输出 MP4 解码所得 300 帧 YUV420P10 的聚合 SHA-256 同为
-`4648d2bff4554fb2728bf4f6c6b131549fcd94adde46e8e40e1956cdd51e4af5`，
-即该调度/传输优化未改变视频帧。这是特定机器和素材的实测，不是
-8K30 SLA。
+2026-08-07 在 Apple M4 上用上述参数对指定 OQ101 真实素材跑完前 1800 帧：
+成片 60.060 秒，端到端耗时 58.467430 秒（30.786 fps），即导出耗时/成片
+时长为 0.973:1、速度为 1.027× realtime；峰值 RSS 381,157,376 bytes。
+输出已经 `ffprobe` 确认为 1800 帧、7680×3840、HEVC Main10/`hvc1`、
+30000/1001；一分钟素材按该实测约需 58.4 秒。该结果包含 metadata、初始化、
+双路硬解、MNN/Metal 拼接增稳、硬编和 MP4 封装，但只输出视频轨；它是特定机器、
+素材和 `--encoder-quality 0.45` 的实测，不是跨设备 8K30 SLA。CLI 默认不指定
+encoder quality；默认档的当前 900 帧短测为 34.228931 秒/30.030 秒成片，约
+1.140:1，不能套用 0.45 档的数据。
 
 ### 兼容/诊断：静态 OSV 试跑工具
 
