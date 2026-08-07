@@ -85,6 +85,13 @@ f-theta 全景视图和中央裁剪，未复现产品 CSV mesh、mask、逐帧 E
 `unsupported`；只有显式设置 `allow_approximate_pano_passes=true` 才运行该便携
 近似链。两个直接便捷函数的函数名和注释同样明确限定为近似用途。
 
+## Web 经纬图全景播放器
+
+仓库提供一个独立的 [Web 全景视频播放器](examples/web-panorama-player/README.md)，
+可直接选择 SDK 已拼接的 2:1 MP4，通过鼠标、触控或键盘拖动环视，并支持滚轮/
+双指缩放、进度控制、经纬图平面预览和全屏。该示例位于 `examples/`，不会把
+Node.js 或 Three.js 引入原生 SDK 构建。
+
 ## 构建与测试
 
 macOS 上可直接使用 Makefile：
