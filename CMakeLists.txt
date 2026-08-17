@@ -14,6 +14,16 @@ option(
     "Enable optional FFmpeg/libavformat HEVC MP4 mux support"
     ON
 )
+option(
+    PANOSTITCHKIT_ENABLE_GLES_GPU
+    "Enable optional EGL/OpenGL ES 3.1 GPU compute backend"
+    ON
+)
+option(
+    PANOSTITCHKIT_ENABLE_CUDA_GPU
+    "Enable optional CUDA driver-API GPU compute backend"
+    ON
+)
 set(PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT
     "${CMAKE_CURRENT_SOURCE_DIR}/resources/dji-studio/1.1.45-build26798"
     CACHE PATH "DJI Studio 1.1.45 build 26798 algorithm resource root")
@@ -56,7 +66,35 @@ if(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX OR
     endif()
 endif()
 
+# GPU 计算后端只需要头文件：EGL/GLES 与 CUDA 驱动都在运行期 dlopen，
+# 因此库本身不会对 libEGL/libGLESv2/libcuda 产生链接期依赖。
+set(PANOSTITCHKIT_GLES_GPU_SOURCE src/gpu_compute_gles_stub.cpp)
+set(PANOSTITCHKIT_HAS_GLES_GPU OFF)
+if(PANOSTITCHKIT_ENABLE_GLES_GPU AND NOT APPLE)
+    find_path(PANOSTITCHKIT_EGL_INCLUDE_DIR EGL/egl.h)
+    find_path(PANOSTITCHKIT_GLES_INCLUDE_DIR GLES3/gl31.h)
+    if(PANOSTITCHKIT_EGL_INCLUDE_DIR AND PANOSTITCHKIT_GLES_INCLUDE_DIR)
+        set(PANOSTITCHKIT_GLES_GPU_SOURCE src/gpu_compute_gles.cpp)
+        set(PANOSTITCHKIT_HAS_GLES_GPU ON)
+    endif()
+endif()
+
+set(PANOSTITCHKIT_CUDA_GPU_SOURCE src/gpu_compute_cuda_stub.cpp)
+set(PANOSTITCHKIT_HAS_CUDA_GPU OFF)
+if(PANOSTITCHKIT_ENABLE_CUDA_GPU AND NOT APPLE)
+    find_path(PANOSTITCHKIT_CUDA_INCLUDE_DIR cuda.h
+        PATHS /usr/local/cuda/include /usr/include)
+    if(PANOSTITCHKIT_CUDA_INCLUDE_DIR)
+        set(PANOSTITCHKIT_CUDA_GPU_SOURCE src/gpu_compute_cuda.cpp)
+        set(PANOSTITCHKIT_HAS_CUDA_GPU ON)
+    endif()
+endif()
+
 add_library(panostitchkit STATIC
+    src/gpu_compute.cpp
+    ${PANOSTITCHKIT_GLES_GPU_SOURCE}
+    ${PANOSTITCHKIT_CUDA_GPU_SOURCE}
+    src/gpu_stage_validation.cpp
     src/dng_metadata.cpp
     src/dji_eis_runtime.cpp
     src/dji_studio_resources.cpp
@@ -100,6 +138,19 @@ add_library(PanoStitchKit::panostitchkit ALIAS panostitchkit)
 
 find_package(ZLIB REQUIRED)
 target_link_libraries(panostitchkit PUBLIC ZLIB::ZLIB)
+
+if(PANOSTITCHKIT_HAS_GLES_GPU)
+    target_include_directories(panostitchkit PRIVATE
+        ${PANOSTITCHKIT_EGL_INCLUDE_DIR} ${PANOSTITCHKIT_GLES_INCLUDE_DIR})
+endif()
+if(PANOSTITCHKIT_HAS_CUDA_GPU)
+    target_include_directories(panostitchkit PRIVATE
+        ${PANOSTITCHKIT_CUDA_INCLUDE_DIR})
+endif()
+if(PANOSTITCHKIT_HAS_GLES_GPU OR PANOSTITCHKIT_HAS_CUDA_GPU)
+    # 两个后端都用 dlopen 解析驱动符号。
+    target_link_libraries(panostitchkit PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 if(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX OR
    PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX)
@@ -516,6 +567,24 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(
         NAME panostitchkit_osv_frame_scheduler_tests
         COMMAND panostitchkit_osv_frame_scheduler_tests
+    )
+
+    # 没有可用 GPU 后端的构建机上返回 77（skip），契约部分仍会执行。
+    add_executable(
+        panostitchkit_gpu_compute_tests
+        tests/test_gpu_compute.cpp
+    )
+    target_link_libraries(
+        panostitchkit_gpu_compute_tests
+        PRIVATE PanoStitchKit::panostitchkit
+    )
+    add_test(
+        NAME panostitchkit_gpu_compute_tests
+        COMMAND panostitchkit_gpu_compute_tests
+    )
+    set_tests_properties(
+        panostitchkit_gpu_compute_tests
+        PROPERTIES SKIP_RETURN_CODE 77
     )
 
     add_executable(
