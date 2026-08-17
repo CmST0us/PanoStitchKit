@@ -68,8 +68,33 @@ endif
 endif
 endif
 
-PANOSTITCHKIT_LDLIBS := -lz $(VIDEO_CODEC_LDLIBS) $(FFMPEG_LDLIBS)
-LIB_SOURCES := src/dng_metadata.cpp src/dji_eis_runtime.cpp src/dji_studio_resources.cpp src/eis.cpp src/eis_global_render.cpp src/eis_mesh.cpp src/exposure.cpp src/flow.cpp src/hevc_configuration.cpp $(HEVC_MP4_MUX_SOURCE) src/high_precision.cpp src/high_precision_compensation.cpp src/math.cpp src/metal_gpu.cpp src/ml_fis_runtime_lease.cpp src/multiband.cpp src/nn_color.cpp src/oq101_main10_stitcher.cpp $(OSV_DEMUX_SOURCE) src/osv_frame_scheduler.cpp src/pano_rect.cpp src/p010_bt709.cpp src/pis_flow_ab_sep.cpp src/pis_flow_ab_sun_glare.cpp src/pis_flow_ai.cpp src/pis_flow_ai_ab.cpp src/pis_flow_ai_sep.cpp src/projection.cpp src/raw_stitcher.cpp src/rgba16_flow.cpp src/seam.cpp src/stitcher.cpp src/sun_glare.cpp src/traditional_compensation.cpp src/unorm16_half.cpp src/video_metadata.cpp $(VIDEO_CODEC_CPP_SOURCES)
+# GPU 计算后端只需要头文件：EGL/GLES 与 CUDA 驱动都在运行期 dlopen。
+PANOSTITCHKIT_ENABLE_GLES_GPU ?= 1
+PANOSTITCHKIT_ENABLE_CUDA_GPU ?= 1
+GLES_GPU_SOURCE := src/gpu_compute_gles_stub.cpp
+CUDA_GPU_SOURCE := src/gpu_compute_cuda_stub.cpp
+GPU_LDLIBS :=
+ifneq ($(UNAME_S),Darwin)
+ifeq ($(PANOSTITCHKIT_ENABLE_GLES_GPU),1)
+ifneq ($(wildcard /usr/include/EGL/egl.h),)
+ifneq ($(wildcard /usr/include/GLES3/gl31.h),)
+GLES_GPU_SOURCE := src/gpu_compute_gles.cpp
+GPU_LDLIBS := -ldl
+endif
+endif
+endif
+ifeq ($(PANOSTITCHKIT_ENABLE_CUDA_GPU),1)
+CUDA_INCLUDE_DIR := $(firstword $(wildcard /usr/local/cuda/include/cuda.h /usr/include/cuda.h))
+ifneq ($(CUDA_INCLUDE_DIR),)
+CUDA_GPU_SOURCE := src/gpu_compute_cuda.cpp
+CPPFLAGS += -I$(dir $(CUDA_INCLUDE_DIR))
+GPU_LDLIBS := -ldl
+endif
+endif
+endif
+
+PANOSTITCHKIT_LDLIBS := -lz $(VIDEO_CODEC_LDLIBS) $(FFMPEG_LDLIBS) $(GPU_LDLIBS)
+LIB_SOURCES := src/gpu_compute.cpp $(GLES_GPU_SOURCE) $(CUDA_GPU_SOURCE) src/gpu_stage_validation.cpp src/dng_metadata.cpp src/dji_eis_runtime.cpp src/dji_studio_resources.cpp src/eis.cpp src/eis_global_render.cpp src/eis_mesh.cpp src/exposure.cpp src/flow.cpp src/hevc_configuration.cpp $(HEVC_MP4_MUX_SOURCE) src/high_precision.cpp src/high_precision_compensation.cpp src/math.cpp src/metal_gpu.cpp src/ml_fis_runtime_lease.cpp src/multiband.cpp src/nn_color.cpp src/oq101_main10_stitcher.cpp $(OSV_DEMUX_SOURCE) src/osv_frame_scheduler.cpp src/pano_rect.cpp src/p010_bt709.cpp src/pis_flow_ab_sep.cpp src/pis_flow_ab_sun_glare.cpp src/pis_flow_ai.cpp src/pis_flow_ai_ab.cpp src/pis_flow_ai_sep.cpp src/projection.cpp src/raw_stitcher.cpp src/rgba16_flow.cpp src/seam.cpp src/stitcher.cpp src/sun_glare.cpp src/traditional_compensation.cpp src/unorm16_half.cpp src/video_metadata.cpp $(VIDEO_CODEC_CPP_SOURCES)
 LIB_OBJECTS := $(patsubst src/%.cpp,build/%.o,$(LIB_SOURCES)) $(patsubst src/%.mm,build/%.o,$(VIDEO_CODEC_MM_SOURCES))
 LIB_DEPFILES := $(LIB_OBJECTS:.o=.d)
 
@@ -172,6 +197,9 @@ build/panostitchkit_osv_demuxer_tests: tests/test_osv_demuxer.cpp build/libpanos
 build/panostitchkit_osv_frame_scheduler_tests: tests/test_osv_frame_scheduler.cpp build/libpanostitchkit.a
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/libpanostitchkit.a $(PANOSTITCHKIT_LDLIBS) -o $@
 
+build/panostitchkit_gpu_compute_tests: tests/test_gpu_compute.cpp build/libpanostitchkit.a
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/libpanostitchkit.a $(PANOSTITCHKIT_LDLIBS) -o $@
+
 build/panostitchkit_oq101_main10_stitcher_tests: tests/test_oq101_main10_stitcher.cpp build/libpanostitchkit.a
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/libpanostitchkit.a $(PANOSTITCHKIT_LDLIBS) -o $@
 
@@ -186,7 +214,7 @@ benchmark-metal: build/pano_benchmark_metal_global
 benchmark-metal-p010: build/pano_benchmark_metal_p010
 	./build/pano_benchmark_metal_p010 --4k
 
-test: build/panostitchkit_tests build/panostitchkit_eis_global_render_tests build/panostitchkit_eis_cpu_cylinder_tests build/panostitchkit_rgba16_float_path_tests build/panostitchkit_metal_gpu_tests build/panostitchkit_cylinder_cpst_tests build/panostitchkit_video_toolbox_codec_tests build/panostitchkit_unorm16_half_tests build/panostitchkit_p010_bt709_tests $(METAL_P010_TEST_TARGET) $(PIS_FLOW_AI_SEP_METAL_TEST_TARGET) build/panostitchkit_hevc_configuration_tests build/panostitchkit_hevc_mp4_muxer_tests build/panostitchkit_osv_demuxer_tests build/panostitchkit_osv_frame_scheduler_tests build/panostitchkit_oq101_main10_stitcher_tests
+test: build/panostitchkit_tests build/panostitchkit_eis_global_render_tests build/panostitchkit_eis_cpu_cylinder_tests build/panostitchkit_rgba16_float_path_tests build/panostitchkit_metal_gpu_tests build/panostitchkit_cylinder_cpst_tests build/panostitchkit_video_toolbox_codec_tests build/panostitchkit_unorm16_half_tests build/panostitchkit_p010_bt709_tests $(METAL_P010_TEST_TARGET) $(PIS_FLOW_AI_SEP_METAL_TEST_TARGET) build/panostitchkit_hevc_configuration_tests build/panostitchkit_hevc_mp4_muxer_tests build/panostitchkit_osv_demuxer_tests build/panostitchkit_osv_frame_scheduler_tests build/panostitchkit_oq101_main10_stitcher_tests build/panostitchkit_gpu_compute_tests
 	./build/panostitchkit_tests
 	./build/panostitchkit_eis_global_render_tests
 	./build/panostitchkit_eis_cpu_cylinder_tests
@@ -203,6 +231,8 @@ test: build/panostitchkit_tests build/panostitchkit_eis_global_render_tests buil
 	./build/panostitchkit_osv_demuxer_tests
 	./build/panostitchkit_osv_frame_scheduler_tests
 	./build/panostitchkit_oq101_main10_stitcher_tests
+	@./build/panostitchkit_gpu_compute_tests; status=$$?; \
+	if [ $$status -ne 0 ] && [ $$status -ne 77 ]; then exit $$status; fi
 
 verify-dji-resources:
 	cd "$(PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT)" && $(SHA256_CHECK) SHA256SUMS
