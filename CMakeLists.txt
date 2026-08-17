@@ -38,6 +38,7 @@ endif()
 
 set(PANOSTITCHKIT_OSV_DEMUX_SOURCE src/osv_demuxer_stub.cpp)
 set(PANOSTITCHKIT_HEVC_MP4_MUX_SOURCE src/hevc_mp4_muxer_stub.cpp)
+set(PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE src/hw_video_codec_stub.cpp)
 set(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX OFF)
 set(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX OFF)
 if(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX OR
@@ -62,6 +63,9 @@ if(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX OR
                     src/hevc_mp4_muxer_ffmpeg.cpp)
                 set(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX ON)
             endif()
+            # VAAPI/CUDA 硬件编解码与容器能力共用同一组 FFmpeg 库。
+            set(PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE
+                src/hw_video_codec_ffmpeg.cpp)
         endif()
     endif()
 endif()
@@ -95,6 +99,8 @@ add_library(panostitchkit STATIC
     ${PANOSTITCHKIT_GLES_GPU_SOURCE}
     ${PANOSTITCHKIT_CUDA_GPU_SOURCE}
     src/gpu_stage_validation.cpp
+    src/hevc_annexb.cpp
+    ${PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE}
     src/dng_metadata.cpp
     src/dji_eis_runtime.cpp
     src/dji_studio_resources.cpp
@@ -570,6 +576,23 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     )
 
     # 没有可用 GPU 后端的构建机上返回 77（skip），契约部分仍会执行。
+    add_executable(
+        panostitchkit_hw_video_codec_tests
+        tests/test_hw_video_codec.cpp
+    )
+    target_link_libraries(
+        panostitchkit_hw_video_codec_tests
+        PRIVATE PanoStitchKit::panostitchkit
+    )
+    add_test(
+        NAME panostitchkit_hw_video_codec_tests
+        COMMAND panostitchkit_hw_video_codec_tests
+    )
+    set_tests_properties(
+        panostitchkit_hw_video_codec_tests
+        PROPERTIES SKIP_RETURN_CODE 77
+    )
+
     add_executable(
         panostitchkit_gpu_compute_tests
         tests/test_gpu_compute.cpp

@@ -137,7 +137,9 @@ target_link_libraries(your_target PRIVATE PanoStitchKit::panostitchkit)
 | 元数据：DNG/BigTIFF、DJI XMP、`djmd`/`xtmd`、ProductMeta、HEVC 配置 | 是 | 是 |
 | 资源解析与 `SHA256SUMS` 验签 | 是 | 是 |
 | FFmpeg OSV demux / HEVC MP4 mux | 是 | 是 |
-| VideoToolbox 硬解硬编、Metal P010/GPU 后端 | 是 | 否（stub 返回 `unsupported`） |
+| GPU 计算后端（`GpuComputeSession`：全局旋转、CPST Cylinder、PanoRect 行 MRT） | Metal（`MetalGpuSession`，零拷贝） | OpenGL ES 3.1 / CUDA（CPU 边界） |
+| HEVC Main10 硬件编解码 | VideoToolbox | FFmpeg VAAPI / CUDA（NVENC/NVDEC） |
+| Metal P010 零拷贝纹理链 | 是 | 否（stub 返回 `unsupported`） |
 | DJI 私有 Host：HighPrecision、PISFlowAiAB、并行 Sep、traditional 完整 selector、Raw、EIS Runtime | 是 | 否（返回 `unsupported`） |
 
 Linux 上构建的是同一个 `libpanostitchkit.a`，只是把 Apple 专有后端换成
@@ -152,6 +154,72 @@ Objective-C runtime 或 Metal 的执行步骤才在非 macOS arm64 上退化为
 Apple arm64 上要求逐位相等——不同 libm 的最后一位差异会被 `findThetaOut`
 的相减放大到个位数 ULP。测试在其他平台改用相对容差比较（见
 `tests/test_main.cpp` 的 `matchesArm64GoldenFloat`），仍能捕获结构性错误。
+
+### 跨平台 GPU 计算后端
+
+`include/panostitchkit/gpu_compute.hpp` 的 `GpuComputeSession` 把三个数值
+stage 在 CPU 边界上开放给非 Apple 平台，后端可选 OpenGL ES 3.1 或 CUDA：
+
+```cpp
+panostitchkit::GpuComputeSession session;
+session.initialize();  // 或 initialize(GpuComputeBackend::opengl_es)
+auto rotated = session.renderGlobalRotationRgba16Float(input.view(), rotation);
+```
+
+`queryGpuComputeBackends()` 枚举可用后端，并用 `software_rasterizer` 标注
+llvmpipe/SwiftShader 这类 CPU 光栅化实现，调用方可据此拒绝把它当作硬件加速。
+
+三个 stage 的数值契约与 CPU 参考实现一一对应，错误契约（未初始化会话、
+残缺 CPST payload、越界行区间）在所有后端上一致。EGL/GLES 与 CUDA 驱动都在
+运行期 `dlopen`，因此 `libpanostitchkit` 不会对 `libEGL`/`libGLESv2`/`libcuda`
+产生链接期依赖；缺少对应运行时只会让该后端返回 `unsupported`。
+
+Apple 上的正式链路仍然是 `MetalGpuSession`：它保留 GPU-native 纹理租约、
+双 MRT 与 fused Cylinder→Global 的零拷贝语义，本接口不替代它。
+
+**验证状态**：OpenGL ES 后端已用 Mesa llvmpipe 在无头 EGL 下逐 stage 对齐
+CPU 参考——全局旋转与 CPST Cylinder 的 `max|diff|` 为 0.000488（1 个 half
+ULP），PanoRect 两张 MRT 的最大通道差为 1 个码值；差异只来自 GPU 用 float32
+过滤而 CPU 参考锁定 Metal 的 half 采样。CUDA 后端的三个 kernel 已通过 NVRTC
+实际编译并生成含预期入口的 PTX，dlopen 与无设备降级路径也已验证，但**尚未在
+真实 NVIDIA 硬件上比对过数值**。
+
+CUDA 与图形后端有两点结构性差异，记录在 `src/gpu_compute_cuda_kernels.hpp`：
+CUDA 没有光栅化器，PanoRect/Cylinder 改为按规则网格逐像素做重心插值；
+CUDA 纹理单元的双线性只有 8 位定点权重，因此改用 kernel 内 float 双线性。
+
+### Linux 硬件编解码（VAAPI / CUDA）
+
+`include/panostitchkit/hw_video_codec.hpp` 经由 libavcodec 的 hwaccel 通道
+提供 HEVC Main10 硬件编解码，后端可选 VAAPI（Intel/AMD）或 CUDA
+（NVENC/NVDEC）：
+
+```cpp
+panostitchkit::HwHevcEncoderConfig config;
+config.backend = panostitchkit::HwVideoCodecBackend::automatic;
+config.width = 7680; config.height = 3840;
+auto encoder = panostitchkit::HwHevcEncoder::create(config);
+```
+
+它与 VideoToolbox 模块共用同一组数据契约：输入输出是 P010，压缩样本是 4 字节
+length-prefixed（hvcC 风格）access unit，同步帧携带 VPS/SPS/PPS 与完整
+`HEVCDecoderConfigurationRecord`。因此可以直接接到既有的 `OsvDemuxer` 与
+`HevcMp4Muxer` 两端，不需要额外的比特流转换。libavcodec 的 HEVC 编码器输出
+Annex-B，`src/hevc_annexb.cpp` 负责切分 NAL、转成长度前缀，并从 SPS 的
+`profile_tier_level` 生成 hvcC。
+
+`software` 后端（libx265 / 内建 hevc 解码器）不是硬件加速路径，只用于没有 GPU
+的构建机上验证比特流契约；`require_hardware=true` 时绝不会被自动选中。
+
+**验证状态**：完整的 encode → 样本契约 → decode 回环已用 software 后端跑通
+（见 `tests/test_hw_video_codec.cpp`）：生成的 hvcC 能被 SDK 自己的严格解析器
+接受并确认为 Main10 4:2:0 10-bit，每个样本都通过
+`validateLengthPrefixedHevcAccessUnit`，解回的 P010 与编码输入的亮度平均偏差
+为 0.34/1024。硬件路径只是换了 codec 名与帧上传路径，比特流契约完全相同，
+但**尚未在真实 VAAPI/NVENC 设备上跑过**。
+
+当前实现在 CPU 边界交换 P010 帧；VAAPI/CUDA 表面与 GPU 计算后端之间的零拷贝
+互操作（DMA-BUF / `cuGraphicsGLRegisterImage`）尚未实现。
 
 版本资源根默认是
 `resources/dji-studio/1.1.45-build26798`。Make 可通过
