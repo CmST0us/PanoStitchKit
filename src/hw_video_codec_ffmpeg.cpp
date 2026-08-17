@@ -472,16 +472,14 @@ Result<std::unique_ptr<HwHevcEncoder>> HwHevcEncoder::create(
             continue;
         }
         if (plan->hardware) {
+            // 只分配 AVFrame 壳；底层表面每次 encode 时从池里取。
+            // avcodec_send_frame 会 ref 传入帧的缓冲，异步编码器可能仍在读
+            // 上一帧的表面——复用同一块表面会让下一帧的
+            // av_hwframe_transfer_data 覆盖尚未编码完的数据。
             impl->hardware_frame = av_frame_alloc();
             if (impl->hardware_frame == nullptr) {
                 last = Status::error(ErrorCode::io_error,
                                      "无法分配硬件帧");
-                continue;
-            }
-            const int allocated = av_hwframe_get_buffer(
-                impl->hw_frames, impl->hardware_frame, 0);
-            if (allocated < 0) {
-                last = averrorStatus("从硬件帧池取帧", allocated);
                 continue;
             }
         }
@@ -540,6 +538,14 @@ Status HwHevcEncoder::encode(const P010FrameView& frame,
 
     AVFrame* submitted = impl_->software_frame;
     if (impl_->plan->hardware) {
+        // 每帧从池取一块新表面（池容量 8，编码器消费后即归还），send 之后
+        // 立刻 unref 我们这份引用；绝不复用上一帧可能仍被编码器读取的表面。
+        av_frame_unref(impl_->hardware_frame);
+        const int acquired = av_hwframe_get_buffer(
+            impl_->hw_frames, impl_->hardware_frame, 0);
+        if (acquired < 0) {
+            return averrorStatus("从硬件帧池取帧", acquired);
+        }
         const int transferred = av_hwframe_transfer_data(
             impl_->hardware_frame, impl_->software_frame, 0);
         if (transferred < 0) {
@@ -552,6 +558,9 @@ Status HwHevcEncoder::encode(const P010FrameView& frame,
         frame.pts.value, AVRational{1, frame.pts.timescale},
         impl_->context->time_base);
     const int sent = avcodec_send_frame(impl_->context, submitted);
+    if (impl_->plan->hardware) {
+        av_frame_unref(impl_->hardware_frame);
+    }
     if (sent < 0) return averrorStatus("提交编码帧", sent);
     // time_base 的倒数即为样本时间轴；统一用 num/den 表达。
     impl_->timescale = impl_->context->time_base.den;

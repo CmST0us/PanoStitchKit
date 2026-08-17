@@ -235,6 +235,15 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
     )
 
     add_executable(
+        pano_benchmark_gpu_compute
+        tools/pano_benchmark_gpu_compute.cpp
+    )
+    target_link_libraries(
+        pano_benchmark_gpu_compute
+        PRIVATE PanoStitchKit::panostitchkit
+    )
+
+    add_executable(
         pano_benchmark_cpu_pipeline
         tools/pano_benchmark_cpu_pipeline.cpp
     )
