@@ -283,6 +283,38 @@ void testPanoRectRows(panostitchkit::GpuComputeSession& session) {
             "越界行区间必须返回 out_of_bounds");
 }
 
+// 显式指定后端时必须要么成功、要么给出 unsupported，并把会话置为
+// initialization_failed；不允许静默回退到另一个后端。
+void testExplicitBackendSelection(
+    const std::vector<panostitchkit::GpuComputeDeviceInfo>& available) {
+    const panostitchkit::GpuComputeBackend candidates[] = {
+        panostitchkit::GpuComputeBackend::opengl_es,
+        panostitchkit::GpuComputeBackend::cuda,
+    };
+    for (const auto candidate : candidates) {
+        bool expected_available = false;
+        for (const auto& info : available) {
+            if (info.backend == candidate) expected_available = true;
+        }
+        panostitchkit::GpuComputeSession session;
+        const panostitchkit::Status status = session.initialize(candidate);
+        if (expected_available) {
+            require(status.ok(),
+                    "已枚举到的后端必须能被显式初始化: " + status.message);
+            require(session.deviceInfo().backend == candidate,
+                    "显式初始化后不应回退到其他后端");
+        } else {
+            require(!status.ok(), "不可用的后端不应初始化成功");
+            require(status.code == panostitchkit::ErrorCode::unsupported,
+                    "不可用的后端必须返回 unsupported");
+            require(session.state() ==
+                        panostitchkit::GpuComputeSessionState::
+                            initialization_failed,
+                    "初始化失败后会话应为 initialization_failed");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -290,6 +322,7 @@ int main() {
 
     auto backends = panostitchkit::queryGpuComputeBackends();
     require(backends.ok(), "枚举 GPU 计算后端失败");
+    testExplicitBackendSelection(backends.value());
     if (backends.value().empty()) {
         // 没有 GPU 栈的构建机上仍要跑完契约测试，再以 skip 退出。
         std::cout << "gpu_compute tests skipped: 当前环境没有可用 GPU 后端\n";
