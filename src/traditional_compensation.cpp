@@ -257,6 +257,10 @@ Status verifyFile(const fs::path& path, const char* expected_hash) {
     return Status::success();
 }
 
+#endif
+
+// seam 几何完全由产品的 float/fcvtas 序列定义，不触碰 Metal 或 dlopen，
+// 因此在所有平台上都要参与计算并给出同一诊断。
 struct TraditionalSeamGeometry {
     std::size_t core_height = 0U;
     std::size_t output_height = 0U;
@@ -335,6 +339,119 @@ Result<TraditionalSeamGeometry> calculateTraditionalSeamGeometry(
     }
     return TraditionalSeamGeometry{core_height, output_height};
 }
+
+// backend/product/seam/crop 的合法性判定同样只依赖 DJI setup 结构体与已审计
+// 的 Metal 纹理上限常量，不需要真正加载 framework；提取出来让所有平台共享。
+Status validateTraditionalCompensationContract(
+    const DjiTraditionalCompensationOptions& options) {
+    if (options.backend != DjiTraditionalCompensationBackend::dynamic_flow &&
+        options.backend != DjiTraditionalCompensationBackend::ai_flow) {
+        return Status::error(ErrorCode::invalid_argument,
+                             "traditional 补偿 backend 枚举无效");
+    }
+    const bool known_dynamic =
+        options.product_version == "00.1.0" ||
+        options.product_version == "10.1.0" ||
+        options.product_version == "10.2.0" ||
+        options.product_version == "53.0.0";
+    const bool known_ai =
+        options.product_version == "00.1.0" ||
+        options.product_version == "10.1.0" ||
+        options.product_version == "10.2.0";
+    if ((options.backend == DjiTraditionalCompensationBackend::dynamic_flow &&
+         !known_dynamic) ||
+        (options.backend == DjiTraditionalCompensationBackend::ai_flow &&
+         !known_ai)) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "该 product/backend 不属于已确认的 DJI 1.1.45 traditional 路由");
+    }
+    const std::size_t int_max =
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    if (options.seam_width == 0U || options.seam_height == 0U ||
+        options.seam_width > int_max || options.seam_height > int_max) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "traditional 补偿 seam 尺寸必须是非零 int32 范围");
+    }
+    if (options.seam_width >
+        std::numeric_limits<std::size_t>::max() / 4U) {
+        return Status::error(ErrorCode::out_of_bounds,
+                             "traditional 补偿紧密行宽计算溢出");
+    }
+    if (options.pixel_format != PixelFormat::rgba8 &&
+        options.pixel_format != PixelFormat::bgra8) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "traditional 补偿只支持物理 RGBA8/BGRA8 seam");
+    }
+    if (!std::isfinite(options.crop_ratio_top) ||
+        !std::isfinite(options.crop_ratio_bottom) ||
+        options.crop_ratio_top < 1.0F || options.crop_ratio_bottom < 1.0F) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "traditional 补偿 crop ratio 必须是大于等于 1 的有限 float");
+    }
+    if (options.backend == DjiTraditionalCompensationBackend::dynamic_flow &&
+        (options.crop_ratio_top != 1.0F ||
+         options.crop_ratio_bottom != 1.0F)) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "已确认的 traditional dynamic setup 固定使用 1.0/1.0 crop ratio");
+    }
+    auto geometry = calculateTraditionalSeamGeometry(options);
+    if (!geometry) return geometry.status();
+
+    // 目标 Metal 家族的 2D 纹理上限为 16384。产品在更小的派生 flow 上还会
+    // 直接 assert/越界，不能把“能装进 int32”误当成可安全执行。
+    constexpr std::size_t kMetalTextureLimit = 16384U;
+    if (options.seam_width > kMetalTextureLimit ||
+        options.seam_height > kMetalTextureLimit ||
+        geometry.value().output_height > kMetalTextureLimit) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "traditional seam 或输出超过已审计 Metal 2D 纹理上限 16384");
+    }
+    if (options.backend ==
+        DjiTraditionalCompensationBackend::dynamic_flow) {
+        // DEVICE_TYPE 2 的故障边界实测为 noborder flow width 190 崩溃、191
+        // 可运行；对其他 device 也采用更保守的同一下限，未知更小几何拒绝。
+        if (options.seam_height < 2U) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "traditional dynamic 的 Hwide 小于已验证安全下限 2");
+        }
+        const std::size_t flow_width =
+            options.seam_width * 30U / options.seam_height;
+        if (flow_width < 191U || flow_width > kMetalTextureLimit) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "traditional dynamic 派生 flow 宽度不在已验证的 191..16384 "
+                "安全范围");
+        }
+    } else {
+        const std::size_t core_height = geometry.value().core_height;
+        const std::size_t flow_width =
+            options.seam_width * 48U / core_height;
+        if (core_height < 6U || options.seam_width < 20U ||
+            flow_width < 160U || flow_width > kMetalTextureLimit) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "traditional ordinary AI 的 core/width/派生 flow 超出已验证"
+                "安全范围");
+        }
+    }
+    if (usesNnColor(options) &&
+        (options.seam_width < 960U || geometry.value().core_height < 96U)) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "traditional NNColor 仅接受不小于已验证 960x96 core 的输入；"
+            "更小尺寸会出现模型输出缺失但状态位假成功");
+    }
+    return Status::success();
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
 
 Status verifyFrameworkOwnedResources(
     const DjiTraditionalCompensationPaths& paths,
@@ -547,112 +664,13 @@ Result<DjiTraditionalCompensationOptions> resolveTraditionalOptions(
 
 Status validateDjiTraditionalCompensation1145Resources(
     const DjiTraditionalCompensationOptions& options) {
+    // 参数与几何契约在所有平台上先行判定，让非 macOS arm64 的调用方也能拿到
+    // 与产品一致的诊断，而不是被平台闸门统一改写成 unsupported。
+    Status contract = validateTraditionalCompensationContract(options);
+    if (!contract) {
+        return contract;
+    }
 #if defined(__APPLE__) && defined(__aarch64__)
-    if (options.backend != DjiTraditionalCompensationBackend::dynamic_flow &&
-        options.backend != DjiTraditionalCompensationBackend::ai_flow) {
-        return Status::error(ErrorCode::invalid_argument,
-                             "traditional 补偿 backend 枚举无效");
-    }
-    const bool known_dynamic =
-        options.product_version == "00.1.0" ||
-        options.product_version == "10.1.0" ||
-        options.product_version == "10.2.0" ||
-        options.product_version == "53.0.0";
-    const bool known_ai =
-        options.product_version == "00.1.0" ||
-        options.product_version == "10.1.0" ||
-        options.product_version == "10.2.0";
-    if ((options.backend == DjiTraditionalCompensationBackend::dynamic_flow &&
-         !known_dynamic) ||
-        (options.backend == DjiTraditionalCompensationBackend::ai_flow &&
-         !known_ai)) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "该 product/backend 不属于已确认的 DJI 1.1.45 traditional 路由");
-    }
-    const std::size_t int_max =
-        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
-    if (options.seam_width == 0U || options.seam_height == 0U ||
-        options.seam_width > int_max || options.seam_height > int_max) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "traditional 补偿 seam 尺寸必须是非零 int32 范围");
-    }
-    if (options.seam_width >
-        std::numeric_limits<std::size_t>::max() / 4U) {
-        return Status::error(ErrorCode::out_of_bounds,
-                             "traditional 补偿紧密行宽计算溢出");
-    }
-    if (options.pixel_format != PixelFormat::rgba8 &&
-        options.pixel_format != PixelFormat::bgra8) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "traditional 补偿只支持物理 RGBA8/BGRA8 seam");
-    }
-    if (!std::isfinite(options.crop_ratio_top) ||
-        !std::isfinite(options.crop_ratio_bottom) ||
-        options.crop_ratio_top < 1.0F || options.crop_ratio_bottom < 1.0F) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "traditional 补偿 crop ratio 必须是大于等于 1 的有限 float");
-    }
-    if (options.backend == DjiTraditionalCompensationBackend::dynamic_flow &&
-        (options.crop_ratio_top != 1.0F ||
-         options.crop_ratio_bottom != 1.0F)) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "已确认的 traditional dynamic setup 固定使用 1.0/1.0 crop ratio");
-    }
-    auto geometry = calculateTraditionalSeamGeometry(options);
-    if (!geometry) return geometry.status();
-
-    // 目标 Metal 家族的 2D 纹理上限为 16384。产品在更小的派生 flow 上还会
-    // 直接 assert/越界，不能把“能装进 int32”误当成可安全执行。
-    constexpr std::size_t kMetalTextureLimit = 16384U;
-    if (options.seam_width > kMetalTextureLimit ||
-        options.seam_height > kMetalTextureLimit ||
-        geometry.value().output_height > kMetalTextureLimit) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "traditional seam 或输出超过已审计 Metal 2D 纹理上限 16384");
-    }
-    if (options.backend ==
-        DjiTraditionalCompensationBackend::dynamic_flow) {
-        // DEVICE_TYPE 2 的故障边界实测为 noborder flow width 190 崩溃、191
-        // 可运行；对其他 device 也采用更保守的同一下限，未知更小几何拒绝。
-        if (options.seam_height < 2U) {
-            return Status::error(
-                ErrorCode::unsupported,
-                "traditional dynamic 的 Hwide 小于已验证安全下限 2");
-        }
-        const std::size_t flow_width =
-            options.seam_width * 30U / options.seam_height;
-        if (flow_width < 191U || flow_width > kMetalTextureLimit) {
-            return Status::error(
-                ErrorCode::unsupported,
-                "traditional dynamic 派生 flow 宽度不在已验证的 191..16384 "
-                "安全范围");
-        }
-    } else {
-        const std::size_t core_height = geometry.value().core_height;
-        const std::size_t flow_width =
-            options.seam_width * 48U / core_height;
-        if (core_height < 6U || options.seam_width < 20U ||
-            flow_width < 160U || flow_width > kMetalTextureLimit) {
-            return Status::error(
-                ErrorCode::unsupported,
-                "traditional ordinary AI 的 core/width/派生 flow 超出已验证"
-                "安全范围");
-        }
-    }
-    if (usesNnColor(options) &&
-        (options.seam_width < 960U || geometry.value().core_height < 96U)) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "traditional NNColor 仅接受不小于已验证 960x96 core 的输入；"
-            "更小尺寸会出现模型输出缺失但状态位假成功");
-    }
-
     auto resolved = resolveTraditionalOptions(options);
     if (!resolved) return resolved.status();
     const DjiTraditionalCompensationOptions& effective = resolved.value();
@@ -880,9 +898,14 @@ public:
                 ErrorCode::invalid_argument,
                 "traditional 补偿 Host 的初始化配置已在分发期间改变");
         }
+        // Host 生命周期状态与平台无关：未成功初始化时所有平台都必须先报
+        // invalid_argument，而不是被下面的 macOS arm64 闸门改写成 unsupported。
+        if (state_ != DjiTraditionalCompensationState::ready) {
+            return Status::error(ErrorCode::invalid_argument,
+                                 "traditional 补偿 Host 尚未成功初始化");
+        }
 #if defined(__APPLE__) && defined(__aarch64__)
-        if (state_ != DjiTraditionalCompensationState::ready ||
-            stitcher_ == nullptr) {
+        if (stitcher_ == nullptr) {
             return Status::error(ErrorCode::invalid_argument,
                                  "traditional 补偿 Host 尚未成功初始化");
         }

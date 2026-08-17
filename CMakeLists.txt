@@ -543,10 +543,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     endif()
 endif()
 
+# macOS 自带 shasum(1)，Linux/coreutils 提供的是 sha256sum(1)；两者对同一份
+# SHA256SUMS 的校验语义一致，按平台选择实际可用的那个。
+if(APPLE)
+    set(PANOSTITCHKIT_SHA256_CHECK shasum -a 256 -c)
+else()
+    set(PANOSTITCHKIT_SHA256_CHECK sha256sum -c)
+endif()
 add_custom_target(verify-dji-resources
     COMMAND ${CMAKE_COMMAND} -E chdir
         "${PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT}"
-        shasum -a 256 -c SHA256SUMS
+        ${PANOSTITCHKIT_SHA256_CHECK} SHA256SUMS
     COMMENT "Verifying DJI Studio 1.1.45 algorithm resources"
     VERBATIM
 )

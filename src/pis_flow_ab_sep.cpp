@@ -762,8 +762,14 @@ public:
                 ErrorCode::invalid_argument,
                 "PISFlowAB_Sep Host 的初始化配置已在分发期间改变");
         }
+        // Host 生命周期状态与平台无关：未成功初始化时所有平台都必须先报
+        // invalid_argument，而不是被下面的 macOS arm64 闸门改写成 unsupported。
+        if (state_ != DjiPisFlowAbSepState::ready) {
+            return Status::error(ErrorCode::invalid_argument,
+                                 "PISFlowAB_Sep Host 尚未成功初始化");
+        }
 #if defined(__APPLE__) && defined(__aarch64__)
-        if (state_ != DjiPisFlowAbSepState::ready || stitcher_ == nullptr) {
+        if (stitcher_ == nullptr) {
             return Status::error(ErrorCode::invalid_argument,
                                  "PISFlowAB_Sep Host 尚未成功初始化");
         }
@@ -930,8 +936,14 @@ public:
 
     Status resetTemporalState() {
         std::lock_guard<std::mutex> lock(mutex_);
+        // Host 生命周期状态与平台无关：未成功初始化时所有平台都必须先报
+        // invalid_argument，而不是被下面的 macOS arm64 闸门改写成 unsupported。
+        if (state_ != DjiPisFlowAbSepState::ready) {
+            return Status::error(ErrorCode::invalid_argument,
+                                 "PISFlowAB_Sep Host 尚未成功初始化");
+        }
 #if defined(__APPLE__) && defined(__aarch64__)
-        if (state_ != DjiPisFlowAbSepState::ready || stitcher_ == nullptr) {
+        if (stitcher_ == nullptr) {
             return Status::error(ErrorCode::invalid_argument,
                                  "PISFlowAB_Sep Host 尚未成功初始化");
         }

@@ -51,6 +51,55 @@ Status DjiRawRgba16UintView::validate() const {
 
 namespace {
 
+// setup 字段与 line-match ROI 的几何契约完全由 DJI 的 32 位结构体定义决定，
+// 不依赖 Metal/Objective-C runtime，因此在所有平台上都必须给出同一诊断。
+Status validateDimensionsAndProduct(const DjiRawStitcherOptions& options) {
+    const auto fits_i32 = [](std::size_t value) {
+        return value != 0U &&
+               value <= static_cast<std::size_t>(
+                            std::numeric_limits<std::int32_t>::max());
+    };
+    if (!fits_i32(options.srgb_seam_width) ||
+        !fits_i32(options.srgb_seam_height) ||
+        !fits_i32(options.raw_seam_width) ||
+        !fits_i32(options.raw_seam_height)) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "RawStitcher 的 sRGB/RAW seam 尺寸必须能由 DJI 32 位 setup 字段表示");
+    }
+    if (options.product_version != "10.1.0" &&
+        options.product_version != "10.2.0") {
+        return Status::error(
+            ErrorCode::unsupported,
+            "DJI Studio 1.1.45 Raw AI 仅接受产品 10.1.0 或 10.2.0");
+    }
+    // calcLineMatch 固定截取 sRGB 中央 110 行，并把同一 y 区间应用到 RAW。
+    constexpr std::size_t kLineMatchHeight = 110U;
+    if (options.srgb_seam_height < kLineMatchHeight) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "RawStitcher sRGB seam 高度必须至少为固定 line-match ROI 的 110 行");
+    }
+    const std::size_t line_match_y =
+        (options.srgb_seam_height - kLineMatchHeight) / 2U;
+    if (options.raw_seam_width < options.srgb_seam_width ||
+        options.raw_seam_height < line_match_y + kLineMatchHeight) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "RawStitcher RAW seam 必须覆盖以 sRGB 几何计算出的 110 行匹配区域");
+    }
+    constexpr std::size_t kWordsPerPixel = 4U;
+    if (options.raw_seam_width >
+            std::numeric_limits<std::size_t>::max() / kWordsPerPixel ||
+        options.raw_seam_height >
+            std::numeric_limits<std::size_t>::max() /
+                (options.raw_seam_width * kWordsPerPixel)) {
+        return Status::error(ErrorCode::out_of_bounds,
+                             "RawStitcher 输出 RGBA16Uint 分配大小溢出");
+    }
+    return Status::success();
+}
+
 #if defined(__APPLE__) && defined(__aarch64__)
 
 namespace fs = std::filesystem;
@@ -321,53 +370,6 @@ Status verifyMetallibBelongsToFramework(const DjiRawStitcherPaths& paths) {
     return Status::success();
 }
 
-Status validateDimensionsAndProduct(const DjiRawStitcherOptions& options) {
-    const auto fits_i32 = [](std::size_t value) {
-        return value != 0U &&
-               value <= static_cast<std::size_t>(
-                            std::numeric_limits<std::int32_t>::max());
-    };
-    if (!fits_i32(options.srgb_seam_width) ||
-        !fits_i32(options.srgb_seam_height) ||
-        !fits_i32(options.raw_seam_width) ||
-        !fits_i32(options.raw_seam_height)) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "RawStitcher 的 sRGB/RAW seam 尺寸必须能由 DJI 32 位 setup 字段表示");
-    }
-    if (options.product_version != "10.1.0" &&
-        options.product_version != "10.2.0") {
-        return Status::error(
-            ErrorCode::unsupported,
-            "DJI Studio 1.1.45 Raw AI 仅接受产品 10.1.0 或 10.2.0");
-    }
-    // calcLineMatch 固定截取 sRGB 中央 110 行，并把同一 y 区间应用到 RAW。
-    constexpr std::size_t kLineMatchHeight = 110U;
-    if (options.srgb_seam_height < kLineMatchHeight) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "RawStitcher sRGB seam 高度必须至少为固定 line-match ROI 的 110 行");
-    }
-    const std::size_t line_match_y =
-        (options.srgb_seam_height - kLineMatchHeight) / 2U;
-    if (options.raw_seam_width < options.srgb_seam_width ||
-        options.raw_seam_height < line_match_y + kLineMatchHeight) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "RawStitcher RAW seam 必须覆盖以 sRGB 几何计算出的 110 行匹配区域");
-    }
-    constexpr std::size_t kWordsPerPixel = 4U;
-    if (options.raw_seam_width >
-            std::numeric_limits<std::size_t>::max() / kWordsPerPixel ||
-        options.raw_seam_height >
-            std::numeric_limits<std::size_t>::max() /
-                (options.raw_seam_width * kWordsPerPixel)) {
-        return Status::error(ErrorCode::out_of_bounds,
-                             "RawStitcher 输出 RGBA16Uint 分配大小溢出");
-    }
-    return Status::success();
-}
-
 std::atomic<bool> gRawRuntimeHostActive{false};
 
 struct MtlOrigin {
@@ -526,11 +528,13 @@ Result<DjiRawStitcherOptions> resolveRawStitcherOptions(
 
 Status validateDjiRawStitcher1145Resources(
     const DjiRawStitcherOptions& options) {
-#if defined(__APPLE__) && defined(__aarch64__)
+    // 几何/产品契约在所有平台上先行判定，让非 macOS arm64 的调用方也能拿到
+    // 与产品一致的 invalid_argument/unsupported 诊断，而不是被平台闸门吞掉。
     Status dimensions = validateDimensionsAndProduct(options);
     if (!dimensions) {
         return dimensions;
     }
+#if defined(__APPLE__) && defined(__aarch64__)
     const std::array<std::pair<const std::string*, const char*>, 6> files{{
         {&options.paths.dual_stitcher_library, kDualStitcherSha256},
         {&options.paths.openmcv_library, kOpenMcvSha256},
@@ -743,8 +747,14 @@ public:
         DjiRawRgba16UintView raw_lower,
         DjiRawStitcherFrameOptions frame_options) {
         std::lock_guard<std::mutex> lock(mutex_);
+        // Host 生命周期状态与平台无关：未成功初始化时所有平台都必须先报
+        // invalid_argument，而不是被下面的 macOS arm64 闸门改写成 unsupported。
+        if (state_ != DjiRawStitcherState::ready) {
+            return Status::error(ErrorCode::invalid_argument,
+                                 "RawStitcher Host 尚未成功初始化");
+        }
 #if defined(__APPLE__) && defined(__aarch64__)
-        if (state_ != DjiRawStitcherState::ready || stitcher_ == nullptr) {
+        if (stitcher_ == nullptr) {
             return Status::error(ErrorCode::invalid_argument,
                                  "RawStitcher Host 尚未成功初始化");
         }

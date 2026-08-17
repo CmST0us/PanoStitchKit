@@ -15,6 +15,10 @@ METAL_P010_TEST_TARGET := build/panostitchkit_metal_p010_tests
 METAL_P010_TEST_COMMAND := ./build/panostitchkit_metal_p010_tests
 PIS_FLOW_AI_SEP_METAL_TEST_TARGET := build/panostitchkit_pis_flow_ai_sep_metal_tests
 PIS_FLOW_AI_SEP_METAL_TEST_COMMAND := ./build/panostitchkit_pis_flow_ai_sep_metal_tests
+# 这两个工具会 dlopen DJI Studio 的私有 arm64 Host 并用 dup/dup2 隔离 MNN
+# stdout，只有 macOS arm64 能真正运行；与 CMakeLists.txt 保持同一门控。
+DJI_HOST_TOOLS := build/pano_stitch_dji_mnn_stream build/pano_stitch_dji_eis_mnn_10bit_stream
+SHA256_CHECK := shasum -a 256 -c
 else
 VIDEO_CODEC_MM_SOURCES :=
 VIDEO_CODEC_CPP_SOURCES := src/video_toolbox_codec_stub.cpp src/metal_p010_stub.cpp
@@ -24,6 +28,9 @@ METAL_P010_TEST_TARGET :=
 METAL_P010_TEST_COMMAND :=
 PIS_FLOW_AI_SEP_METAL_TEST_TARGET :=
 PIS_FLOW_AI_SEP_METAL_TEST_COMMAND :=
+DJI_HOST_TOOLS :=
+# Linux/coreutils 没有 shasum，sha256sum 才是常驻工具。
+SHA256_CHECK := sha256sum -c
 endif
 
 PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX ?= 1
@@ -68,7 +75,7 @@ LIB_DEPFILES := $(LIB_OBJECTS:.o=.d)
 
 .PHONY: all benchmark benchmark-metal benchmark-metal-p010 clean inspect test verify-dji-resources verify-dji-models
 
-all: build/libpanostitchkit.a build/pano_inspect build/pano_stitch_dji_remap_stream build/pano_stitch_dji_mnn_stream build/pano_stitch_dji_eis_mnn_10bit_stream build/pano_benchmark_cpu_pipeline build/pano_benchmark_metal_global build/pano_benchmark_metal_stages build/pano_benchmark_metal_p010 build/pano_osv_demux_probe $(VIDEO_CODEC_TOOLS)
+all: build/libpanostitchkit.a build/pano_inspect build/pano_stitch_dji_remap_stream $(DJI_HOST_TOOLS) build/pano_benchmark_cpu_pipeline build/pano_benchmark_metal_global build/pano_benchmark_metal_stages build/pano_benchmark_metal_p010 build/pano_osv_demux_probe $(VIDEO_CODEC_TOOLS)
 
 build/libpanostitchkit.a: $(LIB_OBJECTS)
 	$(AR) rcs $@ $^
@@ -198,7 +205,7 @@ test: build/panostitchkit_tests build/panostitchkit_eis_global_render_tests buil
 	./build/panostitchkit_oq101_main10_stitcher_tests
 
 verify-dji-resources:
-	cd "$(PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT)" && shasum -a 256 -c SHA256SUMS
+	cd "$(PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT)" && $(SHA256_CHECK) SHA256SUMS
 
 verify-dji-models: verify-dji-resources
 

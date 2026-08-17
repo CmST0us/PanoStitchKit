@@ -43,6 +43,10 @@ Result<std::int32_t> resolveDjiOq101RuntimeVsyncPhase(
 
 namespace {
 
+// 指纹与矩阵辅助函数只服务于下面的 macOS arm64 runtime 分支；放在闸门外会在
+// 其他平台上留下一整串未使用的静态函数。
+#if defined(__APPLE__) && defined(__aarch64__)
+
 constexpr char kRuntimeSha256[] =
     "c9eca0d225137107c8524b90352f6ad742f46d4a546f434d5ff0c630929b0b6e";
 
@@ -128,8 +132,6 @@ bool finiteMatrix(const DjiEisRuntimeMatrix3& matrix) noexcept {
         matrix.row_major.begin(), matrix.row_major.end(),
         [](double value) { return std::isfinite(value); });
 }
-
-#if defined(__APPLE__) && defined(__aarch64__)
 
 namespace fs = std::filesystem;
 
@@ -700,15 +702,20 @@ Result<DjiEisRuntimeFrameMatrices> DjiEisRuntimeHost::matrices(
                              "DJI EIS Runtime Host 尚未初始化");
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    // Host 生命周期状态与平台无关：未初始化或 metadata 不匹配时所有平台都必须
+    // 先报 invalid_argument，而不是被下面的 macOS arm64 闸门改写成 unsupported。
+    if (!impl_->initialized || impl_->metadata_identity != &metadata) {
+        return Status::error(
+            ErrorCode::invalid_argument,
+            "DJI EIS Runtime Host 未初始化或 metadata 不是初始化时的同一片段");
+    }
 #if !defined(__APPLE__) || !defined(__aarch64__)
-    (void)metadata;
     (void)frame_index;
     return Status::error(
         ErrorCode::unsupported,
         "DJI Studio 1.1.45 EIS Runtime Host 仅验证 macOS arm64");
 #else
-    if (!impl_->initialized || impl_->handle == nullptr ||
-        impl_->metadata_identity != &metadata) {
+    if (impl_->handle == nullptr) {
         return Status::error(
             ErrorCode::invalid_argument,
             "DJI EIS Runtime Host 未初始化或 metadata 不是初始化时的同一片段");

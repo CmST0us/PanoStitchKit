@@ -133,7 +133,7 @@ Quaternion filteredAnchor(
         ++count;
     }
     if (count == 0) {
-        const std::int64_t clamped = std::clamp(center, 0LL, last);
+        const std::int64_t clamped = std::clamp<std::int64_t>(center, 0, last);
         return combined[static_cast<std::size_t>(clamped)];
     }
 
