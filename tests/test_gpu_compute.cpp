@@ -186,6 +186,35 @@ void testGlobalRotation(panostitchkit::GpuComputeSession& session) {
     std::cout << "  global_rotation max|diff| = " << worst << '\n';
 }
 
+// 后端跨帧缓存纹理与顶点缓冲；同尺寸重复调用（槽位复用）与变尺寸调用
+// （槽位重建）都必须继续对齐 CPU 参考，不能读到上一帧的残留内容。
+void testSlotCacheCoherence(panostitchkit::GpuComputeSession& session) {
+    panostitchkit::DjiEisGlobalRotation3 rotation;
+    for (const std::size_t width : {64U, 64U, 96U, 64U}) {
+        const std::size_t height = width / 2U;
+        const auto input = makeGradient(width, height,
+                                        0.01F * static_cast<float>(width));
+        auto gpu = session.renderGlobalRotationRgba16Float(
+            input.view(), rotation);
+        require(gpu.ok(), "缓存复用/重建路径渲染失败: " + gpu.status().message);
+        auto cpu = panostitchkit::renderDjiOsmo360GlobalRotationRgba16Float(
+            input.view(), rotation);
+        require(cpu.ok(), "CPU 参考失败");
+        double worst = 0.0;
+        for (std::size_t index = 0U; index < cpu.value().half_bits.size();
+             ++index) {
+            const double a = panostitchkit::decodeIeee754Binary16(
+                gpu.value().half_bits[index]);
+            const double b = panostitchkit::decodeIeee754Binary16(
+                cpu.value().half_bits[index]);
+            worst = std::max(worst, std::abs(a - b));
+        }
+        require(worst <= kHalfTolerance,
+                "缓存路径下 GPU 结果偏离 CPU 参考: " + std::to_string(worst));
+    }
+    std::cout << "  slot-cache coherence ok (reuse + resize)\n";
+}
+
 void testCpstCylinder(panostitchkit::GpuComputeSession& session) {
     const std::size_t width = 8U;
     const std::size_t height = 16U;
@@ -343,6 +372,7 @@ int main() {
             "初始化后会话应为 ready");
 
     testGlobalRotation(session);
+    testSlotCacheCoherence(session);
     testCpstCylinder(session);
     testPanoRectRows(session);
 

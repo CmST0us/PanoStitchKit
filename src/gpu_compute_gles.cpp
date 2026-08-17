@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu_compute_backend.hpp"
@@ -80,6 +81,7 @@ namespace {
     X(glDeleteBuffers)                                                       \
     X(glBindBuffer)                                                          \
     X(glBufferData)                                                          \
+    X(glBufferSubData)                                                       \
     X(glGenVertexArrays)                                                     \
     X(glDeleteVertexArrays)                                                  \
     X(glBindVertexArray)                                                     \
@@ -459,54 +461,11 @@ void main() {
 // 后端实现
 // ---------------------------------------------------------------------------
 
-// 所有渲染/采样资源都在一次 stage 内创建并释放。三个 stage 的输入尺寸每帧
-// 都可能变化，跨帧缓存需要与 MetalGpuSession 一样引入槽位与租约模型；当前
-// 后端定位在 CPU 边界，先保证语义正确，不做隐式的跨帧纹理复用。
-class ScopedGlObjects {
-public:
-    explicit ScopedGlObjects(GlApi& api) : api_(api) {}
-
-    ~ScopedGlObjects() {
-        if (!textures_.empty()) {
-            api_.glDeleteTextures(static_cast<GLsizei>(textures_.size()),
-                                  textures_.data());
-        }
-        if (!buffers_.empty()) {
-            api_.glDeleteBuffers(static_cast<GLsizei>(buffers_.size()),
-                                 buffers_.data());
-        }
-        if (!vertex_arrays_.empty()) {
-            api_.glDeleteVertexArrays(
-                static_cast<GLsizei>(vertex_arrays_.size()),
-                vertex_arrays_.data());
-        }
-        if (!framebuffers_.empty()) {
-            api_.glDeleteFramebuffers(
-                static_cast<GLsizei>(framebuffers_.size()),
-                framebuffers_.data());
-        }
-    }
-
-    ScopedGlObjects(const ScopedGlObjects&) = delete;
-    ScopedGlObjects& operator=(const ScopedGlObjects&) = delete;
-
-    void trackTexture(GLuint value) { textures_.push_back(value); }
-    void trackBuffer(GLuint value) { buffers_.push_back(value); }
-    void trackVertexArray(GLuint value) { vertex_arrays_.push_back(value); }
-    void trackFramebuffer(GLuint value) { framebuffers_.push_back(value); }
-
-private:
-    GlApi& api_;
-    std::vector<GLuint> textures_;
-    std::vector<GLuint> buffers_;
-    std::vector<GLuint> vertex_arrays_;
-    std::vector<GLuint> framebuffers_;
-};
-
-struct MeshBuffers {
-    GLuint vertex_array = 0U;
-    GLsizei index_count = 0;
-};
+// 所有 GL 对象都按命名槽位跨帧缓存：纹理在尺寸/格式不变时只做
+// glTexSubImage2D 内容更新，framebuffer/VAO/顶点缓冲同理。真实驱动上纹理
+// 分配与释放是慢路径，逐帧 8K 输入下的分配 churn 会盖过渲染本身。
+// 槽位在 destroy() 统一回收；本后端实例只被 GpuComputeSession 串行使用，
+// 不需要租约模型。
 
 class GlesComputeBackend final : public GpuComputeBackendImpl {
 public:
@@ -566,6 +525,28 @@ public:
         ConstRgba16FloatImageView slave) override;
 
 private:
+    struct TextureSlot {
+        GLuint id = 0U;
+        GLenum format = 0U;
+        std::size_t width = 0U;
+        std::size_t height = 0U;
+    };
+
+    // PanoRect 与 Cylinder 的网格缓冲。positions/model_uv/indices 只依赖网格
+    // 尺寸，尺寸不变时跨帧保留；两眼 UV 每帧 glBufferSubData 重传。
+    struct MeshSlot {
+        GLuint vertex_array = 0U;
+        GLuint positions = 0U;
+        GLuint master_uv = 0U;
+        GLuint slave_uv = 0U;
+        GLuint model_uv = 0U;
+        GLuint indices = 0U;
+        std::size_t grid_width = 0U;
+        std::size_t grid_height = 0U;
+        bool with_model_uv = false;
+        GLsizei index_count = 0;
+    };
+
     GlApi api_;
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLContext context_ = EGL_NO_CONTEXT;
@@ -573,6 +554,32 @@ private:
     GLuint global_rotation_program_ = 0U;
     GLuint pano_rect_program_ = 0U;
     GLuint cylinder_program_ = 0U;
+
+    std::unordered_map<std::string, TextureSlot> texture_slots_;
+    std::unordered_map<std::string, GLuint> framebuffer_slots_;
+    MeshSlot pano_rect_mesh_;
+    MeshSlot cylinder_mesh_;
+
+    // 每帧变化的 uniform 位置在 link 时缓存；sampler 单元在 link 时一次性
+    // 绑定（它们从不改变），不进入逐帧路径。
+    struct GlobalRotationUniforms {
+        GLint row0 = -1;
+        GLint row1 = -1;
+        GLint row2 = -1;
+        GLint output_size = -1;
+    };
+    struct CylinderUniforms {
+        GLint stitch_width = -1;
+        GLint texture_scale = -1;
+        GLint ext_alpha_ratio = -1;
+        GLint edge_ext_alpha_ratio = -1;
+        GLint factor_width = -1;
+        GLint alpha_width = -1;
+        GLint edge_factor_width = -1;
+        GLint edge_alpha_width = -1;
+    };
+    GlobalRotationUniforms global_rotation_uniforms_;
+    CylinderUniforms cylinder_uniforms_;
 
     Status createContext();
     Status buildPrograms();
@@ -612,24 +619,41 @@ private:
     Result<GLuint> linkProgram(std::vector<GLuint> shaders,
                                const char* label);
 
+    // 尺寸/格式一致时复用既有纹理，否则重建 immutable storage。sampler
+    // 参数只在创建时设置一次。
+    Result<GLuint> textureForSlot(const char* slot,
+                                  GLenum internal_format,
+                                  std::size_t width,
+                                  std::size_t height,
+                                  bool linear_filter);
+    Result<GLuint> framebufferForSlot(const char* slot);
+
     // 上传 RGBA16Float：行 0 → texel y=0，与 Metal 的纹理行序一致。
-    Result<GLuint> uploadRgba16Float(ConstRgba16FloatImageView view);
+    Status uploadRgba16Float(const char* slot,
+                             ConstRgba16FloatImageView view,
+                             GLuint& texture);
     // BGRA8 物理字节序在上传时换成 GL 的 RGBA8。
-    Result<GLuint> uploadBgra8(ConstImageView view);
+    Status uploadBgra8(const char* slot, ConstImageView view,
+                       GLuint& texture);
     // sRGB 单通道 mask，复刻 Metal 的 BGRA8Unorm_sRGB 采样 EOTF。
-    Result<GLuint> uploadSrgbMask(const DjiPanoRectSrgbMask& mask);
-    Result<GLuint> uploadFloatRow(
+    Status uploadSrgbMask(const char* slot,
+                          const DjiPanoRectSrgbMask& mask,
+                          GLuint& texture);
+    Status uploadFloatRow(
+        const char* slot,
         std::size_t width,
-        std::size_t channels,
-        const std::vector<const std::vector<float>*>& sources);
-    Result<GLuint> createRenderTarget(GLenum internal_format,
-                                      std::size_t width,
-                                      std::size_t height);
+        const std::vector<const std::vector<float>*>& sources,
+        GLuint& texture);
+
+    Status updateMeshSlot(MeshSlot& slot,
+                          const DjiEisDualCameraCpuMesh& mesh,
+                          bool with_model_uv);
 
     // flip_rows=true 用于光栅化路径：GL 的 framebuffer 原点在左下，产品图像
     // 的第 0 行在最上，因此读回时按行倒序还原。compute 路径按 texel 行号直接
-    // 写入，不需要翻转。
-    Result<Rgba16FloatImage> readBackRgba16Float(ScopedGlObjects& scope,
+    // 写入，不需要翻转。实现优先按 GL_HALF_FLOAT 直接读回（半带宽且免去
+    // CPU 收窄循环），实现不支持时回退 float32 + RNE 收窄。
+    Result<Rgba16FloatImage> readBackRgba16Float(GLuint framebuffer,
                                                  GLuint texture,
                                                  std::size_t width,
                                                  std::size_t height,
@@ -638,14 +662,6 @@ private:
                                 GLenum attachment,
                                 std::size_t width,
                                 std::size_t height);
-
-    // 把 buildDjiPanoRectCpuGrid 的顶点位置与 mesh 的两眼 UV 装进 VAO。
-    // with_model_uv=true 时额外绑定 Cylinder 需要的 model texcoord。
-    Status uploadMeshBuffers(ScopedGlObjects& scope,
-                             const DjiPanoCpuGrid& grid,
-                             const DjiEisDualCameraCpuMesh& mesh,
-                             bool with_model_uv,
-                             MeshBuffers& out);
 };
 
 Status GlesComputeBackend::createContext() {
@@ -825,13 +841,90 @@ Status GlesComputeBackend::buildPrograms() {
         {cylinder_vertex.value(), cylinder_fragment.value()}, "cpst_cylinder");
     if (!cylinder_program) return cylinder_program.status();
     cylinder_program_ = cylinder_program.value();
-    return Status::success();
+
+    // sampler 单元恒定，link 后一次性绑定；每帧变化的 uniform 只缓存位置。
+    const auto location = [&](GLuint program, const char* name) {
+        return api_.glGetUniformLocation(program, name);
+    };
+    api_.glUseProgram(global_rotation_program_);
+    api_.glUniform1i(location(global_rotation_program_, "src"), 0);
+    global_rotation_uniforms_.row0 =
+        location(global_rotation_program_, "row0");
+    global_rotation_uniforms_.row1 =
+        location(global_rotation_program_, "row1");
+    global_rotation_uniforms_.row2 =
+        location(global_rotation_program_, "row2");
+    global_rotation_uniforms_.output_size =
+        location(global_rotation_program_, "output_size");
+
+    api_.glUseProgram(pano_rect_program_);
+    api_.glUniform1i(location(pano_rect_program_, "master_texture"), 0);
+    api_.glUniform1i(location(pano_rect_program_, "slave_texture"), 1);
+    api_.glUniform1i(location(pano_rect_program_, "master_mask"), 2);
+    api_.glUniform1i(location(pano_rect_program_, "slave_mask"), 3);
+
+    api_.glUseProgram(cylinder_program_);
+    api_.glUniform1i(location(cylinder_program_, "slave_texture"), 0);
+    api_.glUniform1i(location(cylinder_program_, "master_texture"), 1);
+    api_.glUniform1i(location(cylinder_program_, "seam_texture"), 2);
+    api_.glUniform1i(location(cylinder_program_, "factor00_texture"), 3);
+    api_.glUniform1i(location(cylinder_program_, "factor01_texture"), 4);
+    api_.glUniform1i(location(cylinder_program_, "alpha_texture"), 5);
+    api_.glUniform1i(location(cylinder_program_, "edge_factor00_texture"), 6);
+    api_.glUniform1i(location(cylinder_program_, "edge_factor01_texture"), 7);
+    api_.glUniform1i(location(cylinder_program_, "edge_alpha_texture"), 8);
+    cylinder_uniforms_.stitch_width =
+        location(cylinder_program_, "stitch_width");
+    cylinder_uniforms_.texture_scale =
+        location(cylinder_program_, "texture_scale");
+    cylinder_uniforms_.ext_alpha_ratio =
+        location(cylinder_program_, "ext_alpha_ratio");
+    cylinder_uniforms_.edge_ext_alpha_ratio =
+        location(cylinder_program_, "edge_ext_alpha_ratio");
+    cylinder_uniforms_.factor_width =
+        location(cylinder_program_, "factor_width");
+    cylinder_uniforms_.alpha_width =
+        location(cylinder_program_, "alpha_width");
+    cylinder_uniforms_.edge_factor_width =
+        location(cylinder_program_, "edge_factor_width");
+    cylinder_uniforms_.edge_alpha_width =
+        location(cylinder_program_, "edge_alpha_width");
+    return checkGl("初始化 program 与 uniform 缓存");
 }
 
 void GlesComputeBackend::destroy() {
     if (display_ != EGL_NO_DISPLAY && context_ != EGL_NO_CONTEXT) {
         api_.eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
                             context_);
+        for (auto& entry : texture_slots_) {
+            if (entry.second.id != 0U) {
+                api_.glDeleteTextures(1, &entry.second.id);
+            }
+        }
+        texture_slots_.clear();
+        for (auto& entry : framebuffer_slots_) {
+            if (entry.second != 0U) {
+                api_.glDeleteFramebuffers(1, &entry.second);
+            }
+        }
+        framebuffer_slots_.clear();
+        const auto release_mesh = [&](MeshSlot& slot) {
+            const GLuint buffers[] = {slot.positions, slot.master_uv,
+                                      slot.slave_uv, slot.model_uv,
+                                      slot.indices};
+            for (const GLuint buffer : buffers) {
+                if (buffer != 0U) {
+                    GLuint value = buffer;
+                    api_.glDeleteBuffers(1, &value);
+                }
+            }
+            if (slot.vertex_array != 0U) {
+                api_.glDeleteVertexArrays(1, &slot.vertex_array);
+            }
+            slot = MeshSlot{};
+        };
+        release_mesh(pano_rect_mesh_);
+        release_mesh(cylinder_mesh_);
         if (global_rotation_program_ != 0U) {
             api_.glDeleteProgram(global_rotation_program_);
             global_rotation_program_ = 0U;
@@ -856,17 +949,67 @@ void GlesComputeBackend::destroy() {
 }
 
 // ---------------------------------------------------------------------------
-// 资源上传
+// 槽位缓存
 // ---------------------------------------------------------------------------
 
-Result<GLuint> GlesComputeBackend::uploadRgba16Float(
-    ConstRgba16FloatImageView view) {
+Result<GLuint> GlesComputeBackend::textureForSlot(const char* slot,
+                                                  GLenum internal_format,
+                                                  std::size_t width,
+                                                  std::size_t height,
+                                                  bool linear_filter) {
+    TextureSlot& cached = texture_slots_[slot];
+    if (cached.id != 0U && cached.format == internal_format &&
+        cached.width == width && cached.height == height) {
+        return cached.id;
+    }
+    if (cached.id != 0U) {
+        api_.glDeleteTextures(1, &cached.id);
+        cached = TextureSlot{};
+    }
     GLuint texture = 0U;
     api_.glGenTextures(1, &texture);
     api_.glBindTexture(GL_TEXTURE_2D, texture);
-    api_.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16F,
-                        static_cast<GLsizei>(view.width),
-                        static_cast<GLsizei>(view.height));
+    api_.glTexStorage2D(GL_TEXTURE_2D, 1, internal_format,
+                        static_cast<GLsizei>(width),
+                        static_cast<GLsizei>(height));
+    const GLint filter = linear_filter ? GL_LINEAR : GL_NEAREST;
+    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const Status status = checkGl(slot);
+    if (!status) {
+        api_.glDeleteTextures(1, &texture);
+        return status;
+    }
+    cached = {texture, internal_format, width, height};
+    return texture;
+}
+
+Result<GLuint> GlesComputeBackend::framebufferForSlot(const char* slot) {
+    GLuint& cached = framebuffer_slots_[slot];
+    if (cached == 0U) {
+        api_.glGenFramebuffers(1, &cached);
+        if (cached == 0U) {
+            return Status::error(ErrorCode::io_error,
+                                 std::string("无法创建 framebuffer ") + slot);
+        }
+    }
+    return cached;
+}
+
+// ---------------------------------------------------------------------------
+// 资源上传
+// ---------------------------------------------------------------------------
+
+Status GlesComputeBackend::uploadRgba16Float(const char* slot,
+                                             ConstRgba16FloatImageView view,
+                                             GLuint& texture) {
+    auto cached = textureForSlot(slot, GL_RGBA16F, view.width, view.height,
+                                 true);
+    if (!cached) return cached.status();
+    texture = cached.value();
+    api_.glBindTexture(GL_TEXTURE_2D, texture);
     const std::size_t tight_row = view.width * 4U * sizeof(std::uint16_t);
     if (view.row_stride == tight_row) {
         api_.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
@@ -884,19 +1027,16 @@ Result<GLuint> GlesComputeBackend::uploadRgba16Float(
                                  GL_RGBA, GL_HALF_FLOAT, source);
         }
     }
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    const Status status = checkGl("上传 RGBA16Float 纹理");
-    if (!status) {
-        api_.glDeleteTextures(1, &texture);
-        return status;
-    }
-    return texture;
+    return checkGl("上传 RGBA16Float 纹理");
 }
 
-Result<GLuint> GlesComputeBackend::uploadBgra8(ConstImageView view) {
+Status GlesComputeBackend::uploadBgra8(const char* slot,
+                                       ConstImageView view,
+                                       GLuint& texture) {
+    auto cached = textureForSlot(slot, GL_RGBA8, view.width, view.height,
+                                 true);
+    if (!cached) return cached.status();
+    texture = cached.value();
     // Metal 用 BGRA8Unorm 直接消费产品的物理字节序；GL ES 没有等价的可渲染
     // 内部格式，因此在上传时换成 RGBA8，采样结果的逻辑通道顺序保持一致。
     std::vector<std::uint8_t> rgba(view.width * view.height * 4U);
@@ -910,30 +1050,21 @@ Result<GLuint> GlesComputeBackend::uploadBgra8(ConstImageView view) {
             target[column * 4U + 3U] = source[column * 4U + 3U];
         }
     }
-    GLuint texture = 0U;
-    api_.glGenTextures(1, &texture);
     api_.glBindTexture(GL_TEXTURE_2D, texture);
-    api_.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8,
-                        static_cast<GLsizei>(view.width),
-                        static_cast<GLsizei>(view.height));
     api_.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                          static_cast<GLsizei>(view.width),
                          static_cast<GLsizei>(view.height),
                          GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    const Status status = checkGl("上传 BGRA8 seam 纹理");
-    if (!status) {
-        api_.glDeleteTextures(1, &texture);
-        return status;
-    }
-    return texture;
+    return checkGl("上传 BGRA8 seam 纹理");
 }
 
-Result<GLuint> GlesComputeBackend::uploadSrgbMask(
-    const DjiPanoRectSrgbMask& mask) {
+Status GlesComputeBackend::uploadSrgbMask(const char* slot,
+                                          const DjiPanoRectSrgbMask& mask,
+                                          GLuint& texture) {
+    auto cached = textureForSlot(slot, GL_SRGB8_ALPHA8, mask.width,
+                                 mask.height, true);
+    if (!cached) return cached.status();
+    texture = cached.value();
     // 产品 mask 只使用红通道，但必须按 sRGB EOTF 在采样阶段线性化，因此这里
     // 使用 SRGB8_ALPHA8 而不是普通 R8：与 Metal 的 BGRA8Unorm_sRGB 一致。
     std::vector<std::uint8_t> rgba(mask.width * mask.height * 4U);
@@ -944,32 +1075,22 @@ Result<GLuint> GlesComputeBackend::uploadSrgbMask(
         rgba[index * 4U + 2U] = value;
         rgba[index * 4U + 3U] = 255U;
     }
-    GLuint texture = 0U;
-    api_.glGenTextures(1, &texture);
     api_.glBindTexture(GL_TEXTURE_2D, texture);
-    api_.glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8,
-                        static_cast<GLsizei>(mask.width),
-                        static_cast<GLsizei>(mask.height));
     api_.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                          static_cast<GLsizei>(mask.width),
                          static_cast<GLsizei>(mask.height),
                          GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    const Status status = checkGl("上传 sRGB mask 纹理");
-    if (!status) {
-        api_.glDeleteTextures(1, &texture);
-        return status;
-    }
-    return texture;
+    return checkGl("上传 sRGB mask 纹理");
 }
 
-Result<GLuint> GlesComputeBackend::uploadFloatRow(
+Status GlesComputeBackend::uploadFloatRow(
+    const char* slot,
     std::size_t width,
-    std::size_t channels,
-    const std::vector<const std::vector<float>*>& sources) {
+    const std::vector<const std::vector<float>*>& sources,
+    GLuint& texture) {
+    auto cached = textureForSlot(slot, GL_RGBA32F, width, 1U, false);
+    if (!cached) return cached.status();
+    texture = cached.value();
     // CPST 查表统一存成 RGBA32F 的 width x 1；着色器用 texelFetch 取值，因此
     // 不依赖 GL_OES_texture_float_linear。sources 为空时保留全零内容，对应
     // Metal 侧 ext_alpha_h==0 的占位纹理。
@@ -983,101 +1104,118 @@ Result<GLuint> GlesComputeBackend::uploadFloatRow(
             packed[index * 4U + channel] = (*source)[index];
         }
     }
-    (void)channels;
-    GLuint texture = 0U;
-    api_.glGenTextures(1, &texture);
     api_.glBindTexture(GL_TEXTURE_2D, texture);
-    api_.glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F,
-                        static_cast<GLsizei>(width), 1);
     api_.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                          static_cast<GLsizei>(width), 1,
                          GL_RGBA, GL_FLOAT, packed.data());
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    const Status status = checkGl("上传 CPST 查表纹理");
-    if (!status) {
-        api_.glDeleteTextures(1, &texture);
-        return status;
-    }
-    return texture;
+    return checkGl("上传 CPST 查表纹理");
 }
 
-Result<GLuint> GlesComputeBackend::createRenderTarget(
-    GLenum internal_format,
-    std::size_t width,
-    std::size_t height) {
-    GLuint texture = 0U;
-    api_.glGenTextures(1, &texture);
-    api_.glBindTexture(GL_TEXTURE_2D, texture);
-    api_.glTexStorage2D(GL_TEXTURE_2D, 1, internal_format,
-                        static_cast<GLsizei>(width),
-                        static_cast<GLsizei>(height));
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    api_.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    const Status status = checkGl("分配渲染目标");
-    if (!status) {
-        api_.glDeleteTextures(1, &texture);
-        return status;
+Status GlesComputeBackend::updateMeshSlot(MeshSlot& slot,
+                                          const DjiEisDualCameraCpuMesh& mesh,
+                                          bool with_model_uv) {
+    const std::size_t uv_bytes =
+        mesh.master.size() * sizeof(DjiPanoMeshTexCoord);
+    const bool rebuild = slot.vertex_array == 0U ||
+                         slot.grid_width != mesh.width ||
+                         slot.grid_height != mesh.height ||
+                         slot.with_model_uv != with_model_uv;
+    if (rebuild) {
+        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
+        if (!geometry) return geometry.status();
+        const DjiPanoCpuGrid& grid = geometry.value();
+        if (grid.vertices.size() != mesh.master.size() ||
+            grid.vertices.size() != mesh.slave.size()) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "PanoRect 网格顶点数与 mesh UV 数量不一致");
+        }
+        // Cylinder 的 model texcoord 不来自 DjiPanoCpuGrid（rect 网格不填该
+        // 字段），而是按 column/(W-1)、row/(H-1) 现算，与 src/metal_gpu.cpp
+        // 完全一致：两个整数分母先各自转 double 再相除。
+        std::vector<DjiPanoMeshTexCoord> model_uv;
+        if (with_model_uv) {
+            model_uv.resize(mesh.width * mesh.height);
+            for (std::size_t row = 0U; row < mesh.height; ++row) {
+                for (std::size_t column = 0U; column < mesh.width;
+                     ++column) {
+                    model_uv[row * mesh.width + column] = {
+                        static_cast<float>(
+                            static_cast<double>(column) /
+                            static_cast<double>(mesh.width - 1U)),
+                        static_cast<float>(
+                            static_cast<double>(row) /
+                            static_cast<double>(mesh.height - 1U)),
+                    };
+                }
+            }
+        }
+
+        if (slot.vertex_array != 0U) {
+            const GLuint buffers[] = {slot.positions, slot.master_uv,
+                                      slot.slave_uv, slot.model_uv,
+                                      slot.indices};
+            for (const GLuint buffer : buffers) {
+                if (buffer != 0U) {
+                    GLuint value = buffer;
+                    api_.glDeleteBuffers(1, &value);
+                }
+            }
+            api_.glDeleteVertexArrays(1, &slot.vertex_array);
+            slot = MeshSlot{};
+        }
+        api_.glGenVertexArrays(1, &slot.vertex_array);
+        api_.glBindVertexArray(slot.vertex_array);
+
+        const auto create_attribute = [&](GLuint location, const void* data,
+                                          std::size_t byte_size,
+                                          GLint components) {
+            GLuint buffer = 0U;
+            api_.glGenBuffers(1, &buffer);
+            api_.glBindBuffer(GL_ARRAY_BUFFER, buffer);
+            api_.glBufferData(GL_ARRAY_BUFFER,
+                              static_cast<GLsizeiptr>(byte_size), data,
+                              GL_STATIC_DRAW);
+            api_.glEnableVertexAttribArray(location);
+            api_.glVertexAttribPointer(location, components, GL_FLOAT,
+                                       GL_FALSE, 0, nullptr);
+            return buffer;
+        };
+        slot.positions = create_attribute(
+            0U, grid.vertices.data(),
+            grid.vertices.size() * sizeof(DjiPanoMeshVertex), 4);
+        // 两眼 UV 每帧变化：分配为 DYNAMIC_DRAW，内容在下方统一更新。
+        slot.master_uv = create_attribute(1U, nullptr, uv_bytes, 2);
+        slot.slave_uv = create_attribute(2U, nullptr, uv_bytes, 2);
+        if (with_model_uv) {
+            slot.model_uv = create_attribute(
+                3U, model_uv.data(),
+                model_uv.size() * sizeof(DjiPanoMeshTexCoord), 2);
+        }
+        api_.glGenBuffers(1, &slot.indices);
+        api_.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.indices);
+        api_.glBufferData(
+            GL_ELEMENT_ARRAY_BUFFER,
+            static_cast<GLsizeiptr>(grid.indices.size() *
+                                    sizeof(std::uint32_t)),
+            grid.indices.data(), GL_STATIC_DRAW);
+        slot.grid_width = mesh.width;
+        slot.grid_height = mesh.height;
+        slot.with_model_uv = with_model_uv;
+        slot.index_count = static_cast<GLsizei>(grid.indices.size());
+    } else {
+        api_.glBindVertexArray(slot.vertex_array);
     }
-    return texture;
-}
 
-// ---------------------------------------------------------------------------
-// stage 1：全局旋转（compute）
-// ---------------------------------------------------------------------------
-
-Result<Rgba16FloatImage> GlesComputeBackend::globalRotation(
-    ConstRgba16FloatImageView input,
-    const DjiEisGlobalRotation3& rotation,
-    std::size_t output_width,
-    std::size_t output_height) {
-    const Status current = makeCurrent();
-    if (!current) return current;
-    ScopedGlObjects scope(api_);
-
-    auto source = uploadRgba16Float(input);
-    if (!source) return source.status();
-    scope.trackTexture(source.value());
-    auto target = createRenderTarget(GL_RGBA16F, output_width, output_height);
-    if (!target) return target.status();
-    scope.trackTexture(target.value());
-
-    api_.glUseProgram(global_rotation_program_);
-    api_.glActiveTexture(GL_TEXTURE0);
-    api_.glBindTexture(GL_TEXTURE_2D, source.value());
-    api_.glUniform1i(
-        api_.glGetUniformLocation(global_rotation_program_, "src"), 0);
-    const auto& m = rotation.values;
-    api_.glUniform3f(
-        api_.glGetUniformLocation(global_rotation_program_, "row0"),
-        m[0], m[1], m[2]);
-    api_.glUniform3f(
-        api_.glGetUniformLocation(global_rotation_program_, "row1"),
-        m[3], m[4], m[5]);
-    api_.glUniform3f(
-        api_.glGetUniformLocation(global_rotation_program_, "row2"),
-        m[6], m[7], m[8]);
-    api_.glUniform2ui(
-        api_.glGetUniformLocation(global_rotation_program_, "output_size"),
-        static_cast<GLuint>(output_width),
-        static_cast<GLuint>(output_height));
-    api_.glBindImageTexture(0, target.value(), 0, GL_FALSE, 0, GL_WRITE_ONLY,
-                            GL_RGBA16F);
-    const GLuint groups_x = static_cast<GLuint>((output_width + 7U) / 8U);
-    const GLuint groups_y = static_cast<GLuint>((output_height + 7U) / 8U);
-    api_.glDispatchCompute(groups_x, groups_y, 1U);
-    api_.glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT |
-                         GL_FRAMEBUFFER_BARRIER_BIT);
-    api_.glFinish();
-    const Status dispatched = checkGl("全局旋转 compute dispatch");
-    if (!dispatched) return dispatched;
-
-    return readBackRgba16Float(scope, target.value(), output_width,
-                               output_height, false);
+    api_.glBindBuffer(GL_ARRAY_BUFFER, slot.master_uv);
+    api_.glBufferSubData(GL_ARRAY_BUFFER, 0,
+                         static_cast<GLsizeiptr>(uv_bytes),
+                         mesh.master.data());
+    api_.glBindBuffer(GL_ARRAY_BUFFER, slot.slave_uv);
+    api_.glBufferSubData(GL_ARRAY_BUFFER, 0,
+                         static_cast<GLsizeiptr>(uv_bytes),
+                         mesh.slave.data());
+    return checkGl("更新网格顶点缓冲");
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,14 +1223,11 @@ Result<Rgba16FloatImage> GlesComputeBackend::globalRotation(
 // ---------------------------------------------------------------------------
 
 Result<Rgba16FloatImage> GlesComputeBackend::readBackRgba16Float(
-    ScopedGlObjects& scope,
+    GLuint framebuffer,
     GLuint texture,
     std::size_t width,
     std::size_t height,
     bool flip_rows) {
-    GLuint framebuffer = 0U;
-    api_.glGenFramebuffers(1, &framebuffer);
-    scope.trackFramebuffer(framebuffer);
     api_.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     api_.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                 GL_TEXTURE_2D, texture, 0);
@@ -1102,19 +1237,52 @@ Result<Rgba16FloatImage> GlesComputeBackend::readBackRgba16Float(
                              "RGBA16Float 读回帧缓冲不完整");
     }
     api_.glReadBuffer(GL_COLOR_ATTACHMENT0);
-    // 按 float32 读回后再用工程自有的 RNE 收窄回 binary16。GPU 内部已经是
-    // half，因此 half→float→half 无损，同时避免依赖 GL_HALF_FLOAT 读回支持。
-    std::vector<float> pixels(width * height * 4U);
     api_.glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    api_.glReadPixels(0, 0, static_cast<GLsizei>(width),
-                      static_cast<GLsizei>(height), GL_RGBA, GL_FLOAT,
-                      pixels.data());
-    const Status status = checkGl("读回 RGBA16Float");
-    if (!status) return status;
 
     auto allocated = Rgba16FloatImage::allocate(width, height);
     if (!allocated) return allocated.status();
     Rgba16FloatImage image = std::move(allocated).value();
+
+    // 实现支持时按 GL_HALF_FLOAT 直接读回：GPU 内部已是 half，位型无损，
+    // 相比 float32 读回节省一半传输并完全跳过 CPU 收窄循环。
+    GLint implementation_format = 0;
+    GLint implementation_type = 0;
+    api_.glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT,
+                       &implementation_format);
+    api_.glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE,
+                       &implementation_type);
+    if (implementation_format == GL_RGBA &&
+        implementation_type == GL_HALF_FLOAT) {
+        if (!flip_rows) {
+            api_.glReadPixels(0, 0, static_cast<GLsizei>(width),
+                              static_cast<GLsizei>(height), GL_RGBA,
+                              GL_HALF_FLOAT, image.half_bits.data());
+            const Status direct = checkGl("读回 RGBA16Float(half)");
+            if (!direct) return direct;
+            return image;
+        }
+        std::vector<std::uint16_t> rows(width * height * 4U);
+        api_.glReadPixels(0, 0, static_cast<GLsizei>(width),
+                          static_cast<GLsizei>(height), GL_RGBA,
+                          GL_HALF_FLOAT, rows.data());
+        const Status status = checkGl("读回 RGBA16Float(half)");
+        if (!status) return status;
+        const std::size_t row_elements = width * 4U;
+        for (std::size_t row = 0; row < height; ++row) {
+            std::memcpy(image.half_bits.data() + row * row_elements,
+                        rows.data() + (height - 1U - row) * row_elements,
+                        row_elements * sizeof(std::uint16_t));
+        }
+        return image;
+    }
+
+    // 回退：按 float32 读回后再用工程自有的 RNE 收窄回 binary16。
+    std::vector<float> pixels(width * height * 4U);
+    api_.glReadPixels(0, 0, static_cast<GLsizei>(width),
+                      static_cast<GLsizei>(height), GL_RGBA, GL_FLOAT,
+                      pixels.data());
+    const Status status = checkGl("读回 RGBA16Float(float)");
+    if (!status) return status;
     for (std::size_t row = 0; row < height; ++row) {
         const std::size_t source_row = flip_rows ? height - 1U - row : row;
         const float* source = pixels.data() + source_row * width * 4U;
@@ -1160,81 +1328,51 @@ Result<Image> GlesComputeBackend::readBackBgra8(GLuint framebuffer,
 }
 
 // ---------------------------------------------------------------------------
-// 网格顶点缓冲
+// stage 1：全局旋转（compute）
 // ---------------------------------------------------------------------------
 
-Status GlesComputeBackend::uploadMeshBuffers(
-    ScopedGlObjects& scope,
-    const DjiPanoCpuGrid& grid,
-    const DjiEisDualCameraCpuMesh& mesh,
-    bool with_model_uv,
-    MeshBuffers& out) {
-    if (grid.vertices.size() != mesh.master.size() ||
-        grid.vertices.size() != mesh.slave.size()) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "PanoRect 网格顶点数与 mesh UV 数量不一致");
-    }
-    // Cylinder 的 model texcoord 不来自 DjiPanoCpuGrid（rect 网格不填该字段），
-    // 而是按 column/(W-1)、row/(H-1) 现算，与 src/metal_gpu.cpp 完全一致：
-    // 两个整数分母先各自转 double 再相除。
-    std::vector<DjiPanoMeshTexCoord> model_uv;
-    if (with_model_uv) {
-        model_uv.resize(mesh.width * mesh.height);
-        for (std::size_t row = 0U; row < mesh.height; ++row) {
-            for (std::size_t column = 0U; column < mesh.width; ++column) {
-                model_uv[row * mesh.width + column] = {
-                    static_cast<float>(static_cast<double>(column) /
-                                       static_cast<double>(mesh.width - 1U)),
-                    static_cast<float>(static_cast<double>(row) /
-                                       static_cast<double>(mesh.height - 1U)),
-                };
-            }
-        }
-    }
-    GLuint vertex_array = 0U;
-    api_.glGenVertexArrays(1, &vertex_array);
-    scope.trackVertexArray(vertex_array);
-    api_.glBindVertexArray(vertex_array);
+Result<Rgba16FloatImage> GlesComputeBackend::globalRotation(
+    ConstRgba16FloatImageView input,
+    const DjiEisGlobalRotation3& rotation,
+    std::size_t output_width,
+    std::size_t output_height) {
+    const Status current = makeCurrent();
+    if (!current) return current;
 
-    const auto bind_attribute = [&](GLuint location, const void* data,
-                                    std::size_t byte_size,
-                                    GLint components) {
-        GLuint buffer = 0U;
-        api_.glGenBuffers(1, &buffer);
-        scope.trackBuffer(buffer);
-        api_.glBindBuffer(GL_ARRAY_BUFFER, buffer);
-        api_.glBufferData(GL_ARRAY_BUFFER,
-                          static_cast<GLsizeiptr>(byte_size), data,
-                          GL_STATIC_DRAW);
-        api_.glEnableVertexAttribArray(location);
-        api_.glVertexAttribPointer(location, components, GL_FLOAT, GL_FALSE,
-                                   0, nullptr);
-    };
+    GLuint source = 0U;
+    Status uploaded = uploadRgba16Float("global_rotation.input", input,
+                                        source);
+    if (!uploaded) return uploaded;
+    auto target = textureForSlot("global_rotation.output", GL_RGBA16F,
+                                 output_width, output_height, false);
+    if (!target) return target.status();
 
-    bind_attribute(0U, grid.vertices.data(),
-                   grid.vertices.size() * sizeof(DjiPanoMeshVertex), 4);
-    bind_attribute(1U, mesh.master.data(),
-                   mesh.master.size() * sizeof(DjiPanoMeshTexCoord), 2);
-    bind_attribute(2U, mesh.slave.data(),
-                   mesh.slave.size() * sizeof(DjiPanoMeshTexCoord), 2);
-    if (with_model_uv) {
-        bind_attribute(3U, model_uv.data(),
-                       model_uv.size() * sizeof(DjiPanoMeshTexCoord), 2);
-    }
+    api_.glUseProgram(global_rotation_program_);
+    api_.glActiveTexture(GL_TEXTURE0);
+    api_.glBindTexture(GL_TEXTURE_2D, source);
+    const auto& m = rotation.values;
+    api_.glUniform3f(global_rotation_uniforms_.row0, m[0], m[1], m[2]);
+    api_.glUniform3f(global_rotation_uniforms_.row1, m[3], m[4], m[5]);
+    api_.glUniform3f(global_rotation_uniforms_.row2, m[6], m[7], m[8]);
+    api_.glUniform2ui(global_rotation_uniforms_.output_size,
+                      static_cast<GLuint>(output_width),
+                      static_cast<GLuint>(output_height));
+    api_.glBindImageTexture(0, target.value(), 0, GL_FALSE, 0, GL_WRITE_ONLY,
+                            GL_RGBA16F);
+    const GLuint groups_x = static_cast<GLuint>((output_width + 7U) / 8U);
+    const GLuint groups_y = static_cast<GLuint>((output_height + 7U) / 8U);
+    api_.glDispatchCompute(groups_x, groups_y, 1U);
+    // glReadPixels 自带同步；这里只需保证 imageStore 对后续 framebuffer
+    // 读取可见，不再额外 glFinish。
+    api_.glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT |
+                         GL_FRAMEBUFFER_BARRIER_BIT);
+    const Status dispatched = checkGl("全局旋转 compute dispatch");
+    if (!dispatched) return dispatched;
 
-    GLuint index_buffer = 0U;
-    api_.glGenBuffers(1, &index_buffer);
-    scope.trackBuffer(index_buffer);
-    api_.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer);
-    api_.glBufferData(
-        GL_ELEMENT_ARRAY_BUFFER,
-        static_cast<GLsizeiptr>(grid.indices.size() * sizeof(std::uint32_t)),
-        grid.indices.data(), GL_STATIC_DRAW);
-
-    out.vertex_array = vertex_array;
-    out.index_count = static_cast<GLsizei>(grid.indices.size());
-    return checkGl("上传网格顶点缓冲");
+    auto framebuffer = framebufferForSlot("global_rotation.readback");
+    if (!framebuffer) return framebuffer.status();
+    return readBackRgba16Float(framebuffer.value(), target.value(),
+                               output_width, output_height, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,20 +1391,17 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
     float texture_scale) {
     const Status current = makeCurrent();
     if (!current) return current;
-    ScopedGlObjects scope(api_);
 
-    auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-    if (!geometry) return geometry.status();
-
-    auto slave_texture = uploadRgba16Float(slave);
-    if (!slave_texture) return slave_texture.status();
-    scope.trackTexture(slave_texture.value());
-    auto master_texture = uploadRgba16Float(master);
-    if (!master_texture) return master_texture.status();
-    scope.trackTexture(master_texture.value());
-    auto seam_texture = uploadBgra8(seam);
-    if (!seam_texture) return seam_texture.status();
-    scope.trackTexture(seam_texture.value());
+    GLuint slave_texture = 0U;
+    Status uploaded = uploadRgba16Float("cylinder.slave", slave,
+                                        slave_texture);
+    if (!uploaded) return uploaded;
+    GLuint master_texture = 0U;
+    uploaded = uploadRgba16Float("cylinder.master", master, master_texture);
+    if (!uploaded) return uploaded;
+    GLuint seam_texture = 0U;
+    uploaded = uploadBgra8("cylinder.seam", seam, seam_texture);
+    if (!uploaded) return uploaded;
 
     const std::size_t alpha_width =
         std::max<std::size_t>(1U, static_cast<std::size_t>(cpst.ext_alpha_h));
@@ -1277,57 +1412,58 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
     const bool has_alpha = cpst.ext_alpha_h != 0;
     const bool has_edge = cpst.edge_ext_alpha_h != 0;
 
-    auto factor00 = uploadFloatRow(
-        cpst.factor_width, 4U, {&cpst.y00, &cpst.cr00, &cpst.cb00});
-    if (!factor00) return factor00.status();
-    scope.trackTexture(factor00.value());
-    auto factor01 = uploadFloatRow(
-        cpst.factor_width, 4U, {&cpst.y01, &cpst.cr01, &cpst.cb01});
-    if (!factor01) return factor01.status();
-    scope.trackTexture(factor01.value());
-    auto alpha = uploadFloatRow(
-        alpha_width, 2U,
+    GLuint factor00 = 0U;
+    uploaded = uploadFloatRow("cylinder.factor00", cpst.factor_width,
+                              {&cpst.y00, &cpst.cr00, &cpst.cb00}, factor00);
+    if (!uploaded) return uploaded;
+    GLuint factor01 = 0U;
+    uploaded = uploadFloatRow("cylinder.factor01", cpst.factor_width,
+                              {&cpst.y01, &cpst.cr01, &cpst.cb01}, factor01);
+    if (!uploaded) return uploaded;
+    GLuint alpha = 0U;
+    uploaded = uploadFloatRow(
+        "cylinder.alpha", alpha_width,
         has_alpha
             ? std::vector<const std::vector<float>*>{&cpst.alpha00,
                                                      &cpst.alpha01}
-            : std::vector<const std::vector<float>*>{});
-    if (!alpha) return alpha.status();
-    scope.trackTexture(alpha.value());
-    auto edge_factor00 = uploadFloatRow(
-        edge_factor_width, 4U,
+            : std::vector<const std::vector<float>*>{},
+        alpha);
+    if (!uploaded) return uploaded;
+    GLuint edge_factor00 = 0U;
+    uploaded = uploadFloatRow(
+        "cylinder.edge_factor00", edge_factor_width,
         has_edge ? std::vector<const std::vector<float>*>{
                        &cpst.edge_y_00, &cpst.edge_cr_00, &cpst.edge_cb_00}
-                 : std::vector<const std::vector<float>*>{});
-    if (!edge_factor00) return edge_factor00.status();
-    scope.trackTexture(edge_factor00.value());
-    auto edge_factor01 = uploadFloatRow(
-        edge_factor_width, 4U,
+                 : std::vector<const std::vector<float>*>{},
+        edge_factor00);
+    if (!uploaded) return uploaded;
+    GLuint edge_factor01 = 0U;
+    uploaded = uploadFloatRow(
+        "cylinder.edge_factor01", edge_factor_width,
         has_edge ? std::vector<const std::vector<float>*>{
                        &cpst.edge_y_01, &cpst.edge_cr_01, &cpst.edge_cb_01}
-                 : std::vector<const std::vector<float>*>{});
-    if (!edge_factor01) return edge_factor01.status();
-    scope.trackTexture(edge_factor01.value());
-    auto edge_alpha = uploadFloatRow(
-        edge_alpha_width, 2U,
+                 : std::vector<const std::vector<float>*>{},
+        edge_factor01);
+    if (!uploaded) return uploaded;
+    GLuint edge_alpha = 0U;
+    uploaded = uploadFloatRow(
+        "cylinder.edge_alpha", edge_alpha_width,
         has_edge ? std::vector<const std::vector<float>*>{
                        &cpst.edge_alpha_00, &cpst.edge_alpha_01}
-                 : std::vector<const std::vector<float>*>{});
-    if (!edge_alpha) return edge_alpha.status();
-    scope.trackTexture(edge_alpha.value());
+                 : std::vector<const std::vector<float>*>{},
+        edge_alpha);
+    if (!uploaded) return uploaded;
 
-    auto target = createRenderTarget(GL_RGBA16F, output_width, output_height);
+    auto target = textureForSlot("cylinder.output", GL_RGBA16F, output_width,
+                                 output_height, false);
     if (!target) return target.status();
-    scope.trackTexture(target.value());
 
-    MeshBuffers buffers;
-    Status mesh_status = uploadMeshBuffers(
-        scope, geometry.value(), mesh, true, buffers);
+    Status mesh_status = updateMeshSlot(cylinder_mesh_, mesh, true);
     if (!mesh_status) return mesh_status;
 
-    GLuint framebuffer = 0U;
-    api_.glGenFramebuffers(1, &framebuffer);
-    scope.trackFramebuffer(framebuffer);
-    api_.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    auto framebuffer = framebufferForSlot("cylinder.render");
+    if (!framebuffer) return framebuffer.status();
+    api_.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.value());
     api_.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                 GL_TEXTURE_2D, target.value(), 0);
     const GLenum draw_buffer[] = {GL_COLOR_ATTACHMENT0};
@@ -1347,53 +1483,48 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
     api_.glClear(GL_COLOR_BUFFER_BIT);
 
     api_.glUseProgram(cylinder_program_);
-    const auto bind = [&](const char* name, GLuint texture, GLint unit) {
+    const auto bind = [&](GLuint texture, GLint unit) {
         api_.glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
         api_.glBindTexture(GL_TEXTURE_2D, texture);
-        api_.glUniform1i(
-            api_.glGetUniformLocation(cylinder_program_, name), unit);
     };
-    bind("slave_texture", slave_texture.value(), 0);
-    bind("master_texture", master_texture.value(), 1);
-    bind("seam_texture", seam_texture.value(), 2);
-    bind("factor00_texture", factor00.value(), 3);
-    bind("factor01_texture", factor01.value(), 4);
-    bind("alpha_texture", alpha.value(), 5);
-    bind("edge_factor00_texture", edge_factor00.value(), 6);
-    bind("edge_factor01_texture", edge_factor01.value(), 7);
-    bind("edge_alpha_texture", edge_alpha.value(), 8);
+    bind(slave_texture, 0);
+    bind(master_texture, 1);
+    bind(seam_texture, 2);
+    bind(factor00, 3);
+    bind(factor01, 4);
+    bind(alpha, 5);
+    bind(edge_factor00, 6);
+    bind(edge_factor01, 7);
+    bind(edge_alpha, 8);
 
-    const auto uniform_f = [&](const char* name, float value) {
-        api_.glUniform1f(
-            api_.glGetUniformLocation(cylinder_program_, name), value);
-    };
-    const auto uniform_i = [&](const char* name, GLint value) {
-        api_.glUniform1i(
-            api_.glGetUniformLocation(cylinder_program_, name), value);
-    };
     // ext_alpha_ratio 与 Metal 的 CpstCylinderParams 完全同义：alpha 高度
     // 相对两眼原图高度的比例，不是 seam 高度。
     const float source_height = static_cast<float>(slave.height);
-    uniform_f("stitch_width", options.stitch_width);
-    uniform_f("texture_scale", texture_scale);
-    uniform_f("ext_alpha_ratio",
-              static_cast<float>(cpst.ext_alpha_h) / source_height);
-    uniform_f("edge_ext_alpha_ratio",
-              static_cast<float>(cpst.edge_ext_alpha_h) / source_height);
-    uniform_i("factor_width", static_cast<GLint>(cpst.factor_width));
-    uniform_i("alpha_width", static_cast<GLint>(alpha_width));
-    uniform_i("edge_factor_width", static_cast<GLint>(edge_factor_width));
-    uniform_i("edge_alpha_width", static_cast<GLint>(edge_alpha_width));
+    api_.glUniform1f(cylinder_uniforms_.stitch_width, options.stitch_width);
+    api_.glUniform1f(cylinder_uniforms_.texture_scale, texture_scale);
+    api_.glUniform1f(cylinder_uniforms_.ext_alpha_ratio,
+                     static_cast<float>(cpst.ext_alpha_h) / source_height);
+    api_.glUniform1f(
+        cylinder_uniforms_.edge_ext_alpha_ratio,
+        static_cast<float>(cpst.edge_ext_alpha_h) / source_height);
+    api_.glUniform1i(cylinder_uniforms_.factor_width,
+                     static_cast<GLint>(cpst.factor_width));
+    api_.glUniform1i(cylinder_uniforms_.alpha_width,
+                     static_cast<GLint>(alpha_width));
+    api_.glUniform1i(cylinder_uniforms_.edge_factor_width,
+                     static_cast<GLint>(edge_factor_width));
+    api_.glUniform1i(cylinder_uniforms_.edge_alpha_width,
+                     static_cast<GLint>(edge_alpha_width));
 
-    api_.glBindVertexArray(buffers.vertex_array);
-    api_.glDrawElements(GL_TRIANGLE_STRIP, buffers.index_count,
+    api_.glDrawElements(GL_TRIANGLE_STRIP, cylinder_mesh_.index_count,
                         GL_UNSIGNED_INT, nullptr);
-    api_.glFinish();
     const Status drawn = checkGl("Cylinder 绘制");
     if (!drawn) return drawn;
 
-    return readBackRgba16Float(scope, target.value(), output_width,
-                               output_height, true);
+    auto readback = framebufferForSlot("cylinder.readback");
+    if (!readback) return readback.status();
+    return readBackRgba16Float(readback.value(), target.value(),
+                               output_width, output_height, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1411,40 +1542,36 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
     ConstRgba16FloatImageView slave) {
     const Status current = makeCurrent();
     if (!current) return current;
-    ScopedGlObjects scope(api_);
 
-    auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-    if (!geometry) return geometry.status();
+    GLuint master_texture = 0U;
+    Status uploaded = uploadRgba16Float("pano_rect.master", master,
+                                        master_texture);
+    if (!uploaded) return uploaded;
+    GLuint slave_texture = 0U;
+    uploaded = uploadRgba16Float("pano_rect.slave", slave, slave_texture);
+    if (!uploaded) return uploaded;
+    GLuint master_mask = 0U;
+    uploaded = uploadSrgbMask("pano_rect.master_mask", masks.camera_0_master,
+                              master_mask);
+    if (!uploaded) return uploaded;
+    GLuint slave_mask = 0U;
+    uploaded = uploadSrgbMask("pano_rect.slave_mask", masks.camera_1_slave,
+                              slave_mask);
+    if (!uploaded) return uploaded;
 
-    auto master_texture = uploadRgba16Float(master);
-    if (!master_texture) return master_texture.status();
-    scope.trackTexture(master_texture.value());
-    auto slave_texture = uploadRgba16Float(slave);
-    if (!slave_texture) return slave_texture.status();
-    scope.trackTexture(slave_texture.value());
-    auto master_mask = uploadSrgbMask(masks.camera_0_master);
-    if (!master_mask) return master_mask.status();
-    scope.trackTexture(master_mask.value());
-    auto slave_mask = uploadSrgbMask(masks.camera_1_slave);
-    if (!slave_mask) return slave_mask.status();
-    scope.trackTexture(slave_mask.value());
-
-    auto upper_target = createRenderTarget(GL_RGBA8, output_width, row_count);
+    auto upper_target = textureForSlot("pano_rect.upper", GL_RGBA8,
+                                       output_width, row_count, false);
     if (!upper_target) return upper_target.status();
-    scope.trackTexture(upper_target.value());
-    auto lower_target = createRenderTarget(GL_RGBA8, output_width, row_count);
+    auto lower_target = textureForSlot("pano_rect.lower", GL_RGBA8,
+                                       output_width, row_count, false);
     if (!lower_target) return lower_target.status();
-    scope.trackTexture(lower_target.value());
 
-    MeshBuffers buffers;
-    Status mesh_status = uploadMeshBuffers(
-        scope, geometry.value(), mesh, false, buffers);
+    Status mesh_status = updateMeshSlot(pano_rect_mesh_, mesh, false);
     if (!mesh_status) return mesh_status;
 
-    GLuint framebuffer = 0U;
-    api_.glGenFramebuffers(1, &framebuffer);
-    scope.trackFramebuffer(framebuffer);
-    api_.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    auto framebuffer = framebufferForSlot("pano_rect.render");
+    if (!framebuffer) return framebuffer.status();
+    api_.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.value());
     api_.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                 GL_TEXTURE_2D, upper_target.value(), 0);
     api_.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1,
@@ -1462,8 +1589,8 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
     api_.glDisable(GL_CULL_FACE);
     // Metal 用 viewport 原点 (0, -first_row) 把全幅第 first_row 行落到
     // attachment 的第 0 行。GL 的 y 轴向上，等价原点因此是
-    // -(output_height - first_row - row_count)；顶点着色器已翻转 y，读回时
-    // 再倒序行即可得到与 Metal 相同的自上而下结果。
+    // -(output_height - first_row - row_count)；读回时再倒序行即可得到与
+    // Metal 相同的自上而下结果。
     const GLint viewport_y = -static_cast<GLint>(
         output_height - first_row - row_count);
     api_.glViewport(0, viewport_y, static_cast<GLsizei>(output_width),
@@ -1472,28 +1599,24 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
     api_.glClear(GL_COLOR_BUFFER_BIT);
 
     api_.glUseProgram(pano_rect_program_);
-    const auto bind = [&](const char* name, GLuint texture, GLint unit) {
+    const auto bind = [&](GLuint texture, GLint unit) {
         api_.glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
         api_.glBindTexture(GL_TEXTURE_2D, texture);
-        api_.glUniform1i(
-            api_.glGetUniformLocation(pano_rect_program_, name), unit);
     };
-    bind("master_texture", master_texture.value(), 0);
-    bind("slave_texture", slave_texture.value(), 1);
-    bind("master_mask", master_mask.value(), 2);
-    bind("slave_mask", slave_mask.value(), 3);
+    bind(master_texture, 0);
+    bind(slave_texture, 1);
+    bind(master_mask, 2);
+    bind(slave_mask, 3);
 
-    api_.glBindVertexArray(buffers.vertex_array);
-    api_.glDrawElements(GL_TRIANGLE_STRIP, buffers.index_count,
+    api_.glDrawElements(GL_TRIANGLE_STRIP, pano_rect_mesh_.index_count,
                         GL_UNSIGNED_INT, nullptr);
-    api_.glFinish();
     const Status drawn = checkGl("PanoRect 绘制");
     if (!drawn) return drawn;
 
-    auto upper = readBackBgra8(framebuffer, GL_COLOR_ATTACHMENT0,
+    auto upper = readBackBgra8(framebuffer.value(), GL_COLOR_ATTACHMENT0,
                                output_width, row_count);
     if (!upper) return upper.status();
-    auto lower = readBackBgra8(framebuffer, GL_COLOR_ATTACHMENT1,
+    auto lower = readBackBgra8(framebuffer.value(), GL_COLOR_ATTACHMENT1,
                                output_width, row_count);
     if (!lower) return lower.status();
     return DjiPanoRectBgra8Pair{std::move(upper).value(),

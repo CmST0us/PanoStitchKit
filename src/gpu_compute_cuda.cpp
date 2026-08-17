@@ -3,7 +3,9 @@
 #include <nvrtc.h>
 
 #include <algorithm>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu_compute_backend.hpp"
@@ -127,38 +129,60 @@ struct CudaApi {
     }
 };
 
-// 一次 stage 内分配的设备内存统一回收。
-class ScopedDeviceMemory {
+// 按命名槽位跨帧缓存的设备内存。cuMemAlloc/cuMemFree 是驱动里的同步慢
+// 路径，逐帧 8K 输入下的分配 churn 会盖过 kernel 本身；槽位容量只增不减，
+// 在 backend destroy 时统一释放。本后端实例只被 GpuComputeSession 串行
+// 使用，不需要租约模型。
+class DeviceBufferCache {
 public:
-    explicit ScopedDeviceMemory(const CudaApi& api) : api_(api) {}
+    explicit DeviceBufferCache(const CudaApi& api) : api_(api) {}
 
-    ~ScopedDeviceMemory() {
-        for (auto iterator = pointers_.rbegin(); iterator != pointers_.rend();
-             ++iterator) {
-            api_.cuMemFree(*iterator);
+    ~DeviceBufferCache() { release(); }
+
+    DeviceBufferCache(const DeviceBufferCache&) = delete;
+    DeviceBufferCache& operator=(const DeviceBufferCache&) = delete;
+
+    // 调用方必须已把正确的 CUcontext 设为当前。
+    Result<CUdeviceptr> upload(const char* slot, const void* host,
+                               std::size_t bytes) {
+        Slot& cached = slots_[slot];
+        if (cached.capacity < bytes) {
+            if (cached.pointer != 0) {
+                api_.cuMemFree(cached.pointer);
+                cached = Slot{};
+            }
+            CUdeviceptr device = 0;
+            Status allocated = api_.check(api_.cuMemAlloc(&device, bytes),
+                                          "分配设备内存");
+            if (!allocated) return allocated;
+            cached = {device, bytes};
         }
-    }
-
-    ScopedDeviceMemory(const ScopedDeviceMemory&) = delete;
-    ScopedDeviceMemory& operator=(const ScopedDeviceMemory&) = delete;
-
-    Result<CUdeviceptr> upload(const void* host, std::size_t bytes) {
-        CUdeviceptr device = 0;
-        Status allocated = api_.check(api_.cuMemAlloc(&device, bytes),
-                                      "分配设备内存");
-        if (!allocated) return allocated;
-        pointers_.push_back(device);
         if (host != nullptr) {
             Status copied = api_.check(
-                api_.cuMemcpyHtoD(device, host, bytes), "上传设备内存");
+                api_.cuMemcpyHtoD(cached.pointer, host, bytes),
+                "上传设备内存");
             if (!copied) return copied;
         }
-        return device;
+        return cached.pointer;
+    }
+
+    void release() {
+        for (auto& entry : slots_) {
+            if (entry.second.pointer != 0) {
+                api_.cuMemFree(entry.second.pointer);
+            }
+        }
+        slots_.clear();
     }
 
 private:
+    struct Slot {
+        CUdeviceptr pointer = 0;
+        std::size_t capacity = 0U;
+    };
+
     const CudaApi& api_;
-    std::vector<CUdeviceptr> pointers_;
+    std::unordered_map<std::string, Slot> slots_;
 };
 
 std::vector<float> packMeshUv(
@@ -171,16 +195,22 @@ std::vector<float> packMeshUv(
     return packed;
 }
 
-// RGBA16Float 视图按紧密行序展平成 half 位型，kernel 内自带解码。
-std::vector<std::uint16_t> packHalfImage(ConstRgba16FloatImageView view) {
-    std::vector<std::uint16_t> packed(view.width * view.height * 4U);
+// RGBA16Float 视图的紧密 half 位型。行跨度已经紧密时直接引用调用方内存，
+// 免去一次全幅 CPU 拷贝；否则展平到 storage。
+const std::uint16_t* tightHalfImage(ConstRgba16FloatImageView view,
+                                    std::vector<std::uint16_t>& storage) {
+    const std::size_t tight_row = view.width * 4U * sizeof(std::uint16_t);
+    if (view.row_stride == tight_row) {
+        return view.data;
+    }
+    storage.resize(view.width * view.height * 4U);
     for (std::size_t row = 0; row < view.height; ++row) {
         const auto* source = reinterpret_cast<const std::uint8_t*>(view.data) +
                              row * view.row_stride;
-        std::memcpy(packed.data() + row * view.width * 4U, source,
-                    view.width * 4U * sizeof(std::uint16_t));
+        std::memcpy(storage.data() + row * view.width * 4U, source,
+                    tight_row);
     }
-    return packed;
+    return storage.data();
 }
 
 // BGRA8 在 host 侧换成 RGBA，与 OpenGL ES 后端保持同一约定。
@@ -271,6 +301,7 @@ public:
 
 private:
     CudaApi api_;
+    DeviceBufferCache buffers_{api_};
     CUdevice device_ = 0;
     CUcontext context_ = nullptr;
     CUmodule module_ = nullptr;
@@ -415,6 +446,11 @@ Status CudaComputeBackend::compileModule() {
 }
 
 void CudaComputeBackend::destroy() {
+    if (context_ != nullptr) {
+        // 槽位释放需要正确的上下文为当前。
+        api_.cuCtxSetCurrent(context_);
+        buffers_.release();
+    }
     if (module_ != nullptr) {
         api_.cuModuleUnload(module_);
         module_ = nullptr;
@@ -432,15 +468,18 @@ Result<Rgba16FloatImage> CudaComputeBackend::globalRotation(
     std::size_t output_height) {
     Status current = makeCurrent();
     if (!current) return current;
-    ScopedDeviceMemory memory(api_);
 
-    const auto source = packHalfImage(input);
+    std::vector<std::uint16_t> staging;
+    const std::uint16_t* source = tightHalfImage(input, staging);
+    const std::size_t source_bytes =
+        input.width * input.height * 4U * sizeof(std::uint16_t);
     auto device_source =
-        memory.upload(source.data(), source.size() * sizeof(std::uint16_t));
+        buffers_.upload("global_rotation.input", source, source_bytes);
     if (!device_source) return device_source.status();
     const std::size_t output_elements = output_width * output_height * 4U;
-    auto device_target =
-        memory.upload(nullptr, output_elements * sizeof(std::uint16_t));
+    auto device_target = buffers_.upload(
+        "global_rotation.output", nullptr,
+        output_elements * sizeof(std::uint16_t));
     if (!device_target) return device_target.status();
 
     int src_width = static_cast<int>(input.width);
@@ -483,10 +522,15 @@ Result<Rgba16FloatImage> CudaComputeBackend::cpstCylinder(
     float texture_scale) {
     Status current = makeCurrent();
     if (!current) return current;
-    ScopedDeviceMemory memory(api_);
 
-    const auto slave_host = packHalfImage(slave);
-    const auto master_host = packHalfImage(master);
+    std::vector<std::uint16_t> slave_staging;
+    std::vector<std::uint16_t> master_staging;
+    const std::uint16_t* slave_host = tightHalfImage(slave, slave_staging);
+    const std::uint16_t* master_host = tightHalfImage(master, master_staging);
+    const std::size_t slave_bytes =
+        slave.width * slave.height * 4U * sizeof(std::uint16_t);
+    const std::size_t master_bytes =
+        master.width * master.height * 4U * sizeof(std::uint16_t);
     const auto seam_host = packBgraAsRgba(seam);
     const auto master_uv_host = packMeshUv(mesh.master);
     const auto slave_uv_host = packMeshUv(mesh.slave);
@@ -528,41 +572,47 @@ Result<Rgba16FloatImage> CudaComputeBackend::cpstCylinder(
     const auto bytes_of = [](const auto& container) {
         return container.size() * sizeof(container[0]);
     };
-    auto device_slave = memory.upload(slave_host.data(), bytes_of(slave_host));
+    auto device_slave =
+        buffers_.upload("cylinder.slave", slave_host, slave_bytes);
     if (!device_slave) return device_slave.status();
     auto device_master =
-        memory.upload(master_host.data(), bytes_of(master_host));
+        buffers_.upload("cylinder.master", master_host, master_bytes);
     if (!device_master) return device_master.status();
-    auto device_seam = memory.upload(seam_host.data(), bytes_of(seam_host));
+    auto device_seam = buffers_.upload("cylinder.seam", seam_host.data(),
+                                       bytes_of(seam_host));
     if (!device_seam) return device_seam.status();
-    auto device_factor00 =
-        memory.upload(factor00_host.data(), bytes_of(factor00_host));
+    auto device_factor00 = buffers_.upload(
+        "cylinder.factor00", factor00_host.data(), bytes_of(factor00_host));
     if (!device_factor00) return device_factor00.status();
-    auto device_factor01 =
-        memory.upload(factor01_host.data(), bytes_of(factor01_host));
+    auto device_factor01 = buffers_.upload(
+        "cylinder.factor01", factor01_host.data(), bytes_of(factor01_host));
     if (!device_factor01) return device_factor01.status();
-    auto device_alpha =
-        memory.upload(alpha_host.data(), bytes_of(alpha_host));
+    auto device_alpha = buffers_.upload(
+        "cylinder.alpha", alpha_host.data(), bytes_of(alpha_host));
     if (!device_alpha) return device_alpha.status();
-    auto device_edge_factor00 =
-        memory.upload(edge_factor00_host.data(), bytes_of(edge_factor00_host));
+    auto device_edge_factor00 = buffers_.upload(
+        "cylinder.edge_factor00", edge_factor00_host.data(),
+        bytes_of(edge_factor00_host));
     if (!device_edge_factor00) return device_edge_factor00.status();
-    auto device_edge_factor01 =
-        memory.upload(edge_factor01_host.data(), bytes_of(edge_factor01_host));
+    auto device_edge_factor01 = buffers_.upload(
+        "cylinder.edge_factor01", edge_factor01_host.data(),
+        bytes_of(edge_factor01_host));
     if (!device_edge_factor01) return device_edge_factor01.status();
-    auto device_edge_alpha =
-        memory.upload(edge_alpha_host.data(), bytes_of(edge_alpha_host));
+    auto device_edge_alpha = buffers_.upload(
+        "cylinder.edge_alpha", edge_alpha_host.data(),
+        bytes_of(edge_alpha_host));
     if (!device_edge_alpha) return device_edge_alpha.status();
-    auto device_master_uv =
-        memory.upload(master_uv_host.data(), bytes_of(master_uv_host));
+    auto device_master_uv = buffers_.upload(
+        "cylinder.master_uv", master_uv_host.data(),
+        bytes_of(master_uv_host));
     if (!device_master_uv) return device_master_uv.status();
-    auto device_slave_uv =
-        memory.upload(slave_uv_host.data(), bytes_of(slave_uv_host));
+    auto device_slave_uv = buffers_.upload(
+        "cylinder.slave_uv", slave_uv_host.data(), bytes_of(slave_uv_host));
     if (!device_slave_uv) return device_slave_uv.status();
 
     const std::size_t output_elements = output_width * output_height * 4U;
-    auto device_target =
-        memory.upload(nullptr, output_elements * sizeof(std::uint16_t));
+    auto device_target = buffers_.upload(
+        "cylinder.output", nullptr, output_elements * sizeof(std::uint16_t));
     if (!device_target) return device_target.status();
 
     CUdeviceptr slave_pointer = device_slave.value();
@@ -638,10 +688,15 @@ Result<DjiPanoRectBgra8Pair> CudaComputeBackend::panoRectRows(
     ConstRgba16FloatImageView slave) {
     Status current = makeCurrent();
     if (!current) return current;
-    ScopedDeviceMemory memory(api_);
 
-    const auto master_host = packHalfImage(master);
-    const auto slave_host = packHalfImage(slave);
+    std::vector<std::uint16_t> master_staging;
+    std::vector<std::uint16_t> slave_staging;
+    const std::uint16_t* master_host = tightHalfImage(master, master_staging);
+    const std::uint16_t* slave_host = tightHalfImage(slave, slave_staging);
+    const std::size_t master_bytes =
+        master.width * master.height * 4U * sizeof(std::uint16_t);
+    const std::size_t slave_bytes =
+        slave.width * slave.height * 4U * sizeof(std::uint16_t);
     const auto master_uv_host = packMeshUv(mesh.master);
     const auto slave_uv_host = packMeshUv(mesh.slave);
     const auto bytes_of = [](const auto& container) {
@@ -649,29 +704,33 @@ Result<DjiPanoRectBgra8Pair> CudaComputeBackend::panoRectRows(
     };
 
     auto device_master =
-        memory.upload(master_host.data(), bytes_of(master_host));
+        buffers_.upload("pano_rect.master", master_host, master_bytes);
     if (!device_master) return device_master.status();
-    auto device_slave = memory.upload(slave_host.data(), bytes_of(slave_host));
+    auto device_slave =
+        buffers_.upload("pano_rect.slave", slave_host, slave_bytes);
     if (!device_slave) return device_slave.status();
-    auto device_master_mask =
-        memory.upload(masks.camera_0_master.encoded_red.data(),
-                      masks.camera_0_master.encoded_red.size());
+    auto device_master_mask = buffers_.upload(
+        "pano_rect.master_mask", masks.camera_0_master.encoded_red.data(),
+        masks.camera_0_master.encoded_red.size());
     if (!device_master_mask) return device_master_mask.status();
-    auto device_slave_mask =
-        memory.upload(masks.camera_1_slave.encoded_red.data(),
-                      masks.camera_1_slave.encoded_red.size());
+    auto device_slave_mask = buffers_.upload(
+        "pano_rect.slave_mask", masks.camera_1_slave.encoded_red.data(),
+        masks.camera_1_slave.encoded_red.size());
     if (!device_slave_mask) return device_slave_mask.status();
-    auto device_master_uv =
-        memory.upload(master_uv_host.data(), bytes_of(master_uv_host));
+    auto device_master_uv = buffers_.upload(
+        "pano_rect.master_uv", master_uv_host.data(),
+        bytes_of(master_uv_host));
     if (!device_master_uv) return device_master_uv.status();
-    auto device_slave_uv =
-        memory.upload(slave_uv_host.data(), bytes_of(slave_uv_host));
+    auto device_slave_uv = buffers_.upload(
+        "pano_rect.slave_uv", slave_uv_host.data(), bytes_of(slave_uv_host));
     if (!device_slave_uv) return device_slave_uv.status();
 
     const std::size_t output_bytes = output_width * row_count * 4U;
-    auto device_upper = memory.upload(nullptr, output_bytes);
+    auto device_upper =
+        buffers_.upload("pano_rect.upper", nullptr, output_bytes);
     if (!device_upper) return device_upper.status();
-    auto device_lower = memory.upload(nullptr, output_bytes);
+    auto device_lower =
+        buffers_.upload("pano_rect.lower", nullptr, output_bytes);
     if (!device_lower) return device_lower.status();
 
     CUdeviceptr master_pointer = device_master.value();

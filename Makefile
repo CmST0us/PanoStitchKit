@@ -103,7 +103,7 @@ LIB_DEPFILES := $(LIB_OBJECTS:.o=.d)
 
 .PHONY: all benchmark benchmark-metal benchmark-metal-p010 clean inspect test verify-dji-resources verify-dji-models
 
-all: build/libpanostitchkit.a build/pano_inspect build/pano_stitch_dji_remap_stream $(DJI_HOST_TOOLS) build/pano_benchmark_cpu_pipeline build/pano_benchmark_metal_global build/pano_benchmark_metal_stages build/pano_benchmark_metal_p010 build/pano_osv_demux_probe $(VIDEO_CODEC_TOOLS)
+all: build/libpanostitchkit.a build/pano_inspect build/pano_benchmark_gpu_compute build/pano_stitch_dji_remap_stream $(DJI_HOST_TOOLS) build/pano_benchmark_cpu_pipeline build/pano_benchmark_metal_global build/pano_benchmark_metal_stages build/pano_benchmark_metal_p010 build/pano_osv_demux_probe $(VIDEO_CODEC_TOOLS)
 
 build/libpanostitchkit.a: $(LIB_OBJECTS)
 	$(AR) rcs $@ $^
@@ -126,6 +126,9 @@ build/pano_stitch_dji_mnn_stream: tools/pano_stitch_dji_mnn_stream.cpp build/lib
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/libpanostitchkit.a $(PANOSTITCHKIT_LDLIBS) -o $@
 
 build/pano_stitch_dji_eis_mnn_10bit_stream: tools/pano_stitch_dji_eis_mnn_10bit_stream.cpp build/libpanostitchkit.a
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/libpanostitchkit.a $(PANOSTITCHKIT_LDLIBS) -o $@
+
+build/pano_benchmark_gpu_compute: tools/pano_benchmark_gpu_compute.cpp build/libpanostitchkit.a
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/libpanostitchkit.a $(PANOSTITCHKIT_LDLIBS) -o $@
 
 build/pano_benchmark_cpu_pipeline: tools/pano_benchmark_cpu_pipeline.cpp build/libpanostitchkit.a
