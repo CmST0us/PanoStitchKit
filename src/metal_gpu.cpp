@@ -1455,6 +1455,7 @@ public:
             std::move(upper_frame).value(),
             std::move(lower_frame).value()};
 #else
+        (void)masks_are_immutable;
         return Status::error(
             ErrorCode::unsupported,
             "PanoStitchKit Metal GPU 后端当前只支持 Apple arm64");
@@ -1526,7 +1527,6 @@ public:
             options,
             texture_scale);
         if (!argument_status) return argument_status;
-        const std::size_t source_height = slave.height;
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ != MetalGpuSessionState::ready) {
@@ -1535,6 +1535,7 @@ public:
                 "Metal GPU Session 尚未成功初始化；Cylinder 不会回退 CPU");
         }
 #if defined(__APPLE__) && defined(__aarch64__)
+        const std::size_t source_height = slave.height;
         AutoreleasePool pool(runtime_);
         const auto pipeline_iterator =
             pipelines_.find(kCpstCylinderPipelineName);

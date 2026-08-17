@@ -11,7 +11,14 @@
 #include <string>
 #include <type_traits>
 
+// 本文件在运行时用 ScopedNearestRounding 显式切换舍入模式，需要编译器放弃
+// “舍入模式恒为默认值”的假设。Clang 实现了这条标准 pragma；GCC 至今没有实现
+// 它，只会为每次出现给出 -Wunknown-pragmas 警告。GCC 的等价假设本就是
+// FE_TONEAREST，而 ScopedNearestRounding 正是把模式强制为 FE_TONEAREST 后再
+// 还原，因此在 GCC 上省略该 pragma 不会改变本文件的语义。
+#if defined(__clang__)
 #pragma STDC FENV_ACCESS ON
+#endif
 
 namespace panostitchkit {
 namespace {

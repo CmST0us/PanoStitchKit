@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "int128.hpp"
 #include "panostitchkit/hevc_configuration.hpp"
 
 extern "C" {
@@ -153,16 +154,16 @@ Result<std::int64_t> exactTicks(VideoCodecTime time,
         return Status::error(ErrorCode::invalid_argument,
                              std::string(label) + " 缺失");
     }
-    const __int128 numerator =
-        static_cast<__int128>(time.value) * time_base.denominator;
-    const __int128 denominator =
-        static_cast<__int128>(time.timescale) * time_base.numerator;
+    const PanoStitchKitInt128 numerator =
+        static_cast<PanoStitchKitInt128>(time.value) * time_base.denominator;
+    const PanoStitchKitInt128 denominator =
+        static_cast<PanoStitchKitInt128>(time.timescale) * time_base.numerator;
     if (denominator <= 0 || numerator % denominator != 0) {
         return Status::error(
             ErrorCode::invalid_argument,
             std::string(label) + " 无法无损换算到配置的 MP4 time_base");
     }
-    const __int128 ticks = numerator / denominator;
+    const PanoStitchKitInt128 ticks = numerator / denominator;
     if (ticks < std::numeric_limits<std::int64_t>::min() ||
         ticks > std::numeric_limits<std::int64_t>::max()) {
         return Status::error(ErrorCode::out_of_bounds,

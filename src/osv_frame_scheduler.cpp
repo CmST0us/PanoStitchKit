@@ -6,6 +6,8 @@
 #include <set>
 #include <utility>
 
+#include "int128.hpp"
+
 namespace panostitchkit {
 namespace {
 
@@ -16,8 +18,8 @@ struct PtsKey {
 
 struct PtsLess {
     bool operator()(const PtsKey& left, const PtsKey& right) const noexcept {
-        return static_cast<__int128>(left.value) * right.timescale <
-               static_cast<__int128>(right.value) * left.timescale;
+        return static_cast<PanoStitchKitInt128>(left.value) * right.timescale <
+               static_cast<PanoStitchKitInt128>(right.value) * left.timescale;
     }
 };
 

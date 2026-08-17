@@ -78,6 +78,31 @@ std::uint32_t floatBits(float value) {
     return bits;
 }
 
+float floatFromBits(std::uint32_t bits) {
+    float value = 0.0F;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// 部分 golden 位型来自产品在 Apple arm64 上锁定的 sinf/cosf/atan2f/tan 指令
+// 序列。这些 libm 结果在各平台之间允许有最后一位的差异，而 findThetaOut 的
+// 相减会把 1 ULP 放大到个位数 ULP，所以只有在同一 libm 上才能要求位相等；
+// 其他平台改为相对容差比较，仍能抓住任何结构性错误。
+bool matchesArm64GoldenFloat(float actual, std::uint32_t expected_bits) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return floatBits(actual) == expected_bits;
+#else
+    const float expected = floatFromBits(expected_bits);
+    if (!std::isfinite(actual) || !std::isfinite(expected)) {
+        return floatBits(actual) == expected_bits;
+    }
+    const double scale = std::max(std::abs(static_cast<double>(expected)),
+                                  1.0e-30);
+    return std::abs(static_cast<double>(actual) -
+                    static_cast<double>(expected)) / scale <= 1.0e-5;
+#endif
+}
+
 std::uint64_t fnv1a64(const std::vector<std::uint8_t>& bytes) {
     std::uint64_t hash = UINT64_C(14695981039346656037);
     for (const std::uint8_t value : bytes) {
@@ -2303,6 +2328,8 @@ void testDjiEisLensTablesAndRays() {
 
     // 7×8 的第 3 行对应非整数角度；以下位模式按已锁定的 arm64
     // findThetaOut/atan2/tan 指令序列生成，能区分 float 右端乘法与 double FMA。
+    // Apple arm64 上要求位相等；其他 libm 允许最后一位差异，见
+    // matchesArm64GoldenFloat。
     const std::array<std::uint32_t, 3> expected_master_y{{
         UINT32_C(0xbe846ad7),
         UINT32_C(0x3d4f1ab3),
@@ -2320,12 +2347,12 @@ void testDjiEisLensTablesAndRays() {
         if (interpolation) {
             const std::size_t table_index =
                 static_cast<std::size_t>(lens_type - 1);
-            CHECK(floatBits(
-                      interpolation.value().master[3U * 7U + 2U].y) ==
-                  expected_master_y[table_index]);
-            CHECK(floatBits(
-                      interpolation.value().slave[3U * 7U + 2U].y) ==
-                  expected_slave_y[table_index]);
+            CHECK(matchesArm64GoldenFloat(
+                interpolation.value().master[3U * 7U + 2U].y,
+                expected_master_y[table_index]));
+            CHECK(matchesArm64GoldenFloat(
+                interpolation.value().slave[3U * 7U + 2U].y,
+                expected_slave_y[table_index]));
         }
     }
 }

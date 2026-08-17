@@ -94,7 +94,7 @@ Node.js 或 Three.js 引入原生 SDK 构建。
 
 ## 构建与测试
 
-macOS 上可直接使用 Makefile：
+macOS 与 Linux 都可直接使用 Makefile：
 
 ```sh
 make test
@@ -103,6 +103,13 @@ make verify-dji-resources
 ./build/pano_inspect /path/to/frame.dng
 ./build/pano_inspect /path/to/clip.mp4
 ```
+
+Makefile 与 CMake 都按 `uname -s`/`APPLE` 选择同一组目标：`make all` 在
+Linux 上不会构建需要 dlopen DJI 私有 arm64 Host 的
+`pano_stitch_dji_mnn_stream`、`pano_stitch_dji_eis_mnn_10bit_stream`，也不会
+构建 VideoToolbox/Metal 探针。`make verify-dji-resources` 在 macOS 上用
+`shasum -a 256 -c`，在 Linux 上用 coreutils 的 `sha256sum -c`，两者校验的是
+同一份 `SHA256SUMS`。
 
 OSV demux 和 HEVC MP4 mux 分别受
 `PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX` 与
@@ -117,6 +124,34 @@ CMake 使用方式：
 add_subdirectory(PanoStitchKit)
 target_link_libraries(your_target PRIVATE PanoStitchKit::panostitchkit)
 ```
+
+### 平台支持矩阵
+
+下表的 Linux 一列在 Ubuntu 24.04 / x86_64 上用 GCC 13 与 Clang 18 实测；
+其他 Linux 架构走的是同一套可移植代码路径（`__aarch64__` 相关分支都与
+`__APPLE__` 合取，因此 Linux arm64 同样落在可移植实现上），但尚未逐一验证。
+
+| 子系统 | macOS arm64 | Linux |
+| --- | --- | --- |
+| 可移植 CPU 算法：投影、PanoRect、seam、多带融合、曝光、光流、EIS 网格与全局旋转、RGBA16 通路、UNORM16/half、P010 BT.709 | 是 | 是 |
+| 元数据：DNG/BigTIFF、DJI XMP、`djmd`/`xtmd`、ProductMeta、HEVC 配置 | 是 | 是 |
+| 资源解析与 `SHA256SUMS` 验签 | 是 | 是 |
+| FFmpeg OSV demux / HEVC MP4 mux | 是 | 是 |
+| VideoToolbox 硬解硬编、Metal P010/GPU 后端 | 是 | 否（stub 返回 `unsupported`） |
+| DJI 私有 Host：HighPrecision、PISFlowAiAB、并行 Sep、traditional 完整 selector、Raw、EIS Runtime | 是 | 否（返回 `unsupported`） |
+
+Linux 上构建的是同一个 `libpanostitchkit.a`，只是把 Apple 专有后端换成
+stub。这些 Host 的**参数与状态契约在所有平台上一致**：非法 backend、seam
+尺寸、crop ratio、几何越界仍然返回与 macOS 相同的
+`invalid_argument`/`unsupported`/`out_of_bounds`，未初始化的 Host 调用
+`stitch()` 也照样返回 `invalid_argument`；只有真正需要 dlopen DJI dylib、
+Objective-C runtime 或 Metal 的执行步骤才在非 macOS arm64 上退化为
+`unsupported`。因此可以在 Linux CI 上跑完整的契约测试，而不必接触私有资源。
+
+产品锁定的 golden 位型中，凡是经过 `sinf`/`cosf`/`atan2f`/`tan` 的数值只在
+Apple arm64 上要求逐位相等——不同 libm 的最后一位差异会被 `findThetaOut`
+的相减放大到个位数 ULP。测试在其他平台改用相对容差比较（见
+`tests/test_main.cpp` 的 `matchesArm64GoldenFloat`），仍能捕获结构性错误。
 
 版本资源根默认是
 `resources/dji-studio/1.1.45-build26798`。Make 可通过

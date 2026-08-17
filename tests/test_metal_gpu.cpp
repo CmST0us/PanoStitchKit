@@ -32,20 +32,6 @@ T take(panostitchkit::Result<T> result, const std::string& label) {
     return std::move(result).value();
 }
 
-std::unique_ptr<panostitchkit::VideoToolboxHevcEncoder> makeP010Encoder(
-    std::size_t width,
-    std::size_t height) {
-    panostitchkit::VideoToolboxEncoderConfig config;
-    config.width = static_cast<std::uint32_t>(width);
-    config.height = static_cast<std::uint32_t>(height);
-    config.average_bitrate = 4'000'000U;
-    config.keyframe_interval = 30U;
-    config.require_hardware = false;
-    return take(
-        panostitchkit::VideoToolboxHevcEncoder::create(config),
-        "创建 Metal GPU-native 测试 encoder");
-}
-
 std::uint16_t half(float value) {
     return panostitchkit::encodeIeee754Binary16(value);
 }
@@ -68,6 +54,63 @@ panostitchkit::Rgba16FloatImage makeGeometryFixture() {
         }
     }
     return image;
+}
+
+panostitchkit::DjiEisDualCameraCpuMesh makeIdentityMesh() {
+    panostitchkit::DjiEisDualCameraCpuMesh mesh;
+    mesh.width = 2U;
+    mesh.height = 2U;
+    mesh.master = {{0.0F, 0.0F}, {1.0F, 0.0F},
+                   {0.0F, 1.0F}, {1.0F, 1.0F}};
+    mesh.slave = mesh.master;
+    return mesh;
+}
+
+panostitchkit::DjiPanoRectMaskPair makeMaskFixture() {
+    panostitchkit::DjiPanoRectMaskPair masks;
+    masks.camera_0_master.width = 1U;
+    masks.camera_0_master.height = 1U;
+    masks.camera_0_master.encoded_red = {255U};
+    masks.camera_1_slave.width = 1U;
+    masks.camera_1_slave.height = 1U;
+    masks.camera_1_slave.encoded_red = {128U};
+    return masks;
+}
+
+panostitchkit::DjiPisFlowAiSepCpstPayload makeZeroHeightCpstFixture(
+    std::size_t width) {
+    panostitchkit::DjiPisFlowAiSepCpstPayload cpst;
+    cpst.factor_width = width;
+    cpst.ext_alpha_h = 0;
+    cpst.edge_ext_alpha_h = 0;
+    cpst.y00.assign(width, 1.0F);
+    cpst.cr00.assign(width, 1.0F);
+    cpst.cb00.assign(width, 1.0F);
+    cpst.y01.assign(width, 1.0F);
+    cpst.cr01.assign(width, 1.0F);
+    cpst.cb01.assign(width, 1.0F);
+    cpst.mean_gray00.assign(width, 0.5F);
+    cpst.mean_gray01.assign(width, 0.5F);
+    cpst.valid = true;
+    return cpst;
+}
+
+// 以下 fixture 只被 Apple arm64 分支消费；放在闸门外会在其他平台留下
+// 一串未使用的静态函数警告。
+#if defined(__APPLE__) && defined(__aarch64__)
+
+std::unique_ptr<panostitchkit::VideoToolboxHevcEncoder> makeP010Encoder(
+    std::size_t width,
+    std::size_t height) {
+    panostitchkit::VideoToolboxEncoderConfig config;
+    config.width = static_cast<std::uint32_t>(width);
+    config.height = static_cast<std::uint32_t>(height);
+    config.average_bitrate = 4'000'000U;
+    config.keyframe_interval = 30U;
+    config.require_hardware = false;
+    return take(
+        panostitchkit::VideoToolboxHevcEncoder::create(config),
+        "创建 Metal GPU-native 测试 encoder");
 }
 
 panostitchkit::Rgba16FloatImage makeAdversarialFixture() {
@@ -103,27 +146,6 @@ panostitchkit::Rgba16FloatImage makeUniformHalfImage(
         }
     }
     return image;
-}
-
-panostitchkit::DjiEisDualCameraCpuMesh makeIdentityMesh() {
-    panostitchkit::DjiEisDualCameraCpuMesh mesh;
-    mesh.width = 2U;
-    mesh.height = 2U;
-    mesh.master = {{0.0F, 0.0F}, {1.0F, 0.0F},
-                   {0.0F, 1.0F}, {1.0F, 1.0F}};
-    mesh.slave = mesh.master;
-    return mesh;
-}
-
-panostitchkit::DjiPanoRectMaskPair makeMaskFixture() {
-    panostitchkit::DjiPanoRectMaskPair masks;
-    masks.camera_0_master.width = 1U;
-    masks.camera_0_master.height = 1U;
-    masks.camera_0_master.encoded_red = {255U};
-    masks.camera_1_slave.width = 1U;
-    masks.camera_1_slave.height = 1U;
-    masks.camera_1_slave.encoded_red = {128U};
-    return masks;
 }
 
 panostitchkit::Image makeSeam(std::size_t width,
@@ -189,23 +211,7 @@ panostitchkit::DjiPisFlowAiSepCpstPayload makeCpstFixture(
     return cpst;
 }
 
-panostitchkit::DjiPisFlowAiSepCpstPayload makeZeroHeightCpstFixture(
-    std::size_t width) {
-    panostitchkit::DjiPisFlowAiSepCpstPayload cpst;
-    cpst.factor_width = width;
-    cpst.ext_alpha_h = 0;
-    cpst.edge_ext_alpha_h = 0;
-    cpst.y00.assign(width, 1.0F);
-    cpst.cr00.assign(width, 1.0F);
-    cpst.cb00.assign(width, 1.0F);
-    cpst.y01.assign(width, 1.0F);
-    cpst.cr01.assign(width, 1.0F);
-    cpst.cb01.assign(width, 1.0F);
-    cpst.mean_gray00.assign(width, 0.5F);
-    cpst.mean_gray01.assign(width, 0.5F);
-    cpst.valid = true;
-    return cpst;
-}
+#endif  // defined(__APPLE__) && defined(__aarch64__)
 
 void testGpuNativeTextureChain() {
     static_assert(
