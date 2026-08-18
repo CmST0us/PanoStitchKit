@@ -15,6 +15,17 @@
 #define PANOSTITCHKIT_UNORM16_HALF_NEON_FP16 0
 #endif
 
+// x86-64 后端用函数级 target 属性编译，基线构建仍是可移植的 SSE2；是否
+// 走 SIMD 由运行期 CPUID 决定（GCC/Clang 的 __builtin_cpu_supports 对 AVX
+// 特性同时确认了 OS 的 YMM 状态支持）。
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !PANOSTITCHKIT_UNORM16_HALF_NEON_FP16
+#define PANOSTITCHKIT_UNORM16_HALF_X86_F16C 1
+#include <immintrin.h>
+#else
+#define PANOSTITCHKIT_UNORM16_HALF_X86_F16C 0
+#endif
+
 namespace panostitchkit {
 namespace {
 
@@ -205,11 +216,88 @@ std::size_t convertHalfNeon(const std::uint16_t* input,
 
 #endif
 
+#if PANOSTITCHKIT_UNORM16_HALF_X86_F16C
+
+bool x86F16cAvx2Available() noexcept {
+    static const bool available =
+        __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx2");
+    return available;
+}
+
+// 位精确性论证（对照 scalar 路径逐条）：
+// - UNORM16→half：u16 提升为 f32 精确；乘 1/65535 与标量同一操作、同一
+//   IEEE 舍入环境；VCVTPS2PH 使用立即数 RNE，对非 NaN 输入与
+//   encodeIeee754Binary16 完全同构，而这里的被收窄值恒为 [0,1] 内有限数。
+// - half→UNORM16：VCVTPH2PS 无舍入（half 值域是 f32 子集）；
+//   v*65535+0.5 与 std::floor 按与标量相同的顺序执行；ordered 比较
+//   v>0 / v>=1 对 NaN 均为假，复刻标量的 NaN→0 与饱和分支。
+//   (0,1) 内的 half 经该式最大得 65503，包内不会发生二次饱和。
+// 与 NEON 路径不同，这里不需要 FPCR/MXCSR 守卫：唯一的显式收窄
+// （VCVTPS2PH）带立即数舍入模式，乘加则与标量一样跟随线程浮点环境。
+__attribute__((target("f16c,avx2"))) std::size_t convertUnorm16X86(
+    const std::uint16_t* input,
+    std::uint16_t* output,
+    std::size_t sample_count) noexcept {
+    const __m256 scale = _mm256_set1_ps(kUnorm16Scale);
+    std::size_t index = 0U;
+    for (; index + 8U <= sample_count; index += 8U) {
+        const __m128i source = _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(input + index));
+        const __m256 normalized = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(source)), scale);
+        const __m128i half_bits = _mm256_cvtps_ph(
+            normalized, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + index),
+                         half_bits);
+    }
+    return index;
+}
+
+__attribute__((target("f16c,avx2"))) std::size_t convertHalfX86(
+    const std::uint16_t* input,
+    std::uint16_t* output,
+    std::size_t sample_count) noexcept {
+    const __m256 maximum = _mm256_set1_ps(kUnorm16Maximum);
+    const __m256 rounding_bias = _mm256_set1_ps(0.5F);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0F);
+    const __m256i saturated = _mm256_set1_epi32(65535);
+    std::size_t index = 0U;
+    for (; index + 8U <= sample_count; index += 8U) {
+        const __m128i source = _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(input + index));
+        const __m256 values = _mm256_cvtph_ps(source);
+        const __m256 floored = _mm256_floor_ps(_mm256_add_ps(
+            _mm256_mul_ps(values, maximum), rounding_bias));
+        // NaN/inf 经 cvttps 产生的 indefinite 值随后被掩码/饱和分支覆盖。
+        const __m256i integers = _mm256_cvttps_epi32(floored);
+        const __m256i positive_mask = _mm256_castps_si256(
+            _mm256_cmp_ps(values, zero, _CMP_GT_OQ));
+        const __m256i saturate_mask = _mm256_castps_si256(
+            _mm256_cmp_ps(values, one, _CMP_GE_OQ));
+        __m256i result = _mm256_and_si256(integers, positive_mask);
+        result = _mm256_blendv_epi8(result, saturated, saturate_mask);
+        // packus 按 128 位 lane 工作，permute 恢复线性顺序。
+        const __m256i packed = _mm256_packus_epi32(result, result);
+        const __m256i linear =
+            _mm256_permute4x64_epi64(packed, 0x08);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + index),
+                         _mm256_castsi256_si128(linear));
+    }
+    return index;
+}
+
+#endif
+
 }  // namespace
 
 Unorm16HalfConversionBackend unorm16HalfConversionBackend() noexcept {
 #if PANOSTITCHKIT_UNORM16_HALF_NEON_FP16
     return Unorm16HalfConversionBackend::apple_arm64_neon_fp16;
+#elif PANOSTITCHKIT_UNORM16_HALF_X86_F16C
+    return x86F16cAvx2Available()
+        ? Unorm16HalfConversionBackend::x86_f16c_avx2
+        : Unorm16HalfConversionBackend::scalar;
 #else
     return Unorm16HalfConversionBackend::scalar;
 #endif
@@ -225,6 +313,10 @@ Status convertUnorm16ToIeee754Binary16(
 #if PANOSTITCHKIT_UNORM16_HALF_NEON_FP16
     const ScopedNearestFpcr fpcr;
     converted = convertUnorm16Neon(input, output, sample_count);
+#elif PANOSTITCHKIT_UNORM16_HALF_X86_F16C
+    if (x86F16cAvx2Available()) {
+        converted = convertUnorm16X86(input, output, sample_count);
+    }
 #endif
     if (input == output) {
         convertUnorm16ScalarInPlace(output, converted, sample_count);
@@ -244,6 +336,10 @@ Status convertIeee754Binary16ToUnorm16(
 #if PANOSTITCHKIT_UNORM16_HALF_NEON_FP16
     const ScopedNearestFpcr fpcr;
     converted = convertHalfNeon(input, output, sample_count);
+#elif PANOSTITCHKIT_UNORM16_HALF_X86_F16C
+    if (x86F16cAvx2Available()) {
+        converted = convertHalfX86(input, output, sample_count);
+    }
 #endif
     if (input == output) {
         convertHalfScalarInPlace(output, converted, sample_count);

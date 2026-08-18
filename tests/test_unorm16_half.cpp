@@ -445,12 +445,16 @@ int main(int argc, char** argv) {
                                apple_arm64_neon_fp16,
                 "Apple arm64 没有启用预期的 FP16 NEON backend");
 #endif
+        const char* backend_name = "scalar";
+        if (backend == panostitchkit::Unorm16HalfConversionBackend::
+                           apple_arm64_neon_fp16) {
+            backend_name = "apple_arm64_neon_fp16";
+        } else if (backend == panostitchkit::Unorm16HalfConversionBackend::
+                                  x86_f16c_avx2) {
+            backend_name = "x86_f16c_avx2";
+        }
         std::cout << "UNORM16/binary16 tests passed; backend="
-                  << (backend == panostitchkit::Unorm16HalfConversionBackend::
-                                     apple_arm64_neon_fp16
-                          ? "apple_arm64_neon_fp16"
-                          : "scalar")
-                  << '\n';
+                  << backend_name << '\n';
         if (benchmark_samples != 0U) {
             std::cout << "benchmark_samples=" << benchmark_samples
                       << " iterations=" << benchmark_iterations << '\n';

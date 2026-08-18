@@ -150,6 +150,12 @@ stub。这些 Host 的**参数与状态契约在所有平台上一致**：非法
 Objective-C runtime 或 Metal 的执行步骤才在非 macOS arm64 上退化为
 `unsupported`。因此可以在 Linux CI 上跑完整的契约测试，而不必接触私有资源。
 
+UNORM16↔binary16 批量转换按平台选择 SIMD 后端：Apple arm64 走 NEON FP16
+（编译期启用），x86-64 经 CPUID 运行期探测启用 F16C/AVX2（基线构建仍是
+可移植 SSE2，老 CPU 自动回退 scalar）。三个后端在全部 65536 个输入位型上
+逐位相同，由 `test_unorm16_half` 穷举验证；x86 实测每样本吞吐为 scalar 的
+9–11 倍。
+
 产品锁定的 golden 位型中，凡是经过 `sinf`/`cosf`/`atan2f`/`tan` 的数值只在
 Apple arm64 上要求逐位相等——不同 libm 的最后一位差异会被 `findThetaOut`
 的相减放大到个位数 ULP。测试在其他平台改用相对容差比较（见
