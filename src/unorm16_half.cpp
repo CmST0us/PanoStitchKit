@@ -7,7 +7,8 @@
 #include <cstdint>
 #include <limits>
 
-#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON) && \
+// 该路径只用通用 AArch64 指令，对所有具备 FP16 向量算术的 arm64 目标启用。
+#if defined(__aarch64__) && defined(__ARM_NEON) && \
     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #define PANOSTITCHKIT_UNORM16_HALF_NEON_FP16 1
 #include <arm_neon.h>
@@ -293,7 +294,7 @@ __attribute__((target("f16c,avx2"))) std::size_t convertHalfX86(
 
 Unorm16HalfConversionBackend unorm16HalfConversionBackend() noexcept {
 #if PANOSTITCHKIT_UNORM16_HALF_NEON_FP16
-    return Unorm16HalfConversionBackend::apple_arm64_neon_fp16;
+    return Unorm16HalfConversionBackend::arm64_neon_fp16;
 #elif PANOSTITCHKIT_UNORM16_HALF_X86_F16C
     return x86F16cAvx2Available()
         ? Unorm16HalfConversionBackend::x86_f16c_avx2

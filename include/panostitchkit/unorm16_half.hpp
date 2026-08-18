@@ -14,7 +14,10 @@ namespace panostitchkit {
 // image16.hpp 公共编解码函数相同语义的标量实现。
 enum class Unorm16HalfConversionBackend {
     scalar,
-    apple_arm64_neon_fp16,
+    // AArch64 的 NEON FP16 路径。vcvt_f16_f32 与 FPCR 的 mrs/msr 都是
+    // 通用 AArch64 指令，不是 Apple 扩展，因此 Apple Silicon、Linux arm64
+    // 与 Android arm64 共用同一实现。
+    arm64_neon_fp16,
     // x86-64 上经 CPUID 运行期探测启用：F16C 的 VCVTPS2PH 以立即数 RNE 收窄，
     // 与 encodeIeee754Binary16 对全部非 NaN 输入逐位一致；本转换的中间值恒为
     // 有限数，因此该后端与 scalar 后端在全部 65536 个输入位型上逐位相同

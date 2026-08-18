@@ -1,5 +1,7 @@
 #include "panostitchkit/p010_bt709.hpp"
 
+#include "parallel_for_rows.hpp"
+
 #include "panostitchkit/image16.hpp"
 
 #include <algorithm>
@@ -381,7 +383,17 @@ Status convertP010Bt709LimitedToRgba16Float(
             "当前平台无法为 P010 decode 设置 FE_TONEAREST");
     }
 
-    for (std::size_t y = 0U; y < input.height; y += 2U) {
+    // 宽高已校验为非零偶数，因此每个 y 对（y, y+1）都完整存在。
+    internal::parallelForRows(
+        input.height / 2U, [&](std::size_t begin, std::size_t end) {
+        // 浮点环境是线程局部的：worker 线程以默认（FE_TONEAREST）启动，
+        // 这里再显式建立一次作用域，使每个 worker 的舍入模式与串行路径
+        // 一致，不依赖"新线程必为默认模式"这一隐含前提。上面的外层检查
+        // 已经确认本平台支持 fesetround，因此这里不会静默降级。
+        const ScopedNearestRounding worker_rounding;
+        (void)worker_rounding;
+        for (std::size_t pair = begin; pair < end; ++pair) {
+        const std::size_t y = pair * 2U;
         const std::uint16_t* y_row_0 =
             constRow(input.y.data, input.y.row_stride_bytes, y);
         const std::uint16_t* y_row_1 =
@@ -431,7 +443,8 @@ Status convertP010Bt709LimitedToRgba16Float(
             writeDecodedPixel(
                 y11, cb, cr, output_row_1 + (x + 1U) * kChannels);
         }
-    }
+        }
+    });
     return Status::success();
 }
 
@@ -471,7 +484,16 @@ Status convertRgba16FloatToP010Bt709Limited(
             "当前平台无法为 P010 encode 设置 FE_TONEAREST");
     }
 
-    for (std::size_t y = 0U; y < input.height; y += 2U) {
+    internal::parallelForRows(
+        input.height / 2U, [&](std::size_t begin, std::size_t end) {
+        // 浮点环境是线程局部的：worker 线程以默认（FE_TONEAREST）启动，
+        // 这里再显式建立一次作用域，使每个 worker 的舍入模式与串行路径
+        // 一致，不依赖"新线程必为默认模式"这一隐含前提。上面的外层检查
+        // 已经确认本平台支持 fesetround，因此这里不会静默降级。
+        const ScopedNearestRounding worker_rounding;
+        (void)worker_rounding;
+        for (std::size_t pair = begin; pair < end; ++pair) {
+        const std::size_t y = pair * 2U;
         const std::uint16_t* input_row_0 =
             constRow(input.data, input.row_stride_bytes, y);
         const std::uint16_t* input_row_1 =
@@ -531,7 +553,8 @@ Status convertRgba16FloatToP010Bt709Limited(
             cbcr_row[x] = packP010(cb_code);
             cbcr_row[x + 1U] = packP010(cr_code);
         }
-    }
+        }
+    });
     return Status::success();
 }
 
