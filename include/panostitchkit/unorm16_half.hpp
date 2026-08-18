@@ -15,6 +15,11 @@ namespace panostitchkit {
 enum class Unorm16HalfConversionBackend {
     scalar,
     apple_arm64_neon_fp16,
+    // x86-64 上经 CPUID 运行期探测启用：F16C 的 VCVTPS2PH 以立即数 RNE 收窄，
+    // 与 encodeIeee754Binary16 对全部非 NaN 输入逐位一致；本转换的中间值恒为
+    // 有限数，因此该后端与 scalar 后端在全部 65536 个输入位型上逐位相同
+    //（由穷举测试验证）。CPU 缺少 F16C/AVX2 时自动回退 scalar。
+    x86_f16c_avx2,
 };
 
 Unorm16HalfConversionBackend unorm16HalfConversionBackend() noexcept;
