@@ -166,8 +166,7 @@ void testValidation() {
 }
 
 void testFloatingPointRoundingModes() {
-#if defined(__APPLE__) && defined(__aarch64__) && \
-    defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     const int original_rounding = std::fegetround();
     const std::vector<int> modes{
         FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
@@ -439,16 +438,15 @@ int main(int argc, char** argv) {
             panostitchkit::convertIeee754Binary16ToUnorm16);
 
         const auto backend = panostitchkit::unorm16HalfConversionBackend();
-#if defined(__APPLE__) && defined(__aarch64__) && \
-    defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
         require(backend == panostitchkit::Unorm16HalfConversionBackend::
-                               apple_arm64_neon_fp16,
-                "Apple arm64 没有启用预期的 FP16 NEON backend");
+                               arm64_neon_fp16,
+                "arm64 没有启用预期的 FP16 NEON backend");
 #endif
         const char* backend_name = "scalar";
         if (backend == panostitchkit::Unorm16HalfConversionBackend::
-                           apple_arm64_neon_fp16) {
-            backend_name = "apple_arm64_neon_fp16";
+                           arm64_neon_fp16) {
+            backend_name = "arm64_neon_fp16";
         } else if (backend == panostitchkit::Unorm16HalfConversionBackend::
                                   x86_f16c_avx2) {
             backend_name = "x86_f16c_avx2";
