@@ -1,3 +1,4 @@
+#include "parallel_for_rows.hpp"
 #include "panostitchkit/pano_rect.hpp"
 
 #include <algorithm>
@@ -15,6 +16,8 @@
 
 namespace panostitchkit {
 namespace {
+
+using internal::parallelForRows;
 
 constexpr std::uint8_t kMasterValid = 1U;
 constexpr std::uint8_t kSlaveValid = 2U;
@@ -657,27 +660,6 @@ Result<RasterLookup> buildRasterLookup(
     return RasterLookup{std::move(x).value(), std::move(y).value()};
 }
 
-template <typename Function>
-void parallelForRows(std::size_t row_count, Function&& function) {
-    const unsigned available = std::thread::hardware_concurrency();
-    const std::size_t worker_count = std::min<std::size_t>(
-        row_count,
-        std::max<std::size_t>(1U, static_cast<std::size_t>(available)));
-    if (worker_count <= 1U || row_count < 8U) {
-        function(0U, row_count);
-        return;
-    }
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count);
-    for (std::size_t worker = 0U; worker < worker_count; ++worker) {
-        const std::size_t begin = row_count * worker / worker_count;
-        const std::size_t end = row_count * (worker + 1U) / worker_count;
-        workers.emplace_back(function, begin, end);
-    }
-    for (std::thread& worker : workers) {
-        worker.join();
-    }
-}
 
 Status validateMeshAndOutput(const DjiEisDualCameraCpuMesh& mesh,
                              std::size_t output_width,

@@ -1,3 +1,4 @@
+#include "parallel_for_rows.hpp"
 #include "panostitchkit/eis_global_render.hpp"
 
 #include "panostitchkit/dji_eis_runtime.hpp"
@@ -12,6 +13,8 @@
 
 namespace panostitchkit {
 namespace {
+
+using internal::parallelForRows;
 
 constexpr float kPi = 3.14159265358979323846F;
 constexpr float kTwoPi = 2.0F * kPi;
@@ -102,25 +105,6 @@ bool isFiniteNonDegenerate(const Matrix3Array& matrix) noexcept {
     return std::isfinite(determinant) && std::abs(determinant) > 1.0e-8F;
 }
 
-template <typename Function>
-void parallelForRows(std::size_t row_count, Function&& function) {
-    const unsigned available = std::thread::hardware_concurrency();
-    const std::size_t worker_count = std::min<std::size_t>(
-        row_count,
-        std::max<std::size_t>(1U, static_cast<std::size_t>(available)));
-    if (worker_count <= 1U || row_count < 8U) {
-        function(0U, row_count);
-        return;
-    }
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count);
-    for (std::size_t worker = 0U; worker < worker_count; ++worker) {
-        const std::size_t begin = row_count * worker / worker_count;
-        const std::size_t end = row_count * (worker + 1U) / worker_count;
-        workers.emplace_back(function, begin, end);
-    }
-    for (std::thread& worker : workers) worker.join();
-}
 
 std::size_t clampPixelIndex(long long value, std::size_t limit) noexcept {
     if (value <= 0LL) return 0U;
