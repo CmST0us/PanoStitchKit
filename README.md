@@ -150,11 +150,24 @@ stub。这些 Host 的**参数与状态契约在所有平台上一致**：非法
 Objective-C runtime 或 Metal 的执行步骤才在非 macOS arm64 上退化为
 `unsupported`。因此可以在 Linux CI 上跑完整的契约测试，而不必接触私有资源。
 
-UNORM16↔binary16 批量转换按平台选择 SIMD 后端：Apple arm64 走 NEON FP16
-（编译期启用），x86-64 经 CPUID 运行期探测启用 F16C/AVX2（基线构建仍是
-可移植 SSE2，老 CPU 自动回退 scalar）。三个后端在全部 65536 个输入位型上
-逐位相同，由 `test_unorm16_half` 穷举验证；x86 实测每样本吞吐为 scalar 的
-9–11 倍。
+### CPU 侧 SIMD 与并行
+
+UNORM16↔binary16 批量转换按平台选择 SIMD 后端：arm64 走 NEON FP16（编译期
+启用，Apple Silicon / Linux arm64 / Android arm64 共用，因为 `vcvt_f16_f32`
+与 FPCR 的 `mrs`/`msr` 都是通用 AArch64 指令），x86-64 经 CPUID 运行期探测
+启用 F16C/AVX2（基线构建仍是可移植 SSE2，老 CPU 自动回退 scalar）。三个后端
+在全部 65536 个输入位型上逐位相同，由 `test_unorm16_half` 穷举验证；x86 实测
+每样本吞吐为 scalar 的 9–11 倍。
+
+行并行统一走 `src/parallel_for_rows.hpp` 的**动态分块**：行切成远多于 worker
+的小块，worker 用原子游标抢下一块。静态等分要求所有核速度相同，这个前提在
+Apple Silicon 的 P/E 异构核、ARM big.LITTLE 以及被抢占或降频的共享机器上都
+不成立。Apple 平台上 worker 还会声明 `QOS_CLASS_USER_INITIATED`——`std::thread`
+默认的 `QOS_CLASS_DEFAULT` 可能让整批 worker 被调度到 E-core。
+
+P010↔RGBA16Float 转换此前完全串行，现已按 2x2 块行并行（4 核实测 3.6–3.7×）。
+注意浮点舍入模式是线程局部的，因此每个 worker 内部各自建立
+`ScopedNearestRounding`，不依赖"新线程必为默认模式"的隐含前提。
 
 产品锁定的 golden 位型中，凡是经过 `sinf`/`cosf`/`atan2f`/`tan` 的数值只在
 Apple arm64 上要求逐位相等——不同 libm 的最后一位差异会被 `findThetaOut`
@@ -182,6 +195,15 @@ llvmpipe/SwiftShader 这类 CPU 光栅化实现，调用方可据此拒绝把它
 
 Apple 上的正式链路仍然是 `MetalGpuSession`：它保留 GPU-native 纹理租约、
 双 MRT 与 fused Cylinder→Global 的零拷贝语义，本接口不替代它。
+
+`MetalGpuSession` 按网格尺寸缓存 `buildDjiPanoRectCpuGrid` 的顶点、
+triangle-strip 索引与 Cylinder 的 model texcoord，并用 generation 让对应的
+静态 MTLBuffer 槽位跳过重复 `memcpy`；两眼 UV 随 EIS 每帧变化，仍逐帧上传。
+**该改动只做过编译验证**：`metal_gpu.cpp` 的 Apple 分支不依赖 Apple SDK
+（Metal/ObjC 全部经 `dlsym` 访问），因此可以在非 Apple 机器上用
+`-D__APPLE__ -D__aarch64__` 做 x86-64/aarch64、GCC/Clang 的语法与类型检查，
+但**尚未在 Apple Silicon 上跑过 `test_metal_gpu` 与 `test_cylinder_cpst` 的
+位精确 oracle**，合入前需在 Mac 上复测。
 
 **验证状态**：OpenGL ES 后端已用 Mesa llvmpipe 在无头 EGL 下逐 stage 对齐
 CPU 参考——全局旋转与 CPST Cylinder 的 `max|diff|` 为 0.000488（1 个 half

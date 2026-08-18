@@ -1545,22 +1545,11 @@ public:
                 "Metal CPST Cylinder render pipeline 不在会话缓存中");
         }
 
-        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-        if (!geometry) return geometry.status();
-        std::vector<DjiPanoMeshTexCoord> model_uv(
-            mesh.width * mesh.height);
-        for (std::size_t row = 0U; row < mesh.height; ++row) {
-            for (std::size_t column = 0U; column < mesh.width; ++column) {
-                model_uv[row * mesh.width + column] = {
-                    static_cast<float>(
-                        static_cast<double>(column) /
-                        static_cast<double>(mesh.width - 1U)),
-                    static_cast<float>(
-                        static_cast<double>(row) /
-                        static_cast<double>(mesh.height - 1U)),
-                };
-            }
-        }
+        auto cached_geometry = meshGeometryUnlocked(mesh);
+        if (!cached_geometry) return cached_geometry.status();
+        const CachedMeshGeometry& geometry = *cached_geometry.value();
+        const std::vector<DjiPanoMeshTexCoord>& model_uv =
+            geometry.model_uv;
 
         auto allocated =
             Rgba16FloatImage::allocate(output_width, output_height);
@@ -1700,10 +1689,11 @@ public:
         if (!status) return executionStatusUnlocked(status.message);
 
         void* position_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "cpst_cylinder.positions",
-            geometry.value().vertices.data(),
-            geometry.value().vertices.size() * sizeof(DjiPanoMeshVertex),
+            geometry.generation,
+            geometry.grid.vertices.data(),
+            geometry.grid.vertices.size() * sizeof(DjiPanoMeshVertex),
             position_buffer);
         if (!status) return executionStatusUnlocked(status.message);
         void* master_uv_buffer = nullptr;
@@ -1721,17 +1711,19 @@ public:
             slave_uv_buffer);
         if (!status) return executionStatusUnlocked(status.message);
         void* model_uv_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "cpst_cylinder.model_uv",
+            geometry.generation,
             model_uv.data(),
             model_uv.size() * sizeof(DjiPanoMeshTexCoord),
             model_uv_buffer);
         if (!status) return executionStatusUnlocked(status.message);
         void* index_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "cpst_cylinder.indices",
-            geometry.value().indices.data(),
-            geometry.value().indices.size() * sizeof(std::uint32_t),
+            geometry.generation,
+            geometry.grid.indices.data(),
+            geometry.grid.indices.size() * sizeof(std::uint32_t),
             index_buffer);
         if (!status) return executionStatusUnlocked(status.message);
 
@@ -1795,7 +1787,7 @@ public:
             encoder,
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
             kMtlPrimitiveTypeTriangleStrip,
-            geometry.value().indices.size(),
+            geometry.grid.indices.size(),
             kMtlIndexTypeUInt32,
             index_buffer,
             static_cast<std::size_t>(0U));
@@ -1907,22 +1899,11 @@ public:
             seam_texture);
         if (!status) return status;
 
-        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-        if (!geometry) return geometry.status();
-        std::vector<DjiPanoMeshTexCoord> model_uv(
-            mesh.width * mesh.height);
-        for (std::size_t row = 0U; row < mesh.height; ++row) {
-            for (std::size_t column = 0U; column < mesh.width; ++column) {
-                model_uv[row * mesh.width + column] = {
-                    static_cast<float>(
-                        static_cast<double>(column) /
-                        static_cast<double>(mesh.width - 1U)),
-                    static_cast<float>(
-                        static_cast<double>(row) /
-                        static_cast<double>(mesh.height - 1U)),
-                };
-            }
-        }
+        auto cached_geometry = meshGeometryUnlocked(mesh);
+        if (!cached_geometry) return cached_geometry.status();
+        const CachedMeshGeometry& geometry = *cached_geometry.value();
+        const std::vector<DjiPanoMeshTexCoord>& model_uv =
+            geometry.model_uv;
 
         // Cylinder-only 与 fused 路径共用同一个两槽池；不另建
         // 临时纹理，也不在槽仍有 lease 时覆盖其内容。
@@ -1955,8 +1936,9 @@ public:
             cpst,
             options,
             texture_scale,
-            geometry.value(),
+            geometry.grid,
             model_uv,
+            geometry.generation,
             output_width,
             output_height,
             output_texture);
@@ -2032,22 +2014,11 @@ public:
                 "Metal fused Cylinder→Global 缺少已缓存的 render/compute pipeline");
         }
 
-        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-        if (!geometry) return geometry.status();
-        std::vector<DjiPanoMeshTexCoord> model_uv(
-            mesh.width * mesh.height);
-        for (std::size_t row = 0U; row < mesh.height; ++row) {
-            for (std::size_t column = 0U; column < mesh.width; ++column) {
-                model_uv[row * mesh.width + column] = {
-                    static_cast<float>(
-                        static_cast<double>(column) /
-                        static_cast<double>(mesh.width - 1U)),
-                    static_cast<float>(
-                        static_cast<double>(row) /
-                        static_cast<double>(mesh.height - 1U)),
-                };
-            }
-        }
+        auto cached_geometry = meshGeometryUnlocked(mesh);
+        if (!cached_geometry) return cached_geometry.status();
+        const CachedMeshGeometry& geometry = *cached_geometry.value();
+        const std::vector<DjiPanoMeshTexCoord>& model_uv =
+            geometry.model_uv;
 
         auto allocated =
             Rgba16FloatImage::allocate(rotated_width, rotated_height);
@@ -2091,8 +2062,9 @@ public:
             cpst,
             options,
             texture_scale,
-            geometry.value(),
+            geometry.grid,
             model_uv,
+            geometry.generation,
             cylinder_width,
             cylinder_height,
             intermediate_texture);
@@ -2218,22 +2190,11 @@ public:
             master_texture);
         if (!status) return status;
 
-        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-        if (!geometry) return geometry.status();
-        std::vector<DjiPanoMeshTexCoord> model_uv(
-            mesh.width * mesh.height);
-        for (std::size_t row = 0U; row < mesh.height; ++row) {
-            for (std::size_t column = 0U; column < mesh.width; ++column) {
-                model_uv[row * mesh.width + column] = {
-                    static_cast<float>(
-                        static_cast<double>(column) /
-                        static_cast<double>(mesh.width - 1U)),
-                    static_cast<float>(
-                        static_cast<double>(row) /
-                        static_cast<double>(mesh.height - 1U)),
-                };
-            }
-        }
+        auto cached_geometry = meshGeometryUnlocked(mesh);
+        if (!cached_geometry) return cached_geometry.status();
+        const CachedMeshGeometry& geometry = *cached_geometry.value();
+        const std::vector<DjiPanoMeshTexCoord>& model_uv =
+            geometry.model_uv;
 
         void* output_texture = nullptr;
         std::shared_ptr<void> output_lease;
@@ -2277,8 +2238,9 @@ public:
             cpst,
             options,
             texture_scale,
-            geometry.value(),
+            geometry.grid,
             model_uv,
+            geometry.generation,
             cylinder_width,
             cylinder_height,
             intermediate_texture);
@@ -2410,22 +2372,11 @@ public:
             seam, required_seam_usage, "Metal fused seam", seam_texture);
         if (!status) return status;
 
-        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-        if (!geometry) return geometry.status();
-        std::vector<DjiPanoMeshTexCoord> model_uv(
-            mesh.width * mesh.height);
-        for (std::size_t row = 0U; row < mesh.height; ++row) {
-            for (std::size_t column = 0U; column < mesh.width; ++column) {
-                model_uv[row * mesh.width + column] = {
-                    static_cast<float>(
-                        static_cast<double>(column) /
-                        static_cast<double>(mesh.width - 1U)),
-                    static_cast<float>(
-                        static_cast<double>(row) /
-                        static_cast<double>(mesh.height - 1U)),
-                };
-            }
-        }
+        auto cached_geometry = meshGeometryUnlocked(mesh);
+        if (!cached_geometry) return cached_geometry.status();
+        const CachedMeshGeometry& geometry = *cached_geometry.value();
+        const std::vector<DjiPanoMeshTexCoord>& model_uv =
+            geometry.model_uv;
 
         void* output_texture = nullptr;
         std::shared_ptr<void> output_lease;
@@ -2467,8 +2418,9 @@ public:
             cpst,
             options,
             texture_scale,
-            geometry.value(),
+            geometry.grid,
             model_uv,
+            geometry.generation,
             cylinder_width,
             cylinder_height,
             intermediate_texture);
@@ -2536,6 +2488,84 @@ private:
         void* object = nullptr;
         std::size_t capacity = 0U;
     };
+
+    // buildDjiPanoRectCpuGrid 的顶点与 triangle-strip 索引、以及 Cylinder 的
+    // model texcoord 都只依赖网格尺寸。产品网格逐帧不变（正式路径 240x120），
+    // 此前每个 stage 每帧都重新计算这三样并整块重传。按尺寸缓存 CPU 侧结果，
+    // 并用 generation 让对应的静态 buffer 槽位跳过重复 memcpy；两眼 UV 不在
+    // 此列，它们随 EIS 每帧变化，仍逐帧上传。
+    struct CachedMeshGeometry {
+        std::size_t width = 0U;
+        std::size_t height = 0U;
+        std::uint64_t generation = 0U;
+        DjiPanoCpuGrid grid;
+        std::vector<DjiPanoMeshTexCoord> model_uv;
+    };
+
+    struct StaticBufferState {
+        void* object = nullptr;
+        std::uint64_t generation = 0U;
+    };
+
+    Result<const CachedMeshGeometry*> meshGeometryUnlocked(
+        const DjiEisDualCameraCpuMesh& mesh) {
+        if (mesh_geometry_.generation != 0U &&
+            mesh_geometry_.width == mesh.width &&
+            mesh_geometry_.height == mesh.height) {
+            return &mesh_geometry_;
+        }
+        auto built = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
+        if (!built) return built.status();
+        std::vector<DjiPanoMeshTexCoord> model_uv(
+            mesh.width * mesh.height);
+        for (std::size_t row = 0U; row < mesh.height; ++row) {
+            for (std::size_t column = 0U; column < mesh.width; ++column) {
+                model_uv[row * mesh.width + column] = {
+                    static_cast<float>(
+                        static_cast<double>(column) /
+                        static_cast<double>(mesh.width - 1U)),
+                    static_cast<float>(
+                        static_cast<double>(row) /
+                        static_cast<double>(mesh.height - 1U)),
+                };
+            }
+        }
+        mesh_geometry_.width = mesh.width;
+        mesh_geometry_.height = mesh.height;
+        ++mesh_geometry_.generation;
+        mesh_geometry_.grid = std::move(built).value();
+        mesh_geometry_.model_uv = std::move(model_uv);
+        return &mesh_geometry_;
+    }
+
+    // 与 uploadBufferUnlocked 的差别只在于：当槽位仍是同一个 MTLBuffer
+    // 对象、且承载的仍是同一代网格时跳过 memcpy。必须同时比较对象指针，
+    // 因为 bufferForSlotUnlocked 在容量不足时会重建 buffer，trim 之后也会
+    // 换成新对象。
+    Status uploadStaticMeshBufferUnlocked(const std::string& slot,
+                                          std::uint64_t generation,
+                                          const void* bytes,
+                                          std::size_t byte_count,
+                                          void*& buffer) {
+        if (bytes == nullptr || byte_count == 0U) {
+            return Status::error(
+                ErrorCode::invalid_argument,
+                "Metal 静态网格 buffer 上传缺少数据: " + slot);
+        }
+        void* contents = nullptr;
+        const Status status = bufferForSlotUnlocked(
+            slot, byte_count, buffer, contents);
+        if (!status) return status;
+        const auto cached = static_buffer_state_.find(slot);
+        if (cached != static_buffer_state_.end() &&
+            cached->second.object == buffer &&
+            cached->second.generation == generation) {
+            return Status::success();
+        }
+        std::memcpy(contents, bytes, byte_count);
+        static_buffer_state_[slot] = StaticBufferState{buffer, generation};
+        return Status::success();
+    }
 
     Status computePipelineForUnlocked(const std::string& function_name,
                                       void*& pipeline) {
@@ -3378,8 +3408,9 @@ private:
                 ErrorCode::invalid_argument,
                 "Metal PanoRect 编码缺少 pipeline 或双眼纹理");
         }
-        auto geometry = buildDjiPanoRectCpuGrid(mesh.width, mesh.height);
-        if (!geometry) return geometry.status();
+        auto cached_geometry = meshGeometryUnlocked(mesh);
+        if (!cached_geometry) return cached_geometry.status();
+        const CachedMeshGeometry& geometry = *cached_geometry.value();
 
         void* master_mask_texture = nullptr;
         Status status = uploadSrgbMaskUnlocked(
@@ -3397,10 +3428,11 @@ private:
         if (!status) return status;
 
         void* position_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "pano_rect.positions",
-            geometry.value().vertices.data(),
-            geometry.value().vertices.size() * sizeof(DjiPanoMeshVertex),
+            geometry.generation,
+            geometry.grid.vertices.data(),
+            geometry.grid.vertices.size() * sizeof(DjiPanoMeshVertex),
             position_buffer);
         if (!status) return status;
         void* master_uv_buffer = nullptr;
@@ -3418,10 +3450,11 @@ private:
             slave_uv_buffer);
         if (!status) return status;
         void* index_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "pano_rect.indices",
-            geometry.value().indices.data(),
-            geometry.value().indices.size() * sizeof(std::uint32_t),
+            geometry.generation,
+            geometry.grid.indices.data(),
+            geometry.grid.indices.size() * sizeof(std::uint32_t),
             index_buffer);
         if (!status) return status;
 
@@ -3466,7 +3499,7 @@ private:
             encoder,
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
             kMtlPrimitiveTypeTriangleStrip,
-            geometry.value().indices.size(),
+            geometry.grid.indices.size(),
             kMtlIndexTypeUInt32,
             index_buffer,
             static_cast<std::size_t>(0U));
@@ -3488,6 +3521,8 @@ private:
         float texture_scale,
         const DjiPanoCpuGrid& geometry,
         const std::vector<DjiPanoMeshTexCoord>& model_uv,
+        // 网格代数：positions/model_uv/indices 只随尺寸变化，据此跳过重传。
+        std::uint64_t geometry_generation,
         std::size_t output_width,
         std::size_t output_height,
         void* output_texture) {
@@ -3525,6 +3560,7 @@ private:
             texture_scale,
             geometry,
             model_uv,
+            geometry_generation,
             output_width,
             output_height,
             output_texture);
@@ -3543,6 +3579,8 @@ private:
         float texture_scale,
         const DjiPanoCpuGrid& geometry,
         const std::vector<DjiPanoMeshTexCoord>& model_uv,
+        // 网格代数：positions/model_uv/indices 只随尺寸变化，据此跳过重传。
+        std::uint64_t geometry_generation,
         std::size_t output_width,
         std::size_t output_height,
         void* output_texture) {
@@ -3579,6 +3617,7 @@ private:
             texture_scale,
             geometry,
             model_uv,
+            geometry_generation,
             output_width,
             output_height,
             output_texture);
@@ -3597,6 +3636,8 @@ private:
         float texture_scale,
         const DjiPanoCpuGrid& geometry,
         const std::vector<DjiPanoMeshTexCoord>& model_uv,
+        // 网格代数：positions/model_uv/indices 只随尺寸变化，据此跳过重传。
+        std::uint64_t geometry_generation,
         std::size_t output_width,
         std::size_t output_height,
         void* output_texture) {
@@ -3700,8 +3741,9 @@ private:
         if (!status) return status;
 
         void* position_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "cpst_cylinder.positions",
+            geometry_generation,
             geometry.vertices.data(),
             geometry.vertices.size() * sizeof(DjiPanoMeshVertex),
             position_buffer);
@@ -3721,15 +3763,17 @@ private:
             slave_uv_buffer);
         if (!status) return status;
         void* model_uv_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "cpst_cylinder.model_uv",
+            geometry_generation,
             model_uv.data(),
             model_uv.size() * sizeof(DjiPanoMeshTexCoord),
             model_uv_buffer);
         if (!status) return status;
         void* index_buffer = nullptr;
-        status = uploadBufferUnlocked(
+        status = uploadStaticMeshBufferUnlocked(
             "cpst_cylinder.indices",
+            geometry_generation,
             geometry.indices.data(),
             geometry.indices.size() * sizeof(std::uint32_t),
             index_buffer);
@@ -3979,6 +4023,9 @@ private:
             }
         }
         buffers_.clear();
+        // Metal 可能复用刚释放的对象地址，因此不能只靠指针比较判断槽位
+        // 是否仍持有旧内容；这里显式失效。
+        static_buffer_state_.clear();
     }
 
     void releaseObjectUnlocked(void*& object) noexcept {
@@ -3999,6 +4046,9 @@ private:
     std::vector<NativeOutputSlot> native_output_slots_;
     std::vector<NativeBgraOutputSlot> native_bgra_output_slots_;
     std::unordered_map<std::string, CachedBuffer> buffers_;
+    CachedMeshGeometry mesh_geometry_;
+    std::unordered_map<std::string, StaticBufferState>
+        static_buffer_state_;
     std::unordered_map<std::string, std::vector<std::uint8_t>>
         mask_upload_cache_;
     std::unordered_map<std::string, void*>
