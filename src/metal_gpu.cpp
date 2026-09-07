@@ -766,6 +766,7 @@ Status dynamicLibraryError(const char* label) {
 }  // namespace
 
 class MetalGpuSession::Impl {
+    std::size_t native_bgra_capacity_ = 3U;
 public:
     ~Impl() { reset(); }
 
@@ -898,6 +899,16 @@ public:
             ErrorCode::unsupported,
             "PanoStitchKit Metal GPU 后端当前只支持 Apple arm64");
 #endif
+    }
+
+    Status setNativeBgraPoolCapacity(std::size_t capacity) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (capacity != 3U && capacity != 4U)
+            return Status::error(ErrorCode::invalid_argument, "BGRA pool capacity must be 3 or 4");
+        if (state_ != MetalGpuSessionState::uninitialized)
+            return Status::error(ErrorCode::invalid_argument, "Configure BGRA pool before initialize or after reset");
+        native_bgra_capacity_ = capacity;
+        return Status::success();
     }
 
     void reset() noexcept {
@@ -1387,7 +1398,7 @@ public:
         if (!hasNativeBgraOutputCapacityUnlocked(2U)) {
             return Status::error(
                 ErrorCode::out_of_bounds,
-                "Metal GPU PanoRect 需要两个空闲 BGRA 槽，但三槽池容量不足");
+                "Metal GPU PanoRect 需要两个空闲 BGRA 槽，但有界池容量不足");
         }
         status = nativeBgraOutputTextureUnlocked(
             output_width, row_count, upper_texture, upper_lease);
@@ -1450,11 +1461,23 @@ public:
 #if defined(__APPLE__) && defined(__aarch64__)
         AutoreleasePool pool(runtime_);void* texture=nullptr;
         auto status=validateNativeBgraTextureForSessionUnlocked(frame,MetalBgra8UnormTextureUsage::shader_read,"Source NN readback",texture);if(!status)return status;
-        void* staging=nullptr;status=textureForSlotUnlocked("source_bgra.readback",frame.width(),frame.height(),kMtlPixelFormatBgra8Unorm,kMtlTextureUsageShaderRead|kMtlTextureUsageShaderWrite,staging);if(!status)return status;
-        status=copyBgraTexturesUnlocked(texture,staging,frame.width(),frame.height());if(!status)return status;texture=staging;
         auto result=Image::allocate(frame.width(),frame.height(),PixelFormat::bgra8);if(!result)return result.status();
-        const MtlRegion region{{0,0,0},{frame.width(),frame.height(),1}};
-        runtime_.send<void>(texture,"getBytes:bytesPerRow:fromRegion:mipmapLevel:",static_cast<void*>(result.value().pixels.data()),result.value().row_stride,region,std::size_t(0));
+        const std::size_t row_bytes=frame.width()*4;
+        const std::size_t alignment=std::max<std::size_t>(256,runtime_.send<std::size_t>(device_,"minimumLinearTextureAlignmentForPixelFormat:",kMtlPixelFormatBgra8Unorm));
+        const std::size_t stride=(row_bytes+alignment-1)/alignment*alignment;
+        void* buffer=nullptr;void* contents=nullptr;
+        status=bufferForSlotUnlocked("source_bgra.readback.linear",stride*frame.height(),buffer,contents);if(!status)return status;
+        auto command=runtime_.send<void*>(command_queue_,"commandBuffer");
+        if(!command)return Status::error(ErrorCode::io_error,"Cannot create BGRA readback command");
+        auto encoder=runtime_.send<void*>(command,"blitCommandEncoder");
+        if(!encoder)return Status::error(ErrorCode::io_error,"Cannot create BGRA readback encoder");
+        const MtlOrigin origin{0,0,0};const MtlSize size{frame.width(),frame.height(),1};
+        runtime_.send<void>(encoder,"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",texture,std::size_t(0),std::size_t(0),origin,size,buffer,std::size_t(0),stride,stride*frame.height());
+        runtime_.send<void>(encoder,"endEncoding");
+        status=commitAndWaitUnlocked(command,"Source NN linear readback");if(!status)return status;
+        for(std::size_t y=0;y<frame.height();++y)
+            std::memcpy(result.value().pixels.data()+y*result.value().row_stride,
+                        static_cast<const std::uint8_t*>(contents)+y*stride,row_bytes);
         ++transfer_counters_.pano_bgra8_readback_count;return result;
 #else
         return Status::error(ErrorCode::unsupported,"Metal requires Apple arm64");
@@ -1468,10 +1491,19 @@ public:
 #if defined(__APPLE__) && defined(__aarch64__)
         AutoreleasePool pool(runtime_);void* texture=nullptr;
         auto status=validateNativeBgraTextureForSessionUnlocked(frame.value(),MetalBgra8UnormTextureUsage::shader_read,"Source NN upload",texture);if(!status)return status;
-        void* staging=nullptr;status=textureForSlotUnlocked("source_bgra.upload",image.width,image.height,kMtlPixelFormatBgra8Unorm,kMtlTextureUsageShaderRead|kMtlTextureUsageShaderWrite,staging);if(!status)return status;
-        const MtlRegion region{{0,0,0},{image.width,image.height,1}};
-        runtime_.send<void>(staging,"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",region,std::size_t(0),static_cast<const void*>(image.data),image.row_stride);
-        status=copyBgraTexturesUnlocked(staging,texture,image.width,image.height);if(!status)return status;
+        const std::size_t alignment=std::max<std::size_t>(256,runtime_.send<std::size_t>(device_,"minimumLinearTextureAlignmentForPixelFormat:",kMtlPixelFormatBgra8Unorm));
+        const std::size_t row_bytes=image.width*4,stride=(row_bytes+alignment-1)/alignment*alignment,length=stride*image.height;
+        void* buffer=nullptr;void* contents=nullptr;
+        status=bufferForSlotUnlocked("source_bgra.upload.linear",length,buffer,contents);if(!status)return status;
+        for(std::size_t y=0;y<image.height;++y)std::memcpy(static_cast<std::uint8_t*>(contents)+y*stride,image.data+y*image.row_stride,row_bytes);
+        auto command=runtime_.send<void*>(command_queue_,"commandBuffer");
+        if(!command)return Status::error(ErrorCode::io_error,"Cannot create BGRA upload command");
+        auto encoder=runtime_.send<void*>(command,"blitCommandEncoder");
+        if(!encoder)return Status::error(ErrorCode::io_error,"Cannot create BGRA upload encoder");
+        const MtlOrigin origin{0,0,0};const MtlSize size{image.width,image.height,1};
+        runtime_.send<void>(encoder,"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",buffer,std::size_t(0),stride,length,size,texture,std::size_t(0),std::size_t(0),origin);
+        runtime_.send<void>(encoder,"endEncoding");
+        status=commitAndWaitUnlocked(command,"Source NN linear upload");if(!status)return status;
         ++transfer_counters_.cylinder_seam_bgra8_upload_count;return std::move(frame.value());
 #else
         return Status::error(ErrorCode::unsupported,"Metal requires Apple arm64");
@@ -2508,7 +2540,7 @@ private:
         std::shared_ptr<void> lease_anchor;
     };
 
-    static constexpr std::size_t kNativeBgraOutputSlotCapacity = 3U;
+
 
     struct CachedBuffer {
         void* object = nullptr;
@@ -2967,7 +2999,7 @@ private:
 
         if (reusable == nullptr &&
             native_bgra_output_slots_.size() >=
-                kNativeBgraOutputSlotCapacity) {
+                native_bgra_capacity_) {
             return Status::error(
                 ErrorCode::out_of_bounds,
                 "Metal GPU-native BGRA 的三个输出槽仍被占用；请先释放旧 frame");
@@ -3035,7 +3067,7 @@ private:
 
     bool hasNativeBgraOutputCapacityUnlocked(
         std::size_t required_slots) const noexcept {
-        std::size_t available = kNativeBgraOutputSlotCapacity -
+        std::size_t available = native_bgra_capacity_ -
             native_bgra_output_slots_.size();
         for (const auto& slot : native_bgra_output_slots_) {
             if (slot.object != nullptr && slot.lease_anchor &&
@@ -4145,6 +4177,11 @@ MetalGpuSession& MetalGpuSession::operator=(MetalGpuSession&&) noexcept =
 Status MetalGpuSession::initialize() {
     if (!impl_) impl_ = std::make_unique<Impl>();
     return impl_->initialize();
+}
+
+Status MetalGpuSession::setNativeBgraPoolCapacity(std::size_t capacity) {
+    if (!impl_) impl_ = std::make_unique<Impl>();
+    return impl_->setNativeBgraPoolCapacity(capacity);
 }
 
 void MetalGpuSession::reset() noexcept {

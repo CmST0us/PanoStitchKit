@@ -17,7 +17,7 @@ class StitchTests(unittest.TestCase):
         self.binary = self.root / "fake renderer"
         self.args = argparse.Namespace(input=self.root / "input space.OSV", output=self.root / "result.mp4",
                                        binary=self.binary, resources=self.root, frames=None,
-                                       high_precision=False, overwrite=False)
+                                       high_precision=False, encoder_speed_priority=False, overwrite=False)
 
     def renderer(self, body):
         self.binary.write_text("#!/usr/bin/env python3\nimport sys,time\nfrom pathlib import Path\n" + body)
@@ -28,12 +28,18 @@ class StitchTests(unittest.TestCase):
             stitch.export(self.args)
 
     def test_complete_file_and_full_range(self):
-        self.renderer("assert '--all-frames' in sys.argv\nassert '--backend' in sys.argv\n"
+        self.renderer("assert '--all-frames' in sys.argv\nassert '--backend' in sys.argv\nassert '--encoder-speed-priority' not in sys.argv\n"
                       "print('frame=1/2',flush=True)\nprint('frame=2/2',flush=True)\n"
                       "Path(sys.argv[2]).write_bytes(b'mp4')\n")
         self.run_export()
         self.assertEqual(self.args.output.read_bytes(), b"mp4")
         self.assertFalse(list(self.root.glob('.panostitch-*')))
+
+    def test_explicit_encoder_speed_choice(self):
+        self.args.encoder_speed_priority = True
+        self.renderer("assert '--encoder-speed-priority' in sys.argv\nPath(sys.argv[2]).write_bytes(b'mp4')\n")
+        self.run_export()
+        self.assertEqual(self.args.output.read_bytes(), b"mp4")
 
     def test_failure_preserves_existing_output(self):
         self.args.output.write_bytes(b"original")

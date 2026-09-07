@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <thread>
 #include <vector>
+#include <type_traits>
 
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <dispatch/dispatch.h>
 #endif
 
 // CPU 行并行的统一实现。所有调用点的回调都是纯 [begin, end) 行区间处理器，
@@ -53,6 +55,24 @@ void parallelForRows(std::size_t row_count, Function&& function) {
         1U, row_count / (worker_count * kTargetChunksPerWorker));
 
     std::atomic<std::size_t> cursor{0U};
+#if defined(__APPLE__)
+    // Reuse the system worker pool instead of creating/joining threads for
+    // every image stage and each rolling-mesh iteration.
+    struct Context {
+        std::atomic<std::size_t>* cursor;
+        std::size_t chunk,count;
+        std::remove_reference_t<Function>* function;
+    } context{&cursor,chunk_rows,row_count,&function};
+    dispatch_apply_f(worker_count,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),&context,
+        [](void* pointer,std::size_t) {
+            auto& work=*static_cast<Context*>(pointer);
+            for(;;){
+                auto begin=work.cursor->fetch_add(work.chunk,std::memory_order_relaxed);
+                if(begin>=work.count)return;
+                (*work.function)(begin,std::min(begin+work.chunk,work.count));
+            }
+        });
+#else
     std::vector<std::thread> workers;
     workers.reserve(worker_count);
     for (std::size_t worker = 0U; worker < worker_count; ++worker) {
@@ -67,6 +87,7 @@ void parallelForRows(std::size_t row_count, Function&& function) {
         });
     }
     for (std::thread& worker : workers) worker.join();
+#endif
 }
 
 }  // namespace internal

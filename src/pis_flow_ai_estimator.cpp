@@ -1,6 +1,9 @@
 #include "panostitchkit/pis_flow_ai_pipeline.hpp"
 #include "panostitchkit/pis_flow_ai_warp.hpp"
 #include <cstring>
+#include "internal/stage_profile.hpp"
+#include "internal/ai_gpu_overlap.hpp"
+#include "internal/ai_prepare_gpu.hpp"
 namespace panostitchkit {
 Status DjiAiFlowEstimator::initialize(const std::string& directory,
     DjiCoreMlComputeUnits units, std::size_t fw, std::size_t fh,
@@ -21,30 +24,41 @@ Result<DjiAiFlowFrame> DjiAiFlowEstimator::process(ConstImageView first, ConstIm
         first.width != second.width || first.height != second.height || first.format != second.format ||
         (input_width_ && (first.width != input_width_ || first.height != input_height_ || first.format != input_format_)))
         return Status::error(ErrorCode::invalid_argument, "Invalid or changed AI overlap images; reset the clip before changing geometry");
+    internal::StageProfile profile;
     auto prepared = prepareDjiAiImages(first, second, flow_width_, flow_height_);
     if (!prepared) return prepared.status();
-    auto predicted = model_.predictImages(prepared.value().model[0].view(), prepared.value().model[1].view());
+    profile.mark("ai_prepare");
+    return processPrepared(prepared.value(),first.width,first.height,first.format);
+}
+Result<DjiAiFlowFrame> DjiAiFlowEstimator::processPrepared(const DjiAiPreparedImages& prepared,std::size_t width,std::size_t height,PixelFormat format) {
+    internal::StageProfile profile;
+    auto predicted = model_.predictImages(prepared.model[0].view(), prepared.model[1].view());
     if (!predicted) return predicted.status();
+    profile.mark("ai_model");
     auto decoded = decodeDjiPisFlowAiCoreMlOutput(predicted.value());
     if (!decoded) return decoded.status();
-    auto result = postprocessor_.process(prepared.value(), decoded.value(), render_width_, render_height_);
+    auto result = postprocessor_.process(prepared, decoded.value(), render_width_, render_height_);
+    profile.mark("ai_postprocess");
     if (!result) {
         if (!postprocessor_.frameCount()) { input_width_ = input_height_ = 0; }
         return result.status();
     }
-    input_width_ = first.width; input_height_ = first.height; input_format_ = first.format;
+    input_width_ = width; input_height_ = height; input_format_ = format;
     return result;
 }
 Result<DjiAiAlignedFrame> DjiAiFlowEstimator::processAndWarp(ConstImageView first, ConstImageView second) {
     if (first.width != render_width_ || first.height != render_height_ ||
         second.width != render_width_ || second.height != render_height_)
         return Status::error(ErrorCode::invalid_argument, "AI warp images must match the initialized render geometry");
+    internal::StageProfile warp_profile;
     auto estimate = process(first, second);
+    warp_profile.mark("ai_estimate");
     if (!estimate) return estimate.status();
     // Host context +0x78/+0x7c, initialized at 1.2.11 0x46938..0x4695c.
     auto warped = warpDjiAiImages(first, second, estimate.value().flow,
         static_cast<float>(render_width_) / static_cast<float>(flow_width_),
         static_cast<float>(render_height_) / static_cast<float>(flow_height_));
+    warp_profile.mark("ai_warp");
     if (!warped) { resetTemporalState(); return warped.status(); }
     return DjiAiAlignedFrame{std::move(estimate).value(), std::move(warped).value()};
 }
@@ -66,16 +80,131 @@ Status DjiAiOverlapStitcher::initialize(const std::string& directory,DjiCoreMlCo
 }
 Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::process(ConstImageView first,ConstImageView second,bool use_lsc){
     if(!ready())return Status::error(ErrorCode::invalid_argument,"AI overlap stitcher is not initialized");
+    internal::StageProfile profile;
     auto aligned=estimator_.processAndWarp(first,second);
+    profile.mark("ai_estimate_warp");
     if(!aligned){if(estimator_.frameCount()!=compensation_.frameCount())resetTemporalState();return aligned.status();}
     const auto a=aligned.value().images[0].view(),b=aligned.value().images[1].view();
     // 1.2.11 ordinary compensated AiStitch: 0x59ce8..0x59cf8, on the
     // uncorrected warped images. Compensation analysis does not modify them.
     auto bounds=updateDjiWarpedMaskBoundaries(a,b,.99f);
     if(!bounds){resetTemporalState();return bounds.status();}
+    profile.mark("ai_boundaries");
     auto blended=compensation_.processAndBlend(a,b,bounds.value(),aligned.value().estimate.render_seam,device_type_,use_lsc);
+    profile.mark("ai_compensation_blend");
     if(!blended){resetTemporalState();return blended.status();}
     return DjiAiStitchedOverlap{std::move(aligned.value().estimate),std::move(bounds.value()),std::move(blended.value())};
+}
+Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processForRenderer(ConstImageView first,ConstImageView second,bool use_lsc){
+#if defined(__APPLE__)
+ if(!ready()||first.width!=render_width_||first.height!=render_height_||
+    second.width!=render_width_||second.height!=render_height_)
+  return Status::error(ErrorCode::invalid_argument,"Invalid GPU overlap geometry");
+ auto estimate=estimator_.process(first,second);if(!estimate){if(estimator_.frameCount()!=compensation_.frameCount())resetTemporalState();return estimate.status();}
+ const auto& flow=estimate.value().flow;
+ auto rendered=internal::renderAiOverlapGpu(first,second,flow,estimate.value().render_seam,
+  float(render_width_)/float(flow.width),float(render_height_)/float(flow.height),compensation_,device_type_,use_lsc);
+ if(!rendered){resetTemporalState();return rendered.status();}
+ return DjiAiStitchedOverlap{std::move(estimate).value(),std::move(rendered.value().boundaries),std::move(rendered.value().blended)};
+#else
+ return process(first,second,use_lsc);
+#endif
+}
+Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processForRenderer(
+ const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc){return processMetal(first,second,use_lsc,nullptr);}
+Result<DjiAiStitchedGpuOverlap> DjiAiOverlapStitcher::processGpu(
+ const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc){
+ MetalBgra8UnormFrame image;auto frame=processMetal(first,second,use_lsc,&image);if(!frame)return frame.status();
+ return DjiAiStitchedGpuOverlap{std::move(frame.value().estimate),std::move(frame.value().boundaries),std::move(frame.value().blended.compensation),std::move(image)};
+}
+Result<DjiAiFlowFrame> DjiAiOverlapStitcher::estimateGpu(const MetalBgra8UnormFrame &first,
+                                                         const MetalBgra8UnormFrame &second) {
+#if defined(__APPLE__)
+    if (!estimator_.ready() || !first.valid() || !second.valid() ||
+        first.width() != render_width_ || second.width() != render_width_ ||
+        first.height() != render_height_ || second.height() != render_height_ ||
+        first.deviceIdentity() != second.deviceIdentity() ||
+        !hasMetalBgra8UnormTextureUsage(first.usage(), MetalBgra8UnormTextureUsage::shader_read) ||
+        !hasMetalBgra8UnormTextureUsage(second.usage(), MetalBgra8UnormTextureUsage::shader_read) ||
+        (estimator_.input_width_ &&
+         (estimator_.input_width_ != render_width_ || estimator_.input_height_ != render_height_ ||
+          estimator_.input_format_ != PixelFormat::bgra8)))
+        return Status::error(ErrorCode::invalid_argument, "Invalid native GPU overlap inputs");
+    // Metadata-only views: native texture inputs bypass all CPU image access.
+    ConstImageView shape;
+    shape.width = render_width_;
+    shape.height = render_height_;
+    shape.row_stride = render_width_ * 4;
+    shape.format = PixelFormat::bgra8;
+    internal::StageProfile profile;
+    auto prepared = internal::prepareAiImagesGpu(shape, shape, estimator_.flow_width_,
+                                                 estimator_.flow_height_, &first, &second);
+    if (!prepared)
+        return prepared.status();
+    profile.mark("ai_prepare");
+    auto estimate = estimator_.processPrepared(prepared.value(), render_width_, render_height_,
+                                               PixelFormat::bgra8);
+    if (!estimate)
+        return estimate.status();
+    return estimate;
+#else
+    return Status::error(ErrorCode::unsupported, "Native overlap requires Apple Metal");
+#endif
+}
+Result<DjiAiStitchedGpuOverlap>
+DjiAiOverlapStitcher::renderGpuEstimate(const MetalBgra8UnormFrame &first,
+                                        const MetalBgra8UnormFrame &second, DjiAiFlowFrame estimate,
+                                        bool use_lsc) {
+#if defined(__APPLE__)
+    if (!compensation_.ready() || !first.valid() || !second.valid() ||
+        first.width() != render_width_ || second.width() != render_width_ ||
+        first.height() != render_height_ || second.height() != render_height_ ||
+        first.deviceIdentity() != second.deviceIdentity() ||
+        !hasMetalBgra8UnormTextureUsage(first.usage(), MetalBgra8UnormTextureUsage::shader_read) ||
+        !hasMetalBgra8UnormTextureUsage(second.usage(), MetalBgra8UnormTextureUsage::shader_read) ||
+        !estimate.flow.validate())
+        return Status::error(ErrorCode::invalid_argument, "Invalid estimated GPU overlap");
+    ConstImageView shape;
+    shape.width = render_width_;
+    shape.height = render_height_;
+    shape.row_stride = render_width_ * 4;
+    shape.format = PixelFormat::bgra8;
+    MetalBgra8UnormFrame image;
+    const auto &flow = estimate.flow;
+    auto rendered = internal::renderAiOverlapGpu(
+        shape, shape, flow, estimate.render_seam, float(render_width_) / float(flow.width),
+        float(render_height_) / float(flow.height), compensation_, device_type_, use_lsc, &first,
+        &second, &image);
+    if (!rendered)
+        return rendered.status();
+    return DjiAiStitchedGpuOverlap{std::move(estimate), std::move(rendered.value().boundaries),
+                                   std::move(rendered.value().blended.compensation),
+                                   std::move(image)};
+#else
+    return Status::error(ErrorCode::unsupported, "Native overlap requires Apple Metal");
+#endif
+}
+Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processMetal(
+ const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc,MetalBgra8UnormFrame* output){
+#if defined(__APPLE__)
+ if(!ready()||!first.valid()||!second.valid()||first.width()!=render_width_||second.width()!=render_width_||first.height()!=render_height_||second.height()!=render_height_||
+    first.deviceIdentity()!=second.deviceIdentity()||!hasMetalBgra8UnormTextureUsage(first.usage(),MetalBgra8UnormTextureUsage::shader_read)||!hasMetalBgra8UnormTextureUsage(second.usage(),MetalBgra8UnormTextureUsage::shader_read)||
+    (estimator_.input_width_&&(estimator_.input_width_!=render_width_||estimator_.input_height_!=render_height_||estimator_.input_format_!=PixelFormat::bgra8)))
+  return Status::error(ErrorCode::invalid_argument,"Invalid native GPU overlap inputs");
+ // Metadata-only views: native texture inputs bypass all CPU image access.
+ ConstImageView shape;shape.width=render_width_;shape.height=render_height_;shape.row_stride=render_width_*4;shape.format=PixelFormat::bgra8;
+ internal::StageProfile profile;
+ auto prepared=internal::prepareAiImagesGpu(shape,shape,estimator_.flow_width_,estimator_.flow_height_,&first,&second);if(!prepared)return prepared.status();
+ profile.mark("ai_prepare");
+ auto estimate=estimator_.processPrepared(prepared.value(),render_width_,render_height_,PixelFormat::bgra8);
+ if(!estimate){if(estimator_.frameCount()!=compensation_.frameCount())resetTemporalState();return estimate.status();}
+ const auto& flow=estimate.value().flow;
+ auto rendered=internal::renderAiOverlapGpu(shape,shape,flow,estimate.value().render_seam,float(render_width_)/float(flow.width),float(render_height_)/float(flow.height),compensation_,device_type_,use_lsc,&first,&second,output);
+ if(!rendered){resetTemporalState();return rendered.status();}
+ return DjiAiStitchedOverlap{std::move(estimate).value(),std::move(rendered.value().boundaries),std::move(rendered.value().blended)};
+#else
+ return Status::error(ErrorCode::unsupported,"Native overlap requires Apple Metal");
+#endif
 }
 void DjiAiOverlapStitcher::resetTemporalState(){compensation_.resetTemporalState();estimator_.resetTemporalState();projected_height_=0;}
 void DjiAiOverlapStitcher::reset() noexcept {estimator_.reset();compensation_.reset();device_type_=0;render_width_=render_height_=projected_height_=0;}

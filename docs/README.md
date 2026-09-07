@@ -1,8 +1,9 @@
 # 文档索引
 
-当前使用方式和验收状态以以下两份文档为准；研究记录中的进度描述保留其记录时点。
+当前使用方式和验收状态以以下文档为准；研究记录中的进度描述保留其记录时点。
 
 - [独立 SDK 使用说明](standalone-sdk.md)：构建、安装、公开 API、数据和导出。
+- [拼接性能验证](stitch-performance.md)：优化内容、实时导出目标与复测方法。
 - [本轮交付状态](delivery-status.md)：交付物、已验证范围及未决差异。
 - [私有运行时源码替换](private-runtime-replacement.md)：迁移清单和证据。
 - [历史实现与构建参考](legacy-reference.md)：整理前 README 的完整内容，含旧版 Host 与平台细节。

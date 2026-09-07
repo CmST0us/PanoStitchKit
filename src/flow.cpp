@@ -1,4 +1,5 @@
 #include "panostitchkit/flow.hpp"
+#include "parallel_for_rows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2076,7 +2077,8 @@ Result<DjiWarpedMaskBoundaries> updateDjiWarpedMaskBoundaries(
     output.imageL_last_valid_row.assign(
         upper.width, static_cast<std::int32_t>(upper.height - 1));
     output.imageR_first_valid_row.assign(upper.width, 0);
-    for (std::size_t x = 0; x < upper.width; ++x) {
+    const auto scan_columns = [&](std::size_t begin,std::size_t end) {
+    for (std::size_t x = begin; x < end; ++x) {
         // imageR/lower 的有效区朝向底部。着色器自底向上扫描，遇到首个低于
         // 阈值的 alpha 后保存 y + 1。
         for (std::size_t y = lower.height; y-- > 0;) {
@@ -2102,6 +2104,11 @@ Result<DjiWarpedMaskBoundaries> updateDjiWarpedMaskBoundaries(
             }
         }
     }
+    };
+    if (upper.width >= 256 && upper.height >= 128)
+        internal::parallelForRows(upper.width,scan_columns);
+    else
+        scan_columns(0,upper.width);
     return output;
 }
 

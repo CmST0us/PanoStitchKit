@@ -1,3 +1,4 @@
+#include "internal/verified_model_cache.hpp"
 #include "panostitchkit/high_precision_coreml.hpp"
 #include "panostitchkit/dji_model_resource.hpp"
 #import <CoreML/CoreML.h>
@@ -78,6 +79,7 @@ Status DjiHighPrecisionPostModels::initialize(const std::string& root,std::size_
         for(unsigned stage=0;stage<2;++stage){std::string name=std::string("PostProcesser+")+(stage?"OnlyBlending_":"WithoutBlending_")+std::to_string(h)+"x"+std::to_string(w)+".mlmodelc";fs::path target=next->scratch/name;
             for(const auto& r:resourceSets[index][stage]){auto bytes=decode(fs::path(root)/name/(std::string(r.path)+".eng.enc"),r.hash);if(!bytes)return bytes.status();auto path=target/r.path;fs::create_directories(path.parent_path());std::ofstream file(path,std::ios::binary);file.write(reinterpret_cast<const char*>(bytes.value().data()),bytes.value().size());file.close();if(!file)return Status::error(ErrorCode::io_error,"Cannot write decoded post model");}
             auto config=[[[MLModelConfiguration alloc]init]autorelease];config.computeUnits=static_cast<MLComputeUnits>(units);NSError* detail=nil;
+            target=internal::cacheVerifiedModel(target);
             next->models[stage]=[[MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:@(target.c_str())] configuration:config error:&detail]retain];if(!next->models[stage])return error("Cannot load post model",detail);
             auto desc=next->models[stage].modelDescription;if(!matches(desc.inputDescriptionsByName,specs(stage,false,w,h))||!matches(desc.outputDescriptionsByName,specs(stage,true,w,h)))return error("Unexpected HighPrecision post model contract");
         }

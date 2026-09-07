@@ -1,6 +1,7 @@
 #include "edge_compensation_render_fixture.hpp"
 #include "edge_compensation_render_golden.hpp"
 #include "panostitchkit/pis_flow_ai_warp.hpp"
+#include "../src/internal/ai_gpu_overlap.hpp"
 #include "ai_warp_fixture.hpp"
 #include "ai_warp_golden.hpp"
 #include "compensation_histogram_fixture.hpp"
@@ -115,6 +116,27 @@ int main()try{
  auto invalid_seam=seam;invalid_seam[0]=49;require(!blendDjiAiCompensatedImages(a.view(),a.view(),bounds,invalid_seam,c,1),"Invalid compensation seam accepted");
  auto tiny=ai_temporal_fixture::image(1,1,0,0,PixelFormat::rgba8);auto tiny_bounds=ai_warp_fixture::blendBounds(1,1,0);auto tiny_c=ai_warp_fixture::compensation(1,1,0);
  require(!blendDjiAiCompensatedImages(tiny.view(),tiny.view(),tiny_bounds,{0},tiny_c,1),"Zero effective height accepted");
+
+ // Compare the GPU-resident path with the existing full-image path, including
+ // multiple temporal frames, both channel orders and both device contracts.
+ for(unsigned fmt=0;fmt<2;++fmt)for(int device=1;device<=2;++device){
+  DjiAiCompensationAnalyzer reference,integrated;
+  require(reference.initialize(1920,192).ok()&&integrated.initialize(1920,192).ok(),"Overlap analyzer init failed");
+  for(unsigned trial=0;trial<3;++trial){
+   auto pf=fmt?PixelFormat::bgra8:PixelFormat::rgba8;
+   auto left=ai_temporal_fixture::image(1920,192,0,trial,pf),right=ai_temporal_fixture::image(1920,192,1,trial,pf);
+   auto field=ai_warp_fixture::flow(trial);auto path=ai_warp_fixture::blendSeam(1920,192,trial);
+   auto warped=warpDjiAiImages(left.view(),right.view(),field,4.f,4.f);require(warped.ok(),"Reference warp failed");
+   auto boundary=updateDjiWarpedMaskBoundaries(warped.value()[0].view(),warped.value()[1].view(),.99f);require(boundary.ok(),"Reference boundary failed");
+   auto expected=reference.processAndBlend(warped.value()[0].view(),warped.value()[1].view(),boundary.value(),path,device,trial==2);require(expected.ok(),"Reference compensation failed");
+   auto actual=internal::renderAiOverlapGpu(left.view(),right.view(),field,path,4.f,4.f,integrated,device,trial==2);if(!actual)throw std::runtime_error(actual.status().message);
+   require(actual.value().boundaries.imageL_last_valid_row==boundary.value().imageL_last_valid_row&&actual.value().boundaries.imageR_first_valid_row==boundary.value().imageR_first_valid_row,"GPU boundaries changed");
+   require(actual.value().blended.image.pixels==expected.value().image.pixels,"GPU overlap pixels changed");
+   const auto& ac=actual.value().blended.compensation;const auto& ec=expected.value().compensation;
+   require(ac.parameters.vertical_alpha==ec.parameters.vertical_alpha&&ac.parameters.horizontal_factors==ec.parameters.horizontal_factors&&ac.parameters.edge_gains==ec.parameters.edge_gains,"GPU compensation changed");
+   require(integrated.frameCount()==reference.frameCount(),"GPU overlap history diverged");
+  }
+ }
  for(std::uint32_t i=0;i<_dyld_image_count();++i){std::string path=_dyld_get_image_name(i);for(const char* name:{"DJI Studio.app","DualStitcher.framework","openmcv2.framework","libdInfer"})require(path.find(name)==std::string::npos,"Private runtime loaded");}
  std::cout<<"96 separate correction pairs, 48 native AI warp image and 24 threshold and 24 seam blend and 64 compensation goldens, 36 histogram and 54 statistics sequences, 192 color and 24 image-derived color fixtures, input validation and no private runtime passed\n";
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}

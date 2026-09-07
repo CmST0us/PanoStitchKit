@@ -1,5 +1,6 @@
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
 #include "panostitchkit/dji_model_resource.hpp"
+#include "internal/verified_model_cache.hpp"
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
@@ -93,10 +94,11 @@ Status DjiPisFlowAiCoreMlModel::initialize(const std::string& directory, DjiCore
                     output.close();
                     if (!output) return Status::error(ErrorCode::io_error, "Cannot write decoded model data");
                 }
+                const auto model_root=internal::cacheVerifiedModel(decoded_root);
                 MLModelConfiguration* config = [[[MLModelConfiguration alloc] init] autorelease];
                 config.computeUnits = static_cast<MLComputeUnits>(units);
                 NSError* detail = nil;
-                NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:decoded_root.c_str()]];
+                NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_root.c_str()]];
                 next->model = [[MLModel modelWithContentsOfURL:url configuration:config error:&detail] retain];
                 if (!next->model) return error("Core ML could not load ordinary model", detail);
                 auto description = next->model.modelDescription;
@@ -123,6 +125,10 @@ Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predict(
             [](float value) { return std::isfinite(value) && value >= 0.0F && value <= 255.0F; }))
             return Status::error(ErrorCode::invalid_argument, "Expected finite NCHW [1,3,96,960] pixels in [0,255]");
     }
+    return predictValidated(first,second);
+}
+Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predictValidated(
+    const std::vector<float>& first,const std::vector<float>& second) {
     @autoreleasepool {
         NSError* detail = nil;
         NSMutableDictionary* features = [NSMutableDictionary dictionary];

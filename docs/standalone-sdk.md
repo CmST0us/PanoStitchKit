@@ -34,7 +34,7 @@ Xcode Metal 工具链、Python 3、Zlib；OSV/MP4 容器功能还需要 pkg-conf
 能够找到 FFmpeg 开发库。这些是系统或公开依赖，不来自 Studio 应用包。
 
 ```sh
-cmake -S . -B build/sdk -DPANOSTITCHKIT_BUILD_TESTS=OFF
+cmake -S . -B build/sdk -DCMAKE_BUILD_TYPE=Release -DPANOSTITCHKIT_BUILD_TESTS=OFF
 cmake --build build/sdk --target verify-dji-resources
 cmake --build build/sdk -j 4
 cmake --install build/sdk --prefix /absolute/path/PanoStitchKit

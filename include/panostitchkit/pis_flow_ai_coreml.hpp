@@ -50,6 +50,7 @@ public:
     void reset() noexcept;
     bool ready() const noexcept;
 private:
+    Result<DjiPisFlowAiCoreMlOutput> predictValidated(const std::vector<float>& first,const std::vector<float>& second);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

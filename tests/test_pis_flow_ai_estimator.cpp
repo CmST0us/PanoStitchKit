@@ -1,4 +1,5 @@
 #include "panostitchkit/pis_flow_ai_pipeline.hpp"
+#include "panostitchkit/metal_gpu.hpp"
 #include "pis_flow_ai_temporal_fixture.hpp"
 #include "ai_compensation_analyzer_fixture.hpp"
 #include "ai_panorama_fixture.hpp"
@@ -7,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <mach-o/dyld.h>
 namespace {
 void require(bool ok,const char*m){if(!ok)throw std::runtime_error(m);}
@@ -101,6 +103,36 @@ int main()try{
    if(!frame)firstPixels=image.pixels;
    if(frame==1){projected.resetTemporalState();auto oa=ai_compensation_analyzer_fixture::image(1+fmt*6,0,0),ob=ai_compensation_analyzer_fixture::image(1+fmt*6,0,1);a=ai_temporal_fixture::image(960,256,0,0,oa.format);b=ai_temporal_fixture::image(960,256,1,0,oa.format);std::copy(oa.pixels.begin(),oa.pixels.end(),a.pixels.begin()+128*a.row_stride);std::copy(ob.pixels.begin(),ob.pixels.end(),b.pixels.begin());auto replay=projected.processProjected(a.view(),b.view());require(replay.ok()&&replay.value().image.pixels==firstPixels,"Projected panorama reset changed full image");}
   }
+ }
+ {
+  MetalGpuSession session;require(session.initialize().ok(),"Native overlap Metal session failed");
+  DjiAiOverlapStitcher reference,native;
+  require(reference.initialize(directory,DjiCoreMlComputeUnits::all,480,48,960,128,2).ok()&&native.initialize(directory,DjiCoreMlComputeUnits::all,480,48,960,128,2).ok(),"Native overlap initialization failed");
+  MetalBgra8UnormFrame empty;
+  require(!native.processForRenderer(empty,empty)&&native.frameCount()==0,"Invalid native textures accepted");
+  for(unsigned frame=0;frame<3;++frame){
+   auto a=ai_compensation_analyzer_fixture::image(7,frame,0),b=ai_compensation_analyzer_fixture::image(7,frame,1);
+   auto left=session.uploadMetalBgra8UnormFrame(a.view()),right=session.uploadMetalBgra8UnormFrame(b.view());require(left.ok()&&right.ok(),"Native fixture upload failed");
+   auto expected=reference.process(a.view(),b.view(),frame%2);
+   // Mixing CPU and GPU entry points preserves the same per-clip histories.
+   auto actual=frame==1?native.processForRenderer(a.view(),b.view(),true):native.processForRenderer(left.value(),right.value(),frame%2);
+   if(!actual)throw std::runtime_error(actual.status().message);
+   require(expected.ok()&&expected.value().blended.image.pixels==actual.value().blended.image.pixels&&expected.value().estimate.flow.values==actual.value().estimate.flow.values,"Native overlap differs from CPU bridge");
+   require(native.frameCount()==frame+1,"Native overlap history differs");
+  }
+  std::vector<MetalBgra8UnormFrame> held;std::vector<std::vector<std::uint8_t>> held_pixels;
+  // Retain more frames than the four-slot output cache, exercising overflow.
+  for(unsigned frame=3;frame<10;++frame){
+   auto a=ai_compensation_analyzer_fixture::image(7,frame,0),b=ai_compensation_analyzer_fixture::image(7,frame,1);
+   auto left=session.uploadMetalBgra8UnormFrame(a.view()),right=session.uploadMetalBgra8UnormFrame(b.view());require(left.ok()&&right.ok(),"GPU output fixture upload failed");
+   auto expected=reference.process(a.view(),b.view(),frame%2);auto actual=native.processGpu(left.value(),right.value(),frame%2);require(expected.ok()&&actual.ok(),"GPU output pipeline failed");
+   auto pixels=session.readbackMetalBgra8UnormFrame(actual.value().image);require(pixels.ok()&&pixels.value().pixels==expected.value().blended.image.pixels,"GPU output pixels differ");
+   held.push_back(std::move(actual.value().image));held_pixels.push_back(pixels.value().pixels);
+  }
+  native.reset();
+  for(std::size_t i=0;i<held.size();++i){auto retained=session.readbackMetalBgra8UnormFrame(held[i]);require(retained.ok()&&retained.value().pixels==held_pixels[i],"GPU output was overwritten by later frame/reset");}
+  std::thread release_elsewhere([frames=std::move(held)]{});release_elsewhere.join();
+
  }
  estimator.reset();noPrivate();std::cout<<"Image-to-flow estimator: real Core ML, two grids/formats, clip reset, resource errors, no private runtime passed\n";
 }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}

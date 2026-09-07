@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 
@@ -36,6 +37,18 @@
 #include "panostitchkit/video_toolbox_codec.hpp"
 
 namespace {
+
+// This CLI performs an export explicitly initiated by the user. Declare the
+// intent for Apple's P/E-core scheduler on all three pipeline threads.
+void setExportThreadQos() {
+    qos_class_t before=QOS_CLASS_UNSPECIFIED,after=QOS_CLASS_UNSPECIFIED;
+    (void)pthread_get_qos_class_np(pthread_self(),&before,nullptr);
+    const auto status=(before==QOS_CLASS_USER_INTERACTIVE||before==QOS_CLASS_USER_INITIATED)?0:pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED,0);
+    (void)pthread_get_qos_class_np(pthread_self(),&after,nullptr);
+    const auto profile=std::getenv("PSK_PROFILE");
+    if(profile && *profile=='1')std::cerr<<"profile export_qos_before="<<before
+        <<" after="<<after<<" status="<<status<<'\n';
+}
 
 using panostitchkit::DecodedVideoFrame;
 using panostitchkit::DjiOq101Main10AiBackend;
@@ -82,6 +95,7 @@ struct CommandLineOptions {
     std::size_t progress_every = 30U;
     std::uint32_t bitrate = kDefaultBitrate;
     std::optional<double> encoder_quality;
+    bool encoder_speed_priority = false;
     bool overwrite = false;
     bool high_precision = false;
     DjiOq101Main10AiBackend ai_backend = DjiOq101Main10AiBackend::source;
@@ -170,6 +184,8 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
                 return false;
             }
             output->bitrate = static_cast<std::uint32_t>(value);
+        } else if (argument == "--encoder-speed-priority") {
+            output->encoder_speed_priority = true;
         } else if (argument == "--encoder-quality" && index + 1 < argc) {
             double value = 0.0;
             if (!parseEncoderQuality(argv[++index], &value)) return false;
@@ -215,11 +231,12 @@ void printUsage() {
         << "usage: pano_stitch_dji_osv_main10 <input.OSV> <output.mp4>\n"
            "       [--frames N | --all-frames] [--progress-every N] [--high-precision] [--backend source|mnn|studio] [--resources PATH]\n"
            "       [--compute-backend metal|cpu] [--bitrate bits_per_second]\n"
-           "       [--encoder-quality 0..1]\n"
+           "       [--encoder-quality 0..1] [--encoder-speed-priority]\n"
            "       [--overwrite]\n"
            "默认使用 source 后端；须通过 --resources 指定 1.2.11 数据快照。\n"
            "注意：当前原生工具只输出视频轨，不复用 OSV 音频；未显式提供\n"
-           "--encoder-quality 时保留 VideoToolbox 默认码率/质量策略。\n";
+           "--encoder-quality 或 --encoder-speed-priority 时保留 VideoToolbox 默认码率/质量策略。\n"
+           "速度优先可能改变压缩画质，不改变拼接算法、分辨率或帧率。\n";
 }
 
 bool sameColor(const VideoColorInfo& left,
@@ -498,13 +515,10 @@ struct DecoderState {
     std::size_t compressed_bytes = 0U;
 };
 
-struct PreparedGpuFrame {
-    std::size_t frame_index = 0U;
+struct PreparedGpuFrame : panostitchkit::DjiOq101Main10GpuInput {
     std::int64_t pts_ticks = 0;
     VideoCodecTime pts;
     VideoCodecTime duration;
-    MetalRgba16FloatFrame slave;
-    MetalRgba16FloatFrame master;
 };
 
 struct StitchedGpuFrame {
@@ -605,8 +619,8 @@ Status prepareReadyGpuPairs(
                                  "解码器输出超过请求帧数");
         }
 
-        // 先等队列空位再占用下一组双目 RGBA16F 槽，保证四槽池严格只覆盖
-        // 当前拼接帧与一帧预取。
+        // 先等队列空位再占用下一组双目 RGBA16F 槽。普通 NN 六槽池覆盖
+        // 当前渲染、下一帧 AI 估计和一帧解码预取；其他路径仍用四槽。
         if (!prepared_queue->waitForSpace()) {
             return Status::error(ErrorCode::io_error,
                                  "GPU 预取队列已取消");
@@ -848,11 +862,13 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
         return Status::error(ErrorCode::invalid_argument,
                              "Metal 流水线缺少 demuxer 或状态");
     }
+    const auto configuration=pipeline->stitcher.configuration();
+    const bool ai_lookahead=configuration.ai_backend==DjiOq101Main10AiBackend::source&&!configuration.high_precision;
     const auto interop = pipeline->p010.gpuInteropInfo();
-    if (interop.gpu_decode_pool_capacity < 4U) {
+    if (interop.gpu_decode_pool_capacity < (ai_lookahead?6U:4U)) {
         return Status::error(
             ErrorCode::unsupported,
-            "Metal 流水线要求至少四个有界 RGBA16F 双帧预取槽");
+            "Metal 流水线的有界 RGBA16F 预取槽不足");
     }
 
     BoundedQueue<PreparedGpuFrame> prepared_queue(1U);
@@ -885,6 +901,7 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
     } worker_guard{producer, encoder, prepared_queue, stitched_queue};
     try {
         producer = std::thread([&] {
+            setExportThreadQos();
             @autoreleasepool {
                 try {
                     Status status = producePreparedGpuFrames(
@@ -905,6 +922,7 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
             }
         });
         encoder = std::thread([&] {
+            setExportThreadQos();
             @autoreleasepool {
                 try {
                     Status status = encodeStitchedGpuFrames(
@@ -930,14 +948,21 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
         return failure.status();
     }
 
+    std::shared_ptr<PreparedGpuFrame> carried;
     try {
         while (pipeline->processed_frame_count <
                    pipeline->target_frame_count &&
                !failure.failed()) {
             // 先等待下游空位，使编码器 P010 pool 的客户端在途帧严格有界。
             if (!stitched_queue.waitForSpace()) break;
-            PreparedGpuFrame prepared;
-            if (!prepared_queue.pop(&prepared)) break;
+            auto current=std::move(carried);
+            if(!current){PreparedGpuFrame popped;if(!prepared_queue.pop(&popped))break;current=std::make_shared<PreparedGpuFrame>(std::move(popped));}
+            std::shared_ptr<PreparedGpuFrame> next;
+            if(ai_lookahead&&current->frame_index+1<pipeline->target_frame_count){
+                PreparedGpuFrame popped;if(!prepared_queue.pop(&popped))break;
+                next=std::make_shared<PreparedGpuFrame>(std::move(popped));
+            }
+            auto& prepared=*current;
             if (prepared.frame_index != pipeline->processed_frame_count) {
                 signal_failure(Status::error(
                     ErrorCode::invalid_format,
@@ -948,7 +973,8 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
             const auto stitch_start = std::chrono::steady_clock::now();
             auto stitched = pipeline->stitcher.processGpuFrameToEncoderP010(
                 prepared.frame_index, prepared.slave, prepared.master,
-                pipeline->p010, *pipeline->encoder);
+                pipeline->p010, *pipeline->encoder,next);
+            carried=std::move(next);
             const auto stitch_end = std::chrono::steady_clock::now();
             const double frame_ms =
                 std::chrono::duration<double, std::milli>(
@@ -1377,6 +1403,10 @@ int run(CommandLineOptions options) {
         }
     }
 
+    if(options.ai_backend==DjiOq101Main10AiBackend::source&&!options.high_precision){
+        status=pipeline.p010.setGpuDecodePoolCapacity(6);
+        if(!status)return fail("配置三帧有界 GPU 输入池",status);
+    }
     status = pipeline.p010.initialize();
     if (!status) return fail("初始化原生 P010 Metal 会话", status);
 
@@ -1422,6 +1452,7 @@ int run(CommandLineOptions options) {
     // quality 会改变 VideoToolbox 的率控/画质语义，只接受调用方显式选择；
     // 不把特定设备、特定素材上校准出的性能档位偷设为 SDK 默认值。
     encoder_config.quality = options.encoder_quality;
+    encoder_config.prioritize_encoding_speed_over_quality = options.encoder_speed_priority;
     encoder_config.allow_frame_reordering = false;
     encoder_config.require_hardware = true;
     auto encoder = VideoToolboxHevcEncoder::create(encoder_config);
@@ -1451,6 +1482,7 @@ int run(CommandLineOptions options) {
               << "video_only=1 audio_mux=0 frames=" << options.frame_count
               << " bitrate=" << options.bitrate
               << " encoder_realtime=" << (encoder_realtime ? 1 : 0)
+              << " encoder_speed_priority=" << (options.encoder_speed_priority ? 1 : 0)
               << " encoder_quality="
               << encoderQualityLabel(options.encoder_quality)
               << '\n';
@@ -1596,6 +1628,7 @@ int run(CommandLineOptions options) {
                       : "cpu")
               << " bitrate=" << options.bitrate
               << " encoder_realtime=" << (encoder_realtime ? 1 : 0)
+              << " encoder_speed_priority=" << (options.encoder_speed_priority ? 1 : 0)
               << " encoder_quality="
               << encoderQualityLabel(options.encoder_quality)
               << " decoded_compressed_bytes="
@@ -1634,6 +1667,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         try {
+            setExportThreadQos();
             return run(options);
         } catch (const std::exception& exception) {
             std::cerr << "原生 OQ101 工具发生异常: " << exception.what()

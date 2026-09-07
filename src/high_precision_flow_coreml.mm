@@ -1,3 +1,4 @@
+#include "internal/verified_model_cache.hpp"
 #include "panostitchkit/high_precision_coreml.hpp"
 #include "panostitchkit/dji_model_resource.hpp"
 
@@ -116,10 +117,11 @@ Status DjiHighPrecisionFlowModel::initialize(const std::string& directory, DjiCo
                     output.close();
                     if (!output) return Status::error(ErrorCode::io_error, "Cannot write decoded model data");
                 }
+                const auto model_root=internal::cacheVerifiedModel(decoded_root);
                 MLModelConfiguration* config = [[[MLModelConfiguration alloc] init] autorelease];
                 config.computeUnits = static_cast<MLComputeUnits>(units);
                 NSError* detail = nil;
-                NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:decoded_root.c_str()]];
+                NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_root.c_str()]];
                 next->model = [[MLModel modelWithContentsOfURL:url configuration:config error:&detail] retain];
                 if (!next->model) return error("Core ML could not load HighPrecision NNFlow model", detail);
                 auto description = next->model.modelDescription;

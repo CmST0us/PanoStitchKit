@@ -1,10 +1,14 @@
 #include "panostitchkit/pis_flow_ai_resample.hpp"
 #include "panostitchkit/seam.hpp"
+#include "internal/ai_prepare_gpu.hpp"
 namespace panostitchkit {
 Result<DjiAiPreparedImages> prepareDjiAiImages(ConstImageView first,ConstImageView second,std::size_t mw,std::size_t mh){
  if(!first.validate()||!second.validate()||first.width!=second.width||first.height!=second.height||first.format!=second.format||
    (first.format!=PixelFormat::rgba8&&first.format!=PixelFormat::bgra8)||!mw||!mh||mw>16384||mh>16384||first.width>16384||first.height>16384)
   return Status::error(ErrorCode::invalid_argument,"Invalid AI preparation images or motion grid");
+#if defined(__APPLE__)
+ return internal::prepareAiImagesGpu(first,second,mw,mh);
+#else
  std::array<Image,2> intermediate;
  // 0x4960c bypasses the cascade at exactly 4x; once entered, 0x49638
  // continues halving while the new height is >=4x. Integer sizes truncate.
@@ -24,6 +28,7 @@ Result<DjiAiPreparedImages> prepareDjiAiImages(ConstImageView first,ConstImageVi
  auto motion=resampleDjiAiImages(model.value()[0].view(),model.value()[1].view(),mw,mh,DjiAiImageResampling::gaussian_sigma_1_5);
  if(!motion)return motion.status();
  DjiAiPreparedImages output;output.model=std::move(model).value();output.motion=std::move(motion).value();output.seam=std::move(seam).value();return output;
+#endif
 }
 Result<std::array<Image,2>> prepareDjiAiSeamMasks(
     ConstImageView first, ConstImageView second,

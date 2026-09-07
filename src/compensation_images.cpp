@@ -1,5 +1,7 @@
 #include "panostitchkit/edge_compensation.hpp"
 #include <cmath>
+#include "internal/stage_profile.hpp"
+#include "internal/serial_worker.hpp"
 #include "panostitchkit/compensation_alpha.hpp"
 namespace panostitchkit {
 Result<DjiCompensationInitialization> initializeDjiCompensation(
@@ -33,12 +35,17 @@ Result<DjiCompensationInitialization> initializeDjiCompensation(
 Result<DjiCompensationAnalyzedImages> analyzeDjiCompensationImages(
  ConstImageView first,ConstImageView second,const DjiCompensationImageState& state,
  const DjiCompensationImageOptions& options){
+ internal::StageProfile profile;
  auto partial=collectDjiCompensationHistogram(first,second,options.masked_threshold,options.valid_threshold);if(!partial)return partial.status();
+ profile.mark("cpst_histogram");
  auto summary=reduceDjiCompensationHistogram(partial.value());if(!summary)return summary.status();
  auto boundary=searchDjiCompensationBoundary(summary.value(),partial.value(),first.height,options.block_width,state.centers,options.curve_alpha);if(!boundary)return boundary.status();
  auto gray=calculateDjiCompensationGrayStatistics(boundary.value().filtered,boundary.value().blocks,boundary.value().areas,options.block_width,state.current_means,0.35f);if(!gray)return gray.status();
+ profile.mark("cpst_boundary_gray");
  auto color=collectDjiCompensationColorStatistics(first,second,partial.value(),gray.value(),boundary.value().blocks);if(!color)return color.status();
+ profile.mark("cpst_color");
  auto frame=solveDjiCompensationFrame(color.value(),gray.value(),boundary.value().blocks,boundary.value().areas,state.history,boundary.value().filtered,options.render_width,options.include_dsp,options.extent,state.first_frame);if(!frame)return frame.status();
+ profile.mark("cpst_solve");
  DjiCompensationAnalyzedImages result;result.state.centers=boundary.value().blocks.centers;result.state.current_means=frame.value().output.means;
  result.state.history=frame.value().history;result.state.first_frame=false;
  result.boundary=std::move(boundary.value());result.frame=std::move(frame.value());return result;
@@ -57,12 +64,16 @@ Result<DjiAiCompensationAnalyzedSeams> analyzeDjiAiCompensationSeams(
     !std::isfinite(threshold)||threshold<0||threshold>1)
   return Status::error(ErrorCode::invalid_argument,"Invalid AI compensation seam geometry or paired state");
  const auto top=std::uint32_t((first.height-roi_height)/2);
+ internal::StageProfile profile;
  auto prepared=prepareDjiCompensationImages(first,second,top,roi_height,dsp_width,edge_options.height);
  if(!prepared)return prepared.status();
+ profile.mark("cpst_prepare");
  const auto left=prepared.value().statistics[0].view(),right=prepared.value().statistics[1].view();
  auto ordinary=analyzeDjiCompensationImages(left,right,ordinary_state,ordinary_options);
  if(!ordinary)return ordinary.status();
+ profile.mark("cpst_ordinary");
  auto edge=analyzeDjiEdgeCompensationImages(left,right,edge_state,edge_options,threshold);
+ profile.mark("cpst_edge");
  if(!edge)return edge.status();
  return DjiAiCompensationAnalyzedSeams{std::move(ordinary.value()),std::move(edge.value())};
 }
@@ -92,19 +103,17 @@ Result<DjiAiCompensationAnalyzedSeams> DjiAiCompensationAnalyzer::process(
  auto ordinary=result.value().ordinary.state;auto edge=result.value().edge.next;
  ordinary_state_=std::move(ordinary);edge_state_=std::move(edge);++frames_;return result;
 }
-Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processForRender(
- ConstImageView first,ConstImageView second,bool use_lsc){
+Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::buildRenderFrame(
+ DjiAiCompensationAnalyzedSeams analysis){
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
- auto candidate=*this;
- auto analysis=candidate.process(first,second,use_lsc);if(!analysis)return analysis.status();
  DjiCompensationAlphaOptions options;options.height=height_;options.extent_scale=ordinary_initial_.options.extent;
  auto alpha=createDjiCompensationAlphaLayout(options);if(!alpha)return alpha.status();
  DjiAiCompensationRenderFrame out;out.parameters.vertical_alpha=std::move(alpha.value().main);
  for(unsigned eye=0;eye<2;++eye){
-  out.parameters.horizontal_factors[eye]=analysis.value().ordinary.frame.output.columns.columns.render[eye];
-  out.parameters.edge_gains[eye]=analysis.value().edge.postprocessed.columns.filtered[eye];
+  out.parameters.horizontal_factors[eye]=analysis.ordinary.frame.output.columns.columns.render[eye];
+  out.parameters.edge_gains[eye]=analysis.edge.postprocessed.columns.filtered[eye];
  }
  // Getter uses separate subtract/multiply, unlike initMask's fused cap size.
  // Keep the two calculations distinct and reject an inconsistent buffer length.
@@ -113,7 +122,7 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processForRender
  if(alpha.value().caps[0].size()!=extra||alpha.value().caps[1].size()!=extra)
   return Status::error(ErrorCode::unsupported,"Native Cylinder alpha getter disagrees with cap buffer length");
  auto& cpst=out.cylinder_cpst;cpst.factor_width=width_;cpst.ext_alpha_h=static_cast<std::int32_t>(extra);
- const auto& columns=analysis.value().ordinary.frame.output.columns;
+ const auto& columns=analysis.ordinary.frame.output.columns;
  cpst.y00=columns.gains[0];cpst.cr00=columns.gains[1];cpst.cb00=columns.gains[2];
  cpst.y01=columns.gains[3];cpst.cr01=columns.gains[4];cpst.cb01=columns.gains[5];
  cpst.mean_gray00=columns.gray[0];cpst.mean_gray01=columns.gray[1];
@@ -121,7 +130,34 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processForRender
  // ai_compensateWarpedSeams 0x4ed98..0x4ed9c stores a loaded s0 as d0:
  // the upper 32 bits clear Stitcher +0x14c, so its getter omits all edge keys.
  cpst.valid=true;auto status=cpst.validate();if(!status)return status;
- out.analysis=std::move(analysis.value());*this=std::move(candidate);return out;
+ out.analysis=std::move(analysis);return out;
+}
+Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processForRender(
+ ConstImageView first,ConstImageView second,bool use_lsc){
+ auto candidate=*this;
+ auto analysis=candidate.process(first,second,use_lsc);if(!analysis)return analysis.status();
+ auto result=candidate.buildRenderFrame(std::move(analysis).value());
+ if(result)*this=std::move(candidate);return result;
+}
+Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatisticsForRender(
+ ConstImageView first,ConstImageView second,bool use_lsc){
+ if(!ready()||!first.validate()||!second.validate()||!hasAlpha(first.format)||first.format!=second.format||
+    first.width!=statisticsWidth()||second.width!=statisticsWidth()||
+    first.height!=statisticsHeight()||second.height!=statisticsHeight())
+  return Status::error(ErrorCode::invalid_argument,"Invalid prepared compensation statistics geometry");
+ auto candidate=*this;
+ auto options=edge_initial_.options;options.solver.disable_brightness_boost=use_lsc;
+ // The two analyses read the same immutable statistics and independent previous
+ // histories. Join both before committing either history, including failures.
+ static thread_local internal::SerialWorker edge_worker;
+ auto pending=edge_worker.submit([&]{return analyzeDjiEdgeCompensationImages(first,second,edge_state_,options,edge_initial_.image_difference_threshold);});
+ auto ordinary=analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);
+ auto edge=pending.get();
+ if(!ordinary)return ordinary.status();
+ if(!edge)return edge.status();
+ candidate.ordinary_state_=ordinary.value().state;candidate.edge_state_=edge.value().next;++candidate.frames_;
+ auto result=candidate.buildRenderFrame({std::move(ordinary).value(),std::move(edge).value()});
+ if(result)*this=std::move(candidate);return result;
 }
 Result<DjiAiCorrectedSeams> DjiAiCompensationAnalyzer::processAndCorrect(
  ConstImageView first,ConstImageView second,std::int32_t device_type,bool use_lsc){

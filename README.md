@@ -18,7 +18,7 @@
 构建需要 Xcode Metal 工具链、Python 3、Zlib，以及 pkg-config 可发现的 FFmpeg 开发库。
 
 ```sh
-cmake -S . -B build/sdk -DPANOSTITCHKIT_BUILD_TESTS=OFF
+cmake -S . -B build/sdk -DCMAKE_BUILD_TYPE=Release -DPANOSTITCHKIT_BUILD_TESTS=OFF
 cmake --build build/sdk --target verify-dji-resources
 cmake --build build/sdk -j 4
 cmake --install build/sdk --prefix /absolute/path/PanoStitchKit
