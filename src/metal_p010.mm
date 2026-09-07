@@ -657,6 +657,7 @@ struct MetalP010Session::Impl {
     // 两组双目输入槽允许导出器在拼接当前帧时预取下一帧。池仍然严格有界，
     // 不会随视频长度增长。
     static constexpr std::size_t kGpuDecodePoolCapacity = 4U;
+    std::size_t gpu_decode_pool_capacity = kGpuDecodePoolCapacity;
 
     struct Staging {
         id<MTLBuffer> buffer = nil;
@@ -683,14 +684,14 @@ struct MetalP010Session::Impl {
         }
 
         std::mutex mutex;
-        std::array<Slot, kGpuDecodePoolCapacity> slots;
+        std::vector<Slot> slots;
         std::size_t width = 0U;
         std::size_t height = 0U;
     };
 
     struct GpuDecodeLease {
         std::shared_ptr<GpuDecodePool> pool;
-        std::size_t slot_index = kGpuDecodePoolCapacity;
+        std::size_t slot_index = std::numeric_limits<std::size_t>::max();
 
         ~GpuDecodeLease() {
             if (pool == nullptr || slot_index >= pool->slots.size()) return;
@@ -960,6 +961,7 @@ struct MetalP010Session::Impl {
         std::shared_ptr<GpuDecodePool> replacement;
         try {
             replacement = std::make_shared<GpuDecodePool>();
+            replacement->slots.resize(gpu_decode_pool_capacity);
         } catch (const std::bad_alloc&) {
             return Status::error(ErrorCode::io_error,
                                  "无法分配 GPU decode pool 状态");
@@ -988,7 +990,7 @@ struct MetalP010Session::Impl {
             }
         }
         gpu_decode_pool = std::move(replacement);
-        gpu_decode_pool_allocation_count += kGpuDecodePoolCapacity;
+        gpu_decode_pool_allocation_count += gpu_decode_pool_capacity;
         return Status::success();
     }
 
@@ -1143,6 +1145,21 @@ Status MetalP010Session::initialize() {
     }
 }
 
+Status MetalP010Session::setGpuDecodePoolCapacity(std::size_t capacity) {
+    if (capacity < 4 || capacity > 8 || (capacity & 1))
+        return Status::error(ErrorCode::invalid_argument,
+                             "GPU decode pool capacity must be 4, 6 or 8");
+    if (!impl_)
+        impl_.reset(new (std::nothrow) Impl);
+    if (!impl_)
+        return Status::error(ErrorCode::io_error, "Cannot allocate Metal P010 session");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->gpu_decode_pool && impl_->gpu_decode_pool_capacity != capacity)
+        return Status::error(ErrorCode::invalid_argument,
+                             "Reset before changing an allocated GPU decode pool");
+    impl_->gpu_decode_pool_capacity = capacity;
+    return Status::success();
+}
 void MetalP010Session::reset() noexcept {
     if (impl_ == nullptr) return;
     @autoreleasepool {
@@ -1190,7 +1207,7 @@ MetalP010GpuInteropInfo MetalP010Session::gpuInteropInfo() const {
     if (impl_ == nullptr) return {};
     std::lock_guard<std::mutex> lock(impl_->mutex);
     MetalP010GpuInteropInfo info;
-    info.gpu_decode_pool_capacity = Impl::kGpuDecodePoolCapacity;
+    info.gpu_decode_pool_capacity = impl_->gpu_decode_pool_capacity;
     info.gpu_decode_pool_allocation_count =
         impl_->gpu_decode_pool_allocation_count;
     info.gpu_decode_count = impl_->gpu_decode_count;

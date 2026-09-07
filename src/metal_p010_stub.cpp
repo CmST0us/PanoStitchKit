@@ -77,6 +77,11 @@ Status MetalP010Session::initialize() {
         "Metal P010 原生转换只支持 Apple 平台");
 }
 
+Status MetalP010Session::setGpuDecodePoolCapacity(std::size_t capacity) {
+    if(capacity<4||capacity>8||(capacity&1))return Status::error(ErrorCode::invalid_argument,"GPU decode pool capacity must be 4, 6 or 8");
+    return Status::error(ErrorCode::unsupported,"GPU decode pool requires Apple Metal");
+}
+
 void MetalP010Session::reset() noexcept {
     if (impl_ != nullptr) {
         impl_->state = MetalP010SessionState::uninitialized;

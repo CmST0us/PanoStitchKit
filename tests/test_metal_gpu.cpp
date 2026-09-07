@@ -474,6 +474,16 @@ void testGpuNativeTextureChain() {
             session.cachedTextureCount() == full_bgra_pool_texture_count,
         "BGRA output lease 释放后没有原槽复用，或发生额外分配");
     reused_ai_output = {};
+    require(!session.setNativeBgraPoolCapacity(4U), "已初始化 BGRA 池允许变更容量");
+    panostitchkit::MetalGpuSession lookahead_session;
+    require(!lookahead_session.setNativeBgraPoolCapacity(5U), "非法 BGRA 容量没有拒绝");
+    require(lookahead_session.setNativeBgraPoolCapacity(4U).ok() && lookahead_session.initialize().ok(), "初始化四槽 BGRA 池失败");
+    std::vector<panostitchkit::MetalBgra8UnormFrame> held_bgra;
+    for (std::size_t i = 0; i < 4U; ++i)
+        held_bgra.push_back(take(lookahead_session.acquireMetalBgra8UnormFrame(width, 4U), "取得四槽 BGRA 帧"));
+    require(!lookahead_session.acquireMetalBgra8UnormFrame(width, 4U), "第五张 BGRA 没有有界失败");
+    lookahead_session.reset();
+    for (const auto& frame : held_bgra) require(frame.valid(), "四槽 BGRA reset 破坏 lease");
 
     session.resetTransferCounters();
     auto native_cylinder_first = take(

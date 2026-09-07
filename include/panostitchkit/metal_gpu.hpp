@@ -62,6 +62,10 @@ public:
     // 建立 Metal 设备、命令队列并编译 SDK kernel library。已经 ready 时为
     // 幂等操作，不会重新编译；失败后可先 reset() 再重试。
     Status initialize();
+
+    // Configure before initialize (or after reset). Default 3; 4 permits two
+    // concurrent PanoRect pairs. Capacity stays bounded; live slots never expand.
+    Status setNativeBgraPoolCapacity(std::size_t capacity);
     void reset() noexcept;
 
     // 只释放空闲的跨帧纹理，保留 device、queue、library 和 pipeline cache；
@@ -113,7 +117,7 @@ public:
 
     // GPU-native PanoRect MRT。两眼直接采样 GPU RGBA16Float，upper/lower
     // 以带 lease 的 BGRA8Unorm GPU frame 返回，不做 seam 行 CPU 读回。
-    // BGRA 池固定三个槽，供 upper/lower 和随后 AiSep output 同时存活；槽满时
+    // BGRA 池默认三个槽，可在初始化前配置为四槽；槽满时
     // 失败闭合，不覆盖仍在使用的纹理，也不临时扩容。masks_are_immutable=true
     // 仅用于 initialize 后绝不再修改的资源，可跳过逐帧全量内容比较；普通调用
     // 保持 false，以继续检测同一 vector 的原地修改。
@@ -129,7 +133,7 @@ public:
         const MetalRgba16FloatFrame& slave,
         bool masks_are_immutable = false);
 
-    // 从与本会话相同的 device 和三槽 BGRA 池取得一张未初始化的
+    // 从与本会话相同的 device 和有界 BGRA 池取得一张未初始化的
     // ShaderRead|ShaderWrite|RenderTarget 纹理。主要作为 PISFlowAi-Sep
     // stitchMetal() 的 output；调用方必须等 GPU producer 写完后再消费。
     Result<MetalBgra8UnormFrame> acquireMetalBgra8UnormFrame(

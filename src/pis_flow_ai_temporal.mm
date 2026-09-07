@@ -2,10 +2,12 @@
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "internal/ai_metal_cache.hpp"
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <array>
 namespace panostitchkit {
 namespace {
 constexpr const char* source =
@@ -32,23 +34,52 @@ struct DjiAiFusedTemporalFilter::Impl {
     std::size_t frames=0;
     ~Impl(){[ema release];[motion release];[queue release];[device release];}
 };
-Result<std::vector<float>> packDjiAiCoreMlInput(ConstImageView input) {
+static Result<std::vector<float>> packDjiAiCoreMlInputGpu(ConstImageView input) {
     if(!input.validate()||input.width!=960||input.height!=96||
        (input.format!=PixelFormat::rgba8&&input.format!=PixelFormat::bgra8))
         return Status::error(ErrorCode::invalid_argument,"Model packing requires a 960x96 RGBA8/BGRA8 image");
     @autoreleasepool {
         auto device=[MTLCreateSystemDefaultDevice() autorelease];if(!device)return failure("Metal unavailable");
-        auto queue=[[device newCommandQueue]autorelease];NSError*error=nil;
+        auto queue=internal::aiMetalQueue(device);NSError*error=nil;
         auto options=[[[MTLCompileOptions alloc]init]autorelease];options.languageVersion=MTLLanguageVersion2_2;
-        auto library=[[device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error]autorelease];if(!library)return failure("Packing kernel compilation failed");
-        auto function=[[library newFunctionWithName:@"pano_ai_pack"]autorelease];auto pipeline=[[device newComputePipelineStateWithFunction:function error:&error]autorelease];if(!queue||!pipeline)return failure("Packing pipeline unavailable");
+        auto library=internal::aiMetalLibrary(device,source,options,&error);if(!library)return failure("Packing kernel compilation failed");
+        auto function=internal::aiMetalFunction(library,@"pano_ai_pack");auto pipeline=internal::aiMetalCompute(device,library,function,&error);if(!queue||!pipeline)return failure("Packing pipeline unavailable");
         auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:input.format==PixelFormat::bgra8?MTLPixelFormatBGRA8Unorm:MTLPixelFormatRGBA8Unorm width:960 height:96 mipmapped:NO];descriptor.storageMode=MTLStorageModeShared;descriptor.usage=MTLTextureUsageShaderRead;
-        auto texture=[[device newTextureWithDescriptor:descriptor]autorelease];
+        auto texture=internal::aiMetalTexture(device,descriptor,__FILE__,__LINE__,0);
         std::vector<float> output(960*96*3);auto buffer=[[device newBufferWithLength:output.size()*sizeof(float) options:MTLResourceStorageModeShared]autorelease];if(!texture||!buffer)return failure("Packing allocation failed");
         [texture replaceRegion:MTLRegionMake2D(0,0,960,96) mipmapLevel:0 withBytes:input.data bytesPerRow:input.row_stride];
         auto command=[queue commandBuffer];auto encoder=[command computeCommandEncoder];if(!command||!encoder)return failure("Packing command failed");
         [encoder setComputePipelineState:pipeline];[encoder setTexture:texture atIndex:0];[encoder setBuffer:buffer offset:0 atIndex:2];[encoder dispatchThreads:MTLSizeMake(960,96,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];[encoder endEncoding];[command commit];[command waitUntilCompleted];if(command.status!=MTLCommandBufferStatusCompleted)return failure("Packing execution failed");
         std::memcpy(output.data(),buffer.contents,output.size()*sizeof(float));return output;
+    }
+}
+Result<std::vector<float>> packDjiAiCoreMlInput(ConstImageView input) {
+    if(!input.validate()||input.width!=960||input.height!=96||
+       (input.format!=PixelFormat::rgba8&&input.format!=PixelFormat::bgra8))
+        return Status::error(ErrorCode::invalid_argument,"Model packing requires a 960x96 RGBA8/BGRA8 image");
+    @autoreleasepool {
+    // UNORM8 read * 255 is a pure function of one byte. Learn all 256 exact
+    // float bit patterns from the unchanged Metal kernel once per thread and
+    // channel order, then use that table without per-image GPU round trips.
+    struct Normalization { id<MTLDevice> device=nil;std::array<float,256> values{};~Normalization(){[device release];} };
+    static thread_local std::array<Normalization,2> tables;
+    auto& table=tables[input.format==PixelFormat::bgra8];
+    auto device=[MTLCreateSystemDefaultDevice() autorelease];if(!device)return failure("Metal unavailable");
+    const bool cached=table.device==device;
+    if(!cached){
+        Image ramp;ramp.width=960;ramp.height=96;ramp.row_stride=960*4;ramp.format=input.format;ramp.pixels.resize(ramp.row_stride*ramp.height,255);
+        for(unsigned v=0;v<256;++v)for(unsigned c=0;c<3;++c)ramp.pixels[v*4+c]=v;
+        auto packed=packDjiAiCoreMlInputGpu(ramp.view());if(!packed)return packed.status();
+        std::copy_n(packed.value().data(),256,table.values.begin());[table.device release];table.device=[device retain];
+    }
+    constexpr std::size_t plane=960*96;
+    std::vector<float> output(plane*3);
+    const unsigned red=input.format==PixelFormat::bgra8?2:0,blue=2-red;
+    for(std::size_t y=0;y<96;++y)for(std::size_t x=0;x<960;++x){
+        const auto* pixel=input.data+y*input.row_stride+x*4;const auto i=y*960+x;
+        if(pixel[3]>127){output[i]=table.values[pixel[red]];output[i+plane]=table.values[pixel[1]];output[i+plane*2]=table.values[pixel[blue]];}
+    }
+    return output;
     }
 }
 Result<FlowField> resizeDjiAiFlow(const FlowField& flow,std::size_t w,std::size_t h,float sx,float sy) {
@@ -59,12 +90,12 @@ Result<FlowField> resizeDjiAiFlow(const FlowField& flow,std::size_t w,std::size_
         if(!std::isfinite(flow.values[y*flow.row_stride+x]))return Status::error(ErrorCode::invalid_argument,"Nonfinite resize input");
     @autoreleasepool {
         auto device=[MTLCreateSystemDefaultDevice() autorelease];if(!device)return failure("Metal unavailable");
-        auto queue=[[device newCommandQueue] autorelease];NSError*error=nil;
+        auto queue=internal::aiMetalQueue(device);NSError*error=nil;
         auto options=[[[MTLCompileOptions alloc]init]autorelease];options.languageVersion=MTLLanguageVersion2_2;
-        auto library=[[device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error]autorelease];if(!library)return failure("Resize kernel compilation failed");
-        auto function=[[library newFunctionWithName:@"pano_ai_resize"]autorelease];auto pipeline=[[device newComputePipelineStateWithFunction:function error:&error]autorelease];if(!queue||!pipeline)return failure("Resize pipeline unavailable");
+        auto library=internal::aiMetalLibrary(device,source,options,&error);if(!library)return failure("Resize kernel compilation failed");
+        auto function=internal::aiMetalFunction(library,@"pano_ai_resize");auto pipeline=internal::aiMetalCompute(device,library,function,&error);if(!queue||!pipeline)return failure("Resize pipeline unavailable");
         Textures textures;
-        for(unsigned i=0;i<2;++i){auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:i?w:flow.width height:i?h:flow.height mipmapped:NO];descriptor.storageMode=MTLStorageModeShared;descriptor.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;textures.items[i]=[device newTextureWithDescriptor:descriptor];if(!textures.items[i])return failure("Resize texture allocation failed");}
+        for(unsigned i=0;i<2;++i){auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:i?w:flow.width height:i?h:flow.height mipmapped:NO];descriptor.storageMode=MTLStorageModeShared;descriptor.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;textures.items[i]=[internal::aiMetalTexture(device,descriptor,__FILE__,__LINE__,i) retain];if(!textures.items[i])return failure("Resize texture allocation failed");}
         std::vector<float> input(flow.width*flow.height*4,0),output(w*h*4);
         for(std::size_t y=0;y<flow.height;++y)for(std::size_t x=0;x<flow.width;++x)for(unsigned c=0;c<2;++c)input[(y*flow.width+x)*4+c]=flow.values[y*flow.row_stride+x*2+c];
         [textures.items[0] replaceRegion:MTLRegionMake2D(0,0,flow.width,flow.height) mipmapLevel:0 withBytes:input.data() bytesPerRow:flow.width*16];
@@ -87,7 +118,7 @@ Result<FlowField> finishDjiAiFusedFlow(const FlowField& flow) {
     @autoreleasepool {
         id<MTLDevice> device=[MTLCreateSystemDefaultDevice() autorelease];
         if(!device) return failure("Metal device unavailable");
-        id<MTLCommandQueue> queue=[[device newCommandQueue] autorelease];
+        id<MTLCommandQueue> queue=internal::aiMetalQueue(device);
         float weights[25];std::fill_n(weights,25,0.04f);
         auto box=[[[MPSImageConvolution alloc] initWithDevice:device kernelWidth:5 kernelHeight:5 weights:weights] autorelease];
         box.edgeMode=MPSImageEdgeModeClamp;
@@ -95,7 +126,7 @@ Result<FlowField> finishDjiAiFusedFlow(const FlowField& flow) {
         Textures textures;
         auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:w height:h mipmapped:NO];
         descriptor.storageMode=MTLStorageModeShared;descriptor.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
-        for(unsigned i=0;i<2;++i) textures.items[i]=[device newTextureWithDescriptor:descriptor];
+        for(unsigned i=0;i<2;++i) textures.items[i]=[internal::aiMetalTexture(device,descriptor,__FILE__,__LINE__,i) retain];
         if(!queue||!box||!textures.items[0]||!textures.items[1]) return failure("Postprocessing allocation failed");
         std::vector<float> rgba(w*h*4,0);
         for(std::size_t y=0;y<h;++y)for(std::size_t x=0;x<w;++x)for(unsigned c=0;c<2;++c)
@@ -178,7 +209,7 @@ Result<FlowField> DjiAiFusedTemporalFilter::process(ConstImageView first,ConstIm
             MTLPixelFormat format=i<4?(first.format==PixelFormat::bgra8?MTLPixelFormatBGRA8Unorm:MTLPixelFormatRGBA8Unorm):(i<6?MTLPixelFormatR32Float:MTLPixelFormatRGBA32Float);
             auto descriptor=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
             descriptor.storageMode=MTLStorageModeShared;descriptor.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
-            textures.items[i]=[state.device newTextureWithDescriptor:descriptor];
+            textures.items[i]=[internal::aiMetalTexture(state.device,descriptor,__FILE__,__LINE__,i) retain];
             if(!textures.items[i])return failure("Temporal texture allocation failed");
         }
         ConstImageView views[]={first,second,state.frames?state.first.view():first,state.frames?state.second.view():second};

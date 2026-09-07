@@ -253,6 +253,11 @@ public:
  // Includes the full-height native vertical weights and interleaved render
  // buffers. Failures preserve both histories, as with process().
  Result<DjiAiCompensationRenderFrame> processForRender(ConstImageView first,ConstImageView second,bool use_lsc=false);
+ // Advanced GPU integration: inputs must be the native cropped + Gaussian
+ // statistics images at statisticsWidth()/statisticsHeight(), not full seams.
+ Result<DjiAiCompensationRenderFrame> processStatisticsForRender(ConstImageView first,ConstImageView second,bool use_lsc=false);
+ std::size_t statisticsWidth() const noexcept {return ordinary_initial_.dsp_width;}
+ std::size_t statisticsHeight() const noexcept {return edge_initial_.options.height;}
  // Applies the native two-output AI correction shader before seam blending.
  // A correction failure also preserves both histories and frame count.
  Result<DjiAiCorrectedSeams> processAndCorrect(ConstImageView first,ConstImageView second,std::int32_t device_type,bool use_lsc=false);
@@ -267,6 +272,7 @@ public:
  std::size_t frameCount() const noexcept {return frames_;}
  std::size_t roiHeight() const noexcept {return roi_height_;}
 private:
+ Result<DjiAiCompensationRenderFrame> buildRenderFrame(DjiAiCompensationAnalyzedSeams analysis);
  std::size_t width_=0,height_=0,roi_height_=0,frames_=0;
  DjiCompensationInitialization ordinary_initial_;
  DjiEdgeCompensationInitialization edge_initial_;

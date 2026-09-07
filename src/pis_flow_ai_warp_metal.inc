@@ -119,4 +119,10 @@ fragment Pair pano_ai_compensate_separate(Raster in [[stage_in]],texture2d<float
  }
  return out;
 }
+kernel void pano_ai_boundaries(texture2d<float,access::read> upper [[texture(0)]],texture2d<float,access::read> lower [[texture(1)]],device int* left [[buffer(0)]],device int* right [[buffer(1)]],uint x [[thread_position_in_grid]]) {
+ if(x>=upper.get_width())return;
+ int h=int(upper.get_height());left[x]=h-1;right[x]=0;
+ for(int y=h-1;y>=0;--y)if(lower.read(uint2(x,y)).a<.99f){right[x]=y+1;break;}
+ for(int y=0;y<h;++y)if(upper.read(uint2(x,y)).a<.99f){left[x]=max(y-1,0);break;}
+}
 )METAL"

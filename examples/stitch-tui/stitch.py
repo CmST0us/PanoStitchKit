@@ -97,6 +97,8 @@ def export(args, screen=None):
         command = [str(args.binary), str(args.input), str(partial), "--backend", "source",
                    "--resources", str(args.resources), "--progress-every", "1"]
         command += ["--frames", str(args.frames)] if args.frames else ["--all-frames"]
+        if args.encoder_speed_priority:
+            command.append("--encoder-speed-priority")
         if args.high_precision:
             command.append("--high-precision")
         messages = queue.Queue(maxsize=256)
@@ -176,6 +178,7 @@ def arguments(argv=None):
     parser.add_argument("--binary", type=Path, default=ROOT / "build/sdk/pano_stitch_dji_osv_main10")
     parser.add_argument("--resources", type=Path, default=ROOT / "resources/dji-studio/1.2.11-build28782")
     parser.add_argument("--high-precision", action="store_true")
+    parser.add_argument("--encoder-speed-priority", action="store_true", help="显式启用编码速度优先；可能改变压缩画质，拼接算法和分辨率不变")
     parser.add_argument("--frames", type=positive, help="仅导出前 N 帧；默认完整视频")
     parser.add_argument("--overwrite", action="store_true", help="成功后替换已有输出")
     parser.add_argument("--no-tui", action="store_true", help="文本进度，适用于重定向或 CI")

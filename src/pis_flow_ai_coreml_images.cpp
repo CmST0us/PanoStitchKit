@@ -5,6 +5,8 @@ Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predictImages(ConstIma
     if(first.format!=second.format)return Status::error(ErrorCode::invalid_argument,"Model images must have matching formats");
     auto a=packDjiAiCoreMlInput(first);if(!a)return a.status();
     auto b=packDjiAiCoreMlInput(second);if(!b)return b.status();
-    return predict(a.value(),b.value());
+    // Packing validated both images and maps bytes to finite [0,255] tensors
+    // of the exact model shape. Avoid rescanning 552,960 trusted float values.
+    return predictValidated(a.value(),b.value());
 }
 }

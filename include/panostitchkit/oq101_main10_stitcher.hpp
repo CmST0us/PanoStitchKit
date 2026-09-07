@@ -14,6 +14,14 @@
 
 namespace panostitchkit {
 
+// Owning input for one-frame lookahead. An announced frame must be consumed
+// next with these same textures; retaining the object preserves pool leases.
+// Do not modify the announced input object or texture contents until consumed.
+struct DjiOq101Main10GpuInput {
+    std::size_t frame_index=0;
+    MetalRgba16FloatFrame slave,master;
+};
+
 // OQ101 ordinary AI 默认使用 1.2.11 源码后端、系统 Core ML 和源码补偿。
 // mnn/studio 是显式选择的旧版私有 Host 对照路径，需要 DJI Studio。
 enum class DjiOq101Main10AiBackend : std::int32_t {
@@ -21,7 +29,7 @@ enum class DjiOq101Main10AiBackend : std::int32_t {
     studio = 1,
     // 1.2.11 source Core ML route; explicit snapshot resource_root required.
     // GPU/P010 entries keep raw/final surfaces on GPU; source NN currently
-    // reads back two overlap images and uploads one stitched seam.
+    // keeps ordinary NN overlap images and stitched seams GPU-resident.
     source = 2,
 };
 
@@ -172,8 +180,8 @@ public:
     // GPU 常驻入口。只允许 initialize(compute_backend=metal) 的实例调用；两眼
     // 必须是同一物理 Metal device 上的 RGBA16Float ShaderRead frame。PanoRect
     // 和 fused Cylinder→Global 直接消费原生纹理，最终返回 GPU frame。
-    // 私有 mnn/studio 路径的中间 seam 保持在 GPU；source 当前对重叠区
-    // 执行两次 BGRA 读回及一次上传，并通过诊断计数报告。两条路径都不在
+    // 普通 source NN 和私有对照路径的中间 seam 保持在 GPU；高精度 source
+    // 对重叠区执行两次 BGRA 读回及一次上传。两条路径都不在
     // 主链上传完整鱼眼或读回最终全景。CPST 和 flow 范围作为诊断返回。
     Result<DjiOq101Main10GpuFrameResult> processGpuFrame(
         std::size_t frame_index,
@@ -190,7 +198,17 @@ public:
         const MetalRgba16FloatFrame& master,
         MetalP010Session& p010_session,
         const VideoToolboxHevcEncoder& encoder);
-
+    // Ordinary source NN only. Prepares the announced next frame while the
+    // current frame is rendered. Errors/reset/destruction join pending work.
+    Result<DjiOq101Main10GpuP010FrameResult>
+    processGpuFrameToEncoderP010(std::size_t frame_index, const MetalRgba16FloatFrame &slave,
+                                 const MetalRgba16FloatFrame &master, MetalP010Session &p010_session,
+                                 const VideoToolboxHevcEncoder &encoder,
+                                 std::shared_ptr<const DjiOq101Main10GpuInput> next);
+    Result<DjiOq101Main10GpuFrameResult>
+    processGpuFrame(std::size_t frame_index, const MetalRgba16FloatFrame &slave,
+                    const MetalRgba16FloatFrame &master,
+                    std::shared_ptr<const DjiOq101Main10GpuInput> next);
     void reset() noexcept;
     DjiOq101Main10StitcherState state() const noexcept;
     DjiOq101Main10StitcherConfiguration configuration() const noexcept;

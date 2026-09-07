@@ -2,6 +2,7 @@
 
 #include "panostitchkit/dng_metadata.hpp"
 #include "panostitchkit/eis_rotation.hpp"
+#include "parallel_for_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -686,7 +687,8 @@ Status fillCameraCoordinates(
     const DjiEisMatrix4 identity = identityMatrix4();
     const double focal_scale = focalTemperatureScale(
         camera.intrinsic, camera.effective_sensor_temperature);
-    for (std::size_t row = begin_row; row < end_row; ++row) {
+    const auto fill_rows=[&](std::size_t first,std::size_t last) {
+    for (std::size_t row = first+begin_row; row < last+begin_row; ++row) {
         for (std::size_t column = 0; column < width; ++column) {
             const std::size_t index = row * width + column;
             const std::int32_t rotation_index =
@@ -709,6 +711,11 @@ Status fillCameraCoordinates(
             }
         }
     }
+    };
+    if ((end_row-begin_row)*width>=4096)
+        internal::parallelForRows(end_row-begin_row,fill_rows);
+    else
+        fill_rows(0,end_row-begin_row);
     return Status::success();
 }
 
@@ -1649,12 +1656,24 @@ static Result<DjiEisDualCameraCpuMesh> buildCpuMesh(
         return slave_status;
     }
 
-    auto rays = buildDjiEisDualCameraPanoRays(
-        options.grid_width,
-        options.grid_height,
-        options.pano_lens_type);
-    if (!rays) {
-        return rays.status();
+    // Projection rays depend only on the grid and lens mapping, never on the
+    // frame's rotations or temperature. Reuse them across rolling iterations.
+    struct RayCache {
+        std::size_t width=0,height=0;std::int32_t lens=-1;
+        DjiEisDualCameraPanoRays rays;
+    };
+    static thread_local RayCache cache;
+    DjiEisDualCameraPanoRays uncached;
+    const DjiEisDualCameraPanoRays* rays=nullptr;
+    if(cache.width==options.grid_width&&cache.height==options.grid_height&&cache.lens==options.pano_lens_type){
+        rays=&cache.rays;
+    } else {
+        auto built=buildDjiEisDualCameraPanoRays(options.grid_width,options.grid_height,options.pano_lens_type);
+        if(!built)return built.status();
+        if(count<=262144){
+            cache.width=options.grid_width;cache.height=options.grid_height;cache.lens=options.pano_lens_type;
+            cache.rays=std::move(built).value();rays=&cache.rays;
+        } else {uncached=std::move(built).value();rays=&uncached;}
     }
 
     DjiEisDualCameraCpuMesh output;
@@ -1676,7 +1695,7 @@ static Result<DjiEisDualCameraCpuMesh> buildCpuMesh(
     const double sensor_height_minus_one = static_cast<double>(
         static_cast<float>(options.sensor_height - 1U));
     Status status = fillCameraCoordinates(
-        rays.value().master, options.grid_width,
+        rays->master, options.grid_width,
         full_static_rows ? 0U : output.master_row_begin, output.master_row_end,
         sensor_width_minus_one, sensor_height_minus_one,
         options.camera_lens_type, master, output.master);
@@ -1684,7 +1703,7 @@ static Result<DjiEisDualCameraCpuMesh> buildCpuMesh(
         return status;
     }
     status = fillCameraCoordinates(
-        rays.value().slave, options.grid_width,
+        rays->slave, options.grid_width,
         output.slave_row_begin, full_static_rows ? options.grid_height : output.slave_row_end,
         sensor_width_minus_one, sensor_height_minus_one,
         options.camera_lens_type, slave, output.slave);

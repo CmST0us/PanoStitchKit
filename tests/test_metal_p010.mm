@@ -782,6 +782,21 @@ void testGpuNativeFramePoolAndRoundTrip() {
                      take(survivor.copyToCpu(), "跨 reset GPU frame readback"),
                      "GPU frame owner/lease 生命周期");
     survivor = {};
+
+    require(!session.setGpuDecodePoolCapacity(5U), "不合法池容量没有拒绝");
+    require(session.setGpuDecodePoolCapacity(6U).ok(), "配置三组双目输入池失败");
+    require(session.initialize().ok(), "重建六槽 GPU 会话失败");
+    std::vector<panostitchkit::MetalRgba16FloatFrame> held;
+    for (std::size_t i = 0; i < 6U; ++i)
+        held.push_back(take(session.convertP010Bt709LimitedToGpuRgba16Float(first_native), "租用六槽 GPU 池"));
+    require(session.gpuInteropInfo().gpu_decode_pool_allocated_slots == 6U &&
+                session.gpuInteropInfo().gpu_decode_pool_leased_slots == 6U,
+            "六槽池分配或 lease 计数错误");
+    require(!session.convertP010Bt709LimitedToGpuRgba16Float(first_native), "第七张纹理没有有界失败");
+    require(!session.setGpuDecodePoolCapacity(4U), "已分配池被重新配置");
+    session.reset();
+    compareHalfExact(first_oracle, take(held.front().copyToCpu(), "六槽池跨 reset readback"), "六槽池生命周期");
+    held.clear();
 }
 
 void testGpuNativeBridgeValidation() {

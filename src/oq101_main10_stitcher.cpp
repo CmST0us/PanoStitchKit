@@ -1,5 +1,7 @@
 #include "panostitchkit/oq101_main10_stitcher.hpp"
 
+#include "internal/stage_profile.hpp"
+#include "internal/serial_worker.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -415,10 +417,11 @@ public:
     Result<DjiOq101Main10GpuFrameResult> processGpuFrame(
         std::size_t frame_index,
         const MetalRgba16FloatFrame& slave,
-        const MetalRgba16FloatFrame& master) {
+        const MetalRgba16FloatFrame& master,
+        std::shared_ptr<const DjiOq101Main10GpuInput> lookahead_input = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         try {
-            return processGpuFrameUnlocked(frame_index, slave, master);
+            return processGpuFrameUnlocked(frame_index, slave, master, lookahead_input);
         } catch (const std::exception& exception) {
             if (state_ == DjiOq101Main10StitcherState::ready) {
                 return failFrameUnlocked(
@@ -452,11 +455,12 @@ public:
         const MetalRgba16FloatFrame& slave,
         const MetalRgba16FloatFrame& master,
         MetalP010Session& p010_session,
-        const VideoToolboxHevcEncoder& encoder) {
+        const VideoToolboxHevcEncoder& encoder,
+        std::shared_ptr<const DjiOq101Main10GpuInput> lookahead_input = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         try {
             return processGpuFrameToEncoderP010Unlocked(
-                frame_index, slave, master, p010_session, encoder);
+                frame_index, slave, master, p010_session, encoder, lookahead_input);
         } catch (const std::exception& exception) {
             if (state_ == DjiOq101Main10StitcherState::ready) {
                 return failFrameUnlocked(
@@ -618,6 +622,9 @@ private:
 
         if (configuration_.compute_backend ==
             DjiOq101Main10ComputeBackend::metal) {
+            const Status pool_status = metal_session_.setNativeBgraPoolCapacity(
+                configuration_.ai_backend == DjiOq101Main10AiBackend::source && !configuration_.high_precision ? 4U : 3U);
+            if (!pool_status) return failInitializationUnlocked(pool_status);
             const Status metal_status = metal_session_.initialize();
             if (!metal_status) {
                 return failInitializationUnlocked(withContext(
@@ -658,8 +665,12 @@ private:
                     product.metrics = std::move(metrics).value();
                     return product;
                 }
-                auto result=source_ai_.process(upper,lower);if(!result)return result.status();
-                auto& frame=result.value();auto& flow=frame.estimate.flow;
+                auto result=source_ai_.processForRenderer(upper,lower);if(!result)return result.status();
+                return validateSourceAiFrameUnlocked(result.value(),input_height);
+    }
+    Result<Oq101ValidatedSeamProduct> validateSourceAiFrameUnlocked(DjiAiStitchedOverlap& frame,std::size_t input_height){
+                auto& flow=frame.estimate.flow;
+
                 if(!flow.validate())return flow.validate();
                 float low=std::numeric_limits<float>::infinity(),high=-low;
                 for(float value:flow.values){if(!std::isfinite(value))return Status::error(ErrorCode::invalid_format,"Nonfinite source AI flow");low=std::min(low,value);high=std::max(high,value);}
@@ -672,43 +683,28 @@ private:
                 Oq101ValidatedSeamProduct product;product.cpu_seam=std::move(frame.blended.image);product.cylinder_cpst=std::move(frame.blended.compensation.cylinder_cpst);product.metrics=std::move(metrics.value());return product;
     }
 
-    template <typename FrameResult,
-              typename ValidateInputs,
-              typename RenderViews,
-              typename ProcessSeam,
-              typename RenderFinal>
-    Result<FrameResult> processFramePipelineUnlocked(
-        std::size_t frame_index,
-        bool gpu_native_input_output,
-        ValidateInputs&& validate_inputs,
-        RenderViews&& render_views,
-        ProcessSeam&& process_seam,
-        RenderFinal&& render_final) {
-        if (state_ != DjiOq101Main10StitcherState::ready) {
-            return Status::error(
-                ErrorCode::unsupported,
-                "OQ101 Stitcher 未处于 ready；失败后必须 reset()+initialize()");
-        }
-        if (frame_index != next_frame_index_) {
-            return failFrameUnlocked(
-                frame_index,
-                Status::error(
-                    ErrorCode::invalid_argument,
-                    "frame_index 必须与 nextFrameIndex() 严格一致"));
-        }
-        if (frame_index >= metadata_.imu_frames.size()) {
-            return failFrameUnlocked(
-                frame_index,
-                Status::error(ErrorCode::out_of_bounds,
-                              "帧索引超过 OSV 元数据帧数"));
-        }
-        const Status input_status = validate_inputs();
-        if (!input_status) return failFrameUnlocked(frame_index, input_status);
-        if (configuration_.compute_backend ==
-            DjiOq101Main10ComputeBackend::metal) {
-            metal_session_.resetTransferCounters();
-        }
-
+    struct PreparedGeometry {
+        DjiEisDualCameraCpuMesh mesh;
+        DjiEisRuntimeFrameMatrices matrices;
+        std::uint64_t signature=0;
+    };
+    struct PreparedAiFrame {
+        PreparedGeometry geometry;
+        DjiPanoRectMetalBgra8Pair views;
+        DjiAiFlowFrame estimate;
+    };
+    Result<PreparedAiFrame> prepareAiFrameUnlocked(const DjiOq101Main10GpuInput& input){
+        if(input.frame_index>=metadata_.imu_frames.size()||!input.slave.valid()||!input.master.valid()||
+           input.slave.width()!=configuration_.input_width||input.master.width()!=configuration_.input_width||
+           input.slave.height()!=configuration_.input_height||input.master.height()!=configuration_.input_height)
+            return Status::error(ErrorCode::invalid_argument,"Invalid lookahead input");
+        auto geometry=prepareGeometryUnlocked(input.frame_index);if(!geometry)return geometry.status();
+        auto views=metal_session_.renderDjiPanoRectMetalBgra8Rows(geometry.value().mesh,masks_,configuration_.seam_width,configuration_.seam_width/2U,configuration_.seam_first_row,configuration_.seam_height,input.master,input.slave,true);
+        if(!views)return views.status();
+        auto estimate=source_ai_.estimateGpu(views.value().upper,views.value().lower);if(!estimate)return estimate.status();
+        return PreparedAiFrame{std::move(geometry).value(),std::move(views).value(),std::move(estimate).value()};
+    }
+    Result<PreparedGeometry> prepareGeometryUnlocked(std::size_t frame_index){
         const auto* previous = frame_index == 0U
             ? nullptr
             : &metadata_.imu_frames[frame_index - 1U];
@@ -720,10 +716,7 @@ private:
             metadata_, metadata_.imu_frames[frame_index], rolling_rotation_options_, previous,
             following);
         if (!slice_rotations) {
-            return failFrameUnlocked(
-                frame_index,
-                withContext(slice_rotations.status(),
-                            "构造正式 rolling 切片旋转失败"));
+            return withContext(slice_rotations.status(),"构造正式 rolling 切片旋转失败");
         }
 
         DjiEisCpuCameraParameters master_parameters = base_cameras_.master;
@@ -751,28 +744,70 @@ private:
             rolling_state_, mesh_options_, master_parameters,
             slave_parameters, 0, 0, rolling_index_options_);
         if (!rolling_mesh) {
-            return failFrameUnlocked(
-                frame_index,
-                withContext(rolling_mesh.status(),
-                            "执行三轮 rolling mesh 失败"));
+            return withContext(rolling_mesh.status(),"执行三轮 rolling mesh 失败");
         }
         const std::uint64_t current_mesh_signature =
             meshSignature(rolling_mesh.value());
 
         auto global_matrices = eis_stabilizer_.matrices(metadata_, frame_index);
         if (!global_matrices) {
+            return withContext(global_matrices.status(),"执行本地 Direction/EIS D/E 算法失败");
+        }
+        return PreparedGeometry{std::move(rolling_mesh).value(),std::move(global_matrices).value(),current_mesh_signature};
+    }
+
+    template <typename FrameResult,
+              typename ValidateInputs,
+              typename RenderViews,
+              typename ProcessSeam,
+              typename RenderFinal, typename PrepareGeometry>
+    Result<FrameResult> processFramePipelineUnlocked(
+        std::size_t frame_index,
+        bool gpu_native_input_output,
+        ValidateInputs&& validate_inputs,
+        RenderViews&& render_views,
+        ProcessSeam&& process_seam,
+        RenderFinal&& render_final, PrepareGeometry&& prepare_geometry) {
+        internal::StageProfile profile;
+        if (state_ != DjiOq101Main10StitcherState::ready) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "OQ101 Stitcher 未处于 ready；失败后必须 reset()+initialize()");
+        }
+        if (frame_index != next_frame_index_) {
             return failFrameUnlocked(
                 frame_index,
-                withContext(global_matrices.status(),
-                            "执行本地 Direction/EIS D/E 算法失败"));
+                Status::error(
+                    ErrorCode::invalid_argument,
+                    "frame_index 必须与 nextFrameIndex() 严格一致"));
         }
+        if (frame_index >= metadata_.imu_frames.size()) {
+            return failFrameUnlocked(
+                frame_index,
+                Status::error(ErrorCode::out_of_bounds,
+                              "帧索引超过 OSV 元数据帧数"));
+        }
+        const Status input_status = validate_inputs();
+        if (!input_status) return failFrameUnlocked(frame_index, input_status);
+        if (configuration_.compute_backend ==
+            DjiOq101Main10ComputeBackend::metal) {
+            metal_session_.resetTransferCounters();
+        }
+
+        auto geometry=prepare_geometry(frame_index);
+        if(!geometry)return failFrameUnlocked(frame_index,geometry.status());
+        Result<DjiEisDualCameraCpuMesh> rolling_mesh(std::move(geometry.value().mesh));
+        Result<DjiEisRuntimeFrameMatrices> global_matrices(std::move(geometry.value().matrices));
+        const auto current_mesh_signature=geometry.value().signature;
         const auto& studio_view =
             global_matrices.value().studio_view.row_major;
         const double global_delta = first_global_matrix_
             ? matrixDifference(*first_global_matrix_, studio_view)
             : 0.0;
 
+        profile.mark("rolling_and_eis");
         auto views = render_views(rolling_mesh.value());
+        profile.mark("pano_rect");
         if (!views) {
             return failFrameUnlocked(
                 frame_index,
@@ -780,6 +815,7 @@ private:
                             "渲染 ordinary PanoRect half→BGRA8 MRT 失败"));
         }
         auto seam_product = process_seam(views.value());
+        profile.mark("seam");
         if (!seam_product) {
             return failFrameUnlocked(
                 frame_index,
@@ -813,6 +849,7 @@ private:
         auto stabilized = render_final(
             rolling_mesh.value(), product, cylinder_cpst,
             global_rotation.value(), cylinder_options);
+        profile.mark("cylinder_global");
         if (!stabilized) {
             return failFrameUnlocked(
                 frame_index,
@@ -829,8 +866,8 @@ private:
         if (gpu_native_input_output &&
             (transfer_counters.original_rgba16float_upload_count != 0U ||
              transfer_counters.final_rgba16float_readback_count != 0U ||
-             transfer_counters.pano_bgra8_readback_count != (source_bridge?2U:0U) ||
-             transfer_counters.cylinder_seam_bgra8_upload_count != (source_bridge?1U:0U))) {
+             transfer_counters.pano_bgra8_readback_count != (source_bridge && configuration_.high_precision?2U:0U) ||
+             transfer_counters.cylinder_seam_bgra8_upload_count != (source_bridge && configuration_.high_precision?1U:0U))) {
             return failFrameUnlocked(
                 frame_index,
                 Status::error(
@@ -1041,7 +1078,10 @@ private:
         };
         return processFramePipelineUnlocked<DjiOq101Main10FrameResult>(
             frame_index, false, validate_inputs,
-            render_views, process_seam, render_final);
+            render_views, process_seam, render_final,[&](std::size_t index)->Result<PreparedGeometry>{
+                if(ai_pending_)return Status::error(ErrorCode::invalid_argument,"Announced GPU lookahead must be consumed through a GPU entry point");
+                return prepareGeometryUnlocked(index);
+            });
     }
 
     template <typename FrameResult, typename RenderFinal>
@@ -1049,7 +1089,10 @@ private:
         std::size_t frame_index,
         const MetalRgba16FloatFrame& slave,
         const MetalRgba16FloatFrame& master,
-        RenderFinal&& render_final) {
+        RenderFinal&& render_final,
+        std::shared_ptr<const DjiOq101Main10GpuInput> lookahead_input = {}) {
+        internal::StageProfile profile;
+        std::optional<PreparedAiFrame> prepared_ai;
         const auto validate_inputs = [&]() -> Status {
             if (configuration_.compute_backend !=
                 DjiOq101Main10ComputeBackend::metal) {
@@ -1093,11 +1136,19 @@ private:
                     ErrorCode::invalid_argument,
                     "两颗鱼眼 GPU frame 必须来自同一 Metal device");
             }
+            if(ai_pending_ && (!ai_input_||ai_input_->frame_index!=frame_index||
+                MetalRgba16FloatFrameAppleBridge::borrowedAppleTexture(ai_input_->slave)!=MetalRgba16FloatFrameAppleBridge::borrowedAppleTexture(slave)||
+                MetalRgba16FloatFrameAppleBridge::borrowedAppleTexture(ai_input_->master)!=MetalRgba16FloatFrameAppleBridge::borrowedAppleTexture(master)))
+                return Status::error(ErrorCode::invalid_argument,"GPU frame differs from the announced lookahead");
+            if(lookahead_input && (configuration_.ai_backend!=DjiOq101Main10AiBackend::source||configuration_.high_precision||
+                lookahead_input->frame_index!=frame_index+1||lookahead_input->frame_index>=metadata_.imu_frames.size()))
+                return Status::error(ErrorCode::invalid_argument,"Lookahead requires the next ordinary source frame");
             return Status::success();
         };
         const auto render_views = [&](
             const DjiEisDualCameraCpuMesh& rolling_mesh)
             -> Result<DjiPanoRectMetalBgra8Pair> {
+            if(prepared_ai)return std::move(prepared_ai->views);
             return metal_session_.renderDjiPanoRectMetalBgra8Rows(
                 rolling_mesh, masks_, configuration_.seam_width,
                 configuration_.seam_width / 2U,
@@ -1107,6 +1158,27 @@ private:
         const auto process_seam = [&](DjiPanoRectMetalBgra8Pair& views)
             -> Result<Oq101ValidatedSeamProduct> {
             if(configuration_.ai_backend == DjiOq101Main10AiBackend::source){
+                if(!configuration_.high_precision){
+                    Result<DjiAiFlowFrame> estimate=prepared_ai?Result<DjiAiFlowFrame>(std::move(prepared_ai->estimate)):source_ai_.estimateGpu(views.upper,views.lower);
+                    if(!estimate)return estimate.status();
+                    if(lookahead_input){
+                        if(!ai_worker_)ai_worker_=std::make_unique<internal::SerialWorker>();
+                        ai_input_=lookahead_input;
+                        ai_pending_.emplace(ai_worker_->submit([this,input=lookahead_input]{return prepareAiFrameUnlocked(*input);}));
+                    }
+                    auto result=source_ai_.renderGpuEstimate(views.upper,views.lower,std::move(estimate).value());if(!result)return result.status();
+                    auto& frame=result.value();const auto& flow=frame.estimate.flow;
+                    if(!flow.validate())return flow.validate();
+                    float low=std::numeric_limits<float>::infinity(),high=-low;
+                    for(float value:flow.values){if(!std::isfinite(value))return Status::error(ErrorCode::invalid_format,"Nonfinite source AI flow");low=std::min(low,value);high=std::max(high,value);}
+                    Oq101SeamProductSummary summary;summary.resolved_type=DjiStudioStitchType::ai_flow;summary.device_type=DjiStudioDeviceType::type_2;
+                    summary.seam_valid=frame.image.valid();summary.seam_is_bgra8=frame.image.pixelFormat()==MetalBgra8UnormPixelFormat::bgra8_unorm;
+                    summary.seam_width=frame.image.width();summary.seam_height=frame.image.height();summary.core_seam_height=summary.seam_height;
+                    summary.cylinder_cpst=&frame.compensation.cylinder_cpst;summary.has_cylinder_cpst=true;
+                    summary.flow_width=flow.width;summary.flow_height=flow.height;summary.flow_min=low;summary.flow_max=high;
+                    auto metrics=validateOq101SeamProductSummary(summary,configuration_,slave.height());if(!metrics)return metrics.status();
+                    Oq101ValidatedSeamProduct product;product.metal_seam=std::move(frame.image);product.cylinder_cpst=std::move(frame.compensation.cylinder_cpst);product.metrics=std::move(metrics).value();return product;
+                }
                 auto upper=metal_session_.readbackMetalBgra8UnormFrame(views.upper);if(!upper)return upper.status();
                 auto lower=metal_session_.readbackMetalBgra8UnormFrame(views.lower);if(!lower)return lower.status();
                 auto product=processSourceSeamUnlocked(upper.value().view(),lower.value().view(),slave.height());if(!product)return product.status();
@@ -1204,13 +1276,18 @@ private:
         return processFramePipelineUnlocked<FrameResult>(
             frame_index, true, validate_inputs,
             render_views, process_seam,
-            std::forward<RenderFinal>(render_final));
+            std::forward<RenderFinal>(render_final),[&](std::size_t index)->Result<PreparedGeometry>{
+                if(!ai_pending_)return prepareGeometryUnlocked(index);
+                auto result=ai_pending_->get();ai_pending_.reset();ai_input_.reset();if(!result)return result.status();
+                prepared_ai.emplace(std::move(result).value());return std::move(prepared_ai->geometry);
+            });
     }
 
     Result<DjiOq101Main10GpuFrameResult> processGpuFrameUnlocked(
         std::size_t frame_index,
         const MetalRgba16FloatFrame& slave,
-        const MetalRgba16FloatFrame& master) {
+        const MetalRgba16FloatFrame& master,
+        std::shared_ptr<const DjiOq101Main10GpuInput> lookahead_input = {}) {
         const auto render_final = [&](
             const DjiEisDualCameraCpuMesh& rolling_mesh,
             const Oq101ValidatedSeamProduct& seam_product,
@@ -1228,7 +1305,7 @@ private:
                     configuration_.output_height);
         };
         return processGpuFramePipelineUnlocked<DjiOq101Main10GpuFrameResult>(
-            frame_index, slave, master, render_final);
+            frame_index, slave, master, render_final, lookahead_input);
     }
 
     Result<DjiOq101Main10GpuP010FrameResult>
@@ -1237,7 +1314,8 @@ private:
         const MetalRgba16FloatFrame& slave,
         const MetalRgba16FloatFrame& master,
         MetalP010Session& p010_session,
-        const VideoToolboxHevcEncoder& encoder) {
+        const VideoToolboxHevcEncoder& encoder,
+        std::shared_ptr<const DjiOq101Main10GpuInput> lookahead_input = {}) {
         const auto render_final = [&](
             const DjiEisDualCameraCpuMesh& rolling_mesh,
             const Oq101ValidatedSeamProduct& seam_product,
@@ -1259,7 +1337,7 @@ private:
         };
         return processGpuFramePipelineUnlocked<
             DjiOq101Main10GpuP010FrameResult>(
-                frame_index, slave, master, render_final);
+                frame_index, slave, master, render_final, lookahead_input);
     }
 
     Result<Rgba16FloatImage> renderCpuBackEnd(
@@ -1288,6 +1366,7 @@ private:
     }
 
     Status failFrameUnlocked(std::size_t frame_index, Status status) {
+        ai_pending_.reset();ai_input_.reset(); // Join before exposing failed state.
         // 只先关闭公开状态，不在仍有局部 product/texture 包装对象存活时销毁
         // Host。它们均在本次调用退栈后析构；随后实例拒绝一切
         // processFrame/processGpuFrame，reset()/析构再按 Host→metadata 顺序
@@ -1300,6 +1379,7 @@ private:
     }
 
     void releaseResourcesUnlocked() noexcept {
+        ai_pending_.reset();ai_input_.reset();ai_worker_.reset();
         // Runtime Host 可能持有 metadata_ 的地址，必须先销毁 Host 再清空副本。
         ai_host_.reset();
         source_ai_.reset();
@@ -1352,6 +1432,10 @@ private:
     std::optional<std::array<double, 9U>> first_global_matrix_;
     std::size_t changed_mesh_frames_ = 0U;
     std::size_t changed_global_frames_ = 0U;
+    // Declared last so pending work joins before any referenced state is destroyed.
+    std::unique_ptr<internal::SerialWorker> ai_worker_;
+    std::shared_ptr<const DjiOq101Main10GpuInput> ai_input_;
+    std::optional<internal::Pending<Result<PreparedAiFrame>>> ai_pending_;
 };
 
 DjiOq101Main10Stitcher::DjiOq101Main10Stitcher()
@@ -1412,6 +1496,23 @@ DjiOq101Main10Stitcher::processGpuFrameToEncoderP010(
         frame_index, slave, master, p010_session, encoder);
 }
 
+Result<DjiOq101Main10GpuFrameResult>
+DjiOq101Main10Stitcher::processGpuFrame(std::size_t index, const MetalRgba16FloatFrame &slave,
+                                        const MetalRgba16FloatFrame &master,
+                                        std::shared_ptr<const DjiOq101Main10GpuInput> next) {
+    if (!impl_)
+        return Status::error(ErrorCode::unsupported, "Moved-from stitcher");
+    return impl_->processGpuFrame(index, slave, master, std::move(next));
+}
+Result<DjiOq101Main10GpuP010FrameResult> DjiOq101Main10Stitcher::processGpuFrameToEncoderP010(
+    std::size_t index, const MetalRgba16FloatFrame &slave, const MetalRgba16FloatFrame &master,
+    MetalP010Session &p010, const VideoToolboxHevcEncoder &encoder,
+    std::shared_ptr<const DjiOq101Main10GpuInput> next) {
+    if (!impl_)
+        return Status::error(ErrorCode::unsupported, "Moved-from stitcher");
+    return impl_->processGpuFrameToEncoderP010(index, slave, master, p010, encoder,
+                                               std::move(next));
+}
 void DjiOq101Main10Stitcher::reset() noexcept {
     if (impl_) {
         impl_->reset();

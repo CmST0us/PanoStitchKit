@@ -34,7 +34,7 @@ struct MetalP010StagingCacheInfo {
     std::size_t encode_allocation_count = 0U;
 };
 
-// GPU-native 主链的有界池与传输计数。gpu_decode_pool_capacity 固定至少为 4，
+// GPU-native 主链的有界池与传输计数。gpu_decode_pool_capacity 默认 4，可配置为 4/6/8，
 // 使当前双目输入和下一帧双目预取能同时持有 lease；池满时入口直接失败，
 // 不逐帧临时扩容。cpu_* 只统计显式兼容 API 的 CPU 物化/上传，新 GPU 入口
 // 成功时这两个计数必须保持不变。
@@ -77,6 +77,9 @@ public:
     // 创建默认 Metal device、command queue、CVMetalTextureCache，并从内嵌 MSL
     // 编译两个 compute pipeline。重复调用 ready 会话是幂等的。
     Status initialize();
+    // Configure before the first GPU decode allocation, or after reset. A
+    // six-slot pool supports current, AI-lookahead and decoded-next stereo pairs.
+    Status setGpuDecodePoolCapacity(std::size_t capacity);
 
     // 释放所有 GPU/cache 资源并回到 uninitialized。reset 后可再次 initialize。
     void reset() noexcept;

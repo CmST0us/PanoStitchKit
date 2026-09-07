@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.16)
 
 project(PanoStitchKit VERSION 0.1.0 LANGUAGES CXX)
 
+# Single-config SDK builds should not silently ship unoptimized CPU stages.
+# Explicit Debug/RelWithDebInfo choices and multi-config generators are preserved.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build configuration" FORCE)
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
+endif()
+
 option(PANOSTITCHKIT_BUILD_TOOLS "Build command-line tools" ON)
 option(PANOSTITCHKIT_BUILD_TESTS "Build tests" ON)
 option(PANOSTITCHKIT_TEST_PRIVATE_HOST_1145

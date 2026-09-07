@@ -12,10 +12,12 @@
 [独立 SDK](../../docs/standalone-sdk.md)。从仓库根目录执行：
 
 ```sh
-cmake -S . -B build/sdk -DPANOSTITCHKIT_BUILD_TESTS=OFF
+cmake -S . -B build/sdk -DCMAKE_BUILD_TYPE=Release -DPANOSTITCHKIT_BUILD_TESTS=OFF
 cmake --build build/sdk --target pano_stitch_dji_osv_main10 -j 4
 python3 examples/stitch-tui/stitch.py "/path/input.OSV" "/path/panorama.mp4"
 ```
+
+性能优化及 60 秒导出验收见[拼接性能验证](../../docs/stitch-performance.md)。更新代码后需重新构建原生入口。
 
 不传输入、输出参数时会先提示输入路径，再进入进度界面。
 默认处理完整视频，先扫描双路压缩包核对帧数，再开始拼接。
@@ -55,3 +57,13 @@ python3 -m unittest discover -s examples/stitch-tui -v
 
 示例测试使用模拟子进程检查完成发布、失败保留原文件、取消清理和写入竞争；
 算法一致性以 SDK 自身对照证据为准。
+
+### 编码速度选项
+
+```sh
+python3 examples/stitch-tui/stitch.py input.OSV panorama.mp4 --encoder-speed-priority
+```
+
+显式启用 VideoToolbox 编码速度优先。拼接算法、8K50、Main10、默认 170 Mbps 不变，
+但压缩结果和画质可能变化；省略此参数则保留原编码质量策略。
+M1 Max 上的 60 秒实测为 58.23 秒，默认策略为 67.93 秒；详见[性能验证](../../docs/stitch-performance.md)。
