@@ -990,6 +990,15 @@ Status parseOq101Calibration(const std::vector<ProtoField>& product,
     if (!status.ok()) {
         return status;
     }
+    std::vector<ProtoField> master_fields;
+    status = protoFields(master->bytes, master->size, master_fields);
+    if (!status.ok()) return status;
+    float lens_model = 0.0F;
+    if (!proto3FixedFloat(master_fields, 24U, lens_model)) {
+        return Status::error(ErrorCode::invalid_format,
+                             "OQ101 lens model contains a nonfinite value");
+    }
+    output.calibration_lens_model = lens_model;
     output.calibration = std::move(calibration);
     return Status::success();
 }
@@ -1425,6 +1434,7 @@ Status parseFrameHeader(const std::vector<ProtoField>& frame,
     if (field == nullptr) {
         return Status::success();
     }
+    output.frame_header_present = true;
     std::vector<ProtoField> header;
     Status status = protoFields(field->bytes, field->size, header);
     if (!status.ok()) {
@@ -1491,6 +1501,7 @@ Status parseExposureTime(const std::uint8_t* data,
 
 Status parseFrameExposure(const std::vector<ProtoField>& frame,
                           std::uint32_t exposure_field_number,
+                          bool oq_sensor_temperature,
                           VideoImuFrame& output) {
     if (exposure_field_number == 0) {
         return Status::success();
@@ -1504,12 +1515,22 @@ Status parseFrameExposure(const std::vector<ProtoField>& frame,
     if (!status.ok()) {
         return status;
     }
+    if (oq_sensor_temperature) {
+        if (const ProtoField* temperature = firstField(camera_fields, 16, 2)) {
+            std::vector<ProtoField> nested;
+            status = protoFields(temperature->bytes, temperature->size, nested);
+            if (!status.ok()) return status;
+            const ProtoField* value = firstField(nested, 1, 5);
+            output.sensor_temperature = value ? littleFloat(value->bytes) : 0.0F;
+        }
+    }
     const ProtoField* exposure = firstField(
         camera_fields, exposure_field_number, 2);
     if (exposure == nullptr) {
         return Status::success();
     }
     output.exposure_time.clear();
+    output.exposure_time_present = true;
     return parseExposureTime(exposure->bytes, exposure->size,
                              output.exposure_time);
 }
@@ -1614,7 +1635,9 @@ Status parseFrameKnown(const std::uint8_t* data,
     if (!status.ok()) {
         return status;
     }
-    status = parseFrameExposure(frame, profile.camera_exposure_field, output);
+    status = parseFrameExposure(frame, profile.camera_exposure_field,
+                               std::string(profile.name) == "oq101" ||
+                               std::string(profile.name) == "oqb101", output);
     if (!status.ok()) {
         return status;
     }
@@ -1643,12 +1666,12 @@ Status parseFrameInferred(const std::uint8_t* data,
     if (!status.ok()) {
         return status;
     }
-    status = parseFrameExposure(frame, 4, base);
+    status = parseFrameExposure(frame, 4, false, base);
     if (!status.ok()) {
         return status;
     }
     if (base.exposure_time.empty()) {
-        status = parseFrameExposure(frame, 10, base);
+        status = parseFrameExposure(frame, 10, false, base);
         if (!status.ok()) {
             return status;
         }
@@ -1728,6 +1751,17 @@ Status parseProductSample(const std::uint8_t* data,
         if (!status.ok()) {
             return status;
         }
+        if (frame.sensor_temperature) {
+            output.sensor_temperature_frames.push_back({
+                frame.frame_sequence, frame.frame_timestamp, frame.stream_id,
+                frame.metadata_track, frame.metadata_sample,
+                *frame.sensor_temperature});
+        }
+        if (frame.frame_header_present && frame.exposure_time_present) {
+            output.exposure_frames.push_back({
+                frame.frame_sequence, frame.frame_timestamp, frame.stream_id,
+                frame.metadata_track, frame.metadata_sample, frame.exposure_time});
+        }
         if (attitudeScore(frame) != 0) {
             output.imu_frames.push_back(std::move(frame));
         }
@@ -1760,6 +1794,11 @@ Result<DjiVideoMetadata> parseSource(const RandomAccessSource& source) {
 
     DjiVideoMetadata output;
     output.metadata_track_count = track_count;
+    for (const auto& reference : references.value()) {
+        if (output.metadata_track_indices.empty() ||
+            output.metadata_track_indices.back() != reference.track)
+            output.metadata_track_indices.push_back(reference.track);
+    }
     output.metadata_sample_count = references.value().size();
 
     for (const SampleReference& reference : references.value()) {
@@ -1858,6 +1897,7 @@ VideoSliceTiming djiPanoRollingSliceTiming(
     timing.slice_extent = kDjiPanoRollingSliceExtent;
     timing.calculation_mode = calculation_mode;
     timing.video_mode = video_mode;
+    timing.include_next_attitudes = video_mode == 3 || video_mode == 4;
     return timing;
 }
 
@@ -1871,6 +1911,7 @@ VideoSliceTiming djiPanoRollingActiveSliceTiming(
     timing.slice_extent = kDjiPanoRollingSliceExtent;
     timing.calculation_mode = calculation_mode;
     timing.video_mode = video_mode;
+    timing.include_next_attitudes = video_mode == 3 || video_mode == 4;
     return timing;
 }
 
@@ -1950,6 +1991,8 @@ Result<std::vector<Quaternion>> sampleVideoSliceAttitudes(
     } else if (next_frame != nullptr) {
         next = next_frame->preferredAttitude();
     }
+
+    if (!timing.include_next_attitudes) next = nullptr;
 
     const std::uint32_t sampling_rate = *metadata.imu_sampling_rate;
     const std::size_t previous_prefix =
@@ -2148,6 +2191,50 @@ Result<std::vector<Quaternion>> sampleVideoSliceAttitudes(
             combined[lower], combined[upper], fraction));
     }
     return output;
+}
+
+Result<VideoTemperatureTimeline> VideoTemperatureTimeline::fromMetadata(
+    const DjiVideoMetadata& metadata, std::size_t metadata_track) {
+    VideoTemperatureTimeline result;
+    std::optional<std::uint64_t> first;
+    std::uint64_t previous = 0;
+    for (const auto& exposure : metadata.exposure_frames) {
+        if (exposure.metadata_track != metadata_track) continue;
+        if (!first) first = exposure.frame_timestamp;
+        if (exposure.frame_timestamp < previous) {
+            return Status::error(ErrorCode::invalid_format,
+                                 "temperature exposure timeline is not ordered");
+        }
+        previous = exposure.frame_timestamp;
+        result.offsets_.push_back(static_cast<std::int64_t>(
+            (exposure.frame_timestamp - *first) / 1000U));
+    }
+    for (const auto& temperature : metadata.sensor_temperature_frames) {
+        if (temperature.metadata_track == metadata_track)
+            result.values_.push_back(temperature.value);
+    }
+    result.valid_ = !result.offsets_.empty() &&
+                    result.offsets_.size() == result.values_.size();
+    if (!result.valid_) result.values_.clear();
+    return result;
+}
+
+float VideoTemperatureTimeline::atIndex(std::int64_t index) const noexcept {
+    if (index < 0 || static_cast<std::uint64_t>(index) >= values_.size())
+        return -1.0F;
+    return values_[static_cast<std::size_t>(index)];
+}
+
+float VideoTemperatureTimeline::atTimeMilliseconds(std::int64_t time) const noexcept {
+    if (!valid_) return -1.0F;
+    const auto found = std::lower_bound(offsets_.begin(), offsets_.end(), time);
+    if (found == offsets_.begin()) return values_.front();
+    if (found == offsets_.end()) return values_.back();
+    std::size_t index = static_cast<std::size_t>(found - offsets_.begin());
+    // Interior queries lie between nonnegative offsets, so subtraction cannot
+    // overflow. Strict comparison preserves the native later-frame tie rule.
+    if (time - offsets_[index - 1U] < offsets_[index] - time) --index;
+    return values_[index];
 }
 
 }  // namespace panostitchkit

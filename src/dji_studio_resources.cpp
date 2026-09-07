@@ -120,10 +120,20 @@ Result<DjiStudio1145ResourcePaths> resolveDjiStudio1145Resources(
     auto hp_config = canonicalDirectory(
         hp_root / "cfg", "HighPrecision 配置根目录");
     if (!hp_config) return hp_config.status();
-    auto eis_runtime = canonicalFile(
-        canonical_root / "runtime/PanoPreview.full.bundle",
-        "PanoPreview EIS runtime bundle");
-    if (!eis_runtime) return eis_runtime.status();
+    // 私有 EIS 只供旧研究 Host 使用；纯算法资源包不必携带它。
+    std::string eis_runtime;
+    std::error_code runtime_error;
+    const fs::path runtime_path = canonical_root / "runtime/PanoPreview.full.bundle";
+    const bool has_runtime = fs::exists(runtime_path, runtime_error);
+    if (runtime_error) {
+        return Status::error(ErrorCode::io_error,
+                             "无法检查可选 EIS oracle bundle: " + runtime_error.message());
+    }
+    if (has_runtime) {
+        auto canonical_runtime = canonicalFile(runtime_path, "PanoPreview EIS oracle bundle");
+        if (!canonical_runtime) return canonical_runtime.status();
+        eis_runtime = std::move(canonical_runtime).value();
+    }
 
     DjiStudio1145ResourcePaths paths;
     paths.root = std::move(root).value();
@@ -134,7 +144,7 @@ Result<DjiStudio1145ResourcePaths> resolveDjiStudio1145Resources(
     paths.legacy_mnn_model = std::move(legacy_model).value();
     paths.high_precision_model_root = std::move(hp_model).value();
     paths.high_precision_config_root = std::move(hp_config).value();
-    paths.eis_runtime_bundle = std::move(eis_runtime).value();
+    paths.eis_runtime_bundle = std::move(eis_runtime);
     return paths;
 }
 

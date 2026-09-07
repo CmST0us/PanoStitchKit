@@ -99,7 +99,8 @@ float sampleMaskLinear(const DjiPanoRectSrgbMask& mask,
     const float ty = appleLinearSamplerWeight(source_y - floor_y);
     const auto& linear = srgbEotfLut();
     const auto value = [&](std::size_t x, std::size_t y) {
-        return linear[mask.encoded_red[y * mask.width + x]];
+        const auto code = mask.encoded_red[y * mask.width + x];
+        return mask.srgb_sampling ? linear[code] : static_cast<float>(code) / 255.0F;
     };
     const float top = appleLinearSamplerMix(
         value(x0, y0), value(x1, y0), tx);
@@ -759,6 +760,19 @@ Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1145(
     return output;
 }
 
+Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1211(
+    const std::string& resource_root) {
+    if (resource_root.empty())
+        return Status::error(ErrorCode::invalid_argument,
+                             "1.2.11 masks require an explicit resource root");
+    auto masks = loadDjiStudio101PanoRectMasks1145(resource_root);
+    if (!masks) return masks.status();
+    std::swap(masks.value().camera_0_master, masks.value().camera_1_slave);
+    masks.value().camera_0_master.srgb_sampling = false;
+    masks.value().camera_1_slave.srgb_sampling = false;
+    return masks;
+}
+
 Result<DjiPanoRectCpuRemap> rasterizeDjiPanoRectCpuMesh(
     const DjiEisDualCameraCpuMesh& mesh,
     const DjiPanoRectMaskPair& masks,
@@ -1268,11 +1282,7 @@ Result<Rgba16FloatImage> renderDjiEisCpuCylinderRgba16FloatImpl(
             ErrorCode::invalid_argument,
             "ordinary eisCylinderPass 的 stitch_width 必须位于 (0,1]");
     }
-    if (stitched_seam_bgra8.width != output_width) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "ordinary eisCylinderPass 的 BGRA8 seam 宽度必须与输出宽度一致");
-    }
+
     float texture_scale = 1.0F;
     const Status effect_status = validateCylinderEffectControl(
         options.effect_control,
@@ -1285,7 +1295,7 @@ Result<Rgba16FloatImage> renderDjiEisCpuCylinderRgba16FloatImpl(
         if (cpst->factor_width != stitched_seam_bgra8.width) {
             return Status::error(
                 ErrorCode::invalid_argument,
-                "ordinary cylinder CPST factor 宽度必须等于 seam/output 宽度");
+                "ordinary cylinder CPST factor 宽度必须等于 seam 宽度");
         }
         if (color_texture_0_slave.height !=
             color_texture_1_master.height) {

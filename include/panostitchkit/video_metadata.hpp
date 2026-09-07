@@ -38,6 +38,11 @@ struct VideoImuFrame {
     // FrameMetaOfCamera.ExposureTime.exposure_time。Studio 把元素 0、1
     // 作为秒制曝光时间的有理数传给 EIS。
     std::vector<std::int32_t> exposure_time;
+    bool exposure_time_present = false;
+    bool frame_header_present = false;
+    // OQ101/OQB101 FrameMetaOfCamera.sensor_temperature (field 16).
+    // Preserve message presence: an empty SensorTemperature message means 0.
+    std::optional<float> sensor_temperature;
 
     // 较旧产品 schema 在 IMU 字段 2 保存单个 DeviceAttitude；WAB530 把单个
     // 融合姿态保存在字段 4。
@@ -52,6 +57,28 @@ struct VideoImuFrame {
     std::size_t metadata_sample = 0;
 
     const TimedVideoAttitude* preferredAttitude() const noexcept;
+};
+
+// Camera temperature samples survive even when the track carries no IMU.
+// Track and stream identities are retained for explicit dual-camera routing.
+struct VideoSensorTemperatureFrame {
+    std::uint64_t frame_sequence = 0;
+    std::uint64_t frame_timestamp = 0;
+    std::uint32_t stream_id = 0;
+    std::size_t metadata_track = 0;
+    std::size_t metadata_sample = 0;
+    float value = 0.0F;
+};
+
+// Retain camera-only exposure records, including present-but-empty messages.
+// Native secondary temperature lookup uses this timeline and ordinal counts.
+struct VideoExposureFrame {
+    std::uint64_t frame_sequence = 0;
+    std::uint64_t frame_timestamp = 0;
+    std::uint32_t stream_id = 0;
+    std::size_t metadata_track = 0;
+    std::size_t metadata_sample = 0;
+    std::vector<std::int32_t> exposure_time;
 };
 
 struct DjiVideoMetadata {
@@ -81,10 +108,35 @@ struct DjiVideoMetadata {
     // 这份标定同时提供静态镜头参数和 panorama_to_imu 所需的真实外参，调用方
     // 不应再以单位四元数代替它。
     std::optional<PanoramaCalibration> calibration;
+    // Master DewarpParams field 24, retained as the native float before its
+    // collector converts it to an integer camera-lens model.
+    std::optional<float> calibration_lens_model;
 
     std::size_t metadata_track_count = 0;
+    // Container indices in parser selection order, independent of which
+    // selected tracks contain temperature, exposure, or IMU records.
+    std::vector<std::size_t> metadata_track_indices;
     std::size_t metadata_sample_count = 0;
     std::vector<VideoImuFrame> imu_frames;
+    std::vector<VideoSensorTemperatureFrame> sensor_temperature_frames;
+    std::vector<VideoExposureFrame> exposure_frames;
+};
+
+// Studio 1.2.11 secondary collector: exposure timestamps form the timeline;
+// temperature timestamps are ignored, and values pair by ordinal. A count
+// mismatch invalidates the whole temperature sequence. Queries return -1.0f
+// when unavailable; time queries choose the later frame at an exact midpoint.
+class VideoTemperatureTimeline {
+public:
+    static Result<VideoTemperatureTimeline> fromMetadata(
+        const DjiVideoMetadata& metadata, std::size_t metadata_track);
+    bool valid() const noexcept { return valid_; }
+    float atIndex(std::int64_t index) const noexcept;
+    float atTimeMilliseconds(std::int64_t time) const noexcept;
+private:
+    bool valid_ = false;
+    std::vector<std::int64_t> offsets_;
+    std::vector<float> values_;
 };
 
 // 对应 EisBase 已恢复切片循环的参数。Studio 用 slice_start 和 slice_extent
@@ -101,6 +153,10 @@ struct VideoSliceTiming {
     // 已剥离相机帧的容器中采样元数据。
     std::optional<std::int64_t> exposure_numerator;
     std::optional<std::int64_t> exposure_denominator;
+
+    // Ordinary panorama getSliceRotations clamps to current-group end.
+    // Other sampling callers may explicitly retain following attitudes.
+    bool include_next_attitudes = true;
 };
 
 // DJI Studio 1.1.45 build 26798 的 Pano rolling 固定布局。2400 张旋转表

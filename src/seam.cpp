@@ -5,6 +5,14 @@
 #include <limits>
 #include <utility>
 
+// Match the separate mcv operations; explicit std::fma calls below mark
+// the operations fused by the DJI Studio 1.2.11 arm64 implementation.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 namespace panostitchkit {
 namespace {
 
@@ -101,26 +109,28 @@ std::vector<float> verticalFlowGradient(const std::vector<float>& flow,
                                         std::size_t width,
                                         std::size_t height) {
     std::vector<float> output(width * height, 0.0F);
-    constexpr int smooth[3] = {1, 2, 1};
-    constexpr int derivative[3] = {-1, 0, 1};
+    // mcv Sobel uses separable row smoothing, then vertical subtraction.
+    // A nine-tap accumulation has different float rounding.
     for (std::size_t y = 0; y < height; ++y) {
         for (std::size_t x = 0; x < width; ++x) {
-            float du = 0.0F;
-            float dv = 0.0F;
-            for (int ky = -1; ky <= 1; ++ky) {
-                const std::size_t sy = reflect101(
-                    static_cast<std::ptrdiff_t>(y) + ky, height);
-                for (int kx = -1; kx <= 1; ++kx) {
-                    const std::size_t sx = reflect101(
-                        static_cast<std::ptrdiff_t>(x) + kx, width);
-                    const float coefficient = static_cast<float>(
-                        derivative[ky + 1] * smooth[kx + 1]);
-                    const std::size_t index = (sy * width + sx) * 2;
-                    du += flow[index] * coefficient;
-                    dv += flow[index + 1] * coefficient;
+            float gradients[2];
+            for (unsigned channel = 0; channel < 2; ++channel) {
+                float rows[2];
+                for (unsigned row = 0; row < 2; ++row) {
+                    const auto sy = reflect101(
+                        static_cast<std::ptrdiff_t>(y) + (row ? 1 : -1), height);
+                    const auto left = reflect101(
+                        static_cast<std::ptrdiff_t>(x) - 1, width);
+                    const auto right = reflect101(
+                        static_cast<std::ptrdiff_t>(x) + 1, width);
+                    rows[row] = (flow[(sy * width + left) * 2 + channel] +
+                                 flow[(sy * width + right) * 2 + channel]) +
+                                2.0F * flow[(sy * width + x) * 2 + channel];
                 }
+                gradients[channel] = rows[1] - rows[0];
             }
-            output[y * width + x] = std::abs(du) + std::abs(dv);
+            output[y * width + x] =
+                std::abs(gradients[0]) + std::abs(gradients[1]);
         }
     }
     return output;
@@ -222,8 +232,8 @@ std::vector<float> temporalColumnWeights(
         const float motion = std::clamp(
             mean / options.temporal_flow_scale, 0.0F, 1.0F);
         output[x] =
-            (1.0F - options.temporal_min_weight) * (1.0F - motion) +
-            options.temporal_min_weight;
+            std::fma(1.0F - options.temporal_min_weight, 1.0F - motion,
+                     options.temporal_min_weight);
     }
     return output;
 }
@@ -308,6 +318,37 @@ Result<std::vector<std::uint8_t>> resizeDjiMcvLinearMask(
         return Status::error(
             ErrorCode::invalid_argument,
             "DJI mcv 掩码缩放尺寸为空、溢出或超过 int32 范围");
+    }
+
+    // 1.2.11 mcv HAL dispatches sufficiently large byte masks to Carotene.
+    // Its seven-bit vertical-then-horizontal passes each round to a byte.
+    if (source.width >= 8 && destination_width >= 8 && destination_height >= 8 &&
+        !(source.width == destination_width * 2 && source.height == destination_height * 2)) {
+        const float sx = static_cast<float>(static_cast<double>(source.width) / destination_width);
+        const float sy = static_cast<float>(static_cast<double>(source.height) / destination_height);
+        const float x_offset = std::fma(sx, 0.5F, -0.5F);
+        std::vector<std::uint8_t> output(destination_width * destination_height);
+        for (std::size_t y = 0; y < destination_height; ++y) {
+            const float py = std::fma(static_cast<float>(y) + 0.5F, sy, -0.5F);
+            const auto y0 = static_cast<std::ptrdiff_t>(std::floor(py));
+            const int wy = static_cast<int>((static_cast<float>(y0 + 1) - py) * 128.0F);
+            const auto top = static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(y0, 0, source.height - 1));
+            const auto bottom = static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(y0 + 1, 0, source.height - 1));
+            for (std::size_t x = 0; x < destination_width; ++x) {
+                const float px = std::fma(static_cast<float>(x), sx, x_offset);
+                const auto x1 = static_cast<std::ptrdiff_t>(std::ceil(px));
+                const int wx = static_cast<int>((static_cast<float>(x1) - px) * 128.0F);
+                const auto left = static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(x1 - 1, 0, source.width - 1));
+                const auto right = static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(x1, 0, source.width - 1));
+                const auto vertical = [&](std::size_t column) {
+                    return (source.data[top * source.row_stride + column] * wy +
+                            source.data[bottom * source.row_stride + column] * (128 - wy) + 64) >> 7;
+                };
+                output[y * destination_width + x] = static_cast<std::uint8_t>(
+                    (vertical(left) * wx + vertical(right) * (128 - wx) + 64) >> 7);
+            }
+        }
+        return output;
     }
 
     struct AxisSample {
@@ -538,15 +579,32 @@ Result<std::vector<std::int32_t>> upscaleDjiSeamYPrecise(
             first + 1, static_cast<std::int32_t>(source_width - 1));
         const float fraction = source_x - static_cast<float>(first);
         const float interpolated =
-            (1.0F - fraction) * seam_y[static_cast<std::size_t>(first)] +
-            fraction * seam_y[static_cast<std::size_t>(second)];
+            std::fma(1.0F - fraction,
+                     static_cast<float>(seam_y[static_cast<std::size_t>(first)]),
+                     fraction * seam_y[static_cast<std::size_t>(second)]);
         const float destination_y =
-            (interpolated + 0.5F) * vertical_scale - 0.5F;
+            std::fma(interpolated + 0.5F, vertical_scale, -0.5F);
         output[x] = std::clamp(
             static_cast<std::int32_t>(std::round(destination_y)),
             std::int32_t{0}, final_destination_y);
     }
     return output;
+}
+
+Result<std::vector<std::int32_t>> upscaleDjiAiSeamToBuffer(
+    const std::vector<std::int32_t>& seam_y,
+    std::size_t destination_width, std::size_t destination_height) {
+    if (!destination_width || !destination_height ||
+        destination_width > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        destination_height > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        return Status::error(ErrorCode::invalid_argument, "Invalid AI seam buffer dimensions");
+    // PISFlowAi_Sep::upscaleSeamToBuffer 1.2.11: absent/non-120 seam
+    // initializes the center row. Valid seams include the crop offset already.
+    if (seam_y.size() != 120)
+        return std::vector<std::int32_t>(destination_width,
+            static_cast<std::int32_t>(destination_height / 2));
+    return upscaleDjiSeamYPrecise(seam_y, 120, 48,
+                                destination_width, destination_height);
 }
 
 DjiDynamicSeamFinder::DjiDynamicSeamFinder(DynamicSeamOptions options)
@@ -666,11 +724,13 @@ Result<DynamicSeamResult> DjiDynamicSeamFinder::compute(
         for (std::size_t x = 0; x < width; ++x) {
             const std::size_t index = y * width + x;
             const float normalized_vertical = std::clamp(
-                average_vertical_flow[index] / options_.vertical_flow_scale,
+                average_vertical_flow[index] *
+                    (1.0F / options_.vertical_flow_scale),
                 0.0F, 1.0F);
             const float motion_cost =
                 1.0F - std::sqrt(normalized_vertical + kSqrtEpsilon);
-            cost[index] = options_.center_weight * center_cost + motion_cost;
+            cost[index] = std::fma(
+                options_.center_weight, center_cost, motion_cost);
         }
     }
 
@@ -686,8 +746,9 @@ Result<DynamicSeamResult> DjiDynamicSeamFinder::compute(
                              static_cast<float>(previous_small_seam_[x])) /
                         radius,
                     1.0F);
-                cost[y * width + x] +=
-                    options_.temporal_weight * column_weight[x] * distance;
+                cost[y * width + x] = std::fma(
+                    options_.temporal_weight * column_weight[x], distance,
+                    cost[y * width + x]);
             }
         }
     }

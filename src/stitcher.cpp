@@ -3473,11 +3473,26 @@ stitchExtractedDjiSeamsWithDjiStudioDispatch(
                 "HighPrecision 产品入口不接收外部 exposure_gains，不能用普通"
                 "增益场替代内部 AI 补偿");
         }
-        if (options.high_precision_host != nullptr &&
-            options.high_precision_compensation_host != nullptr) {
+        const unsigned high_precision_backends =
+            unsigned(options.high_precision_pipeline != nullptr) +
+            unsigned(options.high_precision_host != nullptr) +
+            unsigned(options.high_precision_compensation_host != nullptr);
+        if (high_precision_backends > 1) {
             return Status::error(
                 ErrorCode::invalid_argument,
-                "HighPrecision 两种 Host 不得同时提供；它们共享 ml_fis 进程级状态");
+                "HighPrecision 源码管线与旧 Host 必须唯一选择");
+        }
+        if (options.high_precision_pipeline != nullptr) {
+            if (options.compensate) {
+                return Status::error(
+                    ErrorCode::unsupported,
+                    "HighPrecision 源码管线的补偿分发尚未接通");
+            }
+            auto stitched = options.high_precision_pipeline->stitch(upper, lower);
+            if (!stitched) return stitched.status();
+            result.seam = std::move(stitched).value();
+            result.used_high_precision = true;
+            return result;
         }
         if (options.high_precision_compensation_host != nullptr) {
             DjiHighPrecisionCompensationHost& host =

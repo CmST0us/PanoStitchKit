@@ -1,3 +1,4 @@
+#include <mach-o/dyld.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -77,10 +78,14 @@ struct CommandLineOptions {
     std::string input_path;
     std::string output_path;
     std::size_t frame_count = kDefaultFrameCount;
+    bool all_frames = false;
+    std::size_t progress_every = 30U;
     std::uint32_t bitrate = kDefaultBitrate;
     std::optional<double> encoder_quality;
     bool overwrite = false;
-    DjiOq101Main10AiBackend ai_backend = DjiOq101Main10AiBackend::mnn;
+    bool high_precision = false;
+    DjiOq101Main10AiBackend ai_backend = DjiOq101Main10AiBackend::source;
+    std::string resource_root;
     DjiOq101Main10ComputeBackend compute_backend =
         DjiOq101Main10ComputeBackend::metal;
 };
@@ -136,9 +141,20 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
     if (output == nullptr || argc < 3) return false;
     output->input_path = argv[1];
     output->output_path = argv[2];
+    bool frame_range_set = false;
     for (int index = 3; index < argc; ++index) {
         const std::string argument = argv[index];
-        if (argument == "--frames" && index + 1 < argc) {
+        if (argument == "--all-frames") {
+            if (frame_range_set) return false;
+            frame_range_set = true;
+            output->all_frames = true;
+        } else if (argument == "--progress-every" && index + 1 < argc) {
+            std::uint64_t value = 0U;
+            if (!parseUnsigned(argv[++index], std::numeric_limits<std::size_t>::max(), &value)) return false;
+            output->progress_every = static_cast<std::size_t>(value);
+        } else if (argument == "--frames" && index + 1 < argc) {
+            if (frame_range_set) return false;
+            frame_range_set = true;
             std::uint64_t value = 0U;
             if (!parseUnsigned(argv[++index],
                                std::numeric_limits<std::size_t>::max(),
@@ -158,9 +174,13 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
             double value = 0.0;
             if (!parseEncoderQuality(argv[++index], &value)) return false;
             output->encoder_quality = value;
+        } else if (argument == "--resources" && index + 1 < argc) {
+            output->resource_root = argv[++index];
         } else if (argument == "--backend" && index + 1 < argc) {
             const std::string value = argv[++index];
-            if (value == "mnn") {
+            if (value == "source") {
+                output->ai_backend = DjiOq101Main10AiBackend::source;
+            } else if (value == "mnn") {
                 output->ai_backend = DjiOq101Main10AiBackend::mnn;
             } else if (value == "studio") {
                 output->ai_backend = DjiOq101Main10AiBackend::studio;
@@ -178,22 +198,26 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
             } else {
                 return false;
             }
+        } else if (argument == "--high-precision") {
+            output->high_precision = true;
         } else if (argument == "--overwrite") {
             output->overwrite = true;
         } else {
             return false;
         }
     }
-    return !output->input_path.empty() && !output->output_path.empty();
+    return !output->input_path.empty() && !output->output_path.empty() &&
+        (!output->high_precision || output->ai_backend == DjiOq101Main10AiBackend::source);
 }
 
 void printUsage() {
     std::cerr
         << "usage: pano_stitch_dji_osv_main10 <input.OSV> <output.mp4>\n"
-           "       [--frames N] [--backend mnn|studio]\n"
+           "       [--frames N | --all-frames] [--progress-every N] [--high-precision] [--backend source|mnn|studio] [--resources PATH]\n"
            "       [--compute-backend metal|cpu] [--bitrate bits_per_second]\n"
            "       [--encoder-quality 0..1]\n"
            "       [--overwrite]\n"
+           "默认使用 source 后端；须通过 --resources 指定 1.2.11 数据快照。\n"
            "注意：当前原生工具只输出视频轨，不复用 OSV 音频；未显式提供\n"
            "--encoder-quality 时保留 VideoToolbox 默认码率/质量策略。\n";
 }
@@ -498,6 +522,7 @@ struct NativePipeline {
     std::unique_ptr<VideoToolboxHevcEncoder> encoder;
     std::unique_ptr<HevcMp4Muxer> muxer;
     EncodedOutputQueue encoded_output;
+    std::size_t progress_every = 30U;
     std::size_t target_frame_count = 0U;
     std::size_t prepared_frame_count = 0U;
     std::size_t processed_frame_count = 0U;
@@ -558,7 +583,7 @@ Status validatePairTiming(const OsvDecodedFramePair& pair,
         pts_ticks.value() != expected_pts) {
         return Status::error(
             ErrorCode::invalid_format,
-            "双路 PTS/duration 与 30000/1001 metadata frame_index 不一致");
+            "双路 PTS/duration 与视频帧率及 metadata frame_index 不一致");
     }
     *pts_ticks_output = pts_ticks.value();
     return Status::success();
@@ -956,12 +981,11 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
             pipeline->last_diagnostics = result.diagnostics;
             if (!stitched_queue.push(std::move(output))) break;
             ++pipeline->processed_frame_count;
-            // stderr 默认逐次 flush；每秒报告一次即可观察长任务进度，避免 8K
-            // 实时导出为每一帧支付同步终端 I/O。
+            // 默认每 30 帧报告；TUI 可请求逐帧更新。
             if (pipeline->processed_frame_count == 1U ||
                 pipeline->processed_frame_count ==
                     pipeline->target_frame_count ||
-                (pipeline->processed_frame_count % 30U) == 0U) {
+                (pipeline->processed_frame_count % pipeline->progress_every) == 0U) {
                 std::cerr << "frame=" << pipeline->processed_frame_count << '/'
                           << pipeline->target_frame_count
                           << " pts=" << prepared.pts_ticks << '/'
@@ -1035,7 +1059,7 @@ Status processReadyPairs(NativePipeline* pipeline) {
             pts_ticks.value() != expected_pts) {
             return Status::error(
                 ErrorCode::invalid_format,
-                "双路 PTS/duration 与 30000/1001 metadata frame_index 不一致");
+                "双路 PTS/duration 与视频帧率及 metadata frame_index 不一致");
         }
 
         const auto frame_start = std::chrono::steady_clock::now();
@@ -1217,25 +1241,19 @@ Status validateInputContracts(const panostitchkit::OsvDemuxInfo& info,
             ErrorCode::unsupported,
             "原生 OQ101 工具只接受固定顺序的双路 3840x3840 BT.709 limited P010");
     }
-    if (slave.time_base.numerator != 1 ||
-        slave.time_base.denominator != 30000 ||
-        master.time_base.numerator != 1 ||
-        master.time_base.denominator != 30000 ||
-        slave.r_frame_rate.numerator != 30000 ||
-        slave.r_frame_rate.denominator != 1001 ||
-        master.r_frame_rate.numerator != 30000 ||
-        master.r_frame_rate.denominator != 1001 ||
-        slave.average_frame_rate.numerator != 30000 ||
-        slave.average_frame_rate.denominator != 1001 ||
-        master.average_frame_rate.numerator != 30000 ||
-        master.average_frame_rate.denominator != 1001) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "原生 OQ101 工具要求 time_base=1/30000 与帧率=30000/1001");
-    }
+    const auto fps=slave.r_frame_rate;const auto tb=slave.time_base;
+    if(fps.numerator<=0||fps.denominator<=0||tb.numerator<=0||tb.denominator<=0||
+       master.time_base.numerator!=tb.numerator||master.time_base.denominator!=tb.denominator||
+       master.r_frame_rate.numerator!=fps.numerator||master.r_frame_rate.denominator!=fps.denominator||
+       slave.average_frame_rate.numerator!=fps.numerator||slave.average_frame_rate.denominator!=fps.denominator||
+       master.average_frame_rate.numerator!=fps.numerator||master.average_frame_rate.denominator!=fps.denominator||
+       (std::int64_t(tb.denominator)*fps.denominator)%(std::int64_t(tb.numerator)*fps.numerator)!=0||
+       (std::int64_t(tb.denominator)*fps.denominator)/(std::int64_t(tb.numerator)*fps.numerator)<=0)
+        return Status::error(ErrorCode::unsupported,"Dual streams require identical constant frame rates and integral timestamp ticks per frame");
     if (!metadata.sensor_frame_rate.has_value() ||
+        !std::isfinite(*metadata.sensor_frame_rate) ||
         std::abs(static_cast<double>(*metadata.sensor_frame_rate) -
-                 30000.0 / 1001.0) > 0.001 ||
+                 double(fps.numerator) / fps.denominator) > std::max(0.001,1e-4*double(fps.numerator)/fps.denominator) ||
         requested_frames > metadata.imu_frames.size()) {
         return Status::error(
             ErrorCode::invalid_format,
@@ -1250,7 +1268,28 @@ std::uint64_t peakResidentBytes() noexcept {
     return static_cast<std::uint64_t>(usage.ru_maxrss);
 }
 
-int run(const CommandLineOptions& options) {
+// The existing native decoder contract submits one HEVC packet per frame.
+// Count both tracks to EOF rather than guessing from duration or IMU length.
+panostitchkit::Result<std::size_t> countAllFrames(const std::string& input) {
+    auto opened = OsvDemuxer::open(input);
+    if (!opened) return opened.status();
+    auto demuxer = std::move(opened).value();
+    std::array<std::size_t, 2> counts{};
+    for (std::size_t scanned = 0; scanned < kMaximumPacketsToScan; ++scanned) {
+        auto packet = demuxer->readPacket();
+        if (!packet) return packet.status();
+        if (!packet.value()) {
+            if (counts[0] == 0 || counts[0] != counts[1])
+                return Status::error(ErrorCode::invalid_format, "双路视频帧数为空或不一致");
+            return counts[0];
+        }
+        if (const auto* camera = std::get_if<OsvCameraVideoPacket>(&*packet.value()))
+            ++counts[camera->camera == OsvCamera::camera01_slave ? 0U : 1U];
+    }
+    return Status::error(ErrorCode::unsupported, "视频超过原生工具的 packet 扫描上限");
+}
+
+int run(CommandLineOptions options) {
     if (!panostitchkit::ffmpegOsvDemuxAvailable() ||
         !panostitchkit::ffmpegHevcMp4MuxAvailable()) {
         std::cerr << "当前构建缺少 FFmpeg OSV demux 或 HEVC MP4 mux\n";
@@ -1284,6 +1323,13 @@ int run(const CommandLineOptions& options) {
     }
 
     const auto begin = std::chrono::steady_clock::now();
+    if (options.all_frames) {
+        std::cerr << "stage=counting_frames\n";
+        auto count = countAllFrames(options.input_path);
+        if (!count) return fail("统计完整视频帧数", count.status());
+        options.frame_count = count.value();
+    }
+    std::cerr << "stage=initializing total=" << options.frame_count << '\n';
     auto metadata_result =
         panostitchkit::readDjiVideoMetadata(options.input_path);
     if (!metadata_result) return fail("读取 DJI metadata",
@@ -1308,6 +1354,11 @@ int run(const CommandLineOptions& options) {
 
     NativePipeline pipeline;
     pipeline.target_frame_count = options.frame_count;
+    pipeline.progress_every = options.progress_every;
+    const auto frame_rate=demuxer->info().camera_streams[0].r_frame_rate;
+    const auto time_base=demuxer->info().camera_streams[0].time_base;
+    pipeline.time_base_num=time_base.numerator;pipeline.time_base_den=time_base.denominator;
+    pipeline.expected_frame_duration_ticks=(std::int64_t(time_base.denominator)*frame_rate.denominator)/(std::int64_t(time_base.numerator)*frame_rate.numerator);
     pipeline.decoders[0].info = &demuxer->info().camera_streams[0];
     pipeline.decoders[1].info = &demuxer->info().camera_streams[1];
     for (std::size_t slot = 0; slot < pipeline.decoders.size(); ++slot) {
@@ -1335,6 +1386,12 @@ int run(const CommandLineOptions& options) {
     stitch_options.output_width = kExpectedOutputWidth;
     stitch_options.output_height = kExpectedOutputHeight;
     stitch_options.ai_backend = options.ai_backend;
+    stitch_options.high_precision = options.high_precision;
+    if(options.ai_backend==DjiOq101Main10AiBackend::source){
+        if(options.resource_root.empty()){std::cerr<<"Source backend requires --resources pointing to the 1.2.11 snapshot\n";return 1;}
+        stitch_options.resource_root=std::filesystem::absolute(options.resource_root).string();
+        stitch_options.dji_studio_application="/nonexistent/DJI Studio.app";
+    }
     stitch_options.compute_backend = options.compute_backend;
     status = pipeline.stitcher.initialize(metadata, stitch_options);
     if (!status) return fail("初始化 OQ101 Main10 Stitcher", status);
@@ -1351,8 +1408,8 @@ int run(const CommandLineOptions& options) {
     encoder_config.height = kExpectedOutputHeight;
     encoder_config.average_bitrate = options.bitrate;
     encoder_config.keyframe_interval = 60U;
-    encoder_config.frame_rate_numerator = 30000U;
-    encoder_config.frame_rate_denominator = 1001U;
+    encoder_config.frame_rate_numerator = frame_rate.numerator;
+    encoder_config.frame_rate_denominator = frame_rate.denominator;
     encoder_config.input_format =
         VideoToolboxPixelFormat::p010_video_range;
     encoder_config.color = VideoColorInfo{};
@@ -1381,8 +1438,8 @@ int run(const CommandLineOptions& options) {
     mux_config.overwrite_existing = options.overwrite;
     mux_config.width = kExpectedOutputWidth;
     mux_config.height = kExpectedOutputHeight;
-    mux_config.time_base = {1, 30000};
-    mux_config.frame_rate = {30000, 1001};
+    mux_config.time_base = {time_base.numerator,time_base.denominator};
+    mux_config.frame_rate = {frame_rate.numerator,frame_rate.denominator};
     auto muxer = HevcMp4Muxer::create(mux_config);
     if (!muxer) return fail("创建 video-only HEVC MP4 muxer",
                             muxer.status());
@@ -1481,7 +1538,7 @@ int run(const CommandLineOptions& options) {
                                   .count();
     const std::uint64_t peak_rss = peakResidentBytes();
     const double duration_seconds =
-        static_cast<double>(options.frame_count * 1001U) / 30000.0;
+        static_cast<double>(options.frame_count) * frame_rate.denominator / frame_rate.numerator;
     const auto p010_interop = pipeline.p010.gpuInteropInfo();
     if (options.compute_backend == DjiOq101Main10ComputeBackend::metal &&
         (p010_interop.gpu_decode_count != options.frame_count * 2U ||
@@ -1493,13 +1550,17 @@ int run(const CommandLineOptions& options) {
         std::cerr << "GPU P010 主链计数不符合零 CPU 边界契约\n";
         return 1;
     }
+    if(options.ai_backend==DjiOq101Main10AiBackend::source){
+        for(unsigned i=0;i<_dyld_image_count();++i){std::string path=_dyld_get_image_name(i);for(auto name:{"DJI Studio.app","DualStitcher.framework","PanoPreview","libdInfer","libMNN","ml_fis.framework","openmcv2.framework"})if(path.find(name)!=std::string::npos){std::cerr<<"Source run loaded private runtime: "<<path<<'\n';return 1;}}
+    }
     std::cout << "dji_osv_main10_ok=1"
               << " video_only=1 audio_mux=0"
               << " frames=" << pipeline.processed_frame_count
               << " duration_seconds=" << std::fixed << std::setprecision(6)
               << duration_seconds
               << " input=3840x3840x2 output=7680x3840"
-              << " frame_rate=30000/1001 time_base=1/30000"
+              << " frame_rate=" << frame_rate.numerator << '/' << frame_rate.denominator
+              << " time_base=" << time_base.numerator << '/' << time_base.denominator
               << " hardware_decode_camera01=1 hardware_decode_camera00=1"
               << " hardware_main10_encode=1"
               << " native_p010_metal=1 copy_to_p010_calls=0"
@@ -1523,10 +1584,11 @@ int run(const CommandLineOptions& options) {
               << p010_interop.cpu_readback_count
               << " p010_cpu_uploads="
               << p010_interop.cpu_upload_count
+              << " high_precision=" << (options.high_precision ? 1 : 0)
               << " ai_backend="
               << (options.ai_backend == DjiOq101Main10AiBackend::mnn
                       ? "mnn"
-                      : "studio")
+                      : options.ai_backend == DjiOq101Main10AiBackend::source ? "source" : "studio")
               << " compute_backend="
               << (options.compute_backend ==
                           DjiOq101Main10ComputeBackend::metal

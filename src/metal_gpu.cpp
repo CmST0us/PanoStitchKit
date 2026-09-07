@@ -20,6 +20,9 @@
 #endif
 
 namespace panostitchkit {
+#if defined(__APPLE__) && defined(__aarch64__)
+void* createSourceGlobalRotationLibrary(void*, std::string&);
+#endif
 namespace {
 
 bool isFiniteNonDegenerate(
@@ -219,10 +222,12 @@ Status validateMetalCpstCylinderMetadata(
             ErrorCode::invalid_argument,
             "Metal ordinary Cylinder 的 stitch_width 必须位于 (0,1]");
     }
-    if (seam_width == 0U || seam_width != output_width) {
+    // Native 1.2.11 can render a 7680-wide seam into a 3840x2160
+    // intermediate target. CPST tracks seam geometry, not target geometry.
+    if (seam_width == 0U) {
         return Status::error(
             ErrorCode::invalid_argument,
-            "Metal ordinary Cylinder 的 seam 宽度必须等于输出宽度");
+            "Metal ordinary Cylinder 的 seam 宽度必须非零");
     }
     const Status effect_status = validateMetalCylinderEffectControl(
         options.effect_control, texture_scale);
@@ -235,7 +240,7 @@ Status validateMetalCpstCylinderMetadata(
     if (cpst.factor_width != seam_width) {
         return Status::error(
             ErrorCode::invalid_argument,
-            "Metal ordinary Cylinder 的 CPST factor 宽度必须等于 seam/output 宽度");
+            "Metal ordinary Cylinder 的 CPST factor 宽度必须等于 seam 宽度");
     }
     if (slave_height == 0U || slave_height != master_height) {
         return Status::error(
@@ -323,7 +328,7 @@ constexpr std::size_t kMtlLoadActionDontCare = 0U;
 constexpr std::size_t kMtlStoreActionStore = 1U;
 constexpr std::size_t kMtlPrimitiveTypeTriangleStrip = 4U;
 constexpr std::size_t kMtlIndexTypeUInt32 = 1U;
-constexpr const char* kGlobalRotationKernelName =
+constexpr const char* kGlobalRotationPipelineName =
     "panostitchkit_global_rotation_rgba16f";
 constexpr const char* kPanoRectPipelineName =
     "panostitchkit.pano_rect_bgra8_rows";
@@ -343,77 +348,6 @@ constexpr const char* kCpstCylinderFragmentName =
 constexpr const char* kPanostitchKitMetalSource = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
-
-struct GlobalRotationParams {
-    float4 row0;
-    float4 row1;
-    float4 row2;
-    uint output_width;
-    uint output_height;
-    uint input_width;
-    uint input_height;
-};
-
-kernel void panostitchkit_global_rotation_rgba16f(
-    texture2d<half, access::sample> input [[texture(0)]],
-    texture2d<half, access::write> output [[texture(1)]],
-    constant GlobalRotationParams& params [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= params.output_width || gid.y >= params.output_height) {
-        return;
-    }
-
-    constexpr float pi = 3.14159265358979323846f;
-    constexpr float two_pi = 2.0f * pi;
-    const float u = (float(gid.x) + 0.5f) / float(params.output_width);
-    const float longitude = two_pi - u * two_pi;
-    const float raster_v =
-        1.0f - (float(gid.y) + 0.5f) / float(params.output_height);
-    const float half_width = float(params.output_width) * 0.5f;
-    const float adjusted_v =
-        (((half_width - float(params.output_height)) * 0.5f) +
-         float(params.output_height) * raster_v) /
-        half_width;
-    const float theta = adjusted_v * pi;
-    const float sin_theta = sin(theta);
-    const float3 direction = float3(
-        cos(longitude) * sin_theta,
-        sin(longitude) * sin_theta,
-        cos(theta));
-
-    float3 rotated = float3(
-        dot(params.row0.xyz, direction),
-        dot(params.row1.xyz, direction),
-        dot(params.row2.xyz, direction));
-    const float length_squared = dot(rotated, rotated);
-    if (!(length_squared > 0.0f) || !all(isfinite(rotated))) {
-        output.write(half4(0.0h, 0.0h, 0.0h, 1.0h), gid);
-        return;
-    }
-    rotated *= rsqrt(length_squared);
-
-    const float angle = atan2(rotated.y, rotated.x);
-    const float shifted = angle + pi;
-    float wrapped = shifted;
-    if (shifted < 0.0f) {
-        wrapped = angle + 3.0f * pi;
-    } else if (shifted > two_pi) {
-        wrapped = angle - pi;
-    }
-    const float2 source_uv = float2(
-        wrapped / two_pi,
-        acos(clamp(rotated.z, -1.0f, 1.0f)) / pi);
-    if (!all(isfinite(source_uv)) ||
-        any(source_uv < float2(0.0f)) ||
-        any(source_uv > float2(1.0f))) {
-        output.write(half4(0.0h, 0.0h, 0.0h, 1.0h), gid);
-        return;
-    }
-
-    constexpr sampler linear_clamp_sampler(
-        coord::normalized, address::clamp_to_edge, filter::linear);
-    output.write(input.sample(linear_clamp_sampler, source_uv), gid);
-}
 
 struct PanoRectRasterData {
     float4 position [[position]];
@@ -448,22 +382,28 @@ fragment PanoRectMrtOutput panostitchkit_pano_rect_fragment(
     texture2d<half, access::sample> master [[texture(0)]],
     texture2d<half, access::sample> slave [[texture(1)]],
     texture2d<half, access::sample> master_mask [[texture(2)]],
-    texture2d<half, access::sample> slave_mask [[texture(3)]]) {
+    texture2d<half, access::sample> slave_mask [[texture(3)]],
+    constant int2& effect_control [[buffer(0)]]) {
     constexpr sampler linear_clamp_sampler(
         coord::normalized, address::clamp_to_edge, filter::linear);
+    // Preserve the native padding-coordinate round trip even for zero padding.
+    // (uv - .5) + .5 has observable sampling rounding on real P010 frames.
+    const float scale = 1.0f - float(effect_control.y) * 2.0f / float(effect_control.x);
+    const float2 master_uv = (input.master_uv - .5f) / scale + .5f;
+    const float2 slave_uv = (input.slave_uv - .5f) / scale + .5f;
     PanoRectMrtOutput output;
     output.upper = float4(0.0f);
     output.lower = float4(0.0f);
-    if (panostitchkit_valid_uv(input.slave_uv)) {
-        const half4 raw = slave.sample(linear_clamp_sampler, input.slave_uv);
+    if (panostitchkit_valid_uv(slave_uv)) {
+        const half4 raw = slave.sample(linear_clamp_sampler, slave_uv);
         const half alpha =
-            slave_mask.sample(linear_clamp_sampler, input.slave_uv).r;
+            slave_mask.sample(linear_clamp_sampler, slave_uv).r;
         output.upper = float4(float3(raw.rgb), float(alpha));
     }
-    if (panostitchkit_valid_uv(input.master_uv)) {
-        const half4 raw = master.sample(linear_clamp_sampler, input.master_uv);
+    if (panostitchkit_valid_uv(master_uv)) {
+        const half4 raw = master.sample(linear_clamp_sampler, master_uv);
         const half alpha =
-            master_mask.sample(linear_clamp_sampler, input.master_uv).r;
+            master_mask.sample(linear_clamp_sampler, master_uv).r;
         output.lower = float4(float3(raw.rgb), float(alpha));
     }
     return output;
@@ -471,6 +411,9 @@ fragment PanoRectMrtOutput panostitchkit_pano_rect_fragment(
 
 struct CylinderRasterData {
     float4 position [[position]];
+    // Native Cylinder interpolates model position separately from model UV.
+    // Replacing (position.x + 1) / 2 with UV.x changes CPST sampling on dense grids.
+    float3 model_position;
     float2 master_uv;
     float2 slave_uv;
     float2 model_uv;
@@ -484,6 +427,7 @@ vertex CylinderRasterData panostitchkit_cylinder_vertex(
     uint vertex_id [[vertex_id]]) {
     CylinderRasterData output;
     output.position = positions[vertex_id];
+    output.model_position = positions[vertex_id].xyz;
     output.master_uv = master_uv[vertex_id];
     output.slave_uv = slave_uv[vertex_id];
     output.model_uv = model_uv[vertex_id];
@@ -545,10 +489,11 @@ inline float4 panostitchkit_apply_cpst(
          corrected_blue * luma.b) * green_inverse;
     const float alpha = alpha_texture.sample(
         linear_clamp_sampler, float2(alpha_position, 0.5f))[alpha_channel];
-    color.rgb = fma(
-        float3(alpha),
-        float3(corrected_red, corrected_green, corrected_blue) - original,
-        original);
+    // Preserve the native AIR mix intrinsic, including its rounding behavior.
+    color.rgb = mix(
+        original,
+        float3(corrected_red, corrected_green, corrected_blue),
+        float3(alpha));
     if (!apply_edge) return color;
 
     const float edge_alpha = edge_alpha_texture.sample(
@@ -632,7 +577,7 @@ fragment float4 panostitchkit_cpst_cylinder_fragment(
                 params.edge_ext_alpha_ratio
             : 0.0f;
         color = panostitchkit_apply_cpst(
-            color, input.model_uv.x, alpha_position,
+            color, (input.model_position.x + 1.0f) * 0.5f, alpha_position,
             factor01, alpha, 0u, apply_edge, edge_position,
             edge_factor01, edge_alpha, 0u, linear_clamp_sampler);
     } else if (params.ext_alpha_ratio > 0.0f &&
@@ -649,7 +594,7 @@ fragment float4 panostitchkit_cpst_cylinder_fragment(
                     params.edge_ext_alpha_ratio
             : 0.0f;
         color = panostitchkit_apply_cpst(
-            color, input.model_uv.x, alpha_position,
+            color, (input.model_position.x + 1.0f) * 0.5f, alpha_position,
             factor00, alpha, 1u, apply_edge, edge_position,
             edge_factor00, edge_alpha, 1u, linear_clamp_sampler);
     }
@@ -683,16 +628,6 @@ struct MtlViewport {
     double far_z;
 };
 
-struct alignas(16) GlobalRotationParams {
-    std::array<float, 4> row0;
-    std::array<float, 4> row1;
-    std::array<float, 4> row2;
-    std::uint32_t output_width;
-    std::uint32_t output_height;
-    std::uint32_t input_width;
-    std::uint32_t input_height;
-};
-
 struct CpstCylinderParams {
     float stitch_width;
     float texture_scale;
@@ -704,8 +639,6 @@ static_assert(sizeof(MtlOrigin) == 3U * sizeof(std::size_t));
 static_assert(sizeof(MtlSize) == 3U * sizeof(std::size_t));
 static_assert(sizeof(MtlRegion) == 6U * sizeof(std::size_t));
 static_assert(sizeof(MtlViewport) == 6U * sizeof(double));
-static_assert(sizeof(GlobalRotationParams) == 64U);
-static_assert(offsetof(GlobalRotationParams, output_width) == 48U);
 static_assert(sizeof(CpstCylinderParams) == 16U);
 
 class ObjcRuntime {
@@ -930,8 +863,14 @@ public:
             }
 
             void* pipeline = nullptr;
-            Status status = computePipelineForUnlocked(
-                kGlobalRotationKernelName, pipeline);
+            std::string air_error;
+            RetainedMetalObject global_library(runtime_);
+            global_library.reset(createSourceGlobalRotationLibrary(device_, air_error));
+            if (!global_library.get()) return Status::error(ErrorCode::invalid_format, air_error);
+            Status status = renderPipelineForUnlocked(
+                kGlobalRotationPipelineName, "psk_global_rotation_vertex",
+                "psk_global_rotation_fragment", {kMtlPixelFormatRgba16Float},
+                pipeline, global_library.get());
             if (!status) return status;
             status = renderPipelineForUnlocked(
                 kPanoRectPipelineName,
@@ -1029,6 +968,49 @@ public:
         transfer_counters_ = {};
     }
 
+    Result<MetalRgba16FloatFrame> renderGlobalRotation(
+        const MetalRgba16FloatFrame& input,
+        const DjiEisGlobalRotation3& rotation,
+        std::size_t output_width,
+        std::size_t output_height) {
+        Status status = validateGlobalRotationDimensions(
+            input.width(), input.height(), rotation, output_width, output_height);
+        if (!status) return status;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != MetalGpuSessionState::ready) {
+            return Status::error(ErrorCode::unsupported,
+                                 "Metal GPU Session 尚未成功初始化");
+        }
+#if defined(__APPLE__) && defined(__aarch64__)
+        AutoreleasePool pool(runtime_);
+        void* source = nullptr;
+        status = validateNativeTextureForSessionUnlocked(
+            input, MetalRgba16FloatTextureUsage::shader_read,
+            "Metal Global input", source);
+        if (!status) return status;
+        const auto pipeline = pipelines_.find(kGlobalRotationPipelineName);
+        if (pipeline == pipelines_.end() || pipeline->second == nullptr)
+            return executionStatusUnlocked("Metal Global pipeline 缺失");
+        void* output = nullptr;
+        std::shared_ptr<void> lease;
+        status = nativeOutputTextureUnlocked(
+            output_width, output_height, output, lease);
+        if (!status) return status;
+        void* command = runtime_.send<void*>(command_queue_, "commandBuffer");
+        status = encodeGlobalRotationUnlocked(
+            command, pipeline->second, source, input.width(), input.height(),
+            output, output_width, output_height, rotation);
+        if (!status) return executionStatusUnlocked(status.message);
+        status = commitAndWaitUnlocked(command, "Metal GPU-native Global");
+        if (!status) return status;
+        return MetalRgba16FloatFrameAppleBridge::retainAppleTexture(
+            output, std::move(lease));
+#else
+        return Status::error(ErrorCode::unsupported,
+                             "Metal GPU 后端当前只支持 Apple arm64");
+#endif
+    }
+
     Result<Rgba16FloatImage> renderGlobalRotation(
         ConstRgba16FloatImageView input,
         const DjiEisGlobalRotation3& rotation,
@@ -1047,7 +1029,7 @@ public:
 #if defined(__APPLE__) && defined(__aarch64__)
         AutoreleasePool pool(runtime_);
         const auto pipeline_iterator =
-            pipelines_.find(kGlobalRotationKernelName);
+            pipelines_.find(kGlobalRotationPipelineName);
         if (pipeline_iterator == pipelines_.end() ||
             pipeline_iterator->second == nullptr) {
             state_ = MetalGpuSessionState::execution_failed;
@@ -1078,7 +1060,7 @@ public:
             output_width,
             output_height,
             kMtlPixelFormatRgba16Float,
-            kMtlTextureUsageShaderRead | kMtlTextureUsageShaderWrite,
+            kMtlTextureUsageShaderRead | kMtlTextureUsageRenderTarget,
             output_texture);
         if (!output_texture_status) {
             return executionFailureUnlocked(
@@ -1461,6 +1443,50 @@ public:
             "PanoStitchKit Metal GPU 后端当前只支持 Apple arm64");
 #endif
     }
+
+    Result<Image> readbackBgra(const MetalBgra8UnormFrame& frame) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(state_!=MetalGpuSessionState::ready)return Status::error(ErrorCode::unsupported,"Metal session is not ready");
+#if defined(__APPLE__) && defined(__aarch64__)
+        AutoreleasePool pool(runtime_);void* texture=nullptr;
+        auto status=validateNativeBgraTextureForSessionUnlocked(frame,MetalBgra8UnormTextureUsage::shader_read,"Source NN readback",texture);if(!status)return status;
+        void* staging=nullptr;status=textureForSlotUnlocked("source_bgra.readback",frame.width(),frame.height(),kMtlPixelFormatBgra8Unorm,kMtlTextureUsageShaderRead|kMtlTextureUsageShaderWrite,staging);if(!status)return status;
+        status=copyBgraTexturesUnlocked(texture,staging,frame.width(),frame.height());if(!status)return status;texture=staging;
+        auto result=Image::allocate(frame.width(),frame.height(),PixelFormat::bgra8);if(!result)return result.status();
+        const MtlRegion region{{0,0,0},{frame.width(),frame.height(),1}};
+        runtime_.send<void>(texture,"getBytes:bytesPerRow:fromRegion:mipmapLevel:",static_cast<void*>(result.value().pixels.data()),result.value().row_stride,region,std::size_t(0));
+        ++transfer_counters_.pano_bgra8_readback_count;return result;
+#else
+        return Status::error(ErrorCode::unsupported,"Metal requires Apple arm64");
+#endif
+    }
+    Result<MetalBgra8UnormFrame> uploadBgra(ConstImageView image) {
+        if(!image.validate()||image.format!=PixelFormat::bgra8)return Status::error(ErrorCode::invalid_argument,"Source NN upload requires BGRA8");
+        auto frame=acquireMetalBgraFrame(image.width,image.height);if(!frame)return frame.status();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(state_!=MetalGpuSessionState::ready)return Status::error(ErrorCode::unsupported,"Metal session is not ready");
+#if defined(__APPLE__) && defined(__aarch64__)
+        AutoreleasePool pool(runtime_);void* texture=nullptr;
+        auto status=validateNativeBgraTextureForSessionUnlocked(frame.value(),MetalBgra8UnormTextureUsage::shader_read,"Source NN upload",texture);if(!status)return status;
+        void* staging=nullptr;status=textureForSlotUnlocked("source_bgra.upload",image.width,image.height,kMtlPixelFormatBgra8Unorm,kMtlTextureUsageShaderRead|kMtlTextureUsageShaderWrite,staging);if(!status)return status;
+        const MtlRegion region{{0,0,0},{image.width,image.height,1}};
+        runtime_.send<void>(staging,"replaceRegion:mipmapLevel:withBytes:bytesPerRow:",region,std::size_t(0),static_cast<const void*>(image.data),image.row_stride);
+        status=copyBgraTexturesUnlocked(staging,texture,image.width,image.height);if(!status)return status;
+        ++transfer_counters_.cylinder_seam_bgra8_upload_count;return std::move(frame.value());
+#else
+        return Status::error(ErrorCode::unsupported,"Metal requires Apple arm64");
+#endif
+    }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    Status copyBgraTexturesUnlocked(void* source,void* destination,std::size_t width,std::size_t height){
+        auto command=runtime_.send<void*>(command_queue_,"commandBuffer");if(!command)return Status::error(ErrorCode::io_error,"Cannot create BGRA blit command");
+        auto encoder=runtime_.send<void*>(command,"blitCommandEncoder");if(!encoder)return Status::error(ErrorCode::io_error,"Cannot create BGRA blit encoder");
+        const MtlOrigin origin{0,0,0};const MtlSize size{width,height,1};
+        runtime_.send<void>(encoder,"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",source,std::size_t(0),std::size_t(0),origin,size,destination,std::size_t(0),std::size_t(0),origin);
+        runtime_.send<void>(encoder,"endEncoding");return commitAndWaitUnlocked(command,"Source NN BGRA bridge");
+    }
+#endif
 
     Result<MetalBgra8UnormFrame> acquireMetalBgraFrame(
         std::size_t width,
@@ -2005,13 +2031,13 @@ public:
         const auto cylinder_pipeline =
             pipelines_.find(kCpstCylinderPipelineName);
         const auto global_pipeline =
-            pipelines_.find(kGlobalRotationKernelName);
+            pipelines_.find(kGlobalRotationPipelineName);
         if (cylinder_pipeline == pipelines_.end() ||
             cylinder_pipeline->second == nullptr ||
             global_pipeline == pipelines_.end() ||
             global_pipeline->second == nullptr) {
             return executionStatusUnlocked(
-                "Metal fused Cylinder→Global 缺少已缓存的 render/compute pipeline");
+                "Metal fused Cylinder→Global 缺少已缓存的 render pipeline");
         }
 
         auto cached_geometry = meshGeometryUnlocked(mesh);
@@ -2026,7 +2052,7 @@ public:
         Rgba16FloatImage output = std::move(allocated).value();
 
         // 该槽位也供独立 Cylinder API 使用；像素格式与 usage 完全相同，
-        // fused 路径只是不调用 getBytes，直接交给随后的 compute encoder。
+        // fused 路径只是不调用 getBytes，直接交给随后的 Global render encoder。
         void* intermediate_texture = nullptr;
         Status status = textureForSlotUnlocked(
             "cpst_cylinder.output",
@@ -2042,7 +2068,7 @@ public:
             rotated_width,
             rotated_height,
             kMtlPixelFormatRgba16Float,
-            kMtlTextureUsageShaderRead | kMtlTextureUsageShaderWrite,
+            kMtlTextureUsageShaderRead | kMtlTextureUsageRenderTarget,
             output_texture);
         if (!status) return executionStatusUnlocked(status.message);
 
@@ -2166,13 +2192,13 @@ public:
         const auto cylinder_pipeline =
             pipelines_.find(kCpstCylinderPipelineName);
         const auto global_pipeline =
-            pipelines_.find(kGlobalRotationKernelName);
+            pipelines_.find(kGlobalRotationPipelineName);
         if (cylinder_pipeline == pipelines_.end() ||
             cylinder_pipeline->second == nullptr ||
             global_pipeline == pipelines_.end() ||
             global_pipeline->second == nullptr) {
             return executionStatusUnlocked(
-                "Metal GPU-native fused 缺少已缓存的 render/compute pipeline");
+                "Metal GPU-native fused 缺少已缓存的 render pipeline");
         }
 
         void* slave_texture = nullptr;
@@ -2208,7 +2234,7 @@ public:
             return executionStatusUnlocked(status.message);
         }
         void* intermediate_texture = nullptr;
-        // GPU-native fused 路径的 8K 中间图只会被随后的 Global kernel
+        // GPU-native fused 路径的 8K 中间图只会被随后的 Global render pass
         // 采样，绝不做 CPU readback；使用 Private 避免 Shared 大纹理的
         // CPU-visible 映射开销。其他兼容 API 继续使用原 Shared 槽。
         status = textureForSlotUnlocked(
@@ -2344,13 +2370,13 @@ public:
         const auto cylinder_pipeline =
             pipelines_.find(kCpstCylinderPipelineName);
         const auto global_pipeline =
-            pipelines_.find(kGlobalRotationKernelName);
+            pipelines_.find(kGlobalRotationPipelineName);
         if (cylinder_pipeline == pipelines_.end() ||
             cylinder_pipeline->second == nullptr ||
             global_pipeline == pipelines_.end() ||
             global_pipeline->second == nullptr) {
             return executionStatusUnlocked(
-                "Metal 全 GPU fused 缺少已缓存的 render/compute pipeline");
+                "Metal 全 GPU fused 缺少已缓存的 render pipeline");
         }
 
         void* slave_texture = nullptr;
@@ -2613,16 +2639,17 @@ private:
         const std::string& vertex_name,
         const std::string& fragment_name,
         const std::vector<std::size_t>& color_formats,
-        void*& pipeline) {
+        void*& pipeline, void* source_library = nullptr) {
         const auto existing = pipelines_.find(cache_name);
         if (existing != pipelines_.end()) {
             pipeline = existing->second;
             return Status::success();
         }
+        if (!source_library) source_library = library_;
         void* ns_string_class = runtime_.objectClass("NSString");
         void* descriptor_class =
             runtime_.objectClass("MTLRenderPipelineDescriptor");
-        if (library_ == nullptr || ns_string_class == nullptr ||
+        if (source_library == nullptr || ns_string_class == nullptr ||
             descriptor_class == nullptr || color_formats.empty()) {
             return Status::error(
                 ErrorCode::unsupported,
@@ -2634,7 +2661,7 @@ private:
                 "stringWithUTF8String:",
                 name.c_str());
             return runtime_.send<void*>(
-                library_, "newFunctionWithName:", name_string);
+                source_library, "newFunctionWithName:", name_string);
         };
         RetainedMetalObject vertex(runtime_);
         RetainedMetalObject fragment(runtime_);
@@ -3217,15 +3244,16 @@ private:
         return Status::success();
     }
 
-    Status uploadSrgbMaskUnlocked(const std::string& slot,
+    Status uploadSrgbMaskUnlocked(const std::string& base_slot,
                                   const DjiPanoRectSrgbMask& mask,
                                   void*& texture,
                                   bool immutable) {
+        const std::string slot = base_slot + (mask.srgb_sampling ? ".srgb" : ".linear");
         const Status texture_status = textureForSlotUnlocked(
             slot,
             mask.width,
             mask.height,
-            kMtlPixelFormatBgra8UnormSrgb,
+            mask.srgb_sampling ? kMtlPixelFormatBgra8UnormSrgb : kMtlPixelFormatBgra8Unorm,
             kMtlTextureUsageShaderRead,
             texture);
         if (!texture_status) return texture_status;
@@ -3495,6 +3523,9 @@ private:
         setFragmentTextureUnlocked(encoder, slave_texture, 1U);
         setFragmentTextureUnlocked(encoder, master_mask_texture, 2U);
         setFragmentTextureUnlocked(encoder, slave_mask_texture, 3U);
+        const std::array<std::int32_t, 2> effect_control{1, 0};
+        runtime_.send<void>(encoder, "setFragmentBytes:length:atIndex:",
+            static_cast<const void*>(effect_control.data()), sizeof(effect_control), std::size_t(0));
         runtime_.send<void>(
             encoder,
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
@@ -3859,56 +3890,98 @@ private:
                 ErrorCode::io_error,
                 "Metal 全局旋转编码缺少 command buffer、pipeline 或纹理");
         }
-        GlobalRotationParams params{};
-        params.row0 = {rotation.values[0], rotation.values[1],
-                       rotation.values[2], 0.0F};
-        params.row1 = {rotation.values[3], rotation.values[4],
-                       rotation.values[5], 0.0F};
-        params.row2 = {rotation.values[6], rotation.values[7],
-                       rotation.values[8], 0.0F};
-        params.output_width = static_cast<std::uint32_t>(output_width);
-        params.output_height = static_cast<std::uint32_t>(output_height);
-        params.input_width = static_cast<std::uint32_t>(input_width);
-        params.input_height = static_cast<std::uint32_t>(input_height);
-
+        // initCylinderRotate constructs in double before narrowing to float.
+        // The 1.2.11 valid-innate host passes getInnateMeta(240)'s 240x120
+        // fields through context+0x140 to initCylinderRotate. See the pinned
+        // research_global_host_1211_contract.py audit.
+        constexpr unsigned grid_width = 240U;
+        constexpr unsigned grid_height = 120U;
+        static const auto positions = [] {
+            std::vector<DjiPanoMeshVertex> values;
+            values.reserve(grid_width * grid_height);
+            for (unsigned y = 0; y < grid_height; ++y) {
+                for (unsigned x = 0; x < grid_width; ++x) {
+                    values.push_back({
+                        float((double(x) / (grid_width - 1) - .5) * 2),
+                        float((double(y) / (grid_height - 1) - .5) * 2),
+                        0.0F, 1.0F});
+                }
+            }
+            return values;
+        }();
+        static const auto coordinates = [] {
+            std::vector<DjiPanoMeshTexCoord> values;
+            values.reserve(grid_width * grid_height);
+            for (unsigned y = 0; y < grid_height; ++y) {
+                for (unsigned x = 0; x < grid_width; ++x) {
+                    values.push_back({float(double(x) / (grid_width - 1)),
+                                      float(double(y) / (grid_height - 1))});
+                }
+            }
+            return values;
+        }();
+        static const auto indices = [] {
+            std::vector<std::uint32_t> values;
+            for (unsigned y = 0; y < grid_height - 1; ++y) {
+                if (y != 0U) {
+                    values.push_back((y + 1) * grid_width - 1);
+                    values.push_back(y * grid_width);
+                }
+                for (unsigned x = 0; x < grid_width; ++x) {
+                    values.push_back(y * grid_width + x);
+                    values.push_back((y + 1) * grid_width + x);
+                }
+            }
+            return values;
+        }();
+        void* vertices = nullptr;
+        void* uv = nullptr;
+        void* elements = nullptr;
+        Status status = uploadStaticMeshBufferUnlocked(
+            "global.positions", 1, positions.data(),
+            positions.size() * sizeof(DjiPanoMeshVertex), vertices);
+        if (!status) return status;
+        status = uploadStaticMeshBufferUnlocked(
+            "global.uv", 1, coordinates.data(),
+            coordinates.size() * sizeof(DjiPanoMeshTexCoord), uv);
+        if (!status) return status;
+        status = uploadStaticMeshBufferUnlocked(
+            "global.indices", 1, indices.data(),
+            indices.size() * sizeof(std::uint32_t), elements);
+        if (!status) return status;
+        void* pass = renderPassDescriptorUnlocked({output_texture});
+        if (!pass) return Status::error(ErrorCode::io_error,
+                                        "Cannot create global render pass");
         void* encoder = runtime_.send<void*>(
-            command_buffer, "computeCommandEncoder");
-        if (encoder == nullptr) {
-            return Status::error(
-                ErrorCode::io_error,
-                "Metal command buffer 无法创建 global compute encoder");
+            command_buffer, "renderCommandEncoderWithDescriptor:", pass);
+        if (!encoder) return Status::error(ErrorCode::io_error,
+                                           "Cannot create global render encoder");
+        runtime_.send<void>(encoder, "setRenderPipelineState:", pipeline);
+        const MtlViewport viewport{
+            0, 0, double(output_width), double(output_height), 0, 1};
+        runtime_.send<void>(encoder, "setViewport:", viewport);
+        setVertexBufferUnlocked(encoder, vertices, 0);
+        setVertexBufferUnlocked(encoder, uv, 1);
+        setFragmentTextureUnlocked(encoder, input_texture, 0);
+        std::array<float, 12> matrix{};
+        for (unsigned c = 0; c < 3; ++c) {
+            for (unsigned r = 0; r < 3; ++r)
+                matrix[c * 4 + r] = rotation.values[r * 3 + c];
         }
-        runtime_.send<void>(encoder, "setComputePipelineState:", pipeline);
+        const std::array<float, 2> destination{
+            float(output_width), float(output_height)};
+        const std::array<float, 2> source{
+            float(input_width), float(input_height)};
+        runtime_.send<void>(encoder, "setFragmentBytes:length:atIndex:",
+            static_cast<const void*>(matrix.data()), sizeof(matrix), std::size_t(0));
+        runtime_.send<void>(encoder, "setFragmentBytes:length:atIndex:",
+            static_cast<const void*>(destination.data()), sizeof(destination), std::size_t(1));
+        runtime_.send<void>(encoder, "setFragmentBytes:length:atIndex:",
+            static_cast<const void*>(source.data()), sizeof(source), std::size_t(2));
         runtime_.send<void>(encoder,
-                            "setTexture:atIndex:",
-                            input_texture,
-                            static_cast<std::size_t>(0U));
-        runtime_.send<void>(encoder,
-                            "setTexture:atIndex:",
-                            output_texture,
-                            static_cast<std::size_t>(1U));
-        runtime_.send<void>(encoder,
-                            "setBytes:length:atIndex:",
-                            static_cast<const void*>(&params),
-                            sizeof(params),
-                            static_cast<std::size_t>(0U));
-
-        const std::size_t execution_width = std::max<std::size_t>(
-            1U, runtime_.send<std::size_t>(pipeline, "threadExecutionWidth"));
-        const std::size_t maximum_threads = std::max<std::size_t>(
-            1U,
-            runtime_.send<std::size_t>(
-                pipeline, "maxTotalThreadsPerThreadgroup"));
-        const std::size_t group_width =
-            std::min(execution_width, maximum_threads);
-        const std::size_t group_height = std::max<std::size_t>(
-            1U, std::min<std::size_t>(8U, maximum_threads / group_width));
-        const MtlSize grid{output_width, output_height, 1U};
-        const MtlSize threadgroup{group_width, group_height, 1U};
-        runtime_.send<void>(encoder,
-                            "dispatchThreads:threadsPerThreadgroup:",
-                            grid,
-                            threadgroup);
+            "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+            kMtlPrimitiveTypeTriangleStrip, indices.size(), kMtlIndexTypeUInt32,
+            elements, std::size_t(0));
         runtime_.send<void>(encoder, "endEncoding");
         return Status::success();
     }
@@ -4112,6 +4185,13 @@ MetalGpuTransferCounters MetalGpuSession::transferCounters() const noexcept {
 
 void MetalGpuSession::resetTransferCounters() noexcept {
     if (impl_) impl_->resetTransferCounters();
+}
+
+Result<Image> MetalGpuSession::readbackMetalBgra8UnormFrame(const MetalBgra8UnormFrame& frame){
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"Moved-from Metal session");return impl_->readbackBgra(frame);
+}
+Result<MetalBgra8UnormFrame> MetalGpuSession::uploadMetalBgra8UnormFrame(ConstImageView image){
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"Moved-from Metal session");return impl_->uploadBgra(image);
 }
 
 Result<DjiPanoRectBgra8Pair>
@@ -4364,6 +4444,18 @@ MetalGpuSession::renderDjiOsmo360GlobalRotationRgba16Float(
                                        row_major_rotation,
                                        output_width,
                                        output_height);
+}
+
+Result<MetalRgba16FloatFrame>
+MetalGpuSession::renderDjiOsmo360GlobalRotationRgba16Float(
+    const MetalRgba16FloatFrame& input,
+    const DjiEisGlobalRotation3& row_major_rotation,
+    std::size_t output_width,
+    std::size_t output_height) {
+    if (!impl_) return Status::error(ErrorCode::invalid_argument,
+                                     "Metal GPU Session 已被移动");
+    return impl_->renderGlobalRotation(
+        input, row_major_rotation, output_width, output_height);
 }
 
 }  // namespace panostitchkit

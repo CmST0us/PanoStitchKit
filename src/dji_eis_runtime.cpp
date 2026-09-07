@@ -552,6 +552,10 @@ Status DjiEisRuntimeHost::initialize(
         auto resources = resolveDjiStudio1145Resources(options.resource_root);
         if (!resources) return resources.status();
         runtime_path = resources.value().eis_runtime_bundle;
+        if (runtime_path.empty()) {
+            return Status::error(ErrorCode::unsupported,
+                                 "资源包不包含可选的私有 EIS oracle bundle");
+        }
     } else {
         auto canonical = canonicalRuntimeFile(runtime_path);
         if (!canonical) return canonical.status();

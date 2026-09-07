@@ -1339,7 +1339,7 @@
             </div>
 
             <div class="grid-3">
-              <div class="card"><div class="card-kicker">RESOURCE ROOT</div><h4><code>resources/dji-studio/<br>1.1.45-build26798</code></h4><p class="muted small">构建期默认路径，可由同名 CMake cache path 覆盖。</p></div>
+              <div class="card"><div class="card-kicker">RESOURCE ROOT</div><h4><code>外部旧版资源<br>（仓库已移除）</code></h4><p class="muted small">历史旧版外部路径；仓库已移除该资源，默认不配置。</p></div>
               <div class="card"><div class="card-kicker">INTEGRITY</div><div class="metric-value">162</div><div class="metric-label">项资源由 SHA256SUMS 全量验签</div></div>
               <div class="card"><div class="card-kicker">TARGET</div><h4>macOS arm64</h4><p class="muted small">私有 Runtime Host 的已验证平台；便携 CPU 算法不受此限制。</p></div>
             </div>
@@ -1364,7 +1364,7 @@
               <button class="copy-button" type="button" aria-label="复制资源校验命令">复制</button>
               <pre><code>make verify-dji-resources
 # 等价底层检查：
-cd resources/dji-studio/1.1.45-build26798
+cd /absolute/path/to/external-dji-1145
 shasum -a 256 -c SHA256SUMS</code></pre>
             </div>
 
@@ -1372,7 +1372,7 @@ shasum -a 256 -c SHA256SUMS</code></pre>
               <strong>授权与发布边界</strong>
               <p>DJI Studio 提取的模型、配置、标定和蒙版仍归原权利人所有。仓库副本只用于经授权的本地兼容性研究与版本复现，不自动授予对外分发、再许可或商业使用权。发布前必须由项目维护者确认授权范围。</p>
             </div>
-            <p class="source-ref">resources/dji-studio/1.1.45-build26798/README.md；CMakeLists.txt:7-9, 155-163</p>
+            <p class="source-ref">/absolute/path/to/external-dji-1145/README.md；CMakeLists.txt:7-9, 155-163</p>
           </section>
 
           <section id="integration">
@@ -1630,7 +1630,7 @@ for (auto pair : decoded_pts_pairs) {
                   <tr><td>AI Sep Host</td><td><a href="../src/pis_flow_ai_sep.cpp"><code>src/pis_flow_ai_sep.cpp</code></a> / <a href="../include/panostitchkit/pis_flow_ai_sep.hpp"><code>pis_flow_ai_sep.hpp</code></a></td><td><code>stitch</code> 诊断路径、<code>stitchMetal</code> 借用纹理路径</td></tr>
                   <tr><td>产品分派</td><td><a href="../src/stitcher.cpp"><code>src/stitcher.cpp</code></a> / <a href="../include/panostitchkit/stitcher.hpp"><code>stitcher.hpp</code></a></td><td>route: 3179-3254；geometry: 3256-3455；Sep: 3638-3729；整图边界: 4014-4080</td></tr>
                   <tr><td>全局旋转</td><td><a href="../src/eis_global_render.cpp"><code>src/eis_global_render.cpp</code></a> / <a href="../include/panostitchkit/eis_global_render.hpp"><code>eis_global_render.hpp</code></a></td><td>matrix: 29-48；sampler: 131-245；render: 248+</td></tr>
-                  <tr><td>资源解析</td><td><a href="../src/dji_studio_resources.cpp"><code>src/dji_studio_resources.cpp</code></a> / <a href="../resources/dji-studio/1.1.45-build26798/README.md"><code>resources/.../README.md</code></a></td><td>固定布局、来源、完整性与授权边界</td></tr>
+                  <tr><td>资源解析</td><td><a href="../src/dji_studio_resources.cpp"><code>src/dji_studio_resources.cpp</code></a> / <code>外部旧版资源 README.md</code></td><td>固定布局、来源、完整性与授权边界</td></tr>
                   <tr><td>总览与证据</td><td><a href="../README.md"><code>README.md</code></a> / <a href="reverse-engineering.md"><code>docs/reverse-engineering.md</code></a> / <a href="research-pano-eis-renderer.md"><code>docs/research-pano-eis-renderer.md</code></a></td><td>能力、产品分派、oracle 与禁止外推</td></tr>
                 </tbody>
               </table>

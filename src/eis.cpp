@@ -1,6 +1,7 @@
 #include "panostitchkit/eis.hpp"
 
 #include "panostitchkit/video_metadata.hpp"
+#include "panostitchkit/eis_rotation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -421,9 +422,11 @@ Quaternion djiEisQuaternionSlerp(const Quaternion& first,
                                  const Quaternion& second,
                                  double interpolation) noexcept {
     Quaternion adjusted_second = second;
-    float cosine = static_cast<float>(
-        first.x * second.x + first.y * second.y + first.z * second.z +
-        first.w * second.w);
+    // 1.1.45 arm64: y product -> FMA(x) -> FMA(z) -> FMA(w)。
+    // 显式保留顺序，不能依赖编译器自行选择乘加融合。
+    float cosine = static_cast<float>(std::fma(first.w, second.w,
+        std::fma(first.z, second.z,
+            std::fma(first.x, second.x, first.y * second.y))));
     if (cosine < 0.0F) {
         adjusted_second = {
             -second.x, -second.y, -second.z, -second.w};
@@ -449,16 +452,17 @@ Quaternion djiEisQuaternionSlerp(const Quaternion& first,
 
     const float first_weight_float = static_cast<float>(first_weight);
     const float second_weight_float = static_cast<float>(second_weight);
-    return normalizeWithoutFallback({
-        first.x * first_weight_float +
-            adjusted_second.x * second_weight_float,
-        first.y * first_weight_float +
-            adjusted_second.y * second_weight_float,
-        first.z * first_weight_float +
-            adjusted_second.z * second_weight_float,
-        first.w * first_weight_float +
-            adjusted_second.w * second_weight_float,
-    });
+    const Quaternion result{
+        std::fma(first.x, first_weight_float, adjusted_second.x * second_weight_float),
+        std::fma(first.y, first_weight_float, adjusted_second.y * second_weight_float),
+        std::fma(first.z, first_weight_float, adjusted_second.z * second_weight_float),
+        std::fma(first.w, first_weight_float, adjusted_second.w * second_weight_float),
+    };
+    const double length = std::sqrt(std::fma(result.w, result.w,
+        std::fma(result.z, result.z,
+            std::fma(result.x, result.x, result.y * result.y))));
+    return {result.x / length, result.y / length,
+            result.z / length, result.w / length};
 }
 
 DjiEisMatrix4 djiEisQuaternionToMatrix(const Quaternion& input) noexcept {
@@ -497,6 +501,92 @@ DjiEisMatrix4 djiEisQuaternionToMatrix(const Quaternion& input) noexcept {
     return matrix;
 }
 
+namespace {
+// Studio 1.2.11 quaternionMul uses the reversed Hamilton product. Keep its
+// explicit FMA sequence here: the generic quaternion API has Hamilton semantics.
+Quaternion sliceQuaternionProduct(const Quaternion& a, const Quaternion& b) {
+    const Quaternion p{
+        std::fma(-a.y, b.z, std::fma(a.z, b.y,
+            std::fma(a.w, b.x, a.x * b.w))),
+        std::fma(-a.z, b.x, std::fma(a.x, b.z,
+            std::fma(a.w, b.y, a.y * b.w))),
+        std::fma(-a.x, b.y, std::fma(a.y, b.x,
+            std::fma(a.w, b.z, a.z * b.w))),
+        std::fma(-a.z, b.z, std::fma(-a.y, b.y,
+            std::fma(a.w, b.w, -(b.x * a.x))))};
+    const double length = std::sqrt(std::fma(p.w, p.w,
+        std::fma(p.z, p.z, std::fma(p.x, p.x, p.y * p.y))));
+    if (length < kDjiEisQuaternionLengthThreshold) return {};
+    return {p.x / length, p.y / length, p.z / length, p.w / length};
+}
+Quaternion sliceQuaternionInverse(const Quaternion& q) {
+    const double length = std::sqrt(std::fma(q.w, q.w,
+        std::fma(q.z, q.z, std::fma(q.x, q.x, q.y * q.y))));
+    return {-q.x / length, -q.y / length, -q.z / length, q.w / length};
+}
+// 1.2.11 rotationToQuaternion: conjugated result, no normalization.
+Quaternion sliceRotationQuaternion(const DjiEisRotation3d& rotation) {
+    const auto& m = rotation.values;
+    Quaternion q;
+    const double trace = (m[0] + m[4]) + m[8];
+    if (trace > 0.0) {
+        const double scale = 0.5 / std::sqrt(trace + 1.0);
+        q = {scale * (m[7] - m[5]), scale * (m[2] - m[6]),
+             scale * (m[3] - m[1]), 0.25 / scale};
+    } else if (m[0] > m[4] && m[0] > m[8]) {
+        const double root = std::sqrt(((m[0] + 1.0) - m[4]) - m[8]);
+        const double scale = root + root;
+        q = {scale * 0.25, (m[1] + m[3]) / scale,
+             (m[2] + m[6]) / scale, (m[7] - m[5]) / scale};
+    } else if (m[4] > m[8]) {
+        const double root = std::sqrt(((m[4] + 1.0) - m[0]) - m[8]);
+        const double scale = root + root;
+        q = {(m[1] + m[3]) / scale, scale * 0.25,
+             (m[5] + m[7]) / scale, (m[2] - m[6]) / scale};
+    } else {
+        const double root = std::sqrt(((m[8] + 1.0) - m[0]) - m[4]);
+        const double scale = root + root;
+        q = {(m[2] + m[6]) / scale, (m[5] + m[7]) / scale,
+             scale * 0.25, (m[3] - m[1]) / scale};
+    }
+    return {-q.x, -q.y, -q.z, q.w};
+}
+}  // namespace
+
+Result<DjiEisVideoPanoRollingOptions> makeDjiOq101PanoRollingOptions(
+    const PanoramaCalibration& calibration) {
+    auto tuning = makeDjiOq101EisFineTuning(calibration);
+    if (!tuning) return tuning.status();
+    DjiEisVideoPanoRollingOptions output;
+    output.master_post_rotation_0 = tuning.value().quaternion_0810;
+    output.master_post_rotation_1 = tuning.value().quaternion_0850;
+    const auto& master = calibration.master;
+    const auto& slave = calibration.slave;
+    if (master.calibration_temperature >= 1 && slave.calibration_temperature >= 1) {
+        output.slave_post_rotation_1 = slave.camera_imu_extrinsic;
+    } else {
+        constexpr double pi = 0x1.921fb542fe938p+1;
+        const auto lensQuaternion = [&](const FactoryLensCalibration& lens) {
+            return sliceRotationQuaternion(djiEisThreeAxisRotation(
+                (lens.pitch / 180.0) * pi, (lens.yaw / 180.0) * pi,
+                (lens.roll / 180.0) * pi));
+        };
+        const auto q_slave = lensQuaternion(slave);
+        const auto q_master = lensQuaternion(master);
+        const auto q_7a8 = sliceRotationQuaternion(tuning.value().rotation_07a8);
+        const auto q_760 = sliceRotationQuaternion(tuning.value().rotation_0760);
+        auto q = sliceQuaternionProduct(sliceQuaternionInverse(q_master), q_760);
+        q = sliceQuaternionProduct(q_slave, q);
+        output.slave_post_rotation_1 = sliceQuaternionProduct(q_7a8, q);
+    }
+    if (!isFiniteNonZero(output.slave_post_rotation_1)) {
+        return Status::error(ErrorCode::invalid_format,
+                             "OQ101 rolling camera-IMU quaternion is invalid");
+    }
+    output.slave_post_rotation_0 = sliceQuaternionInverse(output.slave_post_rotation_1);
+    return output;
+}
+
 Result<std::vector<DjiEisMatrix4>> buildDjiEisSliceRotations(
     const std::vector<Quaternion>& samples,
     const DjiEisSliceRotationOptions& options) {
@@ -514,7 +604,7 @@ Result<std::vector<DjiEisMatrix4>> buildDjiEisSliceRotations(
     }
 
     const Quaternion inverse_reference =
-        djiEisQuaternionInverse(samples[options.reference_index]);
+        sliceQuaternionInverse(samples[options.reference_index]);
     std::vector<DjiEisMatrix4> matrices;
     matrices.reserve(samples.size());
     for (const Quaternion& sample : samples) {
@@ -523,11 +613,11 @@ Result<std::vector<DjiEisMatrix4>> buildDjiEisSliceRotations(
                                  "EIS 切片姿态必须为有限非零四元数");
         }
         Quaternion rotation =
-            djiEisQuaternionMultiply(sample, inverse_reference);
-        rotation = djiEisQuaternionMultiply(
+            sliceQuaternionProduct(sample, inverse_reference);
+        rotation = sliceQuaternionProduct(
             rotation, options.post_rotation_0);
-        rotation = djiEisQuaternionMultiply(
-            rotation, options.post_rotation_1);
+        rotation = sliceQuaternionProduct(
+            options.post_rotation_1, rotation);
         rotation = djiEisGimbalToCamera(rotation);
         matrices.push_back(djiEisQuaternionToMatrix(rotation));
     }

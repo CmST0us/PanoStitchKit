@@ -14,11 +14,35 @@ void require(bool condition, const std::string& message) {
     }
 }
 
+void testHighPrecisionBackendSelection() {
+    using namespace panostitchkit;
+    require(!DjiOq101Main10StitcherOptions{}.high_precision, "Ordinary default changed");
+    for (auto backend : {DjiOq101Main10AiBackend::mnn, DjiOq101Main10AiBackend::studio}) {
+        DjiOq101Main10Stitcher stitcher;
+        DjiOq101Main10StitcherOptions options;
+        options.high_precision = true; options.ai_backend = backend;
+        auto status = stitcher.initialize({}, options);
+        require(!status && status.code == ErrorCode::unsupported &&
+                status.message.find("source backend") != std::string::npos,
+                "HighPrecision selected a private backend");
+    }
+}
+
+void testSourceResourceValidation() {
+    using namespace panostitchkit;
+    DjiOq101Main10Stitcher stitcher;DjiOq101Main10StitcherOptions options;
+    options.input_width=3840;options.input_height=3840;options.dji_studio_application.clear();
+    auto status=stitcher.initialize({},options);
+    require(!status&&status.message.find("resource_root")!=std::string::npos,"Source backend must require explicit resources without requiring Studio app");
+    stitcher.reset();options.resource_root="/nonexistent/1.2.11";status=stitcher.initialize({},options);
+    require(!status&&status.message.find("应用包")==std::string::npos,"Source backend required private application path");
+}
+
 void testDefaultsAndUninitializedState() {
     const panostitchkit::DjiOq101Main10StitcherOptions options;
     require(options.ai_backend ==
-                panostitchkit::DjiOq101Main10AiBackend::mnn,
-            "默认 AI backend 必须是 mnn");
+                panostitchkit::DjiOq101Main10AiBackend::source,
+            "默认 AI backend 必须是无需私有运行时的 source");
     require(options.compute_backend ==
                 panostitchkit::DjiOq101Main10ComputeBackend::metal,
             "默认 compute backend 必须是 metal");
@@ -160,6 +184,8 @@ void testMoveKeepsObjectsResettable() {
 
 int main() {
     try {
+        testHighPrecisionBackendSelection();
+        testSourceResourceValidation();
         testDefaultsAndUninitializedState();
         testConfigurationFailuresDoNotLoadPrivateRuntime();
         testMetadataFailurePrecedesResourceResolution();

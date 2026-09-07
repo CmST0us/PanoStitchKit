@@ -1,3 +1,8 @@
-.DS_Store
-build/
+# Local build and distribution output
+/build/
+/dist/
 
+# Python bytecode and macOS metadata
+__pycache__/
+*.py[cod]
+.DS_Store

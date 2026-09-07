@@ -136,10 +136,16 @@ public:
         std::size_t width,
         std::size_t height);
 
+    // Explicit source-NN bridge for BGRA8 textures via shared staging. The producer must
+    // have completed before readback. Counts each read/upload in transferCounters.
+    Result<Image> readbackMetalBgra8UnormFrame(const MetalBgra8UnormFrame& frame);
+    Result<MetalBgra8UnormFrame> uploadMetalBgra8UnormFrame(ConstImageView image);
+
     // ordinary Main10 的 colorAdjust=1 Cylinder GPU stage。两眼原图为
     // RGBA16Float，中央 seam 为物理 BGRA8Unorm，输出为 RGBA16Float。
     // cpst 必须是同一帧完整 7 组 payload；valid=false、任一组残缺或尺寸与
     // 本帧不符都会失败闭合，绝不静默降级到 colorAdjust=0。
+    // 输出尺寸可独立于 seam 尺寸；CPST factor_width 必须匹配 seam 宽度。
     Result<Rgba16FloatImage> renderDjiEisCpstCylinderRgba16Float(
         const DjiEisDualCameraCpuMesh& mesh,
         ConstRgba16FloatImageView color_texture_0_slave,
@@ -233,6 +239,13 @@ public:
     // 失败或 command buffer 执行失败时均返回失败 Result。
     Result<Rgba16FloatImage> renderDjiOsmo360GlobalRotationRgba16Float(
         ConstRgba16FloatImageView input,
+        const DjiEisGlobalRotation3& row_major_rotation,
+        std::size_t output_width = 0U,
+        std::size_t output_height = 0U);
+
+    // 同一源码 AIR 光栅路径；输入/输出保持 GPU 驻留，不上传或读回像素。
+    Result<MetalRgba16FloatFrame> renderDjiOsmo360GlobalRotationRgba16Float(
+        const MetalRgba16FloatFrame& input,
         const DjiEisGlobalRotation3& row_major_rotation,
         std::size_t output_width = 0U,
         std::size_t output_height = 0U);

@@ -1,3 +1,4 @@
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "panostitchkit/panostitchkit.hpp"
+#include "rolling_slice_1211_golden.hpp"
 #include "../src/configuration_generation.hpp"
 #include "../src/dji_eis_runtime_internal.hpp"
 #include "../src/ml_fis_runtime_lease.hpp"
@@ -598,6 +600,7 @@ std::vector<std::uint8_t> makeOq101Dewarp(float marker,
     appendProtoFloat(output, 8, -0.0004F);
     appendProtoFloat(output, 10, 3840.0F);
     appendProtoFloat(output, 11, 1920.0F);
+    appendProtoFloat(output, 24, marker == 2000.0F ? 8.0F : 3.0F);
     if (!omit_proto3_zero || yaw != 0.0F) {
         appendProtoFloat(output, 12, yaw);
     }
@@ -633,7 +636,11 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
     const std::string& proto_file_name = "dvtm_oqb101.proto",
     bool proto3_zero_defaults = false,
     bool omit_vsync_message = false,
-    bool omit_readout_message = false) {
+    bool omit_readout_message = false,
+    std::optional<float> temperature = std::nullopt,
+    bool omit_imu = false,
+    bool omit_exposure = false,
+    bool empty_exposure = false) {
     std::vector<std::uint8_t> clip_header;
     appendProtoString(clip_header, 1, proto_file_name);
     appendProtoString(clip_header, 2, "1.2.3");
@@ -710,12 +717,18 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
     appendProtoVarint(exposure_time, 1, 1);
     appendProtoVarint(exposure_time, 1, 120);
     std::vector<std::uint8_t> camera;
-    appendProtoMessage(camera, 4, exposure_time);
+    if (!omit_exposure) appendProtoMessage(camera, 4,
+        empty_exposure ? std::vector<std::uint8_t>{} : exposure_time);
+    if (temperature) {
+        std::vector<std::uint8_t> value;
+        if (*temperature != 0.0F) appendProtoFloat(value, 1, *temperature);
+        appendProtoMessage(camera, 16, value);
+    }
 
     std::vector<std::uint8_t> frame;
     appendProtoMessage(frame, 1, frame_header);
     appendProtoMessage(frame, 2, camera);
-    appendProtoMessage(frame, 3, imu);
+    if (!omit_imu) appendProtoMessage(frame, 3, imu);
 
     std::vector<std::uint8_t> product;
     appendProtoMessage(product, 1, clip);
@@ -1143,7 +1156,47 @@ void testDjiEisPrimitives() {
                {identity}, {0.0, 0.0, 0.0, 0.0})
                .ok());
 
-    // 非交换旋转锁定确切链序：Z90 * X90 * Y90，随后再做轴置换。
+    panostitchkit::PanoramaCalibration native_calibration;
+    native_calibration.master.fx = native_calibration.master.fy = 1000;
+    native_calibration.slave.fx = native_calibration.slave.fy = 1000;
+    native_calibration.master.calibration_temperature = -1000;
+    native_calibration.slave.calibration_temperature = -1000;
+    native_calibration.slave.pitch = 90.001914978027344;
+    native_calibration.slave.yaw = -179.96781921386719;
+    native_calibration.slave.roll = 0.25080037117004395;
+    native_calibration.master.pitch = 90.076484680175781;
+    native_calibration.master.yaw = 0.16214357316493988;
+    native_calibration.master.roll = 0.79082530736923218;
+    auto native_post = panostitchkit::makeDjiOq101PanoRollingOptions(native_calibration);
+    CHECK(native_post.ok());
+    if (native_post) {
+        const auto& slave = rolling_slice_1211_fixture::cases[0];
+        const auto& master = rolling_slice_1211_fixture::cases[1];
+        CHECK(std::memcmp(&native_post.value().slave_post_rotation_0, &slave.post0, sizeof(slave.post0)) == 0);
+        CHECK(std::memcmp(&native_post.value().slave_post_rotation_1, &slave.post1, sizeof(slave.post1)) == 0);
+        CHECK(std::memcmp(&native_post.value().master_post_rotation_0, &master.post0, sizeof(master.post0)) == 0);
+        CHECK(std::memcmp(&native_post.value().master_post_rotation_1, &master.post1, sizeof(master.post1)) == 0);
+    }
+
+    // Independent native captures isolate matrix construction from temporal sampling.
+    for (const auto& fixture : rolling_slice_1211_fixture::cases) {
+        panostitchkit::DjiEisSliceRotationOptions native_options;
+        native_options.reference_index = 1;
+        native_options.post_rotation_0 = fixture.post0;
+        native_options.post_rotation_1 = fixture.post1;
+        auto result = panostitchkit::buildDjiEisSliceRotations(
+            {fixture.samples.begin(), fixture.samples.end()}, native_options);
+        CHECK(result.ok());
+        if (result) {
+            CHECK(result.value().size() == 3);
+            for (std::size_t i = 0; i < 3; ++i) {
+                CHECK(std::memcmp(result.value()[i].values.data(),
+                    fixture.words.data() + i * 16, 16 * sizeof(float)) == 0);
+            }
+        }
+    }
+
+    // 1.2.11 非交换旋转链序：X90 * Z90 * Y90，随后再做轴置换。
     options.post_rotation_0 = {half_sqrt, 0.0, 0.0, half_sqrt};
     options.post_rotation_1 = {0.0, half_sqrt, 0.0, half_sqrt};
     auto ordered = panostitchkit::buildDjiEisSliceRotations(
@@ -1152,10 +1205,12 @@ void testDjiEisPrimitives() {
     if (ordered) {
         const auto& matrix = ordered.value()[1];
         CHECK(near(matrix(0, 0), 0.0, 1.0e-5));
-        CHECK(near(matrix(1, 0), 1.0, 1.0e-5));
-        CHECK(near(matrix(0, 1), 1.0, 1.0e-5));
-        CHECK(near(matrix(1, 1), 0.0, 1.0e-5));
-        CHECK(near(matrix(2, 2), -1.0, 1.0e-5));
+        CHECK(near(matrix(1, 0), 0.0, 1.0e-5));
+        CHECK(near(matrix(0, 1), 0.0, 1.0e-5));
+        CHECK(near(matrix(1, 1), 1.0, 1.0e-5));
+        CHECK(near(matrix(2, 0), -1.0, 1.0e-5));
+        CHECK(near(matrix(0, 2), 1.0, 1.0e-5));
+        CHECK(near(matrix(2, 2), 0.0, 1.0e-5));
     }
 
     panostitchkit::DjiEisSliceRotationOptions identity_options;
@@ -1863,7 +1918,9 @@ void testDjiPanoRemapRectGrids() {
     // 正式 case_00 remap 锚定到 DJI Studio 1.1.45 build 26798；每次只保留
     // 一眼的 58,982,400 字节解码结果，避免测试峰值内存无谓翻倍。
     auto resources = panostitchkit::resolveDjiStudio1145Resources();
-    CHECK(resources.ok());
+    // Legacy data is optional and no longer distributed with the SDK.
+    CHECK(resources.ok() || resources.status().code ==
+          panostitchkit::ErrorCode::unsupported);
     if (resources) {
         {
             auto actual_0 = panostitchkit::loadDjiPanoRemapLittleEndian(
@@ -2740,9 +2797,33 @@ void testDjiEisCpuMesh() {
         CHECK(!dynamic_state.master_static_cached);
         CHECK(!dynamic_state.slave_static_cached);
         if (direct_one && direct_three && selected_one && selected_three) {
+            // Low-level refinement preserves its caller-supplied partial baseline.
+            // The native high-level rolling entry starts from full static rows.
+            for (auto* direct : {&direct_one.value(), &direct_three.value()}) {
+                for (std::size_t row = 0; row < direct->height; ++row) {
+                    for (std::size_t column = 0; column < direct->width; ++column) {
+                        const auto index = row * direct->width + column;
+                        if (row < direct->master_row_begin) {
+                            CHECK(floatBits(selected_one.value().master[index].u) ==
+                                  floatBits(selected_three.value().master[index].u));
+                            CHECK(floatBits(selected_one.value().master[index].v) ==
+                                  floatBits(selected_three.value().master[index].v));
+                            direct->master[index] = selected_one.value().master[index];
+                        }
+                        if (row >= direct->slave_row_end) {
+                            CHECK(floatBits(selected_one.value().slave[index].u) ==
+                                  floatBits(selected_three.value().slave[index].u));
+                            CHECK(floatBits(selected_one.value().slave[index].v) ==
+                                  floatBits(selected_three.value().slave[index].v));
+                            direct->slave[index] = selected_one.value().slave[index];
+                        }
+                    }
+                }
+            }
+            CHECK(selected_one.value().master.front().u != 0.0F ||
+                  selected_one.value().master.front().v != 0.0F);
             CHECK(same_mesh_bits(direct_one.value(), selected_one.value()));
-            CHECK(same_mesh_bits(
-                direct_three.value(), selected_three.value()));
+            CHECK(same_mesh_bits(direct_three.value(), selected_three.value()));
             CHECK(!same_mesh_bits(direct_one.value(), direct_three.value()));
         }
 
@@ -3121,7 +3202,14 @@ void testDjiPanoRectCpuRaster() {
     // 默认 JPEG 经 MTKTextureLoader 解码后的码值指纹独立于 libjpeg/ffmpeg。
     auto product_masks =
         panostitchkit::loadDjiStudio101PanoRectMasks1145();
-    CHECK(product_masks.ok());
+    const auto legacy_resources = panostitchkit::resolveDjiStudio1145Resources();
+    if (legacy_resources) {
+        CHECK(product_masks.ok());
+    } else {
+        CHECK(legacy_resources.status().code == panostitchkit::ErrorCode::unsupported);
+        CHECK(!product_masks.ok());
+        CHECK(product_masks.status().code == panostitchkit::ErrorCode::unsupported);
+    }
     if (product_masks) {
         CHECK(product_masks.value().camera_0_master.width == 3840U);
         CHECK(product_masks.value().camera_0_master.height == 3840U);
@@ -3233,6 +3321,7 @@ void testVideoMetadata() {
     if (metadata.calibration) {
         // wire 顺序是 slave(字段 1)、master(字段 2)，公开 Innate 必须换序。
         CHECK(near(metadata.calibration->master.fx, 2001.0));
+        CHECK(metadata.calibration_lens_model == 8.0F);
         CHECK(near(metadata.calibration->slave.fx, 1001.0));
         CHECK(metadata.calibration->master.image_width == 3840U);
         CHECK(metadata.calibration->master.image_height == 1920U);
@@ -3322,6 +3411,86 @@ void testVideoMetadata() {
     // Osmo 360 2.0.x 使用 oq101 文件名，但沿用 OQB101 的 wire 布局。必须
     // 命中显式 profile，不能只靠姿态结构推断；否则 clip 级 EIS 时序会丢失。
     const auto oq101_mp4 = makeDjiMetadataMp4("dvtm_oq101.proto");
+    for (const auto temperature : {std::optional<float>{},
+                                   std::optional<float>{0.0F},
+                                   std::optional<float>{42.25F}}) {
+        const auto sample = makeDjiMetadataMp4FromSamples({
+            makeOqb101ProductMetaSample("dvtm_oq101.proto", false,
+                                       false, false, temperature)});
+        const auto parsed = panostitchkit::parseDjiVideoMetadata(sample.data(), sample.size());
+        CHECK(parsed.ok());
+        if (parsed && !parsed.value().imu_frames.empty()) {
+            CHECK(parsed.value().imu_frames.front().sensor_temperature == temperature);
+        }
+    }
+    {
+        const auto sample = makeDjiMetadataMp4FromSamples({
+            makeOqb101ProductMetaSample("dvtm_oq101.proto", false,
+                                       false, false, 43.5F, true)});
+        const auto parsed = panostitchkit::parseDjiVideoMetadata(sample.data(), sample.size());
+        CHECK(parsed.ok());
+        if (parsed) {
+            CHECK(parsed.value().imu_frames.empty());
+            CHECK(parsed.value().exposure_frames.size() == 1U);
+            CHECK(parsed.value().metadata_track_indices == std::vector<std::size_t>({0U}));
+            if (!parsed.value().exposure_frames.empty()) {
+                const auto& e = parsed.value().exposure_frames.front();
+                CHECK(e.exposure_time == std::vector<std::int32_t>({1,120}));
+                CHECK(e.frame_timestamp == 987654321U);
+                CHECK(e.frame_sequence == 42U);
+                CHECK(e.stream_id == 7U);
+                CHECK(e.metadata_track == 0U && e.metadata_sample == 0U);
+            }
+            CHECK(parsed.value().sensor_temperature_frames.size() == 1U);
+            if (!parsed.value().sensor_temperature_frames.empty()) {
+                const auto& t = parsed.value().sensor_temperature_frames.front();
+                CHECK(t.value == 43.5F);
+                CHECK(t.frame_sequence == 42U);
+                CHECK(t.frame_timestamp == 987654321U);
+                CHECK(t.stream_id == 7U);
+                CHECK(t.metadata_track == 0U);
+                CHECK(t.metadata_sample == 0U);
+            }
+        }
+    }
+    for (bool absent : {false, true}) {
+        const auto sample = makeDjiMetadataMp4FromSamples({
+            makeOqb101ProductMetaSample("dvtm_oq101.proto", false,
+                false, false, std::nullopt, true, absent, true)});
+        const auto parsed = panostitchkit::parseDjiVideoMetadata(sample.data(), sample.size());
+        CHECK(parsed.ok());
+        if (parsed) {
+            CHECK(parsed.value().imu_frames.empty());
+            CHECK(parsed.value().sensor_temperature_frames.empty());
+            CHECK(parsed.value().exposure_frames.size() == (absent ? 0U : 1U));
+            if (!parsed.value().exposure_frames.empty())
+                CHECK(parsed.value().exposure_frames.front().exposure_time.empty());
+        }
+    }
+    {
+        panostitchkit::DjiVideoMetadata input;
+        for (unsigned i=0;i<3;++i) {
+            input.exposure_frames.push_back({i,1000000U+i*20000U,0,4,i,{1,120}});
+            input.sensor_temperature_frames.push_back({i,99U-i,0,4,i,float(11U*(i+1U))});
+        }
+        auto timeline = panostitchkit::VideoTemperatureTimeline::fromMetadata(input,4);
+        CHECK(timeline.ok() && timeline.value().valid());
+        if (timeline) {
+            CHECK(timeline.value().atIndex(-1)==-1.0F);
+            CHECK(timeline.value().atIndex(3)==-1.0F);
+            CHECK(timeline.value().atTimeMilliseconds(9)==11.0F);
+            CHECK(timeline.value().atTimeMilliseconds(10)==22.0F);
+            CHECK(timeline.value().atTimeMilliseconds(30)==33.0F);
+            CHECK(timeline.value().atTimeMilliseconds(INT64_MIN)==11.0F);
+            CHECK(timeline.value().atTimeMilliseconds(INT64_MAX)==33.0F);
+        }
+        input.sensor_temperature_frames.pop_back();
+        auto missing = panostitchkit::VideoTemperatureTimeline::fromMetadata(input,4);
+        CHECK(missing.ok() && !missing.value().valid());
+        if (missing) CHECK(missing.value().atTimeMilliseconds(0)==-1.0F);
+        input.exposure_frames[1].frame_timestamp=0;
+        CHECK(!panostitchkit::VideoTemperatureTimeline::fromMetadata(input,4).ok());
+    }
     auto oq101 = panostitchkit::parseDjiVideoMetadata(
         oq101_mp4.data(), oq101_mp4.size());
     CHECK(oq101.ok());
@@ -3495,8 +3664,9 @@ void testVideoSliceTiming() {
         CHECK(near(center(2, 2), 1.0, 1.0e-6));
     }
 
-    // 把本帧中心显式作为 external reference 时，新入口必须与正式同帧
-    // rolling 入口逐 float 一致；换成片段首帧参考后，中心项则保留跨帧差值。
+    // 此单轴夹具中，external reference 与正式 rolling 数学上相同，但
+    // 实验路径不保证原版浮点顺序；正式路径的逐位契约由原版捕获测试锁定。
+    // 换成片段首帧参考后，中心项保留跨帧差值。
     auto pano_samples = panostitchkit::sampleVideoSliceAttitudes(
         metadata, frame, pano_timing);
     CHECK(pano_samples.ok());
@@ -3510,10 +3680,12 @@ void testVideoSliceTiming() {
         if (same_reference) {
             CHECK(same_reference.value().master.size() == 2400U);
             for (std::size_t index = 0U; index < 2400U; ++index) {
-                CHECK(same_reference.value().master[index].values ==
-                      pano_rotations.value().master[index].values);
-                CHECK(same_reference.value().slave[index].values ==
-                      pano_rotations.value().slave[index].values);
+                for (std::size_t cell = 0; cell < 16; ++cell) {
+                    CHECK(near(same_reference.value().master[index].values[cell],
+                               pano_rotations.value().master[index].values[cell], 1.0e-6));
+                    CHECK(near(same_reference.value().slave[index].values[cell],
+                               pano_rotations.value().slave[index].values[cell], 1.0e-6));
+                }
             }
         }
         auto clip_reference =
@@ -6993,8 +7165,16 @@ void testPisFlowAbSunGlareOracle() {
 void testDjiStudioResourceBundle() {
     namespace fs = std::filesystem;
 
+    // Argument validation remains covered without an external legacy snapshot.
+    const auto relative_root =
+        panostitchkit::resolveDjiStudio1145Resources("relative/legacy-root");
+    CHECK(!relative_root.ok());
+    CHECK(relative_root.status().code == panostitchkit::ErrorCode::invalid_argument);
+
     auto resources = panostitchkit::resolveDjiStudio1145Resources();
-    CHECK(resources.ok());
+    // Legacy data is optional and no longer distributed with the SDK.
+    CHECK(resources.ok() || resources.status().code ==
+          panostitchkit::ErrorCode::unsupported);
     if (!resources) return;
 
     const auto& paths = resources.value();
@@ -7015,6 +7195,24 @@ void testDjiStudioResourceBundle() {
           UINT64_C(38664372));
     CHECK(!error);
 
+    // A data-only distribution must resolve without the research Mach-O bundle.
+    const auto data_root = fs::temp_directory_path() /
+        ("panostitchkit_data_only_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(fs::create_directory(data_root));
+    fs::create_directory_symlink(fs::path(paths.root) / "Stitcher-Mac.bundle",
+                                 data_root / "Stitcher-Mac.bundle");
+    fs::create_directories(data_root / "ml_fis.framework");
+    fs::create_directory_symlink(fs::path(paths.root) / "ml_fis.framework/Resources",
+                                 data_root / "ml_fis.framework/Resources");
+    auto data_only = panostitchkit::resolveDjiStudio1145Resources(data_root.string());
+    CHECK(data_only.ok());
+    if (data_only) {
+        CHECK(data_only.value().eis_runtime_bundle.empty());
+        CHECK(data_only.value().remap_0 == paths.remap_0);
+    }
+    fs::remove_all(data_root);
+
     auto explicit_ai =
         panostitchkit::resolveDjiStudio1145AiModelRoot(paths.ai_model_root);
     CHECK(explicit_ai.ok());
@@ -7029,7 +7227,7 @@ void testDjiStudioResourceBundle() {
     }
 
     auto relative = panostitchkit::resolveDjiStudio1145AiModelRoot(
-        "resources/dji-studio/1.1.45-build26798");
+        "relative/legacy-resource-root");
     CHECK(!relative.ok());
     if (!relative) {
         CHECK(relative.status().code ==
