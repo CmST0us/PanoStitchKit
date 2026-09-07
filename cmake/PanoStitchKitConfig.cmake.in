@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+# Resolve dependencies on the consuming machine, not the build machine.
+set(PanoStitchKit_RESOURCE_ROOT "@PACKAGE_CMAKE_INSTALL_DATADIR@/PanoStitchKit/1.2.11-build28782")
+find_dependency(ZLIB)
+if(@PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX@ OR @PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX@)
+    find_dependency(PkgConfig)
+    pkg_check_modules(PANOSTITCHKIT_FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/PanoStitchKitTargets.cmake")
+check_required_components(PanoStitchKit)

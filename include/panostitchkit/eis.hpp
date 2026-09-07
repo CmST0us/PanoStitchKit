@@ -11,6 +11,7 @@
 namespace panostitchkit {
 
 struct DjiVideoMetadata;
+struct PanoramaCalibration;
 struct VideoImuFrame;
 
 // DJI EIS 使用的 4×4 单精度列主序矩阵：values[row + 4 * column]。
@@ -23,9 +24,8 @@ struct DjiEisMatrix4 {
     }
 };
 
-// getSliceRotations 在相对姿态之后依次右乘的两个四元数。
-// 1.1.45 的调用顺序已经由反汇编确认，但两个参数在上层的完整业务语义
-// 尚缺运行时 oracle，因此这里刻意使用中性名称，不猜测其含义。
+// Studio 1.2.11 getSliceRotations 的两个外参参数。下方链序使用标准
+// Hamilton 记法；原版 quaternionMul 的参数顺序与 Hamilton 相反。
 struct DjiEisSliceRotationOptions {
     std::size_t reference_index = 0;
     Quaternion post_rotation_0{};
@@ -123,7 +123,7 @@ Quaternion djiEisQuaternionSlerp(const Quaternion& first,
 DjiEisMatrix4 djiEisQuaternionToMatrix(const Quaternion& input) noexcept;
 
 // 复现 getSliceRotations 已确认的“采样之后”链：
-// sample * inverse(reference) * post_rotation_0 * post_rotation_1，
+// post_rotation_0 * inverse(reference) * sample * post_rotation_1，
 // 然后执行 Gimbal -> Camera 轴置换并生成 4×4 矩阵。
 // 本函数不负责姿态组选择、时间采样或 DirectionLock 状态机。
 Result<std::vector<DjiEisMatrix4>> buildDjiEisSliceRotations(
@@ -164,6 +164,10 @@ struct DjiEisVideoPanoRollingOptions {
     Quaternion slave_post_rotation_0{};
     Quaternion slave_post_rotation_1{};
 };
+
+// Studio 1.2.11 OQ101 camera/IMU post rotations, generated from calibration.
+Result<DjiEisVideoPanoRollingOptions> makeDjiOq101PanoRollingOptions(
+    const PanoramaCalibration& calibration);
 
 Result<DjiEisDualCameraSliceRotations>
 buildDjiEisVideoPanoRollingRotations(

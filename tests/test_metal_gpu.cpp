@@ -862,25 +862,26 @@ void testMetalSessionAndGlobalRotation() {
          0.063764090487F,  0.994912907697F, -0.077990043358F,
         -0.074279883996F,  0.082663834673F,  0.993805408151F,
     };
-    const auto cpu =
-        panostitchkit::renderDjiOsmo360GlobalRotationRgba16Float(
-            adversarial.view(), rotation);
     const auto gpu =
         session.renderDjiOsmo360GlobalRotationRgba16Float(
             adversarial.view(), rotation);
-    require(cpu.ok() && gpu.ok(), "CPU/Metal 对抗渲染失败");
-    require(gpu.value().half_bits == cpu.value().half_bits,
-            "Metal global 未逐 bit 对齐 ordinary CPU/metallib oracle");
-    constexpr std::array<std::uint16_t, 8> expected_oracle_red{
-        12624U, 29110U, 27552U, 24042U,
-        14093U, 21782U, 29018U, 18994U,
+    require(gpu.ok(), "Metal 对抗渲染失败");
+    // Pinned 1.2.11 pano.metallib, 240x120 initCylinderRotate grid.
+    // research_global_half_1211_oracle --osv-frame0 4 240 --adversarial.
+    // CPU analytic sampling does not reproduce raster interpolation rounding.
+    constexpr std::array<std::uint16_t, 32> expected_oracle{
+        12624U, 13312U, 14336U, 15360U,
+        29110U, 13312U, 14336U, 15360U,
+        27552U, 13312U, 14336U, 15360U,
+        23989U, 13312U, 14336U, 15360U,
+        14093U, 13312U, 14336U, 15360U,
+        21782U, 13312U, 14336U, 15360U,
+        29018U, 13312U, 14336U, 15360U,
+        18988U, 13312U, 14336U, 15360U,
     };
-    for (std::size_t index = 0U;
-         index < expected_oracle_red.size(); ++index) {
-        require(gpu.value().half_bits[index * 4U] ==
-                    expected_oracle_red[index],
-                "Metal global 未直接命中 Studio metallib half oracle");
-    }
+    require(std::equal(expected_oracle.begin(), expected_oracle.end(),
+                       gpu.value().half_bits.begin(), gpu.value().half_bits.end()),
+            "Metal global 未逐 bit 命中 1.2.11 光栅 half oracle");
     require(session.cachedTextureCount() == 2U,
             "同尺寸第二帧错误地扩张了 Metal 纹理缓存");
 
@@ -917,6 +918,19 @@ void testMetalSessionAndGlobalRotation() {
                     "Metal PanoRect slave/upper 的 sRGB mask 或 BGRA 语义错误");
         }
     }
+
+    // Native zero-padding coordinates round (-1e-9 - .5) + .5 to zero.
+    // Testing the raw UV before this round trip incorrectly discards the sample.
+    auto boundary_mesh = constant_mesh;
+    boundary_mesh.master.assign(4U, {-1.0e-9F, 0.5F});
+    boundary_mesh.slave.assign(4U, {-1.0e-9F, 0.5F});
+    const auto boundary_pano = session.renderDjiPanoRectBgra8Rows(
+        boundary_mesh, masks, 2U, 2U, 0U, 2U,
+        pano_master.view(), pano_slave.view());
+    require(boundary_pano.ok(), "PanoRect padding round-trip boundary failed");
+    require(boundary_pano.value().upper.pixels == pano.value().upper.pixels &&
+                boundary_pano.value().lower.pixels == pano.value().lower.pixels,
+            "PanoRect discarded a UV made valid by native padding rounding");
 
     auto gradient_allocated =
         panostitchkit::Rgba16FloatImage::allocate(4U, 4U);
@@ -1164,7 +1178,18 @@ void testMetalSessionAndGlobalRotation() {
 
 }  // namespace
 
+void testSourceBgraBridge(){using namespace panostitchkit;
+ MetalGpuSession session;require(session.initialize().ok(),"Bridge session initialization failed");
+ Image input;input.width=17;input.height=5;input.row_stride=17*4+8;input.format=PixelFormat::bgra8;input.pixels.assign(input.row_stride*5,0xad);
+ for(unsigned y=0;y<5;++y)for(unsigned x=0;x<17*4;++x)input.pixels[y*input.row_stride+x]=(x*13+y*37)%256;
+ auto frame=take(session.uploadMetalBgra8UnormFrame(input.view()),"Upload source seam");auto image=take(session.readbackMetalBgra8UnormFrame(frame),"Read source seam");
+ for(unsigned y=0;y<5;++y)require(std::equal(image.pixels.begin()+y*image.row_stride,image.pixels.begin()+(y+1)*image.row_stride,input.pixels.begin()+y*input.row_stride),"BGRA bridge changed padded pixels");
+ require(!session.readbackMetalBgra8UnormFrame({})&&!session.uploadMetalBgra8UnormFrame({}),"Invalid bridge inputs accepted");
+ auto counts=session.transferCounters();require(counts.pano_bgra8_readback_count==1&&counts.cylinder_seam_bgra8_upload_count==1&&counts.original_rgba16float_upload_count==0&&counts.final_rgba16float_readback_count==0,"Bridge counters differ");
+}
+
 int main() {
+    testSourceBgraBridge();
     testMetalSessionAndGlobalRotation();
     testGpuNativeTextureChain();
     std::cout << "metal gpu tests passed\n";

@@ -1,0 +1,31 @@
+// DJI Studio 1.2.11 build 28782 ml_fis direct pyrDown oracle.
+#pragma once
+#include <cstdint>
+namespace hp_pyramid_fixture {
+inline constexpr std::uint64_t golden[]={
+UINT64_C(0x4ec81b0c6d605b91),
+UINT64_C(0x4ec81b0c6d605b91),
+UINT64_C(0xc83eb324a4058ab9),
+UINT64_C(0xc83eb324a4058ab9),
+UINT64_C(0x4ec81b0c6d605b91),
+UINT64_C(0x4ec81b0c6d605b91),
+UINT64_C(0xabc3ff1f6d2d74c5),
+UINT64_C(0xabc3ff1f6d2d74c5),
+UINT64_C(0xe493ef1a49bf121),
+UINT64_C(0xe493ef1a49bf121),
+UINT64_C(0x242cd64a62a84655),
+UINT64_C(0x242cd64a62a84655),
+UINT64_C(0x854a5ff6882c0311),
+UINT64_C(0x854a5ff6882c0311),
+UINT64_C(0xb4355e0476ee5531),
+UINT64_C(0xb4355e0476ee5531),
+UINT64_C(0xeb8a8939ae7e2021),
+UINT64_C(0xeb8a8939ae7e2021),
+UINT64_C(0x3e32ae1bbc65d981),
+UINT64_C(0x3e32ae1bbc65d981),
+UINT64_C(0xe771a9a1e6989b69),
+UINT64_C(0xe771a9a1e6989b69),
+UINT64_C(0xb124f225c70b22b5),
+UINT64_C(0xb124f225c70b22b5),
+};
+}

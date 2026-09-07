@@ -11,6 +11,7 @@
 #include "panostitchkit/exposure.hpp"
 #include "panostitchkit/flow.hpp"
 #include "panostitchkit/high_precision.hpp"
+#include "panostitchkit/high_precision_pipeline.hpp"
 #include "panostitchkit/high_precision_compensation.hpp"
 #include "panostitchkit/image.hpp"
 #include "panostitchkit/image16.hpp"
@@ -416,11 +417,15 @@ struct DjiStudioStitchOptions {
     bool low_level_color_adjust = false;
     bool low_level_color_blend = false;
 
-    // high_precision=true 时必须提供两种 Host 之一。完整 Host 支持产品的
+    // high_precision=true 时提供下方源码管线或两种旧 Host 之一。完整 Host 支持产品的
     // StepA→可选 AI 补偿→StepB；旧 Host 只支持不补偿的 ml_fis 内核。DJI
     // Studio 1.1.45 的三参数入口固定 useLSC=false，因此这里的 use_lsc 在
     // HighPrecision 分支会按产品忽略。两个 Host 不得同时提供。
     // 指针不转移所有权；Host 的跨帧状态由调用方持有。
+    // 1.2.11 source-only StepA/StepB pipeline. Owns no private runtime;
+    // caller owns its models and temporal state. Mutually exclusive with both
+    // legacy Hosts. Compensation is not yet implemented by this route.
+    DjiHighPrecisionPipeline* high_precision_pipeline = nullptr;
     DjiHighPrecisionHost* high_precision_host = nullptr;
     DjiHighPrecisionCompensationHost* high_precision_compensation_host = nullptr;
 

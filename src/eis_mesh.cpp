@@ -1,6 +1,7 @@
 #include "panostitchkit/eis_mesh.hpp"
 
 #include "panostitchkit/dng_metadata.hpp"
+#include "panostitchkit/eis_rotation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -740,14 +741,12 @@ Result<DjiEisCpuCameraParameters> makeDjiEisCpuCameraParameters(
     output.effective_sensor_temperature =
         output.intrinsic.calibration_temperature;
 
-    const Mat3 extrinsic = djiExtrinsicRotation(
-        calibration.pitch, calibration.yaw, calibration.roll);
-    for (int row = 0; row < 3; ++row) {
-        for (int column = 0; column < 3; ++column) {
-            output.extrinsic.row_major[static_cast<std::size_t>(
-                row * 3 + column)] = extrinsic(row, column);
-        }
-    }
+    // Native constructor: divide degrees first, then use its truncated pi.
+    constexpr double pi = 0x1.921fb542fe938p+1;
+    output.extrinsic.row_major = djiEisThreeAxisRotation(
+        (calibration.pitch / 180.0) * pi,
+        (calibration.yaw / 180.0) * pi,
+        (calibration.roll / 180.0) * pi).values;
     return output;
 }
 
@@ -1607,10 +1606,10 @@ Result<DjiEisDualCameraPanoRays> buildDjiEisDualCameraPanoRays(
     return output;
 }
 
-Result<DjiEisDualCameraCpuMesh> buildDjiEisDualCameraCpuMesh(
+static Result<DjiEisDualCameraCpuMesh> buildCpuMesh(
     const DjiEisCpuMeshOptions& options,
     const DjiEisCpuCameraParameters& master,
-    const DjiEisCpuCameraParameters& slave) {
+    const DjiEisCpuCameraParameters& slave, bool full_static_rows) {
     auto count_result = checkedGridCount(
         options.grid_width, options.grid_height, "EIS CPU texture mesh");
     if (!count_result) {
@@ -1678,7 +1677,7 @@ Result<DjiEisDualCameraCpuMesh> buildDjiEisDualCameraCpuMesh(
         static_cast<float>(options.sensor_height - 1U));
     Status status = fillCameraCoordinates(
         rays.value().master, options.grid_width,
-        output.master_row_begin, output.master_row_end,
+        full_static_rows ? 0U : output.master_row_begin, output.master_row_end,
         sensor_width_minus_one, sensor_height_minus_one,
         options.camera_lens_type, master, output.master);
     if (!status) {
@@ -1686,13 +1685,20 @@ Result<DjiEisDualCameraCpuMesh> buildDjiEisDualCameraCpuMesh(
     }
     status = fillCameraCoordinates(
         rays.value().slave, options.grid_width,
-        output.slave_row_begin, output.slave_row_end,
+        output.slave_row_begin, full_static_rows ? options.grid_height : output.slave_row_end,
         sensor_width_minus_one, sensor_height_minus_one,
         options.camera_lens_type, slave, output.slave);
     if (!status) {
         return status;
     }
     return output;
+}
+
+Result<DjiEisDualCameraCpuMesh> buildDjiEisDualCameraCpuMesh(
+    const DjiEisCpuMeshOptions& options,
+    const DjiEisCpuCameraParameters& master,
+    const DjiEisCpuCameraParameters& slave) {
+    return buildCpuMesh(options, master, slave, false);
 }
 
 Result<std::vector<std::int32_t>> buildDjiEisPanoRollingRotationIndices(
@@ -1868,8 +1874,10 @@ Result<DjiEisDualCameraCpuMesh> updateDjiEisPanoRollingCpuMesh(
         staticCameraParameters(master);
     const DjiEisCpuCameraParameters static_slave =
         staticCameraParameters(slave);
-    auto static_mesh = buildDjiEisDualCameraCpuMesh(
-        mesh_options, static_master, static_slave);
+    // Rolling starts with a full static mesh; level 2 has only active rows.
+    auto static_mesh = buildCpuMesh(
+        mesh_options, static_master, static_slave,
+        effective_level != DjiEisPanoRollingLevel::static_cache);
     if (!static_mesh) {
         return static_mesh.status();
     }

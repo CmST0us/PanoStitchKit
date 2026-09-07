@@ -28,6 +28,8 @@ struct DjiPanoRectSrgbMask {
     std::size_t width = 0U;
     std::size_t height = 0U;
     std::vector<std::uint8_t> encoded_red;
+    // False for the 1.2.11 PNG fallback: sample code values without EOTF.
+    bool srgb_sampling = true;
 };
 
 struct DjiPanoRectMaskPair {
@@ -50,6 +52,12 @@ Result<DjiPanoRectSrgbMask> loadDjiPanoRectSrgbMaskGzip(
 // BGRA8Unorm_sRGB 的 R 码值，避免不同 JPEG 解码器造成码值漂移。
 Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1145(
     const std::string& resource_root = {});
+
+// 1.2.11 FisheyeToCylinderEisPipeline default PNG mask contract: outward
+// binds to master, inward to slave; both sample UNORM without sRGB EOTF.
+// Uses the packaged decoded red-channel data; does not load Studio code.
+Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1211(
+    const std::string& resource_root);
 
 struct DjiPanoRectCpuRemapPoint {
     float master_u = 0.0F;

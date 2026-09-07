@@ -206,8 +206,7 @@ void testHostRejectsAndReinitializes(id<MTLDevice> device) {
         PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT);
 #else
     const std::filesystem::path snapshot = std::filesystem::canonical(
-        std::filesystem::current_path() /
-        "resources/dji-studio/1.1.45-build26798");
+        "/external/legacy-resource-root-must-be-configured");
 #endif
     options.paths.dual_stitcher_library =
         (dual / "Versions/A/DualStitcher").string();
@@ -339,16 +338,20 @@ void testHostRejectsAndReinitializes(id<MTLDevice> device) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool private_host = argc == 2 &&
+        std::string(argv[1]) == "--private-host-1145";
+    require(argc == 1 || private_host, "未知测试参数");
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         require(device != nil, "当前机器没有 Metal device");
         testBridgeContracts(device);
-        testHostRejectsAndReinitializes(device);
+        if (private_host) testHostRejectsAndReinitializes(device);
 #if !__has_feature(objc_arc)
         [device release];
 #endif
     }
-    std::cout << "pis_flow_ai_sep Metal tests passed\n";
+    std::cout << (private_host ? "pis_flow_ai_sep private Host 1.1.45 tests passed\n"
+                              : "pis_flow_ai_sep source Metal bridge tests passed\n");
     return 0;
 }

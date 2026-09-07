@@ -24,7 +24,7 @@ void printPair(const char* label, const float* values, int index) {
 
 int main(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1]
-        : "resources/dji-studio/1.1.45-build26798/runtime/"
+        : "/absolute/path/to/external-dji-1145/runtime/"
           "PanoPreview.full.bundle";
     void* image = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (image == nullptr) {

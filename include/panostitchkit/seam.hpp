@@ -64,7 +64,8 @@ struct DynamicSeamResult {
 };
 
 // Studio 随附 openmcv2 的 CV_8UC1/INTER_LINEAR 缩放。该入口固定复现
-// arm64 SIMD 路径的 11 位系数、分段整数舍入及末尾标量回退，供 AI seam
+// 1.2.11 arm64 的 Carotene 7 位双遍路径，以及小尺寸通用路径的
+// 11 位系数、分段整数舍入及末尾标量回退，供 AI seam
 // 的 alpha 掩码和接缝内部裁剪共同使用。
 Result<std::vector<std::uint8_t>> resizeDjiMcvLinearMask(
     const MaskView& source,
@@ -87,6 +88,12 @@ Result<std::vector<std::int32_t>> upscaleDjiSeamYPrecise(
     std::size_t source_height,
     std::size_t destination_width,
     std::size_t destination_height);
+
+// 1.2.11 AI Sep render buffer: 120 input coordinates in the 48-row flow grid.
+// A missing/non-120 seam fills the center row. Valid coordinates include crop_y0.
+Result<std::vector<std::int32_t>> upscaleDjiAiSeamToBuffer(
+    const std::vector<std::int32_t>& seam_y,
+    std::size_t destination_width, std::size_t destination_height);
 
 class DjiDynamicSeamFinder {
 public:

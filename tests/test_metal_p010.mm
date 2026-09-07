@@ -498,7 +498,7 @@ void testFusedGlobalRotationP010(
 
     // 上面的输入来自合法 P010，half 取值仍是离散子集。再让 RGB 三通道遍历
     // 全部 binary16 位型（含量化半格、subnormal、Inf/NaN），直接包装成 GPU
-    // 纹理，锁定 fast Global 坐标与 safe P010 算术在舍入边界上的逐码值一致。
+    // 纹理，锁定 AIR Global 光栅与 safe P010 算术在舍入边界上的逐码值一致。
     constexpr std::size_t adversarial_width = 258U;
     constexpr std::size_t adversarial_height = 256U;
     const Rgba16FloatImage adversarial_input = makeExhaustiveHalfFixture(

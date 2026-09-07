@@ -40,7 +40,7 @@ Result<DjiEisGlobalRotation3> composeDjiOsmo360GlobalRotation(
     const DjiEisMatrix4& eis_and_horizontal,
     const DjiEisGlobalRotation3& user_rotation = {});
 
-// 把版本锁定 Runtime Host 已经算好的 double row-major
+// 把本地增稳器或研究 Runtime Host 算好的 double row-major
 // (C^T*(D*E)*C)^T 收窄为正式 renderer 的 float 矩阵，再按产品顺序组成
 // user_rotation * studio_view * Ry(-pi/2)。
 Result<DjiEisGlobalRotation3> makeDjiOsmo360GlobalRotation(

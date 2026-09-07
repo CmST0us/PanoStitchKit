@@ -1,7 +1,7 @@
 #include "parallel_for_rows.hpp"
 #include "panostitchkit/eis_global_render.hpp"
 
-#include "panostitchkit/dji_eis_runtime.hpp"
+#include "panostitchkit/eis_frame_matrices.hpp"
 
 #include <algorithm>
 #include <array>
@@ -354,7 +354,7 @@ Result<DjiEisGlobalRotation3> makeDjiOsmo360GlobalRotation(
             value < -static_cast<double>(std::numeric_limits<float>::max())) {
             return Status::error(
                 ErrorCode::invalid_argument,
-                "DJI Runtime Host 的全局矩阵无法收窄为有限 float");
+                "EIS 全局矩阵无法收窄为有限 float");
         }
         studio[index] = static_cast<float>(value);
     }
@@ -362,7 +362,7 @@ Result<DjiEisGlobalRotation3> makeDjiOsmo360GlobalRotation(
         !isFiniteNonDegenerate(user_rotation.values)) {
         return Status::error(
             ErrorCode::invalid_argument,
-            "DJI Runtime Host 或用户全局矩阵已经退化");
+            "EIS 或用户全局矩阵已经退化");
     }
     DjiEisGlobalRotation3 output;
     output.values = multiply(

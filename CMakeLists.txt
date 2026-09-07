@@ -4,6 +4,8 @@ project(PanoStitchKit VERSION 0.1.0 LANGUAGES CXX)
 
 option(PANOSTITCHKIT_BUILD_TOOLS "Build command-line tools" ON)
 option(PANOSTITCHKIT_BUILD_TESTS "Build tests" ON)
+option(PANOSTITCHKIT_TEST_PRIVATE_HOST_1145
+    "Run research integration tests requiring DJI Studio 1.1.45 private binaries" OFF)
 option(
     PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX
     "Enable optional FFmpeg/libavformat OSV demux support"
@@ -24,14 +26,28 @@ option(
     "Enable optional CUDA driver-API GPU compute backend"
     ON
 )
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+option(PANOSTITCHKIT_INSTALL_RESOURCES "Install the standalone 1.2.11 algorithm data" ON)
+set(PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/dji-studio/1.2.11-build28782"
+    CACHE PATH "DJI Studio 1.2.11 build 28782 source algorithm resource root")
 set(PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT
-    "${CMAKE_CURRENT_SOURCE_DIR}/resources/dji-studio/1.1.45-build26798"
-    CACHE PATH "DJI Studio 1.1.45 build 26798 algorithm resource root")
+    ""
+    CACHE PATH "Optional external DJI Studio 1.1.45 research resource root (not bundled)")
 
+set(PANOSTITCHKIT_AI_RESAMPLE_SOURCE src/pis_flow_ai_warp_stub.cpp
+        src/pis_flow_ai_resample_stub.cpp)
+set(PANOSTITCHKIT_AI_TEMPORAL_SOURCE src/pis_flow_ai_temporal_stub.cpp)
+set(PANOSTITCHKIT_COREML_SOURCE src/pis_flow_ai_coreml_stub.cpp src/high_precision_coreml_stub.cpp)
 set(PANOSTITCHKIT_VIDEO_CODEC_SOURCE src/video_toolbox_codec_stub.cpp)
 set(PANOSTITCHKIT_METAL_P010_SOURCE src/metal_p010_stub.cpp)
 if(APPLE)
     enable_language(OBJCXX)
+    set(PANOSTITCHKIT_AI_RESAMPLE_SOURCE src/pis_flow_ai_warp.mm
+        src/pis_flow_ai_resample.mm)
+    set(PANOSTITCHKIT_AI_TEMPORAL_SOURCE src/pis_flow_ai_temporal.mm)
+    set(PANOSTITCHKIT_COREML_SOURCE src/pis_flow_ai_coreml.mm src/high_precision_coreml.mm src/high_precision_flow_coreml.mm src/high_precision_post_coreml.mm)
     set(PANOSTITCHKIT_VIDEO_CODEC_SOURCE src/video_toolbox_codec.mm)
     set(PANOSTITCHKIT_METAL_P010_SOURCE src/metal_p010.mm)
 endif()
@@ -103,11 +119,26 @@ add_library(panostitchkit STATIC
     ${PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE}
     src/dng_metadata.cpp
     src/dji_eis_runtime.cpp
+    src/dji_model_resource.cpp
+    src/high_precision_tensor.cpp
+    src/high_precision_prepare.cpp
+    src/high_precision_temporal.cpp src/high_precision_pipeline.cpp
+    src/pis_flow_ai_coreml_output.cpp
+    src/pis_flow_ai_coreml_images.cpp
+    ${PANOSTITCHKIT_COREML_SOURCE}
+    ${PANOSTITCHKIT_AI_TEMPORAL_SOURCE}
+    ${PANOSTITCHKIT_AI_RESAMPLE_SOURCE}
+    src/pis_flow_ai_estimator.cpp
+    src/pis_flow_ai_pipeline.cpp
+    src/pis_flow_ai_prepare.cpp
+    src/pis_flow_ai_temporal_pipeline.cpp
     src/dji_studio_resources.cpp
     src/eis.cpp
+    src/eis_rotation.cpp
+    src/eis_stabilizer.cpp
     src/eis_global_render.cpp
     src/eis_mesh.cpp
-    src/exposure.cpp
+    src/compensation_histogram.cpp src/compensation_gains.cpp src/edge_compensation.cpp src/compensation_frame.cpp src/compensation_images.cpp src/compensation_postprocess.cpp src/compensation_alpha.cpp src/exposure.cpp
     src/flow.cpp
     src/high_precision.cpp
     src/high_precision_compensation.cpp
@@ -173,13 +204,26 @@ if(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX)
 endif()
 
 if(APPLE)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(PSK_GLOBAL_AIR_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation_metallib.hpp")
+    add_custom_command(OUTPUT "${PSK_GLOBAL_AIR_HEADER}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_global_rotation_air.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation.metallib" --header "${PSK_GLOBAL_AIR_HEADER}"
+        DEPENDS tools/build_global_rotation_air.py src/metal/global_rotation_vertex.air.ll src/metal/global_rotation_fragment.air.ll
+        VERBATIM)
+    target_sources(panostitchkit PRIVATE src/global_rotation_library.mm "${PSK_GLOBAL_AIR_HEADER}")
+    target_include_directories(panostitchkit PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    find_library(PANOSTITCHKIT_MPS_FRAMEWORK MetalPerformanceShaders)
+    find_library(PANOSTITCHKIT_COREML_FRAMEWORK CoreML)
     find_library(PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK CoreFoundation)
     find_library(PANOSTITCHKIT_COREMEDIA_FRAMEWORK CoreMedia)
     find_library(PANOSTITCHKIT_COREVIDEO_FRAMEWORK CoreVideo)
     find_library(PANOSTITCHKIT_FOUNDATION_FRAMEWORK Foundation)
     find_library(PANOSTITCHKIT_METAL_FRAMEWORK Metal)
     find_library(PANOSTITCHKIT_VIDEOTOOLBOX_FRAMEWORK VideoToolbox)
-    if(NOT PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK OR
+    if(NOT PANOSTITCHKIT_MPS_FRAMEWORK OR
+       NOT PANOSTITCHKIT_COREML_FRAMEWORK OR
+       NOT PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK OR
        NOT PANOSTITCHKIT_COREMEDIA_FRAMEWORK OR
        NOT PANOSTITCHKIT_COREVIDEO_FRAMEWORK OR
        NOT PANOSTITCHKIT_FOUNDATION_FRAMEWORK OR
@@ -191,12 +235,22 @@ if(APPLE)
     target_link_libraries(
         panostitchkit
         PUBLIC
-            ${PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK}
-            ${PANOSTITCHKIT_COREMEDIA_FRAMEWORK}
-            ${PANOSTITCHKIT_COREVIDEO_FRAMEWORK}
-            ${PANOSTITCHKIT_FOUNDATION_FRAMEWORK}
-            ${PANOSTITCHKIT_METAL_FRAMEWORK}
-            ${PANOSTITCHKIT_VIDEOTOOLBOX_FRAMEWORK}
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_MPS_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework MetalPerformanceShaders>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREML_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework CoreML>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework CoreFoundation>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREMEDIA_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework CoreMedia>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREVIDEO_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework CoreVideo>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_FOUNDATION_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework Foundation>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_METAL_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework Metal>"
+            "$<BUILD_INTERFACE:${PANOSTITCHKIT_VIDEOTOOLBOX_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework VideoToolbox>"
     )
 endif()
 
@@ -207,7 +261,7 @@ target_compile_definitions(panostitchkit PRIVATE
 target_include_directories(panostitchkit
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 set_target_properties(panostitchkit PROPERTIES
     CXX_EXTENSIONS OFF
@@ -325,7 +379,7 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
             )
             target_link_libraries(
                 pano_videotoolbox_mp4_mux_probe
-                PRIVATE PanoStitchKit::panostitchkit
+                PRIVATE PanoStitchKit::panostitchkit PkgConfig::PANOSTITCHKIT_FFMPEG
             )
         endif()
 
@@ -346,6 +400,12 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
                 pano_stitch_dji_osv_main10
                 PRIVATE PanoStitchKit::panostitchkit
             )
+            if(PANOSTITCHKIT_BUILD_TESTS)
+                add_executable(panostitchkit_osv_cli_tests tests/test_osv_main10_cli.mm)
+                set_target_properties(panostitchkit_osv_cli_tests PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+                target_link_libraries(panostitchkit_osv_cli_tests PRIVATE PanoStitchKit::panostitchkit)
+                add_test(NAME panostitchkit_osv_cli_tests COMMAND panostitchkit_osv_cli_tests)
+            endif()
         endif()
 
         if(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX)
@@ -369,17 +429,115 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
                 pano_osv_videotoolbox_decode_probe
                 PRIVATE
                     PanoStitchKit::panostitchkit
-                    ${PANOSTITCHKIT_METAL_FRAMEWORK}
+                    "$<BUILD_INTERFACE:${PANOSTITCHKIT_METAL_FRAMEWORK}>"
+            "$<INSTALL_INTERFACE:-framework Metal>"
             )
         endif()
     endif()
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    if(APPLE)
+        add_executable(panostitchkit_compensation_images_tests tests/test_compensation_images.cpp)
+        target_link_libraries(panostitchkit_compensation_images_tests PRIVATE PanoStitchKit::panostitchkit)
+        add_test(NAME panostitchkit_compensation_images_tests COMMAND panostitchkit_compensation_images_tests)
+    endif()
+    add_executable(panostitchkit_edge_compensation_tests tests/test_edge_compensation.cpp)
+    target_link_libraries(panostitchkit_edge_compensation_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_edge_compensation_tests COMMAND panostitchkit_edge_compensation_tests)
+    add_executable(panostitchkit_compensation_frame_tests tests/test_compensation_frame.cpp)
+    target_link_libraries(panostitchkit_compensation_frame_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_compensation_frame_tests COMMAND panostitchkit_compensation_frame_tests)
+    add_executable(panostitchkit_compensation_postprocess_tests tests/test_compensation_postprocess.cpp)
+    target_link_libraries(panostitchkit_compensation_postprocess_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_compensation_postprocess_tests COMMAND panostitchkit_compensation_postprocess_tests)
+    add_executable(panostitchkit_compensation_gains_tests tests/test_compensation_gains.cpp)
+    target_link_libraries(panostitchkit_compensation_gains_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_compensation_gains_tests COMMAND panostitchkit_compensation_gains_tests)
+    add_executable(panostitchkit_compensation_curve_tests tests/test_compensation_curve.cpp)
+    target_link_libraries(panostitchkit_compensation_curve_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_compensation_curve_tests COMMAND panostitchkit_compensation_curve_tests)
+    add_executable(panostitchkit_compensation_alpha_tests tests/test_compensation_alpha.cpp)
+    target_link_libraries(panostitchkit_compensation_alpha_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_compensation_alpha_tests COMMAND panostitchkit_compensation_alpha_tests)
+    add_executable(panostitchkit_dynamic_seam_1211_tests tests/test_dynamic_seam_1211.cpp)
+    target_link_libraries(panostitchkit_dynamic_seam_1211_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_dynamic_seam_1211_tests COMMAND panostitchkit_dynamic_seam_1211_tests)
     enable_testing()
     add_executable(panostitchkit_tests tests/test_main.cpp)
     target_link_libraries(panostitchkit_tests PRIVATE PanoStitchKit::panostitchkit)
     add_test(NAME panostitchkit_tests COMMAND panostitchkit_tests)
+
+    add_executable(panostitchkit_ai_layout_tests tests/test_pis_flow_ai_layout.cpp)
+    target_link_libraries(panostitchkit_ai_layout_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_ai_layout_tests COMMAND panostitchkit_ai_layout_tests)
+
+    add_executable(panostitchkit_high_precision_temporal_tests tests/test_high_precision_temporal.cpp)
+    target_link_libraries(panostitchkit_high_precision_temporal_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_high_precision_temporal_tests COMMAND panostitchkit_high_precision_temporal_tests)
+
+    add_executable(panostitchkit_high_precision_tensor_tests tests/test_high_precision_tensor.cpp)
+    target_link_libraries(panostitchkit_high_precision_tensor_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_high_precision_tensor_tests COMMAND panostitchkit_high_precision_tensor_tests)
+
+    add_executable(panostitchkit_model_resource_tests tests/test_dji_model_resource.cpp)
+    target_link_libraries(panostitchkit_model_resource_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_model_resource_tests COMMAND panostitchkit_model_resource_tests)
+    if(APPLE)
+        add_executable(panostitchkit_ai_warp_tests tests/test_pis_flow_ai_warp.cpp)
+        target_link_libraries(panostitchkit_ai_warp_tests PRIVATE PanoStitchKit::panostitchkit)
+        add_test(NAME panostitchkit_ai_warp_tests COMMAND panostitchkit_ai_warp_tests)
+        add_executable(panostitchkit_ai_pipeline_tests tests/test_pis_flow_ai_pipeline.cpp)
+        target_link_libraries(panostitchkit_ai_pipeline_tests PRIVATE PanoStitchKit::panostitchkit)
+        add_test(NAME panostitchkit_ai_pipeline_tests COMMAND panostitchkit_ai_pipeline_tests)
+        add_executable(panostitchkit_ai_resample_tests tests/test_pis_flow_ai_resample.cpp)
+        target_link_libraries(panostitchkit_ai_resample_tests PRIVATE PanoStitchKit::panostitchkit)
+        add_test(NAME panostitchkit_ai_resample_tests COMMAND panostitchkit_ai_resample_tests)
+        add_executable(panostitchkit_ai_temporal_tests tests/test_pis_flow_ai_temporal.cpp)
+        target_link_libraries(panostitchkit_ai_temporal_tests PRIVATE PanoStitchKit::panostitchkit)
+        add_test(NAME panostitchkit_ai_temporal_tests COMMAND panostitchkit_ai_temporal_tests)
+        add_executable(panostitchkit_ai_estimator_tests tests/test_pis_flow_ai_estimator.cpp)
+        target_link_libraries(panostitchkit_ai_estimator_tests PRIVATE PanoStitchKit::panostitchkit)
+        target_compile_definitions(panostitchkit_ai_estimator_tests PRIVATE
+            PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        add_test(NAME panostitchkit_ai_estimator_tests COMMAND panostitchkit_ai_estimator_tests)
+        add_executable(panostitchkit_high_precision_compensation_parameters_tests tests/test_high_precision_compensation_parameters.cpp)
+        target_link_libraries(panostitchkit_high_precision_compensation_parameters_tests PRIVATE PanoStitchKit::panostitchkit)
+        add_test(NAME panostitchkit_high_precision_compensation_parameters_tests COMMAND panostitchkit_high_precision_compensation_parameters_tests)
+        add_executable(panostitchkit_high_precision_pipeline_tests tests/test_high_precision_pipeline.cpp)
+        target_link_libraries(panostitchkit_high_precision_pipeline_tests PRIVATE PanoStitchKit::panostitchkit)
+        target_compile_definitions(panostitchkit_high_precision_pipeline_tests PRIVATE
+            PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        add_test(NAME panostitchkit_high_precision_pipeline_tests COMMAND panostitchkit_high_precision_pipeline_tests)
+        add_executable(panostitchkit_high_precision_post_models_tests tests/test_high_precision_post_models.cpp)
+        target_link_libraries(panostitchkit_high_precision_post_models_tests PRIVATE PanoStitchKit::panostitchkit)
+        target_compile_definitions(panostitchkit_high_precision_post_models_tests PRIVATE
+            PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        add_test(NAME panostitchkit_high_precision_post_models_tests COMMAND panostitchkit_high_precision_post_models_tests)
+        add_executable(panostitchkit_high_precision_flow_model_tests tests/test_high_precision_flow_model.cpp)
+        target_link_libraries(panostitchkit_high_precision_flow_model_tests PRIVATE PanoStitchKit::panostitchkit)
+        target_compile_definitions(panostitchkit_high_precision_flow_model_tests PRIVATE
+            PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        add_test(NAME panostitchkit_high_precision_flow_model_tests COMMAND panostitchkit_high_precision_flow_model_tests)
+        add_executable(panostitchkit_high_precision_backbone_tests tests/test_high_precision_backbone.cpp)
+        target_link_libraries(panostitchkit_high_precision_backbone_tests PRIVATE PanoStitchKit::panostitchkit)
+        target_compile_definitions(panostitchkit_high_precision_backbone_tests PRIVATE
+            PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        add_test(NAME panostitchkit_high_precision_backbone_tests COMMAND panostitchkit_high_precision_backbone_tests)
+        add_executable(panostitchkit_coreml_model_tests tests/test_pis_flow_ai_coreml.cpp)
+        target_link_libraries(panostitchkit_coreml_model_tests PRIVATE PanoStitchKit::panostitchkit)
+        target_compile_definitions(panostitchkit_coreml_model_tests PRIVATE
+            PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        add_test(NAME panostitchkit_coreml_model_tests COMMAND panostitchkit_coreml_model_tests)
+    endif()
+
+    add_executable(panostitchkit_eis_rotation_tests tests/test_eis_rotation.cpp)
+    target_link_libraries(panostitchkit_eis_rotation_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_eis_rotation_tests COMMAND panostitchkit_eis_rotation_tests)
+
+    add_executable(panostitchkit_eis_stabilizer_tests tests/test_eis_stabilizer.cpp)
+    target_link_libraries(panostitchkit_eis_stabilizer_tests PRIVATE PanoStitchKit::panostitchkit)
+    add_test(NAME panostitchkit_eis_stabilizer_tests COMMAND panostitchkit_eis_stabilizer_tests)
 
     add_executable(
         panostitchkit_eis_global_render_tests
@@ -530,6 +688,12 @@ if(PANOSTITCHKIT_BUILD_TESTS)
             NAME panostitchkit_pis_flow_ai_sep_metal_tests
             COMMAND panostitchkit_pis_flow_ai_sep_metal_tests
         )
+        if(PANOSTITCHKIT_TEST_PRIVATE_HOST_1145)
+            add_test(NAME panostitchkit_private_host_1145_tests
+                COMMAND panostitchkit_pis_flow_ai_sep_metal_tests --private-host-1145)
+            set_tests_properties(panostitchkit_private_host_1145_tests
+                PROPERTIES LABELS "research;private-runtime;studio-1.1.45")
+        endif()
     endif()
 
     add_executable(
@@ -651,12 +815,47 @@ if(APPLE)
 else()
     set(PANOSTITCHKIT_SHA256_CHECK sha256sum -c)
 endif()
+if(PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT)
+    add_custom_target(verify-dji-resources-1145
+        COMMAND ${CMAKE_COMMAND} -E chdir
+            "${PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT}"
+            ${PANOSTITCHKIT_SHA256_CHECK} SHA256SUMS
+        COMMENT "Verifying DJI Studio 1.1.45 algorithm resources"
+        VERBATIM
+    )
+endif()
+if(PANOSTITCHKIT_TEST_PRIVATE_HOST_1145 AND NOT PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT)
+    message(FATAL_ERROR "Private 1.1.45 tests require an explicit external PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT")
+endif()
 add_custom_target(verify-dji-resources
     COMMAND ${CMAKE_COMMAND} -E chdir
-        "${PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT}"
+        "${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}"
         ${PANOSTITCHKIT_SHA256_CHECK} SHA256SUMS
-    COMMENT "Verifying DJI Studio 1.1.45 algorithm resources"
+    COMMENT "Verifying DJI Studio 1.2.11 source algorithm resources"
     VERBATIM
 )
 add_custom_target(verify-dji-models)
 add_dependencies(verify-dji-models verify-dji-resources)
+
+# Relocatable consumer package; source runtime takes an explicit resource root.
+install(TARGETS panostitchkit EXPORT PanoStitchKitTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/panostitchkit DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT PanoStitchKitTargets NAMESPACE PanoStitchKit::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PanoStitchKit)
+if(PANOSTITCHKIT_INSTALL_RESOURCES)
+    install(DIRECTORY "${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}/"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/PanoStitchKit/1.2.11-build28782)
+endif()
+configure_package_config_file(cmake/PanoStitchKitConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/PanoStitchKitConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PanoStitchKit
+    PATH_VARS CMAKE_INSTALL_DATADIR)
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/PanoStitchKitConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/PanoStitchKitConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/PanoStitchKitConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PanoStitchKit)
+if(TARGET pano_stitch_dji_osv_main10)
+    install(TARGETS pano_stitch_dji_osv_main10 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()

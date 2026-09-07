@@ -104,10 +104,9 @@ public:
         const MetalRgba16FloatFrame& input,
         const VideoToolboxHevcEncoder& encoder);
 
-    // 把 DJI 后置全局旋转采样与 BT.709 limited P010 量化合并为一个
-    // half-resolution compute pass。输入通常是 Cylinder 的 RGBA16Float
-    // 输出；不物化旋转后的 8K RGBA 纹理。坐标、half sampler 边界和 2x2
-    // chroma 平均顺序与两个独立 pass 保持一致。
+    // 先执行 1.2.11 源码 AIR 全局旋转光栅，再执行 BT.709 limited P010
+    // 量化。RGBA16Float 中间纹理由会话复用且保持 GPU 驻留；两阶段之间
+    // 不读回、上传或映射 CPU 像素。与独立旋转和 P010 转换逐码值一致。
     Result<VideoToolboxPixelBuffer>
     convertGlobalRotationGpuRgba16FloatToEncoderP010(
         const MetalRgba16FloatFrame& input,

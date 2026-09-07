@@ -1,0 +1,20 @@
+// Native DJI Studio 1.2.11 calcFlow first-frame branch + Metal temporal hashes.
+#pragma once
+#include <cstdint>
+namespace ai_temporal_fixture {
+inline constexpr std::uint64_t hashes[3][2][4]={
+{{UINT64_C(0x5c0d0e23c280fd20),UINT64_C(0x4750be80370cad2f),UINT64_C(0xf9c259ddba918c02),UINT64_C(0x2f6b4a1f0ecff56e),},{UINT64_C(0x5c0d0e23c280fd20),UINT64_C(0x9797d8291eb3ace8),UINT64_C(0x9fa6bcc395429f4f),UINT64_C(0x8b273f52d5c33e29),},},
+{{UINT64_C(0xcf260474eb72290d),UINT64_C(0xdbf31aef9baecad3),UINT64_C(0x1303996299a3d27d),UINT64_C(0x186697fd77c324f5),},{UINT64_C(0xcf260474eb72290d),UINT64_C(0xa77774ee8e7fcfee),UINT64_C(0xa0dfbbe27b6c5c73),UINT64_C(0x2774194b945f513a),},},
+{{UINT64_C(0x943b9f26b9cfad7),UINT64_C(0xb749e021ddb42724),UINT64_C(0x64544aed0512b170),UINT64_C(0x262e72fe6460c3b4),},{UINT64_C(0x943b9f26b9cfad7),UINT64_C(0x2c8b36ff27bc92a7),UINT64_C(0x2d64dca1a5f13b74),UINT64_C(0xc3177ccbba855682),},},
+};
+inline constexpr std::uint64_t bidirectional_hashes[3][2][4]={
+{{UINT64_C(0x75988fa0c9e0300c),UINT64_C(0xae13e078c6b1bdbf),UINT64_C(0x6faa57553c9df2ed),UINT64_C(0x92a5f6a5e26137a1),},{UINT64_C(0x75988fa0c9e0300c),UINT64_C(0x7a1e97908ded8832),UINT64_C(0x7603c8cb64db2bab),UINT64_C(0x46b7a6aaf253724e),},},
+{{UINT64_C(0x3ab1d01fd92e0fad),UINT64_C(0x4f64ce2480b27ac7),UINT64_C(0x26b52b97ed2bc5fe),UINT64_C(0x1f7094e84cb7c0d2),},{UINT64_C(0x3ab1d01fd92e0fad),UINT64_C(0x4f64ce2480b27ac7),UINT64_C(0xae34cbb25521f81),UINT64_C(0x146547f7ed0d4ab0),},},
+{{UINT64_C(0x29afe4cebed7d6d0),UINT64_C(0xf7c52fc000b8d905),UINT64_C(0x7da5cf502d40e178),UINT64_C(0x2987ee225b1aab62),},{UINT64_C(0x29afe4cebed7d6d0),UINT64_C(0xf7c52fc000b8d905),UINT64_C(0x7da5cf502d40e178),UINT64_C(0x2987ee225b1aab62),},},
+};
+inline constexpr std::uint64_t fusion_hashes[3][4]={
+{UINT64_C(0x75988fa0c9e0300c),UINT64_C(0xd214dd3f8c10a643),UINT64_C(0x2da3cfd52d5c7369),UINT64_C(0xd4c2a246c846dc11),},
+{UINT64_C(0x3ab1d01fd92e0fad),UINT64_C(0x4bb91a8deca13bb5),UINT64_C(0x9a3600fc4dc3aa49),UINT64_C(0xbeb4a649cde39435),},
+{UINT64_C(0x29afe4cebed7d6d0),UINT64_C(0x410342afedd27508),UINT64_C(0x338bce989922b405),UINT64_C(0x687f7fe861a7eeec),},
+};
+}

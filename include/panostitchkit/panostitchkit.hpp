@@ -4,11 +4,18 @@
 #include "panostitchkit/dji_studio_resources.hpp"
 #include "panostitchkit/dji_eis_runtime.hpp"
 #include "panostitchkit/eis.hpp"
+#include "panostitchkit/eis_rotation.hpp"
+#include "panostitchkit/eis_stabilizer.hpp"
 #include "panostitchkit/eis_global_render.hpp"
 #include "panostitchkit/eis_mesh.hpp"
 #include "panostitchkit/exposure.hpp"
 #include "panostitchkit/flow.hpp"
 #include "panostitchkit/high_precision.hpp"
+#include "panostitchkit/high_precision_pipeline.hpp"
+#include "panostitchkit/high_precision_tensor.hpp"
+#include "panostitchkit/high_precision_prepare.hpp"
+#include "panostitchkit/high_precision_temporal.hpp"
+#include "panostitchkit/high_precision_coreml.hpp"
 #include "panostitchkit/high_precision_compensation.hpp"
 #include "panostitchkit/hevc_configuration.hpp"
 #include "panostitchkit/hevc_mp4_muxer.hpp"
@@ -39,3 +46,16 @@
 #include "panostitchkit/unorm16_half.hpp"
 #include "panostitchkit/video_metadata.hpp"
 #include "panostitchkit/video_toolbox_codec.hpp"
+
+#include "panostitchkit/dji_model_resource.hpp"
+#include "panostitchkit/pis_flow_ai_coreml.hpp"
+#include "panostitchkit/pis_flow_ai_temporal.hpp"
+#include "panostitchkit/pis_flow_ai_resample.hpp"
+
+#include "panostitchkit/pis_flow_ai_pipeline.hpp"
+
+#include "panostitchkit/pis_flow_ai_warp.hpp"
+
+#include "panostitchkit/compensation_alpha.hpp"
+
+#include "panostitchkit/edge_compensation.hpp"
