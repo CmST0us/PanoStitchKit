@@ -23,3 +23,10 @@ PNGs are byte-identical to the previously verified 1.1.45 PNGs, so the verified
 derived planes were reused; their hashes and provenance are recorded in
 source-fingerprints.json and SHA256SUMS. The original data_file_count remains
 159 source-distributed files, with these two derived files tracked separately.
+
+Two OQ102 mask planes are derived from `102_mask_00.png` and `102_mask_01.png`
+using `tools/research_export_metal_mask.mm` (system MetalKit, SRGB disabled,
+R8Unorm, 1920×1920), then gzip compressed with mtime=0. Their fingerprints are
+listed in the same manifests. The 1.2.11 host binds plane 00 to the master and
+plane 01 to the slave after swapping its product mask paths. These derived data
+files introduce no private executable dependency.

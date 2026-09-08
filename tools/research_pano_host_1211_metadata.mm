@@ -344,7 +344,8 @@ int main(int argc,char**argv)try {
   std::vector<std::size_t> trackIds;
   for(const auto& e:md.exposure_frames)
    if(std::find(trackIds.begin(),trackIds.end(),e.metadata_track)==trackIds.end())trackIds.push_back(e.metadata_track);
-  if(trackIds.size()!=2)throw std::runtime_error("Expected two real exposure tracks");
+  if(trackIds.empty())throw std::runtime_error("Expected a real exposure track");
+  std::cout<<"real_exposure_track_count="<<trackIds.size()<<'\n';
   for(auto track:trackIds){
    SimplifiedCollectorLayout second;
    for(const auto& e:md.exposure_frames)if(e.metadata_track==track)
@@ -352,8 +353,14 @@ int main(int argc,char**argv)try {
    for(const auto& t:md.sensor_temperature_frames)if(t.metadata_track==track)
     second.temperatures.push_back({t.frame_timestamp,t.value});
    const auto source=panostitchkit::VideoTemperatureTimeline::fromMetadata(md,track);
-   if(!source||!parseSecond(&second)||source.value().valid()!=second.temperatureValid||!second.temperatureValid)
+   if(!source||!parseSecond(&second)||source.value().valid()!=second.temperatureValid)
     throw std::runtime_error("Real temperature timeline validity differs");
+   if(!second.temperatureValid){
+    if(source.value().atIndex(0)!=-1.0F||secondAtIndex(&second,0)!=-1.0F)
+     throw std::runtime_error("Missing temperature fallback differs");
+    std::cout<<"real_temperature_track="<<track<<" unavailable=1 fallback=-1\n";
+    continue;
+   }
    std::size_t queries=0;
    auto compare=[&](long query,bool time){
     const float actual=time?source.value().atTimeMilliseconds(query):source.value().atIndex(query);
@@ -469,6 +476,19 @@ int main(int argc,char**argv)try {
     [eis setEisFrameMeta:&current];
     if(meshPipeline)[meshPipeline fetchRollingShutterCalibrationMeshForCamera];
     const GLKMatrix3 actual=[eis getMatrixForCylinderEisAndHorizontal];
+    if(const char* dump=std::getenv("PSK_NATIVE_WRAPPER_MESH_DUMP")){
+     std::filesystem::create_directories(dump);
+     for(int eye=0;eye<2;++eye){
+      const float* native=nullptr;
+      if(meshPipeline)std::memcpy(&native,reinterpret_cast<const unsigned char*>(meshPipeline)+(eye?0x2a0:0x2b0),sizeof(native));
+      else native=eye?[eis EisGetCpuMeshForPanoAndRollingShutterCalibrationCamera00_ptr]:[eis EisGetCpuMeshForPanoAndRollingShutterCalibrationCamera01_ptr];
+      if(!native)throw std::runtime_error("Missing native mesh");
+      std::ofstream file(std::filesystem::path(dump)/(std::to_string(i)+(eye?"-master.uv":"-slave.uv")),std::ios::binary);
+      file.write(reinterpret_cast<const char*>(native),240*120*2*sizeof(float));
+      if(!file)throw std::runtime_error("Native mesh write failed");
+     }
+    }
+
     if(const char* reference=std::getenv("PSK_NATIVE_WRAPPER_MESH_REFERENCE")){
      for(int eye=0;eye<2;++eye){
       const auto path=std::filesystem::path(reference)/(std::to_string(i)+(eye?"-master.uv":"-slave.uv"));
@@ -546,7 +566,9 @@ int main(int argc,char**argv)try {
     if(std::getenv("PSK_NATIVE_RENDER_FRAME0")){
      for(unsigned eye=0;eye<2;++eye){
       // updateMask prefixes resource root/Stitcher-Mac.bundle/case_00.
-      const std::string mask=eye?"masks/default/mask_01.png":"masks/default/mask_00.png";
+      const std::string mask=video.product=="10.2.0"
+          ? (eye?"102_mask_00.png":"102_mask_01.png")
+          : (eye?"masks/default/mask_01.png":"masks/default/mask_00.png");
       put(0x118+eye*8,[[NSString alloc]initWithUTF8String:mask.c_str()]);
      }
     }

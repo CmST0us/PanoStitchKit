@@ -553,16 +553,18 @@ Quaternion sliceRotationQuaternion(const DjiEisRotation3d& rotation) {
 }
 }  // namespace
 
-Result<DjiEisVideoPanoRollingOptions> makeDjiOq101PanoRollingOptions(
-    const PanoramaCalibration& calibration) {
-    auto tuning = makeDjiOq101EisFineTuning(calibration);
+static Result<DjiEisVideoPanoRollingOptions> makeDjiPanoRollingOptions(
+    const PanoramaCalibration& calibration, bool oq102) {
+    auto tuning = oq102 ? makeDjiOq102EisFineTuning(calibration)
+                        : makeDjiOq101EisFineTuning(calibration);
     if (!tuning) return tuning.status();
     DjiEisVideoPanoRollingOptions output;
     output.master_post_rotation_0 = tuning.value().quaternion_0810;
     output.master_post_rotation_1 = tuning.value().quaternion_0850;
     const auto& master = calibration.master;
     const auto& slave = calibration.slave;
-    if (master.calibration_temperature >= 1 && slave.calibration_temperature >= 1) {
+    if (oq102 ? (master.camera_imu_calibration_enabled && slave.camera_imu_calibration_enabled)
+              : (master.calibration_temperature >= 1 && slave.calibration_temperature >= 1)) {
         output.slave_post_rotation_1 = slave.camera_imu_extrinsic;
     } else {
         constexpr double pi = 0x1.921fb542fe938p+1;
@@ -585,6 +587,16 @@ Result<DjiEisVideoPanoRollingOptions> makeDjiOq101PanoRollingOptions(
     }
     output.slave_post_rotation_0 = sliceQuaternionInverse(output.slave_post_rotation_1);
     return output;
+}
+
+Result<DjiEisVideoPanoRollingOptions> makeDjiOq101PanoRollingOptions(
+    const PanoramaCalibration& calibration) {
+    return makeDjiPanoRollingOptions(calibration, false);
+}
+
+Result<DjiEisVideoPanoRollingOptions> makeDjiOq102PanoRollingOptions(
+    const PanoramaCalibration& calibration) {
+    return makeDjiPanoRollingOptions(calibration, true);
 }
 
 Result<std::vector<DjiEisMatrix4>> buildDjiEisSliceRotations(

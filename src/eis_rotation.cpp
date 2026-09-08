@@ -147,8 +147,8 @@ DjiEisRotation3d djiEisThreeAxisRotation(
     return multiplyDjiEisRotations(y, multiplyDjiEisRotations(z, x));
 }
 
-Result<DjiEisFineTuningParameters> makeDjiOq101EisFineTuning(
-    const PanoramaCalibration& calibration) {
+static Result<DjiEisFineTuningParameters> makeDjiPanoEisFineTuning(
+    const PanoramaCalibration& calibration, bool oq102) {
     const auto& master = calibration.master;
     const auto& slave = calibration.slave;
     for (const auto* lens : {&master, &slave}) {
@@ -173,8 +173,9 @@ Result<DjiEisFineTuningParameters> makeDjiOq101EisFineTuning(
     output.rotation_0760.values = {{0, 1, 0, 0, 0, 1, 1, 0, 0}};
     output.rotation_07a8.values = {{0, 0, 1, 1, 0, 0, 0, 1, 0}};
     // 10.1.0 是构造器特例：两个原始 calibration temperature 都 >=1 时
-    // 保持 d98=1，否则置零；它跳过其他产品使用的 camera_imu bool 检查。
-    if (master.calibration_temperature >= 1 && slave.calibration_temperature >= 1) {
+    // 保持 d98=1，否则置零；10.2.0 使用两颗镜头的 camera_imu bool。
+    if (oq102 ? (master.camera_imu_calibration_enabled && slave.camera_imu_calibration_enabled)
+              : (master.calibration_temperature >= 1 && slave.calibration_temperature >= 1)) {
         output.quaternion_0850 = master.camera_imu_extrinsic;
     }
     const auto& q = output.quaternion_0850;
@@ -187,6 +188,16 @@ Result<DjiEisFineTuningParameters> makeDjiOq101EisFineTuning(
     output.quaternion_0810 = {-q.x / length, -q.y / length,
                              -q.z / length, q.w / length};
     return output;
+}
+
+Result<DjiEisFineTuningParameters> makeDjiOq101EisFineTuning(
+    const PanoramaCalibration& calibration) {
+    return makeDjiPanoEisFineTuning(calibration, false);
+}
+
+Result<DjiEisFineTuningParameters> makeDjiOq102EisFineTuning(
+    const PanoramaCalibration& calibration) {
+    return makeDjiPanoEisFineTuning(calibration, true);
 }
 
 Result<DjiEisRotation3d> buildDjiEisDefaultDirection(

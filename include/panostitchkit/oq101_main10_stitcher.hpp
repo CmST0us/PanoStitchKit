@@ -143,7 +143,7 @@ struct DjiOq101Main10GpuP010FrameResult {
     DjiOq101Main10FrameDiagnostics diagnostics;
 };
 
-// OQ101 ordinary Main10 的有状态 SDK 主链。initialize() 一次性完成 metadata
+// OQ101 / OQ102 ordinary Main10 的有状态 SDK 主链（保留 OQ101 API 名称）。initialize() 一次性完成 metadata
 // 与 2:1 几何校验、版本资源/mask、基础相机、本地 EIS D/E、所选 NN
 // 后端以及默认 Metal Session 初始化。processFrame() 只接受已经是
 // RGBA16Float 的 Camera01/slave 与 Camera00/master，不包含裸流/P010 I/O 适配。

@@ -24,6 +24,16 @@
       "path": "Stitcher-Mac.bundle/case_00/101_mask_fisheye_91_8_r.mtk-bgra8-srgb-r.bin.gz",
       "sha256": "8a39c0c10389a62064ae6aedc6983f22f3cc15c2c705f0f130bf5e7944bab02f",
       "provenance": "Reused verified MTK-derived mask from 1.1.45 after byte comparison of the source PNG against 1.2.11."
+    },
+    {
+      "path": "Stitcher-Mac.bundle/case_00/102_mask_00.mtk-r8.bin.gz",
+      "sha256": "8b8c22c5b9a0f27839a914d1ab82bab7f8dd4d84d9bc25bf9265b956dbf6389d",
+      "provenance": "Exported from the bundled 1920x1920 OQ102 PNG using system MetalKit with SRGB disabled, by tools/research_export_metal_mask.mm; R8Unorm red bytes, gzip mtime=0."
+    },
+    {
+      "path": "Stitcher-Mac.bundle/case_00/102_mask_01.mtk-r8.bin.gz",
+      "sha256": "57ad65a22b216c9cf135155fb20cd448f3c6b2ce7f2a2961a2b88a96db82d021",
+      "provenance": "Exported from the bundled 1920x1920 OQ102 PNG using system MetalKit with SRGB disabled, by tools/research_export_metal_mask.mm; R8Unorm red bytes, gzip mtime=0."
     }
   ]
 }

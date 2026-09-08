@@ -20,7 +20,9 @@ int main(int argc, char** argv) try {
     const auto count = std::stoul(argv[3]);
     check(count > 0 && count <= metadata.imu_frames.size(), "Invalid frame count");
     auto cameras = panostitchkit::makeDjiEisDualCameraParameters(*metadata.calibration);
-    auto rotations_options = panostitchkit::makeDjiOq101PanoRollingOptions(*metadata.calibration);
+    auto rotations_options = metadata.product_schema == "oq102"
+        ? panostitchkit::makeDjiOq102PanoRollingOptions(*metadata.calibration)
+        : panostitchkit::makeDjiOq101PanoRollingOptions(*metadata.calibration);
     check(cameras.ok() && rotations_options.ok(), "Source camera initialization failed");
     panostitchkit::DjiEisCpuMeshOptions options;
     options.grid_width = 240;

@@ -59,6 +59,10 @@ Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1145(
 Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1211(
     const std::string& resource_root);
 
+// OQ102 host binding swaps product paths: 00 for master, 01 for slave.
+Result<DjiPanoRectMaskPair> loadDjiStudio102PanoRectMasks1211(
+    const std::string& resource_root);
+
 struct DjiPanoRectCpuRemapPoint {
     float master_u = 0.0F;
     float master_v = 0.0F;

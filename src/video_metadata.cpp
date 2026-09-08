@@ -945,7 +945,7 @@ Status parseOq101Calibration(const std::vector<ProtoField>& product,
                              const std::string& schema,
                              DjiVideoMetadata& output) {
     if (output.calibration ||
-        (schema != "oq101" && schema != "oqb101")) {
+        (schema != "oq101" && schema != "oqb101" && schema != "oq102")) {
         return Status::success();
     }
     const ProtoField* stream = firstField(product, 2U, 2);
@@ -1012,12 +1012,16 @@ std::int32_t lowSigned32(std::uint64_t value) noexcept {
 
 std::string schemaFromFilename(const std::string& filename) {
     static const char* const names[] = {
-        "acb202", "acb203", "acb204", "hgb212", "oq101", "oqb101",
+        "acb202", "acb203", "acb204", "hgb212", "oq101", "oqb101", "oq102",
         "wab140", "wab234", "wab341", "wab520", "wab521", "wab530",
         "wmb261", "assemble",
     };
+    std::string normalized = filename;
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : char(c);
+    });
     for (const char* name : names) {
-        if (filename.find(name) != std::string::npos) {
+        if (normalized.find(name) != std::string::npos) {
             return name;
         }
     }
@@ -1093,6 +1097,9 @@ constexpr SchemaProfile kProfiles[] = {
     // 已用 DJI Studio 1.1.45 所读的真实双 djmd 轨素材逐字段核对。
     {"oq101", 3, 2, AttitudeKind::multi, 0, 3, 4, 10, 11, 12, 13, 14},
     {"oqb101", 3, 2, AttitudeKind::multi, 0, 3, 4, 10, 11, 12, 13, 14},
+    // OQ102 2.1.6: clip timing fields shift to 8..12; per-frame IMU/exposure
+    // retain the ordinary dual-fisheye layout. Stream calibration is field 5.
+    {"oq102", 3, 2, AttitudeKind::multi, 0, 3, 4, 8, 9, 10, 11, 12},
     {"wab341", 5, 2, AttitudeKind::single, 0, 3, 10, 0, 0, 0, 0, 0},
     {"wab520", 3, 2, AttitudeKind::single, 0, 0, 4, 10, 11, 12, 13, 0},
     {"wab521", 3, 2, AttitudeKind::single, 0, 0, 4, 10, 11, 12, 13, 0},
@@ -1839,7 +1846,8 @@ Result<DjiVideoMetadata> parseSource(const RandomAccessSource& source) {
     // oq101 的 ProductMeta wire ITD 为负值（实机素材为 -275），但
     // EisBase 构造函数随后按传感器高度写入真正参与切片采样的正值。
     // 保留原始字段用于审计，另存产品有效值供采样器使用。
-    if (output.product_schema == "oq101" && output.sensor_height) {
+    if ((output.product_schema == "oq101" || output.product_schema == "oq102") &&
+        output.sensor_height) {
         if (*output.sensor_height == 3840U) {
             output.eis_itd_value = 275;
         } else if (*output.sensor_height == 1920U) {

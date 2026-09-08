@@ -169,6 +169,10 @@ struct DjiEisVideoPanoRollingOptions {
 Result<DjiEisVideoPanoRollingOptions> makeDjiOq101PanoRollingOptions(
     const PanoramaCalibration& calibration);
 
+// Studio 1.2.11 product 10.2.0 uses both camera-IMU enable flags.
+Result<DjiEisVideoPanoRollingOptions> makeDjiOq102PanoRollingOptions(
+    const PanoramaCalibration& calibration);
+
 Result<DjiEisDualCameraSliceRotations>
 buildDjiEisVideoPanoRollingRotations(
     const DjiVideoMetadata& metadata,

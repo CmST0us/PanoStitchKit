@@ -18,9 +18,8 @@ namespace panostitchkit {
 namespace {
 
 Status timingStatus(const DjiVideoMetadata& metadata) {
-    if (metadata.product_schema != "oq101" ||
-        metadata.proto_file_name != "dvtm_oq101.proto" ||
-        metadata.product_name != "Osmo 360" ||
+    if (!((metadata.product_schema == "oq101" && metadata.product_name == "Osmo 360") ||
+          (metadata.product_schema == "oq102" && metadata.product_name == "Osmo 360 II")) ||
         !metadata.imu_sampling_rate || *metadata.imu_sampling_rate == 0 ||
         *metadata.imu_sampling_rate > 1000000U ||
         !metadata.eis_itd_value || !metadata.lro_value || !metadata.sensor_height ||
@@ -147,7 +146,9 @@ Status DjiOq101EisStabilizer::initialize(const DjiVideoMetadata& metadata) {
     if (!metadata.calibration || metadata.imu_frames.empty()) {
         return Status::error(ErrorCode::invalid_format, "OQ101 EIS 缺少标定或帧");
     }
-    auto parameters = makeDjiOq101EisFineTuning(*metadata.calibration);
+    auto parameters = metadata.product_schema == "oq102"
+        ? makeDjiOq102EisFineTuning(*metadata.calibration)
+        : makeDjiOq101EisFineTuning(*metadata.calibration);
     if (!parameters) return parameters.status();
     const auto* anchor = metadata.imu_frames.front().preferredAttitude();
     if (!anchor || anchor->imu_to_world.empty() || !validQuaternion(anchor->imu_to_world.back())) {
