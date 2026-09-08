@@ -4,7 +4,7 @@
 #include <limits>
 void check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 int main()try{
- panostitchkit::OsvDemuxInfo info;panostitchkit::DjiVideoMetadata metadata;metadata.imu_frames.resize(6);
+ panostitchkit::OsvDemuxInfo info;panostitchkit::DjiVideoMetadata metadata;metadata.imu_frames.resize(6);metadata.product_schema="oq101";metadata.product_name="Osmo 360";metadata.proto_file_name="dvtm_oq101.proto";
  for(unsigned eye=0;eye<2;++eye){auto& stream=info.camera_streams[eye];stream.camera=eye?OsvCamera::camera00_master:OsvCamera::camera01_slave;stream.width=3840;stream.height=3840;}
  for(auto fps:{panostitchkit::OsvRational{30000,1001},panostitchkit::OsvRational{50,1},panostitchkit::OsvRational{60,1}}){
   for(auto& stream:info.camera_streams){stream.time_base={1,fps.numerator==30000?30000:fps.numerator*1000};stream.r_frame_rate=stream.average_frame_rate=fps;}
@@ -14,6 +14,16 @@ int main()try{
   invalid=info;for(auto& stream:invalid.camera_streams)stream.time_base={1,1};check(!validateInputContracts(invalid,metadata,6),"Fractional frame ticks accepted");
  }
  for(auto& stream:info.camera_streams){stream.time_base={1,50000};stream.r_frame_rate=stream.average_frame_rate={50,1};}
+ metadata.sensor_frame_rate=49.99959945678711f;
+ auto supported102=metadata;supported102.product_schema="oq102";supported102.product_name="Osmo 360 II";supported102.proto_file_name="dvtm_OQ102.proto";
+ check(validateInputContracts(info,supported102,6).ok(),"OQ102 contracts rejected");
+ auto oq102=metadata;oq102.product_schema.clear();oq102.product_name="Osmo 360 II";oq102.proto_file_name="dvtm_OQ102.proto";oq102.sensor_frame_rate.reset();
+ auto unsupported=validateInputContracts(info,oq102,6);
+ check(!unsupported&&unsupported.code==ErrorCode::unsupported&&unsupported.message.find("dvtm_OQ102.proto")!=std::string::npos&&unsupported.message.find("Osmo 360 II")!=std::string::npos,"Unknown product misreported as a frame-rate mismatch");
+ auto missing=metadata;missing.sensor_frame_rate.reset();auto missing_status=validateInputContracts(info,missing,6);
+ check(!missing_status&&missing_status.message.find("sensorFrameRate")!=std::string::npos,"Missing timing not diagnosed");
+ metadata.sensor_frame_rate=50.0f;auto short_imu=validateInputContracts(info,metadata,7);
+ check(!short_imu&&short_imu.message.find("requested=7")!=std::string::npos&&short_imu.message.find("imuFrames=6")!=std::string::npos,"IMU range diagnostic lacks counts");
  metadata.sensor_frame_rate=49.9985008239746f;check(validateInputContracts(info,metadata,6).ok(),"Measured 50 Hz sensor drift rejected");
  metadata.sensor_frame_rate=49.99f;check(!validateInputContracts(info,metadata,6),"Excessive sensor-rate mismatch accepted");
  metadata.sensor_frame_rate=std::numeric_limits<float>::quiet_NaN();check(!validateInputContracts(info,metadata,6),"Nonfinite sensor rate accepted");

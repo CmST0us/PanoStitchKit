@@ -641,6 +641,8 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
     bool omit_imu = false,
     bool omit_exposure = false,
     bool empty_exposure = false) {
+    const bool oq102 = proto_file_name == "dvtm_OQ102.proto";
+    const unsigned timing_shift = oq102 ? 2U : 0U;
     std::vector<std::uint8_t> clip_header;
     appendProtoString(clip_header, 1, proto_file_name);
     appendProtoString(clip_header, 2, "1.2.3");
@@ -667,26 +669,26 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
                                static_cast<std::int64_t>(-1))));
     }
     if (proto3_zero_defaults) {
-        appendProtoMessage(clip, 10, {});
+        appendProtoMessage(clip, 10 - timing_shift, {});
     } else {
-        appendProtoMessage(clip, 10, protoScalar(400));
+        appendProtoMessage(clip, 10 - timing_shift, protoScalar(400));
     }
     std::vector<std::uint8_t> sensor_fps;
     appendProtoFloat(sensor_fps, 1, 30.0F);
-    appendProtoMessage(clip, 11, sensor_fps);
+    appendProtoMessage(clip, 11 - timing_shift, sensor_fps);
     if (proto3_zero_defaults) {
-        appendProtoMessage(clip, 12, {});
+        appendProtoMessage(clip, 12 - timing_shift, {});
     } else {
-        appendProtoMessage(clip, 12,
+        appendProtoMessage(clip, 12 - timing_shift,
                            protoScalar(static_cast<std::uint64_t>(
                                static_cast<std::int64_t>(-37))));
     }
     if (proto3_zero_defaults) {
-        appendProtoMessage(clip, 13, {});
+        appendProtoMessage(clip, 13 - timing_shift, {});
     } else {
-        appendProtoMessage(clip, 13, protoScalar(4702));
+        appendProtoMessage(clip, 13 - timing_shift, protoScalar(4702));
     }
-    appendProtoMessage(clip, 14, sensor_res);
+    appendProtoMessage(clip, 14 - timing_shift, sensor_res);
 
     std::vector<std::uint8_t> frame_header;
     appendProtoVarint(frame_header, 1, 42);
@@ -746,7 +748,7 @@ std::vector<std::uint8_t> makeOqb101ProductMetaSample(
                            proto3_zero_defaults ? 0.0F : 0.75F,
                            proto3_zero_defaults));
     std::vector<std::uint8_t> stream;
-    appendProtoMessage(stream, 6, pano_dewarp);
+    appendProtoMessage(stream, oq102 ? 5U : 6U, pano_dewarp);
     appendProtoMessage(product, 2, stream);
     appendProtoMessage(product, 3, frame);
     return product;
@@ -3219,6 +3221,21 @@ void testDjiPanoRectCpuRaster() {
               UINT64_C(0x4c0d12cc6be1786c));
     }
 
+    const auto current_resources = std::filesystem::path(__FILE__).parent_path().parent_path() /
+        "resources/dji-studio/1.2.11-build28782";
+    auto oq102_masks = panostitchkit::loadDjiStudio102PanoRectMasks1211(
+        current_resources.string());
+    CHECK(oq102_masks.ok());
+    if (oq102_masks) {
+        const auto& master = oq102_masks.value().camera_0_master;
+        const auto& slave = oq102_masks.value().camera_1_slave;
+        CHECK(master.width == 1920U && master.height == 1920U);
+        CHECK(slave.width == 1920U && slave.height == 1920U);
+        CHECK(!master.srgb_sampling && !slave.srgb_sampling);
+        CHECK(fnv1a64(master.encoded_red) == UINT64_C(0xcd85b74ae9b989f9));
+        CHECK(fnv1a64(slave.encoded_red) == UINT64_C(0xb59bddd2887898f3));
+    }
+
     panostitchkit::DjiEisDualCameraCpuMesh wrong_product_mesh;
     wrong_product_mesh.width = 240U;
     wrong_product_mesh.height = 240U;
@@ -3410,6 +3427,28 @@ void testVideoMetadata() {
 
     // Osmo 360 2.0.x 使用 oq101 文件名，但沿用 OQB101 的 wire 布局。必须
     // 命中显式 profile，不能只靠姿态结构推断；否则 clip 级 EIS 时序会丢失。
+    {
+        const auto sample = makeDjiMetadataMp4FromSamples({
+            makeOqb101ProductMetaSample("dvtm_OQ102.proto", false,
+                                       false, false, 42.0F)});
+        const auto parsed = panostitchkit::parseDjiVideoMetadata(sample.data(), sample.size());
+        CHECK(parsed.ok());
+        if (parsed) {
+            const auto& m = parsed.value();
+            CHECK(m.product_schema == "oq102");
+            CHECK(m.proto_file_name == "dvtm_OQ102.proto");
+            CHECK(m.imu_sampling_rate == 400U);
+            CHECK(m.sensor_frame_rate == 30.0F);
+            CHECK(m.itd_value == -37);
+            CHECK(m.eis_itd_value == 267);
+            CHECK(m.lro_value == 4702U);
+            CHECK(m.calibration.has_value());
+            CHECK(m.imu_frames.size() == 1U);
+            CHECK(m.exposure_frames.size() == 1U);
+            CHECK(m.sensor_temperature_frames.empty());
+            if (!m.imu_frames.empty()) CHECK(!m.imu_frames.front().sensor_temperature);
+        }
+    }
     const auto oq101_mp4 = makeDjiMetadataMp4("dvtm_oq101.proto");
     for (const auto temperature : {std::optional<float>{},
                                    std::optional<float>{0.0F},

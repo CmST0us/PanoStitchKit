@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "eis_rotation_fixture.hpp"
+#include "panostitchkit/dng_metadata.hpp"
 
 namespace {
 
@@ -57,6 +58,33 @@ void testNativeGoldenBits() {
               << " double values bit-exact; no DJI runtime loaded\n";
 }
 
+void testProductCalibrationGates() {
+    using namespace panostitchkit;
+    PanoramaCalibration calibration;
+    for (auto* lens : {&calibration.master, &calibration.slave}) {
+        lens->fx = lens->fy = 1000;
+        lens->calibration_temperature = 32;
+        lens->camera_imu_extrinsic = {0, 1, 0, 0};
+    }
+    auto legacy = makeDjiOq101EisFineTuning(calibration);
+    auto newer = makeDjiOq102EisFineTuning(calibration);
+    require(legacy && newer, "Factory calibration rejected");
+    require(legacy.value().quaternion_0850.y == 1 &&
+            newer.value().quaternion_0850.w == 1,
+            "OQ102 must use camera-IMU flags, OQ101 must retain temperature gate");
+    calibration.master.camera_imu_calibration_enabled = true;
+    newer = makeDjiOq102EisFineTuning(calibration);
+    require(newer && newer.value().quaternion_0850.w == 1,
+            "A single camera enable flag must not enable the pair");
+    calibration.slave.camera_imu_calibration_enabled = true;
+    calibration.master.calibration_temperature = 0;
+    newer = makeDjiOq102EisFineTuning(calibration);
+    legacy = makeDjiOq101EisFineTuning(calibration);
+    require(newer && legacy && newer.value().quaternion_0850.y == 1 &&
+            legacy.value().quaternion_0850.w == 1,
+            "OQ102 camera calibration must be independent of calibration temperature");
+}
+
 void testInvalidInputs() {
     using namespace panostitchkit;
     DjiEisRotation3d invalid;
@@ -86,5 +114,6 @@ void testInvalidInputs() {
 int main() {
     testNativeGoldenBits();
     testInvalidInputs();
+    testProductCalibrationGates();
     return 0;
 }

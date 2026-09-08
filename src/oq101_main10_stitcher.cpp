@@ -38,11 +38,11 @@ struct ResolvedInitialization {
 Status validateOq101Metadata(const DjiVideoMetadata& metadata,
                              std::size_t input_width,
                              std::size_t input_height) {
-    if (metadata.product_schema != "oq101" ||
-        metadata.product_name != "Osmo 360") {
+    if (!((metadata.product_schema == "oq101" && metadata.product_name == "Osmo 360") ||
+          (metadata.product_schema == "oq102" && metadata.product_name == "Osmo 360 II"))) {
         return Status::error(
             ErrorCode::unsupported,
-            "该 OQ101 ordinary Main10 主链只接受 oq101 / Osmo 360 元数据");
+            "该 OQ101 ordinary Main10 主链只接受 oq101 / Osmo 360 或 oq102 / Osmo 360 II 元数据");
     }
     if (!metadata.calibration || metadata.imu_frames.empty() ||
         !metadata.sensor_width || !metadata.sensor_height ||
@@ -94,6 +94,12 @@ Result<ResolvedInitialization> resolveInitialization(
     if (requested.ai_backend != DjiOq101Main10AiBackend::source && requested.dji_studio_application.empty()) {
         return Status::error(ErrorCode::invalid_argument,
                              "DJI Studio 应用包路径不能为空");
+    }
+
+    if (metadata.product_schema == "oq102" &&
+        requested.ai_backend != DjiOq101Main10AiBackend::source) {
+        return Status::error(ErrorCode::unsupported,
+                             "OQ102 requires the source 1.2.11 backend");
     }
 
     ResolvedInitialization resolved;
@@ -545,7 +551,9 @@ private:
             return failInitializationUnlocked(withContext(
                 resources.status(), "解析 DJI 算法资源失败"));
         }
-        auto masks = resolved.value().configuration.ai_backend == DjiOq101Main10AiBackend::source
+        auto masks = metadata.product_schema == "oq102"
+            ? loadDjiStudio102PanoRectMasks1211(resources.value().root)
+            : resolved.value().configuration.ai_backend == DjiOq101Main10AiBackend::source
             ? loadDjiStudio101PanoRectMasks1211(resources.value().root)
             : loadDjiStudio101PanoRectMasks1145(resources.value().root);
         if (!masks) {
@@ -560,7 +568,9 @@ private:
                 "把 OQ101 标定转换为 EIS 相机参数失败"));
         }
 
-        auto rolling_options = makeDjiOq101PanoRollingOptions(*metadata.calibration);
+        auto rolling_options = metadata.product_schema == "oq102"
+            ? makeDjiOq102PanoRollingOptions(*metadata.calibration)
+            : makeDjiOq101PanoRollingOptions(*metadata.calibration);
         if (!rolling_options) {
             return failInitializationUnlocked(rolling_options.status());
         }
@@ -573,8 +583,10 @@ private:
         base_cameras_ = std::move(base_cameras).value();
         // OQ101 (10.1.0) initialization uses calibration temperatures, not the
         // generic intrinsic enable flags (native 0x10016a90c..0x10016a92c).
-        temperature_enabled_ =
-            base_cameras_.master.intrinsic.calibration_temperature >= 1.0F &&
+        temperature_enabled_ = metadata.product_schema == "oq102"
+            ? (metadata.calibration->master.temperature_compensation_enabled &&
+               metadata.calibration->slave.temperature_compensation_enabled)
+            : base_cameras_.master.intrinsic.calibration_temperature >= 1.0F &&
             base_cameras_.slave.intrinsic.calibration_temperature >= 1.0F;
         for (std::size_t ordinal = 0;
              ordinal < std::min<std::size_t>(2, metadata_.metadata_track_indices.size());
@@ -699,7 +711,14 @@ private:
            input.slave.height()!=configuration_.input_height||input.master.height()!=configuration_.input_height)
             return Status::error(ErrorCode::invalid_argument,"Invalid lookahead input");
         auto geometry=prepareGeometryUnlocked(input.frame_index);if(!geometry)return geometry.status();
-        auto views=metal_session_.renderDjiPanoRectMetalBgra8Rows(geometry.value().mesh,masks_,configuration_.seam_width,configuration_.seam_width/2U,configuration_.seam_first_row,configuration_.seam_height,input.master,input.slave,true);
+        // The public input slots retain OSV stream order. Product 10.1.0
+        // swaps streams at the native renderer boundary; 10.2.0 does not.
+        auto views=metal_session_.renderDjiPanoRectMetalBgra8Rows(
+            geometry.value().mesh,masks_,configuration_.seam_width,
+            configuration_.seam_width/2U,configuration_.seam_first_row,
+            configuration_.seam_height,
+            metadata_.product_schema == "oq102" ? input.slave : input.master,
+            metadata_.product_schema == "oq102" ? input.master : input.slave,true);
         if(!views)return views.status();
         auto estimate=source_ai_.estimateGpu(views.value().upper,views.value().lower);if(!estimate)return estimate.status();
         return PreparedAiFrame{std::move(geometry).value(),std::move(views).value(),std::move(estimate).value()};
@@ -959,13 +978,17 @@ private:
                     rolling_mesh, masks_, configuration_.seam_width,
                     configuration_.seam_width / 2U,
                     configuration_.seam_first_row,
-                    configuration_.seam_height, master, slave);
+                    configuration_.seam_height,
+                    metadata_.product_schema == "oq102" ? slave : master,
+                    metadata_.product_schema == "oq102" ? master : slave);
             }
             return renderDjiPanoRectCpuMeshBgra8Rows(
                 rolling_mesh, masks_, configuration_.seam_width,
                 configuration_.seam_width / 2U,
                 configuration_.seam_first_row,
-                configuration_.seam_height, master, slave);
+                configuration_.seam_height,
+                    metadata_.product_schema == "oq102" ? slave : master,
+                    metadata_.product_schema == "oq102" ? master : slave);
         };
         const auto process_seam = [&](DjiPanoRectBgra8Pair& views)
             -> Result<Oq101ValidatedSeamProduct> {
@@ -1065,7 +1088,9 @@ private:
                 DjiOq101Main10ComputeBackend::metal) {
                 return metal_session_
                     .renderDjiEisCpstCylinderGlobalRotationRgba16Float(
-                        rolling_mesh, slave, master, seam,
+                        rolling_mesh,
+                        metadata_.product_schema == "oq102" ? master : slave,
+                        metadata_.product_schema == "oq102" ? slave : master, seam,
                         configuration_.cylinder_width,
                         configuration_.cylinder_height, cylinder_cpst,
                         global_rotation, cylinder_options,
@@ -1073,7 +1098,9 @@ private:
                         configuration_.output_height);
             }
             return renderCpuBackEnd(
-                rolling_mesh, slave, master, seam, cylinder_cpst,
+                rolling_mesh,
+                    metadata_.product_schema == "oq102" ? master : slave,
+                    metadata_.product_schema == "oq102" ? slave : master, seam, cylinder_cpst,
                 global_rotation, cylinder_options);
         };
         return processFramePipelineUnlocked<DjiOq101Main10FrameResult>(
@@ -1153,7 +1180,9 @@ private:
                 rolling_mesh, masks_, configuration_.seam_width,
                 configuration_.seam_width / 2U,
                 configuration_.seam_first_row,
-                configuration_.seam_height, master, slave, true);
+                configuration_.seam_height,
+                    metadata_.product_schema == "oq102" ? slave : master,
+                    metadata_.product_schema == "oq102" ? master : slave, true);
         };
         const auto process_seam = [&](DjiPanoRectMetalBgra8Pair& views)
             -> Result<Oq101ValidatedSeamProduct> {
@@ -1297,7 +1326,9 @@ private:
             -> Result<MetalRgba16FloatFrame> {
             return metal_session_
                 .renderDjiEisCpstCylinderGlobalRotationRgba16Float(
-                    rolling_mesh, slave, master, seam_product.metal_seam,
+                    rolling_mesh,
+                    metadata_.product_schema == "oq102" ? master : slave,
+                    metadata_.product_schema == "oq102" ? slave : master, seam_product.metal_seam,
                     configuration_.cylinder_width,
                     configuration_.cylinder_height, cylinder_cpst,
                     global_rotation, cylinder_options,
@@ -1324,7 +1355,9 @@ private:
             const DjiEisCpuCylinderOptions& cylinder_options)
             -> Result<VideoToolboxPixelBuffer> {
             auto cylinder = metal_session_.renderDjiEisCpstCylinderRgba16Float(
-                rolling_mesh, slave, master, seam_product.metal_seam,
+                rolling_mesh,
+                    metadata_.product_schema == "oq102" ? master : slave,
+                    metadata_.product_schema == "oq102" ? slave : master, seam_product.metal_seam,
                 configuration_.cylinder_width,
                 configuration_.cylinder_height, cylinder_cpst,
                 cylinder_options);

@@ -159,3 +159,5 @@ b5cab6e44466208d014c2c3f9a3fbdfa3fd64d3233bf63e68ecd3b4b3838acfb  ./ml_fis.frame
 26ac14e622a19dfc745bee37e4c95dc6de49fba2664419df1747276edc9872aa  ./ml_fis.framework/Resources/model/PostProcesser+WithoutBlending_768x7680.mlmodelc/weights/weight.bin.eng.enc
 58928a0741ed92607faca4861175adb0ab80f3b30fbbbe1a73724da1260ed1b0  Stitcher-Mac.bundle/case_00/101_mask_fisheye_91_8_l.mtk-bgra8-srgb-r.bin.gz
 8a39c0c10389a62064ae6aedc6983f22f3cc15c2c705f0f130bf5e7944bab02f  Stitcher-Mac.bundle/case_00/101_mask_fisheye_91_8_r.mtk-bgra8-srgb-r.bin.gz
+8b8c22c5b9a0f27839a914d1ab82bab7f8dd4d84d9bc25bf9265b956dbf6389d  ./Stitcher-Mac.bundle/case_00/102_mask_00.mtk-r8.bin.gz
+57ad65a22b216c9cf135155fb20cd448f3c6b2ce7f2a2961a2b88a96db82d021  ./Stitcher-Mac.bundle/case_00/102_mask_01.mtk-r8.bin.gz

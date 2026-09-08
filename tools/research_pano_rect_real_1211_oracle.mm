@@ -24,16 +24,17 @@ int main(int argc,char**argv)try{@autoreleasepool{
  const char* nativeTemperatureMesh=std::getenv("PSK_TEMPERATURE_NATIVE_MESH");
  if(nativeTemperatureMesh)applyTemperatureFixture1211(metadata.value());
  DjiEisCpuTemperatureState temperatureState;
- auto rollingOptions=makeDjiOq101PanoRollingOptions(*metadata.value().calibration);check(rollingOptions.ok(),"Rolling post rotations failed");
+ const bool oq102=metadata.value().product_schema=="oq102";
+ auto rollingOptions=oq102?makeDjiOq102PanoRollingOptions(*metadata.value().calibration):makeDjiOq101PanoRollingOptions(*metadata.value().calibration);check(rollingOptions.ok(),"Rolling post rotations failed");
  auto cameras=makeDjiEisDualCameraParameters(*metadata.value().calibration);check(cameras.ok(),"Cameras failed");
- auto masks=loadDjiStudio101PanoRectMasks1145(argv[3]);check(masks.ok(),"Masks failed: "+masks.status().message);
+ auto masks=oq102?loadDjiStudio102PanoRectMasks1211(argv[3]):loadDjiStudio101PanoRectMasks1145(argv[3]);check(masks.ok(),"Masks failed: "+masks.status().message);
  auto device=[MTLCreateSystemDefaultDevice()autorelease];auto queue=[[device newCommandQueue]autorelease];NSError* error=nil;
  auto lib=[[device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error]autorelease];check(lib,"Library failed");
  auto pd=[[[MTLRenderPipelineDescriptor alloc]init]autorelease];pd.vertexFunction=[[lib newFunctionWithName:@"rectEisCpuSeamVertexShader"]autorelease];pd.fragmentFunction=[[lib newFunctionWithName:@"rectEisCpuMaskSamplingShader"]autorelease];for(unsigned i=0;i<2;++i)pd.colorAttachments[i].pixelFormat=MTLPixelFormatBGRA8Unorm;
  auto pipeline=[[device newRenderPipelineStateWithDescriptor:pd error:&error]autorelease];check(pipeline,"Native pipeline failed");
  auto tex=[&](MTLPixelFormat format,unsigned w,unsigned h,const void* data,unsigned stride){auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;auto t=[[device newTextureWithDescriptor:d]autorelease];check(t,"Texture allocation failed");if(data)[t replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:data bytesPerRow:stride];return t;};
  // Diagnostic for the full-host PNG fallback, whose loader disables sRGB.
- const bool linearMask=std::getenv("PSK_NATIVE_LINEAR_MASK")!=nullptr;
+ const bool linearMask=oq102||std::getenv("PSK_NATIVE_LINEAR_MASK")!=nullptr;
  std::cout<<"native_derived_mask_format="<<(linearMask?"BGRA8Unorm":"BGRA8Unorm_sRGB")<<"\n";
  auto masktex=[&](const DjiPanoRectSrgbMask& mask){std::vector<unsigned char> data(mask.width*mask.height*4);for(std::size_t i=0;i<mask.encoded_red.size();++i){for(unsigned c=0;c<3;++c)data[i*4+c]=mask.encoded_red[i];data[i*4+3]=255;}return tex(linearMask?MTLPixelFormatBGRA8Unorm:MTLPixelFormatBGRA8Unorm_sRGB,mask.width,mask.height,data.data(),mask.width*4);};
  id<MTLTexture> mask0=masktex(masks.value().camera_0_master),mask1=masktex(masks.value().camera_1_slave);
@@ -71,7 +72,7 @@ int main(int argc,char**argv)try{@autoreleasepool{
   auto mesh=updateDjiEisPanoRollingCpuMesh(state,mo,master,slave,0,0);check(mesh.ok(),"Rolling mesh failed");
   // OSV video stream 0 is camera01/slave; stream 1 is camera00/master.
   std::array<Rgba16FloatImage,2> images;
-  for(unsigned eye=0;eye<2;++eye){const std::size_t iw=mo.sensor_width,ih=mo.sensor_height,n=iw*ih;std::vector<std::uint16_t> p010(n*3/2);std::ifstream input(fs::path(argv[4])/("eye"+std::to_string(1U-eye)+".p010"),std::ios::binary);input.seekg(frame*p010.size()*2);input.read(reinterpret_cast<char*>(p010.data()),p010.size()*2);check(std::size_t(input.gcount())==p010.size()*2,"P010 input truncated");auto allocated=Rgba16FloatImage::allocate(iw,ih);check(allocated.ok(),"Image allocation failed");images[eye]=std::move(allocated).value();ConstP010Bt709LimitedView view{iw,ih,{p010.data(),iw*2,n*2},{p010.data()+n,iw*2,n}};Rgba16FloatBufferView out{images[eye].half_bits.data(),iw,ih,iw*8,n*8};check(convertP010Bt709LimitedToRgba16Float(view,out).ok(),"P010 conversion failed");}
+  for(unsigned eye=0;eye<2;++eye){const std::size_t iw=mo.sensor_width,ih=mo.sensor_height,n=iw*ih;std::vector<std::uint16_t> p010(n*3/2);std::ifstream input(fs::path(argv[4])/("eye"+std::to_string(oq102?eye:1U-eye)+".p010"),std::ios::binary);input.seekg(frame*p010.size()*2);input.read(reinterpret_cast<char*>(p010.data()),p010.size()*2);check(std::size_t(input.gcount())==p010.size()*2,"P010 input truncated");auto allocated=Rgba16FloatImage::allocate(iw,ih);check(allocated.ok(),"Image allocation failed");images[eye]=std::move(allocated).value();ConstP010Bt709LimitedView view{iw,ih,{p010.data(),iw*2,n*2},{p010.data()+n,iw*2,n}};Rgba16FloatBufferView out{images[eye].half_bits.data(),iw,ih,iw*8,n*8};check(convertP010Bt709LimitedToRgba16Float(view,out).ok(),"P010 conversion failed");}
   auto sourceMasks=masks.value();
   if(std::getenv("PSK_SOURCE_HOST_MASK_CONTRACT")){
    auto loaded=loadDjiStudio101PanoRectMasks1211(argv[3]);check(loaded.ok(),"Source 1.2.11 masks failed");

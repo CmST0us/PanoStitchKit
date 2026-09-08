@@ -67,3 +67,11 @@ python3 examples/stitch-tui/stitch.py input.OSV panorama.mp4 --encoder-speed-pri
 显式启用 VideoToolbox 编码速度优先。拼接算法、8K50、Main10、默认 170 Mbps 不变，
 但压缩结果和画质可能变化；省略此参数则保留原编码质量策略。
 M1 Max 上的 60 秒实测为 58.23 秒，默认策略为 67.93 秒；详见[性能验证](../../docs/stitch-performance.md)。
+
+### 素材兼容性
+
+源码拼接入口支持 `OQ101 / Osmo 360` 和 `OQ102 / Osmo 360 II` 的 3840×3840 双路
+Main10 素材。OQ102 使用独立的元数据布局、EIS 标定开关、双目顺序和遮罩，
+运行时不需要 DJI Studio 私有动态库。验证范围见[OQ102 适配记录](../../docs/oq102-adaptation.md)。
+程序会在初始化前报告文件声明的机型及 proto 文件名；缺失传感器帧率、实际帧率不匹配、
+请求范围超过 IMU 数量分别报告，不再合并成“帧数不一致”。

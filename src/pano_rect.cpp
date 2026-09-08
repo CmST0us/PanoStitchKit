@@ -773,6 +773,26 @@ Result<DjiPanoRectMaskPair> loadDjiStudio101PanoRectMasks1211(
     return masks;
 }
 
+Result<DjiPanoRectMaskPair> loadDjiStudio102PanoRectMasks1211(
+    const std::string& resource_root) {
+    auto resources = resolveDjiStudio1145Resources(resource_root);
+    if (!resources) return resources.status();
+    const std::filesystem::path root(resources.value().stitcher_case_root);
+    // Producer chooses paths 01/00; PanoPipeline swaps them at texture binding.
+    auto master = loadDjiPanoRectSrgbMaskGzip(
+        (root / "102_mask_00.mtk-r8.bin.gz").string(), 1920, 1920);
+    if (!master) return master.status();
+    auto slave = loadDjiPanoRectSrgbMaskGzip(
+        (root / "102_mask_01.mtk-r8.bin.gz").string(), 1920, 1920);
+    if (!slave) return slave.status();
+    DjiPanoRectMaskPair output;
+    output.camera_0_master = std::move(master).value();
+    output.camera_1_slave = std::move(slave).value();
+    output.camera_0_master.srgb_sampling = false;
+    output.camera_1_slave.srgb_sampling = false;
+    return output;
+}
+
 Result<DjiPanoRectCpuRemap> rasterizeDjiPanoRectCpuMesh(
     const DjiEisDualCameraCpuMesh& mesh,
     const DjiPanoRectMaskPair& masks,

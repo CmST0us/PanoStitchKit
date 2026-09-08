@@ -1251,6 +1251,19 @@ Status finishDecoder(std::size_t slot, NativePipeline* pipeline) {
 Status validateInputContracts(const panostitchkit::OsvDemuxInfo& info,
                               const panostitchkit::DjiVideoMetadata& metadata,
                               std::size_t requested_frames) {
+    // Unknown product layouts can still expose generic IMU records while
+    // leaving sensor timing/calibration unset. Diagnose the product first;
+    // substituting video fps would hide an unsupported calibration/EIS path.
+    if (!((metadata.product_schema == "oq101" && metadata.product_name == "Osmo 360") ||
+          (metadata.product_schema == "oq102" && metadata.product_name == "Osmo 360 II"))) {
+        return Status::error(
+            ErrorCode::unsupported,
+            "当前拼接入口支持 OQ101 / Osmo 360 与 OQ102 / Osmo 360 II；素材声明 product=" +
+                (metadata.product_name.empty() ? std::string("<missing>") : metadata.product_name) +
+                ", proto=" +
+                (metadata.proto_file_name.empty() ? std::string("<missing>") : metadata.proto_file_name) +
+                "。此机型的元数据、标定和 EIS 算法尚未适配，不能套用 OQ101 参数。");
+    }
     const auto& slave = info.camera_streams[0];
     const auto& master = info.camera_streams[1];
     const VideoColorInfo bt709;
@@ -1276,14 +1289,24 @@ Status validateInputContracts(const panostitchkit::OsvDemuxInfo& info,
        (std::int64_t(tb.denominator)*fps.denominator)%(std::int64_t(tb.numerator)*fps.numerator)!=0||
        (std::int64_t(tb.denominator)*fps.denominator)/(std::int64_t(tb.numerator)*fps.numerator)<=0)
         return Status::error(ErrorCode::unsupported,"Dual streams require identical constant frame rates and integral timestamp ticks per frame");
-    if (!metadata.sensor_frame_rate.has_value() ||
-        !std::isfinite(*metadata.sensor_frame_rate) ||
-        std::abs(static_cast<double>(*metadata.sensor_frame_rate) -
-                 double(fps.numerator) / fps.denominator) > std::max(0.001,1e-4*double(fps.numerator)/fps.denominator) ||
-        requested_frames > metadata.imu_frames.size()) {
-        return Status::error(
-            ErrorCode::invalid_format,
-            "metadata sensorFrameRate/IMU 帧数与请求的视频帧范围不一致");
+    if (!metadata.sensor_frame_rate || !std::isfinite(*metadata.sensor_frame_rate) ||
+        *metadata.sensor_frame_rate <= 0.0F) {
+        return Status::error(ErrorCode::invalid_format,
+                             "OQ101 元数据缺少有效 sensorFrameRate；不能从视频帧率代填 EIS 时序");
+    }
+    const double video_fps = double(fps.numerator) / fps.denominator;
+    if (std::abs(double(*metadata.sensor_frame_rate) - video_fps) >
+        std::max(0.001, 1e-4 * video_fps)) {
+        return Status::error(ErrorCode::invalid_format,
+                             "传感器与视频帧率不一致：sensorFrameRate=" +
+                                 std::to_string(*metadata.sensor_frame_rate) +
+                                 ", videoFrameRate=" + std::to_string(video_fps));
+    }
+    if (requested_frames > metadata.imu_frames.size()) {
+        return Status::error(ErrorCode::invalid_format,
+                             "请求的视频帧数超过 IMU 元数据范围：requested=" +
+                                 std::to_string(requested_frames) +
+                                 ", imuFrames=" + std::to_string(metadata.imu_frames.size()));
     }
     return Status::success();
 }
@@ -1366,7 +1389,7 @@ int run(CommandLineOptions options) {
     auto demuxer = std::move(demux_result).value();
     Status status = validateInputContracts(demuxer->info(), metadata,
                                            options.frame_count);
-    if (!status) return fail("验证 OQ101 输入契约", status);
+    if (!status) return fail("验证全景输入契约", status);
 
     auto capabilities = panostitchkit::queryVideoToolboxCapabilities();
     if (!capabilities) return fail("查询 VideoToolbox 能力",

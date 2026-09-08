@@ -71,6 +71,10 @@ struct DjiEisFineTuningParameters {
 Result<DjiEisFineTuningParameters> makeDjiOq101EisFineTuning(
     const PanoramaCalibration& calibration);
 
+// Studio 1.2.11 product 10.2.0 uses both camera-IMU enable flags.
+Result<DjiEisFineTuningParameters> makeDjiOq102EisFineTuning(
+    const PanoramaCalibration& calibration);
+
 // 翻译 getFineTonedRotation 的完整矩阵阶段，保留每次乘法和求逆；
 // 不做代数约分。input 是 getQuaternionForEisAndHorizontal 采样后的
 // quaternionToRotation 输出；本函数不负责该上游采样或 EisInit。
