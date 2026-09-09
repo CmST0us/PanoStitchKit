@@ -281,3 +281,45 @@ PAN_MESA_DEBUG=nocache build/linux/pano_test_gles_resident_images \
 关闭 BO cache 会拖慢本轮完整导出，因此未默认启用；不能宣称全部组合回归已通过。
 日志 `pack-clean-combined.log`、`pack-clean-combined-nocache.log` 及
 `pack-debug-*.log` 保留复现证据；当前没有待保留的 core dump 或诊断视频。
+
+
+## 补偿统计与列边界合并读回（2026-09-10）
+
+合并 NN 输入后，50 帧 CPU stage profile 中统计准备平均约 6.606 ms，补偿分析
+5.211 ms，下一帧小图准备 11.619 ms。各区间含 GPU 排队和同步，不能当作纯
+计算时间相加。日志 `build/benchmarks/packed-profile50.log`。
+
+现在将两张补偿统计小图和两组列边界合入一个 GPU buffer，再一次同步映射。
+统计缩放、高斯、边界扫描和 CPU 补偿算法不变；返回图像和整数向量仍拥有独立
+存储。默认开启，`PSK_GLES_PACK_STATISTICS=0` 恢复旧读回。适用 little-endian、
+列数和统计宽度均不超过 1920、统计高度不超过 192；其他合法尺寸走原路径。
+每后端复用一个最多 2,964,480 字节的缓冲，销毁时释放，不累计中间帧。
+
+同轮完整 455 帧、3840×1920、50 fps、9.1 秒，直接网格投影及异步 DMA 开启：
+
+| 统计读回 | 程序报告耗时 | 进程墙钟耗时 |
+| --- | ---: | ---: |
+| 合并，第 1 次 | 13.130 秒 | 13.353 秒 |
+| 原读回，对照 | 14.032 秒 | 14.243 秒 |
+| 合并，第 2 次 | 13.261 秒 | 13.496 秒 |
+
+相对同轮对照，耗时减少约 5.5–6.4%。两次实时系数约 0.69，按短素材线性
+折算一分钟约需 87 秒，尚未实时。三份完整文件 SHA-256 都为快速路径既有值
+`ce307b4f9e93190feaa05ebce3d830983d96be7d8af1be6d2e0aac4981394c62`。
+未启用直接网格投影的普通异步路径为 16.274 秒，完整文件 hash 仍为
+`709ef92ed0fb0f13b87cb70f317f88e550c416e75dfe6a8344e9f44a20563619`；
+该普通路径没有验证出同等比例的加速。
+结果见 `build/benchmarks/statistics-full-results.json`、`statistics-normal-full.json`，
+对应日志及 50 帧 A/B 日志也在同目录。所有测试 MP4 都已在验证后自动清理。
+
+新增 `pano_test_gles_resident_images --statistics-only`，在独立 reference/packed
+会话中逐字节比较统计图和列边界。10 组覆盖单像素、奇数宽度、同字节数不同
+形状、最大打包尺寸、三个尺寸边界的回退、错误输入后恢复、源 warp 图不变和
+CPU 输出跨缓冲复用/会话销毁保留。独立测试通过，原 18 组 NN 打包、独立 RKNN
+callback 和真实 MPP 异步 lookahead 也通过。
+
+已将新测试加入完整 resident 套件，**没有跳过此前显存复用问题**：完整序列
+现在无需加载 NN，就能在新统计测试中复现像素差异；独立执行通过。
+`PAN_MESA_DEBUG=nocache` 下包含 RKNN 的完整组合通过。失败仍是待修复项，
+目前只能确认与上下文/尺寸切换后的显存复用相关，不能宣称新优化修复了它。
+日志 `build/benchmarks/statistics-final-{resident,callback,combined,combined-nocache,lookahead}.log`。
