@@ -4,7 +4,7 @@
 再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
 
 最新已验证的快速配置为 AFBC 输入、直接 mesh、异步 GPU、RKNN FP16；
-可选 GPU 边缘统计把同份 9.1 秒完整素材从约 12.3 秒降至 11.9 秒，尚未实时。AFBC 与快速投影均为显式实验选项，
+可选 GPU 边缘及普通补偿统计把同份 9.1 秒完整素材降至约 11.3 秒，尚未实时。AFBC 与快速投影均为显式实验选项，
 Main10、音频及原版 1:1 验收仍未完成。以下保留各阶段测量历史，最新实验和
 清理记录在文末。
 
@@ -1113,3 +1113,74 @@ solver；两种路径均假设这些状态分析在采集后另行执行。GPU �
 板上约 18.68 GB 可用。保留小日志、指标和源码快照；汇总为本地及板上的
 `build/benchmarks/ordinary-gpu-summary.json`。下一步是接入常驻统计纹理和
 ordinary CPU 状态分析，验证整片 hash、生命周期及实际导出收益。
+
+### 普通补偿接入常驻 GPU 流水线（2026-09-10）
+
+新增显式 `PSK_GLES_ORDINARY_STATISTICS=1`，默认关闭。与边缘统计相同，
+直接从原有 RGBA8 blur 纹理采集。shader、半精度比值边界、高度/阈值表和
+紧凑解包抽到 `src/internal/gles_ordinary_statistics.hpp`，SDK 与原探针共用。
+程序/表/原始 SSBO/紧凑 SSBO 各复用一份；宽 1..1920、高 1..384，超出时
+保留 CPU 采集。原始 SSBO 最大 3,617,280 字节，紧凑 SSBO 和 CPU 解包暂存
+各最大 311,808 字节，表最大 3,080 字节，没有逐帧累积的缓存。第一次启用
+会在同一 GLES 上下文验证两眼四通道的全部 byte/255 float 值，失败则返回
+unsupported；临时验证纹理和缓冲在成功或失败路径都释放。
+
+`GpuAiStatisticsRequest` 包含尺寸、ROI、两种采集阈值与 `retain_images`。
+旧公共重载保持返回小图；内部 `forAnalyzer` 请求允许省略。只有两个补偿器
+都获得预计算结果才不读取 CPU 统计图。单项关闭、阈值未请求或尺寸超界时，
+仍保留原分析所需的图像。`processStatisticsForRender` 验证几何、阈值、
+数组长度、有限值及计数范围；两个有效预计算输入齐全时才接受空 image views。
+
+CPU 普通补偿从原 sum/count 做同一 FP32 平均计算，沿用原 boundary、gray、
+solver 和历史更新；按 gray/block 判据选取 GPU 预先生成的颜色候选。
+normal resident、CPU 输入 resident、prepare-next 回调均已接通，结果拥有
+独立向量，不把 GL 引用交给 CPU worker。最终 blend 失败或回调失败/异常
+均不提交候选历史。
+
+共享探针仍通过 168 组原始及紧凑字段逐位对照、663,226 个 half 比值边界和
+2,048 项 UNORM float 值检查。新增手动
+`pano_test_gles_resident_images --ordinary-statistics-only`，实际执行生成
+DMA 图像的 PanoRect → warp → crop → blur：24 组尺寸/阈值、边界形状和
+fallback；8 帧连续分析同时对比原 CPU、保留小图和省略小图；128 个错误
+metadata/数组/数值输入不推进历史，缺少一种结果时空图像被拒绝；四种独立
+开关组合与 reset 后数据保活均通过。RKNN callback 的失败、异常及重放、
+MPP/AFBC async 在默认和补偿 lookahead 下的生命周期通过。Mac SDK 构建
+及 9 项 edge/compensation CTest 通过。这不解决前述 Mesa 完整 resident
+序列的显存复用问题，也没有以独立测试替代该已知限制。
+
+AFBC、async、直接 mesh、FP16 core7、GPU edge、seam960 的交错实测：
+
+| 输出 | CPU ordinary（秒） | GPU ordinary（秒） |
+| --- | --- | --- |
+| 50 帧 | 1.819774 | 1.772389 |
+| 455 帧，第 1 轮 | 11.866196 | 11.266438 |
+| 455 帧，第 2 轮 | 11.960007 | 11.312378 |
+
+完整均值 11.913102 → 11.289408 秒，缩短约 5.2%。全部仍为 3840×1920、
+50 fps，两个完整 GPU 结果与控制组均匹配 `93561707...1586b9`；50 帧仍为
+`d3fa72af...25d0f1`。不是降低分辨率/帧数/接缝宽度的结果，也不代表实时或
+原版 1:1 验收。记录 `build/benchmarks/*-ordinary-gpu-integration-*/`。
+
+以 1920×146 统计图为例，原 GPU edge 路径需要两图 2,242,560 字节加边缘
+统计及边界；普通采集加入后用 311,808 字节紧凑结果替代这两图，少读回
+1,930,752 字节。50 帧普通调度 profile 去掉前两帧后，`resident_statistics`
+约 4.831 → 4.647 ms，`resident_analysis` 约 3.420 → 2.323 ms；新普通
+boundary/gray、颜色选择、solve 分别约 .206/.038/.553 ms。与此同时
+edge solver 的诊断区间从 .669 增至 2.049 ms，后续仍需检查 CPU 任务的
+实际调度；这些区间含重叠与等待，不相加或等同于纯运算耗时。
+
+开启逐阶段同步 GPU 诊断的 50 帧仍匹配原 hash，耗时 2.121 秒，只作诊断。
+GPU ordinary 加上 GPU edge、沿用 NV15 标准 Cylinder 和同步投影的完整
+455 帧仍为 `709ef92e...563619`（15.879 秒，仅作兼容性检查）。本轮新增
+环境开关也记录在 `benchmark_export.py` JSON 中。
+
+TUI 的同一完整配置也已运行，11.370 秒完成，455 帧 hash 与 CLI 相同。
+同步诊断中 ordinary GPU 阶段（去除前两帧）串行墙钟约 1.505 ms，含提交、
+驱动与完成等待，不作为正常 GPU kernel 时间。运行命令见部署文档的
+“可选 GPU 普通补偿统计”。
+
+本轮 11 份临时视频共 273,458,820 字节全部自动删除；新重建的探针二进制
+和目标文件共 353,784 字节在核对无打开句柄后移除。清理工具 6 项回归通过。
+没有 `.work-*` 残留，素材、模型、代表成片 hash 未变，录屏服务仍运行，板上
+约 18.68 GB 可用。日志和汇总保存在本地及板上
+`build/benchmarks/ordinary-gpu-integration-summary.json`，不保留新的测量成片。

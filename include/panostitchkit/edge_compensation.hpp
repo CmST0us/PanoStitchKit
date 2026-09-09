@@ -262,9 +262,13 @@ public:
  Result<DjiAiCompensationRenderFrame> processForRender(ConstImageView first,ConstImageView second,bool use_lsc=false);
  // Advanced GPU integration: inputs must be the native cropped + Gaussian
  // statistics images at statisticsWidth()/statisticsHeight(), not full seams.
+ // Both image views may be empty only when both precomputed inputs are supplied.
  Result<DjiAiCompensationRenderFrame> processStatisticsForRender(ConstImageView first,ConstImageView second,bool use_lsc=false,
-  const DjiPreparedEdgeStatistics* edge_statistics=nullptr);
+  const DjiPreparedEdgeStatistics* edge_statistics=nullptr,const DjiPreparedOrdinaryStatistics* ordinary_statistics=nullptr);
  float edgeDifferenceThreshold() const noexcept {return edge_initial_.image_difference_threshold;}
+ std::array<float,2> ordinaryDifferenceThresholds() const noexcept {
+  return {ordinary_initial_.options.masked_threshold,ordinary_initial_.options.valid_threshold};
+ }
  std::size_t statisticsWidth() const noexcept {return ordinary_initial_.dsp_width;}
  std::size_t statisticsHeight() const noexcept {return edge_initial_.options.height;}
  // Applies the native two-output AI correction shader before seam blending.

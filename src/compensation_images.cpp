@@ -4,6 +4,7 @@
 #include "internal/serial_worker.hpp"
 #include "internal/ai_prepare_gles.hpp"
 #include "internal/gpu_image_processing.hpp"
+#include "internal/ordinary_statistics_analysis.hpp"
 #include "panostitchkit/compensation_alpha.hpp"
 namespace panostitchkit {
 Result<DjiCompensationInitialization> initializeDjiCompensation(
@@ -167,11 +168,18 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processForRender
  if(result)*this=std::move(candidate);return result;
 }
 Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatisticsForRender(
- ConstImageView first,ConstImageView second,bool use_lsc,const DjiPreparedEdgeStatistics* edge_statistics){
- if(!ready()||!first.validate()||!second.validate()||!hasAlpha(first.format)||first.format!=second.format||
+ ConstImageView first,ConstImageView second,bool use_lsc,const DjiPreparedEdgeStatistics* edge_statistics,
+ const DjiPreparedOrdinaryStatistics* ordinary_statistics){
+ const bool no_images=!first.data && !second.data && !first.width && !second.width &&
+  !first.height && !second.height && !first.row_stride && !second.row_stride;
+ if(!ready() || (!(no_images && edge_statistics && ordinary_statistics) &&
+   (!first.validate()||!second.validate()||!hasAlpha(first.format)||first.format!=second.format||
     first.width!=statisticsWidth()||second.width!=statisticsWidth()||
-    first.height!=statisticsHeight()||second.height!=statisticsHeight())
+    first.height!=statisticsHeight()||second.height!=statisticsHeight())))
   return Status::error(ErrorCode::invalid_argument,"Invalid prepared compensation statistics geometry");
+ if(ordinary_statistics && (ordinary_statistics->width!=statisticsWidth() || ordinary_statistics->height!=statisticsHeight() ||
+    ordinary_statistics->thresholds!=ordinaryDifferenceThresholds()))
+  return Status::error(ErrorCode::invalid_argument,"Prepared ordinary statistics geometry or threshold mismatch");
  if(edge_statistics && (edge_statistics->width!=statisticsWidth() || edge_statistics->height!=statisticsHeight() ||
     edge_statistics->difference_threshold!=edgeDifferenceThreshold()))
   return Status::error(ErrorCode::invalid_argument,"Prepared edge statistics geometry or threshold mismatch");
@@ -200,7 +208,8 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatistic
   };
   if(fast){internal::ScopedGpuImageProcessing scope;return run();}return run();
  });
- auto ordinary=analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);
+ auto ordinary=ordinary_statistics?internal::analyzePreparedOrdinaryStatistics(*ordinary_statistics,ordinary_state_,ordinary_initial_.options):
+  analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);
  auto edge=pending.get();
  if(!ordinary)return ordinary.status();
  if(!edge)return edge.status();

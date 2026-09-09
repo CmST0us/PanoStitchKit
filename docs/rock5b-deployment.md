@@ -86,6 +86,32 @@ mesh、异步 GPU、FP16 配置的完整 455 帧交错测量均值从 12.282 降
 11.890 秒，文件 SHA-256 相同；仍未达到 9.1 秒素材实时导出的目标。
 完整用例、开关组合和清理记录见 `rock5b-performance-handoff.md` 文末。
 
+### 可选 GPU 普通补偿统计
+
+`PSK_GLES_ORDINARY_STATISTICS=1` 将 ordinary histogram/color 采集接入常驻
+blur 纹理，默认关闭。与 `PSK_GLES_EDGE_STATISTICS=1` 同时启用时，省去两张
+CPU 统计小图；只传回边界、紧凑直方图与两种颜色候选，CPU 保留原来的
+边界、灰度、候选选择、solver 和时域历史。单独启用任意一项仍保留所需小图。
+
+完整 455 帧 AFBC / async / direct mesh / FP16 / seam960 的交错均值从仅
+GPU edge 的 11.913 秒降至 11.289 秒（约 5.2%），成片 hash 相同，仍未实时。
+168 组算法对照、常驻路径 24 组尺寸/阈值、8 帧连续历史、128 个错误输入、
+4 种开关组合、RKNN 回调和实际 MPP 生命周期验证通过；不代表原版 1:1 验收。
+驱动首次使用时逐位验证全部 UNORM8 float 值，不满足时明确返回 unsupported。
+
+```sh
+PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
+python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+公共 `prepareAiOverlap` 增加 `GpuAiStatisticsRequest` 重载。旧的尺寸/edge 阈值
+调用仍返回小图；新请求只有在 `retain_images=false` 且两个采集结果都存在时
+才省略图像。两个预计算结果均为独立 CPU 数据，不带 GPU 句柄；分析仅在
+两个结果齐全且元数据匹配时接受空 image views。默认调度和 prepare-next
+回调都在最终 blend 成功后才推进历史。
+
 ### 可选实验：补偿分析期间准备下一帧
 
 GPU overlap 拆为 `prepareAiOverlap` 和 `blendAiOverlap`。两组独立 warp

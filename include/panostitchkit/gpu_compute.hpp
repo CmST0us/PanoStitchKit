@@ -82,6 +82,19 @@ struct GpuAiOverlapPreparation {
     DjiWarpedMaskBoundaries boundaries;
     std::array<Image,2> statistics;
     std::optional<DjiPreparedEdgeStatistics> edge_statistics;
+    std::optional<DjiPreparedOrdinaryStatistics> ordinary_statistics;
+};
+struct GpuAiStatisticsRequest {
+    std::size_t width=0,height=0,roi_height=0;
+    std::optional<float> edge_difference_threshold;
+    std::optional<std::array<float,2>> ordinary_thresholds;
+    // False permits omission only when both compensators have precomputed
+    // inputs. Otherwise both owned CPU images remain available for analysis.
+    bool retain_images=true;
+    static GpuAiStatisticsRequest forAnalyzer(const DjiAiCompensationAnalyzer& analyzer) {
+        return {analyzer.statisticsWidth(),analyzer.statisticsHeight(),analyzer.roiHeight(),
+            analyzer.edgeDifferenceThreshold(),analyzer.ordinaryDifferenceThresholds(),false};
+    }
 };
 
 // 枚举当前进程可用的 GPU 计算后端。不会创建长期资源：每个候选后端只做一次
@@ -182,6 +195,8 @@ public:
         const FlowField&,float scale_x,float scale_y,std::size_t statistics_width,
         std::size_t statistics_height,std::size_t roi_height,
         std::optional<float> edge_difference_threshold=std::nullopt);
+    Result<GpuAiOverlapPreparation> prepareAiOverlap(const DjiPanoRectGpuBgra8Pair&,
+        const FlowField&,float scale_x,float scale_y,const GpuAiStatisticsRequest&);
     Result<GpuBgra8Frame> blendAiOverlap(const GpuAiOverlapPreparation&,
         const std::vector<std::int32_t>& seam,const DjiAiCompensationRenderFrame&,
         std::int32_t device_type);
