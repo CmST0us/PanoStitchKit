@@ -218,6 +218,37 @@ SHA-256；删除后再次核对受保护的素材、代表成片、模型和当�
   普通 TUI 导出仍保留用户指定的最终输出；现有 `.panostitch-*` 临时目录已通过
   `TemporaryDirectory` 在正常退出、失败和正常取消时清理。
 
+### 可复用的自动清理测速入口
+
+`tools/benchmark_export.py` 在独立临时目录生成测试 MP4，保留导出日志、ffprobe
+日志和 JSON 记录（命令、指定性能环境变量、进程耗时、文件大小、SHA-256、
+视频流信息和验证结果）。成功、导出失败、验证失败、超时、SIGINT/SIGTERM
+都会退出临时目录；超时或取消时先终止导出进程组，再清理文件。它不扫描或
+删除其他运行目录，也不接触用户的正式成片。强制杀进程或断电仍需下次确认
+残留目录无人使用后清理。此工具用于 Linux/macOS 的直接 CLI 导出测速。
+
+板上完整快速路径示例（保留日志，自动删除本次测试成片）：
+
+```sh
+PSK_DMA_DIRECT_MESH=1 python3 tools/benchmark_export.py \
+  --label fast-full --timeout 120 \
+  --expected-width 3840 --expected-height 1920 --expected-fps 50 \
+  --expected-frames 455 \
+  --expected-sha256 ce307b4f9e93190feaa05ebce3d830983d96be7d8af1be6d2e0aac4981394c62 \
+  -- build/linux/pano_stitch_linux /home/flange/test.OSV '{output}' \
+  --resources resources/dji-studio/1.2.11-build28782 \
+  --dma-buf --dma-input nv15 --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+`{output}` 必须是独立参数，由脚本替换为该次临时 MP4 的绝对路径。每次结果写入
+`build/benchmarks/<UTC时间>-<label>-<唯一后缀>/result.json`；墙钟耗时只包含导出
+进程及必要的异常终止，不包含后续哈希和探测。ffprobe 检查的是封装中的流信息，
+不等于完整逐帧解码；新画面算法仍需独立的解码和精度验证。
+
+本地已验证三帧合成视频成功导出、尺寸验证不符、写出半成品后退出 7、超时和
+SIGTERM 取消：五种情况下日志和结果均保留，临时工作目录均删除。
+
 
 ## 小图合并读回（2026-09-10）
 

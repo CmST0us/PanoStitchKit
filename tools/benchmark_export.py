@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Benchmark an exporter, retaining evidence while deleting its temporary video."""
+
+import argparse
+from datetime import datetime, timezone
+from fractions import Fraction
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import time
+
+
+RECORDED_ENV = (
+    "PSK_DMA_DIRECT_MESH", "PSK_COMPENSATION_LOOKAHEAD", "PSK_RKNN_NATIVE_INPUT",
+    "PSK_GLES_PARALLEL_ALPHA", "PSK_GLES_PACK_READBACK", "PSK_GLES_PACK_STATISTICS",
+    "PSK_PROFILE", "PSK_GPU_PROFILE", "PAN_MESA_DEBUG", "LD_LIBRARY_PATH",
+    "LIBGL_DRIVERS_PATH", "__EGL_VENDOR_LIBRARY_FILENAMES", "MESA_SHADER_CACHE_DIR",
+    "MESA_SHADER_CACHE_MAX_SIZE",
+)
+
+
+def stop_process(process):
+    # The export may have decoder/encoder children. Stop the group before cleanup.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+    # A child can outlive the group leader after SIGTERM.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--label", required=True, help="Short name for this measurement")
+    parser.add_argument("--results-dir", type=Path, default=Path("build/benchmarks"))
+    parser.add_argument("--timeout", type=float, default=120, help="Export timeout in seconds")
+    parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--expected-sha256")
+    parser.add_argument("--expected-frames", type=int)
+    parser.add_argument("--expected-width", type=int)
+    parser.add_argument("--expected-height", type=int)
+    parser.add_argument("--expected-fps", type=Fraction)
+    parser.add_argument("command", nargs=argparse.REMAINDER,
+                        help="After --, exporter command with exactly one {output} argument")
+    args = parser.parse_args()
+    if args.command[:1] == ["--"]:
+        args.command = args.command[1:]
+    if not args.command or args.command.count("{output}") != 1:
+        parser.error("the command must contain exactly one standalone {output} argument")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.label):
+        parser.error("label must use 1–64 letters, digits, dots, underscores or hyphens")
+    if not 0 < args.timeout < float("inf"):
+        parser.error("timeout must be finite and positive")
+    if args.expected_sha256 and not re.fullmatch(r"[a-fA-F0-9]{64}", args.expected_sha256):
+        parser.error("expected-sha256 must contain 64 hexadecimal digits")
+    return args
+
+
+def benchmark(args):
+    args.results_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    records = Path(tempfile.mkdtemp(prefix=f"{timestamp}-{args.label}-",
+                                    dir=args.results_dir)).resolve()
+    result = {
+        "label": args.label,
+        "started_utc": timestamp,
+        "cwd": str(Path.cwd()),
+        "command_template": args.command,
+        "environment": {key: os.environ[key] for key in RECORDED_ENV if key in os.environ},
+        "timeout_seconds": args.timeout,
+        "validation": "ffprobe stream metadata and file SHA-256; no full decode check",
+        "expectations": {key: str(value) for key, value in vars(args).items()
+                         if key.startswith("expected_") and value is not None},
+        "status": "failed",
+    }
+    work = None
+    exit_code = 1
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".work-", dir=records) as temporary:
+            work = Path(temporary)
+            output = work / "output.mp4"
+            command = [str(output) if value == "{output}" else value for value in args.command]
+            result["command"] = command
+            with (records / "export.log").open("wb") as log:
+                started = time.perf_counter()
+                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+                try:
+                    result["returncode"] = process.wait(timeout=args.timeout)
+                finally:
+                    if process.poll() is None:
+                        stop_process(process)
+                    result["returncode"] = process.returncode
+                    result["wall_seconds"] = round(time.perf_counter() - started, 6)
+            if result["returncode"] != 0:
+                raise RuntimeError(f"export exited with code {result['returncode']}")
+            result["output_bytes"] = output.stat().st_size
+            digest = hashlib.sha256()
+            with output.open("rb") as video:
+                for chunk in iter(lambda: video.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            result["sha256"] = digest.hexdigest()
+            with (records / "ffprobe.log").open("wb") as log:
+                probe = subprocess.run(
+                    [args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                     "stream=codec_name,profile,width,height,r_frame_rate,nb_frames,duration",
+                     "-of", "json", str(output)],
+                    stdout=subprocess.PIPE, stderr=log, check=True, timeout=60)
+            result["ffprobe"] = json.loads(probe.stdout)
+            streams = result["ffprobe"].get("streams", [])
+            if len(streams) != 1:
+                raise RuntimeError("expected one selected video stream")
+            stream = streams[0]
+            for field, expected in (("nb_frames", args.expected_frames),
+                                    ("width", args.expected_width), ("height", args.expected_height)):
+                if expected is not None and str(stream.get(field)) != str(expected):
+                    raise RuntimeError(f"{field}: expected {expected}, got {stream.get(field)}")
+            if args.expected_fps is not None and Fraction(stream["r_frame_rate"]) != args.expected_fps:
+                raise RuntimeError(f"frame rate: expected {args.expected_fps}, got {stream['r_frame_rate']}")
+            if args.expected_sha256 and result["sha256"] != args.expected_sha256.lower():
+                raise RuntimeError("output SHA-256 differs from the expected file")
+            result["status"] = "passed"
+            exit_code = 0
+    except KeyboardInterrupt:
+        result["status"] = "interrupted"
+        result["error"] = "interrupted by signal or keyboard"
+        exit_code = 130
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        result["status"] = "failed"
+        result["error"] = str(error)
+        exit_code = 1
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        result["temporary_files_removed"] = work is None or not work.exists()
+        report = records / "result.json"
+        report.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        print(f"status={result['status']} report={report}", flush=True)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(benchmark(parse_args()))
