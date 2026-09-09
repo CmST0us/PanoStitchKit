@@ -30,8 +30,7 @@ def run(command, log, *, env=None, timeout=600):
             if code:
                 raise RuntimeError(f"Command exited {code}; see {log}")
         finally:
-            if process.poll() is None:
-                stop_process(process)
+            stop_process(process)
 
 
 def digest(path):

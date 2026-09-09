@@ -107,8 +107,9 @@ def benchmark(args):
                 try:
                     result["returncode"] = process.wait(timeout=args.timeout)
                 finally:
-                    if process.poll() is None:
-                        stop_process(process)
+                    # Even a successfully exited leader can leave helpers writing
+                    # into the scratch directory. Stop the group before hashing.
+                    stop_process(process)
                     result["returncode"] = process.returncode
                     result["wall_seconds"] = round(time.perf_counter() - started, 6)
             if result["returncode"] != 0:
