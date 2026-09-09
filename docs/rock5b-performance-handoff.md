@@ -323,3 +323,22 @@ callback 和真实 MPP 异步 lookahead 也通过。
 `PAN_MESA_DEBUG=nocache` 下包含 RKNN 的完整组合通过。失败仍是待修复项，
 目前只能确认与上下文/尺寸切换后的显存复用相关，不能宣称新优化修复了它。
 日志 `build/benchmarks/statistics-final-{resident,callback,combined,combined-nocache,lookahead}.log`。
+
+
+### 后续驱动对照的准备情况
+
+失败已收敛到完整套件后新统计测试的第 0 组：columns=1、statistics=1×1，
+最大码差 255。独立跑这一测试通过。PanoRect 在清屏前显式 invalidate 两个
+颜色附件的实验仍失败，修改已撤回；日志 `pano-invalidate-combined.log`。
+
+已从官方归档读取并校验 Mesa 25.2.8 源码，SHA-256 与
+[官方发布说明](https://docs.mesa3d.org/relnotes/25.2.8.html) 一致；43,813,260 字节
+下载包使用临时目录，读取后自动删除。缓存按 BO 大小及 flags 复用，上游
+[731548ee6e80](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/731548ee6e800137b46c2cf71a890a4d4634fe16)
+另修复了 import/unref 并发引用问题。该修复与此处复现是否相关尚未验证。
+
+可考虑在单独前缀构建 Mesa 26.2.2 做同一程序的对照，不覆盖系统驱动；
+版本和归档 hash 来自 [26.2.2 官方发布说明](https://docs.mesa3d.org/relnotes/26.2.2.html)。
+板上有 Ninja 1.11.1，但尚缺 Meson、Bison、Flex 和 libdrm/expat 等开发文件，
+本轮仅检查条件，未安装构建依赖或新驱动。下一步先检查依赖安装方案，再构建
+隔离驱动并对比完整组合测试、样片 hash 与速度；不要将上游修复存在等同于问题已解决。
