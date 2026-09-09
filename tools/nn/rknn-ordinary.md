@@ -8,8 +8,7 @@ They do not establish bit-exact equivalence with Core ML.
 The Linux DMA exporter now keeps inference on one stable worker and overlaps
 frame N+1 with frame N rendering. Prepared images own their storage; model and
 temporal updates remain serial, while compensation advances on the caller.
-`--no-ai-lookahead` disables this scheduling change. The latest complete
-455-frame, 9.1-second clip exports in 18.030 seconds at 3840×1920/50 fps;
+`--no-ai-lookahead` disables this scheduling change.
 PanoRect and the blended seam now stay in the caller’s GLES session, while
 prepared NN images and statistics still cross the CPU boundary. This is still
 below real time. Details and limitations are in the
@@ -133,3 +132,31 @@ default, and must be checked against the intended ordinary model before use.
 cmake --build build/linux --target pano_probe_rknn_input pano_test_rknn_native_input
 build/linux/pano_test_rknn_native_input build/ordinary-fp16.rknn
 ```
+
+## Optional core selection
+
+`PSK_RKNN_CORE_MASK` is read at model initialization: `1` selects core 0,
+`3` selects cores 0/1, and `7` selects cores 0/1/2. Unset keeps the existing
+three-core default. Other values fail before allocating the model context.
+The selected cores appear in the runtime log. This does not quantize the model,
+change its graph, or alter the input/output tensor contracts.
+
+On the same 455-frame 4K50 clip with asynchronous DMA and direct mesh projection,
+two-core runs took 13.042 and 13.072 seconds; the interleaved three-core run took
+13.257 seconds. All encoded files matched the existing fast-path SHA-256.
+Two cores plus native FP16 inputs took 13.041 seconds, with no further confirmed
+benefit. This small workload-specific difference is not a real-time result;
+three cores remain the default. The native-input and actual MPP/DMA lookahead
+lifecycle checks also passed with two cores.
+
+```sh
+PSK_RKNN_CORE_MASK=3 PSK_DMA_DIRECT_MESH=1 \
+  python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input nv15 --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+See the [performance handoff](../../docs/rock5b-performance-handoff.md) for
+per-run logs and temporary-output cleanup. The standalone
+`rknn_benchmark_ordinary` also accepts mask `3`; its existing automatic mask `0`
+remains a diagnostic option of that tool only.

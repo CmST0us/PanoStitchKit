@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
         const int count = argc > 2 ? std::stoi(argv[2]) : 10;
         const int core_mask = argc > 3 ? std::stoi(argv[3]) : 7;
         const bool profile = argc > 4 && std::stoi(argv[4]) != 0;
-        if (count < 1 || count > 1000 || (core_mask != 0 && core_mask != 1 && core_mask != 7))
+        if (count < 1 || count > 1000 || (core_mask != 0 && core_mask != 1 && core_mask != 3 && core_mask != 7))
             throw std::runtime_error("Invalid benchmark iteration/core configuration");
         std::ifstream input(argv[1], std::ios::binary);
         if (!input) throw std::runtime_error("Cannot open model");
