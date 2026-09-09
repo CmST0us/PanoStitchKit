@@ -917,3 +917,59 @@ AFBC 完整 hash；本轮不宣称新的整片提速或实时达标。
 残留。原素材、模型和代表成片 hash 未变，板上仍约 18.68 GB 可用；两项
 录屏服务保持运行。记录仅保留小体积日志、指标与实验 patch，汇总为本地及
 板上的 `build/benchmarks/gpu-sync-cleanup-summary.json`。
+
+
+### 边缘统计的 GLES 算法探针（2026-09-10）
+
+先补测 AFBC 下的完整补偿 lookahead：关闭为 12.127 / 12.300 秒，开启为
+15.424 / 15.498 秒，四份 455 帧成片都匹配 AFBC 基线 hash，默认继续关闭。
+短测不能替代完整调度验证，记录为 `build/benchmarks/*-afbc-comp-full-*/`。
+
+新增可选手动目标 `pano_probe_gles_edge_statistics`，源码
+`tools/probe_gles_edge_statistics.cpp`。只生成输入图像，不读取 OSV、模型或
+参考捕获，不写图像/视频。Linux 上检测到 EGL/GLES 头文件和库即可显式构建，
+无需 MPP/RGA；`EXCLUDE_FROM_ALL` 保持正常构建范围不变。
+
+```sh
+cmake --build build/linux --target pano_probe_gles_edge_statistics -j4
+build/linux/pano_probe_gles_edge_statistics
+```
+
+探针移植 `DjiEdgeCompensationFrameInput` 的全部采集字段：双眼有效列计数、
+匹配列计数、四条亮度曲线、双眼 64×16 直方图和双眼区域颜色/样本数。
+第一遍扫描列计数，第二遍按眼、列和独立统计区域并行。每个区域的 FP32
+加法后 FP16 舍入仍按原 y 顺序执行，不进行改变顺序的半精度并行归约。
+输入使用与常驻统计图相同的 RGBA8 UNORM 格式，覆盖 RGBA/BGRA 和翻转行。
+
+CPU 生成高度相关的小型查表：沿用已有 Metal reciprocal 实现，并对实际
+浮点 t 值做整数 lower_bound，得到每个重叠高度、每个区域的精确行范围。
+这只跳过不属于该区域的行，避免用近似除法改变边界。列 bin 先连续复制到
+CPU 缓冲，再按连续列归并，避免逐标量访问映射内存。返回数据拥有独立存储。
+
+144 组生成输入逐字段、逐位匹配独立的 CPU mask + 两次 light collector，
+没有放宽容差。覆盖宽 32/65/128/1919/1920、高 1/7/64/146/384、奇数 padding、
+四种 alpha 分布、阈值 0/.08/1，以及双眼分别扫过 0..146 / 0..384 每种重叠
+高度。两次最终运行均通过，日志 `gpu-edge-packed.log`、`gpu-edge-final.log`。
+
+1920×146 BGRA8、CPU/GPU 交错的十次热样本中位数（毫秒）：
+
+| 输入 | CPU 融合采集 | GPU 采集、读回及 CPU 归并 |
+| --- | --- | --- |
+| 全有效 alpha | 4.110 / 4.131 | 2.445 / 2.388 |
+| 带 alpha 边界 | 2.305 / 2.278 | 1.983 / 2.031 |
+
+每次读回 791,040 字节；最后一次全有效输入的 dispatch+map 约 1.726 ms，
+CPU 解包/归并约 0.668 ms。计时不含初始化、表生成及 CPU 图像上传，假设生产
+接入时统计图已在 GPU；当前只是独立算法探针，尚未接入 SDK 成片流水线，
+不宣称整片提速或完整 1:1 验收。最初单线程负责整列的版本约 9.29 ms，
+拆分区域后约 5.20 ms；保留小体积源码快照和日志供后续复查。
+
+下一步需要把这些统计接入常驻 GPU 补偿路径，缓存高度/阈值表，并验证与
+ordinary 补偿并行后的完整关键路径、生命周期和成片 hash。不能直接将
+本探针约 1.7 ms 的局部节省量相加到完整导出收益中。Mac SDK 重新配置及
+构建通过，生产 SDK 和导出程序的算法/默认设置在本轮没有变化。
+
+本轮四份调度对照视频共 174,052,540 字节已自动清理。新探针的可重建二进制
+及目标文件共 579,408 字节也已核对无打开句柄后删除，源代码与 CMake 目标
+保留。没有测速临时目录残留，素材、模型及代表成片 hash 未变，板上仍约
+18.68 GB 可用；汇总为 `build/benchmarks/gpu-edge-cleanup-summary.json`。
