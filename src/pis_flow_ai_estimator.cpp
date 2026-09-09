@@ -252,7 +252,7 @@ Result<DjiAiStitchedComputeOverlap> DjiAiOverlapStitcher::renderEstimateWhilePre
  const auto& flow=estimate.flow;
  auto prepared=session.prepareAiOverlap(images,flow,float(render_width_)/float(flow.width),
   float(render_height_)/float(flow.height),compensation_.statisticsWidth(),
-  compensation_.statisticsHeight(),compensation_.roiHeight());
+  compensation_.statisticsHeight(),compensation_.roiHeight(),compensation_.edgeDifferenceThreshold());
  if(!prepared)return prepared.status();
  struct AnalyzedCompensation {
   DjiAiCompensationAnalyzer candidate;
@@ -263,11 +263,13 @@ Result<DjiAiStitchedComputeOverlap> DjiAiOverlapStitcher::renderEstimateWhilePre
  // outstanding task after the render stage returns (including exceptions).
  static thread_local internal::SerialWorker compensation_worker;
  auto pending=compensation_worker.submit([
-  candidate=compensation_,statistics=std::move(prepared.value().statistics),use_lsc]() mutable
+  candidate=compensation_,statistics=std::move(prepared.value().statistics),
+  edge_statistics=std::move(prepared.value().edge_statistics),use_lsc]() mutable
   -> Result<AnalyzedCompensation> {
    internal::ScopedGpuImageProcessing fast;
    internal::StageProfile profile;
-   auto frame=candidate.processStatisticsForRender(statistics[0].view(),statistics[1].view(),use_lsc);
+   auto frame=candidate.processStatisticsForRender(statistics[0].view(),statistics[1].view(),use_lsc,
+    edge_statistics?&*edge_statistics:nullptr);
    profile.mark("resident_analysis");
    if(!frame)return frame.status();
    return AnalyzedCompensation{std::move(candidate),std::move(frame).value()};

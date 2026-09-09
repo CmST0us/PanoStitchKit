@@ -167,11 +167,23 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processForRender
  if(result)*this=std::move(candidate);return result;
 }
 Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatisticsForRender(
- ConstImageView first,ConstImageView second,bool use_lsc){
+ ConstImageView first,ConstImageView second,bool use_lsc,const DjiPreparedEdgeStatistics* edge_statistics){
  if(!ready()||!first.validate()||!second.validate()||!hasAlpha(first.format)||first.format!=second.format||
     first.width!=statisticsWidth()||second.width!=statisticsWidth()||
     first.height!=statisticsHeight()||second.height!=statisticsHeight())
   return Status::error(ErrorCode::invalid_argument,"Invalid prepared compensation statistics geometry");
+ if(edge_statistics && (edge_statistics->width!=statisticsWidth() || edge_statistics->height!=statisticsHeight() ||
+    edge_statistics->difference_threshold!=edgeDifferenceThreshold()))
+  return Status::error(ErrorCode::invalid_argument,"Prepared edge statistics geometry or threshold mismatch");
+ if(edge_statistics){
+  const auto& input=edge_statistics->input;
+  for(const auto& column:input.columns)if(column.size()!=statisticsWidth())
+   return Status::error(ErrorCode::invalid_argument,"Prepared edge column size mismatch");
+  for(const auto& curve:input.curves)if(curve.size()!=statisticsWidth())
+   return Status::error(ErrorCode::invalid_argument,"Prepared edge curve size mismatch");
+  for(unsigned eye=0;eye<2;++eye)if(input.histogram[eye].size()!=1024 || input.light_infos[eye].size()!=32*1920)
+   return Status::error(ErrorCode::invalid_argument,"Prepared edge light statistics size mismatch");
+ }
  auto candidate=*this;
  auto options=edge_initial_.options;options.solver.disable_brightness_boost=use_lsc;
  // The two analyses read the same immutable statistics and independent previous
@@ -179,7 +191,13 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatistic
  static thread_local internal::SerialWorker edge_worker;
  const bool fast=internal::useFastGpuImageProcessing;
  auto pending=edge_worker.submit([&]{
-  auto run=[&]{return analyzeDjiEdgeCompensationImages(first,second,edge_state_,options,edge_initial_.image_difference_threshold);};
+  auto run=[&]{
+   if(edge_statistics){internal::StageProfile profile;
+    auto result=analyzeDjiEdgeCompensationFrame(edge_statistics->input,edge_state_,options);
+    profile.mark("cpst_edge_solve");return result;
+   }
+   return analyzeDjiEdgeCompensationImages(first,second,edge_state_,options,edge_initial_.image_difference_threshold);
+  };
   if(fast){internal::ScopedGpuImageProcessing scope;return run();}return run();
  });
  auto ordinary=analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);

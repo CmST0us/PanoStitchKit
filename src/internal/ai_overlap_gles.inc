@@ -30,12 +30,13 @@ Result<GpuAiOverlap> GlesComputeBackend::aiOverlapGpu(const DjiPanoRectGpuBgra8P
     // or compensation state work when its final output cannot be retained.
     if(std::all_of(seam_gpu_slots_.begin(),seam_gpu_slots_.end(),[](const auto& slot){return !slot.lease.expired();}))
         return Status::error(ErrorCode::invalid_argument,"Resident seam pool exhausted; release an earlier result");
-    auto prepared=aiPrepareOverlapGpu(pair,flow,sx,sy,analyzer.statisticsWidth(),analyzer.statisticsHeight(),analyzer.roiHeight());
+    auto prepared=aiPrepareOverlapGpu(pair,flow,sx,sy,analyzer.statisticsWidth(),analyzer.statisticsHeight(),analyzer.roiHeight(),analyzer.edgeDifferenceThreshold());
     if(!prepared)return prepared.status();
     StageProfile profile;
     auto candidate=analyzer;
     const auto& statistics=prepared.value().statistics;
-    auto compensation=candidate.processStatisticsForRender(statistics[0].view(),statistics[1].view(),useLsc);
+    auto compensation=candidate.processStatisticsForRender(statistics[0].view(),statistics[1].view(),useLsc,
+        prepared.value().edge_statistics?&*prepared.value().edge_statistics:nullptr);
     if(!compensation)return compensation.status();
     profile.mark("resident_analysis");
     auto image=aiBlendOverlapGpu(prepared.value(),seam,compensation.value(),device);
@@ -45,7 +46,7 @@ Result<GpuAiOverlap> GlesComputeBackend::aiOverlapGpu(const DjiPanoRectGpuBgra8P
 }
 Result<GpuAiOverlapPreparation> GlesComputeBackend::aiPrepareOverlapGpu(
     const DjiPanoRectGpuBgra8Pair& pair,const FlowField& flow,float sx,float sy,
-    std::size_t sw,std::size_t sh,std::size_t roi) {
+    std::size_t sw,std::size_t sh,std::size_t roi,std::optional<float> edge_threshold) {
     auto a=frameStorage(pair.upper);if(!a)return a.status();
     auto b=frameStorage(pair.lower);if(!b)return b.status();
     const auto w=pair.upper.width(),h=pair.upper.height();
@@ -65,7 +66,7 @@ Result<GpuAiOverlapPreparation> GlesComputeBackend::aiPrepareOverlapGpu(
     auto warped=dispatchAiWarpTextures(inputs,w,h,a.value()->flipped,flow,thresholds.value(),w,h,sx,sy,false,
         "resident.warp."+std::to_string(slot)+".");
     if(!warped)return warped.status();
-    auto prepared=prepareOverlapWarpedTextures(warped.value(),w,h,sw,sh,roi);
+    auto prepared=prepareOverlapWarpedTextures(warped.value(),w,h,sw,sh,roi,edge_threshold);
     if(!prepared)return prepared.status();
     auto lease=std::make_shared<int>(0);overlap_gpu_slots_[slot].lease=lease;
     GpuAiOverlapPreparation result;
@@ -73,6 +74,7 @@ Result<GpuAiOverlapPreparation> GlesComputeBackend::aiPrepareOverlapGpu(
         makeFrame(warped.value()[1],w,h,true,std::move(lease),2)};
     result.boundaries=std::move(prepared.value().boundaries);
     result.statistics=std::move(prepared.value().statistics);
+    result.edge_statistics=std::move(prepared.value().edge_statistics);
     return result;
 }
 Result<GpuBgra8Frame> GlesComputeBackend::aiBlendOverlapGpu(const GpuAiOverlapPreparation& prepared,
@@ -103,12 +105,13 @@ Result<GpuBgra8Frame> GlesComputeBackend::aiBlendOverlapGpu(const GpuAiOverlapPr
 Result<GlesComputeBackend::TextureOverlap> GlesComputeBackend::overlapWarpedTextures(
     const std::array<GLuint,2>& warped,std::size_t w,std::size_t h,const std::vector<std::int32_t>& seam,
     DjiAiCompensationAnalyzer& analyzer,std::int32_t device,bool useLsc,GLuint output,bool output_flipped) {
-    auto prepared=prepareOverlapWarpedTextures(warped,w,h,analyzer.statisticsWidth(),analyzer.statisticsHeight(),analyzer.roiHeight());
+    auto prepared=prepareOverlapWarpedTextures(warped,w,h,analyzer.statisticsWidth(),analyzer.statisticsHeight(),analyzer.roiHeight(),analyzer.edgeDifferenceThreshold());
     if(!prepared)return prepared.status();
     StageProfile profile;
     // The CPU entry supplies candidate history and commits only after both
     // this blend and its final image readback succeed.
-    auto compensation=analyzer.processStatisticsForRender(prepared.value().statistics[0].view(),prepared.value().statistics[1].view(),useLsc);
+    auto compensation=analyzer.processStatisticsForRender(prepared.value().statistics[0].view(),prepared.value().statistics[1].view(),useLsc,
+        prepared.value().edge_statistics?&*prepared.value().edge_statistics:nullptr);
     if(!compensation)return compensation.status();
     profile.mark("resident_analysis");
     auto status=validateOverlapBlend(w,h,prepared.value().boundaries,seam,compensation.value().parameters,device);
@@ -118,7 +121,7 @@ Result<GlesComputeBackend::TextureOverlap> GlesComputeBackend::overlapWarpedText
     return TextureOverlap{std::move(prepared.value().boundaries),std::move(compensation).value(),output};
 }
 Result<GlesComputeBackend::TextureOverlapPreparation> GlesComputeBackend::prepareOverlapWarpedTextures(
-    const std::array<GLuint,2>& warped,std::size_t w,std::size_t h,std::size_t sw,std::size_t sh,std::size_t roi) {
+    const std::array<GLuint,2>& warped,std::size_t w,std::size_t h,std::size_t sw,std::size_t sh,std::size_t roi,std::optional<float> edge_threshold) {
     if(!sw || !sh || sw>16384 || sh>16384 || !roi || roi>h)
         return Status::error(ErrorCode::invalid_argument,"Invalid overlap statistics geometry");
     StageProfile profile;
@@ -171,13 +174,23 @@ void main(){
         auto blur=dispatchAiResample(crop.value(),sw,sh,DjiAiImageResampling::gaussian_sigma_1_5,
             prefix+".blur",true,true);if(!blur)return blur.status();blurred[eye]=blur.value();
     }
+    // Reuse one bounded table/output allocation. Larger public shapes keep the
+    // existing CPU collector; requesting statistics does not force GPU support.
+    const bool collect_edge=ai_edge_statistics_enabled_ && edge_threshold && sw>=32 && sw<=1920 && sh<=384;
+    if(collect_edge){status=dispatchEdgeStatistics(blurred,sw,sh,*edge_threshold);if(!status)return status;}
+    const auto attach_edge=[&](TextureOverlapPreparation result)->Result<TextureOverlapPreparation> {
+        if(collect_edge){auto edge=readEdgeStatistics(sw,sh,*edge_threshold);if(!edge)return edge.status();
+            result.edge_statistics=std::move(edge).value();}
+        profile.mark("resident_statistics");
+        return result;
+    };
     const std::uint32_t endian=1;
     // Bound the reusable pack allocation to 2,964,480 bytes. Larger public
     // API shapes retain the framebuffer/SSBO readback path below.
     if(ai_statistics_pack_enabled_ && *reinterpret_cast<const std::uint8_t*>(&endian)==1 && w<=1920 && sw<=1920 && sh<=192){
         auto packed=packOverlapReadback(blurred,w,sw,sh);
-        profile.mark("resident_statistics");
-        return packed;
+        if(!packed)return packed.status();
+        return attach_edge(std::move(packed).value());
     }
     std::array<Image,2> statistics;
     for(unsigned eye=0;eye<2;++eye){auto read=readAiTexture(blurred[eye],sw,sh,PixelFormat::bgra8);
@@ -190,8 +203,7 @@ void main(){
     std::copy_n(mapped,w,bounds.imageL_last_valid_row.data());std::copy_n(mapped+w,w,bounds.imageR_first_valid_row.data());
     if(!api_.glUnmapBuffer(GL_SHADER_STORAGE_BUFFER))return Status::error(ErrorCode::io_error,"Invalid overlap boundary storage");
     status=checkGl("Resident overlap statistics");if(!status)return status;
-    profile.mark("resident_statistics");
-    return TextureOverlapPreparation{std::move(bounds),std::move(statistics)};
+    return attach_edge(TextureOverlapPreparation{std::move(bounds),std::move(statistics),std::nullopt});
 }
 Status GlesComputeBackend::validateOverlapBlend(std::size_t w,std::size_t h,
     const DjiWarpedMaskBoundaries& bounds,const std::vector<std::int32_t>& seam,

@@ -7,6 +7,8 @@
 #include "panostitchkit/pis_flow_ai_warp.hpp"
 #include "panostitchkit/rga_video.hpp"
 #include "../src/internal/ai_gpu_overlap.hpp"
+#include "../src/internal/edge_mask_portable.hpp"
+#include "../src/internal/edge_light_portable.hpp"
 #include "../src/internal/gpu_image_processing.hpp"
 #include <algorithm>
 #include <array>
@@ -320,6 +322,80 @@ void packedStatistics() {
     }
     packed.reset();compareImages(retained,snapshot,"retained statistics after session destruction");
     std::cout<<"passed=packed_statistics_boundaries_shape_reuse_fallback_ownership checks="<<count<<'\n';
+}
+
+template<class Array>void exactEdgeArrays(const Array& expected,const Array& actual,const char* label) {
+    for(unsigned i=0;i<expected.size();++i)
+        require(expected[i].size()==actual[i].size() &&
+            std::memcmp(expected[i].data(),actual[i].data(),expected[i].size()*sizeof(expected[i][0]))==0,
+            std::string("Resident edge statistics differ: ")+label+" plane="+std::to_string(i));
+}
+void exactEdge(const DjiEdgeCompensationFrameInput& expected,const DjiEdgeCompensationFrameInput& actual) {
+    exactEdgeArrays(expected.columns,actual.columns,"columns");exactEdgeArrays(expected.curves,actual.curves,"curves");
+    exactEdgeArrays(expected.histogram,actual.histogram,"histogram");exactEdgeArrays(expected.light_infos,actual.light_infos,"light infos");
+}
+DjiEdgeCompensationFrameInput referenceEdge(const std::array<Image,2>& images,float threshold) {
+    auto mask=take(internal::collectEdgeMaskPortable(images[0].view(),images[1].view(),threshold));
+    DjiEdgeCompensationFrameInput result;result.columns=std::move(mask.columns);
+    for(unsigned eye=0;eye<2;++eye){
+        auto light=take(internal::collectEdgeLightPortable(images[eye].view(),mask.mask.view(),result.columns[0],result.columns[1],eye));
+        result.curves[eye*2]=std::move(light.curves[0]);result.curves[eye*2+1]=std::move(light.curves[1]);
+        result.histogram[eye]=std::move(light.histogram);result.light_infos[eye]=std::move(light.infos);
+    }
+    return result;
+}
+void residentEdgeStatistics() {
+    require(setenv("PSK_GLES_EDGE_STATISTICS","1",1)==0,"Could not enable resident edge statistics");
+    GpuComputeSession session;initialize(session);
+    MappedDma master(width,fullHeight),slave(width,fullHeight);
+    FlowField flow;flow.width=2;flow.height=2;flow.row_stride=4;flow.values.assign(8,0.f);
+    DjiAiCompensationAnalyzer cpu,gpu;check(cpu.initialize(width,rows));gpu=cpu;
+    std::optional<DjiPreparedEdgeStatistics> retained;DjiEdgeCompensationFrameInput snapshot;
+    const std::array<std::array<unsigned,2>,8> sizes={{{32,1},{65,7},{1919,64},{1920,146},{128,384},{31,7},{1921,7},{65,385}}};
+    unsigned count=0;
+    for(const auto& size:sizes)for(float threshold:{0.f,.08f,1.f}){
+        master.pattern(0,count%2);slave.pattern(1,count%2);
+        auto pair=take(session.renderPanoRectDmaBufGpuRows(mesh(),alphaScanMasks(width,rows,count%3),width,fullHeight,firstRow,rows,master.image,slave.image));
+        auto prepared=take(session.prepareAiOverlap(pair,flow,1,1,size[0],size[1],36,threshold));
+        const bool supported=size[0]>=32 && size[0]<=1920 && size[1]<=384;
+        require(bool(prepared.edge_statistics)==supported,"Resident edge bounded-shape selection differs");
+        if(supported){
+            exactEdge(referenceEdge(prepared.statistics,threshold),prepared.edge_statistics->input);
+            if(retained)exactEdge(snapshot,retained->input);
+            retained=std::move(prepared.edge_statistics);snapshot=retained->input;
+        }
+        expectRejected(session.prepareAiOverlap(pair,flow,1,1,size[0],size[1],36,
+            std::numeric_limits<float>::quiet_NaN()).status(),session,"nonfinite edge threshold");
+        ++count;
+    }
+    for(unsigned frame=0;frame<8;++frame){
+        master.pattern(0,frame%2);slave.pattern(1,frame%2);
+        auto pair=take(session.renderPanoRectDmaBufGpuRows(mesh(),alphaScanMasks(width,rows,frame%3),width,fullHeight,firstRow,rows,master.image,slave.image));
+        auto prepared=take(session.prepareAiOverlap(pair,flow,1,1,cpu.statisticsWidth(),cpu.statisticsHeight(),cpu.roiHeight(),cpu.edgeDifferenceThreshold()));
+        require(bool(prepared.edge_statistics),"Missing native edge statistics");
+        exactEdge(referenceEdge(prepared.statistics,cpu.edgeDifferenceThreshold()),prepared.edge_statistics->input);
+        auto& edge=*prepared.edge_statistics;
+        const auto analyze=[&](DjiAiCompensationAnalyzer& analyzer,const DjiPreparedEdgeStatistics* input){
+            return analyzer.processStatisticsForRender(prepared.statistics[0].view(),prepared.statistics[1].view(),frame%2,input);
+        };
+        for(unsigned invalid=0;invalid<7;++invalid){
+            auto broken=edge;
+            if(invalid==0)++broken.width;else if(invalid==1)++broken.height;
+            else if(invalid==2)broken.difference_threshold=.5f;
+            else if(invalid==3)broken.input.columns[0].pop_back();
+            else if(invalid==4)broken.input.curves[1].pop_back();
+            else if(invalid==5)broken.input.histogram[0].pop_back();
+            else broken.input.light_infos[1].pop_back();
+            require(!analyze(gpu,&broken) && gpu.frameCount()==frame,"Invalid precomputed input advanced history");
+        }
+        compareCompensation(take(analyze(cpu,nullptr)),take(analyze(gpu,&edge)));
+        require(cpu.frameCount()==frame+1 && gpu.frameCount()==frame+1,"Edge history frame count differs");
+        auto omitted=take(session.prepareAiOverlap(pair,flow,1,1,cpu.statisticsWidth(),cpu.statisticsHeight(),cpu.roiHeight()));
+        require(!omitted.edge_statistics,"Absent threshold triggered GPU edge work");
+        noImplicitTransfers(session,"resident edge statistics");
+    }
+    session.reset();exactEdge(snapshot,retained->input);
+    std::cout<<"passed=resident_edge_statistics_exact_shape_threshold_reuse_ownership cases="<<count<<" temporal_frames=8 invalid_cases=56\n";
 }
 
 void parallelAlphaScans() {
@@ -1032,19 +1108,22 @@ void partialImportFailure(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoR
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
         if(option=="--callback-only")callbackOnly=true;
         else if(option=="--alpha-only")alphaOnly=true;
         else if(option=="--statistics-only")statisticsOnly=true;
+        else if(option=="--edge-statistics-only")edgeOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only | --statistics-only");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only | --statistics-only | --edge-statistics-only");
     }
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
     require(!alphaOnly || (!callbackOnly && model.empty()),"--alpha-only cannot be combined with callback/model options");
     require(!statisticsOnly || (!callbackOnly && !alphaOnly && model.empty()),"--statistics-only cannot be combined with other options");
+    require(!edgeOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && model.empty()),"--edge-statistics-only cannot be combined with other options");
     internal::ScopedGpuImageProcessing fast;
+    if(edgeOnly){residentEdgeStatistics();return 0;}
     if(statisticsOnly){packedStatistics();return 0;}
     if(alphaOnly){parallelAlphaScans();return 0;}
     MappedDma master0(width,fullHeight),slave0(width,fullHeight),master1(width,fullHeight),slave1(width,fullHeight);

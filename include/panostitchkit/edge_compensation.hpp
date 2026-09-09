@@ -172,6 +172,13 @@ struct DjiEdgeCompensationFrameInput {
  std::array<std::vector<std::int32_t>,2> histogram;
  std::array<std::vector<float>,2> light_infos;
 };
+// Optional statistics collected from the same prepared image pair. The caller
+// owns the values; geometry and threshold must match the consuming analyzer.
+struct DjiPreparedEdgeStatistics {
+ std::size_t width=0,height=0;
+ float difference_threshold=0;
+ DjiEdgeCompensationFrameInput input;
+};
 struct DjiEdgeCompensationFrameState {
  std::vector<std::int32_t> centers;
  std::array<std::vector<float>,6> gains;
@@ -255,7 +262,9 @@ public:
  Result<DjiAiCompensationRenderFrame> processForRender(ConstImageView first,ConstImageView second,bool use_lsc=false);
  // Advanced GPU integration: inputs must be the native cropped + Gaussian
  // statistics images at statisticsWidth()/statisticsHeight(), not full seams.
- Result<DjiAiCompensationRenderFrame> processStatisticsForRender(ConstImageView first,ConstImageView second,bool use_lsc=false);
+ Result<DjiAiCompensationRenderFrame> processStatisticsForRender(ConstImageView first,ConstImageView second,bool use_lsc=false,
+  const DjiPreparedEdgeStatistics* edge_statistics=nullptr);
+ float edgeDifferenceThreshold() const noexcept {return edge_initial_.image_difference_threshold;}
  std::size_t statisticsWidth() const noexcept {return ordinary_initial_.dsp_width;}
  std::size_t statisticsHeight() const noexcept {return edge_initial_.options.height;}
  // Applies the native two-output AI correction shader before seam blending.
