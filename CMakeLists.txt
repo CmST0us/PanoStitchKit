@@ -417,6 +417,22 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
             add_executable(pano_benchmark_rga_buffers tools/benchmark_rga_buffers.cpp)
             target_include_directories(pano_benchmark_rga_buffers PRIVATE "${PANOSTITCHKIT_RGA_INCLUDE_DIR}")
             target_link_libraries(pano_benchmark_rga_buffers PRIVATE PanoStitchKit::panostitchkit "${PANOSTITCHKIT_RGA_LIBRARY}")
+            # Optional manual capability probe; SDK itself loads GLES dynamically.
+            find_path(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR EGL/egl.h)
+            find_path(PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR GLES3/gl31.h)
+            find_path(PANOSTITCHKIT_PROBE_DRM_INCLUDE_DIR drm_fourcc.h PATH_SUFFIXES libdrm)
+            find_library(PANOSTITCHKIT_PROBE_EGL_LIBRARY EGL)
+            find_library(PANOSTITCHKIT_PROBE_GLES_LIBRARY GLESv2)
+            if(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR
+               AND PANOSTITCHKIT_PROBE_DRM_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_EGL_LIBRARY
+               AND PANOSTITCHKIT_PROBE_GLES_LIBRARY)
+                add_executable(pano_test_gles_nv12_planes EXCLUDE_FROM_ALL tools/test_gles_nv12_planes.cpp)
+                target_include_directories(pano_test_gles_nv12_planes PRIVATE
+                    "${PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR}" "${PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR}"
+                    "${PANOSTITCHKIT_PROBE_DRM_INCLUDE_DIR}")
+                target_link_libraries(pano_test_gles_nv12_planes PRIVATE PanoStitchKit::panostitchkit
+                    "${PANOSTITCHKIT_PROBE_EGL_LIBRARY}" "${PANOSTITCHKIT_PROBE_GLES_LIBRARY}")
+            endif()
         endif()
         if(PANOSTITCHKIT_RKNN_INCLUDE_DIR AND PANOSTITCHKIT_RKNN_LIBRARY)
             add_executable(pano_probe_rknn_input tools/nn/rknn_probe_input.cpp)
