@@ -8,6 +8,8 @@
 - `3383308`：Linux GPU 拼接、MPP/RGA、RKNN、常驻图像和 DMA allocation 复用基线。
 - `d0a411d`：GPU overlap 准备/混合分离、可选 CPU 补偿并行及生命周期测试。
 - 后续可选并行 alpha 扫描通过测试，默认关闭；补偿并行也默认关闭。
+- `58d87f5`、`e890256`：GPU 计时、RKNN 输入探针及可选原生 FP16 输入。
+- `c266edc`：显式异步 DMA completion，原同步入口保持原有契约。
 - 板上 `/home/flange/PanoStitchKit` 已部署对应源码和 `build/linux/pano_stitch_linux`。
   该部署目录没有 Git 元数据，本地仓库在 `main`。
 
@@ -102,6 +104,52 @@ RGA 转 RGBA 的 12 帧同步/异步输出逐位相同，覆盖输入槽反复�
 为 2.297、2.369、2.309、2.303 秒，输出一致，没有提升；UV 投影加最终补偿
 融合的 50 帧为 2.310 秒、整片 18.466 秒，未提速且改变插值顺序，代码已撤回。
 不要重新启用或把后者当作原算法等价实现。
+
+## 可选快速投影：片元阶段直接采样增稳网格
+
+`PSK_DMA_DIRECT_MESH=1` 跳过整张 RGBA16F Cylinder 中间图，只上传每帧
+滚动增稳网格的两眼 UV。全局旋转、网格三角形插值、原图/接缝采样及 CPST
+在最终片元着色器中完成，输出直接写 RGBA8 DMA-BUF。普通 AI、时域光流、
+补偿、增稳、输出尺寸和帧数均保留；但舍入与采样顺序改变，**不是逐位等价
+或 1:1 精度验收路径，默认关闭**。启动日志为 `projection=direct_mesh_experimental`。
+
+在板上项目目录执行可复现的快速 TUI 命令：
+
+```sh
+PSK_DMA_DIRECT_MESH=1 python3 examples/stitch-tui/stitch.py \
+  /home/flange/test.OSV output.mp4 --dma-buf --dma-input nv15 --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+修正后的完整导出 `/home/flange/test-ai-direct-mesh-fixed-full.mp4` 为 **15.318 秒**，
+3840×1920、50 fps、455 帧、9.1 秒、HEVC Main 8-bit、仅视频。相对默认
+18.062 秒减少约 15.2%，实时系数 0.594，**仍未达到实时**。按短素材折算
+1 分钟约需 101 秒，尚未实测 60 秒素材。日志
+`/home/flange/test-ai-direct-mesh-fixed-full.mp4.3htkk8q8.log`。
+加原生 RKNN 输入和补偿并行为 16.022 秒，没有进一步提升；输出与这份快速
+投影成片逐字节相同（`build/direct-mesh-native-comp-full.log`）。
+
+完整双路解码比较默认与快速输出：PSNR Y=44.385、U=51.547、V=51.638、
+平均 45.751 dB（帧间最小 43.212、最大 47.854）；这是两份编码成片之间的
+差异，不是相对 DJI Studio 的精度指标。已查看中间帧，未再见实验中的大片
+色偏；接缝边界插值和高频细节仍需要后续精度评估。日志
+`build/direct-mesh-fixed-psnr-full.log`，输出 SHA-256：
+
+```text
+ce307b4f9e93190feaa05ebce3d830983d96be7d8af1be6d2e0aac4981394c62
+```
+
+合成测试生成 RGBA、NV12 和紧凑 NV15，包含非线性 4×3 三角网格、两眼
+梯度、普通/edge 颜色补偿。在接缝两侧各留 4 行边距后，平滑区域与原投影的
+最大码差均为 1；边界不在此容差承诺中。真实 NV15 成片的全帧 PSNR 包含边界。
+resident/CPU seam、同步/异步、重置和 29 帧 cache 压力等测试也通过，见
+`build/direct-mesh-fixed-synthetic.log`。关闭实验后的 50 帧输出仍与原基线 hash 相同。
+
+诊断中曾尝试在 compute 阶段直接读 NV15，虽然能编译、RGBA 测试正常，
+真实 NV15 成片却出现大片色彩异常（平均 PSNR 约 19 dB）。重排纹理绑定、
+改用 SSBO 传补偿均未修复；改到片元阶段后修复。其 15.009/15.806 秒结果
+**无效，不作为可用加速成果**；最终代码仅保留片元版本，并加入自生成 NV15
+回归。没有把尚未确认的具体驱动内部原因当作结论。
 
 详细测速日志和验证范围见 [部署记录](rock5b-deployment.md)。历史未跟踪研究文件保留原样，
 没有作为本轮提交或部署的一部分。测试只上传自编源码，不上传私有二进制或参考素材。

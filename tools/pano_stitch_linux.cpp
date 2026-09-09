@@ -184,10 +184,12 @@ int main(int argc, char** argv) try {
     auto enabled=[](const char* name){const auto* value=std::getenv(name);return !value || std::string(value)!="0";};
     const auto* compensationLookahead=std::getenv("PSK_COMPENSATION_LOOKAHEAD");
     const auto* parallelAlpha=std::getenv("PSK_GLES_PARALLEL_ALPHA");
+    const auto* directMesh=std::getenv("PSK_DMA_DIRECT_MESH");
     std::cerr<<"stage=stitching decoder=mpp encoder=mpp output_bit_depth=8 video_only=1 ai=source eis=1 width="
              <<width<<" height="<<width/2<<" fps="<<double(fps.numerator)/fps.denominator
              <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" resident_images="<<(dma&&enabled("PSK_GLES_RESIDENT_IMAGES")&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
+             <<" projection="<<(dma && directMesh && std::string(directMesh)=="1"?"direct_mesh_experimental":"cylinder")
              <<" async_gpu="<<(dma&&asyncGpu)
              <<" allocation_cache="<<(dma&&enabled("PSK_DMA_ALLOCATION_CACHE"))
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
