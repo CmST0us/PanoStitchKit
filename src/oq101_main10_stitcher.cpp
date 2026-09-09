@@ -80,14 +80,15 @@ Result<ResolvedInitialization> resolveInitialization(
        requested.ordinary_inference_backend!=DjiAiInferenceBackend::opengl_es_native_float &&
        requested.ordinary_inference_backend!=DjiAiInferenceBackend::mnn_cpu &&
        requested.ordinary_inference_backend!=DjiAiInferenceBackend::mnn_vulkan &&
-       requested.ordinary_inference_backend!=DjiAiInferenceBackend::rknn_fp16)
+       requested.ordinary_inference_backend!=DjiAiInferenceBackend::rknn_fp16 &&
+       requested.ordinary_inference_backend!=DjiAiInferenceBackend::rknn_int8)
         return Status::error(ErrorCode::invalid_argument,"Invalid ordinary inference backend");
     if(requested.ordinary_inference_backend!=DjiAiInferenceBackend::platform_default &&
        (requested.high_precision || requested.ai_backend!=DjiOq101Main10AiBackend::source))
-        return Status::error(ErrorCode::unsupported,"GLES inference requires the ordinary source AI backend");
+        return Status::error(ErrorCode::unsupported,"Explicit inference requires the ordinary source AI backend");
     if((requested.ordinary_inference_backend==DjiAiInferenceBackend::mnn_cpu || requested.ordinary_inference_backend==DjiAiInferenceBackend::mnn_vulkan) && requested.ordinary_mnn_model.empty())
         return Status::error(ErrorCode::invalid_argument,"MNN inference requires explicit ordinary_mnn_model");
-    if(requested.ordinary_inference_backend==DjiAiInferenceBackend::rknn_fp16 && requested.ordinary_rknn_model.empty())
+    if((requested.ordinary_inference_backend==DjiAiInferenceBackend::rknn_fp16 || requested.ordinary_inference_backend==DjiAiInferenceBackend::rknn_int8) && requested.ordinary_rknn_model.empty())
         return Status::error(ErrorCode::invalid_argument,"RKNN inference requires explicit ordinary_rknn_model");
     if (requested.high_precision && requested.ai_backend != DjiOq101Main10AiBackend::source)
         return Status::error(ErrorCode::unsupported,"Main10 HighPrecision requires the source backend");
@@ -783,7 +784,7 @@ private:
             if (ai_status) ai_status = high_precision_.initialize(hp);
         } else ai_status = configuration_.ai_backend == DjiOq101Main10AiBackend::source
             ? source_ai_.initialize((configuration_.ordinary_inference_backend==DjiAiInferenceBackend::mnn_cpu || configuration_.ordinary_inference_backend==DjiAiInferenceBackend::mnn_vulkan)?
-                options_.ordinary_mnn_model:configuration_.ordinary_inference_backend==DjiAiInferenceBackend::rknn_fp16?options_.ordinary_rknn_model:(std::filesystem::path(resources.value().ai_model_root)/"abc023476389def0.mlmodelc").string(),
+                options_.ordinary_mnn_model:(configuration_.ordinary_inference_backend==DjiAiInferenceBackend::rknn_fp16 || configuration_.ordinary_inference_backend==DjiAiInferenceBackend::rknn_int8)?options_.ordinary_rknn_model:(std::filesystem::path(resources.value().ai_model_root)/"abc023476389def0.mlmodelc").string(),
                 DjiCoreMlComputeUnits::all,configuration_.flow_width,configuration_.flow_height,
                 configuration_.seam_width,configuration_.seam_height,2,0,configuration_.ordinary_inference_backend)
             : ai_host_.initialize(makeAiOptions(options_.dji_studio_application,resources.value(),configuration_));

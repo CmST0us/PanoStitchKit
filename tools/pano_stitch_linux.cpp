@@ -89,10 +89,10 @@ static void nv12(ConstRgba16FloatImageView input, std::vector<std::uint8_t>& out
 
 int main(int argc, char** argv) try {
     if (argc<3) throw std::runtime_error(
-        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
+        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --rknn-int8-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
     const std::string input=argv[1], output=argv[2];
     std::string resources;
-    std::string mnnModel,rknnModel;
+    std::string mnnModel,rknnModel,rknnInt8Model;
     std::string dmaInput="rgba";
     std::size_t limit=0,width=3840,progress=1;
     std::size_t seamWidth=0;
@@ -113,6 +113,7 @@ int main(int argc, char** argv) try {
         else if(key=="--dma-input")dmaInput=value;
         else if(key=="--mnn-model")mnnModel=std::filesystem::absolute(value).string();
         else if(key=="--rknn-model")rknnModel=std::filesystem::absolute(value).string();
+        else if(key=="--rknn-int8-model")rknnInt8Model=std::filesystem::absolute(value).string();
         else if(key=="--seam-width")seamWidth=positive(value);
         else if (key=="--frames") limit=positive(value);
         else if (key=="--width") width=positive(value);
@@ -158,10 +159,14 @@ int main(int argc, char** argv) try {
     options.ordinary_inference_backend=DjiAiInferenceBackend::opengl_es;
     if(nativeFloat)options.ordinary_inference_backend=DjiAiInferenceBackend::opengl_es_native_float;
     if(mnnVulkan && mnnModel.empty())throw std::runtime_error("--mnn-vulkan requires --mnn-model");
-    if(int(!mnnModel.empty())+int(!rknnModel.empty())+int(nativeFloat)>1)
-        throw std::runtime_error("Select one of --mnn-model, --rknn-model or --nn-native-float");
+    if(int(!mnnModel.empty())+int(!rknnModel.empty())+int(!rknnInt8Model.empty())+int(nativeFloat)>1)
+        throw std::runtime_error("Select one of --mnn-model, --rknn-model, --rknn-int8-model or --nn-native-float");
     if(!rknnModel.empty()){
         options.ordinary_rknn_model=rknnModel;options.ordinary_inference_backend=DjiAiInferenceBackend::rknn_fp16;
+    }
+    if(!rknnInt8Model.empty()){
+        options.ordinary_rknn_model=rknnInt8Model;options.ordinary_inference_backend=DjiAiInferenceBackend::rknn_int8;
+        std::cerr<<"nn_precision=int8_experimental reference_equivalent=0\n";
     }
     if(!mnnModel.empty()){
         if(nativeFloat)throw std::runtime_error("Select either --mnn-model or --nn-native-float");

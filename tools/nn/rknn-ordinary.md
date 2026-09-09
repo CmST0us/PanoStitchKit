@@ -2,7 +2,8 @@
 
 These tools convert the model that is already present on the target machine.
 They preserve the complete ordinary 1.2.11 graph (77 convolutions and four
-bilinear upsampling nodes), and use native FP16 arithmetic without calibration.
+bilinear upsampling nodes), and default to native FP16 arithmetic without calibration.
+An explicit calibrated INT8 experiment is documented below.
 They do not establish bit-exact equivalence with Core ML.
 
 The Linux DMA exporter now keeps inference on one stable worker and overlaps
@@ -160,3 +161,92 @@ See the [performance handoff](../../docs/rock5b-performance-handoff.md) for
 per-run logs and temporary-output cleanup. The standalone
 `rknn_benchmark_ordinary` also accepts mask `3`; its existing automatic mask `0`
 remains a diagnostic option of that tool only.
+
+## Explicit INT8 experiment
+
+The default model remains unquantized FP16. The Linux SDK also exposes
+`DjiAiInferenceBackend::rknn_int8` / `initializeRknnInt8()` and the exporter/TUI
+option `--rknn-int8-model`. This keeps the entire graph and frame sequence but
+changes numerical precision. It is not a 1:1 reference result. FP16 and INT8
+initializers reject each other's model I/O types; INT8 requires finite affine
+INT8 tensors with the ordinary names and dimensions. Images use UINT8 pixel
+input (including alpha masking); the generic float API retains fractional pixels.
+The runtime dequantizes the logical NCHW output to float, which the SDK rounds
+into its half flow storage. `PSK_RKNN_NATIVE_INPUT=1` is a separate FP16-only
+experiment and is rejected in INT8 mode.
+
+Build and calibrate on the board, using the SDK's actual prepared inputs:
+
+```sh
+build/rknn-venv/bin/python tools/nn/calibrate_ordinary_int8.py \
+  /home/flange/test.OSV build/ordinary-int8-experimental.rknn
+```
+
+The tool defaults to the existing `build/ordinary-fp16.onnx`,
+`build/ordinary-fp16.rknn`, `build/linux/pano_stitch_linux`, resource snapshot and
+`build/rknn-runtime/rknn_api.h`; all paths have explicit override options.
+It preloads `rknn_capture_inputs.cpp` **only into this SDK export**, observing
+its public `rknn_inputs_set` calls without modifying pixels. It samples every
+30 frames, up to 16 pairs, saves RGB NCHW `[1,3,96,960]` raw pixel values, and
+compiles channel-wise `w8a8` with the graph's existing normalization. This uses
+Rockchip's [multi-input calibration API](https://github.com/airockchip/rknn-toolkit2/blob/master/rknn-toolkit2/examples/functions/multi_input/test.py).
+The supplied 455-frame clip yielded 16 pairs. This single-clip calibration is
+an experiment, not a representative calibration corpus for all scenes.
+
+Video, input tensors, NPY copies, helper library and compiler scratch data use
+temporary directories and are removed after success or failure. Retained evidence
+under `build/benchmarks/int8-calibration-*/` includes source hashes, input sample
+hashes, nested export validation and compilation logs. The model is published
+without overwriting an existing file. `--expected-fp16-sha256` optionally verifies
+that capture leaves a known baseline export unchanged. Hard process termination
+or power loss can still leave a temporary directory; inspect running processes
+before deleting any such directory.
+
+For a separately prepared, broader calibration corpus, use:
+
+```sh
+build/rknn-venv/bin/python tools/nn/rknn_build_ordinary.py \
+  build/ordinary-fp16.onnx calibrated-int8.rknn --quantization-dataset dataset.txt
+```
+
+Each nonempty row names two existing prepared NCHW `.npy` files, with relative
+paths resolved against the dataset file's parent. Whitespace in paths is not
+supported. Omitting this option preserves FP16 compilation. Compiler scratch
+files are isolated in both modes and final publication is atomic.
+
+```sh
+PSK_DMA_DIRECT_MESH=1 PSK_RKNN_CORE_MASK=1 \
+  python3 examples/stitch-tui/stitch.py /home/flange/test.OSV panorama.mp4 \
+  --dma-buf --dma-input nv15 --async-gpu \
+  --rknn-int8-model build/ordinary-int8-experimental.rknn --seam-width 960
+```
+
+On this full 3840×1920, 50 fps, 455-frame clip, single-core INT8 took
+12.822 / 12.901 seconds versus a same-round three-core FP16 control of
+13.338 seconds. Earlier two-core FP16 runs were already 13.042 / 13.072 seconds,
+so the overall gain is modest. The single-model synthetic benchmark's roughly
+2× improvement does **not** translate to a 2× export improvement. NN inference
+was largely hidden by lookahead; measured GPU preparation/statistics and CPU
+compensation remain on the critical path. No real-time claim is made.
+
+A complete decode verified all 455 frames. PSNR against the existing FP16 fast
+export was 44.07 dB average (38.08 dB minimum frame), and a frame at index 230
+was inspected for orientation and colors. This is limited comparison with our
+FP16 path, not broad scene coverage or DJI Studio fidelity acceptance.
+
+The input transport benchmark additionally accepts `fp32`, `uint8` or
+`native_int8` after its existing arguments. It validates alternative transport
+against that same model's FP32 API before reporting timing. Native INT8 did not
+outperform regular UINT8 input in the synthetic measurement, so SDK INT8 uses
+regular UINT8. Its timing includes input/run/output, but excludes initial packing.
+
+```sh
+build/linux/pano_test_rknn_native_input build/ordinary-int8-experimental.rknn --int8
+PSK_DMA_DIRECT_MESH=1 build/linux/pano_test_dma_lookahead /home/flange/test.OSV \
+  --resources resources/dji-studio/1.2.11-build28782 \
+  --rknn-model build/ordinary-int8-experimental.rknn --int8 --async-gpu
+```
+
+These manual tests cover precision rejection, image/float API alternation,
+RGBA/BGRA, padding and alpha thresholds, invalid-input recovery, reset/replay,
+and actual MPP/GLES asynchronous lookahead lifetime. They create no videos.

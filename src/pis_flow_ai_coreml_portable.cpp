@@ -85,6 +85,16 @@ Status DjiPisFlowAiCoreMlModel::initializeRknn(const std::string& file){
     (void)file;return Status::error(ErrorCode::unsupported,"RKNN was not available at build time");
 #endif
 }
+Status DjiPisFlowAiCoreMlModel::initializeRknnInt8(const std::string& file){
+    reset();
+#if defined(PANOSTITCHKIT_HAS_RKNN)
+    auto next=std::make_unique<Impl>();next->rknn=std::make_unique<internal::OrdinaryRknnModel>();
+    auto status=next->rknn->initialize(file,true);if(!status)return status;
+    impl_=std::move(next);return Status::success();
+#else
+    (void)file;return Status::error(ErrorCode::unsupported,"RKNN was not available at build time");
+#endif
+}
 Status DjiPisFlowAiCoreMlModel::initialize(const std::string& directory,DjiCoreMlComputeUnits units) {
     reset();
     const int policy=static_cast<int>(units);

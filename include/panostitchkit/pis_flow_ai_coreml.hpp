@@ -12,7 +12,7 @@ namespace panostitchkit {
 
 // Native float keeps the graph and weights but uses hardware FMA accumulation;
 // this is an explicit performance option, without a bit-equivalence guarantee.
-enum class DjiAiInferenceBackend { platform_default, opengl_es, opengl_es_native_float, mnn_cpu, mnn_vulkan, rknn_fp16 };
+enum class DjiAiInferenceBackend { platform_default, opengl_es, opengl_es_native_float, mnn_cpu, mnn_vulkan, rknn_fp16, rknn_int8 };
 
 // 1.2.11 hwc2chw_compute for an already resized 960x96 RGBA8/BGRA8 image.
 // Uses system Metal UNORM reads, alpha >0.5, and RGB *255 into planar floats.
@@ -25,7 +25,8 @@ Result<std::vector<float>> packDjiAiCoreMlInput(ConstImageView image);
 enum class DjiCoreMlComputeUnits { cpu_only = 0, cpu_and_gpu = 1, all = 2, cpu_and_neural_engine = 3 };
 
 struct DjiPisFlowAiCoreMlOutput {
-    // out0/out1, each contiguous NCHW [1,2,48,480], original IEEE binary16 bits.
+    // out0/out1, each contiguous NCHW [1,2,48,480], IEEE binary16 values.
+    // The experimental INT8 backend dequantizes and rounds to this storage.
     std::array<std::vector<std::uint16_t>, 2> half_bits;
 };
 
@@ -61,6 +62,9 @@ public:
     // Explicit board-local, non-quantized RK3588 FP16 graph. Requires the
     // public Rockchip runtime; never loads a DJI private runtime.
     Status initializeRknn(const std::string& model_file);
+    // Experimental full-graph INT8 model, calibrated on prepared model pixels.
+    // Quantization changes flow values; no reference-equivalence guarantee.
+    Status initializeRknnInt8(const std::string& model_file);
     Result<DjiPisFlowAiCoreMlOutput> predict(
         const std::vector<float>& first_nchw, const std::vector<float>& second_nchw);
     // Already resized 960x96 model images. Applies native alpha/UNORM packing

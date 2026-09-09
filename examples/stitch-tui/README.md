@@ -118,3 +118,20 @@ Main10 素材。OQ102 使用独立的元数据布局、EIS 标定开关、双目
 运行时不需要 DJI Studio 私有动态库。验证范围见[OQ102 适配记录](../../docs/oq102-adaptation.md)。
 程序会在初始化前报告文件声明的机型及 proto 文件名；缺失传感器帧率、实际帧率不匹配、
 请求范围超过 IMU 数量分别报告，不再合并成“帧数不一致”。
+
+### Rock 5B INT8 实验选项
+
+使用已校准的完整普通网络，可显式选择 `--rknn-int8-model`，与
+`--rknn-model`、`--mnn-model`、`--nn-native-float` 互斥：
+
+```sh
+PSK_DMA_DIRECT_MESH=1 PSK_RKNN_CORE_MASK=1 \
+  python3 examples/stitch-tui/stitch.py input.OSV panorama.mp4 \
+  --dma-buf --dma-input nv15 --async-gpu \
+  --rknn-int8-model build/ordinary-int8-experimental.rknn --seam-width 960
+```
+
+量化改变 NN 数值结果，默认 FP16 选择保持原样。已测 9.1 秒、455 帧、
+3840×1920、50 fps 素材约 12.8–12.9 秒完成，仍未实时；不能把独立模型的
+加速比例当作整片加速。校准工具会自动清理采集输入和测试视频，步骤及精度边界
+见 [RKNN 说明](../../tools/nn/rknn-ordinary.md#explicit-int8-experiment)。
