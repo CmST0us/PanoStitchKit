@@ -1,7 +1,7 @@
 # Rock 5B 性能续做记录（2026-09-09）
 
-用户要求先收敛暂停；不要自动启动下一轮实验。后续仍按完整流程、实时导出、
-再精度的优先级继续，每个验证阶段单独 commit。本轮未 push。
+用户已通过新地址 `flange@172.17.30.177` 恢复工作。继续按完整流程、实时导出、
+再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
 
 ## 已验证状态
 
@@ -32,17 +32,25 @@ python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
   --seam-width 960
 ```
 
-## 下一步候选，尚未实现
+## 恢复后的诊断
 
-1. 增加可选 GPU timestamp 计时，以区分 GPU 运算与 CPU 等待。板上探针已确认
-   `GL_EXT_disjoint_timer_query` 支持，elapsed/timestamp 均为 64 bits。
-   应使用固定查询池、延迟 AVAILABLE 检查和 disjoint 丢弃，不加入额外 glFinish。
-   计划的 `src/internal/gles_timer_profile.hpp` 尚未创建。
-2. 独立探针比较 RKNN 图像输入 FP32/UINT8/FP16，保持 pass_through=0、现有模型、
-   尺寸和更新频率。当前每帧两眼 host FP32 约 2.2 MB，UINT8 约 0.55 MB；
-   需先验证不同输入类型的实际 FP16 输出及归一化行为。分别计时 pack、inputs_set、
-   run、outputs_get；generic float API 保留。计划的
-   `tools/nn/rknn_probe_input.cpp` 尚未创建。
+`src/internal/gles_timer_profile.hpp` 提供 `PSK_GPU_PROFILE=1`，默认关闭，
+固定 128 个区间槽，支持 disjoint 丢弃和池满跳过。只在原有 glFinish 之后读取；
+Panfrost 25.2.8 的查询实现没有遵守 `wait=false` 提示，不能在单张纹理读回后
+轮询全部查询。没有添加新的 glFinish/flush。42 组 GPU 边界测试通过；
+50 帧记录 900 个区间、无丢弃，输出 hash 与基线相同。计时含驱动批次、
+依赖和可能的空闲，不能将区间之和或某个区间直接当作纯 shader 耗时。
+日志 `build/gpu-timer-finish50.log`。关闭计时的 50 帧对照为 2.308 秒。
+
+`tools/nn/rknn_probe_input.cpp` 已比较 FP32、UINT8、FP16 和持久绑定的
+UINT8/FP32 输入。8 组生成图像含 RGBA/BGRA、padding、alpha 127/128；
+所有输出逐位一致。轮换 20 次热运行的总耗时分别约 13.470、13.636、14.941、
+13.596、13.467 ms（包含打包、输入处理、推理和输出检查）。绑定输入使
+`inputs_set` 的约 4.7 ms 转移到 `rknn_run`，没有消除归一化成本。
+SDK 默认输入接口保持原样。日志 `build/rknn-probe-input-bound.log`。
+
+下一步考虑使用 native input buffer 并显式计算普通模型的输入归一化，先独立
+验证 native 布局、归一化和输出，再判断是否接入；尚未实现该正式路径。
 
 最后只读系统检查：GPU userspace 900 MHz，NPU ondemand 上限 1 GHz，
 大核 userspace 2.304 GHz，小核 1.8 GHz，DMC 2.112 GHz；温度约 51–52°C。

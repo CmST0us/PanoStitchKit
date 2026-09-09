@@ -20,6 +20,7 @@
 
 #include "gpu_compute_backend.hpp"
 #include "internal/stage_profile.hpp"
+#include "internal/gles_timer_profile.hpp"
 #include "panostitchkit/eis_mesh.hpp"
 #include "internal/metal_reciprocal.hpp"
 #include "internal/egl_display_lease.hpp"
@@ -561,6 +562,7 @@ public:
             return programs;
         }
         collectDeviceInfo();
+        gpu_profile_.initialize(api_);
         return Status::success();
     }
 
@@ -796,6 +798,7 @@ private:
     };
 
     GlApi api_;
+    GlesTimerProfile gpu_profile_;
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLContext context_ = EGL_NO_CONTEXT;
     GpuComputeDeviceInfo info_;
@@ -1221,6 +1224,7 @@ void GlesComputeBackend::destroy() {
         api_.eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
                             context_);
         api_.glFinish();
+        gpu_profile_.shutdown();
         auto destroyImage=reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(api_.eglGetProcAddress("eglDestroyImageKHR"));
         for(auto& entry:dma_slots_){
             const auto& cache=entry.second;
@@ -1945,8 +1949,11 @@ Result<GLuint> GlesComputeBackend::cylinderTextures(
     api_.glUniform1i(uniforms.edge_alpha_width,
                      static_cast<GLint>(edge_alpha_width));
 
-    api_.glDrawElements(GL_TRIANGLE_STRIP, cylinder_mesh_.index_count,
-                        GL_UNSIGNED_INT, nullptr);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,"cylinder");
+        api_.glDrawElements(GL_TRIANGLE_STRIP, cylinder_mesh_.index_count,
+                            GL_UNSIGNED_INT, nullptr);
+    }
     const Status drawn = checkGl("Cylinder 绘制");
     if (!drawn) return drawn;
 
@@ -2042,8 +2049,11 @@ Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
     bind(master_mask, 2);
     bind(slave_mask, 3);
 
-    api_.glDrawElements(GL_TRIANGLE_STRIP, pano_rect_mesh_.index_count,
-                        GL_UNSIGNED_INT, nullptr);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,"pano_rect");
+        api_.glDrawElements(GL_TRIANGLE_STRIP, pano_rect_mesh_.index_count,
+                            GL_UNSIGNED_INT, nullptr);
+    }
     const Status drawn = checkGl("PanoRect 绘制");
     if (!drawn) return drawn;
 
@@ -2069,6 +2079,7 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectTextures(
 Status GlesComputeBackend::finishDmaWork(const char* operation) {
     api_.glFinish();
     const auto status=checkGl(operation);
+    gpu_profile_.poll();
     if(status)dma_pending_leases_.clear();
     return status;
 }
@@ -2357,8 +2368,11 @@ Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
     api_.glUniform3f(dma_global_uniforms_.row2,r[6],r[7],r[8]);
     api_.glUniform2ui(dma_global_uniforms_.output_size,output.width,output.height);
     api_.glBindImageTexture(0,out.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-    api_.glDispatchCompute((output.width+7)/8,(output.height+7)/8,1);
-    api_.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,"global_rotation");
+        api_.glDispatchCompute((output.width+7)/8,(output.height+7)/8,1);
+        api_.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    }
     return finishDmaWork("DMA-BUF final render completion");
 }
 
@@ -2550,8 +2564,11 @@ void main(){
     api_.glUniform1i(location("coefficients"),2);api_.glUniform1i(location("source_flipped"),source_flipped);
     api_.glUniform1f(location("epsilon_height"),size);
     const std::size_t columns_per_group=gles_parallel_alpha_?8:64;
-    api_.glDispatchCompute((w+columns_per_group-1)/columns_per_group,1,1);
-    api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,"warp_thresholds");
+        api_.glDispatchCompute((w+columns_per_group-1)/columns_per_group,1,1);
+        api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    }
     auto status=checkGl("GPU warp thresholds");if(!status)return status;
     return ai_warp_thresholds_;
 }
@@ -2679,8 +2696,11 @@ void main(){
         api_.glUniform2f(api_.glGetUniformLocation(ai_warp_program_,"scales"),sx,sy);
         api_.glUniform4f(api_.glGetUniformLocation(ai_warp_program_,"reciprocals"),metalFastReciprocal(float(w)),metalFastReciprocal(float(h)),metalFastReciprocal(float(input_width)),metalFastReciprocal(float(input_height)));
         api_.glBindImageTexture(0,target.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-        api_.glDispatchCompute((w+15)/16,(h+15)/16,1);
-        api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+        {
+            GlesTimerProfile::Scope timing(gpu_profile_,eye?"warp.lower":"warp.upper");
+            api_.glDispatchCompute((w+15)/16,(h+15)/16,1);
+            api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+        }
         output[eye]=target.value();
     }
     status=checkGl("AI warp dispatch");if(!status)return status;
@@ -2879,8 +2899,11 @@ void main(){
     api_.glUniform2f(api_.glGetUniformLocation(programId,"crop_y"),cropOffset,cropScale);
     api_.glUniform1i(api_.glGetUniformLocation(programId,"gaussian"),operation==DjiAiImageResampling::gaussian_sigma_1_5);
     api_.glBindImageTexture(0,target.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-    api_.glDispatchCompute(static_cast<GLuint>((w+15)/16),static_cast<GLuint>((h+15)/16),1);
-    api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,slot.c_str());
+        api_.glDispatchCompute(static_cast<GLuint>((w+15)/16),static_cast<GLuint>((h+15)/16),1);
+        api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
     auto status=checkGl("AI resampling dispatch");if(!status)return status;
     return target.value();
 }

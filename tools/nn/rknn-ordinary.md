@@ -96,3 +96,21 @@ inference, output transfer, result allocation, and finite-value checks.
 The SDK now requests FP16 directly into its half result vectors, preserving
 logical output order, buffer size checks, and output release on failures. This
 saves conversions; it is not a claim of native DMA-BUF output tensors.
+
+## Input transfer probe
+
+`rknn_probe_input.cpp` compares regular FP32/UINT8/FP16 input APIs and persistent
+UINT8/FP32 input memory with `pass_through=0`. Eight generated image pairs cover
+RGBA/BGRA, row padding, and alpha-mask thresholds. All modes matched the regular
+FP32 output bit for bit on the resident model. Twenty rotating hot iterations
+measured 13.470, 13.636, 14.941, 13.596, and 13.467 ms respectively, including
+packing and output checks. Persistent binding moves normalization time into
+`rknn_run`; it does not remove it. The SDK keeps its existing FP32 path.
+
+```sh
+c++ -O2 -std=c++17 -Iinclude -Ibuild/rknn-runtime \
+  tools/nn/rknn_probe_input.cpp build/linux/libpanostitchkit.a \
+  -Lbuild/rknn-runtime -lrknnrt -Wl,-rpath,"$PWD/build/rknn-runtime" \
+  -pthread -ldl -o build/rknn_probe_input
+build/rknn_probe_input build/ordinary-fp16.rknn
+```

@@ -157,8 +157,11 @@ void main(){
     api_.glUniform1i(api_.glGetUniformLocation(ai_overlap_bounds_program_,"upper_image"),0);
     api_.glUniform1i(api_.glGetUniformLocation(ai_overlap_bounds_program_,"lower_image"),1);
     const std::size_t columns_per_group=gles_parallel_alpha_?8:64;
-    api_.glDispatchCompute((w+columns_per_group-1)/columns_per_group,1,1);
-    api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_BUFFER_UPDATE_BARRIER_BIT);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,"overlap_boundaries");
+        api_.glDispatchCompute((w+columns_per_group-1)/columns_per_group,1,1);
+        api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_BUFFER_UPDATE_BARRIER_BIT);
+    }
     const auto top=(h-roi)/2;
     std::array<GLuint,2> blurred{};
     for(unsigned eye=0;eye<2;++eye){
@@ -283,8 +286,12 @@ void main(){
     api_.glUniform1i(location("output_flipped"),output_flipped);
     unsigned effective=h;if(float(w)*.038f<float(h))effective=unsigned(std::fma(float(w),.019f,float(h)*.5f));
     api_.glUniform1f(location("effective_height"),float(effective));api_.glUniform1f(location("inverse_height"),metalFastReciprocal(float(effective)));
-    api_.glBindImageTexture(0,output,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);api_.glDispatchCompute((w+15)/16,(h+15)/16,1);
-    api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    api_.glBindImageTexture(0,output,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+    {
+        GlesTimerProfile::Scope timing(gpu_profile_,"overlap_blend");
+        api_.glDispatchCompute((w+15)/16,(h+15)/16,1);
+        api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
     status=checkGl("Resident overlap blend dispatch");if(!status)return status;
     profile.mark("resident_blend");
     return Status::success();
