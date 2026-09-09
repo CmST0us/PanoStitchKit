@@ -171,6 +171,14 @@ void main(){
         auto blur=dispatchAiResample(crop.value(),sw,sh,DjiAiImageResampling::gaussian_sigma_1_5,
             prefix+".blur",true,true);if(!blur)return blur.status();blurred[eye]=blur.value();
     }
+    const std::uint32_t endian=1;
+    // Bound the reusable pack allocation to 2,964,480 bytes. Larger public
+    // API shapes retain the framebuffer/SSBO readback path below.
+    if(ai_statistics_pack_enabled_ && *reinterpret_cast<const std::uint8_t*>(&endian)==1 && w<=1920 && sw<=1920 && sh<=192){
+        auto packed=packOverlapReadback(blurred,w,sw,sh);
+        profile.mark("resident_statistics");
+        return packed;
+    }
     std::array<Image,2> statistics;
     for(unsigned eye=0;eye<2;++eye){auto read=readAiTexture(blurred[eye],sw,sh,PixelFormat::bgra8);
         if(!read)return read.status();statistics[eye]=std::move(read.value());}

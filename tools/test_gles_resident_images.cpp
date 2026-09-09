@@ -112,6 +112,14 @@ struct ParallelAlphaScope {
         else unsetenv("PSK_GLES_PARALLEL_ALPHA");
     }
 };
+struct StatisticsPackingScope {
+    bool existed=false;std::string saved;
+    explicit StatisticsPackingScope(bool enabled) {
+        if(const auto* value=std::getenv("PSK_GLES_PACK_STATISTICS")){existed=true;saved=value;}
+        require(setenv("PSK_GLES_PACK_STATISTICS",enabled?"1":"0",1)==0,"Could not configure statistics packing");
+    }
+    ~StatisticsPackingScope(){if(existed)setenv("PSK_GLES_PACK_STATISTICS",saved.c_str(),1);else unsetenv("PSK_GLES_PACK_STATISTICS");}
+};
 struct TrackedDma {
     DmaBufImage image;
     std::weak_ptr<void> frame_lease;
@@ -189,10 +197,10 @@ std::vector<std::int32_t> seam() {
     for(unsigned x=0;x<width;++x)result[x]=int(rows/2)+int(x%19)-9;
     return result;
 }
-void compareBounds(const DjiWarpedMaskBoundaries& a,const DjiWarpedMaskBoundaries& b) {
-    require(a.imageL_last_valid_row.size()==width && a.imageR_first_valid_row.size()==width &&
-        b.imageL_last_valid_row.size()==width && b.imageR_first_valid_row.size()==width,"Wrong alpha-boundary width");
-    for(unsigned x=0;x<width;++x)
+void compareBounds(const DjiWarpedMaskBoundaries& a,const DjiWarpedMaskBoundaries& b,unsigned columns=width) {
+    require(a.imageL_last_valid_row.size()==columns && a.imageR_first_valid_row.size()==columns &&
+        b.imageL_last_valid_row.size()==columns && b.imageR_first_valid_row.size()==columns,"Wrong alpha-boundary width");
+    for(unsigned x=0;x<columns;++x)
         require(a.imageL_last_valid_row[x]==b.imageL_last_valid_row[x] && a.imageR_first_valid_row[x]==b.imageR_first_valid_row[x],
             "Alpha boundary differs at x="+std::to_string(x)+": expected L/R="+
             std::to_string(a.imageL_last_valid_row[x])+"/"+std::to_string(a.imageR_first_valid_row[x])+
@@ -275,6 +283,45 @@ DjiPanoRectMaskPair alphaScanMasks(unsigned w,unsigned h,unsigned pattern) {
     }
     return result;
 }
+void packedStatistics() {
+    GpuComputeSession reference,packed;
+    {StatisticsPackingScope scope(false);initialize(reference);}
+    {StatisticsPackingScope scope(true);initialize(packed);}
+    struct Size {unsigned columns,width,height;};
+    const std::array<Size,10> sizes={{{1,1,1},{7,13,7},{960,1920,74},{960,960,148},
+        {960,1920,192},{960,1921,192},{960,1920,193},{1921,1920,74},{129,33,7},{960,1920,74}}};
+    std::array<Image,2> retained,snapshot;unsigned count=0;
+    for(auto size:sizes){
+        MappedDma master((size.columns+1)&~1u,100),slave((size.columns+1)&~1u,100);
+        master.pattern(0,count%2);slave.pattern(1,count%2);
+        const auto mask=alphaScanMasks(size.columns,98,count%3);
+        const auto first=take(reference.renderPanoRectDmaBufGpuRows(mesh(),mask,size.columns,100,1,98,master.image,slave.image));
+        const auto second=take(packed.renderPanoRectDmaBufGpuRows(mesh(),mask,size.columns,100,1,98,master.image,slave.image));
+        FlowField displacement;displacement.width=2;displacement.height=2;displacement.row_stride=6;
+        displacement.values.assign(12,0.f);
+        for(unsigned y=0;y<2;++y)for(unsigned x=0;x<2;++x)
+            displacement.values[y*6+x*2+1]=count%2?-3.f:0.f;
+        const auto expected=take(reference.prepareAiOverlap(first,displacement,1.f,1.f,size.width,size.height,36));
+        const auto actual=take(packed.prepareAiOverlap(second,displacement,1.f,1.f,size.width,size.height,36));
+        const auto name="packed statistics case="+std::to_string(count)+" columns="+std::to_string(size.columns)+
+            " size="+std::to_string(size.width)+"x"+std::to_string(size.height);
+        compareImages(expected.statistics,actual.statistics,name.c_str());
+        compareBounds(expected.boundaries,actual.boundaries,size.columns);
+        if(count)compareImages(retained,snapshot,"retained statistics after buffer reuse");
+        retained=actual.statistics;snapshot=retained;
+        for(unsigned eye=0;eye<2;++eye)
+            compare(take(reference.readBgra8Frame(expected.warped[eye])),
+                take(packed.readBgra8Frame(actual.warped[eye])),0,"packed statistics source warp preserved");
+        expectRejected(packed.prepareAiOverlap(second,displacement,1.f,1.f,0,size.height,36).status(),packed,"invalid packed statistics width");
+        const auto replay=take(packed.prepareAiOverlap(second,displacement,1.f,1.f,size.width,size.height,36));
+        compareImages(expected.statistics,replay.statistics,"packed statistics after rejected input");
+        compareBounds(expected.boundaries,replay.boundaries,size.columns);
+        ++count;
+    }
+    packed.reset();compareImages(retained,snapshot,"retained statistics after session destruction");
+    std::cout<<"passed=packed_statistics_boundaries_shape_reuse_fallback_ownership checks="<<count<<'\n';
+}
+
 void parallelAlphaScans() {
     // The option is captured by the backend, so use separate sessions and
     // restore the caller's environment before running either one.
@@ -985,17 +1032,20 @@ void partialImportFailure(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoR
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false,alphaOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
         if(option=="--callback-only")callbackOnly=true;
         else if(option=="--alpha-only")alphaOnly=true;
+        else if(option=="--statistics-only")statisticsOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only | --statistics-only");
     }
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
     require(!alphaOnly || (!callbackOnly && model.empty()),"--alpha-only cannot be combined with callback/model options");
+    require(!statisticsOnly || (!callbackOnly && !alphaOnly && model.empty()),"--statistics-only cannot be combined with other options");
     internal::ScopedGpuImageProcessing fast;
+    if(statisticsOnly){packedStatistics();return 0;}
     if(alphaOnly){parallelAlphaScans();return 0;}
     MappedDma master0(width,fullHeight),slave0(width,fullHeight),master1(width,fullHeight),slave1(width,fullHeight);
     master0.pattern(0,0);slave0.pattern(1,0);master1.pattern(0,1);slave1.pattern(1,1);
@@ -1010,6 +1060,7 @@ int main(int argc,char** argv) try {
         allocationPressure();
         partialImportFailure(geometry,mask,master0,slave0);
         parallelAlphaScans();
+        packedStatistics();
     }
     if(!model.empty())callbackLifecycle(model,geometry,mask,{&master0,&master1},{&slave0,&slave1});
     std::cout<<"GLES resident images: all synthetic checks passed\n";return 0;

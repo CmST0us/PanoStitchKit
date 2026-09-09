@@ -87,6 +87,7 @@ namespace {
     X(glUseProgram)                                                          \
     X(glGetUniformLocation)                                                  \
     X(glUniform1i)                                                           \
+    X(glUniform1ui)                                                          \
     X(glUniform2ui)                                                          \
     X(glUniform1f)                                                           \
     X(glUniform2f)                                                           \
@@ -672,6 +673,7 @@ private:
     static Result<std::string> parallelAlphaShaderSource(const char*,bool threshold_scan);
     struct TextureOverlap {DjiWarpedMaskBoundaries boundaries;DjiAiCompensationRenderFrame compensation;GLuint image;};
     struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;};
+    Result<TextureOverlapPreparation> packOverlapReadback(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t);
     Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t,std::size_t,std::size_t);
     static Status validateOverlapBlend(std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t);
     Status blendOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t,GLuint,bool);
@@ -793,6 +795,13 @@ private:
     } dma_global_trig_content_;
     GLuint p010_program_=0, p010_parameters_=0, ai_resample_program_=0, ai_native_resample_program_=0, ai_box_program_=0, ai_warp_program_=0, ai_warp_thresholds_=0;
     GLuint ai_pack_program_=0,ai_pack_buffer_=0;
+    GLuint ai_statistics_pack_program_=0,ai_statistics_pack_buffer_=0;
+    GLint ai_statistics_pack_columns_=-1,ai_statistics_pack_size_=-1;
+    std::size_t ai_statistics_pack_bytes_=0;
+    const bool ai_statistics_pack_enabled_=[] {
+        const auto* value=std::getenv("PSK_GLES_PACK_STATISTICS");
+        return !value || std::strcmp(value,"0")!=0;
+    }();
     GLint ai_pack_motion_size_=-1;
     std::size_t ai_pack_bytes_=0;
     const bool ai_pack_readback_enabled_=[] {
@@ -1315,6 +1324,10 @@ void GlesComputeBackend::destroy() {
         if(ai_pack_program_){api_.glDeleteProgram(ai_pack_program_);ai_pack_program_=0;}
         if(ai_pack_buffer_){api_.glDeleteBuffers(1,&ai_pack_buffer_);ai_pack_buffer_=0;}
         ai_pack_bytes_=0;ai_pack_motion_size_=-1;
+        if(ai_statistics_pack_program_)api_.glDeleteProgram(ai_statistics_pack_program_);
+        if(ai_statistics_pack_buffer_)api_.glDeleteBuffers(1,&ai_statistics_pack_buffer_);
+        ai_statistics_pack_program_=ai_statistics_pack_buffer_=0;
+        ai_statistics_pack_bytes_=0;ai_statistics_pack_columns_=ai_statistics_pack_size_=-1;
         if(p010_parameters_){api_.glDeleteBuffers(1,&p010_parameters_);p010_parameters_=0;}
         for(GLuint program:{ai_overlap_bounds_program_,ai_overlap_blend_program_})if(program)api_.glDeleteProgram(program);
         ai_overlap_bounds_program_=ai_overlap_blend_program_=0;
