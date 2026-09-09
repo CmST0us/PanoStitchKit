@@ -99,6 +99,12 @@ GPU edge 的 11.913 秒降至 11.289 秒（约 5.2%），成片 hash 相同，�
 4 种开关组合、RKNN 回调和实际 MPP 生命周期验证通过；不代表原版 1:1 验收。
 驱动首次使用时逐位验证全部 UNORM8 float 值，不满足时明确返回 unsupported。
 
+两项 GPU 统计均完成后，剩余 CPU 补偿现在在调用线程顺序执行，省去短任务的
+线程交接；缺少任意一项预计算统计时继续并行采集。相同完整配置的两轮交错
+测量均值从 11.265 降至 **10.969 秒**（约 2.6%），最终 CLI 为 10.974 秒、
+TUI 为 11.120 秒，成片 hash 均未改变。9.1 秒素材仍未实时，测试视频验证后
+自动删除；没有新增调度环境变量或修改系统 CPU 绑定。
+
 ```sh
 PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
 python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \

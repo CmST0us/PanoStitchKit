@@ -194,11 +194,8 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatistic
  }
  auto candidate=*this;
  auto options=edge_initial_.options;options.solver.disable_brightness_boost=use_lsc;
- // The two analyses read the same immutable statistics and independent previous
- // histories. Join both before committing either history, including failures.
- static thread_local internal::SerialWorker edge_worker;
  const bool fast=internal::useFastGpuImageProcessing;
- auto pending=edge_worker.submit([&]{
+ const auto edge_analysis=[&]{
   auto run=[&]{
    if(edge_statistics){internal::StageProfile profile;
     auto result=analyzeDjiEdgeCompensationFrame(edge_statistics->input,edge_state_,options);
@@ -207,14 +204,32 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatistic
    return analyzeDjiEdgeCompensationImages(first,second,edge_state_,options,edge_initial_.image_difference_threshold);
   };
   if(fast){internal::ScopedGpuImageProcessing scope;return run();}return run();
- });
- auto ordinary=ordinary_statistics?internal::analyzePreparedOrdinaryStatistics(*ordinary_statistics,ordinary_state_,ordinary_initial_.options):
-  analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);
- auto edge=pending.get();
- if(!ordinary)return ordinary.status();
- if(!edge)return edge.status();
- candidate.ordinary_state_=ordinary.value().state;candidate.edge_state_=edge.value().next;++candidate.frames_;
- auto result=candidate.buildRenderFrame({std::move(ordinary).value(),std::move(edge).value()});
+ };
+ const auto ordinary_analysis=[&]{
+  return ordinary_statistics?internal::analyzePreparedOrdinaryStatistics(*ordinary_statistics,ordinary_state_,ordinary_initial_.options):
+   analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);
+ };
+ const auto pair_results=[](Result<DjiCompensationAnalyzedImages> ordinary,Result<DjiEdgeCompensationFrame> edge)
+  -> Result<DjiAiCompensationAnalyzedSeams> {
+   if(!ordinary)return ordinary.status();if(!edge)return edge.status();
+   return DjiAiCompensationAnalyzedSeams{std::move(ordinary).value(),std::move(edge).value()};
+ };
+ const auto analyze=[&]() -> Result<DjiAiCompensationAnalyzedSeams> {
+  if(edge_statistics && ordinary_statistics){
+   // Compact GPU statistics leave short CPU solvers. Running them on the caller
+   // avoids the worker handoff that slows this path on heterogeneous CPUs.
+   auto ordinary=ordinary_analysis();auto edge=edge_analysis();
+   return pair_results(std::move(ordinary),std::move(edge));
+  }
+  // Image collectors still benefit from overlap. Join both analyses before
+  // committing either history, including errors and exceptions.
+  static thread_local internal::SerialWorker edge_worker;
+  auto pending=edge_worker.submit(edge_analysis);auto ordinary=ordinary_analysis();
+  return pair_results(std::move(ordinary),pending.get());
+ };
+ auto analyzed=analyze();if(!analyzed)return analyzed.status();
+ candidate.ordinary_state_=analyzed.value().ordinary.state;candidate.edge_state_=analyzed.value().edge.next;++candidate.frames_;
+ auto result=candidate.buildRenderFrame(std::move(analyzed).value());
  if(result)*this=std::move(candidate);return result;
 }
 Result<DjiAiCorrectedSeams> DjiAiCompensationAnalyzer::processAndCorrect(
