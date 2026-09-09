@@ -386,6 +386,12 @@ Result<GpuAiOverlap> GpuComputeSession::renderAiOverlap(
 Result<GpuAiOverlapPreparation> GpuComputeSession::prepareAiOverlap(
     const DjiPanoRectGpuBgra8Pair& images,const FlowField& flow,float sx,float sy,
     std::size_t sw,std::size_t sh,std::size_t roi,std::optional<float> edge_threshold) {
+    return prepareAiOverlap(images,flow,sx,sy,GpuAiStatisticsRequest{sw,sh,roi,edge_threshold,std::nullopt,true});
+}
+Result<GpuAiOverlapPreparation> GpuComputeSession::prepareAiOverlap(
+    const DjiPanoRectGpuBgra8Pair& images,const FlowField& flow,float sx,float sy,const GpuAiStatisticsRequest& request) {
+    const auto sw=request.width,sh=request.height,roi=request.roi_height;
+    const auto edge_threshold=request.edge_difference_threshold;
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto status=impl_->requireReadyUnlocked();if(!status)return status;
@@ -395,10 +401,13 @@ Result<GpuAiOverlapPreparation> GpuComputeSession::prepareAiOverlap(
        !sw || !sh || sw>16384 || sh>16384 || !roi || roi>images.upper.height() ||
        (edge_threshold && (!std::isfinite(*edge_threshold) || *edge_threshold<0.f || *edge_threshold>1.f)))
         return Status::error(ErrorCode::invalid_argument,"Invalid split overlap preparation geometry");
+    if(request.ordinary_thresholds)for(float threshold:*request.ordinary_thresholds)
+        if(!std::isfinite(threshold) || threshold<0.f || threshold>1.f)
+            return Status::error(ErrorCode::invalid_argument,"Invalid ordinary statistics threshold");
     for(std::size_t y=0;y<flow.height;++y)for(std::size_t x=0;x<flow.width*2;++x)
         if(!std::isfinite(flow.values[y*flow.row_stride+x]))
             return Status::error(ErrorCode::invalid_argument,"Nonfinite split overlap flow");
-    auto result=impl_->impl->aiPrepareOverlapGpu(images,flow,sx,sy,sw,sh,roi,edge_threshold);
+    auto result=impl_->impl->aiPrepareOverlapGpu(images,flow,sx,sy,request);
     if(!result)return impl_->residentFailure(result.status());return result;
 }
 Result<GpuBgra8Frame> GpuComputeSession::blendAiOverlap(

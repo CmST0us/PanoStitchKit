@@ -115,6 +115,17 @@ struct DjiCompensationColorStatistics {
  // Native half accumulators exported as float, in the same plane order.
  std::vector<float> y, cr, cb;
 };
+// Compact ordinary statistics from the same cropped/blurred image pair.
+// Color candidate 0 uses the comparison mask; candidate 1 also accepts columns
+// with overlap > .95. The CPU gray/block state chooses one candidate per column.
+struct DjiPreparedOrdinaryStatistics {
+ std::size_t width=0,height=0;
+ std::array<float,2> thresholds{}; // masked, valid
+ std::array<std::vector<std::int32_t>,3> columns; // left, right, matches
+ std::vector<float> gray; // per-column sum/count for both eyes
+ std::array<std::vector<std::int32_t>,2> histogram; // 64 * 24 bins per eye
+ std::array<DjiCompensationColorStatistics,2> colors;
+};
 Result<DjiCompensationColorStatistics> collectDjiCompensationColorStatistics(
     ConstImageView first,ConstImageView second,const DjiCompensationHistogram& histogram,
     const DjiCompensationGrayStatistics& gray,const DjiCompensationBlocks& blocks);

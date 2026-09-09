@@ -28,6 +28,7 @@
 #include "internal/dma_buf_identity.hpp"
 #include "internal/gpu_bgra8_frame.hpp"
 #include "internal/gles_edge_statistics.hpp"
+#include "internal/gles_ordinary_statistics.hpp"
 
 namespace panostitchkit {
 namespace internal {
@@ -93,6 +94,7 @@ namespace {
     X(glUniform1f)                                                           \
     X(glUniform2f)                                                           \
     X(glUniform3f)                                                           \
+    X(glUniform3i)                                                           \
     X(glUniform4f)                                                           \
     X(glGenBuffers)                                                          \
     X(glDeleteBuffers)                                                       \
@@ -589,7 +591,7 @@ public:
     Result<AiGpuOverlap> aiOverlap(ConstImageView,ConstImageView,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) override;
-    Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,float,float,std::size_t,std::size_t,std::size_t,std::optional<float>) override;
+    Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,float,float,const GpuAiStatisticsRequest&) override;
     Result<GpuBgra8Frame> aiBlendOverlapGpu(const GpuAiOverlapPreparation&,const std::vector<std::int32_t>&,const DjiAiCompensationRenderFrame&,std::int32_t) override;
     Result<Image> readBgra8Frame(const GpuBgra8Frame&) override;
     GpuComputeTransferCounters transferCounters() const override {return transfer_counters_;}
@@ -673,9 +675,13 @@ private:
     Result<GLuint> dispatchAiWarpThresholds(const std::array<GLuint,2>&,std::size_t,std::size_t,bool);
     static Result<std::string> parallelAlphaShaderSource(const char*,bool threshold_scan);
     struct TextureOverlap {DjiWarpedMaskBoundaries boundaries;DjiAiCompensationRenderFrame compensation;GLuint image;};
-    struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;std::optional<DjiPreparedEdgeStatistics> edge_statistics;};
+    struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;
+        std::optional<DjiPreparedEdgeStatistics> edge_statistics;std::optional<DjiPreparedOrdinaryStatistics> ordinary_statistics;};
     Result<TextureOverlapPreparation> packOverlapReadback(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t);
-    Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t,std::size_t,std::size_t,std::optional<float>);
+    Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const GpuAiStatisticsRequest&);
+    Status validateOrdinaryNormalization();
+    Status dispatchOrdinaryStatistics(const std::array<GLuint,2>&,std::size_t,std::size_t,std::array<float,2>);
+    Result<DjiPreparedOrdinaryStatistics> readOrdinaryStatistics(std::size_t,std::size_t,std::array<float,2>);
     Status dispatchEdgeStatistics(const std::array<GLuint,2>&,std::size_t,std::size_t,float);
     Result<DjiPreparedEdgeStatistics> readEdgeStatistics(std::size_t,std::size_t,float);
     static Status validateOverlapBlend(std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t);
@@ -807,6 +813,15 @@ private:
     std::size_t ai_edge_table_height_=0,ai_edge_output_bytes_=0;
     float ai_edge_table_threshold_=0;
     std::vector<std::uint32_t> ai_edge_bins_;
+    GLuint ai_ordinary_program_=0,ai_ordinary_buffers_[3]{};
+    std::size_t ai_ordinary_table_height_=0,ai_ordinary_raw_bytes_=0,ai_ordinary_compact_bytes_=0;
+    std::array<float,2> ai_ordinary_thresholds_{};
+    std::vector<std::uint32_t> ai_ordinary_words_;
+    bool ai_ordinary_normalization_valid_=false;
+    const bool ai_ordinary_statistics_enabled_=[] {
+        const auto* value=std::getenv("PSK_GLES_ORDINARY_STATISTICS");
+        return value && std::strcmp(value,"1")==0;
+    }();
     const bool ai_edge_statistics_enabled_=[] {
         const auto* value=std::getenv("PSK_GLES_EDGE_STATISTICS");
         return value && std::strcmp(value,"1")==0;
@@ -1379,6 +1394,11 @@ void GlesComputeBackend::destroy() {
         ai_edge_program_=ai_edge_tables_=ai_edge_output_=0;
         ai_edge_table_height_=ai_edge_output_bytes_=0;ai_edge_table_threshold_=0;
         ai_edge_bins_.clear();
+        if(ai_ordinary_program_)api_.glDeleteProgram(ai_ordinary_program_);
+        api_.glDeleteBuffers(3,ai_ordinary_buffers_);
+        ai_ordinary_program_=0;for(auto& buffer:ai_ordinary_buffers_)buffer=0;
+        ai_ordinary_table_height_=ai_ordinary_raw_bytes_=ai_ordinary_compact_bytes_=0;
+        ai_ordinary_thresholds_={};ai_ordinary_words_.clear();ai_ordinary_normalization_valid_=false;
         if(p010_parameters_){api_.glDeleteBuffers(1,&p010_parameters_);p010_parameters_=0;}
         for(GLuint program:{ai_overlap_bounds_program_,ai_overlap_blend_program_})if(program)api_.glDeleteProgram(program);
         ai_overlap_bounds_program_=ai_overlap_blend_program_=0;
@@ -3173,6 +3193,7 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGp
 }
 #include "internal/ai_readback_gles.inc"
 #include "internal/ai_edge_statistics_gles.inc"
+#include "internal/ai_ordinary_statistics_gles.inc"
 Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::array<GLuint,2>& inputs,
     std::size_t width,std::size_t height,bool source_flipped,PixelFormat format,std::size_t mw,std::size_t mh){
     std::array<GLuint,2> model{},motion{},seam{};

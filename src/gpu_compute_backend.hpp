@@ -32,7 +32,7 @@ public:
         return Status::error(ErrorCode::unsupported,"GPU backend has no resident image overlap");
     }
     virtual Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,
-        const FlowField&,float,float,std::size_t,std::size_t,std::size_t,std::optional<float>) {
+        const FlowField&,float,float,const GpuAiStatisticsRequest&) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no split overlap preparation");
     }
     virtual Result<GpuBgra8Frame> aiBlendOverlapGpu(const GpuAiOverlapPreparation&,

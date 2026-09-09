@@ -8,6 +8,8 @@
 #include "panostitchkit/rga_video.hpp"
 #include "../src/internal/ai_gpu_overlap.hpp"
 #include "../src/internal/edge_mask_portable.hpp"
+#include "../src/internal/compensation_histogram_portable.hpp"
+#include "../src/internal/compensation_color_portable.hpp"
 #include "../src/internal/edge_light_portable.hpp"
 #include "../src/internal/gpu_image_processing.hpp"
 #include <algorithm>
@@ -396,6 +398,100 @@ void residentEdgeStatistics() {
     }
     session.reset();exactEdge(snapshot,retained->input);
     std::cout<<"passed=resident_edge_statistics_exact_shape_threshold_reuse_ownership cases="<<count<<" temporal_frames=8 invalid_cases=56\n";
+}
+
+template<class V>void exactOrdinaryVector(const V& a,const V& b,const char* label) {
+    require(a.size()==b.size() && std::memcmp(a.data(),b.data(),a.size()*sizeof(a[0]))==0,
+        std::string("Resident ordinary statistics differ: ")+label);
+}
+void exactOrdinary(const DjiPreparedOrdinaryStatistics& a,const DjiPreparedOrdinaryStatistics& b){
+    require(a.width==b.width && a.height==b.height && a.thresholds==b.thresholds,"Ordinary statistics metadata differs");
+    exactEdgeArrays(a.columns,b.columns,"ordinary columns");exactEdgeArrays(a.histogram,b.histogram,"ordinary histogram");
+    exactOrdinaryVector(a.gray,b.gray,"gray");
+    for(unsigned mode=0;mode<2;++mode){const auto& c=a.colors[mode];const auto& d=b.colors[mode];
+        exactOrdinaryVector(c.counts,d.counts,"counts");exactOrdinaryVector(c.y,d.y,"Y");
+        exactOrdinaryVector(c.cr,d.cr,"Cr");exactOrdinaryVector(c.cb,d.cb,"Cb");}
+}
+DjiPreparedOrdinaryStatistics referenceOrdinary(const std::array<Image,2>& images,std::array<float,2> thresholds) {
+    const auto a=images[0].view(),b=images[1].view();
+    auto histogram=take(internal::collectCompensationHistogramPortable(a,b,thresholds[0],thresholds[1]));
+    DjiPreparedOrdinaryStatistics out;out.width=a.width;out.height=a.height;out.thresholds=thresholds;
+    out.columns={histogram.valid_left,histogram.valid_right,histogram.matches};out.gray=histogram.gray;
+    out.histogram=take(reduceDjiCompensationHistogram(histogram)).histogram;
+    DjiCompensationBlocks blocks;blocks.column_blocks.resize(a.width);
+    for(unsigned x=0;x<a.width;++x)blocks.column_blocks[x]=x%64;
+    for(unsigned mode=0;mode<2;++mode){DjiCompensationGrayStatistics gray;
+        for(unsigned block=0;block<64;++block){const float values[]={mode?.9f:0.f,1.f,.5f,.5f};
+            for(unsigned plane=0;plane<4;++plane)std::memcpy(&gray.metadata[128+plane*64+block],&values[plane],4);}
+        out.colors[mode]=take(internal::collectCompensationColorPortable(a,b,histogram,gray,blocks));
+    }
+    return out;
+}
+void residentOrdinaryStatistics(){
+    require(setenv("PSK_GLES_EDGE_STATISTICS","1",1)==0 && setenv("PSK_GLES_ORDINARY_STATISTICS","1",1)==0,"Cannot enable GPU statistics");
+    GpuComputeSession session;initialize(session);MappedDma master(width,fullHeight),slave(width,fullHeight);
+    FlowField flow;flow.width=2;flow.height=2;flow.row_stride=4;flow.values.assign(8,0.f);
+    std::optional<DjiPreparedOrdinaryStatistics> retained,snapshot;
+    unsigned count=0;
+    for(const auto size:std::array<std::array<unsigned,2>,8>{{{1,1},{33,7},{1919,64},{1920,146},{65,384},{31,7},{1921,7},{65,385}}})
+        for(const auto thresholds:std::array<std::array<float,2>,3>{{{0,0},{.18f,.22f},{1,0}}}){
+            master.pattern(0,count%2);slave.pattern(1,count%2);
+            auto pair=take(session.renderPanoRectDmaBufGpuRows(mesh(),alphaScanMasks(width,rows,count%3),width,fullHeight,firstRow,rows,master.image,slave.image));
+            GpuAiStatisticsRequest request{size[0],size[1],36,.08f,thresholds,true};
+            auto prepared=take(session.prepareAiOverlap(pair,flow,1,1,request));
+            const bool supported=size[0]<=1920 && size[1]<=384;
+            require(bool(prepared.ordinary_statistics)==supported,"Ordinary shape fallback differs");
+            if(supported){exactOrdinary(referenceOrdinary(prepared.statistics,thresholds),*prepared.ordinary_statistics);
+                if(retained)exactOrdinary(*retained,*snapshot);
+                retained=std::move(prepared.ordinary_statistics);snapshot=retained;}
+            request.ordinary_thresholds=std::array<float,2>{std::numeric_limits<float>::quiet_NaN(),.22f};
+            expectRejected(session.prepareAiOverlap(pair,flow,1,1,request).status(),session,"nonfinite ordinary threshold");++count;
+        }
+    DjiAiCompensationAnalyzer cpu,with_images,without_images;check(cpu.initialize(width,rows));with_images=cpu;without_images=cpu;
+    unsigned invalid_count=0;
+    for(unsigned frame=0;frame<8;++frame){
+        master.pattern(0,frame%2);slave.pattern(1,frame%2);
+        auto pair=take(session.renderPanoRectDmaBufGpuRows(mesh(),alphaScanMasks(width,rows,frame%3),width,fullHeight,firstRow,rows,master.image,slave.image));
+        auto request=GpuAiStatisticsRequest::forAnalyzer(cpu);request.retain_images=true;
+        auto prepared=take(session.prepareAiOverlap(pair,flow,1,1,request));
+        require(prepared.edge_statistics && prepared.ordinary_statistics,"Missing paired statistics");
+        exactOrdinary(referenceOrdinary(prepared.statistics,*request.ordinary_thresholds),*prepared.ordinary_statistics);
+        request.retain_images=false;auto compact=take(session.prepareAiOverlap(pair,flow,1,1,request));
+        require(compact.edge_statistics && compact.ordinary_statistics && compact.statistics[0].pixels.empty() && compact.statistics[1].pixels.empty(),"Statistics images were not omitted");
+        exactOrdinary(*prepared.ordinary_statistics,*compact.ordinary_statistics);exactEdge(prepared.edge_statistics->input,compact.edge_statistics->input);
+        for(unsigned invalid=0;invalid<16;++invalid){
+            auto broken=*compact.ordinary_statistics;
+            if(invalid==0)++broken.width;else if(invalid==1)++broken.height;else if(invalid==2)broken.thresholds[0]=.5f;
+            else if(invalid==3)broken.columns[0].pop_back();else if(invalid==4)broken.columns[1][0]=-1;
+            else if(invalid==5)broken.columns[2][0]=broken.height+1;else if(invalid==6)broken.gray.pop_back();
+            else if(invalid==7)broken.gray[0]=std::numeric_limits<float>::quiet_NaN();else if(invalid==8)broken.gray[1]=broken.height+1;
+            else if(invalid==9)broken.histogram[0].pop_back();else if(invalid==10)broken.histogram[1][0]=-1;
+            else if(invalid==11)broken.histogram[1][0]=std::numeric_limits<int>::max();else if(invalid==12)broken.colors[0].counts[0]=-1;
+            else if(invalid==13)broken.colors[1].y[0]=std::numeric_limits<float>::infinity();
+            else if(invalid==14)broken.colors[1].cb.pop_back();else broken.colors[1].counts[0]=broken.height+1;
+            require(!without_images.processStatisticsForRender({}, {},frame%2,&*compact.edge_statistics,&broken) && without_images.frameCount()==frame,"Invalid ordinary input advanced history");++invalid_count;
+        }
+        require(!without_images.processStatisticsForRender({}, {},false,&*compact.edge_statistics) && without_images.frameCount()==frame,"Missing CPU images accepted for partial statistics");
+        const auto expected=take(cpu.processStatisticsForRender(prepared.statistics[0].view(),prepared.statistics[1].view(),frame%2));
+        compareCompensation(expected,take(with_images.processStatisticsForRender(prepared.statistics[0].view(),prepared.statistics[1].view(),frame%2,&*prepared.edge_statistics,&*prepared.ordinary_statistics)));
+        compareCompensation(expected,take(without_images.processStatisticsForRender({}, {},frame%2,&*compact.edge_statistics,&*compact.ordinary_statistics)));
+        require(with_images.frameCount()==frame+1 && without_images.frameCount()==frame+1,"Ordinary history count differs");
+        noImplicitTransfers(session,"ordinary statistics");
+    }
+    session.reset();exactOrdinary(*retained,*snapshot);
+    // Both flags are captured per session; all four combinations retain CPU
+    // images exactly when at least one compensator still needs them.
+    for(unsigned mode=0;mode<4;++mode){
+        setenv("PSK_GLES_EDGE_STATISTICS",mode&1?"1":"0",1);setenv("PSK_GLES_ORDINARY_STATISTICS",mode&2?"1":"0",1);
+        GpuComputeSession variant;initialize(variant);auto pair=take(variant.renderPanoRectDmaBufGpuRows(mesh(),masks(),width,fullHeight,firstRow,rows,master.image,slave.image));
+        auto prepared=take(variant.prepareAiOverlap(pair,flow,1,1,GpuAiStatisticsRequest::forAnalyzer(cpu)));
+        require(bool(prepared.edge_statistics)==bool(mode&1) && bool(prepared.ordinary_statistics)==bool(mode&2),"Independent statistics flags differ");
+        require(prepared.statistics[0].pixels.empty()==(mode==3) && prepared.statistics[1].pixels.empty()==(mode==3),"Partial statistics omitted needed images");
+        DjiAiCompensationAnalyzer analyzer;check(analyzer.initialize(width,rows));
+        take(analyzer.processStatisticsForRender(prepared.statistics[0].view(),prepared.statistics[1].view(),false,
+            prepared.edge_statistics?&*prepared.edge_statistics:nullptr,prepared.ordinary_statistics?&*prepared.ordinary_statistics:nullptr));
+    }
+    std::cout<<"passed=resident_ordinary_statistics_exact_omission_fallback_ownership cases="<<count<<" temporal_frames=8 invalid_cases="<<invalid_count<<" flag_modes=4\n";
 }
 
 void parallelAlphaScans() {
@@ -1108,21 +1204,24 @@ void partialImportFailure(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoR
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
         if(option=="--callback-only")callbackOnly=true;
         else if(option=="--alpha-only")alphaOnly=true;
         else if(option=="--statistics-only")statisticsOnly=true;
         else if(option=="--edge-statistics-only")edgeOnly=true;
+        else if(option=="--ordinary-statistics-only")ordinaryOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only | --statistics-only | --edge-statistics-only");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only");
     }
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
     require(!alphaOnly || (!callbackOnly && model.empty()),"--alpha-only cannot be combined with callback/model options");
     require(!statisticsOnly || (!callbackOnly && !alphaOnly && model.empty()),"--statistics-only cannot be combined with other options");
     require(!edgeOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && model.empty()),"--edge-statistics-only cannot be combined with other options");
+    require(!ordinaryOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && model.empty()),"--ordinary-statistics-only cannot be combined with other options");
     internal::ScopedGpuImageProcessing fast;
+    if(ordinaryOnly){residentOrdinaryStatistics();return 0;}
     if(edgeOnly){residentEdgeStatistics();return 0;}
     if(statisticsOnly){packedStatistics();return 0;}
     if(alphaOnly){parallelAlphaScans();return 0;}
