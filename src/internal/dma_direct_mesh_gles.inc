@@ -17,8 +17,10 @@ Result<std::string> GlesComputeBackend::directMeshGlobalSource(std::string sourc
         while(at!=std::string::npos){shade.replace(at,from.size(),to);at=shade.find(from,at+to.size());}
         return true;
     };
-    if(!replace("void main() {","vec4 shadeCylinder(vec2 v_model_uv) {\nvec4 mesh_uv=sampleMesh(v_model_uv);\n") ||
-       !replace("v_slave_uv","mesh_uv.zw") || !replace("v_master_uv","mesh_uv.xy") ||
+    // The seam already has its projected pixels. Outside it, interpolate only
+    // the eye selected by that branch, leaving the other UV pair dead.
+    if(!replace("void main() {","vec4 shadeCylinder(vec2 v_model_uv) {\n") ||
+       !replace("v_slave_uv","sampleMesh(v_model_uv).zw") || !replace("v_master_uv","sampleMesh(v_model_uv).xy") ||
        !replace("out_color = color;","return color;"))
         return Status::error(ErrorCode::io_error,"Direct mesh cylinder body anchor missing");
     if(external){
