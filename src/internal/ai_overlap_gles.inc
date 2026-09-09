@@ -124,6 +124,11 @@ Result<GlesComputeBackend::TextureOverlapPreparation> GlesComputeBackend::prepar
     StageProfile profile;
     auto compile=[&](GLuint& target,const char* source,const char* name)->Status {
         if(target)return Status::success();
+        std::string parallel_source;
+        if(gles_parallel_alpha_){
+            auto generated=parallelAlphaShaderSource(source,false);if(!generated)return generated.status();
+            parallel_source=std::move(generated).value();source=parallel_source.c_str();
+        }
         auto shader=compileShader(GL_COMPUTE_SHADER,source,name);if(!shader)return shader.status();
         auto program=linkProgram({shader.value()},name);if(!program)return program.status();target=program.value();return Status::success();
     };
@@ -151,7 +156,8 @@ void main(){
     for(unsigned eye=0;eye<2;++eye){api_.glActiveTexture(GL_TEXTURE0+eye);api_.glBindTexture(GL_TEXTURE_2D,warped[eye]);}
     api_.glUniform1i(api_.glGetUniformLocation(ai_overlap_bounds_program_,"upper_image"),0);
     api_.glUniform1i(api_.glGetUniformLocation(ai_overlap_bounds_program_,"lower_image"),1);
-    api_.glDispatchCompute((w+63)/64,1,1);
+    const std::size_t columns_per_group=gles_parallel_alpha_?8:64;
+    api_.glDispatchCompute((w+columns_per_group-1)/columns_per_group,1,1);
     api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_BUFFER_UPDATE_BARRIER_BIT);
     const auto top=(h-roi)/2;
     std::array<GLuint,2> blurred{};
