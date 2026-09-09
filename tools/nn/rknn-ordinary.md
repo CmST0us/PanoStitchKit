@@ -134,6 +134,37 @@ cmake --build build/linux --target pano_probe_rknn_input pano_test_rknn_native_i
 build/linux/pano_test_rknn_native_input build/ordinary-fp16.rknn
 ```
 
+## GLES writes to native RKNN input memory (manual probe)
+
+`pano_probe_rknn_gles_input` validates GPU-to-NPU input sharing on the Rock 5B.
+It imports each RKNN-owned 552,960-byte DMA allocation into GLES as a linear
+1440×96 RGBA8 texture (pitch 5,760). A compute shader packs two raw `[0,255]`
+FP16 values into each four-byte texel with `packHalf2x16`; those bytes are the
+model's unchanged dense 960×96×3 NHWC input. This avoids requiring a floating
+point DMA texture format. It does not normalize the graph input in advance.
+
+On Mesa 25.2.8 / RKNN 2.3.2, eight generated image pairs passed input-bit and
+model-output comparisons against the existing CPU-input runtime. Inputs cover
+RGBA/BGRA, row padding, all-zero/all-255/ramp/random colors, and alpha 0/127/128/255.
+A second pass recreates EGL, reimports the same NPU allocations, and compares
+eight changed input pairs without any CPU input read or cache invalidation
+between GPU completion and inference. All 16 model outputs are bitwise equal.
+An INT8 model is explicitly rejected by this FP16-only probe.
+
+```sh
+cmake --build build/linux --target pano_probe_rknn_gles_input
+PSK_RKNN_NATIVE_INPUT=0 PSK_RKNN_CORE_MASK=7 \
+  build/linux/pano_probe_rknn_gles_input build/ordinary-fp16.rknn
+```
+
+The target is excluded from ordinary builds and requires RKNN, EGL/GLES and
+libdrm development headers. It writes no images, video, models or tensor dumps.
+Keep its small log; the executable and object file can be removed after use.
+This is an interop/parity result, **not an integrated exporter or a speed gain**.
+The probe uploads synthetic source images and uses `glFinish` to order GPU and
+NPU work. Production integration still needs resident texture input, owned
+buffer leases, asynchronous completion and exporter lifecycle/performance tests.
+
 ## Optional core selection
 
 `PSK_RKNN_CORE_MASK` is read at model initialization: `1` selects core 0,
