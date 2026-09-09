@@ -417,7 +417,7 @@ public:
 
     Result<DjiOq101DmaBufFrameResult> processDmaBufFrame(
         std::size_t index,const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output,
-        std::shared_ptr<const DjiOq101Main10DmaBufInput> next = {}) {
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> next = {},bool asynchronous = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         internal::ScopedGpuImageProcessing gpuImages;
         try {
@@ -427,6 +427,7 @@ public:
             const bool staged = dma_resident_images_enabled_ || dma_ai_worker_ || announced;
             std::unique_ptr<PreparedDmaAiFrame> current;
             bool current_was_prefetched=false;
+            std::shared_ptr<DmaBufCompletion> completion;
             auto validate=[&]() -> Status {
                 if(configuration_.compute_backend!=DjiOq101Main10ComputeBackend::opengl_es ||
                    configuration_.ai_backend!=DjiOq101Main10AiBackend::source || configuration_.high_precision)
@@ -508,10 +509,10 @@ public:
                 auto s=dma_resident_images_enabled_
                     ? gles_session_.renderCpstCylinderGlobalDmaBuf(mesh,source_slave,source_master,
                         product.gles_seam,configuration_.cylinder_width,configuration_.cylinder_height,
-                        cpst,rotation,options,output)
+                        cpst,rotation,options,output,asynchronous?&completion:nullptr)
                     : gles_session_.renderCpstCylinderGlobalDmaBuf(mesh,source_slave,source_master,
                         product.cpu_seam.view(),configuration_.cylinder_width,configuration_.cylinder_height,
-                        cpst,rotation,options,output);
+                        cpst,rotation,options,output,asynchronous?&completion:nullptr);
                 if(!s)return s;return output;
             };
             auto result=processFramePipelineUnlocked<DjiOq101DmaBufFrameResult>(index,true,validate,views,seam,render,
@@ -525,6 +526,7 @@ public:
                     }
                     return std::move(current->geometry);
                 }, !staged);
+            if(result)result.value().completion=std::move(completion);
             return result;
         }catch(const std::exception& e){return failFrameUnlocked(index,Status::error(ErrorCode::io_error,e.what()));}
         catch(...){return failFrameUnlocked(index,Status::error(ErrorCode::io_error,"DMA frame processing raised an unknown exception"));}
@@ -1845,6 +1847,13 @@ Result<DjiOq101DmaBufFrameResult> DjiOq101Main10Stitcher::processDmaBufFrame(
     std::shared_ptr<const DjiOq101Main10DmaBufInput> next) {
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"Stitcher moved");
     return impl_->processDmaBufFrame(index,slave,master,output,std::move(next));
+}
+
+Result<DjiOq101DmaBufFrameResult> DjiOq101Main10Stitcher::submitDmaBufFrame(
+    std::size_t index,const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output,
+    std::shared_ptr<const DjiOq101Main10DmaBufInput> next) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"Stitcher moved");
+    return impl_->processDmaBufFrame(index,slave,master,output,std::move(next),true);
 }
 
 Result<DjiOq101Main10FrameResult> DjiOq101Main10Stitcher::processFrame(

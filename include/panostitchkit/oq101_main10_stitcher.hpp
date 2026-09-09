@@ -150,6 +150,8 @@ struct DjiOq101Main10FrameResult {
 struct DjiOq101DmaBufFrameResult {
     DmaBufImage panorama;
     DjiOq101Main10FrameDiagnostics diagnostics;
+    // Non-null only for submitDmaBufFrame. Wait before consuming panorama.
+    std::shared_ptr<DmaBufCompletion> completion;
 };
 
 // Owns both decoder/allocation leases in OSV stream order. Announcing a frame
@@ -225,6 +227,14 @@ public:
         std::size_t frame_index,const DmaBufImage& slave,const DmaBufImage& master,
         const DmaBufImage& output,
         std::shared_ptr<const DjiOq101Main10DmaBufInput> next);
+
+    // Same ordered algorithm/lookahead contract, but returns a completion for
+    // the final GPU work. Frame leases survive until that completion signals.
+    // Call completion->wait() before RGA/CPU access or input/output reuse.
+    Result<DjiOq101DmaBufFrameResult> submitDmaBufFrame(
+        std::size_t frame_index,const DmaBufImage& slave,const DmaBufImage& master,
+        const DmaBufImage& output,
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> next = {});
 
     // GPU 常驻入口。只允许 initialize(compute_backend=metal) 的实例调用；两眼
     // 必须是同一物理 Metal device 上的 RGBA16Float ShaderRead frame。PanoRect

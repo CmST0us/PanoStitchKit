@@ -443,7 +443,9 @@ Result<Image> GpuComputeSession::readBgra8Frame(const GpuBgra8Frame& image) {
 Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
     const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
     ConstImageView seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
-    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,const DmaBufImage& output) {
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,const DmaBufImage& output,
+    std::shared_ptr<DmaBufCompletion>* completion) {
+    if(completion && *completion)return Status::error(ErrorCode::invalid_argument,"Completion output must be empty");
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s=impl_->requireReadyUnlocked();if(!s)return s;
@@ -461,14 +463,16 @@ Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
     std::size_t ow=output.width,oh=output.height;
     s=internal::validateGpuGlobalRotationDimensions("GLES DMA",w,h,rotation,ow,oh);if(!s)return s;
     if(output.fd==slave.fd || output.fd==master.fd)return Status::error(ErrorCode::invalid_argument,"DMA output aliases input");
-    s=impl_->impl->cylinderGlobalDmaBuf(mesh,slave,master,seam,w,h,cpst,rotation,options,scale,output);
+    s=impl_->impl->cylinderGlobalDmaBuf(mesh,slave,master,seam,w,h,cpst,rotation,options,scale,output,completion);
     if(!s)return impl_->residentFailure(s);return s;
 }
 
 Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
     const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
     const GpuBgra8Frame& seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
-    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,const DmaBufImage& output) {
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,const DmaBufImage& output,
+    std::shared_ptr<DmaBufCompletion>* completion) {
+    if(completion && *completion)return Status::error(ErrorCode::invalid_argument,"Completion output must be empty");
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s=impl_->requireReadyUnlocked();if(!s)return s;
@@ -487,7 +491,7 @@ Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
     std::size_t ow=output.width,oh=output.height;
     s=internal::validateGpuGlobalRotationDimensions("GLES DMA",w,h,rotation,ow,oh);if(!s)return s;
     if(output.fd==slave.fd || output.fd==master.fd)return Status::error(ErrorCode::invalid_argument,"DMA output aliases input");
-    s=impl_->impl->cylinderGlobalDmaBufGpu(mesh,slave,master,seam,w,h,cpst,rotation,options,scale,output);
+    s=impl_->impl->cylinderGlobalDmaBufGpu(mesh,slave,master,seam,w,h,cpst,rotation,options,scale,output,completion);
     if(!s)return impl_->residentFailure(s);return s;
 }
 

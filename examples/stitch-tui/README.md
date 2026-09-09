@@ -35,6 +35,10 @@ RGBA 兼容路线。格式不支持时明确失败，不自动降低分辨率或
 对照测量可追加 `--no-ai-lookahead`，仅关闭下一帧 AI 预取，保留解码和编码
 流水线；追加 `--serial` 则串行运行整条 DMA 链，并关闭 AI 预取。
 两项都支持 TUI 和原生 CLI，启动日志的 `ai_lookahead=0/1` 标明实际选择。
+`--async-gpu` 是可选的 GPU fence 路线，默认关闭。它让编码线程在 RGA 前
+等待最终渲染，拼接线程可以继续提交下一帧。原生 MPP 帧保持引用到 fence
+完成，RGA 输入槽在改写前等待；输出槽在编码结束后复用。日志单列
+`gpu_wait_seconds`，不计入 RGA 转换时间。它不改变算法、分辨率或帧数。
 构建依赖及板上实测见 [Rock 5B 部署记录](../../docs/rock5b-deployment.md)。
 
 NN 默认示例使用板上生成的 RKNN FP16 模型。无 RKNN 的构建可显式改为

@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <thread>
 #include <vector>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
@@ -633,6 +634,17 @@ void pipeline(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair&
         check(reference.renderCpstCylinderGlobalDmaBuf(geometry,slaves[frame]->image,masters[frame]->image,
             rendered.view(),width,fullHeight,overlap.compensation.cylinder_cpst,rotation,options,referenceOutput.image));
         const auto cylinderDifference=compare(referenceOutput.read(),output.read(),1,"GPU seam orientation in Cylinder/global");
+        const auto synchronous=output.read();
+        std::shared_ptr<DmaBufCompletion> completion;
+        check(resident.renderCpstCylinderGlobalDmaBuf(geometry,slaves[frame]->image,masters[frame]->image,
+            overlap.image,width,fullHeight,overlap.compensation.cylinder_cpst,rotation,options,output.image,&completion));
+        require(bool(completion),"Resident DMA submission returned no completion");
+        Status waited;std::thread consumer([&]{waited=completion->wait();});consumer.join();check(waited);
+        compare(synchronous,output.read(),0,"Resident asynchronous Cylinder/global");
+        auto occupied=resident.renderCpstCylinderGlobalDmaBuf(geometry,slaves[frame]->image,masters[frame]->image,
+            overlap.image,width,fullHeight,overlap.compensation.cylinder_cpst,rotation,options,output.image,&completion);
+        require(!occupied && occupied.code==ErrorCode::invalid_argument,"Occupied completion was overwritten");
+        check(completion->wait());
         require(reference.transferCounters().cylinder_seam_bgra8_upload_count>0,"Legacy seam upload counter is inactive");
         if(!frame) {
             const auto before=referenceOutput.read();
@@ -727,6 +739,55 @@ DjiPisFlowAiSepCpstPayload identityCpst() {
     for(auto* values:{&result.y00,&result.cr00,&result.cb00,&result.y01,&result.cr01,&result.cb01,
                      &result.mean_gray00,&result.mean_gray01})values->assign(width,1.f);
     check(result.validate());return result;
+}
+void asynchronousDma(const DjiEisDualCameraCpuMesh& geometry) {
+    AllocationCacheScope enabled;
+    MappedDma master(width,fullHeight),slave(width,fullHeight),reference(width,fullHeight);
+    master.pattern(0,0);slave.pattern(1,0);
+    auto seamImage=take(Image::allocate(width,rows,PixelFormat::bgra8));
+    std::fill(seamImage.pixels.begin(),seamImage.pixels.end(),123);
+    const auto cpst=identityCpst();DjiEisCpuCylinderOptions options;options.stitch_width=float(rows)/fullHeight;
+    DjiEisGlobalRotation3 rotation;const float angle=.27f;
+    rotation.values={std::cos(angle),-std::sin(angle),0,std::sin(angle),std::cos(angle),0,0,0,1};
+    GpuComputeSession session;initialize(session);
+    check(session.renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seamImage.view(),width,fullHeight,
+        cpst,rotation,options,reference.image));
+    const auto expected=reference.read();
+    // Exceed the completion pool and per-role DMA import cache. Keep all
+    // public completions, release frame descriptors immediately after submit.
+    std::vector<std::unique_ptr<MappedDma>> outputs;
+    std::vector<std::shared_ptr<DmaBufCompletion>> completions;
+    std::vector<std::weak_ptr<void>> leases;
+    for(unsigned i=0;i<29;++i){
+        outputs.push_back(std::make_unique<MappedDma>(width,fullHeight));
+        auto m=trackedDma(master.image),s=trackedDma(slave.image),out=trackedDma(outputs.back()->image);
+        std::shared_ptr<DmaBufCompletion> done;
+        check(session.renderCpstCylinderGlobalDmaBuf(geometry,s.image,m.image,seamImage.view(),width,fullHeight,
+            cpst,rotation,options,out.image,&done));
+        require(bool(done),"CPU-seam DMA submission returned no completion");
+        leases.insert(leases.end(),{m.frame_lease,s.frame_lease,out.frame_lease});
+        m.release();s.release();out.release();completions.push_back(std::move(done));
+    }
+    // Reset must drain submitted work while the independent sync_file handles
+    // remain usable by two consumers without a current EGL context.
+    session.reset();
+    Status first,second;
+    std::thread a([&]{for(const auto& c:completions){first=c->wait();if(!first)break;}});
+    std::thread b([&]{for(const auto& c:completions){second=c->wait();if(!second)break;}});
+    a.join();b.join();check(first);check(second);
+    for(const auto& output:outputs)compare(expected,output->read(),0,"asynchronous output after reset/cache pressure");
+    for(const auto& lease:leases)require(lease.expired(),"Completed asynchronous frame lease remained retained");
+    // Reuse after explicit completion and drop the caller's completion before
+    // destruction; the session still owns its bounded in-flight submissions.
+    {
+        GpuComputeSession scoped;initialize(scoped);
+        std::shared_ptr<DmaBufCompletion> dropped;
+        check(scoped.renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seamImage.view(),width,fullHeight,
+            cpst,rotation,options,outputs.front()->image,&dropped));
+        dropped.reset();
+    }
+    compare(expected,outputs.front()->read(),0,"dropped completion after session destruction");
+    std::cout<<"passed=async_fences_29_frames_two_consumers_reset_destruction_exact\n";
 }
 void allocationReuse(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask) {
     AllocationCacheScope enabled;
@@ -864,6 +925,7 @@ int main(int argc,char** argv) try {
         splitOverlap(geometry,mask,{&master0,&master1},{&slave0,&slave1});
         lifetime(geometry,mask,master0,slave0);
         allocationReuse(geometry,mask);
+        asynchronousDma(geometry);
         allocationPressure();
         partialImportFailure(geometry,mask,master0,slave0);
         parallelAlphaScans();

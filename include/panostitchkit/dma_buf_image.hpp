@@ -4,6 +4,16 @@
 #include <memory>
 namespace panostitchkit {
 enum class DmaBufPixelFormat { rgba8, nv12, nv15 };
+// Completion returned by explicit asynchronous GPU submissions. wait() is
+// thread-safe and needs no GPU context. Its last owner waits before releasing
+// frame leases. Consumers must wait successfully before reading/recycling the
+// output or reusing the input allocations; retaining this object alone does
+// not order another device's accesses.
+class DmaBufCompletion {
+public:
+    virtual ~DmaBufCompletion() = default;
+    virtual Status wait() const = 0;
+};
 // Single linear DMA-BUF. NV15 packs four 10-bit components into five bytes.
 // The lease keeps the allocator/decoder buffer alive; fd is borrowed. A caller
 // must finish all device work before modifying/recycling the same allocation.
