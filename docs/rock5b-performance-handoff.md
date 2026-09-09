@@ -661,3 +661,66 @@ hash `40380199...c35c`。本轮合计 21 份测试视频、322,545,315 字节自
 确认没有打开的文件句柄后删除这三个路径，共 31 个文件、567,163,045 字节。
 逐文件依据保存在本机 `build/cleanup/2026-09-10-local-staging.json`。
 板上离线安装包、运行库和虚拟环境继续保留；当前 SDK 构建不引用这些临时路径。
+
+### 固定 mask 与实际等待位置（2026-09-10）
+
+新增 `PSK_PROFILE=1` 分段：`pano_masks`、`pano_mesh_targets`、
+`pano_draw_setup` 和 `pano_draw_submit`，关闭时不采样时钟。50 帧中排除
+首次上传后，两张 mask 的内容比较平均为 2.905 ms。临时引入与 Metal
+类似的固定资源缓存，比较降到 0.0066 ms，整个 `dma_pano_rect` 从
+4.198 降到 1.108 ms；但 `dma_prepare` 从 10.521 增到 13.565 ms。
+GPU 图像读回等待基本抵消了减少的 CPU 比较时间。
+
+缓存开、关、开的完整 455 帧导出为 13.206、13.219、13.299 秒，墙钟为
+13.423、13.436、13.498 秒，均保持原快速路径 hash。缓存接口的 16 组
+资源切换、普通调用原地修改、尺寸变化、非法输入与 reset 对照通过，
+但整片没有稳定收益，已撤回该 API、缓存代码和相关测试，仅保留分段计时。
+Mac SDK 和初始化契约重新构建通过。与单核 INT8 及补偿并行组合的五次
+50 帧对照也未提速：补偿并行耗时 1.924–1.993 秒，对照 1.717–1.722 秒，
+所有 INT8 文件 hash 相同。继续保持 `PSK_COMPENSATION_LOOKAHEAD` 默认关闭。
+
+本轮异步 GPU timestamp 只取得前 128 个区间，池满丢弃 822 个；直接网格
+区间报告约 0.011 ms，而两个 pack 区间包含较大等待。该驱动的批次归属
+使这些区间不能用于断言纯 shader 耗时，也不能据此排除最终投影瓶颈。
+日志 `*-pano-gpu-profile-*/export.log`。后续独立 GPU 测量用已完成的绘制
+墙钟，并明确与整片导出速度区分。
+
+### MPP AFBC 10-bit 到 EGL 的实际能力验证
+
+板上 Mesa 25.2.8 宣告支持 `DRM_FORMAT_YUV420_10BIT`（YU10），modifier
+`0x0800000000000041`，仅供 external texture。不是只有普通 NV15 才能导入。
+查询程序的临时源码和二进制已删除，记录为
+`build/benchmarks/afbc-egl-capability-a_li0fdl/`。
+
+新增可选手动工具，直接使用 MPP 和公开 EGL API，不改变 SDK 解码默认值：
+
+```sh
+cmake --build build/linux --target pano_probe_mpp_afbc
+build/linux/pano_probe_mpp_afbc /home/flange/test.OSV 0 3
+build/linux/pano_probe_mpp_afbc /home/flange/test.OSV 1 3
+```
+
+工具分别用 linear 与 AFBC 模式解码相同的调用者素材包，保留解码帧直至
+GPU 消费完成，再比较全尺寸 3840×3840 RGBA。范围限每路 1–8 帧、最大
+4096×4096；不写视频、图像或原始帧文件。返回成功表示解码/导入/采样完成，
+`byte_equivalent` 单独报告；加 `--require-exact` 才以逐字节相等作为退出门槛。
+
+真实 HEVC AFBC 帧布局为 stride 4800×3856、可见 3840×3840、偏移 (0,4)。
+使用单平面 YU10 和 AFBC sparse 16×16，pitch 为 MPP 字节行步长的 3/2，
+按存储高度导入并在采样时加上 4 行偏移，避免 RGA 解压或 CPU 原图拷贝。
+布局依据为 [FFmpeg Rockchip 的导出实现](https://github.com/nyanmisaka/ffmpeg-rockchip/blob/master/libavcodec/rkmppdec.c)
+和 [MPP HEVC 的帧布局设置](https://github.com/rockchip-linux/mpp/blob/develop/mpp/codec/dec/h265/h265d_dpb.c)，
+同时核对了本机对应公开源码；没有照搬旧 Wiki 中关于 Mesa 不支持 AFBC 的结论。
+
+两路各三帧均完成采样。第一路 RGB 最大码差 6、PSNR 81.66 dB，第二路
+最大码差 22、PSNR 71.42 dB；各约 2.42 万个 RGB 分量不同，alpha 均为 255。
+这表明裁剪/导入路径可用，尚非逐位等价。每帧预热后做 10 次完整 GPU 绘制，
+两种存储方式都约 2.7 ms；该测量不含解码、导入和读回，不证明 AFBC 已提速。
+日志 `afbc-probe-eye{0,1}-final.log`。下一步将压缩布局及其裁剪信息显式接入
+SDK，再在完整 MPP/GLES/NN/RGA 流水线中测量；当前未宣称 AFBC 拼接交付或实时达标。
+
+最终严格模式对第一路一帧按预期返回差异错误，正常能力模式两路各三帧完成。
+默认 NV15 生产路径重新导出 50 帧，仍符合原快速成片 hash。本轮 12 份
+测速视频、167,663,150 字节均已自动删除；AFBC 原图比较仅在内存中进行。
+无测速临时目录残留，原 OSV、FP16/INT8 模型 hash 未变，板上仍约 17 GiB
+可用。汇总为 `build/benchmarks/pano-profile-afbc-cleanup-summary.json`。
