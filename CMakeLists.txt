@@ -424,6 +424,11 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
                 "${PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR}" "${PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR}")
             target_link_libraries(pano_probe_gles_edge_statistics PRIVATE PanoStitchKit::panostitchkit
                 "${PANOSTITCHKIT_PROBE_EGL_LIBRARY}" "${PANOSTITCHKIT_PROBE_GLES_LIBRARY}")
+            add_executable(pano_probe_gles_ordinary_statistics EXCLUDE_FROM_ALL tools/probe_gles_ordinary_statistics.cpp)
+            target_include_directories(pano_probe_gles_ordinary_statistics PRIVATE
+                "${PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR}" "${PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR}")
+            target_link_libraries(pano_probe_gles_ordinary_statistics PRIVATE PanoStitchKit::panostitchkit
+                "${PANOSTITCHKIT_PROBE_EGL_LIBRARY}" "${PANOSTITCHKIT_PROBE_GLES_LIBRARY}")
         endif()
         if((PANOSTITCHKIT_RGA_INCLUDE_DIR AND PANOSTITCHKIT_RGA_LIBRARY)
            OR (PANOSTITCHKIT_MPP_INCLUDE_DIR AND PANOSTITCHKIT_MPP_LIBRARY))

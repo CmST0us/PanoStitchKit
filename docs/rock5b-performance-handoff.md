@@ -1033,3 +1033,83 @@ python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
 素材、两份 RKNN 模型和代表成片 hash 未变，录屏服务仍运行，板上约
 18.68 GB 可用。日志及汇总保存在本地和板上的
 `build/benchmarks/gpu-edge-integration-summary.json`，不保留新的测量成片。
+
+### GPU 边缘统计后的 NPU 组合与普通补偿探针（2026-09-10）
+
+在 `420aa75` 上保持 AFBC / async / direct mesh / GPU edge / seam960，
+重新交错测量完整 3840×1920、50 fps、455 帧素材：
+
+| NN 输入 | 第 1 轮（秒） | 第 2 轮（秒） | 均值（秒） |
+| --- | --- | --- | --- |
+| FP16 模型，普通输入，core7 | 11.814859 | 11.967990 | 11.891425 |
+| FP16 模型，原生输入，core7 | 12.303539 | 12.306254 | 12.304897 |
+| 实验 INT8 模型，core1 | 11.705458 | 11.653798 | 11.679628 |
+
+原生输入约慢 3.5%，仍默认关闭。FP16 两种输入的成片 hash 全部保持
+`93561707...1586b9`；INT8 两次全片 hash 相同，为
+`fe1c6e80d3799d72c87450c17be9fcaeec30daf56c774b92a614a4a80fa0f444`，
+但它与 FP16 算法结果不同，约 1.8% 的时间缩短不作为精度验收或默认切换依据。
+记录 `build/benchmarks/*-edge-npu-full-*/`。这里的文件验证为流元数据与 hash，
+没有新增 INT8 画质或逐帧解码验收。
+
+50 帧诊断去掉前两帧后，原生输入把 `ai_model` 从 16.508 降至 11.054 ms，
+但 `dma_prepare` 9.451 → 10.606 ms、`ai_postprocess` 2.963 → 5.167 ms、
+`resident_statistics` 5.115 → 6.538 ms；各区间含重叠和等待，不相加。
+原生输入再叠加补偿 lookahead 的短测为 2.023 秒，未据此推广到默认调度。
+普通补偿的 CPU histogram/color 在普通 FP16 诊断中约 1.482 / 0.956 ms，
+因此下一步继续减少它们与 GPU 常驻图像之间的传输和采集工作。
+
+新增手动目标 `pano_probe_gles_ordinary_statistics`，只生成图像和元数据，不读
+OSV、模型或私人捕获；不写图像/视频，不进入默认构建。需要 EGL/GLES，
+无需 MPP/RGA。Mac SDK 重新配置及构建通过，生产 SDK 算法和默认配置未变。
+
+```sh
+cmake --build build/linux --target pano_probe_gles_ordinary_statistics -j4
+build/linux/pano_probe_gles_ordinary_statistics
+```
+
+探针将 ordinary histogram 与颜色统计放到 GLES，分四步：有效列计数、
+直方图/比较 mask、颜色候选、紧凑打包及整数直方图归并。颜色候选分别按
+比较 mask 采集，或在 overlap > .95 时接受整列；均保留原来的逐 y 次序和
+每步 FP16 累积。未来 CPU gray/block 分析只需按列选择已有候选，可避免把
+metadata 再上传给 GPU，也可省去 CPU 统计小图和比较 mask 的读取。此轮
+只验证采集算法，尚未把该候选接口接入 SDK 的补偿状态机或成片路径。
+
+高度查表保留 CPU 的阈值半精度舍入和 overlap 判定。匹配判据中的三次
+half 除法比较改为与精确舍入中点的比较，并保留偶数尾数的 tie 规则。
+对所有正有限 binary16 分母逐个检查临界点附近的 half 分子及两端值，
+663,226 个判据与 CPU float 除法后 half 舍入一致；分子方向的两个判据均
+单调，因此该检查覆盖可能改变真假结果的边界。没有采用近似 reciprocal。
+GPU 初始化还核对两眼四通道的全部 256 个 UNORM8 值，共 2,048 项，要求
+float 读取逐位等于 CPU byte/255，匹配 histogram 的 half 与 color 的 float
+两种读取精度。其他驱动若不满足该条件，探针明确失败，不放宽容差。
+
+168 组生成输入同时核对完整结果和紧凑结果：RGBA/BGRA、奇数 padding、
+行翻转、宽 1/33/65/1919/1920、高 1/7/64/146/384、四种 alpha/灰度图案、
+阈值对 0/0、.18/.22、1/1、1/0，以及两眼分别扫过 0..146 / 0..384 每个
+重叠高度。有效列、matches、比较 mask、灰度和 bin、两种颜色候选的全部
+counts/Y/Cr/Cb 均逐位匹配独立 CPU 函数。紧凑 bin 还匹配原 CPU reduce，
+包括宽不足 64、奇数 block 和最后一块的余数。
+
+1920×146 BGRA8、CPU/GPU 交错十次热样本的最终中位时间（毫秒）：
+
+| 图案 | CPU histogram + 一种 color | GPU histogram + 两种 color + 紧凑读回 |
+| --- | --- | --- |
+| 全有效 alpha | 4.320 | 3.123 |
+| 带 alpha 边界 | 2.416 | 2.414 |
+
+最终紧凑读回 311,808 字节，解包约 0.31 ms；相比最初读回 668,160 字节，
+少 356,352 字节。完整比较 mask 仅用于验证，正常探针计时保留在 GPU。
+计时不含纹理上传、shader/context 和高度表建立，也不含 CPU gray/block/
+solver；两种路径均假设这些状态分析在采集后另行执行。GPU 逐阶段强制同步
+诊断约为 alpha .245、histogram 1.097、color 1.089、pack/reduce .175 ms，
+只用于定位，不能把该串行诊断当作整片正常调度耗时。边界图案尚无确定的
+局部收益，更不能从该探针宣称新的整片加速或实时达标。
+
+本轮 10 份测量视频共 278,195,681 字节全部自动删除；一次 INT8 命令参数
+误写在解析阶段退出，已改用 `--rknn-int8-model` 重跑，失败日志保留但不计入
+性能样本。新探针二进制和目标文件共 359,984 字节在核对无打开句柄后移除。
+没有 `.work-*` 残留，素材、模型和代表成片 hash 未变，两项录屏服务仍运行，
+板上约 18.68 GB 可用。保留小日志、指标和源码快照；汇总为本地及板上的
+`build/benchmarks/ordinary-gpu-summary.json`。下一步是接入常驻统计纹理和
+ordinary CPU 状态分析，验证整片 hash、生命周期及实际导出收益。
