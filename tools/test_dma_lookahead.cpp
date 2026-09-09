@@ -199,12 +199,13 @@ void checkReleased(const TrackedAnnouncement& item,const char* operation) {
 } // namespace
 
 int main(int argc,char** argv) try {
-    require(argc>=2,"Usage: pano_test_dma_lookahead input.OSV --resources snapshot --rknn-model file [--width 3840] [--seam-width 960]");
-    std::string resources,model;bool asynchronous=false;
+    require(argc>=2,"Usage: pano_test_dma_lookahead input.OSV --resources snapshot --rknn-model file [--int8] [--async-gpu] [--width 3840] [--seam-width 960]");
+    std::string resources,model;bool asynchronous=false,quantized=false;
     std::size_t width=3840,seamWidth=960;
     for(int at=2;at<argc;++at) {
         const std::string option=argv[at];
         if(option=="--async-gpu"){asynchronous=true;continue;}
+        if(option=="--int8"){quantized=true;continue;}
         require(at+1<argc,"Missing value for "+option);
         const std::string value=argv[++at];
         if(option=="--resources")resources=std::filesystem::absolute(value).string();
@@ -216,6 +217,7 @@ int main(int argc,char** argv) try {
     require(!resources.empty() && !model.empty(),"--resources and --rknn-model are required");
     require(width>=4 && width<=7680 && width%4==0,"Output width must be a multiple of four in 4..7680");
     auto fixture=load(argv[1],resources,model,width,seamWidth);
+    if(quantized)fixture.options.ordinary_inference_backend=DjiAiInferenceBackend::rknn_int8;
     fixture.asynchronous=asynchronous;
     std::cout<<"transfer_expectation="<<(residentImagesEnabled()?"resident_zero_overlap_transfers":"legacy_measured_overlap_transfers")<<'\n';
     DjiOq101Main10Stitcher stitcher;

@@ -90,6 +90,15 @@ class StitchTests(unittest.TestCase):
         self.run_export()
         self.assertEqual(self.args.output.read_bytes(), b"mp4")
 
+    def test_int8_model_is_explicit_and_preserves_path(self):
+        self.args.rknn_int8_model = self.root / "calibrated int8.rknn"
+        self.renderer("assert '--rknn-model' not in sys.argv\n"
+                      "assert sys.argv[sys.argv.index('--rknn-int8-model')+1].endswith('calibrated int8.rknn')\n"
+                      "Path(sys.argv[2]).write_bytes(b'mp4')\n")
+        self.run_export()
+        self.assertEqual(self.args.output.read_bytes(), b"mp4")
+        self.assertFalse(list(self.root.glob('.panostitch-*')))
+
     def test_no_clobber_on_output_race(self):
         self.args.output.write_bytes(b"other writer")
         self.renderer("Path(sys.argv[2]).write_bytes(b'mp4')\n")

@@ -73,6 +73,9 @@ bool DjiPisFlowAiCoreMlModel::ready() const noexcept { return impl_ && impl_->mo
 Status DjiPisFlowAiCoreMlModel::initializeRknn(const std::string&) {
     return Status::error(ErrorCode::unsupported,"RKNN is available only on the Linux RK3588 backend");
 }
+Status DjiPisFlowAiCoreMlModel::initializeRknnInt8(const std::string&) {
+    reset();return Status::error(ErrorCode::unsupported,"RKNN is available only on the Linux RK3588 backend");
+}
 Status DjiPisFlowAiCoreMlModel::initializeMnn(const std::string&,bool) {
     reset();return Status::error(ErrorCode::unsupported,"Ordinary MNN inference is available on Linux builds only");
 }

@@ -32,6 +32,14 @@ void testOrdinaryInferenceSelection() {
     options.high_precision=false;options.input_width=options.input_height=3840;
     stitcher.reset();status=stitcher.initialize({},options);
     require(!status && status.message.find("resource_root")!=std::string::npos,"Valid GLES option did not reach ordinary resource validation");
+    for(auto backend:{DjiAiInferenceBackend::rknn_fp16,DjiAiInferenceBackend::rknn_int8}){
+        options.ordinary_inference_backend=backend;stitcher.reset();status=stitcher.initialize({},options);
+        require(!status && status.code==ErrorCode::invalid_argument && status.message.find("ordinary_rknn_model")!=std::string::npos,
+                "RKNN precision selection ignored a missing model");
+        options.high_precision=true;stitcher.reset();status=stitcher.initialize({},options);
+        require(!status && status.code==ErrorCode::unsupported,"RKNN selected for high precision pipeline");
+        options.high_precision=false;
+    }
 }
 
 void testHighPrecisionBackendSelection() {

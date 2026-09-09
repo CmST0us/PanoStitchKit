@@ -34,15 +34,24 @@ void same(const DjiPisFlowAiCoreMlOutput& a,const DjiPisFlowAiCoreMlOutput& b,co
 }
 }
 int main(int argc,char** argv)try {
-    require(argc==2,"Usage: test_rknn_native_input model.rknn");Environment environment;
+    require(argc==2 || (argc==3 && std::string(argv[2])=="--int8"),"Usage: test_rknn_native_input model.rknn [--int8]");Environment environment;
+    const bool quantized=argc==3;
     internal::OrdinaryRknnModel reference,native;
-    setenv("PSK_RKNN_NATIVE_INPUT","0",1);check(reference.initialize(argv[1]));
-    setenv("PSK_RKNN_NATIVE_INPUT","1",1);check(native.initialize(argv[1]));
+    setenv("PSK_RKNN_NATIVE_INPUT","0",1);
+    require(!reference.initialize(argv[1],!quantized) && !reference.ready(),"Wrong model precision accepted");
+    check(reference.initialize(argv[1],quantized));
+    setenv("PSK_RKNN_NATIVE_INPUT","1",1);
+    if(quantized){require(!native.initialize(argv[1],true) && !native.ready(),"INT8 accepted native FP16 binding");setenv("PSK_RKNN_NATIVE_INPUT","0",1);}
+    check(native.initialize(argv[1],quantized));
     std::array<std::vector<float>,2> generic;
     for(auto& input:generic)input.resize(3*96*960);
     for(unsigned trial=0;trial<8;++trial){
         auto images=makeImages(trial);const auto saved=images;
         const auto expected=take(reference.predictImages(images[0].view(),images[1].view()));
+        if(quantized){
+            auto a=take(packDjiAiCoreMlInput(images[0].view())),b=take(packDjiAiCoreMlInput(images[1].view()));
+            same(expected,take(reference.predict(a,b)),"UINT8 image packing differs from FP32 API");
+        }
         same(expected,take(native.predictImages(images[0].view(),images[1].view())),"Native image output differs");
         for(unsigned eye=0;eye<2;++eye)for(std::size_t n=0;n<generic[eye].size();++n)
             generic[eye][n]=float((n*17+eye*23+trial*29)%4081)/16.f;
@@ -60,7 +69,7 @@ int main(int argc,char** argv)try {
     native.reset();require(!native.ready(),"Reset retained model");
     const auto images=makeImages(5);
     require(!native.predictImages(images[0].view(),images[1].view()),"Prediction after reset succeeded");
-    check(native.initialize(argv[1]));
+    check(native.initialize(argv[1],quantized));
     same(take(reference.predictImages(images[0].view(),images[1].view())),take(native.predictImages(images[0].view(),images[1].view())),"Reset replay differs");
-    std::cout<<"passed=native_RKNN_images_mixed_float_API_padding_invalid_reset\n";return 0;
+    std::cout<<"passed="<<(quantized?"quantized_uint8":"native_fp16")<<"_RKNN_images_mixed_float_API_padding_invalid_reset\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

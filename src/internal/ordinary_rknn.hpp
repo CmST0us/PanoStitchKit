@@ -18,6 +18,7 @@ namespace panostitchkit::internal {
 // RKNN converts float32 host inputs to the model's FP16 tensors and returns
 // logical NCHW FP16 outputs directly. Tensor transfers remain separate from
 // the video DMA-BUF path.
+// Explicit INT8 mode instead packs image bytes and dequantizes output to half.
 class OrdinaryRknnModel {
     static constexpr std::size_t input_elements=3U*96U*960U;
     static constexpr std::size_t output_elements=2U*48U*480U;
@@ -30,9 +31,12 @@ class OrdinaryRknnModel {
         std::array<std::uint32_t,2> input_index{},output_index{};
         std::array<rknn_tensor_format,2> input_format{};
         std::array<std::vector<float>,2> input_host;
+        std::array<std::vector<std::uint8_t>,2> input_bytes;
+        std::array<std::vector<float>,2> output_host;
         std::array<rknn_tensor_attr,2> native_attr{};
         std::array<rknn_tensor_mem*,2> native_input{};
         bool native_images=false;
+        bool quantized=false;
         ~Context(){if(initialized){
             for(auto* input:native_input)if(input)rknn_destroy_mem(handle,input);
             rknn_destroy(handle);
@@ -65,11 +69,15 @@ class OrdinaryRknnModel {
                 return Status::error(ErrorCode::invalid_format,std::string("Ordinary RKNN tensor layout/geometry differs for ")+names[slot]);
             // RKNN 2.3.2 can report identity AFFINE metadata even for a model
             // built with do_quantization=False. Accept only that exact FP16
-            // identity; a nontrivial quantizer or integer tensor is rejected.
+            // identity in FP16 mode; a quantizer or integer tensor is rejected
+            // unless the caller explicitly selects the separate INT8 mode.
             const bool unquantized=attr.qnt_type==RKNN_TENSOR_QNT_NONE||
                 (attr.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC&&attr.zp==0&&attr.scale==1.f);
-            if(attr.type!=RKNN_TENSOR_FLOAT16||!unquantized||attr.size!=elements*sizeof(std::uint16_t))
-                return Status::error(ErrorCode::unsupported,std::string("Ordinary RKNN requires unquantized FP16 tensor ")+names[slot]);
+            const bool affine_int8=attr.type==RKNN_TENSOR_INT8 && attr.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC &&
+                std::isfinite(attr.scale) && attr.scale>0 && attr.zp>=-128 && attr.zp<=127 && attr.size==elements;
+            if(context.quantized?!affine_int8:(attr.type!=RKNN_TENSOR_FLOAT16||!unquantized||attr.size!=elements*sizeof(std::uint16_t)))
+                return Status::error(ErrorCode::unsupported,std::string(context.quantized?
+                    "Experimental RKNN requires affine INT8 tensor ":"Ordinary RKNN requires unquantized FP16 tensor ")+names[slot]);
             found[slot]=true;mapping[slot]=index;
             if(!output)context.input_format[slot]=attr.fmt;
         }
@@ -101,7 +109,7 @@ class OrdinaryRknnModel {
 public:
     bool ready() const noexcept{return bool(context_);}
     void reset() noexcept{context_.reset();}
-    Status initialize(const std::string& file){
+    Status initialize(const std::string& file,bool quantized=false){
         try {
             auto core_mask=RKNN_NPU_CORE_0_1_2;const char* core_name="0_1_2";
             if(const auto* value=std::getenv("PSK_RKNN_CORE_MASK")){
@@ -117,6 +125,7 @@ public:
             if(size==0||size>max_model_bytes)
                 return Status::error(ErrorCode::invalid_format,"RKNN model must contain 1..268435456 bytes");
             auto candidate=std::make_unique<Context>();
+            candidate->quantized=quantized;
             candidate->model.resize(static_cast<std::size_t>(size));
             std::ifstream stream(file,std::ios::binary);
             if(!stream.read(reinterpret_cast<char*>(candidate->model.data()),static_cast<std::streamsize>(size))||
@@ -139,14 +148,21 @@ public:
                 return Status::error(ErrorCode::invalid_format,"Ordinary RKNN model must have two inputs and two outputs");
             for(bool output:{false,true}){auto status=validateTensors(*candidate,output);if(!status)return status;}
             for(auto& host:candidate->input_host)host.resize(input_elements);
+            if(quantized){
+                for(auto& host:candidate->input_bytes)host.resize(input_elements);
+                for(auto& host:candidate->output_host)host.resize(output_elements);
+            }
             const char* native=std::getenv("PSK_RKNN_NATIVE_INPUT");
             if(native && !std::strcmp(native,"1")){
+                if(quantized)return Status::error(ErrorCode::unsupported,"PSK_RKNN_NATIVE_INPUT selects FP16 only; INT8 images use UINT8 input conversion");
                 auto status=initializeNativeInputs(*candidate);if(!status)return status;
             }
-            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=%s model_io=fp16 image_input=%s generic_input=fp32 host_output=fp16 input_format=%s/%s\n",
+            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=%s model_io=%s image_input=%s generic_input=fp32 host_output=%s input_format=%s/%s\n",
                          int(sizeof(version.api_version)),version.api_version,int(sizeof(version.drv_version)),version.drv_version,
                          core_name,
-                         candidate->native_images?"native_fp16_bound":"fp32",
+                         quantized?"int8_experimental":"fp16",
+                         quantized?"uint8":candidate->native_images?"native_fp16_bound":"fp32",
+                         quantized?"fp32_to_half":"fp16",
                          get_format_string(candidate->input_format[0]),get_format_string(candidate->input_format[1]));
             context_=std::move(candidate);
             return Status::success();
@@ -194,6 +210,7 @@ public:
                 return Status::error(ErrorCode::invalid_argument,"Model packing requires a 960x96 RGBA8/BGRA8 image");
         }
         if(context_->native_images)return predictNativeImages(images);
+        if(context_->quantized)return predictByteImages(images);
         // Preserve the existing UNORM8 read followed by scaling, including
         // each float rounding boundary. Cache the 256 possible results rather
         // than recomputing them for every pixel in every frame.
@@ -232,6 +249,24 @@ public:
         return infer(&inputs);
     }
 private:
+    Result<DjiPisFlowAiCoreMlOutput> predictByteImages(const std::array<ConstImageView,2>& images){
+        auto& context=*context_;std::array<rknn_input,2> inputs{};
+        for(unsigned slot=0;slot<2;++slot){
+            const auto& image=images[slot];const unsigned red=image.format==PixelFormat::bgra8?2:0;
+            const bool nhwc=context.input_format[slot]==RKNN_TENSOR_NHWC;
+            const auto pixel_stride=nhwc?3u:1u,channel_stride=nhwc?1u:unsigned(input_elements/3);
+            auto* target=context.input_bytes[slot].data();
+            for(std::size_t y=0;y<96;++y)for(std::size_t x=0;x<960;++x){
+                const auto* pixel=image.data+y*image.row_stride+x*4;auto* packed=target+(y*960+x)*pixel_stride;
+                const bool valid=pixel[3]>127;
+                packed[0]=valid?pixel[red]:0;packed[channel_stride]=valid?pixel[1]:0;packed[channel_stride*2]=valid?pixel[2-red]:0;
+            }
+            const auto index=context.input_index[slot];auto& input=inputs[index];
+            input.index=index;input.buf=target;input.size=input_elements;
+            input.type=RKNN_TENSOR_UINT8;input.fmt=context.input_format[slot];input.pass_through=0;
+        }
+        return infer(&inputs);
+    }
     Result<DjiPisFlowAiCoreMlOutput> predictNativeImages(const std::array<ConstImageView,2>& images){
         static const auto unorm_half=[] {
             std::array<std::uint16_t,256> table{};
@@ -282,6 +317,9 @@ private:
             // and avoid a FP16 -> FP32 -> FP16 round trip.
             output.index=index;output.want_float=0;output.is_prealloc=1;
             output.buf=packed.data();output.size=static_cast<std::uint32_t>(output_elements*sizeof(std::uint16_t));
+            if(context.quantized){
+                output.want_float=1;output.buf=context.output_host[slot].data();output.size=output_elements*sizeof(float);
+            }
         }
         code=rknn_outputs_get(context.handle,outputs.size(),outputs.data(),nullptr);
         if(code!=RKNN_SUCC)return failure("output transfer",code);
@@ -292,9 +330,16 @@ private:
         } lease{context.handle,outputs};
         for(unsigned slot=0;slot<2;++slot){
             const auto& output=outputs[context.output_index[slot]];
-            const auto& packed=result.half_bits[slot];
-            if(output.buf!=packed.data()||output.size!=output_elements*sizeof(std::uint16_t))
+            auto& packed=result.half_bits[slot];
+            const void* expected=context.quantized?static_cast<void*>(context.output_host[slot].data()):packed.data();
+            if(output.buf!=expected||output.size!=output_elements*(context.quantized?sizeof(float):sizeof(std::uint16_t)))
                 return Status::error(ErrorCode::invalid_format,"RKNN returned an unexpected preallocated output buffer");
+            if(context.quantized)for(std::size_t at=0;at<output_elements;++at){
+                const float value=context.output_host[slot][at];
+                if(!std::isfinite(value)||std::abs(value)>65504.f)
+                    return Status::error(ErrorCode::invalid_format,"RKNN dequantized output is nonfinite or exceeds half range");
+                packed[at]=encodeIeee754Binary16(value);
+            }
             for(std::uint16_t bits:packed)
                 if((bits&0x7c00U)==0x7c00U)
                     return Status::error(ErrorCode::invalid_format,"RKNN output contains nonfinite half values");

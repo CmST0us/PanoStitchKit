@@ -117,6 +117,8 @@ def export(args, screen=None):
             command += ["--mnn-model", str(args.mnn_model)]
         if getattr(args, "rknn_model", None):
             command += ["--rknn-model", str(args.rknn_model)]
+        if getattr(args, "rknn_int8_model", None):
+            command += ["--rknn-int8-model", str(args.rknn_int8_model)]
         if getattr(args, "seam_width", None):
             command += ["--seam-width", str(args.seam_width)]
         messages = queue.Queue(maxsize=256)
@@ -203,6 +205,7 @@ def arguments(argv=None):
     parser.add_argument("--nn-native-float", action="store_true", help="Linux GPU 原生浮点推理；优先速度，尚未完成精度验收")
     parser.add_argument("--mnn-model", type=Path, help="Linux 完整普通 MNN 模型文件")
     parser.add_argument("--rknn-model", type=Path, help="RK3588 NPU 的普通 FP16 RKNN 模型文件")
+    parser.add_argument("--rknn-int8-model", type=Path, help="实验：经过校准的完整 INT8 RKNN 模型；改变 NN 数值精度")
     parser.add_argument("--seam-width", type=int, choices=[960, 1920, 3840, 7680], help="Linux AI 重叠区分辨率；降低可提升速度，但接缝细节会减少，成片尺寸不变")
     parser.add_argument("--resources", type=Path, default=ROOT / "resources/dji-studio/1.2.11-build28782")
     parser.add_argument("--high-precision", action="store_true")
@@ -215,9 +218,9 @@ def arguments(argv=None):
         parser.error("--async-gpu 需要 --dma-buf")
     if args.dma_input and not args.dma_buf:
         parser.error("--dma-input 需要 --dma-buf")
-    if sum(bool(value) for value in (args.mnn_model, args.rknn_model, args.nn_native_float)) > 1:
-        parser.error("--mnn-model、--rknn-model 和 --nn-native-float 只能选择一个")
-    for name in ("mnn_model", "rknn_model"):
+    if sum(bool(value) for value in (args.mnn_model, args.rknn_model, args.rknn_int8_model, args.nn_native_float)) > 1:
+        parser.error("--mnn-model、--rknn-model、--rknn-int8-model 和 --nn-native-float 只能选择一个")
+    for name in ("mnn_model", "rknn_model", "rknn_int8_model"):
         if getattr(args, name):
             value = getattr(args, name).expanduser().resolve()
             if not value.is_file():

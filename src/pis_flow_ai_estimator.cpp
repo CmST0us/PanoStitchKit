@@ -29,14 +29,14 @@ Status DjiAiFlowEstimator::initialize(const std::string& directory,
     std::size_t rw, std::size_t rh,DjiAiInferenceBackend backend) {
     reset();
     if(backend!=DjiAiInferenceBackend::platform_default && backend!=DjiAiInferenceBackend::opengl_es &&
-       backend!=DjiAiInferenceBackend::opengl_es_native_float && backend!=DjiAiInferenceBackend::mnn_cpu && backend!=DjiAiInferenceBackend::mnn_vulkan && backend!=DjiAiInferenceBackend::rknn_fp16)
+       backend!=DjiAiInferenceBackend::opengl_es_native_float && backend!=DjiAiInferenceBackend::mnn_cpu && backend!=DjiAiInferenceBackend::mnn_vulkan && backend!=DjiAiInferenceBackend::rknn_fp16 && backend!=DjiAiInferenceBackend::rknn_int8)
         return Status::error(ErrorCode::invalid_argument,"Invalid AI inference backend");
     if(backend!=DjiAiInferenceBackend::platform_default && units!=DjiCoreMlComputeUnits::all)
-        return Status::error(ErrorCode::unsupported,"GLES ordinary inference requires locked all-policy arithmetic");
+        return Status::error(ErrorCode::unsupported,"Explicit ordinary inference requires the all compute policy");
     if (fw < 10 || fh < 42 || fw > 16384 || fh > 16384 ||
         !rw || !rh || rw > 16384 || rh > 16384 || (fh == 48 && fw != 480))
         return Status::error(ErrorCode::invalid_argument, "Invalid AI flow estimator geometry");
-    auto status = backend==DjiAiInferenceBackend::rknn_fp16?model_.initializeRknn(directory):(backend==DjiAiInferenceBackend::mnn_cpu || backend==DjiAiInferenceBackend::mnn_vulkan)?
+    auto status = backend==DjiAiInferenceBackend::rknn_int8?model_.initializeRknnInt8(directory):backend==DjiAiInferenceBackend::rknn_fp16?model_.initializeRknn(directory):(backend==DjiAiInferenceBackend::mnn_cpu || backend==DjiAiInferenceBackend::mnn_vulkan)?
         model_.initializeMnn(directory,backend==DjiAiInferenceBackend::mnn_vulkan):backend!=DjiAiInferenceBackend::platform_default?
         model_.initializeOpenGlEs(directory,backend==DjiAiInferenceBackend::opengl_es_native_float):model_.initialize(directory, units);
     if (!status) return status;

@@ -74,7 +74,7 @@ struct DjiOq101Main10StitcherOptions {
     std::string resource_root;
     // Required only for ordinary_inference_backend=mnn_cpu.
     std::string ordinary_mnn_model;
-    // Required only for ordinary_inference_backend=rknn_fp16.
+    // Required for rknn_fp16 or explicit experimental rknn_int8 inference.
     std::string ordinary_rknn_model;
     // Optional Linux performance tradeoff: lower resolution for the AI overlap
     // only. Final panorama dimensions and video frames are unaffected. Zero
