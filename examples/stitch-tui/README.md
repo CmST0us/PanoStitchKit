@@ -1,13 +1,48 @@
 # TUI 全景拼接示例
 
 入口是 [`stitch.py`](stitch.py)。使用 Python 3 标准库 `curses` 绘制终端界面，
-通过子进程调用 [`pano_stitch_dji_osv_main10.mm`](../../tools/pano_stitch_dji_osv_main10.mm)
-构建出的原生程序，复用 SDK 的解码、NN/高精度拼接、增稳及编码链。
+通过子进程调用 macOS 的 [`pano_stitch_dji_osv_main10.mm`](../../tools/pano_stitch_dji_osv_main10.mm)
+或 Linux 的 [`pano_stitch_linux.cpp`](../../tools/pano_stitch_linux.cpp)
+构建出的原生程序，复用 SDK 的解码、NN 拼接、增稳及编码链。
 无需安装 Python 第三方包或 DJI Studio。
+
+## Rock 5B：MPP + RGA + DMA-BUF
+
+板上已部署完整普通 AI 与增稳入口，TUI 在 Linux 自动选择
+`build/linux/pano_stitch_linux`。从板上的仓库目录运行：
+
+```sh
+python3 examples/stitch-tui/stitch.py ~/test.OSV ~/panorama.mp4 \
+  --dma-buf --dma-input nv15 --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+输出默认 3840×1920、原帧率、全帧 HEVC Main 8-bit，仅视频轨。
+`--seam-width 960` 显式降低内部重叠区宽度以加速，成片尺寸不变；
+省略则保留源重叠区宽度。精度尚未完成对齐，速度尚未达到实时。
+`--high-precision` 和 `--encoder-speed-priority` 是 macOS 选项。
+
+`--dma-input nv15` 将 MPP 紧凑 Main10 缓冲直接导入 GLES，省去输入 RGBA
+中间图。输出由 RGA 转为 NV12，交给 MPP 编码。`--dma-input nv12`
+先由 RGA 将输入转为 NV12；`rgba`（省略该选项时的默认值）保留 RGA
+RGBA 兼容路线。格式不支持时明确失败，不自动降低分辨率或跳帧。
+
+`--dma-buf` 启用 MPP 硬解、RGA 格式转换、GLES 共享纹理、MPP 硬编，
+默认以三个固定缓冲槽并行处理解码、拼接和编码。原始鱼眼与最终全景
+不经 CPU 像素拷贝，AI 重叠区仍有 GPU/CPU 交换。并行 DMA 入口默认把下一帧
+交给 SDK 预取，使下一帧 AI 推理可与当前帧的 GPU 拼接重叠；每一帧的输入槽
+保留到该帧拼接返回，最终帧结束预取。帧序、帧数与输出尺寸保持不变。
+
+对照测量可追加 `--no-ai-lookahead`，仅关闭下一帧 AI 预取，保留解码和编码
+流水线；追加 `--serial` 则串行运行整条 DMA 链，并关闭 AI 预取。
+两项都支持 TUI 和原生 CLI，启动日志的 `ai_lookahead=0/1` 标明实际选择。
+构建依赖及板上实测见 [Rock 5B 部署记录](../../docs/rock5b-deployment.md)。
+
+NN 默认示例使用板上生成的 RKNN FP16 模型。无 RKNN 的构建可显式改为
+`--mnn-model build/ordinary-static-fused.mnn`，继续使用完整普通 AI 图。
 
 ## 构建与运行
 
-目前支持 macOS arm64，输入为 OQ101/Osmo 360 双路 3840×3840 Main10 OSV，
+macOS arm64 的输入为 OQ101/OQ102 双路 3840×3840 Main10 OSV，
 输出为 7680×3840 HEVC Main10 MP4，仅视频轨。依赖及验证范围见
 [独立 SDK](../../docs/standalone-sdk.md)。从仓库根目录执行：
 

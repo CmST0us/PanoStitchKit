@@ -1,4 +1,6 @@
 #pragma once
+#include "panostitchkit/dma_buf_image.hpp"
+#include "panostitchkit/rga_video.hpp"
 
 #include "panostitchkit/dng_metadata.hpp"
 #include "panostitchkit/dji_studio_resources.hpp"
@@ -59,3 +61,6 @@
 #include "panostitchkit/compensation_alpha.hpp"
 
 #include "panostitchkit/edge_compensation.hpp"
+
+#include "panostitchkit/mpp_video_decoder.hpp"
+#include "panostitchkit/mpp_video_encoder.hpp"

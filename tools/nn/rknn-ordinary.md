@@ -1,0 +1,98 @@
+# Ordinary model on RK3588
+
+These tools convert the model that is already present on the target machine.
+They preserve the complete ordinary 1.2.11 graph (77 convolutions and four
+bilinear upsampling nodes), and use native FP16 arithmetic without calibration.
+They do not establish bit-exact equivalence with Core ML.
+
+The Linux DMA exporter now keeps inference on one stable worker and overlaps
+frame N+1 with frame N rendering. Prepared images own their storage; model and
+temporal updates remain serial, while compensation advances on the caller.
+`--no-ai-lookahead` disables this scheduling change. The latest complete
+455-frame, 9.1-second clip exports in 18.030 seconds at 3840×1920/50 fps;
+PanoRect and the blended seam now stay in the caller’s GLES session, while
+prepared NN images and statistics still cross the CPU boundary. This is still
+below real time. Details and limitations are in the
+[Rock 5B deployment record](../../docs/rock5b-deployment.md).
+
+Use a separate Python environment: RKNN-Toolkit2 2.3.2 requires NumPy <= 1.26.4,
+which conflicts with the existing MNN research environment. Rockchip provides an
+[ARM64 Python 3.12 wheel and dependency list](https://github.com/airockchip/rknn-toolkit2/tree/master/rknn-toolkit2/packages/arm64).
+The C++ helper uses the [public RKNN runtime API](https://github.com/airockchip/rknn-toolkit2/blob/master/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h).
+Install the runtime and headers in an isolated build directory, without replacing
+system libraries.
+
+From the repository on the board, with the separate environment installed:
+
+```sh
+build/rknn-venv/bin/python tools/nn/export_ordinary_onnx.py \
+  resources/dji-studio/1.2.11-build28782/Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc023476389def0.mlmodelc \
+  build/ordinary-fp16.onnx
+build/rknn-venv/bin/python tools/nn/rknn_build_ordinary.py \
+  build/ordinary-fp16.onnx build/ordinary-fp16.rknn
+```
+
+Both commands refuse to overwrite an existing model. The ONNX exporter checks
+the complete static graph before writing it. Normalization remains in the graph;
+RKNN mean/std preprocessing must not apply it a second time.
+
+The [RKNN API reference](https://github.com/airockchip/rknn-toolkit2/blob/master/doc/03_Rockchip_RKNPU_API_Reference_RKNN_Toolkit2_V2.3.2_EN.pdf)
+documents `float_dtype='float16'` for non-quantized compilation. The
+[RK3588 operator specification](https://github.com/airockchip/rknn-toolkit2/blob/master/doc/05_RKNN_Compiler_Support_Operator_List_V2.3.2.pdf)
+section 3.2.54 supports FP16 Resize with linear interpolation, half-pixel or
+align-corners coordinates, and integer scale factors 2–8. Actual device placement
+must still be inspected using a runtime profile.
+
+Build and run the standalone synthetic benchmark during an otherwise idle
+board interval:
+
+```sh
+c++ -O2 -std=c++17 -Ibuild/rknn-runtime tools/nn/rknn_benchmark_ordinary.cpp \
+  -Lbuild/rknn-runtime -Wl,-rpath,"$PWD/build/rknn-runtime" -lrknnrt \
+  -o build/rknn_benchmark_ordinary
+build/rknn_benchmark_ordinary build/ordinary-fp16.rknn 10 7 0
+build/rknn_benchmark_ordinary build/ordinary-fp16.rknn 1 7 1
+```
+
+The last argument enables runtime profiling, which changes latency. Use the
+first run to measure speed and the second to inspect operator placement. This
+helper generates its own two RGB inputs, checks output sizes and finite range,
+and prints latency including input/output transfers. It does not use private
+reference captures or copy models off the board.
+
+## Verified board result (2026-09-09)
+
+The resident model compiled successfully with Toolkit2 2.3.2. Runtime 2.3.2 and
+RKNPU driver 0.9.8 produced finite, nonzero outputs without runtime errors. Ten
+hot synthetic iterations averaged **12.797 ms**, including `inputs_set`, `run`,
+and `outputs_get`; this starts from prepared NHWC buffers. This is neural-network
+latency, not full-video export latency. The separate profile reported 9.155 ms
+on the NPU and four CPU Resize operations totaling 0.053 ms.
+
+The actual compiled contract is:
+
+| Tensor | Format / dimensions | Type | Logical bytes | Bytes with stride |
+| --- | --- | --- | --- | --- |
+| `in0`, `in1` | NHWC `[1,96,960,3]` | FP16 | 552960 | 552960 |
+| `out0`, `out1` | NCHW `[1,2,48,480]` | FP16 | 92160 | 368640 |
+
+The compiler fuses normalization into the input transform. Pass FLOAT32/NHWC
+inputs to `rknn_inputs_set`; the SDK must explicitly repack its CHW input. Passing
+NCHW produces a normalization error in the runtime log even though the call
+returns success, so checking return codes alone is insufficient. All four tensor
+attributes report `AFFINE`, `zp=0`, and `scale=1` despite non-quantized FP16
+compilation. Requesting FLOAT32 outputs through `rknn_outputs_get` with reusable
+184320-byte host buffers per output was verified.
+
+The later `rknn_probe_half_output.cpp` probe verified that regular
+`rknn_outputs_get(want_float=0)` returns **92160 logical bytes** per output,
+independent of the larger native stride size. Five generated input pairs
+(zero, opposite constant eyes, integer pattern, gradient, fractional random)
+matched the previous FLOAT32-to-half result bit for bit, covering 460800 half
+elements. Twenty interleaved hot iterations measured 13.4538 ms for the float
+round trip and 13.0710 ms for direct half outputs, including input transfer,
+inference, output transfer, result allocation, and finite-value checks.
+
+The SDK now requests FP16 directly into its half result vectors, preserving
+logical output order, buffer size checks, and output release on failures. This
+saves conversions; it is not a claim of native DMA-BUF output tensors.

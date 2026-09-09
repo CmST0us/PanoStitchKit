@@ -70,6 +70,18 @@ DjiPisFlowAiCoreMlModel::DjiPisFlowAiCoreMlModel() = default;
 DjiPisFlowAiCoreMlModel::~DjiPisFlowAiCoreMlModel() = default;
 void DjiPisFlowAiCoreMlModel::reset() noexcept { impl_.reset(); }
 bool DjiPisFlowAiCoreMlModel::ready() const noexcept { return impl_ && impl_->model; }
+Status DjiPisFlowAiCoreMlModel::initializeRknn(const std::string&) {
+    return Status::error(ErrorCode::unsupported,"RKNN is available only on the Linux RK3588 backend");
+}
+Status DjiPisFlowAiCoreMlModel::initializeMnn(const std::string&,bool) {
+    reset();return Status::error(ErrorCode::unsupported,"Ordinary MNN inference is available on Linux builds only");
+}
+
+Status DjiPisFlowAiCoreMlModel::initializeOpenGlEs(const std::string& directory,bool) {
+    reset();
+    if(directory.empty())return Status::error(ErrorCode::invalid_argument,"Model directory required");
+    return Status::error(ErrorCode::unsupported,"GLES ordinary inference is available on Linux builds only");
+}
 
 Status DjiPisFlowAiCoreMlModel::initialize(const std::string& directory, DjiCoreMlComputeUnits units) {
     reset();

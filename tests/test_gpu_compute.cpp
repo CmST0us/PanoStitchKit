@@ -248,6 +248,15 @@ void testCpstCylinder(panostitchkit::GpuComputeSession& session) {
                 std::to_string(worst));
     std::cout << "  cpst_cylinder  max|diff| = " << worst << '\n';
 
+    // Source 1.2.11 keeps the AI overlap width independent of the fixed
+    // cylinder target. The shader uses normalized seam/factor coordinates.
+    auto independent = session.renderCpstCylinderRgba16Float(
+        makeIdentityMesh(), slave.view(), master.view(), seam.view(),
+        width * 2U, height, cpst, options);
+    require(independent.ok() && independent.value().width == width * 2U &&
+            independent.value().height == height,
+            "Cylinder must accept a seam width independent of target width");
+
     // colorAdjust=1 是唯一语义：残缺 payload 必须在触及 GPU 资源前失败。
     auto invalid_cpst = cpst;
     invalid_cpst.valid = false;
@@ -310,6 +319,64 @@ void testPanoRectRows(panostitchkit::GpuComputeSession& session) {
     require(rejected.status().code ==
                 panostitchkit::ErrorCode::out_of_bounds,
             "越界行区间必须返回 out_of_bounds");
+}
+
+void testMutableMaskCache(panostitchkit::GpuComputeSession& session) {
+    constexpr std::size_t width = 16, height = 32;
+    const auto master = makeGradient(12, 10, 0.0F);
+    const auto slave = makeGradient(12, 10, 0.2F);
+    panostitchkit::DjiPanoRectMaskPair masks{makeMask(4,4,30), makeMask(4,4,200)};
+    const auto render = [&] {
+        auto gpu = session.renderPanoRectBgra8Rows(makeIdentityMesh(), masks, width, height,
+                                                   0, height, master.view(), slave.view());
+        require(gpu.ok(), "Mutable-mask GPU rendering failed: " + gpu.status().message);
+        auto cpu = panostitchkit::renderDjiPanoRectCpuMeshBgra8Rows(makeIdentityMesh(), masks,
+            width, height, 0, height, master.view(), slave.view());
+        require(cpu.ok(), "Mutable-mask CPU rendering failed");
+        for (int eye = 0; eye < 2; ++eye) {
+            const auto& actual = eye == 0 ? gpu.value().upper : gpu.value().lower;
+            const auto& expected = eye == 0 ? cpu.value().upper : cpu.value().lower;
+            require(actual.width == expected.width && actual.height == expected.height,
+                    "Mutable-mask output dimensions differ");
+            for (std::size_t y = 0; y < height; ++y)
+                for (std::size_t x = 0; x < width*4; ++x)
+                    require(std::abs(int(actual.pixels[y*actual.row_stride+x]) -
+                                     int(expected.pixels[y*expected.row_stride+x])) <= kBgra8Tolerance,
+                            "Mask cache returned stale or incorrectly sized content");
+        }
+        return std::move(gpu).value();
+    };
+    const auto same = [](const auto& a, const auto& b) {
+        return a.upper.pixels == b.upper.pixels && a.lower.pixels == b.lower.pixels;
+    };
+    const auto first = render();
+    require(same(first, render()), "Unchanged masks must repeat the same output");
+    const auto* masterStorage = masks.camera_0_master.encoded_red.data();
+    masks.camera_0_master.encoded_red[5] = 255;
+    require(masterStorage == masks.camera_0_master.encoded_red.data(), "Mutation test unexpectedly reallocated the mask");
+    const auto masterChanged = render();
+    require(first.lower.pixels != masterChanged.lower.pixels &&
+            first.upper.pixels == masterChanged.upper.pixels,
+            "In-place master mask mutation must update only its output eye");
+    require(same(masterChanged, render()), "Changed mask snapshot must remain coherent on reuse");
+
+    masks.camera_1_slave.encoded_red[10] = 0;
+    const auto bothChanged = render();
+    require(masterChanged.upper.pixels != bothChanged.upper.pixels &&
+            masterChanged.lower.pixels == bothChanged.lower.pixels,
+            "In-place slave mask mutation must update only its output eye");
+
+    // Preserve both byte contents and area while changing their 2-D layout.
+    // A content-only cache would incorrectly reuse the old 4x4 interpretation.
+    masks.camera_0_master.width = 8;
+    masks.camera_0_master.height = 2;
+    const auto resized = render();
+    require(resized.lower.pixels != bothChanged.lower.pixels,
+            "Same-area mask resize must change the sampled alpha layout");
+    require(same(resized, render()), "Resized mask must remain coherent on reuse");
+    masks.camera_0_master.width = masks.camera_0_master.height = 4;
+    require(same(bothChanged, render()), "Restoring dimensions must restore the original mask sampling");
+    std::cout << "  mask-content cache ok (repeat + in-place mutations + same-area resize)\n";
 }
 
 // 显式指定后端时必须要么成功、要么给出 unsupported，并把会话置为
@@ -375,6 +442,7 @@ int main() {
     testSlotCacheCoherence(session);
     testCpstCylinder(session);
     testPanoRectRows(session);
+    testMutableMaskCache(session);
 
     std::cout << "gpu_compute tests passed\n";
     return 0;

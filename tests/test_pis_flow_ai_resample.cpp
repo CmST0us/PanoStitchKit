@@ -1,14 +1,26 @@
 #include "panostitchkit/pis_flow_ai_resample.hpp"
 #include "pis_flow_ai_temporal_fixture.hpp"
 #include "ai_resample_golden.hpp"
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#else
+#include <fstream>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <string>
 namespace {
 void require(bool ok,const char*m){if(!ok)throw std::runtime_error(m);}
 std::uint64_t hash(const panostitchkit::Image&image){std::uint64_t h=UINT64_C(14695981039346656037);for(auto v:image.pixels)h=(h^v)*UINT64_C(1099511628211);return h;}
-void noPrivate(){for(std::uint32_t i=0;i<_dyld_image_count();++i){std::string name=_dyld_get_image_name(i);for(const char*forbidden:{"DJI Studio.app","DualStitcher.framework","libdInfer","libMNN","ml_fis.framework","openmcv2.framework","PanoPreview"})require(name.find(forbidden)==std::string::npos,"Private library loaded");}}
+void noPrivate(){
+ auto check=[](const std::string& name){for(const char*forbidden:{"DJI Studio.app","DualStitcher.framework","libdInfer","libMNN","ml_fis.framework","openmcv2.framework","PanoPreview"})require(name.find(forbidden)==std::string::npos,"Private library loaded");};
+#if defined(__APPLE__)
+ for(std::uint32_t i=0;i<_dyld_image_count();++i)check(_dyld_get_image_name(i));
+#else
+ std::ifstream maps("/proc/self/maps");require(bool(maps),"Cannot audit loaded libraries");
+ std::string line;while(std::getline(maps,line))check(line);
+#endif
+}
 }
 int main()try{
  using namespace panostitchkit;using namespace ai_resample_fixture;noPrivate();

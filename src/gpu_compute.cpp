@@ -1,12 +1,19 @@
 #include "panostitchkit/gpu_compute.hpp"
 
 #include <mutex>
+#include <cmath>
 #include <utility>
 
 #include "gpu_compute_backend.hpp"
 #include "gpu_stage_validation.hpp"
+#include "internal/gpu_bgra8_frame.hpp"
 
 namespace panostitchkit {
+
+bool GpuBgra8Frame::valid() const noexcept {
+    return width_ && height_ && storage_ && storage_->valid();
+}
+
 namespace {
 
 // automatic 的候选顺序。Apple 上正式链路仍是 MetalGpuSession，这里不重复
@@ -76,6 +83,13 @@ public:
         state = GpuComputeSessionState::execution_failed;
         return status;
     }
+    // Resident pool exhaustion and foreign/expired handles are rejected
+    // without touching device state. Callers may release a slot and retry.
+    Status residentFailure(const Status& status) {
+        if(status.code==ErrorCode::invalid_argument || status.code==ErrorCode::out_of_bounds)
+            return status;
+        return fail(status);
+    }
 };
 
 GpuComputeSession::GpuComputeSession() : impl_(std::make_unique<Impl>()) {}
@@ -144,6 +158,17 @@ GpuComputeDeviceInfo GpuComputeSession::deviceInfo() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->impl == nullptr) return {};
     return impl_->impl->deviceInfo();
+}
+
+GpuComputeTransferCounters GpuComputeSession::transferCounters() const {
+    if(!impl_)return {};
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->impl?impl_->impl->transferCounters():GpuComputeTransferCounters{};
+}
+void GpuComputeSession::resetTransferCounters() noexcept {
+    if(!impl_)return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if(impl_->impl)impl_->impl->resetTransferCounters();
 }
 
 Result<Rgba16FloatImage> GpuComputeSession::renderGlobalRotationRgba16Float(
@@ -265,6 +290,156 @@ Result<DjiPanoRectBgra8Pair> GpuComputeSession::renderPanoRectBgra8Rows(
         slave);
     if (!rendered) return impl_->fail(rendered.status());
     return rendered;
+}
+
+Result<Rgba16FloatImage> GpuComputeSession::convertP010Bt709Limited(ConstP010Bt709LimitedView input) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session not initialized");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto ready=impl_->requireReadyUnlocked();if(!ready)return ready;
+    auto valid=input.validate();if(!valid)return valid;
+    auto result=impl_->impl->convertP010(input);
+    if(!result)return impl_->fail(result.status());return result;
+}
+Result<DjiPanoRectBgra8Pair> GpuComputeSession::renderPanoRectP010Bt709LimitedRows(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t w,std::size_t h,std::size_t first,std::size_t rows,
+    ConstP010Bt709LimitedView master,ConstP010Bt709LimitedView slave) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session not initialized");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto ready=impl_->requireReadyUnlocked();if(!ready)return ready;
+    auto valid=master.validate();if(!valid)return valid;
+    valid=slave.validate();if(!valid)return valid;
+    valid=internal::validateGpuPanoRectGeometry(backendLabel(impl_->backend),mesh,masks,w,h,first,rows);
+    if(!valid)return valid;
+    auto result=impl_->impl->panoRectP010Rows(mesh,masks,w,h,first,rows,master,slave);
+    if(!result)return impl_->fail(result.status());return result;
+}
+
+Result<DjiPanoRectBgra8Pair> GpuComputeSession::renderPanoRectDmaBufRows(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t w,std::size_t h,std::size_t first,std::size_t rows,
+    const DmaBufImage& master,const DmaBufImage& slave) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    for(auto image:{&master,&slave}){s=image->validate();if(!s)return s;}
+    if(master.format!=slave.format)return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15 formats");
+    s=internal::validateGpuPanoRectGeometry(backendLabel(impl_->backend),mesh,masks,w,h,first,rows);if(!s)return s;
+    auto result=impl_->impl->panoRectDmaBufRows(mesh,masks,w,h,first,rows,master,slave);
+    if(!result)return impl_->fail(result.status());return result;
+}
+Result<DjiPanoRectGpuBgra8Pair> GpuComputeSession::renderPanoRectDmaBufGpuRows(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t w,std::size_t h,std::size_t first,std::size_t rows,
+    const DmaBufImage& master,const DmaBufImage& slave) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    for(auto image:{&master,&slave}){s=image->validate();if(!s)return s;}
+    if(master.format!=slave.format || master.width!=slave.width || master.height!=slave.height)
+        return Status::error(ErrorCode::invalid_argument,"Resident DMA fisheyes require matching format and geometry");
+    s=internal::validateGpuPanoRectGeometry(backendLabel(impl_->backend),mesh,masks,w,h,first,rows);if(!s)return s;
+    auto result=impl_->impl->panoRectDmaBufGpuRows(mesh,masks,w,h,first,rows,master,slave);
+    if(!result)return impl_->residentFailure(result.status());return result;
+}
+namespace {
+Status validateResidentPair(const DjiPanoRectGpuBgra8Pair& images) {
+    if(!images.upper.valid() || !images.lower.valid() ||
+       images.upper.width()!=images.lower.width() || images.upper.height()!=images.lower.height() ||
+       images.upper.width()>16384 || images.upper.height()>16384)
+        return Status::error(ErrorCode::invalid_argument,"Invalid or expired resident overlap pair");
+    return Status::success();
+}
+}
+Result<DjiAiPreparedImages> GpuComputeSession::prepareAiImages(
+    const DjiPanoRectGpuBgra8Pair& images,std::size_t mw,std::size_t mh) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    s=validateResidentPair(images);if(!s)return s;
+    if(!mw || !mh || mw>16384 || mh>16384)
+        return Status::error(ErrorCode::invalid_argument,"Invalid resident preparation motion grid");
+    auto result=impl_->impl->aiPrepareGpu(images,mw,mh);
+    if(!result)return impl_->residentFailure(result.status());return result;
+}
+Result<GpuAiOverlap> GpuComputeSession::renderAiOverlap(
+    const DjiPanoRectGpuBgra8Pair& images,const FlowField& flow,
+    const std::vector<std::int32_t>& seam,float sx,float sy,
+    DjiAiCompensationAnalyzer& analyzer,std::int32_t device,bool useLsc) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    s=validateResidentPair(images);if(!s)return s;
+    s=flow.validate();if(!s)return s;
+    if(flow.width>16384 || flow.height>16384 || !std::isfinite(sx) || !std::isfinite(sy) ||
+       !analyzer.ready() || analyzer.roiHeight()>images.upper.height() ||
+       seam.size()!=images.upper.width() || (device!=1 && device!=2))
+        return Status::error(ErrorCode::invalid_argument,"Invalid resident overlap flow or compensation geometry");
+    for(auto row:seam)if(row<0 || std::size_t(row)>=images.upper.height())
+        return Status::error(ErrorCode::out_of_bounds,"Resident seam outside image");
+    for(std::size_t y=0;y<flow.height;++y)for(std::size_t x=0;x<flow.width*2;++x)
+        if(!std::isfinite(flow.values[y*flow.row_stride+x]))
+            return Status::error(ErrorCode::invalid_argument,"Nonfinite resident overlap flow");
+    auto result=impl_->impl->aiOverlapGpu(images,flow,seam,sx,sy,analyzer,device,useLsc);
+    if(!result)return impl_->residentFailure(result.status());return result;
+}
+Result<Image> GpuComputeSession::readBgra8Frame(const GpuBgra8Frame& image) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    if(!image.valid())return Status::error(ErrorCode::invalid_argument,"Invalid or expired resident image");
+    auto result=impl_->impl->readBgra8Frame(image);
+    if(!result)return impl_->residentFailure(result.status());return result;
+}
+Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
+    const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
+    ConstImageView seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,const DmaBufImage& output) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    for(auto image:{&master,&slave,&output}){s=image->validate();if(!s)return s;}
+    if(master.format!=slave.format)return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15 formats");
+    if(output.format!=DmaBufPixelFormat::rgba8)return Status::error(ErrorCode::unsupported,"GLES DMA output requires RGBA8");
+    s=internal::validateGpuMesh("GLES DMA",mesh,w,h);if(!s)return s;
+    s=seam.validate();if(!s)return s;s=cpst.validate();if(!s)return s;
+    if(master.height!=slave.height || master.width!=slave.width || seam.format!=PixelFormat::bgra8 ||
+        cpst.factor_width!=seam.width || std::size_t(cpst.ext_alpha_h)>slave.height ||
+        std::size_t(cpst.edge_ext_alpha_h)>slave.height || !(options.stitch_width>0 && options.stitch_width<=1))
+        return Status::error(ErrorCode::invalid_argument,"Invalid DMA cylinder seam/CPST geometry");
+    float scale=1;
+    s=internal::validateGpuCylinderEffectControl("GLES DMA",options.effect_control,scale);if(!s)return s;
+    std::size_t ow=output.width,oh=output.height;
+    s=internal::validateGpuGlobalRotationDimensions("GLES DMA",w,h,rotation,ow,oh);if(!s)return s;
+    if(output.fd==slave.fd || output.fd==master.fd)return Status::error(ErrorCode::invalid_argument,"DMA output aliases input");
+    s=impl_->impl->cylinderGlobalDmaBuf(mesh,slave,master,seam,w,h,cpst,rotation,options,scale,output);
+    if(!s)return impl_->residentFailure(s);return s;
+}
+
+Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
+    const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
+    const GpuBgra8Frame& seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,const DmaBufImage& output) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto s=impl_->requireReadyUnlocked();if(!s)return s;
+    for(auto image:{&master,&slave,&output}){s=image->validate();if(!s)return s;}
+    if(master.format!=slave.format || output.format!=DmaBufPixelFormat::rgba8)
+        return Status::error(ErrorCode::invalid_argument,"Invalid resident DMA input/output formats");
+    s=internal::validateGpuMesh("GLES DMA",mesh,w,h);if(!s)return s;
+    if(!seam.valid())return Status::error(ErrorCode::invalid_argument,"Invalid or expired resident seam");
+    s=cpst.validate();if(!s)return s;
+    if(master.height!=slave.height || master.width!=slave.width ||
+       cpst.factor_width!=seam.width() || std::size_t(cpst.ext_alpha_h)>slave.height ||
+       std::size_t(cpst.edge_ext_alpha_h)>slave.height || !(options.stitch_width>0 && options.stitch_width<=1))
+        return Status::error(ErrorCode::invalid_argument,"Invalid resident DMA cylinder seam/CPST geometry");
+    float scale=1;
+    s=internal::validateGpuCylinderEffectControl("GLES DMA",options.effect_control,scale);if(!s)return s;
+    std::size_t ow=output.width,oh=output.height;
+    s=internal::validateGpuGlobalRotationDimensions("GLES DMA",w,h,rotation,ow,oh);if(!s)return s;
+    if(output.fd==slave.fd || output.fd==master.fd)return Status::error(ErrorCode::invalid_argument,"DMA output aliases input");
+    s=impl_->impl->cylinderGlobalDmaBufGpu(mesh,slave,master,seam,w,h,cpst,rotation,options,scale,output);
+    if(!s)return impl_->residentFailure(s);return s;
 }
 
 }  // namespace panostitchkit

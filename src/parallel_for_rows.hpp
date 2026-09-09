@@ -11,6 +11,8 @@
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <dispatch/dispatch.h>
+#else
+#include "internal/row_worker_pool.hpp"
 #endif
 
 // CPU 行并行的统一实现。所有调用点的回调都是纯 [begin, end) 行区间处理器，
@@ -48,6 +50,7 @@ void parallelForRows(std::size_t row_count, Function&& function) {
         return;
     }
 
+#if defined(__APPLE__)
     // 每个 worker 目标抢 8 块：块足够小才能均衡尾部，又足够大以摊薄原子
     // 竞争与调用开销，并保持行方向的连续访问局部性。
     constexpr std::size_t kTargetChunksPerWorker = 8U;
@@ -55,7 +58,6 @@ void parallelForRows(std::size_t row_count, Function&& function) {
         1U, row_count / (worker_count * kTargetChunksPerWorker));
 
     std::atomic<std::size_t> cursor{0U};
-#if defined(__APPLE__)
     // Reuse the system worker pool instead of creating/joining threads for
     // every image stage and each rolling-mesh iteration.
     struct Context {
@@ -73,20 +75,7 @@ void parallelForRows(std::size_t row_count, Function&& function) {
             }
         });
 #else
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count);
-    for (std::size_t worker = 0U; worker < worker_count; ++worker) {
-        workers.emplace_back([&cursor, chunk_rows, row_count, &function] {
-            applyWorkerQosClass();
-            for (;;) {
-                const std::size_t begin =
-                    cursor.fetch_add(chunk_rows, std::memory_order_relaxed);
-                if (begin >= row_count) return;
-                function(begin, std::min(begin + chunk_rows, row_count));
-            }
-        });
-    }
-    for (std::thread& worker : workers) worker.join();
+    RowWorkerPool::shared().run(row_count, std::forward<Function>(function));
 #endif
 }
 

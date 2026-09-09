@@ -1,4 +1,5 @@
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
+#if defined(__APPLE__)
 namespace panostitchkit {
 Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predictImages(ConstImageView first,ConstImageView second) {
     if(!ready())return Status::error(ErrorCode::invalid_argument,"Core ML model is not initialized");
@@ -10,3 +11,4 @@ Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predictImages(ConstIma
     return predictValidated(a.value(),b.value());
 }
 }
+#endif

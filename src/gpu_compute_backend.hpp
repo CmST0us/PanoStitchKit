@@ -4,6 +4,9 @@
 #include <memory>
 
 #include "panostitchkit/gpu_compute.hpp"
+#include "panostitchkit/pis_flow_ai_resample.hpp"
+#include "panostitchkit/pis_flow_ai_warp.hpp"
+#include "internal/ai_gpu_overlap.hpp"
 
 namespace panostitchkit {
 namespace internal {
@@ -16,6 +19,71 @@ public:
     virtual ~GpuComputeBackendImpl() = default;
 
     virtual GpuComputeDeviceInfo deviceInfo() const = 0;
+    virtual GpuComputeTransferCounters transferCounters() const { return {}; }
+    virtual void resetTransferCounters() noexcept {}
+    virtual Result<Image> readBgra8Frame(const GpuBgra8Frame&) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no resident image readback");
+    }
+    virtual Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no resident AI preparation");
+    }
+    virtual Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,
+        const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no resident image overlap");
+    }
+    // GLES implementation backs non-Apple preparation; other backends may reject.
+    virtual Result<std::array<Image,2>> aiResample(ConstImageView,ConstImageView,std::size_t,std::size_t,DjiAiImageResampling) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no AI resampling implementation");
+    }
+    virtual Result<DjiAiPreparedImages> aiPrepare(ConstImageView,ConstImageView,std::size_t,std::size_t) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no fused AI preparation");
+    }
+    virtual Result<DjiCompensationPreparedImages> aiPrepareCompensation(ConstImageView,ConstImageView,std::size_t,std::size_t,bool) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no fused compensation preparation");
+    }
+
+    virtual Result<std::array<Image,2>> aiWarp(ConstImageView,ConstImageView,const FlowField&,const std::vector<float>&,std::size_t,std::size_t,float,float,bool = false) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no AI warp implementation");
+    }
+    virtual Result<AiGpuOverlap> aiOverlap(ConstImageView,ConstImageView,const FlowField&,
+        const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no resident overlap implementation");
+    }
+    virtual Result<FlowField> aiFinishFlow(const FlowField&) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no AI finish implementation");
+    }
+
+    virtual Result<Rgba16FloatImage> convertP010(ConstP010Bt709LimitedView) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no P010 conversion");
+    }
+    virtual Result<DjiPanoRectBgra8Pair> panoRectDmaBufRows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,const DmaBufImage&,const DmaBufImage&) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no DMA-BUF import");
+    }
+    virtual Result<DjiPanoRectGpuBgra8Pair> panoRectDmaBufGpuRows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,const DmaBufImage&,const DmaBufImage&) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no resident DMA-BUF PanoRect");
+    }
+    virtual Status cylinderGlobalDmaBuf(
+        const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,ConstImageView,
+        std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no DMA-BUF output");
+    }
+    virtual Status cylinderGlobalDmaBufGpu(
+        const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,const GpuBgra8Frame&,
+        std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no resident seam DMA-BUF output");
+    }
+    virtual Result<DjiPanoRectBgra8Pair> panoRectP010Rows(
+        const DjiEisDualCameraCpuMesh&, const DjiPanoRectMaskPair&,
+        std::size_t, std::size_t, std::size_t, std::size_t,
+        ConstP010Bt709LimitedView, ConstP010Bt709LimitedView) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no P010 PanoRect path");
+    }
 
     virtual Result<Rgba16FloatImage> globalRotation(
         ConstRgba16FloatImageView input,

@@ -1,17 +1,30 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
+#include <GLES2/gl2ext.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "gpu_compute_backend.hpp"
+#include "internal/stage_profile.hpp"
 #include "panostitchkit/eis_mesh.hpp"
+#include "internal/metal_reciprocal.hpp"
+#include "internal/egl_display_lease.hpp"
+#include "internal/dma_buf_identity.hpp"
+#include "internal/gpu_bgra8_frame.hpp"
 
 namespace panostitchkit {
 namespace internal {
@@ -79,8 +92,11 @@ namespace {
     X(glUniform4f)                                                           \
     X(glGenBuffers)                                                          \
     X(glDeleteBuffers)                                                       \
+    X(glBindBufferBase)                                                       \
     X(glBindBuffer)                                                          \
     X(glBufferData)                                                          \
+    X(glMapBufferRange)                                                      \
+    X(glUnmapBuffer)                                                         \
     X(glBufferSubData)                                                       \
     X(glGenVertexArrays)                                                     \
     X(glDeleteVertexArrays)                                                  \
@@ -150,6 +166,33 @@ struct GlApi {
 // gl_GlobalInvocationID.y 与 Metal 的 gid.y 一样按“第 0 行在图像首行”解释：
 // 输入纹理按行 0 → texel y=0 上传，imageStore 也按同一约定写回，因此计算
 // 路径不需要任何纵向翻转。
+constexpr const char* kP010Compute = R"GLSL(#version 310 es
+#extension GL_EXT_gpu_shader5 : require
+precision highp float;
+precision highp int;
+layout(local_size_x=16,local_size_y=16) in;
+uniform highp usampler2D y_texture;
+uniform highp usampler2D uv_texture;
+layout(rgba16f,binding=0) writeonly uniform highp image2D destination;
+layout(std430,binding=3) readonly buffer Parameters {
+ vec4 ycbcr_to_r;vec4 ycbcr_to_g;vec4 ycbcr_to_b;
+ vec4 rgb_to_y;vec4 rgb_to_cb;vec4 rgb_to_cr;
+ vec4 decode_code;vec4 encode_code;vec4 code_limits;uvec4 storage;
+};
+float dot3(vec3 a,vec3 b){return fma(a.z,b.z,fma(a.y,b.y,a.x*b.x));}
+void main(){
+ ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+ if(any(greaterThanEqual(p,imageSize(destination))))return;
+ uint y=(texelFetch(y_texture,p,0).r>>storage.x)&storage.y;
+ uvec2 uv=(texelFetch(uv_texture,p/2,0).rg>>storage.x)&uvec2(storage.y);
+ vec3 v=vec3((clamp(float(y),code_limits.x,code_limits.y)-decode_code.x)*decode_code.y,
+ (clamp(float(uv.x),code_limits.z,code_limits.w)-decode_code.z)*decode_code.w,
+ (clamp(float(uv.y),code_limits.z,code_limits.w)-decode_code.z)*decode_code.w);
+ vec3 rgb=clamp(vec3(dot3(ycbcr_to_r.xyz,v),dot3(ycbcr_to_g.xyz,v),dot3(ycbcr_to_b.xyz,v)),0.0,1.0);
+ imageStore(destination,p,vec4(rgb,1.0));
+}
+)GLSL";
+
 constexpr const char* kGlobalRotationCompute = R"GLSL(#version 310 es
 precision highp float;
 precision highp int;
@@ -171,8 +214,11 @@ void main() {
     if (gid.x >= output_size.x || gid.y >= output_size.y) {
         return;
     }
-    const float pi = 3.14159265358979323846;
-    float two_pi = 2.0 * pi;
+    // Exact constants from global_rotation_fragment.air.ll. Rounded mathematical
+    // pi is one ULP higher. These constants alone do not align driver trig or
+    // raster coordinates; the remaining longitude seam difference is tracked.
+    float pi = uintBitsToFloat(0x40490fdau);
+    float two_pi = uintBitsToFloat(0x40c90fdau);
     float u = (float(gid.x) + 0.5) / float(output_size.x);
     float longitude = two_pi - u * two_pi;
     float raster_v = 1.0 - (float(gid.y) + 0.5) / float(output_size.y);
@@ -198,12 +244,13 @@ void main() {
     float shifted = angle + pi;
     float wrapped = shifted;
     if (shifted < 0.0) {
-        wrapped = angle + 3.0 * pi;
+        wrapped = angle + uintBitsToFloat(0x4116cbe4u);
     } else if (shifted > two_pi) {
         wrapped = angle - pi;
     }
-    vec2 source_uv = vec2(wrapped / two_pi,
-                          acos(clamp(rotated.z, -1.0, 1.0)) / pi);
+    vec2 source_uv = vec2(wrapped * uintBitsToFloat(0x3e22f984u),
+                          acos(clamp(rotated.z, -1.0, 1.0)) *
+                          uintBitsToFloat(0x3ea2f984u));
     if (any(isinf(source_uv)) || any(isnan(source_uv)) ||
         any(lessThan(source_uv, vec2(0.0))) ||
         any(greaterThan(source_uv, vec2(1.0)))) {
@@ -211,6 +258,38 @@ void main() {
         return;
     }
     imageStore(dst, ivec2(gid), texture(src, source_uv));
+}
+)GLSL";
+
+// DMA output only: longitude is constant down each column and theta across
+// each row. Generate both trigonometric pairs on this GPU with the same
+// highp expressions as kGlobalRotationCompute; no CPU approximation or upload.
+constexpr const char* kDmaGlobalTrigCompute = R"GLSL(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 64, local_size_y = 1) in;
+layout(rgba32f, binding = 0) writeonly uniform highp image2D trig_table;
+uniform uvec2 output_size;
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+    float pi = uintBitsToFloat(0x40490fdau);
+    float two_pi = uintBitsToFloat(0x40c90fdau);
+    if (at < output_size.x) {
+        float u = (float(at) + 0.5) / float(output_size.x);
+        float longitude = two_pi - u * two_pi;
+        imageStore(trig_table, ivec2(at, 0),
+                   vec4(sin(longitude), cos(longitude), 0.0, 0.0));
+    }
+    if (at < output_size.y) {
+        float raster_v = 1.0 - (float(at) + 0.5) / float(output_size.y);
+        float half_width = float(output_size.x) * 0.5;
+        float adjusted_v =
+            (((half_width - float(output_size.y)) * 0.5) +
+             float(output_size.y) * raster_v) / half_width;
+        float theta = adjusted_v * pi;
+        imageStore(trig_table, ivec2(at, 1),
+                   vec4(sin(theta), cos(theta), 0.0, 0.0));
+    }
 }
 )GLSL";
 
@@ -496,7 +575,39 @@ public:
     }
 
     GpuComputeDeviceInfo deviceInfo() const override { return info_; }
+    Result<std::array<Image,2>> aiResample(ConstImageView,ConstImageView,std::size_t,std::size_t,DjiAiImageResampling) override;
 
+    Result<std::array<Image,2>> aiWarp(ConstImageView,ConstImageView,const FlowField&,const std::vector<float>&,std::size_t,std::size_t,float,float,bool) override;
+    Result<std::array<GLuint,2>> dispatchAiWarp(ConstImageView,ConstImageView,const FlowField&,const std::vector<float>&,std::size_t,std::size_t,float,float,bool);
+    Result<AiGpuOverlap> aiOverlap(ConstImageView,ConstImageView,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
+    Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
+    Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) override;
+    Result<Image> readBgra8Frame(const GpuBgra8Frame&) override;
+    GpuComputeTransferCounters transferCounters() const override {return transfer_counters_;}
+    void resetTransferCounters() noexcept override {transfer_counters_={};}
+    Result<FlowField> aiFinishFlow(const FlowField&) override;
+    Result<DjiAiPreparedImages> aiPrepare(ConstImageView,ConstImageView,std::size_t,std::size_t) override;
+    Result<DjiCompensationPreparedImages> aiPrepareCompensation(ConstImageView,ConstImageView,std::size_t,std::size_t,bool) override;
+    Result<Rgba16FloatImage> convertP010(ConstP010Bt709LimitedView input) override;
+    Result<DjiPanoRectBgra8Pair> panoRectDmaBufRows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,const DmaBufImage&,const DmaBufImage&) override;
+    Result<DjiPanoRectGpuBgra8Pair> panoRectDmaBufGpuRows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,const DmaBufImage&,const DmaBufImage&) override;
+    Status cylinderGlobalDmaBuf(
+        const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,ConstImageView,
+        std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) override;
+    Status cylinderGlobalDmaBufGpu(
+        const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,const GpuBgra8Frame&,
+        std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) override;
+
+    Result<DjiPanoRectBgra8Pair> panoRectP010Rows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,
+        ConstP010Bt709LimitedView,ConstP010Bt709LimitedView) override;
     Result<Rgba16FloatImage> globalRotation(
         ConstRgba16FloatImageView input,
         const DjiEisGlobalRotation3& rotation,
@@ -525,6 +636,128 @@ public:
         ConstRgba16FloatImageView slave) override;
 
 private:
+    // Storage destruction never calls GL. The backend owns textures, while
+    // these leases prevent pool reuse and the weak epoch rejects stale frames.
+    struct GlesBgra8Storage final : GpuBgra8FrameStorage {
+        std::weak_ptr<void> epoch;
+        std::shared_ptr<void> lease;
+        GLuint texture=0;
+        bool flipped=false;
+        bool valid() const noexcept override {return texture && lease && !epoch.expired();}
+    };
+    struct ResidentSlot {std::weak_ptr<void> lease;};
+    std::array<ResidentSlot,3> pano_gpu_slots_;
+    std::array<ResidentSlot,2> seam_gpu_slots_;
+    std::shared_ptr<void> frame_epoch_=std::make_shared<int>(0);
+    GpuComputeTransferCounters transfer_counters_;
+    Result<std::shared_ptr<GlesBgra8Storage>> frameStorage(const GpuBgra8Frame&) const;
+    GpuBgra8Frame makeFrame(GLuint,std::size_t,std::size_t,bool,std::shared_ptr<void>);
+    Result<std::array<GLuint,2>> panoRectTextureTargets(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,GLuint,GLuint,bool,const std::string&);
+    Result<DjiAiPreparedImages> aiPrepareTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,PixelFormat,std::size_t,std::size_t);
+    Result<std::array<GLuint,2>> dispatchAiWarpTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,const FlowField&,GLuint,std::size_t,std::size_t,float,float,bool);
+    Result<GLuint> dispatchAiWarpThresholds(const std::array<GLuint,2>&,std::size_t,std::size_t,bool);
+    struct TextureOverlap {DjiWarpedMaskBoundaries boundaries;DjiAiCompensationRenderFrame compensation;GLuint image;};
+    Result<TextureOverlap> overlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const std::vector<std::int32_t>&,DjiAiCompensationAnalyzer&,std::int32_t,bool,GLuint,bool);
+    Status cylinderGlobalDmaBufTexture(const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,GLuint,
+        std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&);
+    Result<GLuint> dispatchAiResample(GLuint,std::size_t,std::size_t,DjiAiImageResampling,
+        const std::string&,bool,bool,float=0.f,float=1.f);
+    Result<Image> readAiTexture(GLuint,std::size_t,std::size_t,PixelFormat);
+    Result<GLuint> uploadP010(const std::string& slot,ConstP010Bt709LimitedView input);
+    Result<DjiPanoRectBgra8Pair> panoRectTextures(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t,std::size_t,std::size_t,std::size_t,GLuint,GLuint,bool external=false);
+    Result<GLuint> importDma(const std::string&,const DmaBufImage&);
+    Status retainDmaFrames(std::initializer_list<const DmaBufImage*>);
+    Status finishDmaWork(const char* operation);
+    Status validateDmaOutputAllocation(const DmaBufImage&,const DmaBufImage&,const DmaBufImage&) const;
+    // Called only after this backend's context has been made current.
+    Result<GLuint> dmaGlobalTrig(std::size_t width,std::size_t height);
+    Result<GLuint> cylinderTextures(const DjiEisDualCameraCpuMesh&,GLuint,GLuint,GLuint,
+        std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,
+        const DjiEisCpuCylinderOptions&,float,float,bool external=false);
+    // A duplicated DMA-BUF fd retains the kernel allocation without holding an
+    // MPP frame reference. The latter must reach zero for decoder pool reuse.
+    struct DmaAllocation {
+        int fd=-1;
+        struct stat identity{};
+        ~DmaAllocation(){if(fd>=0)::close(fd);}
+    };
+    static bool sameDmaAllocation(const struct stat& a,const struct stat& b) noexcept {
+        return a.st_dev==b.st_dev && a.st_ino==b.st_ino && a.st_mode==b.st_mode &&
+               a.st_rdev==b.st_rdev && a.st_size==b.st_size;
+    }
+    static bool sameDmaLayout(const DmaBufImage& a,const DmaBufImage& b) noexcept {
+        // This API admits only linear single-fd images: plane 0 offset is zero,
+        // chroma offset is stride*storage_height, and both pitches are stride.
+        // YUV color/range hints are fixed to BT.709 limited by importDma.
+        return a.width==b.width && a.height==b.height &&
+               a.stride_bytes==b.stride_bytes && a.storage_height==b.storage_height &&
+               a.size_bytes==b.size_bytes && a.format==b.format;
+    }
+    static Result<struct stat> dmaAllocationIdentity(int fd) {
+        struct stat identity{};
+        if(::fstat(fd,&identity)!=0 || identity.st_ino==0)
+            return Status::error(ErrorCode::invalid_argument,"DMA-BUF allocation identity is unavailable");
+        return identity;
+    }
+    struct ImportedDma {
+        GLuint texture=0;
+        EGLImageKHR image=EGL_NO_IMAGE_KHR;
+        DmaBufImage buffer;
+        GLenum target=GL_TEXTURE_2D;
+        std::shared_ptr<DmaAllocation> allocation;
+    };
+    struct DmaCache {
+        // MRU first. Allocation mode holds only duplicated fds; legacy mode
+        // retains the original frame lease and preserves its strict identity.
+        std::vector<ImportedDma> slots;
+        std::uint64_t hits=0,imports=0,evictions=0;
+        static void count(std::uint64_t& value) noexcept {
+            if(value!=std::numeric_limits<std::uint64_t>::max())++value;
+        }
+    };
+    std::unordered_map<std::string,DmaCache> dma_slots_;
+    const bool dma_allocation_cache_=[] {
+        const char* value=std::getenv("PSK_DMA_ALLOCATION_CACHE");
+        return !value || std::strcmp(value,"0")!=0;
+    }();
+    // MPP negotiates at most 24 output allocations per decoder. Cover that
+    // working set without pinning its decoded frames; retain legacy's 3 slots.
+    static constexpr std::size_t dma_allocation_capacity_=24;
+    // PanoRect can return before GPU completion, even when no Cylinder follows.
+    // Bound those dependencies independently of import-cache hits/evictions.
+    static constexpr std::size_t dma_pending_capacity_=8;
+    std::vector<std::shared_ptr<void>> dma_pending_leases_;
+    std::uint64_t dma_lease_finishes_=0;
+    std::size_t dma_pending_peak_=0;
+    const bool dma_cache_front_=[] {
+        const char* value=std::getenv("PSK_DMA_CACHE_FRONT");
+        return value && std::strcmp(value,"1")==0;
+    }();
+    const bool dma_cache_profile_=[] {
+        const char* value=std::getenv("PSK_PROFILE");
+        return value && *value=='1';
+    }();
+    GLuint ai_overlap_bounds_program_=0,ai_overlap_blend_program_=0;
+    GLuint ai_overlap_bounds_buffer_=0,ai_overlap_params_buffer_=0,ai_overlap_blend_buffer_=0;
+    GLuint dma_global_program_=0;
+    GLuint ai_warp_threshold_program_=0;
+    struct WarpThresholdContent {GLuint texture=0;std::size_t height=0;} warp_threshold_content_;
+    GLuint dma_global_trig_program_=0;
+    GLint dma_global_trig_output_size_=-1;
+    const bool dma_global_trig_enabled_=[] {
+        const char* value=std::getenv("PSK_DMA_GLOBAL_TRIG");
+        return !value || std::strcmp(value,"0")!=0;
+    }();
+    struct DmaGlobalTrigContent {
+        GLuint texture=0;
+        std::size_t width=0,height=0;
+    } dma_global_trig_content_;
+    GLuint p010_program_=0, p010_parameters_=0, ai_resample_program_=0, ai_native_resample_program_=0, ai_box_program_=0, ai_warp_program_=0, ai_warp_thresholds_=0;
     struct TextureSlot {
         GLuint id = 0U;
         GLenum format = 0U;
@@ -554,8 +787,16 @@ private:
     GLuint global_rotation_program_ = 0U;
     GLuint pano_rect_program_ = 0U;
     GLuint cylinder_program_ = 0U;
+    GLuint external_pano_rect_program_ = 0U;
+    GLuint external_cylinder_program_ = 0U;
 
     std::unordered_map<std::string, TextureSlot> texture_slots_;
+    struct MaskContent {
+        GLuint texture = 0;
+        std::size_t width = 0, height = 0;
+        std::vector<std::uint8_t> encoded_red;
+    };
+    std::unordered_map<std::string, MaskContent> mask_content_slots_;
     std::unordered_map<std::string, GLuint> framebuffer_slots_;
     MeshSlot pano_rect_mesh_;
     MeshSlot cylinder_mesh_;
@@ -579,10 +820,13 @@ private:
         GLint edge_alpha_width = -1;
     };
     GlobalRotationUniforms global_rotation_uniforms_;
+    GlobalRotationUniforms dma_global_uniforms_;
     CylinderUniforms cylinder_uniforms_;
+    CylinderUniforms external_cylinder_uniforms_;
 
     Status createContext();
     Status buildPrograms();
+    Status ensureExternalPrograms();
     void collectDeviceInfo();
     void destroy();
 
@@ -661,7 +905,7 @@ private:
     Result<Image> readBackBgra8(GLuint framebuffer,
                                 GLenum attachment,
                                 std::size_t width,
-                                std::size_t height);
+                                std::size_t height,bool flipped=true);
 };
 
 Status GlesComputeBackend::createContext() {
@@ -669,11 +913,7 @@ Status GlesComputeBackend::createContext() {
     // 让同一份实现覆盖容器、无头服务器与桌面会话。
     auto tryDisplay = [&](EGLDisplay candidate) {
         if (candidate == EGL_NO_DISPLAY) return false;
-        EGLint major = 0;
-        EGLint minor = 0;
-        if (api_.eglInitialize(candidate, &major, &minor) != EGL_TRUE) {
-            return false;
-        }
+        if (!retainEglDisplay(api_, candidate)) return false;
         display_ = candidate;
         return true;
     };
@@ -892,16 +1132,112 @@ Status GlesComputeBackend::buildPrograms() {
     return checkGl("初始化 program 与 uniform 缓存");
 }
 
+Status GlesComputeBackend::ensureExternalPrograms() {
+    if (external_pano_rect_program_ && external_cylinder_program_) return Status::success();
+    bool supported = false;
+    GLint extensions = 0;
+    api_.glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+    for (GLint i = 0; i < extensions; ++i) {
+        const auto* name = api_.glGetStringi(GL_EXTENSIONS, GLuint(i));
+        if (name && std::strcmp(reinterpret_cast<const char*>(name),
+                                "GL_OES_EGL_image_external_essl3") == 0) supported = true;
+    }
+    if (!supported) return Status::error(ErrorCode::unsupported,
+        "NV12/NV15 DMA input requires GL_OES_EGL_image_external_essl3");
+    const auto build = [&](const char* vertex_source, const char* fragment_source,
+                           const char* label) -> Result<GLuint> {
+        std::string source = fragment_source;
+        source.insert(source.find('\n') + 1, "#extension GL_OES_EGL_image_external_essl3 : require\n");
+        // Only the two raw fisheyes are external YUV textures. Masks, seam,
+        // correction tables and all framebuffer targets retain their formats.
+        for (const char* name : {"master_texture", "slave_texture"}) {
+            const std::string original = std::string("uniform highp sampler2D ") + name + ";";
+            const auto position = source.find(original);
+            if (position == std::string::npos) return Status::error(ErrorCode::invalid_format,
+                "External fisheye shader is missing a raw sampler");
+            source.replace(position, original.size(), std::string("uniform highp samplerExternalOES ") + name + ";");
+        }
+        auto vertex = compileShader(GL_VERTEX_SHADER, vertex_source, label);
+        if (!vertex) return vertex.status();
+        auto fragment = compileShader(GL_FRAGMENT_SHADER, source.c_str(), label);
+        if (!fragment) { api_.glDeleteShader(vertex.value()); return fragment.status(); }
+        return linkProgram({vertex.value(), fragment.value()}, label);
+    };
+    auto pano = build(kPanoRectVertex, kPanoRectFragment, "external.pano_rect");
+    if (!pano) return pano.status();
+    auto cylinder = build(kCylinderVertex, kCpstCylinderFragment, "external.cylinder");
+    if (!cylinder) { api_.glDeleteProgram(pano.value()); return cylinder.status(); }
+    const auto sampler = [&](GLuint program, const char* name, GLint unit) {
+        api_.glUniform1i(api_.glGetUniformLocation(program, name), unit);
+    };
+    api_.glUseProgram(pano.value());
+    sampler(pano.value(), "master_texture", 0);
+    sampler(pano.value(), "slave_texture", 1);
+    sampler(pano.value(), "master_mask", 2);
+    sampler(pano.value(), "slave_mask", 3);
+    api_.glUseProgram(cylinder.value());
+    const char* names[] = {"slave_texture", "master_texture", "seam_texture", "factor00_texture",
+        "factor01_texture", "alpha_texture", "edge_factor00_texture", "edge_factor01_texture", "edge_alpha_texture"};
+    for (GLint i = 0; i < 9; ++i) sampler(cylinder.value(), names[i], i);
+    const auto location = [&](const char* name) { return api_.glGetUniformLocation(cylinder.value(), name); };
+    auto& uniforms = external_cylinder_uniforms_;
+    uniforms.stitch_width = location("stitch_width");
+    uniforms.texture_scale = location("texture_scale");
+    uniforms.ext_alpha_ratio = location("ext_alpha_ratio");
+    uniforms.edge_ext_alpha_ratio = location("edge_ext_alpha_ratio");
+    uniforms.factor_width = location("factor_width");
+    uniforms.alpha_width = location("alpha_width");
+    uniforms.edge_factor_width = location("edge_factor_width");
+    uniforms.edge_alpha_width = location("edge_alpha_width");
+    auto status = checkGl("External fisheye shader initialization");
+    if (!status) {
+        api_.glDeleteProgram(pano.value()); api_.glDeleteProgram(cylinder.value()); return status;
+    }
+    external_pano_rect_program_ = pano.value();
+    external_cylinder_program_ = cylinder.value();
+    return Status::success();
+}
+
 void GlesComputeBackend::destroy() {
+    frame_epoch_.reset();
+    pano_gpu_slots_={};seam_gpu_slots_={};transfer_counters_={};
+    warp_threshold_content_={};
     if (display_ != EGL_NO_DISPLAY && context_ != EGL_NO_CONTEXT) {
         api_.eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
                             context_);
+        api_.glFinish();
+        auto destroyImage=reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(api_.eglGetProcAddress("eglDestroyImageKHR"));
+        for(auto& entry:dma_slots_){
+            const auto& cache=entry.second;
+            if(dma_cache_profile_ && (cache.hits || cache.imports || cache.evictions))
+                std::fprintf(stderr,"profile stage=dma_cache mode=%s policy=%s role=%s capacity=%zu hit=%llu import=%llu evict=%llu\n",
+                    dma_allocation_cache_?"allocation":"frame",dma_cache_front_?"front":"lru",entry.first.c_str(),cache.slots.size(),
+                    static_cast<unsigned long long>(cache.hits),
+                    static_cast<unsigned long long>(cache.imports),
+                    static_cast<unsigned long long>(cache.evictions));
+            for(auto& slot:entry.second.slots){
+                if(slot.texture)api_.glDeleteTextures(1,&slot.texture);
+                if(destroyImage && slot.image!=EGL_NO_IMAGE_KHR)destroyImage(display_,slot.image);
+            }
+        }
+        dma_slots_.clear();
+        if(dma_cache_profile_ && dma_allocation_cache_)
+            std::fprintf(stderr,"profile stage=dma_frame_leases capacity=%zu peak=%zu capacity_finish=%llu\n",
+                dma_pending_capacity_,dma_pending_peak_,static_cast<unsigned long long>(dma_lease_finishes_));
+        if(dma_global_program_)api_.glDeleteProgram(dma_global_program_);
+        dma_global_program_=0;
+        if(dma_global_trig_program_)api_.glDeleteProgram(dma_global_trig_program_);
+        dma_global_trig_program_=0;
+        dma_global_trig_output_size_=-1;
+        dma_global_uniforms_={};
+        dma_global_trig_content_={};
         for (auto& entry : texture_slots_) {
             if (entry.second.id != 0U) {
                 api_.glDeleteTextures(1, &entry.second.id);
             }
         }
         texture_slots_.clear();
+        mask_content_slots_.clear();
         for (auto& entry : framebuffer_slots_) {
             if (entry.second != 0U) {
                 api_.glDeleteFramebuffers(1, &entry.second);
@@ -925,6 +1261,18 @@ void GlesComputeBackend::destroy() {
         };
         release_mesh(pano_rect_mesh_);
         release_mesh(cylinder_mesh_);
+        if(p010_program_){api_.glDeleteProgram(p010_program_);p010_program_=0;}
+        if(ai_warp_program_){api_.glDeleteProgram(ai_warp_program_);ai_warp_program_=0;}
+        if(ai_warp_threshold_program_){api_.glDeleteProgram(ai_warp_threshold_program_);ai_warp_threshold_program_=0;}
+        if(ai_warp_thresholds_){api_.glDeleteBuffers(1,&ai_warp_thresholds_);ai_warp_thresholds_=0;}
+        if(ai_box_program_){api_.glDeleteProgram(ai_box_program_);ai_box_program_=0;}
+        if(ai_resample_program_){api_.glDeleteProgram(ai_resample_program_);ai_resample_program_=0;}
+        if(ai_native_resample_program_){api_.glDeleteProgram(ai_native_resample_program_);ai_native_resample_program_=0;}
+        if(p010_parameters_){api_.glDeleteBuffers(1,&p010_parameters_);p010_parameters_=0;}
+        for(GLuint program:{ai_overlap_bounds_program_,ai_overlap_blend_program_})if(program)api_.glDeleteProgram(program);
+        ai_overlap_bounds_program_=ai_overlap_blend_program_=0;
+        for(GLuint buffer:{ai_overlap_bounds_buffer_,ai_overlap_params_buffer_,ai_overlap_blend_buffer_})if(buffer)api_.glDeleteBuffers(1,&buffer);
+        ai_overlap_bounds_buffer_=ai_overlap_params_buffer_=ai_overlap_blend_buffer_=0;
         if (global_rotation_program_ != 0U) {
             api_.glDeleteProgram(global_rotation_program_);
             global_rotation_program_ = 0U;
@@ -937,13 +1285,19 @@ void GlesComputeBackend::destroy() {
             api_.glDeleteProgram(cylinder_program_);
             cylinder_program_ = 0U;
         }
+        if (external_pano_rect_program_) api_.glDeleteProgram(external_pano_rect_program_);
+        if (external_cylinder_program_) api_.glDeleteProgram(external_cylinder_program_);
+        external_pano_rect_program_ = external_cylinder_program_ = 0;
         api_.eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
                             EGL_NO_CONTEXT);
         api_.eglDestroyContext(display_, context_);
         context_ = EGL_NO_CONTEXT;
     }
+    // Keep frame dependencies through glFinish and context teardown, including
+    // failed dispatches or a context lost before a normal completion boundary.
+    dma_pending_leases_.clear();
     if (display_ != EGL_NO_DISPLAY) {
-        api_.eglTerminate(display_);
+        releaseEglDisplay(api_, display_);
         display_ = EGL_NO_DISPLAY;
     }
 }
@@ -951,6 +1305,31 @@ void GlesComputeBackend::destroy() {
 // ---------------------------------------------------------------------------
 // 槽位缓存
 // ---------------------------------------------------------------------------
+
+Result<std::shared_ptr<GlesComputeBackend::GlesBgra8Storage>> GlesComputeBackend::frameStorage(const GpuBgra8Frame& frame) const {
+    auto storage=std::dynamic_pointer_cast<GlesBgra8Storage>(GpuBgra8FrameAccess::storage(frame));
+    if(!frame.valid() || !storage || storage->epoch.lock()!=frame_epoch_)
+        return Status::error(ErrorCode::invalid_argument,"GPU BGRA8 frame is stale or belongs to another session");
+    return storage;
+}
+GpuBgra8Frame GlesComputeBackend::makeFrame(GLuint texture,std::size_t w,std::size_t h,bool flipped,std::shared_ptr<void> lease) {
+    auto storage=std::make_shared<GlesBgra8Storage>();
+    storage->epoch=frame_epoch_;storage->lease=std::move(lease);storage->texture=texture;storage->flipped=flipped;
+    return GpuBgra8FrameAccess::make(w,h,std::move(storage));
+}
+Result<Image> GlesComputeBackend::readBgra8Frame(const GpuBgra8Frame& frame) {
+    auto storage=frameStorage(frame);if(!storage)return storage.status();
+    auto status=makeCurrent();if(!status)return status;
+    auto fbo=framebufferForSlot("resident.validation.readback");if(!fbo)return fbo.status();
+    api_.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    api_.glBindFramebuffer(GL_FRAMEBUFFER,fbo.value());
+    api_.glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,storage.value()->texture,0);
+    if(api_.glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)
+        return Status::error(ErrorCode::io_error,"Resident frame readback framebuffer incomplete");
+    auto result=readBackBgra8(fbo.value(),GL_COLOR_ATTACHMENT0,frame.width(),frame.height(),storage.value()->flipped);
+    if(result)++transfer_counters_.explicit_bgra8_readback_count;
+    return result;
+}
 
 Result<GLuint> GlesComputeBackend::textureForSlot(const char* slot,
                                                   GLenum internal_format,
@@ -962,6 +1341,11 @@ Result<GLuint> GlesComputeBackend::textureForSlot(const char* slot,
         cached.width == width && cached.height == height) {
         return cached.id;
     }
+    // A GL name may be recycled after reallocation. Invalidate the content
+    // snapshot as well, even if the new texture eventually gets the same name.
+    mask_content_slots_.erase(slot);
+    if(std::strcmp(slot,"dma.global.trig")==0)dma_global_trig_content_={};
+    if(std::strcmp(slot,"ai.warp.threshold.coefficients")==0)warp_threshold_content_={};
     if (cached.id != 0U) {
         api_.glDeleteTextures(1, &cached.id);
         cached = TextureSlot{};
@@ -1065,6 +1449,13 @@ Status GlesComputeBackend::uploadSrgbMask(const char* slot,
                                  mask.height, true);
     if (!cached) return cached.status();
     texture = cached.value();
+    auto& content = mask_content_slots_[slot];
+    if (content.texture == texture && content.width == mask.width && content.height == mask.height &&
+        content.encoded_red == mask.encoded_red) return Status::success();
+    // Callback owners may edit a public mask between frames; retain its bytes,
+    // not its address. Invalidate before uploading so an error cannot bless
+    // partially replaced texture contents as the old cached snapshot.
+    content.texture = 0;
     // 产品 mask 只使用红通道，但必须按 sRGB EOTF 在采样阶段线性化，因此这里
     // 使用 SRGB8_ALPHA8 而不是普通 R8：与 Metal 的 BGRA8Unorm_sRGB 一致。
     std::vector<std::uint8_t> rgba(mask.width * mask.height * 4U);
@@ -1080,7 +1471,13 @@ Status GlesComputeBackend::uploadSrgbMask(const char* slot,
                          static_cast<GLsizei>(mask.width),
                          static_cast<GLsizei>(mask.height),
                          GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    return checkGl("上传 sRGB mask 纹理");
+    auto status = checkGl("上传 sRGB mask 纹理");
+    if (!status) return status;
+    content.encoded_red = mask.encoded_red;
+    content.width = mask.width;
+    content.height = mask.height;
+    content.texture = texture;
+    return Status::success();
 }
 
 Status GlesComputeBackend::uploadFloatRow(
@@ -1297,7 +1694,7 @@ Result<Rgba16FloatImage> GlesComputeBackend::readBackRgba16Float(
 Result<Image> GlesComputeBackend::readBackBgra8(GLuint framebuffer,
                                                 GLenum attachment,
                                                 std::size_t width,
-                                                std::size_t height) {
+                                                std::size_t height,bool flipped) {
     api_.glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     api_.glReadBuffer(attachment);
     std::vector<std::uint8_t> pixels(width * height * 4U);
@@ -1315,7 +1712,7 @@ Result<Image> GlesComputeBackend::readBackBgra8(GLuint framebuffer,
     // 并换回产品要求的 BGRA 物理字节序。
     for (std::size_t row = 0; row < height; ++row) {
         const std::uint8_t* source =
-            pixels.data() + (height - 1U - row) * width * 4U;
+            pixels.data() + (flipped ? height - 1U - row : row) * width * 4U;
         std::uint8_t* target = image.pixels.data() + row * image.row_stride;
         for (std::size_t column = 0; column < width; ++column) {
             target[column * 4U + 0U] = source[column * 4U + 2U];
@@ -1403,6 +1800,17 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
     uploaded = uploadBgra8("cylinder.seam", seam, seam_texture);
     if (!uploaded) return uploaded;
 
+    auto target=cylinderTextures(mesh,slave_texture,master_texture,seam_texture,
+        output_width,output_height,cpst,options,texture_scale,float(slave.height));
+    if(!target)return target.status();
+    auto readback=framebufferForSlot("cylinder.readback");if(!readback)return readback.status();
+    return readBackRgba16Float(readback.value(),target.value(),output_width,output_height,true);
+}
+Result<GLuint> GlesComputeBackend::cylinderTextures(
+    const DjiEisDualCameraCpuMesh& mesh,GLuint slave_texture,GLuint master_texture,GLuint seam_texture,
+    std::size_t output_width,std::size_t output_height,const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisCpuCylinderOptions& options,float texture_scale,float source_height,bool external) {
+    Status uploaded;
     const std::size_t alpha_width =
         std::max<std::size_t>(1U, static_cast<std::size_t>(cpst.ext_alpha_h));
     const std::size_t edge_alpha_width = std::max<std::size_t>(
@@ -1482,14 +1890,19 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
     api_.glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
     api_.glClear(GL_COLOR_BUFFER_BIT);
 
-    api_.glUseProgram(cylinder_program_);
-    const auto bind = [&](GLuint texture, GLint unit) {
+    api_.glUseProgram(external ? external_cylinder_program_ : cylinder_program_);
+    const auto bind = [&](GLuint texture, GLint unit, GLenum target = GL_TEXTURE_2D) {
         api_.glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
-        api_.glBindTexture(GL_TEXTURE_2D, texture);
+        api_.glBindTexture(target, texture);
     };
-    bind(slave_texture, 0);
-    bind(master_texture, 1);
+    const GLenum raw_target = external ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+    bind(slave_texture, 0, raw_target);
+    bind(master_texture, 1, raw_target);
     bind(seam_texture, 2);
+    // A resident blend target starts with nearest filtering for imageStore;
+    // Cylinder must sample it exactly like the linearly filtered CPU upload.
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
     bind(factor00, 3);
     bind(factor01, 4);
     bind(alpha, 5);
@@ -1499,21 +1912,21 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
 
     // ext_alpha_ratio 与 Metal 的 CpstCylinderParams 完全同义：alpha 高度
     // 相对两眼原图高度的比例，不是 seam 高度。
-    const float source_height = static_cast<float>(slave.height);
-    api_.glUniform1f(cylinder_uniforms_.stitch_width, options.stitch_width);
-    api_.glUniform1f(cylinder_uniforms_.texture_scale, texture_scale);
-    api_.glUniform1f(cylinder_uniforms_.ext_alpha_ratio,
+    const auto& uniforms = external ? external_cylinder_uniforms_ : cylinder_uniforms_;
+    api_.glUniform1f(uniforms.stitch_width, options.stitch_width);
+    api_.glUniform1f(uniforms.texture_scale, texture_scale);
+    api_.glUniform1f(uniforms.ext_alpha_ratio,
                      static_cast<float>(cpst.ext_alpha_h) / source_height);
     api_.glUniform1f(
-        cylinder_uniforms_.edge_ext_alpha_ratio,
+        uniforms.edge_ext_alpha_ratio,
         static_cast<float>(cpst.edge_ext_alpha_h) / source_height);
-    api_.glUniform1i(cylinder_uniforms_.factor_width,
+    api_.glUniform1i(uniforms.factor_width,
                      static_cast<GLint>(cpst.factor_width));
-    api_.glUniform1i(cylinder_uniforms_.alpha_width,
+    api_.glUniform1i(uniforms.alpha_width,
                      static_cast<GLint>(alpha_width));
-    api_.glUniform1i(cylinder_uniforms_.edge_factor_width,
+    api_.glUniform1i(uniforms.edge_factor_width,
                      static_cast<GLint>(edge_factor_width));
-    api_.glUniform1i(cylinder_uniforms_.edge_alpha_width,
+    api_.glUniform1i(uniforms.edge_alpha_width,
                      static_cast<GLint>(edge_alpha_width));
 
     api_.glDrawElements(GL_TRIANGLE_STRIP, cylinder_mesh_.index_count,
@@ -1521,10 +1934,7 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
     const Status drawn = checkGl("Cylinder 绘制");
     if (!drawn) return drawn;
 
-    auto readback = framebufferForSlot("cylinder.readback");
-    if (!readback) return readback.status();
-    return readBackRgba16Float(readback.value(), target.value(),
-                               output_width, output_height, true);
+    return target.value();
 }
 
 // ---------------------------------------------------------------------------
@@ -1550,6 +1960,13 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
     GLuint slave_texture = 0U;
     uploaded = uploadRgba16Float("pano_rect.slave", slave, slave_texture);
     if (!uploaded) return uploaded;
+    return panoRectTextures(mesh,masks,output_width,output_height,first_row,row_count,master_texture,slave_texture);
+}
+Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t output_width,std::size_t output_height,std::size_t first_row,std::size_t row_count,
+    GLuint master_texture,GLuint slave_texture,bool external,const std::string& prefix) {
+    Status uploaded;
     GLuint master_mask = 0U;
     uploaded = uploadSrgbMask("pano_rect.master_mask", masks.camera_0_master,
                               master_mask);
@@ -1559,10 +1976,10 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
                               slave_mask);
     if (!uploaded) return uploaded;
 
-    auto upper_target = textureForSlot("pano_rect.upper", GL_RGBA8,
+    auto upper_target = textureForSlot((prefix+".upper").c_str(), GL_RGBA8,
                                        output_width, row_count, false);
     if (!upper_target) return upper_target.status();
-    auto lower_target = textureForSlot("pano_rect.lower", GL_RGBA8,
+    auto lower_target = textureForSlot((prefix+".lower").c_str(), GL_RGBA8,
                                        output_width, row_count, false);
     if (!lower_target) return lower_target.status();
 
@@ -1598,13 +2015,14 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
     api_.glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
     api_.glClear(GL_COLOR_BUFFER_BIT);
 
-    api_.glUseProgram(pano_rect_program_);
-    const auto bind = [&](GLuint texture, GLint unit) {
+    api_.glUseProgram(external ? external_pano_rect_program_ : pano_rect_program_);
+    const auto bind = [&](GLuint texture, GLint unit, GLenum target = GL_TEXTURE_2D) {
         api_.glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
-        api_.glBindTexture(GL_TEXTURE_2D, texture);
+        api_.glBindTexture(target, texture);
     };
-    bind(master_texture, 0);
-    bind(slave_texture, 1);
+    const GLenum raw_target = external ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
+    bind(master_texture, 0, raw_target);
+    bind(slave_texture, 1, raw_target);
     bind(master_mask, 2);
     bind(slave_mask, 3);
 
@@ -1613,15 +2031,885 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectRows(
     const Status drawn = checkGl("PanoRect 绘制");
     if (!drawn) return drawn;
 
-    auto upper = readBackBgra8(framebuffer.value(), GL_COLOR_ATTACHMENT0,
-                               output_width, row_count);
-    if (!upper) return upper.status();
-    auto lower = readBackBgra8(framebuffer.value(), GL_COLOR_ATTACHMENT1,
-                               output_width, row_count);
-    if (!lower) return lower.status();
-    return DjiPanoRectBgra8Pair{std::move(upper).value(),
-                                std::move(lower).value()};
+    api_.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    return std::array<GLuint,2>{upper_target.value(),lower_target.value()};
 }
+Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectTextures(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t output_width,std::size_t output_height,std::size_t first_row,std::size_t row_count,
+    GLuint master_texture,GLuint slave_texture,bool external) {
+    auto textures=panoRectTextureTargets(mesh,masks,output_width,output_height,first_row,row_count,
+        master_texture,slave_texture,external,"pano_rect");
+    if(!textures)return textures.status();
+    auto upper=readAiTexture(textures.value()[0],output_width,row_count,PixelFormat::bgra8);
+    if(!upper)return upper.status();
+    ++transfer_counters_.pano_bgra8_readback_count;
+    auto lower=readAiTexture(textures.value()[1],output_width,row_count,PixelFormat::bgra8);
+    if(!lower)return lower.status();
+    ++transfer_counters_.pano_bgra8_readback_count;
+    return DjiPanoRectBgra8Pair{std::move(upper).value(),std::move(lower).value()};
+}
+
+Status GlesComputeBackend::finishDmaWork(const char* operation) {
+    api_.glFinish();
+    const auto status=checkGl(operation);
+    if(status)dma_pending_leases_.clear();
+    return status;
+}
+Status GlesComputeBackend::retainDmaFrames(std::initializer_list<const DmaBufImage*> frames) {
+    if(!dma_allocation_cache_)return Status::success();
+    const auto contains=[](const auto& leases,const std::shared_ptr<void>& lease) {
+        return std::any_of(leases.begin(),leases.end(),[&](const auto& item) {
+            return !item.owner_before(lease) && !lease.owner_before(item);
+        });
+    };
+    std::size_t added=0;
+    for(auto at=frames.begin();at!=frames.end();++at) {
+        const auto& lease=(*at)->lease;
+        if(contains(dma_pending_leases_,lease))continue;
+        const bool already_added=std::any_of(frames.begin(),at,[&](const auto* frame) {
+            return !frame->lease.owner_before(lease) && !lease.owner_before(frame->lease);
+        });
+        if(!already_added)++added;
+    }
+    if(dma_pending_leases_.size()+added>dma_pending_capacity_) {
+        // Called after all imports, immediately before submission: an import
+        // eviction cannot retire this submission's leases before its draw.
+        auto status=finishDmaWork("DMA frame lease capacity completion");
+        if(!status)return status;
+        DmaCache::count(dma_lease_finishes_);
+    }
+    for(const auto* frame:frames)
+        if(!contains(dma_pending_leases_,frame->lease))dma_pending_leases_.push_back(frame->lease);
+    dma_pending_peak_=std::max(dma_pending_peak_,dma_pending_leases_.size());
+    return Status::success();
+}
+Status GlesComputeBackend::validateDmaOutputAllocation(const DmaBufImage& output,
+    const DmaBufImage& master,const DmaBufImage& slave) const {
+    if(!dma_allocation_cache_)return Status::success();
+    auto out=dmaAllocationIdentity(output.fd);if(!out)return out.status();
+    for(const auto* input:{&master,&slave}) {
+        auto identity=dmaAllocationIdentity(input->fd);if(!identity)return identity.status();
+        if(sameDmaAllocation(out.value(),identity.value()))
+            return Status::error(ErrorCode::invalid_argument,"DMA output aliases an input allocation (including duplicated fds)");
+    }
+    return Status::success();
+}
+
+Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBufImage& buffer) {
+    const GLenum target = buffer.format == DmaBufPixelFormat::rgba8 ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES;
+    if (buffer.format != DmaBufPixelFormat::rgba8 && buffer.format != DmaBufPixelFormat::nv12 &&
+        buffer.format != DmaBufPixelFormat::nv15)
+        return Status::error(ErrorCode::unsupported,"GLES DMA import requires RGBA8, NV12 or NV15");
+    struct stat identity{};
+    if(dma_allocation_cache_) {
+        auto inspected=dmaAllocationIdentity(buffer.fd);if(!inspected)return inspected.status();
+        identity=inspected.value();
+    }
+    auto& cache=dma_slots_[slot];
+    auto& slots=cache.slots;
+    if(slots.empty())slots.resize(dma_allocation_cache_?dma_allocation_capacity_:3);
+    for(auto candidate=slots.begin();candidate!=slots.end();++candidate)
+        if(candidate->texture && candidate->target==target &&
+           (dma_allocation_cache_
+                ? candidate->allocation && sameDmaAllocation(candidate->allocation->identity,identity) &&
+                  sameDmaLayout(candidate->buffer,buffer)
+                : sameDmaBufImageIdentity(candidate->buffer,buffer))) {
+            const GLuint texture=candidate->texture;
+            if(dma_cache_profile_)DmaCache::count(cache.hits);
+            if(!dma_cache_front_)std::rotate(slots.begin(),candidate,candidate+1);
+            return texture;
+        }
+    auto empty=std::find_if(slots.begin(),slots.end(),[](const auto& image){return !image.texture;});
+    auto selected=empty!=slots.end()?empty:(dma_cache_front_?slots.begin():slots.end()-1);
+    auto& cached=*selected;
+    auto createImage=reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(api_.eglGetProcAddress("eglCreateImageKHR"));
+    auto destroyImage=reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(api_.eglGetProcAddress("eglDestroyImageKHR"));
+    auto bindImage=reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(api_.eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    if(!createImage || !destroyImage || !bindImage)return Status::error(ErrorCode::unsupported,"Missing EGL DMA-BUF image entry points");
+    if(cached.texture){
+        auto finished=finishDmaWork("DMA import cache eviction completion");if(!finished)return finished;
+        api_.glDeleteTextures(1,&cached.texture);destroyImage(display_,cached.image);cached={};
+        if(dma_cache_profile_)DmaCache::count(cache.evictions);
+    }
+    std::shared_ptr<DmaAllocation> allocation;
+    int import_fd=buffer.fd;
+    if(dma_allocation_cache_) {
+        allocation=std::make_shared<DmaAllocation>();
+        allocation->fd=::fcntl(buffer.fd,F_DUPFD_CLOEXEC,0);
+        if(allocation->fd<0)return Status::error(ErrorCode::io_error,"DMA-BUF allocation fd duplication failed");
+        auto retained=dmaAllocationIdentity(allocation->fd);if(!retained)return retained.status();
+        if(!sameDmaAllocation(identity,retained.value()))
+            return Status::error(ErrorCode::invalid_argument,"DMA-BUF fd changed while retaining its allocation");
+        allocation->identity=retained.value();
+        import_fd=allocation->fd;
+    }
+    // DRM_FORMAT_ABGR8888 describes R,G,B,A byte order on little-endian ARM.
+    constexpr EGLint abgr8888='A'|('B'<<8)|('2'<<16)|('4'<<24);
+    constexpr EGLint nv12='N'|('V'<<8)|('1'<<16)|('2'<<24);
+    constexpr EGLint nv15='N'|('V'<<8)|('1'<<16)|('5'<<24);
+    const EGLint format = buffer.format == DmaBufPixelFormat::rgba8 ? abgr8888 :
+        buffer.format == DmaBufPixelFormat::nv12 ? nv12 : nv15;
+    std::vector<EGLint> attributes={EGL_WIDTH,EGLint(buffer.width),EGL_HEIGHT,EGLint(buffer.height),
+        EGL_LINUX_DRM_FOURCC_EXT,format,EGL_DMA_BUF_PLANE0_FD_EXT,import_fd,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT,0,EGL_DMA_BUF_PLANE0_PITCH_EXT,EGLint(buffer.stride_bytes)};
+    if (target == GL_TEXTURE_EXTERNAL_OES) {
+        const auto uv_offset = std::size_t(buffer.stride_bytes) * buffer.storage_height;
+        if (uv_offset > std::size_t(std::numeric_limits<EGLint>::max()))
+            return Status::error(ErrorCode::invalid_argument,"DMA chroma plane offset exceeds EGL range");
+        // NV15 is compact 10-bit semiplanar data: both EGL pitches remain the
+        // MPP byte stride (e.g. 4864 for width3840), never a pixel conversion.
+        attributes.insert(attributes.end(), {EGL_DMA_BUF_PLANE1_FD_EXT,import_fd,
+            EGL_DMA_BUF_PLANE1_OFFSET_EXT,EGLint(uv_offset),
+            EGL_DMA_BUF_PLANE1_PITCH_EXT,EGLint(buffer.stride_bytes),
+            EGL_YUV_COLOR_SPACE_HINT_EXT,EGL_ITU_REC709_EXT,
+            EGL_SAMPLE_RANGE_HINT_EXT,EGL_YUV_NARROW_RANGE_EXT});
+    }
+    attributes.push_back(EGL_NONE);
+    auto image=createImage(display_,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,nullptr,attributes.data());
+    if(image==EGL_NO_IMAGE_KHR)return Status::error(ErrorCode::unsupported,
+        std::string("EGL could not import linear ")+(buffer.format==DmaBufPixelFormat::rgba8?"RGBA8":
+        buffer.format==DmaBufPixelFormat::nv12?"NV12":"NV15")+" DMA-BUF");
+    GLuint texture=0;api_.glGenTextures(1,&texture);api_.glBindTexture(target,texture);
+    bindImage(target,image);
+    api_.glTexParameteri(target,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    api_.glTexParameteri(target,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    api_.glTexParameteri(target,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    api_.glTexParameteri(target,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    auto status=checkGl("DMA-BUF EGL image binding");
+    if(!status){api_.glDeleteTextures(1,&texture);destroyImage(display_,image);return status;}
+    cached={texture,image,buffer,target,std::move(allocation)};
+    if(dma_allocation_cache_) {
+        cached.buffer.fd=import_fd;
+        cached.buffer.lease.reset();
+    }
+    if(dma_cache_profile_)DmaCache::count(cache.imports);
+    if(!dma_cache_front_)std::rotate(slots.begin(),selected,selected+1);
+    return texture;
+}
+
+Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectDmaBufRows(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t w,std::size_t h,std::size_t first,std::size_t rows,
+    const DmaBufImage& master,const DmaBufImage& slave) {
+    auto status=makeCurrent();if(!status)return status;
+    const bool external=master.format!=DmaBufPixelFormat::rgba8;
+    if(external){status=ensureExternalPrograms();if(!status)return status;}
+    auto m=importDma("raw.master",master);if(!m)return m.status();
+    auto s=importDma("raw.slave",slave);if(!s)return s.status();
+    status=retainDmaFrames({&master,&slave});if(!status)return status;
+    return panoRectTextures(mesh,masks,w,h,first,rows,m.value(),s.value(),external);
+}
+
+Result<DjiPanoRectGpuBgra8Pair> GlesComputeBackend::panoRectDmaBufGpuRows(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t w,std::size_t h,std::size_t first,std::size_t rows,
+    const DmaBufImage& master,const DmaBufImage& slave) {
+    std::size_t slot=0;
+    while(slot<pano_gpu_slots_.size() && !pano_gpu_slots_[slot].lease.expired())++slot;
+    if(slot==pano_gpu_slots_.size())
+        return Status::error(ErrorCode::invalid_argument,"Resident PanoRect pool exhausted; release an earlier frame pair");
+    auto status=makeCurrent();if(!status)return status;
+    const bool external=master.format!=DmaBufPixelFormat::rgba8;
+    if(external){status=ensureExternalPrograms();if(!status)return status;}
+    auto m=importDma("raw.master",master);if(!m)return m.status();
+    auto s=importDma("raw.slave",slave);if(!s)return s.status();
+    status=retainDmaFrames({&master,&slave});if(!status)return status;
+    auto targets=panoRectTextureTargets(mesh,masks,w,h,first,rows,m.value(),s.value(),external,
+        "resident.pano."+std::to_string(slot));
+    if(!targets)return targets.status();
+    auto lease=std::make_shared<int>(0);
+    pano_gpu_slots_[slot].lease=lease;
+    return DjiPanoRectGpuBgra8Pair{makeFrame(targets.value()[0],w,rows,true,lease),
+        makeFrame(targets.value()[1],w,rows,true,std::move(lease))};
+}
+
+Result<GLuint> GlesComputeBackend::dmaGlobalTrig(std::size_t width,std::size_t height) {
+    if(!dma_global_trig_program_){
+        auto shader=compileShader(GL_COMPUTE_SHADER,kDmaGlobalTrigCompute,"dma.global.trig");
+        if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"dma.global.trig");
+        if(!program)return program.status();
+        const auto location=api_.glGetUniformLocation(program.value(),"output_size");
+        auto status=checkGl("DMA global trig initialization");
+        if(!status){api_.glDeleteProgram(program.value());return status;}
+        dma_global_trig_program_=program.value();
+        dma_global_trig_output_size_=location;
+    }
+    auto table=textureForSlot("dma.global.trig",GL_RGBA32F,std::max(width,height),2,false);
+    if(!table)return table.status();
+    // A same-sized texture alone is insufficient: e.g. 2048x1024 and
+    // 2048x512 share the table's storage size but have different theta rows.
+    // textureForSlot also invalidates this content snapshot on reallocation,
+    // including when the GL allocator recycles the exact same texture name.
+    if(dma_global_trig_content_.texture==table.value() &&
+       dma_global_trig_content_.width==width && dma_global_trig_content_.height==height)
+        return table.value();
+    dma_global_trig_content_={};
+    api_.glUseProgram(dma_global_trig_program_);
+    api_.glUniform2ui(dma_global_trig_output_size_,static_cast<GLuint>(width),static_cast<GLuint>(height));
+    api_.glBindImageTexture(0,table.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA32F);
+    api_.glDispatchCompute(static_cast<GLuint>((std::max(width,height)+63)/64),1,1);
+    api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    auto status=checkGl("DMA global trig generation");
+    if(!status)return status;
+    dma_global_trig_content_={table.value(),width,height};
+    return table.value();
+}
+
+Status GlesComputeBackend::cylinderGlobalDmaBuf(
+    const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
+    ConstImageView seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,float scale,
+    const DmaBufImage& output) {
+    auto status=makeCurrent();if(!status)return status;
+    GLuint texture=0;status=uploadBgra8("cylinder.seam",seam,texture);if(!status)return status;
+    ++transfer_counters_.cylinder_seam_bgra8_upload_count;
+    return cylinderGlobalDmaBufTexture(mesh,slave,master,texture,w,h,cpst,rotation,options,scale,output);
+}
+Status GlesComputeBackend::cylinderGlobalDmaBufGpu(
+    const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
+    const GpuBgra8Frame& seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,float scale,
+    const DmaBufImage& output) {
+    auto storage=frameStorage(seam);if(!storage)return storage.status();
+    if(storage.value()->flipped)
+        return Status::error(ErrorCode::invalid_argument,"Cylinder requires a top-first resident blended seam");
+    return cylinderGlobalDmaBufTexture(mesh,slave,master,storage.value()->texture,w,h,cpst,rotation,options,scale,output);
+}
+Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
+    const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
+    GLuint seamTexture,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
+    const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,float scale,
+    const DmaBufImage& output) {
+    auto status=makeCurrent();if(!status)return status;
+    const bool external=master.format!=DmaBufPixelFormat::rgba8;
+    if(external){status=ensureExternalPrograms();if(!status)return status;}
+    status=validateDmaOutputAllocation(output,master,slave);if(!status)return status;
+    auto s=importDma("raw.slave",slave);if(!s)return s.status();
+    auto m=importDma("raw.master",master);if(!m)return m.status();
+    auto out=importDma("final",output);if(!out)return out.status();
+    status=retainDmaFrames({&master,&slave,&output});if(!status)return status;
+    auto cylinder=cylinderTextures(mesh,s.value(),m.value(),seamTexture,w,h,cpst,options,scale,float(slave.height),external);
+    if(!cylinder)return cylinder.status();
+    if(!dma_global_program_){
+        std::string source=kGlobalRotationCompute;
+        auto at=source.find("layout(rgba16f");source.replace(at,14,"layout(rgba8");
+        const std::string sample="texture(src, source_uv)";
+        at=source.find(sample);source.replace(at,sample.size(),"texture(src, vec2(source_uv.x, 1.0-source_uv.y))");
+        if(dma_global_trig_enabled_){
+            const std::string sampler="uniform highp sampler2D src;";
+            at=source.find(sampler);
+            source.insert(at+sampler.size(),"\nuniform highp sampler2D trig_table;");
+            const auto begin=source.find("    float u =");
+            const auto end=source.find("    vec3 rotated =",begin);
+            if(begin==std::string::npos || end==std::string::npos)
+                return Status::error(ErrorCode::io_error,"DMA global shader direction block is missing");
+            source.replace(begin,end-begin,
+                "    vec2 longitude_trig = texelFetch(trig_table, ivec2(gid.x, 0), 0).xy;\n"
+                "    vec2 theta_trig = texelFetch(trig_table, ivec2(gid.y, 1), 0).xy;\n"
+                "    vec3 direction = vec3(longitude_trig.y * theta_trig.x,\n"
+                "                          longitude_trig.x * theta_trig.x,\n"
+                "                          theta_trig.y);\n");
+        }
+        auto shader=compileShader(GL_COMPUTE_SHADER,source.c_str(),"dma.global");if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"dma.global");if(!program)return program.status();
+        api_.glUseProgram(program.value());
+        const auto location=[&](const char* name){return api_.glGetUniformLocation(program.value(),name);};
+        api_.glUniform1i(location("src"),0);
+        if(dma_global_trig_enabled_)api_.glUniform1i(location("trig_table"),1);
+        GlobalRotationUniforms uniforms;
+        uniforms.row0=location("row0");uniforms.row1=location("row1");uniforms.row2=location("row2");
+        uniforms.output_size=location("output_size");
+        status=checkGl("DMA global initialization");
+        if(!status){api_.glDeleteProgram(program.value());return status;}
+        dma_global_program_=program.value();dma_global_uniforms_=uniforms;
+    }
+    if(dma_global_trig_enabled_){
+        auto table=dmaGlobalTrig(output.width,output.height);if(!table)return table.status();
+        api_.glActiveTexture(GL_TEXTURE1);api_.glBindTexture(GL_TEXTURE_2D,table.value());
+    }
+    api_.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    api_.glUseProgram(dma_global_program_);
+    api_.glActiveTexture(GL_TEXTURE0);api_.glBindTexture(GL_TEXTURE_2D,cylinder.value());
+    // Texture slots initially use nearest filtering for framebuffer writes.
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    const auto& r=rotation.values;
+    api_.glUniform3f(dma_global_uniforms_.row0,r[0],r[1],r[2]);
+    api_.glUniform3f(dma_global_uniforms_.row1,r[3],r[4],r[5]);
+    api_.glUniform3f(dma_global_uniforms_.row2,r[6],r[7],r[8]);
+    api_.glUniform2ui(dma_global_uniforms_.output_size,output.width,output.height);
+    api_.glBindImageTexture(0,out.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+    api_.glDispatchCompute((output.width+7)/8,(output.height+7)/8,1);
+    api_.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    return finishDmaWork("DMA-BUF final render completion");
+}
+
+Result<GLuint> GlesComputeBackend::uploadP010(const std::string& slot,ConstP010Bt709LimitedView input) {
+    auto current=makeCurrent();if(!current)return current;
+    if(!p010_program_){
+        auto shader=compileShader(GL_COMPUTE_SHADER,kP010Compute,"p010.bt709");if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"p010.bt709");if(!program)return program.status();p010_program_=program.value();
+        api_.glUseProgram(p010_program_);
+        api_.glUniform1i(api_.glGetUniformLocation(p010_program_,"y_texture"),0);
+        api_.glUniform1i(api_.glGetUniformLocation(p010_program_,"uv_texture"),1);
+        api_.glGenBuffers(1,&p010_parameters_);api_.glBindBuffer(GL_SHADER_STORAGE_BUFFER,p010_parameters_);
+        const auto& parameters=p010Bt709LimitedShaderParameters();
+        api_.glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof(parameters),&parameters,GL_STATIC_DRAW);
+    }
+    auto y=textureForSlot((slot+".y").c_str(),GL_R16UI,input.width,input.height,false);if(!y)return y.status();
+    auto uv=textureForSlot((slot+".uv").c_str(),GL_RG16UI,input.width/2,input.height/2,false);if(!uv)return uv.status();
+    auto output=textureForSlot((slot+".rgb").c_str(),GL_RGBA16F,input.width,input.height,true);if(!output)return output.status();
+    auto plane=[&](GLuint texture,ConstP010PlaneView view,std::size_t w,std::size_t h,unsigned bytes,GLenum format){
+        const void* source=view.data;std::vector<std::uint8_t> packed;
+        std::size_t stride=view.row_stride_bytes;
+        if(stride%bytes){packed.resize(w*h*bytes);for(std::size_t row=0;row<h;++row)
+            std::memcpy(packed.data()+row*w*bytes,reinterpret_cast<const std::uint8_t*>(view.data)+row*stride,w*bytes);
+            source=packed.data();stride=w*bytes;}
+        api_.glBindTexture(GL_TEXTURE_2D,texture);api_.glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+        api_.glPixelStorei(GL_UNPACK_ROW_LENGTH,static_cast<GLint>(stride/bytes));
+        api_.glTexSubImage2D(GL_TEXTURE_2D,0,0,0,static_cast<GLsizei>(w),static_cast<GLsizei>(h),format,GL_UNSIGNED_SHORT,source);
+        api_.glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+    };
+    plane(y.value(),input.y,input.width,input.height,2,GL_RED_INTEGER);
+    plane(uv.value(),input.cbcr,input.width/2,input.height/2,4,GL_RG_INTEGER);
+    auto uploaded=checkGl("P010 plane upload");if(!uploaded)return uploaded;
+    api_.glUseProgram(p010_program_);api_.glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,p010_parameters_);
+    api_.glActiveTexture(GL_TEXTURE0);api_.glBindTexture(GL_TEXTURE_2D,y.value());
+    api_.glActiveTexture(GL_TEXTURE1);api_.glBindTexture(GL_TEXTURE_2D,uv.value());
+    api_.glBindImageTexture(0,output.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA16F);
+    api_.glDispatchCompute(static_cast<GLuint>((input.width+15)/16),static_cast<GLuint>((input.height+15)/16),1);
+    api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT);
+    auto rendered=checkGl("P010 conversion");if(!rendered)return rendered;return output.value();
+}
+Result<Rgba16FloatImage> GlesComputeBackend::convertP010(ConstP010Bt709LimitedView input) {
+    auto texture=uploadP010("p010.reference",input);if(!texture)return texture.status();
+    auto framebuffer=framebufferForSlot("p010.reference.readback");if(!framebuffer)return framebuffer.status();
+    return readBackRgba16Float(framebuffer.value(),texture.value(),input.width,input.height,false);
+}
+Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectP010Rows(
+    const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
+    std::size_t w,std::size_t h,std::size_t first,std::size_t rows,
+    ConstP010Bt709LimitedView master,ConstP010Bt709LimitedView slave) {
+    auto a=uploadP010("pano_rect.p010.master",master);if(!a)return a.status();
+    auto b=uploadP010("pano_rect.p010.slave",slave);if(!b)return b.status();
+    return panoRectTextures(mesh,masks,w,h,first,rows,a.value(),b.value());
+}
+
+Result<GLuint> GlesComputeBackend::dispatchAiWarpThresholds(const std::array<GLuint,2>& images,
+    std::size_t w,std::size_t h,bool source_flipped) {
+    if(!ai_warp_threshold_program_){
+        const char* source=R"GLSL(#version 310 es
+#extension GL_EXT_gpu_shader5 : require
+precision highp float;
+precision highp int;
+layout(local_size_x=64) in;
+uniform highp sampler2D upper_image;
+uniform highp sampler2D lower_image;
+uniform highp sampler2D coefficients;
+uniform int source_flipped;
+uniform float epsilon_height;
+layout(std430,binding=0) writeonly buffer Thresholds {float thresholds[];};
+void main(){
+    int x=int(gl_GlobalInvocationID.x);ivec2 size=textureSize(upper_image,0);
+    if(x>=size.x)return;
+    int bottom=0,top=size.y-1;
+    // This is the unwarped alpha<128/255 threshold. Compensation's later
+    // boundary scan intentionally uses 0.99 and is a separate operation.
+    for(int y=size.y-1;y>=0;--y){
+        int row=source_flipped!=0?size.y-1-y:y;
+        if(texelFetch(lower_image,ivec2(x,row),0).a<0.5){bottom=y+1;break;}
+    }
+    for(int y=0;y<size.y;++y){
+        int row=source_flipped!=0?size.y-1-y:y;
+        if(texelFetch(upper_image,ivec2(x,row),0).a<0.5){top=max(y-1,0);break;}
+    }
+    if(top-bottom<45){thresholds[x]=0.0;return;}
+    int sum=top+bottom;
+    vec2 inverse=texelFetch(coefficients,ivec2(sum%size.y,sum/size.y),0).xy;
+    precise float margin=(float(top-bottom)-45.0)*0.5;
+    precise float numerator=epsilon_height*margin;
+    precise float first=fma(margin,inverse.x,1.0e-6);
+    precise float second=fma(numerator,inverse.y,1.0e-6);
+    // Explicit comparisons preserve std::min's operand/NaN behavior when
+    // gap==45 and bottom==0 (the second candidate is 0*infinity).
+    float value=second<first?second:first;
+    thresholds[x]=float(size.y)<value?float(size.y):value;
+}
+)GLSL";
+        auto shader=compileShader(GL_COMPUTE_SHADER,source,"ai.warp.thresholds");if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"ai.warp.thresholds");if(!program)return program.status();
+        ai_warp_threshold_program_=program.value();
+    }
+    auto coefficients=textureForSlot("ai.warp.threshold.coefficients",GL_RGBA32F,h,2,false);
+    if(!coefficients)return coefficients.status();
+    const float size=float(h)+1.0e-6f;
+    if(warp_threshold_content_.texture!=coefficients.value() || warp_threshold_content_.height!=h){
+        warp_threshold_content_={};
+        std::vector<float> table(h*2*4,0.f);
+        const float inverse_size=metalFastReciprocal(size);
+        for(std::size_t sum=45;sum<h*2;++sum){
+            // Only these sums can occur with top-bottom>=45. The two
+            // reciprocal arguments depend on geometry and sum, not pixels.
+            if(h<46 || sum>2*h-47)break;
+            const float center=(float(sum)+45.f)*.5f;
+            table[sum*4]=metalFastReciprocal(std::fma(-center,inverse_size,1.f));
+            table[sum*4+1]=metalFastReciprocal((float(sum)-45.f)*.5f);
+        }
+        api_.glBindTexture(GL_TEXTURE_2D,coefficients.value());
+        api_.glTexSubImage2D(GL_TEXTURE_2D,0,0,0,h,2,GL_RGBA,GL_FLOAT,table.data());
+        auto status=checkGl("Warp threshold geometry coefficients");if(!status)return status;
+        warp_threshold_content_={coefficients.value(),h};
+    }
+    if(!ai_warp_thresholds_)api_.glGenBuffers(1,&ai_warp_thresholds_);
+    api_.glBindBuffer(GL_SHADER_STORAGE_BUFFER,ai_warp_thresholds_);
+    api_.glBufferData(GL_SHADER_STORAGE_BUFFER,w*sizeof(float),nullptr,GL_DYNAMIC_DRAW);
+    api_.glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,ai_warp_thresholds_);
+    api_.glUseProgram(ai_warp_threshold_program_);
+    for(unsigned eye=0;eye<2;++eye){api_.glActiveTexture(GL_TEXTURE0+eye);api_.glBindTexture(GL_TEXTURE_2D,images[eye]);}
+    api_.glActiveTexture(GL_TEXTURE2);api_.glBindTexture(GL_TEXTURE_2D,coefficients.value());
+    const auto location=[&](const char* name){return api_.glGetUniformLocation(ai_warp_threshold_program_,name);};
+    api_.glUniform1i(location("upper_image"),0);api_.glUniform1i(location("lower_image"),1);
+    api_.glUniform1i(location("coefficients"),2);api_.glUniform1i(location("source_flipped"),source_flipped);
+    api_.glUniform1f(location("epsilon_height"),size);
+    api_.glDispatchCompute((w+63)/64,1,1);
+    api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    auto status=checkGl("GPU warp thresholds");if(!status)return status;
+    return ai_warp_thresholds_;
+}
+
+Result<std::array<GLuint,2>> GlesComputeBackend::dispatchAiWarp(ConstImageView a,ConstImageView b,const FlowField& flow,
+    const std::vector<float>& thresholds,std::size_t w,std::size_t h,float sx,float sy,bool manual_flow) {
+    if(!a.validate() || !b.validate() || a.width!=b.width || a.height!=b.height || a.format!=b.format ||
+       (a.format!=PixelFormat::rgba8 && a.format!=PixelFormat::bgra8) || !flow.validate() || !w || !h ||
+       w>16384 || h>16384 || a.width>16384 || a.height>16384 || flow.width>16384 || flow.height>16384 ||
+       thresholds.size()!=w || !std::isfinite(sx) || !std::isfinite(sy))
+        return Status::error(ErrorCode::invalid_argument,"Invalid AI warp contract");
+    for(float t:thresholds)if(!std::isfinite(t))return Status::error(ErrorCode::invalid_argument,"Nonfinite warp threshold");
+    auto status=makeCurrent();if(!status)return status;
+    if(!ai_warp_thresholds_)api_.glGenBuffers(1,&ai_warp_thresholds_);
+    api_.glBindBuffer(GL_SHADER_STORAGE_BUFFER,ai_warp_thresholds_);
+    api_.glBufferData(GL_SHADER_STORAGE_BUFFER,thresholds.size()*sizeof(float),thresholds.data(),GL_DYNAMIC_DRAW);
+    std::array<GLuint,2> textures{};const ConstImageView inputs[]={a,b};
+    for(unsigned eye=0;eye<2;++eye){
+        status=uploadBgra8(("ai.warp.input."+std::to_string(eye)).c_str(),inputs[eye],textures[eye]);
+        if(!status)return status;
+    }
+    return dispatchAiWarpTextures(textures,a.width,a.height,false,flow,ai_warp_thresholds_,w,h,sx,sy,manual_flow);
+}
+Result<std::array<GLuint,2>> GlesComputeBackend::dispatchAiWarpTextures(const std::array<GLuint,2>& inputs,
+    std::size_t input_width,std::size_t input_height,bool source_flipped,const FlowField& flow,
+    GLuint threshold_buffer,std::size_t w,std::size_t h,float sx,float sy,bool manual_flow) {
+    if(!inputs[0] || !inputs[1] || !threshold_buffer || !input_width || !input_height ||
+       !flow.validate() || !w || !h || w>16384 || h>16384 || input_width>16384 || input_height>16384 ||
+       flow.width>16384 || flow.height>16384 || !std::isfinite(sx) || !std::isfinite(sy))
+        return Status::error(ErrorCode::invalid_argument,"Invalid resident AI warp contract");
+    std::vector<float> rgba(flow.width*flow.height*4,0);
+    for(std::size_t y=0;y<flow.height;++y)for(std::size_t x=0;x<flow.width;++x)for(unsigned c=0;c<2;++c){
+        const auto v=flow.values[y*flow.row_stride+x*2+c];if(!std::isfinite(v))return Status::error(ErrorCode::invalid_argument,"Nonfinite warp flow");
+        rgba[(y*flow.width+x)*4+c]=v;
+    }
+    auto status=makeCurrent();if(!status)return status;
+    if(!ai_warp_program_){
+        const char* source=R"GLSL(#version 310 es
+#extension GL_EXT_gpu_shader5 : require
+precision highp float;
+precision highp int;
+)GLSL"
+#include "internal/metal_float_sampler_glsl.inc"
+R"GLSL(
+layout(local_size_x=16,local_size_y=16) in;
+uniform highp sampler2D source_image;
+uniform highp sampler2D flow_image;
+uniform vec4 reciprocals;
+uniform vec2 scales;
+uniform int eye;
+uniform int manual_flow;
+uniform int source_flipped;
+layout(std430,binding=0) readonly buffer Thresholds {float threshold[];};
+layout(rgba8,binding=0) writeonly uniform highp image2D target_image;
+vec4 sampleFixed(vec2 uv){
+    ivec2 size=textureSize(source_image,0);
+    precise vec2 position=uv*vec2(size)-0.5;
+    ivec2 low=ivec2(floor(position));
+    uvec2 f=uvec2(floor((position-vec2(low))*256.0+0.5));
+    ivec2 hi=low+1;
+    ivec2 a=clamp(low,ivec2(0),size-1),b=clamp(hi,ivec2(0),size-1);
+    if(source_flipped!=0){a.y=size.y-1-a.y;b.y=size.y-1-b.y;}
+    uvec4 tl=uvec4(round(texelFetch(source_image,a,0)*255.0));
+    uvec4 tr=uvec4(round(texelFetch(source_image,ivec2(b.x,a.y),0)*255.0));
+    uvec4 bl=uvec4(round(texelFetch(source_image,ivec2(a.x,b.y),0)*255.0));
+    uvec4 br=uvec4(round(texelFetch(source_image,b,0)*255.0));
+    uvec4 sum=(tl*(256u-f.x)+tr*f.x)*(256u-f.y)+(bl*(256u-f.x)+br*f.x)*f.y;
+    // Sample result has four fractional bits in byte units, ties upward.
+    vec4 numerator=vec4((sum+2048u)>>12u);
+    precise vec4 estimate=numerator*(1.0/4080.0);
+    precise vec4 remainder=fma(-estimate,vec4(4080.0),numerator);
+    precise vec4 normalized=fma(remainder,vec4(1.0/4080.0),estimate);
+    return normalized;
+}
+vec2 sampleFlow(vec2 uv){
+    ivec2 size=textureSize(flow_image,0);
+    precise vec2 position=fma(uv,vec2(size),vec2(-0.5));
+    ivec2 low=ivec2(floor(position));precise vec2 f=position-vec2(low);
+    ivec2 a=clamp(low,ivec2(0),size-1),b=clamp(low+1,ivec2(0),size-1);
+    vec2 tl=texelFetch(flow_image,a,0).xy,tr=texelFetch(flow_image,ivec2(b.x,a.y),0).xy;
+    vec2 bl=texelFetch(flow_image,ivec2(a.x,b.y),0).xy,br=texelFetch(flow_image,b,0).xy;
+    uvec2 fraction=uvec2(floor(f*256.0+0.5));
+    return vec2(sampleMetalFloatInteger(vec4(tl.x,tr.x,bl.x,br.x),fraction),
+                sampleMetalFloatInteger(vec4(tl.y,tr.y,bl.y,br.y),fraction));
+}
+void main(){
+    ivec2 at=ivec2(gl_GlobalInvocationID.xy),size=imageSize(target_image);
+    if(any(greaterThanEqual(at,size)))return;
+    precise vec2 uv=(vec2(at)+0.5)*reciprocals.xy;
+    precise vec2 flow=(manual_flow!=0?sampleFlow(uv):texture(flow_image,uv).xy)*scales;
+    vec2 input_size=vec2(textureSize(source_image,0));
+    float t=threshold[at.x];
+    precise float y=eye==0?(input_size.y+min(-flow.y,t))*uv.y:fma(input_size.y,uv.y,max(flow.y,-t)*(1.0-uv.y));
+    vec4 value=vec4(0.0);
+    if(!(y<0.0 || y>input_size.y)){
+        precise float x=eye==0?fma(input_size.x,uv.x,-flow.x*uv.y):fma(input_size.x,uv.x,flow.x*(1.0-uv.y));
+        x+=x>input_size.x?1.0-input_size.x:0.0;
+        value=sampleFixed(vec2(x,clamp(y,0.0,input_size.y))*reciprocals.zw);
+    }
+    precise vec4 scaled=value*255.0;
+    precise vec4 residual=fma(value,vec4(255.0),-scaled);
+    vec4 base=floor(scaled),fraction=scaled-base;
+    for(int c=0;c<4;++c)if(fraction[c]>0.5 || (fraction[c]==0.5 && (residual[c]>0.0 || (residual[c]==0.0 && mod(base[c],2.0)!=0.0))))base[c]+=1.0;
+    imageStore(target_image,ivec2(at.x,size.y-1-at.y),base/255.0);
+}
+)GLSL";
+        auto shader=compileShader(GL_COMPUTE_SHADER,source,"ai.warp");if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"ai.warp");if(!program)return program.status();ai_warp_program_=program.value();
+    }
+    auto ft=textureForSlot("ai.warp.flow",GL_RGBA32F,flow.width,flow.height,true);if(!ft)return ft.status();
+    api_.glBindTexture(GL_TEXTURE_2D,ft.value());api_.glTexSubImage2D(GL_TEXTURE_2D,0,0,0,flow.width,flow.height,GL_RGBA,GL_FLOAT,rgba.data());
+    api_.glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,threshold_buffer);
+    std::array<GLuint,2> output;
+    for(unsigned eye=0;eye<2;++eye){
+        const GLuint input=inputs[eye];
+        auto target=textureForSlot(("ai.warp.output."+std::to_string(eye)).c_str(),GL_RGBA8,w,h,false);if(!target)return target.status();
+        api_.glUseProgram(ai_warp_program_);
+        api_.glActiveTexture(GL_TEXTURE0);api_.glBindTexture(GL_TEXTURE_2D,input);
+        api_.glActiveTexture(GL_TEXTURE0+1);api_.glBindTexture(GL_TEXTURE_2D,ft.value());
+        api_.glUniform1i(api_.glGetUniformLocation(ai_warp_program_,"source_image"),0);
+        api_.glUniform1i(api_.glGetUniformLocation(ai_warp_program_,"flow_image"),1);
+        api_.glUniform1i(api_.glGetUniformLocation(ai_warp_program_,"eye"),eye);
+        api_.glUniform1i(api_.glGetUniformLocation(ai_warp_program_,"manual_flow"),manual_flow);
+        api_.glUniform1i(api_.glGetUniformLocation(ai_warp_program_,"source_flipped"),source_flipped);
+        api_.glUniform2f(api_.glGetUniformLocation(ai_warp_program_,"scales"),sx,sy);
+        api_.glUniform4f(api_.glGetUniformLocation(ai_warp_program_,"reciprocals"),metalFastReciprocal(float(w)),metalFastReciprocal(float(h)),metalFastReciprocal(float(input_width)),metalFastReciprocal(float(input_height)));
+        api_.glBindImageTexture(0,target.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+        api_.glDispatchCompute((w+15)/16,(h+15)/16,1);
+        api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+        output[eye]=target.value();
+    }
+    status=checkGl("AI warp dispatch");if(!status)return status;
+    return output;
+}
+
+Result<std::array<Image,2>> GlesComputeBackend::aiWarp(ConstImageView a,ConstImageView b,const FlowField& flow,
+    const std::vector<float>& thresholds,std::size_t w,std::size_t h,float sx,float sy,bool manual_flow) {
+    auto textures=dispatchAiWarp(a,b,flow,thresholds,w,h,sx,sy,manual_flow);if(!textures)return textures.status();
+    std::array<Image,2> result;
+    for(unsigned eye=0;eye<2;++eye){auto read=readAiTexture(textures.value()[eye],w,h,a.format);
+        if(!read)return read.status();result[eye]=std::move(read.value());}
+    return result;
+}
+
+Result<FlowField> GlesComputeBackend::aiFinishFlow(const FlowField& flow) {
+    auto status=flow.validate();if(!status)return status;
+    const auto w=flow.width,h=flow.height;
+    if(w<10 || h<3 || w>16384 || h>16384)return Status::error(ErrorCode::invalid_argument,"Invalid AI box dimensions");
+    std::vector<float> rgba(w*h*4,0);
+    for(std::size_t y=0;y<h;++y)for(std::size_t x=0;x<w;++x)for(unsigned c=0;c<2;++c){
+        const auto value=flow.values[y*flow.row_stride+x*2+c];
+        if(!std::isfinite(value))return Status::error(ErrorCode::invalid_argument,"Nonfinite AI box input");
+        rgba[(y*w+x)*4+c]=value;
+    }
+    status=makeCurrent();if(!status)return status;
+    if(!ai_box_program_){
+        const char* source=R"GLSL(#version 310 es
+#extension GL_EXT_gpu_shader5 : require
+precision highp float;
+precision highp int;
+layout(local_size_x=16,local_size_y=16) in;
+layout(rgba32f,binding=0) readonly uniform highp image2D source_image;
+layout(rgba32f,binding=1) writeonly uniform highp image2D target_image;
+layout(rgba32f,binding=2) readonly uniform highp image2D box_image;
+uniform int vertical;
+int reflect101(int p,int n){return p<0?-p:(p>=n?2*n-2-p:p);}
+// Correct the driver reciprocal estimate before final float32 rounding.
+vec4 divideExact(vec4 value,float denominator){
+    precise vec4 estimate=value/denominator;
+    precise vec4 residual=fma(-estimate,vec4(denominator),value);
+    precise vec4 result=fma(residual,vec4(1.0/denominator),estimate);
+    return result;
+}
+
+void main(){
+    ivec2 at=ivec2(gl_GlobalInvocationID.xy),size=imageSize(target_image);
+    if(any(greaterThanEqual(at,size)))return;
+    if(vertical==2){
+        int width=imageSize(source_image).x;
+        precise vec4 value=vec4(0.0);
+        if(at.x>=5 && at.x<15){
+            for(int x=5;x<15;++x)value+=imageLoad(source_image,ivec2(x<10?width-10+x:x-10,at.y));
+            value=divideExact(value,10.0);
+        }else value=imageLoad(source_image,ivec2(at.x<10?width-10+at.x:at.x-10,at.y));
+        imageStore(target_image,at,value);return;
+    }
+    if(vertical==3){
+        if(at.x>=10 && at.x<size.x-10){imageStore(target_image,at,imageLoad(box_image,at));return;}
+        int x=at.x<10?at.x+10:at.x-(size.x-10);
+        precise vec4 sum=vec4(0.0);
+        for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx)
+            sum+=imageLoad(source_image,ivec2(reflect101(x+dx,20),reflect101(at.y+dy,size.y)));
+        precise vec4 value=divideExact(sum,25.0);
+        imageStore(target_image,at,value);return;
+    }
+    float weight=uintBitsToFloat(vertical==0?0x3e4ccccdu:0x3e4cccccu);
+    precise vec4 sum=vec4(0.0);
+    for(int i=-2;i<=2;++i){
+        ivec2 p=clamp(at+(vertical==0?ivec2(i,0):ivec2(0,i)),ivec2(0),size-1);
+        sum=fma(imageLoad(source_image,p),vec4(weight),sum);
+    }
+    imageStore(target_image,at,sum);
+}
+)GLSL";
+        auto shader=compileShader(GL_COMPUTE_SHADER,source,"ai.box");if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"ai.box");if(!program)return program.status();
+        ai_box_program_=program.value();
+    }
+    auto input=textureForSlot("ai.box.input",GL_RGBA32F,w,h,false);if(!input)return input.status();
+    auto intermediate=textureForSlot("ai.box.horizontal",GL_RGBA32F,w,h,false);if(!intermediate)return intermediate.status();
+    auto output=textureForSlot("ai.box.output",GL_RGBA32F,w,h,false);if(!output)return output.status();
+    auto edge=textureForSlot("ai.box.edge",GL_RGBA32F,20,h,false);if(!edge)return edge.status();
+    api_.glBindTexture(GL_TEXTURE_2D,input.value());
+    api_.glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_FLOAT,rgba.data());
+    api_.glUseProgram(ai_box_program_);
+    for(unsigned pass=0;pass<4;++pass){
+        api_.glUniform1i(api_.glGetUniformLocation(ai_box_program_,"vertical"),pass);
+        api_.glBindImageTexture(0,pass==0?input.value():(pass==1?intermediate.value():(pass==2?output.value():edge.value())),0,GL_FALSE,0,GL_READ_ONLY,GL_RGBA32F);
+        api_.glBindImageTexture(1,pass==0?intermediate.value():(pass==1?output.value():(pass==2?edge.value():intermediate.value())),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA32F);
+        api_.glBindImageTexture(2,output.value(),0,GL_FALSE,0,GL_READ_ONLY,GL_RGBA32F);
+        api_.glDispatchCompute(((pass==2?20:w)+15)/16,(h+15)/16,1);
+        api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT);
+    }
+    auto framebuffer=framebufferForSlot("ai.box.readback");if(!framebuffer)return framebuffer.status();
+    api_.glBindFramebuffer(GL_FRAMEBUFFER,framebuffer.value());
+    api_.glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,intermediate.value(),0);
+    if(api_.glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)
+        return Status::error(ErrorCode::io_error,"AI box framebuffer incomplete");
+    api_.glReadPixels(0,0,w,h,GL_RGBA,GL_FLOAT,rgba.data());
+    status=checkGl("AI box dispatch/readback");if(!status)return status;
+    FlowField result;result.width=w;result.height=h;result.row_stride=w*2;result.values.resize(w*h*2);
+    for(std::size_t i=0;i<w*h;++i)for(unsigned c=0;c<2;++c){
+        const auto value=rgba[i*4+c];
+        if(!std::isfinite(value))return Status::error(ErrorCode::invalid_format,"Nonfinite AI box output");
+        result.values[i*2+c]=value;
+    }
+    return result;
+}
+
+Result<GLuint> GlesComputeBackend::dispatchAiResample(GLuint texture,std::size_t w,std::size_t h,
+    DjiAiImageResampling operation,const std::string& slot,bool flipped,bool native,float cropOffset,float cropScale) {
+    auto& programId=native?ai_native_resample_program_:ai_resample_program_;
+    if(!programId){
+        const char* source=R"GLSL(#version 310 es
+#extension GL_EXT_gpu_shader5 : require
+precision highp float;
+precision highp int;
+layout(local_size_x=16,local_size_y=16) in;
+uniform highp sampler2D source_image;
+uniform int gaussian;
+uniform int source_flipped;
+uniform vec2 crop_y;
+layout(rgba8,binding=0) writeonly uniform highp image2D target_image;
+const float weights[25]=float[25](
+0.0144195556640625,0.0280914306640625,0.035064697265625,0.0280914306640625,0.0144195556640625,
+0.0280914306640625,0.0546875,0.06829833984375,0.0546875,0.0280914306640625,
+0.035064697265625,0.06829833984375,0.0853271484375,0.06829833984375,0.035064697265625,
+0.0280914306640625,0.0546875,0.06829833984375,0.0546875,0.0280914306640625,
+0.0144195556640625,0.0280914306640625,0.035064697265625,0.0280914306640625,0.0144195556640625);
+vec4 sampleFixed(vec2 uv){
+    if(crop_y.x!=0.0 || crop_y.y!=1.0){
+        float radius=0.5/float(textureSize(source_image,0).y);
+        uv.y=clamp(crop_y.x+uv.y*crop_y.y,crop_y.x+radius,crop_y.x+crop_y.y-radius);
+    }
+    if(source_flipped!=0)uv.y=1.0-uv.y;
+#ifdef NATIVE_SAMPLING
+    return texture(source_image,uv);
+#else
+    ivec2 size=textureSize(source_image,0);
+    precise vec2 position=uv*vec2(size)-0.5;
+    ivec2 low=ivec2(floor(position));
+    uvec2 f=uvec2(floor((position-vec2(low))*256.0+0.5));
+    ivec2 hi=low+1;
+    ivec2 a=clamp(low,ivec2(0),size-1),b=clamp(hi,ivec2(0),size-1);
+    uvec4 tl=uvec4(round(texelFetch(source_image,a,0)*255.0));
+    uvec4 tr=uvec4(round(texelFetch(source_image,ivec2(b.x,a.y),0)*255.0));
+    uvec4 bl=uvec4(round(texelFetch(source_image,ivec2(a.x,b.y),0)*255.0));
+    uvec4 br=uvec4(round(texelFetch(source_image,b,0)*255.0));
+    uvec4 sum=(tl*(256u-f.x)+tr*f.x)*(256u-f.y)+(bl*(256u-f.x)+br*f.x)*f.y;
+    // Sample result has four fractional bits in byte units, ties upward.
+    vec4 numerator=vec4((sum+2048u)>>12u);
+    precise vec4 estimate=numerator*(1.0/4080.0);
+    precise vec4 remainder=fma(-estimate,vec4(4080.0),numerator);
+    precise vec4 normalized=fma(remainder,vec4(1.0/4080.0),estimate);
+    return normalized;
+#endif
+}
+void main(){
+    ivec2 at=ivec2(gl_GlobalInvocationID.xy),size=imageSize(target_image);
+    if(any(greaterThanEqual(at,size)))return;
+    vec2 uv=(vec2(at)+0.5)/vec2(size);
+    vec4 value=sampleFixed(uv);
+    if(gaussian==0){value=vec4(unpackHalf2x16(packHalf2x16(value.xy)),unpackHalf2x16(packHalf2x16(value.zw)));}
+    else {
+        vec3 sum=vec3(0.0);vec2 input_size=vec2(textureSize(source_image,0));
+        for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x){
+            vec2 p=vec2(x,y)/input_size+uv;
+            sum=fma(sampleFixed(p).rgb,vec3(weights[(y+2)*5+x+2]),sum);
+        }
+        value.rgb=sum;
+    }
+    // Resolve UNORM8 midpoint decisions before imageStore: multiplying in
+    // float32 alone loses which side of a byte midpoint the source float lies.
+    precise vec4 scaled=value*255.0;
+    precise vec4 residual=fma(value,vec4(255.0),-scaled);
+    vec4 base=floor(scaled),fraction=scaled-base;
+    for(int c=0;c<4;++c){
+        if(fraction[c]>0.5 || (fraction[c]==0.5 && (residual[c]>0.0 || (residual[c]==0.0 && mod(base[c],2.0)!=0.0))))base[c]+=1.0;
+    }
+    imageStore(target_image,ivec2(at.x,size.y-1-at.y),base/255.0);
+}
+)GLSL";
+        std::string code=source;
+        if(native)code.insert(code.find('\n')+1,"#define NATIVE_SAMPLING\n");
+        auto shader=compileShader(GL_COMPUTE_SHADER,code.c_str(),"ai.resample");if(!shader)return shader.status();
+        auto program=linkProgram({shader.value()},"ai.resample");if(!program)return program.status();
+        programId=program.value();
+    }
+    auto target=textureForSlot(slot.c_str(),GL_RGBA8,w,h,false);if(!target)return target.status();
+    api_.glUseProgram(programId);api_.glActiveTexture(GL_TEXTURE0);api_.glBindTexture(GL_TEXTURE_2D,texture);
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    api_.glUniform1i(api_.glGetUniformLocation(programId,"source_image"),0);
+    api_.glUniform1i(api_.glGetUniformLocation(programId,"source_flipped"),flipped);
+    api_.glUniform2f(api_.glGetUniformLocation(programId,"crop_y"),cropOffset,cropScale);
+    api_.glUniform1i(api_.glGetUniformLocation(programId,"gaussian"),operation==DjiAiImageResampling::gaussian_sigma_1_5);
+    api_.glBindImageTexture(0,target.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
+    api_.glDispatchCompute(static_cast<GLuint>((w+15)/16),static_cast<GLuint>((h+15)/16),1);
+    api_.glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT|GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    auto status=checkGl("AI resampling dispatch");if(!status)return status;
+    return target.value();
+}
+Result<Image> GlesComputeBackend::readAiTexture(GLuint texture,std::size_t w,std::size_t h,PixelFormat format){
+    auto framebuffer=framebufferForSlot("ai.resample.readback");if(!framebuffer)return framebuffer.status();
+    api_.glBindFramebuffer(GL_FRAMEBUFFER,framebuffer.value());
+    api_.glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0);
+    if(api_.glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)
+        return Status::error(ErrorCode::io_error,"AI resampling framebuffer incomplete");
+    auto result=readBackBgra8(framebuffer.value(),GL_COLOR_ATTACHMENT0,w,h);if(!result)return result.status();
+    result.value().format=format;return result;
+}
+Result<std::array<Image,2>> GlesComputeBackend::aiResample(ConstImageView first,ConstImageView second,
+    std::size_t w,std::size_t h,DjiAiImageResampling operation) {
+    if(!first.validate() || !second.validate() || first.width!=second.width || first.height!=second.height || first.format!=second.format ||
+       (first.format!=PixelFormat::rgba8 && first.format!=PixelFormat::bgra8) || !w || !h || w>16384 || h>16384 || first.width>16384 || first.height>16384 ||
+       (operation!=DjiAiImageResampling::linear_half && operation!=DjiAiImageResampling::gaussian_sigma_1_5))
+        return Status::error(ErrorCode::invalid_argument,"Invalid AI resampling contract");
+    auto status=makeCurrent();if(!status)return status;
+    std::array<Image,2> output;const ConstImageView inputs[]={first,second};
+    for(unsigned eye=0;eye<2;++eye){
+        GLuint texture=0;status=uploadBgra8("ai.resample.input",inputs[eye],texture);if(!status)return status;
+        auto target=dispatchAiResample(texture,w,h,operation,"ai.resample.output",false,false);if(!target)return target.status();
+        auto result=readAiTexture(target.value(),w,h,first.format);if(!result)return result.status();
+        output[eye]=std::move(result.value());
+    }
+    return output;
+}
+namespace {
+bool validAiPreparation(ConstImageView a,ConstImageView b,std::size_t w,std::size_t h){
+    return a.validate() && b.validate() && a.width==b.width && a.height==b.height && a.format==b.format &&
+        (a.format==PixelFormat::bgra8 || a.format==PixelFormat::rgba8) &&
+        a.width<=16384 && a.height<=16384 && w && h && w<=16384 && h<=16384;
+}
+}
+Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepare(ConstImageView a,ConstImageView b,std::size_t mw,std::size_t mh){
+    if(!validAiPreparation(a,b,mw,mh))return Status::error(ErrorCode::invalid_argument,"Invalid fused AI preparation");
+    auto status=makeCurrent();if(!status)return status;
+    std::array<GLuint,2> textures{};const ConstImageView inputs[]={a,b};
+    for(unsigned eye=0;eye<2;++eye){
+        status=uploadBgra8(("ai.prepare."+std::to_string(eye)+".input").c_str(),inputs[eye],textures[eye]);
+        if(!status)return status;
+    }
+    return aiPrepareTextures(textures,a.width,a.height,false,a.format,mw,mh);
+}
+Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGpuBgra8Pair& pair,std::size_t mw,std::size_t mh){
+    auto a=frameStorage(pair.upper);if(!a)return a.status();
+    auto b=frameStorage(pair.lower);if(!b)return b.status();
+    if(pair.upper.width()!=pair.lower.width() || pair.upper.height()!=pair.lower.height() ||
+       a.value()->flipped!=b.value()->flipped || !mw || !mh || mw>16384 || mh>16384)
+        return Status::error(ErrorCode::invalid_argument,"Invalid resident AI preparation geometry");
+    auto status=makeCurrent();if(!status)return status;
+    return aiPrepareTextures({a.value()->texture,b.value()->texture},pair.upper.width(),pair.upper.height(),
+        a.value()->flipped,PixelFormat::bgra8,mw,mh);
+}
+Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::array<GLuint,2>& inputs,
+    std::size_t width,std::size_t height,bool source_flipped,PixelFormat format,std::size_t mw,std::size_t mh){
+    std::array<GLuint,2> model{},motion{},seam{};
+    for(unsigned eye=0;eye<2;++eye){
+        const std::string prefix="ai.prepare."+std::to_string(eye);
+        GLuint texture=inputs[eye];
+        auto w=width,h=height;bool flipped=source_flipped;
+        if(h>96*4){unsigned level=0;do{
+            w/=2;h/=2;
+            auto value=dispatchAiResample(texture,w,h,DjiAiImageResampling::linear_half,prefix+".cascade."+std::to_string(level++),flipped,true);
+            if(!value)return value.status();texture=value.value();flipped=true;
+        }while(h>=96*4);}
+        auto value=dispatchAiResample(texture,960,96,DjiAiImageResampling::gaussian_sigma_1_5,prefix+".model",flipped,true);
+        if(!value)return value.status();model[eye]=value.value();
+        value=dispatchAiResample(model[eye],480,48,DjiAiImageResampling::linear_half,prefix+".seam",true,true);
+        if(!value)return value.status();seam[eye]=value.value();
+        value=dispatchAiResample(model[eye],mw,mh,DjiAiImageResampling::gaussian_sigma_1_5,prefix+".motion",true,true);
+        if(!value)return value.status();motion[eye]=value.value();
+    }
+    // Submit both eyes and every dependent stage before the first CPU wait.
+    DjiAiPreparedImages result;
+    for(unsigned eye=0;eye<2;++eye){
+        auto value=readAiTexture(model[eye],960,96,format);if(!value)return value.status();result.model[eye]=std::move(value.value());
+        value=readAiTexture(seam[eye],480,48,format);if(!value)return value.status();result.seam[eye]=std::move(value.value());
+        value=readAiTexture(motion[eye],mw,mh,format);if(!value)return value.status();result.motion[eye]=std::move(value.value());
+    }
+    return result;
+}
+Result<DjiCompensationPreparedImages> GlesComputeBackend::aiPrepareCompensation(ConstImageView a,ConstImageView b,std::size_t w,std::size_t h,bool includeCropped){
+    if(!validAiPreparation(a,b,w,h))return Status::error(ErrorCode::invalid_argument,"Invalid fused compensation preparation");
+    auto status=makeCurrent();if(!status)return status;
+    std::array<GLuint,2> cropped{},blurred{};const ConstImageView inputs[]={a,b};
+    for(unsigned eye=0;eye<2;++eye){
+        const std::string prefix="ai.comp.prepare."+std::to_string(eye);
+        GLuint texture=0;status=uploadBgra8((prefix+".input").c_str(),inputs[eye],texture);if(!status)return status;
+        auto value=dispatchAiResample(texture,w,h,DjiAiImageResampling::linear_half,prefix+".crop",false,true);
+        if(!value)return value.status();cropped[eye]=value.value();
+        value=dispatchAiResample(cropped[eye],w,h,DjiAiImageResampling::gaussian_sigma_1_5,prefix+".blur",true,true);
+        if(!value)return value.status();blurred[eye]=value.value();
+    }
+    DjiCompensationPreparedImages result;
+    for(unsigned eye=0;eye<2;++eye){
+        if(includeCropped){
+            auto value=readAiTexture(cropped[eye],w,h,a.format);if(!value)return value.status();result.cropped[eye]=std::move(value.value());
+        }
+        auto value=readAiTexture(blurred[eye],w,h,a.format);if(!value)return value.status();result.statistics[eye]=std::move(value.value());
+    }
+    return result;
+}
+
+#include "internal/ai_overlap_gles.inc"
 
 Result<std::unique_ptr<GpuComputeBackendImpl>> createGlesComputeBackend() {
     auto backend = std::make_unique<GlesComputeBackend>();

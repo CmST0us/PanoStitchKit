@@ -2,6 +2,8 @@
 #include <cmath>
 #include "internal/stage_profile.hpp"
 #include "internal/serial_worker.hpp"
+#include "internal/ai_prepare_gles.hpp"
+#include "internal/gpu_image_processing.hpp"
 #include "panostitchkit/compensation_alpha.hpp"
 namespace panostitchkit {
 Result<DjiCompensationInitialization> initializeDjiCompensation(
@@ -65,10 +67,35 @@ Result<DjiAiCompensationAnalyzedSeams> analyzeDjiAiCompensationSeams(
   return Status::error(ErrorCode::invalid_argument,"Invalid AI compensation seam geometry or paired state");
  const auto top=std::uint32_t((first.height-roi_height)/2);
  internal::StageProfile profile;
- auto prepared=prepareDjiCompensationImages(first,second,top,roi_height,dsp_width,edge_options.height);
+ auto prepare=[&]() -> Result<DjiCompensationPreparedImages> {
+#if !defined(__APPLE__)
+  if(internal::useFastGpuImageProcessing){
+   auto a=first,b=second;
+   a.data+=std::size_t(top)*a.row_stride;b.data+=std::size_t(top)*b.row_stride;
+   a.height=b.height=roi_height;
+   return internal::prepareCompensationImagesGles(a,b,dsp_width,edge_options.height,false);
+  }
+#endif
+  return prepareDjiCompensationImages(first,second,top,roi_height,dsp_width,edge_options.height);
+ };
+ auto prepared=prepare();
  if(!prepared)return prepared.status();
  profile.mark("cpst_prepare");
  const auto left=prepared.value().statistics[0].view(),right=prepared.value().statistics[1].view();
+ if(internal::useFastGpuImageProcessing){
+  // Histories are independent and inputs immutable; commit only after both
+  // analyses succeed. The rendering opt-in is explicitly scoped on the worker.
+  static thread_local internal::SerialWorker edge_worker;
+  auto pending=edge_worker.submit([&]{
+   internal::ScopedGpuImageProcessing fast;
+   return analyzeDjiEdgeCompensationImages(left,right,edge_state,edge_options,threshold);
+  });
+  auto ordinary=analyzeDjiCompensationImages(left,right,ordinary_state,ordinary_options);
+  profile.mark("cpst_ordinary");
+  auto edge=pending.get();profile.mark("cpst_edge");
+  if(!ordinary)return ordinary.status();if(!edge)return edge.status();
+  return DjiAiCompensationAnalyzedSeams{std::move(ordinary.value()),std::move(edge.value())};
+ }
  auto ordinary=analyzeDjiCompensationImages(left,right,ordinary_state,ordinary_options);
  if(!ordinary)return ordinary.status();
  profile.mark("cpst_ordinary");
@@ -150,7 +177,11 @@ Result<DjiAiCompensationRenderFrame> DjiAiCompensationAnalyzer::processStatistic
  // The two analyses read the same immutable statistics and independent previous
  // histories. Join both before committing either history, including failures.
  static thread_local internal::SerialWorker edge_worker;
- auto pending=edge_worker.submit([&]{return analyzeDjiEdgeCompensationImages(first,second,edge_state_,options,edge_initial_.image_difference_threshold);});
+ const bool fast=internal::useFastGpuImageProcessing;
+ auto pending=edge_worker.submit([&]{
+  auto run=[&]{return analyzeDjiEdgeCompensationImages(first,second,edge_state_,options,edge_initial_.image_difference_threshold);};
+  if(fast){internal::ScopedGpuImageProcessing scope;return run();}return run();
+ });
  auto ordinary=analyzeDjiCompensationImages(first,second,ordinary_state_,ordinary_initial_.options);
  auto edge=pending.get();
  if(!ordinary)return ordinary.status();

@@ -1,18 +1,43 @@
 #include "panostitchkit/pis_flow_ai_pipeline.hpp"
 #include "panostitchkit/pis_flow_ai_warp.hpp"
 #include <cstring>
+#include <cstdlib>
+#include "internal/gpu_image_processing.hpp"
 #include "internal/stage_profile.hpp"
 #include "internal/ai_gpu_overlap.hpp"
 #include "internal/ai_prepare_gpu.hpp"
+#if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
+#include <iostream>
+namespace {
+template<class T> void traceEstimator(const char* stage,const std::vector<T>& values){
+    std::uint64_t hash=14695981039346656037ull;
+    const auto* bytes=reinterpret_cast<const unsigned char*>(values.data());
+    for(std::size_t i=0;i<values.size()*sizeof(T);++i){hash^=bytes[i];hash*=1099511628211ull;}
+    std::cerr<<"stage="<<stage<<" bytes="<<values.size()*sizeof(T)<<" hash="<<std::hex<<hash<<std::dec<<std::endl;
+}
+}
+#endif
 namespace panostitchkit {
 Status DjiAiFlowEstimator::initialize(const std::string& directory,
     DjiCoreMlComputeUnits units, std::size_t fw, std::size_t fh,
     std::size_t rw, std::size_t rh) {
+    return initialize(directory,units,fw,fh,rw,rh,DjiAiInferenceBackend::platform_default);
+}
+Status DjiAiFlowEstimator::initialize(const std::string& directory,
+    DjiCoreMlComputeUnits units, std::size_t fw, std::size_t fh,
+    std::size_t rw, std::size_t rh,DjiAiInferenceBackend backend) {
     reset();
+    if(backend!=DjiAiInferenceBackend::platform_default && backend!=DjiAiInferenceBackend::opengl_es &&
+       backend!=DjiAiInferenceBackend::opengl_es_native_float && backend!=DjiAiInferenceBackend::mnn_cpu && backend!=DjiAiInferenceBackend::mnn_vulkan && backend!=DjiAiInferenceBackend::rknn_fp16)
+        return Status::error(ErrorCode::invalid_argument,"Invalid AI inference backend");
+    if(backend!=DjiAiInferenceBackend::platform_default && units!=DjiCoreMlComputeUnits::all)
+        return Status::error(ErrorCode::unsupported,"GLES ordinary inference requires locked all-policy arithmetic");
     if (fw < 10 || fh < 42 || fw > 16384 || fh > 16384 ||
         !rw || !rh || rw > 16384 || rh > 16384 || (fh == 48 && fw != 480))
         return Status::error(ErrorCode::invalid_argument, "Invalid AI flow estimator geometry");
-    auto status = model_.initialize(directory, units);
+    auto status = backend==DjiAiInferenceBackend::rknn_fp16?model_.initializeRknn(directory):(backend==DjiAiInferenceBackend::mnn_cpu || backend==DjiAiInferenceBackend::mnn_vulkan)?
+        model_.initializeMnn(directory,backend==DjiAiInferenceBackend::mnn_vulkan):backend!=DjiAiInferenceBackend::platform_default?
+        model_.initializeOpenGlEs(directory,backend==DjiAiInferenceBackend::opengl_es_native_float):model_.initialize(directory, units);
     if (!status) return status;
     flow_width_ = fw; flow_height_ = fh; render_width_ = rw; render_height_ = rh;
     return Status::success();
@@ -32,17 +57,36 @@ Result<DjiAiFlowFrame> DjiAiFlowEstimator::process(ConstImageView first, ConstIm
 }
 Result<DjiAiFlowFrame> DjiAiFlowEstimator::processPrepared(const DjiAiPreparedImages& prepared,std::size_t width,std::size_t height,PixelFormat format) {
     internal::StageProfile profile;
+#if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
+    std::cerr<<"estimator="<<this<<" frame="<<frameCount()<<std::endl;
+    for(unsigned eye=0;eye<2;++eye){
+        traceEstimator("prepared_model",prepared.model[eye].pixels);
+        traceEstimator("prepared_motion",prepared.motion[eye].pixels);
+        traceEstimator("prepared_seam",prepared.seam[eye].pixels);
+    }
+#endif
     auto predicted = model_.predictImages(prepared.model[0].view(), prepared.model[1].view());
     if (!predicted) return predicted.status();
+#if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
+    for(const auto& values:predicted.value().half_bits)traceEstimator("nn_half",values);
+#endif
     profile.mark("ai_model");
     auto decoded = decodeDjiPisFlowAiCoreMlOutput(predicted.value());
     if (!decoded) return decoded.status();
+#if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
+    traceEstimator("decoded_first",decoded.value().first_to_second.values);
+    traceEstimator("decoded_second",decoded.value().second_to_first.values);
+#endif
     auto result = postprocessor_.process(prepared, decoded.value(), render_width_, render_height_);
     profile.mark("ai_postprocess");
     if (!result) {
         if (!postprocessor_.frameCount()) { input_width_ = input_height_ = 0; }
         return result.status();
     }
+#if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
+    traceEstimator("finished_flow",result.value().flow.values);
+    traceEstimator("seam_cost",result.value().seam.cost);
+#endif
     input_width_ = width; input_height_ = height; input_format_ = format;
     return result;
 }
@@ -72,11 +116,15 @@ void DjiAiFlowEstimator::reset() noexcept {
 
 Status DjiAiOverlapStitcher::initialize(const std::string& directory,DjiCoreMlComputeUnits units,
     std::size_t fw,std::size_t fh,std::size_t rw,std::size_t rh,std::int32_t device,std::int32_t predecessor){
+    return initialize(directory,units,fw,fh,rw,rh,device,predecessor,DjiAiInferenceBackend::platform_default);
+}
+Status DjiAiOverlapStitcher::initialize(const std::string& directory,DjiCoreMlComputeUnits units,
+    std::size_t fw,std::size_t fh,std::size_t rw,std::size_t rh,std::int32_t device,std::int32_t predecessor,DjiAiInferenceBackend backend){
     reset();
     if(device!=1&&device!=2)return Status::error(ErrorCode::invalid_argument,"Invalid AI overlap device type");
     auto status=compensation_.initialize(rw,rh,predecessor);if(!status)return status;
-    status=estimator_.initialize(directory,units,fw,fh,rw,rh);
-    if(!status){reset();return status;}device_type_=device;render_width_=rw;render_height_=rh;return Status::success();
+    status=estimator_.initialize(directory,units,fw,fh,rw,rh,backend);
+    if(!status){reset();return status;}device_type_=device;flow_width_=fw;flow_height_=fh;render_width_=rw;render_height_=rh;return Status::success();
 }
 Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::process(ConstImageView first,ConstImageView second,bool use_lsc){
     if(!ready())return Status::error(ErrorCode::invalid_argument,"AI overlap stitcher is not initialized");
@@ -96,22 +144,96 @@ Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::process(ConstImageView first,
     return DjiAiStitchedOverlap{std::move(aligned.value().estimate),std::move(bounds.value()),std::move(blended.value())};
 }
 Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processForRenderer(ConstImageView first,ConstImageView second,bool use_lsc){
-#if defined(__APPLE__)
+#if !defined(__APPLE__)
+ const char* resident=std::getenv("PSK_GLES_RESIDENT_OVERLAP");
+ if(!internal::useFastGpuImageProcessing || first.format!=PixelFormat::bgra8 || (resident && std::strcmp(resident,"0")==0))
+  return process(first,second,use_lsc);
+#endif
  if(!ready()||first.width!=render_width_||first.height!=render_height_||
     second.width!=render_width_||second.height!=render_height_)
   return Status::error(ErrorCode::invalid_argument,"Invalid GPU overlap geometry");
  auto estimate=estimator_.process(first,second);if(!estimate){if(estimator_.frameCount()!=compensation_.frameCount())resetTemporalState();return estimate.status();}
- const auto& flow=estimate.value().flow;
- auto rendered=internal::renderAiOverlapGpu(first,second,flow,estimate.value().render_seam,
-  float(render_width_)/float(flow.width),float(render_height_)/float(flow.height),compensation_,device_type_,use_lsc);
+ auto rendered=renderEstimate(first,second,std::move(estimate).value(),use_lsc);
  if(!rendered){resetTemporalState();return rendered.status();}
- return DjiAiStitchedOverlap{std::move(estimate).value(),std::move(rendered.value().boundaries),std::move(rendered.value().blended)};
-#else
- return process(first,second,use_lsc);
+ return rendered;
+}
+Result<DjiAiFlowFrame> DjiAiOverlapStitcher::estimatePrepared(const DjiAiPreparedImages& images){
+ // Do not read compensation state: renderEstimate for the previous frame may
+ // be running concurrently. Geometry remains immutable until both stages join.
+ if(!estimator_.ready() || !render_width_ || !render_height_ ||
+    (estimator_.input_width_ && (estimator_.input_width_!=render_width_ ||
+     estimator_.input_height_!=render_height_ || estimator_.input_format_!=PixelFormat::bgra8)))
+  return Status::error(ErrorCode::invalid_argument,"Invalid prepared AI estimator state or clip geometry");
+ const auto valid=[](const Image& image,std::size_t width,std::size_t height){
+  return image.view().validate() && image.format==PixelFormat::bgra8 && image.width==width && image.height==height;
+ };
+ for(unsigned eye=0;eye<2;++eye){
+  if(!valid(images.model[eye],960,96) || !valid(images.seam[eye],480,48) ||
+     !valid(images.motion[eye],flow_width_,flow_height_))
+   return Status::error(ErrorCode::invalid_argument,"Prepared AI images differ from the initialized BGRA8 geometry");
+ }
+ return estimator_.processPrepared(images,render_width_,render_height_,PixelFormat::bgra8);
+}
+Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::renderEstimate(
+ ConstImageView first,ConstImageView second,DjiAiFlowFrame estimate,bool use_lsc){
+ // This stage owns compensation only. In particular, it must not inspect or
+ // reset the estimator while estimatePrepared advances the next frame.
+ if(!compensation_.ready() || !first.validate() || !second.validate() ||
+    (first.format!=PixelFormat::bgra8 && first.format!=PixelFormat::rgba8) || second.format!=first.format ||
+    first.width!=render_width_ || first.height!=render_height_ ||
+    second.width!=render_width_ || second.height!=render_height_ ||
+    !estimate.flow.validate() || estimate.flow.width!=flow_width_ || estimate.flow.height!=flow_height_ ||
+    estimate.render_seam.size()!=render_width_)
+  return Status::error(ErrorCode::invalid_argument,"Invalid estimated overlap geometry");
+ for(auto row:estimate.render_seam)
+  if(row<0 || std::size_t(row)>=render_height_)
+   return Status::error(ErrorCode::out_of_bounds,"Estimated seam is outside the overlap");
+ const auto& flow=estimate.flow;
+ const float sx=float(render_width_)/float(flow.width),sy=float(render_height_)/float(flow.height);
+#if !defined(__APPLE__)
+ const char* resident=std::getenv("PSK_GLES_RESIDENT_OVERLAP");
+ if(!internal::useFastGpuImageProcessing || first.format!=PixelFormat::bgra8 ||
+    (resident && std::strcmp(resident,"0")==0)){
+  internal::StageProfile profile;
+  auto warped=warpDjiAiImages(first,second,flow,sx,sy);if(!warped)return warped.status();
+  profile.mark("ai_warp");
+  const auto a=warped.value()[0].view(),b=warped.value()[1].view();
+  auto bounds=updateDjiWarpedMaskBoundaries(a,b,.99f);if(!bounds)return bounds.status();
+  profile.mark("ai_boundaries");
+  auto blended=compensation_.processAndBlend(a,b,bounds.value(),estimate.render_seam,device_type_,use_lsc);
+  if(!blended)return blended.status();
+  profile.mark("ai_compensation_blend");
+  return DjiAiStitchedOverlap{std::move(estimate),std::move(bounds.value()),std::move(blended.value())};
+ }
 #endif
+ auto rendered=internal::renderAiOverlapGpu(first,second,flow,estimate.render_seam,sx,sy,
+  compensation_,device_type_,use_lsc);
+ if(!rendered)return rendered.status();
+ return DjiAiStitchedOverlap{std::move(estimate),std::move(rendered.value().boundaries),std::move(rendered.value().blended)};
 }
 Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processForRenderer(
  const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc){return processMetal(first,second,use_lsc,nullptr);}
+Result<DjiAiStitchedComputeOverlap> DjiAiOverlapStitcher::renderEstimate(
+ GpuComputeSession& session,const DjiPanoRectGpuBgra8Pair& images,DjiAiFlowFrame estimate,bool use_lsc){
+ // The next frame's estimator may be running. Read only this stage's
+ // compensation and immutable geometry, never estimator state or counters.
+ if(!compensation_.ready() || !images.upper.valid() || !images.lower.valid() ||
+    images.upper.width()!=render_width_ || images.upper.height()!=render_height_ ||
+    images.lower.width()!=render_width_ || images.lower.height()!=render_height_ ||
+    !estimate.flow.validate() || estimate.flow.width!=flow_width_ || estimate.flow.height!=flow_height_ ||
+    estimate.render_seam.size()!=render_width_)
+  return Status::error(ErrorCode::invalid_argument,"Invalid compute-session overlap geometry");
+ for(auto row:estimate.render_seam)
+  if(row<0 || std::size_t(row)>=render_height_)
+   return Status::error(ErrorCode::out_of_bounds,"Estimated seam is outside the compute-session overlap");
+ const auto& flow=estimate.flow;
+ auto rendered=session.renderAiOverlap(images,flow,estimate.render_seam,
+  float(render_width_)/float(flow.width),float(render_height_)/float(flow.height),
+  compensation_,device_type_,use_lsc);
+ if(!rendered)return rendered.status();
+ return DjiAiStitchedComputeOverlap{std::move(estimate),std::move(rendered.value().boundaries),
+  std::move(rendered.value().compensation),std::move(rendered.value().image)};
+}
 Result<DjiAiStitchedGpuOverlap> DjiAiOverlapStitcher::processGpu(
  const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc){
  MetalBgra8UnormFrame image;auto frame=processMetal(first,second,use_lsc,&image);if(!frame)return frame.status();
@@ -207,7 +329,7 @@ Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processMetal(
 #endif
 }
 void DjiAiOverlapStitcher::resetTemporalState(){compensation_.resetTemporalState();estimator_.resetTemporalState();projected_height_=0;}
-void DjiAiOverlapStitcher::reset() noexcept {estimator_.reset();compensation_.reset();device_type_=0;render_width_=render_height_=projected_height_=0;}
+void DjiAiOverlapStitcher::reset() noexcept {estimator_.reset();compensation_.reset();device_type_=0;flow_width_=flow_height_=render_width_=render_height_=projected_height_=0;}
 
 Result<Image> assembleDjiAiProjectedPanorama(ConstImageView upper,ConstImageView lower,ConstImageView blend){
     if(!upper.validate()||!lower.validate()||!blend.validate()||!hasAlpha(upper.format)||

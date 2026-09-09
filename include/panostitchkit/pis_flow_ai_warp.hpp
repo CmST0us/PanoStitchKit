@@ -34,6 +34,7 @@ Result<Image> blendDjiAiCompensatedImages(ConstImageView first, ConstImageView s
 
 // 1.2.11 cropAndResizeToDsp followed by calc's system MPS Gaussian blur.
 // Inputs are projected seam images. Both intermediate and statistics images are exposed.
+// Linux uses the portable CPU translation; Apple uses Metal/MPS.
 struct DjiCompensationPreparedImages {
  std::array<Image,2> cropped;
  std::array<Image,2> statistics;
