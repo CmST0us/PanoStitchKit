@@ -1,8 +1,13 @@
 import argparse
 import contextlib
 import io
+import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -123,6 +128,70 @@ class StitchTests(unittest.TestCase):
         self.assertEqual(state.done, 2)
         self.assertEqual(state.stage, '正在完成编码和封装')
         self.assertNotIn('\x1b', stitch.safe_text('file\x1b[2J'))
+
+    def cli_with_helper(self, wait):
+        """A helper deliberately keeps the renderer's stdout open after exit."""
+        ready = self.root / 'helper.pid'
+        child = ("import os,signal,time; from pathlib import Path; "
+                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 f"Path({str(ready)+'.pending'!r}).write_text(str(os.getpid())); "
+                 f"os.replace({str(ready)+'.pending'!r}, {str(ready)!r}); time.sleep(60)")
+        self.renderer("import subprocess\n"
+                      "Path(sys.argv[2]).write_bytes(b'mp4')\n"
+                      f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+                      f"while not Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
+                      + ("time.sleep(60)\n" if wait else ""))
+        self.args.input.touch()
+        (self.root / 'SHA256SUMS').touch()
+        process = subprocess.Popen([sys.executable, str(Path(stitch.__file__)),
+                                    str(self.args.input), str(self.args.output),
+                                    '--binary', str(self.binary), '--resources', str(self.root),
+                                    '--overwrite', '--no-tui'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        self.addCleanup(stitch.stop_child, process)
+        self.addCleanup(process.stdout.close)
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists(), 'renderer did not start its helper')
+        pid = int(ready.read_text())
+
+        def kill_helper():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(kill_helper)
+        return process, pid
+
+    def assert_helper_stopped(self, pid):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)],
+                                   capture_output=True, text=True, check=False).stdout.strip()
+            if not state or state.startswith('Z'):
+                return  # Linux init may defer reaping an orphaned zombie.
+            time.sleep(0.01)
+        self.fail('helper still running after temporary file cleanup')
+
+    def test_sigterm_cleans_partial_and_helper_preserves_output(self):
+        self.args.output.write_bytes(b'original')
+        process, pid = self.cli_with_helper(wait=True)
+        process.send_signal(signal.SIGTERM)
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 130, output)
+        self.assertEqual(self.args.output.read_bytes(), b'original')
+        self.assertFalse(list(self.root.glob('.panostitch-*')))
+        self.assert_helper_stopped(pid)
+
+    def test_exited_renderer_does_not_wait_forever_for_helper_stdout(self):
+        process, pid = self.cli_with_helper(wait=False)
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertEqual(self.args.output.read_bytes(), b'mp4')
+        self.assertFalse(list(self.root.glob('.panostitch-*')))
+        self.assert_helper_stopped(pid)
 
 
 if __name__ == '__main__':

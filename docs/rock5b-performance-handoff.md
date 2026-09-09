@@ -724,3 +724,43 @@ SDK，再在完整 MPP/GLES/NN/RGA 流水线中测量；当前未宣称 AFBC 拼
 测速视频、167,663,150 字节均已自动删除；AFBC 原图比较仅在内存中进行。
 无测速临时目录残留，原 OSV、FP16/INT8 模型 hash 未变，板上仍约 17 GiB
 可用。汇总为 `build/benchmarks/pano-profile-afbc-cleanup-summary.json`。
+
+### 旧中间产物补清与退出处理（2026-09-10）
+
+补查板上项目目录之外的历史暂存文件，删除 9 个文件、516,049,761 字节：
+
+- 两组 MPP/FFmpeg 解码对照 P010，共 353,894,400 字节。每组 SHA-256 一致，
+  原始 `test.OSV` 保留，可重新解码。
+- 已完成部署的 `rock5b-source.tar.gz`，150,178,374 字节。归档内 761 个文件
+  逐项匹配本地保留的 Git blob 或文件，没有独有文件。
+- 项目根目录的 `check0_base_optimize.onnx` 至 `check3_fuse_ops.onnx`，
+  共 11,976,987 字节，是早期 RKNN 编译检查点。保留源 ONNX、最终 FP16/INT8
+  模型及编译环境；现有编译工具已在独立临时目录生成检查点。
+
+删除前核对类型、inode、大小、修改时间、SHA-256 及打开句柄；删除后核对
+原素材、三份保留成片、源模型、部署模型和当前原生程序，哈希均未改变。
+逐文件记录在本地及板上的 `build/cleanup/2026-09-10-rock5b-legacy.json`，
+归档成员的完整保留依据在本地同目录的 `2026-09-10-rock5b-legacy-inventory.json`。
+本地历史构建、参考捕获和未跟踪研究源码继续保留。
+
+修复 TUI 收到 SIGTERM 后直接终止、跳过临时目录清理的问题。现在该信号
+走正常取消流程，先结束独立导出进程组，再删除半成品；已存在的目标文件保留。
+导出主进程退出后也清理遗留辅助进程，避免辅助进程持有 stdout 导致 TUI
+无法结束。测速和校准脚本同样在主进程退出后终止该次进程组。
+
+本机和 Rock 5B 均通过 12 项 TUI 测试、6 项测速清理测试，覆盖成功、失败、
+校验失败、超时、SIGTERM，以及主进程退出后拒绝 SIGTERM 的辅助进程。
+板上完整 455 帧 TUI 导出通过尺寸、帧率、帧数及原快速成片 SHA-256 检查，
+hash 仍为 `ce307b4f...394c62`；本次 43,508,065 字节的测速成片随临时目录自动删除。
+该回归验证封装元数据和文件 hash，不是新的画质或速度验收。
+记录为 `build/benchmarks/*-cleanup-tui-full-*/result.json`，汇总为
+`build/benchmarks/cleanup-milestone-summary.json`；没有测速、校准或 TUI
+临时目录残留。强制 SIGKILL 或断电仍可能留下目录，继续在下一次启动工作时
+核对使用情况后清理，不按年龄批量删除。
+
+可复现清理回归：
+
+```sh
+python3 -B -m unittest discover -s examples/stitch-tui -p test_stitch.py -v
+python3 -B -m unittest discover -s tools -p test_benchmark_export.py -v
+```

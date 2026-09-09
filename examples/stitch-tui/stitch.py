@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -74,13 +75,25 @@ def draw(screen, state, args):
 
 
 def stop_child(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+    # Popen starts a separate session. A helper may outlive the exporter or keep
+    # its stdout/partial file open, so terminate the whole group before cleanup.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 def export(args, screen=None):
@@ -149,8 +162,12 @@ def export(args, screen=None):
             reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
             cancelled = False
+            group_stopped = False
             try:
                 while not ended.is_set() or not messages.empty() or process.poll() is None:
+                    if not group_stopped and process.poll() is not None:
+                        stop_child(process)
+                        group_stopped = True
                     try:
                         line = messages.get(timeout=0.1)
                         state.consume(line)
@@ -166,7 +183,8 @@ def export(args, screen=None):
             except KeyboardInterrupt:
                 cancelled = True
             finally:
-                stop_child(process)
+                if not group_stopped:
+                    stop_child(process)
                 reader.join()
                 process.stdout.close()
             if cancelled:
@@ -258,6 +276,7 @@ def arguments(argv=None):
 
 def main():
     args = None
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
     try:
         args = arguments()
         if not args.no_tui and sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb":
@@ -274,6 +293,8 @@ def main():
         if args is not None and hasattr(args, "log"):
             print(f"日志：{args.log}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
 
 
 if __name__ == "__main__":
