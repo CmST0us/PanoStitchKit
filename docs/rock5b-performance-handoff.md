@@ -1,4 +1,4 @@
-# Rock 5B 性能续做记录（2026-09-09）
+# Rock 5B 性能续做记录（更新至 2026-09-10）
 
 用户已通过新地址 `flange@172.17.30.177` 恢复工作。继续按完整流程、实时导出、
 再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
@@ -217,3 +217,67 @@ SHA-256；删除后再次核对受保护的素材、代表成片、模型和当�
 - 原始素材、模型、参考捕获、精度研究数据、源码和构建依赖不纳入临时文件清理。
   普通 TUI 导出仍保留用户指定的最终输出；现有 `.panostitch-*` 临时目录已通过
   `TemporaryDirectory` 在正常退出、失败和正常取消时清理。
+
+
+## 小图合并读回（2026-09-10）
+
+`src/internal/ai_readback_gles.inc` 将模型、接缝和运动输入的六次 framebuffer
+读回合并为一次 GPU 打包和一次同步 buffer map。计算着色器完成行翻转及 BGRA
+字节排列，返回的六张 `Image` 各自拥有存储；重采样和模型计算不变。
+默认开启，`PSK_GLES_PACK_READBACK=0` 恢复原读回。仅 little-endian 且运动图
+宽不超过 960、高不超过 96 时使用；其他合法尺寸走原路径。每个后端复用一个
+最多 1,658,880 字节的 GPU 缓冲，shape 改变时重分配，不累计历史帧。
+这仍是 GPU→CPU 小图传输，不是 GPU→NPU 直接零拷贝。
+
+最终源码的同轮 455 帧、3840×1920、50 fps、9.1 秒完整导出：
+
+| 配置（均开启直接网格投影和异步 DMA） | 程序报告耗时 | 进程墙钟耗时 |
+| --- | ---: | ---: |
+| 关闭合并读回 | 14.906 秒 | 15.142 秒 |
+| 默认合并读回 | 14.038 秒 | 14.270 秒 |
+| 合并读回 + Panfrost nocache | 16.768 秒 | 16.997 秒 |
+| 合并读回 + 原生 RKNN 输入 | 14.908 秒 | 15.126 秒 |
+| 合并读回 + 原生输入 + 补偿并行 | 14.960 秒 | 15.149 秒 |
+
+本轮合并读回减少约 5.8% 程序耗时。此前两次完整预验证为 13.976 秒，
+二维 dispatch 版为 13.931 秒；最终版复用了 uniform location，计算未改变。
+五份最终成片的 SHA-256 均为快速路径既有值
+`ce307b4f9e93190feaa05ebce3d830983d96be7d8af1be6d2e0aac4981394c62`。
+不开启直接网格投影的异步普通路径预验证为 16.413 秒，关闭打包为 17.848 秒，
+两份完整文件也与普通路径既有 hash 相同。
+
+14.038 秒对应实时系数 0.648；按短素材线性折算，一分钟视频约需 93 秒，
+尚未达到实时，且没有以一分钟素材实测。Main10、音轨和 1:1 精度仍待验收。
+详细命令、环境、日志、哈希和流信息保存在板上
+`build/benchmarks/pack-final-results.json`；五份视频都在独立临时目录内完成
+验证后自动删除，最终确认无该轮残留目录。
+
+`pano_test_gles_packed_preparation` 的 18 组生成图像逐字节一致，覆盖 BGRA/RGBA、
+alpha 0..255、黑白区域、padding、奇数尺寸、相同字节数不同形状、扩缩缓冲、
+越界尺寸回退、非法输入后恢复、后续 GL 操作和输出跨后端销毁保留。
+普通 resident 合成套件、独立 RKNN callback 生命周期、真实 MPP 异步 lookahead
+以及 macOS SDK 构建通过。板上最终日志为 `build/benchmarks/pack-clean-*.log`。
+
+### 组合回归发现的显存复用问题（未修复）
+
+将所有 resident 合成测试与 RKNN callback 在同一进程顺序运行时，后续 callback
+出现 PanoRect 内容变化或准备图不一致。关闭合并读回也能复现；单独 callback
+通过。测试补充了源图准备前后不变和六张输入图逐字节一致的检查，避免只在
+后续 NN 输出中发现问题。
+
+```sh
+# 当前板上此组合失败，保留为复现入口。
+build/linux/pano_test_gles_resident_images --rknn-model build/ordinary-fp16.rknn
+# 诊断性绕过通过；该环境仅用于本次命令，不修改系统设置。
+PAN_MESA_DEBUG=nocache build/linux/pano_test_gles_resident_images \
+  --rknn-model build/ordinary-fp16.rknn
+```
+
+仅在当前 Panfrost 25.2.8 环境下验证：关闭驱动 BO cache 后完整组合通过。
+这将问题缩小到显存复用相关路径，尚不能断定驱动或 SDK 中的具体根因。
+增加 glFinish、解绑 framebuffer、关闭 AFBC、强制重发状态、关闭 readpixels
+缓存或 transaction elimination 均未使完整组合通过；这些实验没有接入代码。
+`PAN_MESA_DEBUG=sync` 诊断触发驱动作业超时，也未作为运行设置保留。
+关闭 BO cache 会拖慢本轮完整导出，因此未默认启用；不能宣称全部组合回归已通过。
+日志 `pack-clean-combined.log`、`pack-clean-combined-nocache.log` 及
+`pack-debug-*.log` 保留复现证据；当前没有待保留的 core dump 或诊断视频。
