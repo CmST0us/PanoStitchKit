@@ -2046,6 +2046,7 @@ Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
     const DjiEisDualCameraCpuMesh& mesh,const DjiPanoRectMaskPair& masks,
     std::size_t output_width,std::size_t output_height,std::size_t first_row,std::size_t row_count,
     GLuint master_texture,GLuint slave_texture,bool external,const std::string& prefix) {
+    StageProfile profile;
     Status uploaded;
     GLuint master_mask = 0U;
     uploaded = uploadSrgbMask("pano_rect.master_mask", masks.camera_0_master,
@@ -2055,6 +2056,7 @@ Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
     uploaded = uploadSrgbMask("pano_rect.slave_mask", masks.camera_1_slave,
                               slave_mask);
     if (!uploaded) return uploaded;
+    profile.mark("pano_masks");
 
     auto upper_target = textureForSlot((prefix+".upper").c_str(), GL_RGBA8,
                                        output_width, row_count, false);
@@ -2065,6 +2067,7 @@ Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
 
     Status mesh_status = updateMeshSlot(pano_rect_mesh_, mesh, false);
     if (!mesh_status) return mesh_status;
+    profile.mark("pano_mesh_targets");
 
     auto framebuffer = framebufferForSlot("pano_rect.render");
     if (!framebuffer) return framebuffer.status();
@@ -2105,6 +2108,7 @@ Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
     bind(slave_texture, 1, raw_target);
     bind(master_mask, 2);
     bind(slave_mask, 3);
+    profile.mark("pano_draw_setup");
 
     {
         GlesTimerProfile::Scope timing(gpu_profile_,"pano_rect");
@@ -2115,6 +2119,7 @@ Result<std::array<GLuint,2>> GlesComputeBackend::panoRectTextureTargets(
     if (!drawn) return drawn;
 
     api_.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
+    profile.mark("pano_draw_submit");
     return std::array<GLuint,2>{upper_target.value(),lower_target.value()};
 }
 Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectTextures(
