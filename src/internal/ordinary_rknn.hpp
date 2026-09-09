@@ -103,6 +103,12 @@ public:
     void reset() noexcept{context_.reset();}
     Status initialize(const std::string& file){
         try {
+            auto core_mask=RKNN_NPU_CORE_0_1_2;const char* core_name="0_1_2";
+            if(const auto* value=std::getenv("PSK_RKNN_CORE_MASK")){
+                if(!std::strcmp(value,"1")){core_mask=RKNN_NPU_CORE_0;core_name="0";}
+                else if(!std::strcmp(value,"3")){core_mask=RKNN_NPU_CORE_0_1;core_name="0_1";}
+                else if(std::strcmp(value,"7"))return Status::error(ErrorCode::invalid_argument,"PSK_RKNN_CORE_MASK must be 1, 3 or 7");
+            }
             std::error_code error;
             if(!std::filesystem::is_regular_file(file,error)||error)
                 return Status::error(ErrorCode::io_error,"RKNN model must be a readable regular file");
@@ -121,8 +127,8 @@ public:
             int code=rknn_init(&candidate->handle,candidate->model.data(),static_cast<std::uint32_t>(size),0,nullptr);
             if(code!=RKNN_SUCC)return failure("initialization",code);
             candidate->initialized=true;
-            code=rknn_set_core_mask(candidate->handle,RKNN_NPU_CORE_0_1_2);
-            if(code!=RKNN_SUCC)return failure("three-core selection",code);
+            code=rknn_set_core_mask(candidate->handle,core_mask);
+            if(code!=RKNN_SUCC)return failure("core selection",code);
             rknn_sdk_version version{};
             code=rknn_query(candidate->handle,RKNN_QUERY_SDK_VERSION,&version,sizeof(version));
             if(code!=RKNN_SUCC)return failure("SDK/driver version query",code);
@@ -137,8 +143,9 @@ public:
             if(native && !std::strcmp(native,"1")){
                 auto status=initializeNativeInputs(*candidate);if(!status)return status;
             }
-            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=0_1_2 model_io=fp16 image_input=%s generic_input=fp32 host_output=fp16 input_format=%s/%s\n",
+            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=%s model_io=fp16 image_input=%s generic_input=fp32 host_output=fp16 input_format=%s/%s\n",
                          int(sizeof(version.api_version)),version.api_version,int(sizeof(version.drv_version)),version.drv_version,
+                         core_name,
                          candidate->native_images?"native_fp16_bound":"fp32",
                          get_format_string(candidate->input_format[0]),get_format_string(candidate->input_format[1]));
             context_=std::move(candidate);
