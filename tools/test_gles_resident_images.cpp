@@ -789,6 +789,74 @@ void asynchronousDma(const DjiEisDualCameraCpuMesh& geometry) {
     compare(expected,outputs.front()->read(),0,"dropped completion after session destruction");
     std::cout<<"passed=async_fences_29_frames_two_consumers_reset_destruction_exact\n";
 }
+void directMeshGeometry() {
+    struct Mode {
+        bool had=false;std::string old;
+        Mode(){if(auto* value=std::getenv("PSK_DMA_DIRECT_MESH")){had=true;old=value;}}
+        ~Mode(){if(had)setenv("PSK_DMA_DIRECT_MESH",old.c_str(),1);else unsetenv("PSK_DMA_DIRECT_MESH");}
+        void set(bool enabled){require(setenv("PSK_DMA_DIRECT_MESH",enabled?"1":"0",1)==0,"Cannot set projection mode");}
+    } mode;
+    MappedDma master(width,fullHeight),slave(width,fullHeight),oldOutput(width,fullHeight),newOutput(width,fullHeight);
+    master.pattern(0,0);slave.pattern(1,1);
+    auto geometry=mesh();geometry.width=4;geometry.height=3;
+    geometry.master.resize(12);geometry.slave.resize(12);
+    for(unsigned y=0;y<3;++y)for(unsigned x=0;x<4;++x){
+        const float u=x/3.f,v=y/2.f,bend=.08f*std::sin(u*6.28f)*std::sin(v*3.14f);
+        geometry.master[y*4+x]={.08f+.75f*u+bend,.1f+.8f*v};
+        geometry.slave[y*4+x]={.9f-.8f*u,.85f-.7f*v+bend*.4f};
+    }
+    auto seamImage=take(Image::allocate(width,rows,PixelFormat::bgra8));
+    std::fill(seamImage.pixels.begin(),seamImage.pixels.end(),123);
+    auto cpst=identityCpst();
+    cpst.ext_alpha_h=120;cpst.alpha00.assign(120,.7f);cpst.alpha01.assign(120,.4f);
+    for(auto* values:{&cpst.y00,&cpst.y01})std::fill(values->begin(),values->end(),.8f);
+    cpst.edge_ext_alpha_h=60;cpst.edge_alpha_00.assign(60,.3f);cpst.edge_alpha_01.assign(60,.8f);
+    for(auto* values:{&cpst.edge_y_00,&cpst.edge_y_01})values->assign(width,.02f);
+    for(auto* values:{&cpst.edge_cr_00,&cpst.edge_cr_01,&cpst.edge_cb_00,&cpst.edge_cb_01})values->assign(width,.01f);
+    check(cpst.validate());DjiEisCpuCylinderOptions options;options.stitch_width=float(rows)/fullHeight;
+    GpuComputeSession reference,direct;mode.set(false);initialize(reference);mode.set(true);initialize(direct);
+    for(unsigned format=0;format<3;++format){
+        if(format){
+            // Generated NV12/NV15 use the existing DMA heap allocation as raw
+            // storage. Pack four 10-bit components into five bytes for NV15;
+            // no decoder, private fixture, or recorded image is involved.
+            for(auto item:{std::make_pair(&master,0u),std::make_pair(&slave,1u)}){
+                auto& raw=*item.first;
+                raw.image.format=format==1?DmaBufPixelFormat::nv12:DmaBufPixelFormat::nv15;
+                raw.image.stride_bytes=format==1?width:((width*10/8+255)/256)*256;
+                check(raw.image.validate());dmaSync(raw.image,true,true);
+                std::memset(raw.data,0,raw.image.size_bytes);
+                for(unsigned plane=0;plane<2;++plane)for(unsigned y=0;y<(plane?fullHeight/2:fullHeight);++y){
+                    auto* row=raw.data+(plane?std::size_t(raw.image.stride_bytes)*fullHeight:0)+y*raw.image.stride_bytes;
+                    const auto code=[&](unsigned x)->unsigned {
+                        if(!plane)return 80+700*(item.second?width-1-x:x)/(width-1)+40*y/(fullHeight-1);
+                        return x%2?600-150*x/(width-1):450+100*y/(fullHeight/2-1);
+                    };
+                    if(format==1){for(unsigned x=0;x<width;++x)row[x]=code(x)>>2;}
+                    else for(unsigned x=0;x<width;x+=4){
+                        std::uint64_t bits=0;for(unsigned i=0;i<4;++i)bits|=std::uint64_t(code(x+i))<<(i*10);
+                        for(unsigned i=0;i<5;++i)row[x/4*5+i]=std::uint8_t(bits>>(i*8));
+                    }
+                }
+                dmaSync(raw.image,false,true);
+            }
+        }
+        for(auto item:{std::make_pair(&reference,&oldOutput),std::make_pair(&direct,&newOutput)})
+            check(item.first->renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seamImage.view(),width,fullHeight,
+                cpst,DjiEisGlobalRotation3{},options,item.second->image));
+        auto expected=oldOutput.read(),actual=newOutput.read();
+        // Direct sampling deliberately removes the old second color interpolation.
+        // Exclude four rows at each seam discontinuity; smooth regions still catch
+        // eye/axis swaps, bilinear-instead-of-triangle errors, and grid indexing.
+        for(unsigned y=0;y<fullHeight;++y){
+            const int distance=std::min(std::abs(int(y)-int(firstRow)),std::abs(int(y)-int(firstRow+rows)));
+            if(distance<=4)std::memcpy(actual.pixels.data()+y*actual.row_stride,expected.pixels.data()+y*expected.row_stride,width*4);
+        }
+        const auto difference=compare(expected,actual,3,"Direct nonlinear mesh smooth-region geometry");
+        std::cout<<"passed=direct_mesh_nonlinear_grid_smooth_regions format="<<(format==0?"rgba":format==1?"nv12":"nv15")
+            <<" max="<<difference<<" seam_boundary_margin=4\n";
+    }
+}
 void allocationReuse(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask) {
     AllocationCacheScope enabled;
     MappedDma master(width,fullHeight),slave(width,fullHeight),replacement(width,fullHeight),output(width,fullHeight);
@@ -926,6 +994,7 @@ int main(int argc,char** argv) try {
         lifetime(geometry,mask,master0,slave0);
         allocationReuse(geometry,mask);
         asynchronousDma(geometry);
+        directMeshGeometry();
         allocationPressure();
         partialImportFailure(geometry,mask,master0,slave0);
         parallelAlphaScans();

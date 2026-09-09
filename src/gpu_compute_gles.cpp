@@ -105,6 +105,7 @@ namespace {
     X(glBindVertexArray)                                                     \
     X(glVertexAttribPointer)                                                 \
     X(glEnableVertexAttribArray)                                             \
+    X(glDrawArrays)                                                         \
     X(glDrawElements)                                                        \
     X(glActiveTexture)                                                       \
     X(glBindImageTexture)                                                    \
@@ -695,7 +696,7 @@ private:
     Result<GLuint> dmaGlobalTrig(std::size_t width,std::size_t height);
     Result<GLuint> cylinderTextures(const DjiEisDualCameraCpuMesh&,GLuint,GLuint,GLuint,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,
-        const DjiEisCpuCylinderOptions&,float,float,bool external=false);
+        const DjiEisCpuCylinderOptions&,float,float,bool external=false,bool direct_mesh=false);
     // A duplicated DMA-BUF fd retains the kernel allocation without holding an
     // MPP frame reference. The latter must reach zero for decoder pool reuse.
     struct DmaAllocation {
@@ -763,6 +764,15 @@ private:
     GLuint ai_overlap_bounds_program_=0,ai_overlap_blend_program_=0;
     GLuint ai_overlap_bounds_buffer_=0,ai_overlap_params_buffer_=0,ai_overlap_blend_buffer_=0;
     GLuint dma_global_program_=0;
+    bool dma_global_external_=false;
+    GLuint dma_direct_vao_=0;
+    const bool dma_direct_mesh_=[] {
+        const char* value=std::getenv("PSK_DMA_DIRECT_MESH");return value && !std::strcmp(value,"1");
+    }();
+    static Result<std::string> directMeshGlobalSource(std::string,bool);
+    Status bindDirectMeshInputs(GLuint,GLuint,GLuint,const DjiPisFlowAiSepCpstPayload&,
+        const DjiEisCpuCylinderOptions&,float,float,bool);
+
     GLuint ai_warp_threshold_program_=0;
     const bool gles_parallel_alpha_=[] {
         const char* value=std::getenv("PSK_GLES_PARALLEL_ALPHA");
@@ -1250,6 +1260,7 @@ void GlesComputeBackend::destroy() {
                 dma_pending_capacity_,dma_pending_peak_,static_cast<unsigned long long>(dma_lease_finishes_));
         if(dma_global_program_)api_.glDeleteProgram(dma_global_program_);
         dma_global_program_=0;
+        if(dma_direct_vao_)api_.glDeleteVertexArrays(1,&dma_direct_vao_);dma_direct_vao_=0;
         if(dma_global_trig_program_)api_.glDeleteProgram(dma_global_trig_program_);
         dma_global_trig_program_=0;
         dma_global_trig_output_size_=-1;
@@ -1835,7 +1846,7 @@ Result<Rgba16FloatImage> GlesComputeBackend::cpstCylinder(
 Result<GLuint> GlesComputeBackend::cylinderTextures(
     const DjiEisDualCameraCpuMesh& mesh,GLuint slave_texture,GLuint master_texture,GLuint seam_texture,
     std::size_t output_width,std::size_t output_height,const DjiPisFlowAiSepCpstPayload& cpst,
-    const DjiEisCpuCylinderOptions& options,float texture_scale,float source_height,bool external) {
+    const DjiEisCpuCylinderOptions& options,float texture_scale,float source_height,bool external,bool direct_mesh) {
     Status uploaded;
     const std::size_t alpha_width =
         std::max<std::size_t>(1U, static_cast<std::size_t>(cpst.ext_alpha_h));
@@ -1887,6 +1898,21 @@ Result<GLuint> GlesComputeBackend::cylinderTextures(
                  : std::vector<const std::vector<float>*>{},
         edge_alpha);
     if (!uploaded) return uploaded;
+
+    if(direct_mesh){
+        auto texture=textureForSlot("cylinder.mesh",GL_RGBA32F,mesh.width,mesh.height,false);
+        if(!texture)return texture.status();
+        std::vector<float> packed(mesh.master.size()*4);
+        for(std::size_t i=0;i<mesh.master.size();++i){
+            packed[i*4]=mesh.master[i].u;packed[i*4+1]=mesh.master[i].v;
+            packed[i*4+2]=mesh.slave[i].u;packed[i*4+3]=mesh.slave[i].v;
+        }
+        api_.glBindTexture(GL_TEXTURE_2D,texture.value());
+        api_.glPixelStorei(GL_UNPACK_ALIGNMENT,4);api_.glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+        api_.glTexSubImage2D(GL_TEXTURE_2D,0,0,0,mesh.width,mesh.height,GL_RGBA,GL_FLOAT,packed.data());
+        auto status=checkGl("Direct mesh upload");if(!status)return status;
+        return texture.value();
+    }
 
     auto target = textureForSlot("cylinder.output", GL_RGBA16F, output_width,
                                  output_height, false);
@@ -2368,8 +2394,11 @@ Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
     auto m=importDma("raw.master",master);if(!m)return m.status();
     auto out=importDma("final",output);if(!out)return out.status();
     status=retainDmaFrames({&master,&slave,&output});if(!status)return status;
-    auto cylinder=cylinderTextures(mesh,s.value(),m.value(),seamTexture,w,h,cpst,options,scale,float(slave.height),external);
+    auto cylinder=cylinderTextures(mesh,s.value(),m.value(),seamTexture,w,h,cpst,options,scale,float(slave.height),external,dma_direct_mesh_);
     if(!cylinder)return cylinder.status();
+    if(dma_direct_mesh_ && dma_global_program_ && dma_global_external_!=external){
+        api_.glDeleteProgram(dma_global_program_);dma_global_program_=0;dma_global_uniforms_={};
+    }
     if(!dma_global_program_){
         std::string source=kGlobalRotationCompute;
         auto at=source.find("layout(rgba16f");source.replace(at,14,"layout(rgba8");
@@ -2390,36 +2419,67 @@ Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
                 "                          longitude_trig.x * theta_trig.x,\n"
                 "                          theta_trig.y);\n");
         }
-        auto shader=compileShader(GL_COMPUTE_SHADER,source.c_str(),"dma.global");if(!shader)return shader.status();
-        auto program=linkProgram({shader.value()},"dma.global");if(!program)return program.status();
+        if(dma_direct_mesh_){
+            auto fused=directMeshGlobalSource(std::move(source),external);if(!fused)return fused.status();
+            source=std::move(fused).value();
+        }
+        auto shader=compileShader(dma_direct_mesh_?GL_FRAGMENT_SHADER:GL_COMPUTE_SHADER,source.c_str(),"dma.global");if(!shader)return shader.status();
+        std::vector<GLuint> shaders{shader.value()};
+        if(dma_direct_mesh_){
+            auto vertex=compileShader(GL_VERTEX_SHADER,R"GLSL(#version 310 es
+void main(){
+    vec2 p=gl_VertexID==0?vec2(-1.,-1.):gl_VertexID==1?vec2(3.,-1.):vec2(-1.,3.);
+    gl_Position=vec4(p,0.,1.);
+}
+)GLSL","dma.direct.vertex");
+            if(!vertex){api_.glDeleteShader(shader.value());return vertex.status();}
+            shaders.push_back(vertex.value());
+        }
+        auto program=linkProgram(shaders,"dma.global");if(!program)return program.status();
         api_.glUseProgram(program.value());
         const auto location=[&](const char* name){return api_.glGetUniformLocation(program.value(),name);};
-        api_.glUniform1i(location("src"),0);
-        if(dma_global_trig_enabled_)api_.glUniform1i(location("trig_table"),1);
+        api_.glUniform1i(location("src"),dma_direct_mesh_?9:0);
+        if(dma_global_trig_enabled_)api_.glUniform1i(location("trig_table"),dma_direct_mesh_?10:1);
         GlobalRotationUniforms uniforms;
         uniforms.row0=location("row0");uniforms.row1=location("row1");uniforms.row2=location("row2");
         uniforms.output_size=location("output_size");
         status=checkGl("DMA global initialization");
         if(!status){api_.glDeleteProgram(program.value());return status;}
-        dma_global_program_=program.value();dma_global_uniforms_=uniforms;
+        dma_global_program_=program.value();dma_global_uniforms_=uniforms;dma_global_external_=external;
     }
     if(dma_global_trig_enabled_){
         auto table=dmaGlobalTrig(output.width,output.height);if(!table)return table.status();
-        api_.glActiveTexture(GL_TEXTURE1);api_.glBindTexture(GL_TEXTURE_2D,table.value());
+        api_.glActiveTexture(GL_TEXTURE0+(dma_direct_mesh_?10:1));api_.glBindTexture(GL_TEXTURE_2D,table.value());
     }
     api_.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
     api_.glUseProgram(dma_global_program_);
-    api_.glActiveTexture(GL_TEXTURE0);api_.glBindTexture(GL_TEXTURE_2D,cylinder.value());
+    api_.glActiveTexture(GL_TEXTURE0+(dma_direct_mesh_?9:0));api_.glBindTexture(GL_TEXTURE_2D,cylinder.value());
     // Texture slots initially use nearest filtering for framebuffer writes.
-    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,dma_direct_mesh_?GL_NEAREST:GL_LINEAR);
+    api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,dma_direct_mesh_?GL_NEAREST:GL_LINEAR);
     const auto& r=rotation.values;
     api_.glUniform3f(dma_global_uniforms_.row0,r[0],r[1],r[2]);
     api_.glUniform3f(dma_global_uniforms_.row1,r[3],r[4],r[5]);
     api_.glUniform3f(dma_global_uniforms_.row2,r[6],r[7],r[8]);
     api_.glUniform2ui(dma_global_uniforms_.output_size,output.width,output.height);
-    api_.glBindImageTexture(0,out.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
-    {
+    if(dma_direct_mesh_){
+        status=bindDirectMeshInputs(s.value(),m.value(),seamTexture,cpst,options,scale,float(slave.height),external);
+        if(!status)return status;
+    }
+    if(dma_direct_mesh_){
+        auto framebuffer=framebufferForSlot("dma.direct.output");if(!framebuffer)return framebuffer.status();
+        api_.glBindFramebuffer(GL_FRAMEBUFFER,framebuffer.value());
+        api_.glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,out.value(),0);
+        const GLenum attachment=GL_COLOR_ATTACHMENT0;api_.glDrawBuffers(1,&attachment);
+        if(api_.glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)
+            return Status::error(ErrorCode::io_error,"Direct mesh DMA framebuffer incomplete");
+        if(!dma_direct_vao_)api_.glGenVertexArrays(1,&dma_direct_vao_);
+        api_.glBindVertexArray(dma_direct_vao_);api_.glViewport(0,0,output.width,output.height);
+        api_.glDisable(GL_DEPTH_TEST);api_.glDisable(GL_CULL_FACE);api_.glDisable(GL_BLEND);
+        GlesTimerProfile::Scope timing(gpu_profile_,"direct_mesh_fragment");
+        api_.glDrawArrays(GL_TRIANGLES,0,3);api_.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    } else {
+        api_.glBindImageTexture(0,out.value(),0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA8);
         GlesTimerProfile::Scope timing(gpu_profile_,"global_rotation");
         api_.glDispatchCompute((output.width+7)/8,(output.height+7)/8,1);
         api_.glMemoryBarrier(GL_ALL_BARRIER_BITS);
@@ -3062,6 +3122,7 @@ Result<DjiCompensationPreparedImages> GlesComputeBackend::aiPrepareCompensation(
 }
 
 #include "internal/ai_overlap_gles.inc"
+#include "internal/dma_direct_mesh_gles.inc"
 
 Result<std::unique_ptr<GpuComputeBackendImpl>> createGlesComputeBackend() {
     auto backend = std::make_unique<GlesComputeBackend>();
