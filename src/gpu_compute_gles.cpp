@@ -27,6 +27,7 @@
 #include "internal/egl_display_lease.hpp"
 #include "internal/dma_buf_identity.hpp"
 #include "internal/gpu_bgra8_frame.hpp"
+#include "internal/gles_edge_statistics.hpp"
 
 namespace panostitchkit {
 namespace internal {
@@ -588,7 +589,7 @@ public:
     Result<AiGpuOverlap> aiOverlap(ConstImageView,ConstImageView,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) override;
-    Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,float,float,std::size_t,std::size_t,std::size_t) override;
+    Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,float,float,std::size_t,std::size_t,std::size_t,std::optional<float>) override;
     Result<GpuBgra8Frame> aiBlendOverlapGpu(const GpuAiOverlapPreparation&,const std::vector<std::int32_t>&,const DjiAiCompensationRenderFrame&,std::int32_t) override;
     Result<Image> readBgra8Frame(const GpuBgra8Frame&) override;
     GpuComputeTransferCounters transferCounters() const override {return transfer_counters_;}
@@ -672,9 +673,11 @@ private:
     Result<GLuint> dispatchAiWarpThresholds(const std::array<GLuint,2>&,std::size_t,std::size_t,bool);
     static Result<std::string> parallelAlphaShaderSource(const char*,bool threshold_scan);
     struct TextureOverlap {DjiWarpedMaskBoundaries boundaries;DjiAiCompensationRenderFrame compensation;GLuint image;};
-    struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;};
+    struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;std::optional<DjiPreparedEdgeStatistics> edge_statistics;};
     Result<TextureOverlapPreparation> packOverlapReadback(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t);
-    Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t,std::size_t,std::size_t);
+    Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t,std::size_t,std::size_t,std::optional<float>);
+    Status dispatchEdgeStatistics(const std::array<GLuint,2>&,std::size_t,std::size_t,float);
+    Result<DjiPreparedEdgeStatistics> readEdgeStatistics(std::size_t,std::size_t,float);
     static Status validateOverlapBlend(std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t);
     Status blendOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t,GLuint,bool);
     Result<TextureOverlap> overlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const std::vector<std::int32_t>&,DjiAiCompensationAnalyzer&,std::int32_t,bool,GLuint,bool);
@@ -800,6 +803,14 @@ private:
     GLuint ai_statistics_pack_program_=0,ai_statistics_pack_buffer_=0;
     GLint ai_statistics_pack_columns_=-1,ai_statistics_pack_size_=-1;
     std::size_t ai_statistics_pack_bytes_=0;
+    GLuint ai_edge_program_=0,ai_edge_tables_=0,ai_edge_output_=0;
+    std::size_t ai_edge_table_height_=0,ai_edge_output_bytes_=0;
+    float ai_edge_table_threshold_=0;
+    std::vector<std::uint32_t> ai_edge_bins_;
+    const bool ai_edge_statistics_enabled_=[] {
+        const auto* value=std::getenv("PSK_GLES_EDGE_STATISTICS");
+        return value && std::strcmp(value,"1")==0;
+    }();
     const bool ai_statistics_pack_enabled_=[] {
         const auto* value=std::getenv("PSK_GLES_PACK_STATISTICS");
         return !value || std::strcmp(value,"0")!=0;
@@ -1362,6 +1373,12 @@ void GlesComputeBackend::destroy() {
         if(ai_statistics_pack_buffer_)api_.glDeleteBuffers(1,&ai_statistics_pack_buffer_);
         ai_statistics_pack_program_=ai_statistics_pack_buffer_=0;
         ai_statistics_pack_bytes_=0;ai_statistics_pack_columns_=ai_statistics_pack_size_=-1;
+        if(ai_edge_program_)api_.glDeleteProgram(ai_edge_program_);
+        if(ai_edge_tables_)api_.glDeleteBuffers(1,&ai_edge_tables_);
+        if(ai_edge_output_)api_.glDeleteBuffers(1,&ai_edge_output_);
+        ai_edge_program_=ai_edge_tables_=ai_edge_output_=0;
+        ai_edge_table_height_=ai_edge_output_bytes_=0;ai_edge_table_threshold_=0;
+        ai_edge_bins_.clear();
         if(p010_parameters_){api_.glDeleteBuffers(1,&p010_parameters_);p010_parameters_=0;}
         for(GLuint program:{ai_overlap_bounds_program_,ai_overlap_blend_program_})if(program)api_.glDeleteProgram(program);
         ai_overlap_bounds_program_=ai_overlap_blend_program_=0;
@@ -3155,6 +3172,7 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGp
         a.value()->flipped,PixelFormat::bgra8,mw,mh);
 }
 #include "internal/ai_readback_gles.inc"
+#include "internal/ai_edge_statistics_gles.inc"
 Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::array<GLuint,2>& inputs,
     std::size_t width,std::size_t height,bool source_flipped,PixelFormat format,std::size_t mw,std::size_t mh){
     std::array<GLuint,2> model{},motion{},seam{};

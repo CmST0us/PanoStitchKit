@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,7 @@ struct GpuAiOverlapPreparation {
     std::array<GpuBgra8Frame,2> warped;
     DjiWarpedMaskBoundaries boundaries;
     std::array<Image,2> statistics;
+    std::optional<DjiPreparedEdgeStatistics> edge_statistics;
 };
 
 // 枚举当前进程可用的 GPU 计算后端。不会创建长期资源：每个候选后端只做一次
@@ -174,9 +176,12 @@ public:
     // Split the same operation around CPU analysis. Both GPU calls run on the
     // session's caller thread; no session lock is held between them. The caller
     // owns compensation history and commits it only after blend succeeds.
+    // A threshold requests optional precomputed edge statistics from the same
+    // image pair. If absent in the result, the analyzer collects them on CPU.
     Result<GpuAiOverlapPreparation> prepareAiOverlap(const DjiPanoRectGpuBgra8Pair&,
         const FlowField&,float scale_x,float scale_y,std::size_t statistics_width,
-        std::size_t statistics_height,std::size_t roi_height);
+        std::size_t statistics_height,std::size_t roi_height,
+        std::optional<float> edge_difference_threshold=std::nullopt);
     Result<GpuBgra8Frame> blendAiOverlap(const GpuAiOverlapPreparation&,
         const std::vector<std::int32_t>& seam,const DjiAiCompensationRenderFrame&,
         std::int32_t device_type);

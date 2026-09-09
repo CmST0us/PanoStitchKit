@@ -77,6 +77,15 @@ DMA allocation 复用也默认启用，`PSK_DMA_ALLOCATION_CACHE=0` 恢复原有
 真实 50 帧 A/B 为 2.358→2.338 秒，文件 hash 相同，整体收益很小；不能把
 组件降幅当作全片降幅。`PSK_FUSED_EDGE_STATISTICS=0` 可恢复旧采集路径。
 
+### 可选 GPU 边缘统计
+
+`PSK_GLES_EDGE_STATISTICS=1` 直接在常驻统计纹理上计算边缘补偿输入，默认关闭。
+沿用原列内 FP16 累积顺序和精确范围表；保留 ordinary CPU 分析和 edge solver。
+表与 SSBO 有界复用，结果独立持有，原图/warp 不增加 CPU 往返。AFBC、直接
+mesh、异步 GPU、FP16 配置的完整 455 帧交错测量均值从 12.282 降至
+11.890 秒，文件 SHA-256 相同；仍未达到 9.1 秒素材实时导出的目标。
+完整用例、开关组合和清理记录见 `rock5b-performance-handoff.md` 文末。
+
 ### 可选实验：补偿分析期间准备下一帧
 
 GPU overlap 拆为 `prepareAiOverlap` 和 `blendAiOverlap`。两组独立 warp

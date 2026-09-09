@@ -4,7 +4,7 @@
 再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
 
 最新已验证的快速配置为 AFBC 输入、直接 mesh、异步 GPU、RKNN FP16；
-同份 9.1 秒完整素材约 12.2 秒，尚未实时。AFBC 与快速投影均为显式实验选项，
+可选 GPU 边缘统计把同份 9.1 秒完整素材从约 12.3 秒降至 11.9 秒，尚未实时。AFBC 与快速投影均为显式实验选项，
 Main10、音频及原版 1:1 验收仍未完成。以下保留各阶段测量历史，最新实验和
 清理记录在文末。
 
@@ -973,3 +973,63 @@ ordinary 补偿并行后的完整关键路径、生命周期和成片 hash。不
 及目标文件共 579,408 字节也已核对无打开句柄后删除，源代码与 CMake 目标
 保留。没有测速临时目录残留，素材、模型及代表成片 hash 未变，板上仍约
 18.68 GB 可用；汇总为 `build/benchmarks/gpu-edge-cleanup-summary.json`。
+
+
+### 常驻 GPU 边缘统计接入（2026-09-10）
+
+`PSK_GLES_EDGE_STATISTICS=1` 显式启用，默认关闭。统计 shader、精确范围表
+和解包逻辑抽到 `src/internal/gles_edge_statistics.hpp`，手动探针与 SDK 共用。
+后端直接使用已存在的 RGBA8 blur 纹理，物理 RGBA、翻转行；不上传或读回
+全幅 warp。高度/阈值表和输出 SSBO 各复用一份，宽 32..1920、高 1..384；
+更大的公共 API 输入保留原 CPU 采集。最大输出 SSBO 791,040 字节，CPU bin
+暂存 245,760 字节，表最大 40,032 字节，没有随帧数增长的缓存。
+
+`prepareAiOverlap` 接受可选的边缘差异阈值；省略时不额外采集。返回的可选
+`edge_statistics` 拥有独立存储，可交给 `processStatisticsForRender`。消费者
+核对宽高、阈值和全部数组尺寸，然后保留 ordinary 分析与 edge solver 的
+并行方式。normal resident、CPU 输入 resident 和 prepare-next 回调均接通；
+补偿历史仍在完整 blend 成功后提交，失败/异常和 reset 不保留后台 GPU 引用。
+
+144 组独立探针仍逐字段逐位匹配 CPU mask/light 原函数。新增
+`pano_test_gles_resident_images --edge-statistics-only`，从生成的 DMA 图像
+实际经过 PanoRect、warp、crop、blur，逐位比较 GPU 统计与读回小图的 CPU
+独立采集：24 组尺寸/阈值包含上限、奇数尺寸、fallback、缓存重用及结果保活；
+8 帧连续分析交替 use_lsc，与原补偿参数及 Cylinder payload 相同；56 个
+错误元数据/数组输入都不推进历史。实际 RKNN prepare-next 的错误返回、异常、
+不提交历史和 reset/replay 对照也通过。Mac SDK 构建及 9 项 edge/compensation
+CTest 通过。这些独立用例不解决前述 Mesa 完整 resident 序列复用故障。
+
+同轮交错实测，AFBC / async / direct mesh / FP16 core7 / seam960，输出保持
+3840×1920、50 fps：
+
+| 帧数 | CPU 边缘采集（秒） | GPU 边缘采集（秒） |
+| --- | --- | --- |
+| 50 | 1.869937 | 1.819734 |
+| 455，第 1 轮 | 12.182041 | 11.917246 |
+| 455，第 2 轮 | 12.381715 | 11.863043 |
+
+完整导出均值 12.281878 → 11.890145 秒，时间减少约 3.2%。50 帧和 455 帧
+分别仍匹配 `d3fa72af...25d0f1` 与 `93561707...1586b9`，没有缩图、减帧或
+降低接缝宽度。仍未实时，也不代表原版 1:1 验收。记录为
+`build/benchmarks/*-afbc-edge-gpu-*/`。环境开关加入测速 JSON，GPU 同步诊断
+增加 `ai.edge.statistics`，CPU `resident_statistics` 包含新增读回/解包。
+
+```sh
+PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 \
+python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+最终构建的 AFBC/MPP 异步生命周期在默认调度和补偿 lookahead 两种方式均通过，
+原有 10 组统计打包测试也通过。开启 GPU 边缘统计、沿用 NV15 标准 Cylinder
+及同步投影的完整 455 帧输出仍为 `709ef92e...563619`（单次 16.493 秒，仅作
+兼容性检查，不据此宣称该配置的 A/B 加速）。开启逐阶段同步诊断的 AFBC
+50 帧也保持原 hash；边缘 GPU 阶段去除前两帧的串行墙钟均值约 0.778 ms，
+包含提交、驱动及完成等待，不能当作正常调度的纯 kernel 耗时。
+
+本轮 8 份临时视频共 221,744,427 字节全部自动删除；可重建探针二进制和
+目标文件共 581,104 字节在核对无打开句柄后移除。没有 `.work-*` 残留，
+素材、两份 RKNN 模型和代表成片 hash 未变，录屏服务仍运行，板上约
+18.68 GB 可用。日志及汇总保存在本地和板上的
+`build/benchmarks/gpu-edge-integration-summary.json`，不保留新的测量成片。
