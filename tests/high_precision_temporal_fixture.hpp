@@ -1,6 +1,7 @@
 #pragma once
 #include "panostitchkit/high_precision_temporal.hpp"
 #include <cstring>
+#include <cstdint>
 namespace hp_temporal_fixture {
 inline std::vector<float> data(std::size_t n,unsigned seed){std::vector<float> r(n);for(auto& f:r){seed=seed*1664525u+1013904223u;std::memcpy(&f,&seed,4);}return r;}
 inline panostitchkit::DjiHighPrecisionFeatures features(unsigned frame){return {{data(2*192*6*48,frame*7+1),data(2*192*6*48,frame*7+2),data(2*192*12*96,frame*7+3),data(2*192*12*96,frame*7+4)}};}
