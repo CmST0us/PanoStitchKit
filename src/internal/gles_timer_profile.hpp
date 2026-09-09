@@ -2,6 +2,7 @@
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,9 @@ namespace panostitchkit::internal {
 // Panfrost 25.2.8 ignores the Gallium query wait=false hint, so polling after a
 // texture-specific readback could stall unrelated jobs. Never poll there and
 // never add a finish/flush just to make measurements available.
+// PSK_GPU_PROFILE_SYNC is a separate, explicitly serializing diagnostic. It
+// measures wall time between glFinish boundaries, including submission and
+// driver overhead; it is not a production throughput or pure shader timer.
 // https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt
 class GlesTimerProfile {
     static constexpr std::size_t capacity=128;
@@ -26,6 +30,7 @@ class GlesTimerProfile {
     PFNGLGETQUERYOBJECTUIVEXTPROC available_=nullptr;
     PFNGLGETQUERYOBJECTUI64VEXTPROC result_=nullptr;
     decltype(&::glGetIntegerv) integer_=nullptr;
+    decltype(&::glFinish) isolate_finish_=nullptr;
     bool enabled_=false;
     unsigned long long dropped_=0,discarded_=0,reported_=0;
     std::size_t next_=0;
@@ -52,12 +57,33 @@ public:
     // in GlesTimerProfile's destructor after the backend context is destroyed.
     class Scope {
         GlesTimerProfile& owner_;std::size_t index_;
+        const char* stage_;
+        std::chrono::steady_clock::time_point start_;
     public:
-        Scope(GlesTimerProfile& owner,const char* stage):owner_(owner),index_(owner.begin(stage)){}
+        Scope(GlesTimerProfile& owner,const char* stage):owner_(owner),stage_(stage){
+            if(owner_.isolate_finish_){
+                owner_.isolate_finish_();
+                start_=std::chrono::steady_clock::now();
+            }
+            index_=owner.begin(stage);
+        }
         Scope(const Scope&)=delete;Scope& operator=(const Scope&)=delete;
-        ~Scope(){owner_.end(index_);}
+        ~Scope(){
+            owner_.end(index_);
+            if(owner_.isolate_finish_){
+                owner_.isolate_finish_();
+                const auto ms=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-start_).count();
+                std::fprintf(stderr,"gpu_profile_sync stage=%s wall_ms=%.6f\n",stage_,ms);
+            }
+        }
     };
     template<class Api> void initialize(Api& api) {
+        const char* isolate=std::getenv("PSK_GPU_PROFILE_SYNC");
+        if(isolate && !std::strcmp(isolate,"1")){
+            isolate_finish_=api.glFinish;
+            std::fprintf(stderr,"gpu_profile_sync enabled=1 serializes_stages=1 includes_driver_overhead=1\n");
+        }
         const char* requested=std::getenv("PSK_GPU_PROFILE");
         if(!requested || std::strcmp(requested,"1"))return;
         GLint count=0;api.glGetIntegerv(GL_NUM_EXTENSIONS,&count);bool supported=false;
@@ -113,6 +139,7 @@ public:
         }
     }
     void shutdown() noexcept {
+        isolate_finish_=nullptr;
         if(!enabled_)return;
         poll();
         for(auto& slot:slots_)if(slot.used){++discarded_;slot.used=false;}
