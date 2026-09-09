@@ -7,6 +7,7 @@
 #include <string>
 
 #include "panostitchkit/image16.hpp"
+#include "panostitchkit/pis_flow_ai_coreml.hpp"
 #include "panostitchkit/metal_p010.hpp"
 #include "panostitchkit/metal_rgba16f_frame.hpp"
 #include "panostitchkit/status.hpp"
@@ -38,6 +39,9 @@ enum class DjiOq101Main10AiBackend : std::int32_t {
 enum class DjiOq101Main10ComputeBackend : std::int32_t {
     metal = 0,
     cpu = 1,
+    // Linux GLES projection, cylinder and global rotation; CPU image boundary.
+    // Uses native GPU arithmetic; does not promise Metal bit equivalence.
+    opengl_es = 2,
 };
 
 enum class DjiOq101Main10StitcherState : std::int32_t {
@@ -68,6 +72,17 @@ struct DjiOq101Main10StitcherOptions {
     // source 忽略应用包路径，要求显式指定 1.2.11 build 28782 资源根。
     std::string dji_studio_application = "/Applications/DJI Studio.app";
     std::string resource_root;
+    // Required only for ordinary_inference_backend=mnn_cpu.
+    std::string ordinary_mnn_model;
+    // Required only for ordinary_inference_backend=rknn_fp16.
+    std::string ordinary_rknn_model;
+    // Optional Linux performance tradeoff: lower resolution for the AI overlap
+    // only. Final panorama dimensions and video frames are unaffected. Zero
+    // retains source geometry; supported widths: 960, 1920, 3840, 7680.
+    std::size_t ordinary_seam_width=0;
+    // Ordinary source NN only; independent of projection/render compute_backend.
+    // For Linux also select compute_backend=opengl_es.
+    DjiAiInferenceBackend ordinary_inference_backend = DjiAiInferenceBackend::platform_default;
 };
 
 // initialize() 完成后可查询的已解析固定几何。该结构只描述本实例正式采用的
@@ -96,6 +111,7 @@ struct DjiOq101Main10StitcherConfiguration {
         DjiOq101Main10AiBackend::source;
     DjiOq101Main10ComputeBackend compute_backend =
         DjiOq101Main10ComputeBackend::metal;
+    DjiAiInferenceBackend ordinary_inference_backend = DjiAiInferenceBackend::platform_default;
 };
 
 struct DjiOq101Main10FrameDiagnostics {
@@ -117,6 +133,8 @@ struct DjiOq101Main10FrameDiagnostics {
     std::size_t final_rgba16float_readback_count = 0U;
     std::size_t pano_bgra8_readback_count = 0U;
     std::size_t cylinder_seam_bgra8_upload_count = 0U;
+    // Explicit resident-image debug reads, separate from NN/statistics tensors.
+    std::size_t explicit_bgra8_readback_count = 0U;
 
     // 本地 D/E 算法的 Studio view 与乘入固定 Ry(-pi/2) 后真正交给最终
     // rotate shader 的矩阵。前者为 double row-major，后者为 float row-major。
@@ -127,6 +145,19 @@ struct DjiOq101Main10FrameDiagnostics {
 struct DjiOq101Main10FrameResult {
     Rgba16FloatImage panorama;
     DjiOq101Main10FrameDiagnostics diagnostics;
+};
+
+struct DjiOq101DmaBufFrameResult {
+    DmaBufImage panorama;
+    DjiOq101Main10FrameDiagnostics diagnostics;
+};
+
+// Owns both decoder/allocation leases in OSV stream order. Announcing a frame
+// retains its buffers; callers must not modify/recycle them until that frame's
+// processDmaBufFrame call completes (or reset/destruction joins pending work).
+struct DjiOq101Main10DmaBufInput {
+    std::size_t frame_index = 0;
+    DmaBufImage slave, master;
 };
 
 // 与 CPU 结果具有相同算法诊断，但最终全景保留为带资源池 lease 的 GPU
@@ -176,6 +207,24 @@ public:
         std::size_t frame_index,
         ConstRgba16FloatImageView slave,
         ConstRgba16FloatImageView master);
+    // Linux RGA/GLES path. Matched RGBA8/NV12/NV15 inputs, RGBA8 output; raw/final
+    // images remain device-resident. CPU overlap/AI transfers still occur.
+    Result<DjiOq101DmaBufFrameResult> processDmaBufFrame(
+        std::size_t frame_index,const DmaBufImage& slave,const DmaBufImage& master,
+        const DmaBufImage& output);
+    // Optional one-frame lookahead: N+1 inference overlaps N rendering. The
+    // next call must consume the announced index and identical DMA leases and
+    // descriptors. GLES preparation/rendering stays on the calling thread;
+    // calls for a clip must use that same thread. After starting this pipeline,
+    // continue through DMA entry points until reset. Errors/reset/destruction
+    // join pending inference before releasing resources. Next-frame inference
+    // errors surface when consumed; synchronous next-frame preparation errors
+    // fail this call because its GLES resources are shared with current render.
+    // A null next drains without announcing another frame.
+    Result<DjiOq101DmaBufFrameResult> processDmaBufFrame(
+        std::size_t frame_index,const DmaBufImage& slave,const DmaBufImage& master,
+        const DmaBufImage& output,
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> next);
 
     // GPU 常驻入口。只允许 initialize(compute_backend=metal) 的实例调用；两眼
     // 必须是同一物理 Metal device 上的 RGBA16Float ShaderRead frame。PanoRect

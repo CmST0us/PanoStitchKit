@@ -61,13 +61,13 @@ std::string temporaryPath(const char* suffix) {
            ".mp4";
 }
 
-std::vector<std::uint8_t> makeHvcc(std::uint16_t average_frame_rate = 0U) {
+std::vector<std::uint8_t> makeHvcc(std::uint16_t average_frame_rate = 0U, bool main8 = false) {
     HevcDecoderConfigurationRecord record;
-    record.profile_idc = 2U;
+    record.profile_idc = main8 ? 1U : 2U;
     record.level_idc = 120U;
     record.chroma_format_idc = 1U;
-    record.bit_depth_luma_minus8 = 2U;
-    record.bit_depth_chroma_minus8 = 2U;
+    record.bit_depth_luma_minus8 = main8 ? 0U : 2U;
+    record.bit_depth_chroma_minus8 = main8 ? 0U : 2U;
     record.average_frame_rate = average_frame_rate;
     record.num_temporal_layers = 1U;
     record.temporal_id_nested = true;
@@ -126,6 +126,31 @@ std::unique_ptr<HevcMp4Muxer> createMuxer(const std::string& path) {
     auto result = HevcMp4Muxer::create(makeConfig(path));
     if (!result) fail("创建测试 muxer 失败: " + result.status().message);
     return std::move(result).value();
+}
+
+void testExplicitStreamDepth() {
+    using panostitchkit::HevcMp4StreamFormat;
+    for (bool main8 : {false, true}) for (bool input8 : {false, true}) {
+        const auto path = temporaryPath((std::string("depth_") + (main8 ? "8_" : "10_") + (input8 ? "8" : "10")).c_str());
+        std::remove(path.c_str());
+        auto config = makeConfig(path);
+        if (main8) config.stream_format = HevcMp4StreamFormat::main_420_8bit;
+        auto result = HevcMp4Muxer::create(config);
+        expect(result.ok(), "Explicit stream format creation failed");
+        auto muxer = std::move(result).value();
+        auto status = muxer->writeSample(makeSample(0, true, makeHvcc(0, input8)));
+        if (main8 == input8) {
+            expect(status.ok() && muxer->finish().ok(), "Matching bit depth was rejected");
+            expect(fileExists(path), "Matching stream was not committed");
+        } else {
+            expect(!status && status.code == ErrorCode::unsupported, "Mismatched bit depth was accepted");
+            expect(!fileExists(path), "Rejected bit depth created output");
+        }
+        std::remove(path.c_str());
+    }
+    auto config=makeConfig(temporaryPath("invalid_stream_format"));
+    config.stream_format=static_cast<HevcMp4StreamFormat>(99);
+    expect(!HevcMp4Muxer::create(config), "Unknown stream format accepted");
 }
 
 void testInvalidConfig() {
@@ -321,6 +346,7 @@ int main() {
         return 0;
     }
     testInvalidConfig();
+    testExplicitStreamDepth();
     testFirstSampleContract();
     testSuccessfulMuxAndIdempotentFinish();
     testFailureRemovesPartialOutput();

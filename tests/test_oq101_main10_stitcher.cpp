@@ -14,6 +14,26 @@ void require(bool condition, const std::string& message) {
     }
 }
 
+void testOrdinaryInferenceSelection() {
+    using namespace panostitchkit;
+    DjiOq101Main10Stitcher stitcher;DjiOq101Main10StitcherOptions options;
+    require(options.ordinary_inference_backend==DjiAiInferenceBackend::platform_default,"Default inference backend changed");
+    options.ordinary_inference_backend=static_cast<DjiAiInferenceBackend>(99);
+    auto status=stitcher.initialize({},options);
+    require(!status && status.code==ErrorCode::invalid_argument && status.message.find("inference backend")!=std::string::npos,"Invalid inference backend accepted");
+    options.ordinary_inference_backend=DjiAiInferenceBackend::opengl_es;
+    for(auto backend:{DjiOq101Main10AiBackend::mnn,DjiOq101Main10AiBackend::studio}){
+        options.ai_backend=backend;stitcher.reset();status=stitcher.initialize({},options);
+        require(!status && status.code==ErrorCode::unsupported && status.message.find("ordinary source")!=std::string::npos,"GLES ignored on private AI route");
+    }
+    options.ai_backend=DjiOq101Main10AiBackend::source;options.high_precision=true;
+    stitcher.reset();status=stitcher.initialize({},options);
+    require(!status && status.code==ErrorCode::unsupported && status.message.find("ordinary source")!=std::string::npos,"GLES ignored on high precision route");
+    options.high_precision=false;options.input_width=options.input_height=3840;
+    stitcher.reset();status=stitcher.initialize({},options);
+    require(!status && status.message.find("resource_root")!=std::string::npos,"Valid GLES option did not reach ordinary resource validation");
+}
+
 void testHighPrecisionBackendSelection() {
     using namespace panostitchkit;
     require(!DjiOq101Main10StitcherOptions{}.high_precision, "Ordinary default changed");
@@ -184,6 +204,7 @@ void testMoveKeepsObjectsResettable() {
 
 int main() {
     try {
+        testOrdinaryInferenceSelection();
         testHighPrecisionBackendSelection();
         testSourceResourceValidation();
         testDefaultsAndUninitializedState();

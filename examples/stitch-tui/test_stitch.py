@@ -29,6 +29,7 @@ class StitchTests(unittest.TestCase):
 
     def test_complete_file_and_full_range(self):
         self.renderer("assert '--all-frames' in sys.argv\nassert '--backend' in sys.argv\nassert '--encoder-speed-priority' not in sys.argv\n"
+                      "assert '--serial' not in sys.argv\nassert '--no-ai-lookahead' not in sys.argv\n"
                       "print('frame=1/2',flush=True)\nprint('frame=2/2',flush=True)\n"
                       "Path(sys.argv[2]).write_bytes(b'mp4')\n")
         self.run_export()
@@ -41,6 +42,17 @@ class StitchTests(unittest.TestCase):
         self.run_export()
         self.assertEqual(self.args.output.read_bytes(), b"mp4")
 
+    def test_linux_dma_mnn_options_preserve_paths(self):
+        self.args.dma_buf = True
+        self.args.mnn_model = self.root / "ordinary model.mnn"
+        self.args.seam_width = 960
+        self.renderer("assert '--dma-buf' in sys.argv\n"
+                      "assert sys.argv[sys.argv.index('--mnn-model')+1].endswith('ordinary model.mnn')\n"
+                      "assert sys.argv[sys.argv.index('--seam-width')+1] == '960'\n"
+                      "Path(sys.argv[2]).write_bytes(b'mp4')\n")
+        self.run_export()
+        self.assertEqual(self.args.output.read_bytes(), b"mp4")
+
     def test_failure_preserves_existing_output(self):
         self.args.output.write_bytes(b"original")
         self.args.overwrite = True
@@ -49,6 +61,32 @@ class StitchTests(unittest.TestCase):
             self.run_export()
         self.assertEqual(self.args.output.read_bytes(), b"original")
         self.assertFalse(list(self.root.glob('.panostitch-*')))
+
+    def test_dma_lookahead_diagnostics_remain_independent(self):
+        for serial, no_lookahead in [(False, True), (True, False), (True, True)]:
+            with self.subTest(serial=serial, no_ai_lookahead=no_lookahead):
+                self.args.dma_buf = True
+                self.args.serial = serial
+                self.args.no_ai_lookahead = no_lookahead
+                self.args.output = self.root / f"diagnostic-{serial}-{no_lookahead}.mp4"
+                self.renderer("assert '--dma-buf' in sys.argv\n"
+                              f"assert ('--serial' in sys.argv) == {serial}\n"
+                              f"assert ('--no-ai-lookahead' in sys.argv) == {no_lookahead}\n"
+                              "Path(sys.argv[2]).write_bytes(b'mp4')\n")
+                self.run_export()
+                self.assertEqual(self.args.output.read_bytes(), b"mp4")
+
+    def test_rknn_model_is_passed_as_one_argument(self):
+        self.args.dma_buf = True
+        self.args.dma_input = "nv15"
+        self.args.rknn_model = self.root / "ordinary fp16.rknn"
+        self.renderer("assert '--dma-buf' in sys.argv\n"
+                      "assert sys.argv[sys.argv.index('--dma-input')+1] == 'nv15'\n"
+                      "assert '--mnn-model' not in sys.argv\n"
+                      "assert sys.argv[sys.argv.index('--rknn-model')+1].endswith('ordinary fp16.rknn')\n"
+                      "Path(sys.argv[2]).write_bytes(b'mp4')\n")
+        self.run_export()
+        self.assertEqual(self.args.output.read_bytes(), b"mp4")
 
     def test_no_clobber_on_output_race(self):
         self.args.output.write_bytes(b"other writer")

@@ -101,6 +101,22 @@ def export(args, screen=None):
             command.append("--encoder-speed-priority")
         if args.high_precision:
             command.append("--high-precision")
+        if getattr(args, "dma_buf", False):
+            command.append("--dma-buf")
+        if getattr(args, "dma_input", None):
+            command += ["--dma-input", args.dma_input]
+        if getattr(args, "serial", False):
+            command.append("--serial")
+        if getattr(args, "no_ai_lookahead", False):
+            command.append("--no-ai-lookahead")
+        if getattr(args, "nn_native_float", False):
+            command.append("--nn-native-float")
+        if getattr(args, "mnn_model", None):
+            command += ["--mnn-model", str(args.mnn_model)]
+        if getattr(args, "rknn_model", None):
+            command += ["--rknn-model", str(args.rknn_model)]
+        if getattr(args, "seam_width", None):
+            command += ["--seam-width", str(args.seam_width)]
         messages = queue.Queue(maxsize=256)
         ended = threading.Event()
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=args.output.name + ".",
@@ -172,10 +188,19 @@ def positive(value):
 
 
 def arguments(argv=None):
-    parser = argparse.ArgumentParser(description="OQ101 OSV → 8K Main10 全景 MP4（带增稳）")
+    parser = argparse.ArgumentParser(description="OQ101/OQ102 OSV → 全景 MP4（普通 NN 与增稳；macOS Main10 / Linux MPP 8-bit）")
     parser.add_argument("input", nargs="?", type=Path)
     parser.add_argument("output", nargs="?", type=Path)
-    parser.add_argument("--binary", type=Path, default=ROOT / "build/sdk/pano_stitch_dji_osv_main10")
+    default_binary = "build/linux/pano_stitch_linux" if sys.platform.startswith("linux") else "build/sdk/pano_stitch_dji_osv_main10"
+    parser.add_argument("--binary", type=Path, default=ROOT / default_binary)
+    parser.add_argument("--dma-buf", action="store_true", help="Linux MPP/RGA/GLES 共享原始与输出画面缓冲；输出 HEVC 8-bit")
+    parser.add_argument("--dma-input", choices=["rgba", "nv12", "nv15"], help="DMA 输入路径：RGA RGBA、RGA NV12 或 MPP NV15 直接导入")
+    parser.add_argument("--serial", action="store_true", help="Linux DMA 串行对照：关闭解码、拼接、编码流水线及下一帧 AI 预取")
+    parser.add_argument("--no-ai-lookahead", action="store_true", help="Linux DMA 对照：仅关闭下一帧 AI 预取，保留解码和编码流水线")
+    parser.add_argument("--nn-native-float", action="store_true", help="Linux GPU 原生浮点推理；优先速度，尚未完成精度验收")
+    parser.add_argument("--mnn-model", type=Path, help="Linux 完整普通 MNN 模型文件")
+    parser.add_argument("--rknn-model", type=Path, help="RK3588 NPU 的普通 FP16 RKNN 模型文件")
+    parser.add_argument("--seam-width", type=int, choices=[960, 1920, 3840, 7680], help="Linux AI 重叠区分辨率；降低可提升速度，但接缝细节会减少，成片尺寸不变")
     parser.add_argument("--resources", type=Path, default=ROOT / "resources/dji-studio/1.2.11-build28782")
     parser.add_argument("--high-precision", action="store_true")
     parser.add_argument("--encoder-speed-priority", action="store_true", help="显式启用编码速度优先；可能改变压缩画质，拼接算法和分辨率不变")
@@ -183,6 +208,16 @@ def arguments(argv=None):
     parser.add_argument("--overwrite", action="store_true", help="成功后替换已有输出")
     parser.add_argument("--no-tui", action="store_true", help="文本进度，适用于重定向或 CI")
     args = parser.parse_args(argv)
+    if args.dma_input and not args.dma_buf:
+        parser.error("--dma-input 需要 --dma-buf")
+    if sum(bool(value) for value in (args.mnn_model, args.rknn_model, args.nn_native_float)) > 1:
+        parser.error("--mnn-model、--rknn-model 和 --nn-native-float 只能选择一个")
+    for name in ("mnn_model", "rknn_model"):
+        if getattr(args, name):
+            value = getattr(args, name).expanduser().resolve()
+            if not value.is_file():
+                parser.error(f"{name} 模型文件不存在")
+            setattr(args, name, value)
     for name, label in [("input", "输入 OSV 文件"), ("output", "输出 MP4 文件")]:
         if getattr(args, name) is None:
             if not sys.stdin.isatty():

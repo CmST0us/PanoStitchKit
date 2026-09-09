@@ -158,12 +158,8 @@ Status validateGpuCpstCylinderArguments(
             prefix(backend_label) +
                 "ordinary Cylinder 的 stitch_width 必须位于 (0,1]");
     }
-    if (seam.width == 0U || seam.width != output_width) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            prefix(backend_label) +
-                "ordinary Cylinder 的 seam 宽度必须等于输出宽度");
-    }
+    // Seam sampling uses normalized UVs. The 1.2.11 source pipeline projects
+    // a 7680-wide seam into a fixed cylinder of a different width.
     const Status effect_status = validateGpuCylinderEffectControl(
         backend_label, options.effect_control, texture_scale);
     if (!effect_status) return effect_status;
@@ -176,7 +172,7 @@ Status validateGpuCpstCylinderArguments(
         return Status::error(
             ErrorCode::invalid_argument,
             prefix(backend_label) +
-                "ordinary Cylinder 的 CPST factor 宽度必须等于 seam/output 宽度");
+                "ordinary Cylinder 的 CPST factor 宽度必须等于 seam 宽度");
     }
     if (slave.height == 0U || slave.height != master.height) {
         return Status::error(
@@ -208,6 +204,13 @@ Status validateGpuPanoRectRowsArguments(
     if (!master_status) return master_status;
     const Status slave_status = slave.validate();
     if (!slave_status) return slave_status;
+    return validateGpuPanoRectGeometry(backend_label,mesh,masks,output_width,output_height,first_row,row_count);
+}
+
+Status validateGpuPanoRectGeometry(
+    const char* backend_label, const DjiEisDualCameraCpuMesh& mesh,
+    const DjiPanoRectMaskPair& masks, std::size_t output_width,
+    std::size_t output_height, std::size_t first_row, std::size_t row_count) {
     const Status mesh_status = validateGpuMesh(
         backend_label, mesh, output_width, output_height);
     if (!mesh_status) return mesh_status;

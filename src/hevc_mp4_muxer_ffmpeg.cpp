@@ -94,13 +94,12 @@ bool sameParameterSets(const HevcParameterSets& left,
            left.pps == right.pps;
 }
 
-bool main10ProfileCompatible(
-    const HevcDecoderConfigurationRecord& configuration) noexcept {
-    constexpr std::uint32_t kMain10ProfileIdc = 2U;
+bool profileCompatible(
+    const HevcDecoderConfigurationRecord& configuration, std::uint32_t profile) noexcept {
     const bool compatibility =
         (configuration.profile_compatibility_flags &
-         (1U << (31U - kMain10ProfileIdc))) != 0U;
-    return configuration.profile_idc == kMain10ProfileIdc || compatibility;
+         (1U << (31U - profile))) != 0U;
+    return configuration.profile_idc == profile || compatibility;
 }
 
 Status validateConfig(const HevcMp4MuxerConfig& config) {
@@ -137,12 +136,16 @@ Status validateConfig(const HevcMp4MuxerConfig& config) {
         return Status::error(ErrorCode::invalid_argument,
                              "MP4 time_base/frame_rate 必须使用最简分数");
     }
+    if (config.stream_format != HevcMp4StreamFormat::main10_420 &&
+        config.stream_format != HevcMp4StreamFormat::main_420_8bit)
+        return Status::error(ErrorCode::invalid_argument, "Unknown MP4 HEVC stream format");
     const VideoColorInfo required_color;
-    if (config.pixel_format != VideoToolboxPixelFormat::p010_video_range ||
+    if ((config.stream_format == HevcMp4StreamFormat::main10_420 &&
+         config.pixel_format != VideoToolboxPixelFormat::p010_video_range) ||
         !sameColor(config.color, required_color)) {
         return Status::error(
             ErrorCode::unsupported,
-            "MP4 mux 第一版只接受 P010 video-range 与 BT.709 色彩标签");
+            "MP4 mux requires limited-range BT.709 (P010 for Main10)");
     }
     return Status::success();
 }
@@ -193,17 +196,19 @@ Result<bool> accessUnitHasIrap(const std::vector<std::uint8_t>& data) {
 }
 
 Result<HevcDecoderConfigurationRecord> validateDecoderConfiguration(
-    const std::vector<std::uint8_t>& bytes) {
+    const std::vector<std::uint8_t>& bytes, HevcMp4StreamFormat format) {
+    const bool main8 = format == HevcMp4StreamFormat::main_420_8bit;
+    const unsigned depth = main8 ? 0U : 2U;
     auto parsed = parseHevcDecoderConfigurationRecord(bytes);
     if (!parsed) return parsed.status();
-    if (!main10ProfileCompatible(parsed.value()) ||
+    if (!profileCompatible(parsed.value(), main8 ? 1U : 2U) ||
         parsed.value().chroma_format_idc != 1U ||
-        parsed.value().bit_depth_luma_minus8 != 2U ||
-        parsed.value().bit_depth_chroma_minus8 != 2U ||
+        parsed.value().bit_depth_luma_minus8 != depth ||
+        parsed.value().bit_depth_chroma_minus8 != depth ||
         parsed.value().nal_length_size != 4U) {
         return Status::error(
             ErrorCode::unsupported,
-            "MP4 hvcC 必须为 Main10 4:2:0 10-bit/4-byte NAL length");
+            "MP4 hvcC profile/bit depth must match the selected 4:2:0 stream format with 4-byte NAL lengths");
     }
     auto sets = extractHevcParameterSets(parsed.value());
     if (!sets) return sets.status();
@@ -306,15 +311,16 @@ struct HevcMp4Muxer::Impl {
         parameters->codec_type = AVMEDIA_TYPE_VIDEO;
         parameters->codec_id = AV_CODEC_ID_HEVC;
         parameters->codec_tag = MKTAG('h', 'v', 'c', '1');
-        parameters->format = AV_PIX_FMT_P010LE;
-        parameters->profile = AV_PROFILE_HEVC_MAIN_10;
+        const bool main8 = config.stream_format == HevcMp4StreamFormat::main_420_8bit;
+        parameters->format = main8 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_P010LE;
+        parameters->profile = main8 ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_HEVC_MAIN_10;
         parameters->level = parsed.level_idc;
         parameters->width = static_cast<int>(config.width);
         parameters->height = static_cast<int>(config.height);
         parameters->sample_aspect_ratio = AVRational{1, 1};
         parameters->framerate = stream->r_frame_rate;
         parameters->field_order = AV_FIELD_PROGRESSIVE;
-        parameters->bits_per_raw_sample = 10;
+        parameters->bits_per_raw_sample = main8 ? 8 : 10;
         parameters->color_range = AVCOL_RANGE_MPEG;
         parameters->color_primaries = AVCOL_PRI_BT709;
         parameters->color_trc = AVCOL_TRC_BT709;
@@ -444,7 +450,7 @@ Status HevcMp4Muxer::writeSample(const EncodedVideoSample& sample) {
                 "MP4 首样本必须是携带完整 hvcC 的同步帧"));
         }
         auto parsed = validateDecoderConfiguration(
-            *sample.decoder_configuration_record);
+            *sample.decoder_configuration_record, impl_->config.stream_format);
         if (!parsed) return impl_->abort(parsed.status());
         auto parameter_sets = extractHevcParameterSets(parsed.value());
         if (!parameter_sets) return impl_->abort(parameter_sets.status());
@@ -464,7 +470,7 @@ Status HevcMp4Muxer::writeSample(const EncodedVideoSample& sample) {
     } else {
         if (sample.decoder_configuration_record.has_value()) {
             auto parsed = validateDecoderConfiguration(
-                *sample.decoder_configuration_record);
+                *sample.decoder_configuration_record, impl_->config.stream_format);
             if (!parsed) return impl_->abort(parsed.status());
             if (*sample.decoder_configuration_record !=
                 impl_->decoder_configuration) {

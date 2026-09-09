@@ -64,6 +64,11 @@ Status validateGpuCpstCylinderArguments(
     const DjiEisCpuCylinderOptions& options,
     float& texture_scale);
 
+Status validateGpuPanoRectGeometry(
+    const char* backend_label, const DjiEisDualCameraCpuMesh& mesh,
+    const DjiPanoRectMaskPair& masks, std::size_t output_width,
+    std::size_t output_height, std::size_t first_row, std::size_t row_count);
+
 Status validateGpuPanoRectRowsArguments(
     const char* backend_label,
     const DjiEisDualCameraCpuMesh& mesh,

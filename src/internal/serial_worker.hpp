@@ -31,8 +31,10 @@ class SerialWorker {
     std::thread thread_;
 
   public:
-    SerialWorker()
-        : thread_([this] {
+    // Optional finalizer runs on this worker after all queued work, before exit.
+    // It must not throw; useful for releasing thread-affine GPU resources.
+    explicit SerialWorker(std::function<void()> on_stop = {})
+        : thread_([this,on_stop=std::move(on_stop)] {
               applyWorkerQosClass();
               for (;;) {
                   std::function<void()> task;
@@ -40,12 +42,13 @@ class SerialWorker {
                       std::unique_lock<std::mutex> lock(mutex_);
                       ready_.wait(lock, [this] { return stopping_ || !work_.empty(); });
                       if (work_.empty())
-                          return;
+                          break;
                       task = std::move(work_.front());
                       work_.pop_front();
                   }
                   task();
               }
+              if(on_stop)on_stop();
           }) {}
     ~SerialWorker() {
         {

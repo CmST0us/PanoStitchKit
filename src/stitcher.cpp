@@ -9,6 +9,7 @@
 
 #include "panostitchkit/multiband.hpp"
 #include "panostitchkit/projection.hpp"
+#include "parallel_for_rows.hpp"
 
 namespace panostitchkit {
 namespace {
@@ -1636,10 +1637,11 @@ Result<Image> applyPanoramaRemap(const ConstImageView& master,
     }
     Image output = std::move(allocated).value();
     const std::size_t channels = channelCount(master.format);
+    internal::parallelForRows(remap.output_height, [&](std::size_t begin, std::size_t end) {
     double master_sample[4]{};
     double slave_sample[4]{};
-
-    for (std::size_t index = 0; index < remap.points.size(); ++index) {
+    for (std::size_t index = begin * remap.output_width;
+         index < end * remap.output_width; ++index) {
         const RemapPoint& point = remap.points[index];
         std::uint8_t* destination = output.pixels.data() + index * channels;
         const bool master_valid = (point.valid & kMasterValid) != 0;
@@ -1731,6 +1733,7 @@ Result<Image> applyPanoramaRemap(const ConstImageView& master,
                 std::lround(std::clamp(value, 0.0, 255.0)));
         }
     }
+    });
     return output;
 }
 

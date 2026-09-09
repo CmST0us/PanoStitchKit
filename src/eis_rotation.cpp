@@ -1,5 +1,7 @@
 #include "panostitchkit/eis_rotation.hpp"
 #include "panostitchkit/dng_metadata.hpp"
+#include "internal/eis_half_angle_math.hpp"
+#include "internal/eis_heading_atan2.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -53,12 +55,12 @@ Quaternion headingFromAxis(const std::array<double, 3>& axis) {
     // calculateAngle(x,z,0,1)，保留 FMA 对负零的行为。
     const double dot = std::fma(axis[0], 0.0, axis[2] * 1.0);
     const double cross = std::fma(axis[0], 1.0, -(0.0 * axis[2]));
-    double angle = std::atan2(cross, dot);
+    double angle = internal::eisHeadingAtan2(cross, dot);
     // genQuaternion(0, angle, 0) 是旋转向量入口，并非 Euler 入口。
     const double norm = std::sqrt(std::fma(0.0, 0.0,
         std::fma(0.0, 0.0, angle * angle)));
     if (norm > 1.0e-9) angle /= norm;
-    const double sine = std::sin(norm * 0.5);
+    const double sine = internal::eisHeadingHalfAngleSin(norm * 0.5);
     const double cosine = std::cos(norm * 0.5);
     // Camera -> Gimbal：(x,y,z,w) -> (z,x,y,w)。
     return {sine * 0.0, sine * 0.0, sine * angle, cosine};

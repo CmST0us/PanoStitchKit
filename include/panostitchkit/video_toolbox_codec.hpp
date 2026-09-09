@@ -1,4 +1,5 @@
 #pragma once
+#include "panostitchkit/dma_buf_image.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -196,6 +197,11 @@ struct DecodedVideoFrame {
     VideoCodecTime pts;
     VideoCodecTime duration;
     VideoColorInfo color;
+    // Non-Apple decoders may supply owned CPU P010 instead of an Apple buffer.
+    // Read-only shared ownership permits ordered scheduling without pixel copies.
+    std::shared_ptr<const P010Frame> p010_frame;
+    // Opt-in MPP native output. Contains a retained DMA-BUF, no CPU unpack.
+    std::shared_ptr<const DmaBufImage> dma_buf_frame;
 };
 
 struct VideoToolboxCapabilities {

@@ -5,6 +5,7 @@
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
 #include "panostitchkit/edge_compensation.hpp"
 #include "panostitchkit/metal_bgra8_frame.hpp"
+#include "panostitchkit/gpu_compute.hpp"
 namespace panostitchkit {
 struct DjiAiFlowFrame {
     FlowField flow;
@@ -42,6 +43,10 @@ public:
     Status initialize(const std::string& encrypted_model_directory,
         DjiCoreMlComputeUnits units, std::size_t flow_width, std::size_t flow_height,
         std::size_t render_width, std::size_t render_height);
+    // GLES uses all-policy arithmetic and the model's serial-call lifetime rules.
+    Status initialize(const std::string& encrypted_model_directory,
+        DjiCoreMlComputeUnits units, std::size_t flow_width, std::size_t flow_height,
+        std::size_t render_width, std::size_t render_height, DjiAiInferenceBackend backend);
     Result<DjiAiFlowFrame> process(ConstImageView first, ConstImageView second);
     // Input overlap images must match initialized render dimensions. Includes
     // per-frame alpha thresholds and native displacement scaling, then warp.
@@ -77,6 +82,14 @@ struct DjiAiStitchedGpuOverlap {
     DjiAiCompensationRenderFrame compensation;
     MetalBgra8UnormFrame image;
 };
+// Compute-session texture lease. The image is consumed on the session's caller
+// thread and follows that session's lifetime/reset contract.
+struct DjiAiStitchedComputeOverlap {
+    DjiAiFlowFrame estimate;
+    DjiWarpedMaskBoundaries boundaries;
+    DjiAiCompensationRenderFrame compensation;
+    GpuBgra8Frame image;
+};
 // 1.2.11 cropped ordinary AI layout: upper[0,H-h), blended[0,h),
 // lower[h,H), yielding width x (2*H-h). Byte-preserving, no resampling.
 Result<Image> assembleDjiAiProjectedPanorama(ConstImageView upper,ConstImageView lower,ConstImageView blended_overlap);
@@ -96,12 +109,38 @@ public:
         DjiCoreMlComputeUnits units, std::size_t flow_width, std::size_t flow_height,
         std::size_t render_width, std::size_t render_height,
         std::int32_t device_type, std::int32_t preceding_overlap=0);
+    Status initialize(const std::string& encrypted_model_directory,
+        DjiCoreMlComputeUnits units, std::size_t flow_width, std::size_t flow_height,
+        std::size_t render_width, std::size_t render_height, std::int32_t device_type,
+        std::int32_t predecessor_enable, DjiAiInferenceBackend backend);
     Result<DjiAiStitchedOverlap> process(ConstImageView first, ConstImageView second, bool use_lsc=false);
     // Equivalent final result, with GPU-resident warp/compensation intermediates
-    // on Apple. Does not change the model, seam or temporal update cadence.
+    // on Apple and the enabled Linux rendering path. Does not change the model,
+    // seam or temporal update cadence.
     Result<DjiAiStitchedOverlap> processForRenderer(ConstImageView first,ConstImageView second,bool use_lsc=false);
     // Inputs must be complete, readable textures on the same Apple device.
     Result<DjiAiStitchedOverlap> processForRenderer(const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc=false);
+    // Advanced CPU-image pipeline: prepared images must come from
+    // prepareDjiAiImages or GpuComputeSession::prepareAiImages using BGRA8
+    // overlaps of the initialized render size and the initialized flow grid.
+    // They remain immutable through this call.
+    // Each stage is serial and receives frames in the same order;
+    // estimatePrepared(N+1) may overlap renderEstimate(N). Rendering receives
+    // the original overlap views and the estimate belonging to that same frame.
+    // Estimation owns model/temporal state; rendering owns compensation state
+    // and never resets the estimator, even on failure. Join both stages before
+    // querying shared state, calling combined process methods, initialize,
+    // reset or destruction. After either stage fails, join and reset temporal
+    // state before continuing; never continue a partially advanced clip.
+    Result<DjiAiFlowFrame> estimatePrepared(const DjiAiPreparedImages& images);
+    Result<DjiAiStitchedOverlap> renderEstimate(ConstImageView first,ConstImageView second,
+        DjiAiFlowFrame estimate,bool use_lsc=false);
+    // Same two-stage ordering/ownership contract, with projected inputs and
+    // stitched output resident in the supplied compute session. Only the
+    // rendering thread accesses that session; the prediction worker receives
+    // the separately owned prepared CPU images.
+    Result<DjiAiStitchedComputeOverlap> renderEstimate(GpuComputeSession& session,
+        const DjiPanoRectGpuBgra8Pair& images,DjiAiFlowFrame estimate,bool use_lsc=false);
     // Advanced two-stage pipeline: each stage is serial and receives frames in
     // the same order. estimateGpu(N+1) may overlap renderGpuEstimate(N). Join
     // both stages before querying shared state, reset/destruction, or recovery
@@ -122,6 +161,9 @@ private:
     DjiAiFlowEstimator estimator_;
     DjiAiCompensationAnalyzer compensation_;
     std::int32_t device_type_=0;
+    // Immutable between initialize/reset; render stages must not read estimator
+    // state while the next frame's prediction/postprocessing is running.
+    std::size_t flow_width_=0,flow_height_=0;
     std::size_t render_width_=0,render_height_=0,projected_height_=0;
 };
 

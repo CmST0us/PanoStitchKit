@@ -10,6 +10,11 @@
 
 namespace panostitchkit {
 
+enum class HevcMp4StreamFormat {
+    main10_420,
+    main_420_8bit,
+};
+
 struct HevcMp4Rational {
     std::int32_t numerator = 0;
     std::int32_t denominator = 0;
@@ -31,9 +36,12 @@ struct HevcMp4MuxerConfig {
     std::uint32_t height = 0;
     HevcMp4Rational time_base{1, 30000};
     HevcMp4Rational frame_rate{30000, 1001};
+    // Legacy Main10 input-layout constraint; unused for explicit Main/8-bit.
     VideoToolboxPixelFormat pixel_format =
         VideoToolboxPixelFormat::p010_video_range;
     VideoColorInfo color;
+    // No automatic bit-depth conversion. hvcC must match this selection.
+    HevcMp4StreamFormat stream_format = HevcMp4StreamFormat::main10_420;
 };
 
 // 构建时检测到 libavformat/libavcodec/libavutil 才返回 true。该后端只调用
@@ -49,9 +57,10 @@ public:
     HevcMp4Muxer(const HevcMp4Muxer&) = delete;
     HevcMp4Muxer& operator=(const HevcMp4Muxer&) = delete;
 
-    // 创建时只验证配置与目标存在性，不会提前创建文件。当前契约固定为 HEVC
-    // Main10、hvc1、P010 video-range、BT.709 primaries/transfer/matrix 和
-    // progressive。最终“不覆盖”仍在 finish 原子提交时再次强制。
+    // 创建时只验证配置与目标存在性，不会提前创建文件。HEVC 默认 Main10；
+    // 显式 main_420_8bit 接受 Main/8-bit。两者均为 hvc1、
+    // limited-range、BT.709 和 progressive，不转换位深。最终“不覆盖”
+    // 仍在 finish 原子提交时再次强制。
     static Result<std::unique_ptr<HevcMp4Muxer>> create(
         const HevcMp4MuxerConfig& config);
 

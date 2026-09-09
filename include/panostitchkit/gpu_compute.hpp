@@ -11,12 +11,18 @@
 #include "panostitchkit/pano_rect.hpp"
 #include "panostitchkit/pis_flow_ai_sep.hpp"
 #include "panostitchkit/status.hpp"
+#include "panostitchkit/p010_bt709.hpp"
+#include "panostitchkit/dma_buf_image.hpp"
+#include "panostitchkit/gpu_bgra8_frame.hpp"
+#include "panostitchkit/pis_flow_ai_resample.hpp"
+#include "panostitchkit/edge_compensation.hpp"
 
 namespace panostitchkit {
 
 // 跨平台 GPU 计算后端。MetalGpuSession 仍是 Apple arm64 上的正式零拷贝链路，
-// 保留 GPU-native 纹理租约与 MRT 语义；本接口只覆盖 CPU 边界上的三个数值
-// stage，让 Linux/Android 等平台也能把同一段几何与颜色数学放到 GPU 执行。
+// 保留 GPU-native 纹理租约与 MRT 语义；本接口覆盖 CPU 边界上的三个几何数值
+// stage，以及 P010 到 PanoRect 的 GPU 内部衔接，让 Linux/Android 等平台
+// 也能把同一段几何与颜色数学放到 GPU 执行。
 //
 // 三个 stage 的数值契约与 CPU 参考实现完全一致：
 //   - renderGlobalRotationRgba16Float  ↔ renderDjiOsmo360GlobalRotationRgba16Float
@@ -29,8 +35,8 @@ namespace panostitchkit {
 // 错误，需要回退时由调用方显式调用对应的 CPU 函数。
 
 enum class GpuComputeBackend : int {
-    // 由 create() 按当前平台的可用性挑选：Apple 上优先 metal，其余平台
-    // 优先 opengl_es，再尝试 cuda。
+    // 按可用性优先 opengl_es，再尝试 cuda。Apple Metal 使用独立的
+    // MetalGpuSession，不由此枚举或 automatic 选择。
     automatic = 0,
     opengl_es = 1,
     cuda = 2,
@@ -54,6 +60,17 @@ struct GpuComputeDeviceInfo {
     // 调用方可据此拒绝把它当作硬件加速链路使用。
     bool software_rasterizer = false;
     std::size_t max_texture_size = 0U;
+};
+
+struct GpuComputeTransferCounters {
+    std::size_t pano_bgra8_readback_count=0;
+    std::size_t cylinder_seam_bgra8_upload_count=0;
+    std::size_t explicit_bgra8_readback_count=0;
+};
+struct GpuAiOverlap {
+    DjiWarpedMaskBoundaries boundaries;
+    DjiAiCompensationRenderFrame compensation;
+    GpuBgra8Frame image;
 };
 
 // 枚举当前进程可用的 GPU 计算后端。不会创建长期资源：每个候选后端只做一次
@@ -81,6 +98,9 @@ public:
     GpuComputeSessionState state() const noexcept;
     // 未初始化时 backend 为 automatic、名称为空。
     GpuComputeDeviceInfo deviceInfo() const;
+    // Counts the named full overlap transfers, not NN/statistics small images.
+    GpuComputeTransferCounters transferCounters() const;
+    void resetTransferCounters() noexcept;
 
     // 后置全局旋转。输入输出都是 RGBA16Float；output_width/height 为 0 时
     // 沿用输入尺寸。矩阵必须是有限且非退化的行主序 3x3。
@@ -114,6 +134,53 @@ public:
         std::size_t row_count,
         ConstRgba16FloatImageView master,
         ConstRgba16FloatImageView slave);
+
+    // Explicit BT.709 video-range input. Conversion executes on the GPU using
+    // p010Bt709LimitedShaderParameters; no implicit range/transfer conversion.
+    // This readback entry is for validation; the PanoRect entry keeps converted
+    // full-resolution eye textures resident until the overlap render completes.
+    Result<Rgba16FloatImage> convertP010Bt709Limited(ConstP010Bt709LimitedView input);
+    // Matched linear RGBA8/NV12/NV15 DMA-BUF inputs. YUV uses EGL external
+    // textures with BT.709 limited conversion. Only the overlap is read back.
+    Result<DjiPanoRectBgra8Pair> renderPanoRectDmaBufRows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t width,std::size_t height,std::size_t first_row,std::size_t rows,
+        const DmaBufImage& master,const DmaBufImage& slave);
+    // Session-bound counterpart with no overlap readback. Keeps at least two
+    // pairs alive for current/next processing; retaining every pool slot makes
+    // the next allocation fail instead of overwriting a live frame.
+    Result<DjiPanoRectGpuBgra8Pair> renderPanoRectDmaBufGpuRows(
+        const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
+        std::size_t width,std::size_t height,std::size_t first_row,std::size_t rows,
+        const DmaBufImage& master,const DmaBufImage& slave);
+    // Only the small model/motion/seam images cross the CPU boundary.
+    Result<DjiAiPreparedImages> prepareAiImages(const DjiPanoRectGpuBgra8Pair&,
+        std::size_t motion_width,std::size_t motion_height);
+    // Warps, obtains statistics and blends in this same session. Compensation
+    // remains per-frame and commits after the GPU output succeeds. The input
+    // pair and returned seam may not be consumed in another session.
+    Result<GpuAiOverlap> renderAiOverlap(const DjiPanoRectGpuBgra8Pair&,
+        const FlowField&,const std::vector<std::int32_t>& seam,float scale_x,float scale_y,
+        DjiAiCompensationAnalyzer&,std::int32_t device_type,bool use_lsc=false);
+    // Explicit validation/export readback, separately counted from PanoRect.
+    Result<Image> readBgra8Frame(const GpuBgra8Frame&);
+    // Cylinder remains GPU-resident; final RGBA8 is written directly into the
+    // supplied DMA-BUF. Returns after GL completion, ready for blocking RGA.
+    Status renderCpstCylinderGlobalDmaBuf(
+        const DjiEisDualCameraCpuMesh&,const DmaBufImage& slave,const DmaBufImage& master,
+        ConstImageView seam,std::size_t cylinder_width,std::size_t cylinder_height,
+        const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,const DmaBufImage& output);
+    Status renderCpstCylinderGlobalDmaBuf(
+        const DjiEisDualCameraCpuMesh&,const DmaBufImage& slave,const DmaBufImage& master,
+        const GpuBgra8Frame& seam,std::size_t cylinder_width,std::size_t cylinder_height,
+        const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
+        const DjiEisCpuCylinderOptions&,const DmaBufImage& output);
+    Result<DjiPanoRectBgra8Pair> renderPanoRectP010Bt709LimitedRows(
+        const DjiEisDualCameraCpuMesh& mesh, const DjiPanoRectMaskPair& masks,
+        std::size_t output_width, std::size_t output_height,
+        std::size_t first_row, std::size_t row_count,
+        ConstP010Bt709LimitedView master, ConstP010Bt709LimitedView slave);
 
 private:
     class Impl;

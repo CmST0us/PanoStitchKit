@@ -1,6 +1,8 @@
 #include "panostitchkit/pis_flow_ai_resample.hpp"
 #include "panostitchkit/seam.hpp"
 #include "internal/ai_prepare_gpu.hpp"
+#include "internal/ai_prepare_gles.hpp"
+#include "internal/gpu_image_processing.hpp"
 namespace panostitchkit {
 Result<DjiAiPreparedImages> prepareDjiAiImages(ConstImageView first,ConstImageView second,std::size_t mw,std::size_t mh){
  if(!first.validate()||!second.validate()||first.width!=second.width||first.height!=second.height||first.format!=second.format||
@@ -9,6 +11,7 @@ Result<DjiAiPreparedImages> prepareDjiAiImages(ConstImageView first,ConstImageVi
 #if defined(__APPLE__)
  return internal::prepareAiImagesGpu(first,second,mw,mh);
 #else
+ if(internal::useFastGpuImageProcessing)return internal::prepareAiImagesGles(first,second,mw,mh);
  std::array<Image,2> intermediate;
  // 0x4960c bypasses the cascade at exactly 4x; once entered, 0x49638
  // continues halving while the new height is >=4x. Integer sizes truncate.
