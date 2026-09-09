@@ -682,6 +682,8 @@ private:
     Result<GLuint> dispatchAiResample(GLuint,std::size_t,std::size_t,DjiAiImageResampling,
         const std::string&,bool,bool,float=0.f,float=1.f);
     Result<Image> readAiTexture(GLuint,std::size_t,std::size_t,PixelFormat);
+    Result<DjiAiPreparedImages> packAiPreparation(const std::array<GLuint,2>&,
+        const std::array<GLuint,2>&,const std::array<GLuint,2>&,PixelFormat,std::size_t,std::size_t);
     Result<GLuint> uploadP010(const std::string& slot,ConstP010Bt709LimitedView input);
     Result<DjiPanoRectBgra8Pair> panoRectTextures(
         const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
@@ -790,6 +792,13 @@ private:
         std::size_t width=0,height=0;
     } dma_global_trig_content_;
     GLuint p010_program_=0, p010_parameters_=0, ai_resample_program_=0, ai_native_resample_program_=0, ai_box_program_=0, ai_warp_program_=0, ai_warp_thresholds_=0;
+    GLuint ai_pack_program_=0,ai_pack_buffer_=0;
+    GLint ai_pack_motion_size_=-1;
+    std::size_t ai_pack_bytes_=0;
+    const bool ai_pack_readback_enabled_=[] {
+        const auto* value=std::getenv("PSK_GLES_PACK_READBACK");
+        return !value || std::strcmp(value,"0")!=0;
+    }();
     struct TextureSlot {
         GLuint id = 0U;
         GLenum format = 0U;
@@ -1303,6 +1312,9 @@ void GlesComputeBackend::destroy() {
         if(ai_box_program_){api_.glDeleteProgram(ai_box_program_);ai_box_program_=0;}
         if(ai_resample_program_){api_.glDeleteProgram(ai_resample_program_);ai_resample_program_=0;}
         if(ai_native_resample_program_){api_.glDeleteProgram(ai_native_resample_program_);ai_native_resample_program_=0;}
+        if(ai_pack_program_){api_.glDeleteProgram(ai_pack_program_);ai_pack_program_=0;}
+        if(ai_pack_buffer_){api_.glDeleteBuffers(1,&ai_pack_buffer_);ai_pack_buffer_=0;}
+        ai_pack_bytes_=0;ai_pack_motion_size_=-1;
         if(p010_parameters_){api_.glDeleteBuffers(1,&p010_parameters_);p010_parameters_=0;}
         for(GLuint program:{ai_overlap_bounds_program_,ai_overlap_blend_program_})if(program)api_.glDeleteProgram(program);
         ai_overlap_bounds_program_=ai_overlap_blend_program_=0;
@@ -3071,6 +3083,7 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGp
     return aiPrepareTextures({a.value()->texture,b.value()->texture},pair.upper.width(),pair.upper.height(),
         a.value()->flipped,PixelFormat::bgra8,mw,mh);
 }
+#include "internal/ai_readback_gles.inc"
 Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::array<GLuint,2>& inputs,
     std::size_t width,std::size_t height,bool source_flipped,PixelFormat format,std::size_t mw,std::size_t mh){
     std::array<GLuint,2> model{},motion{},seam{};
@@ -3091,6 +3104,11 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::arr
         if(!value)return value.status();motion[eye]=value.value();
     }
     // Submit both eyes and every dependent stage before the first CPU wait.
+    const std::uint32_t endian=1;
+    // Packing writes little-endian BGRA words into one bounded small-image
+    // buffer. Unusual motion shapes and other byte orders keep the old path.
+    if(ai_pack_readback_enabled_ && *reinterpret_cast<const std::uint8_t*>(&endian)==1 && mw<=960 && mh<=96)
+        return packAiPreparation(model,seam,motion,format,mw,mh);
     DjiAiPreparedImages result;
     for(unsigned eye=0;eye<2;++eye){
         auto value=readAiTexture(model[eye],960,96,format);if(!value)return value.status();result.model[eye]=std::move(value.value());

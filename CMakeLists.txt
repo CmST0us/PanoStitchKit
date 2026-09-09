@@ -405,6 +405,8 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
         target_link_libraries(pano_test_dma_lookahead PRIVATE PanoStitchKit::panostitchkit)
         add_executable(pano_test_gles_native_preparation tools/test_gles_native_preparation.cpp)
         target_link_libraries(pano_test_gles_native_preparation PRIVATE PanoStitchKit::panostitchkit)
+        add_executable(pano_test_gles_packed_preparation tools/test_gles_packed_preparation.cpp)
+        target_link_libraries(pano_test_gles_packed_preparation PRIVATE PanoStitchKit::panostitchkit)
         add_executable(pano_test_gles_resident_overlap tools/test_gles_resident_overlap.cpp)
         target_link_libraries(pano_test_gles_resident_overlap PRIVATE PanoStitchKit::panostitchkit)
         # Generated images only; manually run on GLES + DMA-heap hardware.

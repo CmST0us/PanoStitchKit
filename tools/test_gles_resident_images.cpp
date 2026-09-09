@@ -468,19 +468,29 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
     };
     initializeModel(synchronous);
     std::array<DjiPanoRectGpuBgra8Pair,2> pairs;
-    std::array<DjiAiPreparedImages,2> inputs;
+    std::array<DjiAiPreparedImages,2> inputs,expectedInputs;
     std::array<DjiAiStitchedComputeOverlap,2> expected;
     std::array<Image,2> expectedPixels;
     for(unsigned frame=0;frame<2;++frame) {
         const auto pair=take(reference.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
             masters[frame]->image,slaves[frame]->image));
+        const auto original=readPair(reference,pair);
         const auto prepared=take(reference.prepareAiImages(pair,480,48));
+        comparePair(original,readPair(reference,pair),"reference Pano preserved during preparation");
+        expectedInputs[frame]=prepared;
         const auto estimate=take(synchronous.estimatePrepared(prepared));
         expected[frame]=take(synchronous.renderEstimate(reference,pair,estimate));
         noImplicitTransfers(reference,"synchronous callback reference");
         expectedPixels[frame]=take(reference.readBgra8Frame(expected[frame].image));
     }
     require(synchronous.frameCount()==2,"Synchronous callback reference did not advance twice");
+    const auto checkInputs=[&](unsigned frame,const DjiAiPreparedImages& actual) {
+        for(unsigned eye=0;eye<2;++eye){
+            compare(expectedInputs[frame].model[eye],actual.model[eye],0,"callback model input");
+            compare(expectedInputs[frame].seam[eye],actual.seam[eye],0,"callback seam input");
+            compare(expectedInputs[frame].motion[eye],actual.motion[eye],0,"callback motion input");
+        }
+    };
     const auto resetClip=[&] {
         // Every previous API call has returned or unwound. Destroy the model
         // and analyzer immediately to expose a missing join or borrowed state.
@@ -493,6 +503,7 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
             pairs[frame]=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
                 masters[frame]->image,slaves[frame]->image));
         inputs[0]=take(session.prepareAiImages(pairs[0],480,48));
+        checkInputs(0,inputs[0]);
         noSplitTransfers(session,"callback reset and fresh preparation");
     };
     const auto prepareNext=[&](unsigned frame,unsigned& calls)->Status {
@@ -502,6 +513,7 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
         auto prepared=session.prepareAiImages(pairs[1-frame],480,48);
         if(!prepared)return prepared.status();
         inputs[1-frame]=std::move(prepared).value();
+        checkInputs(1-frame,inputs[1-frame]);
         return Status::success();
     };
     const auto checkOutput=[&](unsigned frame,const DjiAiStitchedComputeOverlap& result) {
