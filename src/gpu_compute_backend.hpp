@@ -24,7 +24,7 @@ public:
     virtual Result<Image> readBgra8Frame(const GpuBgra8Frame&) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no resident image readback");
     }
-    virtual Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) {
+    virtual Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t,const DjiAiModelDmaInput&) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no resident AI preparation");
     }
     virtual Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,

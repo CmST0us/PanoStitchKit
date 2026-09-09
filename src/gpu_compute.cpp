@@ -353,13 +353,17 @@ Status validateResidentPair(const DjiPanoRectGpuBgra8Pair& images) {
 }
 Result<DjiAiPreparedImages> GpuComputeSession::prepareAiImages(
     const DjiPanoRectGpuBgra8Pair& images,std::size_t mw,std::size_t mh) {
+    return prepareAiImages(images,mw,mh,{});
+}
+Result<DjiAiPreparedImages> GpuComputeSession::prepareAiImages(
+    const DjiPanoRectGpuBgra8Pair& images,std::size_t mw,std::size_t mh,const DjiAiModelDmaInput& input) {
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s=impl_->requireReadyUnlocked();if(!s)return s;
     s=validateResidentPair(images);if(!s)return s;
     if(!mw || !mh || mw>16384 || mh>16384)
         return Status::error(ErrorCode::invalid_argument,"Invalid resident preparation motion grid");
-    auto result=impl_->impl->aiPrepareGpu(images,mw,mh);
+    auto result=impl_->impl->aiPrepareGpu(images,mw,mh,input);
     if(!result)return impl_->residentFailure(result.status());return result;
 }
 Result<GpuAiOverlap> GpuComputeSession::renderAiOverlap(

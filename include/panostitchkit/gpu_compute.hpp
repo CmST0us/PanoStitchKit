@@ -180,6 +180,11 @@ public:
     // Only the small model/motion/seam images cross the CPU boundary.
     Result<DjiAiPreparedImages> prepareAiImages(const DjiPanoRectGpuBgra8Pair&,
         std::size_t motion_width,std::size_t motion_height);
+    // Write native model tensors into a single-use reservation. Only motion
+    // and seam images cross the CPU boundary; completion travels with the input.
+    // An empty reservation selects the existing CPU model-image path.
+    Result<DjiAiPreparedImages> prepareAiImages(const DjiPanoRectGpuBgra8Pair&,
+        std::size_t motion_width,std::size_t motion_height,const DjiAiModelDmaInput&);
     // Warps, obtains statistics and blends in this same session. Compensation
     // remains per-frame and commits after the GPU output succeeds. The input
     // pair and returned seam may not be consumed in another session.

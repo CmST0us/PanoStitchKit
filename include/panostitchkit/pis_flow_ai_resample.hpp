@@ -1,12 +1,15 @@
 #pragma once
 #include <array>
 #include "panostitchkit/image.hpp"
+#include "panostitchkit/ai_model_dma_input.hpp"
 namespace panostitchkit {
 struct DjiAiPreparedImages {
     std::array<Image,2> model;
     std::array<Image,2> motion;
     // Native auxiliary model images (480x48), used by computeSeam for alpha.
     std::array<Image,2> seam;
+    // Present only for GPU-to-model preparation; model images then remain empty.
+    DjiAiModelDmaInput native_model;
 };
 // Default 1.2.11 preparation (optional FilterBgra disabled). Motion grid explicit.
 Result<DjiAiPreparedImages> prepareDjiAiImages(ConstImageView first,ConstImageView second,
