@@ -27,6 +27,7 @@
 #include "internal/egl_display_lease.hpp"
 #include "internal/dma_buf_identity.hpp"
 #include "internal/gpu_bgra8_frame.hpp"
+#include "internal/ai_model_dma_input.hpp"
 #include "internal/gles_edge_statistics.hpp"
 #include "internal/gles_ordinary_statistics.hpp"
 
@@ -590,7 +591,7 @@ public:
     Result<std::array<GLuint,2>> dispatchAiWarp(ConstImageView,ConstImageView,const FlowField&,const std::vector<float>&,std::size_t,std::size_t,float,float,bool);
     Result<AiGpuOverlap> aiOverlap(ConstImageView,ConstImageView,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
-    Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) override;
+    Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t,const DjiAiModelDmaInput&) override;
     Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,float,float,const GpuAiStatisticsRequest&) override;
     Result<GpuBgra8Frame> aiBlendOverlapGpu(const GpuAiOverlapPreparation&,const std::vector<std::int32_t>&,const DjiAiCompensationRenderFrame&,std::int32_t) override;
     Result<Image> readBgra8Frame(const GpuBgra8Frame&) override;
@@ -670,7 +671,8 @@ private:
     Result<std::array<GLuint,2>> panoRectTextureTargets(
         const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
         std::size_t,std::size_t,std::size_t,std::size_t,GLuint,GLuint,bool,const std::string&);
-    Result<DjiAiPreparedImages> aiPrepareTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,PixelFormat,std::size_t,std::size_t);
+    Result<DjiAiPreparedImages> aiPrepareTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,PixelFormat,std::size_t,std::size_t,const DjiAiModelDmaInput& = {});
+    Status writeAiModelDma(const std::array<GLuint,2>&,const DjiAiModelDmaInput&);
     Result<std::array<GLuint,2>> dispatchAiWarpTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,const FlowField&,GLuint,std::size_t,std::size_t,float,float,bool,const std::string& output_prefix="ai.warp.output.");
     Result<GLuint> dispatchAiWarpThresholds(const std::array<GLuint,2>&,std::size_t,std::size_t,bool);
     static Result<std::string> parallelAlphaShaderSource(const char*,bool threshold_scan);
@@ -694,18 +696,19 @@ private:
         const std::string&,bool,bool,float=0.f,float=1.f);
     Result<Image> readAiTexture(GLuint,std::size_t,std::size_t,PixelFormat);
     Result<DjiAiPreparedImages> packAiPreparation(const std::array<GLuint,2>&,
-        const std::array<GLuint,2>&,const std::array<GLuint,2>&,PixelFormat,std::size_t,std::size_t);
+        const std::array<GLuint,2>&,const std::array<GLuint,2>&,PixelFormat,std::size_t,std::size_t,bool);
     Result<GLuint> uploadP010(const std::string& slot,ConstP010Bt709LimitedView input);
     Result<DjiPanoRectBgra8Pair> panoRectTextures(
         const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
         std::size_t,std::size_t,std::size_t,std::size_t,GLuint,GLuint,bool external=false);
-    Result<GLuint> importDma(const std::string&,const DmaBufImage&);
+    Result<GLuint> importDma(const std::string&,const DmaBufImage&,bool allocation_only=false);
     static Result<std::string> externalRawSource(std::string);
     void bindDmaCrop(GLuint,const DmaBufImage&,const DmaBufImage&);
     Status retainDmaFrames(std::initializer_list<const DmaBufImage*>);
     Status finishDmaWork(const char* operation);
     Status submitDmaWork(std::shared_ptr<DmaBufCompletion>& completion,
         const DmaBufImage&,const DmaBufImage&,const DmaBufImage&);
+    Status submitDmaWork(std::shared_ptr<DmaBufCompletion>&,std::initializer_list<const DmaBufImage*>);
     Status validateDmaOutputAllocation(const DmaBufImage&,const DmaBufImage&,const DmaBufImage&) const;
     // Called only after this backend's context has been made current.
     Result<GLuint> dmaGlobalTrig(std::size_t width,std::size_t height);
@@ -805,7 +808,7 @@ private:
         std::size_t width=0,height=0;
     } dma_global_trig_content_;
     GLuint p010_program_=0, p010_parameters_=0, ai_resample_program_=0, ai_native_resample_program_=0, ai_box_program_=0, ai_warp_program_=0, ai_warp_thresholds_=0;
-    GLuint ai_pack_program_=0,ai_pack_buffer_=0;
+    GLuint ai_pack_program_=0,ai_pack_buffer_=0,ai_model_dma_program_=0;
     GLuint ai_statistics_pack_program_=0,ai_statistics_pack_buffer_=0;
     GLint ai_statistics_pack_columns_=-1,ai_statistics_pack_size_=-1;
     std::size_t ai_statistics_pack_bytes_=0;
@@ -830,7 +833,7 @@ private:
         const auto* value=std::getenv("PSK_GLES_PACK_STATISTICS");
         return !value || std::strcmp(value,"0")!=0;
     }();
-    GLint ai_pack_motion_size_=-1;
+    GLint ai_pack_motion_size_=-1,ai_pack_skip_model_=-1;
     std::size_t ai_pack_bytes_=0;
     const bool ai_pack_readback_enabled_=[] {
         const auto* value=std::getenv("PSK_GLES_PACK_READBACK");
@@ -1383,7 +1386,8 @@ void GlesComputeBackend::destroy() {
         if(ai_native_resample_program_){api_.glDeleteProgram(ai_native_resample_program_);ai_native_resample_program_=0;}
         if(ai_pack_program_){api_.glDeleteProgram(ai_pack_program_);ai_pack_program_=0;}
         if(ai_pack_buffer_){api_.glDeleteBuffers(1,&ai_pack_buffer_);ai_pack_buffer_=0;}
-        ai_pack_bytes_=0;ai_pack_motion_size_=-1;
+        if(ai_model_dma_program_)api_.glDeleteProgram(ai_model_dma_program_);
+        ai_model_dma_program_=0;ai_pack_bytes_=0;ai_pack_motion_size_=ai_pack_skip_model_=-1;
         if(ai_statistics_pack_program_)api_.glDeleteProgram(ai_statistics_pack_program_);
         if(ai_statistics_pack_buffer_)api_.glDeleteBuffers(1,&ai_statistics_pack_buffer_);
         ai_statistics_pack_program_=ai_statistics_pack_buffer_=0;
@@ -2218,6 +2222,10 @@ Status GlesComputeBackend::finishDmaWork(const char* operation) {
 }
 Status GlesComputeBackend::submitDmaWork(std::shared_ptr<DmaBufCompletion>& completion,
     const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output) {
+    return submitDmaWork(completion,{&slave,&master,&output});
+}
+Status GlesComputeBackend::submitDmaWork(std::shared_ptr<DmaBufCompletion>& completion,
+    std::initializer_list<const DmaBufImage*> frames) {
     const auto fallback=[&](const char* message){
         auto status=finishDmaWork("DMA fence failure completion");
         return status?Status::error(ErrorCode::io_error,message):status;
@@ -2242,7 +2250,7 @@ Status GlesComputeBackend::submitDmaWork(std::shared_ptr<DmaBufCompletion>& comp
     // Allocate ownership bookkeeping before exporting an fd. Pending leases
     // include the prefetched frame; this fence follows all their GPU commands.
     auto leases=dma_pending_leases_;
-    for(auto* image:{&slave,&master,&output})leases.push_back(image->lease);
+    for(auto* image:frames)leases.push_back(image->lease);
     dma_submissions_.reserve(3);
     const EGLint attributes[]={EGL_NONE};
     const auto sync=create(display_,EGL_SYNC_NATIVE_FENCE_ANDROID,attributes);
@@ -2301,7 +2309,9 @@ Status GlesComputeBackend::validateDmaOutputAllocation(const DmaBufImage& output
     return Status::success();
 }
 
-Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBufImage& buffer) {
+Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBufImage& buffer,bool allocation_only) {
+    // Native tensor pools must not let an EGL cache retain reservation owners.
+    const bool cache_allocation=dma_allocation_cache_ || allocation_only;
     const GLenum target = buffer.format == DmaBufPixelFormat::rgba8 ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES;
     const bool afbc=buffer.format==DmaBufPixelFormat::afbc_yuv420_10bit;
     if (buffer.format != DmaBufPixelFormat::rgba8 && buffer.format != DmaBufPixelFormat::nv12 &&
@@ -2313,16 +2323,16 @@ Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBu
             return Status::error(ErrorCode::unsupported,"AFBC requires EGL DMA-BUF modifier import");
     }
     struct stat identity{};
-    if(dma_allocation_cache_) {
+    if(cache_allocation) {
         auto inspected=dmaAllocationIdentity(buffer.fd);if(!inspected)return inspected.status();
         identity=inspected.value();
     }
     auto& cache=dma_slots_[slot];
     auto& slots=cache.slots;
-    if(slots.empty())slots.resize(dma_allocation_cache_?dma_allocation_capacity_:3);
+    if(slots.empty())slots.resize(cache_allocation?dma_allocation_capacity_:3);
     for(auto candidate=slots.begin();candidate!=slots.end();++candidate)
         if(candidate->texture && candidate->target==target &&
-           (dma_allocation_cache_
+           (cache_allocation
                 ? candidate->allocation && sameDmaAllocation(candidate->allocation->identity,identity) &&
                   sameDmaLayout(candidate->buffer,buffer)
                 : sameDmaBufImageIdentity(candidate->buffer,buffer))) {
@@ -2345,7 +2355,7 @@ Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBu
     }
     std::shared_ptr<DmaAllocation> allocation;
     int import_fd=buffer.fd;
-    if(dma_allocation_cache_) {
+    if(cache_allocation) {
         allocation=std::make_shared<DmaAllocation>();
         allocation->fd=::fcntl(buffer.fd,F_DUPFD_CLOEXEC,0);
         if(allocation->fd<0)return Status::error(ErrorCode::io_error,"DMA-BUF allocation fd duplication failed");
@@ -2399,7 +2409,7 @@ Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBu
     auto status=checkGl("DMA-BUF EGL image binding");
     if(!status){api_.glDeleteTextures(1,&texture);destroyImage(display_,image);return status;}
     cached={texture,image,buffer,target,std::move(allocation)};
-    if(dma_allocation_cache_) {
+    if(cache_allocation) {
         cached.buffer.fd=import_fd;
         cached.buffer.lease.reset();
     }
@@ -3181,7 +3191,7 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepare(ConstImageView a,Const
     }
     return aiPrepareTextures(textures,a.width,a.height,false,a.format,mw,mh);
 }
-Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGpuBgra8Pair& pair,std::size_t mw,std::size_t mh){
+Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGpuBgra8Pair& pair,std::size_t mw,std::size_t mh,const DjiAiModelDmaInput& input){
     auto a=frameStorage(pair.upper);if(!a)return a.status();
     auto b=frameStorage(pair.lower);if(!b)return b.status();
     if(pair.upper.width()!=pair.lower.width() || pair.upper.height()!=pair.lower.height() ||
@@ -3189,13 +3199,14 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareGpu(const DjiPanoRectGp
         return Status::error(ErrorCode::invalid_argument,"Invalid resident AI preparation geometry");
     auto status=makeCurrent();if(!status)return status;
     return aiPrepareTextures({a.value()->texture,b.value()->texture},pair.upper.width(),pair.upper.height(),
-        a.value()->flipped,PixelFormat::bgra8,mw,mh);
+        a.value()->flipped,PixelFormat::bgra8,mw,mh,input);
 }
+#include "internal/ai_model_dma_gles.inc"
 #include "internal/ai_readback_gles.inc"
 #include "internal/ai_edge_statistics_gles.inc"
 #include "internal/ai_ordinary_statistics_gles.inc"
 Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::array<GLuint,2>& inputs,
-    std::size_t width,std::size_t height,bool source_flipped,PixelFormat format,std::size_t mw,std::size_t mh){
+    std::size_t width,std::size_t height,bool source_flipped,PixelFormat format,std::size_t mw,std::size_t mh,const DjiAiModelDmaInput& input){
     std::array<GLuint,2> model{},motion{},seam{};
     for(unsigned eye=0;eye<2;++eye){
         const std::string prefix="ai.prepare."+std::to_string(eye);
@@ -3217,14 +3228,31 @@ Result<DjiAiPreparedImages> GlesComputeBackend::aiPrepareTextures(const std::arr
     const std::uint32_t endian=1;
     // Packing writes little-endian BGRA words into one bounded small-image
     // buffer. Unusual motion shapes and other byte orders keep the old path.
-    if(ai_pack_readback_enabled_ && *reinterpret_cast<const std::uint8_t*>(&endian)==1 && mw<=960 && mh<=96)
-        return packAiPreparation(model,seam,motion,format,mw,mh);
-    DjiAiPreparedImages result;
-    for(unsigned eye=0;eye<2;++eye){
-        auto value=readAiTexture(model[eye],960,96,format);if(!value)return value.status();result.model[eye]=std::move(value.value());
-        value=readAiTexture(seam[eye],480,48,format);if(!value)return value.status();result.seam[eye]=std::move(value.value());
-        value=readAiTexture(motion[eye],mw,mh,format);if(!value)return value.status();result.motion[eye]=std::move(value.value());
+    if(input.valid()){
+        auto status=writeAiModelDma(model,input);if(!status)return status;
     }
+    const auto& storage=AiModelDmaInputAccess::storage(input);
+    struct Preparation {
+        const std::shared_ptr<AiModelDmaInputStorage>& storage;bool ready=false;
+        ~Preparation(){if(storage && !ready)storage->phase.store(AiModelDmaInputStorage::Phase::failed);}
+    } preparation{storage};
+    auto read=[&]() -> Result<DjiAiPreparedImages> {
+        if(ai_pack_readback_enabled_ && *reinterpret_cast<const std::uint8_t*>(&endian)==1 && mw<=960 && mh<=96)
+            return packAiPreparation(model,seam,motion,format,mw,mh,input.valid());
+        DjiAiPreparedImages result;
+        for(unsigned eye=0;eye<2;++eye){
+            if(!input.valid()){
+                auto value=readAiTexture(model[eye],960,96,format);if(!value)return value.status();result.model[eye]=std::move(value.value());
+            }
+            auto value=readAiTexture(seam[eye],480,48,format);if(!value)return value.status();result.seam[eye]=std::move(value.value());
+            value=readAiTexture(motion[eye],mw,mh,format);if(!value)return value.status();result.motion[eye]=std::move(value.value());
+        }
+        return result;
+    };
+    auto result=read();if(!result)return result.status();
+    result.value().native_model=input;
+    if(storage)storage->phase.store(AiModelDmaInputStorage::Phase::ready);
+    preparation.ready=true;
     return result;
 }
 Result<DjiCompensationPreparedImages> GlesComputeBackend::aiPrepareCompensation(ConstImageView a,ConstImageView b,std::size_t w,std::size_t h,bool includeCropped){

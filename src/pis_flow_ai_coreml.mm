@@ -70,6 +70,12 @@ DjiPisFlowAiCoreMlModel::DjiPisFlowAiCoreMlModel() = default;
 DjiPisFlowAiCoreMlModel::~DjiPisFlowAiCoreMlModel() = default;
 void DjiPisFlowAiCoreMlModel::reset() noexcept { impl_.reset(); }
 bool DjiPisFlowAiCoreMlModel::ready() const noexcept { return impl_ && impl_->model; }
+Result<DjiAiModelDmaInput> DjiPisFlowAiCoreMlModel::acquireDmaInput() {
+    return Status::error(ErrorCode::unsupported,"Native DMA model input requires Linux RKNN");
+}
+Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predictDmaInput(const DjiAiModelDmaInput&) {
+    return Status::error(ErrorCode::unsupported,"Native DMA model input requires Linux RKNN");
+}
 Status DjiPisFlowAiCoreMlModel::initializeRknn(const std::string&) {
     return Status::error(ErrorCode::unsupported,"RKNN is available only on the Linux RK3588 backend");
 }

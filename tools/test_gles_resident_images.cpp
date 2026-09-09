@@ -24,6 +24,7 @@
 #include <string>
 #include <tuple>
 #include <thread>
+#include <future>
 #include <vector>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
@@ -677,11 +678,22 @@ void splitOverlap(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskP
     std::cout<<"passed=split_overlap_next_prepare_warp_pool_validation_epoch\n";
 }
 
+struct EnvironmentScope {
+    std::string name,saved;bool existed=false;
+    EnvironmentScope(const char* key,const char* value):name(key){
+        if(const char* old=std::getenv(key)){saved=old;existed=true;}
+        require(setenv(key,value,1)==0,"Cannot configure native input test");
+    }
+    ~EnvironmentScope(){if(existed)setenv(name.c_str(),saved.c_str(),1);else unsetenv(name.c_str());}
+};
 void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
     const std::array<const MappedDma*,2>& masters,const std::array<const MappedDma*,2>& slaves) {
     GpuComputeSession session,reference;initialize(session);initialize(reference);
     DjiAiOverlapStitcher asynchronous,synchronous;
+    const char* gpuInput=std::getenv("PSK_RKNN_GPU_INPUT");
+    const bool nativeInput=gpuInput && std::strcmp(gpuInput,"1")==0;
     const auto initializeModel=[&](DjiAiOverlapStitcher& stitcher) {
+        EnvironmentScope mode("PSK_RKNN_GPU_INPUT",nativeInput && &stitcher==&asynchronous?"1":"0");
         check(stitcher.initialize(model,DjiCoreMlComputeUnits::all,480,48,width,rows,2,0,DjiAiInferenceBackend::rknn_fp16));
         require(stitcher.ready() && stitcher.frameCount()==0,"Callback fixture did not initialize a fresh RKNN stitcher");
     };
@@ -705,10 +717,16 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
     require(synchronous.frameCount()==2,"Synchronous callback reference did not advance twice");
     const auto checkInputs=[&](unsigned frame,const DjiAiPreparedImages& actual) {
         for(unsigned eye=0;eye<2;++eye){
-            compare(expectedInputs[frame].model[eye],actual.model[eye],0,"callback model input");
+            if(nativeInput)require(actual.native_model.valid() && actual.model[eye].pixels.empty(),"Callback read back a native model input");
+            else compare(expectedInputs[frame].model[eye],actual.model[eye],0,"callback model input");
             compare(expectedInputs[frame].seam[eye],actual.seam[eye],0,"callback seam input");
             compare(expectedInputs[frame].motion[eye],actual.motion[eye],0,"callback motion input");
         }
+    };
+    const auto prepareInput=[&](unsigned frame) -> Result<DjiAiPreparedImages> {
+        DjiAiModelDmaInput input;
+        if(nativeInput){auto acquired=asynchronous.acquireModelDmaInput();if(!acquired)return acquired.status();input=std::move(acquired).value();}
+        return session.prepareAiImages(pairs[frame],480,48,input);
     };
     const auto resetClip=[&] {
         // Every previous API call has returned or unwound. Destroy the model
@@ -721,7 +739,7 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
         for(unsigned frame=0;frame<2;++frame)
             pairs[frame]=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
                 masters[frame]->image,slaves[frame]->image));
-        inputs[0]=take(session.prepareAiImages(pairs[0],480,48));
+        inputs[0]=take(prepareInput(0));
         checkInputs(0,inputs[0]);
         noSplitTransfers(session,"callback reset and fresh preparation");
     };
@@ -729,7 +747,7 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
         ++calls;
         // This is deliberately the SAME session used by the render method.
         // Holding the session mutex across this callback would deadlock here.
-        auto prepared=session.prepareAiImages(pairs[1-frame],480,48);
+        auto prepared=prepareInput(1-frame);
         if(!prepared)return prepared.status();
         inputs[1-frame]=std::move(prepared).value();
         checkInputs(1-frame,inputs[1-frame]);
@@ -791,7 +809,7 @@ void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& g
             <<"_no_commit_reset_two_frame_replay\n";
     }
     asynchronous.reset();session.reset();
-    std::cout<<"passed=RKNN_same_session_callback_lifecycle_synchronous_parity\n";
+    std::cout<<"passed=RKNN_same_session_callback_lifecycle_synchronous_parity native_input="<<nativeInput<<"\n";
 }
 
 void pipeline(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
@@ -1201,26 +1219,136 @@ void partialImportFailure(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoR
     session.reset();require(m.frame_lease.expired() && s.frame_lease.expired(),"Reset after import error retained old frame leases");
     std::cout<<"passed=partial_import_error_retains_only_submitted_frames\n";
 }
+
+void nativeModelInput(const std::string& file) {
+    EnvironmentScope native("PSK_RKNN_NATIVE_INPUT","0");
+    DjiPisFlowAiCoreMlModel reference;
+    {EnvironmentScope mode("PSK_RKNN_GPU_INPUT","0");check(reference.initializeRknn(file));}
+    require(!reference.acquireDmaInput(),"Ordinary model unexpectedly allocated GPU input");
+    EnvironmentScope mode("PSK_RKNN_GPU_INPUT","1");
+    DjiPisFlowAiCoreMlModel model;check(model.initializeRknn(file));
+    require(!model.predictImages({},{}),"GPU mode allowed host writes to a leased native input");
+    require(!model.predictDmaInput({}),"Empty native input accepted");
+    {
+        auto a=take(model.acquireDmaInput()),b=take(model.acquireDmaInput()),c=take(model.acquireDmaInput());
+        require(!model.acquireDmaInput(),"Live input pool overwritten");
+        auto copy=a;a={};require(!model.acquireDmaInput(),"Copied input lost its reservation");
+        copy={};a=take(model.acquireDmaInput());
+        require(!model.predictDmaInput(a),"Unprepared native input accepted");
+    }
+    unsigned cases=0;
+    for(bool cache:{true,false})for(bool packed:{true,false}) {
+        EnvironmentScope cacheMode("PSK_DMA_ALLOCATION_CACHE",cache?"1":"0");
+        EnvironmentScope readbackMode("PSK_GLES_PACK_READBACK",packed?"1":"0");
+        GpuComputeSession session;initialize(session);
+        MappedDma master(width,fullHeight),slave(width,fullHeight);
+        const auto geometry=mesh();const auto mask=masks();
+        std::future<Result<DjiPisFlowAiCoreMlOutput>> pending;
+        DjiPisFlowAiCoreMlOutput expectedPrevious;
+        DjiAiModelDmaInput previous;
+        for(unsigned frame=0;frame<8;++frame) {
+            master.pattern(0,frame);slave.pattern(1,frame);
+            const auto pair=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+                master.image,slave.image));
+            // Includes the unpacked unusual-motion-grid fallback.
+            const auto mw=frame%2?1000u:480u,mh=frame%2?100u:48u;
+            const auto cpu=take(session.prepareAiImages(pair,mw,mh));
+            const auto expected=take(reference.predictImages(cpu.model[0].view(),cpu.model[1].view()));
+            auto input=take(model.acquireDmaInput());
+            if(!frame){
+                require(!session.prepareAiImages(pair,0,mh,input),"Invalid motion geometry accepted");
+                require(!model.predictDmaInput(input),"Rejected preparation became ready");
+            }
+            const auto gpu=take(session.prepareAiImages(pair,mw,mh,input));
+            require(gpu.native_model.valid(),"Prepared native input lost its lease");
+            for(unsigned eye=0;eye<2;++eye){
+                require(gpu.model[eye].pixels.empty() && !gpu.model[eye].width && !gpu.model[eye].height,
+                    "Native preparation retained a CPU model image");
+                compare(cpu.seam[eye],gpu.seam[eye],0,"native seam pixels");
+                compare(cpu.motion[eye],gpu.motion[eye],0,"native motion pixels");
+            }
+            require(!session.prepareAiImages(pair,mw,mh,input),"Input prepared twice");
+            if(pending.valid()){
+                require(take(pending.get()).half_bits==expectedPrevious.half_bits,"Overlapped native model output differs");
+                require(!model.predictDmaInput(previous),"Native model input consumed twice");
+            }
+            expectedPrevious=expected;previous=input;
+            pending=std::async(std::launch::async,[&model,input]{return model.predictDmaInput(input);});
+            ++cases;
+        }
+        require(take(pending.get()).half_bits==expectedPrevious.half_bits,"Final native model output differs");
+        previous={};
+        // Completed auxiliary readback is not relied on for lifetime: the
+        // handle's native completion must remain usable after GLES teardown.
+        const auto pair=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+            master.image,slave.image));
+        const auto cpu=take(session.prepareAiImages(pair,480,48));
+        const auto expected=take(reference.predictImages(cpu.model[0].view(),cpu.model[1].view()));
+        auto input=take(model.acquireDmaInput());
+        take(session.prepareAiImages(pair,480,48,input));
+        DjiPisFlowAiCoreMlModel foreign;check(foreign.initializeRknn(file));
+        require(!foreign.predictDmaInput(input),"Foreign RKNN context consumed a native input");
+        session.reset();
+        require(take(model.predictDmaInput(input)).half_bits==expected.half_bits,"Native input failed after GLES reset");
+        input={};
+        initialize(session);
+        auto nextPair=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+            master.image,slave.image));
+        auto old=take(model.acquireDmaInput());take(session.prepareAiImages(nextPair,480,48,old));
+        model.reset();check(model.initializeRknn(file));
+        require(!model.predictDmaInput(old),"Reset model consumed an old native input");
+        old={};nextPair={};session.reset();
+        // Old leases/completions must not reserve any slot in the new context.
+        auto a=take(model.acquireDmaInput()),b=take(model.acquireDmaInput()),c=take(model.acquireDmaInput());
+        require(!model.acquireDmaInput(),"Reset model lost its pool bound");
+        std::cout<<"passed=native_model_input cache="<<cache<<" packed="<<packed<<" frames=8 reset=1"<<std::endl;
+    }
+    {
+        std::array<GpuComputeSession,3> sessions;
+        std::array<DjiAiModelDmaInput,3> abandoned;
+        MappedDma master(width,fullHeight),slave(width,fullHeight);master.pattern(0,0);slave.pattern(1,0);
+        const auto geometry=mesh();const auto mask=masks();
+        for(unsigned slot=0;slot<3;++slot){
+            initialize(sessions[slot]);
+            const auto pair=take(sessions[slot].renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+                master.image,slave.image));
+            abandoned[slot]=take(model.acquireDmaInput());
+            take(sessions[slot].prepareAiImages(pair,480,48,abandoned[slot]));
+        }
+        require(!model.acquireDmaInput(),"Three live inputs were overwritten");
+        abandoned={};
+        // Queues in all three sessions still own their completed fences.
+        // Last input release must free reservations without a new GPU submit.
+        for(auto& input:abandoned)input=take(model.acquireDmaInput());
+        require(!model.acquireDmaInput(),"Recovered input pool lost its bound");
+        std::cout<<"passed=native_input_abandoned_across_three_sessions\n";
+    }
+    std::cout<<"passed=native_model_input_lifecycle exact_output_cases="<<cases
+        <<" auxiliary_exact=1 input_cpu_read=0 pool_bound=3\n";
+}
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false,nativeInputOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
-        if(option=="--callback-only")callbackOnly=true;
+        if(option=="--native-input-only")nativeInputOnly=true;
+        else if(option=="--callback-only")callbackOnly=true;
         else if(option=="--alpha-only")alphaOnly=true;
         else if(option=="--statistics-only")statisticsOnly=true;
         else if(option=="--edge-statistics-only")edgeOnly=true;
         else if(option=="--ordinary-statistics-only")ordinaryOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only | --native-input-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only");
     }
+    require(!nativeInputOnly || (!model.empty() && !callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && !ordinaryOnly),"--native-input-only requires only --rknn-model");
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
     require(!alphaOnly || (!callbackOnly && model.empty()),"--alpha-only cannot be combined with callback/model options");
     require(!statisticsOnly || (!callbackOnly && !alphaOnly && model.empty()),"--statistics-only cannot be combined with other options");
     require(!edgeOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && model.empty()),"--edge-statistics-only cannot be combined with other options");
     require(!ordinaryOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && model.empty()),"--ordinary-statistics-only cannot be combined with other options");
     internal::ScopedGpuImageProcessing fast;
+    if(nativeInputOnly){nativeModelInput(model);return 0;}
     if(ordinaryOnly){residentOrdinaryStatistics();return 0;}
     if(edgeOnly){residentEdgeStatistics();return 0;}
     if(statisticsOnly){packedStatistics();return 0;}

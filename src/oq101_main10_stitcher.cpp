@@ -733,6 +733,16 @@ private:
         // opt-out restores CPU carriers, preserving the older seam switch.
         dma_resident_images_enabled_ = (!resident_images || std::strcmp(resident_images, "0") != 0) &&
             (!resident_overlap || std::strcmp(resident_overlap, "0") != 0);
+        const char* gpu_model_input=std::getenv("PSK_RKNN_GPU_INPUT");
+        if(gpu_model_input && std::strcmp(gpu_model_input,"0") && std::strcmp(gpu_model_input,"1"))
+            return failInitializationUnlocked(Status::error(ErrorCode::invalid_argument,"PSK_RKNN_GPU_INPUT must be 0 or 1"));
+        dma_model_input_enabled_=gpu_model_input && std::strcmp(gpu_model_input,"1")==0;
+        if(dma_model_input_enabled_ && (!dma_resident_images_enabled_ || configuration_.high_precision ||
+           configuration_.compute_backend!=DjiOq101Main10ComputeBackend::opengl_es ||
+           configuration_.ai_backend!=DjiOq101Main10AiBackend::source ||
+           configuration_.ordinary_inference_backend!=DjiAiInferenceBackend::rknn_fp16))
+            return failInitializationUnlocked(Status::error(ErrorCode::unsupported,
+                "GPU RKNN input requires resident GLES and ordinary source RKNN FP16 inference"));
         const char* compensation_lookahead=std::getenv("PSK_COMPENSATION_LOOKAHEAD");
         // Experimental scheduling only; the default keeps preparing N+1 before
         // current inference consumption. The render route checks its dependencies.
@@ -951,8 +961,13 @@ private:
             views.cpu=std::move(projected).value();
         }
         profile.mark("dma_pano_rect");
+        DjiAiModelDmaInput model_input;
+        if(dma_model_input_enabled_){
+            auto acquired=source_ai_.acquireModelDmaInput();if(!acquired)return acquired.status();
+            model_input=std::move(acquired).value();
+        }
         auto prepared=dma_resident_images_enabled_
-            ? gles_session_.prepareAiImages(views.gpu,configuration_.flow_width,configuration_.flow_height)
+            ? gles_session_.prepareAiImages(views.gpu,configuration_.flow_width,configuration_.flow_height,model_input)
             : prepareDjiAiImages(views.cpu.upper.view(),views.cpu.lower.view(),
                 configuration_.flow_width,configuration_.flow_height);
         if(!prepared)return prepared.status();
@@ -1771,6 +1786,7 @@ private:
         changed_global_frames_ = 0U;
         geometry_prefetch_enabled_ = true;
         dma_resident_images_enabled_ = true;
+        dma_model_input_enabled_ = false;
         dma_compensation_lookahead_enabled_ = false;
     }
 
@@ -1803,6 +1819,7 @@ private:
     std::size_t changed_global_frames_ = 0U;
     bool geometry_prefetch_enabled_ = true;
     bool dma_resident_images_enabled_ = true;
+    bool dma_model_input_enabled_ = false;
     bool dma_compensation_lookahead_enabled_ = false;
     // Declared last so pending work joins before any referenced state is destroyed.
     std::unique_ptr<internal::SerialWorker> ai_worker_;

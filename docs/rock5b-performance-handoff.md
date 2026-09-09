@@ -1317,3 +1317,66 @@ reset 和全片性能。当前探针上传生成图像，使用 glFinish 建立 
 后续每轮实验继续用 `tools/benchmark_export.py` 管理测速视频；独立探针的
 可重建程序和目标文件在验证完成、进程退出后清理。只保留小体积日志、参数、
 hash、汇总及需要继续使用的对照数据，传输优先直接同步明确文件，避免新增归档。
+
+### GPU → RKNN 输入接入 SDK（2026-09-10）
+
+基于 `0b602b8` 将上节互通探针接入正式 resident GLES / RKNN FP16 / DMA
+导出链，新增显式 `PSK_RKNN_GPU_INPUT=1`，默认关闭。`PSK_RKNN_NATIVE_INPUT`
+须为 unset/0，INT8、非 resident GLES、非普通 source AI 配置明确报错。
+
+保留两张 960×96 RGBA8 模型纹理的量化、方向与 alpha 判定，compute shader
+直接写入 RKNN 分配的三组输入对，共 3,317,760 字节。每眼使用 1440×96
+RGBA8 DMA 视图传输 NHWC FP16 位模式，不提前归一化。删除这条分支的两张
+CPU 模型图及 host 输入张量，每帧少读回 737,280 字节模型图；seam/motion
+小图和模型输出继续供现有 CPU 后处理使用，不称为全部算法零拷贝。
+
+新增 opaque `DjiAiModelDmaInput`，复制共享同一次预约；只能 prepare 一次、
+predict 一次。池满拒绝覆盖，预约可与单个推理调用并行，reset/析构仍需先
+join。GPU native fence 保活输入与此前提交的 DMA 帧，推理线程等待 sync fd，
+不调用 EGL。放弃最后一个输入句柄时也等待完成并归还预约，防止多个 GLES
+会话的 completion 队列把三个输入槽永久占满。GPU 失败路径先完成已提交任务。
+EGL 缓存仅保留 allocation fd，和输入预约解耦；关闭视频 allocation cache
+也不让纹理缓存持有 NPU 预约。旧输入保活旧 RKNN context，但新模型拒绝消费。
+
+生成图的 32 组输出 half bits 与普通 FP16 输入一致，seam/motion 逐字节一致，
+覆盖 packed/unpacked、常规/特殊 motion grid、allocation cache 开关、复制、
+池满恢复、重复调用、跨模型、GLES 与模型 reset。真实 MPP/AFBC 的同步、异步、
+compensation lookahead 0/1 均通过三帧顺序、变更输入拒绝、未消费 pending 的
+reset/析构及重新初始化测试。回调测试对照普通 CPU 输入的两帧结果，并覆盖
+准备完成后返回错误/抛异常，补偿历史不提交、reset 后重放。
+
+保持 3840×1920、50 fps、seam960、AFBC / async / direct mesh / 双 GPU 统计，
+完整 455 帧、9.1 秒素材的交错测量：
+
+| 模型输入 | 第 1 轮（秒） | 第 2 轮（秒） | 均值（秒） |
+| --- | --- | --- | --- |
+| 普通 FP32 输入转换 | 10.923334 | 10.921477 | 10.922406 |
+| GPU DMA FP16 输入 | 11.154409 | 11.002232 | 11.078321 |
+
+所有完整文件均匹配 `93561707...1586b9`。没有整片提速，因此不改变默认路径。
+GPU 输入加 compensation lookahead=1 的 50/455 帧为 1.971323/13.258693 秒，
+hash 一致但更慢，调度开关同样保持默认关闭。50 帧普通/GPU 输入 profile
+去除前两帧后，model 约 16.868→10.537 ms，而 prepare 8.307→10.583 ms、
+postprocess 2.842→7.466 ms、statistics 4.644→5.624 ms。这些区间包含调度和
+等待且相互重叠，不相加、不以单阶段减少替代整片收益；后续需检查推理线程
+与 CPU 后处理的实际调度，以及 GPU 提交的等待。
+
+板端完整构建时发现既有 temporal fixture 缺少 `<cstdint>`，已单独修复提交
+`b4cc369`，后续完整构建通过。macOS SDK 构建及 temporal、AI pipeline、
+stitcher 三项测试通过，GPU compute 测试在该平台按现有能力检查跳过。
+详细记录使用 `build/benchmarks/rknn-dma-sdk-*.log` 和 `*-rknn-dma-sdk-*/`，
+测速视频继续自动清理。完整 Mesa 默认缓存组合用例、实时、Main10 输出、
+音频及原版 1:1 精度仍未完成。
+
+最终加入三会话放弃结果后重新申请全部输入槽的回归，并通过。板端三项 CTest
+（temporal、GPU compute、stitcher）、原 FP16/INT8 混合输入回归、六项测速
+清理测试以及最终 MPP 三种调度组合均通过。四种错误配置（非法开关值、
+CPU-native 冲突、关闭 resident、INT8）均按预期拒绝，未留下临时产物。
+
+最终 TUI 的 AFBC 快速整片为 11.103405 秒，455 帧 hash 仍为
+`93561707...1586b9`；GPU 模型输入搭配 NV15、标准 Cylinder、同步输出的整片
+为 15.294496 秒，保持 `709ef92e...563619`。此项仅作路径兼容检查。
+本轮 11 份临时测速视频共 312,871,326 字节自动删除，未新建独立探针程序，
+无 `.work-*`/`.panostitch-*` 残留。原始 OSV、模型及代表成片 hash 未变，
+两项用户录屏服务仍运行，板上可用约 18.68 GB。完整汇总和小体积日志同步保留
+在两端 `build/benchmarks/rknn-dma-sdk-summary.json` 及同目录；没有保留新测速成片。

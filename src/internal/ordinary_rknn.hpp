@@ -1,6 +1,7 @@
 #pragma once
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
 #include "panostitchkit/image16.hpp"
+#include "ai_model_dma_input.hpp"
 #include <rknn_api.h>
 #include <algorithm>
 #include <array>
@@ -12,12 +13,13 @@
 #include <fstream>
 #include <memory>
 #include <new>
+#include <mutex>
 
 namespace panostitchkit::internal {
 // Explicit RK3588 model runtime. Callers serialize initialize/predict/reset.
-// RKNN converts float32 host inputs to the model's FP16 tensors and returns
-// logical NCHW FP16 outputs directly. Tensor transfers remain separate from
-// the video DMA-BUF path.
+// RKNN converts float32 host inputs to FP16, or consumes explicit GPU-written
+// DMA tensors. Both paths return logical NCHW FP16 outputs directly. Native
+// input acquisition alone may overlap inference; it makes no RKNN API calls.
 // Explicit INT8 mode instead packs image bytes and dequantizes output to half.
 class OrdinaryRknnModel {
     static constexpr std::size_t input_elements=3U*96U*960U;
@@ -35,14 +37,20 @@ class OrdinaryRknnModel {
         std::array<std::vector<float>,2> output_host;
         std::array<rknn_tensor_attr,2> native_attr{};
         std::array<rknn_tensor_mem*,2> native_input{};
+        std::array<std::array<rknn_tensor_mem*,2>,3> gpu_input{};
+        std::array<std::weak_ptr<void>,3> reservations;
+        std::mutex reservation_mutex;
+        bool gpu_images=false;
         bool native_images=false;
         bool quantized=false;
         ~Context(){if(initialized){
             for(auto* input:native_input)if(input)rknn_destroy_mem(handle,input);
+            for(auto& pair:gpu_input)for(auto* input:pair)if(input)rknn_destroy_mem(handle,input);
             rknn_destroy(handle);
         }}
     };
-    std::unique_ptr<Context> context_;
+    std::shared_ptr<Context> context_;
+    struct Reservation { std::shared_ptr<Context> context; };
     static Status failure(const char* operation,int code){
         return Status::error(ErrorCode::io_error,std::string("RKNN ")+operation+" failed: "+std::to_string(code));
     }
@@ -83,7 +91,7 @@ class OrdinaryRknnModel {
         }
         return Status::success();
     }
-    static Status initializeNativeInputs(Context& context){
+    static Status initializeNativeInputs(Context& context,bool gpu=false){
         for(unsigned slot=0;slot<2;++slot){
             auto& attr=context.native_attr[slot];attr.index=context.input_index[slot];
             int code=rknn_query(context.handle,RKNN_QUERY_NATIVE_INPUT_ATTR,&attr,sizeof(attr));
@@ -98,12 +106,20 @@ class OrdinaryRknnModel {
                (attr.w_stride && attr.w_stride!=960) || (attr.h_stride && attr.h_stride!=96))
                 return Status::error(ErrorCode::unsupported,"Native ordinary input requires dense, unquantized NHWC FP16 tensors");
             attr.pass_through=1;
+            if(gpu){
+                for(auto& pair:context.gpu_input){
+                    auto*& memory=pair[slot];memory=rknn_create_mem(context.handle,attr.size_with_stride);
+                    if(!memory || memory->fd<0 || memory->offset!=0 || memory->size<attr.size_with_stride)
+                        return Status::error(ErrorCode::unsupported,"GPU RKNN input requires dense DMA allocations with offset zero");
+                }
+                continue;
+            }
             auto*& memory=context.native_input[slot];
             memory=rknn_create_mem(context.handle,attr.size_with_stride);
             if(!memory || !memory->virt_addr || memory->size<attr.size_with_stride)
                 return Status::error(ErrorCode::io_error,"Cannot allocate native RKNN input memory");
         }
-        context.native_images=true;
+        context.native_images=!gpu;context.gpu_images=gpu;
         return Status::success();
     }
 public:
@@ -124,7 +140,7 @@ public:
             if(error)return Status::error(ErrorCode::io_error,"Cannot inspect RKNN model size");
             if(size==0||size>max_model_bytes)
                 return Status::error(ErrorCode::invalid_format,"RKNN model must contain 1..268435456 bytes");
-            auto candidate=std::make_unique<Context>();
+            auto candidate=std::make_shared<Context>();
             candidate->quantized=quantized;
             candidate->model.resize(static_cast<std::size_t>(size));
             std::ifstream stream(file,std::ios::binary);
@@ -147,21 +163,29 @@ public:
             if(count.n_input!=2||count.n_output!=2)
                 return Status::error(ErrorCode::invalid_format,"Ordinary RKNN model must have two inputs and two outputs");
             for(bool output:{false,true}){auto status=validateTensors(*candidate,output);if(!status)return status;}
-            for(auto& host:candidate->input_host)host.resize(input_elements);
             if(quantized){
                 for(auto& host:candidate->input_bytes)host.resize(input_elements);
                 for(auto& host:candidate->output_host)host.resize(output_elements);
             }
             const char* native=std::getenv("PSK_RKNN_NATIVE_INPUT");
-            if(native && !std::strcmp(native,"1")){
+            const char* gpu=std::getenv("PSK_RKNN_GPU_INPUT");
+            if(gpu && std::strcmp(gpu,"0") && std::strcmp(gpu,"1"))
+                return Status::error(ErrorCode::invalid_argument,"PSK_RKNN_GPU_INPUT must be 0 or 1");
+            if(gpu && !std::strcmp(gpu,"1")){
+                if(quantized || (native && !std::strcmp(native,"1")))
+                    return Status::error(ErrorCode::unsupported,"GPU RKNN input requires FP16 and PSK_RKNN_NATIVE_INPUT=0");
+                auto status=initializeNativeInputs(*candidate,true);if(!status)return status;
+            }else if(native && !std::strcmp(native,"1")){
                 if(quantized)return Status::error(ErrorCode::unsupported,"PSK_RKNN_NATIVE_INPUT selects FP16 only; INT8 images use UINT8 input conversion");
                 auto status=initializeNativeInputs(*candidate);if(!status)return status;
             }
-            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=%s model_io=%s image_input=%s generic_input=fp32 host_output=%s input_format=%s/%s\n",
+            if(!candidate->gpu_images)for(auto& host:candidate->input_host)host.resize(input_elements);
+            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=%s model_io=%s image_input=%s generic_input=%s host_output=%s input_format=%s/%s\n",
                          int(sizeof(version.api_version)),version.api_version,int(sizeof(version.drv_version)),version.drv_version,
                          core_name,
                          quantized?"int8_experimental":"fp16",
-                         quantized?"uint8":candidate->native_images?"native_fp16_bound":"fp32",
+                         quantized?"uint8":candidate->gpu_images?"gpu_dma_fp16_pool3":candidate->native_images?"native_fp16_bound":"fp32",
+                         candidate->gpu_images?"unsupported":"fp32",
                          quantized?"fp32_to_half":"fp16",
                          get_format_string(candidate->input_format[0]),get_format_string(candidate->input_format[1]));
             context_=std::move(candidate);
@@ -172,6 +196,7 @@ public:
     }
     Result<DjiPisFlowAiCoreMlOutput> predict(const std::vector<float>& first,const std::vector<float>& second){
         if(!ready())return Status::error(ErrorCode::invalid_argument,"Ordinary RKNN model is not initialized");
+        if(context_->gpu_images)return Status::error(ErrorCode::unsupported,"GPU input mode requires predictDmaInput");
         const std::vector<float>* data[2]={&first,&second};
         for(auto* pixels:data){
             if(pixels->size()!=input_elements)return Status::error(ErrorCode::invalid_argument,"RKNN input geometry mismatch");
@@ -201,6 +226,7 @@ public:
     }
     Result<DjiPisFlowAiCoreMlOutput> predictImages(ConstImageView first,ConstImageView second){
         if(!ready())return Status::error(ErrorCode::invalid_argument,"Ordinary RKNN model is not initialized");
+        if(context_->gpu_images)return Status::error(ErrorCode::unsupported,"GPU input mode requires predictDmaInput");
         if(first.format!=second.format)
             return Status::error(ErrorCode::invalid_argument,"Model images must have matching formats");
         const std::array<ConstImageView,2> images{first,second};
@@ -247,6 +273,47 @@ public:
             input.pass_through=0;input.type=RKNN_TENSOR_FLOAT32;input.fmt=context.input_format[slot];
         }
         return infer(&inputs);
+    }
+    Result<DjiAiModelDmaInput> acquireDmaInput(){
+        if(!context_ || !context_->gpu_images)
+            return Status::error(ErrorCode::unsupported,"Initialize RKNN with PSK_RKNN_GPU_INPUT=1 before acquiring DMA input");
+        // No RKNN calls here: preparation of N+1 may overlap inference of N.
+        std::lock_guard<std::mutex> lock(context_->reservation_mutex);
+        for(std::size_t slot=0;slot<context_->reservations.size();++slot){
+            if(!context_->reservations[slot].expired())continue;
+            auto owner=std::make_shared<Reservation>();owner->context=context_;
+            auto storage=std::make_shared<AiModelDmaInputStorage>();storage->model=context_;storage->slot=slot;
+            for(unsigned eye=0;eye<2;++eye){
+                const auto* memory=context_->gpu_input[slot][eye];auto& buffer=storage->buffers[eye];
+                buffer.fd=memory->fd;buffer.width=1440;buffer.height=buffer.storage_height=96;
+                buffer.stride_bytes=5760;buffer.size_bytes=memory->size;buffer.format=DmaBufPixelFormat::rgba8;
+                buffer.lease=owner;
+            }
+            context_->reservations[slot]=owner;
+            return AiModelDmaInputAccess::make(std::move(storage));
+        }
+        return Status::error(ErrorCode::out_of_bounds,"All three RKNN DMA input pairs are still leased");
+    }
+    Result<DjiPisFlowAiCoreMlOutput> predictDmaInput(const DjiAiModelDmaInput& input){
+        const auto& storage=AiModelDmaInputAccess::storage(input);
+        if(!context_ || !context_->gpu_images || !storage || storage->model.get()!=context_.get() ||
+           storage->slot>=context_->gpu_input.size())
+            return Status::error(ErrorCode::invalid_argument,"DMA input belongs to another or reset RKNN model");
+        using Phase=AiModelDmaInputStorage::Phase;
+        auto expected=Phase::ready;
+        if(!storage->phase.compare_exchange_strong(expected,Phase::consuming))
+            return Status::error(ErrorCode::invalid_argument,"DMA input is not prepared or has already been consumed");
+        struct Consumed {AiModelDmaInputStorage& input;~Consumed(){input.phase.store(Phase::consumed);}} consumed{*storage};
+        if(!storage->completion)return Status::error(ErrorCode::invalid_argument,"DMA input has no GPU completion");
+        auto status=storage->completion->wait();if(!status)return status;
+        auto& context=*context_;
+        for(unsigned eye=0;eye<2;++eye){
+            const int code=rknn_set_io_mem(context.handle,context.gpu_input[storage->slot][eye],&context.native_attr[eye]);
+            if(code!=RKNN_SUCC)return failure("GPU input binding",code);
+        }
+        // GPU wrote raw [0,255] FP16 values. No CPU mapping, cache writeback or
+        // host input conversion; the native fence orders GPU stores before NPU.
+        return infer(nullptr);
     }
 private:
     Result<DjiPisFlowAiCoreMlOutput> predictByteImages(const std::array<ConstImageView,2>& images){

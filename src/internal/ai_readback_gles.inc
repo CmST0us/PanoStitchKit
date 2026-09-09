@@ -90,7 +90,7 @@ void main(){
 
 Result<DjiAiPreparedImages> GlesComputeBackend::packAiPreparation(
     const std::array<GLuint,2>& model,const std::array<GLuint,2>& seam,
-    const std::array<GLuint,2>& motion,PixelFormat format,std::size_t mw,std::size_t mh) {
+    const std::array<GLuint,2>& motion,PixelFormat format,std::size_t mw,std::size_t mh,bool skip_model) {
     if(!ai_pack_program_){
         const char* source=R"GLSL(#version 310 es
 precision highp float;
@@ -103,10 +103,12 @@ uniform highp sampler2D image3;
 uniform highp sampler2D image4;
 uniform highp sampler2D image5;
 uniform uvec2 motion_size;
+uniform bool skip_model;
 layout(std430,binding=0) writeonly buffer Pixels { uint output_words[]; };
 void main(){
     uvec2 pixel=gl_GlobalInvocationID.xy;uint plane=gl_GlobalInvocationID.z;
     uint kind=plane%3u;
+    if(skip_model && kind==0u)return;
     uvec2 size=kind==0u?uvec2(960,96):kind==1u?uvec2(480,48):motion_size;
     if(any(greaterThanEqual(pixel,size)))return;
     uint index=pixel.y*size.x+pixel.x;
@@ -120,8 +122,9 @@ void main(){
         case 4u:value=texelFetch(image4,at,0);break;
         default:value=texelFetch(image5,at,0);break;
     }
-    uint eye_size=960u*96u+480u*48u+motion_size.x*motion_size.y;
-    uint offset=(plane/3u)*eye_size+(kind==0u?0u:kind==1u?960u*96u:960u*96u+480u*48u);
+    uint model_size=skip_model?0u:960u*96u;
+    uint eye_size=model_size+480u*48u+motion_size.x*motion_size.y;
+    uint offset=(plane/3u)*eye_size+(kind==0u?0u:kind==1u?model_size:model_size+480u*48u);
     output_words[offset+index]=packUnorm4x8(value.bgra);
 }
 )GLSL";
@@ -132,6 +135,7 @@ void main(){
         for(unsigned i=0;i<6;++i)
             api_.glUniform1i(api_.glGetUniformLocation(ai_pack_program_,("image"+std::to_string(i)).c_str()),i);
         ai_pack_motion_size_=api_.glGetUniformLocation(ai_pack_program_,"motion_size");
+        ai_pack_skip_model_=api_.glGetUniformLocation(ai_pack_program_,"skip_model");
     }
     DjiAiPreparedImages result;
     std::array<Image*,6> images{};
@@ -139,8 +143,10 @@ void main(){
     std::array<std::size_t,6> offsets{};
     std::size_t bytes=0;
     for(unsigned eye=0;eye<2;++eye){
-        auto a=Image::allocate(960,96,format);if(!a)return a.status();result.model[eye]=std::move(a).value();
-        a=Image::allocate(480,48,format);if(!a)return a.status();result.seam[eye]=std::move(a).value();
+        if(!skip_model){
+            auto a=Image::allocate(960,96,format);if(!a)return a.status();result.model[eye]=std::move(a).value();
+        }
+        auto a=Image::allocate(480,48,format);if(!a)return a.status();result.seam[eye]=std::move(a).value();
         a=Image::allocate(mw,mh,format);if(!a)return a.status();result.motion[eye]=std::move(a).value();
         images[eye*3]=&result.model[eye];images[eye*3+1]=&result.seam[eye];images[eye*3+2]=&result.motion[eye];
         textures[eye*3]=model[eye];textures[eye*3+1]=seam[eye];textures[eye*3+2]=motion[eye];
@@ -167,6 +173,7 @@ void main(){
         api_.glActiveTexture(GL_TEXTURE0+i);api_.glBindTexture(GL_TEXTURE_2D,textures[i]);
     }
     api_.glUniform2ui(ai_pack_motion_size_,mw,mh);
+    api_.glUniform1i(ai_pack_skip_model_,skip_model);
     {
         GlesTimerProfile::Scope timing(gpu_profile_,"ai.prepare.pack");
         api_.glDispatchCompute(960/16,96/16,6);

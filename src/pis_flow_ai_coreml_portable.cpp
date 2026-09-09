@@ -95,6 +95,18 @@ Status DjiPisFlowAiCoreMlModel::initializeRknnInt8(const std::string& file){
     (void)file;return Status::error(ErrorCode::unsupported,"RKNN was not available at build time");
 #endif
 }
+Result<DjiAiModelDmaInput> DjiPisFlowAiCoreMlModel::acquireDmaInput() {
+#if defined(PANOSTITCHKIT_HAS_RKNN)
+    if(impl_ && impl_->rknn)return impl_->rknn->acquireDmaInput();
+#endif
+    return Status::error(ErrorCode::unsupported,"Native DMA input requires an initialized RKNN FP16 model");
+}
+Result<DjiPisFlowAiCoreMlOutput> DjiPisFlowAiCoreMlModel::predictDmaInput(const DjiAiModelDmaInput& input) {
+#if defined(PANOSTITCHKIT_HAS_RKNN)
+    if(impl_ && impl_->rknn)return impl_->rknn->predictDmaInput(input);
+#endif
+    return Status::error(ErrorCode::unsupported,"Native DMA input requires an initialized RKNN FP16 model");
+}
 Status DjiPisFlowAiCoreMlModel::initialize(const std::string& directory,DjiCoreMlComputeUnits units) {
     reset();
     const int policy=static_cast<int>(units);

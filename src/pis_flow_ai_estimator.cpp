@@ -66,7 +66,8 @@ Result<DjiAiFlowFrame> DjiAiFlowEstimator::processPrepared(const DjiAiPreparedIm
         traceEstimator("prepared_seam",prepared.seam[eye].pixels);
     }
 #endif
-    auto predicted = model_.predictImages(prepared.model[0].view(), prepared.model[1].view());
+    auto predicted = prepared.native_model.valid()?model_.predictDmaInput(prepared.native_model):
+        model_.predictImages(prepared.model[0].view(), prepared.model[1].view());
     if (!predicted) return predicted.status();
 #if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
     for(const auto& values:predicted.value().half_bits)traceEstimator("nn_half",values);
@@ -158,6 +159,9 @@ Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::processForRenderer(ConstImage
  if(!rendered){resetTemporalState();return rendered.status();}
  return rendered;
 }
+Result<DjiAiModelDmaInput> DjiAiOverlapStitcher::acquireModelDmaInput(){
+ return estimator_.model_.acquireDmaInput();
+}
 Result<DjiAiFlowFrame> DjiAiOverlapStitcher::estimatePrepared(const DjiAiPreparedImages& images){
  // Do not read compensation state: renderEstimate for the previous frame may
  // be running concurrently. Geometry remains immutable until both stages join.
@@ -169,7 +173,10 @@ Result<DjiAiFlowFrame> DjiAiOverlapStitcher::estimatePrepared(const DjiAiPrepare
   return image.view().validate() && image.format==PixelFormat::bgra8 && image.width==width && image.height==height;
  };
  for(unsigned eye=0;eye<2;++eye){
-  if(!valid(images.model[eye],960,96) || !valid(images.seam[eye],480,48) ||
+  const auto& model=images.model[eye];
+  const bool model_valid=images.native_model.valid()?
+   (!model.width && !model.height && model.pixels.empty()):valid(model,960,96);
+  if(!model_valid || !valid(images.seam[eye],480,48) ||
      !valid(images.motion[eye],flow_width_,flow_height_))
    return Status::error(ErrorCode::invalid_argument,"Prepared AI images differ from the initialized BGRA8 geometry");
  }

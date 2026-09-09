@@ -121,7 +121,7 @@ public:
     Result<DjiAiStitchedOverlap> processForRenderer(ConstImageView first,ConstImageView second,bool use_lsc=false);
     // Inputs must be complete, readable textures on the same Apple device.
     Result<DjiAiStitchedOverlap> processForRenderer(const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc=false);
-    // Advanced CPU-image pipeline: prepared images must come from
+    // Advanced prepared-input pipeline: images must come from
     // prepareDjiAiImages or GpuComputeSession::prepareAiImages using BGRA8
     // overlaps of the initialized render size and the initialized flow grid.
     // They remain immutable through this call.
@@ -134,12 +134,15 @@ public:
     // reset or destruction. After either stage fails, join and reset temporal
     // state before continuing; never continue a partially advanced clip.
     Result<DjiAiFlowFrame> estimatePrepared(const DjiAiPreparedImages& images);
+    // May overlap estimatePrepared, but never initialize/reset/destruction.
+    // For the explicit RKNN GPU input mode only; prepare through the GPU session.
+    Result<DjiAiModelDmaInput> acquireModelDmaInput();
     Result<DjiAiStitchedOverlap> renderEstimate(ConstImageView first,ConstImageView second,
         DjiAiFlowFrame estimate,bool use_lsc=false);
     // Same two-stage ordering/ownership contract, with projected inputs and
     // stitched output resident in the supplied compute session. Only the
     // rendering thread accesses that session; the prediction worker receives
-    // the separately owned prepared CPU images.
+    // separately owned auxiliary CPU images and model images or a DMA input lease.
     Result<DjiAiStitchedComputeOverlap> renderEstimate(GpuComputeSession& session,
         const DjiPanoRectGpuBgra8Pair& images,DjiAiFlowFrame estimate,bool use_lsc=false);
     // Advanced resident pipeline: after current-frame GPU statistics are ready,

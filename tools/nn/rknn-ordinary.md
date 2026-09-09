@@ -162,8 +162,65 @@ libdrm development headers. It writes no images, video, models or tensor dumps.
 Keep its small log; the executable and object file can be removed after use.
 This is an interop/parity result, **not an integrated exporter or a speed gain**.
 The probe uploads synthetic source images and uses `glFinish` to order GPU and
-NPU work. Production integration still needs resident texture input, owned
-buffer leases, asynchronous completion and exporter lifecycle/performance tests.
+NPU work. The separate optional SDK integration below uses resident textures
+and native fences instead of this probe's per-frame `glFinish`.
+
+## Optional resident GLES → RKNN input
+
+`PSK_RKNN_GPU_INPUT=1` enables the SDK's GPU-written input route. It requires
+ordinary source AI, resident GLES images, RKNN FP16 and the DMA exporter;
+`PSK_RKNN_NATIVE_INPUT` must remain unset or `0`. INT8 and incompatible renderer
+configurations return an error. The mode is captured at initialization and is
+**disabled by default**. This removes model-input CPU transfers but has not
+improved complete export time in the measured configuration.
+
+The existing 960×96 RGBA8 model textures retain their quantization, alpha test
+and orientation. GLES packs raw RGB FP16 into RKNN-owned DMA buffers; the model
+keeps its own normalization. The runtime allocates three input pairs (3,317,760
+bytes) once, without host model-input image/tensor buffers in this mode. Preparation
+still returns seam and motion images for the existing CPU temporal algorithm.
+
+`acquireDmaInput()` returns an opaque single-use lease. Pass it to
+`GpuComputeSession::prepareAiImages`, then consume the returned `native_model`
+with `predictDmaInput()` or `DjiAiOverlapStitcher::estimatePrepared`. Acquisition
+may overlap one inference call. Other model calls, initialize, reset and
+destruction remain serialized. Copies retain the same reservation; pool
+exhaustion, repeated preparation/consumption and foreign or reset-model inputs
+are rejected. Host `predict`/`predictImages` calls are unsupported in this mode;
+use a separate model for CPU reference comparisons.
+
+A native fence follows GPU writes and retains allocation owners until completion.
+The inference thread waits on that fence without calling EGL. Input leases also
+retain the originating RKNN context across reset or abandoned preparation.
+The EGL import cache retains allocation fds independently of reservation owners,
+including when the video allocation cache is disabled, so it cannot exhaust the
+model's three-slot pool by retaining old frame reservations.
+Dropping the last input copy waits for its fence, releasing the reservation even
+if a GLES submission queue still owns the completion object.
+
+On Rock 5B, 32 generated resident input pairs matched the regular FP16 output
+bit for bit; seam/motion pixels also matched. Tests cover packed/unpacked small
+image readback, unusual motion grids, video allocation cache on/off, copied
+leases, pool exhaustion/recovery, duplicate operations, foreign models and reset.
+The actual 455-frame AFBC export retained the previous output hash. Interleaved
+full exports averaged **10.922 seconds** with regular input and **11.078 seconds**
+with GPU-written input; the 9.1-second source is still slower than realtime.
+
+```sh
+PSK_RKNN_GPU_INPUT=1 PSK_RKNN_NATIVE_INPUT=0 \
+  PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
+  python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+
+build/linux/pano_test_gles_resident_images \
+  --native-input-only --rknn-model build/ordinary-fp16.rknn
+```
+
+Use `tools/benchmark_export.py` for repeated measurements so temporary videos
+are deleted after hash/metadata checks. Logs and metrics are retained under
+`build/benchmarks/*-rknn-dma-sdk-*`; this is not an original-algorithm precision,
+Main10 output or audio acceptance result.
 
 ## Optional core selection
 

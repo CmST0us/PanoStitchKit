@@ -7,6 +7,7 @@
 #include <vector>
 #include "panostitchkit/status.hpp"
 #include "panostitchkit/flow.hpp"
+#include "panostitchkit/ai_model_dma_input.hpp"
 
 namespace panostitchkit {
 
@@ -70,6 +71,12 @@ public:
     // Already resized 960x96 model images. Applies native alpha/UNORM packing
     // before inference; no resize or Gaussian stage is implied.
     Result<DjiPisFlowAiCoreMlOutput> predictImages(ConstImageView first, ConstImageView second);
+    // Explicit PSK_RKNN_GPU_INPUT=1 mode allocates three native FP16 input pairs
+    // at initialization. Acquire may overlap a predictDmaInput call, but not
+    // initialize/reset/destruction. Pool exhaustion returns an error. Host
+    // predict APIs are unsupported in this mode; use a separate reference model.
+    Result<DjiAiModelDmaInput> acquireDmaInput();
+    Result<DjiPisFlowAiCoreMlOutput> predictDmaInput(const DjiAiModelDmaInput& input);
     void reset() noexcept;
     bool ready() const noexcept;
 private:

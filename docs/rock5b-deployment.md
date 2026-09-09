@@ -23,6 +23,18 @@
 `PSK_GLES_PACK_STATISTICS=0` 可关闭。独立统计/回调和真实 MPP 生命周期通过；
 完整套件仍能复现上述显存问题，现在无需加载 NN 即可触发。详见性能续做记录。
 
+### 可选 GPU → RKNN 模型输入
+
+`PSK_RKNN_GPU_INPUT=1` 已接入普通 RKNN FP16 的 resident GLES / DMA 拼接链。
+GPU 直接把两张 960×96 模型纹理写到 NPU 输入缓冲，保留原 RGBA8 舍入，
+通过 native fence 交给推理线程；三组输入槽按 lease 复用。模型输入不再经
+CPU 读回和打包，运动/接缝小图及模型输出仍供 CPU 算法使用。
+
+该项**默认关闭**，且不能与 `PSK_RKNN_NATIVE_INPUT=1` 或 INT8 同用。
+同份 455 帧 AFBC 快速配置，普通输入两轮平均 10.922 秒，GPU 直写平均
+11.078 秒，成片 hash 相同，但整片未提速。没有以去掉拷贝等同于实时达标。
+接口、测试及显式 TUI 命令见 [RKNN 输入说明](../tools/nn/rknn-ordinary.md#optional-resident-gles--rknn-input)。
+
 ### 历史基线：GPU 图像常驻与 DMA 分配复用
 
 完整 TUI 导出 `/home/flange/test-ai-allocation-full.mp4`：**18.030 秒**，
