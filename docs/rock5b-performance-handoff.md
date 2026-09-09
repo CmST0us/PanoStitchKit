@@ -370,6 +370,48 @@ callback 和真实 MPP 异步 lookahead 也通过。
 
 可考虑在单独前缀构建 Mesa 26.2.2 做同一程序的对照，不覆盖系统驱动；
 版本和归档 hash 来自 [26.2.2 官方发布说明](https://docs.mesa3d.org/relnotes/26.2.2.html)。
-板上有 Ninja 1.11.1，但尚缺 Meson、Bison、Flex 和 libdrm/expat 等开发文件，
-本轮仅检查条件，未安装构建依赖或新驱动。下一步先检查依赖安装方案，再构建
-隔离驱动并对比完整组合测试、样片 hash 与速度；不要将上游修复存在等同于问题已解决。
+上轮仅检查条件：板上有 Ninja 1.11.1，尚缺 Meson、Bison、Flex 和 libdrm/expat
+等开发文件。下文记录本次实际构建和对照；上游修复存在不等于此问题已解决。
+
+### Mesa 26.2.2 隔离对照及清理（2026-09-10）
+
+从官方归档下载 68,533,264 字节的 Mesa 26.2.2 源码，核对 SHA-256：
+`eeb29ca7e56cfaa8e8a79538dcf834e3b18e501c31bef5145e959ea437cc4216`。
+本地传输使用临时目录，板上核对并解包后删除归档。安装构建依赖时仅新增包，
+没有升级或删除已有包；Meson 1.12.0 放在独立 Python venv，LLVM/Clang 18.1.3
+与 LLVM-SPIRV 18.1.8 用于 Panfrost 内部编译器。完整版本清单保存在板上
+`build/mesa-sidecar/dependencies.txt`，Meson 配置在 `build-options.json`。
+
+仅构建 Panfrost Gallium、GLES/EGL、GBM，关闭 Vulkan、GLX、X11/Wayland、
+Rusticl 和测试，Release、无 LTO、Ninja `-j6`。安装前缀为
+`/home/flange/PanoStitchKit/build/mesa-sidecar/runtime`，没有覆盖系统 `/usr`
+驱动。单进程设置 `LD_LIBRARY_PATH=<prefix>/lib` 和
+`__EGL_VENDOR_LIBRARY_FILENAMES=<prefix>/share/glvnd/egl_vendor.d/50_mesa.json`
+选择隔离库。`eglinfo` 确认两边分别是 Mali-G610 上的 Mesa 25.2.8 和 26.2.2。
+运行配置保存在 `build/benchmarks/mesa-env.json`；测试专用 shader cache 上限 128 MB。
+
+**新版未修复复现问题，因此不作为默认运行环境：**
+
+- 同一个 `pano_test_gles_resident_images`，两版均在完整序列后的统计第 0 组
+  （columns=1、1×1）失败，最大码差 255。日志 `mesa-{old,new}-resident.log`。
+- 新版独立统计 10 组和 NN 合并读回 18 组通过；新版 `PAN_MESA_DEBUG=nocache`
+  下完整 resident + RKNN 组合通过，模式与旧版相同。
+- 同轮 455 帧、3840×1920、50 fps、9.1 秒快速路径：新版程序耗时 12.964 秒、
+  墙钟 13.193 秒；旧版 13.162 秒、墙钟 13.395 秒。每版仅一次完整对照，
+  这点差异不能认定为稳定加速，也没有达到实时。
+- 旧版整片 SHA-256 仍是 `ce307b4f...394c62`，自动验证通过。新版整片为
+  `2b3c4e8688f1406c4f39cbba77a0aa3e1cd3ec14038ac1ed2b8597f2d85ffea2`，
+  因与既有输出不同，测速报告明确标记验证失败；新版 50 帧也不同。
+  已检查封装流信息，未对新版进行完整解码或画面精度验收。
+
+结果保存在 `build/benchmarks/<UTC时间>-mesa-*-<唯一后缀>/`，三个临时视频
+共 91,115,564 字节均自动删除。构建结束、安装完成并确认没有编译器运行后，
+删除隔离源码、编译目录和测试 shader cache，共 **594,706,204 字节**。
+清理清单 `build/cleanup/2026-09-10-mesa-sidecar.json` 记录目录文件数、字节数及
+内容摘要；原素材、两份代表成片、RKNN 模型、当前 CLI 和隔离运行库共 19 个
+受保护文件清理前后哈希一致。归档也已删除，无测速临时目录残留。
+
+保留约 53 MB 的隔离运行库、Meson venv 和构建记录，供后续最小复现使用；
+板上可用空间约 17 GB。没有停止 `rkwebscr` 远程桌面服务，系统默认仍用 25.2.8。
+下一步应回到 SDK/内核的最小复现和流水线热点优化，不再把直接升级到 26.2.2
+当作已验证的修复方案。
