@@ -75,15 +75,32 @@ struct Runner {
                         throw std::runtime_error("Model must use the ordinary unquantized FP16 layout");
                     found[slot]=true;
                     if(output)out_index[slot]=index;else {in_index[slot]=index;format[slot]=attr.fmt;input_attr[slot]=attr;}
+                    if(!mode && !output){
+                        rknn_tensor_attr native{};native.index=index;
+                        check(rknn_query(context,RKNN_QUERY_NATIVE_INPUT_ATTR,&native,sizeof(native)),"native input");
+                        std::printf("native_input=%u format=%s type=%s elements=%u size=%u stride_size=%u w_stride=%u shape=",index,
+                            get_format_string(native.fmt),get_type_string(native.type),native.n_elems,native.size,native.size_with_stride,native.w_stride);
+                        for(unsigned dim=0;dim<native.n_dims;++dim)std::printf("%u,",native.dims[dim]);
+                        std::printf("\n");
+                    }
                 }
             }
             for(unsigned eye=0;eye<2;++eye){
                 if(mode>=3) {
                     auto attr=input_attr[eye];
+                    if(mode>=5){
+                        attr={};attr.index=in_index[eye];
+                        check(rknn_query(context,RKNN_QUERY_NATIVE_INPUT_ATTR,&attr,sizeof(attr)),"native binding layout");
+                        const std::array<unsigned,4> shape={1,height,width,3};
+                        if(attr.type!=RKNN_TENSOR_FLOAT16 || attr.n_dims!=4 || !std::equal(shape.begin(),shape.end(),attr.dims) ||
+                           attr.size!=in_count*2 || attr.size_with_stride!=in_count*2)
+                            throw std::runtime_error("Native input geometry/type differs");
+                    }
                     if(attr.fmt!=RKNN_TENSOR_NHWC || (attr.w_stride && attr.w_stride!=width))
                         throw std::runtime_error("Bound probe requires dense NHWC inputs");
-                    attr.type=mode==3?RKNN_TENSOR_UINT8:RKNN_TENSOR_FLOAT32;attr.pass_through=0;
-                    attr.size=in_count*(mode==3?1:4);
+                    attr.type=mode>=5?RKNN_TENSOR_FLOAT16:mode==3?RKNN_TENSOR_UINT8:RKNN_TENSOR_FLOAT32;
+                    attr.pass_through=mode>=5;
+                    attr.size=in_count*(mode>=5?2:mode==3?1:4);
                     bound[eye]=rknn_create_mem(context,std::max(attr.size,attr.size_with_stride));
                     if(!bound[eye] || !bound[eye]->virt_addr)throw std::runtime_error("Input memory allocation failed");
                     check(rknn_set_io_mem(context,bound[eye],&attr),"bind input memory");
@@ -93,14 +110,19 @@ struct Runner {
         } catch(...) {for(auto* mem:bound)if(mem)rknn_destroy_mem(context,mem);rknn_destroy(context);initialized=false;throw;}
     }
     ~Runner(){if(initialized){for(auto* mem:bound)if(mem)rknn_destroy_mem(context,mem);rknn_destroy(context);}}
-    const char* name()const{const char* names[]={"fp32","uint8","fp16","bound_uint8","bound_fp32"};return names[mode];}
-    unsigned kind()const{return mode==3?1:mode==4?0:mode;}
+    const char* name()const{const char* names[]={"fp32","uint8","fp16","bound_uint8","bound_fp32","native_linear","native_staged_half","native_raw_half"};return names[mode];}
+    unsigned kind()const{return mode>=5?2:mode==3?1:mode==4?0:mode;}
     template<unsigned kind> void pack(const Samples& source) {
         static const auto lut=[] {std::array<float,256> a{};for(unsigned i=0;i<256;++i)a[i]=(float(i)/255.f)*255.f;return a;}();
         static const auto half=[] {std::array<std::uint16_t,256> a{};for(unsigned i=0;i<256;++i)a[i]=panostitchkit::encodeIeee754Binary16(float(i));return a;}();
+        // The board-local ordinary graph starts with Mul(0.007843017578125)
+        // then Sub(1). Compare fused float normalization and staged half.
+        static const auto linear=[] {std::array<std::uint16_t,256> a{};for(unsigned i=0;i<256;++i)a[i]=panostitchkit::encodeIeee754Binary16(float(i)*0.007843017578125f-1.f);return a;}();
+        static const auto staged=[] {std::array<std::uint16_t,256> a{};for(unsigned i=0;i<256;++i)a[i]=panostitchkit::encodeIeee754Binary16(panostitchkit::decodeIeee754Binary16(panostitchkit::encodeIeee754Binary16(float(i)*0.007843017578125f))-1.f);return a;}();
         for(unsigned eye=0;eye<2;++eye){
-            auto* target=[&](){if constexpr(kind==0)return bound[eye]?static_cast<float*>(bound[eye]->virt_addr):floats[eye].data();else if constexpr(kind==1)return bound[eye]?static_cast<std::uint8_t*>(bound[eye]->virt_addr):bytes[eye].data();else return halves[eye].data();}();
-            const auto convert=[&](unsigned value){if constexpr(kind==0)return lut[value];else if constexpr(kind==1)return std::uint8_t(value);else return half[value];};
+            auto* target=[&](){if constexpr(kind==0)return bound[eye]?static_cast<float*>(bound[eye]->virt_addr):floats[eye].data();else if constexpr(kind==1)return bound[eye]?static_cast<std::uint8_t*>(bound[eye]->virt_addr):bytes[eye].data();else return bound[eye]?static_cast<std::uint16_t*>(bound[eye]->virt_addr):halves[eye].data();}();
+            const auto& half_lut=mode==5?linear:mode==6?staged:half;
+            const auto convert=[&](unsigned value){if constexpr(kind==0)return lut[value];else if constexpr(kind==1)return std::uint8_t(value);else return half_lut[value];};
             const bool nhwc=format[eye]==RKNN_TENSOR_NHWC;
             const unsigned pixel_stride=nhwc?3:1,channel_stride=nhwc?1:plane,red=source.bgra?2:0;
             for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
@@ -149,8 +171,8 @@ int main(int argc,char** argv)try {
     const std::vector<char> model((std::istreambuf_iterator<char>(stream)),{});
     if(model.empty() || model.size()>256U*1024*1024)throw std::runtime_error("Invalid model size");
     for(unsigned byte=0;byte<256;++byte)if((float(byte)/255.f)*255.f!=float(byte))throw std::runtime_error("UNORM LUT differs from integer bytes");
-    std::array<std::unique_ptr<Runner>,5> modes;
-    std::array<bool,5> supported{true,true,true,true,true},equal{true,true,true,true,true};
+    std::array<std::unique_ptr<Runner>,8> modes;
+    std::array<bool,8> supported{true,true,true,true,true,true,true,true},equal{true,true,true,true,true,true,true,true};
     for(unsigned i=0;i<modes.size();++i){
         try {modes[i]=std::make_unique<Runner>(model,i);}
         catch(const std::exception& e){if(!i)throw;supported[i]=false;std::printf("mode_index=%u init_supported=0 error=%s\n",i,e.what());}
@@ -165,7 +187,7 @@ int main(int argc,char** argv)try {
             std::printf("trial=%u mode=%s different_half=%zu compared_half=%u bgra=%d alpha_mask=%d\n",trial,modes[mode]->name(),different,out_count*2,source.bgra,trial>=4);
         }
     }
-    const Samples source(7);std::array<Timing,5> totals{};
+    const Samples source(7);std::array<Timing,8> totals{};
     for(unsigned iteration=0;iteration<24;++iteration)for(unsigned pass=0;pass<modes.size();++pass){
         const auto mode=(iteration+pass)%modes.size();if(!supported[mode])continue;
         const auto t=modes[mode]->run(source);if(iteration<4)continue;

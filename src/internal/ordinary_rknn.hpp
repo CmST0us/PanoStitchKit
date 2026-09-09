@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -29,7 +30,13 @@ class OrdinaryRknnModel {
         std::array<std::uint32_t,2> input_index{},output_index{};
         std::array<rknn_tensor_format,2> input_format{};
         std::array<std::vector<float>,2> input_host;
-        ~Context(){if(initialized)rknn_destroy(handle);}
+        std::array<rknn_tensor_attr,2> native_attr{};
+        std::array<rknn_tensor_mem*,2> native_input{};
+        bool native_images=false;
+        ~Context(){if(initialized){
+            for(auto* input:native_input)if(input)rknn_destroy_mem(handle,input);
+            rknn_destroy(handle);
+        }}
     };
     std::unique_ptr<Context> context_;
     static Status failure(const char* operation,int code){
@@ -68,6 +75,29 @@ class OrdinaryRknnModel {
         }
         return Status::success();
     }
+    static Status initializeNativeInputs(Context& context){
+        for(unsigned slot=0;slot<2;++slot){
+            auto& attr=context.native_attr[slot];attr.index=context.input_index[slot];
+            int code=rknn_query(context.handle,RKNN_QUERY_NATIVE_INPUT_ATTR,&attr,sizeof(attr));
+            if(code!=RKNN_SUCC)return failure("native input query",code);
+            const std::array<std::uint32_t,4> shape{1,96,960,3};
+            const bool identity=attr.qnt_type==RKNN_TENSOR_QNT_NONE ||
+                (attr.qnt_type==RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && attr.zp==0 && attr.scale==1.f);
+            if(attr.index!=context.input_index[slot] || !std::memchr(attr.name,0,sizeof(attr.name)) ||
+               std::strcmp(attr.name,slot?"in1":"in0") || attr.fmt!=RKNN_TENSOR_NHWC || attr.type!=RKNN_TENSOR_FLOAT16 ||
+               !identity || attr.n_dims!=4 || !std::equal(shape.begin(),shape.end(),attr.dims) || attr.n_elems!=input_elements ||
+               attr.size!=input_elements*2 || attr.size_with_stride!=input_elements*2 ||
+               (attr.w_stride && attr.w_stride!=960) || (attr.h_stride && attr.h_stride!=96))
+                return Status::error(ErrorCode::unsupported,"Native ordinary input requires dense, unquantized NHWC FP16 tensors");
+            attr.pass_through=1;
+            auto*& memory=context.native_input[slot];
+            memory=rknn_create_mem(context.handle,attr.size_with_stride);
+            if(!memory || !memory->virt_addr || memory->size<attr.size_with_stride)
+                return Status::error(ErrorCode::io_error,"Cannot allocate native RKNN input memory");
+        }
+        context.native_images=true;
+        return Status::success();
+    }
 public:
     bool ready() const noexcept{return bool(context_);}
     void reset() noexcept{context_.reset();}
@@ -103,8 +133,13 @@ public:
                 return Status::error(ErrorCode::invalid_format,"Ordinary RKNN model must have two inputs and two outputs");
             for(bool output:{false,true}){auto status=validateTensors(*candidate,output);if(!status)return status;}
             for(auto& host:candidate->input_host)host.resize(input_elements);
-            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=0_1_2 model_io=fp16 host_input=fp32 host_output=fp16 input_format=%s/%s\n",
+            const char* native=std::getenv("PSK_RKNN_NATIVE_INPUT");
+            if(native && !std::strcmp(native,"1")){
+                auto status=initializeNativeInputs(*candidate);if(!status)return status;
+            }
+            std::fprintf(stderr,"nn_runtime=RKNN api=%.*s driver=%.*s core_mask=0_1_2 model_io=fp16 image_input=%s generic_input=fp32 host_output=fp16 input_format=%s/%s\n",
                          int(sizeof(version.api_version)),version.api_version,int(sizeof(version.drv_version)),version.drv_version,
+                         candidate->native_images?"native_fp16_bound":"fp32",
                          get_format_string(candidate->input_format[0]),get_format_string(candidate->input_format[1]));
             context_=std::move(candidate);
             return Status::success();
@@ -139,7 +174,7 @@ public:
                 input.buf=target;
             }
         }
-        return infer(inputs);
+        return infer(&inputs);
     }
     Result<DjiPisFlowAiCoreMlOutput> predictImages(ConstImageView first,ConstImageView second){
         if(!ready())return Status::error(ErrorCode::invalid_argument,"Ordinary RKNN model is not initialized");
@@ -151,6 +186,7 @@ public:
                (image.format!=PixelFormat::rgba8&&image.format!=PixelFormat::bgra8))
                 return Status::error(ErrorCode::invalid_argument,"Model packing requires a 960x96 RGBA8/BGRA8 image");
         }
+        if(context_->native_images)return predictNativeImages(images);
         // Preserve the existing UNORM8 read followed by scaling, including
         // each float rounding boundary. Cache the 256 possible results rather
         // than recomputing them for every pixel in every frame.
@@ -186,14 +222,48 @@ public:
             // Keep the compiled model's fused input normalization enabled.
             input.pass_through=0;input.type=RKNN_TENSOR_FLOAT32;input.fmt=context.input_format[slot];
         }
-        return infer(inputs);
+        return infer(&inputs);
     }
 private:
-    Result<DjiPisFlowAiCoreMlOutput> infer(std::array<rknn_input,2>& inputs){
+    Result<DjiPisFlowAiCoreMlOutput> predictNativeImages(const std::array<ConstImageView,2>& images){
+        static const auto unorm_half=[] {
+            std::array<std::uint16_t,256> table{};
+            for(unsigned byte=0;byte<table.size();++byte)
+                table[byte]=encodeIeee754Binary16((float(byte)/255.f)*255.f);
+            return table;
+        }();
         auto& context=*context_;
-        int code=rknn_inputs_set(context.handle,inputs.size(),inputs.data());
-        if(code!=RKNN_SUCC)return failure("input transfer",code);
-        code=rknn_run(context.handle,nullptr);
+        for(unsigned slot=0;slot<2;++slot){
+            const auto& image=images[slot];const unsigned red=image.format==PixelFormat::bgra8?2:0;
+            auto* target=static_cast<std::uint16_t*>(context.native_input[slot]->virt_addr);
+            for(std::size_t y=0;y<96;++y){
+                const auto* row=image.data+y*image.row_stride;
+                for(std::size_t x=0;x<960;++x){
+                    const auto* pixel=row+x*4;auto* packed=target+(y*960+x)*3;
+                    const bool valid=pixel[3]>127;
+                    packed[0]=unorm_half[valid?pixel[red]:0];
+                    packed[1]=unorm_half[valid?pixel[1]:0];
+                    packed[2]=unorm_half[valid?pixel[2-red]:0];
+                }
+            }
+            // Bind on every native image call so alternating the generic
+            // float API cannot leave this prediction using another buffer.
+            int code=rknn_set_io_mem(context.handle,context.native_input[slot],&context.native_attr[slot]);
+            if(code!=RKNN_SUCC)return failure("native input binding",code);
+            code=rknn_mem_sync(context.handle,context.native_input[slot],RKNN_MEMORY_SYNC_TO_DEVICE);
+            if(code!=RKNN_SUCC)return failure("native input cache sync",code);
+        }
+        // Raw [0,255] half values: keep the compiled graph's normalization.
+        // This skips runtime input conversion, not the model's arithmetic.
+        return infer(nullptr);
+    }
+    Result<DjiPisFlowAiCoreMlOutput> infer(std::array<rknn_input,2>* inputs){
+        auto& context=*context_;
+        if(inputs){
+            int code=rknn_inputs_set(context.handle,inputs->size(),inputs->data());
+            if(code!=RKNN_SUCC)return failure("input transfer",code);
+        }
+        int code=rknn_run(context.handle,nullptr);
         if(code!=RKNN_SUCC)return failure("synchronous execution",code);
         DjiPisFlowAiCoreMlOutput result;
         std::array<rknn_output,2> outputs{};
