@@ -412,6 +412,19 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
         # Generated images only; manually run on GLES + DMA-heap hardware.
         add_executable(pano_test_gles_resident_images tools/test_gles_resident_images.cpp)
         target_link_libraries(pano_test_gles_resident_images PRIVATE PanoStitchKit::panostitchkit)
+        # Optional generated-input port probe; SDK itself loads GLES dynamically.
+        find_path(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR EGL/egl.h)
+        find_path(PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR GLES3/gl31.h)
+        find_library(PANOSTITCHKIT_PROBE_EGL_LIBRARY EGL)
+        find_library(PANOSTITCHKIT_PROBE_GLES_LIBRARY GLESv2)
+        if(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR
+           AND PANOSTITCHKIT_PROBE_EGL_LIBRARY AND PANOSTITCHKIT_PROBE_GLES_LIBRARY)
+            add_executable(pano_probe_gles_edge_statistics EXCLUDE_FROM_ALL tools/probe_gles_edge_statistics.cpp)
+            target_include_directories(pano_probe_gles_edge_statistics PRIVATE
+                "${PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR}" "${PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR}")
+            target_link_libraries(pano_probe_gles_edge_statistics PRIVATE PanoStitchKit::panostitchkit
+                "${PANOSTITCHKIT_PROBE_EGL_LIBRARY}" "${PANOSTITCHKIT_PROBE_GLES_LIBRARY}")
+        endif()
         if((PANOSTITCHKIT_RGA_INCLUDE_DIR AND PANOSTITCHKIT_RGA_LIBRARY)
            OR (PANOSTITCHKIT_MPP_INCLUDE_DIR AND PANOSTITCHKIT_MPP_LIBRARY))
             if(PANOSTITCHKIT_RGA_INCLUDE_DIR AND PANOSTITCHKIT_RGA_LIBRARY)
@@ -420,12 +433,7 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
                 target_include_directories(pano_benchmark_rga_buffers PRIVATE "${PANOSTITCHKIT_RGA_INCLUDE_DIR}")
                 target_link_libraries(pano_benchmark_rga_buffers PRIVATE PanoStitchKit::panostitchkit "${PANOSTITCHKIT_RGA_LIBRARY}")
             endif()
-            # Optional manual capability probe; SDK itself loads GLES dynamically.
-            find_path(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR EGL/egl.h)
-            find_path(PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR GLES3/gl31.h)
             find_path(PANOSTITCHKIT_PROBE_DRM_INCLUDE_DIR drm_fourcc.h PATH_SUFFIXES libdrm)
-            find_library(PANOSTITCHKIT_PROBE_EGL_LIBRARY EGL)
-            find_library(PANOSTITCHKIT_PROBE_GLES_LIBRARY GLESv2)
             if(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR
                AND PANOSTITCHKIT_PROBE_DRM_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_EGL_LIBRARY
                AND PANOSTITCHKIT_PROBE_GLES_LIBRARY)
