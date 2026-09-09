@@ -1297,3 +1297,23 @@ reset 和全片性能。当前探针上传生成图像，使用 glFinish 建立 
 或 `.panostitch-*` 残留。原始素材、模型、代表成片、研究源码及既有构建目录保留，
 两项用户录屏服务仍运行，板上可用约 18.68 GB。实时、Main10 输出、音频、原版
 1:1 精度及前述 Mesa 完整组合用例问题仍未完成。
+
+### 重复中间产物补清（2026-09-10）
+
+再次核对本地和 Rock 5B，没有测速 `.work-*` 或 TUI `.panostitch-*` 残留。
+删除前逐项比较大小及 SHA-256，并检查无打开句柄；本次删除：
+
+- 本地 `compblend-math48-asan.bin`、`correct-math54-asan.bin`、
+  `seam-math48-asan.bin`，共 283,817,024 字节。对应 `*-board.bin` 内容完全
+  相同且继续保留；原始 Metal 捕获、历史构建及研究源码保留。
+- 板上 `build/rknn-packages/dependencies/` 下重复的 RKNN Toolkit 2.3.2 wheel，
+  36,415,792 字节。内容相同的顶层 wheel、其余离线依赖及已安装环境保留。
+
+合计删除文件逻辑大小 320,232,816 字节，不将其等同于文件系统立即回收量。
+两份清单为 `build/cleanup/2026-09-10-duplicate-local-outputs.json` 和
+`2026-09-10-duplicate-wheel.json`，均同步到两端。板上原 OSV、FP16/INT8 模型
+及代表成片再次通过 hash 检查，两项用户录屏服务仍运行，可用约 18.72 GB。
+
+后续每轮实验继续用 `tools/benchmark_export.py` 管理测速视频；独立探针的
+可重建程序和目标文件在验证完成、进程退出后清理。只保留小体积日志、参数、
+hash、汇总及需要继续使用的对照数据，传输优先直接同步明确文件，避免新增归档。
