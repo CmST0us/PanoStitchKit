@@ -31,6 +31,14 @@ public:
         const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no resident image overlap");
     }
+    virtual Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,
+        const FlowField&,float,float,std::size_t,std::size_t,std::size_t) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no split overlap preparation");
+    }
+    virtual Result<GpuBgra8Frame> aiBlendOverlapGpu(const GpuAiOverlapPreparation&,
+        const std::vector<std::int32_t>&,const DjiAiCompensationRenderFrame&,std::int32_t) {
+        return Status::error(ErrorCode::unsupported,"GPU backend has no split overlap blend");
+    }
     // GLES implementation backs non-Apple preparation; other backends may reject.
     virtual Result<std::array<Image,2>> aiResample(ConstImageView,ConstImageView,std::size_t,std::size_t,DjiAiImageResampling) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no AI resampling implementation");

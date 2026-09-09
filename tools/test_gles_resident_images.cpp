@@ -1,6 +1,9 @@
-// Manual GLES + Rockchip DMA-heap regression. All images, masks and flows are
-// generated here: no OSV, calibration package, NN model or captured fixture.
+// Manual GLES + Rockchip DMA-heap regression. All input images and masks are
+// generated here: no OSV, calibration package or captured fixture. The default
+// checks generate flows too; optional callback checks use a caller-owned RKNN
+// model already present on the machine, never bundled in this tool.
 #include "panostitchkit/gpu_compute.hpp"
+#include "panostitchkit/pis_flow_ai_pipeline.hpp"
 #include "panostitchkit/pis_flow_ai_warp.hpp"
 #include "panostitchkit/rga_video.hpp"
 #include "../src/internal/ai_gpu_overlap.hpp"
@@ -15,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
@@ -185,6 +189,261 @@ void compareBounds(const DjiWarpedMaskBoundaries& a,const DjiWarpedMaskBoundarie
 void expectRejected(const Status& status,const GpuComputeSession& session,const char* name) {
     require(!status && status.code==ErrorCode::invalid_argument,std::string(name)+": expected invalid_argument");
     require(session.state()==GpuComputeSessionState::ready,std::string(name)+": poisoned a usable session");
+}
+
+void noSplitTransfers(const GpuComputeSession& session,const char* name) {
+    noImplicitTransfers(session,name);
+    require(!session.transferCounters().explicit_bgra8_readback_count,
+        std::string(name)+": split overlap hid an explicit readback");
+}
+std::array<Image,2> readWarped(GpuComputeSession& session,const GpuAiOverlapPreparation& preparation) {
+    std::array<Image,2> out;
+    for(unsigned eye=0;eye<2;++eye) {
+        const auto& image=preparation.warped[eye];
+        require(image.valid() && image.width()==width && image.height()==rows,"Invalid leased warp geometry");
+        out[eye]=take(session.readBgra8Frame(image));
+    }
+    return out;
+}
+void compareImages(const std::array<Image,2>& expected,const std::array<Image,2>& actual,const char* name) {
+    for(unsigned eye=0;eye<2;++eye)compare(expected[eye],actual[eye],0,std::string(name)+" eye "+std::to_string(eye));
+}
+void compareCompensation(const DjiAiCompensationRenderFrame& a,const DjiAiCompensationRenderFrame& b) {
+    require(a.parameters.vertical_alpha==b.parameters.vertical_alpha &&
+        a.parameters.horizontal_factors==b.parameters.horizontal_factors &&
+        a.parameters.edge_gains==b.parameters.edge_gains,"Split compensation render parameters differ");
+    const auto payload=[](const DjiPisFlowAiSepCpstPayload& p) {
+        return std::tie(p.valid,p.factor_width,p.ext_alpha_h,p.edge_ext_alpha_h,p.y00,p.cr00,p.cb00,p.y01,p.cr01,p.cb01,
+            p.alpha00,p.alpha01,p.mean_gray00,p.mean_gray01,p.edge_y_00,p.edge_cr_00,p.edge_cb_00,
+            p.edge_y_01,p.edge_cr_01,p.edge_cb_01,p.edge_alpha_00,p.edge_alpha_01);
+    };
+    require(payload(a.cylinder_cpst)==payload(b.cylinder_cpst),"Split compensation Cylinder payload differs");
+}
+
+void splitOverlap(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
+    const std::array<const MappedDma*,2>& masters,const std::array<const MappedDma*,2>& slaves) {
+    GpuComputeSession session,reference,foreign;initialize(session);initialize(reference);initialize(foreign);
+    DjiAiCompensationAnalyzer analyzer,legacy;check(analyzer.initialize(width,rows));check(legacy.initialize(width,rows));
+    std::array<DjiPanoRectGpuBgra8Pair,2> pairs,referencePairs;
+    for(unsigned frame=0;frame<2;++frame) {
+        pairs[frame]=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+            masters[frame]->image,slaves[frame]->image));
+        referencePairs[frame]=take(reference.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+            masters[frame]->image,slaves[frame]->image));
+    }
+    const auto sw=analyzer.statisticsWidth(),sh=analyzer.statisticsHeight(),roi=analyzer.roiHeight();
+    const auto prepare=[&](const DjiPanoRectGpuBgra8Pair& pair,unsigned frame) {
+        return session.prepareAiOverlap(pair,flow(frame!=0),2.f,float(rows)/48.f,sw,sh,roi);
+    };
+    std::array<GpuAiOverlapPreparation,2> prepared;
+    std::array<std::array<Image,2>,2> snapshots,statistics;
+    prepared[0]=take(prepare(pairs[0],0));
+    noSplitTransfers(session,"split Pano/prepare");
+    snapshots[0]=readWarped(session,prepared[0]);statistics[0]=prepared[0].statistics;
+    for(const auto& image:statistics[0])require(image.width==sw && image.height==sh && image.format==PixelFormat::bgra8,
+        "Split statistics geometry or channel format differs");
+    // There is still a free warp slot, so each rejection exercises its own
+    // parameter check rather than just returning pool exhaustion.
+    expectRejected(session.prepareAiOverlap(pairs[1],flow(true),2.f,float(rows)/48.f,0,sh,roi).status(),session,"zero statistics width");
+    expectRejected(session.prepareAiOverlap(pairs[1],flow(true),2.f,float(rows)/48.f,sw,sh,rows+1).status(),session,"oversized statistics ROI");
+    expectRejected(session.prepareAiOverlap(pairs[1],flow(true),std::numeric_limits<float>::quiet_NaN(),1.f,sw,sh,roi).status(),
+        session,"nonfinite split warp scale");
+    expectRejected(foreign.prepareAiOverlap(pairs[0],flow(false),2.f,float(rows)/48.f,sw,sh,roi).status(),foreign,"foreign split preparation");
+    compareImages(snapshots[0],readWarped(session,prepared[0]),"current warp after bad preparation");
+    session.resetTransferCounters();
+    // Exercise the real lookahead gap too: next Pano and NN preparation use
+    // the same GLES session before the current frame is blended.
+    pairs[1]={};
+    pairs[1]=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+        masters[1]->image,slaves[1]->image));
+    take(session.prepareAiImages(pairs[1],480,48));
+    prepared[1]=take(prepare(pairs[1],1));
+    noSplitTransfers(session,"next frame preparation while current warp is live");
+    compareImages(snapshots[0],readWarped(session,prepared[0]),"current warp after next preparation");
+    compareImages(statistics[0],prepared[0].statistics,"current statistics after next preparation");
+    snapshots[1]=readWarped(session,prepared[1]);statistics[1]=prepared[1].statistics;
+    require(snapshots[0][0].pixels!=snapshots[1][0].pixels,"Split warp pattern cannot detect slot overwrite");
+    require(analyzer.frameCount()==0,"GPU preparation advanced CPU compensation history");
+    expectRejected(prepare(pairs[0],0).status(),session,"two live warp pairs exhaust the fixed pool");
+    for(unsigned frame=0;frame<2;++frame)compareImages(snapshots[frame],readWarped(session,prepared[frame]),"warp after pool exhaustion");
+
+    auto candidate=analyzer;
+    const auto firstCompensation=take(candidate.processStatisticsForRender(statistics[0][0].view(),statistics[0][1].view()));
+    const auto rejectBlend=[&](const GpuAiOverlapPreparation& input,const std::vector<std::int32_t>& path,
+        const DjiAiCompensationRenderFrame& compensation,int device,const char* name) {
+        const auto failed=session.blendAiOverlap(input,path,compensation,device);
+        require(!failed && (failed.status().code==ErrorCode::invalid_argument || failed.status().code==ErrorCode::out_of_bounds),
+            std::string(name)+": invalid split blend was accepted or misclassified");
+        require(session.state()==GpuComputeSessionState::ready,std::string(name)+": poisoned the session");
+        compareImages(snapshots[0],readWarped(session,prepared[0]),name);
+    };
+    rejectBlend(prepared[0],{},firstCompensation,2,"short split seam");
+    auto badSeam=seam();badSeam[17]=rows;
+    rejectBlend(prepared[0],badSeam,firstCompensation,2,"out-of-range split seam");
+    rejectBlend(prepared[0],seam(),firstCompensation,0,"invalid split device");
+    auto bad=prepared[0];bad.boundaries.imageL_last_valid_row.pop_back();
+    rejectBlend(bad,seam(),firstCompensation,2,"short split boundaries");
+    bad=prepared[0];bad.warped={pairs[0].upper,pairs[0].lower};
+    rejectBlend(bad,seam(),firstCompensation,2,"Pano handles used as warped images");
+    bad=prepared[0];std::swap(bad.warped[0],bad.warped[1]);
+    rejectBlend(bad,seam(),firstCompensation,2,"reversed split warp eyes");
+    bad=prepared[0];bad.warped[1]=prepared[1].warped[1];
+    rejectBlend(bad,seam(),firstCompensation,2,"mixed split warp owners");
+    bad={};
+    auto badCompensation=firstCompensation;badCompensation.parameters.vertical_alpha[0].clear();
+    rejectBlend(prepared[0],seam(),badCompensation,2,"short split compensation");
+    badCompensation=firstCompensation;badCompensation.parameters.horizontal_factors[1][0]=std::numeric_limits<float>::infinity();
+    rejectBlend(prepared[0],seam(),badCompensation,2,"nonfinite split compensation");
+    expectRejected(foreign.blendAiOverlap(prepared[0],seam(),firstCompensation,2).status(),foreign,"foreign split blend");
+    require(analyzer.frameCount()==0,"Rejected split blend committed caller compensation history");
+
+    std::array<GpuBgra8Frame,2> blended;
+    std::array<Image,2> blendSnapshots;
+    std::array<DjiAiCompensationRenderFrame,2> compensation;
+    for(unsigned frame=0;frame<2;++frame) {
+        const int device=frame?1:2;
+        candidate=analyzer;
+        auto ownedStatistics=std::move(prepared[frame].statistics);
+        prepared[frame].statistics={}; // Same ownership boundary as the CPU worker.
+        compensation[frame]=take(candidate.processStatisticsForRender(ownedStatistics[0].view(),ownedStatistics[1].view()));
+        session.resetTransferCounters();
+        blended[frame]=take(session.blendAiOverlap(prepared[frame],seam(),compensation[frame],device));
+        noSplitTransfers(session,"split CPU analysis/blend");
+        analyzer=std::move(candidate); // Commit only after the output succeeded.
+        auto expected=take(reference.renderAiOverlap(referencePairs[frame],flow(frame!=0),seam(),2.f,float(rows)/48.f,legacy,device));
+        compareBounds(expected.boundaries,prepared[frame].boundaries);
+        compareCompensation(expected.compensation,compensation[frame]);
+        blendSnapshots[frame]=take(session.readBgra8Frame(blended[frame]));
+        const auto maximum=compare(take(reference.readBgra8Frame(expected.image)),blendSnapshots[frame],0,"split vs synchronous overlap");
+        require(analyzer.frameCount()==frame+1 && legacy.frameCount()==frame+1,"Split analyzer frame order differs");
+        compareImages(statistics[frame],ownedStatistics,"owned statistics after split CPU analysis");
+        std::cout<<"split_frame="<<frame<<" synchronous_max="<<maximum<<" pano_readbacks=0 seam_uploads=0 explicit_readbacks=0\n";
+    }
+    compare(blendSnapshots[0],take(session.readBgra8Frame(blended[0])),0,"current split blend after next blend");
+    auto oneEye=prepared[1].warped[1];prepared[1]={};
+    expectRejected(prepare(pairs[1],1).status(),session,"one live warp eye keeps its pair leased");
+    compare(snapshots[1][1],take(session.readBgra8Frame(oneEye)),0,"remaining warp eye after rejected reuse");
+    oneEye={};session.resetTransferCounters();prepared[1]=take(prepare(pairs[1],1));
+    noSplitTransfers(session,"released split warp slot reuse");
+    compareImages(snapshots[1],readWarped(session,prepared[1]),"released split warp slot reuse");
+    compareImages(snapshots[0],readWarped(session,prepared[0]),"current warp after slot reuse");
+    compare(blendSnapshots[0],take(session.readBgra8Frame(blended[0])),0,"live split blend after warp reuse");
+    auto stale=prepared[0];session.reset();
+    require(!stale.warped[0].valid() && !stale.warped[1].valid(),"Reset left split warp handles valid");
+    initialize(session);
+    expectRejected(session.blendAiOverlap(stale,seam(),compensation[0],2).status(),session,"stale split blend");
+    expectRejected(prepare(pairs[0],0).status(),session,"stale split source Pano");
+    const auto fresh=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,masters[0]->image,slaves[0]->image));
+    const auto freshPreparation=take(prepare(fresh,0));
+    const auto freshBlend=take(session.blendAiOverlap(freshPreparation,seam(),compensation[0],2));
+    noSplitTransfers(session,"new epoch split render after stale rejection");
+    compare(blendSnapshots[0],take(session.readBgra8Frame(freshBlend)),0,"new epoch split replay");
+    std::cout<<"passed=split_overlap_next_prepare_warp_pool_validation_epoch\n";
+}
+
+void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
+    const std::array<const MappedDma*,2>& masters,const std::array<const MappedDma*,2>& slaves) {
+    GpuComputeSession session,reference;initialize(session);initialize(reference);
+    DjiAiOverlapStitcher asynchronous,synchronous;
+    const auto initializeModel=[&](DjiAiOverlapStitcher& stitcher) {
+        check(stitcher.initialize(model,DjiCoreMlComputeUnits::all,480,48,width,rows,2,0,DjiAiInferenceBackend::rknn_fp16));
+        require(stitcher.ready() && stitcher.frameCount()==0,"Callback fixture did not initialize a fresh RKNN stitcher");
+    };
+    initializeModel(synchronous);
+    std::array<DjiPanoRectGpuBgra8Pair,2> pairs;
+    std::array<DjiAiPreparedImages,2> inputs;
+    std::array<DjiAiStitchedComputeOverlap,2> expected;
+    std::array<Image,2> expectedPixels;
+    for(unsigned frame=0;frame<2;++frame) {
+        const auto pair=take(reference.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+            masters[frame]->image,slaves[frame]->image));
+        const auto prepared=take(reference.prepareAiImages(pair,480,48));
+        const auto estimate=take(synchronous.estimatePrepared(prepared));
+        expected[frame]=take(synchronous.renderEstimate(reference,pair,estimate));
+        noImplicitTransfers(reference,"synchronous callback reference");
+        expectedPixels[frame]=take(reference.readBgra8Frame(expected[frame].image));
+    }
+    require(synchronous.frameCount()==2,"Synchronous callback reference did not advance twice");
+    const auto resetClip=[&] {
+        // Every previous API call has returned or unwound. Destroy the model
+        // and analyzer immediately to expose a missing join or borrowed state.
+        asynchronous.reset();
+        require(!asynchronous.ready() && asynchronous.frameCount()==0,"Callback reset retained stitcher state");
+        session.reset();
+        require(!pairs[0].upper.valid() && !pairs[1].upper.valid(),"Callback reset retained a live GPU epoch");
+        pairs={};inputs={};initialize(session);initializeModel(asynchronous);
+        for(unsigned frame=0;frame<2;++frame)
+            pairs[frame]=take(session.renderPanoRectDmaBufGpuRows(geometry,mask,width,fullHeight,firstRow,rows,
+                masters[frame]->image,slaves[frame]->image));
+        inputs[0]=take(session.prepareAiImages(pairs[0],480,48));
+        noSplitTransfers(session,"callback reset and fresh preparation");
+    };
+    const auto prepareNext=[&](unsigned frame,unsigned& calls)->Status {
+        ++calls;
+        // This is deliberately the SAME session used by the render method.
+        // Holding the session mutex across this callback would deadlock here.
+        auto prepared=session.prepareAiImages(pairs[1-frame],480,48);
+        if(!prepared)return prepared.status();
+        inputs[1-frame]=std::move(prepared).value();
+        return Status::success();
+    };
+    const auto checkOutput=[&](unsigned frame,const DjiAiStitchedComputeOverlap& result) {
+        require(result.estimate.render_seam==expected[frame].estimate.render_seam &&
+            result.estimate.flow.width==expected[frame].estimate.flow.width &&
+            result.estimate.flow.height==expected[frame].estimate.flow.height &&
+            result.estimate.flow.row_stride==expected[frame].estimate.flow.row_stride &&
+            result.estimate.flow.values==expected[frame].estimate.flow.values,
+            "Callback RKNN/temporal estimate differs from the synchronous input sequence");
+        compareBounds(expected[frame].boundaries,result.boundaries);
+        compareCompensation(expected[frame].compensation,result.compensation);
+        noSplitTransfers(session,"successful compensation callback");
+        compare(expectedPixels[frame],take(session.readBgra8Frame(result.image)),0,"callback vs synchronous output");
+        require(asynchronous.ready() && asynchronous.frameCount()==frame+1,"Successful callback advanced compensation incorrectly");
+    };
+    const auto successfulFrame=[&](unsigned frame) {
+        auto estimate=take(asynchronous.estimatePrepared(inputs[frame]));
+        session.resetTransferCounters();unsigned calls=0;
+        const auto result=take(asynchronous.renderEstimateWhilePreparing(session,pairs[frame],std::move(estimate),
+            [&]{return prepareNext(frame,calls);}));
+        require(calls==1,"Successful callback did not run exactly once");
+        checkOutput(frame,result);
+    };
+    struct InjectedCallbackException : std::runtime_error {
+        InjectedCallbackException():std::runtime_error("synthetic next-preparation exception"){}
+    };
+    for(unsigned failure=0;failure<2;++failure) {
+        resetClip();successfulFrame(0);
+        auto estimate=take(asynchronous.estimatePrepared(inputs[1]));
+        session.resetTransferCounters();unsigned calls=0;
+        if(!failure) {
+            const auto result=asynchronous.renderEstimateWhilePreparing(session,pairs[1],std::move(estimate),[&]() -> Status {
+                check(prepareNext(1,calls));
+                return Status::error(ErrorCode::io_error,"synthetic next-preparation status");
+            });
+            require(!result && result.status().code==ErrorCode::io_error &&
+                result.status().message=="synthetic next-preparation status","Callback failure status was lost or converted to success");
+        } else {
+            bool caught=false;
+            try {
+                asynchronous.renderEstimateWhilePreparing(session,pairs[1],std::move(estimate),[&]() -> Status {
+                    check(prepareNext(1,calls));throw InjectedCallbackException{};
+                });
+            } catch(const InjectedCallbackException&) {caught=true;}
+            require(caught,"Callback exception did not propagate after joining analysis");
+        }
+        require(calls==1,"Failed callback did not perform exactly one same-session preparation");
+        require(asynchronous.ready() && asynchronous.frameCount()==1,"Failed callback committed or reset compensation history");
+        require(session.state()==GpuComputeSessionState::ready,"CPU callback failure poisoned the GPU session");
+        noSplitTransfers(session,"failed compensation callback");
+        // No retry in the partially advanced clip: reset immediately, then run
+        // two real inference/render frames to detect any late history mutation.
+        resetClip();successfulFrame(0);successfulFrame(1);
+        require(asynchronous.frameCount()==2,"Callback recovery suffered a late compensation update");
+        std::cout<<"passed=callback_"<<(failure?"exception":"status_error")
+            <<"_no_commit_reset_two_frame_replay\n";
+    }
+    asynchronous.reset();session.reset();
+    std::cout<<"passed=RKNN_same_session_callback_lifecycle_synchronous_parity\n";
 }
 
 void pipeline(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
@@ -468,16 +727,28 @@ void partialImportFailure(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoR
 }
 } // namespace
 
-int main() try {
+int main(int argc,char** argv) try {
+    std::string model;bool callbackOnly=false;
+    for(int at=1;at<argc;++at) {
+        const std::string option=argv[at];
+        if(option=="--callback-only")callbackOnly=true;
+        else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only]");
+    }
+    require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
     internal::ScopedGpuImageProcessing fast;
     MappedDma master0(width,fullHeight),slave0(width,fullHeight),master1(width,fullHeight),slave1(width,fullHeight);
     master0.pattern(0,0);slave0.pattern(1,0);master1.pattern(0,1);slave1.pattern(1,1);
     const auto geometry=mesh();const auto mask=masks();
-    pipeline(geometry,mask,{&master0,&master1},{&slave0,&slave1});
-    lifetime(geometry,mask,master0,slave0);
-    allocationReuse(geometry,mask);
-    allocationPressure();
-    partialImportFailure(geometry,mask,master0,slave0);
+    if(!callbackOnly) {
+        pipeline(geometry,mask,{&master0,&master1},{&slave0,&slave1});
+        splitOverlap(geometry,mask,{&master0,&master1},{&slave0,&slave1});
+        lifetime(geometry,mask,master0,slave0);
+        allocationReuse(geometry,mask);
+        allocationPressure();
+        partialImportFailure(geometry,mask,master0,slave0);
+    }
+    if(!model.empty())callbackLifecycle(model,geometry,mask,{&master0,&master1},{&slave0,&slave1});
     std::cout<<"GLES resident images: all synthetic checks passed\n";return 0;
 } catch(const std::exception& error) {
     std::cerr<<"GLES resident images failed: "<<error.what()<<'\n';return 1;

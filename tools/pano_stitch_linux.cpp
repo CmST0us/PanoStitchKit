@@ -180,6 +180,7 @@ int main(int argc, char** argv) try {
     const auto* forceGlesFinish=std::getenv("PSK_AI_FINISH_GLES");
     const bool cpuFinish=dma&&(!forceGlesFinish || std::string(forceGlesFinish)!="1");
     auto enabled=[](const char* name){const auto* value=std::getenv(name);return !value || std::string(value)!="0";};
+    const auto* compensationLookahead=std::getenv("PSK_COMPENSATION_LOOKAHEAD");
     std::cerr<<"stage=stitching decoder=mpp encoder=mpp output_bit_depth=8 video_only=1 ai=source eis=1 width="
              <<width<<" height="<<width/2<<" fps="<<double(fps.numerator)/fps.denominator
              <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
@@ -188,6 +189,8 @@ int main(int argc, char** argv) try {
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
              <<" geometry_prefetch="<<(dma&&enabled("PSK_GEOMETRY_PREFETCH"))<<" pipeline_depth="<<(dma&&!serial?3:1)
              <<" ai_lookahead="<<aiLookahead
+             <<" compensation_lookahead="<<(aiLookahead && enabled("PSK_GLES_RESIDENT_IMAGES") &&
+                 enabled("PSK_GLES_RESIDENT_OVERLAP") && compensationLookahead && std::string(compensationLookahead)=="1")
              <<" ai_finish="<<(cpuFinish?"cpu":"gles")
              <<" raw_final_cpu_copies="<<(dma?0:1)<<" nn_native_float="<<nativeFloat<<" mnn="<<!mnnModel.empty()<<" rknn="<<!rknnModel.empty()
              <<" seam_width="<<stitcher.configuration().seam_width<<" gpu="<<gpu.deviceInfo().device_name<<'\n';

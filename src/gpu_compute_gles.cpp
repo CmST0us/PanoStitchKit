@@ -582,6 +582,8 @@ public:
     Result<AiGpuOverlap> aiOverlap(ConstImageView,ConstImageView,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<GpuAiOverlap> aiOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,const std::vector<std::int32_t>&,float,float,DjiAiCompensationAnalyzer&,std::int32_t,bool) override;
     Result<DjiAiPreparedImages> aiPrepareGpu(const DjiPanoRectGpuBgra8Pair&,std::size_t,std::size_t) override;
+    Result<GpuAiOverlapPreparation> aiPrepareOverlapGpu(const DjiPanoRectGpuBgra8Pair&,const FlowField&,float,float,std::size_t,std::size_t,std::size_t) override;
+    Result<GpuBgra8Frame> aiBlendOverlapGpu(const GpuAiOverlapPreparation&,const std::vector<std::int32_t>&,const DjiAiCompensationRenderFrame&,std::int32_t) override;
     Result<Image> readBgra8Frame(const GpuBgra8Frame&) override;
     GpuComputeTransferCounters transferCounters() const override {return transfer_counters_;}
     void resetTransferCounters() noexcept override {transfer_counters_={};}
@@ -643,22 +645,30 @@ private:
         std::shared_ptr<void> lease;
         GLuint texture=0;
         bool flipped=false;
+        // 1/2 identify the two eyes of one immutable overlap preparation.
+        // Ordinary PanoRect and seam frames have zero and cannot be substituted.
+        unsigned overlap_eye=0;
         bool valid() const noexcept override {return texture && lease && !epoch.expired();}
     };
     struct ResidentSlot {std::weak_ptr<void> lease;};
     std::array<ResidentSlot,3> pano_gpu_slots_;
     std::array<ResidentSlot,2> seam_gpu_slots_;
+    std::array<ResidentSlot,2> overlap_gpu_slots_;
     std::shared_ptr<void> frame_epoch_=std::make_shared<int>(0);
     GpuComputeTransferCounters transfer_counters_;
     Result<std::shared_ptr<GlesBgra8Storage>> frameStorage(const GpuBgra8Frame&) const;
-    GpuBgra8Frame makeFrame(GLuint,std::size_t,std::size_t,bool,std::shared_ptr<void>);
+    GpuBgra8Frame makeFrame(GLuint,std::size_t,std::size_t,bool,std::shared_ptr<void>,unsigned overlap_eye=0);
     Result<std::array<GLuint,2>> panoRectTextureTargets(
         const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
         std::size_t,std::size_t,std::size_t,std::size_t,GLuint,GLuint,bool,const std::string&);
     Result<DjiAiPreparedImages> aiPrepareTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,PixelFormat,std::size_t,std::size_t);
-    Result<std::array<GLuint,2>> dispatchAiWarpTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,const FlowField&,GLuint,std::size_t,std::size_t,float,float,bool);
+    Result<std::array<GLuint,2>> dispatchAiWarpTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,const FlowField&,GLuint,std::size_t,std::size_t,float,float,bool,const std::string& output_prefix="ai.warp.output.");
     Result<GLuint> dispatchAiWarpThresholds(const std::array<GLuint,2>&,std::size_t,std::size_t,bool);
     struct TextureOverlap {DjiWarpedMaskBoundaries boundaries;DjiAiCompensationRenderFrame compensation;GLuint image;};
+    struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;};
+    Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t,std::size_t,std::size_t);
+    static Status validateOverlapBlend(std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t);
+    Status blendOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const DjiWarpedMaskBoundaries&,const std::vector<std::int32_t>&,const DjiAiCompensation&,std::int32_t,GLuint,bool);
     Result<TextureOverlap> overlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const std::vector<std::int32_t>&,DjiAiCompensationAnalyzer&,std::int32_t,bool,GLuint,bool);
     Status cylinderGlobalDmaBufTexture(const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,GLuint,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
@@ -1200,7 +1210,7 @@ Status GlesComputeBackend::ensureExternalPrograms() {
 
 void GlesComputeBackend::destroy() {
     frame_epoch_.reset();
-    pano_gpu_slots_={};seam_gpu_slots_={};transfer_counters_={};
+    pano_gpu_slots_={};seam_gpu_slots_={};overlap_gpu_slots_={};transfer_counters_={};
     warp_threshold_content_={};
     if (display_ != EGL_NO_DISPLAY && context_ != EGL_NO_CONTEXT) {
         api_.eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE,
@@ -1312,9 +1322,10 @@ Result<std::shared_ptr<GlesComputeBackend::GlesBgra8Storage>> GlesComputeBackend
         return Status::error(ErrorCode::invalid_argument,"GPU BGRA8 frame is stale or belongs to another session");
     return storage;
 }
-GpuBgra8Frame GlesComputeBackend::makeFrame(GLuint texture,std::size_t w,std::size_t h,bool flipped,std::shared_ptr<void> lease) {
+GpuBgra8Frame GlesComputeBackend::makeFrame(GLuint texture,std::size_t w,std::size_t h,bool flipped,std::shared_ptr<void> lease,unsigned overlap_eye) {
     auto storage=std::make_shared<GlesBgra8Storage>();
     storage->epoch=frame_epoch_;storage->lease=std::move(lease);storage->texture=texture;storage->flipped=flipped;
+    storage->overlap_eye=overlap_eye;
     return GpuBgra8FrameAccess::make(w,h,std::move(storage));
 }
 Result<Image> GlesComputeBackend::readBgra8Frame(const GpuBgra8Frame& frame) {
@@ -2500,7 +2511,7 @@ Result<std::array<GLuint,2>> GlesComputeBackend::dispatchAiWarp(ConstImageView a
 }
 Result<std::array<GLuint,2>> GlesComputeBackend::dispatchAiWarpTextures(const std::array<GLuint,2>& inputs,
     std::size_t input_width,std::size_t input_height,bool source_flipped,const FlowField& flow,
-    GLuint threshold_buffer,std::size_t w,std::size_t h,float sx,float sy,bool manual_flow) {
+    GLuint threshold_buffer,std::size_t w,std::size_t h,float sx,float sy,bool manual_flow,const std::string& output_prefix) {
     if(!inputs[0] || !inputs[1] || !threshold_buffer || !input_width || !input_height ||
        !flow.validate() || !w || !h || w>16384 || h>16384 || input_width>16384 || input_height>16384 ||
        flow.width>16384 || flow.height>16384 || !std::isfinite(sx) || !std::isfinite(sy))
@@ -2590,7 +2601,7 @@ void main(){
     std::array<GLuint,2> output;
     for(unsigned eye=0;eye<2;++eye){
         const GLuint input=inputs[eye];
-        auto target=textureForSlot(("ai.warp.output."+std::to_string(eye)).c_str(),GL_RGBA8,w,h,false);if(!target)return target.status();
+        auto target=textureForSlot((output_prefix+std::to_string(eye)).c_str(),GL_RGBA8,w,h,false);if(!target)return target.status();
         api_.glUseProgram(ai_warp_program_);
         api_.glActiveTexture(GL_TEXTURE0);api_.glBindTexture(GL_TEXTURE_2D,input);
         api_.glActiveTexture(GL_TEXTURE0+1);api_.glBindTexture(GL_TEXTURE_2D,ft.value());
