@@ -76,8 +76,8 @@ The actual compiled contract is:
 | `in0`, `in1` | NHWC `[1,96,960,3]` | FP16 | 552960 | 552960 |
 | `out0`, `out1` | NCHW `[1,2,48,480]` | FP16 | 92160 | 368640 |
 
-The compiler fuses normalization into the input transform. Pass FLOAT32/NHWC
-inputs to `rknn_inputs_set`; the SDK must explicitly repack its CHW input. Passing
+The regular input API accepts FLOAT32/NHWC
+inputs through `rknn_inputs_set`; the SDK must explicitly repack its CHW input. Passing
 NCHW produces a normalization error in the runtime log even though the call
 returns success, so checking return codes alone is insufficient. All four tensor
 attributes report `AFFINE`, `zp=0`, and `scale=1` despite non-quantized FP16
@@ -104,7 +104,7 @@ UINT8/FP32 input memory with `pass_through=0`. Eight generated image pairs cover
 RGBA/BGRA, row padding, and alpha-mask thresholds. All modes matched the regular
 FP32 output bit for bit on the resident model. Twenty rotating hot iterations
 measured 13.470, 13.636, 14.941, 13.596, and 13.467 ms respectively, including
-packing and output checks. Persistent binding moves normalization time into
+packing and output checks. Persistent binding moves input-conversion time into
 `rknn_run`; it does not remove it. The SDK keeps its existing FP32 path.
 
 ```sh
@@ -113,4 +113,23 @@ c++ -O2 -std=c++17 -Iinclude -Ibuild/rknn-runtime \
   -Lbuild/rknn-runtime -lrknnrt -Wl,-rpath,"$PWD/build/rknn-runtime" \
   -pthread -ldl -o build/rknn_probe_input
 build/rknn_probe_input build/ordinary-fp16.rknn
+```
+
+The extended probe also tests dense native NHWC FP16 buffers with
+`pass_through=1`. **Raw [0,255] half values match all eight reference outputs**;
+manually applying normalization first does not. The compiled graph retains that
+operation. Native raw input averaged 8.479 ms versus 13.885 ms for regular FP32
+in the same probe, but full export did not improve: 18.670 s versus 18.062 s.
+
+`PSK_RKNN_NATIVE_INPUT=1` enables this optional SDK image path, captured at model
+initialization. It validates dense native layout and quantization, keeps two
+input buffers, explicitly synchronizes CPU writes, and rebinds them on each
+image prediction. The generic float API remains unchanged; a mixed API test
+checks fractional inputs, alpha masking, padding, rejected inputs and reset.
+There is still a GPU model-image readback. The feature remains disabled by
+default, and must be checked against the intended ordinary model before use.
+
+```sh
+cmake --build build/linux --target pano_probe_rknn_input pano_test_rknn_native_input
+build/linux/pano_test_rknn_native_input build/ordinary-fp16.rknn
 ```

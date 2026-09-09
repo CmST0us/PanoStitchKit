@@ -46,11 +46,24 @@ Panfrost 25.2.8 的查询实现没有遵守 `wait=false` 提示，不能在单�
 UINT8/FP32 输入。8 组生成图像含 RGBA/BGRA、padding、alpha 127/128；
 所有输出逐位一致。轮换 20 次热运行的总耗时分别约 13.470、13.636、14.941、
 13.596、13.467 ms（包含打包、输入处理、推理和输出检查）。绑定输入使
-`inputs_set` 的约 4.7 ms 转移到 `rknn_run`，没有消除归一化成本。
+`inputs_set` 的约 4.7 ms 转移到 `rknn_run`，没有消除输入转换成本。
 SDK 默认输入接口保持原样。日志 `build/rknn-probe-input-bound.log`。
 
-下一步考虑使用 native input buffer 并显式计算普通模型的输入归一化，先独立
-验证 native 布局、归一化和输出，再判断是否接入；尚未实现该正式路径。
+后续 native probe 发现，应直接绑定原始 `[0,255]` FP16 像素，保留模型的
+归一化，不能先手动归一化。原生密集 NHWC FP16 路径的 8 组输出逐位一致，
+热运行约 8.479 ms；原 FP32 约 13.885 ms。SDK 已接入
+`PSK_RKNN_NATIVE_INPUT=1`，默认关闭，固定两个 RKNN 输入缓冲，每帧重绑并
+同步 CPU 写入。图像/带小数 float API 交替、padding、错误恢复、reset/replay
+和实际 MPP 生命周期验证通过。这是 CPU 直接写 NPU 输入内存，尚未取消
+GPU 模型小图读回。
+
+整片没有确认的导出收益，继续保持默认关闭：同轮原生输入 18.670 秒、
+默认 18.062 秒；原生输入加补偿并行 19.235 秒（其中 stitch 17.418 秒）。
+三份 455 帧文件的 SHA-256 均与基线相同。日志分别为
+`/home/flange/test-ai-native-input-full.mp4.2xuyk92y.log`、
+`/home/flange/test-ai-resumed-control-full.mp4.6r_eunwf.log`、
+`/home/flange/test-ai-native-comp-full.mp4.bbltv85t.log`。
+只把整个进程绑定到四个大核的 50 帧实验也无提升，没有修改系统 affinity 策略。
 
 最后只读系统检查：GPU userspace 900 MHz，NPU ondemand 上限 1 GHz，
 大核 userspace 2.304 GHz，小核 1.8 GHz，DMC 2.112 GHz；温度约 51–52°C。
