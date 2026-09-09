@@ -412,6 +412,12 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
         # Generated images only; manually run on GLES + DMA-heap hardware.
         add_executable(pano_test_gles_resident_images tools/test_gles_resident_images.cpp)
         target_link_libraries(pano_test_gles_resident_images PRIVATE PanoStitchKit::panostitchkit)
+        if(PANOSTITCHKIT_RGA_INCLUDE_DIR AND PANOSTITCHKIT_RGA_LIBRARY)
+            # Generated images; manually compare FD submission and imported buffers.
+            add_executable(pano_benchmark_rga_buffers tools/benchmark_rga_buffers.cpp)
+            target_include_directories(pano_benchmark_rga_buffers PRIVATE "${PANOSTITCHKIT_RGA_INCLUDE_DIR}")
+            target_link_libraries(pano_benchmark_rga_buffers PRIVATE PanoStitchKit::panostitchkit "${PANOSTITCHKIT_RGA_LIBRARY}")
+        endif()
         if(PANOSTITCHKIT_RKNN_INCLUDE_DIR AND PANOSTITCHKIT_RKNN_LIBRARY)
             add_executable(pano_probe_rknn_input tools/nn/rknn_probe_input.cpp)
             add_executable(pano_test_rknn_native_input tools/nn/test_rknn_native_input.cpp)

@@ -415,3 +415,37 @@ Rusticl 和测试，Release、无 LTO、Ninja `-j6`。安装前缀为
 板上可用空间约 17 GB。没有停止 `rkwebscr` 远程桌面服务，系统默认仍用 25.2.8。
 下一步应回到 SDK/内核的最小复现和流水线热点优化，不再把直接升级到 26.2.2
 当作已验证的修复方案。
+
+### 双眼 resample 合并调度实验（已撤回）
+
+尝试把模型、seam、motion 和补偿统计的两眼分到同一 compute dispatch 的两个
+Z workgroup，保留原采样、Gaussian、half 和 UNORM8 舍入。18 组准备小图与
+10 组统计/边界对照逐字节一致；50 帧和 455 帧成片 hash 也与既有快速路径一致。
+
+50 帧交错测试的原调度为 1.729/1.731 秒，双眼调度为 1.723/1.746 秒；完整
+455 帧为双眼 13.059 秒、原调度 13.263 秒（墙钟 13.291/13.501 秒）。短测没有
+稳定收益，单次整片约 1.5% 的差异不足以增加另一条 shader/调度路径，实验代码
+及开关均已撤回。日志见 `build/benchmarks/paired-resample-*.log` 和
+`<UTC时间>-paired{50,-full}-*/`，六份测试视频均自动清理。
+
+### RGA 缓冲预导入独立测量
+
+完整快速导出的 `output_rga_seconds` 约为 3.65 秒，即约 8 ms/帧。
+现有入口每次 `wrapbuffer_fd` 后执行同步 `improcess`；根据 Rockchip 的
+[缓冲处理说明](https://github.com/airockchip/librga/blob/main/docs/Rockchip_FAQ_RGA_CN.md)，
+增加了自生成图像的独立测量，比较它与一次 `importbuffer_fd` 后复用 handle。
+
+`tools/benchmark_rga_buffers.cpp` 使用不同的源 allocation，避免持久导入同一个
+源影响 FD 对照；两组源像素相同。3840×1920 RGBA 转 BT.709 limited NV12，
+输出逐字节一致。交错四轮，每轮 24 次：FD 为 3.940/3.940 ms，持久 handle
+为 3.928/3.931 ms；初始导入两缓冲约 0.562 ms。没有实质速度收益，所以
+没有给生产 API 增加缓存。日志 `build/benchmarks/rga-import-independent.log`。
+
+```sh
+cmake --build build/linux --target pano_benchmark_rga_buffers
+build/linux/pano_benchmark_rga_buffers
+```
+
+该工具只需要 RGA、DMA heap 和 SDK，自生成输入，不写图像文件；所有缓冲和
+handle 随进程释放。早期直接编译的临时程序也已清理。独立 RGA 比完整流水线
+明显更快，提示后续检查并发资源争用，但这尚未定位到具体总线或调度原因。
