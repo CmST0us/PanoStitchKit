@@ -183,17 +183,21 @@ public:
     // Explicit validation/export readback, separately counted from PanoRect.
     Result<Image> readBgra8Frame(const GpuBgra8Frame&);
     // Cylinder remains GPU-resident; final RGBA8 is written directly into the
-    // supplied DMA-BUF. Returns after GL completion, ready for blocking RGA.
+    // supplied DMA-BUF. Without completion, waits for GL completion. An empty
+    // completion output requests asynchronous submission; wait on the returned
+    // object before any external device/CPU access or allocation reuse.
     Status renderCpstCylinderGlobalDmaBuf(
         const DjiEisDualCameraCpuMesh&,const DmaBufImage& slave,const DmaBufImage& master,
         ConstImageView seam,std::size_t cylinder_width,std::size_t cylinder_height,
         const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,const DmaBufImage& output);
+        const DjiEisCpuCylinderOptions&,const DmaBufImage& output,
+        std::shared_ptr<DmaBufCompletion>* completion = nullptr);
     Status renderCpstCylinderGlobalDmaBuf(
         const DjiEisDualCameraCpuMesh&,const DmaBufImage& slave,const DmaBufImage& master,
         const GpuBgra8Frame& seam,std::size_t cylinder_width,std::size_t cylinder_height,
         const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,const DmaBufImage& output);
+        const DjiEisCpuCylinderOptions&,const DmaBufImage& output,
+        std::shared_ptr<DmaBufCompletion>* completion = nullptr);
     Result<DjiPanoRectBgra8Pair> renderPanoRectP010Bt709LimitedRows(
         const DjiEisDualCameraCpuMesh& mesh, const DjiPanoRectMaskPair& masks,
         std::size_t output_width, std::size_t output_height,

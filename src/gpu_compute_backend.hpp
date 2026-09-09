@@ -77,13 +77,13 @@ public:
     virtual Status cylinderGlobalDmaBuf(
         const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,ConstImageView,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) {
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&,std::shared_ptr<DmaBufCompletion>*) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no DMA-BUF output");
     }
     virtual Status cylinderGlobalDmaBufGpu(
         const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,const GpuBgra8Frame&,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) {
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&,std::shared_ptr<DmaBufCompletion>*) {
         return Status::error(ErrorCode::unsupported,"GPU backend has no resident seam DMA-BUF output");
     }
     virtual Result<DjiPanoRectBgra8Pair> panoRectP010Rows(

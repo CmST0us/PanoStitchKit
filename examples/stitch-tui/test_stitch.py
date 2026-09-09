@@ -29,7 +29,7 @@ class StitchTests(unittest.TestCase):
 
     def test_complete_file_and_full_range(self):
         self.renderer("assert '--all-frames' in sys.argv\nassert '--backend' in sys.argv\nassert '--encoder-speed-priority' not in sys.argv\n"
-                      "assert '--serial' not in sys.argv\nassert '--no-ai-lookahead' not in sys.argv\n"
+                      "assert '--serial' not in sys.argv\nassert '--no-ai-lookahead' not in sys.argv\nassert '--async-gpu' not in sys.argv\n"
                       "print('frame=1/2',flush=True)\nprint('frame=2/2',flush=True)\n"
                       "Path(sys.argv[2]).write_bytes(b'mp4')\n")
         self.run_export()
@@ -79,8 +79,10 @@ class StitchTests(unittest.TestCase):
     def test_rknn_model_is_passed_as_one_argument(self):
         self.args.dma_buf = True
         self.args.dma_input = "nv15"
+        self.args.async_gpu = True
         self.args.rknn_model = self.root / "ordinary fp16.rknn"
         self.renderer("assert '--dma-buf' in sys.argv\n"
+                      "assert '--async-gpu' in sys.argv\n"
                       "assert sys.argv[sys.argv.index('--dma-input')+1] == 'nv15'\n"
                       "assert '--mnn-model' not in sys.argv\n"
                       "assert sys.argv[sys.argv.index('--rknn-model')+1].endswith('ordinary fp16.rknn')\n"

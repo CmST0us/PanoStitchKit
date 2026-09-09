@@ -89,18 +89,19 @@ static void nv12(ConstRgba16FloatImageView input, std::vector<std::uint8_t>& out
 
 int main(int argc, char** argv) try {
     if (argc<3) throw std::runtime_error(
-        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--dma-input rgba|nv12|nv15] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
+        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
     const std::string input=argv[1], output=argv[2];
     std::string resources;
     std::string mnnModel,rknnModel;
     std::string dmaInput="rgba";
     std::size_t limit=0,width=3840,progress=1;
     std::size_t seamWidth=0;
-    bool dma=false,serial=false,noAiLookahead=false;
+    bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
     for (int i=3;i<argc;++i) {
         std::string key=argv[i];
         if(key=="--dma-buf"){dma=true;continue;}
+        if(key=="--async-gpu"){asyncGpu=true;continue;}
         if(key=="--serial"){serial=true;continue;}
         if(key=="--no-ai-lookahead"){noAiLookahead=true;continue;}
         if(key=="--mnn-vulkan"){mnnVulkan=true;continue;}
@@ -119,6 +120,7 @@ int main(int argc, char** argv) try {
         else if (key=="--backend" && value=="source") {}
         else throw std::runtime_error("Unknown option/value: "+key+" "+value);
     }
+    if(asyncGpu && !dma)throw std::runtime_error("--async-gpu requires --dma-buf");
     if (resources.empty()) throw std::runtime_error("--resources must name the 1.2.11 snapshot");
     if(dmaInput!="rgba" && dmaInput!="nv12" && dmaInput!="nv15")throw std::runtime_error("--dma-input must be rgba, nv12 or nv15");
     if(dmaInput!="rgba" && !dma)throw std::runtime_error("--dma-input requires --dma-buf");
@@ -186,6 +188,7 @@ int main(int argc, char** argv) try {
              <<width<<" height="<<width/2<<" fps="<<double(fps.numerator)/fps.denominator
              <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" resident_images="<<(dma&&enabled("PSK_GLES_RESIDENT_IMAGES")&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
+             <<" async_gpu="<<(dma&&asyncGpu)
              <<" allocation_cache="<<(dma&&enabled("PSK_DMA_ALLOCATION_CACHE"))
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
              <<" parallel_alpha="<<(parallelAlpha && std::string(parallelAlpha)=="1")
@@ -198,7 +201,7 @@ int main(int argc, char** argv) try {
              <<" seam_width="<<stitcher.configuration().seam_width<<" gpu="<<gpu.deviceInfo().device_name<<'\n';
     std::size_t processed=0;
     double decodeSeconds=0,convertSeconds=0,stitchSeconds=0,encodeSeconds=0;
-    double inputConversion=0,outputConversion=0;
+    double inputConversion=0,outputConversion=0,gpuWaitSeconds=0,inputGpuWaitSeconds=0;
     std::size_t panoReadbacks=0,seamUploads=0,explicitReads=0;
     auto recordTransfers=[&](const DjiOq101Main10FrameDiagnostics& diagnostics) {
         panoReadbacks+=diagnostics.pano_bgra8_readback_count;
@@ -250,11 +253,12 @@ int main(int argc, char** argv) try {
         if(paired!=limit || scheduler.emittedPairCount()!=limit)throw std::runtime_error("Decoded frame count mismatch");
     };
     if(dma) {
-        // Slots own their DMA-BUF leases throughout export. A slot is returned
-        // only after its RGA/GLES/MPP consumer has synchronously finished.
+        // Outputs return after encoding. Converted inputs wait on their previous
+        // GPU completion before an RGA rewrite; native MPP inputs instead keep
+        // the decoder frame lease in the GPU completion until it signals.
         const std::size_t depth=serial?1:3;
-        struct Input {std::array<DmaBufImage,2> images;};
-        struct Output {DmaBufImage rgba,nv12;};
+        struct Input {std::array<DmaBufImage,2> images;std::shared_ptr<DmaBufCompletion> completion;};
+        struct Output {DmaBufImage rgba,nv12;std::shared_ptr<DmaBufCompletion> completion;};
         struct Job {std::size_t slot,index;};
         std::vector<Input> inputs(depth);
         std::vector<Output> outputs(depth);
@@ -270,6 +274,10 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("MPP did not return DMA-BUF frames");
             if(!index)std::cerr<<"dma_input_stride="<<pair.camera01_slave.dma_buf_frame->stride_bytes<<'\n';
             auto tick=Clock::now();
+            if(inputs[slot].completion){
+                check(inputs[slot].completion->wait());inputs[slot].completion.reset();
+                inputGpuWaitSeconds+=seconds(tick);tick=Clock::now();
+            }
             if(dmaInput=="nv15") {
                 if(pair.camera01_slave.dma_buf_frame->format!=DmaBufPixelFormat::nv15 ||
                    pair.camera00_master.dma_buf_frame->format!=DmaBufPixelFormat::nv15)
@@ -285,7 +293,12 @@ int main(int argc, char** argv) try {
         auto stitch=[&](std::size_t in,std::size_t out,std::size_t index,
                        std::shared_ptr<const DjiOq101Main10DmaBufInput> following={}) {
             auto tick=Clock::now();
-            if(aiLookahead)
+            if(asyncGpu){
+                auto result=take(stitcher.submitDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following)));
+                outputs[out].completion=std::move(result.completion);
+                if(dmaInput!="nv15")inputs[in].completion=outputs[out].completion;
+                recordTransfers(result.diagnostics);
+            } else if(aiLookahead)
                 recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following))).diagnostics);
             else
                 recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba)).diagnostics);
@@ -295,6 +308,10 @@ int main(int argc, char** argv) try {
         auto encode=[&](std::size_t slot,std::size_t index) {
             if(index!=processed)throw std::runtime_error("Encoder frame ordering mismatch");
             auto tick=Clock::now();
+            if(outputs[slot].completion){
+                check(outputs[slot].completion->wait());outputs[slot].completion.reset();
+                gpuWaitSeconds+=seconds(tick);tick=Clock::now();
+            }
             check(convertRgaDmaBuf(outputs[slot].rgba,outputs[slot].nv12));
             outputConversion+=seconds(tick);tick=Clock::now();
             check(muxer->writeSample(take(encoder->encodeDmaBuf(outputs[slot].nv12,
@@ -391,6 +408,7 @@ int main(int argc, char** argv) try {
              <<" video_seconds="<<duration<<" realtime_factor="<<duration/elapsed
              <<" decode_seconds="<<decodeSeconds<<" conversion_seconds="<<convertSeconds
              <<" input_rga_seconds="<<inputConversion<<" output_rga_seconds="<<outputConversion
+             <<" gpu_wait_seconds="<<(gpuWaitSeconds+inputGpuWaitSeconds)
              <<" stitch_seconds="<<stitchSeconds<<" encode_seconds="<<encodeSeconds
              <<" pano_readbacks="<<panoReadbacks<<" seam_uploads="<<seamUploads
              <<" explicit_image_readbacks="<<explicitReads<<'\n';

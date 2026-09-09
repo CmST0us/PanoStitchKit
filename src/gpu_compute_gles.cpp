@@ -21,6 +21,7 @@
 #include "gpu_compute_backend.hpp"
 #include "internal/stage_profile.hpp"
 #include "internal/gles_timer_profile.hpp"
+#include "internal/native_dma_completion.hpp"
 #include "panostitchkit/eis_mesh.hpp"
 #include "internal/metal_reciprocal.hpp"
 #include "internal/egl_display_lease.hpp"
@@ -109,6 +110,7 @@ namespace {
     X(glBindImageTexture)                                                    \
     X(glDispatchCompute)                                                     \
     X(glMemoryBarrier)                                                       \
+    X(glFlush)                                                              \
     X(glFinish)
 
 struct GlApi {
@@ -602,11 +604,11 @@ public:
     Status cylinderGlobalDmaBuf(
         const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,ConstImageView,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) override;
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&,std::shared_ptr<DmaBufCompletion>*) override;
     Status cylinderGlobalDmaBufGpu(
         const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,const GpuBgra8Frame&,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&) override;
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&,std::shared_ptr<DmaBufCompletion>*) override;
 
     Result<DjiPanoRectBgra8Pair> panoRectP010Rows(
         const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
@@ -675,7 +677,7 @@ private:
     Result<TextureOverlap> overlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,const std::vector<std::int32_t>&,DjiAiCompensationAnalyzer&,std::int32_t,bool,GLuint,bool);
     Status cylinderGlobalDmaBufTexture(const DjiEisDualCameraCpuMesh&,const DmaBufImage&,const DmaBufImage&,GLuint,
         std::size_t,std::size_t,const DjiPisFlowAiSepCpstPayload&,const DjiEisGlobalRotation3&,
-        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&);
+        const DjiEisCpuCylinderOptions&,float,const DmaBufImage&,std::shared_ptr<DmaBufCompletion>*);
     Result<GLuint> dispatchAiResample(GLuint,std::size_t,std::size_t,DjiAiImageResampling,
         const std::string&,bool,bool,float=0.f,float=1.f);
     Result<Image> readAiTexture(GLuint,std::size_t,std::size_t,PixelFormat);
@@ -686,6 +688,8 @@ private:
     Result<GLuint> importDma(const std::string&,const DmaBufImage&);
     Status retainDmaFrames(std::initializer_list<const DmaBufImage*>);
     Status finishDmaWork(const char* operation);
+    Status submitDmaWork(std::shared_ptr<DmaBufCompletion>& completion,
+        const DmaBufImage&,const DmaBufImage&,const DmaBufImage&);
     Status validateDmaOutputAllocation(const DmaBufImage&,const DmaBufImage&,const DmaBufImage&) const;
     // Called only after this backend's context has been made current.
     Result<GLuint> dmaGlobalTrig(std::size_t width,std::size_t height);
@@ -745,6 +749,7 @@ private:
     // Bound those dependencies independently of import-cache hits/evictions.
     static constexpr std::size_t dma_pending_capacity_=8;
     std::vector<std::shared_ptr<void>> dma_pending_leases_;
+    std::vector<std::shared_ptr<NativeDmaCompletion>> dma_submissions_;
     std::uint64_t dma_lease_finishes_=0;
     std::size_t dma_pending_peak_=0;
     const bool dma_cache_front_=[] {
@@ -1314,6 +1319,7 @@ void GlesComputeBackend::destroy() {
     }
     // Keep frame dependencies through glFinish and context teardown, including
     // failed dispatches or a context lost before a normal completion boundary.
+    dma_submissions_.clear();
     dma_pending_leases_.clear();
     if (display_ != EGL_NO_DISPLAY) {
         releaseEglDisplay(api_, display_);
@@ -2080,8 +2086,53 @@ Status GlesComputeBackend::finishDmaWork(const char* operation) {
     api_.glFinish();
     const auto status=checkGl(operation);
     gpu_profile_.poll();
-    if(status)dma_pending_leases_.clear();
+    if(status){dma_pending_leases_.clear();dma_submissions_.clear();}
     return status;
+}
+Status GlesComputeBackend::submitDmaWork(std::shared_ptr<DmaBufCompletion>& completion,
+    const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output) {
+    const auto fallback=[&](const char* message){
+        auto status=finishDmaWork("DMA fence failure completion");
+        return status?Status::error(ErrorCode::io_error,message):status;
+    };
+    // Bound even callers that keep submitting without consuming completions.
+    for(auto it=dma_submissions_.begin();it!=dma_submissions_.end();){
+        if((*it)->ready()){
+            auto status=(*it)->wait();if(!status)return status;
+            it=dma_submissions_.erase(it);
+        } else ++it;
+    }
+    if(dma_submissions_.size()>=3){
+        auto status=dma_submissions_.front()->wait();if(!status)return status;
+        dma_submissions_.erase(dma_submissions_.begin());
+    }
+    const char* extensions=api_.eglQueryString(display_,EGL_EXTENSIONS);
+    auto create=reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(api_.eglGetProcAddress("eglCreateSyncKHR"));
+    auto destroy=reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(api_.eglGetProcAddress("eglDestroySyncKHR"));
+    auto duplicate=reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(api_.eglGetProcAddress("eglDupNativeFenceFDANDROID"));
+    if(!extensions || !std::strstr(extensions,"EGL_ANDROID_native_fence_sync") || !create || !destroy || !duplicate)
+        return fallback("Asynchronous DMA requires EGL_ANDROID_native_fence_sync");
+    // Allocate ownership bookkeeping before exporting an fd. Pending leases
+    // include the prefetched frame; this fence follows all their GPU commands.
+    auto leases=dma_pending_leases_;
+    for(auto* image:{&slave,&master,&output})leases.push_back(image->lease);
+    dma_submissions_.reserve(3);
+    const EGLint attributes[]={EGL_NONE};
+    const auto sync=create(display_,EGL_SYNC_NATIVE_FENCE_ANDROID,attributes);
+    if(sync==EGL_NO_SYNC_KHR)return fallback("Cannot create GPU native fence");
+    api_.glFlush();
+    const int fd=duplicate(display_,sync);
+    destroy(display_,sync);
+    if(fd<0)return fallback("Cannot export GPU native fence");
+    if(::fcntl(fd,F_SETFD,FD_CLOEXEC)<0){::close(fd);return fallback("Cannot protect GPU fence fd from exec");}
+    std::shared_ptr<NativeDmaCompletion> pending;
+    try {pending=std::make_shared<NativeDmaCompletion>(fd,std::move(leases));}
+    catch(...){::close(fd);auto status=finishDmaWork("DMA fence allocation failure");(void)status;throw;}
+    auto status=checkGl("DMA native fence submission");if(!status)return status;
+    dma_pending_leases_.clear();
+    dma_submissions_.push_back(pending);
+    completion=std::move(pending);
+    return Status::success();
 }
 Status GlesComputeBackend::retainDmaFrames(std::initializer_list<const DmaBufImage*> frames) {
     if(!dma_allocation_cache_)return Status::success();
@@ -2288,27 +2339,27 @@ Status GlesComputeBackend::cylinderGlobalDmaBuf(
     const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
     ConstImageView seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
     const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,float scale,
-    const DmaBufImage& output) {
+    const DmaBufImage& output,std::shared_ptr<DmaBufCompletion>* completion) {
     auto status=makeCurrent();if(!status)return status;
     GLuint texture=0;status=uploadBgra8("cylinder.seam",seam,texture);if(!status)return status;
     ++transfer_counters_.cylinder_seam_bgra8_upload_count;
-    return cylinderGlobalDmaBufTexture(mesh,slave,master,texture,w,h,cpst,rotation,options,scale,output);
+    return cylinderGlobalDmaBufTexture(mesh,slave,master,texture,w,h,cpst,rotation,options,scale,output,completion);
 }
 Status GlesComputeBackend::cylinderGlobalDmaBufGpu(
     const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
     const GpuBgra8Frame& seam,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
     const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,float scale,
-    const DmaBufImage& output) {
+    const DmaBufImage& output,std::shared_ptr<DmaBufCompletion>* completion) {
     auto storage=frameStorage(seam);if(!storage)return storage.status();
     if(storage.value()->flipped)
         return Status::error(ErrorCode::invalid_argument,"Cylinder requires a top-first resident blended seam");
-    return cylinderGlobalDmaBufTexture(mesh,slave,master,storage.value()->texture,w,h,cpst,rotation,options,scale,output);
+    return cylinderGlobalDmaBufTexture(mesh,slave,master,storage.value()->texture,w,h,cpst,rotation,options,scale,output,completion);
 }
 Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
     const DjiEisDualCameraCpuMesh& mesh,const DmaBufImage& slave,const DmaBufImage& master,
     GLuint seamTexture,std::size_t w,std::size_t h,const DjiPisFlowAiSepCpstPayload& cpst,
     const DjiEisGlobalRotation3& rotation,const DjiEisCpuCylinderOptions& options,float scale,
-    const DmaBufImage& output) {
+    const DmaBufImage& output,std::shared_ptr<DmaBufCompletion>* completion) {
     auto status=makeCurrent();if(!status)return status;
     const bool external=master.format!=DmaBufPixelFormat::rgba8;
     if(external){status=ensureExternalPrograms();if(!status)return status;}
@@ -2373,6 +2424,7 @@ Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
         api_.glDispatchCompute((output.width+7)/8,(output.height+7)/8,1);
         api_.glMemoryBarrier(GL_ALL_BARRIER_BITS);
     }
+    if(completion)return submitDmaWork(*completion,slave,master,output);
     return finishDmaWork("DMA-BUF final render completion");
 }
 

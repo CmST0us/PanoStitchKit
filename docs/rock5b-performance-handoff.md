@@ -69,5 +69,39 @@ GPU 模型小图读回。
 大核 userspace 2.304 GHz，小核 1.8 GHz，DMC 2.112 GHz；温度约 51–52°C。
 本轮没有修改频率策略。CPU stage profile 包含排队与同步，不能直接当作纯 GPU/NPU 时间。
 
+## 原生 GPU fence 与最终投影实验
+
+`submitDmaBufFrame` 新增显式异步 DMA 入口，原 `processDmaBufFrame` 仍同步完成。
+GLES 导出原生 sync_file，保留至多三批帧 lease；消费者在 RGA/CPU 访问或复用
+allocation 前调用 `completion->wait()`。同一 completion 可从不同线程等待，
+reset/销毁后仍可等待；EGL 句柄不会跨线程逸出。创建 fence、flush、dup fd
+及所有权遵循 [EGL_ANDROID_native_fence_sync](https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_native_fence_sync.txt)。
+
+CLI/TUI 追加 `--async-gpu` 使用此入口，默认关闭；GPU 等待独立记录到
+`gpu_wait_seconds`。转换后的 RGBA/NV12 输入槽改写前也会等待，NV15 则由
+completion 保持 MPP buffer 引用，避免解码器过早覆盖。错误和丢弃路径同样
+保留依赖直到完成。只保留异步调度，着色器及像素计算没有变化。
+
+455 帧、4K50、9.1 秒素材：异步 17.718 秒，先后同步对照为 18.062、18.160 秒。
+异步加原生 RKNN 输入的完整 TUI 导出为 17.986 秒，没有进一步提升。
+三份输出的 SHA-256 都与上文基线相同。17.718 秒的实时系数为 0.514，
+仍未达到 1 分钟视频 1 分钟导出；按短素材折算约 117 秒，未用 60 秒素材实测。
+日志 `build/async-full.log`、`build/async-control-full.log`、
+`/home/flange/test-ai-async-native-full.mp4.zawjnp8n.log`。最早 `async-full.log`
+尚将 fence 等待计入 output_rga；最终版已单列，不能比较旧新 RGA 字段得出转换加速。
+
+合成验证包括两帧 resident seam 与同步输出逐位一致、29 帧 DMA/cache 压力、
+两个等待线程、重复等待、占用 completion 拒绝覆盖、reset 后等待、丢弃 completion
+与 session 销毁。实际 MPP/RKNN 异步 lookahead 包括三帧、非法帧/描述符/owner、
+未消费推理加未等待渲染时 reset/reinitialize；均通过。日志
+`build/async-synthetic.log`、`build/async-lifecycle.log`。macOS SDK 构建和 TUI 9 项测试通过。
+RGA 转 RGBA 的 12 帧同步/异步输出逐位相同，覆盖输入槽反复改写；
+关闭 allocation cache 的异步 NV15 50 帧也与默认基线 hash 相同。
+
+已撤回的实验：全局 compute 工作组 8×8、16×8、16×16、32×4 的 50 帧导出
+为 2.297、2.369、2.309、2.303 秒，输出一致，没有提升；UV 投影加最终补偿
+融合的 50 帧为 2.310 秒、整片 18.466 秒，未提速且改变插值顺序，代码已撤回。
+不要重新启用或把后者当作原算法等价实现。
+
 详细测速日志和验证范围见 [部署记录](rock5b-deployment.md)。历史未跟踪研究文件保留原样，
 没有作为本轮提交或部署的一部分。测试只上传自编源码，不上传私有二进制或参考素材。

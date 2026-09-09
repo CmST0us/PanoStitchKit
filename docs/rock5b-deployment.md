@@ -2,6 +2,11 @@
 
 ## 当前交付方向：先跑通，再达速，最后精度
 
+2026-09-09 已在新地址 `flange@172.17.30.177` 继续部署和验证。
+新增可选 `--async-gpu`，同份 455 帧素材实测 17.718 秒，仍未达到实时；
+输出与下述基线逐字节一致。原生 RKNN 输入、GPU 计时及本轮测试范围见
+[性能续做记录](rock5b-performance-handoff.md)。
+
 ### 最新实测：GPU 图像常驻与 DMA 分配复用
 
 完整 TUI 导出 `/home/flange/test-ai-allocation-full.mp4`：**18.030 秒**，
@@ -99,7 +104,7 @@ build/linux/pano_test_gles_resident_images --callback-only \
 build/linux/pano_test_gles_resident_images --alpha-only
 ```
 
-本轮暂停位置及后续候选见 [性能续做记录](rock5b-performance-handoff.md)。
+本轮进度及后续候选见 [性能续做记录](rock5b-performance-handoff.md)。
 
 ### 历史实测：跨帧推理、DMA 缓存与 CPU 光流后处理
 

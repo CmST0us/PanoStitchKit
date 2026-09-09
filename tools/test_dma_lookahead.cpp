@@ -34,6 +34,7 @@ std::size_t positive(const std::string& text) {
     return static_cast<std::size_t>(value);
 }
 struct Fixture {
+    bool asynchronous=false;
     DjiVideoMetadata metadata;
     DjiOq101Main10StitcherOptions options;
     // Decoder contexts outlive their retained native surfaces.
@@ -150,7 +151,11 @@ void checkTransfers(const DjiOq101Main10FrameDiagnostics& diagnostics) {
 DjiOq101Main10FrameDiagnostics process(DjiOq101Main10Stitcher& stitcher,const Fixture& fixture,
     std::size_t index,std::shared_ptr<const DjiOq101Main10DmaBufInput> next={}) {
     const auto& frame=fixture.frames.at(index);
-    auto result=take(stitcher.processDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next)));
+    auto result=take(fixture.asynchronous
+        ?stitcher.submitDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next))
+        :stitcher.processDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next)));
+    require(bool(result.completion)==fixture.asynchronous,"Unexpected DMA completion mode");
+    if(result.completion)check(result.completion->wait());
     require(result.diagnostics.frame_index==index && stitcher.nextFrameIndex()==index+1 &&
             stitcher.state()==DjiOq101Main10StitcherState::ready,
             "Successful DMA frame did not advance exactly once");
@@ -195,10 +200,11 @@ void checkReleased(const TrackedAnnouncement& item,const char* operation) {
 
 int main(int argc,char** argv) try {
     require(argc>=2,"Usage: pano_test_dma_lookahead input.OSV --resources snapshot --rknn-model file [--width 3840] [--seam-width 960]");
-    std::string resources,model;
+    std::string resources,model;bool asynchronous=false;
     std::size_t width=3840,seamWidth=960;
     for(int at=2;at<argc;++at) {
         const std::string option=argv[at];
+        if(option=="--async-gpu"){asynchronous=true;continue;}
         require(at+1<argc,"Missing value for "+option);
         const std::string value=argv[++at];
         if(option=="--resources")resources=std::filesystem::absolute(value).string();
@@ -210,6 +216,7 @@ int main(int argc,char** argv) try {
     require(!resources.empty() && !model.empty(),"--resources and --rknn-model are required");
     require(width>=4 && width<=7680 && width%4==0,"Output width must be a multiple of four in 4..7680");
     auto fixture=load(argv[1],resources,model,width,seamWidth);
+    fixture.asynchronous=asynchronous;
     std::cout<<"transfer_expectation="<<(residentImagesEnabled()?"resident_zero_overlap_transfers":"legacy_measured_overlap_transfers")<<'\n';
     DjiOq101Main10Stitcher stitcher;
     initialize(stitcher,fixture);
@@ -257,6 +264,16 @@ int main(int argc,char** argv) try {
         process(*scoped,fixture,0,held.input);held.input.reset();
         require(!held.leases[0].expired() && !held.leases[1].expired(),"Destructor fixture has no retained pending");
         scoped.reset();checkReleased(held,"destruction");
+    }
+    if(asynchronous){
+        initialize(stitcher,fixture);
+        auto nextTracked=tracked(fixture.frames[1]);
+        const auto& frame=fixture.frames[0];
+        auto submitted=take(stitcher.submitDmaBufFrame(0,frame.slave,frame.master,fixture.output,nextTracked.input));
+        require(bool(submitted.completion),"Missing completion before pending reset");
+        nextTracked.input.reset();stitcher.reset();
+        check(submitted.completion->wait());checkReleased(nextTracked,"asynchronous pending reset");
+        std::cout<<"passed=async_pending_inference_and_render_reset\n";
     }
     std::cout<<"passed=destruct_unconsumed_pending\nDMA lookahead lifecycle: all cases passed\n";
     return 0;
