@@ -323,7 +323,7 @@ Result<DjiPanoRectBgra8Pair> GpuComputeSession::renderPanoRectDmaBufRows(
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s=impl_->requireReadyUnlocked();if(!s)return s;
     for(auto image:{&master,&slave}){s=image->validate();if(!s)return s;}
-    if(master.format!=slave.format)return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15 formats");
+    if(master.format!=slave.format)return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15/AFBC formats");
     s=internal::validateGpuPanoRectGeometry(backendLabel(impl_->backend),mesh,masks,w,h,first,rows);if(!s)return s;
     auto result=impl_->impl->panoRectDmaBufRows(mesh,masks,w,h,first,rows,master,slave);
     if(!result)return impl_->fail(result.status());return result;
@@ -450,7 +450,7 @@ Status GpuComputeSession::renderCpstCylinderGlobalDmaBuf(
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s=impl_->requireReadyUnlocked();if(!s)return s;
     for(auto image:{&master,&slave,&output}){s=image->validate();if(!s)return s;}
-    if(master.format!=slave.format)return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15 formats");
+    if(master.format!=slave.format)return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15/AFBC formats");
     if(output.format!=DmaBufPixelFormat::rgba8)return Status::error(ErrorCode::unsupported,"GLES DMA output requires RGBA8");
     s=internal::validateGpuMesh("GLES DMA",mesh,w,h);if(!s)return s;
     s=seam.validate();if(!s)return s;s=cpst.validate();if(!s)return s;

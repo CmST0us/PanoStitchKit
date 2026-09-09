@@ -43,7 +43,7 @@ struct Fixture {
     DmaBufImage output;
 };
 Fixture load(const std::string& path,const std::string& resources,
-             const std::string& model,std::size_t width,std::size_t seamWidth) {
+             const std::string& model,std::size_t width,std::size_t seamWidth,bool afbc) {
     constexpr std::size_t count=3;
     Fixture fixture;
     fixture.metadata=take(readDjiVideoMetadata(path));
@@ -62,8 +62,13 @@ Fixture load(const std::string& path,const std::string& resources,
                 stream.color.primaries==VideoColorPrimaries::bt709 &&
                 stream.color.transfer==VideoTransferFunction::bt709 && stream.color.matrix==VideoYCbCrMatrix::bt709,
                 "Requires matching BT.709 limited Main10 eyes");
+        if(afbc){
+            auto invalid=MppHevcDecoder::create({stream.parameter_sets,stream.color,stream.pixel_format,false,true});
+            require(!invalid && invalid.status().code==ErrorCode::invalid_argument,
+                    "AFBC request without native DMA output was accepted");
+        }
         fixture.decoders[eye]=take(MppHevcDecoder::create(
-            {stream.parameter_sets,stream.color,stream.pixel_format,true}));
+            {stream.parameter_sets,stream.color,stream.pixel_format,true,afbc}));
     }
     OsvDualCameraFrameScheduler scheduler;
     std::array<std::size_t,2> submitted{};
@@ -80,8 +85,9 @@ Fixture load(const std::string& path,const std::string& resources,
             const auto slave=*pair->camera01_slave.dma_buf_frame;
             const auto master=*pair->camera00_master.dma_buf_frame;
             check(slave.validate());check(master.validate());
-            require(slave.format==DmaBufPixelFormat::nv15 && master.format==DmaBufPixelFormat::nv15,
-                    "This lifecycle test requires direct MPP NV15 inputs");
+            const auto expected=afbc?DmaBufPixelFormat::afbc_yuv420_10bit:DmaBufPixelFormat::nv15;
+            require(slave.format==expected && master.format==expected,
+                    "This lifecycle test requires the requested direct MPP layout");
             fixture.frames.push_back({index,slave,master});
         }
         require(scheduler.pendingDecodedFrameCount()<=count*2,"Unexpected decode queue growth");
@@ -115,6 +121,12 @@ Fixture load(const std::string& path,const std::string& resources,
     options.ordinary_seam_width=seamWidth;
     fixture.output=take(allocateDmaBufImage(static_cast<std::uint32_t>(width),
         static_cast<std::uint32_t>(width/2),DmaBufPixelFormat::rgba8));
+    if(afbc){
+        auto status=convertRgaDmaBuf(fixture.frames[0].slave,fixture.output);
+        require(!status && status.code==ErrorCode::unsupported,"RGA accepted an unimplemented compressed input layout");
+        auto allocated=allocateDmaBufImage(64,64,DmaBufPixelFormat::afbc_yuv420_10bit);
+        require(!allocated && allocated.status().code==ErrorCode::invalid_argument,"RGA allocated a fake AFBC surface");
+    }
     return fixture;
 }
 void initialize(DjiOq101Main10Stitcher& stitcher,const Fixture& fixture) {
@@ -199,13 +211,14 @@ void checkReleased(const TrackedAnnouncement& item,const char* operation) {
 } // namespace
 
 int main(int argc,char** argv) try {
-    require(argc>=2,"Usage: pano_test_dma_lookahead input.OSV --resources snapshot --rknn-model file [--int8] [--async-gpu] [--width 3840] [--seam-width 960]");
-    std::string resources,model;bool asynchronous=false,quantized=false;
+    require(argc>=2,"Usage: pano_test_dma_lookahead input.OSV --resources snapshot --rknn-model file [--int8] [--afbc] [--async-gpu] [--width 3840] [--seam-width 960]");
+    std::string resources,model;bool asynchronous=false,quantized=false,afbc=false;
     std::size_t width=3840,seamWidth=960;
     for(int at=2;at<argc;++at) {
         const std::string option=argv[at];
         if(option=="--async-gpu"){asynchronous=true;continue;}
         if(option=="--int8"){quantized=true;continue;}
+        if(option=="--afbc"){afbc=true;continue;}
         require(at+1<argc,"Missing value for "+option);
         const std::string value=argv[++at];
         if(option=="--resources")resources=std::filesystem::absolute(value).string();
@@ -216,7 +229,7 @@ int main(int argc,char** argv) try {
     }
     require(!resources.empty() && !model.empty(),"--resources and --rknn-model are required");
     require(width>=4 && width<=7680 && width%4==0,"Output width must be a multiple of four in 4..7680");
-    auto fixture=load(argv[1],resources,model,width,seamWidth);
+    auto fixture=load(argv[1],resources,model,width,seamWidth,afbc);
     if(quantized)fixture.options.ordinary_inference_backend=DjiAiInferenceBackend::rknn_int8;
     fixture.asynchronous=asynchronous;
     std::cout<<"transfer_expectation="<<(residentImagesEnabled()?"resident_zero_overlap_transfers":"legacy_measured_overlap_transfers")<<'\n';
@@ -231,7 +244,7 @@ int main(int argc,char** argv) try {
     if(!residentImagesEnabled())require(first.pano_bgra8_readback_count || second.pano_bgra8_readback_count ||
         last.pano_bgra8_readback_count,"Legacy three-frame route never reported its Pano readback");
     std::cout<<"passed=three_frames_and_announcement_snapshot\n";
-    for(unsigned kind=0;kind<3;++kind) {
+    for(unsigned kind=0;kind<(afbc?4U:3U);++kind) {
         stitcher.reset();initialize(stitcher,fixture);
         process(stitcher,fixture,0,std::make_shared<DjiOq101Main10DmaBufInput>(fixture.frames[1]));
         auto changed=fixture.frames[1];
@@ -239,6 +252,9 @@ int main(int argc,char** argv) try {
         else if(kind==1) {
             ++changed.slave.size_bytes;check(changed.slave.validate());
             rejected(stitcher,fixture,1,changed,"changed_descriptor");
+        } else if(kind==3) {
+            changed.slave.crop_top+=2;check(changed.slave.validate());
+            rejected(stitcher,fixture,1,changed,"changed_afbc_crop");
         } else {
             changed.slave.lease=differentOwner(changed.slave.lease);
             require(changed.slave.fd==fixture.frames[1].slave.fd &&

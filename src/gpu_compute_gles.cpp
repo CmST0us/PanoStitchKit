@@ -691,6 +691,8 @@ private:
         const DjiEisDualCameraCpuMesh&,const DjiPanoRectMaskPair&,
         std::size_t,std::size_t,std::size_t,std::size_t,GLuint,GLuint,bool external=false);
     Result<GLuint> importDma(const std::string&,const DmaBufImage&);
+    static Result<std::string> externalRawSource(std::string);
+    void bindDmaCrop(GLuint,const DmaBufImage&,const DmaBufImage&);
     Status retainDmaFrames(std::initializer_list<const DmaBufImage*>);
     Status finishDmaWork(const char* operation);
     Status submitDmaWork(std::shared_ptr<DmaBufCompletion>& completion,
@@ -713,12 +715,12 @@ private:
                a.st_rdev==b.st_rdev && a.st_size==b.st_size;
     }
     static bool sameDmaLayout(const DmaBufImage& a,const DmaBufImage& b) noexcept {
-        // This API admits only linear single-fd images: plane 0 offset is zero,
-        // chroma offset is stride*storage_height, and both pitches are stride.
+        // Single-fd images have implicit linear planes or fixed sparse AFBC.
         // YUV color/range hints are fixed to BT.709 limited by importDma.
         return a.width==b.width && a.height==b.height &&
                a.stride_bytes==b.stride_bytes && a.storage_height==b.storage_height &&
-               a.size_bytes==b.size_bytes && a.format==b.format;
+               a.size_bytes==b.size_bytes && a.format==b.format &&
+               a.storage_width==b.storage_width && a.crop_left==b.crop_left && a.crop_top==b.crop_top;
     }
     static Result<struct stat> dmaAllocationIdentity(int fd) {
         struct stat identity{};
@@ -1183,6 +1185,45 @@ Status GlesComputeBackend::buildPrograms() {
     return checkGl("初始化 program 与 uniform 缓存");
 }
 
+Result<std::string> GlesComputeBackend::externalRawSource(std::string source) {
+    for(const std::string name:{"master_texture","slave_texture"}) {
+        const std::string sample="texture("+name+", ";
+        auto at=source.find(sample);
+        if(at==std::string::npos)
+            return Status::error(ErrorCode::invalid_format,"External shader raw sample anchor missing");
+        const std::string call="sample_"+name+"(";
+        while(at!=std::string::npos){source.replace(at,sample.size(),call);at=source.find(sample,at+call.size());}
+        const std::string declaration="uniform highp sampler2D "+name+";";
+        at=source.find(declaration);
+        if(at==std::string::npos)
+            return Status::error(ErrorCode::invalid_format,"External shader raw sampler anchor missing");
+        // Validate/clamp in visible coordinates first. The linear branch keeps
+        // the original texture sample; AFBC padding must never enter filtering.
+        source.replace(at,declaration.size(),
+            "uniform highp samplerExternalOES "+name+";\n"
+            "uniform vec4 "+name+"_visible;\n"
+            "uniform vec2 "+name+"_storage;\n"
+            "vec4 sample_"+name+"(vec2 uv){\n"
+            "    if("+name+"_storage.x==0.0)return texture("+name+",uv);\n"
+            "    vec2 p=clamp(uv*"+name+"_visible.xy,vec2(0.5),"+name+"_visible.xy-0.5);\n"
+            "    return texture("+name+",(p+"+name+"_visible.zw)/"+name+"_storage);\n}"
+        );
+    }
+    return source;
+}
+void GlesComputeBackend::bindDmaCrop(GLuint program,const DmaBufImage& master,const DmaBufImage& slave) {
+    api_.glUseProgram(program);
+    const auto bind=[&](const char* name,const DmaBufImage& image) {
+        const std::string base=name;
+        const bool afbc=image.format==DmaBufPixelFormat::afbc_yuv420_10bit;
+        api_.glUniform4f(api_.glGetUniformLocation(program,(base+"_visible").c_str()),
+            float(image.width),float(image.height),float(image.crop_left),float(image.crop_top));
+        api_.glUniform2f(api_.glGetUniformLocation(program,(base+"_storage").c_str()),
+            afbc?float(image.storage_width):0.f,afbc?float(image.storage_height):0.f);
+    };
+    bind("master_texture",master);bind("slave_texture",slave);
+}
+
 Status GlesComputeBackend::ensureExternalPrograms() {
     if (external_pano_rect_program_ && external_cylinder_program_) return Status::success();
     bool supported = false;
@@ -1199,15 +1240,8 @@ Status GlesComputeBackend::ensureExternalPrograms() {
                            const char* label) -> Result<GLuint> {
         std::string source = fragment_source;
         source.insert(source.find('\n') + 1, "#extension GL_OES_EGL_image_external_essl3 : require\n");
-        // Only the two raw fisheyes are external YUV textures. Masks, seam,
-        // correction tables and all framebuffer targets retain their formats.
-        for (const char* name : {"master_texture", "slave_texture"}) {
-            const std::string original = std::string("uniform highp sampler2D ") + name + ";";
-            const auto position = source.find(original);
-            if (position == std::string::npos) return Status::error(ErrorCode::invalid_format,
-                "External fisheye shader is missing a raw sampler");
-            source.replace(position, original.size(), std::string("uniform highp samplerExternalOES ") + name + ";");
-        }
+        auto external=externalRawSource(std::move(source));if(!external)return external.status();
+        source=std::move(external).value();
         auto vertex = compileShader(GL_VERTEX_SHADER, vertex_source, label);
         if (!vertex) return vertex.status();
         auto fragment = compileShader(GL_FRAGMENT_SHADER, source.c_str(), label);
@@ -2232,9 +2266,15 @@ Status GlesComputeBackend::validateDmaOutputAllocation(const DmaBufImage& output
 
 Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBufImage& buffer) {
     const GLenum target = buffer.format == DmaBufPixelFormat::rgba8 ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES;
+    const bool afbc=buffer.format==DmaBufPixelFormat::afbc_yuv420_10bit;
     if (buffer.format != DmaBufPixelFormat::rgba8 && buffer.format != DmaBufPixelFormat::nv12 &&
-        buffer.format != DmaBufPixelFormat::nv15)
-        return Status::error(ErrorCode::unsupported,"GLES DMA import requires RGBA8, NV12 or NV15");
+        buffer.format != DmaBufPixelFormat::nv15 && !afbc)
+        return Status::error(ErrorCode::unsupported,"GLES DMA import requires RGBA8, NV12, NV15 or sparse YU10 AFBC");
+    if(afbc){
+        const auto* extensions=api_.eglQueryString(display_,EGL_EXTENSIONS);
+        if(!extensions || !std::strstr(extensions,"EGL_EXT_image_dma_buf_import_modifiers"))
+            return Status::error(ErrorCode::unsupported,"AFBC requires EGL DMA-BUF modifier import");
+    }
     struct stat identity{};
     if(dma_allocation_cache_) {
         auto inspected=dmaAllocationIdentity(buffer.fd);if(!inspected)return inspected.status();
@@ -2282,12 +2322,18 @@ Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBu
     constexpr EGLint abgr8888='A'|('B'<<8)|('2'<<16)|('4'<<24);
     constexpr EGLint nv12='N'|('V'<<8)|('1'<<16)|('2'<<24);
     constexpr EGLint nv15='N'|('V'<<8)|('1'<<16)|('5'<<24);
-    const EGLint format = buffer.format == DmaBufPixelFormat::rgba8 ? abgr8888 :
+    constexpr EGLint yu10='Y'|('U'<<8)|('1'<<16)|('0'<<24);
+    const EGLint format = afbc ? yu10 : buffer.format == DmaBufPixelFormat::rgba8 ? abgr8888 :
         buffer.format == DmaBufPixelFormat::nv12 ? nv12 : nv15;
-    std::vector<EGLint> attributes={EGL_WIDTH,EGLint(buffer.width),EGL_HEIGHT,EGLint(buffer.height),
+    std::vector<EGLint> attributes={EGL_WIDTH,EGLint(afbc?buffer.storage_width:buffer.width),
+        EGL_HEIGHT,EGLint(afbc?buffer.storage_height:buffer.height),
         EGL_LINUX_DRM_FOURCC_EXT,format,EGL_DMA_BUF_PLANE0_FD_EXT,import_fd,
-        EGL_DMA_BUF_PLANE0_OFFSET_EXT,0,EGL_DMA_BUF_PLANE0_PITCH_EXT,EGLint(buffer.stride_bytes)};
-    if (target == GL_TEXTURE_EXTERNAL_OES) {
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT,0,EGL_DMA_BUF_PLANE0_PITCH_EXT,EGLint(afbc?buffer.stride_bytes*3/2:buffer.stride_bytes)};
+    if(afbc){
+        // ARM AFBC sparse, 16x16 superblocks, single YU10 plane; no UV plane.
+        attributes.insert(attributes.end(),{EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,0x41,
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,0x08000000});
+    } else if (target == GL_TEXTURE_EXTERNAL_OES) {
         const auto uv_offset = std::size_t(buffer.stride_bytes) * buffer.storage_height;
         if (uv_offset > std::size_t(std::numeric_limits<EGLint>::max()))
             return Status::error(ErrorCode::invalid_argument,"DMA chroma plane offset exceeds EGL range");
@@ -2295,14 +2341,17 @@ Result<GLuint> GlesComputeBackend::importDma(const std::string& slot,const DmaBu
         // MPP byte stride (e.g. 4864 for width3840), never a pixel conversion.
         attributes.insert(attributes.end(), {EGL_DMA_BUF_PLANE1_FD_EXT,import_fd,
             EGL_DMA_BUF_PLANE1_OFFSET_EXT,EGLint(uv_offset),
-            EGL_DMA_BUF_PLANE1_PITCH_EXT,EGLint(buffer.stride_bytes),
+            EGL_DMA_BUF_PLANE1_PITCH_EXT,EGLint(buffer.stride_bytes)});
+    }
+    if(target==GL_TEXTURE_EXTERNAL_OES){
+        attributes.insert(attributes.end(),{
             EGL_YUV_COLOR_SPACE_HINT_EXT,EGL_ITU_REC709_EXT,
             EGL_SAMPLE_RANGE_HINT_EXT,EGL_YUV_NARROW_RANGE_EXT});
     }
     attributes.push_back(EGL_NONE);
     auto image=createImage(display_,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,nullptr,attributes.data());
     if(image==EGL_NO_IMAGE_KHR)return Status::error(ErrorCode::unsupported,
-        std::string("EGL could not import linear ")+(buffer.format==DmaBufPixelFormat::rgba8?"RGBA8":
+        std::string("EGL could not import ")+(afbc?"YU10 sparse AFBC":buffer.format==DmaBufPixelFormat::rgba8?"RGBA8":
         buffer.format==DmaBufPixelFormat::nv12?"NV12":"NV15")+" DMA-BUF");
     GLuint texture=0;api_.glGenTextures(1,&texture);api_.glBindTexture(target,texture);
     bindImage(target,image);
@@ -2332,6 +2381,7 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectDmaBufRows(
     auto m=importDma("raw.master",master);if(!m)return m.status();
     auto s=importDma("raw.slave",slave);if(!s)return s.status();
     status=retainDmaFrames({&master,&slave});if(!status)return status;
+    if(external)bindDmaCrop(external_pano_rect_program_,master,slave);
     return panoRectTextures(mesh,masks,w,h,first,rows,m.value(),s.value(),external);
 }
 
@@ -2349,6 +2399,7 @@ Result<DjiPanoRectGpuBgra8Pair> GlesComputeBackend::panoRectDmaBufGpuRows(
     auto m=importDma("raw.master",master);if(!m)return m.status();
     auto s=importDma("raw.slave",slave);if(!s)return s.status();
     status=retainDmaFrames({&master,&slave});if(!status)return status;
+    if(external)bindDmaCrop(external_pano_rect_program_,master,slave);
     auto targets=panoRectTextureTargets(mesh,masks,w,h,first,rows,m.value(),s.value(),external,
         "resident.pano."+std::to_string(slot));
     if(!targets)return targets.status();
@@ -2424,6 +2475,7 @@ Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
     auto m=importDma("raw.master",master);if(!m)return m.status();
     auto out=importDma("final",output);if(!out)return out.status();
     status=retainDmaFrames({&master,&slave,&output});if(!status)return status;
+    if(external)bindDmaCrop(external_cylinder_program_,master,slave);
     auto cylinder=cylinderTextures(mesh,s.value(),m.value(),seamTexture,w,h,cpst,options,scale,float(slave.height),external,dma_direct_mesh_);
     if(!cylinder)return cylinder.status();
     if(dma_direct_mesh_ && dma_global_program_ && dma_global_external_!=external){
@@ -2493,6 +2545,7 @@ void main(){
     api_.glUniform3f(dma_global_uniforms_.row2,r[6],r[7],r[8]);
     api_.glUniform2ui(dma_global_uniforms_.output_size,output.width,output.height);
     if(dma_direct_mesh_){
+        if(external)bindDmaCrop(dma_global_program_,master,slave);
         status=bindDirectMeshInputs(s.value(),m.value(),seamTexture,cpst,options,scale,float(slave.height),external);
         if(!status)return status;
     }

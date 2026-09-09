@@ -217,7 +217,7 @@ def arguments(argv=None):
     parser.add_argument("--binary", type=Path, default=ROOT / default_binary)
     parser.add_argument("--dma-buf", action="store_true", help="Linux MPP/RGA/GLES 共享原始与输出画面缓冲；输出 HEVC 8-bit")
     parser.add_argument("--async-gpu", action="store_true", help="Linux DMA 实验：使用 GPU fence，让编码线程等待最终渲染")
-    parser.add_argument("--dma-input", choices=["rgba", "nv12", "nv15"], help="DMA 输入路径：RGA RGBA、RGA NV12 或 MPP NV15 直接导入")
+    parser.add_argument("--dma-input", choices=["rgba", "nv12", "nv15", "afbc"], help="DMA 输入路径：RGA RGBA/NV12、MPP NV15 或实验 AFBC 压缩缓冲直接导入")
     parser.add_argument("--serial", action="store_true", help="Linux DMA 串行对照：关闭解码、拼接、编码流水线及下一帧 AI 预取")
     parser.add_argument("--no-ai-lookahead", action="store_true", help="Linux DMA 对照：仅关闭下一帧 AI 预取，保留解码和编码流水线")
     parser.add_argument("--nn-native-float", action="store_true", help="Linux GPU 原生浮点推理；优先速度，尚未完成精度验收")

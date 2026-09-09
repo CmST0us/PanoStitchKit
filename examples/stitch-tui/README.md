@@ -26,6 +26,18 @@ python3 examples/stitch-tui/stitch.py ~/test.OSV ~/panorama.mp4 \
 先由 RGA 将输入转为 NV12；`rgba`（省略该选项时的默认值）保留 RGA
 RGBA 兼容路线。格式不支持时明确失败，不自动降低分辨率或跳帧。
 
+Rock 5B 可显式尝试 `--dma-input afbc`：MPP 输出压缩 Main10 缓冲，GLES
+直接导入并处理可见区域裁剪，输出仍经 RGA → MPP 编码。此路线要求驱动支持
+YU10 sparse 16×16 AFBC 导入，采样结果与 NV15 有差异，属于速度优先实验。
+同一 9.1 秒、455 帧、3840×1920 / 50 fps 素材，FP16 + 快速投影的交错测试
+墙钟从 NV15 的 13.39 / 13.54 秒降至 AFBC 的 12.23 / 12.21 秒，尚未达到实时。
+
+```sh
+PSK_DMA_DIRECT_MESH=1 python3 examples/stitch-tui/stitch.py ~/test.OSV ~/panorama-afbc.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
 `--dma-buf` 启用 MPP 硬解、RGA 格式转换、GLES 共享纹理、MPP 硬编，
 默认以三个固定缓冲槽并行处理解码、拼接和编码。原始鱼眼与最终全景
 不经 CPU 像素拷贝，AI 重叠区仍有 GPU/CPU 交换。并行 DMA 入口默认把下一帧

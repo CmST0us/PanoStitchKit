@@ -104,6 +104,20 @@ class StitchTests(unittest.TestCase):
         self.assertEqual(self.args.output.read_bytes(), b"mp4")
         self.assertFalse(list(self.root.glob('.panostitch-*')))
 
+    def test_afbc_input_requires_dma_and_is_passed_explicitly(self):
+        self.args.input.touch()
+        (self.root / 'SHA256SUMS').touch()
+        self.renderer("assert '--dma-buf' in sys.argv\n"
+                      "assert sys.argv[sys.argv.index('--dma-input')+1] == 'afbc'\n"
+                      "Path(sys.argv[2]).write_bytes(b'mp4')\n")
+        options=[str(self.args.input),str(self.args.output),'--binary',str(self.binary),
+                 '--resources',str(self.root),'--dma-input','afbc']
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            stitch.arguments(options)
+        self.args=stitch.arguments(options+['--dma-buf'])
+        self.run_export()
+        self.assertEqual(self.args.output.read_bytes(),b'mp4')
+
     def test_no_clobber_on_output_race(self):
         self.args.output.write_bytes(b"other writer")
         self.renderer("Path(sys.argv[2]).write_bytes(b'mp4')\n")

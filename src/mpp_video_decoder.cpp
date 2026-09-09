@@ -18,6 +18,8 @@ namespace panostitchkit {
 namespace {
 Status error(const char* message){return Status::error(ErrorCode::io_error,message);}
 Status validate(const MppHevcDecoderConfig& c){
+    if(c.afbc && !c.native_dma_buf)
+        return Status::error(ErrorCode::invalid_argument,"MPP AFBC requires native DMA-BUF output");
     if(c.parameter_sets.nal_length_size!=4 || c.parameter_sets.vps.empty() || c.parameter_sets.sps.empty() || c.parameter_sets.pps.empty())
         return Status::error(ErrorCode::invalid_argument,"MPP decoder requires complete 4-byte hvcC parameter sets");
     auto sps=internal::parseHevcSpsConfigurationFields(c.parameter_sets.sps);
@@ -60,13 +62,22 @@ struct MppHevcDecoder::Impl {
         if(timing==pending.end())return fail(error("MPP returned unknown or duplicate frame timestamp"));
         const auto w=mpp_frame_get_width(f),h=mpp_frame_get_height(f);
         const auto stride=mpp_frame_get_hor_stride(f),vs=mpp_frame_get_ver_stride(f);
-        if(mpp_frame_get_fmt(f)!=MPP_FMT_YUV420SP_10BIT || !w || !h || w>16384 || h>16384 || w%2 || h%2 ||
+        const auto expected=MPP_FMT_YUV420SP_10BIT | (config.afbc?MPP_FRAME_FBC_AFBC_V2:0);
+        if(mpp_frame_get_fmt(f)!=expected || !w || !h || w>16384 || h>16384 || w%2 || h%2 ||
            stride<(w*10+7)/8 || vs<h)return fail(error("Unsupported MPP Main10 layout"));
+        if(!config.afbc && (mpp_frame_get_offset_x(f) || mpp_frame_get_offset_y(f)))
+            return fail(error("Unexpected linear MPP crop"));
         if(config.native_dma_buf){
             auto image=std::make_shared<DmaBufImage>();
             image->fd=mpp_buffer_get_fd(buffer);image->width=w;image->height=h;
             image->stride_bytes=stride;image->storage_height=vs;image->size_bytes=mpp_buffer_get_size(buffer);
-            image->format=DmaBufPixelFormat::nv15;
+            image->format=config.afbc?DmaBufPixelFormat::afbc_yuv420_10bit:DmaBufPixelFormat::nv15;
+            if(config.afbc){
+                image->storage_width=mpp_frame_get_fbc_hdr_stride(f);
+                image->crop_left=mpp_frame_get_offset_x(f);image->crop_top=mpp_frame_get_offset_y(f);
+                if(image->storage_width!=mpp_frame_get_hor_stride_pixel(f))
+                    return fail(error("MPP AFBC header and pixel strides differ"));
+            }
             if(mpp_buffer_inc_ref(buffer)!=MPP_OK)return fail(error("MPP DMA-BUF retain failed"));
             image->lease=std::shared_ptr<void>(buffer,[](void* p){mpp_buffer_put(p);});
             auto status=image->validate();if(!status)return fail(status);
@@ -119,6 +130,11 @@ Result<std::unique_ptr<MppHevcDecoder>> MppHevcDecoder::create(const MppHevcDeco
     RK_U32 split=0;
     if(p->api->control(p->ctx,MPP_DEC_SET_PARSER_SPLIT_MODE,&split)!=MPP_OK || mpp_init(p->ctx,MPP_CTX_DEC,MPP_VIDEO_CodingHEVC)!=MPP_OK)
         return error("MPP HEVC initialization failed");
+    if(config.afbc){
+        auto format=static_cast<MppFrameFormat>(MPP_FRAME_FBC_AFBC_V2);
+        if(p->api->control(p->ctx,MPP_DEC_SET_OUTPUT_FORMAT,&format)!=MPP_OK)
+            return error("MPP AFBC output request failed");
+    }
     return std::unique_ptr<MppHevcDecoder>(new MppHevcDecoder(std::move(p)));
 #else
     return Status::error(ErrorCode::unsupported,"MPP support was not compiled");

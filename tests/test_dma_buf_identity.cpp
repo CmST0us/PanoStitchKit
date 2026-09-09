@@ -35,6 +35,40 @@ int main()try{
     // A reused fd with a newly retained allocation is a different frame buffer.
     rejectChange(base,[](auto& x){x.lease=std::make_shared<int>(1);});
 
+    auto afbc=base;
+    afbc.format=DmaBufPixelFormat::afbc_yuv420_10bit;
+    afbc.width=afbc.height=32;afbc.storage_width=afbc.storage_height=64;
+    afbc.stride_bytes=80;afbc.crop_left=afbc.crop_top=4;afbc.size_bytes=65536;
+    require(afbc.validate().ok(),"Valid cropped AFBC rejected");
+    rejectChange(afbc,[](auto& x){x.crop_top+=2;});
+    rejectChange(afbc,[](auto& x){x.crop_left+=2;});
+    rejectChange(afbc,[](auto& x){x.storage_width+=16;x.stride_bytes+=20;});
+    rejectChange(afbc,[](auto& x){x.storage_height+=16;});
+    for(unsigned invalid=0;invalid<8;++invalid){
+        auto bad=afbc;
+        if(invalid==0)bad.storage_width=0;
+        if(invalid==1)bad.storage_height=63;
+        if(invalid==2)bad.crop_top=34;
+        if(invalid==3)bad.crop_left=34;
+        if(invalid==4)++bad.crop_top;
+        if(invalid==5)--bad.stride_bytes;
+        if(invalid==6)bad.size_bytes=8447; // 16 headers + 16 sparse bodies need 8448.
+        if(invalid==7)bad.storage_width=0xffffffffU;
+        require(!bad.validate(),"Invalid compressed layout accepted");
+    }
+    afbc.size_bytes=8448;require(afbc.validate().ok(),"Minimum AFBC allocation rejected");
+    afbc.width=afbc.height=3840;afbc.storage_width=3840;afbc.storage_height=3856;
+    afbc.stride_bytes=4800;afbc.crop_left=0;afbc.crop_top=4;afbc.size_bytes=30539520;
+    require(afbc.validate().ok(),"Actual MPP AFBC allocation rejected");
+    --afbc.size_bytes;require(!afbc.validate(),"Truncated actual AFBC allocation accepted");
+    for(unsigned field=0;field<3;++field){
+        auto bad=base;
+        if(field==0)bad.storage_width=64;
+        if(field==1)bad.crop_left=2;
+        if(field==2)bad.crop_top=2;
+        require(!bad.validate(),"Linear format accepted AFBC-only metadata");
+    }
+
     int storage=0;
     auto first=base,second=base;
     first.lease=std::shared_ptr<void>(&storage,[](void*){});
