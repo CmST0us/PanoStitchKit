@@ -82,6 +82,25 @@ build/linux/pano_test_gles_resident_images --callback-only \
   --rknn-model build/ordinary-fp16.rknn
 ```
 
+### 可选实验：GPU alpha 按列分段扫描
+
+`PSK_GLES_PARALLEL_ALPHA=1` 将每列串行扫描改为 8×8 工作组分段扫描，
+通过 shared memory 归并整数行号；保留 warp 的 0.5 和 overlap 的 0.99
+判定、行方向和后续浮点公式。该开关在 session 创建时固定，**默认关闭**。
+
+50 帧开启/关闭分别为 2.320/2.311 秒；完整 455 帧开启时为 18.077 秒，
+与本轮默认调度 17.963 秒没有可确认的提升，输出 SHA-256 仍相同。
+完整日志 `/home/flange/test-ai-alpha-parallel-full.mp4.sr5909k1.log`。
+实际 GPU 的 42 组合成测试通过，覆盖 7 种尺寸、全空/全满、alpha
+127/128 和 252/253、断续洞、尾部线程及 CPU 阈值/边界交叉对照。
+原有 resident images/overlap 回归也通过。专项命令：
+
+```sh
+build/linux/pano_test_gles_resident_images --alpha-only
+```
+
+本轮暂停位置及后续候选见 [性能续做记录](rock5b-performance-handoff.md)。
+
 ### 历史实测：跨帧推理、DMA 缓存与 CPU 光流后处理
 
 最终 TUI 导出 `/home/flange/test-ai-dma-lookahead-final.mp4`：**20.663 秒**，

@@ -664,6 +664,7 @@ private:
     Result<DjiAiPreparedImages> aiPrepareTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,PixelFormat,std::size_t,std::size_t);
     Result<std::array<GLuint,2>> dispatchAiWarpTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,bool,const FlowField&,GLuint,std::size_t,std::size_t,float,float,bool,const std::string& output_prefix="ai.warp.output.");
     Result<GLuint> dispatchAiWarpThresholds(const std::array<GLuint,2>&,std::size_t,std::size_t,bool);
+    static Result<std::string> parallelAlphaShaderSource(const char*,bool threshold_scan);
     struct TextureOverlap {DjiWarpedMaskBoundaries boundaries;DjiAiCompensationRenderFrame compensation;GLuint image;};
     struct TextureOverlapPreparation {DjiWarpedMaskBoundaries boundaries;std::array<Image,2> statistics;};
     Result<TextureOverlapPreparation> prepareOverlapWarpedTextures(const std::array<GLuint,2>&,std::size_t,std::size_t,std::size_t,std::size_t,std::size_t);
@@ -756,6 +757,10 @@ private:
     GLuint ai_overlap_bounds_buffer_=0,ai_overlap_params_buffer_=0,ai_overlap_blend_buffer_=0;
     GLuint dma_global_program_=0;
     GLuint ai_warp_threshold_program_=0;
+    const bool gles_parallel_alpha_=[] {
+        const char* value=std::getenv("PSK_GLES_PARALLEL_ALPHA");
+        return value && std::strcmp(value,"1")==0;
+    }();
     struct WarpThresholdContent {GLuint texture=0;std::size_t height=0;} warp_threshold_content_;
     GLuint dma_global_trig_program_=0;
     GLint dma_global_trig_output_size_=-1;
@@ -2408,6 +2413,61 @@ Result<DjiPanoRectBgra8Pair> GlesComputeBackend::panoRectP010Rows(
     return panoRectTextures(mesh,masks,w,h,first,rows,a.value(),b.value());
 }
 
+Result<std::string> GlesComputeBackend::parallelAlphaShaderSource(const char* original,bool threshold_scan) {
+    std::string code=original;
+    const std::string layout="layout(local_size_x=64) in;";
+    const auto layout_at=code.find(layout);
+    if(layout_at==std::string::npos)
+        return Status::error(ErrorCode::io_error,"Parallel alpha shader layout anchor missing");
+    code.replace(layout_at,layout.size(),
+        "layout(local_size_x=8,local_size_y=8) in;\n"
+        "shared int first_invalid[64];\nshared int last_invalid[64];");
+    const auto begin=code.find("    int x=int(gl_GlobalInvocationID.x);");
+    const auto end=code.find(threshold_scan?"    if(top-bottom<45)":"    rows[x]=last;",begin);
+    if(begin==std::string::npos || end==std::string::npos)
+        return Status::error(ErrorCode::io_error,"Parallel alpha shader scan anchor missing");
+    const std::string physical_row=threshold_scan?"source_flipped!=0?size.y-1-y:y":"size.y-1-y";
+    const std::string predicate=threshold_scan?"0.5":"0.99";
+    std::string scan=R"GLSL(    int x=int(gl_GlobalInvocationID.x);ivec2 size=textureSize(upper_image,0);
+    int lane=int(gl_LocalInvocationID.y),column=int(gl_LocalInvocationID.x);
+    int index=lane*8+column;
+    int begin_row=(size.y*lane)/8,end_row=(size.y*(lane+1))/8;
+    int first_row=size.y,last_row=-1;
+    // Invalid x lanes and empty y bands must still reach the shared barrier.
+    if(x<size.x){
+        for(int y=begin_row;y<end_row;++y){
+            int row=PHYSICAL_ROW;
+            if(texelFetch(upper_image,ivec2(x,row),0).a<PREDICATE){first_row=y;break;}
+        }
+        for(int y=end_row-1;y>=begin_row;--y){
+            int row=PHYSICAL_ROW;
+            if(texelFetch(lower_image,ivec2(x,row),0).a<PREDICATE){last_row=y;break;}
+        }
+    }
+    first_invalid[index]=first_row;last_invalid[index]=last_row;
+    barrier();
+    if(lane!=0 || x>=size.x)return;
+    int first_bad=size.y,last_bad=-1;
+    for(int band=0;band<8;++band){
+        first_bad=min(first_bad,first_invalid[band*8+column]);
+        last_bad=max(last_bad,last_invalid[band*8+column]);
+    }
+)GLSL";
+    for(const auto& entry:{std::pair<std::string,std::string>{"PHYSICAL_ROW",physical_row},
+                          std::pair<std::string,std::string>{"PREDICATE",predicate}}) {
+        for(auto at=scan.find(entry.first);at!=std::string::npos;at=scan.find(entry.first,at+entry.second.size()))
+            scan.replace(at,entry.first.size(),entry.second);
+    }
+    // Sentinels preserve all-valid columns. The min/max operations involve
+    // only integer row indices; downstream floating-point formulas are intact.
+    if(threshold_scan)
+        scan+="    int top=first_bad==size.y?size.y-1:max(first_bad-1,0);\n    int bottom=last_bad+1;\n";
+    else
+        scan+="    int last=first_bad==size.y?size.y-1:max(first_bad-1,0);\n    int first=last_bad+1;\n";
+    code.replace(begin,end-begin,scan);
+    return code;
+}
+
 Result<GLuint> GlesComputeBackend::dispatchAiWarpThresholds(const std::array<GLuint,2>& images,
     std::size_t w,std::size_t h,bool source_flipped) {
     if(!ai_warp_threshold_program_){
@@ -2449,6 +2509,11 @@ void main(){
     thresholds[x]=float(size.y)<value?float(size.y):value;
 }
 )GLSL";
+        std::string parallel_source;
+        if(gles_parallel_alpha_){
+            auto generated=parallelAlphaShaderSource(source,true);if(!generated)return generated.status();
+            parallel_source=std::move(generated).value();source=parallel_source.c_str();
+        }
         auto shader=compileShader(GL_COMPUTE_SHADER,source,"ai.warp.thresholds");if(!shader)return shader.status();
         auto program=linkProgram({shader.value()},"ai.warp.thresholds");if(!program)return program.status();
         ai_warp_threshold_program_=program.value();
@@ -2484,7 +2549,8 @@ void main(){
     api_.glUniform1i(location("upper_image"),0);api_.glUniform1i(location("lower_image"),1);
     api_.glUniform1i(location("coefficients"),2);api_.glUniform1i(location("source_flipped"),source_flipped);
     api_.glUniform1f(location("epsilon_height"),size);
-    api_.glDispatchCompute((w+63)/64,1,1);
+    const std::size_t columns_per_group=gles_parallel_alpha_?8:64;
+    api_.glDispatchCompute((w+columns_per_group-1)/columns_per_group,1,1);
     api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     auto status=checkGl("GPU warp thresholds");if(!status)return status;
     return ai_warp_thresholds_;

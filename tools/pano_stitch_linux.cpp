@@ -181,12 +181,14 @@ int main(int argc, char** argv) try {
     const bool cpuFinish=dma&&(!forceGlesFinish || std::string(forceGlesFinish)!="1");
     auto enabled=[](const char* name){const auto* value=std::getenv(name);return !value || std::string(value)!="0";};
     const auto* compensationLookahead=std::getenv("PSK_COMPENSATION_LOOKAHEAD");
+    const auto* parallelAlpha=std::getenv("PSK_GLES_PARALLEL_ALPHA");
     std::cerr<<"stage=stitching decoder=mpp encoder=mpp output_bit_depth=8 video_only=1 ai=source eis=1 width="
              <<width<<" height="<<width/2<<" fps="<<double(fps.numerator)/fps.denominator
              <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" resident_images="<<(dma&&enabled("PSK_GLES_RESIDENT_IMAGES")&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" allocation_cache="<<(dma&&enabled("PSK_DMA_ALLOCATION_CACHE"))
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
+             <<" parallel_alpha="<<(parallelAlpha && std::string(parallelAlpha)=="1")
              <<" geometry_prefetch="<<(dma&&enabled("PSK_GEOMETRY_PREFETCH"))<<" pipeline_depth="<<(dma&&!serial?3:1)
              <<" ai_lookahead="<<aiLookahead
              <<" compensation_lookahead="<<(aiLookahead && enabled("PSK_GLES_RESIDENT_IMAGES") &&

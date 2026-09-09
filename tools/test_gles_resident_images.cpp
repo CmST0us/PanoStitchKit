@@ -100,6 +100,17 @@ struct AllocationCacheScope {
         else unsetenv("PSK_DMA_ALLOCATION_CACHE");
     }
 };
+struct ParallelAlphaScope {
+    bool had_value=false;std::string previous;
+    explicit ParallelAlphaScope(bool enabled) {
+        if(const char* value=std::getenv("PSK_GLES_PARALLEL_ALPHA")){had_value=true;previous=value;}
+        require(setenv("PSK_GLES_PARALLEL_ALPHA",enabled?"1":"0",1)==0,"Could not configure alpha-scan test");
+    }
+    ~ParallelAlphaScope() {
+        if(had_value)setenv("PSK_GLES_PARALLEL_ALPHA",previous.c_str(),1);
+        else unsetenv("PSK_GLES_PARALLEL_ALPHA");
+    }
+};
 struct TrackedDma {
     DmaBufImage image;
     std::weak_ptr<void> frame_lease;
@@ -218,6 +229,111 @@ void compareCompensation(const DjiAiCompensationRenderFrame& a,const DjiAiCompen
             p.edge_y_01,p.edge_cr_01,p.edge_cb_01,p.edge_alpha_00,p.edge_alpha_01);
     };
     require(payload(a.cylinder_cpst)==payload(b.cylinder_cpst),"Split compensation Cylinder payload differs");
+}
+
+std::uint8_t scanAlpha(unsigned pattern,unsigned eye,unsigned x,unsigned y,unsigned h) {
+    if(pattern<2)return pattern?0:255; // Entirely valid/invalid, including h=1.
+    switch(x%16) {
+        case 0:return 255;
+        case 1:return 0;
+        case 2:return eye?255:128;
+        case 3:return eye?255:127;
+        case 4:return eye?128:255;
+        case 5:return eye?127:255;
+        case 6:return eye?253:252;
+        case 7:return eye?252:253;
+        case 8:return y==(eye?h-1:0)?127:255;
+        case 9:return y==(eye?0:h-1)?127:255;
+        // Multiple holes distinguish the FIRST upper invalid row and LAST
+        // lower invalid row from counting coverage or finding any valid row.
+        case 10:return (eye?(y==h/8 || y==h/4):(y==3*h/4 || y==7*h/8))?127:255;
+        case 11:return (eye?(y==h/8 || y==h/4):(y==3*h/4 || y==7*h/8))?252:253;
+        case 12:case 13:case 14:return !eye && y>44+x%16-12?127:255;
+        default:return eye?(y<3?127:255):(y>48?127:255);
+    }
+}
+DjiPanoRectMaskPair alphaScanMasks(unsigned w,unsigned h,unsigned pattern) {
+    DjiPanoRectMaskPair result;
+    for(unsigned eye=0;eye<2;++eye) {
+        auto& mask=eye?result.camera_0_master:result.camera_1_slave;
+        mask.width=w*2;mask.height=h+2;mask.srgb_sampling=true;
+        mask.encoded_red.resize(mask.width*mask.height);
+        for(unsigned y=0;y<h+2;++y)for(unsigned x=0;x<w;++x) {
+            const auto alpha=scanAlpha(pattern,eye,x,std::clamp(int(y)-1,0,int(h)-1),h);
+            // Each projected pixel samples two horizontal mask texels equally.
+            // sRGB 253/254 average to alpha byte 252; a pair of 254s gives 253.
+            // This puts consecutive bytes on both sides of the .99 predicate.
+            std::uint8_t lo=alpha,hi=alpha;
+            if(alpha==127)lo=hi=187;
+            else if(alpha==128)lo=hi=188;
+            else if(alpha==252){lo=253;hi=254;}
+            else if(alpha==253)lo=hi=254;
+            mask.encoded_red[y*mask.width+x*2]=lo;
+            mask.encoded_red[y*mask.width+x*2+1]=hi;
+        }
+    }
+    return result;
+}
+void parallelAlphaScans() {
+    // The option is captured by the backend, so use separate sessions and
+    // restore the caller's environment before running either one.
+    GpuComputeSession serial,parallel;
+    {ParallelAlphaScope scope(false);initialize(serial);}
+    {ParallelAlphaScope scope(true);initialize(parallel);}
+    const std::array<std::array<unsigned,2>,7> geometries={{{1,1},{7,45},{8,46},{9,47},{65,97},{129,129},{33,257}}};
+    std::array<bool,256> observed{};unsigned checks=0;bool limitedWarp=false;
+    const auto read=[&](GpuComputeSession& session,const auto& handles) {
+        return std::array<Image,2>{take(session.readBgra8Frame(handles[0])),take(session.readBgra8Frame(handles[1]))};
+    };
+    for(const auto& size:geometries) {
+        const auto w=size[0],h=size[1];
+        MappedDma master((w+1)&~1u,(h+3)&~1u),slave((w+1)&~1u,(h+3)&~1u);
+        master.pattern(0,0);slave.pattern(1,1);
+        for(unsigned pattern=0;pattern<3;++pattern) {
+            const auto mask=alphaScanMasks(w,h,pattern);
+            const auto a=take(serial.renderPanoRectDmaBufGpuRows(mesh(),mask,w,h+2,1,h,master.image,slave.image));
+            const auto b=take(parallel.renderPanoRectDmaBufGpuRows(mesh(),mask,w,h+2,1,h,master.image,slave.image));
+            const auto pano=read(serial,std::array<GpuBgra8Frame,2>{a.upper,a.lower});
+            compareImages(pano,read(parallel,std::array<GpuBgra8Frame,2>{b.upper,b.lower}),"alpha-scan Pano inputs");
+            for(const auto& image:pano)for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)
+                observed[image.pixels[y*image.row_stride+x*4+3]]=true;
+            const auto thresholds=take(calculateDjiAiWarpThresholds(pano[0].view(),pano[1].view()));
+            if(pattern==1 || h<46)require(std::all_of(thresholds.begin(),thresholds.end(),[](float t){return t==0;}),
+                "Empty/short alpha scan did not produce zero warp limits");
+            for(unsigned moving=0;moving<2;++moving) {
+                FlowField input;input.width=2;input.height=2;input.row_stride=6;input.values.assign(12,0.f);
+                for(unsigned y=0;y<2;++y)for(unsigned x=0;x<2;++x)
+                    input.values[y*input.row_stride+x*2+1]=moving?-float(h):0.f;
+                serial.resetTransferCounters();parallel.resetTransferCounters();
+                const auto left=take(serial.prepareAiOverlap(a,input,1.f,1.f,std::min(w,17u),std::min(h,7u),h));
+                const auto right=take(parallel.prepareAiOverlap(b,input,1.f,1.f,std::min(w,17u),std::min(h,7u),h));
+                noSplitTransfers(serial,"serial alpha scan");noSplitTransfers(parallel,"parallel alpha scan");
+                const auto oldPixels=read(serial,left.warped),newPixels=read(parallel,right.warped);
+                const std::string name="alpha scan "+std::to_string(w)+"x"+std::to_string(h)+
+                    " pattern="+std::to_string(pattern)+" moving="+std::to_string(moving);
+                for(unsigned eye=0;eye<2;++eye)compare(oldPixels[eye],newPixels[eye],0,name+" serial/parallel warp");
+                compareImages(left.statistics,right.statistics,"serial/parallel alpha statistics");
+                // The public warp takes CPU-computed .5 limits; this exposes a
+                // wrong GPU limit through a deliberately limit-clamped flow.
+                const auto cpuThresholdWarp=take(warpDjiAiImages(pano[0].view(),pano[1].view(),input,thresholds,w,h,1.f,1.f));
+                for(unsigned eye=0;eye<2;++eye)compare(cpuThresholdWarp[eye],newPixels[eye],0,name+" CPU threshold warp");
+                const auto expected=take(updateDjiWarpedMaskBoundaries(newPixels[0].view(),newPixels[1].view(),.99f));
+                require(left.boundaries.imageL_last_valid_row==expected.imageL_last_valid_row &&
+                    left.boundaries.imageR_first_valid_row==expected.imageR_first_valid_row &&
+                    right.boundaries.imageL_last_valid_row==expected.imageL_last_valid_row &&
+                    right.boundaries.imageR_first_valid_row==expected.imageR_first_valid_row,name+": .99 boundary scan differs from CPU");
+                if(!moving && pattern<2)for(unsigned x=0;x<w;++x)
+                    require(expected.imageL_last_valid_row[x]==(pattern?0:int(h)-1) &&
+                        expected.imageR_first_valid_row[x]==(pattern?int(h):0),name+": full/empty boundary defaults changed");
+                if(moving && pattern==0 && h>=47 && newPixels[0].pixels!=pano[0].pixels)limitedWarp=true;
+                ++checks;
+            }
+        }
+    }
+    require(observed[0] && observed[127] && observed[128] && observed[252] && observed[253] && observed[255],
+        "Alpha-scan fixture missed consecutive bytes around .5/.99 or empty/full alpha");
+    require(limitedWarp,"Alpha-scan test never exercised a nonzero warp limit");
+    std::cout<<"passed=serial_parallel_alpha_scans checks="<<checks<<" dimensions=7 thresholds=0.5,0.99\n";
 }
 
 void splitOverlap(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
@@ -728,15 +844,18 @@ void partialImportFailure(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoR
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
         if(option=="--callback-only")callbackOnly=true;
+        else if(option=="--alpha-only")alphaOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only]");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only] | --alpha-only");
     }
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
+    require(!alphaOnly || (!callbackOnly && model.empty()),"--alpha-only cannot be combined with callback/model options");
     internal::ScopedGpuImageProcessing fast;
+    if(alphaOnly){parallelAlphaScans();return 0;}
     MappedDma master0(width,fullHeight),slave0(width,fullHeight),master1(width,fullHeight),slave1(width,fullHeight);
     master0.pattern(0,0);slave0.pattern(1,0);master1.pattern(0,1);slave1.pattern(1,1);
     const auto geometry=mesh();const auto mask=masks();
@@ -747,6 +866,7 @@ int main(int argc,char** argv) try {
         allocationReuse(geometry,mask);
         allocationPressure();
         partialImportFailure(geometry,mask,master0,slave0);
+        parallelAlphaScans();
     }
     if(!model.empty())callbackLifecycle(model,geometry,mask,{&master0,&master1},{&slave0,&slave1});
     std::cout<<"GLES resident images: all synthetic checks passed\n";return 0;
