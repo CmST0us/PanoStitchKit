@@ -11,7 +11,8 @@
 namespace panostitchkit {
 Result<DmaBufImage> allocateDmaBufImage(std::uint32_t w,std::uint32_t h,DmaBufPixelFormat format){
 #ifdef PANOSTITCHKIT_HAS_RGA
-    if(!w || !h || w>8192 || h>8192 || (w|h)&1 || format==DmaBufPixelFormat::nv15)
+    if(!w || !h || w>8192 || h>8192 || (w|h)&1 ||
+       (format!=DmaBufPixelFormat::rgba8 && format!=DmaBufPixelFormat::nv12))
         return Status::error(ErrorCode::invalid_argument,"RGA allocation requires even RGBA/NV12 dimensions up to 8192");
     int heap=open("/dev/dma_heap/system-uncached",O_RDONLY|O_CLOEXEC);
     if(heap<0)return Status::error(ErrorCode::io_error,"Cannot open uncached DMA heap");
@@ -32,11 +33,14 @@ Result<DmaBufImage> allocateDmaBufImage(std::uint32_t w,std::uint32_t h,DmaBufPi
 Status convertRgaDmaBuf(const DmaBufImage& source,const DmaBufImage& destination){
     auto s=source.validate();if(!s)return s;s=destination.validate();if(!s)return s;
     if(source.fd==destination.fd)return Status::error(ErrorCode::invalid_argument,"RGA conversion requires distinct buffers");
+    if(source.format==DmaBufPixelFormat::afbc_yuv420_10bit || destination.format==DmaBufPixelFormat::afbc_yuv420_10bit)
+        return Status::error(ErrorCode::unsupported,"AFBC surfaces require direct GLES import; RGA AFBC conversion is not implemented");
 #ifdef PANOSTITCHKIT_HAS_RGA
     auto format=[](DmaBufPixelFormat f){switch(f){
         case DmaBufPixelFormat::rgba8:return RK_FORMAT_RGBA_8888;
         case DmaBufPixelFormat::nv12:return RK_FORMAT_YCbCr_420_SP;
         case DmaBufPixelFormat::nv15:return RK_FORMAT_YCbCr_420_SP_10B;
+        case DmaBufPixelFormat::afbc_yuv420_10bit:return RK_FORMAT_UNKNOWN;
     }return RK_FORMAT_UNKNOWN;};
     auto wrap=[&](const DmaBufImage& f){
         unsigned stride=f.stride_bytes;

@@ -6,9 +6,12 @@ struct MppHevcDecoderConfig {
     VideoColorInfo color;
     VideoToolboxPixelFormat output_format=VideoToolboxPixelFormat::p010_video_range;
     bool native_dma_buf=false;
+    // Explicit experimental GPU input; requires native_dma_buf, never unpacks
+    // compressed data as CPU P010 or silently falls back to linear buffers.
+    bool afbc=false;
 };
 // Direct Rockchip MPP HEVC Main10 decoder. No software fallback. CPU P010 or
-// retained native NV15 DMA-BUF frames preserve submitted rational timestamps.
+// retained native NV15/AFBC DMA-BUF frames preserve submitted rational timestamps.
 // Calls on an instance must be serial. finish drains to EOS and verifies that
 // every submitted access unit produced exactly one frame.
 class MppHevcDecoder {

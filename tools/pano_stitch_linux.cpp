@@ -89,7 +89,7 @@ static void nv12(ConstRgba16FloatImageView input, std::vector<std::uint8_t>& out
 
 int main(int argc, char** argv) try {
     if (argc<3) throw std::runtime_error(
-        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --rknn-int8-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
+        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15|afbc] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --rknn-int8-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
     const std::string input=argv[1], output=argv[2];
     std::string resources;
     std::string mnnModel,rknnModel,rknnInt8Model;
@@ -123,7 +123,9 @@ int main(int argc, char** argv) try {
     }
     if(asyncGpu && !dma)throw std::runtime_error("--async-gpu requires --dma-buf");
     if (resources.empty()) throw std::runtime_error("--resources must name the 1.2.11 snapshot");
-    if(dmaInput!="rgba" && dmaInput!="nv12" && dmaInput!="nv15")throw std::runtime_error("--dma-input must be rgba, nv12 or nv15");
+    if(dmaInput!="rgba" && dmaInput!="nv12" && dmaInput!="nv15" && dmaInput!="afbc")throw std::runtime_error("--dma-input must be rgba, nv12, nv15 or afbc");
+    const bool directInput=dmaInput=="nv15" || dmaInput=="afbc";
+    if(dmaInput=="afbc")std::cerr<<"dma_afbc=experimental sampling_reference_equivalent=0\n";
     if(dmaInput!="rgba" && !dma)throw std::runtime_error("--dma-input requires --dma-buf");
     if (width<4 || width>7680 || width%4) throw std::runtime_error("Panorama width must be a multiple of 4 in 4..7680");
     if (std::filesystem::exists(output)) throw std::runtime_error("Output already exists");
@@ -145,7 +147,7 @@ int main(int argc, char** argv) try {
             s.color.primaries!=VideoColorPrimaries::bt709 || s.color.transfer!=VideoTransferFunction::bt709 ||
             s.color.matrix!=VideoYCbCrMatrix::bt709 || s.pixel_format!=VideoToolboxPixelFormat::p010_video_range)
             throw std::runtime_error("Requires matching BT.709 limited Main10 eyes and frame rates");
-        decoders[i]=take(MppHevcDecoder::create({s.parameter_sets,s.color,s.pixel_format,dma}));
+        decoders[i]=take(MppHevcDecoder::create({s.parameter_sets,s.color,s.pixel_format,dma,dmaInput=="afbc"}));
     }
     GpuComputeSession gpu;
     check(gpu.initialize(GpuComputeBackend::opengl_es));
@@ -269,7 +271,7 @@ int main(int argc, char** argv) try {
         struct Job {std::size_t slot,index;};
         std::vector<Input> inputs(depth);
         std::vector<Output> outputs(depth);
-        if(dmaInput!="nv15")for(auto& slot:inputs)for(auto& image:slot.images)
+        if(!directInput)for(auto& slot:inputs)for(auto& image:slot.images)
             image=take(allocateDmaBufImage(streams[0].width,streams[0].height,
                 dmaInput=="nv12"?DmaBufPixelFormat::nv12:DmaBufPixelFormat::rgba8));
         for(auto& slot:outputs) {
@@ -285,10 +287,11 @@ int main(int argc, char** argv) try {
                 check(inputs[slot].completion->wait());inputs[slot].completion.reset();
                 inputGpuWaitSeconds+=seconds(tick);tick=Clock::now();
             }
-            if(dmaInput=="nv15") {
-                if(pair.camera01_slave.dma_buf_frame->format!=DmaBufPixelFormat::nv15 ||
-                   pair.camera00_master.dma_buf_frame->format!=DmaBufPixelFormat::nv15)
-                    throw std::runtime_error("--dma-input nv15 requires compact Main10 decoder output");
+            if(directInput) {
+                const auto expected=dmaInput=="afbc"?DmaBufPixelFormat::afbc_yuv420_10bit:DmaBufPixelFormat::nv15;
+                if(pair.camera01_slave.dma_buf_frame->format!=expected ||
+                   pair.camera00_master.dma_buf_frame->format!=expected)
+                    throw std::runtime_error("Direct DMA input did not match requested MPP layout");
                 // Keep the decoder leases until both GLES consumers complete.
                 inputs[slot].images={*pair.camera01_slave.dma_buf_frame,*pair.camera00_master.dma_buf_frame};
             } else {
@@ -303,13 +306,13 @@ int main(int argc, char** argv) try {
             if(asyncGpu){
                 auto result=take(stitcher.submitDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following)));
                 outputs[out].completion=std::move(result.completion);
-                if(dmaInput!="nv15")inputs[in].completion=outputs[out].completion;
+                if(!directInput)inputs[in].completion=outputs[out].completion;
                 recordTransfers(result.diagnostics);
             } else if(aiLookahead)
                 recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following))).diagnostics);
             else
                 recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba)).diagnostics);
-            if(dmaInput=="nv15")inputs[in].images={};
+            if(directInput)inputs[in].images={};
             stitchSeconds+=seconds(tick);
         };
         auto encode=[&](std::size_t slot,std::size_t index) {

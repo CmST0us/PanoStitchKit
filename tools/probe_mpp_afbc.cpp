@@ -134,6 +134,7 @@ void main(){color=texture(source,(gl_FragCoord.xy+source_offset)/size);})";
         const unsigned stride=mpp_frame_get_hor_stride(frame),vs=mpp_frame_get_ver_stride(frame);
         const auto buffer=mpp_frame_get_buffer(frame);const int fd=mpp_buffer_get_fd(buffer);
         std::cout<<"afbc="<<afbc<<" pts="<<mpp_frame_get_pts(frame)<<" size="<<w<<'x'<<h<<" stride="<<stride<<'x'<<vs
+            <<" header_stride="<<mpp_frame_get_fbc_hdr_stride(frame)<<" pixel_stride="<<mpp_frame_get_hor_stride_pixel(frame)
             <<" offset="<<mpp_frame_get_offset_x(frame)<<','<<mpp_frame_get_offset_y(frame)<<" bytes="<<mpp_buffer_get_size(buffer)<<'\n';
         const unsigned top=mpp_frame_get_offset_y(frame);
         require(!mpp_frame_get_offset_x(frame) && vs>=h && top<=vs-h && (afbc || !top),"Unsupported MPP crop geometry");

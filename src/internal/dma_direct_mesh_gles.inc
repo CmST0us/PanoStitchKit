@@ -25,9 +25,8 @@ Result<std::string> GlesComputeBackend::directMeshGlobalSource(std::string sourc
         return Status::error(ErrorCode::io_error,"Direct mesh cylinder body anchor missing");
     if(external){
         source.insert(source.find('\n')+1,"#extension GL_OES_EGL_image_external_essl3 : require\n");
-        for(const char* name:{"slave_texture","master_texture"})
-            if(!replace(std::string("uniform highp sampler2D ")+name+";",std::string("uniform highp samplerExternalOES ")+name+";"))
-                return Status::error(ErrorCode::io_error,"Direct mesh raw sampler anchor missing");
+        auto adapted=externalRawSource(std::move(shade));if(!adapted)return adapted.status();
+        shade=std::move(adapted).value();
     }
     const char* interpolate=R"GLSL(
 vec4 sampleMesh(vec2 uv){

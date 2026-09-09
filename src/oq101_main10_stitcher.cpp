@@ -435,7 +435,7 @@ public:
                     return Status::error(ErrorCode::unsupported,"DMA-BUF path requires ordinary source AI and GLES");
                 for(auto frame:{&slave,&master,&output}){auto s=frame->validate();if(!s)return s;}
                 if(master.format!=slave.format || output.format!=DmaBufPixelFormat::rgba8)
-                    return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15 formats and RGBA8 output");
+                    return Status::error(ErrorCode::invalid_argument,"DMA fisheyes require matching RGBA8/NV12/NV15/AFBC formats and RGBA8 output");
                 if(slave.width!=configuration_.input_width || master.width!=slave.width ||
                    slave.height!=configuration_.input_height || master.height!=slave.height ||
                    output.width!=configuration_.output_width || output.height!=configuration_.output_height)

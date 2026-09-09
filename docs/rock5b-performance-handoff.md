@@ -764,3 +764,57 @@ hash 仍为 `ce307b4f...394c62`；本次 43,508,065 字节的测速成片随临�
 python3 -B -m unittest discover -s examples/stitch-tui -p test_stitch.py -v
 python3 -B -m unittest discover -s tools -p test_benchmark_export.py -v
 ```
+
+### AFBC 接入完整 SDK 流水线（2026-09-10）
+
+新增显式 `--dma-input afbc`，TUI 同样支持，既有默认值不变。MPP 配置通过
+`afbc=true` 请求 AFBC V2，只允许与 `native_dma_buf=true` 同时使用；返回的
+格式与请求不符直接报错。SDK 描述符增加 `afbc_yuv420_10bit` 格式、存储宽度
+和可见矩形起点。验证 16×16 块、偶数裁剪、完整块头与 sparse body 所需大小，
+并检查 MPP 块头步长与像素步长一致。线性格式拒绝压缩专用裁剪字段。
+
+本素材 AFBC 块头/像素宽度均为 3840，存储为 3840×3856，左/顶裁剪为
+0/4，分配大小为 30,539,520 字节；线性 NV15 每帧分配为 33,619,968 字节。
+EGL 按存储宽高导入单平面 YU10、modifier `0x0800000000000041`，pitch 为
+MPP luma 字节步长的 3/2。布局对照公开
+[FFmpeg Rockchip 导出实现](https://github.com/nyanmisaka/ffmpeg-rockchip/blob/master/libavcodec/rkmppdec.c)
+和 [MPP 缓冲布局](https://github.com/rockchip-linux/mpp/blob/develop/mpp/base/mpp_buf_slot.c)。
+PanoRect、Cylinder 与快速投影均在可见区域内做边界判断及采样 clamp，再映射
+至存储区域，保留 mask 的原坐标。帧身份、EGL 缓存身份均包含裁剪和存储宽度。
+原有 MPP lease、lookahead 和 GPU fence 负责缓冲生命周期；原始图像没有
+CPU 解压或拷贝。RGA 显式拒绝尚未实现的 AFBC 转换，只承担最终 RGBA → NV12。
+
+FP16 模型、NPU mask 7、完整 455 帧、seam 960、快速投影及异步 GPU 不变，
+录屏服务保持运行，交错整片结果如下（秒）：
+
+| 次序 | 输入 | 导出墙钟 | 完整成片 SHA-256 |
+| --- | --- | --- | --- |
+| 1 | NV15 | 13.385 | `ce307b4f...394c62` |
+| 2 | AFBC | 12.233 | `93561707...1586b9` |
+| 3 | NV15 | 13.539 | `ce307b4f...394c62` |
+| 4 | AFBC | 12.208 | `93561707...1586b9` |
+
+两组均值的耗时下降约 9.2%，9.1 秒素材仍需约 12.2 秒，未达实时；没有用
+降帧或减小输出尺寸换取速度。AFBC 完整 hash 为
+`9356170721954b7f1aa85ae9fa3f81768d533738a43c52b3e79d36a4c91586b9`。
+记录在 `build/benchmarks/*-afbc-compare-*-full-*/`。
+
+另一次 AFBC 完整导出墙钟 12.178 秒，同样匹配上述 hash。随后软件完整解码
+计数为 455 帧，并与保留的 NV15 FP16 快速成片逐帧比较：平均 PSNR 47.21 dB，
+最低帧 45.50 dB。这是当前 SDK 两条输入路径的对照，非 DJI Studio 精度验收。
+原始解码布局/采样的小差异和后续 NN、补偿、编码共同影响成片；不宣称逐位一致。
+完整记录 `build/benchmarks/afbc-quality-v3hcf6mi/`，本次成片已自动删除。
+
+Mac SDK 与初始化契约重新构建通过，描述符回归在本机和板上均通过；包括
+压缩存储最小大小、截断、非法裁剪、线性格式误带裁剪、缓存身份及 lease。
+两端 13 项 TUI 测试通过，板上实际 TUI 导出完整 455 帧也匹配上述 AFBC
+hash，墙钟为 12.416 秒。真实 MPP/GLES/FP16 的四组生命周期回归通过：
+NV15 异步快速投影、AFBC 异步快速投影、AFBC 异步 Cylinder、AFBC 同步
+Cylinder。测试覆盖错误帧身份、改变裁剪的 pending 输入、未消费推理时
+reset/析构、未等待渲染时 reset，以及拒绝将 AFBC 当 CPU P010 或 RGA 线性
+输入。这些通过项不替代前文尚未解决的完整 GLES resident 显存复用回归。
+
+本轮 8 份临时视频、269,269,094 字节全部自动删除，描述符临时测试程序也已
+清理，仅保留小体积日志与测量 JSON。原 OSV、FP16/INT8 模型及两份代表成片
+hash 未变，无 `.work-*` / `.panostitch-*` / `.rknn-*` 测速残留，板上可用
+空间约 18.68 GB。汇总为 `build/benchmarks/afbc-sdk-milestone-summary.json`。
