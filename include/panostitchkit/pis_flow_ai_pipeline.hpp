@@ -6,6 +6,7 @@
 #include "panostitchkit/edge_compensation.hpp"
 #include "panostitchkit/metal_bgra8_frame.hpp"
 #include "panostitchkit/gpu_compute.hpp"
+#include <functional>
 namespace panostitchkit {
 struct DjiAiFlowFrame {
     FlowField flow;
@@ -141,6 +142,16 @@ public:
     // the separately owned prepared CPU images.
     Result<DjiAiStitchedComputeOverlap> renderEstimate(GpuComputeSession& session,
         const DjiPanoRectGpuBgra8Pair& images,DjiAiFlowFrame estimate,bool use_lsc=false);
+    // Advanced resident pipeline: after current-frame GPU statistics are ready,
+    // run prepare_next on the caller thread while a stable worker analyzes owned
+    // CPU statistics and a private compensation copy. The callback may prepare
+    // images in this same session; no session lock is held across the callback.
+    // It must not render/reset this stitcher or reset the session. All analysis
+    // joins before return or exception; compensation commits only after blend
+    // succeeds. The two-stage ordering and join-before-reset rules above apply.
+    Result<DjiAiStitchedComputeOverlap> renderEstimateWhilePreparing(GpuComputeSession& session,
+        const DjiPanoRectGpuBgra8Pair& images,DjiAiFlowFrame estimate,
+        std::function<Status()> prepare_next,bool use_lsc=false);
     // Advanced two-stage pipeline: each stage is serial and receives frames in
     // the same order. estimateGpu(N+1) may overlap renderGpuEstimate(N). Join
     // both stages before querying shared state, reset/destruction, or recovery

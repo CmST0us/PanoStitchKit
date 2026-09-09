@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -71,6 +72,14 @@ struct GpuAiOverlap {
     DjiWarpedMaskBoundaries boundaries;
     DjiAiCompensationRenderFrame compensation;
     GpuBgra8Frame image;
+};
+// Warped pixels stay in leased session textures while the small statistics
+// images can be analyzed independently on a CPU worker. Preparing another
+// PanoRect/NN input never overwrites these textures. Reset invalidates them.
+struct GpuAiOverlapPreparation {
+    std::array<GpuBgra8Frame,2> warped;
+    DjiWarpedMaskBoundaries boundaries;
+    std::array<Image,2> statistics;
 };
 
 // 枚举当前进程可用的 GPU 计算后端。不会创建长期资源：每个候选后端只做一次
@@ -162,6 +171,15 @@ public:
     Result<GpuAiOverlap> renderAiOverlap(const DjiPanoRectGpuBgra8Pair&,
         const FlowField&,const std::vector<std::int32_t>& seam,float scale_x,float scale_y,
         DjiAiCompensationAnalyzer&,std::int32_t device_type,bool use_lsc=false);
+    // Split the same operation around CPU analysis. Both GPU calls run on the
+    // session's caller thread; no session lock is held between them. The caller
+    // owns compensation history and commits it only after blend succeeds.
+    Result<GpuAiOverlapPreparation> prepareAiOverlap(const DjiPanoRectGpuBgra8Pair&,
+        const FlowField&,float scale_x,float scale_y,std::size_t statistics_width,
+        std::size_t statistics_height,std::size_t roi_height);
+    Result<GpuBgra8Frame> blendAiOverlap(const GpuAiOverlapPreparation&,
+        const std::vector<std::int32_t>& seam,const DjiAiCompensationRenderFrame&,
+        std::int32_t device_type);
     // Explicit validation/export readback, separately counted from PanoRect.
     Result<Image> readBgra8Frame(const GpuBgra8Frame&);
     // Cylinder remains GPU-resident; final RGBA8 is written directly into the

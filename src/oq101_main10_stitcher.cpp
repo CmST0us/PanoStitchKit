@@ -426,6 +426,7 @@ public:
             const auto announced = next ? std::make_shared<const DjiOq101Main10DmaBufInput>(*next) : nullptr;
             const bool staged = dma_resident_images_enabled_ || dma_ai_worker_ || announced;
             std::unique_ptr<PreparedDmaAiFrame> current;
+            bool current_was_prefetched=false;
             auto validate=[&]() -> Status {
                 if(configuration_.compute_backend!=DjiOq101Main10ComputeBackend::opengl_es ||
                    configuration_.ai_backend!=DjiOq101Main10AiBackend::source || configuration_.high_precision)
@@ -462,20 +463,34 @@ public:
             };
             auto seam=[&](DmaAiViews& images)->Result<Oq101ValidatedSeamProduct>{
                 if (staged) {
-                    if (announced) {
+                    auto prepare_next=[&]() -> Status {
+                        if(!announced)return Status::success();
                         // This preparation uses the caller's GLES contexts.
                         // Only model+temporal work runs on the stable worker.
                         auto prepared=prepareDmaAiFrameUnlocked(*announced);
                         if(!prepared)return prepared.status();
                         dma_pending_=std::move(prepared).value();
+                        return Status::success();
+                    };
+                    // Keep the initial frame's old schedule: its N inference
+                    // can be hidden by preparing N+1. Only a prefetched current
+                    // frame has the warm pipeline needed for this experiment.
+                    const bool overlap_compensation=dma_compensation_lookahead_enabled_ &&
+                        dma_resident_images_enabled_ && announced && current_was_prefetched;
+                    if(!overlap_compensation){
+                        auto status=prepare_next();if(!status)return status;
                     }
-                    // N+1 preparation may also overlap an unfinished N
-                    // estimate. The serial worker keeps both temporal updates
-                    // ordered even if N+1 is submitted before this get().
-                    auto inferred=current->estimate.get();
+                    // The baseline prepares N+1 before waiting for N; the
+                    // experiment defers that work to N's compensation window.
+                    // Both schedules keep estimates on the same serial worker.
+                    internal::StageProfile estimate_wait;
+                    auto inferred=current->estimate.get();estimate_wait.mark("estimate_wait");
                     if(!inferred)return inferred.status();
                     if(dma_resident_images_enabled_){
-                        auto result=source_ai_.renderEstimate(gles_session_,images.gpu,std::move(inferred).value());
+                        auto result=overlap_compensation
+                            ? source_ai_.renderEstimateWhilePreparing(gles_session_,images.gpu,
+                                std::move(inferred).value(),prepare_next)
+                            : source_ai_.renderEstimate(gles_session_,images.gpu,std::move(inferred).value());
                         if(!result)return result.status();
                         return validateSourceAiFrameUnlocked(result.value(),slave.height);
                     }
@@ -502,7 +517,7 @@ public:
             auto result=processFramePipelineUnlocked<DjiOq101DmaBufFrameResult>(index,true,validate,views,seam,render,
                 [&](std::size_t frame)->Result<PreparedGeometry>{
                     if (!staged) return prepareGeometryUnlocked(frame);
-                    if (dma_pending_) current=std::move(dma_pending_);
+                    if (dma_pending_) {current=std::move(dma_pending_);current_was_prefetched=true;}
                     else {
                         auto prepared=prepareDmaAiFrameUnlocked({frame,slave,master});
                         if(!prepared)return prepared.status();
@@ -715,6 +730,11 @@ private:
         // opt-out restores CPU carriers, preserving the older seam switch.
         dma_resident_images_enabled_ = (!resident_images || std::strcmp(resident_images, "0") != 0) &&
             (!resident_overlap || std::strcmp(resident_overlap, "0") != 0);
+        const char* compensation_lookahead=std::getenv("PSK_COMPENSATION_LOOKAHEAD");
+        // Experimental scheduling only; the default keeps preparing N+1 before
+        // current inference consumption. The render route checks its dependencies.
+        dma_compensation_lookahead_enabled_ = compensation_lookahead &&
+            std::strcmp(compensation_lookahead,"1")==0;
         metadata_ = metadata;
         masks_ = std::move(masks).value();
         base_cameras_ = std::move(base_cameras).value();
@@ -1748,6 +1768,7 @@ private:
         changed_global_frames_ = 0U;
         geometry_prefetch_enabled_ = true;
         dma_resident_images_enabled_ = true;
+        dma_compensation_lookahead_enabled_ = false;
     }
 
     mutable std::mutex mutex_;
@@ -1779,6 +1800,7 @@ private:
     std::size_t changed_global_frames_ = 0U;
     bool geometry_prefetch_enabled_ = true;
     bool dma_resident_images_enabled_ = true;
+    bool dma_compensation_lookahead_enabled_ = false;
     // Declared last so pending work joins before any referenced state is destroyed.
     std::unique_ptr<internal::SerialWorker> ai_worker_;
     std::shared_ptr<const DjiOq101Main10GpuInput> ai_input_;

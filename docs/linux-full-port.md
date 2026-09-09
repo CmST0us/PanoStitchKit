@@ -53,6 +53,12 @@ pending lease，公共 lookahead 的帧 owner 校验保持；`PSK_DMA_ALLOCATION
 可恢复旧导入缓存。融合 edge collector 保留
 逐列累积顺序，去掉中间 mask 和重复调度；实际 50 帧新旧文件相同。
 
+GPU overlap 还提供分离的准备/混合接口，CPU 补偿分析时可以在调用线程
+准备下一帧；独立 warp lease 保活图像，失败先 join，blend 成功才提交历史。
+对应实验 `PSK_COMPENSATION_LOOKAHEAD=1` 默认关闭：本轮完整样片
+19.576 秒，默认调度 17.963 秒，输出 hash 相同；推迟下一帧 NN 启动抵消了
+补偿重叠收益。板端像素、回调失败/reset 和真实 MPP 生命周期测试通过。
+
 
 以下是历史移植与精度研究记录，其中阶段性“未接入/阻塞”描述以本节更新为准。
 

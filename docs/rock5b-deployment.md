@@ -56,6 +56,32 @@ DMA allocation 复用也默认启用，`PSK_DMA_ALLOCATION_CACHE=0` 恢复原有
 真实 50 帧 A/B 为 2.358→2.338 秒，文件 hash 相同，整体收益很小；不能把
 组件降幅当作全片降幅。`PSK_FUSED_EDGE_STATISTICS=0` 可恢复旧采集路径。
 
+### 可选实验：补偿分析期间准备下一帧
+
+GPU overlap 拆为 `prepareAiOverlap` 和 `blendAiOverlap`。两组独立 warp
+槽位通过 lease 保留当前图像；CPU worker 持有统计小图和补偿历史副本，
+调用线程可以用同一 GLES session 准备下一帧。回调返回失败或抛出异常时
+先等待 worker，只有最终 blend 成功才提交补偿历史。
+
+`PSK_COMPENSATION_LOOKAHEAD=1` 开启该调度，**默认关闭**。本轮 50 帧
+对照为 2.338 秒（开启）和 2.290 秒（默认）；455 帧完整导出为 19.576 秒
+和 17.963 秒，均输出相同 SHA-256，三个图像传输计数仍为零。完整日志为
+`/home/flange/test-ai-compensation-full.mp4.q0u93ocz.log` 和
+`/home/flange/test-ai-compensation-control-full.mp4.pueoo1kk.log`。
+没有获得导出加速，因此继续使用默认调度。50 帧 profile 排除前两帧后，
+补偿等待约 0.185 ms，但当前 NN 等待从 0.006 增至 7.957 ms，
+说明提前隐藏补偿并未缩短当前流水线。
+
+板端合成测试覆盖 split/synchronous 两帧像素及补偿一致性、双眼 lease、
+池耗尽、跨 session/reset 和错误参数。实际 RKNN 回调测试覆盖同 session
+准备、错误返回、异常、历史不提交及 reset 后重放；真实 MPP lookahead
+测试也在开启实验调度时通过。可复现回调测试：
+
+```sh
+build/linux/pano_test_gles_resident_images --callback-only \
+  --rknn-model build/ordinary-fp16.rknn
+```
+
 ### 历史实测：跨帧推理、DMA 缓存与 CPU 光流后处理
 
 最终 TUI 导出 `/home/flange/test-ai-dma-lookahead-final.mp4`：**20.663 秒**，

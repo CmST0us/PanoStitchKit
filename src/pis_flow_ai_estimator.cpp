@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "internal/gpu_image_processing.hpp"
 #include "internal/stage_profile.hpp"
+#include "internal/serial_worker.hpp"
 #include "internal/ai_gpu_overlap.hpp"
 #include "internal/ai_prepare_gpu.hpp"
 #if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
@@ -233,6 +234,58 @@ Result<DjiAiStitchedComputeOverlap> DjiAiOverlapStitcher::renderEstimate(
  if(!rendered)return rendered.status();
  return DjiAiStitchedComputeOverlap{std::move(estimate),std::move(rendered.value().boundaries),
   std::move(rendered.value().compensation),std::move(rendered.value().image)};
+}
+Result<DjiAiStitchedComputeOverlap> DjiAiOverlapStitcher::renderEstimateWhilePreparing(
+ GpuComputeSession& session,const DjiPanoRectGpuBgra8Pair& images,DjiAiFlowFrame estimate,
+ std::function<Status()> prepare_next,bool use_lsc){
+ // The estimator may already be processing N+1. Only compensation and the
+ // immutable render geometry belong to this stage; never query ready() here.
+ if(!prepare_next || !compensation_.ready() || !images.upper.valid() || !images.lower.valid() ||
+    images.upper.width()!=render_width_ || images.upper.height()!=render_height_ ||
+    images.lower.width()!=render_width_ || images.lower.height()!=render_height_ ||
+    !estimate.flow.validate() || estimate.flow.width!=flow_width_ || estimate.flow.height!=flow_height_ ||
+    estimate.render_seam.size()!=render_width_)
+  return Status::error(ErrorCode::invalid_argument,"Invalid pipelined compute-session overlap geometry");
+ for(auto row:estimate.render_seam)
+  if(row<0 || std::size_t(row)>=render_height_)
+   return Status::error(ErrorCode::out_of_bounds,"Estimated seam is outside the compute-session overlap");
+ const auto& flow=estimate.flow;
+ auto prepared=session.prepareAiOverlap(images,flow,float(render_width_)/float(flow.width),
+  float(render_height_)/float(flow.height),compensation_.statisticsWidth(),
+  compensation_.statisticsHeight(),compensation_.roiHeight());
+ if(!prepared)return prepared.status();
+ struct AnalyzedCompensation {
+  DjiAiCompensationAnalyzer candidate;
+  DjiAiCompensationRenderFrame frame;
+ };
+ // All futures are consumed or joined within this call. The persistent worker
+ // never retains this/session or GPU leases, so reset/destruction has no hidden
+ // outstanding task after the render stage returns (including exceptions).
+ static thread_local internal::SerialWorker compensation_worker;
+ auto pending=compensation_worker.submit([
+  candidate=compensation_,statistics=std::move(prepared.value().statistics),use_lsc]() mutable
+  -> Result<AnalyzedCompensation> {
+   internal::ScopedGpuImageProcessing fast;
+   internal::StageProfile profile;
+   auto frame=candidate.processStatisticsForRender(statistics[0].view(),statistics[1].view(),use_lsc);
+   profile.mark("resident_analysis");
+   if(!frame)return frame.status();
+   return AnalyzedCompensation{std::move(candidate),std::move(frame).value()};
+  });
+ // prepareAiOverlap has released its session mutex. The caller may now use the
+ // same GLES context for N+1 preparation while the CPU-only analysis runs.
+ // On either a failed status or a thrown callback, Pending joins before the
+ // prepared texture leases unwind; the candidate history is simply discarded.
+ auto next_status=prepare_next();if(!next_status)return next_status;
+ internal::StageProfile wait_profile;
+ auto analyzed=pending.get();wait_profile.mark("compensation_wait");
+ if(!analyzed)return analyzed.status();
+ auto image=session.blendAiOverlap(prepared.value(),estimate.render_seam,analyzed.value().frame,device_type_);
+ if(!image)return image.status();
+ DjiAiStitchedComputeOverlap result{std::move(estimate),std::move(prepared.value().boundaries),
+  std::move(analyzed.value().frame),std::move(image).value()};
+ compensation_=std::move(analyzed.value().candidate);
+ return result;
 }
 Result<DjiAiStitchedGpuOverlap> DjiAiOverlapStitcher::processGpu(
  const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc){

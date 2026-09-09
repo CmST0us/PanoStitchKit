@@ -383,6 +383,55 @@ Result<GpuAiOverlap> GpuComputeSession::renderAiOverlap(
     auto result=impl_->impl->aiOverlapGpu(images,flow,seam,sx,sy,analyzer,device,useLsc);
     if(!result)return impl_->residentFailure(result.status());return result;
 }
+Result<GpuAiOverlapPreparation> GpuComputeSession::prepareAiOverlap(
+    const DjiPanoRectGpuBgra8Pair& images,const FlowField& flow,float sx,float sy,
+    std::size_t sw,std::size_t sh,std::size_t roi) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto status=impl_->requireReadyUnlocked();if(!status)return status;
+    status=validateResidentPair(images);if(!status)return status;
+    status=flow.validate();if(!status)return status;
+    if(flow.width>16384 || flow.height>16384 || !std::isfinite(sx) || !std::isfinite(sy) ||
+       !sw || !sh || sw>16384 || sh>16384 || !roi || roi>images.upper.height())
+        return Status::error(ErrorCode::invalid_argument,"Invalid split overlap preparation geometry");
+    for(std::size_t y=0;y<flow.height;++y)for(std::size_t x=0;x<flow.width*2;++x)
+        if(!std::isfinite(flow.values[y*flow.row_stride+x]))
+            return Status::error(ErrorCode::invalid_argument,"Nonfinite split overlap flow");
+    auto result=impl_->impl->aiPrepareOverlapGpu(images,flow,sx,sy,sw,sh,roi);
+    if(!result)return impl_->residentFailure(result.status());return result;
+}
+Result<GpuBgra8Frame> GpuComputeSession::blendAiOverlap(
+    const GpuAiOverlapPreparation& prepared,const std::vector<std::int32_t>& seam,
+    const DjiAiCompensationRenderFrame& compensation,std::int32_t device) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto status=impl_->requireReadyUnlocked();if(!status)return status;
+    status=validateResidentPair({prepared.warped[0],prepared.warped[1]});if(!status)return status;
+    const auto w=prepared.warped[0].width(),h=prepared.warped[0].height();
+    const auto& bounds=prepared.boundaries;
+    if((device!=1 && device!=2) || seam.size()!=w ||
+       bounds.imageL_last_valid_row.size()!=w || bounds.imageR_first_valid_row.size()!=w)
+        return Status::error(ErrorCode::invalid_argument,"Invalid split overlap blend geometry");
+    for(std::size_t x=0;x<w;++x)
+        if(seam[x]<0 || std::size_t(seam[x])>=h || bounds.imageL_last_valid_row[x]<0 ||
+           std::size_t(bounds.imageL_last_valid_row[x])>=h || bounds.imageR_first_valid_row[x]<0 ||
+           std::size_t(bounds.imageR_first_valid_row[x])>h)
+            return Status::error(ErrorCode::out_of_bounds,"Split overlap blend boundary outside image");
+    const auto& parameters=compensation.parameters;
+    const auto finite=[](const auto& values){
+        for(auto value:values)if(!std::isfinite(value))return false;
+        return true;
+    };
+    for(unsigned eye=0;eye<2;++eye)
+        if(parameters.horizontal_factors[eye].size()!=w*4 || parameters.edge_gains[eye].size()!=w*3 ||
+           parameters.vertical_alpha[eye].size()!=h || !finite(parameters.horizontal_factors[eye]) ||
+           !finite(parameters.edge_gains[eye]) || !finite(parameters.vertical_alpha[eye]))
+            return Status::error(ErrorCode::invalid_argument,"Invalid split overlap compensation parameters");
+    // Statistics may have moved into a CPU worker. Blend consumes only the
+    // retained warped textures, column boundaries and completed parameters.
+    auto result=impl_->impl->aiBlendOverlapGpu(prepared,seam,compensation,device);
+    if(!result)return impl_->residentFailure(result.status());return result;
+}
 Result<Image> GpuComputeSession::readBgra8Frame(const GpuBgra8Frame& image) {
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"GPU session moved");
     std::lock_guard<std::mutex> lock(impl_->mutex);
