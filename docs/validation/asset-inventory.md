@@ -407,12 +407,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 23 |
+| 已完整迁移 | 24 |
 | 部分迁移 | 6 |
-| 待迁移 | 122 |
+| 待迁移 | 121 |
 | 产品源码总行数 | 54,184 |
-| 待迁移行数 | 51,319 |
-| 完成度（按行） | 5.3% |
+| 待迁移行数 | 51,225 |
+| 完成度（按行） | 5.5% |
 
 ### 已迁移
 
@@ -420,6 +420,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | `src/compensated_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
 | `src/compensation_alpha.cpp` | plugins/recipes/studio1211/src/compensation_alpha.cpp |
+| `src/compensation_color_portable.cpp` | platforms/providers/host/src/color_statistics.cpp |
 | `src/compensation_correct_portable.cpp` | platforms/providers/host/src/compensation_correct.cpp |
 | `src/compensation_frame.cpp` | plugins/recipes/studio1211/src/compensation_frame.cpp |
 | `src/compensation_gains.cpp` | plugins/recipes/studio1211/src/compensation_gains.cpp |

@@ -46,6 +46,17 @@ struct CompensationGrayStatistics {
     std::array<std::uint32_t, 448> metadata{};
 };
 
+// 哪些块的统计可以信任。
+//
+// 判据读的是灰度统计的 64 块缓冲：相似度、峰值质量、两个均值之差，
+// 外加块分类不能是 4（被判为不可用）。这是**分析**，不是像素工作——
+// 所以它在配方里，而颜色统计的像素核在 host provider 里。
+//
+// 只检查确实被某一列引用到的块。全部 64 个都查会拒绝一些参考实现接受的
+// 输入：没有列指向的块，它的 metadata 从来没被读过。
+Result<std::array<bool, 64>> trustedColorBlocks(
+    const CompensationGrayStatistics& gray, const CompensationBlocks& blocks);
+
 struct CompensationColorStatistics {
     // width * 4 个平面：左全部、左内部、右内部、右全部。
     std::vector<std::int32_t> counts;

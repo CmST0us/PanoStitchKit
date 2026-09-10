@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace pano::recipes::studio1211 {
 
@@ -173,6 +174,48 @@ Result<CompensationBlockGains> calculateGains(
   for(unsigned k=0;k<6;++k)out.values[k][i]=g[k];
  }
  return out;
+}
+
+}  // namespace pano::recipes::studio1211
+
+namespace pano::recipes::studio1211 {
+
+Result<std::array<bool, 64>> trustedColorBlocks(
+    const CompensationGrayStatistics& gray, const CompensationBlocks& blocks) {
+    // metadata 是 uint32 缓冲，前 384 项按平面存 float 位型，之后是分类。
+    const auto plane = [&](unsigned index, std::int32_t block) {
+        float value = 0.0F;
+        std::memcpy(&value, &gray.metadata[128 + index * 64 + block],
+                    sizeof(value));
+        return value;
+    };
+
+    std::array<bool, 64> trusted{};
+    std::array<bool, 64> checked{};
+    for (std::int32_t block : blocks.columnBlocks) {
+        if (block < 0 || block >= 64) {
+            return makeError(domain::runtime, ErrorCode::outOfBounds,
+                             "列所属的块号越界");
+        }
+        if (checked[static_cast<std::size_t>(block)]) continue;
+        if (gray.metadata[384 + block] > 4) {
+            return makeError(domain::runtime, ErrorCode::invalidFormat,
+                             "块分类超出 0..4");
+        }
+        for (unsigned index = 0; index < 4; ++index) {
+            const float value = plane(index, block);
+            if (!std::isfinite(value) || value < 0.0F) {
+                return makeError(domain::runtime, ErrorCode::invalidFormat,
+                                 "块统计不是有限的非负值");
+            }
+        }
+        checked[static_cast<std::size_t>(block)] = true;
+        trusted[static_cast<std::size_t>(block)] =
+            plane(1, block) >= 0.99F && plane(0, block) >= 0.75F &&
+            std::abs(plane(2, block) - plane(3, block)) < 0.3F &&
+            gray.metadata[384 + block] != 4;
+    }
+    return trusted;
 }
 
 }  // namespace pano::recipes::studio1211
