@@ -133,6 +133,10 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 建议按两条可并行的轨道推进：
 
 **轨道 P2-a · Portable 功能基线**（无硬件依赖，可与 P2-b 并行）
+
+已迁移：`unorm16_half` → `pano::core` 的 `encodeBinary16` / `decodeBinary16` /
+`convertUnorm16ToBinary16` / `convertBinary16ToUnorm16`，穷举等价 ✅。
+
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_fixed16.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `seam_blend_portable.cpp` / `compensated_blend_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 迁入 `plugins/recipes/studio1211/`；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。
 
@@ -164,6 +168,20 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 - CPU 路径性能单列，不承诺实时。
 
 **风险（本阶段最高）**：数值回归。缓解：迁移粒度以「一个可独立验证的 stage」为单位，每步用 P0 harness 做 stage golden 对照；纯数学 fixture → stage golden → 真实多帧结果三层证据分开报告，不合并成一次"通过"。
+
+#### 每次算法迁移的固定三步
+
+已由 `binary16` 转换的迁移建立（见 `modules/Core/src/half.cpp`）：
+
+1. **新实现 + 自身契约测试**（在模块内）。契约写进头文件而不是"以实现为准"；
+   输入空间足够小的直接穷举，不抽样。
+2. **迁移等价性对照**（在 `tests/`，CTest label `migration`）：同时链接旧库与新模块，
+   逐位比较。`tests/test_migration_half.cpp` 对全部 65536 个位型验证，
+   且对照的是旧库实际启用的后端（本机为 `arm64_neon_fp16`，不是标量兜底）。
+3. **旧实现退出**：留到 P5。等价性对照文件本身就是"还没迁完"的标记，
+   与旧实现一并删除。
+
+**没有第 2 步就不算迁移完成**——那只是"新代码能编译"。
 
 ---
 
