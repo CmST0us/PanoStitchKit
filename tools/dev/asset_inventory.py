@@ -214,6 +214,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211/src/optical_flow.cpp",
     "src/pis_flow_ai.cpp":
         "plugins/recipes/studio1211/src/ai_flow.cpp",
+    "src/dng_metadata.cpp":
+        "plugins/containers/dng/src/metadata.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
