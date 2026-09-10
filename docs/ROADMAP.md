@@ -150,6 +150,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/internal/eis_half_angle_math.hpp` `eis_heading_atan2.hpp` | `pano::recipes::studio1211` heading math | 半角正弦 40 万点扫描 + 域边界；atan2 覆盖四象限、等幅、零轴、指数缩放分支与 gap 分支，比较 double 位型（含 NaN payload）✅ |
 | `src/internal/nn_sha256.hpp` | `pano::Sha256` / `sha256` / `toHex` | 契约测试用 NIST 标准向量（正确性不靠"和旧实现一样"定义）；等价对照覆盖 0–200 字节全部长度 + 固定种子随机 + 百万字节 ✅ |
 | `src/internal/bounded_channel.hpp` | `pano::BoundedChannel` | 行为契约：FIFO、close 排空 vs cancel 丢弃、容量阻塞生产者、取消唤醒两侧、多生产者多消费者不丢项；重复运行 8 次确认稳定 ✅ |
+| `src/eis_rotation.cpp` 的七个纯矩阵函数 | `pano::recipes::studio1211` EIS | 4000 组随机矩阵乘法与求逆 + 奇异/非有限矩阵；4000 组四元数；三轴旋转覆盖零角/直角/随机；缺省方向 2000 组（含双轴长度接近的选择分支）；微调与合成各 1000 组。比较 double 位型，**-0.0 与 +0.0 视为不同** ✅ |
 | `src/pis_flow_ai_fixed16.cpp` + `internal/nn_fixed16.hpp` + `parallel_for_rows.hpp` | `pano::platforms::host` 可移植定点核 | 两个内联算术函数逐位核对 4096 组随机 half 与定点边界；插值轴 11 种尺寸；elementwise 6 种操作 + 标量右操作数 + 非法形状；上采样 4 种几何；卷积 5 种几何（含 depthwise）✅ |
 | `src/seam.cpp` 的 DP 核心与两个放大函数 | `pano::recipes::studio1211` seam | 随机代价场 6 种形状 × 4 种步进惩罚；**全平局**与单行低谷图案（平局规则只有在平局时才显现）；放大覆盖放大/缩小/等尺寸/极端比例与越界行 ✅ |
 | `src/projection.cpp` | `pano::recipes::studio1211` 投影 | 径向系数 0–10 项 × 3 组切向 × 3 种 scale × 每组 200 条随机射线，含光轴退化分支两侧与后半球拒绝；反投影 4000 点；等距柱状三种尺寸密集扫描 + 越界。比较 double 位型 ✅ |

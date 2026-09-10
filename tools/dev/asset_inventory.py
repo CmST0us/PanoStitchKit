@@ -189,6 +189,9 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/exposure.cpp": "颜色转换、求解权重、增益求解与亮度边界 → "
                         "plugins/recipes/studio1211；直方图前置、块分析与"
                         "时域后处理待迁",
+    "src/eis_rotation.cpp": "七个纯矩阵函数 → plugins/recipes/studio1211；"
+                            "两个从工厂标定构建校准参数的入口待迁"
+                            "（需要 pitch/yaw/roll 与标定温度字段）",
 }
 
 
