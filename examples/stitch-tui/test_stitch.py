@@ -49,9 +49,11 @@ class StitchTests(unittest.TestCase):
 
     def test_linux_dma_mnn_options_preserve_paths(self):
         self.args.dma_buf = True
+        self.args.no_audio = True
         self.args.mnn_model = self.root / "ordinary model.mnn"
         self.args.seam_width = 960
         self.renderer("assert '--dma-buf' in sys.argv\n"
+                      "assert '--no-audio' in sys.argv\n"
                       "assert sys.argv[sys.argv.index('--mnn-model')+1].endswith('ordinary model.mnn')\n"
                       "assert sys.argv[sys.argv.index('--seam-width')+1] == '960'\n"
                       "Path(sys.argv[2]).write_bytes(b'mp4')\n")

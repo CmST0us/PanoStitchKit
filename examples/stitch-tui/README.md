@@ -16,7 +16,11 @@ python3 examples/stitch-tui/stitch.py ~/test.OSV ~/panorama.mp4 \
   --dma-buf --dma-input nv15 --rknn-model build/ordinary-fp16.rknn --seam-width 960
 ```
 
-输出默认 3840×1920、原帧率、全帧 HEVC Main 8-bit，仅视频轨。
+输出默认 3840×1920、原帧率、全帧 HEVC Main 8-bit，并直接保留原始 AAC-LC
+单声道/双声道音轨；无需音频转码或额外中间视频。`--no-audio` 可显式导出仅视频。
+`--frames N` 保留起始时间早于视频终点的完整 AAC 包，音频尾部可能多出不到
+一包（48 kHz 时约 21.3 ms）。当前只接受标准 2-byte AAC-LC 配置，不支持的
+音轨会明确报错；需要忽略它时显式使用 `--no-audio`。
 `--seam-width 960` 显式降低内部重叠区宽度以加速，成片尺寸不变；
 省略则保留源重叠区宽度。精度尚未完成对齐，速度尚未达到实时。
 `--high-precision` 和 `--encoder-speed-priority` 是 macOS 选项。

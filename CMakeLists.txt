@@ -1177,6 +1177,10 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         panostitchkit_hevc_mp4_muxer_tests
         PRIVATE PanoStitchKit::panostitchkit
     )
+    if(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX)
+        target_link_libraries(panostitchkit_hevc_mp4_muxer_tests PRIVATE PkgConfig::PANOSTITCHKIT_FFMPEG)
+        target_compile_definitions(panostitchkit_hevc_mp4_muxer_tests PRIVATE PANOSTITCHKIT_TEST_FFMPEG_MUX=1)
+    endif()
     add_test(
         NAME panostitchkit_hevc_mp4_muxer_tests
         COMMAND panostitchkit_hevc_mp4_muxer_tests

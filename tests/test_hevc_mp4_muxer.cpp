@@ -1,8 +1,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -11,6 +13,12 @@
 
 #include "panostitchkit/hevc_configuration.hpp"
 #include "panostitchkit/hevc_mp4_muxer.hpp"
+
+#ifdef PANOSTITCHKIT_TEST_FFMPEG_MUX
+extern "C" {
+#include <libavformat/avformat.h>
+}
+#endif
 
 namespace {
 
@@ -23,6 +31,8 @@ using panostitchkit::HevcMp4MuxerConfig;
 using panostitchkit::HevcParameterSets;
 using panostitchkit::Status;
 using panostitchkit::VideoCodecTime;
+using panostitchkit::OsvOpaqueStreamInfo;
+using panostitchkit::OsvOpaquePacket;
 
 [[noreturn]] void fail(const std::string& message) {
     std::cerr << "FAIL: " << message << '\n';
@@ -335,6 +345,143 @@ void testOverwriteDoesNotFollowAliasEntry() {
     std::remove(victim.c_str());
 }
 
+OsvOpaqueStreamInfo audioStream(int index = 2) {
+    OsvOpaqueStreamInfo s;
+    s.stream_index = index;
+    s.media_type = panostitchkit::OsvMediaType::audio;
+    s.codec_name = "aac";
+    s.time_base = {1, 48000};
+    s.sample_rate = 48000;
+    s.channel_count = 2;
+    s.codec_extradata = {0x11, 0x90};
+    return s;
+}
+
+OsvOpaquePacket audioPacket(std::int64_t dts = 0, int index = 2) {
+    OsvOpaquePacket p;
+    p.stream_index = index;
+    p.original_timing = {{1, 48000}, dts, dts, 1024};
+    p.data = {0x21, 0x10, 0x04, static_cast<std::uint8_t>(dts / 1024)};
+    p.keyframe = true;
+    return p;
+}
+
+void testAudioContracts() {
+    const auto path = temporaryPath("aac_contracts");
+    std::remove(path.c_str());
+    for (const auto& change : std::vector<std::function<void(OsvOpaqueStreamInfo&)>>{
+             [](auto& s){s.codec_name="mp3";}, [](auto& s){s.codec_extradata={};},
+             [](auto& s){s.sample_rate=44100;}, [](auto& s){s.channel_count=6;},
+             [](auto& s){s.time_base={};}, [](auto& s){s.stream_index=-1;},
+             [](auto& s){s.codec_extradata[1]|=1;}}) {
+        auto s=audioStream(); change(s);
+        expect(!HevcMp4Muxer::create(makeConfig(path), {s}), "invalid AAC config accepted");
+    }
+    expect(!HevcMp4Muxer::create(makeConfig(path), {audioStream(),audioStream()}), "duplicate AAC index accepted");
+    expect(!HevcMp4Muxer::create(makeConfig(path), std::vector<OsvOpaqueStreamInfo>(9,audioStream())), "9 AAC tracks accepted");
+    const auto hvcc=makeHvcc();
+    for (bool after_video : {false,true}) {
+        for (const auto& change : std::vector<std::function<void(OsvOpaquePacket&)>>{
+                 [](auto& p){p.stream_index=9;}, [](auto& p){p.data.clear();},
+                 [](auto& p){p.original_timing.pts.reset();}, [](auto& p){p.original_timing.dts.reset();},
+                 [](auto& p){p.original_timing.pts=10;}, [](auto& p){p.original_timing.duration=0;},
+                 [](auto& p){p.original_timing.time_base={};},
+                 [](auto& p){p.original_timing.time_base={1,96001};},
+                 [](auto& p){p.original_timing.pts=p.original_timing.dts=0;},
+                 [](auto& p){p.original_timing.pts=p.original_timing.dts=std::numeric_limits<std::int64_t>::max();},
+                 [](auto& p){p.original_timing.time_base={2147483647,1};
+                             p.original_timing.pts=p.original_timing.dts=std::int64_t(1)<<40;},
+                 [](auto& p){p.side_data.push_back({-1,{1,2,3}});},
+                 [](auto& p){p.data.resize(1024*1024+1);}}) {
+            auto config=makeConfig(path); config.overwrite_existing=true;
+            writeText(path,"preserved");
+            auto muxer=std::move(HevcMp4Muxer::create(config,{audioStream()})).value();
+            expect(muxer->writeAudioPacket(audioPacket()).ok(), "AAC prefix rejected");
+            if(after_video)expect(muxer->writeSample(makeSample(0,true,hvcc)).ok(), "AAC video header failed");
+            auto packet=audioPacket(1024); change(packet);
+            expect(!muxer->writeAudioPacket(packet), "invalid AAC packet accepted");
+            expect(!muxer->finish() && readText(path)=="preserved", "AAC failure overwrote destination");
+            std::remove(path.c_str());
+        }
+    }
+    for (bool byte_limit : {false,true}) {
+        auto muxer=std::move(HevcMp4Muxer::create(makeConfig(path),{audioStream()})).value();
+        const unsigned limit=byte_limit?8:4096;
+        for(unsigned i=0;i<limit;++i) {
+            auto p=audioPacket(i*1024); if(byte_limit)p.data.resize(1024*1024);
+            expect(muxer->writeAudioPacket(p).ok(), "bounded AAC prefix failed early");
+        }
+        auto p=audioPacket(limit*1024);
+        expect(!muxer->writeAudioPacket(p), "AAC prefix exceeded budget");
+        expect(!pathEntryExists(path), "AAC prefix created destination");
+    }
+    auto muxer=std::move(HevcMp4Muxer::create(makeConfig(path),{audioStream()})).value();
+    expect(muxer->writeSample(makeSample(0,true,hvcc)).ok(),"empty audio header failed");
+    expect(!muxer->finish() && !pathEntryExists(path),"empty declared AAC track accepted");
+}
+
+#ifdef PANOSTITCHKIT_TEST_FFMPEG_MUX
+void testAudioPacketRoundTrip() {
+    const auto path=temporaryPath("aac_roundtrip");
+    std::remove(path.c_str());
+    auto mono=audioStream(7); mono.sample_rate=44100; mono.time_base={1,44100};
+    mono.channel_count=1; mono.codec_extradata={0x12,0x08};
+    auto muxer=std::move(HevcMp4Muxer::create(makeConfig(path),{audioStream(),mono})).value();
+    auto priming=audioPacket(-1024);
+    priming.side_data={{AV_PKT_DATA_SKIP_SAMPLES,{0,4,0,0,0,0,0,0,0,0}}};
+    expect(muxer->writeAudioPacket(priming).ok(),"negative AAC priming packet failed");
+    // Alternate original stream indices and differing exact packet time bases.
+    for(int i=0;i<3;++i) {
+        auto stereo=audioPacket(i*1024);
+        if(i==1)stereo.original_timing={{1,96000},2048,2048,2048};
+        expect(muxer->writeAudioPacket(stereo).ok(),"stereo packet failed");
+        auto packet=audioPacket(i*1024,7); packet.original_timing.time_base={1,44100};
+        expect(muxer->writeAudioPacket(packet).ok(),"mono packet failed");
+        if(i<2)expect(muxer->writeSample(makeSample(i*1001,i==0,makeHvcc())).ok(),"audio/video interleave failed");
+    }
+    expect(muxer->audioSampleCount()==7 && muxer->sampleCount()==2,"mixed sample counters failed");
+    expect(muxer->finish().ok() && muxer->finish().ok(),"AAC finish failed");
+    expect(!muxer->writeAudioPacket(audioPacket(3072)),"AAC write after finish accepted");
+    AVFormatContext* input=nullptr;
+    expect(avformat_open_input(&input,path.c_str(),nullptr,nullptr)>=0,"AAC MP4 reopen failed");
+    expect(input->nb_streams==3,"AAC MP4 stream count failed");
+    for(unsigned i=1;i<3;++i) {
+        const auto& original=i==1?audioStream():mono;
+        const auto* stream=input->streams[i];
+        expect(stream->codecpar->codec_id==AV_CODEC_ID_AAC && stream->codecpar->sample_rate==int(original.sample_rate) &&
+               stream->codecpar->ch_layout.nb_channels==int(original.channel_count),"AAC metadata changed");
+        expect(stream->codecpar->extradata_size==2 &&
+               std::vector<std::uint8_t>(stream->codecpar->extradata,stream->codecpar->extradata+2)==original.codec_extradata,
+               "AAC AudioSpecificConfig changed");
+        expect(stream->time_base.num==1 && stream->time_base.den==int(original.sample_rate),"AAC time base changed");
+    }
+    AVPacket* packet=av_packet_alloc();
+    unsigned count[3]{};
+    int status=0;
+    while((status=av_read_frame(input,packet))>=0) {
+        const auto index=packet->stream_index;
+        expect(index>=0 && index<3,"unexpected stream index");
+        if(index>0) {
+            const auto ticks=(std::int64_t(count[index])-(index==1?1:0))*1024;
+            const auto expected=audioPacket(ticks,index==1?2:7);
+            expect(packet->pts==ticks && packet->pts==packet->dts && packet->duration==1024,
+                   "AAC timestamps/duration changed");
+            expect(std::vector<std::uint8_t>(packet->data,packet->data+packet->size)==expected.data,"AAC payload changed");
+            if(index==1 && count[index]==0) {
+                std::size_t size=0;
+                const auto* skip=av_packet_get_side_data(packet,AV_PKT_DATA_SKIP_SAMPLES,&size);
+                expect(skip && size==10 && std::vector<std::uint8_t>(skip,skip+size)==priming.side_data[0].data,
+                       "AAC priming side data changed");
+            }
+        }
+        ++count[index]; av_packet_unref(packet);
+    }
+    expect(status==AVERROR_EOF && count[0]==2 && count[1]==4 && count[2]==3,"AAC packet count changed");
+    av_packet_free(&packet); avformat_close_input(&input);
+    std::remove(path.c_str());
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -355,6 +502,10 @@ int main() {
     testExistingTargetRequiresExplicitOverwrite();
     testOverwriteFailurePreservesExistingTarget();
     testOverwriteDoesNotFollowAliasEntry();
+    testAudioContracts();
+#ifdef PANOSTITCHKIT_TEST_FFMPEG_MUX
+    testAudioPacketRoundTrip();
+#endif
     std::cout << "hevc_mp4_muxer tests passed\n";
     return 0;
 }
