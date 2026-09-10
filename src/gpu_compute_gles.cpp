@@ -30,6 +30,7 @@
 #include "internal/ai_model_dma_input.hpp"
 #include "internal/gles_edge_statistics.hpp"
 #include "internal/gles_ordinary_statistics.hpp"
+#include "internal/pano_mask_snapshot.hpp"
 
 namespace panostitchkit {
 namespace internal {
@@ -892,6 +893,7 @@ private:
         GLuint texture = 0;
         std::size_t width = 0, height = 0;
         std::vector<std::uint8_t> encoded_red;
+        std::weak_ptr<const void> immutable_owner;
     };
     std::unordered_map<std::string, MaskContent> mask_content_slots_;
     std::unordered_map<std::string, GLuint> framebuffer_slots_;
@@ -1604,8 +1606,14 @@ Status GlesComputeBackend::uploadSrgbMask(const char* slot,
     if (!cached) return cached.status();
     texture = cached.value();
     auto& content = mask_content_slots_[slot];
-    if (content.texture == texture && content.width == mask.width && content.height == mask.height &&
-        content.encoded_red == mask.encoded_red) return Status::success();
+    const auto owner=PanoMaskSnapshotScope::identityFor(mask);
+    const bool same_shape=content.texture==texture && content.width==mask.width && content.height==mask.height;
+    if(same_shape && owner && !content.immutable_owner.owner_before(owner) && !owner.owner_before(content.immutable_owner))
+        return Status::success();
+    // Any ordinary mutable call revokes the old fast identity, even if its
+    // current bytes match. A later scoped call must then compare again.
+    content.immutable_owner.reset();
+    if(same_shape && content.encoded_red==mask.encoded_red){content.immutable_owner=owner;return Status::success();}
     // Callback owners may edit a public mask between frames; retain its bytes,
     // not its address. Invalidate before uploading so an error cannot bless
     // partially replaced texture contents as the old cached snapshot.
@@ -1631,6 +1639,7 @@ Status GlesComputeBackend::uploadSrgbMask(const char* slot,
     content.width = mask.width;
     content.height = mask.height;
     content.texture = texture;
+    content.immutable_owner=owner;
     return Status::success();
 }
 

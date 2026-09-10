@@ -5,6 +5,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <future>
+#include <stdexcept>
+#include "../src/internal/pano_mask_snapshot.hpp"
 
 #include "panostitchkit/eis_global_render.hpp"
 #include "panostitchkit/eis_mesh.hpp"
@@ -379,6 +382,69 @@ void testMutableMaskCache(panostitchkit::GpuComputeSession& session) {
     std::cout << "  mask-content cache ok (repeat + in-place mutations + same-area resize)\n";
 }
 
+void testMaskSnapshots(panostitchkit::GpuComputeSession& session) {
+    using namespace panostitchkit;
+    using Scope=internal::PanoMaskSnapshotScope;
+    const auto backend=session.deviceInfo().backend;
+    GpuComputeSession reference;
+    require(reference.initialize(backend).ok(),"Cannot initialize mask reference session");
+    const auto master=makeGradient(12,10,0.f),slave=makeGradient(12,10,.2f);
+    DjiPanoRectMaskPair a{makeMask(4,4,30),makeMask(4,4,200)};
+    auto b=a;
+    int identityAddress=0;
+    auto newIdentity=[&](){return std::shared_ptr<const void>(&identityAddress,[](const void*){});};
+    auto owner=newIdentity();auto other=std::make_shared<int>(0);
+    unsigned cases=0;
+    auto draw=[&](GpuComputeSession& s,const DjiPanoRectMaskPair& mask){
+        return s.renderPanoRectBgra8Rows(makeIdentityMesh(),mask,16,32,0,32,master.view(),slave.view());
+    };
+    auto verify=[&](const DjiPanoRectMaskPair& mask){
+        auto expected=[&](){Scope ordinary(mask,{});return draw(reference,mask);}();
+        auto actual=draw(session,mask);
+        require(expected.ok() && actual.ok(),"Mask snapshot render failed");
+        require(expected.value().upper.pixels==actual.value().upper.pixels &&
+            expected.value().lower.pixels==actual.value().lower.pixels,"Mask snapshot reused stale texture data");
+        ++cases;
+    };
+    verify(a);
+    {
+        Scope frozen(a,owner);verify(a);verify(a);
+        // An ordinary mask with identical bytes must revoke the old fast tag.
+        // Its later in-place mutation cannot make the immutable A sample B.
+        verify(b);b.camera_0_master.encoded_red[5]=255;verify(b);verify(a);
+        require(!Scope::identityFor(b.camera_0_master),"Snapshot scope accepted another pair");
+        {
+            Scope nested(b,other);verify(b);
+            require(!Scope::identityFor(a.camera_0_master),"Nested scope leaked its predecessor");
+        }
+        verify(a);
+        try {Scope nested(b,other);verify(b);throw std::runtime_error("scope unwind");}
+        catch(const std::runtime_error&){}
+        require(Scope::identityFor(a.camera_0_master)==owner,"Exception did not restore outer mask scope");
+        verify(a);
+        require(std::async(std::launch::async,[&]{return !Scope::identityFor(a.camera_0_master);}).get(),
+            "Immutable mask scope leaked to another thread");
+        auto invalid=a;invalid.camera_0_master.width=0;
+        {Scope rejected(invalid,other);auto result=draw(session,invalid);require(!result,"Invalid scoped mask was accepted");}
+        verify(a);
+    }
+    require(!Scope::identityFor(a.camera_0_master),"Mask scope escaped its lifetime");
+    std::weak_ptr<const void> expired=owner;owner.reset();
+    require(expired.expired(),"GPU mask cache retained a strong snapshot owner");
+    // Reuse the very same pair/vector/raw identity addresses with a new owner.
+    // owner_before must distinguish the control blocks even though get matches.
+    const auto* storage=a.camera_0_master.encoded_red.data();
+    a.camera_0_master.encoded_red[5]=0;owner=newIdentity();
+    require(storage==a.camera_0_master.encoded_red.data(),"Snapshot replacement unexpectedly changed storage");
+    {Scope frozen(a,owner);verify(a);verify(a);}
+    owner.reset();a.camera_0_master.width=8;a.camera_0_master.height=2;owner=newIdentity();
+    {Scope frozen(a,owner);verify(a);}
+    owner.reset();a.camera_0_master.width=a.camera_0_master.height=4;owner=newIdentity();
+    {Scope frozen(a,owner);verify(a);session.reset();require(session.initialize(backend).ok(),"Mask reset failed");verify(a);}
+    owner.reset();b.camera_1_slave.encoded_red[10]=0;verify(b);verify(a);
+    std::cout<<"  mask snapshots ok: "<<cases<<" exact renders, scoped identity, mutation, nesting, thread isolation, resize and reset\n";
+}
+
 // 显式指定后端时必须要么成功、要么给出 unsupported，并把会话置为
 // initialization_failed；不允许静默回退到另一个后端。
 void testExplicitBackendSelection(
@@ -443,6 +509,7 @@ int main() {
     testCpstCylinder(session);
     testPanoRectRows(session);
     testMutableMaskCache(session);
+    testMaskSnapshots(session);
 
     std::cout << "gpu_compute tests passed\n";
     return 0;
