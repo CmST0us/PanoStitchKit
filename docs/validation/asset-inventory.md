@@ -185,8 +185,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `dng_metadata.cpp` | 851 | ✓ | eis_rotation |
-| `dng_metadata.hpp` | 136 | ✓ | eis_rotation |
+| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_pano_mesh |
+| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_pano_mesh |
 
 ### plugins/recipes/studio1211　`P2`　47 文件 / 112,687 行
 
@@ -265,11 +265,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `eis_mesh.cpp` | 1945 | ✓ | gpu_compute |
+| `eis_mesh.cpp` | 1945 | ✓ | gpu_compute, migration_pano_mesh |
 | `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
 | `eis.cpp` | 1068 | ✓ | migration_slice_sampling |
 | `eis_global_render.cpp` | 466 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
-| `eis_mesh.hpp` | 438 | ✓ | gpu_compute |
+| `eis_mesh.hpp` | 438 | ✓ | gpu_compute, migration_pano_mesh |
 | `eis_rotation.cpp` | 261 | ✓ | migration_eis_rotation |
 | `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
 | `eis.hpp` | 241 | ✓ | migration_slice_sampling |
@@ -406,12 +406,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 29 |
+| 已完整迁移 | 30 |
 | 部分迁移 | 9 |
-| 待迁移 | 116 |
+| 待迁移 | 115 |
 | 产品源码总行数 | 54,186 |
-| 待迁移行数 | 47,001 |
-| 完成度（按行） | 13.3% |
+| 待迁移行数 | 45,056 |
+| 完成度（按行） | 16.8% |
 
 ### 已迁移
 
@@ -428,6 +428,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
+| `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
@@ -470,7 +471,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `gpu_compute_gles.cpp` | 3343 | platforms/providers/opengl | P3 |
 | `exposure.cpp` | 3092 | plugins/recipes/studio1211/photometric | P2 |
 | `flow.cpp` | 2116 | plugins/recipes/studio1211 | P2 |
-| `eis_mesh.cpp` | 1945 | plugins/recipes/studio1211/geometry | P2 |
 | `pis_flow_ai.cpp` | 1919 | plugins/recipes/studio1211 | P2 |
 | `oq101_main10_stitcher.cpp` | 1818 | modules/Kit + modules/Runtime | P2 |
 | `metal_p010.mm` | 1690 | platforms/providers/metal | P2 |
@@ -485,6 +485,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `hevc_mp4_muxer_ffmpeg.cpp` | 742 | plugins/containers + plugins/sinks | P2 |
 | `nn_color.cpp` | 686 | plugins/recipes/studio1211 | P2 |
 | `osv_demuxer_ffmpeg.cpp` | 676 | plugins/containers + plugins/sinks | P2 |
+| `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
 
 ## 进入产品库但无测试引用
 

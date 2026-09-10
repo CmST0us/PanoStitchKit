@@ -18,6 +18,16 @@
 namespace pano::recipes::studio1211 {
 
 // 行主序 3×3。
+// 上传给 GPU 的 4×4 变换。**列主序** float，与 EisRotation3d 的行主序
+// double 不同——两者服务于不同的消费者，混用会得到转置的结果。
+struct EisMatrix4 {
+    std::array<float, 16> values{};
+
+    float operator()(int row, int column) const noexcept {
+        return values[static_cast<std::size_t>(row + 4 * column)];
+    }
+};
+
 struct EisRotation3d {
     std::array<double, 9> values{{
         1.0, 0.0, 0.0,
