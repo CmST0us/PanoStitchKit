@@ -68,7 +68,8 @@ struct ImuFrame {
     std::size_t metadataTrack = 0;
     std::size_t metadataSample = 0;
 
-    // 择一：优先融合姿态，其次当前、前一、后一。
+    // 本帧的姿态：优先 multiCurrent，其次 attitudeAfterFusion。
+    // 前一/后一组是给插值用的邻居，不在候选里。
     const TimedAttitude* preferredAttitude() const noexcept;
 };
 

@@ -406,6 +406,8 @@ struct FrameOptions {
     bool withExposure = true;
     bool packedExposure = false;
     bool withTemperature = true;
+    // WAB530 把单独的融合姿态放在 IMU 字段 4，与多组姿态并存。
+    bool withSingleAttitude = false;
     std::uint32_t imuField = 3;
     std::uint32_t exposureField = 4;
 };
@@ -461,6 +463,12 @@ std::vector<std::uint8_t> makeFrame(std::uint64_t sequence,
     } else {
         appendBytesField(imu, 2,
                          makeAttitude(static_cast<std::uint32_t>(sequence),
+                                      options.quaternionCount, true));
+    }
+    if (options.withSingleAttitude) {
+        // 时间戳刻意与 multi_current 不同，这样"选了哪一个"是可观察的。
+        appendBytesField(imu, 4,
+                         makeAttitude(static_cast<std::uint32_t>(sequence) + 500,
                                       options.quaternionCount, true));
     }
     if (options.withVsync) {
@@ -623,6 +631,20 @@ void compareFrames(const std::string& filename, const std::string& schema,
             note(label);
             return;
         }
+        // 择一的顺序也要一致。同时存在 multi 与融合姿态时两者会选不同的
+        // 那一个，而所有字段仍然逐一相等——只比字段发现不了。
+        const auto* left = value.imu_frames[index].preferredAttitude();
+        const auto* right = contents.imuFrames[index].preferredAttitude();
+        if ((left == nullptr) != (right == nullptr)) {
+            note(label);
+            return;
+        }
+        if (left != nullptr &&
+            (left->timestamp != right->timestamp ||
+             left->imu_to_world.size() != right->imuToWorld.size())) {
+            note(label);
+            return;
+        }
         ++framesCompared;
     }
     for (std::size_t index = 0; index < value.exposure_frames.size(); ++index) {
@@ -777,9 +799,12 @@ int main() {
     compareFrames("dvtm_oqb101.proto", "oqb101", false, false,
                   {packed, single, bare, noExposure}, "frames variants");
 
-    // WAB530：multi + 独立 single 字段。
+    // WAB530：multi 与独立 single 字段**并存**。这一组是唯一能观察到
+    // preferredAttitude 择一顺序的用例——两者都在时，选错的那一个所有
+    // 字段仍然合法，只有时间戳不同。
     FrameOptions wab;
     wab.multi = true;
+    wab.withSingleAttitude = true;
     compareFrames("dvtm_wab530.proto", "wab530", true, false, {wab, wab},
                   "frames wab530");
 

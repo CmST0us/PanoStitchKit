@@ -555,11 +555,11 @@ Status parseClip(std::span<const std::uint8_t> data,
 }  // namespace
 
 const TimedAttitude* ImuFrame::preferredAttitude() const noexcept {
-    const std::optional<TimedAttitude>* candidates[] = {
-        &attitudeAfterFusion, &multiCurrent, &multiPrevious, &multiNext};
-    for (const std::optional<TimedAttitude>* candidate : candidates) {
-        if (candidate->has_value()) return &**candidate;
-    }
+    // 顺序是 multiCurrent 在前、attitudeAfterFusion 在后，且**只有这两个**。
+    // 前一/后一组是给插值用的邻居，不是本帧的姿态；把它们列进来会在本帧
+    // 没有姿态时悄悄返回邻帧的姿态。
+    if (multiCurrent.has_value()) return &*multiCurrent;
+    if (attitudeAfterFusion.has_value()) return &*attitudeAfterFusion;
     return nullptr;
 }
 
