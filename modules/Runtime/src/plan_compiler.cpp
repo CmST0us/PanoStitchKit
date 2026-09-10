@@ -1,0 +1,205 @@
+#include "pano/runtime/plan_compiler.hpp"
+
+#include <algorithm>
+#include <sstream>
+
+namespace pano {
+namespace {
+
+std::uint64_t surfaceBytes(const ImageDescriptor& image) noexcept {
+    std::uint64_t bytesPerSample = 1;
+    switch (image.sample) {
+        case SampleType::unorm8: bytesPerSample = 1; break;
+        case SampleType::unorm16:
+        case SampleType::float16: bytesPerSample = 2; break;
+        case SampleType::float32: bytesPerSample = 4; break;
+    }
+    std::uint64_t channels = 4;
+    switch (image.channels) {
+        case ChannelOrder::r: channels = 1; break;
+        case ChannelOrder::rg: channels = 2; break;
+        case ChannelOrder::rgb: channels = 3; break;
+        case ChannelOrder::rgba:
+        case ChannelOrder::bgra: channels = 4; break;
+        // 4:2:0 每像素 1.5 个分量；这里按 2 倍分子避免整数除法丢精度。
+        case ChannelOrder::yuv420SemiPlanar:
+            return static_cast<std::uint64_t>(image.width) * image.height *
+                bytesPerSample * 3 / 2;
+    }
+    return static_cast<std::uint64_t>(image.width) * image.height *
+        bytesPerSample * channels;
+}
+
+}  // namespace
+
+PlanCompiler::PlanCompiler(const DeviceCatalog& catalog,
+                           const CapabilityGraph& graph,
+                           ResourceInterop& interop)
+    : catalog_(&catalog), graph_(&graph), interop_(&interop) {}
+
+bool PlanCompiler::isAccelerated(const CapabilityCandidate& candidate) const {
+    auto device = catalog_->device(candidate.device);
+    if (!device) return false;
+    // 只提供 host 域的设备算软件实现。这不是按名字猜的：它就是这个设备
+    // 声明的资源域。
+    const std::vector<ResourceDomainID>& domains = device.value().domains;
+    return !(domains.size() == 1 && domains.front() == domains::host);
+}
+
+Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
+                                            const ExecutionPolicy& policy) {
+    failure_ = PlanFailure{};
+    if (graph.stages.empty()) {
+        failure_.summary = "stage 图为空";
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         failure_.summary);
+    }
+
+    // 第一步：解析事实与意图。逐个 stage 校验它声明的输出是否自洽。
+    for (const StageRequirement& stage : graph.stages) {
+        if (!stage.output.valid()) {
+            failure_.summary = "stage 声明了非法的输出图像";
+            return makeError(domain::runtime, ErrorCode::invalidFormat,
+                             failure_.summary)
+                .at(stage.stage);
+        }
+    }
+
+    // 第二步：筛选合法实现。按能力、设备与加速要求做硬过滤，不按全局
+    // backend 枚举选择整条流水线。
+    std::vector<PlannedStage> planned;
+    planned.reserve(graph.stages.size());
+    for (const StageRequirement& stage : graph.stages) {
+        std::vector<CapabilityCandidate> candidates =
+            graph_->candidates(stage.capability);
+        if (candidates.empty()) {
+            failure_.report.missing.push_back(MissingCapability{
+                stage.stage, stage.capability, stage.name});
+            failure_.summary = "没有 provider 提供所需能力";
+            return makeError(domain::runtime, ErrorCode::unsupportedCombination,
+                             failure_.summary)
+                .at(stage.stage)
+                .with("capability", stage.capability.describe());
+        }
+
+        // 同分候选按稳定 ID 排序，保证同一输入得到同一计划。
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [this, &policy](const CapabilityCandidate& a,
+                                         const CapabilityCandidate& b) {
+                             const bool preferA = policy.preferredDevice &&
+                                 a.device == *policy.preferredDevice;
+                             const bool preferB = policy.preferredDevice &&
+                                 b.device == *policy.preferredDevice;
+                             if (preferA != preferB) return preferA;
+                             const bool acceleratedA = isAccelerated(a);
+                             const bool acceleratedB = isAccelerated(b);
+                             if (acceleratedA != acceleratedB) {
+                                 return acceleratedA;
+                             }
+                             return a.provider < b.provider;
+                         });
+
+        const CapabilityCandidate* chosen = nullptr;
+        for (const CapabilityCandidate& candidate : candidates) {
+            const bool accelerated = isAccelerated(candidate);
+            // 严格硬件模式：不满足加速要求的候选被排除，而不是悄悄降级。
+            if ((stage.requiresAcceleration ||
+                 !policy.allowSoftwareFallback) && !accelerated) {
+                failure_.report.excluded.push_back(ExcludedCandidate{
+                    candidate.provider,
+                    "该 stage 要求加速实现，但此候选只提供 host 域实现"});
+                continue;
+            }
+            chosen = &candidate;
+            break;
+        }
+        if (chosen == nullptr) {
+            failure_.report.missing.push_back(MissingCapability{
+                stage.stage, stage.capability,
+                stage.name + "（要求加速实现）"});
+            failure_.summary = "所有候选都不满足加速要求";
+            return makeError(domain::runtime, ErrorCode::unsupportedCombination,
+                             failure_.summary)
+                .at(stage.stage);
+        }
+
+        auto device = catalog_->device(chosen->device);
+        if (!device) {
+            failure_.summary = "provider 绑定到未知设备";
+            return makeError(domain::runtime, ErrorCode::internalError,
+                             failure_.summary)
+                .at(stage.stage);
+        }
+        PlannedStage entry;
+        entry.stage = stage.stage;
+        entry.name = stage.name;
+        entry.capability = stage.capability;
+        entry.provider = chosen->provider;
+        entry.device = chosen->device;
+        entry.domain = device.value().domains.empty()
+            ? domains::host
+            : device.value().domains.front();
+        entry.output = stage.output;
+        entry.accelerated = isAccelerated(*chosen);
+        entry.outputBytes = surfaceBytes(stage.output);
+        planned.push_back(std::move(entry));
+    }
+
+    // 第三步：求解边界连接。相邻 stage 的资源域不同时逐边协商，
+    // 并把结果作为显式节点记录下来。
+    std::vector<PlannedTransfer> transfers;
+    for (std::size_t index = 1; index < planned.size(); ++index) {
+        const PlannedStage& from = planned[index - 1];
+        const PlannedStage& to = planned[index];
+
+        InteropRequest request;
+        request.source = from.domain;
+        request.target = to.domain;
+        request.image = from.output;
+        request.intendedUse = Access::deviceRead;
+        request.allowHostTransfer = policy.allowHostTransfer;
+
+        auto edge = interop_->negotiate(request);
+        if (!edge) return std::move(edge).error();
+        if (!edge.value().usable()) {
+            failure_.report.excluded.push_back(ExcludedCandidate{
+                to.provider, edge.value().reason.empty()
+                    ? "无法从上一 stage 的资源域导入"
+                    : edge.value().reason});
+            failure_.summary = "相邻 stage 之间没有合法的资源连接";
+            return makeError(domain::runtime, ErrorCode::incompatibleSurface,
+                             failure_.summary)
+                .at(to.stage)
+                .with("sourceDomain", std::string{from.domain.name()})
+                .with("targetDomain", std::string{to.domain.name()})
+                .with("reason", edge.value().reason);
+        }
+        transfers.push_back(PlannedTransfer{from.stage, to.stage,
+                                            edge.value().kind,
+                                            edge.value().estimatedBytes});
+    }
+
+    // 第四步：优化物理图。v1 不做重排或融合，只保证顺序稳定。
+    // 第五步：计算并预留预算。按活跃区间累计输出面加上在途传输面。
+    std::uint64_t reserved = 0;
+    for (const PlannedStage& stage : planned) reserved += stage.outputBytes;
+    for (const PlannedTransfer& transfer : transfers) reserved += transfer.bytes;
+
+    if (policy.memoryBudgetBytes != 0 && reserved > policy.memoryBudgetBytes) {
+        // 超预算时给出最小需求，调用方据此调整而不是盲试。
+        failure_.minimumBytes = reserved;
+        std::ostringstream summary;
+        summary << "预算不足：需要 " << reserved << " 字节，上限为 "
+                << policy.memoryBudgetBytes;
+        failure_.summary = summary.str();
+        return makeError(domain::runtime, ErrorCode::insufficientMemory,
+                         failure_.summary)
+            .with("requiredBytes", std::to_string(reserved))
+            .with("budgetBytes", std::to_string(policy.memoryBudgetBytes));
+    }
+
+    // 第六步：冻结。指纹覆盖 stage、provider、设备、资源域、格式与连接。
+    return ExecutionPlan{std::move(planned), std::move(transfers), reserved};
+}
+
+}  // namespace pano
