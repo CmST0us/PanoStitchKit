@@ -199,9 +199,14 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 **轨道 P2-b · Apple provider**
 
 已建立 provider 骨架 `platforms/providers/metal/` ✅：Objective-C 运行期垫片
-（`objc_runtime`）与设备上下文（`MetalContext`：设备、队列、着色器库、管线
-缓存）。契约测试 `provider.metal.context` 在本机真实创建设备、编译着色器、
-验证管线缓存命中与全部失败路径。
+（`objc_runtime`）、设备上下文（`MetalContext`：设备、队列、着色器库、管线
+缓存）与按槽位复用的资源缓存（`MetalResourceCache`：纹理与缓冲）。契约测试
+`provider.metal.context` 在本机真实创建设备、编译着色器、分配纹理与缓冲，
+并覆盖全部失败路径。
+
+资源缓存里有一条容易写反的规则，用例专门钉住：**纹理必须描述符完全一致才
+复用**——更大的纹理不能当小纹理用，采样坐标会错；只有格式变了同样要重建。
+**缓冲则只看容量够不够**，够大就复用、不缩小。两者的复用规则不同不是疏忽。
 
 两条设计决定写在头文件里：
 
