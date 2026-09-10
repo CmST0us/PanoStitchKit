@@ -30,4 +30,14 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_recipe_multiband)
     set_tests_properties(recipe.studio1211.multiband PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_heading tests/test_heading_math.cpp)
+    target_link_libraries(pano_test_recipe_heading
+        PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_recipe_heading PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.heading
+        COMMAND pano_test_recipe_heading)
+    set_tests_properties(recipe.studio1211.heading PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
 endif()
