@@ -8,6 +8,7 @@ add_library(pano_core STATIC
     src/identifiers.cpp
     src/math.cpp
     src/time.cpp
+    src/wire.cpp
 )
 add_library(Pano::Core ALIAS pano_core)
 
@@ -29,4 +30,5 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(core math)
     pano_module_test(core half)
     pano_module_test(core digest)
+    pano_module_test(core wire)
 endif()
