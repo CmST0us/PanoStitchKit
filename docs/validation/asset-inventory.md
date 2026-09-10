@@ -407,12 +407,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 24 |
+| 已完整迁移 | 25 |
 | 部分迁移 | 6 |
-| 待迁移 | 121 |
+| 待迁移 | 120 |
 | 产品源码总行数 | 54,184 |
-| 待迁移行数 | 51,225 |
-| 完成度（按行） | 5.5% |
+| 待迁移行数 | 51,127 |
+| 完成度（按行） | 5.6% |
 
 ### 已迁移
 
@@ -425,6 +425,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_frame.cpp` | plugins/recipes/studio1211/src/compensation_frame.cpp |
 | `src/compensation_gains.cpp` | plugins/recipes/studio1211/src/compensation_gains.cpp |
 | `src/compensation_histogram.cpp` | plugins/recipes/studio1211/src/compensation_histogram.cpp |
+| `src/compensation_histogram_portable.cpp` | platforms/providers/host/src/histogram_statistics.cpp |
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |

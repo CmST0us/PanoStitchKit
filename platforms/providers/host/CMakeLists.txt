@@ -8,6 +8,7 @@ add_library(pano_host_provider STATIC
     src/compensation_prepare.cpp
     src/edge_light.cpp
     src/gaussian_blur.cpp
+    src/histogram_statistics.cpp
     src/image_view.cpp
     src/metal_compatible_math.cpp
     src/ordinary_fixed16.cpp

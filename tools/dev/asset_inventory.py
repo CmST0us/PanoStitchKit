@@ -204,6 +204,8 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/edge_light.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
+    "src/compensation_histogram_portable.cpp":
+        "platforms/providers/host/src/histogram_statistics.cpp",
     "src/internal/edge_mask_byte_tables.hpp":
         "platforms/providers/host src/edge_mask_tables.hpp",
 }

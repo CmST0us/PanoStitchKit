@@ -1,8 +1,9 @@
-// 迁移等价性：host provider 的颜色统计与旧的可移植核逐位相同。
+// 迁移等价性：host provider 的重叠区统计（直方图与颜色）与旧的可移植核
+// 逐位相同。
 //
-// 这个核决定"求解增益时用哪些样本"。它的和在 half 精度上逐次累加，因此
-// 列内的行顺序、四个平面的收样条件、以及无效样本按黑色参与（而不是被
-// 跳过）都是数值契约。
+// 这两个核决定“求解增益时用哪些样本”。和在 half 精度上逐次累加，因此列内
+// 的行顺序、收样条件、以及无效样本按黑色参与（而不是被跳过）都是数值契约。
+// 两步接起来比：只比第一步会放过“第二步换了一种读法”的错误。
 //
 // 拆分处的对照也在这里：块可信度的推导迁到了配方
 // （trustedColorBlocks），像素核只收结果。这里把两侧接起来比，
@@ -18,7 +19,9 @@
 #include <vector>
 
 #include "internal/compensation_color_portable.hpp"
+#include "internal/compensation_histogram_portable.hpp"
 #include "pano/platforms/host/color_statistics.hpp"
+#include "pano/platforms/host/histogram_statistics.hpp"
 #include "pano/recipes/studio1211/compensation_gains.hpp"
 
 namespace {
@@ -184,6 +187,53 @@ void compare(std::mt19937& random, std::size_t width, std::size_t height,
     }
 }
 
+// 直方图与颜色统计是同一次分析的两步：前者产出比较图与逐列有效计数，
+// 后者消费它们。这里也把两步接起来对照——只比第一步会放过"第二步换了
+// 一种读法"的错误。
+void compareHistogram(std::mt19937& random, std::size_t width,
+                      std::size_t height, PixelFormat format, float masked,
+                      float valid) {
+    const Frame first = makeFrame(random, width, height, format, false);
+    // 第二路是第一路的**扰动副本**，不是另一张噪声图：两张无关的噪声图
+    // 没有任何像素会被判为一致，用例就只在验证"两边都判不一致"。扰动
+    // 幅度跨过一致性判据，让接受与拒绝都出现。
+    Frame second = makeFrame(random, width, height, format, true);
+    std::uniform_int_distribution<int> delta(-24, 24);
+    for (std::size_t index = 0; index < second.pixels.size(); index += 4) {
+        for (unsigned channel = 0; channel < 3; ++channel) {
+            const int value = int{first.pixels[index + channel]} +
+                              delta(random);
+            second.pixels[index + channel] =
+                static_cast<std::uint8_t>(std::clamp(value, 0, 255));
+        }
+    }
+
+    auto legacy = panostitchkit::internal::collectCompensationHistogramPortable(
+        first.legacy(), second.legacy(), masked, valid);
+    auto migrated = host::collectHistogramStatistics(
+        first.migrated(), second.migrated(), masked, valid);
+    if (!legacy || !migrated) {
+        note("collectHistogramStatistics status");
+        return;
+    }
+    const auto& a = legacy.value();
+    const auto b = std::move(migrated).value();
+    if (a.comparison.pixels != b.comparison.pixels) {
+        note("collectHistogramStatistics comparison");
+    }
+    if (a.valid_left != b.validLeft) note("collectHistogramStatistics validLeft");
+    if (a.valid_right != b.validRight) {
+        note("collectHistogramStatistics validRight");
+    }
+    if (a.matches != b.matches) note("collectHistogramStatistics matches");
+    if (a.histogram != b.histogram) note("collectHistogramStatistics histogram");
+    if (a.gray != b.gray) note("collectHistogramStatistics gray");
+    if (std::all_of(b.matches.begin(), b.matches.end(),
+                    [](std::int32_t count) { return count == 0; })) {
+        note("collectHistogramStatistics produced no matches");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -193,6 +243,14 @@ int main() {
         for (PixelFormat format : {PixelFormat::rgba8, PixelFormat::bgra8}) {
             for (unsigned kind = 0; kind < 5; ++kind) {
                 compare(random, size[0], size[1], format, kind);
+            }
+            // 阈值对刻意包含相等、反序与两端——逐列阈值是在这两个端点
+            // 之间插值出来的，反序时插值方向相反。
+            const float thresholds[][2] = {
+                {0.08F, 0.02F}, {0.02F, 0.08F}, {0.5F, 0.5F}, {0.0F, 1.0F}};
+            for (const auto& pair : thresholds) {
+                compareHistogram(random, size[0], size[1], format, pair[0],
+                                 pair[1]);
             }
         }
     }
