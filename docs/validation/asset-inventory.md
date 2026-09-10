@@ -195,7 +195,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_model_data.inc` | 89598 | — | — |
 | `nn_color_model_data.inc` | 6285 | — | — |
 | `pis_flow_ai_sep_host.cpp` | 2775 | — | — |
-| `flow.cpp` | 2116 | ✓ | migration_flow_temporal |
+| `flow.cpp` | 2116 | ✓ | migration_flow_temporal, migration_optical_flow |
 | `pis_flow_ai.cpp` | 1919 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | migration_sun_glare |
 | `multiband.cpp` | 864 | ✓ | migration_multiband |
@@ -206,7 +206,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute |
-| `flow.hpp` | 384 | ✓ | migration_flow_temporal |
+| `flow.hpp` | 384 | ✓ | migration_flow_temporal, migration_optical_flow |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband |
@@ -406,12 +406,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 31 |
+| 已完整迁移 | 32 |
 | 部分迁移 | 8 |
-| 待迁移 | 114 |
+| 待迁移 | 113 |
 | 产品源码总行数 | 54,186 |
-| 待迁移行数 | 41,964 |
-| 完成度（按行） | 22.6% |
+| 待迁移行数 | 39,848 |
+| 完成度（按行） | 26.5% |
 
 ### 已迁移
 
@@ -430,6 +430,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
 | `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
+| `src/flow.cpp` | plugins/recipes/studio1211/src/optical_flow.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
@@ -469,7 +470,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `metal_gpu.cpp` | 4499 | platforms/providers/metal | P2 |
 | `stitcher.cpp` | 3925 | recipes + research/harness (split) | P0+P2 |
 | `gpu_compute_gles.cpp` | 3343 | platforms/providers/opengl | P3 |
-| `flow.cpp` | 2116 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai.cpp` | 1919 | plugins/recipes/studio1211 | P2 |
 | `oq101_main10_stitcher.cpp` | 1818 | modules/Kit + modules/Runtime | P2 |
 | `metal_p010.mm` | 1690 | platforms/providers/metal | P2 |
@@ -486,6 +486,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `osv_demuxer_ffmpeg.cpp` | 676 | plugins/containers + plugins/sinks | P2 |
 | `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
 | `pis_flow_ab_sun_glare.cpp` | 483 | plugins/recipes/studio1211 | P2 |
+| `edge_compensation.cpp` | 469 | plugins/recipes/studio1211/photometric | P2 |
 
 ## 进入产品库但无测试引用
 
