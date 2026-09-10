@@ -19,6 +19,7 @@
 
 #include "panostitchkit/video_metadata.hpp"
 #include "pano/cameras/dji/factory_calibration.hpp"
+#include "pano/cameras/dji/metadata_frames.hpp"
 #include "pano/cameras/dji/metadata_schema.hpp"
 #include "pano/containers/isobmff/reader.hpp"
 
@@ -375,6 +376,276 @@ void compareCalibration(const std::string& filename, const std::string& schema,
     }
 }
 
+// ---- 逐帧记录与片段常量 ----
+
+// DeviceAttitude { timestamp[1], vsync[2], q[3]*, offset[4] }
+std::vector<std::uint8_t> makeAttitude(std::uint32_t timestamp,
+                                       unsigned quaternionCount,
+                                       bool withOffset) {
+    std::vector<std::uint8_t> out;
+    appendVarintField(out, 1, timestamp);
+    appendVarintField(out, 2, timestamp * 2);
+    for (unsigned index = 0; index < quaternionCount; ++index) {
+        std::vector<std::uint8_t> quaternion;
+        const float base = 0.1F * static_cast<float>(index + 1);
+        appendFixed32(quaternion, 1, 1.0F - base);
+        appendFixed32(quaternion, 2, base);
+        appendFixed32(quaternion, 3, base * 0.5F);
+        appendFixed32(quaternion, 4, base * 0.25F);
+        appendBytesField(out, 3, quaternion);
+    }
+    if (withOffset) appendFixed32(out, 4, 0.375F);
+    return out;
+}
+
+struct FrameOptions {
+    unsigned quaternionCount = 2;
+    bool multi = true;
+    bool withVsync = true;
+    bool withExposure = true;
+    bool packedExposure = false;
+    bool withTemperature = true;
+    std::uint32_t imuField = 3;
+    std::uint32_t exposureField = 4;
+};
+
+std::vector<std::uint8_t> makeFrame(std::uint64_t sequence,
+                                    const FrameOptions& options) {
+    std::vector<std::uint8_t> out;
+    std::vector<std::uint8_t> header;
+    appendVarintField(header, 1, sequence);
+    appendVarintField(header, 2, sequence * 33367);
+    appendVarintField(header, 3, sequence % 2);
+    appendBytesField(out, 1, header);
+
+    std::vector<std::uint8_t> camera;
+    if (options.withExposure) {
+        std::vector<std::uint8_t> exposure;
+        if (options.packedExposure) {
+            std::vector<std::uint8_t> packed;
+            appendVarint(packed, 1000);
+            appendVarint(packed, 1000000);
+            appendVarint(packed, 7);
+            appendBytesField(exposure, 1, packed);
+        } else {
+            appendVarintField(exposure, 1, 1000);
+            appendVarintField(exposure, 1, 1000000);
+        }
+        appendBytesField(camera, options.exposureField, exposure);
+    }
+    if (options.withTemperature) {
+        std::vector<std::uint8_t> temperature;
+        appendFixed32(temperature, 1, 38.5F);
+        appendBytesField(camera, 16, temperature);
+    }
+    if (!camera.empty()) appendBytesField(out, 2, camera);
+
+    std::vector<std::uint8_t> imu;
+    std::vector<std::uint8_t> device;
+    appendFixed32(device, 5, 200.0F);
+    appendVarintField(device, 6, sequence * 5000);
+    appendBytesField(imu, 1, device);
+    if (options.multi) {
+        std::vector<std::uint8_t> multi;
+        appendBytesField(multi, 1,
+                         makeAttitude(static_cast<std::uint32_t>(sequence),
+                                      options.quaternionCount, true));
+        appendBytesField(multi, 2,
+                         makeAttitude(static_cast<std::uint32_t>(sequence) - 1,
+                                      options.quaternionCount, false));
+        appendBytesField(multi, 3,
+                         makeAttitude(static_cast<std::uint32_t>(sequence) + 1,
+                                      options.quaternionCount, true));
+        appendBytesField(imu, 2, multi);
+    } else {
+        appendBytesField(imu, 2,
+                         makeAttitude(static_cast<std::uint32_t>(sequence),
+                                      options.quaternionCount, true));
+    }
+    if (options.withVsync) {
+        std::vector<std::uint8_t> vsync;
+        appendVarintField(vsync, 1, sequence % 8);
+        appendBytesField(imu, 3, vsync);
+    }
+    appendBytesField(out, options.imuField, imu);
+    return out;
+}
+
+// ClipMeta { header[1], readout[4], direction[5], sampling[10], fps[11],
+//            itd[12], lro[13], resolution[14] }
+std::vector<std::uint8_t> makeClip(const std::string& filename,
+                                   bool oq102Layout, bool emptyWrappers) {
+    std::vector<std::uint8_t> header;
+    appendBytesField(header, 1,
+                     std::vector<std::uint8_t>(filename.begin(),
+                                               filename.end()));
+    const std::string library = "02.01.16";
+    appendBytesField(header, 2,
+                     std::vector<std::uint8_t>(library.begin(), library.end()));
+    const std::string product = "02.00.03";
+    appendBytesField(header, 3,
+                     std::vector<std::uint8_t>(product.begin(), product.end()));
+    const std::string name = "Osmo 360";
+    appendBytesField(header, 10,
+                     std::vector<std::uint8_t>(name.begin(), name.end()));
+
+    std::vector<std::uint8_t> clip;
+    appendBytesField(clip, 1, header);
+
+    const auto wrapped = [&](std::uint32_t number, std::uint64_t value) {
+        std::vector<std::uint8_t> nested;
+        // 空 wrapper 走 proto3 的隐式 presence：外层在、内层缺。
+        if (!emptyWrappers) appendVarintField(nested, 1, value);
+        appendBytesField(clip, number, nested);
+    };
+    wrapped(4, 21500);
+    wrapped(5, 3);
+    const std::uint32_t sampling = oq102Layout ? 8 : 10;
+    const std::uint32_t fps = oq102Layout ? 9 : 11;
+    const std::uint32_t itd = oq102Layout ? 10 : 12;
+    const std::uint32_t lro = oq102Layout ? 11 : 13;
+    const std::uint32_t resolution = oq102Layout ? 12 : 14;
+    wrapped(sampling, 1000);
+    {
+        std::vector<std::uint8_t> nested;
+        if (!emptyWrappers) appendFixed32(nested, 1, 29.97F);
+        appendBytesField(clip, fps, nested);
+    }
+    // ITD 在实机上是负值；低 32 位按有符号解释，直接截断会读成巨大正数。
+    wrapped(itd, static_cast<std::uint64_t>(static_cast<std::uint32_t>(-275)));
+    wrapped(lro, 12);
+    {
+        std::vector<std::uint8_t> nested;
+        appendVarintField(nested, 1, 3840);
+        appendVarintField(nested, 2, 3840);
+        appendBytesField(clip, resolution, nested);
+    }
+    return clip;
+}
+
+std::vector<std::uint8_t> makeFullProductMeta(
+    const std::string& filename, bool oq102Layout, bool emptyWrappers,
+    const std::vector<FrameOptions>& frames) {
+    std::vector<std::uint8_t> product;
+    appendBytesField(product, 1,
+                     makeClip(filename, oq102Layout, emptyWrappers));
+    std::uint64_t sequence = 100;
+    for (const FrameOptions& options : frames) {
+        appendBytesField(product, 3, makeFrame(sequence++, options));
+    }
+    return product;
+}
+
+bool sameAttitude(const std::optional<panostitchkit::TimedVideoAttitude>& a,
+                  const std::optional<dji::TimedAttitude>& b) {
+    if (a.has_value() != b.has_value()) return false;
+    if (!a.has_value()) return true;
+    if (a->timestamp != b->timestamp || a->vsync != b->vsync ||
+        a->offset != b->offset ||
+        a->imu_to_world.size() != b->imuToWorld.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < a->imu_to_world.size(); ++index) {
+        const auto& left = a->imu_to_world[index];
+        const auto& right = b->imuToWorld[index];
+        if (left.x != right.x || left.y != right.y || left.z != right.z ||
+            left.w != right.w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sameFrame(const panostitchkit::VideoImuFrame& a, const dji::ImuFrame& b) {
+    return a.frame_sequence == b.frameSequence &&
+           a.frame_timestamp == b.frameTimestamp &&
+           a.stream_id == b.streamId &&
+           a.device_timestamp == b.deviceTimestamp &&
+           a.device_frequency == b.deviceFrequency &&
+           a.vsync_position == b.vsyncPosition &&
+           a.exposure_time == b.exposureTime &&
+           a.exposure_time_present == b.exposureTimePresent &&
+           a.frame_header_present == b.frameHeaderPresent &&
+           a.sensor_temperature == b.sensorTemperature &&
+           a.metadata_track == b.metadataTrack &&
+           a.metadata_sample == b.metadataSample &&
+           sameAttitude(a.attitude_after_fusion, b.attitudeAfterFusion) &&
+           sameAttitude(a.multi_current, b.multiCurrent) &&
+           sameAttitude(a.multi_previous, b.multiPrevious) &&
+           sameAttitude(a.multi_next, b.multiNext);
+}
+
+int framesCompared = 0;
+
+void compareFrames(const std::string& filename, const std::string& schema,
+                   bool oq102Layout, bool emptyWrappers,
+                   const std::vector<FrameOptions>& frames, const char* label) {
+    const std::vector<std::uint8_t> sample =
+        makeFullProductMeta(filename, oq102Layout, emptyWrappers, frames);
+    const std::vector<std::uint8_t> mp4 = makeMp4({sample}, "djmd");
+
+    auto legacy = panostitchkit::parseDjiVideoMetadata(mp4.data(), mp4.size());
+    const dji::MetadataSchema* layout = dji::schemaFor(schema);
+    auto migrated = dji::parseProductSample(sample, layout, 0, 0);
+    if (!legacy || !migrated) {
+        note(label);
+        return;
+    }
+    const panostitchkit::DjiVideoMetadata& value = legacy.value();
+    const dji::SampleContents contents = std::move(migrated).value();
+
+    if (value.proto_file_name != contents.clip.protoFileName ||
+        value.library_proto_version != contents.clip.libraryProtoVersion ||
+        value.product_proto_version != contents.clip.productProtoVersion ||
+        value.product_name != contents.clip.productName ||
+        value.imu_sampling_rate != contents.clip.imuSamplingRate ||
+        value.sensor_frame_rate != contents.clip.sensorFrameRate ||
+        value.readout_time != contents.clip.readoutTime ||
+        value.sensor_direction != contents.clip.sensorDirection ||
+        value.itd_value != contents.clip.itdValue ||
+        value.lro_value != contents.clip.lroValue ||
+        value.sensor_width != contents.clip.sensorWidth ||
+        value.sensor_height != contents.clip.sensorHeight) {
+        note(label);
+        return;
+    }
+
+    if (value.imu_frames.size() != contents.imuFrames.size() ||
+        value.exposure_frames.size() != contents.exposureFrames.size() ||
+        value.sensor_temperature_frames.size() !=
+            contents.temperatureFrames.size()) {
+        note(label);
+        return;
+    }
+    for (std::size_t index = 0; index < value.imu_frames.size(); ++index) {
+        if (!sameFrame(value.imu_frames[index], contents.imuFrames[index])) {
+            note(label);
+            return;
+        }
+        ++framesCompared;
+    }
+    for (std::size_t index = 0; index < value.exposure_frames.size(); ++index) {
+        const auto& a = value.exposure_frames[index];
+        const auto& b = contents.exposureFrames[index];
+        if (a.frame_sequence != b.frameSequence ||
+            a.frame_timestamp != b.frameTimestamp ||
+            a.stream_id != b.streamId || a.exposure_time != b.exposureTime) {
+            note(label);
+            return;
+        }
+    }
+    for (std::size_t index = 0;
+         index < value.sensor_temperature_frames.size(); ++index) {
+        const auto& a = value.sensor_temperature_frames[index];
+        const auto& b = contents.temperatureFrames[index];
+        if (a.frame_sequence != b.frameSequence || a.value != b.value ||
+            a.stream_id != b.streamId) {
+            note(label);
+            return;
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -428,6 +699,49 @@ int main() {
                        "calib oqb101 f6 v2");
     compareCalibration("dvtm_oq102.proto", "oq102", 5, 2, "calib oq102 f5 v2");
     compareCalibration("dvtm_oq102.proto", "oq102", 5, 3, "calib oq102 f5 v3");
+
+    // 逐帧记录与片段常量。
+    const std::vector<FrameOptions> multiFrames = {FrameOptions{},
+                                                   FrameOptions{}};
+    compareFrames("dvtm_oqb101.proto", "oqb101", false, false, multiFrames,
+                  "frames oqb101");
+    compareFrames("dvtm_oq101.proto", "oq101", false, false, multiFrames,
+                  "frames oq101");
+    compareFrames("dvtm_oq102.proto", "oq102", true, false, multiFrames,
+                  "frames oq102");
+
+    // 空 wrapper：外层 message 在、内层标量缺，必须读成 0 而不是"缺项"。
+    compareFrames("dvtm_oqb101.proto", "oqb101", false, true, multiFrames,
+                  "frames empty wrappers");
+
+    // packed 曝光、单姿态、无 vsync、无温度、以及完全没有姿态的帧。
+    FrameOptions packed;
+    packed.packedExposure = true;
+    FrameOptions single;
+    single.multi = false;
+    FrameOptions bare;
+    bare.withVsync = false;
+    bare.withTemperature = false;
+    bare.quaternionCount = 0;
+    FrameOptions noExposure;
+    noExposure.withExposure = false;
+    compareFrames("dvtm_oqb101.proto", "oqb101", false, false,
+                  {packed, single, bare, noExposure}, "frames variants");
+
+    // WAB530：multi + 独立 single 字段。
+    FrameOptions wab;
+    wab.multi = true;
+    compareFrames("dvtm_wab530.proto", "wab530", true, false, {wab, wab},
+                  "frames wab530");
+
+    // 认不出机型时按结构推断布局。
+    compareFrames("dvtm_unknown.proto", "", false, false, multiFrames,
+                  "frames inferred");
+
+    if (framesCompared == 0) {
+        std::cerr << "no IMU frames were compared\n";
+        ++failures;
+    }
 
     // 六组标定用例必须都真的解出了标定；两侧同为"没有标定"时上面的比较
     // 是恒真的，那样这一批就等于没测。
