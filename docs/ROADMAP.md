@@ -165,6 +165,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/mps_gaussian_portable.cpp` + `compensation_prepare_portable.cpp` + `internal/metal_float_sampler.hpp` | `pano::platforms::host` 高斯与补偿前置 | 4 种尺寸 × rgba/bgra × 三类内容（随机、常量、硬边缘——硬边缘让抽头跨过不连续处）；前置另覆盖 5 组几何，含放大/缩小/等尺寸与贴顶、贴底、单行 ROI ✅ |
 | `src/edge_light_portable.cpp` 的两个收集器 + `internal/edge_mask_byte_tables.hpp` | `pano::platforms::host` 边缘光度统计 | 4 种宽度（跨过直方图的 64 块边界与 tile 的 8 列边界）× rgba/bgra × 两个视角 × 4 个差异阈值；输入构造出完全重叠、几乎不重叠（触发窗口外扩）与完全不重叠（触发退化分支）三类列。**用例另外断言统计量非空**——逐位相等在两侧都空时也成立 ✅ |
 | `src/edge_mask_portable.cpp` | `pano::platforms::host` 掩码统计 | 与上一行同一组输入；掩码逐字节比较，三条列计数各自比较。用例断言有效性通道非空——一致性通道在阈值 0 时本就稀疏，不能拿它当非空证据 ✅ |
+| `src/compensation_color_portable.cpp` | `pano::platforms::host` 颜色统计 + `pano::recipes::studio1211::trustedColorBlocks` | 4 种尺寸 × rgba/bgra × 5 组 metadata（分别跨过相似度 0.99、峰值质量 0.75、均值差 0.3 与块分类 4 这四条判据）；alpha 压在 0.99 的 half 阈值两侧。**拆分处一并对照**：可信块的推导迁到配方，用例把两侧接起来比，保证拆分没有改变行为 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。

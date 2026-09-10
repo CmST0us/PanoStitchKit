@@ -3,6 +3,7 @@
 # 这里必须仍然能跑出完整正确的结果。
 
 add_library(pano_host_provider STATIC
+    src/color_statistics.cpp
     src/compensation_correct.cpp
     src/compensation_prepare.cpp
     src/edge_light.cpp
@@ -49,7 +50,8 @@ endif()
 # 乘加序列不得被重组成 fma，否则过渡带上会与 GPU 差一个量化级。
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(SOURCE
-        src/compensation_correct.cpp
+        src/color_statistics.cpp
+    src/compensation_correct.cpp
         src/compensation_prepare.cpp
         src/edge_light.cpp
         src/seam_blend.cpp
