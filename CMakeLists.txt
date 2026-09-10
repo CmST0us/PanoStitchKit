@@ -70,6 +70,8 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+# 迁移桥依赖旧库，因此必须在旧 target 之后配置。
+add_subdirectory(bridge)
 if(PANOSTITCHKIT_BUILD_DJI_HOST_HARNESS)
     if(PANOSTITCHKIT_BUILD_TESTS)
         enable_testing()

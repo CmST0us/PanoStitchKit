@@ -5,14 +5,35 @@
 namespace pano::cameras::dji {
 namespace {
 
-// 从原始编码解出读出方向。未知编码是缺失，不是"默认从上到下"——
-// rolling 补偿用错方向会让画面在快速运动时朝反方向撕。
+// 从 djmd 的原始编码解出读出方向。
+//
+// 编码来自 dvtm_library.proto 的 SensorReadDirection.SenorReadDirectionType：
+//
+//   0 TOP_LEFT   1 TOP_RIGHT    2 BOTTOM_RIGHT  3 BOTTOM_LEFT
+//   4 LEFT_TOP   5 RIGHT_TOP    6 RIGHT_BOTTOM  7 LEFT_BOTTOM
+//
+// 它是「起始角点 + 主扫描轴」的组合，不是一个二值的正反标志：首个词给出
+// 主扫描轴的起点，TOP_*/BOTTOM_* 按行扫描，LEFT_*/RIGHT_* 按列扫描。
+//
+// 未知编码是缺失，不是"默认从上到下"——rolling 补偿用错方向会让画面在
+// 快速运动时朝反方向撕，而这在静止画面上完全看不出来。
 ReadoutDirection decodeReadout(std::optional<std::int32_t> sensorDirection) {
     if (!sensorDirection) return ReadoutDirection::unspecified;
     switch (*sensorDirection) {
-        case 0: return ReadoutDirection::topToBottom;
-        case 1: return ReadoutDirection::bottomToTop;
-        default: return ReadoutDirection::unspecified;
+        case 0:  // TOP_LEFT
+        case 1:  // TOP_RIGHT
+            return ReadoutDirection::topToBottom;
+        case 2:  // BOTTOM_RIGHT
+        case 3:  // BOTTOM_LEFT
+            return ReadoutDirection::bottomToTop;
+        case 4:  // LEFT_TOP
+        case 7:  // LEFT_BOTTOM
+            return ReadoutDirection::leftToRight;
+        case 5:  // RIGHT_TOP
+        case 6:  // RIGHT_BOTTOM
+            return ReadoutDirection::rightToLeft;
+        default:
+            return ReadoutDirection::unspecified;
     }
 }
 
