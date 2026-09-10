@@ -180,6 +180,13 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 **风险（本阶段最高）**：数值回归。缓解：迁移粒度以「一个可独立验证的 stage」为单位，每步用 P0 harness 做 stage golden 对照；纯数学 fixture → stage golden → 真实多帧结果三层证据分开报告，不合并成一次"通过"。
 
+#### 剩余工作量是可度量的
+
+[`docs/validation/asset-inventory.md`](validation/asset-inventory.md) 的
+「迁移燃尽」一节由脚本从代码生成，给出待迁移文件数、行数与按行完成度，
+以及待迁移的前 20 大文件。部分迁移的文件**仍计入待迁移**——按整文件计会
+高估进度。
+
 #### 每次算法迁移的固定三步
 
 已由 `binary16` 转换的迁移建立（见 `modules/Core/src/half.cpp`）：
