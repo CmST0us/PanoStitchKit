@@ -2,6 +2,7 @@
 # 只依赖 Core。不包含线程池、驱动对象和任何原生类型。
 
 add_library(pano_contracts STATIC
+    src/camera.cpp
     src/capability.cpp
     src/completion.cpp
     src/describe.cpp
@@ -26,4 +27,5 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(contracts resource)
     pano_module_test(contracts image)
     pano_module_test(contracts completion)
+    pano_module_test(contracts geometry)
 endif()
