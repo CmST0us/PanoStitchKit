@@ -96,7 +96,7 @@ ctest --preset macos-dev                                       # 60 项基线不
 
 工作项：
 1. 拆 `cmake/Library.cmake`：`modules/{Core,Contracts,PluginSDK,Platform,Runtime,Kit}/` 各自 `CMakeLists.txt`，导出 `Pano::*` target；明确源文件清单，不用递归 GLOB。旧 `panostitchkit` target 原样保留（R-B）。
-2. `PanoCore`：`MediaTime{value,timescale,clockID}`、`FrameID{clipID,epoch,sequence}`、`Result<T>`、单位与数学基元。可从 `src/math.cpp`、`src/int128.hpp`、`src/unorm16_half.cpp` 提取，但**接口重新设计**，不搬旧签名。
+2. `PanoCore` ✅：`MediaTime{value,timescale,clock}` 有理数时间（跨时钟运算一律拒绝、转换必须显式指定取整）、`Identifier<Tag>` 强类型身份与 `FrameID{clip,epoch,sequence}` 连续性判定、`Error`（domain/code/stage/frame/context/cause 链）与 `Result<T>`。接口重新设计，不搬旧签名；数学基元按需再迁。
 3. `PanoContracts`：`ImageDescriptor` / `ResourceDescriptor` / `ImageSurface` / `Buffer` / `ResourceLease` / `Completion` / `NativeLayoutToken` / `MappedImageView`；类型化能力协议（`VideoDecoding`、`VideoEncoding`、`ImageProcessing`、`ComputeProviding`、`InferenceProviding`、`ResourceInterop`、`ResourceAccess`、`DeviceResourceServices`）。
 4. `PanoPlatform`：`DeviceCatalog`（区分 `PhysicalDeviceID` / `BackendDeviceID` / `ResourceDomainID`）、`CapabilityGraph`、`DeviceSession`、静态注册表。
 5. `PanoRuntime`：`PlanCompiler` 骨架（六步：解析→筛选→连接→优化→预算→冻结）、`FrameJoiner`、`SessionCoordinator` 状态机（Ready → Running → Draining → Completed / Cancelling / Failing）、四步状态提交（Validate / Prepare candidate / Execute / Commit）。`src/osv_frame_scheduler.cpp` 的双路 PTS 屏障、严格连续帧索引、next-frame lease 契约在此**提升为运行时一等职责**，不是原样搬运。
@@ -107,10 +107,14 @@ ctest --preset macos-dev                                       # 60 项基线不
 
 **出口门**：
 ```sh
-cmake --preset sdk-only -DPANO_MODULES_ONLY=ON   # 无 EGL/Metal/CUDA/MPP/RKNN/FFmpeg 头
-cmake --build --preset sdk-only                   # Core/Contracts/Platform/Runtime 全部编译通过
-ctest --test-dir build/sdk-only -L conformance    # 全绿
+# 中立性证明：不探测 FFmpeg / Metal / Rockchip，也不需要运行资源
+cmake -S . -B build/modules-only -G Ninja \
+    -DPANOSTITCHKIT_MODULES_ONLY=ON -DPANOSTITCHKIT_BUILD_TESTS=ON
+cmake --build build/modules-only --parallel 8
+ctest --test-dir build/modules-only            # 模块单元测试全绿
+tools/dev/check-boundaries.sh --rule no-vendor-headers
 ```
+Core 部分已通过（3 组契约测试）；Contracts / Platform / Runtime 与 conformance 套件待补。
 必须通过的契约用例：有序配对、解码乱序、缺眼、重复 PTS、队列满、N 失败时 N+1 在途、EOS 双路 drain、尾帧处理、取消唤醒所有等待者、`deviceLost` 资源隔离、共享拒绝、池复用要求（无借用者 + 读写完成 + codec 已释放）。
 生成文件只出现在 `.work/`；`research` 默认不构建。
 
