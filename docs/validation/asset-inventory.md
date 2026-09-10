@@ -290,10 +290,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `exposure.cpp` | 3092 | ✓ | migration_exposure |
-| `edge_compensation.cpp` | 469 | ✓ | high_precision_compensation_parameters |
+| `edge_compensation.cpp` | 469 | ✓ | high_precision_compensation_parameters, migration_edge_compensation |
 | `exposure.hpp` | 371 | ✓ | migration_exposure |
 | `compensation_postprocess.cpp` | 328 | ✓ | — |
-| `edge_compensation.hpp` | 297 | ✓ | high_precision_compensation_parameters |
+| `edge_compensation.hpp` | 297 | ✓ | high_precision_compensation_parameters, migration_edge_compensation |
 | `compensation_images.cpp` | 260 | ✓ | — |
 | `edge_light_portable.cpp` | 242 | ✓ | — |
 | `compensation_histogram.cpp` | 231 | ✓ | — |
@@ -409,7 +409,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 13 |
-| 部分迁移 | 4 |
+| 部分迁移 | 5 |
 | 待迁移 | 132 |
 | 产品源码总行数 | 54,182 |
 | 待迁移行数 | 51,761 |
@@ -437,6 +437,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 已迁走的部分 |
 | --- | --- |
+| `src/edge_compensation.cpp` | 块级链路（随机 texel、离群剔除、空间/时域平滑、插值、展开、区域分类）→ plugins/recipes/studio1211；需要图像视图的逐像素入口待迁 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
 | `src/exposure.cpp` | 颜色转换、求解权重、增益求解与亮度边界 → plugins/recipes/studio1211；直方图前置、块分析与时域后处理待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
