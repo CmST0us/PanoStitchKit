@@ -18,10 +18,41 @@ xcrun --find air-as
 xcrun --find metallib
 cmake --preset macos
 cmake --build --preset macos --parallel 4
+build/macos/bin/pano-stitch --check-resources
 build/macos/bin/pano-stitch input.OSV output.mp4
+cmake --install build/macos --prefix "$PWD/dist/PanoStitchKit"
+dist/PanoStitchKit/bin/pano-stitch --check-resources
 ```
 
 Python 仅用于从已纳入 Git 的 AIR 源码生成 Metal 库，运行拼接不依赖 Python。
+`macos` 预设显式构建 arm64；Apple framework 和 Metal 工具由当前 Xcode 工具链
+解析，产物统一位于 `build/macos/lib/` 和 `build/macos/bin/`。
+`make macos`、`make macos-install` 使用同一预设；测试使用 `make macos-test`
+或 `cmake --preset macos-dev`、`cmake --build --preset macos-dev`、`ctest --preset macos-dev`。
+
+普通 NN 使用仓库中 `Stitcher-Mac.bundle/case_00/ai_stitcher_model/` 下的
+`abc023476389def0.mlmodelc`，高精度模型也位于同一算法资源树。
+macOS 只校验、安装其共用算法资源，不要求 `resources/models/` 中的 Linux
+RKNN/MNN 转换模型，也不安装 Rockchip 用户态库。`--check-resources` 会显示
+当前使用的资源目录和普通 Core ML 模型目录。
+
+#### 使用 Xcode
+
+```sh
+cmake --preset macos-xcode
+open build/macos-xcode/PanoStitchKit.xcodeproj
+cmake --build --preset macos-xcode --parallel 4
+build/macos-xcode/bin/Release/pano-stitch --check-resources
+cmake --install build/macos-xcode --config Release --prefix "$PWD/dist/PanoStitchKit"
+```
+
+生成的工程包含 `panostitchkit`、`pano-stitch`、`pano-inspect` scheme。
+在 Xcode 中选择 `pano-stitch`，在 Run 的 Arguments 中传入输入 OSV 和输出 MP4
+路径，或传入 `--check-resources` 检查资源。Debug/Release 的产物分开保存于
+`bin/<配置>/` 和 `lib/<配置>/`；命令行切换使用 `--config Debug`。
+需要在此工程运行 CTest 时，配置加 `-DPANOSTITCHKIT_BUILD_TESTS=ON`，构建后执行
+`ctest --test-dir build/macos-xcode -C Release --output-on-failure`。
+Xcode 工程由 CMake 生成并留在忽略的 `build/` 内，不手工维护第二份工程文件。
 
 ### Linux RK3588 / ARM64
 
@@ -86,10 +117,13 @@ cmake --install build/release --prefix /path/to/PanoStitchKit
 CLI 先读取环境覆盖，再查找可执行文件旁的安装资源，最后使用本次构建对应的
 源码资源目录。`--resources` 显式覆盖算法目录；环境变量
 `PANOSTITCHKIT_RESOURCE_ROOT` 和 `PANOSTITCHKIT_MODEL_ROOT` 分别覆盖算法数据
-和转换模型目录。相对路径相对启动目录解析。
+和 Linux 转换模型目录。相对路径相对启动目录解析。
 
 Linux 安装包的 `lib/PanoStitchKit/` 包含随仓库提供的三种 Rockchip 用户态库，
 CLI 用相对 RPATH 加载。FFmpeg、Zlib、C/C++ 系统运行库和驱动仍由目标系统提供。
+macOS 安装包使用系统 Apple frameworks，并需要与构建时兼容的 FFmpeg 动态库；
+不会把 Homebrew 或 Xcode SDK 打包到仓库。当前验证平台为 Apple Silicon，
+未承诺 Intel、Universal 或低于依赖库要求的 macOS 部署版本。
 `PANOSTITCHKIT_INSTALL_RESOURCES=OFF` 仅供自行管理资源的调用方使用。
 
 每次配置和编译都会按 SHA256SUMS 核对运行数据。也可单独执行

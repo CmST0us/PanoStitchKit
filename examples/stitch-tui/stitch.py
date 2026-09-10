@@ -216,7 +216,11 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description="OQ101/OQ102 OSV → 全景 MP4（普通 NN 与增稳；macOS Main10 / Linux MPP 8-bit）")
     parser.add_argument("input", nargs="?", type=Path)
     parser.add_argument("output", nargs="?", type=Path)
-    candidates = [ROOT / "build" / name / "bin/pano-stitch" for name in ("release", "linux-rk3588", "macos", "dev")]
+    native = "macos" if sys.platform == "darwin" else "linux-rk3588"
+    candidates = [ROOT / "build" / name / "bin/pano-stitch" for name in (native, "release", "dev")]
+    if sys.platform == "darwin":
+        candidates += [ROOT / "build/macos-dev/bin/pano-stitch"]
+        candidates += [ROOT / "build/macos-xcode/bin" / config / "pano-stitch" for config in ("Release", "Debug")]
     default_binary = next((str(path) for path in candidates if path.is_file()), shutil.which("pano-stitch") or str(candidates[0]))
     parser.add_argument("--binary", type=Path, default=Path(default_binary))
     parser.add_argument("--dma-buf", action="store_true", help="Linux MPP/RGA/GLES 共享原始与输出画面缓冲；输出 HEVC 8-bit")

@@ -236,60 +236,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(APPLE)
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    foreach(tool air-as metallib)
-        execute_process(COMMAND xcrun --find ${tool} RESULT_VARIABLE result OUTPUT_QUIET ERROR_QUIET)
-        if(NOT result EQUAL 0)
-            message(FATAL_ERROR "Missing Apple Metal tool ${tool}. Install Xcode and its Metal Toolchain component; see docs/build.md")
-        endif()
-    endforeach()
-    set(PSK_GLOBAL_AIR_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation_metallib.hpp")
-    add_custom_command(OUTPUT "${PSK_GLOBAL_AIR_HEADER}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_global_rotation_air.py"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation.metallib" --header "${PSK_GLOBAL_AIR_HEADER}"
-        DEPENDS scripts/build_global_rotation_air.py src/metal/global_rotation_vertex.air.ll src/metal/global_rotation_fragment.air.ll
-        VERBATIM)
-    target_sources(panostitchkit PRIVATE src/global_rotation_library.mm "${PSK_GLOBAL_AIR_HEADER}")
-    target_include_directories(panostitchkit PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    find_library(PANOSTITCHKIT_MPS_FRAMEWORK MetalPerformanceShaders)
-    find_library(PANOSTITCHKIT_COREML_FRAMEWORK CoreML)
-    find_library(PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK CoreFoundation)
-    find_library(PANOSTITCHKIT_COREMEDIA_FRAMEWORK CoreMedia)
-    find_library(PANOSTITCHKIT_COREVIDEO_FRAMEWORK CoreVideo)
-    find_library(PANOSTITCHKIT_FOUNDATION_FRAMEWORK Foundation)
-    find_library(PANOSTITCHKIT_METAL_FRAMEWORK Metal)
-    find_library(PANOSTITCHKIT_VIDEOTOOLBOX_FRAMEWORK VideoToolbox)
-    if(NOT PANOSTITCHKIT_MPS_FRAMEWORK OR
-       NOT PANOSTITCHKIT_COREML_FRAMEWORK OR
-       NOT PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK OR
-       NOT PANOSTITCHKIT_COREMEDIA_FRAMEWORK OR
-       NOT PANOSTITCHKIT_COREVIDEO_FRAMEWORK OR
-       NOT PANOSTITCHKIT_FOUNDATION_FRAMEWORK OR
-       NOT PANOSTITCHKIT_METAL_FRAMEWORK OR
-       NOT PANOSTITCHKIT_VIDEOTOOLBOX_FRAMEWORK)
-        message(FATAL_ERROR
-            "VideoToolbox/Metal P010 requires Apple video frameworks")
-    endif()
-    target_link_libraries(
-        panostitchkit
-        PUBLIC
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_MPS_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework MetalPerformanceShaders>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREML_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework CoreML>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREFOUNDATION_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework CoreFoundation>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREMEDIA_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework CoreMedia>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_COREVIDEO_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework CoreVideo>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_FOUNDATION_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework Foundation>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_METAL_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework Metal>"
-            "$<BUILD_INTERFACE:${PANOSTITCHKIT_VIDEOTOOLBOX_FRAMEWORK}>"
-            "$<INSTALL_INTERFACE:-framework VideoToolbox>"
-    )
+    include("${CMAKE_CURRENT_LIST_DIR}/MacOS.cmake")
 endif()
 
 target_compile_features(panostitchkit PUBLIC cxx_std_17)

@@ -1,4 +1,10 @@
-set(_resource_roots "${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT};${PANOSTITCHKIT_MODEL_ROOT}")
+set(_resource_roots "${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+# Apple inference uses the Core ML models in the algorithm resource tree.
+set(PANOSTITCHKIT_HAS_CONVERTED_MODELS OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(PANOSTITCHKIT_HAS_CONVERTED_MODELS ON)
+    list(APPEND _resource_roots "${PANOSTITCHKIT_MODEL_ROOT}")
+endif()
 if(PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP)
     list(APPEND _resource_roots "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rockchip")
 endif()

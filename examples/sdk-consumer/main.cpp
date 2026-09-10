@@ -1,6 +1,7 @@
 #include "panostitchkit/dji_studio_resources.hpp"
 #include "panostitchkit/oq101_main10_stitcher.hpp"
 #include "resource_config.hpp"
+#include <filesystem>
 #include <iostream>
 
 int main() {
@@ -13,6 +14,14 @@ int main() {
         std::cerr << resources.status().message << '\n';
         return 1;
     }
-    std::cout << "resources=" << resources.value().root << '\n'
-              << "models=" << SDK_MODEL_ROOT << '\n';
+    std::cout << "resources=" << resources.value().root << '\n';
+#ifdef __APPLE__
+    if (!std::filesystem::is_directory(SDK_COREML_MODEL)) {
+        std::cerr << "Missing packaged Core ML model: " << SDK_COREML_MODEL << '\n';
+        return 1;
+    }
+    std::cout << "coreml_model=" << SDK_COREML_MODEL << '\n';
+#else
+    std::cout << "models=" << SDK_MODEL_ROOT << '\n';
+#endif
 }
