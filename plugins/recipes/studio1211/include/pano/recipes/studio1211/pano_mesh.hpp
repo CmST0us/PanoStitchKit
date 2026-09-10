@@ -41,6 +41,11 @@ struct LensCalibration {
     double roll = 0.0;
     std::int16_t calibrationTemperature = 0;
     double temperatureCompensationK = 0.0;
+    // EIS 的全局校准会用到：10.2.0 按这个布尔决定是否采用相机-IMU 四元数，
+    // 10.1.0 则按两颗镜头的标定温度是否 >=1 决定——同一个判断在两个机型上
+    // 读的是**不同的字段**。
+    bool cameraImuCalibrationEnabled = false;
+    Quaternion cameraImuExtrinsic;
 };
 
 struct DualLensCalibration {

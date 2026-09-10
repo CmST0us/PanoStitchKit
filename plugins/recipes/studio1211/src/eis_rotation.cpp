@@ -205,3 +205,70 @@ Result<EisRotation3d> composeEisAndHorizontalRotation(
 }
 
 }  // namespace pano::recipes::studio1211
+
+#include "pano/recipes/studio1211/pano_mesh.hpp"
+
+namespace pano::recipes::studio1211 {
+namespace {
+
+Result<EisFineTuningParameters> makePanoEisFineTuning(
+    const DualLensCalibration& calibration, bool oq102) {
+    const LensCalibration& master = calibration.master;
+    const LensCalibration& slave = calibration.slave;
+    for (const LensCalibration* lens : {&master, &slave}) {
+        if (!std::isfinite(lens->fx) || lens->fx <= 0.0 ||
+            !std::isfinite(lens->fy) || lens->fy <= 0.0 ||
+            !std::isfinite(lens->pitch) || !std::isfinite(lens->yaw) ||
+            !std::isfinite(lens->roll)) {
+            return makeError(domain::contracts, ErrorCode::invalidFormat,
+                             "EIS 初始化需要有效的工厂内外参");
+        }
+    }
+
+    EisFineTuningParameters output;
+    // 参考实现用的是 3.141592653，不是系统的 M_PI；先 /180 再乘这个常量。
+    // 换成 M_PI 会在角度换算上差几个 ulp。
+    constexpr double pi = 0x1.921fb542fe938p+1;
+    const EisRotation3d masterRotation = threeAxisEisRotation(
+        (master.pitch / 180.0) * pi, (master.yaw / 180.0) * pi,
+        (master.roll / 180.0) * pi);
+    Result<EisRotation3d> inverseMaster = invertEisRotation(masterRotation);
+    if (!inverseMaster) return std::move(inverseMaster).error();
+    output.rotation0120 = std::move(inverseMaster).value();
+    output.rotation0090 = threeAxisEisRotation(pi * 0.5, 0.0, 0.0);
+    output.rotation0760.values = {{0, 1, 0, 0, 0, 1, 1, 0, 0}};
+    output.rotation07a8.values = {{0, 0, 1, 1, 0, 0, 0, 1, 0}};
+
+    // 两个机型的判据读的是**不同字段**：10.2.0 用相机-IMU 标定的布尔位，
+    // 10.1.0 用两颗镜头的标定温度是否 >=1。
+    if (oq102 ? (master.cameraImuCalibrationEnabled &&
+                 slave.cameraImuCalibrationEnabled)
+              : (master.calibrationTemperature >= 1 &&
+                 slave.calibrationTemperature >= 1)) {
+        output.quaternion0850 = master.cameraImuExtrinsic;
+    }
+    const Quaternion& q = output.quaternion0850;
+    const double length = std::sqrt(std::fma(
+        q.w, q.w, std::fma(q.z, q.z, std::fma(q.x, q.x, q.y * q.y))));
+    if (!std::isfinite(length) || length == 0.0) {
+        return makeError(domain::contracts, ErrorCode::invalidFormat,
+                         "EIS 的相机-IMU 校准四元数无效");
+    }
+    output.quaternion0810 = {-q.x / length, -q.y / length, -q.z / length,
+                             q.w / length};
+    return output;
+}
+
+}  // namespace
+
+Result<EisFineTuningParameters> makeOq101EisFineTuning(
+    const DualLensCalibration& calibration) {
+    return makePanoEisFineTuning(calibration, false);
+}
+
+Result<EisFineTuningParameters> makeOq102EisFineTuning(
+    const DualLensCalibration& calibration) {
+    return makePanoEisFineTuning(calibration, true);
+}
+
+}  // namespace pano::recipes::studio1211
