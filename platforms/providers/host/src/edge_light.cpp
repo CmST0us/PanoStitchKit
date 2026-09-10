@@ -278,6 +278,88 @@ Result<EdgeLightStatistics> collectEdgeLight(
     return out;
 }
 
+Result<EdgeMaskStatistics> collectEdgeMask(ImageSpan first, ImageSpan second,
+                                           float threshold) {
+    if (Status status = first.validate(); !status) return std::move(status).error();
+    if (Status status = second.validate(); !status) {
+        return std::move(status).error();
+    }
+    const ImageDescriptor& a = first.descriptor;
+    const ImageDescriptor& b = second.descriptor;
+    if (a.width != b.width || a.height != b.height || a.sample != b.sample ||
+        a.channels != b.channels) {
+        return invalid("两路图像尺寸或像素格式不一致");
+    }
+    if (a.sample != SampleType::unorm8 || !a.hasAlpha || !b.hasAlpha ||
+        (a.channels != ChannelOrder::rgba && a.channels != ChannelOrder::bgra)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "掩码统计只实现了 8 bit 四通道带 alpha 的输入");
+    }
+    if (a.width < 32 || a.width > kMaximumHeight || a.height > kMaximumHeight) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "掩码统计的图像超出支持的尺寸");
+    }
+    if (!std::isfinite(threshold) || threshold < 0.0F || threshold > 1.0F) {
+        return invalid("图像差异阈值不在 [0,1] 内");
+    }
+
+    ImageDescriptor maskDescriptor = a;
+    // 掩码固定 RGBA8：三个通道分别是两路的有效性与一致性，与输入的
+    // 字节顺序无关。
+    maskDescriptor.channels = ChannelOrder::rgba;
+    maskDescriptor.hasAlpha = true;
+    maskDescriptor.color = ColorSpec{};
+    Result<ImageBuffer> allocated = ImageBuffer::allocate(maskDescriptor);
+    if (!allocated) return std::move(allocated).error();
+
+    EdgeMaskStatistics out;
+    out.mask = std::move(allocated).value();
+    for (std::vector<std::int32_t>& column : out.columns) {
+        column.assign(a.width, 0);
+    }
+
+    const EdgeMaskByteTables tables(threshold);
+    const std::size_t width = a.width;
+    const std::size_t height = a.height;
+    // 每个 worker 独占完整的列块与其整数桶。先横穿一条缓存行再换行，
+    // 避免为相邻列反复取整幅图像，也就不需要原子合并。
+    constexpr std::size_t maskTileWidth = 16;
+
+    parallelForRows((width + maskTileWidth - 1) / maskTileWidth,
+                    [&](std::size_t begin, std::size_t end) {
+        for (std::size_t tile = begin; tile < end; ++tile) {
+            const std::size_t last =
+                std::min((tile + 1) * maskTileWidth, width);
+            for (std::size_t y = 0; y < height; ++y) {
+                for (std::size_t x = tile * maskTileWidth; x < last; ++x) {
+                    const std::uint8_t* p = first.pixel(x, y);
+                    const std::uint8_t* q = second.pixel(x, y);
+                    const bool leftValid =
+                        tables.normalized[p[3]] > tables.alpha;
+                    const bool rightValid =
+                        tables.normalized[q[3]] > tables.alpha;
+                    // 两路格式相同，因此"最大 RGB 差"与通道顺序无关，
+                    // 这里按物理通道比较即可。
+                    const bool match =
+                        leftValid && rightValid && p[0] >= tables.lower[q[0]] &&
+                        p[0] <= tables.upper[q[0]] &&
+                        p[1] >= tables.lower[q[1]] &&
+                        p[1] <= tables.upper[q[1]] &&
+                        p[2] >= tables.lower[q[2]] && p[2] <= tables.upper[q[2]];
+                    std::uint8_t* target = out.mask.row(y) + x * 4;
+                    target[0] = leftValid ? 255 : 0;
+                    target[1] = rightValid ? 255 : 0;
+                    target[2] = match ? 255 : 0;
+                    out.columns[0][x] += leftValid;
+                    out.columns[1][x] += rightValid;
+                    out.columns[2][x] += match;
+                }
+            }
+        }
+    });
+    return out;
+}
+
 Result<EdgeFrameInput> collectEdgeFrameInput(ImageSpan first, ImageSpan second,
                                              float threshold,
                                              HalfRounding rounding) {

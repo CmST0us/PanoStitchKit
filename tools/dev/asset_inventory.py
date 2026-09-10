@@ -200,6 +200,10 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/compensation_prepare.cpp",
     "src/internal/metal_float_sampler.hpp":
         "platforms/providers/host metal_compatible_math.hpp",
+    "src/edge_mask_portable.cpp":
+        "platforms/providers/host/src/edge_light.cpp",
+    "src/internal/edge_mask_byte_tables.hpp":
+        "platforms/providers/host src/edge_mask_tables.hpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
