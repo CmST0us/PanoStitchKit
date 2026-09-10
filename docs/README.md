@@ -1,5 +1,7 @@
 # 使用文档
 
+- [重构 Roadmap](ROADMAP.md)
+- [正向架构设计](panostitchkit-forward-architecture.html)
 - [构建、依赖与安装](build.md)
 - [SDK 集成](sdk.md)
 - [平台能力与当前限制](platforms.md)
