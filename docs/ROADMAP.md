@@ -162,9 +162,10 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/projection.cpp` | `pano::recipes::studio1211` 投影 | 径向系数 0–10 项 × 3 组切向 × 3 种 scale × 每组 200 条随机射线，含光轴退化分支两侧与后半球拒绝；反投影 4000 点；等距柱状三种尺寸密集扫描 + 越界。比较 double 位型 ✅ |
 | `src/seam_blend_portable.cpp` + `compensated_blend_portable.cpp` + `internal/metal_reciprocal.hpp` | `pano::platforms::host` 接缝混合 | 4 种宽高比（跨过 `width*0.038 < height` 这条判据的两侧）× rgba/bgra × 两种补偿采样策略，逐字节比较整幅输出；列缓冲刻意混入**跨度退化为零**的列，alpha 在 0.99 抑制阈值两侧密集取样。`-ffp-contract=off` 随文件迁移 ✅ |
 | `src/compensation_correct_portable.cpp` | `pano::platforms::host` 逐路补偿 | 同上 4 种宽高比 × rgba/bgra × 两种采样策略，两路输出各自逐字节比较；另外把新实现与**着色器源码**逐行核对了一次——逐位对照只能证明新旧两份 CPU 代码一致，证明不了 CPU 与 GPU 一致。核对结果见 `docs/validation/behavior-baseline.md` §4.1 ✅ |
+| `src/mps_gaussian_portable.cpp` + `compensation_prepare_portable.cpp` + `internal/metal_float_sampler.hpp` | `pano::platforms::host` 高斯与补偿前置 | 4 种尺寸 × rgba/bgra × 三类内容（随机、常量、硬边缘——硬边缘让抽头跨过不连续处）；前置另覆盖 5 组几何，含放大/缩小/等尺寸与贴顶、贴底、单行 ROI ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
-数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个里已迁三个（`seam_blend_portable.cpp`、`compensated_blend_portable.cpp`、`compensation_correct_portable.cpp` → `platforms/providers/host`），余下 `compensation_prepare_portable.cpp` 与 `edge_light_portable.cpp`。
+数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个里已迁四个 → `platforms/providers/host`，余下 `edge_light_portable.cpp`。`mps_gaussian_portable.cpp` 一并迁入，但它**不在**关闭列表里，因此新 target 也不给它关——关掉会让逐位对照失败。
 
 落点的判断依据：**这两个核是 GPU 着色器的 CPU 对照**（Metal 与 GLES 各有同名着色器），因此属于 host provider 的功能基线，而不是配方——配方给的是过渡带几何这类常量，它们作为 `SeamBlendProfile` 显式传入。纯混合与补偿混合的余量比例相差 3 个 ulp，两个默认配置分开给出，没有归并。
 
