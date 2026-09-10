@@ -61,14 +61,25 @@ struct LensCalibrationInput {
 struct RigInput {
     std::string productSchema;
     std::string productName;
-    // 解析器已按 Studio 的 InnateMeta 顺序给出；wire 上字段 1、2 分别是
-    // native_refine_slave 与 native_refine_master，换序已在解析时完成。
+    // 解析器已按 Studio 的 InnateMeta 顺序给出；wire 上 PanoDewarpParams
+    // 的字段 1、2 分别是 native_refine_slave 与 native_refine_master，
+    // 换序已在解析时完成。
+    //
+    // 已知限制：PanoDewarpParams 实际带有 24 组标定——除 native_refine 外
+    // 还有镜头保护镜（lens_guards）、水下/水上（water_proof_*）以及若干
+    // 按对焦距离细分的 native_refine_far_* 变体。当前只取 native_refine，
+    // 因此镜头保护镜与水下配置尚不能表达。这是范围限制，不是默认值：
+    // 需要它们时要扩展本结构，而不是把 native_refine 当成通用近似。
     LensCalibrationInput stream0;
     LensCalibrationInput stream1;
     // 整帧读出耗时，单位由 readoutTimescale 决定。
     std::optional<std::uint64_t> readoutTime;
     std::int32_t readoutTimescale = 1000000;
-    // 传感器读出方向的原始编码。
+    // 传感器读出方向的原始编码，取值见 dvtm_library.proto 的
+    // SensorReadDirection.SenorReadDirectionType（0..7 的角点+扫描轴组合）。
+    //
+    // 注意：DNG 的 XMP `drone-dji:SensorDirection` 是**另一套编码**
+    //（旧实现按正负号判断反向扫描）。两者不能共用同一个解码器。
     std::optional<std::int32_t> sensorDirection;
     std::optional<std::uint32_t> imuSamplingRate;
     std::optional<float> sensorFrameRate;

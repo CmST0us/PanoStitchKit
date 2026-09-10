@@ -135,7 +135,34 @@ void testReadoutSemantics() {
         }
     }
 
-    // 有读出时长但方向编码未知：这是缺失数据，构造必须失败，
+    // 全部 8 个 proto 编码都要解对。这不是二值的正反标志：
+    // 值 1 是 TOP_RIGHT，仍然从顶部开始按行扫描。
+    const struct {
+        std::int32_t code;
+        ReadoutDirection expected;
+    } kDirections[] = {
+        {0, ReadoutDirection::topToBottom},   // TOP_LEFT
+        {1, ReadoutDirection::topToBottom},   // TOP_RIGHT
+        {2, ReadoutDirection::bottomToTop},   // BOTTOM_RIGHT
+        {3, ReadoutDirection::bottomToTop},   // BOTTOM_LEFT
+        {4, ReadoutDirection::leftToRight},   // LEFT_TOP
+        {5, ReadoutDirection::rightToLeft},   // RIGHT_TOP
+        {6, ReadoutDirection::rightToLeft},   // RIGHT_BOTTOM
+        {7, ReadoutDirection::leftToRight},   // LEFT_BOTTOM
+    };
+    for (const auto& entry : kDirections) {
+        RigInput directed = makeInput("oq101");
+        directed.sensorDirection = entry.code;
+        auto resolved = resolveProfile(directed, ClipID{1});
+        CHECK(resolved.hasValue());
+        if (resolved) {
+            const CameraDescriptor* camera = resolved.value().rig.camera(kStream0);
+            CHECK(camera != nullptr);
+            if (camera != nullptr) CHECK(camera->readout == entry.expected);
+        }
+    }
+
+    // 有读出时长但方向编码超出枚举范围：这是缺失数据，构造必须失败，
     // 而不是悄悄按"从上到下"处理。
     input.sensorDirection = 42;
     CHECK(!resolveProfile(input, ClipID{1}));
