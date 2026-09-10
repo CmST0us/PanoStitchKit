@@ -1,0 +1,184 @@
+#include "pano/testing/fake_providers.hpp"
+
+#include <algorithm>
+
+namespace pano::testing {
+namespace {
+
+// 一次有效映射产生的线性视图。只有 host 可映射的资源才拿得到它。
+class HostMappedView : public MappedImageView {
+public:
+    HostMappedView(ImageDescriptor descriptor, std::vector<std::uint8_t> storage)
+        : descriptor_(std::move(descriptor)), storage_(std::move(storage)) {}
+
+    std::size_t planeCount() const noexcept override { return 1; }
+    Result<Plane> plane(std::size_t index) const override {
+        if (index != 0) {
+            return makeError(domain::contracts, ErrorCode::outOfBounds,
+                             "该视图只有一个平面");
+        }
+        Plane plane;
+        plane.data = const_cast<std::uint8_t*>(storage_.data());
+        plane.rowStride = static_cast<std::size_t>(descriptor_.width) * 4;
+        plane.width = descriptor_.width;
+        plane.height = descriptor_.height;
+        return plane;
+    }
+    const ImageDescriptor& descriptor() const noexcept override {
+        return descriptor_;
+    }
+
+private:
+    ImageDescriptor descriptor_;
+    std::vector<std::uint8_t> storage_;
+};
+
+}  // namespace
+
+std::shared_ptr<FakeResourcePool> FakeResourcePool::make(
+    ResourceDomainID domain, Access access) {
+    return std::shared_ptr<FakeResourcePool>(
+        new FakeResourcePool{domain, access});
+}
+
+Result<WritableLease> FakeResourcePool::acquire(std::uint64_t sizeInBytes,
+                                                NativeLayoutToken layout) {
+    if (!alive_) {
+        return makeError(domain::platform, ErrorCode::deviceLost,
+                         "设备已丢失，资源池不再分配");
+    }
+    ResourceDescriptor descriptor;
+    descriptor.domain = domain_;
+    // 复用同一个 allocation：域、id、尺寸都不变，只有 generation 前进。
+    descriptor.allocation = AllocationID{nextAllocation_};
+    descriptor.generation = nextGeneration_++;
+    descriptor.sizeInBytes = sizeInBytes;
+    descriptor.access = access_;
+    descriptor.layout = std::move(layout);
+    ++outstanding_;
+    return WritableLease{std::move(descriptor), shared_from_this()};
+}
+
+void FakeResourcePool::onLeaseReleased(const ResourceDescriptor&) noexcept {
+    ++recycled_;
+    if (outstanding_ != 0) --outstanding_;
+}
+
+Result<std::unique_ptr<MappedImageView>> FakeResourceAccess::mapRead(
+    const ImageSurface& surface) {
+    if (!surface.valid()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "无效的 surface 不能映射");
+    }
+    // 设备私有纹理允许不可映射。这里如实拒绝，而不是内部做一次 readback
+    // 把它伪装成"支持映射"——否则调用方永远无法知道自己付了传输成本。
+    if (!contains(surface.lease().access(), Access::hostMappable)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "该资源不支持直接 host 映射；需要 CPU 阶段时请在"
+                         "计划中插入显式的传输节点")
+            .with("domain", std::string{surface.domain().name()})
+            .with("access", describe(surface.lease().access()));
+    }
+    const std::size_t bytes =
+        static_cast<std::size_t>(surface.descriptor().width) *
+        surface.descriptor().height * 4;
+    return std::unique_ptr<MappedImageView>{
+        new HostMappedView{surface.descriptor(),
+                           std::vector<std::uint8_t>(bytes, 0)}};
+}
+
+Result<std::unique_ptr<MappedImageView>> FakeResourceAccess::mapWrite(
+    const ImageSurface& surface) {
+    return mapRead(surface);
+}
+
+Result<Completion> FakeResourceAccess::copyToHost(
+    const ImageSurface& source, const ImageSurface& destination) {
+    if (!source.valid() || !destination.valid()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "传输的两端都必须有效");
+    }
+    if (!contains(source.lease().access(), Access::deviceCopySource)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "源资源不能作为复制源");
+    }
+    if (destination.domain() != domains::host) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "copyToHost 的目标必须位于 host 域");
+    }
+    ++transfers_;
+    bytes_ += source.lease().descriptor().sizeInBytes;
+    return immediateCompletion();
+}
+
+void FakeInterop::allowNativeShare(ResourceDomainID source,
+                                   ResourceDomainID target,
+                                   NativeLayoutToken layout) {
+    const bool layoutMatters = !layout.linear();
+    edges_.push_back(
+        Edge{source, target, InteropKind::nativeShare, std::move(layout),
+             layoutMatters});
+}
+
+void FakeInterop::allowDeviceCopy(ResourceDomainID source,
+                                  ResourceDomainID target) {
+    edges_.push_back(Edge{source, target, InteropKind::deviceCopy, {}, false});
+}
+
+Result<InteropEdge> FakeInterop::negotiate(const InteropRequest& request) {
+    if (!request.source.valid() || !request.target.valid()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "协商需要有效的源域与目标域");
+    }
+    // 同一个域内部当然可以直连。
+    if (request.source == request.target) {
+        return InteropEdge{InteropKind::nativeShare, 0, request.layout, {}};
+    }
+
+    for (const Edge& edge : edges_) {
+        if (edge.source != request.source || edge.target != request.target) {
+            continue;
+        }
+        if (edge.layoutMatters && edge.layout != request.layout) {
+            // 边存在，但这种原生布局导不进去。这正是"有 fd 不等于能导入"。
+            continue;
+        }
+        InteropEdge result;
+        result.kind = edge.kind;
+        result.resultLayout = edge.kind == InteropKind::nativeShare
+            ? request.layout
+            : NativeLayoutToken{};
+        result.estimatedBytes = edge.kind == InteropKind::nativeShare
+            ? 0
+            : static_cast<std::uint64_t>(request.image.width) *
+                request.image.height * 4;
+        return result;
+    }
+
+    // 没有原生共享也没有设备内复制。此时只有策略允许才走主机传输。
+    if (request.allowHostTransfer) {
+        InteropEdge result;
+        result.kind = InteropKind::hostTransfer;
+        result.estimatedBytes =
+            static_cast<std::uint64_t>(request.image.width) *
+            request.image.height * 4;
+        return result;
+    }
+    InteropEdge refused;
+    refused.kind = InteropKind::unsupported;
+    refused.reason = "目标资源域无法导入源布局，且策略禁止主机传输";
+    return refused;
+}
+
+ImageDescriptor makeTestImage(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    return descriptor;
+}
+
+}  // namespace pano::testing
