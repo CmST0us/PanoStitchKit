@@ -147,7 +147,7 @@ Contracts —— 接不上的复合**编译不过**，逆变换的方向写在�
 相对外参由各路外参推导而不是另存一份。
 
 **汇合项**：
-- `plugins/cameras/dji/`：OQ101 / OQ102 CameraProfile，从 `video_metadata.cpp`（2,248 行）提取；相机顺序、固定轴向旋转、IMU 采样规则在此**转换一次**，不再渗入算法（当前 SDK 文档还要求调用方按 "slave, master" 顺序传参 —— 由 `FrameSet` 按 `CameraID` 标记取代）。
+- `plugins/cameras/dji/` ✅ 已建立：机型语义的唯一转换点。旧主链有 **24 处** `product_schema == "oq102" ? ... : ...`，散布在投影、rolling、遮罩与温度补偿；profile 把它收敛成一个 `projectionOrder` 数据字段（依据旧代码注释「公共输入槽位保持 OSV 流序，10.1.0 在原生渲染边界交换两路，10.2.0 不交换」）。`CameraID` 按 OSV 流序固定分配，与机型无关；IMU 采样间隔是有理数 `1/rate`；读出时长非零而方向编码未知时**构造失败**，不按"从上到下"兜底。待接：从 `video_metadata.cpp` 到 `RigInput` 的 importer 适配。
 - `plugins/containers/osv/` + `plugins/sinks/mp4/`：`osv_demuxer_ffmpeg.cpp`、`hevc_mp4_muxer_ffmpeg.cpp`、`hevc_annexb.cpp`、`hevc_configuration.cpp`。
 - `apps/pano-cli`：**一套** `export` 命令取代 `stitch_macos.mm` + `stitch_linux.cpp`（债务 C），平台差异全部进入 plan 与插件。
 
