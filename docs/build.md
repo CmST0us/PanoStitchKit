@@ -36,6 +36,12 @@ macOS 只校验、安装其共用算法资源，不要求 `resources/models/` �
 RKNN/MNN 转换模型，也不安装 Rockchip 用户态库。`--check-resources` 会显示
 当前使用的资源目录和普通 Core ML 模型目录。
 
+高精度拼接使用 `pano-stitch input.OSV output.mp4 --high-precision`。
+此模式在光流变形后、模型融合前，对两路接缝图像应用颜色补偿，并将同一帧
+的补偿参数交给接缝外侧渲染，保证接缝内外的颜色过渡一致。SDK 的
+`stitchWithCompensationParameters()` 返回补偿后的接缝和对应参数；分步
+`stepA()` / `stepB()` 及 `stitch()` 仍由调用者负责颜色补偿。
+
 #### 使用 Xcode
 
 ```sh

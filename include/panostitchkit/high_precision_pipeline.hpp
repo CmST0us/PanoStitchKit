@@ -20,8 +20,9 @@ struct DjiHighPrecisionAnalyzedFrame {
 };
 // Synchronous, thread-confined. StepA returns opaque BGRA bytes for external
 // compensation. StepB repacks those bytes and uses the retained float masks.
-// History commits only on successful StepB. No projection, compensation or EIS
-// is implicitly performed by this image-stage class.
+// History commits only on successful StepB. The split stages and stitch() do
+// not apply compensation; stitchWithCompensationParameters() applies it to
+// the warped images and exports the matching parameters for outer rendering.
 class DjiHighPrecisionPipeline {
 public:
     DjiHighPrecisionPipeline();
@@ -32,9 +33,9 @@ public:
     Result<std::array<Image, 2>> stepA(ConstImageView first, ConstImageView second);
     Result<Image> stepB(ConstImageView first, ConstImageView second);
     Result<Image> stitch(ConstImageView first, ConstImageView second);
-    // Execute the verified helper sequence: analyze Warp bytes, retain CPST
-    // for outer rendering, and pass the unchanged bytes to StepB. The caller
-    // supplies a same-geometry analyzer and owns its clip/reset policy. Both
+    // Analyze Warp bytes, correct both images before StepB, and retain the
+    // matching CPST for outer rendering. The caller supplies a same-geometry
+    // analyzer and owns its clip/reset policy. Both
     // histories commit only when the whole frame succeeds.
     Result<DjiHighPrecisionAnalyzedFrame> stitchWithCompensationParameters(
         ConstImageView first, ConstImageView second,
