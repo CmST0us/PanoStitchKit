@@ -134,8 +134,12 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 
 **轨道 P2-a · Portable 功能基线**（无硬件依赖，可与 P2-b 并行）
 
-已迁移：`unorm16_half` → `pano::core` 的 `encodeBinary16` / `decodeBinary16` /
-`convertUnorm16ToBinary16` / `convertBinary16ToUnorm16`，穷举等价 ✅。
+已迁移（每项都通过 CTest label `migration` 的逐位等价对照）：
+
+| 旧实现 | 新位置 | 等价性验证方式 |
+| --- | --- | --- |
+| `src/unorm16_half.cpp` | `pano::core` binary16 转换 | 全部 65536 位型穷举，对照旧库实际启用的 `arm64_neon_fp16` 后端 ✅ |
+| `src/p010_bt709.cpp` | `pano::platforms::host` P010 ↔ RGBA16Float | 固定种子伪随机 8 轮 + legal range 边界 + 非有限值极值图案，双向及往返 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_fixed16.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `seam_blend_portable.cpp` / `compensated_blend_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 迁入 `plugins/recipes/studio1211/`；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。
