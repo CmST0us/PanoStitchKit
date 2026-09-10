@@ -171,6 +171,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/pis_flow_ai_temporal_portable.cpp` 的 CPU 路径 + `pis_flow_ai.cpp` 的边界接合 | `pano::platforms::host` 光流后处理与时域滤波 | 4 种尺寸（含宽度恰好等于边界宽度 10 与高度下限 3）；时域滤波**逐帧推进 5 帧**并每帧比较——只比第一帧等于什么都没测，第一帧是透传；相邻帧只在部分区域变化，否则只会测到 alpha 的一个端点。另有换片段必须显式 reset 的用例 ✅ |
 | `src/video_metadata.cpp` 的 ISO BMFF 容器层 | `pano::containers::isobmff` | **契约测试，不是逐位对照**——容器解析没有“差一个 ulp”这回事，只有对或不对。用例按构造验证：样本内容是自己的序号，偏移算错就会读到相邻样本；覆盖 stsz/stz2（4/8/16 位）、stco/co64、多 chunk、多轨道与轨道数上限；拒绝路径覆盖截断、零长盒子与越界样本表 ✅ |
 | `src/video_metadata.cpp` 的 protobuf 线格式解码 | `pano::wire` | 同样是**契约测试**。覆盖四种线类型的往返、重复字段保序、以及全部拒绝路径（字段号 0、截断的 varint/fixed32/fixed64、越界长度、超 64 位的 varint、group）；另有 proto3 隐式 presence 读成 0 与显式 presence 说“没有”在同一个输入上的对照——这两者在标定数据上的区别是“这项参数是 0”与“这份标定不完整” ✅ |
+| `src/video_metadata.cpp` 的机型 schema 表与识别 | `pano::cameras::dji` | 契约测试逐条钉住字段布局（OQ101 与 OQ102 的 clip 计时字段整体错位，认错机型不会让解析失败，会让时间轴、快门角与传感器分辨率一起读到别的字段上）；**外加一条端到端差分**：容器层 + 线格式 + schema 三层接起来，与旧的 `parseDjiVideoMetadata` 在同一批合成 MP4 上比 product_schema、样本数与轨道数——包括双方都必须**拒绝**的输入（截断的文件、损坏的样本、冲突的机型声明）。只比成功路径会放过一个把损坏数据当合法数据吃下去的实现 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。
