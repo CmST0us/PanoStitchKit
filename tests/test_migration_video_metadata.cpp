@@ -20,6 +20,7 @@
 #include "panostitchkit/video_metadata.hpp"
 #include "pano/cameras/dji/factory_calibration.hpp"
 #include "pano/cameras/dji/metadata_frames.hpp"
+#include "pano/cameras/dji/temperature_timeline.hpp"
 #include "pano/cameras/dji/metadata_schema.hpp"
 #include "pano/containers/isobmff/reader.hpp"
 
@@ -646,6 +647,54 @@ void compareFrames(const std::string& filename, const std::string& schema,
     }
 }
 
+int timelinesCompared = 0;
+
+// 温度时间轴：温度记录自己不带时间戳，时间轴来自曝光记录，两者按序号
+// 配对。数量不符时整条作废——这条正是最容易被"修好"成截断的地方。
+void compareTemperatureTimeline(const std::vector<FrameOptions>& frames,
+                                const char* label) {
+    const std::vector<std::uint8_t> sample =
+        makeFullProductMeta("dvtm_oqb101.proto", false, false, frames);
+    const std::vector<std::uint8_t> mp4 = makeMp4({sample}, "djmd");
+
+    auto legacy = panostitchkit::parseDjiVideoMetadata(mp4.data(), mp4.size());
+    auto parsed = dji::parseProductSample(sample, dji::schemaFor("oqb101"), 0, 0);
+    if (!legacy || !parsed) {
+        note(label);
+        return;
+    }
+    const dji::SampleContents contents = std::move(parsed).value();
+    auto legacyTimeline =
+        panostitchkit::VideoTemperatureTimeline::fromMetadata(legacy.value(), 0);
+    auto migratedTimeline = dji::TemperatureTimeline::build(
+        contents.exposureFrames, contents.temperatureFrames, 0);
+    if (!legacyTimeline || !migratedTimeline) {
+        note(label);
+        return;
+    }
+    const panostitchkit::VideoTemperatureTimeline a =
+        std::move(legacyTimeline).value();
+    const dji::TemperatureTimeline b = std::move(migratedTimeline).value();
+    if (a.valid() != b.valid()) {
+        note(label);
+        return;
+    }
+    ++timelinesCompared;
+    for (std::int64_t index = -2; index < 8; ++index) {
+        if (a.atIndex(index) != b.atIndex(index)) {
+            note(label);
+            return;
+        }
+    }
+    // 时间查询覆盖起点之前、区间内（含正中点，规则是取后一条）与末尾之后。
+    for (std::int64_t time = -50; time <= 400; time += 5) {
+        if (a.atTimeMilliseconds(time) != b.atTimeMilliseconds(time)) {
+            note(label);
+            return;
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -737,6 +786,24 @@ int main() {
     // 认不出机型时按结构推断布局。
     compareFrames("dvtm_unknown.proto", "", false, false, multiFrames,
                   "frames inferred");
+
+    // 温度时间轴：数量相等、温度多于曝光、曝光多于温度、以及都没有。
+    FrameOptions warm;
+    FrameOptions noTemperature;
+    noTemperature.withTemperature = false;
+    FrameOptions noExposureFrame;
+    noExposureFrame.withExposure = false;
+    compareTemperatureTimeline({warm, warm, warm}, "timeline matched");
+    compareTemperatureTimeline({warm, noTemperature, warm},
+                               "timeline fewer temperatures");
+    compareTemperatureTimeline({warm, noExposureFrame, warm},
+                               "timeline fewer exposures");
+    compareTemperatureTimeline({noTemperature, noExposureFrame},
+                               "timeline empty");
+    if (timelinesCompared == 0) {
+        std::cerr << "no temperature timelines were compared\n";
+        ++failures;
+    }
 
     if (framesCompared == 0) {
         std::cerr << "no IMU frames were compared\n";
