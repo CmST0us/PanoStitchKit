@@ -3,6 +3,7 @@
 # 这里必须仍然能跑出完整正确的结果。
 
 add_library(pano_host_provider STATIC
+    src/compensation_correct.cpp
     src/image_view.cpp
     src/metal_compatible_math.cpp
     src/ordinary_fixed16.cpp
@@ -44,6 +45,6 @@ endif()
 # （cmake/Library.cmake 的 -ffp-contract=off 列表）都关闭了收缩：显式写出的
 # 乘加序列不得被重组成 fma，否则过渡带上会与 GPU 差一个量化级。
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_property(SOURCE src/seam_blend.cpp
+    set_property(SOURCE src/compensation_correct.cpp src/seam_blend.cpp
         APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()

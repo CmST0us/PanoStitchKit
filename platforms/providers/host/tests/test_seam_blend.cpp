@@ -1,15 +1,17 @@
-// 接缝混合的契约测试。
+// 接缝混合与逐路补偿的契约测试。
 //
-// 钉住的是三类最容易被"整理"掉的行为：过渡带的解算（余量、平局、退化列）、
-// bgra 的通道换算、以及量化的平局取偶。它们都不会让画面明显出错，只会让
-// 与 GPU 的逐位对照失败。
+// 钉住的是几类最容易被"整理"掉的行为：过渡带的解算（余量、平局、退化列）、
+// bgra 的通道换算、量化的平局取偶、以及补偿对半透明样本的整像素跳过。
+// 它们都不会让画面明显出错，只会让与 GPU 的逐位对照失败。
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <vector>
 
+#include "pano/platforms/host/compensation_correct.hpp"
 #include "pano/platforms/host/metal_compatible_math.hpp"
 #include "pano/platforms/host/seam_blend.hpp"
 
@@ -242,6 +244,93 @@ void testMetalReciprocalStaysInsideItsVerifiedRange() {
     CHECK(withinOneUlp);
 }
 
+// 补偿参数：两路都恒等。增益走的是 clamp(gain*100 * ycc, 0, 100) * 0.01，
+// 所以恒等的增益是 1.0 而不是 0.01——写成 0.01 会把颜色压掉两个数量级。
+AiCompensation identityCompensation(std::uint32_t width,
+                                          std::uint32_t height) {
+    AiCompensation compensation;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        compensation.verticalAlpha[eye].assign(height, 1.0F);
+        compensation.horizontalFactors[eye].assign(std::size_t{width} * 4, 1.0F);
+        compensation.edgeGains[eye].assign(std::size_t{width} * 3, 0.0F);
+    }
+    return compensation;
+}
+
+void testCorrectionSkipsTranslucentSamplesEntirely() {
+    // 判据是 alpha/255 < 0.990234375，阈值折回字节是 252.51：252 被跳过，
+    // 253 通过。跳过的像素整个留零——**包括 alpha**，下游据此判定该样本
+    // 无效。这个阈值写成 0.99 会把 252 也放进来。
+    constexpr std::uint32_t width = 4;
+    constexpr std::uint32_t height = 8;
+    const auto compensation = identityCompensation(width, height);
+
+    const std::uint8_t alphas[] = {251, 252, 253, 254};
+    const bool expectSkipped[] = {true, true, false, false};
+    for (unsigned index = 0; index < 4; ++index) {
+        const Rgba frame(width, height, ChannelOrder::rgba, 180, 90, 40,
+                         alphas[index]);
+        auto corrected = correctCompensation(frame.span(), frame.span(),
+                                             compensation,
+                                             CompensationDevice::keepTranslucent);
+        CHECK(static_cast<bool>(corrected));
+        if (!corrected) continue;
+        const auto images = std::move(corrected).value();
+        const bool skipped = images[0].pixels[0] == 0 &&
+                             images[0].pixels[1] == 0 &&
+                             images[0].pixels[2] == 0 && images[0].pixels[3] == 0;
+        CHECK(skipped == expectSkipped[index]);
+    }
+}
+
+void testCorrectionDeviceIsInert() {
+    // 着色器的判据是 `alpha < 阈值 && (device == 1 || device == 2)`，
+    // 而调用方只接受 1 和 2——合取项恒为真。两种取值必须给出同一结果；
+    // 这条断言在哪天有人"实现" device 分支时会立刻响。
+    constexpr std::uint32_t width = 8;
+    constexpr std::uint32_t height = 16;
+    const Rgba first(width, height, ChannelOrder::rgba, 200, 120, 60, 128);
+    const Rgba second(width, height, ChannelOrder::rgba, 30, 200, 240, 255);
+    const auto compensation = identityCompensation(width, height);
+
+    auto one = correctCompensation(first.span(), second.span(), compensation,
+                                   CompensationDevice::suppressTranslucent);
+    auto two = correctCompensation(first.span(), second.span(), compensation,
+                                   CompensationDevice::keepTranslucent);
+    CHECK(static_cast<bool>(one));
+    CHECK(static_cast<bool>(two));
+    if (!one || !two) return;
+    const auto a = std::move(one).value();
+    const auto b = std::move(two).value();
+    CHECK(a[0].pixels == b[0].pixels);
+    CHECK(a[1].pixels == b[1].pixels);
+}
+
+void testCorrectionRoundTripsThroughYCbCr() {
+    // 恒等增益、零边缘增益：颜色应当穿过 YCbCr 往返后落回原值附近。
+    // 往返不是无损的（两次量化），所以这里允许 1 个量化级。
+    constexpr std::uint32_t width = 4;
+    constexpr std::uint32_t height = 8;
+    const auto compensation = identityCompensation(width, height);
+    const Rgba frame(width, height, ChannelOrder::bgra, 180, 90, 40);
+
+    auto corrected = correctCompensation(frame.span(), frame.span(),
+                                         compensation,
+                                         CompensationDevice::keepTranslucent);
+    CHECK(static_cast<bool>(corrected));
+    if (!corrected) return;
+    const auto images = std::move(corrected).value();
+    const std::uint8_t expected[] = {180, 90, 40};
+    bool close = true;
+    for (unsigned logical = 0; logical < 3; ++logical) {
+        const int value =
+            images[0].pixels[channelIndex(ChannelOrder::bgra, logical)];
+        if (std::abs(value - int{expected[logical]}) > 1) close = false;
+    }
+    CHECK(close);
+    CHECK(images[0].pixels[3] == 255);
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +340,9 @@ int main() {
     testTranslucentSuppressionDiffersFromKeeping();
     testInputContractIsEnforced();
     testMetalReciprocalStaysInsideItsVerifiedRange();
+    testCorrectionSkipsTranslucentSamplesEntirely();
+    testCorrectionDeviceIsInert();
+    testCorrectionRoundTripsThroughYCbCr();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;
