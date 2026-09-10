@@ -24,7 +24,7 @@ Linux 的 `PanoStitchKit_MODEL_ROOT` 指向转换模型目录，`PanoStitchKit_R
 
 1. `readDjiVideoMetadata()` 读取 OSV 的标定、IMU 与时序。
 2. 设置 `DjiOq101Main10StitcherOptions` 的输入、输出尺寸及 `resource_root`。
-   正式入口使用 `ai_backend=source`。
+   `resource_root` 必须显式指向 1.2.11 build 28782 的算法资源目录。
 3. macOS 使用默认 Core ML / Metal；高精度设置 `high_precision=true`。
    Linux 选择 `compute_backend=opengl_es`、`ordinary_inference_backend=rknn_fp16`，
    将 `ordinary_rknn_model` 设为普通 FP16 模型路径。
@@ -36,5 +36,5 @@ Linux 的 `PanoStitchKit_MODEL_ROOT` 指向转换模型目录，`PanoStitchKit_R
 CPU 图像接口使用 RGBA16Float。各 GPU 接口的上下文、线程、缓冲所有权与
 完成时机以 `include/panostitchkit/oq101_main10_stitcher.hpp` 的契约为准。
 
-普通 AI 和高精度的支持范围见 [平台说明](platforms.md)。历史公共 API 中部分类型
-仍保留版本编号与旧 Host 兼容字段；正式 CLI 仅选择本库 source 实现。
+普通 AI 和高精度的支持范围见 [平台说明](platforms.md)。SDK 只提供本库自有的
+算法实现，公共 API 不再暴露需要 DJI Studio 运行时的对照后端。

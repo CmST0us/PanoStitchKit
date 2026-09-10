@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Generate the P0 asset inventory for the architecture refactor.
+
+Every file under src/ and include/panostitchkit/ is classified by production
+use, test coverage, DJI-binary dependency and its target module in the
+refactor. The output is docs/validation/asset-inventory.md.
+
+Run from the repository root:  python3 tools/dev/asset_inventory.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# Target module for each source group, in match order. See docs/ROADMAP.md
+# section 4; the first matching pattern wins.
+MODULE_RULES: list[tuple[str, str, str]] = [
+    (r"^(pis_flow_ai_ab|pis_flow_ab_sep|raw_stitcher|high_precision|"
+     r"dji_eis_runtime)\b", "research/harness/dji-hosts", "P0"),
+    (r"^high_precision_compensation\b", "research/harness/dji-hosts", "P0"),
+    (r"^(math|int128|unorm16_half)\b", "modules/Core", "P1"),
+    (r"^(status|image|image16)\b", "modules/Contracts", "P1"),
+    (r"^(osv_frame_scheduler|bounded_channel|parallel_for_rows)\b",
+     "modules/Runtime", "P1"),
+    (r"^oq101_main10_stitcher\b", "modules/Kit + modules/Runtime", "P2"),
+    (r"^stitcher\b", "recipes + research/harness (split)", "P0+P2"),
+    (r"^(video_metadata|dji_model_resource|dji_studio_resources)\b",
+     "plugins/cameras/dji", "P2"),
+    (r"^(compensation_|edge_|exposure|mps_gaussian)", 
+     "plugins/recipes/studio1211/photometric", "P2"),
+    (r"^high_precision_", "plugins/recipes/studio1211-highprecision", "P4"),
+    (r"^traditional_compensation\b", "plugins/recipes/traditional", "P4"),
+    (r"^(pis_flow_ai|pis_flow_ab_sun_glare|flow|seam|multiband|nn_color|"
+     r"sun_glare|rgba16_flow)", "plugins/recipes/studio1211", "P2"),
+    (r"^(projection|pano_rect|eis)", 
+     "plugins/recipes/studio1211/geometry", "P2"),
+    (r"^(metal_gpu|metal_p010|metal_|global_rotation)",
+     "platforms/providers/metal", "P2"),
+    (r"^video_toolbox_codec\b", "platforms/providers/apple-video", "P2"),
+    (r"^(osv_demuxer|hevc_)", "plugins/containers + plugins/sinks", "P2"),
+    (r"^dng_metadata\b", "plugins/containers/dng", "P2"),
+    (r"^(gpu_compute_cuda|hw_video_codec)",
+     "platforms/providers/{cuda,vaapi}", "P3.5"),
+    (r"^(gpu_compute|gpu_stage_validation|gles_|ai_.*_gles|dma_.*_gles)",
+     "platforms/providers/opengl", "P3"),
+    (r"^(mpp_|rga_)", "platforms/providers/rockchip-{mpp,rga}", "P3"),
+    (r"^(dma_buf|egl_display)", "platforms/interop/dmabuf-egl", "P3"),
+    (r"^(p010_bt709|high_capacity_cpu_scope)",
+     "platforms/providers/host", "P2"),
+    (r"^ml_fis_runtime_lease\b", "research/harness/dji-hosts", "P0"),
+    (r"^configuration_generation\b", "plugins/cameras/dji", "P2"),
+]
+
+# Symbols that prove a runtime dependency on DJI's own compiled binaries.
+DJI_RUNTIME_MARKERS = [
+    "PanoPreview.full.bundle", "ML_ImageStitcher", "ML_GetStitcherImageInfo",
+    "DualStitcher", "libdInfer", "openmcv2", "EisInit",
+    "DjiPisFlowAiAbHost", "DjiPisFlowAbSepHost", "DjiRawStitcherHost",
+    "DjiHighPrecisionHost", "DjiHighPrecisionCompensationHost",
+    "DjiEisRuntimeHost",
+]
+
+
+@dataclass
+class Asset:
+    path: Path
+    loc: int
+    production: bool
+    tests: list[str] = field(default_factory=list)
+    dji_markers: list[str] = field(default_factory=list)
+    module: str = "unclassified"
+    phase: str = "-"
+
+    @property
+    def stem(self) -> str:
+        return self.path.stem
+
+
+def production_sources() -> set[str]:
+    """Source files the shipped static library actually compiles."""
+    text = "".join(
+        (ROOT / name).read_text(encoding="utf-8")
+        for name in ("cmake/Library.cmake", "cmake/MacOS.cmake")
+    )
+    return set(re.findall(r"src/([A-Za-z0-9_./]+\.(?:cpp|mm))", text))
+
+
+def test_references() -> dict[str, list[str]]:
+    """Map a header/source stem to the tests that include or name it."""
+    references: dict[str, list[str]] = {}
+    for test in sorted((ROOT / "tests").glob("test_*.*")):
+        body = test.read_text(encoding="utf-8", errors="replace")
+        for stem in re.findall(r'panostitchkit/([A-Za-z0-9_]+)\.hpp', body):
+            references.setdefault(stem, []).append(test.name)
+    return references
+
+
+def classify(stem: str) -> tuple[str, str]:
+    for pattern, module, phase in MODULE_RULES:
+        if re.match(pattern, stem):
+            return module, phase
+    return "unclassified", "-"
+
+
+def scan() -> list[Asset]:
+    produced = production_sources()
+    references = test_references()
+    assets: list[Asset] = []
+    roots = [
+        (ROOT / "src", ("*.cpp", "*.mm", "*.hpp", "*.inc")),
+        (ROOT / "include" / "panostitchkit", ("*.hpp",)),
+    ]
+    for base, patterns in roots:
+        for pattern in patterns:
+            for path in sorted(base.glob(pattern)):
+                body = path.read_text(encoding="utf-8", errors="replace")
+                relative = path.relative_to(ROOT)
+                module, phase = classify(path.stem)
+                assets.append(Asset(
+                    path=relative,
+                    loc=body.count("\n") + 1,
+                    production=str(relative).removeprefix("src/") in produced
+                    or path.suffix == ".hpp",
+                    tests=sorted(set(references.get(path.stem, []))),
+                    dji_markers=sorted(
+                        marker for marker in DJI_RUNTIME_MARKERS
+                        if marker in body),
+                    module=module,
+                    phase=phase,
+                ))
+    return assets
+
+
+def revision() -> str:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
+            capture_output=True, text=True, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return "unknown"
+
+
+def render(assets: list[Asset]) -> str:
+    dji = [a for a in assets if a.dji_markers]
+    untested = [a for a in assets
+                if a.production and not a.tests and a.path.suffix != ".inc"]
+    by_module: dict[str, list[Asset]] = {}
+    for asset in assets:
+        by_module.setdefault(asset.module, []).append(asset)
+
+    lines = [
+        "# 资产清单（P0）",
+        "",
+        f"> 由 `tools/dev/asset_inventory.py` 生成，基线 `{revision()}`。",
+        "> 不要手工编辑；改分类规则请改脚本的 `MODULE_RULES`。",
+        "",
+        "对应 [ROADMAP](../ROADMAP.md) P0 第 1 项：在移动任何代码之前，",
+        "先记录每个文件的用途、生产引用、测试引用与迁移去向。",
+        "",
+        "## 汇总",
+        "",
+        "| 指标 | 数量 |",
+        "| --- | --- |",
+        f"| 受清点文件 | {len(assets)} |",
+        f"| 合计行数 | {sum(a.loc for a in assets):,} |",
+        f"| 进入产品库编译 | {sum(1 for a in assets if a.production)} |",
+        f"| 有测试引用 | {sum(1 for a in assets if a.tests)} |",
+        f"| **依赖 DJI 真实二进制** | **{len(dji)}** |",
+        f"| 未分类 | {sum(1 for a in assets if a.module == 'unclassified')} |",
+        "",
+        "## DJI 二进制运行期依赖（P0 必须迁出产品闭包）",
+        "",
+        "这些文件在运行期 `dlopen` DJI Studio 的真实编译产物，属于数值对照",
+        "oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不构建。",
+        "",
+        "| 文件 | 行数 | 命中标记 | 测试引用 |",
+        "| --- | ---: | --- | --- |",
+    ]
+    for asset in sorted(dji, key=lambda a: -a.loc):
+        markers = ", ".join(f"`{m}`" for m in asset.dji_markers[:4])
+        if len(asset.dji_markers) > 4:
+            markers += f" 等 {len(asset.dji_markers)} 项"
+        tests = ", ".join(asset.tests) or "—"
+        lines.append(
+            f"| `{asset.path}` | {asset.loc} | {markers} | {tests} |")
+
+    lines += ["", "## 按目标模块", ""]
+    for module in sorted(by_module):
+        group = sorted(by_module[module], key=lambda a: -a.loc)
+        phase = group[0].phase
+        total = sum(a.loc for a in group)
+        lines += [
+            f"### {module}　`{phase}`　{len(group)} 文件 / {total:,} 行",
+            "",
+            "| 文件 | 行数 | 产品 | 测试引用 |",
+            "| --- | ---: | :---: | --- |",
+        ]
+        for asset in group:
+            mark = "✓" if asset.production else "—"
+            tests = ", ".join(t.removeprefix("test_").removesuffix(".cpp")
+                              .removesuffix(".mm") for t in asset.tests)
+            lines.append(
+                f"| `{asset.path.name}` | {asset.loc} | {mark} | "
+                f"{tests or '—'} |")
+        lines.append("")
+
+    lines += [
+        "## 进入产品库但无测试引用",
+        "",
+        "迁移这些文件时没有回归网可依赖；P0 之后按需补齐契约测试。",
+        "",
+    ]
+    for asset in sorted(untested, key=lambda a: -a.loc)[:30]:
+        lines.append(f"- `{asset.path}` — {asset.loc} 行 → {asset.module}")
+    if len(untested) > 30:
+        lines.append(f"- …… 另有 {len(untested) - 30} 个文件")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true",
+                        help="fail if the generated file is out of date")
+    arguments = parser.parse_args()
+
+    target = ROOT / "docs" / "validation" / "asset-inventory.md"
+    rendered = render(scan())
+    if arguments.check:
+        current = target.read_text(encoding="utf-8") if target.exists() else ""
+        if current != rendered:
+            print(f"{target} is out of date; run tools/dev/asset_inventory.py")
+            return 1
+        print(f"{target} is up to date")
+        return 0
+    target.write_text(rendered, encoding="utf-8")
+    print(f"wrote {target.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
