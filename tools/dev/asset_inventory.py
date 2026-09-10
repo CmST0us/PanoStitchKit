@@ -165,6 +165,7 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211 heading_math.hpp",
     "src/internal/eis_heading_atan2.hpp":
         "plugins/recipes/studio1211 heading_math.hpp",
+    "src/internal/nn_sha256.hpp": "modules/Core/include/pano/core/digest.hpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
