@@ -16,6 +16,7 @@ add_library(pano_host_provider STATIC
     src/ordinary_fixed16.cpp
     src/p010_bt709.cpp
     src/seam_blend.cpp
+    src/sun_glare.cpp
 )
 add_library(Pano::HostProvider ALIAS pano_host_provider)
 
