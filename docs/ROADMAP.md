@@ -197,7 +197,27 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 落点的判断依据：**这两个核是 GPU 着色器的 CPU 对照**（Metal 与 GLES 各有同名着色器），因此属于 host provider 的功能基线，而不是配方——配方给的是过渡带几何这类常量，它们作为 `SeamBlendProfile` 显式传入。纯混合与补偿混合的余量比例相差 3 个 ulp，两个默认配置分开给出，没有归并。
 
 **轨道 P2-b · Apple provider**
-`platforms/providers/{metal, apple-video, coreml}/` 与 `platforms/interop/apple-surface/`：`metal_gpu.cpp`（4,498 行，按 operation 拆成 kernel 包，不做成不断增长的 `MetalBackend`）、`video_toolbox_codec.mm`、`metal_p010.mm`、`pis_flow_ai_coreml.mm`、`pis_flow_ai_warp.mm` / `resample.mm` / `temporal.mm`。
+
+已建立 provider 骨架 `platforms/providers/metal/` ✅：Objective-C 运行期垫片
+（`objc_runtime`）与设备上下文（`MetalContext`：设备、队列、着色器库、管线
+缓存）。契约测试 `provider.metal.context` 在本机真实创建设备、编译着色器、
+验证管线缓存命中与全部失败路径。
+
+两条设计决定写在头文件里：
+
+- **不用 Objective-C 语法，走 dlopen + objc_msgSend。** 这样 provider 的头
+  文件能被普通 C++ 翻译单元包含，非 Apple 平台上整个目录仍然可编译，不会
+  出现 `.mm` 后缀的连锁传染；"系统上没有 Metal"因此是一个可以返回的结果，
+  而不是链接期失败。代价是每次消息发送都要自己写返回类型。
+- **设备上下文从操作里拆出来。** 每个 kernel 包都需要它，但没有一个 kernel
+  包应该拥有它——原实现把设备、队列、缓存和十几个渲染操作放在同一个
+  `Impl` 里，加一个 operation 就要动那个类。
+
+剩余：`metal_gpu.cpp`（4,499 行）的十余个渲染操作要按 operation 拆成 kernel
+包搬进来；`metal_p010.mm`（1,690）与 `video_toolbox_codec.mm`（1,401）依赖
+它导出的帧类型，随后跟进。这一簇的困难**不是硬件**——Metal 用例在开发机上
+可以运行——而是它们共享一份 lock 保护的资源缓存，拆分要一次设计对。
+
 
 **领域模型（P2 前置）** ✅：`Radians` / `Vector3` / `Matrix3`（row-major）/
 `Quaternion`（x,y,z,w，主动变换）进 Core；`Transform<From,To>` 带坐标系标签进

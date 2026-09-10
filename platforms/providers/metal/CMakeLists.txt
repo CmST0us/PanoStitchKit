@@ -1,0 +1,28 @@
+# Apple Metal provider。
+#
+# 只在 Apple 平台构建进产品，但**在所有平台都能编译**：运行期垫片通过
+# dlopen 调用，头文件不引入 Metal 的 Objective-C 头。这让"系统上没有 Metal"
+# 成为一个可以返回的结果，而不是链接期的失败。
+
+add_library(pano_provider_metal STATIC
+    src/context.cpp
+    src/objc_runtime.cpp
+)
+add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
+
+target_include_directories(pano_provider_metal
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(pano_provider_metal PUBLIC Pano::Core Pano::Contracts)
+target_compile_features(pano_provider_metal PUBLIC cxx_std_20)
+set_target_properties(pano_provider_metal PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_provider_metal tests/test_context.cpp)
+    target_link_libraries(pano_test_provider_metal PRIVATE Pano::ProviderMetal)
+    set_target_properties(pano_test_provider_metal PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.metal.context COMMAND pano_test_provider_metal)
+    set_tests_properties(provider.metal.context PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+endif()
