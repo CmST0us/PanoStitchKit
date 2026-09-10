@@ -18,10 +18,6 @@ struct DjiStudio1145ResourcePaths {
     std::string legacy_mnn_model;
     std::string high_precision_model_root;
     std::string high_precision_config_root;
-    // 从同版本 PanoPreview arm64 slice 派生的可 dlopen MH_BUNDLE，仅供
-    // fail-closed EIS Runtime Host 调用正式 D/E 数值 ABI；纯数据资源包可省略，
-    // 不存在时返回空字符串。正式 OQ101 增稳不再使用该 bundle。
-    std::string eis_runtime_bundle;
 };
 
 // resource_root 非空时优先使用调用方给出的版本资源根；为空时使用构建期

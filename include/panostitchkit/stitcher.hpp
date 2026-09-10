@@ -10,18 +10,13 @@
 #include "panostitchkit/dng_metadata.hpp"
 #include "panostitchkit/exposure.hpp"
 #include "panostitchkit/flow.hpp"
-#include "panostitchkit/high_precision.hpp"
 #include "panostitchkit/high_precision_pipeline.hpp"
-#include "panostitchkit/high_precision_compensation.hpp"
 #include "panostitchkit/image.hpp"
 #include "panostitchkit/image16.hpp"
 #include "panostitchkit/math.hpp"
 #include "panostitchkit/pis_flow_ab_sun_glare.hpp"
-#include "panostitchkit/pis_flow_ab_sep.hpp"
-#include "panostitchkit/pis_flow_ai_ab.hpp"
 #include "panostitchkit/pis_flow_ai_sep.hpp"
 #include "panostitchkit/status.hpp"
-#include "panostitchkit/traditional_compensation.hpp"
 #include "panostitchkit/video_metadata.hpp"
 
 namespace panostitchkit {
@@ -392,21 +387,9 @@ struct DjiStudioStitchOptions {
     // DEVICE_TYPE 3 则由 DjiPisFlowAiAbOptions::sun_glare_low_level 单独确定。
     bool sun_glare_low_level = false;
 
-    // DEVICE_TYPE 3 的 AI 路径使用独立 PISFlowAiAB Host。Host 与 gamma 均由
-    // 调用方持有；只有 enable=true 且 gamma 非空时运行 SG，并要求固定
-    // 789×394 RGBA16Float。其余三种组合均按产品跳过，非空 gamma 原样返回。
-    DjiPisFlowAiAbHost* ai_ab_host = nullptr;
-    const DjiPisFlowAiAbGammaView* ai_ab_gamma = nullptr;
-
-    // 三个并行白名单产品的 AI 路径使用 PISFlowAi_Sep。其 gamma 是独立的
-    // 789×394 RGBA16Float 契约，不能复用传统路径的 8 位 gamma。Host 的
-    // 产品、wide/core 几何、crop ratio、格式及 low-level 初始化属性必须
-    // 与本次分发一致。
-    DjiPisFlowAiSepHost* pis_flow_ai_sep_host = nullptr;
+    // AI 路径的 SunGlare gamma 由调用方持有；只有 enable=true 且 gamma
+    // 非空时运行 SG，并要求固定 789×394 RGBA16Float。
     const DjiPisFlowAiSepGammaView* pis_flow_ai_sep_gamma = nullptr;
-    // true 是 Studio 正式 dInfer 优先路由；false 仅用于显式 MNN 研究入口。
-    // dispatcher 会与 Host 初始化值严格匹配，禁止悄悄切换后端。
-    bool ai_sep_use_dinfer = true;
 
     // dynamicStitchSeam 的三个独立运行时开关。主编辑路径三者均为 false；
     // proxy/transcode 会打开后两个 low-level 开关。dynamic 中 color-adjust
@@ -417,30 +400,9 @@ struct DjiStudioStitchOptions {
     bool low_level_color_adjust = false;
     bool low_level_color_blend = false;
 
-    // high_precision=true 时提供下方源码管线或两种旧 Host 之一。完整 Host 支持产品的
-    // StepA→可选 AI 补偿→StepB；旧 Host 只支持不补偿的 ml_fis 内核。DJI
-    // Studio 1.1.45 的三参数入口固定 useLSC=false，因此这里的 use_lsc 在
-    // HighPrecision 分支会按产品忽略。两个 Host 不得同时提供。
-    // 指针不转移所有权；Host 的跨帧状态由调用方持有。
-    // 1.2.11 source-only StepA/StepB pipeline. Owns no private runtime;
-    // caller owns its models and temporal state. Mutually exclusive with both
-    // legacy Hosts. Compensation is not yet implemented by this route.
+    // high_precision=true 时提供本库的源码 StepA/StepB 管线。它不持有任何
+    // 私有 runtime；模型与跨帧状态由调用方拥有。
     DjiHighPrecisionPipeline* high_precision_pipeline = nullptr;
-    DjiHighPrecisionHost* high_precision_host = nullptr;
-    DjiHighPrecisionCompensationHost* high_precision_compensation_host = nullptr;
-
-    // 三个白名单产品的并行 dynamic 都使用 PISFlowAB_Sep。Host 的产品、
-    // 尺寸、格式和 low-level 初始化属性必须与本次分发完全一致。并行 AI 的
-    // PISFlowAi_Sep 使用不同后端，不得混用。
-    DjiPisFlowAbSepHost* pis_flow_ab_sep_host = nullptr;
-
-    // 非并行 dynamic 与 DEVICE_TYPE 2/4 ordinary AI 的完整产品 selector Host。
-    // 提供后由它接管整条 selector；严格 seam 分派的非并行 ordinary AI
-    // 无条件要求此 Host，因为 portable MNN 只有数值误差级 oracle。dynamic 在
-    // compensate=true 时也必须提供，因为 useLSC=false 仍会执行产品
-    // Compensator/专用 blend；type 4 NNColor 同样不能由 portable 实现冒充。
-    // 指针不转移所有权，初始化属性必须与本配置逐项一致。
-    DjiTraditionalCompensationHost* traditional_compensation_host = nullptr;
 
     // simple、dynamic 和普通 DEVICE_TYPE 2/4 AI 的统一补偿配置。equal
     // selector 不接收它；DEVICE_TYPE 3 的应用层固定向 PISFlowAiAB 传 false。
@@ -479,14 +441,6 @@ struct DjiStudioSeamStitchResult {
     std::uint64_t traditional_stitch_status = 0;
     bool used_nn_color_adjustment = false;
     std::optional<Image> sun_glare_gamma;
-    DjiPisFlowAiAbGammaImage ai_ab_gamma;
-    bool has_ai_ab_gamma = false;
-    // DEVICE_TYPE 3 产品 Host 内部真实 MNN 最终对齐场与逐列阈值。该几何位于
-    // PISFlowAiAB 的 180° 翻转/上下换序坐标系；高位深调用方必须遵循
-    // DjiPisFlowAiAbResult 的同一方向契约，不能直接用于原始 seam。
-    DjiPisFlowAiResult ai_ab_internal_flow;
-    bool has_ai_ab_internal_flow = false;
-    std::uint64_t ai_ab_stitch_status = 0;
     DjiPisFlowAiSepGammaImage ai_sep_gamma;
     bool has_ai_sep_gamma = false;
     // 普通并行 AI 的私有最终 flow 与 NovelLinearBlendWithSeam 三个逐列
@@ -609,25 +563,6 @@ Result<DjiSimpleSeamStitchResult> stitchDjiSimpleSeams(
     const ConstImageView& upper,
     const ConstImageView& lower,
     const DjiSimpleStitchOptions& options = {});
-
-// 直接把两张产品 seam 纹理交给 DJI Studio 1.1.45 的 HighPrecision Host。
-// 该 ABI 严格要求物理 BGRA8 与初始化时完全相同的尺寸；当前只对应已验证的
-// isCompensate=false 路径，调用方不得把普通 CPU 拼接当作失败回退。
-Result<Image> stitchDjiHighPrecisionSeams(
-    const ConstImageView& upper,
-    const ConstImageView& lower,
-    DjiHighPrecisionHost& host);
-
-// 直接调用完整产品 runtime 的 HighPrecision 四参数底层 selector。该入口
-// 保留 use_lsc 以便验证 framework 私有行为；DJI Studio 1.1.45 应用分发只
-// 调用固定 useLSC=false 的三参数重载，因此上层 dispatcher 不会透传 true。
-Result<DjiHighPrecisionCompensationResult>
-stitchDjiHighPrecisionSeamsWithCompensation(
-    const ConstImageView& upper,
-    const ConstImageView& lower,
-    DjiHighPrecisionCompensationHost& host,
-    bool compensate,
-    bool use_lsc = false);
 
 // 直接复现 FlowStitchSeams 的 seam 纹理层。默认 isDynamic=true，因此 warp
 // 后会重扫边界；关闭时调用方须在 blend.seam_y 之外自行采用底层 API 管理

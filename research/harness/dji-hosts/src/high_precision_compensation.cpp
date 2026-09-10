@@ -1,4 +1,4 @@
-#include "panostitchkit/high_precision_compensation.hpp"
+#include "panostitchkit/harness/high_precision_compensation.hpp"
 #include "panostitchkit/dji_studio_resources.hpp"
 
 #include "configuration_generation.hpp"

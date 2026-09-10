@@ -5,7 +5,7 @@
 #include <memory>
 #include <string>
 
-#include "panostitchkit/high_precision.hpp"
+#include "panostitchkit/harness/high_precision.hpp"
 
 namespace panostitchkit {
 

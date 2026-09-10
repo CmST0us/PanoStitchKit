@@ -1,4 +1,4 @@
-#include "panostitchkit/pis_flow_ab_sep.hpp"
+#include "panostitchkit/harness/pis_flow_ab_sep.hpp"
 
 #include "panostitchkit/dji_studio_resources.hpp"
 #include "configuration_generation.hpp"

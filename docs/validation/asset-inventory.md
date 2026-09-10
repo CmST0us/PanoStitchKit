@@ -1,6 +1,6 @@
 # 资产清单（P0）
 
-> 由 `tools/dev/asset_inventory.py` 生成，基线 `426f4ab`。
+> 由 `tools/dev/asset_inventory.py` 生成，基线 `6b94497`。
 > 不要手工编辑；改分类规则请改脚本的 `MODULE_RULES`。
 
 对应 [ROADMAP](../ROADMAP.md) P0 第 1 项：在移动任何代码之前，
@@ -10,45 +10,23 @@
 
 | 指标 | 数量 |
 | --- | --- |
-| 受清点文件 | 185 |
-| 合计行数 | 169,562 |
-| 进入产品库编译 | 174 |
+| 受清点文件 | 189 |
+| 合计行数 | 168,748 |
+| 进入产品库编译 | 157 |
 | 有测试引用 | 57 |
-| **依赖 DJI 真实二进制** | **25** |
+| **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 6 |
 
-## DJI 二进制运行期依赖（P0 必须迁出产品闭包）
+## DJI 二进制运行期依赖
 
 这些文件在运行期 `dlopen` DJI Studio 的真实编译产物，属于数值对照
-oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不构建。
+oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-hosts/`，
+默认不构建、不安装。下表若出现 `src/` 或 `include/` 下的路径即为回归。
 
 | 文件 | 行数 | 命中标记 | 测试引用 |
 | --- | ---: | --- | --- |
-| `src/stitcher.cpp` | 4415 | `DjiHighPrecisionCompensationHost`, `DjiHighPrecisionHost`, `DjiPisFlowAbSepHost`, `DjiPisFlowAiAbHost` | test_high_precision_pipeline.cpp |
-| `src/pis_flow_ai_sep.cpp` | 3283 | `DualStitcher`, `libdInfer`, `openmcv2` | test_cylinder_cpst.cpp, test_gpu_compute.cpp |
-| `src/oq101_main10_stitcher.cpp` | 2060 | `DualStitcher`, `libdInfer`, `openmcv2` | test_oq101_main10_stitcher.cpp |
-| `src/traditional_compensation.cpp` | 1528 | `DualStitcher`, `libdInfer`, `openmcv2` | — |
-| `src/pis_flow_ai_ab.cpp` | 1471 | `DjiPisFlowAiAbHost`, `DualStitcher`, `libdInfer`, `openmcv2` | — |
-| `src/pis_flow_ab_sep.cpp` | 1356 | `DjiPisFlowAbSepHost`, `DualStitcher`, `libdInfer`, `openmcv2` | — |
-| `src/raw_stitcher.cpp` | 1237 | `DjiRawStitcherHost`, `DualStitcher`, `libdInfer`, `openmcv2` | — |
-| `src/high_precision_compensation.cpp` | 1161 | `DjiHighPrecisionCompensationHost`, `DualStitcher`, `libdInfer`, `openmcv2` | — |
-| `src/high_precision.cpp` | 991 | `DjiHighPrecisionHost`, `ML_GetStitcherImageInfo`, `ML_ImageStitcher` | — |
-| `src/dji_eis_runtime.cpp` | 916 | `DjiEisRuntimeHost`, `EisInit` | — |
-| `src/seam.cpp` | 832 | `openmcv2` | test_dynamic_seam_1211.cpp |
-| `include/panostitchkit/stitcher.hpp` | 808 | `DjiHighPrecisionCompensationHost`, `DjiHighPrecisionHost`, `DjiPisFlowAbSepHost`, `DjiPisFlowAiAbHost` 等 5 项 | test_high_precision_pipeline.cpp |
-| `include/panostitchkit/pis_flow_ai_sep.hpp` | 347 | `DualStitcher` | test_cylinder_cpst.cpp, test_gpu_compute.cpp |
-| `include/panostitchkit/pano_rect.hpp` | 250 | `DualStitcher` | test_cylinder_cpst.cpp, test_eis_cpu_cylinder.cpp, test_gpu_compute.cpp, test_high_precision_pipeline.cpp, test_rgba16_float_path.cpp |
-| `src/dji_studio_resources.cpp` | 176 | `PanoPreview.full.bundle` | — |
-| `include/panostitchkit/pis_flow_ai_ab.hpp` | 159 | `DjiPisFlowAiAbHost`, `DualStitcher`, `libdInfer`, `openmcv2` | — |
-| `include/panostitchkit/pis_flow_ab_sep.hpp` | 155 | `DjiPisFlowAbSepHost`, `DualStitcher` | — |
-| `include/panostitchkit/raw_stitcher.hpp` | 154 | `DjiRawStitcherHost` | — |
-| `include/panostitchkit/high_precision_compensation.hpp` | 123 | `DjiHighPrecisionCompensationHost`, `DjiHighPrecisionHost`, `DualStitcher`, `openmcv2` | — |
-| `include/panostitchkit/seam.hpp` | 117 | `openmcv2` | test_dynamic_seam_1211.cpp |
-| `include/panostitchkit/high_precision.hpp` | 113 | `DjiHighPrecisionHost`, `DualStitcher`, `libdInfer` | — |
-| `include/panostitchkit/eis_rotation.hpp` | 92 | `EisInit` | — |
-| `include/panostitchkit/dji_eis_runtime.hpp` | 73 | `DjiEisRuntimeHost`, `PanoPreview.full.bundle` | — |
-| `include/panostitchkit/dji_studio_resources.hpp` | 49 | `DualStitcher` | — |
-| `src/ml_fis_runtime_lease.hpp` | 28 | `DualStitcher` | — |
+| `research/harness/dji-hosts/src/high_precision.cpp` | 991 | `ML_ImageStitcherInit` | — |
+| `research/harness/dji-hosts/src/dji_eis_runtime.cpp` | 920 | `PanoPreview.full.bundle` | — |
 
 ## 按目标模块
 
@@ -70,12 +48,12 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 | `math.hpp` | 67 | ✓ | — |
 | `int128.hpp` | 15 | ✓ | — |
 
-### modules/Kit + modules/Runtime　`P2`　2 文件 / 2,360 行
+### modules/Kit + modules/Runtime　`P2`　2 文件 / 2,100 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `oq101_main10_stitcher.cpp` | 2060 | ✓ | oq101_main10_stitcher |
-| `oq101_main10_stitcher.hpp` | 300 | ✓ | oq101_main10_stitcher |
+| `oq101_main10_stitcher.cpp` | 1818 | ✓ | oq101_main10_stitcher |
+| `oq101_main10_stitcher.hpp` | 282 | ✓ | oq101_main10_stitcher |
 
 ### modules/Runtime　`P1`　3 文件 / 454 行
 
@@ -154,14 +132,14 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 | `hw_video_codec_validation.hpp` | 65 | ✓ | — |
 | `gpu_compute_cuda_stub.cpp` | 20 | ✓ | — |
 
-### plugins/cameras/dji　`P2`　7 文件 / 2,762 行
+### plugins/cameras/dji　`P2`　7 文件 / 2,742 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `video_metadata.cpp` | 2249 | ✓ | — |
 | `video_metadata.hpp` | 202 | ✓ | — |
-| `dji_studio_resources.cpp` | 176 | ✓ | — |
-| `dji_studio_resources.hpp` | 49 | ✓ | — |
+| `dji_studio_resources.cpp` | 160 | ✓ | — |
+| `dji_studio_resources.hpp` | 45 | ✓ | — |
 | `configuration_generation.hpp` | 41 | ✓ | — |
 | `dji_model_resource.cpp` | 25 | ✓ | dji_model_resource |
 | `dji_model_resource.hpp` | 20 | ✓ | dji_model_resource |
@@ -188,13 +166,13 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 | `dng_metadata.cpp` | 851 | ✓ | eis_rotation |
 | `dng_metadata.hpp` | 136 | ✓ | eis_rotation |
 
-### plugins/recipes/studio1211　`P2`　44 文件 / 112,785 行
+### plugins/recipes/studio1211　`P2`　46 文件 / 112,678 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `pis_flow_ai_model_data.inc` | 89598 | — | — |
 | `nn_color_model_data.inc` | 6285 | — | — |
-| `pis_flow_ai_sep.cpp` | 3283 | ✓ | cylinder_cpst, gpu_compute |
+| `pis_flow_ai_sep_host.cpp` | 2775 | — | — |
 | `flow.cpp` | 2116 | ✓ | — |
 | `pis_flow_ai.cpp` | 1919 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | — |
@@ -205,13 +183,15 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 | `pis_flow_ai_estimator.cpp` | 456 | ✓ | — |
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | pis_flow_ai_warp |
+| `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute |
 | `flow.hpp` | 384 | ✓ | — |
-| `pis_flow_ai_sep.hpp` | 347 | ✓ | cylinder_cpst, gpu_compute |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | — |
 | `pis_flow_ai_pipeline.hpp` | 192 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
 | `pis_flow_ai_coreml.mm` | 191 | ✓ | ordinary_portable_model, pis_flow_ai_coreml, pis_flow_ai_temporal |
+| `pis_flow_ai_sep_host.hpp` | 190 | — | — |
+| `pis_flow_ai_sep.hpp` | 169 | ✓ | cylinder_cpst, gpu_compute |
 | `pis_flow_ai_fixed16.cpp` | 163 | ✓ | — |
 | `pis_flow_ai_coreml_portable.cpp` | 151 | ✓ | — |
 | `pis_flow_ai_temporal_portable.cpp` | 135 | ✓ | — |
@@ -237,7 +217,7 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 | `pis_flow_ai_temporal_pipeline.cpp` | 17 | ✓ | — |
 | `pis_flow_ai_coreml_images.cpp` | 15 | ✓ | — |
 
-### plugins/recipes/studio1211-highprecision　`P4`　14 文件 / 1,108 行
+### plugins/recipes/studio1211-highprecision　`P4`　16 文件 / 1,239 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
@@ -246,11 +226,13 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 | `high_precision_coreml.mm` | 169 | ✓ | high_precision_backbone, high_precision_flow_model |
 | `high_precision_prepare.cpp` | 121 | ✓ | — |
 | `high_precision_post_coreml.mm` | 100 | ✓ | — |
+| `high_precision_seams.cpp` | 99 | — | — |
 | `high_precision_coreml.hpp` | 71 | ✓ | high_precision_backbone, high_precision_flow_model |
 | `high_precision_tensor.cpp` | 65 | ✓ | — |
 | `high_precision_pipeline.hpp` | 54 | ✓ | high_precision_pipeline |
 | `high_precision_post_resources.inc` | 52 | — | — |
 | `high_precision_coreml_stub.cpp` | 40 | ✓ | — |
+| `high_precision_seams.hpp` | 32 | — | — |
 | `high_precision_temporal.cpp` | 28 | ✓ | — |
 | `high_precision_temporal.hpp` | 23 | ✓ | — |
 | `high_precision_prepare.hpp` | 21 | ✓ | — |
@@ -307,45 +289,45 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `traditional_compensation.cpp` | 1528 | ✓ | — |
-| `traditional_compensation.hpp` | 174 | ✓ | — |
+| `traditional_compensation.cpp` | 1528 | — | — |
+| `traditional_compensation.hpp` | 174 | — | — |
 
-### recipes + research/harness (split)　`P0+P2`　2 文件 / 5,223 行
-
-| 文件 | 行数 | 产品 | 测试引用 |
-| --- | ---: | :---: | --- |
-| `stitcher.cpp` | 4415 | ✓ | high_precision_pipeline |
-| `stitcher.hpp` | 808 | ✓ | high_precision_pipeline |
-
-### research/harness/dji-hosts　`P0`　14 文件 / 8,004 行
+### recipes + research/harness (split)　`P0+P2`　2 文件 / 4,668 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `pis_flow_ai_ab.cpp` | 1471 | ✓ | — |
-| `pis_flow_ab_sep.cpp` | 1356 | ✓ | — |
-| `raw_stitcher.cpp` | 1237 | ✓ | — |
-| `high_precision_compensation.cpp` | 1161 | ✓ | — |
-| `high_precision.cpp` | 991 | ✓ | — |
-| `dji_eis_runtime.cpp` | 916 | ✓ | — |
-| `pis_flow_ai_ab.hpp` | 159 | ✓ | — |
-| `pis_flow_ab_sep.hpp` | 155 | ✓ | — |
-| `raw_stitcher.hpp` | 154 | ✓ | — |
-| `high_precision_compensation.hpp` | 123 | ✓ | — |
-| `high_precision.hpp` | 113 | ✓ | — |
-| `dji_eis_runtime.hpp` | 73 | ✓ | — |
-| `ml_fis_runtime_lease.cpp` | 67 | ✓ | — |
-| `ml_fis_runtime_lease.hpp` | 28 | ✓ | — |
+| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline |
+| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline |
 
-### unclassified　`-`　6 文件 / 335 行
+### research/harness/dji-hosts　`P0`　14 文件 / 8,008 行
+
+| 文件 | 行数 | 产品 | 测试引用 |
+| --- | ---: | :---: | --- |
+| `pis_flow_ai_ab.cpp` | 1471 | — | — |
+| `pis_flow_ab_sep.cpp` | 1356 | — | — |
+| `raw_stitcher.cpp` | 1237 | — | — |
+| `high_precision_compensation.cpp` | 1161 | — | — |
+| `high_precision.cpp` | 991 | — | — |
+| `dji_eis_runtime.cpp` | 920 | — | — |
+| `pis_flow_ai_ab.hpp` | 159 | — | — |
+| `pis_flow_ab_sep.hpp` | 155 | — | — |
+| `raw_stitcher.hpp` | 154 | — | — |
+| `high_precision_compensation.hpp` | 123 | — | — |
+| `high_precision.hpp` | 113 | — | — |
+| `dji_eis_runtime.hpp` | 73 | — | — |
+| `ml_fis_runtime_lease.cpp` | 67 | — | — |
+| `ml_fis_runtime_lease.hpp` | 28 | — | — |
+
+### unclassified　`-`　6 文件 / 328 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `video_toolbox_codec_stub.cpp` | 137 | ✓ | — |
-| `panostitchkit.hpp` | 67 | ✓ | main |
+| `panostitchkit.hpp` | 60 | ✓ | main |
 | `compensated_blend_portable.cpp` | 58 | ✓ | — |
 | `gpu_bgra8_frame.hpp` | 29 | ✓ | — |
 | `ai_model_dma_input.hpp` | 24 | ✓ | — |
-| `dji_eis_runtime_internal.hpp` | 20 | ✓ | — |
+| `dji_eis_runtime_internal.hpp` | 20 | — | — |
 
 ## 进入产品库但无测试引用
 
@@ -357,14 +339,7 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 - `src/flow.cpp` — 2116 行 → plugins/recipes/studio1211
 - `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
 - `src/sun_glare.cpp` — 1759 行 → plugins/recipes/studio1211
-- `src/traditional_compensation.cpp` — 1528 行 → plugins/recipes/traditional
-- `src/pis_flow_ai_ab.cpp` — 1471 行 → research/harness/dji-hosts
-- `src/pis_flow_ab_sep.cpp` — 1356 行 → research/harness/dji-hosts
-- `src/raw_stitcher.cpp` — 1237 行 → research/harness/dji-hosts
-- `src/high_precision_compensation.cpp` — 1161 行 → research/harness/dji-hosts
 - `src/eis.cpp` — 1068 行 → plugins/recipes/studio1211/geometry
-- `src/high_precision.cpp` — 991 行 → research/harness/dji-hosts
-- `src/dji_eis_runtime.cpp` — 916 行 → research/harness/dji-hosts
 - `src/multiband.cpp` — 864 行 → plugins/recipes/studio1211
 - `src/hw_video_codec_ffmpeg.cpp` — 823 行 → platforms/providers/{cuda,vaapi}
 - `src/gpu_compute_cuda.cpp` — 814 行 → platforms/providers/{cuda,vaapi}
@@ -381,4 +356,11 @@ oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不
 - `src/hevc_annexb.cpp` — 277 行 → plugins/containers + plugins/sinks
 - `src/eis_rotation.cpp` — 261 行 → plugins/recipes/studio1211/geometry
 - `src/compensation_images.cpp` — 260 行 → plugins/recipes/studio1211/photometric
-- …… 另有 87 个文件
+- `src/edge_light_portable.cpp` — 242 行 → plugins/recipes/studio1211/photometric
+- `include/panostitchkit/eis.hpp` — 241 行 → plugins/recipes/studio1211/geometry
+- `src/gpu_stage_validation.cpp` — 235 行 → platforms/providers/opengl
+- `include/panostitchkit/multiband.hpp` — 234 行 → plugins/recipes/studio1211
+- `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
+- `src/math.cpp` — 211 行 → modules/Core
+- `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
+- …… 另有 70 个文件

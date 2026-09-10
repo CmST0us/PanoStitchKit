@@ -80,7 +80,6 @@ add_library(panostitchkit STATIC
     src/hevc_annexb.cpp
     ${PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE}
     src/dng_metadata.cpp
-    src/dji_eis_runtime.cpp
     src/dji_model_resource.cpp
     src/high_precision_tensor.cpp
     src/high_precision_prepare.cpp
@@ -114,14 +113,11 @@ add_library(panostitchkit STATIC
     src/compensation_histogram_portable.cpp
     src/compensation_histogram.cpp src/compensation_gains.cpp src/edge_compensation.cpp src/compensation_frame.cpp src/compensation_images.cpp src/compensation_postprocess.cpp src/compensation_alpha.cpp src/exposure.cpp
     src/flow.cpp
-    src/high_precision.cpp
-    src/high_precision_compensation.cpp
     src/hevc_configuration.cpp
     ${PANOSTITCHKIT_HEVC_MP4_MUX_SOURCE}
     src/math.cpp
     src/metal_gpu.cpp
     ${PANOSTITCHKIT_METAL_P010_SOURCE}
-    src/ml_fis_runtime_lease.cpp
     src/multiband.cpp
     src/nn_color.cpp
     src/oq101_main10_stitcher.cpp
@@ -129,18 +125,14 @@ add_library(panostitchkit STATIC
     src/osv_frame_scheduler.cpp
     src/pano_rect.cpp
     src/p010_bt709.cpp
-    src/pis_flow_ab_sep.cpp
     src/pis_flow_ab_sun_glare.cpp
     src/pis_flow_ai.cpp
-    src/pis_flow_ai_ab.cpp
     src/pis_flow_ai_sep.cpp
     src/projection.cpp
-    src/raw_stitcher.cpp
     src/rgba16_flow.cpp
     src/seam.cpp
     src/stitcher.cpp
     src/sun_glare.cpp
-    src/traditional_compensation.cpp
     src/unorm16_half.cpp
     src/video_metadata.cpp
     ${PANOSTITCHKIT_VIDEO_CODEC_SOURCE}
