@@ -4,6 +4,17 @@
 #include <cmath>
 #include <limits>
 
+// 浮点收缩在**源文件级别**关闭，与旧实现一致。
+//
+// 这条不能只靠 CMake 的 COMPILE_OPTIONS：pragma 跟着源文件走，文件被挪到
+// 别的 target 里也仍然有效。迁移时漏掉它，代价场会与参考实现差一个 ulp
+// ——接缝随之在等代价的区域里选到相邻的一行。
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace pano::recipes::studio1211 {
 namespace {
 

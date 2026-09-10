@@ -8,6 +8,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/compensation_gains.cpp
     src/compensation_histogram.cpp
     src/compensation_postprocess.cpp
+    src/dynamic_seam.cpp
     src/edge_compensation.cpp
     src/eis.cpp
     src/eis_rotation.cpp
