@@ -7,6 +7,7 @@
 add_library(pano_provider_metal STATIC
     src/context.cpp
     src/objc_runtime.cpp
+    src/resource_cache.cpp
 )
 add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
 
