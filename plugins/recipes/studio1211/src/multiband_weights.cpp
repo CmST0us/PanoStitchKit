@@ -140,4 +140,99 @@ MultiBandWeights multiBandSeamLowHighWeights(std::int32_t imageLLastValidRow,
     return output;
 }
 
+
+// 线性融合的主图权重。两种构造在参考实现里同属融合权重，因此和多频段的
+// 权重放在一起，而不是留在编排层。
+//
+// 非 seam 路径的四分之一位移用 float 截断算出来——参考实现的整数转换向零
+// 截断，改成四舍五入会让过渡带整体挪半行。
+
+float novelLinearMasterWeight(
+    std::int32_t imageLLastValidRow,
+    std::int32_t imageRFirstValidRow,
+    std::size_t panoramaHeight,
+    std::size_t row) noexcept {
+    if (panoramaHeight == 0 ||
+        panoramaHeight > static_cast<std::size_t>(
+                              std::numeric_limits<std::int32_t>::max())) {
+        return 0.0F;
+    }
+
+    const std::int32_t height = static_cast<std::int32_t>(panoramaHeight);
+    const std::int32_t lastRow = height - 1;
+    const std::int32_t delta =
+        imageLLastValidRow - imageRFirstValidRow;
+    // AIR 的 air.convert.s.i32.f.f32 按向零方向截断。
+    const std::int32_t half = static_cast<std::int32_t>(
+        static_cast<float>(delta) * 0.5F);
+    const std::int32_t quarter = (delta - half) / 2;
+    std::int32_t begin = std::clamp(
+        imageRFirstValidRow + quarter, std::int32_t{0}, lastRow);
+    std::int32_t end = std::clamp(
+        imageLLastValidRow - quarter, std::int32_t{0}, lastRow);
+
+    if (end <= begin) {
+        if (begin < lastRow) {
+            end = begin + 1;
+        } else if (end > 0) {
+            begin = end - 1;
+        }
+    }
+
+    const std::int32_t y = std::clamp(
+        row > static_cast<std::size_t>(lastRow)
+            ? lastRow
+            : static_cast<std::int32_t>(row),
+        begin, end);
+    return static_cast<float>(y - begin) /
+           static_cast<float>(end - begin);
+}
+
+float seamLinearMasterWeight(
+    std::int32_t imageLLastValidRow,
+    std::int32_t imageRFirstValidRow,
+    std::int32_t seamY,
+    std::size_t panoramaHeight,
+    std::size_t row) noexcept {
+    if (panoramaHeight == 0 ||
+        panoramaHeight > static_cast<std::size_t>(
+                              std::numeric_limits<std::int32_t>::max())) {
+        return 0.0F;
+    }
+
+    const std::int32_t height = static_cast<std::int32_t>(panoramaHeight);
+    const std::int32_t lastRow = height - 1;
+    const float delta = static_cast<float>(
+        imageLLastValidRow - imageRFirstValidRow);
+    const float innerBegin =
+        static_cast<float>(imageRFirstValidRow) + delta * 0.05F;
+    const float innerEnd =
+        static_cast<float>(imageLLastValidRow) - delta * 0.05F;
+    const float requestedEnd = std::min(
+        static_cast<float>(seamY + 55), innerEnd);
+    const float beginValue = std::max(requestedEnd - 110.0F, innerBegin);
+    const std::int32_t begin = std::clamp(
+        static_cast<std::int32_t>(beginValue), std::int32_t{0}, lastRow);
+    std::int32_t end = std::clamp(
+        static_cast<std::int32_t>(std::min(beginValue + 110.0F, innerEnd)),
+        std::int32_t{0}, lastRow);
+    if (end <= begin) {
+        // AIR 内核刻意不夹取这个修复值，因此 begin 位于末行时会得到
+        // end == height。
+        end = begin + 1;
+    }
+
+    const std::int32_t y = row > static_cast<std::size_t>(lastRow)
+        ? lastRow
+        : static_cast<std::int32_t>(row);
+    if (y < begin) {
+        return 0.0F;
+    }
+    if (y > end) {
+        return 1.0F;
+    }
+    return static_cast<float>(y - begin) /
+           static_cast<float>(end - begin);
+}
+
 }  // namespace pano::recipes::studio1211

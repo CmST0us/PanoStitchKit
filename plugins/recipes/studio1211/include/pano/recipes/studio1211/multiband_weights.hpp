@@ -36,4 +36,18 @@ MultiBandWeights multiBandSeamLowHighWeights(std::int32_t imageLLastValidRow,
                                              std::size_t row,
                                              std::int32_t bandStep = 2) noexcept;
 
+// 线性融合的主图权重。
+//
+// 非 seam 路径把重叠区的中间一半作为过渡带；seam 路径以接缝行为中心取
+// 110 行，两端各留 5% 余量——和接缝混合核用的是同一套几何。
+float novelLinearMasterWeight(std::int32_t imageLLastValidRow,
+                              std::int32_t imageRFirstValidRow,
+                              std::size_t panoramaHeight,
+                              std::size_t row) noexcept;
+
+float seamLinearMasterWeight(std::int32_t imageLLastValidRow,
+                             std::int32_t imageRFirstValidRow,
+                             std::int32_t seamY, std::size_t panoramaHeight,
+                             std::size_t row) noexcept;
+
 }  // namespace pano::recipes::studio1211
