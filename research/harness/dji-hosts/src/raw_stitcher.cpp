@@ -1,4 +1,4 @@
-#include "panostitchkit/raw_stitcher.hpp"
+#include "panostitchkit/harness/raw_stitcher.hpp"
 
 #include "panostitchkit/dji_studio_resources.hpp"
 

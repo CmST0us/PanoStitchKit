@@ -32,11 +32,13 @@
 | --- | --- | --- |
 | `src/pis_flow_ai_ab.cpp` | `DjiPisFlowAiAbHost` | DJI Studio 1.1.45 二进制，macOS arm64 锁定 |
 | `src/pis_flow_ab_sep.cpp` | `DjiPisFlowAbSepHost` | 同上 |
+| `src/pis_flow_ai_sep.cpp` | `DjiPisFlowAiSepHost` | 同上（**混合文件**：另含自有的 CPST 校验与 Metal 帧类型） |
+| `src/traditional_compensation.cpp` | `DjiTraditionalCompensationHost` | 同上（整文件都是 Host，文件名有误导性） |
 | `src/raw_stitcher.cpp` | `DjiRawStitcherHost` | 同上 |
 | `src/high_precision.cpp` | `DjiHighPrecisionHost` | `dlopen` ml_fis + inference dependency |
 | `src/high_precision_compensation.cpp` | `DjiHighPrecisionCompensationHost` | `dlopen` libdInfer / libMNN / openmcv2 / ml_fis / DualStitcher |
 | `src/dji_eis_runtime.cpp` | `DjiEisRuntimeHost` | `dlopen` `runtime/PanoPreview.full.bundle`（由 DJI 真实可执行文件转换而来） |
-| `src/stitcher.cpp` | 分支引用上述 HighPrecision Host | 「源码管线与旧 Host 必须唯一选择」 |
+| `src/stitcher.cpp` | `DjiStudioStitchOptions` 携带 6 个 Host 指针，dispatcher 按 DJI selector 分发 | 「源码管线与旧 Host 必须唯一选择」 |
 
 这些 Host 全部经 `include/panostitchkit/panostitchkit.hpp` 导出为公共 API；`DjiOq101Main10StitcherOptions` 里仍保留 `dji_studio_application` 路径与 `DjiOq101Main10AiBackend::{mnn, studio}`。它们的价值是**数值对照 oracle**，不是产品能力，必须迁出产品闭包。
 
@@ -71,11 +73,12 @@
    - macOS OQ101 / OQ102 普通 NN 的输入摘要、输出 SHA-256、帧数、已知未决差异（OQ101 三帧跨次差异保持独立记录）；
    - Linux 455 帧 OSV 全片导出的 MP4 SHA-256（源码构建与安装包已验证相同）；
    - 高精度已完成的对照范围与停止点。
-3. **DJI Host 退出产品闭包**（提前执行，见第 6 节 D-2）：
-   - 新增 `research/harness/dji-hosts/`，把债务 A 的 6 个 Host 及其头文件迁入独立 target，默认 `OFF`；
-   - `panostitchkit.hpp` 移除对应 include；`DjiOq101Main10AiBackend::{mnn, studio}` 与 `dji_studio_application` 从正式 options 中删除，`ai_backend` 只保留 `source`；
-   - `src/stitcher.cpp` 的 HighPrecision 旧 Host 分支改为编译期不可达（由 harness target 承担）。
-4. 建立 `tools/dev/check-boundaries.sh`（第 5 节），此时只实现"产品闭包无 DJI 二进制依赖"这一条。
+3. **DJI Host 退出产品闭包** ✅（提前执行，见第 6 节 D-2；实际发现是 8 个 Host 而不是 6 个）：
+   - 新增 `research/harness/dji-hosts/`，独立 target `psk_dji_host_harness`，由 `PANOSTITCHKIT_BUILD_DJI_HOST_HARNESS` 控制，默认 `OFF`、不安装；
+   - `panostitchkit.hpp` 移除 7 个 Host 头（安装的公共头 64 → 57）；`DjiOq101Main10AiBackend` 枚举与 `dji_studio_application` 从正式 options 中整体删除；
+   - `DjiStudioStitchOptions` 的 6 个 Host 指针字段与 dispatcher 中对应分支删除，改为明确的 `unsupported`；
+   - `pis_flow_ai_sep.cpp` 与 `traditional_compensation.cpp` 是混合/误名文件，按内容拆分而非按文件名迁移。
+4. 建立 `tools/dev/check-boundaries.sh` ✅，实现 `no-dji-runtime`、`no-vendor-headers`（P1 起生效）与 `install-closure` 三条规则。
 
 **出口门**：
 ```sh
@@ -86,7 +89,7 @@ ctest --preset macos-dev                                       # 60 项基线不
 ```
 产品安装闭包中不出现 `PanoPreview.full.bundle` 解析、`ml_fis`、`DualStitcher`；每项关键证据有可定位出处；无法重建的资产（模型图 `.inc`、`remap_*.bin`）已被单独标注。
 
-**风险**：移除旧 Host 后失去一部分 oracle 的便捷调用。缓解：harness target 必须在 P0 内跑通一次并留下摘要，而不是"以后再说"。
+**风险**：移除旧 Host 后失去一部分 oracle 能力。实际结果：直接调用 Host 的对照完整保留（harness 已构建并通过契约测试）；**经由 `stitchExtractedDjiSeamsWithDjiStudioDispatch` 传入 Host 的 selector 级对照不再可用**，需要时应在 harness 内实现 harness 侧 dispatcher，而不是把 Host 指针放回产品契约。见 `research/harness/dji-hosts/README.md`。
 
 ---
 
@@ -180,7 +183,7 @@ ctest --test-dir build/linux-rk3588           # 42 项常规测试 + 新契约�
 
 工作项：
 1. `plugins/recipes/studio1211-highprecision/`：`high_precision_pipeline.cpp`、`high_precision_prepare.cpp`、`high_precision_temporal.cpp`、`high_precision_tensor.cpp`、`high_precision_compensation.cpp`（源码部分）、`high_precision_*_coreml.mm`；产出 `ImagePatchSolution` 变体。
-2. `plugins/recipes/traditional/`：`traditional_compensation.cpp`（1,527 行）迁为独立配方。
+2. `plugins/recipes/traditional/`：传统成像配方需要**新写**。原 `traditional_compensation.cpp` 经 P0 核查是 DJI Host 包装，已迁入 harness，不能当作已有的自有实现。
 3. 补齐高精度的 portable CPU 模型与后处理 —— 这是**真实工程量**，不是空 fallback 接口。
 4. 支持尺寸 3840 / 6000 / 7680 作为**配方能力限制**声明，不再是核心常量。
 
@@ -223,9 +226,9 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 | `internal/dma_buf_identity.hpp` `egl_display_lease.hpp` `dma_buf_image.hpp` | `platforms/interop/dmabuf-egl/` | P3 | |
 | `gpu_compute_cuda.cpp` `hw_video_codec_ffmpeg.cpp` | `platforms/providers/{cuda,vaapi}/` | P3.5 | 按实际覆盖迁入，不预建空壳 |
 | `high_precision_{pipeline,prepare,temporal,tensor}.cpp` `high_precision_*_coreml.mm` | `plugins/recipes/studio1211-highprecision/` | P4 | |
-| `traditional_compensation.cpp` | `plugins/recipes/traditional/` | P4 | |
 | `p010_bt709.cpp` | `platforms/providers/host/` ImageProcessing | P2 | |
-| **`pis_flow_ai_ab.cpp` `pis_flow_ab_sep.cpp` `raw_stitcher.cpp` `high_precision.cpp` `dji_eis_runtime.cpp`** | **`research/harness/dji-hosts/`** | **P0** | **默认不构建，仅作数值 oracle** |
+| **8 个 DJI Host**：`pis_flow_ai_ab` `pis_flow_ab_sep` `raw_stitcher` `high_precision` `high_precision_compensation` `dji_eis_runtime` `ml_fis_runtime_lease` `traditional_compensation` | **`research/harness/dji-hosts/`** | **P0 ✅** | 默认不构建，仅作数值 oracle |
+| `pis_flow_ai_sep.cpp`（3,283 行） | 拆分：CPST 校验与 `MetalBgra8UnormFrame` 留产品，Host 与指纹校验进 harness | **P0 ✅** | Apple ObjC 辅助提为 `src/internal/apple_objc_runtime.hpp` |
 | `stitcher.cpp`（4,414 行） | 拆分：源码管线 → recipes；旧 Host 分支 → harness | P0 + P2 | |
 | `*_stub.cpp`（9 个） | 删除 | P1–P3 | 由能力协商取代（债务 B） |
 | `pis_flow_ab_sun_glare.cpp` | 待定：确认是自有实现还是 Host 包装后归位 | P0 清点 | |

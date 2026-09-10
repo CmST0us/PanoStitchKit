@@ -144,10 +144,9 @@ int main() try {
                 auto rejected = dispatch;
                 rejected.compensate = true;
                 require(!stitchExtractedDjiSeamsWithDjiStudioDispatch(a.view(), b.view(), rejected), "Missing source compensation silently bypassed");
-                DjiHighPrecisionHost legacy;
                 rejected = dispatch;
-                rejected.high_precision_host = &legacy;
-                require(!stitchExtractedDjiSeamsWithDjiStudioDispatch(a.view(), b.view(), rejected), "Ambiguous backend accepted");
+                rejected.high_precision_pipeline = nullptr;
+                require(!stitchExtractedDjiSeamsWithDjiStudioDispatch(a.view(), b.view(), rejected), "Dispatch without the source pipeline accepted");
                 require(pipeline.frameCount() == frame && !pipeline.pending(), "Rejected dispatch altered pipeline");
                 auto dispatched = stitchExtractedDjiSeamsWithDjiStudioDispatch(a.view(), b.view(), dispatch);
                 if (!dispatched) throw std::runtime_error(dispatched.status().message);

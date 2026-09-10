@@ -2515,93 +2515,6 @@ Result<DjiSimpleSeamStitchResult> stitchDjiSimpleSeams(
     return result;
 }
 
-Result<Image> stitchDjiHighPrecisionSeams(
-    const ConstImageView& upper,
-    const ConstImageView& lower,
-    DjiHighPrecisionHost& host) {
-    const Status upper_status = upper.validate();
-    if (!upper_status) {
-        return upper_status;
-    }
-    const Status lower_status = lower.validate();
-    if (!lower_status) {
-        return lower_status;
-    }
-    if (upper.format != PixelFormat::bgra8 ||
-        lower.format != PixelFormat::bgra8) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "HighPrecision seam 只接受物理字节顺序为 BGRA8 的两张输入");
-    }
-    if (upper.width != lower.width || upper.height != lower.height) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "HighPrecision 两张 seam 输入的尺寸必须完全相同");
-    }
-    if (host.state() != DjiHighPrecisionState::ready ||
-        host.seamWidth() != upper.width ||
-        host.seamHeight() != upper.height) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "HighPrecision Host 未就绪，或其初始化尺寸与 seam 输入不一致");
-    }
-
-    auto stitched = host.stitch(
-        {upper.data, upper.width, upper.height, upper.row_stride},
-        {lower.data, lower.width, lower.height, lower.row_stride});
-    if (!stitched) {
-        return stitched.status();
-    }
-    DjiHighPrecisionBgraImage product = std::move(stitched).value();
-    Image output;
-    output.width = product.width;
-    output.height = product.height;
-    output.row_stride = product.row_stride;
-    output.format = PixelFormat::bgra8;
-    output.pixels = std::move(product.pixels);
-    return output;
-}
-
-Result<DjiHighPrecisionCompensationResult>
-stitchDjiHighPrecisionSeamsWithCompensation(
-    const ConstImageView& upper,
-    const ConstImageView& lower,
-    DjiHighPrecisionCompensationHost& host,
-    bool compensate,
-    bool use_lsc) {
-    const Status upper_status = upper.validate();
-    if (!upper_status) {
-        return upper_status;
-    }
-    const Status lower_status = lower.validate();
-    if (!lower_status) {
-        return lower_status;
-    }
-    if (upper.format != PixelFormat::bgra8 ||
-        lower.format != PixelFormat::bgra8) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "HighPrecision 补偿 seam 只接受物理字节顺序为 BGRA8 的两张输入");
-    }
-    if (upper.width != lower.width || upper.height != lower.height) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "HighPrecision 补偿的两张 seam 输入尺寸必须完全相同");
-    }
-    if (host.state() != DjiHighPrecisionCompensationState::ready ||
-        host.seamWidth() != upper.width ||
-        host.seamHeight() != upper.height) {
-        return Status::error(
-            ErrorCode::invalid_argument,
-            "HighPrecision 补偿 Host 未就绪，或其初始化尺寸与 seam 输入不一致");
-    }
-    return host.stitch(
-        {upper.data, upper.width, upper.height, upper.row_stride},
-        {lower.data, lower.width, lower.height, lower.row_stride},
-        compensate,
-        use_lsc);
-}
-
 Result<DjiSimpleStitchResult> stitchDualFisheyeSimpleDji(
     const ConstImageView& master,
     const ConstImageView& slave,
@@ -3476,103 +3389,20 @@ stitchExtractedDjiSeamsWithDjiStudioDispatch(
                 "HighPrecision 产品入口不接收外部 exposure_gains，不能用普通"
                 "增益场替代内部 AI 补偿");
         }
-        const unsigned high_precision_backends =
-            unsigned(options.high_precision_pipeline != nullptr) +
-            unsigned(options.high_precision_host != nullptr) +
-            unsigned(options.high_precision_compensation_host != nullptr);
-        if (high_precision_backends > 1) {
+        // 版本锁定的 HighPrecision 对照 Host 已迁出产品库，只保留本库的
+        // 源码 StepA/StepB 管线。
+        if (options.high_precision_pipeline == nullptr) {
             return Status::error(
                 ErrorCode::invalid_argument,
-                "HighPrecision 源码管线与旧 Host 必须唯一选择");
-        }
-        if (options.high_precision_pipeline != nullptr) {
-            if (options.compensate) {
-                return Status::error(
-                    ErrorCode::unsupported,
-                    "HighPrecision 源码管线的补偿分发尚未接通");
-            }
-            auto stitched = options.high_precision_pipeline->stitch(upper, lower);
-            if (!stitched) return stitched.status();
-            result.seam = std::move(stitched).value();
-            result.used_high_precision = true;
-            return result;
-        }
-        if (options.high_precision_compensation_host != nullptr) {
-            DjiHighPrecisionCompensationHost& host =
-                *options.high_precision_compensation_host;
-            if (upper.format != PixelFormat::bgra8 ||
-                lower.format != PixelFormat::bgra8) {
-                return Status::error(
-                    ErrorCode::unsupported,
-                    "HighPrecision 补偿 seam 只接受物理字节顺序为 BGRA8 的两张"
-                    "输入");
-            }
-            if (upper.width != lower.width || upper.height != lower.height) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "HighPrecision 补偿的两张 seam 输入尺寸必须完全相同");
-            }
-            // product 会在 Host 初始化时写入 setup 并决定 DEVICE_TYPE/补偿器。
-            // 不能让按另一种素材产品初始化的 Host 接管本次严格分发。
-            const std::uint64_t generation_before =
-                host.configurationGeneration();
-            const bool host_matches =
-                host.state() == DjiHighPrecisionCompensationState::ready &&
-                host.seamWidth() == upper.width &&
-                host.seamHeight() == upper.height &&
-                host.product() == options.product_version;
-            const std::uint64_t generation_after =
-                host.configurationGeneration();
-            if (generation_before != generation_after) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "HighPrecision 补偿 Host 的初始化配置在分发检查期间改变");
-            }
-            if (!host_matches) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "HighPrecision 补偿 Host 未就绪，或其产品字符串、尺寸与本次 "
-                    "Studio 分发不一致");
-            }
-            // Studio 主程序只调用三参数重载，底层 useLSC 固定为 NO；顶层
-            // use_lsc 在该分支无论真假都不得改变产品调用。
-            auto stitched = host.stitchAtConfigurationGeneration(
-                {upper.data, upper.width, upper.height, upper.row_stride},
-                {lower.data, lower.width, lower.height, lower.row_stride},
-                generation_after,
-                options.compensate,
-                false);
-            if (!stitched) {
-                return stitched.status();
-            }
-            DjiHighPrecisionCompensationResult product =
-                std::move(stitched).value();
-            result.seam.width = product.blended.width;
-            result.seam.height = product.blended.height;
-            result.seam.row_stride = product.blended.row_stride;
-            result.seam.format = PixelFormat::bgra8;
-            result.seam.pixels = std::move(product.blended.pixels);
-            result.used_high_precision = true;
-            result.high_precision_compensated = product.compensated;
-            result.high_precision_stitch_status = product.stitch_status;
-            return result;
-        }
-        if (options.high_precision_host == nullptr) {
-            return Status::error(
-                ErrorCode::invalid_argument,
-                "HighPrecision 分发需要调用方提供已初始化的产品 Host");
+                "HighPrecision 分发需要调用方提供本库的源码管线");
         }
         if (options.compensate) {
             return Status::error(
                 ErrorCode::unsupported,
-                "HighPrecision compensate=true 需要完整产品补偿 Host，不能用"
-                "仅含 StepA/StepB 的旧 Host 替代");
+                "HighPrecision 源码管线的补偿分发尚未接通");
         }
-        auto stitched = stitchDjiHighPrecisionSeams(
-            upper, lower, *options.high_precision_host);
-        if (!stitched) {
-            return stitched.status();
-        }
+        auto stitched = options.high_precision_pipeline->stitch(upper, lower);
+        if (!stitched) return stitched.status();
         result.seam = std::move(stitched).value();
         result.used_high_precision = true;
         return result;
@@ -3584,269 +3414,13 @@ stitchExtractedDjiSeamsWithDjiStudioDispatch(
             options.high_precision,
             options.enable_parallel_stitching,
             options.parallel_stitching_mask)) {
-        const char* backend = options.stitch_type == 3
-            ? "PISFlowAi_Sep"
-            : "PISFlowAB_Sep";
-        if (options.stitch_type == 0 &&
-            (options.product_version == "00.1.0" ||
-             options.product_version == "10.1.0" ||
-             options.product_version == "10.2.0")) {
-            if (options.pis_flow_ab_sep_host == nullptr) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "Studio 并行 dynamic 分发需要已初始化的 PISFlowAB_Sep Host");
-            }
-            if (options.exposure_gains != nullptr) {
-                return Status::error(
-                    ErrorCode::unsupported,
-                    "PISFlowAB_Sep 产品入口不接收外部 exposure_gains");
-            }
-            if (static_boundaries != nullptr) {
-                return Status::error(
-                    ErrorCode::unsupported,
-                    "PISFlowAB_Sep 使用产品上下文中的 mask，不能注入非并行"
-                    "路径的静态边界");
-            }
-            DjiPisFlowAbSepHost& host = *options.pis_flow_ab_sep_host;
-            const std::uint64_t generation_before =
-                host.configurationGeneration();
-            const bool host_matches =
-                host.state() == DjiPisFlowAbSepState::ready &&
-                host.seamWidth() == upper.width &&
-                host.seamHeight() == upper.height &&
-                host.pixelFormat() == upper.format &&
-                host.productVersion() == options.product_version &&
-                host.sunGlareLowLevel() == options.sun_glare_low_level &&
-                host.lowLevelColorAdjust() == options.low_level_color_adjust &&
-                host.lowLevelColorBlend() == options.low_level_color_blend;
-            const std::uint64_t generation_after =
-                host.configurationGeneration();
-            if (generation_before != generation_after) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "PISFlowAB_Sep Host 的初始化配置在分发检查期间改变");
-            }
-            if (!host_matches) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "PISFlowAB_Sep Host 未就绪，或其产品、尺寸、格式、low-level "
-                    "初始化属性与本次 Studio 分发不一致");
-            }
-            DjiPisFlowAbSepFrameOptions frame;
-            frame.enable_sun_glare = options.enable_sun_glare;
-            frame.sun_glare_gamma = options.sun_glare_gamma;
-            frame.compensate = options.compensate;
-            frame.use_lsc = options.use_lsc;
-            auto stitched = host.stitchAtConfigurationGeneration(
-                upper, lower, generation_after, frame);
-            if (!stitched) {
-                return stitched.status();
-            }
-            DjiPisFlowAbSepResult parallel = std::move(stitched).value();
-            result.seam = std::move(parallel.blended);
-            result.sun_glare_gamma = std::move(parallel.sun_glare_gamma);
-            result.used_parallel_stitching = true;
-            result.parallel_stitch_status = parallel.stitch_status;
-            result.used_nn_color_adjustment =
-                options.compensate &&
-                result.device_type == DjiStudioDeviceType::type_4 &&
-                options.low_level_color_adjust;
-            return result;
-        }
-        if (options.stitch_type == 3 &&
-            (options.product_version == "00.1.0" ||
-             options.product_version == "10.1.0" ||
-             options.product_version == "10.2.0")) {
-            if (options.pis_flow_ai_sep_host == nullptr) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "Studio 并行 AI 分发需要已初始化的 PISFlowAi_Sep Host");
-            }
-            if (options.exposure_gains != nullptr) {
-                return Status::error(
-                    ErrorCode::unsupported,
-                    "PISFlowAi_Sep 产品入口不接收外部 exposure_gains");
-            }
-            if (static_boundaries != nullptr) {
-                return Status::error(
-                    ErrorCode::unsupported,
-                    "PISFlowAi_Sep 使用产品上下文中的 mask，不能注入非并行"
-                    "路径的静态边界");
-            }
-            DjiPisFlowAiSepHost& host = *options.pis_flow_ai_sep_host;
-            const float crop_top = options.ai_flow.seam_crop_ratio_top;
-            const float crop_bottom = options.ai_flow.seam_crop_ratio_bottom;
-            const std::uint64_t generation_before =
-                host.configurationGeneration();
-            const bool host_matches =
-                host.state() == DjiPisFlowAiSepState::ready &&
-                host.seamWidth() == upper.width &&
-                host.seamHeightWide() == upper.height &&
-                host.pixelFormat() == upper.format &&
-                host.productVersion() == options.product_version &&
-                host.cropRatioTop() == crop_top &&
-                host.cropRatioBottom() == crop_bottom &&
-                host.formalUseDInfer() == options.ai_sep_use_dinfer &&
-                host.sunGlareLowLevel() == options.sun_glare_low_level &&
-                host.lowLevelColorAdjust() ==
-                    options.low_level_color_adjust &&
-                host.lowLevelColorBlend() == options.low_level_color_blend;
-            const std::uint64_t generation_after =
-                host.configurationGeneration();
-            if (generation_before != generation_after) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "PISFlowAi_Sep Host 的初始化配置在分发检查期间改变");
-            }
-            if (!host_matches) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "PISFlowAi_Sep Host 未就绪，或其产品、wide/core 几何、"
-                    "crop ratio、格式、dInfer/low-level 初始化属性与本次 "
-                    "Studio 分发不一致");
-            }
-            DjiPisFlowAiSepFrameOptions frame;
-            frame.enable_sun_glare = options.enable_sun_glare;
-            frame.sun_glare_gamma = options.pis_flow_ai_sep_gamma;
-            frame.compensate = options.compensate;
-            frame.use_lsc = options.use_lsc;
-            auto stitched = host.stitchAtConfigurationGeneration(
-                upper, lower, generation_after, frame);
-            if (!stitched) {
-                return stitched.status();
-            }
-            DjiPisFlowAiSepResult parallel = std::move(stitched).value();
-            result.seam = std::move(parallel.blended);
-            if (parallel.sun_glare_gamma) {
-                result.ai_sep_gamma =
-                    std::move(*parallel.sun_glare_gamma);
-                result.has_ai_sep_gamma = true;
-            }
-            result.ai_sep_internal_flow =
-                std::move(parallel.internal_flow);
-            result.ai_sep_warped_boundaries =
-                std::move(parallel.warped_boundaries);
-            result.ai_sep_blend_seam_y =
-                std::move(parallel.blend_seam_y);
-            result.has_ai_sep_replay_geometry =
-                parallel.has_replay_geometry;
-            result.ai_sep_compensation_replay =
-                std::move(parallel.compensation_replay);
-            result.has_ai_sep_compensated_replay =
-                parallel.has_compensated_replay;
-            result.ai_sep_cylinder_cpst =
-                std::move(parallel.cylinder_cpst);
-            result.has_ai_sep_cylinder_cpst =
-                parallel.has_cylinder_cpst;
-            result.used_parallel_stitching = true;
-            result.parallel_stitch_status = parallel.stitch_status;
-            result.used_nn_color_adjustment =
-                options.compensate &&
-                result.device_type == DjiStudioDeviceType::type_4 &&
-                options.low_level_color_adjust;
-            return result;
-        }
+        // 并行 dynamic 与并行 AI 的两阶段分发原本只由版本锁定的 DJI Host
+        // 执行。这些 Host 已迁出产品库（research/harness/dji-hosts），因此
+        // 这里明确拒绝，而不是静默改走精度不同的其他实现。
         return Status::error(
             ErrorCode::unsupported,
-            std::string("Studio 并行分发已选择 ") + backend +
-                " 两阶段后端；该后端尚无对应的版本锁定 Host，不能静默改走"
-                "其他实现");
+            "Studio 并行两阶段分发需要版本锁定 Host，该对照路径不在产品库内");
     }
-
-    const auto run_traditional_product_host = [&result,
-                                                &options,
-                                                &upper,
-                                                &lower,
-                                                static_boundaries](
-        DjiTraditionalCompensationBackend backend,
-        float crop_ratio_top,
-        float crop_ratio_bottom,
-        bool update_dynamic_boundaries) -> Status {
-        if (options.traditional_compensation_host == nullptr) {
-            return Status::error(
-                ErrorCode::invalid_argument,
-                "该 traditional 补偿组合需要已初始化的完整产品 Host");
-        }
-        if (options.exposure_gains != nullptr) {
-            return Status::error(
-                ErrorCode::unsupported,
-                "traditional 产品 selector 不接收外部 exposure_gains");
-        }
-        if (static_boundaries != nullptr) {
-            return Status::error(
-                ErrorCode::unsupported,
-                "traditional 产品 selector 使用内部 mask/边界，不能注入 portable "
-                "static_boundaries");
-        }
-
-        std::size_t expected_core_height = upper.height;
-        std::size_t expected_output_height = upper.height;
-        if (backend == DjiTraditionalCompensationBackend::ai_flow) {
-            auto geometry = calculateDjiAiRuntimeSeamGeometry(
-                upper.height, crop_ratio_top, crop_ratio_bottom);
-            if (!geometry) {
-                return geometry.status();
-            }
-            expected_core_height = geometry.value().core_height;
-            expected_output_height = geometry.value().output_height;
-        }
-
-        DjiTraditionalCompensationHost& host =
-            *options.traditional_compensation_host;
-        const std::uint64_t generation_before =
-            host.configurationGeneration();
-        const bool host_matches =
-            host.state() == DjiTraditionalCompensationState::ready &&
-            host.backend() == backend &&
-            host.seamWidth() == upper.width &&
-            host.seamHeightWide() == upper.height &&
-            host.coreSeamHeight() == expected_core_height &&
-            host.outputSeamHeight() == expected_output_height &&
-            host.pixelFormat() == upper.format &&
-            host.productVersion() == options.product_version &&
-            host.cropRatioTop() == crop_ratio_top &&
-            host.cropRatioBottom() == crop_ratio_bottom &&
-            host.sunGlareLowLevel() == options.sun_glare_low_level &&
-            host.lowLevelColorAdjust() == options.low_level_color_adjust &&
-            host.lowLevelColorBlend() == options.low_level_color_blend;
-        const std::uint64_t generation_after =
-            host.configurationGeneration();
-        if (generation_before != generation_after) {
-            return Status::error(
-                ErrorCode::invalid_argument,
-                "traditional Host 的初始化配置在分发检查期间改变");
-        }
-        if (!host_matches) {
-            return Status::error(
-                ErrorCode::invalid_argument,
-                "traditional Host 未就绪，或其 backend、产品、wide/core/output "
-                "几何、crop ratio、格式及 low-level 初始化属性与本次分发不一致");
-        }
-
-        DjiTraditionalCompensationFrameOptions frame;
-        frame.update_dynamic_boundaries = update_dynamic_boundaries;
-        frame.compensate = options.compensate;
-        frame.use_lsc = options.use_lsc;
-        if (backend == DjiTraditionalCompensationBackend::dynamic_flow) {
-            frame.enable_sun_glare = options.enable_sun_glare;
-            frame.sun_glare_gamma = options.sun_glare_gamma;
-        }
-        auto stitched = host.stitchAtConfigurationGeneration(
-            upper, lower, generation_after, frame);
-        if (!stitched) {
-            return stitched.status();
-        }
-        DjiTraditionalCompensationResult product =
-            std::move(stitched).value();
-        result.seam = std::move(product.blended);
-        result.sun_glare_gamma = std::move(product.sun_glare_gamma);
-        result.used_traditional_product_host = true;
-        result.used_product_compensator = product.used_product_compensator;
-        result.traditional_stitch_status = product.stitch_status;
-        result.used_nn_color_adjustment =
-            product.used_nn_color_adjustment;
-        return Status::success();
-    };
 
     if (result.resolved_type == DjiStudioStitchType::dynamic_flow) {
         const bool use_nn_color =
@@ -3857,18 +3431,13 @@ stitchExtractedDjiSeamsWithDjiStudioDispatch(
         // NNColor selector；useLSC=false 也仍包含产品统计、Metal apply 和专用
         // blend。portable gain/NNColor 只保留给底层兼容 API，严格 seam 分派器
         // 不能把它静默标成产品 selector。
-        const bool requires_product_host = options.compensate;
-        if (options.traditional_compensation_host != nullptr ||
-            requires_product_host) {
-            Status product_status = run_traditional_product_host(
-                DjiTraditionalCompensationBackend::dynamic_flow,
-                1.0F,
-                1.0F,
-                options.flow.update_dynamic_boundaries);
-            if (!product_status) {
-                return product_status;
-            }
-            return result;
+        // compensate=true 时产品会进入完整 compensateWarpedSeams 或 NNColor
+        // selector。该 selector 只有版本锁定的 Host 实现，已迁出产品库，
+        // 因此这里明确拒绝而不是用 portable 增益冒充产品行为。
+        if (options.compensate) {
+            return Status::error(
+                ErrorCode::unsupported,
+                "dynamic compensate 分发需要版本锁定 Host，该对照路径不在产品库内");
         }
         if (use_nn_color && options.exposure_gains != nullptr) {
             return Status::error(
@@ -3923,55 +3492,11 @@ stitchExtractedDjiSeamsWithDjiStudioDispatch(
                 "static_boundaries");
         }
         if (result.device_type == DjiStudioDeviceType::type_3) {
-            if (options.ai_ab_host == nullptr) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "53.0.0 的 AI 分发需要已初始化的版本锁定 PISFlowAiAB Host");
-            }
-            const float crop_top = options.ai_flow.seam_crop_ratio_top;
-            const float crop_bottom = options.ai_flow.seam_crop_ratio_bottom;
-            DjiPisFlowAiAbHost& host = *options.ai_ab_host;
-            const std::uint64_t generation_before =
-                host.configurationGeneration();
-            const bool host_matches =
-                host.state() == DjiPisFlowAiAbState::ready &&
-                host.seamWidth() == upper.width &&
-                host.seamHeight() == upper.height &&
-                host.cropRatioTop() == crop_top &&
-                host.cropRatioBottom() == crop_bottom &&
-                host.sunGlareLowLevel() == options.sun_glare_low_level;
-            const std::uint64_t generation_after =
-                host.configurationGeneration();
-            if (generation_before != generation_after) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "PISFlowAiAB Host 的初始化配置在分发检查期间改变");
-            }
-            if (!host_matches) {
-                return Status::error(
-                    ErrorCode::invalid_argument,
-                    "PISFlowAiAB Host 未就绪，或其尺寸、crop ratio、SunGlare "
-                    "档位与本次 DJI Studio 分发不一致");
-            }
-            // 该 selector 的 isCompensate 参数在 PISFlowAiAB 分支不读取；
-            // exposure_gains 也不能插入产品内部旋转/AIAB/Shrink 链，故按产品忽略。
-            auto stitched = host.stitchAtConfigurationGeneration(
-                upper,
-                lower,
-                generation_after,
-                options.enable_sun_glare,
-                options.ai_ab_gamma);
-            if (!stitched) {
-                return stitched.status();
-            }
-            DjiPisFlowAiAbResult ai_ab = std::move(stitched).value();
-            result.seam = std::move(ai_ab.blended);
-            result.ai_ab_gamma = std::move(ai_ab.gamma);
-            result.has_ai_ab_gamma = ai_ab.has_gamma;
-            result.ai_ab_internal_flow = std::move(ai_ab.internal_flow);
-            result.has_ai_ab_internal_flow = ai_ab.has_internal_flow;
-            result.ai_ab_stitch_status = ai_ab.stitch_status;
-            return result;
+            // 53.0.0 的 PISFlowAiAB 分发只有版本锁定的 Host 实现，已迁出
+            // 产品库（research/harness/dji-hosts）。
+            return Status::error(
+                ErrorCode::unsupported,
+                "53.0.0 AI 分发需要版本锁定 Host，该对照路径不在产品库内");
         }
         // DEVICE_TYPE 2/4 进入普通 PISFlowAi，其函数签名不接收 SG/gamma；
         // 因此 enable_sun_glare 在该产品分支没有可观察作用。
@@ -3979,15 +3504,9 @@ stitchExtractedDjiSeamsWithDjiStudioDispatch(
         // 的逐位替身。严格 Studio dispatcher 的非并行分支因此无条件要求完整
         // selector Host；研究/便携实现只从 stitchDjiSeamsWithDjiPisFlowAi
         // 直接入口开放。
-        Status product_status = run_traditional_product_host(
-            DjiTraditionalCompensationBackend::ai_flow,
-            options.ai_flow.seam_crop_ratio_top,
-            options.ai_flow.seam_crop_ratio_bottom,
-            true);
-        if (!product_status) {
-            return product_status;
-        }
-        return result;
+        return Status::error(
+            ErrorCode::unsupported,
+            "非并行 ordinary AI 严格分发需要版本锁定 Host，该对照路径不在产品库内");
     }
 
     DjiSimpleStitchOptions simple;
@@ -4049,15 +3568,6 @@ Result<DjiStudioStitchResult> stitchDualFisheyeWithDjiStudioDispatch(
             ErrorCode::unsupported,
             "stitch_type=5 需要产品 RawStitcher 的四张 seam；双鱼眼便捷入口"
             "不能用两视图 simple 或 dynamic 路径替代");
-    }
-    if (options.traditional_compensation_host != nullptr &&
-        (resolved == DjiStudioStitchType::dynamic_flow ||
-         resolved == DjiStudioStitchType::ai_flow)) {
-        return Status::error(
-            ErrorCode::unsupported,
-            "traditional 完整 selector Host 只接收产品已提取 seam；整图便捷"
-            "入口缺少 CSV/EIS PanoRectPass 与 PanoSpherePass，不能把中央裁剪"
-            "送入 Host 后宣称产品整图行为");
     }
     DjiStudioStitchResult result;
     result.resolved_type = resolved;

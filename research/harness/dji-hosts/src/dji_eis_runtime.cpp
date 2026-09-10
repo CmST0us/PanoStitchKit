@@ -1,4 +1,4 @@
-#include "panostitchkit/dji_eis_runtime.hpp"
+#include "panostitchkit/harness/dji_eis_runtime.hpp"
 
 #include "panostitchkit/dji_studio_resources.hpp"
 #include "panostitchkit/math.hpp"
@@ -549,13 +549,17 @@ Status DjiEisRuntimeHost::initialize(
 
     std::string runtime_path = options.bundle_path;
     if (runtime_path.empty()) {
+        // 产品资源解析器只描述可安全重定位的数据文件；由 DJI 真实可执行
+        // 文件派生的 bundle 只属于本 harness，因此在这里单独定位。
         auto resources = resolveDjiStudio1145Resources(options.resource_root);
         if (!resources) return resources.status();
-        runtime_path = resources.value().eis_runtime_bundle;
-        if (runtime_path.empty()) {
+        auto canonical_bundle = canonicalRuntimeFile(
+            resources.value().root + "/runtime/PanoPreview.full.bundle");
+        if (!canonical_bundle) {
             return Status::error(ErrorCode::unsupported,
                                  "资源包不包含可选的私有 EIS oracle bundle");
         }
+        runtime_path = std::move(canonical_bundle).value();
     } else {
         auto canonical = canonicalRuntimeFile(runtime_path);
         if (!canonical) return canonical.status();

@@ -1,4 +1,4 @@
-#include "panostitchkit/high_precision.hpp"
+#include "panostitchkit/harness/high_precision.hpp"
 #include "panostitchkit/dji_studio_resources.hpp"
 
 #include "ml_fis_runtime_lease.hpp"

@@ -57,14 +57,26 @@ MODULE_RULES: list[tuple[str, str, str]] = [
     (r"^configuration_generation\b", "plugins/cameras/dji", "P2"),
 ]
 
-# Symbols that prove a runtime dependency on DJI's own compiled binaries.
+# Paths that prove a runtime dependency on DJI's own compiled binaries. These
+# name executables, not the same-named framework subdirectories that hold
+# extracted data: ml_fis.framework/Resources is a legitimate data resource.
+# Matched against comment-stripped source, so documentation references to DJI
+# function names do not count.
 DJI_RUNTIME_MARKERS = [
-    "PanoPreview.full.bundle", "ML_ImageStitcher", "ML_GetStitcherImageInfo",
-    "DualStitcher", "libdInfer", "openmcv2", "EisInit",
-    "DjiPisFlowAiAbHost", "DjiPisFlowAbSepHost", "DjiRawStitcherHost",
-    "DjiHighPrecisionHost", "DjiHighPrecisionCompensationHost",
-    "DjiEisRuntimeHost",
+    "PanoPreview.full.bundle", "ML_ImageStitcherInit",
+    "Versions/A/DualStitcher", "libdInfer.dylib",
+    "openmcv2.framework/openmcv2", "ml_fis.framework/ml_fis",
+    "DJI Studio.app",
 ]
+
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+LINE_COMMENT = re.compile(r"//.*$", re.M)
+
+
+def strip_comments(body: str) -> str:
+    """Comments naming a DJI symbol document the reimplementation; they are
+    not a dependency. Only code counts."""
+    return LINE_COMMENT.sub(" ", BLOCK_COMMENT.sub(" ", body))
 
 
 @dataclass
@@ -115,6 +127,9 @@ def scan() -> list[Asset]:
     roots = [
         (ROOT / "src", ("*.cpp", "*.mm", "*.hpp", "*.inc")),
         (ROOT / "include" / "panostitchkit", ("*.hpp",)),
+        (ROOT / "research/harness/dji-hosts/src", ("*.cpp", "*.hpp")),
+        (ROOT / "research/harness/dji-hosts/include/panostitchkit/harness",
+         ("*.hpp",)),
     ]
     for base, patterns in roots:
         for pattern in patterns:
@@ -125,12 +140,14 @@ def scan() -> list[Asset]:
                 assets.append(Asset(
                     path=relative,
                     loc=body.count("\n") + 1,
-                    production=str(relative).removeprefix("src/") in produced
-                    or path.suffix == ".hpp",
+                    production=(
+                        not str(relative).startswith("research/")
+                        and (str(relative).removeprefix("src/") in produced
+                             or path.suffix == ".hpp")),
                     tests=sorted(set(references.get(path.stem, []))),
                     dji_markers=sorted(
                         marker for marker in DJI_RUNTIME_MARKERS
-                        if marker in body),
+                        if marker in strip_comments(body)),
                     module=module,
                     phase=phase,
                 ))
@@ -174,10 +191,11 @@ def render(assets: list[Asset]) -> str:
         f"| **依赖 DJI 真实二进制** | **{len(dji)}** |",
         f"| 未分类 | {sum(1 for a in assets if a.module == 'unclassified')} |",
         "",
-        "## DJI 二进制运行期依赖（P0 必须迁出产品闭包）",
+        "## DJI 二进制运行期依赖",
         "",
         "这些文件在运行期 `dlopen` DJI Studio 的真实编译产物，属于数值对照",
-        "oracle，不是产品能力。目标：`research/harness/dji-hosts/`，默认不构建。",
+        "oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-hosts/`，",
+        "默认不构建、不安装。下表若出现 `src/` 或 `include/` 下的路径即为回归。",
         "",
         "| 文件 | 行数 | 命中标记 | 测试引用 |",
         "| --- | ---: | --- | --- |",
