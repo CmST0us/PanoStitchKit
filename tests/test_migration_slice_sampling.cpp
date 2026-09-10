@@ -230,11 +230,56 @@ void compareSampling(std::mt19937& random, const Scenario& scenario,
     sampledSlices += static_cast<int>(a.size());
 }
 
+void compareRollingProfiles() {
+    // 完整表与活动区在所有模式组合上都必须与旧的工厂函数一致。
+    // 活动区的 sliceStart 是 0 但 sliceExtent 仍是 1920——改 extent 会让
+    // 公式整体变形，而两处都写 1920 看起来像是可以合并的重复。
+    for (std::int32_t calculation : {0, 1}) {
+        for (std::int32_t video : {0, 2, 3, 4}) {
+            const auto legacyFull =
+                panostitchkit::djiPanoRollingSliceTiming(calculation, video);
+            const auto full =
+                recipe::panoRollingSliceProfile(calculation, video);
+            if (legacyFull.slice_count != full.timing.sliceCount ||
+                legacyFull.slice_start != full.timing.sliceStart ||
+                legacyFull.slice_extent != full.timing.sliceExtent ||
+                legacyFull.calculation_mode != full.timing.calculationMode ||
+                legacyFull.video_mode != full.timing.videoMode ||
+                legacyFull.include_next_attitudes !=
+                    full.includeNextAttitudes) {
+                note("panoRollingSliceProfile");
+                return;
+            }
+            const auto legacyActive =
+                panostitchkit::djiPanoRollingActiveSliceTiming(calculation,
+                                                              video);
+            const auto active =
+                recipe::panoRollingActiveSliceProfile(calculation, video);
+            if (legacyActive.slice_count != active.timing.sliceCount ||
+                legacyActive.slice_start != active.timing.sliceStart ||
+                legacyActive.slice_extent != active.timing.sliceExtent ||
+                legacyActive.calculation_mode !=
+                    active.timing.calculationMode ||
+                legacyActive.video_mode != active.timing.videoMode ||
+                legacyActive.include_next_attitudes !=
+                    active.includeNextAttitudes) {
+                note("panoRollingActiveSliceProfile");
+                return;
+            }
+        }
+    }
+    if (recipe::kPanoRollingReferenceIndex !=
+        panostitchkit::kDjiPanoRollingReferenceIndex) {
+        note("rolling reference index");
+    }
+}
+
 }  // namespace
 
 int main() {
     std::mt19937 random(20260911U);
     compareSlerp(random);
+    compareRollingProfiles();
 
     // 基准，以及逐个拨动会改变时间轴的量。
     compareSampling(random, Scenario{}, "baseline");

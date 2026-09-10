@@ -202,6 +202,8 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host metal_compatible_math.hpp",
     "src/edge_mask_portable.cpp":
         "platforms/providers/host/src/edge_light.cpp",
+    "src/video_metadata.cpp":
+        "plugins/containers/isobmff + modules/Core wire + plugins/cameras/dji",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
@@ -233,11 +235,6 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"
                                              "待迁（属 P3）",
-    "src/video_metadata.cpp": "ISO BMFF 容器层 → plugins/containers/isobmff；"
-                              "protobuf 线格式解码 → modules/Core 的 pano::wire；"
-                              "机型 schema、出厂标定、逐帧解析与温度时间轴 → "
-                              "plugins/cameras/dji；切片姿态采样 → "
-                              "plugins/recipes/studio1211；只剩公开入口的组装",
     "src/pis_flow_ai.cpp": "边界接合 processDjiPisFlowAiWrapEdges → "
                            "platforms/providers/host；宿主编排、模型驱动与其余"
                            "后处理待迁",

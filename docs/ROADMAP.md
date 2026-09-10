@@ -176,6 +176,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/video_metadata.cpp` 的片段常量与逐帧记录 | `pano::cameras::dji` 帧解析 | 端到端差分：合成 ProductMeta 覆盖三种机型布局、空 wrapper（外层 message 在、内层标量缺，必须读成 0 而不是“缺项”）、packed 与逐个的曝光、单姿态与三组姿态、无 vsync/无温度/无姿态的帧，以及**认不出机型时的结构推断**；逐字段比对 IMU 帧、曝光帧、温度帧与全部片段常量。用例另外数了真正比过的帧数 ✅ |
 | `src/video_metadata.cpp` 的温度时间轴 | `pano::cameras::dji::TemperatureTimeline` | 端到端差分：数量相等、温度少于曝光、曝光少于温度、以及都没有四种情形；索引查询覆盖越界两侧，时间查询以 5 ms 步长扫过起点之前、区间内（含正中点，规则是取后一条）与末尾之后。数量不符时整条作废而不是截断——这是最容易被“修好”成截断的一处，错位的温度会让温度补偿往错误方向修 ✅ |
 | `src/video_metadata.cpp` 的切片姿态采样 + `eis.cpp` 的四元数插值 | `pano::recipes::studio1211` 切片采样 | 插值本身 400 组随机四元数 × 6 个插值系数，外加近似平行（走线性分支）与反向（走取短弧分支）两组；采样覆盖基准、居中读出、居中减曝光、vsync 相位 0 与 7、两种采样率、上一帧姿态不足前缀、完全没有上一帧、不保留后续姿态、产品 53.0.0 的两种参数，以及完整的 2400 张旋转表。比较 double 位型，不设容差 ✅ |
+| `src/video_metadata.cpp` 的组装入口（**该文件至此全部迁完**） | `pano::cameras::dji::parseVideoMetadata` | 整份文件走一遍与旧的 `parseDjiVideoMetadata` 比**全部字段**：机型、轨道数与序号、样本数、片段常量、两路标定、镜头模型、EIS 修正后的 ITD，以及逐帧的 IMU/曝光/温度记录。覆盖单样本、双样本、带标定、结构推断与非元数据轨道五种；卷帘切片的两个工厂在 2×4 种模式组合上与旧的逐字段比对 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。

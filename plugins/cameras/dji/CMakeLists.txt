@@ -11,12 +11,16 @@ add_library(pano_camera_dji STATIC
     src/metadata_frames.cpp
     src/metadata_schema.cpp
     src/temperature_timeline.cpp
+    src/video_metadata.cpp
 )
 add_library(Pano::CameraDji ALIAS pano_camera_dji)
 
 target_include_directories(pano_camera_dji
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(pano_camera_dji PUBLIC Pano::Contracts Pano::Core)
+# 依赖容器读取：读 DJI 的文件当然要走容器。isobmff 是共享的基础设施
+# 而不是同级的能力插件——它不认识任何机型，只会走盒子树。
+target_link_libraries(pano_camera_dji
+    PUBLIC Pano::Contracts Pano::Core Pano::ContainerIsoBmff)
 target_compile_features(pano_camera_dji PUBLIC cxx_std_20)
 set_target_properties(pano_camera_dji PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
