@@ -1,6 +1,6 @@
 #include "panostitchkit/pis_flow_ai_resample.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
-#include "ai_resample_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/ai_resample_golden.hpp"
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #else

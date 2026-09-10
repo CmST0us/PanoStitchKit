@@ -1,75 +1,68 @@
 # PanoStitchKit
 
-以 DJI Studio **1.2.11（build 28782）** 为算法复刻基准的 C++17 全景拼接 SDK。
-当前 OQ101/Osmo 360 视频入口支持普通 NN、高精度拼接和同步增稳，使用本库源码与
-系统 Core ML/Metal，运行无需安装 DJI Studio。模型权重、配置、标定和遮罩须作为
-独立数据随应用提供。OQ102/Osmo 360 II 已接入独立元数据和机型参数分支，
-普通 NN 的实测范围见 [OQ102 适配记录](docs/oq102-adaptation.md)。
+C++17 双鱼眼视频拼接 SDK：OSV 解码、普通 NN 接缝、补偿、增稳和 MP4 导出。
+算法数据以 DJI Studio 1.2.11 build 28782 为基准，运行无需安装 DJI Studio。
 
-当前交付为 **macOS arm64 验证版**。普通 NN 的 6,606 帧完整对照仍有三帧跨次差异
-未归因；高精度长序列共同完成 3,274 帧一致，随后停止。严格的全面逐位 1:1 尚未
-完成验收，详细范围见 [交付状态](docs/delivery-status.md)。
+| 平台 | 正式拼接路径 | 输出 |
+| --- | --- | --- |
+| macOS arm64 | VideoToolbox + Core ML + Metal；普通 / 高精度 | 7680×3840 HEVC Main10，视频轨 |
+| Linux RK3588 / ARM64 | MPP + GLES + RKNN FP16 + RGA；普通 NN | 默认 3840×1920 HEVC 8-bit，保留支持的 AAC 音轨 |
+| 其他 Linux | 可构建可移植 SDK；`sdk-only` 配置 | 未提供完整 NN 视频导出命令 |
 
-## 使用与构建
+## 从全新仓库构建
 
-公开入口为 `DjiOq101Main10Stitcher`，默认 `source` 后端。
-高精度模式设置 `high_precision=true`，两种模式均包含增稳。
-完整调用顺序、数据格式与视频导出示例见 [独立 SDK 使用说明](docs/standalone-sdk.md)。
-
-构建需要 Xcode Metal 工具链、Python 3、Zlib，以及 pkg-config 可发现的 FFmpeg 开发库。
+先安装对应平台的编译器、FFmpeg 等系统依赖，见 [构建说明](docs/build.md)。
+模型、标定、遮罩、Metal 源文件，以及 RK3588 用户态运行文件已随仓库提供。
+正常构建不下载模型，不依赖历史 `build/`，不运行模型转换脚本。
 
 ```sh
-cmake -S . -B build/sdk -DCMAKE_BUILD_TYPE=Release -DPANOSTITCHKIT_BUILD_TESTS=OFF
-cmake --build build/sdk --target verify-dji-resources
-cmake --build build/sdk -j 4
-cmake --install build/sdk --prefix /absolute/path/PanoStitchKit
+git clone <仓库地址> PanoStitchKit
+cd PanoStitchKit
+cmake --preset release
+cmake --build --preset release --parallel 4
+build/release/bin/pano-stitch --check-resources
+build/release/bin/pano-stitch input.OSV output.mp4
 ```
 
-外部工程将 `CMAKE_PREFIX_PATH` 指向安装目录后使用：
+`release` 在 macOS 选择 Apple 后端，在 Linux ARM64 选择 RK3588 后端。
+也可显式使用 `macos`、`linux-rk3588`，输出位于 `build/<preset>/bin/`。
+只导出开头若干帧时添加 `--frames 16`；macOS 高精度模式添加 `--high-precision`。
+`make` 使用同一套 CMake 构建定义。
 
-```cmake
-find_package(PanoStitchKit CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE PanoStitchKit::panostitchkit)
+## 安装与 SDK 集成
+
+```sh
+cmake --install build/release --prefix "$PWD/dist/PanoStitchKit"
+dist/PanoStitchKit/bin/pano-stitch input.OSV output.mp4
 ```
 
-将安装位置对应的 `PanoStitchKit_RESOURCE_ROOT` 通过应用配置传给
-`options.resource_root`。显式旧版 `mnn`/`studio` Host 仍依赖私有实现，保留用于研究。
-视频导出目前仅包含视频轨，不处理音频。
+安装目录包含库、公开头文件、命令、模型和算法资源，可以整体移动。
+外部工程使用 `find_package(PanoStitchKit CONFIG REQUIRED)` 和
+`PanoStitchKit::panostitchkit`；完整示例见 [SDK 使用说明](docs/sdk.md)。
 
-## TUI 拼接示例
+## 目录
 
-运行 `python3 examples/stitch-tui/stitch.py input.OSV output.mp4`，
-可在终端显示逐帧进度并取消任务；默认拼接完整视频，支持 `--high-precision`。
-构建和参数见 [TUI 示例](examples/stitch-tui/README.md)。
-
-## 代码库导航
-
-| 目录 | 内容 |
+| 目录 | 用途 |
 | --- | --- |
-| `include/panostitchkit/` | SDK 公共接口与格式契约 |
-| `src/` | 算法、平台后端及本地 shader 实现 |
-| `cmake/` | 可迁移安装包的 CMake 配置 |
-| `resources/dji-studio/` | 按版本固定的数据快照与校验清单 |
-| `tests/` | 回归测试、输入 fixture 与参考结果 |
-| `tools/` | 命令行工具、构建辅助及研究探针，见 [工具导航](tools/README.md) |
-| `docs/` | 使用说明与研究证据，见 [文档索引](docs/README.md) |
-| `examples/` | [TUI 拼接](examples/stitch-tui/README.md)、[Web 全景播放器](examples/web-panorama-player/README.md)等独立示例 |
-| `build/` | 本机构建、临时输出与对照原始证据，不纳入 Git |
-| `dist/` | 安装目录与交付压缩包，不纳入 Git |
+| `include/panostitchkit/` | SDK 公开接口 |
+| `src/` | 算法、平台实现、内部类型和 shader 源码 |
+| `apps/cli/` | `pano-stitch` 拼接命令、`pano-inspect` 元数据工具 |
+| `cmake/` | 构建依赖、资源校验、安装与 CMake package |
+| `resources/` | 随仓库提供的运行模型、标定与遮罩 |
+| `third_party/rockchip/` | Linux ARM64 的 MPP/RGA/RKNN 头文件与用户态库 |
+| `examples/` | CMake SDK 集成和可选终端界面示例 |
+| `tests/` | SDK 回归测试及其固定参考数据，默认不编译 |
+| `scripts/` | 构建所需 Metal 生成器和模型维护工具 |
+| `docs/` | 构建、使用、资源与平台限制 |
 
-## 开发验证
+研究探针、临时对照脚本、性能实验记录和独立播放器已移出交付树。
+默认构建只生成 SDK 和两个正式命令。需要开发验证时使用：
 
 ```sh
-cmake -S . -B build/dev -DPANOSTITCHKIT_BUILD_TESTS=ON
-cmake --build build/dev -j 4
-ctest --test-dir build/dev --output-on-failure
+cmake --preset dev
+cmake --build --preset dev --parallel 4
+ctest --preset dev
 ```
 
-默认关闭需要旧版私有库的研究集成测试；显式启用选项为
-`PANOSTITCHKIT_TEST_PRIVATE_HOST_1145`，同时须显式设置外部
-`PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT`；旧版数据已从仓库移除，默认路径为空。
-已有构建目录若缓存了旧路径，应清空该配置或创建新的构建目录。
-长序列原版对照是单独的研究流程，
-本轮已经停止，不是上述构建命令的一部分。
-
-平台细节、旧版 Host、底层接口与历史命令见 [历史实现与构建参考](docs/legacy-reference.md)。
+目前尚未完成所有输入与平台的原版逐像素 1:1 验收，平台边界见
+[支持范围](docs/platforms.md)。

@@ -1,11 +1,11 @@
 #include "panostitchkit/pis_flow_ai_temporal.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
-#include "ai_temporal_golden.hpp"
-#include "ai_edge_golden.hpp"
-#include "ai_resize_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/ai_temporal_golden.hpp"
+#include "fixtures/ai_edge_golden.hpp"
+#include "fixtures/ai_resize_golden.hpp"
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
-#include "pis_flow_ai_pack_fixture.hpp"
-#include "ai_pack_golden.hpp"
+#include "fixtures/pis_flow_ai_pack_fixture.hpp"
+#include "fixtures/ai_pack_golden.hpp"
 #include <mach-o/dyld.h>
 #include <iostream>
 #include <limits>

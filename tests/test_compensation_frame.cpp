@@ -1,5 +1,5 @@
-#include "compensation_frame_fixture.hpp"
-#include "compensation_frame_golden.hpp"
+#include "fixtures/compensation_frame_fixture.hpp"
+#include "fixtures/compensation_frame_golden.hpp"
 #include <iostream>
 #include <limits>
 #include <stdexcept>

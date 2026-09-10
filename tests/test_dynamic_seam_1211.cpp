@@ -1,8 +1,8 @@
 #include "panostitchkit/seam.hpp"
-#include "dynamic_seam_fixture.hpp"
-#include "dynamic_seam_1211_golden.hpp"
-#include "ai_seam_upscale_fixture.hpp"
-#include "ai_seam_upscale_golden.hpp"
+#include "fixtures/dynamic_seam_fixture.hpp"
+#include "fixtures/dynamic_seam_1211_golden.hpp"
+#include "fixtures/ai_seam_upscale_fixture.hpp"
+#include "fixtures/ai_seam_upscale_golden.hpp"
 #include <iostream>
 #include <stdexcept>
 #ifdef __APPLE__

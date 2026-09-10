@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(PanoStitchKitConsumer LANGUAGES CXX)
+find_package(PanoStitchKit CONFIG REQUIRED)
+add_executable(sdk-consumer main.cpp)
+target_link_libraries(sdk-consumer PRIVATE PanoStitchKit::panostitchkit)
+configure_file(resource_config.hpp.in resource_config.hpp @ONLY)
+target_include_directories(sdk-consumer PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

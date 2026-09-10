@@ -1,5 +1,5 @@
 #define main pano_osv_tool_main_for_test
-#include "../tools/pano_stitch_dji_osv_main10.mm"
+#include "../apps/cli/stitch_macos.mm"
 #undef main
 #include <limits>
 void check(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}

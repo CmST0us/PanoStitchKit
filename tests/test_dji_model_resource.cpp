@@ -1,5 +1,5 @@
 #include "panostitchkit/dji_model_resource.hpp"
-#include "pis_flow_ai_coreml_golden.hpp"
+#include "fixtures/pis_flow_ai_coreml_golden.hpp"
 #include <algorithm>
 #include <array>
 #include <iostream>

@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "panostitchkit/panostitchkit.hpp"
-#include "rolling_slice_1211_golden.hpp"
+#include "fixtures/rolling_slice_1211_golden.hpp"
 #include "../src/configuration_generation.hpp"
 #include "../src/dji_eis_runtime_internal.hpp"
 #include "../src/ml_fis_runtime_lease.hpp"

@@ -1,6 +1,6 @@
-#include "pis_flow_ai_layout_fixture.hpp"
-#include "ai_layout_golden.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/pis_flow_ai_layout_fixture.hpp"
+#include "fixtures/ai_layout_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
 #include <iostream>
 #include <stdexcept>
 namespace {void require(bool ok,const char*m){if(!ok)throw std::runtime_error(m);}}

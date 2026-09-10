@@ -1,6 +1,6 @@
 #include "panostitchkit/edge_compensation.hpp"
-#include "high_precision_area_fixture.hpp"
-#include "high_precision_compensation_golden.hpp"
+#include "fixtures/high_precision_area_fixture.hpp"
+#include "fixtures/high_precision_compensation_golden.hpp"
 #include <mach-o/dyld.h>
 #include <iostream>
 #include <stdexcept>

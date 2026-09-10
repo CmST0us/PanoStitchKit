@@ -1,9 +1,9 @@
 #include "../src/internal/ai_portable.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
-#include "pis_flow_ai_pack_fixture.hpp"
-#include "ai_resize_golden.hpp"
-#include "ai_pack_golden.hpp"
-#include "ai_portable_geometry_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/pis_flow_ai_pack_fixture.hpp"
+#include "fixtures/ai_resize_golden.hpp"
+#include "fixtures/ai_pack_golden.hpp"
+#include "fixtures/ai_portable_geometry_golden.hpp"
 #include <iostream>
 #include <limits>
 #include <stdexcept>

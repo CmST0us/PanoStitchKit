@@ -5,12 +5,12 @@
 #include <iostream>
 #include <limits>
 
-#include "eis_rotation_fixture.hpp"
+#include "fixtures/eis_rotation_fixture.hpp"
 #include "panostitchkit/dng_metadata.hpp"
 
 namespace {
 
-#include "eis_rotation_golden.inc"
+#include "fixtures/eis_rotation_golden.inc"
 
 void require(bool condition, const char* message) {
     if (!condition) {

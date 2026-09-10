@@ -1,7 +1,7 @@
 #include "panostitchkit/high_precision_coreml.hpp"
-#include "high_precision_backbone_fixture.hpp"
-#include "high_precision_temporal_fixture.hpp"
-#include "high_precision_flow_golden.hpp"
+#include "fixtures/high_precision_backbone_fixture.hpp"
+#include "fixtures/high_precision_temporal_fixture.hpp"
+#include "fixtures/high_precision_flow_golden.hpp"
 #include <mach-o/dyld.h>
 #include <filesystem>
 #include <iostream>

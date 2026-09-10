@@ -1,7 +1,7 @@
 #include "panostitchkit/pis_flow_ai_coreml.hpp"
-#include "pis_flow_ai_coreml_fixture.hpp"
-#include "pis_flow_ai_coreml_golden.hpp"
-#include "pis_flow_ai_pack_fixture.hpp"
+#include "fixtures/pis_flow_ai_coreml_fixture.hpp"
+#include "fixtures/pis_flow_ai_coreml_golden.hpp"
+#include "fixtures/pis_flow_ai_pack_fixture.hpp"
 #include <mach-o/dyld.h>
 #include <filesystem>
 #include <fstream>
