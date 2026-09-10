@@ -192,6 +192,22 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 **风险（本阶段最高）**：数值回归。缓解：迁移粒度以「一个可独立验证的 stage」为单位，每步用 P0 harness 做 stage golden 对照；纯数学 fixture → stage golden → 真实多帧结果三层证据分开报告，不合并成一次"通过"。
 
+#### 七组 Linux 差异：一条可证伪的线索
+
+迁移 `exposure.cpp` 时发现：**仅改变 `-ffp-contract` 设置**，同一份源码就产生
+16,235 处逐位差异；恢复原设置后立即逐位相同。而七组差异用例背后的实现文件
+——`compensation_alpha` / `compensation_histogram` / `compensation_frame` /
+`compensation_gains` / `compensation_postprocess` / `seam` / `edge_compensation`
+——**无一**在现有的 `-ffp-contract=off` 列表内。
+
+相关不等于因果（现有五个关闭收缩的文件当初正是因为出过问题才被加上，存在
+选择偏差），但机制已经演示。[fp-contract 假设](validation/fp-contract-hypothesis.md)
+给出在 RK3588 上**一次运行即可证伪**的方法，三种结果都比现在的「尚未归因」
+更有价值。
+
+这条对迁移本身也有直接约束：**数值代码必须连同它的编译选项一起迁移**，
+只搬源码会静默改变结果。
+
 #### 剩余工作量是可度量的
 
 [`docs/validation/asset-inventory.md`](validation/asset-inventory.md) 的
@@ -328,7 +344,7 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 | **D-2** | DJI Host 退出**提前到 P0**（架构文档放在 P5） | 两个理由：一是与项目「运行时不依赖 DJI 真实二进制」的约束直接冲突，不应在产品库里再存在半年；二是它们是当前唯一的对照 oracle，必须先转成 `research/harness` 里的显式工具，否则 P2 之后无法再做数值对照。 |
 | **D-3** | P3 只做 Rockchip；NVCodec / CUDA / VAAPI / V4L2 降为可选 P3.5 | 架构文档把它们并列在 P3。没有可验证设备时接入等于新增空壳，违背「不预建空壳」原则。平台隔离的证伪目标由 Rockchip 一套异构组合（NPU + 2D 硬件 + DMA-BUF + GLES + 硬件 codec）已经足够检验。 |
 | **D-4** | 音频策略按现状：Linux 已支持标准 2-byte AAC-LC 单/双声道包透传，**保留**；macOS 仍仅视频轨 | 架构文档写「首版保留当前视频轨导出范围」，但工作区实际已有 Linux 音轨透传（455 帧素材 427 个 AAC 包）。重构不得使已交付能力回退。 |
-| **D-5** | 已知的 7 组 Linux 数值差异在整个重构期保持**冻结记录**状态 | 修数值与改结构混在一起会让两者都无法验收。P2 完成后单独立项。 |
+| **D-5** | 已知的 7 组 Linux 数值差异在整个重构期保持**冻结记录**状态 | 修数值与改结构混在一起会让两者都无法验收。P2 完成后单独立项。**已有可证伪的假设**，见下。 |
 
 ---
 
