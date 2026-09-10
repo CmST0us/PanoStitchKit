@@ -7,6 +7,7 @@ add_library(pano_host_provider STATIC
     src/compensation_correct.cpp
     src/compensation_prepare.cpp
     src/edge_light.cpp
+    src/flow_resample.cpp
     src/gaussian_blur.cpp
     src/histogram_statistics.cpp
     src/image_view.cpp

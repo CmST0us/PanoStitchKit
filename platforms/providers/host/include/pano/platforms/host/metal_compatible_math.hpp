@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -24,6 +25,12 @@ namespace pano::platforms::host {
 // 看起来合理、但与 GPU 不符的值，那种差异到成片上才会暴露。
 // ±0 返回同号无穷，与 fast::divide 一致。
 float metalFastReciprocal(float input);
+
+// Metal 对整数分母求倒数时的实测结果。
+//
+// 着色器里写的是 `1.0 / float(n)`，快速数学下它不是 IEEE 除法。表覆盖
+// 1..16384 的分母，逐个实测得到，无法由公式重建。分母超出范围返回 NaN。
+float metalIntegerReciprocal(std::size_t denominator);
 
 // Metal 对 float 纹理做双线性过滤时的整数参照。
 //

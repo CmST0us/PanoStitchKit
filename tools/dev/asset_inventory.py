@@ -206,6 +206,10 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
         "platforms/providers/host/src/histogram_statistics.cpp",
+    "src/pis_flow_ai_portable.cpp":
+        "platforms/providers/host/src/flow_resample.cpp",
+    "src/pis_flow_ai_threshold_portable.cpp":
+        "platforms/providers/host/src/flow_resample.cpp",
     "src/internal/edge_mask_byte_tables.hpp":
         "platforms/providers/host src/edge_mask_tables.hpp",
 }

@@ -11,8 +11,8 @@
 
 | 指标 | 数量 |
 | --- | --- |
-| 受清点文件 | 258 |
-| 合计行数 | 176,047 |
+| 受清点文件 | 257 |
+| 合计行数 | 173,999 |
 | 进入产品库编译 | 210 |
 | 有测试引用 | 67 |
 | **依赖 DJI 真实二进制** | **2** |
@@ -88,12 +88,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `p010_bt709.hpp` | 124 | ✓ | metal_p010, migration_p010, p010_bt709 |
 | `high_capacity_cpu_scope.hpp` | 63 | ✓ | — |
 
-### platforms/providers/metal　`P2`　14 文件 / 9,262 行
+### platforms/providers/metal　`P2`　13 文件 / 7,212 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `metal_gpu.cpp` | 4499 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
-| `metal_integer_reciprocals.inc` | 2050 | — | — |
 | `metal_p010.mm` | 1690 | ✓ | metal_gpu, metal_p010 |
 | `metal_gpu.hpp` | 263 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
 | `metal_p010_stub.cpp` | 154 | ✓ | — |
@@ -189,7 +188,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `dng_metadata.cpp` | 851 | ✓ | eis_rotation |
 | `dng_metadata.hpp` | 136 | ✓ | eis_rotation |
 
-### plugins/recipes/studio1211　`P2`　47 文件 / 112,685 行
+### plugins/recipes/studio1211　`P2`　47 文件 / 112,687 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
@@ -205,10 +204,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | — |
 | `pis_flow_ai_estimator.cpp` | 456 | ✓ | — |
 | `rgba16_flow.cpp` | 404 | ✓ | — |
-| `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, pis_flow_ai_warp |
+| `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute |
 | `flow.hpp` | 384 | ✓ | — |
-| `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, pis_flow_ai_warp |
+| `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband |
 | `pis_flow_ai_pipeline.hpp` | 192 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
@@ -223,7 +222,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `seam.hpp` | 117 | ✓ | dynamic_seam_1211, migration_seam |
 | `pis_flow_ai_ordinary.cpp` | 89 | ✓ | — |
 | `pis_flow_ai_coreml.hpp` | 89 | ✓ | ordinary_portable_model, pis_flow_ai_coreml, pis_flow_ai_temporal |
-| `pis_flow_ai_portable.cpp` | 85 | ✓ | — |
+| `pis_flow_ai_portable.cpp` | 87 | ✓ | — |
 | `pis_flow_ai_warp_stub.cpp` | 84 | ✓ | — |
 | `pis_flow_ab_sun_glare.hpp` | 82 | ✓ | — |
 | `pis_flow_ai_pipeline.cpp` | 79 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
@@ -407,12 +406,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 25 |
+| 已完整迁移 | 27 |
 | 部分迁移 | 6 |
-| 待迁移 | 120 |
-| 产品源码总行数 | 54,184 |
-| 待迁移行数 | 51,127 |
-| 完成度（按行） | 5.6% |
+| 待迁移 | 118 |
+| 产品源码总行数 | 54,186 |
+| 待迁移行数 | 51,009 |
+| 完成度（按行） | 5.9% |
 
 ### 已迁移
 
@@ -440,6 +439,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/mps_gaussian_portable.cpp` | platforms/providers/host/src/gaussian_blur.cpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
 | `src/pis_flow_ai_fixed16.cpp` | platforms/providers/host/src/ordinary_fixed16.cpp |
+| `src/pis_flow_ai_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
+| `src/pis_flow_ai_threshold_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
 | `src/seam_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
 | `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
