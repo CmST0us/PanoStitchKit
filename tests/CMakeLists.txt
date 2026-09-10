@@ -113,3 +113,5 @@ endif()
 # 一并删除，它们的存在本身就是"还没迁完"的标记。
 psk_test(migration_half cpp Pano::Core)
 set_tests_properties(sdk.migration_half PROPERTIES LABELS "migration")
+psk_test(migration_p010 cpp Pano::HostProvider)
+set_tests_properties(sdk.migration_p010 PROPERTIES LABELS "migration")
