@@ -2,6 +2,7 @@
 # 只依赖 Core。不包含线程池、驱动对象和任何原生类型。
 
 add_library(pano_contracts STATIC
+    src/capability.cpp
     src/completion.cpp
     src/describe.cpp
     src/image.cpp

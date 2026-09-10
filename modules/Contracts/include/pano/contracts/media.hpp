@@ -1,0 +1,102 @@
+#pragma once
+
+// 编解码的输入输出契约。
+//
+// 关键约束来自实际踩过的坑：解码器会重排、会在流中途改变格式、会保留输入
+// 缓冲直到自己用完，也需要 drain 才能吐出最后几帧。这些不是实现细节，
+// 而是调用方必须遵守的时序契约，因此写进接口而不是注释。
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "pano/contracts/image.hpp"
+#include "pano/core/time.hpp"
+
+namespace pano {
+
+// 一个编码样本。pts 与 dts 分属不同时钟，不能互相替代。
+struct EncodedSample {
+    std::vector<std::uint8_t> data;
+    MediaTime presentationTime;
+    MediaTime decodeTime;
+    MediaTime duration;
+    bool keyframe = false;
+};
+
+// 提交的结果。队列满是背压信号，不是错误：调用方应等 credit 后重试，
+// 而不是把样本无界地缓存在自己这边。
+enum class SubmitOutcome : std::uint8_t {
+    accepted,
+    wouldBlock,
+};
+
+// 取结果时的状态。formatChanged 要求调用方重新准备下游：旧池不消费新尺寸。
+enum class ReceiveOutcome : std::uint8_t {
+    produced,
+    // 暂时没有输出，但流未结束。
+    notReady,
+    // 输出格式变化。调用方须重新准备，而不是把新尺寸塞进旧池。
+    formatChanged,
+    // drain 完成，不会再有输出。
+    endOfStream,
+};
+
+class VideoDecoding {
+public:
+    virtual ~VideoDecoding() = default;
+
+    // 提交一个编码样本。实现方可能保留 sample 的存储直到自己用完，
+    // 因此这里按值接收所有权。
+    virtual Result<SubmitOutcome> submit(EncodedSample sample) = 0;
+    // 取一帧。返回的 surface 带租约与 ready completion。
+    virtual Result<ReceiveOutcome> receive(ImageSurface* output) = 0;
+    // 停止接收新输入，把已提交的样本全部吐完。
+    virtual Status drain() = 0;
+    // 丢弃在途工作与内部状态，用于 seek。之后属于新的 epoch。
+    virtual Status flush() = 0;
+    // 格式变化后的新描述。仅在 receive 返回 formatChanged 之后有意义。
+    virtual Result<ImageDescriptor> currentFormat() const = 0;
+};
+
+class VideoEncoding {
+public:
+    virtual ~VideoEncoding() = default;
+
+    virtual Result<SubmitOutcome> submit(ImageSurface frame) = 0;
+    virtual Result<ReceiveOutcome> receive(EncodedSample* output) = 0;
+    virtual Status drain() = 0;
+    // 编码器实际接受的输入格式。计划编译时据此决定是否需要转换节点，
+    // 而不是假定"位深一样就能直接喂"。
+    virtual Result<ImageDescriptor> acceptedInputFormat() const = 0;
+};
+
+// 语义化的 2D 图像操作。RGA、VAAPI VPP、GPU 与 CPU 都实现它，但各自
+// 支持的操作子集不同——因此 supports() 是接口的一部分，不是文档。
+enum class ImageOperation : std::uint8_t {
+    convert,
+    resize,
+    crop,
+    copy,
+    rotate,
+};
+
+struct ImageOperationRequest {
+    ImageOperation operation = ImageOperation::copy;
+    ImageDescriptor source;
+    ImageDescriptor destination;
+};
+
+class ImageProcessing {
+public:
+    virtual ~ImageProcessing() = default;
+
+    // 这项操作在这组格式上是否真的被支持。全景投影、任意光流 warp 和融合
+    // 不属于固定功能 2D 硬件，实现方应当如实拒绝。
+    virtual bool supports(const ImageOperationRequest& request) const = 0;
+    virtual Result<Completion> submit(const ImageOperationRequest& request,
+                                      const ImageSurface& source,
+                                      WritableLease destination) = 0;
+};
+
+}  // namespace pano
