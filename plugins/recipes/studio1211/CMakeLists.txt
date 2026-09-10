@@ -19,6 +19,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/nn_color.cpp
     src/optical_flow.cpp
     src/pano_mesh.cpp
+    src/pano_rect.cpp
     src/projection.cpp
     src/seam.cpp
     src/slice_sampling.cpp
@@ -28,7 +29,9 @@ add_library(Pano::RecipeStudio1211 ALIAS pano_recipe_studio1211)
 target_include_directories(pano_recipe_studio1211
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 # 网格生成用 host provider 的行并行：逐行独立，并行与串行逐位相同。
-target_link_libraries(pano_recipe_studio1211 PUBLIC Pano::Contracts Pano::HostProvider)
+find_package(ZLIB REQUIRED)
+target_link_libraries(pano_recipe_studio1211
+    PUBLIC Pano::Contracts Pano::HostProvider PRIVATE ZLIB::ZLIB)
 target_compile_features(pano_recipe_studio1211 PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_studio1211 PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
