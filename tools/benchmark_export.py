@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -27,6 +28,33 @@ RECORDED_ENV = (
     "LIBGL_DRIVERS_PATH", "__EGL_VENDOR_LIBRARY_FILENAMES", "MESA_SHADER_CACHE_DIR",
     "MESA_SHADER_CACHE_MAX_SIZE", "MESA_SHADER_CACHE_DISABLE", "MESA_EXTENSION_OVERRIDE", "BIFROST_MESA_DEBUG",
 )
+
+
+def preserve_child_logs(work, records):
+    """Keep bounded TUI diagnostics before deleting the owned scratch directory."""
+    saved = []
+    skipped = 0
+    for path in sorted(work.glob("output.mp4.*.log")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if len(saved) == 4:
+            skipped += 1
+            continue
+        # Never follow a replaced symlink or block on a special file.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            source.seek(max(0, info.st_size - 256 * 1024))
+            data = source.read(256 * 1024)
+        destination = records / f"child-{len(saved) + 1:02d}.log"
+        destination.write_bytes(data)
+        saved.append({"source": path.name, "file": destination.name,
+                      "original_bytes": info.st_size, "retained_bytes": len(data),
+                      "truncated_to_tail": info.st_size > len(data)})
+    return {"files": saved, "skipped_by_count_limit": skipped,
+            "max_files": 4, "max_bytes_per_file": 256 * 1024}
 
 
 def stop_process(process):
@@ -136,6 +164,12 @@ def benchmark(args):
                     stop_process(process)
                     result["returncode"] = process.returncode
                     result["wall_seconds"] = round(time.perf_counter() - started, 6)
+                    try:
+                        result["child_logs"] = preserve_child_logs(work, records)
+                    except OSError as error:
+                        # Diagnostic retention must not prevent scratch cleanup or
+                        # hide the original export failure/cancellation.
+                        result["child_logs_error"] = str(error)
             if result["returncode"] != 0:
                 raise RuntimeError(f"export exited with code {result['returncode']}")
             result["output_bytes"] = output.stat().st_size

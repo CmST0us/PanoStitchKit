@@ -28,7 +28,9 @@ class BenchmarkCleanupTests(unittest.TestCase):
                    '--label', 'cleanup', '--results-dir', str(self.root / 'records'),
                    '--ffprobe', str(self.probe), *options, '--', sys.executable,
                    '-c', 'import sys,time\nfrom pathlib import Path\n'
-                   "Path(sys.argv[1]).write_bytes(b'partial')\n" + body, '{output}']
+                   "Path(sys.argv[1]).write_bytes(b'partial')\n"
+                   "Path(sys.argv[1] + '.child.log').write_text('stage=initializing\\n')\n"
+                   + body, '{output}']
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         self.addCleanup(benchmark_export.stop_process, process)
@@ -46,6 +48,33 @@ class BenchmarkCleanupTests(unittest.TestCase):
         self.assertFalse(list((self.root / 'records').rglob('.work-*')))
         self.assertFalse(list((self.root / 'records').rglob('*.mp4')))
         self.assertTrue((reports[0].parent / 'export.log').exists())
+        self.assertEqual(len(result['child_logs']['files']), 1)
+        child_log = result['child_logs']['files'][0]
+        self.assertFalse(child_log['truncated_to_tail'])
+        self.assertEqual((reports[0].parent / child_log['file']).read_text(),
+                         'stage=initializing\n')
+
+    def test_child_log_limits_and_special_files(self):
+        work = self.root / 'work'
+        records = self.root / 'diagnostics'
+        work.mkdir()
+        records.mkdir()
+        for index in range(5):
+            (work / f'output.mp4.{index}.log').write_bytes(b'x' * (300 * 1024) + b'end')
+        outside = self.root / 'outside.log'
+        outside.write_text('do not copy')
+        (work / 'output.mp4.symlink.log').symlink_to(outside)
+        (work / 'output.mp4.directory.log').mkdir()
+        os.mkfifo(work / 'output.mp4.fifo.log')
+        result = benchmark_export.preserve_child_logs(work, records)
+        self.assertEqual(len(result['files']), 4)
+        self.assertEqual(result['skipped_by_count_limit'], 1)
+        self.assertEqual(sum(p.stat().st_size for p in records.iterdir()), 1024 * 1024)
+        for entry in result['files']:
+            self.assertTrue(entry['truncated_to_tail'])
+            self.assertEqual(entry['original_bytes'], 300 * 1024 + 3)
+            self.assertEqual((records / entry['file']).read_bytes()[-3:], b'end')
+        self.assertEqual(outside.read_text(), 'do not copy')
 
     def test_success(self):
         self.finish(self.start(''), 0, 'passed')
