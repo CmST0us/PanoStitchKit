@@ -1,0 +1,180 @@
+#include <algorithm>
+#include <sstream>
+
+#include "pano/platform/catalog.hpp"
+
+namespace pano {
+
+bool DeviceDescriptor::hasDomain(ResourceDomainID domain) const noexcept {
+    return std::find(domains.begin(), domains.end(), domain) != domains.end();
+}
+
+std::string DeviceDescriptor::describe() const {
+    std::ostringstream out;
+    out << name << " [physical=" << physical.value()
+        << " backend=" << backend.value();
+    if (!driver.empty()) out << " driver=" << driver;
+    out << " domains=";
+    for (std::size_t index = 0; index < domains.size(); ++index) {
+        if (index != 0) out << ',';
+        out << domains[index].name();
+    }
+    out << ']';
+    return out.str();
+}
+
+Status ProviderRegistry::addErased(ProviderRegistration registration) {
+    if (!registration.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "provider 注册缺少 id、能力或实例");
+    }
+    const bool duplicate = std::any_of(
+        registrations_.begin(), registrations_.end(),
+        [&registration](const ProviderRegistration& existing) {
+            return existing.capability == registration.capability &&
+                existing.device == registration.device &&
+                existing.id == registration.id;
+        });
+    if (duplicate) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "同一设备上重复注册了同一个 provider")
+            .with("provider", registration.id)
+            .with("capability", registration.capability.describe());
+    }
+    registrations_.push_back(std::move(registration));
+    return success();
+}
+
+Result<ProviderRegistration> ProviderRegistry::find(
+    CapabilityID capability, BackendDeviceID device) const {
+    for (const ProviderRegistration& registration : registrations_) {
+        if (registration.capability == capability &&
+            registration.device == device) {
+            return registration;
+        }
+    }
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "该设备上没有注册所需能力")
+        .with("capability", capability.describe())
+        .with("device", std::to_string(device.value()));
+}
+
+std::vector<ProviderRegistration> ProviderRegistry::candidates(
+    CapabilityID capability) const {
+    std::vector<ProviderRegistration> found;
+    for (const ProviderRegistration& registration : registrations_) {
+        if (registration.capability == capability) found.push_back(registration);
+    }
+    return found;
+}
+
+Status DeviceCatalog::add(DeviceDescriptor device) {
+    if (!device.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "设备描述缺少 physical 或 backend 标识");
+    }
+    const bool duplicate = std::any_of(
+        devices_.begin(), devices_.end(),
+        [&device](const DeviceDescriptor& existing) {
+            return existing.backend == device.backend;
+        });
+    if (duplicate) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "重复注册同一个 backend device")
+            .with("backend", std::to_string(device.backend.value()));
+    }
+    devices_.push_back(std::move(device));
+    return success();
+}
+
+Result<DeviceDescriptor> DeviceCatalog::device(BackendDeviceID backend) const {
+    for (const DeviceDescriptor& descriptor : devices_) {
+        if (descriptor.backend == backend) return descriptor;
+    }
+    return makeError(domain::platform, ErrorCode::invalidArgument,
+                     "未知的 backend device")
+        .with("backend", std::to_string(backend.value()));
+}
+
+bool DeviceCatalog::sameHardware(BackendDeviceID a,
+                                 BackendDeviceID b) const noexcept {
+    const DeviceDescriptor* left = nullptr;
+    const DeviceDescriptor* right = nullptr;
+    for (const DeviceDescriptor& descriptor : devices_) {
+        if (descriptor.backend == a) left = &descriptor;
+        if (descriptor.backend == b) right = &descriptor;
+    }
+    if (left == nullptr || right == nullptr) return false;
+    return left->physical == right->physical;
+}
+
+std::vector<BackendDeviceID> DeviceCatalog::devicesWithDomain(
+    ResourceDomainID domain) const {
+    std::vector<BackendDeviceID> found;
+    for (const DeviceDescriptor& descriptor : devices_) {
+        if (descriptor.hasDomain(domain)) found.push_back(descriptor.backend);
+    }
+    return found;
+}
+
+CapabilityGraph::CapabilityGraph(const DeviceCatalog& catalog,
+                                 const ProviderRegistry& registry)
+    : catalog_(&catalog), registry_(&registry) {}
+
+std::vector<CapabilityCandidate> CapabilityGraph::candidates(
+    CapabilityID capability) const {
+    std::vector<CapabilityCandidate> found;
+    for (const ProviderRegistration& registration :
+         registry_->candidates(capability)) {
+        found.push_back(CapabilityCandidate{registration.id,
+                                            registration.capability,
+                                            registration.device});
+    }
+    return found;
+}
+
+std::vector<CapabilityCandidate> CapabilityGraph::candidates(
+    CapabilityID capability, BackendDeviceID device) const {
+    std::vector<CapabilityCandidate> found;
+    for (CapabilityCandidate& candidate : candidates(capability)) {
+        if (candidate.device == device) found.push_back(std::move(candidate));
+    }
+    return found;
+}
+
+bool CapabilityGraph::provides(CapabilityID capability) const {
+    return !registry_->candidates(capability).empty();
+}
+
+MissingCapabilityReport CapabilityGraph::check(
+    const std::vector<Requirement>& requirements) const {
+    MissingCapabilityReport report;
+    for (const Requirement& requirement : requirements) {
+        const std::vector<CapabilityCandidate> found =
+            requirement.device
+            ? candidates(requirement.capability, *requirement.device)
+            : candidates(requirement.capability);
+        if (!found.empty()) continue;
+
+        report.missing.push_back(MissingCapability{
+            requirement.stage, requirement.capability,
+            requirement.description});
+
+        // 同一能力在别的设备上存在时，把它记成"被设备约束排除"，而不是
+        // 让调用方以为这项能力根本不存在。
+        if (requirement.device) {
+            for (const CapabilityCandidate& elsewhere :
+                 candidates(requirement.capability)) {
+                std::ostringstream reason;
+                reason << "只在 backend device " << elsewhere.device.value()
+                       << " 上可用，本次要求绑定到 "
+                       << requirement.device->value();
+                report.excluded.push_back(
+                    ExcludedCandidate{elsewhere.provider, reason.str()});
+            }
+        }
+    }
+    return report;
+}
+
+}  // namespace pano

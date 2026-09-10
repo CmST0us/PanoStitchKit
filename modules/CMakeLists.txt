@@ -19,3 +19,4 @@ endfunction()
 
 add_subdirectory(Core)
 add_subdirectory(Contracts)
+add_subdirectory(Platform)
