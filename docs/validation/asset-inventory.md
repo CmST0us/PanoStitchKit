@@ -185,8 +185,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_pano_mesh |
-| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_pano_mesh |
+| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_eis, migration_pano_mesh |
+| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_eis, migration_pano_mesh |
 
 ### plugins/recipes/studio1211　`P2`　46 文件 / 23,091 行
 
@@ -266,16 +266,16 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | ---: | :---: | --- |
 | `eis_mesh.cpp` | 1945 | ✓ | gpu_compute, migration_pano_mesh |
 | `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
-| `eis.cpp` | 1068 | ✓ | migration_slice_sampling |
+| `eis.cpp` | 1068 | ✓ | migration_eis, migration_slice_sampling |
 | `eis_global_render.cpp` | 466 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
 | `eis_mesh.hpp` | 438 | ✓ | gpu_compute, migration_pano_mesh |
-| `eis_rotation.cpp` | 261 | ✓ | migration_eis_rotation |
+| `eis_rotation.cpp` | 261 | ✓ | migration_eis, migration_eis_rotation |
 | `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
-| `eis.hpp` | 241 | ✓ | migration_slice_sampling |
+| `eis.hpp` | 241 | ✓ | migration_eis, migration_slice_sampling |
 | `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
 | `projection.cpp` | 120 | ✓ | migration_projection |
 | `eis_heading_atan2.hpp` | 93 | ✓ | — |
-| `eis_rotation.hpp` | 92 | ✓ | migration_eis_rotation |
+| `eis_rotation.hpp` | 92 | ✓ | migration_eis, migration_eis_rotation |
 | `eis_global_render.hpp` | 79 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
 | `eis_half_angle_math.hpp` | 63 | ✓ | — |
 | `projection.hpp` | 47 | ✓ | migration_projection |
@@ -456,8 +456,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | `src/edge_compensation.cpp` | 块级链路（随机 texel、离群剔除、空间/时域平滑、插值、展开、区域分类）→ plugins/recipes/studio1211；需要图像视图的逐像素入口待迁 |
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
-| `src/eis.cpp` | 四元数球面插值 djiEisQuaternionSlerp → plugins/recipes/studio1211；增稳滤波与网格生成待迁 |
-| `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
+| `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
+| `src/eis_rotation.cpp` | 七个纯矩阵函数与两个工厂标定入口 → plugins/recipes/studio1211；缺省方向与微调入口待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |

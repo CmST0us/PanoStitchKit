@@ -242,15 +242,15 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"
                                              "待迁（属 P3）",
-    "src/eis.cpp": "四元数球面插值 djiEisQuaternionSlerp → "
-                   "plugins/recipes/studio1211；增稳滤波与网格生成待迁",
+    "src/eis.cpp": "四元数运算、逐切片旋转表与方向锁定 → "
+                   "plugins/recipes/studio1211；从相机元数据取样的两个便捷"
+                   "重载留给组合层",
     "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
                                    "统计）→ platforms/providers/host；编排入口 "
                                    "analyzeEdgeImagesPortable 待迁，它依赖尚未"
                                    "迁移的 collectEdgeMaskPortable",
-    "src/eis_rotation.cpp": "七个纯矩阵函数 → plugins/recipes/studio1211；"
-                            "两个从工厂标定构建校准参数的入口待迁"
-                            "（需要 pitch/yaw/roll 与标定温度字段）",
+    "src/eis_rotation.cpp": "七个纯矩阵函数与两个工厂标定入口 → "
+                            "plugins/recipes/studio1211；缺省方向与微调入口待迁",
 }
 
 

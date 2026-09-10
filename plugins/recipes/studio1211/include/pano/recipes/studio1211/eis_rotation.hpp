@@ -84,4 +84,13 @@ Result<EisRotation3d> composeEisAndHorizontalRotation(
     const Quaternion& sampledAttitude,
     const EisFineTuningParameters& parameters);
 
+// 从工厂标定重建 EIS 全局校准的六个字段。
+//
+// 两个机型的判据读的是**不同字段**：10.2.0 用相机-IMU 标定的布尔位，
+// 10.1.0 用两颗镜头的标定温度是否 >=1。这不是可以统一的重复。
+Result<EisFineTuningParameters> makeOq101EisFineTuning(
+    const struct DualLensCalibration& calibration);
+Result<EisFineTuningParameters> makeOq102EisFineTuning(
+    const struct DualLensCalibration& calibration);
+
 }  // namespace pano::recipes::studio1211
