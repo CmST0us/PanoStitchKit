@@ -1,0 +1,277 @@
+# PanoStitchKit 重构 Roadmap
+
+> 配套文档：[正向架构设计](panostitchkit-forward-architecture.html) 定义**目标态**（分层、契约、插件协议、执行计划）。
+> 本文定义**执行顺序、每阶段边界与可执行的验收门**，并按 2026-09-10 工作区（`b31bddd`）重新核对了架构文档 §02 / §14 的仓库事实。
+>
+> 制定日期：2026-09-10 · 基线提交：`b31bddd` · 阶段顺序表示依赖关系，不是工期承诺。
+
+---
+
+## 1. 现状复核：架构文档记录 vs 当前工作区
+
+架构文档的仓库事实停留在 2026-09-09 审阅时点。此后 `88a4816` / `a612b40` 两次提交已经完成了相当一部分 §14「中间态治理」和 §13「工程组织」的工作。重新核对结果：
+
+| 架构文档记录（2026-09-09） | 当前实际（2026-09-10） | 状态 |
+| --- | --- | --- |
+| `tools/` 376 个文件，其中 174 个 `research_*` | `tools/` 已不存在，研究探针与原版对照工具已移出交付树 | ✅ 已完成 |
+| `tests/` 200 个文件直接平铺 | `tests/` 60 个测试源 + `fixtures/`，已有 `apple-reference` CTest 标签 | 🟡 已收敛，但仍按文件名而非契约层组织 |
+| 根 CMake 约 1,236 行 | 根 `CMakeLists.txt` 59 行 + `cmake/` 7 个模块 | ✅ 已完成 |
+| 单个静态库汇入算法、媒体、平台 | 仍是单个 `panostitchkit` STATIC；`cmake/Library.cmake` 259 行列出全部源码 | ❌ 未开始 |
+| 62 个公共头文件 | 64 个公共头 + `panostitchkit.hpp` 全量 umbrella | ❌ 未开始（产品 API / SPI / 内部实现仍同级导出） |
+| `DjiOq101Main10Stitcher` 约 1,841 行 | `src/oq101_main10_stitcher.cpp` 2,059 行 | ❌ 未拆分，且已增大 |
+| 安装闭包、preset、外部 `find_package` 消费者 | `release`/`macos`/`macos-xcode`/`linux-rk3588`/`sdk-only`/`dev` 全部可用，两端安装与迁移验证通过 | ✅ 已完成 |
+
+**当前规模**：`src/` 顶层 121 个文件 + `src/internal/` 69 + `src/metal/` 2；公共头 64；`apps/cli/` 2,593 行；合计约 183k 行。
+最大单文件：`metal_gpu.cpp` 4,498 · `stitcher.cpp` 4,414 · `gpu_compute_gles.cpp` 3,342 · `pis_flow_ai_sep.cpp` 3,282 · `exposure.cpp` 3,091 · `oq101_main10_stitcher.cpp` 2,059。
+
+### 1.1 架构文档未记录、但必须进 roadmap 的三项债务
+
+**债务 A — 产品库仍编译并公开导出 DJI Host 对照路径。** 这与项目「运行时不依赖 DJI 真实二进制」的根本约束直接冲突，也是架构文档 R8 / ADR-002 的直接对应项：
+
+| 文件 | Host | 运行期依赖 |
+| --- | --- | --- |
+| `src/pis_flow_ai_ab.cpp` | `DjiPisFlowAiAbHost` | DJI Studio 1.1.45 二进制，macOS arm64 锁定 |
+| `src/pis_flow_ab_sep.cpp` | `DjiPisFlowAbSepHost` | 同上 |
+| `src/raw_stitcher.cpp` | `DjiRawStitcherHost` | 同上 |
+| `src/high_precision.cpp` | `DjiHighPrecisionHost` | `dlopen` ml_fis + inference dependency |
+| `src/high_precision_compensation.cpp` | `DjiHighPrecisionCompensationHost` | `dlopen` libdInfer / libMNN / openmcv2 / ml_fis / DualStitcher |
+| `src/dji_eis_runtime.cpp` | `DjiEisRuntimeHost` | `dlopen` `runtime/PanoPreview.full.bundle`（由 DJI 真实可执行文件转换而来） |
+| `src/stitcher.cpp` | 分支引用上述 HighPrecision Host | 「源码管线与旧 Host 必须唯一选择」 |
+
+这些 Host 全部经 `include/panostitchkit/panostitchkit.hpp` 导出为公共 API；`DjiOq101Main10StitcherOptions` 里仍保留 `dji_studio_application` 路径与 `DjiOq101Main10AiBackend::{mnn, studio}`。它们的价值是**数值对照 oracle**，不是产品能力，必须迁出产品闭包。
+
+**债务 B — 后端选择是编译期整链开关。** 正是架构文档 §09 反对的「按全局 backend 枚举选择整条流水线」。当前用 `*_stub.cpp` 做编译期替换（`video_toolbox_codec_stub` / `metal_p010_stub` / `gpu_compute_gles_stub` / `gpu_compute_cuda_stub` / `high_precision_coreml_stub` / `osv_demuxer_stub` / `hevc_mp4_muxer_stub` / `hw_video_codec_stub` / `pis_flow_ai_warp_stub`），加 `PANOSTITCHKIT_PLATFORM ∈ {macos, rk3588, portable}` 决定 CLI 源文件。缺能力表现为**配置失败或空实现**，不是 prepare 阶段可解释的 `MissingCapabilityReport`。
+
+**债务 C — 两套产品命令。** `apps/cli/stitch_macos.mm`（1,713 行）与 `apps/cli/stitch_linux.cpp`（521 行）各自实现解码、配对、调度、编码、封装。架构文档 §14 要求收敛为单一 `ExportSession` 用例。
+
+---
+
+## 2. 三条不可违反的执行规则
+
+**R-A · 行为冻结先于结构变更。**
+任何模块拆分之前，被移动代码的数值行为必须已被固定证据锁住（golden 摘要 + 复现命令）。当前唯一完整的对照来源是旧库本身和 DJI Host oracle；先把它们变成可重复调用的 harness，再动代码。
+
+**R-B · 旧库是「内部对照实现」，不是兼容层。**
+架构文档 ADR-002 要求破坏性发布、不建兼容桥。执行上的准确含义是：迁移期内 `panostitchkit` 旧 target 保持可构建、保持绿，**只作为测试 oracle**；新产品路径不调用它完成任何工作，它不进入安装闭包，不出现在新公共头里，P5 删除。
+
+**R-C · 每次合并保持两平台绿。**
+`ctest --preset macos-dev` 与 RK3588 上的 `linux-rk3588` 常规测试在每个可合并单元后都必须通过。已知的 7 组 Linux 数值差异（compensation_alpha / curve / frame / gains / postprocess、dynamic_seam_1211、edge_compensation）保持为**已记录的既有差异**，重构不得让它扩大，也不得在重构中"顺手"修改而与结构变更混在一起。
+
+---
+
+## 3. 阶段计划
+
+### P0 · 资产清单与行为基线　`规模 S–M`
+
+**目标**：在动任何代码前，把「哪些行为已被证明、证据在哪里、谁能重建」这三件事固定下来；把 DJI Host oracle 移出产品闭包。
+
+工作项：
+1. 建立 `docs/validation/asset-inventory.md`：对 121 个 `src/` 顶层文件 + 64 个公共头逐项记录 path、用途、生产引用、测试引用、可重建性、迁移去向（对应第 4 节映射表）。
+2. 固定行为基线并写入 `docs/validation/`：
+   - macOS OQ101 / OQ102 普通 NN 的输入摘要、输出 SHA-256、帧数、已知未决差异（OQ101 三帧跨次差异保持独立记录）；
+   - Linux 455 帧 OSV 全片导出的 MP4 SHA-256（源码构建与安装包已验证相同）；
+   - 高精度已完成的对照范围与停止点。
+3. **DJI Host 退出产品闭包**（提前执行，见第 6 节 D-2）：
+   - 新增 `research/harness/dji-hosts/`，把债务 A 的 6 个 Host 及其头文件迁入独立 target，默认 `OFF`；
+   - `panostitchkit.hpp` 移除对应 include；`DjiOq101Main10AiBackend::{mnn, studio}` 与 `dji_studio_application` 从正式 options 中删除，`ai_backend` 只保留 `source`；
+   - `src/stitcher.cpp` 的 HighPrecision 旧 Host 分支改为编译期不可达（由 harness target 承担）。
+4. 建立 `tools/dev/check-boundaries.sh`（第 5 节），此时只实现"产品闭包无 DJI 二进制依赖"这一条。
+
+**出口门**：
+```sh
+cmake --preset macos && cmake --build --preset macos          # 无 research target
+nm -u build/macos/lib/libpanostitchkit.a | grep -c 'ML_ImageStitcher\|EisInit'   # 期望 0
+tools/dev/check-boundaries.sh --rule no-dji-runtime            # 通过
+ctest --preset macos-dev                                       # 60 项基线不变
+```
+产品安装闭包中不出现 `PanoPreview.full.bundle` 解析、`ml_fis`、`DualStitcher`；每项关键证据有可定位出处；无法重建的资产（模型图 `.inc`、`remap_*.bin`）已被单独标注。
+
+**风险**：移除旧 Host 后失去一部分 oracle 的便捷调用。缓解：harness target 必须在 P0 内跑通一次并留下摘要，而不是"以后再说"。
+
+---
+
+### P1 · 平台中立核心、资源契约与 Session 状态机　`规模 L`
+
+**目标**：让 `Core / Contracts / PluginSDK / Platform / Runtime` 五个模块在**没有任何 GPU、DMA、codec、NPU SDK** 的环境下独立编译并通过契约测试。此阶段不迁移任何拼接算法。
+
+工作项：
+1. 拆 `cmake/Library.cmake`：`modules/{Core,Contracts,PluginSDK,Platform,Runtime,Kit}/` 各自 `CMakeLists.txt`，导出 `Pano::*` target；明确源文件清单，不用递归 GLOB。旧 `panostitchkit` target 原样保留（R-B）。
+2. `PanoCore`：`MediaTime{value,timescale,clockID}`、`FrameID{clipID,epoch,sequence}`、`Result<T>`、单位与数学基元。可从 `src/math.cpp`、`src/int128.hpp`、`src/unorm16_half.cpp` 提取，但**接口重新设计**，不搬旧签名。
+3. `PanoContracts`：`ImageDescriptor` / `ResourceDescriptor` / `ImageSurface` / `Buffer` / `ResourceLease` / `Completion` / `NativeLayoutToken` / `MappedImageView`；类型化能力协议（`VideoDecoding`、`VideoEncoding`、`ImageProcessing`、`ComputeProviding`、`InferenceProviding`、`ResourceInterop`、`ResourceAccess`、`DeviceResourceServices`）。
+4. `PanoPlatform`：`DeviceCatalog`（区分 `PhysicalDeviceID` / `BackendDeviceID` / `ResourceDomainID`）、`CapabilityGraph`、`DeviceSession`、静态注册表。
+5. `PanoRuntime`：`PlanCompiler` 骨架（六步：解析→筛选→连接→优化→预算→冻结）、`FrameJoiner`、`SessionCoordinator` 状态机（Ready → Running → Draining → Completed / Cancelling / Failing）、四步状态提交（Validate / Prepare candidate / Execute / Commit）。`src/osv_frame_scheduler.cpp` 的双路 PTS 屏障、严格连续帧索引、next-frame lease 契约在此**提升为运行时一等职责**，不是原样搬运。
+6. **Fake provider 套件**（这是本阶段最重要的产出，决定后面能否真正解耦）：
+   - 不可映射 surface、不可导出 surface、非线性 tiling、未知 `ResourceDomainID`、延迟 `Completion`、拒绝共享的资源域对；
+   - 软件 codec 替身、CPU 合成图输入源。
+7. `tests/conformance/`：所有 provider 复用的契约测试集。
+
+**出口门**：
+```sh
+cmake --preset sdk-only -DPANO_MODULES_ONLY=ON   # 无 EGL/Metal/CUDA/MPP/RKNN/FFmpeg 头
+cmake --build --preset sdk-only                   # Core/Contracts/Platform/Runtime 全部编译通过
+ctest --test-dir build/sdk-only -L conformance    # 全绿
+```
+必须通过的契约用例：有序配对、解码乱序、缺眼、重复 PTS、队列满、N 失败时 N+1 在途、EOS 双路 drain、尾帧处理、取消唤醒所有等待者、`deviceLost` 资源隔离、共享拒绝、池复用要求（无借用者 + 读写完成 + codec 已释放）。
+生成文件只出现在 `.work/`；`research` 默认不构建。
+
+**风险**：契约设计过度。缓解：只为已存在的六类真实变化（机型、配方、推理引擎、compute 后端、codec、资源域）建协议；架构文档 §15 的「扩展验收标准」作为检验——连续新增实现若都要求改 Runtime 的 `switch`，说明抽象划错。
+
+---
+
+### P2 · Ordinary 功能基线 + Apple 加速路径　`规模 XL（本 roadmap 的主体）`
+
+**目标**：新 `ExportSession` 在 macOS 上完成实际导出，行为落在 P0 冻结的基线内；同时 portable CPU 具备**完整 Ordinary 功能路径**（不承诺实时）。
+
+建议按两条可并行的轨道推进：
+
+**轨道 P2-a · Portable 功能基线**（无硬件依赖，可与 P2-b 并行）
+`pis_flow_ai_portable.cpp` / `pis_flow_ai_fixed16.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `seam_blend_portable.cpp` / `compensated_blend_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 迁入 `plugins/recipes/studio1211/`；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
+数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。
+
+**轨道 P2-b · Apple provider**
+`platforms/providers/{metal, apple-video, coreml}/` 与 `platforms/interop/apple-surface/`：`metal_gpu.cpp`（4,498 行，按 operation 拆成 kernel 包，不做成不断增长的 `MetalBackend`）、`video_toolbox_codec.mm`、`metal_p010.mm`、`pis_flow_ai_coreml.mm`、`pis_flow_ai_warp.mm` / `resample.mm` / `temporal.mm`。
+
+**汇合项**：
+- `plugins/cameras/dji/`：OQ101 / OQ102 CameraProfile，从 `video_metadata.cpp`（2,248 行）提取；相机顺序、固定轴向旋转、IMU 采样规则在此**转换一次**，不再渗入算法（当前 SDK 文档还要求调用方按 "slave, master" 顺序传参 —— 由 `FrameSet` 按 `CameraID` 标记取代）。
+- `plugins/containers/osv/` + `plugins/sinks/mp4/`：`osv_demuxer_ffmpeg.cpp`、`hevc_mp4_muxer_ffmpeg.cpp`、`hevc_annexb.cpp`、`hevc_configuration.cpp`。
+- `apps/pano-cli`：**一套** `export` 命令取代 `stitch_macos.mm` + `stitch_linux.cpp`（债务 C），平台差异全部进入 plan 与插件。
+
+**出口门**：
+```sh
+build/macos/bin/pano-cli capabilities            # 输出完整 CapabilityGraph 与候选排除原因
+build/macos/bin/pano-cli export in.OSV out.mp4   # 7680×3840 HEVC Main10
+sha256sum out.mp4                                 # 对照 P0 基线
+cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ...  # 仓库外可运行
+```
+- Ordinary 在 `portable` 与 `apple` 两套配置分别通过功能与数值范围验收；
+- 原 OQ102 已测 455 帧范围**不回退**；OQ101 三帧未决差异保持独立记录，不因架构更换被宣称为已解决；
+- `ExecutionPlan` 能打印：具体插件与版本、模型/shader/资源摘要、节点格式与资源域、共享/复制/融合边与字节估计、内存预留、未实测的性能项；
+- CPU 路径性能单列，不承诺实时。
+
+**风险（本阶段最高）**：数值回归。缓解：迁移粒度以「一个可独立验证的 stage」为单位，每步用 P0 harness 做 stage golden 对照；纯数学 fixture → stage golden → 真实多帧结果三层证据分开报告，不合并成一次"通过"。
+
+---
+
+### P3 · 用异构 Linux 组合检验平台隔离　`规模 L`
+
+**目标**：证明 Kit / Runtime / Platform 里没有厂商特判。**这不是"再支持一个平台"，而是对 P1 抽象的证伪测试。**
+
+工作项：
+1. `platforms/providers/{rockchip-mpp, rockchip-rga, opengl, rknn}/` + `platforms/interop/dmabuf-egl/`：迁入 `mpp_video_decoder.cpp`、`mpp_video_encoder.cpp`、`rga_video.cpp`、`gpu_compute_gles.cpp`（3,342 行）、RKNN 推理；`src/internal/dma_buf_identity.hpp`、`egl_display_lease.hpp` 进 interop。
+2. 保留已部署的显式画质选择：Linux 默认 seam 960 是**显式质量选项**，不能通过 "automatic" 偷偷启用；Main 8-bit 输出与 AAC 包透传保持现有能力（见 D-4）。
+3. 负面路径验收：关闭 RGA、禁止 host transfer、无 DMA-BUF、跨 GPU 资源域四种情况各有明确结果（合法替代 / 准确拒绝），不是崩溃或静默降级。
+
+**出口门**：
+```sh
+tools/dev/check-boundaries.sh --rule no-vendor-headers-in-core   # Kit/Runtime/Platform/Contracts/Core 无供应商头
+pano-cli export --deny-host-transfer ...      # 明确拒绝并列出被排除候选
+pano-cli export --disable rga ...             # 走合法替代路径，输出语义不变
+ctest --test-dir build/linux-rk3588           # 42 项常规测试 + 新契约测试
+```
+455 帧 OSV 全片导出的 MP4 与 P0 基线 SHA-256 一致；逐设备记录生命周期、复制量、数值与性能（当前 20.663 秒 / 455 帧、约 0.440 实时系数是**记录**，不是新架构的性能承诺）。
+
+**范围决定**：P3 只做 Rockchip。NVCodec / CUDA / VAAPI / V4L2 降为可选的 **P3.5**，仅在实际有设备可验证时启动（见 D-3）。现有 `gpu_compute_cuda.cpp` 与 `hw_video_codec_ffmpeg.cpp` 按实际覆盖迁入，不预建空壳。
+
+---
+
+### P4 · 高精度与传统成像　`规模 L`
+
+**目标**：证明「新增配方不需要修改导出主流程」。
+
+工作项：
+1. `plugins/recipes/studio1211-highprecision/`：`high_precision_pipeline.cpp`、`high_precision_prepare.cpp`、`high_precision_temporal.cpp`、`high_precision_tensor.cpp`、`high_precision_compensation.cpp`（源码部分）、`high_precision_*_coreml.mm`；产出 `ImagePatchSolution` 变体。
+2. `plugins/recipes/traditional/`：`traditional_compensation.cpp`（1,527 行）迁为独立配方。
+3. 补齐高精度的 portable CPU 模型与后处理 —— 这是**真实工程量**，不是空 fallback 接口。
+4. 支持尺寸 3840 / 6000 / 7680 作为**配方能力限制**声明，不再是核心常量。
+
+**出口门**：接入过程中 `Kit` / `Runtime` 主流程零修改（用 git diff 证明）；模型组、shape、数值与内存预算在 `ExecutionPlan` 中明确；缺 NPU 模型能力时可在策略允许下选同模型 CPU/GPU 实现，**绝不降级为 Ordinary 后报告高精度成功**；RAW 全链未实现的部分单独列出，不因 `raw_stitcher` 曾存在就宣称支持。
+
+---
+
+### P5 · 收敛公共 SDK，退出旧实现　`规模 M`
+
+工作项：新公共头集合（`include/pano/{core,kit,contracts}/`）+ C ABI + Swift / Python bindings + 文档；按 P0 清单迁出研究与证据；删除旧 `panostitchkit` target、64 个旧公共头与 `panostitchkit.hpp` umbrella；**不发布兼容 façade**。
+
+**出口门**：
+```sh
+git clean -xdf && cmake --preset release && cmake --build --preset release && git diff --exit-code   # 干净构建后工作树干净
+tools/dev/check-boundaries.sh --all
+tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用于带 sentinel 的 .work
+```
+旧路径不在生产依赖与安装包中；源目录只读构建通过；示例与指南只展示新接口。
+
+---
+
+## 4. 文件迁移映射（`src/` 121 个顶层文件 → 目标模块）
+
+| 现有文件组 | 目标归属 | 阶段 | 备注 |
+| --- | --- | --- | --- |
+| `math.cpp` `int128.hpp` `unorm16_half.cpp` | `modules/Core` | P1 | 接口重新设计，不搬旧签名 |
+| `status.hpp` `image.hpp` `image16.hpp` | `modules/Contracts` | P1 | 由 `ImageDescriptor` + `ImageSurface` 取代 |
+| `osv_frame_scheduler.cpp` `internal/bounded_channel.hpp` `parallel_for_rows.hpp` `internal/*worker*` `high_capacity_cpu_scope` | `modules/Runtime` | P1 | 帧序契约提升为一等职责 |
+| `oq101_main10_stitcher.*` | `Kit` + `Runtime` + `CameraProfile` + `recipes` | P2 | 按职责重新实现装配，**不复制成新的大 Session** |
+| `video_metadata.cpp` `dji_model_resource.cpp` `dji_studio_resources.cpp` | `plugins/cameras/dji/` | P2 | 机型语义在此转换一次 |
+| `pis_flow_ai*.cpp` `flow.cpp` `seam.cpp` `multiband.cpp` `nn_color.cpp` `sun_glare.cpp` `rgba16_flow.cpp` | `plugins/recipes/studio1211/` | P2 | 保留数值与资源契约 |
+| `compensation_*.cpp` `edge_*.cpp` `exposure.cpp` `mps_gaussian_portable.cpp` | `plugins/recipes/studio1211/photometric/` | P2 | 五个 `-ffp-contract=off` 源文件属性随迁 |
+| `projection.cpp` `pano_rect.cpp` `eis*.cpp` | `plugins/recipes/studio1211/geometry` + `stabilizing` | P2 | 全局稳定姿态直接交最终投影 |
+| `metal_gpu.cpp` `metal_p010.mm` `src/metal/` `*_metal.inc` | `platforms/providers/metal/` | P2 | 按 operation 拆 kernel 包 |
+| `video_toolbox_codec.mm` | `platforms/providers/apple-video/` | P2 | |
+| `pis_flow_ai_coreml*.{mm,cpp}` | `platforms/providers/coreml/` | P2 | |
+| `osv_demuxer_ffmpeg.cpp` `hevc_mp4_muxer_ffmpeg.cpp` `hevc_annexb.cpp` `hevc_configuration.cpp` `dng_metadata.cpp` | `plugins/containers/` + `plugins/sinks/` | P2 | 不承担设备编解码 |
+| `gpu_compute.cpp` `gpu_compute_gles.cpp` `gpu_stage_validation.cpp` `*_gles.inc` | `platforms/providers/opengl/` | P3 | |
+| `mpp_video_*.cpp` `rga_video.cpp` | `platforms/providers/rockchip-{mpp,rga}/` | P3 | codec 与 2D 图像能力分开 |
+| `internal/dma_buf_identity.hpp` `egl_display_lease.hpp` `dma_buf_image.hpp` | `platforms/interop/dmabuf-egl/` | P3 | |
+| `gpu_compute_cuda.cpp` `hw_video_codec_ffmpeg.cpp` | `platforms/providers/{cuda,vaapi}/` | P3.5 | 按实际覆盖迁入，不预建空壳 |
+| `high_precision_{pipeline,prepare,temporal,tensor}.cpp` `high_precision_*_coreml.mm` | `plugins/recipes/studio1211-highprecision/` | P4 | |
+| `traditional_compensation.cpp` | `plugins/recipes/traditional/` | P4 | |
+| `p010_bt709.cpp` | `platforms/providers/host/` ImageProcessing | P2 | |
+| **`pis_flow_ai_ab.cpp` `pis_flow_ab_sep.cpp` `raw_stitcher.cpp` `high_precision.cpp` `dji_eis_runtime.cpp`** | **`research/harness/dji-hosts/`** | **P0** | **默认不构建，仅作数值 oracle** |
+| `stitcher.cpp`（4,414 行） | 拆分：源码管线 → recipes；旧 Host 分支 → harness | P0 + P2 | |
+| `*_stub.cpp`（9 个） | 删除 | P1–P3 | 由能力协商取代（债务 B） |
+| `pis_flow_ab_sun_glare.cpp` | 待定：确认是自有实现还是 Host 包装后归位 | P0 清点 | |
+
+---
+
+## 5. 可自动化的边界检查（`tools/dev/`）
+
+每条规则在引入它的阶段就要能跑，而不是留到 P5：
+
+| 规则 | 内容 | 起始阶段 |
+| --- | --- | --- |
+| `no-dji-runtime` | 产品闭包不解析 `PanoPreview.full.bundle` / `ml_fis` / `DualStitcher` / `libdInfer`；安装包不含 DJI 二进制引用 | P0 |
+| `no-vendor-headers-in-core` | `Core/Contracts/PluginSDK/Platform/Runtime/Kit` 不出现 Metal / GL / EGL / CUDA / MPP / RKNN / DMA-BUF / FFmpeg 头，无 `#ifdef METAL` 之类平台宏 | P1 |
+| `no-glob-sources` | 无递归 GLOB 源文件；新增生产源必须显式改 target | P1 |
+| `clean-build` | 干净 checkout 构建后 `git diff --exit-code` 为空；禁止 in-source build；一次性输出只在 `.work/` | P1 |
+| `install-closure` | install manifest 不含 research / scratch / 原始 capture / 私有 Host | P0 |
+| `plan-explains-transfers` | 导出后 plan 报告的 host transfer / device copy 字节数与实测计数一致，禁止统一打印 `zero-copy=true` | P2 |
+| `experiment-lifecycle` | 每个维护中的 experiment 有问题、owner、复现命令、结论与保留级别 | P0 |
+
+---
+
+## 6. 相对架构文档的偏差（我们的决定）
+
+| 编号 | 决定 | 理由 |
+| --- | --- | --- |
+| **D-1** | C++20 随 P1 的新模块引入；旧 `panostitchkit` target 保持 C++17 直到 P5 删除 | 架构文档 ADR-001 未规定切换时机。同时升级语言与结构会让数值回归难以归因，且旧库要作为 oracle 一直保持可构建。 |
+| **D-2** | DJI Host 退出**提前到 P0**（架构文档放在 P5） | 两个理由：一是与项目「运行时不依赖 DJI 真实二进制」的约束直接冲突，不应在产品库里再存在半年；二是它们是当前唯一的对照 oracle，必须先转成 `research/harness` 里的显式工具，否则 P2 之后无法再做数值对照。 |
+| **D-3** | P3 只做 Rockchip；NVCodec / CUDA / VAAPI / V4L2 降为可选 P3.5 | 架构文档把它们并列在 P3。没有可验证设备时接入等于新增空壳，违背「不预建空壳」原则。平台隔离的证伪目标由 Rockchip 一套异构组合（NPU + 2D 硬件 + DMA-BUF + GLES + 硬件 codec）已经足够检验。 |
+| **D-4** | 音频策略按现状：Linux 已支持标准 2-byte AAC-LC 单/双声道包透传，**保留**；macOS 仍仅视频轨 | 架构文档写「首版保留当前视频轨导出范围」，但工作区实际已有 Linux 音轨透传（455 帧素材 427 个 AAC 包）。重构不得使已交付能力回退。 |
+| **D-5** | 已知的 7 组 Linux 数值差异在整个重构期保持**冻结记录**状态 | 修数值与改结构混在一起会让两者都无法验收。P2 完成后单独立项。 |
+
+---
+
+## 7. 待确认事项
+
+以下四项不阻塞 P0 启动，但需要在 P1 结束前定下来（架构文档 §17 也把它们列为「P0 根据素材与硬件确定」）：
+
+1. **`boundedError` 指标与阈值** —— 需要 P0 的实测基线之后确定，本文不编造数值。
+2. **设备内存预算上限** —— 8K RGBA16Float 单面 225 MiB；三张输出面即 675 MiB。峰值预算的硬上限按目标设备定。
+3. **性能目标的固定测试片段与原始证据保留期限**。
+4. **P3.5 是否启动** —— 取决于是否有可持续验证的 NVIDIA / VAAPI / V4L2 设备。
+
+---
+
+## 8. 一句话总结
+
+> 工程治理（§13 / §14）已完成大半，**真正未动的是架构本身**：一个 `panostitchkit` STATIC target、121 个平铺源文件、编译期整链后端开关、两套产品命令，以及仍在产品库里的 DJI Host 对照路径。
+> 先用 P0 锁住行为并清掉 DJI 二进制依赖，再用 P1 建立能在零硬件依赖下编译并通过契约测试的中立核心 —— 这两步的质量决定 P2–P4 是重构还是重写。
