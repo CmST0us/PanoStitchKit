@@ -141,6 +141,8 @@ psk_test(migration_overlap_statistics cpp Pano::HostProvider Pano::RecipeStudio1
 set_tests_properties(sdk.migration_overlap_statistics PROPERTIES LABELS "migration")
 psk_test(migration_flow_resample cpp Pano::HostProvider)
 set_tests_properties(sdk.migration_flow_resample PROPERTIES LABELS "migration")
+psk_test(migration_flow_temporal cpp Pano::HostProvider)
+set_tests_properties(sdk.migration_flow_temporal PROPERTIES LABELS "migration")
 psk_test(migration_compensation_alpha cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_compensation_alpha PROPERTIES LABELS "migration")
 psk_test(migration_compensation_gains cpp Pano::RecipeStudio1211)

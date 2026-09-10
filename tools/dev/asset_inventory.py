@@ -229,6 +229,13 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/exposure.cpp": "颜色转换、求解权重、增益求解与亮度边界 → "
                         "plugins/recipes/studio1211；直方图前置、块分析与"
                         "时域后处理待迁",
+    "src/pis_flow_ai_temporal_portable.cpp": "CPU 的 5x5 可分离滤波、边界接合"
+                                             "与有状态时域滤波 → "
+                                             "platforms/providers/host；GLES 路由"
+                                             "待迁（属 P3）",
+    "src/pis_flow_ai.cpp": "边界接合 processDjiPisFlowAiWrapEdges → "
+                           "platforms/providers/host；宿主编排、模型驱动与其余"
+                           "后处理待迁",
     "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
                                    "统计）→ platforms/providers/host；编排入口 "
                                    "analyzeEdgeImagesPortable 待迁，它依赖尚未"
