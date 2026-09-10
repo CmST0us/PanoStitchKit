@@ -150,6 +150,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/internal/eis_half_angle_math.hpp` `eis_heading_atan2.hpp` | `pano::recipes::studio1211` heading math | 半角正弦 40 万点扫描 + 域边界；atan2 覆盖四象限、等幅、零轴、指数缩放分支与 gap 分支，比较 double 位型（含 NaN payload）✅ |
 | `src/internal/nn_sha256.hpp` | `pano::Sha256` / `sha256` / `toHex` | 契约测试用 NIST 标准向量（正确性不靠"和旧实现一样"定义）；等价对照覆盖 0–200 字节全部长度 + 固定种子随机 + 百万字节 ✅ |
 | `src/internal/bounded_channel.hpp` | `pano::BoundedChannel` | 行为契约：FIFO、close 排空 vs cancel 丢弃、容量阻塞生产者、取消唤醒两侧、多生产者多消费者不丢项；重复运行 8 次确认稳定 ✅ |
+| `src/compensation_histogram.cpp` | `pano::recipes::studio1211` 直方图/块划分 | 4 种宽度 × 3 种块宽 × 4 种 alpha，含带初始化中心的分支；**密集等强度候选**（峰值排序没有坐标平局关键字）；平坦曲线的无峰分支。**这是七组冻结差异之一**（`compensation_curve`）✅ |
 | `src/compensation_gains.cpp` + 8 个补偿类型 | `pano::recipes::studio1211` 增益求解 | 随机扫描 400 轮 × 4 种块数，外加**显式构造的 11 条分支触发条件**（高峰值、窄分散、class 4、色度精修、均值比降权与改判、重叠无效的衰减与归一、弱有效约束、均值修正、class 0）——随机输入很难同时满足多个阈值。**这是七组冻结差异之一** ✅ |
 | `src/compensation_alpha.cpp` | `pano::recipes::studio1211` alpha 曲线 | 11 种高度 × 7 种 extent × 两组曲线参数 + shape 与指数端点的退化取值 + 六类非法参数。**这是七组冻结差异之一**，源文件内的 `#pragma clang fp contract(off)` 一并迁移 ✅ |
 | `src/eis_rotation.cpp` 的七个纯矩阵函数 | `pano::recipes::studio1211` EIS | 4000 组随机矩阵乘法与求逆 + 奇异/非有限矩阵；4000 组四元数；三轴旋转覆盖零角/直角/随机；缺省方向 2000 组（含双轴长度接近的选择分支）；微调与合成各 1000 组。比较 double 位型，**-0.0 与 +0.0 视为不同** ✅ |

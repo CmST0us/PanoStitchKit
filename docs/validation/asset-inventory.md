@@ -206,10 +206,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | — |
 | `pis_flow_ai_estimator.cpp` | 456 | ✓ | — |
 | `rgba16_flow.cpp` | 404 | ✓ | — |
-| `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, pis_flow_ai_warp |
+| `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute |
 | `flow.hpp` | 384 | ✓ | — |
-| `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, pis_flow_ai_warp |
+| `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband |
 | `pis_flow_ai_pipeline.hpp` | 192 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
@@ -408,12 +408,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 11 |
+| 已完整迁移 | 12 |
 | 部分迁移 | 4 |
-| 待迁移 | 134 |
+| 待迁移 | 133 |
 | 产品源码总行数 | 54,182 |
-| 待迁移行数 | 52,320 |
-| 完成度（按行） | 3.4% |
+| 待迁移行数 | 52,089 |
+| 完成度（按行） | 3.9% |
 
 ### 已迁移
 
@@ -421,6 +421,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | `src/compensation_alpha.cpp` | plugins/recipes/studio1211/src/compensation_alpha.cpp |
 | `src/compensation_gains.cpp` | plugins/recipes/studio1211/src/compensation_gains.cpp |
+| `src/compensation_histogram.cpp` | plugins/recipes/studio1211/src/compensation_histogram.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
