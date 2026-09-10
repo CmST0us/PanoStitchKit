@@ -1,9 +1,11 @@
 #include "panostitchkit/pis_flow_ai_pipeline.hpp"
 #include <cmath>
+#include "internal/stage_profile.hpp"
 namespace panostitchkit {
 Result<DjiAiFlowFrame> DjiAiFlowPostprocessor::process(
     const DjiAiPreparedImages& images, const DjiPisFlowAiModelOutput& model,
     std::size_t render_width, std::size_t render_height) {
+    internal::StageProfile profile;
     const auto w = images.motion[0].width, h = images.motion[0].height;
     if (w < 10 || h < 42 || w > 16384 || h > 16384 ||
         !render_width || !render_height || render_width > 16384 || render_height > 16384 ||
@@ -41,8 +43,10 @@ Result<DjiAiFlowFrame> DjiAiFlowPostprocessor::process(
             inputs[eye] = &resized[eye];
         }
     }
+    profile.mark("ai_post.validate_resize");
     auto masks = prepareDjiAiSeamMasks(images.seam[0].view(), images.seam[1].view(), w, h);
     if (!masks) return masks.status();
+    profile.mark("ai_post.masks");
     auto next_seam = seam_;
     auto result = next_seam.compute(
         {inputs[0]->values.data(), w, h, inputs[0]->row_stride},
@@ -50,12 +54,16 @@ Result<DjiAiFlowFrame> DjiAiFlowPostprocessor::process(
         {masks.value()[0].pixels.data(), w, h, w},
         {masks.value()[1].pixels.data(), w, h, w});
     if (!result) return result.status();
+    profile.mark("ai_post.seam");
     auto render = upscaleDjiAiSeamToBuffer(result.value().seam_y, render_width, render_height);
     if (!render) return render.status();
+    profile.mark("ai_post.upscale");
     auto filtered = temporal_.processBidirectional(images.motion[0].view(), images.motion[1].view(),
         *inputs[0], *inputs[1]);
     if (!filtered) { reset(); return filtered.status(); }
+    profile.mark("ai_post.temporal");
     auto finished = finishDjiAiFusedFlow(filtered.value());
+    profile.mark("ai_post.finish");
     // A downstream device failure invalidates both histories; callers can retry
     // as a new clip without keeping a half-advanced temporal state.
     if (!finished) { reset(); return finished.status(); }
