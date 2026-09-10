@@ -47,9 +47,10 @@ Metal bridge 测试仅在 Apple 上构建；Linux 的 GPU 回归使用 GLES 接�
 
 ## 工程整理验证（2026-09-10）
 
-- macOS arm64：从 Git 树导出的干净目录完成默认构建和安装；移动安装包、移走原
-  构建目录后，成功拼接 16 帧 7680×3840 HEVC Main10。SDK/CLI 测试 59 项通过、
-  3 项按平台跳过，另有安装迁移测试通过。
+- macOS arm64：Ninja 预设、Make 安装和 Xcode Debug/Release 均完成构建；
+  SDK/CLI/安装测试 60 项通过、3 项按平台跳过。Xcode 的两个配置均通过安装迁移
+  和外部 SDK 集成检查，移动后的 Release 包成功拼接 16 帧 7680×3840 HEVC Main10。
+  macOS 安装包使用包内 Core ML 模型，不依赖 Linux 转换模型目录。
 - Ubuntu 24.04 / RK3588：从临时 Git 仓库 clone 后执行 `git clean -xdf`，模型保留，
   默认配置可完成构建；整理后的 42 项 Linux 常规测试全部通过。
 - Linux 源码构建与移动后的安装包均完成同一 455 帧 OSV 的全片导出，3840×1920

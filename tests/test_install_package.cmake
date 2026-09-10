@@ -1,32 +1,49 @@
 # Integration check for an install tree that has moved since installation.
-set(stage "${BINARY_ROOT}/package-test")
+set(stage "${BINARY_ROOT}/package-test/${CONFIG}")
 file(REMOVE_RECURSE "${stage}")
-execute_process(COMMAND "${CMAKE_COMMAND}" --install "${BINARY_ROOT}" --prefix "${stage}/original"
+set(config_args)
+set(consumer_args "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${stage}/consumer/bin")
+if(CONFIG)
+    list(APPEND config_args --config "${CONFIG}")
+    string(TOUPPER "${CONFIG}" upper_config)
+    list(APPEND consumer_args "-DCMAKE_BUILD_TYPE=${CONFIG}"
+        "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_${upper_config}=${stage}/consumer/bin")
+endif()
+if(OSX_ARCHITECTURES)
+    list(APPEND consumer_args "-DCMAKE_OSX_ARCHITECTURES=${OSX_ARCHITECTURES}")
+endif()
+if(OSX_DEPLOYMENT_TARGET)
+    list(APPEND consumer_args "-DCMAKE_OSX_DEPLOYMENT_TARGET=${OSX_DEPLOYMENT_TARGET}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" --install "${BINARY_ROOT}" ${config_args} --prefix "${stage}/original"
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status EQUAL 0)
     message(FATAL_ERROR "SDK install failed: ${output}\n${error}")
 endif()
 file(RENAME "${stage}/original" "${stage}/relocated")
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${SOURCE_ROOT}/examples/sdk-consumer"
-    -B "${stage}/consumer" "-DCMAKE_PREFIX_PATH=${stage}/relocated"
+    -B "${stage}/consumer" -G "${GENERATOR}" "-DCMAKE_PREFIX_PATH=${stage}/relocated" ${consumer_args}
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status EQUAL 0)
     message(FATAL_ERROR "Installed SDK configure failed: ${output}\n${error}")
 endif()
-execute_process(COMMAND "${CMAKE_COMMAND}" --build "${stage}/consumer"
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${stage}/consumer" ${config_args}
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status EQUAL 0)
     message(FATAL_ERROR "Installed SDK link failed: ${output}\n${error}")
 endif()
-execute_process(COMMAND "${stage}/consumer/sdk-consumer"
+execute_process(COMMAND "${stage}/consumer/bin/sdk-consumer"
     WORKING_DIRECTORY "${stage}" RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
-if(NOT status EQUAL 0 OR NOT output MATCHES "package-test/relocated/share/PanoStitchKit")
+set(expected "resources=${stage}/relocated/${INSTALL_DATADIR}/PanoStitchKit/1.2.11-build28782")
+string(FIND "${output}" "${expected}" resource_position)
+if(NOT status EQUAL 0 OR resource_position EQUAL -1)
     message(FATAL_ERROR "Consumer did not resolve relocated resources: ${output}\n${error}")
 endif()
-if(EXISTS "${stage}/relocated/bin/pano-stitch")
-    execute_process(COMMAND "${stage}/relocated/bin/pano-stitch" --check-resources
+if(EXISTS "${stage}/relocated/${INSTALL_BINDIR}/pano-stitch")
+    execute_process(COMMAND "${stage}/relocated/${INSTALL_BINDIR}/pano-stitch" --check-resources
         WORKING_DIRECTORY "${stage}" RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
-    if(NOT status EQUAL 0 OR NOT output MATCHES "package-test/relocated/share/PanoStitchKit")
+    string(FIND "${output}" "${expected}" resource_position)
+    if(NOT status EQUAL 0 OR resource_position EQUAL -1)
         message(FATAL_ERROR "CLI did not resolve relocated resources: ${output}\n${error}")
     endif()
 endif()

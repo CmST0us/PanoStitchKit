@@ -8,8 +8,10 @@ cmake --build --preset release --parallel 4
 python3 examples/stitch-tui/stitch.py input.OSV output.mp4
 ```
 
-自动寻找 `build/release`、`build/linux-rk3588`、`build/macos`、`build/dev` 下的
-`bin/pano-stitch`，然后查找 PATH 中的安装命令。可用 `--binary PATH` 显式指定。
+优先寻找当前平台的 `build/macos/bin/pano-stitch` 或
+`build/linux-rk3588/bin/pano-stitch`，再查找 `build/release`、`build/dev`。
+macOS 还支持 `build/macos-dev` 及 `build/macos-xcode/bin/{Release,Debug}`，
+最后查找 PATH 中的安装命令。可用 `--binary PATH` 显式指定。
 `--frames 16` 导出前 16 帧，`--no-tui` 使用文本日志，`--overwrite` 仅在成功后替换输出。
 
 Linux 正式命令自动选取仓库/安装包中的 FP16 模型。指定其他模型时使用

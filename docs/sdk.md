@@ -11,8 +11,11 @@ target_link_libraries(my_stitcher PRIVATE PanoStitchKit::panostitchkit)
 ```
 
 `PanoStitchKit_RESOURCE_ROOT` 指向安装目录内的算法数据，
-`PanoStitchKit_MODEL_ROOT` 指向转换模型目录，`PanoStitchKit_RKNN_MODEL` 指向
-普通 FP16 RKNN 文件。把这些路径通过应用配置传给 SDK。
+`PanoStitchKit_COREML_MODEL` 指向普通 Core ML 模型资源目录；其中的编码文件由
+SDK 资源加载器处理，macOS 调用方仍将 `PanoStitchKit_RESOURCE_ROOT` 传给 SDK。
+Linux 的 `PanoStitchKit_MODEL_ROOT` 指向转换模型目录，`PanoStitchKit_RKNN_MODEL`
+指向普通 FP16 RKNN 文件；这两个 Linux 路径在 macOS 包中为空。
+`PanoStitchKit_PLATFORM` 表示所构建的平台。把所需路径通过应用配置传给 SDK。
 它们由当前安装位置计算，不引用原构建者的源码或 `build/`。
 
 [最小 CMake 消费者](../examples/sdk-consumer/) 会链接 SDK 并检查资源配置。

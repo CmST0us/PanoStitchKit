@@ -10,16 +10,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--header', type=Path)
+    parser.add_argument('--air-as', type=Path, help='Assembler selected by the macOS CMake toolchain')
+    parser.add_argument('--metallib', type=Path, help='Linker selected by the macOS CMake toolchain')
     args = parser.parse_args()
+    assembler = [str(args.air_as)] if args.air_as else ['xcrun', '--sdk', 'macosx', 'air-as']
+    linker = [str(args.metallib)] if args.metallib else ['xcrun', '--sdk', 'macosx', 'metallib']
     sources = Path(__file__).resolve().parent.parent / 'src' / 'metal'
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='psk-global-air-') as temp:
         objects = []
         for stage in ('vertex', 'fragment'):
             obj = Path(temp) / (stage + '.air')
-            subprocess.run(['xcrun', 'air-as', str(sources / ('global_rotation_' + stage + '.air.ll')), '-o', str(obj)], check=True)
+            subprocess.run([*assembler, str(sources / ('global_rotation_' + stage + '.air.ll')), '-o', str(obj)], check=True)
             objects.append(str(obj))
-        subprocess.run(['xcrun', 'metallib', *objects, '-o', str(args.output.resolve())], check=True)
+        subprocess.run([*linker, *objects, '-o', str(args.output.resolve())], check=True)
 
     if args.header:
         data = args.output.read_bytes()

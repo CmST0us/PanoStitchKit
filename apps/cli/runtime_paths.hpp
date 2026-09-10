@@ -47,7 +47,13 @@ inline int checkResources() {
     auto result = panostitchkit::resolveDjiStudio1145Resources(resourceRoot());
     if (!result) throw std::runtime_error(result.status().message);
     std::cout << "resources=" << result.value().root << '\n';
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+    const auto coreml_model = std::filesystem::path(result.value().ai_model_root) /
+                              "abc023476389def0.mlmodelc";
+    if (!std::filesystem::is_directory(coreml_model))
+        throw std::runtime_error("Missing Core ML model: " + coreml_model.string());
+    std::cout << "coreml_model=" << coreml_model.string() << '\n';
+#else
     if (!std::filesystem::is_regular_file(rknnModel()))
         throw std::runtime_error("Missing RKNN model: " + rknnModel());
     std::cout << "rknn_model=" << rknnModel() << '\n';

@@ -18,10 +18,31 @@
     },
     {
       "name": "macos",
+      "displayName": "macOS Apple Silicon SDK and CLI",
       "inherits": "release",
       "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
         "PANOSTITCHKIT_PLATFORM": "macos",
         "PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP": false
+      }
+    },
+    {
+      "name": "macos-dev",
+      "displayName": "macOS SDK, CLI and regression tests",
+      "inherits": "macos",
+      "cacheVariables": {
+        "PANOSTITCHKIT_BUILD_TESTS": true
+      }
+    },
+    {
+      "name": "macos-xcode",
+      "displayName": "macOS Xcode project",
+      "inherits": "macos",
+      "generator": "Xcode",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": null,
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
+        "CMAKE_XCODE_GENERATE_SCHEME": true
       }
     },
     {
@@ -59,6 +80,15 @@
       "configurePreset": "macos"
     },
     {
+      "name": "macos-dev",
+      "configurePreset": "macos-dev"
+    },
+    {
+      "name": "macos-xcode",
+      "configurePreset": "macos-xcode",
+      "configuration": "Release"
+    },
+    {
       "name": "linux-rk3588",
       "configurePreset": "linux-rk3588"
     },
@@ -72,6 +102,13 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "macos-dev",
+      "configurePreset": "macos-dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
     {
       "name": "dev",
       "configurePreset": "dev",

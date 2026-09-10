@@ -28,6 +28,9 @@ build/release/bin/pano-stitch input.OSV output.mp4
 也可显式使用 `macos`、`linux-rk3588`，输出位于 `build/<preset>/bin/`。
 只导出开头若干帧时添加 `--frames 16`；macOS 高精度模式添加 `--high-precision`。
 `make` 使用同一套 CMake 构建定义。
+macOS 也可直接 `make macos`、`make macos-install`；若使用 Xcode，执行
+`cmake --preset macos-xcode` 后打开 `build/macos-xcode/PanoStitchKit.xcodeproj`，
+详见 [macOS 构建与安装](docs/build.md#macos-arm64)。
 
 ## 安装与 SDK 集成
 
