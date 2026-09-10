@@ -359,6 +359,11 @@ Main10 输出或音频；详细数值见 [性能记录](rock5b-performance-hando
 默认关闭，样片相对逐像素投影 PSNR 为 47.02 dB；要求 float32 纹理线性
 过滤支持。完整命令和限制见 [旋转网格说明](rock5b-performance-handoff.md#可选自适应旋转网格2026-09-10-续做)。
 
+组合配置另可通过 `PSK_DMA_SPLIT_ESTIMATION=1` 重叠 NN 推理与 CPU 后处理，
+保持成片 hash，默认关闭。RKNN/GPU 输入加 rotation grid 16 的四轮均值
+为 9.934 秒，TUI 10.082 秒，仍未实时；MNN 完整导出也验证 hash 不变。
+适用范围及最新命令见 [NN 调度说明](rock5b-performance-handoff.md#可选-nn-推理与后处理重叠2026-09-10-续做)。
+
 手动合成验证不需要素材、模型或 NumPy：
 
 ```sh

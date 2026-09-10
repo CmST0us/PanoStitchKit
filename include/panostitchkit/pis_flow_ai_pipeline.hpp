@@ -8,6 +8,7 @@
 #include "panostitchkit/gpu_compute.hpp"
 #include <functional>
 namespace panostitchkit {
+namespace internal { struct AiEstimatorStages; }
 struct DjiAiFlowFrame {
     FlowField flow;
     DynamicSeamResult seam;
@@ -61,7 +62,11 @@ public:
     std::size_t frameCount() const noexcept { return postprocessor_.frameCount(); }
 private:
     friend class DjiAiOverlapStitcher;
+    friend struct internal::AiEstimatorStages;
     Result<DjiAiFlowFrame> processPrepared(const DjiAiPreparedImages& images,std::size_t width,std::size_t height,PixelFormat format);
+    Result<DjiPisFlowAiCoreMlOutput> predictPrepared(const DjiAiPreparedImages&);
+    Result<DjiAiFlowFrame> finishPrepared(const DjiAiPreparedImages&,const DjiPisFlowAiCoreMlOutput&,
+        std::size_t width,std::size_t height,PixelFormat format);
     DjiPisFlowAiCoreMlModel model_;
     DjiAiFlowPostprocessor postprocessor_;
     std::size_t flow_width_ = 0, flow_height_ = 0;
@@ -171,6 +176,8 @@ public:
     bool ready() const noexcept {return estimator_.ready() && compensation_.ready();}
     std::size_t frameCount() const noexcept {return compensation_.frameCount();}
 private:
+    friend struct internal::AiEstimatorStages;
+    Status validatePrepared(const DjiAiPreparedImages&,bool check_history) const;
     Result<DjiAiStitchedOverlap> processMetal(const MetalBgra8UnormFrame& first,const MetalBgra8UnormFrame& second,bool use_lsc,MetalBgra8UnormFrame* output);
     DjiAiFlowEstimator estimator_;
     DjiAiCompensationAnalyzer compensation_;

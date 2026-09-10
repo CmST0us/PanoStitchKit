@@ -4,8 +4,9 @@
 再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
 
 最新可选配置为 AFBC、直接 mesh、异步 GPU、RKNN FP16 GPU 输入、两项 GPU
-补偿统计、两帧预取、补偿 CPU 能力偏好、MPP RGBA 直入和 16 像素旋转网格。
-同份 9.1 秒完整素材三轮平均 **10.078 秒**，TUI 为 **10.222 秒**，尚未实时。
+补偿统计、两帧预取、补偿 CPU 能力偏好、MPP RGBA 直入、16 像素旋转网格，
+以及独立 NN 推理/后处理调度。同份 9.1 秒完整素材四轮平均 **9.934 秒**，
+TUI 为 **10.082 秒**，尚未实时。拆分调度默认关闭，本轮成片 hash 不变。
 旋转网格是有误差的近似，与逐像素投影的整片 PSNR 为 47.02 dB，默认关闭。
 RGBA 直入与原 RGA 色彩转换有舍入差异，默认关闭；预取深度和 CPU 偏好仍需显式启用。
 AFBC 与快速投影仍是实验选项，
@@ -1633,3 +1634,83 @@ NV12 编码输出分支各通过 50 帧兼容性导出。这两项只检查元�
 已有构建目标，未新增独立探针二进制。两端保留小体积日志与
 `build/benchmarks/rotation-grid-summary.json`，记录命令、环境、计时、PSNR、
 hash 和清理结果；原始 OSV、模型、资源及代表成片继续保留。
+
+## 可选 NN 推理与后处理重叠（2026-09-10 续做）
+
+`PSK_DMA_SPLIT_ESTIMATION=1` 将模型推理与模型输出解码/时域后处理分到两个
+稳定工作线程。下一帧模型推理可与当前帧后处理重叠；每个线程内部仍逐帧
+串行，seam 和 temporal 更新顺序不变。模型线程只访问模型及不可变几何，
+不读取时域状态或帧计数。默认 0，SDK 和 CLI 均只接受 0/1；要求普通 source
+AI、resident GLES 和 DMA 路径。CLI 启动日志记录实际选择，非法配置在创建
+输出前拒绝。没有新增公共处理 API，也没有改变公共对象的数据成员布局。
+
+原准备图像通过不可变 shared carrier 被两个阶段保活，使用已有至多三帧
+输入上限；没有无限推理队列或新增 GPU 图像池。后处理任务持有并消费对应
+预测 future。正常、失败和异常路径的 pending 析构先等待，重置/析构依次
+join 后处理与预测工作线程，再释放模型、temporal、几何和 GPU 状态。
+原同步 `estimatePrepared` 复用同样两个内部步骤，仍同步返回。
+
+完整 455 帧、3840×1920、50 fps、9.1 秒、seam 960，RKNN FP16 core mask 7、
+AFBC、GPU 模型输入、两帧预取、异步 GPU、两项 GPU 补偿统计、CPU 能力偏好、
+MPP RGBA 编码和 rotation grid 16 均相同，仅改变此调度开关。两次交错序列
+共四组对照：
+
+| 调度 | 第一次（秒） | 第二次（秒） | 第三次（秒） | 第四次（秒） | 平均（秒） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原模型/后处理同线程 | 10.069136 | 10.036420 | 10.086651 | 10.067008 | 10.064804 |
+| 独立模型推理线程 | 9.932958 | 9.909959 | 9.972913 | 9.921230 | 9.934265 |
+
+整片墙钟减少约 **1.3%**，最终 TUI **10.081864 秒**。所有完整输出保持
+`7198aa227746208824d2bf4b5b5db588b1df30da0ae141625f877ed33e4e1cfe`，
+与上一阶段已完整解码的网格成片一致。本项没有新增近似或改变 NN 数值，
+但组合中已有 AFBC、快速投影及 MPP 色彩舍入差异；不能据此宣称原版 1:1。
+仍是 Main8、仅视频，实时目标、Main10 输出和音频未完成，也未用 60 秒素材实测。
+
+50 帧非串行 profile 丢弃前四帧后，等待估计的热均值从 1.230 降到
+0.282 ms；模型调用墙钟约 12.535/12.453 ms，后处理约 5.880/6.301 ms。
+调度改善等待而非加快模型计算，阶段时间相互重叠，不能累加成整片收益。
+普通 CPU 模型输入的 50 帧为 1.628916/1.629437 秒，没有速度收益；
+因此此开关保持显式选择，不作为通用默认。
+
+关闭旋转网格的完整兼容检查有一次拆分调度为 **11.743156 秒**。随后交错
+复测原调度 **10.531208、10.754208 秒**，拆分 **10.528375、10.536931 秒**，
+均保持 `c527b251...9f9ac2`。最初偏慢没有稳定复现，原因尚未确定；不把这组
+数据归为已确认的提速，也不将 grid 16 的四轮收益推广到逐像素投影。
+
+MNN CPU 的 `ordinary-export-fused.mnn` 完整导出对照为 **21.738997 秒**，
+拆分为 **21.681407 秒**，差距不足以确认整片提速；两份完整 hash 都是
+`71bb8baa7aa39d2ca8bef1241cae33f4e9cb584e57811af45deef5ae0d06b43a`。
+50 帧对照也一致。此处验证同一 MNN 后端在调度变化前后的成片一致性，
+不是 MNN 与 RKNN 或 DJI 原版的数值对齐。
+
+板上最新显式 TUI 配置：
+
+```sh
+PSK_DMA_SPLIT_ESTIMATION=1 PSK_DMA_ROTATION_GRID=16 PSK_MPP_RGBA_INPUT=1 \
+  PSK_DMA_AI_LOOKAHEAD=2 PSK_CPST_BIG_CPU=1 \
+  PSK_RKNN_GPU_INPUT=1 PSK_RKNN_NATIVE_INPUT=0 \
+  PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
+  python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+新隔离测试 `pano_test_gles_resident_images --split-estimation-only --rknn-model
+build/ordinary-fp16.rknn` 生成三帧输入，要求第二帧预测在第一帧后处理之前
+完成，验证预测独立于时域推进。三帧 flow、seam cost、seam 行与原同步入口
+完全一致；非法准备图、损坏模型输出、拒绝后恢复、重置及重新使用同步入口
+也通过。真实 MPP 验证 NV15/CPU 输入/同步与 AFBC/GPU 输入/异步两组：
+公告身份、三帧顺序排空、下一帧准备错误、失败后 pending 释放、reset、
+析构、未消费结果和重放均通过。
+
+Linux 与 Mac SDK 构建通过，两端各四项 CTest 通过（serial worker、portable
+temporal、stitcher，以及 Linux GPU compute / Mac AI pipeline）。串行 DMA、
+NV15 输入、NV12 编码及关闭旋转网格的兼容性导出保持各自已有 hash。
+独立新用例不关闭已有 Mesa 默认缓存完整组合问题。测量参数、日志、hash、
+线程诊断与清理记录保留在两端 `build/benchmarks/split-estimation-summary.json`。
+
+本轮 **28 份测速视频、747,844,100 字节**均由基准工具自动清理，失败配置
+检查未创建输出。没有遗留 `.work-*` 或 `.panostitch-*`，没有新增临时驱动
+脚本或独立探针目标。只保留小体积日志、指标和现有测试程序；原 OSV、
+FP16/INT8/ONNX/MNN 模型、资源和代表成片保留。两项录屏服务仍运行，
+没有修改系统频率或驱动。

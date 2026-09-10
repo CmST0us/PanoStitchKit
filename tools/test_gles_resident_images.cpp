@@ -12,9 +12,12 @@
 #include "../src/internal/compensation_color_portable.hpp"
 #include "../src/internal/edge_light_portable.hpp"
 #include "../src/internal/gpu_image_processing.hpp"
+#include "../src/internal/ai_estimator_stages.hpp"
+#include "../src/internal/serial_worker.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -686,6 +689,72 @@ struct EnvironmentScope {
     }
     ~EnvironmentScope(){if(existed)setenv(name.c_str(),saved.c_str(),1);else unsetenv(name.c_str());}
 };
+void splitEstimation(const std::string& model) {
+    EnvironmentScope inputMode("PSK_RKNN_GPU_INPUT","0");
+    EnvironmentScope nativeMode("PSK_RKNN_NATIVE_INPUT","0");
+    DjiAiOverlapStitcher reference,split;
+    for(auto* s:{&reference,&split})
+        check(s->initialize(model,DjiCoreMlComputeUnits::all,480,48,width,rows,2,0,DjiAiInferenceBackend::rknn_fp16));
+    std::array<DjiAiPreparedImages,3> inputs;
+    for(unsigned frame=0;frame<inputs.size();++frame)for(unsigned eye=0;eye<2;++eye){
+        auto fill=[&](unsigned w,unsigned h){
+            auto image=take(Image::allocate(w,h,PixelFormat::bgra8));
+            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+                auto* pixel=image.pixels.data()+y*image.row_stride+x*4;
+                pixel[0]=(x*3+y+frame*17+eye*7)%256;
+                pixel[1]=(x+y*2+frame*11)%256;pixel[2]=(y*3+x+eye*13)%256;
+                pixel[3]=x<10+frame*3 || x>w-15-eye*3?0:255;
+            }
+            return image;
+        };
+        inputs[frame].model[eye]=fill(960,96);
+        inputs[frame].motion[eye]=fill(480,48);
+        inputs[frame].seam[eye]=fill(480,48);
+    }
+    std::array<DjiAiFlowFrame,3> expected;
+    for(unsigned frame=0;frame<inputs.size();++frame)expected[frame]=take(reference.estimatePrepared(inputs[frame]));
+    auto equal=[&](unsigned frame,const DjiAiFlowFrame& actual){
+        const auto& e=expected[frame];
+        require(actual.flow.width==e.flow.width && actual.flow.height==e.flow.height &&
+            actual.flow.row_stride==e.flow.row_stride && actual.flow.values==e.flow.values &&
+            actual.render_seam==e.render_seam && actual.seam.seam_y==e.seam.seam_y &&
+            actual.seam.cost==e.seam.cost,"Split prediction/postprocessing changed ordered flow or seam");
+    };
+    using Stages=internal::AiEstimatorStages;
+    {
+        internal::SerialWorker prediction,post;
+        std::promise<void> secondPredictionDone;auto ahead=secondPredictionDone.get_future().share();
+        std::vector<internal::Pending<Result<DjiAiFlowFrame>>> completed;
+        for(unsigned frame=0;frame<inputs.size();++frame){
+            auto predicted=prediction.submit([&,frame]{
+                internal::ScopedGpuImageProcessing fast;
+                auto result=Stages::predict(split,inputs[frame]);
+                if(frame==1)secondPredictionDone.set_value();
+                return result;
+            });
+            completed.push_back(post.submit([&,frame,predicted=std::move(predicted)]() mutable -> Result<DjiAiFlowFrame> {
+                internal::ScopedGpuImageProcessing fast;
+                auto result=predicted.get();if(!result)return result.status();
+                // Prediction must be able to advance before temporal frame 0.
+                if(frame==0)require(ahead.wait_for(std::chrono::seconds(10))==std::future_status::ready,
+                    "Next inference could not advance independently of postprocessing");
+                return Stages::finish(split,inputs[frame],result.value());
+            }));
+        }
+        for(unsigned frame=0;frame<completed.size();++frame)equal(frame,take(completed[frame].get()));
+    }
+    split.resetTemporalState();
+    auto malformed=inputs[0];malformed.seam[0].width=0;
+    auto rejected=Stages::predict(split,malformed);
+    require(!rejected && rejected.status().code==ErrorCode::invalid_argument,"Split prediction accepted malformed images");
+    const auto predicted=take(Stages::predict(split,inputs[0]));
+    auto broken=predicted;broken.half_bits[0].pop_back();
+    require(!Stages::finish(split,inputs[0],broken),"Split postprocessing accepted malformed model output");
+    equal(0,take(Stages::finish(split,inputs[0],predicted)));
+    split.resetTemporalState();
+    for(unsigned frame=0;frame<inputs.size();++frame)equal(frame,take(split.estimatePrepared(inputs[frame])));
+    std::cout<<"passed=split_estimation_three_ordered_frames_exact_ahead_prediction_invalid_inputs_reset_combined_replay\n";
+}
 void callbackLifecycle(const std::string& model,const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask,
     const std::array<const MappedDma*,2>& masters,const std::array<const MappedDma*,2>& slaves) {
     GpuComputeSession session,reference;initialize(session);initialize(reference);
@@ -1392,10 +1461,11 @@ void nativeModelInput(const std::string& file) {
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false,nativeInputOnly=false,rotationOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false,nativeInputOnly=false,rotationOnly=false,estimationOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
-        if(option=="--rotation-grid-only")rotationOnly=true;
+        if(option=="--split-estimation-only")estimationOnly=true;
+        else if(option=="--rotation-grid-only")rotationOnly=true;
         else if(option=="--native-input-only")nativeInputOnly=true;
         else if(option=="--callback-only")callbackOnly=true;
         else if(option=="--alpha-only")alphaOnly=true;
@@ -1403,7 +1473,7 @@ int main(int argc,char** argv) try {
         else if(option=="--edge-statistics-only")edgeOnly=true;
         else if(option=="--ordinary-statistics-only")ordinaryOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only | --native-input-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only | --rotation-grid-only");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only | --native-input-only | --split-estimation-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only | --rotation-grid-only");
     }
     require(!nativeInputOnly || (!model.empty() && !callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && !ordinaryOnly),"--native-input-only requires only --rknn-model");
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
@@ -1412,7 +1482,9 @@ int main(int argc,char** argv) try {
     require(!edgeOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && model.empty()),"--edge-statistics-only cannot be combined with other options");
     require(!ordinaryOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && model.empty()),"--ordinary-statistics-only cannot be combined with other options");
     require(!rotationOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && !ordinaryOnly && !nativeInputOnly && model.empty()),"--rotation-grid-only cannot be combined with other options");
+    require(!estimationOnly || (!model.empty() && !callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && !ordinaryOnly && !nativeInputOnly && !rotationOnly),"--split-estimation-only requires only --rknn-model");
     internal::ScopedGpuImageProcessing fast;
+    if(estimationOnly){splitEstimation(model);return 0;}
     if(rotationOnly){rotationGrid();return 0;}
     if(nativeInputOnly){nativeModelInput(model);return 0;}
     if(ordinaryOnly){residentOrdinaryStatistics();return 0;}

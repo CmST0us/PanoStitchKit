@@ -8,6 +8,7 @@
 #include "internal/ai_gpu_overlap.hpp"
 #include "internal/ai_prepare_gpu.hpp"
 #include "internal/high_capacity_cpu_scope.hpp"
+#include "internal/ai_estimator_stages.hpp"
 #if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
 #include <iostream>
 namespace {
@@ -58,9 +59,13 @@ Result<DjiAiFlowFrame> DjiAiFlowEstimator::process(ConstImageView first, ConstIm
     return processPrepared(prepared.value(),first.width,first.height,first.format);
 }
 Result<DjiAiFlowFrame> DjiAiFlowEstimator::processPrepared(const DjiAiPreparedImages& prepared,std::size_t width,std::size_t height,PixelFormat format) {
+    auto predicted=predictPrepared(prepared);if(!predicted)return predicted.status();
+    return finishPrepared(prepared,predicted.value(),width,height,format);
+}
+Result<DjiPisFlowAiCoreMlOutput> DjiAiFlowEstimator::predictPrepared(const DjiAiPreparedImages& prepared) {
     internal::StageProfile profile;
 #if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
-    std::cerr<<"estimator="<<this<<" frame="<<frameCount()<<std::endl;
+    std::cerr<<"estimator="<<this<<std::endl;
     for(unsigned eye=0;eye<2;++eye){
         traceEstimator("prepared_model",prepared.model[eye].pixels);
         traceEstimator("prepared_motion",prepared.motion[eye].pixels);
@@ -74,7 +79,12 @@ Result<DjiAiFlowFrame> DjiAiFlowEstimator::processPrepared(const DjiAiPreparedIm
     for(const auto& values:predicted.value().half_bits)traceEstimator("nn_half",values);
 #endif
     profile.mark("ai_model");
-    auto decoded = decodeDjiPisFlowAiCoreMlOutput(predicted.value());
+    return predicted;
+}
+Result<DjiAiFlowFrame> DjiAiFlowEstimator::finishPrepared(const DjiAiPreparedImages& prepared,
+    const DjiPisFlowAiCoreMlOutput& predicted,std::size_t width,std::size_t height,PixelFormat format) {
+    internal::StageProfile profile;
+    auto decoded = decodeDjiPisFlowAiCoreMlOutput(predicted);
     if (!decoded) return decoded.status();
 #if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
     traceEstimator("decoded_first",decoded.value().first_to_second.values);
@@ -164,10 +174,15 @@ Result<DjiAiModelDmaInput> DjiAiOverlapStitcher::acquireModelDmaInput(){
  return estimator_.model_.acquireDmaInput();
 }
 Result<DjiAiFlowFrame> DjiAiOverlapStitcher::estimatePrepared(const DjiAiPreparedImages& images){
+ auto status=validatePrepared(images,true);if(!status)return status;
+ if(!estimator_.ready())return Status::error(ErrorCode::invalid_argument,"AI estimator is not initialized");
+ return estimator_.processPrepared(images,render_width_,render_height_,PixelFormat::bgra8);
+}
+Status DjiAiOverlapStitcher::validatePrepared(const DjiAiPreparedImages& images,bool check_history) const {
  // Do not read compensation state: renderEstimate for the previous frame may
  // be running concurrently. Geometry remains immutable until both stages join.
- if(!estimator_.ready() || !render_width_ || !render_height_ ||
-    (estimator_.input_width_ && (estimator_.input_width_!=render_width_ ||
+ if(!render_width_ || !render_height_ ||
+    (check_history && estimator_.input_width_ && (estimator_.input_width_!=render_width_ ||
      estimator_.input_height_!=render_height_ || estimator_.input_format_!=PixelFormat::bgra8)))
   return Status::error(ErrorCode::invalid_argument,"Invalid prepared AI estimator state or clip geometry");
  const auto valid=[](const Image& image,std::size_t width,std::size_t height){
@@ -181,7 +196,18 @@ Result<DjiAiFlowFrame> DjiAiOverlapStitcher::estimatePrepared(const DjiAiPrepare
      !valid(images.motion[eye],flow_width_,flow_height_))
    return Status::error(ErrorCode::invalid_argument,"Prepared AI images differ from the initialized BGRA8 geometry");
  }
- return estimator_.processPrepared(images,render_width_,render_height_,PixelFormat::bgra8);
+ return Status::success();
+}
+Result<DjiPisFlowAiCoreMlOutput> internal::AiEstimatorStages::predict(
+ DjiAiOverlapStitcher& s,const DjiAiPreparedImages& images){
+ auto status=s.validatePrepared(images,false);if(!status)return status;
+ if(!s.estimator_.ready())return Status::error(ErrorCode::invalid_argument,"AI estimator is not initialized");
+ return s.estimator_.predictPrepared(images);
+}
+Result<DjiAiFlowFrame> internal::AiEstimatorStages::finish(
+ DjiAiOverlapStitcher& s,const DjiAiPreparedImages& images,const DjiPisFlowAiCoreMlOutput& prediction){
+ auto status=s.validatePrepared(images,true);if(!status)return status;
+ return s.estimator_.finishPrepared(images,prediction,s.render_width_,s.render_height_,PixelFormat::bgra8);
 }
 Result<DjiAiStitchedOverlap> DjiAiOverlapStitcher::renderEstimate(
  ConstImageView first,ConstImageView second,DjiAiFlowFrame estimate,bool use_lsc){
