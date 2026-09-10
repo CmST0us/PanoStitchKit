@@ -457,7 +457,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
-| `src/video_metadata.cpp` | ISO BMFF 容器层（盒子遍历、样本表、样本定位）→ plugins/containers/isobmff；djmd 的 proto 解码、机型 schema 与姿态采样待迁 |
+| `src/video_metadata.cpp` | ISO BMFF 容器层 → plugins/containers/isobmff；protobuf 线格式解码 → modules/Core 的 pano::wire；djmd 的机型 schema 与姿态采样待迁 |
 
 ### 待迁移的前 20 大文件
 
