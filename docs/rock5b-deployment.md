@@ -44,6 +44,12 @@ CPU 读回和打包，运动/接缝小图及模型输出仍供 CPU 算法使用�
 排空、公告身份、第二帧准备错误、失败/reset/析构和重放均已验证，详见
 [最新性能记录](rock5b-performance-handoff.md#两帧预取与补偿计算重叠2026-09-10-续做)。
 
+最新可选 `PSK_MPP_RGBA_INPUT=1` 让 GLES RGBA DMA 输出直接进入 MPP，
+省去输出 RGA 和三块 NV12 缓冲。三轮完整导出平均 **10.545 秒**，同轮原
+编码输入平均 10.682 秒；TUI **10.734 秒**，仍未实时。MPP 与 RGA 的色彩
+转换舍入不同，完整成片对比 PSNR 46.82 dB、hash 不同，默认继续用 NV12。
+输入契约、显式 TUI 命令及验证方式见 [MPP RGBA 说明](linux-mpp.md#可选-rgba-dma-编码输入2026-09-10)。
+
 ### 历史基线：GPU 图像常驻与 DMA 分配复用
 
 完整 TUI 导出 `/home/flange/test-ai-allocation-full.mp4`：**18.030 秒**，

@@ -3,7 +3,6 @@ import argparse
 import hashlib
 import json
 import subprocess
-import numpy as np
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('bitstream')
 p.add_argument('--mp4',action='store_true',help='Also require exact SDK MP4 packet timing')
@@ -21,18 +20,22 @@ if (s.get('codec_name'),s.get('profile'),s.get('pix_fmt'),s.get('width'),
 raw=subprocess.check_output(['ffmpeg','-v','error','-xerror','-i',a.bitstream,
                              '-f','rawvideo','-pix_fmt','yuv420p','-'])
 if len(raw)!=30*128*128*3//2:raise ValueError('Decoded byte count mismatch')
-frames=np.frombuffer(raw,'u1').reshape(30,128*128*3//2)
-y=frames[:,:128*128].reshape(30,128,128).astype('i2')
-expected=np.stack([np.broadcast_to(16+(np.arange(128)+i*7)%220,(128,128))
-                   for i in range(30)])
-error=abs(y-expected)
-chroma=abs(frames[:,128*128:].astype('i2')-128)
+frame_bytes=128*128*3//2
+frames=[memoryview(raw)[i*frame_bytes:(i+1)*frame_bytes] for i in range(30)]
+error_sum=error_max=chroma_max=0
+for index,frame in enumerate(frames):
+    for pixel in range(128*128):
+        error=abs(frame[pixel]-(16+(pixel%128+index*7)%220))
+        error_sum+=error
+        error_max=max(error_max,error)
+    chroma_max=max(chroma_max,max(abs(value-128) for value in frame[128*128:]))
+error_mean=error_sum/(30*128*128)
 unique=len({hashlib.sha256(frame).digest() for frame in frames})
-print('frames=30 unique_frames=',unique,'luma_mean_abs=',float(error.mean()),
-      'luma_max_abs=',int(error.max()),'chroma_max_abs=',int(chroma.max()))
+print('frames=30 unique_frames=',unique,'luma_mean_abs=',error_mean,
+      'luma_max_abs=',error_max,'chroma_max_abs=',chroma_max)
 # Content gates for this simple fixed-QP moving gradient, not a general codec
 # quality metric and not an exact/lossless codec comparison.
-if unique!=30 or error.mean()>2 or error.max()>16 or chroma.max()>2:
+if unique!=30 or error_mean>2 or error_max>16 or chroma_max>2:
     raise ValueError('Decoded moving pattern failed content checks')
 if a.mp4:
     timing=json.loads(subprocess.check_output([
