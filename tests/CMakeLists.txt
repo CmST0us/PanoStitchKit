@@ -1,7 +1,10 @@
 # Fixture-only SDK regressions. Opt in with PANOSTITCHKIT_BUILD_TESTS=ON.
 function(psk_test name extension)
     add_executable(psk_test_${name} test_${name}.${extension})
-    target_link_libraries(psk_test_${name} PRIVATE PanoStitchKit::panostitchkit)
+    # 额外参数是该用例需要的其他 target；迁移期的等价性对照用它同时链接
+    # 旧库与新模块。
+    target_link_libraries(psk_test_${name}
+        PRIVATE PanoStitchKit::panostitchkit ${ARGN})
     target_include_directories(psk_test_${name} PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_BINARY_DIR}/apps/cli")
     target_compile_definitions(psk_test_${name} PRIVATE PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
     set_target_properties(psk_test_${name} PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
@@ -105,3 +108,8 @@ if(PANOSTITCHKIT_INSTALL_RESOURCES)
         "-DINSTALL_BINDIR=${CMAKE_INSTALL_BINDIR}" "-DINSTALL_DATADIR=${CMAKE_INSTALL_DATADIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test_install_package.cmake")
 endif()
+
+# 迁移期等价性对照：证明新模块与旧实现逐位相同。这些用例在 P5 旧实现退出时
+# 一并删除，它们的存在本身就是"还没迁完"的标记。
+psk_test(migration_half cpp Pano::Core)
+set_tests_properties(sdk.migration_half PROPERTIES LABELS "migration")

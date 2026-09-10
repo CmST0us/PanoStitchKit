@@ -4,6 +4,7 @@
 
 add_library(pano_core STATIC
     src/error.cpp
+    src/half.cpp
     src/identifiers.cpp
     src/math.cpp
     src/time.cpp
@@ -26,4 +27,5 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(core identifiers)
     pano_module_test(core error)
     pano_module_test(core math)
+    pano_module_test(core half)
 endif()
