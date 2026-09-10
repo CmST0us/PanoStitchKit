@@ -47,7 +47,8 @@ dist/PanoStitchKit/bin/pano-stitch input.OSV output.mp4
 
 | 目录 | 用途 |
 | --- | --- |
-| `include/panostitchkit/` | SDK 公开接口 |
+| `modules/` | 新架构的平台中立模块：Core / Contracts / Platform / Runtime |
+| `include/panostitchkit/` | 现有 SDK 公开接口（迁移期保留） |
 | `src/` | 算法、平台实现、内部类型和 shader 源码 |
 | `apps/cli/` | `pano-stitch` 拼接命令、`pano-inspect` 元数据工具 |
 | `cmake/` | 构建依赖、资源校验、安装与 CMake package |
@@ -56,7 +57,9 @@ dist/PanoStitchKit/bin/pano-stitch input.OSV output.mp4
 | `examples/` | CMake SDK 集成和可选终端界面示例 |
 | `tests/` | SDK 回归测试及其固定参考数据，默认不编译 |
 | `scripts/` | 构建所需 Metal 生成器和模型维护工具 |
-| `docs/` | 构建、使用、资源与平台限制 |
+| `research/` | 研究对照工具，默认不构建、不安装 |
+| `tools/dev/` | 边界检查与资产清单等工程治理工具 |
+| `docs/` | 构建、使用、资源、平台限制与[重构 Roadmap](docs/ROADMAP.md) |
 
 研究探针、临时对照脚本、性能实验记录和独立播放器已移出交付树。
 默认构建只生成 SDK 和两个正式命令。需要开发验证时使用：
@@ -65,6 +68,12 @@ dist/PanoStitchKit/bin/pano-stitch input.OSV output.mp4
 cmake --preset dev
 cmake --build --preset dev --parallel 4
 ctest --preset dev
+```
+
+新架构的中立模块可以单独构建，用来证明它们不需要任何 GPU / codec / NPU SDK：
+
+```sh
+cmake --preset modules && cmake --build --preset modules && ctest --preset modules
 ```
 
 目前尚未完成所有输入与平台的原版逐像素 1:1 验收，平台边界见
