@@ -14,7 +14,7 @@
 | 受清点文件 | 259 |
 | 合计行数 | 180,437 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 65 |
+| 有测试引用 | 67 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -300,7 +300,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `compensation_gains.cpp` | 176 | ✓ | — |
 | `compensation_histogram_portable.cpp` | 98 | ✓ | — |
 | `compensation_color_portable.cpp` | 94 | ✓ | — |
-| `compensation_alpha.cpp` | 68 | ✓ | — |
+| `compensation_alpha.cpp` | 68 | ✓ | migration_compensation_alpha |
 | `compensation_scale.hpp` | 67 | ✓ | — |
 | `mps_gaussian_portable.cpp` | 65 | ✓ | — |
 | `edge_compensation_metal.inc` | 52 | — | — |
@@ -309,7 +309,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `compensation_prepare_portable.cpp` | 47 | ✓ | — |
 | `compensation_histogram_metal.inc` | 45 | — | — |
 | `compensation_color_metal.inc` | 33 | — | — |
-| `compensation_alpha.hpp` | 26 | ✓ | — |
+| `compensation_alpha.hpp` | 26 | ✓ | migration_compensation_alpha |
 | `edge_mask_byte_tables.hpp` | 24 | ✓ | — |
 | `compensation_frame.cpp` | 20 | ✓ | — |
 | `edge_light_portable.hpp` | 13 | ✓ | — |
@@ -408,17 +408,18 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 9 |
+| 已完整迁移 | 10 |
 | 部分迁移 | 4 |
-| 待迁移 | 136 |
+| 待迁移 | 135 |
 | 产品源码总行数 | 54,182 |
-| 待迁移行数 | 52,564 |
-| 完成度（按行） | 3.0% |
+| 待迁移行数 | 52,496 |
+| 完成度（按行） | 3.1% |
 
 ### 已迁移
 
 | 旧实现 | 新位置 |
 | --- | --- |
+| `src/compensation_alpha.cpp` | plugins/recipes/studio1211/src/compensation_alpha.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
@@ -497,4 +498,4 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
 - `src/internal/apple_objc_runtime.hpp` — 187 行 → unclassified
 - `src/mpp_video_decoder.cpp` — 186 行 → platforms/providers/rockchip-{mpp,rga}
-- …… 另有 115 个文件
+- …… 另有 113 个文件
