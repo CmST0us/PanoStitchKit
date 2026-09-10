@@ -177,6 +177,9 @@ MIGRATED: dict[str, str] = {
 PARTIALLY_MIGRATED: dict[str, str] = {
     "src/multiband.cpp": "权重构造 → plugins/recipes/studio1211；"
                          "金字塔与融合本体待迁",
+    "src/seam.cpp": "动态规划核心与两个放大函数 → "
+                    "plugins/recipes/studio1211；openmcv2 掩码缩放与"
+                    "有状态的 DjiDynamicSeamFinder 待迁",
 }
 
 
