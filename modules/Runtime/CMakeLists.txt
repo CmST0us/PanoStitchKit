@@ -1,0 +1,25 @@
+# PanoRuntime：把意图变成合法计划并执行。
+# 拥有配对、调度、状态提交、取消与预算；不含机型参数和算法数学。
+
+add_library(pano_runtime STATIC
+    src/frame_joiner.cpp
+    src/session.cpp
+)
+add_library(Pano::Runtime ALIAS pano_runtime)
+
+target_include_directories(pano_runtime
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(pano_runtime PUBLIC Pano::Platform)
+target_compile_features(pano_runtime PUBLIC cxx_std_20)
+set_target_properties(pano_runtime PROPERTIES
+    CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON
+)
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    pano_module_test(runtime frame_joiner)
+    pano_module_test(runtime session)
+endif()

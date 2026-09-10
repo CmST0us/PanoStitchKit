@@ -99,7 +99,7 @@ ctest --preset macos-dev                                       # 60 项基线不
 2. `PanoCore` ✅：`MediaTime{value,timescale,clock}` 有理数时间（跨时钟运算一律拒绝、转换必须显式指定取整）、`Identifier<Tag>` 强类型身份与 `FrameID{clip,epoch,sequence}` 连续性判定、`Error`（domain/code/stage/frame/context/cause 链）与 `Result<T>`。接口重新设计，不搬旧签名；数学基元按需再迁。
 3. `PanoContracts` 🟡：资源模型已完成 —— `ResourceDomainID`（可扩展标识，非封闭枚举）、`Access`（映射/复制/导出/渲染目标分别声明）、`NativeLayoutToken`（不透明，adapter 独有）、`ResourceDescriptor` + `generation`、`ResourceLease` / `WritableLease`、`Completion`、`ImageDescriptor` / `ImageSurface` / `MappedImageView`、`InteropEdge` 与 `ResourceInterop` / `ResourceAccess` 协议。待补：`Buffer`，以及 `VideoDecoding`、`VideoEncoding`、`ImageProcessing`、`ComputeProviding`、`InferenceProviding`、`DeviceResourceServices` 六个能力协议。
 4. `PanoPlatform` 🟡：`DeviceCatalog`（三层身份互不蕴含：同一 `PhysicalDeviceID` 的两个 `BackendDeviceID` 拥有各自独立的 `ResourceDomainID`）、局部 `ProviderRegistry`（按协议类型定能力，非全局服务定位器）、`CapabilityGraph` 与 `MissingCapabilityReport`（区分"能力不存在"与"存在但被设备约束排除"）。待补：`DeviceSession` 与资源服务绑定。
-5. `PanoRuntime`：`PlanCompiler` 骨架（六步：解析→筛选→连接→优化→预算→冻结）、`FrameJoiner`、`SessionCoordinator` 状态机（Ready → Running → Draining → Completed / Cancelling / Failing）、四步状态提交（Validate / Prepare candidate / Execute / Commit）。`src/osv_frame_scheduler.cpp` 的双路 PTS 屏障、严格连续帧索引、next-frame lease 契约在此**提升为运行时一等职责**，不是原样搬运。
+5. `PanoRuntime` 🟡：`FrameSet`（按 `CameraID` 标记观测，顺序不再承载 master/slave 语义）、`FrameJoiner`（按归一化 PTS 配对而非到达顺序；缺眼、重复时间戳、积压超限、EOS 残留都是显式错误；容差必须由 policy 显式声明）、`SessionCoordinator` 状态机与四步状态提交。旧 `osv_frame_scheduler.cpp` 的隐式约定在此提升为一等契约。待补：`PlanCompiler` 六步与预算。
 6. **Fake provider 套件**（这是本阶段最重要的产出，决定后面能否真正解耦）：
    - 不可映射 surface、不可导出 surface、非线性 tiling、未知 `ResourceDomainID`、延迟 `Completion`、拒绝共享的资源域对；
    - 软件 codec 替身、CPU 合成图输入源。
