@@ -68,11 +68,8 @@
 **目标**：在动任何代码前，把「哪些行为已被证明、证据在哪里、谁能重建」这三件事固定下来；把 DJI Host oracle 移出产品闭包。
 
 工作项：
-1. 建立 `docs/validation/asset-inventory.md`：对 121 个 `src/` 顶层文件 + 64 个公共头逐项记录 path、用途、生产引用、测试引用、可重建性、迁移去向（对应第 4 节映射表）。
-2. 固定行为基线并写入 `docs/validation/`：
-   - macOS OQ101 / OQ102 普通 NN 的输入摘要、输出 SHA-256、帧数、已知未决差异（OQ101 三帧跨次差异保持独立记录）；
-   - Linux 455 帧 OSV 全片导出的 MP4 SHA-256（源码构建与安装包已验证相同）；
-   - 高精度已完成的对照范围与停止点。
+1. 建立 [`docs/validation/asset-inventory.md`](validation/asset-inventory.md) ✅ —— 由 `tools/dev/asset_inventory.py` 生成而非手写，逐项记录 path、行数、是否进产品库、测试引用、DJI 二进制依赖与迁移去向；`--check` 可作为 CI 门。
+2. 固定行为基线 ✅ —— [`docs/validation/behavior-baseline.md`](validation/behavior-baseline.md)：三层证据（139 个 golden fixture、7 组 `apple-reference` 逐位用例、端到端导出 SHA-256）、已继承结论的确切范围、三项冻结的已知差异，以及五类无法重建的资产。
 3. **DJI Host 退出产品闭包** ✅（提前执行，见第 6 节 D-2；实际发现是 8 个 Host 而不是 6 个）：
    - 新增 `research/harness/dji-hosts/`，独立 target `psk_dji_host_harness`，由 `PANOSTITCHKIT_BUILD_DJI_HOST_HARNESS` 控制，默认 `OFF`、不安装；
    - `panostitchkit.hpp` 移除 7 个 Host 头（安装的公共头 64 → 57）；`DjiOq101Main10AiBackend` 枚举与 `dji_studio_application` 从正式 options 中整体删除；

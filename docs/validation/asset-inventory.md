@@ -1,7 +1,8 @@
 # 资产清单（P0）
 
-> 由 `tools/dev/asset_inventory.py` 生成，基线 `6b94497`。
-> 不要手工编辑；改分类规则请改脚本的 `MODULE_RULES`。
+> 由 `tools/dev/asset_inventory.py` 生成，请勿手工编辑；
+> 改分类规则请改脚本的 `MODULE_RULES`。内容只依赖工作区文件，
+> 因此 `--check` 可以在 CI 里作为「清单已过期」的门。
 
 对应 [ROADMAP](../ROADMAP.md) P0 第 1 项：在移动任何代码之前，
 先记录每个文件的用途、生产引用、测试引用与迁移去向。
