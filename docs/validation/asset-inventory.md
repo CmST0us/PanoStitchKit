@@ -185,8 +185,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_eis, migration_pano_mesh |
-| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_eis, migration_pano_mesh |
+| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_pano_mesh |
+| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_pano_mesh |
 
 ### plugins/recipes/studio1211　`P2`　46 文件 / 23,091 行
 
@@ -405,12 +405,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 33 |
+| 已完整迁移 | 34 |
 | 部分迁移 | 7 |
-| 待迁移 | 112 |
+| 待迁移 | 111 |
 | 产品源码总行数 | 54,188 |
-| 待迁移行数 | 37,929 |
-| 完成度（按行） | 30.0% |
+| 待迁移行数 | 37,078 |
+| 完成度（按行） | 31.6% |
 
 ### 已迁移
 
@@ -426,6 +426,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_histogram_portable.cpp` | platforms/providers/host/src/histogram_statistics.cpp |
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
+| `src/dng_metadata.cpp` | plugins/containers/dng/src/metadata.cpp |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
 | `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
@@ -475,7 +476,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `video_toolbox_codec.mm` | 1401 | platforms/providers/apple-video | P2 |
 | `eis.cpp` | 1068 | plugins/recipes/studio1211/geometry | P2 |
 | `multiband.cpp` | 864 | plugins/recipes/studio1211 | P2 |
-| `dng_metadata.cpp` | 851 | plugins/containers/dng | P2 |
 | `seam.cpp` | 832 | plugins/recipes/studio1211 | P2 |
 | `hw_video_codec_ffmpeg.cpp` | 823 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `gpu_compute_cuda.cpp` | 814 | platforms/providers/{cuda,vaapi} | P3.5 |
@@ -486,6 +486,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ab_sun_glare.cpp` | 483 | plugins/recipes/studio1211 | P2 |
 | `edge_compensation.cpp` | 469 | plugins/recipes/studio1211/photometric | P2 |
 | `eis_global_render.cpp` | 466 | plugins/recipes/studio1211/geometry | P2 |
+| `pis_flow_ai_estimator.cpp` | 456 | plugins/recipes/studio1211 | P2 |
 
 ## 进入产品库但无测试引用
 
