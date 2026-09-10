@@ -224,6 +224,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211 seam.cpp + dynamic_seam.cpp",
     "src/image16.hpp":
         "platforms/providers/host/include/pano/platforms/host/image16.hpp",
+    "src/pis_flow_ab_sun_glare.cpp":
+        "plugins/recipes/studio1211/src/ab_sun_glare.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
