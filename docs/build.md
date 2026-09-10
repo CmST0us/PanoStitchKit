@@ -74,6 +74,8 @@ build/linux-rk3588/bin/pano-stitch input.OSV output.mp4
 默认使用仓库里的普通 FP16 模型、MPP NV15 DMA 输入和 960 像素接缝区域。
 保留每帧，输出尺寸默认 3840×1920。`--width` 调整输出宽度，`--seam-width`
 调整内部接缝区域宽度；二者是不同参数。性能和数值范围见 [平台说明](platforms.md)。
+缩小接缝区域时，颜色补偿的过渡范围会换算回原图比例；接缝区域的细节仍受
+`--seam-width` 限制，可用 `--seam-width 7680` 与默认 960 做画质对照。
 
 更换系统版本或驱动栈时，可使用系统兼容的 MPP/RGA/RKNN 用户态开发库：
 

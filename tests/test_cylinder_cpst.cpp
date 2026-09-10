@@ -10,6 +10,7 @@
 #include "panostitchkit/image16.hpp"
 #include "panostitchkit/pano_rect.hpp"
 #include "panostitchkit/pis_flow_ai_sep.hpp"
+#include "internal/compensation_scale.hpp"
 
 namespace {
 
@@ -122,6 +123,59 @@ panostitchkit::DjiPisFlowAiSepCpstPayload makeCpstFixture(
     cpst.edge_alpha_01 = {0.75F, 0.35F};
     cpst.valid = true;
     return cpst;
+}
+
+void testReducedOverlapPreservesCompensationExtent() {
+    using namespace panostitchkit;
+    constexpr std::size_t source_height = 64;
+    constexpr std::array<std::uint16_t, 4> raw{0x3266, 0x3666, 0x38cd, 0x3c00};
+    const auto source = makeUniformHalf(64, source_height, raw);
+    const auto make_flat_cpst = [](std::size_t width) {
+        auto cpst = makeCpstFixture(width);
+        for (auto* values : {&cpst.y00, &cpst.cr00, &cpst.cb00, &cpst.y01,
+                            &cpst.cr01, &cpst.cb01, &cpst.mean_gray00, &cpst.mean_gray01,
+                            &cpst.edge_y_00, &cpst.edge_cr_00, &cpst.edge_cb_00,
+                            &cpst.edge_y_01, &cpst.edge_cr_01, &cpst.edge_cb_01})
+            std::fill(values->begin(), values->end(), values->front());
+        cpst.ext_alpha_h = std::int32_t(width / 8);
+        cpst.edge_ext_alpha_h = std::int32_t(width / 16);
+        cpst.alpha00.assign(cpst.ext_alpha_h, 0.75F);
+        cpst.alpha01.assign(cpst.ext_alpha_h, 0.5F);
+        cpst.edge_alpha_00.assign(cpst.edge_ext_alpha_h, 0.25F);
+        cpst.edge_alpha_01.assign(cpst.edge_ext_alpha_h, 0.5F);
+        return cpst;
+    };
+    const auto render = [&](const auto& cpst) {
+        const auto seam = makeSeam(cpst.factor_width, cpst.factor_width / 8);
+        DjiEisCpuCylinderOptions options;
+        options.stitch_width = 0.25F;
+        options.effect_control = {std::int32_t(source_height), 0};
+        return renderDjiEisCpuCylinderRgba16Float(makeIdentityMesh(), source.view(),
+            source.view(), seam.view(), 32, 128, cpst, options);
+    };
+    auto native = make_flat_cpst(128);
+    const auto expected = render(native);
+    require(expected.ok(), "Native flat-field compensation render failed");
+    for (const auto width : {16U, 32U, 64U}) {
+        auto reduced = make_flat_cpst(width);
+        const auto compressed = render(reduced);
+        require(compressed.ok() && compressed.value().half_bits != expected.value().half_bits,
+                "Fixture must expose the narrowed compensation band");
+        require(internal::scaleCompensationAlphaForCylinder(reduced, 128, source_height).ok(),
+                "Reduced overlap compensation scaling failed");
+        require(reduced.validate().ok(), "Scaled compensation payload is invalid");
+        const auto corrected = render(reduced);
+        require(corrected.ok() && corrected.value().half_bits == expected.value().half_bits,
+                "Overlap resolution changed the rendered color transition");
+    }
+    const auto before = native.alpha00;
+    require(internal::scaleCompensationAlphaForCylinder(native, 128, source_height).ok() &&
+                native.alpha00 == before, "Native compensation changed");
+    auto invalid = make_flat_cpst(16);
+    const auto unchanged = invalid.alpha00;
+    require(!internal::scaleCompensationAlphaForCylinder(invalid, 0, source_height) &&
+                !internal::scaleCompensationAlphaForCylinder(invalid, 1024, source_height) &&
+                invalid.alpha00 == unchanged, "Invalid scale mutated compensation");
 }
 
 void testCpstStrictBoundaryDoesNotAdjust() {
@@ -415,6 +469,7 @@ void testEffectControlPaddingAppliesToBothPixelPaths() {
 }  // namespace
 
 int main() {
+    testReducedOverlapPreservesCompensationExtent();
     testCylinderAttachmentUsesTowardZero();
     testCpstStrictBoundaryDoesNotAdjust();
     testCpstMatchesMetallibOracleBitForBit();

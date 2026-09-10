@@ -6,6 +6,7 @@
 #include "internal/dma_buf_identity.hpp"
 #include "internal/ai_estimator_stages.hpp"
 #include "internal/pano_mask_snapshot.hpp"
+#include "internal/compensation_scale.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1214,7 +1215,15 @@ private:
                 withContext(seam_product.status(),
                             "OQ101 AI 后端处理失败"));
         }
-        const auto& product = seam_product.value();
+        auto& product = seam_product.value();
+        if (configuration_.ai_backend == DjiOq101Main10AiBackend::source &&
+            !configuration_.high_precision &&
+            configuration_.seam_width != configuration_.input_width * 2U) {
+            const auto status = internal::scaleCompensationAlphaForCylinder(
+                product.cylinder_cpst, configuration_.input_width * 2U,
+                configuration_.input_height);
+            if (!status) return failFrameUnlocked(frame_index, status);
+        }
         const auto& cylinder_cpst = product.cylinder_cpst;
 
         const auto padding = buildDjiPanoRectPaddingParams(
