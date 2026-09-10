@@ -184,6 +184,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/pis_flow_ai.cpp`（1,919 行，整文件） | `pano::recipes::studio1211` AI 光流 | 先单独比较固定 960×96 的模型推理输出（整条链最上游的一步），再按开关产品滤波 × 开关边界接合 × rgba/bgra **连续跑 9 帧**；每帧比较模型输出、四张产品网格、计算几何、逐列阈值与 warp 后的两张图像。9.7 MB 的模型权重作为提取资产随迁，旧实现引用同一份而不是复制 ✅ |
 | `src/eis.cpp` 的四元数与方向锁定 + `eis_rotation.cpp` 的工厂标定入口 | `pano::recipes::studio1211` EIS | 18 组对照：200 组随机四元数的乘/逆/相机-云台换算与矩阵化；工厂标定的 **2 机型 × 布尔 × 温度共 8 种组合**——10.1.0 与 10.2.0 的判据读的是**不同字段**（温度 vs 布尔位），不分开测就发现不了；三种参考项的逐切片旋转表；方向锁定的三种视频模式各**连续跑 6 帧**并比较跨帧状态 ✅ |
 | `src/dng_metadata.cpp`（851 行，整文件） | **新** `plugins/containers/dng/` | 14 组对照。DNG 是外部数据，损坏的 IFD 可以指向文件之外，所以比较的不只是字段值，还有**两侧是否同样拒绝**：空文件、单字节、错魔数、越界的 IFD 偏移、截断的条目数、截断的标定段。另有带完整私有标定的合成 DNG（两种字节序），并断言至少解出过一次标定——大部分用例走的是拒绝路径，不数就等于逐字段比较从没跑过 ✅ |
+| `src/multiband.cpp` + `nn_color.cpp`（1,550 行，两个整文件） | `pano::recipes::studio1211` 融合与 NN 颜色 | 400 组随机行的线性权重（两种构造）；多频段融合与 NN 颜色的三条路径（multiband / novel linear / seam linear）× rgba/bgra，整幅输出逐字节比较。两路输入刻意给 45 级的色差——差得太小时融合出来和输入一样，比较会退化成恒真，用例另外断言至少一次融合真的改动了图像 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。

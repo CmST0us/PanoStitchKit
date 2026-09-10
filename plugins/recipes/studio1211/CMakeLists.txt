@@ -13,7 +13,9 @@ add_library(pano_recipe_studio1211 STATIC
     src/eis_rotation.cpp
     src/exposure.cpp
     src/exposure_field.cpp
+    src/multiband.cpp
     src/multiband_weights.cpp
+    src/nn_color.cpp
     src/optical_flow.cpp
     src/pano_mesh.cpp
     src/projection.cpp

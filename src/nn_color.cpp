@@ -42,7 +42,9 @@ struct NnColorEmbeddedConv {
     bool relu6;
 };
 
-#include "nn_color_model_data.inc"
+// 权重已迁到配方；这里引用同一份资产而不是复制一份。
+// 旧实现在 P5 退出时，这行连同本文件一起删除。
+#include "../plugins/recipes/studio1211/src/nn_color_model_data.inc"
 
 static_assert(std::size(kNnColorConvs) == 26,
               "the recovered nn_color graph must contain 26 convolutions");

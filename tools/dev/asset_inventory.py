@@ -216,6 +216,10 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211/src/ai_flow.cpp",
     "src/dng_metadata.cpp":
         "plugins/containers/dng/src/metadata.cpp",
+    "src/multiband.cpp":
+        "plugins/recipes/studio1211/src/multiband.cpp",
+    "src/nn_color.cpp":
+        "plugins/recipes/studio1211/src/nn_color.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
@@ -231,8 +235,6 @@ MIGRATED: dict[str, str] = {
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
 # 这些**不计入**已完成——按整文件计会高估进度。
 PARTIALLY_MIGRATED: dict[str, str] = {
-    "src/multiband.cpp": "权重构造 → plugins/recipes/studio1211；"
-                         "金字塔与融合本体待迁",
     "src/seam.cpp": "动态规划核心与两个放大函数 → "
                     "plugins/recipes/studio1211；openmcv2 掩码缩放与"
                     "有状态的 DjiDynamicSeamFinder 待迁",
