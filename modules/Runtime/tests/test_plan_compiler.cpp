@@ -1,0 +1,362 @@
+// 计划编译契约：缺能力给出可执行诊断、策略只筛选不放宽、传输显式计量、
+// 预算超限给出最小需求、同输入同指纹。
+
+#include <iostream>
+
+#include "pano/runtime/plan_compiler.hpp"
+#include "pano/testing/fake_providers.hpp"
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(condition)                                                     \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            std::cerr << __FILE__ << ':' << __LINE__                         \
+                      << ": CHECK failed: " #condition << '\n';             \
+            ++failures;                                                      \
+        }                                                                    \
+    } while (false)
+
+using namespace pano;
+using namespace pano::testing;
+
+constexpr BackendDeviceID kGpu{10};
+constexpr BackendDeviceID kHost{20};
+
+class NoopImageProcessing : public ImageProcessing {
+public:
+    bool supports(const ImageOperationRequest&) const override { return true; }
+    Result<Completion> submit(const ImageOperationRequest&, const ImageSurface&,
+                              WritableLease) override {
+        return immediateCompletion();
+    }
+};
+
+class NoopEncoder : public VideoEncoding {
+public:
+    Result<SubmitOutcome> submit(ImageSurface) override {
+        return SubmitOutcome::accepted;
+    }
+    Result<ReceiveOutcome> receive(EncodedSample*) override {
+        return ReceiveOutcome::notReady;
+    }
+    Status drain() override { return success(); }
+    Result<ImageDescriptor> acceptedInputFormat() const override {
+        return makeTestImage(64, 64);
+    }
+};
+
+DeviceCatalog makeCatalog() {
+    DeviceCatalog catalog;
+    DeviceDescriptor gpu;
+    gpu.physical = PhysicalDeviceID{1};
+    gpu.backend = kGpu;
+    gpu.name = "Fake GPU";
+    gpu.domains = {kDeviceShared};
+    (void)catalog.add(gpu);
+
+    DeviceDescriptor host;
+    host.physical = PhysicalDeviceID{2};
+    host.backend = kHost;
+    host.name = "Host CPU";
+    host.domains = {domains::host};
+    (void)catalog.add(host);
+    return catalog;
+}
+
+StageGraph makeGraph(bool requireAcceleration = false) {
+    StageGraph graph;
+    StageRequirement project;
+    project.stage = StageID{1};
+    project.name = "projection";
+    project.capability = capabilities::imageProcessing;
+    project.output = makeTestImage(64, 64);
+    project.requiresAcceleration = requireAcceleration;
+    graph.stages.push_back(project);
+
+    StageRequirement encode;
+    encode.stage = StageID{2};
+    encode.name = "encode";
+    encode.capability = capabilities::videoEncoding;
+    encode.output = makeTestImage(64, 64);
+    graph.stages.push_back(encode);
+    return graph;
+}
+
+void testMissingCapabilityIsExplained() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    // 没有任何编码器：诊断要说明是哪个 stage 缺哪项能力，而不是一句
+    // "不支持"。
+    auto plan = compiler.compile(makeGraph(), ExecutionPolicy{});
+    CHECK(!plan);
+    if (!plan) {
+        CHECK(plan.error().code() == ErrorCode::unsupportedCombination);
+        CHECK(plan.error().stage().has_value());
+        if (plan.error().stage()) CHECK(*plan.error().stage() == StageID{2});
+    }
+    const PlanFailure& failure = compiler.lastFailure();
+    CHECK(failure.report.missing.size() == 1);
+    if (!failure.report.missing.empty()) {
+        CHECK(failure.report.missing.front().capability ==
+              capabilities::videoEncoding);
+        CHECK(failure.report.missing.front().requirement == "encode");
+    }
+}
+
+void testCompilesWhenEverythingIsAvailable() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    auto plan = compiler.compile(makeGraph(), ExecutionPolicy{});
+    CHECK(plan.hasValue());
+    if (!plan) return;
+    CHECK(plan.value().stages().size() == 2);
+    CHECK(plan.value().transfers().size() == 1);
+    // 两个 stage 都在同一资源域：原生共享，零传输。
+    CHECK(plan.value().transfers().front().kind == InteropKind::nativeShare);
+    CHECK(plan.value().hostTransferBytes() == 0);
+    CHECK(plan.value().deviceCopyBytes() == 0);
+    CHECK(plan.value().reservedBytes() == 64 * 64 * 4 * 2);
+
+    const std::string described = plan.value().describe();
+    CHECK(described.find("fake.gpu.image") != std::string::npos);
+    CHECK(described.find("accelerated") != std::string::npos);
+    // 计划不谎报性能：它没测过。
+    CHECK(described.find("not measured") != std::string::npos);
+}
+
+void testHostTransferRequiresPolicy() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    // 投影在 GPU 上，编码在 host 上：两个资源域之间没有登记过的边。
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    // 默认禁止主机传输：必须失败，而不是悄悄插一次 readback。
+    ExecutionPolicy strict;
+    strict.allowHostTransfer = false;
+    auto refused = compiler.compile(makeGraph(), strict);
+    CHECK(!refused);
+    if (!refused) {
+        CHECK(refused.error().code() == ErrorCode::incompatibleSurface);
+    }
+
+    // 允许之后才编译成功，并且这次传输必须出现在计划里、被计量。
+    ExecutionPolicy permissive;
+    permissive.allowHostTransfer = true;
+    auto plan = compiler.compile(makeGraph(), permissive);
+    CHECK(plan.hasValue());
+    if (plan) {
+        CHECK(plan.value().transfers().size() == 1);
+        CHECK(plan.value().transfers().front().kind ==
+              InteropKind::hostTransfer);
+        CHECK(plan.value().hasHostTransfer());
+        CHECK(plan.value().hostTransferBytes() == 64 * 64 * 4);
+        // 主机传输与设备内复制是不同的结论，分别报告。
+        CHECK(plan.value().deviceCopyBytes() == 0);
+    }
+}
+
+void testStrictAccelerationRefusesSoftware() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    // 只有 host 上的实现。
+    (void)registry.add<ImageProcessing>("fake.host.image", kHost,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    // 允许软件替代时可以编译。
+    CHECK(compiler.compile(makeGraph(), ExecutionPolicy{}).hasValue());
+
+    // 该 stage 要求加速：必须失败，而不是降级后仍报告成功。
+    auto strict = compiler.compile(makeGraph(true), ExecutionPolicy{});
+    CHECK(!strict);
+    CHECK(!compiler.lastFailure().report.excluded.empty());
+    if (!compiler.lastFailure().report.excluded.empty()) {
+        CHECK(compiler.lastFailure().report.excluded.front().reason.find(
+                  "host") != std::string::npos);
+    }
+
+    // 整体禁止软件替代同样失败。
+    ExecutionPolicy hardware_only;
+    hardware_only.allowSoftwareFallback = false;
+    CHECK(!compiler.compile(makeGraph(), hardware_only));
+}
+
+void testSoftwareIsVisibleInThePlan() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.host.image", kHost,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    auto plan = compiler.compile(makeGraph(), ExecutionPolicy{});
+    CHECK(plan.hasValue());
+    if (plan) {
+        // 软件替代必须能被看见，不能只在成片里体现为"慢一点"。
+        for (const PlannedStage& stage : plan.value().stages()) {
+            CHECK(!stage.accelerated);
+        }
+        CHECK(plan.value().describe().find("software") != std::string::npos);
+    }
+}
+
+void testPreferredDeviceOnlySelectsAmongLegalCandidates() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    auto image = std::make_shared<NoopImageProcessing>();
+    (void)registry.add<ImageProcessing>("fake.image", kGpu, image);
+    (void)registry.add<ImageProcessing>("fake.image", kHost, image);
+    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    interop.allowDeviceCopy(kDeviceShared, domains::host);
+    PlanCompiler compiler{catalog, graph, interop};
+
+    ExecutionPolicy prefer_host;
+    prefer_host.preferredDevice = kHost;
+    auto plan = compiler.compile(makeGraph(), prefer_host);
+    CHECK(plan.hasValue());
+    if (plan) {
+        CHECK(plan.value().stages().front().device == kHost);
+        // 偏好只是在合法候选里挑选，它没有放宽任何硬约束。
+        CHECK(plan.value().transfers().front().kind ==
+              InteropKind::nativeShare);
+    }
+
+    // 没有偏好时优先加速实现，此时需要一条 GPU → host 的边。
+    auto accelerated = compiler.compile(makeGraph(), ExecutionPolicy{});
+    CHECK(accelerated.hasValue());
+    if (accelerated) {
+        CHECK(accelerated.value().stages().front().device == kGpu);
+        CHECK(accelerated.value().transfers().front().kind ==
+              InteropKind::deviceCopy);
+        CHECK(accelerated.value().deviceCopyBytes() == 64 * 64 * 4);
+    }
+}
+
+void testBudgetFailureNamesTheMinimum() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    ExecutionPolicy tight;
+    tight.memoryBudgetBytes = 1024;
+    auto plan = compiler.compile(makeGraph(), tight);
+    CHECK(!plan);
+    if (!plan) CHECK(plan.error().code() == ErrorCode::insufficientMemory);
+    // 给出最小需求，调用方据此调整而不是盲试。
+    CHECK(compiler.lastFailure().minimumBytes.has_value());
+    if (compiler.lastFailure().minimumBytes) {
+        CHECK(*compiler.lastFailure().minimumBytes == 64 * 64 * 4 * 2);
+    }
+}
+
+void testFingerprintTracksTheWholePlan() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    auto first = compiler.compile(makeGraph(), ExecutionPolicy{});
+    auto second = compiler.compile(makeGraph(), ExecutionPolicy{});
+    CHECK(first.hasValue() && second.hasValue());
+    if (first && second) {
+        // 同样的图、策略与 provider 集合：同一个指纹，因此"这次跑的还是不是
+        // 同一套计划"是可判定的。
+        CHECK(first.value().fingerprint() == second.value().fingerprint());
+    }
+
+    StageGraph larger = makeGraph();
+    larger.stages.front().output = makeTestImage(128, 128);
+    auto changed = compiler.compile(larger, ExecutionPolicy{});
+    CHECK(changed.hasValue());
+    if (first && changed) {
+        CHECK(first.value().fingerprint() != changed.value().fingerprint());
+    }
+}
+
+void testEmptyAndInvalidGraphs() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    CHECK(!compiler.compile(StageGraph{}, ExecutionPolicy{}));
+
+    StageGraph invalid;
+    StageRequirement stage;
+    stage.stage = StageID{1};
+    stage.name = "broken";
+    stage.capability = capabilities::imageProcessing;
+    // 位深超过容器：非法输出必须在筛选实现之前就被拒绝。
+    stage.output = makeTestImage(64, 64);
+    stage.output.bitsPerSample = 99;
+    invalid.stages.push_back(stage);
+    auto rejected = compiler.compile(invalid, ExecutionPolicy{});
+    CHECK(!rejected);
+    if (!rejected) CHECK(rejected.error().code() == ErrorCode::invalidFormat);
+}
+
+}  // namespace
+
+int main() {
+    testMissingCapabilityIsExplained();
+    testCompilesWhenEverythingIsAvailable();
+    testHostTransferRequiresPolicy();
+    testStrictAccelerationRefusesSoftware();
+    testSoftwareIsVisibleInThePlan();
+    testPreferredDeviceOnlySelectsAmongLegalCandidates();
+    testBudgetFailureNamesTheMinimum();
+    testFingerprintTracksTheWholePlan();
+    testEmptyAndInvalidGraphs();
+
+    if (failures != 0) {
+        std::cerr << failures << " plan compiler assertion(s) failed\n";
+        return 1;
+    }
+    std::cout << "plan compiler contracts passed\n";
+    return 0;
+}

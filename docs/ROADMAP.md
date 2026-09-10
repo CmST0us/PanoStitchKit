@@ -99,7 +99,7 @@ ctest --preset macos-dev                                       # 60 项基线不
 2. `PanoCore` ✅：`MediaTime{value,timescale,clock}` 有理数时间（跨时钟运算一律拒绝、转换必须显式指定取整）、`Identifier<Tag>` 强类型身份与 `FrameID{clip,epoch,sequence}` 连续性判定、`Error`（domain/code/stage/frame/context/cause 链）与 `Result<T>`。接口重新设计，不搬旧签名；数学基元按需再迁。
 3. `PanoContracts` 🟡：资源模型已完成 —— `ResourceDomainID`（可扩展标识，非封闭枚举）、`Access`（映射/复制/导出/渲染目标分别声明）、`NativeLayoutToken`（不透明，adapter 独有）、`ResourceDescriptor` + `generation`、`ResourceLease` / `WritableLease`、`Completion`、`ImageDescriptor` / `ImageSurface` / `MappedImageView`、`InteropEdge` 与 `ResourceInterop` / `ResourceAccess` 协议。待补：`Buffer`，以及 `VideoDecoding`、`VideoEncoding`、`ImageProcessing`、`ComputeProviding`、`InferenceProviding`、`DeviceResourceServices` 六个能力协议。
 4. `PanoPlatform` 🟡：`DeviceCatalog`（三层身份互不蕴含：同一 `PhysicalDeviceID` 的两个 `BackendDeviceID` 拥有各自独立的 `ResourceDomainID`）、局部 `ProviderRegistry`（按协议类型定能力，非全局服务定位器）、`CapabilityGraph` 与 `MissingCapabilityReport`（区分"能力不存在"与"存在但被设备约束排除"）。待补：`DeviceSession` 与资源服务绑定。
-5. `PanoRuntime` 🟡：`FrameSet`（按 `CameraID` 标记观测，顺序不再承载 master/slave 语义）、`FrameJoiner`（按归一化 PTS 配对而非到达顺序；缺眼、重复时间戳、积压超限、EOS 残留都是显式错误；容差必须由 policy 显式声明）、`SessionCoordinator` 状态机与四步状态提交。旧 `osv_frame_scheduler.cpp` 的隐式约定在此提升为一等契约。待补：`PlanCompiler` 六步与预算。
+5. `PanoRuntime` ✅：`FrameSet`（按 `CameraID` 标记观测，顺序不再承载 master/slave 语义）、`FrameJoiner`（按归一化 PTS 配对而非到达顺序；缺眼、重复时间戳、积压超限、EOS 残留都是显式错误；容差必须由 policy 显式声明）、`SessionCoordinator` 状态机与四步状态提交、`PlanCompiler` 六步（解析→硬过滤→逐边协商→稳定排序→预算→冻结指纹）与 `ExecutionPlan`（分别报告 hostTransfer / deviceCopy / 预留字节，不合并成一个 zero-copy 布尔值）。旧 `osv_frame_scheduler.cpp` 的隐式约定在此提升为一等契约。
 6. **Fake provider 套件** ✅ `modules/Testing`：会复用 allocation 并推进 generation 的池、不可映射的设备私有纹理、按登记边协商且区分原生布局的 interop、可由测试推进的延迟 `Completion`、可模拟设备丢失的池。它们的价值在于**故意不具备**某些能力——在一个什么都支持的假 provider 上跑通说明不了任何问题。待补：软件 codec 替身与 CPU 合成图输入源。
 7. `modules/conformance/` ✅：10 组一致性用例，CTest label `conformance`。覆盖不可映射资源拒绝映射（而非偷偷 readback）、显式传输可计量、未登记域对无合法路径、原生布局不同即不可导入、池复用使旧租约失效、持有句柄 ≠ 像素可读、设备丢失后隔离不回池。
 
@@ -111,10 +111,10 @@ ctest --preset modules -L conformance          # 契约一致性套件
 tools/dev/check-boundaries.sh --rule no-vendor-headers
 ```
 **当前状态**：`modules` preset 配置时不做任何 FFmpeg / Metal / Rockchip 探测，
-10 项测试全绿（Core 3 + Contracts 3 + Platform 1 + Runtime 2 + conformance 1）。
-`no-vendor-headers` 通过。剩余项：`PlanCompiler` 六步与预算、`DeviceSession`、
-软件 codec 替身，以及队列满 / N 失败时 N+1 在途 / 尾帧 drain 这几组并发用例
-——它们要等 `PlanCompiler` 与执行器落地后才有对象可测。
+11 项测试全绿（Core 3 + Contracts 3 + Platform 1 + Runtime 3 + conformance 1）。
+`no-vendor-headers` 通过。剩余项：`DeviceSession` 与资源服务绑定、软件 codec
+替身，以及 N 失败时 N+1 在途 / 尾帧 drain / 取消唤醒等待者这几组并发用例
+——它们要等执行器（Executor）落地后才有对象可测。
 必须通过的契约用例：有序配对、解码乱序、缺眼、重复 PTS、队列满、N 失败时 N+1 在途、EOS 双路 drain、尾帧处理、取消唤醒所有等待者、`deviceLost` 资源隔离、共享拒绝、池复用要求（无借用者 + 读写完成 + codec 已释放）。
 生成文件只出现在 `.work/`；`research` 默认不构建。
 

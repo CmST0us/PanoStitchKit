@@ -2,7 +2,9 @@
 # 拥有配对、调度、状态提交、取消与预算；不含机型参数和算法数学。
 
 add_library(pano_runtime STATIC
+    src/execution_plan.cpp
     src/frame_joiner.cpp
+    src/plan_compiler.cpp
     src/session.cpp
 )
 add_library(Pano::Runtime ALIAS pano_runtime)
@@ -22,4 +24,5 @@ set_target_properties(pano_runtime PROPERTIES
 if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(runtime frame_joiner)
     pano_module_test(runtime session)
+    pano_module_test(runtime plan_compiler Pano::Testing)
 endif()

@@ -1,0 +1,80 @@
+#pragma once
+
+// 把意图编译成合法计划，或者给出一份能解释的失败。
+//
+// v1 只编译内置配方能产生的有限图：一条线性的 stage 链。这不是通用图优化
+// 框架，也不打算成为——计划范围有限，才更容易验证和解释。
+//
+// 自动选择只发生在这里。运行中不会因为驱动失败就把 Metal 换成 CPU，也不会
+// 把 Main10 降成 8-bit：那会让"成片是怎么来的"变得不可知。
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "pano/platform/catalog.hpp"
+#include "pano/runtime/execution_plan.hpp"
+
+namespace pano {
+
+// 一个逻辑 stage 的要求。配方声明它需要什么能力、产出什么图像，
+// 不声明用哪个 provider。
+struct StageRequirement {
+    StageID stage;
+    std::string name;
+    CapabilityID capability;
+    ImageDescriptor output;
+    // 该 stage 是否必须由加速实现承担。用于严格硬件模式。
+    bool requiresAcceleration = false;
+};
+
+// 配方产生的类型化 stage 图。v1 是线性链。
+struct StageGraph {
+    std::vector<StageRequirement> stages;
+};
+
+// 执行策略。偏好可以在合法候选中优化；硬约束不满足必须失败。
+// 策略只选择合法实现，不放宽 Composition 的功能、输出与数值硬约束。
+struct ExecutionPolicy {
+    // 允许在没有加速实现时使用软件替代。
+    bool allowSoftwareFallback = true;
+    // 允许经由主机内存连接两个资源域。
+    bool allowHostTransfer = false;
+    // 设备偏好。有多个合法候选时优先它；它不能让非法候选变合法。
+    std::optional<BackendDeviceID> preferredDevice;
+    // 内存上限。0 表示不限制。
+    std::uint64_t memoryBudgetBytes = 0;
+};
+
+// 编译失败的完整原因。
+struct PlanFailure {
+    MissingCapabilityReport report;
+    // 预算不足时给出的最小需求，便于调用方据此调整而不是盲试。
+    std::optional<std::uint64_t> minimumBytes;
+    std::string summary;
+};
+
+class PlanCompiler {
+public:
+    PlanCompiler(const DeviceCatalog& catalog, const CapabilityGraph& graph,
+                 ResourceInterop& interop);
+
+    // 六步：解析事实与意图 → 筛选合法实现 → 求解边界连接 → 优化物理图
+    //      → 计算并预留预算 → 准备并冻结。
+    Result<ExecutionPlan> compile(const StageGraph& graph,
+                                  const ExecutionPolicy& policy);
+
+    // 上一次失败的完整诊断。仅在 compile 返回错误后有意义。
+    const PlanFailure& lastFailure() const noexcept { return failure_; }
+
+private:
+    // 判断某个 provider 是否算加速实现。host 域上的实现视为软件替代。
+    bool isAccelerated(const CapabilityCandidate& candidate) const;
+
+    const DeviceCatalog* catalog_;
+    const CapabilityGraph* graph_;
+    ResourceInterop* interop_;
+    PlanFailure failure_;
+};
+
+}  // namespace pano

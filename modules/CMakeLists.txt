@@ -8,7 +8,9 @@
 # 模块自带的单元测试。与被测模块同目录，不进入平铺的 tests/。
 function(pano_module_test module name)
     add_executable(pano_test_${module}_${name} tests/test_${name}.cpp)
-    target_link_libraries(pano_test_${module}_${name} PRIVATE pano_${module})
+    # 额外参数是这个用例需要的其他 target，例如契约替身库。
+    target_link_libraries(pano_test_${module}_${name}
+        PRIVATE pano_${module} ${ARGN})
     set_target_properties(pano_test_${module}_${name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME module.${module}.${name}
@@ -20,8 +22,11 @@ endfunction()
 add_subdirectory(Core)
 add_subdirectory(Contracts)
 add_subdirectory(Platform)
+if(PANOSTITCHKIT_BUILD_TESTS)
+    # 替身库要先于使用它的模块测试配置。
+    add_subdirectory(Testing)
+endif()
 add_subdirectory(Runtime)
 if(PANOSTITCHKIT_BUILD_TESTS)
-    add_subdirectory(Testing)
     add_subdirectory(conformance)
 endif()
