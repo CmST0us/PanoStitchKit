@@ -134,7 +134,17 @@ DjiHighPrecisionPipeline::stitchWithCompensationParameters(
         impl_->pending.reset();
         return compensation.status();
     }
-    auto image = stepB(warped.value()[0].view(), warped.value()[1].view());
+    // Cylinder applies the exported gains immediately outside this strip. Apply
+    // the matching in-strip gains before blending too, so its two boundaries
+    // meet the same colour field instead of switching to uncorrected pixels.
+    auto corrected = correctDjiAiSeamImages(
+        warped.value()[0].view(), warped.value()[1].view(),
+        compensation.value().parameters, 2);
+    if (!corrected) {
+        impl_->pending.reset();
+        return corrected.status();
+    }
+    auto image = stepB(corrected.value()[0].view(), corrected.value()[1].view());
     if (!image) {
         impl_->pending.reset();
         return image.status();

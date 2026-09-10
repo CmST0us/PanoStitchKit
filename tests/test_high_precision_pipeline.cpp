@@ -1,11 +1,15 @@
 #include "panostitchkit/high_precision_pipeline.hpp"
 #include "panostitchkit/stitcher.hpp"
+#include "panostitchkit/pano_rect.hpp"
 #include "fixtures/high_precision_area_fixture.hpp"
 #include "fixtures/high_precision_pipeline_golden.hpp"
 #include "fixtures/high_precision_product_golden.hpp"
 static_assert(hp_product_fixture::hashes[0] == hp_pipeline_fixture::golden[2]);
 static_assert(hp_product_fixture::hashes[1] == hp_pipeline_fixture::golden[5]);
 #include <mach-o/dyld.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +30,71 @@ void noPrivate() {
             require(path.find(name) == std::string::npos, "Private runtime loaded");
     }
 }
+
+// A flat field has no geometric edge to hide a colour discontinuity. Run the
+// real HP models, then join their strip to the two original images in Cylinder.
+// Both borders must stay continuous even with unequal exposure/white balance.
+void checkCompensatedBoundaries(panostitchkit::DjiHighPrecisionPipeline& pipeline) {
+    using namespace panostitchkit;
+    constexpr std::size_t width = 3840, height = 384, source_height = width / 2;
+    const std::array<std::array<unsigned char, 3>, 2> rgb{{{96, 112, 144}, {128, 104, 120}}};
+    std::array<Image, 2> inputs;
+    std::array<Rgba16FloatImage, 2> originals;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        auto image = Image::allocate(width, height, PixelFormat::bgra8);
+        auto original = Rgba16FloatImage::allocate(32, source_height);
+        require(image.ok() && original.ok(), "Flat-field allocation failed");
+        inputs[eye] = std::move(image).value();
+        originals[eye] = std::move(original).value();
+        for (std::size_t i = 0; i < width * height; ++i) {
+            for (unsigned c = 0; c < 3; ++c)
+                inputs[eye].pixels[i * 4 + (2 - c)] = rgb[eye][c];
+            inputs[eye].pixels[i * 4 + 3] = 255;
+        }
+        for (std::size_t i = 0; i < 32 * source_height; ++i) {
+            for (unsigned c = 0; c < 3; ++c)
+                originals[eye].half_bits[i * 4 + c] = encodeIeee754Binary16(rgb[eye][c] / 255.0f);
+            originals[eye].half_bits[i * 4 + 3] = encodeIeee754Binary16(1.0f);
+        }
+    }
+    DjiEisDualCameraCpuMesh mesh;
+    mesh.width = mesh.height = 2;
+    mesh.master = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    mesh.slave = mesh.master;
+    DjiEisCpuCylinderOptions options;
+    options.stitch_width = 0.2f;
+    options.effect_control = {int(source_height), 0};
+    DjiAiCompensationAnalyzer analyzer;
+    require(analyzer.initialize(width, height, 0).ok(), "Flat-field analyzer init failed");
+    pipeline.resetHistory();
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        auto result = pipeline.stitchWithCompensationParameters(inputs[0].view(), inputs[1].view(), analyzer);
+        if (!result) throw std::runtime_error(result.status().message);
+        auto& cpst = result.value().compensation.cylinder_cpst;
+        float gain_change = 0;
+        for (const auto* values : {&cpst.y00, &cpst.cr00, &cpst.cb00, &cpst.y01, &cpst.cr01, &cpst.cb01})
+            for (float value : *values) gain_change = std::max(gain_change, std::abs(value - 1.0f));
+        require(gain_change > 0.05f, "Flat-field fixture did not exercise colour compensation");
+        auto rendered = renderDjiEisCpuCylinderRgba16Float(mesh, originals[0].view(), originals[1].view(),
+            result.value().image.view(), 32, source_height, cpst, options);
+        if (!rendered) throw std::runtime_error(rendered.status().message);
+        float maximum_jump = 0;
+        for (std::size_t row : {source_height * 2 / 5, source_height * 3 / 5})
+            for (std::size_t x : {8, 16, 24})
+                for (unsigned c = 0; c < 3; ++c) {
+                    const auto& pixels = rendered.value().half_bits;
+                    const float above = decodeIeee754Binary16(pixels[((row - 1) * 32 + x) * 4 + c]);
+                    const float below = decodeIeee754Binary16(pixels[(row * 32 + x) * 4 + c]);
+                    maximum_jump = std::max(maximum_jump, std::abs(above - below) * 255.0f);
+                }
+        std::cout << "HP boundary frame=" << frame << " max_rgb_jump=" << maximum_jump << "/255\n" << std::flush;
+        // Warp/tensor packing and the BGRA8 strip each quantize the image;
+        // allow three code values, well below the uncorrected border step.
+        require(maximum_jump < 3.0f, "HighPrecision strip and Cylinder compensation are discontinuous");
+        require(pipeline.frameCount() == frame + 1 && analyzer.frameCount() == frame + 1,
+                "Flat-field image and compensation histories diverged");
+    }
+}
 }
 int main() try {
     using namespace panostitchkit;
@@ -40,6 +109,7 @@ int main() try {
     options.height = 384;
     auto status = pipeline.initialize(options);
     if (!status) throw std::runtime_error(status.message);
+    checkCompensatedBoundaries(pipeline);
     std::array<Image, 2> reference;
     // Two successful frames exercise actual temporal inference. Replay after a
     // reset also verifies rejected calls never advance the history.
@@ -109,7 +179,7 @@ int main() try {
         }
         auto analyzed = pipeline.stitchWithCompensationParameters(first.view(), second.view(), analyzer);
         if (!analyzed) throw std::runtime_error(analyzed.status().message);
-        require(hash(analyzed.value().image.pixels) == hp_product_fixture::hashes[frame], "Analysis altered native StepB output");
+        require(hash(analyzed.value().image.pixels) != hp_product_fixture::hashes[frame], "Compensated HP path returned uncorrected StepB output");
         require(analyzed.value().compensation.cylinder_cpst.valid &&
                 analyzed.value().compensation.cylinder_cpst.factor_width == 3840,
                 "Missing CPST for outer renderer");
@@ -137,7 +207,7 @@ int main() try {
     require(!pipeline.initialize(options) && !pipeline.ready(), "Failed reinitialization retained model");
     pipeline.reset();
     noPrivate();
-    std::cout << "Source HighPrecision two-frame native StepA/StepB goldens, state and replay passed\n";
+    std::cout << "Source HighPrecision native StepA/StepB goldens, compensated boundaries, state and replay passed\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
