@@ -14,7 +14,7 @@
 | 受清点文件 | 259 |
 | 合计行数 | 180,437 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 59 |
+| 有测试引用 | 61 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -276,12 +276,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
 | `eis.hpp` | 241 | ✓ | — |
 | `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
-| `projection.cpp` | 120 | ✓ | — |
+| `projection.cpp` | 120 | ✓ | migration_projection |
 | `eis_heading_atan2.hpp` | 93 | ✓ | — |
 | `eis_rotation.hpp` | 92 | ✓ | — |
 | `eis_global_render.hpp` | 79 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
 | `eis_half_angle_math.hpp` | 63 | ✓ | — |
-| `projection.hpp` | 47 | ✓ | — |
+| `projection.hpp` | 47 | ✓ | migration_projection |
 | `eis_stabilizer.hpp` | 40 | ✓ | eis_stabilizer |
 | `eis_frame_matrices.hpp` | 38 | ✓ | — |
 
@@ -408,12 +408,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 6 |
+| 已完整迁移 | 7 |
 | 部分迁移 | 1 |
-| 待迁移 | 139 |
+| 待迁移 | 138 |
 | 产品源码总行数 | 54,182 |
-| 待迁移行数 | 52,913 |
-| 完成度（按行） | 2.3% |
+| 待迁移行数 | 52,793 |
+| 完成度（按行） | 2.6% |
 
 ### 已迁移
 
@@ -424,6 +424,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
+| `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
 | `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
 
 ### 部分迁移（仍计入待迁移）
@@ -491,4 +492,4 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
 - `src/math.cpp` — 211 行 → modules/Core
 - `src/internal/ordinary_gles_session.hpp` — 204 行 → unclassified
-- …… 另有 121 个文件
+- …… 另有 119 个文件
