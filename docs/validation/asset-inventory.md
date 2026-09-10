@@ -406,12 +406,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 27 |
-| 部分迁移 | 10 |
-| 待迁移 | 118 |
+| 已完整迁移 | 28 |
+| 部分迁移 | 9 |
+| 待迁移 | 117 |
 | 产品源码总行数 | 54,186 |
-| 待迁移行数 | 51,009 |
-| 完成度（按行） | 5.9% |
+| 待迁移行数 | 48,760 |
+| 完成度（按行） | 10.0% |
 
 ### 已迁移
 
@@ -444,6 +444,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
 | `src/seam_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
 | `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
+| `src/video_metadata.cpp` | plugins/containers/isobmff + modules/Core wire + plugins/cameras/dji |
 
 ### 部分迁移（仍计入待迁移）
 
@@ -458,7 +459,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
-| `src/video_metadata.cpp` | ISO BMFF 容器层 → plugins/containers/isobmff；protobuf 线格式解码 → modules/Core 的 pano::wire；机型 schema、出厂标定、逐帧解析与温度时间轴 → plugins/cameras/dji；切片姿态采样 → plugins/recipes/studio1211；只剩公开入口的组装 |
 
 ### 待迁移的前 20 大文件
 
@@ -468,7 +468,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `stitcher.cpp` | 3925 | recipes + research/harness (split) | P0+P2 |
 | `gpu_compute_gles.cpp` | 3343 | platforms/providers/opengl | P3 |
 | `exposure.cpp` | 3092 | plugins/recipes/studio1211/photometric | P2 |
-| `video_metadata.cpp` | 2249 | plugins/cameras/dji | P2 |
 | `flow.cpp` | 2116 | plugins/recipes/studio1211 | P2 |
 | `eis_mesh.cpp` | 1945 | plugins/recipes/studio1211/geometry | P2 |
 | `pis_flow_ai.cpp` | 1919 | plugins/recipes/studio1211 | P2 |
@@ -484,6 +483,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `hw_video_codec_ffmpeg.cpp` | 823 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `gpu_compute_cuda.cpp` | 814 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `hevc_mp4_muxer_ffmpeg.cpp` | 742 | plugins/containers + plugins/sinks | P2 |
+| `nn_color.cpp` | 686 | plugins/recipes/studio1211 | P2 |
 
 ## 进入产品库但无测试引用
 

@@ -21,6 +21,7 @@
 #include "pano/cameras/dji/factory_calibration.hpp"
 #include "pano/cameras/dji/metadata_frames.hpp"
 #include "pano/cameras/dji/temperature_timeline.hpp"
+#include "pano/cameras/dji/video_metadata.hpp"
 #include "pano/cameras/dji/metadata_schema.hpp"
 #include "pano/containers/isobmff/reader.hpp"
 
@@ -717,6 +718,63 @@ void compareTemperatureTimeline(const std::vector<FrameOptions>& frames,
     }
 }
 
+int wholeFilesCompared = 0;
+
+// 组装层：整份文件走一遍，和旧的 parseDjiVideoMetadata 比全部字段。
+// 前面几批分别验证了每一层；这一条验证串起来之后没有漏掉任何东西。
+void compareWholeFile(const std::vector<std::uint8_t>& mp4, const char* label) {
+    auto legacy = panostitchkit::parseDjiVideoMetadata(mp4.data(), mp4.size());
+    auto migrated = dji::parseVideoMetadata(mp4);
+    if (static_cast<bool>(legacy) != static_cast<bool>(migrated)) {
+        note(label);
+        return;
+    }
+    if (!legacy) return;
+    const panostitchkit::DjiVideoMetadata& a = legacy.value();
+    const dji::VideoMetadata b = std::move(migrated).value();
+
+    if (a.product_schema != b.productSchema ||
+        a.metadata_track_count != b.trackCount ||
+        a.metadata_track_indices != b.trackIndices ||
+        a.metadata_sample_count != b.sampleCount ||
+        a.proto_file_name != b.clip.protoFileName ||
+        a.library_proto_version != b.clip.libraryProtoVersion ||
+        a.product_proto_version != b.clip.productProtoVersion ||
+        a.product_name != b.clip.productName ||
+        a.imu_sampling_rate != b.clip.imuSamplingRate ||
+        a.sensor_frame_rate != b.clip.sensorFrameRate ||
+        a.readout_time != b.clip.readoutTime ||
+        a.sensor_direction != b.clip.sensorDirection ||
+        a.itd_value != b.clip.itdValue || a.lro_value != b.clip.lroValue ||
+        a.sensor_width != b.clip.sensorWidth ||
+        a.sensor_height != b.clip.sensorHeight ||
+        a.eis_itd_value != b.eisItdValue ||
+        a.calibration_lens_model != b.calibrationLensModel ||
+        a.calibration.has_value() != b.calibration.has_value()) {
+        note(label);
+        return;
+    }
+    if (a.calibration.has_value() &&
+        (!sameLens(a.calibration->master, b.calibration->master) ||
+         !sameLens(a.calibration->slave, b.calibration->slave))) {
+        note(label);
+        return;
+    }
+    if (a.imu_frames.size() != b.imuFrames.size() ||
+        a.exposure_frames.size() != b.exposureFrames.size() ||
+        a.sensor_temperature_frames.size() != b.temperatureFrames.size()) {
+        note(label);
+        return;
+    }
+    for (std::size_t index = 0; index < a.imu_frames.size(); ++index) {
+        if (!sameFrame(a.imu_frames[index], b.imuFrames[index])) {
+            note(label);
+            return;
+        }
+    }
+    ++wholeFilesCompared;
+}
+
 }  // namespace
 
 int main() {
@@ -827,6 +885,37 @@ int main() {
                                "timeline empty");
     if (timelinesCompared == 0) {
         std::cerr << "no temperature timelines were compared\n";
+        ++failures;
+    }
+
+    // 组装层：单样本、多样本、双轨道、带标定、以及旧实现会拒绝的输入。
+    const std::vector<FrameOptions> assembled = {FrameOptions{},
+                                                 FrameOptions{}};
+    compareWholeFile(
+        makeMp4({makeFullProductMeta("dvtm_oq101.proto", false, false,
+                                     assembled)},
+                "djmd"),
+        "whole oq101");
+    compareWholeFile(
+        makeMp4({makeFullProductMeta("dvtm_oq102.proto", true, false,
+                                     assembled),
+                 makeFullProductMeta("dvtm_oq102.proto", true, false,
+                                     assembled)},
+                "djmd"),
+        "whole oq102 two samples");
+    compareWholeFile(
+        makeMp4({makeProductMetaWithCalibration("dvtm_oq101.proto", 6, 1)},
+                "djmd"),
+        "whole with calibration");
+    compareWholeFile(
+        makeMp4({makeFullProductMeta("dvtm_unknown.proto", false, false,
+                                     assembled)},
+                "djmd"),
+        "whole inferred");
+    compareWholeFile(makeMp4({makeProductMeta("dvtm_oq102.proto")}, "vide"),
+                     "whole non-metadata track");
+    if (wholeFilesCompared == 0) {
+        std::cerr << "no whole files were compared\n";
         ++failures;
     }
 

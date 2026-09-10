@@ -61,6 +61,33 @@ struct AttitudeBuffers {
     std::span<const Quaternion> next;
 };
 
+// Studio 1.1.45 build 26798 的 Pano 卷帘固定布局。
+//
+// 2400 张旋转表 = 上下各 240 张保护切片 + 中间 1920 张对应实际全景高度。
+// 保护切片存在的理由是采样位置会落到可见区之外：直接按 1920 张采样，
+// 边缘那几行会夹取到端点，成片顶底出现一圈不随运动变化的死区。
+inline constexpr std::size_t kPanoRollingSliceCount = 2400U;
+inline constexpr std::int32_t kPanoRollingSliceStart = 240;
+inline constexpr std::int32_t kPanoRollingSliceExtent = 1920;
+// 中心参考项：240 + (1920 - 1) / 2。
+inline constexpr std::size_t kPanoRollingReferenceIndex = 1199U;
+
+struct RollingSliceProfile {
+    SliceTiming timing;
+    // 是否把后一帧的姿态也接进采样缓冲。只有 videoMode 3 与 4 需要。
+    bool includeNextAttitudes = false;
+};
+
+// 完整的 2400 张表。
+RollingSliceProfile panoRollingSliceProfile(std::int32_t calculationMode = 0,
+                                            std::int32_t videoMode = 0) noexcept;
+
+// 完整表中 [240, 2160) 的等价活动区：输出 1920 张，第 y 张与完整表第
+// 240+y 张严格使用同一个公式。最终的等经纬回退路径用它，避免把上下的
+// 保护切片拉伸进可见画面。
+RollingSliceProfile panoRollingActiveSliceProfile(
+    std::int32_t calculationMode = 0, std::int32_t videoMode = 0) noexcept;
+
 // 逐位复刻的四元数球面插值。
 //
 // 点积与最终的加权和都用**指定顺序**的 fma，中间量停在 float：

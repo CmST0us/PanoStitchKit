@@ -283,3 +283,34 @@ Result<std::vector<Quaternion>> sampleSliceAttitudes(
 }
 
 }  // namespace pano::recipes::studio1211
+
+namespace pano::recipes::studio1211 {
+
+RollingSliceProfile panoRollingSliceProfile(std::int32_t calculationMode,
+                                            std::int32_t videoMode) noexcept {
+    RollingSliceProfile profile;
+    profile.timing.sliceCount = kPanoRollingSliceCount;
+    profile.timing.sliceStart = kPanoRollingSliceStart;
+    profile.timing.sliceExtent = kPanoRollingSliceExtent;
+    profile.timing.calculationMode = calculationMode;
+    profile.timing.videoMode = videoMode;
+    profile.includeNextAttitudes = videoMode == 3 || videoMode == 4;
+    return profile;
+}
+
+RollingSliceProfile panoRollingActiveSliceProfile(
+    std::int32_t calculationMode, std::int32_t videoMode) noexcept {
+    RollingSliceProfile profile;
+    // 活动区的 sliceStart 是 0，但 sliceExtent 仍是 1920——这样第 y 张的
+    // 行位置与完整表第 240+y 张一致。改 extent 会让公式整体变形。
+    profile.timing.sliceCount =
+        static_cast<std::size_t>(kPanoRollingSliceExtent);
+    profile.timing.sliceStart = 0;
+    profile.timing.sliceExtent = kPanoRollingSliceExtent;
+    profile.timing.calculationMode = calculationMode;
+    profile.timing.videoMode = videoMode;
+    profile.includeNextAttitudes = videoMode == 3 || videoMode == 4;
+    return profile;
+}
+
+}  // namespace pano::recipes::studio1211
