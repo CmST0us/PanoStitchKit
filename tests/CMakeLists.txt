@@ -1,0 +1,103 @@
+# Fixture-only SDK regressions. Opt in with PANOSTITCHKIT_BUILD_TESTS=ON.
+function(psk_test name extension)
+    add_executable(psk_test_${name} test_${name}.${extension})
+    target_link_libraries(psk_test_${name} PRIVATE PanoStitchKit::panostitchkit)
+    target_include_directories(psk_test_${name} PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_BINARY_DIR}/apps/cli")
+    target_compile_definitions(psk_test_${name} PRIVATE PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+    set_target_properties(psk_test_${name} PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)
+    add_test(NAME sdk.${name} COMMAND psk_test_${name})
+    set_tests_properties(sdk.${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endfunction()
+foreach(name
+    ai_temporal_portable
+    bounded_channel
+    cylinder_cpst
+    dji_model_resource
+    dma_buf_identity
+    edge_frame_input_portable
+    eis_cpu_cylinder
+    eis_global_render
+    eis_half_angle_math
+    eis_heading_atan2
+    eis_rotation
+    eis_stabilizer
+    gpu_compute
+    gpu_p010
+    hevc_configuration
+    hevc_mp4_muxer
+    high_capacity_cpu_scope
+    high_precision_temporal
+    high_precision_tensor
+    hw_video_codec
+    main
+    metal_sin_first_stage
+    mpp_p010
+    mpp_p010_pool
+    nn_fixed16
+    oq101_main10_stitcher
+    ordinary_buffer_plan
+    ordinary_portable_model
+    osv_demuxer
+    osv_frame_scheduler
+    p010_bt709
+    pis_flow_ai_layout
+    pis_flow_ai_portable
+    rgba16_float_path
+    row_worker_pool
+    serial_worker
+    unorm16_half
+    video_toolbox_codec
+)
+    psk_test(${name} cpp)
+endforeach()
+# These hashes were captured from the Apple reference. The unchanged baseline
+# also differs on GCC/Linux; keep cross-platform numerical comparisons explicit.
+if(APPLE OR PANOSTITCHKIT_TEST_APPLE_REFERENCE)
+    foreach(name compensation_alpha compensation_curve compensation_frame compensation_gains compensation_postprocess dynamic_seam_1211 edge_compensation)
+        psk_test(${name} cpp)
+        set_tests_properties(sdk.${name} PROPERTIES LABELS "apple-reference")
+    endforeach()
+endif()
+if(APPLE)
+    psk_test(metal_gpu cpp)
+    psk_test(compensation_images cpp)
+    psk_test(high_precision_backbone cpp)
+    psk_test(high_precision_compensation_parameters cpp)
+    psk_test(high_precision_flow_model cpp)
+    psk_test(high_precision_pipeline cpp)
+    psk_test(high_precision_post_models cpp)
+    psk_test(metal_p010 mm)
+    psk_test(pis_flow_ai_coreml cpp)
+    psk_test(pis_flow_ai_estimator cpp)
+    psk_test(pis_flow_ai_pipeline cpp)
+    psk_test(pis_flow_ai_resample cpp)
+    psk_test(pis_flow_ai_temporal cpp)
+    psk_test(pis_flow_ai_warp cpp)
+
+    target_sources(psk_test_ai_temporal_portable PRIVATE "${PROJECT_SOURCE_DIR}/src/pis_flow_ai_temporal_portable.cpp")
+    target_sources(psk_test_ordinary_portable_model PRIVATE "${PROJECT_SOURCE_DIR}/src/pis_flow_ai_coreml_portable.cpp")
+    if(TARGET pano-stitch)
+        psk_test(osv_main10_cli mm)
+    endif()
+elseif(PANOSTITCHKIT_HAS_GLES_GPU)
+    psk_test(pis_flow_ai_resample cpp)
+endif()
+if(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX)
+    target_link_libraries(psk_test_hevc_mp4_muxer PRIVATE PkgConfig::PANOSTITCHKIT_FFMPEG)
+    target_compile_definitions(psk_test_hevc_mp4_muxer PRIVATE PANOSTITCHKIT_TEST_FFMPEG_MUX=1)
+endif()
+foreach(name eis_half_angle_math eis_heading_atan2 metal_sin_first_stage)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(psk_test_${name} PRIVATE -ffp-contract=off)
+    endif()
+endforeach()
+if(TARGET pano-stitch)
+    add_test(NAME cli.help COMMAND pano-stitch --help)
+    add_test(NAME cli.resources COMMAND pano-stitch --check-resources)
+endif()
+
+if(PANOSTITCHKIT_INSTALL_RESOURCES)
+    add_test(NAME package.relocation COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_ROOT=${PROJECT_SOURCE_DIR}" "-DBINARY_ROOT=${PROJECT_BINARY_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_install_package.cmake")
+endif()

@@ -1,5 +1,5 @@
-#include "high_precision_post_fixture.hpp"
-#include "high_precision_post_golden.hpp"
+#include "fixtures/high_precision_post_fixture.hpp"
+#include "fixtures/high_precision_post_golden.hpp"
 #include <mach-o/dyld.h>
 #include <filesystem>
 #include <iostream>

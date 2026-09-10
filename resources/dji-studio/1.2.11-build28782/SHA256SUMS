@@ -32,8 +32,6 @@ f20a65ddddbd40c520f732e09d8953ebc577de44f97e0d8dcc2ffdb538f7de16  ./Stitcher-Mac
 76aa04d5c33a3a4e1a13e76da68e1acb8a6703993310ef40993cfb53a605c7e4  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc323476389def0.mlmodelc/model1/coremldata.bin.eng.enc
 0ac336de938030dc560406c8f5e56fe098a477abaae24b29d8f85cea1bd69ae0  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc323476389def0.mlmodelc/model1/model.mil.eng.enc
 55fef5f0788ff83bac0229b5eca9a844853f7e064efded4b2c84c0976a355234  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc323476389def0.mlmodelc/model1/weights/1-weight.bin.eng.enc
-d3f085e4cc169e8feee69d562521ac3d9a2b6b8afa177e54c50b45f1e383ed1b  ./Stitcher-Mac.bundle/case_00/audio_highlight_model/.gitattributes
-3b9a92134959b0286c51eb87662d2780104476c3e28b4b36e8144c8b47cab31a  ./Stitcher-Mac.bundle/case_00/audio_highlight_model/abc023416689def0.bin
 4f7a3371487be40bdbb929309d1607adde5cd1702bb7f5d3323d1c82833a406f  ./Stitcher-Mac.bundle/case_00/default-dymask-master.png
 2b32a11521d260036e725e5dac2a4eb927888c61f6f4126e8700ee25dd25f7cd  ./Stitcher-Mac.bundle/case_00/default-dymask-slave.png
 8b3b9312c22657c07dc44b4c6c57f02bc68dca7c049ff61ed9fe11a60e8f6611  ./Stitcher-Mac.bundle/case_00/default-mask-00.png

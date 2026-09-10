@@ -1,0 +1,3 @@
+#pragma once
+#define SDK_RESOURCE_ROOT "@PanoStitchKit_RESOURCE_ROOT@"
+#define SDK_MODEL_ROOT "@PanoStitchKit_MODEL_ROOT@"

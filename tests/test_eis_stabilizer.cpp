@@ -1,6 +1,6 @@
 #include "panostitchkit/eis_stabilizer.hpp"
-#include "oq101_eis_golden.hpp"
-#include "oq101_eis_variations.hpp"
+#include "fixtures/oq101_eis_golden.hpp"
+#include "fixtures/oq101_eis_variations.hpp"
 
 #include <cmath>
 #include <cstring>

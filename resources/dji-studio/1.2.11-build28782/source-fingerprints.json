@@ -35,5 +35,11 @@
       "sha256": "57ad65a22b216c9cf135155fb20cd448f3c6b2ce7f2a2961a2b88a96db82d021",
       "provenance": "Exported from the bundled 1920x1920 OQ102 PNG using system MetalKit with SRGB disabled, by tools/research_export_metal_mask.mm; R8Unorm red bytes, gzip mtime=0."
     }
+  ],
+  "sdk_excluded_resources": [
+    {
+      "path": "Stitcher-Mac.bundle/case_00/audio_highlight_model/abc023416689def0.bin",
+      "reason": "Audio highlight classification is not used by the stitching SDK; the prior repository contained only its Git LFS pointer."
+    }
   ]
 }

@@ -1,7 +1,7 @@
-#include "compensation_gain_factors_fixture.hpp"
-#include "compensation_gain_factors_golden.hpp"
-#include "compensation_gain_solver_fixture.hpp"
-#include "compensation_gain_solver_golden.hpp"
+#include "fixtures/compensation_gain_factors_fixture.hpp"
+#include "fixtures/compensation_gain_factors_golden.hpp"
+#include "fixtures/compensation_gain_solver_fixture.hpp"
+#include "fixtures/compensation_gain_solver_golden.hpp"
 #include <iostream>
 #include <limits>
 #include <stdexcept>

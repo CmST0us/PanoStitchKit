@@ -1,8 +1,8 @@
 #include "panostitchkit/pis_flow_ai_pipeline.hpp"
-#include "dynamic_seam_fixture.hpp"
-#include "dynamic_seam_1211_golden.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
-#include "ai_pipeline_golden.hpp"
+#include "fixtures/dynamic_seam_fixture.hpp"
+#include "fixtures/dynamic_seam_1211_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/ai_pipeline_golden.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <cmath>

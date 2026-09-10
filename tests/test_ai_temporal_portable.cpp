@@ -1,7 +1,7 @@
 #include "panostitchkit/pis_flow_ai_temporal.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
-#include "ai_temporal_golden.hpp"
-#include "ai_edge_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/ai_temporal_golden.hpp"
+#include "fixtures/ai_edge_golden.hpp"
 #include "../src/gpu_compute_backend.hpp"
 #include <algorithm>
 #include <cmath>

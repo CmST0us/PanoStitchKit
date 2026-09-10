@@ -1,5 +1,5 @@
-#include "high_precision_temporal_fixture.hpp"
-#include "high_precision_temporal_golden.hpp"
+#include "fixtures/high_precision_temporal_fixture.hpp"
+#include "fixtures/high_precision_temporal_golden.hpp"
 #include <iostream>
 #include <stdexcept>
 #if defined(__APPLE__)

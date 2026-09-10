@@ -1,0 +1,83 @@
+{
+  "version": 2,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Production SDK and CLI",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PANOSTITCHKIT_BUILD_TESTS": false
+      }
+    },
+    {
+      "name": "macos",
+      "inherits": "release",
+      "cacheVariables": {
+        "PANOSTITCHKIT_PLATFORM": "macos",
+        "PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP": false
+      }
+    },
+    {
+      "name": "linux-rk3588",
+      "inherits": "release",
+      "cacheVariables": {
+        "PANOSTITCHKIT_PLATFORM": "rk3588",
+        "PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP": true
+      }
+    },
+    {
+      "name": "sdk-only",
+      "inherits": "release",
+      "cacheVariables": {
+        "PANOSTITCHKIT_PLATFORM": "portable",
+        "PANOSTITCHKIT_BUILD_CLI": false,
+        "PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP": false
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "release",
+      "cacheVariables": {
+        "PANOSTITCHKIT_BUILD_TESTS": true
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "macos",
+      "configurePreset": "macos"
+    },
+    {
+      "name": "linux-rk3588",
+      "configurePreset": "linux-rk3588"
+    },
+    {
+      "name": "sdk-only",
+      "configurePreset": "sdk-only"
+    },
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

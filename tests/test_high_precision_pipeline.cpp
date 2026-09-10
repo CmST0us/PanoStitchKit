@@ -1,8 +1,8 @@
 #include "panostitchkit/high_precision_pipeline.hpp"
 #include "panostitchkit/stitcher.hpp"
-#include "high_precision_area_fixture.hpp"
-#include "high_precision_pipeline_golden.hpp"
-#include "high_precision_product_golden.hpp"
+#include "fixtures/high_precision_area_fixture.hpp"
+#include "fixtures/high_precision_pipeline_golden.hpp"
+#include "fixtures/high_precision_product_golden.hpp"
 static_assert(hp_product_fixture::hashes[0] == hp_pipeline_fixture::golden[2]);
 static_assert(hp_product_fixture::hashes[1] == hp_pipeline_fixture::golden[5]);
 #include <mach-o/dyld.h>

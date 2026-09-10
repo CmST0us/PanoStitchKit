@@ -1,9 +1,9 @@
 #include "panostitchkit/pis_flow_ai_pipeline.hpp"
 #include "panostitchkit/metal_gpu.hpp"
-#include "pis_flow_ai_temporal_fixture.hpp"
-#include "ai_compensation_analyzer_fixture.hpp"
-#include "ai_panorama_fixture.hpp"
-#include "ai_panorama_golden.hpp"
+#include "fixtures/pis_flow_ai_temporal_fixture.hpp"
+#include "fixtures/ai_compensation_analyzer_fixture.hpp"
+#include "fixtures/ai_panorama_fixture.hpp"
+#include "fixtures/ai_panorama_golden.hpp"
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>

@@ -1,6 +1,6 @@
-#include "compensation_alpha_fixture.hpp"
-#include "compensation_alpha_golden.hpp"
-#include "compensation_layout_golden.hpp"
+#include "fixtures/compensation_alpha_fixture.hpp"
+#include "fixtures/compensation_alpha_golden.hpp"
+#include "fixtures/compensation_layout_golden.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
