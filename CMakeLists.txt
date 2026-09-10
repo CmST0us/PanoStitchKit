@@ -44,6 +44,18 @@ option(PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP "Use the included Linux ARM64 MPP/RGA/
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+
+# 新架构的模块层。MODULES_ONLY 只构建它们，用来证明中立模块不需要任何
+# GPU / DMA / codec / NPU SDK 就能编译——这是 P1 的出口门。
+option(PANOSTITCHKIT_MODULES_ONLY "Build only the platform-neutral modules" OFF)
+if(PANOSTITCHKIT_BUILD_TESTS)
+    enable_testing()
+endif()
+add_subdirectory(modules)
+if(PANOSTITCHKIT_MODULES_ONLY)
+    message(STATUS "PanoStitchKit: modules-only build (no legacy library, no CLI)")
+    return()
+endif()
 include(cmake/Rockchip.cmake)
 include(cmake/Resources.cmake)
 include(cmake/Library.cmake)
