@@ -287,9 +287,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `exposure.cpp` | 3092 | ✓ | migration_exposure |
+| `exposure.cpp` | 3092 | ✓ | migration_exposure, migration_exposure_field |
 | `edge_compensation.cpp` | 469 | ✓ | high_precision_compensation_parameters, migration_edge_compensation |
-| `exposure.hpp` | 371 | ✓ | migration_exposure |
+| `exposure.hpp` | 371 | ✓ | migration_exposure, migration_exposure_field |
 | `compensation_postprocess.cpp` | 328 | ✓ | — |
 | `edge_compensation.hpp` | 297 | ✓ | high_precision_compensation_parameters, migration_edge_compensation |
 | `compensation_images.cpp` | 260 | ✓ | — |
@@ -406,12 +406,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 30 |
-| 部分迁移 | 9 |
-| 待迁移 | 115 |
+| 已完整迁移 | 31 |
+| 部分迁移 | 8 |
+| 待迁移 | 114 |
 | 产品源码总行数 | 54,186 |
-| 待迁移行数 | 45,056 |
-| 完成度（按行） | 16.8% |
+| 待迁移行数 | 41,964 |
+| 完成度（按行） | 22.6% |
 
 ### 已迁移
 
@@ -429,6 +429,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
+| `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
@@ -456,7 +457,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis.cpp` | 四元数球面插值 djiEisQuaternionSlerp → plugins/recipes/studio1211；增稳滤波与网格生成待迁 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
-| `src/exposure.cpp` | 颜色转换、求解权重、增益求解与亮度边界 → plugins/recipes/studio1211；直方图前置、块分析与时域后处理待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
 | `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
@@ -469,7 +469,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `metal_gpu.cpp` | 4499 | platforms/providers/metal | P2 |
 | `stitcher.cpp` | 3925 | recipes + research/harness (split) | P0+P2 |
 | `gpu_compute_gles.cpp` | 3343 | platforms/providers/opengl | P3 |
-| `exposure.cpp` | 3092 | plugins/recipes/studio1211/photometric | P2 |
 | `flow.cpp` | 2116 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai.cpp` | 1919 | plugins/recipes/studio1211 | P2 |
 | `oq101_main10_stitcher.cpp` | 1818 | modules/Kit + modules/Runtime | P2 |
@@ -486,6 +485,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `nn_color.cpp` | 686 | plugins/recipes/studio1211 | P2 |
 | `osv_demuxer_ffmpeg.cpp` | 676 | plugins/containers + plugins/sinks | P2 |
 | `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
+| `pis_flow_ab_sun_glare.cpp` | 483 | plugins/recipes/studio1211 | P2 |
 
 ## 进入产品库但无测试引用
 
