@@ -217,6 +217,10 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/exposure.cpp": "颜色转换、求解权重、增益求解与亮度边界 → "
                         "plugins/recipes/studio1211；直方图前置、块分析与"
                         "时域后处理待迁",
+    "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
+                                   "统计）→ platforms/providers/host；编排入口 "
+                                   "analyzeEdgeImagesPortable 待迁，它依赖尚未"
+                                   "迁移的 collectEdgeMaskPortable",
     "src/eis_rotation.cpp": "七个纯矩阵函数 → plugins/recipes/studio1211；"
                             "两个从工厂标定构建校准参数的入口待迁"
                             "（需要 pitch/yaw/roll 与标定温度字段）",
