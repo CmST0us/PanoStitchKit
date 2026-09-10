@@ -1106,6 +1106,69 @@ void directMeshGeometry() {
             <<" max="<<difference<<" seam_boundary_margin=4\n";
     }
 }
+void rotationGrid() {
+    struct Environment {
+        const char* name;bool had=false;std::string saved;
+        explicit Environment(const char* key):name(key){if(const auto* value=std::getenv(key)){had=true;saved=value;}}
+        void set(const char* value){require(setenv(name,value,1)==0,"Cannot set grid test mode");}
+        ~Environment(){if(had)setenv(name,saved.c_str(),1);else unsetenv(name);}
+    } meshMode("PSK_DMA_DIRECT_MESH"),gridMode("PSK_DMA_ROTATION_GRID");
+    meshMode.set("1");gridMode.set("0");
+    MappedDma master(width,fullHeight),slave(width,fullHeight);
+    master.pattern(0,0);slave.pattern(0,0);
+    auto rgba=master.read();auto seam=take(Image::allocate(width,rows,PixelFormat::bgra8));
+    for(unsigned y=0;y<rows;++y)for(unsigned x=0;x<width;++x){
+        const auto* from=rgba.pixels.data()+(firstRow+y)*rgba.row_stride+x*4;
+        auto* to=seam.pixels.data()+y*seam.row_stride+x*4;
+        to[0]=from[2];to[1]=from[1];to[2]=from[0];to[3]=255;
+    }
+    const auto geometry=mesh();const auto cpst=identityCpst();
+    DjiEisCpuCylinderOptions options;options.stitch_width=float(rows)/fullHeight;
+    GpuComputeSession reference;initialize(reference);
+    // Same-width/different-height and non-multiple-of-step outputs catch stale
+    // trig/grid sizes, edge cells and reallocation on the very next render.
+    const std::array<std::pair<unsigned,unsigned>,5> sizes{{
+        {960,480},{974,486},{960,400},{640,360},{960,480}}};
+    for(const char* step:{"8","16","32"}){
+        gridMode.set(step);GpuComputeSession grid;initialize(grid);
+        for(unsigned index=0;index<sizes.size()+1;++index){
+            const auto size=sizes[index%sizes.size()];
+            MappedDma expected(size.first,size.second),actual(size.first,size.second);
+            DjiEisGlobalRotation3 rotation;
+            const float yaw=.27f*float(index+1),pitch=.41f*float(index);
+            const float cy=std::cos(yaw),sy=std::sin(yaw),cp=std::cos(pitch),sp=std::sin(pitch);
+            rotation.values={cy*cp,-sy,cy*sp,sy*cp,cy,sy*sp,-sp,0,cp};
+            if(index==sizes.size()){
+                rotation.values={};
+                for(auto* session:{&reference,&grid}){
+                    auto status=session->renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seam.view(),width,fullHeight,
+                        cpst,rotation,options,actual.image);
+                    require(!status && status.code==ErrorCode::invalid_argument,"Degenerate rotation was accepted");
+                }
+                rotation=DjiEisGlobalRotation3{}; // Both sessions must still accept a valid render.
+            }
+            check(reference.renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seam.view(),width,fullHeight,
+                cpst,rotation,options,expected.image));
+            check(grid.renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seam.view(),width,fullHeight,
+                cpst,rotation,options,actual.image));
+            const auto first=actual.read();
+            compare(expected.read(),first,3,"Adaptive rotation smooth generated colors");
+            std::shared_ptr<DmaBufCompletion> completion;
+            check(grid.renderCpstCylinderGlobalDmaBuf(geometry,slave.image,master.image,seam.view(),width,fullHeight,
+                cpst,rotation,options,actual.image,&completion));
+            require(bool(completion),"Grid render omitted asynchronous completion");check(completion->wait());
+            compare(first,actual.read(),0,"Grid first allocation versus cached asynchronous repeat");
+        }
+        grid.reset();
+        std::cout<<"passed=rotation_grid_generated step="<<step<<" rotations=6 resized_outputs=5 sync_async_exact=1\n";
+    }
+    gridMode.set("16");asynchronousDma(geometry);
+    // Force invalid flags through the SDK independently of CLI validation.
+    gridMode.set("999999999999999999999");GpuComputeSession invalid;
+    auto status=invalid.initialize(GpuComputeBackend::opengl_es);
+    require(!status && status.code==ErrorCode::invalid_argument,"SDK accepted an invalid grid setting");
+    std::cout<<"passed=rotation_grid_invalid_setting\n";
+}
 void allocationReuse(const DjiEisDualCameraCpuMesh& geometry,const DjiPanoRectMaskPair& mask) {
     AllocationCacheScope enabled;
     MappedDma master(width,fullHeight),slave(width,fullHeight),replacement(width,fullHeight),output(width,fullHeight);
@@ -1329,17 +1392,18 @@ void nativeModelInput(const std::string& file) {
 } // namespace
 
 int main(int argc,char** argv) try {
-    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false,nativeInputOnly=false;
+    std::string model;bool callbackOnly=false,alphaOnly=false,statisticsOnly=false,edgeOnly=false,ordinaryOnly=false,nativeInputOnly=false,rotationOnly=false;
     for(int at=1;at<argc;++at) {
         const std::string option=argv[at];
-        if(option=="--native-input-only")nativeInputOnly=true;
+        if(option=="--rotation-grid-only")rotationOnly=true;
+        else if(option=="--native-input-only")nativeInputOnly=true;
         else if(option=="--callback-only")callbackOnly=true;
         else if(option=="--alpha-only")alphaOnly=true;
         else if(option=="--statistics-only")statisticsOnly=true;
         else if(option=="--edge-statistics-only")edgeOnly=true;
         else if(option=="--ordinary-statistics-only")ordinaryOnly=true;
         else if(option=="--rknn-model" && at+1<argc)model=argv[++at];
-        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only | --native-input-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only");
+        else throw std::runtime_error("Usage: pano_test_gles_resident_images [--rknn-model file] [--callback-only | --native-input-only] | --alpha-only | --statistics-only | --edge-statistics-only | --ordinary-statistics-only | --rotation-grid-only");
     }
     require(!nativeInputOnly || (!model.empty() && !callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && !ordinaryOnly),"--native-input-only requires only --rknn-model");
     require(!callbackOnly || !model.empty(),"--callback-only requires --rknn-model");
@@ -1347,7 +1411,9 @@ int main(int argc,char** argv) try {
     require(!statisticsOnly || (!callbackOnly && !alphaOnly && model.empty()),"--statistics-only cannot be combined with other options");
     require(!edgeOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && model.empty()),"--edge-statistics-only cannot be combined with other options");
     require(!ordinaryOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && model.empty()),"--ordinary-statistics-only cannot be combined with other options");
+    require(!rotationOnly || (!callbackOnly && !alphaOnly && !statisticsOnly && !edgeOnly && !ordinaryOnly && !nativeInputOnly && model.empty()),"--rotation-grid-only cannot be combined with other options");
     internal::ScopedGpuImageProcessing fast;
+    if(rotationOnly){rotationGrid();return 0;}
     if(nativeInputOnly){nativeModelInput(model);return 0;}
     if(ordinaryOnly){residentOrdinaryStatistics();return 0;}
     if(edgeOnly){residentEdgeStatistics();return 0;}
