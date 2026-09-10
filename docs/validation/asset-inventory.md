@@ -408,11 +408,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 13 |
+| 已完整迁移 | 14 |
 | 部分迁移 | 5 |
-| 待迁移 | 132 |
+| 待迁移 | 131 |
 | 产品源码总行数 | 54,182 |
-| 待迁移行数 | 51,761 |
+| 待迁移行数 | 51,741 |
 | 完成度（按行） | 4.5% |
 
 ### 已迁移
@@ -420,6 +420,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 旧实现 | 新位置 |
 | --- | --- |
 | `src/compensation_alpha.cpp` | plugins/recipes/studio1211/src/compensation_alpha.cpp |
+| `src/compensation_frame.cpp` | plugins/recipes/studio1211/src/compensation_frame.cpp |
 | `src/compensation_gains.cpp` | plugins/recipes/studio1211/src/compensation_gains.cpp |
 | `src/compensation_histogram.cpp` | plugins/recipes/studio1211/src/compensation_histogram.cpp |
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |

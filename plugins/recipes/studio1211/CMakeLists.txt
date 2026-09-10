@@ -3,6 +3,7 @@
 
 add_library(pano_recipe_studio1211 STATIC
     src/compensation_alpha.cpp
+    src/compensation_frame.cpp
     src/compensation_gains.cpp
     src/compensation_histogram.cpp
     src/compensation_postprocess.cpp
