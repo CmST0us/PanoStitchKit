@@ -11,12 +11,12 @@
 
 | 指标 | 数量 |
 | --- | --- |
-| 受清点文件 | 189 |
-| 合计行数 | 168,748 |
-| 进入产品库编译 | 157 |
+| 受清点文件 | 259 |
+| 合计行数 | 180,437 |
+| 进入产品库编译 | 210 |
 | 有测试引用 | 59 |
 | **依赖 DJI 真实二进制** | **2** |
-| 未分类 | 6 |
+| 未分类 | 41 |
 
 ## DJI 二进制运行期依赖
 
@@ -56,19 +56,22 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `oq101_main10_stitcher.cpp` | 1818 | ✓ | oq101_main10_stitcher |
 | `oq101_main10_stitcher.hpp` | 282 | ✓ | oq101_main10_stitcher |
 
-### modules/Runtime　`P1`　3 文件 / 454 行
+### modules/Runtime　`P1`　4 文件 / 500 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `osv_frame_scheduler.cpp` | 309 | ✓ | osv_frame_scheduler |
 | `parallel_for_rows.hpp` | 86 | ✓ | — |
 | `osv_frame_scheduler.hpp` | 59 | ✓ | osv_frame_scheduler |
+| `bounded_channel.hpp` | 46 | ✓ | — |
 
-### platforms/interop/dmabuf-egl　`P3`　1 文件 / 66 行
+### platforms/interop/dmabuf-egl　`P3`　3 文件 / 109 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `dma_buf_image.hpp` | 66 | ✓ | — |
+| `egl_display_lease.hpp` | 25 | ✓ | — |
+| `dma_buf_identity.hpp` | 18 | ✓ | — |
 
 ### platforms/providers/apple-video　`P2`　2 文件 / 1,696 行
 
@@ -77,40 +80,58 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `video_toolbox_codec.mm` | 1401 | ✓ | metal_gpu, metal_p010, video_toolbox_codec |
 | `video_toolbox_codec.hpp` | 295 | ✓ | metal_gpu, metal_p010, video_toolbox_codec |
 
-### platforms/providers/host　`P2`　2 文件 / 686 行
+### platforms/providers/host　`P2`　3 文件 / 749 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `p010_bt709.cpp` | 562 | ✓ | metal_p010, migration_p010, p010_bt709 |
 | `p010_bt709.hpp` | 124 | ✓ | metal_p010, migration_p010, p010_bt709 |
+| `high_capacity_cpu_scope.hpp` | 63 | ✓ | — |
 
-### platforms/providers/metal　`P2`　9 文件 / 7,027 行
+### platforms/providers/metal　`P2`　15 文件 / 13,652 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `metal_gpu.cpp` | 4499 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
+| `metal_reciprocal_corrections.inc` | 4392 | — | — |
+| `metal_integer_reciprocals.inc` | 2050 | — | — |
 | `metal_p010.mm` | 1690 | ✓ | metal_gpu, metal_p010 |
 | `metal_gpu.hpp` | 263 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
 | `metal_p010_stub.cpp` | 154 | ✓ | — |
 | `metal_p010.hpp` | 140 | ✓ | metal_gpu, metal_p010 |
 | `metal_rgba16f_frame.hpp` | 108 | ✓ | — |
 | `metal_bgra8_frame.hpp` | 103 | ✓ | — |
+| `metal_float_sampler.hpp` | 59 | ✓ | — |
+| `metal_float_sampler_glsl.inc` | 49 | — | — |
 | `global_rotation_shader.inc` | 48 | — | — |
+| `metal_reciprocal.hpp` | 40 | ✓ | — |
+| `metal_sin_reduction.hpp` | 35 | ✓ | — |
 | `global_rotation_library.mm` | 22 | ✓ | — |
 
-### platforms/providers/opengl　`P3`　7 文件 / 4,573 行
+### platforms/providers/opengl　`P3`　18 文件 / 6,027 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `gpu_compute_gles.cpp` | 3343 | ✓ | — |
 | `gpu_compute.cpp` | 513 | ✓ | gpu_compute, gpu_p010 |
+| `ai_overlap_gles.inc` | 330 | — | — |
 | `gpu_compute.hpp` | 238 | ✓ | gpu_compute, gpu_p010 |
 | `gpu_stage_validation.cpp` | 235 | ✓ | — |
+| `ai_readback_gles.inc` | 199 | — | — |
+| `gles_ordinary_statistics.hpp` | 169 | ✓ | — |
+| `gles_edge_statistics.hpp` | 160 | ✓ | — |
+| `gles_timer_profile.hpp` | 151 | ✓ | — |
 | `gpu_compute_backend.hpp` | 137 | ✓ | — |
+| `ai_ordinary_statistics_gles.inc` | 109 | — | — |
+| `dma_rotation_grid_gles.inc` | 98 | — | — |
+| `dma_direct_mesh_gles.inc` | 91 | — | — |
 | `gpu_stage_validation.hpp` | 87 | ✓ | — |
+| `ai_edge_statistics_gles.inc` | 69 | — | — |
+| `ai_model_dma_gles.inc` | 68 | — | — |
 | `gpu_compute_gles_stub.cpp` | 20 | ✓ | — |
+| `ai_prepare_gles.hpp` | 10 | ✓ | — |
 
-### platforms/providers/rockchip-{mpp,rga}　`P3`　6 文件 / 512 行
+### platforms/providers/rockchip-{mpp,rga}　`P3`　8 文件 / 604 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
@@ -118,6 +139,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `mpp_video_encoder.cpp` | 168 | ✓ | — |
 | `rga_video.cpp` | 65 | ✓ | — |
 | `mpp_video_encoder.hpp` | 51 | ✓ | — |
+| `mpp_p010_pool.hpp` | 47 | ✓ | — |
+| `mpp_p010.hpp` | 45 | ✓ | — |
 | `mpp_video_decoder.hpp` | 32 | ✓ | — |
 | `rga_video.hpp` | 10 | ✓ | — |
 
@@ -167,7 +190,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `dng_metadata.cpp` | 851 | ✓ | eis_rotation |
 | `dng_metadata.hpp` | 136 | ✓ | eis_rotation |
 
-### plugins/recipes/studio1211　`P2`　46 文件 / 112,678 行
+### plugins/recipes/studio1211　`P2`　47 文件 / 112,685 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
@@ -217,6 +240,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_resample.hpp` | 30 | ✓ | pis_flow_ai_resample |
 | `pis_flow_ai_temporal_pipeline.cpp` | 17 | ✓ | — |
 | `pis_flow_ai_coreml_images.cpp` | 15 | ✓ | — |
+| `seam_blend_portable.hpp` | 7 | ✓ | — |
 
 ### plugins/recipes/studio1211-highprecision　`P4`　16 文件 / 1,239 行
 
@@ -239,7 +263,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `high_precision_prepare.hpp` | 21 | ✓ | — |
 | `high_precision_tensor.hpp` | 20 | ✓ | — |
 
-### plugins/recipes/studio1211/geometry　`P2`　15 文件 / 6,814 行
+### plugins/recipes/studio1211/geometry　`P2`　17 文件 / 6,970 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
@@ -253,13 +277,15 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `eis.hpp` | 241 | ✓ | — |
 | `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
 | `projection.cpp` | 120 | ✓ | — |
+| `eis_heading_atan2.hpp` | 93 | ✓ | — |
 | `eis_rotation.hpp` | 92 | ✓ | — |
 | `eis_global_render.hpp` | 79 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
+| `eis_half_angle_math.hpp` | 63 | ✓ | — |
 | `projection.hpp` | 47 | ✓ | — |
 | `eis_stabilizer.hpp` | 40 | ✓ | eis_stabilizer |
 | `eis_frame_matrices.hpp` | 38 | ✓ | — |
 
-### plugins/recipes/studio1211/photometric　`P2`　22 文件 / 6,125 行
+### plugins/recipes/studio1211/photometric　`P2`　31 文件 / 6,273 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
@@ -275,6 +301,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `compensation_histogram_portable.cpp` | 98 | ✓ | — |
 | `compensation_color_portable.cpp` | 94 | ✓ | — |
 | `compensation_alpha.cpp` | 68 | ✓ | — |
+| `compensation_scale.hpp` | 67 | ✓ | — |
 | `mps_gaussian_portable.cpp` | 65 | ✓ | — |
 | `edge_compensation_metal.inc` | 52 | — | — |
 | `compensation_correct_portable.cpp` | 50 | ✓ | — |
@@ -283,8 +310,16 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `compensation_histogram_metal.inc` | 45 | — | — |
 | `compensation_color_metal.inc` | 33 | — | — |
 | `compensation_alpha.hpp` | 26 | ✓ | — |
+| `edge_mask_byte_tables.hpp` | 24 | ✓ | — |
 | `compensation_frame.cpp` | 20 | ✓ | — |
+| `edge_light_portable.hpp` | 13 | ✓ | — |
 | `compensation_prepare_metal.inc` | 12 | — | — |
+| `compensation_color_portable.hpp` | 8 | ✓ | — |
+| `compensation_correct_portable.hpp` | 8 | ✓ | — |
+| `compensation_histogram_portable.hpp` | 7 | ✓ | — |
+| `compensation_prepare_portable.hpp` | 7 | ✓ | — |
+| `edge_mask_portable.hpp` | 7 | ✓ | — |
+| `mps_gaussian_portable.hpp` | 7 | ✓ | — |
 
 ### plugins/recipes/traditional　`P4`　2 文件 / 1,702 行
 
@@ -319,16 +354,51 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `ml_fis_runtime_lease.cpp` | 67 | — | — |
 | `ml_fis_runtime_lease.hpp` | 28 | — | — |
 
-### unclassified　`-`　6 文件 / 328 行
+### unclassified　`-`　41 文件 / 3,383 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
+| `ordinary_rknn.hpp` | 420 | ✓ | — |
+| `ordinary_graph.inc` | 315 | — | — |
+| `ai_metal_cache.hpp` | 299 | ✓ | — |
+| `ordinary_gles_session.hpp` | 204 | ✓ | — |
+| `apple_objc_runtime.hpp` | 187 | ✓ | — |
+| `row_worker_pool.hpp` | 167 | ✓ | — |
+| `nn_sha256.hpp` | 151 | ✓ | — |
+| `ordinary_gles_graph.hpp` | 147 | ✓ | — |
 | `video_toolbox_codec_stub.cpp` | 137 | ✓ | — |
+| `ai_transfer_batch.hpp` | 111 | ✓ | — |
+| `temporal_half.hpp` | 90 | ✓ | — |
+| `ordinary_statistics_analysis.hpp` | 87 | ✓ | — |
+| `nn_conv_fixed16_glsl.inc` | 75 | — | — |
+| `serial_worker.hpp` | 74 | ✓ | — |
+| `verified_model_cache.hpp` | 70 | ✓ | — |
+| `stage_profile.hpp` | 69 | ✓ | — |
+| `ordinary_mnn.hpp` | 67 | ✓ | — |
+| `nn_fixed16.hpp` | 66 | ✓ | — |
 | `panostitchkit.hpp` | 60 | ✓ | main |
+| `nn_fixed16_glsl.inc` | 59 | — | — |
 | `compensated_blend_portable.cpp` | 58 | ✓ | — |
+| `native_dma_completion.hpp` | 57 | ✓ | — |
+| `ordinary_buffer_plan.hpp` | 44 | ✓ | — |
+| `nn_conv_native_float_glsl.inc` | 40 | — | — |
+| `ai_model_dma_input.hpp` | 34 | ✓ | — |
+| `nn_elementwise_glsl.inc` | 34 | — | — |
 | `gpu_bgra8_frame.hpp` | 29 | ✓ | — |
+| `pano_mask_snapshot.hpp` | 28 | ✓ | — |
+| `gpu_bgra8_frame.hpp` | 24 | ✓ | — |
+| `nn_upsample_fixed16_glsl.inc` | 24 | — | — |
 | `ai_model_dma_input.hpp` | 24 | ✓ | — |
 | `dji_eis_runtime_internal.hpp` | 20 | — | — |
+| `ai_gpu_overlap.hpp` | 18 | ✓ | — |
+| `ordinary_model.hpp` | 17 | ✓ | — |
+| `nn_validate_half_glsl.inc` | 15 | — | — |
+| `gpu_image_processing.hpp` | 14 | ✓ | — |
+| `ai_estimator_stages.hpp` | 13 | ✓ | — |
+| `ai_prepare_gpu.hpp` | 10 | ✓ | — |
+| `ai_portable.hpp` | 9 | ✓ | — |
+| `ordinary_graph.hpp` | 9 | ✓ | — |
+| `compensated_blend_portable.hpp` | 7 | ✓ | — |
 
 ## 迁移燃尽（P2–P4）
 
@@ -337,18 +407,20 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 指标 | 数值 |
 | --- | --- |
-| 产品源文件总数 | 92 |
-| 已完整迁移 | 2 |
+| 产品源文件总数 | 145 |
+| 已完整迁移 | 4 |
 | 部分迁移 | 1 |
-| 待迁移 | 90 |
-| 产品源码总行数 | 50,510 |
-| 待迁移行数 | 49,594 |
-| 完成度（按行） | 1.8% |
+| 待迁移 | 141 |
+| 产品源码总行数 | 54,182 |
+| 待迁移行数 | 53,110 |
+| 完成度（按行） | 2.0% |
 
 ### 已迁移
 
 | 旧实现 | 新位置 |
 | --- | --- |
+| `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
+| `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
 | `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
 
@@ -402,10 +474,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/gpu_compute_cuda_kernels.hpp` — 546 行 → platforms/providers/{cuda,vaapi}
 - `src/pis_flow_ab_sun_glare.cpp` — 483 行 → plugins/recipes/studio1211
 - `src/pis_flow_ai_estimator.cpp` — 456 行 → plugins/recipes/studio1211
+- `src/internal/ordinary_rknn.hpp` — 420 行 → unclassified
 - `src/rgba16_flow.cpp` — 404 行 → plugins/recipes/studio1211
 - `include/panostitchkit/flow.hpp` — 384 行 → plugins/recipes/studio1211
 - `include/panostitchkit/exposure.hpp` — 371 行 → plugins/recipes/studio1211/photometric
 - `src/compensation_postprocess.cpp` — 328 行 → plugins/recipes/studio1211/photometric
+- `src/internal/ai_metal_cache.hpp` — 299 行 → unclassified
 - `src/hevc_annexb.cpp` — 277 行 → plugins/containers + plugins/sinks
 - `src/eis_rotation.cpp` — 261 行 → plugins/recipes/studio1211/geometry
 - `src/compensation_images.cpp` — 260 行 → plugins/recipes/studio1211/photometric
@@ -414,7 +488,5 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/gpu_stage_validation.cpp` — 235 行 → platforms/providers/opengl
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
 - `src/math.cpp` — 211 行 → modules/Core
-- `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
-- `src/mpp_video_decoder.cpp` — 186 行 → platforms/providers/rockchip-{mpp,rga}
-- `src/compensation_gains.cpp` — 176 行 → plugins/recipes/studio1211/photometric
-- …… 另有 68 个文件
+- `src/internal/ordinary_gles_session.hpp` — 204 行 → unclassified
+- …… 另有 121 个文件

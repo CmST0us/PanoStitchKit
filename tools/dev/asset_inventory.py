@@ -125,6 +125,9 @@ def scan() -> list[Asset]:
     assets: list[Asset] = []
     roots = [
         (ROOT / "src", ("*.cpp", "*.mm", "*.hpp", "*.inc")),
+        # 内部头文件同样是产品代码：其中不少是 header-only 的算法实现，
+        # 不清点它们会低估待迁移的工作量。
+        (ROOT / "src" / "internal", ("*.hpp", "*.inc")),
         (ROOT / "include" / "panostitchkit", ("*.hpp",)),
         (ROOT / "research/harness/dji-hosts/src", ("*.cpp", "*.hpp")),
         (ROOT / "research/harness/dji-hosts/include/panostitchkit/harness",
@@ -158,6 +161,10 @@ def scan() -> list[Asset]:
 MIGRATED: dict[str, str] = {
     "src/unorm16_half.cpp": "modules/Core/src/half.cpp",
     "src/p010_bt709.cpp": "platforms/providers/host/src/p010_bt709.cpp",
+    "src/internal/eis_half_angle_math.hpp":
+        "plugins/recipes/studio1211 heading_math.hpp",
+    "src/internal/eis_heading_atan2.hpp":
+        "plugins/recipes/studio1211 heading_math.hpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
@@ -237,8 +244,10 @@ def render(assets: list[Asset]) -> str:
     # 迁移燃尽：还有多少产品源码等待迁入新架构。
     production_sources = [
         a for a in assets
-        if a.production and a.path.suffix in {".cpp", ".mm"}
-        and not str(a.path).startswith("research/")
+        if a.production and not str(a.path).startswith("research/")
+        and (a.path.suffix in {".cpp", ".mm"}
+             # header-only 的内部实现同样要迁移。
+             or str(a.path).startswith("src/internal/"))
     ]
     migrated = [a for a in production_sources if str(a.path) in MIGRATED]
     partial = [a for a in production_sources

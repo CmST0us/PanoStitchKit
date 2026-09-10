@@ -147,6 +147,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/unorm16_half.cpp` | `pano::core` binary16 转换 | 全部 65536 位型穷举，对照旧库实际启用的 `arm64_neon_fp16` 后端 ✅ |
 | `src/p010_bt709.cpp` | `pano::platforms::host` P010 ↔ RGBA16Float | 固定种子伪随机 8 轮 + legal range 边界 + 非有限值极值图案，双向及往返 ✅ |
 | `src/multiband.cpp` 的权重构造 | `pano::recipes::studio1211` | 四维参数空间密集扫描（正常/退化/极窄重叠 × 6 种高度 × 3 种 bandStep × seam 落在区间内外），逐位比较 ✅ |
+| `src/internal/eis_half_angle_math.hpp` `eis_heading_atan2.hpp` | `pano::recipes::studio1211` heading math | 半角正弦 40 万点扫描 + 域边界；atan2 覆盖四象限、等幅、零轴、指数缩放分支与 gap 分支，比较 double 位型（含 NaN payload）✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_fixed16.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `seam_blend_portable.cpp` / `compensated_blend_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 迁入 `plugins/recipes/studio1211/`；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。
