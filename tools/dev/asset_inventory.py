@@ -220,6 +220,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211/src/multiband.cpp",
     "src/nn_color.cpp":
         "plugins/recipes/studio1211/src/nn_color.cpp",
+    "src/seam.cpp":
+        "plugins/recipes/studio1211 seam.cpp + dynamic_seam.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
@@ -235,9 +237,6 @@ MIGRATED: dict[str, str] = {
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
 # 这些**不计入**已完成——按整文件计会高估进度。
 PARTIALLY_MIGRATED: dict[str, str] = {
-    "src/seam.cpp": "动态规划核心与两个放大函数 → "
-                    "plugins/recipes/studio1211；openmcv2 掩码缩放与"
-                    "有状态的 DjiDynamicSeamFinder 待迁",
     "src/edge_compensation.cpp": "块级链路（随机 texel、离群剔除、空间/时域"
                                  "平滑、插值、展开、区域分类）→ "
                                  "plugins/recipes/studio1211；需要图像视图的"
@@ -402,15 +401,80 @@ def render(assets: list[Asset]) -> str:
     return "\n".join(lines)
 
 
+
+# 浮点收缩的 pragma 是**源文件级别**的数值约束。
+#
+# 迁移时按命名空间切割源码很容易把它一起切掉——它就在 include 之后、
+# namespace 之前。漏掉之后代码照常编译、结果差一个 ulp，只有逐位对照才会
+# 发现。这一条已经在 seam.cpp 上真实发生过一次。
+#
+# 因此这里维护一张显式表：旧文件关闭了收缩的，列出它迁到了哪些新文件；
+# 那些新文件必须同样带上 pragma。迁移这类文件时必须补这张表——漏补会让
+# 检查报"未登记"，而不是默默放过。
+FP_CONTRACT_PRAGMA = "fp contract(off)"
+
+FP_CONTRACT_TARGETS: dict[str, list[str]] = {
+    "src/compensation_alpha.cpp":
+        ["plugins/recipes/studio1211/src/compensation_alpha.cpp"],
+    "src/compensation_gains.cpp":
+        ["plugins/recipes/studio1211/src/compensation_gains.cpp"],
+    "src/compensation_histogram.cpp":
+        ["plugins/recipes/studio1211/src/compensation_histogram.cpp"],
+    "src/compensation_postprocess.cpp":
+        ["plugins/recipes/studio1211/src/compensation_postprocess.cpp"],
+    "src/edge_compensation.cpp":
+        ["plugins/recipes/studio1211/src/edge_compensation.cpp"],
+    "src/eis_rotation.cpp":
+        ["plugins/recipes/studio1211/src/eis_rotation.cpp"],
+    "src/pis_flow_ai_portable.cpp":
+        ["platforms/providers/host/src/flow_resample.cpp"],
+    "src/pis_flow_ai_threshold_portable.cpp":
+        ["platforms/providers/host/src/flow_resample.cpp"],
+    "src/seam.cpp": ["plugins/recipes/studio1211/src/seam.cpp",
+                     "plugins/recipes/studio1211/src/dynamic_seam.cpp"],
+    # 尚未迁移，登记在此以便迁移时不会漏掉。
+    "src/compensation_images.cpp": [],
+    "src/eis_stabilizer.cpp": [],
+}
+
+
+def carriesPragma(path: pathlib.Path) -> bool:
+    return path.is_file() and FP_CONTRACT_PRAGMA in path.read_text(
+        errors="ignore")
+
+
+def checkFpContractPragmas(root: pathlib.Path) -> list[str]:
+    problems: list[str] = []
+    for source in sorted((root / "src").glob("*.cpp")):
+        if not carriesPragma(source):
+            continue
+        key = f"src/{source.name}"
+        if key not in FP_CONTRACT_TARGETS:
+            problems.append(
+                f"{key} 关闭了浮点收缩，但没有登记在 FP_CONTRACT_TARGETS 里")
+            continue
+        for target in FP_CONTRACT_TARGETS[key]:
+            if not carriesPragma(root / target):
+                problems.append(
+                    f"{key} 关闭了浮点收缩，迁移目标 {target} 没有带上这条 pragma")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true",
                         help="fail if the generated file is out of date")
     arguments = parser.parse_args()
 
+    problems = checkFpContractPragmas(ROOT)
+    for problem in problems:
+        print(problem)
+
     target = ROOT / "docs" / "validation" / "asset-inventory.md"
     rendered = render(scan())
     if arguments.check:
+        if problems:
+            return 1
         current = target.read_text(encoding="utf-8") if target.exists() else ""
         if current != rendered:
             print(f"{target} is out of date; run tools/dev/asset_inventory.py")
@@ -419,7 +483,7 @@ def main() -> int:
         return 0
     target.write_text(rendered, encoding="utf-8")
     print(f"wrote {target.relative_to(ROOT)}")
-    return 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
