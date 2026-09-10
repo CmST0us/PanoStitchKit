@@ -5,6 +5,7 @@
 add_library(pano_host_provider STATIC
     src/compensation_correct.cpp
     src/compensation_prepare.cpp
+    src/edge_light.cpp
     src/gaussian_blur.cpp
     src/image_view.cpp
     src/metal_compatible_math.cpp
@@ -50,6 +51,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(SOURCE
         src/compensation_correct.cpp
         src/compensation_prepare.cpp
+        src/edge_light.cpp
         src/seam_blend.cpp
         APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
     # src/gaussian_blur.cpp 对应旧的 mps_gaussian_portable.cpp，它**不在**

@@ -408,7 +408,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 21 |
-| 部分迁移 | 5 |
+| 部分迁移 | 6 |
 | 待迁移 | 124 |
 | 产品源码总行数 | 54,184 |
 | 待迁移行数 | 51,392 |
@@ -445,6 +445,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 已迁走的部分 |
 | --- | --- |
 | `src/edge_compensation.cpp` | 块级链路（随机 texel、离群剔除、空间/时域平滑、插值、展开、区域分类）→ plugins/recipes/studio1211；需要图像视图的逐像素入口待迁 |
+| `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
 | `src/exposure.cpp` | 颜色转换、求解权重、增益求解与亮度边界 → plugins/recipes/studio1211；直方图前置、块分析与时域后处理待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |

@@ -163,9 +163,12 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/seam_blend_portable.cpp` + `compensated_blend_portable.cpp` + `internal/metal_reciprocal.hpp` | `pano::platforms::host` 接缝混合 | 4 种宽高比（跨过 `width*0.038 < height` 这条判据的两侧）× rgba/bgra × 两种补偿采样策略，逐字节比较整幅输出；列缓冲刻意混入**跨度退化为零**的列，alpha 在 0.99 抑制阈值两侧密集取样。`-ffp-contract=off` 随文件迁移 ✅ |
 | `src/compensation_correct_portable.cpp` | `pano::platforms::host` 逐路补偿 | 同上 4 种宽高比 × rgba/bgra × 两种采样策略，两路输出各自逐字节比较；另外把新实现与**着色器源码**逐行核对了一次——逐位对照只能证明新旧两份 CPU 代码一致，证明不了 CPU 与 GPU 一致。核对结果见 `docs/validation/behavior-baseline.md` §4.1 ✅ |
 | `src/mps_gaussian_portable.cpp` + `compensation_prepare_portable.cpp` + `internal/metal_float_sampler.hpp` | `pano::platforms::host` 高斯与补偿前置 | 4 种尺寸 × rgba/bgra × 三类内容（随机、常量、硬边缘——硬边缘让抽头跨过不连续处）；前置另覆盖 5 组几何，含放大/缩小/等尺寸与贴顶、贴底、单行 ROI ✅ |
+| `src/edge_light_portable.cpp` 的两个收集器 + `internal/edge_mask_byte_tables.hpp` | `pano::platforms::host` 边缘光度统计 | 4 种宽度（跨过直方图的 64 块边界与 tile 的 8 列边界）× rgba/bgra × 两个视角 × 4 个差异阈值；输入构造出完全重叠、几乎不重叠（触发窗口外扩）与完全不重叠（触发退化分支）三类列。**用例另外断言统计量非空**——逐位相等在两侧都空时也成立 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
-数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个里已迁四个 → `platforms/providers/host`，余下 `edge_light_portable.cpp`。`mps_gaussian_portable.cpp` 一并迁入，但它**不在**关闭列表里，因此新 target 也不给它关——关掉会让逐位对照失败。
+数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 依赖尚未迁移的 `collectEdgeMaskPortable`，留在原处）。
+
+迁移中改掉的一处设计：原实现用线程局部变量 `useFastGpuImageProcessing` 表达“这次渲染允许走原生 `__fp16`”。同一个函数在不同调用方下给出不同的数值结果，而结果是契约的一部分；新接口把它变成显式的 `HalfRounding` 参数。FPCR 的检查仍留在 worker 里做——复用的 worker 线程不一定继承调用方的 FPCR。`mps_gaussian_portable.cpp` 一并迁入，但它**不在**关闭列表里，因此新 target 也不给它关——关掉会让逐位对照失败。
 
 落点的判断依据：**这两个核是 GPU 着色器的 CPU 对照**（Metal 与 GLES 各有同名着色器），因此属于 host provider 的功能基线，而不是配方——配方给的是过渡带几何这类常量，它们作为 `SeamBlendProfile` 显式传入。纯混合与补偿混合的余量比例相差 3 个 ulp，两个默认配置分开给出，没有归并。
 
