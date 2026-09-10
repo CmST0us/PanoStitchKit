@@ -16,7 +16,8 @@ struct Nv12VideoFrameView {
     std::size_t y_stride_bytes=0,uv_stride_bytes=0;
     VideoCodecTime pts,duration;
 };
-// Direct MPP HEVC Main/8-bit encoder, fixed QP, CPU upload or DMA-BUF. No fallback.
+// Direct MPP HEVC Main/8-bit encoder, fixed QP, CPU NV12 upload or DMA-BUF.
+// Output is always limited-range BT.709 YUV420, including RGBA input. No fallback.
 // Calls must be serial. encode is synchronous and returns one access unit;
 // timestamps retain the supplied rational representation exactly (DTS=PTS).
 // Set last=true on the final frame to submit EOS. No frames may follow EOS.
@@ -25,11 +26,19 @@ struct Nv12VideoFrameView {
 class MppHevc8Encoder {
 public:
     static Result<std::unique_ptr<MppHevc8Encoder>> create(const MppHevc8EncoderConfig&);
+    // Explicit input-format overload; the original create(config) stays NV12.
+    // Accepts NV12 limited BT.709 or full-range BT.709 RGBA8 DMA only.
+    // RGBA stores R,G,B,A bytes in order; alpha is ignored by the encoder.
+    // Its hardware RGB->YUV conversion can round differently from RGA.
+    static Result<std::unique_ptr<MppHevc8Encoder>> create(
+        const MppHevc8EncoderConfig&,DmaBufPixelFormat input_format);
     ~MppHevc8Encoder();
     MppHevc8Encoder(const MppHevc8Encoder&)=delete;
     MppHevc8Encoder& operator=(const MppHevc8Encoder&)=delete;
     Result<EncodedVideoSample> encode(const Nv12VideoFrameView&,bool last=false);
-    // Blocking device-complete NV12 DMA-BUF input; no CPU mapping/upload.
+    // Blocking device-complete DMA-BUF input matching the selected input format;
+    // no CPU mapping/upload. Caller must wait for its producer before calling.
+    // Requires 64-byte aligned row stride and 16-row aligned storage height.
     Result<EncodedVideoSample> encodeDmaBuf(const DmaBufImage&,VideoCodecTime pts,VideoCodecTime duration,bool last=false);
     bool finished() const noexcept;
 private:

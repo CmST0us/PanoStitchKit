@@ -4,9 +4,10 @@
 再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
 
 最新可选配置为 AFBC、直接 mesh、异步 GPU、RKNN FP16 GPU 输入、两项 GPU
-补偿统计、两帧预取和补偿 CPU 能力偏好。同份 9.1 秒完整素材两轮平均
-**10.672 秒**，TUI 为 **10.908 秒**，尚未实时。新增预取和 CPU 偏好均需显式
-启用；AFBC 与快速投影仍是实验选项，
+补偿统计、两帧预取、补偿 CPU 能力偏好和 MPP RGBA 直入。同份 9.1 秒完整
+素材三轮平均 **10.545 秒**，TUI 为 **10.734 秒**，尚未实时。RGBA 直入与原
+RGA 色彩转换有舍入差异，默认关闭；预取深度和 CPU 偏好仍需显式启用。
+AFBC 与快速投影仍是实验选项，
 Main10、音频及原版 1:1 验收仍未完成。以下保留各阶段测量历史，最新实验和
 清理记录在文末。
 
@@ -1497,3 +1498,61 @@ GPU 输入 callback 的错误/异常不提交补偿历史、reset/replay 也通�
 源码与二进制也随临时目录删除。原始 OSV、模型和代表成片继续保留。
 详细命令、环境、哈希、帧数、性能及清理结果在两端
 `build/benchmarks/deep-lookahead-summary.json`；本轮新增性能开关均保持显式选择。
+
+## MPP 直接编码 RGBA DMA（2026-09-10 续做）
+
+`MppHevc8Encoder::create(config, format)` 新增显式 `rgba8` 输入，原
+`create(config)` 仍为 `nv12`，保留原配置结构布局及入口符号。RGBA 内存按 R、G、B、A 字节排列，RGB 是 full-range BT.709；
+编码器忽略 alpha，输出仍为 limited-range BT.709、HEVC Main 8-bit 4:2:0。
+配置、DMA format、64 字节 stride、16 行 storage height 必须匹配；RGBA
+不接收 CPU NV12 planes。同步编码返回后才能复用输入，生产者 completion
+仍由调用者先等待。没有 CPU 映射、像素上传或软件编码回退。
+
+CLI/TUI 通过 `PSK_MPP_RGBA_INPUT=1` 选择，要求 `--dma-buf`，只接受 0/1。
+GLES 输出 RGBA completion 完成后直接交 MPP，输出端跳过 RGA，并省去
+三块 NV12 中转缓冲（3840×1920 共 33,177,600 字节）；编码器也不分配
+此 DMA 路径不使用的 CPU NV12 上传缓冲。GPU/CPU 的 AI 张量与统计传输
+仍存在，不能把该路径称为全算法完全零拷贝。
+
+板上运行库版本字符串为 `b29e4b79`（2024-06-27），并非头文件提交。
+该版本的 [MPP VEPU580 输入配置](https://github.com/rockchip-linux/mpp/blob/b29e4b79/mpp/hal/rkenc/h265e/hal_h265e_vepu580.c)
+选择 RGBA 格式并调用 [BT.709 CSC 系数表](https://github.com/rockchip-linux/mpp/blob/b29e4b79/mpp/hal/rkenc/common/vepu5xx_common.c)。
+保留已安装运行库，没有更换 MPP 或系统驱动。
+
+同轮完整素材交错测量：455 帧、3840×1920、50 fps、9.1 秒、seam 960，
+AFBC、直接 mesh、异步 GPU、RKNN FP16 GPU 输入、两帧预取、两项 GPU
+补偿统计及 CPU 能力偏好全部相同，只改变编码输入：
+
+| 编码输入 | 第一次（秒） | 第二次（秒） | 第三次（秒） | 平均（秒） |
+| --- | ---: | ---: | ---: | ---: |
+| RGA → NV12 → MPP | 10.634217 | 10.728475 | 10.683119 | 10.681937 |
+| RGBA → MPP | 10.502054 | 10.534217 | 10.597887 | 10.544719 |
+
+整片墙钟减少约 **1.3%**，不能把被移除的 RGA 阶段耗时直接算作整片收益。
+最终 TUI 为 **10.734278 秒**。RGBA 完整成片 hash 稳定为
+`c527b2515660e68371902db142d7d884d8e7f9988c199e68a7696e7b2d9f9ac2`；
+默认 NV12 路径仍保持 `93561707...86b9`。50 帧串行与并行 RGBA 路径 hash
+一致。仍未实时，Main10、音频与原版 1:1 验收仍待完成。
+
+两条完整成片经 FFmpeg 解码逐帧比较，455 帧平均 PSNR **46.821008 dB**，
+最低单帧 **45.294121 dB**。这个比较仅是 MPP CSC 对 RGA CSC，不是 DJI
+原版精度；色块实测白色 U、红色 V 等存在 1 级舍入差异。因此不把这项
+优化宣称为 bit-exact，不替换默认编码输入。
+
+实机合成探针验证 258×130 的行尾/底部 padding、12 帧 alpha 变化、8 个
+色块、BT.709 limited 元数据、输入格式/存储行数/大小拒绝、时间戳、重复
+PTS 拒绝和 EOS。独立软件解码确认通道、范围和 alpha 不影响 RGB；两种
+编码入口都通过。原 CPU NV12 30 帧移动梯度及 30000/1001 精确 MP4 时间戳
+也通过。旧验证器的 NumPy 依赖改为纯 Python；前两次因验证脚本未部署和
+缺 NumPy 而失败的记录保留，编码本身成功，临时视频均删除。
+
+两端 SDK 构建通过，板上最终导出器及探针构建通过。探针
+`pano_test_mpp_rgba` 为 `EXCLUDE_FROM_ALL`，验证后删除二进制及对象，
+源码、复现方法和独立解码验证器保留。运行说明见
+[MPP RGBA 入口](linux-mpp.md#可选-rgba-dma-编码输入2026-09-10)。
+本轮 22 份基准输出加 1 份临时画面对照，共 **412,602,192 字节**已清理。
+另删除板端探针二进制、对象及临时驱动脚本 196,699 字节，本机下载的源码与
+临时脚本 231,578 字节；脚本内容及源码 hash 已归入汇总，原始输入和模型
+校验保留，两项录屏服务仍运行，板端可用约 18.67 GB。
+命令、环境、hash、帧数、PSNR、兼容性及清理记录在两端
+`build/benchmarks/mpp-rgba-summary.json`。没有改动录屏服务或系统频率。

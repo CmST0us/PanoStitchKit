@@ -1,11 +1,12 @@
 # Linux / Rockchip MPP 接入
 
-## 当前状态（2026-09-09）
+## 当前状态（2026-09-10）
 
 MPP 已接入完整普通 AI/EIS 的 MP4 导出，并通过 RGA 和 EGLImage 共享
 DMA-BUF：解码原生 NV15 → RGA RGBA8 → GLES → RGA NV12 → MPP HEVC。
 原始鱼眼和最终全景没有 CPU 像素拷贝；AI 重叠区仍有 GPU/CPU 交换。
-三阶段固定缓冲池默认启用，详细入口、8-bit 输出范围和最新性能数据见
+另有显式 AFBC 解码直入 GLES、RGBA 输出直入 MPP 的路径；后者会改变
+色彩转换舍入，见文末。三阶段固定缓冲池默认启用，详细入口、8-bit 输出范围和最新性能数据见
 [Rock 5B 部署记录](rock5b-deployment.md)。系统 FFmpeg 不含 rkmpp 编解码器，
 本链仍直接调用 MPP，FFmpeg 仅用于解复用及 MP4 封装。
 
@@ -325,3 +326,46 @@ ThreadSanitizer 及 CTest 通过；Rock 5B 解包与生命周期 CTest 通过。
 池化前保存的输出逐字节相同。结果为板端
 `build/mpp-pool-bridge-512-12.bgra`。完整 ordinary AI/EIS 的 1:1
 及一分钟视频一分钟导出目标继续未完成。
+
+## 可选 RGBA DMA 编码输入（2026-09-10）
+
+`MppHevc8Encoder::create(config)` 仍接收 NV12。新重载
+`MppHevc8Encoder::create(config, DmaBufPixelFormat::rgba8)` 显式选择 RGBA，
+不改变原配置结构布局和入口符号。RGBA 按 R、G、B、A 字节存储，
+RGB 为 full-range BT.709，alpha 忽略；输出仍为 limited-range BT.709
+HEVC Main 8-bit YUV420。RGBA 只接受已完成生产者设备操作的 DMA 输入，
+不接收 CPU NV12 view。尺寸须匹配配置，stride 为可见行字节数向上对齐
+64 字节，storage height 向上对齐 16 行；调用阻塞到编码返回后可复用。
+
+在板上项目目录显式使用 TUI：
+
+```sh
+PSK_MPP_RGBA_INPUT=1 PSK_DMA_AI_LOOKAHEAD=2 PSK_CPST_BIG_CPU=1 \
+  PSK_RKNN_GPU_INPUT=1 PSK_RKNN_NATIVE_INPUT=0 \
+  PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
+  python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+`PSK_MPP_RGBA_INPUT` 仅接受 0/1，1 要求 `--dma-buf`；不设置时仍经 RGA
+转换 NV12。完整 9.1 秒素材三轮平均 10.545 秒，对照 10.682 秒，减少约
+1.3%；TUI 10.734 秒，仍未实时。MPP 与 RGA 的 CSC 舍入不同：两份成片
+455 帧对比 PSNR 46.82 dB，hash 不同。这不是原版 1:1 验收，也未增加
+Main10 输出或音频；详细数值见 [性能记录](rock5b-performance-handoff.md#mpp-直接编码-rgba-dma2026-09-10-续做)。
+
+手动合成验证不需要素材、模型或 NumPy：
+
+```sh
+cmake --build build/linux --target pano_test_mpp_rgba -j4
+python3 tools/benchmark_export.py --label mpp-rgba-pattern \
+  --ffprobe "$PWD/tools/verify_mpp_rgba_pattern.py" \
+  --expected-frames 12 --expected-width 258 --expected-height 130 --expected-fps 30 \
+  -- build/linux/pano_test_mpp_rgba '{output}'
+# 末尾加 --rga 可对照 RGBA → RGA NV12 → MPP。
+```
+
+验证器在基准工具删除临时视频前完整解码，检查 8 个色块、alpha 不变性和
+BT.709 limited 元数据。探针还检查填充布局、无效输入、PTS 与 EOS。
+该手动目标不参与默认构建；测完保留日志/JSON，删除探针二进制和其对象
+文件，避免重复实验堆积产物。

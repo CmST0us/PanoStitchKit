@@ -98,6 +98,10 @@ int main(int argc, char** argv) try {
     std::size_t seamWidth=0;
     bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
+    const auto* rgbaInput=std::getenv("PSK_MPP_RGBA_INPUT");
+    if(rgbaInput && std::string(rgbaInput)!="0" && std::string(rgbaInput)!="1")
+        throw std::runtime_error("PSK_MPP_RGBA_INPUT must be 0 or 1");
+    const bool rgbaEncode=rgbaInput && std::string(rgbaInput)=="1";
     const auto* lookaheadDepth=std::getenv("PSK_DMA_AI_LOOKAHEAD");
     if(lookaheadDepth && std::string(lookaheadDepth)!="1" && std::string(lookaheadDepth)!="2")
         throw std::runtime_error("PSK_DMA_AI_LOOKAHEAD must be 1 or 2");
@@ -130,6 +134,7 @@ int main(int argc, char** argv) try {
     const bool directInput=dmaInput=="nv15" || dmaInput=="afbc";
     if(dmaInput=="afbc")std::cerr<<"dma_afbc=experimental sampling_reference_equivalent=0\n";
     if(dmaInput!="rgba" && !dma)throw std::runtime_error("--dma-input requires --dma-buf");
+    if(rgbaEncode && !dma)throw std::runtime_error("PSK_MPP_RGBA_INPUT requires --dma-buf");
     if (width<4 || width>7680 || width%4) throw std::runtime_error("Panorama width must be a multiple of 4 in 4..7680");
     if (std::filesystem::exists(output)) throw std::runtime_error("Output already exists");
     const auto started=Clock::now();
@@ -182,7 +187,7 @@ int main(int argc, char** argv) try {
     ec.width=width;ec.height=width/2;
     ec.frame_rate_numerator=fps.numerator;ec.frame_rate_denominator=fps.denominator;
     ec.keyframe_interval=std::max(1,fps.numerator/fps.denominator);
-    auto encoder=take(MppHevc8Encoder::create(ec));
+    auto encoder=take(MppHevc8Encoder::create(ec,rgbaEncode?DmaBufPixelFormat::rgba8:DmaBufPixelFormat::nv12));
     HevcMp4MuxerConfig mc;
     mc.output_path=output;mc.width=width;mc.height=width/2;
     mc.frame_rate={fps.numerator,fps.denominator};mc.time_base={1,fps.numerator*1000};
@@ -198,7 +203,7 @@ int main(int argc, char** argv) try {
     const auto* directMesh=std::getenv("PSK_DMA_DIRECT_MESH");
     std::cerr<<"stage=stitching decoder=mpp encoder=mpp output_bit_depth=8 video_only=1 ai=source eis=1 width="
              <<width<<" height="<<width/2<<" fps="<<double(fps.numerator)/fps.denominator
-             <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
+             <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" encoder_input="<<(rgbaEncode?"rgba":"nv12")<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" resident_images="<<(dma&&enabled("PSK_GLES_RESIDENT_IMAGES")&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" projection="<<(dma && directMesh && std::string(directMesh)=="1"?"direct_mesh_experimental":"cylinder")
              <<" async_gpu="<<(dma&&asyncGpu)
@@ -281,7 +286,7 @@ int main(int argc, char** argv) try {
                 dmaInput=="nv12"?DmaBufPixelFormat::nv12:DmaBufPixelFormat::rgba8));
         for(auto& slot:outputs) {
             slot.rgba=take(allocateDmaBufImage(width,width/2,DmaBufPixelFormat::rgba8));
-            slot.nv12=take(allocateDmaBufImage(width,width/2,DmaBufPixelFormat::nv12));
+            if(!rgbaEncode)slot.nv12=take(allocateDmaBufImage(width,width/2,DmaBufPixelFormat::nv12));
         }
         auto prepare=[&](OsvDecodedFramePair& pair,std::size_t slot,std::size_t index) {
             if(!pair.camera01_slave.dma_buf_frame || !pair.camera00_master.dma_buf_frame)
@@ -328,9 +333,9 @@ int main(int argc, char** argv) try {
                 check(outputs[slot].completion->wait());outputs[slot].completion.reset();
                 gpuWaitSeconds+=seconds(tick);tick=Clock::now();
             }
-            check(convertRgaDmaBuf(outputs[slot].rgba,outputs[slot].nv12));
+            if(!rgbaEncode)check(convertRgaDmaBuf(outputs[slot].rgba,outputs[slot].nv12));
             outputConversion+=seconds(tick);tick=Clock::now();
-            check(muxer->writeSample(take(encoder->encodeDmaBuf(outputs[slot].nv12,
+            check(muxer->writeSample(take(encoder->encodeDmaBuf(rgbaEncode?outputs[slot].rgba:outputs[slot].nv12,
                 {std::int64_t(index)*fps.denominator,fps.numerator},
                 {fps.denominator,fps.numerator},index+1==limit))));
             encodeSeconds+=seconds(tick);report();

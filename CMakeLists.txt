@@ -438,6 +438,11 @@ if(PANOSTITCHKIT_BUILD_TOOLS)
                 add_executable(pano_benchmark_rga_buffers tools/benchmark_rga_buffers.cpp)
                 target_include_directories(pano_benchmark_rga_buffers PRIVATE "${PANOSTITCHKIT_RGA_INCLUDE_DIR}")
                 target_link_libraries(pano_benchmark_rga_buffers PRIVATE PanoStitchKit::panostitchkit "${PANOSTITCHKIT_RGA_LIBRARY}")
+                if(PANOSTITCHKIT_MPP_INCLUDE_DIR AND PANOSTITCHKIT_MPP_LIBRARY)
+                    # Generated color bars; manually validate encoded colors and DMA reuse.
+                    add_executable(pano_test_mpp_rgba EXCLUDE_FROM_ALL tools/test_mpp_rgba.cpp)
+                    target_link_libraries(pano_test_mpp_rgba PRIVATE PanoStitchKit::panostitchkit)
+                endif()
             endif()
             if(PANOSTITCHKIT_PROBE_EGL_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_GLES_INCLUDE_DIR
                AND PANOSTITCHKIT_PROBE_DRM_INCLUDE_DIR AND PANOSTITCHKIT_PROBE_EGL_LIBRARY
