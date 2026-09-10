@@ -130,6 +130,12 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 
 **目标**：新 `ExportSession` 在 macOS 上完成实际导出，行为落在 P0 冻结的基线内；同时 portable CPU 具备**完整 Ordinary 功能路径**（不承诺实时）。
 
+**已建立最小闭环** ✅ `modules/Kit`：`Context` → `Asset` + `Composition` →
+`PreparedComposition` → `PanoramaSession`。端到端测试全程只用替身 provider：
+计划编译 → 按 `CameraID` 提交观测 → 解码乱序配对 → 帧序校验 → 从设备预算取
+输出面 → 按帧序提交 → drain 到 `completed`。同时钉住缺能力诊断、EOS 缺眼、
+预算耗尽、设备丢失与取消五条失败路径。**这是新架构第一次把各层串起来跑通。**
+
 建议按两条可并行的轨道推进：
 
 **轨道 P2-a · Portable 功能基线**（无硬件依赖，可与 P2-b 并行）
