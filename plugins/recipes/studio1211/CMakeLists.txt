@@ -2,6 +2,7 @@
 # 新的过渡曲线属于新的配方版本，不能就地改写既有参考语义。
 
 add_library(pano_recipe_studio1211 STATIC
+    src/ai_flow.cpp
     src/compensation_alpha.cpp
     src/compensation_frame.cpp
     src/compensation_gains.cpp
