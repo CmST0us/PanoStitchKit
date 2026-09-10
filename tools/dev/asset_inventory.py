@@ -167,6 +167,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211/src/compensation_gains.cpp",
     "src/compensation_histogram.cpp":
         "plugins/recipes/studio1211/src/compensation_histogram.cpp",
+    "src/compensation_postprocess.cpp":
+        "plugins/recipes/studio1211/src/compensation_postprocess.cpp",
     "src/internal/eis_half_angle_math.hpp":
         "plugins/recipes/studio1211 heading_math.hpp",
     "src/internal/eis_heading_atan2.hpp":
