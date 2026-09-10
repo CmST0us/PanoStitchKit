@@ -153,6 +153,21 @@ def scan() -> list[Asset]:
     return assets
 
 
+# 已完成迁移的旧文件 → 新位置。每一项都必须有 tests/ 下带 migration label
+# 的逐位等价对照；没有对照的不算迁移完成。
+MIGRATED: dict[str, str] = {
+    "src/unorm16_half.cpp": "modules/Core/src/half.cpp",
+    "src/p010_bt709.cpp": "platforms/providers/host/src/p010_bt709.cpp",
+}
+
+# 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
+# 这些**不计入**已完成——按整文件计会高估进度。
+PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/multiband.cpp": "权重构造 → plugins/recipes/studio1211；"
+                         "金字塔与融合本体待迁",
+}
+
+
 def render(assets: list[Asset]) -> str:
     dji = [a for a in assets if a.dji_markers]
     untested = [a for a in assets
@@ -218,6 +233,68 @@ def render(assets: list[Asset]) -> str:
                 f"| `{asset.path.name}` | {asset.loc} | {mark} | "
                 f"{tests or '—'} |")
         lines.append("")
+
+    # 迁移燃尽：还有多少产品源码等待迁入新架构。
+    production_sources = [
+        a for a in assets
+        if a.production and a.path.suffix in {".cpp", ".mm"}
+        and not str(a.path).startswith("research/")
+    ]
+    migrated = [a for a in production_sources if str(a.path) in MIGRATED]
+    partial = [a for a in production_sources
+               if str(a.path) in PARTIALLY_MIGRATED]
+    remaining = [a for a in production_sources if str(a.path) not in MIGRATED]
+    remaining_lines = sum(a.loc for a in remaining)
+    total_lines = sum(a.loc for a in production_sources)
+
+    lines += [
+        "## 迁移燃尽（P2–P4）",
+        "",
+        "每完成一项迁移，必须同时存在 `tests/` 下带 `migration` label 的逐位",
+        "等价对照。没有对照的不算迁移完成——那只是新代码能编译。",
+        "",
+        "| 指标 | 数值 |",
+        "| --- | --- |",
+        f"| 产品源文件总数 | {len(production_sources)} |",
+        f"| 已完整迁移 | {len(migrated)} |",
+        f"| 部分迁移 | {len(partial)} |",
+        f"| 待迁移 | {len(remaining)} |",
+        f"| 产品源码总行数 | {total_lines:,} |",
+        f"| 待迁移行数 | {remaining_lines:,} |",
+        f"| 完成度（按行） | "
+        f"{100.0 * (total_lines - remaining_lines) / total_lines:.1f}% |",
+        "",
+        "### 已迁移",
+        "",
+        "| 旧实现 | 新位置 |",
+        "| --- | --- |",
+    ]
+    for asset in sorted(migrated, key=lambda a: str(a.path)):
+        lines.append(f"| `{asset.path}` | {MIGRATED[str(asset.path)]} |")
+
+    lines += [
+        "",
+        "### 部分迁移（仍计入待迁移）",
+        "",
+        "| 文件 | 已迁走的部分 |",
+        "| --- | --- |",
+    ]
+    for asset in sorted(partial, key=lambda a: str(a.path)):
+        lines.append(
+            f"| `{asset.path}` | {PARTIALLY_MIGRATED[str(asset.path)]} |")
+
+    lines += [
+        "",
+        "### 待迁移的前 20 大文件",
+        "",
+        "| 文件 | 行数 | 目标模块 | 阶段 |",
+        "| --- | ---: | --- | --- |",
+    ]
+    for asset in sorted(remaining, key=lambda a: -a.loc)[:20]:
+        lines.append(
+            f"| `{asset.path.name}` | {asset.loc} | {asset.module} | "
+            f"{asset.phase} |")
+    lines.append("")
 
     lines += [
         "## 进入产品库但无测试引用",

@@ -14,7 +14,7 @@
 | 受清点文件 | 189 |
 | 合计行数 | 168,748 |
 | 进入产品库编译 | 157 |
-| 有测试引用 | 57 |
+| 有测试引用 | 59 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 6 |
 
@@ -43,9 +43,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `unorm16_half.cpp` | 354 | ✓ | unorm16_half |
+| `unorm16_half.cpp` | 354 | ✓ | migration_half, unorm16_half |
 | `math.cpp` | 211 | ✓ | — |
-| `unorm16_half.hpp` | 69 | ✓ | unorm16_half |
+| `unorm16_half.hpp` | 69 | ✓ | migration_half, unorm16_half |
 | `math.hpp` | 67 | ✓ | — |
 | `int128.hpp` | 15 | ✓ | — |
 
@@ -81,8 +81,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `p010_bt709.cpp` | 562 | ✓ | metal_p010, p010_bt709 |
-| `p010_bt709.hpp` | 124 | ✓ | metal_p010, p010_bt709 |
+| `p010_bt709.cpp` | 562 | ✓ | metal_p010, migration_p010, p010_bt709 |
+| `p010_bt709.hpp` | 124 | ✓ | metal_p010, migration_p010, p010_bt709 |
 
 ### platforms/providers/metal　`P2`　9 文件 / 7,027 行
 
@@ -177,7 +177,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `flow.cpp` | 2116 | ✓ | — |
 | `pis_flow_ai.cpp` | 1919 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | — |
-| `multiband.cpp` | 864 | ✓ | — |
+| `multiband.cpp` | 864 | ✓ | migration_multiband |
 | `seam.cpp` | 832 | ✓ | dynamic_seam_1211 |
 | `nn_color.cpp` | 686 | ✓ | — |
 | `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | — |
@@ -188,7 +188,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `flow.hpp` | 384 | ✓ | — |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, pis_flow_ai_temporal |
-| `multiband.hpp` | 234 | ✓ | — |
+| `multiband.hpp` | 234 | ✓ | migration_multiband |
 | `pis_flow_ai_pipeline.hpp` | 192 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
 | `pis_flow_ai_coreml.mm` | 191 | ✓ | ordinary_portable_model, pis_flow_ai_coreml, pis_flow_ai_temporal |
 | `pis_flow_ai_sep_host.hpp` | 190 | — | — |
@@ -330,6 +330,59 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `ai_model_dma_input.hpp` | 24 | ✓ | — |
 | `dji_eis_runtime_internal.hpp` | 20 | — | — |
 
+## 迁移燃尽（P2–P4）
+
+每完成一项迁移，必须同时存在 `tests/` 下带 `migration` label 的逐位
+等价对照。没有对照的不算迁移完成——那只是新代码能编译。
+
+| 指标 | 数值 |
+| --- | --- |
+| 产品源文件总数 | 92 |
+| 已完整迁移 | 2 |
+| 部分迁移 | 1 |
+| 待迁移 | 90 |
+| 产品源码总行数 | 50,510 |
+| 待迁移行数 | 49,594 |
+| 完成度（按行） | 1.8% |
+
+### 已迁移
+
+| 旧实现 | 新位置 |
+| --- | --- |
+| `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
+| `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
+
+### 部分迁移（仍计入待迁移）
+
+| 文件 | 已迁走的部分 |
+| --- | --- |
+| `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
+
+### 待迁移的前 20 大文件
+
+| 文件 | 行数 | 目标模块 | 阶段 |
+| --- | ---: | --- | --- |
+| `metal_gpu.cpp` | 4499 | platforms/providers/metal | P2 |
+| `stitcher.cpp` | 3925 | recipes + research/harness (split) | P0+P2 |
+| `gpu_compute_gles.cpp` | 3343 | platforms/providers/opengl | P3 |
+| `exposure.cpp` | 3092 | plugins/recipes/studio1211/photometric | P2 |
+| `video_metadata.cpp` | 2249 | plugins/cameras/dji | P2 |
+| `flow.cpp` | 2116 | plugins/recipes/studio1211 | P2 |
+| `eis_mesh.cpp` | 1945 | plugins/recipes/studio1211/geometry | P2 |
+| `pis_flow_ai.cpp` | 1919 | plugins/recipes/studio1211 | P2 |
+| `oq101_main10_stitcher.cpp` | 1818 | modules/Kit + modules/Runtime | P2 |
+| `sun_glare.cpp` | 1759 | plugins/recipes/studio1211 | P2 |
+| `metal_p010.mm` | 1690 | platforms/providers/metal | P2 |
+| `pano_rect.cpp` | 1529 | plugins/recipes/studio1211/geometry | P2 |
+| `video_toolbox_codec.mm` | 1401 | platforms/providers/apple-video | P2 |
+| `eis.cpp` | 1068 | plugins/recipes/studio1211/geometry | P2 |
+| `multiband.cpp` | 864 | plugins/recipes/studio1211 | P2 |
+| `dng_metadata.cpp` | 851 | plugins/containers/dng | P2 |
+| `seam.cpp` | 832 | plugins/recipes/studio1211 | P2 |
+| `hw_video_codec_ffmpeg.cpp` | 823 | platforms/providers/{cuda,vaapi} | P3.5 |
+| `gpu_compute_cuda.cpp` | 814 | platforms/providers/{cuda,vaapi} | P3.5 |
+| `hevc_mp4_muxer_ffmpeg.cpp` | 742 | plugins/containers + plugins/sinks | P2 |
+
 ## 进入产品库但无测试引用
 
 迁移这些文件时没有回归网可依赖；P0 之后按需补齐契约测试。
@@ -341,7 +394,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
 - `src/sun_glare.cpp` — 1759 行 → plugins/recipes/studio1211
 - `src/eis.cpp` — 1068 行 → plugins/recipes/studio1211/geometry
-- `src/multiband.cpp` — 864 行 → plugins/recipes/studio1211
 - `src/hw_video_codec_ffmpeg.cpp` — 823 行 → platforms/providers/{cuda,vaapi}
 - `src/gpu_compute_cuda.cpp` — 814 行 → platforms/providers/{cuda,vaapi}
 - `src/hevc_mp4_muxer_ffmpeg.cpp` — 742 行 → plugins/containers + plugins/sinks
@@ -360,8 +412,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/edge_light_portable.cpp` — 242 行 → plugins/recipes/studio1211/photometric
 - `include/panostitchkit/eis.hpp` — 241 行 → plugins/recipes/studio1211/geometry
 - `src/gpu_stage_validation.cpp` — 235 行 → platforms/providers/opengl
-- `include/panostitchkit/multiband.hpp` — 234 行 → plugins/recipes/studio1211
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
 - `src/math.cpp` — 211 行 → modules/Core
 - `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
-- …… 另有 70 个文件
+- `src/mpp_video_decoder.cpp` — 186 行 → platforms/providers/rockchip-{mpp,rga}
+- `src/compensation_gains.cpp` — 176 行 → plugins/recipes/studio1211/photometric
+- …… 另有 68 个文件
