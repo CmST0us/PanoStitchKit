@@ -19,7 +19,7 @@ RECORDED_ENV = (
     "PSK_DMA_DIRECT_MESH", "PSK_COMPENSATION_LOOKAHEAD", "PSK_RKNN_NATIVE_INPUT",
     "PSK_RKNN_CORE_MASK", "PSK_RKNN_GPU_INPUT",
     "PSK_GLES_PARALLEL_ALPHA", "PSK_GLES_PACK_READBACK", "PSK_GLES_PACK_STATISTICS", "PSK_GLES_EDGE_STATISTICS", "PSK_GLES_ORDINARY_STATISTICS",
-    "PSK_PROFILE", "PSK_GPU_PROFILE", "PSK_GPU_PROFILE_SYNC", "PAN_MESA_DEBUG", "LD_LIBRARY_PATH",
+    "PSK_PROFILE", "PSK_PROFILE_THREAD", "PSK_GPU_PROFILE", "PSK_GPU_PROFILE_SYNC", "PAN_MESA_DEBUG", "LD_LIBRARY_PATH",
     "LIBGL_DRIVERS_PATH", "__EGL_VENDOR_LIBRARY_FILENAMES", "MESA_SHADER_CACHE_DIR",
     "MESA_SHADER_CACHE_MAX_SIZE",
 )
@@ -45,6 +45,25 @@ def stop_process(process):
 
 def interrupt(signum, frame):
     raise KeyboardInterrupt
+
+
+def wait_export(process, timeout):
+    # POSIX Popen.wait(timeout=...) polls with sleeps up to 50 ms. Wait for the
+    # exit notification directly, using a signal only to enforce the deadline.
+    # This CLI already owns the main-thread signal handling for cancellation.
+    if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+        raise RuntimeError("benchmark cannot replace an existing alarm timer")
+
+    def timed_out(signum, frame):
+        raise subprocess.TimeoutExpired(process.args, timeout)
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        return process.wait()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def parse_args():
@@ -86,6 +105,7 @@ def benchmark(args):
         "command_template": args.command,
         "environment": {key: os.environ[key] for key in RECORDED_ENV if key in os.environ},
         "timeout_seconds": args.timeout,
+        "timing_method": "blocking waitpid with SIGALRM deadline; wall includes launch and process-group cleanup",
         "validation": "ffprobe stream metadata and file SHA-256; no full decode check",
         "expectations": {key: str(value) for key, value in vars(args).items()
                          if key.startswith("expected_") and value is not None},
@@ -105,7 +125,7 @@ def benchmark(args):
                 process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                                            start_new_session=True)
                 try:
-                    result["returncode"] = process.wait(timeout=args.timeout)
+                    result["returncode"] = wait_export(process, args.timeout)
                 finally:
                     # Even a successfully exited leader can leave helpers writing
                     # into the scratch directory. Stop the group before hashing.
