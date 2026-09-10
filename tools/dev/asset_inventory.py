@@ -210,6 +210,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211/src/pano_mesh.cpp",
     "src/exposure.cpp":
         "plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp",
+    "src/flow.cpp":
+        "plugins/recipes/studio1211/src/optical_flow.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":

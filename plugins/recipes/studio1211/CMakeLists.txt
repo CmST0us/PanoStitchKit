@@ -12,6 +12,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/exposure.cpp
     src/exposure_field.cpp
     src/multiband_weights.cpp
+    src/optical_flow.cpp
     src/pano_mesh.cpp
     src/projection.cpp
     src/seam.cpp
