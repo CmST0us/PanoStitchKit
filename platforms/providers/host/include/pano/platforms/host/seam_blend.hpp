@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "pano/platforms/host/image_view.hpp"
+#include "pano/platforms/host/photometric.hpp"
 
 namespace pano::platforms::host {
 
@@ -43,25 +44,6 @@ constexpr SeamBlendProfile studio1211SeamBlend() noexcept {
 constexpr SeamBlendProfile studio1211CompensatedSeamBlend() noexcept {
     return SeamBlendProfile{55, 110.0F, 0.050000011920928955F};
 }
-
-// 光度补偿参数。两路各自一份：垂直方向的混合权重、水平方向的增益
-// （每列 4 个，只用前 3 个）、以及边缘增益（每列 3 个）。
-struct AiCompensation {
-    // 长度 = height。
-    std::vector<float> verticalAlpha[2];
-    // 长度 = width * 4。
-    std::vector<float> horizontalFactors[2];
-    // 长度 = width * 3。
-    std::vector<float> edgeGains[2];
-};
-
-// 补偿的采样策略。两个取值来自参考实现，不是可调开关。
-enum class CompensationDevice : std::int32_t {
-    // alpha < 0.99 的样本不参与，保留另一路的颜色。
-    suppressTranslucent = 1,
-    // 无论 alpha 如何都参与。
-    keepTranslucent = 2,
-};
 
 // 纯接缝混合：不做光度补偿，只按过渡带权重混合两路的 RGB。
 // 输入必须同尺寸、同格式、带 alpha；输出 alpha 恒为 255。

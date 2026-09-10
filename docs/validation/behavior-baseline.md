@@ -71,6 +71,30 @@ tools/dev/check-boundaries.sh --all --build-dir build/macos                     
 2. **OQ101 三帧跨次差异**：普通 NN 6,606 帧对照中未归因。
 3. **高精度长序列**：3,274 帧后停止，未覆盖完整素材。
 
+## 4.1 逐位对照之外的一次源级核对（补偿与混合核）
+
+`seam_blend_portable.cpp` / `compensated_blend_portable.cpp` /
+`compensation_correct_portable.cpp` 迁移时，除了与旧实现逐位对照，还把新
+实现与**着色器源码**逐行比对了一次（`src/pis_flow_ai_warp_metal.inc` 的
+`pano_ai_compensate_separate` 与相邻的混合入口）。逐位对照只能证明"新旧
+两份 CPU 代码一致"，不能证明"CPU 与 GPU 一致"——两者可以一起错。
+
+核对结论：
+
+| 项 | 混合核 | 逐路补偿核 | 与着色器一致 |
+| --- | --- | --- | --- |
+| 边缘作用高度 | `fma(w, 0.019f, h*0.5f)` | `h*0.5f + float(uint(w*0.019f))` | ✅ 两个着色器**确实**写法不同；混合那条依赖 Metal 把 `a*b+c` 收缩成 fma |
+| 第二路边缘权重 | 显式判负 | uint32 回绕差值 | ✅ 着色器用 uint 作差；回绕后的巨大正数经 clamp 归零 |
+| alpha 抑制阈值 | `0.99`，仅 device 1 | `0.990234375`，两种 device | ✅ |
+| 过渡带余量比例 | `0.05f` | 不适用 | ✅ 混合入口用 `0.050000011920928955f`（高 3 ulp），两处**不是**同一个常量 |
+| 被抑制样本的输出 | 保留另一路 | 整像素零（含 alpha） | ✅ 着色器写 `float4(0)`，不是 `discard`，因此 render pass 的 clear color 不参与 |
+
+一处"看起来是缺陷、实际不是"的项：逐路补偿的 `device_type` 不改变结果。
+着色器的判据是 `ca.a < 0.990234375f && (device_type == 1 || device_type == 2)`，
+而调用方只接受 1 和 2，合取项恒为真。参数保留在新签名里以维持入参校验，
+并由 `provider.host.blend` 的一条用例钉住——哪天有人"把它实现出来"，
+那条用例会立刻响。
+
 ## 5. 无法重建的资产
 
 这些资产没有可复现的生成链，删除即永久丢失，迁移时必须整体保留：

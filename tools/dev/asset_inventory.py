@@ -192,6 +192,8 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/seam_blend.cpp",
     "src/compensated_blend_portable.cpp":
         "platforms/providers/host/src/seam_blend.cpp",
+    "src/compensation_correct_portable.cpp":
+        "platforms/providers/host/src/compensation_correct.cpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。

@@ -5,6 +5,7 @@
 
 #include "pano/platforms/host/metal_compatible_math.hpp"
 #include "pano/platforms/host/parallel_for.hpp"
+#include "pixel_quantize.hpp"
 
 namespace pano::platforms::host {
 namespace {
@@ -97,31 +98,6 @@ ColumnRamp solveColumnRamp(std::int32_t firstLastValid,
                       metalFastReciprocal(static_cast<float>(bottom - top))};
 }
 
-// 归一化查表。逐像素做 x/255.f 会引入一次额外的除法舍入，查表则和
-// 着色器的常量表一致。
-struct NormalizedByte {
-    float values[256];
-    NormalizedByte() noexcept {
-        for (unsigned index = 0; index < 256; ++index) {
-            values[index] = static_cast<float>(index) / 255.0F;
-        }
-    }
-};
-
-// 单位区间浮点量化回 8 bit：就近舍入，平局取偶。中间量用 double，
-// 因为 float 下 0.5 的平局判定会被前一步的舍入吃掉。
-inline std::uint8_t quantize(float value) noexcept {
-    const double scaled = static_cast<double>(std::clamp(value, 0.0F, 1.0F)) *
-                          255.0;
-    const unsigned truncated = static_cast<unsigned>(scaled);
-    const double fraction = scaled - truncated;
-    return static_cast<std::uint8_t>(
-        truncated +
-        (fraction > 0.5 || (fraction == 0.5 && (truncated & 1) != 0)));
-}
-
-// 输出沿用输入的语义描述，但 alpha 恒为 255：过渡带已经把两路合成一路，
-// 再让 alpha 携带遮罩信息，下游会以为这里还有第二次合成的机会。
 Result<ImageBuffer> allocateOutput(const ImageDescriptor& source) {
     return ImageBuffer::allocate(source);
 }
@@ -170,7 +146,7 @@ Result<ImageBuffer> blendSeam(ImageSpan first, ImageSpan second,
                     const float a = normalized.values[p[channel]];
                     const float b = normalized.values[q[channel]];
                     dst[channel] =
-                        quantize(std::fma(a, weight, std::fma(-b, weight, b)));
+                        quantizeUnit(std::fma(a, weight, std::fma(-b, weight, b)));
                 }
                 dst[3] = 255;
             }
@@ -334,7 +310,7 @@ Result<ImageBuffer> blendCompensatedSeam(ImageSpan first, ImageSpan second,
                     const float a = rgb[0][channel];
                     const float b = rgb[1][channel];
                     dst[channel] =
-                        quantize(std::fma(a, weight, std::fma(-b, weight, b)));
+                        quantizeUnit(std::fma(a, weight, std::fma(-b, weight, b)));
                 }
                 dst[3] = 255;
             }

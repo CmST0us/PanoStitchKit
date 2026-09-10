@@ -15,7 +15,9 @@
 #include <vector>
 
 #include "internal/compensated_blend_portable.hpp"
+#include "internal/compensation_correct_portable.hpp"
 #include "internal/seam_blend_portable.hpp"
+#include "pano/platforms/host/compensation_correct.hpp"
 #include "pano/platforms/host/seam_blend.hpp"
 
 namespace {
@@ -165,6 +167,56 @@ void compareCompensatedBlend(std::mt19937& random, std::size_t width,
     }
 }
 
+// 逐路补偿不做混合，因此不吃列缓冲；它的三处算术与混合核**不同**
+// （作用高度的截断、uint32 回绕的边缘权重、0.990234375 的抑制阈值），
+// 所以必须单独对照，不能靠混合核的结果推断。
+void compareCompensationCorrect(std::mt19937& random, std::size_t width,
+                                std::size_t height, PixelFormat format,
+                                int device) {
+    const Frame first = randomFrame(random, width, height, format);
+    const Frame second = randomFrame(random, width, height, format);
+
+    panostitchkit::DjiAiCompensation legacyCompensation;
+    host::AiCompensation migratedCompensation;
+    std::uniform_real_distribution<float> unit(0.0F, 1.0F);
+    std::uniform_real_distribution<float> gain(-0.5F, 1.5F);
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        for (std::size_t y = 0; y < height; ++y) {
+            legacyCompensation.vertical_alpha[eye].push_back(unit(random));
+        }
+        for (std::size_t index = 0; index < width * 4; ++index) {
+            legacyCompensation.horizontal_factors[eye].push_back(gain(random));
+        }
+        for (std::size_t index = 0; index < width * 3; ++index) {
+            legacyCompensation.edge_gains[eye].push_back(gain(random));
+        }
+        migratedCompensation.verticalAlpha[eye] =
+            legacyCompensation.vertical_alpha[eye];
+        migratedCompensation.horizontalFactors[eye] =
+            legacyCompensation.horizontal_factors[eye];
+        migratedCompensation.edgeGains[eye] =
+            legacyCompensation.edge_gains[eye];
+    }
+
+    auto legacy = panostitchkit::internal::correctCompensationPortable(
+        first.legacy(), second.legacy(), legacyCompensation, device);
+    auto migrated = host::correctCompensation(
+        first.migrated(), second.migrated(), migratedCompensation,
+        static_cast<host::CompensationDevice>(device));
+    if (!legacy || !migrated) {
+        note("correctCompensation status");
+        return;
+    }
+    const auto& legacyImages = legacy.value();
+    const auto migratedImages = std::move(migrated).value();
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        if (legacyImages[eye].pixels != migratedImages[eye].pixels) {
+            note("correctCompensation pixels");
+            return;
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -177,6 +229,8 @@ int main() {
             compareSeamBlend(random, size[0], size[1], format);
             compareCompensatedBlend(random, size[0], size[1], format, 1);
             compareCompensatedBlend(random, size[0], size[1], format, 2);
+            compareCompensationCorrect(random, size[0], size[1], format, 1);
+            compareCompensationCorrect(random, size[0], size[1], format, 2);
         }
     }
     if (failures != 0) {
