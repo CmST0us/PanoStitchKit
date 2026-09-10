@@ -407,12 +407,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 21 |
+| 已完整迁移 | 23 |
 | 部分迁移 | 6 |
-| 待迁移 | 124 |
+| 待迁移 | 122 |
 | 产品源码总行数 | 54,184 |
-| 待迁移行数 | 51,392 |
-| 完成度（按行） | 5.2% |
+| 待迁移行数 | 51,319 |
+| 完成度（按行） | 5.3% |
 
 ### 已迁移
 
@@ -426,7 +426,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_histogram.cpp` | plugins/recipes/studio1211/src/compensation_histogram.cpp |
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
+| `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
+| `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/metal_float_sampler.hpp` | platforms/providers/host metal_compatible_math.hpp |

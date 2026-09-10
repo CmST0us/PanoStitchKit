@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "internal/edge_light_portable.hpp"
+#include "internal/edge_mask_portable.hpp"
 #include "pano/platforms/host/edge_light.hpp"
 
 namespace {
@@ -185,6 +186,36 @@ void compareFrameInput(std::mt19937& random, std::size_t width,
     }
 }
 
+void compareMask(std::mt19937& random, std::size_t width, std::size_t height,
+                 PixelFormat format, float threshold) {
+    const Frame first = makeEyeFrame(random, width, height, format, false);
+    const Frame second = makeEyeFrame(random, width, height, format, true);
+
+    auto legacy = panostitchkit::internal::collectEdgeMaskPortable(
+        first.legacy(), second.legacy(), threshold);
+    auto migrated =
+        host::collectEdgeMask(first.migrated(), second.migrated(), threshold);
+    if (!legacy || !migrated) {
+        note("collectEdgeMask status");
+        return;
+    }
+    const auto& a = legacy.value();
+    const auto b = std::move(migrated).value();
+    if (a.mask.pixels != b.mask.pixels) note("collectEdgeMask pixels");
+    for (unsigned index = 0; index < 3; ++index) {
+        if (a.columns[index] != b.columns[index]) {
+            note("collectEdgeMask columns");
+            return;
+        }
+    }
+    // 全零掩码也能逐位相等。阈值 0 时"一致"通道本就该稀疏，所以只要求
+    // 有效性通道非空。
+    if (std::all_of(b.columns[0].begin(), b.columns[0].end(),
+                    [](std::int32_t count) { return count == 0; })) {
+        note("collectEdgeMask produced no valid samples");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -199,6 +230,7 @@ int main() {
             }
             for (float threshold : {0.0F, 0.08F, 0.5F, 1.0F}) {
                 compareFrameInput(random, size[0], size[1], format, threshold);
+                compareMask(random, size[0], size[1], format, threshold);
             }
         }
     }

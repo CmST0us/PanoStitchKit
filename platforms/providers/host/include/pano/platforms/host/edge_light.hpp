@@ -48,6 +48,21 @@ Result<EdgeLightStatistics> collectEdgeLight(
     const std::vector<std::int32_t>& right, unsigned eye,
     HalfRounding rounding = HalfRounding::portable);
 
+struct EdgeMaskStatistics {
+    // RGBA8：第一路有效、第二路有效、两路一致、零。
+    ImageBuffer mask;
+    // 上面三个通道各自的按列计数。
+    std::array<std::vector<std::int32_t>, 3> columns;
+};
+
+// 物化掩码图像的版本。宽度至少 32——原生 dispatch 在更窄时会超出组上限，
+// 这个下限跟着一起保留，否则两条路径在窄图上会有不同的可用性。
+//
+// 列和是精确整数：掩码只含 0 与 1，支持的高度远低于 binary32 的精确整数
+// 范围，所以并行的分块合并不会引入舍入。
+Result<EdgeMaskStatistics> collectEdgeMask(ImageSpan first, ImageSpan second,
+                                           float threshold = 0.08F);
+
 struct EdgeFrameInput {
     std::array<std::vector<float>, 4> curves;
     // 第一路有效、第二路有效、两路一致，各按列计数。
