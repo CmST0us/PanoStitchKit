@@ -186,6 +186,12 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host ordinary_fixed16.hpp",
     "src/parallel_for_rows.hpp":
         "platforms/providers/host/include/pano/platforms/host/parallel_for.hpp",
+    "src/internal/metal_reciprocal.hpp":
+        "platforms/providers/host/src/metal_compatible_math.cpp",
+    "src/seam_blend_portable.cpp":
+        "platforms/providers/host/src/seam_blend.cpp",
+    "src/compensated_blend_portable.cpp":
+        "platforms/providers/host/src/seam_blend.cpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
