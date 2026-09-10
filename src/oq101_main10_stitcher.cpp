@@ -5,6 +5,7 @@
 #include "internal/serial_worker.hpp"
 #include "internal/dma_buf_identity.hpp"
 #include "internal/ai_estimator_stages.hpp"
+#include "internal/pano_mask_snapshot.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -423,6 +424,7 @@ public:
         std::shared_ptr<const DjiOq101Main10DmaBufInput> second = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         internal::ScopedGpuImageProcessing gpuImages;
+        internal::PanoMaskSnapshotScope frozenMasks(masks_,dma_mask_identity_);
         try {
             // Snapshot descriptors as well as leases: const shared_ptr alone
             // does not prevent a caller from retaining a mutable alias.
@@ -789,6 +791,12 @@ private:
             std::strcmp(compensation_lookahead,"1")==0;
         metadata_ = metadata;
         masks_ = std::move(masks).value();
+        const char* fixed_masks=std::getenv("PSK_DMA_FIXED_MASKS");
+        if(fixed_masks && std::strcmp(fixed_masks,"0") && std::strcmp(fixed_masks,"1"))
+            return failInitializationUnlocked(Status::error(ErrorCode::invalid_argument,"PSK_DMA_FIXED_MASKS must be 0 or 1"));
+        // This is an owned snapshot, never exposed for mutation between frames.
+        // Its identity ends only after all frame workers join during reset.
+        if(!fixed_masks || std::strcmp(fixed_masks,"0")!=0)dma_mask_identity_=std::make_shared<int>(0);
         base_cameras_ = std::move(base_cameras).value();
         // OQ101 (10.1.0) initialization uses calibration temperatures, not the
         // generic intrinsic enable flags (native 0x10016a90c..0x10016a92c).
@@ -1829,6 +1837,7 @@ private:
         options_ = {};
         configuration_ = {};
         masks_ = {};
+        dma_mask_identity_.reset();
         base_cameras_ = {};
         temperature_timelines_ = {};
         temperature_state_ = {};
@@ -1855,6 +1864,7 @@ private:
     DjiOq101Main10StitcherConfiguration configuration_;
     DjiVideoMetadata metadata_;
     DjiPanoRectMaskPair masks_;
+    std::shared_ptr<const void> dma_mask_identity_;
     DjiEisDualCameraParameters base_cameras_;
     std::array<VideoTemperatureTimeline, 2> temperature_timelines_;
     DjiEisCpuTemperatureState temperature_state_;

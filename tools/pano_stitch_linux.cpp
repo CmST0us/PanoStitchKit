@@ -98,6 +98,9 @@ int main(int argc, char** argv) try {
     std::size_t seamWidth=0;
     bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
+    const auto* fixedMasks=std::getenv("PSK_DMA_FIXED_MASKS");
+    if(fixedMasks && std::string(fixedMasks)!="0" && std::string(fixedMasks)!="1")
+        throw std::runtime_error("PSK_DMA_FIXED_MASKS must be 0 or 1");
     const auto* splitEstimation=std::getenv("PSK_DMA_SPLIT_ESTIMATION");
     if(splitEstimation && std::string(splitEstimation)!="0" && std::string(splitEstimation)!="1")
         throw std::runtime_error("PSK_DMA_SPLIT_ESTIMATION must be 0 or 1");
@@ -142,6 +145,8 @@ int main(int argc, char** argv) try {
     if(dmaInput=="afbc")std::cerr<<"dma_afbc=experimental sampling_reference_equivalent=0\n";
     if(dmaInput!="rgba" && !dma)throw std::runtime_error("--dma-input requires --dma-buf");
     if(rgbaEncode && !dma)throw std::runtime_error("PSK_MPP_RGBA_INPUT requires --dma-buf");
+    if(fixedMasks && std::string(fixedMasks)=="1" && !dma)
+        throw std::runtime_error("PSK_DMA_FIXED_MASKS requires --dma-buf");
     if(splitEstimation && std::string(splitEstimation)=="1" && !dma)
         throw std::runtime_error("PSK_DMA_SPLIT_ESTIMATION requires --dma-buf");
     if(rotationGrid && std::string(rotationGrid)!="0"){
@@ -223,6 +228,7 @@ int main(int argc, char** argv) try {
              <<" async_gpu="<<(dma&&asyncGpu)
              <<" rotation_grid_step="<<(rotationGrid?rotationGrid:"0")
              <<" split_estimation="<<(splitEstimation && std::string(splitEstimation)=="1")
+             <<" fixed_masks="<<(dma && (!fixedMasks || std::string(fixedMasks)!="0"))
              <<" allocation_cache="<<(dma&&enabled("PSK_DMA_ALLOCATION_CACHE"))
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
              <<" parallel_alpha="<<(parallelAlpha && std::string(parallelAlpha)=="1")

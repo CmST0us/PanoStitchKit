@@ -364,6 +364,11 @@ Main10 输出或音频；详细数值见 [性能记录](rock5b-performance-hando
 为 9.934 秒，TUI 10.082 秒，仍未实时；MNN 完整导出也验证 hash 不变。
 适用范围及最新命令见 [NN 调度说明](rock5b-performance-handoff.md#可选-nn-推理与后处理重叠2026-09-10-续做)。
 
+DMA 现默认复用 SDK 固定 mask 身份，保留公共 mask 原地修改检测。
+上述组合四轮完整导出平均 **9.401 秒**，TUI **9.573 秒**，成片 hash 不变。
+无需新增命令参数，`PSK_DMA_FIXED_MASKS=0` 可回退；实机资源失效和 MPP
+生命周期验证见 [固定 mask 说明](rock5b-performance-handoff.md#sdk-固定-mask-默认复用2026-09-10-续做)。
+
 手动合成验证不需要素材、模型或 NumPy：
 
 ```sh
