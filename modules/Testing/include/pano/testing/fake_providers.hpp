@@ -8,10 +8,15 @@
 // 平台无关——在一个什么都支持的假 provider 上跑通说明不了任何问题。
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "pano/contracts/device_services.hpp"
 #include "pano/contracts/interop.hpp"
 #include "pano/contracts/media.hpp"
 #include "pano/contracts/resource.hpp"
@@ -118,5 +123,82 @@ private:
 
 // 构造一个用于测试的图像描述。
 ImageDescriptor makeTestImage(std::uint32_t width, std::uint32_t height);
+
+}  // namespace pano::testing
+
+namespace pano::testing {
+
+// 有界队列的真实执行器。用工作线程而不是同步执行，因为要测的正是
+// "N 失败时 N+1 还在途"和"取消唤醒所有等待者"这类时序性质——同步替身
+// 里这些状态根本不存在。
+class BoundedExecutor : public Executor {
+public:
+    explicit BoundedExecutor(std::size_t capacity);
+    ~BoundedExecutor() override;
+
+    Result<Completion> trySubmit(std::function<Status()> work) override;
+    Status drain() override;
+    void cancel() noexcept override;
+    bool cancelled() const noexcept override {
+        return cancelled_.load(std::memory_order_acquire);
+    }
+    std::size_t inFlight() const noexcept override;
+    std::size_t capacity() const noexcept override { return capacity_; }
+
+    // 阻塞直到有空位或被取消。取消时返回 cancelled，用于验证等待者确实
+    // 被唤醒，而不是靠超时逃出去。
+    Status awaitCredit();
+
+private:
+    struct Job {
+        std::function<Status()> work;
+        std::shared_ptr<CompletionSource> completion;
+    };
+    void run();
+
+    const std::size_t capacity_;
+    mutable std::mutex mutex_;
+    std::condition_variable queued_;
+    std::condition_variable drained_;
+    std::deque<Job> pending_;
+    std::size_t active_ = 0;
+    std::atomic<bool> cancelled_{false};
+    bool stopping_ = false;
+    std::thread worker_;
+};
+
+// 受预算约束的分配器。超预算时给出缺口，而不是先分配再等别处失败。
+class BudgetedAllocator : public ResourceAllocator {
+public:
+    BudgetedAllocator(std::shared_ptr<FakeResourcePool> pool,
+                      std::uint64_t budgetBytes);
+
+    Result<WritableLease> allocate(std::uint64_t sizeInBytes, Access access,
+                                   NativeLayoutToken layout = {}) override;
+    std::uint64_t reservedBytes() const noexcept override { return reserved_; }
+    std::uint64_t budgetBytes() const noexcept override { return budget_; }
+
+private:
+    std::shared_ptr<FakeResourcePool> pool_;
+    std::uint64_t budget_;
+    std::uint64_t reserved_ = 0;
+};
+
+class FakeDeviceServices : public DeviceResourceServices {
+public:
+    FakeDeviceServices(std::shared_ptr<FakeResourcePool> pool,
+                       std::uint64_t budgetBytes, std::size_t queueCapacity);
+
+    ResourceAllocator& allocator() noexcept override { return allocator_; }
+    Executor& executor() noexcept override { return executor_; }
+    bool deviceLost() const noexcept override { return !pool_->alive(); }
+
+    void loseDevice() noexcept { pool_->loseDevice(); }
+
+private:
+    std::shared_ptr<FakeResourcePool> pool_;
+    BudgetedAllocator allocator_;
+    BoundedExecutor executor_;
+};
 
 }  // namespace pano::testing
