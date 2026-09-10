@@ -170,6 +170,12 @@ MIGRATED: dict[str, str] = {
         "modules/Runtime/include/pano/runtime/channel.hpp",
     "src/projection.cpp":
         "plugins/recipes/studio1211/src/projection.cpp",
+    "src/pis_flow_ai_fixed16.cpp":
+        "platforms/providers/host/src/ordinary_fixed16.cpp",
+    "src/internal/nn_fixed16.hpp":
+        "platforms/providers/host ordinary_fixed16.hpp",
+    "src/parallel_for_rows.hpp":
+        "platforms/providers/host/include/pano/platforms/host/parallel_for.hpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。

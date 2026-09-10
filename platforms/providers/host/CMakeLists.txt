@@ -3,6 +3,7 @@
 # 这里必须仍然能跑出完整正确的结果。
 
 add_library(pano_host_provider STATIC
+    src/ordinary_fixed16.cpp
     src/p010_bt709.cpp
 )
 add_library(Pano::HostProvider ALIAS pano_host_provider)
