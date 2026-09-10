@@ -68,6 +68,17 @@
       "cacheVariables": {
         "PANOSTITCHKIT_BUILD_TESTS": true
       }
+    },
+    {
+      "name": "modules",
+      "displayName": "Platform-neutral modules only (P1 gate)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "PANOSTITCHKIT_MODULES_ONLY": true,
+        "PANOSTITCHKIT_BUILD_TESTS": true
+      }
     }
   ],
   "buildPresets": [
@@ -99,6 +110,10 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "modules",
+      "configurePreset": "modules"
     }
   ],
   "testPresets": [
@@ -112,6 +127,13 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "modules",
+      "configurePreset": "modules",
       "output": {
         "outputOnFailure": true
       }

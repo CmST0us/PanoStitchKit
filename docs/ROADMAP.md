@@ -106,13 +106,15 @@ ctest --preset macos-dev                                       # 60 项基线不
 **出口门**：
 ```sh
 # 中立性证明：不探测 FFmpeg / Metal / Rockchip，也不需要运行资源
-cmake -S . -B build/modules-only -G Ninja \
-    -DPANOSTITCHKIT_MODULES_ONLY=ON -DPANOSTITCHKIT_BUILD_TESTS=ON
-cmake --build build/modules-only --parallel 8
-ctest --test-dir build/modules-only            # 模块单元测试全绿
+cmake --preset modules && cmake --build --preset modules && ctest --preset modules
+ctest --preset modules -L conformance          # 契约一致性套件
 tools/dev/check-boundaries.sh --rule no-vendor-headers
 ```
-Core 部分已通过（3 组契约测试）；Contracts / Platform / Runtime 与 conformance 套件待补。
+**当前状态**：`modules` preset 配置时不做任何 FFmpeg / Metal / Rockchip 探测，
+10 项测试全绿（Core 3 + Contracts 3 + Platform 1 + Runtime 2 + conformance 1）。
+`no-vendor-headers` 通过。剩余项：`PlanCompiler` 六步与预算、`DeviceSession`、
+软件 codec 替身，以及队列满 / N 失败时 N+1 在途 / 尾帧 drain 这几组并发用例
+——它们要等 `PlanCompiler` 与执行器落地后才有对象可测。
 必须通过的契约用例：有序配对、解码乱序、缺眼、重复 PTS、队列满、N 失败时 N+1 在途、EOS 双路 drain、尾帧处理、取消唤醒所有等待者、`deviceLost` 资源隔离、共享拒绝、池复用要求（无借用者 + 读写完成 + codec 已释放）。
 生成文件只出现在 `.work/`；`research` 默认不构建。
 
