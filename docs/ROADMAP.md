@@ -139,6 +139,13 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 **轨道 P2-b · Apple provider**
 `platforms/providers/{metal, apple-video, coreml}/` 与 `platforms/interop/apple-surface/`：`metal_gpu.cpp`（4,498 行，按 operation 拆成 kernel 包，不做成不断增长的 `MetalBackend`）、`video_toolbox_codec.mm`、`metal_p010.mm`、`pis_flow_ai_coreml.mm`、`pis_flow_ai_warp.mm` / `resample.mm` / `temporal.mm`。
 
+**领域模型（P2 前置）** ✅：`Radians` / `Vector3` / `Matrix3`（row-major）/
+`Quaternion`（x,y,z,w，主动变换）进 Core；`Transform<From,To>` 带坐标系标签进
+Contracts —— 接不上的复合**编译不过**，逆变换的方向写在类型里；rig（+Y 上 /
++Z 后）与相机光学系（+Y 下 / +Z 前）的固定翻转、像素中心 n+0.5 固定为约定；
+`CameraIntrinsics` / `CameraDescriptor` / `CameraRig` / `CaptureDescriptor`，
+相对外参由各路外参推导而不是另存一份。
+
 **汇合项**：
 - `plugins/cameras/dji/`：OQ101 / OQ102 CameraProfile，从 `video_metadata.cpp`（2,248 行）提取；相机顺序、固定轴向旋转、IMU 采样规则在此**转换一次**，不再渗入算法（当前 SDK 文档还要求调用方按 "slave, master" 顺序传参 —— 由 `FrameSet` 按 `CameraID` 标记取代）。
 - `plugins/containers/osv/` + `plugins/sinks/mp4/`：`osv_demuxer_ffmpeg.cpp`、`hevc_mp4_muxer_ffmpeg.cpp`、`hevc_annexb.cpp`、`hevc_configuration.cpp`。

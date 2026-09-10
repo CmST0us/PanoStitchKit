@@ -5,6 +5,7 @@
 add_library(pano_core STATIC
     src/error.cpp
     src/identifiers.cpp
+    src/math.cpp
     src/time.cpp
 )
 add_library(Pano::Core ALIAS pano_core)
@@ -24,4 +25,5 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(core time)
     pano_module_test(core identifiers)
     pano_module_test(core error)
+    pano_module_test(core math)
 endif()
