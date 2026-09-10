@@ -2,6 +2,7 @@
 #include <sstream>
 
 #include "pano/platform/catalog.hpp"
+#include "pano/platform/device_session.hpp"
 
 namespace pano {
 
@@ -116,6 +117,11 @@ std::vector<BackendDeviceID> DeviceCatalog::devicesWithDomain(
     }
     return found;
 }
+
+DeviceSession::DeviceSession(BackendDeviceID device,
+                             std::shared_ptr<DeviceResourceServices> services,
+                             const ProviderRegistry& registry)
+    : device_(device), services_(std::move(services)), registry_(&registry) {}
 
 CapabilityGraph::CapabilityGraph(const DeviceCatalog& catalog,
                                  const ProviderRegistry& registry)

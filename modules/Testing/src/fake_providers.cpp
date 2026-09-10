@@ -182,3 +182,134 @@ ImageDescriptor makeTestImage(std::uint32_t width, std::uint32_t height) {
 }
 
 }  // namespace pano::testing
+
+namespace pano::testing {
+
+BoundedExecutor::BoundedExecutor(std::size_t capacity) : capacity_(capacity) {
+    worker_ = std::thread([this] { run(); });
+}
+
+BoundedExecutor::~BoundedExecutor() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    queued_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
+
+Result<Completion> BoundedExecutor::trySubmit(std::function<Status()> work) {
+    auto completion = std::make_shared<CompletionSource>();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cancelled_.load(std::memory_order_acquire)) {
+            return makeError(domain::platform, ErrorCode::cancelled,
+                             "执行器已取消，不再接收新任务");
+        }
+        if (pending_.size() + active_ >= capacity_) {
+            // 背压：不是错误，调用方等 credit 后重试即可。
+            return makeError(domain::platform, ErrorCode::wouldBlock,
+                             "执行队列已满")
+                .with("capacity", std::to_string(capacity_));
+        }
+        pending_.push_back(Job{std::move(work), completion});
+    }
+    queued_.notify_one();
+    return Completion{completion};
+}
+
+void BoundedExecutor::run() {
+    for (;;) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            queued_.wait(lock, [this] {
+                return stopping_ || !pending_.empty();
+            });
+            if (stopping_ && pending_.empty()) return;
+            job = std::move(pending_.front());
+            pending_.pop_front();
+            ++active_;
+        }
+
+        // 取消发生在任务出队之后：它仍然要走到终态，否则等待 Completion
+        // 的人会永远挂着。
+        if (cancelled_.load(std::memory_order_acquire)) {
+            job.completion->signalCancelled();
+        } else {
+            const Status result = job.work();
+            if (result) {
+                job.completion->signalReady();
+            } else {
+                job.completion->signalFailed(Status{result}.error());
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --active_;
+        }
+        drained_.notify_all();
+    }
+}
+
+Status BoundedExecutor::drain() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    drained_.wait(lock, [this] { return pending_.empty() && active_ == 0; });
+    return success();
+}
+
+void BoundedExecutor::cancel() noexcept {
+    cancelled_.store(true, std::memory_order_release);
+    // 唤醒所有等待者：等 credit 的、等 drain 的，都必须醒过来，
+    // 而不是靠各自超时逃出去。
+    queued_.notify_all();
+    drained_.notify_all();
+}
+
+std::size_t BoundedExecutor::inFlight() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_.size() + active_;
+}
+
+Status BoundedExecutor::awaitCredit() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    drained_.wait(lock, [this] {
+        return cancelled_.load(std::memory_order_acquire) ||
+            pending_.size() + active_ < capacity_;
+    });
+    if (cancelled_.load(std::memory_order_acquire)) {
+        return makeError(domain::platform, ErrorCode::cancelled,
+                         "等待 credit 期间执行器被取消");
+    }
+    return success();
+}
+
+BudgetedAllocator::BudgetedAllocator(std::shared_ptr<FakeResourcePool> pool,
+                                     std::uint64_t budgetBytes)
+    : pool_(std::move(pool)), budget_(budgetBytes) {}
+
+Result<WritableLease> BudgetedAllocator::allocate(std::uint64_t sizeInBytes,
+                                                  Access access,
+                                                  NativeLayoutToken layout) {
+    (void)access;
+    if (budget_ != 0 && reserved_ + sizeInBytes > budget_) {
+        return makeError(domain::platform, ErrorCode::insufficientMemory,
+                         "超出设备内存预算")
+            .with("requestedBytes", std::to_string(sizeInBytes))
+            .with("reservedBytes", std::to_string(reserved_))
+            .with("budgetBytes", std::to_string(budget_));
+    }
+    auto lease = pool_->acquire(sizeInBytes, std::move(layout));
+    if (!lease) return lease;
+    reserved_ += sizeInBytes;
+    return lease;
+}
+
+FakeDeviceServices::FakeDeviceServices(std::shared_ptr<FakeResourcePool> pool,
+                                       std::uint64_t budgetBytes,
+                                       std::size_t queueCapacity)
+    : pool_(std::move(pool)),
+      allocator_(pool_, budgetBytes),
+      executor_(queueCapacity) {}
+
+}  // namespace pano::testing
