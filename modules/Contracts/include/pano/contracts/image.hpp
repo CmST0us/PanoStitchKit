@@ -1,0 +1,136 @@
+#pragma once
+
+// 图像语义与原生存储分开描述。
+//
+// 逻辑尺寸、像素类型、颜色学属于图像；tiling、stride、原生格式属于存储。
+// 把两者混在一个结构里，会得到"宽高位深都一样所以能直连"这种错误结论——
+// P010 与 NV15 就是反例：同样是 10 bit、同样的宽高，前者用 16 位容器承载
+// 一个样本，后者把 4 个 10 bit 分量打包进 5 字节，两者不能互换。
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+#include "pano/contracts/resource.hpp"
+
+namespace pano {
+
+// 单个分量的数值类型。位深单列，因为 10 bit 样本可以放在 16 位容器里。
+enum class SampleType : std::uint8_t {
+    unorm8,
+    unorm16,
+    float16,
+    float32,
+};
+
+// 分量排列。名字按内存中的字节顺序，不按某个平台的习惯叫法。
+enum class ChannelOrder : std::uint8_t {
+    r,
+    rg,
+    rgb,
+    rgba,
+    bgra,
+    // 亮度 + 交错色度，色度平面独立。
+    yuv420SemiPlanar,
+};
+
+// 颜色学。四项分别声明，不用一个"色彩空间"枚举打包——BT.709 的 primaries
+// 配 linear transfer 是合法组合，把它们绑死会让线性光工作域无法表达。
+struct ColorSpec {
+    enum class Primaries : std::uint8_t { unspecified, bt709, bt2020, p3 };
+    enum class Transfer : std::uint8_t {
+        unspecified,
+        // 线性光。混合与补偿是否在线性域进行必须显式标注。
+        linear,
+        bt709,
+        pq,
+        hlg,
+        sRgb,
+    };
+    enum class Matrix : std::uint8_t { unspecified, identity, bt709, bt2020Ncl };
+    enum class Range : std::uint8_t { unspecified, limited, full };
+
+    Primaries primaries = Primaries::unspecified;
+    Transfer transfer = Transfer::unspecified;
+    Matrix matrix = Matrix::unspecified;
+    Range range = Range::unspecified;
+
+    friend bool operator==(const ColorSpec&, const ColorSpec&) noexcept
+        = default;
+};
+
+// 像素矩形。原点在左上，像素中心为 n + 0.5。
+struct Rect {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+
+    constexpr bool empty() const noexcept { return width == 0 || height == 0; }
+    friend bool operator==(const Rect&, const Rect&) noexcept = default;
+};
+
+// 图像的逻辑描述。这里没有地址、没有 stride、没有原生格式枚举。
+struct ImageDescriptor {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    SampleType sample = SampleType::unorm8;
+    ChannelOrder channels = ChannelOrder::rgba;
+    // 有效样本位深。unorm16 容器里的 10 bit 样本记 10，不是 16。
+    std::uint8_t bitsPerSample = 8;
+    bool hasAlpha = false;
+    // 有效区域。解码器给出的对齐尺寸大于有效区域时，二者不同。
+    Rect validRegion;
+    ColorSpec color;
+
+    bool valid() const noexcept;
+    // 有效区域是否落在图像内。
+    bool validRegionInBounds() const noexcept;
+    std::string describe() const;
+
+    friend bool operator==(const ImageDescriptor&,
+                           const ImageDescriptor&) noexcept = default;
+};
+
+// 一帧图像的存储。句柄是不透明的：它持有租约，不暴露原生对象。
+// 纹理不必可字节寻址，Buffer 不必能作为 render target，因此两者是不同类型
+// 而不是同一个"内存块"加几个标志位。
+class ImageSurface {
+public:
+    ImageSurface() noexcept = default;
+    ImageSurface(ImageDescriptor descriptor, ResourceLease lease) noexcept
+        : descriptor_(std::move(descriptor)), lease_(std::move(lease)) {}
+
+    bool valid() const noexcept {
+        return descriptor_.valid() && lease_.valid();
+    }
+    const ImageDescriptor& descriptor() const noexcept { return descriptor_; }
+    const ResourceLease& lease() const noexcept { return lease_; }
+    ResourceDomainID domain() const noexcept { return lease_.domain(); }
+    // 像素何时可读。持有句柄不等于可以读。
+    const Completion& ready() const noexcept { return lease_.ready(); }
+
+private:
+    ImageDescriptor descriptor_;
+    ResourceLease lease_;
+};
+
+// 一次有效的 host 映射所产生的线性视图。它的生存期就是映射的作用域：
+// 析构即 unmap。缓存一致性由 adapter 负责，与设备任务是否完成无关。
+class MappedImageView {
+public:
+    struct Plane {
+        std::uint8_t* data = nullptr;
+        std::size_t rowStride = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+    };
+
+    virtual ~MappedImageView() = default;
+
+    virtual std::size_t planeCount() const noexcept = 0;
+    virtual Result<Plane> plane(std::size_t index) const = 0;
+    virtual const ImageDescriptor& descriptor() const noexcept = 0;
+};
+
+}  // namespace pano

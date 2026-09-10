@@ -18,3 +18,4 @@ function(pano_module_test module name)
 endfunction()
 
 add_subdirectory(Core)
+add_subdirectory(Contracts)

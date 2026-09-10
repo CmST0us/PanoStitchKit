@@ -97,7 +97,7 @@ ctest --preset macos-dev                                       # 60 项基线不
 工作项：
 1. 拆 `cmake/Library.cmake`：`modules/{Core,Contracts,PluginSDK,Platform,Runtime,Kit}/` 各自 `CMakeLists.txt`，导出 `Pano::*` target；明确源文件清单，不用递归 GLOB。旧 `panostitchkit` target 原样保留（R-B）。
 2. `PanoCore` ✅：`MediaTime{value,timescale,clock}` 有理数时间（跨时钟运算一律拒绝、转换必须显式指定取整）、`Identifier<Tag>` 强类型身份与 `FrameID{clip,epoch,sequence}` 连续性判定、`Error`（domain/code/stage/frame/context/cause 链）与 `Result<T>`。接口重新设计，不搬旧签名；数学基元按需再迁。
-3. `PanoContracts`：`ImageDescriptor` / `ResourceDescriptor` / `ImageSurface` / `Buffer` / `ResourceLease` / `Completion` / `NativeLayoutToken` / `MappedImageView`；类型化能力协议（`VideoDecoding`、`VideoEncoding`、`ImageProcessing`、`ComputeProviding`、`InferenceProviding`、`ResourceInterop`、`ResourceAccess`、`DeviceResourceServices`）。
+3. `PanoContracts` 🟡：资源模型已完成 —— `ResourceDomainID`（可扩展标识，非封闭枚举）、`Access`（映射/复制/导出/渲染目标分别声明）、`NativeLayoutToken`（不透明，adapter 独有）、`ResourceDescriptor` + `generation`、`ResourceLease` / `WritableLease`、`Completion`、`ImageDescriptor` / `ImageSurface` / `MappedImageView`、`InteropEdge` 与 `ResourceInterop` / `ResourceAccess` 协议。待补：`Buffer`，以及 `VideoDecoding`、`VideoEncoding`、`ImageProcessing`、`ComputeProviding`、`InferenceProviding`、`DeviceResourceServices` 六个能力协议。
 4. `PanoPlatform`：`DeviceCatalog`（区分 `PhysicalDeviceID` / `BackendDeviceID` / `ResourceDomainID`）、`CapabilityGraph`、`DeviceSession`、静态注册表。
 5. `PanoRuntime`：`PlanCompiler` 骨架（六步：解析→筛选→连接→优化→预算→冻结）、`FrameJoiner`、`SessionCoordinator` 状态机（Ready → Running → Draining → Completed / Cancelling / Failing）、四步状态提交（Validate / Prepare candidate / Execute / Commit）。`src/osv_frame_scheduler.cpp` 的双路 PTS 屏障、严格连续帧索引、next-frame lease 契约在此**提升为运行时一等职责**，不是原样搬运。
 6. **Fake provider 套件**（这是本阶段最重要的产出，决定后面能否真正解耦）：
