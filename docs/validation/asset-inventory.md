@@ -14,7 +14,7 @@
 | 受清点文件 | 257 |
 | 合计行数 | 173,999 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 67 |
+| 有测试引用 | 69 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -195,7 +195,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_model_data.inc` | 89598 | — | — |
 | `nn_color_model_data.inc` | 6285 | — | — |
 | `pis_flow_ai_sep_host.cpp` | 2775 | — | — |
-| `flow.cpp` | 2116 | ✓ | — |
+| `flow.cpp` | 2116 | ✓ | migration_flow_temporal |
 | `pis_flow_ai.cpp` | 1919 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | — |
 | `multiband.cpp` | 864 | ✓ | migration_multiband |
@@ -206,9 +206,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute |
-| `flow.hpp` | 384 | ✓ | — |
+| `flow.hpp` | 384 | ✓ | migration_flow_temporal |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
-| `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, pis_flow_ai_temporal |
+| `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband |
 | `pis_flow_ai_pipeline.hpp` | 192 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
 | `pis_flow_ai_coreml.mm` | 191 | ✓ | ordinary_portable_model, pis_flow_ai_coreml, pis_flow_ai_temporal |
@@ -230,7 +230,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_prepare.cpp` | 67 | ✓ | — |
 | `pis_flow_ai_temporal_metal.inc` | 58 | — | — |
 | `pis_flow_ai_resample_gles.cpp` | 41 | ✓ | — |
-| `pis_flow_ai_temporal.hpp` | 39 | ✓ | ai_temporal_portable, pis_flow_ai_temporal |
+| `pis_flow_ai_temporal.hpp` | 39 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `pis_flow_ai_coreml_output.cpp` | 35 | ✓ | — |
 | `pis_flow_ai_threshold_portable.cpp` | 33 | ✓ | — |
 | `pis_flow_ai_resample_metal.inc` | 32 | — | — |
@@ -407,7 +407,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 27 |
-| 部分迁移 | 6 |
+| 部分迁移 | 8 |
 | 待迁移 | 118 |
 | 产品源码总行数 | 54,186 |
 | 待迁移行数 | 51,009 |
@@ -454,6 +454,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
 | `src/exposure.cpp` | 颜色转换、求解权重、增益求解与亮度边界 → plugins/recipes/studio1211；直方图前置、块分析与时域后处理待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
+| `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
+| `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
 
 ### 待迁移的前 20 大文件
@@ -487,7 +489,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 - `src/gpu_compute_gles.cpp` — 3343 行 → platforms/providers/opengl
 - `src/video_metadata.cpp` — 2249 行 → plugins/cameras/dji
-- `src/flow.cpp` — 2116 行 → plugins/recipes/studio1211
 - `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
 - `src/sun_glare.cpp` — 1759 行 → plugins/recipes/studio1211
 - `src/eis.cpp` — 1068 行 → plugins/recipes/studio1211/geometry
@@ -501,7 +502,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/pis_flow_ai_estimator.cpp` — 456 行 → plugins/recipes/studio1211
 - `src/internal/ordinary_rknn.hpp` — 420 行 → unclassified
 - `src/rgba16_flow.cpp` — 404 行 → plugins/recipes/studio1211
-- `include/panostitchkit/flow.hpp` — 384 行 → plugins/recipes/studio1211
 - `src/compensation_postprocess.cpp` — 328 行 → plugins/recipes/studio1211/photometric
 - `src/internal/ai_metal_cache.hpp` — 299 行 → unclassified
 - `src/hevc_annexb.cpp` — 277 行 → plugins/containers + plugins/sinks
@@ -515,4 +515,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
 - `src/internal/apple_objc_runtime.hpp` — 187 行 → unclassified
 - `src/mpp_video_decoder.cpp` — 186 行 → platforms/providers/rockchip-{mpp,rga}
-- …… 另有 113 个文件
+- `src/compensation_gains.cpp` — 176 行 → plugins/recipes/studio1211/photometric
+- `src/high_precision_flow_coreml.mm` — 175 行 → plugins/recipes/studio1211-highprecision
+- …… 另有 111 个文件

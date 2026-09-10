@@ -168,6 +168,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/compensation_color_portable.cpp` | `pano::platforms::host` 颜色统计 + `pano::recipes::studio1211::trustedColorBlocks` | 4 种尺寸 × rgba/bgra × 5 组 metadata（分别跨过相似度 0.99、峰值质量 0.75、均值差 0.3 与块分类 4 这四条判据）；alpha 压在 0.99 的 half 阈值两侧。**拆分处一并对照**：可信块的推导迁到配方，用例把两侧接起来比，保证拆分没有改变行为 ✅ |
 | `src/compensation_histogram_portable.cpp` | `pano::platforms::host` 直方图统计 | 4 种尺寸 × rgba/bgra × 4 组阈值对（相等、反序与两端——逐列阈值在两个端点之间插值，反序时方向相反）；第二路是第一路的**扰动副本**而不是另一张噪声图，否则没有任何像素会被判为一致，用例就只在验证“两边都判不一致” ✅ |
 | `src/pis_flow_ai_portable.cpp` + `pis_flow_ai_threshold_portable.cpp` + `internal/metal_integer_reciprocals.inc` | `pano::platforms::host` 光流重采样 | 5 组几何（放大、缩小、等尺寸、非整数比例、极小）× 3 组缩放（含负值）；打包覆盖 rgba/bgra 与 alpha 在 127 判据两侧；阈值覆盖高度足够与**不足 45 行**两种，后者必须整幅为零——那条分支同样要钉住，不能只断言“非空” ✅ |
+| `src/pis_flow_ai_temporal_portable.cpp` 的 CPU 路径 + `pis_flow_ai.cpp` 的边界接合 | `pano::platforms::host` 光流后处理与时域滤波 | 4 种尺寸（含宽度恰好等于边界宽度 10 与高度下限 3）；时域滤波**逐帧推进 5 帧**并每帧比较——只比第一帧等于什么都没测，第一帧是透传；相邻帧只在部分区域变化，否则只会测到 alpha 的一个端点。另有换片段必须显式 reset 的用例 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。
