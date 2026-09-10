@@ -59,6 +59,37 @@ class BenchmarkCleanupTests(unittest.TestCase):
     def test_timeout(self):
         self.finish(self.start('time.sleep(60)', '--timeout', '0.1'), 1, 'failed')
 
+    def test_wait_export_restores_alarm_on_timeout(self):
+        process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                   start_new_session=True)
+        self.addCleanup(benchmark_export.stop_process, process)
+        handler = lambda signum, frame: None
+        previous = signal.signal(signal.SIGALRM, handler)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                benchmark_export.wait_export(process, 0.01)
+            self.assertIs(signal.getsignal(signal.SIGALRM), handler)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def test_wait_export_preserves_existing_timer(self):
+        process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                   start_new_session=True)
+        self.addCleanup(benchmark_export.stop_process, process)
+        handler = lambda signum, frame: None
+        previous = signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'existing alarm timer'):
+                benchmark_export.wait_export(process, 0.01)
+            self.assertIs(signal.getsignal(signal.SIGALRM), handler)
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
     def test_sigterm(self):
         ready = self.root / 'ready'
         process = self.start(f'Path({str(ready)!r}).touch()\ntime.sleep(60)')
