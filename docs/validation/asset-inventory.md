@@ -408,12 +408,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 7 |
+| 已完整迁移 | 9 |
 | 部分迁移 | 2 |
-| 待迁移 | 138 |
+| 待迁移 | 136 |
 | 产品源码总行数 | 54,182 |
-| 待迁移行数 | 52,793 |
-| 完成度（按行） | 2.6% |
+| 待迁移行数 | 52,564 |
+| 完成度（按行） | 3.0% |
 
 ### 已迁移
 
@@ -422,8 +422,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
+| `src/internal/nn_fixed16.hpp` | platforms/providers/host ordinary_fixed16.hpp |
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
+| `src/pis_flow_ai_fixed16.cpp` | platforms/providers/host/src/ordinary_fixed16.cpp |
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
 | `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
 
