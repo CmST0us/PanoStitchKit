@@ -23,13 +23,19 @@ Transform<RigFrame, CameraOpticalFrame> rigToCameraOpticalConvention()
 bool CameraIntrinsics::valid() const noexcept {
     if (focalLengthX <= 0.0 || focalLengthY <= 0.0) return false;
     if (imageCircleRadius && *imageCircleRadius <= 0.0) return false;
-    // 畸变系数的数量由模型决定；这里只拒绝明显不可能的情况。
+    // 系数数量由模型决定。xi 与 skew 只属于 f-theta 模型：把它们带到
+    // 别的模型上没有定义，静默忽略会让标定看起来被接受了。
     switch (model) {
         case LensModel::pinholeBrownConrady:
-            return distortion.size() == 5 || distortion.size() == 8;
+            if (xi || skew) return false;
+            return (radial.size() == 3 || radial.size() == 6) &&
+                tangential.size() == 2;
         case LensModel::fisheyeEquidistant:
         case LensModel::fisheyeEquisolid:
-            return distortion.size() <= 4;
+            if (xi || skew) return false;
+            return radial.size() <= 4 && tangential.empty();
+        case LensModel::fThetaPolynomial:
+            return radial.size() <= 10 && tangential.size() <= 2;
     }
     return false;
 }

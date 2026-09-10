@@ -46,6 +46,9 @@ struct LensCalibrationInput {
     double focalLengthY = 0.0;
     std::vector<double> radial;
     std::vector<double> tangential;
+    // 统一模型的镜面参数与传感器 skew。出厂标定会给出它们。
+    double xi = 0.0;
+    double skew = 0.0;
     std::uint32_t imageWidth = 0;
     std::uint32_t imageHeight = 0;
     // 相机相对 rig 的外参。
