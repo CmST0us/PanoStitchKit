@@ -149,6 +149,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/multiband.cpp` 的权重构造 | `pano::recipes::studio1211` | 四维参数空间密集扫描（正常/退化/极窄重叠 × 6 种高度 × 3 种 bandStep × seam 落在区间内外），逐位比较 ✅ |
 | `src/internal/eis_half_angle_math.hpp` `eis_heading_atan2.hpp` | `pano::recipes::studio1211` heading math | 半角正弦 40 万点扫描 + 域边界；atan2 覆盖四象限、等幅、零轴、指数缩放分支与 gap 分支，比较 double 位型（含 NaN payload）✅ |
 | `src/internal/nn_sha256.hpp` | `pano::Sha256` / `sha256` / `toHex` | 契约测试用 NIST 标准向量（正确性不靠"和旧实现一样"定义）；等价对照覆盖 0–200 字节全部长度 + 固定种子随机 + 百万字节 ✅ |
+| `src/internal/bounded_channel.hpp` | `pano::BoundedChannel` | 行为契约：FIFO、close 排空 vs cancel 丢弃、容量阻塞生产者、取消唤醒两侧、多生产者多消费者不丢项；重复运行 8 次确认稳定 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_fixed16.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `seam_blend_portable.cpp` / `compensated_blend_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 迁入 `plugins/recipes/studio1211/`；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。
@@ -188,6 +189,15 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 「迁移燃尽」一节由脚本从代码生成，给出待迁移文件数、行数与按行完成度，
 以及待迁移的前 20 大文件。部分迁移的文件**仍计入待迁移**——按整文件计会
 高估进度。
+
+#### 两类迁移的验证方式不同
+
+- **有数值输出的**（转换、权重、三角函数、摘要）：逐位等价对照，见下方三步。
+- **并发与资源基础设施**（队列、执行器、工作线程）：没有数值输出，
+  "逐位相同"无从谈起。它们迁移时验证的是**行为契约**——FIFO 顺序、
+  close 与 cancel 的语义差别、容量即背压、取消唤醒所有等待者——并重复运行
+  多次确认不是偶然通过。这类迁移不进 `migration` label，因为它对照的不是
+  旧实现的输出，而是契约本身。
 
 #### 每次算法迁移的固定三步
 
