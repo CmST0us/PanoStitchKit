@@ -204,6 +204,8 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/edge_light.cpp",
     "src/video_metadata.cpp":
         "plugins/containers/isobmff + modules/Core wire + plugins/cameras/dji",
+    "src/sun_glare.cpp":
+        "platforms/providers/host/src/sun_glare.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
