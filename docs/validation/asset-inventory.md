@@ -201,7 +201,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai.cpp` | 1919 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | — |
 | `multiband.cpp` | 864 | ✓ | migration_multiband |
-| `seam.cpp` | 832 | ✓ | dynamic_seam_1211 |
+| `seam.cpp` | 832 | ✓ | dynamic_seam_1211, migration_seam |
 | `nn_color.cpp` | 686 | ✓ | — |
 | `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | — |
 | `pis_flow_ai_estimator.cpp` | 456 | ✓ | — |
@@ -221,7 +221,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_temporal_portable.cpp` | 135 | ✓ | — |
 | `pis_flow_ai_warp_metal.inc` | 129 | — | — |
 | `pis_flow_ai_resample.mm` | 126 | ✓ | pis_flow_ai_resample |
-| `seam.hpp` | 117 | ✓ | dynamic_seam_1211 |
+| `seam.hpp` | 117 | ✓ | dynamic_seam_1211, migration_seam |
 | `pis_flow_ai_ordinary.cpp` | 89 | ✓ | — |
 | `pis_flow_ai_coreml.hpp` | 89 | ✓ | ordinary_portable_model, pis_flow_ai_coreml, pis_flow_ai_temporal |
 | `pis_flow_ai_portable.cpp` | 85 | ✓ | — |
@@ -409,7 +409,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 7 |
-| 部分迁移 | 1 |
+| 部分迁移 | 2 |
 | 待迁移 | 138 |
 | 产品源码总行数 | 54,182 |
 | 待迁移行数 | 52,793 |
@@ -432,6 +432,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 已迁走的部分 |
 | --- | --- |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
+| `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
 
 ### 待迁移的前 20 大文件
 
