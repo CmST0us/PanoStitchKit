@@ -222,6 +222,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211/src/nn_color.cpp",
     "src/seam.cpp":
         "plugins/recipes/studio1211 seam.cpp + dynamic_seam.cpp",
+    "src/image16.hpp":
+        "platforms/providers/host/include/pano/platforms/host/image16.hpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
@@ -248,6 +250,9 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/eis.cpp": "四元数运算、逐切片旋转表与方向锁定 → "
                    "plugins/recipes/studio1211；从相机元数据取样的两个便捷"
                    "重载留给组合层",
+    "src/pano_rect.cpp": "遮罩解析、网格光栅化与三条渲染路径 → "
+                        "plugins/recipes/studio1211；按版本从资源目录找遮罩的四个"
+                        "便捷入口留给组合层",
     "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
                                    "统计）→ platforms/providers/host；编排入口 "
                                    "analyzeEdgeImagesPortable 待迁，它依赖尚未"

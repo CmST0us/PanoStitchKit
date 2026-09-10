@@ -35,7 +35,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, p010_bt709, rgba16_float_path, unorm16_half |
+| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
 | `image.hpp` | 130 | ✓ | — |
 | `status.hpp` | 77 | ✓ | — |
 
@@ -263,13 +263,13 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `eis_mesh.cpp` | 1945 | ✓ | gpu_compute, migration_pano_mesh |
-| `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
+| `eis_mesh.cpp` | 1945 | ✓ | gpu_compute, migration_pano_mesh, migration_pano_rect |
+| `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_pano_rect, rgba16_float_path |
 | `eis.cpp` | 1068 | ✓ | migration_eis, migration_slice_sampling |
 | `eis_global_render.cpp` | 466 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
-| `eis_mesh.hpp` | 438 | ✓ | gpu_compute, migration_pano_mesh |
+| `eis_mesh.hpp` | 438 | ✓ | gpu_compute, migration_pano_mesh, migration_pano_rect |
 | `eis_rotation.cpp` | 261 | ✓ | migration_eis, migration_eis_rotation |
-| `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
+| `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_pano_rect, rgba16_float_path |
 | `eis.hpp` | 241 | ✓ | migration_eis, migration_slice_sampling |
 | `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
 | `projection.cpp` | 120 | ✓ | migration_projection |
@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 37 |
-| 部分迁移 | 5 |
+| 部分迁移 | 6 |
 | 待迁移 | 108 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 34,696 |
@@ -461,6 +461,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数与两个工厂标定入口 → plugins/recipes/studio1211；缺省方向与微调入口待迁 |
+| `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 
 ### 待迁移的前 20 大文件
