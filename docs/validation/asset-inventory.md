@@ -11,8 +11,8 @@
 
 | 指标 | 数量 |
 | --- | --- |
-| 受清点文件 | 259 |
-| 合计行数 | 180,437 |
+| 受清点文件 | 258 |
+| 合计行数 | 176,047 |
 | 进入产品库编译 | 210 |
 | 有测试引用 | 67 |
 | **依赖 DJI 真实二进制** | **2** |
@@ -88,12 +88,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `p010_bt709.hpp` | 124 | ✓ | metal_p010, migration_p010, p010_bt709 |
 | `high_capacity_cpu_scope.hpp` | 63 | ✓ | — |
 
-### platforms/providers/metal　`P2`　15 文件 / 13,652 行
+### platforms/providers/metal　`P2`　14 文件 / 9,262 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `metal_gpu.cpp` | 4499 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
-| `metal_reciprocal_corrections.inc` | 4392 | — | — |
 | `metal_integer_reciprocals.inc` | 2050 | — | — |
 | `metal_p010.mm` | 1690 | ✓ | metal_gpu, metal_p010 |
 | `metal_gpu.hpp` | 263 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
@@ -104,7 +103,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `metal_float_sampler.hpp` | 59 | ✓ | — |
 | `metal_float_sampler_glsl.inc` | 49 | — | — |
 | `global_rotation_shader.inc` | 48 | — | — |
-| `metal_reciprocal.hpp` | 40 | ✓ | — |
+| `metal_reciprocal.hpp` | 42 | ✓ | — |
 | `metal_sin_reduction.hpp` | 35 | ✓ | — |
 | `global_rotation_library.mm` | 22 | ✓ | — |
 
@@ -408,17 +407,18 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 14 |
+| 已完整迁移 | 17 |
 | 部分迁移 | 5 |
-| 待迁移 | 131 |
-| 产品源码总行数 | 54,182 |
-| 待迁移行数 | 51,741 |
-| 完成度（按行） | 4.5% |
+| 待迁移 | 128 |
+| 产品源码总行数 | 54,184 |
+| 待迁移行数 | 51,613 |
+| 完成度（按行） | 4.7% |
 
 ### 已迁移
 
 | 旧实现 | 新位置 |
 | --- | --- |
+| `src/compensated_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
 | `src/compensation_alpha.cpp` | plugins/recipes/studio1211/src/compensation_alpha.cpp |
 | `src/compensation_frame.cpp` | plugins/recipes/studio1211/src/compensation_frame.cpp |
 | `src/compensation_gains.cpp` | plugins/recipes/studio1211/src/compensation_gains.cpp |
@@ -427,11 +427,13 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
+| `src/internal/metal_reciprocal.hpp` | platforms/providers/host/src/metal_compatible_math.cpp |
 | `src/internal/nn_fixed16.hpp` | platforms/providers/host ordinary_fixed16.hpp |
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
 | `src/pis_flow_ai_fixed16.cpp` | platforms/providers/host/src/ordinary_fixed16.cpp |
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
+| `src/seam_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
 | `src/unorm16_half.cpp` | modules/Core/src/half.cpp |
 
 ### 部分迁移（仍计入待迁移）

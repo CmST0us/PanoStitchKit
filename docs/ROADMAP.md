@@ -160,9 +160,12 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/pis_flow_ai_fixed16.cpp` + `internal/nn_fixed16.hpp` + `parallel_for_rows.hpp` | `pano::platforms::host` 可移植定点核 | 两个内联算术函数逐位核对 4096 组随机 half 与定点边界；插值轴 11 种尺寸；elementwise 6 种操作 + 标量右操作数 + 非法形状；上采样 4 种几何；卷积 5 种几何（含 depthwise）✅ |
 | `src/seam.cpp` 的 DP 核心与两个放大函数 | `pano::recipes::studio1211` seam | 随机代价场 6 种形状 × 4 种步进惩罚；**全平局**与单行低谷图案（平局规则只有在平局时才显现）；放大覆盖放大/缩小/等尺寸/极端比例与越界行 ✅ |
 | `src/projection.cpp` | `pano::recipes::studio1211` 投影 | 径向系数 0–10 项 × 3 组切向 × 3 种 scale × 每组 200 条随机射线，含光轴退化分支两侧与后半球拒绝；反投影 4000 点；等距柱状三种尺寸密集扫描 + 越界。比较 double 位型 ✅ |
+| `src/seam_blend_portable.cpp` + `compensated_blend_portable.cpp` + `internal/metal_reciprocal.hpp` | `pano::platforms::host` 接缝混合 | 4 种宽高比（跨过 `width*0.038 < height` 这条判据的两侧）× rgba/bgra × 两种补偿采样策略，逐字节比较整幅输出；列缓冲刻意混入**跨度退化为零**的列，alpha 在 0.99 抑制阈值两侧密集取样。`-ffp-contract=off` 随文件迁移 ✅ |
 
-`pis_flow_ai_portable.cpp` / `pis_flow_ai_fixed16.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `seam_blend_portable.cpp` / `compensated_blend_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 迁入 `plugins/recipes/studio1211/`；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
-数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。
+`pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
+数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个里已迁两个（`seam_blend_portable.cpp`、`compensated_blend_portable.cpp` → `platforms/providers/host`），余下三个是补偿的逐像素入口。
+
+落点的判断依据：**这两个核是 GPU 着色器的 CPU 对照**（Metal 与 GLES 各有同名着色器），因此属于 host provider 的功能基线，而不是配方——配方给的是过渡带几何这类常量，它们作为 `SeamBlendProfile` 显式传入。纯混合与补偿混合的余量比例相差 3 个 ulp，两个默认配置分开给出，没有归并。
 
 **轨道 P2-b · Apple provider**
 `platforms/providers/{metal, apple-video, coreml}/` 与 `platforms/interop/apple-surface/`：`metal_gpu.cpp`（4,498 行，按 operation 拆成 kernel 包，不做成不断增长的 `MetalBackend`）、`video_toolbox_codec.mm`、`metal_p010.mm`、`pis_flow_ai_coreml.mm`、`pis_flow_ai_warp.mm` / `resample.mm` / `temporal.mm`。

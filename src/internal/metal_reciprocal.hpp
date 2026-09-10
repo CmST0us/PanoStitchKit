@@ -19,7 +19,9 @@ inline float metalFastReciprocal(float input) {
     else {
         static const auto corrections=[] {
             static constexpr unsigned char compressed[]={
-#include "metal_reciprocal_corrections.inc"
+// 修正表已迁到 host provider；这里引用同一份资产而不是复制一份 2 MiB。
+// 旧实现在 P5 退出时，这行连同本文件一起删除。
+#include "../../platforms/providers/host/src/metal_reciprocal_corrections.inc"
             };
             std::array<unsigned char,1u<<21> output{};
             uLongf size=output.size();

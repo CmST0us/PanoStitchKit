@@ -3,14 +3,21 @@
 # 这里必须仍然能跑出完整正确的结果。
 
 add_library(pano_host_provider STATIC
+    src/image_view.cpp
+    src/metal_compatible_math.cpp
     src/ordinary_fixed16.cpp
     src/p010_bt709.cpp
+    src/seam_blend.cpp
 )
 add_library(Pano::HostProvider ALIAS pano_host_provider)
 
 target_include_directories(pano_host_provider
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(pano_host_provider PUBLIC Pano::Core)
+find_package(ZLIB REQUIRED)
+target_link_libraries(pano_host_provider
+    PUBLIC Pano::Core Pano::Contracts PRIVATE ZLIB::ZLIB)
+# Metal 倒数修正表只在实现文件里展开，不进公开头文件。
+target_include_directories(pano_host_provider PRIVATE src)
 target_compile_features(pano_host_provider PUBLIC cxx_std_20)
 set_target_properties(pano_host_provider PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
@@ -23,4 +30,20 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME provider.host.p010 COMMAND pano_test_host_p010)
     set_tests_properties(provider.host.p010 PROPERTIES
         TIMEOUT 120 LABELS "modules;providers")
+
+    add_executable(pano_test_host_blend tests/test_seam_blend.cpp)
+    target_link_libraries(pano_test_host_blend PRIVATE Pano::HostProvider)
+    set_target_properties(pano_test_host_blend PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.blend COMMAND pano_test_host_blend)
+    set_tests_properties(provider.host.blend PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+endif()
+
+# 浮点收缩**逐文件**跟随来源。src/seam_blend.cpp 的两个核在旧工程里
+# （cmake/Library.cmake 的 -ffp-contract=off 列表）都关闭了收缩：显式写出的
+# 乘加序列不得被重组成 fma，否则过渡带上会与 GPU 差一个量化级。
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE src/seam_blend.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
