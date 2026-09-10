@@ -44,6 +44,16 @@ private:
     double value_ = 0.0;
 };
 
+struct Vector2 {
+    double x = 0.0;
+    double y = 0.0;
+
+    double length() const noexcept { return std::hypot(x, y); }
+    friend bool operator==(const Vector2&, const Vector2&) noexcept = default;
+    bool nearlyEquals(const Vector2& other, double tolerance = 1e-12) const
+        noexcept;
+};
+
 struct Vector3 {
     double x = 0.0;
     double y = 0.0;

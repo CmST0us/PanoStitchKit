@@ -4,6 +4,12 @@
 
 namespace pano {
 
+bool Vector2::nearlyEquals(const Vector2& other, double tolerance) const
+    noexcept {
+    return std::abs(x - other.x) <= tolerance &&
+        std::abs(y - other.y) <= tolerance;
+}
+
 Vector3 Vector3::normalized() const noexcept {
     const double magnitude = length();
     if (magnitude == 0.0) return Vector3{};
