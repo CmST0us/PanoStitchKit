@@ -4,6 +4,7 @@
 #include "internal/gpu_image_processing.hpp"
 #include "internal/serial_worker.hpp"
 #include "internal/dma_buf_identity.hpp"
+#include "internal/ai_estimator_stages.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -485,7 +486,7 @@ public:
                     auto prepare_next=[&]() -> Status {
                         if(!announced || dma_pending_)return Status::success();
                         // This preparation uses the caller's GLES contexts.
-                        // Only model+temporal work runs on the stable worker.
+                        // Model/temporal work uses the stable estimation workers.
                         auto prepared=prepareDmaAiFrameUnlocked(*announced);
                         if(!prepared)return prepared.status();
                         dma_pending_=std::move(prepared).value();
@@ -506,7 +507,8 @@ public:
                     if(!overlap_compensation || announced_second){
                         auto status=prepare_next();if(!status)return status;
                     }
-                    // All schedules keep estimates on the same serial worker.
+                    // Temporal updates stay on one serial worker; optional
+                    // independent prediction never touches temporal history.
                     internal::StageProfile estimate_wait;
                     auto inferred=current->estimate.get();estimate_wait.mark("estimate_wait");
                     if(!inferred)return inferred.status();
@@ -765,6 +767,15 @@ private:
         if(gpu_model_input && std::strcmp(gpu_model_input,"0") && std::strcmp(gpu_model_input,"1"))
             return failInitializationUnlocked(Status::error(ErrorCode::invalid_argument,"PSK_RKNN_GPU_INPUT must be 0 or 1"));
         dma_model_input_enabled_=gpu_model_input && std::strcmp(gpu_model_input,"1")==0;
+        const char* split_estimation=std::getenv("PSK_DMA_SPLIT_ESTIMATION");
+        if(split_estimation && std::strcmp(split_estimation,"0") && std::strcmp(split_estimation,"1"))
+            return failInitializationUnlocked(Status::error(ErrorCode::invalid_argument,"PSK_DMA_SPLIT_ESTIMATION must be 0 or 1"));
+        dma_split_estimation_enabled_=split_estimation && std::strcmp(split_estimation,"1")==0;
+        if(dma_split_estimation_enabled_ && (!dma_resident_images_enabled_ || configuration_.high_precision ||
+           configuration_.compute_backend!=DjiOq101Main10ComputeBackend::opengl_es ||
+           configuration_.ai_backend!=DjiOq101Main10AiBackend::source))
+            return failInitializationUnlocked(Status::error(ErrorCode::unsupported,
+                "Split estimation requires resident GLES and ordinary source inference"));
         if(dma_model_input_enabled_ && (!dma_resident_images_enabled_ || configuration_.high_precision ||
            configuration_.compute_backend!=DjiOq101Main10ComputeBackend::opengl_es ||
            configuration_.ai_backend!=DjiOq101Main10AiBackend::source ||
@@ -1001,6 +1012,24 @@ private:
         if(!prepared)return prepared.status();
         profile.mark("dma_prepare");
         if (!dma_ai_worker_) dma_ai_worker_=std::make_unique<internal::SerialWorker>();
+        if(dma_split_estimation_enabled_){
+            // At most three prepared frames are live in the DMA scheduler.
+            // The shared immutable carrier keeps CPU images and native model
+            // leases alive until both prediction and postprocessing finish.
+            if(!dma_prediction_worker_)dma_prediction_worker_=std::make_unique<internal::SerialWorker>();
+            auto images=std::make_shared<const DjiAiPreparedImages>(std::move(prepared).value());
+            auto prediction=dma_prediction_worker_->submit([this,images]{
+                internal::ScopedGpuImageProcessing fast;
+                return internal::AiEstimatorStages::predict(source_ai_,*images);
+            });
+            auto estimate=dma_ai_worker_->submit([this,images,prediction=std::move(prediction)]() mutable -> Result<DjiAiFlowFrame> {
+                internal::ScopedGpuImageProcessing fast;
+                auto result=prediction.get();if(!result)return result.status();
+                return internal::AiEstimatorStages::finish(source_ai_,*images,result.value());
+            });
+            return std::unique_ptr<PreparedDmaAiFrame>(new PreparedDmaAiFrame{
+                input,std::move(geometry).value(),std::move(views),std::move(estimate)});
+        }
         auto estimate=dma_ai_worker_->submit([this,images=std::move(prepared).value()] {
             internal::ScopedGpuImageProcessing fast;
             return source_ai_.estimatePrepared(images);
@@ -1784,7 +1813,7 @@ private:
     }
 
     void releaseResourcesUnlocked() noexcept {
-        dma_pending_second_.reset();dma_pending_.reset();dma_ai_worker_.reset();
+        dma_pending_second_.reset();dma_pending_.reset();dma_ai_worker_.reset();dma_prediction_worker_.reset();
         geometry_pending_.reset();geometry_pending_index_=0;geometry_worker_.reset();
         ai_pending_.reset();ai_input_.reset();ai_worker_.reset();
         // Runtime Host 可能持有 metadata_ 的地址，必须先销毁 Host 再清空副本。
@@ -1815,6 +1844,7 @@ private:
         geometry_prefetch_enabled_ = true;
         dma_resident_images_enabled_ = true;
         dma_model_input_enabled_ = false;
+        dma_split_estimation_enabled_ = false;
         dma_compensation_lookahead_enabled_ = false;
     }
 
@@ -1848,6 +1878,7 @@ private:
     bool geometry_prefetch_enabled_ = true;
     bool dma_resident_images_enabled_ = true;
     bool dma_model_input_enabled_ = false;
+    bool dma_split_estimation_enabled_ = false;
     bool dma_compensation_lookahead_enabled_ = false;
     // Declared last so pending work joins before any referenced state is destroyed.
     std::unique_ptr<internal::SerialWorker> ai_worker_;
@@ -1857,7 +1888,9 @@ private:
     std::unique_ptr<internal::SerialWorker> geometry_worker_;
     std::size_t geometry_pending_index_ = 0;
     std::optional<internal::Pending<Result<PreparedGeometry>>> geometry_pending_;
-    // Pending is destroyed first, then its worker, before model/geometry state.
+    // Pending joins first, then the post worker (which may await prediction),
+    // then prediction, all before model/temporal/geometry state is destroyed.
+    std::unique_ptr<internal::SerialWorker> dma_prediction_worker_;
     std::unique_ptr<internal::SerialWorker> dma_ai_worker_;
     std::unique_ptr<PreparedDmaAiFrame> dma_pending_;
     std::unique_ptr<PreparedDmaAiFrame> dma_pending_second_;

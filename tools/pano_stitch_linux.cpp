@@ -98,6 +98,9 @@ int main(int argc, char** argv) try {
     std::size_t seamWidth=0;
     bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
+    const auto* splitEstimation=std::getenv("PSK_DMA_SPLIT_ESTIMATION");
+    if(splitEstimation && std::string(splitEstimation)!="0" && std::string(splitEstimation)!="1")
+        throw std::runtime_error("PSK_DMA_SPLIT_ESTIMATION must be 0 or 1");
     const auto* rotationGrid=std::getenv("PSK_DMA_ROTATION_GRID");
     if(rotationGrid && std::string(rotationGrid)!="0" && std::string(rotationGrid)!="8" &&
        std::string(rotationGrid)!="16" && std::string(rotationGrid)!="32")
@@ -139,6 +142,8 @@ int main(int argc, char** argv) try {
     if(dmaInput=="afbc")std::cerr<<"dma_afbc=experimental sampling_reference_equivalent=0\n";
     if(dmaInput!="rgba" && !dma)throw std::runtime_error("--dma-input requires --dma-buf");
     if(rgbaEncode && !dma)throw std::runtime_error("PSK_MPP_RGBA_INPUT requires --dma-buf");
+    if(splitEstimation && std::string(splitEstimation)=="1" && !dma)
+        throw std::runtime_error("PSK_DMA_SPLIT_ESTIMATION requires --dma-buf");
     if(rotationGrid && std::string(rotationGrid)!="0"){
         const auto* mesh=std::getenv("PSK_DMA_DIRECT_MESH");
         if(!dma || !mesh || std::string(mesh)!="1")
@@ -217,6 +222,7 @@ int main(int argc, char** argv) try {
              <<" projection="<<(dma && directMesh && std::string(directMesh)=="1"?"direct_mesh_experimental":"cylinder")
              <<" async_gpu="<<(dma&&asyncGpu)
              <<" rotation_grid_step="<<(rotationGrid?rotationGrid:"0")
+             <<" split_estimation="<<(splitEstimation && std::string(splitEstimation)=="1")
              <<" allocation_cache="<<(dma&&enabled("PSK_DMA_ALLOCATION_CACHE"))
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
              <<" parallel_alpha="<<(parallelAlpha && std::string(parallelAlpha)=="1")
