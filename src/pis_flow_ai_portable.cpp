@@ -13,7 +13,9 @@ namespace internal {
 namespace {
 float metalIntegerReciprocal(std::size_t denominator) {
     static constexpr std::uint32_t bits[] = {
-#include "internal/metal_integer_reciprocals.inc"
+// 表已迁到 host provider；这里引用同一份资产而不是复制一份。
+// 旧实现在 P5 退出时，这行连同本文件一起删除。
+#include "../platforms/providers/host/src/metal_integer_reciprocals.inc"
     };
     static_assert(sizeof(bits)/sizeof(bits[0])==16384);
     float value;std::memcpy(&value,&bits[denominator-1],sizeof(value));return value;

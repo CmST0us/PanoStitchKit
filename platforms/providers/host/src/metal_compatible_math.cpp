@@ -37,6 +37,19 @@ constexpr int kHighestVerifiedExponent = 252;
 
 }  // namespace
 
+float metalIntegerReciprocal(std::size_t denominator) {
+    static constexpr std::uint32_t bits[] = {
+#include "metal_integer_reciprocals.inc"
+    };
+    static_assert(sizeof(bits) / sizeof(bits[0]) == 16384);
+    if (denominator == 0 || denominator > 16384) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    float value = 0.0F;
+    std::memcpy(&value, &bits[denominator - 1], sizeof(value));
+    return value;
+}
+
 float metalFastReciprocal(float input) {
     std::uint32_t bits = 0;
     std::memcpy(&bits, &input, sizeof(bits));
