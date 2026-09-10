@@ -169,6 +169,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/compensation_histogram_portable.cpp` | `pano::platforms::host` 直方图统计 | 4 种尺寸 × rgba/bgra × 4 组阈值对（相等、反序与两端——逐列阈值在两个端点之间插值，反序时方向相反）；第二路是第一路的**扰动副本**而不是另一张噪声图，否则没有任何像素会被判为一致，用例就只在验证“两边都判不一致” ✅ |
 | `src/pis_flow_ai_portable.cpp` + `pis_flow_ai_threshold_portable.cpp` + `internal/metal_integer_reciprocals.inc` | `pano::platforms::host` 光流重采样 | 5 组几何（放大、缩小、等尺寸、非整数比例、极小）× 3 组缩放（含负值）；打包覆盖 rgba/bgra 与 alpha 在 127 判据两侧；阈值覆盖高度足够与**不足 45 行**两种，后者必须整幅为零——那条分支同样要钉住，不能只断言“非空” ✅ |
 | `src/pis_flow_ai_temporal_portable.cpp` 的 CPU 路径 + `pis_flow_ai.cpp` 的边界接合 | `pano::platforms::host` 光流后处理与时域滤波 | 4 种尺寸（含宽度恰好等于边界宽度 10 与高度下限 3）；时域滤波**逐帧推进 5 帧**并每帧比较——只比第一帧等于什么都没测，第一帧是透传；相邻帧只在部分区域变化，否则只会测到 alpha 的一个端点。另有换片段必须显式 reset 的用例 ✅ |
+| `src/video_metadata.cpp` 的 ISO BMFF 容器层 | `pano::containers::isobmff` | **契约测试，不是逐位对照**——容器解析没有“差一个 ulp”这回事，只有对或不对。用例按构造验证：样本内容是自己的序号，偏移算错就会读到相邻样本；覆盖 stsz/stz2（4/8/16 位）、stco/co64、多 chunk、多轨道与轨道数上限；拒绝路径覆盖截断、零长盒子与越界样本表 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。
@@ -318,7 +319,8 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 | `status.hpp` `image.hpp` `image16.hpp` | `modules/Contracts` | P1 | 由 `ImageDescriptor` + `ImageSurface` 取代 |
 | `osv_frame_scheduler.cpp` `internal/bounded_channel.hpp` `parallel_for_rows.hpp` `internal/*worker*` `high_capacity_cpu_scope` | `modules/Runtime` | P1 | 帧序契约提升为一等职责 |
 | `oq101_main10_stitcher.*` | `Kit` + `Runtime` + `CameraProfile` + `recipes` | P2 | 按职责重新实现装配，**不复制成新的大 Session** |
-| `video_metadata.cpp` `dji_model_resource.cpp` `dji_studio_resources.cpp` | `plugins/cameras/dji/` | P2 | 机型语义在此转换一次 |
+| `video_metadata.cpp` 的容器层 | `plugins/containers/isobmff/` | P2 | 盒子遍历与样本定位与 DJI 无关，独立成插件 ✅ |
+| `video_metadata.cpp` 的 djmd 解码 `dji_model_resource.cpp` `dji_studio_resources.cpp` | `plugins/cameras/dji/` | P2 | 机型语义在此转换一次 |
 | `pis_flow_ai*.cpp` `flow.cpp` `seam.cpp` `multiband.cpp` `nn_color.cpp` `sun_glare.cpp` `rgba16_flow.cpp` | `plugins/recipes/studio1211/` | P2 | 保留数值与资源契约 |
 | `compensation_*.cpp` `edge_*.cpp` `exposure.cpp` `mps_gaussian_portable.cpp` | `plugins/recipes/studio1211/photometric/` | P2 | 五个 `-ffp-contract=off` 源文件属性随迁 |
 | `projection.cpp` `pano_rect.cpp` `eis*.cpp` | `plugins/recipes/studio1211/geometry` + `stabilizing` | P2 | 全局稳定姿态直接交最终投影 |
