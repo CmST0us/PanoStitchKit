@@ -206,6 +206,8 @@ MIGRATED: dict[str, str] = {
         "plugins/containers/isobmff + modules/Core wire + plugins/cameras/dji",
     "src/sun_glare.cpp":
         "platforms/providers/host/src/sun_glare.cpp",
+    "src/eis_mesh.cpp":
+        "plugins/recipes/studio1211/src/pano_mesh.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
