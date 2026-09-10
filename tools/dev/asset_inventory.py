@@ -235,7 +235,8 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                              "待迁（属 P3）",
     "src/video_metadata.cpp": "ISO BMFF 容器层 → plugins/containers/isobmff；"
                               "protobuf 线格式解码 → modules/Core 的 pano::wire；"
-                              "djmd 的机型 schema 与姿态采样待迁",
+                              "机型 schema 表与识别 → plugins/cameras/dji；"
+                              "逐帧字段解析、标定与姿态采样待迁",
     "src/pis_flow_ai.cpp": "边界接合 processDjiPisFlowAiWrapEdges → "
                            "platforms/providers/host；宿主编排、模型驱动与其余"
                            "后处理待迁",

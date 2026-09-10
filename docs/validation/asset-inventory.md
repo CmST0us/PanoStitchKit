@@ -14,7 +14,7 @@
 | 受清点文件 | 257 |
 | 合计行数 | 173,999 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 69 |
+| 有测试引用 | 71 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -158,8 +158,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `video_metadata.cpp` | 2249 | ✓ | — |
-| `video_metadata.hpp` | 202 | ✓ | — |
+| `video_metadata.cpp` | 2249 | ✓ | migration_video_metadata |
+| `video_metadata.hpp` | 202 | ✓ | migration_video_metadata |
 | `dji_studio_resources.cpp` | 160 | ✓ | — |
 | `dji_studio_resources.hpp` | 45 | ✓ | — |
 | `configuration_generation.hpp` | 41 | ✓ | — |
@@ -457,7 +457,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
-| `src/video_metadata.cpp` | ISO BMFF 容器层 → plugins/containers/isobmff；protobuf 线格式解码 → modules/Core 的 pano::wire；djmd 的机型 schema 与姿态采样待迁 |
+| `src/video_metadata.cpp` | ISO BMFF 容器层 → plugins/containers/isobmff；protobuf 线格式解码 → modules/Core 的 pano::wire；机型 schema 表与识别 → plugins/cameras/dji；逐帧字段解析、标定与姿态采样待迁 |
 
 ### 待迁移的前 20 大文件
 
@@ -489,7 +489,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 迁移这些文件时没有回归网可依赖；P0 之后按需补齐契约测试。
 
 - `src/gpu_compute_gles.cpp` — 3343 行 → platforms/providers/opengl
-- `src/video_metadata.cpp` — 2249 行 → plugins/cameras/dji
 - `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
 - `src/sun_glare.cpp` — 1759 行 → plugins/recipes/studio1211
 - `src/eis.cpp` — 1068 行 → plugins/recipes/studio1211/geometry
@@ -513,9 +512,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
 - `src/math.cpp` — 211 行 → modules/Core
 - `src/internal/ordinary_gles_session.hpp` — 204 行 → unclassified
-- `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
 - `src/internal/apple_objc_runtime.hpp` — 187 行 → unclassified
 - `src/mpp_video_decoder.cpp` — 186 行 → platforms/providers/rockchip-{mpp,rga}
 - `src/compensation_gains.cpp` — 176 行 → plugins/recipes/studio1211/photometric
 - `src/high_precision_flow_coreml.mm` — 175 行 → plugins/recipes/studio1211-highprecision
-- …… 另有 111 个文件
+- `src/internal/gles_ordinary_statistics.hpp` — 169 行 → platforms/providers/opengl
+- `src/mpp_video_encoder.cpp` — 168 行 → platforms/providers/rockchip-{mpp,rga}
+- …… 另有 109 个文件
