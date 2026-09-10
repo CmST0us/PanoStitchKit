@@ -333,6 +333,102 @@ void compare(const Scenario& s, std::size_t renderWidth, bool includeDsp,
     }
 }
 
+void compareSolveFrame(const Scenario& s, std::size_t renderWidth,
+                       bool firstFrame) {
+    panostitchkit::DjiCompensationColorStatistics legacyColor;
+    pano::recipes::studio1211::CompensationColorStatistics migratedColor;
+    legacyColor.counts.assign(s.width * 4, 8);
+    legacyColor.y.assign(s.width * 4, 12.0F);
+    legacyColor.cr.assign(s.width * 4, 10.0F);
+    legacyColor.cb.assign(s.width * 4, 11.0F);
+    migratedColor.counts = legacyColor.counts;
+    migratedColor.y = legacyColor.y;
+    migratedColor.cr = legacyColor.cr;
+    migratedColor.cb = legacyColor.cb;
+
+    panostitchkit::DjiCompensationBlocks legacyBlocks;
+    legacyBlocks.ends = s.ends;
+    legacyBlocks.centers = s.centers;
+    legacyBlocks.peak_groups = s.peakGroups;
+    legacyBlocks.column_blocks = s.columnBlocks;
+    pano::recipes::studio1211::CompensationBlocks migratedBlocks;
+    migratedBlocks.ends = s.ends;
+    migratedBlocks.centers = s.centers;
+    migratedBlocks.peakGroups = s.peakGroups;
+    migratedBlocks.columnBlocks = s.columnBlocks;
+
+    panostitchkit::DjiCompensationAreas legacyAreas;
+    legacyAreas.overlap_valid = s.overlapValid;
+    legacyAreas.initial_flags = s.initialFlags;
+    legacyAreas.mismatch = s.mismatch;
+    legacyAreas.coverage = s.coverage;
+    pano::recipes::studio1211::CompensationAreas migratedAreas;
+    migratedAreas.overlapValid = s.overlapValid;
+    migratedAreas.initialFlags = s.initialFlags;
+    migratedAreas.mismatch = s.mismatch;
+    migratedAreas.coverage = s.coverage;
+
+    panostitchkit::DjiCompensationBlockGains legacyPrevious;
+    legacyPrevious.values = s.previousGains;
+    legacyPrevious.classes = s.classes;
+    pano::recipes::studio1211::CompensationBlockGains migratedPrevious;
+    migratedPrevious.values = s.previousGains;
+    migratedPrevious.classes = s.classes;
+
+    panostitchkit::DjiCompensationHistory legacyHistory;
+    legacyHistory.gains = legacyPrevious;
+    legacyHistory.means = s.historyMeans;
+    legacyHistory.normalized_histogram = s.historyHistogram;
+    legacyHistory.similarity = s.historySimilarity;
+    pano::recipes::studio1211::CompensationHistory migratedHistory;
+    migratedHistory.gains = migratedPrevious;
+    migratedHistory.means = s.historyMeans;
+    migratedHistory.normalizedHistogram = s.historyHistogram;
+    migratedHistory.similarity = s.historySimilarity;
+
+    panostitchkit::DjiCompensationHistogramSummary legacySummary;
+    pano::recipes::studio1211::CompensationHistogramSummary migratedSummary;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        legacySummary.gray[eye] = s.columnGray[eye];
+        legacySummary.reversed_gray[eye] = s.columnGray[eye];
+        legacySummary.histogram[eye].assign(64 * 24, 1);
+        migratedSummary.gray[eye] = s.columnGray[eye];
+        migratedSummary.reversedGray[eye] = s.columnGray[eye];
+        migratedSummary.histogram[eye] = legacySummary.histogram[eye];
+    }
+
+    const auto legacy = panostitchkit::solveDjiCompensationFrame(
+        legacyColor, legacyGray(s), legacyBlocks, legacyAreas, legacyHistory,
+        legacySummary, renderWidth, false, 1.25F, firstFrame);
+    const auto migrated = pano::recipes::studio1211::solveCompensationFrame(
+        migratedColor, migratedGray(s), migratedBlocks, migratedAreas,
+        migratedHistory, migratedSummary, renderWidth, false, 1.25F,
+        firstFrame);
+    if (legacy.ok() != migrated.hasValue()) {
+        note("solveCompensationFrame success/failure");
+        return;
+    }
+    if (!legacy.ok()) return;
+    for (std::size_t channel = 0; channel < 6; ++channel) {
+        if (!sameFloats(legacy.value().output.gains.values[channel],
+                        migrated.value().output.gains.values[channel]) ||
+            !sameFloats(legacy.value().factors.values[channel],
+                        migrated.value().factors.values[channel]) ||
+            !sameFloats(legacy.value().history.gains.values[channel],
+                        migrated.value().history.gains.values[channel])) {
+            note("solveCompensationFrame value");
+            return;
+        }
+    }
+    // 历史必须在整帧成功之后才被刷新。
+    if (!sameArrays(legacy.value().history.means,
+                    migrated.value().history.means) ||
+        !sameFloats(legacy.value().history.similarity,
+                    migrated.value().history.similarity)) {
+        note("solveCompensationFrame history");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -366,11 +462,20 @@ int main() {
                 false, "small block count");
     }
 
+    // 整帧求解：顺序固定为 求解权重 → 求解增益 → 后处理 → 刷新历史，
+    // 且历史只在前三步全部成功后才刷新。
+    for (std::size_t blocks : blockCounts) {
+        for (bool firstFrame : {true, false}) {
+            const Scenario s = makeScenario(generator, blocks, 256, true);
+            compareSolveFrame(s, 256, firstFrame);
+        }
+    }
+
     if (failures != 0) {
         std::cerr << failures << " migration mismatch(es)\n";
         return 1;
     }
-    std::cout << "studio1211 compensation postprocess is bit-identical to the "
-                 "legacy implementation\n";
+    std::cout << "studio1211 compensation postprocess and frame solve are "
+                 "bit-identical to the legacy implementation\n";
     return 0;
 }

@@ -122,4 +122,24 @@ Result<CompensationPostprocessedGains> postprocessGains(
     std::size_t renderWidth, bool includeDsp, float extent,
     const CompensationTemporalOptions& temporal = {});
 
+// 一帧补偿的完整求解。
+//
+// 顺序固定：求解权重 → 求解增益 → 后处理 → 刷新历史。历史刷新在最后，
+// 且只在前三步全部成功之后——这与 Runtime 的四步状态提交是同一条原则：
+// 半帧成功不能污染下一帧。
+struct CompensationSolvedFrame {
+    CompensationGainFactors factors;
+    CompensationPostprocessedGains output;
+    CompensationHistory history;
+    CompensationGrayStatistics gray;
+    CompensationHistogramSummary summary;
+};
+
+Result<CompensationSolvedFrame> solveCompensationFrame(
+    const CompensationColorStatistics& color,
+    const CompensationGrayStatistics& gray, const CompensationBlocks& blocks,
+    const CompensationAreas& areas, const CompensationHistory& history,
+    const CompensationHistogramSummary& summary, std::size_t renderWidth,
+    bool includeDsp, float extent, bool firstFrame);
+
 }  // namespace pano::recipes::studio1211
