@@ -7,6 +7,7 @@
 
 add_library(pano_camera_dji STATIC
     src/camera_profile.cpp
+    src/factory_calibration.cpp
     src/metadata_schema.cpp
 )
 add_library(Pano::CameraDji ALIAS pano_camera_dji)

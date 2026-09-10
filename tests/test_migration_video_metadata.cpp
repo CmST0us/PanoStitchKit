@@ -12,16 +12,20 @@
 
 #include <cstdint>
 #include <iostream>
+#include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "panostitchkit/video_metadata.hpp"
+#include "pano/cameras/dji/factory_calibration.hpp"
 #include "pano/cameras/dji/metadata_schema.hpp"
 #include "pano/containers/isobmff/reader.hpp"
 
 namespace {
 
 int failures = 0;
+int calibrationsCompared = 0;
 
 void note(const char* what) {
     std::cerr << what << " mismatch\n";
@@ -190,6 +194,187 @@ void compare(const std::vector<std::uint8_t>& mp4, const char* label) {
     }
 }
 
+void appendFixed32(std::vector<std::uint8_t>& out, std::uint32_t number,
+                   float value) {
+    appendVarint(out, (static_cast<std::uint64_t>(number) << 3U) | 5U);
+    std::uint32_t raw = 0;
+    std::memcpy(&raw, &value, sizeof(raw));
+    for (unsigned index = 0; index < 4; ++index) {
+        out.push_back(static_cast<std::uint8_t>(raw >> (index * 8U)));
+    }
+}
+
+void appendVarintField(std::vector<std::uint8_t>& out, std::uint32_t number,
+                       std::uint64_t value) {
+    appendVarint(out, static_cast<std::uint64_t>(number) << 3U);
+    appendVarint(out, value);
+}
+
+void appendPackedFloats(std::vector<std::uint8_t>& out, std::uint32_t number,
+                        const std::vector<float>& values) {
+    std::vector<std::uint8_t> payload;
+    for (float value : values) {
+        std::uint32_t raw = 0;
+        std::memcpy(&raw, &value, sizeof(raw));
+        for (unsigned index = 0; index < 4; ++index) {
+            payload.push_back(static_cast<std::uint8_t>(raw >> (index * 8U)));
+        }
+    }
+    appendBytesField(out, number, payload);
+}
+
+// 一路 DewarpParams。variant 控制走新写法还是旧写法，以及带不带可选项。
+std::vector<std::uint8_t> makeDewarp(float seed, unsigned variant) {
+    std::vector<std::uint8_t> out;
+    appendFixed32(out, 1, 1200.5F + seed);
+    appendFixed32(out, 2, 1201.25F + seed);
+    appendFixed32(out, 3, 960.0F + seed);
+    appendFixed32(out, 4, 540.0F + seed);
+    // 径向系数分两段。variant 2 刻意跳过中间几项，验证计数覆盖的是
+    // 最后一个出现的项，而不是连续非零的前缀。
+    const std::uint32_t radialFields[] = {5, 6, 7, 8, 15, 16, 17, 18, 19};
+    for (unsigned index = 0; index < 9; ++index) {
+        if (variant == 2 && index > 1 && index < 7) continue;
+        appendFixed32(out, radialFields[index],
+                      0.001F * static_cast<float>(index + 1) + seed);
+    }
+    if (variant != 3) appendFixed32(out, 9, 0.75F + seed);
+    appendFixed32(out, 10, 1920.0F);
+    appendFixed32(out, 11, 1080.0F);
+    appendFixed32(out, 12, 0.5F + seed);
+    appendFixed32(out, 13, -0.25F + seed);
+    appendFixed32(out, 14, 0.125F + seed);
+    appendFixed32(out, 24, 2.0F);
+    appendFixed32(out, 25, 41.7F);
+    appendFixed32(out, 31, 0.002F);
+    appendVarintField(out, 29, 1);
+    appendVarintField(out, 30, variant % 2);
+
+    if (variant == 0) {
+        // 旧写法：p 数组与 packed q。
+        appendPackedFloats(out, 20, {0.01F, -0.02F});
+        appendPackedFloats(out, 21, {0.9F, 0.1F, 0.2F, 0.3F});
+    } else {
+        appendPackedFloats(out, 27, {0.03F, -0.04F});
+        // 新写法：嵌套的 wxyz message。同时保留旧的 packed q，
+        // 验证新的确实覆盖旧的。
+        appendPackedFloats(out, 21, {0.9F, 0.1F, 0.2F, 0.3F});
+        std::vector<std::uint8_t> quaternion;
+        appendFixed32(quaternion, 1, 0.5F);
+        appendFixed32(quaternion, 2, 0.5F);
+        appendFixed32(quaternion, 3, 0.5F);
+        appendFixed32(quaternion, 4, 0.5F);
+        appendBytesField(out, 28, quaternion);
+        std::vector<std::uint8_t> imu;
+        appendFixed32(imu, 1, 1.0F);
+        appendFixed32(imu, 2, 0.0F);
+        appendFixed32(imu, 3, 0.0F);
+        appendFixed32(imu, 4, 0.0F);
+        appendBytesField(out, 26, imu);
+    }
+    appendPackedFloats(out, 22, {1.0F, 2.0F, 3.0F});
+    appendPackedFloats(out, 23, {4.0F, 5.0F, 6.0F});
+    return out;
+}
+
+// ProductMeta 里同时带 clip header 与 StreamMeta 的标定。
+std::vector<std::uint8_t> makeProductMetaWithCalibration(
+    const std::string& filename, std::uint32_t panoField, unsigned variant) {
+    std::vector<std::uint8_t> header;
+    appendBytesField(header, 1,
+                     std::vector<std::uint8_t>(filename.begin(),
+                                               filename.end()));
+    std::vector<std::uint8_t> clip;
+    appendBytesField(clip, 1, header);
+
+    std::vector<std::uint8_t> pano;
+    appendBytesField(pano, 1, makeDewarp(1.0F, variant));
+    appendBytesField(pano, 2, makeDewarp(0.0F, variant));
+    std::vector<std::uint8_t> stream;
+    appendBytesField(stream, panoField, pano);
+
+    std::vector<std::uint8_t> product;
+    appendBytesField(product, 1, clip);
+    appendBytesField(product, 2, stream);
+    return product;
+}
+
+bool sameLens(const panostitchkit::FactoryLensCalibration& a,
+              const dji::FactoryLensCalibration& b) {
+    if (a.fx != b.fx || a.fy != b.fy || a.cx != b.cx || a.cy != b.cy ||
+        a.xi != b.xi) {
+        return false;
+    }
+    if (a.radial_count != b.radialCount ||
+        a.tangential_count != b.tangentialCount) {
+        return false;
+    }
+    for (std::size_t index = 0; index < a.radial.size(); ++index) {
+        if (a.radial[index] != b.radial[index]) return false;
+    }
+    for (std::size_t index = 0; index < a.tangential.size(); ++index) {
+        if (a.tangential[index] != b.tangential[index]) return false;
+    }
+    if (a.image_width != b.imageWidth || a.image_height != b.imageHeight) {
+        return false;
+    }
+    if (a.yaw != b.yaw || a.pitch != b.pitch || a.roll != b.roll) return false;
+    if (a.camera_extrinsic.x != b.cameraExtrinsic.x ||
+        a.camera_extrinsic.y != b.cameraExtrinsic.y ||
+        a.camera_extrinsic.z != b.cameraExtrinsic.z ||
+        a.camera_extrinsic.w != b.cameraExtrinsic.w) {
+        return false;
+    }
+    if (a.camera_imu_extrinsic.x != b.cameraImuExtrinsic.x ||
+        a.camera_imu_extrinsic.y != b.cameraImuExtrinsic.y ||
+        a.camera_imu_extrinsic.z != b.cameraImuExtrinsic.z ||
+        a.camera_imu_extrinsic.w != b.cameraImuExtrinsic.w) {
+        return false;
+    }
+    for (std::size_t index = 0; index < a.coefficients_168.size(); ++index) {
+        if (a.coefficients_168[index] != b.occlusionX[index]) return false;
+        if (a.coefficients_1d8[index] != b.occlusionY[index]) return false;
+    }
+    return a.camera_imu_calibration_enabled == b.cameraImuCalibrationEnabled &&
+           a.temperature_compensation_enabled ==
+               b.temperatureCompensationEnabled &&
+           a.temperature_compensation_k == b.temperatureCompensationK &&
+           a.calibration_temperature == b.calibrationTemperature;
+}
+
+void compareCalibration(const std::string& filename, const std::string& schema,
+                        std::uint32_t panoField, unsigned variant,
+                        const char* label) {
+    const std::vector<std::uint8_t> sample =
+        makeProductMetaWithCalibration(filename, panoField, variant);
+    const std::vector<std::uint8_t> mp4 = makeMp4({sample}, "djmd");
+
+    auto legacy = panostitchkit::parseDjiVideoMetadata(mp4.data(), mp4.size());
+    auto migrated = dji::parsePanoramaCalibration(sample, schema);
+    if (!legacy || !migrated) {
+        note(label);
+        return;
+    }
+    const panostitchkit::DjiVideoMetadata& value = legacy.value();
+    const std::optional<dji::PanoramaCalibration> other =
+        std::move(migrated).value();
+    if (value.calibration.has_value() != other.has_value()) {
+        note(label);
+        return;
+    }
+    // 两侧都是 nullopt 时比较是恒真的。数一下真正看过标定的次数。
+    if (!other.has_value()) return;
+    ++calibrationsCompared;
+    if (!sameLens(value.calibration->master, other->master) ||
+        !sameLens(value.calibration->slave, other->slave)) {
+        note(label);
+        return;
+    }
+    if (value.calibration_lens_model.value_or(-1.0F) != other->lensModel) {
+        note(label);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -234,6 +419,23 @@ int main() {
     badSample.push_back('x');
     compare(makeMp4({badSample}, "djmd"), "malformed sample");
 
+    // 出厂标定：两种 pano_dewarp_params 字段位置 × 四种写法变体。
+    compareCalibration("dvtm_oq101.proto", "oq101", 6, 0, "calib oq101 f6 v0");
+    compareCalibration("dvtm_oq101.proto", "oq101", 5, 1, "calib oq101 f5 v1");
+    compareCalibration("dvtm_oqb101.proto", "oqb101", 5, 1,
+                       "calib oqb101 f5 v1");
+    compareCalibration("dvtm_oqb101.proto", "oqb101", 6, 2,
+                       "calib oqb101 f6 v2");
+    compareCalibration("dvtm_oq102.proto", "oq102", 5, 2, "calib oq102 f5 v2");
+    compareCalibration("dvtm_oq102.proto", "oq102", 5, 3, "calib oq102 f5 v3");
+
+    // 六组标定用例必须都真的解出了标定；两侧同为"没有标定"时上面的比较
+    // 是恒真的，那样这一批就等于没测。
+    if (calibrationsCompared != 6) {
+        std::cerr << "calibration comparisons: " << calibrationsCompared
+                  << " of 6\n";
+        ++failures;
+    }
     if (failures != 0) {
         std::cerr << failures << " comparison(s) failed\n";
         return 1;
