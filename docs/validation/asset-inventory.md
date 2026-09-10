@@ -407,12 +407,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 18 |
+| 已完整迁移 | 21 |
 | 部分迁移 | 5 |
-| 待迁移 | 127 |
+| 待迁移 | 124 |
 | 产品源码总行数 | 54,184 |
-| 待迁移行数 | 51,563 |
-| 完成度（按行） | 4.8% |
+| 待迁移行数 | 51,392 |
+| 完成度（按行） | 5.2% |
 
 ### 已迁移
 
@@ -425,12 +425,15 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_gains.cpp` | plugins/recipes/studio1211/src/compensation_gains.cpp |
 | `src/compensation_histogram.cpp` | plugins/recipes/studio1211/src/compensation_histogram.cpp |
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |
+| `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
+| `src/internal/metal_float_sampler.hpp` | platforms/providers/host metal_compatible_math.hpp |
 | `src/internal/metal_reciprocal.hpp` | platforms/providers/host/src/metal_compatible_math.cpp |
 | `src/internal/nn_fixed16.hpp` | platforms/providers/host ordinary_fixed16.hpp |
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
+| `src/mps_gaussian_portable.cpp` | platforms/providers/host/src/gaussian_blur.cpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
 | `src/pis_flow_ai_fixed16.cpp` | platforms/providers/host/src/ordinary_fixed16.cpp |
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |

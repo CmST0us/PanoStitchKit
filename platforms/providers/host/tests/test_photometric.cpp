@@ -1,8 +1,8 @@
-// 接缝混合与逐路补偿的契约测试。
+// 光度路径的契约测试：接缝混合、逐路补偿、σ=1.5 高斯与补偿前置。
 //
 // 钉住的是几类最容易被"整理"掉的行为：过渡带的解算（余量、平局、退化列）、
-// bgra 的通道换算、量化的平局取偶、以及补偿对半透明样本的整像素跳过。
-// 它们都不会让画面明显出错，只会让与 GPU 的逐位对照失败。
+// bgra 的通道换算、量化的平局取偶、补偿对半透明样本的整像素跳过、以及
+// 高斯核的归一性。它们都不会让画面明显出错，只会让与 GPU 的逐位对照失败。
 
 #include <cmath>
 #include <cstdlib>
@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "pano/platforms/host/compensation_correct.hpp"
+#include "pano/platforms/host/compensation_prepare.hpp"
+#include "pano/platforms/host/gaussian_blur.hpp"
 #include "pano/platforms/host/metal_compatible_math.hpp"
 #include "pano/platforms/host/seam_blend.hpp"
 
@@ -331,6 +333,63 @@ void testCorrectionRoundTripsThroughYCbCr() {
     CHECK(images[0].pixels[3] == 255);
 }
 
+void testGaussianPreservesConstantImages() {
+    // 核必须归一：常量图模糊后仍是同一个常量。边界用夹取延拓，所以
+    // 这条断言在整幅图上都成立，包括四角。
+    constexpr std::uint32_t width = 24;
+    constexpr std::uint32_t height = 20;
+    const Rgba flat(width, height, ChannelOrder::rgba, 137, 60, 210, 255);
+    auto blurred = blurGaussian15(flat.span());
+    CHECK(static_cast<bool>(blurred));
+    if (!blurred) return;
+    const ImageBuffer out = std::move(blurred).value();
+    CHECK(out.pixels == flat.pixels);
+}
+
+void testPrepareRejectsWindowsOutsideTheSource() {
+    constexpr std::uint32_t width = 32;
+    constexpr std::uint32_t height = 16;
+    const Rgba frame(width, height, ChannelOrder::rgba, 10, 20, 30);
+    const auto span = frame.span();
+    // top 必须严格小于高度；roi 必须落在窗口内且非零。
+    CHECK(!prepareCompensationImages(span, span, height, 1, 8, 8));
+    CHECK(!prepareCompensationImages(span, span, 0, 0, 8, 8));
+    CHECK(!prepareCompensationImages(span, span, 8, 9, 8, 8));
+    CHECK(!prepareCompensationImages(span, span, 0, height, 0, 8));
+    CHECK(static_cast<bool>(
+        prepareCompensationImages(span, span, 8, 8, 8, 8)));
+}
+
+void testPrepareKeepsConstantContentThroughResize() {
+    // 常量图经定点双线性与量化后仍是同一个常量：任何采样位置的偏差
+    // 都不会在常量上显现，但归一化与量化的偏差会。
+    constexpr std::uint32_t width = 40;
+    constexpr std::uint32_t height = 24;
+    const Rgba flat(width, height, ChannelOrder::bgra, 200, 100, 50, 255);
+    auto prepared = prepareCompensationImages(flat.span(), flat.span(), 4, 16,
+                                              13, 7);
+    CHECK(static_cast<bool>(prepared));
+    if (!prepared) return;
+    const auto images = std::move(prepared).value();
+    bool constant = true;
+    for (std::size_t index = 0; index < images.cropped[0].pixels.size();
+         index += 4) {
+        for (unsigned logical = 0; logical < 3; ++logical) {
+            const std::size_t offset = channelIndex(ChannelOrder::bgra, logical);
+            const std::uint8_t expected = flat.pixels[offset];
+            if (images.cropped[0].pixels[index + offset] != expected) {
+                constant = false;
+            }
+        }
+    }
+    CHECK(constant);
+    CHECK(images.cropped[0].descriptor.width == 13);
+    CHECK(images.cropped[0].descriptor.height == 7);
+    CHECK(images.statistics[0].descriptor.width == 13);
+    // 模糊不改变尺寸，两路都必须产出。
+    CHECK(images.statistics[1].pixels.size() == images.cropped[1].pixels.size());
+}
+
 }  // namespace
 
 int main() {
@@ -343,10 +402,13 @@ int main() {
     testCorrectionSkipsTranslucentSamplesEntirely();
     testCorrectionDeviceIsInert();
     testCorrectionRoundTripsThroughYCbCr();
+    testGaussianPreservesConstantImages();
+    testPrepareRejectsWindowsOutsideTheSource();
+    testPrepareKeepsConstantContentThroughResize();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;
     }
-    std::cout << "seam blend contract ok\n";
+    std::cout << "photometric contract ok\n";
     return 0;
 }
