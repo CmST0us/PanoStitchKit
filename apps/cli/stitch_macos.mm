@@ -52,7 +52,6 @@ void setExportThreadQos() {
 }
 
 using panostitchkit::DecodedVideoFrame;
-using panostitchkit::DjiOq101Main10AiBackend;
 using panostitchkit::DjiOq101Main10ComputeBackend;
 using panostitchkit::DjiOq101Main10FrameDiagnostics;
 using panostitchkit::DjiOq101Main10Stitcher;
@@ -99,7 +98,6 @@ struct CommandLineOptions {
     bool encoder_speed_priority = false;
     bool overwrite = false;
     bool high_precision = false;
-    DjiOq101Main10AiBackend ai_backend = DjiOq101Main10AiBackend::source;
     std::string resource_root;
     DjiOq101Main10ComputeBackend compute_backend =
         DjiOq101Main10ComputeBackend::metal;
@@ -195,13 +193,8 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
         } else if (argument == "--resources" && index + 1 < argc) {
             output->resource_root = argv[++index];
         } else if (argument == "--backend" && index + 1 < argc) {
-            const std::string value = argv[++index];
-            if (value == "source") {
-                output->ai_backend = DjiOq101Main10AiBackend::source;
-
-            } else {
-                return false;
-            }
+            // 保留兼容参数：唯一正式路径就是本库的源码实现。
+            if (std::string(argv[++index]) != "source") return false;
         } else if (argument == "--compute-backend" && index + 1 < argc) {
             const std::string value = argv[++index];
             if (value == "metal") {
@@ -221,8 +214,7 @@ bool parseCommandLine(int argc, char** argv, CommandLineOptions* output) {
             return false;
         }
     }
-    return !output->input_path.empty() && !output->output_path.empty() &&
-        (!output->high_precision || output->ai_backend == DjiOq101Main10AiBackend::source);
+    return !output->input_path.empty() && !output->output_path.empty();
 }
 
 void printUsage() {
@@ -862,7 +854,7 @@ Status runMetalPipelinedExport(OsvDemuxer* demuxer,
                              "Metal 流水线缺少 demuxer 或状态");
     }
     const auto configuration=pipeline->stitcher.configuration();
-    const bool ai_lookahead=configuration.ai_backend==DjiOq101Main10AiBackend::source&&!configuration.high_precision;
+    const bool ai_lookahead=!configuration.high_precision;
     const auto interop = pipeline->p010.gpuInteropInfo();
     if (interop.gpu_decode_pool_capacity < (ai_lookahead?6U:4U)) {
         return Status::error(
@@ -1425,7 +1417,7 @@ int run(CommandLineOptions options) {
         }
     }
 
-    if(options.ai_backend==DjiOq101Main10AiBackend::source&&!options.high_precision){
+    if(!options.high_precision){
         status=pipeline.p010.setGpuDecodePoolCapacity(6);
         if(!status)return fail("配置三帧有界 GPU 输入池",status);
     }
@@ -1437,13 +1429,9 @@ int run(CommandLineOptions options) {
     stitch_options.input_height = kExpectedInputHeight;
     stitch_options.output_width = kExpectedOutputWidth;
     stitch_options.output_height = kExpectedOutputHeight;
-    stitch_options.ai_backend = options.ai_backend;
     stitch_options.high_precision = options.high_precision;
-    if(options.ai_backend==DjiOq101Main10AiBackend::source){
-        if(options.resource_root.empty()){std::cerr<<"Source backend requires --resources pointing to the 1.2.11 snapshot\n";return 1;}
-        stitch_options.resource_root=std::filesystem::absolute(options.resource_root).string();
-        stitch_options.dji_studio_application="/nonexistent/DJI Studio.app";
-    }
+    if(options.resource_root.empty()){std::cerr<<"Stitching requires --resources pointing to the 1.2.11 snapshot\n";return 1;}
+    stitch_options.resource_root=std::filesystem::absolute(options.resource_root).string();
     stitch_options.compute_backend = options.compute_backend;
     status = pipeline.stitcher.initialize(metadata, stitch_options);
     if (!status) return fail("初始化 OQ101 Main10 Stitcher", status);
@@ -1604,7 +1592,8 @@ int run(CommandLineOptions options) {
         std::cerr << "GPU P010 主链计数不符合零 CPU 边界契约\n";
         return 1;
     }
-    if(options.ai_backend==DjiOq101Main10AiBackend::source){
+    {
+        // 产品运行期不得加载任何 DJI 私有运行时；这是无条件边界检查。
         for(unsigned i=0;i<_dyld_image_count();++i){std::string path=_dyld_get_image_name(i);for(auto name:{"DJI Studio.app","DualStitcher.framework","PanoPreview","libdInfer","libMNN","ml_fis.framework","openmcv2.framework"})if(path.find(name)!=std::string::npos){std::cerr<<"Source run loaded private runtime: "<<path<<'\n';return 1;}}
     }
     std::cout << "dji_osv_main10_ok=1"
@@ -1639,10 +1628,6 @@ int run(CommandLineOptions options) {
               << " p010_cpu_uploads="
               << p010_interop.cpu_upload_count
               << " high_precision=" << (options.high_precision ? 1 : 0)
-              << " ai_backend="
-              << (options.ai_backend == DjiOq101Main10AiBackend::mnn
-                      ? "mnn"
-                      : options.ai_backend == DjiOq101Main10AiBackend::source ? "source" : "studio")
               << " compute_backend="
               << (options.compute_backend ==
                           DjiOq101Main10ComputeBackend::metal

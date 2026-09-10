@@ -28,12 +28,12 @@ int main()try{
  metadata.sensor_frame_rate=49.99f;check(!validateInputContracts(info,metadata,6),"Excessive sensor-rate mismatch accepted");
  metadata.sensor_frame_rate=std::numeric_limits<float>::quiet_NaN();check(!validateInputContracts(info,metadata,6),"Nonfinite sensor rate accepted");
  char a0[]="tool",a1[]="input.OSV",a2[]="output.mp4",a3[]="--resources",a4[]="snapshot";char* args[]={a0,a1,a2,a3,a4};CommandLineOptions options;
- check(parseCommandLine(5,args,&options)&&options.ai_backend==DjiOq101Main10AiBackend::source&&options.resource_root=="snapshot","Source CLI defaults/resources changed");
+ check(parseCommandLine(5,args,&options)&&options.resource_root=="snapshot","CLI resource option changed");
  char hp[]="--high-precision",backend[]="--backend",studio[]="studio";
  char* hpArgs[]={a0,a1,a2,hp};CommandLineOptions hpOptions;
  check(parseCommandLine(4,hpArgs,&hpOptions)&&hpOptions.high_precision,"HighPrecision CLI flag ignored");
  char* privateArgs[]={a0,a1,a2,hp,backend,studio};CommandLineOptions privateOptions;
- check(!parseCommandLine(6,privateArgs,&privateOptions),"HighPrecision CLI selected private backend");
+ check(!parseCommandLine(6,privateArgs,&privateOptions),"CLI accepted a private backend name");
  char all[]="--all-frames",every[]="--progress-every",one[]="1",frames[]="--frames",zero[]="0";
  char* allArgs[]={a0,a1,a2,all,every,one};CommandLineOptions allOptions;
  check(parseCommandLine(6,allArgs,&allOptions)&&allOptions.all_frames&&allOptions.progress_every==1,"Full video/progress flags ignored");

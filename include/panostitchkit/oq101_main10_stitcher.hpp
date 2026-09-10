@@ -23,17 +23,6 @@ struct DjiOq101Main10GpuInput {
     MetalRgba16FloatFrame slave,master;
 };
 
-// OQ101 ordinary AI 默认使用 1.2.11 源码后端、系统 Core ML 和源码补偿。
-// mnn/studio 是显式选择的旧版私有 Host 对照路径，需要 DJI Studio。
-enum class DjiOq101Main10AiBackend : std::int32_t {
-    mnn = 0,
-    studio = 1,
-    // 1.2.11 source Core ML route; explicit snapshot resource_root required.
-    // GPU/P010 entries keep raw/final surfaces on GPU; source NN currently
-    // keeps ordinary NN overlap images and stitched seams GPU-resident.
-    source = 2,
-};
-
 // PanoRect、CPST Cylinder 与全局旋转的执行后端。metal 是默认正式路径，
 // cpu 只供显式数值 oracle 使用；同一实例的帧序列中不允许切换。
 enum class DjiOq101Main10ComputeBackend : std::int32_t {
@@ -62,15 +51,10 @@ struct DjiOq101Main10StitcherOptions {
     // 1.2.11 source HighPrecision; supported panorama widths 3840/6000/7680.
     // Full native panorama parity remains under validation.
     bool high_precision = false;
-    DjiOq101Main10AiBackend ai_backend =
-        DjiOq101Main10AiBackend::source;
     DjiOq101Main10ComputeBackend compute_backend =
         DjiOq101Main10ComputeBackend::metal;
 
-    // 显式 mnn/studio 后端的 framework/dylib 只从该应用包解析。
-    // 仅这些旧版后端在 resource_root 为空时使用构建期 1.1.45 快照。
-    // source 忽略应用包路径，要求显式指定 1.2.11 build 28782 资源根。
-    std::string dji_studio_application = "/Applications/DJI Studio.app";
+    // 1.2.11 build 28782 算法资源根，必须显式指定。
     std::string resource_root;
     // Required only for ordinary_inference_backend=mnn_cpu.
     std::string ordinary_mnn_model;
@@ -107,8 +91,6 @@ struct DjiOq101Main10StitcherConfiguration {
     // 1.2.11 source HighPrecision; supported panorama widths 3840/6000/7680.
     // Full native panorama parity remains under validation.
     bool high_precision = false;
-    DjiOq101Main10AiBackend ai_backend =
-        DjiOq101Main10AiBackend::source;
     DjiOq101Main10ComputeBackend compute_backend =
         DjiOq101Main10ComputeBackend::metal;
     DjiAiInferenceBackend ordinary_inference_backend = DjiAiInferenceBackend::platform_default;
