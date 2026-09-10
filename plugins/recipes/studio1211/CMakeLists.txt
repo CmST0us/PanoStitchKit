@@ -2,6 +2,7 @@
 # 新的过渡曲线属于新的配方版本，不能就地改写既有参考语义。
 
 add_library(pano_recipe_studio1211 STATIC
+    src/exposure.cpp
     src/multiband_weights.cpp
     src/projection.cpp
     src/seam.cpp
@@ -15,11 +16,18 @@ target_compile_features(pano_recipe_studio1211 PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_studio1211 PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
-# 融合权重的运算顺序是数值契约的一部分：允许编译器把显式的乘加序列
-# 重组为 fma 会改变最低位。
+# 浮点收缩设置**逐文件**跟随其来源，不设 target 级开关。
+#
+# 这不是风格问题：迁移 exposure.cpp 时给它加上 -ffp-contract=off，结果与旧
+# 实现出现 16,235 处逐位差异；移除后立即逐位相同。数值代码的行为由源码**加上
+# 编译选项**共同决定，只搬源码会静默改变结果。
+# 详见 docs/validation/fp-contract-hypothesis.md。
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # 对应旧的 seam_blend_portable.cpp 一类：显式乘加序列不得被重组为 fma。
     set_property(SOURCE src/multiband_weights.cpp
         APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+    # src/exposure.cpp 与 src/seam.cpp 在旧工程中**没有**关闭收缩，
+    # 因此这里也不关闭——否则逐位对照会失败。
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)

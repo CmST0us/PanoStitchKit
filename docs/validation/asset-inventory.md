@@ -14,7 +14,7 @@
 | 受清点文件 | 259 |
 | 合计行数 | 180,437 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 61 |
+| 有测试引用 | 63 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -289,9 +289,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `exposure.cpp` | 3092 | ✓ | — |
+| `exposure.cpp` | 3092 | ✓ | migration_exposure |
 | `edge_compensation.cpp` | 469 | ✓ | high_precision_compensation_parameters |
-| `exposure.hpp` | 371 | ✓ | — |
+| `exposure.hpp` | 371 | ✓ | migration_exposure |
 | `compensation_postprocess.cpp` | 328 | ✓ | — |
 | `edge_compensation.hpp` | 297 | ✓ | high_precision_compensation_parameters |
 | `compensation_images.cpp` | 260 | ✓ | — |
@@ -409,7 +409,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 9 |
-| 部分迁移 | 2 |
+| 部分迁移 | 3 |
 | 待迁移 | 136 |
 | 产品源码总行数 | 54,182 |
 | 待迁移行数 | 52,564 |
@@ -433,6 +433,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 已迁走的部分 |
 | --- | --- |
+| `src/exposure.cpp` | 颜色转换、求解权重、增益求解与亮度边界 → plugins/recipes/studio1211；直方图前置、块分析与时域后处理待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
 
@@ -466,7 +467,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 迁移这些文件时没有回归网可依赖；P0 之后按需补齐契约测试。
 
 - `src/gpu_compute_gles.cpp` — 3343 行 → platforms/providers/opengl
-- `src/exposure.cpp` — 3092 行 → plugins/recipes/studio1211/photometric
 - `src/video_metadata.cpp` — 2249 行 → plugins/cameras/dji
 - `src/flow.cpp` — 2116 行 → plugins/recipes/studio1211
 - `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
@@ -483,7 +483,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/internal/ordinary_rknn.hpp` — 420 行 → unclassified
 - `src/rgba16_flow.cpp` — 404 行 → plugins/recipes/studio1211
 - `include/panostitchkit/flow.hpp` — 384 行 → plugins/recipes/studio1211
-- `include/panostitchkit/exposure.hpp` — 371 行 → plugins/recipes/studio1211/photometric
 - `src/compensation_postprocess.cpp` — 328 行 → plugins/recipes/studio1211/photometric
 - `src/internal/ai_metal_cache.hpp` — 299 行 → unclassified
 - `src/hevc_annexb.cpp` — 277 行 → plugins/containers + plugins/sinks
@@ -495,4 +494,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
 - `src/math.cpp` — 211 行 → modules/Core
 - `src/internal/ordinary_gles_session.hpp` — 204 行 → unclassified
-- …… 另有 119 个文件
+- `include/panostitchkit/video_metadata.hpp` — 202 行 → plugins/cameras/dji
+- `src/internal/apple_objc_runtime.hpp` — 187 行 → unclassified
+- …… 另有 117 个文件

@@ -186,6 +186,9 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/seam.cpp": "动态规划核心与两个放大函数 → "
                     "plugins/recipes/studio1211；openmcv2 掩码缩放与"
                     "有状态的 DjiDynamicSeamFinder 待迁",
+    "src/exposure.cpp": "颜色转换、求解权重、增益求解与亮度边界 → "
+                        "plugins/recipes/studio1211；直方图前置、块分析与"
+                        "时域后处理待迁",
 }
 
 
