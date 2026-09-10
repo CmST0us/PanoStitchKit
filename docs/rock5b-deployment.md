@@ -35,6 +35,15 @@ CPU 读回和打包，运动/接缝小图及模型输出仍供 CPU 算法使用�
 11.078 秒，成片 hash 相同，但整片未提速。没有以去掉拷贝等同于实时达标。
 接口、测试及显式 TUI 命令见 [RKNN 输入说明](../tools/nn/rknn-ordinary.md#optional-resident-gles--rknn-input)。
 
+后续新增可选两帧预取 `PSK_DMA_AI_LOOKAHEAD=2`，使 N+2 准备与当前帧 CPU
+补偿重叠，仍使用三槽输入池。搭配 GPU 输入和可选 `PSK_CPST_BIG_CPU=1`，
+最终两轮完整导出平均 **10.672 秒**，同轮原配置平均 10.911 秒，减少约
+2.2%；TUI 为 **10.908 秒**，hash 不变，仍未实时。CPU 偏好只在原允许范围
+内选择系统报告能力最高的核并在计算结束后恢复，不改频率或其他线程。
+默认仍为单帧预取，CPU 偏好默认关闭；普通输入搭配两帧预取曾更慢，不能泛化为通用优化。
+排空、公告身份、第二帧准备错误、失败/reset/析构和重放均已验证，详见
+[最新性能记录](rock5b-performance-handoff.md#两帧预取与补偿计算重叠2026-09-10-续做)。
+
 ### 历史基线：GPU 图像常驻与 DMA 分配复用
 
 完整 TUI 导出 `/home/flange/test-ai-allocation-full.mp4`：**18.030 秒**，

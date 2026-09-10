@@ -418,13 +418,15 @@ public:
 
     Result<DjiOq101DmaBufFrameResult> processDmaBufFrame(
         std::size_t index,const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output,
-        std::shared_ptr<const DjiOq101Main10DmaBufInput> next = {},bool asynchronous = false) {
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> next = {},bool asynchronous = false,
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> second = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         internal::ScopedGpuImageProcessing gpuImages;
         try {
             // Snapshot descriptors as well as leases: const shared_ptr alone
             // does not prevent a caller from retaining a mutable alias.
             const auto announced = next ? std::make_shared<const DjiOq101Main10DmaBufInput>(*next) : nullptr;
+            const auto announced_second = second ? std::make_shared<const DjiOq101Main10DmaBufInput>(*second) : nullptr;
             const bool staged = dma_resident_images_enabled_ || dma_ai_worker_ || announced;
             std::unique_ptr<PreparedDmaAiFrame> current;
             bool current_was_prefetched=false;
@@ -453,6 +455,21 @@ public:
                             return Status::error(ErrorCode::invalid_argument,"DMA lookahead format/geometry differs from current input");
                     }
                 }
+                if(dma_pending_second_ && (!announced ||
+                    dma_pending_second_->input.frame_index!=announced->frame_index ||
+                    !internal::sameDmaBufImageIdentity(dma_pending_second_->input.slave,announced->slave) ||
+                    !internal::sameDmaBufImageIdentity(dma_pending_second_->input.master,announced->master)))
+                    return Status::error(ErrorCode::invalid_argument,"Second pending DMA frame differs from the repeated announcement");
+                if(announced_second){
+                    if(!dma_resident_images_enabled_ || !announced || announced_second->frame_index!=index+2 ||
+                       announced_second->frame_index>=metadata_.imu_frames.size())
+                        return Status::error(ErrorCode::invalid_argument,"Two-frame lookahead requires resident N+1 and N+2 inputs");
+                    for(auto frame:{&announced_second->slave,&announced_second->master}){
+                        auto s=frame->validate();if(!s)return s;
+                        if(frame->width!=slave.width || frame->height!=slave.height || frame->format!=slave.format)
+                            return Status::error(ErrorCode::invalid_argument,"Second DMA lookahead format/geometry differs");
+                    }
+                }
                 return Status::success();
             };
             auto views=[&](const DjiEisDualCameraCpuMesh& mesh)->Result<DmaAiViews>{
@@ -466,7 +483,7 @@ public:
             auto seam=[&](DmaAiViews& images)->Result<Oq101ValidatedSeamProduct>{
                 if (staged) {
                     auto prepare_next=[&]() -> Status {
-                        if(!announced)return Status::success();
+                        if(!announced || dma_pending_)return Status::success();
                         // This preparation uses the caller's GLES contexts.
                         // Only model+temporal work runs on the stable worker.
                         auto prepared=prepareDmaAiFrameUnlocked(*announced);
@@ -474,22 +491,30 @@ public:
                         dma_pending_=std::move(prepared).value();
                         return Status::success();
                     };
-                    // Keep the initial frame's old schedule: its N inference
-                    // can be hidden by preparing N+1. Only a prefetched current
-                    // frame has the warm pipeline needed for this experiment.
+                    auto prepare_second=[&]() -> Status {
+                        auto prepared=prepareDmaAiFrameUnlocked(*announced_second);
+                        if(!prepared)return prepared.status();
+                        dma_pending_second_=std::move(prepared).value();
+                        return Status::success();
+                    };
+                    // Warm up N+1 before waiting for N, including the first call.
+                    // A second announcement keeps that lead while preparing N+2
+                    // in the compensation window. The older one-frame experiment
+                    // instead moves N+1 itself into that window after warm-up.
                     const bool overlap_compensation=dma_compensation_lookahead_enabled_ &&
                         dma_resident_images_enabled_ && announced && current_was_prefetched;
-                    if(!overlap_compensation){
+                    if(!overlap_compensation || announced_second){
                         auto status=prepare_next();if(!status)return status;
                     }
-                    // The baseline prepares N+1 before waiting for N; the
-                    // experiment defers that work to N's compensation window.
-                    // Both schedules keep estimates on the same serial worker.
+                    // All schedules keep estimates on the same serial worker.
                     internal::StageProfile estimate_wait;
                     auto inferred=current->estimate.get();estimate_wait.mark("estimate_wait");
                     if(!inferred)return inferred.status();
                     if(dma_resident_images_enabled_){
-                        auto result=overlap_compensation
+                        auto result=announced_second
+                            ? source_ai_.renderEstimateWhilePreparing(gles_session_,images.gpu,
+                                std::move(inferred).value(),prepare_second)
+                            : overlap_compensation
                             ? source_ai_.renderEstimateWhilePreparing(gles_session_,images.gpu,
                                 std::move(inferred).value(),prepare_next)
                             : source_ai_.renderEstimate(gles_session_,images.gpu,std::move(inferred).value());
@@ -519,7 +544,10 @@ public:
             auto result=processFramePipelineUnlocked<DjiOq101DmaBufFrameResult>(index,true,validate,views,seam,render,
                 [&](std::size_t frame)->Result<PreparedGeometry>{
                     if (!staged) return prepareGeometryUnlocked(frame);
-                    if (dma_pending_) {current=std::move(dma_pending_);current_was_prefetched=true;}
+                    if (dma_pending_) {
+                        current=std::move(dma_pending_);current_was_prefetched=true;
+                        dma_pending_=std::move(dma_pending_second_);
+                    }
                     else {
                         auto prepared=prepareDmaAiFrameUnlocked({frame,slave,master});
                         if(!prepared)return prepared.status();
@@ -1741,7 +1769,7 @@ private:
     }
 
     Status failFrameUnlocked(std::size_t frame_index, Status status) {
-        dma_pending_.reset(); // Join inference before exposing failed state.
+        dma_pending_second_.reset();dma_pending_.reset(); // Join inference before exposing failed state.
         geometry_pending_.reset();geometry_pending_index_=0;
         ai_pending_.reset();ai_input_.reset(); // Join before exposing failed state.
         // 只先关闭公开状态，不在仍有局部 product/texture 包装对象存活时销毁
@@ -1756,7 +1784,7 @@ private:
     }
 
     void releaseResourcesUnlocked() noexcept {
-        dma_pending_.reset();dma_ai_worker_.reset();
+        dma_pending_second_.reset();dma_pending_.reset();dma_ai_worker_.reset();
         geometry_pending_.reset();geometry_pending_index_=0;geometry_worker_.reset();
         ai_pending_.reset();ai_input_.reset();ai_worker_.reset();
         // Runtime Host 可能持有 metadata_ 的地址，必须先销毁 Host 再清空副本。
@@ -1832,6 +1860,7 @@ private:
     // Pending is destroyed first, then its worker, before model/geometry state.
     std::unique_ptr<internal::SerialWorker> dma_ai_worker_;
     std::unique_ptr<PreparedDmaAiFrame> dma_pending_;
+    std::unique_ptr<PreparedDmaAiFrame> dma_pending_second_;
 };
 
 DjiOq101Main10Stitcher::DjiOq101Main10Stitcher()
@@ -1872,6 +1901,19 @@ Result<DjiOq101DmaBufFrameResult> DjiOq101Main10Stitcher::submitDmaBufFrame(
     std::shared_ptr<const DjiOq101Main10DmaBufInput> next) {
     if(!impl_)return Status::error(ErrorCode::invalid_argument,"Stitcher moved");
     return impl_->processDmaBufFrame(index,slave,master,output,std::move(next),true);
+}
+
+Result<DjiOq101DmaBufFrameResult> DjiOq101Main10Stitcher::processDmaBufFrame(
+    std::size_t index,const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output,
+    std::shared_ptr<const DjiOq101Main10DmaBufInput> next,std::shared_ptr<const DjiOq101Main10DmaBufInput> second) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"Stitcher moved");
+    return impl_->processDmaBufFrame(index,slave,master,output,std::move(next),false,std::move(second));
+}
+Result<DjiOq101DmaBufFrameResult> DjiOq101Main10Stitcher::submitDmaBufFrame(
+    std::size_t index,const DmaBufImage& slave,const DmaBufImage& master,const DmaBufImage& output,
+    std::shared_ptr<const DjiOq101Main10DmaBufInput> next,std::shared_ptr<const DjiOq101Main10DmaBufInput> second) {
+    if(!impl_)return Status::error(ErrorCode::invalid_argument,"Stitcher moved");
+    return impl_->processDmaBufFrame(index,slave,master,output,std::move(next),true,std::move(second));
 }
 
 Result<DjiOq101Main10FrameResult> DjiOq101Main10Stitcher::processFrame(

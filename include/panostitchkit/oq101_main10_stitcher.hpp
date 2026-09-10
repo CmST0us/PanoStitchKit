@@ -236,6 +236,21 @@ public:
         const DmaBufImage& output,
         std::shared_ptr<const DjiOq101Main10DmaBufInput> next = {});
 
+    // Optional two-frame resident lookahead. Both announcements remain
+    // immutable and must be consumed in order; repeat the still-pending N+1
+    // descriptor on the following call. N+2 preparation overlaps CPU compensation;
+    // it requires non-null N+1 and resident ordinary AI. Preparation failures
+    // fail the current call; inference failures surface when that frame is consumed.
+    // Passing null second returns to one-frame lookahead while draining in order.
+    Result<DjiOq101DmaBufFrameResult> processDmaBufFrame(
+        std::size_t frame_index,const DmaBufImage& slave,const DmaBufImage& master,
+        const DmaBufImage& output,std::shared_ptr<const DjiOq101Main10DmaBufInput> next,
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> second);
+    Result<DjiOq101DmaBufFrameResult> submitDmaBufFrame(
+        std::size_t frame_index,const DmaBufImage& slave,const DmaBufImage& master,
+        const DmaBufImage& output,std::shared_ptr<const DjiOq101Main10DmaBufInput> next,
+        std::shared_ptr<const DjiOq101Main10DmaBufInput> second);
+
     // GPU 常驻入口。只允许 initialize(compute_backend=metal) 的实例调用；两眼
     // 必须是同一物理 Metal device 上的 RGBA16Float ShaderRead frame。PanoRect
     // 和 fused Cylinder→Global 直接消费原生纹理，最终返回 GPU frame。
