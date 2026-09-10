@@ -5,6 +5,7 @@
 // CameraRig 和一个明确的投影顺序。
 
 #include <iostream>
+#include <vector>
 
 #include "pano/cameras/dji/camera_profile.hpp"
 
@@ -30,7 +31,11 @@ LensCalibrationInput makeCalibration(double yawDegrees) {
     calibration.principalPointY = 1920.0;
     calibration.focalLengthX = 1190.5;
     calibration.focalLengthY = 1190.5;
-    calibration.radial = {0.012, -0.003};
+    // 出厂标定给出高阶项：等距鱼眼模型装不下，必须用 f-theta。
+    calibration.radial = {0.012, -0.003, 0.0004, -5e-05, 6e-06,
+                          -7e-07, 8e-08, -9e-09, 1e-09, -2e-10};
+    calibration.tangential = {1e-04, -2e-04};
+    calibration.xi = 0.81;
     calibration.imageWidth = 3840;
     calibration.imageHeight = 3840;
     calibration.cameraExtrinsic = Quaternion::fromAxisAngle(
@@ -165,9 +170,9 @@ void testImuIntervalIsRational() {
 
 void testCalibrationMustMatchTheLensModel() {
     RigInput input = makeInput("oq101");
-    // 鱼眼模型最多 4 个径向系数。给 5 个说明模型对不上，截断会静默改变
+    // f-theta 最多 10 个径向系数。给 11 个说明模型对不上，截断会静默改变
     // 几何，因此必须失败。
-    input.stream0.radial = {0.1, 0.2, 0.3, 0.4, 0.5};
+    input.stream0.radial = std::vector<double>(11, 0.1);
     auto rejected = resolveProfile(input, ClipID{1});
     CHECK(!rejected);
     if (!rejected) CHECK(rejected.error().code() == ErrorCode::invalidFormat);

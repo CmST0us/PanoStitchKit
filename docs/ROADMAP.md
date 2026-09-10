@@ -165,7 +165,13 @@ Contracts —— 接不上的复合**编译不过**，逆变换的方向写在�
 相对外参由各路外参推导而不是另存一份。
 
 **汇合项**：
-- `plugins/cameras/dji/` ✅ 已建立：机型语义的唯一转换点。旧主链有 **24 处** `product_schema == "oq102" ? ... : ...`，散布在投影、rolling、遮罩与温度补偿；profile 把它收敛成一个 `projectionOrder` 数据字段（依据旧代码注释「公共输入槽位保持 OSV 流序，10.1.0 在原生渲染边界交换两路，10.2.0 不交换」）。`CameraID` 按 OSV 流序固定分配，与机型无关；IMU 采样间隔是有理数 `1/rate`；读出时长非零而方向编码未知时**构造失败**，不按"从上到下"兜底。待接：从 `video_metadata.cpp` 到 `RigInput` 的 importer 适配。
+- `plugins/cameras/dji/` ✅ 已建立：机型语义的唯一转换点。
+  **一处契约修正**：最初把 OQ 的镜头定为 `fisheyeEquidistant`（≤4 径向系数），
+  核对真实出厂标定后发现它是 **f-theta 多项式**——最多 10 个径向 + 2 个切向
+  系数，外加统一模型的 `xi` 与传感器 `skew`。按原契约，真实标定会被全部拒绝。
+  `CameraIntrinsics` 已改为径向与切向分开存放（拼进同一数组只能靠位置约定
+  表达含义，而位置约定最容易在跨模块传递时错位），并规定 `xi`/`skew` 只属于
+  f-theta 模型——带到别的模型上没有定义，静默忽略会让标定看起来被接受了。旧主链有 **24 处** `product_schema == "oq102" ? ... : ...`，散布在投影、rolling、遮罩与温度补偿；profile 把它收敛成一个 `projectionOrder` 数据字段（依据旧代码注释「公共输入槽位保持 OSV 流序，10.1.0 在原生渲染边界交换两路，10.2.0 不交换」）。`CameraID` 按 OSV 流序固定分配，与机型无关；IMU 采样间隔是有理数 `1/rate`；读出时长非零而方向编码未知时**构造失败**，不按"从上到下"兜底。待接：从 `video_metadata.cpp` 到 `RigInput` 的 importer 适配。
 - `plugins/containers/osv/` + `plugins/sinks/mp4/`：`osv_demuxer_ffmpeg.cpp`、`hevc_mp4_muxer_ffmpeg.cpp`、`hevc_annexb.cpp`、`hevc_configuration.cpp`。
 - `apps/pano-cli`：**一套** `export` 命令取代 `stitch_macos.mm` + `stitch_linux.cpp`（债务 C），平台差异全部进入 plan 与插件。
 

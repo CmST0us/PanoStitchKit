@@ -164,16 +164,45 @@ void testIntrinsicsMatchTheirModel() {
     fisheye.model = LensModel::fisheyeEquidistant;
     fisheye.focalLengthX = 1200.0;
     fisheye.focalLengthY = 1200.0;
-    fisheye.distortion = {0.1, 0.02, 0.0, 0.0};
+    fisheye.radial = {0.1, 0.02, 0.0, 0.0};
     CHECK(fisheye.valid());
 
-    // 畸变系数的数量由模型决定：针孔 Brown-Conrady 要 5 或 8 个，
-    // 给 4 个不是"少写了一个"，是模型对不上。
+    // 系数数量由模型决定：等距鱼眼最多 4 个径向、无切向。
+    CameraIntrinsics tooMany = fisheye;
+    tooMany.radial = {0.1, 0.02, 0.0, 0.0, 0.001};
+    CHECK(!tooMany.valid());
+    CameraIntrinsics withTangential = fisheye;
+    withTangential.tangential = {0.0, 0.0};
+    CHECK(!withTangential.valid());
+
+    // 针孔 Brown-Conrady 要 3 或 6 个径向加 2 个切向。
     CameraIntrinsics pinhole = fisheye;
     pinhole.model = LensModel::pinholeBrownConrady;
     CHECK(!pinhole.valid());
-    pinhole.distortion = {0.1, 0.02, 0.0, 0.0, 0.001};
+    pinhole.radial = {0.1, 0.02, 0.001};
+    pinhole.tangential = {0.0, 0.0};
     CHECK(pinhole.valid());
+
+    // OQ 出厂标定是 f-theta：最多 10 个径向 + 2 个切向，可带 xi 与 skew。
+    CameraIntrinsics ftheta;
+    ftheta.model = LensModel::fThetaPolynomial;
+    ftheta.focalLengthX = 1190.5;
+    ftheta.focalLengthY = 1190.5;
+    ftheta.radial = {0.1, 0.02, 0.003, 0.0004, 0.00005,
+                     0.000006, 0.0000007, 0.00000008, 0.000000009, 0.0000000001};
+    ftheta.tangential = {0.001, -0.002};
+    ftheta.xi = 0.8;
+    ftheta.skew = 0.0;
+    CHECK(ftheta.valid());
+    CameraIntrinsics elevenRadial = ftheta;
+    elevenRadial.radial.push_back(0.0);
+    CHECK(!elevenRadial.valid());
+
+    // xi 与 skew 只属于 f-theta 模型。带到别的模型上没有定义，
+    // 静默忽略会让标定看起来被接受了。
+    CameraIntrinsics fisheyeWithXi = fisheye;
+    fisheyeWithXi.xi = 0.8;
+    CHECK(!fisheyeWithXi.valid());
 
     CameraIntrinsics missingFocal = fisheye;
     missingFocal.focalLengthX = 0.0;

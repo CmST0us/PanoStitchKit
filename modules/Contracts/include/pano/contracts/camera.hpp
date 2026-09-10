@@ -18,12 +18,15 @@ namespace pano {
 // 镜头模型。不同模型的畸变参数含义不同，因此模型本身必须显式声明，
 // 不能靠"有几个系数"推断。
 enum class LensModel : std::uint8_t {
-    // 针孔 + 径向/切向畸变。
+    // 针孔 + 径向/切向畸变，5 或 8 个系数。
     pinholeBrownConrady,
-    // 等距鱼眼。
+    // 等距鱼眼，最多 4 个径向系数。
     fisheyeEquidistant,
     // 等立体角鱼眼。
     fisheyeEquisolid,
+    // f-theta 多项式：最多 10 个径向 + 2 个切向系数，可带统一模型的 xi
+    // 与传感器 skew。OQ 系列的出厂标定用的是这一种。
+    fThetaPolynomial,
 };
 
 // 内参。单位是像素，主点使用像素中心约定（见 geometry.hpp）。
@@ -33,8 +36,15 @@ struct CameraIntrinsics {
     double focalLengthY = 0.0;
     double principalPointX = 0.0;
     double principalPointY = 0.0;
-    // 畸变系数。含义由 model 决定，数量也由它决定。
-    std::vector<double> distortion;
+    // 径向畸变系数。数量由 model 决定。
+    std::vector<double> radial;
+    // 切向畸变系数。与径向分开存放：把两者拼进同一个数组，含义就只能靠
+    // 位置约定表达，而位置约定正是最容易在跨模块传递时错位的东西。
+    std::vector<double> tangential;
+    // 统一（Mei）模型的镜面参数。仅 fThetaPolynomial 使用。
+    std::optional<double> xi;
+    // 传感器 skew。绝大多数标定为 0，但不能假定它一定是 0。
+    std::optional<double> skew;
     // 传感器有效成像圆的半径（像素）。鱼眼用它界定有效区域。
     std::optional<double> imageCircleRadius;
 

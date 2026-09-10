@@ -29,20 +29,24 @@ Result<CameraDescriptor> makeCamera(CameraID id,
     camera.id = id;
     camera.width = calibration.imageWidth;
     camera.height = calibration.imageHeight;
-    camera.intrinsics.model = LensModel::fisheyeEquidistant;
+    // OQ 系列的出厂标定是 f-theta 多项式，最多 10 个径向 + 2 个切向系数，
+    // 外加统一模型的 xi 与传感器 skew。用等距鱼眼模型描述它会丢掉高阶项。
+    camera.intrinsics.model = LensModel::fThetaPolynomial;
     camera.intrinsics.focalLengthX = calibration.focalLengthX;
     camera.intrinsics.focalLengthY = calibration.focalLengthY;
     camera.intrinsics.principalPointX = calibration.principalPointX;
     camera.intrinsics.principalPointY = calibration.principalPointY;
-    // 鱼眼模型最多接受 4 个径向系数；标定给出更多时说明模型对不上，
-    // 截断会静默改变几何。
-    if (calibration.radial.size() > 4) {
+    if (calibration.radial.size() > 10 || calibration.tangential.size() > 2) {
         return makeError(domain::contracts, ErrorCode::invalidFormat,
-                         "径向畸变系数数量超出鱼眼模型")
+                         "畸变系数数量超出 f-theta 模型")
             .with("camera", std::to_string(id.value()))
-            .with("count", std::to_string(calibration.radial.size()));
+            .with("radial", std::to_string(calibration.radial.size()))
+            .with("tangential", std::to_string(calibration.tangential.size()));
     }
-    camera.intrinsics.distortion = calibration.radial;
+    camera.intrinsics.radial = calibration.radial;
+    camera.intrinsics.tangential = calibration.tangential;
+    camera.intrinsics.xi = calibration.xi;
+    camera.intrinsics.skew = calibration.skew;
     camera.readout = readout;
     camera.readoutDuration = readoutDuration;
     camera.cameraToRig = Transform<CameraOpticalFrame, RigFrame>{
