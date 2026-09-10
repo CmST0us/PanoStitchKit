@@ -11,8 +11,8 @@
 
 | 指标 | 数量 |
 | --- | --- |
-| 受清点文件 | 257 |
-| 合计行数 | 173,999 |
+| 受清点文件 | 256 |
+| 合计行数 | 84,403 |
 | 进入产品库编译 | 210 |
 | 有测试引用 | 75 |
 | **依赖 DJI 真实二进制** | **2** |
@@ -188,15 +188,14 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_pano_mesh |
 | `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_pano_mesh |
 
-### plugins/recipes/studio1211　`P2`　47 文件 / 112,687 行
+### plugins/recipes/studio1211　`P2`　46 文件 / 23,091 行
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `pis_flow_ai_model_data.inc` | 89598 | — | — |
 | `nn_color_model_data.inc` | 6285 | — | — |
 | `pis_flow_ai_sep_host.cpp` | 2775 | — | — |
-| `flow.cpp` | 2116 | ✓ | migration_flow_temporal, migration_optical_flow |
-| `pis_flow_ai.cpp` | 1919 | ✓ | — |
+| `flow.cpp` | 2116 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow |
+| `pis_flow_ai.cpp` | 1921 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | migration_sun_glare |
 | `multiband.cpp` | 864 | ✓ | migration_multiband |
 | `seam.cpp` | 832 | ✓ | dynamic_seam_1211, migration_seam |
@@ -206,7 +205,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute |
-| `flow.hpp` | 384 | ✓ | migration_flow_temporal, migration_optical_flow |
+| `flow.hpp` | 384 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband |
@@ -406,12 +405,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 32 |
-| 部分迁移 | 8 |
-| 待迁移 | 113 |
-| 产品源码总行数 | 54,186 |
-| 待迁移行数 | 39,848 |
-| 完成度（按行） | 26.5% |
+| 已完整迁移 | 33 |
+| 部分迁移 | 7 |
+| 待迁移 | 112 |
+| 产品源码总行数 | 54,188 |
+| 待迁移行数 | 37,929 |
+| 完成度（按行） | 30.0% |
 
 ### 已迁移
 
@@ -441,6 +440,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
 | `src/mps_gaussian_portable.cpp` | platforms/providers/host/src/gaussian_blur.cpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
+| `src/pis_flow_ai.cpp` | plugins/recipes/studio1211/src/ai_flow.cpp |
 | `src/pis_flow_ai_fixed16.cpp` | platforms/providers/host/src/ordinary_fixed16.cpp |
 | `src/pis_flow_ai_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
 | `src/pis_flow_ai_threshold_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
@@ -459,7 +459,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/eis.cpp` | 四元数球面插值 djiEisQuaternionSlerp → plugins/recipes/studio1211；增稳滤波与网格生成待迁 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
-| `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
 
@@ -470,7 +469,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `metal_gpu.cpp` | 4499 | platforms/providers/metal | P2 |
 | `stitcher.cpp` | 3925 | recipes + research/harness (split) | P0+P2 |
 | `gpu_compute_gles.cpp` | 3343 | platforms/providers/opengl | P3 |
-| `pis_flow_ai.cpp` | 1919 | plugins/recipes/studio1211 | P2 |
 | `oq101_main10_stitcher.cpp` | 1818 | modules/Kit + modules/Runtime | P2 |
 | `metal_p010.mm` | 1690 | platforms/providers/metal | P2 |
 | `pano_rect.cpp` | 1529 | plugins/recipes/studio1211/geometry | P2 |
@@ -487,13 +485,14 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
 | `pis_flow_ab_sun_glare.cpp` | 483 | plugins/recipes/studio1211 | P2 |
 | `edge_compensation.cpp` | 469 | plugins/recipes/studio1211/photometric | P2 |
+| `eis_global_render.cpp` | 466 | plugins/recipes/studio1211/geometry | P2 |
 
 ## 进入产品库但无测试引用
 
 迁移这些文件时没有回归网可依赖；P0 之后按需补齐契约测试。
 
 - `src/gpu_compute_gles.cpp` — 3343 行 → platforms/providers/opengl
-- `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
+- `src/pis_flow_ai.cpp` — 1921 行 → plugins/recipes/studio1211
 - `src/hw_video_codec_ffmpeg.cpp` — 823 行 → platforms/providers/{cuda,vaapi}
 - `src/gpu_compute_cuda.cpp` — 814 行 → platforms/providers/{cuda,vaapi}
 - `src/hevc_mp4_muxer_ffmpeg.cpp` — 742 行 → plugins/containers + plugins/sinks

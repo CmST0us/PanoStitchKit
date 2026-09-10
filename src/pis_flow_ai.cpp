@@ -69,7 +69,9 @@ struct PisFlowAiEmbeddedConv {
     bool relu6;
 };
 
-#include "pis_flow_ai_model_data.inc"
+// 模型权重已迁到配方；这里引用同一份资产而不是复制一份 9.7 MB。
+// 旧实现在 P5 退出时，这行连同本文件一起删除。
+#include "../plugins/recipes/studio1211/src/ai_flow_model_data.inc"
 
 static_assert(sizeof(kPisFlowAiConvs) / sizeof(kPisFlowAiConvs[0]) == 79,
               "恢复的 PISFlowAi 图必须包含 79 个卷积");

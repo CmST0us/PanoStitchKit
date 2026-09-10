@@ -212,6 +212,8 @@ MIGRATED: dict[str, str] = {
         "plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp",
     "src/flow.cpp":
         "plugins/recipes/studio1211/src/optical_flow.cpp",
+    "src/pis_flow_ai.cpp":
+        "plugins/recipes/studio1211/src/ai_flow.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
@@ -240,9 +242,6 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"
                                              "待迁（属 P3）",
-    "src/pis_flow_ai.cpp": "边界接合 processDjiPisFlowAiWrapEdges → "
-                           "platforms/providers/host；宿主编排、模型驱动与其余"
-                           "后处理待迁",
     "src/eis.cpp": "四元数球面插值 djiEisQuaternionSlerp → "
                    "plugins/recipes/studio1211；增稳滤波与网格生成待迁",
     "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
