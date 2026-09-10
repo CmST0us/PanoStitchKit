@@ -14,7 +14,7 @@
 | 受清点文件 | 255 |
 | 合计行数 | 78,120 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 75 |
+| 有测试引用 | 77 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -199,7 +199,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `multiband.cpp` | 864 | ✓ | migration_multiband, migration_multiband_blend |
 | `seam.cpp` | 832 | ✓ | dynamic_seam_1211, migration_dynamic_seam, migration_seam |
 | `nn_color.cpp` | 688 | ✓ | — |
-| `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | — |
+| `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | migration_ab_sun_glare |
 | `pis_flow_ai_estimator.cpp` | 456 | ✓ | — |
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
@@ -222,7 +222,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_coreml.hpp` | 89 | ✓ | ordinary_portable_model, pis_flow_ai_coreml, pis_flow_ai_temporal |
 | `pis_flow_ai_portable.cpp` | 87 | ✓ | — |
 | `pis_flow_ai_warp_stub.cpp` | 84 | ✓ | — |
-| `pis_flow_ab_sun_glare.hpp` | 82 | ✓ | — |
+| `pis_flow_ab_sun_glare.hpp` | 82 | ✓ | migration_ab_sun_glare |
 | `pis_flow_ai_pipeline.cpp` | 79 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
 | `sun_glare.hpp` | 69 | ✓ | migration_sun_glare |
 | `pis_flow_ai_prepare.cpp` | 67 | ✓ | — |
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 37 |
+| 已完整迁移 | 38 |
 | 部分迁移 | 6 |
-| 待迁移 | 108 |
+| 待迁移 | 107 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 34,696 |
-| 完成度（按行） | 36.0% |
+| 待迁移行数 | 34,213 |
+| 完成度（按行） | 36.9% |
 
 ### 已迁移
 
@@ -442,6 +442,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/multiband.cpp` | plugins/recipes/studio1211/src/multiband.cpp |
 | `src/nn_color.cpp` | plugins/recipes/studio1211/src/nn_color.cpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
+| `src/pis_flow_ab_sun_glare.cpp` | plugins/recipes/studio1211/src/ab_sun_glare.cpp |
 | `src/pis_flow_ai.cpp` | plugins/recipes/studio1211/src/ai_flow.cpp |
 | `src/pis_flow_ai_fixed16.cpp` | platforms/providers/host/src/ordinary_fixed16.cpp |
 | `src/pis_flow_ai_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
@@ -481,13 +482,13 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `hevc_mp4_muxer_ffmpeg.cpp` | 742 | plugins/containers + plugins/sinks | P2 |
 | `osv_demuxer_ffmpeg.cpp` | 676 | plugins/containers + plugins/sinks | P2 |
 | `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
-| `pis_flow_ab_sun_glare.cpp` | 483 | plugins/recipes/studio1211 | P2 |
 | `edge_compensation.cpp` | 469 | plugins/recipes/studio1211/photometric | P2 |
 | `eis_global_render.cpp` | 466 | plugins/recipes/studio1211/geometry | P2 |
 | `pis_flow_ai_estimator.cpp` | 456 | plugins/recipes/studio1211 | P2 |
 | `ordinary_rknn.hpp` | 420 | unclassified | - |
 | `rgba16_flow.cpp` | 404 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_warp.mm` | 397 | plugins/recipes/studio1211 | P2 |
+| `hevc_configuration.cpp` | 394 | plugins/containers + plugins/sinks | P2 |
 
 ## 进入产品库但无测试引用
 
@@ -501,7 +502,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/nn_color.cpp` — 688 行 → plugins/recipes/studio1211
 - `src/osv_demuxer_ffmpeg.cpp` — 676 行 → plugins/containers + plugins/sinks
 - `src/gpu_compute_cuda_kernels.hpp` — 546 行 → platforms/providers/{cuda,vaapi}
-- `src/pis_flow_ab_sun_glare.cpp` — 483 行 → plugins/recipes/studio1211
 - `src/pis_flow_ai_estimator.cpp` — 456 行 → plugins/recipes/studio1211
 - `src/internal/ordinary_rknn.hpp` — 420 行 → unclassified
 - `src/rgba16_flow.cpp` — 404 行 → plugins/recipes/studio1211
@@ -523,4 +523,5 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/internal/row_worker_pool.hpp` — 167 行 → unclassified
 - `src/pis_flow_ai_fixed16.cpp` — 163 行 → plugins/recipes/studio1211
 - `src/dji_studio_resources.cpp` — 160 行 → plugins/cameras/dji
-- …… 另有 105 个文件
+- `src/internal/gles_edge_statistics.hpp` — 160 行 → platforms/providers/opengl
+- …… 另有 103 个文件

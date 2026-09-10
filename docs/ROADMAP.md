@@ -187,6 +187,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/multiband.cpp` + `nn_color.cpp`（1,550 行，两个整文件） | `pano::recipes::studio1211` 融合与 NN 颜色 | 400 组随机行的线性权重（两种构造）；多频段融合与 NN 颜色的三条路径（multiband / novel linear / seam linear）× rgba/bgra，整幅输出逐字节比较。两路输入刻意给 45 级的色差——差得太小时融合出来和输入一样，比较会退化成恒真，用例另外断言至少一次融合真的改动了图像 ✅ |
 | `src/seam.cpp` 的掩码缩放与动态接缝（**该文件至此全部迁完**，832 行） | `pano::recipes::studio1211` 动态接缝 | 5 组几何的 openmcv2 掩码缩放（放大、缩小、非整数比、等尺寸、极端比例）；求解器**连续跑 7 帧**——它是有状态的，上一帧的接缝是代价项之一，只比一帧测不到时域项。每帧比较接缝行、完整代价场与跨帧状态，并断言接缝在帧间真的移动过 ✅ |
 | `src/pano_rect.cpp` 的光栅化与渲染 + `image16.hpp` | `pano::recipes::studio1211` 全景矩形 / `pano::platforms::host` 16 bit 视图 | 3 组几何的光栅化逐点比较；三条渲染入口（remap / mesh 融合 / 只渲染中央若干行）整幅逐字节比较，并额外断言**局部渲染与全幅的对应区间一致**——那正是这个入口存在的前提。用例另断言渲染结果非空。按版本从资源目录找遮罩的四个便捷入口留给组合层 ✅ |
+| `src/pis_flow_ab_sun_glare.cpp`（483 行，整文件） | `pano::recipes::studio1211` AB 去眩光 | 11 帧对照，覆盖 rgba/bgra、开关、有无高光，以及**几何低于 AI 分支下限**的情形——那时通道只刷新两张私有 low 纹理、rendered 为假，是一条真实分支。用例断言去眩光分支至少真正跑过一次，并比较那两张 low 纹理（它们即使在禁用时也会刷新，不比就漏掉了这条） ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。
