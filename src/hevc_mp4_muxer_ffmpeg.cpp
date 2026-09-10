@@ -33,6 +33,48 @@ namespace panostitchkit {
 namespace {
 
 constexpr std::size_t kMaximumSampleSize = 512U * 1024U * 1024U;
+constexpr std::size_t kMaximumAudioPrefixBytes = 8U * 1024U * 1024U;
+
+Status validateAudioStreams(const std::vector<OsvOpaqueStreamInfo>& streams) {
+    if (streams.size() > 8) {
+        return Status::error(ErrorCode::out_of_bounds, "MP4 最多接受 8 路 AAC 音轨");
+    }
+    constexpr unsigned rates[]{96000, 88200, 64000, 48000, 44100, 32000,
+                               24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        const auto& s = streams[i];
+        if (s.stream_index < 0 || s.media_type != OsvMediaType::audio ||
+            s.codec_name != "aac" || !s.time_base.valid() ||
+            s.channel_count < 1 || s.channel_count > 2 || s.codec_extradata.size() != 2) {
+            return Status::error(ErrorCode::unsupported,
+                "MP4 audio requires AAC-LC mono/stereo with a 2-byte AudioSpecificConfig");
+        }
+        const auto asc = (unsigned(s.codec_extradata[0]) << 8) | s.codec_extradata[1];
+        const auto rate_index = (asc >> 7) & 15U;
+        if ((asc >> 11) != 2 || rate_index >= 13 || rates[rate_index] != s.sample_rate ||
+            ((asc >> 3) & 15U) != s.channel_count || (asc & 7U) != 0) {
+            return Status::error(ErrorCode::unsupported,
+                "AAC-LC AudioSpecificConfig 与采样率/声道数或 1024-sample frame 契约不一致");
+        }
+        for (std::size_t j = 0; j < i; ++j) if (streams[j].stream_index == s.stream_index) {
+            return Status::error(ErrorCode::invalid_argument, "AAC 原 stream_index 重复");
+        }
+    }
+    return Status::success();
+}
+
+Result<std::int64_t> audioTicks(std::int64_t value, OsvTimeBase source, unsigned rate) {
+    if (!source.valid() || value == AV_NOPTS_VALUE) {
+        return Status::error(ErrorCode::invalid_argument, "AAC 时间戳或 time_base 无效");
+    }
+    const PanoStitchKitInt128 n = static_cast<PanoStitchKitInt128>(value) * source.numerator * rate;
+    const auto ticks = n / source.denominator;
+    if (n % source.denominator != 0 || ticks <= std::numeric_limits<std::int64_t>::min() ||
+        ticks > std::numeric_limits<std::int64_t>::max()) {
+        return Status::error(ErrorCode::out_of_bounds, "AAC 时间戳无法精确换算为 sample ticks");
+    }
+    return static_cast<std::int64_t>(ticks);
+}
 
 bool pathEntryExists(const std::string& path) noexcept {
     struct stat info {};
@@ -234,6 +276,9 @@ struct HevcMp4Muxer::Impl {
     }
 
     void cleanup() noexcept {
+        audio_prefix.clear();
+        audio_prefix_bytes = 0;
+        for (auto& track : audio) track.stream = nullptr;
         if (format != nullptr && format->pb != nullptr) {
             avio_closep(&format->pb);
         }
@@ -344,6 +389,27 @@ struct HevcMp4Muxer::Impl {
         parameters->extradata_size =
             static_cast<int>(decoder_configuration.size());
 
+        if (!audio.empty()) format->max_interleave_delta = AV_TIME_BASE;
+        for (auto& track : audio) {
+            track.stream = avformat_new_stream(format, nullptr);
+            if (!track.stream || !track.stream->codecpar) {
+                return abort(Status::error(ErrorCode::io_error, "无法创建 MP4 AAC stream"));
+            }
+            track.stream->time_base = {1, static_cast<int>(track.config.sample_rate)};
+            auto* p = track.stream->codecpar;
+            p->codec_type = AVMEDIA_TYPE_AUDIO;
+            p->codec_id = AV_CODEC_ID_AAC;
+            p->codec_tag = MKTAG('m', 'p', '4', 'a');
+            p->profile = AV_PROFILE_AAC_LOW;
+            p->sample_rate = static_cast<int>(track.config.sample_rate);
+            p->frame_size = 1024;
+            av_channel_layout_default(&p->ch_layout, static_cast<int>(track.config.channel_count));
+            p->extradata = static_cast<std::uint8_t*>(av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (!p->extradata) return abort(Status::error(ErrorCode::io_error, "无法分配 AAC extradata"));
+            std::memcpy(p->extradata, track.config.codec_extradata.data(), 2);
+            p->extradata_size = 2;
+        }
+
         result = avio_open(&format->pb, temporary_path.c_str(),
                            AVIO_FLAG_WRITE);
         if (result < 0) {
@@ -361,12 +427,57 @@ struct HevcMp4Muxer::Impl {
                 ErrorCode::unsupported,
                 "MP4 muxer 改写了显式 time_base 或 hvc1 sample entry"));
         }
+        for (const auto& track : audio) {
+            if (track.stream->time_base.num != 1 ||
+                track.stream->time_base.den != static_cast<int>(track.config.sample_rate)) {
+                return abort(Status::error(ErrorCode::unsupported, "MP4 改写 AAC time_base"));
+            }
+        }
         return Status::success();
+    }
+
+    struct AudioTrack {
+        OsvOpaqueStreamInfo config;
+        AVStream* stream = nullptr;
+        std::optional<std::int64_t> last_dts;
+        std::size_t count = 0;
+    };
+
+    Status writeAudio(const OsvOpaquePacket& source) {
+        auto it = std::find_if(audio.begin(), audio.end(), [&](const auto& t) {
+            return t.config.stream_index == source.stream_index;
+        });
+        AVPacket* packet = av_packet_alloc();
+        if (!packet) return Status::error(ErrorCode::io_error, "无法分配 AAC packet");
+        auto free_packet = [](AVPacket* p) { av_packet_free(&p); };
+        std::unique_ptr<AVPacket, decltype(free_packet)> owner(packet, free_packet);
+        const int allocation = av_new_packet(packet, static_cast<int>(source.data.size()));
+        if (allocation < 0) return ffmpegStatus("分配 AAC payload", allocation);
+        std::memcpy(packet->data, source.data.data(), source.data.size());
+        packet->stream_index = it->stream->index;
+        packet->time_base = it->stream->time_base;
+        packet->pts = packet->dts = audioTicks(*source.original_timing.dts,
+            source.original_timing.time_base, it->config.sample_rate).value();
+        packet->duration = audioTicks(source.original_timing.duration,
+            source.original_timing.time_base, it->config.sample_rate).value();
+        packet->pos = -1;
+        packet->flags = (source.keyframe ? AV_PKT_FLAG_KEY : 0) |
+            (source.corrupt ? AV_PKT_FLAG_CORRUPT : 0) | (source.discard ? AV_PKT_FLAG_DISCARD : 0);
+        for (const auto& side : source.side_data) {
+            auto* data = av_packet_new_side_data(packet, AV_PKT_DATA_SKIP_SAMPLES, side.data.size());
+            if (!data) return Status::error(ErrorCode::io_error, "无法分配 AAC side data");
+            std::memcpy(data, side.data.data(), side.data.size());
+        }
+        const int result = av_interleaved_write_frame(format, packet);
+        return result < 0 ? ffmpegStatus("写 MP4 AAC packet", result) : Status::success();
     }
 
     HevcMp4MuxerConfig config;
     AVFormatContext* format = nullptr;
     AVStream* stream = nullptr;
+    std::vector<AudioTrack> audio;
+    std::vector<OsvOpaquePacket> audio_prefix;
+    std::size_t audio_prefix_bytes = 0;
     std::vector<std::uint8_t> decoder_configuration;
     HevcParameterSets parameter_sets;
     std::optional<std::int64_t> last_dts;
@@ -388,10 +499,62 @@ HevcMp4Muxer& HevcMp4Muxer::operator=(HevcMp4Muxer&&) noexcept = default;
 
 Result<std::unique_ptr<HevcMp4Muxer>> HevcMp4Muxer::create(
     const HevcMp4MuxerConfig& config) {
+    return create(config, {});
+}
+
+Result<std::unique_ptr<HevcMp4Muxer>> HevcMp4Muxer::create(
+    const HevcMp4MuxerConfig& config, const std::vector<OsvOpaqueStreamInfo>& audio_streams) {
     Status validation = validateConfig(config);
     if (!validation) return validation;
+    validation = validateAudioStreams(audio_streams);
+    if (!validation) return validation;
+    auto impl = std::make_unique<Impl>(config);
+    for (const auto& stream : audio_streams) impl->audio.push_back({stream, nullptr, {}, 0});
     return std::unique_ptr<HevcMp4Muxer>(
-        new HevcMp4Muxer(std::make_unique<Impl>(config)));
+        new HevcMp4Muxer(std::move(impl)));
+}
+
+Status HevcMp4Muxer::writeAudioPacket(const OsvOpaquePacket& packet) {
+    if (!impl_ || impl_->is_finished) {
+        return Status::error(ErrorCode::invalid_argument, "MP4 muxer 为空或已经 finish");
+    }
+    if (impl_->failed) return impl_->failure_status;
+    auto track = std::find_if(impl_->audio.begin(), impl_->audio.end(), [&](const auto& t) {
+        return t.config.stream_index == packet.stream_index;
+    });
+    const auto& time = packet.original_timing;
+    if (track == impl_->audio.end() || !time.pts || !time.dts || time.pts != time.dts ||
+        time.duration <= 0 || packet.data.empty() || packet.data.size() > 1024U * 1024U) {
+        return impl_->abort(Status::error(ErrorCode::invalid_argument,
+            "AAC packet stream/timing/payload 无效（payload 上限 1 MiB，PTS 必须等于 DTS）"));
+    }
+    auto dts = audioTicks(*time.dts, time.time_base, track->config.sample_rate);
+    auto duration = audioTicks(time.duration, time.time_base, track->config.sample_rate);
+    if (!dts) return impl_->abort(dts.status());
+    if (!duration) return impl_->abort(duration.status());
+    if (duration.value() <= 0 || dts.value() > std::numeric_limits<std::int64_t>::max() - duration.value() ||
+        (track->last_dts && dts.value() <= *track->last_dts)) {
+        return impl_->abort(Status::error(ErrorCode::invalid_argument, "AAC DTS 非递增或结束时间溢出"));
+    }
+    if (packet.side_data.size() > 1 || (!packet.side_data.empty() &&
+        (packet.side_data[0].type != AV_PKT_DATA_SKIP_SAMPLES || packet.side_data[0].data.size() != 10))) {
+        return impl_->abort(Status::error(ErrorCode::unsupported,
+            "AAC passthrough 只接受 10-byte SKIP_SAMPLES side data"));
+    }
+    if (!impl_->header_written) {
+        const auto bytes = packet.data.size() + (packet.side_data.empty() ? 0 : 10);
+        if (impl_->audio_prefix.size() >= 4096 || bytes > kMaximumAudioPrefixBytes - impl_->audio_prefix_bytes) {
+            return impl_->abort(Status::error(ErrorCode::out_of_bounds, "首视频样本前 AAC 缓存超过 4096 packets / 8 MiB"));
+        }
+        impl_->audio_prefix.push_back(packet);
+        impl_->audio_prefix_bytes += bytes;
+    } else {
+        const auto result = impl_->writeAudio(packet);
+        if (!result) return impl_->abort(result);
+    }
+    track->last_dts = dts.value();
+    ++track->count;
+    return Status::success();
 }
 
 Status HevcMp4Muxer::writeSample(const EncodedVideoSample& sample) {
@@ -508,13 +671,20 @@ Status HevcMp4Muxer::writeSample(const EncodedVideoSample& sample) {
     packet->pos = -1;
     if (sample.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
 
-    const int write_result = av_write_frame(impl_->format, packet);
+    const int write_result = impl_->audio.empty() ? av_write_frame(impl_->format, packet)
+                                                 : av_interleaved_write_frame(impl_->format, packet);
     av_packet_free(&packet);
     if (write_result < 0) {
         return impl_->abort(ffmpegStatus("写 MP4 HEVC packet", write_result));
     }
     impl_->last_dts = dts.value();
     ++impl_->sample_count;
+    for (const auto& audio : impl_->audio_prefix) {
+        const auto result = impl_->writeAudio(audio);
+        if (!result) return impl_->abort(result);
+    }
+    impl_->audio_prefix.clear();
+    impl_->audio_prefix_bytes = 0;
     return Status::success();
 }
 
@@ -530,6 +700,9 @@ Status HevcMp4Muxer::finish() {
                                           "空 MP4 不能 finish"));
     }
 
+    for (const auto& track : impl_->audio) if (track.count == 0) {
+        return impl_->abort(Status::error(ErrorCode::invalid_argument, "声明的 AAC 音轨没有 packet"));
+    }
     const int trailer_result = av_write_trailer(impl_->format);
     if (trailer_result < 0) {
         return impl_->abort(ffmpegStatus("写 MP4 trailer", trailer_result));
@@ -541,6 +714,7 @@ Status HevcMp4Muxer::finish() {
     avformat_free_context(impl_->format);
     impl_->format = nullptr;
     impl_->stream = nullptr;
+    for (auto& track : impl_->audio) track.stream = nullptr;
     if (close_result < 0) {
         return impl_->abort(ffmpegStatus("关闭 MP4 输出文件", close_result));
     }
@@ -552,6 +726,12 @@ Status HevcMp4Muxer::finish() {
 
 std::size_t HevcMp4Muxer::sampleCount() const noexcept {
     return impl_ != nullptr ? impl_->sample_count : 0U;
+}
+
+std::size_t HevcMp4Muxer::audioSampleCount() const noexcept {
+    std::size_t count = 0;
+    if (impl_) for (const auto& track : impl_->audio) count += track.count;
+    return count;
 }
 
 bool HevcMp4Muxer::finished() const noexcept {

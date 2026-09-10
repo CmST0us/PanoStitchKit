@@ -1,6 +1,6 @@
 # Linux 完整算法移植
 
-## 当前状态：完整导出已跑通，优先性能（2026-09-09）
+## 当前状态：完整导出已跑通，优先性能（2026-09-10）
 
 按用户更新后的优先级，先运行完整流程、达到导出速度，再继续精度对齐。
 Rock 5B 已通过 MPP + RGA + GLES + RKNN FP16 的完整普通 AI、补偿、rolling
@@ -11,14 +11,43 @@ RKNN、GPU 级联和统计优化后为 30.736 秒；GPU 常驻接缝与几何预
 完整导出 27.644 秒；跨帧推理、DMA LRU、CPU 光流后处理和 GPU 三角表后
 完整导出 20.663 秒；PanoRect 到 Cylinder 的 GPU 图像常驻后，
 完整导出 18.718 秒；DMA allocation 复用及融合统计后
-最新完整导出 **18.030 秒**，实时系数 0.505，尚未达到实时。
+该阶段完整导出 **18.030 秒**。后续 AFBC、GPU 模型输入、投影与调度优化后，
+455 帧、9.1 秒样片的仅视频完整导出平均 **9.401 秒**，仍未达到实时。
+最新参数与逐轮测量见 [性能续做记录](rock5b-performance-handoff.md)。
 
 DMA-BUF 链路避免原始鱼眼和最终全景的 CPU 像素拷贝，完整 PanoRect、warp
 和接缝图像也留在 GPU；NN 小图、张量、统计及参数仍有 GPU/CPU/NPU 交换。
-当前是 HEVC Main 8-bit、仅视频轨，不代表 Main10 或 1:1
+当前是 HEVC Main 8-bit，Linux 入口默认复制兼容的原始 AAC-LC 音轨，不代表 Main10 或 1:1
 精度验收。已启用三阶段固定缓冲池；早期同参数版本的前 50 帧与串行版
 逐帧相同，但新增原生 GPU 和 NN 运算不沿用该逐字节一致性结论。
 入口、参数和最新测量见 [Rock 5B 部署记录](rock5b-deployment.md)。
+
+### AAC 音轨直接保留
+
+`HevcMp4Muxer::create(config, audio_streams)` 可注册至多 8 路 AAC-LC mono/stereo
+音轨，`writeAudioPacket` 接受 `OsvDemuxer` 的原始包。只接受标准 2-byte
+AudioSpecificConfig、1024-sample frames 和 SKIP_SAMPLES side data；不调用
+FFmpeg 编解码器。原 `create(config)` 及配置对象布局不变，继续生成仅视频 MP4。
+
+音频可以先于首个 HEVC 同步帧到达，此时缓存最多 4096 包 / 8 MiB；创建视频
+header 后交错写入。时间戳精确换算为 `1/sample_rate`，不取整，保留负 DTS
+和 AAC priming。所有音视频写入由调用方串行调用；Linux 入口仅在写 muxer
+时加锁，不把 MPP 编码等待放入锁内。输出仍通过临时文件原子提交，失败清理
+不会覆盖已有文件，也不生成第二份中间视频。
+
+Linux CLI/TUI 默认启用；`--no-audio` 可恢复仅视频。`--frames N` 按视频终点
+选择完整 AAC 包，末尾允许小于一包的超出，不进行有损重编码来裁切包内部。
+板上 9.1 秒 OQ102 素材有 427 个 AAC 包，音频为 48 kHz、双声道、9.109333 秒。
+全片、前 50 帧、前 1 帧、串行 DMA 和 MNN 导出均经过原包/时间戳/PCM 对比；
+全片还完成视频解码。音频验证工具：
+
+```sh
+python3 tools/verify_audio_passthrough.py input.OSV output.mp4
+```
+
+该验证会比较压缩包、side data 和解码后的 signed 32-bit PCM；原始音频流式
+哈希，不写 PCM 转储。视频包摘要可用于比较加音轨前后的视频编码内容，
+不以整个 MP4 文件 hash 替代音视频分别验证。
 
 早期 Linux DMA 版本将 warp→alpha 边界→补偿统计准备→补偿混合留在 GPU，
 只读回两张统计小图、列边界和最终混合接缝；最新版本也移除了最终接缝读回。

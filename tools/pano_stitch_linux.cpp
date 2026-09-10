@@ -89,7 +89,7 @@ static void nv12(ConstRgba16FloatImageView input, std::vector<std::uint8_t>& out
 
 int main(int argc, char** argv) try {
     if (argc<3) throw std::runtime_error(
-        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15|afbc] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --rknn-int8-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
+        "Usage: pano_stitch_linux input.OSV output.mp4 --resources snapshot [--no-audio] [--dma-buf] [--async-gpu] [--dma-input rgba|nv12|nv15|afbc] [--serial] [--no-ai-lookahead] [--mnn-model file | --rknn-model file | --rknn-int8-model file | --nn-native-float] [--seam-width 960] [--frames N] [--width 3840]");
     const std::string input=argv[1], output=argv[2];
     std::string resources;
     std::string mnnModel,rknnModel,rknnInt8Model;
@@ -98,6 +98,7 @@ int main(int argc, char** argv) try {
     std::size_t seamWidth=0;
     bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
+    bool noAudio=false;
     const auto* fixedMasks=std::getenv("PSK_DMA_FIXED_MASKS");
     if(fixedMasks && std::string(fixedMasks)!="0" && std::string(fixedMasks)!="1")
         throw std::runtime_error("PSK_DMA_FIXED_MASKS must be 0 or 1");
@@ -117,6 +118,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("PSK_DMA_AI_LOOKAHEAD must be 1 or 2");
     for (int i=3;i<argc;++i) {
         std::string key=argv[i];
+        if(key=="--no-audio"){noAudio=true;continue;}
         if(key=="--dma-buf"){dma=true;continue;}
         if(key=="--async-gpu"){asyncGpu=true;continue;}
         if(key=="--serial"){serial=true;continue;}
@@ -161,6 +163,9 @@ int main(int argc, char** argv) try {
     std::cerr<<"stage=initializing total="<<limit<<'\n';
     auto metadata=take(readDjiVideoMetadata(input));
     auto demux=take(OsvDemuxer::open(input));
+    std::vector<OsvOpaqueStreamInfo> audioStreams;
+    if(!noAudio) for(const auto& stream:demux->info().opaque_streams)
+        if(stream.media_type==OsvMediaType::audio) audioStreams.push_back(stream);
     const auto& streams=demux->info().camera_streams;
     const auto fps=streams[0].r_frame_rate;
     if (!fps.valid() || fps.numerator>1000000 || fps.denominator>1000000 || !metadata.sensor_frame_rate ||
@@ -211,7 +216,12 @@ int main(int argc, char** argv) try {
     mc.output_path=output;mc.width=width;mc.height=width/2;
     mc.frame_rate={fps.numerator,fps.denominator};mc.time_base={1,fps.numerator*1000};
     mc.stream_format=HevcMp4StreamFormat::main_420_8bit;
-    auto muxer=take(HevcMp4Muxer::create(mc));
+    auto muxer=take(HevcMp4Muxer::create(mc,audioStreams));
+    std::mutex muxMutex;
+    auto writeVideo=[&](const EncodedVideoSample& sample) {
+        std::lock_guard<std::mutex> lock(muxMutex);
+        check(muxer->writeSample(sample));
+    };
     const bool aiLookahead=dma&&!serial&&!noAiLookahead;
     const bool deepAiLookahead=aiLookahead && lookaheadDepth && std::string(lookaheadDepth)=="2";
     const auto* forceGlesFinish=std::getenv("PSK_AI_FINISH_GLES");
@@ -220,7 +230,9 @@ int main(int argc, char** argv) try {
     const auto* compensationLookahead=std::getenv("PSK_COMPENSATION_LOOKAHEAD");
     const auto* parallelAlpha=std::getenv("PSK_GLES_PARALLEL_ALPHA");
     const auto* directMesh=std::getenv("PSK_DMA_DIRECT_MESH");
-    std::cerr<<"stage=stitching decoder=mpp encoder=mpp output_bit_depth=8 video_only=1 ai=source eis=1 width="
+    std::cerr<<"stage=stitching decoder=mpp encoder=mpp output_bit_depth=8 video_only="<<audioStreams.empty()
+             <<" audio_tracks="<<audioStreams.size()<<" audio_mode="<<(audioStreams.empty()?"none":"aac_copy")
+             <<" ai=source eis=1 width="
              <<width<<" height="<<width/2<<" fps="<<double(fps.numerator)/fps.denominator
              <<" dma_buf="<<dma<<" dma_input="<<dmaInput<<" encoder_input="<<(rgbaEncode?"rgba":"nv12")<<" resident_overlap="<<(dma&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" resident_images="<<(dma&&enabled("PSK_GLES_RESIDENT_IMAGES")&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
@@ -259,6 +271,7 @@ int main(int argc, char** argv) try {
     auto decodeAll=[&](auto&& consume) {
         OsvDualCameraFrameScheduler scheduler;
         std::array<std::size_t,2> submitted{};
+        std::vector<bool> audioReachedEnd(audioStreams.size(),false);
         std::size_t paired=0;
         auto push=[&](unsigned i,std::vector<DecodedVideoFrame>& frames) {
             for(auto& frame:frames)check(scheduler.pushDecodedFrame(streams[i].camera,std::move(frame)));
@@ -272,11 +285,36 @@ int main(int argc, char** argv) try {
             if(scheduler.pendingDecodedFrameCount()>48)throw std::runtime_error("Decoded queue limit exceeded");
             return true;
         };
-        while(submitted[0]<limit || submitted[1]<limit) {
+        // Drain selected audio even when its final packet follows the final eye
+        // packet in the container. Keep complete AAC packets starting before the
+        // video endpoint; a crossing packet may extend by less than one AAC frame.
+        while(submitted[0]<limit || submitted[1]<limit ||
+              std::find(audioReachedEnd.begin(),audioReachedEnd.end(),false)!=audioReachedEnd.end()) {
             auto packet=take(demux->readPacket());
-            if(!packet)throw std::runtime_error("Input ended before requested frame count");
+            if(!packet) {
+                if(submitted[0]<limit || submitted[1]<limit)
+                    throw std::runtime_error("Input ended before requested frame count");
+                break;
+            }
             auto video=std::get_if<OsvCameraVideoPacket>(&*packet);
-            if(!video)continue;
+            if(!video) {
+                const auto& audio=std::get<OsvOpaquePacket>(*packet);
+                for(std::size_t i=0;i<audioStreams.size();++i) {
+                    if(audio.stream_index!=audioStreams[i].stream_index || audioReachedEnd[i])continue;
+                    const auto& t=audio.original_timing;
+                    if(!t.pts || !t.dts || t.pts!=t.dts || !t.time_base.valid())
+                        throw std::runtime_error("AAC packet requires matching PTS/DTS and a valid time base");
+                    if(static_cast<__int128>(*t.pts)*t.time_base.numerator*fps.numerator >=
+                       static_cast<__int128>(limit)*fps.denominator*t.time_base.denominator) {
+                        audioReachedEnd[i]=true;
+                    } else {
+                        std::lock_guard<std::mutex> lock(muxMutex);
+                        check(muxer->writeAudioPacket(audio));
+                    }
+                    break;
+                }
+                continue;
+            }
             unsigned i=video->camera==OsvCamera::camera01_slave?0:1;
             if(submitted[i]==limit)continue;
             check(scheduler.registerSubmittedFrame(video->camera,video->sample.pts));++submitted[i];
@@ -357,9 +395,9 @@ int main(int argc, char** argv) try {
             }
             if(!rgbaEncode)check(convertRgaDmaBuf(outputs[slot].rgba,outputs[slot].nv12));
             outputConversion+=seconds(tick);tick=Clock::now();
-            check(muxer->writeSample(take(encoder->encodeDmaBuf(rgbaEncode?outputs[slot].rgba:outputs[slot].nv12,
+            writeVideo(take(encoder->encodeDmaBuf(rgbaEncode?outputs[slot].rgba:outputs[slot].nv12,
                 {std::int64_t(index)*fps.denominator,fps.numerator},
-                {fps.denominator,fps.numerator},index+1==limit))));
+                {fps.denominator,fps.numerator},index+1==limit)));
             encodeSeconds+=seconds(tick);report();
         };
         if(serial) {
@@ -451,12 +489,13 @@ int main(int argc, char** argv) try {
             frame.uv_plane=converted.data()+width*(width/2);frame.y_stride_bytes=width;frame.uv_stride_bytes=width;
             frame.pts={std::int64_t(index)*fps.denominator,fps.numerator};
             frame.duration={fps.denominator,fps.numerator};
-            check(muxer->writeSample(take(encoder->encode(frame,index+1==limit))));
+            writeVideo(take(encoder->encode(frame,index+1==limit)));
             encodeSeconds+=seconds(tick);report();return true;
         });
     }
     if(processed!=limit)throw std::runtime_error("Output frame count mismatch");
     check(muxer->finish());
+    std::cerr<<"audio_packets="<<muxer->audioSampleCount()<<'\n';
     double elapsed=seconds(started),duration=double(processed)*fps.denominator/fps.numerator;
     std::cerr<<std::fixed<<std::setprecision(3)<<"stage=done frames="<<processed<<" elapsed="<<elapsed
              <<" video_seconds="<<duration<<" realtime_factor="<<duration/elapsed
