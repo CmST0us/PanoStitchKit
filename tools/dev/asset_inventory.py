@@ -236,10 +236,13 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/video_metadata.cpp": "ISO BMFF 容器层 → plugins/containers/isobmff；"
                               "protobuf 线格式解码 → modules/Core 的 pano::wire；"
                               "机型 schema、出厂标定、逐帧解析与温度时间轴 → "
-                              "plugins/cameras/dji；姿态切片采样待迁",
+                              "plugins/cameras/dji；切片姿态采样 → "
+                              "plugins/recipes/studio1211；只剩公开入口的组装",
     "src/pis_flow_ai.cpp": "边界接合 processDjiPisFlowAiWrapEdges → "
                            "platforms/providers/host；宿主编排、模型驱动与其余"
                            "后处理待迁",
+    "src/eis.cpp": "四元数球面插值 djiEisQuaternionSlerp → "
+                   "plugins/recipes/studio1211；增稳滤波与网格生成待迁",
     "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
                                    "统计）→ platforms/providers/host；编排入口 "
                                    "analyzeEdgeImagesPortable 待迁，它依赖尚未"

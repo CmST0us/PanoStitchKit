@@ -14,7 +14,7 @@
 | 受清点文件 | 257 |
 | 合计行数 | 173,999 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 71 |
+| 有测试引用 | 73 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -158,8 +158,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `video_metadata.cpp` | 2249 | ✓ | migration_video_metadata |
-| `video_metadata.hpp` | 202 | ✓ | migration_video_metadata |
+| `video_metadata.cpp` | 2249 | ✓ | migration_slice_sampling, migration_video_metadata |
+| `video_metadata.hpp` | 202 | ✓ | migration_slice_sampling, migration_video_metadata |
 | `dji_studio_resources.cpp` | 160 | ✓ | — |
 | `dji_studio_resources.hpp` | 45 | ✓ | — |
 | `configuration_generation.hpp` | 41 | ✓ | — |
@@ -267,12 +267,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | ---: | :---: | --- |
 | `eis_mesh.cpp` | 1945 | ✓ | gpu_compute |
 | `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
-| `eis.cpp` | 1068 | ✓ | — |
+| `eis.cpp` | 1068 | ✓ | migration_slice_sampling |
 | `eis_global_render.cpp` | 466 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
 | `eis_mesh.hpp` | 438 | ✓ | gpu_compute |
 | `eis_rotation.cpp` | 261 | ✓ | migration_eis_rotation |
 | `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, rgba16_float_path |
-| `eis.hpp` | 241 | ✓ | — |
+| `eis.hpp` | 241 | ✓ | migration_slice_sampling |
 | `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
 | `projection.cpp` | 120 | ✓ | migration_projection |
 | `eis_heading_atan2.hpp` | 93 | ✓ | — |
@@ -407,7 +407,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 27 |
-| 部分迁移 | 9 |
+| 部分迁移 | 10 |
 | 待迁移 | 118 |
 | 产品源码总行数 | 54,186 |
 | 待迁移行数 | 51,009 |
@@ -451,13 +451,14 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | `src/edge_compensation.cpp` | 块级链路（随机 texel、离群剔除、空间/时域平滑、插值、展开、区域分类）→ plugins/recipes/studio1211；需要图像视图的逐像素入口待迁 |
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
+| `src/eis.cpp` | 四元数球面插值 djiEisQuaternionSlerp → plugins/recipes/studio1211；增稳滤波与网格生成待迁 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数 → plugins/recipes/studio1211；两个从工厂标定构建校准参数的入口待迁（需要 pitch/yaw/roll 与标定温度字段） |
 | `src/exposure.cpp` | 颜色转换、求解权重、增益求解与亮度边界 → plugins/recipes/studio1211；直方图前置、块分析与时域后处理待迁 |
 | `src/multiband.cpp` | 权重构造 → plugins/recipes/studio1211；金字塔与融合本体待迁 |
 | `src/pis_flow_ai.cpp` | 边界接合 processDjiPisFlowAiWrapEdges → platforms/providers/host；宿主编排、模型驱动与其余后处理待迁 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/seam.cpp` | 动态规划核心与两个放大函数 → plugins/recipes/studio1211；openmcv2 掩码缩放与有状态的 DjiDynamicSeamFinder 待迁 |
-| `src/video_metadata.cpp` | ISO BMFF 容器层 → plugins/containers/isobmff；protobuf 线格式解码 → modules/Core 的 pano::wire；机型 schema、出厂标定、逐帧解析与温度时间轴 → plugins/cameras/dji；姿态切片采样待迁 |
+| `src/video_metadata.cpp` | ISO BMFF 容器层 → plugins/containers/isobmff；protobuf 线格式解码 → modules/Core 的 pano::wire；机型 schema、出厂标定、逐帧解析与温度时间轴 → plugins/cameras/dji；切片姿态采样 → plugins/recipes/studio1211；只剩公开入口的组装 |
 
 ### 待迁移的前 20 大文件
 
@@ -491,7 +492,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/gpu_compute_gles.cpp` — 3343 行 → platforms/providers/opengl
 - `src/pis_flow_ai.cpp` — 1919 行 → plugins/recipes/studio1211
 - `src/sun_glare.cpp` — 1759 行 → plugins/recipes/studio1211
-- `src/eis.cpp` — 1068 行 → plugins/recipes/studio1211/geometry
 - `src/hw_video_codec_ffmpeg.cpp` — 823 行 → platforms/providers/{cuda,vaapi}
 - `src/gpu_compute_cuda.cpp` — 814 行 → platforms/providers/{cuda,vaapi}
 - `src/hevc_mp4_muxer_ffmpeg.cpp` — 742 行 → plugins/containers + plugins/sinks
@@ -507,7 +507,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/hevc_annexb.cpp` — 277 行 → plugins/containers + plugins/sinks
 - `src/compensation_images.cpp` — 260 行 → plugins/recipes/studio1211/photometric
 - `src/edge_light_portable.cpp` — 242 行 → plugins/recipes/studio1211/photometric
-- `include/panostitchkit/eis.hpp` — 241 行 → plugins/recipes/studio1211/geometry
 - `src/gpu_stage_validation.cpp` — 235 行 → platforms/providers/opengl
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
 - `src/math.cpp` — 211 行 → modules/Core
@@ -518,4 +517,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/high_precision_flow_coreml.mm` — 175 行 → plugins/recipes/studio1211-highprecision
 - `src/internal/gles_ordinary_statistics.hpp` — 169 行 → platforms/providers/opengl
 - `src/mpp_video_encoder.cpp` — 168 行 → platforms/providers/rockchip-{mpp,rga}
-- …… 另有 109 个文件
+- `src/internal/row_worker_pool.hpp` — 167 行 → unclassified
+- `src/pis_flow_ai_fixed16.cpp` — 163 行 → plugins/recipes/studio1211
+- …… 另有 107 个文件

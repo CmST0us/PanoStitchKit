@@ -13,6 +13,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/multiband_weights.cpp
     src/projection.cpp
     src/seam.cpp
+    src/slice_sampling.cpp
 )
 add_library(Pano::RecipeStudio1211 ALIAS pano_recipe_studio1211)
 
