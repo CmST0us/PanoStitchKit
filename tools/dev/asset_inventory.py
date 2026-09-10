@@ -161,6 +161,8 @@ def scan() -> list[Asset]:
 MIGRATED: dict[str, str] = {
     "src/unorm16_half.cpp": "modules/Core/src/half.cpp",
     "src/p010_bt709.cpp": "platforms/providers/host/src/p010_bt709.cpp",
+    "src/compensation_alpha.cpp":
+        "plugins/recipes/studio1211/src/compensation_alpha.cpp",
     "src/internal/eis_half_angle_math.hpp":
         "plugins/recipes/studio1211 heading_math.hpp",
     "src/internal/eis_heading_atan2.hpp":
