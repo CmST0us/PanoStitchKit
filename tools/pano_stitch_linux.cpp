@@ -98,6 +98,10 @@ int main(int argc, char** argv) try {
     std::size_t seamWidth=0;
     bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
+    const auto* rotationGrid=std::getenv("PSK_DMA_ROTATION_GRID");
+    if(rotationGrid && std::string(rotationGrid)!="0" && std::string(rotationGrid)!="8" &&
+       std::string(rotationGrid)!="16" && std::string(rotationGrid)!="32")
+        throw std::runtime_error("PSK_DMA_ROTATION_GRID must be 0, 8, 16 or 32");
     const auto* rgbaInput=std::getenv("PSK_MPP_RGBA_INPUT");
     if(rgbaInput && std::string(rgbaInput)!="0" && std::string(rgbaInput)!="1")
         throw std::runtime_error("PSK_MPP_RGBA_INPUT must be 0 or 1");
@@ -135,6 +139,11 @@ int main(int argc, char** argv) try {
     if(dmaInput=="afbc")std::cerr<<"dma_afbc=experimental sampling_reference_equivalent=0\n";
     if(dmaInput!="rgba" && !dma)throw std::runtime_error("--dma-input requires --dma-buf");
     if(rgbaEncode && !dma)throw std::runtime_error("PSK_MPP_RGBA_INPUT requires --dma-buf");
+    if(rotationGrid && std::string(rotationGrid)!="0"){
+        const auto* mesh=std::getenv("PSK_DMA_DIRECT_MESH");
+        if(!dma || !mesh || std::string(mesh)!="1")
+            throw std::runtime_error("PSK_DMA_ROTATION_GRID requires --dma-buf and PSK_DMA_DIRECT_MESH=1");
+    }
     if (width<4 || width>7680 || width%4) throw std::runtime_error("Panorama width must be a multiple of 4 in 4..7680");
     if (std::filesystem::exists(output)) throw std::runtime_error("Output already exists");
     const auto started=Clock::now();
@@ -207,6 +216,7 @@ int main(int argc, char** argv) try {
              <<" resident_images="<<(dma&&enabled("PSK_GLES_RESIDENT_IMAGES")&&enabled("PSK_GLES_RESIDENT_OVERLAP"))
              <<" projection="<<(dma && directMesh && std::string(directMesh)=="1"?"direct_mesh_experimental":"cylinder")
              <<" async_gpu="<<(dma&&asyncGpu)
+             <<" rotation_grid_step="<<(rotationGrid?rotationGrid:"0")
              <<" allocation_cache="<<(dma&&enabled("PSK_DMA_ALLOCATION_CACHE"))
              <<" fused_edge_statistics="<<enabled("PSK_FUSED_EDGE_STATISTICS")
              <<" parallel_alpha="<<(parallelAlpha && std::string(parallelAlpha)=="1")

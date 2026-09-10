@@ -354,6 +354,11 @@ PSK_MPP_RGBA_INPUT=1 PSK_DMA_AI_LOOKAHEAD=2 PSK_CPST_BIG_CPU=1 \
 455 帧对比 PSNR 46.82 dB，hash 不同。这不是原版 1:1 验收，也未增加
 Main10 输出或音频；详细数值见 [性能记录](rock5b-performance-handoff.md#mpp-直接编码-rgba-dma2026-09-10-续做)。
 
+另可显式叠加 `PSK_DMA_ROTATION_GRID=16`：上述配置同轮完整导出平均从
+10.578 降到 10.078 秒，TUI 为 10.222 秒。它是有误差的 GPU 投影近似，
+默认关闭，样片相对逐像素投影 PSNR 为 47.02 dB；要求 float32 纹理线性
+过滤支持。完整命令和限制见 [旋转网格说明](rock5b-performance-handoff.md#可选自适应旋转网格2026-09-10-续做)。
+
 手动合成验证不需要素材、模型或 NumPy：
 
 ```sh

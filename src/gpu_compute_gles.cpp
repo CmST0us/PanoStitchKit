@@ -560,6 +560,10 @@ public:
     ~GlesComputeBackend() override { destroy(); }
 
     Status create() {
+        if(dma_rotation_grid_step_<0)
+            return Status::error(ErrorCode::invalid_argument,"PSK_DMA_ROTATION_GRID must be 0, 8, 16 or 32");
+        if(dma_rotation_grid_step_ && !dma_direct_mesh_)
+            return Status::error(ErrorCode::invalid_argument,"Rotation grid requires PSK_DMA_DIRECT_MESH=1");
         Status loaded = api_.load();
         if (!loaded) return loaded;
         Status context = createContext();
@@ -784,6 +788,17 @@ private:
     GLuint dma_global_program_=0;
     bool dma_global_external_=false;
     GLuint dma_direct_vao_=0;
+    GLuint dma_rotation_grid_program_=0;
+    const int dma_rotation_grid_step_=[] {
+        const char* v=std::getenv("PSK_DMA_ROTATION_GRID");
+        if(!v || !std::strcmp(v,"0"))return 0;
+        if(!std::strcmp(v,"8"))return 8;
+        if(!std::strcmp(v,"16"))return 16;
+        if(!std::strcmp(v,"32"))return 32;
+        return -1;
+    }();
+    static Result<std::string> rotationGridGlobalSource(std::string);
+    Result<GLuint> dmaRotationGrid(const DjiEisGlobalRotation3&,std::size_t,std::size_t);
     const bool dma_direct_mesh_=[] {
         const char* value=std::getenv("PSK_DMA_DIRECT_MESH");return value && !std::strcmp(value,"1");
     }();
@@ -1341,6 +1356,8 @@ void GlesComputeBackend::destroy() {
                 dma_pending_capacity_,dma_pending_peak_,static_cast<unsigned long long>(dma_lease_finishes_));
         if(dma_global_program_)api_.glDeleteProgram(dma_global_program_);
         dma_global_program_=0;
+        if(dma_rotation_grid_program_)api_.glDeleteProgram(dma_rotation_grid_program_);
+        dma_rotation_grid_program_=0;
         if(dma_direct_vao_)api_.glDeleteVertexArrays(1,&dma_direct_vao_);dma_direct_vao_=0;
         if(dma_global_trig_program_)api_.glDeleteProgram(dma_global_trig_program_);
         dma_global_trig_program_=0;
@@ -2551,6 +2568,10 @@ Status GlesComputeBackend::cylinderGlobalDmaBufTexture(
         if(dma_direct_mesh_){
             auto fused=directMeshGlobalSource(std::move(source),external);if(!fused)return fused.status();
             source=std::move(fused).value();
+            if(dma_rotation_grid_step_>0){
+                auto grid=rotationGridGlobalSource(std::move(source));if(!grid)return grid.status();
+                source=std::move(grid).value();
+            }
         }
         auto shader=compileShader(dma_direct_mesh_?GL_FRAGMENT_SHADER:GL_COMPUTE_SHADER,source.c_str(),"dma.global");if(!shader)return shader.status();
         std::vector<GLuint> shaders{shader.value()};
@@ -2569,6 +2590,10 @@ void main(){
         const auto location=[&](const char* name){return api_.glGetUniformLocation(program.value(),name);};
         api_.glUniform1i(location("src"),dma_direct_mesh_?9:0);
         if(dma_global_trig_enabled_)api_.glUniform1i(location("trig_table"),dma_direct_mesh_?10:1);
+        if(dma_direct_mesh_ && dma_rotation_grid_step_>0){
+            api_.glUniform1i(location("rotation_grid"),11);
+            api_.glUniform1f(location("rotation_grid_step"),float(dma_rotation_grid_step_));
+        }
         GlobalRotationUniforms uniforms;
         uniforms.row0=location("row0");uniforms.row1=location("row1");uniforms.row2=location("row2");
         uniforms.output_size=location("output_size");
@@ -2579,6 +2604,15 @@ void main(){
     if(dma_global_trig_enabled_){
         auto table=dmaGlobalTrig(output.width,output.height);if(!table)return table.status();
         api_.glActiveTexture(GL_TEXTURE0+(dma_direct_mesh_?10:1));api_.glBindTexture(GL_TEXTURE_2D,table.value());
+    }
+    if(dma_direct_mesh_ && dma_rotation_grid_step_>0){
+        // First allocation binds a texture. Keep it off the trig table unit,
+        // which the exact fallback still needs on this very first frame.
+        api_.glActiveTexture(GL_TEXTURE0+11);
+        auto grid=dmaRotationGrid(rotation,output.width,output.height);if(!grid)return grid.status();
+        api_.glActiveTexture(GL_TEXTURE0+11);api_.glBindTexture(GL_TEXTURE_2D,grid.value());
+        api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        api_.glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
     }
     api_.glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT);
     api_.glUseProgram(dma_global_program_);
@@ -3279,6 +3313,7 @@ Result<DjiCompensationPreparedImages> GlesComputeBackend::aiPrepareCompensation(
 
 #include "internal/ai_overlap_gles.inc"
 #include "internal/dma_direct_mesh_gles.inc"
+#include "internal/dma_rotation_grid_gles.inc"
 
 Result<std::unique_ptr<GpuComputeBackendImpl>> createGlesComputeBackend() {
     auto backend = std::make_unique<GlesComputeBackend>();

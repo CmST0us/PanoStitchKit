@@ -4,9 +4,10 @@
 再精度的优先级推进，每个验证阶段单独 commit。本轮未 push。
 
 最新可选配置为 AFBC、直接 mesh、异步 GPU、RKNN FP16 GPU 输入、两项 GPU
-补偿统计、两帧预取、补偿 CPU 能力偏好和 MPP RGBA 直入。同份 9.1 秒完整
-素材三轮平均 **10.545 秒**，TUI 为 **10.734 秒**，尚未实时。RGBA 直入与原
-RGA 色彩转换有舍入差异，默认关闭；预取深度和 CPU 偏好仍需显式启用。
+补偿统计、两帧预取、补偿 CPU 能力偏好、MPP RGBA 直入和 16 像素旋转网格。
+同份 9.1 秒完整素材三轮平均 **10.078 秒**，TUI 为 **10.222 秒**，尚未实时。
+旋转网格是有误差的近似，与逐像素投影的整片 PSNR 为 47.02 dB，默认关闭。
+RGBA 直入与原 RGA 色彩转换有舍入差异，默认关闭；预取深度和 CPU 偏好仍需显式启用。
 AFBC 与快速投影仍是实验选项，
 Main10、音频及原版 1:1 验收仍未完成。以下保留各阶段测量历史，最新实验和
 清理记录在文末。
@@ -1556,3 +1557,79 @@ PTS 拒绝和 EOS。独立软件解码确认通道、范围和 alpha 不影响 R
 校验保留，两项录屏服务仍运行，板端可用约 18.67 GB。
 命令、环境、hash、帧数、PSNR、兼容性及清理记录在两端
 `build/benchmarks/mpp-rgba-summary.json`。没有改动录屏服务或系统频率。
+
+## 可选自适应旋转网格（2026-09-10 续做）
+
+`PSK_DMA_ROTATION_GRID=16` 在直接 mesh 的最终投影阶段启用 GPU UV 网格。
+默认 0 仍逐像素计算，只接受 0/8/16/32；非零要求 `--dma-buf` 和
+`PSK_DMA_DIRECT_MESH=1`。SDK 独立检查环境值；CLI 在创建输出前拒绝非法
+配置。需要 [GL_OES_texture_float_linear](https://registry.khronos.org/OpenGL/extensions/OES/OES_texture_float_linear.txt)，
+缺失时返回明确的 unsupported 错误。未改变公共 API 或 ABI。
+
+每帧 GPU 在 RGBA32F 小图上计算旋转后的 UV，按单元检查四角有效性、经度
+跨界，以及中心和四条边中点的插值误差。五个探针均不超过输出尺寸 UV
+坐标下的 0.1 像素才允许插值；周围未通过检查的节点也会触发保守回退。
+最终片元采样安全标志，未通过时执行原逐像素投影，然后共用原接缝着色。
+这是有限探针的启发式检查，**不是每个内部像素最大误差的数学保证**。
+不改变 4K 输出、帧数、seam 960 或 NN 分辨率。step 16 在 3840×1920 时
+使用 241×121×16 = 466,576 字节表，复用原纹理槽，每帧在同一 GPU 队列
+重算并通过 barrier 交给片元阶段，无 CPU 图像传输。
+
+最终实现三轮整片交错测量，均为 455 帧、3840×1920、50 fps、9.1 秒、
+seam 960、AFBC、异步 GPU、RKNN FP16 GPU 输入、core mask 7、两帧预取、
+两项 GPU 补偿统计、CPU 能力偏好与 MPP RGBA 编码：
+
+| 全局旋转 | 第一次（秒） | 第二次（秒） | 第三次（秒） | 平均（秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 原逐像素投影 | 10.557077 | 10.571306 | 10.606400 | 10.578261 |
+| 自适应网格 step 16 | 10.103627 | 10.051883 | 10.077872 | 10.077794 |
+
+整片墙钟减少约 **4.7%**，TUI 完整导出 **10.222119 秒**，仍未实时；尚未用
+60 秒素材实测。step 32 单次为 10.421743 秒，未优于 step 16。独立 50 帧
+串行 GPU 诊断丢弃前四帧后，最终片元热均值从 9.635 降到 6.816 ms，新增
+网格计算为 0.487 ms；这些是诊断阶段计时，不作为整片收益替代。
+
+控制输出保持 `c527b251...9f9ac2`，step 16 完整输出及 TUI 均为：
+
+```text
+7198aa227746208824d2bf4b5b5db588b1df30da0ae141625f877ed33e4e1cfe
+```
+
+FFmpeg 完整解码两份 455 帧成片对比：平均 PSNR **47.023213 dB**，首帧
+48.92 dB，最低帧 45.377141 dB。这只比较当前逐像素投影与网格近似，
+**不是 DJI 原版参考，也不是 bit-exact**。因此继续默认关闭。
+
+在板上项目目录显式运行最新可选配置：
+
+```sh
+PSK_DMA_ROTATION_GRID=16 PSK_MPP_RGBA_INPUT=1 \
+  PSK_DMA_AI_LOOKAHEAD=2 PSK_CPST_BIG_CPU=1 \
+  PSK_RKNN_GPU_INPUT=1 PSK_RKNN_NATIVE_INPUT=0 \
+  PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
+  python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
+  --dma-buf --dma-input afbc --async-gpu \
+  --rknn-model build/ordinary-fp16.rknn --seam-width 960
+```
+
+板端新增隔离测试 `build/linux/pano_test_gles_resident_images --rotation-grid-only`：
+8/16/32 三种步长分别覆盖六个旋转、五种尺寸、非步长整数倍边界、极区/经度
+跨界及无效矩阵后的恢复；平滑生成图像相对逐像素路径最大码差不超过 3。
+每种情况首帧同步输出与缓存后的异步重放完全一致。step 16 还通过 29 帧
+排队、两个等待者、槽复用、reset、析构和丢弃 completion 的生命周期检查。
+真实 MPP/RKNN GPU 输入的两帧预取生命周期、GPU compute CTest、Linux 构建
+及 Mac SDK 构建通过。50 帧串行和异步诊断输出 hash 相同；NV15 输入和
+NV12 编码输出分支各通过 50 帧兼容性导出。这两项只检查元数据/文件 hash，
+不代表新的画质验收。
+
+原型曾在首次分配网格纹理时覆盖 trig 纹理绑定，使首帧回退采样错误；已改为
+在独立纹理单元 11 分配并增加首帧/缓存重放检查。此前 `rotation-grid-50-*`
+和 `rotation-grid-shared-*` 的网格视频不用于最终验收，仅保留实验日志。
+合成测试最初错误预期零矩阵输出黑色，已按现有 API 改为验证拒绝及恢复，
+没有放宽图像容差。禁用 float-linear 扩展的预期失败也已验证临时输出清理。
+已有 Mesa 默认缓存完整组合用例问题仍未关闭；Main10、音频和原版 1:1 仍待完成。
+
+本轮 26 份测速输出和 1 份临时画面对照，共 **702,930,734 字节**已删除；
+两端各 4,984 字节的临时驱动脚本在保存源码和 SHA-256 后清理。测试复用
+已有构建目标，未新增独立探针二进制。两端保留小体积日志与
+`build/benchmarks/rotation-grid-summary.json`，记录命令、环境、计时、PSNR、
+hash 和清理结果；原始 OSV、模型、资源及代表成片继续保留。
