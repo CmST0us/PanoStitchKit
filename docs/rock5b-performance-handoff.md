@@ -1388,3 +1388,46 @@ CPU-native 冲突、关闭 resident、INT8）均按预期拒绝，未留下临�
 无 `.work-*`/`.panostitch-*` 残留。原始 OSV、模型及代表成片 hash 未变，
 两项用户录屏服务仍运行，板上可用约 18.68 GB。完整汇总和小体积日志同步保留
 在两端 `build/benchmarks/rknn-dma-sdk-summary.json` 及同目录；没有保留新测速成片。
+
+## NN 后处理调度与计时修正（2026-09-10 续做）
+
+Linux 追加可选 `PSK_PROFILE_THREAD=1`，仅在 `PSK_PROFILE=1` 时记录。
+原 `profile stage=... ms=...` 前缀保留，追加 `thread_ms`、`start_cpu`、
+`end_cpu`；线程时间不包含行工作池的其他线程，CPU 编号只是区间两端采样，
+不能当作完整调度轨迹。AI 后处理进一步标记 validate/resize、mask、seam、
+upscale、temporal、finish，默认关闭，不改变算法或 CPU 亲和性。
+
+50 帧诊断发现，GPU 模型输入模式下部分后处理落在小核，增长主要体现为调用
+线程的实际 CPU 时间。临时只将 NN 调用线程限定到板上允许使用的大核 4–7：
+GPU 输入后处理热均值从 6.910 ms 降到 3.483 ms，但该阶段缩短未转化为整片
+收益。实验保留原 affinity 并在作用域退出时恢复；没有调整系统频率、其他
+工作线程或录屏服务。实验代码已撤回，只保存小体积 patch 和测量记录。
+
+完整 455 帧、3840×1920、50 fps、seam 960、AFBC、直接 mesh、异步 GPU、
+两项 GPU 补偿统计、RKNN FP16 core mask 7，按正序和倒序各一轮交错测量。
+所有输出均为既有 `93561707...1586b9`，计时均使用本轮修正的阻塞等待入口：
+
+| 输入及 NN 调度 | 第一次（秒） | 第二次（秒） | 平均（秒） |
+| --- | ---: | ---: | ---: |
+| 普通输入，原调度 | 10.847427 | 10.882283 | 10.864855 |
+| GPU 输入，原调度 | 10.986859 | 11.026624 | 11.006742 |
+| GPU 输入，仅后处理限定大核 | 11.042579 | 11.024317 | 11.033448 |
+| GPU 输入，模型及后处理限定大核 | 11.051757 | 11.076382 | 11.064070 |
+
+GPU 输入继续默认关闭；不保留 `PSK_NN_CPU_AFFINITY` 实验开关。计时修正
+提交 `3046946` 消除了旧等待轮询的额外延迟，不能把新旧测速值之差称为算法
+提速。撤回调度实验后的普通输入整片复测为 **10.956080 秒**，hash 相同；
+9.1 秒素材仍未达到实时，Main10、音频、完整 Mesa 组合及 1:1 验收仍待完成。
+
+两端完整构建通过；Mac 的 temporal、AI pipeline、stitcher，以及 Linux 的
+portable temporal、GPU compute、stitcher 通过，Linux 回归开启线程诊断。
+测速脚本的 8 项清理/计时回归在两端均通过。
+
+本轮 19 份测速视频共 **432,624,505 字节**全部自动删除。最终清点发现早期
+遗留的 `pano_test_gles_nv12_planes`、`pano_probe_mpp_afbc` 二进制及两个对象
+文件，共 359,056 字节；确认没有进程使用后记录 hash 并删除。它们的
+`EXCLUDE_FROM_ALL` 配置在两端已一致，普通构建不会生成；未新建独立探针。
+清单为 `build/cleanup/2026-09-10-post-schedule-probes.json`，完整测量汇总为
+两端 `build/benchmarks/post-schedule-summary.json`。没有 `.work-*` 或
+`.panostitch-*` 残留，原 OSV、模型及代表成片再次通过 hash 校验，两项录屏
+服务仍运行，可用空间约 **18.67 GB**。
