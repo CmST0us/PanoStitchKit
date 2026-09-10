@@ -98,6 +98,9 @@ int main(int argc, char** argv) try {
     std::size_t seamWidth=0;
     bool dma=false,serial=false,noAiLookahead=false,asyncGpu=false;
     bool nativeFloat=false,mnnVulkan=false;
+    const auto* lookaheadDepth=std::getenv("PSK_DMA_AI_LOOKAHEAD");
+    if(lookaheadDepth && std::string(lookaheadDepth)!="1" && std::string(lookaheadDepth)!="2")
+        throw std::runtime_error("PSK_DMA_AI_LOOKAHEAD must be 1 or 2");
     for (int i=3;i<argc;++i) {
         std::string key=argv[i];
         if(key=="--dma-buf"){dma=true;continue;}
@@ -186,6 +189,7 @@ int main(int argc, char** argv) try {
     mc.stream_format=HevcMp4StreamFormat::main_420_8bit;
     auto muxer=take(HevcMp4Muxer::create(mc));
     const bool aiLookahead=dma&&!serial&&!noAiLookahead;
+    const bool deepAiLookahead=aiLookahead && lookaheadDepth && std::string(lookaheadDepth)=="2";
     const auto* forceGlesFinish=std::getenv("PSK_AI_FINISH_GLES");
     const bool cpuFinish=dma&&(!forceGlesFinish || std::string(forceGlesFinish)!="1");
     auto enabled=[](const char* name){const auto* value=std::getenv(name);return !value || std::string(value)!="0";};
@@ -203,6 +207,7 @@ int main(int argc, char** argv) try {
              <<" parallel_alpha="<<(parallelAlpha && std::string(parallelAlpha)=="1")
              <<" geometry_prefetch="<<(dma&&enabled("PSK_GEOMETRY_PREFETCH"))<<" pipeline_depth="<<(dma&&!serial?3:1)
              <<" ai_lookahead="<<aiLookahead
+             <<" ai_lookahead_depth="<<(aiLookahead?(deepAiLookahead?2:1):0)
              <<" compensation_lookahead="<<(aiLookahead && enabled("PSK_GLES_RESIDENT_IMAGES") &&
                  enabled("PSK_GLES_RESIDENT_OVERLAP") && compensationLookahead && std::string(compensationLookahead)=="1")
              <<" ai_finish="<<(cpuFinish?"cpu":"gles")
@@ -301,15 +306,16 @@ int main(int argc, char** argv) try {
             inputConversion+=seconds(tick);
         };
         auto stitch=[&](std::size_t in,std::size_t out,std::size_t index,
-                       std::shared_ptr<const DjiOq101Main10DmaBufInput> following={}) {
+                       std::shared_ptr<const DjiOq101Main10DmaBufInput> following={},
+                       std::shared_ptr<const DjiOq101Main10DmaBufInput> followingSecond={}) {
             auto tick=Clock::now();
             if(asyncGpu){
-                auto result=take(stitcher.submitDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following)));
+                auto result=take(stitcher.submitDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following),std::move(followingSecond)));
                 outputs[out].completion=std::move(result.completion);
                 if(!directInput)inputs[in].completion=outputs[out].completion;
                 recordTransfers(result.diagnostics);
             } else if(aiLookahead)
-                recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following))).diagnostics);
+                recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba,std::move(following),std::move(followingSecond))).diagnostics);
             else
                 recordTransfers(take(stitcher.processDmaBufFrame(index,inputs[in].images[0],inputs[in].images[1],outputs[out].rgba)).diagnostics);
             if(directInput)inputs[in].images={};
@@ -356,17 +362,17 @@ int main(int argc, char** argv) try {
                     }
                 }catch(...){fail();}});
                 // The SDK owns GPU/NN overlap; frame submission and temporal
-                // state remain ordered on this thread. Holding both Jobs keeps
-                // each input slot unavailable to the decoder until that frame's
-                // stitch call returns, including the prefetched next frame.
+                // state remain ordered on this thread. Retained Jobs keep all
+                // announced input slots unavailable to the decoder until their
+                // stitch calls return. Two-frame lookahead still uses three slots.
                 std::size_t expected=0;
                 auto current=prepared.pop();
+                std::optional<Job> following,followingSecond;
                 while(current) {
                     if(current->index!=expected++)throw std::runtime_error("Stitch frame ordering mismatch");
-                    std::optional<Job> following;
-                    std::shared_ptr<const DjiOq101Main10DmaBufInput> lookahead;
+                    std::shared_ptr<const DjiOq101Main10DmaBufInput> lookahead,lookaheadSecond;
                     if(aiLookahead&&current->index+1<limit){
-                        following=prepared.pop();
+                        if(!following)following=prepared.pop();
                         if(!following)throw std::runtime_error("Decoded queue ended before the next AI frame");
                         if(following->index!=current->index+1)
                             throw std::runtime_error("AI lookahead frame ordering mismatch");
@@ -376,12 +382,23 @@ int main(int argc, char** argv) try {
                         owned->master=inputs[following->slot].images[1];
                         lookahead=std::move(owned);
                     }
+                    if(deepAiLookahead&&current->index+2<limit){
+                        followingSecond=prepared.pop();
+                        if(!followingSecond || followingSecond->index!=current->index+2)
+                            throw std::runtime_error("Second AI lookahead frame ordering mismatch");
+                        auto owned=std::make_shared<DjiOq101Main10DmaBufInput>();
+                        owned->frame_index=followingSecond->index;
+                        owned->slave=inputs[followingSecond->slot].images[0];
+                        owned->master=inputs[followingSecond->slot].images[1];
+                        lookaheadSecond=std::move(owned);
+                    }
                     auto out=freeOutput.pop();if(!out)break;
                     // nullptr on the last frame flushes the SDK's lookahead;
                     // serial/diagnostic mode calls the original four-arg API.
-                    stitch(current->slot,*out,current->index,std::move(lookahead));
+                    stitch(current->slot,*out,current->index,std::move(lookahead),std::move(lookaheadSecond));
                     if(!freeInput.push(current->slot) || !rendered.push({*out,current->index}))break;
-                    current=aiLookahead?following:prepared.pop();
+                    if(aiLookahead){current=following;following=followingSecond;followingSecond.reset();}
+                    else current=prepared.pop();
                 }
                 rendered.close();
             }catch(...){fail();}

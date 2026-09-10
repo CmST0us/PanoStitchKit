@@ -206,8 +206,21 @@ The actual 455-frame AFBC export retained the previous output hash. Interleaved
 full exports averaged **10.922 seconds** with regular input and **11.078 seconds**
 with GPU-written input; the 9.1-second source is still slower than realtime.
 
+Those measurements used one-frame lookahead. Optional
+`PSK_DMA_AI_LOOKAHEAD=2` prepares N+2 during N's CPU compensation while retaining
+the existing three input slots and ordered inference. With GPU input and
+`PSK_CPST_BIG_CPU=1`, a later interleaved full-export comparison averaged
+**10.672 seconds** versus **10.911 seconds** for the original configuration;
+the TUI took **10.908 seconds**, with identical output hashes. Realtime is still
+unmet. Two-frame lookahead with regular input was slower, so it remains opt-in.
+The optional CPU preference selects the highest reported `cpu_capacity` only
+within the worker's existing allowed mask, restores that mask afterward and
+falls back unchanged when topology/affinity is unavailable. Its independent
+whole-export benefit is not established; it defaults off.
+
 ```sh
 PSK_RKNN_GPU_INPUT=1 PSK_RKNN_NATIVE_INPUT=0 \
+  PSK_DMA_AI_LOOKAHEAD=2 PSK_CPST_BIG_CPU=1 \
   PSK_DMA_DIRECT_MESH=1 PSK_GLES_EDGE_STATISTICS=1 PSK_GLES_ORDINARY_STATISTICS=1 \
   python3 examples/stitch-tui/stitch.py /home/flange/test.OSV output.mp4 \
   --dma-buf --dma-input afbc --async-gpu \

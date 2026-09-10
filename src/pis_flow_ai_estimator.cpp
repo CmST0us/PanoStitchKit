@@ -7,6 +7,7 @@
 #include "internal/serial_worker.hpp"
 #include "internal/ai_gpu_overlap.hpp"
 #include "internal/ai_prepare_gpu.hpp"
+#include "internal/high_capacity_cpu_scope.hpp"
 #if defined(PANOSTITCHKIT_DIAGNOSTIC_ESTIMATOR_TRACE)
 #include <iostream>
 namespace {
@@ -273,6 +274,8 @@ Result<DjiAiStitchedComputeOverlap> DjiAiOverlapStitcher::renderEstimateWhilePre
   edge_statistics=std::move(prepared.value().edge_statistics),
   ordinary_statistics=std::move(prepared.value().ordinary_statistics),use_lsc]() mutable
   -> Result<AnalyzedCompensation> {
+   const char* prefer_big=std::getenv("PSK_CPST_BIG_CPU");
+   internal::HighCapacityCpuScope affinity(prefer_big && std::strcmp(prefer_big,"1")==0);
    internal::ScopedGpuImageProcessing fast;
    internal::StageProfile profile;
    auto frame=candidate.processStatisticsForRender(statistics[0].view(),statistics[1].view(),use_lsc,

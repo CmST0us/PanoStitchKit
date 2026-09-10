@@ -161,11 +161,12 @@ void checkTransfers(const DjiOq101Main10FrameDiagnostics& diagnostics) {
     }
 }
 DjiOq101Main10FrameDiagnostics process(DjiOq101Main10Stitcher& stitcher,const Fixture& fixture,
-    std::size_t index,std::shared_ptr<const DjiOq101Main10DmaBufInput> next={}) {
+    std::size_t index,std::shared_ptr<const DjiOq101Main10DmaBufInput> next={},
+    std::shared_ptr<const DjiOq101Main10DmaBufInput> second={}) {
     const auto& frame=fixture.frames.at(index);
     auto result=take(fixture.asynchronous
-        ?stitcher.submitDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next))
-        :stitcher.processDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next)));
+        ?stitcher.submitDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next),std::move(second))
+        :stitcher.processDmaBufFrame(index,frame.slave,frame.master,fixture.output,std::move(next),std::move(second)));
     require(bool(result.completion)==fixture.asynchronous,"Unexpected DMA completion mode");
     if(result.completion)check(result.completion->wait());
     require(result.diagnostics.frame_index==index && stitcher.nextFrameIndex()==index+1 &&
@@ -244,6 +245,84 @@ int main(int argc,char** argv) try {
     if(!residentImagesEnabled())require(first.pano_bgra8_readback_count || second.pano_bgra8_readback_count ||
         last.pano_bgra8_readback_count,"Legacy three-frame route never reported its Pano readback");
     std::cout<<"passed=three_frames_and_announcement_snapshot\n";
+    if(residentImagesEnabled()) {
+        const auto announcement=[&](std::size_t index){return std::make_shared<DjiOq101Main10DmaBufInput>(fixture.frames[index]);};
+        stitcher.reset();initialize(stitcher,fixture);
+        auto first_next=announcement(1),second_next=announcement(2);
+        const auto deep_first=process(stitcher,fixture,0,first_next,second_next);
+        second_next->frame_index=0;++second_next->slave.size_bytes;
+        const auto deep_second=process(stitcher,fixture,1,announcement(2));
+        const auto deep_last=process(stitcher,fixture,2);
+        require(deep_first.flow_min==first.flow_min && deep_first.flow_max==first.flow_max &&
+                deep_second.flow_min==second.flow_min && deep_second.flow_max==second.flow_max &&
+                deep_last.flow_min==last.flow_min && deep_last.flow_max==last.flow_max,
+                "Two-frame lookahead changed ordered flow diagnostics");
+        std::cout<<"passed=two_frame_order_snapshot_and_drain\n";
+        for(unsigned kind=0;kind<3;++kind){
+            stitcher.reset();initialize(stitcher,fixture);
+            auto following=announcement(1),far=announcement(2);
+            if(kind==0)following.reset();
+            if(kind==1)far->frame_index=1;
+            if(kind==2)far->slave.size_bytes=0;
+            auto rejected=stitcher.processDmaBufFrame(0,fixture.frames[0].slave,fixture.frames[0].master,
+                fixture.output,following,far);
+            require(!rejected && rejected.status().code==ErrorCode::invalid_argument &&
+                stitcher.state()==DjiOq101Main10StitcherState::execution_failed && stitcher.nextFrameIndex()==0,
+                "Invalid second announcement was accepted");
+        }
+        for(unsigned kind=0;kind<3;++kind){
+            stitcher.reset();initialize(stitcher,fixture);
+            process(stitcher,fixture,0,announcement(1),announcement(2));
+            auto repeated=announcement(2);
+            if(kind==0)repeated.reset();
+            if(kind==1)++repeated->slave.size_bytes;
+            if(kind==2)repeated->master.lease=differentOwner(repeated->master.lease);
+            auto rejected=stitcher.processDmaBufFrame(1,fixture.frames[1].slave,fixture.frames[1].master,
+                fixture.output,repeated);
+            require(!rejected && rejected.status().code==ErrorCode::invalid_argument &&
+                stitcher.state()==DjiOq101Main10StitcherState::execution_failed && stitcher.nextFrameIndex()==1,
+                "Changed or missing repeated second announcement was accepted");
+        }
+        std::cout<<"passed=two_frame_rejects_invalid_and_changed_announcements\n";
+        {
+            stitcher.reset();initialize(stitcher,fixture);
+            auto near=tracked(fixture.frames[1]),far=tracked(fixture.frames[2]);
+            process(stitcher,fixture,0,near.input,far.input);
+            auto consumed=*near.input;near.input.reset();far.input.reset();
+            auto failed=stitcher.processDmaBufFrame(1,consumed.slave,consumed.master,fixture.output);
+            require(!failed && stitcher.state()==DjiOq101Main10StitcherState::execution_failed,
+                    "Missing repeated announcement did not fail the clip");
+            consumed={};
+            checkReleased(near,"Two-frame failed call near input");
+            checkReleased(far,"Two-frame failed call far input");
+        }
+        {
+            stitcher.reset();initialize(stitcher,fixture);
+            auto far=announcement(2);far->slave.fd=std::numeric_limits<int>::max();
+            check(far->slave.validate());
+            auto failed=stitcher.processDmaBufFrame(0,fixture.frames[0].slave,fixture.frames[0].master,
+                fixture.output,announcement(1),far);
+            require(!failed && stitcher.state()==DjiOq101Main10StitcherState::execution_failed &&
+                    stitcher.nextFrameIndex()==0,"Second-frame GPU preparation failure committed a frame");
+        }
+        std::cout<<"passed=two_frame_error_joins_pending_and_discards_compensation\n";
+        for(bool destroy:{false,true}){
+            auto near=tracked(fixture.frames[1]),far=tracked(fixture.frames[2]);
+            auto pending=std::make_unique<DjiOq101Main10Stitcher>();initialize(*pending,fixture);
+            auto result=take(pending->submitDmaBufFrame(0,fixture.frames[0].slave,fixture.frames[0].master,
+                fixture.output,near.input,far.input));
+            near.input.reset();far.input.reset();
+            if(destroy)pending.reset();else pending->reset();
+            check(result.completion->wait());result.completion.reset();
+            checkReleased(near,"Two-frame reset/destruction near input");
+            checkReleased(far,"Two-frame reset/destruction far input");
+        }
+        stitcher.reset();initialize(stitcher,fixture);
+        const auto replay=process(stitcher,fixture,0,announcement(1),announcement(2));
+        require(replay.flow_min==first.flow_min && replay.flow_max==first.flow_max,"Two-frame reset replay changed flow");
+        stitcher.reset();
+        std::cout<<"passed=two_frame_pending_reset_destroy_and_replay\n";
+    }
     for(unsigned kind=0;kind<(afbc?4U:3U);++kind) {
         stitcher.reset();initialize(stitcher,fixture);
         process(stitcher,fixture,0,std::make_shared<DjiOq101Main10DmaBufInput>(fixture.frames[1]));
