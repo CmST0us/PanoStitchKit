@@ -208,6 +208,8 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/sun_glare.cpp",
     "src/eis_mesh.cpp":
         "plugins/recipes/studio1211/src/pano_mesh.cpp",
+    "src/exposure.cpp":
+        "plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp",
     "src/compensation_color_portable.cpp":
         "platforms/providers/host/src/color_statistics.cpp",
     "src/compensation_histogram_portable.cpp":
@@ -232,9 +234,6 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                  "平滑、插值、展开、区域分类）→ "
                                  "plugins/recipes/studio1211；需要图像视图的"
                                  "逐像素入口待迁",
-    "src/exposure.cpp": "颜色转换、求解权重、增益求解与亮度边界 → "
-                        "plugins/recipes/studio1211；直方图前置、块分析与"
-                        "时域后处理待迁",
     "src/pis_flow_ai_temporal_portable.cpp": "CPU 的 5x5 可分离滤波、边界接合"
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"

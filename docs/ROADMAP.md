@@ -179,6 +179,7 @@ tools/dev/check-boundaries.sh --rule no-vendor-headers
 | `src/video_metadata.cpp` 的组装入口（**该文件至此全部迁完**） | `pano::cameras::dji::parseVideoMetadata` | 整份文件走一遍与旧的 `parseDjiVideoMetadata` 比**全部字段**：机型、轨道数与序号、样本数、片段常量、两路标定、镜头模型、EIS 修正后的 ITD，以及逐帧的 IMU/曝光/温度记录。覆盖单样本、双样本、带标定、结构推断与非元数据轨道五种；卷帘切片的两个工厂在 2×4 种模式组合上与旧的逐字段比对 ✅ |
 | `src/sun_glare.cpp`（1,758 行，整文件） | `pano::platforms::host` 眩光通道 | 三张输出图像逐字节比较，不设容差。覆盖 AI / 非 AI / low-level 三条路径 × rgba/bgra × 有无高光；另有双方都必须拒绝的几何，以及几何锁定与 reset 的行为。用例断言输出**不等于**输入——求解器不动时比较是恒真的 ✅ |
 | `src/eis_mesh.cpp`（1,944 行，整文件） | `pano::recipes::studio1211` 全景网格 | 59 组对照，覆盖全部公开入口：remap 解码、四种静态网格（两种采样步长 × 经度偏移 × CSV/CSV2）、两种 CPU 网格、padding 表与遮罩文件名、相机参数转换、三张角度表逐位、温度滤波 8 步（含首帧、DirectionLock 窗口内外、补偿关闭、无效温度）、两种相机模型 × 四种 pano lens type 的射线与网格，以及 rolling 三档分派**连续跑三帧**——level 2 的缓存行为只比一次调用发现不了 ✅ |
+| `src/exposure.cpp` 的块级增益场（**该文件至此全部迁完**，3,092 行） | `pano::recipes::studio1211` exposure_field | 这条链跨帧有状态——时域平滑要读上一帧的直方图与块状态，只比单帧会放过所有与历史有关的错误。对照**连续跑 9 帧**，每帧比较全部中间产物：直方图前置、块分析、逐列统计、块聚合、初始增益、后处理链输出的增益场、以及补偿后的两张图像。曝光比刻意拉到 1.25~1.4——差得太小时求解器解出单位增益，整条链的比较会退化成恒真，用例另外断言至少一帧真的改动了像素 ✅ |
 
 `pis_flow_ai_portable.cpp` / `pis_flow_ai_temporal_portable.cpp` / `compensation_*_portable.cpp` / `edge_*_portable.cpp` / `mps_gaussian_portable.cpp` 仍待迁；补齐当前只有 GPU 实现的阶段的 CPU 版本；软件 codec 路径接通。
 数值约束原样保留：`-ffp-contract=off` 的五个源文件属性必须随文件迁移（现在挂在 `cmake/Library.cmake`，迁移后属于对应算法 target）。五个全部迁入 `platforms/providers/host`（`edge_light_portable.cpp` 迁的是两个收集器，编排入口 `analyzeEdgeImagesPortable` 留在原处——它的两条路由由环境变量选择，属于诊断编排而不是数值核）。`edge_mask_portable.cpp` 一并迁入。

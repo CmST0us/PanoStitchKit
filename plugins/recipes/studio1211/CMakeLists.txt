@@ -10,6 +10,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/edge_compensation.cpp
     src/eis_rotation.cpp
     src/exposure.cpp
+    src/exposure_field.cpp
     src/multiband_weights.cpp
     src/pano_mesh.cpp
     src/projection.cpp
