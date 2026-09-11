@@ -56,7 +56,7 @@ int main() {
         return 1;
     }
     rk::MetalResourceCache cache(context.runtime(), context.device());
-    rk::NativeBgraPool pool(context);
+    rk::NativeTexturePool pool(context, rk::NativePixelFormat::bgra8Unorm);
     rk::NativeTransferCounters counters;
 
     // ---- 逐字节对照 ----
@@ -99,7 +99,7 @@ int main() {
         check(legacyRead.ok(), tag + "：旧实现读回成功");
         if (!legacyRead.ok()) continue;
 
-        auto migratedUploaded = rk::uploadNativeBgra(context, cache, pool, source,
+        auto migratedUploaded = rk::uploadNativeFrame(context, cache, pool, source,
                                                      width, height, stride, counters);
         check(static_cast<bool>(migratedUploaded), tag + "：新实现上传成功");
         if (!migratedUploaded) {
@@ -109,7 +109,7 @@ int main() {
         }
         const std::size_t readStride = width * 4U;
         std::vector<std::uint8_t> migratedRead(readStride * height, 0x5AU);
-        auto status = rk::readBackNativeBgra(context, cache, migratedUploaded.value(),
+        auto status = rk::readBackNativeFrame(context, cache, migratedUploaded.value(),
                                              migratedRead, readStride, counters);
         check(static_cast<bool>(status), tag + "：新实现读回成功");
         if (!status) continue;
@@ -144,7 +144,7 @@ int main() {
         check(!fresh.setNativeBgraPoolCapacity(5).ok(), "旧实现拒绝容量 5");
     }
     {
-        rk::NativeBgraPool fresh(context);
+        rk::NativeTexturePool fresh(context, rk::NativePixelFormat::bgra8Unorm);
         check(fresh.capacity() == 3U, "新实现的默认容量同为三槽");
         check(static_cast<bool>(fresh.setCapacity(4)), "新实现接受容量 4");
         // 旧实现只接受 {3,4}，新实现有意放宽——见 native_frame.hpp 的说明。
@@ -153,7 +153,7 @@ int main() {
     }
     {
         // 失败闭合：默认三槽，全部持有时第四次必须失败。
-        rk::NativeBgraPool bounded(context);
+        rk::NativeTexturePool bounded(context, rk::NativePixelFormat::bgra8Unorm);
         auto a = bounded.acquire(32, 32);
         auto b = bounded.acquire(32, 32);
         auto c = bounded.acquire(32, 32);

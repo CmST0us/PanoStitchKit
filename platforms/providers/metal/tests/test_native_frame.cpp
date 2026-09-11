@@ -17,6 +17,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <algorithm>
 #include <random>
 #include <string>
 #include <vector>
@@ -41,7 +42,7 @@ std::uint8_t pattern(std::size_t x, std::size_t y, std::size_t channel) {
 void testPoolWithoutContext() {
     std::printf("未初始化的上下文\n");
     MetalContext context;
-    NativeBgraPool pool(context);
+    NativeTexturePool pool(context, NativePixelFormat::bgra8Unorm);
     check(!pool.acquire(16, 16), "上下文未就绪时取槽被拒绝");
     check(pool.slotCount() == 0, "被拒绝的调用没有创建槽");
     check(static_cast<bool>(pool.setCapacity(4)), "还没取过槽时可以改容量");
@@ -52,7 +53,7 @@ void testPoolWithoutContext() {
 
 void testPoolSemantics(MetalContext& context) {
     std::printf("有界池的语义\n");
-    NativeBgraPool pool(context);
+    NativeTexturePool pool(context, NativePixelFormat::bgra8Unorm);
     check(pool.capacity() == 3, "默认容量是三个槽");
 
     auto first = pool.acquire(64, 32);
@@ -79,7 +80,7 @@ void testPoolSemantics(MetalContext& context) {
 
     // 释放一张之后，那个槽才回到池里。
     void* freedTexture = second ? second.value().texture() : nullptr;
-    second = pano::Result<NativeBgraFrame>(NativeBgraFrame{});
+    second = pano::Result<NativeFrame>(NativeFrame{});
     check(pool.inUseCount() == 2, "释放之后正在使用的数量减一");
     auto reused = pool.acquire(64, 32);
     check(static_cast<bool>(reused), "释放之后能再取到");
@@ -88,7 +89,7 @@ void testPoolSemantics(MetalContext& context) {
     check(pool.slotCount() == 3, "复用没有新建槽");
 
     // 换尺寸：同一个槽会重建纹理。
-    reused = pano::Result<NativeBgraFrame>(NativeBgraFrame{});
+    reused = pano::Result<NativeFrame>(NativeFrame{});
     auto resized = pool.acquire(48, 24);
     check(static_cast<bool>(resized), "换尺寸后仍能取到");
     check(resized && resized.value().width() == 48 && resized.value().height() == 24,
@@ -101,7 +102,7 @@ void testPoolSemantics(MetalContext& context) {
 void testRoundTrip(MetalContext& context) {
     std::printf("上传与读回\n");
     MetalResourceCache cache(context.runtime(), context.device());
-    NativeBgraPool pool(context);
+    NativeTexturePool pool(context, NativePixelFormat::bgra8Unorm);
     NativeTransferCounters counters;
 
     // 宽度取 50：行长 200 字节，会被补齐到设备要求的对齐（至少 256）。
@@ -123,7 +124,7 @@ void testRoundTrip(MetalContext& context) {
                 }
             }
         }
-        auto uploaded = uploadNativeBgra(context, cache, pool, source, width, height,
+        auto uploaded = uploadNativeFrame(context, cache, pool, source, width, height,
                                          sourceStride, counters);
         if (!uploaded) {
             check(false, tag + "：上传成功");
@@ -132,7 +133,7 @@ void testRoundTrip(MetalContext& context) {
         }
         const std::size_t readStride = width * 4U + 11U;
         std::vector<std::uint8_t> readBack(readStride * height, 0x5AU);
-        if (auto status = readBackNativeBgra(context, cache, uploaded.value(),
+        if (auto status = readBackNativeFrame(context, cache, uploaded.value(),
                                              readBack, readStride, counters);
             !status) {
             check(false, tag + "：读回成功");
@@ -171,16 +172,93 @@ void testRoundTrip(MetalContext& context) {
 
     // 拒绝路径
     std::vector<std::uint8_t> tiny(16, 0);
-    check(!uploadNativeBgra(context, cache, pool, tiny, 64, 64, 256, counters),
+    check(!uploadNativeFrame(context, cache, pool, tiny, 64, 64, 256, counters),
           "源缓冲装不下声明的尺寸时被拒绝");
     auto frame = pool.acquire(8, 8);
     if (frame) {
         std::vector<std::uint8_t> small(8 * 4 * 8 - 1, 0);
-        check(!readBackNativeBgra(context, cache, frame.value(), small, 32, counters),
+        check(!readBackNativeFrame(context, cache, frame.value(), small, 32, counters),
               "目标缓冲装不下时被拒绝");
     }
-    check(!readBackNativeBgra(context, cache, NativeBgraFrame{}, tiny, 4, counters),
+    check(!readBackNativeFrame(context, cache, NativeFrame{}, tiny, 4, counters),
           "无效的 frame 被拒绝");
+}
+
+void testRgba16Float(MetalContext& context) {
+    std::printf("RGBA16Float 走同一个池\n");
+    MetalResourceCache cache(context.runtime(), context.device());
+    NativeTexturePool pool(context, NativePixelFormat::rgba16Float);
+    NativeTransferCounters counters;
+
+    check(pool.capacity() == 2, "RGBA16Float 的默认容量是两槽，与 BGRA 的三槽不同");
+    check(bytesPerPixel(NativePixelFormat::rgba16Float) == 8 &&
+              bytesPerPixel(NativePixelFormat::bgra8Unorm) == 4,
+          "两种格式的每像素字节数不同");
+
+    const std::size_t width = 37;
+    const std::size_t height = 21;
+    const std::size_t rowBytes = width * 8U;
+    const std::size_t sourceStride = rowBytes + 19U;
+    std::vector<std::uint8_t> source(sourceStride * height, 0xA5U);
+    for (std::size_t y = 0; y < height; ++y) {
+        for (std::size_t at = 0; at < rowBytes; ++at) {
+            source[y * sourceStride + at] =
+                static_cast<std::uint8_t>((y * 251U + at * 37U + 5U) & 0xFFU);
+        }
+    }
+    auto uploaded = uploadNativeFrame(context, cache, pool, source, width, height,
+                                      sourceStride, counters);
+    check(static_cast<bool>(uploaded), "RGBA16Float 上传成功");
+    if (!uploaded) {
+        std::printf("      %s\n", std::move(uploaded).error().message().c_str());
+        return;
+    }
+    check(uploaded.value().format() == NativePixelFormat::rgba16Float,
+          "取回的 frame 带着池的格式");
+
+    const std::size_t readStride = rowBytes + 7U;
+    std::vector<std::uint8_t> readBack(readStride * height, 0x5AU);
+    auto status = readBackNativeFrame(context, cache, uploaded.value(), readBack,
+                                      readStride, counters);
+    check(static_cast<bool>(status), "RGBA16Float 读回成功");
+    if (!status) {
+        std::printf("      %s\n", std::move(status).error().message().c_str());
+        return;
+    }
+    bool identical = true;
+    for (std::size_t y = 0; y < height && identical; ++y) {
+        identical = std::equal(readBack.begin() + std::ptrdiff_t(y * readStride),
+                               readBack.begin() + std::ptrdiff_t(y * readStride + rowBytes),
+                               source.begin() + std::ptrdiff_t(y * sourceStride));
+    }
+    check(identical, "RGBA16Float 上传再读回逐字节相同");
+
+    // 计数按格式分开记：算进 BGRA 那一栏就看不出带宽去了哪里。
+    check(counters.rgba16FloatUploads == 1 && counters.rgba16FloatReadbacks == 1,
+          "计数记在 RGBA16Float 那一栏");
+    check(counters.bgraUploads == 0 && counters.bgraReadbacks == 0,
+          "没有误记到 BGRA 那一栏");
+
+    // 每像素字节数用错时的判别力：8 bpp 的一行是 4 bpp 的两倍长。
+    check(rowBytes == width * 8U && rowBytes != width * 4U,
+          "两种每像素字节数在这个宽度上可区分");
+
+    // 两种格式各用一个 staging 槽。共用一个槽也**能出正确结果**（缓冲够大就复用、
+    // 不缩小），所以没有"结果不对"的断言能抓住它——能观测的是缓存里的槽数。
+    // 分开是内存占用的考虑：共用时 4 bpp 那条会一直占着 8 bpp 撑出来的那块。
+    NativeTexturePool bgra(context, NativePixelFormat::bgra8Unorm);
+    const std::size_t narrowStride = width * 4U;
+    std::vector<std::uint8_t> narrow(narrowStride * height, 0x33U);
+    auto small = uploadNativeFrame(context, cache, bgra, narrow, width, height,
+                                   narrowStride, counters);
+    check(static_cast<bool>(small), "同一个缓存上也能跑 BGRA");
+    if (small) {
+        std::vector<std::uint8_t> out(narrowStride * height, 0);
+        (void)readBackNativeFrame(context, cache, small.value(), out, narrowStride,
+                                  counters);
+    }
+    check(cache.bufferCount() == 4,
+          "两种格式的上传与读回各占一个 staging 槽，共四个");
 }
 
 }  // namespace
@@ -198,6 +276,7 @@ int main() {
 
     testPoolSemantics(context);
     testRoundTrip(context);
+    testRgba16Float(context);
 
     std::printf("\n%s\n", failures == 0 ? "全部通过" : "有失败项");
     return failures == 0 ? 0 : 1;

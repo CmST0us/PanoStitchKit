@@ -1,6 +1,11 @@
 #pragma once
 
-// GPU 侧的 BGRA8Unorm 帧、它的有界池，以及与 host 之间的搬运。
+// GPU 侧的原生纹理帧、它的有界池，以及与 host 之间的搬运。
+//
+// 池按**像素格式**参数化，不是每种格式抄一份。旧实现有两个结构完全相同的池
+// （BGRA8Unorm 三槽、RGBA16Float 两槽），连空闲判定与失败闭合的逻辑都逐字重复
+// ——那正是 GLES 侧 `transfer.hpp` 抬头说的老毛病：每个 operation 各写一遍同样
+// 的搬运代码。这里只有一份。
 //
 // ## 池为什么是有界的，以及为什么槽满时失败
 //
@@ -49,33 +54,50 @@
 
 namespace pano::platforms::metal {
 
-// 池里的一张 BGRA8Unorm 纹理。持有 lease；析构后槽才可能被回收。
-class NativeBgraFrame {
+// 池支持的像素格式。取值就是 MTLPixelFormat 的枚举值。
+enum class NativePixelFormat : std::size_t {
+    bgra8Unorm = 80,
+    rgba16Float = 115,
+};
+
+// 每像素字节数。搬运的行长由它决定，取错了整行错位。
+constexpr std::size_t bytesPerPixel(NativePixelFormat format) noexcept {
+    return format == NativePixelFormat::rgba16Float ? 8U : 4U;
+}
+
+// 池里的一张纹理。持有 lease；析构后槽才可能被回收。
+class NativeFrame {
 public:
-    NativeBgraFrame() = default;
+    NativeFrame() = default;
 
     void* texture() const noexcept { return texture_; }
     std::size_t width() const noexcept { return width_; }
     std::size_t height() const noexcept { return height_; }
+    NativePixelFormat format() const noexcept { return format_; }
     bool valid() const noexcept { return texture_ != nullptr && lease_ != nullptr; }
 
 private:
-    friend class NativeBgraPool;
+    friend class NativeTexturePool;
     void* texture_ = nullptr;
     std::size_t width_ = 0;
     std::size_t height_ = 0;
+    NativePixelFormat format_ = NativePixelFormat::bgra8Unorm;
     std::shared_ptr<void> lease_;
 };
 
-class NativeBgraPool {
+class NativeTexturePool {
 public:
     // 不持有上下文，只引用它。上下文的生存期覆盖池。
-    explicit NativeBgraPool(MetalContext& context) noexcept;
-    ~NativeBgraPool();
-    NativeBgraPool(NativeBgraPool&&) noexcept;
-    NativeBgraPool& operator=(NativeBgraPool&&) noexcept;
-    NativeBgraPool(const NativeBgraPool&) = delete;
-    NativeBgraPool& operator=(const NativeBgraPool&) = delete;
+    //
+    // 默认容量随格式：BGRA8Unorm 三槽、RGBA16Float 两槽，与旧实现的两个池一致。
+    NativeTexturePool(MetalContext& context, NativePixelFormat format) noexcept;
+    ~NativeTexturePool();
+    NativeTexturePool(NativeTexturePool&&) noexcept;
+    NativeTexturePool& operator=(NativeTexturePool&&) noexcept;
+    NativeTexturePool(const NativeTexturePool&) = delete;
+    NativeTexturePool& operator=(const NativeTexturePool&) = delete;
+
+    NativePixelFormat format() const noexcept;
 
     // 容量**只能在取出第一张之前**设定。中途改容量会让"槽满"的含义在一次运行
     // 里前后不同，那种时序相关的错误极难复现。
@@ -95,7 +117,7 @@ public:
 
     // 取一张**未初始化**的纹理。尺寸相同的空闲槽优先复用；没有相同尺寸时复用
     // 任一空闲槽并重建纹理；全部占用且已达容量时返回 outOfBounds。
-    Result<NativeBgraFrame> acquire(std::size_t width, std::size_t height);
+    Result<NativeFrame> acquire(std::size_t width, std::size_t height);
 
     // 释放全部槽。仍被持有的 frame 之后会变成悬垂——只在上下文销毁前调用。
     void clear() noexcept;
@@ -105,27 +127,30 @@ private:
     std::unique_ptr<State> state_;
 };
 
-// 传输计数。两个方向分开记：一次多余的读回与一次多余的上传在性能上的含义
-// 不同，合并成一个数字就看不出是哪边。
+// 传输计数。两个方向、两种格式分开记：一次多余的读回与一次多余的上传在性能上的
+// 含义不同，合并成一个数字就看不出是哪边；两种格式的单帧字节数差一倍，混在一起
+// 也看不出带宽去了哪里。
 struct NativeTransferCounters {
     std::size_t bgraReadbacks = 0;
     std::size_t bgraUploads = 0;
+    std::size_t rgba16FloatReadbacks = 0;
+    std::size_t rgba16FloatUploads = 0;
 };
 
-// 把纹理按 BGRA8 读回调用方给的缓冲。
-Status readBackNativeBgra(MetalContext& context, MetalResourceCache& cache,
-                          const NativeBgraFrame& frame,
-                          std::span<std::uint8_t> destination,
-                          std::size_t destinationRowStride,
-                          NativeTransferCounters& counters);
+// 把纹理按它自己的格式读回调用方给的缓冲。行长是 width * bytesPerPixel(format)。
+Status readBackNativeFrame(MetalContext& context, MetalResourceCache& cache,
+                           const NativeFrame& frame,
+                           std::span<std::uint8_t> destination,
+                           std::size_t destinationRowStride,
+                           NativeTransferCounters& counters);
 
-// 把 host 的 BGRA8 上传成池里的一张纹理。
-Result<NativeBgraFrame> uploadNativeBgra(MetalContext& context,
-                                         MetalResourceCache& cache,
-                                         NativeBgraPool& pool,
-                                         std::span<const std::uint8_t> source,
-                                         std::size_t width, std::size_t height,
-                                         std::size_t sourceRowStride,
-                                         NativeTransferCounters& counters);
+// 把 host 字节上传成池里的一张纹理。源的格式必须与池的格式一致。
+Result<NativeFrame> uploadNativeFrame(MetalContext& context,
+                                      MetalResourceCache& cache,
+                                      NativeTexturePool& pool,
+                                      std::span<const std::uint8_t> source,
+                                      std::size_t width, std::size_t height,
+                                      std::size_t sourceRowStride,
+                                      NativeTransferCounters& counters);
 
 }  // namespace pano::platforms::metal
