@@ -35,7 +35,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_gles_global_rotation, migration_gles_p010, migration_metal_global_rotation, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
+| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_gles_global_rotation, migration_gles_p010, migration_gles_pano_rect, migration_metal_global_rotation, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
 | `image.hpp` | 130 | ✓ | — |
 | `status.hpp` | 77 | ✓ | — |
 
@@ -111,9 +111,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `gpu_compute_gles.cpp` | 3343 | ✓ | — |
-| `gpu_compute.cpp` | 513 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation, migration_gles_p010 |
+| `gpu_compute.cpp` | 513 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation, migration_gles_p010, migration_gles_pano_rect |
 | `ai_overlap_gles.inc` | 330 | — | — |
-| `gpu_compute.hpp` | 238 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation, migration_gles_p010 |
+| `gpu_compute.hpp` | 238 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation, migration_gles_p010, migration_gles_pano_rect |
 | `gpu_stage_validation.cpp` | 235 | ✓ | — |
 | `ai_readback_gles.inc` | 199 | — | — |
 | `gles_ordinary_statistics.hpp` | 169 | ✓ | — |
@@ -263,13 +263,13 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `eis_mesh.cpp` | 1945 | ✓ | gpu_compute, migration_pano_mesh, migration_pano_rect |
-| `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_pano_rect, rgba16_float_path |
+| `eis_mesh.cpp` | 1945 | ✓ | gpu_compute, migration_gles_pano_rect, migration_pano_mesh, migration_pano_rect |
+| `pano_rect.cpp` | 1529 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_gles_pano_rect, migration_pano_rect, rgba16_float_path |
 | `eis.cpp` | 1068 | ✓ | migration_eis, migration_slice_sampling |
 | `eis_global_render.cpp` | 466 | ✓ | eis_global_render, gpu_compute, metal_gpu, rgba16_float_path |
-| `eis_mesh.hpp` | 438 | ✓ | gpu_compute, migration_pano_mesh, migration_pano_rect |
+| `eis_mesh.hpp` | 438 | ✓ | gpu_compute, migration_gles_pano_rect, migration_pano_mesh, migration_pano_rect |
 | `eis_rotation.cpp` | 261 | ✓ | migration_eis, migration_eis_rotation |
-| `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_pano_rect, rgba16_float_path |
+| `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_gles_pano_rect, migration_pano_rect, rgba16_float_path |
 | `eis.hpp` | 241 | ✓ | migration_eis, migration_slice_sampling |
 | `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
 | `projection.cpp` | 120 | ✓ | migration_projection |

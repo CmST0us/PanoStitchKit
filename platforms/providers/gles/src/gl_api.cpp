@@ -144,6 +144,16 @@ Status GlApi::load() {
     PANO_GL(glBindImageTexture);
     PANO_GL(glDispatchCompute);
     PANO_GL(glMemoryBarrier);
+    PANO_GL(glGenVertexArrays);
+    PANO_GL(glDeleteVertexArrays);
+    PANO_GL(glBindVertexArray);
+    PANO_GL(glVertexAttribPointer);
+    PANO_GL(glEnableVertexAttribArray);
+    PANO_GL(glDrawArrays);
+    PANO_GL(glDrawElements);
+    PANO_GL(glDisable);
+    PANO_GL(glClearColor);
+    PANO_GL(glClear);
     PANO_GL(glFlush);
     PANO_GL(glFinish);
 

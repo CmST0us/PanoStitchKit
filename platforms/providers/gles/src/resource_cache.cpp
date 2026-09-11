@@ -1,6 +1,8 @@
 #include "pano/platforms/gles/resource_cache.hpp"
 
+#include <algorithm>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 namespace pano::platforms::gles {
@@ -19,6 +21,13 @@ struct GlesResourceCache::State {
     };
 
     std::unordered_map<std::string, TextureEntry> textures;
+    // 遮罩槽的内容快照：上一次上传的样本，以及当时那张纹理的世代号。
+    struct MaskContent {
+        std::vector<std::uint8_t> samples;
+        std::uint64_t generation = 0;
+    };
+    std::unordered_map<std::string, MaskContent> maskContents;
+    std::size_t maskUploads = 0;
     std::unordered_map<std::string, GlUint> framebuffers;
     std::unordered_map<std::string, BufferEntry> buffers;
 
@@ -27,6 +36,7 @@ struct GlesResourceCache::State {
             textures.clear();
             framebuffers.clear();
             buffers.clear();
+            maskContents.clear();
             return;
         }
         for (const auto& entry : textures) {
@@ -41,6 +51,7 @@ struct GlesResourceCache::State {
         textures.clear();
         framebuffers.clear();
         buffers.clear();
+        maskContents.clear();
     }
 };
 
@@ -60,6 +71,9 @@ void GlesResourceCache::clear() noexcept { state_->release(); }
 
 std::size_t GlesResourceCache::textureCount() const noexcept {
     return state_->textures.size();
+}
+std::size_t GlesResourceCache::maskUploadCount() const noexcept {
+    return state_->maskUploads;
 }
 std::size_t GlesResourceCache::framebufferCount() const noexcept {
     return state_->framebuffers.size();
@@ -118,6 +132,52 @@ Result<TextureLease> GlesResourceCache::texture(
     entry.descriptor = descriptor;
     ++entry.generation;
     return TextureLease{object, entry.generation, true};
+}
+
+Result<GlUint> GlesResourceCache::maskTexture(const std::string& slot,
+                                             const CoverageMaskView& mask) {
+    if (Status valid = mask.validate(); !valid) return std::move(valid).error();
+    const GlEnum format = mask.srgbEncoded ? kGlSrgb8Alpha8 : kGlRgba8;
+    auto lease = texture(slot, TextureDescriptor{format, mask.width, mask.height,
+                                                 true});
+    if (!lease) return std::move(lease).error();
+    const GlUint object = lease.value().object;
+
+    auto& content = state_->maskContents[slot];
+    // 两个条件都要满足才跳过：纹理还是上次那张（世代号没变），而且内容一样。
+    // 只看世代号会漏掉"同形状不同内容"，只看内容会漏掉"名字被回收后重建"。
+    const bool sameTexture = content.generation == lease.value().generation;
+    const bool sameContent =
+        content.samples.size() == mask.samples.size() &&
+        std::equal(content.samples.begin(), content.samples.end(),
+                   mask.samples.begin());
+    if (sameTexture && sameContent) return object;
+
+    // 上传前先失效：中途失败时不能把半份内容当成有效快照留下来。
+    content.samples.clear();
+    const GlApi& api = *state_->api;
+    // 产品遮罩只用红通道，但三色通道都写同一个码值、alpha 置满：内部格式是
+    // SRGB8_ALPHA8 时采样会对 RGB 做 EOTF，alpha 不做。
+    std::vector<std::uint8_t> rgba(mask.width * mask.height * 4U);
+    for (std::size_t index = 0; index < mask.samples.size(); ++index) {
+        const std::uint8_t value = mask.samples[index];
+        rgba[index * 4U + 0U] = value;
+        rgba[index * 4U + 1U] = value;
+        rgba[index * 4U + 2U] = value;
+        rgba[index * 4U + 3U] = 255U;
+    }
+    api.glBindTexture(kGlTexture2d, object);
+    api.glPixelStorei(kGlUnpackAlignment, 1);
+    api.glTexSubImage2D(kGlTexture2d, 0, 0, 0, static_cast<GlSizei>(mask.width),
+                        static_cast<GlSizei>(mask.height), kGlRgba,
+                        kGlUnsignedByte, rgba.data());
+    if (Status ok = checkGlError(api, "上传覆盖遮罩"); !ok) {
+        return std::move(ok).error();
+    }
+    content.samples.assign(mask.samples.begin(), mask.samples.end());
+    content.generation = lease.value().generation;
+    ++state_->maskUploads;
+    return object;
 }
 
 Result<GlUint> GlesResourceCache::framebuffer(const std::string& slot) {

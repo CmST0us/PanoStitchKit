@@ -9,7 +9,10 @@
 
 #include <cstddef>
 
+#include <span>
+
 #include "pano/contracts/image16.hpp"
+#include "pano/contracts/warp_mesh.hpp"
 #include "pano/core/result.hpp"
 #include "pano/platforms/gles/resource_cache.hpp"
 
@@ -27,5 +30,17 @@ Result<Rgba16FloatBuffer> readBackRgba16Float(const GlApi& api,
                                               GlUint framebuffer, GlUint texture,
                                               std::size_t width,
                                               std::size_t height, bool flipRows);
+
+// 把纹理按 BGRA8 读回调用方给的缓冲。
+//
+// 不返回拥有内存的图像类型：流水线里这些纹理本该留在 GPU 上，读回只在对照与
+// 调试时发生，由调用方决定内存从哪来。
+//
+// flipRows：GL 的 framebuffer 首行在**底部**。光栅化产生的纹理要翻转才能得到
+// 自上而下的结果；compute 写出的不要。
+Status readBackBgra8(const GlApi& api, GlUint framebuffer, GlUint texture,
+                     std::size_t width, std::size_t height, bool flipRows,
+                     std::span<std::uint8_t> destination,
+                     std::size_t destinationRowStride);
 
 }  // namespace pano::platforms::gles
