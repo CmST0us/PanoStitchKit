@@ -16,6 +16,7 @@ add_library(pano_host_provider STATIC
     src/metal_compatible_math.cpp
     src/ordinary_fixed16.cpp
     src/p010_bt709.cpp
+    src/rgba16_warp.cpp
     src/seam_blend.cpp
     src/sun_glare.cpp
 )
@@ -59,8 +60,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     src/compensation_correct.cpp
         src/compensation_prepare.cpp
         src/edge_light.cpp
-        src/seam_blend.cpp
+    src/seam_blend.cpp
         APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
     # src/gaussian_blur.cpp 对应旧的 mps_gaussian_portable.cpp，它**不在**
     # 旧工程的关闭列表里，所以这里也不关——关掉会让逐位对照失败。
+    #
+    # src/rgba16_warp.cpp 同理（对应旧的 rgba16_flow.cpp）。它一度被误加进上面
+    # 这张表：往源码列表里插一行时连带插进了这里，因为两处都出现 seam_blend.cpp。
+    # 后果是 46/8976 个像素差 1 —— 逐位对照抓到了，但
+    # `asset_inventory.py --check` 的 FP_CONTRACT_TARGETS 抓不到：那张表检查的是
+    # **缺**了 pragma，不是**多**了编译选项。
 endif()

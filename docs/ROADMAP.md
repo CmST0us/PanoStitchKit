@@ -315,6 +315,34 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### RGBA16 warp 迁入 host provider —— 以及一个被逐位对照抓到的编译选项
+
+`rgba16_flow.cpp`（403 行）整份迁入 `platforms/providers/host/src/rgba16_warp.cpp`：
+三个入口分别是传统 PISFlowAB 的 warp、AI 代理路径的 warp、以及 warp 之后的 alpha
+覆盖边界扫描。这是 8 位代理光流之后的**高位深**路径——光流在 8 位图上算，warp 却
+直接作用在 16 位原图上，所以不经过 8 位中间图，10/12/16 位的低位都保留。
+
+接口上改了一处：AI 路径的 alpha 边缘过滤原本是内部枚举，公开入口收的是**一个
+bool**。保留这个形状而不是"每路各传一个过滤枚举"，因为上下两路取的过滤是固定
+搭配的（上图清底 19 行、下图清顶 20 行），任意组合没有对应的产品语义。
+
+**逐位对照抓到一个真实缺陷。** 第一次跑出来 46/8976 个像素差 1，而抽取出来的
+代码与原文逐行相同。查下去是**编译选项**：往 CMake 源码列表里插一行时连带插进了
+`-ffp-contract=off` 那张表——两处都出现 `src/seam_blend.cpp`，一次替换命中了两处。
+旧的 `rgba16_flow.cpp` 不在关闭收缩的名单里，新文件也不该在。
+
+这是 `FP_CONTRACT_TARGETS` 检查的**反面**：那张表查的是"旧文件关了收缩、迁移目标
+却漏了 pragma"，查不出"迁移目标多带了一个编译选项"。现在补上了另一半——
+`FP_CONTRACT_COMPILE_OPTIONS` 记录每个 CMakeLists 里允许出现在收缩列表中的源文件，
+**多一个少一个都报错**。反向验证过：把 `rgba16_warp.cpp` 加回那张表，
+`asset_inventory.py --check` 立刻指出来。
+
+对照（`tests/test_migration_rgba16_warp.cpp`，两平台都跑）：5 条用例 × 三个入口
+逐位相同，外加三条拒绝路径。用例带非平凡性检查——位移不能全零（否则 warp 是恒等），
+边界必须逐列有变化（否则边界比较是平凡的）。
+
+---
+
 #### 后端发现：`gpu_compute.cpp` 只迁探测，不迁转发
 
 `gpu_compute.cpp` 是一个会话外观，往后端实现转发二十余个渲染入口。那些 kernel

@@ -193,7 +193,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `pis_flow_ai_sep_host.cpp` | 2775 | — | — |
-| `flow.cpp` | 2116 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow |
+| `flow.cpp` | 2116 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp |
 | `pis_flow_ai.cpp` | 1921 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | migration_sun_glare |
 | `multiband.cpp` | 864 | ✓ | migration_multiband, migration_multiband_blend |
@@ -204,7 +204,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute, migration_gles_cylinder, migration_metal_cylinder |
-| `flow.hpp` | 384 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow |
+| `flow.hpp` | 384 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband, migration_multiband_blend |
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 43 |
+| 已完整迁移 | 44 |
 | 部分迁移 | 10 |
-| 待迁移 | 102 |
+| 待迁移 | 101 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 32,310 |
-| 完成度（按行） | 40.4% |
+| 待迁移行数 | 31,906 |
+| 完成度（按行） | 41.1% |
 
 ### 已迁移
 
@@ -453,6 +453,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/pis_flow_ai_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
 | `src/pis_flow_ai_threshold_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
+| `src/rgba16_flow.cpp` | platforms/providers/host/src/rgba16_warp.cpp |
 | `src/seam.cpp` | plugins/recipes/studio1211 seam.cpp + dynamic_seam.cpp |
 | `src/seam_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
 | `src/sun_glare.cpp` | platforms/providers/host/src/sun_glare.cpp |
@@ -493,11 +494,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `eis_global_render.cpp` | 466 | plugins/recipes/studio1211/geometry | P2 |
 | `pis_flow_ai_estimator.cpp` | 456 | plugins/recipes/studio1211 | P2 |
 | `ordinary_rknn.hpp` | 420 | unclassified | - |
-| `rgba16_flow.cpp` | 404 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_warp.mm` | 397 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_sep.cpp` | 389 | plugins/recipes/studio1211 | P2 |
 | `osv_frame_scheduler.cpp` | 309 | modules/Runtime | P1 |
 | `ai_metal_cache.hpp` | 299 | unclassified | - |
+| `hevc_annexb.cpp` | 277 | plugins/containers + plugins/sinks | P2 |
 
 ## 进入产品库但无测试引用
 

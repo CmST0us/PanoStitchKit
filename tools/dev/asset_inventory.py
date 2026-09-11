@@ -160,6 +160,7 @@ def scan() -> list[Asset]:
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
     "src/hevc_configuration.cpp": "plugins/containers/hevc",
+    "src/rgba16_flow.cpp": "platforms/providers/host/src/rgba16_warp.cpp",
     "src/osv_demuxer_ffmpeg.cpp": "plugins/containers/osv",
     "src/hevc_mp4_muxer_ffmpeg.cpp": "plugins/containers/mp4",
     "src/hevc_mp4_muxer_stub.cpp": "plugins/containers/mp4（hevc_muxer_unavailable.cpp）",
@@ -476,6 +477,59 @@ def carriesPragma(path: pathlib.Path) -> bool:
         errors="ignore")
 
 
+# 反过来的一面：**哪些新文件被允许带 `-ffp-contract=off` 的编译选项**。
+#
+# `FP_CONTRACT_TARGETS` 查的是"旧文件关了收缩、迁移目标却漏了 pragma"。它查不出
+# 相反的错误——迁移目标**多**带了一个编译选项。那种错误同样会静默改变数值：
+# `rgba16_warp.cpp` 就因为往 CMake 源码列表里插一行时连带插进了收缩列表（两处都
+# 出现 seam_blend.cpp），导致 46/8976 个像素差 1。逐位对照抓到了它，但当时没有
+# 任何自动检查会抓。
+#
+# 这张表记录每个 CMakeLists 里允许出现在 `-ffp-contract=off` 列表中的源文件。
+# 多一个少一个都报错——两个方向都是错误。
+FP_CONTRACT_COMPILE_OPTIONS: dict[str, set[str]] = {
+    "platforms/providers/host/CMakeLists.txt": {
+        "src/color_statistics.cpp",
+        "src/compensation_correct.cpp",
+        "src/compensation_prepare.cpp",
+        "src/edge_light.cpp",
+        "src/seam_blend.cpp",
+    },
+}
+
+
+def checkFpContractCompileOptions(root: pathlib.Path) -> list[str]:
+    problems: list[str] = []
+    for relative, expected in FP_CONTRACT_COMPILE_OPTIONS.items():
+        path = root / relative
+        if not path.exists():
+            problems.append(f"{relative} 不存在，无法核对浮点收缩的编译选项列表")
+            continue
+        text = path.read_text(encoding="utf-8")
+        marker = "set_property(SOURCE"
+        start = text.find(marker)
+        if start < 0:
+            actual: set[str] = set()
+        else:
+            end = text.find("-ffp-contract=off", start)
+            if end < 0:
+                actual = set()
+            else:
+                actual = {
+                    line.strip()
+                    for line in text[start + len(marker):end].splitlines()
+                    if line.strip().endswith(".cpp")
+                }
+        for extra in sorted(actual - expected):
+            problems.append(
+                f"{relative} 把 {extra} 加进了 -ffp-contract=off 列表，"
+                "但它不在允许的名单里")
+        for missing in sorted(expected - actual):
+            problems.append(
+                f"{relative} 的 -ffp-contract=off 列表少了 {missing}")
+    return problems
+
+
 def checkFpContractPragmas(root: pathlib.Path) -> list[str]:
     problems: list[str] = []
     for source in sorted((root / "src").glob("*.cpp")):
@@ -499,7 +553,7 @@ def main() -> int:
                         help="fail if the generated file is out of date")
     arguments = parser.parse_args()
 
-    problems = checkFpContractPragmas(ROOT)
+    problems = checkFpContractCompileOptions(ROOT) + checkFpContractPragmas(ROOT)
     for problem in problems:
         print(problem)
 
