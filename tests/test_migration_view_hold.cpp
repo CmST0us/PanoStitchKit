@@ -25,6 +25,8 @@
 
 #include "pano/recipes/studio1211/quaternion_slerp.hpp"
 #include "pano/recipes/studio1211/view_hold.hpp"
+#include "pano/platforms/host/image16.hpp"
+#include "pano/platforms/host/image_view.hpp"
 
 namespace {
 
@@ -220,9 +222,115 @@ int main() {
     check(movedCoordinates > coordinatesCompared / 10U,
           "启用 ViewHold 的用例里坐标确实被姿态挪动过");
 
+    // ---- 两条重采样入口 ----
+    //
+    // 采样表已经逐位对上了，所以这里换一张**手工构造**的表：包含负的 x（经度方向
+    // 的循环采样）、恰好落在末行的 y、以及带小数的坐标。用上面那张表只会重复验证
+    // 已经验过的东西。
+    std::size_t pixelsCompared = 0;
+    {
+        constexpr std::size_t kWidth = 33;
+        constexpr std::size_t kHeight = 17;
+        recipe::ViewHoldMap map;
+        map.width = kWidth;
+        map.height = kHeight;
+        map.sourceCoordinates.resize(kWidth * kHeight);
+        panostitchkit::EquirectangularViewHoldMap legacyMap;
+        legacyMap.width = kWidth;
+        legacyMap.height = kHeight;
+        legacyMap.source_coordinates.resize(kWidth * kHeight);
+        for (std::size_t y = 0; y < kHeight; ++y) {
+            for (std::size_t x = 0; x < kWidth; ++x) {
+                const std::size_t index = y * kWidth + x;
+                // x 扫过 [-0.5, width-0.5]，含负值；y 含 0 与末行。
+                const float sx = -0.5F + float(x) * 1.031F;
+                const float sy = std::min(float(y) * 1.07F,
+                                          float(kHeight - 1U));
+                map.sourceCoordinates[index] = {sx, sy};
+                legacyMap.source_coordinates[index] = {sx, sy};
+            }
+        }
+
+        // 8 位 RGBA
+        pano::platforms::host::ImageBuffer source8;
+        {
+            pano::ImageDescriptor descriptor;
+            descriptor.width = kWidth;
+            descriptor.height = kHeight;
+            descriptor.sample = pano::SampleType::unorm8;
+            descriptor.channels = pano::ChannelOrder::rgba;
+            auto allocated = pano::platforms::host::ImageBuffer::allocate(descriptor);
+            check(allocated.operator bool(), "分配 8 位源图");
+            if (allocated) source8 = std::move(allocated).value();
+        }
+        for (std::size_t index = 0; index < source8.pixels.size(); ++index) {
+            source8.pixels[index] = static_cast<std::uint8_t>((index * 37U + 11U) & 0xFFU);
+        }
+        panostitchkit::Image legacySource8;
+        {
+            auto allocated = panostitchkit::Image::allocate(
+                kWidth, kHeight, panostitchkit::PixelFormat::rgba8);
+            check(allocated.ok(), "分配旧的 8 位源图");
+            if (allocated.ok()) {
+                legacySource8 = std::move(allocated).value();
+                for (std::size_t y = 0; y < kHeight; ++y) {
+                    std::memcpy(legacySource8.pixels.data() + y * legacySource8.row_stride,
+                                source8.pixels.data() + y * source8.rowStride,
+                                kWidth * 4U);
+                }
+            }
+        }
+        auto want8 = panostitchkit::applyEquirectangularViewHoldMap(
+            legacySource8.view(), legacyMap);
+        auto got8 = recipe::applyViewHoldMap(source8.span(), map);
+        check(want8.ok() && got8.operator bool(), "两条 8 位重采样都成功");
+        if (want8.ok() && got8) {
+            bool identical = true;
+            for (std::size_t y = 0; y < kHeight; ++y) {
+                if (std::memcmp(want8.value().pixels.data() + y * want8.value().row_stride,
+                                got8.value().pixels.data() + y * got8.value().rowStride,
+                                kWidth * 4U) != 0) {
+                    identical = false;
+                }
+                pixelsCompared += kWidth * 4U;
+            }
+            check(identical, "8 位重采样逐字节相同");
+        }
+
+        // 16 位 RGBA
+        auto allocated16 = pano::platforms::host::Rgba16Buffer::allocate(kWidth, kHeight);
+        check(allocated16.operator bool(), "分配 16 位源图");
+        if (allocated16) {
+            auto source16 = std::move(allocated16).value();
+            for (std::size_t index = 0; index < source16.pixels.size(); ++index) {
+                source16.pixels[index] =
+                    static_cast<std::uint16_t>((index * 5701U + 17U) & 0xFFFFU);
+            }
+            panostitchkit::Rgba16Image legacySource16;
+            auto legacyAllocated = panostitchkit::Rgba16Image::allocate(kWidth, kHeight);
+            check(legacyAllocated.ok(), "分配旧的 16 位源图");
+            if (legacyAllocated.ok()) {
+                legacySource16 = std::move(legacyAllocated).value();
+                std::memcpy(legacySource16.pixels.data(), source16.pixels.data(),
+                            source16.pixels.size() * sizeof(std::uint16_t));
+                auto want16 = panostitchkit::applyEquirectangularViewHoldMapRgba16(
+                    legacySource16.view(), legacyMap);
+                auto got16 = recipe::applyViewHoldMapRgba16(source16.view(), map);
+                check(want16.ok() && got16.operator bool(), "两条 16 位重采样都成功");
+                if (want16.ok() && got16) {
+                    check(want16.value().pixels == got16.value().pixels,
+                          "16 位重采样逐位相同");
+                    pixelsCompared += got16.value().pixels.size();
+                }
+            }
+        }
+    }
+    check(pixelsCompared > 4000U, "重采样比较覆盖了足够多的分量");
+
     if (failures == 0) {
-        std::printf("    slerp %zu 组、坐标 %zu 个逐位相同\n\n全部一致\n",
-                    slerpCompared, coordinatesCompared);
+        std::printf("    slerp %zu 组、坐标 %zu 个、重采样 %zu 个分量逐位相同\n\n"
+                    "全部一致\n",
+                    slerpCompared, coordinatesCompared, pixelsCompared);
         return 0;
     }
     std::printf("\n%d 处不一致\n", failures);

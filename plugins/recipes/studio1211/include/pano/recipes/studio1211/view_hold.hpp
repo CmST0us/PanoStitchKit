@@ -32,6 +32,8 @@
 
 #include "pano/core/math.hpp"
 #include "pano/core/result.hpp"
+#include "pano/platforms/host/image16.hpp"
+#include "pano/platforms/host/image_view.hpp"
 
 namespace pano::recipes::studio1211 {
 
@@ -71,5 +73,17 @@ Result<ViewHoldMap> buildViewHoldMap(std::size_t width, std::size_t height,
 // 给定行取到的姿态。导出是为了让对照能单独钉住"切片中心不再二次插值"这条。
 Quaternion viewHoldAttitudeForRow(const ViewHoldOptions& options, std::size_t row,
                                   std::size_t rowCount);
+
+// 按采样表重采样。两条入口只差元素类型与量化上限，逻辑逐字相同——**采样在 double
+// 上做、最后一步才量化**，中途落回 8/16 位会在双线性权重上丢精度。
+//
+// 采样表在这里**再校验一遍**（有限、在界内）。表是上一步产出的，理论上不会越界；
+// 但这两条入口是公开的，调用方可能自己拼一张表，而越界读出来的是相邻行的内容，
+// 不报错。
+Result<platforms::host::ImageBuffer> applyViewHoldMap(
+    const platforms::host::ImageSpan& source, const ViewHoldMap& map);
+
+Result<platforms::host::Rgba16Buffer> applyViewHoldMapRgba16(
+    const platforms::host::Rgba16Span& source, const ViewHoldMap& map);
 
 }  // namespace pano::recipes::studio1211
