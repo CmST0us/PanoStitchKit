@@ -315,6 +315,34 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### 补完 `edge_light_portable.cpp`：编排入口进配方，环境变量不跟着走
+
+清单说它卡在「依赖尚未迁移的 `collectEdgeMaskPortable`」——那条也是陈旧的，
+`collectEdgeMask` 早就在 host provider 里了。剩下的只有编排入口
+`analyzeEdgeImagesPortable`。
+
+它跨两层：统计收集在 provider，求解在配方。按架构归**配方**——配方编排 stage
+并使用 provider，provider 不反过来认识配方。
+
+**环境变量没有跟着迁。** 旧实现用 `PSK_FUSED_EDGE_STATISTICS` 在两条路由之间
+切换；配方读环境变量会让同一份输入在不同 shell 下算出不同东西，而调用方无从
+知道。迁移后改成显式的 `EdgeAnalysisRoute` 参数，两条路由都由对照覆盖——只对
+默认那条的话，分步路由等于没迁。
+
+写这条对照又踩了**三次**，每次都是非平凡性计数先报警：
+
+1. 手填 `blockWidth`：默认 30，而边界搜索要求 `blockWidth <= width/63`，
+   小宽度直接不成立 → 4 组两边都失败。
+2. 把全景尺寸当成 DSP 图尺寸：初始化入口收的是**全景**尺寸，DSP 几何由它给出。
+3. 忘了置 `hasAlpha`：旧的 `PixelFormat` 把通道序与"有没有 alpha"打包成一个值，
+   新的 `ImageDescriptor` 拆成两项，要各填一次 → 迁移侧被拒绝而旧侧成功。
+
+三次都是"用例绿灯但比较的是失败"，靠「成功组数为零直接算失败」这条守卫抓住。
+反向验证：分步路由里交换两条曲线、fused 路由里漏掉 histogram 字段，各失败 2/4 组
+——正好各命中一条路由。
+
+---
+
 #### `eis_rotation.cpp`：代码早就迁完了，缺的是对照
 
 清单写着「缺省方向与微调入口待迁」。核对之后发现**代码早就迁完了**——

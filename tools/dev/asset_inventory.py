@@ -160,6 +160,7 @@ def scan() -> list[Asset]:
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
+    "src/edge_light_portable.cpp": "platforms/providers/host + plugins/recipes/studio1211（编排入口）",
     "src/eis_rotation.cpp": "plugins/recipes/studio1211",
     "src/hevc_configuration.cpp": "plugins/containers/hevc",
     "src/rgba16_flow.cpp": "platforms/providers/host/src/rgba16_warp.cpp",
@@ -259,10 +260,6 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/pano_rect.cpp": "遮罩解析、网格光栅化与三条渲染路径 → "
                         "plugins/recipes/studio1211；按版本从资源目录找遮罩的四个"
                         "便捷入口留给组合层",
-    "src/edge_light_portable.cpp": "两个收集器（逐路光度统计与融合的整帧"
-                                   "统计）→ platforms/providers/host；编排入口 "
-                                   "analyzeEdgeImagesPortable 待迁，它依赖尚未"
-                                   "迁移的 collectEdgeMaskPortable",
     "src/eis_global_render.cpp": "矩阵合成 composeGlobalRotation → "
                                 "plugins/recipes/studio1211；两个 CPU 渲染入口 → "
                                 "platforms/providers/host；从研究 Runtime Host "
