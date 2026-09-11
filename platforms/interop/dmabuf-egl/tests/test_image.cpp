@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "pano/interop/dmabuf/allocation.hpp"
+#include "pano/interop/dmabuf/heap.hpp"
 #include "pano/interop/dmabuf/image.hpp"
 
 namespace {
@@ -253,6 +254,134 @@ void testAllocation() {
     check(!sameLayout(a, c), "布局不同则布局比较为假");
 }
 
+// legacy 的布局算术，逐字抄自 src/rga_video.cpp 的 allocateDmaBufImage。
+// 它只认识 RGBA8 与 NV12——这就是等价性比较的共同定义域。
+struct LegacyLayout {
+    std::uint32_t stride;
+    std::uint32_t storageHeight;
+    std::size_t size;
+};
+LegacyLayout legacyLayout(std::uint32_t w, std::uint32_t h, bool rgba8) {
+    LegacyLayout out{};
+    out.stride = ((w * (rgba8 ? 4U : 1U) + 63U) / 64U) * 64U;
+    out.storageHeight = (h + 15U) & ~15U;
+    out.size = std::size_t(out.stride) * out.storageHeight * (rgba8 ? 2U : 3U) / 2U;
+    return out;
+}
+
+void testHeapLayout() {
+    std::printf("DMA heap 布局\n");
+
+    // —— 与 legacy 的等价性，覆盖它的整个定义域 ——
+    int compared = 0;
+    int strideAligned = 0;   // 行跨度真的被 64 对齐改动过
+    int heightAligned = 0;   // 存储高度真的被 16 对齐改动过
+    int divergedFrom32 = 0;  // 换成 32 字节对齐会得到不同答案
+    bool equivalent = true;
+    for (std::uint32_t w = 2; w <= 8192; w += (w < 64 ? 2 : 130)) {
+        for (std::uint32_t h = 2; h <= 4096; h += (h < 32 ? 2 : 114)) {
+            for (bool rgba8 : {true, false}) {
+                const auto format = rgba8 ? PixelFormat::rgba8 : PixelFormat::nv12;
+                auto mine = describeHeapLayout(w, h, format);
+                if (!mine) { equivalent = false; continue; }
+                const LegacyLayout legacy = legacyLayout(w, h, rgba8);
+                if (mine.value().strideBytes != legacy.stride ||
+                    mine.value().storageHeight != legacy.storageHeight ||
+                    mine.value().sizeBytes != legacy.size ||
+                    mine.value().storageWidth != 0U) {
+                    equivalent = false;
+                }
+                ++compared;
+                const std::uint32_t row = rgba8 ? w * 4U : w;
+                if (legacy.stride != row) ++strideAligned;
+                if (legacy.storageHeight != h) ++heightAligned;
+                if (((row + 31U) / 32U) * 32U != legacy.stride) ++divergedFrom32;
+            }
+        }
+    }
+    check(equivalent, "RGBA8/NV12 的布局与 legacy 逐字一致");
+    // 非空洞性：比较必须真的发生过，而且对齐规则必须真的被触发过——否则
+    // "一致"只是说两边都没算。
+    check(compared > 500, "比较覆盖了足够多的尺寸");
+    check(strideAligned > 0 && heightAligned > 0,
+          "样本里确实有被对齐改动过的跨度与高度");
+    // 判别力：换一个**错误**的对齐常数必须得到不同答案。若否，这条比较对
+    // 对齐规则根本不敏感。
+    check(divergedFrom32 > 0, "64 字节对齐与 32 字节对齐在样本上可区分");
+
+    // —— 布局必须满足 Image::validate()：两段独立写的规则不许漂开 ——
+    bool consistent = true;
+    int validated = 0;
+    for (const auto format : {PixelFormat::rgba8, PixelFormat::nv12,
+                              PixelFormat::nv15, PixelFormat::afbcYuv420_10bit}) {
+        for (std::uint32_t w : {2U, 64U, 66U, 1920U, 3840U}) {
+            for (std::uint32_t h : {2U, 34U, 66U, 1080U, 2160U}) {
+                auto layout = describeHeapLayout(w, h, format);
+                if (!layout) { consistent = false; continue; }
+                Image image = makeLinear(format, w, h);
+                image.strideBytes = layout.value().strideBytes;
+                image.storageHeight = layout.value().storageHeight;
+                image.storageWidth = layout.value().storageWidth;
+                image.sizeBytes = layout.value().sizeBytes;
+                if (!image.validate()) consistent = false;
+                ++validated;
+            }
+        }
+    }
+    check(consistent, "四种格式算出的布局都通过 Image::validate()");
+    check(validated == 100, "四种格式 × 25 组尺寸都算过");
+
+    // —— 拒绝路径 ——
+    check(!describeHeapLayout(0, 64, PixelFormat::rgba8), "零宽被拒绝");
+    check(!describeHeapLayout(64, 0, PixelFormat::rgba8), "零高被拒绝");
+    check(!describeHeapLayout(8194, 64, PixelFormat::rgba8), "超出 8192 被拒绝");
+    check(!describeHeapLayout(65, 64, PixelFormat::rgba8), "奇数宽被拒绝");
+    check(!describeHeapLayout(64, 65, PixelFormat::rgba8), "奇数高被拒绝");
+
+    // —— 没有 dma_heap 的机器上，分配必须报错而不是崩 ——
+    if (!heapAvailable(HeapKind::systemUncached)) {
+        auto absent = allocateFromHeap(64, 64, PixelFormat::rgba8);
+        check(!absent, "没有 dma_heap 时分配返回错误");
+        std::printf("    这台机器没有 dma_heap，真实分配的验证在板子上做\n");
+        return;
+    }
+
+    // —— 有 dma_heap：分配、映射、写、读回 ——
+    auto allocated = allocateFromHeap(64, 34, PixelFormat::nv12);
+    check(static_cast<bool>(allocated), "从 system-uncached 堆分配 NV12");
+    if (!allocated) return;
+    const Image& image = allocated.value();
+    check(image.fd >= 0 && image.lease != nullptr, "分配自带 fd 与 lease");
+    check(image.strideBytes == 64U && image.storageHeight == 48U &&
+              image.sizeBytes == 64U * 48U * 3U / 2U,
+          "分配的布局与 describeHeapLayout 一致");
+
+    auto mapping = HeapMapping::map(image);
+    check(static_cast<bool>(mapping), "映射成功");
+    if (!mapping) return;
+    check(mapping.value().size() >= image.sizeBytes, "映射覆盖整块分配");
+    check(static_cast<bool>(mapping.value().beginCpuAccess()), "SYNC_START 成功");
+    for (std::size_t at = 0; at < image.sizeBytes; ++at) {
+        mapping.value().data()[at] = static_cast<std::uint8_t>(at * 7U + 13U);
+    }
+    check(static_cast<bool>(mapping.value().endCpuAccess()), "SYNC_END 成功");
+
+    // 重新映射同一个 fd：内容必须还在——证明写的是那块分配，不是页缓存副本。
+    auto again = HeapMapping::map(image);
+    check(static_cast<bool>(again), "重新映射成功");
+    if (!again) return;
+    check(static_cast<bool>(again.value().beginCpuAccess()), "重映射后 SYNC_START");
+    bool retained = true;
+    for (std::size_t at = 0; at < image.sizeBytes; ++at) {
+        if (again.value().data()[at] != static_cast<std::uint8_t>(at * 7U + 13U)) {
+            retained = false;
+            break;
+        }
+    }
+    check(retained, "重新映射读回同样的内容");
+    (void)again.value().endCpuAccess();
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +389,7 @@ int main() {
     testAfbc();
     testIdentity();
     testAllocation();
+    testHeapLayout();
     std::printf("\n%s\n", failures == 0 ? "全部通过" : "有失败项");
     return failures == 0 ? 0 : 1;
 }

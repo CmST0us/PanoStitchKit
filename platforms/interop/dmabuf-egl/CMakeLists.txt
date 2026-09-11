@@ -1,12 +1,15 @@
 # DMA-BUF / EGL 互操作。
 #
-# 只描述布局与所有权，不导入、不映射、不执行 GPU 操作——导入是各 provider 的
-# adapter 的事，而能不能导入必须由两端逐边协商。
+# 描述布局与所有权，并从内核的 DMA heap 分配。**不导入、不执行 GPU 操作**——
+# 导入是各 provider 的 adapter 的事，而能不能导入必须由两端逐边协商。
 #
-# 因此这个 target 不链接 EGL：display lease 是模板，按调用方的 API 表实例化。
+# 因此这个 target 不链接 EGL，也不链接 librga：分配一块 DMA-BUF 只需要
+# <linux/dma-heap.h>。legacy 把分配门在 PANOSTITCHKIT_HAS_RGA 后面是个耦合
+# 错误——少了 RGA 仍然可以分配、映射、导入。
 
 add_library(pano_interop_dmabuf STATIC
     src/allocation.cpp
+    src/heap.cpp
     src/image.cpp
 )
 add_library(Pano::InteropDmaBuf ALIAS pano_interop_dmabuf)

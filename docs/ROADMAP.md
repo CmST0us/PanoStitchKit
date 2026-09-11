@@ -823,6 +823,60 @@ mean_gray 并把后续编号前移 → 3 处失败；**把 model UV 的 double �
 那个：迁移期的规则是逐字搬运。详见
 [fp-contract 结论](validation/fp-contract-hypothesis.md)的末节。
 
+GLES 侧最后一族 operation 是 **DMA-BUF 导入**（`dmabuf_import.{hpp,cpp}`）。它的
+价值是零拷贝：解码器或分配器的缓冲直接变成可采样纹理，不过 host 内存。代价是每
+一项描述都要与内核里那块分配对上——对不上时 EGL **通常不报错**，只给出一张错位
+或错色的图。
+
+两件事写进了契约：
+
+1. **支持查询分两级**。基础导入与 modifier 扩展是两张牌。AFBC 需要后者，而缺它
+   时**不能退化成线性**——那会得到一张错位的图且不报错，所以 `queryDmaBufImport
+   Support()` 分别报告两级，AFBC 缺 modifier 时直接拒绝。
+2. **缓存的匹配方式有两种，不能混**。`retainAllocation` 时按**分配身份**匹配
+   （自己 dup 一份 fd，放掉 lease），纹理可跨帧留住；否则按**借用身份**匹配，
+   纹理只在同一次借用内有效。原生张量池必须用后者——让 EGL 缓存留住预留的所有者
+   会把池耗干。
+
+顺带把 dma_heap 分配器搬进了 `platforms/interop/dmabuf-egl`。legacy 把它门在
+`PANOSTITCHKIT_HAS_RGA` 后面，那是个耦合错误：分配一块 DMA-BUF 只需要
+`<linux/dma-heap.h>`，与 librga 无关。布局算术拆成不碰内核的
+`describeHeapLayout()`，因此在没有 dma_heap 的机器上也能钉住——它算出的跨度与
+存储高度正是导入属性表里那几个数的来源。RGBA8/NV12 与 legacy 的算术逐字一致
+（1,000 余组尺寸），NV15 与 AFBC 是新增；四种格式算出的布局都要通过独立写就的
+`Image::validate()`，两段规则漂开会立刻失败。
+
+**验证方式**：板子上有 `/dev/dma_heap`，所以这一族不必只测拒绝路径——测试真分配
+一块、填已知内容、导入、读回来比。
+
+- RGBA8 挂到 FBO 直接回读，6,800 字节**逐字节相同**。宽度取 50 而非 64 的倍数，
+  好让行长 200 与跨度 256 不等，pitch 属性才可区分。
+- NV12 经 `samplerExternalOES` 采样，得到 (245.0, 110.0, 0.0)，与 BT.709 limited
+  的预测一位不差——同时钉住了色度平面偏移、两个平面的 pitch，以及"EGL 的色彩
+  空间提示确实被 Mali 采纳"。高度取 34（存储高度 48），偏移误用可见高度就会读进
+  亮度的补齐行。
+
+**反向验证**（五次，其中一次没失败）：
+
+| 变异 | 结果 |
+| --- | --- |
+| RGBA8 的 pitch 用行长而非跨度 | EGL 拒绝导入 |
+| fourcc `AB24` → `AR24` | EGL **接受**，逐字节比较 3400/6800 失败 |
+| 色度偏移用 `height` 而非 `storageHeight` | EGL **接受**，采样落到 (16.1, 206.0, 0.0) |
+| AFBC modifier 低位 `0x41` → `0x42` | EGL 拒绝导入 |
+| AFBC 宽高改用可见尺寸 | **照样接受，没有失败** |
+
+中间两条正是这族测试存在的理由：驱动收下了错误的描述，只有内容比较能抓住。
+
+最后一条是**已知的覆盖缺口**，记在这里而不是留在注释里假装被验证过：Mali 不校验
+AFBC 的宽高是否块对齐，而测试用的 AFBC 字节是随机的，错位与否看不出来。因此
+"AFBC 必须用存储尺寸"目前是一条**未验证**的主张。要钉住它需要一块真正的 AFBC
+缓冲（MPP 解码器或 RGA 产出），属于 P3 第 1 项 Rockchip provider 的范围。
+
+另外，GLES 的一致性锁又抓到一次：`kEglItuRec709Ext` 我按 `0x327F` 手写，真实头
+文件是 `0x3280`。这个常量填错不会让导入失败，只会让颜色悄悄偏掉——`gl_conformance.cpp`
+里那条 `static_assert` 是唯一会喊的地方。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

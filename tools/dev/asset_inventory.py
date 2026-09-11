@@ -283,8 +283,15 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                 "缓存、host↔纹理搬运，以及 globalRotation 与 "
                                 "P010→RGBA16Float 两个 kernel → "
                                 "platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 "
-                                "operation 与 AI 重采样也已迁入（网格与逐列补偿"
-                                "的契约在 modules/Contracts）；DMA-BUF 路径待迁",
+                                "operation、AI 重采样、DMA-BUF 导入（EGL 属性"
+                                "构造、AFBC modifier、NV12/NV15 双平面偏移与有界"
+                                "LRU 缓存）也已迁入（网格与逐列补偿的契约在 "
+                                "modules/Contracts）；基于导入纹理的渲染路径待迁",
+    "src/rga_video.cpp": "dma_heap 分配、布局算术与 CPU 映射 → "
+                        "platforms/interop/dmabuf-egl（legacy 把它门在 "
+                        "PANOSTITCHKIT_HAS_RGA 后面是耦合错误，分配一块 DMA-BUF "
+                        "不需要 librga）；RGA 的格式转换本身属于 P3 的 "
+                        "platforms/providers/rockchip-rga，未迁",
 }
 
 
