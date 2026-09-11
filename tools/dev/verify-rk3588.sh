@@ -8,6 +8,8 @@
 #   PSK_RK_BARE   板子上的裸库路径，默认 ~/psk.git
 #   PSK_RK_WORK   板子上的工作树路径，默认 ~/psk
 #   PSK_RK_PRESET 要跑的预设，默认 linux-rk3588-dev
+#   PSK_RK_OSV    板子上的 OSV 素材路径（相对按板子的 home 解析），默认 test.OSV
+#                 ——存在时 OSV 容器的两个用例会跑素材相关的检查
 #
 # 用法：
 #   tools/dev/verify-rk3588.sh                 # 全量：构建 + 全部测试
@@ -18,6 +20,8 @@ host=${PSK_RK_HOST:-flange@172.17.30.177}
 bare=${PSK_RK_BARE:-psk.git}
 work=${PSK_RK_WORK:-psk}
 preset=${PSK_RK_PRESET:-linux-rk3588-dev}
+# 不要在这里写 ~/：本机 shell 会先展开成本机的 home。
+material=${PSK_RK_OSV:-test.OSV}
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -55,7 +59,16 @@ git rev-parse --short HEAD
 "
 
 echo "==> 配置并构建 preset=$preset"
-ssh "$host" "cd $work && cmake --preset $preset && cmake --build --preset $preset --parallel \$(nproc)"
+# 素材存在就把路径传进去，OSV 的两个用例于是会跑素材相关的检查；不存在则留空，
+# 那两个用例各自降级或跳过。
+ssh "$host" "
+set -e
+cd $work
+case '$material' in /*) osv='$material' ;; *) osv=\"\$HOME/$material\" ;; esac
+test -f \"\$osv\" || osv=''
+cmake --preset $preset -DPANOSTITCHKIT_OSV_TEST_MATERIAL=\"\$osv\"
+cmake --build --preset $preset --parallel \$(nproc)
+"
 
 echo "==> ctest"
 ssh "$host" "cd $work && ctest --preset $preset $*"

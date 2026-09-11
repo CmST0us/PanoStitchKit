@@ -315,6 +315,42 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### OSV 解复用迁入容器插件
+
+`osv_demuxer_ffmpeg.cpp`（676 行）与它的 stub 一起迁入 `plugins/containers/osv/`。
+两份源码按 FFmpeg 是否可用二选一编译成同一个 target，所以上层不必按构建配置改
+代码；没有 FFmpeg 那份不是空壳——`available()` 诚实返回 false，`open()` 返回明确
+的 unsupported。
+
+迁移时换掉了一处词汇：旧实现用无标签的 `VideoCodecTime{value, timescale}` 同时
+表示 PTS、DTS 与 duration，新实现用带 `ClockID` 的 `pano::MediaTime`。**把 PTS 和
+DTS 放进同一个类型再相减，正是 `MediaTime` 的时钟标签要防的那类静默错误。**
+容器里的原始 tick 仍然原样保留在 `PacketTiming` 里。颜色也从
+`VideoColorInfo` 换成契约层的 `ColorSpec`（四个分量分开声明，range 不再藏在
+pixel format 里）。
+
+**FFmpeg 的探测被提前到 `cmake/Ffmpeg.cmake`**，在 `add_subdirectory(plugins)`
+之前 include。原先它在 `cmake/Library.cmake` 里，而那个文件在插件之后才处理——
+插件只会看到未定义的变量，于是永远选中"不可用"那一份，**而且不报错**。
+
+对照（`tests/test_migration_osv_demuxer.cpp`，需要真实素材）：在板子上的 455 帧
+`test.OSV` 上，容器信息、**910 个视频 packet（含 36 个同步帧）与 2250 个 opaque
+packet** 全部逐字节一致，包括原始 tick、payload、同步帧的参数集与 hvcC。
+
+反向验证发现两件事：
+
+* 把第一路的眼别改错 → 20 处失败（报告上限）；把时间值 +1 → 20 处失败。**时间与
+  眼别都被真正覆盖。**
+* 丢掉 side data 的拷贝 → **一处都不失败**。查下去是这份素材 3160 个 packet 里
+  **一个 side data 都没有**，那条比较在本素材上是平凡的。这不是测试的缺陷，但把
+  它说成"已验证"就是了——用例现在会显式报告哪几条路径真的走到了，包括
+  "带 side data 的 packet 0 个（这条比较在本素材上是平凡的）"。
+
+素材路径由 cache 变量 `PANOSTITCHKIT_OSV_TEST_MATERIAL` 给出，
+`tools/dev/verify-rk3588.sh` 在板子上发现 `test.OSV` 时自动带上。
+
+---
+
 #### 一个文件拆到两个 target：`eis_global_render.cpp`
 
 465 行里有两件不同的事，所以它按职责拆开而不是整体搬：

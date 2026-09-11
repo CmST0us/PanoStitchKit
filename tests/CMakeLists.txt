@@ -179,6 +179,15 @@ psk_test(migration_compensation_postprocess cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_compensation_postprocess PROPERTIES LABELS "migration")
 psk_test(migration_global_rotation_cpu cpp Pano::HostProvider Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_global_rotation_cpu PROPERTIES LABELS "migration")
+# OSV 解复用的等价性对照需要真实素材。路径由 cache 变量
+# PANOSTITCHKIT_OSV_TEST_MATERIAL 给出，通过环境变量传给用例；没有素材时用例
+# 自己返回 77 记为跳过——这条对照的全部内容就是"两边读同一份文件"。
+psk_test(migration_osv_demuxer cpp Pano::ContainerOsv)
+set_tests_properties(sdk.migration_osv_demuxer PROPERTIES LABELS "migration")
+if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
+    set_tests_properties(sdk.migration_osv_demuxer PROPERTIES ENVIRONMENT
+        "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
+endif()
 psk_test(migration_hevc_configuration cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_configuration PROPERTIES LABELS "migration")
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)

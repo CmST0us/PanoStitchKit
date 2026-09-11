@@ -14,38 +14,20 @@ if(APPLE)
     set(PANOSTITCHKIT_METAL_P010_SOURCE src/metal_p010.mm)
 endif()
 
+# FFmpeg 的探测已经提前到 cmake/Ffmpeg.cmake（在 add_subdirectory(plugins)
+# 之前 include），这里只按探测结果选旧实现的源码。
 set(PANOSTITCHKIT_OSV_DEMUX_SOURCE src/osv_demuxer_stub.cpp)
 set(PANOSTITCHKIT_HEVC_MP4_MUX_SOURCE src/hevc_mp4_muxer_stub.cpp)
 set(PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE src/hw_video_codec_stub.cpp)
-set(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX OFF)
-set(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX OFF)
-if(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX OR
-   PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(
-            PANOSTITCHKIT_FFMPEG
-            QUIET
-            IMPORTED_TARGET
-            libavformat
-            libavcodec
-            libavutil
-        )
-        if(TARGET PkgConfig::PANOSTITCHKIT_FFMPEG)
-            if(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX)
-                set(PANOSTITCHKIT_OSV_DEMUX_SOURCE src/osv_demuxer_ffmpeg.cpp)
-                set(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX ON)
-            endif()
-            if(PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX)
-                set(PANOSTITCHKIT_HEVC_MP4_MUX_SOURCE
-                    src/hevc_mp4_muxer_ffmpeg.cpp)
-                set(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX ON)
-            endif()
-            # VAAPI/CUDA 硬件编解码与容器能力共用同一组 FFmpeg 库。
-            set(PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE
-                src/hw_video_codec_ffmpeg.cpp)
-        endif()
+if(TARGET PkgConfig::PANOSTITCHKIT_FFMPEG)
+    if(PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX)
+        set(PANOSTITCHKIT_OSV_DEMUX_SOURCE src/osv_demuxer_ffmpeg.cpp)
     endif()
+    if(PANOSTITCHKIT_HAS_FFMPEG_HEVC_MP4_MUX)
+        set(PANOSTITCHKIT_HEVC_MP4_MUX_SOURCE src/hevc_mp4_muxer_ffmpeg.cpp)
+    endif()
+    # VAAPI/CUDA 硬件编解码与容器能力共用同一组 FFmpeg 库。
+    set(PANOSTITCHKIT_HW_VIDEO_CODEC_SOURCE src/hw_video_codec_ffmpeg.cpp)
 endif()
 
 # GPU 计算后端只需要头文件：EGL/GLES 与 CUDA 驱动都在运行期 dlopen，
