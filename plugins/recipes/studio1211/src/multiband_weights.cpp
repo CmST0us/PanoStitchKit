@@ -235,4 +235,51 @@ float seamLinearMasterWeight(
            static_cast<float>(end - begin);
 }
 
+float novelLinearShrinkMasterWeight(
+    std::int32_t imageLLastValidRow,
+    std::int32_t imageRFirstValidRow,
+    std::size_t panoramaHeight,
+    std::size_t row) noexcept {
+    if (panoramaHeight < 2 ||
+        panoramaHeight > static_cast<std::size_t>(
+                              std::numeric_limits<std::int32_t>::max())) {
+        return 0.0F;
+    }
+
+    const std::int32_t height = static_cast<std::int32_t>(panoramaHeight);
+    const std::int32_t lastRow = height - 1;
+    const std::int32_t delta =
+        imageLLastValidRow - imageRFirstValidRow;
+    const std::int32_t half = static_cast<std::int32_t>(
+        static_cast<float>(delta) * 0.5F);
+    const std::int32_t quarter = (delta - half) / 2;
+    std::int32_t begin = std::clamp(
+        imageRFirstValidRow + quarter, std::int32_t{0}, lastRow);
+    std::int32_t end = std::clamp(
+        imageLLastValidRow - quarter, std::int32_t{0}, lastRow);
+    if (end <= begin) {
+        if (begin < lastRow) {
+            end = begin + 1;
+        } else if (end > 0) {
+            begin = end - 1;
+        }
+    }
+
+    const std::int32_t lowerLimit = static_cast<std::int32_t>(
+        static_cast<float>(height) * 0.35F);
+    const std::int32_t upperLimit = static_cast<std::int32_t>(
+        static_cast<float>(height) * 0.65F);
+    const std::int32_t narrowedBegin = std::max(
+        begin, std::min(lowerLimit, end - 1));
+    const std::int32_t narrowedEnd = std::min(
+        end, std::max(upperLimit, narrowedBegin + 1));
+    const std::int32_t y = std::clamp(
+        row > static_cast<std::size_t>(lastRow)
+            ? lastRow
+            : static_cast<std::int32_t>(row),
+        narrowedBegin, narrowedEnd);
+    return static_cast<float>(y - narrowedBegin) /
+           static_cast<float>(narrowedEnd - narrowedBegin);
+}
+
 }  // namespace pano::recipes::studio1211
