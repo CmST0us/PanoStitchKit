@@ -2398,6 +2398,43 @@ destination 填错、甚至根本不填，它都说能做。
 `BufferDescriptor::valid()` 与 `ImageDescriptor::valid()` 已经拦住了，语义完全一致。
 删掉分配器里那一层，用例改成钉住描述自己的校验。
 
+## 我把 kernel 契约定成了 host 形状
+
+准备写 Metal 的 `ComputeProviding` 时，第一件事是对照 `encodePanoRect` 的签名：
+
+```
+encodePanoRect(context, cache, mesh, masks, geometry, masterTexture, slaveTexture)
+```
+
+**网格 + 遮罩。** 而我定的 `studio1211.pano_rect` 收的是一张输出尺寸的
+`PanoRectCpuRemapPoint` 数组——把网格展开成的逐像素表。那是一个**只有 host 能实现
+的形状**：GPU 走顶点属性 + triangle strip，展开成逐像素表正是它要避免的事，8K 输出
+时那张表约 0.8 GiB（`renderPanoRectCpuMeshBgra8` 的注释就写着这个数）。
+
+> kernel 名是契约，**契约必须是所有后端都表达得了的形状**。定成 host 形状，第一个
+> GPU 后端就只能如实拒绝它——而那时已经有实现者，请求结构已经成了事实契约。
+
+这个错误能被发现，靠的不是审查，是**去写第二个后端**。第一个实现证明协议能跑通；
+第二个实现才证明协议是协议，不是第一个实现的形状。
+
+所以改了：四张图（两眼 + 两张遮罩）、两块网格 texcoord 缓冲、参数块里带网格行区间
+与两个 sRGB 采样标志。host 侧换成 `renderPanoRectCpuMeshBgra8`——那个入口本来就
+"不分配逐像素 remap"，所以 host 也顺带不再付那 0.8 GiB。
+
+### 六条变异，第一轮四条惰性，四条都是断言看错了地方
+
+* **「两张遮罩接反」** —— 遮罩进的是 **alpha**，不是 RGB
+  （`renderPanoRectCpuMeshBgra8`：「mask alpha 取代原图 alpha，RGB 不预乘」）。
+  我的断言只求和 R 通道，于是遮罩换不换位置它都不动。补一条 alpha 的和。
+* **「两块网格接反」** —— 同一类：断言只比两张 MRT 的整体明暗，而那由两眼的
+  level 决定，与网格无关。补横向梯度方向（master 网格 u 递增、slave 递减）。
+* **「遮罩按整块 memcpy」** —— 主机池的行跨度**总是紧密排列**，所以映射出来的
+  `rowStride` 永远等于 `width`，忽略行跨度与逐行拷贝逐字节相同。造带 padding 的
+  映射只有一个办法：**分配一张更宽的面，而描述只说逻辑宽度**。`Plane` 把
+  rowStride 与 width 分开列出来正是因为两者可以不等。补一条"同样内容、一张紧密
+  一张带 padding，结果必须逐字节相同"。
+* **「sRGB 采样标志被忽略」** —— 夹具从来只传默认值 1。补一个传 0 的用例。
+
 ## EIS 运行时：两处精度顺序，和一条我写错的性质断言
 
 绕开那个岔口，继续迁不被它阻塞的东西。`eis_stabilizer.cpp` 里有两处数值顺序是契约：

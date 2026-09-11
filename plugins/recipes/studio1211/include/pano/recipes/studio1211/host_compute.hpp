@@ -23,9 +23,22 @@
 //
 //   images[0]  master（camera 0）RGBA16Float
 //   images[1]  slave （camera 1）RGBA16Float
-//   buffers[0] `PanoRectCpuRemapPoint` 数组，长度 = 输出像素数
+//   images[2]  camera 0 / master 的 sRGB 遮罩（R8）
+//   images[3]  camera 1 / slave  的 sRGB 遮罩（R8）
+//   buffers[0] master 的 `PanoMeshTexCoord` 表（meshWidth × meshHeight）
+//   buffers[1] slave  的同上
 //   parameters `PanoRectKernelParameters`
 //   outputs    两张 BGRA8：[0] = master/lower，[1] = slave/upper
+//
+// ## 为什么是**网格**，不是每像素的 remap 表
+//
+// 这个 kernel 一度收一张输出尺寸的 `PanoRectCpuRemapPoint` 数组。那是一个
+// **只有 host 能实现的形状**：GPU 的 PanoRect 走顶点属性 + triangle strip，
+// 把网格展开成逐像素的表正是它要避免的事——8K 输出时那张表约 0.8 GiB
+// （`renderPanoRectCpuMeshBgra8` 的注释写着这个数）。
+//
+// kernel 名是契约，**契约必须是所有后端都表达得了的形状**。定成 host 形状，
+// 第一个 GPU 后端就只能如实拒绝它，而那时已经有实现者、请求结构已成事实契约。
 //
 // ## 两张 MRT 在一次派发里出
 //
@@ -61,6 +74,15 @@ struct PanoRectKernelParameters {
     std::uint32_t outputHeight = 0;
     std::uint32_t meshWidth = 0;
     std::uint32_t meshHeight = 0;
+    // 网格的有效行区间。slave 写 [0, 0.65H)，master 写 [0.35H, H)。
+    std::uint32_t masterRowBegin = 0;
+    std::uint32_t masterRowEnd = 0;
+    std::uint32_t slaveRowBegin = 0;
+    std::uint32_t slaveRowEnd = 0;
+    // 两张遮罩是否按 sRGB EOTF 采样。1.2.11 的 PNG 回退路径是 0——
+    // 这不是可以默认的开关：采错了整条过渡带的亮度都会偏。
+    std::uint32_t masterMaskSrgb = 1;
+    std::uint32_t slaveMaskSrgb = 1;
 };
 
 // `studio1211.cylinder` 的 kernel 名。

@@ -46,6 +46,10 @@ constexpr CameraID kSlaveCamera{1};
 constexpr std::uint32_t kSourceSize = 16;
 constexpr std::uint32_t kOutWidth = 8;
 constexpr std::uint32_t kOutHeight = 4;
+constexpr std::uint32_t kMeshWidth = 8;
+constexpr std::uint32_t kMeshHeight = 8;
+constexpr CameraID kMasterMaskId{10};
+constexpr CameraID kSlaveMaskId{11};
 
 ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
     ImageDescriptor descriptor;
@@ -115,33 +119,62 @@ Result<ImageSurface> makeEye(HostResourcePool& pool, HostResourceAccess& access,
     return ImageSurface{descriptor, std::move(published).value()};
 }
 
-Result<BufferSurface> makeRemap(HostResourcePool& pool,
-                                HostResourceAccess& access) {
+ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::r;
+    descriptor.bitsPerSample = 8;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+Result<ImageSurface> makeMask(HostResourcePool& pool,
+                              HostResourceAccess& access,
+                              std::uint8_t coverage) {
+    const ImageDescriptor descriptor = r8(kSourceSize, kSourceSize);
+    auto lease = pool.acquireImage(descriptor);
+    if (!lease) return std::move(lease).error();
+    {
+        auto view = access.mapOutput(lease.value(), descriptor);
+        if (!view) return std::move(view).error();
+        auto plane = view.value()->plane(0U);
+        if (!plane) return std::move(plane).error();
+        for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+            std::memset(plane.value().data + y * plane.value().rowStride,
+                        coverage, descriptor.width);
+        }
+    }
+    auto published = std::move(lease).value().publish(Completion{});
+    if (!published) return std::move(published).error();
+    return ImageSurface{descriptor, std::move(published).value()};
+}
+
+Result<BufferSurface> makeMesh(HostResourcePool& pool,
+                               HostResourceAccess& access, bool uReversed) {
     BufferDescriptor descriptor;
     descriptor.elementStride =
-        static_cast<std::uint32_t>(sizeof(PanoRectCpuRemapPoint));
+        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
     descriptor.byteSize = static_cast<std::uint64_t>(descriptor.elementStride) *
-        kOutWidth * kOutHeight;
+        kMeshWidth * kMeshHeight;
     auto lease = pool.acquireBuffer(descriptor);
     if (!lease) return std::move(lease).error();
     {
         auto view = access.mapOutputBuffer(lease.value(), descriptor);
         if (!view) return std::move(view).error();
         auto* points =
-            reinterpret_cast<PanoRectCpuRemapPoint*>(view.value()->data());
-        for (std::uint32_t y = 0; y < kOutHeight; ++y) {
-            for (std::uint32_t x = 0; x < kOutWidth; ++x) {
-                PanoRectCpuRemapPoint point;
-                point.master_u =
-                    static_cast<float>(x) / static_cast<float>(kOutWidth);
-                point.master_v =
-                    static_cast<float>(y) / static_cast<float>(kOutHeight);
-                point.slave_u = 1.0F - point.master_u;
-                point.slave_v = point.master_v;
-                point.master_alpha = 1.0F;
-                point.slave_alpha = 1.0F;
-                point.valid = 0x1U | 0x2U;
-                points[y * kOutWidth + x] = point;
+            reinterpret_cast<PanoMeshTexCoord*>(view.value()->data());
+        for (std::uint32_t y = 0; y < kMeshHeight; ++y) {
+            for (std::uint32_t x = 0; x < kMeshWidth; ++x) {
+                const float ramp = static_cast<float>(x) /
+                    static_cast<float>(kMeshWidth - 1U);
+                PanoMeshTexCoord point;
+                point.u = uReversed ? (0.9F - 0.8F * ramp)
+                                    : (0.1F + 0.8F * ramp);
+                point.v = static_cast<float>(y) /
+                    static_cast<float>(kMeshHeight - 1U);
+                points[y * kMeshWidth + x] = point;
             }
         }
     }
@@ -154,9 +187,14 @@ Result<BufferSurface> makeRemap(HostResourcePool& pool,
 // 它**不知道**计划把这一步排到了哪个 provider。
 class PanoRectBinding : public StageBinding {
 public:
-    // remap 表是**每片段**的，两眼是**每帧**的。所以表在构造时传进来，
-    // 两眼从 FrameSet 里按相机号取。
-    explicit PanoRectBinding(BufferSurface remap) : remap_(std::move(remap)) {}
+    // 网格与遮罩是**每片段**的（EIS 每帧会更新网格，但在这个测试里不变），
+    // 两眼是**每帧**的。所以前者在构造时传进来，两眼从 FrameSet 按相机号取。
+    PanoRectBinding(BufferSurface masterMesh, BufferSurface slaveMesh,
+                    ImageSurface masterMask, ImageSurface slaveMask)
+        : masterMesh_(std::move(masterMesh)),
+          slaveMesh_(std::move(slaveMesh)),
+          masterMask_(std::move(masterMask)),
+          slaveMask_(std::move(slaveMask)) {}
 
     Result<StageInputs> bind(const FrameSet& frames,
                              std::span<const ImageSurface> previous) override {
@@ -177,19 +215,27 @@ public:
         PanoRectKernelParameters params;
         params.outputWidth = kOutWidth;
         params.outputHeight = kOutHeight;
-        params.meshWidth = 4;
-        params.meshHeight = 4;
+        params.meshWidth = kMeshWidth;
+        params.meshHeight = kMeshHeight;
+        params.slaveRowBegin = 0;
+        params.slaveRowEnd = kMeshHeight * 65U / 100U;
+        params.masterRowBegin = kMeshHeight * 35U / 100U;
+        params.masterRowEnd = kMeshHeight;
 
         StageInputs inputs;
-        inputs.images = {master->image, slave->image};
-        inputs.buffers = {remap_};
+        inputs.images = {master->image, slave->image, masterMask_,
+                         slaveMask_};
+        inputs.buffers = {masterMesh_, slaveMesh_};
         inputs.parameters.resize(sizeof(params));
         std::memcpy(inputs.parameters.data(), &params, sizeof(params));
         return inputs;
     }
 
 private:
-    BufferSurface remap_;
+    BufferSurface masterMesh_;
+    BufferSurface slaveMesh_;
+    ImageSurface masterMask_;
+    ImageSurface slaveMask_;
 };
 
 // 同一设备上的**另一个** computeProviding，什么都不会做。
@@ -247,8 +293,8 @@ StageRequirement makePanoRectStage(StageID id) {
     panoRect.outputCount = 2;
     ComputeRequest probe;
     probe.kernel = kPanoRectKernel;
-    probe.imageInputCount = 2;
-    probe.bufferInputCount = 1;
+    probe.imageInputCount = 4;
+    probe.bufferInputCount = 2;
     probe.parameterBytes = sizeof(PanoRectKernelParameters);
     panoRect.computeProbe = probe;
     return panoRect;
@@ -266,8 +312,8 @@ StageGraph makeGraph() {
     // 探针里不重复写——编译器会填。
     ComputeRequest probe;
     probe.kernel = kPanoRectKernel;
-    probe.imageInputCount = 2;
-    probe.bufferInputCount = 1;
+    probe.imageInputCount = 4;
+    probe.bufferInputCount = 2;
     probe.parameterBytes = sizeof(PanoRectKernelParameters);
     panoRect.computeProbe = probe;
     graph.stages.push_back(panoRect);
@@ -285,10 +331,18 @@ int main() {
 
     auto master = makeEye(*pool, access, 0.25F);
     auto slave = makeEye(*pool, access, 0.75F);
-    auto remap = makeRemap(*pool, access);
-    check(master.hasValue() && slave.hasValue() && remap.hasValue(),
+    auto masterMask = makeMask(*pool, access, 255U);
+    auto slaveMask = makeMask(*pool, access, 128U);
+    auto masterMesh = makeMesh(*pool, access, /*uReversed=*/false);
+    auto slaveMesh = makeMesh(*pool, access, /*uReversed=*/true);
+    check(master.hasValue() && slave.hasValue() && masterMask.hasValue() &&
+              slaveMask.hasValue() && masterMesh.hasValue() &&
+              slaveMesh.hasValue(),
           "夹具建起来了");
-    if (!master || !slave || !remap) return 1;
+    if (!master || !slave || !masterMask || !slaveMask || !masterMesh ||
+        !slaveMesh) {
+        return 1;
+    }
 
     // 本帧的两路观测。相机号是绑定用来取眼的键。
     const FrameSet frames{
@@ -348,7 +402,9 @@ int main() {
         if (chain) {
             StageExecutor executor{chain.value(), registry, services};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+                kPanoRect, std::make_shared<PanoRectBinding>(
+                    masterMesh.value(), slaveMesh.value(), masterMask.value(),
+                    slaveMask.value()));
             auto ran = executor.run(frames);
             check(!ran, "第二级没绑定时整条链失败，而不是跳过它");
             check(executor.dispatchCount() == 1U,
@@ -371,7 +427,9 @@ int main() {
         if (shortPlan) {
             StageExecutor executor{shortPlan.value(), shortRegistry, services};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+                kPanoRect, std::make_shared<PanoRectBinding>(
+                    masterMesh.value(), slaveMesh.value(), masterMask.value(),
+                    slaveMask.value()));
             check(!executor.run(frames),
                   "返回的租约数与计划的输出张数不符被拒绝");
         }
@@ -380,7 +438,9 @@ int main() {
     // ---- 绑一个计划里不存在的 stage ----
     {
         StageExecutor executor{plan.value(), registry, services};
-        auto binding = std::make_shared<PanoRectBinding>(remap.value());
+        auto binding = std::make_shared<PanoRectBinding>(
+                    masterMesh.value(), slaveMesh.value(), masterMask.value(),
+                    slaveMask.value());
         check(!executor.bindStage(StageID{99}, binding),
               "绑定计划里没有的 stage 被拒绝");
     }
@@ -397,7 +457,9 @@ int main() {
         if (blindPlan) {
             StageExecutor executor{blindPlan.value(), registry, services};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+                kPanoRect, std::make_shared<PanoRectBinding>(
+                    masterMesh.value(), slaveMesh.value(), masterMask.value(),
+                    slaveMask.value()));
             auto ran = executor.run(frames);
             check(!ran, "没有探针的 stage 拒绝执行");
             // **错误码要分得开。** 只断言"失败了"的话，"因为没探针而拒绝"
@@ -428,7 +490,9 @@ int main() {
     // ---- 真执行 ----
     {
         StageExecutor executor{plan.value(), registry, services};
-        auto binding = std::make_shared<PanoRectBinding>(remap.value());
+        auto binding = std::make_shared<PanoRectBinding>(
+                    masterMesh.value(), slaveMesh.value(), masterMask.value(),
+                    slaveMask.value());
         check(executor.bindStage(kPanoRect, binding).operator bool(),
               "绑定 PanoRect");
 
@@ -491,7 +555,9 @@ int main() {
         for (int frame = 0; frame < 5; ++frame) {
             StageExecutor executor{plan.value(), registry, bounded};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+                kPanoRect, std::make_shared<PanoRectBinding>(
+                    masterMesh.value(), slaveMesh.value(), masterMask.value(),
+                    slaveMask.value()));
             auto outputs = executor.run(frames);
             if (!outputs) { allFramesRan = false; break; }
             ++ranFrames;

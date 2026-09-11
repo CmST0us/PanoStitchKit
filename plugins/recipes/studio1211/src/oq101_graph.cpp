@@ -67,8 +67,9 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     // 输出形状不在这里重复写——编译器按 stage 填。
     ComputeRequest panoRectProbe;
     panoRectProbe.kernel = kPanoRectKernel;
-    panoRectProbe.imageInputCount = 2;
-    panoRectProbe.bufferInputCount = 1;
+    // 两眼 + 两张遮罩；两块网格 texcoord 缓冲。
+    panoRectProbe.imageInputCount = 4;
+    panoRectProbe.bufferInputCount = 2;
     panoRectProbe.parameterBytes = sizeof(PanoRectKernelParameters);
     panoRect.computeProbe = panoRectProbe;
     panoRect.requiresAcceleration = requireAcceleration;
