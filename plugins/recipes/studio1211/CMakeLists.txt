@@ -68,6 +68,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # 因此这里也不关闭——否则逐位对照会失败。
 endif()
 
+# GLES 后端的配方 kernel。单独一个目标，理由同下面的 Metal 版。
+add_library(pano_recipe_studio1211_gles STATIC src/gles_compute.cpp)
+add_library(Pano::RecipeStudio1211Gles ALIAS pano_recipe_studio1211_gles)
+target_link_libraries(pano_recipe_studio1211_gles
+    PUBLIC Pano::RecipeStudio1211 Pano::ProviderGles)
+target_compile_features(pano_recipe_studio1211_gles PUBLIC cxx_std_20)
+set_target_properties(pano_recipe_studio1211_gles PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
 # Metal 后端的配方 kernel。**单独一个目标**：RK3588 上把 Metal provider 链进
 # 配方是纯粹的死重量，而 Metal provider 本身在所有平台都能编译，所以这里用
 # 目标切分而不是 #ifdef。
@@ -121,6 +130,16 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_recipe_host_inference)
     set_tests_properties(recipe.studio1211.host_inference PROPERTIES
         TIMEOUT 300 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_gles_compute tests/test_gles_compute.cpp)
+    target_link_libraries(pano_test_recipe_gles_compute
+        PRIVATE Pano::RecipeStudio1211Gles Pano::HostProvider)
+    set_target_properties(pano_test_recipe_gles_compute PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.gles_compute
+        COMMAND pano_test_recipe_gles_compute)
+    set_tests_properties(recipe.studio1211.gles_compute PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
 
     add_executable(pano_test_recipe_metal_compute tests/test_metal_compute.cpp)
     target_link_libraries(pano_test_recipe_metal_compute

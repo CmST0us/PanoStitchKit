@@ -1,0 +1,77 @@
+#pragma once
+
+// `studio1211.pano_rect` 的 **GLES 实现**：同一个 kernel 契约的第三个后端。
+//
+// 契约为了能被三个后端都表达，改过两次：
+//
+//   1. 逐像素 remap 表 → 网格 + 遮罩（GPU 走顶点属性，展开成逐像素表正是
+//      它要避免的事，8K 时约 0.8 GiB）；
+//   2. R8 遮罩 + 参数块里的 sRGB 标志 → 4 通道遮罩 + 描述符里的 transfer
+//      （GL ES 核心没有单通道 sRGB 格式）。
+//
+// 两次都是**写第二/第三个后端**才暴露的。
+//
+// ## 与旧的 `encodePanoRect` 在遮罩采样上有一处已知差异
+//
+// 旧入口里有个 `forceSrgb`：无视 `srgbEncoded`，一律按 sRGB 采样。那是旧 GLES
+// 后端的行为（`src/gpu_compute_gles.cpp` 里 `srgb_sampling` 一次都没出现），
+// 被记在 behavior-baseline 第 4 节、按 D-5 冻结。
+//
+// **这条路径不复制那个缺陷**：遮罩纹理的内部格式由描述符的 transfer 决定，
+// 所以它采样得是对的。两条路因此在非 sRGB 遮罩上会给出不同结果——这是**有意
+// 的**：复制一个已知错误会让后面的修复更难，而端到端逐字节对拍现在钉的还是旧
+// 入口，不受影响。CLI 切过来的那一刻就是 D-5 的修复点。
+//
+// ## 所有输入都必须已经在 GLES 域上
+//
+// 这个 adapter 不做跨域搬运。跨域要由 `ResourceInterop` 协商出一条边、由计划
+// 插入显式的 Transfer 节点。
+
+#include <cstddef>
+#include <memory>
+
+#include "pano/contracts/media.hpp"
+#include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/mesh_slot.hpp"
+#include "pano/platforms/gles/resource_cache.hpp"
+#include "pano/platforms/gles/resource_pool.hpp"
+#include "pano/recipes/studio1211/host_compute.hpp"
+
+namespace pano::recipes::studio1211 {
+
+class Studio1211GlesCompute : public ComputeProviding {
+public:
+    Studio1211GlesCompute(
+        platforms::gles::GlesContext& context,
+        std::shared_ptr<platforms::gles::GlesResourcePool> pool)
+        : context_(&context),
+          pool_(std::move(pool)),
+          cache_(context.api()),
+          meshSlot_(context.api()) {}
+
+    bool supports(const ComputeRequest& request) const override;
+    Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs) override;
+
+    std::size_t dispatchCount() const noexcept { return dispatches_; }
+    // 网格拓扑重建了几次。尺寸不变时它不该增长。
+    std::uint64_t topologyGeneration() const noexcept {
+        return meshSlot_.generation();
+    }
+
+private:
+    platforms::gles::GlesContext* context_;
+    std::shared_ptr<platforms::gles::GlesResourcePool> pool_;
+    platforms::gles::GlesResourceCache cache_;
+    platforms::gles::GlesMeshSlot meshSlot_;
+    std::vector<PanoMeshVertex> positions_;
+    std::vector<std::uint32_t> indices_;
+    std::uint32_t topologyWidth_ = 0;
+    std::uint32_t topologyHeight_ = 0;
+    std::size_t dispatches_ = 0;
+};
+
+}  // namespace pano::recipes::studio1211

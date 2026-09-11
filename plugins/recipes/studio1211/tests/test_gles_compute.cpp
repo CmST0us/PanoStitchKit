@@ -1,0 +1,502 @@
+// 同一个 kernel 契约，第三个后端。
+//
+// 钉的是"契约是不是契约"，不是 GLES 渲染得对不对（那由
+// `sdk.migration_gles_pano_rect` 的逐位对照管着）：
+//
+//   * 三个实现对同一批请求给出**逐条相同**的 supports() 判断；
+//   * 所有输入都必须已经在 GLES 域上——kernel 里不做跨域搬运；
+//   * 遮罩的判据与另外两个后端逐条相同（含 transfer 必须显式）；
+//   * 网格拓扑只在尺寸变化时重建；
+//   * 输出里真的有东西，而且 outputs[0]/[1] 的顺序与另外两个后端一致。
+//
+// 没有 EGL/GLES 的机器上返回 77（ctest 记为 Skipped）。
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/resource_access.hpp"
+#include "pano/platforms/gles/resource_pool.hpp"
+#include "pano/platforms/host/resource_access.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
+#include "pano/recipes/studio1211/gles_compute.hpp"
+#include "pano/recipes/studio1211/host_compute.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::recipes::studio1211;
+using pano::platforms::gles::GlesContext;
+using pano::platforms::gles::GlesResourceAccess;
+using pano::platforms::gles::GlesResourcePool;
+using pano::platforms::host::HostResourceAccess;
+using pano::platforms::host::HostResourcePool;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+constexpr std::uint32_t kSourceSize = 32;
+constexpr std::uint32_t kOutWidth = 16;
+constexpr std::uint32_t kOutHeight = 8;
+constexpr std::uint32_t kMeshWidth = 8;
+constexpr std::uint32_t kMeshHeight = 8;
+
+ImageDescriptor bgra8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::bgra;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::float16;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 16;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+ImageDescriptor maskDescriptor(std::uint32_t width, std::uint32_t height,
+                               bool srgb) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    descriptor.color.transfer =
+        srgb ? ColorSpec::Transfer::sRgb : ColorSpec::Transfer::linear;
+    return descriptor;
+}
+
+ComputeRequest makeRequest() {
+    ComputeRequest request;
+    request.kernel = kPanoRectKernel;
+    request.imageInputCount = 4;
+    request.bufferInputCount = 2;
+    request.output = bgra8(kOutWidth, kOutHeight);
+    request.outputCount = 2;
+    request.parameterBytes = sizeof(PanoRectKernelParameters);
+    return request;
+}
+
+PanoRectKernelParameters makeParameters() {
+    PanoRectKernelParameters params;
+    params.outputWidth = kOutWidth;
+    params.outputHeight = kOutHeight;
+    params.meshWidth = kMeshWidth;
+    params.meshHeight = kMeshHeight;
+    params.slaveRowBegin = 0;
+    params.slaveRowEnd = kMeshHeight * 65U / 100U;
+    params.masterRowBegin = kMeshHeight * 35U / 100U;
+    params.masterRowEnd = kMeshHeight;
+    return params;
+}
+
+std::span<const std::byte> asBytes(const PanoRectKernelParameters& params) {
+    return std::span<const std::byte>{
+        reinterpret_cast<const std::byte*>(&params), sizeof(params)};
+}
+
+std::uint16_t toHalf(float value) {
+    if (value <= 0.0F) return 0U;
+    if (value >= 1.0F) return 0x3C00U;
+    int exponent = -1;
+    float mantissa = value;
+    while (mantissa < 1.0F) {
+        mantissa *= 2.0F;
+        ++exponent;
+    }
+    const auto fraction =
+        static_cast<std::uint16_t>((mantissa - 1.0F) * 1024.0F + 0.5F);
+    return static_cast<std::uint16_t>(((15 - exponent) << 10) |
+                                      (fraction & 0x3FFU));
+}
+
+// 在主机上造图再**显式上传**到 GLES 域。上传是可计量的一步，不是 kernel 的
+// 副作用。
+Result<ImageSurface> upload(HostResourcePool& hostPool,
+                            HostResourceAccess& hostAccess,
+                            GlesResourcePool& glesPool,
+                            GlesResourceAccess& glesAccess,
+                            const ImageDescriptor& descriptor,
+                            const std::function<void(std::uint8_t*, std::uint32_t,
+                                                     std::uint32_t)>& fill) {
+    auto hostLease = hostPool.acquireImage(descriptor);
+    if (!hostLease) return std::move(hostLease).error();
+    {
+        auto view = hostAccess.mapOutput(hostLease.value(), descriptor);
+        if (!view) return std::move(view).error();
+        auto plane = view.value()->plane(0U);
+        if (!plane) return std::move(plane).error();
+        for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+            fill(plane.value().data + y * plane.value().rowStride, y,
+                 descriptor.width);
+        }
+    }
+    auto hostPublished = std::move(hostLease).value().publish(Completion{});
+    if (!hostPublished) return std::move(hostPublished).error();
+    const ImageSurface hostSurface{descriptor,
+                                   std::move(hostPublished).value()};
+
+    auto deviceLease = glesPool.acquireImage(descriptor);
+    if (!deviceLease) return std::move(deviceLease).error();
+    if (Status ok = glesAccess.uploadFromHost(hostSurface, deviceLease.value(),
+                                              descriptor);
+        !ok) {
+        return std::move(ok).error();
+    }
+    auto published = std::move(deviceLease).value().publish(Completion{});
+    if (!published) return std::move(published).error();
+    return ImageSurface{descriptor, std::move(published).value()};
+}
+
+Result<BufferSurface> makeMesh(GlesResourcePool& pool,
+                               GlesResourceAccess& access, bool uReversed) {
+    BufferDescriptor descriptor;
+    descriptor.elementStride =
+        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
+    descriptor.byteSize = static_cast<std::uint64_t>(descriptor.elementStride) *
+        kMeshWidth * kMeshHeight;
+    std::vector<PanoMeshTexCoord> points(kMeshWidth * kMeshHeight);
+    for (std::uint32_t y = 0; y < kMeshHeight; ++y) {
+        for (std::uint32_t x = 0; x < kMeshWidth; ++x) {
+            const float ramp =
+                static_cast<float>(x) / static_cast<float>(kMeshWidth - 1U);
+            points[y * kMeshWidth + x].u =
+                uReversed ? (0.9F - 0.8F * ramp) : (0.1F + 0.8F * ramp);
+            points[y * kMeshWidth + x].v =
+                static_cast<float>(y) / static_cast<float>(kMeshHeight - 1U);
+        }
+    }
+    auto lease = pool.acquireBuffer(descriptor);
+    if (!lease) return std::move(lease).error();
+    const auto* raw = reinterpret_cast<const std::byte*>(points.data());
+    if (Status ok = access.uploadBuffer(
+            lease.value(),
+            std::span<const std::byte>{raw, points.size() *
+                                                sizeof(PanoMeshTexCoord)});
+        !ok) {
+        return std::move(ok).error();
+    }
+    auto published = std::move(lease).value().publish(Completion{});
+    if (!published) return std::move(published).error();
+    return BufferSurface{descriptor, std::move(published).value()};
+}
+
+// 三个实现必须对同一批请求给出逐条相同的判断。
+void testSupportsAgrees(Studio1211GlesCompute& gles,
+                        Studio1211HostCompute& host) {
+    struct Case {
+        const char* name;
+        ComputeRequest request;
+    };
+    std::vector<Case> cases;
+    cases.push_back({"正常请求", makeRequest()});
+    ComputeRequest other = makeRequest();
+    other.kernel = "studio1211.cylinder";
+    cases.push_back({"另一个 kernel", other});
+    other = makeRequest();
+    other.kernel = "studio1211.pano_rect.v2";
+    cases.push_back({"前缀相同的名字", other});
+    other = makeRequest();
+    other.imageInputCount = 2;
+    cases.push_back({"只给两眼", other});
+    other = makeRequest();
+    other.bufferInputCount = 1;
+    cases.push_back({"只给一块网格", other});
+    other = makeRequest();
+    other.outputCount = 1;
+    cases.push_back({"只要一张输出", other});
+    other = makeRequest();
+    other.parameterBytes = sizeof(PanoRectKernelParameters) - 1U;
+    cases.push_back({"参数字节数不对", other});
+    other = makeRequest();
+    other.output.channels = ChannelOrder::rgba;
+    cases.push_back({"RGBA 输出", other});
+    other = makeRequest();
+    other.output.sample = SampleType::float16;
+    other.output.bitsPerSample = 16;
+    cases.push_back({"float16 输出", other});
+
+    bool anyAccepted = false;
+    bool anyRefused = false;
+    for (const Case& item : cases) {
+        const bool onGles = gles.supports(item.request);
+        const bool onHost = host.supports(item.request);
+        anyAccepted = anyAccepted || onGles;
+        anyRefused = anyRefused || !onGles;
+        check(onGles == onHost,
+              std::string{"GLES 与 host 对「"} + item.name + "」判断一致");
+    }
+    // 非空性守卫：既要有被接受的也要有被拒绝的，否则"判断一致"可以由
+    // "两边都恒真/恒假"意外满足。
+    check(anyAccepted, "这批用例里有被接受的");
+    check(anyRefused, "这批用例里有被拒绝的");
+}
+
+}  // namespace
+
+int main() {
+    std::printf("同一个 kernel 契约，第三个后端\n");
+
+    GlesContext context;
+    if (Status ready = context.initialize(); !ready) {
+        std::printf("\n这台机器上没有可用的 GLES：%s\n",
+                    std::move(ready).error().message().c_str());
+        return failures == 0 ? 77 : 1;
+    }
+
+    auto glesPool = GlesResourcePool::create(context.api());
+    check(glesPool.hasValue(), "建 GLES 资源池");
+    if (!glesPool) return 1;
+    auto hostPool = HostResourcePool::create();
+    auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
+    GlesResourceAccess glesAccess{glesPool.value(), hostAccess};
+
+    Studio1211GlesCompute gles{context, glesPool.value()};
+    Studio1211HostCompute host{hostAccess, domains::host};
+    testSupportsAgrees(gles, host);
+
+    const auto eyeFill = [](float level) {
+        return [level](std::uint8_t* row, std::uint32_t, std::uint32_t width) {
+            auto* samples = reinterpret_cast<std::uint16_t*>(row);
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const float shade = level *
+                    (0.4F + 0.6F * static_cast<float>(x) /
+                                static_cast<float>(width));
+                samples[x * 4U + 0U] = toHalf(shade);
+                samples[x * 4U + 1U] = toHalf(shade);
+                samples[x * 4U + 2U] = toHalf(shade);
+                samples[x * 4U + 3U] = toHalf(1.0F);
+            }
+        };
+    };
+    const auto maskFill = [](std::uint8_t coverage) {
+        return [coverage](std::uint8_t* row, std::uint32_t,
+                          std::uint32_t width) {
+            // 只有通道 0 是遮罩值，其余刻意填别的——读错通道要显出来。
+            for (std::uint32_t x = 0; x < width; ++x) {
+                row[x * 4U + 0U] = coverage;
+                row[x * 4U + 1U] = static_cast<std::uint8_t>(255U - coverage);
+                row[x * 4U + 2U] = static_cast<std::uint8_t>(coverage / 2U);
+                row[x * 4U + 3U] = 255U;
+            }
+        };
+    };
+
+    auto master = upload(*hostPool, *hostAccess, *glesPool.value(), glesAccess,
+                         rgba16Float(kSourceSize, kSourceSize), eyeFill(0.25F));
+    auto slave = upload(*hostPool, *hostAccess, *glesPool.value(), glesAccess,
+                        rgba16Float(kSourceSize, kSourceSize), eyeFill(0.85F));
+    auto masterMask =
+        upload(*hostPool, *hostAccess, *glesPool.value(), glesAccess,
+               maskDescriptor(kSourceSize, kSourceSize, true), maskFill(255U));
+    auto slaveMask =
+        upload(*hostPool, *hostAccess, *glesPool.value(), glesAccess,
+               maskDescriptor(kSourceSize, kSourceSize, true), maskFill(144U));
+    auto masterMesh = makeMesh(*glesPool.value(), glesAccess, false);
+    auto slaveMesh = makeMesh(*glesPool.value(), glesAccess, true);
+    check(master.hasValue() && slave.hasValue() && masterMask.hasValue() &&
+              slaveMask.hasValue() && masterMesh.hasValue() &&
+              slaveMesh.hasValue(),
+          "夹具建起来了（两眼与遮罩都是显式上传的）");
+    if (!master || !slave || !masterMask || !slaveMask || !masterMesh ||
+        !slaveMesh) {
+        return 1;
+    }
+
+    const std::vector<ImageSurface> images{master.value(), slave.value(),
+                                           masterMask.value(),
+                                           slaveMask.value()};
+    const std::vector<BufferSurface> buffers{masterMesh.value(),
+                                             slaveMesh.value()};
+
+    auto acquireTargets = [&](std::uint32_t count) {
+        std::vector<WritableLease> targets;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            auto target =
+                glesPool.value()->acquireImage(bgra8(kOutWidth, kOutHeight));
+            if (target) targets.push_back(std::move(target).value());
+        }
+        return targets;
+    };
+
+    // ---- 主机域的输入必须被拒绝 ----
+    {
+        auto hostEye =
+            hostPool->acquireImage(rgba16Float(kSourceSize, kSourceSize));
+        if (hostEye) {
+            auto published = std::move(hostEye).value().publish(Completion{});
+            if (published) {
+                const ImageSurface onHost{rgba16Float(kSourceSize, kSourceSize),
+                                          std::move(published).value()};
+                const std::vector<ImageSurface> mixed{
+                    onHost, slave.value(), masterMask.value(),
+                    slaveMask.value()};
+                auto targets = acquireTargets(2);
+                auto refused = gles.submit(makeRequest(), mixed, buffers,
+                                           asBytes(makeParameters()),
+                                           std::span<WritableLease>{targets});
+                check(!refused, "主机域的输入被拒绝");
+                if (!refused) {
+                    check(refused.error().code() ==
+                              ErrorCode::incompatibleSurface,
+                          "理由是面不兼容（跨域），不是查不到");
+                }
+            }
+        }
+    }
+
+    // ---- 编码方式未标明的遮罩要被拒绝 ----
+    {
+        ImageDescriptor vague = maskDescriptor(kSourceSize, kSourceSize, true);
+        vague.color.transfer = ColorSpec::Transfer::unspecified;
+        auto lease = glesPool.value()->acquireImage(vague);
+        if (lease) {
+            auto published = std::move(lease).value().publish(Completion{});
+            if (published) {
+                const ImageSurface vagueMask{vague,
+                                             std::move(published).value()};
+                const std::vector<ImageSurface> unclear{
+                    master.value(), slave.value(), vagueMask,
+                    slaveMask.value()};
+                auto targets = acquireTargets(2);
+                check(!gles.submit(makeRequest(), unclear, buffers,
+                                   asBytes(makeParameters()),
+                                   std::span<WritableLease>{targets}),
+                      "编码方式未标明的遮罩被拒绝");
+            }
+        }
+    }
+
+    // ---- 真派发 ----
+    std::vector<std::vector<std::uint8_t>> planes;
+    {
+        auto targets = acquireTargets(2);
+        check(targets.size() == 2U, "申请两张 GLES 输出纹理");
+        auto published = gles.submit(makeRequest(), images, buffers,
+                                     asBytes(makeParameters()),
+                                     std::span<WritableLease>{targets});
+        check(published.hasValue(), "GLES 派发成功");
+        if (!published) {
+            std::printf("  [调试] %s\n", published.error().message().c_str());
+        }
+        if (published) {
+            check(published.value().size() == 2U, "拿回两张");
+            check(gles.dispatchCount() == 1U, "派发计了一次");
+
+            // 输出是 GL 纹理，读它必须走显式回读。
+            for (const ResourceLease& lease : published.value()) {
+                const ImageSurface surface{bgra8(kOutWidth, kOutHeight), lease};
+                auto landing =
+                    hostPool->acquireImage(bgra8(kOutWidth, kOutHeight));
+                if (!landing) break;
+                auto landed = glesAccess.copyToHost(
+                    surface, bgra8(kOutWidth, kOutHeight),
+                    std::move(landing).value());
+                if (!landed) break;
+                const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
+                                          std::move(landed).value()};
+                auto view = hostAccess->mapRead(onHost);
+                if (!view) break;
+                auto plane = view.value()->plane(0U);
+                if (!plane) break;
+                std::vector<std::uint8_t> pixels(
+                    static_cast<std::size_t>(kOutWidth) * kOutHeight * 4U);
+                for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                    std::memcpy(pixels.data() +
+                                    static_cast<std::size_t>(y) * kOutWidth * 4U,
+                                plane.value().data + y * plane.value().rowStride,
+                                static_cast<std::size_t>(kOutWidth) * 4U);
+                }
+                planes.push_back(std::move(pixels));
+            }
+            check(planes.size() == 2U, "两张都回读成功");
+        }
+    }
+
+    if (planes.size() == 2U) {
+        bool anyNonZero = false;
+        for (std::uint8_t value : planes[0]) {
+            if (value != 0U) { anyNonZero = true; break; }
+        }
+        check(anyNonZero, "outputs[0] 里有渲染结果");
+        check(planes[0] != planes[1], "两张 MRT 内容不同");
+
+        // 与另外两个后端同样的判据。
+        // **注意通道序**：GLES 的回读走 GL_RGBA，而描述符说的是 BGRA——
+        // 通道顺序由调用方负责（见 resource_access.cpp 的注释），所以这里
+        // 取的下标是 R 在前。
+        std::uint64_t lowerLevel = 0;
+        std::uint64_t upperLevel = 0;
+        std::uint64_t lowerAlpha = 0;
+        std::uint64_t upperAlpha = 0;
+        for (std::size_t i = 0; i < planes[0].size(); i += 4U) {
+            lowerLevel += planes[0][i];
+            upperLevel += planes[1][i];
+            lowerAlpha += planes[0][i + 3U];
+            upperAlpha += planes[1][i + 3U];
+        }
+        check(lowerLevel < upperLevel,
+              "outputs[0] 比 outputs[1] 暗（[0]=master(0.25)、[1]=slave(0.85)）");
+        check(lowerAlpha > upperAlpha,
+              "outputs[0] 的 alpha 高于 outputs[1]（遮罩 255 vs 144，没接反）");
+
+        auto gradient = [&](const std::vector<std::uint8_t>& pixels) {
+            std::int64_t left = 0;
+            std::int64_t right = 0;
+            for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                const std::size_t row =
+                    static_cast<std::size_t>(y) * kOutWidth * 4U;
+                left += pixels[row + 1U * 4U];
+                right += pixels[row + (kOutWidth - 2U) * 4U];
+            }
+            return right - left;
+        };
+        check(gradient(planes[0]) > 0,
+              "outputs[0] 横向递增（master 网格的 u 随 x 递增）");
+        check(gradient(planes[1]) < 0,
+              "outputs[1] 横向递减（slave 网格的 u 随 x 递减）");
+    }
+
+    // ---- 网格尺寸不变时不重建拓扑 ----
+    {
+        const std::uint64_t before = gles.topologyGeneration();
+        const std::size_t dispatchedBefore = gles.dispatchCount();
+        auto targets = acquireTargets(2);
+        auto again = gles.submit(makeRequest(), images, buffers,
+                                 asBytes(makeParameters()),
+                                 std::span<WritableLease>{targets});
+        check(again.hasValue(), "再派发一次成功");
+        check(gles.dispatchCount() == dispatchedBefore + 1U, "派发计了一次");
+        // 拓扑只由网格尺寸决定；尺寸没变就不该重建 VAO 与那两块缓冲。
+        check(gles.topologyGeneration() == before, "尺寸不变时拓扑没有重建");
+    }
+
+    if (failures != 0) {
+        std::printf("\n%d 处不满足\n", failures);
+        return 1;
+    }
+    std::printf("\n全部通过\n");
+    return 0;
+}
