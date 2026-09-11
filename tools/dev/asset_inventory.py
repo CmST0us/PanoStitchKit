@@ -259,6 +259,26 @@ MIGRATED: dict[str, str] = {
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
 # 这些**不计入**已完成——按整文件计会高估进度。
+# 按**已记录的决定**不迁移的文件，以及决定的出处。
+#
+# 与 PARTIALLY_MIGRATED 分开：那个是"迁了一部分，剩下的还要迁"，这个是"剩下的
+# 部分按决定就留在旧实现里，直到 P5 整体退役"。两者混在一起时，燃尽数字里那
+# 三万行看起来都像"还没干的活"，实际有相当一部分是**已经决定不干**的。
+#
+# 这不改变燃尽的口径——不退役旧实现就不算完，headline 仍按整份文件算。它只是把
+# 剩余量分成"按决定保留"与"确实没迁"两类，让读的人知道差距在哪。
+DEFERRED_BY_DECISION: dict[str, str] = {
+    "src/gpu_compute.cpp": "会话外观与二十余个入口的转发属于组合层；"
+                          "整份搬过去等于重建那个单体（ROADMAP P3）",
+    "src/metal_gpu.cpp": "三个渲染 operation 与原生帧桥接均已迁出；"
+                        "剩下的会话外观（池容量策略、缓存裁剪、传输计数）属于组合层",
+    "src/pis_flow_ai_estimator.cpp": "跨 CoreML、GPU 处理与串行 worker 的编排，"
+                                    "属于 P4 规模的组合，不按 operation 迁",
+    "src/hw_video_codec_ffmpeg.cpp": "P3.5；板子上没有可验证的 CUDA/VAAPI 设备"
+                                    "（ROADMAP D-3）",
+    "src/gpu_compute_cuda.cpp": "P3.5；同上（ROADMAP D-3）",
+}
+
 PARTIALLY_MIGRATED: dict[str, str] = {
     "src/video_toolbox_codec.mm": "HEVC Main10 **解码器**（host P010 那一路）→ "
                                  "platforms/providers/apple-video；参数集校验拆成"
@@ -394,6 +414,13 @@ def render(assets: list[Asset]) -> str:
     remaining = [a for a in production_sources if str(a.path) not in MIGRATED]
     remaining_lines = sum(a.loc for a in remaining)
     total_lines = sum(a.loc for a in production_sources)
+    deferred = [a for a in remaining if str(a.path) in DEFERRED_BY_DECISION]
+    deferred_lines = sum(a.loc for a in deferred)
+    partial_remaining = [a for a in remaining
+                         if str(a.path) in PARTIALLY_MIGRATED
+                         and str(a.path) not in DEFERRED_BY_DECISION]
+    partial_lines = sum(a.loc for a in partial_remaining)
+    untouched_lines = remaining_lines - deferred_lines - partial_lines
 
     lines += [
         "## 迁移燃尽（P2–P4）",
@@ -411,6 +438,30 @@ def render(assets: list[Asset]) -> str:
         f"| 待迁移行数 | {remaining_lines:,} |",
         f"| 完成度（按行） | "
         f"{100.0 * (total_lines - remaining_lines) / total_lines:.1f}% |",
+        "",
+        "口径不变：**不退役旧实现就不算完**，上面按整份文件算。但那三万行里有相当",
+        "一部分不是「还没干的活」，所以再分一层——否则读数字的人会把「已经决定保留」",
+        "当成「落后」。",
+        "",
+        "| 剩余行数的去向 | 行数 | 说明 |",
+        "| --- | ---: | --- |",
+        f"| 按决定保留到 P5 | {deferred_lines:,} | 见下表，每条都指向 ROADMAP 里的决定 |",
+        f"| 大文件的剩余部分 | {partial_lines:,} | 已迁走一部分，剩下的仍要迁 |",
+        f"| 尚未开始 | {untouched_lines:,} | |",
+        "",
+        "### 按决定保留到 P5",
+        "",
+        "**行数是整份文件的大小，不是剩余部分的大小**——与上面的 headline 同一套",
+        "保守口径。`metal_gpu.cpp` 的 4,499 行里绝大部分已经迁出，留下的只有会话",
+        "外观；它仍按 4,499 计，因为旧实现一天不退役，那份文件就一天还在。这张表",
+        "回答的是「这些文件为什么还在」，不是「还剩多少行要写」。",
+        "",
+        "| 文件 | 整份行数 | 决定 |",
+        "| --- | ---: | --- |",
+    ] + [
+        f"| `{a.path}` | {a.loc} | {DEFERRED_BY_DECISION[str(a.path)]} |"
+        for a in sorted(deferred, key=lambda x: -x.loc)
+    ] + [
         "",
         "### 已迁移",
         "",
