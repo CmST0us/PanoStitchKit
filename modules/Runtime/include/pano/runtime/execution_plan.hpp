@@ -29,9 +29,12 @@ struct PlannedStage {
     BackendDeviceID device;
     ResourceDomainID domain;
     ImageDescriptor output;
+    // 该 stage 产出几张同描述的输出面。
+    std::uint32_t outputCount = 1;
     // 该 stage 是否由加速实现承担。软件替代必须能被看见。
     bool accelerated = false;
-    // 该 stage 输出面的字节数，计入预算。
+    // 该 stage **所有**输出面的字节数合计，计入预算。多输出的 stage 要占
+    // 多份显存——按一张算会让预算系统性地低估。
     std::uint64_t outputBytes = 0;
 };
 

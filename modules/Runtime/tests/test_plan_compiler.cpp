@@ -389,6 +389,75 @@ void testDisabledProvidersAreExcludedWithAReason() {
           "剩余候选都不满足加速要求（另有候选被显式禁用）");
 }
 
+// 多输出的 stage 必须按张数占预算、按张数进指纹。
+//
+// 把它按一张算不会报错，只会让预算**系统性低估**——PanoRect 一次出两张 8K
+// MRT，少算的那张是 225 MiB。这类错误在小分辨率上永远不会暴露。
+void testMultipleOutputsCostAndFingerprintMore() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    interop.allowNativeShare(domains::host, domains::host, {});
+    PlanCompiler compiler{catalog, graph, interop};
+
+    StageGraph single = makeGraph();
+    StageGraph doubled = makeGraph();
+    doubled.stages.front().outputCount = 2;
+
+    ExecutionPolicy policy;
+    auto onePlan = compiler.compile(single, policy);
+    auto twoPlan = compiler.compile(doubled, policy);
+    CHECK(onePlan.hasValue());
+    CHECK(twoPlan.hasValue());
+    if (onePlan && twoPlan) {
+        const std::uint64_t oneBytes =
+            onePlan.value().stages().front().outputBytes;
+        const std::uint64_t twoBytes =
+            twoPlan.value().stages().front().outputBytes;
+        CHECK(oneBytes != 0);
+        CHECK(twoBytes == oneBytes * 2);
+        // 同样的描述出一张还是两张，是两份不同的计划。
+        CHECK(onePlan.value().fingerprint() != twoPlan.value().fingerprint());
+    }
+
+    // 上面那条其实也能由 reservedBytes 的差别成立——总预算进了指纹。
+    // **只有这一组能证明张数本身进了指纹**：两份计划的总张数相同（3 张），
+    // 只是分布不同，于是 reservedBytes 完全一致。它们仍然是两份不同的计划：
+    // 哪一个 stage 要同时持有两张面，决定了峰值出现在哪里。
+    StageGraph frontHeavy = makeGraph();
+    frontHeavy.stages.front().outputCount = 2;
+    StageGraph backHeavy = makeGraph();
+    backHeavy.stages.back().outputCount = 2;
+    auto frontPlan = compiler.compile(frontHeavy, policy);
+    auto backPlan = compiler.compile(backHeavy, policy);
+    CHECK(frontPlan.hasValue());
+    CHECK(backPlan.hasValue());
+    if (frontPlan && backPlan) {
+        CHECK(frontPlan.value().reservedBytes() ==
+              backPlan.value().reservedBytes());
+        CHECK(frontPlan.value().fingerprint() !=
+              backPlan.value().fingerprint());
+    }
+
+    // 预算刚好够一张、不够两张时必须失败，而不是悄悄按一张过。
+    ExecutionPolicy tight;
+    // 单输出图要 2 张的字节（两个 stage 各一张）；双输出图要 3 张。
+    // 预算给 2.5 张：单输出够，双输出不够。
+    tight.memoryBudgetBytes = 64 * 64 * 4 * 5 / 2;
+    CHECK(compiler.compile(single, tight).hasValue());
+    CHECK(!compiler.compile(doubled, tight));
+
+    // 一张都不出的 stage 是无意义的，如实拒绝而不是当成一张。
+    StageGraph none = makeGraph();
+    none.stages.front().outputCount = 0;
+    CHECK(!compiler.compile(none, policy));
+}
+
 void testEmptyAndInvalidGraphs() {
     const DeviceCatalog catalog = makeCatalog();
     ProviderRegistry registry;
@@ -424,6 +493,7 @@ int main() {
     testBudgetFailureNamesTheMinimum();
     testFingerprintTracksTheWholePlan();
     testDisabledProvidersAreExcludedWithAReason();
+    testMultipleOutputsCostAndFingerprintMore();
     testEmptyAndInvalidGraphs();
 
     if (failures != 0) {

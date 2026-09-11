@@ -89,6 +89,9 @@ struct ImageOperationRequest {
     ImageDescriptor destination;
 };
 
+// **这个协议保持单输入单输出。** resize / crop / copy / rotate 各自就是一张图
+// 进、一张图出；给它加上数量只会让每个实现都写一段"必须等于 1"的校验。配方
+// kernel 与推理不同——那两者有真实的多输出，见各自的 outputCount。
 class ImageProcessing {
 public:
     virtual ~ImageProcessing() = default;
@@ -127,6 +130,16 @@ struct ComputeRequest {
     // 一段标量参数。见 `buffer.hpp`。
     std::size_t bufferInputCount = 0;
     ImageDescriptor output;
+    // 输出面的数量。**同一个描述符，出几张。**
+    //
+    // 产品的 PanoRect 一次光栅出两张 MRT（upper=slave、lower=master），AI 光流
+    // 一次推理出两张同尺寸的流场。把它们拆成两次提交不只是难看——那是**真的
+    // 多跑一遍光栅、多跑一遍模型**，代价翻倍。
+    //
+    // 只声明数量、不逐个列出描述符，理由与 `imageInputCount` 一致：逐个列会让
+    // 这个结构随 kernel 不断增长。已知的两个多输出 kernel 里，几张输出的描述符
+    // 完全相同；真出现异构输出时再按那时的证据改。
+    std::uint32_t outputCount = 1;
 
     // 逐帧的标量参数，按 kernel 名字约定布局。**只放标量**：大对象走
     // bufferInputCount，不要打包进这里——一段不透明字节里藏着几百 KB 的网格，
@@ -142,14 +155,15 @@ public:
     // **不要**退化成一个"差不多"的通用操作。
     virtual bool supports(const ComputeRequest& request) const = 0;
 
-    // 三组输入的数量必须与请求里声明的一致——provider 要自己核对，而不是
-    // 相信调用方。数量对不上时返回错误，不要按较短的那个截断。
-    // 返回已发布的只读租约，理由同 `ImageProcessing::submit`。
-    virtual Result<ResourceLease> submit(const ComputeRequest& request,
-                                         std::span<const ImageSurface> images,
-                                         std::span<const BufferSurface> buffers,
-                                         std::span<const std::byte> parameters,
-                                         WritableLease output) = 0;
+    // 三组输入与输出的数量都必须与请求里声明的一致——provider 要自己核对，
+    // 而不是相信调用方。数量对不上时返回错误，不要按较短的那个截断。
+    // 返回已发布的只读租约，顺序与传入的写租约一一对应，理由同
+    // `ImageProcessing::submit`。
+    virtual Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs) = 0;
 };
 
 // 一次推理请求。
@@ -161,7 +175,12 @@ struct InferenceRequest {
     // 形如 "studio1211.ai_overlap"。配方与 provider 对这个名字达成一致。
     std::string model;
     ImageDescriptor input;
+    // 输入面的数量。AI 重叠要两条带（两眼各一条），不是一张。
+    std::uint32_t inputCount = 1;
     ImageDescriptor output;
+    // 输出面的数量。同一个模型一次跑出两张同尺寸的流场（正反两向），
+    // 拆成两次提交就是把推理跑两遍。理由与 `ComputeRequest::outputCount` 相同。
+    std::uint32_t outputCount = 1;
     // 每帧都会变的张量形状要在这里声明；provider 据此判断能否支持，而不是
     // 在第一帧才发现形状不合。
     std::uint32_t batch = 1;
@@ -179,10 +198,10 @@ public:
     // 这个模型在这组形状上是否真的能跑。缺权重、形状不支持、精度不满足都要
     // 如实拒绝——**不要**返回 true 然后在 submit 里退化成另一种精度。
     virtual bool supports(const InferenceRequest& request) const = 0;
-    // 返回已发布的只读租约，理由同 `ImageProcessing::submit`。
-    virtual Result<ResourceLease> submit(const InferenceRequest& request,
-                                         const ImageSurface& input,
-                                         WritableLease output) = 0;
+    // 返回已发布的只读租约，顺序与传入的写租约一一对应。
+    virtual Result<std::vector<ResourceLease>> submit(
+        const InferenceRequest& request, std::span<const ImageSurface> inputs,
+        std::span<WritableLease> outputs) = 0;
 };
 
 }  // namespace pano

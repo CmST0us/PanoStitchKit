@@ -25,16 +25,18 @@
 //   images[1]  slave （camera 1）RGBA16Float
 //   buffers[0] `PanoRectCpuRemapPoint` 数组，长度 = 输出像素数
 //   parameters `PanoRectKernelParameters`
-//   output     BGRA8，尺寸取自参数
+//   outputs    两张 BGRA8：[0] = master/lower，[1] = slave/upper
 //
-// ## 一个 stage 两张 MRT：v1 的 StageGraph 表达不了
+// ## 两张 MRT 在一次派发里出
 //
-// 产品的 PanoRect 一次出**两张** MRT（upper=slave、lower=master），而
-// `StageRequirement` 只有一个 `output`。这里的处理是让 kernel 每次只出一张，
-// 由 `eye` 参数选；两张就提交两次。这不是理想形状——它让"一次光栅两次采样"
-// 的实现无法表达为一次派发——但**把不匹配放在参数里是显式的**，而把一个
-// 双输出 stage 硬塞进单输出的 StageGraph 会让计划里的尺寸与实际产出对不上。
-// 记为 §7 的一条待确认事项。
+// `outputCount = 2`：outputs[0] 是 lower/master/camera 0，outputs[1] 是
+// upper/slave/camera 1。**顺序按 camera 序号**，不按 `PanoRectBgra8Pair` 的
+// 字段顺序（那个结构是 upper 在前）——两处顺序不同是有意的，所以实现里那一步
+// 赋值必须显式写出来，不能靠"看起来一一对应"。
+//
+// 这里一度是"每次出一张，由 eye 参数选，两张就提交两次"。那样做不只是难看：
+// 产品的 PanoRect 是**一次光栅、两个 MRT**，拆成两次提交就是把整个光栅循环
+// 跑两遍。`ComputeRequest::outputCount` 就是为这件事加的。
 
 #include <cstdint>
 #include <memory>
@@ -49,14 +51,6 @@ namespace pano::recipes::studio1211 {
 // 诊断里，是契约的一部分。
 inline constexpr const char* kPanoRectKernel = "studio1211.pano_rect";
 
-// 选哪一张 MRT。数值与产品的 camera 序号一致，不要重排。
-enum class PanoRectEye : std::uint32_t {
-    // camera 0 / lower。
-    master = 0,
-    // camera 1 / upper。
-    slave = 1,
-};
-
 // `kPanoRectKernel` 的标量参数块。
 //
 // **按值逐字节传递**，所以布局是契约：不要插入指针、不要依赖默认值。
@@ -67,7 +61,6 @@ struct PanoRectKernelParameters {
     std::uint32_t outputHeight = 0;
     std::uint32_t meshWidth = 0;
     std::uint32_t meshHeight = 0;
-    PanoRectEye eye = PanoRectEye::master;
 };
 
 // `studio1211.cylinder` 的 kernel 名。
@@ -110,27 +103,27 @@ public:
 
     // 认两个 kernel：`studio1211.pano_rect` 与 `studio1211.cylinder`。
     bool supports(const ComputeRequest& request) const override;
-    Result<ResourceLease> submit(const ComputeRequest& request,
-                                 std::span<const ImageSurface> images,
-                                 std::span<const BufferSurface> buffers,
-                                 std::span<const std::byte> parameters,
-                                 WritableLease output) override;
+    Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs) override;
 
     std::size_t dispatchCount() const noexcept { return dispatches_; }
 
 private:
     // 两个 kernel 各自的实现。公共校验（数量、域、输出可写）留在 submit 里，
     // 免得两条路各写一遍然后慢慢分叉。
-    Result<ResourceLease> submitPanoRect(const ComputeRequest& request,
-                                         std::span<const ImageSurface> images,
-                                         std::span<const BufferSurface> buffers,
-                                         std::span<const std::byte> parameters,
-                                         WritableLease output);
-    Result<ResourceLease> submitCylinder(const ComputeRequest& request,
-                                         std::span<const ImageSurface> images,
-                                         std::span<const BufferSurface> buffers,
-                                         std::span<const std::byte> parameters,
-                                         WritableLease output);
+    Result<std::vector<ResourceLease>> submitPanoRect(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitCylinder(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
 
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;

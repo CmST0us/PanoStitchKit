@@ -57,6 +57,11 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
 
     // 第一步：解析事实与意图。逐个 stage 校验它声明的输出是否自洽。
     for (const StageRequirement& stage : graph.stages) {
+        if (stage.outputCount == 0) {
+            failure_.summary = "stage 至少要产出一张输出面";
+            return makeError(domain::runtime, ErrorCode::invalidArgument,
+                             failure_.summary);
+        }
         if (!stage.output.valid()) {
             failure_.summary = "stage 声明了非法的输出图像";
             return makeError(domain::runtime, ErrorCode::invalidFormat,
@@ -161,8 +166,9 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             ? domains::host
             : device.value().domains.front();
         entry.output = stage.output;
+        entry.outputCount = stage.outputCount;
         entry.accelerated = isAccelerated(*chosen);
-        entry.outputBytes = surfaceBytes(stage.output);
+        entry.outputBytes = surfaceBytes(stage.output) * stage.outputCount;
         planned.push_back(std::move(entry));
     }
 

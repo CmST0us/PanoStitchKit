@@ -114,11 +114,12 @@ void testRegistryIsLocal() {
 class RefusingCompute : public ComputeProviding {
 public:
     bool supports(const ComputeRequest&) const override { return false; }
-    Result<ResourceLease> submit(const ComputeRequest&,
-                                 std::span<const ImageSurface>,
-                                 std::span<const BufferSurface>,
-                                 std::span<const std::byte>,
-                                 WritableLease) override {
+    Result<std::vector<ResourceLease>> submit(const ComputeRequest&,
+                                              std::span<const ImageSurface>,
+                                              std::span<const BufferSurface>,
+                                              std::span<const std::byte>,
+                                              std::span<WritableLease>)
+        override {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "测试替身不执行 kernel");
     }
@@ -128,8 +129,9 @@ public:
 class RefusingInference : public InferenceProviding {
 public:
     bool supports(const InferenceRequest&) const override { return false; }
-    Result<ResourceLease> submit(const InferenceRequest&, const ImageSurface&,
-                                 WritableLease) override {
+    Result<std::vector<ResourceLease>> submit(
+        const InferenceRequest&, std::span<const ImageSurface>,
+        std::span<WritableLease>) override {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "测试替身不执行推理");
     }
