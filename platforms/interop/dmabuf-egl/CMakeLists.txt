@@ -6,6 +6,7 @@
 # 因此这个 target 不链接 EGL：display lease 是模板，按调用方的 API 表实例化。
 
 add_library(pano_interop_dmabuf STATIC
+    src/allocation.cpp
     src/image.cpp
 )
 add_library(Pano::InteropDmaBuf ALIAS pano_interop_dmabuf)
