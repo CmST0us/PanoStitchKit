@@ -1,6 +1,7 @@
 #include "pano/recipes/studio1211/host_compute.hpp"
 
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "pano/platforms/host/image16.hpp"
@@ -15,6 +16,13 @@ bool isBgra8(const ImageDescriptor& descriptor) {
     return descriptor.sample == SampleType::unorm8 &&
         descriptor.channels == ChannelOrder::bgra &&
         descriptor.bitsPerSample == 8 && descriptor.hasAlpha;
+}
+
+// 遮罩是单通道 8 位。它是 `MTKTextureLoader` 解出来的 sRGB 码值，
+// 通道数不对时不会报错，只会把别的分量当成遮罩值。
+bool isR8(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::r && descriptor.bitsPerSample == 8;
 }
 
 // 两眼输入必须是 RGBA16Float。产品的 ordinary Main10 链在这里采的是 half 原图，
@@ -42,6 +50,38 @@ Result<platforms::host::Rgba16FloatSpan> asRgba16Float(
     return span;
 }
 
+// 把两张映射出来的 R8 面拷成 `PanoRectMaskPair`。
+//
+// 这里**必须**逐行拷：映射视图的行跨度未必等于宽度，而 PanoRectSrgbMask 里
+// 的 encoded_red 是紧密排列的。按整块 memcpy 会在有 padding 的面上整幅错位。
+Result<PanoRectMaskPair> copyMaskPair(const MappedImageView& masterView,
+                                      const MappedImageView& slaveView,
+                                      bool masterSrgb, bool slaveSrgb) {
+    PanoRectMaskPair masks;
+    const std::pair<const MappedImageView*, PanoRectSrgbMask*> sides[2] = {
+        {&masterView, &masks.camera_0_master},
+        {&slaveView, &masks.camera_1_slave},
+    };
+    for (const auto& side : sides) {
+        auto plane = side.first->plane(0U);
+        if (!plane) return std::move(plane).error();
+        side.second->width = plane.value().width;
+        side.second->height = plane.value().height;
+        side.second->encoded_red.resize(
+            static_cast<std::size_t>(plane.value().width) *
+            plane.value().height);
+        for (std::uint32_t row = 0; row < plane.value().height; ++row) {
+            std::memcpy(side.second->encoded_red.data() +
+                            static_cast<std::size_t>(row) * plane.value().width,
+                        plane.value().data + row * plane.value().rowStride,
+                        plane.value().width);
+        }
+    }
+    masks.camera_0_master.srgb_sampling = masterSrgb;
+    masks.camera_1_slave.srgb_sampling = slaveSrgb;
+    return masks;
+}
+
 }  // namespace
 
 bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
@@ -49,10 +89,11 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
     // 不认识的名字如实拒绝。**不要**去匹配前缀或忽略大小写：kernel 名是契约，
     // 宽松匹配会让一个拼错的名字悄悄落到别的实现上。
     if (request.kernel == kPanoRectKernel) {
-        // 两张 MRT 一次出。要一张的请求如实拒绝：产品的 PanoRect 就是
-        // 双 MRT，只收一张的调用方要么会丢一眼，要么会把光栅跑两遍。
-        return request.imageInputCount == 2U &&
-            request.bufferInputCount == 1U &&
+        // 四张图（两眼 + 两张遮罩）、两块网格缓冲、两张 MRT。
+        // 要一张输出的请求如实拒绝：产品的 PanoRect 就是双 MRT，只收一张的
+        // 调用方要么会丢一眼，要么会把光栅跑两遍。
+        return request.imageInputCount == 4U &&
+            request.bufferInputCount == 2U &&
             request.outputCount == 2U &&
             request.parameterBytes == sizeof(PanoRectKernelParameters) &&
             isBgra8(request.output);
@@ -136,52 +177,84 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "参数块里的网格尺寸不能为零");
     }
+    // 行区间的两种错法要分开报：倒序与越界是不同的输入错误。
+    if (params.masterRowBegin > params.masterRowEnd ||
+        params.slaveRowBegin > params.slaveRowEnd) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "网格行区间倒序");
+    }
+    if (params.masterRowEnd > params.meshHeight ||
+        params.slaveRowEnd > params.meshHeight) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "网格行区间超出网格高度");
+    }
 
-    for (const ImageSurface& image : images) {
-        if (!isRgba16Float(image.descriptor())) {
+    if (!isRgba16Float(images[0].descriptor()) ||
+        !isRgba16Float(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "PanoRect 的两眼输入必须是 RGBA16Float");
+    }
+    if (!isR8(images[2].descriptor()) || !isR8(images[3].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "PanoRect 的两张遮罩必须是单通道 8 位");
+    }
+
+    // **按元素数比，不按字节数比**：elementStride 与 sizeof(PanoMeshTexCoord)
+    // 对不上时字节数可能仍然"够大"，而那种情况下逐元素读到的是错位的数据，
+    // 不是越界。
+    const std::size_t meshPoints =
+        static_cast<std::size_t>(params.meshWidth) * params.meshHeight;
+    for (const BufferSurface& buffer : buffers) {
+        if (buffer.descriptor().elementStride != sizeof(PanoMeshTexCoord)) {
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                             "PanoRect 的两眼输入必须是 RGBA16Float");
+                             "网格缓冲的元素跨度与 PanoMeshTexCoord 不符");
         }
-    }
-
-    // 缓冲长度必须正好覆盖输出像素数。**按元素数比，不按字节数比**：
-    // elementStride 与 sizeof(PanoRectCpuRemapPoint) 对不上时字节数可能仍然
-    // "够大"，而那种情况下逐元素读到的是错位的数据，不是越界。
-    const BufferDescriptor& remapDescriptor = buffers[0].descriptor();
-    if (remapDescriptor.elementStride != sizeof(PanoRectCpuRemapPoint)) {
-        return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "remap 缓冲的元素跨度与 PanoRectCpuRemapPoint 不符");
-    }
-    const std::size_t expectedPoints =
-        static_cast<std::size_t>(params.outputWidth) * params.outputHeight;
-    if (remapDescriptor.elementCount() != expectedPoints) {
-        return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "remap 缓冲的元素数与输出像素数不符");
+        if (buffer.descriptor().elementCount() != meshPoints) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素数与网格尺寸不符");
+        }
     }
 
     auto masterView = access_->mapRead(images[0]);
     if (!masterView) return std::move(masterView).error();
     auto slaveView = access_->mapRead(images[1]);
     if (!slaveView) return std::move(slaveView).error();
-    auto remapView = access_->mapReadBuffer(buffers[0]);
-    if (!remapView) return std::move(remapView).error();
+    auto masterMaskView = access_->mapRead(images[2]);
+    if (!masterMaskView) return std::move(masterMaskView).error();
+    auto slaveMaskView = access_->mapRead(images[3]);
+    if (!slaveMaskView) return std::move(slaveMaskView).error();
+    auto masterMeshView = access_->mapReadBuffer(buffers[0]);
+    if (!masterMeshView) return std::move(masterMeshView).error();
+    auto slaveMeshView = access_->mapReadBuffer(buffers[1]);
+    if (!slaveMeshView) return std::move(slaveMeshView).error();
 
     auto master = asRgba16Float(*masterView.value());
     if (!master) return std::move(master).error();
     auto slave = asRgba16Float(*slaveView.value());
     if (!slave) return std::move(slave).error();
 
-    PanoRectCpuRemap remap;
-    remap.output_width = params.outputWidth;
-    remap.output_height = params.outputHeight;
-    remap.mesh_width = params.meshWidth;
-    remap.mesh_height = params.meshHeight;
-    remap.points.resize(expectedPoints);
-    std::memcpy(remap.points.data(), remapView.value()->data(),
-                expectedPoints * sizeof(PanoRectCpuRemapPoint));
+    EisDualCameraCpuMesh mesh;
+    mesh.width = params.meshWidth;
+    mesh.height = params.meshHeight;
+    mesh.masterRowBegin = params.masterRowBegin;
+    mesh.masterRowEnd = params.masterRowEnd;
+    mesh.slaveRowBegin = params.slaveRowBegin;
+    mesh.slaveRowEnd = params.slaveRowEnd;
+    mesh.master.resize(meshPoints);
+    mesh.slave.resize(meshPoints);
+    std::memcpy(mesh.master.data(), masterMeshView.value()->data(),
+                meshPoints * sizeof(PanoMeshTexCoord));
+    std::memcpy(mesh.slave.data(), slaveMeshView.value()->data(),
+                meshPoints * sizeof(PanoMeshTexCoord));
 
-    auto rendered =
-        renderPanoRectCpuRemapBgra8(master.value(), slave.value(), remap);
+    auto masks = copyMaskPair(*masterMaskView.value(), *slaveMaskView.value(),
+                              params.masterMaskSrgb != 0U,
+                              params.slaveMaskSrgb != 0U);
+    if (!masks) return std::move(masks).error();
+
+    auto rendered = renderPanoRectCpuMeshBgra8(
+        mesh, masks.value(), params.outputWidth, params.outputHeight,
+        master.value(), slave.value());
     if (!rendered) return std::move(rendered).error();
 
     // **顺序在这里显式写出来。** outputs 按 camera 序号：[0]=master/lower、

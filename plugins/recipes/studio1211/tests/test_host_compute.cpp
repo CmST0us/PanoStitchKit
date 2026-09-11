@@ -41,6 +41,10 @@ constexpr std::uint32_t kSourceWidth = 16;
 constexpr std::uint32_t kSourceHeight = 16;
 constexpr std::uint32_t kOutWidth = 8;
 constexpr std::uint32_t kOutHeight = 4;
+constexpr std::uint32_t kPanoWidth = 16;
+constexpr std::uint32_t kPanoHeight = 8;
+constexpr std::uint32_t kMeshWidth = 8;
+constexpr std::uint32_t kMeshHeight = 8;
 
 ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
     ImageDescriptor descriptor;
@@ -126,6 +130,55 @@ Result<ImageSurface> makeEye(HostResourcePool& pool, HostResourceAccess& access,
     return ImageSurface{descriptor, std::move(published).value()};
 }
 
+ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::r;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = false;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+// 一张遮罩。`coverage` 是它的码值——两张给不同的值，遮罩接反就能被看出来。
+//
+// `allocationWidth` 大于逻辑宽度时，分配的是一张更宽的面而描述只说逻辑宽度：
+// 于是映射出来的 `Plane::rowStride` 严格大于 `width`。主机池的行跨度总是紧密
+// 排列，这是**唯一**能在这里造出带 padding 的映射的办法——而 `Plane` 把
+// rowStride 与 width 分开列出来，正是因为两者可以不等。
+Result<ImageSurface> makeMask(HostResourcePool& pool,
+                              HostResourceAccess& access,
+                              std::uint8_t coverage,
+                              std::uint32_t allocationWidth = 0) {
+    const ImageDescriptor descriptor = r8(kSourceWidth, kSourceHeight);
+    const ImageDescriptor allocated =
+        allocationWidth == 0
+            ? descriptor
+            : r8(allocationWidth, kSourceHeight);
+    auto lease = pool.acquireImage(allocated);
+    if (!lease) return std::move(lease).error();
+    {
+        auto view = access.mapOutput(lease.value(), allocated);
+        if (!view) return std::move(view).error();
+        auto plane = view.value()->plane(0U);
+        if (!plane) return std::move(plane).error();
+        for (std::uint32_t y = 0; y < allocated.height; ++y) {
+            std::uint8_t* row = plane.value().data + y * plane.value().rowStride;
+            // **逐行不同**：整幅常数会让"这一行的值真的来自这一行"不可观测，
+            // 于是忽略行跨度的整块拷贝完全看不出来。
+            const auto value = static_cast<std::uint8_t>(
+                coverage - static_cast<int>(y % 8U) * 8);
+            std::memset(row, value, allocated.width);
+        }
+    }
+    auto published = std::move(lease).value().publish(Completion{});
+    if (!published) return std::move(published).error();
+    // 描述只说逻辑宽度；分配更宽时映射出来的行跨度就带 padding。
+    return ImageSurface{descriptor, std::move(published).value()};
+}
+
 // 两眼都落在有效区内的 remap 表。**两眼都有效是必要的**：只有一眼有效时，
 // 换 eye 只会把有内容的一张换成透明黑，那条断言就退化成"非零 vs 全零"，
 // 而那种差别连采样都没走到。
@@ -167,11 +220,6 @@ Result<BufferSurface> makeRemap(HostResourcePool& pool,
     if (!published) return std::move(published).error();
     return BufferSurface{descriptor, std::move(published).value()};
 }
-
-constexpr std::uint32_t kPanoWidth = 16;
-constexpr std::uint32_t kPanoHeight = 8;
-constexpr std::uint32_t kMeshWidth = 8;
-constexpr std::uint32_t kMeshHeight = 8;
 
 ImageDescriptor rgba16FloatOut(std::uint32_t width, std::uint32_t height) {
     return rgba16Float(width, height);
@@ -273,8 +321,8 @@ std::span<const std::byte> asBytes(const CylinderKernelParameters& params) {
 ComputeRequest makeRequest() {
     ComputeRequest request;
     request.kernel = kPanoRectKernel;
-    request.imageInputCount = 2;
-    request.bufferInputCount = 1;
+    request.imageInputCount = 4;
+    request.bufferInputCount = 2;
     request.output = bgra8(kOutWidth, kOutHeight);
     request.outputCount = 2;
     request.parameterBytes = sizeof(PanoRectKernelParameters);
@@ -285,8 +333,12 @@ PanoRectKernelParameters makeParameters() {
     PanoRectKernelParameters params;
     params.outputWidth = kOutWidth;
     params.outputHeight = kOutHeight;
-    params.meshWidth = 4;
-    params.meshHeight = 4;
+    params.meshWidth = kMeshWidth;
+    params.meshHeight = kMeshHeight;
+    params.slaveRowBegin = 0;
+    params.slaveRowEnd = static_cast<std::uint32_t>(kMeshHeight * 65 / 100);
+    params.masterRowBegin = static_cast<std::uint32_t>(kMeshHeight * 35 / 100);
+    params.masterRowEnd = kMeshHeight;
     return params;
 }
 
@@ -361,13 +413,25 @@ int main() {
 
     auto master = makeEye(*pool, access, 0.25F);
     auto slave = makeEye(*pool, access, 0.75F);
-    auto remap = makeRemap(*pool, access);
-    check(master.hasValue() && slave.hasValue() && remap.hasValue(),
+    // 两张遮罩给不同的码值：接反就能被看出来。
+    auto masterMask = makeMask(*pool, access, 255U);
+    auto slaveMask = makeMask(*pool, access, 128U);
+    auto masterMesh = makeMesh(*pool, access, /*uReversed=*/false);
+    auto slaveMesh = makeMesh(*pool, access, /*uReversed=*/true);
+    check(master.hasValue() && slave.hasValue() && masterMask.hasValue() &&
+              slaveMask.hasValue() && masterMesh.hasValue() &&
+              slaveMesh.hasValue(),
           "夹具建起来了");
-    if (!master || !slave || !remap) return 1;
+    if (!master || !slave || !masterMask || !slaveMask || !masterMesh ||
+        !slaveMesh) {
+        return 1;
+    }
 
-    const std::vector<ImageSurface> images{master.value(), slave.value()};
-    const std::vector<BufferSurface> buffers{remap.value()};
+    const std::vector<ImageSurface> images{master.value(), slave.value(),
+                                           masterMask.value(),
+                                           slaveMask.value()};
+    const std::vector<BufferSurface> buffers{masterMesh.value(),
+                                             slaveMesh.value()};
 
     // ---- supports() 要真的会说不 ----
     {
@@ -383,12 +447,13 @@ int main() {
               "前缀相同但不相等的名字也被拒绝（名字是契约，不做宽松匹配）");
 
         other = makeRequest();
-        other.imageInputCount = 1;
-        check(!compute.supports(other), "图像输入数不对被拒绝");
+        other.imageInputCount = 2;
+        check(!compute.supports(other),
+              "只给两眼、不给遮罩被拒绝");
 
         other = makeRequest();
-        other.bufferInputCount = 0;
-        check(!compute.supports(other), "缺少 remap 缓冲被拒绝");
+        other.bufferInputCount = 1;
+        check(!compute.supports(other), "只给一块网格缓冲被拒绝");
 
         other = makeRequest();
         other.parameterBytes = sizeof(PanoRectKernelParameters) - 1U;
@@ -431,11 +496,11 @@ int main() {
         const PanoRectKernelParameters params = makeParameters();
         auto targets = acquireTargets(request.output, request.outputCount);
         check(targets.size() == 2U, "申请两张输出");
-        // 声明两张图却只给一张：按较短的那个截断就是越界读。
+        // 声明四张图却只给两张：按较短的那个截断就是越界读。
         auto shorted = compute.submit(
-            request, std::span<const ImageSurface>{images.data(), 1U}, buffers,
+            request, std::span<const ImageSurface>{images.data(), 2U}, buffers,
             asBytes(params), std::span<WritableLease>{targets});
-        check(!shorted, "图像少给一张被拒绝");
+        check(!shorted, "图像少给两张被拒绝");
 
         // 输出少给一张同理。PanoRect 是双 MRT，只给一张就会丢一眼。
         auto single = acquireTargets(request.output, 1U);
@@ -457,31 +522,72 @@ int main() {
         check(!mismatch, "参数尺寸与输出描述不一致被拒绝");
     }
 
-    // ---- remap 缓冲的元素数必须正好覆盖输出 ----
+    // ---- 网格缓冲的元素数必须正好覆盖网格 ----
     {
         BufferDescriptor wrong;
         wrong.elementStride =
-            static_cast<std::uint32_t>(sizeof(PanoRectCpuRemapPoint));
+            static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
         wrong.byteSize =
-            static_cast<std::uint64_t>(wrong.elementStride) * kOutWidth;
+            static_cast<std::uint64_t>(wrong.elementStride) * kMeshWidth;
         auto lease = pool->acquireBuffer(wrong);
-        check(lease.hasValue(), "申请一块短的 remap 缓冲");
+        check(lease.hasValue(), "申请一块短的网格缓冲");
         auto publishedShort = std::move(lease).value().publish(Completion{});
         if (publishedShort) {
             const BufferSurface shortBuffer{wrong,
                                             std::move(publishedShort).value()};
-            const std::vector<BufferSurface> wrongBuffers{shortBuffer};
+            const std::vector<BufferSurface> wrongBuffers{shortBuffer,
+                                                          slaveMesh.value()};
             const ComputeRequest request = makeRequest();
             auto targets = acquireTargets(request.output, request.outputCount);
             auto refused = compute.submit(request, images, wrongBuffers,
                                           asBytes(makeParameters()),
                                           std::span<WritableLease>{targets});
-            check(!refused, "remap 元素数不覆盖输出被拒绝");
+            check(!refused, "网格元素数不覆盖网格尺寸被拒绝");
         }
+    }
+
+    // ---- 带 padding 的遮罩：行跨度不等于宽度 ----
+    {
+        // 同样的逻辑内容，一张紧密排列、一张分配得更宽。两者渲染出来必须
+        // **逐字节相同**——忽略行跨度按整块拷贝的话，宽的那张会整幅错位。
+        auto paddedMaster = makeMask(*pool, access, 255U, kSourceWidth * 2U);
+        auto paddedSlave = makeMask(*pool, access, 128U, kSourceWidth * 2U);
+        check(paddedMaster.hasValue() && paddedSlave.hasValue(),
+              "建出带 padding 的遮罩");
+        if (paddedMaster && paddedSlave) {
+            const std::vector<ImageSurface> paddedImages{
+                master.value(), slave.value(), paddedMaster.value(),
+                paddedSlave.value()};
+            auto tight = dispatchPanoRect(compute, *pool, access, makeRequest(),
+                                          images, buffers, makeParameters());
+            auto padded =
+                dispatchPanoRect(compute, *pool, access, makeRequest(),
+                                 paddedImages, buffers, makeParameters());
+            check(tight.hasValue() && padded.hasValue(), "两次派发都成功");
+            if (tight && padded) {
+                check(tight.value() == padded.value(),
+                      "行跨度带 padding 的遮罩给出相同结果（逐行拷贝正确）");
+            }
+        }
+    }
+
+    // ---- 遮罩必须是单通道 8 位 ----
+    {
+        // 放一张 RGBA16Float 进遮罩位：通道数不对不会报错，只会把别的分量
+        // 当成遮罩值。
+        const std::vector<ImageSurface> wrongMask{
+            master.value(), slave.value(), master.value(), slaveMask.value()};
+        const ComputeRequest request = makeRequest();
+        auto targets = acquireTargets(request.output, request.outputCount);
+        check(!compute.submit(request, wrongMask, buffers,
+                              asBytes(makeParameters()),
+                              std::span<WritableLease>{targets}),
+              "遮罩位放 RGBA16Float 被拒绝");
     }
 
     // ---- 真派发：一次出两张 MRT，两张必须不同 ----
     {
+        const std::size_t before = compute.dispatchCount();
         auto mrt = dispatchPanoRect(compute, *pool, access, makeRequest(),
                                     images, buffers, makeParameters());
         check(mrt.hasValue(), "PanoRect 派发成功");
@@ -515,9 +621,58 @@ int main() {
             check(lowerSum < upperSum,
                   "outputs[0] 比 outputs[1] 暗：[0]=master(0.25)、"
                   "[1]=slave(0.75)，接反这条就翻过来");
+
+            // ---- 遮罩的去向：它进的是 alpha，不是 RGB ----
+            //
+            // `renderPanoRectCpuMeshBgra8` 的注释写着"mask alpha 取代原图
+            // alpha，RGB 不预乘"。所以只看 R 通道**永远看不出遮罩接没接反**
+            // ——第一版就是这样，那条变异完全惰性。
+            std::uint64_t lowerAlpha = 0;
+            std::uint64_t upperAlpha = 0;
+            for (std::size_t index = 0; index < lower.size(); index += 4U) {
+                lowerAlpha += lower[index + 3U];
+                upperAlpha += upper[index + 3U];
+            }
+            // master 遮罩 255、slave 遮罩 128：outputs[0] 的 alpha 必须更高。
+            check(lowerAlpha > upperAlpha,
+                  "outputs[0] 的 alpha 高于 outputs[1]（两张遮罩没接反）");
+
+            // ---- 网格的去向：横向梯度方向 ----
+            //
+            // master 网格的 u 随 x 递增、slave 递减，而两眼的明度也随 x 递增。
+            // 两块网格接反，两条梯度方向都会翻过来。
+            auto rowGradient = [&](const std::vector<std::uint8_t>& pixels) {
+                const std::size_t rowBytes =
+                    static_cast<std::size_t>(kOutWidth) * 4U;
+                std::int64_t left = 0;
+                std::int64_t right = 0;
+                for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                    left += pixels[y * rowBytes + 1U * 4U + 2U];
+                    right += pixels[y * rowBytes + (kOutWidth - 2U) * 4U + 2U];
+                }
+                return right - left;
+            };
+            check(rowGradient(lower) > 0,
+                  "outputs[0] 横向递增（master 网格的 u 随 x 递增）");
+            check(rowGradient(upper) < 0,
+                  "outputs[1] 横向递减（slave 网格的 u 随 x 递减）");
         }
-        check(compute.dispatchCount() == 1U,
+        // 比**增量**，不比绝对值：上面几段用例也派发过。
+        check(compute.dispatchCount() == before + 1U,
               "一次派发只计一次（两张 MRT 是一次光栅，不是两次）");
+
+        // sRGB 采样标志不是可以默认的开关：1.2.11 的 PNG 回退路径按码值采样，
+        // 采错了整条过渡带的亮度都会偏。
+        PanoRectKernelParameters linear = makeParameters();
+        linear.masterMaskSrgb = 0;
+        linear.slaveMaskSrgb = 0;
+        auto asLinear = dispatchPanoRect(compute, *pool, access, makeRequest(),
+                                         images, buffers, linear);
+        check(asLinear.hasValue(), "关掉 sRGB 采样也能派发");
+        if (mrt && asLinear) {
+            check(mrt.value()[0] != asLinear.value()[0],
+                  "sRGB 采样标志真的影响输出（不是摆设）");
+        }
     }
 
     // ---- 第二个 kernel：cylinder ----
