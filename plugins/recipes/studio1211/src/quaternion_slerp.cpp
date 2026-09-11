@@ -118,4 +118,35 @@ Quaternion quaternionFromRotationMatrix(const Matrix3& matrix) noexcept {
     return normalizedForDjiViewHold(output);
 }
 
+
+Matrix3 rotationMatrixDjiCompatible(const Quaternion& input) noexcept {
+    const Quaternion q = normalizedForDjiViewHold(input);
+    const double xx = q.x * q.x;
+    const double yy = q.y * q.y;
+    const double zz = q.z * q.z;
+    const double xy = q.x * q.y;
+    const double xz = q.x * q.z;
+    const double yz = q.y * q.z;
+    const double wx = q.w * q.x;
+    const double wy = q.w * q.y;
+    const double wz = q.w * q.z;
+
+    Matrix3 matrix;
+    // 对角线的 `1 - 2a - 2b` 不能合成 `1 - 2(a + b)`，见头文件。
+    matrix.rows[0][0] = 1.0 - 2.0 * yy - 2.0 * zz;
+    matrix.rows[0][1] = 2.0 * xy - 2.0 * wz;
+    matrix.rows[0][2] = 2.0 * xz + 2.0 * wy;
+    matrix.rows[1][0] = 2.0 * xy + 2.0 * wz;
+    matrix.rows[1][1] = 1.0 - 2.0 * xx - 2.0 * zz;
+    matrix.rows[1][2] = 2.0 * yz - 2.0 * wx;
+    matrix.rows[2][0] = 2.0 * xz - 2.0 * wy;
+    matrix.rows[2][1] = 2.0 * yz + 2.0 * wx;
+    matrix.rows[2][2] = 1.0 - 2.0 * xx - 2.0 * yy;
+    return matrix;
+}
+
+Vector3 rotateDjiCompatible(const Quaternion& q, const Vector3& v) noexcept {
+    return rotationMatrixDjiCompatible(q).apply(v);
+}
+
 }  // namespace pano::recipes::studio1211

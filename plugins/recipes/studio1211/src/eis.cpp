@@ -5,6 +5,7 @@
 
 #include "pano/recipes/studio1211/eis.hpp"
 
+#include "pano/recipes/studio1211/quaternion_slerp.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
 #include <algorithm>
@@ -163,9 +164,10 @@ HorizontalAxes horizontalAxes(const Quaternion& input,
     const Quaternion camera = eisGimbalToCamera(
         normalizeWithoutFallback(input));
     HorizontalAxes axes;
-    axes.primary = camera.rotate(Vector3{0.0, 0.0, 1.0});
-    axes.secondary =
-        camera.rotate(Vector3{0.0, product53_0_0 ? 1.0 : -1.0, 0.0});
+    // 同 view_hold：这里要的是 DJI 版的旋转，不是 Core 的。
+    axes.primary = rotateDjiCompatible(camera, Vector3{0.0, 0.0, 1.0});
+    axes.secondary = rotateDjiCompatible(
+        camera, Vector3{0.0, product53_0_0 ? 1.0 : -1.0, 0.0});
     axes.primary_projection = std::hypot(
         axes.primary.x, axes.primary.z);
     axes.secondary_projection = std::hypot(
