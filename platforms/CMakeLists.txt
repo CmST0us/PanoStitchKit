@@ -12,3 +12,6 @@ add_subdirectory(interop/dmabuf-egl)
 # Rockchip RGA：DMA-BUF 之间的 2D 转换。它链接 interop，所以放在其后；没有
 # librga 时编"诚实报告不可用"的那一份，因此在 macOS 上也能编译。
 add_subdirectory(providers/rockchip-rga)
+# Rockchip MPP：目前是 MPP 紧凑 10 bit 排布的解包，纯函数、不链接 librockchip_mpp，
+# 因此任何机器上都编译、都测试；aarch64 上同时覆盖 NEON 与标量两条路径。
+add_subdirectory(providers/rockchip-mpp)

@@ -210,6 +210,8 @@ psk_test(migration_hevc_configuration cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_configuration PROPERTIES LABELS "migration")
 psk_test(migration_hevc_bitstream cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_bitstream PROPERTIES LABELS "migration")
+psk_test(migration_mpp_p010_unpack cpp Pano::ProviderRockchipMpp)
+set_tests_properties(sdk.migration_mpp_p010_unpack PROPERTIES LABELS "migration")
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_edge_compensation PROPERTIES LABELS "migration")
 # GLES 全局旋转的等价性对照只在有 GLES 后端的构建里加入；没有 GPU 栈时
