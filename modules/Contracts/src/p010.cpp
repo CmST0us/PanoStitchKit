@@ -62,4 +62,19 @@ Status P010Image::validate() const {
         .validate();
 }
 
+Result<P010Buffer> P010Buffer::allocate(std::uint32_t width, std::uint32_t height) {
+    // 与 validate() 同一套规则：非零偶数尺寸。这里先挡住，免得分配出一块
+    // 永远通不过校验的内存。
+    if (width == 0U || height == 0U || (width & 1U) != 0U || (height & 1U) != 0U) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "P010 要求非零的偶数宽高");
+    }
+    P010Buffer buffer;
+    buffer.width = width;
+    buffer.height = height;
+    buffer.luma.resize(std::size_t(width) * height);
+    buffer.chroma.resize(std::size_t(width) * (height / 2U));
+    return buffer;
+}
+
 }  // namespace pano

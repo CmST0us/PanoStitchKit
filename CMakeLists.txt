@@ -59,6 +59,13 @@ endif()
 include(cmake/Ffmpeg.cmake)
 # Rockchip 同理，而且必须在 platforms 之前：RGA provider 按探测结果选源码。
 include(cmake/Rockchip.cmake)
+# Objective-C++ 也必须在这里启用。apple-video provider 有 .mm 源码，而
+# enable_language() 只对**之后**添加的目录生效——放在 cmake/Library.cmake 里
+# （那是 add_subdirectory(platforms) 之后）会让配置直接失败，报一句
+# "CMAKE_OBJCXX_COMPILE_OBJECT 未设置"，与真正的原因毫无关联。
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 add_subdirectory(modules)
 add_subdirectory(platforms)

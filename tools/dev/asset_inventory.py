@@ -161,12 +161,12 @@ def scan() -> list[Asset]:
 MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
     "src/hevc_annexb.cpp": "plugins/containers/hevc",
+    "src/internal/dma_buf_identity.hpp": "platforms/interop/dmabuf-egl",
     "src/internal/mpp_p010.hpp": "platforms/providers/rockchip-mpp",
     "src/mpp_video_decoder.cpp": "platforms/providers/rockchip-mpp",
     "src/hevc_annexb.hpp": "plugins/containers/hevc",
     "src/rga_video.cpp": "platforms/interop/dmabuf-egl + platforms/providers/rockchip-rga",
     "include/panostitchkit/dma_buf_image.hpp": "platforms/interop/dmabuf-egl",
-    "src/internal/dma_buf_identity.hpp": "platforms/interop/dmabuf-egl",
     "src/internal/egl_display_lease.hpp": "platforms/interop/dmabuf-egl"
                                           "（display lease 由 GLES provider 的"
                                           "上下文直接管理，不再单列）",
@@ -260,6 +260,12 @@ MIGRATED: dict[str, str] = {
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
 # 这些**不计入**已完成——按整文件计会高估进度。
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/video_toolbox_codec.mm": "HEVC Main10 **解码器**（host P010 那一路）→ "
+                                 "platforms/providers/apple-video；参数集校验拆成"
+                                 "不碰 VideoToolbox 的纯函数，任何平台都测。"
+                                 "编码器、capabilities 查询，以及解码器的原生 "
+                                 "CVPixelBuffer 输出未迁——最后一项要跟 Metal 的 "
+                                 "P010 互操作一起迁，是切片边界不是遗漏",
     "src/pis_flow_ai_temporal_portable.cpp": "CPU 的 5x5 可分离滤波、边界接合"
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"

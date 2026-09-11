@@ -22,15 +22,4 @@ Status validateDecoderConfig(const HevcDecoderConfig& config) {
     return success();
 }
 
-ConstP010Image HostP010Frame::view() const noexcept {
-    ConstP010Image image;
-    image.width = width;
-    image.height = height;
-    image.luma.data = luma;
-    image.luma.rowStrideBytes = std::size_t(width) * sizeof(std::uint16_t);
-    image.chroma.data = chroma;
-    image.chroma.rowStrideBytes = std::size_t(width) * sizeof(std::uint16_t);
-    return image;
-}
-
 }  // namespace pano::platforms::rockchip

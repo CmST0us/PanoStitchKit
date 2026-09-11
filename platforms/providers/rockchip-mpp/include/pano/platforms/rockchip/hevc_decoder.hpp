@@ -57,15 +57,11 @@ struct HevcDecoderConfig {
 Status validateDecoderConfig(const HevcDecoderConfig& config);
 
 // 解包好的 P010 帧，自带存储。
-struct HostP010Frame {
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    // luma 为 width×height；chroma 为交错 CbCr，width×(height/2)。
-    std::vector<std::uint16_t> luma;
-    std::vector<std::uint16_t> chroma;
-
-    ConstP010Image view() const noexcept;
-};
+//
+// 这个类型原先长在这里，现已提升到 `pano/contracts/p010.hpp`——Apple VideoToolbox
+// 的解码器输出是同一种东西，各写一份只会让"同一种东西"长出两个不兼容的类型。
+// 保留这个别名，调用方不必改。
+using HostP010Frame = P010Buffer;
 
 struct DecodedFrame {
     MediaTime presentationTime;
