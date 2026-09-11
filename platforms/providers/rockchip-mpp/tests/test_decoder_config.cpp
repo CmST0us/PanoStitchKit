@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "hevc_fixture.hpp"
+#include "pano/platforms/video/hevc_fixture.hpp"
 #include "pano/platforms/rockchip/hevc_decoder.hpp"
 
 namespace {
@@ -25,7 +25,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++failures;
 }
 
-using pano::platforms::rockchip::testing::makeSps;
+using pano::platforms::video::testing::makeSps;
 
 HevcDecoderConfig makeConfig(std::uint32_t chroma, std::uint32_t luma,
                              std::uint32_t chromaDepth) {

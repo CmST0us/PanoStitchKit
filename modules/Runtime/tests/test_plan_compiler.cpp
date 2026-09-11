@@ -56,7 +56,7 @@ public:
 
 class NoopEncoder : public VideoEncoding {
 public:
-    Result<SubmitOutcome> submit(ImageSurface) override {
+    Result<SubmitOutcome> submit(TimedPicture) override {
         return SubmitOutcome::accepted;
     }
     Result<ReceiveOutcome> receive(EncodedSample*) override {
@@ -65,6 +65,16 @@ public:
     Status drain() override { return success(); }
     Result<ImageDescriptor> acceptedInputFormat() const override {
         return makeTestImage(64, 64);
+    }
+};
+
+// 注册的是**工厂**，不是编码器本身——编码器每一路一个。
+class NoopEncoderFactory : public VideoEncoderFactory {
+public:
+    bool supports(const VideoEncoderRequest&) const override { return true; }
+    Result<std::unique_ptr<VideoEncoding>> open(
+        const VideoEncoderRequest&) override {
+        return std::unique_ptr<VideoEncoding>{new NoopEncoder{}};
     }
 };
 
@@ -137,8 +147,8 @@ void testCompilesWhenEverythingIsAvailable() {
     ProviderRegistry registry;
     (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     PlanCompiler compiler{catalog, graph, interop};
@@ -167,8 +177,8 @@ void testHostTransferRequiresPolicy() {
     // 投影在 GPU 上，编码在 host 上：两个资源域之间没有登记过的边。
     (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     PlanCompiler compiler{catalog, graph, interop};
@@ -204,8 +214,8 @@ void testStrictAccelerationRefusesSoftware() {
     // 只有 host 上的实现。
     (void)registry.add<ImageProcessing>("fake.host.image", kHost,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     PlanCompiler compiler{catalog, graph, interop};
@@ -233,8 +243,8 @@ void testSoftwareIsVisibleInThePlan() {
     ProviderRegistry registry;
     (void)registry.add<ImageProcessing>("fake.host.image", kHost,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     PlanCompiler compiler{catalog, graph, interop};
@@ -256,8 +266,8 @@ void testPreferredDeviceOnlySelectsAmongLegalCandidates() {
     auto image = std::make_shared<NoopImageProcessing>();
     (void)registry.add<ImageProcessing>("fake.image", kGpu, image);
     (void)registry.add<ImageProcessing>("fake.image", kHost, image);
-    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     interop.allowDeviceCopy(kDeviceShared, domains::host);
@@ -290,8 +300,8 @@ void testBudgetFailureNamesTheMinimum() {
     ProviderRegistry registry;
     (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     PlanCompiler compiler{catalog, graph, interop};
@@ -313,8 +323,8 @@ void testFingerprintTracksTheWholePlan() {
     ProviderRegistry registry;
     (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     PlanCompiler compiler{catalog, graph, interop};
@@ -345,8 +355,8 @@ void testDisabledProvidersAreExcludedWithAReason() {
     auto image = std::make_shared<NoopImageProcessing>();
     (void)registry.add<ImageProcessing>("fake.accel", kGpu, image);
     (void)registry.add<ImageProcessing>("fake.host", kHost, image);
-    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     interop.allowDeviceCopy(kDeviceShared, domains::host);
@@ -417,8 +427,8 @@ void testMultipleOutputsCostAndFingerprintMore() {
     ProviderRegistry registry;
     (void)registry.add<ComputeProviding>("fake.gpu.compute", kGpu,
                                          std::make_shared<AnyCompute>());
-    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     interop.allowNativeShare(domains::host, domains::host, {});
@@ -489,8 +499,8 @@ void testImageStagesAreSingleOutput() {
     ProviderRegistry registry;
     (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
                                         std::make_shared<NoopImageProcessing>());
-    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
-                                      std::make_shared<NoopEncoder>());
+    (void)registry.add<VideoEncoderFactory>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoderFactory>());
     const CapabilityGraph graph{catalog, registry};
     FakeInterop interop;
     interop.allowNativeShare(domains::host, domains::host, {});
