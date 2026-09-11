@@ -284,6 +284,13 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/compensation_images.cpp": "传统补偿一帧的编排（构造时的 DSP 几何、"
+                                  "extent 与曲线滤波系数；分析链的直方图采集 → "
+                                  "归约 → 边界 → 灰度 → 块可信度 → 颜色统计 → "
+                                  "求解）→ plugins/recipes/studio1211/"
+                                  "compensation_pipeline。AI 那条带状态的 "
+                                  "Analyzer 类未迁——它跨 GLES/Metal 与串行 worker，"
+                                  "属于组合层",
     "src/math.cpp": "四元数的基本运算与 slerp、矩阵↔四元数、DJI 外参旋转"
                    "→ modules/Core + plugins/recipes/studio1211/quaternion_slerp；"
                    "DJI 版的向量旋转（先归一化、对角线写作 1-2yy-2zz）与 Core 的 "

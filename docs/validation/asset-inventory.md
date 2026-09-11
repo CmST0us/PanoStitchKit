@@ -202,10 +202,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ab_sun_glare.cpp` | 483 | ✓ | migration_ab_sun_glare |
 | `pis_flow_ai_estimator.cpp` | 456 | ✓ | — |
 | `rgba16_flow.cpp` | 404 | ✓ | — |
-| `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
+| `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_pipeline, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute, migration_gles_cylinder, migration_metal_cylinder, migration_metal_fused |
 | `flow.hpp` | 384 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp, migration_warped_blend |
-| `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
+| `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_pipeline, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband, migration_multiband_blend |
 | `pis_flow_ai_pipeline.hpp` | 192 | ✓ | pis_flow_ai_estimator, pis_flow_ai_pipeline |
@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 54 |
-| 部分迁移 | 11 |
+| 部分迁移 | 12 |
 | 待迁移 | 91 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 30,009 |
@@ -418,8 +418,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 剩余行数的去向 | 行数 | 说明 |
 | --- | ---: | --- |
 | 按决定保留到 P5 | 11,030 | 见下表，每条都指向 ROADMAP 里的决定 |
-| 大文件的剩余部分 | 9,843 | 已迁走一部分，剩下的仍要迁 |
-| 尚未开始 | 9,136 | |
+| 大文件的剩余部分 | 10,103 | 已迁走一部分，剩下的仍要迁 |
+| 尚未开始 | 8,876 | |
 
 ### 按决定保留到 P5
 
@@ -500,6 +500,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 已迁走的部分 |
 | --- | --- |
+| `src/compensation_images.cpp` | 传统补偿一帧的编排（构造时的 DSP 几何、extent 与曲线滤波系数；分析链的直方图采集 → 归约 → 边界 → 灰度 → 块可信度 → 颜色统计 → 求解）→ plugins/recipes/studio1211/compensation_pipeline。AI 那条带状态的 Analyzer 类未迁——它跨 GLES/Metal 与串行 worker，属于组合层 |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_global_render.cpp` | 矩阵合成 composeGlobalRotation → plugins/recipes/studio1211；两个 CPU 渲染入口 → platforms/providers/host；从研究 Runtime Host 矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层 |
 | `src/gpu_compute.cpp` | 后端发现（queryGpuComputeBackends 的探测部分）→ platforms/providers/{gles,metal}/discovery.cpp，并产出 modules/Platform 的 DeviceDescriptor；会话外观与二十余个渲染入口的转发属于组合层，整份搬过去等于重建那个单体 |
