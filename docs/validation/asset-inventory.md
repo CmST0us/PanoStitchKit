@@ -77,8 +77,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `video_toolbox_codec.mm` | 1401 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, migration_apple_hevc_encoder, video_toolbox_codec |
-| `video_toolbox_codec.hpp` | 295 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, migration_apple_hevc_encoder, video_toolbox_codec |
+| `video_toolbox_codec.mm` | 1401 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, migration_apple_hevc_encoder, migration_metal_p010, video_toolbox_codec |
+| `video_toolbox_codec.hpp` | 295 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, migration_apple_hevc_encoder, migration_metal_p010, video_toolbox_codec |
 
 ### platforms/providers/host　`P2`　3 文件 / 749 行
 
@@ -93,10 +93,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `metal_gpu.cpp` | 4499 | ✓ | metal_gpu, metal_p010, migration_metal_cylinder, migration_metal_fused, migration_metal_global_rotation, migration_metal_native_frame, migration_metal_pano_rect, pis_flow_ai_estimator |
-| `metal_p010.mm` | 1690 | ✓ | metal_gpu, metal_p010 |
+| `metal_p010.mm` | 1690 | ✓ | metal_gpu, metal_p010, migration_metal_p010 |
 | `metal_gpu.hpp` | 263 | ✓ | metal_gpu, metal_p010, migration_metal_cylinder, migration_metal_fused, migration_metal_global_rotation, migration_metal_native_frame, migration_metal_pano_rect, pis_flow_ai_estimator |
 | `metal_p010_stub.cpp` | 154 | ✓ | — |
-| `metal_p010.hpp` | 140 | ✓ | metal_gpu, metal_p010 |
+| `metal_p010.hpp` | 140 | ✓ | metal_gpu, metal_p010, migration_metal_p010 |
 | `metal_rgba16f_frame.hpp` | 108 | ✓ | — |
 | `metal_bgra8_frame.hpp` | 103 | ✓ | — |
 | `metal_float_sampler.hpp` | 59 | ✓ | — |
@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 53 |
-| 部分迁移 | 8 |
+| 部分迁移 | 9 |
 | 待迁移 | 92 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 30,318 |
@@ -418,8 +418,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 剩余行数的去向 | 行数 | 说明 |
 | --- | ---: | --- |
 | 按决定保留到 P5 | 7,105 | 见下表，每条都指向 ROADMAP 里的决定 |
-| 大文件的剩余部分 | 7,942 | 已迁走一部分，剩下的仍要迁 |
-| 尚未开始 | 15,271 | |
+| 大文件的剩余部分 | 9,632 | 已迁走一部分，剩下的仍要迁 |
+| 尚未开始 | 13,581 | |
 
 ### 按决定保留到 P5
 
@@ -503,6 +503,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/gpu_compute.cpp` | 后端发现（queryGpuComputeBackends 的探测部分）→ platforms/providers/{gles,metal}/discovery.cpp，并产出 modules/Platform 的 DeviceDescriptor；会话外观与二十余个渲染入口的转发属于组合层，整份搬过去等于重建那个单体 |
 | `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 operation、AI 重采样、DMA-BUF 导入（EGL 属性构造、AFBC modifier、NV12/NV15 双平面偏移与有界LRU 缓存）也已迁入（网格与逐列补偿的契约在 modules/Contracts）；把基础着色器改写成外部纹理版本的 externalSamplingSource 与裁剪/存储尺寸绑定也已迁入；DMA-BUF 版 PanoRect **不需要**独立路径——导入 + 外部采样改写 + 已迁 kernel 的组合与它逐字节相同（见 tests/test_migration_gles_dmabuf_pano_rect.cpp）；DMA-BUF 版 Cylinder、AI warp/overlap/prepare/blend 与 ordinary 统计待迁 |
 | `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；PanoRect、CPST Cylinder 与原生帧桥接（按像素格式参数化的有界池 + staging 搬运，BGRA8Unorm 与 RGBA16Float 共用一份）已迁入。融合的 CpstCylinder+GlobalRotation **不需要**第三条代码路径：串接两个已迁 kernel 的输出与它逐位相同（见 tests/test_migration_metal_fused.cpp），补上的只是 transfer.hpp 里的读回入口。**剩下的只有会话外观本身**——含池容量 {3,4} 的策略、缓存裁剪与传输计数，属于组合层。（此前这条写的『补偿与统计各 stage、AI 重采样待迁』是错的：metal_gpu.cpp 里没有这些，AI 重采样在 pis_flow_ai_resample.mm） |
+| `src/metal_p010.mm` | P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ platforms/providers/metal/kernels/p010_convert；provider 也因此补上了 compute dispatch（此前三个已迁 kernel 都是 render pipeline）。会话外观、CVMetalTextureCache 的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧互操作那一片，是切片边界 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/video_toolbox_codec.mm` | HEVC Main10 的**解码器与编码器**（都是 host P010 那一路）→ platforms/providers/apple-video；配置校验拆成不碰 VideoToolbox 的纯函数，任何平台都测；CF/CoreMedia 的支撑（所有权包装、时间换算、颜色标签、P010 属性）两边共用一份。capabilities 查询与编解码器的原生 CVPixelBuffer 出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |

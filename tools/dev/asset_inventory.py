@@ -280,6 +280,14 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
+                        "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
+                        "platforms/providers/metal/kernels/p010_convert；"
+                        "provider 也因此补上了 compute dispatch（此前三个已迁 "
+                        "kernel 都是 render pipeline）。会话外观、CVMetalTextureCache "
+                        "的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁"
+                        "——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧"
+                        "互操作那一片，是切片边界",
     "src/video_toolbox_codec.mm": "HEVC Main10 的**解码器与编码器**（都是 host "
                                  "P010 那一路）→ platforms/providers/apple-video；"
                                  "配置校验拆成不碰 VideoToolbox 的纯函数，任何平台"
