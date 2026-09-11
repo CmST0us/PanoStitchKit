@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 50 |
+| 已完整迁移 | 51 |
 | 部分迁移 | 7 |
-| 待迁移 | 95 |
+| 待迁移 | 94 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,826 |
-| 完成度（按行） | 43.1% |
+| 待迁移行数 | 30,549 |
+| 完成度（按行） | 43.6% |
 
 ### 已迁移
 
@@ -433,6 +433,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/eis_rotation.cpp` | plugins/recipes/studio1211 |
 | `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
 | `src/flow.cpp` | plugins/recipes/studio1211/src/optical_flow.cpp |
+| `src/hevc_annexb.cpp` | plugins/containers/hevc |
 | `src/hevc_configuration.cpp` | plugins/containers/hevc |
 | `src/hevc_mp4_muxer_ffmpeg.cpp` | plugins/containers/mp4 |
 | `src/hevc_mp4_muxer_stub.cpp` | plugins/containers/mp4（hevc_muxer_unavailable.cpp） |
@@ -500,8 +501,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `pis_flow_ai_sep.cpp` | 389 | plugins/recipes/studio1211 | P2 |
 | `osv_frame_scheduler.cpp` | 309 | modules/Runtime | P1 |
 | `ai_metal_cache.hpp` | 299 | unclassified | - |
-| `hevc_annexb.cpp` | 277 | plugins/containers + plugins/sinks | P2 |
 | `compensation_images.cpp` | 260 | plugins/recipes/studio1211/photometric | P2 |
+| `pis_flow_ai_temporal.mm` | 239 | plugins/recipes/studio1211 | P2 |
 
 ## 进入产品库但无测试引用
 

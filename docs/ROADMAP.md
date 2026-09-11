@@ -926,6 +926,31 @@ include。
 最后一条不是覆盖漏洞，**它就是结论本身**：那行代码是死的。这一点现在由变异证明，
 不再是一句断言。
 
+MPP provider 的前置是 **HEVC 比特流层**（`plugins/containers/hevc/bitstream.*`）：
+Annex-B ↔ length-prefixed 的换装，以及从 SPS NAL 里读出 hvcC 需要的字段。它原先
+在 `src/hevc_annexb.cpp`，被 MPP 的编解码器与 FFmpeg 的硬件 codec 三方共用。
+
+放在容器插件而不是提升到 Contracts，是沿用 `configuration.hpp` 里已经写下的安排：
+"编解码 provider 迁移时引用它，而不是反过来让容器去依赖某个平台的编解码头"。
+
+对照（`tests/test_migration_hevc_bitstream.cpp`）比的是**三者**而不是两者：旧实现、
+新实现，以及**构造时就知道的正确答案**。SPS 用一个位写入器按语法顺序造出来，所以
+每个字段的期望值已知——只比新旧的话，两边共有的 bug 会一起通过。
+
+位写入器同时负责插入 emulation prevention 的 `0x03`。这条路径必须真被走到：不去掉
+那个字节的解析器前几个字段照样能读出看似合理的值，错误要到后面某个 Exp-Golomb 才
+暴露，甚至只表现为位深读错。为此有一半用例把兼容性标志与约束字节全填零，好造出连续
+零字节——4,000 份 SPS 里一共插入了 23,254 个 `0x03`，计数器把这件事钉住。
+
+反向验证四次，全部失败，说明覆盖是实的：
+
+| 变异 | 不一致处数 |
+| --- | --- |
+| 不去掉 emulation prevention 的 `0x03` | 2,458 |
+| 去掉 `reserved_zero_2bits` 的 8 项补齐 | 4,471 |
+| sub-layer 的 88 位改成 87 位 | 3,557 |
+| 忽略 conformance window 的四个 Exp-Golomb | 2,225 |
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
