@@ -172,11 +172,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | ---: | :---: | --- |
 | `hevc_mp4_muxer_ffmpeg.cpp` | 742 | ✓ | — |
 | `osv_demuxer_ffmpeg.cpp` | 676 | ✓ | — |
-| `hevc_configuration.cpp` | 394 | ✓ | hevc_configuration, hevc_mp4_muxer, hw_video_codec |
+| `hevc_configuration.cpp` | 394 | ✓ | hevc_configuration, hevc_mp4_muxer, hw_video_codec, migration_hevc_configuration |
 | `hevc_annexb.cpp` | 277 | ✓ | — |
 | `osv_demuxer.hpp` | 159 | ✓ | osv_demuxer |
 | `hevc_mp4_muxer.hpp` | 104 | ✓ | hevc_mp4_muxer |
-| `hevc_configuration.hpp` | 77 | ✓ | hevc_configuration, hevc_mp4_muxer, hw_video_codec |
+| `hevc_configuration.hpp` | 77 | ✓ | hevc_configuration, hevc_mp4_muxer, hw_video_codec, migration_hevc_configuration |
 | `hevc_annexb.hpp` | 75 | ✓ | — |
 | `hevc_mp4_muxer_stub.cpp` | 51 | ✓ | — |
 | `osv_demuxer_stub.cpp` | 40 | ✓ | — |
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 38 |
+| 已完整迁移 | 39 |
 | 部分迁移 | 8 |
-| 待迁移 | 107 |
+| 待迁移 | 106 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 34,213 |
-| 完成度（按行） | 36.9% |
+| 待迁移行数 | 33,819 |
+| 完成度（按行） | 37.6% |
 
 ### 已迁移
 
@@ -430,6 +430,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
 | `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
 | `src/flow.cpp` | plugins/recipes/studio1211/src/optical_flow.cpp |
+| `src/hevc_configuration.cpp` | plugins/containers/hevc |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
@@ -490,7 +491,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `ordinary_rknn.hpp` | 420 | unclassified | - |
 | `rgba16_flow.cpp` | 404 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_warp.mm` | 397 | plugins/recipes/studio1211 | P2 |
-| `hevc_configuration.cpp` | 394 | plugins/containers + plugins/sinks | P2 |
+| `pis_flow_ai_sep.cpp` | 389 | plugins/recipes/studio1211 | P2 |
 
 ## 进入产品库但无测试引用
 

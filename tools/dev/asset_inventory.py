@@ -159,6 +159,7 @@ def scan() -> list[Asset]:
 # 已完成迁移的旧文件 → 新位置。每一项都必须有 tests/ 下带 migration label
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
+    "src/hevc_configuration.cpp": "plugins/containers/hevc",
     "src/unorm16_half.cpp": "modules/Core/src/half.cpp",
     "src/p010_bt709.cpp": "platforms/providers/host/src/p010_bt709.cpp",
     "src/compensation_alpha.cpp":
