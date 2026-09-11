@@ -32,6 +32,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/nn_color.cpp
     src/optical_flow.cpp
     src/oq101_configuration.cpp
+    src/oq101_graph.cpp
     src/pano_mesh.cpp
     src/pano_rect.cpp
     src/projection.cpp
@@ -45,7 +46,7 @@ target_include_directories(pano_recipe_studio1211
 # 网格生成用 host provider 的行并行：逐行独立，并行与串行逐位相同。
 find_package(ZLIB REQUIRED)
 target_link_libraries(pano_recipe_studio1211
-    PUBLIC Pano::Contracts Pano::HostProvider PRIVATE ZLIB::ZLIB)
+    PUBLIC Pano::Contracts Pano::HostProvider Pano::Runtime PRIVATE ZLIB::ZLIB)
 target_compile_features(pano_recipe_studio1211 PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_studio1211 PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
@@ -83,5 +84,15 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME recipe.studio1211.heading
         COMMAND pano_test_recipe_heading)
     set_tests_properties(recipe.studio1211.heading PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_oq101_graph tests/test_oq101_graph.cpp)
+    target_link_libraries(pano_test_recipe_oq101_graph
+        PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_recipe_oq101_graph PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.oq101_graph
+        COMMAND pano_test_recipe_oq101_graph)
+    set_tests_properties(recipe.studio1211.oq101_graph PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 endif()
