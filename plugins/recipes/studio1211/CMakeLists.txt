@@ -3,6 +3,7 @@
 
 add_library(pano_recipe_studio1211 STATIC
     src/ab_sun_glare.cpp
+    src/panorama_remap.cpp
     src/quaternion_slerp.cpp
     src/view_hold.cpp
     src/ai_flow.cpp

@@ -39,6 +39,11 @@ struct LensCalibration {
     double yaw = 0.0;
     double pitch = 0.0;
     double roll = 0.0;
+    // 标定所用的图像尺寸。为 0 或 1 表示这份标定没有记录自己的分辨率，投影时
+    // 退回源图尺寸——那等于"标定就是在这个分辨率上做的"。网格构造用不到这两项，
+    // 全景 remap 的坐标缩放要用。
+    std::uint16_t imageWidth = 0;
+    std::uint16_t imageHeight = 0;
     std::int16_t calibrationTemperature = 0;
     double temperatureCompensationK = 0.0;
     // EIS 的全局校准会用到：10.2.0 按这个布尔决定是否采用相机-IMU 四元数，

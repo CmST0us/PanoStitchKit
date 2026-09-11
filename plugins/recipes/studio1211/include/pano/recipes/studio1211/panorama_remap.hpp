@@ -1,0 +1,93 @@
+#pragma once
+
+// 全景 remap：给等距柱面输出的每个像素找出两眼各自的源坐标与融合权重。
+//
+// 这是拼接几何的核心表。**它只算坐标，不采样**——采样是下一步的事，两者分开才能
+// 让同一张表服务 8 位与 16 位两条路径，也才能把"几何对不对"与"重采样对不对"分别
+// 验证。
+//
+// ## 重叠区的两条边界不是对称的
+//
+// `masterOverlapBegin` / `masterOverlapEnd` 是**归一化的纵向位置**：低于 begin 的
+// 行只取 slave，高于 end 的行只取 master，中间两者都算。这两个值来自 Studio 的
+// CPU 网格分割（slave 0..65%，master 35..100%），不是可随意调的美学参数。
+//
+// ## 逐列的有效行边界，搜索方向相反
+//
+// `slaveLastValidRow` 从**底向顶**搜，`masterFirstValidRow` 从**顶向底**搜——对应
+// Studio 的 initSelfiStickMaskInfoShader。方向搞反会让自拍杆遮挡区的边界落在画面
+// 另一端，而混合权重正是按这两条边界算的。
+//
+// ## 权重分两轮
+//
+// 第一轮只标"仅 master 有效"的像素为 1.0；两眼都有效的留 0.0。等逐列边界搜完之后
+// 第二轮才用 `novelLinearMasterWeight` 填它们。合成一轮做不到——权重依赖整列的
+// 边界，而边界要扫完整列才知道。
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "pano/core/math.hpp"
+#include "pano/core/result.hpp"
+#include "pano/recipes/studio1211/pano_mesh.hpp"
+#include "pano/recipes/studio1211/view_hold.hpp"
+
+namespace pano::recipes::studio1211 {
+
+struct RemapOptions {
+    std::size_t outputWidth = 0;
+    std::size_t outputHeight = 0;
+    double masterOverlapBegin = 0.35;
+    double masterOverlapEnd = 0.65;
+};
+
+inline constexpr std::uint8_t kMasterValid = 1U;
+inline constexpr std::uint8_t kSlaveValid = 2U;
+
+struct RemapPoint {
+    float masterX = 0.0F;
+    float masterY = 0.0F;
+    float slaveX = 0.0F;
+    float slaveY = 0.0F;
+    float masterWeight = 0.0F;
+    // bit 0：master 坐标有效；bit 1：slave 坐标有效。
+    std::uint8_t valid = 0;
+};
+
+struct PanoramaRemap {
+    std::size_t outputWidth = 0;
+    std::size_t outputHeight = 0;
+    std::size_t masterWidth = 0;
+    std::size_t masterHeight = 0;
+    std::size_t slaveWidth = 0;
+    std::size_t slaveHeight = 0;
+    std::vector<RemapPoint> points;
+    // 见抬头：两者的搜索方向相反。
+    std::vector<std::int32_t> slaveLastValidRow;
+    std::vector<std::int32_t> masterFirstValidRow;
+};
+
+// DJI 的外参旋转。pitch/yaw/roll 以**度**为单位，矩阵按行主序返回。
+//
+// 这不是通用的欧拉角转换：轴序与符号是 DJI 的约定，换一种同样"正确"的约定会让
+// 两眼的投影整体偏转，而那不报错。
+Matrix3 djiExtrinsicRotation(double pitchDegrees, double yawDegrees,
+                            double rollDegrees) noexcept;
+
+// 全景射线 → 某一眼的源像素坐标。
+//
+// 越界时返回 outOfBounds——**不夹取**。夹取会让视场之外的方向贴到鱼眼边缘，
+// 在两眼交界处糊出一圈拉伸的纹理。
+Result<Vector2> remapCameraCoordinate(const LensCalibration& camera,
+                                      const Matrix3& panoramaToRaw,
+                                      const Vector3& panoramaRay,
+                                      std::size_t sourceWidth,
+                                      std::size_t sourceHeight);
+
+Result<PanoramaRemap> buildPanoramaRemap(
+    const DualLensCalibration& calibration, std::size_t masterWidth,
+    std::size_t masterHeight, std::size_t slaveWidth, std::size_t slaveHeight,
+    const RemapOptions& options, const ViewHoldOptions& viewHold);
+
+}  // namespace pano::recipes::studio1211
