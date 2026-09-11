@@ -1,0 +1,202 @@
+// RGA 的 `ImageProcessing` 契约。
+//
+// `ImageProcessing` 的抬头写着「全景投影、任意光流 warp 和融合不属于固定功能
+// 2D 硬件，实现方应当如实拒绝」——RGA 正是那句话描述的硬件，所以这里最要紧的
+// 断言是**它拒绝什么**：
+//
+//   * resize / crop / rotate 这一版不接；
+//   * 非 DMA-BUF 域的面不接（这个 adapter 不做跨域搬运）；
+//   * **源与目的是同一块分配时拒绝**——RGA 原地转换的行为未定义，后果是输出
+//     一半新一半旧，而那不会报错。
+//
+// 这些拒绝在没有 RGA 的机器上也成立（supports() 会因为"没有 RGA"先说不），
+// 所以真正的转换那一段要板子；拒绝那一段到处都跑。
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "pano/interop/dmabuf/resource_access.hpp"
+#include "pano/interop/dmabuf/resource_pool.hpp"
+#include "pano/platforms/rockchip/image_processing.hpp"
+#include "pano/platforms/rockchip/rga.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::platforms::rockchip;
+using pano::interop::dmabuf::DmaBufResourceAccess;
+using pano::interop::dmabuf::DmaBufResourcePool;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+ImageDescriptor rgba8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+ImageDescriptor nv12(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+    descriptor.bitsPerSample = 8;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+// **接近生产的尺寸。** RGA 按尺寸挑核，小图可能挑不到支持某项功能的核——
+// 那时报的是调度器的 "no core match"，不是这一层的拒绝。rga.hpp 的抬头
+// 专门写了这一条。
+constexpr std::uint32_t kWidth = 1920;
+constexpr std::uint32_t kHeight = 1080;
+
+ImageOperationRequest convertRequest() {
+    ImageOperationRequest request;
+    request.operation = ImageOperation::convert;
+    request.source = nv12(kWidth, kHeight);
+    request.destination = rgba8(kWidth, kHeight);
+    return request;
+}
+
+}  // namespace
+
+int main() {
+    std::printf("RGA 的固定功能 2D 契约\n");
+
+    const bool available = queryRgaSupport().available;
+    RgaImageProcessing processing{nullptr};
+
+    // ---- 拒绝：不管有没有 RGA 都该成立的那些 ----
+    {
+        // 全景投影、任意 warp、融合都不是固定功能 2D 的操作。这一版连
+        // resize / crop / rotate 也不接——缩放要先确定 RGA 的滤波与 portable
+        // 路径是否逐位一致。
+        for (const auto& item :
+             {std::pair{ImageOperation::resize, "resize"},
+              std::pair{ImageOperation::crop, "crop"},
+              std::pair{ImageOperation::rotate, "rotate"}}) {
+            ImageOperationRequest request = convertRequest();
+            request.operation = item.first;
+            check(!processing.supports(request),
+                  std::string{item.second} + " 这一版不接");
+        }
+
+        // copy 不改格式也不改尺寸。
+        ImageOperationRequest badCopy = convertRequest();
+        badCopy.operation = ImageOperation::copy;
+        check(!processing.supports(badCopy),
+              "copy 却要改格式：被拒绝（那不是 copy）");
+
+        // convert 这一版不改尺寸。
+        ImageOperationRequest scaled = convertRequest();
+        scaled.destination = rgba8(kWidth / 2U, kHeight / 2U);
+        check(!processing.supports(scaled), "convert 却要改尺寸：被拒绝");
+
+        // 不在支持表里的格式。
+        ImageOperationRequest exotic = convertRequest();
+        exotic.destination.sample = SampleType::float16;
+        exotic.destination.bitsPerSample = 16;
+        check(!processing.supports(exotic), "float16 不在支持表里");
+    }
+
+    if (!available) {
+        // 没有 RGA 时 supports() 必须对**合法请求**也说不——返回 true 然后在
+        // 第一帧失败，正是 supports() 存在要避免的事。
+        check(!processing.supports(convertRequest()),
+              "没有 RGA 时对合法请求也如实说不");
+        std::printf("\n这台机器上没有 RGA：转换那一段跳过。\n");
+        std::printf("拒绝路径已经验过——那一半与设备无关。\n");
+        return failures == 0 ? 77 : 1;
+    }
+
+    check(processing.supports(convertRequest()),
+          "有 RGA 时接受合法请求（非空性守卫）");
+
+    auto pool = DmaBufResourcePool::create();
+    check(pool.hasValue(), "建 DMA-BUF 池");
+    if (!pool) return 1;
+    RgaImageProcessing rga{pool.value()};
+
+    auto sourceLease = pool.value()->acquireImage(nv12(kWidth, kHeight));
+    auto targetLease = pool.value()->acquireImage(rgba8(kWidth, kHeight));
+    check(sourceLease.hasValue() && targetLease.hasValue(), "两块 DMA-BUF");
+    if (!sourceLease || !targetLease) return 1;
+    auto publishedSource =
+        std::move(sourceLease).value().publish(pano::Completion{});
+    if (!publishedSource) return 1;
+    const ImageSurface source{nv12(kWidth, kHeight),
+                              std::move(publishedSource).value()};
+
+    // ---- 源与目的同一块：必须在发起之前就拒 ----
+    //
+    // **这是这条检查唯一能拦住的输入**：两端指向同一个 allocation。RGA 原地
+    // 转换的行为未定义，后果是输出一半新一半旧，而那不会报错。
+    //
+    // 直接用源那块的描述符造一个写租约——这正是调用方把同一块当两端用时会
+    // 发生的事。租约析构时会把那块还回池里，所以这一段放在真转换之前。
+    {
+        ImageOperationRequest aliased = convertRequest();
+        aliased.destination = nv12(kWidth, kHeight);
+        WritableLease alias{source.lease().descriptor(), pool.value()};
+        check(alias.valid(), "别名写租约本身是有效的（夹具有效）");
+        auto refused = rga.submit(aliased, source, std::move(alias));
+        check(!refused, "源与目的是同一块分配时被拒绝");
+        if (!refused) {
+            check(refused.error().code() == ErrorCode::invalidArgument,
+                  "理由是参数不对，不是设备不支持");
+        }
+    }
+
+    // ---- 真转换 ----
+    {
+        auto target = pool.value()->acquireImage(rgba8(kWidth, kHeight));
+        check(target.hasValue(), "申请目的面");
+        if (target) {
+            auto done = rga.submit(convertRequest(), source,
+                                   std::move(target).value());
+            check(done.hasValue(), "NV12 → RGBA8 转换成功");
+            if (!done) {
+                std::printf("  [调试] %s\n", done.error().message().c_str());
+            } else {
+                check(rga.operationCount() == 1U, "操作计了一次");
+                // 发布出来的租约必须是只读的。
+                check(!contains(done.value().access(), Access::deviceWrite),
+                      "发布后 deviceWrite 被剥掉了");
+            }
+        }
+    }
+
+    // ---- 提交的描述与请求不一致 ----
+    {
+        auto target = pool.value()->acquireImage(rgba8(kWidth, kHeight));
+        if (target) {
+            ImageOperationRequest mismatched = convertRequest();
+            mismatched.source = rgba8(kWidth, kHeight);  // 与 source 实际不符
+            check(!rga.submit(mismatched, source, std::move(target).value()),
+                  "提交的源描述与请求不一致被拒绝");
+        }
+    }
+
+    if (failures != 0) {
+        std::printf("\n%d 处不满足\n", failures);
+        return 1;
+    }
+    std::printf("\n全部通过\n");
+    return 0;
+}
