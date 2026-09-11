@@ -13,6 +13,7 @@
 // 着色器来自**预编译 AIR 数据**，由调用方传入——AIR 是数据，provider 只接受
 // 字节，不依赖某个构建目标生成的头文件。
 
+#include "pano/contracts/global_rotation.hpp"
 #include <array>
 #include <cstddef>
 #include <span>
@@ -25,9 +26,9 @@
 namespace pano::platforms::metal::kernels {
 
 // 行主序的 3×3 旋转。kernel 自己的输入契约。
-struct GlobalRotation3 {
-    std::array<float, 9> values{};
-};
+// 见 `pano/contracts/global_rotation.hpp`：类型与判据三个后端共用。
+// 此前这里默认是**全零**（退化），与 host 的单位阵不一致。
+using pano::GlobalRotation3;
 
 // 着色器库与函数名。库由 `MetalContext::addLibraryFromData` 注册。
 inline constexpr const char* kGlobalRotationLibrary = "global_rotation";
@@ -38,10 +39,8 @@ inline constexpr const char* kGlobalRotationFragment =
 // 注册 AIR 并建好渲染管线。重复调用是幂等的。
 Status prepareGlobalRotation(MetalContext& context, std::span<const std::byte> air);
 
-Status validateGlobalRotation(const GlobalRotation3& rotation,
-                              std::size_t inputWidth, std::size_t inputHeight,
-                              std::size_t& outputWidth,
-                              std::size_t& outputHeight);
+// 校验用 contracts 里那一份，见文件头的 using。
+using pano::validateGlobalRotation;
 
 // 把 inputTexture 渲染到缓存里的输出纹理，返回它。调用方负责读回。
 Result<void*> encodeGlobalRotation(MetalContext& context,

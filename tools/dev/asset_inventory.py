@@ -284,6 +284,13 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/gpu_stage_validation.cpp": "全局旋转的合法性判据与尺寸补全 → "
+                                   "modules/Contracts/global_rotation，三个后端"
+                                   "共用（此前 GlobalRotation3 有四份定义、行列式"
+                                   "有三份实现，默认值还不一致）；网格、遮罩与逐列"
+                                   "补偿的校验此前已作为 contracts 类型的成员迁出。"
+                                   "Cylinder EffectControl 与 PanoRect 几何的两条"
+                                   "校验待迁",
     "src/compensation_images.cpp": "传统补偿一帧的编排（构造时的 DSP 几何、"
                                   "extent 与曲线滤波系数；分析链的直方图采集 → "
                                   "归约 → 边界 → 灰度 → 块可信度 → 颜色统计 → "

@@ -1,3 +1,4 @@
+#include "pano/contracts/global_rotation.hpp"
 #include "pano/platforms/host/global_rotation.hpp"
 
 #include <algorithm>
@@ -20,23 +21,6 @@ float element(const Matrix3Array& matrix,
               std::size_t row,
               std::size_t column) noexcept {
     return matrix[row * 3U + column];
-}
-
-bool isFiniteNonDegenerate(const Matrix3Array& matrix) noexcept {
-    for (float value : matrix) {
-        if (!std::isfinite(value)) return false;
-    }
-    const float determinant =
-        element(matrix, 0U, 0U) *
-            (element(matrix, 1U, 1U) * element(matrix, 2U, 2U) -
-             element(matrix, 1U, 2U) * element(matrix, 2U, 1U)) -
-        element(matrix, 0U, 1U) *
-            (element(matrix, 1U, 0U) * element(matrix, 2U, 2U) -
-             element(matrix, 1U, 2U) * element(matrix, 2U, 0U)) +
-        element(matrix, 0U, 2U) *
-            (element(matrix, 1U, 0U) * element(matrix, 2U, 1U) -
-             element(matrix, 1U, 1U) * element(matrix, 2U, 0U));
-    return std::isfinite(determinant) && std::abs(determinant) > 1.0e-8F;
 }
 
 constexpr float kPi = 3.14159265358979323846F;
@@ -255,7 +239,7 @@ Result<Rgba16Buffer> renderGlobalRotationRgba16(
     std::size_t outputWidth,
     std::size_t outputHeight) {
     if (Status valid = input.validate(); !valid) return std::move(valid).error();
-    if (!isFiniteNonDegenerate(rotation.values)) {
+    if (!finiteNonDegenerateRotation(rotation.values)) {
         return makeError(domain::platform, 
             ErrorCode::invalidArgument,
             "DJI 后置渲染要求有限且非退化的 row-major 3x3 矩阵");
@@ -299,7 +283,7 @@ Result<Rgba16FloatBuffer> renderGlobalRotationRgba16Float(
     std::size_t outputWidth,
     std::size_t outputHeight) {
     if (Status valid = input.validate(); !valid) return std::move(valid).error();
-    if (!isFiniteNonDegenerate(rotation.values)) {
+    if (!finiteNonDegenerateRotation(rotation.values)) {
         return makeError(domain::platform, 
             ErrorCode::invalidArgument,
             "DJI ordinary half 后置渲染要求有限且非退化的 row-major 3x3 矩阵");

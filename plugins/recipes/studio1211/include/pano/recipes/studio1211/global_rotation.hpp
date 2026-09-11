@@ -10,6 +10,7 @@
 // （列主序 float）都不是同一个类型——这三者混用过一次就会调半天，所以名字和
 // 注释都写死。
 
+#include "pano/contracts/global_rotation.hpp"
 #include <array>
 #include <cstddef>
 
@@ -18,17 +19,9 @@
 
 namespace pano::recipes::studio1211 {
 
-struct GlobalRotation3 {
-    std::array<float, 9> values{
-        1.0F, 0.0F, 0.0F,
-        0.0F, 1.0F, 0.0F,
-        0.0F, 0.0F, 1.0F,
-    };
-
-    float operator()(std::size_t row, std::size_t column) const noexcept {
-        return values[row * 3U + column];
-    }
-};
+// 与 contracts 里那个**逐字相同**，别名过去即可，见
+// `pano/contracts/global_rotation.hpp`。
+using pano::GlobalRotation3;
 
 // 复现 PanoRenderer 的正式全局矩阵链：
 //   A = DirectionLock * EisAndHorizontal

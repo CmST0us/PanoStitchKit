@@ -7,6 +7,7 @@ add_library(pano_contracts STATIC
     src/capability.cpp
     src/completion.cpp
     src/describe.cpp
+    src/global_rotation.cpp
     src/image.cpp
     src/p010.cpp
     src/resource.cpp

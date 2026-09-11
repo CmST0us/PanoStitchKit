@@ -223,7 +223,9 @@ int main() {
     const pano::Rgba16FloatSpan smallSpan{small.half_bits.data(), 16, 8,
                                           16 * 4U * sizeof(std::uint16_t)};
     check(!kernels::globalRotation(context, cache, smallSpan,
-                                   kernels::GlobalRotation3{}, 16, 8),
+                                   kernels::GlobalRotation3{{0, 0, 0, 0, 0, 0,
+                                                             0, 0, 0}},
+                                   16, 8),
           "全零矩阵（退化）被拒绝");
     check(!kernels::encodeGlobalRotation(context, cache, nullptr, 16, 8,
                                         kernels::GlobalRotation3{{1, 0, 0, 0, 1, 0, 0, 0, 1}},
