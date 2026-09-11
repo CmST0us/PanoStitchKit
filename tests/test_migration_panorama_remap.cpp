@@ -20,6 +20,8 @@
 #include "panostitchkit/stitcher.hpp"
 
 #include "pano/recipes/studio1211/panorama_remap.hpp"
+#include "pano/platforms/host/image16.hpp"
+#include "pano/platforms/host/image_view.hpp"
 
 namespace {
 
@@ -242,6 +244,115 @@ int main() {
     check(weightedPoints > 100U, "第二轮权重算出过 (0, 1) 之间的中间值");
     std::printf("    两眼都有效 %zu、只 master %zu、只 slave %zu、都无效 %zu\n",
                 bothValid, masterOnly, slaveOnly, neitherValid);
+
+    // ---- 两条 warp 入口 ----
+    //
+    // 用最后一组用例留下的 remap 表。源图填成有结构的图案：平坦图上双线性采样
+    // 的差异无从显现。
+    {
+        auto lastRemap = recipe::buildPanoramaRemap(calibration, 64, 64, 64, 64,
+                                                    recipe::RemapOptions{64, 32, 0.35,
+                                                                         0.65},
+                                                    recipe::ViewHoldOptions{});
+        check(lastRemap.operator bool(), "为 warp 对照重建一张小尺寸 remap 表");
+        panostitchkit::RemapOptions legacySmall;
+        legacySmall.output_width = 64;
+        legacySmall.output_height = 32;
+        auto legacyRemap = panostitchkit::buildPanoramaRemap(
+            legacyCalibration, 64, 64, 64, 64, legacySmall,
+            panostitchkit::ViewHoldOptions{});
+        check(legacyRemap.ok(), "旧实现也建出了同一张表");
+
+        if (lastRemap && legacyRemap.ok()) {
+            // 8 位
+            pano::ImageDescriptor descriptor;
+            descriptor.width = 64;
+            descriptor.height = 64;
+            descriptor.sample = pano::SampleType::unorm8;
+            descriptor.channels = pano::ChannelOrder::rgba;
+            auto masterBuffer = pano::platforms::host::ImageBuffer::allocate(descriptor);
+            auto slaveBuffer = pano::platforms::host::ImageBuffer::allocate(descriptor);
+            check(masterBuffer.operator bool() && slaveBuffer.operator bool(),
+                  "分配 8 位两眼源图");
+            if (masterBuffer && slaveBuffer) {
+                auto m8 = std::move(masterBuffer).value();
+                auto s8 = std::move(slaveBuffer).value();
+                for (std::size_t index = 0; index < m8.pixels.size(); ++index) {
+                    m8.pixels[index] = static_cast<std::uint8_t>((index * 31U + 7U) & 0xFFU);
+                    s8.pixels[index] = static_cast<std::uint8_t>((index * 53U + 19U) & 0xFFU);
+                }
+                panostitchkit::Image legacyMaster8;
+                panostitchkit::Image legacySlave8;
+                auto lm = panostitchkit::Image::allocate(64, 64,
+                                                         panostitchkit::PixelFormat::rgba8);
+                auto ls = panostitchkit::Image::allocate(64, 64,
+                                                         panostitchkit::PixelFormat::rgba8);
+                if (lm.ok() && ls.ok()) {
+                    legacyMaster8 = std::move(lm).value();
+                    legacySlave8 = std::move(ls).value();
+                    for (std::size_t y = 0; y < 64; ++y) {
+                        std::memcpy(legacyMaster8.pixels.data() + y * legacyMaster8.row_stride,
+                                    m8.pixels.data() + y * m8.rowStride, 64U * 4U);
+                        std::memcpy(legacySlave8.pixels.data() + y * legacySlave8.row_stride,
+                                    s8.pixels.data() + y * s8.rowStride, 64U * 4U);
+                    }
+                    auto wantWarp = panostitchkit::renderPanoramaRemapViews(
+                        legacyMaster8.view(), legacySlave8.view(), legacyRemap.value());
+                    auto gotWarp = recipe::renderRemapViews(m8.span(), s8.span(),
+                                                            lastRemap.value());
+                    check(wantWarp.ok() && gotWarp.operator bool(), "两条 8 位 warp 都成功");
+                    if (wantWarp.ok() && gotWarp) {
+                        bool same = true;
+                        for (std::size_t y = 0; y < 32; ++y) {
+                            if (std::memcmp(wantWarp.value().upper.pixels.data() +
+                                                y * wantWarp.value().upper.row_stride,
+                                            gotWarp.value().upper.pixels.data() +
+                                                y * gotWarp.value().upper.rowStride,
+                                            64U * 4U) != 0 ||
+                                std::memcmp(wantWarp.value().lower.pixels.data() +
+                                                y * wantWarp.value().lower.row_stride,
+                                            gotWarp.value().lower.pixels.data() +
+                                                y * gotWarp.value().lower.rowStride,
+                                            64U * 4U) != 0) {
+                                same = false;
+                            }
+                        }
+                        check(same, "8 位 warp 的 upper/lower 逐字节相同");
+                    }
+                }
+            }
+
+            // 16 位
+            auto m16a = pano::platforms::host::Rgba16Buffer::allocate(64, 64);
+            auto s16a = pano::platforms::host::Rgba16Buffer::allocate(64, 64);
+            auto lm16 = panostitchkit::Rgba16Image::allocate(64, 64);
+            auto ls16 = panostitchkit::Rgba16Image::allocate(64, 64);
+            if (m16a && s16a && lm16.ok() && ls16.ok()) {
+                auto m16 = std::move(m16a).value();
+                auto s16 = std::move(s16a).value();
+                auto legacyMaster16 = std::move(lm16).value();
+                auto legacySlave16 = std::move(ls16).value();
+                for (std::size_t index = 0; index < m16.pixels.size(); ++index) {
+                    m16.pixels[index] = static_cast<std::uint16_t>((index * 7919U + 13U) & 0xFFFFU);
+                    s16.pixels[index] = static_cast<std::uint16_t>((index * 6607U + 29U) & 0xFFFFU);
+                }
+                std::memcpy(legacyMaster16.pixels.data(), m16.pixels.data(),
+                            m16.pixels.size() * sizeof(std::uint16_t));
+                std::memcpy(legacySlave16.pixels.data(), s16.pixels.data(),
+                            s16.pixels.size() * sizeof(std::uint16_t));
+                auto want16 = panostitchkit::renderPanoramaRemapViewsRgba16(
+                    legacyMaster16.view(), legacySlave16.view(), legacyRemap.value());
+                auto got16 = recipe::renderRemapViewsRgba16(m16.view(), s16.view(),
+                                                            lastRemap.value());
+                check(want16.ok() && got16.operator bool(), "两条 16 位 warp 都成功");
+                if (want16.ok() && got16) {
+                    check(want16.value().upper.pixels == got16.value().upper.pixels &&
+                              want16.value().lower.pixels == got16.value().lower.pixels,
+                          "16 位 warp 的 upper/lower 逐位相同");
+                }
+            }
+        }
+    }
 
     // 拒绝路径。用最后一组用例留下的标定。
     {

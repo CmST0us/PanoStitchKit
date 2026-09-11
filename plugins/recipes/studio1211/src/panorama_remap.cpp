@@ -41,7 +41,147 @@ FThetaCalibration toFTheta(const LensCalibration& camera) {
     return output;
 }
 
+// 双线性采样，**两个方向都夹取**。与 ViewHold 那条的区别只在这里：那条的经度
+// 方向是环形的。用错一条会让鱼眼图的左右边缘互相污染，而那不报错。
+template <typename Element, typename RowFn>
+void sampleClamped(RowFn row, std::size_t width, std::size_t height,
+                   std::size_t channels, float x, float y, double* output) {
+    const double clampedX =
+        std::clamp(static_cast<double>(x), 0.0, static_cast<double>(width - 1U));
+    const double clampedY =
+        std::clamp(static_cast<double>(y), 0.0, static_cast<double>(height - 1U));
+    const auto x0 = static_cast<std::size_t>(std::floor(clampedX));
+    const auto y0 = static_cast<std::size_t>(std::floor(clampedY));
+    const std::size_t x1 = std::min(x0 + 1U, width - 1U);
+    const std::size_t y1 = std::min(y0 + 1U, height - 1U);
+    const double tx = clampedX - static_cast<double>(x0);
+    const double ty = clampedY - static_cast<double>(y0);
+    const Element* row0 = row(y0);
+    const Element* row1 = row(y1);
+    for (std::size_t channel = 0; channel < channels; ++channel) {
+        const double top = static_cast<double>(row0[x0 * channels + channel]) *
+                               (1.0 - tx) +
+                           static_cast<double>(row0[x1 * channels + channel]) * tx;
+        const double bottom = static_cast<double>(row1[x0 * channels + channel]) *
+                                  (1.0 - tx) +
+                              static_cast<double>(row1[x1 * channels + channel]) * tx;
+        output[channel] = top * (1.0 - ty) + bottom * ty;
+    }
+}
+
 }  // namespace
+
+Result<WarpedPair> renderRemapViews(const platforms::host::ImageSpan& master,
+                                    const platforms::host::ImageSpan& slave,
+                                    const PanoramaRemap& remap) {
+    if (Status valid = master.validate(); !valid) return std::move(valid).error();
+    if (Status valid = slave.validate(); !valid) return std::move(valid).error();
+    if (master.descriptor.sample != slave.descriptor.sample ||
+        master.descriptor.channels != slave.descriptor.channels) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两眼的像素格式不同");
+    }
+    if (master.descriptor.width != remap.masterWidth ||
+        master.descriptor.height != remap.masterHeight ||
+        slave.descriptor.width != remap.slaveWidth ||
+        slave.descriptor.height != remap.slaveHeight) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两眼的尺寸与 remap 表记录的不一致");
+    }
+    const std::size_t channels = platforms::host::bytesPerPixel(
+        master.descriptor.sample, master.descriptor.channels);
+    if (master.descriptor.sample != SampleType::unorm8 || channels == 0U ||
+        channels > 4U) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "remap 的 8 位 warp 只支持交错的 unorm8");
+    }
+
+    ImageDescriptor outputDescriptor = master.descriptor;
+    outputDescriptor.width = remap.outputWidth;
+    outputDescriptor.height = remap.outputHeight;
+    auto upper = platforms::host::ImageBuffer::allocate(outputDescriptor);
+    if (!upper) return std::move(upper).error();
+    auto lower = platforms::host::ImageBuffer::allocate(outputDescriptor);
+    if (!lower) return std::move(lower).error();
+    WarpedPair output{std::move(upper).value(), std::move(lower).value()};
+
+    double sample[4]{};
+    const auto masterRow = [&](std::size_t y) { return master.row(y); };
+    const auto slaveRow = [&](std::size_t y) { return slave.row(y); };
+    for (std::size_t index = 0; index < remap.points.size(); ++index) {
+        const RemapPoint& point = remap.points[index];
+        std::uint8_t* upperPixel = output.upper.pixels.data() + index * channels;
+        std::uint8_t* lowerPixel = output.lower.pixels.data() + index * channels;
+        if ((point.valid & kSlaveValid) != 0) {
+            sampleClamped<std::uint8_t>(slaveRow, remap.slaveWidth,
+                                        remap.slaveHeight, channels, point.slaveX,
+                                        point.slaveY, sample);
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                upperPixel[channel] = static_cast<std::uint8_t>(
+                    std::lround(std::clamp(sample[channel], 0.0, 255.0)));
+            }
+        }
+        if ((point.valid & kMasterValid) != 0) {
+            sampleClamped<std::uint8_t>(masterRow, remap.masterWidth,
+                                        remap.masterHeight, channels, point.masterX,
+                                        point.masterY, sample);
+            for (std::size_t channel = 0; channel < channels; ++channel) {
+                lowerPixel[channel] = static_cast<std::uint8_t>(
+                    std::lround(std::clamp(sample[channel], 0.0, 255.0)));
+            }
+        }
+    }
+    return output;
+}
+
+Result<WarpedPairRgba16> renderRemapViewsRgba16(
+    const platforms::host::Rgba16Span& master,
+    const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap) {
+    if (master.width != remap.masterWidth || master.height != remap.masterHeight ||
+        slave.width != remap.slaveWidth || slave.height != remap.slaveHeight) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两眼的尺寸与 remap 表记录的不一致");
+    }
+    auto upper = platforms::host::Rgba16Buffer::allocate(remap.outputWidth,
+                                                         remap.outputHeight);
+    if (!upper) return std::move(upper).error();
+    auto lower = platforms::host::Rgba16Buffer::allocate(remap.outputWidth,
+                                                         remap.outputHeight);
+    if (!lower) return std::move(lower).error();
+    WarpedPairRgba16 output{std::move(upper).value(), std::move(lower).value()};
+
+    const auto rowOf = [](const platforms::host::Rgba16Span& image, std::size_t y) {
+        return reinterpret_cast<const std::uint16_t*>(
+            reinterpret_cast<const std::uint8_t*>(image.data) + y * image.rowStride);
+    };
+    const auto masterRow = [&](std::size_t y) { return rowOf(master, y); };
+    const auto slaveRow = [&](std::size_t y) { return rowOf(slave, y); };
+    double sample[4]{};
+    for (std::size_t index = 0; index < remap.points.size(); ++index) {
+        const RemapPoint& point = remap.points[index];
+        std::uint16_t* upperPixel = output.upper.pixels.data() + index * 4U;
+        std::uint16_t* lowerPixel = output.lower.pixels.data() + index * 4U;
+        if ((point.valid & kSlaveValid) != 0) {
+            sampleClamped<std::uint16_t>(slaveRow, remap.slaveWidth,
+                                         remap.slaveHeight, 4U, point.slaveX,
+                                         point.slaveY, sample);
+            for (std::size_t channel = 0; channel < 4U; ++channel) {
+                upperPixel[channel] = static_cast<std::uint16_t>(
+                    std::lround(std::clamp(sample[channel], 0.0, 65535.0)));
+            }
+        }
+        if ((point.valid & kMasterValid) != 0) {
+            sampleClamped<std::uint16_t>(masterRow, remap.masterWidth,
+                                         remap.masterHeight, 4U, point.masterX,
+                                         point.masterY, sample);
+            for (std::size_t channel = 0; channel < 4U; ++channel) {
+                lowerPixel[channel] = static_cast<std::uint16_t>(
+                    std::lround(std::clamp(sample[channel], 0.0, 65535.0)));
+            }
+        }
+    }
+    return output;
+}
 
 Matrix3 djiExtrinsicRotation(double pitchDegrees, double yawDegrees,
                             double rollDegrees) noexcept {

@@ -30,6 +30,8 @@
 
 #include "pano/core/math.hpp"
 #include "pano/core/result.hpp"
+#include "pano/platforms/host/image16.hpp"
+#include "pano/platforms/host/image_view.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 #include "pano/recipes/studio1211/view_hold.hpp"
 
@@ -84,6 +86,32 @@ Result<Vector2> remapCameraCoordinate(const LensCalibration& camera,
                                       const Vector3& panoramaRay,
                                       std::size_t sourceWidth,
                                       std::size_t sourceHeight);
+
+// 按 remap 表把两眼各自 warp 到全景域，**不混合**。
+//
+// upper 是 slave、lower 是 master——顺序与 PanoRect 一致，下游按这个约定取眼别。
+// 无效的像素保持零，不写：调用方靠 `valid` 位判断，写一个"看起来合理"的值会让
+// 无效区与有效的黑色像素分不开。
+//
+// 这里的采样**两个方向都夹取**，与 ViewHold 那条不同——那条的经度方向是环形的。
+// 用错一条会让鱼眼图的左右边缘互相污染。
+struct WarpedPair {
+    platforms::host::ImageBuffer upper;
+    platforms::host::ImageBuffer lower;
+};
+
+struct WarpedPairRgba16 {
+    platforms::host::Rgba16Buffer upper;
+    platforms::host::Rgba16Buffer lower;
+};
+
+Result<WarpedPair> renderRemapViews(const platforms::host::ImageSpan& master,
+                                    const platforms::host::ImageSpan& slave,
+                                    const PanoramaRemap& remap);
+
+Result<WarpedPairRgba16> renderRemapViewsRgba16(
+    const platforms::host::Rgba16Span& master,
+    const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap);
 
 Result<PanoramaRemap> buildPanoramaRemap(
     const DualLensCalibration& calibration, std::size_t masterWidth,
