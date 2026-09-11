@@ -2,8 +2,11 @@
 
 #include <map>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #if defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #endif
 
@@ -18,6 +21,12 @@ struct MetalContext::State {
     void* commandQueue = nullptr;
     void* library = nullptr;
     std::string deviceName;
+    // 名字 → (库对象, AIR 字节的指纹)。指纹用来挡住"同名不同数据"。
+    struct Library {
+        void* object = nullptr;
+        std::size_t fingerprint = 0;
+    };
+    std::map<std::string, Library> libraries;
     std::map<std::string, void*> pipelines;
     ContextState state = ContextState::idle;
 
@@ -30,6 +39,12 @@ struct MetalContext::State {
             }
         }
         pipelines.clear();
+        for (auto& entry : libraries) {
+            if (entry.second.object != nullptr) {
+                runtime.send<void>(entry.second.object, "release");
+            }
+        }
+        libraries.clear();
         for (void** object : {&library, &commandQueue, &device}) {
             if (*object != nullptr) {
                 runtime.send<void>(*object, "release");
@@ -139,6 +154,150 @@ Status MetalContext::initialize(const std::string& shaderSource) {
     return success();
 }
 
+namespace {
+
+std::size_t fingerprintOf(std::span<const std::byte> bytes) noexcept {
+    std::size_t hash = 14695981039346656037ULL;
+    for (const std::byte value : bytes) {
+        hash = (hash ^ static_cast<unsigned char>(value)) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+}  // namespace
+
+Status MetalContext::addLibraryFromData(const std::string& name,
+                                        std::span<const std::byte> air) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->state != ContextState::ready) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "Metal 上下文尚未就绪");
+    }
+    if (air.empty()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "着色器库 " + name + " 的 AIR 数据为空");
+    }
+    const std::size_t fingerprint = fingerprintOf(air);
+    if (const auto existing = state_->libraries.find(name);
+        existing != state_->libraries.end()) {
+        // 同名但数据不同：静默返回旧的那个会让调用方拿到完全不相干的函数。
+        if (existing->second.fingerprint != fingerprint) {
+            return makeError(domain::platform, ErrorCode::resourceMismatch,
+                             "着色器库名字 " + name + " 已被另一份 AIR 占用");
+        }
+        return success();
+    }
+
+    AutoreleasePool pool(state_->runtime);
+    const ObjcRuntime& runtime = state_->runtime;
+    // dispatch_data_create 是 C 接口，不是 Objective-C——可以直接调用，
+    // 不必再走一次 objc_msgSend。
+    dispatch_data_t data = dispatch_data_create(air.data(), air.size(), nullptr,
+                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (data == nullptr) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "无法为 AIR 数据创建 dispatch_data");
+    }
+    void* error = nullptr;
+    void* library = runtime.send<void*>(state_->device,
+                                        "newLibraryWithData:error:", data, &error);
+    dispatch_release(data);
+    if (library == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidFormat,
+                         "无法从 AIR 数据创建着色器库 " + name + "：" +
+                             errorDescription(runtime, error));
+    }
+    state_->libraries.emplace(name, State::Library{library, fingerprint});
+    return success();
+}
+
+std::vector<std::string> MetalContext::libraryNames() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    std::vector<std::string> names;
+    names.reserve(state_->libraries.size());
+    for (const auto& entry : state_->libraries) names.push_back(entry.first);
+    return names;
+}
+
+Result<void*> MetalContext::renderPipeline(const RenderPipelineRequest& request) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->state != ContextState::ready) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "Metal 上下文尚未就绪");
+    }
+    if (request.colorFormats.empty()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "渲染管线 " + request.cacheName + " 没有 color attachment");
+    }
+    const auto cached = state_->pipelines.find(request.cacheName);
+    if (cached != state_->pipelines.end()) return cached->second;
+
+    void* library = state_->library;
+    if (!request.libraryName.empty()) {
+        const auto found = state_->libraries.find(request.libraryName);
+        if (found == state_->libraries.end()) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "没有名为 " + request.libraryName + " 的着色器库");
+        }
+        library = found->second.object;
+    }
+    if (library == nullptr) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "渲染管线 " + request.cacheName + " 没有可用的着色器库");
+    }
+
+    AutoreleasePool pool(state_->runtime);
+    const ObjcRuntime& runtime = state_->runtime;
+    void* stringClass = runtime.objectClass("NSString");
+    void* descriptorClass = runtime.objectClass("MTLRenderPipelineDescriptor");
+    if (stringClass == nullptr || descriptorClass == nullptr) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "Metal 运行期缺少 NSString 或 MTLRenderPipelineDescriptor");
+    }
+    const auto functionFor = [&](const std::string& name) {
+        void* nameString = runtime.send<void*>(stringClass, "stringWithUTF8String:",
+                                               name.c_str());
+        return runtime.send<void*>(library, "newFunctionWithName:", nameString);
+    };
+    RetainedMetalObject vertex(runtime);
+    RetainedMetalObject fragment(runtime);
+    RetainedMetalObject descriptor(runtime);
+    vertex.reset(functionFor(request.vertexFunction));
+    fragment.reset(functionFor(request.fragmentFunction));
+    descriptor.reset(runtime.send<void*>(
+        runtime.send<void*>(descriptorClass, "alloc"), "init"));
+    if (vertex.get() == nullptr || fragment.get() == nullptr ||
+        descriptor.get() == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidFormat,
+                         "着色器库里没有 " + request.vertexFunction + " 或 " +
+                             request.fragmentFunction);
+    }
+    runtime.send<void>(descriptor.get(), "setVertexFunction:", vertex.get());
+    runtime.send<void>(descriptor.get(), "setFragmentFunction:", fragment.get());
+    void* attachments = runtime.send<void*>(descriptor.get(), "colorAttachments");
+    for (std::size_t index = 0; index < request.colorFormats.size(); ++index) {
+        void* attachment = runtime.send<void*>(
+            attachments, "objectAtIndexedSubscript:", index);
+        if (attachment == nullptr) {
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "取不到 color attachment " + std::to_string(index));
+        }
+        runtime.send<void>(attachment, "setPixelFormat:",
+                           request.colorFormats[index]);
+    }
+    void* error = nullptr;
+    void* pipeline = runtime.send<void*>(
+        state_->device, "newRenderPipelineStateWithDescriptor:error:",
+        descriptor.get(), &error);
+    if (pipeline == nullptr) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "创建渲染管线 " + request.cacheName + " 失败：" +
+                             errorDescription(runtime, error));
+    }
+    state_->pipelines.emplace(request.cacheName, pipeline);
+    return pipeline;
+}
+
 Result<void*> MetalContext::computePipeline(const std::string& functionName) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->state != ContextState::ready) {
@@ -183,6 +342,19 @@ Status MetalContext::initialize(const std::string&) {
 }
 
 Result<void*> MetalContext::computePipeline(const std::string&) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
+Status MetalContext::addLibraryFromData(const std::string&,
+                                       std::span<const std::byte>) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
+std::vector<std::string> MetalContext::libraryNames() const { return {}; }
+
+Result<void*> MetalContext::renderPipeline(const RenderPipelineRequest&) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");
 }

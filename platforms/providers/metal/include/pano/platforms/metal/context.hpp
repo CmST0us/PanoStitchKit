@@ -14,7 +14,9 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 #include "pano/core/result.hpp"
 #include "pano/platforms/metal/objc_runtime.hpp"
@@ -53,8 +55,32 @@ public:
     void* commandQueue() const noexcept;
     void* library() const noexcept;
 
-    // 按函数名取计算管线，缓存命中时不重新编译。
+    // 追加一个由**预编译 AIR 数据**构成的着色器库。
+    //
+    // AIR 是数据，不是代码：provider 只接受字节，不去依赖某个构建目标生成的
+    // 头文件。这与 remap 表、模型权重的处理方式一致，也让这个 provider 不必
+    // 知道 AIR 是怎么产生的。
+    //
+    // 同名重复注册不同数据会被拒绝——那多半是名字撞了，而不是有意替换。
+    Status addLibraryFromData(const std::string& name, std::span<const std::byte> air);
+    // 已注册的库名（不含 initialize() 编译出的默认库）。
+    std::vector<std::string> libraryNames() const;
+
+    // 按函数名取计算管线，缓存命中时不重新编译。用 initialize() 编译出的
+    // 默认库。
     Result<void*> computePipeline(const std::string& functionName);
+
+    // 渲染管线。libraryName 为空时用默认库；否则用 addLibraryFromData 注册的
+    // 那个。colorFormats 是各个 color attachment 的 MTLPixelFormat。
+    struct RenderPipelineRequest {
+        std::string cacheName;
+        std::string vertexFunction;
+        std::string fragmentFunction;
+        std::vector<unsigned long long> colorFormats;
+        std::string libraryName;
+    };
+    Result<void*> renderPipeline(const RenderPipelineRequest& request);
+
     std::size_t cachedPipelineCount() const noexcept;
 
 private:

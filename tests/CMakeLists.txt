@@ -187,3 +187,13 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
     psk_test(migration_gles_p010 cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_p010 PROPERTIES LABELS "migration")
 endif()
+
+# Metal 全局旋转的等价性对照只在 Apple 上加入。它需要构建期生成的 AIR 头，
+# 所以额外带上那个目录。
+if(APPLE)
+    psk_test(migration_metal_global_rotation cpp Pano::ProviderMetal)
+    target_include_directories(psk_test_migration_metal_global_rotation
+        PRIVATE "${PROJECT_BINARY_DIR}/generated")
+    add_dependencies(psk_test_migration_metal_global_rotation panostitchkit)
+    set_tests_properties(sdk.migration_metal_global_rotation PROPERTIES LABELS "migration")
+endif()

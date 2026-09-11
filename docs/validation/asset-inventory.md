@@ -35,7 +35,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_gles_global_rotation, migration_gles_p010, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
+| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_gles_global_rotation, migration_gles_p010, migration_metal_global_rotation, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
 | `image.hpp` | 130 | ✓ | — |
 | `status.hpp` | 77 | ✓ | — |
 
@@ -92,9 +92,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `metal_gpu.cpp` | 4499 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
+| `metal_gpu.cpp` | 4499 | ✓ | metal_gpu, metal_p010, migration_metal_global_rotation, pis_flow_ai_estimator |
 | `metal_p010.mm` | 1690 | ✓ | metal_gpu, metal_p010 |
-| `metal_gpu.hpp` | 263 | ✓ | metal_gpu, metal_p010, pis_flow_ai_estimator |
+| `metal_gpu.hpp` | 263 | ✓ | metal_gpu, metal_p010, migration_metal_global_rotation, pis_flow_ai_estimator |
 | `metal_p010_stub.cpp` | 154 | ✓ | — |
 | `metal_p010.hpp` | 140 | ✓ | metal_gpu, metal_p010 |
 | `metal_rgba16f_frame.hpp` | 108 | ✓ | — |
@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 38 |
-| 部分迁移 | 7 |
+| 部分迁移 | 8 |
 | 待迁移 | 107 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 34,213 |
@@ -463,6 +463,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数与两个工厂标定入口 → plugins/recipes/studio1211；缺省方向与微调入口待迁 |
 | `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；其余十余个渲染 operation（cpstCylinder、panoRect*、DMA-BUF 路径）待逐个迁入 |
+| `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；其余渲染 operation（cpstCylinder、panoRect*、补偿与统计各 stage、原生帧桥接）待逐个迁入 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 

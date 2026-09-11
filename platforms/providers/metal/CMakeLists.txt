@@ -6,7 +6,9 @@
 
 add_library(pano_provider_metal STATIC
     src/context.cpp
+    src/kernels/global_rotation.cpp
     src/objc_runtime.cpp
+    src/render_pass.cpp
     src/resource_cache.cpp
 )
 add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
