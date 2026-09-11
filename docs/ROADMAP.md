@@ -339,6 +339,7 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 | `gl_api.{hpp,cpp}` | dlopen + dlsym 解析的 60 个入口；任一缺失整体回滚 |
 | `gl_conformance.cpp` | 在有真实头文件的平台上，用 static_assert 锁住全部类型、常量与**60 条函数签名** |
 | `context.{hpp,cpp}` | display 三级回退、ES 3.1 上下文、设备信息、program 缓存 |
+| `resource_cache.{hpp,cpp}` | 按槽名复用纹理 / 帧缓冲 / 缓冲，三类规则各不相同 |
 
 两个设计决定：
 
@@ -349,6 +350,17 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
    这道锁已经反向验证过：故意改错一个常量、改错一个签名，两次都编译失败。
 2. **同名不同源的 program 被拒绝**，而不是静默返回缓存里那个。名字撞了的时候，
    静默复用会让调用方拿到一个完全不相干的 program，错误出现在很远的地方。
+3. **资源缓存改用世代号，不再认识自己的调用方**。GL 的名字删除后会被回收：
+   重建一张纹理很可能拿回**同一个 `GLuint`**，于是任何"我上次上传过它，内容
+   还在"的缓存都会失效却察觉不到。旧实现的办法是在缓存内部写死两个调用方的
+   槽名（`strcmp(slot, "dma.global.trig")` 和
+   `strcmp(slot, "ai.warp.threshold.coefficients")`），重建时顺手清掉它们的
+   内容快照——每加一个需要内容快照的调用方就要回来改这个类。现在每个槽带一个
+   世代号，重建时加一，调用方比较世代号即可；缓存不需要知道谁在缓存内容。
+
+三类资源的复用规则**不同**，这是这一层唯一需要记住的事：纹理要求描述符完全
+一致（`glTexStorage2D` 是不可变存储，且更大的纹理不能当小纹理用，采样坐标会
+错）；帧缓冲只是挂载点，建一次就一直用；缓冲只看容量，够大就复用。
 
 板子实测：`renderer=Mali-G610 (Panfrost)`、`OpenGL ES 3.1 Mesa 25.2.8`，
 34 条契约检查全过；macOS 上正确返回 unsupported 并按跳过记录。

@@ -101,4 +101,26 @@ inline constexpr GlEnum kGlRgba8 = 0x8058;
 inline constexpr GlEnum kGlRgba16f = 0x881A;
 inline constexpr GlEnum kGlRgba32f = 0x8814;
 
+// 像素传输格式与类型。
+inline constexpr GlEnum kGlRed = 0x1903;
+inline constexpr GlEnum kGlRg = 0x8227;
+inline constexpr GlEnum kGlRgba = 0x1908;
+inline constexpr GlEnum kGlRedInteger = 0x8D94;
+inline constexpr GlEnum kGlRgInteger = 0x8228;
+inline constexpr GlEnum kGlUnsignedByte = 0x1401;
+inline constexpr GlEnum kGlUnsignedShort = 0x1403;
+inline constexpr GlEnum kGlFloat = 0x1406;
+inline constexpr GlEnum kGlHalfFloat = 0x140B;
+inline constexpr GlEnum kGlSrgb8Alpha8 = 0x8C43;
+inline constexpr GlEnum kGlImplementationColorReadFormat = 0x8B9B;
+inline constexpr GlEnum kGlImplementationColorReadType = 0x8B9A;
+
+inline constexpr GlEnum kGlTexture0 = 0x84C0;
+inline constexpr GlEnum kGlReadOnly = 0x88B8;
+inline constexpr GlEnum kGlWriteOnly = 0x88B9;
+inline constexpr GlEnum kGlReadWrite = 0x88BA;
+inline constexpr GlBitfield kGlTextureUpdateBarrierBit = 0x00000100;
+inline constexpr GlBitfield kGlFramebufferBarrierBit = 0x00000400;
+inline constexpr GlBitfield kGlShaderStorageBarrierBit = 0x00002000;
+
 }  // namespace pano::platforms::gles

@@ -73,6 +73,8 @@ public:
     GlEnum (*glCheckFramebufferStatus)(GlEnum) = nullptr;
     void (*glReadPixels)(GlInt, GlInt, GlSizei, GlSizei, GlEnum, GlEnum,
                          void*) = nullptr;
+    void (*glReadBuffer)(GlEnum) = nullptr;
+    void (*glDrawBuffers)(GlSizei, const GlEnum*) = nullptr;
     void (*glViewport)(GlInt, GlInt, GlSizei, GlSizei) = nullptr;
     GlUint (*glCreateShader)(GlEnum) = nullptr;
     void (*glShaderSource)(GlUint, GlSizei, const GlChar* const*,
@@ -114,5 +116,8 @@ private:
     void* egl_handle_ = nullptr;
     void* gles_handle_ = nullptr;
 };
+
+// 取一次 GL 错误码并排空错误队列。不排空的话下一次调用会误报上一次的失败。
+Status checkGlError(const GlApi& api, const char* stage);
 
 }  // namespace pano::platforms::gles

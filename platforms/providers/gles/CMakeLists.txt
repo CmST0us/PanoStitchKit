@@ -11,6 +11,7 @@
 add_library(pano_provider_gles STATIC
     src/context.cpp
     src/gl_api.cpp
+    src/resource_cache.cpp
     src/gl_conformance.cpp
 )
 add_library(Pano::ProviderGles ALIAS pano_provider_gles)

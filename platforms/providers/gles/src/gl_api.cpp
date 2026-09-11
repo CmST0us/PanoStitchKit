@@ -110,6 +110,8 @@ Status GlApi::load() {
     PANO_GL(glFramebufferTexture2D);
     PANO_GL(glCheckFramebufferStatus);
     PANO_GL(glReadPixels);
+    PANO_GL(glReadBuffer);
+    PANO_GL(glDrawBuffers);
     PANO_GL(glViewport);
     PANO_GL(glCreateShader);
     PANO_GL(glShaderSource);
@@ -150,6 +152,23 @@ Status GlApi::load() {
 #undef PANO_GLES_RESOLVE
     return {};
 #endif
+}
+
+Status checkGlError(const GlApi& api, const char* stage) {
+    if (api.glGetError == nullptr) return {};
+    const GlEnum error = api.glGetError();
+    if (error == kGlNoError) return {};
+    // 排空错误队列，否则下一次调用会误报这一次的失败。
+    while (api.glGetError() != kGlNoError) {
+    }
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string code;
+    for (int shift = 12; shift >= 0; shift -= 4) {
+        code.push_back(kDigits[(error >> shift) & 0xFU]);
+    }
+    return makeError(domain::platform, ErrorCode::ioError,
+                     std::string("OpenGL ES ") + stage + " 失败，glGetError=0x" +
+                         code);
 }
 
 }  // namespace pano::platforms::gles

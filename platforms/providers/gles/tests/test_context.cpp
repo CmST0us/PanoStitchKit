@@ -8,11 +8,13 @@
 // 那不是失败：provider 能编译、能加载、能给出 unsupported，本身就是它的契约
 // 之一，测试在这里验证到的就是这一条。
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 #include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/resource_cache.hpp"
 
 namespace {
 
@@ -123,10 +125,95 @@ void testResetAndReinitialize(GlesContext& context) {
     check(program.operator bool(), "重新初始化后可以再编译");
 }
 
+
+void testResourceCacheReuseRules(GlesContext& context) {
+    std::printf("资源缓存的复用规则\n");
+    GlesResourceCache cache(context.api());
+    check(cache.textureCount() == 0, "初始没有纹理");
+
+    const TextureDescriptor base{kGlRgba16f, 64, 32, true};
+    auto first = cache.texture("stage.input", base);
+    check(first.operator bool(), "建出了纹理");
+    if (!first) return;
+    check(first.value().rebuilt, "第一次取用是新建");
+    check(first.value().generation == 1, "世代号从 1 开始");
+
+    auto same = cache.texture("stage.input", base);
+    check(same.operator bool() && same.value().object == first.value().object,
+          "描述符一致时复用同一张纹理");
+    check(same.operator bool() && !same.value().rebuilt, "复用时不报告重建");
+    check(same.operator bool() && same.value().generation == 1, "复用时世代号不变");
+    check(cache.textureCount() == 1, "复用没有新增槽");
+
+    // 尺寸变了必须重建：glTexStorage2D 是不可变存储，改不了尺寸；
+    // 更大的纹理也不能当小纹理用，采样坐标会错。
+    auto resized = cache.texture("stage.input", TextureDescriptor{kGlRgba16f, 128, 32, true});
+    check(resized.operator bool() && resized.value().rebuilt, "尺寸变化触发重建");
+    check(resized.operator bool() && resized.value().generation == 2, "重建后世代号加一");
+
+    // 只有格式变也必须重建——这一条最容易漏，尺寸没变看起来"可以直接用"。
+    auto reformatted = cache.texture("stage.input", TextureDescriptor{kGlRgba8, 128, 32, true});
+    check(reformatted.operator bool() && reformatted.value().rebuilt,
+          "仅格式变化也触发重建");
+    check(reformatted.operator bool() && reformatted.value().generation == 3,
+          "格式重建同样推进世代号");
+
+    // 只有滤波方式变也要重建：整数格式用线性插值会把索引插成中间值。
+    auto refiltered = cache.texture("stage.input", TextureDescriptor{kGlRgba8, 128, 32, false});
+    check(refiltered.operator bool() && refiltered.value().rebuilt,
+          "仅滤波方式变化也触发重建");
+
+    check(!cache.texture("stage.zero", TextureDescriptor{kGlRgba16f, 0, 32, true}),
+          "零尺寸被拒绝");
+    check(!cache.texture("stage.zero", TextureDescriptor{0, 16, 32, true}),
+          "零格式被拒绝");
+
+    std::printf("缓冲与帧缓冲\n");
+    auto fb = cache.framebuffer("readback");
+    check(fb.operator bool() && fb.value() != 0, "建出了 framebuffer");
+    auto fbAgain = cache.framebuffer("readback");
+    check(fbAgain.operator bool() && fbAgain.value() == fb.value(),
+          "framebuffer 一直复用同一个");
+    check(cache.framebufferCount() == 1, "framebuffer 只有一个槽");
+
+    auto small = cache.buffer("params", kGlShaderStorageBuffer, 256);
+    check(small.operator bool() && small.value() != 0, "建出了缓冲");
+    // 缓冲的规则与纹理相反：够大就用，不因为请求变小而重建。
+    auto smaller = cache.buffer("params", kGlShaderStorageBuffer, 64);
+    check(smaller.operator bool() && smaller.value() == small.value(),
+          "请求变小时缓冲不重建");
+    check(!cache.buffer("params", kGlShaderStorageBuffer, 0), "零长度被拒绝");
+
+    const std::uint32_t payload[4] = {1, 2, 3, 4};
+    check(cache.uploadBuffer("params", kGlShaderStorageBuffer, payload,
+                             sizeof(payload)).operator bool(),
+          "可以上传到缓冲");
+    check(!cache.uploadBuffer("params", kGlShaderStorageBuffer, nullptr, 16),
+          "空指针上传被拒绝");
+    check(!cache.uploadBuffer("params", kGlShaderStorageBuffer, payload, 0),
+          "零长度上传被拒绝");
+
+    cache.clear();
+    check(cache.textureCount() == 0 && cache.framebufferCount() == 0 &&
+              cache.bufferCount() == 0,
+          "clear 之后三类资源都空了");
+}
+
+void testResourceCacheWithoutApiIsRejected() {
+    std::printf("没有入口表时的资源缓存\n");
+    GlApi unloaded;
+    GlesResourceCache cache(unloaded);
+    check(!cache.texture("x", TextureDescriptor{kGlRgba8, 8, 8, false}),
+          "未加载入口表时取纹理被拒绝");
+    check(!cache.framebuffer("x"), "未加载入口表时取 framebuffer 被拒绝");
+    check(!cache.buffer("x", kGlArrayBuffer, 16), "未加载入口表时取缓冲被拒绝");
+}
+
 }  // namespace
 
 int main() {
     testUninitializedIsRejected();
+    testResourceCacheWithoutApiIsRejected();
 
     GlesContext context;
     if (pano::Status ready = context.initialize(); !ready) {
@@ -139,6 +226,7 @@ int main() {
     testLifecycle(context);
     testProgramCache(context);
     testCompilerMessageSurvives(context);
+    testResourceCacheReuseRules(context);
     testResetAndReinitialize(context);
 
     std::printf("\n%s\n", failures == 0 ? "全部通过" : "有失败项");
