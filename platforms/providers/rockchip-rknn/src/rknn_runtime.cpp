@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "pano/core/half.hpp"
 #include "pano/platforms/host/image_view.hpp"
 
 namespace pano::platforms::rockchip {
@@ -83,7 +84,8 @@ struct RknnInference::State {
     // 的模型会拒绝运行时的布局转换，而 `rknn_inputs_set` 仍然返回成功。
     std::array<rknn_tensor_format, 2> inputFormat{};
     std::array<std::vector<float>, 2> inputHost;
-    std::array<std::vector<float>, 2> outputHost;
+    // 输出按**半精度位型**接回来，不是 float。见 submit 里的说明。
+    std::array<std::vector<std::uint16_t>, 2> outputHost;
     std::size_t inputElements = 0;
     std::size_t outputElements = 0;
 
@@ -289,7 +291,7 @@ Result<std::unique_ptr<RknnInference>> RknnInference::create(
 
     for (unsigned slot = 0; slot < 2U; ++slot) {
         state->inputHost[slot].assign(state->inputElements, 0.0F);
-        state->outputHost[slot].assign(state->outputElements, 0.0F);
+        state->outputHost[slot].assign(state->outputElements, 0U);
     }
     return std::unique_ptr<RknnInference>{new RknnInference{
         std::move(state), std::move(modelIdentity), std::move(access), domain,
@@ -444,16 +446,22 @@ Result<std::vector<ResourceLease>> RknnInference::submit(
         return failure("run", code);
     }
 
+    // ## 输出按半精度位型接回来
+    //
+    // `want_float = 1` 也能工作（量过：两种取法给出逐位相同的结果）。这里用
+    // `want_float = 0` 是为了与被替换的遗留实现走**同一条取法**——等价性对照
+    // 要证明的就是"换了适配器结果不变"，取法不同会让那条对照多一个变量。
+    // 顺带也省掉一次 FP16 → FP32 → 存储的往返。
     std::array<rknn_output, 2> results{};
     for (unsigned slot = 0; slot < 2U; ++slot) {
         const std::uint32_t index = state_->outputIndex[slot];
         rknn_output& result = results[index];
         result.index = index;
         result.is_prealloc = 1;
-        result.want_float = 1;
+        result.want_float = 0;
         result.buf = state_->outputHost[slot].data();
         result.size = static_cast<std::uint32_t>(state_->outputElements *
-                                                 sizeof(float));
+                                                 sizeof(std::uint16_t));
     }
     if (const int code =
             rknn_outputs_get(state_->handle, 2U, results.data(), nullptr);
@@ -482,12 +490,14 @@ Result<std::vector<ResourceLease>> RknnInference::submit(
         // 预分配的缓冲被运行时换掉时，继续读 outputHost 就是读上一帧。
         if (result.buf != state_->outputHost[slot].data() ||
             result.size !=
-                state_->outputElements * sizeof(float)) {
+                state_->outputElements * sizeof(std::uint16_t)) {
             return makeError(domain::platform, ErrorCode::invalidFormat,
                              "RKNN 返回了另一块输出缓冲");
         }
-        for (float value : state_->outputHost[slot]) {
-            if (!std::isfinite(value)) {
+        // 非有限值在半精度里是指数位全 1。解码之后再用 isfinite 判也行，
+        // 但那要先把 NaN 搬进浮点寄存器，位型判等价且更直接。
+        for (std::uint16_t bits : state_->outputHost[slot]) {
+            if ((bits & 0x7C00U) == 0x7C00U) {
                 return makeError(domain::platform, ErrorCode::invalidFormat,
                                  "RKNN 的输出里有非有限值");
             }
@@ -504,7 +514,7 @@ Result<std::vector<ResourceLease>> RknnInference::submit(
         // 所以这一步错了不会崩，只会让流场整体失真。
         const std::size_t flowPlane =
             static_cast<std::size_t>(shape_.outputHeight) * shape_.outputWidth;
-        const float* const source = state_->outputHost[slot].data();
+        const std::uint16_t* const source = state_->outputHost[slot].data();
         for (std::uint32_t y = 0; y < shape_.outputHeight; ++y) {
             auto* const row = reinterpret_cast<float*>(
                 mapped.value().data +
@@ -512,8 +522,8 @@ Result<std::vector<ResourceLease>> RknnInference::submit(
             for (std::uint32_t x = 0; x < shape_.outputWidth; ++x) {
                 const std::size_t at =
                     static_cast<std::size_t>(y) * shape_.outputWidth + x;
-                row[x * 2U] = source[at];
-                row[x * 2U + 1U] = source[flowPlane + at];
+                row[x * 2U] = decodeBinary16(source[at]);
+                row[x * 2U + 1U] = decodeBinary16(source[flowPlane + at]);
             }
         }
         target.value().reset();
