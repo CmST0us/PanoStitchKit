@@ -400,6 +400,29 @@ plane 视图一并提升到 Contracts——那个参数块的头文件自己就�
 接下来按 operation 逐个搬 `cpstCylinder` / `panoRectRows` / DMA-BUF 路径等
 十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
 
+#### P2-b 续 · Metal 的第一个 kernel 包
+
+GLES 那边的拆法反过来用在 Metal 上，底座补齐了三件：`render_pass.{hpp,cpp}`
+（渲染通道 + 提交等待）、`MetalContext::addLibraryFromData`、
+`MetalContext::renderPipeline`。
+
+两条路径**不是**同一个算法的两种写法，这一点要说清：GLES 用 compute +
+`imageStore`，Metal 用渲染管线铺一张 240×120 网格再采样。它们不保证彼此逐位
+相同，各自只与自己那侧的旧实现对照。240×120 也不是随手取的——1.2.11 的
+valid-innate host 把 `getInnateMeta(240)` 的 240×120 字段经 `context+0x140`
+交给 `initCylinderRotate`，网格密度由此固定。
+
+**AIR 当作数据处理**：`addLibraryFromData` 只接受字节，不去依赖
+`cmake/MacOS.cmake` 生成的那个头文件。这与 remap 表、模型权重的处理方式一致，
+也让 provider 不必知道 AIR 是怎么产生的；生成的头由**测试**包含并把字节传进去。
+同名注册不同 AIR 被拒绝，理由与 program 缓存那条相同。
+
+**等价性对照**（`tests/test_migration_metal_global_rotation.cpp`，label
+`migration`，仅 Apple）：7 组用例与旧
+`MetalGpuSession::renderDjiOsmo360GlobalRotationRgba16Float` **逐位相同**，
+另有 3 条拒绝路径与 AIR 注册表的契约检查。反向验证两次——去掉行主序→列主序的
+转置，6 处失败；把网格宽从 240 改成 241，4 处失败。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
