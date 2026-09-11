@@ -11,7 +11,9 @@
 // 走 glBufferSubData，不重建 VAO。
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
 
 #include "pano/contracts/warp_mesh.hpp"
 #include "pano/core/result.hpp"
@@ -36,6 +38,32 @@ public:
     // 2=slave UV(float2)、3=model UV(float2)。着色器里的 layout(location=)
     // 必须与此一致。
     Status upload(const WarpMeshView& mesh, bool withModelUv);
+
+    // 网格的**拓扑**：顶点位置与索引。它们只由网格尺寸决定，整段视频里不变。
+    struct MeshTopology {
+        std::size_t width = 0;
+        std::size_t height = 0;
+        // 顶点位置，每个顶点四个 float，长度 width*height*4。
+        std::span<const float> positions;
+        // triangle strip 索引。
+        std::span<const std::uint32_t> indices;
+
+        Status validate() const;
+    };
+
+    // 拓扑仍由槽自己持有，两眼 UV **绑到调用方给的设备缓冲**。
+    //
+    // `upload()` 收的是主机侧的 span 并自己持有那两块 UV 缓冲。当 UV 已经在
+    // GLES 域的缓冲里时（`ComputeProviding` 的输入就是这样），走 upload() 就是
+    // **设备 → 主机 → 设备**绕一圈——正是这套协议要避免的事。
+    //
+    // 拓扑仍从主机来是有意的：它由网格尺寸唯一决定，上传一次就不再变，不该占
+    // 请求里的缓冲输入位——**能推导出来的东西不进契约**。
+    //
+    // 两个 UV 缓冲的句柄每次都重新绑到 attribute 1/2：调用方给的可能是不同的
+    // 分配，而 VAO 记的是"当时绑的那一个"。
+    Status bindDeviceUv(const MeshTopology& topology, bool withModelUv,
+                        GlUint masterUv, GlUint slaveUv);
 
     // 已上传网格的索引数量。upload 之前是 0。
     GlSizei indexCount() const noexcept;
