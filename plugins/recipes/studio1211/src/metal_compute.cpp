@@ -1,0 +1,224 @@
+#include "pano/recipes/studio1211/metal_compute.hpp"
+
+#include <cstring>
+#include <utility>
+
+#include "pano/platforms/metal/kernels/pano_rect.hpp"
+#include "pano/recipes/studio1211/pano_mesh.hpp"
+
+namespace pano::recipes::studio1211 {
+namespace {
+
+using platforms::metal::kMetalDomain;
+
+constexpr const char* kPositionsSlot = "studio1211.pano_rect.positions";
+constexpr const char* kIndicesSlot = "studio1211.pano_rect.indices";
+
+bool isBgra8(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::bgra &&
+        descriptor.bitsPerSample == 8 && descriptor.hasAlpha;
+}
+
+bool isRgba16Float(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::float16 &&
+        descriptor.channels == ChannelOrder::rgba &&
+        descriptor.bitsPerSample == 16;
+}
+
+bool isR8(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::r && descriptor.bitsPerSample == 8;
+}
+
+}  // namespace
+
+bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
+    if (!request.output.valid()) return false;
+    // **与 host 实现逐条相同的判据。** 两边对同一个 kernel 名给出不同的
+    // supports()，就等于同一个契约有两种解释——计划编译会按其中一种排好计划，
+    // 执行时落到另一种上。
+    if (request.kernel != kPanoRectKernel) return false;
+    return request.imageInputCount == 4U && request.bufferInputCount == 2U &&
+        request.outputCount == 2U &&
+        request.parameterBytes == sizeof(PanoRectKernelParameters) &&
+        isBgra8(request.output);
+}
+
+Status Studio1211MetalCompute::ensureTopology(std::uint32_t meshWidth,
+                                              std::uint32_t meshHeight) {
+    // 尺寸没变就不重传。每帧重传一次 8K 网格的顶点与索引是白付的带宽，
+    // 而网格拓扑在整段视频里不变——变的是 UV，那两块由调用方每帧给。
+    if (meshWidth == topologyWidth_ && meshHeight == topologyHeight_ &&
+        indexCount_ != 0U) {
+        return success();
+    }
+    auto grid = buildPanoRectCpuGrid(meshWidth, meshHeight);
+    if (!grid) return std::move(grid).error();
+
+    positionsBytes_ = grid.value().vertices.size() * sizeof(PanoMeshVertex);
+    indicesBytes_ = grid.value().indices.size() * sizeof(std::uint32_t);
+    if (Status ok = cache_.uploadBuffer(kPositionsSlot,
+                                        grid.value().vertices.data(),
+                                        positionsBytes_);
+        !ok) {
+        return ok;
+    }
+    if (Status ok = cache_.uploadBuffer(kIndicesSlot,
+                                        grid.value().indices.data(),
+                                        indicesBytes_);
+        !ok) {
+        return ok;
+    }
+    topologyWidth_ = meshWidth;
+    topologyHeight_ = meshHeight;
+    indexCount_ = grid.value().indices.size();
+    ++uploads_;
+    return success();
+}
+
+Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    if (!supports(request)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "Metal 配方 kernel 不支持这次请求：" + request.kernel);
+    }
+    if (images.size() != request.imageInputCount ||
+        buffers.size() != request.bufferInputCount ||
+        parameters.size() != request.parameterBytes ||
+        outputs.size() != request.outputCount) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "提交的输入或输出数量与请求声明不一致");
+    }
+
+    // 所有资源都必须已经在 Metal 域上。这个 adapter 不做跨域搬运——
+    // 那要由 ResourceInterop 协商并由计划插入显式的 Transfer 节点。
+    for (const ImageSurface& image : images) {
+        if (!image.valid() || image.domain() != kMetalDomain) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输入图像无效或不在 Metal 资源域上");
+        }
+    }
+    for (const BufferSurface& buffer : buffers) {
+        if (!buffer.valid() || buffer.domain() != kMetalDomain) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输入缓冲无效或不在 Metal 资源域上");
+        }
+    }
+    for (const WritableLease& output : outputs) {
+        if (!output.valid() || output.descriptor().domain != kMetalDomain) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输出写租约无效或不在 Metal 资源域上");
+        }
+    }
+
+    if (!isRgba16Float(images[0].descriptor()) ||
+        !isRgba16Float(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "PanoRect 的两眼输入必须是 RGBA16Float");
+    }
+    if (!isR8(images[2].descriptor()) || !isR8(images[3].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "PanoRect 的两张遮罩必须是单通道 8 位");
+    }
+
+    PanoRectKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的输出尺寸与请求的输出描述不一致");
+    }
+    if (params.meshWidth == 0U || params.meshHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的网格尺寸不能为零");
+    }
+
+    const std::size_t meshPoints =
+        static_cast<std::size_t>(params.meshWidth) * params.meshHeight;
+    for (const BufferSurface& buffer : buffers) {
+        if (buffer.descriptor().elementStride != sizeof(PanoMeshTexCoord)) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素跨度与 PanoMeshTexCoord 不符");
+        }
+        if (buffer.descriptor().elementCount() != meshPoints) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素数与网格尺寸不符");
+        }
+    }
+
+    if (Status ok = ensureTopology(params.meshWidth, params.meshHeight); !ok) {
+        return std::move(ok).error();
+    }
+    auto positions = cache_.buffer(kPositionsSlot, positionsBytes_);
+    if (!positions) return std::move(positions).error();
+    auto indices = cache_.buffer(kIndicesSlot, indicesBytes_);
+    if (!indices) return std::move(indices).error();
+
+    platforms::metal::kernels::PanoRectResources resources;
+    resources.positions = positions.value().buffer;
+    resources.indices = indices.value().buffer;
+    resources.indexCount = indexCount_;
+
+    const auto texture = [&](const ImageSurface& surface) {
+        return pool_->textureFor(surface.lease().descriptor());
+    };
+    auto master = texture(images[0]);
+    if (!master) return std::move(master).error();
+    auto slave = texture(images[1]);
+    if (!slave) return std::move(slave).error();
+    auto masterMask = texture(images[2]);
+    if (!masterMask) return std::move(masterMask).error();
+    auto slaveMask = texture(images[3]);
+    if (!slaveMask) return std::move(slaveMask).error();
+    resources.masterTexture = master.value();
+    resources.slaveTexture = slave.value();
+    resources.masterMask = masterMask.value();
+    resources.slaveMask = slaveMask.value();
+
+    auto masterUv = pool_->bufferFor(buffers[0].lease().descriptor());
+    if (!masterUv) return std::move(masterUv).error();
+    auto slaveUv = pool_->bufferFor(buffers[1].lease().descriptor());
+    if (!slaveUv) return std::move(slaveUv).error();
+    resources.masterUv = masterUv.value();
+    resources.slaveUv = slaveUv.value();
+
+    // **顺序按 camera 序号**：outputs[0] = lower = master = camera 0，
+    // outputs[1] = upper = slave = camera 1。`PanoRectResources` 的字段名是
+    // upper/lower，两处顺序不同是有意的，所以这一步必须显式写出来。
+    auto lower = pool_->textureFor(outputs[0].descriptor());
+    if (!lower) return std::move(lower).error();
+    auto upper = pool_->textureFor(outputs[1].descriptor());
+    if (!upper) return std::move(upper).error();
+    resources.lower = lower.value();
+    resources.upper = upper.value();
+
+    platforms::metal::kernels::PanoRectGeometry geometry;
+    geometry.outputWidth = params.outputWidth;
+    geometry.outputHeight = params.outputHeight;
+    geometry.firstRow = 0;
+    geometry.rowCount = params.outputHeight;
+
+    if (Status ok = platforms::metal::kernels::encodePanoRectInto(
+            *context_, resources, geometry);
+        !ok) {
+        return std::move(ok).error();
+    }
+
+    std::vector<ResourceLease> published;
+    published.reserve(outputs.size());
+    for (WritableLease& output : outputs) {
+        // 渲染已经 commitAndWait 过，所以发布时给一个立即就绪的 Completion。
+        // 若将来改成不等待提交，这里必须换成真正的 GPU 完成信号——发布一个
+        // 假的"已就绪"会让下游读到还没画完的纹理。
+        auto lease = std::move(output).publish(immediateCompletion());
+        if (!lease) return std::move(lease).error();
+        published.push_back(std::move(lease).value());
+    }
+    ++dispatches_;
+    return published;
+}
+
+}  // namespace pano::recipes::studio1211

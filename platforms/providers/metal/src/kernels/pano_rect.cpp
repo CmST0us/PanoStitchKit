@@ -208,7 +208,62 @@ Result<PanoRectTargets> encodePanoRect(MetalContext& context,
     auto lower = cache.texture(slotPrefix + ".lower_rows", targetDescriptor);
     if (!lower) return std::move(lower).error();
 
-    void* attachments[] = {upper.value(), lower.value()};
+    PanoRectResources resources;
+    resources.positions = positions.value().buffer;
+    resources.masterUv = masterUv.value().buffer;
+    resources.slaveUv = slaveUv.value().buffer;
+    resources.indices = indices.value().buffer;
+    resources.indexCount = mesh.indices.size();
+    resources.masterTexture = masterTexture;
+    resources.slaveTexture = slaveTexture;
+    resources.masterMask = masterMask.value();
+    resources.slaveMask = slaveMask.value();
+    resources.upper = upper.value();
+    resources.lower = lower.value();
+    if (Status ok = encodePanoRectInto(context, resources, geometry); !ok) {
+        return std::move(ok).error();
+    }
+    return PanoRectTargets{upper.value(), lower.value()};
+}
+
+Status PanoRectResources::validate() const {
+    // 逐个列出来，不写成一个"有没有空指针"的循环：漏了哪一样，诊断要说得出
+    // 是哪一样。一句"有资源为空"会让人把十一个绑定点挨个试过去。
+    const std::pair<void*, const char*> slots[] = {
+        {positions, "顶点位置缓冲"}, {masterUv, "master UV 缓冲"},
+        {slaveUv, "slave UV 缓冲"},  {indices, "索引缓冲"},
+        {masterTexture, "master 原图"}, {slaveTexture, "slave 原图"},
+        {masterMask, "master 遮罩"}, {slaveMask, "slave 遮罩"},
+        {upper, "upper 渲染目标"},   {lower, "lower 渲染目标"},
+    };
+    for (const auto& slot : slots) {
+        if (slot.first == nullptr) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             std::string{"PanoRect 缺少"} + slot.second);
+        }
+    }
+    if (indexCount == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 的索引数量为零");
+    }
+    return success();
+}
+
+Status encodePanoRectInto(MetalContext& context,
+                          const PanoRectResources& resources,
+                          const PanoRectGeometry& geometry) {
+    if (Status ok = resources.validate(); !ok) return ok;
+    if (Status ok = geometry.validate(); !ok) return ok;
+
+    auto pipeline = context.renderPipeline(MetalContext::RenderPipelineRequest{
+        kPipelineName, kPanoRectVertex, kPanoRectFragment,
+        {kPixelFormatBgra8Unorm, kPixelFormatBgra8Unorm}, {}});
+    if (!pipeline) return std::move(pipeline).error();
+
+    const ObjcRuntime& runtime = context.runtime();
+    AutoreleasePool pool(runtime);
+
+    void* attachments[] = {resources.upper, resources.lower};
     auto pass = makeColorRenderPass(runtime, attachments);
     if (!pass) return std::move(pass).error();
 
@@ -234,16 +289,16 @@ Result<PanoRectTargets> encodePanoRect(MetalContext& context,
         runtime.send<void>(encoder, "setVertexBuffer:offset:atIndex:", buffer,
                            std::size_t(0), index);
     };
-    setVertexBuffer(positions.value().buffer, 0U);
-    setVertexBuffer(masterUv.value().buffer, 1U);
-    setVertexBuffer(slaveUv.value().buffer, 2U);
+    setVertexBuffer(resources.positions, 0U);
+    setVertexBuffer(resources.masterUv, 1U);
+    setVertexBuffer(resources.slaveUv, 2U);
     const auto setFragmentTexture = [&](void* texture, std::size_t index) {
         runtime.send<void>(encoder, "setFragmentTexture:atIndex:", texture, index);
     };
-    setFragmentTexture(masterTexture, 0U);
-    setFragmentTexture(slaveTexture, 1U);
-    setFragmentTexture(masterMask.value(), 2U);
-    setFragmentTexture(slaveMask.value(), 3U);
+    setFragmentTexture(resources.masterTexture, 0U);
+    setFragmentTexture(resources.slaveTexture, 1U);
+    setFragmentTexture(resources.masterMask, 2U);
+    setFragmentTexture(resources.slaveMask, 3U);
     // effect_control = {1, 0}：padding 坐标的往返即使在零 padding 下也要保留，
     // (uv - .5) + .5 在真实 P010 帧上有可观测的采样舍入。
     const std::array<std::int32_t, 2> effectControl{1, 0};
@@ -253,14 +308,11 @@ Result<PanoRectTargets> encodePanoRect(MetalContext& context,
     runtime.send<void>(
         encoder,
         "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
-        kPrimitiveTypeTriangleStrip, mesh.indices.size(), kIndexTypeUInt32,
-        indices.value().buffer, std::size_t(0));
+        kPrimitiveTypeTriangleStrip, resources.indexCount, kIndexTypeUInt32,
+        resources.indices, std::size_t(0));
     runtime.send<void>(encoder, "endEncoding");
 
-    if (Status done = commitAndWait(runtime, command, "Metal PanoRect"); !done) {
-        return std::move(done).error();
-    }
-    return PanoRectTargets{upper.value(), lower.value()};
+    return commitAndWait(runtime, command, "Metal PanoRect");
 }
 
 Status panoRect(MetalContext& context, MetalResourceCache& cache,

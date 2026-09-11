@@ -52,6 +52,39 @@ struct PanoRectTargets {
 // 建好渲染管线。重复调用是幂等的。
 Status preparePanoRect(MetalContext& context);
 
+// PanoRect 一次派发要绑定的全部原生资源。
+//
+// 它存在的理由是 `ComputeProviding`：那条路径上每一样东西都已经是设备对象
+// ——网格在 `MTLBuffer` 里、遮罩在 `MTLTexture` 里、输出是调用方给的写租约所
+// 对应的纹理。让它再走一遍"host 字节 → 上传 → 缓存槽位"就是每帧白跑一次上传，
+// 而且渲染完还要再从缓存槽位拷进调用方的目标。
+struct PanoRectResources {
+    // 顶点位置（float4）、两眼 UV（float2）、triangle strip 索引（uint32）。
+    void* positions = nullptr;
+    void* masterUv = nullptr;
+    void* slaveUv = nullptr;
+    void* indices = nullptr;
+    std::size_t indexCount = 0;
+    // 两眼原图与两张遮罩。
+    void* masterTexture = nullptr;
+    void* slaveTexture = nullptr;
+    void* masterMask = nullptr;
+    void* slaveMask = nullptr;
+    // 渲染目标。upper = camera 1 / slave，lower = camera 0 / master。
+    void* upper = nullptr;
+    void* lower = nullptr;
+
+    Status validate() const;
+};
+
+// 把已经在设备上的资源直接渲染到指定目标。
+//
+// `encodePanoRect` 是它的便利包装：从缓存取/上传出同一组资源再调这里。
+// 两条路走的是**同一段编码逻辑**，所以不会分叉。
+Status encodePanoRectInto(MetalContext& context,
+                          const PanoRectResources& resources,
+                          const PanoRectGeometry& geometry);
+
 // 光栅化到缓存里的两张 BGRA8Unorm 纹理，返回它们。调用方负责读回。
 Result<PanoRectTargets> encodePanoRect(MetalContext& context,
                                        MetalResourceCache& cache,
