@@ -109,6 +109,17 @@ void testRegistryIsLocal() {
     CHECK(!second.acquire<ImageProcessing>(BackendDeviceID{20}));
 }
 
+// 如实拒绝一切的推理实现：这里要验的是注册与取用，不是推理本身。
+class RefusingInference : public InferenceProviding {
+public:
+    bool supports(const InferenceRequest&) const override { return false; }
+    Result<Completion> submit(const InferenceRequest&, const ImageSurface&,
+                              WritableLease) override {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "测试替身不执行推理");
+    }
+};
+
 void testCapabilityIsTypeChecked() {
     ProviderRegistry registry;
     auto provider = std::make_shared<CopyOnlyImageProcessing>();
@@ -124,6 +135,40 @@ void testCapabilityIsTypeChecked() {
     CHECK(!registry.acquire<VideoDecoding>(BackendDeviceID{20}));
     // 也不会在别的设备上凭空出现。
     CHECK(!registry.acquire<ImageProcessing>(BackendDeviceID{10}));
+}
+
+// 推理与图像处理是两种能力，注册表必须把它们分开。
+//
+// 这条不是形式主义：只有 NPU 的设备不提供通用图像处理，如果两者共用一个能力
+// 标识，它会被整条排除；反过来，一块能做 2D 但不能做推理的 GPU 会被错误选中，
+// 然后在第一帧失败。两种错法都不会在编译期暴露，所以要在这里挡住。
+void testInferenceIsADistinctCapability() {
+    ProviderRegistry registry;
+    auto image = std::make_shared<CopyOnlyImageProcessing>();
+    auto inference = std::make_shared<RefusingInference>();
+    const BackendDeviceID device{20};
+
+    CHECK(registry.add<ImageProcessing>("test.image", device, image).hasValue());
+    // 同一台设备上注册推理**不算重复**——能力不同。
+    CHECK(registry.add<InferenceProviding>("test.infer", device, inference)
+              .hasValue());
+
+    CHECK(registry.acquire<ImageProcessing>(device).hasValue());
+    CHECK(registry.acquire<InferenceProviding>(device).hasValue());
+
+    // 只有推理的设备上取不出图像处理，反之亦然。
+    ProviderRegistry inferenceOnly;
+    const BackendDeviceID npu{30};
+    CHECK(inferenceOnly.add<InferenceProviding>("test.npu", npu, inference)
+              .hasValue());
+    CHECK(inferenceOnly.acquire<InferenceProviding>(npu).hasValue());
+    CHECK(!inferenceOnly.acquire<ImageProcessing>(npu));
+
+    // 能力标识也必须是分开的两个。
+    CHECK(ProtocolTraits<InferenceProviding>::capability ==
+          capabilities::inferenceProviding);
+    CHECK(!(ProtocolTraits<InferenceProviding>::capability ==
+            ProtocolTraits<ImageProcessing>::capability));
 }
 
 void testDuplicateRegistrationRejected() {
@@ -202,6 +247,7 @@ int main() {
     testUnknownDeviceIsRejected();
     testRegistryIsLocal();
     testCapabilityIsTypeChecked();
+    testInferenceIsADistinctCapability();
     testDuplicateRegistrationRejected();
     testMissingCapabilityIsExplained();
     testProviderDeclaresItsOwnLimits();

@@ -6,6 +6,7 @@
 // 缓冲直到自己用完，也需要 drain 才能吐出最后几帧。这些不是实现细节，
 // 而是调用方必须遵守的时序契约，因此写进接口而不是注释。
 
+#include <string>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -97,6 +98,38 @@ public:
     virtual Result<Completion> submit(const ImageOperationRequest& request,
                                       const ImageSurface& source,
                                       WritableLease destination) = 0;
+};
+
+// 一次推理请求。
+//
+// 模型由**标识**指定，不由文件路径指定：同一个模型在不同后端上是不同的文件
+// （.mlmodelc / .mnn / .rknn），让调用方传路径就等于让它替 provider 选后端。
+// 权重从哪儿来是 provider 的事。
+struct InferenceRequest {
+    // 形如 "studio1211.ai_overlap"。配方与 provider 对这个名字达成一致。
+    std::string model;
+    ImageDescriptor input;
+    ImageDescriptor output;
+    // 每帧都会变的张量形状要在这里声明；provider 据此判断能否支持，而不是
+    // 在第一帧才发现形状不合。
+    std::uint32_t batch = 1;
+};
+
+// 推理与图像处理是**两种能力**，不是同一种的两个用法。
+//
+// 分开声明是有代价的（多一个协议、多一次注册），但合并的代价更大：只有 NPU
+// 的设备会因为不提供通用图像处理而被整条排除；反过来，一块能做 2D 但不能做
+// 推理的 GPU 会被错误地选中，然后在第一帧失败。这两种错法都不会在编译期暴露。
+class InferenceProviding {
+public:
+    virtual ~InferenceProviding() = default;
+
+    // 这个模型在这组形状上是否真的能跑。缺权重、形状不支持、精度不满足都要
+    // 如实拒绝——**不要**返回 true 然后在 submit 里退化成另一种精度。
+    virtual bool supports(const InferenceRequest& request) const = 0;
+    virtual Result<Completion> submit(const InferenceRequest& request,
+                                      const ImageSurface& input,
+                                      WritableLease output) = 0;
 };
 
 }  // namespace pano
