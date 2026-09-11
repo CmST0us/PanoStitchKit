@@ -6,6 +6,7 @@
 
 add_library(pano_provider_metal STATIC
     src/context.cpp
+    src/native_frame.cpp
     src/discovery.cpp
     src/kernels/cylinder.cpp
     src/kernels/global_rotation.cpp
@@ -31,4 +32,14 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME provider.metal.context COMMAND pano_test_provider_metal)
     set_tests_properties(provider.metal.context PROPERTIES
         TIMEOUT 120 LABELS "modules;providers")
+
+    add_executable(pano_test_provider_metal_native_frame tests/test_native_frame.cpp)
+    target_link_libraries(pano_test_provider_metal_native_frame
+        PRIVATE Pano::ProviderMetal)
+    set_target_properties(pano_test_provider_metal_native_frame PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.metal.native_frame
+        COMMAND pano_test_provider_metal_native_frame)
+    set_tests_properties(provider.metal.native_frame PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
 endif()
