@@ -113,6 +113,52 @@ Result<Rgba16FloatBuffer> readBackRgba16Float(const GlApi& api,
     return image;
 }
 
+Result<GlUint> uploadBgra8(const GlApi& api, GlesResourceCache& cache,
+                           const std::string& slot,
+                           std::span<const std::uint8_t> source,
+                           std::size_t width, std::size_t height,
+                           std::size_t rowStride) {
+    if (width == 0 || height == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "BGRA8 上传的尺寸为空");
+    }
+    const std::size_t tightRow = width * 4U;
+    if (rowStride < tightRow) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "BGRA8 上传的行跨度小于一行字节数");
+    }
+    // 最后一行只需要 tightRow，不必占满一个 stride。
+    if (source.size() < rowStride * (height - 1U) + tightRow) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "BGRA8 上传的源缓冲不足以容纳全部行");
+    }
+    auto lease = cache.texture(
+        slot, TextureDescriptor{kGlRgba8, width, height, true});
+    if (!lease) return std::move(lease).error();
+
+    std::vector<std::uint8_t> rgba(tightRow * height);
+    for (std::size_t row = 0; row < height; ++row) {
+        const std::uint8_t* line = source.data() + row * rowStride;
+        std::uint8_t* target = rgba.data() + row * tightRow;
+        for (std::size_t column = 0; column < width; ++column) {
+            target[column * 4U + 0U] = line[column * 4U + 2U];
+            target[column * 4U + 1U] = line[column * 4U + 1U];
+            target[column * 4U + 2U] = line[column * 4U + 0U];
+            target[column * 4U + 3U] = line[column * 4U + 3U];
+        }
+    }
+    api.glBindTexture(kGlTexture2d, lease.value().object);
+    api.glPixelStorei(kGlUnpackAlignment, 1);
+    api.glPixelStorei(kGlUnpackRowLength, 0);
+    api.glTexSubImage2D(kGlTexture2d, 0, 0, 0, static_cast<GlSizei>(width),
+                        static_cast<GlSizei>(height), kGlRgba, kGlUnsignedByte,
+                        rgba.data());
+    if (Status ok = checkGlError(api, "上传 BGRA8 纹理"); !ok) {
+        return std::move(ok).error();
+    }
+    return lease.value().object;
+}
+
 Status readBackBgra8(const GlApi& api, GlUint framebuffer, GlUint texture,
                      std::size_t width, std::size_t height, bool flipRows,
                      std::span<std::uint8_t> destination,

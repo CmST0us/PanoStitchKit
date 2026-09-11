@@ -31,6 +31,17 @@ Result<Rgba16FloatBuffer> readBackRgba16Float(const GlApi& api,
                                               std::size_t width,
                                               std::size_t height, bool flipRows);
 
+// 上传物理 BGRA8 图像。
+//
+// Metal 用 BGRA8Unorm 直接消费产品的物理字节序；GL ES 没有等价的**可渲染**
+// 内部格式，所以这里在上传时换成 RGBA8，采样结果的逻辑通道顺序保持一致。
+// 换序发生在 CPU 上，因为 GL 的 GL_BGRA 只在扩展里，不能指望它存在。
+Result<GlUint> uploadBgra8(const GlApi& api, GlesResourceCache& cache,
+                           const std::string& slot,
+                           std::span<const std::uint8_t> source,
+                           std::size_t width, std::size_t height,
+                           std::size_t rowStride);
+
 // 把纹理按 BGRA8 读回调用方给的缓冲。
 //
 // 不返回拥有内存的图像类型：流水线里这些纹理本该留在 GPU 上，读回只在对照与

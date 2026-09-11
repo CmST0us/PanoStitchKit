@@ -345,6 +345,7 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 | `kernels/p010_convert.{hpp,cpp}` | P010→RGBA16Float，逐位对照已通过 |
 | `mesh_slot.{hpp,cpp}` | 网格的 VAO 与五个缓冲；几何变才重建，只有 UV 变走 subdata |
 | `kernels/pano_rect.{hpp,cpp}` | 双 MRT 光栅化，逐位对照已通过 |
+| `kernels/cylinder.{hpp,cpp}` | CPST 柱面，六张逐列查表，逐位对照已通过 |
 
 两个设计决定：
 
@@ -422,7 +423,26 @@ kernel，因此顺带定下了网格与遮罩的契约
    新 provider 刻意复现（`forceSrgb`），按 D-5 不在结构变更里顺手修。详见
    [行为基线第 4 节第 4 条](validation/behavior-baseline.md)。
 
-接下来是 `cpstCylinder` 与 DMA-BUF 路径，以及 Metal 侧对应的 PanoRect。
+第四个 operation 是 **CPST Cylinder**，三个网格 operation 里最复杂的一个：除了
+网格与遮罩，还要传六张逐列补偿查表（因子 ×2、alpha、边缘因子 ×2、边缘 alpha）。
+它们经 `modules/Contracts/column_compensation.hpp` 传递。
+
+查表纹理是 width×1 的 RGBA32F，**着色器用 texelFetch 手工插值**：GL ES 3.1 不
+保证 float32 纹理可线性过滤（`GL_OES_texture_float_linear` 是扩展），所以这里
+复刻 Metal 线性采样器在 clamp_to_edge 下的行为。这个差别属于 provider，不属于
+契约。
+
+对照（`tests/test_migration_gles_cylinder.cpp`）：5 组用例逐位相同，覆盖三种
+补偿参与组合——全开、无边缘、连主 alpha 都没有。这三种要分开测，因为占位纹理的
+绑定编号错位**不会报错**，只会让某个 stage 采到别人的表。另有 8 条拒绝路径。
+
+反向验证又抓到一个覆盖漏洞：把 seam 的线性过滤覆写整段删掉，五条用例**一条都
+不失败**。原因是便利入口上传的纹理本来就是线性的，那条覆写在它身上是空操作；
+它只在 seam 来自别处时才起作用——产品里 seam 可以是常驻的混合目标，那种纹理
+初始是 nearest（为了 imageStore）。补了一条直接造 nearest 纹理喂给
+`encodeCylinder` 的检查之后，删掉覆写会失败。
+
+接下来是 Metal 侧的 CPST Cylinder，以及两侧的 DMA-BUF 路径与 AI 重采样。
 
 #### P2-b 续 · Metal 的第一个 kernel 包
 
