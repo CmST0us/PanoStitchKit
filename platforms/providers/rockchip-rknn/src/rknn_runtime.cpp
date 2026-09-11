@@ -40,13 +40,16 @@ constexpr std::uintmax_t kMaxModelBytes = 256U * 1024U * 1024U;
 // `platforms/` 不引 `plugins/`。
 constexpr std::uint8_t kValidAlphaThreshold = 129;
 
-Status failure(const char* operation, int code) {
+// **返回 `Error` 而不是 `Status`。** `Status` 是 `Result<void>`，它不会隐式转成
+// `Result<T>`——写成 Status 的话每一处 `return failure(...)` 都编译不过，而这
+// 只有在真正编译这份实现的机器上才看得见（macOS 上编的是 unavailable 那一份）。
+Error failure(const char* operation, int code) {
     return makeError(domain::platform, ErrorCode::ioError,
                      std::string{"RKNN "} + operation + " 失败：" +
                          std::to_string(code));
 }
 
-Status invalidModel(std::string what) {
+Error invalidModel(std::string what) {
     return makeError(domain::platform, ErrorCode::invalidFormat,
                      "RKNN 模型不满足这个 provider 的要求：" + std::move(what));
 }
