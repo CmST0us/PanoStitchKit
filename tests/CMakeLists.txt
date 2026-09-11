@@ -212,6 +212,26 @@ psk_test(migration_hevc_bitstream cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_bitstream PROPERTIES LABELS "migration")
 psk_test(migration_mpp_p010_unpack cpp Pano::ProviderRockchipMpp)
 set_tests_properties(sdk.migration_mpp_p010_unpack PROPERTIES LABELS "migration")
+# MPP 解码器的对照要真实素材与真实硬件：没有 MPP 的构建里不加入这个目标。
+if(PANOSTITCHKIT_HAS_MPP)
+    psk_test(migration_mpp_decoder cpp Pano::ProviderRockchipMpp Pano::ContainerOsv)
+    set_tests_properties(sdk.migration_mpp_decoder PROPERTIES LABELS "migration")
+    if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
+        set_tests_properties(sdk.migration_mpp_decoder PROPERTIES ENVIRONMENT
+            "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
+    endif()
+    # 真实 AFBC 帧的 GLES 导入对齐。它跨 MPP、OSV 与 GLES 三方，补的是
+    # dmabuf_import 里那条"AFBC 必须用存储尺寸"此前无法验证的主张。
+    if(PANOSTITCHKIT_HAS_GLES_GPU)
+        psk_test(afbc_import_alignment cpp
+            Pano::ProviderRockchipMpp Pano::ContainerOsv Pano::ProviderGles)
+        set_tests_properties(sdk.afbc_import_alignment PROPERTIES LABELS "integration")
+        if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
+            set_tests_properties(sdk.afbc_import_alignment PROPERTIES ENVIRONMENT
+                "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
+        endif()
+    endif()
+endif()
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_edge_compensation PROPERTIES LABELS "migration")
 # GLES 全局旋转的等价性对照只在有 GLES 后端的构建里加入；没有 GPU 栈时
