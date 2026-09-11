@@ -298,9 +298,10 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "（simpleStitchSeams 的五步顺序、从鱼眼原图的全程入口、"
                        "按格式分叉的便捷入口与 RGBA16 那条）→ stitch，曝光增益场"
                        "的整条链 → exposure_field::computeExposureGainField——"
-                       "两者都只有编排没有算法，对照钉的是**顺序**。DJI Studio "
-                       "分派待迁（按 ROADMAP 要拆成 recipes 与 research/harness "
-                       "两边）",
+                       "两者都只有编排没有算法，对照钉的是**顺序**；产品配置解析"
+                       "（两条 selector、设备类型、并行开关）与 seam 几何 → "
+                       "studio_dispatch，38880 组几何穷举逐位相同。分派函数本身"
+                       "待迁——它要路由到尚未迁出的光流/AI 两族",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
                         "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
                         "platforms/providers/metal/kernels/p010_convert；"
