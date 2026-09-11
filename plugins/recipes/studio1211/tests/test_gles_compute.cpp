@@ -259,6 +259,38 @@ void testSupportsAgrees(Studio1211GlesCompute& gles,
 int main() {
     std::printf("同一个 kernel 契约，第三个后端\n");
 
+    // 网格拓扑的校验是纯函数，没有 GLES 的机器上照样该跑。
+    //
+    // **越界索引在驱动里是未定义行为**——有的驱动读到垃圾，有的直接掉设备，
+    // 都不会报错。正常路径上的拓扑来自 `buildPanoRectCpuGrid`，永远是对的，
+    // 所以这条检查只能这样直接验。
+    {
+        const std::vector<float> positions(2U * 2U * 4U, 0.0F);
+        std::vector<std::uint32_t> good{0U, 1U, 2U, 3U};
+        pano::platforms::gles::GlesMeshSlot::MeshTopology topology;
+        topology.width = 2;
+        topology.height = 2;
+        topology.positions = positions;
+        topology.indices = good;
+        check(topology.validate().hasValue(), "合法拓扑通过校验");
+
+        std::vector<std::uint32_t> outOfRange{0U, 1U, 2U, 4U};
+        topology.indices = outOfRange;
+        auto refused = topology.validate();
+        check(!refused, "索引超出顶点数量被拒绝");
+        if (!refused) {
+            check(refused.error().code() == ErrorCode::outOfBounds,
+                  "理由是越界");
+        }
+
+        topology.indices = good;
+        topology.width = 1;
+        check(!topology.validate(), "1×2 的网格被拒绝（至少要 2×2）");
+        topology.width = 2;
+        topology.positions = std::span<const float>{positions.data(), 4U};
+        check(!topology.validate(), "顶点数量与网格尺寸不符被拒绝");
+    }
+
     GlesContext context;
     if (Status ready = context.initialize(); !ready) {
         std::printf("\n这台机器上没有可用的 GLES：%s\n",
@@ -479,18 +511,68 @@ int main() {
               "outputs[1] 横向递减（slave 网格的 u 随 x 递减）");
     }
 
-    // ---- 网格尺寸不变时不重建拓扑 ----
+    // ---- 换一对 UV 缓冲：必须真的重绑 ----
+    //
+    // VAO 记的是"调用 glVertexAttribPointer 那一刻绑着的缓冲"。第二帧给的是
+    // 另一个分配，不重绑就会继续画上一帧的 UV，而且不会有任何地方报错。
+    // **用同一对缓冲再派发一次是验不出这一条的**——那正是第一版的写法。
     {
-        const std::uint64_t before = gles.topologyGeneration();
-        const std::size_t dispatchedBefore = gles.dispatchCount();
-        auto targets = acquireTargets(2);
-        auto again = gles.submit(makeRequest(), images, buffers,
-                                 asBytes(makeParameters()),
-                                 std::span<WritableLease>{targets});
-        check(again.hasValue(), "再派发一次成功");
-        check(gles.dispatchCount() == dispatchedBefore + 1U, "派发计了一次");
-        // 拓扑只由网格尺寸决定；尺寸没变就不该重建 VAO 与那两块缓冲。
-        check(gles.topologyGeneration() == before, "尺寸不变时拓扑没有重建");
+        auto swappedMaster = makeMesh(*glesPool.value(), glesAccess, true);
+        auto swappedSlave = makeMesh(*glesPool.value(), glesAccess, false);
+        check(swappedMaster.hasValue() && swappedSlave.hasValue(),
+              "建出方向对调的一对 UV 缓冲");
+        if (swappedMaster && swappedSlave && planes.size() == 2U) {
+            const std::vector<BufferSurface> swapped{swappedMaster.value(),
+                                                     swappedSlave.value()};
+            const std::uint64_t generationBefore = gles.topologyGeneration();
+            const std::size_t buildsBefore = gles.topologyBuildCount();
+            auto targets = acquireTargets(2);
+            auto again = gles.submit(makeRequest(), images, swapped,
+                                     asBytes(makeParameters()),
+                                     std::span<WritableLease>{targets});
+            check(again.hasValue(), "换一对 UV 缓冲后派发成功");
+            // 拓扑只由网格尺寸决定；尺寸没变，VAO 与 CPU 侧都不该重来。
+            check(gles.topologyGeneration() == generationBefore,
+                  "尺寸不变时 VAO 没有重建");
+            check(gles.topologyBuildCount() == buildsBefore,
+                  "尺寸不变时 CPU 侧的拓扑也没有重算");
+
+            if (again && again.value().size() == 2U) {
+                const ImageSurface surface{bgra8(kOutWidth, kOutHeight),
+                                           again.value()[0]};
+                auto landing =
+                    hostPool->acquireImage(bgra8(kOutWidth, kOutHeight));
+                if (landing) {
+                    auto landed = glesAccess.copyToHost(
+                        surface, bgra8(kOutWidth, kOutHeight),
+                        std::move(landing).value());
+                    if (landed) {
+                        const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
+                                                  std::move(landed).value()};
+                        auto view = hostAccess->mapRead(onHost);
+                        if (view) {
+                            auto plane = view.value()->plane(0U);
+                            std::int64_t left = 0;
+                            std::int64_t right = 0;
+                            if (plane) {
+                                for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                                    const std::uint8_t* row =
+                                        plane.value().data +
+                                        y * plane.value().rowStride;
+                                    left += row[1U * 4U];
+                                    right += row[(kOutWidth - 2U) * 4U];
+                                }
+                            }
+                            // master 位上现在是**反向**的 UV，所以 outputs[0]
+                            // 的横向梯度必须翻过来。不重绑的话它仍然递增。
+                            check(right - left < 0,
+                                  "换了 UV 缓冲后 outputs[0] 的梯度翻过来了"
+                                  "（attribute 真的重绑了）");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (failures != 0) {

@@ -57,10 +57,16 @@ public:
         std::span<WritableLease> outputs) override;
 
     std::size_t dispatchCount() const noexcept { return dispatches_; }
-    // 网格拓扑重建了几次。尺寸不变时它不该增长。
+    // VAO 与槽自有缓冲重建了几次。
     std::uint64_t topologyGeneration() const noexcept {
         return meshSlot_.generation();
     }
+    // **CPU 侧**的网格拓扑生成了几次。
+    //
+    // 与上面那个是两回事：`buildPanoRectCpuGrid` 每次都跑而 VAO 不重建，
+    // `topologyGeneration()` 完全看不出来——8K 网格的顶点与索引每帧算一遍是
+    // 实打实的 CPU 开销，只是没体现在 GL 对象上。
+    std::size_t topologyBuildCount() const noexcept { return topologyBuilds_; }
 
 private:
     platforms::gles::GlesContext* context_;
@@ -71,6 +77,7 @@ private:
     std::vector<std::uint32_t> indices_;
     std::uint32_t topologyWidth_ = 0;
     std::uint32_t topologyHeight_ = 0;
+    std::size_t topologyBuilds_ = 0;
     std::size_t dispatches_ = 0;
 };
 
