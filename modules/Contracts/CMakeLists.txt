@@ -3,6 +3,7 @@
 
 add_library(pano_contracts STATIC
     src/camera.cpp
+    src/column_compensation.cpp
     src/capability.cpp
     src/completion.cpp
     src/describe.cpp
