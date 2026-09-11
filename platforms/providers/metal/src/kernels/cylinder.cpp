@@ -310,6 +310,111 @@ Result<void*> uploadFactorRow(MetalResourceCache& cache, const std::string& slot
 
 }  // namespace
 
+Status CylinderResources::validate() const {
+    const void* const required[] = {positions, masterUv,     slaveUv,
+                                    modelUv,   indices,      slaveTexture,
+                                    masterTexture, seamTexture, factor00,
+                                    factor01,  alpha,        meanGray,
+                                    edgeFactor00, edgeFactor01, edgeAlpha,
+                                    target};
+    for (const void* handle : required) {
+        if (handle == nullptr) {
+            // **逐样都要有。** 少一张纹理会让后面每一张都错位，而错位不报错。
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "Cylinder 的原生资源不完整");
+        }
+    }
+    if (indexCount == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 的索引数不能为零");
+    }
+    return success();
+}
+
+Status encodeCylinderInto(MetalContext& context,
+                          const CylinderResources& resources,
+                          const CylinderOptions& options,
+                          const CylinderCompensationScalars& scalars,
+                          std::size_t outputWidth, std::size_t outputHeight,
+                          std::size_t indexCount) {
+    if (Status ok = resources.validate(); !ok) return ok;
+    if (Status ok = options.validate(); !ok) return ok;
+    if (outputWidth == 0 || outputHeight == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 的输出尺寸为空");
+    }
+    if (indexCount == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 的索引数不能为零");
+    }
+    auto pipeline = context.renderPipeline(MetalContext::RenderPipelineRequest{
+        kPipelineName, kCylinderVertex, kCylinderFragment,
+        {kPixelFormatRgba16Float}, {}});
+    if (!pipeline) return std::move(pipeline).error();
+
+    const ObjcRuntime& runtime = context.runtime();
+    AutoreleasePool pool(runtime);
+
+    void* attachments[] = {resources.target};
+    auto pass = makeColorRenderPass(runtime, attachments);
+    if (!pass) return std::move(pass).error();
+
+    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    if (command == nullptr) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "无法创建 command buffer");
+    }
+    void* encoder = runtime.send<void*>(
+        command, "renderCommandEncoderWithDescriptor:", pass.value());
+    if (encoder == nullptr) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "无法创建 Cylinder render encoder");
+    }
+    runtime.send<void>(encoder, "setRenderPipelineState:", pipeline.value());
+    const MtlViewport viewport{0.0, 0.0, static_cast<double>(outputWidth),
+                               static_cast<double>(outputHeight), 0.0, 1.0};
+    runtime.send<void>(encoder, "setViewport:", viewport);
+    const auto setVertexBuffer = [&](void* buffer, std::size_t index) {
+        runtime.send<void>(encoder, "setVertexBuffer:offset:atIndex:", buffer,
+                           std::size_t(0), index);
+    };
+    setVertexBuffer(resources.positions, 0U);
+    setVertexBuffer(resources.masterUv, 1U);
+    setVertexBuffer(resources.slaveUv, 2U);
+    setVertexBuffer(resources.modelUv, 3U);
+    const auto setFragmentTexture = [&](void* texture, std::size_t index) {
+        runtime.send<void>(encoder, "setFragmentTexture:atIndex:", texture, index);
+    };
+    // 顺序是 slave 在前、master 在后——与 PanoRect 相反。柱面 framebuffer
+    // 顶部用 slave/Camera01，底部用 master/Camera00。
+    setFragmentTexture(resources.slaveTexture, 0U);
+    setFragmentTexture(resources.masterTexture, 1U);
+    setFragmentTexture(resources.seamTexture, 2U);
+    setFragmentTexture(resources.factor00, 3U);
+    setFragmentTexture(resources.factor01, 4U);
+    setFragmentTexture(resources.alpha, 5U);
+    setFragmentTexture(resources.meanGray, 6U);
+    setFragmentTexture(resources.edgeFactor00, 7U);
+    setFragmentTexture(resources.edgeFactor01, 8U);
+    setFragmentTexture(resources.edgeAlpha, 9U);
+
+    const CpstCylinderParams params{
+        options.stitchWidth, options.textureScale,
+        static_cast<float>(scalars.extAlphaHeight) / options.sourceHeight,
+        static_cast<float>(scalars.edgeExtAlphaHeight) / options.sourceHeight};
+    runtime.send<void>(encoder, "setFragmentBytes:length:atIndex:",
+                       static_cast<const void*>(&params), sizeof(params),
+                       std::size_t(0));
+    runtime.send<void>(
+        encoder,
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+        kPrimitiveTypeTriangleStrip, indexCount, kIndexTypeUInt32,
+        resources.indices, std::size_t(0));
+    runtime.send<void>(encoder, "endEncoding");
+
+    return commitAndWait(runtime, command, "Metal CPST Cylinder");
+}
+
 Result<void*> encodeCylinder(MetalContext& context, MetalResourceCache& cache,
                              const WarpMeshView& mesh,
                              const ColumnCompensationView& compensation,
@@ -432,64 +537,32 @@ Result<void*> encodeCylinder(MetalContext& context, MetalResourceCache& cache,
                           kStorageModeShared});
     if (!target) return std::move(target).error();
 
-    void* attachments[] = {target.value()};
-    auto pass = makeColorRenderPass(runtime, attachments);
-    if (!pass) return std::move(pass).error();
+    CylinderResources resources;
+    resources.positions = positions.value().buffer;
+    resources.masterUv = masterUv.value().buffer;
+    resources.slaveUv = slaveUv.value().buffer;
+    resources.modelUv = modelUvBuffer.value().buffer;
+    resources.indices = indices.value().buffer;
+    resources.indexCount = mesh.indices.size();
+    resources.slaveTexture = slaveTexture;
+    resources.masterTexture = masterTexture;
+    resources.seamTexture = seamTexture;
+    resources.factor00 = factor00.value();
+    resources.factor01 = factor01.value();
+    resources.alpha = alpha.value();
+    resources.meanGray = meanGray.value();
+    resources.edgeFactor00 = edgeFactor00.value();
+    resources.edgeFactor01 = edgeFactor01.value();
+    resources.edgeAlpha = edgeAlpha.value();
+    resources.target = target.value();
 
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
-    if (command == nullptr) {
-        return makeError(domain::platform, ErrorCode::internalError,
-                         "无法创建 command buffer");
-    }
-    void* encoder = runtime.send<void*>(
-        command, "renderCommandEncoderWithDescriptor:", pass.value());
-    if (encoder == nullptr) {
-        return makeError(domain::platform, ErrorCode::internalError,
-                         "无法创建 Cylinder render encoder");
-    }
-    runtime.send<void>(encoder, "setRenderPipelineState:", pipeline.value());
-    const MtlViewport viewport{0.0, 0.0, static_cast<double>(outputWidth),
-                               static_cast<double>(outputHeight), 0.0, 1.0};
-    runtime.send<void>(encoder, "setViewport:", viewport);
-    const auto setVertexBuffer = [&](void* buffer, std::size_t index) {
-        runtime.send<void>(encoder, "setVertexBuffer:offset:atIndex:", buffer,
-                           std::size_t(0), index);
-    };
-    setVertexBuffer(positions.value().buffer, 0U);
-    setVertexBuffer(masterUv.value().buffer, 1U);
-    setVertexBuffer(slaveUv.value().buffer, 2U);
-    setVertexBuffer(modelUvBuffer.value().buffer, 3U);
-    const auto setFragmentTexture = [&](void* texture, std::size_t index) {
-        runtime.send<void>(encoder, "setFragmentTexture:atIndex:", texture, index);
-    };
-    // 顺序是 slave 在前、master 在后——与 PanoRect 相反。柱面 framebuffer
-    // 顶部用 slave/Camera01，底部用 master/Camera00。
-    setFragmentTexture(slaveTexture, 0U);
-    setFragmentTexture(masterTexture, 1U);
-    setFragmentTexture(seamTexture, 2U);
-    setFragmentTexture(factor00.value(), 3U);
-    setFragmentTexture(factor01.value(), 4U);
-    setFragmentTexture(alpha.value(), 5U);
-    setFragmentTexture(meanGray.value(), 6U);
-    setFragmentTexture(edgeFactor00.value(), 7U);
-    setFragmentTexture(edgeFactor01.value(), 8U);
-    setFragmentTexture(edgeAlpha.value(), 9U);
-
-    const CpstCylinderParams params{
-        options.stitchWidth, options.textureScale,
-        static_cast<float>(compensation.extAlphaHeight) / options.sourceHeight,
-        static_cast<float>(compensation.edgeExtAlphaHeight) / options.sourceHeight};
-    runtime.send<void>(encoder, "setFragmentBytes:length:atIndex:",
-                       static_cast<const void*>(&params), sizeof(params),
-                       std::size_t(0));
-    runtime.send<void>(
-        encoder,
-        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
-        kPrimitiveTypeTriangleStrip, mesh.indices.size(), kIndexTypeUInt32,
-        indices.value().buffer, std::size_t(0));
-    runtime.send<void>(encoder, "endEncoding");
-
-    if (Status done = commitAndWait(runtime, command, "Metal CPST Cylinder");
+    const CylinderCompensationScalars scalars{compensation.extAlphaHeight,
+                                              compensation.edgeExtAlphaHeight};
+    // **两条路走同一段编码逻辑。** 各写一份的话纹理编号迟早会在其中一份上错位，
+    // 而错位不报错。
+    if (Status done = encodeCylinderInto(context, resources, options, scalars,
+                                         outputWidth, outputHeight,
+                                         mesh.indices.size());
         !done) {
         return std::move(done).error();
     }
@@ -555,6 +628,21 @@ Result<Rgba16FloatBuffer> cylinder(MetalContext& context,
 }
 
 #else
+
+// 非 Apple 上的那一份。**不是空壳**：它的契约是"如实报告不可用"——编译得过、
+// 链接得上，于是"这台机器上没有 Metal"是一个可以返回的结果，而不是构建失败。
+Status CylinderResources::validate() const {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
+Status encodeCylinderInto(MetalContext&, const CylinderResources&,
+                          const CylinderOptions&,
+                          const CylinderCompensationScalars&, std::size_t,
+                          std::size_t, std::size_t) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
 
 Result<void*> encodeCylinder(MetalContext&, MetalResourceCache&,
                              const WarpMeshView&, const ColumnCompensationView&,

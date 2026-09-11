@@ -210,6 +210,44 @@ int main() {
         }
     }
 
+    // colorAdjust：最后一步换成带逐列补偿的那个变体。
+    //
+    // **Metal 那条着色器只有这一个变体**（colorAdjust=0 在 Metal 上没有对应
+    // 实现），所以这个开关同时决定这一步能不能落到 GPU 上。默认关，与今天一致。
+    {
+        auto plain = recipe::buildOq101StageGraph(configuration, false, false);
+        auto adjusted = recipe::buildOq101StageGraph(configuration, false, true);
+        check(plain.operator bool() && adjusted.operator bool(),
+              "两个变体都构造得出来");
+        if (plain && adjusted) {
+            const auto& plainCylinder = plain.value().stages[5];
+            const auto& adjustedCylinder = adjusted.value().stages[5];
+            check(plainCylinder.computeProbe &&
+                      plainCylinder.computeProbe->kernel ==
+                          recipe::kCylinderKernel,
+                  "默认用不带补偿的 cylinder");
+            check(adjustedCylinder.computeProbe &&
+                      adjustedCylinder.computeProbe->kernel ==
+                          recipe::kCylinderCpstKernel,
+                  "colorAdjust 打开时用 cylinder_cpst");
+            // 输入数量必须跟着变：形状是筛候选的依据，只换名字不换数量会让
+            // 一个接不了这组输入的实现被选中。
+            check(plainCylinder.computeProbe->imageInputCount == 3U &&
+                      adjustedCylinder.computeProbe->imageInputCount == 10U,
+                  "两个变体的图像输入数量不同（七张补偿表）");
+            check(plainCylinder.computeProbe->bufferInputCount ==
+                      adjustedCylinder.computeProbe->bufferInputCount,
+                  "网格缓冲两个变体都要");
+            // 其余几步不该被这个开关碰到。
+            check(plain.value().stages.size() ==
+                      adjusted.value().stages.size(),
+                  "stage 数不变");
+            check(plain.value().stages[0].computeProbe->kernel ==
+                      adjusted.value().stages[0].computeProbe->kernel,
+                  "投影那一步不受影响");
+        }
+    }
+
     // 未解析的配置必须被拒绝，而不是造出一张尺寸为零的图。
     {
         check(!recipe::buildOq101StageGraph(recipe::Oq101Configuration{}),

@@ -1,6 +1,6 @@
 #pragma once
 
-// `studio1211.pano_rect` 的 **Metal 实现**。
+// `studio1211.pano_rect` 与 `studio1211.cylinder_cpst` 的 **Metal 实现**。
 //
 // 它与 `Studio1211HostCompute` 实现的是**同一个 kernel 契约**——这句话是这个
 // 文件存在的全部意义。第一个实现证明协议能跑通；第二个实现、而且是在另一个
@@ -15,6 +15,13 @@
 // 资源；不是的话如实拒绝。跨域要由 `ResourceInterop` 协商出一条边、由计划插入
 // 显式的 Transfer 节点——在 kernel 里"顺手上传一下"就等于绕过预算与诊断，而
 // 那正是 `interop.hpp` 整篇在反对的事。
+//
+// ## 它认两个 kernel，而 cylinder 只有 CPST 那一个变体
+//
+// 产品的柱面 fragment **总是**应用逐列颜色补偿（`cylinder.hpp` 的抬头列了它的
+// 七张查表纹理），所以 colorAdjust=0 那条分支在 Metal 上没有对应实现——
+// `studio1211.cylinder` 这个 kernel 在这里接不了，只有
+// `studio1211.cylinder_cpst` 能。这不是"还没做"，是那条着色器就是这样。
 //
 // ## 顶点位置与索引不随请求传
 //
@@ -56,8 +63,25 @@ public:
     // 顶点与索引是白付的带宽。
     std::size_t topologyUploadCount() const noexcept { return uploads_; }
 
+    // 柱面用的 model UV 重新上传了几次。它与拓扑同理：完全由网格尺寸决定。
+    std::size_t modelUvUploadCount() const noexcept { return modelUvUploads_; }
+
 private:
     Status ensureTopology(std::uint32_t meshWidth, std::uint32_t meshHeight);
+    // 柱面的顶点着色器多要一路 model UV（attribute 3），PanoRect 不要。
+    // 它同样由 `meshWidth × meshHeight` 决定，所以同样按尺寸缓存。
+    Status ensureModelUv(std::uint32_t meshWidth, std::uint32_t meshHeight);
+
+    Result<std::vector<ResourceLease>> submitPanoRect(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitCylinderCpst(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
 
     platforms::metal::MetalContext* context_;
     std::shared_ptr<platforms::metal::MetalResourcePool> pool_;
@@ -67,8 +91,12 @@ private:
     std::size_t indexCount_ = 0;
     std::size_t positionsBytes_ = 0;
     std::size_t indicesBytes_ = 0;
+    std::uint32_t modelUvWidth_ = 0;
+    std::uint32_t modelUvHeight_ = 0;
+    std::size_t modelUvBytes_ = 0;
     std::size_t dispatches_ = 0;
     std::size_t uploads_ = 0;
+    std::size_t modelUvUploads_ = 0;
 };
 
 }  // namespace pano::recipes::studio1211
