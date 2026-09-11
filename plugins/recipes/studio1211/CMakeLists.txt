@@ -120,6 +120,16 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.studio1211.oq101_execute PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 
+    add_executable(pano_test_recipe_ai_flow_split tests/test_ai_flow_split.cpp)
+    target_link_libraries(pano_test_recipe_ai_flow_split
+        PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_recipe_ai_flow_split PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.ai_flow_split
+        COMMAND pano_test_recipe_ai_flow_split)
+    set_tests_properties(recipe.studio1211.ai_flow_split PROPERTIES
+        TIMEOUT 600 LABELS "modules;recipes")
+
     add_executable(pano_test_recipe_host_inference
         tests/test_host_inference.cpp)
     target_link_libraries(pano_test_recipe_host_inference

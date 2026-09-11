@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <memory>
 #include <vector>
 
@@ -153,6 +154,32 @@ struct AiFlowResult {
     // 图像采样用的是同一对输入。
     bool filteredVerticalAlphaEdges = false;
 };
+
+// seam 的宽高比决定的产品网格尺寸，也就是 motion 图与方向流被裁到的那个网格。
+//
+// 三步拆开之后 prepare 与 compose 都要它：prepare 用它定 motion 尺寸，compose
+// 用它裁方向流。**各算各的就等于同一个事实有两份可以分叉的推导**，而分叉的
+// 那一刻两边都"看起来对"。
+Result<std::pair<std::size_t, std::size_t>> aiFlowComputationSize(
+    std::size_t seamWidth, std::size_t seamHeight);
+
+// `estimateAiFlow` 的后半段：拿到模型输出之后的全部后处理（融合 → 时序 →
+// 5×5 → 边界接合 → 放大 → 逐列阈值）。
+//
+// 拆出来的理由不是整洁，是**中间那一步要能落到别的资源域上**：降采样、推理、
+// 后处理是三件不同的事，绑在一次函数调用里就只能一起跑在 CPU 上。现在
+// `estimateAiFlow` 自己也是这三步的组合，所以两条路不会分叉。
+//
+// `firstMotion` / `secondMotion` 只在 `temporalState` 非空时被读；它们必须
+// 正好在 `aiFlowComputationSize` 给出的网格上，尺寸不符如实拒绝——重采样一下
+// "凑合用"会让时序项作用在另一个网格上，而那不会报错。
+Result<AiFlowResult> composeAiFlow(
+    const platforms::host::ImageSpan& firstSeam,
+    const platforms::host::ImageSpan& secondSeam,
+    const platforms::host::ImageSpan& firstMotion,
+    const platforms::host::ImageSpan& secondMotion,
+    const AiModelOutput& modelOutput, AiFlowOptions options = {},
+    AiTemporalState* temporalState = nullptr);
 
 // 便捷入口：把两张同尺寸 seam 图半像素线性缩放到模型输入，执行推理，
 // 再把结果恢复到原尺寸。已经准备好固定张量时应直接调用 runAiFlowModel
