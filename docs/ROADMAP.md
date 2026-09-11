@@ -315,6 +315,30 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### 容器与 sink 插件：从 hvcC 开始
+
+`hevc_configuration.cpp`（393 行）整份迁入 `plugins/containers/hevc/`，是第一个
+**完整**迁移的容器件。
+
+它原本从 `video_toolbox_codec.hpp` 里取 `HevcParameterSets`——那是一条错的依赖：
+VPS/SPS/PPS 是 HEVC 的概念，与 VideoToolbox 无关。类型改为定义在容器插件里，
+将来编解码 provider 引用它，而不是反过来让容器去依赖某个平台的编解码头。
+
+**验证方式与算法迁移不同**，这是"按构造的格式"那一类（见本文前面「两类迁移的
+验证方式不同」）：
+
+* 模块内的契约测试对着 **ISO/IEC 14496-15 规范**验证，不参照旧实现——规范本身
+  就是权威。往返一致、二次生成字节相同、参数集抽取、以及各条严格拒绝。
+* `tests/` 里的等价性对照（label `migration`）比较两边的**字节输出与拒绝行为**。
+  只比成功路径不够——严格解析的价值全在拒绝上。覆盖 400 组随机 hvcC 的生成 /
+  解析 / 参数集抽取，**3000 次单字节破坏**，全长度截断，以及 600 个 AU 的边界
+  判断。破坏样本里"两边都接受"与"两边都拒绝"都必须出现过，否则"判断一致"是平凡的。
+
+反向验证两次：放宽一条 reserved bit 校验 → 15 处判断分叉；让 builder 写错一个
+字段 → 800 处分叉。
+
+---
+
 ### P3 · 用异构 Linux 组合检验平台隔离　`规模 L`
 
 **目标**：证明 Kit / Runtime / Platform 里没有厂商特判。**这不是"再支持一个平台"，而是对 P1 抽象的证伪测试。**
