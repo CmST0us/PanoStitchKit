@@ -4,6 +4,8 @@
 
 add_library(pano_host_provider STATIC
     src/color_statistics.cpp
+    src/resource_access.cpp
+    src/resource_pool.cpp
     src/compensation_correct.cpp
     src/compensation_prepare.cpp
     src/edge_light.cpp
@@ -48,6 +50,15 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME provider.host.photometric COMMAND pano_test_host_photometric)
     set_tests_properties(provider.host.photometric PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
+    add_executable(pano_test_host_resource_pool tests/test_resource_pool.cpp)
+    target_link_libraries(pano_test_host_resource_pool PRIVATE Pano::HostProvider)
+    set_target_properties(pano_test_host_resource_pool PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.resource_pool
+        COMMAND pano_test_host_resource_pool)
+    set_tests_properties(provider.host.resource_pool PROPERTIES
         TIMEOUT 120 LABELS "modules;providers")
 endif()
 

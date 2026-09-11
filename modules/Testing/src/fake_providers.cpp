@@ -92,6 +92,18 @@ Result<std::unique_ptr<MappedImageView>> FakeResourceAccess::mapWrite(
     return mapRead(surface);
 }
 
+Result<std::unique_ptr<MappedBufferView>> FakeResourceAccess::mapReadBuffer(
+    const BufferSurface&) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这个替身不提供缓冲映射");
+}
+
+Result<std::unique_ptr<MappedBufferView>> FakeResourceAccess::mapWriteBuffer(
+    const BufferSurface&) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这个替身不提供缓冲映射");
+}
+
 Result<Completion> FakeResourceAccess::copyToHost(
     const ImageSurface& source, const ImageSurface& destination) {
     if (!source.valid() || !destination.valid()) {

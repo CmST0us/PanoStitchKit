@@ -8,6 +8,7 @@
 //
 // 协商的结果只有四种，其中三种都要计入预算和诊断——没有一种叫"应该可以"。
 
+#include "pano/contracts/buffer.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -88,6 +89,14 @@ public:
         const ImageSurface& surface) = 0;
     virtual Result<std::unique_ptr<MappedImageView>> mapWrite(
         const ImageSurface& surface) = 0;
+
+    // 缓冲的映射。与图像**分开声明**：一个域可以让缓冲可映射而纹理不可，
+    // 反过来也成立。合并成一个方法就等于把这两件事绑成一个 bool，而这个文件
+    // 的抬头正是在反对那件事。
+    virtual Result<std::unique_ptr<MappedBufferView>> mapReadBuffer(
+        const BufferSurface& surface) = 0;
+    virtual Result<std::unique_ptr<MappedBufferView>> mapWriteBuffer(
+        const BufferSurface& surface) = 0;
 
     // 显式传输到主机内存。返回 Completion：拷贝完成前目标内容未定义。
     virtual Result<Completion> copyToHost(const ImageSurface& source,
