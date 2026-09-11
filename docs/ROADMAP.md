@@ -2203,13 +2203,52 @@ effect texture height、增稳标志）。行区间是标量所以走参数块�
 > `git checkout`，把同一批里还没提交的 cylinder 实现一起还原掉了。`git checkout <file>`
 > 作用在有未提交改动的文件上就是丢弃，没有确认。
 
-#### 还有一处不匹配，记下来但不改
+#### 曾经记下来不改的那一处（已在下一节解决）
 
 产品的 PanoRect 一次出**两张** MRT（upper=slave、lower=master），而
 `StageRequirement` 只有一个 `output`。当前做法是 kernel 每次只出一张、由 `eye`
 参数选，两张就提交两次。这不是理想形状——它让"一次光栅两次采样"的实现无法表达成
 一次派发——但把不匹配放在参数里是显式的，而把一个双输出 stage 硬塞进单输出的
 StageGraph 会让计划里的尺寸与实际产出对不上。记为 §7 的待确认事项。
+
+#### 多输出：三次撞上同一堵墙之后
+
+前面记了一条"一个 stage 两张 MRT，v1 表达不了，记下来但不改"。写 AI 推理那一步时
+第三次撞上同一件事——模型一次跑出**两张**同尺寸的流场（正反两向）。到这里证据够了：
+
+| 场合 | 拆成两次提交的代价 |
+| --- | --- |
+| PanoRect 的两张 MRT | 整个光栅循环跑两遍 |
+| AI 光流的两张流场 | **模型跑两遍** |
+| Cylinder | 只有一张，不受影响 |
+
+两处都是**真实的翻倍**，不是难看。所以不再绕，改协议。
+
+改法选了最小的那个：**只声明数量，不逐个列出描述符**——和输入面早就定下的规则一样，
+理由也一样（逐个列会让请求结构随 kernel 不断增长）。已知的两个多输出 kernel 里几张
+输出的描述符完全相同；真出现异构输出时再按那时的证据改。于是
+`ComputeRequest::outputCount` / `InferenceRequest::outputCount` /
+`StageRequirement::outputCount`，`submit()` 收 `std::span<WritableLease>`、还回
+`std::vector<ResourceLease>`。
+
+`ImageProcessing` **保持单输入单输出**。resize / crop / copy / rotate 各自就是一张进
+一张出，给它加数量只会让每个实现都写一段"必须等于 1"。这处不对称是有意的。
+
+直接收益：PanoRect 的 `eye` 参数删掉了。一次派发出两张，`dispatchCount` 也只加一——
+它现在如实反映"光栅跑了几遍"。
+
+七条变异，第一轮两条惰性，都不是"代码不承重"：
+
+* **「指纹不含张数」** —— 被 `reservedBytes` 遮蔽了：总预算本来就进指纹，而一张 vs
+  两张的预算不同。按第 7 条规则找只有它能拦的输入：**总张数相同、分布不同**的两份
+  计划（stage1 出两张 vs stage2 出两张），`reservedBytes` 完全一致，但哪个 stage 要
+  同时持有两张面决定了峰值出现在哪里——那是两份不同的计划。补上这组之后被抓。
+* **「supports 不检查输出张数」** —— submit 里另有一条数量核对，所以提交路径上拦得住。
+  但那条**太晚**：`supports()` 是计划编译阶段的判据，它说 yes 之后编译器会照着一张
+  输出排好计划、分配好面，到提交才失败——正是 `media.hpp` 明写要避免的"返回 true
+  然后在 submit 里失败"。补一个 `outputCount = 1` 的 supports 用例。
+
+另外把 §7 的 0.6 项（单 stage 多输出）从待确认改成已定。
 
 ## EIS 运行时：两处精度顺序，和一条我写错的性质断言
 
@@ -2372,9 +2411,11 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
    两种收法各有代价：包进去则业务层是"字节流进、字节流出"、编解码后端也归策略选；
    不包则业务层得自己拿 `VideoDecoding` 协议驱动，而那又要求它知道 provider，
    与「不点名后端」的设计矛盾。**这处不对齐此前没有被记下来。**
-0.6. **单 stage 的多输出** —— 产品 PanoRect 一次出两张 MRT，`StageRequirement`
-   只有一个 `output`。当前用 kernel 参数里的 `eye` 选一张、提交两次绕开。
-   要么 StageGraph 支持多输出，要么承认"一个 stage 一张图"并接受两次光栅的代价。
+0.6. ~~**单 stage 的多输出**~~ —— **已定（2026-09-12）**：三个请求结构与
+   `StageRequirement` 各加一个 `outputCount`，只声明数量不逐个列描述符；
+   `submit()` 收 `std::span<WritableLease>`、还 `std::vector<ResourceLease>`。
+   `ImageProcessing` 保持单输出（固定功能 2D 本来就是一张进一张出）。
+   触发它的是第三次撞墙：AI 光流一次推理出两张流场，拆开就是把模型跑两遍。
 1. **`boundedError` 指标与阈值** —— 需要 P0 的实测基线之后确定，本文不编造数值。
 2. **设备内存预算上限** —— 8K RGBA16Float 单面 225 MiB；三张输出面即 675 MiB。峰值预算的硬上限按目标设备定。
 3. **性能目标的固定测试片段与原始证据保留期限**。

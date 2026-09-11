@@ -276,17 +276,17 @@ ComputeRequest makeRequest() {
     request.imageInputCount = 2;
     request.bufferInputCount = 1;
     request.output = bgra8(kOutWidth, kOutHeight);
+    request.outputCount = 2;
     request.parameterBytes = sizeof(PanoRectKernelParameters);
     return request;
 }
 
-PanoRectKernelParameters makeParameters(PanoRectEye eye) {
+PanoRectKernelParameters makeParameters() {
     PanoRectKernelParameters params;
     params.outputWidth = kOutWidth;
     params.outputHeight = kOutHeight;
     params.meshWidth = 4;
     params.meshHeight = 4;
-    params.eye = eye;
     return params;
 }
 
@@ -295,35 +295,58 @@ std::span<const std::byte> asBytes(const PanoRectKernelParameters& params) {
         reinterpret_cast<const std::byte*>(&params), sizeof(params)};
 }
 
-// 跑一次派发，把输出像素取回来。
-Result<std::vector<std::uint8_t>> dispatch(
-    Studio1211HostCompute& compute, HostResourcePool& pool,
-    HostResourceAccess& access, const ComputeRequest& request,
-    std::span<const ImageSurface> images, std::span<const BufferSurface> buffers,
-    const PanoRectKernelParameters& params) {
-    auto target = pool.acquireImage(request.output);
-    if (!target) return std::move(target).error();
-    auto published = compute.submit(request, images, buffers, asBytes(params),
-                                    std::move(target).value());
-    if (!published) return std::move(published).error();
-    const ResourceLease lease = published.value();
+// 把一张已发布的输出面读回字节。
+Result<std::vector<std::uint8_t>> readBack(HostResourceAccess& access,
+                                           const ImageDescriptor& descriptor,
+                                           const ResourceLease& lease,
+                                           std::size_t bytesPerPixel) {
     if (contains(lease.access(), Access::deviceWrite)) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "submit 返回的租约仍然可写");
     }
-    ImageSurface surface{request.output, lease};
+    const ImageSurface surface{descriptor, lease};
     auto view = access.mapRead(surface);
     if (!view) return std::move(view).error();
     auto plane = view.value()->plane(0U);
     if (!plane) return std::move(plane).error();
-    const std::size_t rowBytes = static_cast<std::size_t>(kOutWidth) * 4U;
-    std::vector<std::uint8_t> pixels(rowBytes * kOutHeight);
-    for (std::uint32_t row = 0; row < kOutHeight; ++row) {
+    const std::size_t rowBytes =
+        static_cast<std::size_t>(descriptor.width) * bytesPerPixel;
+    std::vector<std::uint8_t> pixels(rowBytes * descriptor.height);
+    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
         std::memcpy(pixels.data() + row * rowBytes,
                     plane.value().data + row * plane.value().rowStride,
                     rowBytes);
     }
     return pixels;
+}
+
+// 跑一次 PanoRect 派发，把**两张** MRT 都取回来。
+Result<std::vector<std::vector<std::uint8_t>>> dispatchPanoRect(
+    Studio1211HostCompute& compute, HostResourcePool& pool,
+    HostResourceAccess& access, const ComputeRequest& request,
+    std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    const PanoRectKernelParameters& params) {
+    std::vector<WritableLease> targets;
+    for (std::uint32_t index = 0; index < request.outputCount; ++index) {
+        auto target = pool.acquireImage(request.output);
+        if (!target) return std::move(target).error();
+        targets.push_back(std::move(target).value());
+    }
+    auto published = compute.submit(request, images, buffers, asBytes(params),
+                                    std::span<WritableLease>{targets});
+    if (!published) return std::move(published).error();
+    if (published.value().size() != request.outputCount) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "返回的租约数与请求的输出数不一致");
+    }
+    std::vector<std::vector<std::uint8_t>> planes;
+    for (const ResourceLease& lease : published.value()) {
+        auto pixels = readBack(access, request.output, lease, 4U);
+        if (!pixels) return std::move(pixels).error();
+        planes.push_back(std::move(pixels).value());
+    }
+    return planes;
 }
 
 }  // namespace
@@ -379,31 +402,58 @@ int main() {
         other.output.sample = SampleType::float16;
         other.output.bitsPerSample = 16;
         check(!compute.supports(other), "float16 输出被拒绝");
+
+        // 只要一张输出的 PanoRect 请求必须在 supports() 就被拒。
+        //
+        // submit 里另有一条数量核对，但那条**太晚**：supports() 是计划编译
+        // 阶段的判据，它说 yes 之后编译器会照着一张输出排好计划、分配好面，
+        // 到提交才失败。media.hpp 明写了不要"返回 true 然后在 submit 里
+        // 退化/失败"。
+        other = makeRequest();
+        other.outputCount = 1;
+        check(!compute.supports(other), "只要一张输出的 PanoRect 请求被拒绝");
     }
+
+    // n 张写租约。多输出之后每次提交都要一组，不再是一个。
+    auto acquireTargets = [&](const ImageDescriptor& descriptor,
+                              std::uint32_t count) {
+        std::vector<WritableLease> targets;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            auto target = pool->acquireImage(descriptor);
+            if (target) targets.push_back(std::move(target).value());
+        }
+        return targets;
+    };
 
     // ---- 提交的数量必须与声明一致 ----
     {
         const ComputeRequest request = makeRequest();
-        const PanoRectKernelParameters params =
-            makeParameters(PanoRectEye::master);
-        auto target = pool->acquireImage(request.output);
-        check(target.hasValue(), "申请输出");
+        const PanoRectKernelParameters params = makeParameters();
+        auto targets = acquireTargets(request.output, request.outputCount);
+        check(targets.size() == 2U, "申请两张输出");
         // 声明两张图却只给一张：按较短的那个截断就是越界读。
         auto shorted = compute.submit(
             request, std::span<const ImageSurface>{images.data(), 1U}, buffers,
-            asBytes(params), std::move(target).value());
+            asBytes(params), std::span<WritableLease>{targets});
         check(!shorted, "图像少给一张被拒绝");
+
+        // 输出少给一张同理。PanoRect 是双 MRT，只给一张就会丢一眼。
+        auto single = acquireTargets(request.output, 1U);
+        auto shortOutputs = compute.submit(request, images, buffers,
+                                           asBytes(params),
+                                           std::span<WritableLease>{single});
+        check(!shortOutputs, "输出少给一张被拒绝");
     }
 
     // ---- 参数块里的尺寸必须与输出描述对得上 ----
     {
         const ComputeRequest request = makeRequest();
-        PanoRectKernelParameters params = makeParameters(PanoRectEye::master);
+        PanoRectKernelParameters params = makeParameters();
         params.outputWidth = kOutWidth + 1U;
-        auto target = pool->acquireImage(request.output);
+        auto targets = acquireTargets(request.output, request.outputCount);
         auto mismatch = compute.submit(request, images, buffers,
                                        asBytes(params),
-                                       std::move(target).value());
+                                       std::span<WritableLease>{targets});
         check(!mismatch, "参数尺寸与输出描述不一致被拒绝");
     }
 
@@ -422,42 +472,52 @@ int main() {
                                             std::move(publishedShort).value()};
             const std::vector<BufferSurface> wrongBuffers{shortBuffer};
             const ComputeRequest request = makeRequest();
-            auto target = pool->acquireImage(request.output);
-            auto refused = compute.submit(
-                request, images, wrongBuffers,
-                asBytes(makeParameters(PanoRectEye::master)),
-                std::move(target).value());
+            auto targets = acquireTargets(request.output, request.outputCount);
+            auto refused = compute.submit(request, images, wrongBuffers,
+                                          asBytes(makeParameters()),
+                                          std::span<WritableLease>{targets});
             check(!refused, "remap 元素数不覆盖输出被拒绝");
         }
     }
 
-    // ---- 真派发：两眼必须给出不同的结果 ----
+    // ---- 真派发：一次出两张 MRT，两张必须不同 ----
     {
-        auto asMaster =
-            dispatch(compute, *pool, access, makeRequest(), images, buffers,
-                     makeParameters(PanoRectEye::master));
-        auto asSlave =
-            dispatch(compute, *pool, access, makeRequest(), images, buffers,
-                     makeParameters(PanoRectEye::slave));
-        check(asMaster.hasValue(), "master 派发成功");
-        check(asSlave.hasValue(), "slave 派发成功");
-        if (asMaster && asSlave) {
-            // 非空性守卫：输出不能全零，否则下面那条"两者不同"可以由
-            // "全零 vs 全零之外的噪声"意外满足，也可能根本没渲染。
-            bool masterNonZero = false;
-            for (std::uint8_t value : asMaster.value()) {
-                if (value != 0U) { masterNonZero = true; break; }
+        auto mrt = dispatchPanoRect(compute, *pool, access, makeRequest(),
+                                    images, buffers, makeParameters());
+        check(mrt.hasValue(), "PanoRect 派发成功");
+        if (mrt) {
+            check(mrt.value().size() == 2U, "一次派发拿回两张");
+            const std::vector<std::uint8_t>& lower = mrt.value()[0];
+            const std::vector<std::uint8_t>& upper = mrt.value()[1];
+            // 非空性守卫：两张都不能全零，否则下面那条"两者不同"可以由
+            // "有内容 vs 全黑"意外满足，那说明有一张根本没写。
+            bool lowerNonZero = false;
+            for (std::uint8_t value : lower) {
+                if (value != 0U) { lowerNonZero = true; break; }
             }
-            bool slaveNonZero = false;
-            for (std::uint8_t value : asSlave.value()) {
-                if (value != 0U) { slaveNonZero = true; break; }
+            bool upperNonZero = false;
+            for (std::uint8_t value : upper) {
+                if (value != 0U) { upperNonZero = true; break; }
             }
-            check(masterNonZero, "master 的输出不是全零");
-            check(slaveNonZero, "slave 的输出不是全零");
-            check(asMaster.value() != asSlave.value(),
-                  "换一个 eye 参数得到不同的输出（参数不是摆设）");
+            check(lowerNonZero, "outputs[0]（master/lower）不是全零");
+            check(upperNonZero, "outputs[1]（slave/upper）不是全零");
+            check(lower != upper,
+                  "两张 MRT 内容不同（不是把同一张写了两遍）");
+
+            // 顺序有判据：master 眼填 0.25、slave 眼填 0.75，所以
+            // outputs[0] 必须比 outputs[1] 暗。把两张接反这条就翻过来。
+            std::uint64_t lowerSum = 0;
+            std::uint64_t upperSum = 0;
+            for (std::size_t index = 0; index < lower.size(); index += 4U) {
+                lowerSum += lower[index + 2U];  // BGRA 的 R
+                upperSum += upper[index + 2U];
+            }
+            check(lowerSum < upperSum,
+                  "outputs[0] 比 outputs[1] 暗：[0]=master(0.25)、"
+                  "[1]=slave(0.75)，接反这条就翻过来");
         }
-        check(compute.dispatchCount() == 2U, "成功派发计了两次");
+        check(compute.dispatchCount() == 1U,
+              "一次派发只计一次（两张 MRT 是一次光栅，不是两次）");
     }
 
     // ---- 第二个 kernel：cylinder ----
@@ -487,29 +547,32 @@ int main() {
             {
                 CylinderKernelParameters bad = makeCylinderParameters(0.2F);
                 bad.masterRowBegin = bad.masterRowEnd + 1U;
-                auto target = pool->acquireImage(makeCylinderRequest().output);
+                auto targets =
+                    acquireTargets(makeCylinderRequest().output, 1U);
                 check(!compute.submit(makeCylinderRequest(), cylImages,
                                       cylBuffers, asBytes(bad),
-                                      std::move(target).value()),
+                                      std::span<WritableLease>{targets}),
                       "网格行区间倒序被拒绝");
             }
             {
                 CylinderKernelParameters bad = makeCylinderParameters(0.2F);
                 bad.masterRowEnd = kMeshHeight + 1U;
-                auto target = pool->acquireImage(makeCylinderRequest().output);
+                auto targets =
+                    acquireTargets(makeCylinderRequest().output, 1U);
                 check(!compute.submit(makeCylinderRequest(), cylImages,
                                       cylBuffers, asBytes(bad),
-                                      std::move(target).value()),
+                                      std::span<WritableLease>{targets}),
                       "网格行区间超出网格高度被拒绝");
             }
             // seam 必须是 BGRA8。人工升位成 RGBA16 会静默改掉数值链。
             {
                 const std::vector<ImageSurface> upcast{
                     slave.value(), master.value(), master.value()};
-                auto target = pool->acquireImage(makeCylinderRequest().output);
+                auto targets =
+                    acquireTargets(makeCylinderRequest().output, 1U);
                 check(!compute.submit(makeCylinderRequest(), upcast, cylBuffers,
                                       asBytes(makeCylinderParameters(0.2F)),
-                                      std::move(target).value()),
+                                      std::span<WritableLease>{targets}),
                       "seam 位置放 RGBA16Float 被拒绝");
             }
             // 上面那条其实被下游 `renderEisCpuCylinderRgba16Float` 也拦得住，
@@ -531,12 +594,12 @@ int main() {
                                                 std::move(publishedSeam).value()};
                     const std::vector<ImageSurface> wrongDepth{
                         slave.value(), master.value(), wideSeam};
-                    auto target =
-                        pool->acquireImage(makeCylinderRequest().output);
+                    auto targets =
+                        acquireTargets(makeCylinderRequest().output, 1U);
                     check(!compute.submit(
                               makeCylinderRequest(), wrongDepth, cylBuffers,
                               asBytes(makeCylinderParameters(0.2F)),
-                              std::move(target).value()),
+                              std::span<WritableLease>{targets}),
                           "16 位深的 BGRA seam 被拒绝（下游只看 ChannelOrder，"
                           "拦不住它）");
                 }
@@ -545,34 +608,23 @@ int main() {
             auto runCylinder = [&](float stitchWidth)
                 -> Result<std::vector<std::uint8_t>> {
                 const ComputeRequest request = makeCylinderRequest();
-                auto target = pool->acquireImage(request.output);
-                if (!target) return std::move(target).error();
+                auto targets = acquireTargets(request.output, 1U);
+                if (targets.size() != 1U) {
+                    return makeError(domain::platform, ErrorCode::invalidArgument,
+                                     "申请输出失败");
+                }
                 auto published = compute.submit(
                     request, cylImages, cylBuffers,
                     asBytes(makeCylinderParameters(stitchWidth)),
-                    std::move(target).value());
+                    std::span<WritableLease>{targets});
                 if (!published) return std::move(published).error();
-                const ResourceLease lease = published.value();
-                if (contains(lease.access(), Access::deviceWrite)) {
+                if (published.value().size() != 1U) {
                     return makeError(domain::platform,
                                      ErrorCode::invalidArgument,
-                                     "submit 返回的租约仍然可写");
+                                     "cylinder 应当只返回一张");
                 }
-                ImageSurface surface{request.output, lease};
-                auto view = access.mapRead(surface);
-                if (!view) return std::move(view).error();
-                auto plane = view.value()->plane(0U);
-                if (!plane) return std::move(plane).error();
-                const std::size_t rowBytes =
-                    static_cast<std::size_t>(kPanoWidth) * 8U;
-                std::vector<std::uint8_t> pixels(rowBytes * kPanoHeight);
-                for (std::uint32_t row = 0; row < kPanoHeight; ++row) {
-                    std::memcpy(pixels.data() + row * rowBytes,
-                                plane.value().data +
-                                    row * plane.value().rowStride,
-                                rowBytes);
-                }
-                return pixels;
+                return readBack(access, request.output,
+                                published.value().front(), 8U);
             };
 
             // 网格元素数不覆盖网格尺寸必须被拒。前一版没有这条用例，于是
@@ -592,12 +644,12 @@ int main() {
                         BufferSurface{shortMesh,
                                       std::move(publishedMesh).value()},
                         slaveMesh.value()};
-                    auto target =
-                        pool->acquireImage(makeCylinderRequest().output);
+                    auto targets =
+                        acquireTargets(makeCylinderRequest().output, 1U);
                     check(!compute.submit(
                               makeCylinderRequest(), cylImages, badBuffers,
                               asBytes(makeCylinderParameters(0.2F)),
-                              std::move(target).value()),
+                              std::span<WritableLease>{targets}),
                           "网格元素数与网格尺寸不符被拒绝");
                 }
             }

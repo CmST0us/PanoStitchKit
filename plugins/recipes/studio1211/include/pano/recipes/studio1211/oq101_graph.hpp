@@ -21,7 +21,8 @@
 // 后面三步要用的参数。v1 的 StageGraph 是一条图像 stage 的线性链，所以那一步不
 // 出现在这里，由调用方在提交帧之前算好。
 //
-//   1. PanoRect —— 两眼投影到 seam 尺寸的 BGRA8；
+//   1. PanoRect —— 两眼投影到 seam 尺寸的 BGRA8，**一次出两张 MRT**
+//      （`outputCount = 2`）；
 //   2. AI seam —— 在 seam 上做重叠推理，输出同尺寸 BGRA8；
 //   3. Cylinder + GlobalRotation —— 出最终的 RGBA16Float 全景。
 //

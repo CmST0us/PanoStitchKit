@@ -1,6 +1,7 @@
 #include "pano/recipes/studio1211/host_compute.hpp"
 
 #include <cstring>
+#include <vector>
 
 #include "pano/platforms/host/image16.hpp"
 
@@ -48,8 +49,11 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
     // 不认识的名字如实拒绝。**不要**去匹配前缀或忽略大小写：kernel 名是契约，
     // 宽松匹配会让一个拼错的名字悄悄落到别的实现上。
     if (request.kernel == kPanoRectKernel) {
+        // 两张 MRT 一次出。要一张的请求如实拒绝：产品的 PanoRect 就是
+        // 双 MRT，只收一张的调用方要么会丢一眼，要么会把光栅跑两遍。
         return request.imageInputCount == 2U &&
             request.bufferInputCount == 1U &&
+            request.outputCount == 2U &&
             request.parameterBytes == sizeof(PanoRectKernelParameters) &&
             isBgra8(request.output);
     }
@@ -58,16 +62,17 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
         // master / slave texcoord 表。
         return request.imageInputCount == 3U &&
             request.bufferInputCount == 2U &&
+            request.outputCount == 1U &&
             request.parameterBytes == sizeof(CylinderKernelParameters) &&
             isRgba16Float(request.output);
     }
     return false;
 }
 
-Result<ResourceLease> Studio1211HostCompute::submit(
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
-    std::span<const std::byte> parameters, WritableLease output) {
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     if (!supports(request)) {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "host 配方 kernel 不支持这次请求：" + request.kernel);
@@ -76,13 +81,20 @@ Result<ResourceLease> Studio1211HostCompute::submit(
     // 而且明写了对不上时不要按较短的那个截断。
     if (images.size() != request.imageInputCount ||
         buffers.size() != request.bufferInputCount ||
-        parameters.size() != request.parameterBytes) {
+        parameters.size() != request.parameterBytes ||
+        outputs.size() != request.outputCount) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "提交的输入数量与请求声明不一致");
+                         "提交的输入或输出数量与请求声明不一致");
     }
-    if (!output.valid()) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "输出写租约无效");
+    for (const WritableLease& output : outputs) {
+        if (!output.valid()) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "输出写租约无效");
+        }
+        if (output.descriptor().domain != domain_) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输出不在本 provider 的资源域上");
+        }
     }
     // 所有输入必须与本 provider 同域。跨域要先由 `ResourceInterop` 协商出一条
     // 边并插入显式的 Transfer 节点——在这里"顺手读一下"就等于绕过预算与诊断。
@@ -102,23 +114,17 @@ Result<ResourceLease> Studio1211HostCompute::submit(
                              "输入缓冲无效或不在本 provider 的资源域上");
         }
     }
-    if (output.descriptor().domain != domain_) {
-        return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "输出不在本 provider 的资源域上");
-    }
 
     if (request.kernel == kCylinderKernel) {
-        return submitCylinder(request, images, buffers, parameters,
-                              std::move(output));
+        return submitCylinder(request, images, buffers, parameters, outputs);
     }
-    return submitPanoRect(request, images, buffers, parameters,
-                          std::move(output));
+    return submitPanoRect(request, images, buffers, parameters, outputs);
 }
 
-Result<ResourceLease> Studio1211HostCompute::submitPanoRect(
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
-    std::span<const std::byte> parameters, WritableLease output) {
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     PanoRectKernelParameters params{};
     std::memcpy(&params, parameters.data(), sizeof(params));
     if (params.outputWidth != request.output.width ||
@@ -129,10 +135,6 @@ Result<ResourceLease> Studio1211HostCompute::submitPanoRect(
     if (params.meshWidth == 0U || params.meshHeight == 0U) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "参数块里的网格尺寸不能为零");
-    }
-    if (params.eye != PanoRectEye::master && params.eye != PanoRectEye::slave) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "参数块里的 eye 不是已定义的取值");
     }
 
     for (const ImageSurface& image : images) {
@@ -182,35 +184,45 @@ Result<ResourceLease> Studio1211HostCompute::submitPanoRect(
         renderPanoRectCpuRemapBgra8(master.value(), slave.value(), remap);
     if (!rendered) return std::move(rendered).error();
 
-    // upper 对应 camera 1/slave，lower 对应 camera 0/master。这个对应关系写在
-    // `PanoRectBgra8Pair` 的注释里，反过来会让两眼互换而不报任何错。
-    const platforms::host::ImageBuffer& picked =
-        params.eye == PanoRectEye::slave ? rendered.value().upper
-                                         : rendered.value().lower;
-
-    auto target = access_->mapOutput(output, request.output);
-    if (!target) return std::move(target).error();
-    auto plane = target.value()->plane(0U);
-    if (!plane) return std::move(plane).error();
+    // **顺序在这里显式写出来。** outputs 按 camera 序号：[0]=master/lower、
+    // [1]=slave/upper；而 `PanoRectBgra8Pair` 的字段顺序是 upper 在前。两处
+    // 不一致是有意的，靠"看起来一一对应"写就会把两眼互换而不报任何错。
+    const platforms::host::ImageBuffer* const ordered[2] = {
+        &rendered.value().lower,  // camera 0 / master
+        &rendered.value().upper,  // camera 1 / slave
+    };
 
     const std::size_t rowBytes = static_cast<std::size_t>(params.outputWidth) *
         platforms::host::bytesPerPixel(request.output.sample,
                                        request.output.channels);
-    for (std::uint32_t row = 0; row < params.outputHeight; ++row) {
-        std::memcpy(plane.value().data + row * plane.value().rowStride,
-                    picked.pixels.data() + row * picked.rowStride, rowBytes);
+    std::vector<ResourceLease> published;
+    published.reserve(outputs.size());
+    for (std::size_t index = 0; index < outputs.size(); ++index) {
+        auto target = access_->mapOutput(outputs[index], request.output);
+        if (!target) return std::move(target).error();
+        auto plane = target.value()->plane(0U);
+        if (!plane) return std::move(plane).error();
+        for (std::uint32_t row = 0; row < params.outputHeight; ++row) {
+            std::memcpy(plane.value().data + row * plane.value().rowStride,
+                        ordered[index]->pixels.data() +
+                            row * ordered[index]->rowStride,
+                        rowBytes);
+        }
+        // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
+        target.value().reset();
+        auto lease = std::move(outputs[index]).publish(immediateCompletion());
+        if (!lease) return std::move(lease).error();
+        published.push_back(std::move(lease).value());
     }
 
     ++dispatches_;
-    // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
-    target.value().reset();
-    return std::move(output).publish(immediateCompletion());
+    return published;
 }
 
-Result<ResourceLease> Studio1211HostCompute::submitCylinder(
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinder(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
-    std::span<const std::byte> parameters, WritableLease output) {
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     CylinderKernelParameters params{};
     std::memcpy(&params, parameters.data(), sizeof(params));
     if (params.outputWidth != request.output.width ||
@@ -315,7 +327,7 @@ Result<ResourceLease> Studio1211HostCompute::submitCylinder(
         params.outputWidth, params.outputHeight, options);
     if (!rendered) return std::move(rendered).error();
 
-    auto target = access_->mapOutput(output, request.output);
+    auto target = access_->mapOutput(outputs[0], request.output);
     if (!target) return std::move(target).error();
     auto plane = target.value()->plane(0U);
     if (!plane) return std::move(plane).error();
@@ -332,7 +344,11 @@ Result<ResourceLease> Studio1211HostCompute::submitCylinder(
 
     ++dispatches_;
     target.value().reset();
-    return std::move(output).publish(immediateCompletion());
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
 }
 
 }  // namespace pano::recipes::studio1211

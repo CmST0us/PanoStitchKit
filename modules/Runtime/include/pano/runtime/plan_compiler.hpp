@@ -24,6 +24,11 @@ struct StageRequirement {
     std::string name;
     CapabilityID capability;
     ImageDescriptor output;
+    // 该 stage 产出几张同描述的输出面。见 `ComputeRequest::outputCount`：
+    // PanoRect 一次光栅出两张 MRT，AI 光流一次推理出两张流场。
+    // 它参与预算（字节数按张数乘）与计划指纹，**不参与**下一级的连接描述——
+    // 线性链上下一 stage 消费的是同一个描述符。
+    std::uint32_t outputCount = 1;
     // 该 stage 是否必须由加速实现承担。用于严格硬件模式。
     bool requiresAcceleration = false;
 };

@@ -70,6 +70,11 @@ int main() {
             check(stages[2].output.width == configuration.outputWidth &&
                       stages[2].output.height == configuration.outputHeight,
                   "最终输出是全景尺寸");
+            // PanoRect 是双 MRT。声明成一张不会报错，只会让预算少算一半
+            // ——8K 时那一张是 225 MiB——并让下游以为只有一眼。
+            check(stages[0].outputCount == 2U, "PanoRect 声明两张 MRT");
+            check(stages[1].outputCount == 1U && stages[2].outputCount == 1U,
+                  "另两步各出一张");
             // 三种能力，不是一种。
             //
             // 推理是**另一种能力**：声明成通用图像处理会让只有 NPU 的设备被

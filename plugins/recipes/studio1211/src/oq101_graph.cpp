@@ -57,6 +57,9 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     // computeProviding。
     panoRect.capability = capabilities::computeProviding;
     panoRect.output = makeBgra8(configuration.seamWidth, configuration.seamHeight);
+    // 两张 MRT：upper=slave、lower=master。产品是一次光栅出两个 MRT，声明成
+    // 一张会让预算少算一半，也会让下游以为只有一眼。
+    panoRect.outputCount = 2;
     panoRect.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(panoRect));
 

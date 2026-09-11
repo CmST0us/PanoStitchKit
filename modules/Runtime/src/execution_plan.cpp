@@ -33,6 +33,9 @@ ExecutionPlan::ExecutionPlan(std::vector<PlannedStage> stages,
         mix(hash, stage.capability.version());
         mix(hash, stage.device.value());
         mix(hash, stage.domain.name());
+        // 张数进指纹：同样的描述出一张还是出两张，是两份不同的计划
+        // （预算不同、下游拿到的面不同）。
+        mix(hash, stage.outputCount);
         mix(hash, stage.output.width);
         mix(hash, stage.output.height);
         mix(hash, static_cast<std::uint64_t>(stage.output.bitsPerSample));
