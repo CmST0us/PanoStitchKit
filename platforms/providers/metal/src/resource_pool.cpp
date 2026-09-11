@@ -46,6 +46,15 @@ Result<std::size_t> pixelFormatFor(const ImageDescriptor& descriptor) {
         descriptor.channels == ChannelOrder::rg) {
         return kPixelFormatRg32Float;
     }
+    // RGBA32Float。逐列补偿的因子表用它：三个分量装 Y/Cr/Cb，第四个通道空着。
+    //
+    // **两通道与四通道要分开列**：因子表是四通道、alpha 表是两通道，用错格式
+    // 不会报错——采样时多出来的通道读到 0，表现为某一路补偿整体失效
+    // （`cylinder.cpp` 的 `uploadFactorRow` 就写着这一条）。
+    if (descriptor.sample == SampleType::float32 &&
+        descriptor.channels == ChannelOrder::rgba) {
+        return kPixelFormatRgba32Float;
+    }
     // 不认识的格式如实拒绝。**不要**退到某个"差不多"的像素格式——
     // 那会让颜色悄悄错掉而没有任何地方报错。
     return makeError(domain::platform, ErrorCode::unsupported,

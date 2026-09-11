@@ -190,6 +190,10 @@ if(EXISTS "${PANOSTITCHKIT_RKNN_TEST_MODEL}")
     target_compile_definitions(psk_test_migration_rknn_inference PRIVATE
         "PANO_RKNN_TEST_MODEL=\"${PANOSTITCHKIT_RKNN_TEST_MODEL}\"")
 endif()
+psk_test(migration_cylinder_cpst_kernel cpp Pano::RecipeStudio1211
+    Pano::HostProvider)
+set_tests_properties(sdk.migration_cylinder_cpst_kernel PROPERTIES
+    LABELS "migration")
 psk_test(migration_cpst_alpha_heights cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_cpst_alpha_heights PROPERTIES LABELS "migration")
 psk_test(migration_compensation_prepare cpp Pano::HostProvider)

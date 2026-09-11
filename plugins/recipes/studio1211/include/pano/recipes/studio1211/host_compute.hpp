@@ -96,6 +96,8 @@ struct PanoRectKernelParameters {
 
 // `studio1211.cylinder` 的 kernel 名。
 inline constexpr const char* kCylinderKernel = "studio1211.cylinder";
+// 带逐列颜色补偿的柱面。见 `CylinderCpstKernelParameters` 的抬头。
+inline constexpr const char* kCylinderCpstKernel = "studio1211.cylinder_cpst";
 
 // `kCylinderKernel` 的标量参数块。
 //
@@ -121,6 +123,43 @@ struct CylinderKernelParameters {
     std::uint32_t meshContainsIntraFrameStabilization = 1;
 };
 
+// `studio1211.cylinder_cpst` 的标量参数块。
+//
+// ## 为什么是**另一个 kernel 名**，不是同一个的一个开关
+//
+// 产品的柱面 fragment 有 colorAdjust=0 与 colorAdjust=1 两条分支，而它们要的
+// **输入不同**：后者多七张逐列补偿表。`ComputeRequest` 的形状（各路输入的数量）
+// 就是筛候选的依据，同一个名字挂两种输入数量会让 `supports()` 无法回答"这一步
+// 你能不能做"——它只能回答其中一种。
+//
+// 这也解释了 Metal 那边为什么只有这一个：那条着色器**总是**应用 CPST
+// （`cylinder.hpp` 的抬头写着它的七张查表纹理），所以 colorAdjust=0 那条分支在
+// Metal 上没有对应实现。cylinder 这个 kernel 的第二个后端只能是这一个。
+struct CylinderCpstKernelParameters {
+    std::uint32_t outputWidth = 0;
+    std::uint32_t outputHeight = 0;
+    std::uint32_t meshWidth = 0;
+    std::uint32_t meshHeight = 0;
+    std::uint32_t masterRowBegin = 0;
+    std::uint32_t masterRowEnd = 0;
+    std::uint32_t slaveRowBegin = 0;
+    std::uint32_t slaveRowEnd = 0;
+    float stitchWidth = 0.2F;
+    std::uint32_t meshContainsIntraFrameStabilization = 1;
+
+    // CPST 的两个 alpha 高度，以及它们相对的**源图高度**。
+    //
+    // 源图高度**不能从输入面推**：`validateCpstAlphaHeights` 明写「它不读 core
+    // seam 高度或 wide 高度——参考实现比的就是 CPST 源图高度」。推一下会在某些
+    // 几何上恰好相等，于是错法只在另一些几何上显形。
+    std::int32_t cpstSourceHeight = 0;
+    std::int32_t extAlphaHeight = 0;
+    std::int32_t edgeExtAlphaHeight = 0;
+    // Metal 那条着色器的纹理缩放。**host 实现只接 1**：产品就是 1，而 host 那
+    // 条链里没有对应的缩放——接了别的值就得发明一个产品没有的行为。
+    float textureScale = 1.0F;
+};
+
 // host 域上的配方 kernel 派发。
 //
 // 它是**软件替代**：`PlanCompiler::isAccelerated` 认 host 域为非加速，所以
@@ -132,7 +171,8 @@ public:
                           ResourceDomainID domain)
         : access_(std::move(access)), domain_(domain) {}
 
-    // 认两个 kernel：`studio1211.pano_rect` 与 `studio1211.cylinder`。
+    // 认三个 kernel：`studio1211.pano_rect`、`studio1211.cylinder` 与
+    // `studio1211.cylinder_cpst`。
     bool supports(const ComputeRequest& request) const override;
     Result<std::vector<ResourceLease>> submit(
         const ComputeRequest& request, std::span<const ImageSurface> images,
@@ -151,6 +191,11 @@ private:
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
     Result<std::vector<ResourceLease>> submitCylinder(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitCylinderCpst(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const BufferSurface> buffers,
         std::span<const std::byte> parameters,

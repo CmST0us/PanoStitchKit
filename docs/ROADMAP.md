@@ -3274,6 +3274,41 @@ DJI dInfer 资源的解码器随之搬到 `plugins/cameras/dji`：**两条链都
 "缺编码能力"做证据，而夹具后来注册了编码工厂——那条用例照样通过，因为 prepare
 失败的原因换成了别的。改成用夹具里确实没有的推理能力。
 
+#### cylinder 的第二个后端（2026-09-14 补）
+
+cylinder 这个 kernel 此前只有 host 一个后端，而 `pano_rect` 有三个。差别不是
+"还没接"：**Metal 那条柱面着色器总是应用逐列颜色补偿**，colorAdjust=0 那条分支
+在 Metal 上没有对应实现（`cylinder.hpp` 的抬头列了它的七张查表纹理）。所以给
+cylinder 第二个后端的唯一方式是把那个变体也声明成一个 kernel：
+
+    studio1211.cylinder        3 张图 + 2 块缓冲     host
+    studio1211.cylinder_cpst   10 张图 + 2 块缓冲    host + Metal
+
+七张逐列补偿表作为**图像输入**而不是缓冲：在 Metal 域上它们本来就是七张一行高
+的浮点纹理，走缓冲会多一次 buffer→texture 的搬运；而它们的宽度各不相同（因子表、
+alpha 表、边缘表各有自己的宽度），合成一张表达不了。
+
+三条对照，各自与自己那侧的入口比，**都是逐位**：
+
+* `sdk.migration_cylinder_cpst_kernel` —— host 适配 →
+  `renderEisCpuCylinderRgba16Float(..., cpst, options)`（0/256 半字不同）；
+* `recipe.studio1211.metal_cylinder` —— Metal 适配 →
+  `kernels::cylinder(...)`（0/32768 半字不同）。那条便利入口自己已经与旧实现
+  对照过（`sdk.migration_metal_cylinder`），所以这一条把适配层接进了那条链；
+* 两个后端的**输出不互比**：`cylinder.hpp` 写着三条路径各自只与自己那侧的旧实现
+  对照。在这里让它们互比会得到一条必然失败、然后被放宽成"接近"的断言。
+
+**"故意的不同"被断言了**：host 接 `studio1211.cylinder`，Metal 拒。不写这一条的
+话，有人把 Metal"修成一致"（凑一组中性因子）时没有任何东西会红——而那是在发明
+一个产品没有的行为。
+
+`textureScale` 是两个后端唯一不对称的标量：Metal 那边它是着色器的参数，host 那条
+链里没有对应的缩放。所以 host 实现**如实拒绝** `textureScale != 1`，而不是静默
+忽略那个字段。
+
+顺带补了 Metal 池的 RGBA32Float：因子表是四通道，而池原先只认两通道的
+RG32Float。用错格式不会报错——采样时多出来的通道读到 0，表现为某一路补偿整体失效。
+
 #### 还没搬的两件，以及为什么不搬
 
 * `serial_worker`（73 行）——它的价值是**保住线程亲和的 GPU 上下文缓存**。新的 GLES

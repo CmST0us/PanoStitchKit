@@ -71,7 +71,14 @@ inline constexpr StageID kOq101AiComposeStage{6};
 // `requireAcceleration` 为真时每个 stage 都标成必须由加速实现承担——用于
 // 「严格硬件模式」。它**不是**性能偏好：不满足时编译必须失败，而不是悄悄
 // 退到 host 实现。
+// `colorAdjust` 为真时最后一步换成 `studio1211.cylinder_cpst`：多七张逐列补偿
+// 表，而 Metal 那条着色器**只有**这一个变体（colorAdjust=0 那条分支在 Metal 上
+// 没有对应实现）。所以它同时是"这一步能不能落到 GPU 上"的开关。
+//
+// 默认为假，与今天一致。**由上层分派决定**——产品按 DEVICE_TYPE 与低级颜色调整
+// 的开关选，那不是这一层能判断的事；在这里替它选一个会把一次配置决定藏进配方。
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
-                                        bool requireAcceleration = false);
+                                        bool requireAcceleration = false,
+                                        bool colorAdjust = false);
 
 }  // namespace pano::recipes::studio1211

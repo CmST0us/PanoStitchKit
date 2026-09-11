@@ -15,6 +15,7 @@
 // 顶点着色器要 model UV（attribute 3），与 PanoRect 不同。
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 
@@ -47,6 +48,62 @@ struct CylinderOptions {
 
 // 建好渲染管线。重复调用是幂等的。
 Status prepareCylinder(MetalContext& context);
+
+// Cylinder 一次派发要绑定的全部原生资源。
+//
+// 它存在的理由与 `PanoRectResources` 逐字相同：`ComputeProviding` 那条路径上
+// 每一样东西都已经是设备对象——网格在 `MTLBuffer` 里、补偿的七张表在
+// `MTLTexture` 里（它们本来就是一行高的浮点纹理）、输出是调用方给的写租约所
+// 对应的纹理。让它再走一遍"host 字节 → 上传 → 缓存槽位"就是每帧白跑一次上传，
+// 而且渲染完还要再从缓存槽位拷进调用方的目标。
+//
+// **纹理编号的顺序就是着色器的顺序。** 中间少一张会让后面每一张都错位，而错位
+// 不报错，只会让某个 stage 采到别人的表。mean_gray 当前用不到（着色器写着
+// `(void)mean_gray;`），但它仍然要占住编号 6。
+struct CylinderResources {
+    // 顶点位置（float4）、两眼 UV（float2）、model UV（float2）、
+    // triangle strip 索引（uint32）。
+    void* positions = nullptr;
+    void* masterUv = nullptr;
+    void* slaveUv = nullptr;
+    void* modelUv = nullptr;
+    void* indices = nullptr;
+    std::size_t indexCount = 0;
+    // 顺序是 **slave 在前、master 在后**——与 PanoRect 相反。柱面 framebuffer
+    // 顶部用 slave/Camera01，底部用 master/Camera00。
+    void* slaveTexture = nullptr;
+    void* masterTexture = nullptr;
+    void* seamTexture = nullptr;
+    // 逐列补偿的七张表。编号 3..9，与着色器一致。
+    void* factor00 = nullptr;
+    void* factor01 = nullptr;
+    void* alpha = nullptr;
+    void* meanGray = nullptr;
+    void* edgeFactor00 = nullptr;
+    void* edgeFactor01 = nullptr;
+    void* edgeAlpha = nullptr;
+    // 渲染目标：一张 RGBA16Float。
+    void* target = nullptr;
+
+    Status validate() const;
+};
+
+// 逐列补偿的两个标量。它们不在纹理里，也推不出来。
+struct CylinderCompensationScalars {
+    std::int32_t extAlphaHeight = 0;
+    std::int32_t edgeExtAlphaHeight = 0;
+};
+
+// 把已经在设备上的资源直接渲染到指定目标。
+//
+// `encodeCylinder` 是它的便利包装：从缓存取/上传出同一组资源再调这里。
+// 两条路走的是**同一段编码逻辑**，所以不会分叉。
+Status encodeCylinderInto(MetalContext& context,
+                          const CylinderResources& resources,
+                          const CylinderOptions& options,
+                          const CylinderCompensationScalars& scalars,
+                          std::size_t outputWidth, std::size_t outputHeight,
+                          std::size_t indexCount);
 
 // 光栅化到缓存里的 RGBA16Float 纹理，返回它。调用方负责读回。
 //

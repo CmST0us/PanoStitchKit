@@ -79,7 +79,8 @@ ImageDescriptor makeFlowField() {
 }  // namespace
 
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
-                                        bool requireAcceleration) {
+                                        bool requireAcceleration,
+                                        bool colorAdjust) {
     if (configuration.seamWidth == 0U || configuration.seamHeight == 0U ||
         configuration.outputWidth == 0U || configuration.outputHeight == 0U) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
@@ -193,12 +194,20 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     cylinder.output =
         makeRgba16Float(configuration.outputWidth, configuration.outputHeight);
     ComputeRequest cylinderProbe;
-    cylinderProbe.kernel = kCylinderKernel;
-    // 三张图：slave 原图、master 原图、AI 拼好的 seam。两块缓冲：网格的
-    // master / slave texcoord 表。
-    cylinderProbe.imageInputCount = 3;
+    if (colorAdjust) {
+        // 三张图加**七张逐列补偿表**。Metal 那条着色器只有这一个变体，所以这
+        // 也是"这一步能不能落到 GPU 上"的开关。
+        cylinderProbe.kernel = kCylinderCpstKernel;
+        cylinderProbe.imageInputCount = 10;
+        cylinderProbe.parameterBytes = sizeof(CylinderCpstKernelParameters);
+    } else {
+        cylinderProbe.kernel = kCylinderKernel;
+        // 三张图：slave 原图、master 原图、AI 拼好的 seam。
+        cylinderProbe.imageInputCount = 3;
+        cylinderProbe.parameterBytes = sizeof(CylinderKernelParameters);
+    }
+    // 两块缓冲：网格的 master / slave texcoord 表。两个变体都要。
     cylinderProbe.bufferInputCount = 2;
-    cylinderProbe.parameterBytes = sizeof(CylinderKernelParameters);
     cylinder.computeProbe = cylinderProbe;
     cylinder.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(cylinder));

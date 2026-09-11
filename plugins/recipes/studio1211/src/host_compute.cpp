@@ -124,6 +124,16 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(CylinderKernelParameters) &&
             isRgba16Float(request.output);
     }
+    if (request.kernel == kCylinderCpstKernel) {
+        // 上面三张，**加上七张逐列补偿表**。七张而不是把它们合成一张：
+        // 它们的宽度不同（因子表、alpha 表、边缘表各有自己的宽度），
+        // 而 Metal 那边它们本来就是七张一行高的浮点纹理。
+        return request.imageInputCount == 10U &&
+            request.bufferInputCount == 2U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(CylinderCpstKernelParameters) &&
+            isRgba16Float(request.output);
+    }
     return false;
 }
 
@@ -175,6 +185,9 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
 
     if (request.kernel == kCylinderKernel) {
         return submitCylinder(request, images, buffers, parameters, outputs);
+    }
+    if (request.kernel == kCylinderCpstKernel) {
+        return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
     return submitPanoRect(request, images, buffers, parameters, outputs);
 }
@@ -434,6 +447,208 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinder(
                     rowBytes);
     }
 
+    ++dispatches_;
+    target.value().reset();
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinderCpst(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    CylinderCpstKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的输出尺寸与请求的输出描述不一致");
+    }
+    if (params.meshWidth == 0U || params.meshHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的网格尺寸不能为零");
+    }
+    if (params.masterRowBegin > params.masterRowEnd ||
+        params.slaveRowBegin > params.slaveRowEnd) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "网格行区间倒序");
+    }
+    if (params.masterRowEnd > params.meshHeight ||
+        params.slaveRowEnd > params.meshHeight) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "网格行区间超出网格高度");
+    }
+    // **host 这条链没有纹理缩放。** 接一个不是 1 的值就得发明一个产品没有的
+    // 行为；如实拒绝比那诚实。Metal 那边它是着色器的一个参数。
+    if (params.textureScale != 1.0F) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "host 的柱面实现只接 textureScale == 1");
+    }
+    if (Status ok = validateCpstAlphaHeights(params.extAlphaHeight,
+                                             params.edgeExtAlphaHeight,
+                                             params.cpstSourceHeight);
+        !ok) {
+        return std::move(ok).error();
+    }
+
+    if (!isRgba16Float(images[0].descriptor()) ||
+        !isRgba16Float(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的两眼原图必须是 RGBA16Float");
+    }
+    if (!isBgra8(images[2].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的 seam 输入必须是 BGRA8");
+    }
+    // 七张补偿表：一行高的 float32。四通道的三个分量装 Y/Cr/Cb，两通道的装
+    // master/slave 两路——与 Metal 那边的纹理布局是同一套，因为那边它们本来
+    // 就是这七张纹理。
+    const bool wide[7] = {true, true, false, false, true, true, false};
+    for (unsigned table = 0; table < 7U; ++table) {
+        const ImageDescriptor& descriptor = images[3U + table].descriptor();
+        if (descriptor.height != 1U || descriptor.width == 0U ||
+            descriptor.sample != SampleType::float32 ||
+            descriptor.bitsPerSample != 32) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "逐列补偿表必须是一行高的 float32");
+        }
+        const ChannelOrder expected =
+            wide[table] ? ChannelOrder::rgba : ChannelOrder::rg;
+        if (descriptor.channels != expected) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "逐列补偿表的通道数与它承载的分量数不符");
+        }
+    }
+
+    const std::size_t meshPoints =
+        static_cast<std::size_t>(params.meshWidth) * params.meshHeight;
+    for (const BufferSurface& buffer : buffers) {
+        if (buffer.descriptor().elementStride != sizeof(PanoMeshTexCoord)) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素跨度与 PanoMeshTexCoord 不符");
+        }
+        if (buffer.descriptor().elementCount() != meshPoints) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素数与网格尺寸不符");
+        }
+    }
+
+    auto slaveView = access_->mapRead(images[0]);
+    if (!slaveView) return std::move(slaveView).error();
+    auto masterView = access_->mapRead(images[1]);
+    if (!masterView) return std::move(masterView).error();
+    auto seamView = access_->mapRead(images[2]);
+    if (!seamView) return std::move(seamView).error();
+    auto masterMesh = access_->mapReadBuffer(buffers[0]);
+    if (!masterMesh) return std::move(masterMesh).error();
+    auto slaveMesh = access_->mapReadBuffer(buffers[1]);
+    if (!slaveMesh) return std::move(slaveMesh).error();
+
+    auto slaveColor = asRgba16Float(*slaveView.value());
+    if (!slaveColor) return std::move(slaveColor).error();
+    auto masterColor = asRgba16Float(*masterView.value());
+    if (!masterColor) return std::move(masterColor).error();
+    auto seamPlane = seamView.value()->plane(0U);
+    if (!seamPlane) return std::move(seamPlane).error();
+    platforms::host::ImageSpan seam{seamPlane.value().data,
+                                    seamPlane.value().rowStride,
+                                    images[2].descriptor()};
+    if (Status ok = seam.validate(); !ok) return std::move(ok).error();
+
+    // 七张表拆回二十行。**顺序写出来**：装错一个分量不会报错，只会让补偿在
+    // 某一路或某一个通道上失效。
+    std::unique_ptr<MappedImageView> tables[7];
+    for (unsigned table = 0; table < 7U; ++table) {
+        auto view = access_->mapRead(images[3U + table]);
+        if (!view) return std::move(view).error();
+        tables[table] = std::move(view).value();
+    }
+    const auto row = [&](unsigned table, unsigned channel,
+                         unsigned channels) -> Result<std::vector<float>> {
+        auto plane = tables[table]->plane(0U);
+        if (!plane) return std::move(plane).error();
+        const std::size_t width = images[3U + table].descriptor().width;
+        const auto* values =
+            reinterpret_cast<const float*>(plane.value().data);
+        std::vector<float> out(width);
+        for (std::size_t index = 0; index < width; ++index) {
+            out[index] = values[index * channels + channel];
+        }
+        return out;
+    };
+    AiSepCpstPayload cpst;
+    cpst.factor_width = images[3].descriptor().width;
+    cpst.ext_alpha_h = params.extAlphaHeight;
+    cpst.edge_ext_alpha_h = params.edgeExtAlphaHeight;
+    struct Slot {
+        std::vector<float>* target;
+        unsigned table;
+        unsigned channel;
+        unsigned channels;
+    };
+    const Slot slots[] = {
+        {&cpst.y00, 0U, 0U, 4U},        {&cpst.cr00, 0U, 1U, 4U},
+        {&cpst.cb00, 0U, 2U, 4U},       {&cpst.y01, 1U, 0U, 4U},
+        {&cpst.cr01, 1U, 1U, 4U},       {&cpst.cb01, 1U, 2U, 4U},
+        {&cpst.alpha00, 2U, 0U, 2U},    {&cpst.alpha01, 2U, 1U, 2U},
+        {&cpst.mean_gray00, 3U, 0U, 2U},{&cpst.mean_gray01, 3U, 1U, 2U},
+        {&cpst.edge_y_00, 4U, 0U, 4U},  {&cpst.edge_cr_00, 4U, 1U, 4U},
+        {&cpst.edge_cb_00, 4U, 2U, 4U}, {&cpst.edge_y_01, 5U, 0U, 4U},
+        {&cpst.edge_cr_01, 5U, 1U, 4U}, {&cpst.edge_cb_01, 5U, 2U, 4U},
+        {&cpst.edge_alpha_00, 6U, 0U, 2U},
+        {&cpst.edge_alpha_01, 6U, 1U, 2U},
+    };
+    for (const Slot& slot : slots) {
+        auto values = row(slot.table, slot.channel, slot.channels);
+        if (!values) return std::move(values).error();
+        *slot.target = std::move(values).value();
+    }
+    cpst.valid = true;
+    if (Status ok = cpst.validate(); !ok) return std::move(ok).error();
+
+    EisDualCameraCpuMesh mesh;
+    mesh.width = params.meshWidth;
+    mesh.height = params.meshHeight;
+    mesh.masterRowBegin = params.masterRowBegin;
+    mesh.masterRowEnd = params.masterRowEnd;
+    mesh.slaveRowBegin = params.slaveRowBegin;
+    mesh.slaveRowEnd = params.slaveRowEnd;
+    mesh.master.resize(meshPoints);
+    mesh.slave.resize(meshPoints);
+    std::memcpy(mesh.master.data(), masterMesh.value()->data(),
+                meshPoints * sizeof(PanoMeshTexCoord));
+    std::memcpy(mesh.slave.data(), slaveMesh.value()->data(),
+                meshPoints * sizeof(PanoMeshTexCoord));
+
+    EisCpuCylinderOptions options;
+    options.stitch_width = params.stitchWidth;
+    // host 那条链里 CPST 的 alpha 比例是相对 `effect_control.texture_height`
+    // 算的，而那正是参数块里的 `cpstSourceHeight`——不是输入面的高度。
+    options.effect_control.texture_height = params.cpstSourceHeight;
+    options.mesh_contains_intra_frame_stabilization =
+        params.meshContainsIntraFrameStabilization != 0U;
+
+    auto rendered = renderEisCpuCylinderRgba16Float(
+        mesh, slaveColor.value(), masterColor.value(), seam,
+        params.outputWidth, params.outputHeight, cpst, options);
+    if (!rendered) return std::move(rendered).error();
+
+    auto target = access_->mapOutput(outputs[0], request.output);
+    if (!target) return std::move(target).error();
+    auto plane = target.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+    const std::size_t rowBytes = static_cast<std::size_t>(params.outputWidth) *
+        4U * sizeof(std::uint16_t);
+    for (std::uint32_t line = 0; line < params.outputHeight; ++line) {
+        std::memcpy(plane.value().data + line * plane.value().rowStride,
+                    reinterpret_cast<const std::uint8_t*>(
+                        rendered.value().half_bits.data()) +
+                        line * rendered.value().rowStride,
+                    rowBytes);
+    }
     ++dispatches_;
     target.value().reset();
     auto lease = std::move(outputs[0]).publish(immediateCompletion());

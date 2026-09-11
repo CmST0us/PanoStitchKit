@@ -3,6 +3,7 @@
 #include <cstring>
 #include <utility>
 
+#include "pano/platforms/metal/kernels/cylinder.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
@@ -13,6 +14,7 @@ using platforms::metal::kMetalDomain;
 
 constexpr const char* kPositionsSlot = "studio1211.pano_rect.positions";
 constexpr const char* kIndicesSlot = "studio1211.pano_rect.indices";
+constexpr const char* kModelUvSlot = "studio1211.cylinder.model_uv";
 
 bool isBgra8(const ImageDescriptor& descriptor) {
     return descriptor.sample == SampleType::unorm8 &&
@@ -48,11 +50,22 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
     // **与 host 实现逐条相同的判据。** 两边对同一个 kernel 名给出不同的
     // supports()，就等于同一个契约有两种解释——计划编译会按其中一种排好计划，
     // 执行时落到另一种上。
-    if (request.kernel != kPanoRectKernel) return false;
-    return request.imageInputCount == 4U && request.bufferInputCount == 2U &&
-        request.outputCount == 2U &&
-        request.parameterBytes == sizeof(PanoRectKernelParameters) &&
-        isBgra8(request.output);
+    if (request.kernel == kPanoRectKernel) {
+        return request.imageInputCount == 4U &&
+            request.bufferInputCount == 2U && request.outputCount == 2U &&
+            request.parameterBytes == sizeof(PanoRectKernelParameters) &&
+            isBgra8(request.output);
+    }
+    if (request.kernel == kCylinderCpstKernel) {
+        return request.imageInputCount == 10U &&
+            request.bufferInputCount == 2U && request.outputCount == 1U &&
+            request.parameterBytes == sizeof(CylinderCpstKernelParameters) &&
+            isRgba16Float(request.output);
+    }
+    // **`studio1211.cylinder`（colorAdjust=0）在这里接不了。** 那条着色器总是
+    // 应用 CPST，没有不应用的分支——见头文件。返回 true 然后在第一帧凑一组
+    // 中性因子，等于发明一个产品没有的行为。
+    return false;
 }
 
 Status Studio1211MetalCompute::ensureTopology(std::uint32_t meshWidth,
@@ -84,6 +97,42 @@ Status Studio1211MetalCompute::ensureTopology(std::uint32_t meshWidth,
     topologyHeight_ = meshHeight;
     indexCount_ = grid.value().indices.size();
     ++uploads_;
+    return success();
+}
+
+Status Studio1211MetalCompute::ensureModelUv(std::uint32_t meshWidth,
+                                             std::uint32_t meshHeight) {
+    // 与拓扑同理：model UV 完全由网格尺寸决定，尺寸不变就不重传。
+    if (meshWidth == modelUvWidth_ && meshHeight == modelUvHeight_ &&
+        modelUvBytes_ != 0U) {
+        return success();
+    }
+    // 归一化的网格坐标，逐行。它与顶点位置是**两件事**：柱面的顶点着色器
+    // 单独插值 model position 与 model UV（着色器注释写着，把
+    // `(position.x + 1) / 2` 换成 UV.x 会改变密网格上的 CPST 采样）。
+    std::vector<float> modelUv;
+    modelUv.reserve(static_cast<std::size_t>(meshWidth) * meshHeight * 2U);
+    for (std::uint32_t y = 0; y < meshHeight; ++y) {
+        for (std::uint32_t x = 0; x < meshWidth; ++x) {
+            modelUv.push_back(meshWidth > 1U
+                                  ? static_cast<float>(x) /
+                                      static_cast<float>(meshWidth - 1U)
+                                  : 0.0F);
+            modelUv.push_back(meshHeight > 1U
+                                  ? static_cast<float>(y) /
+                                      static_cast<float>(meshHeight - 1U)
+                                  : 0.0F);
+        }
+    }
+    modelUvBytes_ = modelUv.size() * sizeof(float);
+    if (Status ok = cache_.uploadBuffer(kModelUvSlot, modelUv.data(),
+                                        modelUvBytes_);
+        !ok) {
+        return ok;
+    }
+    modelUvWidth_ = meshWidth;
+    modelUvHeight_ = meshHeight;
+    ++modelUvUploads_;
     return success();
 }
 
@@ -124,6 +173,16 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
         }
     }
 
+    if (request.kernel == kCylinderCpstKernel) {
+        return submitCylinderCpst(request, images, buffers, parameters, outputs);
+    }
+    return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitPanoRect(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     if (!isRgba16Float(images[0].descriptor()) ||
         !isRgba16Float(images[1].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
@@ -229,6 +288,145 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
         published.push_back(std::move(lease).value());
     }
     ++dispatches_;
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    // 顺序：slave 原图、master 原图、AI seam，然后七张逐列补偿表。
+    // **与 PanoRect 相反**——柱面 framebuffer 顶部用 slave/Camera01。
+    if (!isRgba16Float(images[0].descriptor()) ||
+        !isRgba16Float(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的两眼原图必须是 RGBA16Float");
+    }
+    if (!isBgra8(images[2].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的 seam 输入必须是 BGRA8");
+    }
+    // 七张表：一行高的 float32。四通道的三个分量装 Y/Cr/Cb，两通道的装
+    // master/slave 两路——与 host 那边逐条相同的判据。
+    const bool wide[7] = {true, true, false, false, true, true, false};
+    for (unsigned table = 0; table < 7U; ++table) {
+        const ImageDescriptor& descriptor = images[3U + table].descriptor();
+        if (descriptor.height != 1U || descriptor.width == 0U ||
+            descriptor.sample != SampleType::float32 ||
+            descriptor.bitsPerSample != 32) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "逐列补偿表必须是一行高的 float32");
+        }
+        const ChannelOrder expected =
+            wide[table] ? ChannelOrder::rgba : ChannelOrder::rg;
+        if (descriptor.channels != expected) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "逐列补偿表的通道数与它承载的分量数不符");
+        }
+    }
+
+    CylinderCpstKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的输出尺寸与请求的输出描述不一致");
+    }
+    if (params.meshWidth == 0U || params.meshHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的网格尺寸不能为零");
+    }
+    // **因子表的宽度必须等于 seam 的宽度。** 着色器把因子的列索引直接当 seam
+    // 的列索引用；错位不报错，只会让接缝处颜色整体偏移。
+    if (images[3].descriptor().width != images[2].descriptor().width) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "CPST 因子表的宽度必须等于 seam 宽度");
+    }
+    if (params.cpstSourceHeight <= 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "CPST 的源图高度必须为正");
+    }
+
+    const std::size_t meshPoints =
+        static_cast<std::size_t>(params.meshWidth) * params.meshHeight;
+    for (const BufferSurface& buffer : buffers) {
+        if (buffer.descriptor().elementStride != sizeof(PanoMeshTexCoord)) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素跨度与 PanoMeshTexCoord 不符");
+        }
+        if (buffer.descriptor().elementCount() != meshPoints) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素数与网格尺寸不符");
+        }
+    }
+
+    if (Status ok = ensureTopology(params.meshWidth, params.meshHeight); !ok) {
+        return std::move(ok).error();
+    }
+    if (Status ok = ensureModelUv(params.meshWidth, params.meshHeight); !ok) {
+        return std::move(ok).error();
+    }
+    auto positions = cache_.buffer(kPositionsSlot, positionsBytes_);
+    if (!positions) return std::move(positions).error();
+    auto indices = cache_.buffer(kIndicesSlot, indicesBytes_);
+    if (!indices) return std::move(indices).error();
+    auto modelUv = cache_.buffer(kModelUvSlot, modelUvBytes_);
+    if (!modelUv) return std::move(modelUv).error();
+
+    platforms::metal::kernels::CylinderResources resources;
+    resources.positions = positions.value().buffer;
+    resources.indices = indices.value().buffer;
+    resources.modelUv = modelUv.value().buffer;
+    resources.indexCount = indexCount_;
+
+    const auto texture = [&](const ImageSurface& surface) {
+        return pool_->textureFor(surface.lease().descriptor());
+    };
+    // **这七张表本来就是 Metal 纹理。** 这正是 `CylinderResources` 存在的理由：
+    // 走 `encodeCylinder` 的便利入口会让它们从 host 字节再上传一遍。
+    void** const slots[10] = {
+        &resources.slaveTexture, &resources.masterTexture,
+        &resources.seamTexture,  &resources.factor00,
+        &resources.factor01,     &resources.alpha,
+        &resources.meanGray,     &resources.edgeFactor00,
+        &resources.edgeFactor01, &resources.edgeAlpha};
+    for (unsigned index = 0; index < 10U; ++index) {
+        auto handle = texture(images[index]);
+        if (!handle) return std::move(handle).error();
+        *slots[index] = handle.value();
+    }
+
+    auto masterUv = pool_->bufferFor(buffers[0].lease().descriptor());
+    if (!masterUv) return std::move(masterUv).error();
+    auto slaveUv = pool_->bufferFor(buffers[1].lease().descriptor());
+    if (!slaveUv) return std::move(slaveUv).error();
+    resources.masterUv = masterUv.value();
+    resources.slaveUv = slaveUv.value();
+
+    auto target = pool_->textureFor(outputs[0].descriptor());
+    if (!target) return std::move(target).error();
+    resources.target = target.value();
+
+    platforms::metal::kernels::CylinderOptions options;
+    options.stitchWidth = params.stitchWidth;
+    options.textureScale = params.textureScale;
+    options.sourceHeight = static_cast<float>(params.cpstSourceHeight);
+    const platforms::metal::kernels::CylinderCompensationScalars scalars{
+        params.extAlphaHeight, params.edgeExtAlphaHeight};
+
+    if (Status ok = platforms::metal::kernels::encodeCylinderInto(
+            *context_, resources, options, scalars, params.outputWidth,
+            params.outputHeight, indexCount_);
+        !ok) {
+        return std::move(ok).error();
+    }
+
+    // 渲染已经 commitAndWait 过，所以发布时给一个立即就绪的 Completion。
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    ++dispatches_;
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
     return published;
 }
 
