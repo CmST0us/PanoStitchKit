@@ -2072,6 +2072,50 @@ seam 与逐列补偿；逐个列进请求会让这个结构随 kernel 不断增�
 的关系。在那之前，P3 的三条负面路径验收保持阻塞状态——**阻塞点已经从"CLI 没接新架构"下沉
 到"执行协议缺一块"，这比之前清楚，但仍然是阻塞。**
 
+#### 定了：第二种走法，代价是 Contracts 多一个缓冲面
+
+上面三种走法我选第二种——**大资源当输入面传，小标量走字节 span**。理由不是它最方便，而是
+`image.hpp` 的头注释里早就写下了这个判断：
+
+> Buffer 不必能作为 render target，因此两者是不同类型
+
+也就是说，"图像面之外还要有缓冲面"这件事在设计图像面的时候就已经被预见到了，只是当时没有
+使用者所以没有落地。现在有了使用者。这不是为了跑通而临时选形状，是把一处早已写下的设计意图
+补齐。
+
+于是 `modules/Contracts/buffer.{hpp,cpp}` 落地：`BufferDescriptor`（`byteSize`、
+`elementStride`、`valid()`、`elementCount()`、`describe()`）、`BufferSurface`、
+`MappedBufferView`。`ComputeRequest` 随之改成 kernel 名 + 图像输入数 + **缓冲输入数** +
+输出描述 + **参数字节数**，`submit()` 收 `span<const ImageSurface>`、
+`span<const BufferSurface>`、`span<const std::byte>` 三路。网格与遮罩走缓冲，圆柱选项与
+全局旋转矩阵走参数 span。
+
+#### 真正的地基不是协议，是资源域
+
+接着给 host 写第一个 `ComputeProviding`，写到读输入面又卡住——适配器要能读 `ImageSurface`，
+而 `ResourceAccess` 与 `ResourceLease` 到这时**还没有任何实现**。八个月的契约演进里，资源
+模型一直只有类型没有实现者。所以先写 `platforms/providers/host/` 的资源域：
+
+* `HostResourcePool : ResourceOwner` —— 复用的判据是 **byteSize 与 rowStride 双精确匹配**；
+  复用时 `++block.generation`，旧租约的 `matches()` 随之为假；`bytesFor()` / `rowStrideFor()`
+  在代次不符时直接拒绝。声明的访问位里**没有 `renderTarget`**——host 内存不是渲染目标，
+  这条不声明比声明了再在别处判断更诚实。
+* `HostResourceAccess : ResourceAccess` —— 真实映射（不复制），`requireMappable()` 先查
+  `hostMappable` 声明再查 `ready()`，`copyToHost` 连同域内复制一起计数。
+
+六条变异，四条立刻被抓。两条惰性的，各暴露一个问题：
+
+1. **"取字节时不校验代次"** —— 0 处失败。查下去是我自己的老陷阱：那次 `replace` **没有
+   `assert`，静默地没改上**。补上断言重做 → 退出码 1，抓住。这条规则我已经写过一次，还是
+   又犯了；所以它现在不只是记在文档里，而是每条变异脚本的第一行。
+2. **"设备丢失后仍然回池"** —— 改对了，仍然惰性。原因是 `ResourceLease::State::~State()`
+   里已经有 `if (owner && owner->alive()) owner->onLeaseReleased(descriptor);`——池子里那条
+   分支是**被契约层完全遮蔽的死分支**。按"先疑夹具、再疑覆盖、最后才疑代码"的顺序走完，
+   这次结论确实落在最后一档：**它就是死代码**。删掉，留注释指向 `contracts/src/resource.cpp`，
+   并把测试改成钉住**契约层**的行为——顺带断言设备丢失后 `liveAllocationCount() == 1U`：
+   那块仍记为在用，**它是被隔离了，不是被释放了**。把契约层的守卫改成 `if (owner)` → 退出码 1，
+   现在这条不变量有人看着了。
+
 ## EIS 运行时：两处精度顺序，和一条我写错的性质断言
 
 绕开那个岔口，继续迁不被它阻塞的东西。`eis_stabilizer.cpp` 里有两处数值顺序是契约：
@@ -2217,9 +2261,13 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 
 以下四项不阻塞 P0 启动，但需要在 P1 结束前定下来（架构文档 §17 也把它们列为「P0 根据素材与硬件确定」）：
 
-0. **kernel 参数的传递形状** —— `ComputeProviding` 的请求怎么携带网格、遮罩与逐帧标量。
-   三种走法见上文；最接近实际的那种要求 Contracts 先有一个非图像的缓冲面类型。
-   **这是 P3 负面路径验收的当前阻塞点。**
+0. ~~**kernel 参数的传递形状**~~ —— **已定（2026-09-11）**：大资源当输入面传、小标量走
+   字节 span。`modules/Contracts/buffer.hpp` 补上 `BufferSurface`，`ComputeRequest` /
+   `ComputeProviding::submit()` 随之三路收参。理由见上文——`image.hpp` 的头注释早已预见
+   「Buffer 不必能作为 render target，因此两者是不同类型」，这是补齐而非临时选形。
+   连带发现并补上了真正的地基：`platforms/providers/host/` 的资源域
+   （`HostResourcePool` / `HostResourceAccess`），此前 `ResourceAccess` 与 `ResourceLease`
+   没有任何实现。**P3 负面路径的阻塞点现在只剩 0.5。**
 0.5. **`PanoramaSession` 的边界要不要包含解码与编码** —— 现状是**半统一**：
    `StageGraph` 能声明 `videoDecoding` / `videoEncoding` 的 stage（因此能参与计划编译、
    受禁用/偏好/拒绝主机搬运的策略管辖），但 `PanoramaSession::submit()` 收的是已解码的
@@ -2263,8 +2311,8 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 
 1. **后端胶水**（约 6,000 行，78%）——provider 的会话、缓存、上传下载。它们的**功能**早已由
    portable 版本覆盖并逐位对照过；这些文件是"同一件事的加速实现"，属于 P2/P3 的 provider 工作。
-2. **组合层**——会话状态机、worker 池、调度。被「kernel 参数的传递形状」与
-   「Session 的边界是否含编解码」两个决定阻塞（见 §7）。
+2. **组合层**——会话状态机、worker 池、调度。「kernel 参数的传递形状」已定，
+   现在只被「Session 的边界是否含编解码」一个决定挡着（见 §7）。
 3. **P4 的高精度配方**——尚未开始。
 
 这解释了为什么按行数的完成度（44.6%）看起来偏低而进展却很快：**分母里有一大半是同一批算法

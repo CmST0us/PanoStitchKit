@@ -11,6 +11,7 @@
 #include <span>
 #include <vector>
 
+#include "pano/contracts/buffer.hpp"
 #include "pano/contracts/image.hpp"
 #include "pano/core/time.hpp"
 
@@ -113,11 +114,17 @@ public:
 struct ComputeRequest {
     // 形如 "studio1211.pano_rect"。配方与 provider 对这个名字达成一致。
     std::string kernel;
-    // 输入面的数量与含义由 kernel 的名字约定——PanoRect 要两眼，Cylinder 还要
-    // seam 与逐列补偿。把它们逐个列进请求会让这个结构随 kernel 增长，
-    // 所以这里只声明**数量**，由 provider 对着名字校验。
-    std::size_t inputCount = 0;
+    // 图像输入的数量——PanoRect 要两眼，Cylinder 还要 seam。
+    std::size_t imageInputCount = 0;
+    // 缓冲输入的数量。网格、遮罩、逐列补偿因子走这里：它们既不是图像、也塞不进
+    // 一段标量参数。见 `buffer.hpp`。
+    std::size_t bufferInputCount = 0;
     ImageDescriptor output;
+
+    // 逐帧的标量参数，按 kernel 名字约定布局。**只放标量**：大对象走
+    // bufferInputCount，不要打包进这里——一段不透明字节里藏着几百 KB 的网格，
+    // 越界时没有任何东西能发现。
+    std::size_t parameterBytes = 0;
 };
 
 class ComputeProviding {
@@ -127,8 +134,13 @@ public:
     // 这个 kernel 在这组描述上是否真的有实现。不认识的名字要如实拒绝，
     // **不要**退化成一个"差不多"的通用操作。
     virtual bool supports(const ComputeRequest& request) const = 0;
+
+    // 三组输入的数量必须与请求里声明的一致——provider 要自己核对，而不是
+    // 相信调用方。数量对不上时返回错误，不要按较短的那个截断。
     virtual Result<Completion> submit(const ComputeRequest& request,
-                                      std::span<const ImageSurface> inputs,
+                                      std::span<const ImageSurface> images,
+                                      std::span<const BufferSurface> buffers,
+                                      std::span<const std::byte> parameters,
                                       WritableLease output) = 0;
 };
 

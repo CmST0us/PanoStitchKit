@@ -1,0 +1,198 @@
+#include "pano/platforms/host/resource_pool.hpp"
+
+#include <algorithm>
+#include <utility>
+
+#include "pano/platforms/host/image_view.hpp"
+
+namespace pano::platforms::host {
+namespace {
+
+// 主机内存能做的事。它**没有** renderTarget：主机不是渲染目标，
+// 把这一位也点上会让计划编译误以为可以直接往这里画。
+constexpr Access kHostAccess = Access::deviceRead | Access::deviceWrite |
+                               Access::hostMappable |
+                               Access::deviceCopySource |
+                               Access::deviceCopyTarget | Access::exportable;
+
+}  // namespace
+
+std::shared_ptr<HostResourcePool> HostResourcePool::create() {
+    // 私有构造 + make_shared 不兼容，所以用一个局部的放行类型。
+    struct Enabler : HostResourcePool {};
+    return std::shared_ptr<HostResourcePool>(new Enabler{});
+}
+
+Result<ResourceDescriptor> HostResourcePool::acquire(std::uint64_t byteSize,
+                                                     std::size_t rowStride,
+                                                     Access access) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!alive_) {
+        return makeError(domain::platform, ErrorCode::deviceLost,
+                         "主机资源池已标记为丢失，不再分配");
+    }
+    if (byteSize == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "分配大小不能为零");
+    }
+    // 只复用**字节数与行跨度都完全相同**的空闲块，见头文件。
+    for (auto& [id, block] : blocks_) {
+        if (block.inUse) continue;
+        if (block.bytes.size() != byteSize || block.rowStride != rowStride) {
+            continue;
+        }
+        block.inUse = true;
+        // **复用必须推进 generation**：旧租约的 matches() 因此变成 false。
+        ++block.generation;
+        ++reuseCount_;
+        ResourceDescriptor descriptor;
+        descriptor.domain = domains::host;
+        descriptor.allocation = AllocationID{id};
+        descriptor.generation = block.generation;
+        descriptor.sizeInBytes = byteSize;
+        descriptor.access = access;
+        return descriptor;
+    }
+
+    const std::uint64_t id = nextAllocation_++;
+    Block block;
+    block.bytes.assign(static_cast<std::size_t>(byteSize), 0U);
+    block.rowStride = rowStride;
+    block.generation = 1;
+    block.inUse = true;
+    blocks_.emplace(id, std::move(block));
+
+    ResourceDescriptor descriptor;
+    descriptor.domain = domains::host;
+    descriptor.allocation = AllocationID{id};
+    descriptor.generation = 1;
+    descriptor.sizeInBytes = byteSize;
+    descriptor.access = access;
+    return descriptor;
+}
+
+Result<ImageSurface> HostResourcePool::allocateImage(
+    const ImageDescriptor& descriptor) {
+    if (!descriptor.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "图像描述非法，不能分配");
+    }
+    const std::size_t bytesPerPixel =
+        host::bytesPerPixel(descriptor.sample, descriptor.channels);
+    if (bytesPerPixel == 0) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "主机池只分配交错排列的格式");
+    }
+    const std::size_t rowStride =
+        static_cast<std::size_t>(descriptor.width) * bytesPerPixel;
+    const auto byteSize =
+        static_cast<std::uint64_t>(rowStride) * descriptor.height;
+    auto resource = acquire(byteSize, rowStride, kHostAccess);
+    if (!resource) return std::move(resource).error();
+    // 主机分配是同步的：默认构造的 Completion 就表示"无需等待"。
+    return ImageSurface{descriptor,
+                        ResourceLease{resource.value(), shared_from_this(),
+                                      Completion{}}};
+}
+
+Result<BufferSurface> HostResourcePool::allocateBuffer(
+    const BufferDescriptor& descriptor) {
+    if (!descriptor.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "缓冲描述非法，不能分配");
+    }
+    // 缓冲没有行的概念，用 0 作为"无行跨度"，它同时参与复用匹配——
+    // 这样一块缓冲不会被当成同尺寸图像的空闲块复用过去。
+    auto resource = acquire(descriptor.byteSize, 0U, kHostAccess);
+    if (!resource) return std::move(resource).error();
+    return BufferSurface{descriptor,
+                         ResourceLease{resource.value(), shared_from_this(),
+                                       Completion{}}};
+}
+
+Result<std::span<std::uint8_t>> HostResourcePool::bytesFor(
+    const ResourceDescriptor& resource) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto found = blocks_.find(resource.allocation.value());
+    if (found == blocks_.end() || !found->second.inUse) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "主机池里没有这个分配");
+    }
+    // **代次必须对上。** 对不上说明这块已经被回收并重新分配，旧持有者读到的
+    // 会是别人的内容。
+    if (found->second.generation != resource.generation) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "租约的代次与当前分配不符：这块已经被复用");
+    }
+    return std::span<std::uint8_t>{found->second.bytes};
+}
+
+Result<std::span<const std::uint8_t>> HostResourcePool::bytesFor(
+    const ResourceDescriptor& resource) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto found = blocks_.find(resource.allocation.value());
+    if (found == blocks_.end() || !found->second.inUse) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "主机池里没有这个分配");
+    }
+    if (found->second.generation != resource.generation) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "租约的代次与当前分配不符：这块已经被复用");
+    }
+    return std::span<const std::uint8_t>{found->second.bytes};
+}
+
+Result<std::size_t> HostResourcePool::rowStrideFor(
+    const ResourceDescriptor& resource) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto found = blocks_.find(resource.allocation.value());
+    if (found == blocks_.end() || !found->second.inUse ||
+        found->second.generation != resource.generation) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "主机池里没有这个分配，或代次不符");
+    }
+    return found->second.rowStride;
+}
+
+void HostResourcePool::onLeaseReleased(
+    const ResourceDescriptor& descriptor) noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto found = blocks_.find(descriptor.allocation.value());
+    if (found == blocks_.end()) return;
+    // **这里不用再判 alive_。** `ResourceLease::State::~State()` 已经在
+    // `owner->alive()` 为假时根本不调用本函数（见 contracts/src/resource.cpp），
+    // 所以"丢失后不回池"由契约保证。在这里再写一遍是不可达的死代码，而且会让
+    // 下一个 provider 以为自己也得抄一遍。
+    found->second.inUse = false;
+}
+
+bool HostResourcePool::alive() const noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return alive_;
+}
+
+void HostResourcePool::markLost() noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    alive_ = false;
+}
+
+std::size_t HostResourcePool::liveAllocationCount() const noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return static_cast<std::size_t>(std::count_if(
+        blocks_.begin(), blocks_.end(),
+        [](const auto& entry) { return entry.second.inUse; }));
+}
+
+std::size_t HostResourcePool::freeBlockCount() const noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return static_cast<std::size_t>(std::count_if(
+        blocks_.begin(), blocks_.end(),
+        [](const auto& entry) { return !entry.second.inUse; }));
+}
+
+std::uint64_t HostResourcePool::reuseCount() const noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return reuseCount_;
+}
+
+}  // namespace pano::platforms::host

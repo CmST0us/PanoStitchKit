@@ -1,0 +1,87 @@
+#pragma once
+
+// 主机资源域：分配、租约、回收。
+//
+// 这是**第一个**真实的资源域实现。此前 `ResourceLease` / `ResourceOwner` /
+// `ResourceAccess` 只有契约没有实现，于是没有任何 provider 能真的拿到一块面——
+// 计划编译得出来，却无处执行。
+//
+// 主机域是唯一保证可映射的域（见 `resource_domain.hpp`），所以它也是其余域的
+// 功能基线：任何一条 GPU 路径都必须能在这里跑出正确结果。
+//
+// ## 池复用必须推进 generation
+//
+// 同一个 `AllocationID` 被复用时 generation 加一。旧租约的 `matches()` 因此
+// 变成 false——**这是这套机制的全部意义**：没有它，一个被回收并重新分配的
+// allocation 会让旧持有者读到别人的内容，而且不报错。
+//
+// ## 分配不做"差不多大小"的复用
+//
+// 只复用**字节数完全相同**的空闲块。按"够大就行"复用会让 stride 与实际分配
+// 大小脱节，而纹理的 stride 不能从字节数推导（`ResourceDescriptor` 的注释就
+// 写着这一点）。
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "pano/contracts/buffer.hpp"
+#include "pano/contracts/image.hpp"
+#include "pano/contracts/resource.hpp"
+#include "pano/core/result.hpp"
+
+namespace pano::platforms::host {
+
+class HostResourcePool : public ResourceOwner,
+                         public std::enable_shared_from_this<HostResourcePool> {
+public:
+    static std::shared_ptr<HostResourcePool> create();
+
+    // 分配一张主机图像。行跨度是紧密排列——需要对齐时由调用方声明更大的宽度，
+    // 而不是让池偷偷加 padding：加了 padding 的 stride 无法从描述推导出来。
+    Result<ImageSurface> allocateImage(const ImageDescriptor& descriptor);
+    Result<BufferSurface> allocateBuffer(const BufferDescriptor& descriptor);
+
+    // 取字节。仅供同域的 `ResourceAccess` 使用——**不要**把它当成公共读写口，
+    // 那会绕过租约的就绪性与代次检查。
+    Result<std::span<std::uint8_t>> bytesFor(const ResourceDescriptor& resource);
+    Result<std::span<const std::uint8_t>> bytesFor(
+        const ResourceDescriptor& resource) const;
+    // 图像的行跨度。池自己记着它，因为字节数推不出来。
+    Result<std::size_t> rowStrideFor(const ResourceDescriptor& resource) const;
+
+    void onLeaseReleased(const ResourceDescriptor& descriptor) noexcept override;
+    bool alive() const noexcept override;
+
+    // 设备丢失的模拟入口：之后所有分配失败，已发出的租约不再回池。
+    void markLost() noexcept;
+
+    std::size_t liveAllocationCount() const noexcept;
+    std::size_t freeBlockCount() const noexcept;
+    std::uint64_t reuseCount() const noexcept;
+
+private:
+    HostResourcePool() = default;
+
+    struct Block {
+        std::vector<std::uint8_t> bytes;
+        std::size_t rowStride = 0;
+        Generation generation = 0;
+        bool inUse = false;
+    };
+
+    Result<ResourceDescriptor> acquire(std::uint64_t byteSize,
+                                       std::size_t rowStride, Access access);
+
+    mutable std::mutex mutex_;
+    std::unordered_map<std::uint64_t, Block> blocks_;
+    std::uint64_t nextAllocation_ = 1;
+    std::uint64_t reuseCount_ = 0;
+    bool alive_ = true;
+};
+
+}  // namespace pano::platforms::host

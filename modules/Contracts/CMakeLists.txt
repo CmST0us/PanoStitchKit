@@ -2,6 +2,7 @@
 # 只依赖 Core。不包含线程池、驱动对象和任何原生类型。
 
 add_library(pano_contracts STATIC
+    src/buffer.cpp
     src/camera.cpp
     src/column_compensation.cpp
     src/capability.cpp
@@ -29,6 +30,7 @@ set_target_properties(pano_contracts PROPERTIES
 
 if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(contracts resource)
+    pano_module_test(contracts buffer)
     pano_module_test(contracts image)
     pano_module_test(contracts completion)
     pano_module_test(contracts geometry)

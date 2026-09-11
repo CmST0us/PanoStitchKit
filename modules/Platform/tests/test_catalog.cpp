@@ -115,6 +115,8 @@ public:
     bool supports(const ComputeRequest&) const override { return false; }
     Result<Completion> submit(const ComputeRequest&,
                               std::span<const ImageSurface>,
+                              std::span<const BufferSurface>,
+                              std::span<const std::byte>,
                               WritableLease) override {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "测试替身不执行 kernel");

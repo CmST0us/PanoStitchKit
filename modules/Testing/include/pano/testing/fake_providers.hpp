@@ -73,6 +73,12 @@ public:
         const ImageSurface& surface) override;
     Result<std::unique_ptr<MappedImageView>> mapWrite(
         const ImageSurface& surface) override;
+    // 这个替身不提供缓冲映射：它存在的目的是验证图像侧的传输计数。
+    // **如实拒绝**，而不是返回一个指向栈上临时对象的视图。
+    Result<std::unique_ptr<MappedBufferView>> mapReadBuffer(
+        const BufferSurface& surface) override;
+    Result<std::unique_ptr<MappedBufferView>> mapWriteBuffer(
+        const BufferSurface& surface) override;
     Result<Completion> copyToHost(const ImageSurface& source,
                                   const ImageSurface& destination) override;
 
