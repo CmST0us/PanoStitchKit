@@ -4,6 +4,7 @@
 add_subdirectory(containers/dng)
 add_subdirectory(containers/hevc)
 add_subdirectory(containers/isobmff)
+add_subdirectory(containers/mp4)
 add_subdirectory(containers/osv)
 add_subdirectory(cameras/dji)
 add_subdirectory(recipes/studio1211)
