@@ -261,6 +261,11 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                    "迁移的 collectEdgeMaskPortable",
     "src/eis_rotation.cpp": "七个纯矩阵函数与两个工厂标定入口 → "
                             "plugins/recipes/studio1211；缺省方向与微调入口待迁",
+    "src/gpu_compute_gles.cpp": "运行期入口表、EGL 上下文、program 缓存、资源"
+                                "缓存、host↔纹理搬运与 globalRotation kernel → "
+                                "platforms/providers/gles；其余十余个渲染 "
+                                "operation（cpstCylinder、panoRect*、DMA-BUF "
+                                "路径、P010 转换）待逐个迁入",
 }
 
 

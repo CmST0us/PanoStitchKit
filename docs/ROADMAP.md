@@ -340,6 +340,8 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 | `gl_conformance.cpp` | 在有真实头文件的平台上，用 static_assert 锁住全部类型、常量与**60 条函数签名** |
 | `context.{hpp,cpp}` | display 三级回退、ES 3.1 上下文、设备信息、program 缓存 |
 | `resource_cache.{hpp,cpp}` | 按槽名复用纹理 / 帧缓冲 / 缓冲，三类规则各不相同 |
+| `transfer.{hpp,cpp}` | host↔纹理搬运：上传 RGBA16Float、按 framebuffer 读回 |
+| `kernels/global_rotation.{hpp,cpp}` | 第一个 operation，逐位对照已通过 |
 
 两个设计决定：
 
@@ -365,8 +367,26 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 板子实测：`renderer=Mali-G610 (Panfrost)`、`OpenGL ES 3.1 Mesa 25.2.8`，
 34 条契约检查全过；macOS 上正确返回 unsupported 并按跳过记录。
 
-接下来按 operation 逐个搬 `globalRotation` / `cpstCylinder` / `panoRectRows`
-等十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
+**搬运与 kernel 分开**：旧实现每个 operation 自带一条 upload→dispatch→readback
+全链，于是十几个 operation 各写一遍上传代码，而且每个 operation 都被迫接受 CPU
+图像参数——调用方手里已经是 GPU 纹理时也得先读回再传上去。现在 kernel 只认纹理，
+搬运归 `transfer.hpp`；`globalRotation` 另留一个"上传+派发+读回"的便利入口，
+供等价性对照与单步调试用。
+
+`Rgba16FloatSpan` 等五个 host 内存布局类型顺带从 host provider 提升到
+`modules/Contracts/image16.hpp`。它们整份都是中立的（只依赖 modules/Core），
+留在 provider 里的唯一后果是第二个 provider 想用就得横向依赖第一个。host
+provider 用别名再导出，既有调用方一行未改。
+
+**等价性对照**（`tests/test_migration_gles_global_rotation.cpp`，label `migration`，
+只在 `PANOSTITCHKIT_HAS_GLES_GPU` 的构建里加入）：8 组用例在 Mali-G610 上与旧
+`GlesComputeBackend::globalRotation` **逐位相同**，另有四条拒绝路径。反向验证做了
+两次——把着色器里的 π 位型改高一个 ULP，失败；把工作组派发数从向上取整改成向下
+取整，**一开始一条都不失败**，因为最初六组用例的宽高全是 8 的倍数，边界取整从未
+被走到。补上 130×66 与 99×51 两组之后两种改动都能被抓住。
+
+接下来按 operation 逐个搬 `cpstCylinder` / `panoRectRows` / DMA-BUF 路径 /
+P010 转换等十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
 
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
