@@ -290,7 +290,11 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；"
                        "8 位的线性融合同样迁入，而 multiband / AI-color **不需要**"
                        "在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合"
-                       "与旧实现逐字节相同（第三次同类验证）。拼接编排与 DJI "
+                       "与旧实现逐字节相同（第三次同类验证）；warp 之后的融合"
+                       "（8/16 位五种线性模式）与它的标量增益 → warped_blend，"
+                       "边界改由实际 alpha 扫描给出，与 remap 表的那条分开——"
+                       "补偿与光流会在 warp 之后改写 alpha，两者此后不再一致，"
+                       "multiband 再次由组合覆盖（第四次同类验证）。拼接编排与 DJI "
                        "Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 "
                        "research/harness 两边）",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"

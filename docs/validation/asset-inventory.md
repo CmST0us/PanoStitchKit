@@ -193,7 +193,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `pis_flow_ai_sep_host.cpp` | 2775 | — | — |
-| `flow.cpp` | 2116 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp |
+| `flow.cpp` | 2116 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp, migration_warped_blend |
 | `pis_flow_ai.cpp` | 1921 | ✓ | — |
 | `sun_glare.cpp` | 1759 | ✓ | migration_sun_glare |
 | `multiband.cpp` | 864 | ✓ | migration_multiband, migration_multiband_blend |
@@ -204,7 +204,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `rgba16_flow.cpp` | 404 | ✓ | — |
 | `pis_flow_ai_warp.mm` | 397 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_sep.cpp` | 389 | ✓ | cylinder_cpst, gpu_compute, migration_gles_cylinder, migration_metal_cylinder, migration_metal_fused |
-| `flow.hpp` | 384 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp |
+| `flow.hpp` | 384 | ✓ | migration_ai_flow, migration_flow_temporal, migration_optical_flow, migration_rgba16_warp, migration_warped_blend |
 | `pis_flow_ai_warp.hpp` | 321 | ✓ | migration_compensation_gains, migration_compensation_histogram, migration_compensation_postprocess, migration_flow_resample, pis_flow_ai_warp |
 | `pis_flow_ai_temporal.mm` | 239 | ✓ | ai_temporal_portable, migration_flow_temporal, pis_flow_ai_temporal |
 | `multiband.hpp` | 234 | ✓ | migration_multiband, migration_multiband_blend |
@@ -328,8 +328,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend, migration_panorama_remap, migration_view_hold |
-| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend, migration_panorama_remap, migration_view_hold |
+| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend, migration_panorama_remap, migration_view_hold, migration_warped_blend |
+| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend, migration_panorama_remap, migration_view_hold, migration_warped_blend |
 
 ### research/harness/dji-hosts　`P0`　14 文件 / 8,008 行
 
@@ -506,7 +506,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/metal_p010.mm` | P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ platforms/providers/metal/kernels/p010_convert；provider 也因此补上了 compute dispatch（此前三个已迁 kernel 都是 render pipeline）。会话外观、CVMetalTextureCache 的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧互操作那一片，是切片边界 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
-| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口与 RGBA16 的线性融合 → panorama_remap（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；8 位的线性融合同样迁入，而 multiband / AI-color **不需要**在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合与旧实现逐字节相同（第三次同类验证）。拼接编排与 DJI Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness 两边） |
+| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口与 RGBA16 的线性融合 → panorama_remap（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；8 位的线性融合同样迁入，而 multiband / AI-color **不需要**在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合与旧实现逐字节相同（第三次同类验证）；warp 之后的融合（8/16 位五种线性模式）与它的标量增益 → warped_blend，边界改由实际 alpha 扫描给出，与 remap 表的那条分开——补偿与光流会在 warp 之后改写 alpha，两者此后不再一致，multiband 再次由组合覆盖（第四次同类验证）。拼接编排与 DJI Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness 两边） |
 | `src/video_toolbox_codec.mm` | HEVC Main10 的**解码器与编码器**（都是 host P010 那一路）→ platforms/providers/apple-video；配置校验拆成不碰 VideoToolbox 的纯函数，任何平台都测；CF/CoreMedia 的支撑（所有权包装、时间换算、颜色标签、P010 属性）两边共用一份。capabilities 查询与编解码器的原生 CVPixelBuffer 出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |
 
 ### 待迁移的前 20 大文件
