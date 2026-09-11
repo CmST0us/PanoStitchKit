@@ -95,4 +95,25 @@ private:
     bool draining_ = false;
 };
 
+// 按 `capabilities::videoDecoding` 注册的那个工厂。
+//
+// 它把**不透明的**配置字节（HEVC 是 hvcC）翻译成 `HevcDecoderConfig`——那层
+// 翻译正是 `VideoDecoderRequest` 把配置留成字节的理由：Contracts 不该认识
+// 每一种编解码，而容器插件与 provider 之间本来就有这个约定。
+class MppVideoDecoderFactory : public VideoDecoderFactory {
+public:
+    // 解出来的帧落在**主机域**（hostP010）。池必须活到工厂开出的所有解码器
+    // 之后——它们各自持有它。
+    explicit MppVideoDecoderFactory(
+        std::shared_ptr<platforms::host::HostResourcePool> pool)
+        : pool_(std::move(pool)) {}
+
+    bool supports(const VideoDecoderRequest& request) const override;
+    Result<std::unique_ptr<VideoDecoding>> open(
+        const VideoDecoderRequest& request) override;
+
+private:
+    std::shared_ptr<platforms::host::HostResourcePool> pool_;
+};
+
 }  // namespace pano::platforms::rockchip

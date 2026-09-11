@@ -1,8 +1,10 @@
 #include "pano/platforms/rockchip/video_decoding.hpp"
 
 #include <cstring>
+#include <string>
 #include <utility>
 
+#include "pano/containers/hevc/configuration.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 
 namespace pano::platforms::rockchip {
@@ -204,6 +206,55 @@ Status MppVideoDecoding::flush() {
 
 Result<ImageDescriptor> MppVideoDecoding::currentFormat() const {
     return queue_.currentFormat();
+}
+
+namespace {
+
+// 把请求翻译成解码器配置。**不认识的 codec 如实拒绝**，不去猜。
+Result<HevcDecoderConfig> configFor(const VideoDecoderRequest& request) {
+    if (request.codec != "hevc") {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个 provider 只解 HEVC：" + request.codec);
+    }
+    // 这一版只出 hostP010，所以只接受主机域。原生 DMA-BUF 输出要一个
+    // DMA-BUF 资源域，还没有——**不要**因为调用方要别的域就悄悄给主机域，
+    // 那会让计划里记的域与实际不符，跨域的边随之算错。
+    if (request.outputDomain.valid() && request.outputDomain != domains::host) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这一版只把帧解到主机域")
+            .with("requested", std::string{request.outputDomain.name()});
+    }
+    auto record = containers::hevc::parseConfigurationRecord(
+        request.configuration);
+    if (!record) return std::move(record).error();
+    auto sets = containers::hevc::extractParameterSets(record.value());
+    if (!sets) return std::move(sets).error();
+
+    HevcDecoderConfig config;
+    config.parameterSets = std::move(sets).value();
+    config.output = DecoderOutput::hostP010;
+    // 参数集能解析不等于能解码：4:2:0 Main10 之外的东西要在这里就被拒绝，
+    // 而不是等到第一帧。这层校验是纯函数，没有 MPP 的机器上也给同样的答案。
+    if (Status ok = validateDecoderConfig(config); !ok) {
+        return std::move(ok).error();
+    }
+    return config;
+}
+
+}  // namespace
+
+bool MppVideoDecoderFactory::supports(
+    const VideoDecoderRequest& request) const {
+    return configFor(request).hasValue();
+}
+
+Result<std::unique_ptr<VideoDecoding>> MppVideoDecoderFactory::open(
+    const VideoDecoderRequest& request) {
+    auto config = configFor(request);
+    if (!config) return std::move(config).error();
+    auto decoder = MppVideoDecoding::create(config.value(), pool_);
+    if (!decoder) return std::move(decoder).error();
+    return std::unique_ptr<VideoDecoding>{std::move(decoder).value().release()};
 }
 
 }  // namespace pano::platforms::rockchip

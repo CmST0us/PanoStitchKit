@@ -149,7 +149,7 @@ void testCapabilityIsTypeChecked() {
 
     // 注册的是 ImageProcessing，就取不出 VideoDecoding——能力由类型决定，
     // 注册方无法把它声明成别的东西。
-    CHECK(!registry.acquire<VideoDecoding>(BackendDeviceID{20}));
+    CHECK(!registry.acquire<VideoDecoderFactory>(BackendDeviceID{20}));
     // 也不会在别的设备上凭空出现。
     CHECK(!registry.acquire<ImageProcessing>(BackendDeviceID{10}));
 }
