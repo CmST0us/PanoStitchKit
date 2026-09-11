@@ -1037,6 +1037,8 @@ Result<PreparedPipeline> preparePipeline(
     output.public_inputs.firstModel = std::move(firstModel).value();
     output.public_inputs.secondModel = std::move(secondModel).value();
 
+    // motion 图**完全由 model 图决定**：同一个 5×5 Gaussian，换一个目标尺寸。
+    // 这一点是 stage 能拆开的理由——它不需要原始 seam，只需要上一步的产物。
     auto firstMotion = gaussianResampleRgba8(
         output.public_inputs.firstModel.view(), motionWidth, motionHeight);
     if (!firstMotion) {
@@ -2171,6 +2173,40 @@ Result<AiPreparedInputs> prepareAiFlowInputs(
     if (!b) return std::move(b).error();
     return prepareAiFlowInputs(a.value(), b.value(), motionWidth, motionHeight,
                                filterVerticalAlphaEdges);
+}
+
+Result<AiPreparedModelInputs> prepareAiFlowModelInputs(
+    const platforms::host::ImageSpan& first,
+    const platforms::host::ImageSpan& second, bool filterVerticalAlphaEdges) {
+    Result<View> a = toView(first);
+    if (!a) return std::move(a).error();
+    Result<View> b = toView(second);
+    if (!b) return std::move(b).error();
+    // motion 尺寸在这里无关紧要，但 `preparePipeline` 仍然要一个合法值——
+    // 传 1×1 是**最便宜的合法值**，算出来的两张 motion 图随即被丢掉。
+    // 让它算一遍 1×1 比给 preparePipeline 加一个"要不要算 motion"的开关便宜：
+    // 那个开关会让同一段代码有两条路径，而两条路径迟早会分叉。
+    auto prepared = preparePipeline(a.value(), b.value(), 1U, 1U,
+                                    filterVerticalAlphaEdges);
+    if (!prepared) return std::move(prepared).error();
+    PreparedInputsInternal internal = std::move(prepared).value().public_inputs;
+    return AiPreparedModelInputs{toImageBuffer(std::move(internal.firstModel)),
+                                 toImageBuffer(std::move(internal.secondModel))};
+}
+
+Result<platforms::host::ImageBuffer> resampleAiFlowMotion(
+    const platforms::host::ImageSpan& modelInput, std::size_t motionWidth,
+    std::size_t motionHeight) {
+    Result<View> source = toView(modelInput);
+    if (!source) return std::move(source).error();
+    if (motionWidth == 0 || motionHeight == 0) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "PISFlowAi motion 纹理尺寸不能为空");
+    }
+    auto resampled =
+        gaussianResampleRgba8(source.value(), motionWidth, motionHeight);
+    if (!resampled) return std::move(resampled).error();
+    return toImageBuffer(std::move(resampled).value());
 }
 
 Result<std::pair<std::size_t, std::size_t>> aiFlowComputationSize(

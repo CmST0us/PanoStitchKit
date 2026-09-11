@@ -33,6 +33,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/nn_color.cpp
     src/optical_flow.cpp
     src/oq101_configuration.cpp
+    src/ai_compute.cpp
     src/host_compute.cpp
     src/host_inference.cpp
     src/oq101_graph.cpp
@@ -170,6 +171,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_recipe_host_compute)
     set_tests_properties(recipe.studio1211.host_compute PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_ai_stages tests/test_ai_stages.cpp)
+    target_link_libraries(pano_test_recipe_ai_stages
+        PRIVATE Pano::RecipeStudio1211 Pano::Runtime Pano::Platform
+                Pano::HostProvider Pano::Testing)
+    set_target_properties(pano_test_recipe_ai_stages PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.ai_stages
+        COMMAND pano_test_recipe_ai_stages)
+    set_tests_properties(recipe.studio1211.ai_stages PROPERTIES
+        TIMEOUT 900 LABELS "modules;recipes")
 
     add_executable(pano_test_recipe_oq101_graph tests/test_oq101_graph.cpp)
     target_link_libraries(pano_test_recipe_oq101_graph

@@ -4,6 +4,21 @@
 #include <utility>
 
 namespace pano {
+std::span<const ImageSurface> StageOutputs::of(StageID stage) const {
+    const auto found = byStage_.find(stage.value());
+    if (found == byStage_.end()) return {};
+    return found->second;
+}
+
+std::span<const ImageSurface> StageOutputs::previous() const {
+    return previous_;
+}
+
+void StageOutputs::record(StageID stage, std::vector<ImageSurface> produced) {
+    previous_ = produced;
+    byStage_[stage.value()] = std::move(produced);
+}
+
 StageExecutor::StageExecutor(const ExecutionPlan& plan,
                              const ProviderRegistry& registry,
                              std::shared_ptr<DeviceResourceServices> services)
@@ -37,7 +52,7 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                          "设备已丢失，不能执行计划");
     }
 
-    std::vector<ImageSurface> previous;
+    StageOutputs produced;
     for (const PlannedStage& stage : plan_->stages()) {
         const bool isCompute =
             stage.capability == capabilities::computeProviding;
@@ -69,7 +84,7 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                 .with("stage", stage.name);
         }
 
-        auto inputs = found->second->bind(frames, previous);
+        auto inputs = found->second->bind(frames, produced);
         if (!inputs) return std::move(inputs).error();
 
         // 输出从设备预算里取。取不到是预算问题，如实报告而不是绕过预算。
@@ -166,20 +181,21 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                 .with("stage", stage.name);
         }
 
-        std::vector<ImageSurface> produced;
-        produced.reserve(leases.size());
+        std::vector<ImageSurface> surfaces;
+        surfaces.reserve(leases.size());
         for (ResourceLease& lease : leases) {
-            produced.emplace_back(stage.output, std::move(lease));
+            surfaces.emplace_back(stage.output, std::move(lease));
         }
-        previous = std::move(produced);
+        produced.record(stage.stage, std::move(surfaces));
         ++dispatches_;
     }
 
-    if (previous.empty()) {
+    if (produced.previous().empty()) {
         return makeError(domain::runtime, ErrorCode::notReady,
                          "计划没有产出任何输出面");
     }
-    return previous;
+    return std::vector<ImageSurface>{produced.previous().begin(),
+                                     produced.previous().end()};
 }
 
 }  // namespace pano

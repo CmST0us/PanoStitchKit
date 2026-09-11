@@ -1,5 +1,7 @@
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 
+#include "pano/recipes/studio1211/ai_compute.hpp"
+#include "pano/recipes/studio1211/host_inference.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -39,6 +41,41 @@ ImageDescriptor makeRgba16Float(std::size_t width, std::size_t height) {
     return descriptor;
 }
 
+// 模型的固定输入张量。**尺寸来自模型，不是配置**——这一步不缩放，
+// 降采样才是缩放的地方。
+ImageDescriptor makeModelInput() {
+    ImageDescriptor descriptor;
+    descriptor.width = static_cast<std::uint32_t>(kAiFlowInputWidth);
+    descriptor.height = static_cast<std::uint32_t>(kAiFlowInputHeight);
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, descriptor.width, descriptor.height};
+    return descriptor;
+}
+
+ImageDescriptor makeRgba8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor = makeModelInput();
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+// 流场：两分量 float32，在模型网格上。不为它另起一个面类型——它在资源域、
+// 租约、跨域协商上与图像没有任何区别，另起一套只会多一个交界处。
+ImageDescriptor makeFlowField() {
+    ImageDescriptor descriptor;
+    descriptor.width = static_cast<std::uint32_t>(kAiFlowOutputWidth);
+    descriptor.height = static_cast<std::uint32_t>(kAiFlowOutputHeight);
+    descriptor.sample = SampleType::float32;
+    descriptor.channels = ChannelOrder::rg;
+    descriptor.bitsPerSample = 32;
+    descriptor.validRegion = Rect{0, 0, descriptor.width, descriptor.height};
+    return descriptor;
+}
+
 }  // namespace
 
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
@@ -75,6 +112,47 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     panoRect.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(panoRect));
 
+    // 产品网格：motion 图与方向流被裁到的那个网格，由 seam 的宽高比决定。
+    // **只在这里算一次**，后面三步都用它——各算各的就等于同一个事实有三份
+    // 可以分叉的推导。
+    auto grid = aiFlowComputationSize(configuration.seamWidth,
+                                      configuration.seamHeight);
+    if (!grid) return std::move(grid).error();
+    const auto gridWidth = static_cast<std::uint32_t>(grid.value().first);
+    const auto gridHeight = static_cast<std::uint32_t>(grid.value().second);
+
+    StageRequirement prepare;
+    prepare.stage = kOq101AiPrepareStage;
+    prepare.name = "OQ101 AI 降采样";
+    prepare.capability = capabilities::computeProviding;
+    prepare.output = makeModelInput();
+    prepare.outputCount = 2;
+    ComputeRequest prepareProbe;
+    prepareProbe.kernel = kAiPrepareKernel;
+    prepareProbe.imageInputCount = 2;
+    prepareProbe.bufferInputCount = 0;
+    prepareProbe.parameterBytes = sizeof(AiPrepareKernelParameters);
+    prepare.computeProbe = prepareProbe;
+    prepare.requiresAcceleration = requireAcceleration;
+    graph.stages.push_back(std::move(prepare));
+
+    StageRequirement motion;
+    motion.stage = kOq101AiMotionStage;
+    motion.name = "OQ101 AI motion 图";
+    motion.capability = capabilities::computeProviding;
+    motion.output = makeRgba8(gridWidth, gridHeight);
+    motion.outputCount = 2;
+    ComputeRequest motionProbe;
+    motionProbe.kernel = kAiMotionKernel;
+    motionProbe.imageInputCount = 2;
+    motionProbe.bufferInputCount = 0;
+    // **没有参数字节**：目标尺寸就在输出描述里，再传一遍就是给同一件事留了
+    // 两份可以分叉的事实。
+    motionProbe.parameterBytes = 0;
+    motion.computeProbe = motionProbe;
+    motion.requiresAcceleration = requireAcceleration;
+    graph.stages.push_back(std::move(motion));
+
     StageRequirement seam;
     seam.stage = kOq101SeamStage;
     seam.name = "OQ101 AI 重叠推理";
@@ -82,18 +160,31 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     // 都提供，但声明成 imageProcessing 会让只有 NPU 的设备被错误地排除，
     // 也会让没有推理能力的 GPU 被错误地选中。
     seam.capability = capabilities::inferenceProviding;
-    seam.output = makeBgra8(configuration.seamWidth, configuration.seamHeight);
-    // **这一步没有探针，而这是一处已知的粗粒度，不是遗漏。**
-    //
-    // 真实的 AI seam 是：降采样（compute）→ 模型（NPU）→ 融合/滤波/warp/合成
-    // （compute）。只有中间那段是推理，而它的张量是 960×96 进、480×48 的两张
-    // 流场出——与这里声明的"seam 尺寸 BGRA8 进出"对不上。现在给它编一个探针
-    // 就是编一个没有实现者的形状，编译会直接失败。
-    //
-    // 正确的做法是把这一步拆成三个以上 stage，但那要先定「组合层是否管编解码」
-    // （ROADMAP §7 的 0.5），否则会拆出一个随后又要重排的形状。
+    seam.output = makeFlowField();
+    // 一次推理出两张流场（正反两向）。拆成两次提交就是把模型跑两遍。
+    seam.outputCount = 2;
+    InferenceRequest seamProbe;
+    seamProbe.model = kAiOverlapModel;
+    seamProbe.input = makeModelInput();
+    seamProbe.inputCount = 2;
+    seam.inferenceProbe = seamProbe;
     seam.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(seam));
+
+    StageRequirement compose;
+    compose.stage = kOq101AiComposeStage;
+    compose.name = "OQ101 AI 合成";
+    compose.capability = capabilities::computeProviding;
+    compose.output = makeBgra8(configuration.seamWidth, configuration.seamHeight);
+    ComputeRequest composeProbe;
+    composeProbe.kernel = kAiComposeKernel;
+    // 两张 seam + 两张 motion + 两张流场。
+    composeProbe.imageInputCount = 6;
+    composeProbe.bufferInputCount = 0;
+    composeProbe.parameterBytes = sizeof(AiComposeKernelParameters);
+    compose.computeProbe = composeProbe;
+    compose.requiresAcceleration = requireAcceleration;
+    graph.stages.push_back(std::move(compose));
 
     StageRequirement cylinder;
     cylinder.stage = kOq101CylinderStage;

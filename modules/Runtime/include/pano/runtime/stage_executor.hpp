@@ -44,11 +44,34 @@ struct StageInputs {
     std::vector<std::byte> parameters;
 };
 
+// 到目前为止每个 stage 的输出。
+//
+// 这里曾经只给"上一个 stage 的输出"，而那**只够用一次**：AI 合成要的是
+// PanoRect 的两张 MRT（隔了三步）加上模型的两张流场（上一步）。只给上一个的
+// 话配方只能自己把看过的东西偷偷存下来，于是"这一步的输入是什么"这件事就从
+// 绑定里消失了，散进各个绑定对象的成员里。
+//
+// 按 `StageID` 取，取不到返回**空跨度**——调用方据此如实报错，而不是拿到
+// "第 0 个 stage 的输出"。
+class StageOutputs {
+public:
+    std::span<const ImageSurface> of(StageID stage) const;
+    // 上一个跑完的 stage 的输出。第一个 stage 拿到空跨度。
+    std::span<const ImageSurface> previous() const;
+
+    // 执行器用。配方侧只读。
+    void record(StageID stage, std::vector<ImageSurface> produced);
+
+private:
+    std::unordered_map<std::uint64_t, std::vector<ImageSurface>> byStage_;
+    std::vector<ImageSurface> previous_;
+};
+
 // 配方为一个 stage 提供的每帧绑定。
 //
-// `previous` 是上一个 stage 的全部输出面（第一个 stage 拿到空跨度）。把它交给
-// 绑定而不是由执行器自动接上，是因为**接法不唯一**：Cylinder 要的是两眼原图
-// 加上 AI seam，不是"上一步的输出"。自动接会在多输入的地方悄悄接错。
+// `produced` 是到目前为止每个 stage 的输出。把它交给绑定而不是由执行器自动
+// 接上，是因为**接法不唯一**：Cylinder 要的是两眼原图加上 AI seam，不是
+// "上一步的输出"。自动接会在多输入的地方悄悄接错。
 class StageBinding {
 public:
     virtual ~StageBinding() = default;
@@ -63,8 +86,8 @@ public:
     // `frames` 是本帧的全部观测。按 `CameraID` 取，不要按下标——
     // `FrameSet::observation()` 缺该路时返回 nullptr 而不是"第 0 路"，
     // 正是为了不让少一只眼变成静默地用错一只眼。
-    virtual Result<StageInputs> bind(
-        const FrameSet& frames, std::span<const ImageSurface> previous) = 0;
+    virtual Result<StageInputs> bind(const FrameSet& frames,
+                                     const StageOutputs& produced) = 0;
 };
 
 // 执行一条线性计划。

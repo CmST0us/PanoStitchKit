@@ -158,6 +158,59 @@ int main() {
     check(motionWidth < kAiFlowOutputWidth,
           "产品网格比模型网格窄（裁剪与放大两步真的有事做）");
 
+    // ---- 四步与三步给出同一批中间产物 ----
+    //
+    // prepare 再拆成 "model 图" 与 "motion 图" 两步，是因为它们尺寸不同、
+    // 属于两个 stage。拆开之后**必须**与 `prepareAiFlowInputs` 逐位相同，
+    // 否则 stage 图上跑出来的就不是这条链。
+    {
+        auto together = prepareAiFlowInputs(firstSpan, secondSpan, motionWidth,
+                                            motionHeight, false);
+        auto modelOnly = prepareAiFlowModelInputs(firstSpan, secondSpan, false);
+        if (!together || !modelOnly) {
+            std::printf("  [FAIL] 降采样失败\n");
+            return 1;
+        }
+        const auto sameImage = [](const ImageBuffer& a, const ImageBuffer& b) {
+            if (a.descriptor.width != b.descriptor.width ||
+                a.descriptor.height != b.descriptor.height ||
+                a.rowStride != b.rowStride ||
+                a.pixels.size() != b.pixels.size()) {
+                return false;
+            }
+            return std::memcmp(a.pixels.data(), b.pixels.data(),
+                               a.pixels.size()) == 0;
+        };
+        check(sameImage(together.value().firstModel, modelOnly.value().firstModel) &&
+                  sameImage(together.value().secondModel,
+                            modelOnly.value().secondModel),
+              "只要 model 图的那一步与合在一起时逐位相同");
+        auto firstMotion = resampleAiFlowMotion(
+            modelOnly.value().firstModel.span(), motionWidth, motionHeight);
+        auto secondMotion = resampleAiFlowMotion(
+            modelOnly.value().secondModel.span(), motionWidth, motionHeight);
+        if (!firstMotion || !secondMotion) {
+            std::printf("  [FAIL] motion 重采样失败\n");
+            return 1;
+        }
+        check(sameImage(together.value().firstMotion, firstMotion.value()) &&
+                  sameImage(together.value().secondMotion, secondMotion.value()),
+              "单独算的 motion 图与合在一起时逐位相同");
+        // **非空性守卫**：两张全黑的图也"逐位相同"。
+        bool varies = false;
+        for (std::uint8_t byte : firstMotion.value().pixels) {
+            if (byte != firstMotion.value().pixels[0]) { varies = true; break; }
+        }
+        check(varies, "motion 图不是一片常数");
+        check(modelOnly.value().firstModel.descriptor.width == kAiFlowInputWidth &&
+                  modelOnly.value().firstModel.descriptor.height ==
+                      kAiFlowInputHeight,
+              "model 图是模型的固定尺寸");
+        check(firstMotion.value().descriptor.width == motionWidth &&
+                  firstMotion.value().descriptor.height == motionHeight,
+              "motion 图在产品网格上");
+    }
+
     // ---- 不带时序 ----
     {
         auto reference = estimateAiFlow(firstSpan, secondSpan, {}, nullptr);

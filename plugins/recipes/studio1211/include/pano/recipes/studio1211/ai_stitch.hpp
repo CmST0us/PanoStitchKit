@@ -111,6 +111,20 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeams(
     const platforms::host::ImageSpan& lower,
     const AiFlowStitchOptions& options);
 
+// 光流已经在别处算好时的入口：跳过估流，直接做动态接缝 → 对齐 warp → 曝光补偿
+// → 覆盖扫描 → 融合 → 回填 cap。
+//
+// 拆出来是因为**估流可以不在这里发生**：拆成多个 stage 之后，降采样、推理、
+// 后处理各自可能落在不同的资源域上，而这一段始终在主机域。上面那条便捷入口
+// 现在就是"估流 + 这一段"，所以两条路不会分叉。
+//
+// `flowResult` 必须是在 **core** 上算的——拿整张 Hwide 上算的流进来会让 warp
+// 整体错开一个 cap，而尺寸仍然对得上。这一条在用它之前就被拦住。
+Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
+    const platforms::host::ImageSpan& upper,
+    const platforms::host::ImageSpan& lower, AiFlowResult flowResult,
+    const AiFlowStitchOptions& options);
+
 // 从两张鱼眼原图走完整条。
 //
 // **比例不等时它明确拒绝。** 非对称裁剪会让 core 与两块 cap 组合出比 Hwide 更高
