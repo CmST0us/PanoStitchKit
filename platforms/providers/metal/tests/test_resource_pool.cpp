@@ -368,16 +368,34 @@ void testExplicitTransferRoundTrip(MetalContext& context) {
     // 跨域串号：两个池都从 1 开始发号，所以一个 Metal 描述符拿到主机池去查
     // **会命中同号的主机块**，代次也可能恰好相同。那不报错，会读到完全无关的
     // 另一块内存。两个池都必须先看域。
+    //
+    // **必须用全新的池来撞。** 用过一阵的池里 AllocationID 恰好错开，于是
+    // "拒绝了别的域的描述符"会由"本来就查不到"意外满足。新池的第一块必然是
+    // allocation 1 / generation 1，两边完全相同，只有域不同。
     {
-        auto metalLease = pool.value()->acquireImage(descriptor);
-        auto hostLease = hostPool->acquireImage(descriptor);
-        if (metalLease && hostLease) {
-            check(!hostPool->bytesFor(metalLease.value().descriptor()),
-                  "主机池拒绝 Metal 域的描述符");
-            check(!hostPool->rowStrideFor(metalLease.value().descriptor()),
-                  "主机池的行跨度查询同样拒绝");
-            check(!pool.value()->textureFor(hostLease.value().descriptor()),
-                  "Metal 池拒绝主机域的描述符");
+        auto freshMetal = MetalResourcePool::create(context);
+        auto freshHost = HostResourcePool::create();
+        check(freshMetal.hasValue(), "建一对全新的池");
+        if (freshMetal) {
+            auto metalFirst = freshMetal.value()->acquireImage(descriptor);
+            auto hostFirst = freshHost->acquireImage(descriptor);
+            check(metalFirst.hasValue() && hostFirst.hasValue(), "各取第一块");
+            if (metalFirst && hostFirst) {
+                check(metalFirst.value().descriptor().allocation ==
+                          hostFirst.value().descriptor().allocation,
+                      "两个池的第一块确实同号");
+                check(metalFirst.value().descriptor().generation ==
+                          hostFirst.value().descriptor().generation,
+                      "代次也相同");
+                check(!freshHost->bytesFor(metalFirst.value().descriptor()),
+                      "主机池拒绝同号但属于 Metal 域的描述符");
+                check(!freshHost->rowStrideFor(
+                          metalFirst.value().descriptor()),
+                      "主机池的行跨度查询同样拒绝");
+                check(!freshMetal.value()->textureFor(
+                          hostFirst.value().descriptor()),
+                      "Metal 池拒绝同号但属于主机域的描述符");
+            }
         }
     }
 }
