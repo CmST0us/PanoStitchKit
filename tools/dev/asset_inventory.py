@@ -298,7 +298,11 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                 "operation、AI 重采样、DMA-BUF 导入（EGL 属性"
                                 "构造、AFBC modifier、NV12/NV15 双平面偏移与有界"
                                 "LRU 缓存）也已迁入（网格与逐列补偿的契约在 "
-                                "modules/Contracts）；基于导入纹理的渲染路径待迁",
+                                "modules/Contracts）；把基础着色器改写成外部纹理版本的 "
+                                "externalSamplingSource 与裁剪/存储尺寸绑定也已迁入；"
+                                "基于导入纹理的渲染 operation（DMA-BUF 版 PanoRect 与 "
+                                "Cylinder、AI warp/overlap/prepare/blend、ordinary "
+                                "统计）待迁",
 }
 
 
