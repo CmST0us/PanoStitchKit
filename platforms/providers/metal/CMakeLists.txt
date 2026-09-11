@@ -7,6 +7,7 @@
 add_library(pano_provider_metal STATIC
     src/context.cpp
     src/kernels/global_rotation.cpp
+    src/kernels/pano_rect.cpp
     src/objc_runtime.cpp
     src/render_pass.cpp
     src/resource_cache.cpp
