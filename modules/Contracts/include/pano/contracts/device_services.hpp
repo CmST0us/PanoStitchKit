@@ -14,6 +14,7 @@
 #include <memory>
 
 #include "pano/contracts/completion.hpp"
+#include "pano/contracts/image.hpp"
 #include "pano/contracts/resource.hpp"
 
 namespace pano {
@@ -28,6 +29,17 @@ public:
     virtual Result<WritableLease> allocate(std::uint64_t sizeInBytes,
                                            Access access,
                                            NativeLayoutToken layout = {}) = 0;
+    // 取一块可写的**图像**资源。
+    //
+    // 与按字节分配是两回事，不能由它替代：`ResourceDescriptor` 的注释已经写明
+    // 「对纹理而言是分配大小，不足以推导 stride」。按字节分配出来的块没有行
+    // 跨度，之后任何按行寻址的映射都无从下手。
+    //
+    // 这条是补出来的——在有真实的资源域实现之前，没有人用这个接口分配过一张
+    // 真正的图像，于是"字节数够了就行"一直看起来成立。
+    virtual Result<WritableLease> allocateImage(
+        const ImageDescriptor& descriptor, Access access) = 0;
+
     // 当前占用与上限。诊断与预算核对用。
     virtual std::uint64_t reservedBytes() const noexcept = 0;
     virtual std::uint64_t budgetBytes() const noexcept = 0;

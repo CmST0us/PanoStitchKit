@@ -6,6 +6,7 @@ add_library(pano_runtime STATIC
     src/decode_scheduler.cpp
     src/frame_joiner.cpp
     src/plan_compiler.cpp
+    src/stage_executor.cpp
     src/session.cpp
 )
 add_library(Pano::Runtime ALIAS pano_runtime)

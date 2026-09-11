@@ -89,6 +89,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.studio1211.heading PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 
+    add_executable(pano_test_recipe_oq101_execute
+        tests/test_oq101_execute.cpp)
+    target_link_libraries(pano_test_recipe_oq101_execute
+        PRIVATE Pano::RecipeStudio1211 Pano::HostProvider Pano::Testing)
+    set_target_properties(pano_test_recipe_oq101_execute PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.oq101_execute
+        COMMAND pano_test_recipe_oq101_execute)
+    set_tests_properties(recipe.studio1211.oq101_execute PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
+
     add_executable(pano_test_recipe_host_inference
         tests/test_host_inference.cpp)
     target_link_libraries(pano_test_recipe_host_inference

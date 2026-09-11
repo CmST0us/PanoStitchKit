@@ -1,0 +1,94 @@
+#pragma once
+
+// 按已冻结的计划**真的执行**每一个 stage。
+//
+// 在它之前，`PanoramaSession::tryReceive()` 只做三件事：按计划里最后一个 stage
+// 的描述分配一张输出面、发布、提交——**没有任何 provider 被调用过**，返回的那张
+// 面里是未初始化的字节。计划编译出来了，但没有任何东西执行它。
+//
+// ## 职责边界：运行时管"在哪儿、什么时候"，配方管"是什么"
+//
+// 运行时不知道 `studio1211.pano_rect` 需要一张 remap 表、一个网格尺寸、一段
+// 参数字节——那是配方的知识。反过来，配方也不该知道计划把这个 stage 排到了哪个
+// provider、哪块设备、预算还剩多少。
+//
+// 所以每个 stage 有一个 **binding**：配方实现它，每帧回答"这一步的请求与输入
+// 是什么"；运行时负责解析 provider、按计划分配输出、按序执行、把失败如实报出来。
+//
+// ## 用名字解析 provider，不用能力+设备
+//
+// `PlannedStage::provider` 是编译阶段在诸多候选里**选定的那一个**。按能力+设备
+// 去找会在同一设备注册了两个同能力 provider 时取到先注册的那个——那样执行的就
+// 不是计划里写的实现，而且不会有任何报错。
+
+#include <cstddef>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "pano/contracts/buffer.hpp"
+#include "pano/contracts/device_services.hpp"
+#include "pano/contracts/image.hpp"
+#include "pano/contracts/media.hpp"
+#include "pano/platform/registry.hpp"
+#include "pano/runtime/execution_plan.hpp"
+
+namespace pano {
+
+// 一个 stage 本帧的输入。三路与 `ComputeProviding::submit` 一一对应。
+struct StageInputs {
+    std::vector<ImageSurface> images;
+    std::vector<BufferSurface> buffers;
+    std::vector<std::byte> parameters;
+};
+
+// 配方为一个 stage 提供的每帧绑定。
+//
+// `previous` 是上一个 stage 的全部输出面（第一个 stage 拿到空跨度）。把它交给
+// 绑定而不是由执行器自动接上，是因为**接法不唯一**：Cylinder 要的是两眼原图
+// 加上 AI seam，不是"上一步的输出"。自动接会在多输入的地方悄悄接错。
+class StageBinding {
+public:
+    virtual ~StageBinding() = default;
+
+    // 本帧这个 stage 的输入。
+    //
+    // **绑定不声明请求。** 请求的形状（kernel 名、各路输入的数量、参数字节数、
+    // 输出描述与张数）来自计划里的探针——那是编译期用来筛候选的同一份事实。
+    // 让绑定再声明一遍，就等于给同一件事留了两份可以分叉的事实，而分叉的那一
+    // 刻两边都"看起来对"。
+    virtual Result<StageInputs> bind(
+        std::span<const ImageSurface> previous) = 0;
+};
+
+// 执行一条线性计划。
+//
+// v1 只执行 `computeProviding` 的 stage。其余能力（推理、编解码、固定功能 2D）
+// 的执行路径各有自己的输入形状，逐个接入而不是现在先摆一个空壳——**声明了却
+// 没有实现的能力会被误当成"能用"**，这个项目已经在能力标识上栽过一次。
+class StageExecutor {
+public:
+    StageExecutor(const ExecutionPlan& plan, const ProviderRegistry& registry,
+                  std::shared_ptr<DeviceResourceServices> services);
+
+    // 绑定一个 stage。每个 computeProviding 的 stage 都必须绑定；漏绑在
+    // `run()` 时如实失败，而不是跳过那一步。
+    Status bindStage(StageID stage, std::shared_ptr<StageBinding> binding);
+
+    // 跑完整条链，返回最后一个 stage 的全部输出面。
+    Result<std::vector<ImageSurface>> run();
+
+    // 实际派发了多少次。它与计划里的 stage 数不一定相等——这正是要能看见的：
+    // 少跑了一步不该只表现为"结果不对"。
+    std::size_t dispatchCount() const noexcept { return dispatches_; }
+
+private:
+    const ExecutionPlan* plan_;
+    const ProviderRegistry* registry_;
+    std::shared_ptr<DeviceResourceServices> services_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<StageBinding>> bindings_;
+    std::size_t dispatches_ = 0;
+};
+
+}  // namespace pano

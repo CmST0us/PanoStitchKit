@@ -5,6 +5,22 @@
 namespace pano::testing {
 namespace {
 
+// 交错格式的每像素字节数。替身里只需要这几种。
+std::uint64_t bytesPerPixelOf(const ImageDescriptor& descriptor) {
+    const std::uint64_t channels =
+        descriptor.channels == ChannelOrder::r          ? 1U
+        : descriptor.channels == ChannelOrder::rg       ? 2U
+        : descriptor.channels == ChannelOrder::rgb      ? 3U
+                                                        : 4U;
+    const std::uint64_t bits =
+        descriptor.bitsPerSample == 0 ? 8U : descriptor.bitsPerSample;
+    return channels * (bits / 8U);
+}
+
+}  // namespace
+
+namespace {
+
 // 一次有效映射产生的线性视图。只有 host 可映射的资源才拿得到它。
 class HostMappedView : public MappedImageView {
 public:
@@ -301,6 +317,17 @@ Status BoundedExecutor::awaitCredit() {
 BudgetedAllocator::BudgetedAllocator(std::shared_ptr<FakeResourcePool> pool,
                                      std::uint64_t budgetBytes)
     : pool_(std::move(pool)), budget_(budgetBytes) {}
+
+Result<WritableLease> BudgetedAllocator::allocateImage(
+    const ImageDescriptor& descriptor, Access access) {
+    if (!descriptor.valid()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "图像描述非法，不能分配");
+    }
+    const std::uint64_t bytes = static_cast<std::uint64_t>(descriptor.width) *
+        descriptor.height * bytesPerPixelOf(descriptor);
+    return allocate(bytes, access);
+}
 
 Result<WritableLease> BudgetedAllocator::allocate(std::uint64_t sizeInBytes,
                                                   Access access,

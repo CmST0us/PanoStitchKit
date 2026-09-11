@@ -185,6 +185,10 @@ public:
 
     Result<WritableLease> allocate(std::uint64_t sizeInBytes, Access access,
                                    NativeLayoutToken layout = {}) override;
+    // 这个替身没有真实存储，所以按描述分配只能退化成按字节分配——**并且
+    // 如实说明这一点**：拿到的块没有行跨度，映射它会失败。
+    Result<WritableLease> allocateImage(const ImageDescriptor& descriptor,
+                                        Access access) override;
     std::uint64_t reservedBytes() const noexcept override { return reserved_; }
     std::uint64_t budgetBytes() const noexcept override { return budget_; }
 

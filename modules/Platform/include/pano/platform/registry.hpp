@@ -87,6 +87,18 @@ public:
         return std::static_pointer_cast<Protocol>(found.value().instance);
     }
 
+    // 按**注册名**取用。执行计划记的是名字——它是编译阶段在诸多候选里选定的
+    // 那一个，而 `acquire(device)` 只按能力+设备找，同一设备上注册了两个同能力
+    // provider 时它会返回先注册的那个。那样执行的就不是计划里写的实现，而且
+    // **不会有任何报错**：诊断里写着 A，跑的是 B。
+    template <typename Protocol>
+    Result<std::shared_ptr<Protocol>> acquireNamed(
+        const std::string& id) const {
+        auto found = findNamed(ProtocolTraits<Protocol>::capability, id);
+        if (!found) return std::move(found).error();
+        return std::static_pointer_cast<Protocol>(found.value().instance);
+    }
+
     // 该能力的全部候选，按注册顺序。计划编译据此逐个硬过滤。
     std::vector<ProviderRegistration> candidates(
         CapabilityID capability) const;
@@ -97,6 +109,8 @@ private:
     Status addErased(ProviderRegistration registration);
     Result<ProviderRegistration> find(CapabilityID capability,
                                       BackendDeviceID device) const;
+    Result<ProviderRegistration> findNamed(CapabilityID capability,
+                                           const std::string& id) const;
 
     std::vector<ProviderRegistration> registrations_;
 };

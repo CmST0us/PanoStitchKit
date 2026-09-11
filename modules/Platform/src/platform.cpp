@@ -60,6 +60,29 @@ Result<ProviderRegistration> ProviderRegistry::find(
         .with("device", std::to_string(device.value()));
 }
 
+Result<ProviderRegistration> ProviderRegistry::findNamed(
+    CapabilityID capability, const std::string& id) const {
+    for (const ProviderRegistration& registration : registrations_) {
+        if (registration.id == id) {
+            // 名字对上了但能力对不上，是**另一种错误**：调用方拿错了协议，
+            // 不是"没注册"。合并成一个 unsupported 会让诊断说不清是哪种。
+            if (registration.capability != capability) {
+                return makeError(domain::platform,
+                                 ErrorCode::incompatibleSurface,
+                                 "该 provider 提供的不是所需能力")
+                    .with("provider", id)
+                    .with("capability", capability.describe())
+                    .with("actual", registration.capability.describe());
+            }
+            return registration;
+        }
+    }
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "没有注册这个名字的 provider")
+        .with("provider", id)
+        .with("capability", capability.describe());
+}
+
 std::vector<ProviderRegistration> ProviderRegistry::candidates(
     CapabilityID capability) const {
     std::vector<ProviderRegistration> found;
@@ -150,6 +173,21 @@ std::vector<CapabilityCandidate> CapabilityGraph::candidates(
 
 bool CapabilityGraph::provides(CapabilityID capability) const {
     return !registry_->candidates(capability).empty();
+}
+
+Result<bool> CapabilityGraph::accepts(const CapabilityCandidate& candidate,
+                                      const ComputeRequest& request) const {
+    auto provider = registry_->acquireNamed<ComputeProviding>(candidate.provider);
+    if (!provider) return std::move(provider).error();
+    return provider.value()->supports(request);
+}
+
+Result<bool> CapabilityGraph::accepts(const CapabilityCandidate& candidate,
+                                      const InferenceRequest& request) const {
+    auto provider =
+        registry_->acquireNamed<InferenceProviding>(candidate.provider);
+    if (!provider) return std::move(provider).error();
+    return provider.value()->supports(request);
 }
 
 MissingCapabilityReport CapabilityGraph::check(
