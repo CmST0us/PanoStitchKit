@@ -1604,4 +1604,21 @@ Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16Float(
 }
 
 
+
+Status validateCpstAlphaHeights(std::int32_t extAlphaHeight,
+                                std::int32_t edgeExtAlphaHeight,
+                                std::size_t cpstSourceHeight) {
+    if (cpstSourceHeight == 0U) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "CPST 源图高度不能为零");
+    }
+    if (extAlphaHeight < 0 || edgeExtAlphaHeight < 0 ||
+        static_cast<std::size_t>(extAlphaHeight) > cpstSourceHeight ||
+        static_cast<std::size_t>(edgeExtAlphaHeight) > cpstSourceHeight) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "CPST alpha 高度超出源图高度");
+    }
+    return success();
+}
+
 }  // namespace pano::recipes::studio1211

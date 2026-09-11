@@ -284,6 +284,13 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/pis_flow_ai_sep.cpp": "CPST payload 的类型与自校验此前已随 pano_rect 迁出；"
+                              "这次补上 alpha 高度对 Cylinder 源图几何的业务校验 → "
+                              "plugins/recipes/studio1211/pano_rect。gamma 视图的"
+                              "校验**不单独迁**——它就是一个 RGBA16Float 视图，"
+                              "contracts 的 Rgba16FloatSpan::validate() 已覆盖其全部"
+                              "检查（还多查首地址对齐），八种情形的接受/拒绝逐一对过。"
+                              "Metal 原生帧那半边未迁",
     "src/eis_stabilizer.cpp": "姿态采样（行时间在 float 上连乘、曝光在 double 上算、"
                              "相位走整数除法、previous 为空时复制当前组）与时序前置"
                              "（含 3840×3840 的硬要求）→ "
