@@ -14,7 +14,7 @@
 | 受清点文件 | 255 |
 | 合计行数 | 78,120 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 77 |
+| 有测试引用 | 78 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -69,7 +69,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `dma_buf_image.hpp` | 66 | ✓ | — |
+| `dma_buf_image.hpp` | 66 | ✓ | migration_dmabuf_image |
 | `egl_display_lease.hpp` | 25 | ✓ | — |
 | `dma_buf_identity.hpp` | 18 | ✓ | — |
 
@@ -404,11 +404,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 47 |
+| 已完整迁移 | 48 |
 | 部分迁移 | 7 |
-| 待迁移 | 98 |
+| 待迁移 | 97 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,934 |
+| 待迁移行数 | 30,916 |
 | 完成度（按行） | 42.9% |
 
 ### 已迁移
@@ -437,6 +437,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/hevc_mp4_muxer_ffmpeg.cpp` | plugins/containers/mp4 |
 | `src/hevc_mp4_muxer_stub.cpp` | plugins/containers/mp4（hevc_muxer_unavailable.cpp） |
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
+| `src/internal/dma_buf_identity.hpp` | platforms/interop/dmabuf-egl |
 | `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
@@ -534,4 +535,4 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/pis_flow_ai_fixed16.cpp` — 163 行 → plugins/recipes/studio1211
 - `src/dji_studio_resources.cpp` — 160 行 → plugins/cameras/dji
 - `src/internal/gles_edge_statistics.hpp` — 160 行 → platforms/providers/opengl
-- …… 另有 103 个文件
+- …… 另有 102 个文件
