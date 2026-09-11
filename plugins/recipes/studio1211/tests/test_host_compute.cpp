@@ -130,15 +130,19 @@ Result<ImageSurface> makeEye(HostResourcePool& pool, HostResourceAccess& access,
     return ImageSurface{descriptor, std::move(published).value()};
 }
 
-ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
+// 遮罩的描述符。编码方式写在 transfer 里——那是契约说它的地方。
+ImageDescriptor maskDescriptor(std::uint32_t width, std::uint32_t height,
+                               bool srgb) {
     ImageDescriptor descriptor;
     descriptor.width = width;
     descriptor.height = height;
     descriptor.sample = SampleType::unorm8;
-    descriptor.channels = ChannelOrder::r;
+    descriptor.channels = ChannelOrder::rgba;
     descriptor.bitsPerSample = 8;
-    descriptor.hasAlpha = false;
+    descriptor.hasAlpha = true;
     descriptor.validRegion = Rect{0, 0, width, height};
+    descriptor.color.transfer =
+        srgb ? ColorSpec::Transfer::sRgb : ColorSpec::Transfer::linear;
     return descriptor;
 }
 
@@ -151,12 +155,14 @@ ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
 Result<ImageSurface> makeMask(HostResourcePool& pool,
                               HostResourceAccess& access,
                               std::uint8_t coverage,
-                              std::uint32_t allocationWidth = 0) {
-    const ImageDescriptor descriptor = r8(kSourceWidth, kSourceHeight);
+                              std::uint32_t allocationWidth = 0,
+                              bool srgb = true) {
+    const ImageDescriptor descriptor =
+        maskDescriptor(kSourceWidth, kSourceHeight, srgb);
     const ImageDescriptor allocated =
         allocationWidth == 0
             ? descriptor
-            : r8(allocationWidth, kSourceHeight);
+            : maskDescriptor(allocationWidth, kSourceHeight, srgb);
     auto lease = pool.acquireImage(allocated);
     if (!lease) return std::move(lease).error();
     {
@@ -170,7 +176,17 @@ Result<ImageSurface> makeMask(HostResourcePool& pool,
             // 于是忽略行跨度的整块拷贝完全看不出来。
             const auto value = static_cast<std::uint8_t>(
                 coverage - static_cast<int>(y % 8U) * 8);
-            std::memset(row, value, allocated.width);
+            // **只有通道 0 是遮罩值**，其余三个刻意填别的。
+            //
+            // 产品里四个通道装的是同一个码值，但夹具照做的话"读错通道"就完全
+            // 不可观测——那条变异因此惰性过一次。这里让它们不同，读错哪个都
+            // 会显出来。
+            for (std::uint32_t x = 0; x < allocated.width; ++x) {
+                row[x * 4U + 0U] = value;
+                row[x * 4U + 1U] = static_cast<std::uint8_t>(255U - value);
+                row[x * 4U + 2U] = static_cast<std::uint8_t>(value / 2U);
+                row[x * 4U + 3U] = 255U;
+            }
         }
     }
     auto published = std::move(lease).value().publish(Completion{});
@@ -573,8 +589,8 @@ int main() {
 
     // ---- 遮罩必须是单通道 8 位 ----
     {
-        // 放一张 RGBA16Float 进遮罩位：通道数不对不会报错，只会把别的分量
-        // 当成遮罩值。
+        // 放一张 RGBA16Float 进遮罩位：位深不对不会报错，只会把 half 位型
+        // 当成 8 位码值。
         const std::vector<ImageSurface> wrongMask{
             master.value(), slave.value(), master.value(), slaveMask.value()};
         const ComputeRequest request = makeRequest();
@@ -583,6 +599,27 @@ int main() {
                               asBytes(makeParameters()),
                               std::span<WritableLease>{targets}),
               "遮罩位放 RGBA16Float 被拒绝");
+
+        // 编码方式没说明白的遮罩也要拒绝：unspecified 不能默认成 sRGB。
+        ImageDescriptor vague = maskDescriptor(kSourceWidth, kSourceHeight, true);
+        vague.color.transfer = ColorSpec::Transfer::unspecified;
+        auto vagueLease = pool->acquireImage(vague);
+        if (vagueLease) {
+            auto publishedVague =
+                std::move(vagueLease).value().publish(Completion{});
+            if (publishedVague) {
+                const ImageSurface vagueMask{vague,
+                                             std::move(publishedVague).value()};
+                const std::vector<ImageSurface> unclear{
+                    master.value(), slave.value(), vagueMask,
+                    slaveMask.value()};
+                auto more = acquireTargets(request.output, request.outputCount);
+                check(!compute.submit(request, unclear, buffers,
+                                      asBytes(makeParameters()),
+                                      std::span<WritableLease>{more}),
+                      "编码方式未标明的遮罩被拒绝");
+            }
+        }
     }
 
     // ---- 真派发：一次出两张 MRT，两张必须不同 ----
@@ -661,17 +698,24 @@ int main() {
         check(compute.dispatchCount() == before + 1U,
               "一次派发只计一次（两张 MRT 是一次光栅，不是两次）");
 
-        // sRGB 采样标志不是可以默认的开关：1.2.11 的 PNG 回退路径按码值采样，
-        // 采错了整条过渡带的亮度都会偏。
-        PanoRectKernelParameters linear = makeParameters();
-        linear.masterMaskSrgb = 0;
-        linear.slaveMaskSrgb = 0;
-        auto asLinear = dispatchPanoRect(compute, *pool, access, makeRequest(),
-                                         images, buffers, linear);
-        check(asLinear.hasValue(), "关掉 sRGB 采样也能派发");
-        if (mrt && asLinear) {
-            check(mrt.value()[0] != asLinear.value()[0],
-                  "sRGB 采样标志真的影响输出（不是摆设）");
+        // 编码方式不是可以默认的开关：1.2.11 的 PNG 回退路径按码值采样，
+        // 采错了整条过渡带的亮度都会偏。换成线性编码的遮罩，输出必须变。
+        auto linearMaster = makeMask(*pool, access, 255U, 0U, /*srgb=*/false);
+        auto linearSlave = makeMask(*pool, access, 128U, 0U, /*srgb=*/false);
+        check(linearMaster.hasValue() && linearSlave.hasValue(),
+              "建出线性编码的遮罩");
+        if (mrt && linearMaster && linearSlave) {
+            const std::vector<ImageSurface> linearImages{
+                master.value(), slave.value(), linearMaster.value(),
+                linearSlave.value()};
+            auto asLinear =
+                dispatchPanoRect(compute, *pool, access, makeRequest(),
+                                 linearImages, buffers, makeParameters());
+            check(asLinear.hasValue(), "线性编码的遮罩也能派发");
+            if (asLinear) {
+                check(mrt.value()[0] != asLinear.value()[0],
+                      "描述符里的 transfer 真的影响输出（不是摆设）");
+            }
         }
     }
 

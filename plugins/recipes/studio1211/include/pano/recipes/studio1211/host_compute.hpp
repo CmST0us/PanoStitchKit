@@ -23,12 +23,25 @@
 //
 //   images[0]  master（camera 0）RGBA16Float
 //   images[1]  slave （camera 1）RGBA16Float
-//   images[2]  camera 0 / master 的 sRGB 遮罩（R8）
-//   images[3]  camera 1 / slave  的 sRGB 遮罩（R8）
+//   images[2]  camera 0 / master 的遮罩（4 通道 unorm8）
+//   images[3]  camera 1 / slave  的遮罩（同上）
 //   buffers[0] master 的 `PanoMeshTexCoord` 表（meshWidth × meshHeight）
 //   buffers[1] slave  的同上
 //   parameters `PanoRectKernelParameters`
 //   outputs    两张 BGRA8：[0] = master/lower，[1] = slave/upper
+//
+// ## 遮罩的编码方式由**描述符**说，不是参数块里的平行标志
+//
+// 遮罩是否按 sRGB EOTF 采样，写在 `ImageDescriptor::color.transfer` 里
+// （`sRgb` 或 `linear`）。参数块里一度有两个 `maskSrgb` 标志——那是**同一件事
+// 的第二份声明**，而两份可以分叉。
+//
+// 更要紧的是后端能不能照做：GL ES 的核心里没有单通道 sRGB 格式，所以遮罩必须
+// 以 4 通道到达，由驱动按 `SRGB8_ALPHA8` 做硬件 EOTF。写成 R8 + 一个标志的话，
+// GLES 只能在着色器里算 EOTF——那与硬件的舍入不同，会改数值。Metal 侧同理
+// （`BGRA8Unorm_sRGB` vs `BGRA8Unorm`）。
+//
+// **编码方式写在描述符里，每个后端各自映射到自己的原生格式**，三边才都能照做。
 //
 // ## 为什么是**网格**，不是每像素的 remap 表
 //
@@ -79,10 +92,6 @@ struct PanoRectKernelParameters {
     std::uint32_t masterRowEnd = 0;
     std::uint32_t slaveRowBegin = 0;
     std::uint32_t slaveRowEnd = 0;
-    // 两张遮罩是否按 sRGB EOTF 采样。1.2.11 的 PNG 回退路径是 0——
-    // 这不是可以默认的开关：采错了整条过渡带的亮度都会偏。
-    std::uint32_t masterMaskSrgb = 1;
-    std::uint32_t slaveMaskSrgb = 1;
 };
 
 // `studio1211.cylinder` 的 kernel 名。

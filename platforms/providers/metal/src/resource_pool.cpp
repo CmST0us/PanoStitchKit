@@ -15,7 +15,10 @@ constexpr Access kBufferAccess = Access::deviceRead | Access::deviceWrite |
 // MTLPixelFormat 的稳定数值。只列这个 provider 真的会分配的几种。
 constexpr std::size_t kPixelFormatR8Unorm = 10U;
 constexpr std::size_t kPixelFormatRgba16Float = 115U;
+constexpr std::size_t kPixelFormatRgba8Unorm = 70U;
+constexpr std::size_t kPixelFormatRgba8UnormSrgb = 71U;
 constexpr std::size_t kPixelFormatBgra8Unorm = 80U;
+constexpr std::size_t kPixelFormatBgra8UnormSrgb = 81U;
 constexpr std::size_t kPixelFormatRg32Float = 105U;
 
 Result<std::size_t> pixelFormatFor(const ImageDescriptor& descriptor) {
@@ -28,8 +31,16 @@ Result<std::size_t> pixelFormatFor(const ImageDescriptor& descriptor) {
         return kPixelFormatRgba16Float;
     }
     if (descriptor.sample == SampleType::unorm8 &&
-        descriptor.channels == ChannelOrder::bgra) {
-        return kPixelFormatBgra8Unorm;
+        (descriptor.channels == ChannelOrder::rgba ||
+         descriptor.channels == ChannelOrder::bgra)) {
+        // **transfer 决定要不要 sRGB 变体。** 采样时的 EOTF 由硬件做，
+        // 选错格式不会报错，只会让整条过渡带的亮度偏掉。
+        const bool srgb =
+            descriptor.color.transfer == ColorSpec::Transfer::sRgb;
+        if (descriptor.channels == ChannelOrder::rgba) {
+            return srgb ? kPixelFormatRgba8UnormSrgb : kPixelFormatRgba8Unorm;
+        }
+        return srgb ? kPixelFormatBgra8UnormSrgb : kPixelFormatBgra8Unorm;
     }
     if (descriptor.sample == SampleType::float32 &&
         descriptor.channels == ChannelOrder::rg) {

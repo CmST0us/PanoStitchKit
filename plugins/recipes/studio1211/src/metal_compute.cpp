@@ -26,9 +26,19 @@ bool isRgba16Float(const ImageDescriptor& descriptor) {
         descriptor.bitsPerSample == 16;
 }
 
-bool isR8(const ImageDescriptor& descriptor) {
-    return descriptor.sample == SampleType::unorm8 &&
-        descriptor.channels == ChannelOrder::r && descriptor.bitsPerSample == 8;
+// 与 host 实现**逐条相同**的遮罩判据。两边不一致就等于同一个契约有两种解释。
+bool isMask(const ImageDescriptor& descriptor) {
+    if (descriptor.sample != SampleType::unorm8 ||
+        descriptor.bitsPerSample != 8) {
+        return false;
+    }
+    if (descriptor.channels != ChannelOrder::rgba &&
+        descriptor.channels != ChannelOrder::bgra) {
+        return false;
+    }
+    // 编码方式必须显式：unspecified 不能默认成 sRGB。
+    return descriptor.color.transfer == ColorSpec::Transfer::sRgb ||
+        descriptor.color.transfer == ColorSpec::Transfer::linear;
 }
 
 }  // namespace
@@ -119,9 +129,10 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
                          "PanoRect 的两眼输入必须是 RGBA16Float");
     }
-    if (!isR8(images[2].descriptor()) || !isR8(images[3].descriptor())) {
+    if (!isMask(images[2].descriptor()) || !isMask(images[3].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "PanoRect 的两张遮罩必须是单通道 8 位");
+                         "PanoRect 的两张遮罩必须是 4 通道 8 位，"
+                         "且显式标明 sRGB 或线性编码");
     }
 
     PanoRectKernelParameters params{};
