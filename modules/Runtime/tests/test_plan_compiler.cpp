@@ -28,9 +28,10 @@ constexpr BackendDeviceID kHost{20};
 class NoopImageProcessing : public ImageProcessing {
 public:
     bool supports(const ImageOperationRequest&) const override { return true; }
-    Result<Completion> submit(const ImageOperationRequest&, const ImageSurface&,
-                              WritableLease) override {
-        return immediateCompletion();
+    Result<ResourceLease> submit(const ImageOperationRequest&, const ImageSurface&,
+                                 WritableLease destination) override {
+        // 发布是 submit 的一部分：写租约进来，只读租约出去。
+        return std::move(destination).publish(immediateCompletion());
     }
 };
 

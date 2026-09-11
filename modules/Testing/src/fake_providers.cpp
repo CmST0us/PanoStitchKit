@@ -87,26 +87,28 @@ Result<std::unique_ptr<MappedImageView>> FakeResourceAccess::mapRead(
                            std::vector<std::uint8_t>(bytes, 0)}};
 }
 
-Result<std::unique_ptr<MappedImageView>> FakeResourceAccess::mapWrite(
-    const ImageSurface& surface) {
-    return mapRead(surface);
-}
-
 Result<std::unique_ptr<MappedBufferView>> FakeResourceAccess::mapReadBuffer(
     const BufferSurface&) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "这个替身不提供缓冲映射");
 }
 
-Result<std::unique_ptr<MappedBufferView>> FakeResourceAccess::mapWriteBuffer(
-    const BufferSurface&) {
+Result<std::unique_ptr<MappedImageView>> FakeResourceAccess::mapOutput(
+    const WritableLease&, const ImageDescriptor&) {
     return makeError(domain::platform, ErrorCode::unsupported,
-                     "这个替身不提供缓冲映射");
+                     "这个替身不提供写租约映射");
 }
 
-Result<Completion> FakeResourceAccess::copyToHost(
-    const ImageSurface& source, const ImageSurface& destination) {
-    if (!source.valid() || !destination.valid()) {
+Result<std::unique_ptr<MappedBufferView>> FakeResourceAccess::mapOutputBuffer(
+    const WritableLease&, const BufferDescriptor&) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这个替身不提供写租约映射");
+}
+
+Result<ResourceLease> FakeResourceAccess::copyToHost(
+    const ImageSurface& source, const ImageDescriptor& descriptor,
+    WritableLease destination) {
+    if (!source.valid() || !destination.valid() || !descriptor.valid()) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "传输的两端都必须有效");
     }
@@ -114,13 +116,13 @@ Result<Completion> FakeResourceAccess::copyToHost(
         return makeError(domain::contracts, ErrorCode::unsupported,
                          "源资源不能作为复制源");
     }
-    if (destination.domain() != domains::host) {
+    if (destination.descriptor().domain != domains::host) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "copyToHost 的目标必须位于 host 域");
     }
     ++transfers_;
     bytes_ += source.lease().descriptor().sizeInBytes;
-    return immediateCompletion();
+    return std::move(destination).publish(immediateCompletion());
 }
 
 void FakeInterop::allowNativeShare(ResourceDomainID source,

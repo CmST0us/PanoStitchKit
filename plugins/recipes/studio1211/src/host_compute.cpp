@@ -1,0 +1,186 @@
+#include "pano/recipes/studio1211/host_compute.hpp"
+
+#include <cstring>
+
+#include "pano/platforms/host/image16.hpp"
+
+namespace pano::recipes::studio1211 {
+namespace {
+
+// 这个 kernel 的输出必须是 BGRA8Unorm。`renderPanoRectCpuRemapBgra8` 复现的是
+// 产品的 `rectEisCpuMaskSamplingShader`，它的 MRT 就是这个格式；换一种格式不是
+// "同一个 kernel 的另一种输出"，是另一条数值链。
+bool isBgra8(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::bgra &&
+        descriptor.bitsPerSample == 8 && descriptor.hasAlpha;
+}
+
+// 两眼输入必须是 RGBA16Float。产品的 ordinary Main10 链在这里采的是 half 原图，
+// 不是 8 bit 代理——`pano_rect.hpp` 的抬头把这条写成了硬约束。
+bool isRgba16Float(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::float16 &&
+        descriptor.channels == ChannelOrder::rgba &&
+        descriptor.bitsPerSample == 16;
+}
+
+Result<platforms::host::Rgba16FloatSpan> asRgba16Float(
+    const MappedImageView& view) {
+    auto plane = view.plane(0U);
+    if (!plane) return std::move(plane).error();
+    platforms::host::Rgba16FloatSpan span;
+    span.data = reinterpret_cast<const std::uint16_t*>(plane.value().data);
+    span.width = plane.value().width;
+    span.height = plane.value().height;
+    // `Rgba16FloatSpan::rowStride` 的单位是**字节**，尽管 data 是 uint16*
+    // （`rowAt()` 里先转 uint8* 再加）。这里一度按元素数换算过，于是 16 宽的
+    // 图给出 64 而不是 128，validate() 当场判成"行跨度不足"。
+    span.rowStride = plane.value().rowStride;
+    auto ok = span.validate();
+    if (!ok) return std::move(ok).error();
+    return span;
+}
+
+}  // namespace
+
+bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
+    // 不认识的名字如实拒绝。**不要**去匹配前缀或忽略大小写：kernel 名是契约，
+    // 宽松匹配会让一个拼错的名字悄悄落到别的实现上。
+    if (request.kernel != kPanoRectKernel) return false;
+    if (request.imageInputCount != 2U) return false;
+    if (request.bufferInputCount != 1U) return false;
+    if (request.parameterBytes != sizeof(PanoRectKernelParameters)) {
+        return false;
+    }
+    if (!request.output.valid()) return false;
+    return isBgra8(request.output);
+}
+
+Result<ResourceLease> Studio1211HostCompute::submit(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, WritableLease output) {
+    if (!supports(request)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "host 配方 kernel 不支持这次请求：" + request.kernel);
+    }
+    // 数量由 provider 自己核对，不相信调用方——`media.hpp` 明写了这一条，
+    // 而且明写了对不上时不要按较短的那个截断。
+    if (images.size() != request.imageInputCount ||
+        buffers.size() != request.bufferInputCount ||
+        parameters.size() != request.parameterBytes) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "提交的输入数量与请求声明不一致");
+    }
+    if (!output.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "输出写租约无效");
+    }
+
+    PanoRectKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的输出尺寸与请求的输出描述不一致");
+    }
+    if (params.meshWidth == 0U || params.meshHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的网格尺寸不能为零");
+    }
+    if (params.eye != PanoRectEye::master && params.eye != PanoRectEye::slave) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的 eye 不是已定义的取值");
+    }
+
+    // 所有输入必须与本 provider 同域。跨域要先由 `ResourceInterop` 协商出一条
+    // 边并插入显式的 Transfer 节点——在这里"顺手读一下"就等于绕过预算与诊断。
+    for (const ImageSurface& image : images) {
+        if (!image.valid()) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "输入图像面无效");
+        }
+        if (image.domain() != domain_) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输入图像不在本 provider 的资源域上");
+        }
+        if (!isRgba16Float(image.descriptor())) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "PanoRect 的两眼输入必须是 RGBA16Float");
+        }
+    }
+    if (!buffers[0].valid() || buffers[0].domain() != domain_) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "remap 缓冲无效或不在本 provider 的资源域上");
+    }
+    if (output.descriptor().domain != domain_) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "输出不在本 provider 的资源域上");
+    }
+
+    // 缓冲长度必须正好覆盖输出像素数。**按元素数比，不按字节数比**：
+    // elementStride 与 sizeof(PanoRectCpuRemapPoint) 对不上时字节数可能仍然
+    // "够大"，而那种情况下逐元素读到的是错位的数据，不是越界。
+    const BufferDescriptor& remapDescriptor = buffers[0].descriptor();
+    if (remapDescriptor.elementStride != sizeof(PanoRectCpuRemapPoint)) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "remap 缓冲的元素跨度与 PanoRectCpuRemapPoint 不符");
+    }
+    const std::size_t expectedPoints =
+        static_cast<std::size_t>(params.outputWidth) * params.outputHeight;
+    if (remapDescriptor.elementCount() != expectedPoints) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "remap 缓冲的元素数与输出像素数不符");
+    }
+
+    auto masterView = access_->mapRead(images[0]);
+    if (!masterView) return std::move(masterView).error();
+    auto slaveView = access_->mapRead(images[1]);
+    if (!slaveView) return std::move(slaveView).error();
+    auto remapView = access_->mapReadBuffer(buffers[0]);
+    if (!remapView) return std::move(remapView).error();
+
+    auto master = asRgba16Float(*masterView.value());
+    if (!master) return std::move(master).error();
+    auto slave = asRgba16Float(*slaveView.value());
+    if (!slave) return std::move(slave).error();
+
+    PanoRectCpuRemap remap;
+    remap.output_width = params.outputWidth;
+    remap.output_height = params.outputHeight;
+    remap.mesh_width = params.meshWidth;
+    remap.mesh_height = params.meshHeight;
+    remap.points.resize(expectedPoints);
+    std::memcpy(remap.points.data(), remapView.value()->data(),
+                expectedPoints * sizeof(PanoRectCpuRemapPoint));
+
+    auto rendered =
+        renderPanoRectCpuRemapBgra8(master.value(), slave.value(), remap);
+    if (!rendered) return std::move(rendered).error();
+
+    // upper 对应 camera 1/slave，lower 对应 camera 0/master。这个对应关系写在
+    // `PanoRectBgra8Pair` 的注释里，反过来会让两眼互换而不报任何错。
+    const platforms::host::ImageBuffer& picked =
+        params.eye == PanoRectEye::slave ? rendered.value().upper
+                                         : rendered.value().lower;
+
+    auto target = access_->mapOutput(output, request.output);
+    if (!target) return std::move(target).error();
+    auto plane = target.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+
+    const std::size_t rowBytes = static_cast<std::size_t>(params.outputWidth) *
+        platforms::host::bytesPerPixel(request.output.sample,
+                                       request.output.channels);
+    for (std::uint32_t row = 0; row < params.outputHeight; ++row) {
+        std::memcpy(plane.value().data + row * plane.value().rowStride,
+                    picked.pixels.data() + row * picked.rowStride, rowBytes);
+    }
+
+    ++dispatches_;
+    // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
+    target.value().reset();
+    return std::move(output).publish(immediateCompletion());
+}
+
+}  // namespace pano::recipes::studio1211

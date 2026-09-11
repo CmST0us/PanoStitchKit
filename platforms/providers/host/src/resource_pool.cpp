@@ -71,7 +71,7 @@ Result<ResourceDescriptor> HostResourcePool::acquire(std::uint64_t byteSize,
     return descriptor;
 }
 
-Result<ImageSurface> HostResourcePool::allocateImage(
+Result<WritableLease> HostResourcePool::acquireImage(
     const ImageDescriptor& descriptor) {
     if (!descriptor.valid()) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -89,13 +89,10 @@ Result<ImageSurface> HostResourcePool::allocateImage(
         static_cast<std::uint64_t>(rowStride) * descriptor.height;
     auto resource = acquire(byteSize, rowStride, kHostAccess);
     if (!resource) return std::move(resource).error();
-    // 主机分配是同步的：默认构造的 Completion 就表示"无需等待"。
-    return ImageSurface{descriptor,
-                        ResourceLease{resource.value(), shared_from_this(),
-                                      Completion{}}};
+    return WritableLease{resource.value(), shared_from_this()};
 }
 
-Result<BufferSurface> HostResourcePool::allocateBuffer(
+Result<WritableLease> HostResourcePool::acquireBuffer(
     const BufferDescriptor& descriptor) {
     if (!descriptor.valid()) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -105,9 +102,7 @@ Result<BufferSurface> HostResourcePool::allocateBuffer(
     // 这样一块缓冲不会被当成同尺寸图像的空闲块复用过去。
     auto resource = acquire(descriptor.byteSize, 0U, kHostAccess);
     if (!resource) return std::move(resource).error();
-    return BufferSurface{descriptor,
-                         ResourceLease{resource.value(), shared_from_this(),
-                                       Completion{}}};
+    return WritableLease{resource.value(), shared_from_this()};
 }
 
 Result<std::span<std::uint8_t>> HostResourcePool::bytesFor(

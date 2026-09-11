@@ -26,9 +26,10 @@ public:
     bool supports(const ImageOperationRequest& request) const override {
         return request.operation == ImageOperation::copy;
     }
-    Result<Completion> submit(const ImageOperationRequest&, const ImageSurface&,
-                              WritableLease) override {
-        return immediateCompletion();
+    Result<ResourceLease> submit(const ImageOperationRequest&, const ImageSurface&,
+                                 WritableLease destination) override {
+        // 发布是 submit 的一部分：写租约进来，只读租约出去。
+        return std::move(destination).publish(immediateCompletion());
     }
 };
 
@@ -113,11 +114,11 @@ void testRegistryIsLocal() {
 class RefusingCompute : public ComputeProviding {
 public:
     bool supports(const ComputeRequest&) const override { return false; }
-    Result<Completion> submit(const ComputeRequest&,
-                              std::span<const ImageSurface>,
-                              std::span<const BufferSurface>,
-                              std::span<const std::byte>,
-                              WritableLease) override {
+    Result<ResourceLease> submit(const ComputeRequest&,
+                                 std::span<const ImageSurface>,
+                                 std::span<const BufferSurface>,
+                                 std::span<const std::byte>,
+                                 WritableLease) override {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "测试替身不执行 kernel");
     }
@@ -127,8 +128,8 @@ public:
 class RefusingInference : public InferenceProviding {
 public:
     bool supports(const InferenceRequest&) const override { return false; }
-    Result<Completion> submit(const InferenceRequest&, const ImageSurface&,
-                              WritableLease) override {
+    Result<ResourceLease> submit(const InferenceRequest&, const ImageSurface&,
+                                 WritableLease) override {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "测试替身不执行推理");
     }

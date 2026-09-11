@@ -87,20 +87,47 @@ public:
     // 仅在资源声明了 hostMappable 时成功。作用域即映射生存期。
     virtual Result<std::unique_ptr<MappedImageView>> mapRead(
         const ImageSurface& surface) = 0;
-    virtual Result<std::unique_ptr<MappedImageView>> mapWrite(
-        const ImageSurface& surface) = 0;
 
     // 缓冲的映射。与图像**分开声明**：一个域可以让缓冲可映射而纹理不可，
     // 反过来也成立。合并成一个方法就等于把这两件事绑成一个 bool，而这个文件
     // 的抬头正是在反对那件事。
     virtual Result<std::unique_ptr<MappedBufferView>> mapReadBuffer(
         const BufferSurface& surface) = 0;
-    virtual Result<std::unique_ptr<MappedBufferView>> mapWriteBuffer(
-        const BufferSurface& surface) = 0;
 
-    // 显式传输到主机内存。返回 Completion：拷贝完成前目标内容未定义。
-    virtual Result<Completion> copyToHost(const ImageSurface& source,
-                                          const ImageSurface& destination) = 0;
+    // ## 写入只有一条路：出示写租约
+    //
+    // 这里**没有** `mapWrite(const ImageSurface&)`。曾经有过，而它正是那个洞：
+    // `ImageSurface` 持有的 `ResourceLease` 可复制，一旦这份租约带着
+    // `deviceWrite`，同一块内存上就能同时存在任意多个写者——`resource.hpp` 说
+    // 「写权限不能同时属于两个人」，但只要写入口接受只读租约，这句话就没有任何
+    // 东西在执行。所以写入口只接受 `WritableLease`：它不可复制、只能移动。
+    //
+    // 代价是调用方多一步：申请写租约 → 映射 → 写 → `publish()` 换成只读租约。
+    // 这一步不是仪式——`publish()` 是唯一会剥掉 `deviceWrite` 的地方，走完它
+    // 之后那块内存才真的是只读的。
+
+    // 写租约的映射。**参数是写租约本身**，不是从它造出来的一份 ImageSurface。
+    //
+    // 这条是补出来的：`mapWrite` 要一个 `ImageSurface`，而 `ImageSurface` 持有
+    // 的是**只读**租约——provider 在 `submit()` 里拿到的却是 `WritableLease`，
+    // 两者之间此前没有任何通路。想从写租约造一份 ImageSurface 就等于同一块内存
+    // 上同时存在两个持有者，而 `WritableLease` 的全部意义正是排除这件事
+    // （`resource.hpp`：「写权限不能同时属于两个人」）。所以出口只能是这样：
+    // **出示写租约本身**，它不可复制、只能移动，因此调用方必须真的独占它。
+    //
+    // 与 `mapRead` 不同，这里**不检查 ready()**：就绪性描述的是"内容何时可读"，
+    // 而这块内存的内容正要由调用方产生。池只在一块的所有租约都消失之后才回收
+    // 它，所以写入方不会撞上别人的在途读取。
+    virtual Result<std::unique_ptr<MappedImageView>> mapOutput(
+        const WritableLease& lease, const ImageDescriptor& descriptor) = 0;
+    virtual Result<std::unique_ptr<MappedBufferView>> mapOutputBuffer(
+        const WritableLease& lease, const BufferDescriptor& descriptor) = 0;
+
+    // 显式传输到主机内存。目标同样是写租约，返回已发布的只读租约——
+    // 拷贝完成前目标内容未定义，所以"何时可读"只能由这一端给出。
+    virtual Result<ResourceLease> copyToHost(const ImageSurface& source,
+                                             const ImageDescriptor& descriptor,
+                                             WritableLease destination) = 0;
 };
 
 }  // namespace pano

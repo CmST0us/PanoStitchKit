@@ -23,14 +23,17 @@ public:
 
     Result<std::unique_ptr<MappedImageView>> mapRead(
         const ImageSurface& surface) override;
-    Result<std::unique_ptr<MappedImageView>> mapWrite(
-        const ImageSurface& surface) override;
     Result<std::unique_ptr<MappedBufferView>> mapReadBuffer(
         const BufferSurface& surface) override;
-    Result<std::unique_ptr<MappedBufferView>> mapWriteBuffer(
-        const BufferSurface& surface) override;
-    Result<Completion> copyToHost(const ImageSurface& source,
-                                  const ImageSurface& destination) override;
+    Result<std::unique_ptr<MappedImageView>> mapOutput(
+        const WritableLease& lease,
+        const ImageDescriptor& descriptor) override;
+    Result<std::unique_ptr<MappedBufferView>> mapOutputBuffer(
+        const WritableLease& lease,
+        const BufferDescriptor& descriptor) override;
+    Result<ResourceLease> copyToHost(const ImageSurface& source,
+                                     const ImageDescriptor& descriptor,
+                                     WritableLease destination) override;
 
     std::size_t hostTransferCount() const noexcept { return transfers_; }
     std::uint64_t hostTransferBytes() const noexcept { return bytes_; }
