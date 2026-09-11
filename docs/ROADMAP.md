@@ -480,6 +480,25 @@ Metal 的第二个 operation 是 **PanoRect**（`kernels/pano_rect.{hpp,cpp}`）
 两种采样方式各占一张纹理的检查与 7 条拒绝路径。反向验证两次——把 viewport 原点
 的负号去掉，8 处失败；把 upper/lower 两个 attachment 交换，12 处失败。
 
+Metal 的第三个 operation 是 **CPST Cylinder**（`kernels/cylinder.{hpp,cpp}`），
+着色器同样从那个 MSL blob 里机械切出：公共前导 + `panostitchkit_valid_uv` +
+第 64 行之后的柱面部分。与 GLES 侧的两处不同：Metal 用线性采样器直接采 float32
+查表纹理（GLES 手工插值），而且要额外上传一张**着色器用不到**的 mean_gray
+——`(void)mean_gray;` 写在着色器里，但它必须占住 texture 6，中间少一张会让后面
+每一张都错位，而错位不报错。
+
+对照（`tests/test_migration_metal_cylinder.cpp`）：5 组用例逐位相同（同样覆盖三种
+补偿参与组合），8 条拒绝路径。反向验证三次：交换两眼绑定顺序 → 5 处失败；去掉
+mean_gray 并把后续编号前移 → 3 处失败；**把 model UV 的 double 除法改成 float
+除法 → 0 处失败**。
+
+第三条不是覆盖漏洞。旧实现的注释说"换成 float 除法会差最后一位"，那句话对除法
+是错的——除法的双舍入无害（double 的 53 位 ≥ 2×24+2 = 50），穷举 1,250 万组零
+差异；两者真正分叉要到 2²⁴ 之外，而那时分叉的原因是 `size_t → float` 的转换本身
+已经舍入，不是除法。两个新 provider 都保留了 double 写法，但把理由改成了正确的
+那个：迁移期的规则是逐字搬运。详见
+[fp-contract 结论](validation/fp-contract-hypothesis.md)的末节。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

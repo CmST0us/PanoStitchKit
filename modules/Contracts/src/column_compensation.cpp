@@ -74,6 +74,17 @@ Status ColumnCompensationView::validate() const {
         if (Status ok = checkRow(alphas.master, width, "alpha.master"); !ok) return ok;
         if (Status ok = checkRow(alphas.slave, width, "alpha.slave"); !ok) return ok;
     }
+    // meanGray 是可选的：给了就得对，没给就当占位。
+    if (!meanGray.master.empty() || !meanGray.slave.empty()) {
+        if (Status ok = checkRow(meanGray.master, factorWidth, "meanGray.master");
+            !ok) {
+            return ok;
+        }
+        if (Status ok = checkRow(meanGray.slave, factorWidth, "meanGray.slave");
+            !ok) {
+            return ok;
+        }
+    }
     if (hasEdge()) {
         if (Status ok = checkFactors(edgeMaster, factorWidth, "edgeMaster"); !ok) {
             return ok;

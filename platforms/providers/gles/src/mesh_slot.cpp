@@ -79,7 +79,18 @@ Status GlesMeshSlot::upload(const WarpMeshView& mesh, bool withModelUv) {
         state_->release();
 
         // model UV 是 column/(W-1)、row/(H-1)。两个整数分母先各自转 double
-        // 再相除——与 Metal 侧逐语句一致，换成 float 除法会差最后一位。
+        // 再相除，与旧实现逐字一致。
+        //
+        // 但要说清：这一条**不是**承重的。反向验证时把它换成 float 除法，一个
+        // 用例都不失败——那是预期，不是覆盖漏洞。除法的双舍入是无害的：double
+        // 有 53 位有效，而 2×24+2 = 50 ≤ 53，因此对任意 float 操作数，
+        // `float(double(a)/double(b))` 恒等于 `float(a)/float(b)`。穷举
+        // 1,250 万组验证过，零差异。
+        //
+        // 两者真正会分叉的地方在 2²⁴ 之外——那时 `size_t → float` 的转换本身
+        // 就已经舍入了（16777217/16777219 两条路径不同）。网格尺寸离那里差好
+        // 几个数量级。保留 double 写法是因为迁移期的规则是逐字搬运，不是因为
+        // 它改变结果。详见 docs/validation/fp-contract-hypothesis.md 末节。
         std::vector<float> modelUv;
         if (withModelUv) {
             modelUv.resize(mesh.width * mesh.height * 2U);
