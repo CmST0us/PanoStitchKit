@@ -362,6 +362,124 @@ Result<platforms::host::Rgba16Buffer> blendRemapRgba16(
     return output;
 }
 
+Result<platforms::host::ImageBuffer> blendRemap(
+    const platforms::host::ImageSpan& master,
+    const platforms::host::ImageSpan& slave, const PanoramaRemap& remap,
+    const BlendOptions& blend) {
+    if (Status valid = master.validate(); !valid) return std::move(valid).error();
+    if (Status valid = slave.validate(); !valid) return std::move(valid).error();
+    if (master.descriptor.sample != slave.descriptor.sample ||
+        master.descriptor.channels != slave.descriptor.channels) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两眼的像素格式不同");
+    }
+    if (master.descriptor.width != remap.masterWidth ||
+        master.descriptor.height != remap.masterHeight ||
+        slave.descriptor.width != remap.slaveWidth ||
+        slave.descriptor.height != remap.slaveHeight) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两眼的尺寸与 remap 表记录的不一致");
+    }
+    if (Status valid = validateBlend(remap, blend); !valid) {
+        return std::move(valid).error();
+    }
+    const std::size_t channels = platforms::host::bytesPerPixel(
+        master.descriptor.sample, master.descriptor.channels);
+    if (master.descriptor.sample != SampleType::unorm8 || channels == 0U ||
+        channels > 4U) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "remap 的 8 位融合只支持交错的 unorm8");
+    }
+
+    ImageDescriptor outputDescriptor = master.descriptor;
+    outputDescriptor.width = remap.outputWidth;
+    outputDescriptor.height = remap.outputHeight;
+    auto allocated = platforms::host::ImageBuffer::allocate(outputDescriptor);
+    if (!allocated) return std::move(allocated).error();
+    platforms::host::ImageBuffer output = std::move(allocated).value();
+
+    const auto masterRow = [&](std::size_t y) { return master.row(y); };
+    const auto slaveRow = [&](std::size_t y) { return slave.row(y); };
+    for (std::size_t index = 0; index < remap.points.size(); ++index) {
+        const RemapPoint& point = remap.points[index];
+        const bool masterValid = (point.valid & kMasterValid) != 0U;
+        const bool slaveValid = (point.valid & kSlaveValid) != 0U;
+        std::uint8_t* destination = output.pixels.data() + index * channels;
+        if (!masterValid && !slaveValid) continue;
+
+        double masterSample[4]{};
+        double slaveSample[4]{};
+        if (masterValid) {
+            sampleClamped<std::uint8_t>(masterRow, remap.masterWidth,
+                                        remap.masterHeight, channels, point.masterX,
+                                        point.masterY, masterSample);
+        }
+        if (slaveValid) {
+            sampleClamped<std::uint8_t>(slaveRow, remap.slaveWidth,
+                                        remap.slaveHeight, channels, point.slaveX,
+                                        point.slaveY, slaveSample);
+        }
+
+        if (blend.mode == BlendMode::equalWeightsWithMask) {
+            const double slaveAlpha = slaveValid ? slaveSample[3] / 255.0 : 0.0;
+            const double masterAlpha = masterValid ? masterSample[3] / 255.0 : 0.0;
+            for (std::size_t channel = 0; channel < 3U && channel < channels;
+                 ++channel) {
+                destination[channel] = static_cast<std::uint8_t>(std::lround(std::clamp(
+                    0.5 * (slaveSample[channel] * blend.slaveGain * slaveAlpha +
+                           masterSample[channel] * blend.masterGain * masterAlpha),
+                    0.0, 255.0)));
+            }
+            if (channels == 4U) {
+                destination[3] = static_cast<std::uint8_t>(
+                    std::lround(std::clamp(slaveAlpha * masterAlpha * 255.0, 0.0,
+                                           255.0)));
+            }
+            continue;
+        }
+
+        double masterWeight = masterValid ? 1.0 : 0.0;
+        if (masterValid && slaveValid) {
+            const std::size_t x = index % remap.outputWidth;
+            const std::size_t y = index / remap.outputWidth;
+            switch (blend.mode) {
+                case BlendMode::novelLinear:
+                    if (!std::isfinite(point.masterWeight)) {
+                        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                                         "remap 表含非有限的融合权重");
+                    }
+                    masterWeight =
+                        std::clamp(static_cast<double>(point.masterWeight), 0.0, 1.0);
+                    break;
+                case BlendMode::novelLinearShrink:
+                    masterWeight = novelLinearShrinkMasterWeight(
+                        remap.slaveLastValidRow[x], remap.masterFirstValidRow[x],
+                        remap.outputHeight, y);
+                    break;
+                case BlendMode::seamLinear:
+                    masterWeight = seamLinearMasterWeight(
+                        remap.slaveLastValidRow[x], remap.masterFirstValidRow[x],
+                        blend.seamRow[x], remap.outputHeight, y);
+                    break;
+                case BlendMode::equalWeights:
+                    masterWeight = 0.5;
+                    break;
+                default:
+                    break;
+            }
+        }
+        const double slaveWeight = slaveValid ? 1.0 - masterWeight : 0.0;
+        for (std::size_t channel = 0; channel < 3U && channel < channels; ++channel) {
+            destination[channel] = static_cast<std::uint8_t>(std::lround(std::clamp(
+                masterSample[channel] * blend.masterGain * masterWeight +
+                    slaveSample[channel] * blend.slaveGain * slaveWeight,
+                0.0, 255.0)));
+        }
+        if (channels == 4U) destination[3] = 255U;
+    }
+    return output;
+}
+
 Matrix3 djiExtrinsicRotation(double pitchDegrees, double yawDegrees,
                             double rollDegrees) noexcept {
     const double pitch = pitchDegrees * kDegreesToRadians;

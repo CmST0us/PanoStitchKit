@@ -154,6 +154,18 @@ Result<platforms::host::Rgba16Buffer> blendRemapRgba16(
     const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap,
     const BlendOptions& blend);
 
+// 按权重把两眼合成一幅 RGBA8。与 RGBA16 那支逻辑逐字相同，只差元素类型与量化上限。
+//
+// **只做线性模式。** multiband 与 AI-color 不在这里实现——它们已经在
+// `multiband.hpp` 里，调用方用 `renderRemapViews()` warp 出两张图再交给那边即可。
+// 在这里再包一层会把"编排"与"算法"重新缝回一个函数，而那正是旧实现里
+// `applyPanoramaRemap` 变成三百行的原因。`tests/test_migration_panorama_remap.cpp`
+// 证明了这条组合路径与旧的融合实现逐字节相同。
+Result<platforms::host::ImageBuffer> blendRemap(
+    const platforms::host::ImageSpan& master,
+    const platforms::host::ImageSpan& slave, const PanoramaRemap& remap,
+    const BlendOptions& blend);
+
 Result<PanoramaRemap> buildPanoramaRemap(
     const DualLensCalibration& calibration, std::size_t masterWidth,
     std::size_t masterHeight, std::size_t slaveWidth, std::size_t slaveHeight,

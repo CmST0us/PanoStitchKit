@@ -287,8 +287,10 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；"
                        "全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与"
                        "两条 warp 入口与 RGBA16 的线性融合 → panorama_remap"
-                       "（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）。"
-                       "8 位融合（含 multiband）、拼接编排与 DJI "
+                       "（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；"
+                       "8 位的线性融合同样迁入，而 multiband / AI-color **不需要**"
+                       "在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合"
+                       "与旧实现逐字节相同（第三次同类验证）。拼接编排与 DJI "
                        "Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 "
                        "research/harness 两边）",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
