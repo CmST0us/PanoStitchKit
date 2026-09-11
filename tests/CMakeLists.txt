@@ -202,6 +202,8 @@ psk_test(migration_gpu_discovery cpp Pano::ProviderGles Pano::ProviderMetal)
 set_tests_properties(sdk.migration_gpu_discovery PROPERTIES LABELS "migration")
 target_compile_definitions(psk_test_migration_gpu_discovery
     PRIVATE PANO_TEST_HAS_GLES=1 PANO_TEST_HAS_METAL=1)
+psk_test(migration_rgba16_warp cpp Pano::HostProvider)
+set_tests_properties(sdk.migration_rgba16_warp PROPERTIES LABELS "migration")
 psk_test(migration_hevc_configuration cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_configuration PROPERTIES LABELS "migration")
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)
