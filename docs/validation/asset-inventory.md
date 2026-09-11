@@ -53,8 +53,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `oq101_main10_stitcher.cpp` | 1818 | ✓ | oq101_main10_stitcher |
-| `oq101_main10_stitcher.hpp` | 282 | ✓ | oq101_main10_stitcher |
+| `oq101_main10_stitcher.cpp` | 1818 | ✓ | migration_oq101_configuration, oq101_main10_stitcher |
+| `oq101_main10_stitcher.hpp` | 282 | ✓ | migration_oq101_configuration, oq101_main10_stitcher |
 
 ### modules/Runtime　`P1`　4 文件 / 500 行
 
@@ -158,8 +158,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `video_metadata.cpp` | 2249 | ✓ | migration_slice_sampling, migration_video_metadata |
-| `video_metadata.hpp` | 202 | ✓ | migration_slice_sampling, migration_video_metadata |
+| `video_metadata.cpp` | 2249 | ✓ | migration_oq101_configuration, migration_slice_sampling, migration_video_metadata |
+| `video_metadata.hpp` | 202 | ✓ | migration_oq101_configuration, migration_slice_sampling, migration_video_metadata |
 | `dji_studio_resources.cpp` | 160 | ✓ | — |
 | `dji_studio_resources.hpp` | 45 | ✓ | — |
 | `configuration_generation.hpp` | 41 | ✓ | — |
@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 54 |
-| 部分迁移 | 13 |
+| 部分迁移 | 14 |
 | 待迁移 | 91 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 30,009 |
@@ -418,8 +418,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 剩余行数的去向 | 行数 | 说明 |
 | --- | ---: | --- |
 | 按决定保留到 P5 | 11,030 | 见下表，每条都指向 ROADMAP 里的决定 |
-| 大文件的剩余部分 | 10,338 | 已迁走一部分，剩下的仍要迁 |
-| 尚未开始 | 8,641 | |
+| 大文件的剩余部分 | 12,156 | 已迁走一部分，剩下的仍要迁 |
+| 尚未开始 | 6,823 | |
 
 ### 按决定保留到 P5
 
@@ -509,6 +509,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/math.cpp` | 四元数的基本运算与 slerp、矩阵↔四元数、DJI 外参旋转→ modules/Core + plugins/recipes/studio1211/quaternion_slerp；DJI 版的向量旋转（先归一化、对角线写作 1-2yy-2zz）与 Core 的 Quaternion::rotate() **不逐位相同**，已单列为 rotateDjiCompatible 并在 ViewHold 与 EIS 两处换过去。viewHoldCorrection 产品路径上没有调用方，不迁 |
 | `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；PanoRect、CPST Cylinder 与原生帧桥接（按像素格式参数化的有界池 + staging 搬运，BGRA8Unorm 与 RGBA16Float 共用一份）已迁入。融合的 CpstCylinder+GlobalRotation **不需要**第三条代码路径：串接两个已迁 kernel 的输出与它逐位相同（见 tests/test_migration_metal_fused.cpp），补上的只是 transfer.hpp 里的读回入口。**剩下的只有会话外观本身**——含池容量 {3,4} 的策略、缓存裁剪与传输计数，属于组合层。（此前这条写的『补偿与统计各 stage、AI 重采样待迁』是错的：metal_gpu.cpp 里没有这些，AI 重采样在 pis_flow_ai_resample.mm） |
 | `src/metal_p010.mm` | P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ platforms/providers/metal/kernels/p010_convert；provider 也因此补上了 compute dispatch（此前三个已迁 kernel 都是 render pipeline）。会话外观、CVMetalTextureCache 的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧互操作那一片，是切片边界 |
+| `src/oq101_main10_stitcher.cpp` | 几何解析（选项 × 素材事实 → 十四个固定尺寸，以及那一串互相咬合的拒绝条件）→ plugins/recipes/studio1211/oq101_configuration，元数据由调用方先取出来，配方不认识 MP4。对照只比**接受/拒绝**（旧的 resolveInitialization 是文件私有的，用公开 initialize() 当 oracle，它先解析配置后加载资源）；派生尺寸用咬合性质钉，底下的 seam 几何已有 38880 组逐位对照——这是写明的缺口。会话状态机与三条 processFrame 待迁，它们要落在应用层组合（Kit 的 Context/Session） |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 | `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口与 RGBA16 的线性融合 → panorama_remap（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；8 位的线性融合同样迁入，而 multiband / AI-color **不需要**在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合与旧实现逐字节相同（第三次同类验证）；warp 之后的融合（8/16 位五种线性模式）与它的标量增益 → warped_blend，边界改由实际 alpha 扫描给出，与 remap 表的那条分开——补偿与光流会在 warp 之后改写 alpha，两者此后不再一致，multiband 再次由组合覆盖（第四次同类验证）；拼接编排（simpleStitchSeams 的五步顺序、从鱼眼原图的全程入口、按格式分叉的便捷入口与 RGBA16 那条）→ stitch，曝光增益场的整条链 → exposure_field::computeExposureGainField——两者都只有编排没有算法，对照钉的是**顺序**；产品配置解析（两条 selector、设备类型、并行开关）与 seam 几何 → studio_dispatch，38880 组几何穷举逐位相同；光流对齐的拼接编排（seam 入口与从鱼眼原图的全程入口，含 seam 带的截取与回填）→ flow_stitch，融合模式的路由 blendWarpedByMode 落在stitch；AI 光流那一族（core/cap 的两级舍入、动态接缝的两次坐标搬运、cap 的固定回填方向）→ ai_stitch；顶层的产品级分派 → studio_stitch（1280 组配置逐一比较接受/拒绝，走通的 508 组再逐字节对照；高精度那条链按接口注入，它本身还没迁）；ViewHold 的构造（panoramaToImu 的乘法顺序与 DJI 版归一化、矩阵→四元数的四条分支、扫描方向判定）→ view_hold_builder + quaternion_slerp。旧实现的五个入口里四个是转发壳，迁过来只留两对——容器解析留在调用方，配方不认识 DNG 也不认识 MP4 |
