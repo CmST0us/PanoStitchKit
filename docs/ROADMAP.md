@@ -317,14 +317,28 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 #### DMA-BUF 互操作独立成模块
 
-`platforms/interop/dmabuf-egl/` 承接 `DmaBufImage`、`Completion` 与身份判定。
-它**只描述布局与所有权**，不导入、不映射、不执行 GPU 操作——导入是各 provider
-的 adapter 的事，而能不能导入必须由两端逐边协商，不能凭"都是 GPU"推断。因此这个
-target 不链接 EGL，在任何平台都能编译。
+`platforms/interop/dmabuf-egl/` 承接 `DmaBufImage`、`Completion`、身份判定，
+以及**分配身份**（`allocation.hpp`）。它只描述布局与所有权，不导入、不映射、
+不执行 GPU 操作——导入是各 provider 的 adapter 的事，而能不能导入必须由两端逐边
+协商，不能凭"都是 GPU"推断。因此这个 target 不链接 EGL，在任何平台都能编译。
+
+**两种"相同"必须分开**，这是这一层最容易出错的地方：
+
+| 判据 | 回答的问题 | 比什么 |
+| --- | --- | --- |
+| `sameIdentity` | 这两个描述指的是同一次借用吗 | lease + fd + 全部描述字段 |
+| `sameAllocation` | 这两个 fd 指向同一块内核分配吗 | `fstat` 的五项 |
+| `sameLayout` | 布局是否相同 | 九个几何字段，**不看** fd 与 lease |
+
+两者都需要，因为 fd 的**数值**会被回收：只比 fd 会把两块不同的缓冲认成同一块；
+只比 lease 会把同一块分配经两次 dup 得到的两个 fd 认成两块。缓存想跨帧留住一张
+导入好的纹理时，必须自己 `dup` 一份 fd 并按**分配身份**匹配——按 lease 匹配会让
+缓存把分配器的缓冲一直钉住不放。`RetainedAllocation::retain()` 在 dup 之后会**再
+取一次身份**并比对：fd 在这两步之间被换掉的话，缓存会记住一个与它实际持有的分配
+不符的身份，此后每一次匹配都是错的，而且错得沉默。
 
 这一层的两件事各自会以**静默**的方式出错：布局校验放松一点，导入时就会读到分配
-之外的内存；身份判定少比一项，缓存就会交出一张装着别人内容的纹理。`fd` 的数值
-会被回收，所以身份必须同时比分配地址、共享所有权，以及每一个参与导入的描述字段。
+之外的内存；身份判定少比一项，缓存就会交出一张装着别人内容的纹理。
 
 对照（`tests/test_migration_dmabuf_image.cpp`，两平台都跑）：3000 组随机布局
 （接受 342 / 拒绝 2658）与 1197 组身份判定（相同 399 / 不同 798）判断全部一致。

@@ -17,6 +17,10 @@
 #include "panostitchkit/dma_buf_image.hpp"
 #include "internal/dma_buf_identity.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "pano/interop/dmabuf/allocation.hpp"
 #include "pano/interop/dmabuf/image.hpp"
 
 namespace {
@@ -223,6 +227,42 @@ int main() {
             pano::interop::dmabuf::sameIdentity(a.migrated, b.migrated);
         check(legacySame == migratedSame, "不同 lease 的判断一致");
         check(!legacySame, "描述相同但 lease 不同被判成两块");
+    }
+
+    // 分配身份与布局比较：旧实现把这两个判据藏在 GLES 后端的私有静态函数里，
+    // 无法从外部调用，所以这里只能核对新实现的**语义**与旧代码写的一致——
+    // 逐字段比较 fstat 的五项，以及布局的九项。两者的字段列表就是那段代码。
+    {
+        const char* path = "/tmp/pano_dmabuf_migration_probe";
+        const int fd = ::open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+        if (fd >= 0) {
+            ::write(fd, "0123456789", 10);
+            auto identity = pano::interop::dmabuf::allocationIdentity(fd);
+            check(identity.operator bool(), "取到了分配身份");
+            if (identity) {
+                const int duplicated = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+                if (duplicated >= 0) {
+                    auto other = pano::interop::dmabuf::allocationIdentity(duplicated);
+                    check(other.operator bool() &&
+                              pano::interop::dmabuf::sameAllocation(identity.value(),
+                                                                    other.value()),
+                          "dup 的 fd 指向同一块分配");
+                    ::close(duplicated);
+                }
+            }
+            ::close(fd);
+            ::unlink(path);
+        }
+        // 布局比较必须与身份比较分开：前者不看 fd 与 lease。旧的 sameDmaLayout
+        // 正是这样，缓存据此在"同一块分配、同一布局"时复用纹理。
+        Pair a = makePair(rng, lease);
+        Pair b = a;
+        b.migrated.lease = makeLease();
+        b.migrated.fd += 1;
+        check(pano::interop::dmabuf::sameLayout(a.migrated, b.migrated),
+              "布局比较不看 fd 与 lease");
+        check(!pano::interop::dmabuf::sameIdentity(a.migrated, b.migrated),
+              "身份比较看 fd 与 lease");
     }
 
     if (failures == 0) {

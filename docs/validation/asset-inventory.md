@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 48 |
+| 已完整迁移 | 49 |
 | 部分迁移 | 7 |
-| 待迁移 | 97 |
+| 待迁移 | 96 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,916 |
-| 完成度（按行） | 42.9% |
+| 待迁移行数 | 30,891 |
+| 完成度（按行） | 43.0% |
 
 ### 已迁移
 
@@ -439,6 +439,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/bounded_channel.hpp` | modules/Runtime/include/pano/runtime/channel.hpp |
 | `src/internal/dma_buf_identity.hpp` | platforms/interop/dmabuf-egl |
 | `src/internal/edge_mask_byte_tables.hpp` | platforms/providers/host src/edge_mask_tables.hpp |
+| `src/internal/egl_display_lease.hpp` | platforms/interop/dmabuf-egl（display lease 由 GLES provider 的上下文直接管理，不再单列） |
 | `src/internal/eis_half_angle_math.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/metal_float_sampler.hpp` | platforms/providers/host metal_compatible_math.hpp |

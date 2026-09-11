@@ -12,6 +12,10 @@
 #include <memory>
 #include <string>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "pano/interop/dmabuf/allocation.hpp"
 #include "pano/interop/dmabuf/image.hpp"
 
 namespace {
@@ -172,12 +176,90 @@ void testIdentity() {
     check(!sameIdentity(noLease, noLease), "两个都没有 lease 时也不相同");
 }
 
+void testAllocation() {
+    std::printf("分配身份\n");
+    check(!allocationIdentity(-1), "无效 fd 取不到身份");
+
+    // 用一个真实的临时文件当分配：fstat 的身份语义与 DMA-BUF 的一致，
+    // 而这一层的逻辑本来就只依赖 fstat。
+    const char* path = "/tmp/pano_dmabuf_allocation_probe";
+    const int fd = ::open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        check(false, "无法建立探测文件");
+        return;
+    }
+    ::write(fd, "0123456789", 10);
+    auto identity = allocationIdentity(fd);
+    check(identity.operator bool(), "取到了分配身份");
+    if (!identity) { ::close(fd); ::unlink(path); return; }
+
+    check(sameAllocation(identity.value(), identity.value()), "身份与自身相同");
+
+    // dup 出来的 fd 指向**同一块**分配：数值不同，身份相同。这正是只比 fd
+    // 会出错的地方。
+    const int duplicated = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    check(duplicated >= 0 && duplicated != fd, "dup 出了另一个 fd");
+    if (duplicated >= 0) {
+        auto other = allocationIdentity(duplicated);
+        check(other.operator bool() &&
+                  sameAllocation(identity.value(), other.value()),
+              "dup 出来的 fd 指向同一块分配");
+        ::close(duplicated);
+    }
+
+    // 另一个文件是另一块分配。
+    const char* otherPath = "/tmp/pano_dmabuf_allocation_probe2";
+    const int otherFd = ::open(otherPath, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (otherFd >= 0) {
+        ::write(otherFd, "0123456789", 10);
+        auto second = allocationIdentity(otherFd);
+        check(second.operator bool() &&
+                  !sameAllocation(identity.value(), second.value()),
+              "另一个文件是另一块分配");
+        ::close(otherFd);
+        ::unlink(otherPath);
+    }
+
+    // RetainedAllocation 自己 dup 一份并核对身份。
+    {
+        auto retained = RetainedAllocation::retain(fd, identity.value());
+        check(retained.operator bool(), "保留分配成功");
+        if (retained) {
+            check(retained.value().valid() && retained.value().fd() != fd,
+                  "保留的是另一个 fd");
+            check(sameAllocation(retained.value().identity(), identity.value()),
+                  "保留下来的身份与原来的一致");
+        }
+    }
+    // 期望身份对不上时必须拒绝——否则缓存会记住一个与它实际持有的分配不符的
+    // 身份，此后每一次匹配都是错的。
+    {
+        struct stat wrong = identity.value();
+        wrong.st_ino += 1;
+        check(!RetainedAllocation::retain(fd, wrong), "身份对不上时拒绝保留");
+    }
+    ::close(fd);
+    ::unlink(path);
+
+    std::printf("布局比较\n");
+    Image a = makeLinear(PixelFormat::rgba8, 64, 32);
+    Image b = a;
+    b.lease = makeLease();   // 另一个 lease
+    b.fd = a.fd + 1;         // 另一个 fd
+    check(sameLayout(a, b), "布局比较不看 fd 与 lease");
+    check(!sameIdentity(a, b), "但身份比较看");
+    Image c = a;
+    c.width += 2;
+    check(!sameLayout(a, c), "布局不同则布局比较为假");
+}
+
 }  // namespace
 
 int main() {
     testLinear();
     testAfbc();
     testIdentity();
+    testAllocation();
     std::printf("\n%s\n", failures == 0 ? "全部通过" : "有失败项");
     return failures == 0 ? 0 : 1;
 }

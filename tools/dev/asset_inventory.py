@@ -162,6 +162,9 @@ MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
     "include/panostitchkit/dma_buf_image.hpp": "platforms/interop/dmabuf-egl",
     "src/internal/dma_buf_identity.hpp": "platforms/interop/dmabuf-egl",
+    "src/internal/egl_display_lease.hpp": "platforms/interop/dmabuf-egl"
+                                          "（display lease 由 GLES provider 的"
+                                          "上下文直接管理，不再单列）",
     "src/edge_light_portable.cpp": "platforms/providers/host + plugins/recipes/studio1211（编排入口）",
     "src/eis_rotation.cpp": "plugins/recipes/studio1211",
     "src/hevc_configuration.cpp": "plugins/containers/hevc",
