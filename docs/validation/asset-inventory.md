@@ -14,7 +14,7 @@
 | 受清点文件 | 255 |
 | 合计行数 | 78,120 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 78 |
+| 有测试引用 | 80 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -133,13 +133,13 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `mpp_video_decoder.cpp` | 186 | ✓ | — |
+| `mpp_video_decoder.cpp` | 186 | ✓ | migration_mpp_decoder |
 | `mpp_video_encoder.cpp` | 168 | ✓ | — |
 | `rga_video.cpp` | 65 | ✓ | — |
 | `mpp_video_encoder.hpp` | 51 | ✓ | — |
 | `mpp_p010_pool.hpp` | 47 | ✓ | — |
 | `mpp_p010.hpp` | 45 | ✓ | — |
-| `mpp_video_decoder.hpp` | 32 | ✓ | — |
+| `mpp_video_decoder.hpp` | 32 | ✓ | migration_mpp_decoder |
 | `rga_video.hpp` | 10 | ✓ | — |
 
 ### platforms/providers/{cuda,vaapi}　`P3.5`　7 文件 / 2,500 行
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 52 |
+| 已完整迁移 | 53 |
 | 部分迁移 | 7 |
-| 待迁移 | 93 |
+| 待迁移 | 92 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,504 |
-| 完成度（按行） | 43.7% |
+| 待迁移行数 | 30,318 |
+| 完成度（按行） | 44.1% |
 
 ### 已迁移
 
@@ -448,6 +448,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/mpp_p010.hpp` | platforms/providers/rockchip-mpp |
 | `src/internal/nn_fixed16.hpp` | platforms/providers/host ordinary_fixed16.hpp |
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
+| `src/mpp_video_decoder.cpp` | platforms/providers/rockchip-mpp |
 | `src/mps_gaussian_portable.cpp` | platforms/providers/host/src/gaussian_blur.cpp |
 | `src/multiband.cpp` | plugins/recipes/studio1211/src/multiband.cpp |
 | `src/nn_color.cpp` | plugins/recipes/studio1211/src/nn_color.cpp |
@@ -530,7 +531,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/math.cpp` — 211 行 → modules/Core
 - `src/internal/ordinary_gles_session.hpp` — 204 行 → unclassified
 - `src/internal/apple_objc_runtime.hpp` — 187 行 → unclassified
-- `src/mpp_video_decoder.cpp` — 186 行 → platforms/providers/rockchip-{mpp,rga}
 - `src/compensation_gains.cpp` — 176 行 → plugins/recipes/studio1211/photometric
 - `src/high_precision_flow_coreml.mm` — 175 行 → plugins/recipes/studio1211-highprecision
 - `src/internal/gles_ordinary_statistics.hpp` — 169 行 → platforms/providers/opengl
@@ -539,4 +539,5 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/pis_flow_ai_fixed16.cpp` — 163 行 → plugins/recipes/studio1211
 - `src/dji_studio_resources.cpp` — 160 行 → plugins/cameras/dji
 - `src/internal/gles_edge_statistics.hpp` — 160 行 → platforms/providers/opengl
-- …… 另有 102 个文件
+- `src/metal_p010_stub.cpp` — 154 行 → platforms/providers/metal
+- …… 另有 100 个文件

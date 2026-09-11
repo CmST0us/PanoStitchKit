@@ -162,6 +162,7 @@ MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
     "src/hevc_annexb.cpp": "plugins/containers/hevc",
     "src/internal/mpp_p010.hpp": "platforms/providers/rockchip-mpp",
+    "src/mpp_video_decoder.cpp": "platforms/providers/rockchip-mpp",
     "src/hevc_annexb.hpp": "plugins/containers/hevc",
     "src/rga_video.cpp": "platforms/interop/dmabuf-egl + platforms/providers/rockchip-rga",
     "include/panostitchkit/dma_buf_image.hpp": "platforms/interop/dmabuf-egl",

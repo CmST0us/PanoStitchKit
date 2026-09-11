@@ -563,12 +563,13 @@ void testDmaBufAfbcAndCache(GlesContext& context) {
     //
     //   modifier 低位 0x41 → 0x42      被拒绝 ✓
     //   pitch 去掉 3/2 的换算            被拒绝 ✓
-    //   宽高改用可见尺寸而非存储尺寸        **照样接受** ✗
+    //   宽高改用可见尺寸而非存储尺寸        照样接受 ——这一层测不出来
     //
-    // 最后一条是已知的覆盖缺口：Mali 不校验 AFBC 的宽高是否块对齐，而这里的
-    // 字节是随机的，错位与否看不出来。要钉住它需要一块**真正的** AFBC 缓冲
-    // （MPP 解码器或 RGA 产出），那是 P3 的 Rockchip provider 的事。
-    // 在那之前，"AFBC 必须用存储尺寸"是一条**未验证**的主张。
+    // 最后一条不是这一层的缺口，而是这一层的**能力边界**：Mali 不校验 AFBC 的
+    // 宽高是否块对齐，而这里的字节是随机的，错位与否看不出来。它由
+    // `tests/test_afbc_import_alignment.cpp` 用 MPP 解出来的真实 AFBC 帧钉住
+    // ——那里把同一帧的 host P010 当参考，用对存储尺寸时平均误差 0.5，改成
+    // 可见尺寸后 38。
     auto afbc = dmabuf::allocateFromHeap(kProbeWidth, kProbeHeight,
                                          dmabuf::PixelFormat::afbcYuv420_10bit);
     if (!afbc) {

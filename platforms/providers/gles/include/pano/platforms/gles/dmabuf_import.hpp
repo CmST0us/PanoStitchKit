@@ -17,11 +17,15 @@
 //               偏移零、EGL pitch 是 `strideBytes * 3 / 2`，而且宽高要用
 //               **存储**尺寸而非可见尺寸。按线性解读会得到一张错位的图。
 //
-//               前两项（modifier、pitch）经反向验证确认由驱动校验：填错就被
-//               拒绝。最后一项**没有覆盖**——Mali 会接受可见尺寸，而测试用的
-//               AFBC 字节是随机的，错位看不出来。要钉住它需要一块真正的 AFBC
-//               缓冲，见 tests/test_context.cpp 里 testDmaBufAfbcAndCache 的
-//               说明。
+//               modifier 与 pitch 由驱动校验：填错就被拒绝。**宽高不是**——
+//               Mali 照收可见尺寸，只是采样出来错位。这一条靠
+//               `tests/test_afbc_import_alignment.cpp` 钉住：拿 MPP 解出来的
+//               真实 AFBC 帧与同一帧的 host P010 比，用对存储尺寸时平均误差
+//               0.5，改成可见尺寸后变成 38。
+//
+//               另注意：EGL 图像覆盖的是**整块存储**，`cropLeft` / `cropTop`
+//               没有告诉驱动。采样方必须自己把可见矩形的原点加进 uv——
+//               这份素材的 cropTop 是 4，忽略它就整体错 4 行。
 //
 // YUV 的颜色与范围提示固定为 BT.709 limited——这是产品的约定，不是可调项，
 // 所以它不出现在参数里。
