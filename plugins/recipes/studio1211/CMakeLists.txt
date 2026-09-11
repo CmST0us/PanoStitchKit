@@ -7,6 +7,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/flow_stitch.cpp
     src/stitch.cpp
     src/studio_dispatch.cpp
+    src/studio_stitch.cpp
     src/warped_blend.cpp
     src/quaternion_slerp.cpp
     src/view_hold.cpp
