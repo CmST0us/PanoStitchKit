@@ -1,5 +1,7 @@
 #include "pano/platforms/host/resource_pool.hpp"
 
+#include <string>
+
 #include <algorithm>
 #include <utility>
 
@@ -107,6 +109,9 @@ Result<WritableLease> HostResourcePool::acquireBuffer(
 
 Result<std::span<std::uint8_t>> HostResourcePool::bytesFor(
     const ResourceDescriptor& resource) {
+    if (Status ok = requireOwnDomain(resource); !ok) {
+        return std::move(ok).error();
+    }
     std::lock_guard<std::mutex> guard(mutex_);
     const auto found = blocks_.find(resource.allocation.value());
     if (found == blocks_.end() || !found->second.inUse) {
@@ -124,6 +129,9 @@ Result<std::span<std::uint8_t>> HostResourcePool::bytesFor(
 
 Result<std::span<const std::uint8_t>> HostResourcePool::bytesFor(
     const ResourceDescriptor& resource) const {
+    if (Status ok = requireOwnDomain(resource); !ok) {
+        return std::move(ok).error();
+    }
     std::lock_guard<std::mutex> guard(mutex_);
     const auto found = blocks_.find(resource.allocation.value());
     if (found == blocks_.end() || !found->second.inUse) {
@@ -137,8 +145,25 @@ Result<std::span<const std::uint8_t>> HostResourcePool::bytesFor(
     return std::span<const std::uint8_t>{found->second.bytes};
 }
 
+// 别的域的描述符必须被拒绝。
+//
+// **`AllocationID` 只在域内唯一。** 两个池都从 1 开始发号，所以一个 Metal
+// 域的 allocation 1 拿到这里来查会**命中主机池的 block 1**——代次也可能恰好
+// 相同。那不会报错，会读到完全无关的另一块内存。
+Status HostResourcePool::requireOwnDomain(const ResourceDescriptor& resource) {
+    if (resource.domain != domains::host) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "这个描述符不属于主机域")
+            .with("domain", std::string{resource.domain.name()});
+    }
+    return success();
+}
+
 Result<std::size_t> HostResourcePool::rowStrideFor(
     const ResourceDescriptor& resource) const {
+    if (Status ok = requireOwnDomain(resource); !ok) {
+        return std::move(ok).error();
+    }
     std::lock_guard<std::mutex> guard(mutex_);
     const auto found = blocks_.find(resource.allocation.value());
     if (found == blocks_.end() || !found->second.inUse ||

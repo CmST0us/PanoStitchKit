@@ -87,6 +87,8 @@ private:
 
     Result<ResourceDescriptor> acquire(std::uint64_t byteSize,
                                        std::size_t rowStride, Access access);
+    // 描述符必须属于本域。AllocationID 只在域内唯一——两个池都从 1 发号。
+    static Status requireOwnDomain(const ResourceDescriptor& resource);
 
     mutable std::mutex mutex_;
     std::unordered_map<std::uint64_t, Block> blocks_;
