@@ -324,6 +324,38 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 2. 保留已部署的显式画质选择：Linux 默认 seam 960 是**显式质量选项**，不能通过 "automatic" 偷偷启用；Main 8-bit 输出与 AAC 包透传保持现有能力（见 D-4）。
 3. 负面路径验收：关闭 RGA、禁止 host transfer、无 DMA-BUF、跨 GPU 资源域四种情况各有明确结果（合法替代 / 准确拒绝），不是崩溃或静默降级。
 
+#### P3-a · GLES provider 的共用底座（进行中）
+
+`gpu_compute_gles.cpp` 是 3,342 行的单个 `GlesComputeBackend`，display、
+上下文、十几个 program 和全部渲染操作都在里面——加一个 operation 就要动那个类。
+拆法与 Metal provider 一致：**先把每个 kernel 包都需要、但没有一个 kernel 包
+应该拥有的那部分抽出来**，operation 之后才能一个一个搬。
+
+已完成（`platforms/providers/gles/`）：
+
+| 件 | 内容 |
+| --- | --- |
+| `gl_types.hpp` | 手写的 EGL/GLES 类型与常量，**不包含任何 Khronos 头** |
+| `gl_api.{hpp,cpp}` | dlopen + dlsym 解析的 60 个入口；任一缺失整体回滚 |
+| `gl_conformance.cpp` | 在有真实头文件的平台上，用 static_assert 锁住全部类型、常量与**60 条函数签名** |
+| `context.{hpp,cpp}` | display 三级回退、ES 3.1 上下文、设备信息、program 缓存 |
+
+两个设计决定：
+
+1. **公开头不引入 Khronos 头**。provider 因此能在 macOS 上编译，"这台机器上
+   没有 GLES" 是一个可以返回的结果，而不是配置期找不到头文件。代价是类型要
+   手写一遍，而手写错了是**静默的 ABI 错误**——参数宽度差一位，调用照样链接、
+   照样运行、结果是垃圾。所以 `gl_conformance.cpp` 把每一条都对照真实原型锁死；
+   这道锁已经反向验证过：故意改错一个常量、改错一个签名，两次都编译失败。
+2. **同名不同源的 program 被拒绝**，而不是静默返回缓存里那个。名字撞了的时候，
+   静默复用会让调用方拿到一个完全不相干的 program，错误出现在很远的地方。
+
+板子实测：`renderer=Mali-G610 (Panfrost)`、`OpenGL ES 3.1 Mesa 25.2.8`，
+34 条契约检查全过；macOS 上正确返回 unsupported 并按跳过记录。
+
+接下来按 operation 逐个搬 `globalRotation` / `cpstCylinder` / `panoRectRows`
+等十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
