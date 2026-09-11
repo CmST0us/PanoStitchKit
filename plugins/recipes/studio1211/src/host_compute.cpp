@@ -44,16 +44,24 @@ Result<platforms::host::Rgba16FloatSpan> asRgba16Float(
 }  // namespace
 
 bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
+    if (!request.output.valid()) return false;
     // 不认识的名字如实拒绝。**不要**去匹配前缀或忽略大小写：kernel 名是契约，
     // 宽松匹配会让一个拼错的名字悄悄落到别的实现上。
-    if (request.kernel != kPanoRectKernel) return false;
-    if (request.imageInputCount != 2U) return false;
-    if (request.bufferInputCount != 1U) return false;
-    if (request.parameterBytes != sizeof(PanoRectKernelParameters)) {
-        return false;
+    if (request.kernel == kPanoRectKernel) {
+        return request.imageInputCount == 2U &&
+            request.bufferInputCount == 1U &&
+            request.parameterBytes == sizeof(PanoRectKernelParameters) &&
+            isBgra8(request.output);
     }
-    if (!request.output.valid()) return false;
-    return isBgra8(request.output);
+    if (request.kernel == kCylinderKernel) {
+        // 三张图：slave 原图、master 原图、AI 拼好的 seam。两块缓冲：网格的
+        // master / slave texcoord 表。
+        return request.imageInputCount == 3U &&
+            request.bufferInputCount == 2U &&
+            request.parameterBytes == sizeof(CylinderKernelParameters) &&
+            isRgba16Float(request.output);
+    }
+    return false;
 }
 
 Result<ResourceLease> Studio1211HostCompute::submit(
@@ -76,7 +84,41 @@ Result<ResourceLease> Studio1211HostCompute::submit(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "输出写租约无效");
     }
+    // 所有输入必须与本 provider 同域。跨域要先由 `ResourceInterop` 协商出一条
+    // 边并插入显式的 Transfer 节点——在这里"顺手读一下"就等于绕过预算与诊断。
+    for (const ImageSurface& image : images) {
+        if (!image.valid()) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "输入图像面无效");
+        }
+        if (image.domain() != domain_) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输入图像不在本 provider 的资源域上");
+        }
+    }
+    for (const BufferSurface& buffer : buffers) {
+        if (!buffer.valid() || buffer.domain() != domain_) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "输入缓冲无效或不在本 provider 的资源域上");
+        }
+    }
+    if (output.descriptor().domain != domain_) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "输出不在本 provider 的资源域上");
+    }
 
+    if (request.kernel == kCylinderKernel) {
+        return submitCylinder(request, images, buffers, parameters,
+                              std::move(output));
+    }
+    return submitPanoRect(request, images, buffers, parameters,
+                          std::move(output));
+}
+
+Result<ResourceLease> Studio1211HostCompute::submitPanoRect(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, WritableLease output) {
     PanoRectKernelParameters params{};
     std::memcpy(&params, parameters.data(), sizeof(params));
     if (params.outputWidth != request.output.width ||
@@ -93,29 +135,11 @@ Result<ResourceLease> Studio1211HostCompute::submit(
                          "参数块里的 eye 不是已定义的取值");
     }
 
-    // 所有输入必须与本 provider 同域。跨域要先由 `ResourceInterop` 协商出一条
-    // 边并插入显式的 Transfer 节点——在这里"顺手读一下"就等于绕过预算与诊断。
     for (const ImageSurface& image : images) {
-        if (!image.valid()) {
-            return makeError(domain::platform, ErrorCode::invalidArgument,
-                             "输入图像面无效");
-        }
-        if (image.domain() != domain_) {
-            return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                             "输入图像不在本 provider 的资源域上");
-        }
         if (!isRgba16Float(image.descriptor())) {
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
                              "PanoRect 的两眼输入必须是 RGBA16Float");
         }
-    }
-    if (!buffers[0].valid() || buffers[0].domain() != domain_) {
-        return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "remap 缓冲无效或不在本 provider 的资源域上");
-    }
-    if (output.descriptor().domain != domain_) {
-        return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "输出不在本 provider 的资源域上");
     }
 
     // 缓冲长度必须正好覆盖输出像素数。**按元素数比，不按字节数比**：
@@ -179,6 +203,134 @@ Result<ResourceLease> Studio1211HostCompute::submit(
 
     ++dispatches_;
     // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
+    target.value().reset();
+    return std::move(output).publish(immediateCompletion());
+}
+
+Result<ResourceLease> Studio1211HostCompute::submitCylinder(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, WritableLease output) {
+    CylinderKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的输出尺寸与请求的输出描述不一致");
+    }
+    if (params.meshWidth == 0U || params.meshHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的网格尺寸不能为零");
+    }
+    // 行区间必须落在网格高度内且非倒序。**逐条比，不合并**：
+    // `begin <= end <= height` 写成一条链式比较看着紧凑，但越界与倒序是两种
+    // 不同的输入错误，合并之后诊断分不出是哪一种。
+    if (params.masterRowBegin > params.masterRowEnd ||
+        params.slaveRowBegin > params.slaveRowEnd) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "网格行区间倒序");
+    }
+    if (params.masterRowEnd > params.meshHeight ||
+        params.slaveRowEnd > params.meshHeight) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "网格行区间超出网格高度");
+    }
+
+    // 纹理顺序：colorTexture0 = slave/Camera01（顶），colorTexture1 =
+    // master/Camera00（底），第三张是 AI 拼好的 seam。这个顺序写在
+    // `renderEisCpuCylinderRgba16Float` 的注释里，颠倒了不会报错，只会上下翻。
+    if (!isRgba16Float(images[0].descriptor()) ||
+        !isRgba16Float(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的两眼原图必须是 RGBA16Float");
+    }
+    // 下游也会拒绝非 BGRA 的 seam，但它收的是 `View`——`sample` 与
+    // `bitsPerSample` 在转换时就丢了，只剩 ChannelOrder。所以一张 unorm16/bgra
+    // 的 seam 下游看不出问题，会被按 8 位采样，读到错位的像素而不是错误。
+    // **那种输入只有这里拦得住**，这条不是重复校验。
+    if (!isBgra8(images[2].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的 seam 输入必须是 BGRA8（AI 输出的原格式，"
+                         "不要人工升位）");
+    }
+
+    const std::size_t meshPoints =
+        static_cast<std::size_t>(params.meshWidth) * params.meshHeight;
+    for (const BufferSurface& buffer : buffers) {
+        if (buffer.descriptor().elementStride != sizeof(PanoMeshTexCoord)) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素跨度与 PanoMeshTexCoord 不符");
+        }
+        if (buffer.descriptor().elementCount() != meshPoints) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素数与网格尺寸不符");
+        }
+    }
+
+    auto slaveView = access_->mapRead(images[0]);
+    if (!slaveView) return std::move(slaveView).error();
+    auto masterView = access_->mapRead(images[1]);
+    if (!masterView) return std::move(masterView).error();
+    auto seamView = access_->mapRead(images[2]);
+    if (!seamView) return std::move(seamView).error();
+    auto masterMesh = access_->mapReadBuffer(buffers[0]);
+    if (!masterMesh) return std::move(masterMesh).error();
+    auto slaveMesh = access_->mapReadBuffer(buffers[1]);
+    if (!slaveMesh) return std::move(slaveMesh).error();
+
+    auto slaveColor = asRgba16Float(*slaveView.value());
+    if (!slaveColor) return std::move(slaveColor).error();
+    auto masterColor = asRgba16Float(*masterView.value());
+    if (!masterColor) return std::move(masterColor).error();
+
+    auto seamPlane = seamView.value()->plane(0U);
+    if (!seamPlane) return std::move(seamPlane).error();
+    platforms::host::ImageSpan seam{seamPlane.value().data,
+                                    seamPlane.value().rowStride,
+                                    images[2].descriptor()};
+    if (Status ok = seam.validate(); !ok) return std::move(ok).error();
+
+    EisDualCameraCpuMesh mesh;
+    mesh.width = params.meshWidth;
+    mesh.height = params.meshHeight;
+    mesh.masterRowBegin = params.masterRowBegin;
+    mesh.masterRowEnd = params.masterRowEnd;
+    mesh.slaveRowBegin = params.slaveRowBegin;
+    mesh.slaveRowEnd = params.slaveRowEnd;
+    mesh.master.resize(meshPoints);
+    mesh.slave.resize(meshPoints);
+    std::memcpy(mesh.master.data(), masterMesh.value()->data(),
+                meshPoints * sizeof(PanoMeshTexCoord));
+    std::memcpy(mesh.slave.data(), slaveMesh.value()->data(),
+                meshPoints * sizeof(PanoMeshTexCoord));
+
+    EisCpuCylinderOptions options;
+    options.stitch_width = params.stitchWidth;
+    options.effect_control.texture_height = params.effectTextureHeight;
+    options.mesh_contains_intra_frame_stabilization =
+        params.meshContainsIntraFrameStabilization != 0U;
+
+    auto rendered = renderEisCpuCylinderRgba16Float(
+        mesh, slaveColor.value(), masterColor.value(), seam,
+        params.outputWidth, params.outputHeight, options);
+    if (!rendered) return std::move(rendered).error();
+
+    auto target = access_->mapOutput(output, request.output);
+    if (!target) return std::move(target).error();
+    auto plane = target.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+
+    const std::size_t rowBytes = static_cast<std::size_t>(params.outputWidth) *
+        4U * sizeof(std::uint16_t);
+    for (std::uint32_t row = 0; row < params.outputHeight; ++row) {
+        std::memcpy(plane.value().data + row * plane.value().rowStride,
+                    reinterpret_cast<const std::uint8_t*>(
+                        rendered.value().half_bits.data()) +
+                        row * rendered.value().rowStride,
+                    rowBytes);
+    }
+
+    ++dispatches_;
     target.value().reset();
     return std::move(output).publish(immediateCompletion());
 }

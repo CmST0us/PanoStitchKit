@@ -1355,6 +1355,18 @@ Result<platforms::host::Rgba16Buffer> renderEisCpuCylinderRgba16(
 
 namespace {
 
+// ImageSpan 与 View 描述同一件事，只是一个带 ImageDescriptor、一个带
+// PixelFormat。转换在这里做一次，而不是让公开签名泄漏内部类型。
+View viewFromImageSpan(const platforms::host::ImageSpan& span) {
+    View view;
+    view.data = span.data;
+    view.width = span.descriptor.width;
+    view.height = span.descriptor.height;
+    view.row_stride = span.rowStride;
+    view.format = span.descriptor.channels;
+    return view;
+}
+
 Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16FloatImpl(
     const EisDualCameraCpuMesh& mesh,
     const platforms::host::Rgba16FloatSpan& color_texture_0_slave,
@@ -1564,11 +1576,18 @@ Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16FloatImpl(
 
 }  // namespace
 
+// 公开签名收 `platforms::host::ImageSpan`，内部转成 `View`。
+//
+// 这两个重载的**声明**（pano_rect.hpp）一直写的是 ImageSpan，而定义写的是
+// 内部的 `View`——两者从不匹配，于是公开 API 一直是一对未定义符号。没人发现是
+// 因为没人调用过：`View` 声明在 `src/optical_flow_image.hpp` 里，外部根本
+// 命不了这个名，而库内的调用者都直接用 View 版。名字级的符号审计查不出这种
+// 情况——名字在、签名不在。第一个真正的调用者（host_compute.cpp）一链接就炸。
 Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16Float(
     const EisDualCameraCpuMesh& mesh,
     const platforms::host::Rgba16FloatSpan& color_texture_0_slave,
     const platforms::host::Rgba16FloatSpan& color_texture_1_master,
-    const View& stitched_seam_bgra8,
+    const platforms::host::ImageSpan& stitched_seam_bgra8,
     std::size_t output_width,
     std::size_t output_height,
     const EisCpuCylinderOptions& options) {
@@ -1576,7 +1595,7 @@ Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16Float(
         mesh,
         color_texture_0_slave,
         color_texture_1_master,
-        stitched_seam_bgra8,
+        viewFromImageSpan(stitched_seam_bgra8),
         output_width,
         output_height,
         nullptr,
@@ -1587,7 +1606,7 @@ Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16Float(
     const EisDualCameraCpuMesh& mesh,
     const platforms::host::Rgba16FloatSpan& color_texture_0_slave,
     const platforms::host::Rgba16FloatSpan& color_texture_1_master,
-    const View& stitched_seam_bgra8,
+    const platforms::host::ImageSpan& stitched_seam_bgra8,
     std::size_t output_width,
     std::size_t output_height,
     const AiSepCpstPayload& cpst,
@@ -1596,7 +1615,7 @@ Result<platforms::host::Rgba16FloatBuffer> renderEisCpuCylinderRgba16Float(
         mesh,
         color_texture_0_slave,
         color_texture_1_master,
-        stitched_seam_bgra8,
+        viewFromImageSpan(stitched_seam_bgra8),
         output_width,
         output_height,
         &cpst,
