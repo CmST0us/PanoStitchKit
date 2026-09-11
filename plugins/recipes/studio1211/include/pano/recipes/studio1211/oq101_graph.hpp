@@ -15,16 +15,33 @@
 // warp 如实拒掉。把配方 kernel 声明成 imageProcessing，诚实的实现会拒绝它，
 // 不诚实的实现会拿一个"差不多"的操作顶上。
 //
-// ## 三个图像 stage，不是四步
+// ## 六个图像 stage
 //
-// 一帧里有四个逻辑步骤，但 **rolling 网格与 EIS 矩阵那一步不产图像**：它算的是
-// 后面三步要用的参数。v1 的 StageGraph 是一条图像 stage 的线性链，所以那一步不
-// 出现在这里，由调用方在提交帧之前算好。
+// 一帧里还有一个逻辑步骤不在这里：**rolling 网格与 EIS 矩阵那一步不产图像**，
+// 它算的是后面几步要用的参数，由调用方在提交帧之前算好。
 //
 //   1. PanoRect —— 两眼投影到 seam 尺寸的 BGRA8，**一次出两张 MRT**
 //      （`outputCount = 2`）；
-//   2. AI seam —— 在 seam 上做重叠推理，输出同尺寸 BGRA8；
-//   3. Cylinder + GlobalRotation —— 出最终的 RGBA16Float 全景。
+//   2. AI 降采样 —— 两张 seam → 两张 960×96 的模型输入；
+//   3. AI motion —— 两张模型输入 → 两张产品网格上的 motion 图；
+//   4. AI 推理 —— 两张模型输入 → 两张 480×48 的流场；
+//   5. AI 合成 —— seam + motion + 流场 → 拼好的 seam BGRA8；
+//   6. Cylinder + GlobalRotation —— 出最终的 RGBA16Float 全景。
+//
+// ## 2–5 曾经是一个 stage，而那编不出计划
+//
+// 它声明成「seam 尺寸 BGRA8 进、seam 尺寸 BGRA8 出」的 `inferenceProviding`，
+// 于是**没有探针可写**：模型要的是 960×96 进、480×48 的两张流场出，与那个形状
+// 对不上；给它编一个探针就是编一个没有实现者的形状，编译当场失败。没有探针的
+// 后果不是"少验一道"，是编译期根本没问过候选能不能做这一步，选中的实现可能
+// 一个模型都不认。
+//
+// 拆开之后每一步都有真实的形状，四步各自的探针都能写，而且**只有中间那一步
+// 需要推理能力**——这正是拆分要证明的事：一块只有 NPU 的设备能承担第 4 步而
+// 不必假装自己会做降采样。
+//
+// motion 单独一步是因为它的**尺寸与模型输入不同**，而 `StageRequirement` 是一个
+// 输出描述符加一个数量，表达不了"一步产出两种尺寸的四张图"。
 //
 // ## 尺寸全部来自已解析的配置
 //
@@ -37,15 +54,21 @@
 
 namespace pano::recipes::studio1211 {
 
-// 三个 stage 的稳定标识。它们会出现在诊断与 ExecutionPlan 里，所以是契约的
+// 各 stage 的稳定标识。它们会出现在诊断与 ExecutionPlan 里，所以是契约的
 // 一部分，不要重排或改名。
+//
+// `kOq101SeamStage` 这个号**留给了 AI 推理那一步**，而不是被新号顶掉：它原先
+// 指的就是"模型跑在哪儿"，现在仍然是。另外三步取新号。
 inline constexpr StageID kOq101PanoRectStage{1};
 inline constexpr StageID kOq101SeamStage{2};
 inline constexpr StageID kOq101CylinderStage{3};
+inline constexpr StageID kOq101AiPrepareStage{4};
+inline constexpr StageID kOq101AiMotionStage{5};
+inline constexpr StageID kOq101AiComposeStage{6};
 
 // 按配置产出 stage 图。
 //
-// `requireAcceleration` 为真时三个 stage 都标成必须由加速实现承担——用于
+// `requireAcceleration` 为真时每个 stage 都标成必须由加速实现承担——用于
 // 「严格硬件模式」。它**不是**性能偏好：不满足时编译必须失败，而不是悄悄
 // 退到 host 实现。
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,

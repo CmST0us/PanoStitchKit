@@ -208,7 +208,8 @@ public:
           slaveMask_(std::move(slaveMask)) {}
 
     Result<StageInputs> bind(const FrameSet& frames,
-                             std::span<const ImageSurface> previous) override {
+                             const StageOutputs& produced) override {
+        const std::span<const ImageSurface> previous = produced.previous();
         // 第一个 stage 没有上游输出。收到非空就是执行器接错了链。
         if (!previous.empty()) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,

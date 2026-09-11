@@ -187,7 +187,47 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeams(
     auto estimated =
         estimateAiFlow(upperCore, lowerCore, options.flow, options.temporalState);
     if (!estimated) return std::move(estimated).error();
-    AiFlowResult flow = std::move(estimated).value();
+    return stitchAiFlowSeamsWithFlow(upper, lower, std::move(estimated).value(),
+                                     options);
+}
+
+Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
+    const platforms::host::ImageSpan& upper,
+    const platforms::host::ImageSpan& lower, AiFlowResult flowResult,
+    const AiFlowStitchOptions& options) {
+    // 几何在这里**重新算一遍**，而不是由上面那条路传下来：这个入口是给
+    // "光流已经在别处（可能是别的资源域、别的进程）算好了"的调用方用的，
+    // 它手里只有两张 seam 与那份光流。同一对比例算出同一个几何，不需要中间人。
+    if (Status valid = upper.validate(); !valid) return std::move(valid).error();
+    if (Status valid = lower.validate(); !valid) return std::move(valid).error();
+    if (upper.descriptor.width != lower.descriptor.width ||
+        upper.descriptor.height != lower.descriptor.height) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "AI 拼接要求两张 seam 输入尺寸相同");
+    }
+    if (upper.descriptor.sample != lower.descriptor.sample ||
+        upper.descriptor.channels != lower.descriptor.channels ||
+        upper.descriptor.channels != ChannelOrder::rgba) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "AI 拼接要求同格式、带 alpha 的四通道 seam 输入");
+    }
+    auto geometry = calculateAiRuntimeSeamGeometry(
+        upper.descriptor.height, options.seamCropRatioTop,
+        options.seamCropRatioBottom);
+    if (!geometry) return std::move(geometry).error();
+    const std::size_t capHeight = geometry.value().capHeight;
+    const platforms::host::ImageSpan upperCore =
+        cropRows(upper, capHeight, geometry.value().coreHeight);
+    const platforms::host::ImageSpan lowerCore =
+        cropRows(lower, 0U, geometry.value().coreHeight);
+    // 光流必须是在 **core** 上算的。拿整张 Hwide 上算的流进来会让 warp 整体
+    // 错开一个 cap，而尺寸仍然对得上——所以这一条要在用它之前就拦住。
+    if (flowResult.alignment.width != upperCore.descriptor.width ||
+        flowResult.alignment.height != upperCore.descriptor.height) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "传入的光流不是在 core 上算的：尺寸与裁剪后的 seam 不符");
+    }
+    AiFlowResult flow = std::move(flowResult);
 
     DynamicSeamFinder localFinder;
     DynamicSeamFinder* finder =

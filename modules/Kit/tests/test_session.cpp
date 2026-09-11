@@ -257,7 +257,7 @@ StageGraph makeGraph() {
 class CopyBinding : public StageBinding {
 public:
     Result<StageInputs> bind(const FrameSet& frames,
-                             std::span<const ImageSurface>) override {
+                             const StageOutputs&) override {
         if (frames.cameraCount() == 0U) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
                              "本帧没有任何观测");
@@ -444,7 +444,7 @@ void testImageStageShapeIsEnforced() {
         class TwoInputBinding : public StageBinding {
         public:
             Result<StageInputs> bind(const FrameSet& frames,
-                                     std::span<const ImageSurface>) override {
+                                     const StageOutputs&) override {
                 StageInputs inputs;
                 inputs.images = {frames.observations().front().image,
                                  frames.observations().back().image};

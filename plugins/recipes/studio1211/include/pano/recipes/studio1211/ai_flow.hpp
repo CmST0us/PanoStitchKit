@@ -54,6 +54,27 @@ struct AiPreparedInputs {
     platforms::host::ImageBuffer secondMotion;
 };
 
+// 只有模型输入的那一半。
+//
+// 拆出来是因为**它与 motion 图属于两个 stage**：motion 完全由 model 图决定
+// （同一个 5×5 Gaussian、换一个目标尺寸），所以它不需要原始 seam，只需要上一步
+// 的产物。合在一起的话这一步的输出就有了两种尺寸，而 `StageRequirement` 的一个
+// 输出描述符 + 一个数量表达不了那件事。
+struct AiPreparedModelInputs {
+    platforms::host::ImageBuffer firstModel;
+    platforms::host::ImageBuffer secondModel;
+};
+
+Result<AiPreparedModelInputs> prepareAiFlowModelInputs(
+    const platforms::host::ImageSpan& first,
+    const platforms::host::ImageSpan& second,
+    bool filterVerticalAlphaEdges = false);
+
+// model 图 → motion 图：同一个 5×5 Gaussian，换一个目标尺寸。
+Result<platforms::host::ImageBuffer> resampleAiFlowMotion(
+    const platforms::host::ImageSpan& modelInput, std::size_t motionWidth,
+    std::size_t motionHeight);
+
 // 无运行时依赖的 CPU 推理。两张输入必须同为 960×96 且格式相同，支持
 // R8、RGB8、RGBA8 与 BGRA8。四通道输入 alpha 小于 129 时对应 RGB 按有效性
 // 规则清零；其余输入按处处有效处理。

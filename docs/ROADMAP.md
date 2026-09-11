@@ -2282,16 +2282,45 @@ StageGraph 会让计划里的尺寸与实际产出对不上。记为 §7 的待�
 > 两次"性质断言写成了对称式"说明它不是笔误。**断言一个顺序时，式子本身必须是
 > 不对称的**——否则它对顺序无感，而它正是为顺序写的。
 
-#### 一处记下来的粗粒度：graph 的 AI stage 比模型大
+#### ~~一处记下来的粗粒度：graph 的 AI stage 比模型大~~ —— 已拆（2026-09-12）
 
-`buildOq101StageGraph` 把「AI seam」声明成一个 `inferenceProviding` stage、输出
-seam 尺寸的 BGRA8。但真实的那一步是：降采样（compute）→ **模型**（NPU）→ 融合 /
-滤波 / warp / 合成（compute）。只有中间那段是推理，两端都是通用计算。
+原先的记录：`buildOq101StageGraph` 把「AI seam」声明成一个 `inferenceProviding`
+stage、输出 seam 尺寸的 BGRA8。但真实的那一步是：降采样（compute）→ **模型**
+（NPU）→ 融合 / 滤波 / warp / 合成（compute）。只有中间那段是推理。
 
-现在的 `Studio1211HostInference` 实现的是**模型**那一段，与 graph 里那个 stage
-的粒度对不上。不在这次改 graph——真正的拆法要把那一步拆成三个以上 stage，而那需要
-先确定「组合层要不要管编解码」（§7 的 0.5），否则会拆出一个随后又要重排的形状。
-记在这里，免得后面把"有一个 inferenceProviding 的实现"误当成"AI stage 已经能执行"。
+**后果比"粒度不齐"更实在：那个 stage 没有探针可写。** 模型要的是 960×96 进、
+480×48 的两张流场出，与"seam 尺寸 BGRA8 进出"对不上；给它编一个探针就是编一个
+没有实现者的形状，编译当场失败。没有探针意味着编译期根本没问过候选能不能做这
+一步——选中的实现可能一个模型都不认。
+
+现在拆成四步，每步都有真实的形状与探针：
+
+| stage | 能力 | 输入 → 输出 |
+| --- | --- | --- |
+| `ai.prepare` | compute | 2×seam BGRA8 → 2×960×96 RGBA8 |
+| `ai.motion` | compute | 2×960×96 RGBA8 → 2×产品网格 RGBA8 |
+| `ai.model` | **inference** | 2×960×96 RGBA8 → 2×480×48 rg/float32 |
+| `ai.compose` | compute | 2×seam + 2×motion + 2×流场 → 1×seam BGRA8 |
+
+motion 单独一步是因为它的**尺寸与模型输入不同**，而 `StageRequirement` 是一个
+输出描述符加一个数量，表达不了"一步产出两种尺寸的四张图"（§7 的 0.6 就是那么定
+的，这里是它第一次真的约束到形状）。
+
+拆分本身由两条对照钉住，都是**逐位**比较：
+
+* `recipe.studio1211.ai_flow_split` —— `estimateAiFlow` 与「降采样 + 推理 +
+  后处理」三步的组合。便捷入口现在就是这三步的组合本身，所以两条路不会分叉。
+* `recipe.studio1211.ai_stages` —— 四步**按计划**跑一遍（PlanCompiler 选实现、
+  StageExecutor 依次派发、推理那一步走的是执行器新加的那条路），结果与直接调
+  `stitchAiFlowSeams` 逐位相同。
+
+顺带补了两个洞：
+
+* **执行器只跑 compute 与固定功能 2D**，推理那一种能力从来没有被执行过。
+* **绑定只拿得到"上一个 stage 的输出"**，第一次出现"隔一步"的接法就接不上：
+  推理要的是降采样的输出（隔着 motion），合成要的是原始 seam（隔着三步）。
+  现在交给绑定的是 `StageOutputs`，按 `StageID` 取。只给上一个的话，配方只能
+  自己把看过的东西偷偷存下来，于是"这一步的输入是什么"就从绑定里消失了。
 
 ## 计划终于被执行了——以及它揭出的两个空洞
 

@@ -98,7 +98,8 @@ Result<ImageSurface> makeEye(HostResourcePool& pool,
 class PrepareBinding : public StageBinding {
 public:
     Result<StageInputs> bind(const FrameSet& frames,
-                             std::span<const ImageSurface> previous) override {
+                             const StageOutputs& produced) override {
+        const std::span<const ImageSurface> previous = produced.previous();
         if (!previous.empty()) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
                              "预处理是第一个 stage，不该有上游输出");

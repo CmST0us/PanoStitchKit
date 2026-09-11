@@ -8,7 +8,9 @@
 #include <string>
 
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
+#include "pano/recipes/studio1211/ai_compute.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
+#include "pano/recipes/studio1211/host_inference.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 
 namespace {
@@ -55,76 +57,125 @@ int main() {
     check(graph.operator bool(), "stage 图构造成功");
     if (graph) {
         const auto& stages = graph.value().stages;
-        check(stages.size() == 3U, "三个图像 stage");
-        if (stages.size() == 3U) {
+        check(stages.size() == 6U, "六个图像 stage");
+        if (stages.size() == 6U) {
             check(stages[0].stage == recipe::kOq101PanoRectStage &&
-                      stages[1].stage == recipe::kOq101SeamStage &&
-                      stages[2].stage == recipe::kOq101CylinderStage,
+                      stages[1].stage == recipe::kOq101AiPrepareStage &&
+                      stages[2].stage == recipe::kOq101AiMotionStage &&
+                      stages[3].stage == recipe::kOq101SeamStage &&
+                      stages[4].stage == recipe::kOq101AiComposeStage &&
+                      stages[5].stage == recipe::kOq101CylinderStage,
                   "stage 标识与顺序固定");
-            // 前两步在 seam 尺寸上，最后一步才是全景尺寸。
             check(stages[0].output.width == configuration.seamWidth &&
                       stages[0].output.height == configuration.seamHeight,
                   "PanoRect 输出是 seam 尺寸");
-            check(stages[1].output.width == configuration.seamWidth &&
-                      stages[1].output.height == configuration.seamHeight,
-                  "AI seam 输出是 seam 尺寸");
-            check(stages[2].output.width == configuration.outputWidth &&
-                      stages[2].output.height == configuration.outputHeight,
+            check(stages[4].output.width == configuration.seamWidth &&
+                      stages[4].output.height == configuration.seamHeight,
+                  "拼好的 seam 还是 seam 尺寸");
+            check(stages[5].output.width == configuration.outputWidth &&
+                      stages[5].output.height == configuration.outputHeight,
                   "最终输出是全景尺寸");
             // PanoRect 是双 MRT。声明成一张不会报错，只会让预算少算一半
             // ——8K 时那一张是 225 MiB——并让下游以为只有一眼。
             check(stages[0].outputCount == 2U, "PanoRect 声明两张 MRT");
-            check(stages[1].outputCount == 1U && stages[2].outputCount == 1U,
-                  "另两步各出一张");
-            // 两个 compute stage 带探针：只按能力筛候选会挑到注册了
-            // computeProviding 却一个 kernel 都不认的实现。
+            check(stages[1].outputCount == 2U && stages[2].outputCount == 2U &&
+                      stages[3].outputCount == 2U,
+                  "降采样、motion 与推理各出两张（两眼 / 两个方向）");
+            check(stages[4].outputCount == 1U && stages[5].outputCount == 1U,
+                  "合成与圆柱各出一张");
+
+            // ---- 模型那一步的形状必须是**模型的**，不是 seam 的 ----
+            //
+            // 这是拆分的全部意义：合成一个 stage 时它声明的是"seam 尺寸 BGRA8
+            // 进出"，而模型要的是 960×96 进、480×48 的两张流场出。那个形状没有
+            // 任何推理 provider 能满足，所以它当时**没有探针**。
+            check(stages[3].capability == pano::capabilities::inferenceProviding,
+                  "推理那一步要的是推理能力");
+            check(stages[3].inferenceProbe.has_value(), "推理那一步带着探针");
+            if (stages[3].inferenceProbe) {
+                check(stages[3].inferenceProbe->model == recipe::kAiOverlapModel,
+                      "探针点名的是这个模型");
+                check(stages[3].inferenceProbe->inputCount == 2U,
+                      "两条带进");
+                check(stages[3].inferenceProbe->input.width ==
+                              recipe::kAiFlowInputWidth &&
+                          stages[3].inferenceProbe->input.height ==
+                              recipe::kAiFlowInputHeight,
+                      "输入张量是模型的固定尺寸，不是 seam 尺寸");
+            }
+            check(stages[3].output.width == recipe::kAiFlowOutputWidth &&
+                      stages[3].output.height == recipe::kAiFlowOutputHeight &&
+                      stages[3].output.sample == pano::SampleType::float32 &&
+                      stages[3].output.channels == pano::ChannelOrder::rg,
+                  "推理的输出是模型网格上的两分量流场");
+            // 模型的形状**不随配置变**：它由 .rknn / 权重决定。换一份配置时
+            // 这两个尺寸必须纹丝不动，否则就是有人在这里又推导了一遍几何。
+            check(stages[1].output.width == recipe::kAiFlowInputWidth &&
+                      stages[1].output.height == recipe::kAiFlowInputHeight,
+                  "降采样的输出是模型的固定输入尺寸");
+
+            // ---- 其余几步是配方的 kernel ----
+            check(stages[1].capability == pano::capabilities::computeProviding &&
+                      stages[2].capability ==
+                          pano::capabilities::computeProviding &&
+                      stages[4].capability ==
+                          pano::capabilities::computeProviding,
+                  "降采样、motion 与合成要的是 kernel 派发能力");
+            check(stages[1].computeProbe.has_value() &&
+                      stages[1].computeProbe->kernel == recipe::kAiPrepareKernel,
+                  "降采样带着自己的 kernel 探针");
+            check(stages[2].computeProbe.has_value() &&
+                      stages[2].computeProbe->kernel == recipe::kAiMotionKernel,
+                  "motion 带着自己的 kernel 探针");
+            check(stages[4].computeProbe.has_value() &&
+                      stages[4].computeProbe->kernel == recipe::kAiComposeKernel,
+                  "合成带着自己的 kernel 探针");
+            // motion 那一步**没有参数字节**：目标尺寸就在输出描述里，再传一遍
+            // 就是给同一件事留了两份可以分叉的事实。
+            check(stages[2].computeProbe &&
+                      stages[2].computeProbe->parameterBytes == 0U,
+                  "motion 不收参数字节");
+            check(stages[4].computeProbe &&
+                      stages[4].computeProbe->imageInputCount == 6U,
+                  "合成收六张图：两张 seam、两张 motion、两张流场");
+            // motion 图在**产品网格**上，那是由 seam 宽高比推出来的，
+            // 与模型网格不是一回事。
+            check(stages[2].output.width != recipe::kAiFlowInputWidth ||
+                      stages[2].output.height != recipe::kAiFlowInputHeight,
+                  "motion 图不是模型输入的尺寸");
+
             check(stages[0].computeProbe.has_value() &&
                       stages[0].computeProbe->kernel == recipe::kPanoRectKernel,
                   "PanoRect 带着自己的 kernel 探针");
-            check(stages[2].computeProbe.has_value() &&
-                      stages[2].computeProbe->kernel == recipe::kCylinderKernel,
+            check(stages[5].computeProbe.has_value() &&
+                      stages[5].computeProbe->kernel == recipe::kCylinderKernel,
                   "Cylinder 带着自己的 kernel 探针");
-            // AI 那一步**故意没有探针**：它声明的粒度比真实模型大，
-            // 编一个探针就是编一个没有实现者的形状。见 oq101_graph.cpp 的注释。
-            check(!stages[1].computeProbe.has_value() &&
-                      !stages[1].inferenceProbe.has_value(),
-                  "AI seam 暂无探针（已知的粗粒度，不是遗漏）");
-            // 三种能力，不是一种。
-            //
-            // 推理是**另一种能力**：声明成通用图像处理会让只有 NPU 的设备被
-            // 排除、也会让没有推理能力的 GPU 被选中。
-            check(stages[1].capability == pano::capabilities::inferenceProviding,
-                  "AI 那一步要的是推理能力");
-            // 投影与圆柱是**配方的 kernel**，不是固定功能 2D。`ImageProcessing`
-            // 的操作集只有 resize/crop/copy/rotate，它的 supports() 注释明写要
-            // 把全景投影与任意 warp 如实拒掉——声明成它，诚实的实现会拒绝，
-            // 不诚实的实现会拿一个"差不多"的操作顶上。
             check(stages[0].capability == pano::capabilities::computeProviding &&
-                      stages[2].capability == pano::capabilities::computeProviding,
+                      stages[5].capability == pano::capabilities::computeProviding,
                   "投影与圆柱要的是 kernel 派发能力");
             check(!(stages[0].capability == pano::capabilities::imageProcessing) &&
-                      !(stages[2].capability ==
+                      !(stages[5].capability ==
                         pano::capabilities::imageProcessing),
                   "它们**不是**固定功能 2D 图像处理");
-            // 中间是 8 位、输出是半精度线性光——这两项都必须显式标出。
             check(stages[0].output.sample == pano::SampleType::unorm8 &&
                       stages[0].output.channels == pano::ChannelOrder::bgra,
                   "中间面是 BGRA8");
-            check(stages[2].output.sample == pano::SampleType::float16 &&
-                      stages[2].output.color.transfer ==
+            check(stages[5].output.sample == pano::SampleType::float16 &&
+                      stages[5].output.color.transfer ==
                           pano::ColorSpec::Transfer::linear,
                   "输出面是 RGBA16Float 且标了线性光");
-            check(!stages[0].requiresAcceleration &&
-                      !stages[1].requiresAcceleration &&
-                      !stages[2].requiresAcceleration,
-                  "默认不强制加速");
+            bool anyForced = false;
+            for (const auto& stage : stages) {
+                if (stage.requiresAcceleration) anyForced = true;
+            }
+            check(!anyForced, "默认不强制加速");
             for (const auto& stage : stages) {
                 check(stage.output.valid(), "每个 stage 的输出描述都合法");
             }
         }
     }
 
-    // 严格硬件模式：三步全部标成必须加速。
+    // 严格硬件模式：每一步都标成必须加速。
     {
         auto strict = recipe::buildOq101StageGraph(configuration, true);
         check(strict.operator bool(), "严格模式的 stage 图构造成功");
@@ -133,7 +184,7 @@ int main() {
             for (const auto& stage : strict.value().stages) {
                 if (!stage.requiresAcceleration) all = false;
             }
-            check(all, "严格模式下三步都要求加速");
+            check(all, "严格模式下每一步都要求加速");
         }
     }
 
@@ -146,9 +197,13 @@ int main() {
         check(graph3840.operator bool(), "另一份配置也能构造 stage 图");
         if (graph3840 && graph) {
             check(graph3840.value().stages[0].output.width == other.seamWidth &&
-                      graph3840.value().stages[2].output.width ==
+                      graph3840.value().stages[5].output.width ==
                           other.outputWidth,
                   "尺寸跟着配置变，不是写死的");
+            // 模型的尺寸**不跟着配置变**：它由权重决定。两份配置给出同一个。
+            check(graph3840.value().stages[1].output.width ==
+                      graph.value().stages[1].output.width,
+                  "模型输入的尺寸不随配置变");
             check(graph3840.value().stages[0].output.width !=
                       graph.value().stages[0].output.width,
                   "两份配置确实给出不同的图");
