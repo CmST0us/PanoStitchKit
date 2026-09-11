@@ -78,6 +78,12 @@ struct PanoramaRemap {
 Matrix3 djiExtrinsicRotation(double pitchDegrees, double yawDegrees,
                             double rollDegrees) noexcept;
 
+// 同一个旋转的四元数形式。**不是**"顺手加的便利函数"：ViewHold 那条链全程用四元数，
+// 而矩阵→四元数的转换带自己的分支与归一化（见 `quaternion_slerp.hpp`），在外面临时
+// 拼一遍很容易用上 Core 的归一化，那与这条链的其余部分不逐位一致。
+Quaternion djiExtrinsicQuaternion(double pitchDegrees, double yawDegrees,
+                                  double rollDegrees) noexcept;
+
 // 全景射线 → 某一眼的源像素坐标。
 //
 // 越界时返回 outOfBounds——**不夹取**。夹取会让视场之外的方向贴到鱼眼边缘，

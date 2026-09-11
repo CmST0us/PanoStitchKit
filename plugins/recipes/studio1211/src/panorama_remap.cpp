@@ -499,6 +499,12 @@ Matrix3 djiExtrinsicRotation(double pitchDegrees, double yawDegrees,
     return output;
 }
 
+Quaternion djiExtrinsicQuaternion(double pitchDegrees, double yawDegrees,
+                                  double rollDegrees) noexcept {
+    return quaternionFromRotationMatrix(
+        djiExtrinsicRotation(pitchDegrees, yawDegrees, rollDegrees));
+}
+
 Result<Vector2> remapCameraCoordinate(
     const LensCalibration& camera, const Matrix3& panoramaToRaw,
     const Vector3& panoramaRay, std::size_t sourceWidth, std::size_t sourceHeight) {

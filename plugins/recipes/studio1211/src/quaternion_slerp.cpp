@@ -76,4 +76,46 @@ Quaternion inverseForDjiViewHold(const Quaternion& q) noexcept {
     return Quaternion{c.x * scale, c.y * scale, c.z * scale, c.w * scale};
 }
 
+
+Quaternion quaternionFromRotationMatrix(const Matrix3& matrix) noexcept {
+    Quaternion output;
+    const double trace = matrix.rows[0][0] + matrix.rows[1][1] + matrix.rows[2][2];
+    if (trace > 0.0) {
+        const double scale = std::sqrt(trace + 1.0) * 2.0;
+        output.w = 0.25 * scale;
+        output.x = (matrix.rows[2][1] - matrix.rows[1][2]) / scale;
+        output.y = (matrix.rows[0][2] - matrix.rows[2][0]) / scale;
+        output.z = (matrix.rows[1][0] - matrix.rows[0][1]) / scale;
+    } else if (matrix.rows[0][0] > matrix.rows[1][1] &&
+               matrix.rows[0][0] > matrix.rows[2][2]) {
+        const double scale =
+            std::sqrt(1.0 + matrix.rows[0][0] - matrix.rows[1][1] -
+                      matrix.rows[2][2]) *
+            2.0;
+        output.w = (matrix.rows[2][1] - matrix.rows[1][2]) / scale;
+        output.x = 0.25 * scale;
+        output.y = (matrix.rows[0][1] + matrix.rows[1][0]) / scale;
+        output.z = (matrix.rows[0][2] + matrix.rows[2][0]) / scale;
+    } else if (matrix.rows[1][1] > matrix.rows[2][2]) {
+        const double scale =
+            std::sqrt(1.0 + matrix.rows[1][1] - matrix.rows[0][0] -
+                      matrix.rows[2][2]) *
+            2.0;
+        output.w = (matrix.rows[0][2] - matrix.rows[2][0]) / scale;
+        output.x = (matrix.rows[0][1] + matrix.rows[1][0]) / scale;
+        output.y = 0.25 * scale;
+        output.z = (matrix.rows[1][2] + matrix.rows[2][1]) / scale;
+    } else {
+        const double scale =
+            std::sqrt(1.0 + matrix.rows[2][2] - matrix.rows[0][0] -
+                      matrix.rows[1][1]) *
+            2.0;
+        output.w = (matrix.rows[1][0] - matrix.rows[0][1]) / scale;
+        output.x = (matrix.rows[0][2] + matrix.rows[2][0]) / scale;
+        output.y = (matrix.rows[1][2] + matrix.rows[2][1]) / scale;
+        output.z = 0.25 * scale;
+    }
+    return normalizedForDjiViewHold(output);
+}
+
 }  // namespace pano::recipes::studio1211

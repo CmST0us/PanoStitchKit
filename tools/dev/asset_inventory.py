@@ -307,7 +307,11 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "坐标搬运、cap 的固定回填方向）→ ai_stitch；顶层的产品级"
                        "分派 → studio_stitch（1280 组配置逐一比较接受/拒绝，"
                        "走通的 508 组再逐字节对照；高精度那条链按接口注入，"
-                       "它本身还没迁）。剩 ViewHold 的构造（DNG/视频元数据）",
+                       "它本身还没迁）；ViewHold 的构造（panoramaToImu 的乘法顺序"
+                       "与 DJI 版归一化、矩阵→四元数的四条分支、扫描方向判定）→ "
+                       "view_hold_builder + quaternion_slerp。旧实现的五个入口里"
+                       "四个是转发壳，迁过来只留两对——容器解析留在调用方，"
+                       "配方不认识 DNG 也不认识 MP4",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
                         "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
                         "platforms/providers/metal/kernels/p010_convert；"

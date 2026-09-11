@@ -11,6 +11,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/warped_blend.cpp
     src/quaternion_slerp.cpp
     src/view_hold.cpp
+    src/view_hold_builder.cpp
     src/ai_flow.cpp
     src/ai_stitch.cpp
     src/compensation_alpha.cpp
