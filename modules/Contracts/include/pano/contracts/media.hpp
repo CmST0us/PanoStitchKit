@@ -8,6 +8,7 @@
 
 #include <string>
 #include <cstdint>
+#include <optional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -26,6 +27,19 @@ struct EncodedSample {
     MediaTime decodeTime;
     MediaTime duration;
     bool keyframe = false;
+    // 同步帧上携带的解码器配置（HEVC 是 hvcC 的 atom payload，不含 atom header）。
+    //
+    // 这个字段是写编码适配时补出来的：编码器**只在同步帧上**能给出完整的
+    // 配置记录，而封装方必须拿到它才能写出可独立解码的片段。样本里没有这个
+    // 字段时，唯一的出路是让封装方去别处问编码器要——那条路在多段、多分辨率
+    // 的流上会取到另一段的配置，而且不报错。
+    //
+    // 用 optional 而不是空 vector：非同步帧是**根本没有**配置，与"有一个长度
+    // 为零的配置"不是一回事，后者是坏数据。
+    //
+    // 它是**不透明字节**，与 `VideoDecoderRequest::configuration` 同一种东西：
+    // 这一头产出、那一头消费，中间 Contracts 不解析。
+    std::optional<std::vector<std::uint8_t>> decoderConfiguration;
 };
 
 // 提交的结果。队列满是背压信号，不是错误：调用方应等 credit 后重试，
@@ -46,16 +60,24 @@ enum class ReceiveOutcome : std::uint8_t {
     endOfStream,
 };
 
-// 解出来的一帧：面**加上它的时间**。
+// 一帧画面**加上它的时间**。
 //
 // `receive` 一度只给 `ImageSurface`，而那里面没有时间——于是解码器手里明明有
 // 呈现时间，交出去的时候却丢了，下游按时间配对的那一步无从下手。这不是"少了个
 // 便利字段"：两路眼睛按呈现时间配对是整条链的前提，丢了它整个会话就配不起来。
-struct DecodedPicture {
+//
+// **编码那一侧要的是同一种东西。** `VideoEncoding::submit` 一度只收
+// `ImageSurface`，于是同一个洞在另一个方向上又开了一次：编码器拿不到呈现时间，
+// 只能自己按提交顺序编号，而那在丢帧或变帧率时立刻就错。所以两侧共用这一个
+// 类型，而不是各长一个。
+struct TimedPicture {
     ImageSurface image;
     MediaTime presentationTime;
     MediaTime duration;
 };
+
+// 解码侧沿用原来的名字：那一侧读起来是"解出来的一帧"。
+using DecodedPicture = TimedPicture;
 
 class VideoDecoding {
 public:
@@ -113,12 +135,55 @@ class VideoEncoding {
 public:
     virtual ~VideoEncoding() = default;
 
-    virtual Result<SubmitOutcome> submit(ImageSurface frame) = 0;
+    // 提交一帧**和它的时间**。队列满时返回 wouldBlock——与解码侧同一种背压信号。
+    //
+    // 按值接收所有权：实现方可能把这一帧留到自己用完为止（B 帧重排就是这样），
+    // 而调用方无从知道那是什么时候。
+    virtual Result<SubmitOutcome> submit(TimedPicture frame) = 0;
+    // 取一个编码样本。同步帧上 `decoderConfiguration` 非空。
     virtual Result<ReceiveOutcome> receive(EncodedSample* output) = 0;
     virtual Status drain() = 0;
     // 编码器实际接受的输入格式。计划编译时据此决定是否需要转换节点，
     // 而不是假定"位深一样就能直接喂"。
     virtual Result<ImageDescriptor> acceptedInputFormat() const = 0;
+};
+
+// 开一路编码器要的事实。
+//
+// 与 `VideoDecoderRequest` 对称：`codec` 是对暗号的名字，其余是这一路的参数。
+// 码率、GOP、帧率**不是**设备的性质而是这一次会话的事——这正是要有工厂的理由。
+struct VideoEncoderRequest {
+    // 形如 "hevc"。不认识的名字如实拒绝。
+    std::string codec;
+    // 打算喂给它的帧格式。provider 接不了就拒绝，**不要**返回 true 然后在
+    // 第一帧退化成另一种格式。
+    ImageDescriptor input;
+    // 输入帧所在的资源域。跨域要先由 `ResourceInterop` 协商，不在这里顺手搬。
+    ResourceDomainID inputDomain;
+    std::uint32_t averageBitrate = 0;
+    // 两个同步帧之间最多隔多少帧。0 表示由实现方决定。
+    std::uint32_t keyframeInterval = 0;
+    std::uint32_t frameRateNumerator = 0;
+    std::uint32_t frameRateDenominator = 0;
+    // 为真时不接受软件编码器。产品路径应保持真——悄悄退到软件编码会让一次
+    // 导出慢上十倍，而那看起来像是"这台机器慢"。
+    bool requireHardware = true;
+};
+
+// 开编码器的工厂。理由与 `VideoDecoderFactory` 逐字相同：**注册表发的是共享
+// 实例，而编码器每一路一个。** 一个编码器持有这一路的分辨率、码率控制状态与
+// 重排序缓冲；两路共用会把它们混在一起，而那不会报错，只会给出错乱的码流。
+//
+// 所以按 `capabilities::videoEncoding` 注册的是这个工厂，不是 `VideoEncoding`。
+// 这里曾经注册的是后者——与解码侧犯过的是同一个错，只是编码侧晚一步才写实现，
+// 所以晚一步才暴露。
+class VideoEncoderFactory {
+public:
+    virtual ~VideoEncoderFactory() = default;
+
+    virtual bool supports(const VideoEncoderRequest& request) const = 0;
+    virtual Result<std::unique_ptr<VideoEncoding>> open(
+        const VideoEncoderRequest& request) = 0;
 };
 
 // 语义化的 2D 图像操作。RGA、VAAPI VPP、GPU 与 CPU 都实现它，但各自

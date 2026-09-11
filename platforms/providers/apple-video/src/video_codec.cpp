@@ -1,0 +1,325 @@
+#include "pano/platforms/apple/video_codec.hpp"
+
+#include <cstring>
+#include <string>
+#include <utility>
+
+#include "pano/containers/hevc/configuration.hpp"
+
+namespace pano::platforms::apple {
+namespace {
+
+// 编码输出的队列上限。理由与解码侧相同：无界队列只是把内存压力挪个地方。
+// 编码样本比解码帧小得多，所以这里给得宽一些。
+constexpr std::size_t kMaxPendingSamples = 16;
+
+// 把请求翻译成解码器配置。**不认识的 codec 如实拒绝**，不去猜。
+Result<HevcDecoderConfig> decoderConfigFor(const VideoDecoderRequest& request) {
+    if (request.codec != "hevc") {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个 provider 只解 HEVC：" + request.codec);
+    }
+    // 这一版只出主机 P010。CVPixelBuffer 的原生那一路要与 Metal 的 P010 互操作
+    // 一起做——**不要**因为调用方要别的域就悄悄给主机域，那会让计划里记的域与
+    // 实际不符，跨域的边随之算错。
+    if (request.outputDomain.valid() && request.outputDomain != domains::host) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这一版只把帧解到主机域")
+            .with("requested", std::string{request.outputDomain.name()});
+    }
+    auto record =
+        containers::hevc::parseConfigurationRecord(request.configuration);
+    if (!record) return std::move(record).error();
+    auto sets = containers::hevc::extractParameterSets(record.value());
+    if (!sets) return std::move(sets).error();
+
+    HevcDecoderConfig config;
+    config.parameterSets = std::move(sets).value();
+    // 附件不完整时用它补齐。**必须显式给**——默认 BT.709 会把"调用方没想清楚"
+    // 变成一个看起来正常的结果。产品链上这一路是 BT.2020 / PQ 的 P010。
+    config.color.primaries = ColorSpec::Primaries::bt2020;
+    config.color.transfer = ColorSpec::Transfer::pq;
+    config.color.matrix = ColorSpec::Matrix::bt2020Ncl;
+    config.color.range = ColorSpec::Range::limited;
+    config.requireHardware = true;
+    // 参数集能解析不等于能解码：4:2:0 Main10 之外的东西要在这里就被拒绝，
+    // 而不是等到第一帧。这层校验是纯函数，非 Apple 机器上也给同样的答案。
+    if (Status ok = validateDecoderConfig(config); !ok) {
+        return std::move(ok).error();
+    }
+    return config;
+}
+
+// 编码器要的是 P010：yuv420SemiPlanar、unorm16 容器里的 10 bit。
+bool isHostP010(const ImageDescriptor& descriptor) {
+    return descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.sample == SampleType::unorm16 &&
+        descriptor.bitsPerSample == 10 && descriptor.width % 2U == 0U &&
+        descriptor.height % 2U == 0U && descriptor.width > 0U &&
+        descriptor.height > 0U;
+}
+
+Result<HevcEncoderConfig> encoderConfigFor(const VideoEncoderRequest& request) {
+    if (request.codec != "hevc") {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个 provider 只编 HEVC：" + request.codec);
+    }
+    if (!isHostP010(request.input)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个 provider 只接 10 bit 4:2:0 半平面输入");
+    }
+    HevcEncoderConfig config;
+    config.width = request.input.width;
+    config.height = request.input.height;
+    config.averageBitrate = request.averageBitrate;
+    if (request.keyframeInterval != 0U) {
+        config.keyframeInterval = request.keyframeInterval;
+    }
+    if (request.frameRateNumerator != 0U &&
+        request.frameRateDenominator != 0U) {
+        config.frameRateNumerator = request.frameRateNumerator;
+        config.frameRateDenominator = request.frameRateDenominator;
+    }
+    config.color = request.input.color;
+    config.requireHardware = request.requireHardware;
+    // 配置是否可用是**纯函数**，不碰 VideoToolbox——所以 supports() 在任何机器
+    // 上都给同样的答案，而不是"这台机器上能开起来吗"。
+    if (Status ok = validateEncoderConfig(config); !ok) {
+        return std::move(ok).error();
+    }
+    return config;
+}
+
+// 解码器交出来的帧转成队列要的形状。
+std::vector<platforms::video::HostDecodedFrame> toHostFrames(
+    std::vector<DecodedFrame> frames) {
+    std::vector<platforms::video::HostDecodedFrame> out;
+    out.reserve(frames.size());
+    for (DecodedFrame& frame : frames) {
+        out.push_back(platforms::video::HostDecodedFrame{
+            frame.presentationTime, frame.duration, std::move(frame.host)});
+    }
+    return out;
+}
+
+}  // namespace
+
+Result<std::unique_ptr<AppleVideoDecoding>> AppleVideoDecoding::create(
+    const HevcDecoderConfig& config,
+    std::shared_ptr<platforms::host::HostResourcePool> pool) {
+    if (pool == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "解码器需要一个资源池来安置输出帧");
+    }
+    auto decoder = HevcDecoder::create(config);
+    if (!decoder) return std::move(decoder).error();
+    return std::unique_ptr<AppleVideoDecoding>{
+        new AppleVideoDecoding{std::move(decoder).value(), std::move(pool)}};
+}
+
+Result<SubmitOutcome> AppleVideoDecoding::submit(EncodedSample sample) {
+    if (draining_) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "已经开始排空，不再接收新样本");
+    }
+    // **先看队列再解码。** 反过来的话这一次解出来的帧仍然要进队列，
+    // wouldBlock 就成了谎话——调用方以为没被接收，其实已经解了。
+    if (queue_.full()) return SubmitOutcome::wouldBlock;
+
+    std::vector<DecodedFrame> completed;
+    if (Status ok =
+            decoder_->decode(sample.data, sample.presentationTime,
+                             sample.decodeTime, sample.duration, completed);
+        !ok) {
+        return std::move(ok).error();
+    }
+    queue_.push(toHostFrames(std::move(completed)));
+    return SubmitOutcome::accepted;
+}
+
+Result<ReceiveOutcome> AppleVideoDecoding::receive(DecodedPicture* output) {
+    return queue_.receive(output);
+}
+
+Status AppleVideoDecoding::drain() {
+    if (queue_.finished()) return success();
+    draining_ = true;
+    std::vector<DecodedFrame> completed;
+    if (Status ok = decoder_->finish(completed); !ok) return ok;
+    queue_.push(toHostFrames(std::move(completed)));
+    queue_.markFinished();
+    return success();
+}
+
+Status AppleVideoDecoding::flush() {
+    queue_.reset();
+    draining_ = false;
+    return success();
+}
+
+Result<ImageDescriptor> AppleVideoDecoding::currentFormat() const {
+    return queue_.currentFormat();
+}
+
+bool AppleVideoDecoderFactory::supports(
+    const VideoDecoderRequest& request) const {
+    return decoderConfigFor(request).hasValue();
+}
+
+Result<std::unique_ptr<VideoDecoding>> AppleVideoDecoderFactory::open(
+    const VideoDecoderRequest& request) {
+    auto config = decoderConfigFor(request);
+    if (!config) return std::move(config).error();
+    auto decoder = AppleVideoDecoding::create(config.value(), pool_);
+    if (!decoder) return std::move(decoder).error();
+    return std::unique_ptr<VideoDecoding>{std::move(decoder).value().release()};
+}
+
+Result<std::unique_ptr<AppleVideoEncoding>> AppleVideoEncoding::create(
+    const HevcEncoderConfig& config, std::shared_ptr<ResourceAccess> access,
+    ResourceDomainID domain) {
+    if (access == nullptr || !domain.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "编码器需要一个资源域和它的访问器来读输入帧");
+    }
+    auto encoder = HevcEncoder::create(config);
+    if (!encoder) return std::move(encoder).error();
+
+    ImageDescriptor input;
+    input.width = config.width;
+    input.height = config.height;
+    input.sample = SampleType::unorm16;
+    input.channels = ChannelOrder::yuv420SemiPlanar;
+    input.bitsPerSample = 10;
+    input.validRegion = Rect{0, 0, config.width, config.height};
+    input.color = config.color;
+    return std::unique_ptr<AppleVideoEncoding>{
+        new AppleVideoEncoding{std::move(encoder).value(), std::move(access),
+                               domain, input}};
+}
+
+Result<ImageDescriptor> AppleVideoEncoding::acceptedInputFormat() const {
+    return input_;
+}
+
+Result<SubmitOutcome> AppleVideoEncoding::submit(TimedPicture picture) {
+    if (draining_) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "已经开始排空，不再接收新帧");
+    }
+    // **先看队列再编码**，理由与解码侧逐字相同。
+    if (ready_.size() >= kMaxPendingSamples) return SubmitOutcome::wouldBlock;
+
+    const ImageSurface& frame = picture.image;
+    if (!frame.valid() || frame.domain() != domain_) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "输入帧无效或不在本编码器的资源域上");
+    }
+    // 尺寸与格式必须与开这一路时声明的一致。编码器改不了分辨率——中途换一个
+    // 尺寸不会报错，只会让这一段的码流与 hvcC 对不上。
+    if (frame.descriptor().width != input_.width ||
+        frame.descriptor().height != input_.height ||
+        !isHostP010(frame.descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "输入帧的尺寸或格式与这一路编码器声明的不一致");
+    }
+    // 持有句柄不等于可以读。
+    if (Status ready = frame.ready().wait(); !ready) {
+        return std::move(ready).error();
+    }
+
+    auto view = access_->mapRead(frame);
+    if (!view) return std::move(view).error();
+    if (view.value()->planeCount() < 2U) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "P010 要两个平面");
+    }
+    auto luma = view.value()->plane(0U);
+    if (!luma) return std::move(luma).error();
+    auto chroma = view.value()->plane(1U);
+    if (!chroma) return std::move(chroma).error();
+
+    // `ConstPlaneView::data` 的范围必须覆盖到最后一行的行尾，`validate()` 据此
+    // 在碰内存之前就拦下越界。**用行跨度算，不用宽度**：两者可以不等。
+    ConstP010Image image;
+    image.width = input_.width;
+    image.height = input_.height;
+    image.luma.rowStrideBytes = luma.value().rowStride;
+    image.luma.data = std::span<const std::uint16_t>{
+        reinterpret_cast<const std::uint16_t*>(luma.value().data),
+        luma.value().rowStride / sizeof(std::uint16_t) * input_.height};
+    image.chroma.rowStrideBytes = chroma.value().rowStride;
+    image.chroma.data = std::span<const std::uint16_t>{
+        reinterpret_cast<const std::uint16_t*>(chroma.value().data),
+        chroma.value().rowStride / sizeof(std::uint16_t) * (input_.height / 2U)};
+    if (Status ok = image.validate(); !ok) return std::move(ok).error();
+
+    std::vector<containers::hevc::Sample> completed;
+    if (Status ok = encoder_->encode(image, picture.presentationTime,
+                                     picture.duration, completed);
+        !ok) {
+        return std::move(ok).error();
+    }
+    for (containers::hevc::Sample& sample : completed) {
+        ready_.push_back(std::move(sample));
+    }
+    return SubmitOutcome::accepted;
+}
+
+Result<ReceiveOutcome> AppleVideoEncoding::receive(EncodedSample* output) {
+    if (output == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "receive 需要一个可写的目标");
+    }
+    if (ready_.empty()) {
+        // 排空完且队列空了才是 endOfStream。没排空就只是"暂时没有"。
+        return draining_ ? ReceiveOutcome::endOfStream
+                         : ReceiveOutcome::notReady;
+    }
+    containers::hevc::Sample sample = std::move(ready_.front());
+    ready_.pop_front();
+    output->data = std::move(sample.data);
+    output->presentationTime = sample.presentationTime;
+    output->decodeTime = sample.decodeTime;
+    output->duration = sample.duration;
+    output->keyframe = sample.keyframe;
+    // **hvcC 随样本走。** 只有同步帧上有，所以这里照搬 optional 而不是
+    // "没有就给个空 vector"——后者是坏数据，不是"没有"。
+    output->decoderConfiguration = std::move(sample.decoderConfigurationRecord);
+    return ReceiveOutcome::produced;
+}
+
+Status AppleVideoEncoding::drain() {
+    if (draining_) return success();
+    draining_ = true;
+    std::vector<containers::hevc::Sample> completed;
+    if (Status ok = encoder_->finish(completed); !ok) return ok;
+    for (containers::hevc::Sample& sample : completed) {
+        ready_.push_back(std::move(sample));
+    }
+    return success();
+}
+
+bool AppleVideoEncoderFactory::supports(
+    const VideoEncoderRequest& request) const {
+    if (request.inputDomain.valid() && request.inputDomain != domain_) {
+        return false;
+    }
+    return encoderConfigFor(request).hasValue();
+}
+
+Result<std::unique_ptr<VideoEncoding>> AppleVideoEncoderFactory::open(
+    const VideoEncoderRequest& request) {
+    if (request.inputDomain.valid() && request.inputDomain != domain_) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个编码器只从自己的资源域读帧")
+            .with("requested", std::string{request.inputDomain.name()});
+    }
+    auto config = encoderConfigFor(request);
+    if (!config) return std::move(config).error();
+    auto encoder = AppleVideoEncoding::create(config.value(), access_, domain_);
+    if (!encoder) return std::move(encoder).error();
+    return std::unique_ptr<VideoEncoding>{std::move(encoder).value().release()};
+}
+
+}  // namespace pano::platforms::apple

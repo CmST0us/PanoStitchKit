@@ -26,7 +26,7 @@ target_include_directories(pano_provider_rockchip_mpp
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_provider_rockchip_mpp
     PUBLIC Pano::Core Pano::Contracts Pano::ContainerHevc Pano::InteropDmaBuf
-           Pano::HostProvider)
+           Pano::HostProvider Pano::VideoProtocol)
 if(PANOSTITCHKIT_HAS_MPP)
     target_include_directories(pano_provider_rockchip_mpp
         PRIVATE "${PANOSTITCHKIT_MPP_INCLUDE_DIR}")
@@ -40,7 +40,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_rockchip_video_decoding
         tests/test_video_decoding.cpp)
     target_link_libraries(pano_test_rockchip_video_decoding
-        PRIVATE Pano::ProviderRockchipMpp Pano::HostProvider)
+        PRIVATE Pano::ProviderRockchipMpp Pano::HostProvider Pano::VideoTesting)
     set_target_properties(pano_test_rockchip_video_decoding PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME provider.rockchip.video_decoding
@@ -60,7 +60,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_provider_rockchip_mpp_decoder
         tests/test_decoder_config.cpp)
     target_link_libraries(pano_test_provider_rockchip_mpp_decoder
-        PRIVATE Pano::ProviderRockchipMpp)
+        PRIVATE Pano::ProviderRockchipMpp Pano::VideoTesting)
     set_target_properties(pano_test_provider_rockchip_mpp_decoder PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME provider.rockchip.mpp_decoder

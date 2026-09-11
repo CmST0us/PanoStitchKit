@@ -1,6 +1,6 @@
 #pragma once
 
-// 两个 MPP 测试共用的 HEVC 夹具。
+// 各家视频 provider 的测试共用的 HEVC 夹具。
 //
 // 单独拿出来，是因为「工厂拒绝了这份请求」这类断言**必须用一份合法的 hvcC**
 // 才有意义：配置字节解析不了的话，codec 名、输出域、参数集校验三条检查一条都
@@ -13,7 +13,7 @@
 
 #include "pano/containers/hevc/configuration.hpp"
 
-namespace pano::platforms::rockchip::testing {
+namespace pano::platforms::video::testing {
 
 // 按语法顺序写位，最后补上 NAL header。只写到位深为止——解析器也停在那里。
 class BitWriter {
@@ -119,4 +119,4 @@ inline std::vector<std::uint8_t> makeHvcC(std::uint32_t chromaFormatIdc = 1U,
     return built.hasValue() ? built.value() : std::vector<std::uint8_t>{};
 }
 
-}  // namespace pano::platforms::rockchip::testing
+}  // namespace pano::platforms::video::testing

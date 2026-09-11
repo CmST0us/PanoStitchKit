@@ -24,50 +24,15 @@
 
 #include "pano/contracts/media.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
+#include "pano/platforms/video/decoded_frame_queue.hpp"
 #include "pano/platforms/rockchip/hevc_decoder.hpp"
 
 namespace pano::platforms::rockchip {
 
-// 解码输出的队列与 `VideoDecoding` 的协议语义。
-//
-// **不依赖 MPP**，所以在任何机器上都编译、都测试。队列深度、背压、
-// formatChanged 的时机、flush 之后要重新宣告格式——这些是协议的事，与哪个
-// 硬件解的码无关。Apple VideoToolbox 的适配将来要的是同一份。
-//
-// 把它单独拿出来还有一个实际理由：这套语义**只能**这样测。没有 MPP 的机器上
-// `HevcDecoder::create` 直接失败，队列逻辑一行都跑不到。
-class DecodedFrameQueue {
-public:
-    // pool 必须活到本对象之后。
-    explicit DecodedFrameQueue(
-        std::shared_ptr<platforms::host::HostResourcePool> pool)
-        : pool_(std::move(pool)) {}
-
-    // 队列是否已满。满了要返回 wouldBlock——那是背压信号，不是错误。
-    bool full() const noexcept;
-    // 收下一批刚解出来的帧。
-    void push(std::vector<DecodedFrame> frames);
-
-    Result<ReceiveOutcome> receive(DecodedPicture* output);
-    // 排空结束：之后队列空了就是 endOfStream。
-    void markFinished() noexcept { finished_ = true; }
-    // seek：丢掉队列并重新开始宣告格式。
-    void reset() noexcept;
-
-    Result<ImageDescriptor> currentFormat() const;
-    std::size_t pendingCount() const noexcept { return ready_.size(); }
-    bool finished() const noexcept { return finished_; }
-
-private:
-    Result<ImageSurface> publish(const DecodedFrame& frame);
-
-    std::shared_ptr<platforms::host::HostResourcePool> pool_;
-    std::deque<DecodedFrame> ready_;
-    ImageDescriptor format_;
-    // 上一次宣告过的格式。与 `format_` 不同时下一次 receive 报 formatChanged。
-    ImageDescriptor announced_;
-    bool finished_ = false;
-};
+// 解码输出的队列现在住在 `platforms/video`：它与哪家硬件解的码无关，
+// VideoToolbox 的适配要的是同一份。保留这个别名，调用方不必改。
+using platforms::video::HostDecodedFrame;
+using DecodedFrameQueue = platforms::video::DecodedFrameQueue;
 
 class MppVideoDecoding : public VideoDecoding {
 public:

@@ -45,7 +45,8 @@ struct ProtocolTraits<VideoDecoderFactory> {
     static constexpr CapabilityID capability = capabilities::videoDecoding;
 };
 template <>
-struct ProtocolTraits<VideoEncoding> {
+struct ProtocolTraits<VideoEncoderFactory> {
+    // 同样注册**工厂**。编码器每一路一个，理由与解码侧逐字相同。
     static constexpr CapabilityID capability = capabilities::videoEncoding;
 };
 template <>
