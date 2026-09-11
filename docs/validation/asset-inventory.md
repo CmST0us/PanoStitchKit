@@ -44,9 +44,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `unorm16_half.cpp` | 354 | ✓ | migration_half, unorm16_half |
-| `math.cpp` | 211 | ✓ | migration_view_hold |
+| `math.cpp` | 211 | ✓ | migration_video_metadata, migration_view_hold |
 | `unorm16_half.hpp` | 69 | ✓ | migration_half, unorm16_half |
-| `math.hpp` | 67 | ✓ | migration_view_hold |
+| `math.hpp` | 67 | ✓ | migration_video_metadata, migration_view_hold |
 | `int128.hpp` | 15 | ✓ | — |
 
 ### modules/Kit + modules/Runtime　`P2`　2 文件 / 2,100 行

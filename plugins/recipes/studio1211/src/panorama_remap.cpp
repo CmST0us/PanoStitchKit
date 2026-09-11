@@ -622,7 +622,9 @@ Result<PanoramaRemap> buildPanoramaRemap(
                 static_cast<std::uint32_t>(options.outputHeight));
             if (!rayResult) return std::move(rayResult).error();
             Vector3 ray = rayResult.value();
-            if (viewHold.enabled) ray = outputToCurrent.rotate(ray);
+            // DJI 版，不是 Core 的 `Quaternion::rotate()`——那条不归一化、
+            // 对角线的结合也不同。见 quaternion_slerp.hpp。
+            if (viewHold.enabled) ray = rotateDjiCompatible(outputToCurrent, ray);
 
             if (vertical >= options.masterOverlapBegin) {
                 auto coordinate = remapCameraCoordinate(
