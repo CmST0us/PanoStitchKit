@@ -7,6 +7,7 @@
 add_library(pano_provider_metal STATIC
     src/context.cpp
     src/native_frame.cpp
+    src/transfer.cpp
     src/discovery.cpp
     src/kernels/cylinder.cpp
     src/kernels/global_rotation.cpp

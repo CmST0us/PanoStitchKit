@@ -258,6 +258,11 @@ if(APPLE)
     set_tests_properties(sdk.migration_metal_pano_rect PROPERTIES LABELS "migration")
     psk_test(migration_metal_native_frame cpp Pano::ProviderMetal)
     set_tests_properties(sdk.migration_metal_native_frame PROPERTIES LABELS "migration")
+    psk_test(migration_metal_fused cpp Pano::ProviderMetal)
+    target_include_directories(psk_test_migration_metal_fused
+        PRIVATE "${PROJECT_BINARY_DIR}/generated")
+    add_dependencies(psk_test_migration_metal_fused panostitchkit)
+    set_tests_properties(sdk.migration_metal_fused PROPERTIES LABELS "migration")
     psk_test(migration_metal_global_rotation cpp Pano::ProviderMetal)
     target_include_directories(psk_test_migration_metal_global_rotation
         PRIVATE "${PROJECT_BINARY_DIR}/generated")
