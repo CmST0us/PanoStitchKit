@@ -2168,6 +2168,41 @@ deviceWrite」和「丢弃的写租约不回池」。
 64 而不是 128，`validate()` 当场判成"行跨度不足"。适配器里现在显式调用
 `span.validate()`，而不是相信自己的换算。
 
+#### 第二个 kernel：`studio1211.cylinder`，和一个从未被定义过的公开函数
+
+三张图（slave 原图、master 原图、AI seam）+ 两块网格缓冲（master / slave 的
+texcoord 表）+ 一个参数块（输出尺寸、网格尺寸、四个行区间、stitchWidth、
+effect texture height、增稳标志）。行区间是标量所以走参数块——把它们塞进缓冲头部
+也能跑，但那样缓冲的元素数就不再等于网格点数，长度校验随之失去意义。
+
+写到链接这一步炸了：**`renderEisCpuCylinderRgba16Float` 的两个公开重载从来没有过
+定义。** `pano_rect.hpp` 里声明的参数是 `platforms::host::ImageSpan`，而
+`pano_rect.cpp` 里定义的是内部的 `studio1211::View`——两者从不匹配，于是公开 API
+一直是一对未定义符号。没被发现是因为**没人调用过**：`View` 声明在
+`src/optical_flow_image.hpp` 里，外部根本命不了这个名，库内的调用者都直接用 View 版。
+
+值得记的是**符号审计查不出这种情况**：我先写了一段脚本比对"头文件声明的名字"与
+"库里定义的名字"，结果是空——名字在，签名不在。名字级的比对对这一类缺陷完全无效，
+只有真的链接一次才会暴露。修法是让公开定义收 `ImageSpan`，内部转成 `View`。
+
+七条变异，第一轮四条惰性。查下去三条是**覆盖缺口**、一条是**被下游遮蔽**：
+
+* 「不校验网格元素数」—— 我根本没写过这个用例，只在 `supports()` 上试过数量。
+* 「master / slave 网格接反」「两眼原图接反」—— 夹具里两张网格只差一个 0.1 的 u
+  偏移，两眼只差亮度，而断言只有"输出非零"和"换参数后结果不同"。**这两条断言都
+  说不出谁进了哪里。** 改夹具：slave 网格的 u 随 x 递减、master 递增，两眼亮度
+  0.75 / 0.25，然后断言顶部比底部亮（顶走 slave）、顶部梯度递减、底部梯度递增。
+  三条都有了判据之后，两条接反的变异立刻被抓。
+* 「不校验 seam 是 BGRA8」—— 下游 `renderEisCpuCylinderRgba16Float` 也会拒。
+  但按第 7 条规则「被后面的检查遮蔽不等于没用，去找只有它能拦的输入」查下去：
+  下游收的是 `View`，**`sample` 与 `bitsPerSample` 在转换时就丢了，只剩
+  ChannelOrder**。所以一张声明成 `unorm16/bgra` 的 seam 下游看不出问题，会被按
+  8 位采样——读到的不是错误，是错位的像素。补上这个用例之后这条也被抓住了。
+
+> 顺带一条操作教训：修 `pano_rect.cpp` 时我对 `host_compute.cpp` 执行了
+> `git checkout`，把同一批里还没提交的 cylinder 实现一起还原掉了。`git checkout <file>`
+> 作用在有未提交改动的文件上就是丢弃，没有确认。
+
 #### 还有一处不匹配，记下来但不改
 
 产品的 PanoRect 一次出**两张** MRT（upper=slave、lower=master），而

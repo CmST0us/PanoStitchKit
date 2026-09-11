@@ -70,6 +70,33 @@ struct PanoRectKernelParameters {
     PanoRectEye eye = PanoRectEye::master;
 };
 
+// `studio1211.cylinder` 的 kernel 名。
+inline constexpr const char* kCylinderKernel = "studio1211.cylinder";
+
+// `kCylinderKernel` 的标量参数块。
+//
+// 网格的两张 texcoord 表走**两个缓冲**（master、slave），行区间这四个整数是
+// 标量所以走这里。把行区间塞进缓冲头部也能跑，但那样缓冲的元素数就不再等于
+// 网格点数，长度校验随之失去意义。
+//
+// 布局是契约，理由同 `PanoRectKernelParameters`。
+struct CylinderKernelParameters {
+    std::uint32_t outputWidth = 0;
+    std::uint32_t outputHeight = 0;
+    std::uint32_t meshWidth = 0;
+    std::uint32_t meshHeight = 0;
+    std::uint32_t masterRowBegin = 0;
+    std::uint32_t masterRowEnd = 0;
+    std::uint32_t slaveRowBegin = 0;
+    std::uint32_t slaveRowEnd = 0;
+    // 对应 PanoRectPass::getOverlapRatio() 写入 fragment buffer(1) 的值。
+    float stitchWidth = 0.2F;
+    std::int32_t effectTextureHeight = 0;
+    // 传进来的 mesh 必须已经是该帧最终 mesh。这个标志只是把上游的事实带下来，
+    // **不会**让 cylinder 再作用一次增稳——重复作用会把增稳叠两遍。
+    std::uint32_t meshContainsIntraFrameStabilization = 1;
+};
+
 // host 域上的配方 kernel 派发。
 //
 // 它是**软件替代**：`PlanCompiler::isAccelerated` 认 host 域为非加速，所以
@@ -81,6 +108,7 @@ public:
                           ResourceDomainID domain)
         : access_(std::move(access)), domain_(domain) {}
 
+    // 认两个 kernel：`studio1211.pano_rect` 与 `studio1211.cylinder`。
     bool supports(const ComputeRequest& request) const override;
     Result<ResourceLease> submit(const ComputeRequest& request,
                                  std::span<const ImageSurface> images,
@@ -91,6 +119,19 @@ public:
     std::size_t dispatchCount() const noexcept { return dispatches_; }
 
 private:
+    // 两个 kernel 各自的实现。公共校验（数量、域、输出可写）留在 submit 里，
+    // 免得两条路各写一遍然后慢慢分叉。
+    Result<ResourceLease> submitPanoRect(const ComputeRequest& request,
+                                         std::span<const ImageSurface> images,
+                                         std::span<const BufferSurface> buffers,
+                                         std::span<const std::byte> parameters,
+                                         WritableLease output);
+    Result<ResourceLease> submitCylinder(const ComputeRequest& request,
+                                         std::span<const ImageSurface> images,
+                                         std::span<const BufferSurface> buffers,
+                                         std::span<const std::byte> parameters,
+                                         WritableLease output);
+
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
     std::size_t dispatches_ = 0;
