@@ -160,6 +160,7 @@ def scan() -> list[Asset]:
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
+    "src/eis_rotation.cpp": "plugins/recipes/studio1211",
     "src/hevc_configuration.cpp": "plugins/containers/hevc",
     "src/rgba16_flow.cpp": "platforms/providers/host/src/rgba16_warp.cpp",
     "src/osv_demuxer_ffmpeg.cpp": "plugins/containers/osv",
@@ -271,8 +272,6 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                           "并产出 modules/Platform 的 DeviceDescriptor；"
                           "会话外观与二十余个渲染入口的转发属于组合层，"
                           "整份搬过去等于重建那个单体",
-    "src/eis_rotation.cpp": "七个纯矩阵函数与两个工厂标定入口 → "
-                            "plugins/recipes/studio1211；缺省方向与微调入口待迁",
     "src/metal_gpu.cpp": "运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、"
                          "AIR 库注册，以及 globalRotation kernel → "
                          "platforms/providers/metal；PanoRect 与 CPST Cylinder 已迁入；"

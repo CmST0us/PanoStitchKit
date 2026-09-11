@@ -185,8 +185,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_pano_mesh |
-| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_pano_mesh |
+| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_eis_rotation, migration_pano_mesh |
+| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_eis_rotation, migration_pano_mesh |
 
 ### plugins/recipes/studio1211　`P2`　45 文件 / 16,808 行
 
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 45 |
-| 部分迁移 | 9 |
-| 待迁移 | 100 |
+| 已完整迁移 | 46 |
+| 部分迁移 | 8 |
+| 待迁移 | 99 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 31,437 |
-| 完成度（按行） | 42.0% |
+| 待迁移行数 | 31,176 |
+| 完成度（按行） | 42.5% |
 
 ### 已迁移
 
@@ -429,6 +429,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/edge_compensation.cpp` | plugins/recipes/studio1211 |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
+| `src/eis_rotation.cpp` | plugins/recipes/studio1211 |
 | `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
 | `src/flow.cpp` | plugins/recipes/studio1211/src/optical_flow.cpp |
 | `src/hevc_configuration.cpp` | plugins/containers/hevc |
@@ -468,7 +469,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_global_render.cpp` | 矩阵合成 composeGlobalRotation → plugins/recipes/studio1211；两个 CPU 渲染入口 → platforms/providers/host；从研究 Runtime Host 矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层 |
-| `src/eis_rotation.cpp` | 七个纯矩阵函数与两个工厂标定入口 → plugins/recipes/studio1211；缺省方向与微调入口待迁 |
 | `src/gpu_compute.cpp` | 后端发现（queryGpuComputeBackends 的探测部分）→ platforms/providers/{gles,metal}/discovery.cpp，并产出 modules/Platform 的 DeviceDescriptor；会话外观与二十余个渲染入口的转发属于组合层，整份搬过去等于重建那个单体 |
 | `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 operation 也已迁入（网格与逐列补偿的契约在 modules/Contracts）；DMA-BUF 路径与 AI 重采样待迁 |
 | `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；PanoRect 与 CPST Cylinder 已迁入；其余渲染 operation（补偿与统计各 stage、原生帧桥接、AI 重采样）待逐个迁入 |
@@ -498,7 +498,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `osv_frame_scheduler.cpp` | 309 | modules/Runtime | P1 |
 | `ai_metal_cache.hpp` | 299 | unclassified | - |
 | `hevc_annexb.cpp` | 277 | plugins/containers + plugins/sinks | P2 |
-| `eis_rotation.cpp` | 261 | plugins/recipes/studio1211/geometry | P2 |
+| `compensation_images.cpp` | 260 | plugins/recipes/studio1211/photometric | P2 |
 
 ## 进入产品库但无测试引用
 
