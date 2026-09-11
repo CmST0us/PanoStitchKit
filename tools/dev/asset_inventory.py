@@ -268,6 +268,11 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                 "plugins/recipes/studio1211；两个 CPU 渲染入口 → "
                                 "platforms/providers/host；从研究 Runtime Host "
                                 "矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层",
+    "src/gpu_compute.cpp": "后端发现（queryGpuComputeBackends 的探测部分）→ "
+                          "platforms/providers/{gles,metal}/discovery.cpp，"
+                          "并产出 modules/Platform 的 DeviceDescriptor；"
+                          "会话外观与二十余个渲染入口的转发属于组合层，"
+                          "整份搬过去等于重建那个单体",
     "src/eis_rotation.cpp": "七个纯矩阵函数与两个工厂标定入口 → "
                             "plugins/recipes/studio1211；缺省方向与微调入口待迁",
     "src/metal_gpu.cpp": "运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、"

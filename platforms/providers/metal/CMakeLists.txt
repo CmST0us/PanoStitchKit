@@ -6,6 +6,7 @@
 
 add_library(pano_provider_metal STATIC
     src/context.cpp
+    src/discovery.cpp
     src/kernels/cylinder.cpp
     src/kernels/global_rotation.cpp
     src/kernels/pano_rect.cpp
@@ -17,7 +18,7 @@ add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
 
 target_include_directories(pano_provider_metal
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(pano_provider_metal PUBLIC Pano::Core Pano::Contracts)
+target_link_libraries(pano_provider_metal PUBLIC Pano::Core Pano::Contracts Pano::Platform)
 target_compile_features(pano_provider_metal PUBLIC cxx_std_20)
 set_target_properties(pano_provider_metal PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)

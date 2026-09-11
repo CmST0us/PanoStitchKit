@@ -315,6 +315,42 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### 后端发现：`gpu_compute.cpp` 只迁探测，不迁转发
+
+`gpu_compute.cpp` 是一个会话外观，往后端实现转发二十余个渲染入口。那些 kernel
+现在已经分别住在 `providers/{gles,metal}` 里，**整份搬过去等于重建那个单体**。
+所以这次只迁真正属于平台层的那部分：**后端发现**。
+
+`platforms/providers/{gles,metal}/discovery.{hpp,cpp}` 各提供一个 `probeDevice()`，
+探测一次就释放——发现阶段建出上下文并留着，会让"看看有什么"变成"占住一块 GPU"，
+而调用方此时还没决定用不用。**没有可用设备返回空 optional 而不是错误**：把
+"这台机器没有 GPU"报成错误，会让每一条正常的纯 CPU 链路都先处理一次假错误。
+
+探测结果产出 `modules/Platform` 的 `DeviceDescriptor`，于是三层身份第一次被真正
+填上：
+
+| | GLES | Metal |
+| --- | --- | --- |
+| `PhysicalDeviceID` | renderer 字符串的令牌 | 设备名的令牌 |
+| `BackendDeviceID` | `"gles"` 的令牌 | `"metal"` 的令牌 |
+| `ResourceDomainID` | 只声明 host | 只声明 host |
+
+两点写进了注释：令牌**不是硬件指纹**（两套 API 看同一块卡给出的名字通常不同，
+所以 `sameHardware()` 对 GLES↔CUDA 只会答"不同"，那是保守的正确答案）；只声明
+host 域是因为 DMA-BUF / IOSurface 的可达性必须由两端 adapter 逐边协商，凭
+"都是 GPU"推断出来的共享会在跨厂商时静默产生错图。
+
+对照（`tests/test_migration_gpu_discovery.cpp`，两平台都跑）：设备名、API 版本、
+最大纹理尺寸、软件光栅化判断与旧的 `queryGpuComputeBackends()` 一致。板子上
+`Mali-G610 (Panfrost) / OpenGL ES 3.1 Mesa 25.2.8`，Mac 上 `Apple M1 Max`。
+
+反向验证时发现一条检查**哪台机器都跑不到**：「GLES 与 Metal 是两个不同的
+backend device」原本写成"两边都探到时才比"，而板子有 GLES 没 Metal、Mac 有 Metal
+没 GLES。改成**不经过探测**——直接构造两个 probe 比较描述符，身份只由名字决定，
+不需要真有硬件。改完之后把身份令牌改成常量，两个平台都会失败。
+
+---
+
 #### MP4 封装迁入容器插件
 
 `hevc_mp4_muxer_ffmpeg.cpp`（741 行）与它的 stub 迁入 `plugins/containers/mp4/`，
