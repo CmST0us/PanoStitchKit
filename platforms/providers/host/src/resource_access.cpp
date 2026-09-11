@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 
 #include "pano/platforms/host/image_view.hpp"
 
@@ -11,16 +12,31 @@ namespace {
 class PoolImageView : public MappedImageView {
 public:
     PoolImageView(ImageDescriptor descriptor, std::uint8_t* data,
-                  std::size_t rowStride)
-        : descriptor_(descriptor), data_(data), rowStride_(rowStride) {}
+                  std::size_t rowStride,
+                  HostResourcePool::PlaneLayout second = {})
+        : descriptor_(descriptor),
+          data_(data),
+          rowStride_(rowStride),
+          second_(second) {}
 
-    std::size_t planeCount() const noexcept override { return 1U; }
+    std::size_t planeCount() const noexcept override {
+        return second_.height == 0U ? 1U : 2U;
+    }
     Result<Plane> plane(std::size_t index) const override {
-        if (index != 0U) {
-            return makeError(domain::platform, ErrorCode::outOfBounds,
-                             "交错格式只有一个平面");
+        if (index == 0U) {
+            return Plane{data_, rowStride_, descriptor_.width,
+                         descriptor_.height};
         }
-        return Plane{data_, rowStride_, descriptor_.width, descriptor_.height};
+        // 半平面的第二个平面：色度，半高，与亮度同宽的字节数。
+        //
+        // **宽度报的是亮度宽**，因为一行色度是 W/2 个样本对——按"色度宽 W/2"
+        // 报会让按 `width * bytesPerPixel` 算行长的调用方少算一半。
+        if (index == 1U && second_.height != 0U) {
+            return Plane{data_ + second_.offset, second_.rowStride,
+                         descriptor_.width, second_.height};
+        }
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "这个格式没有第 " + std::to_string(index) + " 个平面");
     }
     const ImageDescriptor& descriptor() const noexcept override {
         return descriptor_;
@@ -30,6 +46,7 @@ private:
     ImageDescriptor descriptor_;
     std::uint8_t* data_ = nullptr;
     std::size_t rowStride_ = 0;
+    HostResourcePool::PlaneLayout second_;
 };
 
 class PoolBufferView : public MappedBufferView {
@@ -99,8 +116,11 @@ Result<std::unique_ptr<MappedImageView>> HostResourceAccess::mapRead(
     if (!bytes) return std::move(bytes).error();
     auto stride = pool_->rowStrideFor(surface.lease().descriptor());
     if (!stride) return std::move(stride).error();
-    return std::unique_ptr<MappedImageView>{new PoolImageView{
-        surface.descriptor(), bytes.value().data(), stride.value()}};
+    auto second = pool_->secondPlaneFor(surface.lease().descriptor());
+    if (!second) return std::move(second).error();
+    return std::unique_ptr<MappedImageView>{
+        new PoolImageView{surface.descriptor(), bytes.value().data(),
+                          stride.value(), second.value()}};
 }
 
 Result<std::unique_ptr<MappedBufferView>> HostResourceAccess::mapReadBuffer(
@@ -124,19 +144,44 @@ Result<std::unique_ptr<MappedImageView>> HostResourceAccess::mapOutput(
     if (!stride) return std::move(stride).error();
     // 描述与分配必须对得上。写租约只知道字节数，图像描述来自调用方——两者
     // 分属不同来源，所以这里要真的比一次；相信调用方等于把越界写当成正常路径。
-    const std::size_t rowBytes =
-        static_cast<std::size_t>(descriptor.width) *
+    // 半平面的字节数不是 stride × height：还有半高的色度平面。按交错格式的
+    // 公式去校验会**低估**，于是一个更大的描述也能通过。
+    const std::size_t perPixel =
         bytesPerPixel(descriptor.sample, descriptor.channels);
-    if (rowBytes > stride.value() ||
-        static_cast<std::uint64_t>(stride.value()) * descriptor.height >
-            resource.sizeInBytes) {
+    std::uint64_t required = 0;
+    if (descriptor.channels == ChannelOrder::yuv420SemiPlanar) {
+        const std::size_t sampleBytes =
+            descriptor.sample == SampleType::unorm16 ? 2U : 1U;
+        const std::size_t lumaRow =
+            static_cast<std::size_t>(descriptor.width) * sampleBytes;
+        if (lumaRow > stride.value()) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "图像描述的亮度行宽超出该分配的行跨度");
+        }
+        required = static_cast<std::uint64_t>(stride.value()) *
+                descriptor.height +
+            static_cast<std::uint64_t>(lumaRow) * (descriptor.height / 2U);
+    } else {
+        const std::size_t rowBytes =
+            static_cast<std::size_t>(descriptor.width) * perPixel;
+        if (rowBytes > stride.value()) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "图像描述的行宽超出该分配的行跨度");
+        }
+        required =
+            static_cast<std::uint64_t>(stride.value()) * descriptor.height;
+    }
+    if (required > resource.sizeInBytes) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
                          "图像描述超出该分配的字节数");
     }
     auto bytes = pool_->bytesFor(resource);
     if (!bytes) return std::move(bytes).error();
+    auto second = pool_->secondPlaneFor(resource);
+    if (!second) return std::move(second).error();
     return std::unique_ptr<MappedImageView>{
-        new PoolImageView{descriptor, bytes.value().data(), stride.value()}};
+        new PoolImageView{descriptor, bytes.value().data(), stride.value(),
+                          second.value()}};
 }
 
 Result<std::unique_ptr<MappedBufferView>> HostResourceAccess::mapOutputBuffer(
