@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 51 |
+| 已完整迁移 | 52 |
 | 部分迁移 | 7 |
-| 待迁移 | 94 |
+| 待迁移 | 93 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,549 |
-| 完成度（按行） | 43.6% |
+| 待迁移行数 | 30,504 |
+| 完成度（按行） | 43.7% |
 
 ### 已迁移
 
@@ -445,6 +445,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/internal/eis_heading_atan2.hpp` | plugins/recipes/studio1211 heading_math.hpp |
 | `src/internal/metal_float_sampler.hpp` | platforms/providers/host metal_compatible_math.hpp |
 | `src/internal/metal_reciprocal.hpp` | platforms/providers/host/src/metal_compatible_math.cpp |
+| `src/internal/mpp_p010.hpp` | platforms/providers/rockchip-mpp |
 | `src/internal/nn_fixed16.hpp` | platforms/providers/host ordinary_fixed16.hpp |
 | `src/internal/nn_sha256.hpp` | modules/Core/include/pano/core/digest.hpp |
 | `src/mps_gaussian_portable.cpp` | platforms/providers/host/src/gaussian_blur.cpp |
