@@ -7,6 +7,7 @@ add_library(pano_contracts STATIC
     src/completion.cpp
     src/describe.cpp
     src/image.cpp
+    src/p010.cpp
     src/resource.cpp
 )
 add_library(Pano::Contracts ALIAS pano_contracts)
