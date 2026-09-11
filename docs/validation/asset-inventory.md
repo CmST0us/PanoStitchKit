@@ -14,7 +14,7 @@
 | 受清点文件 | 255 |
 | 合计行数 | 78,120 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 82 |
+| 有测试引用 | 83 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -158,8 +158,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `video_metadata.cpp` | 2249 | ✓ | migration_oq101_configuration, migration_slice_sampling, migration_video_metadata |
-| `video_metadata.hpp` | 202 | ✓ | migration_oq101_configuration, migration_slice_sampling, migration_video_metadata |
+| `video_metadata.cpp` | 2249 | ✓ | migration_eis_runtime, migration_oq101_configuration, migration_slice_sampling, migration_video_metadata |
+| `video_metadata.hpp` | 202 | ✓ | migration_eis_runtime, migration_oq101_configuration, migration_slice_sampling, migration_video_metadata |
 | `dji_studio_resources.cpp` | 160 | ✓ | — |
 | `dji_studio_resources.hpp` | 45 | ✓ | — |
 | `configuration_generation.hpp` | 41 | ✓ | — |
@@ -271,15 +271,15 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `eis_rotation.cpp` | 261 | ✓ | migration_eis, migration_eis_rotation |
 | `pano_rect.hpp` | 250 | ✓ | cylinder_cpst, eis_cpu_cylinder, gpu_compute, high_precision_pipeline, migration_gles_cylinder, migration_gles_dmabuf_pano_rect, migration_gles_pano_rect, migration_metal_cylinder, migration_metal_fused, migration_metal_pano_rect, migration_pano_rect, rgba16_float_path |
 | `eis.hpp` | 241 | ✓ | migration_eis, migration_slice_sampling |
-| `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer |
+| `eis_stabilizer.cpp` | 200 | ✓ | eis_stabilizer, migration_eis_runtime |
 | `projection.cpp` | 120 | ✓ | migration_projection |
 | `eis_heading_atan2.hpp` | 93 | ✓ | — |
 | `eis_rotation.hpp` | 92 | ✓ | migration_eis, migration_eis_rotation |
 | `eis_global_render.hpp` | 79 | ✓ | eis_global_render, gpu_compute, metal_gpu, migration_global_rotation_cpu, rgba16_float_path |
 | `eis_half_angle_math.hpp` | 63 | ✓ | — |
 | `projection.hpp` | 47 | ✓ | migration_projection |
-| `eis_stabilizer.hpp` | 40 | ✓ | eis_stabilizer |
-| `eis_frame_matrices.hpp` | 38 | ✓ | — |
+| `eis_stabilizer.hpp` | 40 | ✓ | eis_stabilizer, migration_eis_runtime |
+| `eis_frame_matrices.hpp` | 38 | ✓ | migration_eis_runtime |
 
 ### plugins/recipes/studio1211/photometric　`P2`　31 文件 / 6,273 行
 
@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 54 |
-| 部分迁移 | 14 |
+| 部分迁移 | 15 |
 | 待迁移 | 91 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 30,009 |
@@ -418,8 +418,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 剩余行数的去向 | 行数 | 说明 |
 | --- | ---: | --- |
 | 按决定保留到 P5 | 11,030 | 见下表，每条都指向 ROADMAP 里的决定 |
-| 大文件的剩余部分 | 12,156 | 已迁走一部分，剩下的仍要迁 |
-| 尚未开始 | 6,823 | |
+| 大文件的剩余部分 | 12,356 | 已迁走一部分，剩下的仍要迁 |
+| 尚未开始 | 6,623 | |
 
 ### 按决定保留到 P5
 
@@ -503,6 +503,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_images.cpp` | 传统补偿一帧的编排（构造时的 DSP 几何、extent 与曲线滤波系数；分析链的直方图采集 → 归约 → 边界 → 灰度 → 块可信度 → 颜色统计 → 求解）→ plugins/recipes/studio1211/compensation_pipeline。AI 那条带状态的 Analyzer 类未迁——它跨 GLES/Metal 与串行 worker，属于组合层 |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_global_render.cpp` | 矩阵合成 composeGlobalRotation → plugins/recipes/studio1211；两个 CPU 渲染入口 → platforms/providers/host；从研究 Runtime Host 矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层 |
+| `src/eis_stabilizer.cpp` | 姿态采样（行时间在 float 上连乘、曝光在 double 上算、相位走整数除法、previous 为空时复制当前组）与时序前置（含 3840×3840 的硬要求）→ plugins/recipes/studio1211/eis_runtime，逐位对照；Studio 视图矩阵的合成同样迁入，但旧的 studioView 是文件私有的，只能经 stabilizer::matrices() 间接触及——**逐位对照够不到它**，目前由性质断言约束（基变换对合、不对易），这是写明的缺口。stabilizer 的状态机待迁 |
 | `src/gpu_compute.cpp` | 后端发现（queryGpuComputeBackends 的探测部分）→ platforms/providers/{gles,metal}/discovery.cpp，并产出 modules/Platform 的 DeviceDescriptor；会话外观与二十余个渲染入口的转发属于组合层，整份搬过去等于重建那个单体 |
 | `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 operation、AI 重采样、DMA-BUF 导入（EGL 属性构造、AFBC modifier、NV12/NV15 双平面偏移与有界LRU 缓存）也已迁入（网格与逐列补偿的契约在 modules/Contracts）；把基础着色器改写成外部纹理版本的 externalSamplingSource 与裁剪/存储尺寸绑定也已迁入；DMA-BUF 版 PanoRect **不需要**独立路径——导入 + 外部采样改写 + 已迁 kernel 的组合与它逐字节相同（见 tests/test_migration_gles_dmabuf_pano_rect.cpp）；DMA-BUF 版 Cylinder、AI warp/overlap/prepare/blend 与 ordinary 统计待迁 |
 | `src/gpu_stage_validation.cpp` | 全局旋转的合法性判据与尺寸补全 → modules/Contracts/global_rotation，三个后端共用（此前 GlobalRotation3 有四份定义、行列式有三份实现，默认值还不一致）；网格、遮罩与逐列补偿的校验此前已作为 contracts 类型的成员迁出；Cylinder 的 EffectControl→textureScale 落在配方（算式逐字一致），标量范围检查落在两个 provider；PanoRect 的行区间检查落在 provider，写法不同但在 rowCount≠0 已先检查的前提下等价。整份已落位 |
@@ -574,4 +575,4 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/internal/gles_edge_statistics.hpp` — 160 行 → platforms/providers/opengl
 - `src/metal_p010_stub.cpp` — 154 行 → platforms/providers/metal
 - `src/pis_flow_ai_coreml_portable.cpp` — 151 行 → plugins/recipes/studio1211
-- …… 另有 98 个文件
+- …… 另有 97 个文件
