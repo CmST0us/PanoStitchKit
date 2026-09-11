@@ -30,7 +30,8 @@ Status StageExecutor::bindStage(StageID stage,
     return success();
 }
 
-Result<std::vector<ImageSurface>> StageExecutor::run() {
+Result<std::vector<ImageSurface>> StageExecutor::run(
+    const FrameSet& frames) {
     if (services_->deviceLost()) {
         return makeError(domain::runtime, ErrorCode::deviceLost,
                          "设备已丢失，不能执行计划");
@@ -38,9 +39,13 @@ Result<std::vector<ImageSurface>> StageExecutor::run() {
 
     std::vector<ImageSurface> previous;
     for (const PlannedStage& stage : plan_->stages()) {
-        if (stage.capability != capabilities::computeProviding) {
+        const bool isCompute =
+            stage.capability == capabilities::computeProviding;
+        const bool isImageOp =
+            stage.capability == capabilities::imageProcessing;
+        if (!isCompute && !isImageOp) {
             return makeError(domain::runtime, ErrorCode::unsupported,
-                             "这一版执行器只跑 computeProviding 的 stage")
+                             "这一版执行器还不跑这种能力的 stage")
                 .with("stage", stage.name)
                 .with("capability", stage.capability.describe());
         }
@@ -51,30 +56,15 @@ Result<std::vector<ImageSurface>> StageExecutor::run() {
                 .with("stage", stage.name);
         }
 
-        // 按**名字**解析。计划选定的是哪一个实现，执行的就必须是哪一个。
-        auto provider =
-            registry_->acquireNamed<ComputeProviding>(stage.provider);
-        if (!provider) return std::move(provider).error();
-
-        // 请求来自计划里的探针——编译期筛候选用的就是它。没有探针的
-        // computeProviding stage 无法执行：那意味着编译期根本没问过候选能不能
-        // 做这一步，选中的实现可能一个 kernel 都不认。
-        if (!stage.computeProbe) {
+        // 请求来自计划里的探针——编译期筛候选用的就是它。没有探针意味着
+        // 编译期根本没问过候选能不能做这一步，选中的实现可能一个 kernel 都不认。
+        if (isCompute ? !stage.computeProbe : !stage.imageProbe) {
             return makeError(domain::runtime, ErrorCode::notReady,
                              "这个 stage 没有探针，编译期没有验证过候选")
                 .with("stage", stage.name);
         }
-        const ComputeRequest& request = *stage.computeProbe;
-        if (!provider.value()->supports(request)) {
-            // 编译期它说能做，执行时说不能——这是计划与实现之间的分歧，
-            // 必须如实报出来，不能换一个 provider 顶上。
-            return makeError(domain::runtime, ErrorCode::unsupported,
-                             "计划选定的 provider 拒绝了这次请求")
-                .with("stage", stage.name)
-                .with("provider", stage.provider);
-        }
 
-        auto inputs = found->second->bind(previous);
+        auto inputs = found->second->bind(frames, previous);
         if (!inputs) return std::move(inputs).error();
 
         // 输出从设备预算里取。取不到是预算问题，如实报告而不是绕过预算。
@@ -92,19 +82,63 @@ Result<std::vector<ImageSurface>> StageExecutor::run() {
             targets.push_back(std::move(lease).value());
         }
 
-        auto leases = provider.value()->submit(
-            request, inputs.value().images, inputs.value().buffers,
-            inputs.value().parameters, std::span<WritableLease>{targets});
-        if (!leases) return std::move(leases).error();
-        if (leases.value().size() != stage.outputCount) {
+        std::vector<ResourceLease> leases;
+        if (isCompute) {
+            // 按**名字**解析。计划选定的是哪一个实现，执行的就必须是哪一个。
+            auto provider =
+                registry_->acquireNamed<ComputeProviding>(stage.provider);
+            if (!provider) return std::move(provider).error();
+            const ComputeRequest& request = *stage.computeProbe;
+            if (!provider.value()->supports(request)) {
+                // 编译期它说能做，执行时说不能——这是计划与实现之间的分歧，
+                // 必须如实报出来，不能换一个 provider 顶上。
+                return makeError(domain::runtime, ErrorCode::unsupported,
+                                 "计划选定的 provider 拒绝了这次请求")
+                    .with("stage", stage.name)
+                    .with("provider", stage.provider);
+            }
+            auto result = provider.value()->submit(
+                request, inputs.value().images, inputs.value().buffers,
+                inputs.value().parameters, std::span<WritableLease>{targets});
+            if (!result) return std::move(result).error();
+            leases = std::move(result).value();
+        } else {
+            // 固定功能 2D：一张进、一张出。
+            //
+            // 这里**不再**重复校验输出张数——那是图的性质，`PlanCompiler`
+            // 已经在编译期拒绝了，而且那里的诊断说的是"图不合法"而不是
+            // "provider 少还了租约"。这里只管本帧的输入形状。
+            if (inputs.value().images.size() != 1U) {
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "固定功能 2D 的 stage 只收一张输入")
+                    .with("stage", stage.name);
+            }
+            auto provider =
+                registry_->acquireNamed<ImageProcessing>(stage.provider);
+            if (!provider) return std::move(provider).error();
+            const ImageOperationRequest& request = *stage.imageProbe;
+            if (!provider.value()->supports(request)) {
+                return makeError(domain::runtime, ErrorCode::unsupported,
+                                 "计划选定的 provider 拒绝了这次请求")
+                    .with("stage", stage.name)
+                    .with("provider", stage.provider);
+            }
+            auto result = provider.value()->submit(
+                request, inputs.value().images.front(),
+                std::move(targets.front()));
+            if (!result) return std::move(result).error();
+            leases.push_back(std::move(result).value());
+        }
+
+        if (leases.size() != stage.outputCount) {
             return makeError(domain::runtime, ErrorCode::incompatibleSurface,
                              "provider 返回的租约数与计划的输出张数不一致")
                 .with("stage", stage.name);
         }
 
         std::vector<ImageSurface> produced;
-        produced.reserve(leases.value().size());
-        for (ResourceLease& lease : leases.value()) {
+        produced.reserve(leases.size());
+        for (ResourceLease& lease : leases) {
             produced.emplace_back(stage.output, std::move(lease));
         }
         previous = std::move(produced);

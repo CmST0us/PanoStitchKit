@@ -35,6 +35,25 @@ public:
     }
 };
 
+// 什么请求都接。用它构造多输出的 stage——固定功能 2D 是单输入单输出，
+// 编译器现在会直接拒绝多输出的 imageProcessing 图（那是图的性质）。
+class AnyCompute : public ComputeProviding {
+public:
+    bool supports(const ComputeRequest&) const override { return true; }
+    Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest&, std::span<const ImageSurface>,
+        std::span<const BufferSurface>, std::span<const std::byte>,
+        std::span<WritableLease> outputs) override {
+        std::vector<ResourceLease> published;
+        for (WritableLease& target : outputs) {
+            auto lease = std::move(target).publish(immediateCompletion());
+            if (!lease) return std::move(lease).error();
+            published.push_back(std::move(lease).value());
+        }
+        return published;
+    }
+};
+
 class NoopEncoder : public VideoEncoding {
 public:
     Result<SubmitOutcome> submit(ImageSurface) override {
@@ -396,8 +415,8 @@ void testDisabledProvidersAreExcludedWithAReason() {
 void testMultipleOutputsCostAndFingerprintMore() {
     const DeviceCatalog catalog = makeCatalog();
     ProviderRegistry registry;
-    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
-                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<ComputeProviding>("fake.gpu.compute", kGpu,
+                                         std::make_shared<AnyCompute>());
     (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
                                       std::make_shared<NoopEncoder>());
     const CapabilityGraph graph{catalog, registry};
@@ -405,8 +424,11 @@ void testMultipleOutputsCostAndFingerprintMore() {
     interop.allowNativeShare(domains::host, domains::host, {});
     PlanCompiler compiler{catalog, graph, interop};
 
+    // 用 computeProviding 的 stage：固定功能 2D 是单输出的，多输出的
+    // imageProcessing 图现在会被编译器直接拒绝（见 testImageStagesAreSingleOutput）。
     StageGraph single = makeGraph();
-    StageGraph doubled = makeGraph();
+    single.stages.front().capability = capabilities::computeProviding;
+    StageGraph doubled = single;
     doubled.stages.front().outputCount = 2;
 
     ExecutionPolicy policy;
@@ -429,9 +451,9 @@ void testMultipleOutputsCostAndFingerprintMore() {
     // **只有这一组能证明张数本身进了指纹**：两份计划的总张数相同（3 张），
     // 只是分布不同，于是 reservedBytes 完全一致。它们仍然是两份不同的计划：
     // 哪一个 stage 要同时持有两张面，决定了峰值出现在哪里。
-    StageGraph frontHeavy = makeGraph();
+    StageGraph frontHeavy = single;
     frontHeavy.stages.front().outputCount = 2;
-    StageGraph backHeavy = makeGraph();
+    StageGraph backHeavy = single;
     backHeavy.stages.back().outputCount = 2;
     auto frontPlan = compiler.compile(frontHeavy, policy);
     auto backPlan = compiler.compile(backHeavy, policy);
@@ -453,9 +475,35 @@ void testMultipleOutputsCostAndFingerprintMore() {
     CHECK(!compiler.compile(doubled, tight));
 
     // 一张都不出的 stage 是无意义的，如实拒绝而不是当成一张。
-    StageGraph none = makeGraph();
+    StageGraph none = single;
     none.stages.front().outputCount = 0;
     CHECK(!compiler.compile(none, policy));
+}
+
+// 固定功能 2D 的 stage 只能有一张输出，而这是**图的性质**。
+//
+// 在编译期拒绝，不是留给执行器。等到第 N 帧由执行器发现 provider 少还了
+// 租约时，诊断会指向 provider，而错的是图。
+void testImageStagesAreSingleOutput() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoding>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    interop.allowNativeShare(domains::host, domains::host, {});
+    PlanCompiler compiler{catalog, graph, interop};
+
+    ExecutionPolicy policy;
+    CHECK(compiler.compile(makeGraph(), policy).hasValue());
+
+    StageGraph doubled = makeGraph();
+    doubled.stages.front().outputCount = 2;
+    auto refused = compiler.compile(doubled, policy);
+    CHECK(!refused);
+    if (!refused) CHECK(refused.error().code() == ErrorCode::invalidArgument);
 }
 
 void testEmptyAndInvalidGraphs() {
@@ -494,6 +542,7 @@ int main() {
     testFingerprintTracksTheWholePlan();
     testDisabledProvidersAreExcludedWithAReason();
     testMultipleOutputsCostAndFingerprintMore();
+    testImageStagesAreSingleOutput();
     testEmptyAndInvalidGraphs();
 
     if (failures != 0) {

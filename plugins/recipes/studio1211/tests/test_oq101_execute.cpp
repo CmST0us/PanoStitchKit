@@ -41,6 +41,8 @@ void check(bool ok, const std::string& what) {
 
 constexpr BackendDeviceID kHostDevice{20};
 constexpr StageID kPanoRect{1};
+constexpr CameraID kMasterCamera{0};
+constexpr CameraID kSlaveCamera{1};
 constexpr std::uint32_t kSourceSize = 16;
 constexpr std::uint32_t kOutWidth = 8;
 constexpr std::uint32_t kOutHeight = 4;
@@ -152,19 +154,26 @@ Result<BufferSurface> makeRemap(HostResourcePool& pool,
 // 它**不知道**计划把这一步排到了哪个 provider。
 class PanoRectBinding : public StageBinding {
 public:
-    PanoRectBinding(ImageSurface master, ImageSurface slave,
-                    BufferSurface remap)
-        : master_(std::move(master)),
-          slave_(std::move(slave)),
-          remap_(std::move(remap)) {}
+    // remap 表是**每片段**的，两眼是**每帧**的。所以表在构造时传进来，
+    // 两眼从 FrameSet 里按相机号取。
+    explicit PanoRectBinding(BufferSurface remap) : remap_(std::move(remap)) {}
 
-    Result<StageInputs> bind(
-        std::span<const ImageSurface> previous) override {
+    Result<StageInputs> bind(const FrameSet& frames,
+                             std::span<const ImageSurface> previous) override {
         // 第一个 stage 没有上游输出。收到非空就是执行器接错了链。
         if (!previous.empty()) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
                              "PanoRect 是第一个 stage，不该有上游输出");
         }
+        // **按相机号取，不按下标。** 少一只眼时 observation() 返回 nullptr
+        // 而不是"第 0 路"，正是为了不让缺一路变成静默地用错一路。
+        const CameraObservation* master = frames.observation(kMasterCamera);
+        const CameraObservation* slave = frames.observation(kSlaveCamera);
+        if (master == nullptr || slave == nullptr) {
+            return makeError(domain::runtime, ErrorCode::invalidArgument,
+                             "本帧缺一只眼");
+        }
+
         PanoRectKernelParameters params;
         params.outputWidth = kOutWidth;
         params.outputHeight = kOutHeight;
@@ -172,7 +181,7 @@ public:
         params.meshHeight = 4;
 
         StageInputs inputs;
-        inputs.images = {master_, slave_};
+        inputs.images = {master->image, slave->image};
         inputs.buffers = {remap_};
         inputs.parameters.resize(sizeof(params));
         std::memcpy(inputs.parameters.data(), &params, sizeof(params));
@@ -180,8 +189,6 @@ public:
     }
 
 private:
-    ImageSurface master_;
-    ImageSurface slave_;
     BufferSurface remap_;
 };
 
@@ -283,6 +290,12 @@ int main() {
           "夹具建起来了");
     if (!master || !slave || !remap) return 1;
 
+    // 本帧的两路观测。相机号是绑定用来取眼的键。
+    const FrameSet frames{
+        FrameID{ClipID{1}, Epoch{1}, 1},
+        {CameraObservation{kMasterCamera, MediaTime{}, master.value()},
+         CameraObservation{kSlaveCamera, MediaTime{}, slave.value()}}};
+
     const DeviceCatalog catalog = makeCatalog();
     ProviderRegistry registry;
     // **先**注册那个什么都不做的。计划编译会把它过滤掉（它的 supports() 说
@@ -316,7 +329,7 @@ int main() {
     // ---- 漏绑必须失败，而不是跳过那一步 ----
     {
         StageExecutor bare{plan.value(), registry, services};
-        auto ran = bare.run();
+        auto ran = bare.run(frames);
         check(!ran, "没有绑定的 stage 不执行，如实失败");
         check(bare.dispatchCount() == 0U, "失败时没有派发过");
     }
@@ -335,9 +348,8 @@ int main() {
         if (chain) {
             StageExecutor executor{chain.value(), registry, services};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(
-                               master.value(), slave.value(), remap.value()));
-            auto ran = executor.run();
+                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+            auto ran = executor.run(frames);
             check(!ran, "第二级没绑定时整条链失败，而不是跳过它");
             check(executor.dispatchCount() == 1U,
                   "第一级跑过了，第二级没有");
@@ -359,9 +371,8 @@ int main() {
         if (shortPlan) {
             StageExecutor executor{shortPlan.value(), shortRegistry, services};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(
-                               master.value(), slave.value(), remap.value()));
-            check(!executor.run(),
+                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+            check(!executor.run(frames),
                   "返回的租约数与计划的输出张数不符被拒绝");
         }
     }
@@ -369,8 +380,7 @@ int main() {
     // ---- 绑一个计划里不存在的 stage ----
     {
         StageExecutor executor{plan.value(), registry, services};
-        auto binding = std::make_shared<PanoRectBinding>(
-            master.value(), slave.value(), remap.value());
+        auto binding = std::make_shared<PanoRectBinding>(remap.value());
         check(!executor.bindStage(StageID{99}, binding),
               "绑定计划里没有的 stage 被拒绝");
     }
@@ -387,9 +397,8 @@ int main() {
         if (blindPlan) {
             StageExecutor executor{blindPlan.value(), registry, services};
             (void)executor.bindStage(
-                kPanoRect, std::make_shared<PanoRectBinding>(
-                               master.value(), slave.value(), remap.value()));
-            auto ran = executor.run();
+                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+            auto ran = executor.run(frames);
             check(!ran, "没有探针的 stage 拒绝执行");
             // **错误码要分得开。** 只断言"失败了"的话，"因为没探针而拒绝"
             // 与"因为 provider 说不支持而拒绝"是同一个结果——而后者恰恰是
@@ -419,13 +428,12 @@ int main() {
     // ---- 真执行 ----
     {
         StageExecutor executor{plan.value(), registry, services};
-        auto binding = std::make_shared<PanoRectBinding>(
-            master.value(), slave.value(), remap.value());
+        auto binding = std::make_shared<PanoRectBinding>(remap.value());
         check(executor.bindStage(kPanoRect, binding).operator bool(),
               "绑定 PanoRect");
 
         const std::uint64_t before = services->allocator().reservedBytes();
-        auto outputs = executor.run();
+        auto outputs = executor.run(frames);
         check(outputs.hasValue(), "执行成功");
         check(executor.dispatchCount() == 1U, "派发了一次");
         if (outputs) {
@@ -460,6 +468,38 @@ int main() {
         // 输出从预算里取，所以占用必须增加——绕过预算分配不会被看见。
         check(services->allocator().reservedBytes() > before,
               "输出面计入了设备预算");
+    }
+
+    // ---- 释放了的帧要把预算还回来 ----
+    {
+        // 预算只够两张输出面——正好一帧。连跑五帧，每帧的结果在下一帧之前
+        // 释放。**只增不减的预算会在第二帧就耗尽**，而那与"内存不够"无关：
+        // 内存早就还回池里了，只是没人告诉预算。
+        // provider 绑的是这个 pool，所以预算实验也必须在同一个 pool 上做。
+        // 换一个池会让 mapRead 直接说"池里没有这个分配"——那是另一个失败，
+        // 会把预算这条断言变成空转。
+        const std::uint64_t frameBytes =
+            static_cast<std::uint64_t>(kOutWidth) * kOutHeight * 4U * 2U;
+        // 夹具本身也占着内存，预算要在"当前在用"之上再留一帧。
+        auto bounded = std::make_shared<HostDeviceServices>(
+            pool, pool->liveBytes() + frameBytes);
+        check(bounded->allocator().reservedBytes() == pool->liveBytes(),
+              "预算报的是当前在用的字节");
+
+        bool allFramesRan = true;
+        int ranFrames = 0;
+        for (int frame = 0; frame < 5; ++frame) {
+            StageExecutor executor{plan.value(), registry, bounded};
+            (void)executor.bindStage(
+                kPanoRect, std::make_shared<PanoRectBinding>(remap.value()));
+            auto outputs = executor.run(frames);
+            if (!outputs) { allFramesRan = false; break; }
+            ++ranFrames;
+            // outputs 在这里析构 → 两张面回池 → 预算该降回夹具那一档。
+        }
+        check(allFramesRan,
+              "连跑五帧都成功：释放了的输出面把预算还了回来");
+        check(ranFrames == 5, "五帧都跑到了");
     }
 
     if (failures != 0) {

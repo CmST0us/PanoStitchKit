@@ -62,6 +62,17 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             return makeError(domain::runtime, ErrorCode::invalidArgument,
                              failure_.summary);
         }
+        // 固定功能 2D 是一张进一张出（见 media.hpp 里 ImageProcessing 的
+        // 抬头）。声明多张输出的图是**非法的图**，与谁来执行无关——所以在
+        // 这里拒绝，而不是等到第 N 帧由执行器发现 provider 少还了租约。
+        // 那时的诊断会指向 provider，而错的是图。
+        if (stage.capability == capabilities::imageProcessing &&
+            stage.outputCount != 1) {
+            failure_.summary = "固定功能 2D 的 stage 只能有一张输出";
+            return makeError(domain::runtime, ErrorCode::invalidArgument,
+                             failure_.summary)
+                .at(stage.stage);
+        }
         if (!stage.output.valid()) {
             failure_.summary = "stage 声明了非法的输出图像";
             return makeError(domain::runtime, ErrorCode::invalidFormat,
@@ -123,6 +134,8 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             inferenceProbe->output = stage.output;
             inferenceProbe->outputCount = stage.outputCount;
         }
+        std::optional<ImageOperationRequest> imageProbe = stage.imageProbe;
+        if (imageProbe) imageProbe->destination = stage.output;
 
         for (const CapabilityCandidate& candidate : candidates) {
             if (std::find(policy.disabledProviders.begin(),
@@ -137,10 +150,12 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             // 问候选本人。**在加速判据之前**：一个连 kernel 都不认的实现，
             // 无论它是不是加速的都不该被选中，而且诊断该说"它不认识这一步"，
             // 不是"它不满足加速要求"。
-            if (computeProbe || inferenceProbe) {
+            if (computeProbe || inferenceProbe || imageProbe) {
                 auto accepted = computeProbe
                     ? graph_->accepts(candidate, *computeProbe)
-                    : graph_->accepts(candidate, *inferenceProbe);
+                    : inferenceProbe
+                        ? graph_->accepts(candidate, *inferenceProbe)
+                        : graph_->accepts(candidate, *imageProbe);
                 if (!accepted) return std::move(accepted).error();
                 if (!accepted.value()) {
                     ++refusedCount;
@@ -207,6 +222,7 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
         entry.outputBytes = surfaceBytes(stage.output) * stage.outputCount;
         entry.computeProbe = computeProbe;
         entry.inferenceProbe = inferenceProbe;
+        entry.imageProbe = imageProbe;
         planned.push_back(std::move(entry));
     }
 
