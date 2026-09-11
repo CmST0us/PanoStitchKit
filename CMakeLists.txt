@@ -33,6 +33,12 @@ option(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX "Enable FFmpeg OSV demuxing" ON)
 # 不设置也不影响构建：那两个用例各自降级为"只跑不需要素材的部分"或跳过。
 set(PANOSTITCHKIT_OSV_TEST_MATERIAL "" CACHE FILEPATH
     "Path to a real .OSV clip for the OSV container tests")
+# RKNN 契约测试用的模型。默认就是仓库里那份提取出来的权重（普通 blob，不走
+# LFS），所以板子上 checkout 之后它就在；指向别的 .rknn 可以拿同一套契约去验
+# 另一个模型。**不存在时用例不会静默通过**——有 NPU 却没有模型是一次失败。
+set(PANOSTITCHKIT_RKNN_TEST_MODEL
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/ordinary-fp16.rknn"
+    CACHE FILEPATH "Path to the .rknn model used by the RKNN contract test")
 option(PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX "Enable FFmpeg MP4 muxing" ON)
 option(PANOSTITCHKIT_ENABLE_GLES_GPU "Enable EGL/OpenGL ES GPU backend" ON)
 option(PANOSTITCHKIT_ENABLE_CUDA_GPU "Enable CUDA driver backend when headers are available" OFF)
