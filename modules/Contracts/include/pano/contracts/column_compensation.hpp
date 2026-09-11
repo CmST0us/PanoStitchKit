@@ -51,6 +51,11 @@ struct ColumnCompensationView {
     ColumnFactors edgeMaster;
     ColumnFactors edgeSlave;
     ColumnAlphas edgeAlphas;
+    // 两路的平均灰度。当前的柱面着色器**不使用**它（Metal 侧明确写了
+    // `(void)mean_gray;`），但 Metal provider 仍然上传——绑定编号必须对齐，
+    // 中间少一张纹理会让后面每一张都错位，而错位不报错。
+    // 长度各为 factorWidth；留空表示调用方不提供，provider 建占位纹理。
+    ColumnAlphas meanGray;
 
     // 主 alpha 是否参与。
     bool hasAlpha() const noexcept { return extAlphaHeight != 0; }

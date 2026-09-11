@@ -62,6 +62,7 @@ inline constexpr unsigned long long kPixelFormatRgba8Unorm = 70ULL;
 inline constexpr unsigned long long kPixelFormatBgra8Unorm = 80ULL;
 inline constexpr unsigned long long kPixelFormatBgra8UnormSrgb = 81ULL;
 inline constexpr unsigned long long kPixelFormatRgba16Float = 115ULL;
+inline constexpr unsigned long long kPixelFormatRg32Float = 105ULL;
 inline constexpr unsigned long long kPixelFormatRgba32Float = 125ULL;
 inline constexpr unsigned long long kTextureUsageReadWriteRender = 7ULL;
 
