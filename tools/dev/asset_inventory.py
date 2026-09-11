@@ -160,6 +160,7 @@ def scan() -> list[Asset]:
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
+    "src/rga_video.cpp": "platforms/interop/dmabuf-egl + platforms/providers/rockchip-rga",
     "include/panostitchkit/dma_buf_image.hpp": "platforms/interop/dmabuf-egl",
     "src/internal/dma_buf_identity.hpp": "platforms/interop/dmabuf-egl",
     "src/internal/egl_display_lease.hpp": "platforms/interop/dmabuf-egl"
@@ -287,11 +288,6 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                 "构造、AFBC modifier、NV12/NV15 双平面偏移与有界"
                                 "LRU 缓存）也已迁入（网格与逐列补偿的契约在 "
                                 "modules/Contracts）；基于导入纹理的渲染路径待迁",
-    "src/rga_video.cpp": "dma_heap 分配、布局算术与 CPU 映射 → "
-                        "platforms/interop/dmabuf-egl（legacy 把它门在 "
-                        "PANOSTITCHKIT_HAS_RGA 后面是耦合错误，分配一块 DMA-BUF "
-                        "不需要 librga）；RGA 的格式转换本身属于 P3 的 "
-                        "platforms/providers/rockchip-rga，未迁",
 }
 
 

@@ -9,3 +9,6 @@ add_subdirectory(providers/gles)
 # DMA-BUF / EGL 互操作。它只描述布局与所有权，所以不链接 EGL，也能在任何平台
 # 编译——"这台机器不支持 DMA-BUF"是 provider 的 adapter 回答的问题，不是这里的。
 add_subdirectory(interop/dmabuf-egl)
+# Rockchip RGA：DMA-BUF 之间的 2D 转换。它链接 interop，所以放在其后；没有
+# librga 时编"诚实报告不可用"的那一份，因此在 macOS 上也能编译。
+add_subdirectory(providers/rockchip-rga)
