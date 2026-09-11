@@ -15,5 +15,8 @@ add_subdirectory(providers/rockchip-rga)
 # Rockchip MPP：目前是 MPP 紧凑 10 bit 排布的解包，纯函数、不链接 librockchip_mpp，
 # 因此任何机器上都编译、都测试；aarch64 上同时覆盖 NEON 与标量两条路径。
 add_subdirectory(providers/rockchip-mpp)
+# Rockchip RKNN：NPU 上的两进两出光流推理。它只用 host provider 里的 constexpr
+# 通道换算，不链接 interop；没有 librknnrt 时编"诚实报告不可用"的那一份。
+add_subdirectory(providers/rockchip-rknn)
 # Apple VideoToolbox：解码器只在 Apple 上编真实实现，配置校验到处都编。
 add_subdirectory(providers/apple-video)
