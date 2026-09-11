@@ -1,4 +1,8 @@
-// 迁移等价性：studio1211 配方的边缘补偿块级链路与旧的 dji* 逐位相同。
+// 迁移等价性：studio1211 配方的边缘补偿与旧的 dji* 逐位相同。
+//
+// 覆盖两批：块级链路（第一批迁的），以及边界搜索 / 灰度直方图统计 / 区域归约 /
+// 增益求解 / 整帧编排（第二批）。第二批全是纯向量运算——原先的清单说它们"需要
+// 图像视图"，那是错的：真正需要图像视图的入口在另一个文件里。
 //
 // 边缘补偿的增益是**有符号偏移**，中性值是 0 不是 1。三处保留原样的行为
 // 在这里都要覆盖：随机 texel 的 uint32 回绕、mismatch 里保留的 NaN、
@@ -277,6 +281,138 @@ void compare(const Scenario& s, std::size_t dspWidth, std::size_t renderWidth,
 
 }  // namespace
 
+
+namespace {
+
+// —— 第二批：边界、灰度统计、区域归约、求解与整帧编排 ——
+
+std::size_t sTotalPeaks = 0;
+unsigned sSearchRuns = 0;
+
+bool sameInts(const std::vector<std::int32_t>& a,
+              const std::vector<std::int32_t>& b) {
+    return a == b;
+}
+
+void compareSecondBatch(std::mt19937& generator, std::size_t width,
+                        std::size_t blockWidth, std::size_t height) {
+    namespace recipe = pano::recipes::studio1211;
+    std::uniform_real_distribution<float> luma(0.0F, 255.0F);
+    std::uniform_int_distribution<int> count(0, int(height));
+
+    // ---- 灰度直方图统计 ----
+    {
+        std::array<std::vector<std::int32_t>, 2> histogram;
+        std::uniform_int_distribution<int> bin(0, 4000);
+        for (auto& h : histogram) {
+            h.resize(1024);
+            for (auto& v : h) v = bin(generator);
+        }
+        auto legacy =
+            panostitchkit::calculateDjiEdgeCompensationGrayStatistics(histogram);
+        auto migrated = recipe::calculateEdgeGrayStatistics(histogram);
+        if (legacy.ok() != migrated.operator bool()) { note("gray ok"); return; }
+        if (!legacy.ok()) return;
+        if (!sameFloats(legacy.value().similarity, migrated.value().similarity)) {
+            note("gray similarity");
+        }
+        if (!sameFloats(legacy.value().peak_mass, migrated.value().peakMass)) {
+            note("gray peakMass");
+        }
+        if (!sameFloats(legacy.value().spread, migrated.value().spread)) {
+            note("gray spread");
+        }
+        for (unsigned eye = 0; eye < 2U; ++eye) {
+            if (!sameFloats(legacy.value().histogram[eye],
+                            migrated.value().histogram[eye])) {
+                note("gray histogram");
+            }
+        }
+    }
+
+    // ---- 边界更新 ----
+    {
+        std::vector<std::int32_t> peaks;
+        std::uniform_int_distribution<int> position(0, int(width) - 1);
+        for (unsigned i = 0; i < 12U; ++i) peaks.push_back(position(generator));
+        std::sort(peaks.begin(), peaks.end());
+        std::vector<std::int32_t> centers(64);
+        for (auto& c : centers) c = position(generator);
+        auto legacy = panostitchkit::updateDjiEdgeCompensationBoundary(
+            peaks, centers, width, blockWidth);
+        auto migrated =
+            recipe::updateEdgeBoundary(peaks, centers, width, blockWidth);
+        if (legacy.ok() != migrated.operator bool()) { note("boundary ok"); return; }
+        if (!legacy.ok()) return;
+        if (!sameInts(legacy.value().ends, migrated.value().ends)) note("boundary ends");
+        if (!sameInts(legacy.value().centers, migrated.value().centers)) {
+            note("boundary centers");
+        }
+        if (!sameInts(legacy.value().groups, migrated.value().groups)) {
+            note("boundary groups");
+        }
+    }
+
+    // ---- 边界搜索 ----
+    {
+        // 曲线要**平滑**：均匀随机的相邻差值几乎都远大于 0.7，搜索阈值
+        // 动一点都不会改变候选集——反向验证时把 0.7 改成 0.69 一处都不失败，
+        // 就是这么发现的。这里用低频正弦加小噪声，让相邻差值落在阈值附近。
+        std::array<std::vector<float>, 4> curves;
+        std::uniform_real_distribution<float> jitter(-0.45F, 0.45F);
+        for (unsigned plane = 0; plane < 4U; ++plane) {
+            auto& c = curves[plane];
+            c.resize(width);
+            for (std::size_t i = 0; i < width; ++i) {
+                c[i] = 128.0F +
+                       40.0F * std::sin(float(i) * 0.03F + float(plane)) +
+                       jitter(generator);
+            }
+        }
+        std::array<std::vector<std::int32_t>, 3> columns;
+        for (auto& c : columns) {
+            c.resize(width);
+            for (auto& v : c) v = count(generator);
+        }
+        std::vector<std::int32_t> centers(64);
+        std::uniform_int_distribution<int> position(0, int(width) - 1);
+        for (auto& c : centers) c = position(generator);
+        auto legacy = panostitchkit::searchDjiEdgeCompensationBoundary(
+            curves, columns, centers, height, blockWidth, 0.35F);
+        auto migrated = recipe::searchEdgeBoundary(curves, columns, centers,
+                                                   height, blockWidth, 0.35F);
+        if (legacy.ok() != migrated.operator bool()) { note("search ok"); return; }
+        if (!legacy.ok()) return;
+        for (unsigned i = 0; i < 4U; ++i) {
+            if (!sameFloats(legacy.value().curves[i], migrated.value().curves[i])) {
+                note("search curves");
+            }
+        }
+        if (!sameInts(legacy.value().peaks, migrated.value().peaks)) {
+            note("search peaks");
+        }
+        sTotalPeaks += legacy.value().peaks.size();
+        ++sSearchRuns;
+        if (!sameInts(legacy.value().boundary.ends,
+                      migrated.value().boundary.ends)) {
+            note("search boundary");
+        }
+        if (!sameInts(legacy.value().areas.classes,
+                      migrated.value().areas.classes)) {
+            note("search areas");
+        }
+    }
+
+    // ---- 初始化 ----
+    {
+        auto legacy = panostitchkit::initializeDjiEdgeCompensation(width, height);
+        auto migrated = recipe::initializeEdgeCompensation(width, height);
+        if (legacy.ok() != migrated.operator bool()) { note("initialize ok"); return; }
+    }
+}
+
+}  // namespace
+
 int main() {
     std::mt19937 generator{0x45444745U};
 
@@ -328,6 +464,30 @@ int main() {
         compare(s, 128, 128, 1.25F, false, 0, "degenerate columns");
     }
 
+    // 第二批：同样的随机种子，覆盖三种宽度与两种块宽。
+    {
+        const std::size_t widths[] = {128, 256, 960};
+        for (std::size_t width : widths) {
+            for (std::size_t blocks : {std::size_t{1}, std::size_t{2}}) {
+                const std::size_t blockWidth = width / 64U * blocks;
+                if (blockWidth == 0 || blockWidth > width / 63U) continue;
+                for (std::size_t height : {std::size_t{64}, std::size_t{240}}) {
+                    compareSecondBatch(generator, width, blockWidth, height);
+                }
+            }
+        }
+    }
+
+    // 报告边界搜索实际走到了多少候选。反向验证时把阈值从 0.7 改成 0.69
+    // 一处都不失败，一度以为是覆盖漏洞——实际上候选路径跑满了（下面这个计数
+    // 就是证据），只是多出来的那几个候选是最弱的，会被更强的邻居遮掉。
+    // 把阈值改成 2.0 或把排序反过来，18 处立刻失败。
+    std::cerr << "边界搜索跑了 " << sSearchRuns << " 次，共找到 "
+              << sTotalPeaks << " 个 peak\n";
+    if (sTotalPeaks == 0) {
+        std::cerr << "边界搜索一个 peak 都没找到——上面的比较是平凡的\n";
+        ++failures;
+    }
     if (failures != 0) {
         std::cerr << failures << " migration mismatch(es)\n";
         return 1;

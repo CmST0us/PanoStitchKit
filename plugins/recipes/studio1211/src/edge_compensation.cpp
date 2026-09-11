@@ -284,4 +284,191 @@ Result<EdgeCompensationAreas> classifyEdgeAreas(
 }
 
 
+Result<EdgeGrayStatistics> calculateEdgeGrayStatistics(
+ const std::array<std::vector<std::int32_t>,2>& input){
+#if defined(__clang__)
+ #pragma clang fp contract(off)
+#endif
+ for(const auto& h:input){if(h.size()!=1024)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge histogram length");for(int v:h)if(v<0)return makeError(domain::contracts, ErrorCode::invalidArgument,"Negative edge histogram count");}
+ EdgeGrayStatistics out;for(auto& h:out.histogram)h.resize(1024);out.similarity.resize(64);out.peakMass.resize(64);out.spread.resize(64);
+ for(unsigned i=0;i<64;++i){float mass[2],spread[2];
+  for(unsigned eye=0;eye<2;++eye){float total=0;for(unsigned j=0;j<16;++j)total+=float(input[eye][i*16+j]);auto* h=&out.histogram[eye][i*16];
+   for(unsigned j=0;j<16;++j)h[j]=double(std::fabs(total))>0.0001?float(input[eye][i*16+j])/total:0.0f;
+   int peak=0;mass[eye]=0;for(int j=0;j<14;++j){float sum=(h[j]+h[j+1])+h[j+2];if(double(sum-mass[eye])>1e-5){peak=j+1;mass[eye]=sum;}}
+   float deviation=0;for(int j=0;j<16;++j){if(j>=peak-1&&j<=peak+1)continue;
+    float distance=j<peak-1?float(peak)-1.0f-float(j):float(j-peak)-1.0f;
+    float t=(distance-2.0f)/15.0f,weight=t<0?1.0f:std::fmin(t,1.0f)+1.0f;
+    if(j==peak-2||j==peak+2)weight=.5f;deviation=std::fma(weight,h[j],deviation);
+   }spread[eye]=deviation;
+  }
+  out.similarity[i]=edgeTemporalSimilarity(&out.histogram[0][i*16],&out.histogram[1][i*16]);out.peakMass[i]=std::fmin(mass[0],mass[1]);out.spread[i]=std::fmax(spread[0],spread[1]);
+ }
+ return out;
+}
+
+Result<EdgeBoundary> updateEdgeBoundary(
+ const std::vector<std::int32_t>& peaks,const std::vector<std::int32_t>& centers,
+ std::size_t width,std::size_t blockWidth){
+ auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge boundary inputs");};
+ if(!width||width>16384||!blockWidth||blockWidth>width/63||centers.size()!=64||peaks.size()>width)return invalid();
+ for(auto c:centers)if(c<0||std::size_t(c)>=width)return invalid();
+ for(std::size_t i=0;i<peaks.size();++i)if(peaks[i]<0||std::size_t(peaks[i])>=width||(i&&peaks[i]<peaks[i-1]))return invalid();
+ EdgeBoundary out;out.centers=centers;out.ends.resize(64);out.groups.assign(64,0);
+ int bw=int(blockWidth);for(int i=0;i<63;++i)out.ends[i]=(i+1)*bw;out.ends[63]=int(width);
+ if(peaks.empty())return out;
+ auto proposed=out.ends;std::array<int,64> distance;distance.fill(2147483647);
+ for(int p:peaks){int i=(p-bw/2)/bw;if(i<0||i>=64)continue;int delta=std::abs(p-out.ends[i]);if(delta<distance[i]){distance[i]=delta;proposed[i]=p;}}
+ for(int i=0;i<63;++i){out.ends[i]=std::clamp(proposed[i],bw*i+bw/2,bw*(i+2)-bw/2);out.centers[i]=(out.ends[(i+63)%64]%int(width)+out.ends[i])/2;}
+ unsigned block=0;for(unsigned i=0;i<peaks.size()&&block<64;++i){
+  do {out.groups[block]=i+1==peaks.size()?out.groups[0]:int(i);int end=out.ends[block++];if(end>=peaks[i])break;}while(block<64);
+ }
+ return out;
+}
+
+Result<EdgeSearchedBoundary> searchEdgeBoundary(
+ const std::array<std::vector<float>,4>& curves,const std::array<std::vector<std::int32_t>,3>& columns,
+ const std::vector<std::int32_t>& centers,std::size_t height,std::size_t bw,float alpha,float threshold){
+#if defined(__clang__)
+ #pragma clang fp contract(off)
+#endif
+ const std::size_t width=curves[0].size();
+ if(!width||width>16384||!bw||bw>width/63||!std::isfinite(alpha)||alpha<0||alpha>1)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge boundary curves");
+ for(const auto& c:curves){if(c.size()!=width)return makeError(domain::contracts, ErrorCode::invalidArgument,"Mismatched edge curves");for(float v:c)if(!std::isfinite(v))return makeError(domain::contracts, ErrorCode::invalidArgument,"Nonfinite edge curve");}
+ for(const auto& c:columns)if(c.size()!=width)return makeError(domain::contracts, ErrorCode::invalidArgument,"Mismatched edge column counts");
+ EdgeSearchedBoundary out;out.curves=curves;
+ for(unsigned eye=0;eye<2;++eye){auto& a=out.curves[eye*2];auto& b=out.curves[eye*2+1];
+  for(std::size_t i=0;i<width;++i){auto prev=i?i-1:width-1;a[i]=std::fma(alpha,a[prev]-a[i],a[i]);b[i]=std::fma(alpha,b[prev]-b[i],b[i]);}
+  for(std::size_t i=0;i<width;++i)a[i]=(a[i]+b[width-1-i])*.5f;
+ }
+ std::vector<std::pair<int,float>> candidates;
+ for(std::size_t i=0;i+1<width;++i){float delta=std::fabs(out.curves[0][i+1]-out.curves[0][i]);if(delta>.7f)candidates.emplace_back(int(i),delta);}
+ std::sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+ std::vector<bool> masked(width,false);for(auto candidate:candidates){int i=candidate.first;if(masked[i])continue;out.peaks.push_back(i);
+  for(std::size_t j=std::size_t(i)>bw?std::size_t(i)-bw:0;j<=std::min(width-1,std::size_t(i)+bw);++j)masked[j]=true;}
+ std::sort(out.peaks.begin(),out.peaks.end());
+ auto blocks=updateEdgeBoundary(out.peaks,centers,width,bw);if(!blocks)return blocks.error();out.boundary=std::move(blocks.value());
+ auto areas=classifyEdgeAreas(columns,out.boundary.ends,height,threshold);if(!areas)return areas.error();out.areas=std::move(areas.value());return out;
+}
+
+Result<EdgeRegionStatistics> reduceEdgeLightStatistics(
+ const std::array<std::vector<float>,2>& infos,const std::vector<std::int32_t>& ends,
+ const std::vector<std::int32_t>& overlap,const std::vector<std::int32_t>& classes,
+ std::size_t height,std::size_t blockWidth){
+ if(ends.size()!=64||overlap.size()!=64||classes.size()!=64||height==0||height>16384||blockWidth==0||blockWidth>1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge region layout");
+ int previous=0;for(unsigned i=0;i<64;++i){if(ends[i]<previous||ends[i]>1920||overlap[i]<0||overlap[i]>1||classes[i]<0||classes[i]>1)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge region blocks");previous=ends[i];}
+ for(const auto& v:infos){if(v.size()!=32*1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light plane size");for(unsigned plane=0;plane<4;++plane)for(unsigned region=0;region<8;++region)for(int x=0;x<ends.back();++x){float value=v[(plane*8+region)*1920+x];if(!std::isfinite(value)||value<0||value>float(height))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light value");}}
+ EdgeRegionStatistics out;for(auto& v:out.means)v.resize(512);for(auto& v:out.valid)v.resize(512);
+ previous=0;for(unsigned block=0;block<64;++block){int end=ends[block];
+  double threshold=std::min(double(end-previous)*4.0,double(overlap[block]?height*blockWidth/16:blockWidth*4));
+  for(unsigned region=0;region<8;++region){float sums[2][4]{};
+   for(int x=previous;x<end;++x)for(unsigned eye=0;eye<2;++eye)for(unsigned plane=0;plane<4;++plane)sums[eye][plane]+=infos[eye][(plane*8+region)*1920+x];
+   unsigned index=block*8+region;bool populated=sums[0][3]!=0.0f&&sums[1][3]!=0.0f;
+   for(unsigned eye=0;eye<2;++eye){for(unsigned color=0;color<3;++color)out.means[color*2+eye][index]=populated?(sums[eye][color]/(sums[eye][3]+1e-4f))*255.0f:1.0f;
+    out.valid[eye][index]=double(sums[eye][3])>threshold&&classes[block]==1?1:0;}
+  }previous=end;
+ }return out;
+}
+
+Result<EdgeSolved> solveEdgeGains(
+ const std::array<std::vector<float>,2>& infos,const EdgeCompensationBlocks& previous,
+ const EdgeGrayStatistics& gray,const std::vector<float>& mismatch,
+ std::size_t height,std::size_t bw,EdgeSolverOptions options){
+ auto reduced=reduceEdgeLightStatistics(infos,previous.ends,previous.overlapValid,previous.classes,height,bw);if(!reduced)return reduced.error();
+ for(const auto& v:previous.gains){if(v.size()!=64)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge carried gains");for(float f:v)if(!std::isfinite(f))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge carried gain");}
+ if(gray.peakMass.size()!=64||gray.similarity.size()!=64||mismatch.size()!=64||!std::isfinite(options.differenceThreshold)||options.differenceThreshold<0||!std::isfinite(options.interiorThreshold)||options.interiorThreshold<0)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge solver statistics");
+ for(unsigned i=0;i<64;++i)if(!std::isfinite(gray.peakMass[i])||gray.peakMass[i]<0||gray.peakMass[i]>2||!std::isfinite(gray.similarity[i])||gray.similarity[i]<0||gray.similarity[i]>2||(!std::isfinite(mismatch[i])&&!std::isnan(mismatch[i])))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge solver statistic");
+ EdgeSolved out;out.blocks=previous;out.regions=std::move(reduced.value());
+ constexpr float position[8]={.05f,.15f,.2f,.4f,.6f,.8f,.85f,.95f};
+ auto clamp=[](float v,float lo,float hi){return v<lo?lo:v>hi?hi:v;};
+ for(unsigned block=0;block<64;++block){
+  auto value=[&](unsigned eye,unsigned c,unsigned r){return out.regions.means[c*2+eye][block*8+r];};
+  auto valid=[&](unsigned r){return out.regions.valid[0][block*8+r]&&out.regions.valid[1][block*8+r];};
+  auto clear=[&]{for(auto& g:out.blocks.gains)g[block]=0;};
+  if(!previous.classes[block]){clear();continue;}
+  const float peak=gray.peakMass[block],sim=gray.similarity[block];bool overlap=previous.overlapValid[block];
+  float score[2]={std::fabs(value(0,0,0)-value(1,0,0))-std::fabs(value(0,0,1)-value(1,0,1)),std::fabs(value(0,0,7)-value(1,0,7))-std::fabs(value(0,0,6)-value(1,0,6))};
+  unsigned nearLeft=0,nearRight=7;if(!overlap&&peak<.92f){score[0]=std::fabs(value(0,0,1)-value(1,0,1))-std::fabs(value(0,0,3)-value(1,0,3));score[1]=std::fabs(value(0,0,6)-value(1,0,6))-std::fabs(value(0,0,4)-value(1,0,4));nearLeft=1;nearRight=6;}
+  float left[3]={},right[3]={},leftY[2]={},rightY[2]={};
+  if(score[0]<options.differenceThreshold){unsigned r=valid(nearLeft)&&valid(nearLeft+1)?nearLeft:1;for(unsigned c=0;c<3;++c)left[c]=value(0,c,r)-value(1,c,r);leftY[0]=value(0,0,r);leftY[1]=value(1,0,r);}
+  if(peak<.85f&&left[0]<=1.0f){float best=100000;
+   constexpr float coefficients[2]={.8999999761581421f,.8499999642372131f},weights[2]={.809999942779541f,.7224999666213989f};
+   for(unsigned r=1;r<=2;++r)if(valid(r)){float delta=value(0,0,r)-value(1,0,r),slope=delta/(.95f-position[r]);float terms[2];for(unsigned k=0;k<2;++k)terms[k]=std::fabs(value(0,0,k+1)-std::fma(coefficients[k],slope,value(1,0,k+1)))*weights[k];float error=((terms[0]+0.0f)+terms[1])/2.0000009536743164f;
+    if(error<best){best=error;for(unsigned c=0;c<3;++c)left[c]=(value(0,c,r)-value(1,c,r))/(1.0f-position[r]);leftY[0]=value(0,0,r);leftY[1]=value(1,0,r);}}
+  }
+  if(score[1]<options.differenceThreshold){unsigned r=valid(nearRight)&&valid(nearRight-1)?nearRight:6;for(unsigned c=0;c<3;++c)right[c]=value(1,c,r)-value(0,c,r);rightY[0]=value(0,0,r);rightY[1]=value(1,0,r);}
+  if(peak<.85f&&right[0]<=1.0f){float best=100000;
+   for(int r=6;r>=5;--r){float delta=value(1,0,r)-value(0,0,r),slope=delta/(position[r]+.05f),error=0;
+    for(unsigned k=4;k<=6;++k){float t=position[k]+.05f;float predicted=std::fma(slope,t,value(0,0,k));error=std::fma(t*t,std::fabs(predicted-value(1,0,k)),error);}
+    if(valid(r)){error=error/3.0000009536743164f;if(error<best){best=error;for(unsigned c=0;c<3;++c)right[c]=(value(1,c,r)-value(0,c,r))/position[r];rightY[0]=value(0,0,r);rightY[1]=value(1,0,r);}}}
+  }
+  if(right[0]>0||left[0]>0){int selected=-1;float best=1000;for(unsigned r=2;r<=5;++r)if(valid(r)){float d=std::fabs(value(0,0,r)-value(1,0,r));if(d<options.interiorThreshold&&d<best){best=d;selected=int(r);}}
+   if(selected>=0){float p=position[selected],q=1.0f-p,l=value(0,0,selected),r=value(1,0,selected);
+    float changeLeft=(std::fma(p,right[0],l)-r)/q-left[0];float changeRight=(std::fma(q,left[0],r)-l)/p-right[0];float newRight=right[0]+changeRight,newLeft=left[0]+changeLeft;
+    float a=std::fabs(newLeft-right[0]),b=std::fabs(newRight-left[0]),old=std::fabs(left[0]-right[0]);
+    if(a<b)left[0]=a<old?newLeft:std::fma(left[0]-newLeft,.3f,newLeft);else right[0]=b<old?newRight:std::fma(right[0]-newRight,.3f,newRight);
+    if(right[0]<0&&newRight>0)right[0]=newRight;if(left[0]<0&&newLeft>0)left[0]=newLeft;
+   }
+  }
+  bool special=!(std::fabs(right[0])<=1&&std::fabs(left[0])<=1)&&std::min(right[0],left[0])<0&&peak>.99f&&sim>.98f&&mismatch[block]<.05f&&valid(0)&&valid(7)&&(std::fabs(value(0,0,0)-value(0,0,7))<8||std::fabs(value(1,0,0)-value(1,0,7))<8);
+  if(special){for(unsigned c=0;c<3;++c){float l=value(1,c,4)-value(0,c,4),r=value(0,c,5)-value(1,c,5);if(c==0){l=std::fma(previous.gains[0][block]-l,.65f,l);r=std::fma(previous.gains[1][block]-r,.65f,r);}out.blocks.gains[c*2][block]=clamp(l,-15,15);out.blocks.gains[c*2+1][block]=clamp(r,-15,15);}continue;}
+  auto reject=[&]{clear();if(peak<.85f)out.blocks.classes[block]=0;};
+  if(!(right[0]>1&&left[0]>1)){reject();continue;}
+  float relativeRight=right[0]/value(0,0,4),relativeLeft=left[0]/value(1,0,4);
+  if(relativeRight<.01f&&relativeLeft<.01f){reject();continue;}
+  float extra[2]={};if(!options.disableBrightnessBoost&&relativeRight>.01f&&relativeLeft>.01f){float confidence=peak*sim;for(unsigned eye=0;eye<2;++eye)extra[eye]=((clamp((value(eye,0,4)+value(eye,0,5))*.5f-30.0f,0,150)*confidence)/150.0f)*4.0f;}
+  bool accepted=false;
+  if(overlap){if(std::fabs(right[0]-left[0])<=15&&valid(3)&&valid(6)){for(unsigned c=0;c<3;++c){out.blocks.gains[c*2][block]=right[c]+(c==0?extra[0]:0);out.blocks.gains[c*2+1][block]=left[c]+(c==0?extra[1]:0);}accepted=true;}else{clear();out.blocks.classes[block]=0;}}
+  else {if(sim>=.75f&&std::fabs(right[0]-left[0])<=10&&block>=2&&block<=61&&valid(3)&&valid(6)){for(unsigned c=0;c<3;++c){out.blocks.gains[c*2][block]=peak>.9f?right[c]+(c==0?extra[0]:0):std::fma(left[c]-right[c],.2f,right[c]);out.blocks.gains[c*2+1][block]=peak>.9f?left[c]+(c==0?extra[1]:0):std::fma(right[c]-left[c],.2f,left[c]);}accepted=true;}else{clear();out.blocks.classes[block]=0;}
+   float weight=sim*sim;for(unsigned c=0;c<3;++c)for(unsigned eye=0;eye<2;++eye)out.blocks.gains[c*2+eye][block]*=c==0?weight:weight*.5f;
+  }
+  auto limit=[&](float maximum){float shifted=maximum-30.0f,t=clamp(shifted/255.0f,0,1);double factor=std::fma(.12,double(t),double(std::sqrt(1.0f-t))*.2);float base=clamp(maximum/40.0f,0,1)*5.0f;return clamp(float(std::fma(factor,double(shifted),double(base))),0,20);};
+  float limits[2]={limit(std::max(leftY[0],leftY[1])),limit(std::max(rightY[0],rightY[1]))};
+  if(out.blocks.gains[0][block]-limits[0]>7.5f||out.blocks.gains[1][block]-limits[1]>7.5f){clear();out.blocks.classes[block]=0;}
+  else if(accepted)for(unsigned eye=0;eye<2;++eye)if(limits[eye]<out.blocks.gains[eye][block]){float ratio=limits[eye]/out.blocks.gains[eye][block];for(unsigned c=0;c<3;++c)out.blocks.gains[c*2+eye][block]*=ratio;}
+  for(unsigned c=2;c<6;++c)out.blocks.gains[c][block]=clamp(out.blocks.gains[c][block],-10,10);
+ }
+ for(auto& plane:out.blocks.gains)for(float& v:plane)v=v/255.0f;
+ return out;
+}
+
+Result<EdgeInitialization> initializeEdgeCompensation(
+ std::size_t width,std::size_t height){
+#if defined(__clang__)
+ #pragma clang fp contract(off)
+#endif
+ if(!width||!height||width>16384||height>16384)
+  return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge render dimensions");
+ EdgeInitialization out;
+ const float dsp_height=std::ceil((float(height)*float(out.dspWidth))/float(width));
+ if(dsp_height>16384)return makeError(domain::contracts, ErrorCode::invalidArgument,"Edge DSP height exceeds texture limit");
+ out.options.height=std::size_t(dsp_height);out.options.renderWidth=width;
+ out.options.blockWidth=out.dspWidth/64;
+ out.options.extent=((float(width)*.038f)/float(height))*1.5f;
+ const float span=(float(out.dspWidth)*50.0f)/7680.0f;
+ out.options.curve_alpha=std::exp(-2.995732307434082f/float(std::fmax(double(span),5.0)));
+ out.state.centers.resize(64);for(unsigned i=0;i<64;++i)
+  out.state.centers[i]=std::int32_t(i*out.options.blockWidth+out.options.blockWidth/2);
+ for(auto& v:out.state.gains)v.assign(64,0);
+ for(auto& v:out.state.history.yGains)v.assign(64,0);
+ for(auto& v:out.state.history.histogram)v.assign(1024,0);
+ out.state.history.similarity.assign(64,0);out.state.history.classes.assign(64,1);
+ return out;
+}
+
+Result<EdgeFrame> analyzeEdgeFrame(
+ const EdgeFrameInput& input,const EdgeFrameState& state,
+ EdgeFrameOptions options){
+ auto searched=searchEdgeBoundary(input.curves,input.columns,state.centers,options.height,options.blockWidth,options.curve_alpha,options.maskedThreshold);if(!searched)return searched.error();
+ auto gray=calculateEdgeGrayStatistics(input.histogram);if(!gray)return gray.error();
+ EdgeCompensationBlocks blocks{state.gains,searched.value().boundary.ends,searched.value().areas.overlapValid,searched.value().areas.classes};
+ auto solved=solveEdgeGains(input.lightInfos,blocks,gray.value(),searched.value().areas.mismatch,options.height,options.blockWidth,options.solver);if(!solved)return solved.error();
+ auto history=state.history;history.classes=searched.value().areas.previousClasses;
+ EdgeCompensationSpatialStatistics stats{gray.value().histogram,searched.value().boundary.groups};
+ EdgeCompensationTemporalOptions temporal{state.firstFrame,options.temporal_strength,options.preceding_overlap};
+ auto post=postprocessEdgeGains(solved.value().blocks,stats,history,searched.value().boundary.centers,gray.value().peakMass,input.columns[0].size(),options.renderWidth,options.extent,temporal);if(!post)return post.error();
+ EdgeCompensationScratch scratch;scratch.similarity=gray.value().similarity;for(unsigned i=0;i<2;++i)scratch.histogram[i].assign(input.histogram[i].begin(),input.histogram[i].end());for(unsigned i=0;i<3;++i)scratch.columns[i].assign(input.columns[i].begin(),input.columns[i].end());
+ auto refreshed=post.value().blocks;history=post.value().history;auto status=refreshEdgeHistory(refreshed,stats,scratch,history,state.firstFrame);if(!status)return std::move(status).error();
+ EdgeFrame out;out.next={searched.value().boundary.centers,refreshed.gains,std::move(history),false};out.searched=std::move(searched.value());out.gray=std::move(gray.value());out.solved=std::move(solved.value());out.postprocessed=std::move(post.value());return out;
+}
+
 }  // namespace pano::recipes::studio1211
