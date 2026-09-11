@@ -315,6 +315,31 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### GLES 的 AI 重采样：两条"看起来一样"的路径
+
+`gpu_compute_gles.cpp` 的第五个 operation。这个 kernel 的每一步都在对齐一个
+**定点约定**，不是"缩放一下"：非 native 路径用整数累加复刻 Apple GPU 的双线性
+（权重量化到 1/256，`(sum + 2048) >> 12`），写回前显式解析 UNORM8 的中点，
+`imageStore` 还按 `size.y-1-y` 上下翻转（模型输入的行序与光栅方向相反）。
+
+**行序踩了一次。** 着色器已经翻了一次，GL 的 framebuffer 首行又在底部——读回
+时还要再翻一次才回到自上而下。第一版只翻了一次，6 条用例里 3 条大面积不同。
+这种错在棋盘图案上"看着差不多"，只能靠逐位对照钉住。
+
+**还有一条断言本身是错的。** 我原本写"native 与定点路径必须给出不同结果"，
+在这块 GPU 上它不成立：定点实现复刻的正是这类硬件的双线性舍入，Panfrost 实现
+了同一套，两条路径**逐位相同**。那不是开关失效。改成硬件无关的检查——暴露
+`resampleShaderSource()`，直接验证两份源码不同、native 那份带上了 `#define`、
+且 `#version` 仍在首行。这条在任何 GPU 上都成立，也照样能抓住"`#define` 没插
+进去"。
+
+对照（`tests/test_migration_gles_ai_resample.cpp`）：6 组用例逐位相同，覆盖缩小
+与放大（定点双线性在两个方向上取整行为不同）、两种滤波、非 16 倍数尺寸、以及
+模型的 960×96。反向验证三次：读回不翻转 → 6 处失败；`+2048` 改成 `+2047` →
+1 处失败；把 `#define` 插到第 0 位（`#version` 不再在首行）→ 3 处失败。
+
+---
+
 #### 补完 `edge_light_portable.cpp`：编排入口进配方，环境变量不跟着走
 
 清单说它卡在「依赖尚未迁移的 `collectEdgeMaskPortable`」——那条也是陈旧的，

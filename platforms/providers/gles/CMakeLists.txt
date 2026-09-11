@@ -12,6 +12,7 @@ add_library(pano_provider_gles STATIC
     src/context.cpp
     src/discovery.cpp
     src/gl_api.cpp
+    src/kernels/ai_resample.cpp
     src/kernels/cylinder.cpp
     src/kernels/global_rotation.cpp
     src/mesh_slot.cpp
