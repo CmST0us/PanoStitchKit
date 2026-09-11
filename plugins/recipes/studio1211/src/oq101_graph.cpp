@@ -52,7 +52,10 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     StageRequirement panoRect;
     panoRect.stage = kOq101PanoRectStage;
     panoRect.name = "OQ101 PanoRect";
-    panoRect.capability = capabilities::imageProcessing;
+    // **不是 `imageProcessing`。** 那个协议描述的是固定功能 2D，它的
+    // supports() 明写要如实拒绝全景投影与网格 warp。配方的 kernel 走
+    // computeProviding。
+    panoRect.capability = capabilities::computeProviding;
     panoRect.output = makeBgra8(configuration.seamWidth, configuration.seamHeight);
     panoRect.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(panoRect));
@@ -71,7 +74,7 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     StageRequirement cylinder;
     cylinder.stage = kOq101CylinderStage;
     cylinder.name = "OQ101 Cylinder + 全局旋转";
-    cylinder.capability = capabilities::imageProcessing;
+    cylinder.capability = capabilities::computeProviding;
     cylinder.output =
         makeRgba16Float(configuration.outputWidth, configuration.outputHeight);
     cylinder.requiresAcceleration = requireAcceleration;
