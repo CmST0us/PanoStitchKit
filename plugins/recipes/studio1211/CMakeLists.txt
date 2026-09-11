@@ -183,6 +183,16 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.studio1211.ai_stages PROPERTIES
         TIMEOUT 900 LABELS "modules;recipes")
 
+    add_executable(pano_test_recipe_oq101_limits tests/test_oq101_limits.cpp)
+    target_link_libraries(pano_test_recipe_oq101_limits
+        PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_recipe_oq101_limits PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.oq101_limits
+        COMMAND pano_test_recipe_oq101_limits)
+    set_tests_properties(recipe.studio1211.oq101_limits PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
+
     add_executable(pano_test_recipe_oq101_graph tests/test_oq101_graph.cpp)
     target_link_libraries(pano_test_recipe_oq101_graph
         PRIVATE Pano::RecipeStudio1211)

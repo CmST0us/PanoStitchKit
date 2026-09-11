@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "pano/core/result.hpp"
@@ -99,6 +100,27 @@ struct Oq101Configuration {
     Oq101ComputeBackend computeBackend = Oq101ComputeBackend::metal;
     Oq101InferenceBackend inferenceBackend = Oq101InferenceBackend::platformDefault;
 };
+
+// 这条配方**声明出来**的几何限制。
+//
+// 这两张表原先只以字面量的形式活在解析函数里。区别不是整洁：调用方需要在挑
+// 尺寸之前就知道有哪些合法值，只在解析里拒绝的话它只能靠试，而"试出来的"与
+// "契约允许的"是两回事——后者才是可以写进接口文档、可以被上层用来生成选项的
+// 东西。解析用的就是这两张表，所以两者不会分叉。
+struct Oq101Limits {
+    // 显式重叠宽度的合法取值。0 永远合法，表示"沿用源几何"。
+    std::span<const std::size_t> seamWidths;
+    // 高精度链的全景宽度。普通链不受这张表约束。
+    std::span<const std::size_t> highPrecisionOutputWidths;
+    // 显式重叠宽度**只在这个后端上开放**。它是这条限制的一部分：一个合法的
+    // 宽度配上别的后端仍然会被拒绝，而调用方看不到这一条就会以为是宽度不对。
+    Oq101ComputeBackend seamWidthBackend = Oq101ComputeBackend::openglEs;
+    // 高精度链**不接受**显式重叠宽度。同理：不写出来的话那次拒绝看起来像
+    // 宽度不在表里。
+    bool seamWidthAllowedWithHighPrecision = false;
+};
+
+Oq101Limits oq101Limits() noexcept;
 
 // 素材事实是否满足这条链的前置条件。
 Status validateOq101Facts(const Oq101MetadataFacts& facts,
