@@ -10,6 +10,7 @@ add_library(pano_camera_dji STATIC
     src/factory_calibration.cpp
     src/metadata_frames.cpp
     src/metadata_schema.cpp
+    src/model_resource.cpp
     src/temperature_timeline.cpp
     src/video_metadata.cpp
 )

@@ -20,6 +20,12 @@ struct CameraObservation {
     CameraID camera;
     MediaTime presentationTime;
     ImageSurface image;
+    // 这一帧的时长。
+    //
+    // 解码器手里有它（`DecodedPicture::duration`），而观测一度把它丢掉。
+    // 计划以编码结束时那是个真的洞：编码器拿不到时长就只能自己按帧率假设一个，
+    // 而变帧率的素材上那个假设是错的。**丢字段的地方不会报错**，所以它在这里。
+    MediaTime duration;
 };
 
 // 同一采集时刻的完整观测集合。构造后不可变。

@@ -1,0 +1,368 @@
+#include "pano/recipes/highprecision/inference.hpp"
+
+#include <cstring>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "pano/platforms/host/image_view.hpp"
+#include "pano/recipes/highprecision/prepare.hpp"
+#include "pano/recipes/highprecision/temporal.hpp"
+#include "pano/recipes/highprecision/tensor.hpp"
+
+namespace pano::recipes::highprecision {
+namespace {
+
+using platforms::host::ImageBuffer;
+using platforms::host::ImageSpan;
+
+// 这条链的图像面：BGRA8，带 alpha。alpha 是**有效性掩码**——预处理从它算出
+// 模型要的那张遮罩，没有它整条链都没有重叠区的概念。
+bool isChainImage(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.bitsPerSample == 8 &&
+        descriptor.channels == ChannelOrder::bgra && descriptor.hasAlpha;
+}
+
+Result<ImageBuffer> copyFrom(const MappedImageView& view,
+                             const ImageDescriptor& descriptor) {
+    auto plane = view.plane(0U);
+    if (!plane) return std::move(plane).error();
+    auto allocated = ImageBuffer::allocate(descriptor);
+    if (!allocated) return std::move(allocated).error();
+    ImageBuffer image = std::move(allocated).value();
+    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) * 4U;
+    // **逐行拷**：映射视图的行跨度未必等于宽度。
+    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+        std::memcpy(image.pixels.data() + row * image.rowStride,
+                    plane.value().data + row * plane.value().rowStride,
+                    rowBytes);
+    }
+    return image;
+}
+
+Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
+                                   const ImageDescriptor& descriptor,
+                                   const ImageSpan& source) {
+    auto view = access.mapOutput(lease, descriptor);
+    if (!view) return std::move(view).error();
+    auto plane = view.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) * 4U;
+    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+        std::memcpy(plane.value().data + row * plane.value().rowStride,
+                    source.data + row * source.rowStride, rowBytes);
+    }
+    view.value().reset();
+    return std::move(lease).publish(immediateCompletion());
+}
+
+ImageDescriptor chainDescriptor(std::size_t width, std::size_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = static_cast<std::uint32_t>(width);
+    descriptor.height = static_cast<std::uint32_t>(height);
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::bgra;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, descriptor.width, descriptor.height};
+    descriptor.color.primaries = ColorSpec::Primaries::bt709;
+    descriptor.color.transfer = ColorSpec::Transfer::bt709;
+    descriptor.color.matrix = ColorSpec::Matrix::identity;
+    descriptor.color.range = ColorSpec::Range::full;
+    return descriptor;
+}
+
+bool supportedGeometry(std::size_t width, std::size_t height) {
+    for (const PostGeometry& geometry : postGeometries()) {
+        if (geometry.width == width && geometry.height == height) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+struct HighPrecisionInference::State {
+    std::shared_ptr<ResourceAccess> access;
+    ResourceDomainID domain;
+    std::size_t width = 0;
+    std::size_t height = 0;
+    std::unique_ptr<BackboneModel> backbone;
+    std::unique_ptr<FlowModel> flow;
+    std::unique_ptr<PostModels> post;
+
+    // 一帧的时序输入与结果。历史只在 blend 成功之后才滚动。
+    struct Frame {
+        FlowInputs inputs;
+        Flows flows;
+        ImageTensors masks;
+    };
+    std::optional<Frame> previous;
+    std::optional<Frame> pendingFrame;
+    std::uint64_t frames = 0;
+};
+
+HighPrecisionInference::HighPrecisionInference(std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+
+HighPrecisionInference::~HighPrecisionInference() = default;
+
+std::uint64_t HighPrecisionInference::frameCount() const noexcept {
+    return state_->frames;
+}
+
+bool HighPrecisionInference::pending() const noexcept {
+    return state_->pendingFrame.has_value();
+}
+
+void HighPrecisionInference::resetHistory() noexcept {
+    state_->previous.reset();
+    state_->pendingFrame.reset();
+    state_->frames = 0;
+}
+
+Result<std::unique_ptr<HighPrecisionInference>> HighPrecisionInference::create(
+    const std::string& modelRoot, std::size_t width, std::size_t height,
+    CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
+    std::shared_ptr<ResourceAccess> access, ResourceDomainID domain) {
+    if (access == nullptr || !domain.valid()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "推理需要一个资源域和它的访问器来读输入、写输出");
+    }
+    if (!supportedGeometry(width, height)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "HighPrecision 只有三套 PostProcesser 包的几何");
+    }
+    auto state = std::make_unique<State>();
+    state->access = std::move(access);
+    state->domain = domain;
+    state->width = width;
+    state->height = height;
+
+    // **先开便宜的后处理包。** 它会先把几何与模型根校验掉；NNFlow 是最贵的
+    // 一个，装它之前先让能早失败的失败。
+    auto post = PostModels::open(modelRoot, width, height, postUnits);
+    if (!post) return std::move(post).error();
+    state->post = std::move(post).value();
+    auto backbone = BackboneModel::open(modelRoot, cnnUnits);
+    if (!backbone) return std::move(backbone).error();
+    state->backbone = std::move(backbone).value();
+    auto flow = FlowModel::open(modelRoot, cnnUnits);
+    if (!flow) return std::move(flow).error();
+    state->flow = std::move(flow).value();
+
+    return std::unique_ptr<HighPrecisionInference>{
+        new HighPrecisionInference{std::move(state)}};
+}
+
+bool HighPrecisionInference::supports(const InferenceRequest& request) const {
+    // **不看待定状态。** "现在能不能跑"是时序的事，属于 submit；supports 回答
+    // 的是"这个形状我接不接"，那与第几帧无关。计划编译在第一帧之前就问它。
+    if (request.batch != 1U) return false;
+    const ImageDescriptor expected =
+        chainDescriptor(state_->width, state_->height);
+    if (!(request.input == expected) || !(request.output == expected)) {
+        return false;
+    }
+    if (request.inputCount != 2U) return false;
+    if (request.model == kWarpModel) return request.outputCount == 2U;
+    if (request.model == kBlendModel) return request.outputCount == 1U;
+    return false;
+}
+
+Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
+    const InferenceRequest& request, std::span<const ImageSurface> inputs,
+    std::span<WritableLease> outputs) {
+    if (!supports(request)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "HighPrecision 不支持这次请求：" + request.model);
+    }
+    if (inputs.size() != request.inputCount ||
+        outputs.size() != request.outputCount) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "提交的输入或输出数量与请求声明不一致");
+    }
+    for (const ImageSurface& input : inputs) {
+        if (!input.valid() || input.domain() != state_->domain) {
+            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
+                             "输入面无效或不在本 provider 的资源域上");
+        }
+        if (!isChainImage(input.descriptor()) ||
+            !(input.descriptor() == request.input)) {
+            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
+                             "输入面的描述与请求不一致");
+        }
+        if (Status ready = input.ready().wait(); !ready) {
+            return std::move(ready).error();
+        }
+    }
+    for (const WritableLease& output : outputs) {
+        if (!output.valid() || output.descriptor().domain != state_->domain) {
+            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
+                             "输出写租约无效或不在本 provider 的资源域上");
+        }
+    }
+    // 两路输出不能是同一块：第二次会覆盖第一次，下游拿到的两眼完全相同。
+    if (outputs.size() == 2U &&
+        outputs[0].descriptor().allocation ==
+            outputs[1].descriptor().allocation) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两路输出必须是两块不同的分配");
+    }
+
+    ImageBuffer eyes[2];
+    for (unsigned slot = 0; slot < 2U; ++slot) {
+        auto view = state_->access->mapRead(inputs[slot]);
+        if (!view) return std::move(view).error();
+        auto copied = copyFrom(*view.value(), inputs[slot].descriptor());
+        if (!copied) return std::move(copied).error();
+        eyes[slot] = std::move(copied).value();
+    }
+
+    if (request.model == kWarpModel) {
+        // **一次 warp 之后必须先 blend。** 允许连续两次 warp 会让第一次的遮罩
+        // 被悄悄丢掉，而那一帧的补偿已经按它算过了。
+        if (state_->pendingFrame.has_value()) {
+            return makeError(domain::contracts, ErrorCode::notReady,
+                             "上一帧的 blend 还没做；先 blend 或 resetHistory");
+        }
+        PreparedImage prepared[2];
+        for (unsigned slot = 0; slot < 2U; ++slot) {
+            auto result = prepareImage(eyes[slot].span());
+            if (!result) return std::move(result).error();
+            prepared[slot] = std::move(result).value();
+        }
+        auto features =
+            state_->backbone->predict(prepared[0].color, prepared[1].color);
+        if (!features) return std::move(features).error();
+
+        const State::Frame* previous =
+            state_->previous.has_value() ? &state_->previous.value() : nullptr;
+        auto flowInputs = prepareFlowInputs(
+            features.value(), previous != nullptr ? &previous->inputs : nullptr,
+            previous != nullptr ? &previous->flows : nullptr);
+        if (!flowInputs) return std::move(flowInputs).error();
+
+        auto flows = state_->flow->predict(prepared[0].color,
+                                            prepared[1].color,
+                                            flowInputs.value());
+        if (!flows) return std::move(flows).error();
+
+        ImageTensors images;
+        for (unsigned slot = 0; slot < 2U; ++slot) {
+            auto tensor = packTensor(eyes[slot].span());
+            if (!tensor) return std::move(tensor).error();
+            images[slot] = std::move(tensor).value();
+        }
+        const ImageTensors masks = {prepared[0].mask, prepared[1].mask};
+        auto warped = state_->post->warp(images, flows.value(), masks);
+        if (!warped) return std::move(warped).error();
+
+        std::vector<ResourceLease> published;
+        published.reserve(2);
+        for (unsigned slot = 0; slot < 2U; ++slot) {
+            auto bytes = unpackTensor(warped.value().images[slot],
+                                       state_->width, state_->height);
+            if (!bytes) return std::move(bytes).error();
+            auto lease = publishImage(*state_->access, std::move(outputs[slot]),
+                                      request.output, bytes.value().span());
+            if (!lease) return std::move(lease).error();
+            published.push_back(std::move(lease).value());
+        }
+
+        State::Frame frame;
+        frame.inputs = std::move(flowInputs).value();
+        frame.flows = std::move(flows).value();
+        frame.masks = std::move(warped.value().masks);
+        state_->pendingFrame = std::move(frame);
+        return published;
+    }
+
+    // ---- blend ----
+    if (!state_->pendingFrame.has_value()) {
+        return makeError(domain::contracts, ErrorCode::notReady,
+                         "blend 之前必须有一次成功的 warp：遮罩来自那一步");
+    }
+    ImageTensors images;
+    for (unsigned slot = 0; slot < 2U; ++slot) {
+        auto tensor = packTensor(eyes[slot].span());
+        if (!tensor) return std::move(tensor).error();
+        images[slot] = std::move(tensor).value();
+    }
+    auto blended =
+        state_->post->blend(images, state_->pendingFrame.value().masks);
+    if (!blended) {
+        // 失败时丢掉待定帧。留着它会让下一帧拿一个半成品当历史。
+        state_->pendingFrame.reset();
+        return std::move(blended).error();
+    }
+    auto bytes =
+        unpackTensor(blended.value(), state_->width, state_->height);
+    if (!bytes) {
+        state_->pendingFrame.reset();
+        return std::move(bytes).error();
+    }
+    auto lease = publishImage(*state_->access, std::move(outputs[0]),
+                              request.output, bytes.value().span());
+    if (!lease) {
+        state_->pendingFrame.reset();
+        return std::move(lease).error();
+    }
+
+    // **历史只在这里滚动。** 遮罩不是时序输入，只有这一帧的 blend 要它，
+    // 所以提交时清掉——留着会让下一帧的内存里多两张用不上的张量。
+    State::Frame committed = std::move(state_->pendingFrame).value();
+    committed.masks = ImageTensors{};
+    state_->previous = std::move(committed);
+    state_->pendingFrame.reset();
+    ++state_->frames;
+
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
+}
+
+Result<StageGraph> buildHighPrecisionStageGraph(std::size_t width,
+                                                std::size_t height,
+                                                bool requireAcceleration) {
+    if (!supportedGeometry(width, height)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "HighPrecision 只有三套 PostProcesser 包的几何");
+    }
+    const ImageDescriptor descriptor = chainDescriptor(width, height);
+
+    StageGraph graph;
+
+    StageRequirement warp;
+    warp.stage = kWarpStage;
+    warp.name = "HighPrecision Warp";
+    warp.capability = capabilities::inferenceProviding;
+    warp.output = descriptor;
+    // 两张已对齐的图。**补偿发生在这两张上**，所以它们必须各自出来，
+    // 不能在这一步就合成一张。
+    warp.outputCount = 2;
+    InferenceRequest warpProbe;
+    warpProbe.model = kWarpModel;
+    warpProbe.input = descriptor;
+    warpProbe.inputCount = 2;
+    warp.inferenceProbe = warpProbe;
+    warp.requiresAcceleration = requireAcceleration;
+    graph.stages.push_back(std::move(warp));
+
+    StageRequirement blend;
+    blend.stage = kBlendStage;
+    blend.name = "HighPrecision Blend";
+    blend.capability = capabilities::inferenceProviding;
+    blend.output = descriptor;
+    InferenceRequest blendProbe;
+    blendProbe.model = kBlendModel;
+    blendProbe.input = descriptor;
+    blendProbe.inputCount = 2;
+    blend.inferenceProbe = blendProbe;
+    blend.requiresAcceleration = requireAcceleration;
+    graph.stages.push_back(std::move(blend));
+
+    return graph;
+}
+
+}  // namespace pano::recipes::highprecision

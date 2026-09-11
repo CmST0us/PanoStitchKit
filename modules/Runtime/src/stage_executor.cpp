@@ -86,6 +86,19 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
             stage.capability == capabilities::imageProcessing;
         const bool isInference =
             stage.capability == capabilities::inferenceProviding;
+        // **编解码 stage 由会话驱动，不由这里。**
+        //
+        // 这不是"跳过一个 stage"：解码器与编码器是每条流一个的有状态对象，
+        // 由 `PanoramaSession` 按已冻结的计划开出来（§7 的 0.5）。它们的输入
+        // 不是本帧的观测——解码那一步的输入是**字节流**，编码那一步的输出是
+        // **字节流**——所以它们在这条链里根本没有"绑定"可言。
+        //
+        // 耗时仍然记一笔（作用域守卫已经建好），所以"这一步是被谁跑的"在
+        // 诊断里看得见，而不是从计划里消失。
+        if (stage.capability == capabilities::videoDecoding ||
+            stage.capability == capabilities::videoEncoding) {
+            continue;
+        }
         if (!isCompute && !isImageOp && !isInference) {
             return makeError(domain::runtime, ErrorCode::unsupported,
                              "这一版执行器还不跑这种能力的 stage")

@@ -34,6 +34,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/optical_flow.cpp
     src/oq101_configuration.cpp
     src/ai_compute.cpp
+    src/coreml_inference.cpp
     src/host_compute.cpp
     src/host_inference.cpp
     src/oq101_graph.cpp
@@ -50,7 +51,9 @@ target_include_directories(pano_recipe_studio1211
 # 网格生成用 host provider 的行并行：逐行独立，并行与串行逐位相同。
 find_package(ZLIB REQUIRED)
 target_link_libraries(pano_recipe_studio1211
-    PUBLIC Pano::Contracts Pano::HostProvider Pano::Runtime PRIVATE ZLIB::ZLIB)
+    PUBLIC Pano::Contracts Pano::HostProvider Pano::Runtime
+           Pano::ProviderAppleCoreMl Pano::CameraDji
+    PRIVATE ZLIB::ZLIB)
 target_compile_features(pano_recipe_studio1211 PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_studio1211 PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
