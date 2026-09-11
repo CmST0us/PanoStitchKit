@@ -284,6 +284,16 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/oq101_main10_stitcher.cpp": "几何解析（选项 × 素材事实 → 十四个固定尺寸，"
+                                    "以及那一串互相咬合的拒绝条件）→ "
+                                    "plugins/recipes/studio1211/oq101_configuration，"
+                                    "元数据由调用方先取出来，配方不认识 MP4。"
+                                    "对照只比**接受/拒绝**（旧的 resolveInitialization "
+                                    "是文件私有的，用公开 initialize() 当 oracle，"
+                                    "它先解析配置后加载资源）；派生尺寸用咬合性质钉，"
+                                    "底下的 seam 几何已有 38880 组逐位对照——这是"
+                                    "写明的缺口。会话状态机与三条 processFrame 待迁，"
+                                    "它们要落在应用层组合（Kit 的 Context/Session）",
     "src/gpu_stage_validation.cpp": "全局旋转的合法性判据与尺寸补全 → "
                                    "modules/Contracts/global_rotation，三个后端"
                                    "共用（此前 GlobalRotation3 有四份定义、行列式"

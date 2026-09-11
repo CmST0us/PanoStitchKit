@@ -31,6 +31,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/multiband_weights.cpp
     src/nn_color.cpp
     src/optical_flow.cpp
+    src/oq101_configuration.cpp
     src/pano_mesh.cpp
     src/pano_rect.cpp
     src/projection.cpp
