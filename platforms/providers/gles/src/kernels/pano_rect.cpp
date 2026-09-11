@@ -168,13 +168,80 @@ Result<PanoRectTargets> encodePanoRect(GlesContext& context,
 
     if (Status ok = meshSlot.upload(mesh, false); !ok) return std::move(ok).error();
 
+    PanoRectBindings bindings;
+    bindings.masterTexture = masterTexture;
+    bindings.slaveTexture = slaveTexture;
+    bindings.masterMask = masterMask.value();
+    bindings.slaveMask = slaveMask.value();
+    bindings.upper = upper.value().object;
+    bindings.lower = lower.value().object;
     auto framebuffer = cache.framebuffer(slotPrefix + ".render");
     if (!framebuffer) return std::move(framebuffer).error();
-    api.glBindFramebuffer(kGlFramebuffer, framebuffer.value());
+    bindings.framebuffer = framebuffer.value();
+    bindings.external = inputs.external;
+    bindings.masterImage = inputs.masterImage;
+    bindings.slaveImage = inputs.slaveImage;
+    if (Status ok = encodePanoRectInto(context, meshSlot, bindings, geometry);
+        !ok) {
+        return std::move(ok).error();
+    }
+    return PanoRectTargets{upper.value().object, lower.value().object};
+}
+
+Status PanoRectBindings::validate() const {
+    // 逐个点名，不写成一个"有没有 0"的循环：漏了哪一样，诊断要说得出是哪一样。
+    const std::pair<GlUint, const char*> slots[] = {
+        {masterTexture, "master 原图"}, {slaveTexture, "slave 原图"},
+        {masterMask, "master 遮罩"},   {slaveMask, "slave 遮罩"},
+        {upper, "upper 渲染目标"},      {lower, "lower 渲染目标"},
+        {framebuffer, "双 MRT 的 framebuffer"},
+    };
+    for (const auto& slot : slots) {
+        if (slot.first == 0U) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             std::string{"PanoRect 缺少"} + slot.second);
+        }
+    }
+    // external 与两个描述必须同时有或同时无。只给一半意味着调用方把两条路径
+    // 搞混了，而混用的后果是采样到错误的坐标系且不报错。
+    if (external != (masterImage != nullptr) ||
+        external != (slaveImage != nullptr)) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "外部输入必须同时给出两眼的 DMA-BUF 描述");
+    }
+    return success();
+}
+
+Status encodePanoRectInto(GlesContext& context, GlesMeshSlot& meshSlot,
+                          const PanoRectBindings& bindings,
+                          const PanoRectGeometry& geometry) {
+    if (Status ok = bindings.validate(); !ok) return ok;
+    if (Status ok = geometry.validate(); !ok) return ok;
+    if (Status current = context.makeCurrent(); !current) {
+        return std::move(current).error();
+    }
+
+    std::string externalFragment;
+    if (bindings.external) {
+        if (!externalSamplingSupported(context.api())) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "外部纹理输入需要 GL_OES_EGL_image_external_essl3");
+        }
+        auto rewritten = externalSamplingSource(kPanoRectFragment);
+        if (!rewritten) return std::move(rewritten).error();
+        externalFragment = std::move(rewritten).value();
+    }
+    auto program = context.renderProgram(
+        bindings.external ? kExternalProgramName : kProgramName, kPanoRectVertex,
+        bindings.external ? externalFragment.c_str() : kPanoRectFragment);
+    if (!program) return std::move(program).error();
+
+    const GlApi& api = context.api();
+    api.glBindFramebuffer(kGlFramebuffer, bindings.framebuffer);
     api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d,
-                               upper.value().object, 0);
+                               bindings.upper, 0);
     api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment1, kGlTexture2d,
-                               lower.value().object, 0);
+                               bindings.lower, 0);
     const GlEnum drawBuffers[] = {kGlColorAttachment0, kGlColorAttachment1};
     api.glDrawBuffers(2, drawBuffers);
     if (api.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
@@ -204,22 +271,22 @@ Result<PanoRectTargets> encodePanoRect(GlesContext& context,
     };
     // 两眼按输入类型绑到不同的 target；遮罩永远是普通 2D 纹理——改写只动了
     // master_texture / slave_texture 两个采样器。
-    const GlEnum eyeTarget = inputs.external ? kGlTextureExternalOes : kGlTexture2d;
-    bind(masterTexture, 0U, eyeTarget);
-    bind(slaveTexture, 1U, eyeTarget);
-    bind(masterMask.value(), 2U, kGlTexture2d);
-    bind(slaveMask.value(), 3U, kGlTexture2d);
-    if (inputs.external) {
+    const GlEnum eyeTarget = bindings.external ? kGlTextureExternalOes : kGlTexture2d;
+    bind(bindings.masterTexture, 0U, eyeTarget);
+    bind(bindings.slaveTexture, 1U, eyeTarget);
+    bind(bindings.masterMask, 2U, kGlTexture2d);
+    bind(bindings.slaveMask, 3U, kGlTexture2d);
+    if (bindings.external) {
         // 裁剪原点与存储尺寸：EGL 图像覆盖整块存储，导入时没把 crop 告诉驱动。
         if (Status ok = bindExternalSampling(api, program.value(),
                                              kMasterSamplerName,
-                                             *inputs.masterImage);
+                                             *bindings.masterImage);
             !ok) {
             return std::move(ok).error();
         }
         if (Status ok = bindExternalSampling(api, program.value(),
                                              kSlaveSamplerName,
-                                             *inputs.slaveImage);
+                                             *bindings.slaveImage);
             !ok) {
             return std::move(ok).error();
         }
@@ -236,7 +303,7 @@ Result<PanoRectTargets> encodePanoRect(GlesContext& context,
         return std::move(ok).error();
     }
     api.glMemoryBarrier(kGlFramebufferBarrierBit | kGlTextureFetchBarrierBit);
-    return PanoRectTargets{upper.value().object, lower.value().object};
+    return success();
 }
 
 Status panoRect(GlesContext& context, GlesResourceCache& cache,
