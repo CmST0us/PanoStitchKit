@@ -1076,6 +1076,29 @@ MRT 加一个在途帧，四槽留给更深的重排。策略属于会话外观�
 **"对齐更严的设备上会错位"是一条未验证的推测**——手边只有 M1 Max，无从证伪。这一点
 写在 `native_frame.hpp` 与对照用例里，而不是让注释含混过去。
 
+**融合的 CpstCylinder→GlobalRotation 不需要迁**——这一条验的不是某个 kernel，而是
+重构的中心主张：**组合已迁的 kernel 能取代那条融合路径，且逐位相同**。
+
+旧实现为它专门写了第三条代码路径 `renderCpstCylinderGlobalRotation`，把两个 stage
+编进同一个 command buffer 只提交一次。它存在的唯一理由是当时每个 kernel 的入口都
+自带 `getBytes:` 读回——想把前一个的输出喂给后一个，就只能读回再传上去。
+
+新架构里 `encodeCylinder` / `encodeGlobalRotation` 各返回一张**留在 GPU 上**的纹理。
+补上 `platforms/providers/metal/transfer.hpp` 的读回入口之后，串接就是
+`encodeA → encodeB → readBack`，中间纹理不落地。两者的差别只剩**两次提交而非一次**
+——那是调度开销，不该改变一个 bit。
+
+对照（`tests/test_migration_metal_fused.cpp`）：5 组用例，串接的结果与旧的融合路径
+**逐位相同**。另有一条非空洞性守卫——把同一份输入只跑 Cylinder，要求它与带旋转的
+结果**不同**，否则 Global 那一级退化成拷贝，这条对照就只在验证 Cylinder。反向验证
+把新侧的旋转矩阵转置一下（交换两个非对角元），5 组全部失败。
+
+结论写进台账：这条 operation **不作为独立路径迁移**。若某天出现差异，说明"提交边界
+不影响数值"这个前提不成立，届时它才必须作为一条独立 operation 迁过来。
+
+`metal_gpu.cpp` 至此真正剩下的只有**会话外观本身**——池容量 `{3,4}` 的策略、缓存
+裁剪、传输计数与二十余个入口的转发，按既定决定属于组合层。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
