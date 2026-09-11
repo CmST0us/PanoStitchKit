@@ -21,6 +21,7 @@
 #include <span>
 
 #include "pano/contracts/image16.hpp"
+#include "pano/interop/dmabuf/image.hpp"
 #include "pano/contracts/warp_mesh.hpp"
 #include "pano/core/result.hpp"
 #include "pano/platforms/gles/context.hpp"
@@ -47,13 +48,28 @@ struct PanoRectTargets {
 
 // 光栅化到缓存里的两张 BGRA8 纹理，返回它们。调用方负责读回或继续在 GPU 上用。
 // slotPrefix 让同一次渲染里的多路（普通 / DMA-BUF）各用一套槽。
+// 两眼的输入纹理，以及它们是不是 DMA-BUF 导入的外部纹理。
+//
+// 把这四项打包成一个结构而不是加两个平行参数，是因为它们**必须一致**：
+// `external` 为真时两个描述都要给，为假时都不能给。拆成独立参数时"只给一半"
+// 会编译通过，而后果是采样到错误的坐标系且不报错。
+struct PanoRectInputs {
+    GlUint master = 0;
+    GlUint slave = 0;
+    // 为真时两眼绑到 GL_TEXTURE_EXTERNAL_OES，并用改写出来的着色器。
+    bool external = false;
+    // 仅 external：裁剪原点与存储尺寸的来源。生存期覆盖这次调用即可。
+    const interop::dmabuf::Image* masterImage = nullptr;
+    const interop::dmabuf::Image* slaveImage = nullptr;
+};
+
 Result<PanoRectTargets> encodePanoRect(GlesContext& context,
                                        GlesResourceCache& cache,
                                        GlesMeshSlot& meshSlot,
                                        const WarpMeshView& mesh,
                                        const WarpMaskPair& masks,
                                        const PanoRectGeometry& geometry,
-                                       GlUint masterTexture, GlUint slaveTexture,
+                                       const PanoRectInputs& inputs,
                                        const std::string& slotPrefix = "pano_rect");
 
 // 便利入口：上传两眼 RGBA16Float、光栅化、把两张结果读回调用方的缓冲。

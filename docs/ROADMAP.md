@@ -1127,6 +1127,31 @@ GPU），而 `tests/test_afbc_import_alignment.cpp` 改成**用改写出来的�
 钉的是**结果**——辅助函数体里必须仍是 `texture(` 而不是 `sample_`——这样无论隐患从哪
 条路径出现都会被抓到。
 
+**DMA-BUF 版 PanoRect 同样不需要独立路径。** 这是继 Metal 那条之后，第二次用同一种
+方式验证"组合取代融合"：`renderPanoRectDmaBufRows` 把"导入 + 选外部着色器 + 绑裁剪 +
+渲染"写在一个函数里；新实现拆成三步——`DmaBufImportCache::import` →
+`externalSamplingSource` 改写 → `encodePanoRect(external)`。
+
+kernel 侧加的是一个 `PanoRectInputs` 结构，而不是两个平行参数。理由写在头文件里：
+`external` 与两个 DMA-BUF 描述**必须同时有或同时无**，拆成独立参数时"只给一半"会编译
+通过，而后果是采样到错误的坐标系且不报错。
+
+对照（`tests/test_migration_gles_dmabuf_pano_rect.cpp`）用 MPP 解出来的**真实原生帧**，
+两种布局 × 四组几何共八次，upper/lower 全部与旧实现**逐字节相同**。两种布局都跑是必要
+的：AFBC 走裁剪换算，NV15 走线性分支，只测一种时 `storage.x == 0` 的分支选择只被走到
+一半。
+
+反向验证两次，第二次的结果尤其说明问题：
+
+| 变异 | 结果 |
+| --- | --- |
+| 两眼绑到 `GL_TEXTURE_2D` 而非 `EXTERNAL_OES` | AFBC 四组全失败，且非空洞性守卫也失败 |
+| 不绑裁剪与存储尺寸 | **只有 AFBC 的八处失败，NV15 全过** |
+
+第二条精确地划出了裁剪换算的承重范围：NV15 正确的绑定本来就是 `(0, 0)`，不绑与绑对
+等价；只有 AFBC 需要那套换算。这不是覆盖漏洞，是这条规则的作用域——写在这里，免得
+后来的人以为那段代码对两种布局都承重。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

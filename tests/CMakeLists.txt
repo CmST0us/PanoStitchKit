@@ -247,6 +247,18 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
     set_tests_properties(sdk.migration_gles_cylinder PROPERTIES LABELS "migration")
     psk_test(migration_gles_pano_rect cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_pano_rect PROPERTIES LABELS "migration")
+    # DMA-BUF 输入的 PanoRect 还要 MPP 与真实素材；没有 MPP 的构建里不加入。
+    if(PANOSTITCHKIT_HAS_MPP)
+        psk_test(migration_gles_dmabuf_pano_rect cpp
+            Pano::ProviderGles Pano::ProviderRockchipMpp Pano::ContainerOsv)
+        set_tests_properties(sdk.migration_gles_dmabuf_pano_rect
+            PROPERTIES LABELS "migration")
+        if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
+            set_tests_properties(sdk.migration_gles_dmabuf_pano_rect PROPERTIES
+                ENVIRONMENT
+                "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
+        endif()
+    endif()
 endif()
 
 # Metal 全局旋转的等价性对照只在 Apple 上加入。它需要构建期生成的 AIR 头，
