@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 46 |
-| 部分迁移 | 8 |
-| 待迁移 | 99 |
+| 已完整迁移 | 47 |
+| 部分迁移 | 7 |
+| 待迁移 | 98 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 31,176 |
-| 完成度（按行） | 42.5% |
+| 待迁移行数 | 30,934 |
+| 完成度（按行） | 42.9% |
 
 ### 已迁移
 
@@ -427,6 +427,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
 | `src/dng_metadata.cpp` | plugins/containers/dng/src/metadata.cpp |
 | `src/edge_compensation.cpp` | plugins/recipes/studio1211 |
+| `src/edge_light_portable.cpp` | platforms/providers/host + plugins/recipes/studio1211（编排入口） |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
 | `src/eis_rotation.cpp` | plugins/recipes/studio1211 |
@@ -466,7 +467,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 已迁走的部分 |
 | --- | --- |
-| `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_global_render.cpp` | 矩阵合成 composeGlobalRotation → plugins/recipes/studio1211；两个 CPU 渲染入口 → platforms/providers/host；从研究 Runtime Host 矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层 |
 | `src/gpu_compute.cpp` | 后端发现（queryGpuComputeBackends 的探测部分）→ platforms/providers/{gles,metal}/discovery.cpp，并产出 modules/Platform 的 DeviceDescriptor；会话外观与二十余个渲染入口的转发属于组合层，整份搬过去等于重建那个单体 |

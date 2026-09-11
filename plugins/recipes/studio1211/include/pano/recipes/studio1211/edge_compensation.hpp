@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "pano/core/result.hpp"
+#include "pano/platforms/host/edge_light.hpp"
+#include "pano/platforms/host/image_view.hpp"
 
 namespace pano::recipes::studio1211 {
 
@@ -253,5 +255,35 @@ struct EdgeFrame {
 Result<EdgeFrame> analyzeEdgeFrame(
  const EdgeFrameInput& input,const EdgeFrameState& state,
  EdgeFrameOptions options);
+
+
+// —— 整帧编排：从两张 DSP 图直接算到补偿结果 ——
+//
+// 它跨两层：统计收集在 host provider（`collectEdgeFrameInput` /
+// `collectEdgeMask` / `collectEdgeLight`），求解在本配方。按架构这属于**配方**
+// ——配方编排 stage 并使用 provider，provider 不反过来认识配方。
+//
+// 两条路由算出的是同一个结果，区别只在中间步骤是否融合：
+//
+//   fused     一次收集直接产出整帧输入。产品路径。
+//   separate  分别调用遮罩收集与逐路光度收集，再自己拼起来。它的价值是每个
+//             公开 kernel 都还能单独调用，便于对照单步结果。
+//
+// **路由由参数给出，不再读环境变量。** 旧实现用 `PSK_FUSED_EDGE_STATISTICS`
+// 选路由；配方读环境变量会让同一份输入在不同 shell 下算出不同东西，而调用方
+// 无从知道。诊断开关属于调用方，不属于算法。
+
+enum class EdgeAnalysisRoute : std::uint8_t {
+    // 一次收集直接产出整帧输入。产品路径。
+    fused,
+    // 分步收集后自己拼装。诊断用，结果与 fused 相同。
+    separate,
+};
+
+Result<EdgeFrame> analyzeEdgeImages(
+    const pano::platforms::host::ImageSpan& first,
+    const pano::platforms::host::ImageSpan& second, const EdgeFrameState& state,
+    EdgeFrameOptions options, float differenceThreshold = 0.08F,
+    EdgeAnalysisRoute route = EdgeAnalysisRoute::fused);
 
 }  // namespace pano::recipes::studio1211

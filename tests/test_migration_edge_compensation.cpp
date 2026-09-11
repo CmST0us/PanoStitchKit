@@ -16,10 +16,12 @@
 #include <cstring>
 #include <iostream>
 #include <algorithm>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
 #include "panostitchkit/edge_compensation.hpp"
+#include "internal/edge_light_portable.hpp"
 #include "pano/recipes/studio1211/edge_compensation.hpp"
 
 namespace {
@@ -411,6 +413,123 @@ void compareSecondBatch(std::mt19937& generator, std::size_t width,
     }
 }
 
+
+// —— 整帧编排：两条路由都要与旧实现逐位相同 ——
+//
+// 旧实现用环境变量 `PSK_FUSED_EDGE_STATISTICS` 选路由；迁移后改成显式参数。
+// 所以这里要把环境变量设好再调旧实现，两条路由各对一次——只对默认那条的话，
+// 分步路由等于没迁。
+
+unsigned sOrchestrationCases = 0;
+unsigned sOrchestrationSucceeded = 0;
+
+panostitchkit::Image makeDspImage(std::mt19937& generator, std::size_t width,
+                                  std::size_t height, unsigned bias) {
+    auto allocated = panostitchkit::Image::allocate(
+        width, height, panostitchkit::PixelFormat::rgba8);
+    if (!allocated) return {};
+    panostitchkit::Image image = std::move(allocated).value();
+    std::uniform_int_distribution<unsigned> noise(0, 40);
+    for (std::size_t y = 0; y < height; ++y) {
+        std::uint8_t* row = image.pixels.data() + y * image.row_stride;
+        for (std::size_t x = 0; x < width; ++x) {
+            // 有结构的内容：左右两半亮度不同，才会产生非平凡的边界与增益。
+            const unsigned base = x * 2U < width ? 70U : 150U;
+            row[x * 4U + 0U] =
+                static_cast<std::uint8_t>((base + bias + noise(generator)) % 256U);
+            row[x * 4U + 1U] =
+                static_cast<std::uint8_t>((base + noise(generator)) % 256U);
+            row[x * 4U + 2U] =
+                static_cast<std::uint8_t>((base / 2U + noise(generator)) % 256U);
+            row[x * 4U + 3U] = 255U;
+        }
+    }
+    return image;
+}
+
+// renderWidth/renderHeight 是**全景**尺寸，不是 DSP 图的尺寸。初始化入口据此
+// 给出 dspWidth 与 options.height，DSP 图必须按那两个值构造——第一版直接拿
+// 全景尺寸当图像尺寸，blockWidth 的约束立刻不成立，4 组全部失败。
+void compareOrchestration(std::mt19937& generator, std::size_t renderWidth,
+                          std::size_t renderHeight) {
+    namespace recipe = pano::recipes::studio1211;
+    auto legacyInit =
+        panostitchkit::initializeDjiEdgeCompensation(renderWidth, renderHeight);
+    auto migratedInit =
+        recipe::initializeEdgeCompensation(renderWidth, renderHeight);
+    if (!legacyInit.ok() || !migratedInit) {
+        note("orchestration initialize");
+        return;
+    }
+    const panostitchkit::DjiEdgeCompensationFrameState legacyState =
+        legacyInit.value().state;
+    const recipe::EdgeFrameState migratedState = migratedInit.value().state;
+    const panostitchkit::DjiEdgeCompensationFrameOptions legacyOptions =
+        legacyInit.value().options;
+    const recipe::EdgeFrameOptions migratedOptions = migratedInit.value().options;
+    const std::size_t width = legacyInit.value().dsp_width;
+    const std::size_t height = legacyOptions.height;
+    const panostitchkit::Image first = makeDspImage(generator, width, height, 0);
+    const panostitchkit::Image second = makeDspImage(generator, width, height, 25);
+    if (first.pixels.empty() || second.pixels.empty()) return;
+
+    // hasAlpha 必须显式置位：边缘统计只接受 8 bit 四通道带 alpha 的输入，
+    // 少了它就会被拒绝——旧的 ConstImageView 用 PixelFormat 把这件事一并表达了，
+    // 新的 ImageDescriptor 把通道序与"有没有 alpha"拆成两项，所以要各填一次。
+    const auto descriptor = [&] {
+        pano::ImageDescriptor value;
+        value.width = static_cast<std::uint32_t>(width);
+        value.height = static_cast<std::uint32_t>(height);
+        value.sample = pano::SampleType::unorm8;
+        value.channels = pano::ChannelOrder::rgba;
+        value.bitsPerSample = 8;
+        value.hasAlpha = true;
+        return value;
+    }();
+    const pano::platforms::host::ImageSpan firstSpan{first.pixels.data(),
+                                                     first.row_stride, descriptor};
+    const pano::platforms::host::ImageSpan secondSpan{second.pixels.data(),
+                                                      second.row_stride, descriptor};
+
+    for (const auto route : {recipe::EdgeAnalysisRoute::fused,
+                             recipe::EdgeAnalysisRoute::separate}) {
+        // 旧实现靠环境变量选路由：fused 是 "0" 之外的任何值（含未设置），
+        // 分步是 "0"。这条约定很容易记反，所以照着旧代码写死在这里。
+        if (route == recipe::EdgeAnalysisRoute::separate) {
+            setenv("PSK_FUSED_EDGE_STATISTICS", "0", 1);
+        } else {
+            unsetenv("PSK_FUSED_EDGE_STATISTICS");
+        }
+        auto legacy = panostitchkit::internal::analyzeEdgeImagesPortable(
+            first.view(), second.view(), legacyState, legacyOptions, 0.08F);
+        auto migrated = recipe::analyzeEdgeImages(firstSpan, secondSpan,
+                                                  migratedState, migratedOptions,
+                                                  0.08F, route);
+        ++sOrchestrationCases;
+        if (legacy.ok() != migrated.operator bool()) {
+            note("orchestration ok");
+            continue;
+        }
+        if (!legacy.ok()) continue;
+        ++sOrchestrationSucceeded;
+        if (!sameFloats(legacy.value().gray.similarity,
+                        migrated.value().gray.similarity)) {
+            note("orchestration gray");
+        }
+        if (!sameInts(legacy.value().searched.peaks,
+                      migrated.value().searched.peaks)) {
+            note("orchestration peaks");
+        }
+        for (unsigned plane = 0; plane < 6U; ++plane) {
+            if (!sameFloats(legacy.value().postprocessed.blocks.gains[plane],
+                            migrated.value().postprocessed.blocks.gains[plane])) {
+                note("orchestration gains");
+            }
+        }
+    }
+    unsetenv("PSK_FUSED_EDGE_STATISTICS");
+}
+
 }  // namespace
 
 int main() {
@@ -488,6 +607,19 @@ int main() {
         std::cerr << "边界搜索一个 peak 都没找到——上面的比较是平凡的\n";
         ++failures;
     }
+    {
+        std::mt19937 orchestration{0x4F524348U};  // "ORCH"
+        // 全景尺寸。DSP 图的尺寸由初始化入口给出。
+        compareOrchestration(orchestration, 3840, 1920);
+        compareOrchestration(orchestration, 7680, 3840);
+    }
+    std::cerr << "整帧编排对照 " << sOrchestrationCases << " 组，其中成功 "
+              << sOrchestrationSucceeded << " 组\n";
+    if (sOrchestrationSucceeded == 0) {
+        std::cerr << "整帧编排一组都没成功——比较是平凡的\n";
+        ++failures;
+    }
+
     if (failures != 0) {
         std::cerr << failures << " migration mismatch(es)\n";
         return 1;

@@ -471,4 +471,47 @@ Result<EdgeFrame> analyzeEdgeFrame(
  EdgeFrame out;out.next={searched.value().boundary.centers,refreshed.gains,std::move(history),false};out.searched=std::move(searched.value());out.gray=std::move(gray.value());out.solved=std::move(solved.value());out.postprocessed=std::move(post.value());return out;
 }
 
+
+Result<EdgeFrame> analyzeEdgeImages(
+    const pano::platforms::host::ImageSpan& first,
+    const pano::platforms::host::ImageSpan& second, const EdgeFrameState& state,
+    EdgeFrameOptions options, float differenceThreshold,
+    EdgeAnalysisRoute route) {
+    namespace host = pano::platforms::host;
+    if (options.height != first.descriptor.height || first.descriptor.width > 1920) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "边缘补偿的 DSP 几何不合法");
+    }
+
+    EdgeFrameInput input;
+    if (route == EdgeAnalysisRoute::fused) {
+        auto collected = host::collectEdgeFrameInput(first, second,
+                                                     differenceThreshold);
+        if (!collected) return std::move(collected).error();
+        // provider 与配方各有一个同名的 EdgeFrameInput：形状相同，但它们分属
+        // 两层，不能互相 include。这里逐字段搬——四个字段，漏一个会让某一路
+        // 的统计整段为空，而空统计不会报错，只会让那些块被判成"不补偿"。
+        input.curves = std::move(collected.value().curves);
+        input.columns = std::move(collected.value().columns);
+        input.histogram = std::move(collected.value().histogram);
+        input.lightInfos = std::move(collected.value().lightInfos);
+    } else {
+        auto mask = host::collectEdgeMask(first, second, differenceThreshold);
+        if (!mask) return std::move(mask).error();
+        input.columns = mask.value().columns;
+        const host::ImageSpan images[] = {first, second};
+        for (unsigned eye = 0; eye < 2U; ++eye) {
+            auto light = host::collectEdgeLight(images[eye], mask.value().mask.span(),
+                                                input.columns[0], input.columns[1],
+                                                eye);
+            if (!light) return std::move(light).error();
+            input.curves[eye * 2U] = std::move(light.value().curves[0]);
+            input.curves[eye * 2U + 1U] = std::move(light.value().curves[1]);
+            input.histogram[eye] = std::move(light.value().histogram);
+            input.lightInfos[eye] = std::move(light.value().infos);
+        }
+    }
+    return analyzeEdgeFrame(input, state, options);
+}
+
 }  // namespace pano::recipes::studio1211
