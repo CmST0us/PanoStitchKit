@@ -315,6 +315,29 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### 一个文件拆到两个 target：`eis_global_render.cpp`
+
+465 行里有两件不同的事，所以它按职责拆开而不是整体搬：
+
+| 部分 | 去处 | 理由 |
+| --- | --- | --- |
+| 矩阵合成 `composeGlobalRotation` | `plugins/recipes/studio1211` | 矩阵链是**配方**知识：哪一代固件、哪个坐标基、B 矩阵在哪一侧 |
+| 两个 CPU 渲染入口 | `platforms/providers/host` | 它是 Metal / GLES 两个 kernel 的**功能基线** |
+| `makeDjiOsmo360GlobalRotation` | 留在原处 | 它桥接研究 Runtime Host 的矩阵，属于组合层 |
+
+三条全局旋转路径（host CPU、Metal、GLES）的输出**不保证彼此逐位相同**：采样器
+与光栅化规则各自不同。各自与自己那侧的旧实现对照，这条对照的是 CPU↔CPU。
+
+对照（`tests/test_migration_global_rotation_cpu.cpp`，两平台都跑）：300 组随机
+旋转的矩阵合成逐位相同，uint16 UNORM 与 RGBA16Float 各 5 条渲染用例逐位相同，
+外加拒绝路径。随机矩阵用三个 Euler 角构造成真正的旋转——直接随机 16 个数几乎
+必然退化，两边都走拒绝路径，比较就退化成"都失败"。
+
+反向验证两次：把采样权重的量化从 256 改成 128 → 5 处失败；把 B 矩阵挪到 M 左侧
+（头文件注释明确说不能这么做）→ 300 处失败。
+
+---
+
 #### 容器与 sink 插件：从 hvcC 开始
 
 `hevc_configuration.cpp`（393 行）整份迁入 `plugins/containers/hevc/`，是第一个

@@ -12,6 +12,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/dynamic_seam.cpp
     src/edge_compensation.cpp
     src/eis.cpp
+    src/global_rotation.cpp
     src/eis_rotation.cpp
     src/exposure.cpp
     src/exposure_field.cpp
