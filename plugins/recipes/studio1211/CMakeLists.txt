@@ -3,6 +3,8 @@
 
 add_library(pano_recipe_studio1211 STATIC
     src/ab_sun_glare.cpp
+    src/quaternion_slerp.cpp
+    src/view_hold.cpp
     src/ai_flow.cpp
     src/compensation_alpha.cpp
     src/compensation_frame.cpp

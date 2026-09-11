@@ -14,7 +14,7 @@
 | 受清点文件 | 255 |
 | 合计行数 | 78,120 |
 | 进入产品库编译 | 210 |
-| 有测试引用 | 80 |
+| 有测试引用 | 82 |
 | **依赖 DJI 真实二进制** | **2** |
 | 未分类 | 41 |
 
@@ -44,9 +44,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `unorm16_half.cpp` | 354 | ✓ | migration_half, unorm16_half |
-| `math.cpp` | 211 | ✓ | — |
+| `math.cpp` | 211 | ✓ | migration_view_hold |
 | `unorm16_half.hpp` | 69 | ✓ | migration_half, unorm16_half |
-| `math.hpp` | 67 | ✓ | — |
+| `math.hpp` | 67 | ✓ | migration_view_hold |
 | `int128.hpp` | 15 | ✓ | — |
 
 ### modules/Kit + modules/Runtime　`P2`　2 文件 / 2,100 行
@@ -328,8 +328,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend |
-| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend |
+| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend, migration_view_hold |
+| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline, migration_blend_weights, migration_multiband_blend, migration_view_hold |
 
 ### research/harness/dji-hosts　`P0`　14 文件 / 8,008 行
 
@@ -506,7 +506,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/metal_p010.mm` | P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ platforms/providers/metal/kernels/p010_convert；provider 也因此补上了 compute dispatch（此前三个已迁 kernel 都是 render pipeline）。会话外观、CVMetalTextureCache 的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧互操作那一片，是切片边界 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
-| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；等距柱面 view-hold、全景 remap、混合、拼接编排与 DJI Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness 两边） |
+| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表 → view_hold。8/16 位两条采样入口、全景 remap、混合、拼接编排与 DJI Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness 两边） |
 | `src/video_toolbox_codec.mm` | HEVC Main10 的**解码器与编码器**（都是 host P010 那一路）→ platforms/providers/apple-video；配置校验拆成不碰 VideoToolbox 的纯函数，任何平台都测；CF/CoreMedia 的支撑（所有权包装、时间换算、颜色标签、P010 属性）两边共用一份。capabilities 查询与编解码器的原生 CVPixelBuffer 出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |
 
 ### 待迁移的前 20 大文件
@@ -556,7 +556,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/edge_light_portable.cpp` — 242 行 → plugins/recipes/studio1211/photometric
 - `src/gpu_stage_validation.cpp` — 235 行 → platforms/providers/opengl
 - `src/compensation_histogram.cpp` — 231 行 → plugins/recipes/studio1211/photometric
-- `src/math.cpp` — 211 行 → modules/Core
 - `src/internal/ordinary_gles_session.hpp` — 204 行 → unclassified
 - `src/internal/apple_objc_runtime.hpp` — 187 行 → unclassified
 - `src/compensation_gains.cpp` — 176 行 → plugins/recipes/studio1211/photometric
@@ -568,4 +567,5 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 - `src/dji_studio_resources.cpp` — 160 行 → plugins/cameras/dji
 - `src/internal/gles_edge_statistics.hpp` — 160 行 → platforms/providers/opengl
 - `src/metal_p010_stub.cpp` — 154 行 → platforms/providers/metal
-- …… 另有 100 个文件
+- `src/pis_flow_ai_coreml_portable.cpp` — 151 行 → plugins/recipes/studio1211
+- …… 另有 98 个文件

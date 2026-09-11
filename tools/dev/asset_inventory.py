@@ -282,10 +282,12 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 PARTIALLY_MIGRATED: dict[str, str] = {
     "src/stitcher.cpp": "novelLinearShrinkMasterWeight → "
                        "plugins/recipes/studio1211/multiband_weights（另两条纵向"
-                       "混合权重曲线此前已迁，这次补上穷举的直接对照）；等距柱面 "
-                       "view-hold、全景 remap、混合、拼接编排与 DJI Studio 分派"
-                       "待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness "
-                       "两边）",
+                       "混合权重曲线此前已迁，这次补上穷举的直接对照）；"
+                       "DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；"
+                       "经纬 ViewHold 采样表 → view_hold。"
+                       "8/16 位两条采样入口、全景 remap、混合、拼接编排与 DJI "
+                       "Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 "
+                       "research/harness 两边）",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
                         "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
                         "platforms/providers/metal/kernels/p010_convert；"

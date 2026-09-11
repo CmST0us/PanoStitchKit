@@ -1,0 +1,230 @@
+// 迁移等价性对照：经纬全景域的 ViewHold 采样表，以及它依赖的 DJI 版 slerp。
+//
+// 两件事都要逐位比：
+//
+//   slerp   DJI 那个版本的角度、正弦与权重全在 **float** 上算（插值参数却是
+//           double 传进来的），阈值是 0.999999 而不是教科书常用的 0.9995。
+//           改成 double 或换阈值都不会报错，只会让姿态插值差最后一两位。
+//   采样表  逐行姿态、四元数合成顺序、以及"切片中心不再二次插值"那条捷径。
+//           最后一条错了，整幅画面纵向偏移半行——看起来只是"稍微糊一点"。
+//
+// 用例覆盖三种样本布局组合：单样本、样本数等于高度的切片中心（走捷径）、
+// 样本数不等于高度的切片中心（走通用插值），以及归一化端点。
+//
+// 本文件在 P5 旧实现退出时一并删除。
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "panostitchkit/math.hpp"
+#include "panostitchkit/stitcher.hpp"
+
+#include "pano/recipes/studio1211/quaternion_slerp.hpp"
+#include "pano/recipes/studio1211/view_hold.hpp"
+
+namespace {
+
+namespace recipe = pano::recipes::studio1211;
+
+int failures = 0;
+int reported = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        if (reported < 20) std::printf("  [FAIL] %s\n", what.c_str());
+        ++reported;
+        ++failures;
+    }
+}
+
+bool sameDouble(double a, double b) {
+    std::uint64_t x = 0;
+    std::uint64_t y = 0;
+    std::memcpy(&x, &a, sizeof(x));
+    std::memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+bool sameFloat(float a, float b) {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    std::memcpy(&x, &a, sizeof(x));
+    std::memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+bool sameQuaternion(const panostitchkit::Quaternion& a, const pano::Quaternion& b) {
+    return sameDouble(a.x, b.x) && sameDouble(a.y, b.y) && sameDouble(a.z, b.z) &&
+           sameDouble(a.w, b.w);
+}
+
+// 确定性伪随机四元数。归一化前故意不等长——slerp 里那两次归一化必须被走到。
+pano::Quaternion makeQuaternion(unsigned seed) {
+    const auto noise = [&](unsigned salt) {
+        unsigned h = seed * 374761393U + salt * 668265263U;
+        h = (h ^ (h >> 13)) * 1274126177U;
+        return double(h % 20001U) / 10000.0 - 1.0;  // [-1, 1]
+    };
+    return pano::Quaternion{noise(1U), noise(2U), noise(3U), noise(4U) + 1.5};
+}
+
+panostitchkit::Quaternion toLegacy(const pano::Quaternion& value) {
+    return panostitchkit::Quaternion{value.x, value.y, value.z, value.w};
+}
+
+}  // namespace
+
+int main() {
+    std::printf("ViewHold 采样表的迁移对照\n");
+
+    // ---- slerp ----
+    std::size_t slerpCompared = 0;
+    std::size_t nearAligned = 0;
+    std::size_t negativeDot = 0;
+    for (unsigned seed = 0; seed < 400U; ++seed) {
+        const pano::Quaternion a = makeQuaternion(seed * 2U + 1U);
+        const pano::Quaternion b = makeQuaternion(seed * 2U + 2U);
+        for (const double t : {0.0, 0.001, 0.25, 0.5, 0.75, 0.999, 1.0}) {
+            const auto want =
+                panostitchkit::slerpDjiCompatible(toLegacy(a), toLegacy(b), t);
+            const auto got = recipe::slerpDjiCompatible(a, b, t);
+            check(sameQuaternion(want, got), "slerp 逐位相同");
+            ++slerpCompared;
+        }
+        // 点积**扫过** 0.9995 与 0.999999 两侧：只测"极近"与"随机"的话，两个
+        // 阈值之间那条带子一次都走不到，换阈值的变异就抓不住。
+        for (const double delta : {1e-1, 3e-2, 1e-2, 6e-3, 3e-3, 1e-3, 1e-4, 1e-6}) {
+            const pano::Quaternion perturbed{a.x + delta, a.y - delta * 0.5,
+                                             a.z + delta * 0.25, a.w};
+            const auto wantBand = panostitchkit::slerpDjiCompatible(
+                toLegacy(a), toLegacy(perturbed), 0.37);
+            const auto gotBand = recipe::slerpDjiCompatible(a, perturbed, 0.37);
+            check(sameQuaternion(wantBand, gotBand), "阈值带上的 slerp 逐位相同");
+            ++slerpCompared;
+        }
+        // 近乎同向的一对：走 0.999999 那条退化分支。
+        const pano::Quaternion nearly{a.x + 1e-9, a.y, a.z, a.w};
+        const auto wantNear =
+            panostitchkit::slerpDjiCompatible(toLegacy(a), toLegacy(nearly), 0.4);
+        const auto gotNear = recipe::slerpDjiCompatible(a, nearly, 0.4);
+        check(sameQuaternion(wantNear, gotNear), "近乎同向时的退化分支逐位相同");
+        ++nearAligned;
+        // 反向的一对：走点积取负那条分支。
+        const pano::Quaternion opposite{-a.x, -a.y, -a.z, -a.w};
+        const auto wantOpposite =
+            panostitchkit::slerpDjiCompatible(toLegacy(a), toLegacy(opposite), 0.3);
+        const auto gotOpposite = recipe::slerpDjiCompatible(a, opposite, 0.3);
+        check(sameQuaternion(wantOpposite, gotOpposite), "反向时的取负分支逐位相同");
+        ++negativeDot;
+    }
+    check(slerpCompared > 2000U, "slerp 比较覆盖了足够多的组合");
+    check(nearAligned > 0U && negativeDot > 0U, "退化分支与取负分支都走到了");
+
+    // ---- 采样表 ----
+    struct Case {
+        const char* name;
+        std::size_t width;
+        std::size_t height;
+        std::size_t sampleCount;   // 0 表示不启用
+        bool sliceCenters;
+        bool reverseScan;
+    };
+    const Case cases[] = {
+        {"不启用", 64, 32, 0, false, false},
+        {"单样本", 64, 32, 1, false, false},
+        {"归一化端点", 64, 32, 5, false, false},
+        {"归一化端点 + 反向扫描", 64, 32, 5, false, true},
+        // 样本数等于高度：走"不再二次插值"那条捷径。
+        {"切片中心（样本数 == 高度）", 48, 24, 24, true, false},
+        {"切片中心 + 反向扫描", 48, 24, 24, true, true},
+        // 样本数不等于高度：走通用插值。
+        {"切片中心（样本数 != 高度）", 48, 24, 7, true, false},
+        // 行数不是 2 的幂：`(row + 0.5) / n * n` 的往返在这里未必精确落回整数，
+        // 那正是"不再二次插值"那条捷径要挡住的情形。
+        {"切片中心（行数 25）", 50, 25, 25, true, false},
+        {"切片中心（行数 30，反向）", 60, 30, 30, true, true},
+        // 非方形、宽度不是高度两倍。
+        {"非常规长宽比", 100, 30, 9, false, false},
+        // 接近生产的尺寸，同时把坐标比较的样本量抬上去。
+        {"较大尺寸", 256, 128, 33, false, false},
+    };
+
+    std::size_t coordinatesCompared = 0;
+    std::size_t movedCoordinates = 0;
+    for (const Case& item : cases) {
+        panostitchkit::ViewHoldOptions legacyOptions;
+        recipe::ViewHoldOptions options;
+        legacyOptions.enabled = item.sampleCount != 0U;
+        options.enabled = legacyOptions.enabled;
+        if (options.enabled) {
+            const pano::Quaternion reference = makeQuaternion(7001U);
+            const pano::Quaternion panoramaToImu = makeQuaternion(7002U);
+            legacyOptions.reference_imu_to_world = toLegacy(reference);
+            legacyOptions.panorama_to_imu = toLegacy(panoramaToImu);
+            options.referenceImuToWorld = reference;
+            options.panoramaToImu = panoramaToImu;
+            for (std::size_t index = 0; index < item.sampleCount; ++index) {
+                const pano::Quaternion sample =
+                    makeQuaternion(9000U + unsigned(index));
+                legacyOptions.current_imu_to_world.push_back(toLegacy(sample));
+                options.currentImuToWorld.push_back(sample);
+            }
+            legacyOptions.reverse_scan = item.reverseScan;
+            options.reverseScan = item.reverseScan;
+            legacyOptions.sample_layout =
+                item.sliceCenters
+                    ? panostitchkit::ViewHoldSampleLayout::slice_centers
+                    : panostitchkit::ViewHoldSampleLayout::normalized_endpoints;
+            options.sampleLayout = item.sliceCenters
+                                       ? recipe::ViewHoldSampleLayout::sliceCenters
+                                       : recipe::ViewHoldSampleLayout::normalizedEndpoints;
+        }
+
+        auto want = panostitchkit::buildEquirectangularViewHoldMap(
+            item.width, item.height, legacyOptions);
+        auto got = recipe::buildViewHoldMap(item.width, item.height, options);
+        check(want.ok() == got.operator bool(),
+              std::string(item.name) + "：成败判断一致");
+        if (!want.ok() || !got) continue;
+        check(want.value().width == got.value().width &&
+                  want.value().height == got.value().height,
+              std::string(item.name) + "：尺寸一致");
+        check(want.value().source_coordinates.size() ==
+                  got.value().sourceCoordinates.size(),
+              std::string(item.name) + "：项目数一致");
+        if (want.value().source_coordinates.size() !=
+            got.value().sourceCoordinates.size()) {
+            continue;
+        }
+        bool identical = true;
+        for (std::size_t index = 0; index < got.value().sourceCoordinates.size();
+             ++index) {
+            const auto& a = want.value().source_coordinates[index];
+            const auto& b = got.value().sourceCoordinates[index];
+            if (!sameFloat(a.x, b.x) || !sameFloat(a.y, b.y)) identical = false;
+            // 启用时坐标应当真的被姿态挪动过，否则这条用例等于在测恒等表。
+            const auto column = static_cast<float>(index % item.width);
+            if (options.enabled && !sameFloat(b.x, column - 0.5F)) {
+                ++movedCoordinates;
+            }
+            ++coordinatesCompared;
+        }
+        check(identical, std::string(item.name) + "：坐标表逐位相同");
+    }
+
+    check(coordinatesCompared > 20000U, "坐标比较覆盖了足够多的像素");
+    check(movedCoordinates > coordinatesCompared / 10U,
+          "启用 ViewHold 的用例里坐标确实被姿态挪动过");
+
+    if (failures == 0) {
+        std::printf("    slerp %zu 组、坐标 %zu 个逐位相同\n\n全部一致\n",
+                    slerpCompared, coordinatesCompared);
+        return 0;
+    }
+    std::printf("\n%d 处不一致\n", failures);
+    return 1;
+}
