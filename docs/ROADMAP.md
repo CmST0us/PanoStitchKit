@@ -1800,6 +1800,27 @@ warp 后融合与标量增益、曝光增益场的整条链、simple/flow/AI 三
 改成一次除法、退化时返回零四元数、去掉非有限值检查（**只有 Inf 能区分最后这条**：NaN 走
 `!(NaN > 1e-15)`，没有 isfinite 也一样回落）。
 
+### 第三例，以及把它交给门禁
+
+把审计做完，第三例在 `panorama_remap.cpp:625`——`buildPanoramaRemap` 里应用 ViewHold 的那
+一处，同样是 `.rotate()`。remap 的对照**同样抓不住**（`RemapPoint` 存 float，量化把差异吃
+掉了），换回去跑 44544 个点照样"逐位相同"。
+
+到这里可以下判断了：**这一类错误靠测试挡不住。** 两个函数同名、同签名、语义相近，换过去
+不报错，而下游的量化让多数对照照样通过。已经出了三处 `.rotate()` 和五处 `.normalized()`，
+不会是最后一次。
+
+所以加了一条门禁 `no-core-quaternion`：复刻 DJI 数值行为的两棵树
+（`plugins/recipes/studio1211`、`plugins/cameras/dji`）里不得直接调用 Core 的
+`.normalized()` / `.rotate()` / `.toMatrix()`，必须走显式命名的入口
+（`rotateDjiCompatible` / `normalizedDjiCompatible` / `normalizedForDjiViewHold`）。
+`.norm()` 与 `.conjugate()` 不在禁用之列——实测它们与旧实现逐位相同。
+
+规则本身也验过：把三处修复分别放回去，门禁都当场 FAIL 并指出行号。
+
+> **测不出来的等价性，要用结构约束来保证。** 逐位对照能证明"这个函数算对了"，证明不了
+> "调用方选对了函数"；后者是命名与可见性的问题，归门禁管。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

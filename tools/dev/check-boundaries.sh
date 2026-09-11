@@ -26,7 +26,7 @@ USAGE
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --all) rules="no-dji-runtime no-vendor-headers install-closure" ;;
+        --all) rules="no-dji-runtime no-vendor-headers no-core-quaternion install-closure" ;;
         --rule) shift; rules="$rules $1" ;;
         --build-dir) shift; build_dir="$1" ;;
         -h|--help) usage; exit 0 ;;
@@ -88,6 +88,36 @@ rule_no_vendor_headers() {
     report no-vendor-headers PASS "中立模块无供应商头"
 }
 
+# Core 的通用四元数运算与 DJI 的数值约定**不是一回事**，而两者同名、同签名，
+# 换过去不会报错、多数情况下测试也照样通过（下游把射线与坐标量化成 float，
+# 双精度的末位差异被吃掉）。已经因此出过三次：view_hold、eis、panorama_remap
+# 各一处 `.rotate()`，cameras/dji 五处 `.normalized()`。
+#
+# 所以由门禁挡住：复刻 DJI 数值行为的两棵树里不得直接调用 Core 的这几个方法，
+# 必须走 `rotateDjiCompatible` / `normalizedDjiCompatible` /
+# `normalizedForDjiViewHold` 这类显式命名的入口。
+#
+# `.norm()` 与 `.conjugate()` 不在禁用之列：实测它们与旧实现逐位相同。
+rule_no_core_quaternion_in_dji_paths() {
+    dirs=""
+    [ -d "$root/plugins/recipes/studio1211" ] && dirs="$dirs plugins/recipes/studio1211"
+    [ -d "$root/plugins/cameras/dji" ] && dirs="$dirs plugins/cameras/dji"
+    if [ -z "$dirs" ]; then
+        report no-core-quaternion SKIP "DJI 复刻树尚未建立"
+        return 0
+    fi
+    # quaternion_slerp.cpp 是那几个 DJI 版实现本身的所在地，豁免。
+    hits=$(cd "$root" && grep -rnE '\.(normalized|rotate|toMatrix)\(' $dirs \
+        --include='*.cpp' --include='*.hpp' --include='*.mm' 2>/dev/null \
+        | grep -v 'src/quaternion_slerp\.cpp' || true)
+    if [ -n "$hits" ]; then
+        report no-core-quaternion FAIL "DJI 复刻路径直接用了 Core 的四元数运算"
+        echo "$hits" | sed 's/^/    /'
+        return 0
+    fi
+    report no-core-quaternion PASS "DJI 复刻路径只用显式命名的 DJI 版运算"
+}
+
 rule_install_closure() {
     manifest="$build_dir/install_manifest.txt"
     if [ ! -f "$manifest" ]; then
@@ -107,6 +137,7 @@ for rule in $rules; do
     case "$rule" in
         no-dji-runtime)   rule_no_dji_runtime ;;
         no-vendor-headers) rule_no_vendor_headers ;;
+        no-core-quaternion) rule_no_core_quaternion_in_dji_paths ;;
         install-closure)  rule_install_closure ;;
         *) echo "unknown rule: $rule" >&2; exit 2 ;;
     esac
