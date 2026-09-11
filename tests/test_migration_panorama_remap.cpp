@@ -1,0 +1,274 @@
+// 迁移等价性对照：全景 remap 表。
+//
+// 这是拼接几何的核心：每个输出像素的两眼源坐标、有效位、融合权重，以及逐列的
+// 有效行边界。表错了不会报错，只会让接缝挪位或两眼错位。
+//
+// 用例覆盖三件必须分开的事：重叠区两条边界（只 master / 只 slave / 两者都有）、
+// 逐列边界的**两个相反搜索方向**、以及两轮权重（只 master 的先填 1.0，两眼都有
+// 的等整列扫完再填）。
+//
+// 本文件在 P5 旧实现退出时一并删除。
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "panostitchkit/dng_metadata.hpp"
+#include "panostitchkit/stitcher.hpp"
+
+#include "pano/recipes/studio1211/panorama_remap.hpp"
+
+namespace {
+
+namespace recipe = pano::recipes::studio1211;
+
+int failures = 0;
+int reported = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        if (reported < 20) std::printf("  [FAIL] %s\n", what.c_str());
+        ++reported;
+        ++failures;
+    }
+}
+
+bool sameFloat(float a, float b) {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    std::memcpy(&x, &a, sizeof(x));
+    std::memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+// 一颗接近真实 OQ101 的鱼眼标定。两眼的 pitch 差 180 度。
+void fillCalibration(double pitch, std::uint8_t radialCount,
+                     panostitchkit::FactoryLensCalibration& legacy,
+                     recipe::LensCalibration& migrated) {
+    // f-theta 下 r = f·θ，所以 θ_max = (宽/2) / f。要覆盖约 200° 视场
+    // （半角 ~1.75 rad），1920 宽的鱼眼焦距要在 550 上下。取 1180 的话半角只有
+    // 0.81 rad ≈ 47°，两眼根本不重叠——第一版就是这么写的，于是"两眼都有效"
+    // 的点数是 0，第二轮权重一次都没走到。
+    legacy.fx = 548.0;
+    legacy.fy = 548.5;
+    legacy.cx = 959.5;
+    legacy.cy = 959.5;
+    legacy.radial_count = radialCount;
+    legacy.tangential_count = 2;
+    legacy.image_width = 1920;
+    legacy.image_height = 1920;
+    legacy.pitch = pitch;
+    legacy.yaw = 1.25;
+    legacy.roll = -0.75;
+    const double radial[5] = {-0.021, 0.0037, -0.00042, 5.5e-5, -3.1e-6};
+    const double tangential[2] = {1.2e-4, -8.0e-5};
+    for (int index = 0; index < 5; ++index) legacy.radial[index] = radial[index];
+    // **尾部填非零。** radialCount 说只有五项有效，后五个槽在真实记录里通常是零
+    // 填充——但夹具不该依赖那一点：填零时"只取前 count 项"与"全取十项"得到同样的
+    // 多项式，那条边界就测不出来了。
+    for (int index = 0; index < 2; ++index) {
+        legacy.tangential[index] = tangential[index];
+    }
+    for (int index = 5; index < 10; ++index) {
+        legacy.radial[index] = 0.017 * double(index);
+    }
+
+    migrated.fx = legacy.fx;
+    migrated.fy = legacy.fy;
+    migrated.cx = legacy.cx;
+    migrated.cy = legacy.cy;
+    migrated.radialCount = radialCount;
+    migrated.tangentialCount = 2;
+    migrated.imageWidth = 1920;
+    migrated.imageHeight = 1920;
+    migrated.pitch = pitch;
+    migrated.yaw = legacy.yaw;
+    migrated.roll = legacy.roll;
+    for (int index = 0; index < 5; ++index) migrated.radial[index] = radial[index];
+    for (int index = 0; index < 2; ++index) {
+        migrated.tangential[index] = tangential[index];
+    }
+    for (int index = 5; index < 10; ++index) {
+        migrated.radial[index] = 0.017 * double(index);
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::printf("全景 remap 表的迁移对照\n");
+
+    struct Case {
+        const char* name;
+        // 有效的径向系数个数。**必须有小于 5 的用例**：projectFTheta 自己就把
+        // 系数截到前五项，所以 count == 5 时"按 count 截断"与"全取十项"结果相同，
+        // 那条截断就测不出来。count == 3 才能区分。
+        std::uint8_t radialCount;
+        std::size_t outputWidth;
+        std::size_t outputHeight;
+        double overlapBegin;
+        double overlapEnd;
+        std::size_t viewHoldSamples;  // 0 表示不启用
+    };
+    const Case cases[] = {
+        {"默认重叠区", 5, 128, 64, 0.35, 0.65, 0},
+        {"径向系数只有三项", 3, 128, 64, 0.35, 0.65, 0},
+        // 重叠区收紧到几乎没有：两眼都有效的像素极少，第二轮权重几乎不参与。
+        {"极窄重叠区", 5, 128, 64, 0.49, 0.51, 0},
+        // 重叠区放到全幅：每个像素都两眼有效，第二轮权重全参与。
+        {"全幅重叠区", 5, 96, 48, 0.0, 1.0, 0},
+        {"启用 ViewHold", 5, 128, 64, 0.35, 0.65, 9},
+        // 非对称长宽比。
+        {"长宽比 3:1", 5, 96, 32, 0.35, 0.65, 0},
+        // 边界**恰好**落在某一行的 vertical 上：高 64 时第 31 行是 31.5/64 =
+        // 0.4921875。不这么挑的话 `>=` 与 `>` 永远走同一支，那条边界就测不出来。
+        {"边界恰好落在行上", 5, 64, 64, 0.4921875, 0.5078125, 0},
+    };
+
+    std::size_t pointsCompared = 0;
+    std::size_t bothValid = 0;
+    std::size_t masterOnly = 0;
+    std::size_t slaveOnly = 0;
+    std::size_t neitherValid = 0;
+    std::size_t weightedPoints = 0;
+
+    panostitchkit::PanoramaCalibration legacyCalibration;
+    recipe::DualLensCalibration calibration;
+    for (const Case& item : cases) {
+        fillCalibration(0.0, item.radialCount, legacyCalibration.master,
+                        calibration.master);
+        fillCalibration(180.0, item.radialCount, legacyCalibration.slave,
+                        calibration.slave);
+        panostitchkit::RemapOptions legacyOptions;
+        legacyOptions.output_width = item.outputWidth;
+        legacyOptions.output_height = item.outputHeight;
+        legacyOptions.master_overlap_begin = item.overlapBegin;
+        legacyOptions.master_overlap_end = item.overlapEnd;
+        recipe::RemapOptions options;
+        options.outputWidth = item.outputWidth;
+        options.outputHeight = item.outputHeight;
+        options.masterOverlapBegin = item.overlapBegin;
+        options.masterOverlapEnd = item.overlapEnd;
+
+        panostitchkit::ViewHoldOptions legacyViewHold;
+        recipe::ViewHoldOptions viewHold;
+        if (item.viewHoldSamples != 0U) {
+            legacyViewHold.enabled = true;
+            viewHold.enabled = true;
+            const auto quaternion = [](unsigned seed) {
+                const auto noise = [&](unsigned salt) {
+                    unsigned h = seed * 374761393U + salt * 668265263U;
+                    h = (h ^ (h >> 13)) * 1274126177U;
+                    return double(h % 20001U) / 10000.0 - 1.0;
+                };
+                return pano::Quaternion{noise(1U), noise(2U), noise(3U),
+                                        noise(4U) + 1.5};
+            };
+            const pano::Quaternion reference = quaternion(101U);
+            const pano::Quaternion panoramaToImu = quaternion(202U);
+            legacyViewHold.reference_imu_to_world = {reference.x, reference.y,
+                                                     reference.z, reference.w};
+            legacyViewHold.panorama_to_imu = {panoramaToImu.x, panoramaToImu.y,
+                                              panoramaToImu.z, panoramaToImu.w};
+            viewHold.referenceImuToWorld = reference;
+            viewHold.panoramaToImu = panoramaToImu;
+            for (std::size_t index = 0; index < item.viewHoldSamples; ++index) {
+                const pano::Quaternion sample = quaternion(300U + unsigned(index));
+                legacyViewHold.current_imu_to_world.push_back(
+                    {sample.x, sample.y, sample.z, sample.w});
+                viewHold.currentImuToWorld.push_back(sample);
+            }
+        }
+
+        auto want = panostitchkit::buildPanoramaRemap(
+            legacyCalibration, 1920, 1920, 1920, 1920, legacyOptions, legacyViewHold);
+        auto got = recipe::buildPanoramaRemap(calibration, 1920, 1920, 1920, 1920,
+                                              options, viewHold);
+        check(want.ok() == got.operator bool(),
+              std::string(item.name) + "：成败判断一致");
+        if (!want.ok() || !got) {
+            if (!want.ok()) {
+                std::printf("      旧实现：%s\n", want.status().message.c_str());
+            }
+            continue;
+        }
+        const auto& a = want.value();
+        const auto& b = got.value();
+        check(a.output_width == b.outputWidth && a.output_height == b.outputHeight &&
+                  a.master_width == b.masterWidth && a.slave_width == b.slaveWidth,
+              std::string(item.name) + "：尺寸一致");
+        check(a.points.size() == b.points.size(),
+              std::string(item.name) + "：点数一致");
+        if (a.points.size() != b.points.size()) continue;
+
+        bool identical = true;
+        for (std::size_t index = 0; index < b.points.size(); ++index) {
+            const auto& p = a.points[index];
+            const auto& q = b.points[index];
+            if (p.valid != q.valid || !sameFloat(p.master_x, q.masterX) ||
+                !sameFloat(p.master_y, q.masterY) ||
+                !sameFloat(p.slave_x, q.slaveX) ||
+                !sameFloat(p.slave_y, q.slaveY) ||
+                !sameFloat(p.master_weight, q.masterWeight)) {
+                identical = false;
+            }
+            ++pointsCompared;
+            if (q.valid == (recipe::kMasterValid | recipe::kSlaveValid)) {
+                ++bothValid;
+                if (q.masterWeight > 0.0F && q.masterWeight < 1.0F) ++weightedPoints;
+            } else if (q.valid == recipe::kMasterValid) {
+                ++masterOnly;
+            } else if (q.valid == recipe::kSlaveValid) {
+                ++slaveOnly;
+            } else {
+                ++neitherValid;
+            }
+        }
+        check(identical, std::string(item.name) + "：每个点逐位相同");
+        check(a.imageL_last_valid_row == b.slaveLastValidRow,
+              std::string(item.name) + "：slave 的逐列末行一致");
+        check(a.imageR_first_valid_row == b.masterFirstValidRow,
+              std::string(item.name) + "：master 的逐列首行一致");
+    }
+
+    // 非空洞性：四种有效性组合都要出现，且第二轮权重要真的算过中间值——
+    // 否则"逐位相同"可能只覆盖了权重恒为 0 或 1 的平凡情形。
+    check(pointsCompared > 30000U, "比较覆盖了足够多的点");
+    check(bothValid > 0U && masterOnly > 0U && slaveOnly > 0U,
+          "两眼都有效、只有 master、只有 slave 三种情形都出现了");
+    check(weightedPoints > 100U, "第二轮权重算出过 (0, 1) 之间的中间值");
+    std::printf("    两眼都有效 %zu、只 master %zu、只 slave %zu、都无效 %zu\n",
+                bothValid, masterOnly, slaveOnly, neitherValid);
+
+    // 拒绝路径。用最后一组用例留下的标定。
+    {
+        recipe::RemapOptions bad;
+        bad.outputWidth = 16;
+        bad.outputHeight = 16;
+        bad.masterOverlapBegin = 0.7;
+        bad.masterOverlapEnd = 0.3;
+        check(!recipe::buildPanoramaRemap(calibration, 1920, 1920, 1920, 1920, bad,
+                                          recipe::ViewHoldOptions{}),
+              "begin >= end 被拒绝");
+    }
+    {
+        recipe::DualLensCalibration broken = calibration;
+        broken.master.fx = 0.0;
+        recipe::RemapOptions options;
+        options.outputWidth = 16;
+        options.outputHeight = 16;
+        check(!recipe::buildPanoramaRemap(broken, 1920, 1920, 1920, 1920, options,
+                                          recipe::ViewHoldOptions{}),
+              "焦距为零被拒绝");
+    }
+
+    if (failures == 0) {
+        std::printf("    %zu 个点逐位相同\n\n全部一致\n", pointsCompared);
+        return 0;
+    }
+    std::printf("\n%d 处不一致\n", failures);
+    return 1;
+}
