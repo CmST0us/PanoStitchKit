@@ -58,6 +58,89 @@ public:
     }
 };
 
+// 一个每提交一帧就吐一帧的解码器替身。
+//
+// 它不解码——这个文件钉的是**会话的两条输入口由计划决定**，不是解码本身。
+class EchoDecoder : public VideoDecoding {
+public:
+    Result<SubmitOutcome> submit(EncodedSample sample) override {
+        // **背压来自输入侧，不是输出侧。**
+        //
+        // 第一版按"未取走的帧数"判满，而会话每次 submit 之后都会把解码器
+        // 抽干——于是它永远不满，那条背压断言一次都没验到。真实的解码器
+        // （MPP 就是）在输入缓冲被在途工作占着时会拒收，即使输出已经取空。
+        // 这里照那个来：输入槽位只在 drain 时归还。
+        if (inputSlots_ == 0U) return SubmitOutcome::wouldBlock;
+        --inputSlots_;
+        ++pending_;
+        (void)sample;
+        return SubmitOutcome::accepted;
+    }
+    Result<ReceiveOutcome> receive(DecodedPicture* output) override {
+        if (pending_ == 0U) {
+            return drained_ ? ReceiveOutcome::endOfStream
+                            : ReceiveOutcome::notReady;
+        }
+        if (!announced_) {
+            announced_ = true;
+            // 那一帧留在队列里，与真实实现一致。
+            return ReceiveOutcome::formatChanged;
+        }
+        --pending_;
+        output->image = ImageSurface{};
+        // **时间要给。** 下游按呈现时间配对；不给的话这一帧配不起来，
+        // 而失败会出现在离这里很远的地方。
+        output->presentationTime = MediaTime::makeUnchecked(
+            static_cast<std::int64_t>(delivered_) * 1800, 90000,
+            clocks::presentation);
+        ++delivered_;
+        return ReceiveOutcome::produced;
+    }
+    Status drain() override {
+        drained_ = true;
+        inputSlots_ = kInputSlots;
+        return success();
+    }
+    Status flush() override {
+        pending_ = 0U;
+        announced_ = false;
+        inputSlots_ = kInputSlots;
+        return success();
+    }
+    Result<ImageDescriptor> currentFormat() const override {
+        return makeTestImage(128, 64);
+    }
+
+private:
+    static constexpr std::size_t kInputSlots = 3U;
+    std::size_t inputSlots_ = kInputSlots;
+    std::size_t pending_ = 0;
+    std::size_t delivered_ = 0;
+    bool announced_ = false;
+    bool drained_ = false;
+};
+
+class EchoDecoderFactory : public VideoDecoderFactory {
+public:
+    bool supports(const VideoDecoderRequest& request) const override {
+        return request.codec == "test.echo";
+    }
+    Result<std::unique_ptr<VideoDecoding>> open(
+        const VideoDecoderRequest& request) override {
+        if (!supports(request)) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "这个替身只认 test.echo");
+        }
+        ++opened_;
+        return std::unique_ptr<VideoDecoding>{new EchoDecoder{}};
+    }
+    // 开了几路。解码器每条流一个——两路相机必须开出两个。
+    std::size_t openedCount() const noexcept { return opened_; }
+
+private:
+    std::size_t opened_ = 0;
+};
+
 // 两张输出的 kernel 派发替身。用它把"多输出的结果要完整交出去"钉住——
 // 固定功能 2D 是单输出的，光靠它验不了。
 class TwoOutputCompute : public ComputeProviding {
@@ -83,6 +166,7 @@ public:
 struct Fixture {
     DeviceCatalog catalog;
     ProviderRegistry registry;
+    std::shared_ptr<EchoDecoderFactory> decoderFactory;
     FakeInterop interop;
     std::shared_ptr<FakeResourcePool> pool;
     std::shared_ptr<FakeDeviceServices> services;
@@ -98,6 +182,9 @@ struct Fixture {
             "fake.image", kDevice, std::make_shared<CopyOnlyImageProcessing>());
         (void)registry.add<ComputeProviding>(
             "fake.compute", kDevice, std::make_shared<TwoOutputCompute>());
+        decoderFactory = std::make_shared<EchoDecoderFactory>();
+        (void)registry.add<VideoDecoderFactory>("fake.decode", kDevice,
+                                                decoderFactory);
         pool = FakeResourcePool::make(kDeviceShared,
                                       Access::deviceRead | Access::deviceWrite);
         services = std::make_shared<FakeDeviceServices>(pool, budgetBytes, 4);
@@ -403,6 +490,110 @@ void testImageStageShapeIsEnforced() {
     }
 }
 
+// 会话的两条输入口由**计划**决定，不是两套并行 API。
+//
+// 这是 ROADMAP §7 的 0.5：`PanoramaSession` 的边界包含编解码，但走哪条口由已
+// 冻结的计划挑。走错口不是运行时惊喜——编译完计划的那一刻答案就有了。
+void testTheInputMouthIsChosenByThePlan() {
+    Fixture fixture;
+    Context context = fixture.makeContext();
+
+    // 一、不含解码 stage 的计划：收已解码的观测，拒绝编码样本。
+    {
+        auto prepared =
+            context.prepare(makeAsset(), makeComposition(), makeGraph());
+        CHECK(prepared.hasValue());
+        if (!prepared) return;
+        auto session = prepared.value().makeFrameSession();
+        if (!session) return;
+        PanoramaSession& active = *session.value();
+        CHECK(!active.decodesInput());
+
+        VideoDecoderRequest request;
+        request.codec = "test.echo";
+        // 不从解码开始的计划里开解码器是没有意义的，如实拒绝。
+        CHECK(!active.openDecoder(kLeft, request));
+        auto wrongMouth = active.submit(kLeft, EncodedSample{});
+        CHECK(!wrongMouth);
+        if (!wrongMouth) {
+            // **理由要说清是"走错口了"。** 去掉那条判断的话，它会落到
+            // "这一路还没开解码器"（notReady）——而那是误导：这个计划里
+            // 根本开不了解码器。
+            CHECK(wrongMouth.error().code() == ErrorCode::invalidArgument);
+        }
+        // 这一条是它该收的。
+        CHECK(active.submit(observation(kLeft, 0)).hasValue());
+    }
+
+    // 二、含解码 stage 的计划：收编码样本，拒绝已解码的观测。
+    {
+        StageGraph graph;
+        StageRequirement decode;
+        decode.stage = StageID{1};
+        decode.name = "decode";
+        decode.capability = capabilities::videoDecoding;
+        decode.output = makeTestImage(128, 64);
+        graph.stages.push_back(decode);
+        StageRequirement render;
+        render.stage = StageID{2};
+        render.name = "render";
+        render.capability = capabilities::imageProcessing;
+        render.output = makeTestImage(128, 64);
+        ImageOperationRequest probe;
+        probe.operation = ImageOperation::copy;
+        probe.source = makeTestImage(128, 64);
+        render.imageProbe = probe;
+        graph.stages.push_back(render);
+
+        auto prepared = context.prepare(makeAsset(), makeComposition(), graph);
+        CHECK(prepared.hasValue());
+        if (!prepared) return;
+        auto session = prepared.value().makeFrameSession();
+        if (!session) return;
+        PanoramaSession& active = *session.value();
+        CHECK(active.decodesInput());
+
+        // **没开解码器就交样本要失败。** 会话不替调用方猜用哪份参数集。
+        CHECK(!active.submit(kLeft, EncodedSample{}));
+        // 已解码的观测这条口是关着的：直接交会绕过计划里的解码 stage，
+        // 而策略只管得着计划里的东西。
+        CHECK(!active.submit(observation(kLeft, 0)));
+
+        VideoDecoderRequest wrong;
+        wrong.codec = "test.unknown";
+        // 计划选定的 provider 不接这份请求时如实拒绝，不换一个顶上。
+        // （拒绝来自工厂本身——会话不再多问一遍 supports，那只会让同一个
+        // 拒绝有两种措辞。）
+        CHECK(!active.openDecoder(kLeft, wrong));
+
+        VideoDecoderRequest request;
+        request.codec = "test.echo";
+        CHECK(active.openDecoder(kLeft, request).hasValue());
+        // 重复开一路会把上一路的在途状态丢掉而不报错。
+        CHECK(!active.openDecoder(kLeft, request));
+        CHECK(active.openDecoder(kRight, request).hasValue());
+        // **每条流一个。** 共用一个会把两条流的重排序缓冲混在一起。
+        CHECK(fixture.decoderFactory->openedCount() == 2);
+
+        CHECK(active.submit(kLeft, EncodedSample{}).hasValue());
+        CHECK(active.submit(kRight, EncodedSample{}).hasValue());
+
+        // 背压要原样透出去，不在这一层攒着。替身有 3 个输入槽位。
+        //
+        // **先断言它失败，再断言理由。** 第一版写成了
+        // `if (!blocked) { CHECK(code == wouldBlock); }`——那条断言被它自己
+        // 要检验的条件守着：吞掉背压的话 blocked 有值，整个 if 都不进，
+        // 于是什么都没验到。
+        (void)active.submit(kLeft, EncodedSample{});
+        (void)active.submit(kLeft, EncodedSample{});
+        auto blocked = active.submit(kLeft, EncodedSample{});
+        CHECK(!blocked);
+        if (!blocked) {
+            CHECK(blocked.error().code() == ErrorCode::wouldBlock);
+        }
+    }
+}
+
 void testUnboundSessionCannotProduceAFrame() {
     Fixture fixture;
     Context context = fixture.makeContext();
@@ -529,6 +720,7 @@ int main() {
     testCompositionValidation();
     testEndToEndMinimalLoop();
     testMissingEyeAtEndOfStreamFails();
+    testTheInputMouthIsChosenByThePlan();
     testMultipleOutputsReachTheCaller();
     testImageStageShapeIsEnforced();
     testUnboundSessionCannotProduceAFrame();

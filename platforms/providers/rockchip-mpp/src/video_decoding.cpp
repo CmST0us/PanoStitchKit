@@ -133,7 +133,7 @@ Result<ImageSurface> DecodedFrameQueue::publish(const DecodedFrame& frame) {
     return ImageSurface{descriptor, std::move(published).value()};
 }
 
-Result<ReceiveOutcome> DecodedFrameQueue::receive(ImageSurface* output) {
+Result<ReceiveOutcome> DecodedFrameQueue::receive(DecodedPicture* output) {
     if (output == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "receive 需要一个可写的目标");
@@ -159,7 +159,10 @@ Result<ReceiveOutcome> DecodedFrameQueue::receive(ImageSurface* output) {
 
     auto surface = publish(frame);
     if (!surface) return std::move(surface).error();
-    *output = std::move(surface).value();
+    output->image = std::move(surface).value();
+    // **时间随帧走。** 解码器手里有它，交出去时丢了的话下游就配不起对。
+    output->presentationTime = frame.presentationTime;
+    output->duration = frame.duration;
     ready_.pop_front();
     return ReceiveOutcome::produced;
 }
@@ -184,7 +187,7 @@ Result<SubmitOutcome> MppVideoDecoding::submit(EncodedSample sample) {
     return SubmitOutcome::accepted;
 }
 
-Result<ReceiveOutcome> MppVideoDecoding::receive(ImageSurface* output) {
+Result<ReceiveOutcome> MppVideoDecoding::receive(DecodedPicture* output) {
     return queue_.receive(output);
 }
 

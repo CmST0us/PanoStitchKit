@@ -6,8 +6,10 @@
 // Session。每一步的失败都是可处理的返回值，成功构造的对象已经满足不变量，
 // 不存在"已构造但未初始化"的中间态。
 
+#include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "pano/contracts/camera.hpp"
@@ -66,9 +68,34 @@ public:
     // 因为它们断言的是状态机，没人问过结果里有没有东西。
     Status bindStage(StageID stage, std::shared_ptr<StageBinding> binding);
 
+    // 这个会话是从**编码样本**开始的吗。
+    //
+    // 由已冻结的计划决定：第一个 stage 是 `videoDecoding` 时为真。这不是运行时
+    // 的惊喜——`PreparedComposition` 在编译完计划的那一刻就知道答案，所以走错口
+    // 的调用方拿到的是一条说得清的错误，而不是一帧错乱的画面。
+    bool decodesInput() const noexcept { return decodes_; }
+
+    // 为某一路相机开一个解码器。
+    //
+    // **只在 `decodesInput()` 为真时有效。** 解码器是每条流一个的有状态对象，
+    // 所以每路相机各开一个——共用一个会把两条流的重排序缓冲与 EOS 状态混在
+    // 一起，而那不会报错。
+    //
+    // 配置字节由调用方给：它是从容器里读出来的（HEVC 是 hvcC），会话不去猜。
+    Status openDecoder(CameraID camera, VideoDecoderRequest request);
+
     // 提交一路观测。满载时返回 wouldBlock —— 等 credit 后重试，
     // 不要在调用方无界缓存。
+    //
+    // **只在 `decodesInput()` 为假时有效。** 计划从解码开始时，调用方该交的是
+    // 编码样本；直接交已解码的帧会绕过计划里的解码 stage，而策略（禁用、偏好、
+    // 拒绝主机搬运）恰恰只管得着计划里的东西。
     Status submit(CameraObservation observation);
+
+    // 提交一路的编码样本。**只在 `decodesInput()` 为真时有效。**
+    //
+    // 解码器满载时返回 wouldBlock——那是背压信号，调用方等 credit 后重试。
+    Status submit(CameraID camera, EncodedSample sample);
 
     // 取一帧已完成的结果。尚未就绪时返回 nullopt。
     Result<std::optional<FrameResult>> tryReceive();
@@ -93,6 +120,16 @@ private:
     std::shared_ptr<DeviceResourceServices> services_;
     ExecutionPlan plan_;
     StageExecutor executor_;
+    // 计划是不是从解码开始。构造时定下，之后不变。
+    bool decodes_ = false;
+    // 计划里那个解码 stage 选中的 provider 名。按名字取工厂，理由同执行器。
+    std::string decoderProvider_;
+    const ProviderRegistry* registry_ = nullptr;
+    // 每路相机一个解码器。
+    std::map<CameraID, std::unique_ptr<VideoDecoding>> decoders_;
+    // 每路已经宣告过的格式。**第一次 formatChanged 是初次宣告，不是变化**
+    // ——解码器在交出第一帧之前必然报一次，那时它才第一次知道格式。
+    std::map<CameraID, ImageDescriptor> announcedFormats_;
     // 已配对但尚未提交给执行器的帧。
     std::vector<FrameSet> ready_;
 };

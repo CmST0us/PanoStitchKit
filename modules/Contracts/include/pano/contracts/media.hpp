@@ -46,6 +46,17 @@ enum class ReceiveOutcome : std::uint8_t {
     endOfStream,
 };
 
+// 解出来的一帧：面**加上它的时间**。
+//
+// `receive` 一度只给 `ImageSurface`，而那里面没有时间——于是解码器手里明明有
+// 呈现时间，交出去的时候却丢了，下游按时间配对的那一步无从下手。这不是"少了个
+// 便利字段"：两路眼睛按呈现时间配对是整条链的前提，丢了它整个会话就配不起来。
+struct DecodedPicture {
+    ImageSurface image;
+    MediaTime presentationTime;
+    MediaTime duration;
+};
+
 class VideoDecoding {
 public:
     virtual ~VideoDecoding() = default;
@@ -53,8 +64,8 @@ public:
     // 提交一个编码样本。实现方可能保留 sample 的存储直到自己用完，
     // 因此这里按值接收所有权。
     virtual Result<SubmitOutcome> submit(EncodedSample sample) = 0;
-    // 取一帧。返回的 surface 带租约与 ready completion。
-    virtual Result<ReceiveOutcome> receive(ImageSurface* output) = 0;
+    // 取一帧。返回的面带租约与 ready completion，**并且带着它的时间**。
+    virtual Result<ReceiveOutcome> receive(DecodedPicture* output) = 0;
     // 停止接收新输入，把已提交的样本全部吐完。
     virtual Status drain() = 0;
     // 丢弃在途工作与内部状态，用于 seek。之后属于新的 epoch。
