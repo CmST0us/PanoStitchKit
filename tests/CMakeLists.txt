@@ -194,6 +194,14 @@ if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
     set_tests_properties(sdk.migration_mp4_muxer PROPERTIES ENVIRONMENT
         "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
 endif()
+# GPU 设备发现的等价性对照。按构建里实际有哪些 provider 决定比较哪几项。
+# 两个 provider 都链接：它们在所有平台都能编译，探测不到设备时返回空 optional。
+# 这样"GLES 与 Metal 是两个不同的 backend device"那条检查在两个平台都跑得到——
+# 板子有 GLES 没 Metal，Mac 有 Metal 没 GLES，按探测结果来的话哪边都跑不到。
+psk_test(migration_gpu_discovery cpp Pano::ProviderGles Pano::ProviderMetal)
+set_tests_properties(sdk.migration_gpu_discovery PROPERTIES LABELS "migration")
+target_compile_definitions(psk_test_migration_gpu_discovery
+    PRIVATE PANO_TEST_HAS_GLES=1 PANO_TEST_HAS_METAL=1)
 psk_test(migration_hevc_configuration cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_configuration PROPERTIES LABELS "migration")
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)
