@@ -35,7 +35,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_gles_global_rotation, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
+| `image16.hpp` | 325 | ✓ | cylinder_cpst, gpu_compute, metal_gpu, metal_p010, migration_gles_global_rotation, migration_gles_p010, migration_pano_rect, p010_bt709, rgba16_float_path, unorm16_half |
 | `image.hpp` | 130 | ✓ | — |
 | `status.hpp` | 77 | ✓ | — |
 
@@ -84,8 +84,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `p010_bt709.cpp` | 562 | ✓ | metal_p010, migration_p010, p010_bt709 |
-| `p010_bt709.hpp` | 124 | ✓ | metal_p010, migration_p010, p010_bt709 |
+| `p010_bt709.cpp` | 562 | ✓ | metal_p010, migration_gles_p010, migration_p010, p010_bt709 |
+| `p010_bt709.hpp` | 124 | ✓ | metal_p010, migration_gles_p010, migration_p010, p010_bt709 |
 | `high_capacity_cpu_scope.hpp` | 63 | ✓ | — |
 
 ### platforms/providers/metal　`P2`　13 文件 / 7,212 行
@@ -111,9 +111,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
 | `gpu_compute_gles.cpp` | 3343 | ✓ | — |
-| `gpu_compute.cpp` | 513 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation |
+| `gpu_compute.cpp` | 513 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation, migration_gles_p010 |
 | `ai_overlap_gles.inc` | 330 | — | — |
-| `gpu_compute.hpp` | 238 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation |
+| `gpu_compute.hpp` | 238 | ✓ | gpu_compute, gpu_p010, migration_gles_global_rotation, migration_gles_p010 |
 | `gpu_stage_validation.cpp` | 235 | ✓ | — |
 | `ai_readback_gles.inc` | 199 | — | — |
 | `gles_ordinary_statistics.hpp` | 169 | ✓ | — |
@@ -462,7 +462,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_rotation.cpp` | 七个纯矩阵函数与两个工厂标定入口 → plugins/recipes/studio1211；缺省方向与微调入口待迁 |
-| `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运与 globalRotation kernel → platforms/providers/gles；其余十余个渲染 operation（cpstCylinder、panoRect*、DMA-BUF 路径、P010 转换）待逐个迁入 |
+| `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；其余十余个渲染 operation（cpstCylinder、panoRect*、DMA-BUF 路径）待逐个迁入 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
 

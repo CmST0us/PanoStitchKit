@@ -91,6 +91,8 @@ inline constexpr GlInt kGlNearest = 0x2600;
 inline constexpr GlInt kGlLinear = 0x2601;
 inline constexpr GlInt kGlClampToEdge = 0x812F;
 inline constexpr GlEnum kGlUnpackAlignment = 0x0CF5;
+// 以**像素**为单位，不是字节。行跨度换算出错就会静默读错内存。
+inline constexpr GlEnum kGlUnpackRowLength = 0x0CF2;
 inline constexpr GlEnum kGlPackAlignment = 0x0D05;
 
 // 纹理内部格式。只列出这个 provider 实际使用的几种。
@@ -122,5 +124,7 @@ inline constexpr GlEnum kGlReadWrite = 0x88BA;
 inline constexpr GlBitfield kGlTextureUpdateBarrierBit = 0x00000100;
 inline constexpr GlBitfield kGlFramebufferBarrierBit = 0x00000400;
 inline constexpr GlBitfield kGlShaderStorageBarrierBit = 0x00002000;
+inline constexpr GlBitfield kGlShaderImageAccessBarrierBit = 0x00000020;
+inline constexpr GlBitfield kGlTextureFetchBarrierBit = 0x00000008;
 
 }  // namespace pano::platforms::gles

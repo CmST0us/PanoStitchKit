@@ -16,63 +16,25 @@
 #include <cstdint>
 #include <span>
 
+#include "pano/contracts/bt709.hpp"
+#include "pano/contracts/p010.hpp"
 #include "pano/core/result.hpp"
 
 namespace pano::platforms::host {
 
-// 所有矩阵行主序，每行补齐到 float4，避免 CPU 与 Metal 端结构体对齐不同。
-//
-//   decodeCode = {Y offset, 1/Y range, C center, 1/C range}
-//   encodeCode = {Y offset, Y range, C center, C range}
-//   codeLimits = {Y min, Y max, C min, C max}
-//   storage    = {有效位右移量, 有效位 mask, 0, 0}
-struct alignas(16) Bt709LimitedParameters {
-    std::array<float, 4> ycbcrToR;
-    std::array<float, 4> ycbcrToG;
-    std::array<float, 4> ycbcrToB;
-    std::array<float, 4> rgbToY;
-    std::array<float, 4> rgbToCb;
-    std::array<float, 4> rgbToCr;
-    std::array<float, 4> decodeCode;
-    std::array<float, 4> encodeCode;
-    std::array<float, 4> codeLimits;
-    std::array<std::uint32_t, 4> storage;
-};
+// 参数块已提升到 modules/Contracts（`pano/contracts/bt709.hpp`）：它是 CPU
+// 与 shader 的唯一来源，不止一个 provider 要读它。这里用别名再导出，既有调用方
+// 不受影响；转换实现仍在本 provider。
+using pano::Bt709LimitedParameters;
+using pano::bt709LimitedParameters;
 
-const Bt709LimitedParameters& bt709LimitedParameters() noexcept;
-
-// plane 视图。span 表达可访问范围，rowStrideBytes 是相邻行首的间距——
-// 显式给出范围是为了在触碰 staging memory 之前验证最后一行不会越界。
-struct ConstPlaneView {
-    std::span<const std::uint16_t> data;
-    std::size_t rowStrideBytes = 0;
-};
-
-struct PlaneView {
-    std::span<std::uint16_t> data;
-    std::size_t rowStrideBytes = 0;
-};
-
-// P010：高 10 位有效，低 6 位忽略。luma 为 width×height；chroma 为交错
-// CbCr，每行 width 个 uint16_t、共 height/2 行，即每个 CbCr 对应一个 2×2
-// luma block。宽高必须是非零偶数。
-struct ConstP010Image {
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    ConstPlaneView luma;
-    ConstPlaneView chroma;
-
-    Status validate() const;
-};
-
-struct P010Image {
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    PlaneView luma;
-    PlaneView chroma;
-
-    Status validate() const;
-};
+// plane 与 P010 视图也已提升到 modules/Contracts（`pano/contracts/p010.hpp`）：
+// 同样是 host 内存布局契约，CPU 转换与各家 GPU provider 的上传路径都要用。
+// 这里用别名再导出。
+using pano::ConstPlaneView;
+using pano::PlaneView;
+using pano::ConstP010Image;
+using pano::P010Image;
 
 // RGBA16Float：每像素四个 IEEE 754 binary16 位型。允许行尾 padding。
 struct ConstRgba16FloatImage {

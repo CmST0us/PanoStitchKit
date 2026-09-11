@@ -184,4 +184,6 @@ set_tests_properties(sdk.migration_edge_compensation PROPERTIES LABELS "migratio
 if(PANOSTITCHKIT_HAS_GLES_GPU)
     psk_test(migration_gles_global_rotation cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_global_rotation PROPERTIES LABELS "migration")
+    psk_test(migration_gles_p010 cpp Pano::ProviderGles)
+    set_tests_properties(sdk.migration_gles_p010 PROPERTIES LABELS "migration")
 endif()

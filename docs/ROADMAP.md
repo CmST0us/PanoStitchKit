@@ -342,6 +342,7 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 | `resource_cache.{hpp,cpp}` | 按槽名复用纹理 / 帧缓冲 / 缓冲，三类规则各不相同 |
 | `transfer.{hpp,cpp}` | host↔纹理搬运：上传 RGBA16Float、按 framebuffer 读回 |
 | `kernels/global_rotation.{hpp,cpp}` | 第一个 operation，逐位对照已通过 |
+| `kernels/p010_convert.{hpp,cpp}` | P010→RGBA16Float，逐位对照已通过 |
 
 两个设计决定：
 
@@ -385,8 +386,19 @@ provider 用别名再导出，既有调用方一行未改。
 取整，**一开始一条都不失败**，因为最初六组用例的宽高全是 8 的倍数，边界取整从未
 被走到。补上 130×66 与 99×51 两组之后两种改动都能被抓住。
 
-接下来按 operation 逐个搬 `cpstCylinder` / `panoRectRows` / DMA-BUF 路径 /
-P010 转换等十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
+第二个 operation 是 **P010→RGBA16Float**（`tests/test_migration_gles_p010.cpp`，
+5 组 × 逐位相同 + 4 条拒绝路径）。它顺带把 `Bt709LimitedParameters` 与 P010 的
+plane 视图一并提升到 Contracts——那个参数块的头文件自己就写着「CPU 与 shader 的
+**唯一**来源」，正是契约层的定义；留在 host provider 里就会让 GLES / Metal 的
+着色器路径横向依赖它。
+
+这带来一个需要说清的问题：参数块现在两条路径共用，改动它**不会**让新旧对照
+失败（两边一起变）。所以专门反向验证了一次——把矩阵系数 `1.5748F` 改成
+`1.5749F`，失败的是 **`sdk.migration_p010` 与 `sdk.migration_gles_p010` 两条**：
+旧实现各自还带着自己的一份表，所以共用表仍然被两侧守着。
+
+接下来按 operation 逐个搬 `cpstCylinder` / `panoRectRows` / DMA-BUF 路径等
+十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
 
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），

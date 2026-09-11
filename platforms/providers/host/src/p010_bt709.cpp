@@ -12,20 +12,8 @@ namespace {
 constexpr std::size_t kChannels = 4;
 constexpr std::size_t kBytesPerRgbaPixel = kChannels * sizeof(std::uint16_t);
 
-constexpr Bt709LimitedParameters kParameters{
-    // [Y, Cb, Cr] → R/G/B。第四项只用于 float4 对齐。
-    {{1.0F, 0.0F, 1.5748F, 0.0F}},
-    {{1.0F, -0.1873242729306488F, -0.46812427293064884F, 0.0F}},
-    {{1.0F, 1.8556F, 0.0F, 0.0F}},
-    // [R, G, B] → Y/Cb/Cr。
-    {{0.2126F, 0.7152F, 0.0722F, 0.0F}},
-    {{-0.11457210605733996F, -0.38542789394266F, 0.5F, 0.0F}},
-    {{0.5F, -0.45415290830581656F, -0.04584709169418339F, 0.0F}},
-    {{64.0F, 1.0F / 876.0F, 512.0F, 1.0F / 896.0F}},
-    {{64.0F, 876.0F, 512.0F, 896.0F}},
-    {{64.0F, 940.0F, 64.0F, 960.0F}},
-    {{6U, 0x3ffU, 0U, 0U}},
-};
+// 取值现在来自 modules/Contracts；这里只取一个短名字继续用。
+constexpr const Bt709LimitedParameters& kParameters = pano::kBt709LimitedParameters;
 
 // 批处理期间把舍入模式固定为 FE_TONEAREST，返回前恢复。
 // 浮点环境是线程局部的：宿主线程若改过舍入模式，量化结果会随之改变，
@@ -126,31 +114,6 @@ bool overlaps(const void* firstBegin, std::size_t firstBytes,
 }
 
 }  // namespace
-
-const Bt709LimitedParameters& bt709LimitedParameters() noexcept {
-    return kParameters;
-}
-
-Status ConstP010Image::validate() const {
-    Status dimensions = validateDimensions(width, height);
-    if (!dimensions) return dimensions;
-    Status lumaExtent = validatePlaneExtent(
-        luma.data.size_bytes(), luma.rowStrideBytes,
-        static_cast<std::size_t>(width) * sizeof(std::uint16_t), height,
-        "luma");
-    if (!lumaExtent) return lumaExtent;
-    return validatePlaneExtent(
-        chroma.data.size_bytes(), chroma.rowStrideBytes,
-        static_cast<std::size_t>(width) * sizeof(std::uint16_t), height / 2,
-        "chroma");
-}
-
-Status P010Image::validate() const {
-    return ConstP010Image{width, height,
-                          ConstPlaneView{luma.data, luma.rowStrideBytes},
-                          ConstPlaneView{chroma.data, chroma.rowStrideBytes}}
-        .validate();
-}
 
 Status ConstRgba16FloatImage::validate() const {
     Status dimensions = validateDimensions(width, height);
