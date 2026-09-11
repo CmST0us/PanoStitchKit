@@ -109,6 +109,18 @@ void testRegistryIsLocal() {
     CHECK(!second.acquire<ImageProcessing>(BackendDeviceID{20}));
 }
 
+// 如实拒绝一切的 kernel 派发实现。
+class RefusingCompute : public ComputeProviding {
+public:
+    bool supports(const ComputeRequest&) const override { return false; }
+    Result<Completion> submit(const ComputeRequest&,
+                              std::span<const ImageSurface>,
+                              WritableLease) override {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "测试替身不执行 kernel");
+    }
+};
+
 // 如实拒绝一切的推理实现：这里要验的是注册与取用，不是推理本身。
 class RefusingInference : public InferenceProviding {
 public:
@@ -164,11 +176,30 @@ void testInferenceIsADistinctCapability() {
     CHECK(inferenceOnly.acquire<InferenceProviding>(npu).hasValue());
     CHECK(!inferenceOnly.acquire<ImageProcessing>(npu));
 
-    // 能力标识也必须是分开的两个。
+    // 能力标识必须两两分开。三种协议对应三种能力，任意两个相等都会让某一类
+    // 设备被错误排除或错误选中。
     CHECK(ProtocolTraits<InferenceProviding>::capability ==
           capabilities::inferenceProviding);
+    CHECK(ProtocolTraits<ComputeProviding>::capability ==
+          capabilities::computeProviding);
     CHECK(!(ProtocolTraits<InferenceProviding>::capability ==
             ProtocolTraits<ImageProcessing>::capability));
+    CHECK(!(ProtocolTraits<ComputeProviding>::capability ==
+            ProtocolTraits<ImageProcessing>::capability));
+    CHECK(!(ProtocolTraits<ComputeProviding>::capability ==
+            ProtocolTraits<InferenceProviding>::capability));
+
+    // 配方 kernel 的派发也要能独立注册：一台只跑 kernel、不做推理的 GPU
+    // 必须能被表达出来。
+    ProviderRegistry computeOnly;
+    const BackendDeviceID gpu{40};
+    CHECK(computeOnly
+              .add<ComputeProviding>("test.kernels", gpu,
+                                     std::make_shared<RefusingCompute>())
+              .hasValue());
+    CHECK(computeOnly.acquire<ComputeProviding>(gpu).hasValue());
+    CHECK(!computeOnly.acquire<InferenceProviding>(gpu));
+    CHECK(!computeOnly.acquire<ImageProcessing>(gpu));
 }
 
 void testDuplicateRegistrationRejected() {

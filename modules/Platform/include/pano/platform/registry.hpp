@@ -31,6 +31,10 @@ struct ProtocolTraits<ImageProcessing> {
     static constexpr CapabilityID capability = capabilities::imageProcessing;
 };
 template <>
+struct ProtocolTraits<ComputeProviding> {
+    static constexpr CapabilityID capability = capabilities::computeProviding;
+};
+template <>
 struct ProtocolTraits<InferenceProviding> {
     static constexpr CapabilityID capability = capabilities::inferenceProviding;
 };

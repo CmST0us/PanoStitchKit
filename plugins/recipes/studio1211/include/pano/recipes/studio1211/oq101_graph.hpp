@@ -7,6 +7,14 @@
 // 整套架构的支点：策略（偏好、禁用、拒绝主机搬运）只有在"实现由编译器选"的
 // 前提下才谈得上。
 //
+// ## 三种能力，不是一种
+//
+// 投影与圆柱走 `computeProviding`（配方的 kernel），AI 重叠走
+// `inferenceProviding`。**都不是 `imageProcessing`**——那个协议描述的是固定功能
+// 2D（resize / crop / copy / rotate），它自己的注释就写着要把全景投影与任意
+// warp 如实拒掉。把配方 kernel 声明成 imageProcessing，诚实的实现会拒绝它，
+// 不诚实的实现会拿一个"差不多"的操作顶上。
+//
 // ## 三个图像 stage，不是四步
 //
 // 一帧里有四个逻辑步骤，但 **rolling 网格与 EIS 矩阵那一步不产图像**：它算的是

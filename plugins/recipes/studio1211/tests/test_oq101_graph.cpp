@@ -70,13 +70,23 @@ int main() {
             check(stages[2].output.width == configuration.outputWidth &&
                       stages[2].output.height == configuration.outputHeight,
                   "最终输出是全景尺寸");
-            // 推理是**另一种能力**：声明成 imageProcessing 会让只有 NPU 的设备
-            // 被排除、也会让没有推理能力的 GPU 被选中。
+            // 三种能力，不是一种。
+            //
+            // 推理是**另一种能力**：声明成通用图像处理会让只有 NPU 的设备被
+            // 排除、也会让没有推理能力的 GPU 被选中。
             check(stages[1].capability == pano::capabilities::inferenceProviding,
                   "AI 那一步要的是推理能力");
-            check(stages[0].capability == pano::capabilities::imageProcessing &&
-                      stages[2].capability == pano::capabilities::imageProcessing,
-                  "另两步要的是图像处理能力");
+            // 投影与圆柱是**配方的 kernel**，不是固定功能 2D。`ImageProcessing`
+            // 的操作集只有 resize/crop/copy/rotate，它的 supports() 注释明写要
+            // 把全景投影与任意 warp 如实拒掉——声明成它，诚实的实现会拒绝，
+            // 不诚实的实现会拿一个"差不多"的操作顶上。
+            check(stages[0].capability == pano::capabilities::computeProviding &&
+                      stages[2].capability == pano::capabilities::computeProviding,
+                  "投影与圆柱要的是 kernel 派发能力");
+            check(!(stages[0].capability == pano::capabilities::imageProcessing) &&
+                      !(stages[2].capability ==
+                        pano::capabilities::imageProcessing),
+                  "它们**不是**固定功能 2D 图像处理");
             // 中间是 8 位、输出是半精度线性光——这两项都必须显式标出。
             check(stages[0].output.sample == pano::SampleType::unorm8 &&
                       stages[0].output.channels == pano::ChannelOrder::bgra,

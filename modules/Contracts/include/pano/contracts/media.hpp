@@ -100,6 +100,38 @@ public:
                                       WritableLease destination) = 0;
 };
 
+// 一次 kernel 派发。
+//
+// 与 `ImageProcessing` 是**两件事**：那个协议描述的是固定功能 2D
+// （resize / crop / copy / rotate），它的 `supports()` 注释明写「全景投影、
+// 任意光流 warp 和融合不属于固定功能 2D 硬件，实现方应当如实拒绝」。配方的
+// kernel——网格投影、圆柱重采样、融合——正是被那句话排除在外的那些。
+//
+// 所以它们走这里：kernel 由**标识**指定，provider 负责认识这个名字并提供一份
+// 数值上等价的实现。同一个 kernel 在 Metal / GLES / host 上是三份不同的代码，
+// 由编译器在合法候选里选，而不是由调用方点名后端。
+struct ComputeRequest {
+    // 形如 "studio1211.pano_rect"。配方与 provider 对这个名字达成一致。
+    std::string kernel;
+    // 输入面的数量与含义由 kernel 的名字约定——PanoRect 要两眼，Cylinder 还要
+    // seam 与逐列补偿。把它们逐个列进请求会让这个结构随 kernel 增长，
+    // 所以这里只声明**数量**，由 provider 对着名字校验。
+    std::size_t inputCount = 0;
+    ImageDescriptor output;
+};
+
+class ComputeProviding {
+public:
+    virtual ~ComputeProviding() = default;
+
+    // 这个 kernel 在这组描述上是否真的有实现。不认识的名字要如实拒绝，
+    // **不要**退化成一个"差不多"的通用操作。
+    virtual bool supports(const ComputeRequest& request) const = 0;
+    virtual Result<Completion> submit(const ComputeRequest& request,
+                                      std::span<const ImageSurface> inputs,
+                                      WritableLease output) = 0;
+};
+
 // 一次推理请求。
 //
 // 模型由**标识**指定，不由文件路径指定：同一个模型在不同后端上是不同的文件

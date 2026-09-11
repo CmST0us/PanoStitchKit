@@ -2016,6 +2016,39 @@ NPU 的设备取不出图像处理，两个能力标识必须是分开的两个�
 > 这条值得记：**做下一步时才发现上一步引了缺陷，这是正常的，不是返工。** 如果停在"stage 图
 > 写完了、测试通过了"，这个缺陷会一直到有人真去注册 NPU provider 时才暴露。
 
+#### 同一类缺口，第二处：配方 kernel 不是"固定功能 2D"
+
+补完推理协议，接着去看 `ImageProcessing` 该怎么适配，又撞上一处**我自己引的不匹配**：
+
+`ImageProcessing` 的操作集只有 `resize / crop / copy / rotate`，而且它 `supports()` 的注释
+就写着「全景投影、任意光流 warp 和融合不属于固定功能 2D 硬件，实现方应当如实拒绝」。
+PanoRect 与 Cylinder 正是被那句话排除在外的那些——声明成 `imageProcessing`，**诚实的实现
+会拒绝它，不诚实的实现会拿一个"差不多"的操作顶上**。
+
+`computeProviding` 在 Contracts 里同样只有标识、没有协议。补上 `ComputeProviding`：
+
+```cpp
+struct ComputeRequest { std::string kernel; std::size_t inputCount; ImageDescriptor output; };
+class ComputeProviding {
+    virtual bool supports(const ComputeRequest&) const = 0;
+    virtual Result<Completion> submit(const ComputeRequest&,
+                                      std::span<const ImageSurface> inputs,
+                                      WritableLease output) = 0;
+};
+```
+
+一处设计取舍写进了注释：**输入面只声明数量，不逐个列出。** PanoRect 要两眼，Cylinder 还要
+seam 与逐列补偿；逐个列进请求会让这个结构随 kernel 不断增长，所以由 provider 对着 kernel
+名字校验。
+
+于是 OQ101 的图是**三种能力**：投影与圆柱走 `computeProviding`，AI 重叠走
+`inferenceProviding`，都不是 `imageProcessing`。注册表契约随之扩到三者两两不等，并验了
+「一台只跑 kernel、不做推理的 GPU」能被表达出来。三条变异全部生效。
+
+> 两次撞上同一类缺口，说明它不是偶然：**Contracts 里声明了八项能力，其中三项只有标识没有
+> 协议。** 标识先行本身没问题——它记录了设计意图；但"有标识"会被误当成"能用"，直到有人真去
+> 注册时才发现。剩下的 `deviceResourceServices` 下次接到时一并核对。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
