@@ -300,9 +300,11 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                 "LRU 缓存）也已迁入（网格与逐列补偿的契约在 "
                                 "modules/Contracts）；把基础着色器改写成外部纹理版本的 "
                                 "externalSamplingSource 与裁剪/存储尺寸绑定也已迁入；"
-                                "基于导入纹理的渲染 operation（DMA-BUF 版 PanoRect 与 "
-                                "Cylinder、AI warp/overlap/prepare/blend、ordinary "
-                                "统计）待迁",
+                                "DMA-BUF 版 PanoRect **不需要**独立路径——"
+                                "导入 + 外部采样改写 + 已迁 kernel 的组合与它逐字节"
+                                "相同（见 tests/test_migration_gles_dmabuf_pano_rect.cpp）；"
+                                "DMA-BUF 版 Cylinder、AI warp/overlap/prepare/blend 与 "
+                                "ordinary 统计待迁",
 }
 
 

@@ -1,5 +1,6 @@
 #include "pano/platforms/gles/external_sampling.hpp"
 
+#include <cstring>
 #include <string>
 
 namespace pano::platforms::gles {
@@ -65,7 +66,26 @@ Result<std::string> externalSamplingSource(std::string source) {
             return std::move(done).error();
         }
     }
+    // 扩展指令要在 `#version` 之后。源码里已经有就不重复插——重复的 #extension
+    // 是合法的，但会让"这段源码从哪来"变得难说清。
+    constexpr const char* kDirective =
+        "#extension GL_OES_EGL_image_external_essl3 : require\n";
+    if (source.find("GL_OES_EGL_image_external_essl3") == std::string::npos) {
+        const auto firstLine = source.find('\n');
+        if (firstLine == std::string::npos) {
+            return makeError(domain::platform, ErrorCode::invalidFormat,
+                             "外部改写需要源码带 #version 行");
+        }
+        source.insert(firstLine + 1U, kDirective);
+    }
     return source;
+}
+
+bool externalSamplingSupported(const GlApi& api) {
+    const GlUbyte* extensions = api.glGetString(kGlExtensions);
+    return extensions != nullptr &&
+           std::strstr(reinterpret_cast<const char*>(extensions),
+                       "GL_OES_EGL_image_external_essl3") != nullptr;
 }
 
 Status bindExternalSampling(const GlApi& api, GlUint program, const char* name,

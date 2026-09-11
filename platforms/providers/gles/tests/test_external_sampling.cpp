@@ -107,6 +107,26 @@ int main() {
     check(contains(out, "if(master_texture_storage.x==0.0)"),
           "线性布局按 storage.x == 0 走另一条分支");
 
+    // 扩展指令由改写插入，位置在 #version 之后，且只插一次。
+    const std::size_t versionAt = out.find("#version 310 es");
+    const std::size_t directiveAt =
+        out.find("#extension GL_OES_EGL_image_external_essl3 : require");
+    check(versionAt != std::string::npos && directiveAt != std::string::npos &&
+              versionAt < directiveAt,
+          "扩展指令插在 #version 之后");
+    check(count(out, "#extension GL_OES_EGL_image_external_essl3") == 1U,
+          "扩展指令只插了一次");
+    {
+        // 源码自己带了指令时不重复插。
+        std::string already = kBase;
+        already.insert(already.find('\n') + 1U,
+                       "#extension GL_OES_EGL_image_external_essl3 : require\n");
+        auto twice = externalSamplingSource(already);
+        check(twice && count(twice.value(),
+                             "#extension GL_OES_EGL_image_external_essl3") == 1U,
+              "源码自带指令时不重复插入");
+    }
+
     // 幂等性：改写过的源码再改一次必须失败（锚点已经没了），而不是悄悄改第二遍。
     check(!externalSamplingSource(out), "对已改写的源码再改一次会失败");
 

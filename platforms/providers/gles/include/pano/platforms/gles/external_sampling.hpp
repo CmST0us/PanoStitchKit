@@ -24,6 +24,9 @@
 // 钳位必须发生在可见坐标系里而不是之后——否则 AFBC 的补齐区会进入线性滤波，
 // 边缘一圈像素被补齐内容污染，而那不报错。
 //
+// 改写还会在 `#version` 之后插入
+// `#extension GL_OES_EGL_image_external_essl3 : require`——源码里已经有就不重复插。
+//
 // 改写后每个采样器多两个 uniform：
 //
 //   `<name>_visible`  vec4(可见宽, 可见高, cropLeft, cropTop)
@@ -50,6 +53,12 @@ inline constexpr const char* kSlaveSamplerName = "slave_texture";
 // 少任何一个都返回 invalidFormat——那说明基础着色器改动之后锚点失配了，静默跳过
 // 会让外部变体少改一处，画面错而不报错。
 Result<std::string> externalSamplingSource(std::string source);
+
+// 这台机器是否支持外部纹理的 ESSL3 采样。
+//
+// **必须在改写之前问**：缺这个扩展时改写出来的着色器编译不过，错误信息是一句
+// 语法错误，与"这台机器不支持"毫无关联。先问清楚才能给出可用的诊断。
+bool externalSamplingSupported(const GlApi& api);
 
 // 给改写后的 program 绑上裁剪与存储尺寸。
 //
