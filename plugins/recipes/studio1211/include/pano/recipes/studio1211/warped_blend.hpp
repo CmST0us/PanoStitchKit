@@ -54,6 +54,9 @@ struct BlendOptions {
     double slaveGain = 1.0;
     // seamLinear 必需：每个输出列一个全景行坐标。
     std::vector<std::int32_t> seamRow;
+    // 只有 multiband 系列读它。放在这里而不是单独一个参数，是因为它和 mode
+    // 永远一起出现——分开传迟早会出现"改了 mode 忘了改 step"。
+    std::int32_t multibandStep = 2;
 };
 
 // 本文件与 `blendRemap*()` 支持的融合模式。

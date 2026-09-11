@@ -300,8 +300,10 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "的整条链 → exposure_field::computeExposureGainField——"
                        "两者都只有编排没有算法，对照钉的是**顺序**；产品配置解析"
                        "（两条 selector、设备类型、并行开关）与 seam 几何 → "
-                       "studio_dispatch，38880 组几何穷举逐位相同。分派函数本身"
-                       "待迁——它要路由到尚未迁出的光流/AI 两族",
+                       "studio_dispatch，38880 组几何穷举逐位相同；光流对齐的拼接"
+                       "编排（seam 入口与从鱼眼原图的全程入口，含 seam 带的截取与"
+                       "回填）→ flow_stitch，融合模式的路由 blendWarpedByMode 落在"
+                       "stitch。AI 光流那一族与顶层的 Studio 分派待迁",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
                         "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
                         "platforms/providers/metal/kernels/p010_convert；"
