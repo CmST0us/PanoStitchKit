@@ -45,6 +45,39 @@ tools/dev/check-boundaries.sh --all --build-dir build/macos                     
 
 安装的公共头由 64 个减为 57 个；安装清单不含 `research/`。
 
+## 2.1 跨平台复核（2026-09-11，重构后）
+
+执行规则 R-C 要求「每次合并两个平台都绿」。此前没有第二台机器，这条无法执行；
+现在有了 RK3588，补跑一次完整对照。
+
+平台：Radxa Rock 5B / RK3588 / Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，
+GPU 为 Mali-G610（Panfrost）。
+
+```sh
+cmake --preset linux-rk3588-dev
+cmake --build --preset linux-rk3588-dev --parallel 8     # 365/365
+ctest --preset linux-rk3588-dev                          # 104/104
+```
+
+```
+-- Backends: FFmpeg=ON, GLES=ON, MPP=ON, RGA=ON, RKNN=ON
+100% tests passed, 0 tests failed out of 104
+  migration = 34 项    modules = 27 项    providers = 3 项
+  plugins   =  2 项    recipes =  2 项    containers = 1 项
+  conformance = 2 项   bridge  =  1 项
+```
+
+这条结果的意义要说准：
+
+* **成立**：重构后的 `modules/` `plugins/` `platforms/providers/host/` 在
+  aarch64 Linux / GCC 13 上构建通过，全部 34 个逐位对照用例通过。也就是说
+  「新实现 == 旧实现」这个等式在两个不同的编译器上都成立，迁移没有引入依赖
+  编译器的偏差。
+* **不成立的外推**：逐位对照比的是**同一台机器上的新旧两份实现**，它不证明
+  Linux 的结果等于 macOS 的结果。跨平台的数值差异仍然是第 4 节那七组。
+* macOS 侧同日为 126/126（preset `macos-dev`）。两侧数量不同是因为 Metal、
+  VideoToolbox、CoreML 相关用例只在 Apple 上构建。
+
 ## 3. 已继承的端到端结论（未在本轮重跑）
 
 这些是重构开始前已经取得的结果，作为迁移期的对照目标。它们的**范围就是范围**，
@@ -53,7 +86,7 @@ tools/dev/check-boundaries.sh --all --build-dir build/macos                     
 | 路径 | 结论 | 明确不包含 |
 | --- | --- | --- |
 | Linux RK3588 / 455 帧 OSV | 源码构建与移动后的安装包导出同一素材，两个 MP4 的 SHA-256 完全相同；3840×1920 HEVC 8-bit + 427 个 AAC 包 | 实时、Main10、整链零拷贝、与原版逐位相同 |
-| Linux RK3588 常规测试 | 42 项通过 | 七组 `apple-reference` 在 Linux 上仍有既有差异，见下 |
+| Linux RK3588 常规测试 | 42 项通过（重构前）；**重构后 104 项全部通过**，见第 2.1 节 | 七组 `apple-reference` 在 Linux 上仍有既有差异，见第 4 节 |
 | macOS 安装迁移 | Ninja / Make / Xcode Debug+Release 均构建通过；移动后的 Release 包成功导出 16 帧 7680×3840 HEVC Main10 | 全素材、全配置的长序列 |
 | macOS OQ102 普通 NN | 单份 455 帧素材两路输入与最终 RGBA16Float 摘要全部相同 | 所有固件、模式、帧率及 OQ102 高精度 |
 | macOS OQ101 普通 NN | 6,606 帧对照 | **仍有 3 帧跨次差异未归因** |
@@ -68,6 +101,12 @@ tools/dev/check-boundaries.sh --all --build-dir build/macos                     
    `compensation_frame`、`compensation_gains`、`compensation_postprocess`、
    `dynamic_seam_1211`、`edge_compensation` 在 Ubuntu 24.04 / GCC 13.3 的
    RK3588 上与 Apple 参考值不同。整理前后差异一致，属于既有差异而非新引入。
+   **2026-09-11 已归因**（除 `compensation_frame` 外）：来源是 libm `powf`/`expf`
+   的末位舍入差异，不是编译器的 fma 收缩选择。在 `compensation_alpha` 上做过
+   完整分段定量——107,074 次 `powf` 里 259 次不同，**每一处恰好 1 ulp**，且没有
+   任何差异绕过 `pow` 产生。因此这条的验收标准改为「幅度不超过 1 ulp 且经由
+   `pow`/`exp` 产生」，而不是「逐位相同」。`compensation_frame` 既不收缩也不调用
+   任何超越函数，仍未归因。详见 [fp-contract 结论](fp-contract-hypothesis.md)。
 2. **OQ101 三帧跨次差异**：普通 NN 6,606 帧对照中未归因。
 3. **高精度长序列**：3,274 帧后停止，未覆盖完整素材。
 
