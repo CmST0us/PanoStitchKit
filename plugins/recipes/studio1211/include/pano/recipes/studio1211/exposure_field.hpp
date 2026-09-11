@@ -342,6 +342,31 @@ computeExposureColumnStatistics(
     const MaskView& valid_mask,
     const ExposureStatisticsOptions& options);
 
+// 整条增益场链的编排选项。
+struct ExposurePipelineOptions {
+    ExposureHistogramPrepassOptions histogram_prepass;
+    ExposureBlockAnalysisOptions block_analysis;
+    // 视频跨帧复用；静态图保持为空即使用单位增益首帧状态。
+    ExposureTemporalState* temporal_state = nullptr;
+    // 原样写入最终增益场，供补偿内核的设备专属 alpha 分支使用。
+    std::int32_t device_type = 0;
+};
+
+// 把上面那些步骤按 Compensator::calc 的顺序串起来：
+// 直方图前置 → 块分析 → 逐列统计 → 块聚合 → 逐块求解 → postProcess。
+//
+// 这里**只有编排，没有算法**。每一步的算法都在上面各自的入口里，已经逐位
+// 对照过；把它们缝进一个函数只是为了让调用方不必重抄这段顺序——而顺序本身
+// 是契约：时域平滑必须在块平滑之前、刷新历史必须在最后，换一个次序不会报错，
+// 只会让跨帧增益慢慢漂移。
+//
+// `block_analysis.block_count` 会被夹到图像宽度：块数多于列数时块划分退化，
+// 而那在窄图上（测试夹具、缩略图）会真的发生。
+Result<ExposureGainField> computeExposureGainField(
+    const platforms::host::ImageSpan& upper,
+    const platforms::host::ImageSpan& lower,
+    const ExposurePipelineOptions& options = {});
+
 // CompensateSeamsShader 的 CPU 实现。在 Studio Y/Cr/Cb 域应用逐列增益，
 // 按逐行 alpha 曲线混合，普通分支保留源 alpha，并输出两张同格式 8 位图。
 Result<CompensatedPair> applyExposureCompensation(
