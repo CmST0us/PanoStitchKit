@@ -37,6 +37,22 @@ FlowView toFlowView(const platforms::host::FlowSpan& span) noexcept {
     return FlowView{span.values, span.width, span.height, span.rowStride};
 }
 
+// 拷一份进内部表示。`composeAiFlow` 收的是**外部**的模型输出（可能来自 NPU，
+// 不是这个文件算出来的），所以它必须能从一份只读跨度重建内部缓冲。
+Flow toFlow(const platforms::host::FlowSpan& span) {
+    Flow out;
+    out.width = span.width;
+    out.height = span.height;
+    out.row_stride = span.rowStride;
+    out.values.resize(span.rowStride * span.height);
+    for (std::size_t row = 0; row < span.height; ++row) {
+        std::memcpy(out.values.data() + row * span.rowStride,
+                    span.values + row * span.rowStride,
+                    span.width * 2U * sizeof(float));
+    }
+    return out;
+}
+
 platforms::host::ImageBuffer toImageBuffer(Image&& image) {
     platforms::host::ImageBuffer out;
     out.descriptor.width = static_cast<std::uint32_t>(image.width);
@@ -1697,19 +1713,40 @@ Result<ModelOutputInternal> runAiFlowModelFromViews(
     return output;
 }
 
-Result<AiFlowResultInternal> estimateAiFlowFromViews(
-    const View& first_seam,
-    const View& second_seam,
-    AiFlowOptions options,
-    AiTemporalState* temporal_state) {
+// seam 的宽高比决定模型网格（也就是 motion 图）的尺寸。
+//
+// 单独拿出来，是因为拆开之后**三个 stage 都要算它**：prepare 要它定 motion
+// 尺寸、compose 要它把方向流裁到网格上。各算各的就等于同一个事实有三份可以
+// 分叉的推导，而分叉的那一刻三边都"看起来对"。
+Result<std::pair<std::size_t, std::size_t>> computationSizeForSeam(
+    std::size_t seamWidth, std::size_t seamHeight) {
+    if (seamWidth == 0 || seamHeight == 0) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+            "PISFlowAi seam 尺寸不能为零");
+    }
+    if (seamWidth > std::numeric_limits<std::size_t>::max() / kOutputHeight) {
+        return makeError(domain::contracts, ErrorCode::outOfBounds,
+            "PISFlowAi 产品网格宽度计算溢出");
+    }
+    const std::size_t computationHeight = kOutputHeight;
+    const std::size_t computationWidth =
+        seamWidth * computationHeight / seamHeight;
+    if (computationWidth == 0 || computationWidth > kOutputWidth) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+            "PISFlowAi seam 宽高比超出产品 480x48 模型网格");
+    }
+    return std::pair<std::size_t, std::size_t>{computationWidth,
+                                               computationHeight};
+}
+
+// 两张 seam 输入的共同前置校验。prepare 与 compose 都要它——compose 不再经过
+// prepare，所以那些"两张必须同尺寸同格式"的条件在它那一侧同样要成立。
+Status validateSeamPair(const View& first_seam, const View& second_seam,
+                        bool filterVerticalAlphaEdges) {
     const Status first_status = first_seam.validate();
-    if (!first_status) {
-        return std::move(first_status).error();
-    }
+    if (!first_status) return first_status;
     const Status second_status = second_seam.validate();
-    if (!second_status) {
-        return std::move(second_status).error();
-    }
+    if (!second_status) return second_status;
     if (first_seam.width != second_seam.width ||
         first_seam.height != second_seam.height) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
@@ -1719,43 +1756,58 @@ Result<AiFlowResultInternal> estimateAiFlowFromViews(
         return makeError(domain::contracts, ErrorCode::invalidFormat,
             "PISFlowAi 的两张 seam 输入必须具有相同像素格式");
     }
-    if (options.filterVerticalAlphaEdges &&
-        (!hasAlpha(first_seam.format) ||
-         !hasAlpha(second_seam.format))) {
+    if (filterVerticalAlphaEdges &&
+        (!hasAlpha(first_seam.format) || !hasAlpha(second_seam.format))) {
         return makeError(domain::contracts, ErrorCode::invalidFormat,
             "FilterBgraShader 兼容入口要求两张 seam 输入均带四通道 alpha");
     }
+    return success();
+}
 
-    if (first_seam.width >
-        std::numeric_limits<std::size_t>::max() / kOutputHeight) {
-        return makeError(domain::contracts, ErrorCode::outOfBounds,
-            "PISFlowAi 产品网格宽度计算溢出");
+// 模型之后的全部后处理：融合 → 时序 → 5×5 → 边界接合 → 放大 → 逐列阈值。
+//
+// 它与推理之间**只隔着模型输出与两张 motion 图**，别的都由 seam 本身决定。
+// 这一点是拆分能成立的全部理由：中间那一步可以落到 NPU 上，前后两步留在
+// 哪个域由计划决定，而不是三步绑在一次函数调用里。
+Result<AiFlowResultInternal> composeAiFlowFromViews(
+    const View& first_seam,
+    const View& second_seam,
+    const View& first_motion,
+    const View& second_motion,
+    ModelOutputInternal modelOutput,
+    AiFlowOptions options,
+    AiTemporalState* temporal_state) {
+    if (Status ok = validateSeamPair(first_seam, second_seam,
+                                     options.filterVerticalAlphaEdges);
+        !ok) {
+        return std::move(ok).error();
     }
-    const std::size_t computationHeight = kOutputHeight;
-    const std::size_t computationWidth =
-        first_seam.width * computationHeight / first_seam.height;
-    if (computationWidth == 0 || computationWidth > kOutputWidth) {
-        return makeError(domain::contracts, ErrorCode::unsupported,
-            "PISFlowAi seam 宽高比超出产品 480x48 模型网格");
-    }
+    auto size = computationSizeForSeam(first_seam.width, first_seam.height);
+    if (!size) return std::move(size).error();
+    const std::size_t computationWidth = size.value().first;
+    const std::size_t computationHeight = size.value().second;
 
-    auto prepared = preparePipeline(
-        first_seam, second_seam,
-        computationWidth, computationHeight,
-        options.filterVerticalAlphaEdges);
-    if (!prepared) {
-        return std::move(prepared).error();
-    }
-    PreparedPipeline pipeline = std::move(prepared).value();
-    auto modelOutput = runAiFlowModelFromViews(
-        pipeline.public_inputs.firstModel.view(),
-        pipeline.public_inputs.secondModel.view());
-    if (!modelOutput) {
-        return std::move(modelOutput).error();
+    // motion 图必须正好在产品网格上，但**这条不写在这里**：
+    // `applyAiTemporalFilterFromViews` 已经要求 motion 与融合流同尺寸，而融合流
+    // 就在这个网格上——同一个条件，同一个网格。这里曾经加过一条一模一样的前置
+    // 检查，变异测试当场指出它是惰性的：删掉之后没有任何输入的行为改变，因为
+    // 每一条都被下游那条拦住了。**被后面的检查完全覆盖的检查不是"多一层保险"，
+    // 是一段永远不会执行到 else 分支的代码。**
+
+    // 逐列阈值读的是**规范化并按开关处理过**的整张 seam，不是 motion 图。
+    // 这一段与 preparePipeline 里那一段是同一件事，所以走同一条路径。
+    auto first_rgba = convertToRgba8(first_seam);
+    if (!first_rgba) return std::move(first_rgba).error();
+    auto second_rgba = convertToRgba8(second_seam);
+    if (!second_rgba) return std::move(second_rgba).error();
+    Image first_filtered = std::move(first_rgba).value();
+    Image second_filtered = std::move(second_rgba).value();
+    if (options.filterVerticalAlphaEdges) {
+        clearVerticalAlphaEdges(&first_filtered, &second_filtered);
     }
 
     AiFlowResultInternal output;
-    output.modelOutput = std::move(modelOutput).value();
+    output.modelOutput = std::move(modelOutput);
     // Studio 在模型结果上直接执行 computeSeam、FusionMaxFlow、
     // 时序、5x5 与 edgeProcess；位移只在最终 warp 前按 seam
     // 尺寸缩放。因此这里保留产品网格，不提前放大方向流。
@@ -1781,8 +1833,7 @@ Result<AiFlowResultInternal> estimateAiFlowFromViews(
 
     if (temporal_state != nullptr) {
         auto filtered = applyAiTemporalFilterFromViews(
-            pipeline.public_inputs.firstMotion.view(),
-            pipeline.public_inputs.secondMotion.view(),
+            first_motion, second_motion,
             output.alignmentGrid.view(), temporal_state);
         if (!filtered) {
             return std::move(filtered).error();
@@ -1816,7 +1867,7 @@ Result<AiFlowResultInternal> estimateAiFlowFromViews(
         output.alignmentGrid, first_seam.width, first_seam.height);
 
     auto thresholds = calculateAiFlowThresholds(
-        pipeline.first_filtered.view(), pipeline.second_filtered.view());
+        first_filtered.view(), second_filtered.view());
     if (!thresholds) {
         return std::move(thresholds).error();
     }
@@ -1824,6 +1875,40 @@ Result<AiFlowResultInternal> estimateAiFlowFromViews(
     output.filteredVerticalAlphaEdges =
         options.filterVerticalAlphaEdges;
     return output;
+}
+
+Result<AiFlowResultInternal> estimateAiFlowFromViews(
+    const View& first_seam,
+    const View& second_seam,
+    AiFlowOptions options,
+    AiTemporalState* temporal_state) {
+    // **这条便捷入口现在就是三步的组合。** 拆开之后如果它还各写一份，两条路
+    // 立刻会分叉，而分叉处正好是最难对照的那些（裁到网格、放大、阈值读哪张图）。
+    if (Status ok = validateSeamPair(first_seam, second_seam,
+                                     options.filterVerticalAlphaEdges);
+        !ok) {
+        return std::move(ok).error();
+    }
+    auto size = computationSizeForSeam(first_seam.width, first_seam.height);
+    if (!size) return std::move(size).error();
+
+    auto prepared = preparePipeline(
+        first_seam, second_seam, size.value().first, size.value().second,
+        options.filterVerticalAlphaEdges);
+    if (!prepared) {
+        return std::move(prepared).error();
+    }
+    PreparedPipeline pipeline = std::move(prepared).value();
+    auto modelOutput = runAiFlowModelFromViews(
+        pipeline.public_inputs.firstModel.view(),
+        pipeline.public_inputs.secondModel.view());
+    if (!modelOutput) {
+        return std::move(modelOutput).error();
+    }
+    return composeAiFlowFromViews(
+        first_seam, second_seam, pipeline.public_inputs.firstMotion.view(),
+        pipeline.public_inputs.secondMotion.view(),
+        std::move(modelOutput).value(), options, temporal_state);
 }
 
 Result<WarpedPairInternal> warpAiFlowAlignedPairFromViews(
@@ -2069,6 +2154,61 @@ Result<platforms::host::FlowBuffer> applyAiTemporalFilter(
         a.value(), b.value(), toFlowView(currentFusion), temporalState);
     if (!filtered) return std::move(filtered).error();
     return toFlowBuffer(std::move(filtered).value());
+}
+
+// `prepareAiFlowInputs` 的公开入口。
+//
+// 头文件里一直声明着它，但**从来没有定义过**——内部那个同名重载收的是内部
+// `View`，所以链接期一直没人发现。第一个真的调用它的是把 AI 光流拆成三步的
+// 那条路：拆开之后 prepare 成了独立的一步，它必须能从外面调到。
+Result<AiPreparedInputs> prepareAiFlowInputs(
+    const platforms::host::ImageSpan& first,
+    const platforms::host::ImageSpan& second, std::size_t motionWidth,
+    std::size_t motionHeight, bool filterVerticalAlphaEdges) {
+    Result<View> a = toView(first);
+    if (!a) return std::move(a).error();
+    Result<View> b = toView(second);
+    if (!b) return std::move(b).error();
+    return prepareAiFlowInputs(a.value(), b.value(), motionWidth, motionHeight,
+                               filterVerticalAlphaEdges);
+}
+
+Result<std::pair<std::size_t, std::size_t>> aiFlowComputationSize(
+    std::size_t seamWidth, std::size_t seamHeight) {
+    return computationSizeForSeam(seamWidth, seamHeight);
+}
+
+Result<AiFlowResult> composeAiFlow(
+    const platforms::host::ImageSpan& firstSeam,
+    const platforms::host::ImageSpan& secondSeam,
+    const platforms::host::ImageSpan& firstMotion,
+    const platforms::host::ImageSpan& secondMotion,
+    const AiModelOutput& modelOutput, AiFlowOptions options,
+    AiTemporalState* temporalState) {
+    Result<View> a = toView(firstSeam);
+    if (!a) return std::move(a).error();
+    Result<View> b = toView(secondSeam);
+    if (!b) return std::move(b).error();
+    // motion 只在有时序状态时被读。没有状态时给一对空视图是合法的，
+    // 所以这里不强制它们可转换——但一旦要用，上面那层会校验几何。
+    View firstMotionView{};
+    View secondMotionView{};
+    if (temporalState != nullptr) {
+        Result<View> m0 = toView(firstMotion);
+        if (!m0) return std::move(m0).error();
+        Result<View> m1 = toView(secondMotion);
+        if (!m1) return std::move(m1).error();
+        firstMotionView = m0.value();
+        secondMotionView = m1.value();
+    }
+    ModelOutputInternal internal;
+    internal.firstToSecond = toFlow(modelOutput.firstToSecond.span());
+    internal.secondToFirst = toFlow(modelOutput.secondToFirst.span());
+    Result<AiFlowResultInternal> result = composeAiFlowFromViews(
+        a.value(), b.value(), firstMotionView, secondMotionView,
+        std::move(internal), options, temporalState);
+    if (!result) return std::move(result).error();
+    return toPublicResult(std::move(result).value());
 }
 
 Result<AiFlowResult> estimateAiFlow(

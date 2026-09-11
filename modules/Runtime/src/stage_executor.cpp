@@ -43,7 +43,9 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
             stage.capability == capabilities::computeProviding;
         const bool isImageOp =
             stage.capability == capabilities::imageProcessing;
-        if (!isCompute && !isImageOp) {
+        const bool isInference =
+            stage.capability == capabilities::inferenceProviding;
+        if (!isCompute && !isImageOp && !isInference) {
             return makeError(domain::runtime, ErrorCode::unsupported,
                              "这一版执行器还不跑这种能力的 stage")
                 .with("stage", stage.name)
@@ -58,7 +60,10 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
 
         // 请求来自计划里的探针——编译期筛候选用的就是它。没有探针意味着
         // 编译期根本没问过候选能不能做这一步，选中的实现可能一个 kernel 都不认。
-        if (isCompute ? !stage.computeProbe : !stage.imageProbe) {
+        const bool hasProbe = isCompute  ? stage.computeProbe.has_value()
+            : isInference                   ? stage.inferenceProbe.has_value()
+                                            : stage.imageProbe.has_value();
+        if (!hasProbe) {
             return makeError(domain::runtime, ErrorCode::notReady,
                              "这个 stage 没有探针，编译期没有验证过候选")
                 .with("stage", stage.name);
@@ -100,6 +105,31 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
             auto result = provider.value()->submit(
                 request, inputs.value().images, inputs.value().buffers,
                 inputs.value().parameters, std::span<WritableLease>{targets});
+            if (!result) return std::move(result).error();
+            leases = std::move(result).value();
+        } else if (isInference) {
+            // 推理：只收图像面。**没有缓冲、没有参数字节**——模型的形状是模型
+            // 的，不是每帧一组标量。绑定给了它们说明请求与实现对不上，
+            // 如实拒绝而不是悄悄丢掉。
+            if (!inputs.value().buffers.empty() ||
+                !inputs.value().parameters.empty()) {
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "推理 stage 不收缓冲或参数字节")
+                    .with("stage", stage.name);
+            }
+            auto provider =
+                registry_->acquireNamed<InferenceProviding>(stage.provider);
+            if (!provider) return std::move(provider).error();
+            const InferenceRequest& request = *stage.inferenceProbe;
+            if (!provider.value()->supports(request)) {
+                return makeError(domain::runtime, ErrorCode::unsupported,
+                                 "计划选定的 provider 拒绝了这次请求")
+                    .with("stage", stage.name)
+                    .with("provider", stage.provider);
+            }
+            auto result = provider.value()->submit(
+                request, inputs.value().images,
+                std::span<WritableLease>{targets});
             if (!result) return std::move(result).error();
             leases = std::move(result).value();
         } else {
