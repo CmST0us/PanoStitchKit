@@ -25,6 +25,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/eis.cpp
     src/global_rotation.cpp
     src/eis_rotation.cpp
+    src/eis_runtime.cpp
     src/exposure.cpp
     src/exposure_field.cpp
     src/multiband.cpp

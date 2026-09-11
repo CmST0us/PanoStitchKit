@@ -284,6 +284,14 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/eis_stabilizer.cpp": "姿态采样（行时间在 float 上连乘、曝光在 double 上算、"
+                             "相位走整数除法、previous 为空时复制当前组）与时序前置"
+                             "（含 3840×3840 的硬要求）→ "
+                             "plugins/recipes/studio1211/eis_runtime，逐位对照；"
+                             "Studio 视图矩阵的合成同样迁入，但旧的 studioView 是"
+                             "文件私有的，只能经 stabilizer::matrices() 间接触及——"
+                             "**逐位对照够不到它**，目前由性质断言约束（基变换对合、"
+                             "不对易），这是写明的缺口。stabilizer 的状态机待迁",
     "src/oq101_main10_stitcher.cpp": "几何解析（选项 × 素材事实 → 十四个固定尺寸，"
                                     "以及那一串互相咬合的拒绝条件）→ "
                                     "plugins/recipes/studio1211/oq101_configuration，"

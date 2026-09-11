@@ -109,8 +109,8 @@ Quaternion eisQuaternionMultiply(const Quaternion& first,
 // Studio 不检查零长度；调用方须传入有限且非零的四元数。
 Quaternion eisQuaternionInverse(const Quaternion& input) noexcept;
 
-// 复现 EIS quaternionSlerp：先用原始输入计算点积和最短弧，插值权重
-// 降为 float，最后才归一化输出。它与先归一化输入的通用插值并不等价。
+// EIS 的 quaternionSlerp 声明在 `slice_sampling.hpp`（切片采样也用它）。
+// 这里原本留着它的注释而没有声明——注释悬空会让人以为函数漏迁了。
 
 
 // 复现 EIS quaternionToRotation。函数按 Studio 的有效输入约定直接使用
