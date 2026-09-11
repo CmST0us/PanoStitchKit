@@ -15,3 +15,5 @@ add_subdirectory(providers/rockchip-rga)
 # Rockchip MPP：目前是 MPP 紧凑 10 bit 排布的解包，纯函数、不链接 librockchip_mpp，
 # 因此任何机器上都编译、都测试；aarch64 上同时覆盖 NEON 与标量两条路径。
 add_subdirectory(providers/rockchip-mpp)
+# Apple VideoToolbox：解码器只在 Apple 上编真实实现，配置校验到处都编。
+add_subdirectory(providers/apple-video)

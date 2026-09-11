@@ -1152,6 +1152,49 @@ kernel 侧加的是一个 `PanoRectInputs` 结构，而不是两个平行参数�
 等价；只有 AFBC 需要那套换算。这不是覆盖漏洞，是这条规则的作用域——写在这里，免得
 后来的人以为那段代码对两种布局都承重。
 
+### P2 · Apple VideoToolbox 解码器与一次方法上的更正
+
+**VideoToolbox 的 HEVC Main10 解码器**（`platforms/providers/apple-video`）迁了
+**host P010 那一路**。原生 CVPixelBuffer 输出要跟 Metal 的 P010 互操作一起迁，是
+切片边界不是遗漏——写在头文件里。
+
+它刻意与 Rockchip MPP 那个解码器**同一形状**：同样的参数集来源
+（`pano/containers/hevc`）、同样的时间类型（`MediaTime`）、同样的输出缓冲。后者为此
+把自带存储的 P010 帧提升到了 `pano/contracts/p010.hpp` 的 `P010Buffer`——两个平台的
+解码器输出是同一种东西，各写一份只会让它长出两个不兼容的类型。两个平台实现同一份
+契约，这是架构要证明的事情之一。
+
+**码流是现造的**：本机没有素材文件，于是用旧实现的 VideoToolbox **编码器**编八帧
+合成画面当夹具。编码器不是被测对象，用它造数据比依赖外部文件更自足，也顺便保证参数集
+与码流自洽。8 帧、737,280 个分量与旧实现逐位相同。
+
+顺带又踩了一次构建顺序：`enable_language(OBJCXX)` 原本在 `cmake/Library.cmake`，
+而那是 `add_subdirectory(platforms)` **之后**。新 provider 有 `.mm` 源码，于是配置
+直接失败，报的是"CMAKE_OBJCXX_COMPILE_OBJECT 未设置"——与真正的原因毫无关联。已提到
+顶层。这是这轮重构里同一个陷阱的**第三次**（前两次是 FFmpeg 与 Rockchip 的探测）。
+
+契约测试里有一条断言刻意期待失败：合成的 SPS 够
+`parseSpsConfigurationFields` 解析，但不是真参数集，VideoToolbox 会拒绝它。这恰好说清
+一件事——`validateDecoderConfig` 是**必要条件不是充分条件**，它挡住"格式明显不对"，
+挡不住"这份参数集不是真的"。
+
+### 方法上的更正：数 `[FAIL]` 行不是有效的失败判据
+
+反向验证时我一直用"打印了几行 `[FAIL]`"判断变异有没有被抓到。这轮发现它会漏掉两类：
+
+- **崩溃**：把解码输出的两个平面对调，进程 SIGSEGV（退出码 139），stdout 被吞，
+  行数是 0——看起来像"没抓到"，实际是抓得最狠的一种。
+- **早退**：去掉 `CVPixelBufferLockBaseAddress`，平面地址变成空指针，整条路径在进入
+  比较之前就失败了，行数同样是 0，退出码却是 1。
+
+此后一律看**退出码**。这条连同"没能失败的变异首先要怀疑变异本身没发生"一起，是这轮
+反向验证攒下的两条方法约束。
+
+另有一条实测出来的**非承重**项：色度平面若误用亮度的行跨度，一处都不失败。查下来
+两者按构造相等——P010 的亮度一行是 width 个 uint16，色度一行是 width/2 对交错 CbCr，
+也是 width 个 uint16。代码仍各取各的（CVPixelBuffer 并不保证两平面同样对齐），但这
+不是覆盖漏洞，是格式的性质，写在代码里。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

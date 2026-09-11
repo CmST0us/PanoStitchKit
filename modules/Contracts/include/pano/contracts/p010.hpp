@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include "pano/core/result.hpp"
 
@@ -46,6 +47,30 @@ struct P010Image {
     PlaneView chroma;
 
     Status validate() const;
+};
+
+// 自带存储的 P010 帧。
+//
+// 与 `image16.hpp` 的 `Rgba16FloatBuffer` 同一范式：视图不拥有内存，而解码器要
+// 把像素交出去，总得有人持有。放在契约层而不是各个 provider 里——Rockchip MPP
+// 与 Apple VideoToolbox 的解码器输出**是同一种东西**，各写一份只会让"同一种东西"
+// 长出两个不兼容的类型。
+//
+// 两个平面都是紧密排布：luma 为 width×height，chroma 为交错 CbCr、
+// width×(height/2)。行跨度因此恒为 `width * sizeof(uint16_t)`，不单独存——存了
+// 就会有人填一个与实际分配不符的值。
+struct P010Buffer {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::vector<std::uint16_t> luma;
+    std::vector<std::uint16_t> chroma;
+
+    ConstP010Image view() const noexcept {
+        const std::size_t rowStride = std::size_t(width) * sizeof(std::uint16_t);
+        return ConstP010Image{width, height, {luma, rowStride}, {chroma, rowStride}};
+    }
+
+    static Result<P010Buffer> allocate(std::uint32_t width, std::uint32_t height);
 };
 
 }  // namespace pano

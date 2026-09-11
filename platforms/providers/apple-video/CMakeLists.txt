@@ -1,0 +1,43 @@
+# Apple VideoToolbox provider。
+#
+# 配置校验是**与设备无关**的纯函数，因此在任何平台都编译、都测试——"这份参数集
+# 不是 4:2:0 Main10"的答案不该因为换了台机器而不同。解码器本身按平台二选一。
+
+if(APPLE)
+    set(PANO_APPLE_VIDEO_DECODER src/hevc_decoder.mm)
+else()
+    set(PANO_APPLE_VIDEO_DECODER src/hevc_decoder_unavailable.cpp)
+endif()
+
+add_library(pano_provider_apple_video STATIC
+    src/hevc_decoder_validate.cpp
+    ${PANO_APPLE_VIDEO_DECODER}
+)
+add_library(Pano::ProviderAppleVideo ALIAS pano_provider_apple_video)
+
+target_include_directories(pano_provider_apple_video
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(pano_provider_apple_video
+    PUBLIC Pano::Core Pano::Contracts Pano::ContainerHevc)
+if(APPLE)
+    target_link_libraries(pano_provider_apple_video PRIVATE
+        "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox"
+        "-framework CoreFoundation")
+    set_source_files_properties(src/hevc_decoder.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc")
+endif()
+target_compile_features(pano_provider_apple_video PUBLIC cxx_std_20)
+set_target_properties(pano_provider_apple_video PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_provider_apple_video tests/test_decoder_config.cpp)
+    target_link_libraries(pano_test_provider_apple_video
+        PRIVATE Pano::ProviderAppleVideo)
+    set_target_properties(pano_test_provider_apple_video PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.apple.video_decoder
+        COMMAND pano_test_provider_apple_video)
+    set_tests_properties(provider.apple.video_decoder PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+endif()

@@ -5,7 +5,8 @@ set(PANOSTITCHKIT_COREML_SOURCE src/pis_flow_ai_coreml_portable.cpp src/high_pre
 set(PANOSTITCHKIT_VIDEO_CODEC_SOURCE src/video_toolbox_codec_stub.cpp)
 set(PANOSTITCHKIT_METAL_P010_SOURCE src/metal_p010_stub.cpp)
 if(APPLE)
-    enable_language(OBJCXX)
+    # OBJCXX 已在顶层 add_subdirectory(platforms) 之前启用（见 CMakeLists.txt）。
+    # 这里保留条件块的其余部分。
     set(PANOSTITCHKIT_AI_RESAMPLE_SOURCE src/pis_flow_ai_warp.mm
         src/pis_flow_ai_resample.mm)
     set(PANOSTITCHKIT_AI_TEMPORAL_SOURCE src/pis_flow_ai_temporal.mm)
