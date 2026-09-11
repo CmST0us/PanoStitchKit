@@ -69,8 +69,21 @@ if(APPLE)
     psk_test(high_precision_flow_model cpp)
     psk_test(high_precision_pipeline cpp)
     psk_test(high_precision_post_models cpp)
+    # 迁进来的 HighPrecision 推理与被替换的流水线逐位对照。只在 Apple 上——
+    # 那三套包是 Core ML 的，非 Apple 上新的那边如实报告不可用。
+    psk_test(migration_high_precision_inference cpp
+        Pano::RecipeHighPrecision Pano::Runtime Pano::Platform
+        Pano::HostProvider Pano::Testing)
+    set_tests_properties(sdk.migration_high_precision_inference PROPERTIES
+        LABELS "migration" TIMEOUT 1800)
     psk_test(metal_p010 mm)
     psk_test(pis_flow_ai_coreml cpp)
+    # 迁进来的 ordinary AI 推理（Core ML）与被替换的那份逐位对照，顺带给 D-7
+    # 一个判据：Core ML 跑的是 .rknn 转换**之前**的那个模型。
+    psk_test(migration_coreml_inference cpp Pano::RecipeStudio1211
+        Pano::HostProvider)
+    set_tests_properties(sdk.migration_coreml_inference PROPERTIES
+        LABELS "migration" TIMEOUT 900)
     psk_test(pis_flow_ai_estimator cpp)
     psk_test(pis_flow_ai_pipeline cpp)
     psk_test(pis_flow_ai_resample cpp)

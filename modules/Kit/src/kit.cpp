@@ -53,6 +53,80 @@ PanoramaSession::PanoramaSession(
         decodes_ = true;
         decoderProvider_ = plan_.stages().front().provider;
     }
+    // 输出端同理：最后一个 stage 是编码时，这个会话交出的是**编码样本**。
+    if (!plan_.stages().empty() &&
+        plan_.stages().back().capability == capabilities::videoEncoding) {
+        encodes_ = true;
+        encoderProvider_ = plan_.stages().back().provider;
+    }
+}
+
+Status PanoramaSession::openEncoder(VideoEncoderRequest request) {
+    if (!encodes_) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个计划不以编码结束，不需要编码器");
+    }
+    if (encoder_ != nullptr) {
+        // 重复开一次会把上一次的在途重排序状态丢掉而不报错。
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个会话已经开过编码器了");
+    }
+    // 按**名字**取工厂，理由与解码那边、与执行器都相同。
+    auto factory =
+        registry_->acquireNamed<VideoEncoderFactory>(encoderProvider_);
+    if (!factory) return std::move(factory).error();
+    auto encoder = factory.value()->open(request);
+    if (!encoder) return std::move(encoder).error();
+    encoder_ = std::move(encoder).value();
+    return success();
+}
+
+Result<std::optional<EncodedSample>> PanoramaSession::tryReceiveSample() {
+    if (!encodes_) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个计划不以编码结束；请取已拼好的帧");
+    }
+    if (encoder_ == nullptr) {
+        return makeError(domain::kit, ErrorCode::notReady,
+                         "还没有开编码器");
+    }
+
+    // 先看编码器手里有没有攒好的。**不要每次都先塞一帧**：那会让重排序窗口
+    // 无界增长，而背压就成了谎话。
+    const auto poll = [this]() -> Result<std::optional<EncodedSample>> {
+        EncodedSample sample;
+        auto outcome = encoder_->receive(&sample);
+        if (!outcome) return std::move(outcome).error();
+        if (outcome.value() == ReceiveOutcome::produced) {
+            return std::optional<EncodedSample>{std::move(sample)};
+        }
+        return std::optional<EncodedSample>{};
+    };
+    auto pending = poll();
+    if (!pending) return pending;
+    if (pending.value()) return pending;
+    if (encoderDrained_) return std::optional<EncodedSample>{};
+
+    // 手里没有，就跑一帧喂给它。
+    auto produced = runFrame();
+    if (!produced) return std::move(produced).error();
+    if (!produced.value()) return std::optional<EncodedSample>{};
+
+    // **时间随帧走。** 编码器拿不到呈现时间只能按提交顺序编号，那在丢帧或
+    // 变帧率时立刻就错——`TimedPicture` 就是为这一条存在的。
+    TimedPicture picture;
+    picture.image = produced.value()->outputs.front();
+    picture.presentationTime = produced.value()->presentationTime;
+    picture.duration = produced.value()->duration;
+    auto submitted = encoder_->submit(std::move(picture));
+    if (!submitted) return std::move(submitted).error();
+    if (submitted.value() == SubmitOutcome::wouldBlock) {
+        // 编码器满了。这一帧**没有被接收**，所以不能当它已经处理过——
+        // 但它已经跑过了，丢掉就是白跑。留在待发布队列的头部。
+        pendingPicture_ = std::move(produced.value());
+        return std::optional<EncodedSample>{};
+    }
+    return poll();
 }
 
 Status PanoramaSession::openDecoder(CameraID camera,
@@ -140,6 +214,8 @@ Status PanoramaSession::submit(CameraID camera, EncodedSample sample) {
         CameraObservation observation;
         observation.camera = camera;
         observation.presentationTime = picture.presentationTime;
+        // 时长跟着帧走。解码器给了它，观测一度把它丢掉。
+        observation.duration = picture.duration;
         observation.image = std::move(picture.image);
         if (Status accepted = submit(std::move(observation)); !accepted) {
             return accepted;
@@ -190,6 +266,20 @@ Status PanoramaSession::submit(CameraObservation observation) {
 }
 
 Result<std::optional<FrameResult>> PanoramaSession::tryReceive() {
+    if (encodes_) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个计划以编码结束；请取编码样本");
+    }
+    return runFrame();
+}
+
+Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
+    // 上一次跑完但编码器当时满了的那一帧优先。
+    if (pendingPicture_.has_value()) {
+        std::optional<FrameResult> held = std::move(pendingPicture_);
+        pendingPicture_.reset();
+        return held;
+    }
     if (ready_.empty()) return std::optional<FrameResult>{};
 
     FrameSet frames = std::move(ready_.front());
@@ -216,6 +306,12 @@ Result<std::optional<FrameResult>> PanoramaSession::tryReceive() {
     result.frame = frames.id();
     result.outputs = std::move(outputs).value();
     result.output = result.outputs.front();
+    // **时间取自配好对的观测。** 帧的时间就是这一刻两眼共同的呈现时间；
+    // 用第一路是对的，因为 `FrameJoiner` 正是按时间配对的。
+    if (!frames.observations().empty()) {
+        result.presentationTime = frames.observations().front().presentationTime;
+        result.duration = frames.observations().front().duration;
+    }
     return std::optional<FrameResult>{std::move(result)};
 }
 
@@ -231,10 +327,44 @@ Status PanoramaSession::finish() {
     Status draining = coordinator_.beginDrain();
     if (!draining) return draining;
     // 仍有已接收未发布的帧时，排空没有真正完成。
-    while (!ready_.empty()) {
-        auto received = tryReceive();
-        if (!received) return Status{std::move(received).error()};
-        if (!received.value()) break;
+    // 仍有已接收未发布的帧时，排空没有真正完成。两个取口各走自己的那条：
+    // 以编码结束的计划要把编码器也排空，否则重排序窗口里的最后几帧会丢。
+    if (encodes_) {
+        if (encoder_ != nullptr) {
+            // **手里还有帧就不能收工。** 编码器可能这一刻满着（重排序窗口
+            // 占满），那时 `tryReceiveSample()` 给的是 nullopt 而帧还留在
+            // `pendingPicture_` 里——就此 break 那一帧就丢了，而丢帧不会报错。
+            //
+            // 但也不能无限等：一个永远不收帧的编码器是坏的，而一个不会结束的
+            // 循环比一个错误更糟。所以给它一个与剩余帧数成比例的余量，用完就
+            // 如实报告。
+            std::size_t budget = ready_.size() + 16U;
+            while (!ready_.empty() || pendingPicture_.has_value()) {
+                auto sample = tryReceiveSample();
+                if (!sample) return Status{std::move(sample).error()};
+                if (sample.value()) continue;
+                if (budget-- == 0U) {
+                    return makeError(domain::kit, ErrorCode::notReady,
+                                     "编码器始终不接收剩下的帧，排空无法完成");
+                }
+            }
+            if (Status drainedEncoder = encoder_->drain(); !drainedEncoder) {
+                return drainedEncoder;
+            }
+            encoderDrained_ = true;
+            // 排空之后把重排序窗口里剩下的样本取干净。
+            while (true) {
+                auto sample = tryReceiveSample();
+                if (!sample) return Status{std::move(sample).error()};
+                if (!sample.value()) break;
+            }
+        }
+    } else {
+        while (!ready_.empty() || pendingPicture_.has_value()) {
+            auto received = tryReceive();
+            if (!received) return Status{std::move(received).error()};
+            if (!received.value()) break;
+        }
     }
     Status drained = services_->executor().drain();
     if (!drained) return drained;

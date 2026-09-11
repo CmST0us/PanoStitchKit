@@ -6,6 +6,8 @@
 
 add_library(pano_recipe_highprecision STATIC
     src/compute.cpp
+    src/inference.cpp
+    src/models.cpp
     src/prepare.cpp
     src/temporal.cpp
     src/tensor.cpp
@@ -15,7 +17,8 @@ add_library(Pano::RecipeHighPrecision ALIAS pano_recipe_highprecision)
 target_include_directories(pano_recipe_highprecision
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_recipe_highprecision
-    PUBLIC Pano::Core Pano::Contracts Pano::HostProvider Pano::Runtime)
+    PUBLIC Pano::Core Pano::Contracts Pano::HostProvider Pano::Runtime
+           Pano::ProviderAppleCoreMl Pano::CameraDji)
 target_compile_features(pano_recipe_highprecision PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_highprecision PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)

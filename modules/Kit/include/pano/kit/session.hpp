@@ -49,6 +49,13 @@ struct FrameResult {
     FrameID frame;
     ImageSurface output;
     std::vector<ImageSurface> outputs;
+    // 这一帧的呈现时间与时长，取自配好对的观测。
+    //
+    // **不是便利字段**：计划以编码结束时，编码器拿不到它只能按提交顺序编号，
+    // 而那在丢帧或变帧率时立刻就错。它与 `DecodedPicture` 要解决的是同一个洞，
+    // 只是在输出端。
+    MediaTime presentationTime;
+    MediaTime duration;
 };
 
 // 有序的单生产者会话。
@@ -97,8 +104,33 @@ public:
     // 解码器满载时返回 wouldBlock——那是背压信号，调用方等 credit 后重试。
     Status submit(CameraID camera, EncodedSample sample);
 
+    // 这个会话的输出是**编码样本**吗。
+    //
+    // 与 `decodesInput()` 对称，由已冻结的计划决定：最后一个 stage 是
+    // `videoEncoding` 时为真。不是两套并行的 API，是同一个会话的两种合法形态，
+    // 由计划挑——会话构造时就能把错的那一口关掉。
+    bool encodesOutput() const noexcept { return encodes_; }
+
+    // 开输出编码器。**只在 `encodesOutput()` 为真时有效。**
+    //
+    // 与解码那边不同的是**只有一个**：输出是一条流。编码器持有这一路的分辨率、
+    // 码率控制状态与重排序缓冲，所以重复开一次会把在途状态丢掉而不报错——
+    // 要换参数就换会话。
+    Status openEncoder(VideoEncoderRequest request);
+
     // 取一帧已完成的结果。尚未就绪时返回 nullopt。
+    //
+    // **只在 `encodesOutput()` 为假时有效。** 计划以编码结束时，调用方该取的是
+    // 编码样本；取已拼好的帧会绕过计划里的编码 stage，而策略（禁用、偏好、
+    // 拒绝主机搬运）恰恰只管得着计划里的东西。
     Result<std::optional<FrameResult>> tryReceive();
+
+    // 取一个编码样本。**只在 `encodesOutput()` 为真时有效。**
+    //
+    // 它会在需要时先跑一帧：编码器要有输入才有输出。尚未就绪时返回 nullopt，
+    // 那可能是"还没有配好对的帧"，也可能是"编码器还在攒重排序窗口"——两者对
+    // 调用方是同一件事：等 credit 后再来。
+    Result<std::optional<EncodedSample>> tryReceiveSample();
 
     // 输入结束：停止预取，排空在途，然后进入 completed。
     Status finish();
@@ -130,8 +162,23 @@ private:
     // 每路已经宣告过的格式。**第一次 formatChanged 是初次宣告，不是变化**
     // ——解码器在交出第一帧之前必然报一次，那时它才第一次知道格式。
     std::map<CameraID, ImageDescriptor> announcedFormats_;
+    // 计划是不是以编码结束。构造时定下，之后不变。
+    bool encodes_ = false;
+    // 计划里那个编码 stage 选中的 provider 名。
+    std::string encoderProvider_;
+    // 输出编码器。只有一个——输出是一条流。
+    std::unique_ptr<VideoEncoding> encoder_;
+    // 已经排空过编码器了。排空之后不再接受新帧。
+    bool encoderDrained_ = false;
     // 已配对但尚未提交给执行器的帧。
     std::vector<FrameSet> ready_;
+    // 已经跑完但编码器当时满了的那一帧。**留着它**：丢掉就是白跑一整帧，
+    // 而重跑会让有跨帧状态的 provider 多走一次历史。
+    std::optional<FrameResult> pendingPicture_;
+
+    // 跑一帧并提交给协调器。两个取口共用它——各写一份的话"跑一帧"这件事会有
+    // 两处可以分叉的实现。
+    Result<std::optional<FrameResult>> runFrame();
 };
 
 // 已解析并冻结的计划。它已经完成能力协商与预算预留，因此创建会话不会

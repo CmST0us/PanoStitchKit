@@ -141,6 +141,98 @@ private:
     std::size_t opened_ = 0;
 };
 
+// 编码替身：收一帧、还一个样本。
+//
+// 它不编码——这个文件钉的是**会话的两条输出口由计划决定**，以及"时间不能在中途
+// 丢掉"。背压同样来自输入侧：真实的编码器在重排序窗口占满时会拒收新帧，即使
+// 输出已经取空。
+class EchoEncoder : public VideoEncoding {
+public:
+    static constexpr std::size_t kInputSlots = 2;
+
+    Result<SubmitOutcome> submit(TimedPicture picture) override {
+        // **每第三次拒收一次。**
+        //
+        // 真实的编码器会在重排序窗口占满时**暂时**拒收，取走几个样本之后又能
+        // 收。会话在那一刻必须留住已经跑过的那一帧——丢掉是白跑一整帧，重跑会
+        // 让有跨帧状态的 provider 多走一次历史。写成"只有 drain 才归还槽位"
+        // 的话（解码替身是那样）这条路会死等，而那验的是另一件事。
+        if (++attempts_ % 3U == 0U) return SubmitOutcome::wouldBlock;
+        // **时间原样留下。** 编码器拿不到呈现时间就只能按提交顺序编号，
+        // 而那在丢帧或变帧率时立刻就错——这个替身把它记下来，让那件事可观测。
+        queued_.push_back(picture.presentationTime);
+        durations_.push_back(picture.duration);
+        ++accepted_;
+        return SubmitOutcome::accepted;
+    }
+    Result<ReceiveOutcome> receive(EncodedSample* output) override {
+        if (output == nullptr) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "receive 需要一个可写的目标");
+        }
+        if (queued_.empty()) {
+            return drained_ ? ReceiveOutcome::endOfStream
+                            : ReceiveOutcome::notReady;
+        }
+        // 非空的字节：空样本会让"取到了一个样本"与"什么都没取到"分不开。
+        output->data = std::vector<std::uint8_t>{1, 2, 3};
+        output->presentationTime = queued_.front();
+        output->duration = durations_.front();
+        output->keyframe = delivered_ == 0U;
+        if (output->keyframe) {
+            // 同步帧上带配置，非同步帧上**根本没有**。
+            output->decoderConfiguration = std::vector<std::uint8_t>{9, 9};
+        }
+        queued_.erase(queued_.begin());
+        durations_.erase(durations_.begin());
+        ++delivered_;
+        return ReceiveOutcome::produced;
+    }
+    Status drain() override {
+        drained_ = true;
+        return success();
+    }
+    Result<ImageDescriptor> acceptedInputFormat() const override {
+        return makeTestImage(128, 64);
+    }
+
+    std::size_t acceptedCount() const noexcept { return accepted_; }
+    std::size_t deliveredCount() const noexcept { return delivered_; }
+
+private:
+    std::vector<MediaTime> queued_;
+    std::vector<MediaTime> durations_;
+    std::size_t attempts_ = 0;
+    std::size_t accepted_ = 0;
+    std::size_t delivered_ = 0;
+    bool drained_ = false;
+};
+
+class EchoEncoderFactory : public VideoEncoderFactory {
+public:
+    bool supports(const VideoEncoderRequest& request) const override {
+        return request.codec == "test.echo";
+    }
+    Result<std::unique_ptr<VideoEncoding>> open(
+        const VideoEncoderRequest& request) override {
+        if (!supports(request)) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "这个替身只认 test.echo");
+        }
+        ++opened_;
+        auto encoder = new EchoEncoder{};
+        last_ = encoder;
+        return std::unique_ptr<VideoEncoding>{encoder};
+    }
+    std::size_t openedCount() const noexcept { return opened_; }
+    // 最近开出来的那一个。**只用于断言，不持有所有权**——会话持有它。
+    EchoEncoder* last() const noexcept { return last_; }
+
+private:
+    std::size_t opened_ = 0;
+    EchoEncoder* last_ = nullptr;
+};
+
 // 两张输出的 kernel 派发替身。用它把"多输出的结果要完整交出去"钉住——
 // 固定功能 2D 是单输出的，光靠它验不了。
 class TwoOutputCompute : public ComputeProviding {
@@ -167,6 +259,7 @@ struct Fixture {
     DeviceCatalog catalog;
     ProviderRegistry registry;
     std::shared_ptr<EchoDecoderFactory> decoderFactory;
+    std::shared_ptr<EchoEncoderFactory> encoderFactory;
     FakeInterop interop;
     std::shared_ptr<FakeResourcePool> pool;
     std::shared_ptr<FakeDeviceServices> services;
@@ -185,6 +278,9 @@ struct Fixture {
         decoderFactory = std::make_shared<EchoDecoderFactory>();
         (void)registry.add<VideoDecoderFactory>("fake.decode", kDevice,
                                                 decoderFactory);
+        encoderFactory = std::make_shared<EchoEncoderFactory>();
+        (void)registry.add<VideoEncoderFactory>("fake.encode", kDevice,
+                                                encoderFactory);
         pool = FakeResourcePool::make(kDeviceShared,
                                       Access::deviceRead | Access::deviceWrite);
         services = std::make_shared<FakeDeviceServices>(pool, budgetBytes, 4);
@@ -594,6 +690,153 @@ void testTheInputMouthIsChosenByThePlan() {
     }
 }
 
+// 输出口同理：计划以编码结束时交出的是**编码样本**，不是拼好的帧。
+//
+// 这是 §7 的 0.5 的另一半。与输入口一样，它不是两套并行的 API：走错口拿到的是
+// 一条说得清的错误，而不是一份绕过了计划里编码 stage 的输出——策略（禁用、偏好、
+// 拒绝主机搬运）恰恰只管得着计划里的东西。
+void testTheOutputMouthIsChosenByThePlan() {
+    Fixture fixture;
+    Context context = fixture.makeContext();
+
+    // 一、不含编码 stage 的计划：交出帧，拒绝取样本。
+    {
+        auto prepared =
+            context.prepare(makeAsset(), makeComposition(), makeGraph());
+        CHECK(prepared.hasValue());
+        if (!prepared) return;
+        auto session = prepared.value().makeFrameSession();
+        if (!session) return;
+        PanoramaSession& active = *session.value();
+        CHECK(!active.encodesOutput());
+        VideoEncoderRequest request;
+        request.codec = "test.echo";
+        request.input = makeTestImage(128, 64);
+        CHECK(!active.openEncoder(request));
+        auto wrongMouth = active.tryReceiveSample();
+        CHECK(!wrongMouth);
+        if (!wrongMouth) {
+            CHECK(wrongMouth.error().code() == ErrorCode::invalidArgument);
+        }
+    }
+
+    // 二、以编码结束的计划。
+    {
+        StageGraph graph;
+        StageRequirement render;
+        render.stage = StageID{1};
+        render.name = "render";
+        render.capability = capabilities::imageProcessing;
+        render.output = makeTestImage(128, 64);
+        ImageOperationRequest probe;
+        probe.operation = ImageOperation::copy;
+        probe.source = makeTestImage(128, 64);
+        render.imageProbe = probe;
+        graph.stages.push_back(render);
+        StageRequirement encode;
+        encode.stage = StageID{2};
+        encode.name = "encode";
+        encode.capability = capabilities::videoEncoding;
+        encode.output = makeTestImage(128, 64);
+        graph.stages.push_back(encode);
+
+        auto prepared = context.prepare(makeAsset(), makeComposition(), graph);
+        CHECK(prepared.hasValue());
+        if (!prepared) return;
+        auto session = prepared.value().makeFrameSession();
+        if (!session) return;
+        PanoramaSession& active = *session.value();
+        CHECK(active.encodesOutput());
+        // 拼好的帧这条口是关着的。
+        CHECK(!active.tryReceive());
+
+        // **没开编码器就取样本要失败。** 会话不替调用方猜码率与 GOP。
+        auto unopened = active.tryReceiveSample();
+        CHECK(!unopened);
+        if (!unopened) CHECK(unopened.error().code() == ErrorCode::notReady);
+
+        VideoEncoderRequest wrong;
+        wrong.codec = "test.unknown";
+        wrong.input = makeTestImage(128, 64);
+        CHECK(!active.openEncoder(wrong));
+
+        VideoEncoderRequest request;
+        request.codec = "test.echo";
+        request.input = makeTestImage(128, 64);
+        CHECK(active.openEncoder(request).hasValue());
+        // 重复开会把在途的重排序状态丢掉而不报错。
+        CHECK(!active.openEncoder(request));
+        CHECK(fixture.encoderFactory->openedCount() == 1);
+
+        CHECK(active.bindStage(StageID{1}, std::make_shared<CopyBinding>())
+                  .hasValue());
+
+        // 还没有配好对的帧时，取样本给的是 nullopt，不是错误。
+        auto idle = active.tryReceiveSample();
+        CHECK(idle.hasValue());
+        if (idle) CHECK(!idle.value());
+
+        // 一帧进、一个样本出。
+        const MediaTime expected =
+            MediaTime::makeUnchecked(2, 90000, clocks::presentation);
+        CHECK(active.submit(observation(kLeft, 2)).hasValue());
+        CHECK(active.submit(observation(kRight, 2)).hasValue());
+        auto sample = active.tryReceiveSample();
+        CHECK(sample.hasValue());
+        if (sample && sample.value()) {
+            CHECK(!sample.value()->data.empty());
+            // **时间没在中途丢掉。** MediaTime 没有 operator==：不同时基的
+            // 相等要先换算，而换算可能失败，所以比较是一个可失败的操作。
+            auto same = equals(sample.value()->presentationTime, expected);
+            CHECK(same.hasValue());
+            if (same) CHECK(same.value());
+            // 第一个样本是同步帧，同步帧上带配置。
+            CHECK(sample.value()->keyframe);
+            CHECK(sample.value()->decoderConfiguration.has_value());
+        } else {
+            CHECK(false);
+        }
+        CHECK(active.committedCount() == 1);
+
+        // ---- 背压：编码器满了时那一帧不能被丢掉 ----
+        //
+        // 替身每第三次提交拒收一次。被拒的那一帧**已经跑过了**：丢掉是白跑
+        // 一整帧，重跑会让有跨帧状态的 provider 多走一次历史。所以下面断言
+        // 接收数与交付数相等——既不能丢，也不能把同一帧交两次。
+        for (int index = 3; index <= 5; ++index) {
+            CHECK(active.submit(observation(kLeft, index)).hasValue());
+            CHECK(active.submit(observation(kRight, index)).hasValue());
+        }
+        std::size_t collected = 0;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            auto next = active.tryReceiveSample();
+            CHECK(next.hasValue());
+            if (!next) break;
+            if (next.value()) ++collected;
+        }
+        // 攒下来的帧数与编码器接收的数量必须对得上：会话不能在背压时把帧
+        // 悄悄丢掉，也不能把同一帧交两次。
+        CHECK(fixture.encoderFactory->last() != nullptr);
+        if (fixture.encoderFactory->last() != nullptr) {
+            CHECK(fixture.encoderFactory->last()->acceptedCount() ==
+                  fixture.encoderFactory->last()->deliveredCount());
+        }
+        CHECK(collected >= 1U);
+
+        // ---- finish 要把编码器也排空 ----
+        //
+        // 不排空的话重排序窗口里的最后几帧会丢，而那不会报错。
+        CHECK(active.finish().hasValue());
+        CHECK(active.state() == SessionState::completed);
+        if (fixture.encoderFactory->last() != nullptr) {
+            CHECK(fixture.encoderFactory->last()->deliveredCount() ==
+                  fixture.encoderFactory->last()->acceptedCount());
+            // 四帧全都被交过。少一帧说明排空漏了重排序窗口。
+            CHECK(fixture.encoderFactory->last()->acceptedCount() == 4U);
+        }
+    }
+}
+
 void testUnboundSessionCannotProduceAFrame() {
     Fixture fixture;
     Context context = fixture.makeContext();
@@ -671,14 +914,18 @@ void testDeviceLossStopsTheSession() {
 
 void testPrepareExplainsMissingCapability() {
     Fixture fixture;
-    // 计划需要编码能力，但没有注册任何编码器。
+    // 计划需要**推理**能力，但没有注册任何推理 provider。
+    //
+    // 这里原先用的是编码能力。夹具后来注册了一个编码工厂（输出口那半的用例
+    // 要它），于是这条"缺能力"就不再缺了——而它照样会通过，因为 prepare 失败
+    // 的原因换成了别的。用一个夹具里确实没有的能力，这条才验的是它要验的事。
     StageGraph graph = makeGraph();
-    StageRequirement encode;
-    encode.stage = StageID{2};
-    encode.name = "encode";
-    encode.capability = capabilities::videoEncoding;
-    encode.output = makeTestImage(128, 64);
-    graph.stages.push_back(encode);
+    StageRequirement infer;
+    infer.stage = StageID{2};
+    infer.name = "infer";
+    infer.capability = capabilities::inferenceProviding;
+    infer.output = makeTestImage(128, 64);
+    graph.stages.push_back(infer);
 
     Context context = fixture.makeContext();
     auto prepared = context.prepare(makeAsset(), makeComposition(), graph);
@@ -689,7 +936,7 @@ void testPrepareExplainsMissingCapability() {
     if (!failure.report.missing.empty()) {
         CHECK(failure.report.missing.front().stage == StageID{2});
         CHECK(failure.report.missing.front().capability ==
-              capabilities::videoEncoding);
+              capabilities::inferenceProviding);
     }
 }
 
@@ -721,6 +968,7 @@ int main() {
     testEndToEndMinimalLoop();
     testMissingEyeAtEndOfStreamFails();
     testTheInputMouthIsChosenByThePlan();
+    testTheOutputMouthIsChosenByThePlan();
     testMultipleOutputsReachTheCaller();
     testImageStageShapeIsEnforced();
     testUnboundSessionCannotProduceAFrame();
