@@ -303,7 +303,9 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "studio_dispatch，38880 组几何穷举逐位相同；光流对齐的拼接"
                        "编排（seam 入口与从鱼眼原图的全程入口，含 seam 带的截取与"
                        "回填）→ flow_stitch，融合模式的路由 blendWarpedByMode 落在"
-                       "stitch。AI 光流那一族与顶层的 Studio 分派待迁",
+                       "stitch；AI 光流那一族（core/cap 的两级舍入、动态接缝的两次"
+                       "坐标搬运、cap 的固定回填方向）→ ai_stitch。只剩顶层的 "
+                       "Studio 分派待迁",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
                         "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
                         "platforms/providers/metal/kernels/p010_convert；"
