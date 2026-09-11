@@ -364,6 +364,17 @@ Status panoRect(MetalContext& context, MetalResourceCache& cache,
 
 #else
 
+Status PanoRectResources::validate() const {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
+Status encodePanoRectInto(MetalContext&, const PanoRectResources&,
+                          const PanoRectGeometry&) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
 Result<PanoRectTargets> encodePanoRect(MetalContext&, MetalResourceCache&,
                                        const WarpMeshView&, const WarpMaskPair&,
                                        const PanoRectGeometry&, void*, void*,
