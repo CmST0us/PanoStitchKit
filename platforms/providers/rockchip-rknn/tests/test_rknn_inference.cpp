@@ -62,9 +62,14 @@ ImageDescriptor flow(std::uint32_t width, std::uint32_t height) {
     return descriptor;
 }
 
-// 竖条纹，整体横移 shift 像素。两张之间只差一个平移，所以模型该给出的是一个
-// 方向明确的流场——**不是**噪声。opaque=false 时把 alpha 压到阈值以下，用来
-// 检验 alpha 门控是不是真的承重。
+// 非周期的平滑纹理，整体横移 shift 像素。
+//
+// **不用竖条纹。** 周期图案平移半个周期之后对应关系是多义的（孔径问题），
+// 模型给出的会是噪声而不是一个方向明确的流场——第一版正是这么写的，于是
+// "有位移"与"两张相同"的流场量级几乎一样，看起来像是代码错了。这里用三个
+// 不可公度的正弦叠加，在 960 像素内不重复，横向梯度处处非零。
+//
+// opaque=false 时把 alpha 压到阈值以下，用来检验 alpha 门控是不是真的承重。
 Result<ImageSurface> makeStripes(const std::shared_ptr<HostResourcePool>& pool,
                                  HostResourceAccess& access,
                                  const ImageDescriptor& descriptor,
@@ -80,13 +85,18 @@ Result<ImageSurface> makeStripes(const std::shared_ptr<HostResourcePool>& pool,
         std::uint8_t* row = plane.value().data +
             static_cast<std::size_t>(y) * plane.value().rowStride;
         for (std::uint32_t x = 0; x < descriptor.width; ++x) {
-            const std::uint32_t at = x + shift;
-            const std::uint8_t value =
-                static_cast<std::uint8_t>(((at / 16U) % 2U) ? 220 : 35);
-            row[x * 4U + 0U] = value;
-            row[x * 4U + 1U] =
-                static_cast<std::uint8_t>((value + y * 2U) & 0xFFU);
-            row[x * 4U + 2U] = static_cast<std::uint8_t>(255U - value);
+            const double u = static_cast<double>(x + shift);
+            const double v = static_cast<double>(y);
+            const double base = 128.0 + 60.0 * std::sin(u * 0.0131) +
+                40.0 * std::sin(v * 0.071 + u * 0.0053) +
+                50.0 * std::sin(u * 0.0031 + 1.7);
+            const auto clamp = [](double value) {
+                return static_cast<std::uint8_t>(
+                    value < 0.0 ? 0.0 : (value > 255.0 ? 255.0 : value));
+            };
+            row[x * 4U + 0U] = clamp(base);
+            row[x * 4U + 1U] = clamp(base * 0.8 + 30.0);
+            row[x * 4U + 2U] = clamp(255.0 - base);
             row[x * 4U + 3U] = opaque ? 255U : 0U;
         }
     }
@@ -147,6 +157,17 @@ bool anyNonZero(const std::vector<float>& values) {
         if (value != 0.0F) return true;
     }
     return false;
+}
+
+// 交错 rg 面里某一个分量的平均绝对值。
+double meanAbsComponent(const std::vector<float>& flow, std::size_t component) {
+    double total = 0.0;
+    std::size_t count = 0;
+    for (std::size_t at = component; at < flow.size(); at += 2U) {
+        total += std::fabs(static_cast<double>(flow[at]));
+        ++count;
+    }
+    return count == 0U ? 0.0 : total / static_cast<double>(count);
 }
 
 }  // namespace
@@ -300,6 +321,27 @@ int main() {
         if (!std::isfinite(value)) {
             check(false, "流场里出现了非有限值");
             break;
+        }
+    }
+
+    // **两路输入不能接到同一块。** 喂两张完全相同的图，结果必须与一张有位移时
+    // 不同——两路都读同一个缓冲时这两次会给出完全一样的流场。
+    //
+    // 这里刻意**不**断言"静止时流场接近零"或"横移给出以 x 为主的流场"。那两条
+    // 听起来像物理常识，但它们是对**模型行为**的断言，而这个用例手里没有模型的
+    // 预言器——第一版写了这两条，量级确实对不上（|x|=0.04 而 |y|=0.13），却无法
+    // 判断是转置写错了还是模型对合成纹理本来就不这么反应。真正的预言器是同一
+    // 份权重的 CPU 复刻，那条对照在 `tests/test_migration_rknn_inference.cpp`。
+    {
+        auto still = runOnce(inference, pool, reader, request, first.value(),
+                             first.value());
+        check(bool(still), "两张相同的输入也能跑完");
+        if (still) {
+            std::printf("  |x| 均值：有位移 %.4f，两张相同 %.4f\n",
+                        meanAbsComponent(flows.value().first, 0U),
+                        meanAbsComponent(still.value().first, 0U));
+            check(still.value().first != flows.value().first,
+                  "第二路输入确实参与了推理：换掉它结果就变了");
         }
     }
 

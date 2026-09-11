@@ -169,6 +169,14 @@ psk_test(migration_highprecision_prepare cpp Pano::RecipeHighPrecision)
 set_tests_properties(sdk.migration_highprecision_prepare PROPERTIES LABELS "migration")
 psk_test(migration_highprecision_tensor cpp Pano::RecipeHighPrecision)
 set_tests_properties(sdk.migration_highprecision_tensor PROPERTIES LABELS "migration")
+# RKNN 与同一份权重的 CPU 复刻对照。没有 NPU 的机器上跳过——它要的不是"能不能
+# 编译"，而是"这块 NPU 上跑出来的东西与复刻一致"。
+psk_test(migration_rknn_inference cpp Pano::RecipeStudio1211 Pano::ProviderRockchipRknn Pano::HostProvider)
+set_tests_properties(sdk.migration_rknn_inference PROPERTIES LABELS "migration")
+if(EXISTS "${PANOSTITCHKIT_RKNN_TEST_MODEL}")
+    target_compile_definitions(psk_test_migration_rknn_inference PRIVATE
+        "PANO_RKNN_TEST_MODEL=\"${PANOSTITCHKIT_RKNN_TEST_MODEL}\"")
+endif()
 psk_test(migration_cpst_alpha_heights cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_cpst_alpha_heights PROPERTIES LABELS "migration")
 psk_test(migration_compensation_prepare cpp Pano::HostProvider)
