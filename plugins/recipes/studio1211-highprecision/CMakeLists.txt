@@ -5,6 +5,7 @@
 # 所以它不链 `Pano::RecipeStudio1211`——真要链上了，那句话就不成立了。
 
 add_library(pano_recipe_highprecision STATIC
+    src/prepare.cpp
     src/tensor.cpp
 )
 add_library(Pano::RecipeHighPrecision ALIAS pano_recipe_highprecision)
