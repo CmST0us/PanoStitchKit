@@ -1,0 +1,38 @@
+# OpenGL ES provider。
+#
+# 只在有 GPU 栈的部署里真正可用，但**在所有平台都能编译**：EGL 与 GLES 全部
+# 走 dlopen，公开头文件不引入任何 Khronos 头。这让"这台机器上没有 GLES"
+# 成为一个可以返回的结果，而不是配置期找不到头文件——与 Metal provider 同一
+# 条规则。
+#
+# 手写的类型/常量/函数签名由 src/gl_conformance.cpp 在有真实头文件的平台上
+# 用 static_assert 锁住；该 TU 只取类型，不链接 libEGL / libGLESv2。
+
+add_library(pano_provider_gles STATIC
+    src/context.cpp
+    src/gl_api.cpp
+    src/gl_conformance.cpp
+)
+add_library(Pano::ProviderGles ALIAS pano_provider_gles)
+
+target_include_directories(pano_provider_gles
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(pano_provider_gles PUBLIC Pano::Core Pano::Contracts)
+target_compile_features(pano_provider_gles PUBLIC cxx_std_20)
+set_target_properties(pano_provider_gles PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+if(NOT WIN32)
+    # dlopen 在 glibc 2.34 之前在 libdl 里。
+    target_link_libraries(pano_provider_gles PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_provider_gles tests/test_context.cpp)
+    target_link_libraries(pano_test_provider_gles PRIVATE Pano::ProviderGles)
+    set_target_properties(pano_test_provider_gles PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.gles.context COMMAND pano_test_provider_gles)
+    # 没有 GPU 栈时用例返回 77 表示跳过，而不是失败——"没有 GLES"是合法结果。
+    set_tests_properties(provider.gles.context PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+endif()
