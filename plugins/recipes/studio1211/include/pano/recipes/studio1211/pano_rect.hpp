@@ -57,6 +57,17 @@ struct AiSepCpstPayload {
     Status validate() const;
 };
 
+// 两个 CPST alpha 高度是否落在 Cylinder 源图范围内。
+//
+// 与 `AiSepCpstPayload::validate()` 是**两件事**，分开是有意的：那个只管 payload
+// 自身的长度与数值有限性，这个要对着**本次**的 Cylinder 输入几何看。同一份
+// payload 换一个输入尺寸就可能不再合法，所以不能把它塞进 validate()。
+//
+// 它明确**不读** core seam 高度或 wide 高度——参考实现比的就是 CPST 源图高度。
+Status validateCpstAlphaHeights(std::int32_t extAlphaHeight,
+                                std::int32_t edgeExtAlphaHeight,
+                                std::size_t cpstSourceHeight);
+
 
 
 
