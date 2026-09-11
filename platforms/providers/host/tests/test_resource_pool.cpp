@@ -257,6 +257,93 @@ int main() {
         }
     }
 
+    // ---- 半平面：两个平面，不是"一块内存加两个偏移"的 hack ----
+    {
+        HostResourceAccess access{pool};
+        ImageDescriptor p010;
+        p010.width = 16;
+        p010.height = 8;
+        p010.sample = SampleType::unorm16;
+        p010.channels = ChannelOrder::yuv420SemiPlanar;
+        p010.bitsPerSample = 16;
+        p010.validRegion = Rect{0, 0, 16, 8};
+
+        auto lease = pool->acquireImage(p010);
+        check(lease.hasValue(), "分配一张 P010");
+        if (lease) {
+            auto view = access.mapOutput(lease.value(), p010);
+            check(view.hasValue(), "半平面的写映射成功");
+            if (view) {
+                check(view.value()->planeCount() == 2U, "报了两个平面");
+                auto luma = view.value()->plane(0U);
+                auto chroma = view.value()->plane(1U);
+                check(luma.hasValue() && chroma.hasValue(), "两个平面都取得到");
+                if (luma && chroma) {
+                    check(luma.value().height == 8U, "亮度是全高");
+                    // 色度是**半高**。报成全高会让调用方写出界。
+                    check(chroma.value().height == 4U, "色度是半高");
+                    // 宽度报的是亮度宽：一行色度是 W/2 个样本对，按"色度宽
+                    // W/2"报会让按 width*bpp 算行长的调用方少算一半。
+                    check(chroma.value().width == 16U, "色度宽报的是亮度宽");
+                    // 两个平面必须**不重叠**，而且色度在亮度之后。
+                    const std::ptrdiff_t gap =
+                        chroma.value().data - luma.value().data;
+                    check(gap == static_cast<std::ptrdiff_t>(
+                                     luma.value().rowStride * 8U),
+                          "色度平面紧接在亮度平面之后");
+                    // 写进各自平面的字节互不干扰——这是"两个平面"与
+                    // "一块内存加偏移"的实际区别。
+                    luma.value().data[0] = 0xA1U;
+                    chroma.value().data[0] = 0xB2U;
+                    check(luma.value().data[0] == 0xA1U &&
+                              chroma.value().data[0] == 0xB2U,
+                          "两个平面各写各的");
+                }
+                check(!view.value()->plane(2U), "没有第三个平面");
+            }
+        }
+
+        // 奇数高度必须拒绝：色度半高没有唯一的取整方式，各处不一致的后果是
+        // 最后一行错位，而那不会报错。
+        ImageDescriptor odd = p010;
+        odd.height = 7;
+        odd.validRegion = Rect{0, 0, 16, 7};
+        check(!pool->acquireImage(odd), "奇数高度的半平面被拒绝");
+
+        // 交错格式只有一个平面。
+        auto flat = pool->acquireImage(rgba8(8, 8));
+        if (flat) {
+            auto view = access.mapOutput(flat.value(), rgba8(8, 8));
+            if (view) {
+                check(view.value()->planeCount() == 1U, "交错格式只有一个平面");
+                check(!view.value()->plane(1U), "取第二个平面被拒绝");
+            }
+        }
+
+        // **复用走一块原先装 P010 的内存。**
+        //
+        // 复用的判据只看字节数与行跨度，所以一张交错图完全可能复用到半平面
+        // 的块上。P010 16×8/unorm16：亮度 32×8=256、色度 32×4=128，共 384，
+        // 行跨度 32——而 rgba8(8,12) 正好也是 384 字节、行跨度 32。
+        // 平面布局不清的话，新持有者会看到一个不存在的第二平面。
+        lease = Result<WritableLease>{WritableLease{}};
+        flat = Result<WritableLease>{WritableLease{}};
+        const std::size_t freeBefore = pool->freeBlockCount();
+        auto recycled = pool->acquireImage(rgba8(8, 12));
+        check(recycled.hasValue(), "分配一张与 P010 同字节数同行跨度的交错图");
+        check(pool->freeBlockCount() < freeBefore,
+              "它确实复用了空闲块（夹具有效）");
+        if (recycled) {
+            auto view = access.mapOutput(recycled.value(), rgba8(8, 12));
+            check(view.hasValue(), "复用后的写映射成功");
+            if (view) {
+                check(view.value()->planeCount() == 1U,
+                      "复用到 P010 的块之后仍然只有一个平面");
+                check(!view.value()->plane(1U), "取第二个平面被拒绝");
+            }
+        }
+    }
+
     // ---- 预算是硬上限，而且按当前在用的字节算 ----
     {
         auto budgetPool = HostResourcePool::create();

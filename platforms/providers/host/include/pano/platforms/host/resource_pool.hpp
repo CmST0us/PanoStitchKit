@@ -39,11 +39,27 @@ namespace pano::platforms::host {
 class HostResourcePool : public ResourceOwner,
                          public std::enable_shared_from_this<HostResourcePool> {
 public:
+    // 一块分配里第二个平面的布局。交错格式的 height 为 0。
+    struct PlaneLayout {
+        std::size_t offset = 0;
+        std::size_t rowStride = 0;
+        std::uint32_t height = 0;
+    };
+
     static std::shared_ptr<HostResourcePool> create();
 
     // 申请一张主机图像的**写租约**。行跨度是紧密排列——需要对齐时由调用方
     // 声明更大的宽度，而不是让池偷偷加 padding：加了 padding 的 stride 无法
     // 从描述推导出来。
+    //
+    // ## 平面格式
+    //
+    // `yuv420SemiPlanar` 分配两段连续存储：亮度 W×H，色度 W×(H/2)（两个分量
+    // 交错）。**不是**"一块内存加两个偏移"的 hack——`MappedImageView` 的
+    // `plane(index)` 从一开始就是为这件事准备的，只是此前没有实现者用过。
+    //
+    // 高度必须是偶数：4:2:0 的色度平面是半高，奇数高度没有唯一的取整方式，
+    // 而各处取整不一致的后果是最后一行错位。
     //
     // 返回写租约而不是 `ImageSurface`，是因为刚分配的一块内存里还没有内容：
     // 交出一个可读句柄等于说"这里的像素有意义"。调用方写完后 `publish()`，
@@ -62,6 +78,8 @@ public:
         const ResourceDescriptor& resource) const;
     // 图像的行跨度。池自己记着它，因为字节数推不出来。
     Result<std::size_t> rowStrideFor(const ResourceDescriptor& resource) const;
+    // 第二个平面的布局。单平面的分配返回 height == 0 的布局。
+    Result<PlaneLayout> secondPlaneFor(const ResourceDescriptor& resource) const;
 
     void onLeaseReleased(const ResourceDescriptor& descriptor) noexcept override;
     bool alive() const noexcept override;
@@ -75,18 +93,27 @@ public:
     std::size_t freeBlockCount() const noexcept;
     std::uint64_t reuseCount() const noexcept;
 
+
 private:
     HostResourcePool() = default;
 
     struct Block {
         std::vector<std::uint8_t> bytes;
         std::size_t rowStride = 0;
+        // 第二个平面在块内的字节偏移与行跨度。0 表示单平面。
+        std::size_t secondPlaneOffset = 0;
+        std::size_t secondPlaneRowStride = 0;
+        std::uint32_t secondPlaneHeight = 0;
         Generation generation = 0;
         bool inUse = false;
     };
 
     Result<ResourceDescriptor> acquire(std::uint64_t byteSize,
                                        std::size_t rowStride, Access access);
+    Result<ResourceDescriptor> acquirePlanar(std::uint64_t byteSize,
+                                             std::size_t rowStride,
+                                             const PlaneLayout& second,
+                                             Access access);
     // 描述符必须属于本域。AllocationID 只在域内唯一——两个池都从 1 发号。
     static Status requireOwnDomain(const ResourceDescriptor& resource);
 

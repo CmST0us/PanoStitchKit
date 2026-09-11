@@ -44,6 +44,13 @@ Result<ResourceDescriptor> HostResourcePool::acquire(std::uint64_t byteSize,
             continue;
         }
         block.inUse = true;
+        // **复用时清掉平面布局。** 复用的判据只看字节数与行跨度，所以一块
+        // 原先装 P010 的内存完全可能被一张交错图复用走。不清的话新持有者会
+        // 看到一个不存在的第二平面——`planeCount()` 报 2，`plane(1)` 给出
+        // 一段属于自己却被当成色度的字节。那不会报错。
+        block.secondPlaneOffset = 0;
+        block.secondPlaneRowStride = 0;
+        block.secondPlaneHeight = 0;
         // **复用必须推进 generation**：旧租约的 matches() 因此变成 false。
         ++block.generation;
         ++reuseCount_;
@@ -79,6 +86,37 @@ Result<WritableLease> HostResourcePool::acquireImage(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "图像描述非法，不能分配");
     }
+    // 4:2:0 半平面：亮度 W×H、色度 W×(H/2)（两个分量交错），两段连续存储。
+    if (descriptor.channels == ChannelOrder::yuv420SemiPlanar) {
+        if (descriptor.sample != SampleType::unorm16 &&
+            descriptor.sample != SampleType::unorm8) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "半平面只支持 8 位与 16 位样本");
+        }
+        // **高度必须是偶数。** 色度平面是半高，奇数高度没有唯一的取整方式，
+        // 而各处取整不一致的后果是最后一行错位——那不会报错。
+        if (descriptor.height % 2U != 0U) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "4:2:0 半平面的高度必须是偶数");
+        }
+        const std::size_t sampleBytes =
+            descriptor.sample == SampleType::unorm16 ? 2U : 1U;
+        const std::size_t lumaStride =
+            static_cast<std::size_t>(descriptor.width) * sampleBytes;
+        // 色度一行是 W/2 个样本对，即与亮度同宽的字节数。
+        const std::size_t chromaStride = lumaStride;
+        const std::uint32_t chromaHeight = descriptor.height / 2U;
+        const std::size_t lumaBytes = lumaStride * descriptor.height;
+        PlaneLayout second;
+        second.offset = lumaBytes;
+        second.rowStride = chromaStride;
+        second.height = chromaHeight;
+        const auto byteSize =
+            static_cast<std::uint64_t>(lumaBytes + chromaStride * chromaHeight);
+        auto resource = acquirePlanar(byteSize, lumaStride, second, kHostAccess);
+        if (!resource) return std::move(resource).error();
+        return WritableLease{resource.value(), shared_from_this()};
+    }
     const std::size_t bytesPerPixel =
         host::bytesPerPixel(descriptor.sample, descriptor.channels);
     if (bytesPerPixel == 0) {
@@ -105,6 +143,45 @@ Result<WritableLease> HostResourcePool::acquireBuffer(
     auto resource = acquire(descriptor.byteSize, 0U, kHostAccess);
     if (!resource) return std::move(resource).error();
     return WritableLease{resource.value(), shared_from_this()};
+}
+
+Result<ResourceDescriptor> HostResourcePool::acquirePlanar(
+    std::uint64_t byteSize, std::size_t rowStride, const PlaneLayout& second,
+    Access access) {
+    auto resource = acquire(byteSize, rowStride, access);
+    if (!resource) return resource;
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto found = blocks_.find(resource.value().allocation.value());
+    if (found == blocks_.end()) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "刚分配的块找不到了");
+    }
+    found->second.secondPlaneOffset = second.offset;
+    found->second.secondPlaneRowStride = second.rowStride;
+    found->second.secondPlaneHeight = second.height;
+    return resource;
+}
+
+Result<HostResourcePool::PlaneLayout> HostResourcePool::secondPlaneFor(
+    const ResourceDescriptor& resource) const {
+    if (Status ok = requireOwnDomain(resource); !ok) {
+        return std::move(ok).error();
+    }
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto found = blocks_.find(resource.allocation.value());
+    if (found == blocks_.end() || !found->second.inUse) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "主机池里没有这个分配");
+    }
+    if (found->second.generation != resource.generation) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "这个租约的代次已经过期");
+    }
+    PlaneLayout layout;
+    layout.offset = found->second.secondPlaneOffset;
+    layout.rowStride = found->second.secondPlaneRowStride;
+    layout.height = found->second.secondPlaneHeight;
+    return layout;
 }
 
 Result<std::span<std::uint8_t>> HostResourcePool::bytesFor(

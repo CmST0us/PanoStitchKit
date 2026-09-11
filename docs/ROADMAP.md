@@ -2603,6 +2603,44 @@ Metal 侧同理：它有 `BGRA8Unorm_sRGB`，走硬件 EOTF；给它一张 R8 �
   两边 supports 逐条一致的那条测试覆盖不到它。遮罩的判据在 `submit()` 里，
   只能在 submit 上验——两个后端各补一条 `unspecified` 的用例。
 
+## 定了：`PanoramaSession` 的边界**包含**编解码，但由计划决定走哪条口
+
+§7 的 0.5 挡着组合层的 worker 池与调度，这里定下来。
+
+### 为什么必须包含
+
+* **策略只管得着计划里的东西。** `ExecutionPolicy` 的禁用、偏好、拒绝主机搬运，
+  全部作用在 `PlannedStage` 上。CLI 自己驱动 MPP 的话，解码路径整个逃出策略管辖
+  ——而 P3 的三条负面路径验收（`--deny-host-transfer`、`--disable rga`、无 DMA-BUF）
+  恰恰是关于那条路径的。
+* **零拷贝的意义全在交界处。** RK3588 上 MPP 解出 DMA-BUF、GLES 直接导入，这条
+  边是整个加速的支点。如果业务层自己产出"已解码帧"再交进来，它就必须知道资源域、
+  知道 interop 怎么谈——那与「业务层不点名后端」直接冲突。
+* 端到端逐字节对拍钉的本来就是**字节流进、字节流出**的整条链。
+
+### 为什么不能只包含
+
+有些调用方手里本来就是已解码的帧：实时相机流、测试夹具、以及只想拼一对图片的人。
+逼他们先编码一遍是荒唐的。
+
+### 所以：两个口，由计划决定哪个有效
+
+```
+plan 的第一个 stage 是 videoDecoding  → submit(EncodedSample) 有效，
+                                         submit(CameraObservation) 拒绝
+否则                                   → 反过来
+plan 的最后一个 stage 是 videoEncoding → tryReceive 给出编码样本
+否则                                   → 给出 FrameResult
+```
+
+**不是两套并行 API，是同一个会话的两种合法形态，由已冻结的计划挑。** 走错口不是
+运行时惊喜：`PreparedComposition` 在编译完计划的那一刻就知道答案，会话构造时就能
+把错的那一口关掉，调用方拿到的错误里写着"这个计划从解码开始，请提交编码样本"。
+
+这条决定的代价是 `PanoramaSession` 的接口变宽（多一个 submit 重载、多一种
+receive 结果）。换来的是：**策略能管到编解码**、业务层不必知道资源域、
+而"我手里已经有解码帧"这种正当用法没有被赶出去。
+
 ## 三个后端，一个契约
 
 `studio1211.pano_rect` 现在有三份实现：host（CPU 光栅）、Metal、GLES。
@@ -2819,7 +2857,15 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
    连带发现并补上了真正的地基：`platforms/providers/host/` 的资源域
    （`HostResourcePool` / `HostResourceAccess`），此前 `ResourceAccess` 与 `ResourceLease`
    没有任何实现。**P3 负面路径的阻塞点现在只剩 0.5。**
-0.5. **`PanoramaSession` 的边界要不要包含解码与编码** —— 现状是**半统一**：
+0.5. ~~**`PanoramaSession` 的边界要不要包含解码与编码**~~ —— **已定
+   （2026-09-12）：包含，但由计划决定走哪条口。** 详见正文"定了"一节。
+   计划的第一个 stage 是 `videoDecoding` 时 `submit(EncodedSample)` 有效、
+   `submit(CameraObservation)` 被拒，否则反过来；输出端同理。不是两套并行 API，
+   是同一个会话的两种合法形态，由已冻结的计划挑，会话构造时就能把错的那一口
+   关掉。理由：策略只管得着计划里的东西，而 P3 的三条负面路径验收正是关于解码
+   路径的；零拷贝的意义全在 MPP→GLES 那条边上，让业务层自己产出解码帧就等于
+   逼它知道资源域。原先的记录如下——
+0.5-旧. 现状是**半统一**：
    `StageGraph` 能声明 `videoDecoding` / `videoEncoding` 的 stage（因此能参与计划编译、
    受禁用/偏好/拒绝主机搬运的策略管辖），但 `PanoramaSession::submit()` 收的是已解码的
    `CameraObservation`、`tryReceive()` 给的是 `FrameResult`——**数据通道是"已解码帧进、
