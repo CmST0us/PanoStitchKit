@@ -183,12 +183,6 @@ Result<WarpedPairRgba16> renderRemapViewsRgba16(
     return output;
 }
 
-bool isLinearBlendMode(BlendMode mode) noexcept {
-    return mode == BlendMode::novelLinear || mode == BlendMode::novelLinearShrink ||
-           mode == BlendMode::seamLinear || mode == BlendMode::equalWeights ||
-           mode == BlendMode::equalWeightsWithMask;
-}
-
 namespace {
 
 constexpr double kRgba16Maximum = 65535.0;

@@ -1457,6 +1457,44 @@ CpstCylinder→GlobalRotation、GLES 的 DMA-BUF PanoRect）。结论一样：**
 反向验证仍按"先问凭什么会变"：8 位两路增益对调 4 处失败；把组合路径的 upper/lower
 传反 1 处失败（证明那条比较确实敏感，不是摆设）。
 
+### warp 之后的融合是**另一条路**，不能与 remap 的那条合并
+
+`blendDjiWarpedPanorama` 看起来和刚迁完的 `blendRemap` 几乎一样：同样的五种线性模式、
+同样的权重曲线、同样的量化。差别只有一个，但它是本质的——**逐列边界的来源不同**：
+
+* `blendRemap` 的边界来自建表几何，`buildPanoramaRemap` 扫一遍就定了；
+* 这条路上的边界来自 `updateWarpedMaskBoundaries` 对**实际 alpha 覆盖**的扫描。
+
+光流对齐、曝光补偿、AB 眩光都在 warp 之后改写 alpha，此后真实有效区与建表时算出的
+不再一致。拿建表的边界去融合已经补偿过的图，过渡带会落在错误的行上——而那**不报错**，
+只是接缝位置偏了。所以 `warped_blend.hpp` 是独立单元，头文件里把这条理由写在最前面。
+
+`BlendMode` / `BlendOptions` 顺势从 `panorama_remap.hpp` 挪到了 `warped_blend.hpp`：
+两条路共用同一套枚举序号，各写一份迟早会分叉。
+
+multiband 第四次由组合覆盖：`applyScalarGain(upper, slaveGain)` +
+`applyScalarGain(lower, masterGain)` + `blendMultiBandLowHigh(…)` 与旧的融合分支逐字节
+相同。**两档增益都测**——1.0 那档走的是旧实现跳过 `applyScalarColorGain` 的分支，组合
+路径却照调不误，那一档证明了这个调用在增益为 1 时是恒等。
+
+#### 夹具连着改了两次才够强
+
+第一版两个非空性守卫直接报警，按"先疑夹具"的次序查下去，两处都是夹具的问题：
+
+1. **源图的 alpha 被花纹填成了随机值。** warp 之后 alpha 是覆盖掩码，扫描靠它定边界；
+   随机 alpha 让每一列在第一行就撞上低值，两条边界一起退化。alpha 必须是满值。
+   另外标定照抄了 1920 的工厂焦距却配 96 的源图，半视场角只剩 0.09 rad，两眼压根不重叠。
+2. **`novelLinearShrink` 与 `novelLinear` 给出同一幅图。** shrink 的作用是把过渡带收进
+   `[0.35H, 0.65H]`，而夹具用的正是产品默认的 0.35/0.65 重叠区——重叠区本来就在窗口内，
+   收窄是个空操作。把重叠区放宽到 0.20/0.80 之后两条曲线才分开。
+
+这一条值得记下来：**用产品默认参数搭夹具，恰好会让"窄化"这类修正型逻辑失效。**
+默认值是被调过的，它往往正好落在分支的平凡侧。
+
+反向验证四条，都先回答了"凭什么会变"：novelLinear 的两条边界对调 3 处失败；8 位两路
+增益对调 8 处失败；`applyScalarGain` 改成截断取整 2 处失败（证明它承重，而不是只是个
+恒等包装）；RGBA16 的 mask alpha 用 255 而非 65535 归一化 1 处失败。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

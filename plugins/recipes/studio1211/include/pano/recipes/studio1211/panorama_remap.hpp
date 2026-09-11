@@ -34,6 +34,7 @@
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 #include "pano/recipes/studio1211/view_hold.hpp"
+#include "pano/recipes/studio1211/warped_blend.hpp"
 
 namespace pano::recipes::studio1211 {
 
@@ -113,36 +114,8 @@ Result<WarpedPairRgba16> renderRemapViewsRgba16(
     const platforms::host::Rgba16Span& master,
     const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap);
 
-// 融合模式。取值与 Studio 的 stitchType 对应，**不要重排**——它们会被当作枚举
-// 序号写进配置。
-enum class BlendMode : std::uint8_t {
-    novelLinear = 0,
-    novelLinearAiColor = 1,
-    seamLinear = 2,
-    seamLinearAiColor = 3,
-    equalWeights = 4,
-    multibandLowHigh = 5,
-    multibandSeamLowHigh = 6,
-    multibandAiColor = 7,
-    // 每路 RGB 先乘各自 alpha 再等权；输出 alpha 是两路 alpha 的乘积。
-    equalWeightsWithMask = 8,
-    novelLinearShrink = 9,
-};
-
-struct BlendOptions {
-    BlendMode mode = BlendMode::novelLinear;
-    double masterGain = 1.0;
-    double slaveGain = 1.0;
-    // seamLinear 必需：每个输出列一个全景行坐标。
-    std::vector<std::int32_t> seamRow;
-};
-
-// RGBA16 通路支持的融合模式。
-//
-// multiband 与 AI-color 依赖 8 位的产品 shader 与 MNN 推理，这条路上**没有**
-// 等价实现——所以它们被明确拒绝，而不是悄悄退化成线性融合。退化会让一次配置
-// 失误变成"画面看起来差不多但接缝不对"。
-bool isLinearBlendMode(BlendMode mode) noexcept;
+// 融合模式与选项见 `warped_blend.hpp`：它们同时服务这里的 remap 融合与那边的
+// warp 后融合，放在更基础的头里，免得两处各写一份枚举序号。
 
 // 按权重把两眼合成一幅 RGBA16。
 //
