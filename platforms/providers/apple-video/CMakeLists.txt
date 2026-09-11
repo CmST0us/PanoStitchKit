@@ -4,14 +4,17 @@
 # 不是 4:2:0 Main10"的答案不该因为换了台机器而不同。解码器本身按平台二选一。
 
 if(APPLE)
-    set(PANO_APPLE_VIDEO_DECODER src/hevc_decoder.mm)
+    set(PANO_APPLE_VIDEO_BACKEND
+        src/cf_support.mm src/hevc_decoder.mm src/hevc_encoder.mm)
 else()
-    set(PANO_APPLE_VIDEO_DECODER src/hevc_decoder_unavailable.cpp)
+    set(PANO_APPLE_VIDEO_BACKEND
+        src/hevc_decoder_unavailable.cpp src/hevc_encoder_unavailable.cpp)
 endif()
 
 add_library(pano_provider_apple_video STATIC
     src/hevc_decoder_validate.cpp
-    ${PANO_APPLE_VIDEO_DECODER}
+    src/hevc_encoder_validate.cpp
+    ${PANO_APPLE_VIDEO_BACKEND}
 )
 add_library(Pano::ProviderAppleVideo ALIAS pano_provider_apple_video)
 
@@ -23,8 +26,8 @@ if(APPLE)
     target_link_libraries(pano_provider_apple_video PRIVATE
         "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox"
         "-framework CoreFoundation")
-    set_source_files_properties(src/hevc_decoder.mm PROPERTIES
-        COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(src/cf_support.mm src/hevc_decoder.mm
+        src/hevc_encoder.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 target_compile_features(pano_provider_apple_video PUBLIC cxx_std_20)
 set_target_properties(pano_provider_apple_video PROPERTIES

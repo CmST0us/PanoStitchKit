@@ -11,97 +11,14 @@
 #import <CoreVideo/CoreVideo.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include "pano/platforms/apple/cf_support.hpp"
+
 namespace pano::platforms::apple {
 namespace {
-
-// CoreFoundation 的所有权包装。CF 的 Create/Copy 规则是"谁创建谁释放"，而这条
-// 路径上有十几个中途返回——手写 CFRelease 少一处就是泄漏，而泄漏不报错。
-template <typename T>
-class CfRef {
-public:
-    CfRef() = default;
-    explicit CfRef(T value) noexcept : value_(value) {}
-    ~CfRef() {
-        if (value_ != nullptr) CFRelease(value_);
-    }
-    CfRef(CfRef&& other) noexcept : value_(other.value_) { other.value_ = nullptr; }
-    CfRef& operator=(CfRef&& other) noexcept {
-        if (this != &other) {
-            if (value_ != nullptr) CFRelease(value_);
-            value_ = other.value_;
-            other.value_ = nullptr;
-        }
-        return *this;
-    }
-    CfRef(const CfRef&) = delete;
-    CfRef& operator=(const CfRef&) = delete;
-
-    T get() const noexcept { return value_; }
-    explicit operator bool() const noexcept { return value_ != nullptr; }
-
-private:
-    T value_ = nullptr;
-};
-
-Error osStatusError(const char* stage, OSStatus status,
-                    ErrorCode code = ErrorCode::ioError) {
-    return makeError(domain::platform, code,
-                     std::string(stage) + " 失败，OSStatus " +
-                         std::to_string(static_cast<long>(status)));
-}
 
 bool dimensionsAreValid(std::uint32_t width, std::uint32_t height) {
     return width != 0U && height != 0U && (width % 2U) == 0U &&
            (height % 2U) == 0U && width <= 0x7FFFFFFFU && height <= 0x7FFFFFFFU;
-}
-
-bool setDictionaryInt(CFMutableDictionaryRef dictionary, CFStringRef key,
-                      std::int64_t value) {
-    CfRef<CFNumberRef> number(
-        CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value));
-    if (!number) return false;
-    CFDictionarySetValue(dictionary, key, number.get());
-    return true;
-}
-
-// 只接受 video-range P010。full-range 不是不能解，而是产品路径不用它——默默接受
-// 会让"范围标错"的码流一路走到底，颜色整体偏掉且不报错。
-constexpr OSType kP010VideoRange = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-
-CfRef<CFMutableDictionaryRef> makePixelBufferAttributes(std::uint32_t width,
-                                                        std::uint32_t height) {
-    CfRef<CFMutableDictionaryRef> attributes(CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks));
-    if (!attributes) return {};
-    if (!setDictionaryInt(attributes.get(), kCVPixelBufferPixelFormatTypeKey,
-                          kP010VideoRange) ||
-        !setDictionaryInt(attributes.get(), kCVPixelBufferWidthKey, width) ||
-        !setDictionaryInt(attributes.get(), kCVPixelBufferHeightKey, height)) {
-        return {};
-    }
-    // 空 IOSurface 字典表示由 CoreVideo 创建 IOSurface backing；Metal 兼容位让
-    // 调用方之后能直接建两平面纹理。本切片只读回 host，但属性照搬——改了它，
-    // 原生那一路迁过来时的行为就与旧实现不同了。
-    CfRef<CFMutableDictionaryRef> ioSurface(CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks));
-    if (!ioSurface) return {};
-    CFDictionarySetValue(attributes.get(), kCVPixelBufferIOSurfacePropertiesKey,
-                         ioSurface.get());
-    CFDictionarySetValue(attributes.get(), kCVPixelBufferMetalCompatibilityKey,
-                         kCFBooleanTrue);
-    return attributes;
-}
-
-MediaTime fromCmTime(CMTime value, ClockID clock) {
-    if (!CMTIME_IS_NUMERIC(value) || value.timescale <= 0) return {};
-    return MediaTime::makeUnchecked(value.value, value.timescale, clock);
-}
-
-CMTime toCmTime(const MediaTime& value) {
-    if (!value.valid()) return kCMTimeInvalid;
-    return CMTimeMake(value.value(), value.timescale());
 }
 
 bool sessionUsesHardware(VTDecompressionSessionRef session) {
@@ -314,7 +231,7 @@ Result<std::unique_ptr<HevcDecoder>> HevcDecoder::create(
                          "HEVC SPS 给出的尺寸不是有效的偶数尺寸");
     }
     auto attributes =
-        makePixelBufferAttributes(static_cast<std::uint32_t>(dimensions.width),
+        makeP010PixelBufferAttributes(static_cast<std::uint32_t>(dimensions.width),
                                   static_cast<std::uint32_t>(dimensions.height));
     if (!attributes) {
         return makeError(domain::platform, ErrorCode::ioError,

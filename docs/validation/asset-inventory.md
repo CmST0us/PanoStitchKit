@@ -77,8 +77,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `video_toolbox_codec.mm` | 1401 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, video_toolbox_codec |
-| `video_toolbox_codec.hpp` | 295 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, video_toolbox_codec |
+| `video_toolbox_codec.mm` | 1401 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, migration_apple_hevc_encoder, video_toolbox_codec |
+| `video_toolbox_codec.hpp` | 295 | ✓ | metal_gpu, metal_p010, migration_apple_hevc_decoder, migration_apple_hevc_encoder, video_toolbox_codec |
 
 ### platforms/providers/host　`P2`　3 文件 / 749 行
 
@@ -505,7 +505,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；PanoRect、CPST Cylinder 与原生帧桥接（按像素格式参数化的有界池 + staging 搬运，BGRA8Unorm 与 RGBA16Float 共用一份）已迁入。融合的 CpstCylinder+GlobalRotation **不需要**第三条代码路径：串接两个已迁 kernel 的输出与它逐位相同（见 tests/test_migration_metal_fused.cpp），补上的只是 transfer.hpp 里的读回入口。**剩下的只有会话外观本身**——含池容量 {3,4} 的策略、缓存裁剪与传输计数，属于组合层。（此前这条写的『补偿与统计各 stage、AI 重采样待迁』是错的：metal_gpu.cpp 里没有这些，AI 重采样在 pis_flow_ai_resample.mm） |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
-| `src/video_toolbox_codec.mm` | HEVC Main10 **解码器**（host P010 那一路）→ platforms/providers/apple-video；参数集校验拆成不碰 VideoToolbox 的纯函数，任何平台都测。编码器、capabilities 查询，以及解码器的原生 CVPixelBuffer 输出未迁——最后一项要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |
+| `src/video_toolbox_codec.mm` | HEVC Main10 的**解码器与编码器**（都是 host P010 那一路）→ platforms/providers/apple-video；配置校验拆成不碰 VideoToolbox 的纯函数，任何平台都测；CF/CoreMedia 的支撑（所有权包装、时间换算、颜色标签、P010 属性）两边共用一份。capabilities 查询与编解码器的原生 CVPixelBuffer 出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |
 
 ### 待迁移的前 20 大文件
 

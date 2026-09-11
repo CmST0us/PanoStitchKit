@@ -280,12 +280,14 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
-    "src/video_toolbox_codec.mm": "HEVC Main10 **解码器**（host P010 那一路）→ "
-                                 "platforms/providers/apple-video；参数集校验拆成"
-                                 "不碰 VideoToolbox 的纯函数，任何平台都测。"
-                                 "编码器、capabilities 查询，以及解码器的原生 "
-                                 "CVPixelBuffer 输出未迁——最后一项要跟 Metal 的 "
-                                 "P010 互操作一起迁，是切片边界不是遗漏",
+    "src/video_toolbox_codec.mm": "HEVC Main10 的**解码器与编码器**（都是 host "
+                                 "P010 那一路）→ platforms/providers/apple-video；"
+                                 "配置校验拆成不碰 VideoToolbox 的纯函数，任何平台"
+                                 "都测；CF/CoreMedia 的支撑（所有权包装、时间换算、"
+                                 "颜色标签、P010 属性）两边共用一份。"
+                                 "capabilities 查询与编解码器的原生 CVPixelBuffer "
+                                 "出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，"
+                                 "是切片边界不是遗漏",
     "src/pis_flow_ai_temporal_portable.cpp": "CPU 的 5x5 可分离滤波、边界接合"
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"
