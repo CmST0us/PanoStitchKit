@@ -100,11 +100,25 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
                          });
 
         const CapabilityCandidate* chosen = nullptr;
+        // 分开记两种排除原因。全军覆没时的诊断要说对是哪一种——"都不满足加速
+        // 要求"和"都被你自己禁掉了"对调用方是完全不同的下一步。
+        std::size_t disabledCount = 0;
+        std::size_t unacceleratedCount = 0;
         for (const CapabilityCandidate& candidate : candidates) {
+            if (std::find(policy.disabledProviders.begin(),
+                          policy.disabledProviders.end(),
+                          candidate.provider) !=
+                policy.disabledProviders.end()) {
+                ++disabledCount;
+                failure_.report.excluded.push_back(ExcludedCandidate{
+                    candidate.provider, "调用方显式禁用了该 provider"});
+                continue;
+            }
             const bool accelerated = isAccelerated(candidate);
             // 严格硬件模式：不满足加速要求的候选被排除，而不是悄悄降级。
             if ((stage.requiresAcceleration ||
                  !policy.allowSoftwareFallback) && !accelerated) {
+                ++unacceleratedCount;
                 failure_.report.excluded.push_back(ExcludedCandidate{
                     candidate.provider,
                     "该 stage 要求加速实现，但此候选只提供 host 域实现"});
@@ -114,10 +128,17 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             break;
         }
         if (chosen == nullptr) {
+            const bool onlyDisabled =
+                disabledCount != 0U && unacceleratedCount == 0U;
             failure_.report.missing.push_back(MissingCapability{
                 stage.stage, stage.capability,
-                stage.name + "（要求加速实现）"});
-            failure_.summary = "所有候选都不满足加速要求";
+                stage.name + (onlyDisabled ? "（候选全部被显式禁用）"
+                                           : "（要求加速实现）")});
+            failure_.summary = onlyDisabled
+                ? "所有候选都被调用方显式禁用"
+                : (disabledCount != 0U
+                       ? "剩余候选都不满足加速要求（另有候选被显式禁用）"
+                       : "所有候选都不满足加速要求");
             return makeError(domain::runtime, ErrorCode::unsupportedCombination,
                              failure_.summary)
                 .at(stage.stage);

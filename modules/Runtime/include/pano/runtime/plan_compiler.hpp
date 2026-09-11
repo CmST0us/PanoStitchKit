@@ -42,6 +42,15 @@ struct ExecutionPolicy {
     bool allowHostTransfer = false;
     // 设备偏好。有多个合法候选时优先它；它不能让非法候选变合法。
     std::optional<BackendDeviceID> preferredDevice;
+    // 明确禁用的 provider（按名字）。
+    //
+    // 与 `preferredDevice` 是**两回事**：偏好只排序，禁用是硬过滤。被禁用的
+    // 候选一律排除，并在诊断里写明"是被显式禁用的"——否则调用方只看到少了一条
+    // 路，分不清是自己禁的还是本来就没有。
+    //
+    // 禁用**不会**放宽任何硬约束：剩下的候选仍然要各自合法。全都被禁时编译
+    // 失败，而不是绕开约束找一条"能跑就行"的路。
+    std::vector<std::string> disabledProviders;
     // 内存上限。0 表示不限制。
     std::uint64_t memoryBudgetBytes = 0;
 };
