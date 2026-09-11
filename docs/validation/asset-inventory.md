@@ -60,9 +60,9 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `osv_frame_scheduler.cpp` | 309 | ✓ | osv_frame_scheduler |
+| `osv_frame_scheduler.cpp` | 309 | ✓ | migration_decode_scheduler, osv_frame_scheduler |
 | `parallel_for_rows.hpp` | 86 | ✓ | — |
-| `osv_frame_scheduler.hpp` | 59 | ✓ | osv_frame_scheduler |
+| `osv_frame_scheduler.hpp` | 59 | ✓ | migration_decode_scheduler, osv_frame_scheduler |
 | `bounded_channel.hpp` | 46 | ✓ | — |
 
 ### platforms/interop/dmabuf-egl　`P3`　3 文件 / 109 行
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 53 |
+| 已完整迁移 | 54 |
 | 部分迁移 | 10 |
-| 待迁移 | 92 |
+| 待迁移 | 91 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,318 |
-| 完成度（按行） | 44.1% |
+| 待迁移行数 | 30,009 |
+| 完成度（按行） | 44.6% |
 
 口径不变：**不退役旧实现就不算完**，上面按整份文件算。但那三万行里有相当
 一部分不是「还没干的活」，所以再分一层——否则读数字的人会把「已经决定保留」
@@ -419,7 +419,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | ---: | --- |
 | 按决定保留到 P5 | 11,030 | 见下表，每条都指向 ROADMAP 里的决定 |
 | 大文件的剩余部分 | 9,632 | 已迁走一部分，剩下的仍要迁 |
-| 尚未开始 | 9,656 | |
+| 尚未开始 | 9,347 | |
 
 ### 按决定保留到 P5
 
@@ -480,6 +480,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/nn_color.cpp` | plugins/recipes/studio1211/src/nn_color.cpp |
 | `src/osv_demuxer_ffmpeg.cpp` | plugins/containers/osv |
 | `src/osv_demuxer_stub.cpp` | plugins/containers/osv（demuxer_unavailable.cpp） |
+| `src/osv_frame_scheduler.cpp` | modules/Runtime/src/decode_scheduler.cpp |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
 | `src/pis_flow_ab_sun_glare.cpp` | plugins/recipes/studio1211/src/ab_sun_glare.cpp |
 | `src/pis_flow_ai.cpp` | plugins/recipes/studio1211/src/ai_flow.cpp |
@@ -530,10 +531,10 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `ordinary_rknn.hpp` | 420 | unclassified | - |
 | `pis_flow_ai_warp.mm` | 397 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_sep.cpp` | 389 | plugins/recipes/studio1211 | P2 |
-| `osv_frame_scheduler.cpp` | 309 | modules/Runtime | P1 |
 | `ai_metal_cache.hpp` | 299 | unclassified | - |
 | `compensation_images.cpp` | 260 | plugins/recipes/studio1211/photometric | P2 |
 | `pis_flow_ai_temporal.mm` | 239 | plugins/recipes/studio1211 | P2 |
+| `gpu_stage_validation.cpp` | 235 | platforms/providers/opengl | P3 |
 
 ## 进入产品库但无测试引用
 

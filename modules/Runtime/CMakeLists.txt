@@ -3,6 +3,7 @@
 
 add_library(pano_runtime STATIC
     src/execution_plan.cpp
+    src/decode_scheduler.cpp
     src/frame_joiner.cpp
     src/plan_compiler.cpp
     src/session.cpp

@@ -255,6 +255,7 @@ MIGRATED: dict[str, str] = {
         "platforms/providers/host/src/flow_resample.cpp",
     "src/internal/edge_mask_byte_tables.hpp":
         "platforms/providers/host src/edge_mask_tables.hpp",
+    "src/osv_frame_scheduler.cpp": "modules/Runtime/src/decode_scheduler.cpp",
 }
 
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
