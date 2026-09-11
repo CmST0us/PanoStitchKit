@@ -3179,11 +3179,8 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 
 **仍然没有的**（按 2026-09-12 五次复核之后的状态）：
 
-* **GLES 的原生 fence**（`eglCreateSync` / `eglDupNativeFenceFDANDROID`）。没有它
-  就没有"用原生 fence 表达就绪"的消费者，`native_dma_completion` 也就没有可搬的
-  去处。见下面"还没搬的两件"。
-* **线程亲和的 GPU 上下文**（`serial_worker` 的去处），同上：现在的 GLES provider
-  从调用方线程直接用。
+* **线程亲和的 GPU 上下文**（`serial_worker` 的去处）：现在的 GLES provider
+  从调用方线程直接用，没有需要固定线程的东西。
 * **Metal 的 AI 传输批**（`ai_transfer_batch`），依赖 `ai_metal_cache`，那条路在新树
   里还没有执行面。
 * **D-6 的决定**（RGA 的 YUV→RGB 按 BT.601）与 **D-7 的决定**（RK3588 上的 .rknn 与
@@ -3318,9 +3315,42 @@ RG32Float。用错格式不会报错——采样时多出来的通道读到 0，
   CPU fence。它是 Metal AI 路径的优化，依赖 `ai_metal_cache`；那条路在新树里还没有
   对应的执行面。
 
-`native_dma_completion`（56 行）同理但更接近：它要的是 EGL 的原生 fence fd，而新的 GLES
-provider 一行 `eglCreateSync` 都还没有。**这不是遗漏，是顺序**——先有 fence 的产出，
-才有"用它表达就绪"的消费者。
+#### `native_dma_completion` —— 已迁，而它修的是一句谎话（2026-09-14）
+
+原先的记录是"它要 EGL 的原生 fence fd，而新的 GLES provider 一行 `eglCreateSync`
+都还没有；这不是遗漏，是顺序"。补产出侧的时候发现**顺序那一头有个真的洞**：
+
+GLES 的 kernel 结尾是 `glMemoryBarrier`，而适配层在它之后发布了**立即就绪**的
+Completion。对"同一个 GL 上下文里接着读"的消费者，屏障是够的。对别人不够：
+
+* CPU 映射一块 DMA-BUF 背后的纹理；
+* RGA 去读同一块 DMA-BUF；
+* NPU 通过 `rknn_set_io_mem` 绑同一个 fd。
+
+这三个都不在那个 GL 上下文里，屏障对它们什么也不保证。发布"已就绪"会让它们读到
+还没画完的像素——**而那不会报错**，只会让某几帧的某一块出现上一帧的内容。这条链
+（GLES → DMA-BUF → RGA/NPU）正是板子上的产品路径。
+
+所以补的是一整条：
+
+* `platforms/providers/gles/fence.{hpp,cpp}` —— `eglCreateSyncKHR` +
+  `eglDupNativeFenceFDANDROID`，把 fd 包成一个重写了 `state()`/`wait()` 的
+  `CompletionSource`。**fd 是独占的复制品**，它比 EGLSync 和这个上下文活得更久，
+  也可以从任何线程 poll——这正是它比"持有 EGLSync"好的地方。
+* `Studio1211GlesCompute` 发布这个 fence，而不是立即就绪。
+* 拿不到原生 fence 时退到 `glFinish` 再给立即就绪——那不是假装（glFinish 是阻塞
+  完成），只是把等待搬到 CPU 上。**退了要能看出来**，所以有 `fenceSupported()`。
+
+`CompletionSource` 随之变成可派生的（`state()`/`wait()`/`error()` 是虚的）。理由
+写在 `completion.hpp` 的抬头：内核推进 fence，我们只能 poll；给每个 fence 配一条
+线程去 poll 然后 signal 一个普通的信号源，一帧几个 fence 就是几条线程。
+
+板子实测：Mali-G610（Panfrost）**有**原生 fence，`provider.gles.fence` 与
+`recipe.studio1211.gles_compute` 都过。
+
+`state()` **不阻塞**：查询状态的人可能正在决定"要不要等"，让查询本身阻塞会把那个
+决定变成一次等待。测试里那一条只能"先问状态、再等"——顺序反了的话等待已经把它推
+到终态，"不阻塞"就无从观察。
 
 ### 2026-09-12 三复核：P4 的三件
 

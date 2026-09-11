@@ -10,6 +10,7 @@
 
 add_library(pano_provider_gles STATIC
     src/context.cpp
+    src/fence.cpp
     src/discovery.cpp
     src/dmabuf_import.cpp
     src/external_sampling.cpp
@@ -40,6 +41,14 @@ if(NOT WIN32)
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_gles_fence tests/test_fence.cpp)
+    target_link_libraries(pano_test_gles_fence PRIVATE Pano::ProviderGles)
+    set_target_properties(pano_test_gles_fence PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.gles.fence COMMAND pano_test_gles_fence)
+    set_tests_properties(provider.gles.fence PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
     add_executable(pano_test_provider_gles_resource_pool
         tests/test_resource_pool.cpp)
     target_link_libraries(pano_test_provider_gles_resource_pool

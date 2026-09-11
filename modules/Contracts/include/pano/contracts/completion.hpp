@@ -28,9 +28,20 @@ enum class CompletionState : std::uint8_t {
 };
 
 // provider 侧的信号源。谁创建它，谁负责最终把它推进到终态——包括失败路径。
+//
+// ## 它是可派生的，而那不是为了灵活
+//
+// 原生 fence **不是由我们这边推进到终态的**：内核推进它，我们只能通过 poll 一个
+// fd 得知。一个只能被创建者 `signal*()` 推进的信号源表达不了那件事——要么给每
+// 个 fence 配一条专门的线程去 poll 然后 signal（一帧几个 fence，那是几条线程），
+// 要么假装它已经就绪（而"假的已就绪"会让下游读到还没画完的纹理）。
+//
+// 所以 `state()` / `wait()` / `error()` 是虚的：fence 那一份重写它们，直接 poll。
+// 基类的实现仍然是那套"谁创建谁推进"的语义，绝大多数 provider 用的是它。
 class CompletionSource {
 public:
     CompletionSource() = default;
+    virtual ~CompletionSource() = default;
     CompletionSource(const CompletionSource&) = delete;
     CompletionSource& operator=(const CompletionSource&) = delete;
 
@@ -38,12 +49,12 @@ public:
     void signalFailed(Error error);
     void signalCancelled() noexcept;
 
-    CompletionState state() const noexcept {
+    virtual CompletionState state() const noexcept {
         return state_.load(std::memory_order_acquire);
     }
     // 阻塞直到进入终态。ready 返回成功，其余返回对应错误。
-    Status wait() const;
-    const Error* error() const noexcept;
+    virtual Status wait() const;
+    virtual const Error* error() const noexcept;
 
 private:
     void settle(CompletionState state, std::optional<Error> error);
