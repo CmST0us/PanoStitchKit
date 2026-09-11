@@ -36,11 +36,18 @@ Status Composition::validate() const {
 
 PanoramaSession::PanoramaSession(
     ClipID clip, Epoch epoch, std::vector<CameraID> cameras,
-    std::shared_ptr<DeviceResourceServices> services, ExecutionPlan plan)
+    std::shared_ptr<DeviceResourceServices> services, ExecutionPlan plan,
+    const ProviderRegistry& registry)
     : joiner_(clip, epoch, std::move(cameras)),
       coordinator_(clip, epoch),
       services_(std::move(services)),
-      plan_(std::move(plan)) {}
+      plan_(std::move(plan)),
+      executor_(plan_, registry, services_) {}
+
+Status PanoramaSession::bindStage(StageID stage,
+                                  std::shared_ptr<StageBinding> binding) {
+    return executor_.bindStage(stage, std::move(binding));
+}
 
 Status PanoramaSession::submit(CameraObservation observation) {
     if (isTerminal(coordinator_.state())) {
@@ -74,33 +81,28 @@ Result<std::optional<FrameResult>> PanoramaSession::tryReceive() {
     FrameSet frames = std::move(ready_.front());
     ready_.erase(ready_.begin());
 
-    // 输出面从设备预算里取。取不到是预算问题，必须如实报告而不是绕过预算。
-    const std::uint64_t bytes =
-        static_cast<std::uint64_t>(plan_.stages().empty()
-                                       ? 0
-                                       : plan_.stages().back().outputBytes);
-    auto lease = services_->allocator().allocate(
-        bytes, Access::deviceRead | Access::deviceWrite);
-    if (!lease) {
-        Status failed = coordinator_.fail(frames.id(), std::move(lease).error());
+    // **真的按计划执行。**
+    //
+    // 这里一度只做三件事：按最后一个 stage 的描述分配一张面、发布、提交，
+    // 然后把那张**未初始化**的面当作结果返回。会话的全部测试都过，因为它们
+    // 断言的是状态机——accept / commit / drain 的顺序、credit、终态不可复用。
+    // 那些都是真的，只是没有一条问过"结果里有没有东西"。
+    auto outputs = executor_.run(frames);
+    if (!outputs) {
+        Status failed = coordinator_.fail(frames.id(), outputs.error());
         (void)failed;
-        return makeError(domain::kit, ErrorCode::insufficientMemory,
-                         "无法为输出帧分配资源")
-            .at(frames.id());
+        return std::move(outputs).error();
     }
 
     // 提交阶段本身不做可失败的设备操作：任务在此之前已经完成。
-    auto published = std::move(lease).value().publish(immediateCompletion());
-    if (!published) return std::move(published).error();
-
     Status committed = coordinator_.commit(frames.id());
     if (!committed) return Status{std::move(committed)}.error();
 
-    ImageDescriptor descriptor;
-    if (!plan_.stages().empty()) descriptor = plan_.stages().back().output;
-    return std::optional<FrameResult>{
-        FrameResult{frames.id(), ImageSurface{descriptor,
-                                              std::move(published).value()}}};
+    FrameResult result;
+    result.frame = frames.id();
+    result.outputs = std::move(outputs).value();
+    result.output = result.outputs.front();
+    return std::optional<FrameResult>{std::move(result)};
 }
 
 Status PanoramaSession::finish() {
@@ -138,11 +140,13 @@ Status PanoramaSession::cancel() {
 
 PreparedComposition::PreparedComposition(
     Asset asset, Composition composition, ExecutionPlan plan,
-    std::shared_ptr<DeviceResourceServices> services)
+    std::shared_ptr<DeviceResourceServices> services,
+    const ProviderRegistry& registry)
     : asset_(std::move(asset)),
       composition_(std::move(composition)),
       plan_(std::move(plan)),
-      services_(std::move(services)) {}
+      services_(std::move(services)),
+      registry_(&registry) {}
 
 Result<std::unique_ptr<PanoramaSession>> PreparedComposition::makeFrameSession(
     Epoch epoch) const {
@@ -158,7 +162,7 @@ Result<std::unique_ptr<PanoramaSession>> PreparedComposition::makeFrameSession(
     // 工厂成功即就绪。
     return std::make_unique<PanoramaSession>(asset_.capture().clip, epoch,
                                              std::move(cameras), services_,
-                                             plan_);
+                                             plan_, *registry_);
 }
 
 Context::Context(const DeviceCatalog& catalog, const ProviderRegistry& registry,
@@ -166,7 +170,8 @@ Context::Context(const DeviceCatalog& catalog, const ProviderRegistry& registry,
                  std::shared_ptr<DeviceResourceServices> services)
     : graph_(catalog, registry),
       compiler_(catalog, graph_, interop),
-      services_(std::move(services)) {}
+      services_(std::move(services)),
+      registry_(&registry) {}
 
 Result<PreparedComposition> Context::prepare(const Asset& asset,
                                              const Composition& composition,
@@ -181,7 +186,7 @@ Result<PreparedComposition> Context::prepare(const Asset& asset,
     auto plan = compiler_.compile(graph, composition.execution);
     if (!plan) return std::move(plan).error();
     return PreparedComposition{asset, composition, std::move(plan).value(),
-                               services_};
+                               services_, *registry_};
 }
 
 }  // namespace pano

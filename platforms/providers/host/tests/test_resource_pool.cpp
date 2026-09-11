@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "pano/platforms/host/device_services.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 
@@ -254,6 +255,33 @@ int main() {
                       "尺寸不一致的拷贝被拒绝");
             }
         }
+    }
+
+    // ---- 预算是硬上限，而且按当前在用的字节算 ----
+    {
+        auto budgetPool = HostResourcePool::create();
+        const std::uint64_t oneImage = 16ULL * 4ULL * 4ULL;  // rgba8(16,4)
+        HostAllocator allocator{budgetPool, oneImage * 2U};
+
+        check(allocator.reservedBytes() == 0U, "起初没有占用");
+        auto first = allocator.allocateImage(rgba8(16, 4),
+                                             Access::deviceRead);
+        check(first.hasValue(), "第一张在预算内");
+        check(allocator.reservedBytes() == oneImage, "占用报的是在用字节");
+        auto second = allocator.allocateImage(rgba8(16, 4),
+                                              Access::deviceRead);
+        check(second.hasValue(), "第二张也在预算内");
+        // 第三张超预算：必须如实拒绝，而不是先分配再指望别处失败。
+        auto third = allocator.allocateImage(rgba8(16, 4),
+                                             Access::deviceRead);
+        check(!third, "第三张超出预算被拒绝");
+        if (!third) {
+            check(third.error().code() == ErrorCode::insufficientMemory,
+                  "拒绝的理由是预算不足");
+        }
+        // 零字节分配由描述自己的 valid() 拦下——分配器不再重复校验一遍。
+        check(!allocator.allocate(0U, Access::deviceRead),
+              "零字节分配被拒绝");
     }
 
     // ---- 设备丢失后不再分配、也不回池 ----

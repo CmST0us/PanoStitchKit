@@ -44,6 +44,9 @@ struct StageRequirement {
     // ——写两遍就会有两份可以分叉的事实。
     std::optional<ComputeRequest> computeProbe;
     std::optional<InferenceRequest> inferenceProbe;
+    // 固定功能 2D 的探针。它的 `destination` 由编译器按 stage 填；
+    // `source` 是配方的事——上一级产出什么格式只有配方知道。
+    std::optional<ImageOperationRequest> imageProbe;
 };
 
 // 配方产生的类型化 stage 图。v1 是线性链。

@@ -16,6 +16,7 @@
 #include "pano/platform/catalog.hpp"
 #include "pano/runtime/frame_joiner.hpp"
 #include "pano/runtime/session.hpp"
+#include "pano/runtime/stage_executor.hpp"
 
 namespace pano {
 
@@ -39,9 +40,13 @@ private:
 
 // 一次执行的结果。持有输出租约：长期保留会消耗计划中的 output credit，
 // 这是明确的背压，不是暗中复制像素。
+//
+// `outputs` 是最后一个 stage 的**全部**输出面；`output` 是其中第一张，
+// 留给只要一张的调用方。多输出的 stage（PanoRect 的两张 MRT）不能只交一张。
 struct FrameResult {
     FrameID frame;
     ImageSurface output;
+    std::vector<ImageSurface> outputs;
 };
 
 // 有序的单生产者会话。
@@ -52,7 +57,14 @@ class PanoramaSession {
 public:
     PanoramaSession(ClipID clip, Epoch epoch, std::vector<CameraID> cameras,
                     std::shared_ptr<DeviceResourceServices> services,
-                    ExecutionPlan plan);
+                    ExecutionPlan plan, const ProviderRegistry& registry);
+
+    // 绑定一个 stage。**每个 stage 都必须绑定，否则 tryReceive 会失败。**
+    //
+    // 会话不替调用方猜绑定：`tryReceive()` 曾经在没有任何绑定的情况下返回一张
+    // 刚分配的面当作"结果"——那张面里是未初始化的字节，而所有会话测试都过，
+    // 因为它们断言的是状态机，没人问过结果里有没有东西。
+    Status bindStage(StageID stage, std::shared_ptr<StageBinding> binding);
 
     // 提交一路观测。满载时返回 wouldBlock —— 等 credit 后重试，
     // 不要在调用方无界缓存。
@@ -80,6 +92,7 @@ private:
     SessionCoordinator coordinator_;
     std::shared_ptr<DeviceResourceServices> services_;
     ExecutionPlan plan_;
+    StageExecutor executor_;
     // 已配对但尚未提交给执行器的帧。
     std::vector<FrameSet> ready_;
 };
@@ -90,7 +103,8 @@ class PreparedComposition {
 public:
     PreparedComposition(Asset asset, Composition composition,
                         ExecutionPlan plan,
-                        std::shared_ptr<DeviceResourceServices> services);
+                        std::shared_ptr<DeviceResourceServices> services,
+                        const ProviderRegistry& registry);
 
     const ExecutionPlan& plan() const noexcept { return plan_; }
     const Composition& composition() const noexcept { return composition_; }
@@ -103,6 +117,7 @@ private:
     Composition composition_;
     ExecutionPlan plan_;
     std::shared_ptr<DeviceResourceServices> services_;
+    const ProviderRegistry* registry_;
 };
 
 // 明确创建的设备资源域，不是进程全局单例。
@@ -125,6 +140,9 @@ private:
     CapabilityGraph graph_;
     PlanCompiler compiler_;
     std::shared_ptr<DeviceResourceServices> services_;
+    // 执行期要按**名字**取用 provider，所以注册表必须活到会话结束。
+    // 能力图只回答"谁在哪儿提供了什么"，拿不到实例。
+    const ProviderRegistry* registry_;
 };
 
 }  // namespace pano

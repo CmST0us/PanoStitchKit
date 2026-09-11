@@ -33,6 +33,7 @@
 #include "pano/contracts/media.hpp"
 #include "pano/platform/registry.hpp"
 #include "pano/runtime/execution_plan.hpp"
+#include "pano/runtime/frame_set.hpp"
 
 namespace pano {
 
@@ -58,15 +59,19 @@ public:
     // 输出描述与张数）来自计划里的探针——那是编译期用来筛候选的同一份事实。
     // 让绑定再声明一遍，就等于给同一件事留了两份可以分叉的事实，而分叉的那一
     // 刻两边都"看起来对"。
+    //
+    // `frames` 是本帧的全部观测。按 `CameraID` 取，不要按下标——
+    // `FrameSet::observation()` 缺该路时返回 nullptr 而不是"第 0 路"，
+    // 正是为了不让少一只眼变成静默地用错一只眼。
     virtual Result<StageInputs> bind(
-        std::span<const ImageSurface> previous) = 0;
+        const FrameSet& frames, std::span<const ImageSurface> previous) = 0;
 };
 
 // 执行一条线性计划。
 //
-// v1 只执行 `computeProviding` 的 stage。其余能力（推理、编解码、固定功能 2D）
-// 的执行路径各有自己的输入形状，逐个接入而不是现在先摆一个空壳——**声明了却
-// 没有实现的能力会被误当成"能用"**，这个项目已经在能力标识上栽过一次。
+// 目前执行 `computeProviding` 与 `imageProcessing` 两种 stage。推理与编解码
+// 各有自己的输入形状，逐个接入而不是先摆一个空壳——**声明了却没有实现的能力
+// 会被误当成"能用"**，这个项目已经在能力标识上栽过一次。
 class StageExecutor {
 public:
     StageExecutor(const ExecutionPlan& plan, const ProviderRegistry& registry,
@@ -77,7 +82,7 @@ public:
     Status bindStage(StageID stage, std::shared_ptr<StageBinding> binding);
 
     // 跑完整条链，返回最后一个 stage 的全部输出面。
-    Result<std::vector<ImageSurface>> run();
+    Result<std::vector<ImageSurface>> run(const FrameSet& frames);
 
     // 实际派发了多少次。它与计划里的 stage 数不一定相等——这正是要能看见的：
     // 少跑了一步不该只表现为"结果不对"。

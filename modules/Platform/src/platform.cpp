@@ -190,6 +190,13 @@ Result<bool> CapabilityGraph::accepts(const CapabilityCandidate& candidate,
     return provider.value()->supports(request);
 }
 
+Result<bool> CapabilityGraph::accepts(const CapabilityCandidate& candidate,
+                                      const ImageOperationRequest& request) const {
+    auto provider = registry_->acquireNamed<ImageProcessing>(candidate.provider);
+    if (!provider) return std::move(provider).error();
+    return provider.value()->supports(request);
+}
+
 MissingCapabilityReport CapabilityGraph::check(
     const std::vector<Requirement>& requirements) const {
     MissingCapabilityReport report;

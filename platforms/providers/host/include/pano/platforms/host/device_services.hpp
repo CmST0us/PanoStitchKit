@@ -33,15 +33,21 @@ public:
     Result<WritableLease> allocateImage(const ImageDescriptor& descriptor,
                                         Access access) override;
 
-    std::uint64_t reservedBytes() const noexcept override { return reserved_; }
+    // **当前在用**的字节，不是累计申请过的字节。
+    //
+    // 一度是后者：`reserved_` 只增不减，于是每一帧的输出面即使早已回池，
+    // 仍然永久占着预算——跑几帧之后预算就"用完"了，而内存是空的。
+    // 长跑的会话里这不是边缘情况，是必然。
+    std::uint64_t reservedBytes() const noexcept override {
+        return pool_->liveBytes();
+    }
     std::uint64_t budgetBytes() const noexcept override { return budget_; }
 
 private:
-    Status reserve(std::uint64_t bytes);
+    Status checkBudget(std::uint64_t bytes) const;
 
     std::shared_ptr<HostResourcePool> pool_;
     std::uint64_t budget_ = 0;
-    std::uint64_t reserved_ = 0;
 };
 
 // 同步执行器。见抬头：它不假装异步。

@@ -68,6 +68,8 @@ public:
                          const ComputeRequest& request) const;
     Result<bool> accepts(const CapabilityCandidate& candidate,
                          const InferenceRequest& request) const;
+    Result<bool> accepts(const CapabilityCandidate& candidate,
+                         const ImageOperationRequest& request) const;
 
     // 逐项检查所需能力。缺失时给出可执行的诊断：哪个 stage、缺什么、
     // 有哪些候选被排除以及为什么。

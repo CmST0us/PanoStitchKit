@@ -70,6 +70,8 @@ public:
     void markLost() noexcept;
 
     std::size_t liveAllocationCount() const noexcept;
+    // 当前**在用**的字节合计。预算按它算：回了池的块不该继续占预算。
+    std::uint64_t liveBytes() const noexcept;
     std::size_t freeBlockCount() const noexcept;
     std::uint64_t reuseCount() const noexcept;
 

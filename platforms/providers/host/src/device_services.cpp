@@ -6,21 +6,21 @@
 
 namespace pano::platforms::host {
 
-Status HostAllocator::reserve(std::uint64_t bytes) {
-    if (bytes == 0) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "不能分配零字节");
-    }
-    // 预算是硬上限。超了就如实说缺多少，**不要**先分配再指望别处失败——
-    // 那会让"预算"这个词失去意义。
-    if (budget_ != 0 && reserved_ + bytes > budget_) {
+Status HostAllocator::checkBudget(std::uint64_t bytes) const {
+    // 这里**不再**单独拒绝零字节：`BufferDescriptor::valid()` 与
+    // `ImageDescriptor::valid()` 已经拦住了，语义完全一致，找不出只有这里
+    // 能拦的输入。多一层同义校验只会让诊断多一种说法。
+    //
+    // 预算是硬上限，比的是**当前在用**的字节。超了就如实说缺多少，
+    // **不要**先分配再指望别处失败——那会让"预算"这个词失去意义。
+    const std::uint64_t live = pool_->liveBytes();
+    if (budget_ != 0 && live + bytes > budget_) {
         return makeError(domain::platform, ErrorCode::insufficientMemory,
                          "超出设备内存预算")
             .with("requested", std::to_string(bytes))
-            .with("reserved", std::to_string(reserved_))
+            .with("live", std::to_string(live))
             .with("budget", std::to_string(budget_));
     }
-    reserved_ += bytes;
     return success();
 }
 
@@ -29,15 +29,10 @@ Result<WritableLease> HostAllocator::allocate(std::uint64_t sizeInBytes,
                                               NativeLayoutToken layout) {
     (void)access;
     (void)layout;
-    if (Status ok = reserve(sizeInBytes); !ok) return std::move(ok).error();
+    if (Status ok = checkBudget(sizeInBytes); !ok) return std::move(ok).error();
     BufferDescriptor descriptor;
     descriptor.byteSize = sizeInBytes;
-    auto lease = pool_->acquireBuffer(descriptor);
-    if (!lease) {
-        reserved_ -= sizeInBytes;
-        return std::move(lease).error();
-    }
-    return lease;
+    return pool_->acquireBuffer(descriptor);
 }
 
 Result<WritableLease> HostAllocator::allocateImage(
@@ -55,13 +50,8 @@ Result<WritableLease> HostAllocator::allocateImage(
     }
     const std::uint64_t bytes = static_cast<std::uint64_t>(descriptor.width) *
         descriptor.height * perPixel;
-    if (Status ok = reserve(bytes); !ok) return std::move(ok).error();
-    auto lease = pool_->acquireImage(descriptor);
-    if (!lease) {
-        reserved_ -= bytes;
-        return std::move(lease).error();
-    }
-    return lease;
+    if (Status ok = checkBudget(bytes); !ok) return std::move(ok).error();
+    return pool_->acquireImage(descriptor);
 }
 
 Result<Completion> HostExecutor::trySubmit(std::function<Status()> work) {

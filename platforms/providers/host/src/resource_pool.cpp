@@ -171,6 +171,15 @@ void HostResourcePool::markLost() noexcept {
     alive_ = false;
 }
 
+std::uint64_t HostResourcePool::liveBytes() const noexcept {
+    std::lock_guard<std::mutex> guard(mutex_);
+    std::uint64_t total = 0;
+    for (const auto& entry : blocks_) {
+        if (entry.second.inUse) total += entry.second.bytes.size();
+    }
+    return total;
+}
+
 std::size_t HostResourcePool::liveAllocationCount() const noexcept {
     std::lock_guard<std::mutex> guard(mutex_);
     return static_cast<std::size_t>(std::count_if(

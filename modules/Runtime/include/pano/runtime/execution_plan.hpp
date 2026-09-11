@@ -43,6 +43,7 @@ struct PlannedStage {
     // 让执行侧再声明一遍同样的请求，就等于给同一件事留了两份可以分叉的事实。
     std::optional<ComputeRequest> computeProbe;
     std::optional<InferenceRequest> inferenceProbe;
+    std::optional<ImageOperationRequest> imageProbe;
 };
 
 // 两个 stage 之间的连接。nativeShare 之外的每一条都要计入传输量。
