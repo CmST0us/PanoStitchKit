@@ -160,6 +160,8 @@ def scan() -> list[Asset]:
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
     "src/edge_compensation.cpp": "plugins/recipes/studio1211",
+    "include/panostitchkit/dma_buf_image.hpp": "platforms/interop/dmabuf-egl",
+    "src/internal/dma_buf_identity.hpp": "platforms/interop/dmabuf-egl",
     "src/edge_light_portable.cpp": "platforms/providers/host + plugins/recipes/studio1211（编排入口）",
     "src/eis_rotation.cpp": "plugins/recipes/studio1211",
     "src/hevc_configuration.cpp": "plugins/containers/hevc",

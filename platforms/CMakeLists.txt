@@ -6,3 +6,6 @@ add_subdirectory(providers/metal)
 # OpenGL ES provider 同理：dlopen 打开 libEGL/libGLESv2，公开头不引入 Khronos
 # 头，因此在 macOS 上也能编译——只是 load() 直接返回 unsupported。
 add_subdirectory(providers/gles)
+# DMA-BUF / EGL 互操作。它只描述布局与所有权，所以不链接 EGL，也能在任何平台
+# 编译——"这台机器不支持 DMA-BUF"是 provider 的 adapter 回答的问题，不是这里的。
+add_subdirectory(interop/dmabuf-egl)
