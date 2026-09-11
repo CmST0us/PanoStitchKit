@@ -69,6 +69,25 @@ Status requireMappable(const ResourceLease& lease) {
     return success();
 }
 
+// 写租约的公共校验。与 requireMappable 的区别只有一处而它很关键：
+// **不看 ready()**。就绪性说的是"内容何时可读"，而这块内存的内容正要由调用方
+// 产生；在这里等就绪等于等自己。
+Status requireWritable(const WritableLease& lease) {
+    if (!lease.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "写租约无效");
+    }
+    if (!contains(lease.descriptor().access, Access::deviceWrite)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "该输出资源没有声明可写");
+    }
+    if (!contains(lease.descriptor().access, Access::hostMappable)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "该输出资源没有声明 hostMappable");
+    }
+    return success();
+}
+
 }  // namespace
 
 Result<std::unique_ptr<MappedImageView>> HostResourceAccess::mapRead(
@@ -84,15 +103,6 @@ Result<std::unique_ptr<MappedImageView>> HostResourceAccess::mapRead(
         surface.descriptor(), bytes.value().data(), stride.value()}};
 }
 
-Result<std::unique_ptr<MappedImageView>> HostResourceAccess::mapWrite(
-    const ImageSurface& surface) {
-    if (!contains(surface.lease().access(), Access::deviceWrite)) {
-        return makeError(domain::platform, ErrorCode::unsupported,
-                         "该资源没有声明可写");
-    }
-    return mapRead(surface);
-}
-
 Result<std::unique_ptr<MappedBufferView>> HostResourceAccess::mapReadBuffer(
     const BufferSurface& surface) {
     if (Status ok = requireMappable(surface.lease()); !ok) {
@@ -104,27 +114,63 @@ Result<std::unique_ptr<MappedBufferView>> HostResourceAccess::mapReadBuffer(
         new PoolBufferView{surface.descriptor(), bytes.value().data()}};
 }
 
-Result<std::unique_ptr<MappedBufferView>> HostResourceAccess::mapWriteBuffer(
-    const BufferSurface& surface) {
-    if (!contains(surface.lease().access(), Access::deviceWrite)) {
-        return makeError(domain::platform, ErrorCode::unsupported,
-                         "该缓冲没有声明可写");
+Result<std::unique_ptr<MappedImageView>> HostResourceAccess::mapOutput(
+    const WritableLease& lease, const ImageDescriptor& descriptor) {
+    if (Status ok = requireWritable(lease); !ok) {
+        return std::move(ok).error();
     }
-    return mapReadBuffer(surface);
+    const ResourceDescriptor& resource = lease.descriptor();
+    auto stride = pool_->rowStrideFor(resource);
+    if (!stride) return std::move(stride).error();
+    // 描述与分配必须对得上。写租约只知道字节数，图像描述来自调用方——两者
+    // 分属不同来源，所以这里要真的比一次；相信调用方等于把越界写当成正常路径。
+    const std::size_t rowBytes =
+        static_cast<std::size_t>(descriptor.width) *
+        bytesPerPixel(descriptor.sample, descriptor.channels);
+    if (rowBytes > stride.value() ||
+        static_cast<std::uint64_t>(stride.value()) * descriptor.height >
+            resource.sizeInBytes) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "图像描述超出该分配的字节数");
+    }
+    auto bytes = pool_->bytesFor(resource);
+    if (!bytes) return std::move(bytes).error();
+    return std::unique_ptr<MappedImageView>{
+        new PoolImageView{descriptor, bytes.value().data(), stride.value()}};
 }
 
-Result<Completion> HostResourceAccess::copyToHost(
-    const ImageSurface& source, const ImageSurface& destination) {
-    if (source.descriptor().width != destination.descriptor().width ||
-        source.descriptor().height != destination.descriptor().height ||
-        source.descriptor().sample != destination.descriptor().sample ||
-        source.descriptor().channels != destination.descriptor().channels) {
+Result<std::unique_ptr<MappedBufferView>> HostResourceAccess::mapOutputBuffer(
+    const WritableLease& lease, const BufferDescriptor& descriptor) {
+    if (Status ok = requireWritable(lease); !ok) {
+        return std::move(ok).error();
+    }
+    if (!descriptor.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "缓冲描述非法");
+    }
+    if (descriptor.byteSize > lease.descriptor().sizeInBytes) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "缓冲描述超出该分配的字节数");
+    }
+    auto bytes = pool_->bytesFor(lease.descriptor());
+    if (!bytes) return std::move(bytes).error();
+    return std::unique_ptr<MappedBufferView>{
+        new PoolBufferView{descriptor, bytes.value().data()}};
+}
+
+Result<ResourceLease> HostResourceAccess::copyToHost(
+    const ImageSurface& source, const ImageDescriptor& descriptor,
+    WritableLease destination) {
+    if (source.descriptor().width != descriptor.width ||
+        source.descriptor().height != descriptor.height ||
+        source.descriptor().sample != descriptor.sample ||
+        source.descriptor().channels != descriptor.channels) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
                          "显式传输要求两端的图像描述一致");
     }
     auto readable = mapRead(source);
     if (!readable) return std::move(readable).error();
-    auto writable = mapWrite(destination);
+    auto writable = mapOutput(destination, descriptor);
     if (!writable) return std::move(writable).error();
     auto from = readable.value()->plane(0U);
     if (!from) return std::move(from).error();
@@ -141,7 +187,8 @@ Result<Completion> HostResourceAccess::copyToHost(
     // 同域拷贝也是拷贝：照样计数，否则传输预算会失真。
     ++transfers_;
     bytes_ += static_cast<std::uint64_t>(rowBytes) * source.descriptor().height;
-    return Completion{};
+    writable.value().reset();
+    return std::move(destination).publish(Completion{});
 }
 
 }  // namespace pano::platforms::host

@@ -71,16 +71,20 @@ class FakeResourceAccess : public ResourceAccess {
 public:
     Result<std::unique_ptr<MappedImageView>> mapRead(
         const ImageSurface& surface) override;
-    Result<std::unique_ptr<MappedImageView>> mapWrite(
-        const ImageSurface& surface) override;
     // 这个替身不提供缓冲映射：它存在的目的是验证图像侧的传输计数。
     // **如实拒绝**，而不是返回一个指向栈上临时对象的视图。
     Result<std::unique_ptr<MappedBufferView>> mapReadBuffer(
         const BufferSurface& surface) override;
-    Result<std::unique_ptr<MappedBufferView>> mapWriteBuffer(
-        const BufferSurface& surface) override;
-    Result<Completion> copyToHost(const ImageSurface& source,
-                                  const ImageSurface& destination) override;
+    // 写租约映射同理：它没有真实存储，如实拒绝。
+    Result<std::unique_ptr<MappedImageView>> mapOutput(
+        const WritableLease& lease,
+        const ImageDescriptor& descriptor) override;
+    Result<std::unique_ptr<MappedBufferView>> mapOutputBuffer(
+        const WritableLease& lease,
+        const BufferDescriptor& descriptor) override;
+    Result<ResourceLease> copyToHost(const ImageSurface& source,
+                                     const ImageDescriptor& descriptor,
+                                     WritableLease destination) override;
 
     // 显式传输被调用了多少次、搬了多少字节。计划报告的传输量必须与它一致。
     std::size_t hostTransferCount() const noexcept { return transfers_; }

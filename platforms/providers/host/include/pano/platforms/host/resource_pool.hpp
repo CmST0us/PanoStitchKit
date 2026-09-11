@@ -41,10 +41,19 @@ class HostResourcePool : public ResourceOwner,
 public:
     static std::shared_ptr<HostResourcePool> create();
 
-    // 分配一张主机图像。行跨度是紧密排列——需要对齐时由调用方声明更大的宽度，
-    // 而不是让池偷偷加 padding：加了 padding 的 stride 无法从描述推导出来。
-    Result<ImageSurface> allocateImage(const ImageDescriptor& descriptor);
-    Result<BufferSurface> allocateBuffer(const BufferDescriptor& descriptor);
+    // 申请一张主机图像的**写租约**。行跨度是紧密排列——需要对齐时由调用方
+    // 声明更大的宽度，而不是让池偷偷加 padding：加了 padding 的 stride 无法
+    // 从描述推导出来。
+    //
+    // 返回写租约而不是 `ImageSurface`，是因为刚分配的一块内存里还没有内容：
+    // 交出一个可读句柄等于说"这里的像素有意义"。调用方写完后 `publish()`，
+    // 那一步才把它变成只读并给出"何时可读"。
+    //
+    // 这里曾经直接返回 `ImageSurface`，租约里带着 `deviceWrite`。那条路绕开了
+    // `WritableLease` 的全部意义：`ResourceLease` 可复制，于是同一块内存能有
+    // 任意多个写者，而"写权限不能同时属于两个人"没有任何东西在执行。
+    Result<WritableLease> acquireImage(const ImageDescriptor& descriptor);
+    Result<WritableLease> acquireBuffer(const BufferDescriptor& descriptor);
 
     // 取字节。仅供同域的 `ResourceAccess` 使用——**不要**把它当成公共读写口，
     // 那会绕过租约的就绪性与代次检查。

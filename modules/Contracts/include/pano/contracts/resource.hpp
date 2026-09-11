@@ -111,8 +111,16 @@ public:
 
     WritableLease(const WritableLease&) = delete;
     WritableLease& operator=(const WritableLease&) = delete;
-    WritableLease(WritableLease&&) noexcept = default;
-    WritableLease& operator=(WritableLease&&) noexcept = default;
+    WritableLease(WritableLease&& other) noexcept;
+    WritableLease& operator=(WritableLease&& other) noexcept;
+
+    // 没发布就析构 → 照样回池。
+    //
+    // 这四个函数曾经是 `= default`，于是一块申请了却没 publish 的内存**永久
+    // 泄漏**：只读租约靠 `ResourceLease::State::~State()` 回池，而写租约压根
+    // 没有析构逻辑。被丢弃的写租约不是边缘情况——submit 失败、参数校验不过、
+    // 编译中止，失败路径比成功路径多得多。
+    ~WritableLease();
 
     bool valid() const noexcept {
         return owner_ != nullptr && descriptor_.valid();
@@ -126,6 +134,9 @@ public:
     Result<ResourceLease> publish(Completion ready) &&;
 
 private:
+    // 回池并置空。移动、赋值、析构三处共用同一条路径。
+    void release() noexcept;
+
     ResourceDescriptor descriptor_;
     std::shared_ptr<ResourceOwner> owner_;
 };

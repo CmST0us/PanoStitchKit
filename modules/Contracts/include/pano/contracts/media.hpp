@@ -96,9 +96,16 @@ public:
     // 这项操作在这组格式上是否真的被支持。全景投影、任意光流 warp 和融合
     // 不属于固定功能 2D 硬件，实现方应当如实拒绝。
     virtual bool supports(const ImageOperationRequest& request) const = 0;
-    virtual Result<Completion> submit(const ImageOperationRequest& request,
-                                      const ImageSurface& source,
-                                      WritableLease destination) = 0;
+    // 返回的是**已发布的只读租约**，不是一个裸 Completion。
+    //
+    // 写租约被交给实现方之后，只有它知道写完的时刻，因此也只有它能调用
+    // `WritableLease::publish()`——而 publish 是唯一会剥掉 `deviceWrite` 的
+    // 地方。只还一个 Completion 的话，那份被剥权的描述符就无人可达：调用方
+    // 既拿不回资源、也无从知道它已经变成只读。`ResourceLease::ready()` 本身
+    // 就是 Completion，所以返回租约严格覆盖了原来的返回值。
+    virtual Result<ResourceLease> submit(const ImageOperationRequest& request,
+                                         const ImageSurface& source,
+                                         WritableLease destination) = 0;
 };
 
 // 一次 kernel 派发。
@@ -137,11 +144,12 @@ public:
 
     // 三组输入的数量必须与请求里声明的一致——provider 要自己核对，而不是
     // 相信调用方。数量对不上时返回错误，不要按较短的那个截断。
-    virtual Result<Completion> submit(const ComputeRequest& request,
-                                      std::span<const ImageSurface> images,
-                                      std::span<const BufferSurface> buffers,
-                                      std::span<const std::byte> parameters,
-                                      WritableLease output) = 0;
+    // 返回已发布的只读租约，理由同 `ImageProcessing::submit`。
+    virtual Result<ResourceLease> submit(const ComputeRequest& request,
+                                         std::span<const ImageSurface> images,
+                                         std::span<const BufferSurface> buffers,
+                                         std::span<const std::byte> parameters,
+                                         WritableLease output) = 0;
 };
 
 // 一次推理请求。
@@ -171,9 +179,10 @@ public:
     // 这个模型在这组形状上是否真的能跑。缺权重、形状不支持、精度不满足都要
     // 如实拒绝——**不要**返回 true 然后在 submit 里退化成另一种精度。
     virtual bool supports(const InferenceRequest& request) const = 0;
-    virtual Result<Completion> submit(const InferenceRequest& request,
-                                      const ImageSurface& input,
-                                      WritableLease output) = 0;
+    // 返回已发布的只读租约，理由同 `ImageProcessing::submit`。
+    virtual Result<ResourceLease> submit(const InferenceRequest& request,
+                                         const ImageSurface& input,
+                                         WritableLease output) = 0;
 };
 
 }  // namespace pano

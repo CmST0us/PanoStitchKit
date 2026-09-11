@@ -2116,6 +2116,66 @@ seam 与逐列补偿；逐个列进请求会让这个结构随 kernel 不断增�
    那块仍记为在用，**它是被隔离了，不是被释放了**。把契约层的守卫改成 `if (owner)` → 退出码 1，
    现在这条不变量有人看着了。
 
+#### 第一个真实的 `ComputeProviding`，和它挖出来的四个洞
+
+`Studio1211HostCompute` 实现 `studio1211.pano_rect`：两眼 RGBA16Float 走图像面，
+逐像素 remap 表走缓冲面，输出尺寸与 eye 选择走参数 span，落到
+`renderPanoRectCpuRemapBgra8`。它放在**配方里而不是 host provider 里**——kernel
+的名字与参数布局是配方的契约，host provider 提供的只是可移植算法，它不该知道有人
+把它当 kernel 派发。依赖方向也只允许这一种。
+
+写这一个类的过程中，**执行协议连着露了四个洞**，全部是"类型齐了但从来没有实现者"
+的同一类问题。八个月里这些接口只被拒绝型替身实现过，所以没有一处被真的走通。
+
+**一、三个协议的 `submit()` 收走写租约却只还一个 `Completion`。**
+写租约被移进实现方之后，只有它能调用 `publish()`，而 publish 是**唯一**会剥掉
+`deviceWrite` 的地方。只还 Completion 的话那份被剥权的描述符就无人可达：调用方既
+拿不回资源，也无从知道它已经变成只读。改成返回 `Result<ResourceLease>`——
+`ResourceLease::ready()` 本身就是 Completion，所以新返回值严格覆盖旧的。
+
+**二、从写租约到可写字节没有任何通路。**
+`mapWrite` 要一个 `ImageSurface`，而 `ImageSurface` 持有的是**只读**租约。补上
+`mapOutput(const WritableLease&, const ImageDescriptor&)`：参数是写租约本身，它
+不可复制、只能移动，所以调用方必须真的独占它。
+
+**三、于是发现 `mapWrite` 本身就是那个洞。**
+`ResourceLease` 可复制。只要写入口接受只读租约，「写权限不能同时属于两个人」这句话
+就没有任何东西在执行——池的 `allocateImage` 正是直接造一个带 `deviceWrite` 的
+`ResourceLease` 交出去的。所以不是加一条路，是**收成一条路**：删掉
+`mapWrite` / `mapWriteBuffer`，池改成 `acquireImage` / `acquireBuffer` 返回写租约，
+`copyToHost` 的目标也改成写租约。**所有写入只经由 `WritableLease`**，一条规则，
+没有例外。
+
+**四、写租约没有析构函数——不发布就永久泄漏。**
+这条是前三条改完之后测试直接抓到的真 bug。只读租约靠
+`ResourceLease::State::~State()` 回池，写租约压根没有回收逻辑；四个 `= default`
+让一块申请了却没 publish 的内存永远留在 `inUse`。而被丢弃的写租约**不是边缘情况**
+——submit 校验不过、参数不合法、编译中止，失败路径比成功路径多得多，我自己的新测试
+里就有四处。补上析构与移动赋值，三处共用一条 `release()`；移动时必须把源的
+`descriptor_` 也清掉，因为 `ResourceDescriptor` 是平凡结构，成员移动之后源里的值
+原样还在，只看 `descriptor_.valid()` 会让被移出的对象再回收一次。
+
+七条变异全部被抓，没有惰性的。其中两条专门盯着新补的不变量：「publish 不剥
+deviceWrite」和「丢弃的写租约不回池」。
+
+> 四个洞排成一条线，而且每一个都只在**写第一个真实实现**时才露头。这比"某处写错了"
+> 更值得记：`supports()` / `submit()` / `ResourceAccess` / `WritableLease` 各自都有
+> 测试，各自都过，但它们之间的**接缝**从来没有被任何一条路径穿过。契约测试证明不了
+> 契约能用——只有实现者能。
+
+顺带一处夹具外的教训：`Rgba16FloatSpan::rowStride` 的单位是**字节**，尽管 `data`
+是 `uint16*`（`rowAt()` 里先转 `uint8*` 再加）。我按元素数换算了一次，16 宽的图给出
+64 而不是 128，`validate()` 当场判成"行跨度不足"。适配器里现在显式调用
+`span.validate()`，而不是相信自己的换算。
+
+#### 还有一处不匹配，记下来但不改
+
+产品的 PanoRect 一次出**两张** MRT（upper=slave、lower=master），而
+`StageRequirement` 只有一个 `output`。当前做法是 kernel 每次只出一张、由 `eye`
+参数选，两张就提交两次。这不是理想形状——它让"一次光栅两次采样"的实现无法表达成
+一次派发——但把不匹配放在参数里是显式的，而把一个双输出 stage 硬塞进单输出的
+StageGraph 会让计划里的尺寸与实际产出对不上。记为 §7 的待确认事项。
+
 ## EIS 运行时：两处精度顺序，和一条我写错的性质断言
 
 绕开那个岔口，继续迁不被它阻塞的东西。`eis_stabilizer.cpp` 里有两处数值顺序是契约：
@@ -2277,6 +2337,9 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
    两种收法各有代价：包进去则业务层是"字节流进、字节流出"、编解码后端也归策略选；
    不包则业务层得自己拿 `VideoDecoding` 协议驱动，而那又要求它知道 provider，
    与「不点名后端」的设计矛盾。**这处不对齐此前没有被记下来。**
+0.6. **单 stage 的多输出** —— 产品 PanoRect 一次出两张 MRT，`StageRequirement`
+   只有一个 `output`。当前用 kernel 参数里的 `eye` 选一张、提交两次绕开。
+   要么 StageGraph 支持多输出，要么承认"一个 stage 一张图"并接受两次光栅的代价。
 1. **`boundedError` 指标与阈值** —— 需要 P0 的实测基线之后确定，本文不编造数值。
 2. **设备内存预算上限** —— 8K RGBA16Float 单面 225 MiB；三张输出面即 675 MiB。峰值预算的硬上限按目标设备定。
 3. **性能目标的固定测试片段与原始证据保留期限**。

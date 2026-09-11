@@ -53,6 +53,38 @@ WritableLease::WritableLease(ResourceDescriptor descriptor,
                              std::shared_ptr<ResourceOwner> owner) noexcept
     : descriptor_(std::move(descriptor)), owner_(std::move(owner)) {}
 
+WritableLease::WritableLease(WritableLease&& other) noexcept
+    : descriptor_(std::move(other.descriptor_)),
+      owner_(std::move(other.owner_)) {
+    // shared_ptr 的移动会把源置空，但 ResourceDescriptor 是平凡结构，
+    // 成员移动之后源里的值原样还在。析构判据因此只看 owner_——
+    // 看 descriptor_ 会让被移出的那个对象再回收一次。
+    other.owner_.reset();
+    other.descriptor_ = ResourceDescriptor{};
+}
+
+WritableLease& WritableLease::operator=(WritableLease&& other) noexcept {
+    if (this == &other) return *this;
+    // 先把自己手里那块还回去。不还就等于用一次赋值漏掉一块内存。
+    release();
+    descriptor_ = std::move(other.descriptor_);
+    owner_ = std::move(other.owner_);
+    other.owner_.reset();
+    other.descriptor_ = ResourceDescriptor{};
+    return *this;
+}
+
+WritableLease::~WritableLease() { release(); }
+
+void WritableLease::release() noexcept {
+    // 与只读租约同一条规则：拥有者因设备丢失被隔离时不回池。
+    if (owner_ && descriptor_.valid() && owner_->alive()) {
+        owner_->onLeaseReleased(descriptor_);
+    }
+    owner_.reset();
+    descriptor_ = ResourceDescriptor{};
+}
+
 Result<ResourceLease> WritableLease::publish(Completion ready) && {
     if (!valid()) {
         return makeError(domain::contracts, ErrorCode::notReady,

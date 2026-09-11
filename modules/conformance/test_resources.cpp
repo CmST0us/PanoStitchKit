@@ -84,10 +84,12 @@ void testExplicitTransferIsMeasured() {
     auto host_pool = FakeResourcePool::make(
         domains::host, Access::hostMappable | Access::deviceCopyTarget);
     const ImageSurface source = makeSurface(source_pool, 16, 16);
-    const ImageSurface host = makeSurface(host_pool, 16, 16);
+    auto host = host_pool->acquire(16 * 16 * 4, {});
+    CHECK(host.hasValue());
 
     FakeResourceAccess access;
-    auto copied = access.copyToHost(source, host);
+    auto copied = access.copyToHost(source, makeTestImage(16, 16),
+                                    std::move(host).value());
     CHECK(copied.hasValue());
     // 传输是可计量的显式节点，不藏在某个 data() getter 里。
     CHECK(access.hostTransferCount() == 1);
@@ -97,7 +99,9 @@ void testExplicitTransferIsMeasured() {
     auto opaque_pool = FakeResourcePool::make(kDevicePrivate,
                                               Access::deviceRead);
     const ImageSurface opaque = makeSurface(opaque_pool, 16, 16);
-    CHECK(!access.copyToHost(opaque, host));
+    auto host2 = host_pool->acquire(16 * 16 * 4, {});
+    CHECK(!access.copyToHost(opaque, makeTestImage(16, 16),
+                             std::move(host2).value()));
     CHECK(access.hostTransferCount() == 1);
 }
 
