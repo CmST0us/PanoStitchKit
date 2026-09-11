@@ -286,11 +286,31 @@ void testExplicitTransferRoundTrip(const GlApi& api) {
     }
 
     // 跨域串号：三个池都从 1 开始发号。
+    //
+    // **必须用全新的池来撞。** 两个用过一阵的池里 AllocationID 恰好错开，
+    // 于是"拒绝了别的域的描述符"这条会由"本来就查不到"意外满足——那样它
+    // 证明不了域检查承重。新池的第一块必然是 allocation 1 / generation 1，
+    // 两边完全相同，只有域不同。
     {
-        auto hostLease = hostPool->acquireImage(descriptor);
-        if (hostLease) {
-            check(!pool.value()->textureFor(hostLease.value().descriptor()),
-                  "GLES 池拒绝主机域的描述符");
+        auto freshGles = GlesResourcePool::create(api);
+        auto freshHost = HostResourcePool::create();
+        check(freshGles.hasValue(), "建一对全新的池");
+        if (freshGles) {
+            auto glesFirst = freshGles.value()->acquireImage(descriptor);
+            auto hostFirst = freshHost->acquireImage(descriptor);
+            check(glesFirst.hasValue() && hostFirst.hasValue(), "各取第一块");
+            if (glesFirst && hostFirst) {
+                // 夹具有效性：两个描述符除了域之外完全相同。
+                check(glesFirst.value().descriptor().allocation ==
+                          hostFirst.value().descriptor().allocation,
+                      "两个池的第一块确实同号");
+                check(glesFirst.value().descriptor().generation ==
+                          hostFirst.value().descriptor().generation,
+                      "代次也相同");
+                check(!freshGles.value()->textureFor(
+                          hostFirst.value().descriptor()),
+                      "GLES 池拒绝同号但属于主机域的描述符");
+            }
         }
     }
 
