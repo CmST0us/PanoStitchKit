@@ -278,9 +278,8 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                 "缓存、host↔纹理搬运，以及 globalRotation 与 "
                                 "P010→RGBA16Float 两个 kernel → "
                                 "platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 "
-                                "operation 也已迁入（网格与逐列补偿的契约在 "
-                                "modules/Contracts）；DMA-BUF 路径与 AI "
-                                "重采样待迁",
+                                "operation 与 AI 重采样也已迁入（网格与逐列补偿"
+                                "的契约在 modules/Contracts）；DMA-BUF 路径待迁",
 }
 
 
