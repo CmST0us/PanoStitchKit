@@ -1,5 +1,6 @@
 #include "pano/cameras/dji/camera_profile.hpp"
 
+#include "pano/cameras/dji/quaternion.hpp"
 #include <utility>
 
 namespace pano::cameras::dji {
@@ -71,7 +72,7 @@ Result<CameraDescriptor> makeCamera(CameraID id,
     camera.readout = readout;
     camera.readoutDuration = readoutDuration;
     camera.cameraToRig = Transform<CameraOpticalFrame, RigFrame>{
-        calibration.cameraExtrinsic.normalized()};
+        normalizedDjiCompatible(calibration.cameraExtrinsic)};
     if (!camera.valid()) {
         return makeError(domain::contracts, ErrorCode::invalidFormat,
                          "由标定构造的相机描述不完整")
@@ -133,11 +134,11 @@ Result<ResolvedProfile> resolveProfile(const RigInput& input, ClipID clip) {
     bool hasImuCalibration = false;
     if (input.stream0.cameraImuCalibrationEnabled) {
         imuToRig = Transform<ImuFrame, RigFrame>{
-            input.stream0.cameraImuExtrinsic.normalized()};
+            normalizedDjiCompatible(input.stream0.cameraImuExtrinsic)};
         hasImuCalibration = true;
     } else if (input.stream1.cameraImuCalibrationEnabled) {
         imuToRig = Transform<ImuFrame, RigFrame>{
-            input.stream1.cameraImuExtrinsic.normalized()};
+            normalizedDjiCompatible(input.stream1.cameraImuExtrinsic)};
         hasImuCalibration = true;
     }
 
