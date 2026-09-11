@@ -1,0 +1,337 @@
+// GLES 资源域的契约。
+//
+// 三个资源域凑齐了三种可映射性组合，而这个域是最严格的那个：
+//
+//   | | host | Metal | GLES |
+//   | 纹理可映射 | 是 | 否 | 否 |
+//   | 缓冲可映射 | 是 | 是 | **否** |
+//
+// GL 对象是句柄不是地址：纹理只能 `glReadPixels` / `glTexSubImage2D`，而这个
+// provider 的入口表里没有 `glMapBufferRange`。所以四个映射入口全部如实拒绝，
+// 读写一律走显式传输。`interop.hpp` 把图像与缓冲的可映射性分开声明，理由正是
+// 上面这三列都真实存在——合并成一个 bool 的话中间那一列没法表达。
+//
+// 没有 EGL/GLES 的机器上返回 77（ctest 记为 Skipped）。
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/resource_access.hpp"
+#include "pano/platforms/gles/resource_pool.hpp"
+#include "pano/platforms/host/resource_access.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::platforms::gles;
+using pano::platforms::host::HostResourceAccess;
+using pano::platforms::host::HostResourcePool;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+ImageDescriptor rgba8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+void testLeaseLifecycle(const GlApi& api) {
+    auto pool = GlesResourcePool::create(api);
+    check(pool.hasValue(), "建 GLES 资源池");
+    if (!pool) return;
+    auto& gles = pool.value();
+
+    check(gles->liveAllocationCount() == 0U, "初始没有在用分配");
+    ResourceDescriptor stale;
+    {
+        auto lease = gles->acquireImage(rgba8(32, 16));
+        check(lease.hasValue(), "申请一张纹理的写租约");
+        if (!lease) return;
+        const Access access = lease.value().descriptor().access;
+        check(contains(access, Access::renderTarget),
+              "纹理声明了 renderTarget");
+        // **这个域里什么都不可映射。**
+        check(!contains(access, Access::hostMappable),
+              "纹理没有声明 hostMappable");
+        check(lease.value().descriptor().domain == kGlesDomain, "域是 GLES 域");
+        check(gles->textureFor(lease.value().descriptor()).hasValue(),
+              "拿得到原生句柄");
+        stale = lease.value().descriptor();
+        check(gles->liveAllocationCount() == 1U, "有一个在用分配");
+    }
+    // 写租约被丢弃（没有 publish）也要回池。
+    check(gles->liveAllocationCount() == 0U, "丢弃写租约后不再在用");
+    check(gles->freeBlockCount() == 1U, "回到了空闲块");
+
+    auto reused = gles->acquireImage(rgba8(32, 16));
+    check(reused.hasValue(), "复用同样描述的纹理");
+    if (reused) {
+        check(reused.value().descriptor().allocation == stale.allocation,
+              "复用的是同一个 AllocationID");
+        check(reused.value().descriptor().generation != stale.generation,
+              "复用推进了 generation");
+        check(!gles->textureFor(stale), "用旧代次取句柄被拒绝");
+    }
+
+    // 尺寸不同就不复用：更大的纹理不能当小的用。**先确认手里真有一张空闲的**，
+    // 否则"没有复用"这条恒真。
+    reused = Result<WritableLease>{WritableLease{}};
+    check(gles->freeBlockCount() == 1U, "确实有一张空闲的 32x16 可供误用");
+    const std::size_t freeBefore = gles->freeBlockCount();
+    auto smaller = gles->acquireImage(rgba8(8, 8));
+    check(smaller.hasValue(), "分配一张更小的纹理");
+    check(gles->freeBlockCount() == freeBefore, "没有复用尺寸不同的空闲纹理");
+
+    // 缓冲与纹理不互相复用。
+    BufferDescriptor buffer;
+    buffer.byteSize = 32ULL * 16ULL * 4ULL;  // 与上面那张纹理字节数相同
+    buffer.elementStride = 8;
+    auto bufferLease = gles->acquireBuffer(buffer);
+    check(bufferLease.hasValue(), "分配一块缓冲");
+    if (bufferLease) {
+        check(!contains(bufferLease.value().descriptor().access,
+                        Access::hostMappable),
+              "缓冲也没有声明 hostMappable（没有 glMapBufferRange）");
+        check(gles->bufferFor(bufferLease.value().descriptor()).hasValue(),
+              "拿得到缓冲句柄");
+        check(!gles->textureFor(bufferLease.value().descriptor()),
+              "缓冲的描述符取不到纹理");
+    }
+
+    // 不认识的内部格式如实拒绝。
+    ImageDescriptor exotic = rgba8(8, 8);
+    exotic.sample = SampleType::float32;
+    exotic.bitsPerSample = 32;
+    check(!gles->acquireImage(exotic), "不认识的内部格式被拒绝");
+}
+
+void testNothingIsMappable(const GlApi& api) {
+    auto pool = GlesResourcePool::create(api);
+    if (!pool) return;
+    auto hostPool = HostResourcePool::create();
+    auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
+    GlesResourceAccess access{pool.value(), hostAccess};
+
+    auto imageLease = pool.value()->acquireImage(rgba8(16, 8));
+    BufferDescriptor bufferDescriptor;
+    bufferDescriptor.byteSize = 64;
+    bufferDescriptor.elementStride = 4;
+    auto bufferLease = pool.value()->acquireBuffer(bufferDescriptor);
+    check(imageLease.hasValue() && bufferLease.hasValue(), "申请两样资源");
+    if (!imageLease || !bufferLease) return;
+
+    auto writable = access.mapOutput(imageLease.value(), rgba8(16, 8));
+    check(!writable, "纹理的写映射被拒绝");
+    if (!writable) {
+        check(writable.error().code() == ErrorCode::unsupported,
+              "理由是不支持，不是尚未就绪");
+    }
+    auto writableBuffer =
+        access.mapOutputBuffer(bufferLease.value(), bufferDescriptor);
+    check(!writableBuffer, "缓冲的写映射也被拒绝（这一条是 GLES 独有的）");
+    if (!writableBuffer) {
+        check(writableBuffer.error().code() == ErrorCode::unsupported,
+              "理由同样是不支持");
+    }
+
+    auto publishedImage = std::move(imageLease).value().publish(Completion{});
+    auto publishedBuffer = std::move(bufferLease).value().publish(Completion{});
+    if (publishedImage) {
+        const ImageSurface surface{rgba8(16, 8),
+                                   std::move(publishedImage).value()};
+        check(!access.mapRead(surface), "纹理的读映射被拒绝");
+    }
+    if (publishedBuffer) {
+        const BufferSurface surface{bufferDescriptor,
+                                    std::move(publishedBuffer).value()};
+        check(!access.mapReadBuffer(surface), "缓冲的读映射被拒绝");
+    }
+}
+
+void testExplicitTransferRoundTrip(const GlApi& api) {
+    auto pool = GlesResourcePool::create(api);
+    if (!pool) return;
+    auto hostPool = HostResourcePool::create();
+    auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
+    GlesResourceAccess access{pool.value(), hostAccess};
+
+    const ImageDescriptor descriptor = rgba8(16, 8);
+
+    // 逐像素不同的源。整幅常数会让"搬过去的是不是这一块"无法观测，
+    // 行错位也看不出来。
+    auto sourceLease = hostPool->acquireImage(descriptor);
+    if (!sourceLease) return;
+    {
+        auto view = hostAccess->mapOutput(sourceLease.value(), descriptor);
+        if (!view) return;
+        auto plane = view.value()->plane(0U);
+        if (!plane) return;
+        for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+            std::uint8_t* row = plane.value().data + y * plane.value().rowStride;
+            for (std::uint32_t x = 0; x < descriptor.width; ++x) {
+                row[x * 4U + 0U] = static_cast<std::uint8_t>(x * 8U + 1U);
+                row[x * 4U + 1U] = static_cast<std::uint8_t>(y * 16U + 2U);
+                row[x * 4U + 2U] = static_cast<std::uint8_t>(x + y * 3U);
+                row[x * 4U + 3U] = 255U;
+            }
+        }
+    }
+    auto sourcePublished = std::move(sourceLease).value().publish(Completion{});
+    if (!sourcePublished) return;
+    const ImageSurface hostSource{descriptor,
+                                  std::move(sourcePublished).value()};
+
+    auto deviceLease = pool.value()->acquireImage(descriptor);
+    if (!deviceLease) return;
+    check(access.hostTransferCount() == 0U, "传输前计数为零");
+    auto uploaded =
+        access.uploadFromHost(hostSource, deviceLease.value(), descriptor);
+    check(uploaded.hasValue(), "上传成功");
+    if (!uploaded) {
+        std::printf("  [调试] %s\n", uploaded.error().message().c_str());
+        return;
+    }
+    check(access.hostTransferCount() == 1U, "上传计了一次");
+
+    auto devicePublished = std::move(deviceLease).value().publish(Completion{});
+    if (!devicePublished) return;
+    const ImageSurface deviceSurface{descriptor,
+                                     std::move(devicePublished).value()};
+
+    auto landingLease = hostPool->acquireImage(descriptor);
+    if (!landingLease) return;
+    auto landed = access.copyToHost(deviceSurface, descriptor,
+                                    std::move(landingLease).value());
+    check(landed.hasValue(), "回读成功");
+    if (!landed) {
+        std::printf("  [调试] %s\n", landed.error().message().c_str());
+        return;
+    }
+    check(access.hostTransferCount() == 2U, "回读也计一次");
+    check(access.hostTransferBytes() == 16ULL * 8ULL * 4ULL * 2ULL,
+          "两次传输的字节数都记对了");
+
+    const ImageSurface landedSurface{descriptor, std::move(landed).value()};
+    auto originalView = hostAccess->mapRead(hostSource);
+    auto landedView = hostAccess->mapRead(landedSurface);
+    if (originalView && landedView) {
+        auto a = originalView.value()->plane(0U);
+        auto b = landedView.value()->plane(0U);
+        bool identical = a.hasValue() && b.hasValue();
+        if (identical) {
+            const std::size_t rowBytes =
+                static_cast<std::size_t>(descriptor.width) * 4U;
+            for (std::uint32_t y = 0; y < descriptor.height && identical; ++y) {
+                identical = std::memcmp(a.value().data + y * a.value().rowStride,
+                                        b.value().data + y * b.value().rowStride,
+                                        rowBytes) == 0;
+            }
+        }
+        check(identical, "绕一圈回来逐字节相同（上传与回读都没有错位）");
+    }
+
+    // 目标带 padding：回读必须按**映射给出的行跨度**逐行写。
+    {
+        ImageDescriptor wide = descriptor;
+        wide.width = descriptor.width * 2U;
+        wide.validRegion = Rect{0, 0, wide.width, wide.height};
+        auto paddedLease = hostPool->acquireImage(wide);
+        if (paddedLease) {
+            auto padded = access.copyToHost(deviceSurface, descriptor,
+                                            std::move(paddedLease).value());
+            check(padded.hasValue(), "回读到带 padding 的面成功");
+            if (padded) {
+                const ImageSurface paddedSurface{descriptor,
+                                                 std::move(padded).value()};
+                auto paddedView = hostAccess->mapRead(paddedSurface);
+                auto originView = hostAccess->mapRead(hostSource);
+                if (paddedView && originView) {
+                    auto a = originView.value()->plane(0U);
+                    auto b = paddedView.value()->plane(0U);
+                    bool same = a.hasValue() && b.hasValue();
+                    if (same) {
+                        check(b.value().rowStride > a.value().rowStride,
+                              "落地面的行跨度确实更大（夹具有效）");
+                        const std::size_t rowBytes =
+                            static_cast<std::size_t>(descriptor.width) * 4U;
+                        for (std::uint32_t y = 0;
+                             y < descriptor.height && same; ++y) {
+                            same = std::memcmp(
+                                       a.value().data + y * a.value().rowStride,
+                                       b.value().data + y * b.value().rowStride,
+                                       rowBytes) == 0;
+                        }
+                    }
+                    check(same, "带 padding 的回读逐行相同");
+                }
+            }
+        }
+    }
+
+    // 跨域串号：三个池都从 1 开始发号。
+    {
+        auto hostLease = hostPool->acquireImage(descriptor);
+        if (hostLease) {
+            check(!pool.value()->textureFor(hostLease.value().descriptor()),
+                  "GLES 池拒绝主机域的描述符");
+        }
+    }
+
+    // 缓冲上传的字节数必须与租约一致。
+    {
+        BufferDescriptor buffer;
+        buffer.byteSize = 64;
+        buffer.elementStride = 4;
+        auto lease = pool.value()->acquireBuffer(buffer);
+        if (lease) {
+            std::vector<std::byte> tooSmall(32);
+            check(!access.uploadBuffer(lease.value(), tooSmall),
+                  "字节数与租约不符的缓冲上传被拒绝");
+            std::vector<std::byte> exact(64);
+            check(access.uploadBuffer(lease.value(), exact).hasValue(),
+                  "字节数一致时上传成功");
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::printf("GLES 资源域的契约\n");
+
+    GlesContext context;
+    if (Status ready = context.initialize(); !ready) {
+        std::printf("\n这台机器上没有可用的 GLES：%s\n",
+                    std::move(ready).error().message().c_str());
+        std::printf("契约要求这种情况返回错误而不是崩溃——已满足。\n");
+        return failures == 0 ? 77 : 1;
+    }
+
+    testLeaseLifecycle(context.api());
+    testNothingIsMappable(context.api());
+    testExplicitTransferRoundTrip(context.api());
+
+    if (failures != 0) {
+        std::printf("\n%d 处不满足\n", failures);
+        return 1;
+    }
+    std::printf("\n全部通过\n");
+    return 0;
+}

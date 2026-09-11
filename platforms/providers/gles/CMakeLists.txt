@@ -21,6 +21,8 @@ add_library(pano_provider_gles STATIC
     src/kernels/p010_convert.cpp
     src/kernels/pano_rect.cpp
     src/resource_cache.cpp
+    src/resource_access.cpp
+    src/resource_pool.cpp
     src/transfer.cpp
     src/gl_conformance.cpp
 )
@@ -38,6 +40,17 @@ if(NOT WIN32)
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_provider_gles_resource_pool
+        tests/test_resource_pool.cpp)
+    target_link_libraries(pano_test_provider_gles_resource_pool
+        PRIVATE Pano::ProviderGles Pano::HostProvider)
+    set_target_properties(pano_test_provider_gles_resource_pool PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.gles.resource_pool
+        COMMAND pano_test_provider_gles_resource_pool)
+    set_tests_properties(provider.gles.resource_pool PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
     add_executable(pano_test_provider_gles tests/test_context.cpp)
     target_link_libraries(pano_test_provider_gles PRIVATE Pano::ProviderGles Pano::InteropDmaBuf)
     set_target_properties(pano_test_provider_gles PROPERTIES
