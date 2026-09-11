@@ -179,3 +179,9 @@ psk_test(migration_compensation_postprocess cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_compensation_postprocess PROPERTIES LABELS "migration")
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_edge_compensation PROPERTIES LABELS "migration")
+# GLES 全局旋转的等价性对照只在有 GLES 后端的构建里加入；没有 GPU 栈时
+# 用例自己返回 77 记为跳过。
+if(PANOSTITCHKIT_HAS_GLES_GPU)
+    psk_test(migration_gles_global_rotation cpp Pano::ProviderGles)
+    set_tests_properties(sdk.migration_gles_global_rotation PROPERTIES LABELS "migration")
+endif()
