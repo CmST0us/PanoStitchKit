@@ -9,7 +9,7 @@
 #   PSK_RK_BARE      板子上的裸库路径，默认 ~/psk.git
 #   PSK_RK_WORK      当前树的工作树路径，默认 ~/psk
 #   PSK_RK_BASELINE  基线工作树路径，默认 ~/psk-baseline
-#   PSK_RK_MATERIAL  素材路径，默认 ~/test.OSV
+#   PSK_RK_MATERIAL  素材路径，相对路径按**板子上的** home 解析，默认 test.OSV
 #
 # 用法：
 #   tools/dev/export-parity-rk3588.sh                  # 与 b31bddd（重构起点）对拍
@@ -20,7 +20,14 @@ host=${PSK_RK_HOST:-flange@172.17.30.177}
 bare=${PSK_RK_BARE:-psk.git}
 work=${PSK_RK_WORK:-psk}
 baseline_dir=${PSK_RK_BASELINE:-psk-baseline}
-material=${PSK_RK_MATERIAL:-~/test.OSV}
+# 不要在这里写 ~/：本机 shell 会先把它展开成本机的 home，素材就找不到了。
+material=${PSK_RK_MATERIAL:-test.OSV}
+
+# 相对路径按板子上的 home 解析。
+case "$material" in
+    /*) ;;
+    *) material="$(ssh "$host" 'echo $HOME')/$material" ;;
+esac
 
 baseline_ref=${1:-b31bddd}
 shift || true
