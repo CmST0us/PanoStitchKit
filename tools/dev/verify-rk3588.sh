@@ -40,13 +40,17 @@ echo "==> 推送 $branch ($head) 到 $host:$bare"
 git push --no-verify --force "ssh://$host/~/$bare" "HEAD:refs/heads/$branch"
 
 echo "==> 在板子上同步工作树"
+# 板子上那份是**可丢弃的镜像**，不是开发用的工作树：本机为了快速迭代常常直接
+# rsync 过去，留下的改动没有保留价值。所以这里强制对齐——但只用 `git clean -fd`
+# 而不带 -x，构建目录在 .gitignore 里，不会被删，增量构建得以保留。
 ssh "$host" "
 set -e
 export GIT_LFS_SKIP_SMUDGE=1
 test -d $work || git clone $bare $work
 cd $work
 git fetch origin
-git checkout -q --detach $head
+git checkout -f --detach $head
+git clean -qfd
 git rev-parse --short HEAD
 "
 
