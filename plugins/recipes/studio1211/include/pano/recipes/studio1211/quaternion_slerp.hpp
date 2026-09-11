@@ -41,4 +41,14 @@ Quaternion normalizedForDjiViewHold(const Quaternion& q) noexcept;
 // 上没差"证不了"所有输入上都没差"。这里的成本只有几行。
 Quaternion inverseForDjiViewHold(const Quaternion& q) noexcept;
 
+// 旋转矩阵 → 四元数，四分支取最大对角元的那条。
+//
+// 分支选择不是优化：迹接近 -1 时第一条分支的 `sqrt(trace + 1)` 会趋零，除法放大
+// 舍入。四条分支的**比较顺序**逐字保留——`rows[0][0] > rows[1][1] && rows[0][0] >
+// rows[2][2]` 在两者相等时选后一条，换成 `>=` 会在对称输入上换分支，结果差在最后
+// 一两位。
+//
+// 收尾用 `normalizedForDjiViewHold()`，不是 Core 的 `normalized()`：见上面那条。
+Quaternion quaternionFromRotationMatrix(const Matrix3& matrix) noexcept;
+
 }  // namespace pano::recipes::studio1211

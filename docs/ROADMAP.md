@@ -1655,12 +1655,48 @@ equalWeights 改成 novelLinear 20 处、simple 路径不转达补偿开关 20 �
 
 ### `stitcher.cpp` 的进度
 
-3925 行里已迁出：三条混合权重曲线、DJI slerp/归一化/求逆、ViewHold 采样表与两条重采样、
-全景 remap 表与两条 warp、8/16 位线性融合、warp 后融合与标量增益、曝光增益场的整条链、
-simple/flow/AI 三条拼接编排、seam 带的截取与回填、产品配置解析与 seam 几何、以及顶层的
-产品级分派。**剩下的是 ViewHold 的构造**（`makeDngViewHold` / 四条 `makeVideoViewHold` /
-`djiVideoPanoramaToImu`）——它们读 DNG 与视频元数据，按 ROADMAP 要拆成 recipes 与
-research/harness 两边。
+### ViewHold 的构造：五个入口里四个是转发壳
+
+旧实现有五个 `makeViewHold` 系入口，分别吃 DNG 元数据、视频元数据、视频元数据 + 切片
+时序……差别全在"从哪儿把这几个值取出来"，真正的计算只有两行：
+
+```
+panoramaToImu = normalize(cameraImuExtrinsic × extrinsicQuaternion(pitch, yaw, roll))
+reverseScan   = sensorDirection < 0
+```
+
+迁过来的版本只收**已经取出来的**值：容器解析留在调用方，配方不认识 DNG 也不认识 MP4。
+五个入口因此收成两对（逐行 / 切片中心，各有"从标定算"和"直接给 panoramaToImu"两种）。
+
+顺带补上两个此前漏掉的数值件：`quaternionFromRotationMatrix`（四条分支按迹与对角元挑，
+比较顺序逐字保留）与 `djiExtrinsicQuaternion`。两者的收尾都用 `normalizedForDjiViewHold`
+而不是 Core 的 `normalized()`——这条在 ViewHold 迁移时就记过，这次是同一条的下游。
+
+#### 对照抓到一个真 bug
+
+第一版 `buildViewHold` 里，`panoramaToImuFromCalibration` 归一化了一次，`assemble` 又
+归一化了一次。**归一化不是幂等的**：`x * (1/|q|)` 里的 `|q|` 第二次算出来未必恰好是 1.0。
+120 组里有 3 组在末位上与旧实现分叉，逐位对照立刻报了出来。
+
+修法是让 `assemble` 原样存，由"直接给 panoramaToImu"的那两个入口自己归一化一次——对应
+旧实现的同一处。把这个 bug 重新塞回去当第五条变异，对照稳定报 3 处失败。
+
+> 值得记的是：这个 bug 用"看起来对不对"是发现不了的——差异在双精度的最后一两位。
+> 逐位对照的价值正在这里，而它要求新实现**不多做也不少做**一步归一化。
+
+另外四条变异：乘法顺序反过来 20 处、扫描方向改用 `<= 0` 20 处、矩阵→四元数的第二条分支
+判据改用 `>=` 20 处、收尾改用 Core 的 `normalized()` 20 处。欧拉角特意扫到 180° 附近，
+让四条分支都命中（对照里有一条守卫直接统计命中了几条，结果是 4/4）。
+
+### `stitcher.cpp` 迁移完成
+
+3925 行里的每一族都已迁出并逐位对照：三条混合权重曲线、DJI slerp/归一化/求逆/矩阵转换、
+ViewHold 采样表与两条重采样、ViewHold 的构造、全景 remap 表与两条 warp、8/16 位线性融合、
+warp 后融合与标量增益、曝光增益场的整条链、simple/flow/AI 三条拼接编排、seam 带的截取与
+回填、产品配置解析与 seam 几何、以及顶层的产品级分派。
+
+唯一没有迁的是**高精度那条链**——它是独立子系统（`high_precision_pipeline.cpp`），分派按
+接口注入它。按三步迁移规则，`stitcher.cpp` 的退休仍然留到 P5。
 
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
