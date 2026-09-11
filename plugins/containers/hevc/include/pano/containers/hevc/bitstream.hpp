@@ -18,10 +18,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "pano/containers/hevc/configuration.hpp"
 #include "pano/core/result.hpp"
+#include "pano/core/time.hpp"
 
 namespace pano::containers::hevc {
 
@@ -76,6 +78,29 @@ struct SpsConfigurationFields {
 
 Result<SpsConfigurationFields> parseSpsConfigurationFields(
     const std::vector<std::uint8_t>& spsNal);
+
+// 一个编码后的 HEVC 样本。
+//
+// 这个类型原先在 OSV 解复用器里（`osv::VideoSample`），但它不是容器概念：解复用器
+// 产它、MP4 muxer 消费它、编码器产它、解码器消费它——四个用户跨三层。放在这里，
+// OSV 侧留一个别名。
+//
+// 数据**始终**是 4 字节长度前缀的 access unit，不是 Annex-B。两者的字节不同，混用
+// 不会报错，只会让解码器把长度字段当成 NAL 内容读。
+struct Sample {
+    std::vector<std::uint8_t> data;
+    // 分属不同时钟：presentation 与 decode。类型带 ClockID，混用编译不过。
+    MediaTime presentationTime;
+    MediaTime decodeTime;
+    MediaTime duration;
+    bool keyframe = false;
+    // 同步帧上携带该路的 VPS/SPS/PPS。
+    std::optional<ParameterSets> parameterSets;
+    // 同步帧上携带完整的 hvcC（atom payload，不含 atom header）。
+    // 用 optional 而不是空 vector 表示"没有"：非同步帧是**根本没有** hvcC，
+    // 与"有一个长度为零的 hvcC"不是一回事，后者是坏数据。
+    std::optional<std::vector<std::uint8_t>> decoderConfigurationRecord;
+};
 
 // 用 VPS/SPS/PPS 组装 hvcC。`arrayCompleteness` 固定为 true：这三个参数集就是
 // 编码器为整条流生成的全部集合。

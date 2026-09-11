@@ -26,6 +26,7 @@
 #include <variant>
 #include <vector>
 
+#include "pano/containers/hevc/bitstream.hpp"
 #include "pano/containers/hevc/configuration.hpp"
 #include "pano/contracts/image.hpp"
 #include "pano/core/result.hpp"
@@ -127,21 +128,12 @@ struct PacketSideData {
     std::vector<std::uint8_t> data;
 };
 
-// 一个 HEVC 样本。数据始终是 4 字节长度前缀的 access unit，不是 Annex-B。
-struct VideoSample {
-    std::vector<std::uint8_t> data;
-    // 分属不同时钟：presentation 与 decode。类型带 ClockID，混用编译不过。
-    MediaTime presentationTime;
-    MediaTime decodeTime;
-    MediaTime duration;
-    bool keyframe = false;
-    // 同步帧上携带该路的 VPS/SPS/PPS。
-    std::optional<hevc::ParameterSets> parameterSets;
-    // 同步帧上携带该路完整的 hvcC（atom payload，不含 atom header）。
-    // 用 optional 而不是空 vector 表示"没有"：非同步帧是**根本没有** hvcC，
-    // 与"有一个长度为零的 hvcC"不是一回事，后者是坏数据。
-    std::optional<std::vector<std::uint8_t>> decoderConfigurationRecord;
-};
+// 一个 HEVC 样本。
+//
+// 这个类型已提升到 `pano/containers/hevc/bitstream.hpp` 的 `hevc::Sample`——
+// 解复用器产它、MP4 muxer 消费它、编码器产它、解码器消费它，四个用户跨三层，
+// 不是容器概念。保留别名，调用方不必改。
+using VideoSample = hevc::Sample;
 
 struct CameraVideoPacket {
     Camera camera = Camera::camera01Slave;
