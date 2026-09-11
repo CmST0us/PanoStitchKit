@@ -33,6 +33,41 @@
 
 namespace pano::recipes::studio1211 {
 
+// seam 带在全景里的位置。
+struct SeamCrop {
+    std::size_t firstRow = 0;
+    std::size_t height = 0;
+};
+
+// 为**没有** CSV/EIS 网格的便捷入口挑一条近似的中央带。
+//
+// 它不冒充产品的 PanoRect 提取：产品按标定网格取 seam，这里只是按重叠区中心
+// 居中截一条。两者在同一张图上给出的行范围不同，所以便捷入口的结果**不能**
+// 当作产品输出的对照基准——它只是"没有网格时也能跑完整条链"的那条路。
+SeamCrop approximateSeamCrop(std::size_t panoramaHeight,
+                             const RemapOptions& options,
+                             std::size_t requestedHeight) noexcept;
+
+// 把拼好的 seam 带贴回全景：带以上取 upper、带以内取 seam、带以下取 lower。
+Result<platforms::host::ImageBuffer> composePanoramaFromSeam(
+    const platforms::host::ImageSpan& upper,
+    const platforms::host::ImageSpan& lower,
+    const platforms::host::ImageSpan& seam, std::size_t firstRow);
+
+// 把全景坐标系的逐列边界搬进 seam 带的坐标系，越界夹取。
+//
+// 两条边界的上界**不同**：upper 的末行夹到 height-1，lower 的首行夹到 height。
+// 后者多一格是因为"整列都没有下路"用 height 表示，夹到 height-1 会把它误作
+// "最后一行有效"。
+platforms::host::WarpedMaskBoundaries cropMaskBoundaries(
+    const platforms::host::WarpedMaskBoundaries& source, std::size_t firstRow,
+    std::size_t height);
+
+// 反向：把 seam 带坐标系的边界搬回全景坐标系。
+void translateMaskBoundaries(platforms::host::WarpedMaskBoundaries& boundaries,
+                             std::size_t firstRow,
+                             std::size_t panoramaHeight) noexcept;
+
 struct SimpleStitchOptions {
     BlendOptions blend;
     // 对应产品 simpleStitchSeams 的宿主前导。equal / equal-mask 两种选择必须
@@ -65,6 +100,20 @@ struct SimpleStitchResult {
     bool compensated = false;
     std::optional<platforms::host::ImageBuffer> sunGlareGamma;
 };
+
+// 按融合模式路由到已迁好的入口。**这是编排，算法一条都不在这里：**
+//
+//   * 五种线性模式 → `blendWarpedPanorama()`；
+//   * multiband 两种 → 先 `applyScalarGain()` 施加两路增益，再 `blendMultiBandLowHigh()`；
+//   * 三种 AI-color → 同样先施加增益，再交给 `multiband.hpp` 的 NN 入口。
+//
+// 增益那一步**只对 multiband 与 AI-color 做**：线性模式在融合内部乘增益，在外面
+// 先乘一遍会乘两次。这条不对称来自产品，不是简化。
+Result<platforms::host::ImageBuffer> blendWarpedByMode(
+    const platforms::host::ImageSpan& upper,
+    const platforms::host::ImageSpan& lower,
+    const platforms::host::WarpedMaskBoundaries& boundaries,
+    const BlendOptions& blend);
 
 // 对**已经 warp 好**的两张 seam 纹理执行产品的 simpleStitchSeams 顺序：
 // 去眩光 → 曝光增益场 → 曝光补偿 → alpha 覆盖扫描 → 融合。

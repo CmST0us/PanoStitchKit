@@ -1573,6 +1573,27 @@ multiband 第四次由组合覆盖：`applyScalarGain(upper, slaveGain)` +
 分派函数本身（`stitchExtractedDjiSeamsWithDjiStudioDispatch` /
 `stitchDualFisheyeWithDjiStudioDispatch`）还没迁——它要路由到尚未迁出的光流与 AI 两族。
 
+### 光流拼接：一条**看不出来**的顺序，和一个被实测收紧的断言
+
+光流那条链与 simple 只差一步：融合之前先估一次双向光流把两路对齐。但那一步牵出一条
+隐含顺序——产品在去眩光**之前**只构建一次 low 纹理，估流复用那两张 low，warp 读的却是
+可能已被去眩光改写的 full。
+
+我最初把注释写成"从改写后的 full 重新下采样会得到不同的光流"，暗示只有去眩光真的改了
+full 时才分叉。变异实测否掉了这个条件：把 `estimatePisFlowWithPreparedLow` 换成
+`estimatePisFlow(full, full)`，对照里**五档全部**失败，包括去眩光关闭、full 根本没被
+改写的四档。也就是说这两条下采样本身就不等价。注释已按实测收紧。
+
+> 这是本轮第五次"写下一条带条件的数值断言，然后被测量改掉条件"。规矩仍然有效：
+> **写下约束时就要说它在什么情况下会被违反，并且让对照真的去测那个情况。**
+
+顺带把融合模式的路由显式化成 `blendWarpedByMode()`：线性走 `warped_blend`，multiband 与
+AI-color 先施加标量增益再交给 `multiband.hpp`。增益那一步**只对后两类做**——线性模式在
+融合内部乘增益，在外面先乘一遍会乘两次。这条不对称来自产品，不是简化。
+
+反向验证五条全部生效：改用自行下采样 10 处、覆盖阈值两个分支对调 10 处、不把边界搬回
+全景坐标系 1 处、回填时带上下来源对调 1 处、近似 seam 带不再按带高居中 3 处。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
