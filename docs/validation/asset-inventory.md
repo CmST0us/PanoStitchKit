@@ -185,8 +185,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_eis_rotation, migration_flow_stitch, migration_pano_mesh, migration_panorama_remap, migration_stitch |
-| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_dng_metadata, migration_eis, migration_eis_rotation, migration_flow_stitch, migration_pano_mesh, migration_panorama_remap, migration_stitch |
+| `dng_metadata.cpp` | 851 | ✓ | eis_rotation, migration_ai_stitch, migration_dng_metadata, migration_eis, migration_eis_rotation, migration_flow_stitch, migration_pano_mesh, migration_panorama_remap, migration_stitch |
+| `dng_metadata.hpp` | 136 | ✓ | eis_rotation, migration_ai_stitch, migration_dng_metadata, migration_eis, migration_eis_rotation, migration_flow_stitch, migration_pano_mesh, migration_panorama_remap, migration_stitch |
 
 ### plugins/recipes/studio1211　`P2`　45 文件 / 16,808 行
 
@@ -328,8 +328,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 行数 | 产品 | 测试引用 |
 | --- | ---: | :---: | --- |
-| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline, migration_blend_weights, migration_flow_stitch, migration_multiband_blend, migration_panorama_remap, migration_stitch, migration_studio_dispatch, migration_view_hold, migration_warped_blend |
-| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline, migration_blend_weights, migration_flow_stitch, migration_multiband_blend, migration_panorama_remap, migration_stitch, migration_studio_dispatch, migration_view_hold, migration_warped_blend |
+| `stitcher.cpp` | 3925 | ✓ | high_precision_pipeline, migration_ai_stitch, migration_blend_weights, migration_flow_stitch, migration_multiband_blend, migration_panorama_remap, migration_stitch, migration_studio_dispatch, migration_view_hold, migration_warped_blend |
+| `stitcher.hpp` | 743 | ✓ | high_precision_pipeline, migration_ai_stitch, migration_blend_weights, migration_flow_stitch, migration_multiband_blend, migration_panorama_remap, migration_stitch, migration_studio_dispatch, migration_view_hold, migration_warped_blend |
 
 ### research/harness/dji-hosts　`P0`　14 文件 / 8,008 行
 
@@ -506,7 +506,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/metal_p010.mm` | P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ platforms/providers/metal/kernels/p010_convert；provider 也因此补上了 compute dispatch（此前三个已迁 kernel 都是 render pipeline）。会话外观、CVMetalTextureCache 的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧互操作那一片，是切片边界 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
-| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口与 RGBA16 的线性融合 → panorama_remap（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；8 位的线性融合同样迁入，而 multiband / AI-color **不需要**在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合与旧实现逐字节相同（第三次同类验证）；warp 之后的融合（8/16 位五种线性模式）与它的标量增益 → warped_blend，边界改由实际 alpha 扫描给出，与 remap 表的那条分开——补偿与光流会在 warp 之后改写 alpha，两者此后不再一致，multiband 再次由组合覆盖（第四次同类验证）；拼接编排（simpleStitchSeams 的五步顺序、从鱼眼原图的全程入口、按格式分叉的便捷入口与 RGBA16 那条）→ stitch，曝光增益场的整条链 → exposure_field::computeExposureGainField——两者都只有编排没有算法，对照钉的是**顺序**；产品配置解析（两条 selector、设备类型、并行开关）与 seam 几何 → studio_dispatch，38880 组几何穷举逐位相同；光流对齐的拼接编排（seam 入口与从鱼眼原图的全程入口，含 seam 带的截取与回填）→ flow_stitch，融合模式的路由 blendWarpedByMode 落在stitch。AI 光流那一族与顶层的 Studio 分派待迁 |
+| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口与 RGBA16 的线性融合 → panorama_remap（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）；8 位的线性融合同样迁入，而 multiband / AI-color **不需要**在这里重写——warp + multiband.hpp 里早已迁好的融合，其组合与旧实现逐字节相同（第三次同类验证）；warp 之后的融合（8/16 位五种线性模式）与它的标量增益 → warped_blend，边界改由实际 alpha 扫描给出，与 remap 表的那条分开——补偿与光流会在 warp 之后改写 alpha，两者此后不再一致，multiband 再次由组合覆盖（第四次同类验证）；拼接编排（simpleStitchSeams 的五步顺序、从鱼眼原图的全程入口、按格式分叉的便捷入口与 RGBA16 那条）→ stitch，曝光增益场的整条链 → exposure_field::computeExposureGainField——两者都只有编排没有算法，对照钉的是**顺序**；产品配置解析（两条 selector、设备类型、并行开关）与 seam 几何 → studio_dispatch，38880 组几何穷举逐位相同；光流对齐的拼接编排（seam 入口与从鱼眼原图的全程入口，含 seam 带的截取与回填）→ flow_stitch，融合模式的路由 blendWarpedByMode 落在stitch；AI 光流那一族（core/cap 的两级舍入、动态接缝的两次坐标搬运、cap 的固定回填方向）→ ai_stitch。只剩顶层的 Studio 分派待迁 |
 | `src/video_toolbox_codec.mm` | HEVC Main10 的**解码器与编码器**（都是 host P010 那一路）→ platforms/providers/apple-video；配置校验拆成不碰 VideoToolbox 的纯函数，任何平台都测；CF/CoreMedia 的支撑（所有权包装、时间换算、颜色标签、P010 属性）两边共用一份。capabilities 查询与编解码器的原生 CVPixelBuffer 出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |
 
 ### 待迁移的前 20 大文件
