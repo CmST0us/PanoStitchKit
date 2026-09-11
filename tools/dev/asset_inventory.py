@@ -294,9 +294,13 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "（8/16 位五种线性模式）与它的标量增益 → warped_blend，"
                        "边界改由实际 alpha 扫描给出，与 remap 表的那条分开——"
                        "补偿与光流会在 warp 之后改写 alpha，两者此后不再一致，"
-                       "multiband 再次由组合覆盖（第四次同类验证）。拼接编排与 DJI "
-                       "Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 "
-                       "research/harness 两边）",
+                       "multiband 再次由组合覆盖（第四次同类验证）；拼接编排"
+                       "（simpleStitchSeams 的五步顺序、从鱼眼原图的全程入口、"
+                       "按格式分叉的便捷入口与 RGBA16 那条）→ stitch，曝光增益场"
+                       "的整条链 → exposure_field::computeExposureGainField——"
+                       "两者都只有编排没有算法，对照钉的是**顺序**。DJI Studio "
+                       "分派待迁（按 ROADMAP 要拆成 recipes 与 research/harness "
+                       "两边）",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
                         "搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ "
                         "platforms/providers/metal/kernels/p010_convert；"

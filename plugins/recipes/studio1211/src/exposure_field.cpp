@@ -2895,4 +2895,99 @@ Result<CompensatedPair> applyExposureCompensation(
     return result;
 }
 
+
+Result<ExposureGainField> computeExposureGainField(
+    const platforms::host::ImageSpan& upper,
+    const platforms::host::ImageSpan& lower,
+    const ExposurePipelineOptions& options) {
+    auto prepass =
+        computeExposureHistogramPrepass(upper, lower, options.histogram_prepass);
+    if (!prepass) return std::move(prepass).error();
+
+    ExposureBlockAnalysisOptions block_options = options.block_analysis;
+    // 块数不能多于列数：多了之后块划分退化成空块，而窄图上这真的会发生。
+    if (block_options.block_count > upper.descriptor.width) {
+        block_options.block_count = upper.descriptor.width;
+    }
+    auto analysis_result =
+        computeExposureBlockAnalysis(prepass.value(), block_options);
+    if (!analysis_result) return std::move(analysis_result).error();
+    ExposureBlockAnalysis analysis = std::move(analysis_result).value();
+
+    const std::size_t width = upper.descriptor.width;
+    ExposureStatisticsOptions statistics_options;
+    statistics_options.upper_valid_height.resize(width);
+    statistics_options.lower_valid_height.resize(width);
+    for (std::size_t x = 0; x < width; ++x) {
+        statistics_options.upper_valid_height[x] =
+            prepass.value().columns[x].upper_valid_height;
+        statistics_options.lower_valid_height[x] =
+            prepass.value().columns[x].lower_valid_height;
+    }
+    statistics_options.column_to_block = analysis.layout.column_to_block;
+    statistics_options.histogram_blocks.resize(analysis.blocks.size());
+    for (std::size_t index = 0; index < analysis.blocks.size(); ++index) {
+        const ExposureAnalyzedBlock& source = analysis.blocks[index];
+        ExposureHistogramBlockInfo& destination =
+            statistics_options.histogram_blocks[index];
+        destination.cosine_similarity = source.histogram.cosine_similarity;
+        destination.peak = source.histogram.peak_mass;
+        destination.mean_upper = source.mean_upper;
+        destination.mean_lower = source.mean_lower;
+        destination.valid = source.state;
+    }
+
+    auto columns = computeExposureColumnStatistics(
+        upper, lower, prepass.value().maskView(), statistics_options);
+    if (!columns) return std::move(columns).error();
+    auto block_statistics = aggregateExposureBlockStatistics(
+        columns.value(), analysis.layout.block_end_columns);
+    if (!block_statistics) return std::move(block_statistics).error();
+    if (block_statistics.value().size() != analysis.blocks.size()) {
+        return makeError(domain::contracts, ErrorCode::invalidFormat,
+                         "曝光统计块数与分析块数不一致");
+    }
+
+    const bool has_temporal_history =
+        options.temporal_state != nullptr && options.temporal_state->initialized;
+    if (has_temporal_history &&
+        options.temporal_state->previous_gains.size() != analysis.blocks.size()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "曝光时域历史的块数与当前分析不一致");
+    }
+
+    std::vector<ExposureBlockGains> gains(analysis.blocks.size());
+    for (std::size_t index = 0; index < analysis.blocks.size(); ++index) {
+        ExposureAnalyzedBlock& block = analysis.blocks[index];
+        SceneMetrics metrics;
+        metrics.cosineSimilarity = block.histogram.cosine_similarity;
+        metrics.peakMass = block.histogram.peak_mass;
+        metrics.spreadMass = block.histogram.spread_mass;
+        metrics.valid = block.state;
+        // 首尾两块是边界块：它们只有一侧有邻居，求解权重因此不同。
+        //
+        // 这一行在最终增益场上**不可观测**，但不要因此删掉它：实测中首尾两块总是
+        // state 0，求解结果随后被 interpolateInvalidExposureGains 用邻块锚点覆盖，
+        // 所以标记打不打都一样。把标记挪到第 1 块与倒数第 2 块则立刻改变输出——
+        // 通路是活的，只是端点被流水线自己挡住了。详见
+        // tests/test_migration_stitch.cpp 里的同名说明。
+        metrics.boundary = index == 0 || index + 1 == analysis.blocks.size();
+        const SolveWeights weights = adjustSolveWeights(metrics);
+        const ExposureBlockGains previous =
+            has_temporal_history ? options.temporal_state->previous_gains[index]
+                                 : ExposureBlockGains{};
+        const ExposureSolvedBlock solved = solveExposureBlockGains(
+            block_statistics.value()[index], weights, block, previous);
+        gains[index] = solved.gains;
+        // 求解会把块提升到状态 3/4 或退回 0，后续的插值与平滑都读这个状态。
+        block.state = solved.state;
+    }
+
+    auto field = postProcessExposureGains(gains, analysis, width,
+                                          options.temporal_state);
+    if (!field) return std::move(field).error();
+    field.value().device_type = options.device_type;
+    return std::move(field).value();
+}
+
 }  // namespace pano::recipes::studio1211
