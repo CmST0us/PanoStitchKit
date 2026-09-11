@@ -277,6 +277,9 @@ DEFERRED_BY_DECISION: dict[str, str] = {
     "src/hw_video_codec_ffmpeg.cpp": "P3.5；板子上没有可验证的 CUDA/VAAPI 设备"
                                     "（ROADMAP D-3）",
     "src/gpu_compute_cuda.cpp": "P3.5；同上（ROADMAP D-3）",
+    "src/stitcher.cpp": "每一族都已迁出并逐位对照（见下表的详细清单）；剩下的只有"
+                       "对高精度那条独立子系统的转发，而分派已改为按接口注入它。"
+                       "按三步迁移规则，旧实现的退休留到 P5",
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
