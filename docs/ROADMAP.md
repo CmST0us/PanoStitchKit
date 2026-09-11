@@ -1546,6 +1546,33 @@ multiband 第四次由组合覆盖：`applyScalarGain(upper, slaveGain)` +
 也就是说这条流水线自己保证了首尾块的求解结果进不了最终增益场。旧实现如此，这里逐字
 复现，并把"不可观测"同时写进代码注释与对照——免得下次有人看到 0 处失败就去删那一行。
 
+### 产品配置解析与 seam 几何：这类纯函数就该穷举
+
+两条 selector 的映射、设备类型、并行开关、seam 几何——全是确定性的配置数学，没有像素。
+对照因此**穷举**：拼接类型扫越界值、版本字符串扫白名单内外、并行掩码扫全部 256 个取值，
+几何扫半幅尺寸 × 五组比例的笛卡尔积，共 38880 组，逐位相同。
+
+值得穷举是因为 seam 几何的每一步舍入方式都不一样，而且中间量在 float 与 double 之间
+来回切：
+
+* 高精度与普通高度用 `nearestEven` —— 乘 0.5、round、自加、截断。它是"最近偶数尺寸、
+  半偶数点**远离零**"，**不是** ties-to-even；
+* AI 的 inner 留在 double 上算，是这条链上唯一不先收窄到 float 的一处；
+* Hwide 先除回比例再乘回去——看着是恒等，实测**不是**：中间量收窄到 float，最终
+  `nearestEven` 的输入因此不同；
+* 内部 H 只在裁切比例**不对称**时才清最低位。对称时 wide 本就是偶数，清不清一样。
+
+这四条都由变异实测钉住（分别 20、20、20、20 处失败，失败行数被打印上限截断）。半幅尺寸
+里特意放了 2.5 / 31.5 / 1920.5 这类能命中半偶数点的值——只扫整数尺寸的话，把 `nearestEven`
+写成 `2*lround(v/2)` 是测不出来的。
+
+两条 selector 的 fallback 方向**不同**（同步退 simple、整图退 dynamicFlow，5 在前者是未知
+值、在后者是 raw），对照里单独钉了这一条：合并两个 default 分支等于替产品选了一条它不会
+走的路。
+
+分派函数本身（`stitchExtractedDjiSeamsWithDjiStudioDispatch` /
+`stitchDualFisheyeWithDjiStudioDispatch`）还没迁——它要路由到尚未迁出的光流与 AI 两族。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

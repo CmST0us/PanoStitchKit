@@ -5,6 +5,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/ab_sun_glare.cpp
     src/panorama_remap.cpp
     src/stitch.cpp
+    src/studio_dispatch.cpp
     src/warped_blend.cpp
     src/quaternion_slerp.cpp
     src/view_hold.cpp
