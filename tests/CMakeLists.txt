@@ -272,6 +272,11 @@ if(APPLE)
     set_tests_properties(sdk.migration_apple_hevc_decoder PROPERTIES LABELS "migration")
     psk_test(migration_apple_hevc_encoder cpp Pano::ProviderAppleVideo)
     set_tests_properties(sdk.migration_apple_hevc_encoder PROPERTIES LABELS "migration")
+    psk_test(migration_metal_p010 mm Pano::ProviderMetal)
+    # 这条对照要引新模块的头，那些是 C++20；psk_test 默认给 .mm 设的是 17。
+    set_target_properties(psk_test_migration_metal_p010 PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+    set_tests_properties(sdk.migration_metal_p010 PROPERTIES LABELS "migration")
     psk_test(migration_metal_native_frame cpp Pano::ProviderMetal)
     set_tests_properties(sdk.migration_metal_native_frame PROPERTIES LABELS "migration")
     psk_test(migration_metal_fused cpp Pano::ProviderMetal)
