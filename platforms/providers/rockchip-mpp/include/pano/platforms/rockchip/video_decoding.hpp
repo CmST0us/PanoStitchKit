@@ -48,7 +48,7 @@ public:
     // 收下一批刚解出来的帧。
     void push(std::vector<DecodedFrame> frames);
 
-    Result<ReceiveOutcome> receive(ImageSurface* output);
+    Result<ReceiveOutcome> receive(DecodedPicture* output);
     // 排空结束：之后队列空了就是 endOfStream。
     void markFinished() noexcept { finished_ = true; }
     // seek：丢掉队列并重新开始宣告格式。
@@ -77,7 +77,7 @@ public:
         std::shared_ptr<platforms::host::HostResourcePool> pool);
 
     Result<SubmitOutcome> submit(EncodedSample sample) override;
-    Result<ReceiveOutcome> receive(ImageSurface* output) override;
+    Result<ReceiveOutcome> receive(DecodedPicture* output) override;
     Status drain() override;
     Status flush() override;
     Result<ImageDescriptor> currentFormat() const override;

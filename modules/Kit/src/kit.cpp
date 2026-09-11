@@ -42,7 +42,111 @@ PanoramaSession::PanoramaSession(
       coordinator_(clip, epoch),
       services_(std::move(services)),
       plan_(std::move(plan)),
-      executor_(plan_, registry, services_) {}
+      executor_(plan_, registry, services_),
+      registry_(&registry) {
+    // 计划的第一个 stage 是解码时，这个会话从**编码样本**开始。
+    //
+    // 在构造时定下来，不在每次 submit 时判：`PreparedComposition` 编译完计划
+    // 的那一刻答案就有了，让它每帧重算一遍只是给两处事实留下分叉的机会。
+    if (!plan_.stages().empty() &&
+        plan_.stages().front().capability == capabilities::videoDecoding) {
+        decodes_ = true;
+        decoderProvider_ = plan_.stages().front().provider;
+    }
+}
+
+Status PanoramaSession::openDecoder(CameraID camera,
+                                    VideoDecoderRequest request) {
+    if (!decodes_) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个计划不从解码开始，不需要解码器");
+    }
+    if (decoders_.find(camera) != decoders_.end()) {
+        // 重复开一路会把上一路的在途状态丢掉而不报错。要换流就换会话。
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这一路相机已经开过解码器了");
+    }
+    // 按**名字**取工厂。计划选定的是哪一个实现，用的就必须是哪一个——
+    // 理由与执行器那边相同。
+    auto factory =
+        registry_->acquireNamed<VideoDecoderFactory>(decoderProvider_);
+    if (!factory) return std::move(factory).error();
+    // 这里**不再**先问一遍 supports()：`open()` 必须拒绝 supports() 拒绝的
+    // 东西，那是 `VideoDecoderFactory` 的契约。多问一遍只会让同一个拒绝有两
+    // 种措辞，而两种措辞会慢慢分叉。
+    auto decoder = factory.value()->open(std::move(request));
+    if (!decoder) return std::move(decoder).error();
+    decoders_.emplace(camera, std::move(decoder).value());
+    return success();
+}
+
+Status PanoramaSession::submit(CameraID camera, EncodedSample sample) {
+    if (!decodes_) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个计划不从解码开始；请提交已解码的观测");
+    }
+    if (isTerminal(coordinator_.state())) {
+        return makeError(domain::kit, ErrorCode::notReady,
+                         "终态会话不可复用；新片段或 seek 需要新的会话")
+            .with("state", std::string{describe(coordinator_.state())});
+    }
+    const auto found = decoders_.find(camera);
+    if (found == decoders_.end()) {
+        return makeError(domain::kit, ErrorCode::notReady,
+                         "这一路相机还没有开解码器");
+    }
+    auto outcome = found->second->submit(std::move(sample));
+    if (!outcome) return Status{std::move(outcome).error()};
+    if (outcome.value() == SubmitOutcome::wouldBlock) {
+        // 背压原样透出去。在这一层吞掉它、把样本攒起来，只是把内存压力挪个
+        // 地方——`device_services.hpp` 的抬头写着这一条。
+        return makeError(domain::kit, ErrorCode::wouldBlock,
+                         "解码器满载，等 credit 后重试");
+    }
+
+    // 把这一路已经解出来的帧喂进配对器。
+    for (;;) {
+        DecodedPicture picture;
+        auto received = found->second->receive(&picture);
+        if (!received) return Status{std::move(received).error()};
+        if (received.value() == ReceiveOutcome::notReady ||
+            received.value() == ReceiveOutcome::endOfStream) {
+            break;
+        }
+        if (received.value() == ReceiveOutcome::formatChanged) {
+            // **第一次是初次宣告，不是流中途变格式。**
+            //
+            // 这两件事共用一个返回值：解码器在交出第一帧之前必然报一次
+            // formatChanged（在那之前它根本不知道格式）。把它当成"格式变了"
+            // 就会让每一路的第一帧都失败——而那正是这条用例抓到的。
+            auto format = found->second->currentFormat();
+            if (!format) return Status{std::move(format).error()};
+            const auto announced = announcedFormats_.find(camera);
+            if (announced == announcedFormats_.end()) {
+                announcedFormats_.emplace(camera, format.value());
+                continue;
+            }
+            // v1 不支持流中途换格式：下游的池与计划都是按一个尺寸冻结的。
+            // **如实失败**，不要拿新尺寸去喂旧池。
+            return makeError(domain::kit, ErrorCode::unsupportedCombination,
+                             "解码输出的格式在流中途变了；v1 的计划是冻结的")
+                .with("camera", std::to_string(camera.value()));
+        }
+        if (announcedFormats_.find(camera) == announcedFormats_.end()) {
+            // 解码器没宣告格式就交出帧，是它违反了协议。
+            return makeError(domain::kit, ErrorCode::notReady,
+                             "解码器在宣告格式之前就交出了帧");
+        }
+        CameraObservation observation;
+        observation.camera = camera;
+        observation.presentationTime = picture.presentationTime;
+        observation.image = std::move(picture.image);
+        if (Status accepted = submit(std::move(observation)); !accepted) {
+            return accepted;
+        }
+    }
+    return success();
+}
 
 Status PanoramaSession::bindStage(StageID stage,
                                   std::shared_ptr<StageBinding> binding) {
@@ -50,6 +154,16 @@ Status PanoramaSession::bindStage(StageID stage,
 }
 
 Status PanoramaSession::submit(CameraObservation observation) {
+    // 计划从解码开始时这条口是关着的：直接交已解码的帧会绕过计划里的解码
+    // stage，而策略只管得着计划里的东西。
+    //
+    // **但内部的解码路径要用它。** 那条路径解出帧之后正是通过这里进配对器，
+    // 所以判据不能是"decodes_ 为真就拒"，而是"decodes_ 为真且这一路没开过
+    // 解码器就拒"——开过解码器说明是内部调用。
+    if (decodes_ && decoders_.find(observation.camera) == decoders_.end()) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "这个计划从解码开始；请提交编码样本");
+    }
     if (isTerminal(coordinator_.state())) {
         return makeError(domain::kit, ErrorCode::notReady,
                          "终态会话不可复用；新片段或 seek 需要新的会话")

@@ -40,6 +40,11 @@ void check(bool ok, const std::string& what) {
 
 // 一帧手工造的 P010。**逐像素不同**：整幅常数会让"搬过去的是不是这一块"
 // 与行错位都不可观测。
+// 夹具帧的呈现时间。**不是零**：零是 MediaTime 的默认值，用它做断言的话
+// "时间根本没传过来"与"传对了"看起来一模一样。
+const MediaTime kFrameTime =
+    MediaTime::makeUnchecked(1800, 90000, clocks::presentation);
+
 DecodedFrame makeFrame(std::uint32_t width, std::uint32_t height,
                        std::uint16_t seed) {
     auto buffer = std::make_shared<P010Buffer>();
@@ -55,6 +60,7 @@ DecodedFrame makeFrame(std::uint32_t width, std::uint32_t height,
     }
     DecodedFrame frame;
     frame.host = std::move(buffer);
+    frame.presentationTime = kFrameTime;
     return frame;
 }
 
@@ -74,15 +80,15 @@ int main() {
     // ---- 空队列：排空前是 notReady，排空后才是 endOfStream ----
     {
         DecodedFrameQueue queue{pool};
-        ImageSurface surface;
-        auto outcome = queue.receive(&surface);
+        DecodedPicture picture;
+        auto outcome = queue.receive(&picture);
         check(outcome.hasValue(), "空队列的 receive 不是错误");
         if (outcome) {
             check(outcome.value() == ReceiveOutcome::notReady,
                   "没排空时空队列是 notReady");
         }
         queue.markFinished();
-        outcome = queue.receive(&surface);
+        outcome = queue.receive(&picture);
         check(outcome.hasValue() &&
                   outcome.value() == ReceiveOutcome::endOfStream,
               "排空之后空队列才是 endOfStream");
@@ -98,8 +104,8 @@ int main() {
         queue.push(one(makeFrame(16, 8, 100)));
         check(queue.pendingCount() == 1U, "队列里一帧");
 
-        ImageSurface surface;
-        auto first = queue.receive(&surface);
+        DecodedPicture picture;
+        auto first = queue.receive(&picture);
         check(first.hasValue() &&
                   first.value() == ReceiveOutcome::formatChanged,
               "第一帧先报 formatChanged");
@@ -122,15 +128,20 @@ int main() {
                   "色彩属性是 BT.2020 / PQ / limited");
         }
 
-        auto second = queue.receive(&surface);
+        auto second = queue.receive(&picture);
         check(second.hasValue() && second.value() == ReceiveOutcome::produced,
               "再取一次拿到帧");
         check(queue.pendingCount() == 0U, "取走之后队列空了");
-        check(surface.valid(), "拿到的面有效");
+        check(picture.image.valid(), "拿到的面有效");
+        // **时间随帧走**：解码器手里有它，交出去时丢了下游就配不起对。
+        // MediaTime 没有 operator==：两个不同时基的时间"相等"要先换算，
+        // 而换算可能失败——所以比较是一个可失败的操作，不是一个运算符。
+        auto same = equals(picture.presentationTime, kFrameTime);
+        check(same.hasValue() && same.value(), "呈现时间跟着帧一起交出来");
 
         // 内容真的搬过去了，而且两个平面各是各的。
         HostResourceAccess access{pool};
-        auto view = access.mapRead(surface);
+        auto view = access.mapRead(picture.image);
         check(view.hasValue(), "输出面可读");
         if (view) {
             check(view.value()->planeCount() == 2U, "输出是两平面");
@@ -155,13 +166,13 @@ int main() {
 
         // 同样尺寸的下一帧不再报格式变化。
         queue.push(one(makeFrame(16, 8, 200)));
-        auto third = queue.receive(&surface);
+        auto third = queue.receive(&picture);
         check(third.hasValue() && third.value() == ReceiveOutcome::produced,
               "尺寸没变的下一帧直接给出");
 
         // 尺寸变了要再报一次。
         queue.push(one(makeFrame(32, 8, 300)));
-        auto fourth = queue.receive(&surface);
+        auto fourth = queue.receive(&picture);
         check(fourth.hasValue() &&
                   fourth.value() == ReceiveOutcome::formatChanged,
               "尺寸变了再报一次 formatChanged");
@@ -171,10 +182,10 @@ int main() {
     // ---- flush 之后要重新宣告格式 ----
     {
         DecodedFrameQueue queue{pool};
-        ImageSurface surface;
+        DecodedPicture picture;
         queue.push(one(makeFrame(16, 8, 100)));
-        (void)queue.receive(&surface);  // formatChanged
-        (void)queue.receive(&surface);  // produced
+        (void)queue.receive(&picture);  // formatChanged
+        (void)queue.receive(&picture);  // produced
 
         queue.markFinished();
         queue.reset();
@@ -187,16 +198,16 @@ int main() {
         // 旧格式不同，照样报 formatChanged——那条断言两边都成立。
         // seek 之后即使格式一模一样也要重新宣告：调用方已经拆过下游了。
         queue.push(one(makeFrame(16, 8, 400)));
-        auto after = queue.receive(&surface);
+        auto after = queue.receive(&picture);
         check(after.hasValue() &&
                   after.value() == ReceiveOutcome::formatChanged,
               "flush 之后第一帧重新报 formatChanged（即使格式没变）");
         check(queue.pendingCount() == 1U, "那一帧仍然留着");
 
         // 尺寸不同的那条路也顺带验一下，但它证明不了上面那一条。
-        (void)queue.receive(&surface);
+        (void)queue.receive(&picture);
         queue.push(one(makeFrame(32, 16, 500)));
-        auto changed = queue.receive(&surface);
+        auto changed = queue.receive(&picture);
         check(changed.hasValue() &&
                   changed.value() == ReceiveOutcome::formatChanged,
               "尺寸变了同样报 formatChanged");
@@ -212,9 +223,9 @@ int main() {
         }
         check(queue.full(), "攒够之后满了");
         // 取走一帧就又能收了。
-        ImageSurface surface;
-        (void)queue.receive(&surface);  // formatChanged
-        (void)queue.receive(&surface);  // produced
+        DecodedPicture picture;
+        (void)queue.receive(&picture);  // formatChanged
+        (void)queue.receive(&picture);  // produced
         check(!queue.full(), "取走一帧之后不再满");
     }
 
@@ -223,8 +234,8 @@ int main() {
         DecodedFrameQueue queue{pool};
         DecodedFrame empty;  // host 与 native 都是空
         queue.push(one(std::move(empty)));
-        ImageSurface surface;
-        check(!queue.receive(&surface),
+        DecodedPicture picture;
+        check(!queue.receive(&picture),
               "hostP010 配置却拿到没有主机存储的帧时如实报错");
     }
 
