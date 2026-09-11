@@ -19,7 +19,10 @@
 #include <vector>
 
 #include "panostitchkit/eis_rotation.hpp"
+#include "panostitchkit/dng_metadata.hpp"
+
 #include "pano/recipes/studio1211/eis_rotation.hpp"
+#include "pano/recipes/studio1211/pano_mesh.hpp"
 
 namespace {
 
@@ -38,6 +41,10 @@ void note(const char* what) {
     if (++reported <= 10) std::cerr << what << " mismatch\n";
     ++failures;
 }
+
+unsigned sFineTuningCases = 0;
+unsigned sIdenticalAcrossProducts = 0;
+unsigned sFineTuningSucceeded = 0;
 
 bool sameMatrix(const panostitchkit::DjiEisRotation3d& legacy,
                 const pano::recipes::studio1211::EisRotation3d& migrated) {
@@ -72,6 +79,114 @@ std::array<double, 9> randomMatrix(std::mt19937_64& generator) {
 
 panostitchkit::Quaternion toLegacyQuaternion(const pano::Quaternion& q) {
     return panostitchkit::Quaternion{q.x, q.y, q.z, q.w};
+}
+
+
+// —— 三个工厂微调入口 ——
+//
+// 它们已经迁走很久，但一直**没有对照**：清单把它们记成"待迁"，于是没人去补
+// 用例。两个机型的判据读的是不同字段（10.2.0 读相机-IMU 的布尔位，10.1.0 读
+// 两颗镜头的标定温度是否 >=1），所以随机标定必须让这两个条件都取到两种取值，
+// 否则只覆盖了其中一条分支。
+
+bool sameQuaternion(const panostitchkit::Quaternion& legacy,
+                    const pano::Quaternion& migrated) {
+    return sameBits(legacy.w, migrated.w) && sameBits(legacy.x, migrated.x) &&
+           sameBits(legacy.y, migrated.y) && sameBits(legacy.z, migrated.z);
+}
+
+bool sameFineTuning(
+    const panostitchkit::DjiEisFineTuningParameters& legacy,
+    const pano::recipes::studio1211::EisFineTuningParameters& migrated) {
+    return sameMatrix(legacy.rotation_0090, migrated.rotation0090) &&
+           sameMatrix(legacy.rotation_0120, migrated.rotation0120) &&
+           sameMatrix(legacy.rotation_0760, migrated.rotation0760) &&
+           sameMatrix(legacy.rotation_07a8, migrated.rotation07a8) &&
+           sameQuaternion(legacy.quaternion_0810, migrated.quaternion0810) &&
+           sameQuaternion(legacy.quaternion_0850, migrated.quaternion0850);
+}
+
+// 同一组取值填进两种标定结构。逐字段抄，靠随机取值让漏掉的字段暴露出来。
+void fillCalibration(std::mt19937_64& generator,
+                     panostitchkit::FactoryLensCalibration& legacy,
+                     pano::recipes::studio1211::LensCalibration& migrated,
+                     bool imuEnabled, std::int16_t temperature) {
+    std::uniform_real_distribution<double> value(-2.0, 2.0);
+    // fx/fy 必须是正的有限值，否则两边都会在"需要有效工厂内外参"这一步失败——
+    // 第一版没填它们，16 组**全部两边失败**，"一致"完全是平凡的。计数守住了
+    // 这一点：现在 OQ101 成功组数为零直接算失败。
+    std::uniform_real_distribution<double> focal(800.0, 1600.0);
+    const double fx = focal(generator), fy = focal(generator);
+    legacy.fx = migrated.fx = fx;
+    legacy.fy = migrated.fy = fy;
+    const double yaw = value(generator), pitch = value(generator),
+                 roll = value(generator);
+    legacy.yaw = migrated.yaw = yaw;
+    legacy.pitch = migrated.pitch = pitch;
+    legacy.roll = migrated.roll = roll;
+    legacy.calibration_temperature = temperature;
+    migrated.calibrationTemperature = temperature;
+    legacy.camera_imu_calibration_enabled = imuEnabled;
+    migrated.cameraImuCalibrationEnabled = imuEnabled;
+    const double w = value(generator), x = value(generator),
+                 y = value(generator), z = value(generator);
+    legacy.camera_imu_extrinsic = {w, x, y, z};
+    migrated.cameraImuExtrinsic = {w, x, y, z};
+}
+
+void compareFineTuning(std::mt19937_64& generator) {
+    for (bool masterImu : {false, true}) {
+        for (bool slaveImu : {false, true}) {
+            // 温度分别取 <1 与 >=1：10.1.0 的判据读的正是这个。
+            for (std::int16_t masterTemperature : {std::int16_t{0},
+                                                   std::int16_t{25}}) {
+                for (std::int16_t slaveTemperature : {std::int16_t{0},
+                                                      std::int16_t{31}}) {
+                    panostitchkit::PanoramaCalibration legacy;
+                    pano::recipes::studio1211::DualLensCalibration migrated;
+                    fillCalibration(generator, legacy.master, migrated.master,
+                                    masterImu, masterTemperature);
+                    fillCalibration(generator, legacy.slave, migrated.slave,
+                                    slaveImu, slaveTemperature);
+
+                    auto legacy101 =
+                        panostitchkit::makeDjiOq101EisFineTuning(legacy);
+                    auto migrated101 =
+                        pano::recipes::studio1211::makeOq101EisFineTuning(
+                            migrated);
+                    if (legacy101.ok() != migrated101.operator bool()) {
+                        note("oq101 fine tuning ok");
+                    } else if (legacy101.ok() &&
+                               !sameFineTuning(legacy101.value(),
+                                               migrated101.value())) {
+                        note("oq101 fine tuning");
+                    }
+                    if (legacy101.ok()) ++sFineTuningSucceeded;
+
+                    auto legacy102 =
+                        panostitchkit::makeDjiOq102EisFineTuning(legacy);
+                    auto migrated102 =
+                        pano::recipes::studio1211::makeOq102EisFineTuning(
+                            migrated);
+                    if (legacy102.ok() != migrated102.operator bool()) {
+                        note("oq102 fine tuning ok");
+                    } else if (legacy102.ok() &&
+                               !sameFineTuning(legacy102.value(),
+                                               migrated102.value())) {
+                        note("oq102 fine tuning");
+                    }
+
+                    // 两个机型在同一份标定上通常给出**不同**结果——若永远相同，
+                    // 说明那条「读不同字段」的差别没有被这组输入触发。
+                    if (legacy101.ok() && legacy102.ok() &&
+                        sameFineTuning(legacy101.value(), migrated102.value())) {
+                        ++sIdenticalAcrossProducts;
+                    }
+                    ++sFineTuningCases;
+                }
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -248,6 +363,27 @@ int main() {
                                migratedComposed.value())) {
             note("composeEisAndHorizontalRotation value");
         }
+    }
+
+    {
+        std::mt19937_64 tuning{0x46494E45U};  // "FINE"
+        compareFineTuning(tuning);
+    }
+    std::cerr << "工厂微调对照 " << sFineTuningCases << " 组，其中两个机型结果"
+                 "相同的有 " << sIdenticalAcrossProducts << " 组\n";
+    if (sFineTuningCases == 0) {
+        std::cerr << "工厂微调一组都没跑——比较是平凡的\n";
+        ++failures;
+    }
+    std::cerr << "其中 OQ101 成功的有 " << sFineTuningSucceeded << " 组\n";
+    if (sFineTuningSucceeded == 0) {
+        std::cerr << "工厂微调一组都没成功——比较的全是「两边都失败」\n";
+        ++failures;
+    }
+    if (sIdenticalAcrossProducts == sFineTuningCases) {
+        std::cerr << "两个机型在所有输入上结果都相同——那条「读不同字段」的差别"
+                     "没有被触发\n";
+        ++failures;
     }
 
     if (failures != 0) {
