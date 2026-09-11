@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 44 |
-| 部分迁移 | 10 |
-| 待迁移 | 101 |
+| 已完整迁移 | 45 |
+| 部分迁移 | 9 |
+| 待迁移 | 100 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 31,906 |
-| 完成度（按行） | 41.1% |
+| 待迁移行数 | 31,437 |
+| 完成度（按行） | 42.0% |
 
 ### 已迁移
 
@@ -426,6 +426,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/compensation_postprocess.cpp` | plugins/recipes/studio1211/src/compensation_postprocess.cpp |
 | `src/compensation_prepare_portable.cpp` | platforms/providers/host/src/compensation_prepare.cpp |
 | `src/dng_metadata.cpp` | plugins/containers/dng/src/metadata.cpp |
+| `src/edge_compensation.cpp` | plugins/recipes/studio1211 |
 | `src/edge_mask_portable.cpp` | platforms/providers/host/src/edge_light.cpp |
 | `src/eis_mesh.cpp` | plugins/recipes/studio1211/src/pano_mesh.cpp |
 | `src/exposure.cpp` | plugins/recipes/studio1211 exposure.cpp + exposure_field.cpp |
@@ -464,7 +465,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 
 | 文件 | 已迁走的部分 |
 | --- | --- |
-| `src/edge_compensation.cpp` | 块级链路（随机 texel、离群剔除、空间/时域平滑、插值、展开、区域分类）→ plugins/recipes/studio1211；需要图像视图的逐像素入口待迁 |
 | `src/edge_light_portable.cpp` | 两个收集器（逐路光度统计与融合的整帧统计）→ platforms/providers/host；编排入口 analyzeEdgeImagesPortable 待迁，它依赖尚未迁移的 collectEdgeMaskPortable |
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_global_render.cpp` | 矩阵合成 composeGlobalRotation → plugins/recipes/studio1211；两个 CPU 渲染入口 → platforms/providers/host；从研究 Runtime Host 矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层 |
@@ -490,7 +490,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `hw_video_codec_ffmpeg.cpp` | 823 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `gpu_compute_cuda.cpp` | 814 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
-| `edge_compensation.cpp` | 469 | plugins/recipes/studio1211/photometric | P2 |
 | `eis_global_render.cpp` | 466 | plugins/recipes/studio1211/geometry | P2 |
 | `pis_flow_ai_estimator.cpp` | 456 | plugins/recipes/studio1211 | P2 |
 | `ordinary_rknn.hpp` | 420 | unclassified | - |
@@ -499,6 +498,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `osv_frame_scheduler.cpp` | 309 | modules/Runtime | P1 |
 | `ai_metal_cache.hpp` | 299 | unclassified | - |
 | `hevc_annexb.cpp` | 277 | plugins/containers + plugins/sinks | P2 |
+| `eis_rotation.cpp` | 261 | plugins/recipes/studio1211/geometry | P2 |
 
 ## 进入产品库但无测试引用
 

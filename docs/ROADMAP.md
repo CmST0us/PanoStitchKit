@@ -315,6 +315,30 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### 补完 `edge_compensation.cpp`，以及一条写错的清单
+
+第二批迁入 `plugins/recipes/studio1211`：边界更新与搜索、灰度直方图统计、区域
+归约、增益求解，以及把它们串起来的整帧编排与初始化。这一份至此**整份迁完**。
+
+清单里原先写着「需要图像视图的逐像素入口待迁」——**那条是错的**。剩下的 7 个入口
+全是纯向量运算；真正需要图像视图的 `analyzeDjiEdgeCompensationImages` 在
+`compensation_images.cpp`，是另一个文件。`EdgeMaskStatistics` / `EdgeLightStatistics`
+两个结构体也没有跟进配方：产生它们的逐像素入口属于 host provider
+（`collectEdgeMask` / `collectEdgeLight`），配方这一侧只消费它们的**列统计**，
+所以入口直接收 `std::array<std::vector<...>,N>`——否则配方就会为了一个纯数据形状
+去依赖 provider。
+
+反向验证里有一条一度被误判成覆盖漏洞：把边界搜索的候选阈值从 `0.7` 改成 `0.69`，
+**一处都不失败**。加了计数才看清候选路径其实跑满了（6 次搜索共找到 165 个 peak），
+多出来的那几个候选是最弱的，会被更强的邻居遮掉——这是**真实的不敏感**，不是没走到。
+把阈值改成 `2.0`、或把候选排序反过来，18 处立刻失败。计数留在用例里了，并且
+"一个 peak 都没找到"现在直接算失败。
+
+同时改了测试的输入：边界搜索原本喂均匀随机曲线，相邻差值几乎都远大于阈值，
+阈值动一点都不改变候选集。改成低频正弦加小噪声之后，差值才落在阈值附近。
+
+---
+
 #### RGBA16 warp 迁入 host provider —— 以及一个被逐位对照抓到的编译选项
 
 `rgba16_flow.cpp`（403 行）整份迁入 `platforms/providers/host/src/rgba16_warp.cpp`：

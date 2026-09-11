@@ -159,6 +159,7 @@ def scan() -> list[Asset]:
 # 已完成迁移的旧文件 → 新位置。每一项都必须有 tests/ 下带 migration label
 # 的逐位等价对照；没有对照的不算迁移完成。
 MIGRATED: dict[str, str] = {
+    "src/edge_compensation.cpp": "plugins/recipes/studio1211",
     "src/hevc_configuration.cpp": "plugins/containers/hevc",
     "src/rgba16_flow.cpp": "platforms/providers/host/src/rgba16_warp.cpp",
     "src/osv_demuxer_ffmpeg.cpp": "plugins/containers/osv",
@@ -247,10 +248,6 @@ MIGRATED: dict[str, str] = {
 # 部分迁移：文件的一部分已经迁走并通过等价对照，其余仍在旧实现里。
 # 这些**不计入**已完成——按整文件计会高估进度。
 PARTIALLY_MIGRATED: dict[str, str] = {
-    "src/edge_compensation.cpp": "块级链路（随机 texel、离群剔除、空间/时域"
-                                 "平滑、插值、展开、区域分类）→ "
-                                 "plugins/recipes/studio1211；需要图像视图的"
-                                 "逐像素入口待迁",
     "src/pis_flow_ai_temporal_portable.cpp": "CPU 的 5x5 可分离滤波、边界接合"
                                              "与有状态时域滤波 → "
                                              "platforms/providers/host；GLES 路由"

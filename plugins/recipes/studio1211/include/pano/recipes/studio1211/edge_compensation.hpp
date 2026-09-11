@@ -131,4 +131,127 @@ Result<EdgeCompensationAreas> classifyEdgeAreas(
     const std::vector<std::int32_t>& ends, std::size_t dspHeight,
     float maskedThreshold = 0.3F);
 
+
+// —— 这一段是 P2 第二批迁入的：边界搜索、灰度直方图统计、区域归约与增益求解，
+// 以及把它们串起来的整帧入口。
+//
+// 它们全是**纯向量运算**，不碰图像：`EdgeMaskStatistics` 与 `EdgeLightStatistics`
+// 这两个结构体在这里只作为数据形状存在，产生它们的逐像素入口属于
+// `platforms/providers/host`（`collectEdgeMask` / `collectEdgeLight`）。清单里
+// 一度写成"需要图像视图的逐像素入口待迁"，那条是错的——真正需要图像视图的
+// `analyzeDjiEdgeCompensationImages` 在 `compensation_images.cpp`，是另一个文件。
+
+struct EdgeGrayStatistics {
+ std::array<std::vector<float>,2> histogram;
+ std::vector<float> similarity,peakMass,spread;
+};
+Result<EdgeGrayStatistics> calculateEdgeGrayStatistics(
+ const std::array<std::vector<std::int32_t>,2>& histogram);
+
+struct EdgeBoundary {
+ std::vector<std::int32_t> ends,centers,groups;
+};
+Result<EdgeBoundary> updateEdgeBoundary(
+ const std::vector<std::int32_t>& peaks,const std::vector<std::int32_t>& previousCenters,
+ std::size_t dspWidth,std::size_t blockWidth);
+
+struct EdgeSearchedBoundary {
+ std::array<std::vector<float>,4> curves; // Left forward/reverse, right forward/reverse.
+ std::vector<std::int32_t> peaks;
+ EdgeBoundary boundary;
+ EdgeCompensationAreas areas;
+};
+Result<EdgeSearchedBoundary> searchEdgeBoundary(
+ const std::array<std::vector<float>,4>& curves,
+ const std::array<std::vector<std::int32_t>,3>& columns,
+ const std::vector<std::int32_t>& previousCenters,std::size_t height,
+ std::size_t blockWidth,float alpha,float maskedThreshold=0.3f);
+
+// `EdgeMaskStatistics` 与 `EdgeLightStatistics` 两个结构体**不在这里**：产生
+// 它们的逐像素入口属于 host provider（`collectEdgeMask` / `collectEdgeLight`），
+// 而且其中一个还带一张 RGBA8 图像。配方这一侧只消费它们的**列统计**，所以下面
+// 的入口直接收 `std::array<std::vector<...>,N>`，不引用那两个类型——否则配方就
+// 会为了一个纯数据形状去依赖 provider。
+
+// Width <= 1920, counts in [0,height]; mask is RGBA8 and only red is sampled.
+// Adds initialization synchronization absent in native multi-SIMD dispatch;
+// parity is validated against the original kernel with one SIMD group.
+
+struct EdgeRegionStatistics {
+ // Six planes: left Y, right Y, left Cr, right Cr, left Cb, right Cb.
+ // Each plane is 64 blocks x 8 regions; values are in the native 0..255 scale.
+ std::array<std::vector<float>,6> means;
+ std::array<std::vector<std::int32_t>,2> valid;
+};
+// Reduction phase of native calcGains. Does not yet select or solve offsets.
+Result<EdgeRegionStatistics> reduceEdgeLightStatistics(
+ const std::array<std::vector<float>,2>& lightInfos,
+ const std::vector<std::int32_t>& ends,const std::vector<std::int32_t>& overlapValid,
+ const std::vector<std::int32_t>& classes,std::size_t height,std::size_t blockWidth);
+
+struct EdgeSolverOptions {
+ float differenceThreshold=10.0f,interiorThreshold=2.0f;
+ // Native host flag +0xa2 (second calc boolean), not the temporal first-frame flag.
+ bool disableBrightnessBoost=false;
+};
+struct EdgeSolved {
+ EdgeCompensationBlocks blocks; // Includes gain and class mutations.
+ EdgeRegionStatistics regions;
+};
+Result<EdgeSolved> solveEdgeGains(
+ const std::array<std::vector<float>,2>& lightInfos,
+ const EdgeCompensationBlocks& previous,const EdgeGrayStatistics& gray,
+ const std::vector<float>& mismatch,std::size_t height,std::size_t blockWidth,
+ EdgeSolverOptions options={});
+
+struct EdgeFrameInput {
+ std::array<std::vector<float>,4> curves;
+ std::array<std::vector<std::int32_t>,3> columns;
+ std::array<std::vector<std::int32_t>,2> histogram;
+ std::array<std::vector<float>,2> lightInfos;
+};
+// Optional statistics collected from the same prepared image pair. The caller
+// owns the values; geometry and threshold must match the consuming analyzer.
+struct PreparedEdgeStatistics {
+ std::size_t width=0,height=0;
+ float differenceThreshold=0;
+ EdgeFrameInput input;
+};
+struct EdgeFrameState {
+ std::vector<std::int32_t> centers;
+ std::array<std::vector<float>,6> gains;
+ EdgeCompensationHistory history;
+ bool firstFrame=true;
+};
+struct EdgeFrameOptions {
+ std::size_t height=0,blockWidth=30,renderWidth=0;
+ float curve_alpha=0,maskedThreshold=.3f,extent=2,temporal_strength=.8f;
+ std::int32_t preceding_overlap=0; // Explicit native out-of-bounds predecessor.
+ EdgeSolverOptions solver;
+};
+struct EdgeInitialization {
+ EdgeFrameState state;
+ EdgeFrameOptions options;
+ std::size_t dspWidth=1920;
+ float image_difference_threshold=.08f;
+};
+// CPU state and analysis defaults from the 1.2.11 constructor, for render-sized
+// seam images. History is zero-initialized; native leaves its first histogram
+// unspecified, skips temporal filtering on the first frame, then replaces it.
+// GPU resources and input image preparation are separate operations.
+Result<EdgeInitialization> initializeEdgeCompensation(
+ std::size_t renderWidth,std::size_t renderHeight);
+
+struct EdgeFrame {
+ EdgeSearchedBoundary searched;
+ EdgeGrayStatistics gray;
+ EdgeSolved solved;
+ EdgeCompensationPostprocessed postprocessed;
+ EdgeFrameState next;
+};
+// Native CPU frame sequence after GPU statistics, with immutable caller inputs.
+Result<EdgeFrame> analyzeEdgeFrame(
+ const EdgeFrameInput& input,const EdgeFrameState& state,
+ EdgeFrameOptions options);
+
 }  // namespace pano::recipes::studio1211
