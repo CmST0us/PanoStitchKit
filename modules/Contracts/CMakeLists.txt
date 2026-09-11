@@ -9,6 +9,7 @@ add_library(pano_contracts STATIC
     src/image.cpp
     src/p010.cpp
     src/resource.cpp
+    src/warp_mesh.cpp
 )
 add_library(Pano::Contracts ALIAS pano_contracts)
 

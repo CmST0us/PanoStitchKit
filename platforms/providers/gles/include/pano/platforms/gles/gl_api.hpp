@@ -109,6 +109,17 @@ public:
                                GlEnum) = nullptr;
     void (*glDispatchCompute)(GlUint, GlUint, GlUint) = nullptr;
     void (*glMemoryBarrier)(GlBitfield) = nullptr;
+    void (*glGenVertexArrays)(GlSizei, GlUint*) = nullptr;
+    void (*glDeleteVertexArrays)(GlSizei, const GlUint*) = nullptr;
+    void (*glBindVertexArray)(GlUint) = nullptr;
+    void (*glVertexAttribPointer)(GlUint, GlInt, GlEnum, GlBoolean, GlSizei,
+                                  const void*) = nullptr;
+    void (*glEnableVertexAttribArray)(GlUint) = nullptr;
+    void (*glDrawArrays)(GlEnum, GlInt, GlSizei) = nullptr;
+    void (*glDrawElements)(GlEnum, GlSizei, GlEnum, const void*) = nullptr;
+    void (*glDisable)(GlEnum) = nullptr;
+    void (*glClearColor)(GlFloat, GlFloat, GlFloat, GlFloat) = nullptr;
+    void (*glClear)(GlBitfield) = nullptr;
     void (*glFlush)() = nullptr;
     void (*glFinish)() = nullptr;
 

@@ -22,13 +22,19 @@
 // ——重建时顺手把它们的内容快照清掉。那让缓存认识了自己的调用方：每加一个
 // 需要内容快照的调用方，就要回来改这个类。
 //
-// 这里反过来：每个槽带一个**世代号**，重建时加一。缓存不需要知道谁在缓存
-// 内容，调用方比较世代号就能知道"这张纹理还是不是上次那张"。
+// 这里每个槽带一个**世代号**，重建时加一，调用方比较世代号就知道这张纹理
+// 还是不是上次那张。
+//
+// **世代号只解决"对象是否重建"，不解决"内容是否当前"。** 描述符没变时纹理
+// 会被复用、世代号不变，但内容可能已经换了一份。想省掉重复上传就必须比较
+// 内容本身——`maskTexture()` 因此保存上一份样本做精确比较，而不是靠世代号
+// 推断。把这两件事混为一谈会让缓存交出一张装着上一帧内容的纹理，而且不报错。
 
 #include <cstddef>
 #include <memory>
 #include <string>
 
+#include "pano/contracts/warp_mesh.hpp"
 #include "pano/core/result.hpp"
 #include "pano/platforms/gles/gl_api.hpp"
 
@@ -70,6 +76,17 @@ public:
 
     Result<TextureLease> texture(const std::string& slot,
                                  const TextureDescriptor& descriptor);
+
+    // 取一张装着这份覆盖遮罩的纹理。
+    //
+    // 这是一个**有类型**的入口：缓存知道"这张纹理的内容是这份遮罩"，因此能
+    // 自己判断要不要重新上传——保存上一份样本做精确比较，内容没变就跳过。
+    // 与旧实现在缓存里写死调用方槽名的做法不同，这里没有任何调用方的名字。
+    //
+    // 内部格式随 `srgbEncoded` 变：sRGB 编码走 SRGB8_ALPHA8（采样时做 EOTF
+    // 再在线性域滤波），否则走 RGBA8 按码值采样。两者混用会让接缝亮度错。
+    Result<GlUint> maskTexture(const std::string& slot,
+                               const CoverageMaskView& mask);
     Result<GlUint> framebuffer(const std::string& slot);
     // target 是 GL_ARRAY_BUFFER / GL_SHADER_STORAGE_BUFFER 之类的绑定点。
     Result<GlUint> buffer(const std::string& slot, GlEnum target,
@@ -83,6 +100,8 @@ public:
     void clear() noexcept;
 
     std::size_t textureCount() const noexcept;
+    // 遮罩因内容变化而重新上传的次数。测试用它确认"内容没变时不重传"。
+    std::size_t maskUploadCount() const noexcept;
     std::size_t framebufferCount() const noexcept;
     std::size_t bufferCount() const noexcept;
 

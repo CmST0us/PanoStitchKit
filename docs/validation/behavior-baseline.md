@@ -148,6 +148,27 @@ OSV 素材、同一套默认参数（RKNN FP16、DMA-BUF NV15、seam 960、3840 
    任何超越函数，仍未归因。详见 [fp-contract 结论](fp-contract-hypothesis.md)。
 2. **OQ101 三帧跨次差异**：普通 NN 6,606 帧对照中未归因。
 3. **高精度长序列**：3,274 帧后停止，未覆盖完整素材。
+4. **GLES 后端无视遮罩的 `srgb_sampling`**（2026-09-11 迁移 PanoRect 时发现）。
+   `srgb_sampling` 在 `src/gpu_compute_gles.cpp` 里**一次都没有出现**：该后端
+   一律用 `GL_SRGB8_ALPHA8` 上传覆盖遮罩，采样时总会做 sRGB EOTF。而
+   `src/metal_gpu.cpp` 遵守它（`.srgb` / `.linear` 两个槽、两种像素格式），
+   `src/pano_rect.cpp` 的 CPU 光栅器也遵守它
+   （`mask.srgb_sampling ? linear[code] : code / 255.0F`）。
+
+   把这个标志置为 `false` 的恰恰是 **1.2.11 的两个遮罩加载器**
+   （`loadDjiStudio101PanoRectMasks1211` / `loadDjiStudio102PanoRectMasks1211`），
+   也就是本项目的主路径。因此 Linux 上的 1.2.11 遮罩一直被当作 sRGB 编码采样，
+   而 Metal 与 CPU 两条路径按码值采样。三条路径里 GLES 是唯一的例外。
+
+   这属于**既有差异**，不是重构引入的——新的 GLES provider 刻意复现了它
+   （`platforms/providers/gles/src/kernels/pano_rect.cpp` 里的 `forceSrgb`），
+   因此 §2.2 的端到端逐字节对拍仍然成立。按 D-5 不在结构变更里顺手修：修了
+   Linux 的输出就会变，而 §2.2 正钉着那个输出。
+
+   修法是删掉 `forceSrgb` 那几行，**但它是一次独立的数值变更**，需要自己的
+   验收：与 Metal / CPU 两条路径的结果对照，并重新确立 §2.2 的基线。
+   `tests/test_migration_gles_pano_rect.cpp` 里有一条用例守着"复现"这件事，
+   谁去掉 `forceSrgb`，它会立刻失败。
 
 ## 4.1 逐位对照之外的一次源级核对（补偿与混合核）
 

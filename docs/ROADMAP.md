@@ -343,6 +343,8 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 | `transfer.{hpp,cpp}` | host↔纹理搬运：上传 RGBA16Float、按 framebuffer 读回 |
 | `kernels/global_rotation.{hpp,cpp}` | 第一个 operation，逐位对照已通过 |
 | `kernels/p010_convert.{hpp,cpp}` | P010→RGBA16Float，逐位对照已通过 |
+| `mesh_slot.{hpp,cpp}` | 网格的 VAO 与五个缓冲；几何变才重建，只有 UV 变走 subdata |
+| `kernels/pano_rect.{hpp,cpp}` | 双 MRT 光栅化，逐位对照已通过 |
 
 两个设计决定：
 
@@ -397,8 +399,30 @@ plane 视图一并提升到 Contracts——那个参数块的头文件自己就�
 `1.5749F`，失败的是 **`sdk.migration_p010` 与 `sdk.migration_gles_p010` 两条**：
 旧实现各自还带着自己的一份表，所以共用表仍然被两侧守着。
 
-接下来按 operation 逐个搬 `cpstCylinder` / `panoRectRows` / DMA-BUF 路径等
-十余个渲染入口，每搬一个单独验证，不用一次性拆开那个 3,342 行的类。
+第三个 operation 是 **PanoRect**（双 MRT 光栅化）。它是第一个**用网格**的
+kernel，因此顺带定下了网格与遮罩的契约
+（`modules/Contracts/warp_mesh.hpp`：`WarpMeshView`、`CoverageMaskView`、
+`WarpMaskPair`）。判据与前几次一致：网格由**配方**产生、由**provider**消费，
+两边都不该认识对方。视图做成**自描述**的——连网格拓扑（顶点位置与索引）都由
+调用方给出。旧实现在 GLES 后端里直接调用配方的 `buildDjiPanoRectCpuGrid`，
+等于让平台层知道了配方的网格约定；那条依赖被切断了。
+
+这一批的逐位对照抓到两件事，都值得记下来：
+
+1. **世代号不能替代内容比较。** 最初 `uploadCoverageMask` 在纹理没重建时跳过
+   上传，理由是"世代号没变说明还是那张纹理"。错的：描述符相同则纹理复用、
+   世代号不变，但**内容可能已经换了一份**。对照结果是恰好 1/4 的字节不同，
+   而且全在 alpha 通道上——alpha 来自遮罩。修法不是退回旧实现那种在缓存里
+   写死调用方槽名的做法，而是给缓存一个**有类型**的入口
+   `maskTexture(slot, mask)`：缓存知道"这张纹理的内容是这份遮罩"，因此能自己
+   保存上一份样本做精确比较。缓存里仍然没有任何调用方的名字。
+2. **GLES 后端一直无视遮罩的 `srgb_sampling`。** `srgb_sampling` 在
+   `src/gpu_compute_gles.cpp` 里一次都没出现；Metal 后端与 CPU 光栅器都遵守它。
+   把它置 false 的恰恰是 1.2.11 的两个遮罩加载器，也就是主路径。这是既有差异，
+   新 provider 刻意复现（`forceSrgb`），按 D-5 不在结构变更里顺手修。详见
+   [行为基线第 4 节第 4 条](validation/behavior-baseline.md)。
+
+接下来是 `cpstCylinder` 与 DMA-BUF 路径，以及 Metal 侧对应的 PanoRect。
 
 #### P2-b 续 · Metal 的第一个 kernel 包
 

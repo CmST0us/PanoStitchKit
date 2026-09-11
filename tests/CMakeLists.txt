@@ -186,6 +186,8 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
     set_tests_properties(sdk.migration_gles_global_rotation PROPERTIES LABELS "migration")
     psk_test(migration_gles_p010 cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_p010 PROPERTIES LABELS "migration")
+    psk_test(migration_gles_pano_rect cpp Pano::ProviderGles)
+    set_tests_properties(sdk.migration_gles_pano_rect PROPERTIES LABELS "migration")
 endif()
 
 # Metal 全局旋转的等价性对照只在 Apple 上加入。它需要构建期生成的 AIR 头，

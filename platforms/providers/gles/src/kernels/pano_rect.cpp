@@ -1,0 +1,227 @@
+#include "pano/platforms/gles/kernels/pano_rect.hpp"
+
+#include <limits>
+#include <utility>
+
+#include "pano/platforms/gles/transfer.hpp"
+
+namespace pano::platforms::gles::kernels {
+namespace {
+
+constexpr const char* kProgramName = "pano_rect";
+
+// 两段源码逐字取自旧实现的 kPanoRectVertex / kPanoRectFragment，不重打。
+constexpr const char* kPanoRectVertex = R"GLSL(#version 310 es
+precision highp float;
+layout(location = 0) in vec4 in_position;
+layout(location = 1) in vec2 in_master_uv;
+layout(location = 2) in vec2 in_slave_uv;
+out vec2 v_master_uv;
+out vec2 v_slave_uv;
+void main() {
+    v_master_uv = in_master_uv;
+    v_slave_uv = in_slave_uv;
+    gl_Position = in_position;
+}
+)GLSL";
+
+constexpr const char* kPanoRectFragment = R"GLSL(#version 310 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_master_uv;
+in vec2 v_slave_uv;
+layout(location = 0) out vec4 out_upper;
+layout(location = 1) out vec4 out_lower;
+uniform highp sampler2D master_texture;
+uniform highp sampler2D slave_texture;
+uniform highp sampler2D master_mask;
+uniform highp sampler2D slave_mask;
+
+bool validUv(vec2 uv) {
+    return !any(isinf(uv)) && !any(isnan(uv)) &&
+           all(greaterThanEqual(uv, vec2(0.0))) &&
+           all(lessThanEqual(uv, vec2(1.0)));
+}
+
+void main() {
+    out_upper = vec4(0.0);
+    out_lower = vec4(0.0);
+    if (validUv(v_slave_uv)) {
+        vec4 raw = texture(slave_texture, v_slave_uv);
+        float alpha = texture(slave_mask, v_slave_uv).r;
+        out_upper = vec4(raw.rgb, alpha);
+    }
+    if (validUv(v_master_uv)) {
+        vec4 raw = texture(master_texture, v_master_uv);
+        float alpha = texture(master_mask, v_master_uv).r;
+        out_lower = vec4(raw.rgb, alpha);
+    }
+}
+)GLSL";
+
+}  // namespace
+
+Status PanoRectGeometry::validate() const {
+    if (outputWidth == 0 || outputHeight == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 的输出尺寸为空");
+    }
+    if (rowCount == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 的行数为零");
+    }
+    // firstRow + rowCount 必须落在全幅内，而且不能溢出。
+    if (firstRow > outputHeight || rowCount > outputHeight - firstRow) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "PanoRect 的行区间超出输出高度");
+    }
+    constexpr std::size_t kMaximum =
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    if (outputWidth > kMaximum || outputHeight > kMaximum) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "PanoRect 的输出尺寸超出 viewport 的 int32 范围");
+    }
+    return {};
+}
+
+Result<PanoRectTargets> encodePanoRect(GlesContext& context,
+                                       GlesResourceCache& cache,
+                                       GlesMeshSlot& meshSlot,
+                                       const WarpMeshView& mesh,
+                                       const WarpMaskPair& masks,
+                                       const PanoRectGeometry& geometry,
+                                       GlUint masterTexture, GlUint slaveTexture,
+                                       const std::string& slotPrefix) {
+    if (masterTexture == 0 || slaveTexture == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 缺少两眼输入纹理");
+    }
+    if (Status ok = geometry.validate(); !ok) return std::move(ok).error();
+    if (Status ok = masks.validate(); !ok) return std::move(ok).error();
+    if (Status current = context.makeCurrent(); !current) {
+        return std::move(current).error();
+    }
+    auto program = context.renderProgram(kProgramName, kPanoRectVertex,
+                                         kPanoRectFragment);
+    if (!program) return std::move(program).error();
+
+    const GlApi& api = context.api();
+    // 这里刻意**无视** `srgbEncoded`，一律按 sRGB 采样。
+    //
+    // 不是疏漏：旧的 GLES 后端从来不读这个标志（`srgb_sampling` 在
+    // `src/gpu_compute_gles.cpp` 里一次都没出现），一律用 SRGB8_ALPHA8。而
+    // Metal 后端与 CPU 光栅器都遵守它。把它置为 false 的恰恰是 1.2.11 的两个
+    // 遮罩加载器，也就是本项目的主路径——所以 Linux 上的 1.2.11 遮罩一直在被
+    // 当作 sRGB 采样。
+    //
+    // 这是旧实现的既有差异，不是重构引入的。按 ROADMAP 的 D-5，重构期间不在
+    // 结构变更里顺手修数值：修了之后 Linux 的输出会变，而端到端逐字节对拍正
+    // 钉着那个输出，两件事混在一起都无法验收。差异记在
+    // docs/validation/behavior-baseline.md 第 4 节，修它是单独一项。
+    //
+    // 去掉下面两行的 forceSrgb 就是那个修法。
+    const auto forceSrgb = [](CoverageMaskView mask) {
+        mask.srgbEncoded = true;
+        return mask;
+    };
+    auto masterMask =
+        cache.maskTexture(slotPrefix + ".master_mask", forceSrgb(masks.master));
+    if (!masterMask) return std::move(masterMask).error();
+    auto slaveMask =
+        cache.maskTexture(slotPrefix + ".slave_mask", forceSrgb(masks.slave));
+    if (!slaveMask) return std::move(slaveMask).error();
+
+    const TextureDescriptor targetDescriptor{kGlRgba8, geometry.outputWidth,
+                                             geometry.rowCount, false};
+    auto upper = cache.texture(slotPrefix + ".upper", targetDescriptor);
+    if (!upper) return std::move(upper).error();
+    auto lower = cache.texture(slotPrefix + ".lower", targetDescriptor);
+    if (!lower) return std::move(lower).error();
+
+    if (Status ok = meshSlot.upload(mesh, false); !ok) return std::move(ok).error();
+
+    auto framebuffer = cache.framebuffer(slotPrefix + ".render");
+    if (!framebuffer) return std::move(framebuffer).error();
+    api.glBindFramebuffer(kGlFramebuffer, framebuffer.value());
+    api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d,
+                               upper.value().object, 0);
+    api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment1, kGlTexture2d,
+                               lower.value().object, 0);
+    const GlEnum drawBuffers[] = {kGlColorAttachment0, kGlColorAttachment1};
+    api.glDrawBuffers(2, drawBuffers);
+    if (api.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+        return makeError(domain::platform, ErrorCode::ioError,
+                         "PanoRect 双 MRT 渲染目标不完整");
+    }
+
+    api.glDisable(kGlDepthTest);
+    api.glDisable(kGlBlend);
+    api.glDisable(kGlCullFace);
+    // Metal 用 viewport 原点 (0, -firstRow) 把全幅第 firstRow 行落到
+    // attachment 的第 0 行。GL 的 y 轴向上，等价原点因此是
+    // -(outputHeight - firstRow - rowCount)；读回时再倒序行即可得到与 Metal
+    // 相同的自上而下结果。
+    const GlInt viewportY = -static_cast<GlInt>(
+        geometry.outputHeight - geometry.firstRow - geometry.rowCount);
+    api.glViewport(0, viewportY, static_cast<GlSizei>(geometry.outputWidth),
+                   static_cast<GlSizei>(geometry.outputHeight));
+    // 必须清屏：网格只覆盖两路各自的行区间，区间外的像素不会被片元着色器写到。
+    api.glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+    api.glClear(kGlColorBufferBit);
+
+    api.glUseProgram(program.value());
+    const auto bind = [&](GlUint texture, GlUint unit) {
+        api.glActiveTexture(kGlTexture0 + unit);
+        api.glBindTexture(kGlTexture2d, texture);
+    };
+    bind(masterTexture, 0U);
+    bind(slaveTexture, 1U);
+    bind(masterMask.value(), 2U);
+    bind(slaveMask.value(), 3U);
+    api.glUniform1i(api.glGetUniformLocation(program.value(), "master_texture"), 0);
+    api.glUniform1i(api.glGetUniformLocation(program.value(), "slave_texture"), 1);
+    api.glUniform1i(api.glGetUniformLocation(program.value(), "master_mask"), 2);
+    api.glUniform1i(api.glGetUniformLocation(program.value(), "slave_mask"), 3);
+
+    api.glDrawElements(kGlTriangleStrip, meshSlot.indexCount(), kGlUnsignedInt,
+                       nullptr);
+    if (Status ok = checkGlError(api, "PanoRect 绘制"); !ok) {
+        return std::move(ok).error();
+    }
+    api.glMemoryBarrier(kGlFramebufferBarrierBit | kGlTextureFetchBarrierBit);
+    return PanoRectTargets{upper.value().object, lower.value().object};
+}
+
+Status panoRect(GlesContext& context, GlesResourceCache& cache,
+                GlesMeshSlot& meshSlot, const WarpMeshView& mesh,
+                const WarpMaskPair& masks, const PanoRectGeometry& geometry,
+                const Rgba16FloatSpan& master, const Rgba16FloatSpan& slave,
+                std::span<std::uint8_t> upper, std::span<std::uint8_t> lower,
+                std::size_t rowStride) {
+    if (Status current = context.makeCurrent(); !current) return current;
+    const GlApi& api = context.api();
+    auto masterTexture =
+        uploadRgba16Float(api, cache, "pano_rect.master", master);
+    if (!masterTexture) return std::move(masterTexture).error();
+    auto slaveTexture = uploadRgba16Float(api, cache, "pano_rect.slave", slave);
+    if (!slaveTexture) return std::move(slaveTexture).error();
+
+    auto targets = encodePanoRect(context, cache, meshSlot, mesh, masks, geometry,
+                                  masterTexture.value(), slaveTexture.value());
+    if (!targets) return std::move(targets).error();
+
+    auto framebuffer = cache.framebuffer("pano_rect.readback");
+    if (!framebuffer) return std::move(framebuffer).error();
+    // 光栅化产生的纹理首行在底部，读回时翻转。
+    if (Status ok = readBackBgra8(api, framebuffer.value(), targets.value().upper,
+                                  geometry.outputWidth, geometry.rowCount, true,
+                                  upper, rowStride);
+        !ok) {
+        return ok;
+    }
+    return readBackBgra8(api, framebuffer.value(), targets.value().lower,
+                         geometry.outputWidth, geometry.rowCount, true, lower,
+                         rowStride);
+}
+
+}  // namespace pano::platforms::gles::kernels

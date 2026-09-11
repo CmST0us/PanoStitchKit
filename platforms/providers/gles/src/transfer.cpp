@@ -113,4 +113,51 @@ Result<Rgba16FloatBuffer> readBackRgba16Float(const GlApi& api,
     return image;
 }
 
+Status readBackBgra8(const GlApi& api, GlUint framebuffer, GlUint texture,
+                     std::size_t width, std::size_t height, bool flipRows,
+                     std::span<std::uint8_t> destination,
+                     std::size_t destinationRowStride) {
+    if (width == 0 || height == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "BGRA8 读回的尺寸为空");
+    }
+    const std::size_t tightRow = width * 4U;
+    if (destinationRowStride < tightRow) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "BGRA8 读回的目标行跨度小于一行字节数");
+    }
+    // 最后一行只需要 tightRow，不必占满一个 stride。
+    if (destination.size() < destinationRowStride * (height - 1U) + tightRow) {
+        return makeError(domain::platform, ErrorCode::outOfBounds,
+                         "BGRA8 读回的目标缓冲不足以容纳全部行");
+    }
+    api.glBindFramebuffer(kGlFramebuffer, framebuffer);
+    api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d,
+                               texture, 0);
+    if (api.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+        return makeError(domain::platform, ErrorCode::ioError,
+                         "BGRA8 读回帧缓冲不完整");
+    }
+    api.glReadBuffer(kGlColorAttachment0);
+    api.glPixelStorei(kGlPackAlignment, 1);
+    std::vector<std::uint8_t> pixels(tightRow * height);
+    api.glReadPixels(0, 0, static_cast<GlSizei>(width),
+                     static_cast<GlSizei>(height), kGlRgba, kGlUnsignedByte,
+                     pixels.data());
+    if (Status ok = checkGlError(api, "读回 BGRA8"); !ok) return ok;
+    // 读回的是 RGBA 顺序，产品要的是 BGRA 物理字节序；行序按 flipRows 处理。
+    for (std::size_t row = 0; row < height; ++row) {
+        const std::uint8_t* source =
+            pixels.data() + (flipRows ? height - 1U - row : row) * tightRow;
+        std::uint8_t* target = destination.data() + row * destinationRowStride;
+        for (std::size_t column = 0; column < width; ++column) {
+            target[column * 4U + 0U] = source[column * 4U + 2U];
+            target[column * 4U + 1U] = source[column * 4U + 1U];
+            target[column * 4U + 2U] = source[column * 4U + 0U];
+            target[column * 4U + 3U] = source[column * 4U + 3U];
+        }
+    }
+    return {};
+}
+
 }  // namespace pano::platforms::gles
