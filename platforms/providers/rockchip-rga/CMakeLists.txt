@@ -11,13 +11,17 @@ else()
     set(PANO_RGA_SOURCE src/rga_unavailable.cpp)
 endif()
 
-add_library(pano_provider_rockchip_rga STATIC ${PANO_RGA_SOURCE})
+# 适配层与"有没有 librga"无关：它调 convertDmaBuf，而那两份实现都提供了。
+# 没有 RGA 时 supports() 如实说不——那本身就是这一层要验的契约之一。
+add_library(pano_provider_rockchip_rga STATIC
+    ${PANO_RGA_SOURCE}
+    src/image_processing.cpp)
 add_library(Pano::ProviderRockchipRga ALIAS pano_provider_rockchip_rga)
 
 target_include_directories(pano_provider_rockchip_rga
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_provider_rockchip_rga
-    PUBLIC Pano::Core Pano::InteropDmaBuf)
+    PUBLIC Pano::Core Pano::Contracts Pano::InteropDmaBuf)
 if(PANOSTITCHKIT_HAS_RGA)
     target_include_directories(pano_provider_rockchip_rga
         PRIVATE "${PANOSTITCHKIT_RGA_INCLUDE_DIR}")
@@ -28,6 +32,17 @@ set_target_properties(pano_provider_rockchip_rga PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_rga_image_processing
+        tests/test_image_processing.cpp)
+    target_link_libraries(pano_test_rga_image_processing
+        PRIVATE Pano::ProviderRockchipRga)
+    set_target_properties(pano_test_rga_image_processing PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.rockchip.rga_image_processing
+        COMMAND pano_test_rga_image_processing)
+    set_tests_properties(provider.rockchip.rga_image_processing PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
     add_executable(pano_test_provider_rockchip_rga tests/test_rga.cpp)
     target_link_libraries(pano_test_provider_rockchip_rga
         PRIVATE Pano::ProviderRockchipRga Pano::InteropDmaBuf)

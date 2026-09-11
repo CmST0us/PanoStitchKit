@@ -1,0 +1,109 @@
+#include "pano/platforms/rockchip/image_processing.hpp"
+
+#include <utility>
+
+#include "pano/platforms/rockchip/rga.hpp"
+
+namespace pano::platforms::rockchip {
+namespace {
+
+using interop::dmabuf::kDmaBufDomain;
+
+// RGA 在这一版里接的格式。**列出来而不是"凡是 8 位就行"**：
+// 不在这张表里的格式 RGA 可能挑不到核，而那报的是 "no core match"，
+// 与"这个 provider 不做这种格式"是两回事。
+bool isSupportedFormat(const ImageDescriptor& descriptor) {
+    if (descriptor.sample == SampleType::unorm8 &&
+        (descriptor.channels == ChannelOrder::rgba ||
+         descriptor.channels == ChannelOrder::bgra)) {
+        return true;
+    }
+    if (descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        (descriptor.sample == SampleType::unorm8 ||
+         descriptor.sample == SampleType::unorm16)) {
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool RgaImageProcessing::supports(const ImageOperationRequest& request) const {
+    // 这台机器上没有 RGA 时如实说不。返回 true 然后在第一帧失败，正是
+    // `supports()` 存在要避免的事。
+    if (!queryRgaSupport().available) return false;
+    // **全景投影、任意 warp、融合不在这里。** `ImageProcessing` 的抬头明写了
+    // 这一条，而 RGA 正是它描述的那种固定功能硬件。
+    if (request.operation != ImageOperation::convert &&
+        request.operation != ImageOperation::copy) {
+        return false;
+    }
+    if (!request.source.valid() || !request.destination.valid()) return false;
+    if (!isSupportedFormat(request.source) ||
+        !isSupportedFormat(request.destination)) {
+        return false;
+    }
+    // copy 不改格式也不改尺寸；改了就不是 copy 了。
+    if (request.operation == ImageOperation::copy) {
+        return request.source.width == request.destination.width &&
+            request.source.height == request.destination.height &&
+            request.source.sample == request.destination.sample &&
+            request.source.channels == request.destination.channels;
+    }
+    // convert 这一版不改尺寸——缩放要先确定 RGA 的滤波与 portable 路径是否
+    // 逐位一致，那是另一件事。
+    return request.source.width == request.destination.width &&
+        request.source.height == request.destination.height;
+}
+
+Result<ResourceLease> RgaImageProcessing::submit(
+    const ImageOperationRequest& request, const ImageSurface& source,
+    WritableLease destination) {
+    if (!supports(request)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "RGA 不做这次操作");
+    }
+    if (!source.valid() || source.domain() != kDmaBufDomain) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "RGA 的源必须是 DMA-BUF 域的面");
+    }
+    if (!destination.valid() ||
+        destination.descriptor().domain != kDmaBufDomain) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "RGA 的目的必须是 DMA-BUF 域的面");
+    }
+    // 提交的两端描述必须与请求一致——请求是计划筛候选时用的那份事实，
+    // 提交时换一份就等于绕过了筛选。
+    if (!(source.descriptor() == request.source)) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "提交的源描述与请求不一致");
+    }
+    // **源与目的不能是同一块。** RGA 原地转换的行为未定义，后果是输出一半新
+    // 一半旧，而那不会报错。在发起之前就拒。
+    if (source.lease().descriptor().allocation ==
+        destination.descriptor().allocation) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "RGA 不能原地转换：源与目的必须是两块不同的分配");
+    }
+    // 持有句柄不等于可以读。
+    if (Status ready = source.ready().wait(); !ready) {
+        return std::move(ready).error();
+    }
+
+    auto sourceImage = pool_->imageFor(source.lease().descriptor());
+    if (!sourceImage) return std::move(sourceImage).error();
+    auto destinationImage = pool_->imageFor(destination.descriptor());
+    if (!destinationImage) return std::move(destinationImage).error();
+
+    if (Status ok = convertDmaBuf(sourceImage.value(), destinationImage.value());
+        !ok) {
+        return std::move(ok).error();
+    }
+    ++operations_;
+    // `convertDmaBuf` 是同步的（IM_SYNC）：返回时目的缓冲在设备端已完成，
+    // 所以发布一个立即就绪的 Completion 是**真的**。改成异步提交的那天，
+    // 这里必须换成真正的完成信号。
+    return std::move(destination).publish(pano::Completion{});
+}
+
+}  // namespace pano::platforms::rockchip
