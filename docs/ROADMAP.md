@@ -411,8 +411,14 @@ FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻
 tools/dev/check-boundaries.sh --rule no-vendor-headers-in-core   # Kit/Runtime/Platform/Contracts/Core 无供应商头
 pano-cli export --deny-host-transfer ...      # 明确拒绝并列出被排除候选
 pano-cli export --disable rga ...             # 走合法替代路径，输出语义不变
-tools/dev/verify-rk3588.sh                    # 104 项常规测试 + 新契约测试
+tools/dev/verify-rk3588.sh                    # 常规测试 + 新契约测试
+tools/dev/export-parity-rk3588.sh             # 455 帧全片导出与重构前逐字节相同
 ```
+
+其中最后一条**已经通过**：重构起点 `b31bddd` 与当前树在同一份 455 帧素材上
+导出的 MP4，SHA-256 完全相同（`400ef781…`）。这覆盖了 ctest 覆盖不到的整条链
+——解复用、解码、P010 转换、RKNN 推理、拼接、编码、封装。详见
+[行为基线 §2.2](validation/behavior-baseline.md)。剩下三条负面路径验收待做。
 455 帧 OSV 全片导出的 MP4 与 P0 基线 SHA-256 一致；逐设备记录生命周期、复制量、数值与性能（当前 20.663 秒 / 455 帧、约 0.440 实时系数是**记录**，不是新架构的性能承诺）。
 
 **范围决定**：P3 只做 Rockchip。NVCodec / CUDA / VAAPI / V4L2 降为可选的 **P3.5**，仅在实际有设备可验证时启动（见 D-3）。现有 `gpu_compute_cuda.cpp` 与 `hw_video_codec_ffmpeg.cpp` 按实际覆盖迁入，不预建空壳。
