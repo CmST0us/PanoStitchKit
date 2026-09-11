@@ -21,6 +21,9 @@
 #include "pano/cameras/dji/factory_calibration.hpp"
 #include "pano/cameras/dji/metadata_frames.hpp"
 #include "pano/cameras/dji/temperature_timeline.hpp"
+#include <limits>
+#include "panostitchkit/math.hpp"
+#include "pano/cameras/dji/quaternion.hpp"
 #include "pano/cameras/dji/video_metadata.hpp"
 #include "pano/cameras/dji/metadata_schema.hpp"
 #include "pano/containers/isobmff/reader.hpp"
@@ -262,11 +265,15 @@ std::vector<std::uint8_t> makeDewarp(float seed, unsigned variant) {
         // 新写法：嵌套的 wxyz message。同时保留旧的 packed q，
         // 验证新的确实覆盖旧的。
         appendPackedFloats(out, 21, {0.9F, 0.1F, 0.2F, 0.3F});
+        // **不能用"漂亮"的值。** 原来这里是 (0.5, 0.5, 0.5, 0.5)：平方和正好为
+        // 1，`x * (1/len)` 与 `x / len` 得到同一个数，两种归一化实现分辨不出来。
+        // 换成 (0.8, 0.5, 0.25, 0.125) 也不行——尾数都是 2 的幂，照样恒等。
+        // 下面这组实测四个分量里有两个逐位不同；两种实现在一般输入上约 62% 不同。
         std::vector<std::uint8_t> quaternion;
-        appendFixed32(quaternion, 1, 0.5F);
-        appendFixed32(quaternion, 2, 0.5F);
-        appendFixed32(quaternion, 3, 0.5F);
-        appendFixed32(quaternion, 4, 0.5F);
+        appendFixed32(quaternion, 1, 0.1234F);
+        appendFixed32(quaternion, 2, 0.5678F);
+        appendFixed32(quaternion, 3, 0.9012F);
+        appendFixed32(quaternion, 4, 0.3456F);
         appendBytesField(out, 28, quaternion);
         std::vector<std::uint8_t> imu;
         appendFixed32(imu, 1, 1.0F);
@@ -778,6 +785,68 @@ void compareWholeFile(const std::vector<std::uint8_t>& mp4, const char* label) {
 }  // namespace
 
 int main() {
+    // ---- 四元数归一化：直接对照函数本身 ----
+    //
+    // 解析路径上只有一组标定值，扫不到退化分支；而 DJI 的归一化与 Core 的
+    // `Quaternion::normalized()` 差的**不止最后一位**——长度落在 0 与 1e-15 之间
+    // 时，前者返回单位四元数，后者照除不误，得到绕 X 轴 180° 的旋转。畸形元数据
+    // 上这不是末位差异，是朝向反了。所以这里单独扫一遍，含退化输入。
+    {
+        std::size_t compared = 0;
+        std::size_t divergentFromCore = 0;
+        std::size_t degenerate = 0;
+        const double values[][4] = {
+            {0.5, 0.5, 0.5, 0.5},
+            {0.1234, 0.5678, 0.9012, 0.3456},
+            {0.3, 0.7, 0.11, 0.91},
+            {0.9, 0.1, 0.2, 0.3},
+            {1.0, 2.0, 3.0, 4.0},
+            {-0.37, 0.82, -0.11, 0.44},
+            {1e-8, 2e-8, 3e-8, 4e-8},
+            // 退化：长度不超过 1e-15。
+            {1e-16, 0.0, 0.0, 0.0},
+            {0.0, 0.0, 0.0, 0.0},
+            {1e-20, -1e-20, 1e-20, -1e-20},
+            // 非有限：Inf 是唯一能区分 isfinite 检查的输入——NaN 走的是
+            // `!(NaN > 1e-15)` 那条，没有 isfinite 也一样回落到单位四元数；
+            // Inf 的长度是 Inf，`Inf > 1e-15` 为真，少了 isfinite 就会除成全零。
+            // float32 的线上数据能表示 Inf，所以这条是够得到的。
+            {std::numeric_limits<double>::infinity(), 0.0, 0.0, 1.0},
+            {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 1.0},
+        };
+        for (const auto& value : values) {
+            const panostitchkit::Quaternion legacy =
+                panostitchkit::normalized({value[0], value[1], value[2], value[3]});
+            const pano::Quaternion migrated =
+                pano::cameras::dji::normalizedDjiCompatible(
+                    pano::Quaternion{value[0], value[1], value[2], value[3]});
+            ++compared;
+            if (legacy.x != migrated.x || legacy.y != migrated.y ||
+                legacy.z != migrated.z || legacy.w != migrated.w) {
+                std::cerr << "normalizedDjiCompatible mismatch\n";
+                ++failures;
+            }
+            const pano::Quaternion core =
+                pano::Quaternion{value[0], value[1], value[2], value[3]}
+                    .normalized();
+            if (core.x != migrated.x || core.y != migrated.y ||
+                core.z != migrated.z || core.w != migrated.w) {
+                ++divergentFromCore;
+            }
+            const double length = std::sqrt(value[0] * value[0] +
+                                            value[1] * value[1] +
+                                            value[2] * value[2] +
+                                            value[3] * value[3]);
+            if (!(length > 1e-15) || !std::isfinite(length)) ++degenerate;
+        }
+        // 非空性：Core 那条必须在其中一些取值上给出不同结果，否则这组对照
+        // 证明不了"选对了实现"；退化输入也必须真的扫到。
+        if (compared != 12U || divergentFromCore < 3U || degenerate < 5U) {
+            std::cerr << "quaternion normalization sweep is vacuous\n";
+            ++failures;
+        }
+    }
+
     // 认得出的机型、认不出的机型、以及完全没有文件名。
     const char* filenames[] = {
         "dvtm_oqb101.proto", "dvtm_oq101.proto", "dvtm_oq102.proto",

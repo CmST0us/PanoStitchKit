@@ -1,5 +1,6 @@
 #include "pano/cameras/dji/factory_calibration.hpp"
 
+#include "pano/cameras/dji/quaternion.hpp"
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -72,7 +73,7 @@ Result<std::optional<Quaternion>> readQuaternionMessage(const Field* field,
     if (quaternion.norm() <= 1.0e-12) {
         return malformed(std::string("出厂标定的 ") + label + " 是零四元数");
     }
-    return std::optional<Quaternion>{quaternion.normalized()};
+    return std::optional<Quaternion>{normalizedDjiCompatible(quaternion)};
 }
 
 Status readPackedInto(const Field* field, std::span<double> destination,
@@ -188,10 +189,9 @@ Result<FactoryLensCalibration> parseDewarpParams(
         if (quaternionParts.size() != 4U) {
             return malformed("出厂标定的 q 不是四元数");
         }
-        out.cameraExtrinsic =
+        out.cameraExtrinsic = normalizedDjiCompatible(
             Quaternion{quaternionParts[1], quaternionParts[2],
-                       quaternionParts[3], quaternionParts[0]}
-                .normalized();
+                       quaternionParts[3], quaternionParts[0]});
     }
 
     Result<std::optional<Quaternion>> cameraExtrinsic = readQuaternionMessage(
