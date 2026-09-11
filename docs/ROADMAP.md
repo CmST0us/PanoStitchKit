@@ -1420,6 +1420,23 @@ AIR 内核刻意不夹 end，于是 begin 落在末行时 end 会等于 height�
 > 变异之后先问一句"这个改动**凭什么**会改变输出"。答不上来的，多半改的是一个对结果
 > 无影响的等价写法，那时"零处失败"什么都不说明。
 
+### RGBA16 的线性融合
+
+五种线性模式（novelLinear / novelLinearShrink / seamLinear / equalWeights /
+equalWeightsWithMask）各比一遍，逐位相同。三件事写进了契约：
+
+- **multiband 与 AI-color 被明确拒绝，不退化成线性。** 它们依赖 8 位的产品 shader 与
+  MNN 推理，这条路上没有等价实现；退化会让一次配置失误变成"画面看起来差不多但接缝
+  不对"。
+- **两眼都无效时什么都不写**，保持零。写一个"看起来合理"的值会让无效区与有效的黑色
+  像素分不开。
+- `equalWeightsWithMask` 的 alpha 是两路之**积**，其余四种是有效像素固定满值。前者
+  来自 1.1.45 metallib 的数值探针，不是推导出来的。
+
+夹具的增益取 1.15 / 0.85 而不是 1.0——恒等增益测不出它有没有被乘进去。反向验证按新
+约定先问"凭什么会变"再动手：两路增益对调 4 处、alpha 改成和 1 处、novelLinear 不夹取
+表里权重 1 处，全部失败。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

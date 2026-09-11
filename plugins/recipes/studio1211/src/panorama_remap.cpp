@@ -183,6 +183,185 @@ Result<WarpedPairRgba16> renderRemapViewsRgba16(
     return output;
 }
 
+bool isLinearBlendMode(BlendMode mode) noexcept {
+    return mode == BlendMode::novelLinear || mode == BlendMode::novelLinearShrink ||
+           mode == BlendMode::seamLinear || mode == BlendMode::equalWeights ||
+           mode == BlendMode::equalWeightsWithMask;
+}
+
+namespace {
+
+constexpr double kRgba16Maximum = 65535.0;
+
+std::uint16_t quantizeRgba16(double value) noexcept {
+    return static_cast<std::uint16_t>(
+        std::lround(std::clamp(value, 0.0, kRgba16Maximum)));
+}
+
+Status validateBlend(const PanoramaRemap& remap, const BlendOptions& blend) {
+    if (!std::isfinite(blend.masterGain) || !std::isfinite(blend.slaveGain) ||
+        blend.masterGain < 0.0 || blend.slaveGain < 0.0) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "相机增益必须是非负有限数");
+    }
+    if (!isLinearBlendMode(blend.mode)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "RGBA16 通路没有 multiband / AI-color 的等价实现；"
+                         "请选择线性融合模式");
+    }
+    // 只有这两种模式在**融合时**还要用逐列边界；novelLinear 的权重建表时就算好了。
+    const bool needsBoundaries = blend.mode == BlendMode::novelLinearShrink ||
+                                 blend.mode == BlendMode::seamLinear;
+    if (needsBoundaries) {
+        if (remap.slaveLastValidRow.size() != remap.outputWidth ||
+            remap.masterFirstValidRow.size() != remap.outputWidth) {
+            return makeError(domain::contracts, ErrorCode::invalidArgument,
+                             "线性融合需要每个输出列都有两条有效掩码边界");
+        }
+        if (remap.outputHeight == 0U ||
+            remap.outputHeight >
+                static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+            return makeError(domain::contracts, ErrorCode::outOfBounds,
+                             "融合高度超出 int32 边界坐标范围");
+        }
+        const auto last = static_cast<std::int32_t>(remap.outputHeight - 1U);
+        const auto end = static_cast<std::int32_t>(remap.outputHeight);
+        for (std::size_t x = 0; x < remap.outputWidth; ++x) {
+            // slave 的末行上界是 height-1，master 的首行上界是 **height**——
+            // 后者多一格是因为"整列都没有 master"时它保持初值 0，而搜索失败的
+            // 列会留在 height。两边用同一个上界会误拒合法的表。
+            if (remap.slaveLastValidRow[x] < 0 || remap.slaveLastValidRow[x] > last ||
+                remap.masterFirstValidRow[x] < 0 ||
+                remap.masterFirstValidRow[x] > end) {
+                return makeError(domain::contracts, ErrorCode::invalidArgument,
+                                 "掩码边界超出输出高度");
+            }
+        }
+    }
+    if (blend.mode == BlendMode::seamLinear) {
+        if (blend.seamRow.size() != remap.outputWidth) {
+            return makeError(domain::contracts, ErrorCode::invalidArgument,
+                             "SeamLinear 需要每个输出列都有 seam 行坐标");
+        }
+        const auto last = static_cast<std::int32_t>(remap.outputHeight - 1U);
+        for (const std::int32_t seam : blend.seamRow) {
+            // +55 是 seamLinearMasterWeight 里的半带宽；先挡住溢出再进那条曲线。
+            if (seam < 0 || seam > last ||
+                seam > std::numeric_limits<std::int32_t>::max() - 55) {
+                return makeError(domain::contracts, ErrorCode::invalidArgument,
+                                 "SeamLinear 的 seam 行坐标超出输出高度或安全整数域");
+            }
+        }
+    }
+    return success();
+}
+
+}  // namespace
+
+Result<platforms::host::Rgba16Buffer> blendRemapRgba16(
+    const platforms::host::Rgba16Span& master,
+    const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap,
+    const BlendOptions& blend) {
+    if (master.width != remap.masterWidth || master.height != remap.masterHeight ||
+        slave.width != remap.slaveWidth || slave.height != remap.slaveHeight) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两眼的尺寸与 remap 表记录的不一致");
+    }
+    if (Status valid = validateBlend(remap, blend); !valid) {
+        return std::move(valid).error();
+    }
+    auto allocated = platforms::host::Rgba16Buffer::allocate(remap.outputWidth,
+                                                             remap.outputHeight);
+    if (!allocated) return std::move(allocated).error();
+    platforms::host::Rgba16Buffer output = std::move(allocated).value();
+
+    const auto rowOf = [](const platforms::host::Rgba16Span& image, std::size_t y) {
+        return reinterpret_cast<const std::uint16_t*>(
+            reinterpret_cast<const std::uint8_t*>(image.data) + y * image.rowStride);
+    };
+    const auto masterRow = [&](std::size_t y) { return rowOf(master, y); };
+    const auto slaveRow = [&](std::size_t y) { return rowOf(slave, y); };
+
+    for (std::size_t index = 0; index < remap.points.size(); ++index) {
+        const RemapPoint& point = remap.points[index];
+        const bool masterValid = (point.valid & kMasterValid) != 0U;
+        const bool slaveValid = (point.valid & kSlaveValid) != 0U;
+        std::uint16_t* destination = output.pixels.data() + index * 4U;
+        // 两眼都无效时**什么都不写**：保持零。写一个"看起来合理"的值会让无效区
+        // 与有效的黑色像素分不开。
+        if (!masterValid && !slaveValid) continue;
+
+        double masterSample[4]{};
+        double slaveSample[4]{};
+        if (masterValid) {
+            sampleClamped<std::uint16_t>(masterRow, remap.masterWidth,
+                                         remap.masterHeight, 4U, point.masterX,
+                                         point.masterY, masterSample);
+        }
+        if (slaveValid) {
+            sampleClamped<std::uint16_t>(slaveRow, remap.slaveWidth,
+                                         remap.slaveHeight, 4U, point.slaveX,
+                                         point.slaveY, slaveSample);
+        }
+
+        if (blend.mode == BlendMode::equalWeightsWithMask) {
+            // 每路 RGB 先乘各自 alpha 再等权；输出 alpha 是两路 alpha 的乘积。
+            // 这条规则来自 1.1.45 metallib 的数值探针，不是推导出来的。
+            const double slaveAlpha = slaveValid ? slaveSample[3] / kRgba16Maximum : 0.0;
+            const double masterAlpha =
+                masterValid ? masterSample[3] / kRgba16Maximum : 0.0;
+            for (std::size_t channel = 0; channel < 3U; ++channel) {
+                destination[channel] = quantizeRgba16(
+                    0.5 * (slaveSample[channel] * blend.slaveGain * slaveAlpha +
+                           masterSample[channel] * blend.masterGain * masterAlpha));
+            }
+            destination[3] = quantizeRgba16(slaveAlpha * masterAlpha * kRgba16Maximum);
+            continue;
+        }
+
+        double masterWeight = masterValid ? 1.0 : 0.0;
+        if (masterValid && slaveValid) {
+            const std::size_t x = index % remap.outputWidth;
+            const std::size_t y = index / remap.outputWidth;
+            switch (blend.mode) {
+                case BlendMode::novelLinear:
+                    if (!std::isfinite(point.masterWeight)) {
+                        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                                         "remap 表含非有限的融合权重");
+                    }
+                    masterWeight =
+                        std::clamp(static_cast<double>(point.masterWeight), 0.0, 1.0);
+                    break;
+                case BlendMode::novelLinearShrink:
+                    masterWeight = novelLinearShrinkMasterWeight(
+                        remap.slaveLastValidRow[x], remap.masterFirstValidRow[x],
+                        remap.outputHeight, y);
+                    break;
+                case BlendMode::seamLinear:
+                    masterWeight = seamLinearMasterWeight(
+                        remap.slaveLastValidRow[x], remap.masterFirstValidRow[x],
+                        blend.seamRow[x], remap.outputHeight, y);
+                    break;
+                case BlendMode::equalWeights:
+                    masterWeight = 0.5;
+                    break;
+                default:
+                    // 其余模式已被 validateBlend 挡住。
+                    break;
+            }
+        }
+        const double slaveWeight = slaveValid ? 1.0 - masterWeight : 0.0;
+        for (std::size_t channel = 0; channel < 3U; ++channel) {
+            destination[channel] = quantizeRgba16(
+                masterSample[channel] * blend.masterGain * masterWeight +
+                slaveSample[channel] * blend.slaveGain * slaveWeight);
+        }
+        // Studio 的不带掩码线性融合把有效像素的 alpha 固定为满值。
+        destination[3] = std::numeric_limits<std::uint16_t>::max();
+    }
+    return output;
+}
+
 Matrix3 djiExtrinsicRotation(double pitchDegrees, double yawDegrees,
                             double rollDegrees) noexcept {
     const double pitch = pitchDegrees * kDegreesToRadians;

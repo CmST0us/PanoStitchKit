@@ -354,6 +354,116 @@ int main() {
         }
     }
 
+    // ---- 16 位融合 ----
+    //
+    // 五种线性模式各比一遍。equalWeightsWithMask 的 alpha 规则来自 metallib 探针，
+    // 与其余四种的"有效像素 alpha 固定满值"完全不同，必须单独覆盖。
+    {
+        auto remapResult = recipe::buildPanoramaRemap(
+            calibration, 64, 64, 64, 64, recipe::RemapOptions{64, 32, 0.35, 0.65},
+            recipe::ViewHoldOptions{});
+        panostitchkit::RemapOptions legacySmall;
+        legacySmall.output_width = 64;
+        legacySmall.output_height = 32;
+        auto legacyRemapResult = panostitchkit::buildPanoramaRemap(
+            legacyCalibration, 64, 64, 64, 64, legacySmall,
+            panostitchkit::ViewHoldOptions{});
+        auto m16a = pano::platforms::host::Rgba16Buffer::allocate(64, 64);
+        auto s16a = pano::platforms::host::Rgba16Buffer::allocate(64, 64);
+        auto lm16 = panostitchkit::Rgba16Image::allocate(64, 64);
+        auto ls16 = panostitchkit::Rgba16Image::allocate(64, 64);
+        check(remapResult.operator bool() && legacyRemapResult.ok() && m16a && s16a &&
+                  lm16.ok() && ls16.ok(),
+              "融合对照的夹具都建起来了");
+        if (remapResult && legacyRemapResult.ok() && m16a && s16a && lm16.ok() &&
+            ls16.ok()) {
+            auto m16 = std::move(m16a).value();
+            auto s16 = std::move(s16a).value();
+            auto legacyMaster = std::move(lm16).value();
+            auto legacySlave = std::move(ls16).value();
+            for (std::size_t index = 0; index < m16.pixels.size(); ++index) {
+                // alpha 通道也要有变化：equalWeightsWithMask 拿它当权重。
+                m16.pixels[index] = static_cast<std::uint16_t>((index * 7919U + 13U) & 0xFFFFU);
+                s16.pixels[index] = static_cast<std::uint16_t>((index * 6607U + 29U) & 0xFFFFU);
+            }
+            std::memcpy(legacyMaster.pixels.data(), m16.pixels.data(),
+                        m16.pixels.size() * sizeof(std::uint16_t));
+            std::memcpy(legacySlave.pixels.data(), s16.pixels.data(),
+                        s16.pixels.size() * sizeof(std::uint16_t));
+
+            struct ModePair {
+                const char* name;
+                panostitchkit::BlendMode legacy;
+                recipe::BlendMode migrated;
+            };
+            const ModePair modes[] = {
+                {"novelLinear", panostitchkit::BlendMode::novel_linear,
+                 recipe::BlendMode::novelLinear},
+                {"novelLinearShrink", panostitchkit::BlendMode::novel_linear_shrink,
+                 recipe::BlendMode::novelLinearShrink},
+                {"seamLinear", panostitchkit::BlendMode::seam_linear,
+                 recipe::BlendMode::seamLinear},
+                {"equalWeights", panostitchkit::BlendMode::equal_weights,
+                 recipe::BlendMode::equalWeights},
+                {"equalWeightsWithMask",
+                 panostitchkit::BlendMode::equal_weights_with_mask,
+                 recipe::BlendMode::equalWeightsWithMask},
+            };
+            for (const ModePair& mode : modes) {
+                panostitchkit::BlendOptions legacyBlend;
+                recipe::BlendOptions blend;
+                legacyBlend.mode = mode.legacy;
+                blend.mode = mode.migrated;
+                // 增益取非 1：恒等增益测不出它有没有被乘进去。
+                legacyBlend.master_gain = 1.15;
+                legacyBlend.slave_gain = 0.85;
+                blend.masterGain = 1.15;
+                blend.slaveGain = 0.85;
+                if (mode.migrated == recipe::BlendMode::seamLinear) {
+                    for (std::size_t x = 0; x < 64; ++x) {
+                        const auto seam = static_cast<std::int32_t>(8 + (x % 16));
+                        legacyBlend.seam_y.push_back(seam);
+                        blend.seamRow.push_back(seam);
+                    }
+                }
+                auto want = panostitchkit::applyPanoramaRemapRgba16(
+                    legacyMaster.view(), legacySlave.view(), legacyRemapResult.value(),
+                    legacyBlend);
+                auto got = recipe::blendRemapRgba16(m16.view(), s16.view(),
+                                                    remapResult.value(), blend);
+                check(want.ok() == got.operator bool(),
+                      std::string(mode.name) + "：成败判断一致");
+                if (want.ok() && got) {
+                    check(want.value().pixels == got.value().pixels,
+                          std::string(mode.name) + "：融合结果逐位相同");
+                }
+            }
+
+            // multiband 必须被**拒绝**，而不是悄悄退化成线性。
+            {
+                recipe::BlendOptions unsupported;
+                unsupported.mode = recipe::BlendMode::multibandLowHigh;
+                check(!recipe::blendRemapRgba16(m16.view(), s16.view(),
+                                                remapResult.value(), unsupported),
+                      "multiband 模式在 RGBA16 通路被拒绝");
+            }
+            {
+                recipe::BlendOptions negative;
+                negative.masterGain = -1.0;
+                check(!recipe::blendRemapRgba16(m16.view(), s16.view(),
+                                                remapResult.value(), negative),
+                      "负增益被拒绝");
+            }
+            {
+                recipe::BlendOptions missingSeam;
+                missingSeam.mode = recipe::BlendMode::seamLinear;
+                check(!recipe::blendRemapRgba16(m16.view(), s16.view(),
+                                                remapResult.value(), missingSeam),
+                      "seamLinear 缺 seam 行坐标被拒绝");
+            }
+        }
+    }
+
     // 拒绝路径。用最后一组用例留下的标定。
     {
         recipe::RemapOptions bad;

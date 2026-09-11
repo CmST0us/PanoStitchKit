@@ -113,6 +113,47 @@ Result<WarpedPairRgba16> renderRemapViewsRgba16(
     const platforms::host::Rgba16Span& master,
     const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap);
 
+// 融合模式。取值与 Studio 的 stitchType 对应，**不要重排**——它们会被当作枚举
+// 序号写进配置。
+enum class BlendMode : std::uint8_t {
+    novelLinear = 0,
+    novelLinearAiColor = 1,
+    seamLinear = 2,
+    seamLinearAiColor = 3,
+    equalWeights = 4,
+    multibandLowHigh = 5,
+    multibandSeamLowHigh = 6,
+    multibandAiColor = 7,
+    // 每路 RGB 先乘各自 alpha 再等权；输出 alpha 是两路 alpha 的乘积。
+    equalWeightsWithMask = 8,
+    novelLinearShrink = 9,
+};
+
+struct BlendOptions {
+    BlendMode mode = BlendMode::novelLinear;
+    double masterGain = 1.0;
+    double slaveGain = 1.0;
+    // seamLinear 必需：每个输出列一个全景行坐标。
+    std::vector<std::int32_t> seamRow;
+};
+
+// RGBA16 通路支持的融合模式。
+//
+// multiband 与 AI-color 依赖 8 位的产品 shader 与 MNN 推理，这条路上**没有**
+// 等价实现——所以它们被明确拒绝，而不是悄悄退化成线性融合。退化会让一次配置
+// 失误变成"画面看起来差不多但接缝不对"。
+bool isLinearBlendMode(BlendMode mode) noexcept;
+
+// 按权重把两眼合成一幅 RGBA16。
+//
+// 权重来源随模式不同：novelLinear 直接用表里算好的 `masterWeight`；
+// novelLinearShrink 与 seamLinear 用逐列边界**当场**算——因为它们的过渡带取决于
+// 调用方给的 seam 行，而那不在建表时已知。
+Result<platforms::host::Rgba16Buffer> blendRemapRgba16(
+    const platforms::host::Rgba16Span& master,
+    const platforms::host::Rgba16Span& slave, const PanoramaRemap& remap,
+    const BlendOptions& blend);
+
 Result<PanoramaRemap> buildPanoramaRemap(
     const DualLensCalibration& calibration, std::size_t masterWidth,
     std::size_t masterHeight, std::size_t slaveWidth, std::size_t slaveHeight,
