@@ -11,17 +11,21 @@
 namespace pano::platforms::metal {
 namespace {
 
-constexpr std::size_t kBgraPixelFormat = 80U;  // MTLPixelFormatBGRA8Unorm
-constexpr std::size_t kBytesPerPixel = 4U;
-constexpr std::size_t kDefaultCapacity = 3U;
+// 旧实现的两个池各有自己的默认容量：BGRA 三槽（一条 MRT 加一个在途帧），
+// RGBA16Float 两槽。默认值随格式走，不合并成一个数。
+constexpr std::size_t defaultCapacity(NativePixelFormat format) noexcept {
+    return format == NativePixelFormat::rgba16Float ? 2U : 3U;
+}
 // Metal 的线性纹理起始地址至少要 256 对齐；设备可能要求更严。
 constexpr std::size_t kMinimumAlignment = 256U;
 
 // 向设备查这块格式的线性对齐，再与 256 取大。写死 256 在对齐更严的设备上会得到
 // 一张错位的图，而且不报错。
-std::size_t linearAlignment(const ObjcRuntime& runtime, void* device) {
+std::size_t linearAlignment(const ObjcRuntime& runtime, void* device,
+                            NativePixelFormat format) {
     const auto reported = runtime.send<std::size_t>(
-        device, "minimumLinearTextureAlignmentForPixelFormat:", kBgraPixelFormat);
+        device, "minimumLinearTextureAlignmentForPixelFormat:",
+        static_cast<std::size_t>(format));
     return std::max(kMinimumAlignment, reported);
 }
 
@@ -31,9 +35,10 @@ std::size_t alignUp(std::size_t value, std::size_t to) {
 
 }  // namespace
 
-struct NativeBgraPool::State {
+struct NativeTexturePool::State {
     MetalContext* context = nullptr;
-    std::size_t capacity = kDefaultCapacity;
+    NativePixelFormat format = NativePixelFormat::bgra8Unorm;
+    std::size_t capacity = 0;
     bool acquired = false;
 
     struct Slot {
@@ -55,25 +60,33 @@ struct NativeBgraPool::State {
     }
 };
 
-NativeBgraPool::NativeBgraPool(MetalContext& context) noexcept
+NativeTexturePool::NativeTexturePool(MetalContext& context,
+                                     NativePixelFormat format) noexcept
     : state_(std::make_unique<State>()) {
     state_->context = &context;
+    state_->format = format;
+    state_->capacity = defaultCapacity(format);
 }
 
-NativeBgraPool::~NativeBgraPool() {
+NativePixelFormat NativeTexturePool::format() const noexcept {
+    return state_->format;
+}
+
+NativeTexturePool::~NativeTexturePool() {
     if (state_ != nullptr) state_->release();
 }
 
-NativeBgraPool::NativeBgraPool(NativeBgraPool&&) noexcept = default;
-NativeBgraPool& NativeBgraPool::operator=(NativeBgraPool&&) noexcept = default;
+NativeTexturePool::NativeTexturePool(NativeTexturePool&&) noexcept = default;
+NativeTexturePool& NativeTexturePool::operator=(NativeTexturePool&&) noexcept =
+    default;
 
-void NativeBgraPool::clear() noexcept { state_->release(); }
+void NativeTexturePool::clear() noexcept { state_->release(); }
 
-std::size_t NativeBgraPool::capacity() const noexcept { return state_->capacity; }
-std::size_t NativeBgraPool::slotCount() const noexcept {
+std::size_t NativeTexturePool::capacity() const noexcept { return state_->capacity; }
+std::size_t NativeTexturePool::slotCount() const noexcept {
     return state_->slots.size();
 }
-std::size_t NativeBgraPool::inUseCount() const noexcept {
+std::size_t NativeTexturePool::inUseCount() const noexcept {
     std::size_t used = 0;
     for (const auto& slot : state_->slots) {
         if (slot->lease && slot->lease.use_count() > 1L) ++used;
@@ -81,29 +94,29 @@ std::size_t NativeBgraPool::inUseCount() const noexcept {
     return used;
 }
 
-Status NativeBgraPool::setCapacity(std::size_t capacity) {
+Status NativeTexturePool::setCapacity(std::size_t capacity) {
     if (capacity == 0U || capacity > 64U) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "BGRA 池的容量必须在 1..64 之间");
+                         "纹理池的容量必须在 1..64 之间");
     }
     if (state_->acquired) {
         // 中途改容量会让"槽满"的含义在一次运行里前后不同，那种时序相关的错误
         // 极难复现。
         return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "BGRA 池的容量只能在取出第一张之前设定");
+                         "纹理池的容量只能在取出第一张之前设定");
     }
     state_->capacity = capacity;
     return success();
 }
 
-Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
-                                                std::size_t height) {
+Result<NativeFrame> NativeTexturePool::acquire(std::size_t width,
+                                              std::size_t height) {
     constexpr std::size_t kMaxExtent =
         static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
     if (width == 0U || height == 0U || width > kMaxExtent || height > kMaxExtent ||
         width > std::numeric_limits<std::size_t>::max() / height) {
         return makeError(domain::platform, ErrorCode::outOfBounds,
-                         "BGRA 输出尺寸为空、溢出或超过 uint32");
+                         "原生输出尺寸为空、溢出或超过 uint32");
     }
     MetalContext& context = *state_->context;
     if (context.device() == nullptr) {
@@ -130,7 +143,7 @@ Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
     if (reusable == nullptr && state_->slots.size() >= state_->capacity) {
         // 失败闭合。不覆盖仍在使用的纹理，也不临时扩容。
         return makeError(domain::platform, ErrorCode::outOfBounds,
-                         "BGRA 池的槽全部被占用；请先释放旧 frame");
+                         "纹理池的槽全部被占用；请先释放旧 frame");
     }
 
     const auto createTexture = [&]() -> void* {
@@ -139,7 +152,7 @@ Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
         void* descriptor = runtime.send<void*>(
             descriptorClass,
             "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-            kBgraPixelFormat, width, height, false);
+            static_cast<std::size_t>(state_->format), width, height, false);
         if (descriptor == nullptr) return nullptr;
         runtime.send<void>(descriptor, "setUsage:", kTextureUsageShaderRead |
                                                         kTextureUsageShaderWrite |
@@ -155,7 +168,7 @@ Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
         void* created = createTexture();
         if (created == nullptr) {
             return makeError(domain::platform, ErrorCode::ioError,
-                             "Metal 无法分配 BGRA 输出纹理");
+                             "Metal 无法分配原生输出纹理");
         }
         slot->texture.reset(created);
         slot->width = width;
@@ -167,7 +180,7 @@ Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
         void* created = createTexture();
         if (created == nullptr) {
             return makeError(domain::platform, ErrorCode::ioError,
-                             "Metal 无法重建 BGRA 输出纹理");
+                             "Metal 无法重建原生输出纹理");
         }
         reusable->texture.reset(created);
         reusable->width = width;
@@ -175,7 +188,8 @@ Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
     }
 
     state_->acquired = true;
-    NativeBgraFrame frame;
+    NativeFrame frame;
+    frame.format_ = state_->format;
     frame.texture_ = reusable->texture.get();
     frame.width_ = reusable->width;
     frame.height_ = reusable->height;
@@ -185,44 +199,53 @@ Result<NativeBgraFrame> NativeBgraPool::acquire(std::size_t width,
 
 namespace {
 
-Status checkFrame(const NativeBgraFrame& frame) {
+Status checkFrame(const NativeFrame& frame) {
     if (!frame.valid()) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "BGRA frame 无效或已被释放");
+                         "原生 frame 无效或已被释放");
     }
     return success();
 }
 
 }  // namespace
 
-Status readBackNativeBgra(MetalContext& context, MetalResourceCache& cache,
-                          const NativeBgraFrame& frame,
-                          std::span<std::uint8_t> destination,
-                          std::size_t destinationRowStride,
-                          NativeTransferCounters& counters) {
+Status readBackNativeFrame(MetalContext& context, MetalResourceCache& cache,
+                           const NativeFrame& frame,
+                           std::span<std::uint8_t> destination,
+                           std::size_t destinationRowStride,
+                           NativeTransferCounters& counters) {
     if (Status valid = checkFrame(frame); !valid) return valid;
-    const std::size_t rowBytes = frame.width() * kBytesPerPixel;
+    const std::size_t rowBytes = frame.width() * bytesPerPixel(frame.format());
     if (destinationRowStride < rowBytes ||
         destination.size() < destinationRowStride * (frame.height() - 1U) + rowBytes) {
         return makeError(domain::platform, ErrorCode::outOfBounds,
-                         "BGRA 读回的目标缓冲装不下这一帧");
+                         "读回的目标缓冲装不下这一帧");
     }
     const ObjcRuntime& runtime = context.runtime();
     AutoreleasePool autorelease(runtime);
-    const std::size_t stride =
-        alignUp(rowBytes, linearAlignment(runtime, context.device()));
-    auto staging = cache.buffer("native_bgra.readback", stride * frame.height());
+    const std::size_t stride = alignUp(
+        rowBytes, linearAlignment(runtime, context.device(), frame.format()));
+    // 两种格式各用一个 staging 槽。共用一个槽**也是正确的**——缓冲"够大就复用、
+    // 不缩小"，两条路径都能用。分开是**内存占用**的考虑：共用时小格式那条会一直
+    // 占着大格式撑出来的那块（8 bpp 是 4 bpp 的两倍）。
+    //
+    // 这不是正确性问题，所以对照里没有"结果不对"的断言能抓住它；能观测到的是
+    // 缓存里的槽数，用例按那个钉。
+    auto staging = cache.buffer(frame.format() == NativePixelFormat::rgba16Float
+                                    ? "native_rgba16f.readback"
+                                    : "native_bgra.readback",
+                                stride * frame.height());
     if (!staging) return std::move(staging).error();
 
     void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::ioError,
-                         "无法创建 BGRA 读回的命令缓冲");
+                         "无法创建原生读回的命令缓冲");
     }
     void* encoder = runtime.send<void*>(command, "blitCommandEncoder");
     if (encoder == nullptr) {
         return makeError(domain::platform, ErrorCode::ioError,
-                         "无法创建 BGRA 读回的 blit encoder");
+                         "无法创建原生读回的 blit encoder");
     }
     const MtlOrigin origin{0, 0, 0};
     const MtlSize size{frame.width(), frame.height(), 1};
@@ -233,7 +256,7 @@ Status readBackNativeBgra(MetalContext& context, MetalResourceCache& cache,
         frame.texture(), std::size_t(0), std::size_t(0), origin, size,
         staging.value().buffer, std::size_t(0), stride, stride * frame.height());
     runtime.send<void>(encoder, "endEncoding");
-    if (Status done = commitAndWait(runtime, command, "BGRA 线性读回"); !done) {
+    if (Status done = commitAndWait(runtime, command, "原生纹理线性读回"); !done) {
         return done;
     }
 
@@ -242,32 +265,39 @@ Status readBackNativeBgra(MetalContext& context, MetalResourceCache& cache,
         std::memcpy(destination.data() + y * destinationRowStride,
                     contents + y * stride, rowBytes);
     }
-    ++counters.bgraReadbacks;
+    if (frame.format() == NativePixelFormat::rgba16Float) {
+        ++counters.rgba16FloatReadbacks;
+    } else {
+        ++counters.bgraReadbacks;
+    }
     return success();
 }
 
-Result<NativeBgraFrame> uploadNativeBgra(MetalContext& context,
-                                         MetalResourceCache& cache,
-                                         NativeBgraPool& pool,
-                                         std::span<const std::uint8_t> source,
-                                         std::size_t width, std::size_t height,
-                                         std::size_t sourceRowStride,
-                                         NativeTransferCounters& counters) {
-    const std::size_t rowBytes = width * kBytesPerPixel;
+Result<NativeFrame> uploadNativeFrame(MetalContext& context,
+                                      MetalResourceCache& cache,
+                                      NativeTexturePool& pool,
+                                      std::span<const std::uint8_t> source,
+                                      std::size_t width, std::size_t height,
+                                      std::size_t sourceRowStride,
+                                      NativeTransferCounters& counters) {
+    const std::size_t rowBytes = width * bytesPerPixel(pool.format());
     if (width == 0U || height == 0U || sourceRowStride < rowBytes ||
         source.size() < sourceRowStride * (height - 1U) + rowBytes) {
         return makeError(domain::platform, ErrorCode::outOfBounds,
-                         "BGRA 上传的源缓冲与声明的尺寸/跨度不符");
+                         "上传的源缓冲与声明的尺寸/跨度不符");
     }
     auto acquired = pool.acquire(width, height);
     if (!acquired) return std::move(acquired).error();
 
     const ObjcRuntime& runtime = context.runtime();
     AutoreleasePool autorelease(runtime);
-    const std::size_t stride =
-        alignUp(rowBytes, linearAlignment(runtime, context.device()));
+    const std::size_t stride = alignUp(
+        rowBytes, linearAlignment(runtime, context.device(), pool.format()));
     const std::size_t length = stride * height;
-    auto staging = cache.buffer("native_bgra.upload", length);
+    auto staging = cache.buffer(pool.format() == NativePixelFormat::rgba16Float
+                                    ? "native_rgba16f.upload"
+                                    : "native_bgra.upload",
+                                length);
     if (!staging) return std::move(staging).error();
     auto* contents = static_cast<std::uint8_t*>(staging.value().contents);
     for (std::size_t y = 0; y < height; ++y) {
@@ -278,12 +308,12 @@ Result<NativeBgraFrame> uploadNativeBgra(MetalContext& context,
     void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::ioError,
-                         "无法创建 BGRA 上传的命令缓冲");
+                         "无法创建原生上传的命令缓冲");
     }
     void* encoder = runtime.send<void*>(command, "blitCommandEncoder");
     if (encoder == nullptr) {
         return makeError(domain::platform, ErrorCode::ioError,
-                         "无法创建 BGRA 上传的 blit encoder");
+                         "无法创建原生上传的 blit encoder");
     }
     const MtlOrigin origin{0, 0, 0};
     const MtlSize size{width, height, 1};
@@ -294,10 +324,14 @@ Result<NativeBgraFrame> uploadNativeBgra(MetalContext& context,
         staging.value().buffer, std::size_t(0), stride, length, size,
         acquired.value().texture(), std::size_t(0), std::size_t(0), origin);
     runtime.send<void>(encoder, "endEncoding");
-    if (Status done = commitAndWait(runtime, command, "BGRA 线性上传"); !done) {
+    if (Status done = commitAndWait(runtime, command, "原生纹理线性上传"); !done) {
         return std::move(done).error();
     }
-    ++counters.bgraUploads;
+    if (pool.format() == NativePixelFormat::rgba16Float) {
+        ++counters.rgba16FloatUploads;
+    } else {
+        ++counters.bgraUploads;
+    }
     return std::move(acquired).value();
 }
 

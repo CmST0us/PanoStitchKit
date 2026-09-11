@@ -282,9 +282,13 @@ PARTIALLY_MIGRATED: dict[str, str] = {
     "src/metal_gpu.cpp": "运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、"
                          "AIR 库注册，以及 globalRotation kernel → "
                          "platforms/providers/metal；PanoRect、CPST Cylinder 与"
-                         "原生 BGRA 帧桥接（有界池 + staging 搬运）已迁入；"
-                         "其余渲染 operation（补偿与统计各 stage、AI 重采样）"
-                         "待逐个迁入；会话外观与池容量 {3,4} 的策略属于组合层",
+                         "原生帧桥接（按像素格式参数化的有界池 + staging 搬运，"
+                         "BGRA8Unorm 与 RGBA16Float 共用一份）已迁入。"
+                         "**剩下的只有两项**：融合的 CpstCylinder+GlobalRotation "
+                         "操作（三个重载），以及会话外观本身——后者含池容量 {3,4} "
+                         "的策略、缓存裁剪与传输计数，属于组合层。"
+                         "（此前这条写的『补偿与统计各 stage、AI 重采样待迁』是错的："
+                         "metal_gpu.cpp 里没有这些，AI 重采样在 pis_flow_ai_resample.mm）",
     "src/gpu_compute_gles.cpp": "运行期入口表、EGL 上下文、program 缓存、资源"
                                 "缓存、host↔纹理搬运，以及 globalRotation 与 "
                                 "P010→RGBA16Float 两个 kernel → "
