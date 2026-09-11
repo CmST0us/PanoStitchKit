@@ -17,6 +17,8 @@ add_library(pano_provider_metal STATIC
     src/objc_runtime.cpp
     src/render_pass.cpp
     src/resource_cache.cpp
+    src/resource_access.cpp
+    src/resource_pool.cpp
 )
 add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
 
@@ -28,6 +30,17 @@ set_target_properties(pano_provider_metal PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_provider_metal_resource_pool
+        tests/test_resource_pool.cpp)
+    target_link_libraries(pano_test_provider_metal_resource_pool
+        PRIVATE Pano::ProviderMetal Pano::HostProvider)
+    set_target_properties(pano_test_provider_metal_resource_pool PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.metal.resource_pool
+        COMMAND pano_test_provider_metal_resource_pool)
+    set_tests_properties(provider.metal.resource_pool PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
     add_executable(pano_test_provider_metal tests/test_context.cpp)
     target_link_libraries(pano_test_provider_metal PRIVATE Pano::ProviderMetal)
     set_target_properties(pano_test_provider_metal PROPERTIES
