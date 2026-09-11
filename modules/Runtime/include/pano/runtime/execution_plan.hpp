@@ -15,6 +15,7 @@
 #include "pano/contracts/capability.hpp"
 #include "pano/contracts/image.hpp"
 #include "pano/contracts/interop.hpp"
+#include "pano/contracts/media.hpp"
 #include "pano/platform/device.hpp"
 
 namespace pano {
@@ -36,6 +37,12 @@ struct PlannedStage {
     // 该 stage **所有**输出面的字节数合计，计入预算。多输出的 stage 要占
     // 多份显存——按一张算会让预算系统性地低估。
     std::uint64_t outputBytes = 0;
+    // 编译期用过的探针，原样带下来给执行器用。
+    //
+    // 它是这一步形状的**唯一来源**：编译时用它筛候选，执行时用它派发。
+    // 让执行侧再声明一遍同样的请求，就等于给同一件事留了两份可以分叉的事实。
+    std::optional<ComputeRequest> computeProbe;
+    std::optional<InferenceRequest> inferenceProbe;
 };
 
 // 两个 stage 之间的连接。nativeShare 之外的每一条都要计入传输量。

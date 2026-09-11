@@ -159,6 +159,33 @@ void testCapabilityIsTypeChecked() {
 // 这条不是形式主义：只有 NPU 的设备不提供通用图像处理，如果两者共用一个能力
 // 标识，它会被整条排除；反过来，一块能做 2D 但不能做推理的 GPU 会被错误选中，
 // 然后在第一帧失败。两种错法都不会在编译期暴露，所以要在这里挡住。
+// 按名字取用时，名字对上了但能力对不上是**另一种错误**。
+//
+// 执行计划记的是名字。如果 `acquireNamed` 只按名字找、不核对能力，一个把
+// provider 名字写重了的注册表就会让调用方拿到一个指向别的协议的指针，然后
+// 按错误的虚表调用——那不会报错，会崩，或者更糟，不会崩。
+void testNamedLookupChecksTheCapability() {
+    ProviderRegistry registry;
+    CHECK(registry.add<InferenceProviding>("shared.name", BackendDeviceID{1},
+                                           std::make_shared<RefusingInference>())
+              .operator bool());
+
+    // 同一个名字确实注册着，但它提供的是推理，不是 kernel 派发。
+    auto wrong = registry.acquireNamed<ComputeProviding>("shared.name");
+    CHECK(!wrong);
+    if (!wrong) {
+        // 与"没注册这个名字"要能分开：前者是调用方拿错了协议，
+        // 后者是计划与注册表不一致。合并成一个码就说不清该查哪边。
+        CHECK(wrong.error().code() == ErrorCode::incompatibleSurface);
+    }
+    auto missing = registry.acquireNamed<ComputeProviding>("no.such.provider");
+    CHECK(!missing);
+    if (!missing) CHECK(missing.error().code() == ErrorCode::unsupported);
+
+    // 对上的那一个照常取得到。
+    CHECK(registry.acquireNamed<InferenceProviding>("shared.name").hasValue());
+}
+
 void testInferenceIsADistinctCapability() {
     ProviderRegistry registry;
     auto image = std::make_shared<CopyOnlyImageProcessing>();
@@ -284,6 +311,7 @@ int main() {
     testRegistryIsLocal();
     testCapabilityIsTypeChecked();
     testInferenceIsADistinctCapability();
+    testNamedLookupChecksTheCapability();
     testDuplicateRegistrationRejected();
     testMissingCapabilityIsExplained();
     testProviderDeclaresItsOwnLimits();

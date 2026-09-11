@@ -1,5 +1,7 @@
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 
+#include "pano/recipes/studio1211/host_compute.hpp"
+
 namespace pano::recipes::studio1211 {
 namespace {
 
@@ -60,6 +62,15 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     // 两张 MRT：upper=slave、lower=master。产品是一次光栅出两个 MRT，声明成
     // 一张会让预算少算一半，也会让下游以为只有一眼。
     panoRect.outputCount = 2;
+    // 探针：编译期据此问候选"这一步你到底能不能做"。只按能力筛会挑到一个
+    // 注册了 computeProviding 但一个 kernel 都不认的实现。
+    // 输出形状不在这里重复写——编译器按 stage 填。
+    ComputeRequest panoRectProbe;
+    panoRectProbe.kernel = kPanoRectKernel;
+    panoRectProbe.imageInputCount = 2;
+    panoRectProbe.bufferInputCount = 1;
+    panoRectProbe.parameterBytes = sizeof(PanoRectKernelParameters);
+    panoRect.computeProbe = panoRectProbe;
     panoRect.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(panoRect));
 
@@ -71,6 +82,15 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     // 也会让没有推理能力的 GPU 被错误地选中。
     seam.capability = capabilities::inferenceProviding;
     seam.output = makeBgra8(configuration.seamWidth, configuration.seamHeight);
+    // **这一步没有探针，而这是一处已知的粗粒度，不是遗漏。**
+    //
+    // 真实的 AI seam 是：降采样（compute）→ 模型（NPU）→ 融合/滤波/warp/合成
+    // （compute）。只有中间那段是推理，而它的张量是 960×96 进、480×48 的两张
+    // 流场出——与这里声明的"seam 尺寸 BGRA8 进出"对不上。现在给它编一个探针
+    // 就是编一个没有实现者的形状，编译会直接失败。
+    //
+    // 正确的做法是把这一步拆成三个以上 stage，但那要先定「组合层是否管编解码」
+    // （ROADMAP §7 的 0.5），否则会拆出一个随后又要重排的形状。
     seam.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(seam));
 
@@ -80,6 +100,14 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     cylinder.capability = capabilities::computeProviding;
     cylinder.output =
         makeRgba16Float(configuration.outputWidth, configuration.outputHeight);
+    ComputeRequest cylinderProbe;
+    cylinderProbe.kernel = kCylinderKernel;
+    // 三张图：slave 原图、master 原图、AI 拼好的 seam。两块缓冲：网格的
+    // master / slave texcoord 表。
+    cylinderProbe.imageInputCount = 3;
+    cylinderProbe.bufferInputCount = 2;
+    cylinderProbe.parameterBytes = sizeof(CylinderKernelParameters);
+    cylinder.computeProbe = cylinderProbe;
     cylinder.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(cylinder));
 

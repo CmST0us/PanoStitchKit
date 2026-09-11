@@ -10,6 +10,7 @@
 #include "pano/contracts/capability.hpp"
 #include "pano/contracts/interop.hpp"
 #include "pano/platform/device.hpp"
+#include "pano/contracts/media.hpp"
 #include "pano/platform/registry.hpp"
 
 namespace pano {
@@ -53,6 +54,20 @@ public:
     std::vector<CapabilityCandidate> candidates(CapabilityID capability,
                                                 BackendDeviceID device) const;
     bool provides(CapabilityID capability) const;
+
+    // 这个候选愿意承担这次请求吗。
+    //
+    // **能力不等于能做这一步。** 一个 computeProviding 的 provider 只认它自己
+    // 的 kernel，`supports()` 的注释明写了不认识的名字要如实拒绝。只按能力筛
+    // 候选，就会挑到一个注册了能力但一个 kernel 都不认的实现——编译成功，执行
+    // 失败，而诊断里写的还是它。
+    //
+    // 找不到这个名字的 provider 时返回错误而不是 false：那是注册表与能力图
+    // 不一致，和"它拒绝了这次请求"是两回事。
+    Result<bool> accepts(const CapabilityCandidate& candidate,
+                         const ComputeRequest& request) const;
+    Result<bool> accepts(const CapabilityCandidate& candidate,
+                         const InferenceRequest& request) const;
 
     // 逐项检查所需能力。缺失时给出可执行的诊断：哪个 stage、缺什么、
     // 有哪些候选被排除以及为什么。

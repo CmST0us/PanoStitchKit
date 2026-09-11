@@ -31,6 +31,19 @@ struct StageRequirement {
     std::uint32_t outputCount = 1;
     // 该 stage 是否必须由加速实现承担。用于严格硬件模式。
     bool requiresAcceleration = false;
+
+    // 编译期问候选"这一步你到底能不能做"的探针。
+    //
+    // **只按能力过滤是不够的。** `ComputeProviding::supports()` 的注释写着
+    // 「不认识的名字要如实拒绝」——也就是说，注册了 computeProviding 不代表
+    // 它认识 `studio1211.pano_rect`。没有探针时，编译器会在同一设备的多个
+    // computeProviding 里挑到先注册的那个，而它可能一个 kernel 都不认；
+    // 计划编译成功、执行时才失败，诊断里还写着它的名字。
+    //
+    // 探针里的 `output` / `outputCount` 由编译器按 stage 填，配方不用写第二遍
+    // ——写两遍就会有两份可以分叉的事实。
+    std::optional<ComputeRequest> computeProbe;
+    std::optional<InferenceRequest> inferenceProbe;
 };
 
 // 配方产生的类型化 stage 图。v1 是线性链。

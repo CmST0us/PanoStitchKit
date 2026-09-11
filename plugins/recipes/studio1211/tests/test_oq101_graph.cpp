@@ -8,6 +8,7 @@
 #include <string>
 
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
+#include "pano/recipes/studio1211/host_compute.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 
 namespace {
@@ -75,6 +76,19 @@ int main() {
             check(stages[0].outputCount == 2U, "PanoRect 声明两张 MRT");
             check(stages[1].outputCount == 1U && stages[2].outputCount == 1U,
                   "另两步各出一张");
+            // 两个 compute stage 带探针：只按能力筛候选会挑到注册了
+            // computeProviding 却一个 kernel 都不认的实现。
+            check(stages[0].computeProbe.has_value() &&
+                      stages[0].computeProbe->kernel == recipe::kPanoRectKernel,
+                  "PanoRect 带着自己的 kernel 探针");
+            check(stages[2].computeProbe.has_value() &&
+                      stages[2].computeProbe->kernel == recipe::kCylinderKernel,
+                  "Cylinder 带着自己的 kernel 探针");
+            // AI 那一步**故意没有探针**：它声明的粒度比真实模型大，
+            // 编一个探针就是编一个没有实现者的形状。见 oq101_graph.cpp 的注释。
+            check(!stages[1].computeProbe.has_value() &&
+                      !stages[1].inferenceProbe.has_value(),
+                  "AI seam 暂无探针（已知的粗粒度，不是遗漏）");
             // 三种能力，不是一种。
             //
             // 推理是**另一种能力**：声明成通用图像处理会让只有 NPU 的设备被

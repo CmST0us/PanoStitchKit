@@ -4,6 +4,7 @@
 
 add_library(pano_host_provider STATIC
     src/color_statistics.cpp
+    src/device_services.cpp
     src/resource_access.cpp
     src/resource_pool.cpp
     src/compensation_correct.cpp

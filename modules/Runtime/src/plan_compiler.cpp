@@ -109,6 +109,21 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
         // 要求"和"都被你自己禁掉了"对调用方是完全不同的下一步。
         std::size_t disabledCount = 0;
         std::size_t unacceleratedCount = 0;
+        std::size_t refusedCount = 0;
+
+        // 探针里的输出形状由 stage 说了算，配方不写第二遍——写两遍就有两份
+        // 可以分叉的事实。
+        std::optional<ComputeRequest> computeProbe = stage.computeProbe;
+        if (computeProbe) {
+            computeProbe->output = stage.output;
+            computeProbe->outputCount = stage.outputCount;
+        }
+        std::optional<InferenceRequest> inferenceProbe = stage.inferenceProbe;
+        if (inferenceProbe) {
+            inferenceProbe->output = stage.output;
+            inferenceProbe->outputCount = stage.outputCount;
+        }
+
         for (const CapabilityCandidate& candidate : candidates) {
             if (std::find(policy.disabledProviders.begin(),
                           policy.disabledProviders.end(),
@@ -118,6 +133,22 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
                 failure_.report.excluded.push_back(ExcludedCandidate{
                     candidate.provider, "调用方显式禁用了该 provider"});
                 continue;
+            }
+            // 问候选本人。**在加速判据之前**：一个连 kernel 都不认的实现，
+            // 无论它是不是加速的都不该被选中，而且诊断该说"它不认识这一步"，
+            // 不是"它不满足加速要求"。
+            if (computeProbe || inferenceProbe) {
+                auto accepted = computeProbe
+                    ? graph_->accepts(candidate, *computeProbe)
+                    : graph_->accepts(candidate, *inferenceProbe);
+                if (!accepted) return std::move(accepted).error();
+                if (!accepted.value()) {
+                    ++refusedCount;
+                    failure_.report.excluded.push_back(ExcludedCandidate{
+                        candidate.provider,
+                        "该 provider 不承担这一步的请求（kernel 或形状不符）"});
+                    continue;
+                }
             }
             const bool accelerated = isAccelerated(candidate);
             // 严格硬件模式：不满足加速要求的候选被排除，而不是悄悄降级。
@@ -133,17 +164,22 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             break;
         }
         if (chosen == nullptr) {
-            const bool onlyDisabled =
-                disabledCount != 0U && unacceleratedCount == 0U;
+            const bool onlyDisabled = disabledCount != 0U &&
+                unacceleratedCount == 0U && refusedCount == 0U;
+            const bool onlyRefused = refusedCount != 0U &&
+                unacceleratedCount == 0U && disabledCount == 0U;
             failure_.report.missing.push_back(MissingCapability{
                 stage.stage, stage.capability,
-                stage.name + (onlyDisabled ? "（候选全部被显式禁用）"
-                                           : "（要求加速实现）")});
+                stage.name + (onlyDisabled  ? "（候选全部被显式禁用）"
+                              : onlyRefused ? "（候选都不承担这一步的请求）"
+                                            : "（要求加速实现）")});
             failure_.summary = onlyDisabled
                 ? "所有候选都被调用方显式禁用"
-                : (disabledCount != 0U
-                       ? "剩余候选都不满足加速要求（另有候选被显式禁用）"
-                       : "所有候选都不满足加速要求");
+                : onlyRefused
+                    ? "所有候选都不承担这一步的请求（注册了能力不等于认识这个 kernel）"
+                    : (disabledCount != 0U
+                           ? "剩余候选都不满足加速要求（另有候选被显式禁用）"
+                           : "所有候选都不满足加速要求");
             return makeError(domain::runtime, ErrorCode::unsupportedCombination,
                              failure_.summary)
                 .at(stage.stage);
@@ -169,6 +205,8 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
         entry.outputCount = stage.outputCount;
         entry.accelerated = isAccelerated(*chosen);
         entry.outputBytes = surfaceBytes(stage.output) * stage.outputCount;
+        entry.computeProbe = computeProbe;
+        entry.inferenceProbe = inferenceProbe;
         planned.push_back(std::move(entry));
     }
 
