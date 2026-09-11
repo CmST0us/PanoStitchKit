@@ -3,6 +3,7 @@
 #include <cstring>
 #include <utility>
 
+#include "pano/platforms/gles/fence.hpp"
 #include "pano/platforms/gles/kernels/pano_rect.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
@@ -193,13 +194,25 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
         return std::move(ok).error();
     }
 
+    // **发布真的完成信号，不是"立即就绪"。**
+    //
+    // `encodePanoRectInto` 末尾的 `glMemoryBarrier` 只对"同一个 GL 上下文里接着
+    // 读"的消费者够用。CPU 映射一块 DMA-BUF 背后的纹理、RGA 读同一块 fd、NPU
+    // 绑同一个 fd——这三个都不在那个上下文里，屏障对它们什么也不保证。此前这里
+    // 发布的是立即就绪，那对它们是**一句谎话**，而谎话的后果是某几帧的某一块
+    // 出现上一帧的内容，且不报错。
+    //
+    // 拿不到原生 fence 时 `publishFence` 退到 glFinish 再给立即就绪——那是真的，
+    // 只是把等待搬到了 CPU 上。
+    auto completion =
+        platforms::gles::publishFence(context_->api(), context_->display());
+    if (!completion) return std::move(completion).error();
+
     std::vector<ResourceLease> published;
     published.reserve(outputs.size());
     for (WritableLease& output : outputs) {
-        // `encodePanoRectInto` 末尾有 glMemoryBarrier，所以这里给一个立即
-        // 就绪的 Completion。若将来改成不等屏障，这里必须换成真正的完成信号
-        // ——发布一个假的"已就绪"会让下游读到还没画完的纹理。
-        auto lease = std::move(output).publish(immediateCompletion());
+        // 同一个 fence 交给两张 MRT：它们是同一次绘制的两个附件，就绪时刻相同。
+        auto lease = std::move(output).publish(completion.value());
         if (!lease) return std::move(lease).error();
         published.push_back(std::move(lease).value());
     }
