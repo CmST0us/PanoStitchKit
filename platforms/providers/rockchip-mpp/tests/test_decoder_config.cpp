@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "hevc_fixture.hpp"
 #include "pano/platforms/rockchip/hevc_decoder.hpp"
 
 namespace {
@@ -24,70 +25,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++failures;
 }
 
-// 按语法顺序写位，最后补上 NAL header。只写到位深为止——解析器也停在那里。
-class BitWriter {
-public:
-    void write(std::uint32_t value, unsigned count) {
-        for (unsigned index = 0; index < count; ++index) {
-            const unsigned bit = (value >> (count - 1U - index)) & 1U;
-            if (used_ == 0U) bytes_.push_back(0U);
-            bytes_.back() |= static_cast<std::uint8_t>(bit << (7U - used_));
-            used_ = (used_ + 1U) & 7U;
-        }
-    }
-    void writeUe(std::uint32_t value) {
-        unsigned bits = 0U;
-        std::uint64_t limit = 1U;
-        while (std::uint64_t(value) + 1U >= limit * 2U) {
-            ++bits;
-            limit *= 2U;
-        }
-        write(0U, bits);
-        write(value + 1U, bits + 1U);
-    }
-    std::vector<std::uint8_t> finishSps() const {
-        std::vector<std::uint8_t> nal = {static_cast<std::uint8_t>(33U << 1U), 1U};
-        std::size_t zeros = 0U;
-        for (const std::uint8_t value : bytes_) {
-            if (zeros >= 2U && value <= 0x03U) {
-                nal.push_back(0x03U);
-                zeros = 0U;
-            }
-            nal.push_back(value);
-            zeros = value == 0U ? zeros + 1U : 0U;
-        }
-        return nal;
-    }
-
-private:
-    std::vector<std::uint8_t> bytes_;
-    unsigned used_ = 0U;
-};
-
-std::vector<std::uint8_t> makeSps(std::uint32_t chromaFormatIdc,
-                                  std::uint32_t bitDepthLumaMinus8,
-                                  std::uint32_t bitDepthChromaMinus8) {
-    BitWriter writer;
-    writer.write(0U, 4U);   // sps_video_parameter_set_id
-    writer.write(0U, 3U);   // max_sub_layers_minus1 = 0
-    writer.write(1U, 1U);   // temporal_id_nesting
-    writer.write(0U, 2U);   // profile_space
-    writer.write(0U, 1U);   // tier
-    writer.write(2U, 5U);   // profile_idc = 2（Main10）
-    writer.write(0U, 32U);  // compatibility flags
-    for (int index = 0; index < 6; ++index) writer.write(0U, 8U);
-    writer.write(120U, 8U);  // level_idc
-    writer.writeUe(0U);      // sps_seq_parameter_set_id
-    writer.writeUe(chromaFormatIdc);
-    if (chromaFormatIdc == 3U) writer.write(0U, 1U);
-    writer.writeUe(3840U);
-    writer.writeUe(2160U);
-    writer.write(0U, 1U);  // conformance_window_flag
-    writer.writeUe(bitDepthLumaMinus8);
-    writer.writeUe(bitDepthChromaMinus8);
-    writer.write(0U, 8U);
-    return writer.finishSps();
-}
+using pano::platforms::rockchip::testing::makeSps;
 
 HevcDecoderConfig makeConfig(std::uint32_t chroma, std::uint32_t luma,
                              std::uint32_t chromaDepth) {

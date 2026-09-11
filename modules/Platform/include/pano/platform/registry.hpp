@@ -39,7 +39,9 @@ struct ProtocolTraits<InferenceProviding> {
     static constexpr CapabilityID capability = capabilities::inferenceProviding;
 };
 template <>
-struct ProtocolTraits<VideoDecoding> {
+struct ProtocolTraits<VideoDecoderFactory> {
+    // 注册的是**工厂**，不是解码器本身——解码器每条流一个，共享一个实例会把
+    // 两条流的状态混在一起。见 `media.hpp` 里 `VideoDecoderFactory` 的抬头。
     static constexpr CapabilityID capability = capabilities::videoDecoding;
 };
 template <>

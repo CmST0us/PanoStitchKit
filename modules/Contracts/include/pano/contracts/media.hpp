@@ -8,11 +8,13 @@
 
 #include <string>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
 #include "pano/contracts/buffer.hpp"
 #include "pano/contracts/image.hpp"
+#include "pano/contracts/resource_domain.hpp"
 #include "pano/core/time.hpp"
 
 namespace pano {
@@ -59,6 +61,41 @@ public:
     virtual Status flush() = 0;
     // 格式变化后的新描述。仅在 receive 返回 formatChanged 之后有意义。
     virtual Result<ImageDescriptor> currentFormat() const = 0;
+};
+
+// 开一路解码器要的事实。
+//
+// 配置字节是**不透明**的：Contracts 不解析它。HEVC 的那份是 hvcC 里的
+// VPS/SPS/PPS，AV1 的是别的东西——让这个头去认识每一种编解码，就等于每接一种
+// 新格式都要改核心契约。解析是容器插件与 provider 之间的约定，`codec` 是它们
+// 对暗号的那个名字。
+struct VideoDecoderRequest {
+    // 形如 "hevc"。不认识的名字要如实拒绝，理由同 kernel 名。
+    std::string codec;
+    std::vector<std::uint8_t> configuration;
+    // 期望解码结果落在哪个资源域。provider 不满足时如实拒绝，**不要**悄悄
+    // 换一个——那会让计划里记的域与实际不符，跨域的边随之算错。
+    ResourceDomainID outputDomain;
+};
+
+// 开解码器的工厂。
+//
+// **注册表发的是共享实例，而解码器每条流一个。** 对无状态协议（kernel 派发、
+// 固定功能 2D）共享没问题；对解码器是错的：两路眼睛共用一个解码器会把两条流的
+// 重排序缓冲、参数集与 EOS 状态混在一起，而那不会报错，只会给出错乱的帧。
+//
+// 所以按 `capabilities::videoDecoding` 注册的是这个工厂，不是 `VideoDecoding`
+// 本身：「这台设备能解视频」是设备的性质，「这一条流的解码器」是每次会话的事。
+class VideoDecoderFactory {
+public:
+    virtual ~VideoDecoderFactory() = default;
+
+    // 这份请求这个 provider 接不接。不认识的 codec、解不了的参数集、给不出
+    // 的输出域都要如实拒绝——**不要**返回 true 然后在第一帧失败。
+    virtual bool supports(const VideoDecoderRequest& request) const = 0;
+    // 开一路。每一路独立，互不影响。
+    virtual Result<std::unique_ptr<VideoDecoding>> open(
+        const VideoDecoderRequest& request) = 0;
 };
 
 class VideoEncoding {
