@@ -506,7 +506,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/metal_p010.mm` | P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字搬运，BT.709 参数用 contracts/bt709.hpp 的同一份）→ platforms/providers/metal/kernels/p010_convert；provider 也因此补上了 compute dispatch（此前三个已迁 kernel 都是 render pipeline）。会话外观、CVMetalTextureCache 的原生帧互操作、GPU decode 池与融合的 Global→P010 未迁——它们都要经 VideoToolbox 的 CVPixelBuffer，属于原生帧互操作那一片，是切片边界 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
-| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口 → panorama_remap。混合、拼接编排与 DJI Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness 两边） |
+| `src/stitcher.cpp` | novelLinearShrinkMasterWeight → plugins/recipes/studio1211/multiband_weights（另两条纵向混合权重曲线此前已迁，这次补上穷举的直接对照）；DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与两条 warp 入口与 RGBA16 的线性融合 → panorama_remap（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）。8 位融合（含 multiband）、拼接编排与 DJI Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 research/harness 两边） |
 | `src/video_toolbox_codec.mm` | HEVC Main10 的**解码器与编码器**（都是 host P010 那一路）→ platforms/providers/apple-video；配置校验拆成不碰 VideoToolbox 的纯函数，任何平台都测；CF/CoreMedia 的支撑（所有权包装、时间换算、颜色标签、P010 属性）两边共用一份。capabilities 查询与编解码器的原生 CVPixelBuffer 出入口未迁——后者要跟 Metal 的 P010 互操作一起迁，是切片边界不是遗漏 |
 
 ### 待迁移的前 20 大文件

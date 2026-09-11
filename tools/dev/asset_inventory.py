@@ -286,7 +286,9 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                        "DJI 版四元数 slerp/归一化/求逆 → quaternion_slerp；"
                        "经纬 ViewHold 采样表与 8/16 位两条重采样入口 → view_hold；"
                        "全景 remap 表（含 DJI 外参旋转与鱼眼投影的坐标缩放）与"
-                       "两条 warp 入口 → panorama_remap。混合、拼接编排与 DJI "
+                       "两条 warp 入口与 RGBA16 的线性融合 → panorama_remap"
+                       "（multiband / AI-color 在 RGBA16 通路上明确拒绝，不退化）。"
+                       "8 位融合（含 multiband）、拼接编排与 DJI "
                        "Studio 分派待迁（后两族按 ROADMAP 要拆成 recipes 与 "
                        "research/harness 两边）",
     "src/metal_p010.mm": "P010 ↔ RGBA16Float 的两个 compute kernel（MSL 逐字"
