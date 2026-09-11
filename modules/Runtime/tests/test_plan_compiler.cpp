@@ -317,6 +317,77 @@ void testFingerprintTracksTheWholePlan() {
     }
 }
 
+// 禁用是**硬过滤**，不是"不偏好"：被禁的候选一律排除，剩下的仍要各自合法。
+// 这条是 P3 出口门 `--disable rga` 的策略层实质——"走合法替代路径，输出语义不变"。
+void testDisabledProvidersAreExcludedWithAReason() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    auto image = std::make_shared<NoopImageProcessing>();
+    (void)registry.add<ImageProcessing>("fake.accel", kGpu, image);
+    (void)registry.add<ImageProcessing>("fake.host", kHost, image);
+    (void)registry.add<VideoEncoding>("fake.host.encode", kHost,
+                                      std::make_shared<NoopEncoder>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    interop.allowDeviceCopy(kDeviceShared, domains::host);
+    PlanCompiler compiler{catalog, graph, interop};
+
+    // 不禁用时选的是加速实现。
+    auto baseline = compiler.compile(makeGraph(), ExecutionPolicy{});
+    CHECK(baseline.hasValue());
+    if (baseline) CHECK(baseline.value().stages().front().provider == "fake.accel");
+
+    // 禁掉它之后**仍然编译得出计划**，只是换了一条合法的路。
+    ExecutionPolicy disableAccel;
+    disableAccel.disabledProviders = {"fake.accel"};
+    auto alternative = compiler.compile(makeGraph(), disableAccel);
+    CHECK(alternative.hasValue());
+    if (alternative) {
+        CHECK(alternative.value().stages().front().provider == "fake.host");
+        // 输出语义不变：同一份 stage 输出描述。
+        CHECK(alternative.value().stages().front().output.width ==
+              baseline.value().stages().front().output.width);
+    }
+    // 被排除的候选要带**理由**出现在诊断里，而不是默默消失。
+    {
+        bool named = false;
+        for (const ExcludedCandidate& candidate :
+             compiler.lastFailure().report.excluded) {
+            if (candidate.provider == "fake.accel" && !candidate.reason.empty()) {
+                named = true;
+            }
+        }
+        CHECK(named);
+    }
+
+    // 全禁掉时必须失败，而且诊断要说对是哪一种失败——"都被你自己禁了"和
+    // "都不满足加速要求"对调用方是完全不同的下一步。
+    ExecutionPolicy disableAll;
+    disableAll.disabledProviders = {"fake.accel", "fake.host"};
+    auto none = compiler.compile(makeGraph(), disableAll);
+    CHECK(!none);
+    CHECK(compiler.lastFailure().summary == "所有候选都被调用方显式禁用");
+    {
+        std::size_t named = 0;
+        for (const ExcludedCandidate& candidate :
+             compiler.lastFailure().report.excluded) {
+            if (!candidate.reason.empty()) ++named;
+        }
+        // 两个候选都要各自给出理由。
+        CHECK(named >= 2U);
+    }
+
+    // 禁用不放宽硬约束：严格加速模式下禁掉加速实现，剩下的 host 候选仍然
+    // 不合法，此时的诊断不能说成"都被禁用了"。
+    ExecutionPolicy strictAndDisabled;
+    strictAndDisabled.allowSoftwareFallback = false;
+    strictAndDisabled.disabledProviders = {"fake.accel"};
+    auto strict = compiler.compile(makeGraph(), strictAndDisabled);
+    CHECK(!strict);
+    CHECK(compiler.lastFailure().summary ==
+          "剩余候选都不满足加速要求（另有候选被显式禁用）");
+}
+
 void testEmptyAndInvalidGraphs() {
     const DeviceCatalog catalog = makeCatalog();
     ProviderRegistry registry;
@@ -351,6 +422,7 @@ int main() {
     testPreferredDeviceOnlySelectsAmongLegalCandidates();
     testBudgetFailureNamesTheMinimum();
     testFingerprintTracksTheWholePlan();
+    testDisabledProvidersAreExcludedWithAReason();
     testEmptyAndInvalidGraphs();
 
     if (failures != 0) {
