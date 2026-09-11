@@ -447,6 +447,19 @@ valid-innate host 把 `getInnateMeta(240)` 的 240×120 字段经 `context+0x140
 另有 3 条拒绝路径与 AIR 注册表的契约检查。反向验证两次——去掉行主序→列主序的
 转置，6 处失败；把网格宽从 240 改成 241，4 处失败。
 
+Metal 的第二个 operation 是 **PanoRect**（`kernels/pano_rect.{hpp,cpp}`），
+与 GLES 侧共用 `warp_mesh.hpp` 的契约。着色器源码逐字取自旧 MSL blob 的前 63 行
+——那一整块 10,565 字符里装着 PanoRect 与 Cylinder 两组着色器，边界正好在
+第 63 行，机械切出来不重打。
+
+一处与 GLES 侧不同：**Metal 遵守遮罩的 `srgb_sampling`**（`.srgb` / `.linear`
+两个槽、两种像素格式），所以这条不需要 GLES 侧那个复现旧行为的 `forceSrgb`。
+非 sRGB 遮罩在 Metal 上两侧都按码值采样，逐位相同。
+
+对照（`tests/test_migration_metal_pano_rect.cpp`）：6 组用例逐位相同，加上遮罩
+两种采样方式各占一张纹理的检查与 7 条拒绝路径。反向验证两次——把 viewport 原点
+的负号去掉，8 处失败；把 upper/lower 两个 attachment 交换，12 处失败。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**

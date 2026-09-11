@@ -193,6 +193,8 @@ endif()
 # Metal 全局旋转的等价性对照只在 Apple 上加入。它需要构建期生成的 AIR 头，
 # 所以额外带上那个目录。
 if(APPLE)
+    psk_test(migration_metal_pano_rect cpp Pano::ProviderMetal)
+    set_tests_properties(sdk.migration_metal_pano_rect PROPERTIES LABELS "migration")
     psk_test(migration_metal_global_rotation cpp Pano::ProviderMetal)
     target_include_directories(psk_test_migration_metal_global_rotation
         PRIVATE "${PROJECT_BINARY_DIR}/generated")
