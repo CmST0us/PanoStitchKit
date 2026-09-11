@@ -19,6 +19,7 @@
 #include "panostitchkit/dng_metadata.hpp"
 #include "panostitchkit/stitcher.hpp"
 
+#include "pano/recipes/studio1211/multiband.hpp"
 #include "pano/recipes/studio1211/panorama_remap.hpp"
 #include "pano/platforms/host/image16.hpp"
 #include "pano/platforms/host/image_view.hpp"
@@ -460,6 +461,146 @@ int main() {
                 check(!recipe::blendRemapRgba16(m16.view(), s16.view(),
                                                 remapResult.value(), missingSeam),
                       "seamLinear 缺 seam 行坐标被拒绝");
+            }
+        }
+    }
+
+    // ---- 8 位：线性融合逐位对照，multiband 证明"组合取代融合" ----
+    //
+    // 旧的 applyPanoramaRemap 把编排与算法缝在一个三百行的函数里。新实现把它拆成
+    // 两步：renderRemapViews() warp，再交给 multiband.hpp 里**早就迁好**的融合。
+    // 这里证明那条组合路径与旧的融合实现逐字节相同——与 Metal fused、DMA-BUF
+    // PanoRect 是同一种验证。
+    {
+        auto remapResult = recipe::buildPanoramaRemap(
+            calibration, 64, 64, 64, 64, recipe::RemapOptions{64, 32, 0.35, 0.65},
+            recipe::ViewHoldOptions{});
+        panostitchkit::RemapOptions legacySmall;
+        legacySmall.output_width = 64;
+        legacySmall.output_height = 32;
+        auto legacyRemapResult = panostitchkit::buildPanoramaRemap(
+            legacyCalibration, 64, 64, 64, 64, legacySmall,
+            panostitchkit::ViewHoldOptions{});
+        pano::ImageDescriptor descriptor;
+        descriptor.width = 64;
+        descriptor.height = 64;
+        descriptor.sample = pano::SampleType::unorm8;
+        descriptor.channels = pano::ChannelOrder::rgba;
+        auto ma = pano::platforms::host::ImageBuffer::allocate(descriptor);
+        auto sa = pano::platforms::host::ImageBuffer::allocate(descriptor);
+        auto lma = panostitchkit::Image::allocate(64, 64,
+                                                  panostitchkit::PixelFormat::rgba8);
+        auto lsa = panostitchkit::Image::allocate(64, 64,
+                                                  panostitchkit::PixelFormat::rgba8);
+        check(remapResult.operator bool() && legacyRemapResult.ok() && ma && sa &&
+                  lma.ok() && lsa.ok(),
+              "8 位融合对照的夹具都建起来了");
+        if (remapResult && legacyRemapResult.ok() && ma && sa && lma.ok() && lsa.ok()) {
+            auto m8 = std::move(ma).value();
+            auto s8 = std::move(sa).value();
+            auto legacyMaster = std::move(lma).value();
+            auto legacySlave = std::move(lsa).value();
+            for (std::size_t index = 0; index < m8.pixels.size(); ++index) {
+                m8.pixels[index] = static_cast<std::uint8_t>((index * 31U + 7U) & 0xFFU);
+                s8.pixels[index] = static_cast<std::uint8_t>((index * 53U + 19U) & 0xFFU);
+            }
+            for (std::size_t y = 0; y < 64; ++y) {
+                std::memcpy(legacyMaster.pixels.data() + y * legacyMaster.row_stride,
+                            m8.pixels.data() + y * m8.rowStride, 64U * 4U);
+                std::memcpy(legacySlave.pixels.data() + y * legacySlave.row_stride,
+                            s8.pixels.data() + y * s8.rowStride, 64U * 4U);
+            }
+
+            struct ModePair {
+                const char* name;
+                panostitchkit::BlendMode legacy;
+                recipe::BlendMode migrated;
+            };
+            const ModePair modes[] = {
+                {"8 位 novelLinear", panostitchkit::BlendMode::novel_linear,
+                 recipe::BlendMode::novelLinear},
+                {"8 位 novelLinearShrink",
+                 panostitchkit::BlendMode::novel_linear_shrink,
+                 recipe::BlendMode::novelLinearShrink},
+                {"8 位 seamLinear", panostitchkit::BlendMode::seam_linear,
+                 recipe::BlendMode::seamLinear},
+                {"8 位 equalWeights", panostitchkit::BlendMode::equal_weights,
+                 recipe::BlendMode::equalWeights},
+                {"8 位 equalWeightsWithMask",
+                 panostitchkit::BlendMode::equal_weights_with_mask,
+                 recipe::BlendMode::equalWeightsWithMask},
+            };
+            for (const ModePair& mode : modes) {
+                panostitchkit::BlendOptions legacyBlend;
+                recipe::BlendOptions blend;
+                legacyBlend.mode = mode.legacy;
+                blend.mode = mode.migrated;
+                legacyBlend.master_gain = 1.15;
+                legacyBlend.slave_gain = 0.85;
+                blend.masterGain = 1.15;
+                blend.slaveGain = 0.85;
+                if (mode.migrated == recipe::BlendMode::seamLinear) {
+                    for (std::size_t x = 0; x < 64; ++x) {
+                        const auto seam = static_cast<std::int32_t>(8 + (x % 16));
+                        legacyBlend.seam_y.push_back(seam);
+                        blend.seamRow.push_back(seam);
+                    }
+                }
+                auto want = panostitchkit::applyPanoramaRemap(
+                    legacyMaster.view(), legacySlave.view(), legacyRemapResult.value(),
+                    legacyBlend);
+                auto got = recipe::blendRemap(m8.span(), s8.span(),
+                                              remapResult.value(), blend);
+                check(want.ok() == got.operator bool(),
+                      std::string(mode.name) + "：成败判断一致");
+                if (want.ok() && got) {
+                    bool same = true;
+                    for (std::size_t y = 0; y < 32; ++y) {
+                        if (std::memcmp(want.value().pixels.data() +
+                                            y * want.value().row_stride,
+                                        got.value().pixels.data() +
+                                            y * got.value().rowStride,
+                                        64U * 4U) != 0) {
+                            same = false;
+                        }
+                    }
+                    check(same, std::string(mode.name) + "：融合结果逐字节相同");
+                }
+            }
+
+            // —— multiband：组合 vs 旧的融合实现 ——
+            {
+                panostitchkit::BlendOptions legacyBlend;
+                legacyBlend.mode = panostitchkit::BlendMode::multiband_low_high;
+                legacyBlend.multiband_step = 2;
+                auto want = panostitchkit::applyPanoramaRemap(
+                    legacyMaster.view(), legacySlave.view(), legacyRemapResult.value(),
+                    legacyBlend);
+                check(want.ok(), "旧的 multiband 融合跑通");
+                auto warped = recipe::renderRemapViews(m8.span(), s8.span(),
+                                                       remapResult.value());
+                check(warped.operator bool(), "组合路径的 warp 跑通");
+                if (want.ok() && warped) {
+                    auto blended = recipe::blendMultiBandLowHigh(
+                        warped.value().upper.span(), warped.value().lower.span(),
+                        remapResult.value().slaveLastValidRow,
+                        remapResult.value().masterFirstValidRow);
+                    check(blended.operator bool(), "组合路径的 multiband 融合跑通");
+                    if (blended) {
+                        bool same = true;
+                        for (std::size_t y = 0; y < 32; ++y) {
+                            if (std::memcmp(want.value().pixels.data() +
+                                                y * want.value().row_stride,
+                                            blended.value().pixels.data() +
+                                                y * blended.value().rowStride,
+                                            64U * 4U) != 0) {
+                                same = false;
+                            }
+                        }
+                        check(same,
+                              "multiband：warp + 已迁融合的组合与旧实现逐字节相同");
+                    }
+                }
             }
         }
     }

@@ -1437,6 +1437,26 @@ equalWeightsWithMask）各比一遍，逐位相同。三件事写进了契约：
 约定先问"凭什么会变"再动手：两路增益对调 4 处、alpha 改成和 1 处、novelLinear 不夹取
 表里权重 1 处，全部失败。
 
+### 8 位融合：线性的迁了，multiband 的不用迁——第三次"组合取代融合"
+
+旧的 `applyPanoramaRemap` 有 324 行，把**编排**与**算法**缝在一个函数里。拆开之后看得
+很清楚：multiband 与 AI-color 的算法**早就迁好了**（`multiband.hpp` 里十二个入口），
+那三百行里属于它们的部分只是"把两眼 warp 出来，再挑一个入口调"。
+
+于是这里只迁线性那半边（五种模式逐字节相同），multiband 那半边用对照证明**组合等价**：
+
+```
+renderRemapViews(master, slave, remap)  →  blendMultiBandLowHigh(upper, lower, …)
+```
+
+与旧的融合实现逐字节相同。这是本轮第三次同类验证（前两次：Metal 的
+CpstCylinder→GlobalRotation、GLES 的 DMA-BUF PanoRect）。结论一样：**那条融合路径不作为
+独立 operation 迁移**，头文件里写明了理由——在新代码里再包一层，就是把编排与算法重新
+缝回一个函数，而那正是旧实现变成三百行的原因。
+
+反向验证仍按"先问凭什么会变"：8 位两路增益对调 4 处失败；把组合路径的 upper/lower
+传反 1 处失败（证明那条比较确实敏感，不是摆设）。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
