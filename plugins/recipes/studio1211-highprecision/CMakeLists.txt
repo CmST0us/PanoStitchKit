@@ -6,6 +6,7 @@
 
 add_library(pano_recipe_highprecision STATIC
     src/prepare.cpp
+    src/temporal.cpp
     src/tensor.cpp
 )
 add_library(Pano::RecipeHighPrecision ALIAS pano_recipe_highprecision)
