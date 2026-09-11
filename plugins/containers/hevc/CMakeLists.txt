@@ -1,9 +1,12 @@
-# HEVC 码流描述：hvcC 记录与 length-prefixed access unit 的边界校验。
+# HEVC 码流描述：hvcC 记录、Annex-B ↔ length-prefixed 的换装，以及 SPS 里
+# hvcC 需要的那几个字段。
 #
-# 没有任何平台依赖——不用 FFmpeg、不用 VideoToolbox。hvcC 是容器与码流之间的
-# 描述，谁解码、谁封装都不改变它的字节布局，所以它属于容器插件。
+# 没有任何平台依赖——不用 FFmpeg、不用 VideoToolbox。这些都是容器与码流之间的
+# 描述，谁解码、谁封装都不改变字节布局，所以它属于容器插件。编解码 provider
+# 引用这里，而不是反过来让容器去依赖某个平台的编解码头。
 
 add_library(pano_container_hevc STATIC
+    src/bitstream.cpp
     src/configuration.cpp
 )
 add_library(Pano::ContainerHevc ALIAS pano_container_hevc)
