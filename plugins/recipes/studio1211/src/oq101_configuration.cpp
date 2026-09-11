@@ -39,11 +39,28 @@ bool knownComputeBackend(Oq101ComputeBackend backend) noexcept {
     return false;
 }
 
-bool supportedSeamWidth(std::size_t width) noexcept {
-    return width == 960U || width == 1920U || width == 3840U || width == 7680U;
+// **这两张表是唯一的来源。** `oq101Limits()` 把它们交出去，下面的校验也读它们
+// ——字面量各写一遍的话，声明与行为会在某次改动里分叉，而那时两边都"看起来对"。
+constexpr std::size_t kSeamWidths[] = {960U, 1920U, 3840U, 7680U};
+constexpr std::size_t kHighPrecisionOutputWidths[] = {3840U, 6000U, 7680U};
+
+bool listed(std::span<const std::size_t> values, std::size_t value) noexcept {
+    for (std::size_t candidate : values) {
+        if (candidate == value) return true;
+    }
+    return false;
 }
 
 }  // namespace
+
+Oq101Limits oq101Limits() noexcept {
+    Oq101Limits limits;
+    limits.seamWidths = kSeamWidths;
+    limits.highPrecisionOutputWidths = kHighPrecisionOutputWidths;
+    limits.seamWidthBackend = Oq101ComputeBackend::openglEs;
+    limits.seamWidthAllowedWithHighPrecision = false;
+    return limits;
+}
 
 Status validateOq101Facts(const Oq101MetadataFacts& facts,
                           std::size_t inputWidth, std::size_t inputHeight) {
@@ -140,9 +157,12 @@ Result<Oq101Resolution> resolveOq101Configuration(
     }
 
     // 降低重叠区分辨率只在 GLES 的普通链上开放，且只接受四个取值。
+    const Oq101Limits limits = oq101Limits();
     if (requested.seamWidth != 0U &&
-        (requested.computeBackend != Oq101ComputeBackend::openglEs ||
-         requested.highPrecision || !supportedSeamWidth(requested.seamWidth))) {
+        (requested.computeBackend != limits.seamWidthBackend ||
+         (requested.highPrecision &&
+          !limits.seamWidthAllowedWithHighPrecision) ||
+         !listed(limits.seamWidths, requested.seamWidth))) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "显式重叠宽度只支持普通 GLES 链的 960/1920/3840/7680");
     }
@@ -153,9 +173,8 @@ Result<Oq101Resolution> resolveOq101Configuration(
             : static_cast<double>(resolved.requirements.inputWidth);
 
     if (resolved.requirements.highPrecision &&
-        resolved.requirements.outputWidth != 3840U &&
-        resolved.requirements.outputWidth != 6000U &&
-        resolved.requirements.outputWidth != 7680U) {
+        !listed(limits.highPrecisionOutputWidths,
+                resolved.requirements.outputWidth)) {
         return makeError(domain::contracts, ErrorCode::unsupported,
                          "高精度只支持 3840 / 6000 / 7680 三种全景宽度");
     }

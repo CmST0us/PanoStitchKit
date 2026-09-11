@@ -70,30 +70,6 @@ Result<ImageBuffer> copyFrom(const MappedImageView& view,
     return image;
 }
 
-// BGRA8 ↔ RGBA8 的字节置换。**不改数值**，只换 R 与 B 的位置。
-//
-// 这一步存在的理由写在 `submitCompose` 里：下游的 AI 拼接链要求 `rgba`，而
-// PanoRect 的 MRT 是 BGRA8。置换是无损的，所以它不是"另一条数值链"——但它是
-// 一次真实的拷贝，所以显式写出来而不是藏在某个 getter 里。
-ImageBuffer swapRedBlue(const ImageSpan& source, ChannelOrder target) {
-    ImageDescriptor descriptor = source.descriptor;
-    descriptor.channels = target;
-    ImageBuffer image = ImageBuffer::allocate(descriptor).value();
-    for (std::uint32_t y = 0; y < descriptor.height; ++y) {
-        const std::uint8_t* in = source.data +
-            static_cast<std::size_t>(y) * source.rowStride;
-        std::uint8_t* out = image.pixels.data() +
-            static_cast<std::size_t>(y) * image.rowStride;
-        for (std::uint32_t x = 0; x < descriptor.width; ++x) {
-            out[x * 4U + 0U] = in[x * 4U + 2U];
-            out[x * 4U + 1U] = in[x * 4U + 1U];
-            out[x * 4U + 2U] = in[x * 4U + 0U];
-            out[x * 4U + 3U] = in[x * 4U + 3U];
-        }
-    }
-    return image;
-}
-
 // 把 rg/float32 的面读成流场。行跨度的单位在这两侧不一样：`FlowSpan::rowStride`
 // 以 float 计，`Plane::rowStride` 以字节计。混淆会让整个流场错位半行。
 Result<platforms::host::FlowBuffer> readFlow(const MappedImageView& view,
@@ -380,12 +356,12 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     // 所以写在这里而不是藏在某个 getter 里。
     const bool needsSwap =
         images[0].descriptor().channels == ChannelOrder::bgra;
-    const ImageBuffer upperRgba = needsSwap
-        ? swapRedBlue(upper.value().span(), ChannelOrder::rgba)
-        : std::move(upper).value();
-    const ImageBuffer lowerRgba = needsSwap
-        ? swapRedBlue(lower.value().span(), ChannelOrder::rgba)
-        : std::move(lower).value();
+    auto upperRgba = platforms::host::reorderRedBlue(upper.value().span(),
+                                                      ChannelOrder::rgba);
+    if (!upperRgba) return std::move(upperRgba).error();
+    auto lowerRgba = platforms::host::reorderRedBlue(lower.value().span(),
+                                                      ChannelOrder::rgba);
+    if (!lowerRgba) return std::move(lowerRgba).error();
 
     AiFlowStitchOptions stitchOptions;
     stitchOptions.flow = flowOptions;
@@ -394,16 +370,17 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
         params.useTemporal != 0U ? &temporal_ : nullptr;
     stitchOptions.seamFinder = &seamFinder_;
     auto stitched = stitchAiFlowSeamsWithFlow(
-        upperRgba.span(), lowerRgba.span(), std::move(flow).value(),
-        stitchOptions);
+        upperRgba.value().span(), lowerRgba.value().span(),
+        std::move(flow).value(), stitchOptions);
     if (!stitched) return std::move(stitched).error();
 
-    const ImageBuffer result = needsSwap
-        ? swapRedBlue(stitched.value().seam.span(), ChannelOrder::bgra)
-        : std::move(stitched.value().seam);
+    auto result = platforms::host::reorderRedBlue(
+        stitched.value().seam.span(),
+        needsSwap ? ChannelOrder::bgra : ChannelOrder::rgba);
+    if (!result) return std::move(result).error();
 
     auto lease = publishImage(*access_, std::move(outputs[0]), request.output,
-                              result.span());
+                              result.value().span());
     if (!lease) return std::move(lease).error();
     ++dispatches_;
     std::vector<ResourceLease> published;

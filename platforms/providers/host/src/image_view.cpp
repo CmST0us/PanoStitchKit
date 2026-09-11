@@ -68,4 +68,41 @@ Result<ImageBuffer> ImageBuffer::allocate(ImageDescriptor descriptor) {
     return buffer;
 }
 
+Result<ImageBuffer> reorderRedBlue(const ImageSpan& source,
+                                   ChannelOrder target) {
+    if (Status ok = source.validate(); !ok) return std::move(ok).error();
+    const ChannelOrder from = source.descriptor.channels;
+    if ((from != ChannelOrder::rgba && from != ChannelOrder::bgra) ||
+        (target != ChannelOrder::rgba && target != ChannelOrder::bgra)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "通道置换只在 RGBA8 与 BGRA8 之间进行");
+    }
+    if (source.descriptor.sample != SampleType::unorm8 ||
+        source.descriptor.bitsPerSample != 8) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "通道置换只做 8 位四通道");
+    }
+    ImageDescriptor descriptor = source.descriptor;
+    descriptor.channels = target;
+    auto allocated = ImageBuffer::allocate(descriptor);
+    if (!allocated) return std::move(allocated).error();
+    ImageBuffer image = std::move(allocated).value();
+    // 同一个顺序时**照样拷一份**，不返回一个别名。调用方拿到的是一块它可以
+    // 自己拥有的存储；有时是拷贝、有时是别名会让所有权变成调用点的性质。
+    const bool swap = from != target;
+    for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+        const std::uint8_t* in =
+            source.data + static_cast<std::size_t>(y) * source.rowStride;
+        std::uint8_t* out = image.pixels.data() +
+            static_cast<std::size_t>(y) * image.rowStride;
+        for (std::uint32_t x = 0; x < descriptor.width; ++x) {
+            out[x * 4U + 0U] = in[x * 4U + (swap ? 2U : 0U)];
+            out[x * 4U + 1U] = in[x * 4U + 1U];
+            out[x * 4U + 2U] = in[x * 4U + (swap ? 0U : 2U)];
+            out[x * 4U + 3U] = in[x * 4U + 3U];
+        }
+    }
+    return image;
+}
+
 }  // namespace pano::platforms::host

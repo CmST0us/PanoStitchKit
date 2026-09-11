@@ -99,4 +99,16 @@ struct ImageBuffer {
     static Result<ImageBuffer> allocate(ImageDescriptor descriptor);
 };
 
+// RGBA8 与 BGRA8 之间的字节置换。**不改数值**，只换 R 与 B 的位置。
+//
+// 它存在的理由很具体：投影那一步的 MRT 是 BGRA8（产品的 shader 就是那个格式），
+// 而迁入的接缝链（AI 与传统两条）都要求 `rgba`——那不是随手定的，曝光补偿那一路
+// 按**逻辑**通道算 YCbCr。置换是无损的，所以它不是另一条数值链；但它是一次真实
+// 的拷贝，所以要显式调用，而不是藏在某个 getter 里。
+//
+// 两条接缝链各写一份的话，同一个置换会有两个副本；放在这里是因为它是**主机图像
+// 的操作**，与哪条配方无关。
+Result<ImageBuffer> reorderRedBlue(const ImageSpan& source,
+                                   ChannelOrder target);
+
 }  // namespace pano::platforms::host
