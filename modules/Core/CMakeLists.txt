@@ -3,6 +3,7 @@
 # tools/dev/check-boundaries.sh 的 no-vendor-headers 规则守住。
 
 add_library(pano_core STATIC
+    src/cpu_affinity.cpp
     src/error.cpp
     src/half.cpp
     src/identifiers.cpp
@@ -31,4 +32,5 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     pano_module_test(core half)
     pano_module_test(core digest)
     pano_module_test(core wire)
+    pano_module_test(core cpu_affinity)
 endif()

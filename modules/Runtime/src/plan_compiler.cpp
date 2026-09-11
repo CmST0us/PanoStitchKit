@@ -280,7 +280,8 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
     }
 
     // 第六步：冻结。指纹覆盖 stage、provider、设备、资源域、格式与连接。
-    return ExecutionPlan{std::move(planned), std::move(transfers), reserved};
+    return ExecutionPlan{std::move(planned), std::move(transfers), reserved,
+                         policy.preferHighCapacityCores};
 }
 
 }  // namespace pano

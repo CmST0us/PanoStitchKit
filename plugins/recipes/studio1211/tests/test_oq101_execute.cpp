@@ -421,6 +421,15 @@ int main() {
             check(!ran, "第二级没绑定时整条链失败，而不是跳过它");
             check(executor.dispatchCount() == 1U,
                   "第一级跑过了，第二级没有");
+            // **失败的那一次也要留下耗时。** 中止发生在哪一步之后，只有这份
+            // 记录说得出来；清空它等于把"第一级跑过了"这件事也一起丢掉。
+            check(executor.timings().size() == 2U,
+                  "两步都记了耗时：跑成功的那步与中止的那步");
+            if (executor.timings().size() == 2U) {
+                check(executor.timings()[0].stage == kPanoRect &&
+                          executor.timings()[1].stage == StageID{2},
+                      "顺序就是执行顺序");
+            }
         }
     }
 
@@ -512,6 +521,22 @@ int main() {
         auto outputs = executor.run(frames);
         check(outputs.hasValue(), "执行成功");
         check(executor.dispatchCount() == 1U, "派发了一次");
+
+        // ---- 每一步花了多久 ----
+        //
+        // 调度要做的第一件事是知道时间花在哪儿。只有整帧总时长的话，
+        // "这一帧慢了"对任何决定都没有用。
+        check(executor.timings().size() == 1U, "记下了这一步的耗时");
+        if (!executor.timings().empty()) {
+            const StageTiming& timing = executor.timings().front();
+            check(timing.stage == kPanoRect, "耗时挂在正确的 stage 上");
+            check(timing.provider == "host.studio1211",
+                  "耗时带着实际跑它的那个 provider 的名字");
+            // **不是零。** 一个把 milliseconds 恒置成 0 的实现会让上面两条
+            // 全部通过，而它记的是一件没有内容的事。
+            check(timing.milliseconds > 0.0, "耗时是真的时间，不是零");
+            check(timing.name == "OQ101 PanoRect", "耗时带着 stage 名");
+        }
         if (outputs) {
             check(outputs.value().size() == 2U, "拿回两张 MRT");
 
