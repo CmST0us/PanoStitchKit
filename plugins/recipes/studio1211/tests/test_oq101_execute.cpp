@@ -119,13 +119,17 @@ Result<ImageSurface> makeEye(HostResourcePool& pool, HostResourceAccess& access,
     return ImageSurface{descriptor, std::move(published).value()};
 }
 
-ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
+// 遮罩：4 通道 8 位，编码方式写在 transfer 里。GL ES 核心没有单通道 sRGB
+// 格式，所以遮罩必须以 4 通道到达，由驱动做硬件 EOTF。
+ImageDescriptor maskDescriptor(std::uint32_t width, std::uint32_t height) {
     ImageDescriptor descriptor;
     descriptor.width = width;
     descriptor.height = height;
     descriptor.sample = SampleType::unorm8;
-    descriptor.channels = ChannelOrder::r;
+    descriptor.channels = ChannelOrder::rgba;
     descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.color.transfer = ColorSpec::Transfer::sRgb;
     descriptor.validRegion = Rect{0, 0, width, height};
     return descriptor;
 }
@@ -133,7 +137,8 @@ ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
 Result<ImageSurface> makeMask(HostResourcePool& pool,
                               HostResourceAccess& access,
                               std::uint8_t coverage) {
-    const ImageDescriptor descriptor = r8(kSourceSize, kSourceSize);
+    const ImageDescriptor descriptor =
+        maskDescriptor(kSourceSize, kSourceSize);
     auto lease = pool.acquireImage(descriptor);
     if (!lease) return std::move(lease).error();
     {
@@ -142,8 +147,14 @@ Result<ImageSurface> makeMask(HostResourcePool& pool,
         auto plane = view.value()->plane(0U);
         if (!plane) return std::move(plane).error();
         for (std::uint32_t y = 0; y < descriptor.height; ++y) {
-            std::memset(plane.value().data + y * plane.value().rowStride,
-                        coverage, descriptor.width);
+            std::uint8_t* row = plane.value().data + y * plane.value().rowStride;
+            // 四个通道装同一个码值；着色器读 `.r`。
+            for (std::uint32_t x = 0; x < descriptor.width; ++x) {
+                row[x * 4U + 0U] = coverage;
+                row[x * 4U + 1U] = coverage;
+                row[x * 4U + 2U] = coverage;
+                row[x * 4U + 3U] = 255U;
+            }
         }
     }
     auto published = std::move(lease).value().publish(Completion{});

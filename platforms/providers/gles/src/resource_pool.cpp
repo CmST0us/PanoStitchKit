@@ -24,7 +24,13 @@ Result<GlEnum> internalFormatOf(const ImageDescriptor& descriptor) {
         // GL ES 没有 BGRA 内部格式：BGRA8 的面在这里以 RGBA8 存储，通道顺序
         // 由着色器与回读时的 format 负责。**不要**因为名字不同就拒绝——
         // 那会让所有 BGRA 的中间面都分配不出来。
-        return kGlRgba8;
+        //
+        // **transfer 决定要不要 sRGB 变体。** 采样时的 EOTF 由驱动做，
+        // 而 GL ES 核心里只有 4 通道的 sRGB 格式——这正是遮罩必须以 4 通道
+        // 到达的原因。
+        return descriptor.color.transfer == ColorSpec::Transfer::sRgb
+                   ? kGlSrgb8Alpha8
+                   : kGlRgba8;
     }
     if (descriptor.sample == SampleType::float16 &&
         descriptor.channels == ChannelOrder::rgba) {

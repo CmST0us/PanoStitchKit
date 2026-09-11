@@ -75,13 +75,17 @@ ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
     return descriptor;
 }
 
-ImageDescriptor r8(std::uint32_t width, std::uint32_t height) {
+// 遮罩：4 通道 8 位，编码方式写在 transfer 里。GL ES 核心没有单通道 sRGB
+// 格式，所以遮罩必须以 4 通道到达，由驱动做硬件 EOTF。
+ImageDescriptor maskDescriptor(std::uint32_t width, std::uint32_t height) {
     ImageDescriptor descriptor;
     descriptor.width = width;
     descriptor.height = height;
     descriptor.sample = SampleType::unorm8;
-    descriptor.channels = ChannelOrder::r;
+    descriptor.channels = ChannelOrder::rgba;
     descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.color.transfer = ColorSpec::Transfer::sRgb;
     descriptor.validRegion = Rect{0, 0, width, height};
     return descriptor;
 }
@@ -180,8 +184,10 @@ Result<ImageSurface> uploadMask(HostResourcePool& hostPool,
                                 HostResourceAccess& hostAccess,
                                 MetalResourcePool& metalPool,
                                 MetalResourceAccess& metalAccess,
-                                std::uint8_t coverage) {
-    const ImageDescriptor descriptor = r8(kSourceSize, kSourceSize);
+                                std::uint8_t coverage, bool srgb = true) {
+    ImageDescriptor descriptor = maskDescriptor(kSourceSize, kSourceSize);
+    descriptor.color.transfer =
+        srgb ? ColorSpec::Transfer::sRgb : ColorSpec::Transfer::linear;
     auto hostLease = hostPool.acquireImage(descriptor);
     if (!hostLease) return std::move(hostLease).error();
     {
@@ -190,8 +196,14 @@ Result<ImageSurface> uploadMask(HostResourcePool& hostPool,
         auto plane = view.value()->plane(0U);
         if (!plane) return std::move(plane).error();
         for (std::uint32_t y = 0; y < kSourceSize; ++y) {
-            std::memset(plane.value().data + y * plane.value().rowStride,
-                        coverage, kSourceSize);
+            std::uint8_t* row = plane.value().data + y * plane.value().rowStride;
+            // 只有通道 0 是遮罩值，其余刻意填别的——读错通道要显出来。
+            for (std::uint32_t x = 0; x < kSourceSize; ++x) {
+                row[x * 4U + 0U] = coverage;
+                row[x * 4U + 1U] = static_cast<std::uint8_t>(255U - coverage);
+                row[x * 4U + 2U] = static_cast<std::uint8_t>(coverage / 2U);
+                row[x * 4U + 3U] = 255U;
+            }
         }
     }
     auto hostPublished = std::move(hostLease).value().publish(Completion{});
@@ -333,10 +345,11 @@ int main() {
                             metalAccess, 0.25F);
     auto slave = uploadEye(*hostPool, *hostAccess, *metalPool.value(),
                            metalAccess, 0.85F);
+    // 两张遮罩给不同的覆盖值：接反、或者遮罩没进 alpha，都要显出来。
     auto masterMask = uploadMask(*hostPool, *hostAccess, *metalPool.value(),
                                  metalAccess, 255U);
     auto slaveMask = uploadMask(*hostPool, *hostAccess, *metalPool.value(),
-                                metalAccess, 255U);
+                                metalAccess, 144U);
     auto masterMesh = makeMesh(*metalPool.value(), metalAccess,
                                /*uReversed=*/false);
     auto slaveMesh = makeMesh(*metalPool.value(), metalAccess,
@@ -355,6 +368,9 @@ int main() {
                                            slaveMask.value()};
     const std::vector<BufferSurface> buffers{masterMesh.value(),
                                              slaveMesh.value()};
+
+    // sRGB 遮罩那一次的 alpha 和，留给下面与线性编码的那次比。
+    std::uint64_t srgbAlphaSum = 0;
 
     auto acquireTargets = [&](std::uint32_t count) {
         std::vector<WritableLease> targets;
@@ -476,6 +492,101 @@ int main() {
                       "outputs[0] 横向递增（master 网格的 u 随 x 递增）");
                 check(gradient(planes[1]) < 0,
                       "outputs[1] 横向递减（slave 网格的 u 随 x 递减）");
+
+                // 遮罩进的是 alpha：master 遮罩 255、slave 遮罩 144。
+                std::uint64_t lowerAlpha = 0;
+                std::uint64_t upperAlpha = 0;
+                for (std::size_t i = 0; i < planes[0].size(); i += 4U) {
+                    lowerAlpha += planes[0][i + 3U];
+                    upperAlpha += planes[1][i + 3U];
+                }
+                check(lowerAlpha > upperAlpha,
+                      "outputs[0] 的 alpha 高于 outputs[1]（遮罩没接反）");
+                // **记 slave 那张（遮罩 144）。**
+                // master 的遮罩是 255，而 255 无论按 sRGB 还是按码值解码都是
+                // 1.0——拿它去比"编码方式有没有生效"永远相等。只有中间调
+                // 才区分得开：144 按 sRGB 解出约 0.27，按码值是 0.565。
+                srgbAlphaSum = upperAlpha;
+            }
+        }
+    }
+
+    // ---- 遮罩的编码方式：描述符说了算，而且必须说明白 ----
+    {
+        // 一、线性编码的遮罩：纹理格式随之不同（非 sRGB 变体），输出必须变。
+        //    Metal 的 sRGB 变体由硬件做 EOTF，选错格式不报错、只是亮度偏。
+        auto linearMaster =
+            uploadMask(*hostPool, *hostAccess, *metalPool.value(), metalAccess,
+                       255U, /*srgb=*/false);
+        auto linearSlave =
+            uploadMask(*hostPool, *hostAccess, *metalPool.value(), metalAccess,
+                       144U, /*srgb=*/false);
+        check(linearMaster.hasValue() && linearSlave.hasValue(),
+              "建出线性编码的遮罩");
+        if (linearMaster && linearSlave) {
+            const std::vector<ImageSurface> linearImages{
+                master.value(), slave.value(), linearMaster.value(),
+                linearSlave.value()};
+            auto targets = acquireTargets(2);
+            auto ran = metal.submit(makeRequest(), linearImages, buffers,
+                                    asBytes(makeParameters()),
+                                    std::span<WritableLease>{targets});
+            check(ran.hasValue(), "线性编码的遮罩也能派发");
+            if (ran && ran.value().size() == 2U) {
+                // 读 outputs[1]：遮罩 144 的那张，理由同上。
+                const ImageSurface surface{bgra8(kOutWidth, kOutHeight),
+                                           ran.value()[1]};
+                auto landing = hostPool->acquireImage(bgra8(kOutWidth,
+                                                            kOutHeight));
+                if (landing) {
+                    auto landed = metalAccess.copyToHost(
+                        surface, bgra8(kOutWidth, kOutHeight),
+                        std::move(landing).value());
+                    if (landed) {
+                        const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
+                                                  std::move(landed).value()};
+                        auto view = hostAccess->mapRead(onHost);
+                        if (view) {
+                            auto plane = view.value()->plane(0U);
+                            std::uint64_t alpha = 0;
+                            if (plane) {
+                                for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                                    const std::uint8_t* row =
+                                        plane.value().data +
+                                        y * plane.value().rowStride;
+                                    for (std::uint32_t x = 0; x < kOutWidth;
+                                         ++x) {
+                                        alpha += row[x * 4U + 3U];
+                                    }
+                                }
+                            }
+                            // sRGB 与线性两种采样给出不同的 alpha。相等就说明
+                            // transfer 根本没进纹理格式。
+                            check(alpha != srgbAlphaSum,
+                                  "描述符里的 transfer 真的进了纹理格式");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 二、编码方式没说明白的遮罩要被拒绝。supports() 看不到输入面，
+        //    所以这条只能在 submit 上验——两个后端都要有。
+        ImageDescriptor vague = maskDescriptor(kSourceSize, kSourceSize);
+        vague.color.transfer = ColorSpec::Transfer::unspecified;
+        auto vagueLease = metalPool.value()->acquireImage(vague);
+        if (vagueLease) {
+            auto published = std::move(vagueLease).value().publish(Completion{});
+            if (published) {
+                const ImageSurface vagueMask{vague, std::move(published).value()};
+                const std::vector<ImageSurface> unclear{
+                    master.value(), slave.value(), vagueMask,
+                    slaveMask.value()};
+                auto targets = acquireTargets(2);
+                check(!metal.submit(makeRequest(), unclear, buffers,
+                                    asBytes(makeParameters()),
+                                    std::span<WritableLease>{targets}),
+                      "编码方式未标明的遮罩被拒绝");
             }
         }
     }
@@ -506,12 +617,14 @@ int main() {
 
     // ---- 网格尺寸不变时不重传拓扑 ----
     {
+        const std::size_t before = metal.dispatchCount();
         auto targets = acquireTargets(2);
         auto again = metal.submit(makeRequest(), images, buffers,
                                   asBytes(makeParameters()),
                                   std::span<WritableLease>{targets});
-        check(again.hasValue(), "第二次派发成功");
-        check(metal.dispatchCount() == 2U, "派发计了两次");
+        check(again.hasValue(), "再派发一次成功");
+        // 比**增量**，不比绝对值：上面几段用例也派发过。
+        check(metal.dispatchCount() == before + 1U, "派发计了一次");
         // 拓扑只由网格尺寸决定，尺寸没变就不该重传。每帧重传一次 8K 网格的
         // 顶点与索引是白付的带宽。
         check(metal.topologyUploadCount() == 1U,

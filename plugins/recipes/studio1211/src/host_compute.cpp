@@ -18,11 +18,24 @@ bool isBgra8(const ImageDescriptor& descriptor) {
         descriptor.bitsPerSample == 8 && descriptor.hasAlpha;
 }
 
-// 遮罩是单通道 8 位。它是 `MTKTextureLoader` 解出来的 sRGB 码值，
-// 通道数不对时不会报错，只会把别的分量当成遮罩值。
-bool isR8(const ImageDescriptor& descriptor) {
-    return descriptor.sample == SampleType::unorm8 &&
-        descriptor.channels == ChannelOrder::r && descriptor.bitsPerSample == 8;
+// 遮罩是 4 通道 8 位，编码方式写在描述符的 transfer 里。
+//
+// 四个通道装的是同一个码值（着色器读 `.r`）。**用 4 通道而不是 R8**，是因为
+// GL ES 核心没有单通道 sRGB 格式：R8 的话 GLES 只能在着色器里算 EOTF，
+// 与硬件的舍入不同。见头文件。
+bool isMask(const ImageDescriptor& descriptor) {
+    if (descriptor.sample != SampleType::unorm8 ||
+        descriptor.bitsPerSample != 8) {
+        return false;
+    }
+    if (descriptor.channels != ChannelOrder::rgba &&
+        descriptor.channels != ChannelOrder::bgra) {
+        return false;
+    }
+    // 编码方式必须**显式**。unspecified 不能默认成 sRGB——1.2.11 的 PNG 回退
+    // 路径就是非 sRGB 的，猜错了整条过渡带的亮度都会偏。
+    return descriptor.color.transfer == ColorSpec::Transfer::sRgb ||
+        descriptor.color.transfer == ColorSpec::Transfer::linear;
 }
 
 // 两眼输入必须是 RGBA16Float。产品的 ordinary Main10 链在这里采的是 half 原图，
@@ -71,10 +84,14 @@ Result<PanoRectMaskPair> copyMaskPair(const MappedImageView& masterView,
             static_cast<std::size_t>(plane.value().width) *
             plane.value().height);
         for (std::uint32_t row = 0; row < plane.value().height; ++row) {
-            std::memcpy(side.second->encoded_red.data() +
-                            static_cast<std::size_t>(row) * plane.value().width,
-                        plane.value().data + row * plane.value().rowStride,
-                        plane.value().width);
+            const std::uint8_t* source =
+                plane.value().data + row * plane.value().rowStride;
+            std::uint8_t* target = side.second->encoded_red.data() +
+                static_cast<std::size_t>(row) * plane.value().width;
+            // 四个通道装的是同一个码值，取第 0 个——着色器读的也是 `.r`。
+            for (std::uint32_t x = 0; x < plane.value().width; ++x) {
+                target[x] = source[x * 4U];
+            }
         }
     }
     masks.camera_0_master.srgb_sampling = masterSrgb;
@@ -194,9 +211,10 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
                          "PanoRect 的两眼输入必须是 RGBA16Float");
     }
-    if (!isR8(images[2].descriptor()) || !isR8(images[3].descriptor())) {
+    if (!isMask(images[2].descriptor()) || !isMask(images[3].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "PanoRect 的两张遮罩必须是单通道 8 位");
+                         "PanoRect 的两张遮罩必须是 4 通道 8 位，"
+                         "且显式标明 sRGB 或线性编码");
     }
 
     // **按元素数比，不按字节数比**：elementStride 与 sizeof(PanoMeshTexCoord)
@@ -247,9 +265,10 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(
     std::memcpy(mesh.slave.data(), slaveMeshView.value()->data(),
                 meshPoints * sizeof(PanoMeshTexCoord));
 
-    auto masks = copyMaskPair(*masterMaskView.value(), *slaveMaskView.value(),
-                              params.masterMaskSrgb != 0U,
-                              params.slaveMaskSrgb != 0U);
+    auto masks = copyMaskPair(
+        *masterMaskView.value(), *slaveMaskView.value(),
+        images[2].descriptor().color.transfer == ColorSpec::Transfer::sRgb,
+        images[3].descriptor().color.transfer == ColorSpec::Transfer::sRgb);
     if (!masks) return std::move(masks).error();
 
     auto rendered = renderPanoRectCpuMeshBgra8(
