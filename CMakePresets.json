@@ -54,6 +54,14 @@
       }
     },
     {
+      "name": "linux-rk3588-dev",
+      "displayName": "RK3588 SDK, CLI and regression tests",
+      "inherits": "linux-rk3588",
+      "cacheVariables": {
+        "PANOSTITCHKIT_BUILD_TESTS": true
+      }
+    },
+    {
       "name": "sdk-only",
       "inherits": "release",
       "cacheVariables": {
@@ -78,6 +86,23 @@
         "CMAKE_BUILD_TYPE": "Release",
         "PANOSTITCHKIT_MODULES_ONLY": true,
         "PANOSTITCHKIT_BUILD_TESTS": true
+      }
+    },
+    {
+      "name": "linux-rk3588-apple-reference",
+      "displayName": "RK3588 Apple 参考对照",
+      "inherits": "linux-rk3588-dev",
+      "cacheVariables": {
+        "PANOSTITCHKIT_TEST_APPLE_REFERENCE": true
+      }
+    },
+    {
+      "name": "linux-rk3588-apple-reference-nocontract",
+      "displayName": "RK3588 Apple 参考对照（关闭 fp 收缩）",
+      "inherits": "linux-rk3588-dev",
+      "cacheVariables": {
+        "PANOSTITCHKIT_TEST_APPLE_REFERENCE": true,
+        "CMAKE_CXX_FLAGS": "-ffp-contract=off"
       }
     }
   ],
@@ -104,6 +129,10 @@
       "configurePreset": "linux-rk3588"
     },
     {
+      "name": "linux-rk3588-dev",
+      "configurePreset": "linux-rk3588-dev"
+    },
+    {
       "name": "sdk-only",
       "configurePreset": "sdk-only"
     },
@@ -114,9 +143,24 @@
     {
       "name": "modules",
       "configurePreset": "modules"
+    },
+    {
+      "name": "linux-rk3588-apple-reference",
+      "configurePreset": "linux-rk3588-apple-reference"
+    },
+    {
+      "name": "linux-rk3588-apple-reference-nocontract",
+      "configurePreset": "linux-rk3588-apple-reference-nocontract"
     }
   ],
   "testPresets": [
+    {
+      "name": "linux-rk3588-dev",
+      "configurePreset": "linux-rk3588-dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
     {
       "name": "macos-dev",
       "configurePreset": "macos-dev",
@@ -134,6 +178,30 @@
     {
       "name": "modules",
       "configurePreset": "modules",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-rk3588-apple-reference",
+      "configurePreset": "linux-rk3588-apple-reference",
+      "filter": {
+        "include": {
+          "label": "apple-reference"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-rk3588-apple-reference-nocontract",
+      "configurePreset": "linux-rk3588-apple-reference-nocontract",
+      "filter": {
+        "include": {
+          "label": "apple-reference"
+        }
+      },
       "output": {
         "outputOnFailure": true
       }

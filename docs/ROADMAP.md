@@ -57,7 +57,7 @@
 架构文档 ADR-002 要求破坏性发布、不建兼容桥。执行上的准确含义是：迁移期内 `panostitchkit` 旧 target 保持可构建、保持绿，**只作为测试 oracle**；新产品路径不调用它完成任何工作，它不进入安装闭包，不出现在新公共头里，P5 删除。
 
 **R-C · 每次合并保持两平台绿。**
-`ctest --preset macos-dev` 与 RK3588 上的 `linux-rk3588` 常规测试在每个可合并单元后都必须通过。已知的 7 组 Linux 数值差异（compensation_alpha / curve / frame / gains / postprocess、dynamic_seam_1211、edge_compensation）保持为**已记录的既有差异**，重构不得让它扩大，也不得在重构中"顺手"修改而与结构变更混在一起。
+`ctest --preset macos-dev` 与 RK3588 上的 `ctest --preset linux-rk3588-dev` 在每个可合并单元后都必须通过。板子上的复核由 `tools/dev/verify-rk3588.sh` 一条命令完成（本机推代码过去，板子不需要任何远端凭据）。已知的 7 组 Linux 数值差异（compensation_alpha / curve / frame / gains / postprocess、dynamic_seam_1211、edge_compensation）保持为**已记录的既有差异**，重构不得让它扩大，也不得在重构中"顺手"修改而与结构变更混在一起。
 
 ---
 
@@ -256,21 +256,32 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 **风险（本阶段最高）**：数值回归。缓解：迁移粒度以「一个可独立验证的 stage」为单位，每步用 P0 harness 做 stage golden 对照；纯数学 fixture → stage golden → 真实多帧结果三层证据分开报告，不合并成一次"通过"。
 
-#### 七组 Linux 差异：一条可证伪的线索
+#### 七组 Linux 差异：已归因（2026-09-11）
 
-迁移 `exposure.cpp` 时发现：**仅改变 `-ffp-contract` 设置**，同一份源码就产生
-16,235 处逐位差异；恢复原设置后立即逐位相同。而七组差异用例背后的实现文件
-——`compensation_alpha` / `compensation_histogram` / `compensation_frame` /
-`compensation_gains` / `compensation_postprocess` / `seam` / `edge_compensation`
-——**无一**在现有的 `-ffp-contract=off` 列表内。
+原先的猜测是「差异源于编译器的 fma 收缩选择」。拿到 RK3588 后跑了对照实验，
+**假设证伪**，真正的来源已定位并定量：
 
-相关不等于因果（现有五个关闭收缩的文件当初正是因为出过问题才被加上，存在
-选择偏差），但机制已经演示。[fp-contract 假设](validation/fp-contract-hypothesis.md)
-给出在 RK3588 上**一次运行即可证伪**的方法，三种结果都比现在的「尚未归因」
-更有价值。
+* 七个实现文件里有**四个根本没有可收缩的表达式**（乘加全是源码里显式的
+  `std::fma`），`-ffp-contract=off` 对它们是空操作——机器码里的 fma 指令数
+  一条不变，产出的浮点位一位不变。
+* 另外三个（`compensation_gains` / `compensation_postprocess` /
+  `edge_compensation`）GCC 确实在收缩，关掉后机器码和数值都变了，但
+  `compensation_gains` 与 Apple 金标的差异只从 171/1280 降到 164/1280——
+  **收缩只解释了 4%**。
+* 主因是 **libm `powf`/`expf` 的末位舍入差异**。在 `compensation_alpha` 上做过
+  完整分段定量：107,074 次 `powf` 里 259 次不同（0.24%），**每一处恰好 1 ulp**，
+  且没有任何差异绕过 `pow` 产生。`sqrt` 不在嫌疑之列——IEEE-754 要求它正确舍入。
 
-这条对迁移本身也有直接约束：**数值代码必须连同它的编译选项一起迁移**，
-只搬源码会静默改变结果。
+结论见 [fp-contract 结论](validation/fp-contract-hypothesis.md)。这条因此从
+「冻结待归因」改为**已归因的平台差异**，验收标准是「幅度不超过 1 ulp 且经由
+`pow`/`exp` 产生」而不是「逐位相同」。七组里只剩 `compensation_frame` 未归因
+——它既不收缩也不调用任何超越函数。
+
+对照实验本身留在仓库里可重跑：预设 `linux-rk3588-apple-reference` 与
+`linux-rk3588-apple-reference-nocontract`。
+
+这条对迁移本身的约束**仍然成立**：**数值代码必须连同它的编译选项一起迁移**，
+只搬源码会静默改变结果——上面那三个文件就是活证据。
 
 #### 剩余工作量是可度量的
 
@@ -313,12 +324,18 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 2. 保留已部署的显式画质选择：Linux 默认 seam 960 是**显式质量选项**，不能通过 "automatic" 偷偷启用；Main 8-bit 输出与 AAC 包透传保持现有能力（见 D-4）。
 3. 负面路径验收：关闭 RGA、禁止 host transfer、无 DMA-BUF、跨 GPU 资源域四种情况各有明确结果（合法替代 / 准确拒绝），不是崩溃或静默降级。
 
+**硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
+Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
+FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
+重构后的树在板子上已经 365/365 构建、104/104 测试通过，见
+[行为基线 §2.1](validation/behavior-baseline.md)。
+
 **出口门**：
 ```sh
 tools/dev/check-boundaries.sh --rule no-vendor-headers-in-core   # Kit/Runtime/Platform/Contracts/Core 无供应商头
 pano-cli export --deny-host-transfer ...      # 明确拒绝并列出被排除候选
 pano-cli export --disable rga ...             # 走合法替代路径，输出语义不变
-ctest --test-dir build/linux-rk3588           # 42 项常规测试 + 新契约测试
+tools/dev/verify-rk3588.sh                    # 104 项常规测试 + 新契约测试
 ```
 455 帧 OSV 全片导出的 MP4 与 P0 基线 SHA-256 一致；逐设备记录生命周期、复制量、数值与性能（当前 20.663 秒 / 455 帧、约 0.440 实时系数是**记录**，不是新架构的性能承诺）。
 
