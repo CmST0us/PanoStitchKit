@@ -74,6 +74,17 @@ struct ExecutionPolicy {
     std::vector<std::string> disabledProviders;
     // 内存上限。0 表示不限制。
     std::uint64_t memoryBudgetBytes = 0;
+    // 把**执行线程**限制在容量最大的那一组 CPU 上（大小核机器上的 A76 / P-core）。
+    //
+    // 只影响调用 `StageExecutor::run` 的那条线程，**不影响吞吐 worker 池**：
+    // 池里的线程故意保持完整掩码，因为吞吐要的是每一个核，把它们挤到四个大核上
+    // 会直接少掉四个小核的算力。这个开关针对的是每个 stage 里那些**串行**的
+    // 部分（动态接缝的 DP、参数准备、各步之间的搬运），它们决定的是延迟而不是
+    // 吞吐，跑在小核上会让整帧的时间由它们决定。
+    //
+    // 它是一个**偏好**：同构机器、读不到拓扑、或者设置失败时原样不动。
+    // 非 Linux 上没有这个旋钮（macOS 不提供硬绑定，QoS 才是表达意图的方式）。
+    bool preferHighCapacityCores = false;
 };
 
 // 编译失败的完整原因。

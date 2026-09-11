@@ -1,5 +1,8 @@
 #include "pano/runtime/stage_executor.hpp"
 
+#include "pano/core/cpu_affinity.hpp"
+
+#include <chrono>
 #include <string>
 #include <utility>
 
@@ -52,8 +55,31 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                          "设备已丢失，不能执行计划");
     }
 
+    // 计划说要收窄就收窄，作用域是这一次 run。**只影响这条线程**——吞吐
+    // worker 池里的线程故意保持完整掩码，因为吞吐要的是每一个核。
+    const HighCapacityCpuScope cpuScope{plan_->preferHighCapacityCores()};
+
+    // 每一次 run 从空开始。留着上一帧的耗时会让"这一帧只跑了两步"看起来像
+    // 跑满了六步。
+    timings_.clear();
     StageOutputs produced;
     for (const PlannedStage& stage : plan_->stages()) {
+        const auto stageBegan = std::chrono::steady_clock::now();
+        // 无论这一步成功还是失败，只要它开始了就记一笔——失败时的耗时恰恰是
+        // 最要紧的那份，它说明中止发生在哪一步之后。
+        struct Record {
+            std::vector<StageTiming>* into;
+            const PlannedStage* stage;
+            std::chrono::steady_clock::time_point began;
+            ~Record() {
+                const auto elapsed =
+                    std::chrono::steady_clock::now() - began;
+                into->push_back(StageTiming{
+                    stage->stage, stage->name, stage->provider,
+                    std::chrono::duration<double, std::milli>(elapsed).count()});
+            }
+        } record{&timings_, &stage, stageBegan};
+
         const bool isCompute =
             stage.capability == capabilities::computeProviding;
         const bool isImageOp =

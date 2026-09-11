@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -90,6 +91,23 @@ public:
                                      const StageOutputs& produced) = 0;
 };
 
+// 一个 stage 本帧花了多久。
+//
+// **不是"可选的性能诊断"。** 调度要做的第一件事是知道时间花在哪儿：哪一步在
+// 等设备、哪一步在等主机搬运、哪一步根本不该落在这个 provider 上。没有它的话
+// "这一帧慢了"只能表现为整帧的总时长，而那句话对任何决定都没有用。
+//
+// 记录的是**墙钟**，因为要回答的是"这一帧的时间去哪儿了"。两次
+// `steady_clock::now()` 对一个 stage 来说可以忽略不计——8K 的一步是毫秒量级。
+struct StageTiming {
+    StageID stage;
+    std::string name;
+    // provider 的注册名。同一个 stage 在两次编译里可能落到不同实现上，
+    // 只记 stage 名的话那两次的耗时看起来就是同一件事在波动。
+    std::string provider;
+    double milliseconds = 0.0;
+};
+
 // 执行一条线性计划。
 //
 // 目前执行 `computeProviding` 与 `imageProcessing` 两种 stage。推理与编解码
@@ -111,11 +129,20 @@ public:
     // 少跑了一步不该只表现为"结果不对"。
     std::size_t dispatchCount() const noexcept { return dispatches_; }
 
+    // 最近一次 `run()` 里每个 stage 的耗时，按执行顺序。
+    //
+    // 失败的那一次也留着已经跑完的那几步——**失败时的耗时恰恰是最要紧的那份**，
+    // 它说明中止发生在哪一步之后。
+    const std::vector<StageTiming>& timings() const noexcept {
+        return timings_;
+    }
+
 private:
     const ExecutionPlan* plan_;
     const ProviderRegistry* registry_;
     std::shared_ptr<DeviceResourceServices> services_;
     std::unordered_map<std::uint64_t, std::shared_ptr<StageBinding>> bindings_;
+    std::vector<StageTiming> timings_;
     std::size_t dispatches_ = 0;
 };
 

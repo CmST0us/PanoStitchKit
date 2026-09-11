@@ -21,10 +21,12 @@ void mix(std::uint64_t& hash, std::string_view text) noexcept {
 
 ExecutionPlan::ExecutionPlan(std::vector<PlannedStage> stages,
                              std::vector<PlannedTransfer> transfers,
-                             std::uint64_t reservedBytes)
+                             std::uint64_t reservedBytes,
+                             bool preferHighCapacityCores)
     : stages_(std::move(stages)),
       transfers_(std::move(transfers)),
-      reservedBytes_(reservedBytes) {
+      reservedBytes_(reservedBytes),
+      preferHighCapacityCores_(preferHighCapacityCores) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     for (const PlannedStage& stage : stages_) {
         mix(hash, stage.stage.value());
@@ -48,6 +50,9 @@ ExecutionPlan::ExecutionPlan(std::vector<PlannedStage> stages,
         mix(hash, transfer.bytes);
     }
     mix(hash, reservedBytes_);
+    // 策略也进指纹：换了 CPU 偏好就是换了一份计划，"这次跑的还是不是同一套"
+    // 必须能答出来。
+    mix(hash, static_cast<std::uint64_t>(preferHighCapacityCores_ ? 1 : 0));
     fingerprint_ = hash;
 }
 

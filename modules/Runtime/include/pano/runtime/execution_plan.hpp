@@ -60,7 +60,8 @@ public:
     ExecutionPlan() = default;
     ExecutionPlan(std::vector<PlannedStage> stages,
                   std::vector<PlannedTransfer> transfers,
-                  std::uint64_t reservedBytes);
+                  std::uint64_t reservedBytes,
+                  bool preferHighCapacityCores = false);
 
     const std::vector<PlannedStage>& stages() const noexcept { return stages_; }
     const std::vector<PlannedTransfer>& transfers() const noexcept {
@@ -69,6 +70,14 @@ public:
 
     // 预留的内存总量。按活跃区间计数，同一 allocation 的不同视图不重复计。
     std::uint64_t reservedBytes() const noexcept { return reservedBytes_; }
+
+    // 执行线程要不要收窄到容量最大的那一组 CPU 上。
+    //
+    // 它来自策略，**冻结在计划里**——与 `reservedBytes` 同理：执行时不该再去
+    // 问策略，策略是编译期的输入。它也进指纹：换了这个开关就是换了一份计划。
+    bool preferHighCapacityCores() const noexcept {
+        return preferHighCapacityCores_;
+    }
 
     // 三个不同的结论，分别报告，不合并成一个布尔值。
     std::uint64_t hostTransferBytes() const noexcept;
@@ -85,6 +94,7 @@ private:
     std::vector<PlannedStage> stages_;
     std::vector<PlannedTransfer> transfers_;
     std::uint64_t reservedBytes_ = 0;
+    bool preferHighCapacityCores_ = false;
     std::uint64_t fingerprint_ = 0;
 };
 

@@ -18,6 +18,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "pano/platforms/host/worker_pool.hpp"
+
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #include <pthread.h>
@@ -52,11 +54,11 @@ void parallelForRows(std::size_t rowCount, Function&& function) {
         return;
     }
 
+#if defined(__APPLE__)
     const std::size_t chunkRows = std::max<std::size_t>(
         1, rowCount / (workerCount * kTargetChunksPerWorker));
     std::atomic<std::size_t> cursor{0};
 
-#if defined(__APPLE__)
     // 复用系统 worker 池，而不是为每个图像阶段、每次网格迭代都创建并 join
     // 一组线程。
     struct Context {
@@ -79,23 +81,20 @@ void parallelForRows(std::size_t rowCount, Function&& function) {
             }
         });
 #else
-    std::vector<std::thread> workers;
-    workers.reserve(workerCount - 1);
-    const auto drain = [&cursor, chunkRows, rowCount, &function] {
-        applyWorkerQosClass();
-        for (;;) {
-            const std::size_t begin =
-                cursor.fetch_add(chunkRows, std::memory_order_relaxed);
-            if (begin >= rowCount) return;
-            function(begin, std::min(begin + chunkRows, rowCount));
-        }
-    };
-    for (std::size_t index = 1; index < workerCount; ++index) {
-        workers.emplace_back(drain);
-    }
-    // 调用线程也参与，而不是空等——否则名义并行度里有一份是浪费的。
-    drain();
-    for (std::thread& worker : workers) worker.join();
+    // **常驻 worker 池**，不是每次现建现 join。
+    //
+    // 这里一度就是"建 N-1 条线程、跑完 join"。一帧里这条路会被走上几十次
+    // （投影、融合、补偿、重采样、时序……），每次都要 N-1 次 clone 加 N-1 次
+    // join，而那是毫秒量级的纯开销、完全不做任何像素。Apple 那边走
+    // `dispatch_apply` 复用系统池，所以这个代价只在 Linux 上付，也只在
+    // Linux 上看得见——板子正是 Linux。
+    //
+    // 分块与"调用方也参与"这两件事移进了池里，参数在 `worker_pool.cpp` 里用
+    // 的仍是上面那两个常量。
+    HostWorkerPool::shared().run(
+        rowCount, [&function](std::size_t begin, std::size_t end) {
+            function(begin, end);
+        });
 #endif
 }
 

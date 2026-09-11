@@ -7,6 +7,7 @@ add_library(pano_host_provider STATIC
     src/device_services.cpp
     src/resource_access.cpp
     src/resource_pool.cpp
+    src/worker_pool.cpp
     src/compensation_correct.cpp
     src/compensation_prepare.cpp
     src/edge_light.cpp
@@ -37,6 +38,14 @@ set_target_properties(pano_host_provider PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_host_worker_pool tests/test_worker_pool.cpp)
+    target_link_libraries(pano_test_host_worker_pool PRIVATE Pano::HostProvider)
+    set_target_properties(pano_test_host_worker_pool PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.worker_pool COMMAND pano_test_host_worker_pool)
+    set_tests_properties(provider.host.worker_pool PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
     add_executable(pano_test_host_p010 tests/test_p010_bt709.cpp)
     target_link_libraries(pano_test_host_p010 PRIVATE Pano::HostProvider)
     set_target_properties(pano_test_host_p010 PROPERTIES
