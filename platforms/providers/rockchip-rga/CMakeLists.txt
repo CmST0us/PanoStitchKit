@@ -35,7 +35,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_rga_image_processing
         tests/test_image_processing.cpp)
     target_link_libraries(pano_test_rga_image_processing
-        PRIVATE Pano::ProviderRockchipRga)
+        PRIVATE Pano::ProviderRockchipRga Pano::HostProvider)
     set_target_properties(pano_test_rga_image_processing PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME provider.rockchip.rga_image_processing

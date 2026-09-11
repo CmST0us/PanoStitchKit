@@ -19,6 +19,7 @@
 #include "pano/interop/dmabuf/resource_access.hpp"
 #include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/platforms/rockchip/image_processing.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
 #include "pano/platforms/rockchip/rga.hpp"
 
 namespace {
@@ -143,26 +144,6 @@ int main() {
     const ImageSurface source{nv12(kWidth, kHeight),
                               std::move(publishedSource).value()};
 
-    // ---- 源与目的同一块：必须在发起之前就拒 ----
-    //
-    // **这是这条检查唯一能拦住的输入**：两端指向同一个 allocation。RGA 原地
-    // 转换的行为未定义，后果是输出一半新一半旧，而那不会报错。
-    //
-    // 直接用源那块的描述符造一个写租约——这正是调用方把同一块当两端用时会
-    // 发生的事。租约析构时会把那块还回池里，所以这一段放在真转换之前。
-    {
-        ImageOperationRequest aliased = convertRequest();
-        aliased.destination = nv12(kWidth, kHeight);
-        WritableLease alias{source.lease().descriptor(), pool.value()};
-        check(alias.valid(), "别名写租约本身是有效的（夹具有效）");
-        auto refused = rga.submit(aliased, source, std::move(alias));
-        check(!refused, "源与目的是同一块分配时被拒绝");
-        if (!refused) {
-            check(refused.error().code() == ErrorCode::invalidArgument,
-                  "理由是参数不对，不是设备不支持");
-        }
-    }
-
     // ---- 真转换 ----
     {
         auto target = pool.value()->acquireImage(rgba8(kWidth, kHeight));
@@ -182,6 +163,34 @@ int main() {
         }
     }
 
+    // ---- 非 DMA-BUF 域的源：理由要说清是跨域 ----
+    {
+        auto hostPool = pano::platforms::host::HostResourcePool::create();
+        auto hostLease = hostPool->acquireImage(nv12(kWidth, kHeight));
+        if (hostLease) {
+            auto published =
+                std::move(hostLease).value().publish(pano::Completion{});
+            if (published) {
+                const ImageSurface onHost{nv12(kWidth, kHeight),
+                                          std::move(published).value()};
+                auto target = pool.value()->acquireImage(rgba8(kWidth, kHeight));
+                if (target) {
+                    auto refused = rga.submit(convertRequest(), onHost,
+                                              std::move(target).value());
+                    check(!refused, "主机域的源被拒绝");
+                    if (!refused) {
+                        // 资源池查表时也会拒绝别的域的描述符，但它报的是
+                        // invalidArgument（"池里没有这块分配"）——那对跨域
+                        // 错误是误导，会让人去查生命周期。
+                        check(refused.error().code() ==
+                                  ErrorCode::incompatibleSurface,
+                              "理由是面不兼容（跨域），不是查不到");
+                    }
+                }
+            }
+        }
+    }
+
     // ---- 提交的描述与请求不一致 ----
     {
         auto target = pool.value()->acquireImage(rgba8(kWidth, kHeight));
@@ -192,6 +201,57 @@ int main() {
                   "提交的源描述与请求不一致被拒绝");
         }
     }
+
+    // ---- 源与目的同一块：必须在发起之前就拒 ----
+    //
+    // **这是这条检查唯一能拦住的输入**：两端指向同一个 allocation。RGA 原地
+    // 转换的行为未定义，后果是输出一半新一半旧，而那不会报错。
+    //
+    // 直接用源那块的描述符造一个写租约——这正是调用方把同一块当两端用时会
+    // 发生的事。
+    //
+    // **这一段必须放在最后。** 那个别名租约析构时会调 `onLeaseReleased`，
+    // 把源那块标回空闲——而 `source` 还持有它。同一块内存上出现两个持有者的
+    // 危害在这里直接演示了一遍：后面任何一次 `imageFor(source)` 都会说
+    // "池里没有这块分配"。测试里演示一次是有意的，产品里那是 use-after-free。
+    {
+        ImageOperationRequest aliased = convertRequest();
+        aliased.destination = nv12(kWidth, kHeight);
+        WritableLease alias{source.lease().descriptor(), pool.value()};
+        check(alias.valid(), "别名写租约本身是有效的（夹具有效）");
+        // **用顺序来区分。**
+        //
+        // `convertDmaBuf` 也会拒绝同一块分配，而且报的是同一个错误码——
+        // 只断言"失败了"或者只比码，都证明不了这条前置检查承重。
+        // 区别在**顺序**：这条拦在 `source.ready().wait()` 之前。给源一个
+        // 失败的 Completion——先查参数才会报 invalidArgument，先等设备会报
+        // deviceLost。参数本来就错的调用不该先去等设备。
+        auto failing = std::make_shared<CompletionSource>();
+        failing->signalFailed(makeError(domain::platform, ErrorCode::deviceLost,
+                                        "模拟：源上的设备工作失败了"));
+        auto pendingLease = pool.value()->acquireImage(nv12(kWidth, kHeight));
+        if (pendingLease) {
+            auto publishedPending =
+                std::move(pendingLease).value().publish(pano::Completion{failing});
+            if (publishedPending) {
+                const ImageSurface unreadable{nv12(kWidth, kHeight),
+                                              std::move(publishedPending).value()};
+                WritableLease selfAlias{unreadable.lease().descriptor(),
+                                        pool.value()};
+                auto refusedAlias =
+                    rga.submit(aliased, unreadable, std::move(selfAlias));
+                check(!refusedAlias, "源与目的是同一块分配时被拒绝");
+                if (!refusedAlias) {
+                    check(refusedAlias.error().code() ==
+                              ErrorCode::invalidArgument,
+                          "先查参数再等设备：理由是参数不对，不是设备丢失");
+                }
+            }
+        }
+        auto refused = rga.submit(aliased, source, std::move(alias));
+        check(!refused, "另一块的别名同样被拒绝");
+    }
+
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);
