@@ -58,6 +58,9 @@ public:
     ContextState state() const noexcept;
     const DeviceInfo& deviceInfo() const noexcept;
     const GlApi& api() const noexcept;
+    // EGL display。DMA-BUF 导入与扩展查询需要它——扩展字符串必须按 display
+    // 查，按 EGL_NO_DISPLAY 查到的是客户端扩展，那是另一张表。
+    EglDisplay display() const noexcept;
 
     // 把当前线程切到这个上下文。GL 上下文是线程绑定的，跨线程使用必须显式
     // 切换——静默地在错误线程上调用 GL 是段错误，不是错误码。

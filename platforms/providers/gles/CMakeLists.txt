@@ -11,6 +11,7 @@
 add_library(pano_provider_gles STATIC
     src/context.cpp
     src/discovery.cpp
+    src/dmabuf_import.cpp
     src/gl_api.cpp
     src/kernels/ai_resample.cpp
     src/kernels/cylinder.cpp
@@ -26,7 +27,7 @@ add_library(Pano::ProviderGles ALIAS pano_provider_gles)
 
 target_include_directories(pano_provider_gles
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(pano_provider_gles PUBLIC Pano::Core Pano::Contracts Pano::Platform)
+target_link_libraries(pano_provider_gles PUBLIC Pano::Core Pano::Contracts Pano::Platform Pano::InteropDmaBuf)
 target_compile_features(pano_provider_gles PUBLIC cxx_std_20)
 set_target_properties(pano_provider_gles PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
@@ -37,7 +38,7 @@ endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_provider_gles tests/test_context.cpp)
-    target_link_libraries(pano_test_provider_gles PRIVATE Pano::ProviderGles)
+    target_link_libraries(pano_test_provider_gles PRIVATE Pano::ProviderGles Pano::InteropDmaBuf)
     set_target_properties(pano_test_provider_gles PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME provider.gles.context COMMAND pano_test_provider_gles)

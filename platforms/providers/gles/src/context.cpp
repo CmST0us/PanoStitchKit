@@ -72,6 +72,7 @@ GlesContext& GlesContext::operator=(GlesContext&&) noexcept = default;
 ContextState GlesContext::state() const noexcept { return state_->phase; }
 const DeviceInfo& GlesContext::deviceInfo() const noexcept { return state_->info; }
 const GlApi& GlesContext::api() const noexcept { return state_->api; }
+EglDisplay GlesContext::display() const noexcept { return state_->display; }
 
 void GlesContext::reset() noexcept { state_->release(); }
 

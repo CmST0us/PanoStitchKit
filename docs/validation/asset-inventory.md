@@ -405,7 +405,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | --- | --- |
 | 产品源文件总数 | 145 |
 | 已完整迁移 | 49 |
-| 部分迁移 | 7 |
+| 部分迁移 | 8 |
 | 待迁移 | 96 |
 | 产品源码总行数 | 54,190 |
 | 待迁移行数 | 30,891 |
@@ -472,10 +472,11 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/eis.cpp` | 四元数运算、逐切片旋转表与方向锁定 → plugins/recipes/studio1211；从相机元数据取样的两个便捷重载留给组合层 |
 | `src/eis_global_render.cpp` | 矩阵合成 composeGlobalRotation → plugins/recipes/studio1211；两个 CPU 渲染入口 → platforms/providers/host；从研究 Runtime Host 矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层 |
 | `src/gpu_compute.cpp` | 后端发现（queryGpuComputeBackends 的探测部分）→ platforms/providers/{gles,metal}/discovery.cpp，并产出 modules/Platform 的 DeviceDescriptor；会话外观与二十余个渲染入口的转发属于组合层，整份搬过去等于重建那个单体 |
-| `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 operation 与 AI 重采样也已迁入（网格与逐列补偿的契约在 modules/Contracts）；DMA-BUF 路径待迁 |
+| `src/gpu_compute_gles.cpp` | 运行期入口表、EGL 上下文、program 缓存、资源缓存、host↔纹理搬运，以及 globalRotation 与 P010→RGBA16Float 两个 kernel → platforms/providers/gles；PanoRect 与 CPST Cylinder 两个网格 operation、AI 重采样、DMA-BUF 导入（EGL 属性构造、AFBC modifier、NV12/NV15 双平面偏移与有界LRU 缓存）也已迁入（网格与逐列补偿的契约在 modules/Contracts）；基于导入纹理的渲染路径待迁 |
 | `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；PanoRect 与 CPST Cylinder 已迁入；其余渲染 operation（补偿与统计各 stage、原生帧桥接、AI 重采样）待逐个迁入 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
+| `src/rga_video.cpp` | dma_heap 分配、布局算术与 CPU 映射 → platforms/interop/dmabuf-egl（legacy 把它门在 PANOSTITCHKIT_HAS_RGA 后面是耦合错误，分配一块 DMA-BUF 不需要 librga）；RGA 的格式转换本身属于 P3 的 platforms/providers/rockchip-rga，未迁 |
 
 ### 待迁移的前 20 大文件
 

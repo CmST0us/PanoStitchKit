@@ -67,6 +67,7 @@ inline constexpr GlBoolean kGlTrue = 1;
 inline constexpr GlEnum kGlVendor = 0x1F00;
 inline constexpr GlEnum kGlRenderer = 0x1F01;
 inline constexpr GlEnum kGlVersion = 0x1F02;
+inline constexpr GlEnum kGlExtensions = 0x1F03;
 inline constexpr GlEnum kGlMaxTextureSize = 0x0D33;
 inline constexpr GlEnum kGlMaxComputeWorkGroupInvocations = 0x90EB;
 inline constexpr GlEnum kGlComputeShader = 0x91B9;
@@ -135,5 +136,34 @@ inline constexpr GlBitfield kGlFramebufferBarrierBit = 0x00000400;
 inline constexpr GlBitfield kGlShaderStorageBarrierBit = 0x00002000;
 inline constexpr GlBitfield kGlShaderImageAccessBarrierBit = 0x00000020;
 inline constexpr GlBitfield kGlTextureFetchBarrierBit = 0x00000008;
+
+// --- EGL 的 DMA-BUF 导入扩展 ---
+//
+// 这些常量来自 `EGL_EXT_image_dma_buf_import` 与
+// `EGL_EXT_image_dma_buf_import_modifiers`。**扩展不保证存在**，所以入口要经
+// `eglGetProcAddress` 取，取不到就是"这台机器不支持"，不是错误。
+using EglImage = void*;
+using EglClientBuffer = void*;
+
+inline constexpr EglEnum kEglLinuxDmaBufExt = 0x3270;
+inline constexpr EglInt kEglWidth = 0x3057;
+inline constexpr EglInt kEglHeight = 0x3056;
+inline constexpr EglInt kEglLinuxDrmFourccExt = 0x3271;
+inline constexpr EglInt kEglDmaBufPlane0FdExt = 0x3272;
+inline constexpr EglInt kEglDmaBufPlane0OffsetExt = 0x3273;
+inline constexpr EglInt kEglDmaBufPlane0PitchExt = 0x3274;
+inline constexpr EglInt kEglDmaBufPlane1FdExt = 0x3275;
+inline constexpr EglInt kEglDmaBufPlane1OffsetExt = 0x3276;
+inline constexpr EglInt kEglDmaBufPlane1PitchExt = 0x3277;
+inline constexpr EglInt kEglDmaBufPlane0ModifierLoExt = 0x3443;
+inline constexpr EglInt kEglDmaBufPlane0ModifierHiExt = 0x3444;
+inline constexpr EglInt kEglYuvColorSpaceHintExt = 0x327B;
+inline constexpr EglInt kEglSampleRangeHintExt = 0x327C;
+inline constexpr EglInt kEglItuRec709Ext = 0x3280;
+inline constexpr EglInt kEglYuvNarrowRangeExt = 0x3283;
+inline constexpr EglInt kEglExtensionsQuery = 0x3055;
+
+// 外部纹理目标。YUV 与压缩格式必须绑到它，不是 GL_TEXTURE_2D。
+inline constexpr GlEnum kGlTextureExternalOes = 0x8D65;
 
 }  // namespace pano::platforms::gles
