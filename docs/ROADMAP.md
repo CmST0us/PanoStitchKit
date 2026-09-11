@@ -1986,6 +1986,36 @@ interop 协商上，且会把协商方给的理由记进诊断）。补上 `disa
 
 五条变异全部生效（能力写错、输出尺寸用错、不标线性光、尺寸写死、零配置不拒）。
 
+#### 写完 stage 图，立刻发现自己引了一个缺陷
+
+图里给 AI 那步声明了 `capabilities::inferenceProviding`。接着去看注册表怎么填，才发现：
+**这项能力在 Contracts 里有标识，却没有协议类、也没有 `ProtocolTraits` 特化**——也就是说
+谁也注册不了它，那个 stage 会永久不可满足。
+
+不能退回用 `imageProcessing`（上一段刚论证过那是错的，还配了变异）。正确做法是把协议补上：
+
+```cpp
+class InferenceProviding {
+    virtual bool supports(const InferenceRequest&) const = 0;
+    virtual Result<Completion> submit(const InferenceRequest&,
+                                      const ImageSurface&, WritableLease) = 0;
+};
+```
+
+两处设计约束写进了注释：
+
+* **模型由标识指定，不由文件路径指定。** 同一个模型在不同后端上是不同的文件
+  （.mlmodelc / .mnn / .rknn），让调用方传路径就等于让它替 provider 选后端。
+* **`supports()` 要如实拒绝**，不要返回 true 然后在 `submit` 里退化成另一种精度——那正是
+  「绝不降级后报告成功」这条在推理这一层的落法。
+
+注册表的契约测试补了一条：同一台设备上注册图像处理与推理**不算重复**（能力不同），只有
+NPU 的设备取不出图像处理，两个能力标识必须是分开的两个。把 `ProtocolTraits<InferenceProviding>`
+映射回 `imageProcessing` 跑对照，当场失败。
+
+> 这条值得记：**做下一步时才发现上一步引了缺陷，这是正常的，不是返工。** 如果停在"stage 图
+> 写完了、测试通过了"，这个缺陷会一直到有人真去注册 NPU provider 时才暴露。
+
 **硬件状态（2026-09-11 更新）**：开发板已可用——Radxa Rock 5B / RK3588 /
 Ubuntu 24.04.4 / GCC 13.3.0 / aarch64，GPU 为 Mali-G610（Panfrost），
 FFmpeg / GLES / MPP / RGA / RKNN 后端全部可配置。**P3 不再被硬件阻塞。**
