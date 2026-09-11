@@ -130,6 +130,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
         indices_ = grid.value().indices;
         topologyWidth_ = params.meshWidth;
         topologyHeight_ = params.meshHeight;
+        ++topologyBuilds_;
     }
 
     platforms::gles::GlesMeshSlot::MeshTopology topology;
