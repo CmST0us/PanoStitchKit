@@ -284,6 +284,12 @@ DEFERRED_BY_DECISION: dict[str, str] = {
 }
 
 PARTIALLY_MIGRATED: dict[str, str] = {
+    "src/math.cpp": "四元数的基本运算与 slerp、矩阵↔四元数、DJI 外参旋转"
+                   "→ modules/Core + plugins/recipes/studio1211/quaternion_slerp；"
+                   "DJI 版的向量旋转（先归一化、对角线写作 1-2yy-2zz）与 Core 的 "
+                   "Quaternion::rotate() **不逐位相同**，已单列为 "
+                   "rotateDjiCompatible 并在 ViewHold 与 EIS 两处换过去。"
+                   "viewHoldCorrection 产品路径上没有调用方，不迁",
     "src/stitcher.cpp": "novelLinearShrinkMasterWeight → "
                        "plugins/recipes/studio1211/multiband_weights（另两条纵向"
                        "混合权重曲线此前已迁，这次补上穷举的直接对照）；"

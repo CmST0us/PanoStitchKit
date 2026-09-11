@@ -83,6 +83,57 @@ panostitchkit::Quaternion toLegacy(const pano::Quaternion& value) {
 int main() {
     std::printf("ViewHold 采样表的迁移对照\n");
 
+    // ---- DJI 版的向量旋转 ----
+    //
+    // 它与 Core 的 `Quaternion::rotate()` **不是**一回事：那条不归一化、对角线
+    // 的结合也不同。ViewHold 的下游把结果换成 float 源坐标，实测把那点差异整个
+    // 吃掉了——所以只靠采样表的对照**分辨不出**这两条实现（换回 Core 那条，整套
+    // 165 个测试照样全过）。这里因此直接对照旋转结果本身。
+    {
+        std::size_t compared = 0;
+        std::size_t nonTrivial = 0;
+        for (unsigned seed = 0; seed < 500U; ++seed) {
+            const pano::Quaternion q = makeQuaternion(seed * 3U + 1U);
+            const pano::Vector3 v{
+                double((seed * 7919U) % 2001U) / 1000.0 - 1.0,
+                double((seed * 6271U) % 2001U) / 1000.0 - 1.0,
+                double((seed * 5147U) % 2001U) / 1000.0 - 1.0};
+            const auto want = panostitchkit::rotate(
+                toLegacy(q), panostitchkit::Vec3{v.x, v.y, v.z});
+            const auto got = recipe::rotateDjiCompatible(q, v);
+            ++compared;
+            check(sameDouble(want.x, got.x) && sameDouble(want.y, got.y) &&
+                      sameDouble(want.z, got.z),
+                  "DJI 版旋转逐位相同 seed=" + std::to_string(seed));
+            // 非空性：Core 的那条必须真的给出不同的结果，否则这组对照证明不了
+            // "选对了实现"。
+            const auto core = q.rotate(v);
+            if (!sameDouble(core.x, got.x) || !sameDouble(core.y, got.y) ||
+                !sameDouble(core.z, got.z)) {
+                ++nonTrivial;
+            }
+        }
+        check(compared == 500U, "旋转扫了五百组");
+        check(nonTrivial * 2U > compared,
+              "过半的组里 Core 的 rotate() 给出不同结果（两条实现确实不同）");
+        // 矩阵本身也对一遍：旋转只用到它的九个元素。
+        for (unsigned seed = 0; seed < 64U; ++seed) {
+            const pano::Quaternion q = makeQuaternion(seed * 5U + 3U);
+            const auto want = panostitchkit::rotationMatrixColumnMajor(toLegacy(q));
+            const auto got = recipe::rotationMatrixDjiCompatible(q);
+            bool same = true;
+            for (int row = 0; row < 3; ++row) {
+                for (int column = 0; column < 3; ++column) {
+                    // 旧的是列主序 values[row + 3*column]，operator() 已经换算过。
+                    if (!sameDouble(want(row, column), got.rows[row][column])) {
+                        same = false;
+                    }
+                }
+            }
+            check(same, "DJI 版旋转矩阵逐位相同 seed=" + std::to_string(seed));
+        }
+    }
+
     // ---- slerp ----
     std::size_t slerpCompared = 0;
     std::size_t nearAligned = 0;

@@ -119,7 +119,11 @@ Result<ViewHoldMap> buildViewHoldMap(std::size_t width, std::size_t height,
                                           static_cast<std::uint32_t>(height));
             if (!ray) return std::move(ray).error();
             Vector3 direction = ray.value();
-            if (viewHold.enabled) direction = outputToCurrent.rotate(direction);
+            // 用 DJI 版而不是 Core 的 `Quaternion::rotate()`：那条不归一化、
+            // 对角线的结合也不同，实测已归一化输入上仍有约 74% 逐位不同。
+            if (viewHold.enabled) {
+                direction = rotateDjiCompatible(outputToCurrent, direction);
+            }
             const double longitude = std::atan2(direction.x, direction.z);
             const double latitude =
                 std::atan2(direction.y, std::hypot(direction.x, direction.z));

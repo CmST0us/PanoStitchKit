@@ -51,4 +51,27 @@ Quaternion inverseForDjiViewHold(const Quaternion& q) noexcept;
 // 收尾用 `normalizedForDjiViewHold()`，不是 Core 的 `normalized()`：见上面那条。
 Quaternion quaternionFromRotationMatrix(const Matrix3& matrix) noexcept;
 
+// 四元数 → 旋转矩阵，DJI 版。
+//
+// 与 `Quaternion::toMatrix()` **不逐位相同**，差两处：
+//
+//   1. 这里**先归一化**（用 `normalizedForDjiViewHold`），Core 那个不归一化。
+//      输入不是单位四元数时两者差的不是最后一位，是整个尺度。
+//   2. 对角线写作 `1 - 2yy - 2zz`，Core 写作 `1 - 2(yy + zz)`。非对角线的
+//      `2a ± 2b` 与 `2(a ± b)` 逐位相同（乘 2 是精确的），只有对角线这条不是。
+//
+// 实测：随机四元数先归一化之后，仍有约 74% 的旋转结果逐位不同（20 万组）。
+//
+// **但那点差异在下游被吃掉了。** ViewHold 把旋转后的射线换成 float 源坐标，
+// 12 万组随机姿态/射线在 1024×512、4096×2048、15360×7680 三档上一个 float
+// 都不差；把这条换回 Core 的 `rotate()` 跑整套对照也是 165/165 通过。
+//
+// 照搬仍然是对的，理由和 `inverseForDjiViewHold` 那条一样：差异是否浮出来取决于
+// 输入，而"这批输入上没差"证不了"所有输入上都没差"。成本与旧实现相同——它同样
+// 是逐像素建一次矩阵。
+Matrix3 rotationMatrixDjiCompatible(const Quaternion& q) noexcept;
+
+// 用上面那个矩阵旋转一个向量。ViewHold 的射线与 EIS 的水平轴都走这条。
+Vector3 rotateDjiCompatible(const Quaternion& q, const Vector3& v) noexcept;
+
 }  // namespace pano::recipes::studio1211
