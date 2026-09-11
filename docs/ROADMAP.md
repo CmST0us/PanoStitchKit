@@ -2220,6 +2220,15 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 0. **kernel 参数的传递形状** —— `ComputeProviding` 的请求怎么携带网格、遮罩与逐帧标量。
    三种走法见上文；最接近实际的那种要求 Contracts 先有一个非图像的缓冲面类型。
    **这是 P3 负面路径验收的当前阻塞点。**
+0.5. **`PanoramaSession` 的边界要不要包含解码与编码** —— 现状是**半统一**：
+   `StageGraph` 能声明 `videoDecoding` / `videoEncoding` 的 stage（因此能参与计划编译、
+   受禁用/偏好/拒绝主机搬运的策略管辖），但 `PanoramaSession::submit()` 收的是已解码的
+   `CameraObservation`、`tryReceive()` 给的是 `FrameResult`——**数据通道是"已解码帧进、
+   已拼接帧出"**，编解码即使进了 plan 也不在这个循环里。
+   现实后果：CLI 自己驱动 MPP / VideoToolbox，只把中间那段交给拼接器。
+   两种收法各有代价：包进去则业务层是"字节流进、字节流出"、编解码后端也归策略选；
+   不包则业务层得自己拿 `VideoDecoding` 协议驱动，而那又要求它知道 provider，
+   与「不点名后端」的设计矛盾。**这处不对齐此前没有被记下来。**
 1. **`boundedError` 指标与阈值** —— 需要 P0 的实测基线之后确定，本文不编造数值。
 2. **设备内存预算上限** —— 8K RGBA16Float 单面 225 MiB；三张输出面即 675 MiB。峰值预算的硬上限按目标设备定。
 3. **性能目标的固定测试片段与原始证据保留期限**。
