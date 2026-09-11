@@ -26,6 +26,7 @@
 #include "pano/containers/osv/demuxer.hpp"
 #include "pano/platforms/gles/context.hpp"
 #include "pano/platforms/gles/dmabuf_import.hpp"
+#include "pano/platforms/gles/external_sampling.hpp"
 #include "pano/platforms/rockchip/hevc_decoder.hpp"
 
 namespace {
@@ -57,14 +58,24 @@ void main() {
 }
 )GLSL";
 
-constexpr const char* kFragment = R"GLSL(#version 310 es
+// **基础**片元着色器：用普通 sampler2D 写，由 externalSamplingSource() 改写成外部
+// 纹理版本。这样这条用例验的是产品里那段改写与裁剪换算，而不是用例自己算的 uv。
+//
+// region 的坐标系是**可见矩形**的归一化坐标——裁剪原点与存储尺寸的换算在改写出来
+// 的 sample_* 辅助函数里，不在这里。
+constexpr const char* kBaseFragment = R"GLSL(#version 310 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
-uniform samplerExternalOES source;
-uniform vec4 region;  // xy = 起点的归一化坐标，zw = 跨度
+uniform highp sampler2D master_texture;
+uniform highp sampler2D slave_texture;
+uniform vec4 region;
 in vec2 vUv;
 out vec4 color;
-void main() { color = texture(source, region.xy + vUv * region.zw); }
+void main() {
+    vec4 a = texture(master_texture, region.xy + vUv * region.zw);
+    vec4 b = texture(slave_texture, region.xy + vUv * region.zw);
+    color = a + b * 0.0;
+}
 )GLSL";
 
 struct Rgb {
@@ -233,11 +244,21 @@ int main() {
     check(imported.value().target == kGlTextureExternalOes,
           "AFBC 绑到 GL_TEXTURE_EXTERNAL_OES");
 
-    auto program = context.renderProgram("afbc-patch", kVertex, kFragment);
-    if (!program) {
-        check(false, "编译采样 program");
+    auto externalFragment = externalSamplingSource(kBaseFragment);
+    check(static_cast<bool>(externalFragment), "基础着色器改写成外部采样版本");
+    if (!externalFragment) {
+        std::printf("      %s\n",
+                    std::move(externalFragment).error().message().c_str());
         return 1;
     }
+    auto program = context.renderProgram("afbc-patch", kVertex,
+                                         externalFragment.value().c_str());
+    if (!program) {
+        check(false, "改写后的着色器能编译并链接");
+        std::printf("      %s\n", std::move(program).error().message().c_str());
+        return 1;
+    }
+    check(true, "改写后的着色器能编译并链接");
     const GlApi& api = context.api();
     GlUint target = 0;
     api.glGenTextures(1, &target);
@@ -251,20 +272,31 @@ int main() {
     check(api.glCheckFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete,
           "渲染目标的 FBO 完整");
 
-    // uv 按**存储**尺寸归一化，并加上裁剪原点：EGL 图像覆盖的是整块存储，
-    // 可见矩形的起点由 crop 决定，导入时没有把它告诉驱动。
-    const double storageWidth = double(afbc.storageWidth);
-    const double storageHeight = double(afbc.storageHeight);
-    const float u0 = float((double(afbc.cropLeft + patchX)) / storageWidth);
-    const float v0 = float((double(afbc.cropTop + patchY)) / storageHeight);
-    const float du = float(double(kPatch) / storageWidth);
-    const float dv = float(double(kPatch) / storageHeight);
+    // region 用**可见矩形**的归一化坐标。裁剪原点与存储尺寸的换算由改写出来的
+    // sample_* 做——那正是这条用例要验的产品代码。
+    const float u0 = float(double(patchX) / double(afbc.width));
+    const float v0 = float(double(patchY) / double(afbc.height));
+    const float du = float(double(kPatch) / double(afbc.width));
+    const float dv = float(double(kPatch) / double(afbc.height));
 
     api.glViewport(0, 0, GlSizei(kPatch), GlSizei(kPatch));
     api.glUseProgram(program.value());
+    // 两个采样器绑同一张纹理：改写要求两个锚点都在，所以基础着色器里两个都采了
+    // （slave 的贡献乘 0）。绑定必须都做——采一个未绑定的外部采样器是未定义的。
     api.glActiveTexture(kGlTexture0);
     api.glBindTexture(kGlTextureExternalOes, imported.value().texture);
-    api.glUniform1i(api.glGetUniformLocation(program.value(), "source"), 0);
+    api.glUniform1i(api.glGetUniformLocation(program.value(), "master_texture"), 0);
+    api.glActiveTexture(kGlTexture0 + 1);
+    api.glBindTexture(kGlTextureExternalOes, imported.value().texture);
+    api.glUniform1i(api.glGetUniformLocation(program.value(), "slave_texture"), 1);
+    api.glActiveTexture(kGlTexture0);
+    check(static_cast<bool>(bindExternalSampling(api, program.value(),
+                                                 kMasterSamplerName, afbc)),
+          "绑定 master 的裁剪与存储尺寸");
+    check(static_cast<bool>(bindExternalSampling(api, program.value(),
+                                                 kSlaveSamplerName, afbc)),
+          "绑定 slave 的裁剪与存储尺寸");
+    api.glUseProgram(program.value());
     api.glUniform4f(api.glGetUniformLocation(program.value(), "region"), u0, v0, du, dv);
     api.glDrawArrays(kGlTriangles, 0, 3);
     api.glFinish();

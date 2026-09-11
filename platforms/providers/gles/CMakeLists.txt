@@ -12,6 +12,7 @@ add_library(pano_provider_gles STATIC
     src/context.cpp
     src/discovery.cpp
     src/dmabuf_import.cpp
+    src/external_sampling.cpp
     src/gl_api.cpp
     src/kernels/ai_resample.cpp
     src/kernels/cylinder.cpp
@@ -45,4 +46,15 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     # 没有 GPU 栈时用例返回 77 表示跳过，而不是失败——"没有 GLES"是合法结果。
     set_tests_properties(provider.gles.context PROPERTIES
         TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
+    # 外部采样的改写是纯字符串变换，任何机器上都跑——它不需要 GPU，所以不给
+    # SKIP_RETURN_CODE：这里没有"这台机器不支持"这种合法结果。
+    add_executable(pano_test_gles_external_sampling tests/test_external_sampling.cpp)
+    target_link_libraries(pano_test_gles_external_sampling PRIVATE Pano::ProviderGles)
+    set_target_properties(pano_test_gles_external_sampling PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.gles.external_sampling
+        COMMAND pano_test_gles_external_sampling)
+    set_tests_properties(provider.gles.external_sampling PROPERTIES
+        TIMEOUT 60 LABELS "modules;providers")
 endif()
