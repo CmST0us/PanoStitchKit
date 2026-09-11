@@ -80,40 +80,7 @@ void main() {
 }
 )GLSL";
 
-bool finiteNonDegenerate(const GlobalRotation3& rotation) noexcept {
-    for (const float value : rotation.values) {
-        if (!std::isfinite(value)) return false;
-    }
-    const auto& m = rotation.values;
-    const float determinant = m[0] * (m[4] * m[8] - m[5] * m[7]) -
-                              m[1] * (m[3] * m[8] - m[5] * m[6]) +
-                              m[2] * (m[3] * m[7] - m[4] * m[6]);
-    return std::isfinite(determinant) && std::abs(determinant) > 1.0e-8F;
-}
-
 }  // namespace
-
-Status validateGlobalRotation(const GlobalRotation3& rotation,
-                              std::size_t inputWidth, std::size_t inputHeight,
-                              std::size_t& outputWidth,
-                              std::size_t& outputHeight) {
-    if (!finiteNonDegenerate(rotation)) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "全局旋转矩阵包含非有限值或已经退化");
-    }
-    if (outputWidth == 0U) outputWidth = inputWidth;
-    if (outputHeight == 0U) outputHeight = inputHeight;
-    // 着色器把尺寸放进 uvec2，超过 uint32 就会静默截断。
-    constexpr std::size_t kMaximum =
-        static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
-    if (inputWidth == 0U || inputHeight == 0U || inputWidth > kMaximum ||
-        inputHeight > kMaximum || outputWidth > kMaximum ||
-        outputHeight > kMaximum) {
-        return makeError(domain::platform, ErrorCode::outOfBounds,
-                         "全局旋转尺寸超出着色器的 uint32 表示范围");
-    }
-    return {};
-}
 
 Result<GlUint> encodeGlobalRotation(GlesContext& context,
                                    GlesResourceCache& cache, GlUint inputTexture,

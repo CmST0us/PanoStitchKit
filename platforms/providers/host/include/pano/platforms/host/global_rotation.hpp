@@ -19,6 +19,7 @@
 // 以及非 2:1 输出的纵向 aspect 修正；球面反算得到的 UV 必须落在 [0,1] 内，
 // 双线性四邻域**各自** clamp，水平方向在采样阶段**不** wrap。
 
+#include "pano/contracts/global_rotation.hpp"
 #include <array>
 #include <cstddef>
 
@@ -29,13 +30,9 @@ namespace pano::platforms::host {
 
 // 行主序 3×3。与配方侧的 `GlobalRotation3` 取值相同，但 provider 不向上依赖
 // 配方——调用方在边界上转换。
-struct GlobalRotation3 {
-    std::array<float, 9> values{
-        1.0F, 0.0F, 0.0F,
-        0.0F, 1.0F, 0.0F,
-        0.0F, 0.0F, 1.0F,
-    };
-};
+// 三个后端共用 contracts 里的同一个类型与同一套判据，见
+// `pano/contracts/global_rotation.hpp`。此前三处各定义一遍，默认值还不一致。
+using pano::GlobalRotation3;
 
 Result<Rgba16Buffer> renderGlobalRotationRgba16(const Rgba16Span& input,
                                                 const GlobalRotation3& rotation,

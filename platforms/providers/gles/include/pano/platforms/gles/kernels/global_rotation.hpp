@@ -14,6 +14,7 @@
 // （`uintBitsToFloat`），不是数学上的 π——数学 π 高一个 ULP。这些常量本身
 // 并不能对齐驱动的三角函数与光栅坐标，经度接缝上的剩余差异仍在记录中。
 
+#include "pano/contracts/global_rotation.hpp"
 #include <array>
 #include <cstddef>
 
@@ -25,15 +26,12 @@
 namespace pano::platforms::gles::kernels {
 
 // 行主序的 3×3 旋转。kernel 自己的输入契约，不依赖任何配方的矩阵类型。
-struct GlobalRotation3 {
-    std::array<float, 9> values{};
-};
+// 见 `pano/contracts/global_rotation.hpp`：类型与判据三个后端共用。
+// 此前这里默认是**全零**（退化），与 host 的单位阵不一致。
+using pano::GlobalRotation3;
 
-// 旋转矩阵必须有限且非退化，输出尺寸为 0 时沿用输入尺寸。
-Status validateGlobalRotation(const GlobalRotation3& rotation,
-                              std::size_t inputWidth, std::size_t inputHeight,
-                              std::size_t& outputWidth,
-                              std::size_t& outputHeight);
+// 校验用 contracts 里那一份，见文件头的 using。
+using pano::validateGlobalRotation;
 
 // 派发到已缓存在 cache 里的输出纹理，返回它。调用方负责读回。
 Result<GlUint> encodeGlobalRotation(GlesContext& context,
