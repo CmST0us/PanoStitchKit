@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 49 |
-| 部分迁移 | 8 |
-| 待迁移 | 96 |
+| 已完整迁移 | 50 |
+| 部分迁移 | 7 |
+| 待迁移 | 95 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 30,891 |
-| 完成度（按行） | 43.0% |
+| 待迁移行数 | 30,826 |
+| 完成度（按行） | 43.1% |
 
 ### 已迁移
 
@@ -458,6 +458,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/pis_flow_ai_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
 | `src/pis_flow_ai_threshold_portable.cpp` | platforms/providers/host/src/flow_resample.cpp |
 | `src/projection.cpp` | plugins/recipes/studio1211/src/projection.cpp |
+| `src/rga_video.cpp` | platforms/interop/dmabuf-egl + platforms/providers/rockchip-rga |
 | `src/rgba16_flow.cpp` | platforms/providers/host/src/rgba16_warp.cpp |
 | `src/seam.cpp` | plugins/recipes/studio1211 seam.cpp + dynamic_seam.cpp |
 | `src/seam_blend_portable.cpp` | platforms/providers/host/src/seam_blend.cpp |
@@ -476,7 +477,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/metal_gpu.cpp` | 运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、AIR 库注册，以及 globalRotation kernel → platforms/providers/metal；PanoRect 与 CPST Cylinder 已迁入；其余渲染 operation（补偿与统计各 stage、原生帧桥接、AI 重采样）待逐个迁入 |
 | `src/pano_rect.cpp` | 遮罩解析、网格光栅化与三条渲染路径 → plugins/recipes/studio1211；按版本从资源目录找遮罩的四个便捷入口留给组合层 |
 | `src/pis_flow_ai_temporal_portable.cpp` | CPU 的 5x5 可分离滤波、边界接合与有状态时域滤波 → platforms/providers/host；GLES 路由待迁（属 P3） |
-| `src/rga_video.cpp` | dma_heap 分配、布局算术与 CPU 映射 → platforms/interop/dmabuf-egl（legacy 把它门在 PANOSTITCHKIT_HAS_RGA 后面是耦合错误，分配一块 DMA-BUF 不需要 librga）；RGA 的格式转换本身属于 P3 的 platforms/providers/rockchip-rga，未迁 |
 
 ### 待迁移的前 20 大文件
 

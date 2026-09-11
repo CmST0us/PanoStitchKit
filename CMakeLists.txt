@@ -57,6 +57,8 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 endif()
 # FFmpeg 的探测必须在插件之前：容器插件按探测结果选源码。
 include(cmake/Ffmpeg.cmake)
+# Rockchip 同理，而且必须在 platforms 之前：RGA provider 按探测结果选源码。
+include(cmake/Rockchip.cmake)
 
 add_subdirectory(modules)
 add_subdirectory(platforms)
@@ -65,7 +67,6 @@ if(PANOSTITCHKIT_MODULES_ONLY)
     message(STATUS "PanoStitchKit: modules-only build (no legacy library, no CLI)")
     return()
 endif()
-include(cmake/Rockchip.cmake)
 include(cmake/Resources.cmake)
 include(cmake/Library.cmake)
 add_dependencies(panostitchkit verify-resources)
