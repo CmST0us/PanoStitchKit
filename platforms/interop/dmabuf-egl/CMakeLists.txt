@@ -11,17 +11,31 @@ add_library(pano_interop_dmabuf STATIC
     src/allocation.cpp
     src/heap.cpp
     src/image.cpp
+    src/resource_access.cpp
+    src/resource_pool.cpp
 )
 add_library(Pano::InteropDmaBuf ALIAS pano_interop_dmabuf)
 
 target_include_directories(pano_interop_dmabuf
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(pano_interop_dmabuf PUBLIC Pano::Core)
+# 资源池要 Contracts 的租约与图像描述——DMA-BUF 域是一个资源域，
+# 不只是一个分配器。
+target_link_libraries(pano_interop_dmabuf PUBLIC Pano::Core Pano::Contracts)
 target_compile_features(pano_interop_dmabuf PUBLIC cxx_std_20)
 set_target_properties(pano_interop_dmabuf PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_dmabuf_resource_pool tests/test_resource_pool.cpp)
+    target_link_libraries(pano_test_dmabuf_resource_pool
+        PRIVATE Pano::InteropDmaBuf Pano::HostProvider)
+    set_target_properties(pano_test_dmabuf_resource_pool PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME interop.dmabuf.resource_pool
+        COMMAND pano_test_dmabuf_resource_pool)
+    set_tests_properties(interop.dmabuf.resource_pool PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;interop")
+
     add_executable(pano_test_interop_dmabuf tests/test_image.cpp)
     target_link_libraries(pano_test_interop_dmabuf PRIVATE Pano::InteropDmaBuf)
     set_target_properties(pano_test_interop_dmabuf PROPERTIES
