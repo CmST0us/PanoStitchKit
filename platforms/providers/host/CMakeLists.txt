@@ -9,6 +9,7 @@ add_library(pano_host_provider STATIC
     src/edge_light.cpp
     src/flow_resample.cpp
     src/flow_temporal.cpp
+    src/global_rotation.cpp
     src/gaussian_blur.cpp
     src/histogram_statistics.cpp
     src/image_view.cpp

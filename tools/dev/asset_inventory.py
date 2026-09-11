@@ -260,6 +260,10 @@ PARTIALLY_MIGRATED: dict[str, str] = {
                                    "统计）→ platforms/providers/host；编排入口 "
                                    "analyzeEdgeImagesPortable 待迁，它依赖尚未"
                                    "迁移的 collectEdgeMaskPortable",
+    "src/eis_global_render.cpp": "矩阵合成 composeGlobalRotation → "
+                                "plugins/recipes/studio1211；两个 CPU 渲染入口 → "
+                                "platforms/providers/host；从研究 Runtime Host "
+                                "矩阵桥接的 makeDjiOsmo360GlobalRotation 留给组合层",
     "src/eis_rotation.cpp": "七个纯矩阵函数与两个工厂标定入口 → "
                             "plugins/recipes/studio1211；缺省方向与微调入口待迁",
     "src/metal_gpu.cpp": "运行期垫片、设备上下文、资源缓存、渲染通道与命令提交、"
