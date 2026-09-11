@@ -315,6 +315,40 @@ cmake --install build/macos --prefix /tmp/psk && /tmp/psk/bin/pano-cli export ..
 
 ---
 
+#### MP4 封装迁入容器插件
+
+`hevc_mp4_muxer_ffmpeg.cpp`（741 行）与它的 stub 迁入 `plugins/containers/mp4/`，
+与刚迁好的 `containers/hevc` 和 `containers/osv` 对接：hvcC 用前者的解析，音轨
+直通用后者的 `OpaqueStreamInfo` / `OpaquePacket`。时间同样换成带 `ClockID` 的
+`MediaTime`，颜色换成 `ColorSpec`。
+
+`decoderConfigurationRecord` 保留为 `std::optional` 而不是空 vector：非同步帧是
+**根本没有** hvcC，与"有一个长度为零的 hvcC"不是一回事，后者是坏数据。最初写成
+普通 vector，编译器立刻在几处 `has_value()` 上报错——旧实现确实依赖这个区分。
+
+**对照方式是端到端的**（`tests/test_migration_mp4_muxer.cpp`）：用同一份解复用
+输出分别喂新旧两个封装器，要求产出的 MP4 **逐字节相同**。这比逐字段比较有力得多
+——封装器的输出是一个完整容器，box 顺序、时间表、chunk 偏移、trailer 里的每一项
+都在结果里，有一处不同 SHA 就不同。
+
+板子实测：455 个视频样本 + 427 个音频包，产出的 **114,803,405 字节 MP4 逐字节
+相同**。
+
+反向验证里有一半的改动**不失败**，值得记下来分清原因：
+
+| 改动 | 结果 | 原因 |
+| --- | --- | --- |
+| 视频同步帧标记取反 | 失败 | 在执行路径上，改变 `stss` |
+| 视频 duration +1 | 失败 | 在执行路径上 |
+| 音频 duration +1 | 失败 | 覆盖到了前缀缓存刷出这条路径 |
+| 去掉时间戳的精确换算检查 | 不失败 | 这份素材的时间戳本来就能整除，那条检查从不触发——它是拒绝路径，合法素材走不到 |
+| 音频包在 `writeAudio` 直写分支里的标记取反 | 不失败 | 这份素材的音频全部先于首个视频样本到达，走的是前缀缓存分支，直写分支没被执行 |
+
+前两条"不失败"不是测试缺陷，但也不该被读成"已验证"——它们各自需要另一种素材
+（时间戳不整除的、音频后到的）才能走到。
+
+---
+
 #### OSV 解复用迁入容器插件
 
 `osv_demuxer_ffmpeg.cpp`（676 行）与它的 stub 一起迁入 `plugins/containers/osv/`。

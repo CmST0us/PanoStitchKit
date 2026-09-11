@@ -102,7 +102,7 @@ void testMaterial(const char* path) {
                 ++keyframes;
                 // 同步帧必须自带参数集与 hvcC，否则下游无法建解码器。
                 if (!video->sample.parameterSets.has_value() ||
-                    video->sample.decoderConfigurationRecord.empty()) {
+                    !video->sample.decoderConfigurationRecord.has_value()) {
                     clocksTagged = false;
                 }
             }

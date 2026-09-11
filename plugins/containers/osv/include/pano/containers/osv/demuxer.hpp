@@ -138,7 +138,9 @@ struct VideoSample {
     // 同步帧上携带该路的 VPS/SPS/PPS。
     std::optional<hevc::ParameterSets> parameterSets;
     // 同步帧上携带该路完整的 hvcC（atom payload，不含 atom header）。
-    std::vector<std::uint8_t> decoderConfigurationRecord;
+    // 用 optional 而不是空 vector 表示"没有"：非同步帧是**根本没有** hvcC，
+    // 与"有一个长度为零的 hvcC"不是一回事，后者是坏数据。
+    std::optional<std::vector<std::uint8_t>> decoderConfigurationRecord;
 };
 
 struct CameraVideoPacket {

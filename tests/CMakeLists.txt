@@ -188,6 +188,12 @@ if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
     set_tests_properties(sdk.migration_osv_demuxer PROPERTIES ENVIRONMENT
         "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
 endif()
+psk_test(migration_mp4_muxer cpp Pano::ContainerMp4 Pano::ContainerOsv)
+set_tests_properties(sdk.migration_mp4_muxer PROPERTIES LABELS "migration")
+if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
+    set_tests_properties(sdk.migration_mp4_muxer PROPERTIES ENVIRONMENT
+        "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
+endif()
 psk_test(migration_hevc_configuration cpp Pano::ContainerHevc)
 set_tests_properties(sdk.migration_hevc_configuration PROPERTIES LABELS "migration")
 psk_test(migration_edge_compensation cpp Pano::RecipeStudio1211)
