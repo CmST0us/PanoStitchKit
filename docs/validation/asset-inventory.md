@@ -174,7 +174,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `osv_demuxer_ffmpeg.cpp` | 676 | ✓ | — |
 | `hevc_configuration.cpp` | 394 | ✓ | hevc_configuration, hevc_mp4_muxer, hw_video_codec, migration_hevc_configuration |
 | `hevc_annexb.cpp` | 277 | ✓ | — |
-| `osv_demuxer.hpp` | 159 | ✓ | osv_demuxer |
+| `osv_demuxer.hpp` | 159 | ✓ | migration_osv_demuxer, osv_demuxer |
 | `hevc_mp4_muxer.hpp` | 104 | ✓ | hevc_mp4_muxer |
 | `hevc_configuration.hpp` | 77 | ✓ | hevc_configuration, hevc_mp4_muxer, hw_video_codec, migration_hevc_configuration |
 | `hevc_annexb.hpp` | 75 | ✓ | — |
@@ -404,12 +404,12 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | 指标 | 数值 |
 | --- | --- |
 | 产品源文件总数 | 145 |
-| 已完整迁移 | 39 |
+| 已完整迁移 | 41 |
 | 部分迁移 | 9 |
-| 待迁移 | 106 |
+| 待迁移 | 104 |
 | 产品源码总行数 | 54,190 |
-| 待迁移行数 | 33,819 |
-| 完成度（按行） | 37.6% |
+| 待迁移行数 | 33,103 |
+| 完成度（按行） | 38.9% |
 
 ### 已迁移
 
@@ -442,6 +442,8 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `src/mps_gaussian_portable.cpp` | platforms/providers/host/src/gaussian_blur.cpp |
 | `src/multiband.cpp` | plugins/recipes/studio1211/src/multiband.cpp |
 | `src/nn_color.cpp` | plugins/recipes/studio1211/src/nn_color.cpp |
+| `src/osv_demuxer_ffmpeg.cpp` | plugins/containers/osv |
+| `src/osv_demuxer_stub.cpp` | plugins/containers/osv（demuxer_unavailable.cpp） |
 | `src/p010_bt709.cpp` | platforms/providers/host/src/p010_bt709.cpp |
 | `src/pis_flow_ab_sun_glare.cpp` | plugins/recipes/studio1211/src/ab_sun_glare.cpp |
 | `src/pis_flow_ai.cpp` | plugins/recipes/studio1211/src/ai_flow.cpp |
@@ -484,7 +486,6 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `hw_video_codec_ffmpeg.cpp` | 823 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `gpu_compute_cuda.cpp` | 814 | platforms/providers/{cuda,vaapi} | P3.5 |
 | `hevc_mp4_muxer_ffmpeg.cpp` | 742 | plugins/containers + plugins/sinks | P2 |
-| `osv_demuxer_ffmpeg.cpp` | 676 | plugins/containers + plugins/sinks | P2 |
 | `gpu_compute.cpp` | 513 | platforms/providers/opengl | P3 |
 | `edge_compensation.cpp` | 469 | plugins/recipes/studio1211/photometric | P2 |
 | `eis_global_render.cpp` | 466 | plugins/recipes/studio1211/geometry | P2 |
@@ -493,6 +494,7 @@ oracle，不是产品能力。P0 已把它们全部迁到 `research/harness/dji-
 | `rgba16_flow.cpp` | 404 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_warp.mm` | 397 | plugins/recipes/studio1211 | P2 |
 | `pis_flow_ai_sep.cpp` | 389 | plugins/recipes/studio1211 | P2 |
+| `osv_frame_scheduler.cpp` | 309 | modules/Runtime | P1 |
 
 ## 进入产品库但无测试引用
 

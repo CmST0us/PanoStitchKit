@@ -29,6 +29,10 @@ option(PANOSTITCHKIT_BUILD_TESTS "Build SDK regression tests" OFF)
 option(PANOSTITCHKIT_BUILD_DJI_HOST_HARNESS "Build the DJI Studio oracle hosts (research only)" OFF)
 option(PANOSTITCHKIT_TEST_APPLE_REFERENCE "Also run Apple bit-exact reference comparisons on non-Apple hosts" OFF)
 option(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX "Enable FFmpeg OSV demuxing" ON)
+# 指向一个真实的 .OSV 素材时，OSV 的契约测试与等价性对照会跑素材相关的检查。
+# 不设置也不影响构建：那两个用例各自降级为"只跑不需要素材的部分"或跳过。
+set(PANOSTITCHKIT_OSV_TEST_MATERIAL "" CACHE FILEPATH
+    "Path to a real .OSV clip for the OSV container tests")
 option(PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX "Enable FFmpeg MP4 muxing" ON)
 option(PANOSTITCHKIT_ENABLE_GLES_GPU "Enable EGL/OpenGL ES GPU backend" ON)
 option(PANOSTITCHKIT_ENABLE_CUDA_GPU "Enable CUDA driver backend when headers are available" OFF)
@@ -51,6 +55,9 @@ option(PANOSTITCHKIT_MODULES_ONLY "Build only the platform-neutral modules" OFF)
 if(PANOSTITCHKIT_BUILD_TESTS)
     enable_testing()
 endif()
+# FFmpeg 的探测必须在插件之前：容器插件按探测结果选源码。
+include(cmake/Ffmpeg.cmake)
+
 add_subdirectory(modules)
 add_subdirectory(platforms)
 add_subdirectory(plugins)
