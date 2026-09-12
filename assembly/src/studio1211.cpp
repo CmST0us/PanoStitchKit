@@ -21,12 +21,13 @@ namespace pano::assembly {
 namespace {
 
 // provider 的注册名。**它们进冻结的计划**，所以改名是一次契约变更。
-constexpr const char* kHostKernels = "studio1211.host.kernels";
-constexpr const char* kHostAi = "studio1211.host.ai";
-constexpr const char* kHostModel = "studio1211.host.model";
-constexpr const char* kGpuKernels = "studio1211.gpu.kernels";
-constexpr const char* kNpuModel = "studio1211.npu.model";
-constexpr const char* kCoreMlModel = "studio1211.coreml.model";
+// 名字在头文件里，见那一段抬头：宿主要用同一份。
+constexpr const char* kHostKernels = kStudio1211HostKernels;
+constexpr const char* kHostAi = kStudio1211HostAi;
+constexpr const char* kHostModel = kStudio1211HostModel;
+constexpr const char* kGpuKernels = kStudio1211GpuKernels;
+constexpr const char* kNpuModel = kStudio1211NpuModel;
+constexpr const char* kCoreMlModel = kStudio1211CoreMlModel;
 
 }  // namespace
 

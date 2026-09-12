@@ -3831,19 +3831,44 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
      发生过一次。
    * 变异里"alpha 高度用 renderHeight 而不是 extentHeight"一开始是漏的，因为用例
      从没传过非零的 `extentHeight`（两者相等）。补一组之后立刻抓住（帽长 344 vs 172）。
-   * **还差一件有设计分歧的事，记在这里而不是现在拍**：那七张表**没法**做成 stage 的
-     产物。两个理由：(1) 七张表的描述符各不相同（因子表、alpha 表、边缘表各有自己的
-     宽度），而 `StageRequirement` 只有一个 `ImageDescriptor` 加一个数量；(2) 它们依赖
-     **同一帧** PanoRect 的输出，而那是执行器在一次 `run()` 中途产出的。可选的几条
-     各有代价：
-     - 让 AI compose 那个 per-session provider 把表从侧通道递出来——破坏"stage 只
-       通过声明的输出通信"；
-     - 每帧分两趟执行（两份计划）——丢掉"一条冻结的计划"；
-     - 用上一帧的统计（旧实现确实有 `PSK_COMPENSATION_LOOKAHEAD` 这个开关）——改数值，
-       与 `b31bddd` 的对拍会失败；
-     - 给 `StageRequirement` 一种"多描述符输出"的表达——改契约。
-   * 所以对拍还缺的是这个决定加上真素材那一趟（板子上有 `test.OSV`）。现编的码流只能
-     证明链路通，证明不了数值。
+   * **那件"有设计分歧"的事已经拍了，而四条出路一条都没选。** 记下来的四条
+     （侧通道递出 / 每帧两趟计划 / 用上一帧的统计 / 给 `StageRequirement` 加多描述符
+     输出）都建立在一个错误前提上：七张表要么是 stage 的产物，要么得绕过 stage 的
+     输出契约。**答案在参考实现的形状里**：1.2.11 的 `DjiAiOverlapStitcher::process`
+     在 AI 对齐 warp 之后做**一次**补偿分析，那一次的产物有两份——`parameters`
+     （逐行 alpha、交错列增益、边缘增益）喂补偿融合，`cylinder_cpst`（七张表）喂柱面。
+     所以七张表从来不是某一步的输出面，而是**这一次分析的第二个产物**；而"每帧的
+     配方数据怎么进到 stage 里"本来就有一条正路：`StageBinding`。遮罩、网格、texcoord
+     走的就是它。
+     - `AiCompensationDriver`（一个片段一份）把常规 CPST 与边缘两条分析串起来，
+       边缘那条先算后提交，任一条失败时两份跨帧历史不会错开一帧（参考实现用
+       "两个首帧标志必须相等"表达这条，这里用帧计数，更强）。
+     - `AiCompensationAnalyzing` 是拼接编排的口：要分析的是 warp 之后那一对，
+       而它只在 `stitchAiFlowSeamsWithFlow` 内部存在，调用方没法预先算好递进来。
+     - `CompensationTableExchange` 是配方内部的一次交接，三步守卫恰好就是执行器
+       本来的顺序：绑定 `expect(frame)` → provider `publish(tables)` → 下一步的绑定
+       `take(frame)`，取走即清空，帧身份用整个 `FrameID`（只用序号会让 seek 之后的
+       第 5 帧与上一段的第 5 帧看起来是同一帧）。
+     - 组合根这一侧是 `attachOq101Compensation`：它必须从**会话自己的**注册表取那个
+       每会话一个的 AI 实例（`PanoramaSession::providers()`），因为每会话的实例是
+       `instantiateForSession()` 之后才存在的。取错了不报错，只会让柱面那一步每帧都
+       说"没有可用的分析结果"。
+     - `recipe.studio1211.oq101_compensated_chain` 与 `assembly.oq101_end_to_end`
+       各跑一遍带补偿与不带补偿，断言两张全景**不同**（8450 / 32768 与
+       18233 / 32768 个半字）——否则"补偿接上了"可以由"补偿是恒等的"意外满足。
+     - `sdk.migration_ai_compensation` 把那一次分析钉在旧实现的产品入口
+       `processForRender` 上：三帧、两个产物、全部逐位相同。八处变异抓住七处，
+       漏掉的 `includeDsp` 可证等价（它只填 `columns.dsp`，两个产物都不读）。
+   * **顺带炸出一处一直没被走到的契约分歧。** 产品这条路没有边缘表，于是
+     `edgeExtAlphaHeight` 恒为 0；而 stage 的图像输入数固定十张，那三张边缘表只能是
+     1 宽的占位。host 适配此前把占位当数据拆出来，payload 的 `validate()` 因此拒绝
+     整帧（"edge 高度为零但 edge 数据非空"）——那条拒绝是对的，是拆的那一步不该拆。
+     既有的 metal / gles 用例都只喂过**非零**的边缘高度，所以它从没显形。现在按高度
+     为零跳过，并核对那三张真的是占位：真的边缘表配上 0 高度说明少写了一个参数，
+     静静忽略会让边缘补偿整段失效而不报错。两个 GPU 后端的着色器本来就按
+     `edge_ext_alpha_ratio > 0` 门控，与这一条一致。
+   * 所以对拍现在只缺真素材那一趟（板子上有 `test.OSV`）。现编的码流只能证明链路通，
+     证明不了数值。
 
 ---
 

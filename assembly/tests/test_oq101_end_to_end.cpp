@@ -323,6 +323,10 @@ int main() {
           "全景尺寸");
 
     // **非空性守卫**：一张常数图也"跑通了"。
+    //
+    // 顺便把这一帧**抄一份**出来：下面 colorAdjust 那一段要拿它当对照，而那时
+    // 这一帧的租约可能已经回池了。
+    std::vector<std::uint16_t> baseline;
     {
         ResourceAccess& access = *machine.hostAccess();
         auto view = access.mapRead(result.output);
@@ -331,6 +335,15 @@ int main() {
             auto plane = view.value()->plane(0U);
             check(plane.hasValue(), "取平面");
             if (plane) {
+                baseline.reserve(static_cast<std::size_t>(kPanoWidth) *
+                                 kPanoHeight * 4U);
+                for (std::uint32_t y = 0; y < kPanoHeight; ++y) {
+                    const auto* row = reinterpret_cast<const std::uint16_t*>(
+                        plane.value().data + y * plane.value().rowStride);
+                    for (std::uint32_t x = 0; x < kPanoWidth * 4U; ++x) {
+                        baseline.push_back(row[x]);
+                    }
+                }
                 const auto* first =
                     reinterpret_cast<const std::uint16_t*>(plane.value().data);
                 bool varies = false;
@@ -412,7 +425,119 @@ int main() {
 
     check(session.value()->finish().operator bool(), "收尾");
 
-    // ---- 六、转码那条图：会话的形态 ----
+    // ---- 六、colorAdjust 那条链，同样走产品路径 ----
+    //
+    // 七张逐列补偿表在这条路上是**每帧现算的**：分析在 ai.compose 那一步中途做，
+    // 表按帧号交到柱面那一步。`attachOq101Compensation` 是那条缝在组合根这一侧的
+    // 接法，而它必须从**会话自己的**注册表里取那个每会话一个的 AI 实例——取错了
+    // 不会报错，只会让柱面那一步每帧都说"没有可用的分析结果"。
+    {
+        recipe::Oq101GraphOptions cpstOptions;
+        cpstOptions.colorAdjust = true;
+        cpstOptions.globalRotation = true;
+        auto cpstGraph = recipe::buildOq101StageGraph(configuration, cpstOptions);
+        check(cpstGraph.hasValue(), "colorAdjust 那条图");
+        if (!cpstGraph) return 1;
+        auto cpstPrepared = context.prepare(asset, composition, cpstGraph.value());
+        check(cpstPrepared.hasValue(),
+              "colorAdjust 的计划编得出来" +
+                  (cpstPrepared ? std::string()
+                                : "：" + cpstPrepared.error().describe()));
+        if (!cpstPrepared) return 1;
+        auto cpstSession = cpstPrepared.value().makeFrameSession();
+        check(cpstSession.hasValue(), "colorAdjust 的会话建起来");
+        if (!cpstSession) return 1;
+
+        auto cpstResources = uploadOq101ClipResources(machine, host, root,
+                                                      "oq101", kMaster, kSlave);
+        check(cpstResources.hasValue(), "colorAdjust 的片段资源");
+        if (!cpstResources) return 1;
+        check(uploadOq101FrameResources(machine, host, mesh, {},
+                                        cpstResources.value())
+                  .operator bool(),
+              "colorAdjust 的逐帧网格");
+        // **这一步是这一段的主角。**
+        const Status attached = attachOq101Compensation(
+            machine, host, *cpstSession.value(), cpstResources.value());
+        check(attached.operator bool(),
+              "接上补偿交接口" +
+                  (attached ? std::string() : "：" + attached.error().message()));
+        if (!attached) return 1;
+        check(cpstResources.value().compensationTables.empty(),
+              "写死的那七张被清掉了（两条来路互斥）");
+
+        auto cpstBindings = recipe::Oq101Bindings::create(
+            configuration, cpstResources.value(), /*colorAdjust=*/true,
+            /*transcode=*/false, /*globalRotation=*/true);
+        check(cpstBindings.hasValue(),
+              "colorAdjust 的绑定" +
+                  (cpstBindings ? std::string()
+                                : "：" + cpstBindings.error().message()));
+        if (!cpstBindings) return 1;
+        recipe::Oq101FrameParameters cpstFrame = frame;
+        // alpha 帽的高度**不在这里写**：它来自本帧的分析，柱面那一步自己填。
+        // 源图高度仍然是两眼原图的高度——`ext_alpha_ratio` 是相对它算的。
+        cpstFrame.cpstSourceHeight = static_cast<std::int32_t>(kEyeSize);
+        check(cpstBindings.value()->setFrameParameters(cpstFrame).operator bool(),
+              "colorAdjust 的本帧参数");
+        for (const auto& attachment : cpstBindings.value()->attachments()) {
+            check(cpstSession.value()
+                      ->bindStage(attachment.stage, attachment.binding)
+                      .operator bool(),
+                  "挂上 colorAdjust 的 stage " +
+                      std::to_string(attachment.stage.value()));
+        }
+        for (const auto& eye : {std::make_pair(kMaster, master.value()),
+                                std::make_pair(kSlave, slave.value())}) {
+            CameraObservation observation;
+            observation.camera = eye.first;
+            observation.image = eye.second;
+            observation.presentationTime = presentation;
+            observation.duration = duration;
+            check(cpstSession.value()->submit(observation).operator bool(),
+                  "提交一路观测（colorAdjust）");
+        }
+        auto compensated = cpstSession.value()->tryReceive();
+        check(compensated.hasValue(),
+              "colorAdjust 跑出一帧" +
+                  (compensated ? std::string()
+                               : "：" + compensated.error().describe()));
+        if (compensated && compensated.value()) {
+            ResourceAccess& access = *machine.hostAccess();
+            auto view = access.mapRead(compensated.value()->output);
+            check(view.hasValue(), "读回补偿后的全景");
+            if (view) {
+                auto plane = view.value()->plane(0U);
+                check(plane.hasValue(), "取平面");
+                if (plane && baseline.size() ==
+                                 static_cast<std::size_t>(kPanoWidth) *
+                                     kPanoHeight * 4U) {
+                    std::size_t differing = 0;
+                    std::size_t index = 0;
+                    for (std::uint32_t y = 0; y < kPanoHeight; ++y) {
+                        const auto* row = reinterpret_cast<const std::uint16_t*>(
+                            plane.value().data + y * plane.value().rowStride);
+                        for (std::uint32_t x = 0; x < kPanoWidth * 4U; ++x) {
+                            if (row[x] != baseline[index]) ++differing;
+                            ++index;
+                        }
+                    }
+                    // **非空性守卫。** 补偿没接上（或者恒等）时这个数是 0，而
+                    // 上面每一条断言仍然全绿。
+                    check(differing != 0U,
+                          "带补偿的全景与不带补偿的不同（" +
+                              std::to_string(differing) + " / " +
+                              std::to_string(baseline.size()) + "）");
+                    std::printf("  颜色补偿改了 %zu / %zu 个半字\n", differing,
+                                baseline.size());
+                }
+            }
+        }
+        check(cpstSession.value()->finish().operator bool(),
+              "colorAdjust 的会话收尾");
+    }
+
+    // ---- 七、转码那条图：会话的形态 ----
     //
     // `transportClip` 要的正是"从解码开始、到编码结束"的那种会话，而会话的形态由
     // **计划的第一步与最后一步**决定。这一段验的就是那条计划编得出来、而且形态对。

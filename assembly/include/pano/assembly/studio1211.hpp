@@ -19,6 +19,19 @@
 
 namespace pano::assembly {
 
+// 这条配方登记的 provider 名字。
+//
+// 公开它们不是为了方便：`ExecutionPlan` 记的是名字，而宿主要按名字从**会话自己
+// 的**注册表里取那个每会话一个的实例（见 `oq101CompensationExchange`）。名字写在
+// 调用方那边就会有第二份说法，而两份分叉时取到的是 nullptr，报出来是"找不到该
+// 能力的 provider"——那句话指不出真正的原因。
+inline constexpr const char* kStudio1211HostKernels = "studio1211.host.kernels";
+inline constexpr const char* kStudio1211HostAi = "studio1211.host.ai";
+inline constexpr const char* kStudio1211HostModel = "studio1211.host.model";
+inline constexpr const char* kStudio1211GpuKernels = "studio1211.gpu.kernels";
+inline constexpr const char* kStudio1211NpuModel = "studio1211.npu.model";
+inline constexpr const char* kStudio1211CoreMlModel = "studio1211.coreml.model";
+
 struct Studio1211Assets {
     // 已提取的 DJI 1.2.11 资源根。配方的遮罩、remap 表与模型都从这里来。
     std::string resourceRoot;
