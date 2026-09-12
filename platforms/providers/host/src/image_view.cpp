@@ -1,5 +1,7 @@
 #include "pano/platforms/host/image_view.hpp"
 
+#include <cstring>
+
 namespace pano::platforms::host {
 namespace {
 
