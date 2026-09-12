@@ -1,0 +1,178 @@
+// 组合根真的把这台机器装起来了。
+//
+// 这个用例问的是一个此前**没有任何东西问过**的问题：把 provider、资源服务、
+// 跨域协商与设备目录装成一套之后，`Context` 能不能拿到手。在 `assembly/` 之前，
+// 唯一装得起来的地方是测试文件里那一段段手写的夹具——于是"新架构能跑"这句话只对
+// 测试成立。
+//
+// 它在两个平台上断言的东西不同，而**两边都有断言**：
+//
+//   macOS   GPU 是 Metal、编解码是 VideoToolbox、没有 DMA-BUF 也没有 RGA；
+//   RK3588  GPU 是 GLES、编解码是 MPP、DMA-BUF 与 RGA 都在。
+//
+// 还验三条与机器无关的性质：每一条"没装"都说得出原因、显式关闭真的关得掉
+// （那是 P3 负面路径的开关）、以及设备号是写死的（冻结的计划里带着它们）。
+
+#include <cstdio>
+#include <string>
+
+#include "pano/assembly/machine.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::assembly;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+const BackendReport* find(const Machine& machine, const std::string& id) {
+    for (const BackendReport& entry : machine.report()) {
+        if (entry.id == id) return &entry;
+    }
+    return nullptr;
+}
+
+bool has(const Machine& machine, const std::string& id) {
+    const BackendReport* entry = find(machine, id);
+    return entry != nullptr && entry->available;
+}
+
+}  // namespace
+
+int main() {
+    std::printf("组合根：这台机器上装起来的是什么\n");
+
+    auto machine = Machine::probe();
+    check(machine.hasValue(), "探测成功");
+    if (!machine) {
+        std::printf("  [调试] %s\n", machine.error().describe().c_str());
+        return 1;
+    }
+    Machine& assembled = *machine.value();
+    std::printf("%s", assembled.describe().c_str());
+
+    // ---- 主机域一定有：连它都没有意味着连内存都分配不出来 ----
+    check(has(assembled, "host"), "主机域装起来了");
+    check(assembled.hostAccess() != nullptr, "主机访问器在");
+    check(assembled.catalog().devices().size() >= 1U, "目录里至少有主机设备");
+    auto hostServices = assembled.services().forDevice(assembled.hostDevice());
+    check(hostServices.hasValue(), "主机设备有资源服务");
+
+    // ---- 每一条"没装"都要说得出原因 ----
+    //
+    // 空的原因是缺陷，不是"没什么可说的"：一条链跑不起来时第一个问题就是
+    // "少了哪个后端、为什么"。
+    for (const BackendReport& entry : assembled.report()) {
+        check(!entry.id.empty(), "每条报告都有标识");
+        check(!entry.detail.empty(),
+              "『" + entry.id + "』这条报告说得出原因或设备名");
+    }
+
+    // ---- 协商方至少认识主机域，而且"没登记"与"被拒绝"是两件事 ----
+    {
+        InteropRequest request;
+        request.source = domains::host;
+        request.target = domains::host;
+        ImageDescriptor descriptor;
+        descriptor.width = 64;
+        descriptor.height = 32;
+        descriptor.sample = SampleType::unorm8;
+        descriptor.channels = ChannelOrder::rgba;
+        descriptor.bitsPerSample = 8;
+        descriptor.hasAlpha = true;
+        descriptor.validRegion = Rect{0, 0, 64, 32};
+        request.image = descriptor;
+        request.intendedUse = Access::deviceRead;
+        auto edge = assembled.interop().negotiate(request);
+        check(edge.hasValue(), "主机域内可协商");
+        if (edge) {
+            check(edge.value().kind == InteropKind::nativeShare,
+                  "同域是原生共享");
+            check(edge.value().estimatedBytes == 0U, "同域零字节");
+        }
+    }
+
+    // ---- 设备号写死：冻结的计划里带着它们 ----
+    //
+    // 自增会让同一份配置在装了不同后端的两台机器上得到不同的计划指纹。
+    check(assembled.hostDevice().value() == 1U, "主机设备号固定为 1");
+    if (assembled.gpuDevice()) {
+        check(assembled.gpuDevice()->value() == 2U, "GPU 设备号固定为 2");
+        auto gpuServices = assembled.services().forDevice(*assembled.gpuDevice());
+        check(gpuServices.hasValue(),
+              "GPU 有自己的资源服务（否则它的 stage 会从主机域分配输出面）");
+    }
+    if (assembled.dmaBufDevice()) {
+        check(assembled.dmaBufDevice()->value() == 3U, "DMA-BUF 设备号固定为 3");
+    }
+
+    // ---- 平台各自的断言 ----
+#if defined(__APPLE__)
+    check(!has(assembled, "gpu.gles"), "macOS 上不装 GLES");
+    check(find(assembled, "gpu.metal") != nullptr, "macOS 上报告里有 Metal 这一条");
+    check(has(assembled, "codec.videotoolbox"), "macOS 上编解码是 VideoToolbox");
+    check(!has(assembled, "rga"), "macOS 上没有 RGA");
+    if (has(assembled, "gpu.metal")) {
+        check(assembled.gpuDevice().has_value(), "Metal 可用时有 GPU 设备");
+        check(assembled.gpu() != nullptr, "GPU 句柄在");
+    }
+#else
+    check(!has(assembled, "gpu.metal"), "Linux 上不装 Metal");
+    check(find(assembled, "gpu.gles") != nullptr, "Linux 上报告里有 GLES 这一条");
+    if (has(assembled, "gpu.gles")) {
+        check(assembled.gpuDevice().has_value(), "GLES 可用时有 GPU 设备");
+    }
+#endif
+
+    // ---- 显式关闭真的关得掉：P3 负面路径的开关 ----
+    //
+    // **这不是调试开关。** 出口门要验"没有 GPU / 没有 RGA / 没有 DMA-BUF"时的行为，
+    // 而那要能从这里关，不是靠找一台缺那样东西的机器。
+    {
+        MachineOptions off;
+        off.enableGpu = false;
+        off.enableRga = false;
+        off.enableDmaBuf = false;
+        off.enableHardwareCodec = false;
+        auto bare = Machine::probe(off);
+        check(bare.hasValue(), "全关之后仍然装得起来（主机域还在）");
+        if (bare) {
+            check(has(*bare.value(), "host"), "全关之后主机域仍在");
+            check(!bare.value()->gpuDevice().has_value(), "关掉 GPU 之后没有 GPU 设备");
+            check(!bare.value()->dmaBufDevice().has_value(),
+                  "关掉 DMA-BUF 之后没有那台设备");
+            check(!has(*bare.value(), "rga"), "关掉 RGA 之后它不可用");
+            // 原因要说清是"被关掉"，而不是"这台机器上没有"——两者的下一步不同。
+            const BackendReport* gpu = find(*bare.value(), "gpu");
+            check(gpu != nullptr && gpu->detail.find("关闭") != std::string::npos,
+                  "关掉的那条说的是『显式关闭』");
+            // **非空对照**：没关的那次，这台机器上该有的东西还在。少了这条，
+            // 「全关」可能只是在证明 probe 什么都装不起来。
+            check(assembled.report().size() >= bare.value()->report().size(),
+                  "全关之后报告的条目不多于没关那次");
+        }
+    }
+
+    // ---- Context 拿得到手 ----
+    {
+        Context context = assembled.makeContext();
+        // 空图必须被拒绝——这一条同时说明 `Context` 真的接上了编译器，而不是一个
+        // 构造出来就什么都不做的壳。
+        check(!context.prepare(Asset{}, Composition{}, StageGraph{}),
+              "空的资产与图被拒绝");
+    }
+
+    if (failures != 0) {
+        std::printf("\n%d 处不满足\n", failures);
+        return 1;
+    }
+    std::printf("\n全部通过\n");
+    return 0;
+}

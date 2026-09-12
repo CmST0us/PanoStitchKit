@@ -76,6 +76,9 @@ endif()
 add_subdirectory(modules)
 add_subdirectory(platforms)
 add_subdirectory(plugins)
+# 组合根。**必须在 platforms 与 plugins 之后**：它是唯一同时依赖两者的目标，
+# 也是唯一能把一条链真的装起来的地方。
+add_subdirectory(assembly)
 if(PANOSTITCHKIT_MODULES_ONLY)
     message(STATUS "PanoStitchKit: modules-only build (no legacy library, no CLI)")
     return()
