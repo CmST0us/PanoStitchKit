@@ -357,7 +357,12 @@ public:
         }
         AiPrepareKernelParameters params{};
         StageInputs inputs;
-        inputs.images = {seams[0], seams[1]};
+        // **顺序是 upper、lower，而 PanoRect 的输出是 [0]=lower/master、
+        // [1]=upper/slave。** 所以这里要换过来。AI 那条链的入口签名写着
+        // `(upper, lower)`（`ai_flow.hpp`），旧实现也是
+        // `processSourceSeamUnlocked(views.upper, views.lower)`。接反不会报错：
+        // 两只眼在融合里的角色互换，成片上表现为接缝一侧的内容来自另一只眼。
+        inputs.images = {seams[1], seams[0]};
         writeParameters(inputs, params);
         return inputs;
     }
@@ -430,7 +435,8 @@ public:
         }
 
         StageInputs inputs;
-        inputs.images = {seams[0],  seams[1], motion[0],
+        // 顺序与降采样那一步一致：upper 在前。见 `AiPrepareBinding` 里那一段。
+        inputs.images = {seams[1],  seams[0], motion[0],
                          motion[1], flows[0], flows[1]};
         writeParameters(inputs, params);
         return inputs;
