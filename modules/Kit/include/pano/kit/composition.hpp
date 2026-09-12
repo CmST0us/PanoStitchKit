@@ -6,6 +6,7 @@
 // 与数值要求：Main10 不会因为编码器不支持就变成 8-bit，高精度不会因为缺
 // 模型就退回普通配方。策略只选择实现，不放宽约束。
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -42,17 +43,51 @@ struct OutputIntent {
 
 // 数值承诺。三者是不同的承诺，不能用一个"高质量"枚举代替：
 //   reference   —— 固定算法版本、模型与资源摘要，在已验证环境中逐位复现；
-//   boundedError—— 在给定指标下的有界误差；
+//   boundedError—— 在**给定指标**下的有界误差；
 //   native      —— 平台原生计算，不承诺跨平台逐位一致。
+//
+// ## `boundedError` 必须带上界，否则它比 `native` 更糟
+//
+// 它一度只是枚举里的一个名字：选它什么也不承诺，而"有界误差"这个词让人以为有。
+// 现在它必须带一个 `ErrorEnvelope`，`validate()` 会要求——与 `reference` 必须带
+// profile 是同一条规矩。
+//
+// 阈值不是编出来的，来自 P0/P2 的实测（见 `docs/validation/behavior-baseline.md`
+// 第 4 节）：Linux 与 Apple 之间那七组补偿/接缝的差异**全部经由 `powf`/`expf`
+// 产生，每一处恰好 1 ulp**——107,074 次 `powf` 里 259 次不同，没有一处绕开 `pow`。
+// 所以默认上界就是那条已经量到的线：单样本 1 ulp、不同样本比例上界 0.3%
+// （259/107,074 ≈ 0.24%，留一点余量）。
+struct ErrorEnvelope {
+    // 单个样本允许差几个最后一位。1 表示"最多 1 ulp"。
+    std::uint32_t maxUnitsInLastPlace = 1;
+    // 允许有多大比例的样本出现差异。0.003 = 0.3%。
+    //
+    // **两个都要。** 只限 ulp 不限比例，一张处处差 1 ulp 的图也算合格；只限比例
+    // 不限 ulp，少数几个样本可以差任意多——而那正是"算错了一块"的样子。
+    double maxDifferingFraction = 0.003;
+
+    bool valid() const noexcept {
+        return maxUnitsInLastPlace != 0 && maxDifferingFraction > 0.0 &&
+            maxDifferingFraction <= 1.0;
+    }
+};
+
 struct NumericalPolicy {
     enum class Kind : std::uint8_t { reference, boundedError, native };
 
     Kind kind = Kind::native;
     // reference 时必填：它标识一组已验证的配置，而不是"尽量准"。
     std::string referenceProfile;
+    // boundedError 时必填。见 `ErrorEnvelope` 的抬头。
+    std::optional<ErrorEnvelope> envelope;
 
     bool valid() const noexcept {
-        return kind != Kind::reference || !referenceProfile.empty();
+        if (kind == Kind::reference) return !referenceProfile.empty();
+        if (kind == Kind::boundedError) {
+            return envelope.has_value() && envelope->valid();
+        }
+        // native 两样都不该带：带了说明调用方以为它有承诺。
+        return referenceProfile.empty() && !envelope.has_value();
     }
 };
 

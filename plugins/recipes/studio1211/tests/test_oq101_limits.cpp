@@ -10,7 +10,19 @@
 #include <cstdio>
 #include <string>
 
+#include <algorithm>
+#include <memory>
+
+#include "pano/platform/catalog.hpp"
+#include "pano/platforms/host/resource_access.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
+#include "pano/recipes/studio1211/ai_compute.hpp"
+#include "pano/recipes/studio1211/host_compute.hpp"
+#include "pano/recipes/studio1211/host_inference.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
+#include "pano/recipes/studio1211/oq101_graph.hpp"
+#include "pano/runtime/plan_compiler.hpp"
+#include "pano/testing/fake_providers.hpp"
 
 namespace {
 
@@ -179,6 +191,104 @@ int main() {
         check(recipe::resolveOq101Configuration(requirements, facts())
                   .operator bool(),
               "普通链接受不在高精度表里的全景宽度");
+    }
+
+    // ---- 声明的预算上限对得上实测的最坏情况 ----
+    //
+    // `deviceMemoryBudgetBytes` 是个**数字**，而数字最容易与它的来源分叉：改了几何
+    // 或加了一张中间面之后，声明的上限还在那儿，只是不再有 3.4 倍余量了。这一段
+    // 把链真的编一遍，量出 `reservedBytes()`，再核对两件事：
+    //
+    //   1. 最坏情况确实在上限之内（否则产品配置直接编不出计划）；
+    //   2. 余量确实还够（否则上限该重新定，而不是等某天恰好超了）。
+    {
+        constexpr pano::BackendDeviceID kHostDevice{20};
+        pano::DeviceCatalog catalog;
+        pano::DeviceDescriptor host;
+        host.physical = pano::PhysicalDeviceID{1};
+        host.backend = kHostDevice;
+        host.name = "Host CPU";
+        host.domains = {pano::domains::host};
+        check(catalog.add(host).hasValue(), "登记主机设备");
+
+        auto pool = pano::platforms::host::HostResourcePool::create();
+        auto access = std::make_shared<pano::platforms::host::HostResourceAccess>(pool);
+        pano::ProviderRegistry registry;
+        check(registry
+                  .add<pano::ComputeProviding>(
+                      "host.studio1211", kHostDevice,
+                      std::make_shared<recipe::Studio1211HostCompute>(access,
+                                                              pano::domains::host))
+                  .hasValue(),
+              "注册 host kernel");
+        check(registry
+                  .addPerSession<pano::ComputeProviding>(
+                      "host.studio1211.ai", kHostDevice,
+                      [access] {
+                          return std::make_shared<recipe::Studio1211AiCompute>(
+                              access, pano::domains::host);
+                      })
+                  .hasValue(),
+              "注册 AI kernel");
+        check(registry
+                  .add<pano::InferenceProviding>(
+                      "host.studio1211.model", kHostDevice,
+                      std::make_shared<recipe::Studio1211HostInference>(access,
+                                                                pano::domains::host))
+                  .hasValue(),
+              "注册模型");
+        const pano::CapabilityGraph capabilityGraph{catalog, registry};
+        pano::testing::FakeInterop interop;
+        pano::PlanCompiler compiler{catalog, capabilityGraph, interop};
+
+        const std::uint64_t ceiling = recipe::oq101Limits().deviceMemoryBudgetBytes;
+        std::uint64_t worst = 0;
+        // 三个高精度全景宽度就是产品实际会出的那三种；普通链也用它们量。
+        for (std::size_t width : recipe::oq101Limits().highPrecisionOutputWidths) {
+            recipe::Oq101Requirements requested;
+            requested.inputWidth = 3840U;
+            requested.inputHeight = 3840U;
+            requested.outputWidth = width;
+            requested.outputHeight = width / 2U;
+            requested.resourceRoot = "/tmp";
+            recipe::Oq101MetadataFacts facts;
+            facts.productSchema = "oq101";
+            facts.productName = "Osmo 360";
+            facts.sensorWidth = 3840U;
+            facts.sensorHeight = 3840U;
+            facts.hasCalibration = true;
+            facts.hasImuFrames = true;
+            facts.hasEisTiming = true;
+            auto resolved = recipe::resolveOq101Configuration(requested, facts);
+            check(resolved.hasValue(), "产品几何解析成功");
+            if (!resolved) continue;
+            for (bool colorAdjust : {false, true}) {
+                auto graph = recipe::buildOq101StageGraph(resolved.value().configuration,
+                                                  false, colorAdjust);
+                check(graph.hasValue(), "stage 图构造成功");
+                if (!graph) continue;
+                pano::ExecutionPolicy policy;
+                // **把上限当策略交进去**，而不是只在事后比一下：编译器会按它拒绝，
+                // 所以这一条同时验了"产品配置真的能在这个上限下编出计划"。
+                policy.memoryBudgetBytes = ceiling;
+                auto plan = compiler.compile(graph.value(), policy);
+                check(plan.hasValue(), "在声明的上限下编得出计划");
+                if (!plan) {
+                    std::printf("  [调试] %s\n",
+                                compiler.lastFailure().summary.c_str());
+                    continue;
+                }
+                worst = std::max(worst, plan.value().reservedBytes());
+            }
+        }
+        std::printf("  实测最坏预算：%.1f MiB，声明上限 %.0f MiB\n",
+                    worst / 1048576.0, ceiling / 1048576.0);
+        check(worst != 0U, "量到了非零的预算（非空性守卫）");
+        check(worst <= ceiling, "最坏情况在声明的上限之内");
+        // 余量至少 2 倍。低于这条说明上限该重新定，而不是等某天恰好超了。
+        check(worst * 2U <= ceiling, "余量至少两倍");
+        // 上界也要钉：上限比最坏情况大 10 倍以上就不再拦得住失控的计划。
+        check(worst * 10U >= ceiling, "上限没有大到失去意义");
     }
 
     if (failures != 0) {
