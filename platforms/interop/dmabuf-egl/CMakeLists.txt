@@ -13,6 +13,7 @@ add_library(pano_interop_dmabuf STATIC
     src/image.cpp
     src/resource_access.cpp
     src/resource_pool.cpp
+    src/domain_interop.cpp
 )
 add_library(Pano::InteropDmaBuf ALIAS pano_interop_dmabuf)
 
@@ -20,7 +21,7 @@ target_include_directories(pano_interop_dmabuf
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 # 资源池要 Contracts 的租约与图像描述——DMA-BUF 域是一个资源域，
 # 不只是一个分配器。
-target_link_libraries(pano_interop_dmabuf PUBLIC Pano::Core Pano::Contracts)
+target_link_libraries(pano_interop_dmabuf PUBLIC Pano::Core Pano::Contracts Pano::InteropNegotiator)
 target_compile_features(pano_interop_dmabuf PUBLIC cxx_std_20)
 set_target_properties(pano_interop_dmabuf PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)

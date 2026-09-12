@@ -26,12 +26,13 @@ add_library(pano_provider_gles STATIC
     src/resource_pool.cpp
     src/transfer.cpp
     src/gl_conformance.cpp
+    src/domain_interop.cpp
 )
 add_library(Pano::ProviderGles ALIAS pano_provider_gles)
 
 target_include_directories(pano_provider_gles
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(pano_provider_gles PUBLIC Pano::Core Pano::Contracts Pano::Platform Pano::InteropDmaBuf)
+target_link_libraries(pano_provider_gles PUBLIC Pano::Core Pano::Contracts Pano::Platform Pano::InteropDmaBuf Pano::InteropNegotiator)
 target_compile_features(pano_provider_gles PUBLIC cxx_std_20)
 set_target_properties(pano_provider_gles PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)

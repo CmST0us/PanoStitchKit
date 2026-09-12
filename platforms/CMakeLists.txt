@@ -9,6 +9,9 @@ add_subdirectory(providers/gles)
 # 编解码协议里与硬件无关的那一部分（解码输出队列）。MPP 与 VideoToolbox 的
 # 适配都建在它上面——同一套时序语义写两遍会慢慢分叉，而分叉处正好最难测。
 add_subdirectory(video)
+# 跨资源域连接的协商方。它不认识任何域的名字，所以不链接任何 provider——
+# 各域的 adapter 由各自的 provider 提供，由组合层登记。
+add_subdirectory(interop/negotiator)
 # DMA-BUF / EGL 互操作。它只描述布局与所有权，所以不链接 EGL，也能在任何平台
 # 编译——"这台机器不支持 DMA-BUF"是 provider 的 adapter 回答的问题，不是这里的。
 add_subdirectory(interop/dmabuf-egl)
