@@ -68,6 +68,8 @@ public:
         : access_(std::move(access)), domain_(domain) {}
 
     bool supports(const ComputeRequest& request) const override;
+    // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。
+    bool requiresPerSessionInstance() const noexcept override { return true; }
     Result<std::vector<ResourceLease>> submit(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const BufferSurface> buffers,

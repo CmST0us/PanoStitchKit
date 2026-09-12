@@ -37,13 +37,13 @@ Status Composition::validate() const {
 PanoramaSession::PanoramaSession(
     ClipID clip, Epoch epoch, std::vector<CameraID> cameras,
     std::shared_ptr<DeviceResourceServices> services, ExecutionPlan plan,
-    const ProviderRegistry& registry)
+    ProviderRegistry registry)
     : joiner_(clip, epoch, std::move(cameras)),
       coordinator_(clip, epoch),
       services_(std::move(services)),
       plan_(std::move(plan)),
-      executor_(plan_, registry, services_),
-      registry_(&registry) {
+      registry_(std::move(registry)),
+      executor_(plan_, registry_, services_) {
     // 计划的第一个 stage 是解码时，这个会话从**编码样本**开始。
     //
     // 在构造时定下来，不在每次 submit 时判：`PreparedComposition` 编译完计划
@@ -73,7 +73,7 @@ Status PanoramaSession::openEncoder(VideoEncoderRequest request) {
     }
     // 按**名字**取工厂，理由与解码那边、与执行器都相同。
     auto factory =
-        registry_->acquireNamed<VideoEncoderFactory>(encoderProvider_);
+        registry_.acquireNamed<VideoEncoderFactory>(encoderProvider_);
     if (!factory) return std::move(factory).error();
     auto encoder = factory.value()->open(request);
     if (!encoder) return std::move(encoder).error();
@@ -143,7 +143,7 @@ Status PanoramaSession::openDecoder(CameraID camera,
     // 按**名字**取工厂。计划选定的是哪一个实现，用的就必须是哪一个——
     // 理由与执行器那边相同。
     auto factory =
-        registry_->acquireNamed<VideoDecoderFactory>(decoderProvider_);
+        registry_.acquireNamed<VideoDecoderFactory>(decoderProvider_);
     if (!factory) return std::move(factory).error();
     // 这里**不再**先问一遍 supports()：`open()` 必须拒绝 supports() 拒绝的
     // 东西，那是 `VideoDecoderFactory` 的契约。多问一遍只会让同一个拒绝有两
@@ -403,10 +403,16 @@ Result<std::unique_ptr<PanoramaSession>> PreparedComposition::makeFrameSession(
     for (const CameraDescriptor& camera : asset_.rig().cameras()) {
         cameras.push_back(camera.id);
     }
+    // 每个会话一份注册表：其中带跨帧状态的 provider 是这个会话独有的实例。
+    //
+    // 这一步可能失败（工厂第二次造不出来、或者造出来是同一个实例），所以它在
+    // 这里而不是在会话构造函数里——构造函数没法返回可解释的失败。
+    auto sessionRegistry = registry_->instantiateForSession();
+    if (!sessionRegistry) return std::move(sessionRegistry).error();
     // 工厂成功即就绪。
-    return std::make_unique<PanoramaSession>(asset_.capture().clip, epoch,
-                                             std::move(cameras), services_,
-                                             plan_, *registry_);
+    return std::make_unique<PanoramaSession>(
+        asset_.capture().clip, epoch, std::move(cameras), services_, plan_,
+        std::move(sessionRegistry).value());
 }
 
 Context::Context(const DeviceCatalog& catalog, const ProviderRegistry& registry,

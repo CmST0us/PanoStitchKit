@@ -282,10 +282,15 @@ int main() {
 
     const DeviceCatalog catalog = makeCatalog();
     ProviderRegistry registry;
-    auto aiCompute =
-        std::make_shared<Studio1211AiCompute>(sharedAccess, domains::host);
-    check(registry.add<ComputeProviding>("host.studio1211.ai", kHostDevice,
-                                         aiCompute)
+    // AI kernel 带跨帧状态（时序历史、动态接缝约束），所以是**每会话一个**。
+    // 用 `add()` 注册它会被注册表拒绝——那正是它该做的。
+    check(registry
+              .addPerSession<ComputeProviding>(
+                  "host.studio1211.ai", kHostDevice,
+                  [sharedAccess] {
+                      return std::make_shared<Studio1211AiCompute>(
+                          sharedAccess, domains::host);
+                  })
               .operator bool(),
           "注册 AI 的三个 kernel");
     auto inference =

@@ -268,6 +268,15 @@ public:
     // **不要**退化成一个"差不多"的通用操作。
     virtual bool supports(const ComputeRequest& request) const = 0;
 
+    // 这个实现是否**必须每个会话一份**。
+    //
+    // 默认 false：多数 kernel 派发是无状态的，一份实例服务任意多条流。
+    // 返回 true 的是带跨帧状态的实现——时序历史、动态接缝约束、遮罩缓存。
+    // 两条流共用这样一个实例，两段历史会混在一起：**不报错**，只在某几帧上
+    // 表现成接缝跳一下。所以这件事不能只写在注释里，得让注册表能问出来
+    // （`ProviderRegistry::add` 会拒绝这样的实例，要求改用 `addPerSession`）。
+    virtual bool requiresPerSessionInstance() const noexcept { return false; }
+
     // 三组输入与输出的数量都必须与请求里声明的一致——provider 要自己核对，
     // 而不是相信调用方。数量对不上时返回错误，不要按较短的那个截断。
     // 返回已发布的只读租约，顺序与传入的写租约一一对应，理由同
@@ -311,6 +320,15 @@ public:
     // 这个模型在这组形状上是否真的能跑。缺权重、形状不支持、精度不满足都要
     // 如实拒绝——**不要**返回 true 然后在 submit 里退化成另一种精度。
     virtual bool supports(const InferenceRequest& request) const = 0;
+
+    // 这个实现是否**必须每个会话一份**。
+    //
+    // 默认 false：多数 kernel 派发是无状态的，一份实例服务任意多条流。
+    // 返回 true 的是带跨帧状态的实现——时序历史、动态接缝约束、遮罩缓存。
+    // 两条流共用这样一个实例，两段历史会混在一起：**不报错**，只在某几帧上
+    // 表现成接缝跳一下。所以这件事不能只写在注释里，得让注册表能问出来
+    // （`ProviderRegistry::add` 会拒绝这样的实例，要求改用 `addPerSession`）。
+    virtual bool requiresPerSessionInstance() const noexcept { return false; }
     // 返回已发布的只读租约，顺序与传入的写租约一一对应。
     virtual Result<std::vector<ResourceLease>> submit(
         const InferenceRequest& request, std::span<const ImageSurface> inputs,

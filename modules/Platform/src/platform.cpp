@@ -46,6 +46,36 @@ Status ProviderRegistry::addErased(ProviderRegistration registration) {
     return success();
 }
 
+Result<ProviderRegistry> ProviderRegistry::instantiateForSession() const {
+    ProviderRegistry session;
+    session.registrations_.reserve(registrations_.size());
+    for (const ProviderRegistration& registration : registrations_) {
+        if (registration.lifetime == ProviderLifetime::shared) {
+            session.registrations_.push_back(registration);
+            continue;
+        }
+        ProviderRegistration fresh = registration;
+        fresh.instance = registration.factory();
+        if (fresh.instance == nullptr) {
+            // 工厂第一次（注册时）成功过，这次失败说明它不是可重复调用的。
+            // 退化成共享那个样板实例就会把两个会话的状态混在一起，所以这里
+            // 让整个会话创建失败。
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "per-session 工厂第二次调用没造出实例")
+                .with("provider", registration.id);
+        }
+        if (fresh.instance == registration.instance) {
+            // 工厂每次返回同一个 shared_ptr——那它根本不是工厂。这种写法
+            // 编译得过、跑得过，只有画面会出错，所以必须在这里拦住。
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "per-session 工厂返回的是同一个实例")
+                .with("provider", registration.id);
+        }
+        session.registrations_.push_back(std::move(fresh));
+    }
+    return session;
+}
+
 Result<ProviderRegistration> ProviderRegistry::find(
     CapabilityID capability, BackendDeviceID device) const {
     for (const ProviderRegistration& registration : registrations_) {

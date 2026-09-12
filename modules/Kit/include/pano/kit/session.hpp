@@ -64,9 +64,16 @@ struct FrameResult {
 // 从其他线程调用。
 class PanoramaSession {
 public:
+    // 注册表**按值**传入：会话拥有它。
+    //
+    // 之前这里存的是 `const ProviderRegistry*`，于是所有会话共用同一份注册表，
+    // 也就共用其中每一个 provider 实例——包括带跨帧状态的那几个。现在
+    // `PreparedComposition::makeFrameSession()` 交进来的是
+    // `instantiateForSession()` 造的那一份：共享的照旧，每会话的是这个会话
+    // 自己的。
     PanoramaSession(ClipID clip, Epoch epoch, std::vector<CameraID> cameras,
                     std::shared_ptr<DeviceResourceServices> services,
-                    ExecutionPlan plan, const ProviderRegistry& registry);
+                    ExecutionPlan plan, ProviderRegistry registry);
 
     // 绑定一个 stage。**每个 stage 都必须绑定，否则 tryReceive 会失败。**
     //
@@ -151,12 +158,14 @@ private:
     SessionCoordinator coordinator_;
     std::shared_ptr<DeviceResourceServices> services_;
     ExecutionPlan plan_;
+    // **必须声明在 executor_ 之前**：执行器持有指向它的指针，而成员按声明顺序
+    // 构造。反过来写的话执行器会拿到一个还没构造完的注册表。
+    ProviderRegistry registry_;
     StageExecutor executor_;
     // 计划是不是从解码开始。构造时定下，之后不变。
     bool decodes_ = false;
     // 计划里那个解码 stage 选中的 provider 名。按名字取工厂，理由同执行器。
     std::string decoderProvider_;
-    const ProviderRegistry* registry_ = nullptr;
     // 每路相机一个解码器。
     std::map<CameraID, std::unique_ptr<VideoDecoding>> decoders_;
     // 每路已经宣告过的格式。**第一次 formatChanged 是初次宣告，不是变化**

@@ -383,12 +383,22 @@ int main() {
             return value;
         }();
         ProviderRegistry registry;
-        // 注册的是**同一个实例**：两步共用它的遮罩与时序历史。
-        std::shared_ptr<InferenceProviding> shared{
-            newInference.value().release()};
+        // **每会话一个**：它带遮罩与三帧特征历史，两条流共用会把两段历史混在
+        // 一起。同一个会话内的两步仍然共用一个实例——那是必须的，遮罩就来自
+        // 上一步——注册表按会话隔离，不按 stage 隔离。
         check(registry
-                  .add<InferenceProviding>("host.highprecision", kHostDevice,
-                                           shared)
+                  .addPerSession<InferenceProviding>(
+                      "host.highprecision", kHostDevice,
+                      [&] {
+                          auto made = HighPrecisionInference::create(
+                              modelRoot.string(), kWidth, kHeight,
+                              CoreMlComputeUnits::all,
+                              CoreMlComputeUnits::cpuAndGpu, sharedAccess,
+                              domains::host);
+                          return made ? std::shared_ptr<InferenceProviding>{
+                                            made.value().release()}
+                                      : std::shared_ptr<InferenceProviding>{};
+                      })
                   .operator bool(),
               "注册 HighPrecision 的两个模型");
         const CapabilityGraph capabilityGraph{catalog, registry};
