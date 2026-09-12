@@ -56,6 +56,8 @@ struct Options {
     bool colorAdjust = true;
     bool requireHardwareEncoder = true;
     bool overwrite = false;
+    // 允许经由主机内存连接两个域。**默认允许**，理由见 run() 里那段。
+    bool allowHostTransfer = true;
     std::uint32_t bitrate = 60'000'000U;
     std::size_t outputWidth = 0;
     std::size_t outputHeight = 0;
@@ -73,6 +75,7 @@ void usage() {
         "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
         "  --allow-software     允许软件编码器（默认要求硬件）\n"
         "  --overwrite          覆盖已存在的输出\n"
+        "  --deny-host-transfer 不允许经由主机内存连接两个域（见下）\n"
         "  --bitrate BPS        平均码率，默认 60000000\n"
         "  --output WxH         输出全景尺寸，默认由元数据推\n"
         "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
@@ -107,6 +110,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.requireHardwareEncoder = false;
         } else if (argument == "--overwrite") {
             options.overwrite = true;
+        } else if (argument == "--deny-host-transfer") {
+            options.allowHostTransfer = false;
         } else if (argument == "--bitrate") {
             options.bitrate = static_cast<std::uint32_t>(
                 std::strtoul(next().c_str(), nullptr, 10));
@@ -267,10 +272,44 @@ Status run(const Options& options) {
         Rect{0, 0, outputFormat.width, outputFormat.height};
     outputFormat.color = slaveStream.color;
     composition.output.format = outputFormat;
+    // **经由主机内存的连接默认允许，而它有代价。**
+    //
+    // 现在还没有 GPU 上的 P010 转换（两个 GPU 池都不分配半平面面），所以转码那条
+    // 图的第一步落在 host 上，而 PanoRect 落在 GLES 上——两者之间只有"经主机"
+    // 这一条路。禁掉它的后果不是慢一点，是**计划根本编不出来**：板子上实测报的
+    // 就是"相邻 stage 之间没有合法的资源连接 [sourceDomain=host]
+    // [targetDomain=gles]"。
+    //
+    // 所以这里默认允许，并把每一条这样的连接**逐条打出来**——代价要看得见，
+    // 而不是藏在一个默认值里。`--deny-host-transfer` 留着，用来确认"哪一步还缺
+    // 设备侧实现"。
+    composition.execution.allowHostTransfer = options.allowHostTransfer;
 
     Context context = machine.makeContext();
     auto prepared = context.prepare(asset, composition, graph.value());
     if (!prepared) return Status{std::move(prepared).error()};
+    // 计划落在哪儿、哪几条边经过主机：**导出前就说清楚**。
+    std::printf("计划：\n");
+    for (const PlannedStage& planned : prepared.value().plan().stages()) {
+        std::printf("  %-28s %-34s device=%u domain=%s%s\n",
+                    planned.name.c_str(), planned.provider.c_str(),
+                    planned.device.value(),
+                    std::string{planned.domain.name()}.c_str(),
+                    planned.accelerated ? "" : "（软件替代）");
+    }
+    std::uint64_t hostBytes = 0;
+    for (const PlannedTransfer& transfer : prepared.value().plan().transfers()) {
+        if (transfer.kind != InteropKind::hostTransfer) continue;
+        hostBytes += transfer.bytes;
+        std::printf("  经主机的连接：stage %u → %u，每帧 %llu 字节\n",
+                    transfer.from.value(), transfer.to.value(),
+                    static_cast<unsigned long long>(transfer.bytes));
+    }
+    if (hostBytes != 0U) {
+        std::printf("  经主机搬运合计：每帧 %llu 字节\n",
+                    static_cast<unsigned long long>(hostBytes));
+    }
+
     auto session = prepared.value().makeFrameSession();
     if (!session) return Status{std::move(session).error()};
     if (!session.value()->decodesInput() || !session.value()->encodesOutput()) {
