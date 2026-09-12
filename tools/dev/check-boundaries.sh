@@ -21,12 +21,13 @@ rules:
   no-dji-runtime          产品源码与静态库不依赖 DJI Studio 的真实二进制
   no-vendor-headers       中立模块不包含供应商 / 图形 / codec 头
   install-closure         安装清单不含研究、harness 或原始素材
+  platform-stub-parity    Metal provider 的条件编译两半定义同一组入口
 USAGE
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --all) rules="no-dji-runtime no-vendor-headers no-core-quaternion install-closure" ;;
+        --all) rules="no-dji-runtime no-vendor-headers no-core-quaternion install-closure platform-stub-parity" ;;
         --rule) shift; rules="$rules $1" ;;
         --build-dir) shift; build_dir="$1" ;;
         -h|--help) usage; exit 0 ;;
@@ -133,12 +134,60 @@ rule_install_closure() {
     report install-closure PASS "安装清单只含产品制品"
 }
 
+rule_platform_stub_parity() {
+    # Metal provider 在**所有平台**都编译（配方用目标切分而不是 #ifdef），所以它
+    # 每个 `#if defined(__APPLE__)` 的两半必须定义**同一组**入口。只在 Apple 那半
+    # 实现一条新入口，在 macOS 上一切正常，到板子上才链不起来——2026-09-12 因此
+    # 废掉一整轮板子验证（`encodeGlobalRotationInto`）。
+    #
+    # 判据很直接：头文件里声明的每一个函数名，在对应的 .cpp 里必须在 `#if
+    # defined(__APPLE__)` 与 `#else` 两半各出现一次定义。名字比签名好用——签名换行
+    # 的方式在两半里不同，而漏掉一条入口时名字一定只出现一次。
+    missing=$(cd "$root" && python3 - <<'PYCHECK'
+import pathlib
+import re
+
+root = pathlib.Path('.')
+problems = []
+for header in sorted(root.glob('platforms/providers/metal/include/pano/platforms/metal/**/*.hpp')):
+    source = root / 'platforms/providers/metal/src' / header.relative_to(
+        'platforms/providers/metal/include/pano/platforms/metal').with_suffix('.cpp')
+    if not source.exists():
+        continue
+    text = source.read_text()
+    if '#if defined(__APPLE__)' not in text:
+        continue
+    apple = text.index('#if defined(__APPLE__)')
+    other = text.index('\n#else', apple)
+    end = text.index('\n#endif', other)
+    halves = (text[apple:other], text[other:end])
+    declared = re.findall(r'^(?:Status|Result<[^>]*>|void|bool)\s+(\w+)\(',
+                          header.read_text(), re.M)
+    for name in sorted(set(declared)):
+        # 只看在 Apple 那半真的有定义的入口：纯数据入口（着色器源码之类）不在
+        # 条件编译里。
+        if re.search(r'\b' + name + r'\s*\(', halves[0]) is None:
+            continue
+        if re.search(r'\b' + name + r'\s*\(', halves[1]) is None:
+            problems.append(f'{source}: {name} 只有 Apple 那一半有定义')
+print('\n'.join(problems))
+PYCHECK
+)
+    if [ -n "$missing" ]; then
+        report platform-stub-parity FAIL "Metal provider 的条件编译两半不对称"
+        echo "$missing" | sed 's/^/    /'
+        return 0
+    fi
+    report platform-stub-parity PASS "Metal provider 的每条入口两半都有定义"
+}
+
 for rule in $rules; do
     case "$rule" in
         no-dji-runtime)   rule_no_dji_runtime ;;
         no-vendor-headers) rule_no_vendor_headers ;;
         no-core-quaternion) rule_no_core_quaternion_in_dji_paths ;;
         install-closure)  rule_install_closure ;;
+        platform-stub-parity) rule_platform_stub_parity ;;
         *) echo "unknown rule: $rule" >&2; exit 2 ;;
     esac
 done
