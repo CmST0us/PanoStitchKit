@@ -161,6 +161,22 @@ struct PanoRectKernelParameters {
     std::uint32_t masterRowEnd = 0;
     std::uint32_t slaveRowBegin = 0;
     std::uint32_t slaveRowEnd = 0;
+
+    // **全幅光栅的高度与这条带子的首行。**
+    //
+    // 产品只消费全景中央的一条带（`seamHeight` 行），而那条带的投影坐标必须按
+    // **全幅**高度算。把输出面的高度当全幅会把整个球压进那几百行——**不报错**，
+    // 出来的 seam 里有图，只是整幅被竖向压扁了，接到柱面上之后中央一条是黑的、
+    // 两个半球也对不上。旧实现传的是 `seam_width / 2` 与 `seam_first_row`
+    // （`oq101_main10_stitcher.cpp` 的 `render_views`），而这两个数在新的参数块里
+    // **一度根本不存在**：三个适配都写着 `firstRow = 0; rowCount = outputHeight`。
+    // 真素材上第一次跑就是这个样子。
+    //
+    // 0 表示"这条带就是全幅"（`panoramaHeight = outputHeight`、`firstRow = 0`），
+    // 也就是单元用例里那种整幅小光栅。给了非零值时必须满足
+    // `firstRow + outputHeight <= panoramaHeight`。
+    std::uint32_t panoramaHeight = 0;
+    std::uint32_t firstRow = 0;
 };
 
 // `studio1211.cylinder` 的 kernel 名。

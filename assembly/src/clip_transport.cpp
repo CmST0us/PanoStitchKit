@@ -250,6 +250,10 @@ Result<ClipTransportReport> transportClip(
     std::vector<std::int32_t> audioIndices;
     for (const osv::OpaqueStreamInfo& stream : info.opaqueStreams) {
         if (stream.mediaKind != osv::MediaKind::audio) continue;
+        // **截断导出不带音轨。** 音频包在容器里排在视频之后，只搬前几帧就一个都
+        // 读不到；而声明了却一个包都没有的轨道是坏文件，封装器如实拒绝
+        // （"声明的 AAC 音轨没有 packet"）。那条拒绝是对的——是这里不该声明它。
+        if (options.maxFramePairs != 0U) continue;
         audioStreams.push_back(stream);
         audioIndices.push_back(stream.streamIndex);
     }

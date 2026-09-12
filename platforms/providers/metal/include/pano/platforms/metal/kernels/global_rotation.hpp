@@ -39,6 +39,14 @@ inline constexpr const char* kGlobalRotationFragment =
 // 注册 AIR 并建好渲染管线。重复调用是幂等的。
 Status prepareGlobalRotation(MetalContext& context, std::span<const std::byte> air);
 
+// 用 provider **内建**的那一份 AIR 注册并建管线。产品路径用这一条：调用方手里
+// 没有 AIR，而那份 AIR 是这个 kernel 自己的东西（构建期从两份 `.air.ll` 汇成
+// metallib 再嵌进来，见 provider 的 CMakeLists）。
+//
+// 重复调用幂等。构建时没有 Metal 离线工具（air-as / metallib）时如实返回
+// unsupported——那时只有上面那条"调用方自己给 AIR"可用。
+Status prepareGlobalRotation(MetalContext& context);
+
 // 校验用 contracts 里那一份，见文件头的 using。
 using pano::validateGlobalRotation;
 

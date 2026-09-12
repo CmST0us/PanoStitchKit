@@ -31,6 +31,12 @@ constexpr const char* kCoreMlModel = kStudio1211CoreMlModel;
 
 }  // namespace
 
+bool studio1211EyeRolesSwapped(std::string_view productSchema) noexcept {
+    // 只有 oq102 是交换的。认不出的 schema 当作不交换——那一条由
+    // `validateOq101Facts` 先拦住，这里不再替它判断一次。
+    return productSchema == "oq102";
+}
+
 Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     const std::shared_ptr<ResourceAccess>& hostAccess = machine.hostAccess();
     if (hostAccess == nullptr) {

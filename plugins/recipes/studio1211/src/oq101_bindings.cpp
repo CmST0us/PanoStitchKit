@@ -301,6 +301,13 @@ public:
             static_cast<std::uint32_t>(state_->configuration.seamWidth);
         params.outputHeight =
             static_cast<std::uint32_t>(state_->configuration.seamHeight);
+        // **这一步只渲染全景中央的一条带。** 全幅高度是 `seamWidth / 2`
+        // （2:1 的等距柱状），首行是 `seamFirstRow`。少了这两个数，整个球会被压进
+        // seamHeight 行——见 `PanoRectKernelParameters::panoramaHeight`。
+        params.panoramaHeight =
+            static_cast<std::uint32_t>(state_->configuration.seamWidth / 2U);
+        params.firstRow =
+            static_cast<std::uint32_t>(state_->configuration.seamFirstRow);
         params.meshWidth =
             static_cast<std::uint32_t>(state_->configuration.meshWidth);
         params.meshHeight =

@@ -25,7 +25,10 @@
 // 映射性，而那正是这一层要隐藏的东西。
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
+#include <utility>
+#include <vector>
 
 #include "pano/contracts/buffer.hpp"
 #include "pano/contracts/image.hpp"
@@ -81,6 +84,69 @@ private:
     DeviceResourceServices* targetServices_ = nullptr;
     ResourceAccess* targetAccess_ = nullptr;
     BackendDeviceID target_{};
+};
+
+// 把一张**已发布**的面搬进另一台设备的域。
+//
+// ## 它为什么必须存在
+//
+// 计划编译会算出"这条边要经主机"，把它记进 `ExecutionPlan::transfers()` 并计入
+// 预算——但在此之前**没有谁真的搬**。执行器把上一步的输出原样递给下一步的绑定，
+// 于是 GPU 适配如实拒绝（"输入图像无效或不在 Metal 资源域上"），而那条拒绝是对的：
+// 适配层不该偷偷做跨域搬运。结果是**混合域的计划从来跑不起来**，而产品的计划恰恰
+// 是混合域的：P010 转换与 AI 那四步在 host，PanoRect 与 Cylinder 在 GPU。
+//
+// 这件事一直没显形，因为链路用例全是单域的：`recipe.studio1211.oq101_chain` 整条
+// 在 host，两个 GPU 用例各自只跑一步。第一次跑真素材才撞上。
+//
+// ## 三条路径，代价不同
+//
+//   同域        原样返回，不复制。
+//   host → 设备 一次上传（`uploadFromHost`）。
+//   设备 → host 一次回读（`copyToHost`）。
+//   设备 → 设备 两步，经主机。**没有原生共享那条**：谁能与谁原生共享由
+//               `ResourceInterop` 回答，而那是编译期的判断，不该在这里第二次做。
+//
+// 搬了多少字节记在 `movedBytes()` 里：跨域的代价是这条链最大的单项开销，
+// 看不见它就没法决定下一个该把哪一步搬上设备。
+class DomainTransfer {
+public:
+    // `services` 必须活得比它久——执行器持有两者，所以这一条在那里是成立的。
+    static Result<DomainTransfer> create(const DeviceServicesSet& services,
+                                         BackendDeviceID hostDevice);
+
+    // 登记"这个域由这台设备服务"。
+    //
+    // **面只带域，不带设备号**（`ResourceLease::domain()`），而回读要用源那台设备的
+    // 映射口。这张表的唯一正确来源是**计划**：里面每个 stage 都带着 (device, domain)
+    // 一对，执行器逐条填进来。在这里去猜（比如"拿第一台登记了 access 的设备"）会把
+    // 一块 GPU 内存当主机内存读，而那不报错。
+    Status mapDomain(ResourceDomainID domain, BackendDeviceID device);
+
+    Result<ImageSurface> image(const ImageSurface& source,
+                               BackendDeviceID targetDevice,
+                               ResourceDomainID targetDomain);
+    Result<BufferSurface> buffer(const BufferSurface& source,
+                                 BackendDeviceID targetDevice,
+                                 ResourceDomainID targetDomain);
+
+    std::uint64_t movedBytes() const noexcept { return movedBytes_; }
+    void resetCounters() noexcept { movedBytes_ = 0; }
+
+private:
+    DomainTransfer(const DeviceServicesSet& services, BackendDeviceID hostDevice)
+        : services_(&services), hostDevice_(hostDevice) {}
+
+    // 先落到主机域的一张面。设备 → 设备那条走两次。
+    Result<ImageSurface> toHost(const ImageSurface& source);
+
+    // 源那台设备的映射口。登记过才有。
+    Result<ResourceAccess*> accessForDomain(ResourceDomainID domain) const;
+
+    const DeviceServicesSet* services_ = nullptr;
+    BackendDeviceID hostDevice_{};
+    std::vector<std::pair<ResourceDomainID, BackendDeviceID>> domains_;
+    std::uint64_t movedBytes_ = 0;
 };
 
 }  // namespace pano

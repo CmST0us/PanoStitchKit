@@ -24,6 +24,45 @@ add_library(pano_provider_metal STATIC
 )
 add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
 
+# 全局旋转那条着色器是**预编译 AIR**，不是运行时编译的源码串。
+#
+# 另外三个 kernel 的 MSL 就写在各自的 .cpp 里，编译发生在运行时；这一条不行——
+# 它的常量是从 DJI Studio 抽出来的 AIR 里**按位型**取的（`uintBitsToFloat`），
+# 而重写成 MSL 源码会让那些常量经过一次十进制往返。所以这里在构建期把那两份
+# `.air.ll` 汇成 metallib 再嵌成一个头文件，运行时 provider 自己注册它。
+#
+# AIR 源码是**已提取的素材**（数据，不是 DJI 的编译产物），现在还住在旧树的
+# `src/metal/` 下；旧库退场时它们跟着这个 provider 走。
+#
+# 只在 Apple 上生成：`air-as` 与 `metallib` 是 Xcode 的工具。非 Apple 那一半用
+# 桩，两半的入口由 `check-boundaries.sh --rule platform-stub-parity` 核对。
+if(APPLE AND PSK_METAL_TOOLS_FOUND)
+    set(PSK_METAL_PROVIDER_AIR_HEADER
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation_metallib.hpp")
+    set(PSK_METAL_PROVIDER_METALLIB
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation.metallib")
+    set(PSK_METAL_PROVIDER_AIR_SOURCES
+        "${PROJECT_SOURCE_DIR}/src/metal/global_rotation_vertex.air.ll"
+        "${PROJECT_SOURCE_DIR}/src/metal/global_rotation_fragment.air.ll")
+    add_custom_command(OUTPUT "${PSK_METAL_PROVIDER_AIR_HEADER}"
+        BYPRODUCTS "${PSK_METAL_PROVIDER_METALLIB}"
+        COMMAND "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/scripts/build_global_rotation_air.py"
+            "${PSK_METAL_PROVIDER_METALLIB}"
+            --header "${PSK_METAL_PROVIDER_AIR_HEADER}"
+            --air-as "${PSK_air-as_EXECUTABLE}"
+            --metallib "${PSK_metallib_EXECUTABLE}"
+        DEPENDS "${PROJECT_SOURCE_DIR}/scripts/build_global_rotation_air.py"
+                ${PSK_METAL_PROVIDER_AIR_SOURCES}
+        COMMENT "Building the Metal provider's embedded global rotation AIR"
+        VERBATIM)
+    target_sources(pano_provider_metal PRIVATE "${PSK_METAL_PROVIDER_AIR_HEADER}")
+    target_include_directories(pano_provider_metal
+        PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(pano_provider_metal
+        PRIVATE PANO_METAL_EMBEDDED_GLOBAL_ROTATION_AIR=1)
+endif()
+
 target_include_directories(pano_provider_metal
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_provider_metal PUBLIC Pano::Core Pano::Contracts Pano::Platform Pano::InteropNegotiator)

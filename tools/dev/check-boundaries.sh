@@ -149,6 +149,46 @@ import re
 
 root = pathlib.Path('.')
 problems = []
+
+def halves(text):
+    # 文件里每一个 __APPLE__ 块的两半，拼起来返回。
+    #
+    # 要数嵌套，也要允许多个块：两半里面还会有别的条件编译（内建 AIR 那一段就
+    # 是），而同一个文件里可以有好几个 __APPLE__ 块（context.cpp 有三个，其中两个
+    # 没有 else）。取第一个 else 会把上半截断，于是本来两边都有的入口被报成只有
+    # 一边——这条规则自己就栽过一次。
+    lines = text.splitlines(keepends=True)
+    appleParts = []
+    otherParts = []
+    index = 0
+    while index < len(lines):
+        if not lines[index].startswith('#if defined(__APPLE__)'):
+            index += 1
+            continue
+        depth = 0
+        middle = None
+        finish = None
+        for cursor in range(index, len(lines)):
+            line = lines[cursor]
+            if line.startswith('#if'):
+                depth += 1
+            elif line.startswith('#else') and depth == 1:
+                middle = cursor
+            elif line.startswith('#endif'):
+                depth -= 1
+                if depth == 0:
+                    finish = cursor
+                    break
+        if finish is None:
+            return None
+        if middle is None:
+            appleParts.append(''.join(lines[index:finish]))
+        else:
+            appleParts.append(''.join(lines[index:middle]))
+            otherParts.append(''.join(lines[middle:finish]))
+        index = finish + 1
+    return ''.join(appleParts), ''.join(otherParts)
+
 for header in sorted(root.glob('platforms/providers/metal/include/pano/platforms/metal/**/*.hpp')):
     source = root / 'platforms/providers/metal/src' / header.relative_to(
         'platforms/providers/metal/include/pano/platforms/metal').with_suffix('.cpp')
@@ -157,18 +197,21 @@ for header in sorted(root.glob('platforms/providers/metal/include/pano/platforms
     text = source.read_text()
     if '#if defined(__APPLE__)' not in text:
         continue
-    apple = text.index('#if defined(__APPLE__)')
-    other = text.index('\n#else', apple)
-    end = text.index('\n#endif', other)
-    halves = (text[apple:other], text[other:end])
+    split = halves(text)
+    if split is None:
+        problems.append(f'{source}: 条件编译块没有配对的 #endif')
+        continue
+    apple, other = split
+    if not other:
+        # 整个文件只有"Apple 才编译"的片段，没有两半可比。
+        continue
     declared = re.findall(r'^(?:Status|Result<[^>]*>|void|bool)\s+(\w+)\(',
                           header.read_text(), re.M)
     for name in sorted(set(declared)):
-        # 只看在 Apple 那半真的有定义的入口：纯数据入口（着色器源码之类）不在
-        # 条件编译里。
-        if re.search(r'\b' + name + r'\s*\(', halves[0]) is None:
+        # 只看在 Apple 那半真的有定义的入口：纯数据入口不在条件编译里。
+        if re.search(r'\b' + name + r'\s*\(', apple) is None:
             continue
-        if re.search(r'\b' + name + r'\s*\(', halves[1]) is None:
+        if re.search(r'\b' + name + r'\s*\(', other) is None:
             problems.append(f'{source}: {name} 只有 Apple 那一半有定义')
 print('\n'.join(problems))
 PYCHECK

@@ -527,9 +527,21 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(
         images[3].descriptor().color.transfer == ColorSpec::Transfer::sRgb);
     if (!masks) return std::move(masks).error();
 
-    auto rendered = renderPanoRectCpuMeshBgra8(
-        mesh, masks.value(), params.outputWidth, params.outputHeight,
-        master.value(), slave.value());
+    // **按全幅的坐标渲染那一条带。** 见 `PanoRectKernelParameters::panoramaHeight`：
+    // 把输出面的高度当全幅会把整个球压进这几百行。
+    const std::uint32_t panoramaHeight =
+        params.panoramaHeight != 0U ? params.panoramaHeight : params.outputHeight;
+    if (static_cast<std::uint64_t>(params.firstRow) + params.outputHeight >
+        panoramaHeight) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 的带子越出全幅光栅")
+            .with("firstRow", std::to_string(params.firstRow))
+            .with("rows", std::to_string(params.outputHeight))
+            .with("panoramaHeight", std::to_string(panoramaHeight));
+    }
+    auto rendered = renderPanoRectCpuMeshBgra8Rows(
+        mesh, masks.value(), params.outputWidth, panoramaHeight, params.firstRow,
+        params.outputHeight, master.value(), slave.value());
     if (!rendered) return std::move(rendered).error();
 
     // **顺序在这里显式写出来。** outputs 按 camera 序号：[0]=master/lower、

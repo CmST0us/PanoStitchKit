@@ -13,6 +13,7 @@
 // `addPerSession`；`ProviderRegistry::add` 会拒绝它们，而那正是想要的。
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "pano/assembly/machine.hpp"
@@ -31,6 +32,17 @@ inline constexpr const char* kStudio1211HostModel = "studio1211.host.model";
 inline constexpr const char* kStudio1211GpuKernels = "studio1211.gpu.kernels";
 inline constexpr const char* kStudio1211NpuModel = "studio1211.npu.model";
 inline constexpr const char* kStudio1211CoreMlModel = "studio1211.coreml.model";
+
+// oq102（Osmo 360 II）的两路**几何角色是交换的**。
+//
+// 容器里的 camera00 标着 master、camera01 标着 slave，而 oq102 上在几何上恰好相反：
+// 旧实现在每一个调用点各写一遍 `metadata.product_schema == "oq102" ? slave : master`
+// ——PanoRect、Cylinder、补偿分析、逐帧几何，十几处。少写一处不会报错，只会让那一步
+// 的两只眼换位（成片上是一个半球上下颠倒）。
+//
+// 所以这件事在这里说一次：调用方按它决定"哪一路码流喂哪个 CameraID"，之后整条链
+// 的角色就一致了——遮罩、网格与 kernel 的输入顺序都不必再各自判断一次。
+bool studio1211EyeRolesSwapped(std::string_view productSchema) noexcept;
 
 struct Studio1211Assets {
     // 已提取的 DJI 1.2.11 资源根。配方的遮罩、remap 表与模型都从这里来。

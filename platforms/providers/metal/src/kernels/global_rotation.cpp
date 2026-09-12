@@ -1,5 +1,10 @@
 #include "pano/platforms/metal/kernels/global_rotation.hpp"
 
+// 内建的那一份 AIR。构建期由 provider 自己的 custom command 生成，见 CMakeLists。
+#if defined(PANO_METAL_EMBEDDED_GLOBAL_ROTATION_AIR)
+#include "psk_global_rotation_metallib.hpp"
+#endif
+
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -210,6 +215,20 @@ Status encodeGlobalRotationInto(MetalContext& context,
 
 // 输出纹理从 cache 里拿的那一版。便利入口与对照用例用它；流水线里用上面那条，
 // 把输出留在执行器给的那块面上。
+Status prepareGlobalRotation(MetalContext& context) {
+#if defined(PANO_METAL_EMBEDDED_GLOBAL_ROTATION_AIR)
+    return prepareGlobalRotation(
+        context,
+        std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(psk_global_rotation_metallib),
+            sizeof(psk_global_rotation_metallib)});
+#else
+    (void)context;
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这份构建没有内建全局旋转的 AIR（缺 Metal 离线工具）");
+#endif
+}
+
 Result<void*> encodeGlobalRotation(MetalContext& context,
                                    MetalResourceCache& cache, void* inputTexture,
                                    std::size_t inputWidth,
@@ -278,6 +297,11 @@ Status encodeGlobalRotationInto(MetalContext&, MetalResourceCache&, void*, void*
                                 std::size_t, std::size_t,
                                 const GlobalRotation3&, std::size_t,
                                 std::size_t) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
+Status prepareGlobalRotation(MetalContext&) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");
 }

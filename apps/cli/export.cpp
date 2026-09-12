@@ -33,6 +33,7 @@
 #include "pano/assembly/studio1211_bindings.hpp"
 #include "pano/assembly/studio1211_geometry.hpp"
 #include "pano/cameras/dji/video_metadata.hpp"
+#include "pano/core/half.hpp"
 #include "pano/containers/osv/demuxer.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
@@ -54,6 +55,12 @@ struct Options {
     std::string resourceRoot;
     std::string rknnModel;
     bool colorAdjust = true;
+    // 关掉 Cylinder 之后那一步全局旋转。**诊断用**：它是产品链的一部分，关掉
+    // 之后成片没有增稳与朝向修正。
+    bool globalRotation = true;
+    // 只用 host：把整条链压到主机域上。**诊断用**——它是功能基线，用来把
+    // "算错了"与"GPU 那一侧算得不一样"分开。
+    bool hostOnly = false;
     bool requireHardwareEncoder = true;
     bool overwrite = false;
     // 允许经由主机内存连接两个域。**默认允许**，理由见 run() 里那段。
@@ -63,6 +70,100 @@ struct Options {
     std::size_t outputHeight = 0;
     std::size_t seamWidth = 0;
     std::size_t framePairs = 0;
+    // 把每一步收到的输入落成 PPM（只第 0 帧）。空串表示不落。
+    std::string dumpDirectory;
+};
+
+// —— 诊断：把每一步收到的输入落成 PPM ——
+//
+// 新链第一次跑真素材时，"哪一步开始不对"只能靠看中间产物。执行器不交出中间面，
+// 但**绑定看得见**：它每帧回答"这一步的输入是哪几张面"。所以这里把绑定包一层，
+// 在它给出输入之后原样抄一份下来。
+//
+// 只认 8 位四通道与 RGBA16Float 两种；别的（P010、流场）跳过并说明。PPM 是故意
+// 选的：不需要任何库，而这是诊断而不是产品输出。
+class DumpingBinding : public pano::StageBinding {
+public:
+    DumpingBinding(std::shared_ptr<pano::StageBinding> inner, std::string label,
+                   std::string directory,
+                   std::shared_ptr<pano::ResourceAccess> access)
+        : inner_(std::move(inner)),
+          label_(std::move(label)),
+          directory_(std::move(directory)),
+          access_(std::move(access)) {}
+
+    pano::Result<pano::StageInputs> bind(const pano::FrameSet& frames,
+                                         const pano::StageOutputs& produced) override {
+        auto inputs = inner_->bind(frames, produced);
+        if (!inputs) return inputs;
+        if (frames.id().sequence != 0U) return inputs;
+        std::size_t index = 0;
+        for (const pano::ImageSurface& image : inputs.value().images) {
+            dump(image, index++);
+        }
+        return inputs;
+    }
+
+private:
+    void dump(const pano::ImageSurface& image, std::size_t index) {
+        if (!image.valid()) return;
+        const pano::ImageDescriptor& descriptor = image.descriptor();
+        // 只有主机域的面能直接映射读；别的域这里不搬（搬要上下文，而这是诊断）。
+        if (image.domain() != pano::domains::host) return;
+        const bool rgba16f = descriptor.sample == pano::SampleType::float16;
+        const bool eightBit = descriptor.sample == pano::SampleType::unorm8;
+        if (!rgba16f && !eightBit) return;
+        auto view = access_->mapRead(image);
+        if (!view) return;
+        auto plane = view.value()->plane(0U);
+        if (!plane) return;
+        // 大图按整数步长抽样，落一张不超过 1200 宽的缩略图。
+        const std::uint32_t step =
+            descriptor.width > 1200U ? (descriptor.width + 1199U) / 1200U : 1U;
+        const std::uint32_t outWidth = descriptor.width / step;
+        const std::uint32_t outHeight = descriptor.height / step;
+        const std::string path = directory_ + "/" + label_ + "-" +
+            std::to_string(index) + "-" + std::to_string(descriptor.width) + "x" +
+            std::to_string(descriptor.height) + ".ppm";
+        std::FILE* file = std::fopen(path.c_str(), "wb");
+        if (file == nullptr) return;
+        std::fprintf(file, "P6\n%u %u\n255\n", outWidth, outHeight);
+        const bool bgr = descriptor.channels == pano::ChannelOrder::bgra;
+        std::vector<std::uint8_t> row(static_cast<std::size_t>(outWidth) * 3U);
+        for (std::uint32_t y = 0; y < outHeight; ++y) {
+            const std::uint8_t* source =
+                plane.value().data + static_cast<std::size_t>(y) * step *
+                                         plane.value().rowStride;
+            for (std::uint32_t x = 0; x < outWidth; ++x) {
+                for (unsigned channel = 0; channel < 3U; ++channel) {
+                    const unsigned taken = bgr ? 2U - channel : channel;
+                    std::uint8_t value = 0;
+                    if (eightBit) {
+                        value = source[(x * step) * 4U + taken];
+                    } else {
+                        std::uint16_t bits = 0;
+                        std::memcpy(&bits,
+                                    source + ((x * step) * 4U + taken) * 2U,
+                                    sizeof(bits));
+                        const float sample = pano::decodeBinary16(bits);
+                        const float clamped = sample < 0.0F ? 0.0F
+                            : sample > 1.0F                 ? 1.0F
+                                                            : sample;
+                        value = static_cast<std::uint8_t>(clamped * 255.0F + 0.5F);
+                    }
+                    row[x * 3U + channel] = value;
+                }
+            }
+            std::fwrite(row.data(), 1U, row.size(), file);
+        }
+        std::fclose(file);
+        std::printf("  dump %s\n", path.c_str());
+    }
+
+    std::shared_ptr<pano::StageBinding> inner_;
+    std::string label_;
+    std::string directory_;
+    std::shared_ptr<pano::ResourceAccess> access_;
 };
 
 void usage() {
@@ -73,13 +174,16 @@ void usage() {
         "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
         "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
         "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
+        "  --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n"
+        "  --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n"
         "  --allow-software     允许软件编码器（默认要求硬件）\n"
         "  --overwrite          覆盖已存在的输出\n"
         "  --deny-host-transfer 不允许经由主机内存连接两个域（见下）\n"
         "  --bitrate BPS        平均码率，默认 60000000\n"
         "  --output WxH         输出全景尺寸，默认由元数据推\n"
         "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
-        "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n");
+        "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n"
+        "  --dump-inputs DIR    把第 0 帧每一步的输入落成 PPM（诊断用）\n");
 }
 
 bool parseSize(const std::string& text, std::size_t& width,
@@ -106,6 +210,10 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.rknnModel = next();
         } else if (argument == "--no-color-adjust") {
             options.colorAdjust = false;
+        } else if (argument == "--no-global-rotation") {
+            options.globalRotation = false;
+        } else if (argument == "--host-only") {
+            options.hostOnly = true;
         } else if (argument == "--allow-software") {
             options.requireHardwareEncoder = false;
         } else if (argument == "--overwrite") {
@@ -120,6 +228,8 @@ Result<Options> parseOptions(int argc, char** argv) {
                 return makeError(domain::runtime, ErrorCode::invalidArgument,
                                  "--output 要写成 WxH");
             }
+        } else if (argument == "--dump-inputs") {
+            options.dumpDirectory = next();
         } else if (argument == "--frames") {
             options.framePairs = std::strtoull(next().c_str(), nullptr, 10);
         } else if (argument == "--seam-width") {
@@ -201,8 +311,14 @@ Status run(const Options& options) {
     auto demuxer = osv::Demuxer::open(options.input);
     if (!demuxer) return Status{std::move(demuxer).error()};
     const osv::DemuxInfo& info = demuxer.value()->info();
-    const osv::CameraStreamInfo& slaveStream = info.cameraStreams[0];
-    const osv::CameraStreamInfo& masterStream = info.cameraStreams[1];
+    // **两路码流与几何角色的对应关系由 schema 定**，见
+    // `studio1211EyeRolesSwapped`：oq102 上容器的 camera00 在几何上是 slave。
+    // 弄反不会报错，只会让一个半球上下颠倒——真素材上第一次跑就是这个样子。
+    const bool swapEyes = studio1211EyeRolesSwapped(metadata.value().productSchema);
+    const osv::CameraStreamInfo& slaveStream =
+        info.cameraStreams[swapEyes ? 1U : 0U];
+    const osv::CameraStreamInfo& masterStream =
+        info.cameraStreams[swapEyes ? 0U : 1U];
 
     // ---- 二、几何 ----
     recipe::Oq101Requirements requested;
@@ -223,6 +339,7 @@ Status run(const Options& options) {
 
     // ---- 三、机器与 provider ----
     MachineOptions machineOptions;
+    machineOptions.enableGpu = !options.hostOnly;
     auto probed = Machine::probe(machineOptions);
     if (!probed) return Status{std::move(probed).error()};
     Machine& machine = *probed.value();
@@ -236,7 +353,7 @@ Status run(const Options& options) {
     // 解码与编码都在会话里：这是产品那条形态，`transportClip` 要的也是它。
     graphOptions.transcode = true;
     graphOptions.colorAdjust = options.colorAdjust;
-    graphOptions.globalRotation = true;
+    graphOptions.globalRotation = options.globalRotation;
     auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
@@ -293,7 +410,7 @@ Status run(const Options& options) {
     for (const PlannedStage& planned : prepared.value().plan().stages()) {
         std::printf("  %-28s %-34s device=%u domain=%s%s\n",
                     planned.name.c_str(), planned.provider.c_str(),
-                    planned.device.value(),
+                    static_cast<unsigned>(planned.device.value()),
                     std::string{planned.domain.name()}.c_str(),
                     planned.accelerated ? "" : "（软件替代）");
     }
@@ -374,7 +491,7 @@ Status run(const Options& options) {
 
     auto bindings = recipe::Oq101Bindings::create(
         configuration, resources.value(), options.colorAdjust,
-        /*transcode=*/true, /*globalRotation=*/true);
+        /*transcode=*/true, options.globalRotation);
     if (!bindings) return Status{std::move(bindings).error()};
     recipe::Oq101FrameParameters frame;
     // 四个行区间来自本帧的网格（几何驱动已接上），这里写一份合法的占位——
@@ -389,8 +506,21 @@ Status run(const Options& options) {
     frame.cpstSourceHeight = static_cast<std::int32_t>(configuration.inputHeight);
     if (Status ok = bindings.value()->setFrameParameters(frame); !ok) return ok;
     for (const auto& attachment : bindings.value()->attachments()) {
+        std::shared_ptr<StageBinding> binding = attachment.binding;
+        if (!options.dumpDirectory.empty()) {
+            // 名字用计划里那一步的名字：dump 出来的文件要能对上计划。
+            std::string label = "stage" + std::to_string(attachment.stage.value());
+            for (const PlannedStage& planned : prepared.value().plan().stages()) {
+                if (planned.stage != attachment.stage) continue;
+                label += "-" + planned.provider;
+                break;
+            }
+            binding = std::make_shared<DumpingBinding>(
+                std::move(binding), std::move(label), options.dumpDirectory,
+                machine.hostAccess());
+        }
         if (Status ok = session.value()->bindStage(attachment.stage,
-                                                  attachment.binding);
+                                                  std::move(binding));
             !ok) {
             return ok;
         }
@@ -403,8 +533,9 @@ Status run(const Options& options) {
     transport.width = composition.output.width;
     transport.height = composition.output.height;
     transport.color = slaveStream.color;
-    transport.masterCamera = kMaster;
-    transport.slaveCamera = kSlave;
+    // 搬运按容器的 camera00/01 分派，所以这里也要按 schema 对调。
+    transport.masterCamera = swapEyes ? kSlave : kMaster;
+    transport.slaveCamera = swapEyes ? kMaster : kSlave;
     transport.maxFramePairs = options.framePairs;
     auto report = transportClip(*demuxer.value(), *session.value(), transport);
     if (!report) return Status{std::move(report).error()};

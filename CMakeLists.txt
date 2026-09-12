@@ -72,6 +72,9 @@ include(cmake/Rockchip.cmake)
 if(APPLE)
     enable_language(OBJCXX)
 endif()
+# Metal 的离线工具同理：provider 在构建期要用它们，而它们的探测原先写在
+# platforms 之后才 include 的 cmake/MacOS.cmake 里。
+include(cmake/MetalTools.cmake)
 
 add_subdirectory(modules)
 add_subdirectory(platforms)
