@@ -27,6 +27,7 @@ add_library(pano_provider_gles STATIC
     src/transfer.cpp
     src/gl_conformance.cpp
     src/domain_interop.cpp
+    src/device_services.cpp
 )
 add_library(Pano::ProviderGles ALIAS pano_provider_gles)
 

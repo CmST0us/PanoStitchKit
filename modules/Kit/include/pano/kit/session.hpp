@@ -72,8 +72,8 @@ public:
     // `instantiateForSession()` 造的那一份：共享的照旧，每会话的是这个会话
     // 自己的。
     PanoramaSession(ClipID clip, Epoch epoch, std::vector<CameraID> cameras,
-                    std::shared_ptr<DeviceResourceServices> services,
-                    ExecutionPlan plan, ProviderRegistry registry);
+                    DeviceServicesSet services, ExecutionPlan plan,
+                    ProviderRegistry registry);
 
     // 绑定一个 stage。**每个 stage 都必须绑定，否则 tryReceive 会失败。**
     //
@@ -156,7 +156,7 @@ public:
 private:
     FrameJoiner joiner_;
     SessionCoordinator coordinator_;
-    std::shared_ptr<DeviceResourceServices> services_;
+    DeviceServicesSet services_;
     ExecutionPlan plan_;
     // **必须声明在 executor_ 之前**：执行器持有指向它的指针，而成员按声明顺序
     // 构造。反过来写的话执行器会拿到一个还没构造完的注册表。
@@ -195,8 +195,7 @@ private:
 class PreparedComposition {
 public:
     PreparedComposition(Asset asset, Composition composition,
-                        ExecutionPlan plan,
-                        std::shared_ptr<DeviceResourceServices> services,
+                        ExecutionPlan plan, DeviceServicesSet services,
                         const ProviderRegistry& registry);
 
     const ExecutionPlan& plan() const noexcept { return plan_; }
@@ -209,16 +208,24 @@ private:
     Asset asset_;
     Composition composition_;
     ExecutionPlan plan_;
-    std::shared_ptr<DeviceResourceServices> services_;
+    DeviceServicesSet services_;
     const ProviderRegistry* registry_;
 };
 
 // 明确创建的设备资源域，不是进程全局单例。
 class Context {
 public:
+    // 每台设备一份资源服务。GPU 的 stage 要从它自己域里的分配器取输出面，
+    // 见 `DeviceServicesSet` 的抬头。
     Context(const DeviceCatalog& catalog, const ProviderRegistry& registry,
-            ResourceInterop& interop,
-            std::shared_ptr<DeviceResourceServices> services);
+            ResourceInterop& interop, DeviceServicesSet services);
+
+    // 单设备的简写。计划里的每个 stage 都必须落在这台设备上。
+    Context(const DeviceCatalog& catalog, const ProviderRegistry& registry,
+            ResourceInterop& interop, BackendDeviceID device,
+            std::shared_ptr<DeviceResourceServices> services)
+        : Context(catalog, registry, interop,
+                  DeviceServicesSet{device, std::move(services)}) {}
 
     // 六步计划编译在这里发生。失败时给出可解释的诊断，而不是一个空指针。
     Result<PreparedComposition> prepare(const Asset& asset,
@@ -232,7 +239,7 @@ public:
 private:
     CapabilityGraph graph_;
     PlanCompiler compiler_;
-    std::shared_ptr<DeviceResourceServices> services_;
+    DeviceServicesSet services_;
     // 执行期要按**名字**取用 provider，所以注册表必须活到会话结束。
     // 能力图只回答"谁在哪儿提供了什么"，拿不到实例。
     const ProviderRegistry* registry_;

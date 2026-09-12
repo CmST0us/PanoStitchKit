@@ -88,7 +88,7 @@ Result<WarpedPair> renderRemapViews(const platforms::host::ImageSpan& master,
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "两眼的尺寸与 remap 表记录的不一致");
     }
-    const std::size_t channels = platforms::host::bytesPerPixel(
+    const std::size_t channels = pano::bytesPerPixel(
         master.descriptor.sample, master.descriptor.channels);
     if (master.descriptor.sample != SampleType::unorm8 || channels == 0U ||
         channels > 4U) {
@@ -377,7 +377,7 @@ Result<platforms::host::ImageBuffer> blendRemap(
     if (Status valid = validateBlend(remap, blend); !valid) {
         return std::move(valid).error();
     }
-    const std::size_t channels = platforms::host::bytesPerPixel(
+    const std::size_t channels = pano::bytesPerPixel(
         master.descriptor.sample, master.descriptor.channels);
     if (master.descriptor.sample != SampleType::unorm8 || channels == 0U ||
         channels > 4U) {

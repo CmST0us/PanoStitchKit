@@ -1,0 +1,321 @@
+// 每个 stage 的输出面来自**它自己那台设备**的分配器。
+//
+// 在此之前执行器只有一份 `DeviceResourceServices`，于是所有 stage 的输出都从同
+// 一个域里分配。一个 Metal 或 GLES 的 stage 因此拿到的是主机内存的租约——
+// provider 只能拒绝，**新链上不存在能跑的 GPU 路径**，而这一点一直看不出来：
+// 在此之前只有主机域有 `ResourceAllocator` 的真实实现，一台设备的计划里"按设备
+// 取分配器"与"只有一个分配器"完全等价。
+//
+// 这里的计划是手搭的，不是编译出来的：要证明的是执行器按 `PlannedStage::device`
+// 取分配器，而 `PlanCompiler` 选设备那一段有它自己的用例。
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "pano/runtime/stage_executor.hpp"
+#include "pano/testing/fake_providers.hpp"
+
+namespace {
+
+using namespace pano;
+using pano::testing::FakeDeviceServices;
+using pano::testing::FakeResourcePool;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+constexpr BackendDeviceID kHostDevice{10};
+constexpr BackendDeviceID kGpuDevice{11};
+constexpr BackendDeviceID kUnservicedDevice{12};
+constexpr ResourceDomainID kHostDomain{"test.host"};
+constexpr ResourceDomainID kGpuDomain{"test.gpu"};
+constexpr StageID kFirst{1};
+constexpr StageID kSecond{2};
+
+ImageDescriptor rgba8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 8;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+// 记下每次拿到的输出面在哪个域。它不算像素——这个用例问的不是"算得对不对"，
+// 而是"这张面是从哪个分配器出来的"。
+class RecordingCompute : public ComputeProviding {
+public:
+    bool supports(const ComputeRequest& request) const override {
+        return request.kernel == "test.record";
+    }
+    Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest&, std::span<const ImageSurface>,
+        std::span<const BufferSurface>, std::span<const std::byte>,
+        std::span<WritableLease> outputs) override {
+        std::vector<ResourceLease> published;
+        published.reserve(outputs.size());
+        for (WritableLease& output : outputs) {
+            domains.push_back(output.descriptor().domain);
+            auto lease = std::move(output).publish(immediateCompletion());
+            if (!lease) return std::move(lease).error();
+            published.push_back(std::move(lease).value());
+        }
+        return published;
+    }
+
+    std::vector<ResourceDomainID> domains;
+};
+
+// 不需要任何输入：这个用例问的是输出从哪儿来。
+class EmptyBinding : public StageBinding {
+public:
+    Result<StageInputs> bind(const FrameSet&, const StageOutputs&) override {
+        return StageInputs{};
+    }
+};
+
+PlannedStage recordStage(StageID stage, const char* name,
+                         const std::string& provider, BackendDeviceID device,
+                         ResourceDomainID domain) {
+    PlannedStage planned;
+    planned.stage = stage;
+    planned.name = name;
+    planned.capability = capabilities::computeProviding;
+    planned.provider = provider;
+    planned.device = device;
+    planned.domain = domain;
+    planned.output = rgba8(8, 4);
+    planned.outputCount = 1;
+    ComputeRequest probe;
+    probe.kernel = "test.record";
+    probe.output = planned.output;
+    probe.imageInputCount = 0;
+    planned.computeProbe = probe;
+    return planned;
+}
+
+struct Fixture {
+    std::shared_ptr<FakeResourcePool> hostPool = FakeResourcePool::make(
+        kHostDomain, Access::deviceRead | Access::deviceWrite);
+    std::shared_ptr<FakeResourcePool> gpuPool = FakeResourcePool::make(
+        kGpuDomain, Access::deviceRead | Access::deviceWrite);
+    std::shared_ptr<FakeDeviceServices> hostServices =
+        std::make_shared<FakeDeviceServices>(hostPool, 0U, 4U);
+    std::shared_ptr<FakeDeviceServices> gpuServices =
+        std::make_shared<FakeDeviceServices>(gpuPool, 0U, 4U);
+    std::shared_ptr<RecordingCompute> onHost =
+        std::make_shared<RecordingCompute>();
+    std::shared_ptr<RecordingCompute> onGpu =
+        std::make_shared<RecordingCompute>();
+    ProviderRegistry registry;
+
+    Fixture() {
+        (void)registry.add<ComputeProviding>("test.host.compute", kHostDevice,
+                                             onHost);
+        (void)registry.add<ComputeProviding>("test.gpu.compute", kGpuDevice,
+                                             onGpu);
+    }
+
+    DeviceServicesSet bothDevices() const {
+        DeviceServicesSet services;
+        (void)services.add(kHostDevice, hostServices);
+        (void)services.add(kGpuDevice, gpuServices);
+        return services;
+    }
+
+    // 同样两台设备，但**先登记 GPU**，于是主设备是 GPU。
+    //
+    // 这个顺序不是装饰：验"任何一台丢失都算丢失"时，丢的必须是**非**主设备，
+    // 而且它要出现在计划的后面一步——否则只问主设备的那种写法照样会失败（第一
+    // 步就分配不出来），断言分不出是哪种原因。
+    DeviceServicesSet gpuFirst() const {
+        DeviceServicesSet services;
+        (void)services.add(kGpuDevice, gpuServices);
+        (void)services.add(kHostDevice, hostServices);
+        return services;
+    }
+};
+
+ExecutionPlan twoDevicePlan() {
+    return ExecutionPlan{
+        {recordStage(kFirst, "gpu step", "test.gpu.compute", kGpuDevice,
+                     kGpuDomain),
+         recordStage(kSecond, "host step", "test.host.compute", kHostDevice,
+                     kHostDomain)},
+        {},
+        0U};
+}
+
+Status bindAll(StageExecutor& executor) {
+    for (StageID stage : {kFirst, kSecond}) {
+        if (Status ok = executor.bindStage(stage, std::make_shared<EmptyBinding>());
+            !ok) {
+            return ok;
+        }
+    }
+    return success();
+}
+
+// 两台设备的计划里，每一步的输出来自它自己那台设备。
+void testEachStageAllocatesFromItsOwnDevice() {
+    Fixture fixture;
+    const ExecutionPlan plan = twoDevicePlan();
+    StageExecutor executor{plan, fixture.registry, fixture.bothDevices()};
+    check(bindAll(executor).hasValue(), "两步都绑上了");
+
+    const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+    auto outputs = executor.run(frames);
+    check(outputs.hasValue(), "两台设备的计划跑通了");
+    if (!outputs) {
+        std::printf("  [调试] %s\n", outputs.error().describe().c_str());
+        return;
+    }
+    check(executor.dispatchCount() == 2U, "两步都派发了");
+
+    // GPU 那一步拿到的是 GPU 域的面。**这是整个改动的要点**：之前它拿到的是
+    // 主机域的面，而 GPU provider 对那样的租约只能拒绝。
+    check(fixture.onGpu->domains.size() == 1U, "GPU 那一步只跑了一次");
+    if (fixture.onGpu->domains.size() == 1U) {
+        check(fixture.onGpu->domains[0] == kGpuDomain,
+              "GPU 那一步的输出面在 GPU 域");
+    }
+    // 对照：主机那一步仍然在主机域。少了这条，把所有输出都从 GPU 域分配也能
+    // 让上面那条通过，而那同样是错的——只是错在另一边。
+    check(fixture.onHost->domains.size() == 1U, "主机那一步只跑了一次");
+    if (fixture.onHost->domains.size() == 1U) {
+        check(fixture.onHost->domains[0] == kHostDomain,
+              "主机那一步的输出面在主机域");
+    }
+    // 最后一步的输出交出去时也还在它自己的域里。
+    check(outputs.value().size() == 1U, "交出最后一步的一张面");
+    if (outputs.value().size() == 1U) {
+        check(outputs.value()[0].domain() == kHostDomain,
+              "交出去的面在最后一步的域里");
+    }
+}
+
+// 计划里的设备没有登记服务时，如实失败——**不是**退回到第一台。
+//
+// 退回会让一个 GPU stage 悄悄拿到主机内存的输出面，而那只表现为 provider 拒绝
+// 或者画面不对，不表现为"少登记了一台设备"。
+void testMissingDeviceServicesIsExplained() {
+    Fixture fixture;
+    const ExecutionPlan plan{
+        {recordStage(kFirst, "unserviced step", "test.gpu.compute",
+                     kUnservicedDevice, kGpuDomain)},
+        {},
+        0U};
+    // provider 按名字解析，所以注册在哪台设备上不影响这一条；这里要验的是
+    // **分配器**按设备取不到。
+    StageExecutor executor{plan, fixture.registry, fixture.bothDevices()};
+    check(executor.bindStage(kFirst, std::make_shared<EmptyBinding>()).hasValue(),
+          "绑上了那一步");
+    const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+    auto outputs = executor.run(frames);
+    check(!outputs, "没登记服务的设备上的 stage 被拒绝");
+    if (!outputs) {
+        check(outputs.error().code() == ErrorCode::unsupported,
+              "失败是 unsupported");
+        // 诊断要说出是哪一步——只说"某台设备没服务"还得靠人去猜。
+        const std::string described = outputs.error().describe();
+        check(described.find("unserviced step") != std::string::npos,
+              "诊断里有 stage 名");
+    }
+    check(fixture.onGpu->domains.empty(), "那一步没有被派发");
+}
+
+// 任何一台设备丢失都算丢失。
+//
+// 之前只问主设备的 `deviceLost()`。第二台设备掉了的时候，计划照样开跑，然后在
+// 那一步失败——而"掉了一块 GPU"和"某个 kernel 拒绝了一次请求"在诊断里是两件
+// 完全不同的事。
+void testAnyLostDeviceStopsTheRun() {
+    Fixture fixture;
+    const ExecutionPlan plan = twoDevicePlan();
+    // 主设备是 GPU，计划的第一步也在 GPU 上；丢的是主机——**非**主设备，
+    // 而且是第二步。见 `gpuFirst()` 的注释。
+    StageExecutor executor{plan, fixture.registry, fixture.gpuFirst()};
+    check(bindAll(executor).hasValue(), "两步都绑上了");
+    fixture.hostServices->loseDevice();
+
+    const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+    auto outputs = executor.run(frames);
+    check(!outputs, "非主设备丢失时也不开跑");
+    if (!outputs) {
+        check(outputs.error().code() == ErrorCode::deviceLost,
+              "失败是 deviceLost");
+    }
+    check(fixture.onHost->domains.empty() && fixture.onGpu->domains.empty(),
+          "一步也没派发");
+}
+
+// 一台设备都没登记时如实失败，而不是在第一次分配时才空指针。
+void testEmptyServicesSetIsRefused() {
+    Fixture fixture;
+    const ExecutionPlan plan = twoDevicePlan();
+    StageExecutor executor{plan, fixture.registry, DeviceServicesSet{}};
+    check(bindAll(executor).hasValue(), "两步都绑上了");
+    const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+    auto outputs = executor.run(frames);
+    check(!outputs, "空的服务集被拒绝");
+    if (!outputs) {
+        check(outputs.error().code() == ErrorCode::notReady,
+              "失败是 notReady");
+    }
+}
+
+// 同一台设备登记两份服务被拒绝：那多半是组合层写重了，而"用哪一份"没有正确答案。
+void testDuplicateDeviceIsRejected() {
+    Fixture fixture;
+    DeviceServicesSet services;
+    check(services.add(kHostDevice, fixture.hostServices).hasValue(),
+          "第一份登记成功");
+    check(!services.add(kHostDevice, fixture.gpuServices),
+          "同一台设备的第二份被拒绝");
+    check(services.size() == 1U, "被拒绝的那份没有进去");
+    // 对照：另一台设备可以登记。否则上面那条可能只是在证明 add() 坏了。
+    check(services.add(kGpuDevice, fixture.gpuServices).hasValue(),
+          "另一台设备登记成功");
+    check(services.size() == 2U, "两台设备都在");
+}
+
+// 单设备的简写与显式登记一台设备完全等价。
+void testSingleDeviceShorthandMatchesExplicitSet() {
+    Fixture fixture;
+    const DeviceServicesSet shorthand{kHostDevice, fixture.hostServices};
+    check(shorthand.size() == 1U, "简写登记了一台设备");
+    auto found = shorthand.forDevice(kHostDevice);
+    check(found.hasValue(), "简写登记的设备能取到");
+    // 简写**不**等于"所有设备都用这一份"：别的设备取不到。
+    check(!shorthand.forDevice(kGpuDevice),
+          "简写不会把这一份发给别的设备");
+}
+
+}  // namespace
+
+int main() {
+    std::printf("每个 stage 的输出来自它自己那台设备\n");
+    testEachStageAllocatesFromItsOwnDevice();
+    testMissingDeviceServicesIsExplained();
+    testAnyLostDeviceStopsTheRun();
+    testEmptyServicesSetIsRefused();
+    testDuplicateDeviceIsRejected();
+    testSingleDeviceShorthandMatchesExplicitSet();
+
+    if (failures != 0) {
+        std::printf("%d 条断言失败\n", failures);
+        return 1;
+    }
+    std::printf("全部通过\n");
+    return 0;
+}

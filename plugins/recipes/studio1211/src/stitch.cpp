@@ -15,7 +15,7 @@ Result<platforms::host::ImageBuffer> copySpan(
     auto allocated = platforms::host::ImageBuffer::allocate(image.descriptor);
     if (!allocated) return std::move(allocated).error();
     platforms::host::ImageBuffer output = std::move(allocated).value();
-    const std::size_t rowBytes = platforms::host::bytesPerPixel(
+    const std::size_t rowBytes = pano::bytesPerPixel(
                                      image.descriptor.sample,
                                      image.descriptor.channels) *
                                  image.descriptor.width;
@@ -66,7 +66,7 @@ Result<platforms::host::ImageBuffer> composePanoramaFromSeam(
     if (!allocated) return std::move(allocated).error();
     platforms::host::ImageBuffer output = std::move(allocated).value();
     const std::size_t rowBytes =
-        platforms::host::bytesPerPixel(upper.descriptor.sample,
+        pano::bytesPerPixel(upper.descriptor.sample,
                                        upper.descriptor.channels) *
         upper.descriptor.width;
     for (std::size_t y = 0; y < upper.descriptor.height; ++y) {

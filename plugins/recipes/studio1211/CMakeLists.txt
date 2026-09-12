@@ -147,7 +147,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 
     add_executable(pano_test_recipe_gles_compute tests/test_gles_compute.cpp)
     target_link_libraries(pano_test_recipe_gles_compute
-        PRIVATE Pano::RecipeStudio1211Gles Pano::HostProvider)
+        PRIVATE Pano::RecipeStudio1211Gles Pano::HostProvider Pano::Runtime)
     set_target_properties(pano_test_recipe_gles_compute PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME recipe.studio1211.gles_compute
@@ -168,7 +168,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 
     add_executable(pano_test_recipe_metal_compute tests/test_metal_compute.cpp)
     target_link_libraries(pano_test_recipe_metal_compute
-        PRIVATE Pano::RecipeStudio1211Metal Pano::HostProvider)
+        PRIVATE Pano::RecipeStudio1211Metal Pano::HostProvider Pano::Runtime)
     set_target_properties(pano_test_recipe_metal_compute PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME recipe.studio1211.metal_compute

@@ -36,8 +36,7 @@ Status Composition::validate() const {
 
 PanoramaSession::PanoramaSession(
     ClipID clip, Epoch epoch, std::vector<CameraID> cameras,
-    std::shared_ptr<DeviceResourceServices> services, ExecutionPlan plan,
-    ProviderRegistry registry)
+    DeviceServicesSet services, ExecutionPlan plan, ProviderRegistry registry)
     : joiner_(clip, epoch, std::move(cameras)),
       coordinator_(clip, epoch),
       services_(std::move(services)),
@@ -245,7 +244,7 @@ Status PanoramaSession::submit(CameraObservation observation) {
                          "终态会话不可复用；新片段或 seek 需要新的会话")
             .with("state", std::string{describe(coordinator_.state())});
     }
-    if (services_->deviceLost()) {
+    if (services_.anyDeviceLost()) {
         return makeError(domain::kit, ErrorCode::deviceLost,
                          "设备已丢失，会话必须终止");
     }
@@ -366,7 +365,7 @@ Status PanoramaSession::finish() {
             if (!received.value()) break;
         }
     }
-    Status drained = services_->executor().drain();
+    Status drained = services_.drainAll();
     if (!drained) return drained;
     return coordinator_.finishDrain();
 }
@@ -375,8 +374,8 @@ Status PanoramaSession::cancel() {
     Status requested = coordinator_.cancel();
     if (!requested) return requested;
     // 先禁止新提交，再等已提交的设备工作终止。
-    services_->executor().cancel();
-    Status drained = services_->executor().drain();
+    services_.cancelAll();
+    Status drained = services_.drainAll();
     if (!drained) return drained;
     ready_.clear();
     return coordinator_.finishCancel();
@@ -384,8 +383,7 @@ Status PanoramaSession::cancel() {
 
 PreparedComposition::PreparedComposition(
     Asset asset, Composition composition, ExecutionPlan plan,
-    std::shared_ptr<DeviceResourceServices> services,
-    const ProviderRegistry& registry)
+    DeviceServicesSet services, const ProviderRegistry& registry)
     : asset_(std::move(asset)),
       composition_(std::move(composition)),
       plan_(std::move(plan)),
@@ -394,7 +392,7 @@ PreparedComposition::PreparedComposition(
 
 Result<std::unique_ptr<PanoramaSession>> PreparedComposition::makeFrameSession(
     Epoch epoch) const {
-    if (services_->deviceLost()) {
+    if (services_.anyDeviceLost()) {
         return makeError(domain::kit, ErrorCode::deviceLost,
                          "设备已丢失，不能创建会话");
     }
@@ -416,8 +414,7 @@ Result<std::unique_ptr<PanoramaSession>> PreparedComposition::makeFrameSession(
 }
 
 Context::Context(const DeviceCatalog& catalog, const ProviderRegistry& registry,
-                 ResourceInterop& interop,
-                 std::shared_ptr<DeviceResourceServices> services)
+                 ResourceInterop& interop, DeviceServicesSet services)
     : graph_(catalog, registry),
       compiler_(catalog, graph_, interop),
       services_(std::move(services)),

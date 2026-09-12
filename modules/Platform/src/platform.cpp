@@ -2,6 +2,7 @@
 #include <sstream>
 
 #include "pano/platform/catalog.hpp"
+#include "pano/platform/device_services.hpp"
 #include "pano/platform/device_session.hpp"
 
 namespace pano {
@@ -256,6 +257,70 @@ MissingCapabilityReport CapabilityGraph::check(
         }
     }
     return report;
+}
+
+}  // namespace pano
+
+namespace pano {
+
+Status DeviceServicesSet::add(BackendDeviceID device,
+                              std::shared_ptr<DeviceResourceServices> services) {
+    DeviceServicesEntry entry{device, std::move(services)};
+    if (!entry.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "设备服务登记缺少设备标识或服务");
+    }
+    const bool duplicate =
+        std::any_of(entries_.begin(), entries_.end(),
+                    [device](const DeviceServicesEntry& existing) {
+                        return existing.device == device;
+                    });
+    if (duplicate) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "同一台设备登记了两份资源服务")
+            .with("device", std::to_string(device.value()));
+    }
+    entries_.push_back(std::move(entry));
+    return success();
+}
+
+Result<DeviceResourceServices*> DeviceServicesSet::forDevice(
+    BackendDeviceID device) const {
+    for (const DeviceServicesEntry& entry : entries_) {
+        if (entry.device == device) return entry.services.get();
+    }
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台设备没有登记资源服务，它的输出面无从分配")
+        .with("device", std::to_string(device.value()));
+}
+
+DeviceResourceServices* DeviceServicesSet::primary() const noexcept {
+    return entries_.empty() ? nullptr : entries_.front().services.get();
+}
+
+Status DeviceServicesSet::drainAll() {
+    // 第一个失败就返回，但**之前的已经排完了**。继续排剩下的会把第一个失败
+    // 的原因盖掉，而那是唯一说得出"哪台设备出了问题"的东西。
+    for (const DeviceServicesEntry& entry : entries_) {
+        if (Status ok = entry.services->executor().drain(); !ok) {
+            return std::move(ok).error().with(
+                "device", std::to_string(entry.device.value()));
+        }
+    }
+    return success();
+}
+
+void DeviceServicesSet::cancelAll() noexcept {
+    for (const DeviceServicesEntry& entry : entries_) {
+        entry.services->executor().cancel();
+    }
+}
+
+bool DeviceServicesSet::anyDeviceLost() const noexcept {
+    for (const DeviceServicesEntry& entry : entries_) {
+        if (entry.services->deviceLost()) return true;
+    }
+    return false;
 }
 
 }  // namespace pano

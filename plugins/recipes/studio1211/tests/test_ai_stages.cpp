@@ -331,7 +331,7 @@ int main() {
         }
     }
 
-    StageExecutor executor{plan.value(), registry, services};
+    StageExecutor executor{plan.value(), registry, kHostDevice, services};
     check(executor.bindStage(kOq101AiPrepareStage,
                              std::make_shared<PrepareBinding>())
               .operator bool(),

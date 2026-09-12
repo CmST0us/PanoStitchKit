@@ -287,7 +287,7 @@ struct Fixture {
     }
 
     Context makeContext() {
-        return Context{catalog, registry, interop, services};
+        return Context{catalog, registry, interop, kDevice, services};
     }
 };
 

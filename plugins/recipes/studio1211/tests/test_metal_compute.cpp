@@ -24,7 +24,10 @@
 #include "pano/platforms/metal/resource_access.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
+#include "pano/platforms/metal/device_services.hpp"
 #include "pano/recipes/studio1211/metal_compute.hpp"
+#include "pano/platform/catalog.hpp"
+#include "pano/runtime/stage_executor.hpp"
 
 namespace {
 
@@ -382,6 +385,41 @@ int main() {
         return targets;
     };
 
+    // Metal 纹理只能显式回读——这正是 Metal 域与主机域的实质差别。
+    // 提成 lambda 是为了让下面"走执行器"那一段用**同一条**回读路径：
+    // 两条派发路径的结果要逐位比，回读方式不同就比不出派发的差别。
+    auto readBackAll = [&](const std::vector<ResourceLease>& leases) {
+        std::vector<std::vector<std::uint8_t>> planes;
+        for (const ResourceLease& lease : leases) {
+            const ImageSurface surface{bgra8(kOutWidth, kOutHeight), lease};
+            auto landing = hostPool->acquireImage(bgra8(kOutWidth, kOutHeight));
+            if (!landing) break;
+            auto landed = metalAccess.copyToHost(
+                surface, bgra8(kOutWidth, kOutHeight),
+                std::move(landing).value());
+            if (!landed) break;
+            const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
+                                      std::move(landed).value()};
+            auto view = hostAccess->mapRead(onHost);
+            if (!view) break;
+            auto plane = view.value()->plane(0U);
+            if (!plane) break;
+            std::vector<std::uint8_t> pixels(
+                static_cast<std::size_t>(kOutWidth) * kOutHeight * 4U);
+            for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                std::memcpy(pixels.data() +
+                                static_cast<std::size_t>(y) * kOutWidth * 4U,
+                            plane.value().data + y * plane.value().rowStride,
+                            static_cast<std::size_t>(kOutWidth) * 4U);
+            }
+            planes.push_back(std::move(pixels));
+        }
+        return planes;
+    };
+
+    // 直接派发的结果，留给"走执行器"那一段逐位比。
+    std::vector<std::vector<std::uint8_t>> directPlanes;
+
     // ---- 主机域的输入必须被拒绝：kernel 里不做跨域搬运 ----
     {
         auto hostEye = hostPool->acquireImage(rgba16Float(kSourceSize,
@@ -426,34 +464,9 @@ int main() {
             check(metal.dispatchCount() == 1U, "派发计了一次");
             check(metal.topologyUploadCount() == 1U, "网格拓扑传了一次");
 
-            // 输出是 Metal 纹理，读它必须走显式回读——这正是 Metal 域与
-            // 主机域的实质差别。
-            std::vector<std::vector<std::uint8_t>> planes;
-            for (const ResourceLease& lease : published.value()) {
-                const ImageSurface surface{bgra8(kOutWidth, kOutHeight), lease};
-                auto landing = hostPool->acquireImage(bgra8(kOutWidth,
-                                                            kOutHeight));
-                if (!landing) break;
-                auto landed = metalAccess.copyToHost(
-                    surface, bgra8(kOutWidth, kOutHeight),
-                    std::move(landing).value());
-                if (!landed) break;
-                const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
-                                          std::move(landed).value()};
-                auto view = hostAccess->mapRead(onHost);
-                if (!view) break;
-                auto plane = view.value()->plane(0U);
-                if (!plane) break;
-                std::vector<std::uint8_t> pixels(
-                    static_cast<std::size_t>(kOutWidth) * kOutHeight * 4U);
-                for (std::uint32_t y = 0; y < kOutHeight; ++y) {
-                    std::memcpy(pixels.data() +
-                                    static_cast<std::size_t>(y) * kOutWidth * 4U,
-                                plane.value().data + y * plane.value().rowStride,
-                                static_cast<std::size_t>(kOutWidth) * 4U);
-                }
-                planes.push_back(std::move(pixels));
-            }
+            const std::vector<std::vector<std::uint8_t>> planes =
+                readBackAll(published.value());
+            directPlanes = planes;
             check(planes.size() == 2U, "两张都回读成功");
             if (planes.size() == 2U) {
                 bool anyNonZero = false;
@@ -629,6 +642,122 @@ int main() {
         // 顶点与索引是白付的带宽。
         check(metal.topologyUploadCount() == 1U,
               "尺寸不变时拓扑没有重传");
+    }
+
+    // ---- 走 StageExecutor：输出面由**Metal 自己的分配器**给 ----
+    //
+    // 这是 GPU 路径第一次真的走通执行器。在 `MetalDeviceServices` 之前，执行器
+    // 只有一份 `DeviceResourceServices`，而唯一的实现是主机域的——于是这个
+    // provider 拿到的会是一张主机内存的租约，它只能拒绝（上面"主机域的输入
+    // 必须被拒绝"那一段就是这条规矩）。也就是说**新链上不存在能跑的 GPU 路径**，
+    // 而它一直看不出来：所有执行器用例都只有主机域一台设备。
+    {
+        constexpr BackendDeviceID kMetalDevice{30};
+        constexpr StageID kStage{1};
+
+        DeviceCatalog catalog;
+        DeviceDescriptor device;
+        device.physical = PhysicalDeviceID{1};
+        device.backend = kMetalDevice;
+        device.name = context.deviceName();
+        device.domains = {platforms::metal::kMetalDomain};
+        check(catalog.add(device).hasValue(), "登记 Metal 设备");
+
+        ProviderRegistry registry;
+        auto shared = std::shared_ptr<Studio1211MetalCompute>(
+            &metal, [](Studio1211MetalCompute*) {});
+        check(registry
+                  .add<ComputeProviding>("metal.studio1211", kMetalDevice,
+                                         shared)
+                  .hasValue(),
+              "注册 Metal kernel");
+
+        // **预算给 0（不限）。** 这一段问的是"输出从哪个域来"，不是预算；
+        // 预算有自己的用例。
+        auto services = std::make_shared<platforms::metal::MetalDeviceServices>(
+            metalPool.value(), 0U);
+        DeviceServicesSet servicesSet;
+        check(servicesSet.add(kMetalDevice, services).hasValue(),
+              "登记 Metal 的资源服务");
+
+        PlannedStage planned;
+        planned.stage = kStage;
+        planned.name = "pano_rect on metal";
+        planned.capability = capabilities::computeProviding;
+        planned.provider = "metal.studio1211";
+        planned.device = kMetalDevice;
+        planned.domain = platforms::metal::kMetalDomain;
+        planned.output = bgra8(kOutWidth, kOutHeight);
+        planned.outputCount = 2U;
+        planned.computeProbe = makeRequest();
+        const ExecutionPlan plan{{planned}, {}, 0U};
+
+        // 绑定只回答"输入是什么"，与上面直接派发用的是同一组输入。
+        class Binding : public StageBinding {
+        public:
+            Binding(std::vector<ImageSurface> images,
+                    std::vector<BufferSurface> buffers,
+                    std::vector<std::byte> parameters)
+                : images_(std::move(images)),
+                  buffers_(std::move(buffers)),
+                  parameters_(std::move(parameters)) {}
+            Result<StageInputs> bind(const FrameSet&,
+                                     const StageOutputs&) override {
+                return StageInputs{images_, buffers_, parameters_};
+            }
+
+        private:
+            std::vector<ImageSurface> images_;
+            std::vector<BufferSurface> buffers_;
+            std::vector<std::byte> parameters_;
+        };
+        // **参数对象要有名字。** `asBytes(makeParameters())` 里那个临时量在
+        // 整个表达式结束时就没了，span 随之悬空——拷出来的是垃圾，而 kernel
+        // 报的会是"参数块里的输出尺寸与请求不一致"，指向一个不存在的原因。
+        const PanoRectKernelParameters parameters = makeParameters();
+        const auto parameterBytes = asBytes(parameters);
+        auto binding = std::make_shared<Binding>(
+            images, buffers,
+            std::vector<std::byte>{parameterBytes.begin(),
+                                   parameterBytes.end()});
+
+        StageExecutor executor{plan, registry, std::move(servicesSet)};
+        check(executor.bindStage(kStage, binding).hasValue(), "绑定那一步");
+        const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+        auto ran = executor.run(frames);
+        check(ran.hasValue(), "执行器跑通了 Metal 的 stage");
+        if (!ran) {
+            std::printf("  [调试] %s\n", ran.error().describe().c_str());
+        } else {
+            check(ran.value().size() == 2U, "两张 MRT 都交出来了");
+            for (const ImageSurface& surface : ran.value()) {
+                // **要点**：面在 Metal 域里，不在主机域。
+                check(surface.domain() == platforms::metal::kMetalDomain,
+                      "输出面在 Metal 域（不是主机域）");
+            }
+            // 与直接派发**逐位相同**。差一点就是走了另一条数值链，而那不会报错。
+            std::vector<std::vector<std::uint8_t>> viaExecutor;
+            for (const ImageSurface& surface : ran.value()) {
+                viaExecutor.push_back({});
+                std::vector<ResourceLease> one{surface.lease()};
+                auto read = readBackAll(one);
+                if (!read.empty()) viaExecutor.back() = std::move(read.front());
+            }
+            check(directPlanes.size() == 2U && viaExecutor.size() == 2U,
+                  "两条路径的结果都读回来了");
+            if (directPlanes.size() == 2U && viaExecutor.size() == 2U) {
+                // 非空对照：两条路径都不是一片零，否则"相同"毫无意义。
+                bool anyNonZero = false;
+                for (std::uint8_t value : viaExecutor[0]) {
+                    if (value != 0U) { anyNonZero = true; break; }
+                }
+                check(anyNonZero, "走执行器的结果里有渲染内容");
+                check(viaExecutor[0] == directPlanes[0],
+                      "走执行器与直接派发的 outputs[0] 逐位相同");
+                check(viaExecutor[1] == directPlanes[1],
+                      "走执行器与直接派发的 outputs[1] 逐位相同");
+            }
+        }
     }
 
     if (failures != 0) {

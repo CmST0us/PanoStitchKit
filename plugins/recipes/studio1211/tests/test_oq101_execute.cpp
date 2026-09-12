@@ -394,7 +394,7 @@ int main() {
 
     // ---- 漏绑必须失败，而不是跳过那一步 ----
     {
-        StageExecutor bare{plan.value(), registry, services};
+        StageExecutor bare{plan.value(), registry, kHostDevice, services};
         auto ran = bare.run(frames);
         check(!ran, "没有绑定的 stage 不执行，如实失败");
         check(bare.dispatchCount() == 0U, "失败时没有派发过");
@@ -412,7 +412,7 @@ int main() {
         auto chain = compiler.compile(twoStage, policy);
         check(chain.hasValue(), "两级链编译成功");
         if (chain) {
-            StageExecutor executor{chain.value(), registry, services};
+            StageExecutor executor{chain.value(), registry, kHostDevice, services};
             (void)executor.bindStage(
                 kPanoRect, std::make_shared<PanoRectBinding>(
                     masterMesh.value(), slaveMesh.value(), masterMask.value(),
@@ -446,7 +446,8 @@ int main() {
         auto shortPlan = shortCompiler.compile(makeGraph(), policy);
         check(shortPlan.hasValue(), "它接受探针，所以计划编译得出来");
         if (shortPlan) {
-            StageExecutor executor{shortPlan.value(), shortRegistry, services};
+            StageExecutor executor{shortPlan.value(), shortRegistry, kHostDevice,
+                                   services};
             (void)executor.bindStage(
                 kPanoRect, std::make_shared<PanoRectBinding>(
                     masterMesh.value(), slaveMesh.value(), masterMask.value(),
@@ -458,7 +459,7 @@ int main() {
 
     // ---- 绑一个计划里不存在的 stage ----
     {
-        StageExecutor executor{plan.value(), registry, services};
+        StageExecutor executor{plan.value(), registry, kHostDevice, services};
         auto binding = std::make_shared<PanoRectBinding>(
                     masterMesh.value(), slaveMesh.value(), masterMask.value(),
                     slaveMask.value());
@@ -476,7 +477,8 @@ int main() {
         auto blindPlan = compiler.compile(blind, policy);
         check(blindPlan.hasValue(), "没有探针时计划仍然能编译出来");
         if (blindPlan) {
-            StageExecutor executor{blindPlan.value(), registry, services};
+            StageExecutor executor{blindPlan.value(), registry, kHostDevice,
+                                   services};
             (void)executor.bindStage(
                 kPanoRect, std::make_shared<PanoRectBinding>(
                     masterMesh.value(), slaveMesh.value(), masterMask.value(),
@@ -510,7 +512,7 @@ int main() {
 
     // ---- 真执行 ----
     {
-        StageExecutor executor{plan.value(), registry, services};
+        StageExecutor executor{plan.value(), registry, kHostDevice, services};
         auto binding = std::make_shared<PanoRectBinding>(
                     masterMesh.value(), slaveMesh.value(), masterMask.value(),
                     slaveMask.value());
@@ -590,7 +592,7 @@ int main() {
         bool allFramesRan = true;
         int ranFrames = 0;
         for (int frame = 0; frame < 5; ++frame) {
-            StageExecutor executor{plan.value(), registry, bounded};
+            StageExecutor executor{plan.value(), registry, kHostDevice, bounded};
             (void)executor.bindStage(
                 kPanoRect, std::make_shared<PanoRectBinding>(
                     masterMesh.value(), slaveMesh.value(), masterMask.value(),
