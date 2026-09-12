@@ -257,4 +257,33 @@ Result<recipe::Oq101FrameAttitudes> makeOq101FrameAttitudes(
     return attitudes;
 }
 
+Result<recipe::Oq101FrameAttitudes> Oq101MetadataAttitudes::attitudesFor(
+    std::uint64_t sequence) {
+    // 帧号直接相等，见头文件里那段。越界由 `makeOq101FrameAttitudes` 如实拒绝
+    // ——它比这里多一条：IMU 帧必须成对存在（要算上一帧的姿态）。
+    return makeOq101FrameAttitudes(metadata_, sources_,
+                                  static_cast<std::size_t>(sequence));
+}
+
+Status attachOq101Geometry(Machine& machine, BackendDeviceID device,
+                          const cameras::dji::VideoMetadata& metadata,
+                          const recipe::Oq101Configuration& configuration,
+                          recipe::Oq101BindingResources& resources) {
+    auto sources = makeOq101GeometrySources(metadata, configuration);
+    if (!sources) return std::move(sources).error();
+    // 驱动带跨帧状态（level-2 网格缓存与温度滤波），一条片段一份。
+    auto driver = recipe::Oq101GeometryDriver::create(sources.value().setup);
+    if (!driver) return std::move(driver).error();
+    auto uploader = machine.uploaderFor(device);
+    if (!uploader) return std::move(uploader).error();
+
+    resources.geometry = std::make_shared<recipe::Oq101GeometryDriver>(
+        std::move(driver).value());
+    resources.attitudes = std::make_shared<Oq101MetadataAttitudes>(
+        metadata, std::move(sources).value());
+    resources.geometryUploader =
+        std::make_shared<const DomainUploader>(std::move(uploader).value());
+    return success();
+}
+
 }  // namespace pano::assembly

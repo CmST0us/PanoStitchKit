@@ -66,21 +66,6 @@ Result<ImageSurface> uploadMask(const DomainUploader& uploader,
             reinterpret_cast<const std::byte*>(rgba.data()), rgba.size()});
 }
 
-Result<BufferSurface> uploadMeshSide(
-    const DomainUploader& uploader,
-    const std::vector<recipe::PanoMeshTexCoord>& points) {
-    BufferDescriptor descriptor;
-    descriptor.elementStride =
-        static_cast<std::uint32_t>(sizeof(recipe::PanoMeshTexCoord));
-    descriptor.byteSize =
-        static_cast<std::uint64_t>(descriptor.elementStride) * points.size();
-    return uploader.buffer(
-        descriptor,
-        std::span<const std::byte>{
-            reinterpret_cast<const std::byte*>(points.data()),
-            points.size() * sizeof(recipe::PanoMeshTexCoord)});
-}
-
 }  // namespace
 
 Result<recipe::Oq101BindingResources> uploadOq101ClipResources(
@@ -140,9 +125,9 @@ Status uploadOq101FrameResources(
     auto uploader = machine.uploaderFor(device);
     if (!uploader) return std::move(uploader).error();
 
-    auto master = uploadMeshSide(uploader.value(), mesh.master);
+    auto master = recipe::uploadPanoMeshSide(uploader.value(), mesh.master);
     if (!master) return std::move(master).error();
-    auto slave = uploadMeshSide(uploader.value(), mesh.slave);
+    auto slave = recipe::uploadPanoMeshSide(uploader.value(), mesh.slave);
     if (!slave) return std::move(slave).error();
 
     std::vector<ImageSurface> tables;

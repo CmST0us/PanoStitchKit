@@ -30,12 +30,46 @@
 #include "pano/platform/upload.hpp"
 #include "pano/recipes/studio1211/ai_compensation.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
+#include "pano/recipes/studio1211/oq101_geometry.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 #include "pano/recipes/studio1211/global_rotation.hpp"
 #include "pano/runtime/stage_executor.hpp"
 
 namespace pano::recipes::studio1211 {
+
+// 每帧的姿态从哪来。
+//
+// **配方不认识容器。** `Oq101GeometryDriver` 收的是已经采好的切片姿态与温度读数，
+// 而"哪一帧、哪个字段、怎么插值"是相机插件与组合根的事
+// （`assembly/studio1211_geometry.hpp`）。所以这里只有一个口。
+//
+// ## 为什么每帧几何必须由绑定拉，而不是调用方在两次 submit 之间推
+//
+// 解码驱动的会话里，调用方**无从知道**执行器下一步要拼哪一帧：重排序缓冲在解码器
+// 里，一次 `submit` 可能吐出零帧也可能吐出好几帧。"先写本帧参数、再取一帧"这个
+// 用法只在调用方自己逐帧喂已解码观测时成立；`transportClip` 那条路上它根本不成立
+// ——而那正是产品那条路。所以每帧的量由绑定按它手里的 `FrameSet` 去取。
+class Oq101AttitudeSource {
+public:
+    virtual ~Oq101AttitudeSource() = default;
+
+    // `sequence` 是会话内的帧序号（`FrameID::sequence`），从 0 开始严格递增。
+    //
+    // 取不到时**如实失败**：返回上一帧的姿态不会报错，只会让增稳停在那一帧，
+    // 而那在成片上是一段忽然不稳的画面。
+    virtual Result<Oq101FrameAttitudes> attitudesFor(std::uint64_t sequence) = 0;
+};
+
+// 把一侧网格送进某个域。
+//
+// 公开它是因为**每帧的网格有两条来路**：产品那条由绑定自己推进几何并上传，诊断
+// 那条由组合根手工装（`assembly::uploadOq101FrameResources`）。两处各写一遍
+// `elementStride` 与字节数就是留两份可以分叉的事实，而分叉那一刻缓冲的长度对不上
+// ——报出来是"网格点数与声明的宽高不符"，指向的却是几何。
+Result<BufferSurface> uploadPanoMeshSide(
+    const DomainUploader& uploader,
+    const std::vector<PanoMeshTexCoord>& points);
 
 // 每片段固定的那一批。
 struct Oq101BindingResources {
@@ -90,6 +124,18 @@ struct Oq101BindingResources {
     std::shared_ptr<CompensationTableExchange> compensationExchange;
     std::shared_ptr<const DomainUploader> compensationUploader;
 
+    // 每帧的几何：网格、四个行区间与全局旋转矩阵。
+    //
+    // 给了这三样时，上面那两块网格与两块 texcoord 会被**每帧现算的**那一份顶掉，
+    // `Oq101FrameParameters` 里的行区间与旋转矩阵也一样。见 `Oq101AttitudeSource`
+    // 的抬头：产品那条路上调用方没法在两次 submit 之间插进来。
+    //
+    // 三样必须一起给。驱动是**有状态且串行**的，所以它是 shared_ptr 而不是值：
+    // 两份绑定共用一条片段的驱动是对的，而复制一份会让两条时间轴各自滤温度。
+    std::shared_ptr<Oq101GeometryDriver> geometry;
+    std::shared_ptr<Oq101AttitudeSource> attitudes;
+    std::shared_ptr<const DomainUploader> geometryUploader;
+
     bool valid() const noexcept;
 };
 
@@ -140,6 +186,25 @@ public:
         const Oq101Configuration& configuration, Oq101BindingResources resources,
         bool colorAdjust = false, bool transcode = false,
         bool globalRotation = false);
+
+    // 最近一帧那份**现算的**几何。
+    //
+    // **诊断与对照用。** 成片上只看得出"两帧不同"，看不出旋转矩阵是哪一个——而
+    // "用了调用方写的那一份而不是本帧算出来的"正是一处不报错的错法：画面仍然
+    // 逐帧变（网格在动），只是没有增稳。所以这份快照存在，与几何驱动那边
+    // `frameCount()` 是同一类东西。
+    //
+    // 没有接几何驱动、或者还没跑过一帧时 `valid` 为假。
+    struct FrameGeometrySnapshot {
+        bool valid = false;
+        std::uint64_t sequence = 0;
+        std::uint32_t masterRowBegin = 0;
+        std::uint32_t masterRowEnd = 0;
+        std::uint32_t slaveRowBegin = 0;
+        std::uint32_t slaveRowEnd = 0;
+        GlobalRotation3 rotation;
+    };
+    FrameGeometrySnapshot frameGeometry() const noexcept;
 
     // 本帧的参数。调用方在 submit 之前写，六个绑定读同一份。
     Status setFrameParameters(const Oq101FrameParameters& parameters);
