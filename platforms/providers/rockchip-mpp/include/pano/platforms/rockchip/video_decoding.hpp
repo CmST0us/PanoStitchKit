@@ -11,11 +11,20 @@
 //   * 背压要是**信号**而不是错误：队列满返回 `wouldBlock`，调用方等 credit。
 //   * 格式变化要能说出来（`formatChanged`），而不是让调用方拿新尺寸去喂旧池。
 //
-// ## 这一版只接 hostP010
+// ## 两种输出：主机 P010，以及**原生 DMA-BUF**
 //
-// `DecoderOutput::nativeNv15 / nativeAfbc` 出的是 DMA-BUF，那需要一个 DMA-BUF
-// 资源域——与 GLES 域的导入是同一件事的两端。**先不摆空壳**：声明了却没有实现
-// 的路径会被误当成"能用"，这个项目已经在能力标识上栽过一次。构造时如实拒绝。
+// 原生那条此前是拒绝的，理由写在这里：「出的是 DMA-BUF，那需要一个 DMA-BUF 资源域
+// ——与 GLES 域的导入是同一件事的两端。先不摆空壳」。**那个前提现在满足了**：
+// DMA-BUF 资源域有了，`AdoptedDmaBufTable` 能把解码器的缓冲登记成租约，
+// `Studio1211GlesCompute` 也能直接采一块 DMA-BUF 的两眼。
+//
+// 于是板子上的链才是端到端零拷贝：MPP 解码 → DMA-BUF(AFBC/NV15) → GLES PanoRect。
+// 走 hostP010 的那条路一帧要搬一次 8K P010（60 MiB），而它**唯一的用处**是没有
+// GPU 可用时的功能基线。
+//
+// 原生输出的帧**不经过任何拷贝**：收养做的是登记，那块内存由 MPP 自己的 lease
+// 管着生命期。AFBC 那一路还带上 `NativeLayoutToken`——协商方一直在读它，此前只是
+// 没有生产者。
 
 #include <cstddef>
 #include <deque>
@@ -36,10 +45,16 @@ using DecodedFrameQueue = platforms::video::DecodedFrameQueue;
 
 class MppVideoDecoding : public VideoDecoding {
 public:
-    // 解出来的帧落在**主机域**：这一版是 hostP010。池必须活到本对象之后。
+    // hostP010：解出来的帧落在**主机域**。池必须活到本对象之后。
     static Result<std::unique_ptr<MppVideoDecoding>> create(
         const HevcDecoderConfig& config,
         std::shared_ptr<platforms::host::HostResourcePool> pool);
+
+    // nativeNv15 / nativeAfbc：解出来的帧落在 **DMA-BUF 域**，一个字节都不拷。
+    // 收养表必须活到本对象之后。
+    static Result<std::unique_ptr<MppVideoDecoding>> create(
+        const HevcDecoderConfig& config,
+        std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable> adoptions);
 
     Result<SubmitOutcome> submit(EncodedSample sample) override;
     Result<ReceiveOutcome> receive(DecodedPicture* output) override;
@@ -54,6 +69,9 @@ private:
     MppVideoDecoding(std::unique_ptr<HevcDecoder> decoder,
                      std::shared_ptr<platforms::host::HostResourcePool> pool)
         : decoder_(std::move(decoder)), queue_(std::move(pool)) {}
+    MppVideoDecoding(std::unique_ptr<HevcDecoder> decoder,
+                     std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable> adoptions)
+        : decoder_(std::move(decoder)), queue_(std::move(adoptions)) {}
 
     std::unique_ptr<HevcDecoder> decoder_;
     DecodedFrameQueue queue_;
@@ -67,11 +85,20 @@ private:
 // 每一种编解码，而容器插件与 provider 之间本来就有这个约定。
 class MppVideoDecoderFactory : public VideoDecoderFactory {
 public:
-    // 解出来的帧落在**主机域**（hostP010）。池必须活到工厂开出的所有解码器
-    // 之后——它们各自持有它。
+    // 只出 hostP010 的工厂。池必须活到工厂开出的所有解码器之后——它们各自持有它。
     explicit MppVideoDecoderFactory(
         std::shared_ptr<platforms::host::HostResourcePool> pool)
         : pool_(std::move(pool)) {}
+
+    // 两个域都能出的工厂。**由请求里的 `outputDomain` 选**，不由这里替它选：
+    // 计划编译已经按域挑过候选，工厂再自作主张会让计划里记的域与实际不符。
+    //
+    // 给了收养表就意味着"这台机器上 DMA-BUF 那条路可用"；只给池时请求 DMA-BUF
+    // 会被如实拒绝。
+    MppVideoDecoderFactory(
+        std::shared_ptr<platforms::host::HostResourcePool> pool,
+        std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable> adoptions)
+        : pool_(std::move(pool)), adoptions_(std::move(adoptions)) {}
 
     bool supports(const VideoDecoderRequest& request) const override;
     Result<std::unique_ptr<VideoDecoding>> open(
@@ -79,6 +106,7 @@ public:
 
 private:
     std::shared_ptr<platforms::host::HostResourcePool> pool_;
+    std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable> adoptions_;
 };
 
 }  // namespace pano::platforms::rockchip

@@ -321,6 +321,18 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
                 ENVIRONMENT
                 "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
         endif()
+        # 端到端零拷贝：解码 → DMA-BUF → GLES 的 ComputeProviding。
+        # 它要配方那一层，所以在这里而不在 platforms 下。
+        psk_test(native_decode_chain cpp
+            Pano::RecipeStudio1211Gles Pano::ProviderRockchipMpp
+            Pano::ContainerOsv Pano::InteropDmaBuf)
+        set_tests_properties(sdk.native_decode_chain PROPERTIES
+            SKIP_RETURN_CODE 77 LABELS "migration")
+        if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
+            set_tests_properties(sdk.native_decode_chain PROPERTIES
+                ENVIRONMENT
+                "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
+        endif()
     endif()
 endif()
 

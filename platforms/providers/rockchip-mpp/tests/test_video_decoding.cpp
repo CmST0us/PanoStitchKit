@@ -10,6 +10,7 @@
 
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/platforms/video/hevc_fixture.hpp"
+#include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/platforms/rockchip/video_decoding.hpp"
 
 namespace {
@@ -98,16 +99,64 @@ int main() {
     // ---- 构造：原生 DMA-BUF 输出如实拒绝，不摆空壳 ----
     {
         HevcDecoderConfig config;
+        // **池与输出必须配对。** 给了主机池却要原生 DMA-BUF 输出是调用方搞错了，
+        // 不是"不支持"——原生那条路现在有实现，只是要另一个重载。悄悄换一种输出
+        // 会让计划里记的域与实际不符，跨域的边随之算错。
         config.output = DecoderOutput::nativeNv15;
-        auto refused = MppVideoDecoding::create(config, pool);
-        check(!refused, "原生 DMA-BUF 输出被拒绝");
-        if (!refused) {
-            check(refused.error().code() == ErrorCode::unsupported,
-                  "理由是不支持");
+        auto mismatched = MppVideoDecoding::create(
+            config, std::shared_ptr<HostResourcePool>{pool});
+        check(!mismatched, "配了主机池却要原生输出：被拒绝");
+        if (!mismatched) {
+            check(mismatched.error().code() == ErrorCode::invalidArgument,
+                  "理由是参数不配对，不是不支持");
         }
+        // 反过来同样拒绝。
         config.output = DecoderOutput::hostP010;
-        check(!MppVideoDecoding::create(config, nullptr),
+        auto reversed = MppVideoDecoding::create(
+            config, interop::dmabuf::AdoptedDmaBufTable::create());
+        check(!reversed, "配了收养表却要 hostP010：被拒绝");
+
+        check(!MppVideoDecoding::create(
+                  config, std::shared_ptr<HostResourcePool>{}),
               "没有资源池时被拒绝");
+        config.output = DecoderOutput::nativeAfbc;
+        check(!MppVideoDecoding::create(
+                  config,
+                  std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable>{}),
+              "没有收养表时被拒绝");
+    }
+
+    // ---- 工厂：输出域由请求说，而 `supports()` 与 `open()` 一致 ----
+    //
+    // 只看"配置能不能解析"的话，一个没配收养表的工厂会对 DMA-BUF 的请求说"能"，
+    // 然后计划编译选中它、第一帧失败——那正是 `supports()` 存在要避免的事。
+    {
+        const std::vector<std::uint8_t> hvcC =
+            pano::platforms::video::testing::makeHvcC();
+        const auto request = [&hvcC](ResourceDomainID domain) {
+            VideoDecoderRequest value;
+            value.codec = "hevc";
+            value.configuration = hvcC;
+            value.outputDomain = domain;
+            return value;
+        };
+
+        MppVideoDecoderFactory hostOnly{pool};
+        check(hostOnly.supports(request(domains::host)),
+              "只配主机池的工厂接受主机域");
+        check(!hostOnly.supports(request(interop::dmabuf::kDmaBufDomain)),
+              "只配主机池的工厂**不**接受 DMA-BUF 域");
+        auto refused = hostOnly.open(request(interop::dmabuf::kDmaBufDomain));
+        check(!refused, "它也开不出来（与 supports 一致）");
+
+        MppVideoDecoderFactory both{pool,
+                                    interop::dmabuf::AdoptedDmaBufTable::create()};
+        check(both.supports(request(domains::host)), "配了两样：接受主机域");
+        check(both.supports(request(interop::dmabuf::kDmaBufDomain)),
+              "配了两样：也接受 DMA-BUF 域");
+        // 别的域一律拒绝——**不要**因为调用方要别的域就悄悄给主机域。
+        check(!both.supports(request(ResourceDomainID{"test.other"})),
+              "别的资源域被拒绝");
     }
 
     if (failures != 0) {

@@ -31,6 +31,7 @@
 #include "pano/contracts/image.hpp"
 #include "pano/contracts/resource.hpp"
 #include "pano/core/result.hpp"
+#include "pano/interop/dmabuf/adopted.hpp"
 #include "pano/interop/dmabuf/heap.hpp"
 #include "pano/interop/dmabuf/image.hpp"
 
@@ -41,6 +42,7 @@ inline constexpr ResourceDomainID kDmaBufDomain{"dmabuf"};
 
 class DmaBufResourcePool
     : public ResourceOwner,
+      public ImageSource,
       public std::enable_shared_from_this<DmaBufResourcePool> {
 public:
     // kind 决定一致性策略。默认 systemUncached：CPU 侧无缓存，适合与设备
@@ -52,7 +54,7 @@ public:
 
     // 取原生的 DMA-BUF 描述。仅供同域的 adapter 与 interop 使用；
     // 域或代次不符时拒绝。
-    Result<Image> imageFor(const ResourceDescriptor& resource) const;
+    Result<Image> imageFor(const ResourceDescriptor& resource) const override;
 
     void onLeaseReleased(const ResourceDescriptor& descriptor) noexcept override;
     bool alive() const noexcept override;

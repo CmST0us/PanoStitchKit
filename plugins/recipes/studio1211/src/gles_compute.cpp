@@ -111,11 +111,11 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
                              "两眼必须同时是 DMA-BUF 或同时是 GLES 纹理");
         }
-        if (first && dmaBufPool_ == nullptr) {
+        if (first && dmaBufSource_ == nullptr) {
             // 没有池就无从把租约换成原生 `Image`。如实拒绝，而不是悄悄退回一条
             // 经主机内存的路——那正是这条零拷贝边要避免的事。
             return makeError(domain::platform, ErrorCode::unsupported,
-                             "这个 adapter 没有 DMA-BUF 池，收不了 DMA-BUF 的两眼");
+                             "这个 adapter 没有 DMA-BUF 的 ImageSource，收不了 DMA-BUF 的两眼");
         }
     }
     for (const BufferSurface& buffer : buffers) {
@@ -206,9 +206,9 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
     interop::dmabuf::Image masterImage;
     interop::dmabuf::Image slaveImage;
     if (externalEyes) {
-        auto first = dmaBufPool_->imageFor(images[0].lease().descriptor());
+        auto first = dmaBufSource_->imageFor(images[0].lease().descriptor());
         if (!first) return std::move(first).error();
-        auto second = dmaBufPool_->imageFor(images[1].lease().descriptor());
+        auto second = dmaBufSource_->imageFor(images[1].lease().descriptor());
         if (!second) return std::move(second).error();
         masterImage = std::move(first).value();
         slaveImage = std::move(second).value();
