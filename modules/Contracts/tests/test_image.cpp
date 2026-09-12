@@ -31,6 +31,50 @@ ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
     return descriptor;
 }
 
+// 一张面紧密排列时的字节数。**四处曾经各算一遍**（主机池、Metal 池、Metal 的
+// 分配器、计划编译器的预算），第五处在协商里；现在只有这一处，所以这一处要有用例。
+//
+// 两条真出现过的算错：
+//   * 按 `bitsPerSample` 算容器宽度——unorm16 里的 10 bit 样本被算成 1 字节
+//     （`10 / 8 == 1`）；
+//   * 半平面按"每像素几个样本"整除算——NV12 的 `1 * 3 / 2` 整除成 1，少算三分之一。
+// 两条都不会报错：预算偏小只会让一条其实超预算的计划通过。
+void testImageByteSize() {
+    ImageDescriptor p010;
+    p010.width = 7680;
+    p010.height = 3840;
+    p010.sample = SampleType::unorm16;
+    p010.channels = ChannelOrder::yuv420SemiPlanar;
+    p010.bitsPerSample = 10;
+    // 亮度 W×H×2 + 色度 (W/2)×(H/2)×2×2 = 3 × W × H。
+    CHECK(imageByteSize(p010) == std::uint64_t{7680} * 3840 * 3);
+    // **有效位深不参与**：容器宽度由 `sample` 说。按 10/8 算会得到一半。
+    p010.bitsPerSample = 16;
+    CHECK(imageByteSize(p010) == std::uint64_t{7680} * 3840 * 3);
+
+    ImageDescriptor nv12 = p010;
+    nv12.sample = SampleType::unorm8;
+    nv12.bitsPerSample = 8;
+    // 1.5 × W × H，**不是** 1 × W × H：整除会少算三分之一。
+    CHECK(imageByteSize(nv12) == std::uint64_t{7680} * 3840 * 3 / 2);
+    CHECK(imageByteSize(nv12) != std::uint64_t{7680} * 3840);
+
+    // 4:2:0 的色度是半高。奇数高度没有唯一的取整方式，所以**没有**紧密排列的
+    // 字节数——返回 0，调用方据此如实拒绝。
+    ImageDescriptor odd = p010;
+    odd.height = 1081;
+    CHECK(imageByteSize(odd) == 0);
+
+    CHECK(imageByteSize(rgba16Float(64, 32)) == std::uint64_t{64} * 32 * 8);
+    ImageDescriptor mask;
+    mask.width = 8;
+    mask.height = 4;
+    mask.sample = SampleType::unorm8;
+    mask.channels = ChannelOrder::r;
+    mask.bitsPerSample = 8;
+    CHECK(imageByteSize(mask) == 32);
+}
+
 void testSampleDepthVersusContainer() {
     // P010：10 bit 样本装在 16 位容器里，合法。
     ImageDescriptor p010;
@@ -125,6 +169,7 @@ void testSurfaceRequiresBothDescriptorAndLease() {
 
 int main() {
     testSampleDepthVersusContainer();
+    testImageByteSize();
     testP010AndNv15AreNotInterchangeable();
     testValidRegion();
     testColorIsExplicit();

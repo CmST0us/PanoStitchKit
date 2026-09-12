@@ -206,6 +206,46 @@ void testHostTransferRequiresPolicy() {
         // 主机传输与设备内复制是不同的结论，分别报告。
         CHECK(plan.value().deviceCopyBytes() == 0);
     }
+
+    // **一条边上搬的是上一步的全部输出，不是一张。**
+    //
+    // 协商只回答"这种面能不能从这个域到那个域、一张多少字节"——张数是计划的知识。
+    // 产品链上的 PanoRect 是双 MRT，所以这条边原先记的是真实字节数的一半；预算
+    // 偏小不会报错，只会让一条其实超预算的计划通过。
+    // 双输出的那一步必须是 compute：固定功能 2D 是一张进一张出，编译器会直接
+    // 拒绝多输出的 imageProcessing 图（那是图的性质，上面另有一条守着）。
+    (void)registry.add<ComputeProviding>("fake.gpu.compute", kGpu,
+                                         std::make_shared<AnyCompute>());
+    const CapabilityGraph withCompute{catalog, registry};
+    PlanCompiler computeCompiler{catalog, withCompute, interop};
+    StageGraph twoOutputs;
+    StageRequirement produce;
+    produce.stage = StageID{1};
+    produce.name = "two outputs";
+    produce.capability = capabilities::computeProviding;
+    produce.output = makeTestImage(64, 64);
+    produce.outputCount = 2;
+    produce.computeProbe = ComputeRequest{};
+    twoOutputs.stages.push_back(produce);
+    StageRequirement consume;
+    consume.stage = StageID{2};
+    consume.name = "encode";
+    consume.capability = capabilities::videoEncoding;
+    consume.output = makeTestImage(64, 64);
+    twoOutputs.stages.push_back(consume);
+    auto doubled = computeCompiler.compile(twoOutputs, permissive);
+    StageGraph oneOutput = twoOutputs;
+    oneOutput.stages.front().outputCount = 1;
+    auto single = computeCompiler.compile(oneOutput, permissive);
+    CHECK(doubled.hasValue());
+    CHECK(single.hasValue());
+    if (doubled && single) {
+        CHECK(doubled.value().transfers().size() == 1);
+        CHECK(doubled.value().hostTransferBytes() ==
+              single.value().hostTransferBytes() * 2);
+        // 非空性守卫：单张那一条不能是 0，否则"乘二"由 0 == 0 平凡满足。
+        CHECK(single.value().hostTransferBytes() != 0);
+    }
 }
 
 void testStrictAccelerationRefusesSoftware() {
