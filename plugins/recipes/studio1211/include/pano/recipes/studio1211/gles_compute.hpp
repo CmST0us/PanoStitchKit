@@ -1,6 +1,11 @@
 #pragma once
 
-// `studio1211.pano_rect` 的 **GLES 实现**：同一个 kernel 契约的第三个后端。
+// `studio1211.pano_rect` 与 `studio1211.cylinder_cpst` 的 **GLES 实现**。
+//
+// 柱面那一个是后补的，而它的缺失是一个具体的洞：板子上的默认图最后一步只有
+// host 实现，于是**整条链在最后一步掉回 CPU**——8K 的一张 RGBA16Float 全景在
+// CPU 上光栅，而 GLES 的柱面着色器早就写好了（`kernels/cylinder.cpp`），只是
+// 没有人把它接到 `ComputeProviding` 上。
 //
 // 契约为了能被三个后端都表达，改过两次：
 //
@@ -69,6 +74,23 @@ public:
     std::size_t topologyBuildCount() const noexcept { return topologyBuilds_; }
 
 private:
+    // 两个 kernel 各自的派发。公共的那一段（域校验、数量校验、拓扑）在
+    // `submit` 里，只做一遍。
+    Result<std::vector<ResourceLease>> submitPanoRect(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitCylinderCpst(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    // 拓扑只由网格尺寸决定，尺寸没变就不重新生成。
+    Status ensureTopology(std::uint32_t meshWidth, std::uint32_t meshHeight);
+    Result<platforms::gles::GlesMeshSlot::MeshTopology> topology(
+        std::uint32_t meshWidth, std::uint32_t meshHeight);
+
     platforms::gles::GlesContext* context_;
     std::shared_ptr<platforms::gles::GlesResourcePool> pool_;
     platforms::gles::GlesResourceCache cache_;

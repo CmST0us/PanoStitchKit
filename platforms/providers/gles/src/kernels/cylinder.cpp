@@ -248,6 +248,140 @@ Status CylinderOptions::validate() const {
     return {};
 }
 
+Status CylinderBindings::validate() const {
+    if (slaveTexture == 0 || masterTexture == 0 || seamTexture == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 缺少两眼或 seam 纹理");
+    }
+    // 七张表**一张都不能缺**，包括不参与时的占位。中间少一张会让后面每一张
+    // 都错位，而错位不报错，只会让某个 stage 采到别人的表。
+    if (factor00 == 0 || factor01 == 0 || alpha == 0 || edgeFactor00 == 0 ||
+        edgeFactor01 == 0 || edgeAlpha == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 缺少逐列补偿表（不参与时也要占位纹理）");
+    }
+    if (target == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 缺少渲染目标");
+    }
+    if (framebuffer == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 缺少调用方持有的 framebuffer");
+    }
+    return success();
+}
+
+Status CylinderCompensationScalars::validate() const {
+    if (factorWidth == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "CPST 因子宽度不能为零");
+    }
+    if (extAlphaHeight < 0 || edgeExtAlphaHeight < 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "CPST 的 alpha 高度不能为负");
+    }
+    // alpha / edge 那几张不参与时宽度为零是合法的：占位纹理仍然绑着，着色器
+    // 按宽度为零跳过插值。
+    return success();
+}
+
+Status encodeCylinderInto(GlesContext& context, GlesMeshSlot& meshSlot,
+                          const CylinderBindings& bindings,
+                          const CylinderOptions& options,
+                          const CylinderCompensationScalars& scalars,
+                          std::size_t outputWidth, std::size_t outputHeight) {
+    if (Status ok = bindings.validate(); !ok) return ok;
+    if (Status ok = options.validate(); !ok) return ok;
+    if (Status ok = scalars.validate(); !ok) return ok;
+    if (outputWidth == 0 || outputHeight == 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder 的输出尺寸为空");
+    }
+    if (Status current = context.makeCurrent(); !current) {
+        return std::move(current).error();
+    }
+    auto program = context.renderProgram(kProgramName, kCylinderVertex,
+                                         kCpstCylinderFragment);
+    if (!program) return std::move(program).error();
+
+    const GlApi& api = context.api();
+    api.glBindFramebuffer(kGlFramebuffer, bindings.framebuffer);
+    api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d,
+                               bindings.target, 0);
+    const GlEnum drawBuffer[] = {kGlColorAttachment0};
+    api.glDrawBuffers(1, drawBuffer);
+    if (api.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+        return makeError(domain::platform, ErrorCode::ioError,
+                         "Cylinder RGBA16Float 渲染目标不完整");
+    }
+
+    api.glDisable(kGlDepthTest);
+    api.glDisable(kGlBlend);
+    api.glDisable(kGlCullFace);
+    api.glViewport(0, 0, static_cast<GlSizei>(outputWidth),
+                   static_cast<GlSizei>(outputHeight));
+    api.glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
+    api.glClear(kGlColorBufferBit);
+
+    api.glUseProgram(program.value());
+    const auto bind = [&](GlUint texture, GlUint unit) {
+        api.glActiveTexture(kGlTexture0 + unit);
+        api.glBindTexture(kGlTexture2d, texture);
+    };
+    bind(bindings.slaveTexture, 0U);
+    bind(bindings.masterTexture, 1U);
+    bind(bindings.seamTexture, 2U);
+    // 常驻的混合目标初始是 nearest 过滤（为了 imageStore）；Cylinder 必须
+    // 像采样一张线性过滤的 CPU 上传那样采它，否则接缝会错一个量化级。
+    api.glTexParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
+    api.glTexParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
+    bind(bindings.factor00, 3U);
+    bind(bindings.factor01, 4U);
+    bind(bindings.alpha, 5U);
+    bind(bindings.edgeFactor00, 6U);
+    bind(bindings.edgeFactor01, 7U);
+    bind(bindings.edgeAlpha, 8U);
+
+    const auto uniform = [&](const char* name) {
+        return api.glGetUniformLocation(program.value(), name);
+    };
+    api.glUniform1i(uniform("slave_texture"), 0);
+    api.glUniform1i(uniform("master_texture"), 1);
+    api.glUniform1i(uniform("seam_texture"), 2);
+    api.glUniform1i(uniform("factor00_texture"), 3);
+    api.glUniform1i(uniform("factor01_texture"), 4);
+    api.glUniform1i(uniform("alpha_texture"), 5);
+    api.glUniform1i(uniform("edge_factor00_texture"), 6);
+    api.glUniform1i(uniform("edge_factor01_texture"), 7);
+    api.glUniform1i(uniform("edge_alpha_texture"), 8);
+    api.glUniform1f(uniform("stitch_width"), options.stitchWidth);
+    api.glUniform1f(uniform("texture_scale"), options.textureScale);
+    // ext_alpha_ratio 与 Metal 的 CpstCylinderParams 完全同义：alpha 高度相对
+    // **两眼原图**高度的比例，不是 seam 高度。
+    api.glUniform1f(uniform("ext_alpha_ratio"),
+                    static_cast<float>(scalars.extAlphaHeight) /
+                        options.sourceHeight);
+    api.glUniform1f(uniform("edge_ext_alpha_ratio"),
+                    static_cast<float>(scalars.edgeExtAlphaHeight) /
+                        options.sourceHeight);
+    api.glUniform1i(uniform("factor_width"),
+                    static_cast<GlInt>(scalars.factorWidth));
+    api.glUniform1i(uniform("alpha_width"),
+                    static_cast<GlInt>(scalars.alphaWidth));
+    api.glUniform1i(uniform("edge_factor_width"),
+                    static_cast<GlInt>(scalars.edgeFactorWidth));
+    api.glUniform1i(uniform("edge_alpha_width"),
+                    static_cast<GlInt>(scalars.edgeAlphaWidth));
+
+    api.glDrawElements(kGlTriangleStrip, meshSlot.indexCount(), kGlUnsignedInt,
+                       nullptr);
+    if (Status ok = checkGlError(api, "Cylinder 绘制"); !ok) {
+        return std::move(ok).error();
+    }
+    api.glMemoryBarrier(kGlFramebufferBarrierBit | kGlTextureFetchBarrierBit);
+    return success();
+}
+
 Result<GlUint> encodeCylinder(GlesContext& context, GlesResourceCache& cache,
                               GlesMeshSlot& meshSlot, const WarpMeshView& mesh,
                               const ColumnCompensationView& compensation,
@@ -277,9 +411,13 @@ Result<GlUint> encodeCylinder(GlesContext& context, GlesResourceCache& cache,
     if (Status current = context.makeCurrent(); !current) {
         return std::move(current).error();
     }
-    auto program = context.renderProgram(kProgramName, kCylinderVertex,
-                                         kCpstCylinderFragment);
-    if (!program) return std::move(program).error();
+    // 先把着色器编出来。`encodeCylinderInto` 也会做这一步（缓存命中），这里
+    // 提前做是为了**在七次上传之前**就发现编译失败——不然那七次全是白付。
+    if (auto program = context.renderProgram(kProgramName, kCylinderVertex,
+                                             kCpstCylinderFragment);
+        !program) {
+        return std::move(program).error();
+    }
 
     const GlApi& api = context.api();
     const std::size_t alphaWidth = compensation.alphaWidth();
@@ -340,81 +478,39 @@ Result<GlUint> encodeCylinder(GlesContext& context, GlesResourceCache& cache,
 
     auto framebuffer = cache.framebuffer(slotPrefix + ".render");
     if (!framebuffer) return std::move(framebuffer).error();
-    api.glBindFramebuffer(kGlFramebuffer, framebuffer.value());
-    api.glFramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2d,
-                               target.value().object, 0);
-    const GlEnum drawBuffer[] = {kGlColorAttachment0};
-    api.glDrawBuffers(1, drawBuffer);
-    if (api.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
-        return makeError(domain::platform, ErrorCode::ioError,
-                         "Cylinder RGBA16Float 渲染目标不完整");
-    }
 
-    api.glDisable(kGlDepthTest);
-    api.glDisable(kGlBlend);
-    api.glDisable(kGlCullFace);
-    api.glViewport(0, 0, static_cast<GlSizei>(outputWidth),
-                   static_cast<GlSizei>(outputHeight));
-    api.glClearColor(0.0F, 0.0F, 0.0F, 0.0F);
-    api.glClear(kGlColorBufferBit);
+    CylinderBindings bindings;
+    bindings.slaveTexture = slaveTexture;
+    bindings.masterTexture = masterTexture;
+    bindings.seamTexture = seamTexture;
+    bindings.factor00 = factor00.value();
+    bindings.factor01 = factor01.value();
+    bindings.alpha = alpha.value();
+    bindings.edgeFactor00 = edgeFactor00.value();
+    bindings.edgeFactor01 = edgeFactor01.value();
+    bindings.edgeAlpha = edgeAlpha.value();
+    bindings.target = target.value().object;
+    bindings.framebuffer = framebuffer.value();
 
-    api.glUseProgram(program.value());
-    const auto bind = [&](GlUint texture, GlUint unit) {
-        api.glActiveTexture(kGlTexture0 + unit);
-        api.glBindTexture(kGlTexture2d, texture);
-    };
-    bind(slaveTexture, 0U);
-    bind(masterTexture, 1U);
-    bind(seamTexture, 2U);
-    // 常驻的混合目标初始是 nearest 过滤（为了 imageStore）；Cylinder 必须
-    // 像采样一张线性过滤的 CPU 上传那样采它，否则接缝会错一个量化级。
-    api.glTexParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
-    api.glTexParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
-    bind(factor00.value(), 3U);
-    bind(factor01.value(), 4U);
-    bind(alpha.value(), 5U);
-    bind(edgeFactor00.value(), 6U);
-    bind(edgeFactor01.value(), 7U);
-    bind(edgeAlpha.value(), 8U);
+    CylinderCompensationScalars scalars;
+    scalars.extAlphaHeight = static_cast<std::int32_t>(compensation.extAlphaHeight);
+    scalars.edgeExtAlphaHeight =
+        static_cast<std::int32_t>(compensation.edgeExtAlphaHeight);
+    scalars.factorWidth = compensation.factorWidth;
+    scalars.alphaWidth = alphaWidth;
+    scalars.edgeFactorWidth = edgeFactorWidth;
+    scalars.edgeAlphaWidth = edgeAlphaWidth;
 
-    const auto uniform = [&](const char* name) {
-        return api.glGetUniformLocation(program.value(), name);
-    };
-    api.glUniform1i(uniform("slave_texture"), 0);
-    api.glUniform1i(uniform("master_texture"), 1);
-    api.glUniform1i(uniform("seam_texture"), 2);
-    api.glUniform1i(uniform("factor00_texture"), 3);
-    api.glUniform1i(uniform("factor01_texture"), 4);
-    api.glUniform1i(uniform("alpha_texture"), 5);
-    api.glUniform1i(uniform("edge_factor00_texture"), 6);
-    api.glUniform1i(uniform("edge_factor01_texture"), 7);
-    api.glUniform1i(uniform("edge_alpha_texture"), 8);
-    api.glUniform1f(uniform("stitch_width"), options.stitchWidth);
-    api.glUniform1f(uniform("texture_scale"), options.textureScale);
-    // ext_alpha_ratio 与 Metal 的 CpstCylinderParams 完全同义：alpha 高度相对
-    // **两眼原图**高度的比例，不是 seam 高度。
-    api.glUniform1f(uniform("ext_alpha_ratio"),
-                    static_cast<float>(compensation.extAlphaHeight) /
-                        options.sourceHeight);
-    api.glUniform1f(uniform("edge_ext_alpha_ratio"),
-                    static_cast<float>(compensation.edgeExtAlphaHeight) /
-                        options.sourceHeight);
-    api.glUniform1i(uniform("factor_width"),
-                    static_cast<GlInt>(compensation.factorWidth));
-    api.glUniform1i(uniform("alpha_width"), static_cast<GlInt>(alphaWidth));
-    api.glUniform1i(uniform("edge_factor_width"),
-                    static_cast<GlInt>(edgeFactorWidth));
-    api.glUniform1i(uniform("edge_alpha_width"),
-                    static_cast<GlInt>(edgeAlphaWidth));
-
-    api.glDrawElements(kGlTriangleStrip, meshSlot.indexCount(), kGlUnsignedInt,
-                       nullptr);
-    if (Status ok = checkGlError(api, "Cylinder 绘制"); !ok) {
+    // 两条路走**同一段**编码逻辑。各写一份的那天两份会各自漂移，而漂移处
+    // 恰好是"哪张表绑在哪个单元"——那种错位不报错。
+    if (Status ok = encodeCylinderInto(context, meshSlot, bindings, options,
+                                      scalars, outputWidth, outputHeight);
+        !ok) {
         return std::move(ok).error();
     }
-    api.glMemoryBarrier(kGlFramebufferBarrierBit | kGlTextureFetchBarrierBit);
     return target.value().object;
 }
+
 
 Result<Rgba16FloatBuffer> cylinder(GlesContext& context, GlesResourceCache& cache,
                                    GlesMeshSlot& meshSlot,
