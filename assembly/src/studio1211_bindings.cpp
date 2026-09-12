@@ -1,5 +1,7 @@
 #include "pano/assembly/studio1211_bindings.hpp"
 
+#include "pano/recipes/studio1211/ai_compute.hpp"
+
 #include <cstring>
 #include <span>
 #include <utility>
@@ -172,6 +174,36 @@ Status uploadOq101FrameResources(
     resources.masterTexcoord = std::move(master).value();
     resources.slaveTexcoord = std::move(slave).value();
     resources.compensationTables = std::move(tables);
+    return success();
+}
+
+Status attachOq101Compensation(Machine& machine, BackendDeviceID device,
+                               const PanoramaSession& session,
+                               recipe::Oq101BindingResources& resources) {
+    auto provider = session.providers().acquireNamed<ComputeProviding>(
+        kStudio1211HostAi);
+    if (!provider) {
+        return std::move(provider).error().with("provider",
+                                                kStudio1211HostAi);
+    }
+    // 动态转换而不是静态：注册表交出来的是协议指针，而"它是不是配方那一个实现"
+    // 只有这里能问。转失败说明这个名字被别的实现占了——那时静静接一个空交接口
+    // 会让柱面那一步每帧都失败。
+    auto ai = std::dynamic_pointer_cast<recipe::Studio1211AiCompute>(
+        provider.value());
+    if (ai == nullptr) {
+        return makeError(domain::runtime, ErrorCode::unsupported,
+                         "会话里那个 AI provider 不是 studio1211 的实现")
+            .with("provider", kStudio1211HostAi);
+    }
+    auto uploader = machine.uploaderFor(device);
+    if (!uploader) return std::move(uploader).error();
+
+    resources.compensationExchange = ai->compensationTables();
+    resources.compensationUploader =
+        std::make_shared<const DomainUploader>(std::move(uploader).value());
+    // 两条来路互斥。写死的那七张留着不会报错，只会让人以为还在用它们。
+    resources.compensationTables.clear();
     return success();
 }
 

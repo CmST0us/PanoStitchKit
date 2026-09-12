@@ -154,6 +154,18 @@ public:
     const ExecutionPlan& plan() const noexcept { return plan_; }
     const Error* failure() const noexcept { return coordinator_.failure(); }
 
+    // 这个会话自己的那一份注册表。
+    //
+    // **给宿主用来把配方内部的每会话对象接起来。** 每会话一个的 provider 实例是
+    // `instantiateForSession()` 之后才存在的，而配方里有些东西必须与那个实例是
+    // 同一份——OQ101 那七张逐列补偿表的交接口就是一例：分析在 AI 那个实例里做，
+    // 表由柱面那一步的绑定取走。宿主从**这一份**里按名字取实例，向它要那个口；
+    // 从别处新造一份不会报错，只会让柱面那一步每帧都说"没有可用的分析结果"。
+    //
+    // 只读：会话拥有注册表，宿主不该往里加东西——计划已经冻结了，之后加的候选
+    // 没有任何 stage 会用到它。
+    const ProviderRegistry& providers() const noexcept { return registry_; }
+
 private:
     FrameJoiner joiner_;
     SessionCoordinator coordinator_;
