@@ -62,6 +62,22 @@ bool mppEncoderAvailable() noexcept {
     return initialized == MPP_OK;
 }
 
+bool mppMain10EncoderAvailable() noexcept {
+    // 量一次就记住。`create` 自己会核对 MPP 交出来的档次，所以这里只看它成不成。
+    static const bool available = [] {
+        if (!mppEncoderAvailable()) return false;
+        HevcEncoderConfig probe;
+        probe.width = 64;
+        probe.height = 64;
+        probe.frameRateNumerator = 30;
+        probe.frameRateDenominator = 1;
+        probe.keyframeInterval = 30;
+        probe.input = EncoderInput::hostP010;
+        return HevcEncoder::create(probe).hasValue();
+    }();
+    return available;
+}
+
 struct HevcEncoder::State {
     HevcEncoderConfig config;
     bool done = false;

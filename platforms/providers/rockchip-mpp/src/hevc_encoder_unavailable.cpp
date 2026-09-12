@@ -8,6 +8,7 @@
 namespace pano::platforms::rockchip {
 
 bool mppEncoderAvailable() noexcept { return false; }
+bool mppMain10EncoderAvailable() noexcept { return false; }
 
 struct HevcEncoder::State {};
 

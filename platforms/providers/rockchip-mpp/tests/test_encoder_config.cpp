@@ -135,9 +135,18 @@ int main() {
         ImageDescriptor p010 = nv12(1920, 1080);
         p010.sample = SampleType::unorm16;
         p010.bitsPerSample = 10;
-        // supports 与这台机器有没有 MPP 一致，与 NV12 那一条同理。
-        check(hostOnly.supports(request(p010, domains::host)) == available,
-              "主机域的 P010：supports 与这台机器有没有 MPP 一致");
+        // **P010 那一条问的是另一件事**：有 MPP 不等于这块硬件能编 10 bit。
+        // RK3588 上就是"有 MPP、但只出 8 位"，所以这里比的是
+        // `mppMain10EncoderAvailable()`，而它是量出来的。
+        check(hostOnly.supports(request(p010, domains::host)) ==
+                  mppMain10EncoderAvailable(),
+              "主机域的 P010：supports 与实测的 Main10 能力一致");
+        // 非空性：两条能力不是同一个布尔——否则上面那条可以由"两个都是 false"
+        // 意外满足。在没有 MPP 的机器上两者都是假，这一条只在板子上载重。
+        if (!available) {
+            check(!mppMain10EncoderAvailable(),
+                  "没有 MPP 时 Main10 也不可用");
+        }
         // DMA-BUF 里的 10 bit 另算：那要一套自己的对齐约定，没人验过之前如实拒绝。
         check(!hostOnly.supports(
                   request(p010, interop::dmabuf::kDmaBufDomain)),

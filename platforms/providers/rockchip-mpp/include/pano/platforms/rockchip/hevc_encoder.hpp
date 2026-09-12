@@ -78,6 +78,16 @@ Status validateEncoderConfig(const HevcEncoderConfig& config);
 // 这台机器上有没有 MPP。
 bool mppEncoderAvailable() noexcept;
 
+// 这块硬件到底能不能编 **Main10**。
+//
+// **这件事只能量，不能从配置里读。** RK3588 上 `h265:profile = 2` 配得下去、
+// `MPP_ENC_SET_CFG` 也返回成功，而它交回来的参数集仍然是 profileIdc 1 / bitDepth 8
+// （板子实测）。于是"支持"这个问题只有一个可靠的问法：真的建一个 Main10 编码器，
+// 看它交出来的档次是什么。第一次调用时量一次并记住——建一个 64×64 的上下文再销毁，
+// 比在 `openEncoder` 上失败便宜得多，而那种失败正是 `supports()` 协议明确禁止的
+// 答法（"不要返回 true 然后在第一帧失败"）。
+bool mppMain10EncoderAvailable() noexcept;
+
 // 主机内存里的一帧 NV12。两个平面的行跨度由调用方声明，它们可以不等于宽度。
 struct HostNv12Frame {
     std::uint32_t width = 0;
