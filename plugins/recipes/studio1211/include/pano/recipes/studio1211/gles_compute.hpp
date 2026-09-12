@@ -39,16 +39,31 @@
 // `recipe.studio1211.gles_cylinder` 钉住实际行为。**接手这里输出的消费者必须知道
 // 这一条。**
 //
-// ## 所有输入都必须已经在 GLES 域上
+// ## 输入可以在 GLES 域，**也可以是 DMA-BUF 的两眼**
 //
-// 这个 adapter 不做跨域搬运。跨域要由 `ResourceInterop` 协商出一条边、由计划
-// 插入显式的 Transfer 节点。
+// 后者是板子上真正的输入路径：MPP 解出来的帧就在 DMA-BUF 里，协商方对
+// `dmabuf → gles` 给出的是 `nativeShare`（板子实测，Mali-G610 有
+// `EGL_EXT_image_dma_buf_import`）。也就是说那条**零拷贝边是真的**，但此前这个
+// adapter 只收 `kGlesDomain`，于是协商出来的那条边在 `ComputeProviding` 这条路上
+// 根本用不上——解码出来的帧必须先经主机内存搬一遍，而那正是整条设计要避免的事。
+//
+// 平台层早就备好了：`PanoRectBindings::external` + `DmaBufImportCache` +
+// 改写出来的外部采样着色器，并且由 `tests/test_migration_gles_dmabuf_pano_rect.cpp`
+// 用 MPP 解出来的真实 AFBC / NV15 帧与旧实现逐位对照过。缺的只是这一层的接线。
+//
+// **两眼必须同时是 DMA-BUF 或同时是 GLES**：`PanoRectBindings` 的抬头写着
+// external 为真时两个描述都要给。混着来会编译通过而采样到错误的坐标系，且不报错。
+//
+// 遮罩、网格与输出仍然必须在 GLES 域上：这个 adapter 不做跨域搬运，它只是能
+// **直接采**一块已经协商好可以原生共享的 DMA-BUF。
 
 #include <cstddef>
 #include <memory>
 
 #include "pano/contracts/media.hpp"
+#include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/dmabuf_import.hpp"
 #include "pano/platforms/gles/mesh_slot.hpp"
 #include "pano/platforms/gles/resource_cache.hpp"
 #include "pano/platforms/gles/resource_pool.hpp"
@@ -61,10 +76,23 @@ public:
     Studio1211GlesCompute(
         platforms::gles::GlesContext& context,
         std::shared_ptr<platforms::gles::GlesResourcePool> pool)
+        : Studio1211GlesCompute(context, std::move(pool), nullptr) {}
+
+    // 带 DMA-BUF 池的那一版：两眼可以直接是解码器的缓冲。
+    //
+    // 池**只用来把租约的描述符换成原生 `Image`**（fd、跨度、存储尺寸、裁剪原点）
+    // ——没有它就无从导入，所以不给池等于声明"这条 adapter 不收 DMA-BUF"，那时
+    // DMA-BUF 的输入会被如实拒绝而不是悄悄走一条主机搬运。
+    Studio1211GlesCompute(
+        platforms::gles::GlesContext& context,
+        std::shared_ptr<platforms::gles::GlesResourcePool> pool,
+        std::shared_ptr<interop::dmabuf::DmaBufResourcePool> dmaBufPool)
         : context_(&context),
           pool_(std::move(pool)),
+          dmaBufPool_(std::move(dmaBufPool)),
           cache_(context.api()),
-          meshSlot_(context.api()) {}
+          meshSlot_(context.api()),
+          imports_(context) {}
 
     bool supports(const ComputeRequest& request) const override;
     Result<std::vector<ResourceLease>> submit(
@@ -84,6 +112,18 @@ public:
     // `topologyGeneration()` 完全看不出来——8K 网格的顶点与索引每帧算一遍是
     // 实打实的 CPU 开销，只是没体现在 GL 对象上。
     std::size_t topologyBuildCount() const noexcept { return topologyBuilds_; }
+
+    // 真的做过几次 EGL 导入，以及命中缓存几次。
+    //
+    // **它是"零拷贝真的发生了"的唯一证据。** 只断言"跑出了图"的话，一条悄悄经过
+    // 主机内存的路径同样跑得出图。缓存命中数则钉住另一件事：同一块分配连续几帧
+    // 不该重复导入——导入很贵。
+    std::size_t dmaBufImportCount() const noexcept {
+        return imports_.importCount();
+    }
+    std::size_t dmaBufImportHitCount() const noexcept {
+        return imports_.hitCount();
+    }
 
 private:
     // 两个 kernel 各自的派发。公共的那一段（域校验、数量校验、拓扑）在
@@ -105,8 +145,11 @@ private:
 
     platforms::gles::GlesContext* context_;
     std::shared_ptr<platforms::gles::GlesResourcePool> pool_;
+    // 可以为空：为空就是"这条 adapter 不收 DMA-BUF"。
+    std::shared_ptr<interop::dmabuf::DmaBufResourcePool> dmaBufPool_;
     platforms::gles::GlesResourceCache cache_;
     platforms::gles::GlesMeshSlot meshSlot_;
+    platforms::gles::DmaBufImportCache imports_;
     std::vector<PanoMeshVertex> positions_;
     std::vector<std::uint32_t> indices_;
     std::uint32_t topologyWidth_ = 0;
