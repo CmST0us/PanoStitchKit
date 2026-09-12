@@ -139,9 +139,19 @@ public:
     // 跑完整条链，返回最后一个 stage 的全部输出面。
     Result<std::vector<ImageSurface>> run(const FrameSet& frames);
 
-    // 实际派发了多少次。它与计划里的 stage 数不一定相等——这正是要能看见的：
-    // 少跑了一步不该只表现为"结果不对"。
+    // 实际派发了多少次，**累计**。
+    //
+    // 它与计划里的 stage 数不一定相等，而那有两种完全不同的原因：编解码那两种
+    // stage 由会话驱动（**设计**），或者循环漏了一步（**缺陷**）。只有这一个
+    // 数字的话两者分不开，"少跑了一步不该只表现为结果不对"这句话就落不了地。
+    // 所以另有 `executableStageCount()`。
     std::size_t dispatchCount() const noexcept { return dispatches_; }
+
+    // 这条计划里**由本执行器负责**的 stage 数：compute、固定功能 2D、推理。
+    //
+    // 一次成功的 `run()` 必须正好派发这么多次；不等时 `run()` 返回
+    // internalError 而不是一个"看起来成功"的结果。
+    std::size_t executableStageCount() const noexcept;
 
     // 最近一次 `run()` 里每个 stage 的耗时，按执行顺序。
     //

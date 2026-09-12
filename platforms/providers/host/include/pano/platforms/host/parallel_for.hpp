@@ -10,6 +10,14 @@
 // 回调必须是纯粹的 [begin, end) 行区间处理器：不持有 per-worker 状态，
 // 可以被同一个 worker 以不同区间反复调用。输出区间互不重叠，因此并行与
 // 串行执行的结果**逐位相同**——这是数值可复现的前提。
+//
+// ## 嵌套调用直接内联——**两个平台都是**
+//
+// 一个已经在 worker 上跑的回调再要一次 N 路并行，会把机器超订成 N×N。
+// Linux 那条路由 `HostWorkerPool` 用 thread_local 标记拦住；Apple 这条路走
+// `dispatch_apply`，此前**没有**这道闸——于是同一段嵌套代码在两个平台上的
+// 并行行为不同。数值结果不会因此变（区间互不重叠），但吞吐会：在 Apple 上
+// 它会把 8 路变成 64 路，把尾部延迟交给调度器。
 
 #include <algorithm>
 #include <atomic>
@@ -43,18 +51,53 @@ inline constexpr std::size_t kTargetChunksPerWorker = 8;
 // 行数低于此值时并行的开销超过收益。
 inline constexpr std::size_t kMinimumParallelRows = 8;
 
+#if defined(__APPLE__)
+// 这条线程此刻是否正在给某次 `dispatch_apply` 干活。嵌套据此内联。
+//
+// 与 `HostWorkerPool` 里那个标记是同一件事，只是那边的池自己有状态可放。
+inline thread_local bool tInsideDispatchApply = false;
+// 诊断计数。Linux 那边在池里，所以这两个只在 Apple 上有。
+inline std::atomic<std::size_t> gAppleRunCount{0};
+inline std::atomic<std::size_t> gAppleInlineRunCount{0};
+#endif
+
+// 有多少次 `parallelForRows` 根本没有并行（并行度 1、行数太少、或嵌套）。
+//
+// 两个平台同一个入口，所以用例只写一份。它不该在正常的大图链路上增长。
+inline std::size_t parallelForRowsInlineRunCount() noexcept {
+#if defined(__APPLE__)
+    return gAppleInlineRunCount.load(std::memory_order_relaxed);
+#else
+    return HostWorkerPool::shared().inlineRunCount();
+#endif
+}
+
+inline std::size_t parallelForRowsRunCount() noexcept {
+#if defined(__APPLE__)
+    return gAppleRunCount.load(std::memory_order_relaxed);
+#else
+    return HostWorkerPool::shared().runCount();
+#endif
+}
+
 template <typename Function>
 void parallelForRows(std::size_t rowCount, Function&& function) {
     if (rowCount == 0) return;
     const unsigned available = std::thread::hardware_concurrency();
     const std::size_t workerCount = std::min<std::size_t>(
         rowCount, std::max<std::size_t>(1U, static_cast<std::size_t>(available)));
-    if (workerCount <= 1 || rowCount < kMinimumParallelRows) {
+
+#if defined(__APPLE__)
+    gAppleRunCount.fetch_add(1, std::memory_order_relaxed);
+    // 行数太少、机器只有一个核、或者已经在 worker 上——三种情况都直接内联。
+    // 第三种是这次补上的：它此前会把机器超订成 N×N。
+    if (workerCount <= 1 || rowCount < kMinimumParallelRows ||
+        tInsideDispatchApply) {
+        gAppleInlineRunCount.fetch_add(1, std::memory_order_relaxed);
         function(std::size_t{0}, rowCount);
         return;
     }
 
-#if defined(__APPLE__)
     const std::size_t chunkRows = std::max<std::size_t>(
         1, rowCount / (workerCount * kTargetChunksPerWorker));
     std::atomic<std::size_t> cursor{0};
@@ -72,6 +115,18 @@ void parallelForRows(std::size_t rowCount, Function&& function) {
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &context,
         [](void* pointer, std::size_t) {
             auto& work = *static_cast<Context*>(pointer);
+            // **必须在这里立旗，不是在调用线程上。** `dispatch_apply` 会把一部
+            // 分迭代跑在调用线程上，也会跑在系统池的线程上；标记要跟着"此刻在
+            // 干活的那条线程"，而不是跟着发起方。
+            //
+            // 退出时一定要清掉：系统池的线程是复用的，留着旗子会让**下一个**
+            // 完全无关的 job 也被当成嵌套，于是整条链退化成串行。
+            const bool previous = tInsideDispatchApply;
+            tInsideDispatchApply = true;
+            struct Guard {
+                bool restore;
+                ~Guard() { tInsideDispatchApply = restore; }
+            } guard{previous};
             for (;;) {
                 const std::size_t begin =
                     work.cursor->fetch_add(work.chunk, std::memory_order_relaxed);
@@ -81,6 +136,10 @@ void parallelForRows(std::size_t rowCount, Function&& function) {
             }
         });
 #else
+    if (workerCount <= 1 || rowCount < kMinimumParallelRows) {
+        function(std::size_t{0}, rowCount);
+        return;
+    }
     // **常驻 worker 池**，不是每次现建现 join。
     //
     // 这里一度就是"建 N-1 条线程、跑完 join"。一帧里这条路会被走上几十次
