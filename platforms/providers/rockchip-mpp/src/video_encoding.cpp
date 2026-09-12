@@ -252,8 +252,16 @@ Result<std::unique_ptr<VideoEncoding>> MppVideoEncoderFactory::open(
     const VideoEncoderRequest& request) {
     auto config = configFor(request);
     if (!config) return std::move(config).error();
-    auto encoder = MppVideoEncoding::create(config.value(), request.input,
-                                           hostAccess_, source_);
+    // **主机输入那一路不要把 `source_` 递进去。** 工厂上同时挂着 hostAccess 与
+    // DMA-BUF 池是常态（板子上就是），而 `encodeOne` 是按"手里有没有 source"分
+    // 路的——递进去之后一帧主机面会被当成 DMA-BUF 面，报出来是"这个编码器配的是
+    // DMA-BUF 输入"，而配置里写的明明是 `hostNv12`。板子上第一次跑真素材就撞在
+    // 这里。
+    const bool hostInput = config.value().input == EncoderInput::hostNv12 ||
+        config.value().input == EncoderInput::hostP010;
+    auto encoder = MppVideoEncoding::create(
+        config.value(), request.input, hostAccess_,
+        hostInput ? nullptr : source_);
     if (!encoder) return std::move(encoder).error();
     return std::unique_ptr<VideoEncoding>{std::move(encoder).value().release()};
 }
