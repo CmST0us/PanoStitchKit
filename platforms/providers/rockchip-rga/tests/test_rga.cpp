@@ -7,7 +7,8 @@
 //
 //   · RGBA8 的跨度按像素传（strideBytes / 4）。按字节传会把行宽认成四倍。
 //   · YUV 的跨度按字节传，不做 10 bit 的像素换算。
-//   · YUV↔RGB 必须显式指定 BT.709 limited，否则 RGA 按 BT.601 转。
+//   · YUV↔RGB 必须显式指定 BT.709 limited **并且写在目的通道上**，否则 RGA 按
+//     BT.601 转。写在源通道上会被静默忽略——那就是 D-6，2026-09-12 已改正。
 
 #include <cmath>
 #include <cstdio>
@@ -186,18 +187,18 @@ void testRealConversions() {
                 expect709.b, expect601.r, expect601.g, expect601.b);
     check(distance(expect709, expect601) > 10.0,
           "两组系数在这组数值上可区分");
-    // 这两条断言的是 **BT.601**，不是笔误。
+    // 这两条断言的是 **BT.709**——2026-09-12 起（D-6 已改正）。
     //
-    // RGA 的色彩空间字段属于目的通道，而 legacy 把 YUV→RGB 的值写在了源通道
-    // 上——于是它被静默忽略，转换按 RGA 的默认 BT.601 进行。本实现逐字保留了
-    // 这个写法（改掉会改变 Linux 导出路径上每一帧的颜色），所以测试钉住的是
-    // **实际发生的事**，而不是注释希望发生的事。
+    // RGA 的色彩空间字段属于**目的**通道，而 legacy 把 YUV→RGB 的值写在了源通道
+    // 上，于是它被静默忽略、转换按 RGA 的默认 BT.601 进行。此前这两条钉的正是
+    // 那个缺陷（"钉住实际发生的事，而不是注释希望发生的事"），并且明说"有人把写法
+    // 修好的那一刻这两条会立刻失败"——**它确实失败了**，那就是这次改正落地的标志。
     //
-    // 有人把写法"修好"的那一刻，这两条会立刻失败，从而逼着这个决定走 ROADMAP
-    // 的 D-6 而不是混进一次重构。
-    check(distance(sampled, expect601) < distance(sampled, expect709),
-          "复现 legacy：YUV→RGB 实际按 BT.601 转（色彩空间值放错了通道）");
-    check(distance(sampled, expect601) < 4.0, "结果落在 BT.601 limited 上");
+    // 现在它们钉的是改正后的行为。方向翻转之后作用不变：哪天有人把字段又写回源
+    // 通道，这两条立刻红。
+    check(distance(sampled, expect709) < distance(sampled, expect601),
+          "YUV→RGB 按 BT.709 转（色彩空间值写在目的通道上）");
+    check(distance(sampled, expect709) < 4.0, "结果落在 BT.709 limited 上");
 
     // —— RGBA8 → RGBA8 同尺寸：纯拷贝，可以逐字节比 ——
     std::printf("RGBA8 → RGBA8 同尺寸\n");
