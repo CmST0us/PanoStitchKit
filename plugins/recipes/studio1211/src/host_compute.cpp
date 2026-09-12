@@ -863,7 +863,39 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinderCpst(
         {&cpst.edge_alpha_00, kEdgeAlpha, 0U},
         {&cpst.edge_alpha_01, kEdgeAlpha, 1U},
     };
+    // **边缘高度为零时那三张表是占位，不是数据。**
+    //
+    // 产品这条路上没有边缘表：参考实现的 getter 省略全部 edge key
+    // （`compensation_images.cpp` 把 1.2.11 的那处 32 位截断记成了理由），所以
+    // `edgeExtAlphaHeight` 恒为 0。可是 stage 的图像输入数是固定的十张，那三张
+    // 必须有面，于是 `packCompensationTables` 给出 1 宽的占位。把占位当数据拆
+    // 出来会让 payload 的 `validate()` 拒绝（"edge 高度为零但 edge 数据非空"）,
+    // 而那条拒绝是对的——是这里不该拆。
+    //
+    // 占位本身也要核对：真的边缘表配上 0 高度说明调用方少写了一个参数，静静
+    // 忽略它会让边缘补偿整段失效而不报错。
+    const bool edgePlaceholders = params.edgeExtAlphaHeight == 0;
+    if (edgePlaceholders) {
+        for (const CompensationTableSlot slot :
+             {CompensationTableSlot::edgeFactor00,
+              CompensationTableSlot::edgeFactor01,
+              CompensationTableSlot::edgeAlpha}) {
+            if (images[cylinderCpstImageIndex(slot)].descriptor().width != 1U) {
+                return makeError(domain::platform, ErrorCode::invalidArgument,
+                                 "边缘 alpha 高度为零，但边缘表不是 1 宽的占位")
+                    .with("table", compensationTableName(slot))
+                    .with("width",
+                          std::to_string(images[cylinderCpstImageIndex(slot)]
+                                             .descriptor()
+                                             .width));
+            }
+        }
+    }
     for (const Slot& slot : slots) {
+        const bool isEdge = slot.table == CompensationTableSlot::edgeFactor00 ||
+            slot.table == CompensationTableSlot::edgeFactor01 ||
+            slot.table == CompensationTableSlot::edgeAlpha;
+        if (edgePlaceholders && isEdge) continue;
         auto values = row(static_cast<unsigned>(slot.table), slot.channel,
                           compensationTableChannels(slot.table));
         if (!values) return std::move(values).error();

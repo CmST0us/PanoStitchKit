@@ -256,6 +256,55 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
     if (!warped) return std::move(warped).error();
     FlowWarpedPair fusionViews = std::move(warped).value();
 
+    // ---- 产品 OQ101 那条：逐列 CPST 补偿，在融合循环里做 ----
+    //
+    // 顺序逐字照参考实现（`DjiAiOverlapStitcher::process`）：**先**在未校正的
+    // warp 对上扫覆盖边界（阈值 0.99），**再**分析，最后一次补偿融合。把扫边界
+    // 放到分析之后不会报错，但边界会是另一组数——那一组决定每一列的过渡带，
+    // 接缝会整体移位。
+    if (options.columnCompensation != nullptr) {
+        if (options.exposureGains != nullptr || options.compensate) {
+            return makeError(domain::contracts, ErrorCode::unsupportedCombination,
+                             "逐列 CPST 补偿与曝光增益补偿是两条互斥的路");
+        }
+        if (!blendUsesSeam(options.blend.mode)) {
+            return makeError(domain::contracts, ErrorCode::unsupportedCombination,
+                             "逐列 CPST 补偿的融合要用动态接缝，融合模式不带接缝");
+        }
+        auto updatedForCompensation = updateWarpedMaskBoundaries(
+            fusionViews.upper.span(), fusionViews.lower.span(), 0.99F);
+        if (!updatedForCompensation) {
+            return std::move(updatedForCompensation).error();
+        }
+        platforms::host::WarpedMaskBoundaries compensatedBounds =
+            std::move(updatedForCompensation).value();
+        auto analyzed = options.columnCompensation->analyze(
+            fusionViews.upper.span(), fusionViews.lower.span());
+        if (!analyzed) return std::move(analyzed).error();
+        auto blendedCore = platforms::host::blendCompensatedSeam(
+            fusionViews.upper.span(), fusionViews.lower.span(),
+            compensatedBounds, seamRow, analyzed.value().parameters,
+            options.compensationDevice,
+            platforms::host::studio1211CompensatedSeamBlend());
+        if (!blendedCore) return std::move(blendedCore).error();
+        auto composedSeam = composeAiSeamWithCaps(
+            upper, lower, blendedCore.value().span(), geometry.value());
+        if (!composedSeam) return std::move(composedSeam).error();
+
+        AiFlowSeamStitchResult compensatedResult;
+        compensatedResult.seam = std::move(composedSeam).value();
+        compensatedResult.compensation = std::move(analyzed).value();
+        compensatedResult.flow = std::move(flow);
+        compensatedResult.boundaries = std::move(compensatedBounds);
+        translateMaskBoundaries(compensatedResult.boundaries, capHeight,
+                                compensatedResult.seam.descriptor.height);
+        compensatedResult.seamRow = std::move(seamRow);
+        for (std::int32_t& row : compensatedResult.seamRow) {
+            row += static_cast<std::int32_t>(capHeight);
+        }
+        return compensatedResult;
+    }
+
     ExposureGainField computedGains;
     const ExposureGainField* activeGains = options.exposureGains;
     if (activeGains == nullptr && options.compensate) {

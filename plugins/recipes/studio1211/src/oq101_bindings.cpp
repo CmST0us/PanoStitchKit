@@ -1,5 +1,7 @@
 #include "pano/recipes/studio1211/oq101_bindings.hpp"
 
+#include "pano/recipes/studio1211/compensation_tables.hpp"
+
 #include <cstring>
 
 #include "pano/recipes/studio1211/ai_compute.hpp"
@@ -7,9 +9,9 @@
 namespace pano::recipes::studio1211 {
 namespace {
 
-// colorAdjust 那条分支要的补偿表张数。三张图 + 七张表 = 十张输入，
-// 与 `buildOq101StageGraph` 里的 `imageInputCount = 10` 是同一个事实。
-constexpr std::size_t kCompensationTableCount = 7U;
+// 补偿表的张数用 `compensation_tables.hpp` 里那一个，这里**不再抄一份**：
+// 三张图 + 七张表 = 十张输入，与 `buildOq101StageGraph` 里的
+// `imageInputCount = 10` 是同一个事实，抄两遍就多一处可以分叉的地方。
 
 template <typename Parameters>
 void writeParameters(StageInputs& inputs, const Parameters& parameters) {
@@ -26,6 +28,11 @@ bool Oq101BindingResources::valid() const noexcept {
     // **0 是"未指定"。** 用它取观测永远取不到，而 `FrameSet::observation()` 只会
     // 返回 nullptr，报出来是"本帧缺一只眼"——那句话指不出真正的原因。
     if (!masterCamera.valid() || !slaveCamera.valid()) return false;
+    // 交接口与上传口成对。只给一个的后果是每帧的颜色补偿整段失效而不报错，
+    // 所以在这里就拒。
+    if ((compensationExchange == nullptr) != (compensationUploader == nullptr)) {
+        return false;
+    }
     return masterMesh.valid() && slaveMesh.valid() && masterMask.valid() &&
         slaveMask.valid() && masterTexcoord.valid() && slaveTexcoord.valid();
 }
@@ -281,7 +288,7 @@ class AiComposeBinding : public StageBinding {
 public:
     explicit AiComposeBinding(SharedState state) : state_(std::move(state)) {}
 
-    Result<StageInputs> bind(const FrameSet&,
+    Result<StageInputs> bind(const FrameSet& frames,
                              const StageOutputs& produced) override {
         const auto seams = produced.of(kOq101PanoRectStage);
         const auto motion = produced.of(kOq101AiMotionStage);
@@ -295,6 +302,15 @@ public:
         // 输出描述决定，而那一步的输出描述来自计划。两处各算一遍会分叉。
         params.motionWidth = motion[0].descriptor().width;
         params.motionHeight = motion[0].descriptor().height;
+        // 逐列补偿与柱面那一步是**同一个开关**：colorAdjust。分成两个会让"合成
+        // 做了补偿但柱面不认"或者反过来，而两种都不报错。
+        params.columnCompensation = state_->colorAdjust ? 1U : 0U;
+        if (params.columnCompensation != 0U &&
+            state_->resources.compensationExchange != nullptr) {
+            // 声明本帧，并清掉上一帧没被取走的那一份。见
+            // `CompensationTableExchange` 的抬头。
+            state_->resources.compensationExchange->expect(frames.id());
+        }
 
         StageInputs inputs;
         inputs.images = {seams[0],  seams[1], motion[0],
@@ -351,17 +367,28 @@ public:
                           state_->resources.slaveTexcoord};
 
         if (state_->colorAdjust) {
-            if (state_->resources.compensationTables.size() !=
-                kCompensationTableCount) {
+            // 两条来路，见 `Oq101BindingResources::compensationTables` 的抬头：
+            // 有交接口时七张表是**本帧**分析出来的，每帧都不同；没有时用写死的
+            // 那七张（用例与单帧诊断）。
+            std::vector<ImageSurface> tables;
+            // alpha 帽的长度有两条来路，与表本身同一条：表现算的时候用分析给的
+            // 那个，写死的时候用每帧参数里的那个。
+            std::int32_t extAlphaHeight = state_->frame.extAlphaHeight;
+            if (state_->resources.compensationExchange != nullptr) {
+                auto built = buildFrameTables(frames);
+                if (!built) return std::move(built).error();
+                tables = std::move(built.value().images);
+                extAlphaHeight = built.value().extAlphaHeight;
+            } else {
+                tables = state_->resources.compensationTables;
+            }
+            if (tables.size() != kCompensationTableCount) {
                 return makeError(domain::runtime, ErrorCode::invalidArgument,
                                  "colorAdjust 需要七张逐列补偿表")
-                    .with("count",
-                          std::to_string(
-                              state_->resources.compensationTables.size()));
+                    .with("count", std::to_string(tables.size()));
             }
-            for (const ImageSurface& table :
-                 state_->resources.compensationTables) {
-                inputs.images.push_back(table);
+            for (ImageSurface& table : tables) {
+                inputs.images.push_back(std::move(table));
             }
             CylinderCpstKernelParameters params;
             params.outputWidth =
@@ -380,7 +407,7 @@ public:
             params.meshContainsIntraFrameStabilization =
                 state_->frame.meshContainsIntraFrameStabilization ? 1U : 0U;
             params.cpstSourceHeight = state_->frame.cpstSourceHeight;
-            params.extAlphaHeight = state_->frame.extAlphaHeight;
+            params.extAlphaHeight = extAlphaHeight;
             params.edgeExtAlphaHeight = state_->frame.edgeExtAlphaHeight;
             writeParameters(inputs, params);
             return inputs;
@@ -410,6 +437,59 @@ public:
     }
 
 private:
+    // 本帧的七张表：从交接口取分析结果 → 打包 → 上传到柱面那一步所在的域。
+    //
+    // **上传发生在每一帧。** 七张表每帧都不同（它们是这一帧重叠带的统计解出来
+    // 的），所以这不是"本该只做一次的事做了 N 次"。七张加起来是
+    // `7 × width × 4ch × 4B` 量级——8K 宽也就几百 KB，与一帧全景面比可以忽略。
+    struct FrameTables {
+        std::vector<ImageSurface> images;
+        // alpha 帽的长度**来自分析**，不来自调用方写的每帧参数：它是
+        // `ceil((extent-1) × 源图高度)`，而 extent 是补偿构造时算出来的。
+        // 让调用方再写一遍就有两份可以分叉的事实，而分叉那一刻 kernel 只会说
+        // "CPST alpha 宽度不一致"。
+        std::int32_t extAlphaHeight = 0;
+    };
+
+    Result<FrameTables> buildFrameTables(const FrameSet& frames) {
+        auto taken = state_->resources.compensationExchange->take(frames.id());
+        if (!taken) {
+            // 三种情形都到这里：合成那一步没跑、跑了但没交出来、以及交接口里
+            // 那一份属于别的帧。诊断里把交接口的状态原样写出来，因为三者的修法
+            // 完全不同。
+            return makeError(domain::runtime, ErrorCode::notReady,
+                             "本帧没有可用的逐列补偿分析结果")
+                .with("frame", describe(frames.id()))
+                .with("held",
+                      state_->resources.compensationExchange->pending()
+                          ? describe(
+                                state_->resources.compensationExchange->frame())
+                          : std::string{"none"});
+        }
+        auto packed = packCompensationTables(taken.value().view());
+        if (!packed) return std::move(packed).error();
+        FrameTables out;
+        out.extAlphaHeight = taken.value().extAlphaHeight;
+        std::vector<ImageSurface>& tables = out.images;
+        tables.reserve(kCompensationTableCount);
+        for (std::size_t slot = 0; slot < kCompensationTableCount; ++slot) {
+            const std::vector<float>& values = packed.value().values[slot];
+            const auto* bytes =
+                reinterpret_cast<const std::byte*>(values.data());
+            auto surface = state_->resources.compensationUploader->image(
+                packed.value().descriptors[slot],
+                std::span<const std::byte>{bytes,
+                                           values.size() * sizeof(float)});
+            if (!surface) {
+                return std::move(surface).error().with(
+                    "table", compensationTableName(
+                                 static_cast<CompensationTableSlot>(slot)));
+            }
+            tables.push_back(std::move(surface).value());
+        }
+        return out;
+    }
+
     SharedState state_;
 };
 
@@ -428,14 +508,23 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
                          "绑定缺网格、遮罩或 texcoord 表，或者两只眼用了同一个"
                          "相机号");
     }
-    if (colorAdjust &&
+    if (colorAdjust && resources.compensationExchange == nullptr &&
         resources.compensationTables.size() != kCompensationTableCount) {
-        // 在这里拒绝，不等到第一帧：调用方给了 colorAdjust 却少给表，说明它拿
-        // 错了一套资源，而第一帧才失败时已经离现场很远了。
+        // 在这里拒绝，不等到第一帧：调用方给了 colorAdjust 却既没给交接口也没给
+        // 七张写死的表，说明它拿错了一套资源，而第一帧才失败时已经离现场很远了。
+        //
+        // 给了交接口时这里**不能**要求那七张——产品路径上的表是每帧现算的，
+        // 构造这一刻还不存在。
         return makeError(domain::runtime, ErrorCode::invalidArgument,
-                         "colorAdjust 需要七张逐列补偿表")
+                         "colorAdjust 需要七张逐列补偿表或者一个补偿交接口")
             .with("count",
                   std::to_string(resources.compensationTables.size()));
+    }
+    if (!colorAdjust && resources.compensationExchange != nullptr) {
+        // 反过来也要拒：给了交接口却没开 colorAdjust，那七张表永远不会被取走，
+        // 而合成那一步也不会做补偿分析——调用方以为开了颜色补偿，其实没有。
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "给了补偿交接口却没有开 colorAdjust");
     }
     auto state = std::make_unique<State>();
     state->configuration = configuration;

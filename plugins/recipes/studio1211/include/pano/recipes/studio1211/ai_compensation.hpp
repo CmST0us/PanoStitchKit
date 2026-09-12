@@ -34,7 +34,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
+#include "pano/core/identifiers.hpp"
 #include "pano/core/result.hpp"
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/platforms/host/photometric.hpp"
@@ -110,6 +112,90 @@ private:
     std::size_t dspWidth_ = 0;
     std::size_t dspHeight_ = 0;
     std::size_t frames_ = 0;
+};
+
+// 片段级的持有者。**几何在第一帧才知道**：要分析的是裁出 core 之后那一对，而
+// core 的高度由两个裁剪比例决定，调用方手里只有整条 seam 的尺寸。所以驱动是第一
+// 帧懒建的；之后尺寸变了如实拒绝，而不是悄悄重建——重建会清掉跨帧历史，表现为
+// 某一帧的补偿量突变，而画面上那是一次亮度跳变，不是报错。
+class AiCompensationSession final : public AiCompensationAnalyzing {
+public:
+    explicit AiCompensationSession(bool useLsc = false,
+                                   std::int32_t precedingOverlap = 0)
+        : useLsc_(useLsc), precedingOverlap_(precedingOverlap) {}
+
+    Result<AiCompensationFrame> analyze(
+        const platforms::host::ImageSpan& first,
+        const platforms::host::ImageSpan& second) override;
+
+    // 清跨帧历史，**保留几何**。seek 之后用它。
+    void reset();
+    bool ready() const noexcept { return driver_.has_value(); }
+    std::size_t frameCount() const noexcept {
+        return driver_ ? driver_->frameCount() : 0U;
+    }
+
+private:
+    std::optional<AiCompensationDriver> driver_;
+    bool useLsc_ = false;
+    std::int32_t precedingOverlap_ = 0;
+};
+
+// 本帧的七张表从 `ai.compose` 交到 `cylinder`：同一个配方内部的一次交接。
+//
+// 为什么要有它：那七张表是补偿分析的**第二个产物**，而分析发生在 ai.compose
+// 那一步（它的融合要用同一次分析的另一半）。柱面那一步要用它们，但它们做不成
+// stage 的输出面——七个描述符各不相同，而 `StageRequirement` 是一个描述符加一个
+// 数量；而且它们依赖同一帧 PanoRect 的输出，那是执行器一次 `run()` 中途才有的。
+//
+// **交接必须是可核对的，否则它就是一条静默的侧通道。** 三步各有守卫，而三步
+// 恰好就是执行器本来的顺序（绑定 → provider → 下一步的绑定）：
+//
+//   1. `expect(frame)`：ai.compose 的**绑定**声明本帧是哪一帧，并清掉上一帧
+//      没被取走的那一份。帧身份用整个 `FrameID`（clip + epoch + sequence）——
+//      只用序号会让 seek 之后的第 5 帧与上一段的第 5 帧看起来是同一帧。
+//   2. `publish(tables)`：分析那一步交出七张表。没人声明过本帧时如实拒绝，
+//      那说明绑定与 provider 的顺序不对。
+//   3. `take(frame)`：柱面那一步取走，**取走即清空**。帧号不符、或者还没交出来
+//      时返回空，调用方如实报错，而不是拿上一帧的表（拿上一帧不报错，只会让整幅
+//      的颜色补偿慢一帧，运动画面上表现为拖影）。
+class CompensationTableExchange {
+public:
+    void expect(const FrameID& frame) {
+        frame_ = frame;
+        expecting_ = true;
+        tables_.reset();
+    }
+
+    Status publish(ColumnCompensationStorage tables) {
+        if (!expecting_) {
+            return makeError(domain::runtime, ErrorCode::internalError,
+                             "没有谁声明过本帧，七张补偿表无处交接");
+        }
+        tables_ = std::move(tables);
+        return success();
+    }
+
+    std::optional<ColumnCompensationStorage> take(const FrameID& frame) {
+        if (!tables_ || !expecting_ || !(frame_ == frame)) return std::nullopt;
+        std::optional<ColumnCompensationStorage> out = std::move(tables_);
+        tables_.reset();
+        expecting_ = false;
+        return out;
+    }
+
+    bool expecting() const noexcept { return expecting_; }
+    bool pending() const noexcept { return tables_.has_value(); }
+    const FrameID& frame() const noexcept { return frame_; }
+    void clear() noexcept {
+        tables_.reset();
+        expecting_ = false;
+    }
+
+private:
+    std::optional<ColumnCompensationStorage> tables_;
+    FrameID frame_;
+    bool expecting_ = false;
 };
 
 }  // namespace pano::recipes::studio1211
