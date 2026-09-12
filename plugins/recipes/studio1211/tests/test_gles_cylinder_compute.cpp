@@ -8,8 +8,11 @@
 // 这里钉住三件事：
 //
 //   1. GLES 适配把十张图、两块缓冲、一份参数接对了——与便利入口
-//      `kernels::cylinder(...)` 逐位相同。那条便利入口自己已经与旧实现对照过，
-//      所以这一条把适配层接进了那条链。
+//      `kernels::cylinder(...)` **行序倒置后**逐位相同。那条便利入口自己已经与
+//      旧实现对照过，所以这一条把适配层接进了那条链。行序那一条是 D-8 记录的
+//      偏差：GL 的 framebuffer 首行在底部，便利入口在读回时翻转，而
+//      `ComputeProviding` 交出去的是纹理本身。用例显式断言"不倒置时不相同"，
+//      那才是把这个差异钉住而不是绕过它。
 //   2. **它拒绝 `studio1211.cylinder`（colorAdjust=0）**，与 Metal 一致而与 host
 //      不同：那条着色器总是应用 CPST，没有不应用的分支。"故意的不同"必须被断言，
 //      否则有人把它"修成一致"时没有任何东西会红。
@@ -491,22 +494,45 @@ int main() {
     auto plane = view.value()->plane(0U);
     if (!plane) return 1;
 
-    std::size_t differing = 0;
-    for (std::uint32_t y = 0; y < kOutHeight; ++y) {
-        const auto* want = reinterpret_cast<const std::uint16_t*>(
+    // ---- 行序：适配层交出的是**行序倒置**的那一份（D-8）----
+    //
+    // GL 的 framebuffer 首行在底部，所以光栅化产生的纹理是自下而上的。便利入口
+    // `cylinder()` 在读回时翻转，于是它交出的是自上而下的图；而
+    // `ComputeProviding` 这条路上交出去的是**纹理本身**，`copyToHost` 逐行照读，
+    // 不翻转。
+    //
+    // 这一段因此按"倒置之后逐位相同"来断言，**并且显式断言不倒置时不相同**——
+    // 那才是把这个差异钉住的方式。它是 D-8 记录的偏差，不是这个适配的缺陷：
+    // 同一条路上的 PanoRect 也是这样，两者一起等一次统一。
+    const auto referenceRow = [&](std::uint32_t y) {
+        return reinterpret_cast<const std::uint16_t*>(
             reinterpret_cast<const std::uint8_t*>(
                 reference.value().half_bits.data()) +
             static_cast<std::size_t>(y) * reference.value().rowStride);
-        const auto* have = reinterpret_cast<const std::uint16_t*>(
-            plane.value().data + static_cast<std::size_t>(y) *
-                plane.value().rowStride);
+    };
+    const auto renderedRow = [&](std::uint32_t y) {
+        return reinterpret_cast<const std::uint16_t*>(
+            plane.value().data +
+            static_cast<std::size_t>(y) * plane.value().rowStride);
+    };
+    std::size_t differingFlipped = 0;
+    std::size_t differingDirect = 0;
+    for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+        const std::uint16_t* want = referenceRow(kOutHeight - 1U - y);
+        const std::uint16_t* direct = referenceRow(y);
+        const std::uint16_t* have = renderedRow(y);
         for (std::uint32_t index = 0; index < kOutWidth * 4U; ++index) {
-            if (want[index] != have[index]) ++differing;
+            if (want[index] != have[index]) ++differingFlipped;
+            if (direct[index] != have[index]) ++differingDirect;
         }
     }
-    std::printf("  与便利入口不同的半字：%zu / %u\n", differing,
-                kOutWidth * kOutHeight * 4U);
-    check(differing == 0U, "GLES 适配与便利入口逐位相同");
+    std::printf("  倒置后不同的半字：%zu / %u（不倒置：%zu）\n", differingFlipped,
+                kOutWidth * kOutHeight * 4U, differingDirect);
+    check(differingFlipped == 0U, "GLES 适配与便利入口**行序倒置后**逐位相同");
+    // 非空对照：参考图上下不对称，所以"不倒置"必须**不**相同。少了这条，一张
+    // 上下对称的图会让上面那条毫无意义。
+    check(differingDirect != 0U,
+          "参考图上下不对称，因此不倒置时确实不同（D-8 的证据）");
 
     // ---- textureScale != 1 被拒绝 ----
     //
