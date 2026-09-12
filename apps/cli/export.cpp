@@ -341,7 +341,17 @@ Status run(const Options& options) {
     const osv::CameraStreamInfo& masterStream =
         info.cameraStreams[swapEyes ? 0U : 1U];
 
-    // ---- 二、几何 ----
+    // ---- 二、这台机器 ----
+    //
+    // **探测排在几何之前**：几何要声明计算后端（重叠带的降分辨率是 GLES 那条链的
+    // 产品限制），而"这台机器上是哪个后端"只有探测回答得了。探测本身不依赖几何。
+    MachineOptions machineOptions;
+    machineOptions.enableGpu = !options.hostOnly;
+    auto probed = Machine::probe(machineOptions);
+    if (!probed) return Status{std::move(probed).error()};
+    Machine& machine = *probed.value();
+
+    // ---- 三、几何 ----
     recipe::Oq101Requirements requested;
     requested.inputWidth = masterStream.width;
     requested.inputHeight = masterStream.height;
@@ -350,6 +360,20 @@ Status run(const Options& options) {
     requested.resourceRoot = options.resourceRoot;
     requested.rknnModel = options.rknnModel;
     requested.seamWidth = options.seamWidth;
+    // **重叠带的降分辨率是 GLES 那条链的产品限制**（`oq101Limits`：只在普通 GLES
+    // 链上开放、只接受四个取值）。这里把后端声明成这台机器上的那个，否则给了
+    // `--seam-width` 会被那条限制拒掉——而拒绝的理由听起来像"这个值不合法"，
+    // 其实是"你声明的后端不是 GLES"。
+    //
+    // 旧实现的 Linux CLI 默认就是 `--seam-width 960`，所以**要与它对拍就得能表达
+    // 同一个值**：两侧的 AI 重叠在不同分辨率上跑出来的成片差的是整幅的低频
+    // （补偿的增益按另一个网格解出来），而那与任何一步的实现都无关。
+    if (const Machine::GpuHandles* handles = machine.gpu();
+        handles != nullptr && handles->usingGles) {
+        requested.computeBackend = recipe::Oq101ComputeBackend::openglEs;
+    } else if (options.hostOnly) {
+        requested.computeBackend = recipe::Oq101ComputeBackend::cpu;
+    }
     if (!options.rknnModel.empty()) {
         requested.inferenceBackend = recipe::Oq101InferenceBackend::rknnFp16;
     }
@@ -358,12 +382,7 @@ Status run(const Options& options) {
     const recipe::Oq101Configuration configuration =
         resolved.value().configuration;
 
-    // ---- 三、机器与 provider ----
-    MachineOptions machineOptions;
-    machineOptions.enableGpu = !options.hostOnly;
-    auto probed = Machine::probe(machineOptions);
-    if (!probed) return Status{std::move(probed).error()};
-    Machine& machine = *probed.value();
+    // ---- 四、provider ----
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
     assets.rknnModel = options.rknnModel;

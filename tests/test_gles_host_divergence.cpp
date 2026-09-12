@@ -35,8 +35,12 @@
 #include "pano/platforms/host/compensation_prepare.hpp"
 #include "pano/platforms/host/flow_resample.hpp"
 #include "pano/platforms/host/image_view.hpp"
+#include "pano/platforms/host/photometric.hpp"
+#include "pano/platforms/host/seam_blend.hpp"
 #include "pano/platforms/gles/context.hpp"
+#include "pano/recipes/studio1211/ai_compensation.hpp"
 #include "pano/recipes/studio1211/ai_flow.hpp"
+#include "pano/recipes/studio1211/stitch.hpp"
 #include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
 #include "pano/recipes/studio1211/optical_flow.hpp"
 
@@ -127,7 +131,123 @@ int main() {
         second.data(), kSeamWidth, kSeamHeight, seamRow,
         panostitchkit::PixelFormat::bgra8};
 
-    // ---- 一、warp：只差一个最低位 ----
+    // ---- 一、整个合成那一步：host 对旧实现 GPU ----
+    //
+    // **它排在最前面**：旧实现那一侧的 GL 错误状态是粘性的，而它那几个入口不是
+    // 每一个都在结尾查一次 checkGl。先跑别的会让这一条报出上一条留下的错误，
+    // 而那句话指向的是这里的上传，不是真正的出错处。
+    //
+    // **这是把剩下的问题一次问清楚的那条对拍。** 前三条量的是子步；这一条量的是
+    // warp + 覆盖扫描 + 一次补偿分析 + 补偿融合**合起来**，两侧各走自己的后端
+    // （旧实现在 GLES 上，我们在主机上）。板子上与旧实现的残差（亮度 35.9 dB）在
+    // 排掉八条之后就剩这一步里的东西，而"把它搬到 GPU 上"是一次大重构——**先量，
+    // 再决定**：今天已经有两条被这样推翻了（补偿统计的模糊、输入的 YUV→RGB）。
+    //
+    // 接缝由调用方给，两侧同一个：动态接缝的求解不在这条对拍的范围里。
+    {
+        constexpr std::uint32_t kFlowWidth = 480;
+        constexpr std::uint32_t kFlowHeight = 48;
+        std::vector<float> flowValues(
+            static_cast<std::size_t>(kFlowWidth) * kFlowHeight * 2U);
+        for (std::uint32_t y = 0; y < kFlowHeight; ++y) {
+            for (std::uint32_t x = 0; x < kFlowWidth; ++x) {
+                const std::size_t at =
+                    (static_cast<std::size_t>(y) * kFlowWidth + x) * 2U;
+                flowValues[at + 0U] =
+                    2.75F * std::sin(0.013F * static_cast<float>(x));
+                flowValues[at + 1U] =
+                    1.75F * std::cos(0.009F * static_cast<float>(y));
+            }
+        }
+        // 接缝：中间附近逐列缓变。常数一条会让"接缝位置参与了吗"无法观测。
+        std::vector<std::int32_t> seam(kSeamWidth);
+        for (std::uint32_t x = 0; x < kSeamWidth; ++x) {
+            seam[x] = static_cast<std::int32_t>(
+                kSeamHeight / 2U +
+                static_cast<std::uint32_t>(8.0F *
+                                          std::sin(0.002F *
+                                                   static_cast<float>(x))));
+        }
+        const float scaleX =
+            static_cast<float>(kSeamWidth) / static_cast<float>(kFlowWidth);
+        const float scaleY =
+            static_cast<float>(kSeamHeight) / static_cast<float>(kFlowHeight);
+
+        // ---- 我们这一侧 ----
+        auto thresholds =
+            platforms::host::calculateWarpThresholds(firstSpan, secondSpan);
+        platforms::host::FlowSpan alignment;
+        alignment.values = flowValues.data();
+        alignment.width = kFlowWidth;
+        alignment.height = kFlowHeight;
+        alignment.rowStride = static_cast<std::size_t>(kFlowWidth) * 2U;
+        recipe::FlowWarpOptions warpOptions;
+        warpOptions.scaleFactorW = scaleX;
+        warpOptions.scaleFactorH = scaleY;
+        check(thresholds.hasValue(), "合成：逐列阈值算出来了");
+        if (thresholds) {
+        auto warped = recipe::warpAiFlowAlignedPair(
+            firstSpan, secondSpan, alignment, thresholds.value(), warpOptions);
+        check(warped.hasValue(), "合成：host 的 warp 跑通");
+        if (warped) {
+            auto bounds = recipe::updateWarpedMaskBoundaries(
+                warped.value().upper.span(), warped.value().lower.span(), 0.99F);
+            check(bounds.hasValue(), "合成：host 的覆盖扫描跑通");
+            recipe::AiCompensationSession session;
+            auto analyzed = session.analyze(warped.value().upper.span(),
+                                            warped.value().lower.span());
+            check(analyzed.hasValue(), "合成：host 的补偿分析跑通");
+            if (!bounds || !analyzed) return failures == 0 ? 0 : 1;
+            auto blended = platforms::host::blendCompensatedSeam(
+                warped.value().upper.span(), warped.value().lower.span(),
+                bounds.value(), seam, analyzed.value().parameters,
+                // 参考实现的 device_type：OQ101 传 2。
+                platforms::host::CompensationDevice::keepTranslucent,
+                platforms::host::studio1211CompensatedSeamBlend());
+            check(blended.hasValue(), "合成：host 的补偿融合跑通");
+
+            // ---- 旧实现那一侧（GPU） ----
+            panostitchkit::FlowField legacyFlow;
+            legacyFlow.width = kFlowWidth;
+            legacyFlow.height = kFlowHeight;
+            legacyFlow.row_stride = static_cast<std::size_t>(kFlowWidth) * 2U;
+            legacyFlow.values = flowValues;
+            panostitchkit::DjiAiCompensationAnalyzer analyzer;
+            check(analyzer.initialize(kSeamWidth, kSeamHeight, 0).operator bool(),
+                  "合成：旧实现的分析器初始化");
+            auto legacyOverlap = legacy.aiOverlap(
+                firstView, secondView, legacyFlow, seam, scaleX, scaleY,
+                analyzer, /*device_type=*/2, /*use_lsc=*/false);
+            check(legacyOverlap.operator bool(),
+                  std::string{"合成：旧实现 GPU 那条跑通"} +
+                      (legacyOverlap ? std::string{}
+                                     : " " + legacyOverlap.status().message));
+            if (blended && legacyOverlap) {
+                const panostitchkit::Image& want =
+                    legacyOverlap.value().blended.image;
+                const platforms::host::ImageBuffer& got = blended.value();
+                check(want.width == kSeamWidth && want.height == kSeamHeight,
+                      "合成：旧实现交回来的尺寸符合请求");
+                if (want.width == kSeamWidth && want.height == kSeamHeight) {
+                    const psk_test::FlipParity parity =
+                        psk_test::compareRowsBytes(
+                            want.pixels.data(), want.row_stride,
+                            got.pixels.data(), got.rowStride, kSeamHeight,
+                            seamRow);
+                    psk_test::printParity("合成整步", parity);
+                    // **这一条只记录量级，不断言相等。** 两侧的后端不同（融合在
+                    // GLES 上对在主机上），跨后端不保证逐位相同——但"差多少"决定
+                    // 要不要为它做那次重构，所以它必须被量着。上限定得宽：真正的
+                    // 结构错误（接缝接反、补偿没应用、两眼换位）会差得远超它。
+                    check(parity.fraction() < 0.90,
+                          "合成整步：不同的比例不到 90%（结构没错）");
+                }
+            }
+        }
+        }
+    }
+
+    // ---- 二、warp：只差一个最低位 ----
     {
         constexpr std::uint32_t kFlowWidth = 480;
         constexpr std::uint32_t kFlowHeight = 48;
@@ -208,7 +328,7 @@ int main() {
         }
     }
 
-    // ---- 二、补偿统计量：缩放相同，模糊是**两个不同的滤波器** ----
+    // ---- 三、补偿统计量：缩放相同，模糊是**两个不同的滤波器** ----
     {
         auto hostPrepared = platforms::host::prepareCompensationImages(
             firstSpan, secondSpan, 0U, kSeamHeight, kDspWidth, kDspHeight);
@@ -257,7 +377,7 @@ int main() {
         }
     }
 
-    // ---- 三、GLES 那一份前置与旧实现 GPU 逐字节相同 ----
+    // ---- 四、GLES 那一份前置与旧实现 GPU 逐字节相同 ----
     //
     // 上面第二条说的是"host 与旧实现 GLES 是两个滤波器"。那件事的修法是给补偿
     // 统计量的前置立一个口，并在有 GLES 的机器上注入 GLES 那一份
