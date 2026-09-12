@@ -387,6 +387,31 @@ void testCompositionValidation() {
     unnamedReference.numerics.referenceProfile = "studio1211.macos.arm64";
     CHECK(unnamedReference.validate().hasValue());
 
+    // boundedError 必须带上界。**没有上界的"有界误差"比 native 更糟**：选它什么
+    // 也不承诺，而这个词让人以为有。
+    Composition unboundedError = composition;
+    unboundedError.numerics.kind = NumericalPolicy::Kind::boundedError;
+    CHECK(!unboundedError.validate().hasValue());
+    unboundedError.numerics.envelope = ErrorEnvelope{};
+    CHECK(unboundedError.validate().hasValue());
+    // 两个字段都要有意义：0 ulp 等于"逐位相同"，那是 reference 的承诺，不是这条；
+    // 比例为 0 同理。
+    unboundedError.numerics.envelope = ErrorEnvelope{0U, 0.003};
+    CHECK(!unboundedError.validate().hasValue());
+    unboundedError.numerics.envelope = ErrorEnvelope{1U, 0.0};
+    CHECK(!unboundedError.validate().hasValue());
+    unboundedError.numerics.envelope = ErrorEnvelope{1U, 1.5};
+    CHECK(!unboundedError.validate().hasValue());
+
+    // native **不该**带这两样：带了说明调用方以为它有承诺。
+    Composition confusedNative = composition;
+    confusedNative.numerics.kind = NumericalPolicy::Kind::native;
+    confusedNative.numerics.envelope = ErrorEnvelope{};
+    CHECK(!confusedNative.validate().hasValue());
+    Composition namedNative = composition;
+    namedNative.numerics.referenceProfile = "studio1211.macos.arm64";
+    CHECK(!namedNative.validate().hasValue());
+
     Composition noRecipe = composition;
     noRecipe.recipe = RecipeID{};
     CHECK(!noRecipe.validate().hasValue());

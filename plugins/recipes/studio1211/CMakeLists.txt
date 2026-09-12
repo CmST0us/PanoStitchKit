@@ -234,7 +234,8 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 
     add_executable(pano_test_recipe_oq101_limits tests/test_oq101_limits.cpp)
     target_link_libraries(pano_test_recipe_oq101_limits
-        PRIVATE Pano::RecipeStudio1211)
+        PRIVATE Pano::RecipeStudio1211 Pano::Runtime Pano::Platform
+                Pano::HostProvider Pano::Testing)
     set_target_properties(pano_test_recipe_oq101_limits PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME recipe.studio1211.oq101_limits
