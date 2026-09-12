@@ -31,9 +31,16 @@
 #include "pano/platforms/gles/resource_cache.hpp"
 #include "pano/platforms/gles/transfer.hpp"
 
+#include "gles_flip_parity.hpp"
+
 namespace {
 
 int failures = 0;
+
+// 板子上量到的是 2/32768 到 9/32768（0.006%–0.03%）。上限与 pano_rect 那条同为
+// 0.5%，理由见 `gles_flip_parity.hpp`。
+constexpr double kMaxRoundingFraction = 0.005;
+constexpr double kMinInvertedFraction = 0.05;
 
 void check(bool ok, const std::string& what) {
     std::printf("  %s %s\n", ok ? "[ok]  " : "[FAIL]", what.c_str());
@@ -221,6 +228,7 @@ int main() {
     };
 
     unsigned nonZero = 0;
+    unsigned rowOrderGuards = 0;
     for (unsigned index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
         const Case& item = cases[index];
         const panostitchkit::Rgba16FloatImage master = makeEye(kEyeSide, kEyeSide, 0.05F);
@@ -338,29 +346,41 @@ int main() {
         check(!allZero(want.half_bits), std::string(item.name) + "：输出不是全零");
         if (!allZero(want.half_bits)) ++nonZero;
 
-        const bool identical =
-            want.half_bits.size() == got.half_bits.size() &&
-            std::memcmp(want.half_bits.data(), got.half_bits.data(),
-                        want.half_bits.size() * sizeof(std::uint16_t)) == 0;
-        check(identical, std::string(item.name) + "：与旧实现逐位相同");
-        if (!identical) {
-            std::size_t differing = 0;
-            std::size_t first = 0;
-            for (std::size_t i = 0; i < want.half_bits.size(); ++i) {
-                if (want.half_bits[i] != got.half_bits[i]) {
-                    if (differing == 0) first = i;
-                    ++differing;
-                }
-            }
-            std::printf("      %zu / %zu 个 half 不同，首个在 index %zu："
-                        "旧=0x%04x 新=0x%04x\n",
-                        differing, want.half_bits.size(), first,
-                        want.half_bits[first], got.half_bits[first]);
+        // D-8 之后这一条不再是"逐位相同"，而是"只差光栅舍入"——理由与判据都在
+        // `gles_flip_parity.hpp` 的抬头里。
+        if (want.half_bits.size() != got.half_bits.size()) {
+            check(false, std::string(item.name) + "：样本数不一致");
+            continue;
         }
+        const psk_test::FlipParity parity = psk_test::compareHalves(
+            want.half_bits.data(), got.half_bits.data(), want.half_bits.size());
+        psk_test::printParity("同序", parity);
+        check(parity.withinRoundingNoise(kMaxRoundingFraction),
+              std::string(item.name) +
+                  "：与旧实现只差光栅舍入（每处正好一步）");
+        // 行序守卫：倒置的参照必须差得多得多。只在参照自身不上下对称时才谈得上。
+        const std::vector<std::uint16_t> inverted = psk_test::invertRowsHalves(
+            want.half_bits.data(), want.width, want.height, 4U);
+        const psk_test::FlipParity symmetry = psk_test::compareHalves(
+            want.half_bits.data(), inverted.data(), want.half_bits.size());
+        if (symmetry.fraction() <= kMinInvertedFraction) {
+            std::printf("      参照上下对称（%.4f%%），"
+                        "这一格不含行序信息，守卫跳过\n",
+                        symmetry.fraction() * 100.0);
+            continue;
+        }
+        const psk_test::FlipParity against = psk_test::compareHalves(
+            inverted.data(), got.half_bits.data(), got.half_bits.size());
+        check(against.fraction() > kMinInvertedFraction,
+              std::string(item.name) + "：与上下倒置的参照差得多得多（行序守卫）");
+        ++rowOrderGuards;
     }
 
     check(nonZero == sizeof(cases) / sizeof(cases[0]),
           "每条用例都渲染出了非零像素（否则逐位相等是平凡的）");
+    std::printf("  行序守卫真的跑过 %u / %zu 格\n", rowOrderGuards,
+                sizeof(cases) / sizeof(cases[0]));
+    check(rowOrderGuards >= 3U, "行序守卫至少在三格上真的跑过");
 
     // seam 的线性过滤覆写：只有当 seam 纹理**来自别处**时才起作用。
     //

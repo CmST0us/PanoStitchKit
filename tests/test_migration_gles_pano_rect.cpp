@@ -28,9 +28,18 @@
 #include "pano/platforms/gles/mesh_slot.hpp"
 #include "pano/platforms/gles/resource_cache.hpp"
 
+#include "gles_flip_parity.hpp"
+
 namespace {
 
 int failures = 0;
+
+// 板子上量到的是 1/16384 到 2/12288（0.006%–0.017%）。给到 0.5% 是为了让
+// "边界样本多一点的素材"不至于变红，同时这个上限仍然是一句很强的话：
+// 99.5% 的样本逐位相同，而不同的每一处都正好差一步。
+constexpr double kMaxRoundingFraction = 0.005;
+// 倒置之后必须差得多得多。夹具是纵向渐变的眼图，倒置会差在绝大多数样本上。
+constexpr double kMinInvertedFraction = 0.05;
 
 void check(bool ok, const std::string& what) {
     std::printf("  %s %s\n", ok ? "[ok]  " : "[FAIL]", what.c_str());
@@ -175,6 +184,7 @@ int main() {
     };
 
     unsigned nonZeroOutputs = 0;
+    unsigned rowOrderGuards = 0;
     std::uint64_t lastGeneration = 0;
     for (unsigned index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
         const Case& item = cases[index];
@@ -260,36 +270,38 @@ int main() {
             ++nonZeroOutputs;
         }
 
+        // D-8 之后这一条不再是"逐位相同"，而是"只差光栅舍入"——理由与判据都在
+        // `gles_flip_parity.hpp` 的抬头里，那里也写了为什么不放宽成容差。
         const auto compare = [&](const panostitchkit::Image& want,
                                  const std::vector<std::uint8_t>& got,
                                  const char* which) {
-            std::size_t differing = 0;
-            std::size_t firstRow = 0;
-            std::size_t firstColumn = 0;
-            for (std::size_t row = 0; row < item.rowCount; ++row) {
-                const std::uint8_t* a = want.pixels.data() + row * want.row_stride;
-                const std::uint8_t* b = got.data() + row * rowStride;
-                for (std::size_t byte = 0; byte < rowStride; ++byte) {
-                    if (a[byte] != b[byte]) {
-                        if (differing == 0) {
-                            firstRow = row;
-                            firstColumn = byte;
-                        }
-                        ++differing;
-                    }
-                }
+            const psk_test::FlipParity parity = psk_test::compareRowsBytes(
+                want.pixels.data(), want.row_stride, got.data(), rowStride,
+                item.rowCount, rowStride);
+            psk_test::printParity(which, parity);
+            check(parity.withinRoundingNoise(kMaxRoundingFraction),
+                  std::string(item.name) + "：" + which +
+                      " 与旧实现只差光栅舍入（每处正好一步）");
+            // 行序守卫：把参照上下倒置再比必须差得多得多，否则上面那条可以由
+            // "行序其实还是反的"平凡满足。只在参照自身不上下对称时才谈得上。
+            const std::vector<std::uint8_t> inverted = psk_test::invertRowsBytes(
+                want.pixels.data(), want.row_stride, item.rowCount, rowStride);
+            const psk_test::FlipParity symmetry = psk_test::compareRowsBytes(
+                want.pixels.data(), want.row_stride, inverted.data(), rowStride,
+                item.rowCount, rowStride);
+            if (symmetry.fraction() <= kMinInvertedFraction) {
+                std::printf("      %s：参照上下对称（%.4f%%），"
+                            "这一格不含行序信息，守卫跳过\n",
+                            which, symmetry.fraction() * 100.0);
+                return;
             }
-            check(differing == 0,
-                  std::string(item.name) + "：" + which + " 与旧实现逐位相同");
-            if (differing != 0) {
-                const std::uint8_t* a =
-                    want.pixels.data() + firstRow * want.row_stride;
-                const std::uint8_t* b = got.data() + firstRow * rowStride;
-                std::printf("      %zu / %zu 字节不同，首个在 row %zu byte %zu："
-                            "旧=%u 新=%u\n",
-                            differing, rowStride * item.rowCount, firstRow,
-                            firstColumn, a[firstColumn], b[firstColumn]);
-            }
+            const psk_test::FlipParity against = psk_test::compareRowsBytes(
+                inverted.data(), rowStride, got.data(), rowStride,
+                item.rowCount, rowStride);
+            check(against.fraction() > kMinInvertedFraction,
+                  std::string(item.name) + "：" + which +
+                      " 与上下倒置的参照差得多得多（行序守卫）");
+            ++rowOrderGuards;
         };
         compare(wantUpper, upper, "upper");
         compare(wantLower, lower, "lower");
@@ -307,6 +319,10 @@ int main() {
     // 全透明输出时逐位相等会平凡成立。
     check(nonZeroOutputs == sizeof(cases) / sizeof(cases[0]),
           "每条用例都渲染出了非零像素（否则逐位相等是平凡的）");
+    // 守卫被跳过的那些格是真的不含行序信息，但**全都跳过**就等于没有守卫。
+    std::printf("  行序守卫真的跑过 %u / %zu 格\n", rowOrderGuards,
+                sizeof(cases) / sizeof(cases[0]) * 2U);
+    check(rowOrderGuards >= 6U, "行序守卫至少在六格上真的跑过");
 
     // maskTexture 本身是遵守标志的——上面那条"无视"只发生在 panoRect kernel 里，
     // 而且只为复现旧 GLES 后端。这里直接验证缓存层的行为，免得以后有人以为
