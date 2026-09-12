@@ -38,6 +38,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/host_compute.cpp
     src/host_inference.cpp
     src/oq101_graph.cpp
+    src/oq101_bindings.cpp
     src/pano_mesh.cpp
     src/pano_rect.cpp
     src/projection.cpp
@@ -195,6 +196,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME recipe.studio1211.ai_stages
         COMMAND pano_test_recipe_ai_stages)
     set_tests_properties(recipe.studio1211.ai_stages PROPERTIES
+        TIMEOUT 900 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_oq101_chain tests/test_oq101_chain.cpp)
+    target_link_libraries(pano_test_recipe_oq101_chain
+        PRIVATE Pano::RecipeStudio1211 Pano::Runtime Pano::Platform
+                Pano::HostProvider Pano::Testing)
+    set_target_properties(pano_test_recipe_oq101_chain PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.oq101_chain
+        COMMAND pano_test_recipe_oq101_chain)
+    set_tests_properties(recipe.studio1211.oq101_chain PROPERTIES
         TIMEOUT 900 LABELS "modules;recipes")
 
     add_executable(pano_test_recipe_oq101_limits tests/test_oq101_limits.cpp)
