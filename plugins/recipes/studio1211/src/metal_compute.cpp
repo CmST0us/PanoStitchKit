@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "pano/platforms/metal/kernels/cylinder.hpp"
+#include "pano/platforms/metal/kernels/global_rotation.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
@@ -61,6 +62,12 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
         return request.imageInputCount == 10U &&
             request.bufferInputCount == 2U && request.outputCount == 1U &&
             request.parameterBytes == sizeof(CylinderCpstKernelParameters) &&
+            isRgba16Float(request.output);
+    }
+    if (request.kernel == kGlobalRotationKernel) {
+        return request.imageInputCount == 1U && request.bufferInputCount == 0U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
             isRgba16Float(request.output);
     }
     // **`studio1211.cylinder`（colorAdjust=0）在这里接不了。** 那条着色器总是
@@ -177,7 +184,49 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
     if (request.kernel == kCylinderCpstKernel) {
         return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
+    if (request.kernel == kGlobalRotationKernel) {
+        return submitGlobalRotation(request, images, parameters, outputs);
+    }
     return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitGlobalRotation(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    GlobalRotationKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转的参数尺寸与输出描述不一致");
+    }
+    if (!isRgba16Float(images[0].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "全局旋转的输入必须是 RGBA16Float");
+    }
+    // **输入输出都已经是 Metal 纹理。** 走便利入口会让它们从 host 字节再走一遍。
+    auto source = pool_->textureFor(images[0].lease().descriptor());
+    if (!source) return std::move(source).error();
+    auto target = pool_->textureFor(outputs[0].descriptor());
+    if (!target) return std::move(target).error();
+
+    platforms::metal::kernels::GlobalRotation3 rotation;
+    rotation.values = params.rowMajor;
+    if (Status ok = platforms::metal::kernels::encodeGlobalRotationInto(
+            *context_, cache_, target.value(), source.value(),
+            images[0].descriptor().width, images[0].descriptor().height,
+            rotation, params.outputWidth, params.outputHeight);
+        !ok) {
+        return std::move(ok).error();
+    }
+    // 渲染已经 commitAndWait 过，所以发布时给一个立即就绪的 Completion——
+    // 与 Cylinder 那一步同一条理由。
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    ++dispatches_;
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
 }
 
 Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitPanoRect(
