@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace pano::platforms::gles {
 namespace {
@@ -51,6 +52,32 @@ Result<TransferFormat> transferFormatOf(const ImageDescriptor& descriptor) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "GLES 传输不支持这种格式")
         .with("descriptor", descriptor.describe());
+}
+
+
+// BGRA 的面在 GLES 域里**以逻辑 RGBA 存储**。
+//
+// 这是这个域的既有约定，不是这里新定的：资源池把 BGRA8 映到 `GL_RGBA8`
+// 内部格式（"通道顺序由着色器与回读时的 format 负责"），片元着色器写的是逻辑
+// RGB，而 `transfer.cpp` 里的 `uploadBgra8` / `readBackBgra8` 正是在主机边界上
+// 做这次交换。
+//
+// 缺了它的后果：主机侧按 BGRA 排的字节被原样塞进逻辑 RGBA 的通道里，R 与 B 互换
+// ——**不报错**，只是颜色不对。而它一直看不见，因为没有任何用例把 GLES 域的面与
+// 另一个域的同一张图比过：`ComputeProviding` 这条路上上传与回读都不交换，两次
+// 错误刚好抵消。
+void swapRedBlue(std::uint8_t* row, std::uint32_t width) noexcept {
+    for (std::uint32_t x = 0; x < width; ++x) {
+        std::uint8_t* pixel = row + static_cast<std::size_t>(x) * 4U;
+        const std::uint8_t red = pixel[0];
+        pixel[0] = pixel[2];
+        pixel[2] = red;
+    }
+}
+
+bool needsRedBlueSwap(const ImageDescriptor& descriptor) noexcept {
+    return descriptor.channels == ChannelOrder::bgra &&
+        descriptor.sample == SampleType::unorm8;
 }
 
 }  // namespace
@@ -131,11 +158,14 @@ Result<ResourceLease> GlesResourceAccess::copyToHost(
         static_cast<std::size_t>(descriptor.width) * format.value().bytesPerPixel;
     // **逐行读。** glReadPixels 只认一个连续的目标缓冲，而目标的行跨度可能
     // 带 padding；一次读满会把 padding 当成像素写进去，整幅错位。
+    const bool swap = needsRedBlueSwap(descriptor);
     for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+        std::uint8_t* target = plane.value().data + row * plane.value().rowStride;
         api.glReadPixels(0, static_cast<GlInt>(row),
                          static_cast<GlSizei>(descriptor.width), 1,
-                         format.value().format, format.value().type,
-                         plane.value().data + row * plane.value().rowStride);
+                         format.value().format, format.value().type, target);
+        // 回读出来的是逻辑 RGBA；BGRA 的面要在主机边界上换回去。见 `swapRedBlue`。
+        if (swap) swapRedBlue(target, descriptor.width);
     }
     api.glBindFramebuffer(kGlFramebuffer, 0);
     if (const GlEnum error = api.glGetError(); error != kGlNoError) {
@@ -180,12 +210,25 @@ Status GlesResourceAccess::uploadFromHost(const ImageSurface& source,
 
     const GlApi& api = pool_->api();
     api.glBindTexture(kGlTexture2d, texture.value());
+    // BGRA 的面要在这里交换 R 与 B：GLES 域里存的是逻辑 RGBA。见 `swapRedBlue`。
+    const bool swap = needsRedBlueSwap(descriptor);
+    std::vector<std::uint8_t> scratch;
+    if (swap) {
+        scratch.resize(static_cast<std::size_t>(descriptor.width) * 4U);
+    }
     // 逐行传，理由同回读：源的行跨度可能带 padding。
     for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+        const std::uint8_t* source =
+            plane.value().data + row * plane.value().rowStride;
+        if (swap) {
+            std::memcpy(scratch.data(), source, scratch.size());
+            swapRedBlue(scratch.data(), descriptor.width);
+            source = scratch.data();
+        }
         api.glTexSubImage2D(kGlTexture2d, 0, 0, static_cast<GlInt>(row),
                             static_cast<GlSizei>(descriptor.width), 1,
                             format.value().format, format.value().type,
-                            plane.value().data + row * plane.value().rowStride);
+                            source);
     }
     api.glBindTexture(kGlTexture2d, 0);
     if (const GlEnum error = api.glGetError(); error != kGlNoError) {
