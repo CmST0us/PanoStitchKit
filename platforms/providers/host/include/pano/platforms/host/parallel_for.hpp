@@ -136,10 +136,14 @@ void parallelForRows(std::size_t rowCount, Function&& function) {
             }
         });
 #else
-    if (workerCount <= 1 || rowCount < kMinimumParallelRows) {
-        function(std::size_t{0}, rowCount);
-        return;
-    }
+    // **行数不够 / 只有一个核的判断也交给池。**
+    //
+    // 这里一度自己先判一次再 return，于是那几次内联根本没进池的计数——
+    // `parallelForRowsInlineRunCount()` 在两个平台上因此统计的不是同一件事，
+    // 而那种不一致只会表现为某个平台上的断言莫名其妙地不成立（板子上实测如此）。
+    // 池里那三条判据（并行度、行数、嵌套）与这里逐字相同，所以少这一层没有
+    // 任何行为变化。
+    (void)workerCount;
     // **常驻 worker 池**，不是每次现建现 join。
     //
     // 这里一度就是"建 N-1 条线程、跑完 join"。一帧里这条路会被走上几十次

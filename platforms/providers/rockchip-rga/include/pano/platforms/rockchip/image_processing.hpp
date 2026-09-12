@@ -26,6 +26,27 @@
 
 namespace pano::platforms::rockchip {
 
+// RGA 在这次转换上**实际**会用哪个 YCbCr 矩阵。
+//
+// 不是"请求里写的那个"——这两者在 YUV→RGB 方向上不一致，见 ROADMAP 的 D-6：
+// 色彩空间字段属于目的通道，而这条路径逐字保留 legacy 的写法（写在源通道上），
+// 于是被静默忽略，转换回落到 BT.601。
+//
+// 把它写成一个纯函数而不是藏在 `supports()` 里，有两个理由：
+//
+//   * 它**不需要硬件**就能被测。`supports()` 第一件事是问这台机器上有没有 RGA，
+//     所以嵌在里面的判断只能在板子上验；而这条规则是请求的纯函数。
+//   * D-6 的决定落地时（把字段挪到目的通道），要改的是**这一个**函数加
+//     `rga_im2d.cpp` 里那两行，而不是散在各处的条件。
+ColorSpec::Matrix rgaActualMatrix(const ImageOperationRequest& request) noexcept;
+
+// 请求声明的矩阵与 RGA 实际会用的那个是否相符。
+//
+// `unspecified` 视为相符：调用方没有对矩阵提出要求。**声明了别的就必须被拒绝**
+// ——此前这条路会接受一份写着 bt709 的 YUV→RGB 请求然后交出 BT.601 的像素，
+// 而下游拿着那份描述去做后续颜色运算，错得毫无征兆。
+bool rgaMatrixAgrees(const ImageOperationRequest& request) noexcept;
+
 class RgaImageProcessing : public ImageProcessing {
 public:
     explicit RgaImageProcessing(

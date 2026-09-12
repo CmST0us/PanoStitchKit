@@ -39,6 +39,15 @@ Result<TransferFormat> transferFormatOf(const ImageDescriptor& descriptor) {
         descriptor.channels == ChannelOrder::rgba) {
         return TransferFormat{kGlRgba, kGlHalfFloat, 8U};
     }
+    // CPST 的补偿表。两通道与四通道是**两条**，理由同资源池里的内部格式表。
+    if (descriptor.sample == SampleType::float32 &&
+        descriptor.channels == ChannelOrder::rgba) {
+        return TransferFormat{kGlRgba, kGlFloat, 16U};
+    }
+    if (descriptor.sample == SampleType::float32 &&
+        descriptor.channels == ChannelOrder::rg) {
+        return TransferFormat{kGlRg, kGlFloat, 8U};
+    }
     return makeError(domain::platform, ErrorCode::unsupported,
                      "GLES 传输不支持这种格式")
         .with("descriptor", descriptor.describe());

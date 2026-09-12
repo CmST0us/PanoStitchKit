@@ -26,7 +26,35 @@ bool isSupportedFormat(const ImageDescriptor& descriptor) {
     return false;
 }
 
+// 是否是 RGBA8 之外的（也就是 YUV 的）格式。RGA 这条路上只有这两类。
+bool isYuv(const ImageDescriptor& descriptor) noexcept {
+    return descriptor.channels == ChannelOrder::yuv420SemiPlanar;
+}
+
 }  // namespace
+
+ColorSpec::Matrix rgaActualMatrix(const ImageOperationRequest& request) noexcept {
+    const bool sourceYuv = isYuv(request.source);
+    const bool destinationYuv = isYuv(request.destination);
+    if (sourceYuv && !destinationYuv) {
+        // **YUV→RGB：BT.601。** 色彩空间值写在源通道上被忽略，回落到 RGA 的
+        // 默认。实测数据在 `rga_im2d.cpp` 里那段注释。
+        return ColorSpec::Matrix::bt601;
+    }
+    if (!sourceYuv && destinationYuv) {
+        // RGB→YUV：legacy 把值放在了目的通道上，生效，确实是 BT.709。
+        return ColorSpec::Matrix::bt709;
+    }
+    // 同类之间不转矩阵（YUV→YUV 是重排，RGB→RGB 是拷贝），所以"实际用了哪个
+    // 矩阵"没有意义——按请求里的说法算相符。
+    return request.destination.color.matrix;
+}
+
+bool rgaMatrixAgrees(const ImageOperationRequest& request) noexcept {
+    const ColorSpec::Matrix declared = request.destination.color.matrix;
+    if (declared == ColorSpec::Matrix::unspecified) return true;
+    return declared == rgaActualMatrix(request);
+}
 
 bool RgaImageProcessing::supports(const ImageOperationRequest& request) const {
     // 这台机器上没有 RGA 时如实说不。返回 true 然后在第一帧失败，正是
@@ -43,6 +71,9 @@ bool RgaImageProcessing::supports(const ImageOperationRequest& request) const {
         !isSupportedFormat(request.destination)) {
         return false;
     }
+    // **声明的矩阵与实际会用的那个必须相符。** 见 `rgaMatrixAgrees` 的抬头：
+    // 此前这里会接受一份写着 bt709 的 YUV→RGB 请求，然后交出 BT.601 的像素。
+    if (!rgaMatrixAgrees(request)) return false;
     // copy 不改格式也不改尺寸；改了就不是 copy 了。
     if (request.operation == ImageOperation::copy) {
         return request.source.width == request.destination.width &&

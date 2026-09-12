@@ -112,6 +112,10 @@ inline constexpr GlEnum kGlRg16ui = 0x823A;
 inline constexpr GlEnum kGlRgba8 = 0x8058;
 inline constexpr GlEnum kGlRgba16f = 0x881A;
 inline constexpr GlEnum kGlRgba32f = 0x8814;
+// CPST 的逐列补偿表里有两通道的那几张（装 master/slave 两路）。**必须与
+// RGBA32F 分开列**：按四通道分配一张两通道的表，宽度对得上而每行多读一倍，
+// 采样出来的是相邻列的值，不报错。
+inline constexpr GlEnum kGlRg32f = 0x8230;
 
 // 像素传输格式与类型。
 inline constexpr GlEnum kGlRed = 0x1903;
