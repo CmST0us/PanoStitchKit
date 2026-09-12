@@ -251,6 +251,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.studio1211.oq101_limits PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 
+    add_executable(pano_test_recipe_compensation_driver
+        tests/test_compensation_driver.cpp)
+    target_link_libraries(pano_test_recipe_compensation_driver
+        PRIVATE Pano::RecipeStudio1211 Pano::HostProvider)
+    set_target_properties(pano_test_recipe_compensation_driver PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.compensation_driver
+        COMMAND pano_test_recipe_compensation_driver)
+    set_tests_properties(recipe.studio1211.compensation_driver PROPERTIES
+        TIMEOUT 600 LABELS "modules;recipes")
+
     add_executable(pano_test_recipe_oq101_geometry
         tests/test_oq101_geometry.cpp)
     target_link_libraries(pano_test_recipe_oq101_geometry

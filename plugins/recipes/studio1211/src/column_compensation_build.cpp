@@ -88,4 +88,68 @@ Result<ColumnCompensationStorage> buildColumnCompensation(
     return storage;
 }
 
+CompensationFrameDriver::CompensationFrameDriver(
+    CompensationInitialization initialization, CompensationAlphaLayout alpha,
+    std::size_t renderWidth, std::size_t alphaHeight)
+    : state_(initialization.state),
+      options_(initialization.options),
+      alpha_(std::move(alpha)),
+      initialState_(std::move(initialization.state)),
+      renderWidth_(renderWidth),
+      alphaHeight_(alphaHeight) {}
+
+Result<CompensationFrameDriver> CompensationFrameDriver::create(
+    std::size_t renderWidth, std::size_t renderHeight,
+    std::size_t extentHeight) {
+    auto initialization =
+        initializeCompensation(renderWidth, renderHeight, extentHeight);
+    if (!initialization) return std::move(initialization).error();
+    // **alpha 布局是片段级的。** 每帧重建不会报错，只是白算——它里面有 `pow` 与
+    // 一次双向指数平滑。
+    //
+    // 高度用的是 `extentHeight` 非零时的那一个：`initializeCompensation` 的抬头写着
+    // 「给了非零值只改 extent，**不改 DSP 几何**」，而 alpha 帽的长度是按 extent 与
+    // **这个**高度算的。
+    const std::size_t alphaHeight =
+        extentHeight != 0U ? extentHeight : renderHeight;
+    CompensationAlphaOptions alphaOptions;
+    alphaOptions.height = alphaHeight;
+    alphaOptions.extentScale = initialization.value().options.extent;
+    auto alpha = createCompensationAlphaLayout(alphaOptions);
+    if (!alpha) return std::move(alpha).error();
+    return CompensationFrameDriver{std::move(initialization).value(),
+                                   std::move(alpha).value(), renderWidth,
+                                   alphaHeight};
+}
+
+void CompensationFrameDriver::reset() {
+    state_ = initialState_;
+    frames_ = 0;
+}
+
+Result<ColumnCompensationStorage> CompensationFrameDriver::advance(
+    const platforms::host::ImageSpan& first,
+    const platforms::host::ImageSpan& second) {
+    auto analyzed = analyzeCompensationImages(first, second, state_, options_);
+    if (!analyzed) return std::move(analyzed).error();
+    auto storage = buildColumnCompensation(
+        analyzed.value().frame.output.columns, alpha_, renderWidth_,
+        alphaHeight_, options_.extent);
+    if (!storage) return std::move(storage).error();
+    // 两步都成了才换状态。
+    //
+    // **这个顺序目前可证等价于先换再摆**：`buildColumnCompensation` 的失败路径要么
+    // 来自平面长度（分析按 renderWidth 出的，恒一致），要么来自 alpha 帽长度（片段级
+    // 的那一份，恒一致）——所以分析成功之后它不会失败。把状态提前换掉跑不红。留着
+    // 这个顺序不是多余的仪式：哪天在摆 view 之后再加一步（就像几何驱动加上全局矩阵
+    // 那次），它立刻就是载重的，而那时才想起来改它已经晚了。
+    //
+    // 首帧标志**不在这里落**——`analyzeCompensationImages`
+    // 返回的那一份里它已经是 false 了（`compensation_pipeline.cpp` 的
+    // `result.state.firstFrame = false`）。在这里再写一遍是第二份说法。
+    state_ = std::move(analyzed).value().state;
+    ++frames_;
+    return storage;
+}
+
 }  // namespace pano::recipes::studio1211
