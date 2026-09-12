@@ -319,6 +319,11 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
     set_tests_properties(sdk.migration_gles_p010 PROPERTIES LABELS "migration")
     psk_test(migration_gles_ai_resample cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_ai_resample PROPERTIES LABELS "migration")
+    # AI 那四步的前两步接到 GLES 上之后，与旧实现的**产品级联**逐位对照。
+    psk_test(migration_gles_ai_prepare cpp
+        Pano::ProviderGles Pano::HostProvider Pano::RecipeStudio1211
+        Pano::RecipeStudio1211Gles)
+    set_tests_properties(sdk.migration_gles_ai_prepare PROPERTIES LABELS "migration")
     psk_test(migration_gles_cylinder cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_cylinder PROPERTIES LABELS "migration")
     psk_test(migration_gles_pano_rect cpp Pano::ProviderGles)

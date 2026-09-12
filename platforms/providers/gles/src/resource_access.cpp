@@ -156,14 +156,38 @@ Result<ResourceLease> GlesResourceAccess::copyToHost(
 
     const std::size_t rowBytes =
         static_cast<std::size_t>(descriptor.width) * format.value().bytesPerPixel;
-    // **逐行读。** glReadPixels 只认一个连续的目标缓冲，而目标的行跨度可能
-    // 带 padding；一次读满会把 padding 当成像素写进去，整幅错位。
+    // **一次读整幅，不逐行读。**
+    //
+    // 这里原来是 `height` 次 `glReadPixels(0, row, width, 1, ...)`，理由写的是
+    // "目标的行跨度可能带 padding"。板子上实测那条路**在宽面上是错的**：
+    // 7680×768 的面从 x≈2059 起出现越来越密的像素重复（每行同一列开始，44% 的
+    // 字节不同），而同一张纹理一次读整幅就逐字节正确；3840×384 两种写法都对。
+    // 上传那一侧有一模一样的毛病，见 `uploadFromHost`。
+    //
+    // 这条对产品是要紧的：板子上 PanoRect 交出的 seam 正是 7680×768，而 AI 那四
+    // 步在主机上，每帧都要经这一步。也就是说**模型看到的那张图一直是错的**，而
+    // 它不报错——只让成片上接缝一带多一点噪声。
+    //
+    // padding 由一次紧密读 + 逐行分发处理；跨度本来就紧密且不需要换 R/B 时直接
+    // 读进目标，省掉那次拷贝。
     const bool swap = needsRedBlueSwap(descriptor);
+    const bool tight = plane.value().rowStride == rowBytes;
+    std::vector<std::uint8_t> scratch;
+    std::uint8_t* readInto = plane.value().data;
+    if (!tight) {
+        scratch.resize(rowBytes * descriptor.height);
+        readInto = scratch.data();
+    }
+    api.glReadPixels(0, 0, static_cast<GlSizei>(descriptor.width),
+                     static_cast<GlSizei>(descriptor.height),
+                     format.value().format, format.value().type, readInto);
     for (std::uint32_t row = 0; row < descriptor.height; ++row) {
         std::uint8_t* target = plane.value().data + row * plane.value().rowStride;
-        api.glReadPixels(0, static_cast<GlInt>(row),
-                         static_cast<GlSizei>(descriptor.width), 1,
-                         format.value().format, format.value().type, target);
+        if (!tight) {
+            std::memcpy(target, scratch.data() +
+                                    static_cast<std::size_t>(row) * rowBytes,
+                        rowBytes);
+        }
         // 回读出来的是逻辑 RGBA；BGRA 的面要在主机边界上换回去。见 `swapRedBlue`。
         if (swap) swapRedBlue(target, descriptor.width);
     }
@@ -235,24 +259,38 @@ Status GlesResourceAccess::uploadFromHost(const ImageSurface& source,
     api.glBindTexture(kGlTexture2d, texture.value());
     // BGRA 的面要在这里交换 R 与 B：GLES 域里存的是逻辑 RGBA。见 `swapRedBlue`。
     const bool swap = needsRedBlueSwap(descriptor);
+    const std::size_t tightRow = static_cast<std::size_t>(descriptor.width) *
+        format.value().bytesPerPixel;
+
+    // **一次传整幅，不逐行传。**
+    //
+    // 这里原来是 `height` 次 `glTexSubImage2D(..., 0, row, width, 1, ...)`，理由
+    // 写的是"源的行跨度可能带 padding"。板子上实测那条路**在宽面上是错的**：
+    // 7680×768 的面上传再读回，从 x≈2059 起出现越来越密的像素重复（每行同一列
+    // 开始，49% 的字节不同），而同一份字节用整幅一次传就逐字节正确。3840×384
+    // 的面两种写法都对——所以它只在**产品的那个尺寸**上显形，而产品的 seam
+    // 正是 7680×768（composed seam 要传回 GLES 给柱面用）。
+    //
+    // 不做逐行传之后 padding 由一次紧密拷贝处理；跨度本来就紧密且不需要换 R/B
+    // 时连拷贝都省掉，直接从映射视图传。
+    const bool tight = plane.value().rowStride == tightRow;
     std::vector<std::uint8_t> scratch;
-    if (swap) {
-        scratch.resize(static_cast<std::size_t>(descriptor.width) * 4U);
-    }
-    // 逐行传，理由同回读：源的行跨度可能带 padding。
-    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
-        const std::uint8_t* source =
-            plane.value().data + row * plane.value().rowStride;
-        if (swap) {
-            std::memcpy(scratch.data(), source, scratch.size());
-            swapRedBlue(scratch.data(), descriptor.width);
-            source = scratch.data();
+    const std::uint8_t* pixels = plane.value().data;
+    if (swap || !tight) {
+        scratch.resize(tightRow * descriptor.height);
+        for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+            std::uint8_t* target = scratch.data() +
+                static_cast<std::size_t>(row) * tightRow;
+            std::memcpy(target, plane.value().data + row * plane.value().rowStride,
+                        tightRow);
+            if (swap) swapRedBlue(target, descriptor.width);
         }
-        api.glTexSubImage2D(kGlTexture2d, 0, 0, static_cast<GlInt>(row),
-                            static_cast<GlSizei>(descriptor.width), 1,
-                            format.value().format, format.value().type,
-                            source);
+        pixels = scratch.data();
     }
+    api.glTexSubImage2D(kGlTexture2d, 0, 0, 0,
+                        static_cast<GlSizei>(descriptor.width),
+                        static_cast<GlSizei>(descriptor.height),
+                        format.value().format, format.value().type, pixels);
     api.glBindTexture(kGlTexture2d, 0);
     if (const GlEnum error = api.glGetError(); error != kGlNoError) {
         return makeError(domain::platform, ErrorCode::internalError,
