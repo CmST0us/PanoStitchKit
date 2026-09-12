@@ -3428,10 +3428,25 @@ macOS 上 GLES 不可用，同一条边如实 `unsupported`。
 还没有消费者的表达力。按它自己定的门槛：不改。代价是多一个 stage 边界，而那是
 看得见的。
 
-**五、`InferenceProviding` 没有张量/缓冲通道（未做，与十条同源）。** HighPrecision
-的 warp→blend 之间传的是没有 `ImageDescriptor` 能表达的张量，于是那份中间状态只能
-藏在 provider 内部，顺序也只能在内部检查。这两条（五与十）是同一个根因，要一起
-修：给 `InferenceProviding` 加缓冲进出，让中间张量走租约。
+**五、`InferenceProviding` 没有张量/缓冲通道（不改，记账）。**
+
+这一条与十条同源：HighPrecision 的 warp→blend 之间传的是没有 `ImageDescriptor` 能
+表达的张量（`[1,3,96,768]` 的遮罩、192 通道的特征），于是那份中间状态只能藏在
+provider 内部。
+
+但**加通道并不能改善它**。`inference.hpp` 的抬头已经把理由摆清楚了：那些张量
+「没有别的 provider 能接手其中任何一步：它们全都跑在同一个 Core ML 实例上」。
+把它们从租约里倒一圈再交回同一个实例，换来的不是调度自由度，是一串假 stage 加一层
+没有消费者的接口。今天四个推理实现（host / Core ML / RKNN / HighPrecision）**没有
+一个**需要缓冲进出——形状全是图进图出。按这个项目自己的规矩：不摆空壳。
+
+真正该修的是那条**看不见的顺序约束**，而它不需要张量通道——见下面第十条。
+
+**十、HighPrecision 的 warp→blend 顺序只在 provider 内部检查（已修）。**
+`StageRequirement::dependsOn` 把它声明出来，`PlanCompiler` 在筛选实现之前核对。
+图搭反了现在在**编译期**失败，而不是到第一帧才由 provider 报一句"没有待定帧"——那句
+话指向一个看起来与顺序无关的原因。中间状态仍然住在 provider 里（那是上面第五条的
+结论），而 `requiresPerSessionInstance()` 让它对多条流是安全的。
 
 **六、`studio1211.cylinder`（colorAdjust=0）只有 host 后端（部分补）。**
 GLES 后端补上了 **CPST 那个变体**，于是板子上的最后一步不再掉回 CPU。
@@ -3439,9 +3454,10 @@ colorAdjust=0 那条分支在两个 GPU 后端上都**没有对应实现**——
 CPST。两个后端都如实拒绝它，而用例显式断言这条"故意的不同"：有人把它"修成一致"
 （凑一组中性因子）时必须有东西会红。
 
-**七、AI 四步只有 host 实现（未做）。** 板子上 legacy 走 GLES。这一条要的是
-`Studio1211GlesCompute` 再接三个 kernel，形状与柱面那次相同（把已经在设备上的
-资源直接绑上去），但 AI 的三个 kernel 在 GLES 侧连平台层的着色器都还没有。
+**七、AI 四步只有 host 实现（未做——这是链上剩下的唯一一段）。** 板子上 legacy 走
+GLES。这一条要的是 `Studio1211GlesCompute` 再接三个 kernel，形状与柱面那次相同（把
+已经在设备上的资源直接绑上去），但 AI 的三个 kernel 在 GLES 侧**连平台层的着色器都
+还没有**——它是"等一个还不存在的产出侧"，不是"接一下就好"。
 
 **八、执行器按约定跳过编解码 stage（已修）。** `dispatchCount()` 比计划少，可能
 是设计（那两种由会话驱动）也可能是缺陷（漏了一步），而只有一个数字时两者分不开。
@@ -3457,9 +3473,11 @@ CPST。两个后端都如实拒绝它，而用例显式断言这条"故意的不
 结果不同。现在配方层的三个后端都只接 1；平台层的 kernel 仍然保留这个参数，那是
 它自己的契约（GPU 着色器里真有这条缩放）。
 
-**十二、没有 provider 填 `NativeLayoutToken`（未做）。** AFBC 是唯一真正非线性的
-布局，它还没有流经 `ResourceLease`。协商方已经按布局做判断（`canImport` 会看它），
-所以这一条现在是"有接口、没有生产者"，而不是"没接口"。
+**十二、没有 provider 填 `NativeLayoutToken`（已修）。** 生产者是 MPP 的原生输出：
+`AdoptedDmaBufTable` 把解码器的 AFBC 缓冲登记成租约时，`layoutTokenFor` 给它一个
+带 DRM modifier 的 token，同时**不声明 `hostMappable`**（按线性解读一块 AFBC 会得到
+一张错位的图）。板子上 `sdk.native_decode_chain` 打出的布局是
+`interop.dmabuf#576460752303423553`，即 `0x0800000000000041`。
 
 ### 2026-09-12 六复核：清单里"必须解决"的两条数值决定
 
