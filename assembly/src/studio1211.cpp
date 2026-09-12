@@ -14,6 +14,7 @@
 #include "pano/recipes/studio1211/metal_compute.hpp"
 #else
 #include "pano/platforms/rockchip/rknn_inference.hpp"
+#include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
 #include "pano/recipes/studio1211/gles_compute.hpp"
 #endif
 
@@ -46,6 +47,32 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     ProviderRegistry& registry = machine.registry();
     const BackendDeviceID hostDevice = machine.hostDevice();
 
+    // ---- 补偿统计量前置的那个口：**这台机器上的 GPU 决定用哪一份** ----
+    //
+    // 那次 σ=1.5 模糊是平台事实：Apple 那条产品用 MPS，RK3588 那条用 GLSL 的 5×5
+    // 显式核，而两者是不同的滤波器（`sdk.gles_host_divergence` 钉着 40% 的字节
+    // 不同、最大步数 94）。这张模糊图是逐列增益求解的输入，增益按列平滑，所以
+    // 选错在成片上是整幅的低频偏色——板子上与旧实现的残差主要就是它。
+    //
+    // 选择的来源是 `Machine::probe()` 的结果，不是一个开关：有 GLES 就用 GLES
+    // 那一份，否则用主机那一份（它逐位对齐 MPS，正是 Apple 那条产品要的）。
+    std::shared_ptr<recipes::studio1211::AiCompensationStatistics> statistics;
+#if !defined(__APPLE__)
+    if (Machine::GpuHandles* handles = machine.gpu();
+        handles != nullptr && handles->usingGles) {
+        statistics = recipes::studio1211::makeGlesCompensationStatistics(
+            handles->gles);
+        machine.noteBackend("recipe.compensation.statistics", true,
+                            "GLES 的 5×5 高斯（旧实现 GLES 那条产品用的那一份）");
+    } else {
+        machine.noteBackend("recipe.compensation.statistics", true,
+                            "主机（逐位对齐 MPS）：这台机器上没有 GLES");
+    }
+#else
+    machine.noteBackend("recipe.compensation.statistics", true,
+                        "主机（逐位对齐 MPS，Apple 那条产品用的那一份）");
+#endif
+
     // ---- host：功能基线。它一定要登记上。 ----
     if (Status added = registry.add<ComputeProviding>(
             kHostKernels, hostDevice,
@@ -58,9 +85,9 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     // 拒绝，而那正是想要的——两条流共用一个实例会把两段历史混在一起，不报错。
     if (Status added = registry.addPerSession<ComputeProviding>(
             kHostAi, hostDevice,
-            [hostAccess] {
+            [hostAccess, statistics] {
                 return std::make_shared<recipes::studio1211::Studio1211AiCompute>(
-                    hostAccess, domains::host);
+                    hostAccess, domains::host, /*useLsc=*/false, statistics);
             });
         !added) {
         return std::move(added).error();

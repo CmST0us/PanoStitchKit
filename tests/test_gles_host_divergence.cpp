@@ -35,7 +35,9 @@
 #include "pano/platforms/host/compensation_prepare.hpp"
 #include "pano/platforms/host/flow_resample.hpp"
 #include "pano/platforms/host/image_view.hpp"
+#include "pano/platforms/gles/context.hpp"
 #include "pano/recipes/studio1211/ai_flow.hpp"
+#include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
 #include "pano/recipes/studio1211/optical_flow.hpp"
 
 #include "gles_flip_parity.hpp"
@@ -43,6 +45,7 @@
 namespace {
 
 using namespace pano;
+using pano::platforms::gles::GlesContext;
 namespace recipe = pano::recipes::studio1211;
 
 int failures = 0;
@@ -250,6 +253,69 @@ int main() {
                 check(blurred.fraction() > 0.1,
                       std::string{"补偿前置 blur eye "} + std::to_string(eye) +
                           "：不同的比例超过 10%");
+            }
+        }
+    }
+
+    // ---- 三、GLES 那一份前置与旧实现 GPU 逐字节相同 ----
+    //
+    // 上面第二条说的是"host 与旧实现 GLES 是两个滤波器"。那件事的修法是给补偿
+    // 统计量的前置立一个口，并在有 GLES 的机器上注入 GLES 那一份
+    // （`gles_compensation_statistics.hpp`）。这一条钉住那一份。
+    //
+    // **不裁剪那一支**：`aiPrepareCompensation` 是唯一可比的公开入口，而它不收
+    // ROI。带 ROI 的那一支没有可比的旧实现入口（产品那条要驻留的 warp 纹理），
+    // 所以行序约定只能推导 + 端到端验证——行序反了会让统计图上下颠倒，成片上的
+    // 残差会**变大**而不是变小，那就是它的检验。
+    {
+        GlesContext context;
+        if (Status ready = context.initialize(); !ready) {
+            std::printf("新 provider 无法建立 GLES 上下文：%s\n",
+                        std::move(ready).error().message().c_str());
+            return 1;
+        }
+        auto statistics = recipe::makeGlesCompensationStatistics(context);
+        check(statistics != nullptr, "GLES 前置：口建起来了");
+        auto glesPrepared = statistics->prepare(firstSpan, secondSpan, 0U,
+                                               kSeamHeight, kDspWidth,
+                                               kDspHeight);
+        check(glesPrepared.hasValue(), "GLES 前置：跑通");
+        // 旧实现那一侧要**在它自己的上下文里**再跑一次：上面第二条跑完之后当前
+        // 上下文是新 provider 的，而旧实现的每个入口自己会 makeCurrent。
+        auto legacyPrepared = legacy.aiPrepareCompensation(
+            firstView, secondView, kDspWidth, kDspHeight, true);
+        check(legacyPrepared.operator bool(), "GLES 前置：旧实现那条再跑一次");
+        if (glesPrepared && legacyPrepared) {
+            const std::size_t dspRow = static_cast<std::size_t>(kDspWidth) * 4U;
+            for (unsigned eye = 0; eye < 2U; ++eye) {
+                const psk_test::FlipParity cropped = psk_test::compareRowsBytes(
+                    legacyPrepared.value().cropped[eye].pixels.data(),
+                    legacyPrepared.value().cropped[eye].row_stride,
+                    glesPrepared.value().cropped[eye].pixels.data(),
+                    glesPrepared.value().cropped[eye].rowStride, kDspHeight,
+                    dspRow);
+                psk_test::printParity(
+                    (std::string{"GLES 前置 crop eye "} + std::to_string(eye))
+                        .c_str(),
+                    cropped);
+                check(cropped.identical(),
+                      std::string{"GLES 前置 crop eye "} + std::to_string(eye) +
+                          "：与旧实现逐字节相同");
+                const psk_test::FlipParity blurred = psk_test::compareRowsBytes(
+                    legacyPrepared.value().statistics[eye].pixels.data(),
+                    legacyPrepared.value().statistics[eye].row_stride,
+                    glesPrepared.value().statistics[eye].pixels.data(),
+                    glesPrepared.value().statistics[eye].rowStride, kDspHeight,
+                    dspRow);
+                psk_test::printParity(
+                    (std::string{"GLES 前置 blur eye "} + std::to_string(eye))
+                        .c_str(),
+                    blurred);
+                // **这一条是这次修法的全部依据**：GLES 那一份的模糊与旧实现
+                // GPU 那条逐字节相同，而 host 那份（第二条）差 40% 的字节。
+                check(blurred.identical(),
+                      std::string{"GLES 前置 blur eye "} + std::to_string(eye) +
+                          "：与旧实现逐字节相同");
             }
         }
     }

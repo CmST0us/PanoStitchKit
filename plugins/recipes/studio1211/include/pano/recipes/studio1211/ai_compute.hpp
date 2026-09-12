@@ -75,11 +75,15 @@ class Studio1211AiCompute : public ComputeProviding {
 public:
     // `useLsc` 只改边缘补偿求解器的一个开关（参考实现每帧传的 `use_lsc`），
     // 在一个片段里不变，所以它在这里而不是在每帧参数里。
-    explicit Studio1211AiCompute(std::shared_ptr<ResourceAccess> access,
-                                 ResourceDomainID domain, bool useLsc = false)
+    // `statistics` 是补偿统计量前置的口：为空时用主机那一份（MPS）。板子上要
+    // 注入 GLES 那一份——那次模糊是平台事实，见 `AiCompensationStatistics`。
+    explicit Studio1211AiCompute(
+        std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
+        bool useLsc = false,
+        std::shared_ptr<AiCompensationStatistics> statistics = nullptr)
         : access_(std::move(access)),
           domain_(domain),
-          compensation_(useLsc),
+          compensation_(useLsc, 0, std::move(statistics)),
           tables_(std::make_shared<CompensationTableExchange>()) {}
 
     bool supports(const ComputeRequest& request) const override;
