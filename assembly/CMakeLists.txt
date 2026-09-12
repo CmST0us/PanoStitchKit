@@ -5,6 +5,7 @@
 
 add_library(pano_assembly STATIC
     src/machine.cpp
+    src/studio1211.cpp
 )
 add_library(Pano::Assembly ALIAS pano_assembly)
 
@@ -14,7 +15,10 @@ target_link_libraries(pano_assembly
     PUBLIC Pano::Kit Pano::Platform Pano::Runtime
            Pano::HostProvider Pano::ProviderMetal Pano::ProviderGles
            Pano::InteropDmaBuf Pano::InteropNegotiator
-           Pano::ProviderRockchipRga Pano::ProviderRockchipMpp)
+           Pano::ProviderRockchipRga Pano::ProviderRockchipMpp
+           Pano::ProviderRockchipRknn
+           Pano::RecipeStudio1211 Pano::RecipeStudio1211Metal
+           Pano::RecipeStudio1211Gles)
 if(APPLE)
     target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo)
 endif()

@@ -33,7 +33,12 @@
 #include "pano/kit/session.hpp"
 #include "pano/platform/catalog.hpp"
 #include "pano/platform/device_services.hpp"
+#include "pano/interop/dmabuf/adopted.hpp"
 #include "pano/platform/registry.hpp"
+#include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/resource_pool.hpp"
+#include "pano/platforms/metal/context.hpp"
+#include "pano/platforms/metal/resource_pool.hpp"
 
 namespace pano::assembly {
 
@@ -84,9 +89,23 @@ public:
 
     // 供配方层登记自己的 provider 用。没有对应后端时为空。
     const std::shared_ptr<ResourceAccess>& hostAccess() const noexcept;
-    // GPU 的 kernel 派发要它的上下文与池，而那是各平台自己的类型，所以这里只交出
-    // 一个不透明的句柄，由 `studio1211.hpp` 那一层按平台取用。
-    struct GpuHandles;
+    // DMA-BUF 那两样。配方层的 GLES 适配要 `ImageSource` 才收得下解码器的帧。
+    const std::shared_ptr<interop::dmabuf::ImageSource>& dmaBufSource()
+        const noexcept;
+
+    // GPU 侧那一套按平台不同，所以两个平台的类型都列着——用不到的那一半在对应平台
+    // 上是空的。**这个类型是公开的**：配方层要拿上下文与池去造它自己的 kernel 派发，
+    // 而把它藏起来就等于让配方层没法用 GPU。
+    struct GpuHandles {
+        platforms::metal::MetalContext metal;
+        std::shared_ptr<platforms::metal::MetalResourcePool> metalPool;
+        platforms::gles::GlesContext gles;
+        std::shared_ptr<platforms::gles::GlesResourcePool> glesPool;
+        bool usingMetal = false;
+        bool usingGles = false;
+    };
+    // 没有可用 GPU 时为空。
+    GpuHandles* gpu() noexcept;
     const GpuHandles* gpu() const noexcept;
 
     // 造一个 `Context`。**Machine 必须活得比它久**：`Context` 持有指向
@@ -95,6 +114,10 @@ public:
 
     // 一行一个后端，供日志与诊断。
     std::string describe() const;
+
+    // 往报告里追加一条。配方层用它记自己那几个 provider 的去向——报告是这一层的
+    // 主要产出，把它只留给 `probe()` 会让"配方为什么没装上"无处可写。
+    void noteBackend(std::string id, bool available, std::string detail);
 
 private:
     struct State;

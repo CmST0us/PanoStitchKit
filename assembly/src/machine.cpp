@@ -38,17 +38,6 @@ constexpr BackendDeviceID kDmaBufDevice{3};
 
 }  // namespace
 
-// GPU 侧那一套按平台不同。两个平台各有自己的上下文、池与访问器类型，所以这里
-// 把它们都留着——用不到的那一半在对应平台上是空的。
-struct Machine::GpuHandles {
-    platforms::metal::MetalContext metal;
-    std::shared_ptr<platforms::metal::MetalResourcePool> metalPool;
-    platforms::gles::GlesContext gles;
-    std::shared_ptr<platforms::gles::GlesResourcePool> glesPool;
-    bool usingMetal = false;
-    bool usingGles = false;
-};
-
 struct Machine::State {
     MachineOptions options;
     DeviceCatalog catalog;
@@ -61,6 +50,7 @@ struct Machine::State {
     std::shared_ptr<ResourceAccess> hostAccess;
     std::shared_ptr<interop::dmabuf::DmaBufResourcePool> dmaBufPool;
     std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable> adoptions;
+    std::shared_ptr<interop::dmabuf::ImageSource> dmaBufSource;
     std::unique_ptr<GpuHandles> gpuHandles;
     std::optional<BackendDeviceID> gpu;
     std::optional<BackendDeviceID> dmaBuf;
@@ -98,13 +88,24 @@ std::optional<BackendDeviceID> Machine::dmaBufDevice() const noexcept {
 const std::shared_ptr<ResourceAccess>& Machine::hostAccess() const noexcept {
     return state_->hostAccess;
 }
+Machine::GpuHandles* Machine::gpu() noexcept {
+    return state_->gpuHandles.get();
+}
 const Machine::GpuHandles* Machine::gpu() const noexcept {
     return state_->gpuHandles.get();
+}
+const std::shared_ptr<interop::dmabuf::ImageSource>& Machine::dmaBufSource()
+    const noexcept {
+    return state_->dmaBufSource;
 }
 
 Context Machine::makeContext() {
     return Context{state_->catalog, state_->registry, state_->negotiator,
                    state_->services};
+}
+
+void Machine::noteBackend(std::string id, bool available, std::string detail) {
+    state_->note(std::move(id), available, std::move(detail));
 }
 
 std::string Machine::describe() const {
@@ -235,6 +236,10 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
         } else {
             state->dmaBufPool = std::move(pool).value();
             state->adoptions = interop::dmabuf::AdoptedDmaBufTable::create();
+            // 消费侧要的是"把描述符换成原生 `Image`"，而分配来的与收养来的都要能
+            // 换。这里交出**池**：它管自己分配的那些，而解码器的帧由收养表管，
+            // 两者都实现 `ImageSource`。需要同时解析两边的消费者自己各持一个。
+            state->dmaBufSource = state->dmaBufPool;
             DeviceDescriptor bus;
             bus.physical = PhysicalDeviceID{3};
             bus.backend = kDmaBufDevice;
