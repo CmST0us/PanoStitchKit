@@ -42,15 +42,12 @@ Result<WritableLease> HostAllocator::allocateImage(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "图像描述非法，不能分配");
     }
-    const std::size_t perPixel =
-        bytesPerPixel(descriptor.sample, descriptor.channels);
-    if (perPixel == 0) {
-        return makeError(domain::platform, ErrorCode::unsupported,
-                         "主机分配器只分配交错排列的格式");
-    }
-    const std::uint64_t bytes = static_cast<std::uint64_t>(descriptor.width) *
-        descriptor.height * perPixel;
-    if (Status ok = checkBudget(bytes); !ok) return std::move(ok).error();
+    // **尺寸问池要，不自己算。** 自己用 `bytesPerPixel` 算的那一版不认识 4:2:0
+    // 半平面（它返回 0），于是一张 P010 面在池里分得出来、在这里被拒——转码那条
+    // 计划的打包那一步就是这么撞上的。
+    auto bytes = HostResourcePool::imageByteSize(descriptor);
+    if (!bytes) return std::move(bytes).error();
+    if (Status ok = checkBudget(bytes.value()); !ok) return std::move(ok).error();
     return pool_->acquireImage(descriptor);
 }
 

@@ -259,9 +259,57 @@ int main() {
         auto transcode = recipe::buildOq101StageGraph(configuration, options);
         check(plain.hasValue() && transcode.hasValue(), "两张图都造得出");
         if (plain && transcode) {
+            // 多**三**步：解码、P010 转换、编码。转换那一步不是可选的——硬件
+            // 解码器交出 P010，而这条链的第一个 kernel 只收 RGBA16Float。
+            // 多**四**步：解码、P010 解包、P010 打包、编码。两次转换都不是可选的
+            // ——硬件解码器交 P010，硬件编码器只收 P010，而这条链中间全是
+            // RGBA16Float。
             check(transcode.value().stages.size() ==
-                      plain.value().stages.size() + 2U,
-                  "转码那条多两步");
+                      plain.value().stages.size() + 4U,
+                  "转码那条多四步（解码、解包、打包、编码）");
+            check(transcode.value().stages[transcode.value().stages.size() - 2U]
+                          .stage == recipe::kOq101P010EncodeStage,
+                  "倒数第二步是 P010 打包");
+            check(transcode.value().stages[transcode.value().stages.size() - 2U]
+                          .computeProbe.has_value(),
+                  "打包那一步有探针");
+            check(transcode.value().stages.back().output.channels ==
+                      pano::ChannelOrder::yuv420SemiPlanar &&
+                      transcode.value().stages.back().output.bitsPerSample == 10U,
+                  "编码吃的是 P010，不是 RGBA16Float");
+            check(transcode.value().stages[1].stage ==
+                      recipe::kOq101P010DecodeStage,
+                  "第二步是 P010 转换");
+            check(transcode.value().stages[1].capability ==
+                      pano::capabilities::computeProviding,
+                  "P010 转换是 computeProviding");
+            check(transcode.value().stages[1].outputCount == 2U,
+                  "P010 转换一次交两只眼");
+            check(transcode.value().stages[1].computeProbe.has_value() &&
+                      transcode.value().stages[1].computeProbe->imageInputCount ==
+                          2U &&
+                      transcode.value().stages[1].computeProbe->bufferInputCount ==
+                          0U,
+                  "P010 转换的探针：两张图、零个缓冲");
+            // **解码那一步交的是 P010**，不是 RGBA16Float。写错会让计划里的描述符
+            // 与解码器实际宣告的格式不符。
+            check(transcode.value().stages.front().output.channels ==
+                      pano::ChannelOrder::yuv420SemiPlanar &&
+                      transcode.value().stages.front().output.sample ==
+                          pano::SampleType::unorm16,
+                  "解码交出的是 P010");
+            // **有效位深是 10，不是 16。** `ImageDescriptor` 的注释写着
+            // 「unorm16 容器里的 10 bit 样本记 10」，而 `AppleVideoEncoding` 的
+            // `isHostP010` 也是 10——写成 16 会让这一步声明的格式与解码器宣告的
+            // 格式不相等。
+            check(transcode.value().stages.front().output.bitsPerSample == 10U,
+                  "P010 的有效位深记 10");
+            check(transcode.value().stages.front().output.color.range ==
+                      pano::ColorSpec::Range::limited,
+                  "P010 是 video range，不是 full");
+            check(transcode.value().stages[1].output.sample ==
+                      pano::SampleType::float16,
+                  "P010 转换交出 RGBA16Float");
             check(transcode.value().stages.front().capability ==
                       pano::capabilities::videoDecoding,
                   "第一步是解码");
@@ -289,14 +337,15 @@ int main() {
             check(transcode.value().stages.back().output.width ==
                       static_cast<std::uint32_t>(configuration.outputWidth),
                   "编码吃的是全景尺寸");
-            // 中间那六步一字不改——**正向对照**：否则"多两步"可能是把六步换掉了。
+            // 中间那六步一字不改——**正向对照**：否则"多四步"可能是把六步换掉了。
             bool sameMiddle = true;
             for (std::size_t index = 0; index < plain.value().stages.size();
                  ++index) {
+                // 偏移是 2：解码 + P010 解包。
                 if (plain.value().stages[index].stage !=
-                        transcode.value().stages[index + 1U].stage ||
+                        transcode.value().stages[index + 2U].stage ||
                     plain.value().stages[index].capability !=
-                        transcode.value().stages[index + 1U].capability) {
+                        transcode.value().stages[index + 2U].capability) {
                     sameMiddle = false;
                 }
             }

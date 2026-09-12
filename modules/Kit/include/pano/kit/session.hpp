@@ -6,6 +6,7 @@
 // Session。每一步的失败都是可处理的返回值，成功构造的对象已经满足不变量，
 // 不存在"已构造但未初始化"的中间态。
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -179,6 +180,17 @@ private:
     std::unique_ptr<VideoEncoding> encoder_;
     // 已经排空过编码器了。排空之后不再接受新帧。
     bool encoderDrained_ = false;
+    // `finish()` 为了完成排空会自己把管道推到底——它必须**把取出来的东西留下**，
+    // 而不是丢掉。
+    //
+    // 这两个队列是补出来的，而缺它们的后果是每一次导出都**少最后几帧**：
+    // `finish()` 原先在两条排空循环里调 `tryReceiveSample()` / `tryReceive()`
+    // 然后只看"有没有"、把值扔掉。编码器重排序窗口里的那几帧、以及
+    // `endOfStream()` 之后配对器才配出来的那一帧，就此消失。而丢帧**不报错**：
+    // 文件是合法的，只是短了。真码流那一趟（`assembly.oq101_transcode`）四帧进去
+    // 只出来两个样本，就是这么撞上的。
+    std::deque<EncodedSample> finishedSamples_;
+    std::deque<FrameResult> finishedFrames_;
     // 已配对但尚未提交给执行器的帧。
     std::vector<FrameSet> ready_;
     // 已经跑完但编码器当时满了的那一帧。**留着它**：丢掉就是白跑一整帧，
@@ -188,6 +200,12 @@ private:
     // 跑一帧并提交给协调器。两个取口共用它——各写一份的话"跑一帧"这件事会有
     // 两处可以分叉的实现。
     Result<std::optional<FrameResult>> runFrame();
+    // `tryReceiveSample()` 的下半截：只问编码器，不看 `finishedSamples_`。
+    // `finish()` 用它，否则它会把自己刚停下的那些又取一遍，永远排不干。
+    Result<std::optional<EncodedSample>> receiveSampleFromEncoder();
+    // 把某一路解码器已经解出来的帧全部喂进配对器。`submit(camera, sample)` 与
+    // `finish()` 都用它——后者在 drain 之后用，否则最后几帧永远出不来。
+    Status pumpDecoder(CameraID camera);
 };
 
 // 已解析并冻结的计划。它已经完成能力协商与预算预留，因此创建会话不会

@@ -103,9 +103,13 @@ struct Oq101FrameParameters {
 // 表现成画面接缝错开一点。
 class Oq101Bindings {
 public:
+    // `transcode` 必须与图的形态一致。为真时两眼从 P010 转换那一步的输出来，
+    // 不从观测来——**给错这个标志不会报错**：给假而图是转码的，PanoRect 会收到
+    // P010 观测，报出来是"两眼原图必须是 RGBA16Float"；给真而图不是转码的，
+    // 挂绑定那一步就会失败（计划里没有那个 stage），那一条是对的。
     static Result<std::shared_ptr<Oq101Bindings>> create(
         const Oq101Configuration& configuration, Oq101BindingResources resources,
-        bool colorAdjust = false);
+        bool colorAdjust = false, bool transcode = false);
 
     // 本帧的参数。调用方在 submit 之前写，六个绑定读同一份。
     Status setFrameParameters(const Oq101FrameParameters& parameters);

@@ -74,4 +74,20 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_assembly_oq101_end_to_end)
     set_tests_properties(assembly.oq101_end_to_end PROPERTIES
         TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
+
+    # 真码流那一趟要 VideoToolbox 编出夹具，所以只在 Apple 上建。
+    if(APPLE)
+        add_executable(pano_test_assembly_oq101_transcode
+            tests/test_oq101_transcode.cpp)
+        target_link_libraries(pano_test_assembly_oq101_transcode
+            PRIVATE Pano::Assembly Pano::ProviderAppleVideo)
+        target_compile_definitions(pano_test_assembly_oq101_transcode
+            PRIVATE PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+        set_target_properties(pano_test_assembly_oq101_transcode PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+        add_test(NAME assembly.oq101_transcode
+            COMMAND pano_test_assembly_oq101_transcode)
+        set_tests_properties(assembly.oq101_transcode PROPERTIES
+            TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
+    endif()
 endif()

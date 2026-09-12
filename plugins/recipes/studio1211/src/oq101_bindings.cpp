@@ -42,6 +42,8 @@ struct Oq101Bindings::State {
     Oq101Configuration configuration;
     Oq101BindingResources resources;
     bool colorAdjust = false;
+    // 图里带着解码那一步。为真时两眼从 P010 转换那一步的输出来，不从观测来。
+    bool transcode = false;
     Oq101FrameParameters frame;
 };
 
@@ -52,15 +54,21 @@ namespace {
 // 只会表现成接缝错开一点。
 using SharedState = std::shared_ptr<Oq101Bindings::State>;
 
-class PanoRectBinding : public StageBinding {
+// 转码那条图的第一步：把两只眼的 P010 观测转成 RGBA16Float。
+//
+// **两眼的顺序是 master、slave**，与 PanoRect 那一步一致；Cylinder 才是反的。
+// 在这里换位会让下游的两次换位抵消掉，画面看起来对，只是两眼各带了另一只的
+// 颜色转换舍入。
+class P010DecodeBinding : public StageBinding {
 public:
-    explicit PanoRectBinding(SharedState state) : state_(std::move(state)) {}
+    explicit P010DecodeBinding(SharedState state) : state_(std::move(state)) {}
 
     Result<StageInputs> bind(const FrameSet& frames,
                              const StageOutputs& produced) override {
+        // 它是这个执行器负责的第一步：解码那一步由会话跑，不出现在上游输出里。
         if (!produced.previous().empty()) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
-                             "PanoRect 是第一个 stage，不该有上游输出");
+                             "P010 转换是执行器的第一步，不该有上游输出");
         }
         const CameraObservation* master =
             frames.observation(state_->resources.masterCamera);
@@ -69,6 +77,83 @@ public:
         if (master == nullptr || slave == nullptr) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
                              "本帧缺一只眼");
+        }
+        P010DecodeKernelParameters params;
+        params.width =
+            static_cast<std::uint32_t>(state_->configuration.inputWidth);
+        params.height =
+            static_cast<std::uint32_t>(state_->configuration.inputHeight);
+        StageInputs inputs;
+        inputs.images = {master->image, slave->image};
+        writeParameters(inputs, params);
+        return inputs;
+    }
+
+private:
+    SharedState state_;
+};
+
+// 转码那条图的倒数第二步：把全景打包成 P010 交给编码器。
+class P010EncodeBinding : public StageBinding {
+public:
+    explicit P010EncodeBinding(SharedState state) : state_(std::move(state)) {}
+
+    Result<StageInputs> bind(const FrameSet&,
+                             const StageOutputs& produced) override {
+        const auto panorama = produced.of(kOq101CylinderStage);
+        if (panorama.size() != 1U) {
+            return makeError(domain::runtime, ErrorCode::notReady,
+                             "Cylinder 还没有交出全景")
+                .with("count", std::to_string(panorama.size()));
+        }
+        P010EncodeKernelParameters params;
+        params.width =
+            static_cast<std::uint32_t>(state_->configuration.outputWidth);
+        params.height =
+            static_cast<std::uint32_t>(state_->configuration.outputHeight);
+        StageInputs inputs;
+        inputs.images = {panorama[0]};
+        writeParameters(inputs, params);
+        return inputs;
+    }
+
+private:
+    SharedState state_;
+};
+
+class PanoRectBinding : public StageBinding {
+public:
+    explicit PanoRectBinding(SharedState state) : state_(std::move(state)) {}
+
+    Result<StageInputs> bind(const FrameSet& frames,
+                             const StageOutputs& produced) override {
+        // 两眼从哪来由图的形态决定：转码那条图里它们是 P010 转换那一步的两张
+        // 输出，不转码时它们直接是观测。**这不是"顺便支持两种输入"**——转码那条
+        // 路上观测是 P010，而这个 kernel 只收 RGBA16Float。
+        std::vector<ImageSurface> eyes;
+        if (state_->transcode) {
+            const auto converted = produced.of(kOq101P010DecodeStage);
+            if (converted.size() != 2U) {
+                return makeError(domain::runtime, ErrorCode::notReady,
+                                 "P010 转换还没交出两只眼")
+                    .with("count", std::to_string(converted.size()));
+            }
+            eyes = {converted[0], converted[1]};
+        } else {
+            if (!produced.previous().empty()) {
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "不转码时 PanoRect 是第一个 stage，"
+                                 "不该有上游输出");
+            }
+            const CameraObservation* master =
+                frames.observation(state_->resources.masterCamera);
+            const CameraObservation* slave =
+                frames.observation(state_->resources.slaveCamera);
+            if (master == nullptr || slave == nullptr) {
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "本帧缺一只眼");
+            }
+            eyes = {master->image, slave->image};
         }
 
         PanoRectKernelParameters params;
@@ -86,8 +171,7 @@ public:
         params.slaveRowEnd = state_->frame.slaveRowEnd;
 
         StageInputs inputs;
-        inputs.images = {master->image, slave->image,
-                         state_->resources.masterMask,
+        inputs.images = {eyes[0], eyes[1], state_->resources.masterMask,
                          state_->resources.slaveMask};
         inputs.buffers = {state_->resources.masterMesh,
                           state_->resources.slaveMesh};
@@ -193,24 +277,40 @@ public:
 
     Result<StageInputs> bind(const FrameSet& frames,
                              const StageOutputs& produced) override {
-        const CameraObservation* master =
-            frames.observation(state_->resources.masterCamera);
-        const CameraObservation* slave =
-            frames.observation(state_->resources.slaveCamera);
         const auto composed = produced.of(kOq101AiComposeStage);
-        if (master == nullptr || slave == nullptr) {
-            return makeError(domain::runtime, ErrorCode::invalidArgument,
-                             "本帧缺一只眼");
-        }
         if (composed.size() != 1U) {
             return makeError(domain::runtime, ErrorCode::notReady,
                              "AI 合成还没有产出拼好的 seam");
+        }
+        // 两眼的来源与 PanoRect 那一步同一条规矩：转码那条图里观测是 P010，
+        // 而这个 kernel 只收 RGBA16Float。**这一处也要换**——只改 PanoRect 会让
+        // Cylinder 在转码那条路上收到 P010，报出来是"两眼原图必须是 RGBA16Float"，
+        // 而那句话指向的是 kernel，不是图的形态。
+        std::vector<ImageSurface> eyes;
+        if (state_->transcode) {
+            const auto converted = produced.of(kOq101P010DecodeStage);
+            if (converted.size() != 2U) {
+                return makeError(domain::runtime, ErrorCode::notReady,
+                                 "P010 转换还没交出两只眼")
+                    .with("count", std::to_string(converted.size()));
+            }
+            eyes = {converted[0], converted[1]};
+        } else {
+            const CameraObservation* master =
+                frames.observation(state_->resources.masterCamera);
+            const CameraObservation* slave =
+                frames.observation(state_->resources.slaveCamera);
+            if (master == nullptr || slave == nullptr) {
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "本帧缺一只眼");
+            }
+            eyes = {master->image, slave->image};
         }
 
         StageInputs inputs;
         // **顺序是 slave、master、seam。** 与 PanoRect 那一步相反，而这是
         // kernel 的契约；接反不会报错，只会让两只眼换位。
-        inputs.images = {slave->image, master->image, composed[0]};
+        inputs.images = {eyes[1], eyes[0], composed[0]};
         inputs.buffers = {state_->resources.masterTexcoord,
                           state_->resources.slaveTexcoord};
 
@@ -286,7 +386,7 @@ Oq101Bindings::~Oq101Bindings() = default;
 
 Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     const Oq101Configuration& configuration, Oq101BindingResources resources,
-    bool colorAdjust) {
+    bool colorAdjust, bool transcode) {
     if (!resources.valid()) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "绑定缺网格、遮罩或 texcoord 表，或者两只眼用了同一个"
@@ -305,6 +405,7 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     state->configuration = configuration;
     state->resources = std::move(resources);
     state->colorAdjust = colorAdjust;
+    state->transcode = transcode;
     return std::shared_ptr<Oq101Bindings>{
         new Oq101Bindings{std::move(state)}};
 }
@@ -325,10 +426,15 @@ const Oq101FrameParameters& Oq101Bindings::frameParameters() const noexcept {
 }
 
 std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
-    // 六个绑定共享**同一份** State。这里把 unique_ptr 里的对象借出去而不是拷贝
-    // 一份：拷贝会让 `setFrameParameters` 只改到其中一份。
+    // 六个（转码时七个）绑定共享**同一份** State。这里把 unique_ptr 里的对象借
+    // 出去而不是拷贝一份：拷贝会让 `setFrameParameters` 只改到其中一份。
     const SharedState shared{state_.get(), [](State*) {}};
-    return {
+    std::vector<Attachment> entries;
+    if (state_->transcode) {
+        entries.push_back({kOq101P010DecodeStage,
+                           std::make_shared<P010DecodeBinding>(shared)});
+    }
+    const std::vector<Attachment> rest = {
         {kOq101PanoRectStage, std::make_shared<PanoRectBinding>(shared)},
         {kOq101AiPrepareStage, std::make_shared<AiPrepareBinding>(shared)},
         {kOq101AiMotionStage, std::make_shared<AiMotionBinding>()},
@@ -336,6 +442,12 @@ std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
         {kOq101AiComposeStage, std::make_shared<AiComposeBinding>(shared)},
         {kOq101CylinderStage, std::make_shared<CylinderBinding>(shared)},
     };
+    entries.insert(entries.end(), rest.begin(), rest.end());
+    if (state_->transcode) {
+        entries.push_back({kOq101P010EncodeStage,
+                           std::make_shared<P010EncodeBinding>(shared)});
+    }
+    return entries;
 }
 
 Status Oq101Bindings::attachTo(StageExecutor& executor) const {

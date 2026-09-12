@@ -48,6 +48,14 @@ public:
 
     static std::shared_ptr<HostResourcePool> create();
 
+    // 一张主机图像要占多少字节。
+    //
+    // **这一份是唯一的算式。** `acquireImage` 与带预算的 `HostAllocator` 都用它：
+    // 预算那一侧原先自己用 `bytesPerPixel` 算，于是 4:2:0 半平面（`bytesPerPixel`
+    // 返回 0）在池里分得出来、在分配器里被拒——两边各有一份算式，而其中一份不认识
+    // 平面格式。
+    static Result<std::uint64_t> imageByteSize(const ImageDescriptor& descriptor);
+
     // 申请一张主机图像的**写租约**。行跨度是紧密排列——需要对齐时由调用方
     // 声明更大的宽度，而不是让池偷偷加 padding：加了 padding 的 stride 无法
     // 从描述推导出来。

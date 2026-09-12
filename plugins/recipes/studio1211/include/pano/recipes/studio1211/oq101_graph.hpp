@@ -71,6 +71,14 @@ inline constexpr StageID kOq101AiComposeStage{6};
 // 该取编码样本还是拼好的帧。
 inline constexpr StageID kOq101DecodeStage{7};
 inline constexpr StageID kOq101EncodeStage{8};
+// P010 → RGBA16Float。**只在转码那条图里出现**：硬件解码器交出的是 P010，而这条
+// 链的第一个 kernel 只收 RGBA16Float。旧实现里这次转换在 stitcher 之外，由驱动
+// 解码器的那一层做；新架构把解码放进了计划，于是它也必须在计划里有位置。
+inline constexpr StageID kOq101P010DecodeStage{9};
+// RGBA16Float → P010，编码之前。与上面那一步对称：硬件编码器只收 P010，而这条链
+// 交出来的全景是 RGBA16Float。少了它，`openEncoder` 会如实拒绝那份输入描述，
+// 而那句拒绝指向的是编码器、不是图的形态。
+inline constexpr StageID kOq101P010EncodeStage{10};
 
 // 按配置产出 stage 图。
 //

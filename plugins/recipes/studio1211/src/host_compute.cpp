@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "pano/platforms/host/image16.hpp"
+#include "pano/platforms/host/p010_bt709.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -37,6 +38,19 @@ bool isMask(const ImageDescriptor& descriptor) {
     // 路径就是非 sRGB 的，猜错了整条过渡带的亮度都会偏。
     return descriptor.color.transfer == ColorSpec::Transfer::sRgb ||
         descriptor.color.transfer == ColorSpec::Transfer::linear;
+}
+
+// 硬件解码器交出来的那种面：P010（10 bit 4:2:0，两个 plane 交错 CbCr）。
+//
+// `bitsPerSample` 是 **10**，不是 16。`ImageDescriptor` 的注释把这条写死了：
+// 「unorm16 容器里的 10 bit 样本记 10，不是 16」——容器宽度由 `sample` 说，
+// 这一项说的是**有效位深**。`AppleVideoEncoding` 的 `isHostP010` 也是 10；写成
+// 16 会让这一步声明的格式与解码器宣告的格式不相等，而计划里那个描述符正是下游
+// 唯一能核对的东西。
+bool isP010(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm16 &&
+        descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.bitsPerSample == 10;
 }
 
 // 两眼输入必须是 RGBA16Float。产品的 ordinary Main10 链在这里采的是 half 原图，
@@ -106,6 +120,22 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
     if (!request.output.valid()) return false;
     // 不认识的名字如实拒绝。**不要**去匹配前缀或忽略大小写：kernel 名是契约，
     // 宽松匹配会让一个拼错的名字悄悄落到别的实现上。
+    if (request.kernel == kP010DecodeKernel) {
+        // 两只眼进、两只眼出。**一次两只**：见 `kP010DecodeKernel` 的抬头。
+        return request.imageInputCount == 2U &&
+            request.bufferInputCount == 0U &&
+            request.outputCount == 2U &&
+            request.parameterBytes == sizeof(P010DecodeKernelParameters) &&
+            isRgba16Float(request.output);
+    }
+    if (request.kernel == kP010EncodeKernel) {
+        // 一张全景进、一张 P010 出。
+        return request.imageInputCount == 1U &&
+            request.bufferInputCount == 0U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(P010EncodeKernelParameters) &&
+            isP010(request.output);
+    }
     if (request.kernel == kPanoRectKernel) {
         // 四张图（两眼 + 两张遮罩）、两块网格缓冲、两张 MRT。
         // 要一张输出的请求如实拒绝：产品的 PanoRect 就是双 MRT，只收一张的
@@ -184,6 +214,12 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
         }
     }
 
+    if (request.kernel == kP010DecodeKernel) {
+        return submitP010Decode(request, images, parameters, outputs);
+    }
+    if (request.kernel == kP010EncodeKernel) {
+        return submitP010Encode(request, images, parameters, outputs);
+    }
     if (request.kernel == kCylinderKernel) {
         return submitCylinder(request, images, buffers, parameters, outputs);
     }
@@ -191,6 +227,154 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
         return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
     return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitP010Encode(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    P010EncodeKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.width != request.output.width ||
+        params.height != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 编码转换的参数尺寸与输出描述不一致");
+    }
+    // Cb/Cr 每 2×2 一对，所以宽高必须都是偶数。奇数不会报错，只会让最后一行
+    // 或一列的色度取到越界的那一对。
+    if (params.width % 2U != 0U || params.height % 2U != 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 的宽高必须都是偶数");
+    }
+    const ImageDescriptor& source = images[0].descriptor();
+    if (!isRgba16Float(source)) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "P010 编码转换的输入必须是 RGBA16Float");
+    }
+    if (source.width != params.width || source.height != params.height) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "P010 编码转换的输入尺寸与参数不一致");
+    }
+
+    auto view = access_->mapRead(images[0]);
+    if (!view) return std::move(view).error();
+    auto plane = view.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+    auto target = access_->mapOutput(outputs[0], request.output);
+    if (!target) return std::move(target).error();
+    auto luma = target.value()->plane(0U);
+    if (!luma) return std::move(luma).error();
+    auto chroma = target.value()->plane(1U);
+    if (!chroma) return std::move(chroma).error();
+
+    platforms::host::ConstRgba16FloatImage input;
+    input.width = params.width;
+    input.height = params.height;
+    input.rowStrideBytes = plane.value().rowStride;
+    input.data = std::span<const std::uint16_t>{
+        reinterpret_cast<const std::uint16_t*>(plane.value().data),
+        plane.value().rowStride / sizeof(std::uint16_t) * params.height};
+    platforms::host::P010Image output;
+    output.width = params.width;
+    output.height = params.height;
+    output.luma = {std::span<std::uint16_t>{
+                       reinterpret_cast<std::uint16_t*>(luma.value().data),
+                       luma.value().rowStride / sizeof(std::uint16_t) *
+                           params.height},
+                   luma.value().rowStride};
+    output.chroma = {std::span<std::uint16_t>{
+                         reinterpret_cast<std::uint16_t*>(chroma.value().data),
+                         chroma.value().rowStride / sizeof(std::uint16_t) *
+                             (params.height / 2U)},
+                     chroma.value().rowStride};
+    if (Status ok = platforms::host::convertRgba16FloatToP010(input, output);
+        !ok) {
+        return std::move(ok).error();
+    }
+    // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
+    target.value().reset();
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitP010Decode(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    P010DecodeKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.width != request.output.width ||
+        params.height != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 转换的参数尺寸与输出描述不一致");
+    }
+    // **两眼的顺序原样保留**：images[0] 出 outputs[0]。这一步不换位——换位的
+    // 那一处是 Cylinder（它的契约是 slave 在前），而在这里换会让下游的两次换位
+    // 抵消掉，画面看起来对，只是两眼各带了另一只的颜色转换舍入。
+    for (std::size_t eye = 0; eye < images.size(); ++eye) {
+        const ImageDescriptor& descriptor = images[eye].descriptor();
+        if (!isP010(descriptor)) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "P010 转换的输入必须是 P010")
+                .with("eye", std::to_string(eye));
+        }
+        if (descriptor.width != params.width ||
+            descriptor.height != params.height) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "P010 输入的尺寸与参数不一致")
+                .with("eye", std::to_string(eye));
+        }
+        auto view = access_->mapRead(images[eye]);
+        if (!view) return std::move(view).error();
+        auto luma = view.value()->plane(0U);
+        if (!luma) return std::move(luma).error();
+        auto chroma = view.value()->plane(1U);
+        if (!chroma) return std::move(chroma).error();
+
+        auto target = access_->mapOutput(outputs[eye], request.output);
+        if (!target) return std::move(target).error();
+        auto plane = target.value()->plane(0U);
+        if (!plane) return std::move(plane).error();
+
+        platforms::host::ConstP010Image input;
+        input.width = params.width;
+        input.height = params.height;
+        input.luma = {std::span<const std::uint16_t>{
+                          reinterpret_cast<const std::uint16_t*>(
+                              luma.value().data),
+                          luma.value().rowStride / sizeof(std::uint16_t) *
+                              params.height},
+                      luma.value().rowStride};
+        input.chroma = {std::span<const std::uint16_t>{
+                            reinterpret_cast<const std::uint16_t*>(
+                                chroma.value().data),
+                            chroma.value().rowStride / sizeof(std::uint16_t) *
+                                (params.height / 2U)},
+                        chroma.value().rowStride};
+        platforms::host::Rgba16FloatImage output;
+        output.width = params.width;
+        output.height = params.height;
+        output.rowStrideBytes = plane.value().rowStride;
+        output.data = std::span<std::uint16_t>{
+            reinterpret_cast<std::uint16_t*>(plane.value().data),
+            plane.value().rowStride / sizeof(std::uint16_t) * params.height};
+        if (Status ok = platforms::host::convertP010ToRgba16Float(input, output);
+            !ok) {
+            return std::move(ok).error();
+        }
+    }
+    std::vector<ResourceLease> published;
+    published.reserve(outputs.size());
+    for (WritableLease& output : outputs) {
+        // host 上算完就是算完了：**已完成**的信号，与这个适配里另外三个
+        // kernel 一致。给一个默认构造的 `Completion` 会让下游一直等一个
+        // 永远不会到的信号。
+        auto lease = std::move(output).publish(immediateCompletion());
+        if (!lease) return std::move(lease).error();
+        published.push_back(std::move(lease).value());
+    }
+    return published;
 }
 
 Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(

@@ -73,6 +73,47 @@
 
 namespace pano::recipes::studio1211 {
 
+// P010 → RGBA16Float。**这一步是转码那条计划的第一步。**
+//
+// 为什么需要它：硬件解码器交出的是 P010（`AppleVideoDecoding` 与
+// `MppVideoDecoding` 都是），而这条链的第一个 kernel（PanoRect）只收
+// RGBA16Float——旧实现里这次转换发生在 stitcher 之外，由驱动解码器的那一层做
+// （`DjiOq101Main10StitcherOptions` 的注释写着"单颗鱼眼的 RGBA16Float 尺寸"）。
+// 新架构把解码放进了计划，于是这次转换也必须在计划里有位置，否则
+// "从解码开始"的那种会话根本喂不进 PanoRect，而失败会以"两眼原图必须是
+// RGBA16Float"的形式出现在一个指不出原因的地方。
+//
+// **一次处理两只眼**：`outputCount = 2`，与 PanoRect 的双 MRT 同理。两眼分两次
+// 派发也行，但那样这一步的输出就不是"一对眼睛"，下游要自己把两次结果配起来。
+//
+// 输入面的 `bitsPerSample` 是 **10**（不是 16）：容器宽度由 `sample = unorm16`
+// 说，这一项说的是有效位深。见 `ImageDescriptor` 的注释。
+//
+// 数值本身不在这里：转换是 `platforms::host::convertP010ToRgba16Float` 的，
+// 它与旧实现逐位对照过（`sdk.migration_p010_bt709`）。这个 kernel 只是它的
+// **派发口**。
+inline constexpr const char* kP010DecodeKernel = "studio1211.p010_decode";
+
+// `kP010DecodeKernel` 的标量参数块。尺寸写在这里而不是从描述符推导，理由与
+// PanoRect 的那一份相同：provider 要能核对两者一致。
+struct P010DecodeKernelParameters {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+// RGBA16Float → P010。**转码那条计划的最后一步（编码之前）。**
+//
+// 与 `kP010DecodeKernel` 对称，理由也对称：硬件编码器只收 P010
+// （`AppleVideoEncoding::isHostP010`），而这条链交出来的全景是 RGBA16Float。
+// 少了这一步，`openEncoder` 会如实拒绝那份输入描述——而那句拒绝指向的是编码器，
+// 不是图的形态。
+//
+// 一次一张（全景只有一张），所以 `outputCount = 1`。
+inline constexpr const char* kP010EncodeKernel = "studio1211.p010_encode";
+
+// `kP010EncodeKernel` 的标量参数块。**宽高必须都是偶数**：Cb/Cr 是每 2×2 一对。
+using P010EncodeKernelParameters = P010DecodeKernelParameters;
+
 // `studio1211.pano_rect` 的 kernel 名。出现在 `ComputeRequest::kernel` 与
 // 诊断里，是契约的一部分。
 inline constexpr const char* kPanoRectKernel = "studio1211.pano_rect";
@@ -185,6 +226,14 @@ public:
 private:
     // 两个 kernel 各自的实现。公共校验（数量、域、输出可写）留在 submit 里，
     // 免得两条路各写一遍然后慢慢分叉。
+    Result<std::vector<ResourceLease>> submitP010Encode(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitP010Decode(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
     Result<std::vector<ResourceLease>> submitPanoRect(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const BufferSurface> buffers,
