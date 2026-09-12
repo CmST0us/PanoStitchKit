@@ -20,6 +20,7 @@ add_library(pano_host_provider STATIC
     src/metal_compatible_math.cpp
     src/ordinary_fixed16.cpp
     src/p010_bt709.cpp
+    src/nv12_bt709.cpp
     src/rgba16_warp.cpp
     src/seam_blend.cpp
     src/sun_glare.cpp
@@ -74,6 +75,14 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME provider.host.worker_pool COMMAND pano_test_host_worker_pool)
     set_tests_properties(provider.host.worker_pool PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
+    add_executable(pano_test_host_nv12 tests/test_nv12_bt709.cpp)
+    target_link_libraries(pano_test_host_nv12 PRIVATE Pano::HostProvider)
+    set_target_properties(pano_test_host_nv12 PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.nv12 COMMAND pano_test_host_nv12)
+    set_tests_properties(provider.host.nv12 PROPERTIES
         TIMEOUT 120 LABELS "modules;providers")
 
     add_executable(pano_test_host_p010 tests/test_p010_bt709.cpp)

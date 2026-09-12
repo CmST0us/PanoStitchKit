@@ -182,10 +182,14 @@ public:
     // 挂绑定那一步就会失败（计划里没有那个 stage），那一条是对的。
     // 三个标志都必须与图的形态一致。给错不会报错——给假而图里有那一步，挂绑定时
     // 会失败（那是对的）；给真而图里没有，也会失败。
+    //
+    // `encodeInput` 必须与图的 `Oq101GraphOptions::encodeInput` 一致：出口那一步
+    // 的 StageID 跟着它走，不一致时挂绑定会失败（计划里没有那个 stage）——那是对的。
     static Result<std::shared_ptr<Oq101Bindings>> create(
         const Oq101Configuration& configuration, Oq101BindingResources resources,
         bool colorAdjust = false, bool transcode = false,
-        bool globalRotation = false);
+        bool globalRotation = false,
+        Oq101EncodeInput encodeInput = Oq101EncodeInput::p010);
 
     // 最近一帧那份**现算的**几何。
     //

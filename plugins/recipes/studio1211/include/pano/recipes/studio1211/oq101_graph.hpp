@@ -84,6 +84,10 @@ inline constexpr StageID kOq101P010EncodeStage{10};
 // 一次调用），而新链的 `cylinder_cpst` 参数块里没有旋转矩阵，于是谁都没做。
 // 不报错，画面只是朝向不对。
 inline constexpr StageID kOq101GlobalRotationStage{11};
+// RGBA16Float → NV12（RK3588 那条出口）。**与 P010 那一步是两个不同的 stage**，
+// 不是同一步换个格式：绑定按 StageID 挂，两者共用一个号会让"图里有哪一步"这件事
+// 取决于一个布尔，而计划指纹里看不出区别。
+inline constexpr StageID kOq101Nv12EncodeStage{12};
 
 // 按配置产出 stage 图。
 //
@@ -100,6 +104,20 @@ inline constexpr StageID kOq101GlobalRotationStage{11};
 //
 // 四个相邻的 bool 参数是个已知的陷阱：调用处 `(config, false, true, false)` 读不出
 // 哪个是哪个，而接错两个不会报错——它只会换一条计划，而那条计划照样编得出来。
+// 转码那条图的**出口格式**。
+//
+// 两条不是一条的降级：Apple 的硬件编码器收 P010、出 HEVC Main10；RK3588 的硬件
+// 编码器只出 8 bit（配了 Main10 也没用，MPP 交回来仍是 profileIdc 1，板子实测），
+// 所以那条产品路径的成片是 Main 8 bit，旧实现的 Linux CLI 正是先转 NV12。
+// **输出格式是平台事实，不是配方的选择**——所以它是调用方给的选项，而不是
+// 配方按平台自己猜。
+enum class Oq101EncodeInput : std::uint8_t {
+    // RGBA16Float → P010 → 编码器（Apple）。
+    p010,
+    // RGBA16Float → NV12 → 编码器（RK3588）。
+    nv12,
+};
+
 struct Oq101GraphOptions {
     // 每个 stage 都标成必须由加速实现承担（严格硬件模式）。**不是性能偏好**：
     // 不满足时编译必须失败，而不是悄悄退到 host。
@@ -113,6 +131,8 @@ struct Oq101GraphOptions {
     // Cylinder 之后加一步全局旋转。**默认为真**：它是产品链的一部分，不是可选的
     // 后处理——旧实现无条件做它。给假只为那些只想看柱面中间结果的对照用例。
     bool globalRotation = true;
+    // 转码那条图的出口格式，见 `Oq101EncodeInput`。只在 `transcode` 为真时有意义。
+    Oq101EncodeInput encodeInput = Oq101EncodeInput::p010;
 };
 
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,

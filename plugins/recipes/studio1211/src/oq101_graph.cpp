@@ -46,6 +46,24 @@ ImageDescriptor makeRgba16Float(std::size_t width, std::size_t height) {
 // 硬件解码器交出来的那种面。`bitsPerSample` 是 **10**，不是 16：`ImageDescriptor`
 // 的注释写着「unorm16 容器里的 10 bit 样本记 10」——容器宽度由 `sample` 说，
 // 这一项说的是有效位深。`AppleVideoEncoding::isHostP010` 也是 10。
+// NV12：8 位半平面。与 `makeP010` 只差样本类型与有效位，写两个函数而不是一个带
+// 位深参数的，是因为**有效位不是"参数"**：10 与 8 各自对应一条产品路径。
+ImageDescriptor makeNv12(std::size_t width, std::size_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = static_cast<std::uint32_t>(width);
+    descriptor.height = static_cast<std::uint32_t>(height);
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+    descriptor.bitsPerSample = 8;
+    descriptor.validRegion = Rect{0, 0, descriptor.width, descriptor.height};
+    descriptor.color.primaries = ColorSpec::Primaries::bt709;
+    descriptor.color.transfer = ColorSpec::Transfer::bt709;
+    descriptor.color.matrix = ColorSpec::Matrix::bt709;
+    // **video range**，与 P010 那一条同理：NV12 的 Y 在 [16,235]。
+    descriptor.color.range = ColorSpec::Range::limited;
+    return descriptor;
+}
+
 ImageDescriptor makeP010(std::size_t width, std::size_t height) {
     ImageDescriptor descriptor;
     descriptor.width = static_cast<std::uint32_t>(width);
@@ -309,18 +327,24 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     }
 
     if (options.transcode) {
+        const bool tenBit = options.encodeInput == Oq101EncodeInput::p010;
+        const ImageDescriptor encoded = tenBit
+            ? makeP010(configuration.outputWidth, configuration.outputHeight)
+            : makeNv12(configuration.outputWidth, configuration.outputHeight);
         StageRequirement pack;
-        pack.stage = kOq101P010EncodeStage;
-        pack.name = "OQ101 RGBA16Float → P010";
+        pack.stage = tenBit ? kOq101P010EncodeStage : kOq101Nv12EncodeStage;
+        pack.name = tenBit ? "OQ101 RGBA16Float → P010"
+                           : "OQ101 RGBA16Float → NV12";
         pack.capability = capabilities::computeProviding;
-        pack.output = makeP010(configuration.outputWidth,
-                               configuration.outputHeight);
+        pack.output = encoded;
         pack.outputCount = 1;
         ComputeRequest packProbe;
-        packProbe.kernel = kP010EncodeKernel;
+        packProbe.kernel = tenBit ? kP010EncodeKernel : kNv12EncodeKernel;
         packProbe.imageInputCount = 1;
         packProbe.bufferInputCount = 0;
-        packProbe.parameterBytes = sizeof(P010EncodeKernelParameters);
+        packProbe.parameterBytes = tenBit
+            ? sizeof(P010EncodeKernelParameters)
+            : sizeof(Nv12EncodeKernelParameters);
         pack.computeProbe = packProbe;
         pack.requiresAcceleration = requireAcceleration;
         graph.stages.push_back(std::move(pack));
@@ -329,10 +353,10 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
         encode.stage = kOq101EncodeStage;
         encode.name = "OQ101 encode";
         encode.capability = capabilities::videoEncoding;
-        // 编码吃的是上一步打包出来的 P010。**不是 Cylinder 那张 RGBA16Float**：
-        // 硬件编码器只收 P010，而这一步声明的描述符正是 `openEncoder` 要核对的。
-        encode.output = makeP010(configuration.outputWidth,
-                                 configuration.outputHeight);
+        // 编码吃的是上一步打包出来的那张半平面。**不是 Cylinder 那张
+        // RGBA16Float**：硬件编码器只收半平面，而这一步声明的描述符正是
+        // `openEncoder` 要核对的。P010 还是 NV12 由 `encodeInput` 定，见它的抬头。
+        encode.output = encoded;
         encode.outputCount = 1;
         graph.stages.push_back(std::move(encode));
     }

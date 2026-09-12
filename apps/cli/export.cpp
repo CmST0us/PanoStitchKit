@@ -277,6 +277,22 @@ recipe::Oq101MetadataFacts factsOf(const dji::VideoMetadata& metadata) {
     return facts;
 }
 
+// 半平面的输出描述。`bits` 是**有效位**（10 或 8），不是容器位宽——
+// 见 `ImageDescriptor::bitsPerSample`。
+ImageDescriptor semiPlanar(std::size_t width, std::size_t height,
+                           std::uint32_t bits, const ColorSpec& color) {
+    ImageDescriptor descriptor;
+    descriptor.width = static_cast<std::uint32_t>(width);
+    descriptor.height = static_cast<std::uint32_t>(height);
+    descriptor.sample = bits == 10U ? SampleType::unorm16 : SampleType::unorm8;
+    descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+    descriptor.bitsPerSample = bits;
+    descriptor.validRegion =
+        Rect{0, 0, descriptor.width, descriptor.height};
+    descriptor.color = color;
+    return descriptor;
+}
+
 // 鱼眼相机的描述。OQ101 的几何用的是元数据里的 DJI 标定，不是这里的 intrinsics
 // ——这一份只供 `CameraRig` 校验与诊断，所以写的是真实尺寸与朝向，不编造焦距。
 CameraDescriptor makeCamera(CameraID id, std::size_t side,
@@ -362,6 +378,49 @@ Status run(const Options& options) {
     graphOptions.transcode = true;
     graphOptions.colorAdjust = options.colorAdjust;
     graphOptions.globalRotation = options.globalRotation;
+    // **出口格式问编码器，不按平台猜。**
+    //
+    // Apple 的编码器收 P010、出 Main10；RK3588 的硬件编码器只出 8 bit（配了
+    // Main10 也没用，MPP 交回来仍是 profileIdc 1），所以那条路要先转 NV12——旧实现
+    // 的 Linux CLI 正是这么做的。这里拿两份请求去问注册表里的工厂：**谁接就用谁**，
+    // 都不接时如实失败，而不是编一条编不出来的计划。
+    //
+    // 问的是"工厂接不接"，不是"这是什么平台"：同一台机器上换一个编码器 provider
+    // 就会换答案，而平台名不会。
+    {
+        const auto accepted = [&](const ImageDescriptor& input) {
+            VideoEncoderRequest probe;
+            probe.codec = "hevc";
+            probe.input = input;
+            probe.inputDomain = domains::host;
+            probe.averageBitrate = options.bitrate;
+            probe.frameRateNumerator = 30;
+            probe.frameRateDenominator = 1;
+            probe.requireHardware = options.requireHardwareEncoder;
+            for (const ProviderRegistration& registration :
+                 machine.registry().candidates(capabilities::videoEncoding)) {
+                auto factory = std::static_pointer_cast<VideoEncoderFactory>(
+                    registration.instance);
+                if (factory != nullptr && factory->supports(probe)) return true;
+            }
+            return false;
+        };
+        ImageDescriptor p010 = semiPlanar(configuration.outputWidth,
+                                          configuration.outputHeight, 10U,
+                                          slaveStream.color);
+        ImageDescriptor nv12 = semiPlanar(configuration.outputWidth,
+                                          configuration.outputHeight, 8U,
+                                          slaveStream.color);
+        if (accepted(p010)) {
+            graphOptions.encodeInput = recipe::Oq101EncodeInput::p010;
+        } else if (accepted(nv12)) {
+            graphOptions.encodeInput = recipe::Oq101EncodeInput::nv12;
+            std::printf("编码器不接 P010，出口改成 NV12（8 bit）\n");
+        } else {
+            return makeError(domain::runtime, ErrorCode::unsupported,
+                             "没有编码器接受 P010 或 NV12 的输入");
+        }
+    }
     auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
@@ -385,17 +444,12 @@ Status run(const Options& options) {
     composition.output.width = static_cast<std::uint32_t>(configuration.outputWidth);
     composition.output.height =
         static_cast<std::uint32_t>(configuration.outputHeight);
-    // 输出格式是**编码之前那张 P010**：计划的最后一步是编码，它吃 P010。
-    // 颜色学沿用源的第一路——这条链不做色彩转换。
-    ImageDescriptor outputFormat;
-    outputFormat.width = composition.output.width;
-    outputFormat.height = composition.output.height;
-    outputFormat.sample = SampleType::unorm16;
-    outputFormat.channels = ChannelOrder::yuv420SemiPlanar;
-    outputFormat.bitsPerSample = 10;
-    outputFormat.validRegion =
-        Rect{0, 0, outputFormat.width, outputFormat.height};
-    outputFormat.color = slaveStream.color;
+    // 输出格式是**编码之前那张半平面**：计划的最后一步是编码，它吃它。
+    // P010 还是 NV12 由上面那次探问定。颜色学沿用源的第一路——这条链不做色彩转换。
+    const ImageDescriptor outputFormat = semiPlanar(
+        composition.output.width, composition.output.height,
+        graphOptions.encodeInput == recipe::Oq101EncodeInput::p010 ? 10U : 8U,
+        slaveStream.color);
     composition.output.format = outputFormat;
     // **经由主机内存的连接默认允许，而它有代价。**
     //
@@ -499,7 +553,7 @@ Status run(const Options& options) {
 
     auto bindings = recipe::Oq101Bindings::create(
         configuration, resources.value(), options.colorAdjust,
-        /*transcode=*/true, options.globalRotation);
+        /*transcode=*/true, options.globalRotation, graphOptions.encodeInput);
     if (!bindings) return Status{std::move(bindings).error()};
     recipe::Oq101FrameParameters frame;
     // 四个行区间来自本帧的网格（几何驱动已接上），这里写一份合法的占位——

@@ -6,6 +6,7 @@
 
 #include "pano/platforms/host/image16.hpp"
 #include "pano/platforms/host/global_rotation.hpp"
+#include "pano/platforms/host/nv12_bt709.hpp"
 #include "pano/platforms/host/p010_bt709.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 
@@ -48,6 +49,14 @@ bool isMask(const ImageDescriptor& descriptor) {
 // 这一项说的是**有效位深**。`AppleVideoEncoding` 的 `isHostP010` 也是 10；写成
 // 16 会让这一步声明的格式与解码器宣告的格式不相等，而计划里那个描述符正是下游
 // 唯一能核对的东西。
+// NV12：8 位半平面。与 `isP010` 分开列，两者只差样本类型与有效位——
+// 合成一条"半平面"判据会让 10 bit 的面被 8 bit 那条路收下。
+bool isNv12(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.bitsPerSample == 8;
+}
+
 bool isP010(const ImageDescriptor& descriptor) {
     return descriptor.sample == SampleType::unorm16 &&
         descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
@@ -145,6 +154,14 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(P010EncodeKernelParameters) &&
             isP010(request.output);
     }
+    if (request.kernel == kNv12EncodeKernel) {
+        // 一张全景进、一张 NV12 出。与 P010 那一条逐条相同，只有输出格式不同。
+        return request.imageInputCount == 1U &&
+            request.bufferInputCount == 0U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(Nv12EncodeKernelParameters) &&
+            isNv12(request.output);
+    }
     if (request.kernel == kPanoRectKernel) {
         // 四张图（两眼 + 两张遮罩）、两块网格缓冲、两张 MRT。
         // 要一张输出的请求如实拒绝：产品的 PanoRect 就是双 MRT，只收一张的
@@ -228,6 +245,9 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
     }
     if (request.kernel == kP010EncodeKernel) {
         return submitP010Encode(request, images, parameters, outputs);
+    }
+    if (request.kernel == kNv12EncodeKernel) {
+        return submitNv12Encode(request, images, parameters, outputs);
     }
     if (request.kernel == kGlobalRotationKernel) {
         return submitGlobalRotation(request, images, parameters, outputs);
@@ -345,6 +365,70 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitP010Encode(
                              (params.height / 2U)},
                      chroma.value().rowStride};
     if (Status ok = platforms::host::convertRgba16FloatToP010(input, output);
+        !ok) {
+        return std::move(ok).error();
+    }
+    // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
+    target.value().reset();
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitNv12Encode(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    Nv12EncodeKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.width != request.output.width ||
+        params.height != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "NV12 编码转换的参数尺寸与输出描述不一致");
+    }
+    if (params.width % 2U != 0U || params.height % 2U != 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "NV12 的宽高必须都是偶数");
+    }
+    const ImageDescriptor& source = images[0].descriptor();
+    if (!isRgba16Float(source)) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "NV12 编码转换的输入必须是 RGBA16Float");
+    }
+    if (source.width != params.width || source.height != params.height) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "NV12 编码转换的输入尺寸与参数不一致");
+    }
+
+    auto view = access_->mapRead(images[0]);
+    if (!view) return std::move(view).error();
+    auto plane = view.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+    auto target = access_->mapOutput(outputs[0], request.output);
+    if (!target) return std::move(target).error();
+    auto luma = target.value()->plane(0U);
+    if (!luma) return std::move(luma).error();
+    auto chroma = target.value()->plane(1U);
+    if (!chroma) return std::move(chroma).error();
+
+    platforms::host::ConstRgba16FloatImage input;
+    input.width = params.width;
+    input.height = params.height;
+    input.rowStrideBytes = plane.value().rowStride;
+    input.data = std::span<const std::uint16_t>{
+        reinterpret_cast<const std::uint16_t*>(plane.value().data),
+        plane.value().rowStride / sizeof(std::uint16_t) * params.height};
+    platforms::host::Nv12Image output;
+    output.width = params.width;
+    output.height = params.height;
+    output.lumaRowStride = luma.value().rowStride;
+    output.chromaRowStride = chroma.value().rowStride;
+    output.luma = std::span<std::uint8_t>{
+        luma.value().data, luma.value().rowStride * params.height};
+    output.chroma = std::span<std::uint8_t>{
+        chroma.value().data, chroma.value().rowStride * (params.height / 2U)};
+    if (Status ok = platforms::host::convertRgba16FloatToNv12(input, output);
         !ok) {
         return std::move(ok).error();
     }
