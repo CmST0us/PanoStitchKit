@@ -463,6 +463,16 @@ Status run(const Options& options) {
     // 而不是藏在一个默认值里。`--deny-host-transfer` 留着，用来确认"哪一步还缺
     // 设备侧实现"。
     composition.execution.allowHostTransfer = options.allowHostTransfer;
+    // **给了 `--rknn-model` 就是要用它。**
+    //
+    // NPU 的推理 provider 登记在**主机设备**上（它的输出落在主机域），所以计划
+    // 编译不会把它当成"加速"而优先挑它——两个候选打平时先注册的那个赢，而先注册
+    // 的是 host 那份可移植模型。于是"给了 .rknn 却跑了 CPU"是静默的。
+    // 显式禁用 host 那一份，让计划只剩 NPU 那条；它编不出来时如实失败。
+    if (!options.rknnModel.empty()) {
+        composition.execution.disabledProviders.push_back(
+            kStudio1211HostModel);
+    }
 
     Context context = machine.makeContext();
     auto prepared = context.prepare(asset, composition, graph.value());
