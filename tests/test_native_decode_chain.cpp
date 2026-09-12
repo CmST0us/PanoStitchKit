@@ -346,9 +346,10 @@ int main() {
     std::vector<std::byte> bytes(sizeof(params));
     std::memcpy(bytes.data(), &params, sizeof(params));
 
-    const std::vector<ImageSurface> images{pictures[0].image, pictures[1].image,
-                                          masterMask.value(),
-                                          slaveMask.value()};
+    // **不是 const**：下面要清掉它来验租约释放，而 `const_cast` 会让"谁持有这
+    // 两个面"这件事从代码里消失。
+    std::vector<ImageSurface> images{pictures[0].image, pictures[1].image,
+                                    masterMask.value(), slaveMask.value()};
     const std::vector<BufferSurface> buffers{masterMesh.value(),
                                              slaveMesh.value()};
     auto first = glesPool.value()->acquireImage(request.output);
@@ -403,15 +404,21 @@ int main() {
         check(planes[0] != planes[1], "两张 MRT 内容不同");
     }
 
-    // ---- 面放手之后收养表松手 ----
+    // ---- 所有持有者都放手之后，收养表松手 ----
     //
     // 那块缓冲不是我们的。留着登记等于把解码器的缓冲钉住不放。
-    const std::size_t liveBefore = adoptions->liveCount();
-    check(liveBefore >= 2U, "两帧的登记都还在");
+    //
+    // **两个持有者都要放手**：`pictures` 与 `images`（后者复制了那两个
+    // `ImageSurface`）。只清一个的话租约还在，登记当然也还在——那不是缺陷。
+    check(adoptions->liveCount() >= 2U, "两帧的登记都还在");
     pictures.clear();
-    check(adoptions->liveCount() + 2U <= liveBefore + 1U ||
-              adoptions->liveCount() < liveBefore,
-          "帧放手之后登记数下降");
+    check(adoptions->liveCount() >= 2U,
+          "只清掉 pictures 时登记仍在（images 还持有那两个面）");
+    images.clear();
+    check(adoptions->liveCount() == 0U, "所有持有者放手之后登记被删掉");
+    // 导入缓存自己 dup 了一份 fd（`retainAllocation`），所以它**不**拖住收养表
+    // ——那正是那个选项存在的理由。
+    check(gles.dmaBufImportCount() == 2U, "导入计数不受租约释放影响");
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

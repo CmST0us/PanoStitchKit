@@ -3489,24 +3489,33 @@ CPST。两个后端都如实拒绝它，而用例显式断言这条"故意的不
 用例里最要紧的一条是 `dmaBufImportCount() == 2`：它是"零拷贝真的发生了"的唯一
 证据。只断言"跑出了图"的话，一条悄悄经过主机内存的路同样跑得出图。
 
-**剩下的那一半是产出侧。** `MppVideoDecoding` 这一版只接 `hostP010`，它自己的抬头
-写着为什么：「`nativeNv15 / nativeAfbc` 出的是 DMA-BUF，那需要一个 DMA-BUF 资源域
-——与 GLES 域的导入是同一件事的两端。**先不摆空壳**」。
+**产出侧随后也补上了。** `MppVideoDecoding` 原先只接 `hostP010`，抬头写着为什么：
+「出的是 DMA-BUF，那需要一个 DMA-BUF 资源域——与 GLES 域的导入是同一件事的两端。
+**先不摆空壳**」。那个前提满足之后，三件事一起落地：
 
-**那个前提现在满足了。** 所以这一条不再是"被挡着"，它就是下一件事，形状也清楚：
+1. **`AdoptedDmaBufTable`——收养外来 fd 的所有者，不是池。** 它不分配、不复用，
+   做的是登记：给外来缓冲一个 AllocationID 与 generation，让租约那套所有权规则管住
+   它；释放时把整条登记删掉，因为那块内存由 `Image::lease` 决定何时真的释放——
+   收养不等于占有。**每次收养发新号**：给旧号会让按分配身份缓存的 EGL 导入交出上
+   一帧的纹理。
+2. **`ImageSource`**：消费侧只需要"把描述符换成原生 `Image`"。写成
+   `DmaBufResourcePool&` 的那一刻解码器的帧就进不去了——那些缓冲不是分配来的。
+3. **AFBC 带上 `NativeLayoutToken`**（producer = 这个 adapter，payload = DRM
+   modifier `0x0800000000000041`），并且**不声明 `hostMappable`**——那一位不是
+   "方便与否"，是"读出来对不对"：按线性解读一块 AFBC 会得到一张错位的图。这同时
+   消掉清单里的"没有 provider 填 `NativeLayoutToken`"：协商方一直在读它
+   （目标域的 `canImport` 会看布局），此前只是没有生产者。
 
-1. 一个**收养外来 fd** 的所有者（不是分配池）：把 MPP 给的
-   `shared_ptr<dmabuf::Image>` 包成 `ResourceLease`，descriptor 落在
-   `kDmaBufDomain`，租约存活期间那块解码缓冲不被回收；
-2. 把 `imageFor` 抽成一个小接口，分配池与收养表都实现它——GLES 适配只需要"能把
-   描述符换成原生 `Image`"，不需要知道是谁分配的；
-3. **AFBC 那一路填 `NativeLayoutToken`**（producer = 这个 adapter，payload = DRM
-   modifier `0x0800000000000041`）。这同时消掉清单里的"没有 provider 填
-   `NativeLayoutToken`"——协商方一直在读它（`canImport` 会看布局），只是没有生产者。
-   AFBC 也**不该**声明 `hostMappable`：按线性解读那块内存会得到一张错位的图。
+于是板子的链现在是端到端零拷贝：**MPP 解码 → DMA-BUF(AFBC) → GLES PanoRect →
+GLES Cylinder**。走 hostP010 的那条路一帧要搬一次 8K P010（60 MiB），它唯一的用处
+是没有 GPU 时的功能基线。
 
-接上之后板子的链才是端到端零拷贝：MPP 解码 → DMA-BUF(AFBC/NV15) → GLES PanoRect
-→ GLES Cylinder。这条链上四段现在有三段是真的。
+`sdk.native_decode_chain` 问的是一个**不能靠"跑出了图"回答的问题**：那一帧到底有
+没有经过主机内存。三条证据——面在 `kDmaBufDomain` 上、AFBC 带非线性布局且不可主机
+映射、`dmaBufImportCount()` 增长。
+
+链上仍然**掉回 CPU 的只剩 AI 那四步**：它们只有 host 实现，而 GLES 侧连平台层的
+着色器都还没有。那是这条链剩下的唯一一段。
 
 ---
 
