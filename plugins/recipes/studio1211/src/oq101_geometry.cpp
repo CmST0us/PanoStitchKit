@@ -1,5 +1,6 @@
 #include "pano/recipes/studio1211/oq101_geometry.hpp"
 
+#include <cmath>
 #include <string>
 #include <utility>
 
@@ -29,6 +30,13 @@ Status Oq101GeometrySetup::validate() const {
     if (!master.rotations.empty() || !slave.rotations.empty()) {
         return setupError("基准相机不能带逐帧旋转表");
     }
+    // 方向矩阵 D 必须是有限的。默认的单位矩阵是合法的（它只说明还没标定），
+    // 但非有限值会一路传到 GPU 的 dispatch 参数里。
+    for (const double value : direction.values) {
+        if (!std::isfinite(value)) {
+            return setupError("片段级方向矩阵含非有限值");
+        }
+    }
     return success();
 }
 
@@ -46,6 +54,14 @@ Result<Oq101GeometryDriver> Oq101GeometryDriver::create(
 
 void Oq101GeometryDriver::reset() noexcept {
     resetEisPanoRollingCpuMeshState(meshState_);
+    // 温度那一份**目前不可观察**：reset 之后帧号必须从 0 重新开始，而
+    // `updateEisCpuTemperatures` 在帧号 0 上直接采用输入、不读上一温度，随后又
+    // 无条件覆盖它。把这一行删掉跑不红。
+    //
+    // 仍然保留，因为 `reset()` 的契约是"等价于销毁并重建 EisBase"，而产品的构造器
+    // 确实会把上一温度写成标定温度。留着它，这个类的两条入口（构造与 reset）就是
+    // 同一件事；删掉它，两条入口只在"帧号 0 恰好不读上一温度"这个前提下才等价，
+    // 而那个前提不写在这里。
     resetEisCpuTemperatureState(temperatureState_, setup_.master.intrinsic,
                                 setup_.slave.intrinsic);
     frames_ = 0;
@@ -53,6 +69,15 @@ void Oq101GeometryDriver::reset() noexcept {
 
 Result<Oq101FrameGeometry> Oq101GeometryDriver::advance(
     const Oq101FrameAttitudes& frame) {
+    // 帧号必须从 0 严格递增。旧实现的 stabilizer 明确要求这一条，而放宽它会让
+    // 温度滤波的"距 DirectionLock 多少帧"算在一个错的差上——那不报错，只是补偿
+    // 在某几帧上跳一下。
+    if (frame.frameIndex < 0 ||
+        static_cast<std::size_t>(frame.frameIndex) != frames_) {
+        return setupError("几何驱动的帧号必须从 0 严格递增")
+            .with("expected", std::to_string(frames_))
+            .with("actual", std::to_string(frame.frameIndex));
+    }
     if (frame.sliceAttitudes.size() != setup_.rollingIndices.sliceCount) {
         return setupError("这一帧的切片姿态数与切片数不符")
             .with("expected", std::to_string(setup_.rollingIndices.sliceCount))
@@ -74,13 +99,10 @@ Result<Oq101FrameGeometry> Oq101GeometryDriver::advance(
     // 原封不动。旧实现先更新真状态，但那个差别在产品上不可观察——网格失败会让
     // 整个片段中止。
     //
-    // **这一份候选目前可证等价于直接改真状态**，而下面那份网格候选不是：
-    // 温度之后只剩 `updateEisPanoRollingCpuMesh` 一步，它的失败路径要么来自
-    // 网格几何（`create` 已经拒了），要么来自切片数（上面已经拒了）。把变异做成
-    // `EisCpuTemperatureState&` 跑不红，正是因为**没有可达的、在温度之后才发生的
-    // 失败**。保留这一份不是多余的仪式：两份跨帧状态用同一种方式提交，哪天网格
-    // 那一步之后再加一步（比如全局矩阵），温度这一份就立刻是载重的了，而那时
-    // 才想起来改它就已经晚了——半更新的历史比没更新更难查。
+    // 这一份候选**曾经**可证等价于直接改真状态：那时温度之后只剩网格一步，而它的
+    // 失败路径都在温度之前就被拦住了。加上全局那一路之后就不是了——
+    // `composeEisAndHorizontalRotation` 与 Studio 视图矩阵的有限性检查都在网格
+    // 之后，它们失败时温度状态必须原封不动。当初保留它的理由正是这个。
     EisCpuTemperatureState temperatureCandidate = temperatureState_;
     EisCpuTemperatureFrame temperatureFrame;
     temperatureFrame.frameIndex = frame.frameIndex;
@@ -103,11 +125,32 @@ Result<Oq101FrameGeometry> Oq101GeometryDriver::advance(
         setup_.rollingIndices);
     if (!mesh) return std::move(mesh).error();
 
-    // 三步都成了才换状态。
+    // 全局那一路。**D 不重算**：它是片段级的，每帧重算会让画面跟着相机转过去。
+    auto eis = composeEisAndHorizontalRotation(frame.globalAttitude,
+                                               setup_.fineTuning);
+    if (!eis) return std::move(eis).error();
+    const EisRuntimeMatrix3 studioView =
+        composeStudioViewMatrix(setup_.direction, eis.value());
+    // 收窄到 float 再相乘的那一步可能产出非有限值，而那个矩阵直接喂给 GPU 的
+    // dispatch 参数——那里不会报错，画面会整幅消失。
+    for (const double value : studioView.rowMajor) {
+        if (!std::isfinite(value)) {
+            return makeError(domain::runtime, ErrorCode::invalidFormat,
+                             "Studio 视图矩阵收窄后含非有限值");
+        }
+    }
+
+    // 每一步都成了才换状态。
     temperatureState_ = std::move(temperatureCandidate);
     meshState_ = std::move(meshCandidate);
     ++frames_;
-    return Oq101FrameGeometry{std::move(mesh).value(), effective};
+    Oq101FrameGeometry out;
+    out.mesh = std::move(mesh).value();
+    out.temperature = effective;
+    out.direction = setup_.direction;
+    out.eisAndHorizontal = std::move(eis).value();
+    out.studioView = studioView;
+    return out;
 }
 
 }  // namespace pano::recipes::studio1211
