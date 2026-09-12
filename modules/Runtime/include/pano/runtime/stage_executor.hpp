@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <span>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 #include "pano/contracts/image.hpp"
 #include "pano/contracts/media.hpp"
 #include "pano/platform/device_services.hpp"
+#include "pano/platform/upload.hpp"
 #include "pano/platform/registry.hpp"
 #include "pano/runtime/execution_plan.hpp"
 #include "pano/runtime/frame_set.hpp"
@@ -161,10 +163,21 @@ public:
         return timings_;
     }
 
+    // 这一趟跨域搬了多少字节。**累计**，与 `dispatchCount()` 同类。
+    //
+    // 它不是可选的性能诊断：跨域是这条链最大的单项开销（产品计划上每帧几百 MB），
+    // 而计划里那份 `transfers()` 是**编译期的预算**，不是实测。两者不符说明执行
+    // 与计划分叉了。
+    std::uint64_t transferredBytes() const noexcept;
+
 private:
+    // 跨域搬运。按需建（第一次遇到不同域的输入时），因为单域的计划一次都不需要。
+    Result<DomainTransfer*> transfer();
+
     const ExecutionPlan* plan_;
     const ProviderRegistry* registry_;
     DeviceServicesSet services_;
+    std::optional<DomainTransfer> transfer_;
     std::unordered_map<std::uint64_t, std::shared_ptr<StageBinding>> bindings_;
     std::vector<StageTiming> timings_;
     std::size_t dispatches_ = 0;

@@ -48,6 +48,40 @@ Status StageExecutor::bindStage(StageID stage,
     return success();
 }
 
+Result<DomainTransfer*> StageExecutor::transfer() {
+    if (transfer_) return &*transfer_;
+    // 主机那台设备是每条跨域路径的中转站。**按域找，不按下标**：把"第一台"当
+    // 主机会让回读落到一块 GPU 内存上。
+    BackendDeviceID hostDevice;
+    for (const PlannedStage& stage : plan_->stages()) {
+        if (stage.domain == domains::host) {
+            hostDevice = stage.device;
+            break;
+        }
+    }
+    if (!hostDevice.valid()) {
+        // 计划里一步也不在主机域上，却出现了跨域的输入——那说明两个设备域之间
+        // 需要直连，而这一层只实现了经主机那条。如实拒绝。
+        return makeError(domain::runtime, ErrorCode::unsupported,
+                         "计划里没有主机域的 stage，无处中转跨域搬运");
+    }
+    auto made = DomainTransfer::create(services_, hostDevice);
+    if (!made) return std::move(made).error();
+    transfer_.emplace(std::move(made).value());
+    // (设备, 域) 的对应关系**只从计划里来**，见 `DomainTransfer::mapDomain`。
+    for (const PlannedStage& stage : plan_->stages()) {
+        if (Status ok = transfer_->mapDomain(stage.domain, stage.device); !ok) {
+            transfer_.reset();
+            return std::move(ok).error().with("stage", stage.name);
+        }
+    }
+    return &*transfer_;
+}
+
+std::uint64_t StageExecutor::transferredBytes() const noexcept {
+    return transfer_ ? transfer_->movedBytes() : 0U;
+}
+
 Result<std::vector<ImageSurface>> StageExecutor::run(
     const FrameSet& frames) {
     if (services_.empty()) {
@@ -134,6 +168,42 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
 
         auto inputs = found->second->bind(frames, produced);
         if (!inputs) return std::move(inputs).error();
+
+        // ---- 把不在这一步域上的输入搬过来 ----
+        //
+        // **在此之前没有谁搬。** 计划编译会算出"这条边要经主机"、把字节数计进预算，
+        // 而执行器把上一步的输出原样递给下一步的绑定——于是 GPU 适配如实拒绝
+        // （"输入图像无效或不在 Metal 资源域上"），而那条拒绝是对的：适配层不该偷偷
+        // 做跨域搬运。后果是**混合域的计划从来跑不起来**，而产品的计划恰恰是混合域
+        // 的（P010 转换与 AI 四步在 host，PanoRect 与 Cylinder 在 GPU）。
+        //
+        // 这件事一直没显形，因为整条链的用例全是单域的：`oq101_chain` 整条在 host，
+        // 两个 GPU 用例各自只跑一步。第一次跑真素材就撞上了。
+        //
+        // 同域时 `DomainTransfer` 原样返回，所以单域的计划不会付任何代价。
+        // **只搬有效且不同域的面。** 输入有效不有效由 provider 判——它才知道这一路
+        // 要什么格式；执行器只管"在不在这一步的域上"。把无效的面也拿来搬会把
+        // "绑定给错了"报成"搬不动"，而那两件事的修法不同。
+        for (ImageSurface& image : inputs.value().images) {
+            if (!image.valid() || image.domain() == stage.domain) continue;
+            auto mover = transfer();
+            if (!mover) return std::move(mover).error();
+            auto moved = mover.value()->image(image, stage.device, stage.domain);
+            if (!moved) {
+                return std::move(moved).error().with("stage", stage.name);
+            }
+            image = std::move(moved).value();
+        }
+        for (BufferSurface& buffer : inputs.value().buffers) {
+            if (!buffer.valid() || buffer.domain() == stage.domain) continue;
+            auto mover = transfer();
+            if (!mover) return std::move(mover).error();
+            auto moved = mover.value()->buffer(buffer, stage.device, stage.domain);
+            if (!moved) {
+                return std::move(moved).error().with("stage", stage.name);
+            }
+            buffer = std::move(moved).value();
+        }
 
         // 输出从设备预算里取。取不到是预算问题，如实报告而不是绕过预算。
         //

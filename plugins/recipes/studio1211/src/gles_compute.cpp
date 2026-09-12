@@ -311,9 +311,17 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
 
     platforms::gles::kernels::PanoRectGeometry geometry;
     geometry.outputWidth = params.outputWidth;
-    geometry.outputHeight = params.outputHeight;
-    geometry.firstRow = 0;
+    // 见 `PanoRectKernelParameters::panoramaHeight`：光栅坐标按**全幅**算，
+    // 只渲染 [firstRow, firstRow + 输出面高度) 这几行。
+    geometry.outputHeight = params.panoramaHeight != 0U
+        ? params.panoramaHeight
+        : params.outputHeight;
+    geometry.firstRow = params.firstRow;
     geometry.rowCount = params.outputHeight;
+    if (geometry.firstRow + geometry.rowCount > geometry.outputHeight) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 的带子越出全幅光栅");
+    }
 
     if (Status ok = platforms::gles::kernels::encodePanoRectInto(
             *context_, meshSlot_, bindings, geometry);

@@ -204,6 +204,14 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitGlobalRotation(
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
                          "全局旋转的输入必须是 RGBA16Float");
     }
+    // **管线要先建起来。** 这条着色器是预编译 AIR，不像 PanoRect / Cylinder 那样
+    // 运行时从源码串编译——所以有人得把那份 AIR 注册进上下文。此前只有迁移对照做过
+    // 这件事（它手里有旧库生成的那个头），于是产品路径上这一步在第一帧才失败，报的
+    // 是"没有名为 global_rotation 的着色器库"。幂等，所以每帧叫一次没有代价。
+    if (Status prepared = platforms::metal::kernels::prepareGlobalRotation(*context_);
+        !prepared) {
+        return std::move(prepared).error();
+    }
     // **输入输出都已经是 Metal 纹理。** 走便利入口会让它们从 host 字节再走一遍。
     auto source = pool_->textureFor(images[0].lease().descriptor());
     if (!source) return std::move(source).error();
@@ -317,9 +325,17 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitPanoRect(
 
     platforms::metal::kernels::PanoRectGeometry geometry;
     geometry.outputWidth = params.outputWidth;
-    geometry.outputHeight = params.outputHeight;
-    geometry.firstRow = 0;
+    // 见 `PanoRectKernelParameters::panoramaHeight`：光栅坐标按**全幅**算，
+    // 只渲染 [firstRow, firstRow + 输出面高度) 这几行。
+    geometry.outputHeight = params.panoramaHeight != 0U
+        ? params.panoramaHeight
+        : params.outputHeight;
+    geometry.firstRow = params.firstRow;
     geometry.rowCount = params.outputHeight;
+    if (geometry.firstRow + geometry.rowCount > geometry.outputHeight) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "PanoRect 的带子越出全幅光栅");
+    }
 
     if (Status ok = platforms::metal::kernels::encodePanoRectInto(
             *context_, resources, geometry);
