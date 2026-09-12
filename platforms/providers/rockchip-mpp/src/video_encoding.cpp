@@ -163,7 +163,7 @@ Result<EncodedAccessUnit> MppVideoEncoding::encodeOne(const TimedPicture& frame,
         // P010 的两个平面也是 uint16，行跨度按字节声明。**不要**把它塞进
         // `HostNv12Frame`：那一份的指针是 uint8、行跨度按样本算，混用会让色度
         // 平面整段错位而不报错。
-        HostP010Frame host;
+        HostP010EncodeFrame host;
         host.width = frame.image.descriptor().width;
         host.height = frame.image.descriptor().height;
         host.luma = reinterpret_cast<const std::uint16_t*>(luma.value().data);
