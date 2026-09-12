@@ -3699,8 +3699,22 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
      协议补齐之后有了一份中立的 `pano::DomainUploader`，`Machine::uploaderFor()` 是
      组合根入口；三个用例里那三份手写的七步上传全部删掉。`assembly.machine` 现在
      **真的把七张表送上这台机器的 GPU**——那是这一项的出口门。
-   * 还差的是把它接成 `Oq101BindingResources`：网格与 texcoord 由 EIS 那一项产出
-     （P5 第 1 项），遮罩来自资源根。三样齐了这一项就整条通了。
+   * **遮罩那一路也通了**：`resources.hpp` 的 `resolveStudio1211Resources` 与
+     `loadOq101PanoRectMasks` / `loadOq102PanoRectMasks`。在它之前，两张遮罩是新链
+     **唯一还在靠旧实现读素材**的地方，所以 `Oq101BindingResources` 只能在用例里
+     手工造。`sdk.migration_pano_rect_masks` 与旧实现逐字节对照，十二个变异全部被抓。
+   * 两处**故意的差别**都写进了断言：新解析器**不回退**到构建期常量
+     `PANOSTITCHKIT_DJI_1145_RESOURCE_ROOT`（资源根是配置的一部分，回退会把"用哪份
+     素材"藏进编译）；新加载器只写 1.2.11 的最终映射，不保留"先按 1.1.45 读、再交换
+     两路并清 sRGB"那两步——那一步没有消费者。
+   * 那一轮里四条拒绝路径的变异第一次全都没红，原因同一个：**拿真树去试**。把真树
+     的根换成一个文件之后，后面每一级都解析不出来，于是"是不是目录"这条检查怎么改
+     都还是拒。补了一棵合成的空树（别处全合法、只有一处类型不对）之后四条才都单独
+     可观测；"空根"那一条确认是被 `canonicalDirectory` 的非空检查**顺带拦住**的，
+     它换来的是说得清的理由，所以用例改成断言那句理由。
+   * 还差的是把三样拼成 `Oq101BindingResources` 并跑起来：网格与 texcoord 来自
+     `Oq101GeometryDriver`（第 1 项），遮罩来自这里，七张表来自
+     `compensation_tables.hpp`——上传口是 `Machine::uploaderFor()`。
 3. **容器两端**的接线（OSV 解复用 → 会话 → MP4 封装）。两个插件都在，缺的是驱动。
    * **搬运做完了**：`assembly/clip_transport.hpp` 的 `transportClip`。它钉四件不
      报错就发现不了的事：背压是信号（`submit` 的 `wouldBlock` 要先排空再重试同一个

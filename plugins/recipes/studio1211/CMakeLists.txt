@@ -45,6 +45,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/pano_mesh.cpp
     src/pano_rect.cpp
     src/projection.cpp
+    src/resources.cpp
     src/seam.cpp
     src/slice_sampling.cpp
 )
