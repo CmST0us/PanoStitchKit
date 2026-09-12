@@ -1,0 +1,396 @@
+// 新架构的产品入口：一条 OSV 片段进，一个 MP4 出。
+//
+// 与 `pano-stitch` 的区别不是命令行，是**走的是哪条链**：那一个走的是重构前的
+// `oq101_main10_stitcher`（整条链在一个类里），这一个走 Machine → 计划 → 会话 →
+// 配方绑定，也就是 P1–P5 建起来的那条。它存在的理由很具体：在它之前，新链**从未
+// 在真素材上整条跑过**——`assembly.oq101_transcode` 用的是现编的码流，那只能证明
+// 链路通，证明不了数值。
+//
+// ## 每帧的量从哪来
+//
+// 网格、四个行区间、全局旋转矩阵与七张逐列补偿表**都不由这里逐帧写**：
+//
+//   * 几何由绑定按它手里的 `FrameSet` 自己推进（`attachOq101Geometry`）；
+//   * 七张表是 ai.compose 那一步补偿分析的第二个产物，按帧号交给柱面那一步
+//     （`attachOq101Compensation`）。
+//
+// 原因见 `Oq101AttitudeSource` 的抬头：解码驱动的会话里"下一帧是哪一帧"不可知，
+// 所以每帧的量只能由绑定去拉，不能由调用方在两次 submit 之间推。
+//
+// ## 它不做什么
+//
+// 不做 seek、不做多片段、不做进度回调。这些属于宿主，而这条命令的职责是**把新链
+// 在真素材上跑完一遍**，好让它的输出能与重构前的导出逐字节对照。
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "pano/assembly/clip_transport.hpp"
+#include "pano/assembly/studio1211.hpp"
+#include "pano/assembly/studio1211_bindings.hpp"
+#include "pano/assembly/studio1211_geometry.hpp"
+#include "pano/cameras/dji/video_metadata.hpp"
+#include "pano/containers/osv/demuxer.hpp"
+#include "pano/recipes/studio1211/oq101_configuration.hpp"
+#include "pano/recipes/studio1211/oq101_graph.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::assembly;
+namespace recipe = pano::recipes::studio1211;
+namespace dji = pano::cameras::dji;
+namespace osv = pano::containers::osv;
+
+constexpr CameraID kMaster{1};
+constexpr CameraID kSlave{2};
+
+struct Options {
+    std::string input;
+    std::string output;
+    std::string resourceRoot;
+    std::string rknnModel;
+    bool colorAdjust = true;
+    bool requireHardwareEncoder = true;
+    bool overwrite = false;
+    std::uint32_t bitrate = 60'000'000U;
+    std::size_t outputWidth = 0;
+    std::size_t outputHeight = 0;
+    std::size_t seamWidth = 0;
+    std::size_t framePairs = 0;
+};
+
+void usage() {
+    std::printf(
+        "用法：pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]\n"
+        "\n"
+        "选项：\n"
+        "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
+        "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
+        "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
+        "  --allow-software     允许软件编码器（默认要求硬件）\n"
+        "  --overwrite          覆盖已存在的输出\n"
+        "  --bitrate BPS        平均码率，默认 60000000\n"
+        "  --output WxH         输出全景尺寸，默认由元数据推\n"
+        "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
+        "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n");
+}
+
+bool parseSize(const std::string& text, std::size_t& width,
+               std::size_t& height) {
+    const auto cross = text.find('x');
+    if (cross == std::string::npos) return false;
+    width = std::strtoull(text.substr(0, cross).c_str(), nullptr, 10);
+    height = std::strtoull(text.substr(cross + 1U).c_str(), nullptr, 10);
+    return width != 0U && height != 0U;
+}
+
+Result<Options> parseOptions(int argc, char** argv) {
+    Options options;
+    std::vector<std::string> positional;
+    for (int index = 1; index < argc; ++index) {
+        const std::string argument = argv[index];
+        const auto next = [&]() -> std::string {
+            if (index + 1 >= argc) return {};
+            return argv[++index];
+        };
+        if (argument == "--resources") {
+            options.resourceRoot = next();
+        } else if (argument == "--rknn-model") {
+            options.rknnModel = next();
+        } else if (argument == "--no-color-adjust") {
+            options.colorAdjust = false;
+        } else if (argument == "--allow-software") {
+            options.requireHardwareEncoder = false;
+        } else if (argument == "--overwrite") {
+            options.overwrite = true;
+        } else if (argument == "--bitrate") {
+            options.bitrate = static_cast<std::uint32_t>(
+                std::strtoul(next().c_str(), nullptr, 10));
+        } else if (argument == "--output") {
+            if (!parseSize(next(), options.outputWidth, options.outputHeight)) {
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "--output 要写成 WxH");
+            }
+        } else if (argument == "--frames") {
+            options.framePairs = std::strtoull(next().c_str(), nullptr, 10);
+        } else if (argument == "--seam-width") {
+            options.seamWidth = std::strtoull(next().c_str(), nullptr, 10);
+        } else if (argument == "-h" || argument == "--help") {
+            usage();
+            std::exit(0);
+        } else if (!argument.empty() && argument[0] == '-') {
+            return makeError(domain::runtime, ErrorCode::invalidArgument,
+                             "认不出的选项：" + argument);
+        } else {
+            positional.push_back(argument);
+        }
+    }
+    if (positional.size() != 2U) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "要给输入与输出两个路径");
+    }
+    if (options.resourceRoot.empty()) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "--resources 必须给：算法资源根没有默认搜索路径");
+    }
+    options.input = positional[0];
+    options.output = positional[1];
+    return options;
+}
+
+// 元数据里的事实，摆成配方要的形状。
+recipe::Oq101MetadataFacts factsOf(const dji::VideoMetadata& metadata) {
+    recipe::Oq101MetadataFacts facts;
+    facts.productSchema = metadata.productSchema;
+    facts.productName = metadata.clip.productName;
+    facts.sensorWidth = metadata.clip.sensorWidth.value_or(0U);
+    facts.sensorHeight = metadata.clip.sensorHeight.value_or(0U);
+    facts.hasCalibration = metadata.calibration.has_value();
+    facts.hasImuFrames = !metadata.imuFrames.empty();
+    // 采样要的三个时序字段。缺一不可，具体缺哪个由 `makeOq101GeometrySources`
+    // 报告——这里只回答"齐没齐"。
+    facts.hasEisTiming = metadata.clip.imuSamplingRate.has_value() &&
+        metadata.clip.lroValue.has_value() && metadata.eisItdValue.has_value();
+    return facts;
+}
+
+// 鱼眼相机的描述。OQ101 的几何用的是元数据里的 DJI 标定，不是这里的 intrinsics
+// ——这一份只供 `CameraRig` 校验与诊断，所以写的是真实尺寸与朝向，不编造焦距。
+CameraDescriptor makeCamera(CameraID id, std::size_t side,
+                            const dji::FactoryLensCalibration& lens,
+                            double yawDegrees) {
+    CameraDescriptor camera;
+    camera.id = id;
+    camera.width = static_cast<std::uint32_t>(side);
+    camera.height = static_cast<std::uint32_t>(side);
+    camera.intrinsics.model = LensModel::fisheyeEquidistant;
+    camera.intrinsics.focalLengthX = lens.fx;
+    camera.intrinsics.focalLengthY = lens.fy;
+    camera.intrinsics.principalPointX = lens.cx;
+    camera.intrinsics.principalPointY = lens.cy;
+    camera.cameraToRig = Transform<CameraOpticalFrame, RigFrame>{
+        Quaternion::fromAxisAngle(Vector3{0, 1, 0},
+                                  Radians::fromDegrees(yawDegrees))};
+    return camera;
+}
+
+// 计划里某一步落在哪台设备上。上传口要的是**那一台**——七张表与网格必须送进
+// 跑那一步的域，猜一台会让它们进错域而不报错。
+Result<BackendDeviceID> deviceOfStage(const ExecutionPlan& plan, StageID stage) {
+    for (const PlannedStage& planned : plan.stages()) {
+        if (planned.stage == stage) return planned.device;
+    }
+    return makeError(domain::runtime, ErrorCode::invalidArgument,
+                     "计划里没有这一步")
+        .with("stage", std::to_string(stage.value()));
+}
+
+Status run(const Options& options) {
+    // ---- 一、素材 ----
+    auto metadata = dji::readVideoMetadata(options.input);
+    if (!metadata) return Status{std::move(metadata).error()};
+    auto demuxer = osv::Demuxer::open(options.input);
+    if (!demuxer) return Status{std::move(demuxer).error()};
+    const osv::DemuxInfo& info = demuxer.value()->info();
+    const osv::CameraStreamInfo& slaveStream = info.cameraStreams[0];
+    const osv::CameraStreamInfo& masterStream = info.cameraStreams[1];
+
+    // ---- 二、几何 ----
+    recipe::Oq101Requirements requested;
+    requested.inputWidth = masterStream.width;
+    requested.inputHeight = masterStream.height;
+    requested.outputWidth = options.outputWidth;
+    requested.outputHeight = options.outputHeight;
+    requested.resourceRoot = options.resourceRoot;
+    requested.rknnModel = options.rknnModel;
+    requested.seamWidth = options.seamWidth;
+    if (!options.rknnModel.empty()) {
+        requested.inferenceBackend = recipe::Oq101InferenceBackend::rknnFp16;
+    }
+    auto resolved = resolveOq101Configuration(requested, factsOf(metadata.value()));
+    if (!resolved) return Status{std::move(resolved).error()};
+    const recipe::Oq101Configuration configuration =
+        resolved.value().configuration;
+
+    // ---- 三、机器与 provider ----
+    MachineOptions machineOptions;
+    auto probed = Machine::probe(machineOptions);
+    if (!probed) return Status{std::move(probed).error()};
+    Machine& machine = *probed.value();
+    Studio1211Assets assets;
+    assets.resourceRoot = options.resourceRoot;
+    assets.rknnModel = options.rknnModel;
+    if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
+
+    // ---- 四、计划 ----
+    recipe::Oq101GraphOptions graphOptions;
+    // 解码与编码都在会话里：这是产品那条形态，`transportClip` 要的也是它。
+    graphOptions.transcode = true;
+    graphOptions.colorAdjust = options.colorAdjust;
+    graphOptions.globalRotation = true;
+    auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
+    if (!graph) return Status{std::move(graph).error()};
+
+    const dji::PanoramaCalibration& calibration = *metadata.value().calibration;
+    auto rig = CameraRig::make(
+        {makeCamera(kMaster, configuration.inputWidth, calibration.master, 0.0),
+         makeCamera(kSlave, configuration.inputWidth, calibration.slave, 180.0)},
+        Transform<ImuFrame, RigFrame>::identity());
+    if (!rig) return Status{std::move(rig).error()};
+    CaptureDescriptor capture;
+    capture.clip = ClipID{1U};
+    capture.productSchema = metadata.value().productSchema;
+    capture.timescale = static_cast<std::uint32_t>(masterStream.timeBase.denominator);
+    capture.frameCount = metadata.value().imuFrames.size();
+    capture.hasCalibration = true;
+    const Asset asset{capture, std::move(rig).value()};
+
+    Composition composition;
+    composition.recipe = RecipeID{"studio1211", 1};
+    composition.output.projection = Projection::equirectangular;
+    composition.output.width = static_cast<std::uint32_t>(configuration.outputWidth);
+    composition.output.height =
+        static_cast<std::uint32_t>(configuration.outputHeight);
+    // 输出格式是**编码之前那张 P010**：计划的最后一步是编码，它吃 P010。
+    // 颜色学沿用源的第一路——这条链不做色彩转换。
+    ImageDescriptor outputFormat;
+    outputFormat.width = composition.output.width;
+    outputFormat.height = composition.output.height;
+    outputFormat.sample = SampleType::unorm16;
+    outputFormat.channels = ChannelOrder::yuv420SemiPlanar;
+    outputFormat.bitsPerSample = 10;
+    outputFormat.validRegion =
+        Rect{0, 0, outputFormat.width, outputFormat.height};
+    outputFormat.color = slaveStream.color;
+    composition.output.format = outputFormat;
+
+    Context context = machine.makeContext();
+    auto prepared = context.prepare(asset, composition, graph.value());
+    if (!prepared) return Status{std::move(prepared).error()};
+    auto session = prepared.value().makeFrameSession();
+    if (!session) return Status{std::move(session).error()};
+    if (!session.value()->decodesInput() || !session.value()->encodesOutput()) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "会话的形态不是从解码开始、到编码结束");
+    }
+
+    // ---- 五、解码器与编码器 ----
+    for (const auto& eye : {std::make_pair(kMaster, &masterStream),
+                            std::make_pair(kSlave, &slaveStream)}) {
+        VideoDecoderRequest request;
+        request.codec = "hevc";
+        request.configuration = eye.second->hvcc;
+        request.outputDomain = domains::host;
+        if (Status ok = session.value()->openDecoder(eye.first, request); !ok) {
+            return ok;
+        }
+    }
+    {
+        VideoEncoderRequest request;
+        request.codec = "hevc";
+        request.input = outputFormat;
+        request.inputDomain = domains::host;
+        request.averageBitrate = options.bitrate;
+        request.frameRateNumerator =
+            static_cast<std::uint32_t>(masterStream.averageFrameRate.numerator);
+        request.frameRateDenominator = static_cast<std::uint32_t>(
+            masterStream.averageFrameRate.denominator);
+        request.requireHardware = options.requireHardwareEncoder;
+        if (Status ok = session.value()->openEncoder(request); !ok) return ok;
+    }
+
+    // ---- 六、绑定资源 ----
+    //
+    // 三样都按**那一步落在的设备**取上传口：遮罩与网格给 PanoRect，七张表给
+    // Cylinder。同一台机器上它们通常是同一台设备，但那是计划的结论，不是前提。
+    auto panoRectDevice =
+        deviceOfStage(prepared.value().plan(), recipe::kOq101PanoRectStage);
+    if (!panoRectDevice) return Status{std::move(panoRectDevice).error()};
+    auto cylinderDevice =
+        deviceOfStage(prepared.value().plan(), recipe::kOq101CylinderStage);
+    if (!cylinderDevice) return Status{std::move(cylinderDevice).error()};
+
+    auto resources = uploadOq101ClipResources(
+        machine, panoRectDevice.value(), options.resourceRoot,
+        metadata.value().productSchema, kMaster, kSlave);
+    if (!resources) return Status{std::move(resources).error()};
+    if (Status ok = attachOq101Geometry(machine, panoRectDevice.value(),
+                                       metadata.value(), configuration,
+                                       resources.value());
+        !ok) {
+        return ok;
+    }
+    if (options.colorAdjust) {
+        if (Status ok = attachOq101Compensation(machine, cylinderDevice.value(),
+                                                *session.value(),
+                                                resources.value());
+            !ok) {
+            return ok;
+        }
+    }
+
+    auto bindings = recipe::Oq101Bindings::create(
+        configuration, resources.value(), options.colorAdjust,
+        /*transcode=*/true, /*globalRotation=*/true);
+    if (!bindings) return Status{std::move(bindings).error()};
+    recipe::Oq101FrameParameters frame;
+    // 四个行区间来自本帧的网格（几何驱动已接上），这里写一份合法的占位——
+    // `valid()` 要求非空有序。
+    frame.masterRowBegin = 0;
+    frame.masterRowEnd = 1;
+    frame.slaveRowBegin = 0;
+    frame.slaveRowEnd = 1;
+    frame.stitchWidth = 0.2F;
+    frame.meshContainsIntraFrameStabilization = true;
+    // CPST 的源图高度是**两眼原图**的高度（`ext_alpha_ratio` 相对它算）。
+    frame.cpstSourceHeight = static_cast<std::int32_t>(configuration.inputHeight);
+    if (Status ok = bindings.value()->setFrameParameters(frame); !ok) return ok;
+    for (const auto& attachment : bindings.value()->attachments()) {
+        if (Status ok = session.value()->bindStage(attachment.stage,
+                                                  attachment.binding);
+            !ok) {
+            return ok;
+        }
+    }
+
+    // ---- 七、搬运 ----
+    ClipTransportOptions transport;
+    transport.outputPath = options.output;
+    transport.overwriteExisting = options.overwrite;
+    transport.width = composition.output.width;
+    transport.height = composition.output.height;
+    transport.color = slaveStream.color;
+    transport.masterCamera = kMaster;
+    transport.slaveCamera = kSlave;
+    transport.maxFramePairs = options.framePairs;
+    auto report = transportClip(*demuxer.value(), *session.value(), transport);
+    if (!report) return Status{std::move(report).error()};
+
+    std::printf(
+        "导出完成：视频包 %zu、音频包 %zu、丢弃的 opaque 包 %zu、出样本 %zu、"
+        "背压轮数 %zu\n",
+        report.value().videoPacketsIn, report.value().audioPacketsIn,
+        report.value().droppedOpaquePackets, report.value().samplesOut,
+        report.value().stalls);
+    return success();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    auto options = parseOptions(argc, argv);
+    if (!options) {
+        std::fprintf(stderr, "%s\n", options.error().message().c_str());
+        usage();
+        return 2;
+    }
+    if (Status ok = run(options.value()); !ok) {
+        std::fprintf(stderr, "导出失败：%s\n", std::move(ok).error().describe().c_str());
+        return 1;
+    }
+    return 0;
+}
