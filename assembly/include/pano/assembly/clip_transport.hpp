@@ -57,6 +57,15 @@ struct ClipTransportOptions {
     // 而那比一条错误更难查。0 表示不限，只该在调试时用。
     std::size_t maxStallRounds = 4096;
 
+    // 输出码流的档次。**封装器不做位深转换**：hvcC 必须与这个选择相符，否则
+    // 它如实拒绝（"MP4 hvcC profile/bit depth must match..."）。
+    //
+    // 默认 Main10，因为 Apple 那条产品路径是 10 bit；RK3588 的硬件编码器只出
+    // 8 bit，那条要显式选 `main_420_8bit`。**不要从源码流推**：源永远是 10 bit，
+    // 而这里问的是输出。
+    containers::mp4::StreamFormat streamFormat =
+        containers::mp4::StreamFormat::main10_420;
+
     // 只搬前多少**对**视频包（每帧两路各一个包）。0 表示整片。
     //
     // 它是**诊断用的闸门**，不是产品选项：一条新链第一次跑真素材时，能先要五帧

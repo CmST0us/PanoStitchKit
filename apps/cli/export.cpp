@@ -599,6 +599,12 @@ Status run(const Options& options) {
     transport.masterCamera = swapEyes ? kSlave : kMaster;
     transport.slaveCamera = swapEyes ? kMaster : kSlave;
     transport.maxFramePairs = options.framePairs;
+    // 档次跟着出口格式走：NV12 那条出来的是 Main 8 bit。封装器不做位深转换，
+    // 写错时它如实拒绝，而那句拒绝指向 hvcC，不指向这里。
+    transport.streamFormat =
+        graphOptions.encodeInput == recipe::Oq101EncodeInput::p010
+        ? containers::mp4::StreamFormat::main10_420
+        : containers::mp4::StreamFormat::main_420_8bit;
     auto report = transportClip(*demuxer.value(), *session.value(), transport);
     if (!report) return Status{std::move(report).error()};
 
