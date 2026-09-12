@@ -7,6 +7,22 @@
 #include "pano/recipes/studio1211/ai_compute.hpp"
 
 namespace pano::recipes::studio1211 {
+
+Result<BufferSurface> uploadPanoMeshSide(
+    const DomainUploader& uploader,
+    const std::vector<PanoMeshTexCoord>& points) {
+    BufferDescriptor descriptor;
+    descriptor.elementStride =
+        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
+    descriptor.byteSize =
+        static_cast<std::uint64_t>(descriptor.elementStride) * points.size();
+    const auto* bytes = reinterpret_cast<const std::byte*>(points.data());
+    return uploader.buffer(
+        descriptor,
+        std::span<const std::byte>{bytes,
+                                   points.size() * sizeof(PanoMeshTexCoord)});
+}
+
 namespace {
 
 // 补偿表的张数用 `compensation_tables.hpp` 里那一个，这里**不再抄一份**：
@@ -33,8 +49,18 @@ bool Oq101BindingResources::valid() const noexcept {
     if ((compensationExchange == nullptr) != (compensationUploader == nullptr)) {
         return false;
     }
-    return masterMesh.valid() && slaveMesh.valid() && masterMask.valid() &&
-        slaveMask.valid() && masterTexcoord.valid() && slaveTexcoord.valid();
+    // 几何那三样也一起给。少一件的后果是网格不动（增稳失效）或者旋转矩阵是
+    // 单位阵，两者都不报错。
+    const int geometryParts = (geometry != nullptr ? 1 : 0) +
+        (attitudes != nullptr ? 1 : 0) + (geometryUploader != nullptr ? 1 : 0);
+    if (geometryParts != 0 && geometryParts != 3) return false;
+    // 遮罩是片段级的，永远要有。
+    if (!masterMask.valid() || !slaveMask.valid()) return false;
+    // 网格与 texcoord 只在**没有**几何驱动时是片段级的：接了驱动之后它们每帧
+    // 现算，构造这一刻还不存在。
+    if (geometry != nullptr) return true;
+    return masterMesh.valid() && slaveMesh.valid() && masterTexcoord.valid() &&
+        slaveTexcoord.valid();
 }
 
 bool Oq101FrameParameters::valid() const noexcept {
@@ -45,9 +71,27 @@ bool Oq101FrameParameters::valid() const noexcept {
     return stitchWidth > 0.0F && stitchWidth < 1.0F;
 }
 
+// 本帧的几何，**一帧算一次**。
+//
+// 谁先用到谁算：转码那条图里 PanoRect 不是第一步，但它是第一个要网格的。后面
+// Cylinder 与全局旋转那两步再用同一份。用帧号判"是不是本帧的"，所以顺序反了会
+// 被发现，而不是悄悄用上一帧的网格（那在成片上是一段增稳停住的画面）。
+struct Oq101FrameGeometrySlot {
+    bool filled = false;
+    FrameID frame;
+    BufferSurface masterMesh;
+    BufferSurface slaveMesh;
+    std::uint32_t masterRowBegin = 0;
+    std::uint32_t masterRowEnd = 0;
+    std::uint32_t slaveRowBegin = 0;
+    std::uint32_t slaveRowEnd = 0;
+    GlobalRotation3 rotation;
+};
+
 struct Oq101Bindings::State {
     Oq101Configuration configuration;
     Oq101BindingResources resources;
+    Oq101FrameGeometrySlot geometrySlot;
     bool colorAdjust = false;
     // 图里带着解码那一步。为真时两眼从 P010 转换那一步的输出来，不从观测来。
     bool transcode = false;
@@ -62,6 +106,50 @@ namespace {
 // 各自存一份副本的话，"PanoRect 用了新的行区间而 Cylinder 用了旧的"这种错位
 // 只会表现成接缝错开一点。
 using SharedState = std::shared_ptr<Oq101Bindings::State>;
+
+// 本帧的几何：取姿态 → 推进驱动 → 上传两块网格 → 摆成行区间与旋转矩阵。
+//
+// **一帧只做一次。** 已经是本帧的就直接用——三个绑定都会叫它，而驱动每帧只能
+// 推进一次（它带跨帧状态：level-2 网格缓存与温度滤波）。
+Result<const Oq101FrameGeometrySlot*> ensureFrameGeometry(
+    Oq101Bindings::State& state, const FrameSet& frames) {
+    if (state.geometrySlot.filled && state.geometrySlot.frame == frames.id()) {
+        return &state.geometrySlot;
+    }
+    auto attitudes =
+        state.resources.attitudes->attitudesFor(frames.id().sequence);
+    if (!attitudes) return std::move(attitudes).error();
+    auto geometry = state.resources.geometry->advance(attitudes.value());
+    if (!geometry) return std::move(geometry).error();
+    auto rotation = makeOsmo360GlobalRotation(geometry.value().studioView,
+                                             state.frame.globalRotation);
+    if (!rotation) return std::move(rotation).error();
+    auto master = uploadPanoMeshSide(*state.resources.geometryUploader,
+                                 geometry.value().mesh.master);
+    if (!master) return std::move(master).error();
+    auto slave = uploadPanoMeshSide(*state.resources.geometryUploader,
+                                geometry.value().mesh.slave);
+    if (!slave) return std::move(slave).error();
+
+    // 全都成了才换整份。半份新半份旧不会报错，只会让 PanoRect 用新网格而
+    // Cylinder 用旧 texcoord——画面上那是接缝错开一点。
+    Oq101FrameGeometrySlot slot;
+    slot.filled = true;
+    slot.frame = frames.id();
+    slot.masterMesh = std::move(master).value();
+    slot.slaveMesh = std::move(slave).value();
+    slot.masterRowBegin =
+        static_cast<std::uint32_t>(geometry.value().mesh.masterRowBegin);
+    slot.masterRowEnd =
+        static_cast<std::uint32_t>(geometry.value().mesh.masterRowEnd);
+    slot.slaveRowBegin =
+        static_cast<std::uint32_t>(geometry.value().mesh.slaveRowBegin);
+    slot.slaveRowEnd =
+        static_cast<std::uint32_t>(geometry.value().mesh.slaveRowEnd);
+    slot.rotation = std::move(rotation).value();
+    state.geometrySlot = std::move(slot);
+    return &state.geometrySlot;
+}
 
 // 转码那条图的第一步：把两只眼的 P010 观测转成 RGBA16Float。
 //
@@ -108,7 +196,7 @@ public:
     explicit GlobalRotationBinding(SharedState state)
         : state_(std::move(state)) {}
 
-    Result<StageInputs> bind(const FrameSet&,
+    Result<StageInputs> bind(const FrameSet& frames,
                              const StageOutputs& produced) override {
         const auto panorama = produced.of(kOq101CylinderStage);
         if (panorama.size() != 1U) {
@@ -121,7 +209,16 @@ public:
             static_cast<std::uint32_t>(state_->configuration.outputWidth);
         params.outputHeight =
             static_cast<std::uint32_t>(state_->configuration.outputHeight);
+        // 两条来路：接了几何驱动时这一帧的矩阵是
+        // `userRotation × studioView × Ry(-π/2)`（驱动给出 studioView，用户那一份
+        // 仍然来自每帧参数）；否则整份用调用方写的那一个。**单位矩阵是合法但错的
+        // 值**：它不报错，画面只是没有增稳。
         params.rowMajor = state_->frame.globalRotation.values;
+        if (state_->resources.geometry != nullptr) {
+            auto slot = ensureFrameGeometry(*state_, frames);
+            if (!slot) return std::move(slot).error();
+            params.rowMajor = slot.value()->rotation.values;
+        }
         StageInputs inputs;
         inputs.images = {panorama[0]};
         writeParameters(inputs, params);
@@ -208,16 +305,29 @@ public:
             static_cast<std::uint32_t>(state_->configuration.meshWidth);
         params.meshHeight =
             static_cast<std::uint32_t>(state_->configuration.meshHeight);
+        // 行区间与网格有两条来路：接了几何驱动时是**本帧现算的**，否则用调用方
+        // 写的那一份。见 `Oq101AttitudeSource` 的抬头。
         params.masterRowBegin = state_->frame.masterRowBegin;
         params.masterRowEnd = state_->frame.masterRowEnd;
         params.slaveRowBegin = state_->frame.slaveRowBegin;
         params.slaveRowEnd = state_->frame.slaveRowEnd;
+        BufferSurface masterMesh = state_->resources.masterMesh;
+        BufferSurface slaveMesh = state_->resources.slaveMesh;
+        if (state_->resources.geometry != nullptr) {
+            auto slot = ensureFrameGeometry(*state_, frames);
+            if (!slot) return std::move(slot).error();
+            params.masterRowBegin = slot.value()->masterRowBegin;
+            params.masterRowEnd = slot.value()->masterRowEnd;
+            params.slaveRowBegin = slot.value()->slaveRowBegin;
+            params.slaveRowEnd = slot.value()->slaveRowEnd;
+            masterMesh = slot.value()->masterMesh;
+            slaveMesh = slot.value()->slaveMesh;
+        }
 
         StageInputs inputs;
         inputs.images = {eyes[0], eyes[1], state_->resources.masterMask,
                          state_->resources.slaveMask};
-        inputs.buffers = {state_->resources.masterMesh,
-                          state_->resources.slaveMesh};
+        inputs.buffers = {std::move(masterMesh), std::move(slaveMesh)};
         writeParameters(inputs, params);
         return inputs;
     }
@@ -363,8 +473,26 @@ public:
         // **顺序是 slave、master、seam。** 与 PanoRect 那一步相反，而这是
         // kernel 的契约；接反不会报错，只会让两只眼换位。
         inputs.images = {eyes[1], eyes[0], composed[0]};
-        inputs.buffers = {state_->resources.masterTexcoord,
-                          state_->resources.slaveTexcoord};
+        // texcoord 与 PanoRect 的网格是同一对面（见
+        // `Oq101BindingResources::masterTexcoord`），所以接了几何驱动时它们也来自
+        // 本帧那一份。
+        std::uint32_t masterRowBegin = state_->frame.masterRowBegin;
+        std::uint32_t masterRowEnd = state_->frame.masterRowEnd;
+        std::uint32_t slaveRowBegin = state_->frame.slaveRowBegin;
+        std::uint32_t slaveRowEnd = state_->frame.slaveRowEnd;
+        if (state_->resources.geometry != nullptr) {
+            auto slot = ensureFrameGeometry(*state_, frames);
+            if (!slot) return std::move(slot).error();
+            inputs.buffers = {slot.value()->masterMesh,
+                              slot.value()->slaveMesh};
+            masterRowBegin = slot.value()->masterRowBegin;
+            masterRowEnd = slot.value()->masterRowEnd;
+            slaveRowBegin = slot.value()->slaveRowBegin;
+            slaveRowEnd = slot.value()->slaveRowEnd;
+        } else {
+            inputs.buffers = {state_->resources.masterTexcoord,
+                              state_->resources.slaveTexcoord};
+        }
 
         if (state_->colorAdjust) {
             // 两条来路，见 `Oq101BindingResources::compensationTables` 的抬头：
@@ -399,10 +527,10 @@ public:
                 static_cast<std::uint32_t>(state_->configuration.meshWidth);
             params.meshHeight =
                 static_cast<std::uint32_t>(state_->configuration.meshHeight);
-            params.masterRowBegin = state_->frame.masterRowBegin;
-            params.masterRowEnd = state_->frame.masterRowEnd;
-            params.slaveRowBegin = state_->frame.slaveRowBegin;
-            params.slaveRowEnd = state_->frame.slaveRowEnd;
+            params.masterRowBegin = masterRowBegin;
+            params.masterRowEnd = masterRowEnd;
+            params.slaveRowBegin = slaveRowBegin;
+            params.slaveRowEnd = slaveRowEnd;
             params.stitchWidth = state_->frame.stitchWidth;
             params.meshContainsIntraFrameStabilization =
                 state_->frame.meshContainsIntraFrameStabilization ? 1U : 0U;
@@ -422,10 +550,10 @@ public:
             static_cast<std::uint32_t>(state_->configuration.meshWidth);
         params.meshHeight =
             static_cast<std::uint32_t>(state_->configuration.meshHeight);
-        params.masterRowBegin = state_->frame.masterRowBegin;
-        params.masterRowEnd = state_->frame.masterRowEnd;
-        params.slaveRowBegin = state_->frame.slaveRowBegin;
-        params.slaveRowEnd = state_->frame.slaveRowEnd;
+        params.masterRowBegin = masterRowBegin;
+        params.masterRowEnd = masterRowEnd;
+        params.slaveRowBegin = slaveRowBegin;
+        params.slaveRowEnd = slaveRowEnd;
         params.stitchWidth = state_->frame.stitchWidth;
         // 特效纹理高度就是拼好的 seam 的高度——**从面上读**。
         params.effectTextureHeight =
@@ -534,6 +662,20 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     state->globalRotation = globalRotation;
     return std::shared_ptr<Oq101Bindings>{
         new Oq101Bindings{std::move(state)}};
+}
+
+Oq101Bindings::FrameGeometrySnapshot Oq101Bindings::frameGeometry()
+    const noexcept {
+    FrameGeometrySnapshot snapshot;
+    if (!state_->geometrySlot.filled) return snapshot;
+    snapshot.valid = true;
+    snapshot.sequence = state_->geometrySlot.frame.sequence;
+    snapshot.masterRowBegin = state_->geometrySlot.masterRowBegin;
+    snapshot.masterRowEnd = state_->geometrySlot.masterRowEnd;
+    snapshot.slaveRowBegin = state_->geometrySlot.slaveRowBegin;
+    snapshot.slaveRowEnd = state_->geometrySlot.slaveRowEnd;
+    snapshot.rotation = state_->geometrySlot.rotation;
+    return snapshot;
 }
 
 Status Oq101Bindings::setFrameParameters(

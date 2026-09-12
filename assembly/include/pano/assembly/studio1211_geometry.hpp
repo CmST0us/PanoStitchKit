@@ -22,6 +22,8 @@
 #include "pano/cameras/dji/temperature_timeline.hpp"
 #include "pano/cameras/dji/video_metadata.hpp"
 #include "pano/recipes/studio1211/eis_runtime.hpp"
+#include "pano/assembly/machine.hpp"
+#include "pano/recipes/studio1211/oq101_bindings.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_geometry.hpp"
 #include "pano/recipes/studio1211/slice_sampling.hpp"
@@ -52,5 +54,43 @@ Result<Oq101GeometrySources> makeOq101GeometrySources(
 Result<recipes::studio1211::Oq101FrameAttitudes> makeOq101FrameAttitudes(
     const cameras::dji::VideoMetadata& metadata,
     const Oq101GeometrySources& sources, std::size_t frameIndex);
+
+// 把整段元数据摆成绑定要的那个口。
+//
+// 帧号的对应：`FrameID::sequence` 从 0 开始严格递增，而 djmd 的 IMU 帧也从 0 开始
+// ——所以这里是**直接相等**，不做偏移。会话不是从片段第一帧开始时（seek）这个对应
+// 就不成立，那时应当换一个源，而不是在这里加个偏移：偏移会让"从哪一帧开始"这件事
+// 有两个地方说，而它们分叉时只表现为整段增稳偏移几帧。
+class Oq101MetadataAttitudes final
+    : public recipes::studio1211::Oq101AttitudeSource {
+public:
+    Oq101MetadataAttitudes(cameras::dji::VideoMetadata metadata,
+                           Oq101GeometrySources sources)
+        : metadata_(std::move(metadata)), sources_(std::move(sources)) {}
+
+    Result<recipes::studio1211::Oq101FrameAttitudes> attitudesFor(
+        std::uint64_t sequence) override;
+
+    const Oq101GeometrySources& sources() const noexcept { return sources_; }
+
+private:
+    cameras::dji::VideoMetadata metadata_;
+    Oq101GeometrySources sources_;
+};
+
+// 从元数据建起整条每帧几何，并接到绑定资源上。
+//
+// 这是产品那条路上"网格从哪来"的答案：绑定每帧自己推进几何、自己上传网格，
+// 因为解码驱动的会话里调用方插不进去（见 `Oq101AttitudeSource` 的抬头）。
+//
+// `device` 必须是**PanoRect 与 Cylinder 落在的那台设备**：网格要送进它的域。
+//
+// 接上之后 `Oq101FrameParameters` 里的四个行区间与全局旋转矩阵会被本帧现算的那一
+// 份顶掉，`Oq101BindingResources` 的四个网格字段也不再需要（`valid()` 随之放宽）。
+Status attachOq101Geometry(
+    Machine& machine, BackendDeviceID device,
+    const cameras::dji::VideoMetadata& metadata,
+    const recipes::studio1211::Oq101Configuration& configuration,
+    recipes::studio1211::Oq101BindingResources& resources);
 
 }  // namespace pano::assembly
