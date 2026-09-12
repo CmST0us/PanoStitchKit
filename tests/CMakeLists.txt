@@ -172,6 +172,8 @@ psk_test(migration_compensation_pipeline cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_compensation_pipeline PROPERTIES LABELS "migration")
 psk_test(migration_column_compensation cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_column_compensation PROPERTIES LABELS "migration")
+psk_test(migration_ai_compensation cpp Pano::RecipeStudio1211)
+set_tests_properties(sdk.migration_ai_compensation PROPERTIES LABELS "migration")
 psk_test(migration_osmo360_global_rotation cpp Pano::RecipeStudio1211)
 set_tests_properties(sdk.migration_osmo360_global_rotation PROPERTIES
     LABELS "migration")

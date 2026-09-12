@@ -139,19 +139,46 @@ Result<ColumnCompensationStorage> buildColumnCompensation(
 //      拿一份没有历史的滤波结果，而时域滤波第二帧才生效。
 //   3. **alpha 布局是片段级的**，只建一次。每帧重建不会报错，只是白算——而它里面
 //      有 `pow` 与双向指数平滑。
+// 一帧推进的**两个**产物。
+//
+// 它们来自**同一次求解**，不是两条路各算一遍：CPST 那七张表用的是平面导出
+// （`storage.factors`，左 Y/Cr/Cb 然后右 Y/Cr/Cb），而 AI 融合那一路用的是交错
+// 的逐列增益（每列 Y/Cr/Cb/灰度）。参考实现里这两份都取自
+// `CompensationSolvedFrame::output.columns`，各自喂不同的消费者——分两次分析会
+// 让两份增益来自两份历史，而那不会报错，只会让接缝与柱面的补偿量差一帧。
+struct CompensationAdvancedFrame {
+    ColumnCompensationStorage storage;
+    // 交错的逐列增益，左、右各一份，长度 `renderWidth * 4`。
+    // 对应 `CompensationColumnGains::render[0..1]`，也就是
+    // `platforms::host::AiCompensation::horizontalFactors`。
+    std::array<std::vector<float>, 2> renderFactors;
+};
+
 class CompensationFrameDriver {
 public:
     // `renderWidth` / `renderHeight` 与 `extentHeight` 的含义见
     // `initializeCompensation`。它们决定 DSP 几何与 extent，而 extent 必须大于 1。
+    //
+    // `includeDsp` 对应参考实现里 AI 那条路显式置上的 `include_dsp`
+    // （`DjiAiCompensationAnalyzer::initialize`：`options.include_dsp=true`）。
+    //
+    // **它现在改不了任何被消费的东西，这一条是量出来的。** `extendGains` 与
+    // `smoothColumnGains` 里它只决定要不要填、要不要滤 `columns.dsp` 那四个
+    // 缓冲，而 `out.gains`、`out.gray` 与 `columns.render` 都不读它们；本配方
+    // 里也还没有谁读 DSP 宽度的那份列增益。所以把它翻成 false 之后
+    // `sdk.migration_ai_compensation` 三帧仍然逐位相同——那次变异是**可证等价**
+    // 的，不是覆盖漏洞。仍然照参考实现置上：哪天有人要用 DSP 那份列增益，它得
+    // 是算过的，而不是空的。默认 false 与 `initializeCompensation` 一致。
     static Result<CompensationFrameDriver> create(std::size_t renderWidth,
                                                  std::size_t renderHeight,
-                                                 std::size_t extentHeight = 0);
+                                                 std::size_t extentHeight = 0,
+                                                 bool includeDsp = false);
 
     // 输入是**已经准备好的 DSP 统计图**，不是原始鱼眼——与
     // `analyzeCompensationImages` 同一条要求。
     //
     // 返回的 storage 自己持有底下的数组；`view()` 出来的 span 指向它。
-    Result<ColumnCompensationStorage> advance(
+    Result<CompensationAdvancedFrame> advance(
         const platforms::host::ImageSpan& first,
         const platforms::host::ImageSpan& second);
 
@@ -159,6 +186,10 @@ public:
     void reset();
 
     std::size_t frameCount() const noexcept { return frames_; }
+    // 这台驱动的输入**必须**是这个网格上的统计条带。暴露出来是为了让"两条分析
+    // 看的是同一张网格"这件事可以被核对——见 `AiCompensationDriver::create`。
+    std::size_t dspWidth() const noexcept { return dspWidth_; }
+    std::size_t dspHeight() const noexcept { return dspHeight_; }
     const CompensationImageOptions& options() const noexcept { return options_; }
     // 片段级的 alpha 布局。诊断与对照用。
     const CompensationAlphaLayout& alpha() const noexcept { return alpha_; }
@@ -167,6 +198,9 @@ private:
     CompensationFrameDriver(CompensationInitialization initialization,
                             CompensationAlphaLayout alpha,
                             std::size_t renderWidth, std::size_t alphaHeight);
+
+    std::size_t dspWidth_ = 0;
+    std::size_t dspHeight_ = 0;
 
     CompensationImageState state_;
     CompensationImageOptions options_;
