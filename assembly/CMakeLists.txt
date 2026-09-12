@@ -4,6 +4,7 @@
 # 之前，唯一装得起来的地方是测试文件——于是"新架构能跑"这句话只对测试成立。
 
 add_library(pano_assembly STATIC
+    src/clip_transport.cpp
     src/machine.cpp
     src/studio1211.cpp
 )
@@ -18,7 +19,8 @@ target_link_libraries(pano_assembly
            Pano::ProviderRockchipRga Pano::ProviderRockchipMpp
            Pano::ProviderRockchipRknn
            Pano::RecipeStudio1211 Pano::RecipeStudio1211Metal
-           Pano::RecipeStudio1211Gles)
+           Pano::RecipeStudio1211Gles
+           Pano::ContainerOsv Pano::ContainerMp4)
 if(APPLE)
     target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo)
 endif()
@@ -34,4 +36,15 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME assembly.machine COMMAND pano_test_assembly_machine)
     set_tests_properties(assembly.machine PROPERTIES
         TIMEOUT 300 LABELS "modules;assembly")
+
+    add_executable(pano_test_assembly_clip_transport
+        tests/test_clip_transport.cpp)
+    target_link_libraries(pano_test_assembly_clip_transport
+        PRIVATE Pano::Assembly)
+    set_target_properties(pano_test_assembly_clip_transport PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.clip_transport
+        COMMAND pano_test_assembly_clip_transport)
+    set_tests_properties(assembly.clip_transport PROPERTIES
+        TIMEOUT 120 LABELS "modules;assembly")
 endif()
