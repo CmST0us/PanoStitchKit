@@ -360,6 +360,12 @@ Result<StageGraph> buildHighPrecisionStageGraph(std::size_t width,
     blendProbe.inputCount = 2;
     blend.inferenceProbe = blendProbe;
     blend.requiresAcceleration = requireAcceleration;
+    // **blend 必须在 warp 之后。** 这条约束不体现在数据流上：blend 要用 warp 留下
+    // 的遮罩，而那是 `[1,3,96,768]` 的张量，`ImageDescriptor` 表达不了，于是它不
+    // 出现在 blend 的输入里。声明出来让**编译期**核对；此前它只在 provider 内部
+    // 检查，图搭反了要到第一帧才失败，而那时诊断说的是"没有待定帧"——一个看起来
+    // 与顺序无关的原因。
+    blend.dependsOn = {kWarpStage};
     graph.stages.push_back(std::move(blend));
 
     return graph;

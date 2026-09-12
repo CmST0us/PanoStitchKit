@@ -81,6 +81,31 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
         }
     }
 
+    // 前置条件：`dependsOn` 里的每一个 stage 都必须**更早**出现。
+    //
+    // 这一条在这里而不在执行期：图搭反了要到第一帧才失败的话，诊断说的是那个
+    // provider 内部的话（"没有待定帧"），指向一个看起来与顺序无关的原因。
+    {
+        std::vector<std::uint64_t> seen;
+        seen.reserve(graph.stages.size());
+        for (const StageRequirement& stage : graph.stages) {
+            for (const StageID& required : stage.dependsOn) {
+                // "依赖自己"不需要单独一条检查：本 stage 还没进 `seen`，所以
+                // 它走的就是下面这一条。**变异实测**：单独加那条检查之后，把它
+                // 删掉一条断言都不红——那不是多一层保险，是一段死代码。
+                if (std::find(seen.begin(), seen.end(), required.value()) ==
+                    seen.end()) {
+                    failure_.summary = "stage 的前置 stage 不在它之前";
+                    return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                     failure_.summary)
+                        .at(stage.stage)
+                        .with("requires", std::to_string(required.value()));
+                }
+            }
+            seen.push_back(stage.stage.value());
+        }
+    }
+
     // 第二步：筛选合法实现。按能力、设备与加速要求做硬过滤，不按全局
     // backend 枚举选择整条流水线。
     std::vector<PlannedStage> planned;
