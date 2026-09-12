@@ -19,6 +19,34 @@ namespace pano::platforms::host {
 Result<FlowBuffer> resizeFlow(FlowSpan flow, std::size_t width,
                               std::size_t height, float scaleX, float scaleY);
 
+// **align_corners** 的双线性重采样。与上面那个 `resizeFlow` 是**两种不同的变换**，
+// 不能互相替代。
+//
+// 差别在采样位置的算式上：
+//
+//   `resizeFlow`（half_pixel，Metal 的约定）  `x_in = (x_out + 0.5) * W_in/W_out - 0.5`
+//   这一个（align_corners，ONNX 的约定）      `x_in = x_out * (W_in - 1)/(W_out - 1)`
+//
+// 前者的两端会外插（被夹取），后者的两端**精确落在源的两端**——这正是
+// "align_corners" 这个名字的含义，也是区分两者最直接的判据。
+//
+// ## 它为什么存在：D-7
+//
+// `ordinary-fp16.rknn` 的缺陷归因到四个 `Resize`（`mode=linear`、
+// `coordinate_transformation_mode=align_corners`、`scales=[1,1,2,2]`），RKNN 把它们
+// 指派到 CPU 而编译仍然返回成功——见 `docs/validation/behavior-baseline.md` §4.2。
+// 两条修法里只有"把这四个算子切出模型、自己上采样"保得住复刻语义；而自己上采样就
+// 需要**这一个**函数。
+//
+// **不要用 `resizeFlow` 代替它。** ROADMAP 一度把代价记成"三个后端都已经有流场
+// 重采样"，但那两个（`resizeFlow` 与 `ai_resample`）都是 half_pixel 的输入侧缩放，
+// 拿它们顶上就等于悄悄换掉了模型的语义——那是另一条修法（"换一种上采样表达"），
+// 而那条的代价正是"不再是复刻"。
+//
+// `W_out == 1` 时源位置取 0（ONNX 的规定），不是 W_in-1。
+Result<FlowBuffer> resizeFlowAlignCorners(FlowSpan flow, std::size_t width,
+                                          std::size_t height);
+
 // 打包成模型输入：3 个平面，每个 960×96，按 R/G/B 顺序。
 //
 // alpha 不超过 127 的像素留 0——模型把它当作"这里没有内容"。取值刻意写成

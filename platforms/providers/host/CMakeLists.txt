@@ -39,6 +39,17 @@ set_target_properties(pano_host_provider PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_host_flow_align_corners
+        tests/test_flow_align_corners.cpp)
+    target_link_libraries(pano_test_host_flow_align_corners
+        PRIVATE Pano::HostProvider)
+    set_target_properties(pano_test_host_flow_align_corners PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.flow_align_corners
+        COMMAND pano_test_host_flow_align_corners)
+    set_tests_properties(provider.host.flow_align_corners PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
     add_executable(pano_test_host_upload tests/test_upload.cpp)
     target_link_libraries(pano_test_host_upload
         PRIVATE Pano::HostProvider Pano::Platform)
