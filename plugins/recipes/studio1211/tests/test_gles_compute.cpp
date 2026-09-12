@@ -241,6 +241,25 @@ void testSupportsAgrees(Studio1211GlesCompute& gles,
     other.output.bitsPerSample = 16;
     cases.push_back({"float16 输出", other});
 
+    other = makeRequest();
+    other.kernel = kGlobalRotationKernel;
+    other.imageInputCount = 1;
+    other.bufferInputCount = 0;
+    other.outputCount = 1;
+    other.parameterBytes = sizeof(GlobalRotationKernelParameters);
+    other.output = rgba16Float(kOutWidth, kOutHeight);
+    cases.push_back({"全局旋转", other});
+    // 上面那一条必预期被**接受**；下面三条各毁一个字段。
+    ComputeRequest rotation = other;
+    rotation.output = bgra8(kOutWidth, kOutHeight);
+    cases.push_back({"全局旋转但输出是 BGRA8", rotation});
+    rotation = other;
+    rotation.imageInputCount = 2;
+    cases.push_back({"全局旋转但给两张输入", rotation});
+    rotation = other;
+    rotation.parameterBytes = sizeof(GlobalRotationKernelParameters) - 1U;
+    cases.push_back({"全局旋转但参数字节数不对", rotation});
+
     bool anyAccepted = false;
     bool anyRefused = false;
     for (const Case& item : cases) {
@@ -255,6 +274,19 @@ void testSupportsAgrees(Studio1211GlesCompute& gles,
     // "两边都恒真/恒假"意外满足。
     check(anyAccepted, "这批用例里有被接受的");
     check(anyRefused, "这批用例里有被拒绝的");
+    // 「逐条相同」还不够：三边一起**不认**这个 kernel 也能让上面全绿。
+    // 所以直接钉住新加那一条的方向。
+    ComputeRequest accepted = makeRequest();
+    accepted.kernel = kGlobalRotationKernel;
+    accepted.imageInputCount = 1;
+    accepted.bufferInputCount = 0;
+    accepted.outputCount = 1;
+    accepted.parameterBytes = sizeof(GlobalRotationKernelParameters);
+    accepted.output = rgba16Float(kOutWidth, kOutHeight);
+    check(gles.supports(accepted), "GLES 认全局旋转");
+    check(host.supports(accepted), "host 也认全局旋转");
+    accepted.output = bgra8(kOutWidth, kOutHeight);
+    check(!gles.supports(accepted), "GLES 不认 BGRA8 的全局旋转");
 }
 
 }  // namespace

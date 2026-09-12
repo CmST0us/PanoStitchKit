@@ -137,6 +137,10 @@ private:
         std::span<const BufferSurface> buffers,
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitGlobalRotation(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
     Result<std::vector<ResourceLease>> submitCylinderCpst(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const BufferSurface> buffers,

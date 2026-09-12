@@ -103,13 +103,17 @@ Status prepareGlobalRotation(MetalContext& context,
 
 #if defined(__APPLE__)
 
-Result<void*> encodeGlobalRotation(MetalContext& context,
-                                   MetalResourceCache& cache, void* inputTexture,
-                                   std::size_t inputWidth,
-                                   std::size_t inputHeight,
-                                   const GlobalRotation3& rotation,
-                                   std::size_t outputWidth,
-                                   std::size_t outputHeight) {
+Status encodeGlobalRotationInto(MetalContext& context,
+                                MetalResourceCache& cache, void* target,
+                                void* inputTexture, std::size_t inputWidth,
+                                std::size_t inputHeight,
+                                const GlobalRotation3& rotation,
+                                std::size_t outputWidth,
+                                std::size_t outputHeight) {
+    if (target == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转缺少输出纹理");
+    }
     if (inputTexture == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "全局旋转缺少输入纹理");
@@ -147,14 +151,7 @@ Result<void*> encodeGlobalRotation(MetalContext& context,
     std::memcpy(elements.value().contents, indices.data(),
                 indices.size() * sizeof(std::uint32_t));
 
-    auto target = cache.texture(
-        "global_rotation.output",
-        TextureDescriptor{outputWidth, outputHeight, kPixelFormatRgba16Float,
-                          kTextureUsageShaderRead | kTextureUsageRenderTarget,
-                          kStorageModeShared});
-    if (!target) return std::move(target).error();
-
-    void* colorTextures[] = {target.value()};
+    void* colorTextures[] = {target};
     auto pass = makeColorRenderPass(runtime, colorTextures);
     if (!pass) return std::move(pass).error();
 
@@ -207,6 +204,35 @@ Result<void*> encodeGlobalRotation(MetalContext& context,
 
     if (Status done = commitAndWait(runtime, command, "Metal 全局旋转"); !done) {
         return std::move(done).error();
+    }
+    return success();
+}
+
+// 输出纹理从 cache 里拿的那一版。便利入口与对照用例用它；流水线里用上面那条，
+// 把输出留在执行器给的那块面上。
+Result<void*> encodeGlobalRotation(MetalContext& context,
+                                   MetalResourceCache& cache, void* inputTexture,
+                                   std::size_t inputWidth,
+                                   std::size_t inputHeight,
+                                   const GlobalRotation3& rotation,
+                                   std::size_t outputWidth,
+                                   std::size_t outputHeight) {
+    if (outputWidth == 0U || outputHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转的输出尺寸为空");
+    }
+    auto target = cache.texture(
+        "global_rotation.output",
+        TextureDescriptor{outputWidth, outputHeight, kPixelFormatRgba16Float,
+                          kTextureUsageShaderRead | kTextureUsageRenderTarget,
+                          kStorageModeShared});
+    if (!target) return std::move(target).error();
+    if (Status ok = encodeGlobalRotationInto(context, cache, target.value(),
+                                            inputTexture, inputWidth,
+                                            inputHeight, rotation, outputWidth,
+                                            outputHeight);
+        !ok) {
+        return std::move(ok).error();
     }
     return target.value();
 }

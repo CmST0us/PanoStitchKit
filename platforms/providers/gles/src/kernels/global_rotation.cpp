@@ -82,11 +82,15 @@ void main() {
 
 }  // namespace
 
-Result<GlUint> encodeGlobalRotation(GlesContext& context,
-                                   GlesResourceCache& cache, GlUint inputTexture,
-                                   const GlobalRotation3& rotation,
-                                   std::size_t outputWidth,
-                                   std::size_t outputHeight) {
+Status encodeGlobalRotationInto(GlesContext& context, GlUint target,
+                                GlUint inputTexture,
+                                const GlobalRotation3& rotation,
+                                std::size_t outputWidth,
+                                std::size_t outputHeight) {
+    if (target == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转缺少输出纹理");
+    }
     if (inputTexture == 0U) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "全局旋转缺少输入纹理");
@@ -100,10 +104,6 @@ Result<GlUint> encodeGlobalRotation(GlesContext& context,
     }
     auto program = context.computeProgram(kProgramName, kGlobalRotationCompute);
     if (!program) return std::move(program).error();
-    auto target = cache.texture(
-        "global_rotation.output",
-        TextureDescriptor{kGlRgba16f, outputWidth, outputHeight, false});
-    if (!target) return std::move(target).error();
 
     const GlApi& api = context.api();
     api.glUseProgram(program.value());
@@ -120,8 +120,7 @@ Result<GlUint> encodeGlobalRotation(GlesContext& context,
     api.glUniform2ui(api.glGetUniformLocation(program.value(), "output_size"),
                      static_cast<GlUint>(outputWidth),
                      static_cast<GlUint>(outputHeight));
-    api.glBindImageTexture(0, target.value().object, 0, kGlFalse, 0, kGlWriteOnly,
-                           kGlRgba16f);
+    api.glBindImageTexture(0, target, 0, kGlFalse, 0, kGlWriteOnly, kGlRgba16f);
     // 工作组是 8×8，向上取整覆盖边界；着色器自己丢弃越界的调用。
     api.glDispatchCompute(static_cast<GlUint>((outputWidth + 7U) / 8U),
                           static_cast<GlUint>((outputHeight + 7U) / 8U), 1U);
@@ -129,6 +128,33 @@ Result<GlUint> encodeGlobalRotation(GlesContext& context,
     // 读取可见，不再额外 glFinish。
     api.glMemoryBarrier(kGlTextureUpdateBarrierBit | kGlFramebufferBarrierBit);
     if (Status ok = checkGlError(api, "全局旋转 compute dispatch"); !ok) {
+        return std::move(ok).error();
+    }
+    return success();
+}
+
+// 输出纹理从 cache 里拿的那一版。便利入口与对照用例用它；流水线里用上面那条，
+// 把输出留在执行器给的那块面上。
+Result<GlUint> encodeGlobalRotation(GlesContext& context,
+                                   GlesResourceCache& cache, GlUint inputTexture,
+                                   const GlobalRotation3& rotation,
+                                   std::size_t outputWidth,
+                                   std::size_t outputHeight) {
+    if (outputWidth == 0U || outputHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转的输出尺寸为空");
+    }
+    if (Status current = context.makeCurrent(); !current) {
+        return std::move(current).error();
+    }
+    auto target = cache.texture(
+        "global_rotation.output",
+        TextureDescriptor{kGlRgba16f, outputWidth, outputHeight, false});
+    if (!target) return std::move(target).error();
+    if (Status ok = encodeGlobalRotationInto(context, target.value().object,
+                                           inputTexture, rotation, outputWidth,
+                                           outputHeight);
+        !ok) {
         return std::move(ok).error();
     }
     return target.value().object;

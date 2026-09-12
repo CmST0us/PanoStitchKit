@@ -42,6 +42,16 @@ Status prepareGlobalRotation(MetalContext& context, std::span<const std::byte> a
 // 校验用 contracts 里那一份，见文件头的 using。
 using pano::validateGlobalRotation;
 
+// 渲染到**调用方给的**输出纹理。流水线里用这一条：执行器已经分配好了输出面，
+// 让 kernel 再去 cache 里建一张就多一次全尺寸拷贝，而那张还得有人回收。
+Status encodeGlobalRotationInto(MetalContext& context,
+                                MetalResourceCache& cache, void* target,
+                                void* inputTexture, std::size_t inputWidth,
+                                std::size_t inputHeight,
+                                const GlobalRotation3& rotation,
+                                std::size_t outputWidth,
+                                std::size_t outputHeight);
+
 // 把 inputTexture 渲染到缓存里的输出纹理，返回它。调用方负责读回。
 Result<void*> encodeGlobalRotation(MetalContext& context,
                                    MetalResourceCache& cache, void* inputTexture,

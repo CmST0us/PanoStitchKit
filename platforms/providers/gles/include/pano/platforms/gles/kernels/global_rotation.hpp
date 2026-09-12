@@ -33,6 +33,14 @@ using pano::GlobalRotation3;
 // 校验用 contracts 里那一份，见文件头的 using。
 using pano::validateGlobalRotation;
 
+// 派发到**调用方给的**输出纹理。流水线里用这一条：执行器已经分配好了输出面，
+// 让 kernel 再去 cache 里建一张就多一次全尺寸拷贝，而那张还得有人回收。
+Status encodeGlobalRotationInto(GlesContext& context, GlUint target,
+                                GlUint inputTexture,
+                                const GlobalRotation3& rotation,
+                                std::size_t outputWidth,
+                                std::size_t outputHeight);
+
 // 派发到已缓存在 cache 里的输出纹理，返回它。调用方负责读回。
 Result<GlUint> encodeGlobalRotation(GlesContext& context,
                                    GlesResourceCache& cache, GlUint inputTexture,

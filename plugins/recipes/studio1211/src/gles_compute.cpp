@@ -5,6 +5,7 @@
 
 #include "pano/platforms/gles/fence.hpp"
 #include "pano/platforms/gles/kernels/cylinder.hpp"
+#include "pano/platforms/gles/kernels/global_rotation.hpp"
 #include "pano/platforms/gles/kernels/pano_rect.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
@@ -56,6 +57,13 @@ bool Studio1211GlesCompute::supports(const ComputeRequest& request) const {
         return request.imageInputCount == 10U && request.bufferInputCount == 2U &&
             request.outputCount == 1U &&
             request.parameterBytes == sizeof(CylinderCpstKernelParameters) &&
+            isRgba16Float(request.output);
+    }
+    if (request.kernel == kGlobalRotationKernel) {
+        // 一张全景进、一张全景出。与另外两个适配逐条相同的判据。
+        return request.imageInputCount == 1U && request.bufferInputCount == 0U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
             isRgba16Float(request.output);
     }
     // **不认 `studio1211.cylinder`（colorAdjust=0）。** GLES 这条着色器与 Metal
@@ -137,7 +145,51 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
     if (request.kernel == kCylinderCpstKernel) {
         return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
+    if (request.kernel == kGlobalRotationKernel) {
+        return submitGlobalRotation(request, images, parameters, outputs);
+    }
     return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitGlobalRotation(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    GlobalRotationKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转的参数尺寸与输出描述不一致");
+    }
+    if (!isRgba16Float(images[0].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "全局旋转的输入必须是 RGBA16Float");
+    }
+    // **输入输出都已经是 GL 纹理。** 走便利入口会让它们从主机字节再走一遍。
+    auto source = pool_->textureFor(images[0].lease().descriptor());
+    if (!source) return std::move(source).error();
+    auto target = pool_->textureFor(outputs[0].descriptor());
+    if (!target) return std::move(target).error();
+
+    platforms::gles::kernels::GlobalRotation3 rotation;
+    rotation.values = params.rowMajor;
+    if (Status ok = platforms::gles::kernels::encodeGlobalRotationInto(
+            *context_, target.value(), source.value(), rotation,
+            params.outputWidth, params.outputHeight);
+        !ok) {
+        return std::move(ok).error();
+    }
+    // 与 PanoRect / Cylinder 同理：发布**真的**完成信号。这一步同样是一次
+    // 离屏绘制，消费者可能是 CPU 映射、RGA 或 NPU，对它们屏障不作保证。
+    auto completion =
+        platforms::gles::publishFence(context_->api(), context_->display());
+    if (!completion) return std::move(completion).error();
+    auto lease = std::move(outputs[0]).publish(completion.value());
+    if (!lease) return std::move(lease).error();
+    ++dispatches_;
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
 }
 
 Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
