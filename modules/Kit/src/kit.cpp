@@ -272,6 +272,23 @@ Status PanoramaSession::submit(CameraObservation observation) {
         return makeError(domain::kit, ErrorCode::deviceLost,
                          "设备已丢失，会话必须终止");
     }
+    // **解码的输出域与计划里声明的必须一致，而这里是唯一同时看得见两者的地方。**
+    //
+    // 计划把解码那一步的域记在 `PlannedStage::domain` 上（`StageRequirement::
+    // outputDomain`），而实际落在哪个域由 `VideoDecoderRequest` 决定——两个值来自
+    // 同一个调用方，但它们是两处。分叉的后果不是一条错误：计划会把一条
+    // `dmabuf → gles` 的原生共享边记成 `host → gles` 的主机搬运，于是预算算错，
+    // 而执行器会去搬一块 AFBC——那是搬不动的，报出来的却是"不可主机映射"，
+    // 指向 provider 而不是这处不一致。所以在第一帧就比一次。
+    if (decodes_ && observation.image.valid() && !plan_.stages().empty()) {
+        const ResourceDomainID declared = plan_.stages().front().domain;
+        if (observation.image.domain() != declared) {
+            return makeError(domain::kit, ErrorCode::incompatibleSurface,
+                             "解码交出的帧不在计划声明的域上")
+                .with("declared", std::string{declared.name()})
+                .with("actual", std::string{observation.image.domain().name()});
+        }
+    }
     Status accepted = joiner_.submit(std::move(observation));
     if (!accepted) return accepted;
 

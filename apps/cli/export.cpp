@@ -35,6 +35,7 @@
 #include "pano/cameras/dji/video_metadata.hpp"
 #include "pano/core/half.hpp"
 #include "pano/containers/osv/demuxer.hpp"
+#include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 
@@ -434,6 +435,38 @@ Status run(const Options& options) {
                              "没有编码器接受 P010 或 NV12 的输入");
         }
     }
+    // ---- 入口形态也问 provider，不按平台猜 ----
+    //
+    // **两条入口的数值不同，不是一条的降级。** 零拷贝那条把解码器的 DMA-BUF 直接
+    // 绑成外部纹理采样，YUV→RGB 由**驱动**做；host 那条走我们精确复刻的 BT.709
+    // limited。旧实现在板子上走的正是前者，而我们复刻不了驱动那一条——所以想与它
+    // 对上就必须走同一条。它顺带省掉每帧一次 8K P010 的搬运（60 MiB）。
+    //
+    // 三个条件都要成立：有收养表（GLES 那一侧才收得下外来 fd）、有解码器工厂接
+    // DMA-BUF 域、而且 GPU 真的在跑 GLES。少任何一条就退回 host 那条——那是功能
+    // 基线，任何机器上都能跑。
+    ResourceDomainID decodeDomain = domains::host;
+    if (machine.dmaBufSource() != nullptr) {
+        VideoDecoderRequest probe;
+        probe.codec = "hevc";
+        probe.configuration = slaveStream.hvcc;
+        probe.outputDomain = interop::dmabuf::kDmaBufDomain;
+        for (const ProviderRegistration& registration :
+             machine.registry().candidates(capabilities::videoDecoding)) {
+            auto factory = std::static_pointer_cast<VideoDecoderFactory>(
+                registration.instance);
+            if (factory != nullptr && factory->supports(probe)) {
+                decodeDomain = interop::dmabuf::kDmaBufDomain;
+                break;
+            }
+        }
+    }
+    if (decodeDomain != domains::host) {
+        graphOptions.decodeOutput = recipe::Oq101DecodeOutput::nativeDmaBuf;
+        graphOptions.decodeDomain = decodeDomain;
+        std::printf("解码走零拷贝：DMA-BUF 直接喂 PanoRect（没有 host P010 那一步）\n");
+    }
+
     auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
@@ -529,7 +562,9 @@ Status run(const Options& options) {
         VideoDecoderRequest request;
         request.codec = "hevc";
         request.configuration = eye.second->hvcc;
-        request.outputDomain = domains::host;
+        // 与图里声明的那个是**同一个值**：会话在第一帧会比一次（见
+        // `PanoramaSession::submit(CameraObservation)`）。
+        request.outputDomain = decodeDomain;
         if (Status ok = session.value()->openDecoder(eye.first, request); !ok) {
             return ok;
         }
@@ -580,7 +615,8 @@ Status run(const Options& options) {
 
     auto bindings = recipe::Oq101Bindings::create(
         configuration, resources.value(), options.colorAdjust,
-        /*transcode=*/true, options.globalRotation, graphOptions.encodeInput);
+        /*transcode=*/true, options.globalRotation, graphOptions.encodeInput,
+        graphOptions.decodeOutput);
     if (!bindings) return Status{std::move(bindings).error()};
     recipe::Oq101FrameParameters frame;
     // 四个行区间来自本帧的网格（几何驱动已接上），这里写一份合法的占位——

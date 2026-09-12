@@ -164,25 +164,40 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
         // **没有探针。** 编解码 stage 由会话按已冻结的计划开出来，它们的输入是
         // 字节流而不是本帧的观测，所以这条链里根本没有"绑定"可言
         // （见 `StageExecutor` 里跳过它们的那一段）。
-        graph.stages.push_back(std::move(decode));
 
-        StageRequirement convert;
-        convert.stage = kOq101P010DecodeStage;
-        convert.name = "OQ101 P010 → RGBA16Float";
-        convert.capability = capabilities::computeProviding;
-        convert.output = makeRgba16Float(configuration.inputWidth,
-                                         configuration.inputHeight);
-        // 一次两只眼。分两次派发也行，但那样这一步的输出就不是"一对眼睛"，
-        // 下游要自己把两次结果配起来。
-        convert.outputCount = 2;
-        ComputeRequest convertProbe;
-        convertProbe.kernel = kP010DecodeKernel;
-        convertProbe.imageInputCount = 2;
-        convertProbe.bufferInputCount = 0;
-        convertProbe.parameterBytes = sizeof(P010DecodeKernelParameters);
-        convert.computeProbe = convertProbe;
-        convert.requiresAcceleration = requireAcceleration;
-        graph.stages.push_back(std::move(convert));
+        // **零拷贝那条入口没有这一步。** 解码器的 DMA-BUF 直接被 PanoRect 绑成
+        // 外部纹理采样，YUV→RGB 由驱动做——见 `Oq101DecodeOutput`。插一步 host
+        // 转换会让那条路多走一次 8K 搬运，而且**换掉数值**。
+        if (options.decodeOutput == Oq101DecodeOutput::nativeDmaBuf) {
+            // 域必须显式给，而且不能是主机域：零拷贝那条的整个意义就是帧不落在
+            // 主机上。给错了这条图会把一条原生共享的边记成主机搬运。
+            if (!options.decodeDomain.valid() ||
+                options.decodeDomain == domains::host) {
+                return makeError(domain::contracts, ErrorCode::invalidArgument,
+                                 "零拷贝那条入口要一个非主机的解码输出域");
+            }
+            decode.outputDomain = options.decodeDomain;
+            graph.stages.push_back(std::move(decode));
+        } else {
+            StageRequirement convert;
+            convert.stage = kOq101P010DecodeStage;
+            convert.name = "OQ101 P010 → RGBA16Float";
+            convert.capability = capabilities::computeProviding;
+            convert.output = makeRgba16Float(configuration.inputWidth,
+                                             configuration.inputHeight);
+            // 一次两只眼。分两次派发也行，但那样这一步的输出就不是"一对眼睛"，
+            // 下游要自己把两次结果配起来。
+            convert.outputCount = 2;
+            ComputeRequest convertProbe;
+            convertProbe.kernel = kP010DecodeKernel;
+            convertProbe.imageInputCount = 2;
+            convertProbe.bufferInputCount = 0;
+            convertProbe.parameterBytes = sizeof(P010DecodeKernelParameters);
+            convert.computeProbe = convertProbe;
+            convert.requiresAcceleration = requireAcceleration;
+            graph.stages.push_back(std::move(decode));
+            graph.stages.push_back(std::move(convert));
+        }
     }
 
     StageRequirement panoRect;

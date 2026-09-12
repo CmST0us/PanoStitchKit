@@ -1,5 +1,7 @@
 #include "pano/platforms/gles/kernels/cylinder.hpp"
 
+#include "pano/platforms/gles/external_sampling.hpp"
+
 #include <cmath>
 #include <string>
 #include <utility>
@@ -11,6 +13,9 @@ namespace pano::platforms::gles::kernels {
 namespace {
 
 constexpr const char* kProgramName = "cpst_cylinder";
+// 外部采样那一份是**改写出来的**，所以必须另一个 program 名：同名不同源会被
+// program 缓存拒绝，而那正是它该做的。
+constexpr const char* kExternalProgramName = "cpst_cylinder.external";
 
 // 两段源码逐字取自旧实现的 kCylinderVertex / kCpstCylinderFragment，不重打。
 constexpr const char* kCylinderVertex = R"GLSL(#version 310 es
@@ -270,6 +275,13 @@ Status CylinderBindings::validate() const {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Cylinder 缺少调用方持有的 framebuffer");
     }
+    // external 与两个描述必须同时有或同时无——判据与 `PanoRectBindings` 逐字
+    // 相同。只给一半会编译通过，而后果是采样到错误的坐标系且不报错。
+    if (external != (masterImage != nullptr) ||
+        external != (slaveImage != nullptr)) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "external 与两眼的原生描述必须同时给或同时不给");
+    }
     return success();
 }
 
@@ -302,8 +314,21 @@ Status encodeCylinderInto(GlesContext& context, GlesMeshSlot& meshSlot,
     if (Status current = context.makeCurrent(); !current) {
         return std::move(current).error();
     }
-    auto program = context.renderProgram(kProgramName, kCylinderVertex,
-                                         kCpstCylinderFragment);
+    // 外部采样：两眼是 DMA-BUF 导入的。改写那份片元着色器而不是另写一份——
+    // 理由在 `external_sampling.hpp` 的抬头：两个变体必须逐行对应。
+    std::string externalFragment;
+    if (bindings.external) {
+        if (!externalSamplingSupported(context.api())) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "外部纹理输入需要 GL_OES_EGL_image_external_essl3");
+        }
+        auto rewritten = externalSamplingSource(kCpstCylinderFragment);
+        if (!rewritten) return std::move(rewritten).error();
+        externalFragment = std::move(rewritten).value();
+    }
+    auto program = context.renderProgram(
+        bindings.external ? kExternalProgramName : kProgramName, kCylinderVertex,
+        bindings.external ? externalFragment.c_str() : kCpstCylinderFragment);
     if (!program) return std::move(program).error();
 
     const GlApi& api = context.api();
@@ -326,12 +351,17 @@ Status encodeCylinderInto(GlesContext& context, GlesMeshSlot& meshSlot,
     api.glClear(kGlColorBufferBit);
 
     api.glUseProgram(program.value());
-    const auto bind = [&](GlUint texture, GlUint unit) {
+    const auto bind = [&](GlUint texture, GlUint unit,
+                          GlEnum target = kGlTexture2d) {
         api.glActiveTexture(kGlTexture0 + unit);
-        api.glBindTexture(kGlTexture2d, texture);
+        api.glBindTexture(target, texture);
     };
-    bind(bindings.slaveTexture, 0U);
-    bind(bindings.masterTexture, 1U);
+    // 两眼按 external 绑到不同的目标；seam 与七张表**永远是普通纹理**——它们不是
+    // 解码器给的，而是这条链自己产的。
+    const GlEnum eyeTarget =
+        bindings.external ? kGlTextureExternalOes : kGlTexture2d;
+    bind(bindings.slaveTexture, 0U, eyeTarget);
+    bind(bindings.masterTexture, 1U, eyeTarget);
     bind(bindings.seamTexture, 2U);
     // 常驻的混合目标初始是 nearest 过滤（为了 imageStore）；Cylinder 必须
     // 像采样一张线性过滤的 CPU 上传那样采它，否则接缝会错一个量化级。
@@ -347,6 +377,22 @@ Status encodeCylinderInto(GlesContext& context, GlesMeshSlot& meshSlot,
     const auto uniform = [&](const char* name) {
         return api.glGetUniformLocation(program.value(), name);
     };
+    if (bindings.external) {
+        // 裁剪原点与存储尺寸：EGL 图像覆盖整块存储，导入时没把 crop 告诉驱动。
+        if (Status ok = bindExternalSampling(api, program.value(),
+                                            kMasterSamplerName,
+                                            *bindings.masterImage);
+            !ok) {
+            return std::move(ok).error();
+        }
+        if (Status ok = bindExternalSampling(api, program.value(),
+                                            kSlaveSamplerName,
+                                            *bindings.slaveImage);
+            !ok) {
+            return std::move(ok).error();
+        }
+        api.glUseProgram(program.value());
+    }
     api.glUniform1i(uniform("slave_texture"), 0);
     api.glUniform1i(uniform("master_texture"), 1);
     api.glUniform1i(uniform("seam_texture"), 2);

@@ -23,7 +23,10 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "pano/contracts/image.hpp"
 #include "pano/contracts/resource.hpp"
@@ -40,6 +43,39 @@ public:
     // 域或代次不符时拒绝。**不要**在这里做"差不多"的匹配：交出一张装着别人
     // 内容的缓冲不会报错。
     virtual Result<Image> imageFor(const ResourceDescriptor& resource) const = 0;
+};
+
+// 把几个 `ImageSource` 串起来：按顺序问，谁认就用谁。
+//
+// **需要它的是同时消费两边的那一方。** DMA-BUF 域上有两种面：池分配的（RGA 的
+// 输出）与收养来的（解码器的帧），它们由两个不同的对象登记，而 `AllocationID`
+// 只在**各自**的登记表里唯一。板子上 GLES 的 PanoRect 两种都要收——只拿池那一份
+// 时解码器的帧报"池里没有这块分配"，而那句话听起来像生命周期问题，其实是问错了
+// 对象。
+//
+// 顺序有意义：先问的那个先答。两边都不认时报**最后**那个的理由——多数情况下
+// 调用方关心的是它。
+class CompositeImageSource final : public ImageSource {
+public:
+    explicit CompositeImageSource(
+        std::vector<std::shared_ptr<ImageSource>> sources)
+        : sources_(std::move(sources)) {}
+
+    Result<Image> imageFor(const ResourceDescriptor& resource) const override {
+        std::optional<Error> last;
+        for (const std::shared_ptr<ImageSource>& source : sources_) {
+            if (source == nullptr) continue;
+            auto image = source->imageFor(resource);
+            if (image) return image;
+            last = std::move(image).error();
+        }
+        if (last) return std::move(*last);
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "没有任何 ImageSource 能解析这个描述符");
+    }
+
+private:
+    std::vector<std::shared_ptr<ImageSource>> sources_;
 };
 
 // 把原生 `Image` 描述成逻辑图像。

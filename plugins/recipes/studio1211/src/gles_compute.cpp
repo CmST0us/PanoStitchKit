@@ -148,8 +148,15 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
     //
     // 遮罩、网格与输出不走这条路：这个 adapter 不做跨域搬运，它只是能**直接采**
     // 一块已经协商好可以原生共享的 DMA-BUF。
+    // **哪几个输入可以是 DMA-BUF 的两眼。** PanoRect 与 Cylinder 的头两张都是
+    // 两眼原图；零拷贝那条入口上它们是解码器的缓冲，由这个适配绑成外部纹理。
+    // 其余输入（遮罩、seam、七张补偿表、motion、流场）都是这条链自己产的，必须
+    // 在 GLES 域上——那条拒绝要留着：一张走错域的表不报错，只会让某一路补偿失效。
     const std::size_t eyeCount =
-        request.kernel == kPanoRectKernel ? 2U : 0U;
+        (request.kernel == kPanoRectKernel ||
+         request.kernel == kCylinderCpstKernel)
+        ? 2U
+        : 0U;
     for (std::size_t index = 0; index < images.size(); ++index) {
         const ImageSurface& image = images[index];
         if (!image.valid()) {
@@ -615,10 +622,28 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     // 顺序：slave 原图、master 原图、AI seam，然后七张逐列补偿表。
     // **与 PanoRect 相反**——柱面 framebuffer 顶部用 slave/Camera01。
-    if (!isRgba16Float(images[0].descriptor()) ||
-        !isRgba16Float(images[1].descriptor())) {
+    //
+    // 两眼的判据与 PanoRect 逐字相同：GLES 域上是 RGBA16Float，DMA-BUF 域上是
+    // 解码器给的原生格式（外部纹理）。**柱面也要收后者**——板子上旧实现那条零
+    // 拷贝链里柱面与 PanoRect 采的是同一对解码器缓冲。
+    const bool externalEyes =
+        images[0].domain() == interop::dmabuf::kDmaBufDomain;
+    if (!externalEyes &&
+        (!isRgba16Float(images[0].descriptor()) ||
+         !isRgba16Float(images[1].descriptor()))) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "Cylinder 的两眼原图必须是 RGBA16Float");
+                         "Cylinder 的两眼原图（GLES 域）必须是 RGBA16Float");
+    }
+    if (externalEyes &&
+        images[1].domain() != interop::dmabuf::kDmaBufDomain) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "两眼必须同域：一只 DMA-BUF 一只 GLES 采不到同一个"
+                         "坐标系");
+    }
+    if (externalEyes && dmaBufSource_ == nullptr) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "收到 DMA-BUF 的两眼，但这个适配没有 ImageSource——"
+                         "外来的 fd 换不成原生 Image");
     }
     if (!isBgra8(images[2].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
@@ -723,7 +748,38 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     // 那一格是哪一张表由 `compensation_tables.hpp` 说，不由这张表的写法说。
     static_assert(cylinderCpstImageIndex(CompensationTableSlot::meanGray) == 6U,
                   "空的那一格必须正好是 mean_gray");
-    for (unsigned index = 0; index < 10U; ++index) {
+    // 两眼在 DMA-BUF 域上时走 EGL 导入，其余（seam 与七张表）照样从池里取。
+    // **导入槽名与 PanoRect 那一对不同**：同一帧里两步各导一次同一块分配，
+    // 共用槽名会让后一次把前一次的导入顶掉，而那条边正是要靠"按分配身份匹配"
+    // 才能跨帧复用。
+    interop::dmabuf::Image slaveImage;
+    interop::dmabuf::Image masterImage;
+    const unsigned firstPooled = externalEyes ? 2U : 0U;
+    if (externalEyes) {
+        auto first = dmaBufSource_->imageFor(images[0].lease().descriptor());
+        if (!first) return std::move(first).error();
+        auto second = dmaBufSource_->imageFor(images[1].lease().descriptor());
+        if (!second) return std::move(second).error();
+        slaveImage = std::move(first).value();
+        masterImage = std::move(second).value();
+
+        platforms::gles::DmaBufImportCache::Options options;
+        options.retainAllocation = true;
+        auto slaveImport =
+            imports_.import("studio1211.cylinder.slave", slaveImage, options);
+        if (!slaveImport) return std::move(slaveImport).error();
+        auto masterImport =
+            imports_.import("studio1211.cylinder.master", masterImage, options);
+        if (!masterImport) return std::move(masterImport).error();
+        bindings.slaveTexture = slaveImport.value().texture;
+        bindings.masterTexture = masterImport.value().texture;
+        bindings.external = true;
+        // **顺序按柱面的绑定顺序**：images[0] 是 slave、images[1] 是 master，
+        // 而 `kMasterSamplerName` / `kSlaveSamplerName` 说的是着色器里的名字。
+        bindings.slaveImage = &slaveImage;
+        bindings.masterImage = &masterImage;
+    }
+    for (unsigned index = firstPooled; index < 10U; ++index) {
         if (slots[index] == nullptr) continue;
         auto handle = texture(images[index]);
         if (!handle) return std::move(handle).error();

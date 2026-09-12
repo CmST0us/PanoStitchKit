@@ -270,10 +270,17 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
         } else {
             state->dmaBufPool = std::move(pool).value();
             state->adoptions = interop::dmabuf::AdoptedDmaBufTable::create();
-            // 消费侧要的是"把描述符换成原生 `Image`"，而分配来的与收养来的都要能
-            // 换。这里交出**池**：它管自己分配的那些，而解码器的帧由收养表管，
-            // 两者都实现 `ImageSource`。需要同时解析两边的消费者自己各持一个。
-            state->dmaBufSource = state->dmaBufPool;
+            // 消费侧要的是"把描述符换成原生 `Image`"，而**分配来的与收养来的都要
+            // 能换**：池管自己分配的那些（RGA 的输出），解码器的帧由收养表管，而
+            // `AllocationID` 只在各自的登记表里唯一。
+            //
+            // 这里交出一个把两者串起来的源。只交池那一份的时候，板子上零拷贝那条
+            // 输入（解码器的 DMA-BUF 直接喂 GLES PanoRect）会报"池里没有这块
+            // 分配"——那句话听起来像生命周期问题，其实是问错了对象。
+            state->dmaBufSource =
+                std::make_shared<interop::dmabuf::CompositeImageSource>(
+                    std::vector<std::shared_ptr<interop::dmabuf::ImageSource>>{
+                        state->dmaBufPool, state->adoptions});
             DeviceDescriptor bus;
             bus.physical = PhysicalDeviceID{3};
             bus.backend = kDmaBufDevice;

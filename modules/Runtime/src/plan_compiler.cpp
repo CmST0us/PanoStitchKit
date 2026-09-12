@@ -220,9 +220,27 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
         entry.capability = stage.capability;
         entry.provider = chosen->provider;
         entry.device = chosen->device;
+        // 输出域优先用 stage 自己声明的那一个：解码器的输出域是请求参数，不是
+        // 设备的性质（见 `StageRequirement::outputDomain`）。声明了一个这台设备
+        // 根本没有的域时**如实拒绝**——那说明声明与实际会分叉，而分叉的后果是
+        // 一条边被算成另一种。
         entry.domain = device.value().domains.empty()
             ? domains::host
             : device.value().domains.front();
+        if (stage.outputDomain) {
+            if (!stage.outputDomain->valid()) {
+                failure_.summary = "stage 声明了一个非法的输出域";
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 failure_.summary)
+                    .at(stage.stage);
+            }
+            // **不拿设备的域列表去核对。** 那是错的判据：编解码器注册在哪台设备上
+            // 说的是"谁能解码"，而帧落在哪个域是 `VideoDecoderRequest` 的参数
+            // ——MPP 的解码器注册在主机设备上，却能把帧交到 DMA-BUF 域。
+            // 真正的核对在会话那一侧：第一帧的面在哪个域上，与这里声明的比一次
+            // （`PanoramaSession::submit(CameraObservation)`）。
+            entry.domain = *stage.outputDomain;
+        }
         entry.output = stage.output;
         entry.outputCount = stage.outputCount;
         entry.accelerated = isAccelerated(*chosen);
