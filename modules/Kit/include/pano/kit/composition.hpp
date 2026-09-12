@@ -52,19 +52,28 @@ struct OutputIntent {
 // 现在它必须带一个 `ErrorEnvelope`，`validate()` 会要求——与 `reference` 必须带
 // profile 是同一条规矩。
 //
-// 阈值不是编出来的，来自 P0/P2 的实测（见 `docs/validation/behavior-baseline.md`
-// 第 4 节）：Linux 与 Apple 之间那七组补偿/接缝的差异**全部经由 `powf`/`expf`
-// 产生，每一处恰好 1 ulp**——107,074 次 `powf` 里 259 次不同，没有一处绕开 `pow`。
-// 所以默认上界就是那条已经量到的线：单样本 1 ulp、不同样本比例上界 0.3%
-// （259/107,074 ≈ 0.24%，留一点余量）。
+// 阈值不是编出来的，来自实测（见 `docs/validation/behavior-baseline.md` 第 4 节）。
+// **两个层次的数字不一样，这里要的是后者**：
+//
+//   单次调用   `compensation_alpha` 上量过：107,074 次 `powf` 里 259 次不同
+//              （≈0.24%），**每一处恰好 1 ulp**，没有一处绕开 `pow`；
+//   一步之后   `compensation_frame`（四个模块的复合）跨平台逐字比过 24,530,608 个
+//              输出字：118,365 个不同（**0.483%**），ulp 距离 1/2/3/4 分别是
+//              88,728 / 29,201 / 340 / 96，**最大 4 ulp**。
+//
+// 差别就是**复合会累积**：一串各差 1 ulp 的中间值组合起来可以差到 4 ulp。
+// `Composition` 承诺的是整条链而不是某一次调用，所以默认上界取后者那条线：
+// **单样本 4 ulp、不同样本比例 0.5%**。
+//
+// 用 1 ulp 会让一条本来合格的链被判不合格——那不是更严格，是记错了对象。
 struct ErrorEnvelope {
-    // 单个样本允许差几个最后一位。1 表示"最多 1 ulp"。
-    std::uint32_t maxUnitsInLastPlace = 1;
-    // 允许有多大比例的样本出现差异。0.003 = 0.3%。
+    // 单个样本允许差几个最后一位。
+    std::uint32_t maxUnitsInLastPlace = 4;
+    // 允许有多大比例的样本出现差异。0.005 = 0.5%。
     //
     // **两个都要。** 只限 ulp 不限比例，一张处处差 1 ulp 的图也算合格；只限比例
     // 不限 ulp，少数几个样本可以差任意多——而那正是"算错了一块"的样子。
-    double maxDifferingFraction = 0.003;
+    double maxDifferingFraction = 0.005;
 
     bool valid() const noexcept {
         return maxUnitsInLastPlace != 0 && maxDifferingFraction > 0.0 &&
