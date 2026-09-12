@@ -115,10 +115,27 @@ void testLeaseLifecycle(const GlApi& api) {
               "缓冲的描述符取不到纹理");
     }
 
-    // 不认识的内部格式如实拒绝。
+    // CPST 的逐列补偿表：一行高的 float32，四通道与**两通道**都要能分配。
+    // 两种分开列的理由在池里写着：按四通道分配一张两通道的表，宽度对得上而每行
+    // 多读一倍，采出来的是相邻列的值，不报错。
+    {
+        ImageDescriptor wide = rgba8(128, 1);
+        wide.sample = SampleType::float32;
+        wide.bitsPerSample = 32;
+        check(gles->acquireImage(wide).hasValue(), "四通道 float32 的表能分配");
+
+        ImageDescriptor narrow = wide;
+        narrow.channels = ChannelOrder::rg;
+        narrow.hasAlpha = false;
+        check(gles->acquireImage(narrow).hasValue(), "两通道 float32 的表能分配");
+    }
+
+    // 不认识的内部格式如实拒绝。**换一个真的不在表里的**：float32 四通道曾经在
+    // 这里当"不认识"的例子用，而 CPST 的补偿表恰好就是那个形状，加进表之后这条
+    // 断言就成了空的。
     ImageDescriptor exotic = rgba8(8, 8);
-    exotic.sample = SampleType::float32;
-    exotic.bitsPerSample = 32;
+    exotic.sample = SampleType::unorm16;
+    exotic.bitsPerSample = 16;
     check(!gles->acquireImage(exotic), "不认识的内部格式被拒绝");
 }
 
