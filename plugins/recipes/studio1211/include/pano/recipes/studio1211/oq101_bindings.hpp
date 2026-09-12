@@ -30,6 +30,7 @@
 #include "pano/recipes/studio1211/host_compute.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
+#include "pano/recipes/studio1211/global_rotation.hpp"
 #include "pano/runtime/stage_executor.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -93,6 +94,14 @@ struct Oq101FrameParameters {
     std::int32_t extAlphaHeight = 0;
     std::int32_t edgeExtAlphaHeight = 0;
 
+    // 本帧的全局旋转矩阵，**行主序**。来自
+    // `composeGlobalRotation(direction, eisAndHorizontal)`——也就是
+    // `Oq101GeometryDriver` 每帧给出的那两个矩阵。
+    //
+    // 只有图里带全局旋转那一步时用得到。默认是单位矩阵，而**单位矩阵是一个合法
+    // 但错的值**：它不报错，画面只是没有增稳。所以带了那一步就必须写它。
+    GlobalRotation3 globalRotation;
+
     bool valid() const noexcept;
 };
 
@@ -107,9 +116,12 @@ public:
     // 不从观测来——**给错这个标志不会报错**：给假而图是转码的，PanoRect 会收到
     // P010 观测，报出来是"两眼原图必须是 RGBA16Float"；给真而图不是转码的，
     // 挂绑定那一步就会失败（计划里没有那个 stage），那一条是对的。
+    // 三个标志都必须与图的形态一致。给错不会报错——给假而图里有那一步，挂绑定时
+    // 会失败（那是对的）；给真而图里没有，也会失败。
     static Result<std::shared_ptr<Oq101Bindings>> create(
         const Oq101Configuration& configuration, Oq101BindingResources resources,
-        bool colorAdjust = false, bool transcode = false);
+        bool colorAdjust = false, bool transcode = false,
+        bool globalRotation = false);
 
     // 本帧的参数。调用方在 submit 之前写，六个绑定读同一份。
     Status setFrameParameters(const Oq101FrameParameters& parameters);

@@ -303,6 +303,8 @@ int main() {
     const recipe::Oq101Configuration configuration = makeConfiguration();
     recipe::Oq101GraphOptions graphOptions;
     graphOptions.transcode = true;
+    // 全局旋转默认为真，这里显式写出来：它是产品链的一部分，转码那条也要带它。
+    graphOptions.globalRotation = true;
     auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
     check(graph.hasValue(), "转码那条图");
     if (!graph) return 1;
@@ -418,7 +420,8 @@ int main() {
         auto bindings = recipe::Oq101Bindings::create(configuration,
                                                      resources.value(),
                                                      /*colorAdjust=*/false,
-                                                     /*transcode=*/true);
+                                                     /*transcode=*/true,
+                                                     /*globalRotation=*/true);
         if (!bindings) return Status{std::move(bindings).error()};
         recipe::Oq101FrameParameters frame;
         frame.masterRowBegin = static_cast<std::uint32_t>(mesh.masterRowBegin);
@@ -428,13 +431,18 @@ int main() {
         frame.stitchWidth = 0.2F;
         frame.meshContainsIntraFrameStabilization = true;
         frame.cpstSourceHeight = static_cast<std::int32_t>(kEyeSize);
+        // 绕 z 轴 90°，行主序。**单位矩阵是合法但错的值**，所以这里给一个真的旋转。
+        frame.globalRotation.values = {{0.0F, -1.0F, 0.0F,
+                                       1.0F, 0.0F, 0.0F,
+                                       0.0F, 0.0F, 1.0F}};
         if (Status ok = bindings.value()->setFrameParameters(frame); !ok) {
             return ok;
         }
         const auto attachments = bindings.value()->attachments();
-        if (attachments.size() != 8U) {
+        // 九个：六步 + 解包 + 全局旋转 + 打包。解码与编码由会话跑，不在这张表里。
+        if (attachments.size() != 9U) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
-                             "转码那条要挂八个绑定，实际 " +
+                             "转码那条要挂九个绑定，实际 " +
                                  std::to_string(attachments.size()));
         }
         for (const auto& attachment : attachments) {
@@ -519,7 +527,7 @@ int main() {
             uploadOq101FrameResources(machine, host, mesh, {}, resources.value())) {
             auto bindings = recipe::Oq101Bindings::create(
                 configuration, resources.value(), /*colorAdjust=*/false,
-                /*transcode=*/true);
+                /*transcode=*/true, /*globalRotation=*/true);
             check(bindings.hasValue(), "建转码绑定");
             if (bindings) {
                 // 拿两张遮罩当"两只眼"：这一条问的是**接线**，不是格式。
@@ -616,7 +624,7 @@ int main() {
     }
 
     if (failures == 0) {
-        std::printf("  HEVC 进、MP4 出，中间是新架构的八步计划\n");
+        std::printf("  HEVC 进、MP4 出，中间是新架构的九步计划\n");
     }
     return failures == 0 ? 0 : 1;
 }

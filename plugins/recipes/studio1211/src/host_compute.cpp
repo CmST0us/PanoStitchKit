@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "pano/platforms/host/image16.hpp"
+#include "pano/platforms/host/global_rotation.hpp"
 #include "pano/platforms/host/p010_bt709.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 
@@ -128,6 +129,14 @@ bool Studio1211HostCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(P010DecodeKernelParameters) &&
             isRgba16Float(request.output);
     }
+    if (request.kernel == kGlobalRotationKernel) {
+        // 一张全景进、一张全景出。没有缓冲输入。
+        return request.imageInputCount == 1U &&
+            request.bufferInputCount == 0U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
+            isRgba16Float(request.output);
+    }
     if (request.kernel == kP010EncodeKernel) {
         // 一张全景进、一张 P010 出。
         return request.imageInputCount == 1U &&
@@ -220,6 +229,9 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
     if (request.kernel == kP010EncodeKernel) {
         return submitP010Encode(request, images, parameters, outputs);
     }
+    if (request.kernel == kGlobalRotationKernel) {
+        return submitGlobalRotation(request, images, parameters, outputs);
+    }
     if (request.kernel == kCylinderKernel) {
         return submitCylinder(request, images, buffers, parameters, outputs);
     }
@@ -227,6 +239,52 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submit(
         return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
     return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+Result<std::vector<ResourceLease>> Studio1211HostCompute::submitGlobalRotation(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    GlobalRotationKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "全局旋转的参数尺寸与输出描述不一致");
+    }
+    if (!isRgba16Float(images[0].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "全局旋转的输入必须是 RGBA16Float");
+    }
+    auto view = access_->mapRead(images[0]);
+    if (!view) return std::move(view).error();
+    auto source = asRgba16Float(*view.value());
+    if (!source) return std::move(source).error();
+    GlobalRotation3 rotation;
+    rotation.values = params.rowMajor;
+    auto rendered = platforms::host::renderGlobalRotationRgba16Float(
+        source.value(), rotation, params.outputWidth, params.outputHeight);
+    if (!rendered) return std::move(rendered).error();
+
+    auto target = access_->mapOutput(outputs[0], request.output);
+    if (!target) return std::move(target).error();
+    auto plane = target.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+    const std::size_t rowBytes =
+        static_cast<std::size_t>(params.outputWidth) * 4U *
+        sizeof(std::uint16_t);
+    for (std::uint32_t row = 0; row < params.outputHeight; ++row) {
+        std::memcpy(plane.value().data + row * plane.value().rowStride,
+                    rendered.value().half_bits.data() +
+                        static_cast<std::size_t>(row) * params.outputWidth * 4U,
+                    rowBytes);
+    }
+    // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
+    target.value().reset();
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
 }
 
 Result<std::vector<ResourceLease>> Studio1211HostCompute::submitP010Encode(

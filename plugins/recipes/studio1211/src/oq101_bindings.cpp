@@ -44,6 +44,8 @@ struct Oq101Bindings::State {
     bool colorAdjust = false;
     // 图里带着解码那一步。为真时两眼从 P010 转换那一步的输出来，不从观测来。
     bool transcode = false;
+    // 图里带着 Cylinder 之后那一步全局旋转。
+    bool globalRotation = false;
     Oq101FrameParameters frame;
 };
 
@@ -93,10 +95,11 @@ private:
     SharedState state_;
 };
 
-// 转码那条图的倒数第二步：把全景打包成 P010 交给编码器。
-class P010EncodeBinding : public StageBinding {
+// Cylinder 之后的全局旋转。
+class GlobalRotationBinding : public StageBinding {
 public:
-    explicit P010EncodeBinding(SharedState state) : state_(std::move(state)) {}
+    explicit GlobalRotationBinding(SharedState state)
+        : state_(std::move(state)) {}
 
     Result<StageInputs> bind(const FrameSet&,
                              const StageOutputs& produced) override {
@@ -104,6 +107,39 @@ public:
         if (panorama.size() != 1U) {
             return makeError(domain::runtime, ErrorCode::notReady,
                              "Cylinder 还没有交出全景")
+                .with("count", std::to_string(panorama.size()));
+        }
+        GlobalRotationKernelParameters params;
+        params.outputWidth =
+            static_cast<std::uint32_t>(state_->configuration.outputWidth);
+        params.outputHeight =
+            static_cast<std::uint32_t>(state_->configuration.outputHeight);
+        params.rowMajor = state_->frame.globalRotation.values;
+        StageInputs inputs;
+        inputs.images = {panorama[0]};
+        writeParameters(inputs, params);
+        return inputs;
+    }
+
+private:
+    SharedState state_;
+};
+
+// 转码那条图的倒数第二步：把全景打包成 P010 交给编码器。
+class P010EncodeBinding : public StageBinding {
+public:
+    explicit P010EncodeBinding(SharedState state) : state_(std::move(state)) {}
+
+    Result<StageInputs> bind(const FrameSet&,
+                             const StageOutputs& produced) override {
+        // **吃的是最后那张全景**：图里带全局旋转时是它的输出，不是 Cylinder 的。
+        // 取错会把未增稳的那张编出去——不报错，画面只是朝向不对。
+        const auto rotated = produced.of(kOq101GlobalRotationStage);
+        const auto panorama =
+            rotated.empty() ? produced.of(kOq101CylinderStage) : rotated;
+        if (panorama.size() != 1U) {
+            return makeError(domain::runtime, ErrorCode::notReady,
+                             "还没有交出全景")
                 .with("count", std::to_string(panorama.size()));
         }
         P010EncodeKernelParameters params;
@@ -386,7 +422,7 @@ Oq101Bindings::~Oq101Bindings() = default;
 
 Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     const Oq101Configuration& configuration, Oq101BindingResources resources,
-    bool colorAdjust, bool transcode) {
+    bool colorAdjust, bool transcode, bool globalRotation) {
     if (!resources.valid()) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "绑定缺网格、遮罩或 texcoord 表，或者两只眼用了同一个"
@@ -406,6 +442,7 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     state->resources = std::move(resources);
     state->colorAdjust = colorAdjust;
     state->transcode = transcode;
+    state->globalRotation = globalRotation;
     return std::shared_ptr<Oq101Bindings>{
         new Oq101Bindings{std::move(state)}};
 }
@@ -443,6 +480,10 @@ std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
         {kOq101CylinderStage, std::make_shared<CylinderBinding>(shared)},
     };
     entries.insert(entries.end(), rest.begin(), rest.end());
+    if (state_->globalRotation) {
+        entries.push_back({kOq101GlobalRotationStage,
+                           std::make_shared<GlobalRotationBinding>(shared)});
+    }
     if (state_->transcode) {
         entries.push_back({kOq101P010EncodeStage,
                            std::make_shared<P010EncodeBinding>(shared)});

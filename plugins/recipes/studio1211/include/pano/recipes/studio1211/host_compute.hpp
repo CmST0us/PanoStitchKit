@@ -64,6 +64,7 @@
 // 产品的 PanoRect 是**一次光栅、两个 MRT**，拆成两次提交就是把整个光栅循环
 // 跑两遍。`ComputeRequest::outputCount` 就是为这件事加的。
 
+#include <array>
 #include <cstdint>
 #include <memory>
 
@@ -99,6 +100,33 @@ inline constexpr const char* kP010DecodeKernel = "studio1211.p010_decode";
 struct P010DecodeKernelParameters {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+};
+
+// 全景的后置全局旋转。**这一步此前在新链上整个缺着。**
+//
+// 旧实现在 Cylinder 之后还有一步：GLES 那条是
+// `renderGlobalRotationRgba16Float`，Metal 那条把它与 Cylinder **融进一次调用**
+// （`renderDjiEisCpstCylinderGlobalRotationRgba16Float`）。新链的 `cylinder_cpst`
+// 参数块里没有旋转矩阵，所以那一步谁都没做——交出来的全景没有经过增稳与坐标基
+// 变换。它不报错，画面只是朝向不对。
+//
+// **做成单独一个 stage，而不是塞进 Cylinder。** 塞进去要改那个 kernel 的参数块，
+// 而它的数值被逐位迁移测试钉着；单独一步与 GLES 那条的结构一致，三个后端的
+// `renderGlobalRotation` 也都已经在。
+inline constexpr const char* kGlobalRotationKernel =
+    "studio1211.global_rotation";
+
+// `kGlobalRotationKernel` 的标量参数块。
+//
+// 矩阵**行主序**（`values[row * 3 + column]`），与 `GlobalRotation3` 逐字相同。
+// 与 `EisRotation3d`（行主序 double）和 `EisMatrix4`（列主序 float）都不是同一个
+// 类型——这三者混用过一次就会调半天。
+struct GlobalRotationKernelParameters {
+    std::uint32_t outputWidth = 0;
+    std::uint32_t outputHeight = 0;
+    std::array<float, 9> rowMajor{{1.0F, 0.0F, 0.0F,
+                                   0.0F, 1.0F, 0.0F,
+                                   0.0F, 0.0F, 1.0F}};
 };
 
 // RGBA16Float → P010。**转码那条计划的最后一步（编码之前）。**
@@ -226,6 +254,10 @@ public:
 private:
     // 两个 kernel 各自的实现。公共校验（数量、域、输出可写）留在 submit 里，
     // 免得两条路各写一遍然后慢慢分叉。
+    Result<std::vector<ResourceLease>> submitGlobalRotation(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
     Result<std::vector<ResourceLease>> submitP010Encode(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const std::byte> parameters,

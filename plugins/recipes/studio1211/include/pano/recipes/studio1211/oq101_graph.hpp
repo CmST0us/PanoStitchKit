@@ -79,6 +79,11 @@ inline constexpr StageID kOq101P010DecodeStage{9};
 // 交出来的全景是 RGBA16Float。少了它，`openEncoder` 会如实拒绝那份输入描述，
 // 而那句拒绝指向的是编码器、不是图的形态。
 inline constexpr StageID kOq101P010EncodeStage{10};
+// 全景的后置全局旋转。**它此前整个缺着**：旧实现在 Cylinder 之后还有一步
+// （GLES 那条单独调 `renderGlobalRotationRgba16Float`，Metal 那条与 Cylinder 融进
+// 一次调用），而新链的 `cylinder_cpst` 参数块里没有旋转矩阵，于是谁都没做。
+// 不报错，画面只是朝向不对。
+inline constexpr StageID kOq101GlobalRotationStage{11};
 
 // 按配置产出 stage 图。
 //
@@ -105,6 +110,9 @@ struct Oq101GraphOptions {
     // 在六步**前面**加一步解码、**后面**加一步编码。见上面两个 StageID 的注释：
     // 它选的是会话的形态。
     bool transcode = false;
+    // Cylinder 之后加一步全局旋转。**默认为真**：它是产品链的一部分，不是可选的
+    // 后处理——旧实现无条件做它。给假只为那些只想看柱面中间结果的对照用例。
+    bool globalRotation = true;
 };
 
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,

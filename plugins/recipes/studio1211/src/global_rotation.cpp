@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace pano::recipes::studio1211 {
 namespace {
@@ -140,6 +141,32 @@ Result<GlobalRotation3> composeGlobalRotation(
     result.values = multiply(
         userRotation.values,
         multiply(converted, kDjiCylinderBaseRotation));
+    return result;
+}
+
+Result<GlobalRotation3> makeOsmo360GlobalRotation(
+    const EisRuntimeMatrix3& studioView, const GlobalRotation3& userRotation) {
+    Matrix3Array studio{};
+    for (std::size_t index = 0U; index < studio.size(); ++index) {
+        const double value = studioView.rowMajor[index];
+        // 收窄不了就拒绝。给一个饱和到 float 最大值的矩阵会让渲染"成功"，
+        // 而画面绕着一个毫无意义的轴转。
+        if (!std::isfinite(value) ||
+            value > static_cast<double>(std::numeric_limits<float>::max()) ||
+            value < -static_cast<double>(std::numeric_limits<float>::max())) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "EIS 全局矩阵无法收窄为有限 float");
+        }
+        studio[index] = static_cast<float>(value);
+    }
+    if (!isFiniteNonDegenerate(studio) ||
+        !isFiniteNonDegenerate(userRotation.values)) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "EIS 或用户全局矩阵已经退化");
+    }
+    GlobalRotation3 result;
+    result.values = multiply(userRotation.values,
+                             multiply(studio, kDjiCylinderBaseRotation));
     return result;
 }
 
