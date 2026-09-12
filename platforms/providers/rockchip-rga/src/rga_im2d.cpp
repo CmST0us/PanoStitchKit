@@ -61,25 +61,23 @@ Status convertDmaBuf(const Image& source, const Image& destination) {
     rga_buffer_t from = wrap(source);
     rga_buffer_t to = wrap(destination);
 
-    // 色彩空间。**两个方向的写法不对称，而且其中一个是无效的**——这里逐字保留
-    // legacy 的写法，因为改掉会改变每一帧的输出。实测见下。
+    // 色彩空间。**这个字段属于目的通道**，两个方向都写在 `to` 上。
     //
     // RK3588 / librga 1.9.3 上用固定的 YUV(128, 64, 192) 与其等价的 RGB 量过：
     //
-    //   YUV→RGB  色彩空间值写在 src 上  → 被忽略，输出 (232, 103, 1) 即 BT.601
-    //            写在 dst 上            → 生效，输出 (245, 109, 0) 即 BT.709
-    //   RGB→YUV  写在 dst 上（legacy）  → 生效，Y=127 U=66 V=192 即 BT.709
-    //            写在 src 上            → 被忽略，Y=133 即 BT.601
+    //   YUV→RGB  写在 src 上  → 被忽略，输出 (232, 103, 1) 即 BT.601
+    //            写在 dst 上  → 生效，输出 (245, 109, 0) 即 BT.709
+    //   RGB→YUV  写在 dst 上  → 生效，Y=127 U=66 V=192 即 BT.709
+    //            写在 src 上  → 被忽略，Y=133 即 BT.601
     //
-    // 也就是说这个字段属于**目的**通道。legacy 的 RGB→YUV 放对了，YUV→RGB 放错
-    // 了——后者的注释写着 BT.709，实际出来的是 BT.601，而且一切正常返回。
-    //
-    // 这条**不在**本次迁移里改：YUV→RGB 是 Linux 导出路径上每一帧输入都要走的
-    // 一步，改了会改变全部输出。它记在 ROADMAP 的 D-6 里等决定。
+    // legacy 把 RGB→YUV 放对了、把 YUV→RGB 放在了 src 上——注释写着 BT.709，
+    // 实际出来的是 BT.601，而且一切正常返回。**2026-09-12 改正**（D-6）：
+    // 它在 Linux 导出路径上作用于每一帧输入，所以这是一次有意的数值变更，
+    // 端到端摘要随之改变，新基线记在 behavior-baseline §2.2。
+    // `src/rga_video.cpp` 里那一处同时改，两条路必须一致。
     if (source.format != PixelFormat::rgba8 &&
         destination.format == PixelFormat::rgba8) {
-        // 放在 src 上——与 legacy 逐字一致，因而同样无效。
-        from.color_space_mode = IM_YUV_TO_RGB_BT709_LIMIT;
+        to.color_space_mode = IM_YUV_TO_RGB_BT709_LIMIT;
     }
     if (source.format == PixelFormat::rgba8 &&
         destination.format != PixelFormat::rgba8) {

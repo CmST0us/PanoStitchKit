@@ -50,8 +50,12 @@ Status convertRgaDmaBuf(const DmaBufImage& source,const DmaBufImage& destination
         return wrapbuffer_fd(f.fd,int(f.width),int(f.height),format(f.format),int(stride),int(f.storage_height));
     };
     auto src=wrap(source),dst=wrap(destination);
+    // The colour-space field belongs to the **destination** channel; writing it on
+    // the source is silently ignored and the conversion falls back to BT.601.
+    // Fixed 2026-09-12 (ROADMAP D-6) together with the new provider — the two
+    // paths must agree, and the end-to-end digest changes as a result.
     if(source.format!=DmaBufPixelFormat::rgba8 && destination.format==DmaBufPixelFormat::rgba8)
-        src.color_space_mode=IM_YUV_TO_RGB_BT709_LIMIT;
+        dst.color_space_mode=IM_YUV_TO_RGB_BT709_LIMIT;
     if(source.format==DmaBufPixelFormat::rgba8 && destination.format!=DmaBufPixelFormat::rgba8)
         dst.color_space_mode=IM_RGB_TO_YUV_BT709_LIMIT;
     auto result=improcess(src,dst,{}, {},{}, {}, IM_SYNC);

@@ -37,9 +37,10 @@ ColorSpec::Matrix rgaActualMatrix(const ImageOperationRequest& request) noexcept
     const bool sourceYuv = isYuv(request.source);
     const bool destinationYuv = isYuv(request.destination);
     if (sourceYuv && !destinationYuv) {
-        // **YUV→RGB：BT.601。** 色彩空间值写在源通道上被忽略，回落到 RGA 的
-        // 默认。实测数据在 `rga_im2d.cpp` 里那段注释。
-        return ColorSpec::Matrix::bt601;
+        // **YUV→RGB：BT.709**（2026-09-12 起）。色彩空间值此前写在源通道上被忽略、
+        // 回落到 BT.601；D-6 改正之后它写在目的通道上，真的生效。实测数据在
+        // `rga_im2d.cpp` 里那段注释。
+        return ColorSpec::Matrix::bt709;
     }
     if (!sourceYuv && destinationYuv) {
         // RGB→YUV：legacy 把值放在了目的通道上，生效，确实是 BT.709。
@@ -71,8 +72,10 @@ bool RgaImageProcessing::supports(const ImageOperationRequest& request) const {
         !isSupportedFormat(request.destination)) {
         return false;
     }
-    // **声明的矩阵与实际会用的那个必须相符。** 见 `rgaMatrixAgrees` 的抬头：
-    // 此前这里会接受一份写着 bt709 的 YUV→RGB 请求，然后交出 BT.601 的像素。
+    // **声明的矩阵与实际会用的那个必须相符。** 见 `rgaMatrixAgrees` 的抬头。
+    // D-6 改正之后两个方向都是 BT.709，所以这条检查现在很少拦住什么——留着是因为
+    // 它拦的是"声明与实际不符"，而不是"某个具体的矩阵"：下一次有人改那两行时，
+    // 声明会跟着一起变还是落后，全靠它。
     if (!rgaMatrixAgrees(request)) return false;
     // copy 不改格式也不改尺寸；改了就不是 copy 了。
     if (request.operation == ImageOperation::copy) {
