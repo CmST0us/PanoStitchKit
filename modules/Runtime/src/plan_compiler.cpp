@@ -262,9 +262,18 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
                 .with("targetDomain", std::string{to.domain.name()})
                 .with("reason", edge.value().reason);
         }
-        transfers.push_back(PlannedTransfer{from.stage, to.stage,
-                                            edge.value().kind,
-                                            edge.value().estimatedBytes});
+        // **一条边上搬的是上一步的全部输出，不是一张。** 协商只问"这种面能不能
+        // 从这个域到那个域、一张要多少字节"——张数是计划的知识。PanoRect 是双
+        // MRT，所以这条边原先记的是真实字节数的一半；预算偏小不会报错，只会让
+        // 一条其实超预算的计划通过。
+        //
+        // 按"全部输出都要过去"算，是因为执行器就是这么做的：下一步的绑定递过来
+        // 几张，它就搬几张。少算比多算危险——多算只是让预算更保守。
+        const std::uint64_t outputs =
+            from.outputCount == 0U ? 1U : from.outputCount;
+        transfers.push_back(PlannedTransfer{
+            from.stage, to.stage, edge.value().kind,
+            edge.value().estimatedBytes * outputs});
     }
 
     // 第四步：优化物理图。v1 不做重排或融合，只保证顺序稳定。

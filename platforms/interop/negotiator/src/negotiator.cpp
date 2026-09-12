@@ -4,42 +4,16 @@
 #include <utility>
 
 namespace pano::interop {
-namespace {
-
-std::size_t bytesPerPixel(const ImageDescriptor& image) {
-    std::size_t channels = 0;
-    switch (image.channels) {
-        case ChannelOrder::r: channels = 1; break;
-        case ChannelOrder::rg: channels = 2; break;
-        case ChannelOrder::rgb: channels = 3; break;
-        case ChannelOrder::rgba:
-        case ChannelOrder::bgra: channels = 4; break;
-        case ChannelOrder::yuv420SemiPlanar:
-            // 半平面：亮度 W×H 加色度 W×(H/2)，等效每像素 1.5 个样本。
-            // 按 4 通道算会把一次传输的预算高估 2.7 倍。
-            channels = 0;
-            break;
-    }
-    std::size_t perSample = 1;
-    switch (image.sample) {
-        case SampleType::unorm8: perSample = 1; break;
-        case SampleType::unorm16:
-        case SampleType::float16: perSample = 2; break;
-        case SampleType::float32: perSample = 4; break;
-    }
-    if (channels == 0) {
-        // yuv420SemiPlanar：3 个样本 / 2 个像素。
-        return perSample * 3U / 2U;
-    }
-    return channels * perSample;
-}
-
-}  // namespace
 
 std::uint64_t DomainInterop::hostTransferBytes(
     const ImageDescriptor& image) const {
-    return static_cast<std::uint64_t>(image.width) * image.height *
-        bytesPerPixel(image);
+    // 字节数只有一处算法：`pano::imageByteSize`（Contracts），见那里的抬头。
+    //
+    // 这里原来自己算一遍，而那一份对 **NV12** 是错的：它按"每像素几个样本"算，
+    // 半平面走 `perSample * 3 / 2`——P010（perSample=2）得 3 是对的，NV12
+    // （perSample=1）整除成 1，少算三分之一。板子那条产品路径的出口正是 NV12，
+    // 所以那条边的预算一直偏小；预算偏小不会报错，只会让一条其实超预算的计划通过。
+    return imageByteSize(image);
 }
 
 Status Negotiator::add(std::shared_ptr<DomainInterop> adapter) {
