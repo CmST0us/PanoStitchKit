@@ -17,6 +17,7 @@
 // 某个 stage 采到别人的表。
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 
@@ -25,6 +26,7 @@
 #include "pano/contracts/warp_mesh.hpp"
 #include "pano/core/result.hpp"
 #include "pano/platforms/gles/context.hpp"
+#include "pano/platforms/gles/gl_api.hpp"
 #include "pano/platforms/gles/mesh_slot.hpp"
 #include "pano/platforms/gles/resource_cache.hpp"
 
@@ -42,6 +44,61 @@ struct CylinderOptions {
 
     Status validate() const;
 };
+
+// Cylinder 一次派发要绑定的全部 GL 对象。
+//
+// 它存在的理由与 `PanoRectBindings` 逐字相同：`ComputeProviding` 那条路径上每一
+// 样东西都已经是 GL 对象——两眼与 seam 是纹理、七张逐列补偿表本来就是一行高的
+// float32 纹理、网格 UV 在缓冲里、输出是调用方写租约对应的纹理。让它再走一遍
+// "主机字节 → 上传 → 缓存槽位"就是每帧白跑七次上传，渲染完还要再拷一次。
+//
+// **纹理编号的顺序就是着色器的顺序。** 中间少一张会让后面每一张都错位，而错位
+// 不报错，只会让某个 stage 采到别人的表——所以字段按绑定顺序排。
+struct CylinderBindings {
+    GlUint slaveTexture = 0;
+    GlUint masterTexture = 0;
+    GlUint seamTexture = 0;
+    GlUint factor00 = 0;
+    GlUint factor01 = 0;
+    GlUint alpha = 0;
+    GlUint edgeFactor00 = 0;
+    GlUint edgeFactor01 = 0;
+    GlUint edgeAlpha = 0;
+    // 渲染目标：一张 RGBA16Float 纹理。
+    GlUint target = 0;
+    // **由调用方持有并复用**，理由同 `PanoRectBindings::framebuffer`。
+    GlUint framebuffer = 0;
+
+    Status validate() const;
+};
+
+// 补偿表的那几个标量。
+//
+// 走 `ColumnCompensationView` 时它们从那份视图里读；走设备纹理时表已经在 GPU
+// 上了，宽度只有调用方知道（它手里有那几张纹理的描述符）。所以这条路上必须
+// 显式传——**着色器按这几个宽度手工插值**，错一个就是整条接缝偏色。
+struct CylinderCompensationScalars {
+    std::int32_t extAlphaHeight = 0;
+    std::int32_t edgeExtAlphaHeight = 0;
+    std::size_t factorWidth = 0;
+    std::size_t alphaWidth = 0;
+    std::size_t edgeFactorWidth = 0;
+    std::size_t edgeAlphaWidth = 0;
+
+    Status validate() const;
+};
+
+// 把已经在设备上的资源直接渲染到指定目标。
+//
+// 网格由调用方的 `meshSlot` 负责（`bindDeviceUv` 或 `upload` 都行，**但必须带
+// model UV**——柱面的顶点着色器取 attribute 3），本函数只读它的 `indexCount()`。
+// `encodeCylinder` 是它的便利包装：从缓存取/上传出同一组对象再调这里——两条路
+// 走同一段编码逻辑，所以不会分叉。
+Status encodeCylinderInto(GlesContext& context, GlesMeshSlot& meshSlot,
+                          const CylinderBindings& bindings,
+                          const CylinderOptions& options,
+                          const CylinderCompensationScalars& scalars,
+                          std::size_t outputWidth, std::size_t outputHeight);
 
 // 光栅化到缓存里的 RGBA16Float 纹理，返回它。调用方负责读回。
 //

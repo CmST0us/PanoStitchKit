@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "pano/platforms/gles/fence.hpp"
+#include "pano/platforms/gles/kernels/cylinder.hpp"
 #include "pano/platforms/gles/kernels/pano_rect.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
@@ -42,11 +43,25 @@ bool isMask(const ImageDescriptor& descriptor) {
 
 bool Studio1211GlesCompute::supports(const ComputeRequest& request) const {
     if (!request.output.valid()) return false;
-    if (request.kernel != kPanoRectKernel) return false;
-    return request.imageInputCount == 4U && request.bufferInputCount == 2U &&
-        request.outputCount == 2U &&
-        request.parameterBytes == sizeof(PanoRectKernelParameters) &&
-        isBgra8(request.output);
+    if (request.kernel == kPanoRectKernel) {
+        return request.imageInputCount == 4U && request.bufferInputCount == 2U &&
+            request.outputCount == 2U &&
+            request.parameterBytes == sizeof(PanoRectKernelParameters) &&
+            isBgra8(request.output);
+    }
+    if (request.kernel == kCylinderCpstKernel) {
+        // 三张图 + 七张逐列补偿表，两块网格 texcoord 缓冲，出一张 RGBA16Float。
+        // 与 Metal 那一侧逐条相同的判据——三边不一致就等于同一个契约有三种解释。
+        return request.imageInputCount == 10U && request.bufferInputCount == 2U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(CylinderCpstKernelParameters) &&
+            isRgba16Float(request.output);
+    }
+    // **不认 `studio1211.cylinder`（colorAdjust=0）。** GLES 这条着色器与 Metal
+    // 那条一样，**总是**应用 CPST（七张查表纹理），所以那条分支在这里没有对应
+    // 实现。如实拒绝，而不是拿 CPST 那条顶上——顶上去不会报错，只会让没要求
+    // 颜色补偿的那条路多挨一次补偿。
+    return false;
 }
 
 Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
@@ -82,6 +97,19 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
                              "输出写租约无效或不在 GLES 资源域上");
         }
     }
+    if (Status current = context_->makeCurrent(); !current) {
+        return std::move(current).error();
+    }
+    if (request.kernel == kCylinderCpstKernel) {
+        return submitCylinderCpst(request, images, buffers, parameters, outputs);
+    }
+    return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     if (!isRgba16Float(images[0].descriptor()) ||
         !isRgba16Float(images[1].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
@@ -117,35 +145,15 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
         }
     }
 
-    if (Status current = context_->makeCurrent(); !current) {
-        return std::move(current).error();
-    }
-
-    // 拓扑只由网格尺寸决定，尺寸没变就不重新生成。每帧重建一次 8K 网格的顶点
-    // 与索引是白付的 CPU 与带宽。
-    if (params.meshWidth != topologyWidth_ ||
-        params.meshHeight != topologyHeight_ || positions_.empty()) {
-        auto grid = buildPanoRectCpuGrid(params.meshWidth, params.meshHeight);
-        if (!grid) return std::move(grid).error();
-        positions_ = std::move(grid).value().vertices;
-        indices_ = grid.value().indices;
-        topologyWidth_ = params.meshWidth;
-        topologyHeight_ = params.meshHeight;
-        ++topologyBuilds_;
-    }
-
-    platforms::gles::GlesMeshSlot::MeshTopology topology;
-    topology.width = params.meshWidth;
-    topology.height = params.meshHeight;
-    topology.positions = {reinterpret_cast<const float*>(positions_.data()),
-                          positions_.size() * 4U};
-    topology.indices = indices_;
+    auto meshTopology = topology(params.meshWidth, params.meshHeight);
+    if (!meshTopology) return std::move(meshTopology).error();
 
     auto masterUv = pool_->bufferFor(buffers[0].lease().descriptor());
     if (!masterUv) return std::move(masterUv).error();
     auto slaveUv = pool_->bufferFor(buffers[1].lease().descriptor());
     if (!slaveUv) return std::move(slaveUv).error();
-    if (Status ok = meshSlot_.bindDeviceUv(topology, /*withModelUv=*/false,
+    if (Status ok = meshSlot_.bindDeviceUv(meshTopology.value(),
+                                           /*withModelUv=*/false,
                                            masterUv.value(), slaveUv.value());
         !ok) {
         return std::move(ok).error();
@@ -217,6 +225,194 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
         published.push_back(std::move(lease).value());
     }
     ++dispatches_;
+    return published;
+}
+
+
+Status Studio1211GlesCompute::ensureTopology(std::uint32_t meshWidth,
+                                            std::uint32_t meshHeight) {
+    // 拓扑只由网格尺寸决定，尺寸没变就不重新生成。每帧重建一次 8K 网格的顶点
+    // 与索引是白付的 CPU 与带宽。
+    if (meshWidth == topologyWidth_ && meshHeight == topologyHeight_ &&
+        !positions_.empty()) {
+        return success();
+    }
+    auto grid = buildPanoRectCpuGrid(meshWidth, meshHeight);
+    if (!grid) return std::move(grid).error();
+    positions_ = std::move(grid).value().vertices;
+    indices_ = grid.value().indices;
+    topologyWidth_ = meshWidth;
+    topologyHeight_ = meshHeight;
+    ++topologyBuilds_;
+    return success();
+}
+
+Result<platforms::gles::GlesMeshSlot::MeshTopology>
+Studio1211GlesCompute::topology(std::uint32_t meshWidth,
+                                std::uint32_t meshHeight) {
+    if (Status ok = ensureTopology(meshWidth, meshHeight); !ok) {
+        return std::move(ok).error();
+    }
+    platforms::gles::GlesMeshSlot::MeshTopology value;
+    value.width = meshWidth;
+    value.height = meshHeight;
+    value.positions = {reinterpret_cast<const float*>(positions_.data()),
+                       positions_.size() * 4U};
+    value.indices = indices_;
+    return value;
+}
+
+Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    // 顺序：slave 原图、master 原图、AI seam，然后七张逐列补偿表。
+    // **与 PanoRect 相反**——柱面 framebuffer 顶部用 slave/Camera01。
+    if (!isRgba16Float(images[0].descriptor()) ||
+        !isRgba16Float(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的两眼原图必须是 RGBA16Float");
+    }
+    if (!isBgra8(images[2].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Cylinder 的 seam 输入必须是 BGRA8");
+    }
+    // 七张表：一行高的 float32。四通道的三个分量装 Y/Cr/Cb，两通道的装
+    // master/slave 两路——与 host 和 Metal 两侧逐条相同的判据。
+    const bool wide[7] = {true, true, false, false, true, true, false};
+    for (unsigned table = 0; table < 7U; ++table) {
+        const ImageDescriptor& descriptor = images[3U + table].descriptor();
+        if (descriptor.height != 1U || descriptor.width == 0U ||
+            descriptor.sample != SampleType::float32 ||
+            descriptor.bitsPerSample != 32) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "逐列补偿表必须是一行高的 float32");
+        }
+        const ChannelOrder expected =
+            wide[table] ? ChannelOrder::rgba : ChannelOrder::rg;
+        if (descriptor.channels != expected) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "逐列补偿表的通道数与它承载的分量数不符");
+        }
+    }
+
+    CylinderCpstKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.outputWidth != request.output.width ||
+        params.outputHeight != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的输出尺寸与请求的输出描述不一致");
+    }
+    if (params.meshWidth == 0U || params.meshHeight == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "参数块里的网格尺寸不能为零");
+    }
+    // **因子表的宽度必须等于 seam 的宽度。** 着色器把因子的列索引直接当 seam
+    // 的列索引用；错位不报错，只会让接缝处颜色整体偏移。
+    if (images[3].descriptor().width != images[2].descriptor().width) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "CPST 因子表的宽度必须等于 seam 宽度");
+    }
+    if (params.cpstSourceHeight <= 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "CPST 的源图高度必须为正");
+    }
+    // **GLES 这条链没有纹理缩放的产品用途。** host 那侧只接 1，Metal 那侧把它
+    // 传给着色器。这里与 host 取同一条：产品就是 1，接别的值就得发明一个产品
+    // 没有的行为——而三个后端对同一个参数给出三种答案，本身就是最难查的那类
+    // 分歧（计划编译看不到参数字节，选谁全凭注册顺序）。
+    if (params.textureScale != 1.0F) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "GLES 的柱面实现只接 textureScale == 1");
+    }
+
+    const std::size_t meshPoints =
+        static_cast<std::size_t>(params.meshWidth) * params.meshHeight;
+    for (const BufferSurface& buffer : buffers) {
+        if (buffer.descriptor().elementStride != sizeof(PanoMeshTexCoord)) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素跨度与 PanoMeshTexCoord 不符");
+        }
+        if (buffer.descriptor().elementCount() != meshPoints) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "网格缓冲的元素数与网格尺寸不符");
+        }
+    }
+
+    auto meshTopology = topology(params.meshWidth, params.meshHeight);
+    if (!meshTopology) return std::move(meshTopology).error();
+
+    auto masterUv = pool_->bufferFor(buffers[0].lease().descriptor());
+    if (!masterUv) return std::move(masterUv).error();
+    auto slaveUv = pool_->bufferFor(buffers[1].lease().descriptor());
+    if (!slaveUv) return std::move(slaveUv).error();
+    // **必须带 model UV**：柱面的顶点着色器取 attribute 3。PanoRect 那条不取，
+    // 所以这两条路在同一个槽上会各自重建 VAO——`bindDeviceUv` 把"需求变了"也
+    // 算作重建判据，正是为了这一点。
+    if (Status ok = meshSlot_.bindDeviceUv(meshTopology.value(),
+                                           /*withModelUv=*/true,
+                                           masterUv.value(), slaveUv.value());
+        !ok) {
+        return std::move(ok).error();
+    }
+
+    const auto texture = [&](const ImageSurface& surface) {
+        return pool_->textureFor(surface.lease().descriptor());
+    };
+    platforms::gles::kernels::CylinderBindings bindings;
+    // **这七张表本来就是 GL 纹理。** 这正是 `CylinderBindings` 存在的理由：
+    // 走 `encodeCylinder` 的便利入口会让它们从主机字节再上传一遍。
+    platforms::gles::GlUint* const slots[10] = {
+        &bindings.slaveTexture, &bindings.masterTexture, &bindings.seamTexture,
+        &bindings.factor00,     &bindings.factor01,      &bindings.alpha,
+        &bindings.edgeFactor00, &bindings.edgeFactor01,  &bindings.edgeAlpha,
+        nullptr};
+    for (unsigned index = 0; index < 9U; ++index) {
+        auto handle = texture(images[index]);
+        if (!handle) return std::move(handle).error();
+        *slots[index] = handle.value();
+    }
+    // 第十张是 mean_gray（着色器里明确 `(void)` 掉了），GLES 的绑定表里没有它
+    // ——Metal 那侧要占一个编号，这里不占。数量校验仍然要求十张进来：契约由
+    // `ComputeRequest` 定，两个后端必须收同一组输入。
+    auto target = pool_->textureFor(outputs[0].descriptor());
+    if (!target) return std::move(target).error();
+    bindings.target = target.value();
+    auto framebuffer = cache_.framebuffer("studio1211.cylinder_cpst.render");
+    if (!framebuffer) return std::move(framebuffer).error();
+    bindings.framebuffer = framebuffer.value();
+
+    platforms::gles::kernels::CylinderOptions options;
+    options.stitchWidth = params.stitchWidth;
+    options.textureScale = params.textureScale;
+    options.sourceHeight = static_cast<float>(params.cpstSourceHeight);
+
+    platforms::gles::kernels::CylinderCompensationScalars scalars;
+    scalars.extAlphaHeight = params.extAlphaHeight;
+    scalars.edgeExtAlphaHeight = params.edgeExtAlphaHeight;
+    // 宽度从**纹理的描述符**读，不从参数块读：表已经在 GPU 上了，它们的宽度
+    // 是那几张面的事实。参数块里再写一遍就是给同一件事留两份可以分叉的事实。
+    scalars.factorWidth = images[3].descriptor().width;
+    scalars.alphaWidth = images[5].descriptor().width;
+    scalars.edgeFactorWidth = images[6].descriptor().width;
+    scalars.edgeAlphaWidth = images[8].descriptor().width;
+
+    if (Status ok = platforms::gles::kernels::encodeCylinderInto(
+            *context_, meshSlot_, bindings, options, scalars, params.outputWidth,
+            params.outputHeight);
+        !ok) {
+        return std::move(ok).error();
+    }
+
+    // 与 PanoRect 那一侧同理：发布**真的**完成信号。
+    auto completion =
+        platforms::gles::publishFence(context_->api(), context_->display());
+    if (!completion) return std::move(completion).error();
+    auto lease = std::move(outputs[0]).publish(completion.value());
+    if (!lease) return std::move(lease).error();
+    ++dispatches_;
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
     return published;
 }
 

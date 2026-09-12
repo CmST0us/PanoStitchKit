@@ -156,6 +156,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.studio1211.gles_compute PROPERTIES
         TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
 
+    add_executable(pano_test_recipe_gles_cylinder
+        tests/test_gles_cylinder_compute.cpp)
+    target_link_libraries(pano_test_recipe_gles_cylinder
+        PRIVATE Pano::RecipeStudio1211Gles Pano::HostProvider)
+    set_target_properties(pano_test_recipe_gles_cylinder PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.gles_cylinder
+        COMMAND pano_test_recipe_gles_cylinder)
+    set_tests_properties(recipe.studio1211.gles_cylinder PROPERTIES
+        TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
+
     add_executable(pano_test_recipe_metal_cylinder
         tests/test_metal_cylinder_compute.cpp)
     target_link_libraries(pano_test_recipe_metal_cylinder
