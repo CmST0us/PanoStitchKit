@@ -43,6 +43,26 @@ ImageDescriptor makeRgba16Float(std::size_t width, std::size_t height) {
 
 // 模型的固定输入张量。**尺寸来自模型，不是配置**——这一步不缩放，
 // 降采样才是缩放的地方。
+// 硬件解码器交出来的那种面。`bitsPerSample` 是 **10**，不是 16：`ImageDescriptor`
+// 的注释写着「unorm16 容器里的 10 bit 样本记 10」——容器宽度由 `sample` 说，
+// 这一项说的是有效位深。`AppleVideoEncoding::isHostP010` 也是 10。
+ImageDescriptor makeP010(std::size_t width, std::size_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = static_cast<std::uint32_t>(width);
+    descriptor.height = static_cast<std::uint32_t>(height);
+    descriptor.sample = SampleType::unorm16;
+    descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+    descriptor.bitsPerSample = 10;
+    descriptor.validRegion = Rect{0, 0, descriptor.width, descriptor.height};
+    descriptor.color.primaries = ColorSpec::Primaries::bt709;
+    descriptor.color.transfer = ColorSpec::Transfer::bt709;
+    descriptor.color.matrix = ColorSpec::Matrix::bt709;
+    // **video range**，不是 full：P010 的 Y 在 [64,940]。写成 full 会让转换把
+    // 黑位当成 0，整幅偏亮。
+    descriptor.color.range = ColorSpec::Range::limited;
+    return descriptor;
+}
+
 ImageDescriptor makeModelInput() {
     ImageDescriptor descriptor;
     descriptor.width = static_cast<std::uint32_t>(kAiFlowInputWidth);
@@ -109,15 +129,39 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
         decode.stage = kOq101DecodeStage;
         decode.name = "OQ101 decode";
         decode.capability = capabilities::videoDecoding;
-        // 解码交出的是**一只眼**。两路各有自己的解码器（会话按相机号开），所以
-        // 这里是 1 而不是 2——写成 2 会让预算按两倍算，而它算的是同一块面两次。
-        decode.output = makeRgba16Float(configuration.inputWidth,
-                                        configuration.inputHeight);
+        // 解码交出的是**一只眼的 P010**。两路各有自己的解码器（会话按相机号开），
+        // 所以 outputCount 是 1 而不是 2——写成 2 会让预算按两倍算，而它算的是
+        // 同一块面两次。
+        //
+        // **格式是 P010 而不是 RGBA16Float**：硬件解码器交出来的就是它
+        // （`AppleVideoDecoding` 与 `MppVideoDecoding` 都是）。写成 RGBA16Float
+        // 会让这个描述符与解码器实际宣告的格式不符，而计划里那个描述符是下游
+        // 唯一能核对的东西。
+        decode.output = makeP010(configuration.inputWidth,
+                                 configuration.inputHeight);
         decode.outputCount = 1;
         // **没有探针。** 编解码 stage 由会话按已冻结的计划开出来，它们的输入是
         // 字节流而不是本帧的观测，所以这条链里根本没有"绑定"可言
         // （见 `StageExecutor` 里跳过它们的那一段）。
         graph.stages.push_back(std::move(decode));
+
+        StageRequirement convert;
+        convert.stage = kOq101P010DecodeStage;
+        convert.name = "OQ101 P010 → RGBA16Float";
+        convert.capability = capabilities::computeProviding;
+        convert.output = makeRgba16Float(configuration.inputWidth,
+                                         configuration.inputHeight);
+        // 一次两只眼。分两次派发也行，但那样这一步的输出就不是"一对眼睛"，
+        // 下游要自己把两次结果配起来。
+        convert.outputCount = 2;
+        ComputeRequest convertProbe;
+        convertProbe.kernel = kP010DecodeKernel;
+        convertProbe.imageInputCount = 2;
+        convertProbe.bufferInputCount = 0;
+        convertProbe.parameterBytes = sizeof(P010DecodeKernelParameters);
+        convert.computeProbe = convertProbe;
+        convert.requiresAcceleration = requireAcceleration;
+        graph.stages.push_back(std::move(convert));
     }
 
     StageRequirement panoRect;
@@ -244,13 +288,30 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     graph.stages.push_back(std::move(cylinder));
 
     if (options.transcode) {
+        StageRequirement pack;
+        pack.stage = kOq101P010EncodeStage;
+        pack.name = "OQ101 RGBA16Float → P010";
+        pack.capability = capabilities::computeProviding;
+        pack.output = makeP010(configuration.outputWidth,
+                               configuration.outputHeight);
+        pack.outputCount = 1;
+        ComputeRequest packProbe;
+        packProbe.kernel = kP010EncodeKernel;
+        packProbe.imageInputCount = 1;
+        packProbe.bufferInputCount = 0;
+        packProbe.parameterBytes = sizeof(P010EncodeKernelParameters);
+        pack.computeProbe = packProbe;
+        pack.requiresAcceleration = requireAcceleration;
+        graph.stages.push_back(std::move(pack));
+
         StageRequirement encode;
         encode.stage = kOq101EncodeStage;
         encode.name = "OQ101 encode";
         encode.capability = capabilities::videoEncoding;
-        // 编码吃的是 Cylinder 交出来的那张全景，所以描述符与它相同。
-        encode.output = makeRgba16Float(configuration.outputWidth,
-                                        configuration.outputHeight);
+        // 编码吃的是上一步打包出来的 P010。**不是 Cylinder 那张 RGBA16Float**：
+        // 硬件编码器只收 P010，而这一步声明的描述符正是 `openEncoder` 要核对的。
+        encode.output = makeP010(configuration.outputWidth,
+                                 configuration.outputHeight);
         encode.outputCount = 1;
         graph.stages.push_back(std::move(encode));
     }

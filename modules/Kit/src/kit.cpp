@@ -89,6 +89,17 @@ Result<std::optional<EncodedSample>> PanoramaSession::tryReceiveSample() {
         return makeError(domain::kit, ErrorCode::notReady,
                          "还没有开编码器");
     }
+    // `finish()` 排空时取出来的那些先交出去，**按产出顺序**。
+    if (!finishedSamples_.empty()) {
+        EncodedSample sample = std::move(finishedSamples_.front());
+        finishedSamples_.pop_front();
+        return std::optional<EncodedSample>{std::move(sample)};
+    }
+    return receiveSampleFromEncoder();
+}
+
+Result<std::optional<EncodedSample>>
+PanoramaSession::receiveSampleFromEncoder() {
 
     // 先看编码器手里有没有攒好的。**不要每次都先塞一帧**：那会让重排序窗口
     // 无界增长，而背压就成了谎话。
@@ -177,7 +188,20 @@ Status PanoramaSession::submit(CameraID camera, EncodedSample sample) {
                          "解码器满载，等 credit 后重试");
     }
 
-    // 把这一路已经解出来的帧喂进配对器。
+    return pumpDecoder(camera);
+}
+
+// 把这一路已经解出来的帧喂进配对器。
+//
+// 它从 `submit(camera, sample)` 里抽出来，因为 **`finish()` 也要用**：解码器的
+// 重排序窗口里还压着最后几帧，不 drain 再 pump 就 `endOfStream()`，那几帧永远
+// 不会变成观测。而丢帧不报错——文件是合法的，只是短了。
+Status PanoramaSession::pumpDecoder(CameraID camera) {
+    const auto found = decoders_.find(camera);
+    if (found == decoders_.end()) {
+        return makeError(domain::kit, ErrorCode::notReady,
+                         "这一路相机还没有开解码器");
+    }
     for (;;) {
         DecodedPicture picture;
         auto received = found->second->receive(&picture);
@@ -269,6 +293,12 @@ Result<std::optional<FrameResult>> PanoramaSession::tryReceive() {
         return makeError(domain::kit, ErrorCode::invalidArgument,
                          "这个计划以编码结束；请取编码样本");
     }
+    // `finish()` 排空时跑出来的那些先交出去，按产出顺序。
+    if (!finishedFrames_.empty()) {
+        FrameResult frame = std::move(finishedFrames_.front());
+        finishedFrames_.pop_front();
+        return std::optional<FrameResult>{std::move(frame)};
+    }
     return runFrame();
 }
 
@@ -315,6 +345,13 @@ Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
 }
 
 Status PanoramaSession::finish() {
+    // **先把解码器排空。** 它们的重排序窗口里还压着最后几帧；不 drain 就
+    // `endOfStream()`，那几帧永远不会变成观测。这一步必须在 `beginDrain()`
+    // 之前——之后再提交观测会被协调器如实拒绝。
+    for (auto& entry : decoders_) {
+        if (Status drained = entry.second->drain(); !drained) return drained;
+        if (Status pumped = pumpDecoder(entry.first); !pumped) return pumped;
+    }
     // 输入结束后先确认两路都排空且没有缺眼，再进入排空。
     Status ended = joiner_.endOfStream();
     if (!ended) {
@@ -339,9 +376,13 @@ Status PanoramaSession::finish() {
             // 如实报告。
             std::size_t budget = ready_.size() + 16U;
             while (!ready_.empty() || pendingPicture_.has_value()) {
-                auto sample = tryReceiveSample();
+                auto sample = receiveSampleFromEncoder();
                 if (!sample) return Status{std::move(sample).error()};
-                if (sample.value()) continue;
+                if (sample.value()) {
+                    // **留下它。** 丢掉就是丢帧，而丢帧不报错。
+                    finishedSamples_.push_back(std::move(*sample.value()));
+                    continue;
+                }
                 if (budget-- == 0U) {
                     return makeError(domain::kit, ErrorCode::notReady,
                                      "编码器始终不接收剩下的帧，排空无法完成");
@@ -351,18 +392,22 @@ Status PanoramaSession::finish() {
                 return drainedEncoder;
             }
             encoderDrained_ = true;
-            // 排空之后把重排序窗口里剩下的样本取干净。
+            // 排空之后把重排序窗口里剩下的样本取干净——同样**留下**。
             while (true) {
-                auto sample = tryReceiveSample();
+                auto sample = receiveSampleFromEncoder();
                 if (!sample) return Status{std::move(sample).error()};
                 if (!sample.value()) break;
+                finishedSamples_.push_back(std::move(*sample.value()));
             }
         }
     } else {
         while (!ready_.empty() || pendingPicture_.has_value()) {
-            auto received = tryReceive();
+            auto received = runFrame();
             if (!received) return Status{std::move(received).error()};
             if (!received.value()) break;
+            // **留下它。** `endOfStream()` 之后配对器才配出来的那一帧只在这里
+            // 出现过一次；丢掉它，成片就少最后一帧，而文件仍然合法。
+            finishedFrames_.push_back(std::move(*received.value()));
         }
     }
     Status drained = services_.drainAll();
