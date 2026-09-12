@@ -362,19 +362,23 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     platforms::gles::kernels::CylinderBindings bindings;
     // **这七张表本来就是 GL 纹理。** 这正是 `CylinderBindings` 存在的理由：
     // 走 `encodeCylinder` 的便利入口会让它们从主机字节再上传一遍。
+    //
+    // **`nullptr` 那一格是 mean_gray（images[6]）。** 它在契约里占一个输入位
+    // （Metal 那侧也占一个纹理编号，着色器里明确 `(void)` 掉了），但 GLES 这条
+    // 着色器的绑定表里没有它。表里少一格而下面按下标走，后面每一张都会错位一位
+    // ——而错位不报错：第一版把 meanGray 绑成了 edgeFactor00、把 edgeAlpha 整个
+    // 丢掉，板子上表现为 32768 个半字里 7166 个不同（边缘补偿那一片）。
     platforms::gles::GlUint* const slots[10] = {
         &bindings.slaveTexture, &bindings.masterTexture, &bindings.seamTexture,
         &bindings.factor00,     &bindings.factor01,      &bindings.alpha,
-        &bindings.edgeFactor00, &bindings.edgeFactor01,  &bindings.edgeAlpha,
-        nullptr};
-    for (unsigned index = 0; index < 9U; ++index) {
+        nullptr,                &bindings.edgeFactor00,  &bindings.edgeFactor01,
+        &bindings.edgeAlpha};
+    for (unsigned index = 0; index < 10U; ++index) {
+        if (slots[index] == nullptr) continue;
         auto handle = texture(images[index]);
         if (!handle) return std::move(handle).error();
         *slots[index] = handle.value();
     }
-    // 第十张是 mean_gray（着色器里明确 `(void)` 掉了），GLES 的绑定表里没有它
-    // ——Metal 那侧要占一个编号，这里不占。数量校验仍然要求十张进来：契约由
-    // `ComputeRequest` 定，两个后端必须收同一组输入。
     auto target = pool_->textureFor(outputs[0].descriptor());
     if (!target) return std::move(target).error();
     bindings.target = target.value();
@@ -392,10 +396,12 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     scalars.edgeExtAlphaHeight = params.edgeExtAlphaHeight;
     // 宽度从**纹理的描述符**读，不从参数块读：表已经在 GPU 上了，它们的宽度
     // 是那几张面的事实。参数块里再写一遍就是给同一件事留两份可以分叉的事实。
+    // 下标与上面那张绑定表**同一套**：3=factor00、5=alpha、7=edgeFactor00、
+    // 9=edgeAlpha（6 是 mean_gray）。这四个宽度错一个就是整片偏色。
     scalars.factorWidth = images[3].descriptor().width;
     scalars.alphaWidth = images[5].descriptor().width;
-    scalars.edgeFactorWidth = images[6].descriptor().width;
-    scalars.edgeAlphaWidth = images[8].descriptor().width;
+    scalars.edgeFactorWidth = images[7].descriptor().width;
+    scalars.edgeAlphaWidth = images[9].descriptor().width;
 
     if (Status ok = platforms::gles::kernels::encodeCylinderInto(
             *context_, meshSlot_, bindings, options, scalars, params.outputWidth,
