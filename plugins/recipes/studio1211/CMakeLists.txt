@@ -83,7 +83,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # GLES 后端的配方 kernel。单独一个目标，理由同下面的 Metal 版。
-add_library(pano_recipe_studio1211_gles STATIC src/gles_compute.cpp)
+add_library(pano_recipe_studio1211_gles STATIC
+    src/gles_compute.cpp
+    # 补偿统计量前置的 GLES 实现。与 kernel 适配放在同一个目标里：两者都只在
+    # 有 GLES 的机器上才装得起来。
+    src/gles_compensation_statistics.cpp)
 add_library(Pano::RecipeStudio1211Gles ALIAS pano_recipe_studio1211_gles)
 target_link_libraries(pano_recipe_studio1211_gles
     PUBLIC Pano::RecipeStudio1211 Pano::ProviderGles Pano::InteropDmaBuf)

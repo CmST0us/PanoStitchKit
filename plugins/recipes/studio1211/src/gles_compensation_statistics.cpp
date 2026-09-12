@@ -1,0 +1,148 @@
+#include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
+
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "pano/platforms/gles/kernels/ai_resample.hpp"
+#include "pano/platforms/gles/transfer.hpp"
+
+namespace pano::recipes::studio1211 {
+namespace {
+
+using platforms::gles::GlesContext;
+using platforms::gles::GlesResourceCache;
+using platforms::gles::GlUint;
+
+class GlesStatistics final : public AiCompensationStatistics {
+public:
+    explicit GlesStatistics(GlesContext& context)
+        : context_(&context), cache_(context.api()) {}
+
+    Result<platforms::host::CompensationPreparedImages> prepare(
+        const platforms::host::ImageSpan& first,
+        const platforms::host::ImageSpan& second, std::uint32_t top,
+        std::uint32_t roiHeight, std::uint32_t width,
+        std::uint32_t height) override {
+        if (Status ok = first.validate(); !ok) return std::move(ok).error();
+        if (Status ok = second.validate(); !ok) return std::move(ok).error();
+        const ImageDescriptor& a = first.descriptor;
+        const ImageDescriptor& b = second.descriptor;
+        if (a.width != b.width || a.height != b.height ||
+            a.sample != b.sample || a.channels != b.channels) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "补偿前置的两路尺寸或像素格式不一致");
+        }
+        if (a.sample != SampleType::unorm8 || !a.hasAlpha ||
+            (a.channels != ChannelOrder::rgba &&
+             a.channels != ChannelOrder::bgra)) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "补偿前置只实现了 8 bit 四通道带 alpha 的输入");
+        }
+        if (width == 0U || height == 0U || roiHeight == 0U ||
+            top >= a.height || roiHeight > a.height - top) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "补偿前置的裁剪窗口或 DSP 网格不合法");
+        }
+        if (Status ok = context_->makeCurrent(); !ok) return std::move(ok).error();
+
+        platforms::host::CompensationPreparedImages result;
+        ImageDescriptor target = a;
+        target.width = width;
+        target.height = height;
+        target.validRegion = Rect{};
+        const platforms::host::ImageSpan inputs[] = {first, second};
+        for (unsigned eye = 0; eye < 2U; ++eye) {
+            const std::string prefix =
+                "studio1211.compensation." + std::to_string(eye);
+            // **倒着上传**：旧实现那条的源是倒置的 warp 纹理，裁剪按
+            // `sourceFlipped=true` 采。见头文件——这里翻与不翻不是逐位等价的。
+            auto source = uploadFlipped(prefix + ".input", inputs[eye]);
+            if (!source) return std::move(source).error();
+
+            platforms::gles::kernels::ResampleOptions crop;
+            crop.filter = platforms::gles::kernels::ResampleFilter::linearHalf;
+            crop.sampling = platforms::gles::kernels::ResampleSampling::native;
+            crop.sourceFlipped = true;
+            crop.cropOffset =
+                static_cast<float>(top) / static_cast<float>(a.height);
+            crop.cropScale =
+                static_cast<float>(roiHeight) / static_cast<float>(a.height);
+            auto cropped = platforms::gles::kernels::encodeAiResample(
+                *context_, cache_, source.value(), width, height, crop,
+                prefix + ".crop");
+            if (!cropped) return std::move(cropped).error();
+
+            platforms::gles::kernels::ResampleOptions blur;
+            blur.filter =
+                platforms::gles::kernels::ResampleFilter::gaussianSigma15;
+            blur.sampling = platforms::gles::kernels::ResampleSampling::native;
+            blur.sourceFlipped = true;
+            auto blurred = platforms::gles::kernels::encodeAiResample(
+                *context_, cache_, cropped.value(), width, height, blur,
+                prefix + ".blur");
+            if (!blurred) return std::move(blurred).error();
+
+            auto croppedImage = readBack(prefix + ".crop.readback",
+                                        cropped.value(), target);
+            if (!croppedImage) return std::move(croppedImage).error();
+            auto blurredImage = readBack(prefix + ".blur.readback",
+                                        blurred.value(), target);
+            if (!blurredImage) return std::move(blurredImage).error();
+            result.cropped[eye] = std::move(croppedImage).value();
+            result.statistics[eye] = std::move(blurredImage).value();
+        }
+        return result;
+    }
+
+private:
+    Result<GlUint> uploadFlipped(const std::string& slot,
+                                 const platforms::host::ImageSpan& image) {
+        const std::uint32_t width = image.descriptor.width;
+        const std::uint32_t height = image.descriptor.height;
+        const std::size_t rowBytes = static_cast<std::size_t>(width) * 4U;
+        std::vector<std::uint8_t> flipped(rowBytes * height);
+        for (std::uint32_t row = 0; row < height; ++row) {
+            std::memcpy(flipped.data() + static_cast<std::size_t>(row) * rowBytes,
+                        image.row(height - 1U - row), rowBytes);
+        }
+        // `uploadBgra8` 会换 R/B——旧实现的 `uploadBgra8` 也换，所以纹理里两边
+        // 都是真 RGB。读回那一侧同样换回来，于是字节序一路一致。
+        return platforms::gles::uploadBgra8(context_->api(), cache_, slot,
+                                            flipped, width, height, rowBytes);
+    }
+
+    Result<platforms::host::ImageBuffer> readBack(const std::string& slot,
+                                                  GlUint texture,
+                                                  const ImageDescriptor& target) {
+        auto allocated = platforms::host::ImageBuffer::allocate(target);
+        if (!allocated) return std::move(allocated).error();
+        platforms::host::ImageBuffer image = std::move(allocated).value();
+        auto framebuffer = cache_.framebuffer(slot);
+        if (!framebuffer) return std::move(framebuffer).error();
+        // **翻两次。** 着色器按 `size.y-1-y` 写，读回时 GL 的 framebuffer 首行又
+        // 在底部；两次合起来才回到自上而下。与 `kernels::aiResample` 的便利入口
+        // 同一条理由。
+        if (Status ok = platforms::gles::readBackBgra8(
+                context_->api(), framebuffer.value(), texture, target.width,
+                target.height, true,
+                std::span<std::uint8_t>{image.pixels}, image.rowStride);
+            !ok) {
+            return std::move(ok).error();
+        }
+        return image;
+    }
+
+    GlesContext* context_;
+    GlesResourceCache cache_;
+};
+
+}  // namespace
+
+std::shared_ptr<AiCompensationStatistics> makeGlesCompensationStatistics(
+    platforms::gles::GlesContext& context) {
+    return std::make_shared<GlesStatistics>(context);
+}
+
+}  // namespace pano::recipes::studio1211

@@ -34,10 +34,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include "pano/core/identifiers.hpp"
 #include "pano/core/result.hpp"
+#include "pano/platforms/host/compensation_prepare.hpp"
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/platforms/host/photometric.hpp"
 #include "pano/recipes/studio1211/compensation_pipeline.hpp"
@@ -69,6 +71,35 @@ public:
 };
 
 // 一个片段一份。两条分析的历史都住在这里。
+// 补偿统计量的**前置**：裁剪 + 缩到 DSP 网格 + 一次 σ=1.5 高斯。
+//
+// **它是一个口，因为那次模糊是平台事实。** Apple 那条产品用 MPS（四抽头线性采样
+// 近似十一抽头核，中间落在 RGBA16Float 上），RK3588 那条用 GLSL 的 5×5 显式核。
+// 两者是**不同的滤波器**，不是同一个滤波器的不同舍入——真素材上 40% 的字节不同、
+// 最大步数 94（`sdk.gles_host_divergence` 把这一条钉着）。而这张模糊图是逐列增益
+// 求解的输入，增益按列平滑，所以差异在成片上是整幅的低频偏色：板子上与旧实现的
+// 残差（亮度 ~36 dB）主要就是它。
+//
+// 做成口而不是一个开关：**哪一份是产品，由这台机器上的 GPU 决定**，而那件事
+// `Machine::probe()` 已经回答了。写成参数块里的布尔就等于让调用方声明"我在对哪个
+// 旧实现"，那个值在计划里没有来源。
+//
+// 缩放那一步两边**逐位相同**（同一条定点规则），所以只有模糊需要分平台。
+class AiCompensationStatistics {
+public:
+    virtual ~AiCompensationStatistics() = default;
+
+    // `top` / `roiHeight` 是源图上的垂直裁剪窗口；`width` / `height` 是 DSP 网格。
+    virtual Result<platforms::host::CompensationPreparedImages> prepare(
+        const platforms::host::ImageSpan& first,
+        const platforms::host::ImageSpan& second, std::uint32_t top,
+        std::uint32_t roiHeight, std::uint32_t width, std::uint32_t height) = 0;
+};
+
+// 主机那一份：`platforms::host::prepareCompensationImages`，逐位对齐 MPS。
+// 不注入别的实现时就是它——Apple 那条产品路径要的正是这一份。
+std::shared_ptr<AiCompensationStatistics> hostCompensationStatistics();
+
 class AiCompensationDriver final : public AiCompensationAnalyzing {
 public:
     // `renderWidth` / `renderHeight` 是**对齐 warp 之后那一对**的尺寸，也就是
@@ -77,10 +108,11 @@ public:
     // `useLsc` 对应参考实现每帧传进来的 `use_lsc`：它只改边缘求解器的
     // `disableBrightnessBoost`。做成构造参数而不是每帧参数，是因为它在一个片段
     // 里不变（由片段的色彩处理选项决定），每帧传一遍就多一个可以分叉的来源。
-    static Result<AiCompensationDriver> create(std::size_t renderWidth,
-                                               std::size_t renderHeight,
-                                               bool useLsc = false,
-                                               std::int32_t precedingOverlap = 0);
+    // `statistics` 为空时用主机那一份（见 `hostCompensationStatistics`）。
+    static Result<AiCompensationDriver> create(
+        std::size_t renderWidth, std::size_t renderHeight, bool useLsc = false,
+        std::int32_t precedingOverlap = 0,
+        std::shared_ptr<AiCompensationStatistics> statistics = nullptr);
 
     Result<AiCompensationFrame> analyze(
         const platforms::host::ImageSpan& first,
@@ -99,7 +131,8 @@ private:
     AiCompensationDriver(CompensationFrameDriver ordinary,
                          EdgeInitialization edge, std::size_t renderWidth,
                          std::size_t renderHeight, std::uint32_t roiHeight,
-                         std::size_t dspWidth, std::size_t dspHeight);
+                         std::size_t dspWidth, std::size_t dspHeight,
+                         std::shared_ptr<AiCompensationStatistics> statistics);
 
     CompensationFrameDriver ordinary_;
     EdgeFrameState edgeState_;
@@ -112,6 +145,7 @@ private:
     std::size_t dspWidth_ = 0;
     std::size_t dspHeight_ = 0;
     std::size_t frames_ = 0;
+    std::shared_ptr<AiCompensationStatistics> statistics_;
 };
 
 // 片段级的持有者。**几何在第一帧才知道**：要分析的是裁出 core 之后那一对，而
@@ -120,9 +154,12 @@ private:
 // 某一帧的补偿量突变，而画面上那是一次亮度跳变，不是报错。
 class AiCompensationSession final : public AiCompensationAnalyzing {
 public:
-    explicit AiCompensationSession(bool useLsc = false,
-                                   std::int32_t precedingOverlap = 0)
-        : useLsc_(useLsc), precedingOverlap_(precedingOverlap) {}
+    explicit AiCompensationSession(
+        bool useLsc = false, std::int32_t precedingOverlap = 0,
+        std::shared_ptr<AiCompensationStatistics> statistics = nullptr)
+        : useLsc_(useLsc),
+          precedingOverlap_(precedingOverlap),
+          statistics_(std::move(statistics)) {}
 
     Result<AiCompensationFrame> analyze(
         const platforms::host::ImageSpan& first,
@@ -139,6 +176,7 @@ private:
     std::optional<AiCompensationDriver> driver_;
     bool useLsc_ = false;
     std::int32_t precedingOverlap_ = 0;
+    std::shared_ptr<AiCompensationStatistics> statistics_;
 };
 
 // 本帧的七张表从 `ai.compose` 交到 `cylinder`：同一个配方内部的一次交接。

@@ -29,7 +29,9 @@ AiCompensationDriver::AiCompensationDriver(CompensationFrameDriver ordinary,
                                           std::size_t renderHeight,
                                           std::uint32_t roiHeight,
                                           std::size_t dspWidth,
-                                          std::size_t dspHeight)
+                                          std::size_t dspHeight,
+                                          std::shared_ptr<AiCompensationStatistics>
+                                              statistics)
     : ordinary_(std::move(ordinary)),
       edgeState_(edge.state),
       edgeOptions_(std::move(edge.options)),
@@ -39,11 +41,13 @@ AiCompensationDriver::AiCompensationDriver(CompensationFrameDriver ordinary,
       renderHeight_(renderHeight),
       roiHeight_(roiHeight),
       dspWidth_(dspWidth),
-      dspHeight_(dspHeight) {}
+      dspHeight_(dspHeight),
+      statistics_(std::move(statistics)) {}
 
 Result<AiCompensationDriver> AiCompensationDriver::create(
     std::size_t renderWidth, std::size_t renderHeight, bool useLsc,
-    std::int32_t precedingOverlap) {
+    std::int32_t precedingOverlap,
+    std::shared_ptr<AiCompensationStatistics> statistics) {
     if (renderWidth == 0U || renderHeight == 0U || renderWidth > 16384U ||
         renderHeight > 16384U) {
         return invalid("AI 补偿的渲染几何不合法");
@@ -87,19 +91,45 @@ Result<AiCompensationDriver> AiCompensationDriver::create(
                        std::to_string(dspWidth) + "x" +
                        std::to_string(dspHeight) + "）");
     }
+    // 不给口时用主机那一份。**不留空指针**：analyze 里没有"没有口"这种合法状态。
+    if (statistics == nullptr) statistics = hostCompensationStatistics();
     return AiCompensationDriver{std::move(ordinary).value(),
                                 std::move(edge).value(),
                                 renderWidth,
                                 renderHeight,
                                 roi,
                                 dspWidth,
-                                dspHeight};
+                                dspHeight,
+                                std::move(statistics)};
 }
 
 void AiCompensationDriver::reset() {
     ordinary_.reset();
     edgeState_ = initialEdgeState_;
     frames_ = 0;
+}
+
+namespace {
+
+// 主机那一份：直接是 `prepareCompensationImages`（逐位对齐 MPS）。
+class HostStatistics final : public AiCompensationStatistics {
+public:
+    Result<platforms::host::CompensationPreparedImages> prepare(
+        const platforms::host::ImageSpan& first,
+        const platforms::host::ImageSpan& second, std::uint32_t top,
+        std::uint32_t roiHeight, std::uint32_t width,
+        std::uint32_t height) override {
+        return platforms::host::prepareCompensationImages(
+            first, second, top, roiHeight, width, height);
+    }
+};
+
+}  // namespace
+
+std::shared_ptr<AiCompensationStatistics> hostCompensationStatistics() {
+    // 无状态，所以一份共享的就够；每会话一个的是**驱动**，不是这个口。
+    static const auto shared = std::make_shared<HostStatistics>();
+    return shared;
 }
 
 Result<AiCompensationFrame> AiCompensationDriver::analyze(
@@ -129,7 +159,9 @@ Result<AiCompensationFrame> AiCompensationDriver::analyze(
     // 重叠窗口在源图上居中。整数除法与参考实现一致。
     const auto top =
         static_cast<std::uint32_t>((renderHeight_ - roiHeight_) / 2U);
-    auto prepared = platforms::host::prepareCompensationImages(
+    // 前置走那个口，不直接调主机那份实现：**那次模糊是平台事实**，见
+    // `AiCompensationStatistics` 的抬头。
+    auto prepared = statistics_->prepare(
         first, second, top, roiHeight_,
         static_cast<std::uint32_t>(dspWidth_),
         static_cast<std::uint32_t>(dspHeight_));
@@ -187,7 +219,7 @@ Result<AiCompensationFrame> AiCompensationSession::analyze(
     if (!driver_) {
         auto created = AiCompensationDriver::create(
             first.descriptor.width, first.descriptor.height, useLsc_,
-            precedingOverlap_);
+            precedingOverlap_, statistics_);
         if (!created) return std::move(created).error();
         driver_.emplace(std::move(created).value());
     }
