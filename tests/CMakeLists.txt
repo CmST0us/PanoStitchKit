@@ -321,6 +321,11 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
                 ENVIRONMENT
                 "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
         endif()
+        # 编码侧的迁移对照：新的 MPP 编码器与被替换的那份逐字节相同。
+        psk_test(migration_mpp_encoder cpp Pano::ProviderRockchipMpp)
+        set_tests_properties(sdk.migration_mpp_encoder PROPERTIES
+            LABELS "migration")
+
         # 端到端零拷贝：解码 → DMA-BUF → GLES 的 ComputeProviding。
         # 它要配方那一层，所以在这里而不在 platforms 下。
         psk_test(native_decode_chain cpp

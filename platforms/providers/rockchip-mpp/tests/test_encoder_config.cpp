@@ -1,0 +1,171 @@
+// MPP 编码器**只有它自己知道的事**：配置校验、请求翻译、输入格式与资源域的搭配。
+//
+// 这些判断全都**不需要设备**：一组尺寸/帧率/GOP 合不合法、一份请求该配成哪种输入，
+// 答案不该因为换了台机器而不同。真正的编码在板子上由
+// `sdk.migration_mpp_encoder` 与遗留实现逐位对照。
+//
+// 最要紧的一条是 `supports()` 与 `open()` 一致：只看"配置能不能解析"的话，一个缺
+// `ImageSource` 的工厂会对 DMA-BUF 的请求说"能"，然后第一帧才失败——而那正是
+// `supports()` 存在要避免的事。
+
+#include <cstdio>
+#include <memory>
+#include <string>
+
+#include "pano/interop/dmabuf/resource_pool.hpp"
+#include "pano/platforms/host/resource_access.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
+#include "pano/platforms/rockchip/video_encoding.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::platforms::rockchip;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+ImageDescriptor nv12(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm8;
+    descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+    descriptor.bitsPerSample = 8;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    descriptor.color.primaries = ColorSpec::Primaries::bt709;
+    descriptor.color.transfer = ColorSpec::Transfer::bt709;
+    descriptor.color.matrix = ColorSpec::Matrix::bt709;
+    descriptor.color.range = ColorSpec::Range::limited;
+    return descriptor;
+}
+
+ImageDescriptor rgba8(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor = nv12(width, height);
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.hasAlpha = true;
+    return descriptor;
+}
+
+VideoEncoderRequest request(ImageDescriptor input, ResourceDomainID domain) {
+    VideoEncoderRequest value;
+    value.codec = "hevc";
+    value.input = std::move(input);
+    value.inputDomain = domain;
+    value.frameRateNumerator = 30;
+    value.frameRateDenominator = 1;
+    value.keyframeInterval = 30;
+    return value;
+}
+
+}  // namespace
+
+int main() {
+    std::printf("MPP 编码器的配置与请求翻译\n");
+
+    // ---- 配置校验：每条拒绝都从一份合法配置改一个字段 ----
+    //
+    // **拿一份处处不同的配置去验某条拒绝，会被别的字段顺带挡住**——那样那条检查
+    // 怎么改都测不出来。
+    HevcEncoderConfig good;
+    good.width = 1920;
+    good.height = 1080;
+    check(validateEncoderConfig(good).hasValue(), "合法配置通过（非空性守卫）");
+
+    const auto refused = [&](auto mutate, const char* what) {
+        HevcEncoderConfig config = good;
+        mutate(config);
+        check(!validateEncoderConfig(config), what);
+    };
+    refused([](auto& c) { c.width = 0; }, "宽为零被拒绝");
+    refused([](auto& c) { c.width = 8194; }, "宽超过 8192 被拒绝");
+    refused([](auto& c) { c.width = 1921; }, "奇数宽被拒绝（4:2:0）");
+    refused([](auto& c) { c.height = 1081; }, "奇数高被拒绝（4:2:0）");
+    refused([](auto& c) { c.frameRateNumerator = 0; }, "帧率分子为零被拒绝");
+    refused([](auto& c) { c.frameRateDenominator = 0; }, "帧率分母为零被拒绝");
+    refused([](auto& c) { c.keyframeInterval = 0; },
+            "GOP 为零被拒绝（导出要一个确定的 GOP）");
+    refused([](auto& c) { c.quantizer = 52; }, "QP 超过 51 被拒绝");
+
+    // ---- 工厂：请求翻译，以及 supports 与 open 一致 ----
+    auto hostPool = platforms::host::HostResourcePool::create();
+    auto hostAccess =
+        std::make_shared<platforms::host::HostResourceAccess>(hostPool);
+
+    {
+        // 只配主机访问：接主机域的 NV12，不接 DMA-BUF。
+        MppVideoEncoderFactory hostOnly{hostAccess};
+        const bool available = mppEncoderAvailable();
+        check(hostOnly.supports(request(nv12(1920, 1080), domains::host)) ==
+                  available,
+              "主机域 NV12：supports 与这台机器有没有 MPP 一致");
+        check(!hostOnly.supports(
+                  request(nv12(1920, 1080), interop::dmabuf::kDmaBufDomain)),
+              "没有 ImageSource 时不接 DMA-BUF");
+        // **与 open 一致。** 这一条在任何机器上都成立：拒绝不依赖设备。
+        check(!hostOnly.open(
+                  request(nv12(1920, 1080), interop::dmabuf::kDmaBufDomain)),
+              "它也开不出来");
+
+        // 不认识的 codec。
+        VideoEncoderRequest wrongCodec =
+            request(nv12(1920, 1080), domains::host);
+        wrongCodec.codec = "av1";
+        check(!hostOnly.supports(wrongCodec), "不认识的 codec 被拒绝");
+        check(!hostOnly.open(wrongCodec), "open 也拒绝");
+
+        // RGBA 只走 DMA-BUF：主机那一路没有对应实现，**不要**替调用方先转一遍。
+        check(!hostOnly.supports(request(rgba8(1920, 1080), domains::host)),
+              "主机域的 RGBA8 被拒绝");
+
+        // 别的资源域一律拒绝。
+        check(!hostOnly.supports(
+                  request(nv12(1920, 1080), ResourceDomainID{"test.gles"})),
+              "别的资源域被拒绝");
+
+        // 10 bit 输入被拒绝：这个编码器只出 Main/8 bit。
+        ImageDescriptor p010 = nv12(1920, 1080);
+        p010.sample = SampleType::unorm16;
+        p010.bitsPerSample = 10;
+        check(!hostOnly.supports(request(p010, domains::host)),
+              "10 bit 输入被拒绝（只出 Main 8 bit）");
+    }
+
+    {
+        // 配上 ImageSource 之后 DMA-BUF 的两种格式都接。
+        auto pool = interop::dmabuf::DmaBufResourcePool::create();
+        if (pool) {
+            MppVideoEncoderFactory both{hostAccess, pool.value()};
+            const bool available = mppEncoderAvailable();
+            check(both.supports(request(nv12(1920, 1080),
+                                        interop::dmabuf::kDmaBufDomain)) ==
+                      available,
+                  "DMA-BUF NV12：supports 与设备一致");
+            check(both.supports(request(rgba8(1920, 1080),
+                                        interop::dmabuf::kDmaBufDomain)) ==
+                      available,
+                  "DMA-BUF RGBA8：supports 与设备一致");
+        } else {
+            std::printf("  这台机器上没有 DMA-BUF 堆：那两条跳过\n");
+        }
+    }
+
+    // ---- 没有设备时构造如实失败，而不是返回一个用不了的对象 ----
+    if (!mppEncoderAvailable()) {
+        check(!HevcEncoder::create(good), "没有 MPP 时构造失败");
+        std::printf("\n这台机器上没有 MPP：真正的编码在板子上验。\n");
+    }
+
+    if (failures != 0) {
+        std::printf("\n%d 处不满足\n", failures);
+        return 1;
+    }
+    std::printf("\n全部通过\n");
+    return 0;
+}
