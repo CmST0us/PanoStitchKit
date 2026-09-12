@@ -17,6 +17,9 @@
 #include <string>
 
 #include "pano/assembly/machine.hpp"
+#include "pano/assembly/studio1211.hpp"
+#include "pano/recipes/studio1211/oq101_graph.hpp"
+#include "pano/recipes/studio1211/pano_rect.hpp"
 
 namespace {
 
@@ -157,6 +160,81 @@ int main() {
             // 「全关」可能只是在证明 probe 什么都装不起来。
             check(assembled.report().size() >= bare.value()->report().size(),
                   "全关之后报告的条目不多于没关那次");
+        }
+    }
+
+    // ---- 配方层登记上去之后，六步的计划能编出来 ----
+    //
+    // 这是整条"新架构在产品路径上"最要紧的一条：`Machine` + `registerStudio1211`
+    // 之后，**不写一行夹具**就能把 OQ101 的六步图编成一条计划。在这之前这件事只有
+    // 测试文件里那几百行手写的注册能做到。
+    {
+        Studio1211Assets assets;
+        // 资源根与模型都不给：这一条问的是"能不能编出计划"，而计划编译只看能力
+        // 与探针，不看素材。缺素材会在绑定那一层失败，那是另一回事。
+        check(registerStudio1211(assembled, assets).hasValue(),
+              "配方的 provider 登记成功");
+        // host 那三个一定在。
+        check(assembled.registry()
+                  .acquireNamed<ComputeProviding>("studio1211.host.kernels")
+                  .hasValue(),
+              "host kernel 取得到");
+        check(assembled.registry()
+                  .acquireNamed<InferenceProviding>("studio1211.host.model")
+                  .hasValue(),
+              "host 模型取得到");
+        // AI 那个是每会话一个，所以注册表里有样板，而会话拿到的是新实例。
+        auto prototype = assembled.registry()
+                             .acquireNamed<ComputeProviding>("studio1211.host.ai");
+        check(prototype.hasValue(), "AI kernel 的样板取得到");
+        auto sessionRegistry = assembled.registry().instantiateForSession();
+        check(sessionRegistry.hasValue(), "能造出会话专用的注册表");
+        if (sessionRegistry && prototype) {
+            auto perSession = sessionRegistry.value()
+                                  .acquireNamed<ComputeProviding>(
+                                      "studio1211.host.ai");
+            check(perSession.hasValue() &&
+                      perSession.value() != prototype.value(),
+                  "会话拿到的 AI kernel 不是那个样板");
+        }
+
+        // 真的编一条六步的计划。
+        recipes::studio1211::Oq101Configuration configuration;
+        configuration.cylinderWidth = 3840U;
+        configuration.cylinderHeight = 2160U;
+        configuration.inputWidth = 64U;
+        configuration.inputHeight = 64U;
+        configuration.outputWidth = 128U;
+        configuration.outputHeight = 64U;
+        configuration.meshWidth =
+            recipes::studio1211::kDjiStudio101PanoRectGridWidth1145;
+        configuration.meshHeight =
+            recipes::studio1211::kDjiStudio101PanoRectGridHeight1145;
+        // seam 960×96 给出的产品网格正好是模型网格 480×48。
+        configuration.seamWidth = 960U;
+        configuration.seamHeight = 96U;
+        configuration.seamFirstRow = (960U / 2U - 96U) / 2U;
+        configuration.flowWidth = 480U;
+        configuration.flowHeight = 48U;
+        auto graph = recipes::studio1211::buildOq101StageGraph(configuration);
+        check(graph.hasValue(), "六步的 stage 图构造成功");
+        if (graph) {
+            Composition composition;
+            composition.recipe = RecipeID{"studio1211", 1};
+            composition.output.width = 128U;
+            composition.output.height = 64U;
+            Context context = assembled.makeContext();
+            auto plan = context.prepare(Asset{}, composition, graph.value());
+            // `prepare` 还会校验 Asset 与 Composition，而这里给的是空 Asset，
+            // 所以它应当失败——但**失败的原因必须是资产，不是缺能力**。那两者
+            // 的下一步完全不同。
+            check(!plan, "空资产被拒绝");
+            if (!plan) {
+                const std::string described = plan.error().describe();
+                check(described.find("没有 provider 提供所需能力") ==
+                          std::string::npos,
+                      "拒绝的理由不是『缺能力』——六步的实现都登记上了");
+            }
         }
     }
 

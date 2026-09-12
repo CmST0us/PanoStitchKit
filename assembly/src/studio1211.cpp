@@ -1,0 +1,168 @@
+#include "pano/assembly/studio1211.hpp"
+
+#include <memory>
+#include <utility>
+
+#include "pano/platforms/gles/resource_access.hpp"
+#include "pano/platforms/metal/resource_access.hpp"
+#include "pano/recipes/studio1211/ai_compute.hpp"
+#include "pano/recipes/studio1211/host_compute.hpp"
+#include "pano/recipes/studio1211/host_inference.hpp"
+
+#if defined(__APPLE__)
+#include "pano/recipes/studio1211/coreml_inference.hpp"
+#include "pano/recipes/studio1211/metal_compute.hpp"
+#else
+#include "pano/platforms/rockchip/rknn_inference.hpp"
+#include "pano/recipes/studio1211/gles_compute.hpp"
+#endif
+
+namespace pano::assembly {
+namespace {
+
+// provider 的注册名。**它们进冻结的计划**，所以改名是一次契约变更。
+constexpr const char* kHostKernels = "studio1211.host.kernels";
+constexpr const char* kHostAi = "studio1211.host.ai";
+constexpr const char* kHostModel = "studio1211.host.model";
+constexpr const char* kGpuKernels = "studio1211.gpu.kernels";
+constexpr const char* kNpuModel = "studio1211.npu.model";
+constexpr const char* kCoreMlModel = "studio1211.coreml.model";
+
+}  // namespace
+
+Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
+    const std::shared_ptr<ResourceAccess>& hostAccess = machine.hostAccess();
+    if (hostAccess == nullptr) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "这台机器还没有主机访问器");
+    }
+    ProviderRegistry& registry = machine.registry();
+    const BackendDeviceID hostDevice = machine.hostDevice();
+
+    // ---- host：功能基线。它一定要登记上。 ----
+    if (Status added = registry.add<ComputeProviding>(
+            kHostKernels, hostDevice,
+            std::make_shared<recipes::studio1211::Studio1211HostCompute>(
+                hostAccess, domains::host));
+        !added) {
+        return std::move(added).error();
+    }
+    // **AI 的三个 kernel 带跨帧状态，所以是每会话一个。** 用 `add` 会被注册表
+    // 拒绝，而那正是想要的——两条流共用一个实例会把两段历史混在一起，不报错。
+    if (Status added = registry.addPerSession<ComputeProviding>(
+            kHostAi, hostDevice,
+            [hostAccess] {
+                return std::make_shared<recipes::studio1211::Studio1211AiCompute>(
+                    hostAccess, domains::host);
+            });
+        !added) {
+        return std::move(added).error();
+    }
+    if (Status added = registry.add<InferenceProviding>(
+            kHostModel, hostDevice,
+            std::make_shared<recipes::studio1211::Studio1211HostInference>(
+                hostAccess, domains::host));
+        !added) {
+        return std::move(added).error();
+    }
+
+    // ---- GPU 上的 kernel 派发。没有 GPU 时跳过，理由记进报告。 ----
+    Machine::GpuHandles* gpu = machine.gpu();
+    if (gpu == nullptr || !machine.gpuDevice()) {
+        machine.noteBackend("recipe.gpu", false, "这台机器上没有可用的 GPU");
+    } else {
+#if defined(__APPLE__)
+        if (!gpu->usingMetal) {
+            machine.noteBackend("recipe.gpu", false, "Metal 没有就绪");
+        } else if (Status added = registry.add<ComputeProviding>(
+                       kGpuKernels, *machine.gpuDevice(),
+                       std::make_shared<recipes::studio1211::Studio1211MetalCompute>(
+                           gpu->metal, gpu->metalPool));
+                   !added) {
+            machine.noteBackend("recipe.gpu", false, added.error().message());
+        } else {
+            machine.noteBackend("recipe.gpu", true, "Metal kernel");
+        }
+#else
+        if (!gpu->usingGles) {
+            machine.noteBackend("recipe.gpu", false, "GLES 没有就绪");
+        } else if (Status added = registry.add<ComputeProviding>(
+                       kGpuKernels, *machine.gpuDevice(),
+                       std::make_shared<recipes::studio1211::Studio1211GlesCompute>(
+                           gpu->gles, gpu->glesPool, machine.dmaBufSource()));
+                   !added) {
+            machine.noteBackend("recipe.gpu", false, added.error().message());
+        } else {
+            // 带上 `ImageSource` 才收得下解码器的 DMA-BUF 两眼——那条零拷贝边是
+            // 板子上真正的输入路径。
+            machine.noteBackend("recipe.gpu", true,
+                                machine.dmaBufSource() != nullptr
+                                    ? "GLES kernel（收 DMA-BUF 的两眼）"
+                                    : "GLES kernel（只收 GLES 的面）");
+        }
+#endif
+    }
+
+    // ---- 加速的推理。素材缺就如实跳过。 ----
+#if defined(__APPLE__)
+    if (assets.coreMlModelDirectory.empty()) {
+        machine.noteBackend("recipe.inference", false, "没有给 Core ML 模型目录");
+    } else {
+        auto inference = recipes::studio1211::Studio1211CoreMlInference::create(
+            assets.coreMlModelDirectory, hostAccess, domains::host);
+        if (!inference) {
+            machine.noteBackend("recipe.inference", false,
+                                inference.error().message());
+        } else {
+            std::shared_ptr<InferenceProviding> shared{
+                std::move(inference).value().release()};
+            if (Status added = registry.add<InferenceProviding>(
+                    kCoreMlModel, hostDevice, std::move(shared));
+                !added) {
+                machine.noteBackend("recipe.inference", false,
+                                    added.error().message());
+            } else {
+                machine.noteBackend("recipe.inference", true, "Core ML");
+            }
+        }
+    }
+#else
+    if (assets.rknnModel.empty()) {
+        machine.noteBackend("recipe.inference", false, "没有给 .rknn 模型");
+    } else {
+        auto inference = platforms::rockchip::RknnInference::create(
+            recipes::studio1211::kAiOverlapModel, assets.rknnModel, hostAccess,
+            domains::host);
+        if (!inference) {
+            machine.noteBackend("recipe.inference", false,
+                                inference.error().message());
+        } else {
+            std::shared_ptr<InferenceProviding> shared{
+                std::move(inference).value().release()};
+            if (Status added = registry.add<InferenceProviding>(
+                    kNpuModel, hostDevice, std::move(shared));
+                !added) {
+                machine.noteBackend("recipe.inference", false,
+                                    added.error().message());
+            } else {
+                // **D-7 仍然悬着**：这条路上的 .rknn 与参考不相关，已归因到四个
+                // align_corners 的 Resize（behavior-baseline §4.2）。登记它是因为
+                // 它是产品现在的行为，而不是因为它对。
+                machine.noteBackend("recipe.inference", true,
+                                    "RKNN（注意 D-7）");
+            }
+        }
+    }
+#endif
+
+    if (assets.resourceRoot.empty()) {
+        // 资源根不是这一层用的（配方的遮罩与 remap 表由调用方按它去加载），但把
+        // "没给"记下来：缺它的后果是绑定建不起来，而那时诊断在另一层。
+        machine.noteBackend("recipe.resources", false, "没有给算法资源根");
+    } else {
+        machine.noteBackend("recipe.resources", true, assets.resourceRoot);
+    }
+    return success();
+}
+
+}  // namespace pano::assembly
