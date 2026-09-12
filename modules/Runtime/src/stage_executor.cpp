@@ -68,6 +68,9 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
     // 每一次 run 从空开始。留着上一帧的耗时会让"这一帧只跑了两步"看起来像
     // 跑满了六步。
     timings_.clear();
+    // 这一次 run 里派发了几步。`dispatches_` 是累计的（用例比的是增量），
+    // 而下面那条不变量要比的是**这一次**。
+    std::size_t dispatchedThisRun = 0;
     StageOutputs produced;
     for (const PlannedStage& stage : plan_->stages()) {
         const auto stageBegan = std::chrono::steady_clock::now();
@@ -243,14 +246,39 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
         }
         produced.record(stage.stage, std::move(surfaces));
         ++dispatches_;
+        ++dispatchedThisRun;
     }
 
     if (produced.previous().empty()) {
         return makeError(domain::runtime, ErrorCode::notReady,
                          "计划没有产出任何输出面");
     }
+    // **这一条必须成立，否则上面的循环漏了一步。**
+    //
+    // 之前调用方没法检查它：`dispatchCount()` 与计划的 stage 数不相等是**正常**
+    // 的（编解码那两种由会话驱动），于是"少跑了一步"和"这条计划本来就有两步
+    // 不由我跑"在同一个数字里分不开——而前者是缺陷，后者是设计。
+    // `executableStageCount()` 把设计那一半说出来，剩下的差额就只能是缺陷。
+    if (dispatchedThisRun != executableStageCount()) {
+        return makeError(domain::runtime, ErrorCode::internalError,
+                         "派发次数与本执行器负责的 stage 数不一致")
+            .with("dispatched", std::to_string(dispatchedThisRun))
+            .with("executable", std::to_string(executableStageCount()));
+    }
     return std::vector<ImageSurface>{produced.previous().begin(),
                                      produced.previous().end()};
+}
+
+std::size_t StageExecutor::executableStageCount() const noexcept {
+    std::size_t count = 0;
+    for (const PlannedStage& stage : plan_->stages()) {
+        if (stage.capability == capabilities::computeProviding ||
+            stage.capability == capabilities::imageProcessing ||
+            stage.capability == capabilities::inferenceProviding) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 }  // namespace pano

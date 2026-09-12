@@ -301,6 +301,56 @@ void testSingleDeviceShorthandMatchesExplicitSet() {
           "简写不会把这一份发给别的设备");
 }
 
+
+// 编解码 stage 由会话驱动，所以执行器负责的 stage 数**少于**计划里的 stage 数。
+//
+// 这两件事此前在同一个数字里分不开：`dispatchCount()` 比计划少，可能是设计
+// （那两种由会话开），也可能是缺陷（循环漏了一步）。前者要能被说出来，剩下的
+// 差额才只能是后者。
+void testCodecStagesAreNotThisExecutorsToRun() {
+    Fixture fixture;
+    PlannedStage decode;
+    decode.stage = StageID{9};
+    decode.name = "decode";
+    decode.capability = capabilities::videoDecoding;
+    decode.provider = "test.decoder";
+    decode.device = kHostDevice;
+    decode.domain = kHostDomain;
+    decode.output = rgba8(8, 4);
+    decode.outputCount = 1;
+
+    const ExecutionPlan plan{
+        {decode,
+         recordStage(kFirst, "gpu step", "test.gpu.compute", kGpuDevice,
+                     kGpuDomain),
+         recordStage(kSecond, "host step", "test.host.compute", kHostDevice,
+                     kHostDomain)},
+        {},
+        0U};
+    StageExecutor executor{plan, fixture.registry, fixture.bothDevices()};
+    check(plan.stages().size() == 3U, "计划里三个 stage");
+    check(executor.executableStageCount() == 2U,
+          "其中两个由这个执行器负责");
+    check(bindAll(executor).hasValue(), "两个计算步都绑上了");
+
+    const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+    auto outputs = executor.run(frames);
+    check(outputs.hasValue(), "带编解码 stage 的计划跑通了");
+    if (!outputs) {
+        std::printf("  [调试] %s\n", outputs.error().describe().c_str());
+        return;
+    }
+    // 不变量：一次成功的 run 正好派发 `executableStageCount()` 次。
+    check(executor.dispatchCount() == executor.executableStageCount(),
+          "派发次数等于本执行器负责的 stage 数");
+    // 耗时仍然记了**三**笔：那一步是被谁跑的要在诊断里看得见，而不是从计划里
+    // 消失。少了这条，"跳过"与"漏掉"在诊断里又分不开了。
+    check(executor.timings().size() == 3U, "三个 stage 都记了耗时");
+    if (executor.timings().size() == 3U) {
+        check(executor.timings().front().stage == StageID{9},
+              "第一笔耗时是那个编解码 stage");
+    }
+}
 }  // namespace
 
 int main() {
@@ -311,6 +361,7 @@ int main() {
     testEmptyServicesSetIsRefused();
     testDuplicateDeviceIsRejected();
     testSingleDeviceShorthandMatchesExplicitSet();
+    testCodecStagesAreNotThisExecutorsToRun();
 
     if (failures != 0) {
         std::printf("%d 条断言失败\n", failures);
