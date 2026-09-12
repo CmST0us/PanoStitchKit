@@ -14,10 +14,13 @@
 // （那是 P3 负面路径的开关）、以及设备号是写死的（冻结的计划里带着它们）。
 
 #include <cstdio>
+#include <span>
 #include <string>
+#include <vector>
 
 #include "pano/assembly/machine.hpp"
 #include "pano/assembly/studio1211.hpp"
+#include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 #include "pano/recipes/studio1211/pano_rect.hpp"
 
@@ -25,6 +28,7 @@ namespace {
 
 using namespace pano;
 using namespace pano::assembly;
+namespace recipe = pano::recipes::studio1211;
 
 int failures = 0;
 
@@ -245,6 +249,84 @@ int main() {
         // 构造出来就什么都不做的壳。
         check(!context.prepare(Asset{}, Composition{}, StageGraph{}),
               "空的资产与图被拒绝");
+    }
+
+    // ---- 七张补偿表真的能送上这台机器的 GPU ----
+    //
+    // 这一段是 D-9 的出口门。在它之前，"把一张表送上 GPU"没有中立的做法：
+    // `ResourceAccess` 只声明了到主机的方向，于是两个 GPU 用例与
+    // `test_native_decode_chain.cpp` 各自手写了一份七步上传，而组合根**装不出**
+    // `Oq101BindingResources`——那正是 P5 第 2、3 项卡住的地方。
+    //
+    // 用真的补偿视图，不是随手造的字节：表宽、通道数、槽位顺序都来自
+    // `compensation_tables.hpp` 那一份。
+    {
+        constexpr std::size_t kFactorWidth = 64U;
+        std::vector<float> rows[8];
+        for (unsigned index = 0; index < 8U; ++index) {
+            rows[index].resize(kFactorWidth);
+            for (std::size_t column = 0; column < kFactorWidth; ++column) {
+                // 逐列不同：常数表会让"上传了但没写进去"不可观测。
+                rows[index][column] = 0.5F + 0.01F * static_cast<float>(index) +
+                                      0.001F * static_cast<float>(column);
+            }
+        }
+        ColumnCompensationView compensation;
+        compensation.factorWidth = kFactorWidth;
+        compensation.master = {rows[0], rows[1], rows[2]};
+        compensation.slave = {rows[3], rows[4], rows[5]};
+        compensation.meanGray = {rows[6], rows[7]};
+        check(compensation.validate().operator bool(), "补偿视图合法");
+        auto packed = recipe::packCompensationTables(compensation);
+        check(packed.hasValue(), "七张表打包成功");
+
+        // 主机域一定装得出 uploader。
+        auto hostUploader = assembled.uploaderFor(assembled.hostDevice());
+        check(hostUploader.hasValue(),
+              "主机域的 uploader" +
+                  (hostUploader ? std::string()
+                                : "：" + hostUploader.error().message()));
+
+        // GPU 有就上 GPU，没有就只验主机那条——**两条都要有断言**，否则一台没有
+        // GPU 的机器上这一段等于什么都没测。
+        const bool haveGpu = assembled.gpuDevice().has_value();
+        auto uploader = haveGpu ? assembled.uploaderFor(*assembled.gpuDevice())
+                                : std::move(hostUploader);
+        if (!uploader) {
+            check(false, "建 uploader 失败：" + uploader.error().message());
+        } else if (packed) {
+            std::size_t uploaded = 0;
+            for (unsigned slot = 0; slot < recipe::kCompensationTableCount;
+                 ++slot) {
+                const std::vector<float>& values = packed.value().values[slot];
+                auto surface = uploader.value().image(
+                    packed.value().descriptors[slot],
+                    std::span<const std::byte>{
+                        reinterpret_cast<const std::byte*>(values.data()),
+                        values.size() * sizeof(float)});
+                if (!surface) {
+                    check(false, std::string("上传第 ") + std::to_string(slot) +
+                                     " 张表失败：" + surface.error().message());
+                    break;
+                }
+                check(surface.value().descriptor().width ==
+                          packed.value().descriptors[slot].width,
+                      std::string("第 ") + std::to_string(slot) +
+                          " 张表的宽度保持");
+                ++uploaded;
+            }
+            check(uploaded == recipe::kCompensationTableCount,
+                  std::string(haveGpu ? "GPU" : "主机") + "域上传了七张表");
+        }
+
+        // 反向：没登记映射口的设备如实失败。DMA-BUF 那台设备在目录里但没有登记
+        // 资源服务，所以它正好是这条的样本——**不能**悄悄退回主机域。
+        if (assembled.dmaBufDevice()) {
+            auto refused = assembled.uploaderFor(*assembled.dmaBufDevice());
+            check(!refused, "没登记资源服务的设备建不出 uploader");
+        }
+        auto bogus = assembled.uploaderFor(BackendDeviceID{99});
+        check(!bogus, "不存在的设备号建不出 uploader");
     }
 
     if (failures != 0) {

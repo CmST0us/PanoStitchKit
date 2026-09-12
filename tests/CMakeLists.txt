@@ -332,7 +332,7 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
         # 它要配方那一层，所以在这里而不在 platforms 下。
         psk_test(native_decode_chain cpp
             Pano::RecipeStudio1211Gles Pano::ProviderRockchipMpp
-            Pano::ContainerOsv Pano::InteropDmaBuf)
+            Pano::ContainerOsv Pano::InteropDmaBuf Pano::Platform)
         set_tests_properties(sdk.native_decode_chain PROPERTIES
             SKIP_RETURN_CODE 77 LABELS "migration")
         if(PANOSTITCHKIT_OSV_TEST_MATERIAL)

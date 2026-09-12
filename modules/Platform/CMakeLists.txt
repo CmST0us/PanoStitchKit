@@ -3,6 +3,7 @@
 
 add_library(pano_platform STATIC
     src/platform.cpp
+    src/upload.cpp
 )
 add_library(Pano::Platform ALIAS pano_platform)
 

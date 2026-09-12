@@ -16,14 +16,18 @@
 
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "pano/core/half.hpp"
+#include "pano/platform/upload.hpp"
+#include "pano/platforms/host/device_services.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/platforms/metal/kernels/cylinder.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
+#include "pano/platforms/metal/device_services.hpp"
 #include "pano/platforms/metal/resource_access.hpp"
 #include "pano/platforms/metal/resource_cache.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
@@ -87,74 +91,6 @@ ImageDescriptor bgra8(std::uint32_t width, std::uint32_t height) {
     descriptor.hasAlpha = true;
     descriptor.validRegion = Rect{0, 0, width, height};
     return descriptor;
-}
-
-// 把一块主机字节搬进 Metal 域。
-//
-// Metal 的纹理**不可主机映射**（资源域表里那一行就是这么写的），所以写入必须
-// 经过显式的 `uploadFromHost`——不是"顺手 map 一下"。
-Result<ImageSurface> uploadImage(HostResourcePool& hostPool,
-                                 HostResourceAccess& hostAccess,
-                                 MetalResourcePool& metalPool,
-                                 MetalResourceAccess& metalAccess,
-                                 const ImageDescriptor& descriptor,
-                                 const void* bytes, std::size_t rowBytes,
-                                 std::size_t sourceStride) {
-    auto hostLease = hostPool.acquireImage(descriptor);
-    if (!hostLease) return std::move(hostLease).error();
-    {
-        auto view = hostAccess.mapOutput(hostLease.value(), descriptor);
-        if (!view) return std::move(view).error();
-        auto plane = view.value()->plane(0U);
-        if (!plane) return std::move(plane).error();
-        for (std::uint32_t y = 0; y < descriptor.height; ++y) {
-            std::memcpy(plane.value().data + y * plane.value().rowStride,
-                        static_cast<const std::uint8_t*>(bytes) +
-                            static_cast<std::size_t>(y) * sourceStride,
-                        rowBytes);
-        }
-    }
-    auto hostPublished = std::move(hostLease).value().publish(Completion{});
-    if (!hostPublished) return std::move(hostPublished).error();
-    const ImageSurface hostSurface{descriptor,
-                                   std::move(hostPublished).value()};
-
-    auto deviceLease = metalPool.acquireImage(descriptor);
-    if (!deviceLease) return std::move(deviceLease).error();
-    if (Status ok = metalAccess.uploadFromHost(hostSurface, deviceLease.value(),
-                                               descriptor);
-        !ok) {
-        return std::move(ok).error();
-    }
-    auto devicePublished = std::move(deviceLease).value().publish(Completion{});
-    if (!devicePublished) return std::move(devicePublished).error();
-    return ImageSurface{descriptor, std::move(devicePublished).value()};
-}
-
-// 网格直接写进 Metal 的缓冲。
-//
-// **纹理与缓冲的可映射性是两件事**（资源域表里那两行分开列着）：Metal 的纹理
-// 不可主机映射，而缓冲可以。所以网格不需要走 `uploadFromHost`，而两眼与补偿表
-// 必须走。把这两件事合成一个"能不能映射"的布尔，就会在其中一侧上错。
-Result<BufferSurface> uploadMesh(MetalResourcePool& metalPool,
-                                 MetalResourceAccess& metalAccess,
-                                 const std::vector<PanoMeshTexCoord>& points) {
-    BufferDescriptor descriptor;
-    descriptor.elementStride =
-        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
-    descriptor.byteSize =
-        static_cast<std::uint64_t>(descriptor.elementStride) * points.size();
-    auto lease = metalPool.acquireBuffer(descriptor);
-    if (!lease) return std::move(lease).error();
-    {
-        auto view = metalAccess.mapOutputBuffer(lease.value(), descriptor);
-        if (!view) return std::move(view).error();
-        std::memcpy(view.value()->data(), points.data(),
-                    points.size() * sizeof(PanoMeshTexCoord));
-    }
-    auto published = std::move(lease).value().publish(Completion{});
-    if (!published) return std::move(published).error();
-    return BufferSurface{descriptor, std::move(published).value()};
 }
 
 struct Payload {
@@ -221,7 +157,40 @@ int main() {
     if (!metalPool) return 1;
     auto hostPool = HostResourcePool::create();
     auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
-    MetalResourceAccess metalAccess{metalPool.value(), hostAccess};
+    auto metalAccessShared =
+        std::make_shared<MetalResourceAccess>(metalPool.value(), hostAccess);
+    MetalResourceAccess& metalAccess = *metalAccessShared;
+
+    // **上传走那一份中立的 `DomainUploader`。** 这个用例第一版自己写了一份
+    // `uploadImage`：主机侧分配 → 映射 → 逐行写 → publish → 目标侧分配 →
+    // `uploadFromHost` → publish，七步。另外两个用例又各写了一份，三份都要自己
+    // 记得"Metal 的纹理给不了 hostMappable"这类事——记错一条不会报错，只会让某
+    // 一张表是旧内容。
+    constexpr BackendDeviceID kHostDevice{1};
+    constexpr BackendDeviceID kMetalDevice{2};
+    DeviceServicesSet servicesSet;
+    check(servicesSet
+              .add(kHostDevice,
+                   std::make_shared<pano::platforms::host::HostDeviceServices>(
+                       hostPool, 0U),
+                   hostAccess)
+              .operator bool(),
+          "登记主机设备服务");
+    check(servicesSet
+              .add(kMetalDevice,
+                   std::make_shared<pano::platforms::metal::MetalDeviceServices>(
+                       metalPool.value(), 0U),
+                   metalAccessShared)
+              .operator bool(),
+          "登记 Metal 设备服务");
+    auto uploaderResult =
+        DomainUploader::create(servicesSet, kHostDevice, kMetalDevice);
+    check(uploaderResult.hasValue(),
+          "建 uploader" + (uploaderResult
+                               ? std::string()
+                               : "：" + uploaderResult.error().message()));
+    if (!uploaderResult) return 1;
+    const DomainUploader& uploader = uploaderResult.value();
 
     Studio1211MetalCompute metal{context, metalPool.value()};
     Studio1211HostCompute host{hostAccess, domains::host};
@@ -365,21 +334,19 @@ int main() {
 
     // ---- 适配层 ----
     std::vector<ImageSurface> images;
-    auto slaveSurface = uploadImage(
-        *hostPool, *hostAccess, *metalPool.value(), metalAccess,
-        rgba16Float(kEyeSide, kEyeSide), eyes[0].data(),
-        static_cast<std::size_t>(kEyeSide) * 4U * sizeof(std::uint16_t),
-        static_cast<std::size_t>(kEyeSide) * 4U * sizeof(std::uint16_t));
-    auto masterSurface = uploadImage(
-        *hostPool, *hostAccess, *metalPool.value(), metalAccess,
-        rgba16Float(kEyeSide, kEyeSide), eyes[1].data(),
-        static_cast<std::size_t>(kEyeSide) * 4U * sizeof(std::uint16_t),
-        static_cast<std::size_t>(kEyeSide) * 4U * sizeof(std::uint16_t));
-    auto seamSurface = uploadImage(
-        *hostPool, *hostAccess, *metalPool.value(), metalAccess,
-        bgra8(kSeamWidth, kSeamHeight), seamBytes.data(),
-        static_cast<std::size_t>(kSeamWidth) * 4U,
-        static_cast<std::size_t>(kSeamWidth) * 4U);
+    const auto asBytesOf = [](const void* data, std::size_t size) {
+        return std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(data), size};
+    };
+    auto slaveSurface = uploader.image(
+        rgba16Float(kEyeSide, kEyeSide),
+        asBytesOf(eyes[0].data(), eyes[0].size() * sizeof(std::uint16_t)));
+    auto masterSurface = uploader.image(
+        rgba16Float(kEyeSide, kEyeSide),
+        asBytesOf(eyes[1].data(), eyes[1].size() * sizeof(std::uint16_t)));
+    auto seamSurface =
+        uploader.image(bgra8(kSeamWidth, kSeamHeight),
+                       asBytesOf(seamBytes.data(), seamBytes.size()));
     if (!slaveSurface || !masterSurface || !seamSurface) {
         check(false, "上传两眼或 seam 失败");
         return 1;
@@ -397,10 +364,10 @@ int main() {
     }
     for (unsigned slot = 0; slot < kCompensationTableCount; ++slot) {
         const std::vector<float>& values = packedTables.value().values[slot];
-        auto table = uploadImage(
-            *hostPool, *hostAccess, *metalPool.value(), metalAccess,
-            packedTables.value().descriptors[slot], values.data(),
-            values.size() * sizeof(float), values.size() * sizeof(float));
+        auto table =
+            uploader.image(packedTables.value().descriptors[slot],
+                           asBytesOf(values.data(),
+                                     values.size() * sizeof(float)));
         if (!table) {
             check(false, "上传补偿表失败：" + table.error().message());
             return 1;
@@ -408,8 +375,17 @@ int main() {
         images.push_back(table.value());
     }
 
-    auto masterMesh = uploadMesh(*metalPool.value(), metalAccess, master);
-    auto slaveMesh = uploadMesh(*metalPool.value(), metalAccess, slave);
+    BufferDescriptor meshDescriptor;
+    meshDescriptor.elementStride =
+        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
+    meshDescriptor.byteSize =
+        static_cast<std::uint64_t>(meshDescriptor.elementStride) * master.size();
+    auto masterMesh = uploader.buffer(
+        meshDescriptor,
+        asBytesOf(master.data(), master.size() * sizeof(PanoMeshTexCoord)));
+    auto slaveMesh = uploader.buffer(
+        meshDescriptor,
+        asBytesOf(slave.data(), slave.size() * sizeof(PanoMeshTexCoord)));
     if (!masterMesh || !slaveMesh) {
         check(false, "上传网格失败");
         return 1;

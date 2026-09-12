@@ -42,6 +42,14 @@ public:
     Result<ResourceLease> copyToHost(const ImageSurface& source,
                                      const ImageDescriptor& descriptor,
                                      WritableLease destination) override;
+    // 上行走映射：这个域可映射（AFBC 那种除外，`mapOutput` 会如实拒绝），
+    // 所以不需要第二条传输机制。SYNC 由映射对象自己成对发出。
+    Status uploadFromHost(const ImageSurface& source,
+                          const WritableLease& destination,
+                          const ImageDescriptor& descriptor) override;
+    Status uploadBufferFromHost(const BufferSurface& source,
+                                const WritableLease& destination,
+                                const BufferDescriptor& descriptor) override;
 
     std::size_t hostTransferCount() const noexcept { return transfers_; }
     std::uint64_t hostTransferBytes() const noexcept { return bytes_; }

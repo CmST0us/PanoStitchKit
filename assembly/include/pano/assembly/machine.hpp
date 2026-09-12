@@ -33,6 +33,7 @@
 #include "pano/kit/session.hpp"
 #include "pano/platform/catalog.hpp"
 #include "pano/platform/device_services.hpp"
+#include "pano/platform/upload.hpp"
 #include "pano/interop/dmabuf/adopted.hpp"
 #include "pano/platform/registry.hpp"
 #include "pano/platforms/gles/context.hpp"
@@ -111,6 +112,17 @@ public:
     // 造一个 `Context`。**Machine 必须活得比它久**：`Context` 持有指向
     // catalog / registry / interop 的指针。
     Context makeContext();
+
+    // 造一个往某台设备上传的 `DomainUploader`。
+    //
+    // **暂存域是哪一个由这一层说**，不由调用方说：上传必须先落到主机域再进目标域
+    // （`ResourceAccess::uploadFromHost` 的源必须在 host 域），而"这台机器的主机
+    // 设备是哪一个"正是组合根知道的事。调用方自己拼 `DomainUploader::create` 也
+    // 行，但那就要它认识设备号。
+    //
+    // 目标设备没有登记映射口时**如实失败**。GPU 不可用时 `gpuDevice()` 为空，
+    // 那时连设备号都拿不到，所以这里不会静默退回主机域。
+    Result<DomainUploader> uploaderFor(BackendDeviceID device) const;
 
     // 一行一个后端，供日志与诊断。
     std::string describe() const;

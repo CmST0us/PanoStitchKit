@@ -180,4 +180,62 @@ Result<ResourceLease> DmaBufResourceAccess::copyToHost(
     return std::move(destination).publish(pano::Completion{});
 }
 
+Status DmaBufResourceAccess::uploadFromHost(const ImageSurface& source,
+                                            const WritableLease& destination,
+                                            const ImageDescriptor& descriptor) {
+    if (source.descriptor().width != descriptor.width ||
+        source.descriptor().height != descriptor.height ||
+        source.descriptor().sample != descriptor.sample ||
+        source.descriptor().channels != descriptor.channels) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传要求两端的图像描述一致");
+    }
+    if (source.domain() != domains::host) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传的源必须在 host 域");
+    }
+    if (destination.descriptor().domain != kDmaBufDomain) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "上传的目标必须在 DMA-BUF 域");
+    }
+    // 这个域可映射，所以上行不需要第二条传输机制。**AFBC 那种不可映射**，
+    // `mapOutput` 会如实拒绝——在这里预判一遍等于把那条判断抄成两份。
+    auto view = hostAccess_->mapRead(source);
+    if (!view) return std::move(view).error();
+    auto from = view.value()->plane(0U);
+    if (!from) return std::move(from).error();
+    auto target = mapOutput(destination, descriptor);
+    if (!target) return std::move(target).error();
+    auto to = target.value()->plane(0U);
+    if (!to) return std::move(to).error();
+
+    const std::size_t perPixel =
+        descriptor.channels == ChannelOrder::yuv420SemiPlanar
+            ? (descriptor.sample == SampleType::unorm16 ? 2U : 1U)
+            : 4U;
+    const std::size_t rowBytes =
+        static_cast<std::size_t>(descriptor.width) * perPixel;
+    // 逐行，理由同 `copyToHost`：堆对齐到 64 字节，主机池紧密排列。
+    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+        std::memcpy(to.value().data + row * to.value().rowStride,
+                    from.value().data + row * from.value().rowStride, rowBytes);
+    }
+
+    ++transfers_;
+    bytes_ += static_cast<std::uint64_t>(rowBytes) * descriptor.height;
+    view.value().reset();
+    // 目标的映射要在这里收掉：SYNC 的另一半在析构里发，留着它等于让设备在
+    // CPU 还占着这块的时候去读。
+    target.value().reset();
+    return success();
+}
+
+Status DmaBufResourceAccess::uploadBufferFromHost(const BufferSurface&,
+                                                  const WritableLease&,
+                                                  const BufferDescriptor&) {
+    // 这个域只有图像面。缓冲的上行没有目标可写——**如实拒绝**，而不是悄悄成功。
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "DMA-BUF 域没有缓冲资源");
+}
+
 }  // namespace pano::interop::dmabuf

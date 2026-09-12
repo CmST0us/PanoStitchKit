@@ -236,4 +236,54 @@ Result<ResourceLease> HostResourceAccess::copyToHost(
     return std::move(destination).publish(Completion{});
 }
 
+Status HostResourceAccess::uploadFromHost(const ImageSurface& source,
+                                         const WritableLease& destination,
+                                         const ImageDescriptor& descriptor) {
+    if (source.descriptor().width != descriptor.width ||
+        source.descriptor().height != descriptor.height ||
+        source.descriptor().sample != descriptor.sample ||
+        source.descriptor().channels != descriptor.channels) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传要求两端的图像描述一致");
+    }
+    auto readable = mapRead(source);
+    if (!readable) return std::move(readable).error();
+    auto writable = mapOutput(destination, descriptor);
+    if (!writable) return std::move(writable).error();
+    auto from = readable.value()->plane(0U);
+    if (!from) return std::move(from).error();
+    auto to = writable.value()->plane(0U);
+    if (!to) return std::move(to).error();
+
+    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) *
+        bytesPerPixel(descriptor.sample, descriptor.channels);
+    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
+        std::memcpy(to.value().data + row * to.value().rowStride,
+                    from.value().data + row * from.value().rowStride, rowBytes);
+    }
+    // 同域拷贝也是拷贝。见 `copyToHost` 里同一句。
+    ++transfers_;
+    bytes_ += static_cast<std::uint64_t>(rowBytes) * descriptor.height;
+    return success();
+}
+
+Status HostResourceAccess::uploadBufferFromHost(
+    const BufferSurface& source, const WritableLease& destination,
+    const BufferDescriptor& descriptor) {
+    if (source.descriptor().byteSize != descriptor.byteSize ||
+        source.descriptor().elementStride != descriptor.elementStride) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传要求两端的缓冲描述一致");
+    }
+    auto readable = mapReadBuffer(source);
+    if (!readable) return std::move(readable).error();
+    auto writable = mapOutputBuffer(destination, descriptor);
+    if (!writable) return std::move(writable).error();
+    std::memcpy(writable.value()->data(), readable.value()->data(),
+                descriptor.byteSize);
+    ++transfers_;
+    bytes_ += descriptor.byteSize;
+    return success();
+}
+
 }  // namespace pano::platforms::host

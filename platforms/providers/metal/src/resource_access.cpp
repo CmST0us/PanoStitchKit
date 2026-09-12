@@ -161,6 +161,35 @@ Result<ResourceLease> MetalResourceAccess::copyToHost(
     return std::move(destination).publish(Completion{});
 }
 
+Status MetalResourceAccess::uploadBufferFromHost(
+    const BufferSurface& source, const WritableLease& destination,
+    const BufferDescriptor& descriptor) {
+    if (source.domain() != domains::host) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传的源必须在 host 域");
+    }
+    if (destination.descriptor().domain != kMetalDomain) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传的目标必须在 Metal 域");
+    }
+    if (source.descriptor().byteSize != descriptor.byteSize ||
+        source.descriptor().elementStride != descriptor.elementStride) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传要求两端的缓冲描述一致");
+    }
+    // **Metal 的缓冲可主机映射**（纹理不可），所以这一条不需要 blit：直接映射
+    // 目标再拷。把两者合成一个"能不能映射"的布尔会在其中一侧上错。
+    auto readable = hostAccess_->mapReadBuffer(source);
+    if (!readable) return std::move(readable).error();
+    auto writable = mapOutputBuffer(destination, descriptor);
+    if (!writable) return std::move(writable).error();
+    std::memcpy(writable.value()->data(), readable.value()->data(),
+                descriptor.byteSize);
+    ++transfers_;
+    bytes_ += descriptor.byteSize;
+    return success();
+}
+
 Status MetalResourceAccess::uploadFromHost(const ImageSurface& source,
                                            const WritableLease& destination,
                                            const ImageDescriptor& descriptor) {
