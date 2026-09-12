@@ -15,6 +15,8 @@ add_library(pano_recipe_studio1211 STATIC
     src/ai_flow.cpp
     src/ai_stitch.cpp
     src/compensation_alpha.cpp
+    src/compensation_tables.cpp
+    src/column_compensation_build.cpp
     src/compensation_frame.cpp
     src/compensation_pipeline.cpp
     src/compensation_gains.cpp
@@ -68,6 +70,10 @@ set_target_properties(pano_recipe_studio1211 PROPERTIES
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # 对应旧的 seam_blend_portable.cpp 一类：显式乘加序列不得被重组为 fma。
     set_property(SOURCE src/multiband_weights.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+    # 旧的 buildRenderFrame 顶上写着 `#pragma clang fp contract(off)`；
+    # 它里面唯一的浮点运算是 alpha 帽长度的 ceil，重组成 fma 会让长度差一。
+    set_property(SOURCE src/column_compensation_build.cpp
         APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
     # src/exposure.cpp 与 src/seam.cpp 在旧工程中**没有**关闭收缩，
     # 因此这里也不关闭——否则逐位对照会失败。
@@ -241,6 +247,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME recipe.studio1211.oq101_limits
         COMMAND pano_test_recipe_oq101_limits)
     set_tests_properties(recipe.studio1211.oq101_limits PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_compensation_tables
+        tests/test_compensation_tables.cpp)
+    target_link_libraries(pano_test_recipe_compensation_tables
+        PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_recipe_compensation_tables PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.compensation_tables
+        COMMAND pano_test_recipe_compensation_tables)
+    set_tests_properties(recipe.studio1211.compensation_tables PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 
     add_executable(pano_test_recipe_oq101_graph tests/test_oq101_graph.cpp)

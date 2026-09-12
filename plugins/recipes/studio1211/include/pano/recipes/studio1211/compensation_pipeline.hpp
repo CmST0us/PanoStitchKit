@@ -21,8 +21,10 @@
 #include <cstddef>
 #include <vector>
 
+#include "pano/contracts/column_compensation.hpp"
 #include "pano/core/result.hpp"
 #include "pano/platforms/host/image_view.hpp"
+#include "pano/recipes/studio1211/compensation_alpha.hpp"
 #include "pano/recipes/studio1211/compensation_gains.hpp"
 #include "pano/recipes/studio1211/compensation_histogram.hpp"
 #include "pano/recipes/studio1211/compensation_postprocess.hpp"
@@ -78,5 +80,48 @@ Result<CompensationAnalyzedImages> analyzeCompensationImages(
     const platforms::host::ImageSpan& second,
     const CompensationImageState& state,
     const CompensationImageOptions& options);
+
+// —— 一帧补偿的最后一步：摆成 `ColumnCompensationView` 的形状 ——
+//
+// 这一步只有映射，没有运算。但映射正是这条链上最容易错的一环：求解结果的六个
+// 平面是「左 Y/Cr/Cb，右 Y/Cr/Cb」，而边缘补偿那条路的六个平面是「左 Y、右 Y、
+// 左 Cr、右 Cr、左 Cb、右 Cb」——两种顺序都存在，接错不报错。
+//
+// ## 这条路**没有**边缘表，那不是还没做
+//
+// 旧实现在 `src/compensation_images.cpp` 里写明了原因：
+// `ai_compensateWarpedSeams 0x4ed98..0x4ed9c` 把 load 出来的 s0 当 d0 存，
+// 高 32 位清掉了 Stitcher +0x14c，于是那个 getter **省略全部 edge key**。
+// `tests/test_compensation_images.cpp` 与
+// `tests/test_high_precision_compensation_parameters.cpp` 把这件事钉成了断言。
+// 所以 `edgeExtAlphaHeight` 恒为 0，边缘那三张表是 1 宽占位。哪天有证据说
+// 某条路要带边缘表，那是给这里加一个入口，不是改这一个。
+
+// `ColumnCompensationView` 全是 span，底下的数组要有人持有。
+struct ColumnCompensationStorage {
+    std::size_t factorWidth = 0;
+    std::int32_t extAlphaHeight = 0;
+    // **左 Y/Cr/Cb，然后右 Y/Cr/Cb**，与 `CompensationSmoothedColumns::gains`
+    // 同序。
+    std::array<std::vector<float>, 6> factors;
+    // 两路的逐列灰度。柱面着色器不读它，但它占一张表的编号。
+    std::array<std::vector<float>, 2> gray;
+    // 两路的 alpha 帽。长度即 `extAlphaHeight`。
+    std::array<std::vector<float>, 2> alphas;
+
+    ColumnCompensationView view() const noexcept;
+};
+
+// `columns` 来自 `CompensationSolvedFrame::output.columns`；`alpha` 来自
+// `createCompensationAlphaLayout()`。
+//
+// `extAlphaHeight` 由 `ceil(max(0, (extentScale - 1) * alphaSourceHeight))`
+// 算出，并与 `alpha.caps` 的实际长度**对照**。旧实现特意让这两条算式分开走
+// （getter 用减法再乘，initMask 用融合的 cap 尺寸），长度不一致时拒绝而不是
+// 取其中一个——两个来源分叉时，取哪一个都会让 alpha 在接缝一侧错位一整段。
+Result<ColumnCompensationStorage> buildColumnCompensation(
+    const CompensationSmoothedColumns& columns,
+    const CompensationAlphaLayout& alpha, std::size_t factorWidth,
+    std::size_t alphaSourceHeight, float extentScale);
 
 }  // namespace pano::recipes::studio1211
