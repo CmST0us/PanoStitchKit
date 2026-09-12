@@ -26,7 +26,9 @@ void main() {
     v_master_uv = in_master_uv;
     v_slave_uv = in_slave_uv;
     v_model_uv = in_model_uv;
-    gl_Position = in_position;
+    // 纵向翻一下，让光栅化直接写成自上而下——理由见 `pano_rect.cpp` 里同一处
+    // 的那一段（D-8）。model_uv 是顶点属性，不跟着翻，所以分支边界不变。
+    gl_Position = vec4(in_position.x, -in_position.y, in_position.zw);
 }
 )GLSL";
 
@@ -544,9 +546,9 @@ Result<Rgba16FloatBuffer> cylinder(GlesContext& context, GlesResourceCache& cach
 
     auto framebuffer = cache.framebuffer("cylinder.readback");
     if (!framebuffer) return std::move(framebuffer).error();
-    // 光栅化产生的纹理首行在底部，读回时翻转。
+    // 光栅化现在就写成自上而下（见顶点着色器里那一段），读回**不再翻**。
     return readBackRgba16Float(api, framebuffer.value(), target.value(),
-                               outputWidth, outputHeight, true);
+                               outputWidth, outputHeight, false);
 }
 
 }  // namespace pano::platforms::gles::kernels

@@ -465,9 +465,10 @@ int main() {
                 check(target.operator bool(), "nearest seam 渲染成功");
                 auto framebuffer = cache.framebuffer("probe.readback");
                 if (target && framebuffer) {
+                    // 光栅化现在就写成自上而下（D-8 已统一），读回不再翻。
                     auto got = pano::platforms::gles::readBackRgba16Float(
                         api, framebuffer.value(), target.value(), kSeamWidth, 64,
-                        true);
+                        false);
                     check(got.operator bool(), "nearest seam 结果读回成功");
                     if (got) {
                         const auto& a = linearResult.value().half_bits;
