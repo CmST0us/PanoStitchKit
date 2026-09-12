@@ -85,6 +85,11 @@ Result<ClipTransportReport> transportClip(
     std::size_t stallRounds = 0;
     bool eof = false;
     while (!eof || pending.has_value()) {
+        if (!pending.has_value() && options.maxFramePairs != 0U &&
+            report.videoPacketsIn >= options.maxFramePairs * 2U) {
+            // 够了就不再读新包，但**照常排干**：停在这里的文件要是合法的。
+            break;
+        }
         if (!pending.has_value()) {
             auto packet = source.readPacket();
             if (!packet) return std::move(packet).error();

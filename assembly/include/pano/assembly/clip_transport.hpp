@@ -56,6 +56,13 @@ struct ClipTransportOptions {
     // **必须有这个上限。** 没有它，一个卡住的 provider 会让导出无声地转到天荒地老，
     // 而那比一条错误更难查。0 表示不限，只该在调试时用。
     std::size_t maxStallRounds = 4096;
+
+    // 只搬前多少**对**视频包（每帧两路各一个包）。0 表示整片。
+    //
+    // 它是**诊断用的闸门**，不是产品选项：一条新链第一次跑真素材时，能先要五帧
+    // 比要四百五十五帧有用得多。到了这个数就停止读新包，然后照常排干——所以停在
+    // 这里的文件是合法的，只是短。
+    std::size_t maxFramePairs = 0;
 };
 
 struct ClipTransportReport {

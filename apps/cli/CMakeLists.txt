@@ -25,10 +25,21 @@ set_target_properties(pano-stitch PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_B
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(pano-stitch PROPERTIES INSTALL_RPATH "$ORIGIN/${PSK_INSTALL_RUNTIME_REL}")
 endif()
+# 新架构的导出命令。**只链新目标**：它不认识 `panostitchkit`（旧库），这一条
+# 本身就是"新链能不能独立跑完一条片段"的证据。
+add_executable(pano-export export.cpp)
+target_link_libraries(pano-export PRIVATE Pano::Assembly)
+set_target_properties(pano-export PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(pano-export PROPERTIES
+        INSTALL_RPATH "$ORIGIN/${PSK_INSTALL_RUNTIME_REL}")
+endif()
+
 add_executable(pano-inspect inspect.cpp)
 target_link_libraries(pano-inspect PRIVATE PanoStitchKit::panostitchkit)
 set_target_properties(pano-inspect PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(pano-inspect PROPERTIES INSTALL_RPATH "$ORIGIN/${PSK_INSTALL_RUNTIME_REL}")
 endif()
-install(TARGETS pano-stitch pano-inspect RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS pano-stitch pano-export pano-inspect RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
