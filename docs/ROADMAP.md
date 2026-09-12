@@ -3065,6 +3065,7 @@ tools/dev/clean.sh --dry-run                  # 分类展示候选，只作用�
 | **D-6** | ~~RGA 的 YUV→RGB 实际按 BT.601~~ —— **2026-09-12 已改正**，色彩空间字段挪到目的通道上 | 实测确认过它属于**目的**通道，而 legacy 把 YUV→RGB 的值写在了**源**通道上、被静默忽略、回落到 BT.601——代码注释与头文件都写着 BT.709。这是一处真实缺陷。改正时同时改两条路（`src/rga_video.cpp` 与新 provider），契约测试从"钉住缺陷"翻成"钉住改正"。**原先记的影响面是错的**：这条评估写着「作用于每一帧输入：修了会改变全部输出」，而实测只有 `--dma-input rgba` 变了——默认的 `nv15` 是直接导入、RGA 不参与输入，`nv12` 那次是 YUV→YUV 重排、根本没设过这个字段。四个摘要记在 [behavior-baseline §2.3](validation/behavior-baseline.md)。 |
 | **D-7** | **RK3588 上的 `ordinary-fp16.rknn` 输出与同一份权重的参考图不一致，本次迁移原样复现，不修** | 迁移 RKNN 适配器时量出来的（`tests/test_migration_rknn_inference.cpp`，板子实测）：新适配器与被替换的 `src/internal/ordinary_rknn.hpp` **逐位相同**（46080/46080），新 host provider 与遗留 portable CPU 后端也一致（相关 1.0000）——两侧各自都对。但 **NPU 这条路与参考图不相关**：相关 −0.2001，流场峰值 1.14 对 19.34。再量一步看清了性质：喂一对**全黑**的输入，NPU 给出的流场与喂真实纹理时几乎一样（峰值 1.07 对 1.14，相关 0.79，前八个值完全相同）——**这个 .rknn 在 RK3588 上的输出基本不随输入变化**。已排除的因素：输入归一化（[0,255] / [-1,1] / [0,1] 三种喂法结果几乎不变）、`pass_through` 与 FP16 直喂、R/B 通道顺序、NPU 核掩码（0_1_2 / 0 / auto 完全相同）、输出取法（`want_float` 0 与 1 逐位相同）。**2026-09-12 补上判据：问题在转换，不在复刻。** 迁进 Core ML 的那条路（`sdk.migration_coreml_inference`）跑的是 **.rknn 转换之前**的那个模型，而它与 CPU 复刻的相关是 **1.0000**（峰值 19.3438 对 19.4049，差的是 FP16 输出与 FP32 计算）。所以复刻是对的，剩下的嫌疑全在 .rknn 的转换或它在 RK3588 上的执行——那是模型工具链的事，不是适配层的。**影响面**：`apps/cli/stitch_linux.cpp:151` 在没有显式指定后端时默认走 `--rknn-model`，所以这是 RK3588 产品路径上的缺陷，且早于这次重构。**只在合成纹理上量过**，真实重叠带素材上的表现未测。迁移期原样保留，由 D-7 绊线钉住：那条断言的是**缺陷仍在**，修好的那天它会红，逼这个决定单独立项而不是混进一次重构。 **2026-09-12 归因到四个算子。** 在板子上装 RKNN-Toolkit2 2.3.2 重做了一次转换：新模型与仓库里那份字节不同、行为完全一样（峰值 1.1357、相关 −0.2002），所以不是一次坏掉的转换。导出的 ONNX 用 onnxruntime 验过是**好的**（[0,255] 量级下两种纹理相关 0.935、交换两路相关 0.853）。再用**厂商自己的** `RKNN.inference`（不经过本项目的 C++）跑同一份输入：ONNX 峰值 5.78–14.55、RKNN 峰值 0.99–6.71、两者相关 0.15 / −0.21 / 0.24 / −0.19——这同时排除了本项目的适配、输入喂法与布局、以及导出。编译日志里有**四条** `E RKNN: Unkown op target: 0`，而算子表里恰好四个 `Resize`（`mode=linear`、`coordinate_transformation_mode=align_corners`、`scales=[1,1,2,2]`、`roi` 为空）被指派到 CPU，**而编译仍然返回成功**——那就是它潜伏这么久的机制。修法两条（换上采样表达 / 把四个 Resize 切出模型自己做），各自的代价见 [behavior-baseline §4.2](validation/behavior-baseline.md)。转换工具现在自己验产物：相关低于 0.99 即失败，实测立刻拦下这张图。 |
 | **D-8** | **GLES 域上光栅化产生的面行序倒置**，与所有其他域相反；`ComputeProviding` 这条路上暂不统一 | GL 的 framebuffer 首行在**底部**，所以光栅化写出的纹理是自下而上的（compute 写出的不是——那条路首行在顶部）。便利入口 `kernels::panoRect()` / `kernels::cylinder()` 在读回时翻转，于是它们交出的是自上而下的图；而 `ComputeProviding` 交出去的是**纹理本身**，`GlesResourceAccess::copyToHost` 逐行照读。于是同一个 `ImageSurface` 在 GLES 域上是自下而上的，在 host / Metal / 上传出来的 GLES 纹理上是自上而下的——而`ImageDescriptor` 里没有表达行序的字段。**统一的正确做法是让光栅化就写成自上而下**（顶点着色器翻 y，读回不再翻），但 PanoRect 那条路用负 viewport 原点做局部渲染，翻 y 要重算那个偏移，而它被逐位迁移测试钉着；而且 fragment 里一旦用到 `gl_FragCoord.y` 就不等价。所以这件事单独立项，不混进这次重构。眼下由 `recipe.studio1211.gles_cylinder` 钉住**实际行为**：适配层的输出与便利入口**行序倒置后**逐位相同，并显式断言不倒置时不相同（参考图上下不对称）。PanoRect 那条路同样如此。 |
+| **D-9** | **`ResourceAccess` 只声明了到主机的方向**，于是没有任何中立层能把主机字节送进设备域 | 协议里有 `copyToHost`，没有反方向。上行是每个 provider 自己的入口：`MetalResourceAccess::uploadFromHost` 与 `GlesResourceAccess::uploadFromHost` 的**签名一字不差**，却都不在协议里（Metal 那侧的注释把这件事写成了有意的：「它不在 `ResourceAccess` 协议里，因为协议只声明了到主机的方向」）。配套的第二半是 `DeviceResourceServices` 只给 `allocator()` 与 `executor()`、不给 access——所以即使协议补齐了，拿到一组设备服务的人也还是碰不到映射口。**后果不是"少一个便利函数"**：`test_metal_cylinder_compute.cpp` 与 `test_gles_cylinder_compute.cpp` 各自手写了一份 `uploadImage`，`test_native_decode_chain.cpp` 又写了第三份；而 `Oq101BindingResources`（网格、遮罩、texcoord、七张补偿表）至今只能在用例里装起来，组合根装不出来——这正是 P5 第 2、3 项卡住的地方，也是"三个件都好了，件与件之间那条缝没人穿过"这个反复出现的形状的又一例。|
 
 ---
 
@@ -3649,6 +3650,28 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
    ——`Oq101Bindings` 收的是算好的结果。
 2. **逐列颜色补偿的七张表**要有人算并上传。它们是 `cylinder_cpst` 的输入，不是某个
    stage 的产物。
+   * **算与摆已经做完。** `compensation_tables.hpp` 是这七张表的槽位与打包格式的
+     **唯一**一份定义：枚举 + 通道数 + 名字 + `cylinderCpstImageIndex()`，host / Metal
+     / GLES 三个适配和两个 GPU 用例现在都从这一份取，不再各写一遍下标。
+     `buildColumnCompensation()` 把一帧求解结果摆成 `ColumnCompensationView`，并复刻
+     旧实现那条 `ceil((extent-1)*height)` 的帽长算式（单独一个 .cpp 并关掉浮点收缩：
+     旧的 `buildRenderFrame` 顶上就写着 `#pragma clang fp contract(off)`，重组成 fma
+     会让帽长差一）。`sdk.migration_column_compensation` 拿旧实现**自己的**分析结果
+     喂新组装，再按 host 适配拆表的顺序拆回来，与旧的 `cylinder_cpst` 三帧 × 十行逐位
+     相同；九个变异里八个被抓，剩下那个（`extAlphaHeight` 读 caps 长度而不是算式）在
+     帽长对照存在的前提下**可证等价**。
+   * 这条路**没有边缘表**，那不是还没做：旧实现的注释指明
+     `ai_compensateWarpedSeams 0x4ed98..0x4ed9c` 把 load 出来的 s0 当 d0 存，高 32 位
+     清掉了 Stitcher +0x14c，于是那个 getter 省略全部 edge key；
+     `test_compensation_images.cpp` 与 `test_high_precision_compensation_parameters.cpp`
+     早就把这件事钉成了断言，新的对照也断言了它。
+   * **还差"上传"**，而它撞到了一个契约缺口：`ResourceAccess` 只声明了到主机的方向
+     （`copyToHost`），上行是每个 provider 自己的入口
+     （`MetalResourceAccess::uploadFromHost` / `GlesResourceAccess::uploadFromHost`，
+     签名一致但不在协议里），并且 `DeviceResourceServices` 只给 `allocator()` 与
+     `executor()`、不给 access。于是**没有任何中立层能把一张表送上 GPU**——这正是两个
+     GPU 用例各自手写一份 `uploadImage` 的原因，也是 `Oq101BindingResources` 至今只能
+     在用例里装起来的原因。见下面的 D-9。
 3. **容器两端**的接线（OSV 解复用 → 会话 → MP4 封装）。两个插件都在，缺的是驱动。
 4. 一条**端到端对拍**：新链的导出与 `b31bddd` 的逐字节比较。在那之前不能说"搬完了"。
 

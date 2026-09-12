@@ -5,6 +5,7 @@
 
 #include "pano/platforms/metal/kernels/cylinder.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
+#include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -390,6 +391,12 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
         &resources.factor01,     &resources.alpha,
         &resources.meanGray,     &resources.edgeFactor00,
         &resources.edgeFactor01, &resources.edgeAlpha};
+    // 表的位置只有 `compensation_tables.hpp` 一份说法。这里用它核对，而不是
+    // 让第 3 到第 9 格的下标在这个文件里再写一遍。
+    static_assert(kCylinderCpstFirstTableInput == 3U,
+                  "七张表前面是 slave、master、seam 三张图");
+    static_assert(cylinderCpstImageIndex(CompensationTableSlot::meanGray) == 6U,
+                  "mean_gray 占第 6 格");
     for (unsigned index = 0; index < 10U; ++index) {
         auto handle = texture(images[index]);
         if (!handle) return std::move(handle).error();

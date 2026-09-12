@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "pano/platforms/host/image16.hpp"
+#include "pano/recipes/studio1211/compensation_tables.hpp"
 
 namespace pano::recipes::studio1211 {
 namespace {
@@ -506,20 +507,25 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinderCpst(
     // 七张补偿表：一行高的 float32。四通道的三个分量装 Y/Cr/Cb，两通道的装
     // master/slave 两路——与 Metal 那边的纹理布局是同一套，因为那边它们本来
     // 就是这七张纹理。
-    const bool wide[7] = {true, true, false, false, true, true, false};
-    for (unsigned table = 0; table < 7U; ++table) {
-        const ImageDescriptor& descriptor = images[3U + table].descriptor();
+    // 哪一张几个通道由 `compensation_tables.hpp` 说，不在这里再写一份。
+    for (unsigned table = 0; table < kCompensationTableCount; ++table) {
+        const auto slot = static_cast<CompensationTableSlot>(table);
+        const ImageDescriptor& descriptor =
+            images[cylinderCpstImageIndex(slot)].descriptor();
         if (descriptor.height != 1U || descriptor.width == 0U ||
             descriptor.sample != SampleType::float32 ||
             descriptor.bitsPerSample != 32) {
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                             "逐列补偿表必须是一行高的 float32");
+                             "逐列补偿表必须是一行高的 float32")
+                .with("table", compensationTableName(slot));
         }
-        const ChannelOrder expected =
-            wide[table] ? ChannelOrder::rgba : ChannelOrder::rg;
+        const ChannelOrder expected = compensationTableChannels(slot) == 4U
+                                          ? ChannelOrder::rgba
+                                          : ChannelOrder::rg;
         if (descriptor.channels != expected) {
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                             "逐列补偿表的通道数与它承载的分量数不符");
+                             "逐列补偿表的通道数与它承载的分量数不符")
+                .with("table", compensationTableName(slot));
         }
     }
 
@@ -560,9 +566,11 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinderCpst(
 
     // 七张表拆回二十行。**顺序写出来**：装错一个分量不会报错，只会让补偿在
     // 某一路或某一个通道上失效。
-    std::unique_ptr<MappedImageView> tables[7];
-    for (unsigned table = 0; table < 7U; ++table) {
-        auto view = access_->mapRead(images[3U + table]);
+    std::unique_ptr<MappedImageView> tables[kCompensationTableCount];
+    for (unsigned table = 0; table < kCompensationTableCount; ++table) {
+        auto view = access_->mapRead(
+            images[cylinderCpstImageIndex(
+                static_cast<CompensationTableSlot>(table))]);
         if (!view) return std::move(view).error();
         tables[table] = std::move(view).value();
     }
@@ -570,7 +578,11 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinderCpst(
                          unsigned channels) -> Result<std::vector<float>> {
         auto plane = tables[table]->plane(0U);
         if (!plane) return std::move(plane).error();
-        const std::size_t width = images[3U + table].descriptor().width;
+        const std::size_t width =
+            images[cylinderCpstImageIndex(
+                       static_cast<CompensationTableSlot>(table))]
+                .descriptor()
+                .width;
         const auto* values =
             reinterpret_cast<const float*>(plane.value().data);
         std::vector<float> out(width);
@@ -585,24 +597,33 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitCylinderCpst(
     cpst.edge_ext_alpha_h = params.edgeExtAlphaHeight;
     struct Slot {
         std::vector<float>* target;
-        unsigned table;
+        CompensationTableSlot table;
         unsigned channel;
-        unsigned channels;
     };
+    // 表号与通道数都从枚举取：数字写在这里就会变成第二份说法，而两份说法
+    // 分叉时画面只是某一路补偿失效。
+    constexpr auto kFactor00 = CompensationTableSlot::factor00;
+    constexpr auto kFactor01 = CompensationTableSlot::factor01;
+    constexpr auto kAlpha = CompensationTableSlot::alpha;
+    constexpr auto kMeanGray = CompensationTableSlot::meanGray;
+    constexpr auto kEdge00 = CompensationTableSlot::edgeFactor00;
+    constexpr auto kEdge01 = CompensationTableSlot::edgeFactor01;
+    constexpr auto kEdgeAlpha = CompensationTableSlot::edgeAlpha;
     const Slot slots[] = {
-        {&cpst.y00, 0U, 0U, 4U},        {&cpst.cr00, 0U, 1U, 4U},
-        {&cpst.cb00, 0U, 2U, 4U},       {&cpst.y01, 1U, 0U, 4U},
-        {&cpst.cr01, 1U, 1U, 4U},       {&cpst.cb01, 1U, 2U, 4U},
-        {&cpst.alpha00, 2U, 0U, 2U},    {&cpst.alpha01, 2U, 1U, 2U},
-        {&cpst.mean_gray00, 3U, 0U, 2U},{&cpst.mean_gray01, 3U, 1U, 2U},
-        {&cpst.edge_y_00, 4U, 0U, 4U},  {&cpst.edge_cr_00, 4U, 1U, 4U},
-        {&cpst.edge_cb_00, 4U, 2U, 4U}, {&cpst.edge_y_01, 5U, 0U, 4U},
-        {&cpst.edge_cr_01, 5U, 1U, 4U}, {&cpst.edge_cb_01, 5U, 2U, 4U},
-        {&cpst.edge_alpha_00, 6U, 0U, 2U},
-        {&cpst.edge_alpha_01, 6U, 1U, 2U},
+        {&cpst.y00, kFactor00, 0U},         {&cpst.cr00, kFactor00, 1U},
+        {&cpst.cb00, kFactor00, 2U},        {&cpst.y01, kFactor01, 0U},
+        {&cpst.cr01, kFactor01, 1U},        {&cpst.cb01, kFactor01, 2U},
+        {&cpst.alpha00, kAlpha, 0U},        {&cpst.alpha01, kAlpha, 1U},
+        {&cpst.mean_gray00, kMeanGray, 0U}, {&cpst.mean_gray01, kMeanGray, 1U},
+        {&cpst.edge_y_00, kEdge00, 0U},     {&cpst.edge_cr_00, kEdge00, 1U},
+        {&cpst.edge_cb_00, kEdge00, 2U},    {&cpst.edge_y_01, kEdge01, 0U},
+        {&cpst.edge_cr_01, kEdge01, 1U},    {&cpst.edge_cb_01, kEdge01, 2U},
+        {&cpst.edge_alpha_00, kEdgeAlpha, 0U},
+        {&cpst.edge_alpha_01, kEdgeAlpha, 1U},
     };
     for (const Slot& slot : slots) {
-        auto values = row(slot.table, slot.channel, slot.channels);
+        auto values = row(static_cast<unsigned>(slot.table), slot.channel,
+                          compensationTableChannels(slot.table));
         if (!values) return std::move(values).error();
         *slot.target = std::move(values).value();
     }

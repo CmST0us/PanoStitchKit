@@ -34,6 +34,7 @@
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/recipes/studio1211/gles_compute.hpp"
+#include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
@@ -105,17 +106,6 @@ ImageDescriptor bgra8(std::uint32_t width, std::uint32_t height) {
     descriptor.bitsPerSample = 8;
     descriptor.hasAlpha = true;
     descriptor.validRegion = Rect{0, 0, width, height};
-    return descriptor;
-}
-
-ImageDescriptor tableDescriptor(std::uint32_t width, bool wide) {
-    ImageDescriptor descriptor;
-    descriptor.width = width;
-    descriptor.height = 1;
-    descriptor.sample = SampleType::float32;
-    descriptor.channels = wide ? ChannelOrder::rgba : ChannelOrder::rg;
-    descriptor.bitsPerSample = 32;
-    descriptor.validRegion = Rect{0, 0, width, 1};
     return descriptor;
 }
 
@@ -217,36 +207,6 @@ Payload makePayload() {
     return payload;
 }
 
-// 七张表的打包。**与三个适配里的顺序是同一份。**
-struct TableSpec {
-    bool wide;
-    std::uint32_t width;
-    int rows[3];
-};
-
-const TableSpec kTables[7] = {
-    {true, kSeamWidth, {0, 1, 2}},
-    {true, kSeamWidth, {3, 4, 5}},
-    {false, static_cast<std::uint32_t>(kAlphaHeight), {6, 7, -1}},
-    {false, kSeamWidth, {8, 9, -1}},
-    {true, kSeamWidth, {10, 11, 12}},
-    {true, kSeamWidth, {13, 14, 15}},
-    {false, static_cast<std::uint32_t>(kEdgeAlphaHeight), {16, 17, -1}},
-};
-
-std::vector<float> packTable(const Payload& payload, const TableSpec& spec) {
-    const unsigned channels = spec.wide ? 4U : 2U;
-    std::vector<float> packed(static_cast<std::size_t>(spec.width) * channels,
-                              0.0F);
-    for (unsigned channel = 0; channel < 3U; ++channel) {
-        if (spec.rows[channel] < 0) break;
-        const std::vector<float>& row = payload.rows[spec.rows[channel]];
-        for (std::uint32_t x = 0; x < spec.width && x < row.size(); ++x) {
-            packed[static_cast<std::size_t>(x) * channels + channel] = row[x];
-        }
-    }
-    return packed;
-}
 
 }  // namespace
 
@@ -424,12 +384,20 @@ int main() {
     images.push_back(slaveSurface.value());
     images.push_back(masterSurface.value());
     images.push_back(seamSurface.value());
-    for (const TableSpec& spec : kTables) {
-        const std::vector<float> packed = packTable(payload, spec);
+    // 七张表的**顺序与打包由配方那一份负责**（`compensation_tables.hpp`）。
+    // 这个用例第一版手抄了一遍那张表，错了一格：mean_gray 绑成了
+    // edgeFactor00，板子上 32768 个半字里 7166 个不同。
+    auto packedTables = packCompensationTables(compensation);
+    if (!packedTables) {
+        check(false, "打包七张补偿表失败：" + packedTables.error().message());
+        return 1;
+    }
+    for (unsigned slot = 0; slot < kCompensationTableCount; ++slot) {
+        const std::vector<float>& values = packedTables.value().values[slot];
         auto table = uploadImage(*hostPool, *hostAccess, *glesPool.value(),
                                  glesAccess,
-                                 tableDescriptor(spec.width, spec.wide),
-                                 packed.data(), packed.size() * sizeof(float));
+                                 packedTables.value().descriptors[slot],
+                                 values.data(), values.size() * sizeof(float));
         if (!table) {
             check(false, "上传补偿表失败：" + table.error().message());
             return 1;

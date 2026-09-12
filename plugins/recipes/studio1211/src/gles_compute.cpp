@@ -6,6 +6,7 @@
 #include "pano/platforms/gles/fence.hpp"
 #include "pano/platforms/gles/kernels/cylinder.hpp"
 #include "pano/platforms/gles/kernels/pano_rect.hpp"
+#include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -439,6 +440,9 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
         &bindings.factor00,     &bindings.factor01,      &bindings.alpha,
         nullptr,                &bindings.edgeFactor00,  &bindings.edgeFactor01,
         &bindings.edgeAlpha};
+    // 那一格是哪一张表由 `compensation_tables.hpp` 说，不由这张表的写法说。
+    static_assert(cylinderCpstImageIndex(CompensationTableSlot::meanGray) == 6U,
+                  "空的那一格必须正好是 mean_gray");
     for (unsigned index = 0; index < 10U; ++index) {
         if (slots[index] == nullptr) continue;
         auto handle = texture(images[index]);
@@ -464,10 +468,22 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     // 是那几张面的事实。参数块里再写一遍就是给同一件事留两份可以分叉的事实。
     // 下标与上面那张绑定表**同一套**：3=factor00、5=alpha、7=edgeFactor00、
     // 9=edgeAlpha（6 是 mean_gray）。这四个宽度错一个就是整片偏色。
-    scalars.factorWidth = images[3].descriptor().width;
-    scalars.alphaWidth = images[5].descriptor().width;
-    scalars.edgeFactorWidth = images[7].descriptor().width;
-    scalars.edgeAlphaWidth = images[9].descriptor().width;
+    scalars.factorWidth =
+        images[cylinderCpstImageIndex(CompensationTableSlot::factor00)]
+            .descriptor()
+            .width;
+    scalars.alphaWidth =
+        images[cylinderCpstImageIndex(CompensationTableSlot::alpha)]
+            .descriptor()
+            .width;
+    scalars.edgeFactorWidth =
+        images[cylinderCpstImageIndex(CompensationTableSlot::edgeFactor00)]
+            .descriptor()
+            .width;
+    scalars.edgeAlphaWidth =
+        images[cylinderCpstImageIndex(CompensationTableSlot::edgeAlpha)]
+            .descriptor()
+            .width;
 
     if (Status ok = platforms::gles::kernels::encodeCylinderInto(
             *context_, meshSlot_, bindings, options, scalars, params.outputWidth,
