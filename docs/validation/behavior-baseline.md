@@ -178,8 +178,35 @@ nv12 那次都不是。
    的末位舍入差异，不是编译器的 fma 收缩选择。在 `compensation_alpha` 上做过
    完整分段定量——107,074 次 `powf` 里 259 次不同，**每一处恰好 1 ulp**，且没有
    任何差异绕过 `pow` 产生。因此这条的验收标准改为「幅度不超过 1 ulp 且经由
-   `pow`/`exp` 产生」，而不是「逐位相同」。`compensation_frame` 既不收缩也不调用
-   任何超越函数，仍未归因。详见 [fp-contract 结论](fp-contract-hypothesis.md)。
+   `pow`/`exp` 产生」，而不是「逐位相同」。详见
+   [fp-contract 结论](fp-contract-hypothesis.md)。
+
+   **2026-09-12：`compensation_frame` 也归因了。** 此前记的是「它既不收缩也不调用
+   任何超越函数，仍未归因」——那句话对**文件**成立，对**计算**不成立：
+   `src/compensation_frame.cpp` 只有 19 行、自己一次算术都没有，它是
+   `adjustDjiCompensationGainFactors` → `calculateDjiCompensationGains` →
+   `postprocessDjiCompensationGains` → `refreshDjiCompensationHistory` 的复合，
+   而其中三个都调用 `powf`/`expf`。
+
+   拿同一份夹具在两个平台上把输出的位模式逐字倒出来比过（各 24,530,608 个 32 位字，
+   320 帧独立 + 80 个四帧序列）：
+
+   | | |
+   | --- | --- |
+   | 不同的字 | 118,365 / 24,530,608（**0.483%**） |
+   | ulp 距离 1 / 2 / 3 / 4 | 88,728 / 29,201 / 340 / 96 |
+   | 最大 ulp | **4** |
+
+   所以它是**同一个 libm 差异经由复合累积**的结果：单次调用差 1 ulp，四个模块串起来
+   最多到 4 ulp。**而且没有被类别判断放大**——`classes` 是由比较得出的整数，一次
+   1 ulp 的差异若在阈值附近翻转了某个类别，输出会差到远超几个 ulp；实测最大只有
+   4 ulp，说明这种放大没有发生。
+
+   哈希式的 golden 说不出这些：它只能回答"变了没有"，所以这一条才一直悬着。
+
+   这条数字同时定下了 `NumericalPolicy::boundedError` 的默认上界（ROADMAP §7.1）：
+   **一步之后是 4 ulp / 0.5%，不是单次调用的 1 ulp / 0.24%**——复合会累积，而
+   `Composition` 承诺的是整条链。
 2. **OQ101 三帧跨次差异**：普通 NN 6,606 帧对照中未归因。
 3. **高精度长序列**：3,274 帧后停止，未覆盖完整素材。
 4. **GLES 后端无视遮罩的 `srgb_sampling`**（2026-09-11 迁移 PanoRect 时发现）。
