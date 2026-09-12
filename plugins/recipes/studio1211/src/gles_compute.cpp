@@ -4,9 +4,12 @@
 #include <utility>
 
 #include "pano/platforms/gles/fence.hpp"
+#include "pano/platforms/gles/kernels/ai_resample.hpp"
 #include "pano/platforms/gles/kernels/cylinder.hpp"
 #include "pano/platforms/gles/kernels/global_rotation.hpp"
 #include "pano/platforms/gles/kernels/pano_rect.hpp"
+#include "pano/recipes/studio1211/ai_compute.hpp"
+#include "pano/recipes/studio1211/ai_flow.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 
@@ -41,6 +44,31 @@ bool isMask(const ImageDescriptor& descriptor) {
         descriptor.color.transfer == ColorSpec::Transfer::linear;
 }
 
+// 与 host 那份 AI 适配**逐条相同**的判据。两边对同一个 kernel 名给出不同的
+// supports()，就等于同一个契约有两种解释。
+bool isSeam(const ImageDescriptor& descriptor) {
+    if (descriptor.sample != SampleType::unorm8 ||
+        descriptor.bitsPerSample != 8 || !descriptor.hasAlpha) {
+        return false;
+    }
+    return descriptor.channels == ChannelOrder::bgra ||
+        descriptor.channels == ChannelOrder::rgba;
+}
+
+bool isModelInput(const ImageDescriptor& descriptor) {
+    return descriptor.width == kAiFlowInputWidth &&
+        descriptor.height == kAiFlowInputHeight &&
+        descriptor.sample == SampleType::unorm8 &&
+        descriptor.bitsPerSample == 8 &&
+        descriptor.channels == ChannelOrder::rgba;
+}
+
+bool isRgba8(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.bitsPerSample == 8 &&
+        descriptor.channels == ChannelOrder::rgba;
+}
+
 }  // namespace
 
 bool Studio1211GlesCompute::supports(const ComputeRequest& request) const {
@@ -66,6 +94,34 @@ bool Studio1211GlesCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
             isRgba16Float(request.output);
     }
+    // ---- AI 那四步里的**前两步** ----
+    //
+    // 板子上这条链唯一还掉回 CPU 的就是 AI 那四步，而前两步（降采样、motion 图）
+    // 只是同一个重采样 kernel 的两次调用——`kernels/ai_resample.cpp` 早就在，
+    // 而且与旧实现的 GLES 级联逐位对照过（`sdk.migration_gles_ai_resample`），
+    // 只是没有人把它接到 `ComputeProviding` 上。
+    //
+    // **这不只是省一次回读。** host 那份降采样用 float 双线性加 half 舍入，
+    // 而这一条用整数累加复刻硬件的双线性（权重量化到 1/256、`(sum+2048)>>12`）
+    // ——两者**不是**同一个数值契约（`ai_resample.hpp` 的抬头写着"用 float 插值
+    // 会在半个量化级上与 GPU 分叉"）。模型的输入因此不同，流场、融合与成片跟着
+    // 不同。所以这是一条**对拍**上的差异，不是性能项。
+    if (request.kernel == kAiPrepareKernel) {
+        // 与 host 那份逐条相同：两张 seam 进、两张模型输入出。
+        return request.imageInputCount == 2U && request.bufferInputCount == 0U &&
+            request.outputCount == 2U &&
+            request.parameterBytes == sizeof(AiPrepareKernelParameters) &&
+            isModelInput(request.output);
+    }
+    if (request.kernel == kAiMotionKernel) {
+        return request.imageInputCount == 2U && request.bufferInputCount == 0U &&
+            request.outputCount == 2U && request.parameterBytes == 0U &&
+            isRgba8(request.output) && request.output.width > 0U &&
+            request.output.height > 0U;
+    }
+    // **`studio1211.ai_compose` 不在这里，而那是有意的。** 那一步是 warp + 时序
+    // 滤波 + 融合 + 逐列补偿分析，还带跨帧状态；GLES 侧连平台层的着色器都还没有。
+    // 返回 true 然后在里面找一条近似的路，等于发明一个产品没有的行为。
     // **不认 `studio1211.cylinder`（colorAdjust=0）。** GLES 这条着色器与 Metal
     // 那条一样，**总是**应用 CPST（七张查表纹理），所以那条分支在这里没有对应
     // 实现。如实拒绝，而不是拿 CPST 那条顶上——顶上去不会报错，只会让没要求
@@ -148,7 +204,171 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
     if (request.kernel == kGlobalRotationKernel) {
         return submitGlobalRotation(request, images, parameters, outputs);
     }
+    if (request.kernel == kAiPrepareKernel) {
+        return submitAiPrepare(request, images, parameters, outputs);
+    }
+    if (request.kernel == kAiMotionKernel) {
+        return submitAiMotion(request, images, outputs);
+    }
     return submitPanoRect(request, images, buffers, parameters, outputs);
+}
+
+// 级联的二分降采样，与旧实现那一段一字不差：`h > 96*4` 时每轮宽高各减半，
+// 直到 `h < 96*4`。
+//
+// **采样方式是 `native`（驱动的 `texture()`），不是定点那条。** 旧实现 GLES 的
+// 产品级联每一次都传 `native=true`；定点那条复刻的是 Apple GPU 的双线性，给
+// Metal 那侧与单发的 `aiResample` 用。选错不会报错，只会让模型的输入与产品不同。
+//
+// **中间那几张仍然按旧实现的约定倒置存**（`flipOutput` 默认真），下一次调用用
+// `sourceFlipped` 抵消。这样每一次采样的纹素下标都与旧实现一字不差；自上而下只
+// 在**最后一次写回**时出现（见 `submitAiPrepare`），而那是纯粹的行置换。
+//
+// 返回最后一级的纹理，以及它是否倒置——调用方要据此设置最后那次的
+// `sourceFlipped`。没有级联时返回入参（自上而下，因为 D-8 之后 GLES 域如此）。
+Result<Studio1211GlesCompute::CascadeResult> Studio1211GlesCompute::encodeAiCascade(
+    platforms::gles::GlUint source, std::size_t width, std::size_t height,
+    const std::string& prefix) {
+    CascadeResult result{source, false};
+    std::size_t w = width;
+    std::size_t h = height;
+    if (h > kAiFlowInputHeight * 4U) {
+        unsigned level = 0;
+        do {
+            w /= 2U;
+            h /= 2U;
+            if (w == 0U || h == 0U) {
+                return makeError(domain::platform, ErrorCode::unsupported,
+                                 "AI 二分预处理产生了空纹理");
+            }
+            platforms::gles::kernels::ResampleOptions options;
+            options.filter = platforms::gles::kernels::ResampleFilter::linearHalf;
+            options.sampling = platforms::gles::kernels::ResampleSampling::native;
+            options.sourceFlipped = result.flipped;
+            options.flipOutput = true;
+            auto next = platforms::gles::kernels::encodeAiResample(
+                *context_, cache_, result.texture, w, h, options,
+                prefix + ".cascade." + std::to_string(level++));
+            if (!next) return std::move(next).error();
+            result.texture = next.value();
+            result.flipped = true;
+        } while (h >= kAiFlowInputHeight * 4U);
+    }
+    return result;
+}
+
+Status Studio1211GlesCompute::encodeResampleInto(
+    platforms::gles::GlUint target, platforms::gles::GlUint source,
+    bool sourceFlipped, std::size_t width, std::size_t height,
+    platforms::gles::kernels::ResampleFilter filter) {
+    platforms::gles::kernels::ResampleOptions options;
+    options.filter = filter;
+    options.sampling = platforms::gles::kernels::ResampleSampling::native;
+    options.sourceFlipped = sourceFlipped;
+    // stage 交出去的面在 GLES 域上自上而下（D-8）。
+    options.flipOutput = false;
+    return platforms::gles::kernels::encodeAiResampleInto(
+        *context_, target, source, width, height, options);
+}
+
+Result<ResourceLease> Studio1211GlesCompute::publishTexture(
+    WritableLease lease) {
+    // 与另外三步同理：发布**真的**完成信号。下游可能是 CPU 映射、RGA 或 NPU，
+    // 对它们 GL 的内存屏障不作保证。
+    auto completion =
+        platforms::gles::publishFence(context_->api(), context_->display());
+    if (!completion) return std::move(completion).error();
+    return std::move(lease).publish(completion.value());
+}
+
+Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitAiPrepare(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    AiPrepareKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    // **这条路没有那个开关的实现。** `filterVerticalAlphaEdges` 在旧实现里是
+    // `FilterBgraShader` 的一个分支，产品默认关着；接受 1 然后忽略它，等于交出
+    // 一份没有做那一步的结果而不报错。
+    if (params.filterVerticalAlphaEdges != 0U) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "GLES 这条 AI 降采样没有 filterVerticalAlphaEdges 的实现"
+                         "（产品默认关闭）");
+    }
+    if (!isSeam(images[0].descriptor()) || !isSeam(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "AI 降采样的两张输入必须是带 alpha 的 8 位 seam");
+    }
+    if (images[0].descriptor().width != images[1].descriptor().width ||
+        images[0].descriptor().height != images[1].descriptor().height) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "两张 seam 的尺寸必须一致");
+    }
+
+    std::vector<ResourceLease> published;
+    published.reserve(outputs.size());
+    for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
+        auto source = pool_->textureFor(images[eye].lease().descriptor());
+        if (!source) return std::move(source).error();
+        const std::string prefix =
+            "studio1211.ai.prepare." + std::to_string(eye);
+        auto cascaded = encodeAiCascade(source.value(),
+                                        images[eye].descriptor().width,
+                                        images[eye].descriptor().height, prefix);
+        if (!cascaded) return std::move(cascaded).error();
+
+        auto target = pool_->textureFor(outputs[eye].descriptor());
+        if (!target) return std::move(target).error();
+        // 级联之后到模型尺寸是**一次 5×5 高斯**，与旧实现那一步一字不差。
+        if (Status ok = encodeResampleInto(
+                target.value(), cascaded.value().texture,
+                cascaded.value().flipped, request.output.width,
+                request.output.height,
+                platforms::gles::kernels::ResampleFilter::gaussianSigma15);
+            !ok) {
+            return std::move(ok).error();
+        }
+        auto lease = publishTexture(std::move(outputs[eye]));
+        if (!lease) return std::move(lease).error();
+        published.push_back(std::move(lease).value());
+    }
+    ++dispatches_;
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitAiMotion(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<WritableLease> outputs) {
+    if (!isModelInput(images[0].descriptor()) ||
+        !isModelInput(images[1].descriptor())) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "motion 这一步收的是模型输入，不是 seam");
+    }
+    std::vector<ResourceLease> published;
+    published.reserve(outputs.size());
+    for (std::size_t eye = 0; eye < outputs.size(); ++eye) {
+        auto source = pool_->textureFor(images[eye].lease().descriptor());
+        if (!source) return std::move(source).error();
+        auto target = pool_->textureFor(outputs[eye].descriptor());
+        if (!target) return std::move(target).error();
+        // motion 图完全由模型图决定：同一个 5×5 高斯，换一个目标尺寸。
+        //
+        // **这一步的源是已发布的模型面，自上而下**，而旧实现那一步的源是倒置的
+        // 模型纹理配 `sourceFlipped=true`。两者算出同一幅图，但纹素下标互为镜像
+        // ——只在采样落在半整数上时逐位相同。产品是 96 → 48（整数倍），所以相同；
+        // 非整数倍的 motion 尺寸可能差一个最低位，见 `ai_resample.hpp`。
+        if (Status ok = encodeResampleInto(
+                target.value(), source.value(), /*sourceFlipped=*/false,
+                request.output.width, request.output.height,
+                platforms::gles::kernels::ResampleFilter::gaussianSigma15);
+            !ok) {
+            return std::move(ok).error();
+        }
+        auto lease = publishTexture(std::move(outputs[eye]));
+        if (!lease) return std::move(lease).error();
+        published.push_back(std::move(lease).value());
+    }
+    ++dispatches_;
+    return published;
 }
 
 Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitGlobalRotation(

@@ -59,11 +59,13 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 
 #include "pano/contracts/media.hpp"
 #include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/platforms/gles/context.hpp"
 #include "pano/platforms/gles/dmabuf_import.hpp"
+#include "pano/platforms/gles/kernels/ai_resample.hpp"
 #include "pano/platforms/gles/mesh_slot.hpp"
 #include "pano/platforms/gles/resource_cache.hpp"
 #include "pano/platforms/gles/resource_pool.hpp"
@@ -137,6 +139,28 @@ private:
         std::span<const BufferSurface> buffers,
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitAiPrepare(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitAiMotion(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<WritableLease> outputs);
+    // 级联的二分降采样的结果：最后一级的纹理，以及它是否上下倒置。
+    // **倒置这一位必须跟着传下去**：中间那几张按旧实现的约定倒置存，下一次调用
+    // 用 `sourceFlipped` 抵消；丢掉它会让最后那次高斯采反，而画面只是上下颠倒。
+    struct CascadeResult {
+        platforms::gles::GlUint texture = 0;
+        bool flipped = false;
+    };
+    Result<CascadeResult> encodeAiCascade(platforms::gles::GlUint source,
+                                        std::size_t width, std::size_t height,
+                                        const std::string& prefix);
+    Status encodeResampleInto(platforms::gles::GlUint target,
+                             platforms::gles::GlUint source, bool sourceFlipped,
+                             std::size_t width, std::size_t height,
+                             platforms::gles::kernels::ResampleFilter filter);
+    Result<ResourceLease> publishTexture(WritableLease lease);
     Result<std::vector<ResourceLease>> submitGlobalRotation(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const std::byte> parameters,

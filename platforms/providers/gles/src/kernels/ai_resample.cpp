@@ -19,6 +19,7 @@ layout(local_size_x=16,local_size_y=16) in;
 uniform highp sampler2D source_image;
 uniform int gaussian;
 uniform int source_flipped;
+uniform int flip_output;
 uniform vec2 crop_y;
 layout(rgba8,binding=0) writeonly uniform highp image2D target_image;
 const float weights[25]=float[25](
@@ -77,7 +78,7 @@ void main(){
     for(int c=0;c<4;++c){
         if(fraction[c]>0.5 || (fraction[c]==0.5 && (residual[c]>0.0 || (residual[c]==0.0 && mod(base[c],2.0)!=0.0))))base[c]+=1.0;
     }
-    imageStore(target_image,ivec2(at.x,size.y-1-at.y),base/255.0);
+    imageStore(target_image,ivec2(at.x,flip_output!=0?size.y-1-at.y:at.y),base/255.0);
 }
 )GLSL";
 
@@ -105,6 +106,67 @@ Status ResampleOptions::validate() const {
     return {};
 }
 
+Status encodeAiResampleInto(GlesContext& context, GlUint targetTexture,
+                            GlUint sourceTexture, std::size_t width,
+                            std::size_t height,
+                            const ResampleOptions& options) {
+    if (targetTexture == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "AI 重采样缺少输出纹理");
+    }
+    if (sourceTexture == 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "AI 重采样缺少输入纹理");
+    }
+    if (width == 0 || height == 0 || width > 16384 || height > 16384) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "AI 重采样的输出尺寸不合法");
+    }
+    if (Status ok = options.validate(); !ok) return std::move(ok).error();
+    if (Status current = context.makeCurrent(); !current) {
+        return std::move(current).error();
+    }
+    const std::string programName =
+        options.sampling == ResampleSampling::native ? "ai_resample.native"
+                                                     : "ai_resample.fixed";
+    const std::string code = resampleShaderSource(options.sampling);
+    auto program = context.computeProgram(programName, code.c_str());
+    if (!program) return std::move(program).error();
+
+    const GlApi& api = context.api();
+    api.glUseProgram(program.value());
+    api.glActiveTexture(kGlTexture0);
+    api.glBindTexture(kGlTexture2d, sourceTexture);
+    api.glTexParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
+    api.glTexParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
+    const auto uniform = [&](const char* name) {
+        return api.glGetUniformLocation(program.value(), name);
+    };
+    api.glUniform1i(uniform("source_image"), 0);
+    api.glUniform1i(uniform("source_flipped"), options.sourceFlipped ? 1 : 0);
+    api.glUniform1i(uniform("flip_output"), options.flipOutput ? 1 : 0);
+    api.glUniform2f(uniform("crop_y"), options.cropOffset, options.cropScale);
+    api.glUniform1i(uniform("gaussian"),
+                    options.filter == ResampleFilter::gaussianSigma15 ? 1 : 0);
+    // **绑定输出图像之后单独查一次错。** 这一条不是多余的：目标纹理来自调用方，
+    // 而"纹理名在当前上下文里不存在"报的是 GL_INVALID_VALUE，与派发本身的错误
+    // 混在一起时那句话会指向派发。带上纹理名与尺寸，因为这类错误最常见的成因是
+    // 纹理是在**另一个 GL 上下文**里建的。
+    api.glBindImageTexture(0, targetTexture, 0, kGlFalse, 0, kGlWriteOnly,
+                           kGlRgba8);
+    if (Status ok = checkGlError(api, "AI 重采样：绑定输出图像"); !ok) {
+        return std::move(ok).error()
+            .with("target", std::to_string(targetTexture))
+            .with("width", std::to_string(width))
+            .with("height", std::to_string(height));
+    }
+    api.glDispatchCompute(static_cast<GlUint>((width + 15U) / 16U),
+                          static_cast<GlUint>((height + 15U) / 16U), 1U);
+    api.glMemoryBarrier(kGlShaderImageAccessBarrierBit | kGlFramebufferBarrierBit |
+                        kGlTextureFetchBarrierBit);
+    return checkGlError(api, "AI 重采样派发");
+}
+
 Result<GlUint> encodeAiResample(GlesContext& context, GlesResourceCache& cache,
                                 GlUint sourceTexture, std::size_t width,
                                 std::size_t height, const ResampleOptions& options,
@@ -121,41 +183,13 @@ Result<GlUint> encodeAiResample(GlesContext& context, GlesResourceCache& cache,
     if (Status current = context.makeCurrent(); !current) {
         return std::move(current).error();
     }
-    // 两条采样路径各自一个 program：源码不同，名字也必须不同，否则 program
-    // 缓存会因为"同名不同源"而拒绝——那正是它该做的。
-    const std::string programName =
-        options.sampling == ResampleSampling::native ? "ai_resample.native"
-                                                     : "ai_resample.fixed";
-    const std::string code = resampleShaderSource(options.sampling);
-    auto program = context.computeProgram(programName, code.c_str());
-    if (!program) return std::move(program).error();
-
+    // 缓存里的那张目标纹理。派发本身与"目标从哪来"无关，所以它只有一份实现。
     auto target = cache.texture(slot, TextureDescriptor{kGlRgba8, width, height,
                                                         false});
     if (!target) return std::move(target).error();
-
-    const GlApi& api = context.api();
-    api.glUseProgram(program.value());
-    api.glActiveTexture(kGlTexture0);
-    api.glBindTexture(kGlTexture2d, sourceTexture);
-    // 输入必须线性过滤：定点路径自己 texelFetch，但 native 路径靠驱动采样。
-    api.glTexParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
-    api.glTexParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
-    const auto uniform = [&](const char* name) {
-        return api.glGetUniformLocation(program.value(), name);
-    };
-    api.glUniform1i(uniform("source_image"), 0);
-    api.glUniform1i(uniform("source_flipped"), options.sourceFlipped ? 1 : 0);
-    api.glUniform2f(uniform("crop_y"), options.cropOffset, options.cropScale);
-    api.glUniform1i(uniform("gaussian"),
-                    options.filter == ResampleFilter::gaussianSigma15 ? 1 : 0);
-    api.glBindImageTexture(0, target.value().object, 0, kGlFalse, 0, kGlWriteOnly,
-                           kGlRgba8);
-    api.glDispatchCompute(static_cast<GlUint>((width + 15U) / 16U),
-                          static_cast<GlUint>((height + 15U) / 16U), 1U);
-    api.glMemoryBarrier(kGlShaderImageAccessBarrierBit | kGlFramebufferBarrierBit |
-                        kGlTextureFetchBarrierBit);
-    if (Status ok = checkGlError(api, "AI 重采样派发"); !ok) {
+    if (Status ok = encodeAiResampleInto(context, target.value().object,
+                                        sourceTexture, width, height, options);
+        !ok) {
         return std::move(ok).error();
     }
     return target.value().object;
