@@ -177,7 +177,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_recipe_gles_cylinder
         tests/test_gles_cylinder_compute.cpp)
     target_link_libraries(pano_test_recipe_gles_cylinder
-        PRIVATE Pano::RecipeStudio1211Gles Pano::HostProvider)
+        PRIVATE Pano::RecipeStudio1211Gles Pano::HostProvider Pano::Platform)
     set_target_properties(pano_test_recipe_gles_cylinder PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME recipe.studio1211.gles_cylinder
@@ -188,7 +188,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_recipe_metal_cylinder
         tests/test_metal_cylinder_compute.cpp)
     target_link_libraries(pano_test_recipe_metal_cylinder
-        PRIVATE Pano::RecipeStudio1211Metal Pano::HostProvider)
+        PRIVATE Pano::RecipeStudio1211Metal Pano::HostProvider Pano::Platform)
     set_target_properties(pano_test_recipe_metal_cylinder PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME recipe.studio1211.metal_cylinder

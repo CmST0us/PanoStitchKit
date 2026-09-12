@@ -24,13 +24,17 @@
 
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "pano/platforms/gles/kernels/cylinder.hpp"
+#include "pano/platforms/gles/device_services.hpp"
 #include "pano/platforms/gles/resource_access.hpp"
 #include "pano/platforms/gles/resource_cache.hpp"
 #include "pano/platforms/gles/resource_pool.hpp"
+#include "pano/platform/upload.hpp"
+#include "pano/platforms/host/device_services.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/recipes/studio1211/gles_compute.hpp"
@@ -109,67 +113,6 @@ ImageDescriptor bgra8(std::uint32_t width, std::uint32_t height) {
     return descriptor;
 }
 
-// 在主机上造图再**显式上传**到 GLES 域。上传是可计量的一步，不是 kernel 的副作用。
-Result<ImageSurface> uploadImage(HostResourcePool& hostPool,
-                                 HostResourceAccess& hostAccess,
-                                 GlesResourcePool& glesPool,
-                                 GlesResourceAccess& glesAccess,
-                                 const ImageDescriptor& descriptor,
-                                 const void* bytes, std::size_t rowBytes) {
-    auto hostLease = hostPool.acquireImage(descriptor);
-    if (!hostLease) return std::move(hostLease).error();
-    {
-        auto view = hostAccess.mapOutput(hostLease.value(), descriptor);
-        if (!view) return std::move(view).error();
-        auto plane = view.value()->plane(0U);
-        if (!plane) return std::move(plane).error();
-        for (std::uint32_t y = 0; y < descriptor.height; ++y) {
-            std::memcpy(plane.value().data + y * plane.value().rowStride,
-                        static_cast<const std::uint8_t*>(bytes) +
-                            static_cast<std::size_t>(y) * rowBytes,
-                        rowBytes);
-        }
-    }
-    auto hostPublished = std::move(hostLease).value().publish(Completion{});
-    if (!hostPublished) return std::move(hostPublished).error();
-    const ImageSurface hostSurface{descriptor,
-                                   std::move(hostPublished).value()};
-
-    auto deviceLease = glesPool.acquireImage(descriptor);
-    if (!deviceLease) return std::move(deviceLease).error();
-    if (Status ok = glesAccess.uploadFromHost(hostSurface, deviceLease.value(),
-                                              descriptor);
-        !ok) {
-        return std::move(ok).error();
-    }
-    auto published = std::move(deviceLease).value().publish(Completion{});
-    if (!published) return std::move(published).error();
-    return ImageSurface{descriptor, std::move(published).value()};
-}
-
-Result<BufferSurface> uploadMesh(GlesResourcePool& pool,
-                                 GlesResourceAccess& access,
-                                 const std::vector<PanoMeshTexCoord>& points) {
-    BufferDescriptor descriptor;
-    descriptor.elementStride =
-        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
-    descriptor.byteSize =
-        static_cast<std::uint64_t>(descriptor.elementStride) * points.size();
-    auto lease = pool.acquireBuffer(descriptor);
-    if (!lease) return std::move(lease).error();
-    const auto* raw = reinterpret_cast<const std::byte*>(points.data());
-    if (Status ok = access.uploadBuffer(
-            lease.value(),
-            std::span<const std::byte>{
-                raw, points.size() * sizeof(PanoMeshTexCoord)});
-        !ok) {
-        return std::move(ok).error();
-    }
-    auto published = std::move(lease).value().publish(Completion{});
-    if (!published) return std::move(published).error();
-    return BufferSurface{descriptor, std::move(published).value()};
-}
-
 struct Payload {
     std::vector<float> rows[20];
 };
@@ -226,7 +169,39 @@ int main() {
     if (!glesPool) return 1;
     auto hostPool = HostResourcePool::create();
     auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
-    GlesResourceAccess glesAccess{glesPool.value(), hostAccess};
+    auto glesAccessShared =
+        std::make_shared<GlesResourceAccess>(glesPool.value(), hostAccess);
+    GlesResourceAccess& glesAccess = *glesAccessShared;
+
+    // 上传走那一份中立的 `DomainUploader`。这个用例第一版自己写了一份
+    // `uploadImage` 与 `uploadMesh`，Metal 那侧又一份，`test_native_decode_chain`
+    // 第三份——三份都要自己记得"GLES 的缓冲不可主机映射、纹理也不可"，记错一条
+    // 不会报错，只会让某一张表是旧内容。
+    constexpr BackendDeviceID kHostDevice{1};
+    constexpr BackendDeviceID kGlesDevice{2};
+    DeviceServicesSet servicesSet;
+    check(servicesSet
+              .add(kHostDevice,
+                   std::make_shared<pano::platforms::host::HostDeviceServices>(
+                       hostPool, 0U),
+                   hostAccess)
+              .operator bool(),
+          "登记主机设备服务");
+    check(servicesSet
+              .add(kGlesDevice,
+                   std::make_shared<pano::platforms::gles::GlesDeviceServices>(
+                       context.api(), glesPool.value(), 0U),
+                   glesAccessShared)
+              .operator bool(),
+          "登记 GLES 设备服务");
+    auto uploaderResult =
+        DomainUploader::create(servicesSet, kHostDevice, kGlesDevice);
+    check(uploaderResult.hasValue(),
+          "建 uploader" + (uploaderResult
+                               ? std::string()
+                               : "：" + uploaderResult.error().message()));
+    if (!uploaderResult) return 1;
+    const DomainUploader& uploader = uploaderResult.value();
 
     Studio1211GlesCompute gles{context, glesPool.value()};
     Studio1211HostCompute host{hostAccess, domains::host};
@@ -365,18 +340,19 @@ int main() {
 
     // ---- 适配层 ----
     std::vector<ImageSurface> images;
-    auto slaveSurface = uploadImage(
-        *hostPool, *hostAccess, *glesPool.value(), glesAccess,
-        rgba16Float(kEyeSide, kEyeSide), eyes[0].data(),
-        static_cast<std::size_t>(kEyeSide) * 4U * sizeof(std::uint16_t));
-    auto masterSurface = uploadImage(
-        *hostPool, *hostAccess, *glesPool.value(), glesAccess,
-        rgba16Float(kEyeSide, kEyeSide), eyes[1].data(),
-        static_cast<std::size_t>(kEyeSide) * 4U * sizeof(std::uint16_t));
-    auto seamSurface = uploadImage(
-        *hostPool, *hostAccess, *glesPool.value(), glesAccess,
-        bgra8(kSeamWidth, kSeamHeight), seamBytes.data(),
-        static_cast<std::size_t>(kSeamWidth) * 4U);
+    const auto asBytesOf = [](const void* data, std::size_t size) {
+        return std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(data), size};
+    };
+    auto slaveSurface = uploader.image(
+        rgba16Float(kEyeSide, kEyeSide),
+        asBytesOf(eyes[0].data(), eyes[0].size() * sizeof(std::uint16_t)));
+    auto masterSurface = uploader.image(
+        rgba16Float(kEyeSide, kEyeSide),
+        asBytesOf(eyes[1].data(), eyes[1].size() * sizeof(std::uint16_t)));
+    auto seamSurface =
+        uploader.image(bgra8(kSeamWidth, kSeamHeight),
+                       asBytesOf(seamBytes.data(), seamBytes.size()));
     if (!slaveSurface || !masterSurface || !seamSurface) {
         check(false, "上传两眼或 seam 失败");
         return 1;
@@ -394,10 +370,10 @@ int main() {
     }
     for (unsigned slot = 0; slot < kCompensationTableCount; ++slot) {
         const std::vector<float>& values = packedTables.value().values[slot];
-        auto table = uploadImage(*hostPool, *hostAccess, *glesPool.value(),
-                                 glesAccess,
-                                 packedTables.value().descriptors[slot],
-                                 values.data(), values.size() * sizeof(float));
+        auto table =
+            uploader.image(packedTables.value().descriptors[slot],
+                           asBytesOf(values.data(),
+                                     values.size() * sizeof(float)));
         if (!table) {
             check(false, "上传补偿表失败：" + table.error().message());
             return 1;
@@ -405,8 +381,17 @@ int main() {
         images.push_back(table.value());
     }
 
-    auto masterMesh = uploadMesh(*glesPool.value(), glesAccess, master);
-    auto slaveMesh = uploadMesh(*glesPool.value(), glesAccess, slave);
+    BufferDescriptor meshDescriptor;
+    meshDescriptor.elementStride =
+        static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
+    meshDescriptor.byteSize =
+        static_cast<std::uint64_t>(meshDescriptor.elementStride) * master.size();
+    auto masterMesh = uploader.buffer(
+        meshDescriptor,
+        asBytesOf(master.data(), master.size() * sizeof(PanoMeshTexCoord)));
+    auto slaveMesh = uploader.buffer(
+        meshDescriptor,
+        asBytesOf(slave.data(), slave.size() * sizeof(PanoMeshTexCoord)));
     if (!masterMesh || !slaveMesh) {
         check(false, "上传网格失败");
         return 1;

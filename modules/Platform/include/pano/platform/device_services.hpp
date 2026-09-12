@@ -17,14 +17,27 @@
 #include <vector>
 
 #include "pano/contracts/device_services.hpp"
+#include "pano/contracts/interop.hpp"
 #include "pano/platform/device.hpp"
 
 namespace pano {
 
-// 一台设备的服务，以及它的输出面按什么权限分配。
+// 一台设备的服务，以及它的映射口。
+//
+// ## 为什么 access 在这里，而不在 `DeviceResourceServices` 里
+//
+// 那个契约刻意只给"一组已绑定的最小句柄：allocator、executor、取消信号"，因为
+// 算法实例通过 provider 适配拿映射，不该认识域的可映射性。但**装配的人需要**
+// ——把主机字节送进某个域要同时握住那个域的 allocator 与 access，而在此之前
+// "哪个 access 属于哪台设备"这件事只写在各个用例里（三份手写的 `uploadImage`）。
+// 所以它落在平台这一层：契约的最小句柄集保持最小，设备与映射口的对应关系有地方放。
+//
+// 允许为空：不是每台登记的设备都需要外部上传（纯粹的中间结果就不需要）。
+// 空的时候 `accessFor` 给出可解释的失败，而不是一个空指针。
 struct DeviceServicesEntry {
     BackendDeviceID device;
     std::shared_ptr<DeviceResourceServices> services;
+    std::shared_ptr<ResourceAccess> access;
 
     bool valid() const noexcept {
         return device.valid() && services != nullptr;
@@ -38,16 +51,22 @@ public:
     // 单设备的简写。**计划里的每个 stage 都必须在这台设备上**，否则
     // `forDevice` 会如实失败——它不会把别的设备的面从这里分出去。
     DeviceServicesSet(BackendDeviceID device,
-                      std::shared_ptr<DeviceResourceServices> services) {
-        (void)add(device, std::move(services));
+                      std::shared_ptr<DeviceResourceServices> services,
+                      std::shared_ptr<ResourceAccess> access = nullptr) {
+        (void)add(device, std::move(services), std::move(access));
     }
 
     Status add(BackendDeviceID device,
-               std::shared_ptr<DeviceResourceServices> services);
+               std::shared_ptr<DeviceResourceServices> services,
+               std::shared_ptr<ResourceAccess> access = nullptr);
 
     // 取某台设备的服务。没有它时是**可解释的失败**，不是回退到"第一台"——
     // 回退会让一个 GPU stage 悄悄拿到主机内存的输出面。
     Result<DeviceResourceServices*> forDevice(BackendDeviceID device) const;
+
+    // 取某台设备的映射口。没登记 access 的设备在这里**如实失败**——回退到别的
+    // 设备的 access 会把一次上传写进另一个域，而那不会报错。
+    Result<ResourceAccess*> accessFor(BackendDeviceID device) const;
 
     // 会话级的那一份：第一个登记的设备。会话状态机只用它问 `deviceLost()`，
     // 但那个判断必须看**所有**设备，见 `anyDeviceLost()`。

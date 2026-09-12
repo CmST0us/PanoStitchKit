@@ -264,8 +264,9 @@ MissingCapabilityReport CapabilityGraph::check(
 namespace pano {
 
 Status DeviceServicesSet::add(BackendDeviceID device,
-                              std::shared_ptr<DeviceResourceServices> services) {
-    DeviceServicesEntry entry{device, std::move(services)};
+                              std::shared_ptr<DeviceResourceServices> services,
+                              std::shared_ptr<ResourceAccess> access) {
+    DeviceServicesEntry entry{device, std::move(services), std::move(access)};
     if (!entry.valid()) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "设备服务登记缺少设备标识或服务");
@@ -291,6 +292,23 @@ Result<DeviceResourceServices*> DeviceServicesSet::forDevice(
     }
     return makeError(domain::platform, ErrorCode::unsupported,
                      "这台设备没有登记资源服务，它的输出面无从分配")
+        .with("device", std::to_string(device.value()));
+}
+
+Result<ResourceAccess*> DeviceServicesSet::accessFor(
+    BackendDeviceID device) const {
+    for (const DeviceServicesEntry& entry : entries_) {
+        if (entry.device != device) continue;
+        if (entry.access == nullptr) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "这台设备登记了服务但没有登记映射口，"
+                             "主机字节无从写进它的域")
+                .with("device", std::to_string(device.value()));
+        }
+        return entry.access.get();
+    }
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台设备没有登记资源服务")
         .with("device", std::to_string(device.value()));
 }
 

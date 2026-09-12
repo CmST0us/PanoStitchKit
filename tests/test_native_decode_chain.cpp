@@ -30,8 +30,11 @@
 #include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/platforms/gles/context.hpp"
 #include "pano/platforms/gles/dmabuf_import.hpp"
+#include "pano/platforms/gles/device_services.hpp"
 #include "pano/platforms/gles/resource_access.hpp"
 #include "pano/platforms/gles/resource_pool.hpp"
+#include "pano/platform/upload.hpp"
+#include "pano/platforms/host/device_services.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/platforms/rockchip/video_decoding.hpp"
@@ -91,48 +94,31 @@ ImageDescriptor maskDescriptor(std::uint32_t width, std::uint32_t height) {
     return descriptor;
 }
 
-Result<ImageSurface> makeMask(HostResourcePool& hostPool,
-                             HostResourceAccess& hostAccess,
-                             GlesResourcePool& glesPool,
-                             GlesResourceAccess& glesAccess,
-                             std::uint32_t width, std::uint32_t height,
-                             std::uint8_t coverage) {
+// 遮罩：主机上画好，再经那一份中立的 `DomainUploader` 送进 GLES 域。
+//
+// 这个用例第一版自己写了上传的七步（分配 → 映射 → 逐行写 → publish → 目标分配
+// → uploadFromHost → publish），两个 GPU 柱面用例又各写了一份。三份都要自己记得
+// "GLES 的纹理与缓冲都不可主机映射"，记错一条不会报错。
+Result<ImageSurface> makeMask(const DomainUploader& uploader,
+                              std::uint32_t width, std::uint32_t height,
+                              std::uint8_t coverage) {
     const ImageDescriptor descriptor = maskDescriptor(width, height);
-    auto hostLease = hostPool.acquireImage(descriptor);
-    if (!hostLease) return std::move(hostLease).error();
-    {
-        auto view = hostAccess.mapOutput(hostLease.value(), descriptor);
-        if (!view) return std::move(view).error();
-        auto plane = view.value()->plane(0U);
-        if (!plane) return std::move(plane).error();
-        for (std::uint32_t y = 0; y < height; ++y) {
-            std::uint8_t* row = plane.value().data + y * plane.value().rowStride;
-            for (std::uint32_t x = 0; x < width; ++x) {
-                row[x * 4U + 0U] = coverage;
-                row[x * 4U + 1U] = coverage;
-                row[x * 4U + 2U] = coverage;
-                row[x * 4U + 3U] = 255U;
-            }
-        }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(width) * height *
+                                    4U);
+    for (std::size_t pixel = 0; pixel < bytes.size() / 4U; ++pixel) {
+        bytes[pixel * 4U + 0U] = coverage;
+        bytes[pixel * 4U + 1U] = coverage;
+        bytes[pixel * 4U + 2U] = coverage;
+        bytes[pixel * 4U + 3U] = 255U;
     }
-    auto hostPublished = std::move(hostLease).value().publish(Completion{});
-    if (!hostPublished) return std::move(hostPublished).error();
-    const ImageSurface hostSurface{descriptor,
-                                   std::move(hostPublished).value()};
-    auto deviceLease = glesPool.acquireImage(descriptor);
-    if (!deviceLease) return std::move(deviceLease).error();
-    if (Status ok = glesAccess.uploadFromHost(hostSurface, deviceLease.value(),
-                                              descriptor);
-        !ok) {
-        return std::move(ok).error();
-    }
-    auto published = std::move(deviceLease).value().publish(Completion{});
-    if (!published) return std::move(published).error();
-    return ImageSurface{descriptor, std::move(published).value()};
+    return uploader.image(
+        descriptor,
+        std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()});
 }
 
-Result<BufferSurface> makeMesh(GlesResourcePool& pool,
-                               GlesResourceAccess& access, bool uReversed) {
+Result<BufferSurface> makeMesh(const DomainUploader& uploader,
+                               bool uReversed) {
     BufferDescriptor descriptor;
     descriptor.elementStride =
         static_cast<std::uint32_t>(sizeof(PanoMeshTexCoord));
@@ -149,19 +135,11 @@ Result<BufferSurface> makeMesh(GlesResourcePool& pool,
                 static_cast<float>(y) / static_cast<float>(kMeshHeight - 1U);
         }
     }
-    auto lease = pool.acquireBuffer(descriptor);
-    if (!lease) return std::move(lease).error();
-    const auto* raw = reinterpret_cast<const std::byte*>(points.data());
-    if (Status ok = access.uploadBuffer(
-            lease.value(),
-            std::span<const std::byte>{
-                raw, points.size() * sizeof(PanoMeshTexCoord)});
-        !ok) {
-        return std::move(ok).error();
-    }
-    auto published = std::move(lease).value().publish(Completion{});
-    if (!published) return std::move(published).error();
-    return BufferSurface{descriptor, std::move(published).value()};
+    return uploader.buffer(
+        descriptor,
+        std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(points.data()),
+            points.size() * sizeof(PanoMeshTexCoord)});
 }
 
 // 用 `MppVideoDecoding` 解出**两帧**，走的是 DMA-BUF 那条路。
@@ -305,18 +283,44 @@ int main() {
     if (!glesPool) return 1;
     auto hostPool = HostResourcePool::create();
     auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
-    GlesResourceAccess glesAccess{glesPool.value(), hostAccess};
+    auto glesAccessShared =
+        std::make_shared<GlesResourceAccess>(glesPool.value(), hostAccess);
+    GlesResourceAccess& glesAccess = *glesAccessShared;
+
+    constexpr BackendDeviceID kHostDevice{1};
+    constexpr BackendDeviceID kGlesDevice{2};
+    DeviceServicesSet servicesSet;
+    check(servicesSet
+              .add(kHostDevice,
+                   std::make_shared<pano::platforms::host::HostDeviceServices>(
+                       hostPool, 0U),
+                   hostAccess)
+              .operator bool(),
+          "登记主机设备服务");
+    check(servicesSet
+              .add(kGlesDevice,
+                   std::make_shared<pano::platforms::gles::GlesDeviceServices>(
+                       context.api(), glesPool.value(), 0U),
+                   glesAccessShared)
+              .operator bool(),
+          "登记 GLES 设备服务");
+    auto uploaderResult =
+        DomainUploader::create(servicesSet, kHostDevice, kGlesDevice);
+    check(uploaderResult.hasValue(),
+          "建 uploader" + (uploaderResult
+                               ? std::string()
+                               : "：" + uploaderResult.error().message()));
+    if (!uploaderResult) return 1;
+    const DomainUploader& uploader = uploaderResult.value();
 
     const std::uint32_t eyeWidth = pictures[0].image.descriptor().width;
     const std::uint32_t eyeHeight = pictures[0].image.descriptor().height;
     std::printf("  眼睛尺寸：%ux%u\n", eyeWidth, eyeHeight);
 
-    auto masterMask = makeMask(*hostPool, *hostAccess, *glesPool.value(),
-                               glesAccess, eyeWidth, eyeHeight, 255U);
-    auto slaveMask = makeMask(*hostPool, *hostAccess, *glesPool.value(),
-                              glesAccess, eyeWidth, eyeHeight, 144U);
-    auto masterMesh = makeMesh(*glesPool.value(), glesAccess, false);
-    auto slaveMesh = makeMesh(*glesPool.value(), glesAccess, true);
+    auto masterMask = makeMask(uploader, eyeWidth, eyeHeight, 255U);
+    auto slaveMask = makeMask(uploader, eyeWidth, eyeHeight, 144U);
+    auto masterMesh = makeMesh(uploader, false);
+    auto slaveMesh = makeMesh(uploader, true);
     check(masterMask.hasValue() && slaveMask.hasValue() &&
               masterMesh.hasValue() && slaveMesh.hasValue(),
           "遮罩与网格建起来了");

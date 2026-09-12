@@ -45,13 +45,16 @@ public:
                                      const ImageDescriptor& descriptor,
                                      WritableLease destination) override;
 
-    // 反方向：把主机上的像素写进一张 Metal 纹理。
-    //
-    // 它**不在** `ResourceAccess` 协议里，因为协议只声明了到主机的方向。
-    // 上传是这个 adapter 自己的入口，同样计数——上行与下行都要能看见。
+    // 反方向：把主机上的像素写进一张 Metal 纹理。协议里有这一条了（曾经没有，
+    // 那正是 D-9），同样计数——上行与下行都要能看见。
     Status uploadFromHost(const ImageSurface& source,
                           const WritableLease& destination,
-                          const ImageDescriptor& descriptor);
+                          const ImageDescriptor& descriptor) override;
+    // 缓冲的上行。**Metal 的缓冲可主机映射，纹理不可**，所以这一条走映射而
+    // 上面那一条走 `replaceRegion:`。
+    Status uploadBufferFromHost(const BufferSurface& source,
+                                const WritableLease& destination,
+                                const BufferDescriptor& descriptor) override;
 
     std::size_t hostTransferCount() const noexcept { return transfers_; }
     std::uint64_t hostTransferBytes() const noexcept { return bytes_; }

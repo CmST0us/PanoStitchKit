@@ -46,7 +46,13 @@ public:
     // 上行：主机 → GLES。与 `copyToHost` 一样计数——上行与下行都要能看见。
     Status uploadFromHost(const ImageSurface& source,
                           const WritableLease& destination,
-                          const ImageDescriptor& descriptor);
+                          const ImageDescriptor& descriptor) override;
+    // 缓冲的上行的协议口。**GLES 的缓冲不可主机映射**，所以它把主机那一侧映射
+    // 出来、再交给下面那条 `glBufferData` 的路——两条不是重复，是同一件事的
+    // 协议口与 GL 口。
+    Status uploadBufferFromHost(const BufferSurface& source,
+                                const WritableLease& destination,
+                                const BufferDescriptor& descriptor) override;
     // 缓冲的上行。`glBufferData` 会重新分配存储，所以字节数必须与租约一致：
     // 传一个更小的会让租约记的大小与实际不符，之后的越界检查随之失效。
     Status uploadBuffer(const WritableLease& destination,

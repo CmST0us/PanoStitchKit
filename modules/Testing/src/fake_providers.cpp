@@ -141,6 +141,35 @@ Result<ResourceLease> FakeResourceAccess::copyToHost(
     return std::move(destination).publish(immediateCompletion());
 }
 
+Status FakeResourceAccess::uploadFromHost(const ImageSurface& source,
+                                          const WritableLease& destination,
+                                          const ImageDescriptor& descriptor) {
+    if (!source.valid() || !destination.valid() || !descriptor.valid()) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "传输的两端都必须有效");
+    }
+    if (source.domain() != domains::host) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "上传的源必须在 host 域");
+    }
+    if (!contains(destination.descriptor().access, Access::deviceWrite)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "上传的目标没有声明可写");
+    }
+    // 这个替身没有真实存储，所以它只记账——图像侧的传输计数正是它存在的理由。
+    ++transfers_;
+    bytes_ += destination.descriptor().sizeInBytes;
+    return success();
+}
+
+Status FakeResourceAccess::uploadBufferFromHost(const BufferSurface&,
+                                                const WritableLease&,
+                                                const BufferDescriptor&) {
+    // 缓冲侧这个替身没有存储，**如实拒绝**——与 `mapReadBuffer` 同一条理由。
+    return makeError(domain::contracts, ErrorCode::unsupported,
+                     "这个替身不提供缓冲上传");
+}
+
 void FakeInterop::allowNativeShare(ResourceDomainID source,
                                    ResourceDomainID target,
                                    NativeLayoutToken layout) {

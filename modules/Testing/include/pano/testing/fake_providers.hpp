@@ -85,6 +85,13 @@ public:
     Result<ResourceLease> copyToHost(const ImageSurface& source,
                                      const ImageDescriptor& descriptor,
                                      WritableLease destination) override;
+    // 上行同样计数。缓冲侧这个替身没有存储，如实拒绝。
+    Status uploadFromHost(const ImageSurface& source,
+                          const WritableLease& destination,
+                          const ImageDescriptor& descriptor) override;
+    Status uploadBufferFromHost(const BufferSurface& source,
+                                const WritableLease& destination,
+                                const BufferDescriptor& descriptor) override;
 
     // 显式传输被调用了多少次、搬了多少字节。计划报告的传输量必须与它一致。
     std::size_t hostTransferCount() const noexcept { return transfers_; }

@@ -128,6 +128,33 @@ public:
     virtual Result<ResourceLease> copyToHost(const ImageSurface& source,
                                              const ImageDescriptor& descriptor,
                                              WritableLease destination) = 0;
+
+    // ## 反方向：主机 → 本域
+    //
+    // **这两条是补出来的，缺它们的后果是结构性的。** 在此之前协议只声明了到主机
+    // 的方向；上行是每个 provider 自己的入口，而
+    // `MetalResourceAccess::uploadFromHost` 与 `GlesResourceAccess::uploadFromHost`
+    // 的签名**一字不差**却都不在协议里。于是没有任何中立层能把一张表送上 GPU：
+    // 两个 GPU 用例各自手写了一份 `uploadImage`、`test_native_decode_chain.cpp`
+    // 又写了第三份，而 `Oq101BindingResources`（网格、遮罩、texcoord、七张补偿表）
+    // 只能在用例里装起来，组合根装不出来。
+    //
+    // 机制由各 provider 自己选：主机与 DMA-BUF 域映射后逐行拷，Metal 用
+    // `replaceRegion:`，GLES 用 `glTexSubImage2D`。**调用方不做这个选择**——让它
+    // 选就等于让它认识每个域的可映射性，而那正是这一层要隐藏的东西。
+    //
+    // 返回 `Status` 而不是已发布的租约（与 `copyToHost` 不同）：上传之后调用方
+    // 常常还要往同一块面里写别的东西，发布的时机由它掌握。
+    virtual Status uploadFromHost(const ImageSurface& source,
+                                  const WritableLease& destination,
+                                  const ImageDescriptor& descriptor) = 0;
+
+    // 缓冲的上行。**与图像分开不是重复**：可映射性对纹理与缓冲是两件事——
+    // Metal 的缓冲可主机映射而纹理不可，GLES 两者都不可（要走 `glBufferData`）。
+    // 合成一条"能不能映射"的判断，就会在其中一侧上错。
+    virtual Status uploadBufferFromHost(const BufferSurface& source,
+                                        const WritableLease& destination,
+                                        const BufferDescriptor& descriptor) = 0;
 };
 
 }  // namespace pano

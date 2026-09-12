@@ -180,6 +180,29 @@ Result<ResourceLease> GlesResourceAccess::copyToHost(
     return std::move(destination).publish(Completion{});
 }
 
+Status GlesResourceAccess::uploadBufferFromHost(
+    const BufferSurface& source, const WritableLease& destination,
+    const BufferDescriptor& descriptor) {
+    if (source.domain() != domains::host) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传的源必须在 host 域");
+    }
+    if (source.descriptor().byteSize != descriptor.byteSize ||
+        source.descriptor().elementStride != descriptor.elementStride) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "上传要求两端的缓冲描述一致");
+    }
+    // **GLES 的缓冲不可主机映射**，所以目标那一侧只能走 `glBufferData`；主机
+    // 那一侧照常映射。下面那条 `uploadBuffer` 就是那条路，这里只是它的协议口。
+    auto readable = hostAccess_->mapReadBuffer(source);
+    if (!readable) return std::move(readable).error();
+    const auto* bytes =
+        reinterpret_cast<const std::byte*>(readable.value()->data());
+    return uploadBuffer(destination,
+                        std::span<const std::byte>{
+                            bytes, static_cast<std::size_t>(descriptor.byteSize)});
+}
+
 Status GlesResourceAccess::uploadFromHost(const ImageSurface& source,
                                           const WritableLease& destination,
                                           const ImageDescriptor& descriptor) {

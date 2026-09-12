@@ -39,6 +39,18 @@ constexpr BackendDeviceID kDmaBufDevice{3};
 }  // namespace
 
 struct Machine::State {
+    // **`gpuHandles` 必须第一个声明，也就是最后一个销毁。**
+    //
+    // `MetalResourcePool` 的抬头写着「context 必须在池的整个生命期内有效」，而它
+    // 持有的是指向 `MetalContext` 里那个 `ObjcRuntime` 的裸指针——析构时要用它
+    // 给每一块 `release`。而池的最后一份引用在 `services` 里（`MetalDeviceServices`
+    // 与 `gpuAccess` 都持有它）。`gpuHandles` 原先声明在最后，于是它第一个销毁：
+    // 上下文没了，池还在，析构里那个 `send` 跳到地址 0。
+    //
+    // 这个顺序错误一直存在，但**一直不显形**：在补上上传那条路之前，没有任何
+    // 用例真的从 Metal 池里分配过纹理，于是池的析构里那个循环是空的。
+    std::unique_ptr<GpuHandles> gpuHandles;
+
     MachineOptions options;
     DeviceCatalog catalog;
     ProviderRegistry registry;
@@ -48,10 +60,12 @@ struct Machine::State {
 
     std::shared_ptr<platforms::host::HostResourcePool> hostPool;
     std::shared_ptr<ResourceAccess> hostAccess;
+    // GPU 域的映射口。**它要活到 Machine 结束**：`DeviceServicesSet` 只存
+    // shared_ptr，而 `DomainUploader` 拿的是裸指针。
+    std::shared_ptr<ResourceAccess> gpuAccess;
     std::shared_ptr<interop::dmabuf::DmaBufResourcePool> dmaBufPool;
     std::shared_ptr<interop::dmabuf::AdoptedDmaBufTable> adoptions;
     std::shared_ptr<interop::dmabuf::ImageSource> dmaBufSource;
-    std::unique_ptr<GpuHandles> gpuHandles;
     std::optional<BackendDeviceID> gpu;
     std::optional<BackendDeviceID> dmaBuf;
 
@@ -99,6 +113,10 @@ const std::shared_ptr<interop::dmabuf::ImageSource>& Machine::dmaBufSource()
     return state_->dmaBufSource;
 }
 
+Result<DomainUploader> Machine::uploaderFor(BackendDeviceID device) const {
+    return DomainUploader::create(state_->services, kHostDevice, device);
+}
+
 Context Machine::makeContext() {
     return Context{state_->catalog, state_->registry, state_->negotiator,
                    state_->services};
@@ -141,7 +159,8 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
     if (Status added = state->services.add(
             kHostDevice,
             std::make_shared<platforms::host::HostDeviceServices>(
-                state->hostPool, options.hostBudgetBytes));
+                state->hostPool, options.hostBudgetBytes),
+            state->hostAccess);
         !added) {
         return std::move(added).error();
     }
@@ -202,19 +221,29 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
                                                : platforms::gles::kGlesDomain};
             if (handles->usingMetal) {
                 gpu.name = "Metal";
+                // 映射口一起登记：少了它，`DomainUploader` 建不出来，于是
+                // 配方层的遮罩、网格、补偿表都没法送上 GPU——那正是 D-9。
+                state->gpuAccess =
+                    std::make_shared<platforms::metal::MetalResourceAccess>(
+                        handles->metalPool, state->hostAccess);
                 (void)state->services.add(
                     kGpuDevice,
                     std::make_shared<platforms::metal::MetalDeviceServices>(
-                        handles->metalPool, options.deviceBudgetBytes));
+                        handles->metalPool, options.deviceBudgetBytes),
+                    state->gpuAccess);
                 (void)state->negotiator.add(
                     std::make_shared<platforms::metal::MetalDomainInterop>());
             } else {
                 gpu.name = "OpenGL ES";
+                state->gpuAccess =
+                    std::make_shared<platforms::gles::GlesResourceAccess>(
+                        handles->glesPool, state->hostAccess);
                 (void)state->services.add(
                     kGpuDevice,
                     std::make_shared<platforms::gles::GlesDeviceServices>(
                         handles->gles.api(), handles->glesPool,
-                        options.deviceBudgetBytes));
+                        options.deviceBudgetBytes),
+                    state->gpuAccess);
                 (void)state->negotiator.add(
                     std::make_shared<platforms::gles::GlesDomainInterop>(
                         handles->gles));

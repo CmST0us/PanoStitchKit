@@ -39,6 +39,15 @@ set_target_properties(pano_host_provider PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_host_upload tests/test_upload.cpp)
+    target_link_libraries(pano_test_host_upload
+        PRIVATE Pano::HostProvider Pano::Platform)
+    set_target_properties(pano_test_host_upload PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.upload COMMAND pano_test_host_upload)
+    set_tests_properties(provider.host.upload PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
     add_executable(pano_test_host_parallel_for tests/test_parallel_for.cpp)
     target_link_libraries(pano_test_host_parallel_for PRIVATE Pano::HostProvider)
     set_target_properties(pano_test_host_parallel_for PROPERTIES

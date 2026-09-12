@@ -34,6 +34,13 @@ public:
     Result<ResourceLease> copyToHost(const ImageSurface& source,
                                      const ImageDescriptor& descriptor,
                                      WritableLease destination) override;
+    // 同域上行。**同域拷贝也是拷贝**，所以它一样计数——记成零会让传输预算失真。
+    Status uploadFromHost(const ImageSurface& source,
+                          const WritableLease& destination,
+                          const ImageDescriptor& descriptor) override;
+    Status uploadBufferFromHost(const BufferSurface& source,
+                                const WritableLease& destination,
+                                const BufferDescriptor& descriptor) override;
 
     std::size_t hostTransferCount() const noexcept { return transfers_; }
     std::uint64_t hostTransferBytes() const noexcept { return bytes_; }
