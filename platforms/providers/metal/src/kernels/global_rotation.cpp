@@ -271,6 +271,17 @@ Result<Rgba16FloatBuffer> globalRotation(MetalContext& context,
 
 #else
 
+// 非 Apple 上的三条桩。**三条都要有**：`encodeGlobalRotationInto` 一度只在上面
+// 那半边实现，于是配方的 Metal 适配在板子上链不起来（`pano_provider_metal` 在所有
+// 平台都编译，这是有意的——目标切分而不是 #ifdef，见配方的 CMakeLists）。
+Status encodeGlobalRotationInto(MetalContext&, MetalResourceCache&, void*, void*,
+                                std::size_t, std::size_t,
+                                const GlobalRotation3&, std::size_t,
+                                std::size_t) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "Metal 只在 Apple 平台可用");
+}
+
 Result<void*> encodeGlobalRotation(MetalContext&, MetalResourceCache&, void*,
                                    std::size_t, std::size_t,
                                    const GlobalRotation3&, std::size_t,
