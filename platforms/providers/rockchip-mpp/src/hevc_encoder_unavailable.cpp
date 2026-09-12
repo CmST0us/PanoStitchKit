@@ -28,14 +28,20 @@ Result<EncodedAccessUnit> HevcEncoder::encodeHost(const HostNv12Frame&,
     return makeError(domain::platform, ErrorCode::unsupported, "构建时没有 MPP");
 }
 
+Result<EncodedAccessUnit> HevcEncoder::encodeHostP010(const HostP010Frame&,
+                                                      MediaTime, MediaTime,
+                                                      bool) {
+    return makeError(domain::platform, ErrorCode::unsupported, "构建时没有 MPP");
+}
+
 Result<EncodedAccessUnit> HevcEncoder::encodeDmaBuf(
     const interop::dmabuf::Image&, MediaTime, MediaTime, bool) {
     return makeError(domain::platform, ErrorCode::unsupported, "构建时没有 MPP");
 }
 
 Result<EncodedAccessUnit> HevcEncoder::encodeInternal(
-    const HostNv12Frame*, const interop::dmabuf::Image*, MediaTime, MediaTime,
-    bool) {
+    const HostNv12Frame*, const HostP010Frame*, const interop::dmabuf::Image*,
+    MediaTime, MediaTime, bool) {
     return makeError(domain::platform, ErrorCode::unsupported, "构建时没有 MPP");
 }
 

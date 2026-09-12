@@ -15,6 +15,14 @@ bool isNv12(const ImageDescriptor& descriptor) noexcept {
         descriptor.bitsPerSample == 8;
 }
 
+// P010：`bitsPerSample` 是**有效位**（10），不是容器位宽——见
+// `ImageDescriptor::bitsPerSample` 的抬头。
+bool isP010(const ImageDescriptor& descriptor) noexcept {
+    return descriptor.sample == SampleType::unorm16 &&
+        descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.bitsPerSample == 10;
+}
+
 bool isRgba8(const ImageDescriptor& descriptor) noexcept {
     return descriptor.sample == SampleType::unorm8 &&
         descriptor.channels == ChannelOrder::rgba &&
@@ -57,6 +65,15 @@ Result<HevcEncoderConfig> configFor(const VideoEncoderRequest& request) {
                              "NV12 输入只接主机域或 DMA-BUF 域")
                 .with("domain", std::string{request.inputDomain.name()});
         }
+    } else if (isP010(request.input)) {
+        // 产品的 ordinary Main10 链就是这一档。DMA-BUF 里的 10 bit 另算：那要
+        // 一个 `nativeP010` 与对应的对齐约定，没人验过之前不声明支持。
+        if (!host) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "P010 输入目前只接主机域")
+                .with("domain", std::string{request.inputDomain.name()});
+        }
+        config.input = EncoderInput::hostP010;
     } else if (isRgba8(request.input)) {
         // RGBA 只走 DMA-BUF：硬件自己做 RGB→YUV，而主机那一路没有对应的实现
         // ——**不要**替调用方先转一遍，那会让一次隐式转换藏在编码器里。
@@ -67,7 +84,7 @@ Result<HevcEncoderConfig> configFor(const VideoEncoderRequest& request) {
         config.input = EncoderInput::nativeRgba8;
     } else {
         return makeError(domain::platform, ErrorCode::unsupported,
-                         "这个编码器只接 NV12 或 RGBA8 的 8 位输入")
+                         "这个编码器只接 NV12、P010 或 RGBA8 的输入")
             .with("descriptor", request.input.describe());
     }
     if (Status valid = validateEncoderConfig(config); !valid) {
@@ -82,11 +99,13 @@ Result<std::unique_ptr<MppVideoEncoding>> MppVideoEncoding::create(
     const HevcEncoderConfig& config, ImageDescriptor input,
     std::shared_ptr<ResourceAccess> hostAccess,
     std::shared_ptr<interop::dmabuf::ImageSource> source) {
-    if (config.input == EncoderInput::hostNv12 && hostAccess == nullptr) {
+    const bool hostInput = config.input == EncoderInput::hostNv12 ||
+        config.input == EncoderInput::hostP010;
+    if (hostInput && hostAccess == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "主机输入需要一个 ResourceAccess 来映射那一帧");
     }
-    if (config.input != EncoderInput::hostNv12 && source == nullptr) {
+    if (!hostInput && source == nullptr) {
         // 没有 ImageSource 就无从把描述符换成原生 `Image`。如实拒绝，而不是退回
         // 一条经主机的路——那会让一次零拷贝导出悄悄慢一倍。
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -94,9 +113,12 @@ Result<std::unique_ptr<MppVideoEncoding>> MppVideoEncoding::create(
     }
     auto encoder = HevcEncoder::create(config);
     if (!encoder) return std::move(encoder).error();
-    return std::unique_ptr<MppVideoEncoding>{new MppVideoEncoding{
+    const bool tenBit = config.input == EncoderInput::hostP010;
+    std::unique_ptr<MppVideoEncoding> made{new MppVideoEncoding{
         std::move(encoder).value(), std::move(input), std::move(hostAccess),
         std::move(source)}};
+    made->tenBit_ = tenBit;
+    return made;
 }
 
 Result<ImageDescriptor> MppVideoEncoding::acceptedInputFormat() const {
@@ -137,6 +159,20 @@ Result<EncodedAccessUnit> MppVideoEncoding::encodeOne(const TimedPicture& frame,
     if (!luma) return std::move(luma).error();
     auto chroma = view.value()->plane(1U);
     if (!chroma) return std::move(chroma).error();
+    if (tenBit_) {
+        // P010 的两个平面也是 uint16，行跨度按字节声明。**不要**把它塞进
+        // `HostNv12Frame`：那一份的指针是 uint8、行跨度按样本算，混用会让色度
+        // 平面整段错位而不报错。
+        HostP010Frame host;
+        host.width = frame.image.descriptor().width;
+        host.height = frame.image.descriptor().height;
+        host.luma = reinterpret_cast<const std::uint16_t*>(luma.value().data);
+        host.chroma = reinterpret_cast<const std::uint16_t*>(chroma.value().data);
+        host.lumaRowStrideBytes = luma.value().rowStride;
+        host.chromaRowStrideBytes = chroma.value().rowStride;
+        return encoder_->encodeHostP010(host, frame.presentationTime,
+                                        frame.duration, last);
+    }
     HostNv12Frame host;
     host.width = frame.image.descriptor().width;
     host.height = frame.image.descriptor().height;
@@ -200,7 +236,8 @@ bool MppVideoEncoderFactory::supports(
     if (!config) return false;
     // **与 `open()` 一致。** 只看配置能不能解析的话，一个缺 ImageSource 的工厂会
     // 对 DMA-BUF 的请求说"能"，然后第一帧才失败——那正是 `supports()` 要避免的。
-    if (config.value().input == EncoderInput::hostNv12) {
+    if (config.value().input == EncoderInput::hostNv12 ||
+        config.value().input == EncoderInput::hostP010) {
         return hostAccess_ != nullptr && mppEncoderAvailable();
     }
     return source_ != nullptr && mppEncoderAvailable();

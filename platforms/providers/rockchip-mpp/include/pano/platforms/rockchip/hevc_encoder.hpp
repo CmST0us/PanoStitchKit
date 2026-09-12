@@ -1,6 +1,6 @@
 #pragma once
 
-// Rockchip MPP 的 HEVC Main/8-bit 编码器。**没有软件回退**。
+// Rockchip MPP 的 HEVC 编码器：Main/8-bit 与 **Main10/P010** 两档。**没有软件回退**。
 //
 // 理由与解码侧逐字相同：一个悄悄降级到软件编码的路径会以"慢十倍"的形式出现，
 // 而不是以错误的形式——那种问题要靠看时间才能发现。这里宁可失败。
@@ -14,6 +14,11 @@
 // ## 两种输入，来源不同
 //
 //   hostNv12     主机内存里的 NV12。要一次上传，但任何后端都能喂。
+//   hostP010     主机内存里的 P010（10 bit 在 uint16 的**高**位）。产品的 ordinary
+//                Main10 链就是这一档：新架构在板子上此前**出不了 10 bit 片**——
+//                这个编码器只认 8 位，而产品的输出格式是 P010，于是
+//                `session.openEncoder()` 在真素材上直接失败（"这个编码器只接 NV12
+//                或 RGBA8 的 8 位输入"）。
 //   nativeNv12   DMA-BUF 里的 NV12。零拷贝，由 RGA 或 GLES 的产物直接进编码器。
 //   nativeRgba8  DMA-BUF 里的 RGBA8。硬件自己做 RGB→YUV，**它的舍入与 RGA 不一定
 //                相同**——所以这是一个显式选项，不是"顺手也支持"。
@@ -23,9 +28,11 @@
 //
 // ## 输出
 //
-// 4 字节长度前缀的 HEVC（不是 Annex-B），同步帧带完整的 8 bit hvcC。
-// **只出 Main/8-bit 4:2:0**：MPP 交出别的档次时构造直接失败，而不是让一个
-// Main10 的封装器隐式收下这些样本。
+// 4 字节长度前缀的 HEVC（不是 Annex-B），同步帧带完整的 hvcC。
+//
+// **档次由输入决定，并且要核对 MPP 真的产出了它**：8 位输入要 Main（profileIdc 1、
+// bitDepth 8），P010 输入要 Main10（profileIdc 2、bitDepth 10）。配了不等于给了
+// ——MPP 交出别的档次时构造直接失败，而不是让封装器隐式收下这些样本。
 //
 // ## 定序
 //
@@ -47,6 +54,7 @@ namespace pano::platforms::rockchip {
 
 enum class EncoderInput : std::uint8_t {
     hostNv12,
+    hostP010,
     nativeNv12,
     nativeRgba8,
 };
@@ -80,6 +88,20 @@ struct HostNv12Frame {
     std::size_t chromaRowStride = 0;
 };
 
+// 主机内存里的一帧 P010。两个平面的行跨度按**字节**声明，可以带 padding。
+//
+// 10 bit 的样本在 uint16 的**高**位（P010 的约定），低 6 位是 0。与 NV12 那一条
+// 分开而不是加一个位深字段：两者的平面指针类型、行跨度单位与合法黑值都不同，
+// 合成一个入口会让每次调用都要先判断自己走的是哪一半。
+struct HostP010Frame {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    const std::uint16_t* luma = nullptr;
+    const std::uint16_t* chroma = nullptr;
+    std::size_t lumaRowStrideBytes = 0;
+    std::size_t chromaRowStrideBytes = 0;
+};
+
 struct EncodedAccessUnit {
     std::vector<std::uint8_t> data;
     MediaTime presentationTime;
@@ -103,6 +125,11 @@ public:
     Result<EncodedAccessUnit> encodeHost(const HostNv12Frame& frame,
                                          MediaTime presentationTime,
                                          MediaTime duration, bool last = false);
+    // 主机 P010。配置成别的输入时拒绝——不要替调用方做位深转换。
+    Result<EncodedAccessUnit> encodeHostP010(const HostP010Frame& frame,
+                                             MediaTime presentationTime,
+                                             MediaTime duration,
+                                             bool last = false);
     // DMA-BUF。格式必须与配置一致，行跨度必须已经按 64 字节 / 16 行对齐。
     // **调用方要先等它的生产者完成**：这里不为另一个设备的写入定序。
     Result<EncodedAccessUnit> encodeDmaBuf(const interop::dmabuf::Image& image,
@@ -122,6 +149,7 @@ public:
 
 private:
     Result<EncodedAccessUnit> encodeInternal(const HostNv12Frame* host,
+                                             const HostP010Frame* hostP010,
                                              const interop::dmabuf::Image* native,
                                              MediaTime presentationTime,
                                              MediaTime duration, bool last);
