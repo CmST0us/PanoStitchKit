@@ -1,0 +1,219 @@
+#include "pano/platforms/rockchip/video_encoding.hpp"
+
+#include <utility>
+
+namespace pano::platforms::rockchip {
+namespace {
+
+// 队列上限。满了返回 wouldBlock——背压信号，不是错误。取 8 的理由与解码侧同：
+// 再大也只是多攒几帧未被取走的 access unit。
+constexpr std::size_t kMaxPending = 8;
+
+bool isNv12(const ImageDescriptor& descriptor) noexcept {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.bitsPerSample == 8;
+}
+
+bool isRgba8(const ImageDescriptor& descriptor) noexcept {
+    return descriptor.sample == SampleType::unorm8 &&
+        descriptor.channels == ChannelOrder::rgba &&
+        descriptor.bitsPerSample == 8;
+}
+
+// 请求翻译成编码器配置。**不认识的组合如实拒绝**，不去猜。
+Result<HevcEncoderConfig> configFor(const VideoEncoderRequest& request) {
+    if (request.codec != "hevc") {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个 provider 只编 HEVC：" + request.codec);
+    }
+    if (!request.input.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "编码请求缺少合法的输入描述");
+    }
+    HevcEncoderConfig config;
+    config.width = request.input.width;
+    config.height = request.input.height;
+    if (request.frameRateNumerator != 0U && request.frameRateDenominator != 0U) {
+        config.frameRateNumerator = request.frameRateNumerator;
+        config.frameRateDenominator = request.frameRateDenominator;
+    }
+    // 请求里 0 表示"由实现决定"，这一层给它一个确定值——`validateEncoderConfig`
+    // 不接受 0，因为导出的可复现性依赖一个明确的 GOP。
+    if (request.keyframeInterval != 0U) {
+        config.keyframeInterval = request.keyframeInterval;
+    }
+
+    const bool dmaBuf = request.inputDomain == interop::dmabuf::kDmaBufDomain;
+    const bool host = !request.inputDomain.valid() ||
+        request.inputDomain == domains::host;
+    if (isNv12(request.input)) {
+        if (host) {
+            config.input = EncoderInput::hostNv12;
+        } else if (dmaBuf) {
+            config.input = EncoderInput::nativeNv12;
+        } else {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "NV12 输入只接主机域或 DMA-BUF 域")
+                .with("domain", std::string{request.inputDomain.name()});
+        }
+    } else if (isRgba8(request.input)) {
+        // RGBA 只走 DMA-BUF：硬件自己做 RGB→YUV，而主机那一路没有对应的实现
+        // ——**不要**替调用方先转一遍，那会让一次隐式转换藏在编码器里。
+        if (!dmaBuf) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "RGBA8 输入只接 DMA-BUF 域");
+        }
+        config.input = EncoderInput::nativeRgba8;
+    } else {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "这个编码器只接 NV12 或 RGBA8 的 8 位输入")
+            .with("descriptor", request.input.describe());
+    }
+    if (Status valid = validateEncoderConfig(config); !valid) {
+        return std::move(valid).error();
+    }
+    return config;
+}
+
+}  // namespace
+
+Result<std::unique_ptr<MppVideoEncoding>> MppVideoEncoding::create(
+    const HevcEncoderConfig& config, ImageDescriptor input,
+    std::shared_ptr<ResourceAccess> hostAccess,
+    std::shared_ptr<interop::dmabuf::ImageSource> source) {
+    if (config.input == EncoderInput::hostNv12 && hostAccess == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "主机输入需要一个 ResourceAccess 来映射那一帧");
+    }
+    if (config.input != EncoderInput::hostNv12 && source == nullptr) {
+        // 没有 ImageSource 就无从把描述符换成原生 `Image`。如实拒绝，而不是退回
+        // 一条经主机的路——那会让一次零拷贝导出悄悄慢一倍。
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "DMA-BUF 输入需要一个 ImageSource");
+    }
+    auto encoder = HevcEncoder::create(config);
+    if (!encoder) return std::move(encoder).error();
+    return std::unique_ptr<MppVideoEncoding>{new MppVideoEncoding{
+        std::move(encoder).value(), std::move(input), std::move(hostAccess),
+        std::move(source)}};
+}
+
+Result<ImageDescriptor> MppVideoEncoding::acceptedInputFormat() const {
+    return input_;
+}
+
+Result<EncodedAccessUnit> MppVideoEncoding::encodeOne(const TimedPicture& frame,
+                                                      bool last) {
+    if (!frame.image.valid()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "提交的帧没有有效的面");
+    }
+    // 持有句柄不等于可以读。
+    if (Status ready = frame.image.ready().wait(); !ready) {
+        return std::move(ready).error();
+    }
+    if (source_ != nullptr) {
+        if (frame.image.domain() != interop::dmabuf::kDmaBufDomain) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "这个编码器配的是 DMA-BUF 输入")
+                .with("domain", std::string{frame.image.domain().name()});
+        }
+        auto image = source_->imageFor(frame.image.lease().descriptor());
+        if (!image) return std::move(image).error();
+        return encoder_->encodeDmaBuf(image.value(), frame.presentationTime,
+                                      frame.duration, last);
+    }
+    if (frame.image.domain() != domains::host) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "这个编码器配的是主机输入")
+            .with("domain", std::string{frame.image.domain().name()});
+    }
+    auto view = hostAccess_->mapRead(frame.image);
+    if (!view) return std::move(view).error();
+    // NV12 是**两个平面**。只取第 0 个平面再按宽高推色度的位置，会在带 padding
+    // 的池上错位——`MappedImageView` 把平面分开列出来正是为了这一点。
+    auto luma = view.value()->plane(0U);
+    if (!luma) return std::move(luma).error();
+    auto chroma = view.value()->plane(1U);
+    if (!chroma) return std::move(chroma).error();
+    HostNv12Frame host;
+    host.width = frame.image.descriptor().width;
+    host.height = frame.image.descriptor().height;
+    host.luma = luma.value().data;
+    host.chroma = chroma.value().data;
+    host.lumaRowStride = luma.value().rowStride;
+    host.chromaRowStride = chroma.value().rowStride;
+    return encoder_->encodeHost(host, frame.presentationTime, frame.duration,
+                                last);
+}
+
+Result<SubmitOutcome> MppVideoEncoding::submit(TimedPicture frame) {
+    if (finished_) {
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "已经排空，不再接收新帧");
+    }
+    // **先看队列再编码。** 反过来的话这一次编出来的样本仍然要进队列，
+    // wouldBlock 就成了谎话——调用方以为没被接收，其实已经编了。
+    if (ready_.size() >= kMaxPending) return SubmitOutcome::wouldBlock;
+
+    auto unit = encodeOne(frame, /*last=*/false);
+    if (!unit) return std::move(unit).error();
+    EncodedSample sample;
+    sample.data = std::move(unit.value().data);
+    sample.presentationTime = unit.value().presentationTime;
+    // FIXQP 路径没有 B 帧重排，所以 DTS 等于 PTS。**这不是省事**：编造一个不同的
+    // DTS 会让封装器写出一个与码流不符的时序。
+    sample.decodeTime = unit.value().presentationTime;
+    sample.duration = unit.value().duration;
+    sample.keyframe = unit.value().keyframe;
+    sample.decoderConfiguration = unit.value().configuration;
+    ready_.push_back(std::move(sample));
+    return SubmitOutcome::accepted;
+}
+
+Result<ReceiveOutcome> MppVideoEncoding::receive(EncodedSample* output) {
+    if (output == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "receive 需要一个可写的目标");
+    }
+    if (ready_.empty()) {
+        // 排空过且队列空了才是 endOfStream。没排空就只是"暂时没有"。
+        return finished_ ? ReceiveOutcome::endOfStream : ReceiveOutcome::notReady;
+    }
+    *output = std::move(ready_.front());
+    ready_.pop_front();
+    return ReceiveOutcome::produced;
+}
+
+Status MppVideoEncoding::drain() {
+    // MPP 的 EOS 要跟着**一帧**提交。这里没有帧可提交（调用方已经交完了），
+    // 所以只把队列标成结束——`encoder_->finished()` 为假时也不再要求补一帧：
+    // 那会凭空多出一帧画面。
+    finished_ = true;
+    return success();
+}
+
+bool MppVideoEncoderFactory::supports(
+    const VideoEncoderRequest& request) const {
+    auto config = configFor(request);
+    if (!config) return false;
+    // **与 `open()` 一致。** 只看配置能不能解析的话，一个缺 ImageSource 的工厂会
+    // 对 DMA-BUF 的请求说"能"，然后第一帧才失败——那正是 `supports()` 要避免的。
+    if (config.value().input == EncoderInput::hostNv12) {
+        return hostAccess_ != nullptr && mppEncoderAvailable();
+    }
+    return source_ != nullptr && mppEncoderAvailable();
+}
+
+Result<std::unique_ptr<VideoEncoding>> MppVideoEncoderFactory::open(
+    const VideoEncoderRequest& request) {
+    auto config = configFor(request);
+    if (!config) return std::move(config).error();
+    auto encoder = MppVideoEncoding::create(config.value(), request.input,
+                                           hostAccess_, source_);
+    if (!encoder) return std::move(encoder).error();
+    return std::unique_ptr<VideoEncoding>{std::move(encoder).value().release()};
+}
+
+}  // namespace pano::platforms::rockchip

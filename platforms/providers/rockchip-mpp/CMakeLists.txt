@@ -10,15 +10,20 @@
 
 if(PANOSTITCHKIT_HAS_MPP)
     set(PANO_MPP_DECODER src/hevc_decoder_mpp.cpp)
+    set(PANO_MPP_ENCODER src/hevc_encoder_mpp.cpp)
 else()
     set(PANO_MPP_DECODER src/hevc_decoder_unavailable.cpp)
+    set(PANO_MPP_ENCODER src/hevc_encoder_unavailable.cpp)
 endif()
 
 add_library(pano_provider_rockchip_mpp STATIC
     src/hevc_decoder_validate.cpp
+    src/hevc_encoder_validate.cpp
     src/p010_unpack.cpp
     src/video_decoding.cpp
+    src/video_encoding.cpp
     ${PANO_MPP_DECODER}
+    ${PANO_MPP_ENCODER}
 )
 add_library(Pano::ProviderRockchipMpp ALIAS pano_provider_rockchip_mpp)
 
@@ -46,6 +51,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME provider.rockchip.video_decoding
         COMMAND pano_test_rockchip_video_decoding)
     set_tests_properties(provider.rockchip.video_decoding PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
+    add_executable(pano_test_rockchip_video_encoding
+        tests/test_encoder_config.cpp)
+    target_link_libraries(pano_test_rockchip_video_encoding
+        PRIVATE Pano::ProviderRockchipMpp Pano::HostProvider Pano::InteropDmaBuf)
+    set_target_properties(pano_test_rockchip_video_encoding PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.rockchip.video_encoding
+        COMMAND pano_test_rockchip_video_encoding)
+    set_tests_properties(provider.rockchip.video_encoding PROPERTIES
         TIMEOUT 120 LABELS "modules;providers")
 
     add_executable(pano_test_provider_rockchip_mpp tests/test_p010_unpack.cpp)
