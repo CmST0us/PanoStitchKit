@@ -150,31 +150,48 @@ int main() {
           "第一帧" + (frame0 ? std::string() : "：" + frame0.error().message()));
     if (!frame0) return 1;
     check(driver.frameCount() == 1U, "推进了一帧");
-    check(frame0.value().view().validate().operator bool(),
+    check(frame0.value().storage.view().validate().operator bool(),
           "第一帧的 view 通过契约校验");
     // 非空性：因子逐列变化，否则"状态没换"不可观测。
     {
         bool varies = false;
-        for (const float value : frame0.value().factors[0]) {
-            if (value != frame0.value().factors[0][0]) varies = true;
+        for (const float value : frame0.value().storage.factors[0]) {
+            if (value != frame0.value().storage.factors[0][0]) varies = true;
         }
         check(varies, "第一帧的因子逐列变化");
-        check(frame0.value().factorWidth == kWidth, "因子宽度是渲染宽度");
-        check(frame0.value().extAlphaHeight != 0, "alpha 帽高度非零");
+        check(frame0.value().storage.factorWidth == kWidth, "因子宽度是渲染宽度");
+        check(frame0.value().storage.extAlphaHeight != 0, "alpha 帽高度非零");
+    }
+
+    // 交错的逐列增益也要真的出来：它是 AI 融合那一路的输入，而平面导出是柱面
+    // 那一路的。两者长度不同（宽×4 对宽），恒等地混用会在别处才失败。
+    {
+        check(frame0.value().renderFactors[0].size() == kWidth * 4U &&
+                  frame0.value().renderFactors[1].size() == kWidth * 4U,
+              "两只眼的交错列增益都是宽×4");
+        bool varies = false;
+        for (const float value : frame0.value().renderFactors[0]) {
+            if (value != frame0.value().renderFactors[0][0]) varies = true;
+        }
+        check(varies, "交错列增益逐列变化");
+        // 非空性：两只眼的那两份不能是同一串数，否则"取了 render[0..1]"与
+        // "取了同一个再复制一遍"分不开。
+        check(frame0.value().renderFactors[0] != frame0.value().renderFactors[1],
+              "两只眼的交错列增益不同");
     }
 
     paint(first, second, 1U);
     auto frame1 = driver.advance(first.span(), second.span());
     check(frame1.hasValue(), "第二帧");
     if (!frame1) return 1;
-    check(!sameStorage(frame0.value(), frame1.value()),
+    check(!sameStorage(frame0.value().storage, frame1.value().storage),
           "两帧的结果不同");
 
     // **同一份图再跑一遍，结果与第二帧不同**——那说明跨帧状态真的参与了。
     auto frame2 = driver.advance(first.span(), second.span());
     check(frame2.hasValue(), "第三帧（与第二帧同一份图）");
     if (frame2) {
-        check(!sameStorage(frame1.value(), frame2.value()),
+        check(!sameStorage(frame1.value().storage, frame2.value().storage),
               "同一份输入在不同历史下给出不同结果（跨帧状态真的参与）");
     }
 
@@ -186,7 +203,7 @@ int main() {
         auto again = driver.advance(first.span(), second.span());
         check(again.hasValue(), "reset 之后还能跑");
         if (again) {
-            check(sameStorage(frame0.value(), again.value()),
+            check(sameStorage(frame0.value().storage, again.value().storage),
                   "reset 之后的第一帧与最初那一帧逐位相同");
         }
     }
@@ -227,7 +244,7 @@ int main() {
                   "带 extentHeight 也跑得出" +
                       (frame ? std::string() : "：" + frame.error().message()));
             if (frame) {
-                check(frame.value().extAlphaHeight ==
+                check(frame.value().storage.extAlphaHeight ==
                           static_cast<std::int32_t>(expected),
                       "结果里的帽高也是按 extentHeight 算的");
             }
@@ -272,7 +289,7 @@ int main() {
             check(cleanSecond.hasValue() && pokedSecond.hasValue(),
                   "两台都跑第二帧");
             if (cleanSecond && pokedSecond) {
-                check(sameStorage(cleanSecond.value(), pokedSecond.value()),
+                check(sameStorage(cleanSecond.value().storage, pokedSecond.value().storage),
                       "失败没有污染跨帧状态");
             }
         }

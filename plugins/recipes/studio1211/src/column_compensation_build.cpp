@@ -91,7 +91,9 @@ Result<ColumnCompensationStorage> buildColumnCompensation(
 CompensationFrameDriver::CompensationFrameDriver(
     CompensationInitialization initialization, CompensationAlphaLayout alpha,
     std::size_t renderWidth, std::size_t alphaHeight)
-    : state_(initialization.state),
+    : dspWidth_(initialization.dspWidth),
+      dspHeight_(initialization.dspHeight),
+      state_(initialization.state),
       options_(initialization.options),
       alpha_(std::move(alpha)),
       initialState_(std::move(initialization.state)),
@@ -100,10 +102,13 @@ CompensationFrameDriver::CompensationFrameDriver(
 
 Result<CompensationFrameDriver> CompensationFrameDriver::create(
     std::size_t renderWidth, std::size_t renderHeight,
-    std::size_t extentHeight) {
+    std::size_t extentHeight, bool includeDsp) {
     auto initialization =
         initializeCompensation(renderWidth, renderHeight, extentHeight);
     if (!initialization) return std::move(initialization).error();
+    // AI 那条路显式置上它，见抬头。置在这里而不是让调用方自己去改
+    // `options()`：那个 getter 是只读的，而"分析用哪份选项"必须只有一个来源。
+    initialization.value().options.includeDsp = includeDsp;
     // **alpha 布局是片段级的。** 每帧重建不会报错，只是白算——它里面有 `pow` 与
     // 一次双向指数平滑。
     //
@@ -127,7 +132,7 @@ void CompensationFrameDriver::reset() {
     frames_ = 0;
 }
 
-Result<ColumnCompensationStorage> CompensationFrameDriver::advance(
+Result<CompensationAdvancedFrame> CompensationFrameDriver::advance(
     const platforms::host::ImageSpan& first,
     const platforms::host::ImageSpan& second) {
     auto analyzed = analyzeCompensationImages(first, second, state_, options_);
@@ -147,9 +152,17 @@ Result<ColumnCompensationStorage> CompensationFrameDriver::advance(
     // 首帧标志**不在这里落**——`analyzeCompensationImages`
     // 返回的那一份里它已经是 false 了（`compensation_pipeline.cpp` 的
     // `result.state.firstFrame = false`）。在这里再写一遍是第二份说法。
+    CompensationAdvancedFrame frame;
+    frame.storage = std::move(storage).value();
+    // 交错的那两份与平面导出来自同一个 `columns`，见
+    // `CompensationAdvancedFrame` 的抬头。取的是 `render[0..1]`——`render[2..3]`
+    // 是给双向滤波用的副本，不是另一只眼。
+    auto& columns = analyzed.value().frame.output.columns.columns.render;
+    frame.renderFactors[0] = std::move(columns[0]);
+    frame.renderFactors[1] = std::move(columns[1]);
     state_ = std::move(analyzed).value().state;
     ++frames_;
-    return storage;
+    return frame;
 }
 
 }  // namespace pano::recipes::studio1211

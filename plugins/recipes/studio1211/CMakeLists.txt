@@ -14,6 +14,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/view_hold_builder.cpp
     src/ai_flow.cpp
     src/ai_stitch.cpp
+    src/ai_compensation.cpp
     src/compensation_alpha.cpp
     src/compensation_tables.cpp
     src/column_compensation_build.cpp
