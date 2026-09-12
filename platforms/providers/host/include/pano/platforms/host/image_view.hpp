@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "pano/contracts/image.hpp"
+#include "pano/contracts/interop.hpp"
 #include "pano/core/result.hpp"
 
 namespace pano::platforms::host {
@@ -90,5 +91,26 @@ struct ImageBuffer {
 // 的操作**，与哪条配方无关。
 Result<ImageBuffer> reorderRedBlue(const ImageSpan& source,
                                    ChannelOrder target);
+
+// 把一张已映射的面当成只读 `ImageSpan` 看，**不拷贝**。
+//
+// 映射对象活着的期间这个 span 有效。之所以要它：这条链上每一次"先拷成自有缓冲再
+// 用"都是一整幅的内存流量，而读侧根本不需要所有权。8K 的一条 seam 是十几 MB，
+// 一帧里白走两遍。
+Result<ImageSpan> viewAsSpan(const MappedImageView& view,
+                             const ImageDescriptor& descriptor);
+
+// 把一张源图按需要交换 R/B **直接写进输出面**，只走一遍。
+//
+// 之前两条接缝链都是两遍：先 `reorderRedBlue` 出一块自有缓冲，再逐行拷进输出面。
+// 置换是无损的字节重排，所以合成一遍与分两遍**逐位相同**——省下的是一整幅的内存
+// 流量。
+//
+// 只做 8 位四通道，与 `reorderRedBlue` 同一条限制。
+Result<ResourceLease> publishReordered(ResourceAccess& access,
+                                       WritableLease lease,
+                                       const ImageDescriptor& descriptor,
+                                       const ImageSpan& source,
+                                       bool swapRedBlue);
 
 }  // namespace pano::platforms::host

@@ -105,4 +105,58 @@ Result<ImageBuffer> reorderRedBlue(const ImageSpan& source,
     return image;
 }
 
+Result<ImageSpan> viewAsSpan(const MappedImageView& view,
+                             const ImageDescriptor& descriptor) {
+    auto plane = view.plane(0U);
+    if (!plane) return std::move(plane).error();
+    ImageSpan span;
+    span.data = plane.value().data;
+    span.rowStride = plane.value().rowStride;
+    span.descriptor = descriptor;
+    if (Status ok = span.validate(); !ok) return std::move(ok).error();
+    return span;
+}
+
+Result<ResourceLease> publishReordered(ResourceAccess& access,
+                                       WritableLease lease,
+                                       const ImageDescriptor& descriptor,
+                                       const ImageSpan& source,
+                                       bool swapRedBlue) {
+    if (source.descriptor.width != descriptor.width ||
+        source.descriptor.height != descriptor.height) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "输出面与源图的尺寸不一致");
+    }
+    if (descriptor.sample != SampleType::unorm8 ||
+        descriptor.bitsPerSample != 8 ||
+        (descriptor.channels != ChannelOrder::rgba &&
+         descriptor.channels != ChannelOrder::bgra)) {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "只写 8 位四通道的 RGBA / BGRA 输出面");
+    }
+    auto view = access.mapOutput(lease, descriptor);
+    if (!view) return std::move(view).error();
+    auto plane = view.value()->plane(0U);
+    if (!plane) return std::move(plane).error();
+    const std::size_t rowBytes =
+        static_cast<std::size_t>(descriptor.width) * 4U;
+    for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+        const std::uint8_t* in = source.row(y);
+        std::uint8_t* out = plane.value().data +
+            static_cast<std::size_t>(y) * plane.value().rowStride;
+        if (!swapRedBlue) {
+            std::memcpy(out, in, rowBytes);
+            continue;
+        }
+        for (std::uint32_t x = 0; x < descriptor.width; ++x) {
+            out[x * 4U + 0U] = in[x * 4U + 2U];
+            out[x * 4U + 1U] = in[x * 4U + 1U];
+            out[x * 4U + 2U] = in[x * 4U + 0U];
+            out[x * 4U + 3U] = in[x * 4U + 3U];
+        }
+    }
+    view.value().reset();
+    return std::move(lease).publish(immediateCompletion());
+}
+
 }  // namespace pano::platforms::host
