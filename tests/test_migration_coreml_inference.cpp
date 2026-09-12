@@ -14,6 +14,7 @@
 // 这个用例只在 Apple 上跑：那个模型包是 Core ML 的。
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -264,6 +265,65 @@ int main() {
         return 1;
     }
     check(migrated.value()->inferenceCount() == 1U, "推理计数加一");
+
+    // ---- 同一份输入反复推理：**输出必须逐位相同** ----
+    //
+    // 这是在追 behavior-baseline §3 记的那条「OQ101 普通 NN 6,606 帧对照中仍有 3 帧
+    // 跨次差异未归因」。"跨次"指的是**同一份输入的两次运行结果不同**——那不是
+    // libm 的末位差异（那种是跨平台的、可复现的），那是**非确定性**，而它最可能的
+    // 来源就在这里：产品用 `CoreMlComputeUnits::all`，也就是允许 Core ML 把算子
+    // 分给 ANE / GPU / CPU，而这个划分**可以在两次运行之间变**。
+    //
+    // 3 / 6,606 ≈ 0.045%，正是"偶尔换了个划分"的量级。
+    //
+    // 这一段不需要 OQ101 素材：它问的是推理本身是否可复现，而那与素材无关。
+    {
+        const unsigned kRepeats = 16;
+        std::size_t differingRuns = 0;
+        std::size_t maxDiffering = 0;
+        for (unsigned repeat = 1; repeat < kRepeats; ++repeat) {
+            auto again = runProvider(*migrated.value(), *pool, access,
+                                     first.value(), second.value());
+            if (!again) {
+                std::printf("  [FAIL] 第 %u 次推理失败\n", repeat);
+                ++failures;
+                break;
+            }
+            const std::size_t d0 =
+                differing(flows.value().first, again.value().first);
+            const std::size_t d1 =
+                differing(flows.value().second, again.value().second);
+            if (d0 != 0U || d1 != 0U) {
+                ++differingRuns;
+                maxDiffering = std::max(maxDiffering, d0 + d1);
+            }
+        }
+        std::printf("  %u 次重复推理里有 %zu 次与第一次不同（最多 %zu 个元素）\n",
+                    kRepeats - 1U, differingRuns, maxDiffering);
+        // **进程内重复不足以否证"跨次差异"。** 模型在一个进程里只编译一次，调度
+        // 划分也就定下来了；真正要看的是**两次启动之间**是否相同。所以把输出的摘要
+        // 打出来——多跑几次这个可执行文件，比这一行即可。
+        std::uint64_t digest = 1469598103934665603ULL;
+        for (const std::vector<float>* flow :
+             {&flows.value().first, &flows.value().second}) {
+            for (float value : *flow) {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &value, sizeof(bits));
+                for (unsigned byte = 0; byte < 4U; ++byte) {
+                    digest ^= (bits >> (8U * byte)) & 0xFFU;
+                    digest *= 1099511628211ULL;
+                }
+            }
+        }
+        std::printf("  跨次摘要 coreml_flow_digest=%016llx\n",
+                    static_cast<unsigned long long>(digest));
+        // **这条断言可能在某些机器上红，而那正是它的用处**：它红就说明
+        // `computeUnits::all` 在这台机器上不可复现，那条未归因的"3 帧跨次差异"
+        // 随之有了来源。绿则说明在这台机器、这个模型上它是稳定的——那是一条真实
+        // 的否证，不是"测过了没问题"。
+        check(differingRuns == 0U,
+              "同一份输入反复推理逐位相同（computeUnits::all 可复现）");
+    }
 
     // ---- 被替换的那份 ----
     panostitchkit::DjiPisFlowAiCoreMlModel legacy;
