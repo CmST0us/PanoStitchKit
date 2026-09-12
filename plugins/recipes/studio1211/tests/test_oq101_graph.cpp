@@ -248,6 +248,88 @@ int main() {
         }
     }
 
+    // ---- 转码那条图：解码在最前、编码在最后 ----
+    //
+    // **位置是契约。** `PanoramaSession::decodesInput()` / `encodesOutput()` 看的
+    // 就是第一步与最后一步的能力；放中间不会报错，只会让会话以为它不该收编码样本。
+    {
+        recipe::Oq101GraphOptions options;
+        options.transcode = true;
+        auto plain = recipe::buildOq101StageGraph(configuration);
+        auto transcode = recipe::buildOq101StageGraph(configuration, options);
+        check(plain.hasValue() && transcode.hasValue(), "两张图都造得出");
+        if (plain && transcode) {
+            check(transcode.value().stages.size() ==
+                      plain.value().stages.size() + 2U,
+                  "转码那条多两步");
+            check(transcode.value().stages.front().capability ==
+                      pano::capabilities::videoDecoding,
+                  "第一步是解码");
+            check(transcode.value().stages.back().capability ==
+                      pano::capabilities::videoEncoding,
+                  "最后一步是编码");
+            check(transcode.value().stages.front().stage ==
+                      recipe::kOq101DecodeStage &&
+                      transcode.value().stages.back().stage ==
+                          recipe::kOq101EncodeStage,
+                  "两步的 StageID");
+            // **编解码 stage 没有探针。** 它们由会话开，输入是字节流而不是观测。
+            check(!transcode.value().stages.front().computeProbe.has_value() &&
+                      !transcode.value().stages.front().inferenceProbe.has_value() &&
+                      !transcode.value().stages.front().imageProbe.has_value(),
+                  "解码那一步没有探针");
+            check(!transcode.value().stages.back().computeProbe.has_value(),
+                  "编码那一步也没有");
+            // 解码交出一只眼，不是两只。写成 2 会让预算按两倍算。
+            check(transcode.value().stages.front().outputCount == 1U,
+                  "解码交出一只眼");
+            check(transcode.value().stages.front().output.width ==
+                      static_cast<std::uint32_t>(configuration.inputWidth),
+                  "解码的输出尺寸是单眼输入");
+            check(transcode.value().stages.back().output.width ==
+                      static_cast<std::uint32_t>(configuration.outputWidth),
+                  "编码吃的是全景尺寸");
+            // 中间那六步一字不改——**正向对照**：否则"多两步"可能是把六步换掉了。
+            bool sameMiddle = true;
+            for (std::size_t index = 0; index < plain.value().stages.size();
+                 ++index) {
+                if (plain.value().stages[index].stage !=
+                        transcode.value().stages[index + 1U].stage ||
+                    plain.value().stages[index].capability !=
+                        transcode.value().stages[index + 1U].capability) {
+                    sameMiddle = false;
+                }
+            }
+            check(sameMiddle, "中间六步与不转码那条完全一样");
+        }
+
+        // 转码要单眼尺寸；不转码那条不要。
+        recipe::Oq101Configuration noInput = configuration;
+        noInput.inputWidth = 0;
+        noInput.inputHeight = 0;
+        check(recipe::buildOq101StageGraph(noInput).hasValue(),
+              "不转码时不要求单眼尺寸");
+        check(!recipe::buildOq101StageGraph(noInput, options),
+              "转码时缺单眼尺寸被拒绝");
+
+        // 结构体入口与位置参数入口给出同一张图。
+        recipe::Oq101GraphOptions colorOnly;
+        colorOnly.colorAdjust = true;
+        auto viaStruct = recipe::buildOq101StageGraph(configuration, colorOnly);
+        auto viaPositional =
+            recipe::buildOq101StageGraph(configuration, false, true);
+        check(viaStruct.hasValue() && viaPositional.hasValue(),
+              "两个入口都造得出");
+        if (viaStruct && viaPositional) {
+            check(viaStruct.value().stages.size() ==
+                      viaPositional.value().stages.size(),
+                  "两个入口的 stage 数相同");
+            check(viaStruct.value().stages.back().computeProbe->kernel ==
+                      viaPositional.value().stages.back().computeProbe->kernel,
+                  "两个入口选了同一个 Cylinder 变体");
+        }
+    }
+
     // 未解析的配置必须被拒绝，而不是造出一张尺寸为零的图。
     {
         check(!recipe::buildOq101StageGraph(recipe::Oq101Configuration{}),

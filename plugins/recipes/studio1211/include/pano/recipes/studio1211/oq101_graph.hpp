@@ -65,6 +65,12 @@ inline constexpr StageID kOq101CylinderStage{3};
 inline constexpr StageID kOq101AiPrepareStage{4};
 inline constexpr StageID kOq101AiMotionStage{5};
 inline constexpr StageID kOq101AiComposeStage{6};
+// 解码与编码。**号排在六步之外**，而它们在图里的位置是第一与最后——
+// `PanoramaSession::decodesInput()` / `encodesOutput()` 看的就是第一步与最后一步的
+// 能力，所以这两步不是"顺便多两步"，它们决定调用方该交编码样本还是已解码的帧、
+// 该取编码样本还是拼好的帧。
+inline constexpr StageID kOq101DecodeStage{7};
+inline constexpr StageID kOq101EncodeStage{8};
 
 // 按配置产出 stage 图。
 //
@@ -77,6 +83,26 @@ inline constexpr StageID kOq101AiComposeStage{6};
 //
 // 默认为假，与今天一致。**由上层分派决定**——产品按 DEVICE_TYPE 与低级颜色调整
 // 的开关选，那不是这一层能判断的事；在这里替它选一个会把一次配置决定藏进配方。
+// 三个开关，用结构体而不是位置参数。
+//
+// 四个相邻的 bool 参数是个已知的陷阱：调用处 `(config, false, true, false)` 读不出
+// 哪个是哪个，而接错两个不会报错——它只会换一条计划，而那条计划照样编得出来。
+struct Oq101GraphOptions {
+    // 每个 stage 都标成必须由加速实现承担（严格硬件模式）。**不是性能偏好**：
+    // 不满足时编译必须失败，而不是悄悄退到 host。
+    bool requireAcceleration = false;
+    // 最后一步换成 `studio1211.cylinder_cpst`：多七张逐列补偿表。它同时是"这一步
+    // 能不能落到 GPU 上"的开关（Metal 那条着色器只有这个变体）。
+    bool colorAdjust = false;
+    // 在六步**前面**加一步解码、**后面**加一步编码。见上面两个 StageID 的注释：
+    // 它选的是会话的形态。
+    bool transcode = false;
+};
+
+Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
+                                        const Oq101GraphOptions& options);
+
+// 位置参数的旧入口。保留给既有调用方。
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
                                         bool requireAcceleration = false,
                                         bool colorAdjust = false);

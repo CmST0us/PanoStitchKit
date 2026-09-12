@@ -81,13 +81,44 @@ ImageDescriptor makeFlowField() {
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
                                         bool requireAcceleration,
                                         bool colorAdjust) {
+    Oq101GraphOptions options;
+    options.requireAcceleration = requireAcceleration;
+    options.colorAdjust = colorAdjust;
+    return buildOq101StageGraph(configuration, options);
+}
+
+Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
+                                        const Oq101GraphOptions& options) {
+    const bool requireAcceleration = options.requireAcceleration;
+    const bool colorAdjust = options.colorAdjust;
     if (configuration.seamWidth == 0U || configuration.seamHeight == 0U ||
         configuration.outputWidth == 0U || configuration.outputHeight == 0U) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "stage 图需要一份已解析的配置；尺寸不能为零");
     }
+    if (options.transcode &&
+        (configuration.inputWidth == 0U || configuration.inputHeight == 0U)) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "转码那条图需要单眼输入尺寸——解码那一步交出的就是它");
+    }
 
     StageGraph graph;
+
+    if (options.transcode) {
+        StageRequirement decode;
+        decode.stage = kOq101DecodeStage;
+        decode.name = "OQ101 decode";
+        decode.capability = capabilities::videoDecoding;
+        // 解码交出的是**一只眼**。两路各有自己的解码器（会话按相机号开），所以
+        // 这里是 1 而不是 2——写成 2 会让预算按两倍算，而它算的是同一块面两次。
+        decode.output = makeRgba16Float(configuration.inputWidth,
+                                        configuration.inputHeight);
+        decode.outputCount = 1;
+        // **没有探针。** 编解码 stage 由会话按已冻结的计划开出来，它们的输入是
+        // 字节流而不是本帧的观测，所以这条链里根本没有"绑定"可言
+        // （见 `StageExecutor` 里跳过它们的那一段）。
+        graph.stages.push_back(std::move(decode));
+    }
 
     StageRequirement panoRect;
     panoRect.stage = kOq101PanoRectStage;
@@ -211,6 +242,18 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     cylinder.computeProbe = cylinderProbe;
     cylinder.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(cylinder));
+
+    if (options.transcode) {
+        StageRequirement encode;
+        encode.stage = kOq101EncodeStage;
+        encode.name = "OQ101 encode";
+        encode.capability = capabilities::videoEncoding;
+        // 编码吃的是 Cylinder 交出来的那张全景，所以描述符与它相同。
+        encode.output = makeRgba16Float(configuration.outputWidth,
+                                        configuration.outputHeight);
+        encode.outputCount = 1;
+        graph.stages.push_back(std::move(encode));
+    }
 
     return graph;
 }
