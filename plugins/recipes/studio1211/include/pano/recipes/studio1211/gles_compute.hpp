@@ -80,16 +80,20 @@ public:
 
     // 带 DMA-BUF 池的那一版：两眼可以直接是解码器的缓冲。
     //
-    // 池**只用来把租约的描述符换成原生 `Image`**（fd、跨度、存储尺寸、裁剪原点）
-    // ——没有它就无从导入，所以不给池等于声明"这条 adapter 不收 DMA-BUF"，那时
-    // DMA-BUF 的输入会被如实拒绝而不是悄悄走一条主机搬运。
+    // 收的是 `ImageSource` 而**不是**某个具体的池：它只需要"把租约的描述符换成
+    // 原生 `Image`"（fd、跨度、存储尺寸、裁剪原点）。写成 `DmaBufResourcePool` 的
+    // 那一刻，**解码器的帧就进不去了**——那些缓冲不是我们分配的，它们由
+    // `AdoptedDmaBufTable` 登记。
+    //
+    // 不给它等于声明"这条 adapter 不收 DMA-BUF"，那时 DMA-BUF 的输入会被如实拒绝
+    // 而不是悄悄走一条主机搬运。
     Studio1211GlesCompute(
         platforms::gles::GlesContext& context,
         std::shared_ptr<platforms::gles::GlesResourcePool> pool,
-        std::shared_ptr<interop::dmabuf::DmaBufResourcePool> dmaBufPool)
+        std::shared_ptr<interop::dmabuf::ImageSource> dmaBufSource)
         : context_(&context),
           pool_(std::move(pool)),
-          dmaBufPool_(std::move(dmaBufPool)),
+          dmaBufSource_(std::move(dmaBufSource)),
           cache_(context.api()),
           meshSlot_(context.api()),
           imports_(context) {}
@@ -146,7 +150,7 @@ private:
     platforms::gles::GlesContext* context_;
     std::shared_ptr<platforms::gles::GlesResourcePool> pool_;
     // 可以为空：为空就是"这条 adapter 不收 DMA-BUF"。
-    std::shared_ptr<interop::dmabuf::DmaBufResourcePool> dmaBufPool_;
+    std::shared_ptr<interop::dmabuf::ImageSource> dmaBufSource_;
     platforms::gles::GlesResourceCache cache_;
     platforms::gles::GlesMeshSlot meshSlot_;
     platforms::gles::DmaBufImportCache imports_;

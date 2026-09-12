@@ -19,6 +19,7 @@
 
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
+#include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/platforms/video/decoded_frame_queue.hpp"
 
 namespace {
@@ -228,14 +229,103 @@ int main() {
         check(!queue.full(), "取走一帧之后不再满");
     }
 
-    // ---- 没有主机存储的帧要如实报错 ----
+    // ---- 载荷与队列类型不符的帧在 push 那一刻就被丢掉 ----
+    //
+    // 比"留到 receive 再报错"强：收下它就意味着后面每一步都要为"这一帧其实是另一
+    // 种"留一条分支，而真正的原因（解码器的输出配置与队列的构造方式不是一套）
+    // 会被埋掉。被丢掉的数量是可见的，所以它不是静默丢弃。
     {
         DecodedFrameQueue queue{pool};
-        HostDecodedFrame empty;  // host 是空
+        QueuedDecodedFrame empty;  // 两种载荷都空
         queue.push(one(std::move(empty)));
+        check(queue.rejectedCount() == 1U, "两种载荷都空的帧被丢掉并记下");
+        check(queue.pendingCount() == 0U, "它没有进队列");
+
+        // 原生帧进主机队列同样被丢掉。
+        QueuedDecodedFrame native;
+        native.native = std::make_shared<interop::dmabuf::Image>();
+        queue.push(one(std::move(native)));
+        check(queue.rejectedCount() == 2U, "原生帧进主机队列也被丢掉");
+
         DecodedPicture picture;
-        check(!queue.receive(&picture),
-              "hostP010 配置却拿到没有主机存储的帧时如实报错");
+        auto outcome = queue.receive(&picture);
+        // 队列空且没排空：**notReady**，不是错误——"暂时没有"与"出错了"是两件事。
+        check(outcome.hasValue() &&
+                  outcome.value() == ReceiveOutcome::notReady,
+              "队列空时是 notReady 而不是错误");
+    }
+
+    // ---- 原生 DMA-BUF 帧走同一套时序 ----
+    //
+    // 这一段用**合成的** `Image`（fd 取 0，`lease` 是个哑对象）：`validate()` 不去
+    // 碰那个 fd，所以时序语义在任何机器上都跑得到——那正是把队列从解码器里拿出来
+    // 的理由。真实 AFBC 帧的导入由板子上的用例验。
+    {
+        auto adoptions = interop::dmabuf::AdoptedDmaBufTable::create();
+        DecodedFrameQueue queue{adoptions};
+
+        const auto makeNative = [](std::uint32_t width, std::uint32_t height) {
+            auto image = std::make_shared<interop::dmabuf::Image>();
+            image->fd = 0;
+            image->width = width;
+            image->height = height;
+            image->storageHeight = height;
+            image->strideBytes = width;  // NV12：亮度一行就是 width 字节
+            image->sizeBytes = static_cast<std::size_t>(width) * height * 3U / 2U;
+            image->format = interop::dmabuf::PixelFormat::nv12;
+            image->lease = std::make_shared<int>(0);
+            return image;
+        };
+
+        // 主机帧进原生队列被丢掉——**两个方向都要验**，只验一个的话"永远丢掉"
+        // 也能通过。
+        QueuedDecodedFrame hostFrame;
+        hostFrame.host = std::make_shared<P010Buffer>();
+        queue.push(one(std::move(hostFrame)));
+        check(queue.rejectedCount() == 1U, "主机帧进原生队列被丢掉");
+        check(queue.pendingCount() == 0U, "它没有进队列");
+
+        QueuedDecodedFrame frame;
+        const MediaTime stamp =
+            MediaTime::makeUnchecked(1800, 90000, clocks::presentation);
+        frame.presentationTime = stamp;
+        frame.duration =
+            MediaTime::makeUnchecked(3000, 90000, clocks::presentation);
+        frame.native = makeNative(64U, 32U);
+        queue.push(one(std::move(frame)));
+        check(queue.pendingCount() == 1U, "原生帧进了原生队列");
+
+        DecodedPicture picture;
+        auto first = queue.receive(&picture);
+        check(first.hasValue() &&
+                  first.value() == ReceiveOutcome::formatChanged,
+              "第一帧先报格式（与主机那条路同一套时序）");
+        auto second = queue.receive(&picture);
+        check(second.hasValue() && second.value() == ReceiveOutcome::produced,
+              "再取一次拿到那一帧");
+        if (second && second.value() == ReceiveOutcome::produced) {
+            // **落在 DMA-BUF 域上**，不是主机域。这一条是整件事的要点：
+            // 悄悄搬到主机域会让计划里记的域与实际不符，跨域的边随之算错。
+            check(picture.image.domain() == interop::dmabuf::kDmaBufDomain,
+                  "交出去的面在 DMA-BUF 域上");
+            check(picture.image.descriptor().width == 64U &&
+                      picture.image.descriptor().height == 32U,
+                  "尺寸取的是可见矩形");
+            check(picture.image.descriptor().channels ==
+                      ChannelOrder::yuv420SemiPlanar,
+                  "NV12 是 4:2:0 半平面");
+            // 时间随帧走。
+            check(picture.presentationTime.value() == stamp.value() &&
+                      picture.presentationTime.timescale() ==
+                          stamp.timescale(),
+                  "呈现时间跟着帧");
+            // 收养表登记了一条，而且**没有拷贝任何像素**。
+            check(adoptions->adoptionCount() == 1U, "收养了一块");
+            check(adoptions->liveCount() == 1U, "租约还在，登记也还在");
+        }
+        // 面交出去之后放手，收养表就该松手——那块缓冲不是我们的。
+        picture.image = ImageSurface{};
+        check(adoptions->liveCount() == 0U, "租约释放后收养表松手");
     }
 
 

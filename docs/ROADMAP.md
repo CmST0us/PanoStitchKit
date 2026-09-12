@@ -3473,6 +3473,41 @@ CPST。两个后端都如实拒绝它，而用例显式断言这条"故意的不
 的 D-7 tripwire（`agreement < 0.9`）钉住的是**当前的实际行为**：转换修好的那一刻
 它会失败，逼这件事被看见。
 
+### 2026-09-12 七复核：板子上的零拷贝链，以及它剩下的那一半
+
+做完的是**消费侧**：`Studio1211GlesCompute` 现在能直接采一块 DMA-BUF 的两眼
+（EGL 导入成外部纹理），而此前它只收 `kGlesDomain`。这件事的形状值得记下来，因为
+它是"接缝从来没有被穿过"的又一例：
+
+* 协商方对 `dmabuf → gles` 早就给出 `nativeShare`（板子实测，Mali-G610 有
+  `EGL_EXT_image_dma_buf_import`），
+* 平台层的 `PanoRectBindings::external` + `DmaBufImportCache` + 改写出来的外部采样
+  着色器也早就有，而且与旧实现逐位对照过，
+* 可**这条边在 `ComputeProviding` 上用不上**——中间那一层没接。于是三样各自都
+  "好了"，合起来仍然跑不通。
+
+用例里最要紧的一条是 `dmaBufImportCount() == 2`：它是"零拷贝真的发生了"的唯一
+证据。只断言"跑出了图"的话，一条悄悄经过主机内存的路同样跑得出图。
+
+**剩下的那一半是产出侧。** `MppVideoDecoding` 这一版只接 `hostP010`，它自己的抬头
+写着为什么：「`nativeNv15 / nativeAfbc` 出的是 DMA-BUF，那需要一个 DMA-BUF 资源域
+——与 GLES 域的导入是同一件事的两端。**先不摆空壳**」。
+
+**那个前提现在满足了。** 所以这一条不再是"被挡着"，它就是下一件事，形状也清楚：
+
+1. 一个**收养外来 fd** 的所有者（不是分配池）：把 MPP 给的
+   `shared_ptr<dmabuf::Image>` 包成 `ResourceLease`，descriptor 落在
+   `kDmaBufDomain`，租约存活期间那块解码缓冲不被回收；
+2. 把 `imageFor` 抽成一个小接口，分配池与收养表都实现它——GLES 适配只需要"能把
+   描述符换成原生 `Image`"，不需要知道是谁分配的；
+3. **AFBC 那一路填 `NativeLayoutToken`**（producer = 这个 adapter，payload = DRM
+   modifier `0x0800000000000041`）。这同时消掉清单里的"没有 provider 填
+   `NativeLayoutToken`"——协商方一直在读它（`canImport` 会看布局），只是没有生产者。
+   AFBC 也**不该**声明 `hostMappable`：按线性解读那块内存会得到一张错位的图。
+
+接上之后板子的链才是端到端零拷贝：MPP 解码 → DMA-BUF(AFBC/NV15) → GLES PanoRect
+→ GLES Cylinder。这条链上四段现在有三段是真的。
+
 ---
 
 ## 8. 一句话总结

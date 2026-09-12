@@ -8,6 +8,7 @@
 # 错误——少了 RGA 仍然可以分配、映射、导入。
 
 add_library(pano_interop_dmabuf STATIC
+    src/adopted.cpp
     src/allocation.cpp
     src/heap.cpp
     src/image.cpp

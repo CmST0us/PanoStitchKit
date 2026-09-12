@@ -10,7 +10,7 @@ add_library(Pano::VideoProtocol ALIAS pano_video_protocol)
 target_include_directories(pano_video_protocol
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_video_protocol
-    PUBLIC Pano::Core Pano::Contracts Pano::HostProvider)
+    PUBLIC Pano::Core Pano::Contracts Pano::HostProvider Pano::InteropDmaBuf)
 target_compile_features(pano_video_protocol PUBLIC cxx_std_20)
 set_target_properties(pano_video_protocol PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)

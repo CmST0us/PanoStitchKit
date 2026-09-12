@@ -39,8 +39,18 @@ bool DecodedFrameQueue::full() const noexcept {
     return ready_.size() >= kMaxPending;
 }
 
-void DecodedFrameQueue::push(std::vector<HostDecodedFrame> frames) {
-    for (HostDecodedFrame& frame : frames) {
+void DecodedFrameQueue::push(std::vector<QueuedDecodedFrame> frames) {
+    for (QueuedDecodedFrame& frame : frames) {
+        // **载荷必须与这个队列的类型对上，而且恰有其一。** 不对上就丢掉并记一笔：
+        // 收下它的话后面每一步都要为"这一帧其实是另一种"留一条分支，而真正的
+        // 原因（解码器的输出配置与队列的构造方式不是一套）会被埋掉。
+        const bool wantsHost = pool_ != nullptr;
+        const bool hasHost = frame.host != nullptr;
+        const bool hasNative = frame.native != nullptr;
+        if (hasHost == hasNative || hasHost != wantsHost) {
+            ++rejected_;
+            continue;
+        }
         ready_.push_back(std::move(frame));
     }
 }
@@ -63,7 +73,47 @@ Result<ImageDescriptor> DecodedFrameQueue::currentFormat() const {
     return format_;
 }
 
-Result<ImageSurface> DecodedFrameQueue::publish(const HostDecodedFrame& frame) {
+Result<ImageDescriptor> DecodedFrameQueue::descriptorOf(
+    const QueuedDecodedFrame& frame) const {
+    if (frame.host != nullptr) {
+        return p010Descriptor(frame.host->width, frame.host->height);
+    }
+    if (frame.native != nullptr) {
+        // 原生帧的描述由那块缓冲说，不由这里推：格式、位深、可见尺寸都在
+        // `Image` 里，`describeImage` 是唯一的翻译处。
+        return interop::dmabuf::describeImage(*frame.native);
+    }
+    return makeError(domain::platform, ErrorCode::internalError,
+                     "队列里有一帧两种载荷都为空");
+}
+
+Result<ImageSurface> DecodedFrameQueue::publish(
+    const QueuedDecodedFrame& frame) {
+    if (frame.native != nullptr) return publishNative(frame);
+    return publishHost(frame);
+}
+
+Result<ImageSurface> DecodedFrameQueue::publishNative(
+    const QueuedDecodedFrame& frame) {
+    if (adoptions_ == nullptr) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "原生输出却没有收养表，这一帧无法落在 DMA-BUF 域上");
+    }
+    auto descriptor = descriptorOf(frame);
+    if (!descriptor) return std::move(descriptor).error();
+    // **不拷一个字节。** 收养做的是登记：给这块外来缓冲一个 AllocationID 与
+    // generation，让租约那套规则管住它；`Image::lease` 负责让它活着。
+    auto lease = adoptions_->adopt(*frame.native);
+    if (!lease) return std::move(lease).error();
+    // 解码器交出帧时那块内存已经可读——MPP 的 `mpp_frame` 出队即完成。所以这里
+    // 的"立即就绪"是**真的**；改成异步取帧的那天必须换成真正的完成信号。
+    auto published = std::move(lease).value().publish(Completion{});
+    if (!published) return std::move(published).error();
+    return ImageSurface{descriptor.value(), std::move(published).value()};
+}
+
+Result<ImageSurface> DecodedFrameQueue::publishHost(
+    const QueuedDecodedFrame& frame) {
     if (frame.host == nullptr) {
         return makeError(domain::platform, ErrorCode::internalError,
                          "hostP010 配置却拿到一帧没有主机存储的输出");
@@ -122,12 +172,10 @@ Result<ReceiveOutcome> DecodedFrameQueue::receive(DecodedPicture* output) {
                          : ReceiveOutcome::notReady;
     }
 
-    const HostDecodedFrame& frame = ready_.front();
-    if (frame.host == nullptr) {
-        return makeError(domain::platform, ErrorCode::internalError,
-                         "hostP010 配置却拿到一帧没有主机存储的输出");
-    }
-    format_ = p010Descriptor(frame.host->width, frame.host->height);
+    const QueuedDecodedFrame& frame = ready_.front();
+    auto described = descriptorOf(frame);
+    if (!described) return std::move(described).error();
+    format_ = std::move(described).value();
     // 格式变了要先说一声，**这一帧留在队列里**：调用方重新准备好下游之后
     // 再来取。直接把新尺寸交出去就等于让它塞进旧池。
     if (!(format_ == announced_)) {
