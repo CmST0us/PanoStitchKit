@@ -88,12 +88,17 @@ struct HostNv12Frame {
     std::size_t chromaRowStride = 0;
 };
 
-// 主机内存里的一帧 P010。两个平面的行跨度按**字节**声明，可以带 padding。
+// 主机内存里的一帧 P010，**编码器的输入**。两个平面的行跨度按字节声明，可以带
+// padding。
+//
+// 名字带 `Encode` 是因为解码那一侧已经有一个 `HostP010Frame`（`P010Buffer` 的别名，
+// 解码器**产**出的那一份）。两者都在 `pano::platforms::rockchip` 里，同名会在同时
+// 包含两个头的 TU 上直接编译失败——板子上就是这么发现的。
 //
 // 10 bit 的样本在 uint16 的**高**位（P010 的约定），低 6 位是 0。与 NV12 那一条
 // 分开而不是加一个位深字段：两者的平面指针类型、行跨度单位与合法黑值都不同，
 // 合成一个入口会让每次调用都要先判断自己走的是哪一半。
-struct HostP010Frame {
+struct HostP010EncodeFrame {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     const std::uint16_t* luma = nullptr;
@@ -126,7 +131,7 @@ public:
                                          MediaTime presentationTime,
                                          MediaTime duration, bool last = false);
     // 主机 P010。配置成别的输入时拒绝——不要替调用方做位深转换。
-    Result<EncodedAccessUnit> encodeHostP010(const HostP010Frame& frame,
+    Result<EncodedAccessUnit> encodeHostP010(const HostP010EncodeFrame& frame,
                                              MediaTime presentationTime,
                                              MediaTime duration,
                                              bool last = false);
@@ -149,7 +154,7 @@ public:
 
 private:
     Result<EncodedAccessUnit> encodeInternal(const HostNv12Frame* host,
-                                             const HostP010Frame* hostP010,
+                                             const HostP010EncodeFrame* hostP010,
                                              const interop::dmabuf::Image* native,
                                              MediaTime presentationTime,
                                              MediaTime duration, bool last);

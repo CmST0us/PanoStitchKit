@@ -272,7 +272,7 @@ Result<EncodedAccessUnit> HevcEncoder::encodeHost(const HostNv12Frame& frame,
 }
 
 Result<EncodedAccessUnit> HevcEncoder::encodeHostP010(
-    const HostP010Frame& frame, MediaTime presentationTime, MediaTime duration,
+    const HostP010EncodeFrame& frame, MediaTime presentationTime, MediaTime duration,
     bool last) {
     if (state_->config.input != EncoderInput::hostP010) {
         return invalid("这个编码器没有配主机 P010 输入");
@@ -324,7 +324,7 @@ Result<EncodedAccessUnit> HevcEncoder::encodeDmaBuf(
 }
 
 Result<EncodedAccessUnit> HevcEncoder::encodeInternal(
-    const HostNv12Frame* host, const HostP010Frame* hostP010,
+    const HostNv12Frame* host, const HostP010EncodeFrame* hostP010,
     const interop::dmabuf::Image* native, MediaTime presentationTime,
     MediaTime duration, bool last) {
     State& state = *state_;
