@@ -119,14 +119,16 @@ int main() {
     // ---- D-6：声明的 YCbCr 矩阵必须与 RGA 实际会用的那个相符 ----
     //
     // 这一段与设备无关（`rgaActualMatrix` / `rgaMatrixAgrees` 是请求的纯函数），
-    // 所以在**没有 RGA 的机器上也跑**。它钉住的是 D-6 记录的实际行为：
-    // YUV→RGB 方向上色彩空间字段写在了源通道上，被静默忽略，回落到 BT.601。
+    // 所以在**没有 RGA 的机器上也跑**。
+    //
+    // **2026-09-12 起钉的是改正之后的行为**：色彩空间字段挪到目的通道上，两个方向
+    // 都真的是 BT.709。改正之前 YUV→RGB 回落到 BT.601（字段写在源通道上被静默
+    // 忽略），那是 D-6 记录的缺陷；这条断言从"钉住缺陷"变成"钉住改正"，而它的
+    // 作用不变：声明与实际一旦分叉，它立刻红。
     {
         ImageOperationRequest yuvToRgb = convertRequest();
-        check(rgaActualMatrix(yuvToRgb) == ColorSpec::Matrix::bt601,
-              "YUV→RGB 实际用的是 BT.601（D-6）");
-        // 反方向 legacy 放对了，确实是 BT.709。**两个方向都要断言**：只验一个
-        // 的话，把两个方向都写成同一个值也能通过。
+        check(rgaActualMatrix(yuvToRgb) == ColorSpec::Matrix::bt709,
+              "YUV→RGB 实际用的是 BT.709（D-6 已改正）");
         ImageOperationRequest rgbToYuv;
         rgbToYuv.operation = ImageOperation::convert;
         rgbToYuv.source = rgba8(kWidth, kHeight);
@@ -136,22 +138,22 @@ int main() {
 
         // 没提要求时相符。
         check(rgaMatrixAgrees(yuvToRgb), "destination 没声明矩阵时视为相符");
-        // **声明 bt709 的 YUV→RGB 必须被拒绝。** 此前它会被接受，然后交出
-        // BT.601 的像素，而下游拿着那份描述继续做颜色运算。
+        // 如实声明 bt709 时相符。
+        ImageOperationRequest honest = yuvToRgb;
+        honest.destination.color.matrix = ColorSpec::Matrix::bt709;
+        check(rgaMatrixAgrees(honest), "声明 bt709 的 YUV→RGB 相符");
+        // **声明 bt601 现在必须被拒绝。** 改正之前恰好相反——这条断言的方向翻转
+        // 本身就是 D-6 落地的标志。少了它，"永远说相符"也能让上面通过。
         ImageOperationRequest lying = yuvToRgb;
-        lying.destination.color.matrix = ColorSpec::Matrix::bt709;
-        check(!rgaMatrixAgrees(lying), "声明 bt709 的 YUV→RGB 不相符");
+        lying.destination.color.matrix = ColorSpec::Matrix::bt601;
+        check(!rgaMatrixAgrees(lying), "声明 bt601 的 YUV→RGB 不相符");
         // **这一条只在板子上有效。** 没有 RGA 时 `supports()` 先因为"没有硬件"
         // 就说不，所以把矩阵检查从 `supports()` 里删掉，macOS 上这条照样通过
-        // （变异实测如此）。上面那两条纯函数断言是到处都管用的那一半。
+        // （变异实测如此）。上面那几条纯函数断言是到处都管用的那一半。
         check(!processing.supports(lying),
-              "声明 bt709 的 YUV→RGB 被 supports 拒绝");
-        // 对照：如实声明 bt601 时相符。少了这条，"永远说不相符"也能让上面通过。
-        ImageOperationRequest honest = yuvToRgb;
-        honest.destination.color.matrix = ColorSpec::Matrix::bt601;
-        check(rgaMatrixAgrees(honest), "如实声明 bt601 时相符");
+              "声明 bt601 的 YUV→RGB 被 supports 拒绝");
 
-        // 反方向：声明 bt709 相符，声明 bt601 不相符。
+        // 反方向：声明 bt709 相符，声明 bt601 不相符——它一直是对的，没有变。
         ImageOperationRequest encodeHonest = rgbToYuv;
         encodeHonest.destination.color.matrix = ColorSpec::Matrix::bt709;
         check(rgaMatrixAgrees(encodeHonest), "RGB→YUV 声明 bt709 相符");
@@ -173,11 +175,11 @@ int main() {
     check(processing.supports(convertRequest()),
           "有 RGA 时接受合法请求（非空性守卫）");
     {
-        // 有 RGA 时，如实声明 bt601 的那份也必须被接受——否则上面那条"声明
-        // bt709 被拒"可能只是在证明矩阵检查把所有请求都挡了。
+        // 有 RGA 时，如实声明 bt709 的那份也必须被接受——否则上面那条"声明
+        // bt601 被拒"可能只是在证明矩阵检查把所有请求都挡了。
         ImageOperationRequest honest = convertRequest();
-        honest.destination.color.matrix = ColorSpec::Matrix::bt601;
-        check(processing.supports(honest), "有 RGA 时接受如实声明 bt601 的请求");
+        honest.destination.color.matrix = ColorSpec::Matrix::bt709;
+        check(processing.supports(honest), "有 RGA 时接受如实声明 bt709 的请求");
     }
 
     auto pool = DmaBufResourcePool::create();
