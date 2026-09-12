@@ -3502,10 +3502,28 @@ colorAdjust=0 那条分支在两个 GPU 后端上都**没有对应实现**——
 CPST。两个后端都如实拒绝它，而用例显式断言这条"故意的不同"：有人把它"修成一致"
 （凑一组中性因子）时必须有东西会红。
 
-**七、AI 四步只有 host 实现（未做——这是链上剩下的唯一一段）。** 板子上 legacy 走
-GLES。这一条要的是 `Studio1211GlesCompute` 再接三个 kernel，形状与柱面那次相同（把
-已经在设备上的资源直接绑上去），但 AI 的三个 kernel 在 GLES 侧**连平台层的着色器都
-还没有**——它是"等一个还不存在的产出侧"，不是"接一下就好"。
+**七、AI 四步只有 host 实现（未做，而且**不能只做一半**）。**
+
+先纠正一句我先前写错的判断：GLES 侧**不是**"连平台层的着色器都还没有"。
+`platforms/providers/gles/src/kernels/ai_resample.cpp` 已经在了，而 AI 四步里的前两步
+恰好就是重采样——`ai_prepare` 是 `prepareAiFlowModelInputs`（seam → 960×96 模型输入），
+`ai_motion` 是 `resampleAiFlowMotion`（模型输入 → 产品网格），后者直接就是
+`gaussianResampleRgba8`。所以这两步"接一下"是真的可行。
+
+**但只接这两步会让板子变慢，不是变快。** 三个量摆在一起就看出来了：
+
+* 那两步的产物很小：prepare 两张 960×96（0.7 MiB）、motion 两张 480×48（0.2 MiB）；
+  真正贵的是 compose，它吃两张 7680×768 的 seam（45 MiB）、出一张 22.5 MiB
+  （数字来自 §7.2 那次实测）。
+* 板子上的推理在 **NPU（RKNN, DMA-BUF）**上，而协商方量到 **`gles→dmabuf` 是
+  `unsupported`**（Mali 这边没有 `EGL_MESA_image_dma_buf_export`；
+  `interop.real_domains` 里那条断言就是它）。
+* 于是 prepare 落到 GLES 之后，它的产物要进 NPU **只能经主机搬一遍**——而现在
+  全在 host 的那条路根本不需要这次搬运。
+
+所以这一条的正确形状是**四步一起**（或者说：由 compose 决定），而 compose 不是
+重采样，它是接缝寻优 + 融合那一整套算法。它仍然要单独立项，但**理由不是"缺着色器"，
+是"部分迁移是一次退化"**——而这个理由是量出来的，不是估的。
 
 **八、执行器按约定跳过编解码 stage（已修）。** `dispatchCount()` 比计划少，可能
 是设计（那两种由会话驱动）也可能是缺陷（漏了一步），而只有一个数字时两者分不开。
