@@ -134,29 +134,20 @@ Result<PanoRectTargets> encodePanoRect(GlesContext& context,
     if (!program) return std::move(program).error();
 
     const GlApi& api = context.api();
-    // 这里刻意**无视** `srgbEncoded`，一律按 sRGB 采样。
+    // **遵守描述里的编码方式。**
     //
-    // 不是疏漏：旧的 GLES 后端从来不读这个标志（`srgb_sampling` 在
-    // `src/gpu_compute_gles.cpp` 里一次都没出现），一律用 SRGB8_ALPHA8。而
-    // Metal 后端与 CPU 光栅器都遵守它。把它置为 false 的恰恰是 1.2.11 的两个
-    // 遮罩加载器，也就是本项目的主路径——所以 Linux 上的 1.2.11 遮罩一直在被
-    // 当作 sRGB 采样。
+    // 旧的 GLES 后端从来不读这个标志（`srgb_sampling` 在 `src/gpu_compute_gles.cpp`
+    // 里一次都没出现），一律用 SRGB8_ALPHA8；而 Metal 后端与 CPU 光栅器都遵守它。
+    // 把它置为 false 的恰恰是 1.2.11 的两个遮罩加载器，也就是本项目的主路径——
+    // 所以 Linux 上的 1.2.11 遮罩一直在被当作 sRGB 采样。三条路径里只有 GLES
+    // 是例外。
     //
-    // 这是旧实现的既有差异，不是重构引入的。按 ROADMAP 的 D-5，重构期间不在
-    // 结构变更里顺手修数值：修了之后 Linux 的输出会变，而端到端逐字节对拍正
-    // 钉着那个输出，两件事混在一起都无法验收。差异记在
-    // docs/validation/behavior-baseline.md 第 4 节，修它是单独一项。
-    //
-    // 去掉下面两行的 forceSrgb 就是那个修法。
-    const auto forceSrgb = [](CoverageMaskView mask) {
-        mask.srgbEncoded = true;
-        return mask;
-    };
-    auto masterMask =
-        cache.maskTexture(slotPrefix + ".master_mask", forceSrgb(masks.master));
+    // **2026-09-12 两条路一起改正**（behavior-baseline 第 4 节第 4 条 / D-5）。
+    // 此前这里刻意复现那个缺陷（一个 `forceSrgb` lambda），理由是"修了 Linux 的
+    // 输出会变，而端到端对拍正钉着那个输出"——现在那次变更连着它的新基线一起记下来了。
+    auto masterMask = cache.maskTexture(slotPrefix + ".master_mask", masks.master);
     if (!masterMask) return std::move(masterMask).error();
-    auto slaveMask =
-        cache.maskTexture(slotPrefix + ".slave_mask", forceSrgb(masks.slave));
+    auto slaveMask = cache.maskTexture(slotPrefix + ".slave_mask", masks.slave);
     if (!slaveMask) return std::move(slaveMask).error();
 
     const TextureDescriptor targetDescriptor{kGlRgba8, geometry.outputWidth,

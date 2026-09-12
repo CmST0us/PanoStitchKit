@@ -1601,8 +1601,15 @@ Status GlesComputeBackend::uploadBgra8(const char* slot,
 Status GlesComputeBackend::uploadSrgbMask(const char* slot,
                                           const DjiPanoRectSrgbMask& mask,
                                           GLuint& texture) {
-    auto cached = textureForSlot(slot, GL_SRGB8_ALPHA8, mask.width,
-                                 mask.height, true);
+    // **遵守 mask.srgb_sampling。** 这个后端此前一律用 GL_SRGB8_ALPHA8，
+    // 于是采样时总会做一次 sRGB EOTF——而 Metal 与 CPU 两条路径都按这个标志选。
+    // 1.2.11 的两个遮罩加载器把它置为 false，所以 Linux 上的 1.2.11 遮罩一直被
+    // 当作 sRGB 编码采样。三条路径里只有这一条是例外。
+    // 2026-09-12 改正（behavior-baseline 第 4 节第 4 条 / ROADMAP D-5）。
+    // `textureForSlot` 在内部格式变化时重建纹理，所以按标志选是安全的。
+    auto cached = textureForSlot(slot,
+                                 mask.srgb_sampling ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+                                 mask.width, mask.height, true);
     if (!cached) return cached.status();
     texture = cached.value();
     auto& content = mask_content_slots_[slot];
@@ -1618,8 +1625,9 @@ Status GlesComputeBackend::uploadSrgbMask(const char* slot,
     // not its address. Invalidate before uploading so an error cannot bless
     // partially replaced texture contents as the old cached snapshot.
     content.texture = 0;
-    // 产品 mask 只使用红通道，但必须按 sRGB EOTF 在采样阶段线性化，因此这里
-    // 使用 SRGB8_ALPHA8 而不是普通 R8：与 Metal 的 BGRA8Unorm_sRGB 一致。
+    // 产品 mask 只使用红通道，但仍以四通道到达：GL ES 核心没有单通道的 sRGB
+    // 内部格式，而是否做 EOTF 由上面按 `srgb_sampling` 选的内部格式决定
+    // ——与 Metal 的 BGRA8Unorm_sRGB / BGRA8Unorm 两个槽一致。
     std::vector<std::uint8_t> rgba(mask.width * mask.height * 4U);
     for (std::size_t index = 0; index < mask.encoded_red.size(); ++index) {
         const std::uint8_t value = mask.encoded_red[index];
