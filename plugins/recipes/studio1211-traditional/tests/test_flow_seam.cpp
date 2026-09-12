@@ -296,10 +296,14 @@ int main() {
     {
         const DeviceCatalog catalog = makeCatalog();
         ProviderRegistry registry;
-        auto compute =
-            std::make_shared<TraditionalHostCompute>(sharedAccess, domains::host);
+        // 传统链的 `PisTemporalState` 住在 provider 里，所以是**每会话一个**。
         check(registry
-                  .add<ComputeProviding>("host.traditional", kHostDevice, compute)
+                  .addPerSession<ComputeProviding>(
+                      "host.traditional", kHostDevice,
+                      [sharedAccess] {
+                          return std::make_shared<TraditionalHostCompute>(
+                              sharedAccess, domains::host);
+                      })
                   .operator bool(),
               "注册传统 kernel");
         const CapabilityGraph capabilityGraph{catalog, registry};

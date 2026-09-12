@@ -303,6 +303,148 @@ void testProviderDeclaresItsOwnLimits() {
     CHECK(!provider.supports(resize));
 }
 
+
+// 带跨帧状态的 kernel 派发。真实的对应物是 AI 合成的时序历史、传统链的
+// `PisTemporalState`、HighPrecision 的遮罩缓存——它们都只在注释里写着
+// "一个会话一个实例"。
+class StatefulCompute : public ComputeProviding {
+public:
+    bool supports(const ComputeRequest& request) const override {
+        return request.kernel == "test.stateful";
+    }
+    bool requiresPerSessionInstance() const noexcept override { return true; }
+    Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest&, std::span<const ImageSurface>,
+        std::span<const BufferSurface>, std::span<const std::byte>,
+        std::span<WritableLease>) override {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "测试用，不执行");
+    }
+};
+
+// 无状态的 kernel 派发：一份实例服务所有会话。
+class StatelessCompute : public ComputeProviding {
+public:
+    bool supports(const ComputeRequest& request) const override {
+        return request.kernel == "test.stateless";
+    }
+    Result<std::vector<ResourceLease>> submit(
+        const ComputeRequest&, std::span<const ImageSurface>,
+        std::span<const BufferSurface>, std::span<const std::byte>,
+        std::span<WritableLease>) override {
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "测试用，不执行");
+    }
+};
+
+// 有状态的实现不能当共享实例注册。
+//
+// 之前拦着这件事的只有头文件里那行注释。两条流共用一个这样的实例不会报错，
+// 只会让某几帧的接缝跳一下——最难查的那类缺陷。
+void testStatefulProviderRefusesSharedRegistration() {
+    ProviderRegistry registry;
+    Status added = registry.add<ComputeProviding>(
+        "test.stateful", BackendDeviceID{10},
+        std::make_shared<StatefulCompute>());
+    CHECK(!added);
+    if (!added) {
+        CHECK(added.error().code() == ErrorCode::invalidArgument);
+        // 诊断必须说出该改用什么，否则调用方只知道"不行"。
+        CHECK(added.error().message().find("addPerSession") !=
+              std::string::npos);
+    }
+    CHECK(registry.size() == 0);
+
+    // 非空对照：无状态的实现走同一条路，必须通过。否则这个断言可能只是在
+    // 证明 add() 坏了。
+    CHECK(registry.add<ComputeProviding>("test.stateless", BackendDeviceID{10},
+                                         std::make_shared<StatelessCompute>()));
+    CHECK(registry.size() == 1);
+}
+
+// 每会话注册的 provider，每个会话拿到的是**不同**的实例；共享注册的仍是同一个。
+void testPerSessionInstancesAreDistinct() {
+    ProviderRegistry registry;
+    CHECK(registry.addPerSession<ComputeProviding>(
+        "test.stateful", BackendDeviceID{10},
+        [] { return std::make_shared<StatefulCompute>(); }));
+    CHECK(registry.add<ComputeProviding>("test.stateless", BackendDeviceID{11},
+                                         std::make_shared<StatelessCompute>()));
+
+    // 计划编译在会话之前发生，那时它要问样板实例的 supports()。所以注册表本身
+    // 必须已经有一个能回答的实例，不能只有工厂。
+    auto prototype =
+        registry.acquireNamed<ComputeProviding>("test.stateful");
+    CHECK(prototype.hasValue());
+    if (prototype) {
+        ComputeRequest request;
+        request.kernel = "test.stateful";
+        CHECK(prototype.value()->supports(request));
+    }
+
+    auto first = registry.instantiateForSession();
+    auto second = registry.instantiateForSession();
+    CHECK(first.hasValue());
+    CHECK(second.hasValue());
+    if (!first || !second) return;
+
+    auto firstStateful =
+        first.value().acquireNamed<ComputeProviding>("test.stateful");
+    auto secondStateful =
+        second.value().acquireNamed<ComputeProviding>("test.stateful");
+    CHECK(firstStateful.hasValue());
+    CHECK(secondStateful.hasValue());
+    if (firstStateful && secondStateful) {
+        // 两个会话各有一个。
+        CHECK(firstStateful.value() != secondStateful.value());
+        // 也都不是注册表里那个样板——样板被计划编译用过，它的状态不属于任何会话。
+        if (prototype) {
+            CHECK(firstStateful.value() != prototype.value());
+            CHECK(secondStateful.value() != prototype.value());
+        }
+    }
+
+    // 对照：共享的那个必须**仍是同一个**。少了这条，把所有实例都复制一遍
+    // 也能让上面全绿，而那会让无状态 provider 的池、缓存、已编译 kernel
+    // 按会话数翻倍。
+    auto firstShared =
+        first.value().acquireNamed<ComputeProviding>("test.stateless");
+    auto secondShared =
+        second.value().acquireNamed<ComputeProviding>("test.stateless");
+    CHECK(firstShared.hasValue());
+    CHECK(secondShared.hasValue());
+    if (firstShared && secondShared) {
+        CHECK(firstShared.value() == secondShared.value());
+    }
+}
+
+// 工厂每次返回同一个实例时，会话创建必须失败。
+//
+// 这种写法编译得过、注册得过、跑得过——只有画面会出错。它和"没有工厂"是同一
+// 个后果（两个会话共用一段历史），所以要在同一个地方拦住。
+void testPerSessionFactoryMustMakeFreshInstances() {
+    ProviderRegistry registry;
+    auto shared = std::make_shared<StatefulCompute>();
+    CHECK(registry.addPerSession<ComputeProviding>(
+        "test.stateful", BackendDeviceID{10},
+        [shared] { return shared; }));
+
+    auto session = registry.instantiateForSession();
+    CHECK(!session.hasValue());
+    if (!session) {
+        CHECK(session.error().code() == ErrorCode::invalidArgument);
+    }
+}
+
+// 工厂造不出实例时，注册就失败——而不是留下一条没有实例的注册。
+void testPerSessionFactoryFailureIsRejectedAtRegistration() {
+    ProviderRegistry registry;
+    Status added = registry.addPerSession<ComputeProviding>(
+        "test.stateful", BackendDeviceID{10},
+        [] { return std::shared_ptr<StatefulCompute>(); });
+    CHECK(!added);
+    CHECK(registry.size() == 0);
+}
 }  // namespace
 
 int main() {
@@ -315,6 +457,10 @@ int main() {
     testDuplicateRegistrationRejected();
     testMissingCapabilityIsExplained();
     testProviderDeclaresItsOwnLimits();
+    testStatefulProviderRefusesSharedRegistration();
+    testPerSessionInstancesAreDistinct();
+    testPerSessionFactoryMustMakeFreshInstances();
+    testPerSessionFactoryFailureIsRejectedAtRegistration();
 
     if (failures != 0) {
         std::cerr << failures << " platform assertion(s) failed\n";

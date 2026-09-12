@@ -68,6 +68,8 @@ public:
     ~HighPrecisionInference() override;
 
     bool supports(const InferenceRequest& request) const override;
+    // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。
+    bool requiresPerSessionInstance() const noexcept override { return true; }
     Result<std::vector<ResourceLease>> submit(
         const InferenceRequest& request, std::span<const ImageSurface> inputs,
         std::span<WritableLease> outputs) override;
