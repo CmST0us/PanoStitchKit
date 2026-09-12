@@ -39,6 +39,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/coreml_inference.cpp
     src/host_compute.cpp
     src/host_inference.cpp
+    src/oq101_geometry.cpp
     src/oq101_graph.cpp
     src/oq101_bindings.cpp
     src/pano_mesh.cpp
@@ -248,6 +249,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_recipe_oq101_limits)
     set_tests_properties(recipe.studio1211.oq101_limits PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
+
+    add_executable(pano_test_recipe_oq101_geometry
+        tests/test_oq101_geometry.cpp)
+    target_link_libraries(pano_test_recipe_oq101_geometry
+        PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_recipe_oq101_geometry PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.oq101_geometry
+        COMMAND pano_test_recipe_oq101_geometry)
+    set_tests_properties(recipe.studio1211.oq101_geometry PROPERTIES
+        TIMEOUT 600 LABELS "modules;recipes")
 
     add_executable(pano_test_recipe_compensation_tables
         tests/test_compensation_tables.cpp)
