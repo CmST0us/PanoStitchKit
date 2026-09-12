@@ -129,12 +129,25 @@ int main() {
                   request(nv12(1920, 1080), ResourceDomainID{"test.gles"})),
               "别的资源域被拒绝");
 
-        // 10 bit 输入被拒绝：这个编码器只出 Main/8 bit。
+        // **P010 现在接**：产品的 ordinary Main10 链就是这一档。此前这里断言的是
+        // "10 bit 被拒绝"，而那条拒绝让新架构在板子上根本出不了片——真素材上
+        // `openEncoder` 直接失败。
         ImageDescriptor p010 = nv12(1920, 1080);
         p010.sample = SampleType::unorm16;
         p010.bitsPerSample = 10;
-        check(!hostOnly.supports(request(p010, domains::host)),
-              "10 bit 输入被拒绝（只出 Main 8 bit）");
+        // supports 与这台机器有没有 MPP 一致，与 NV12 那一条同理。
+        check(hostOnly.supports(request(p010, domains::host)) == available,
+              "主机域的 P010：supports 与这台机器有没有 MPP 一致");
+        // DMA-BUF 里的 10 bit 另算：那要一套自己的对齐约定，没人验过之前如实拒绝。
+        check(!hostOnly.supports(
+                  request(p010, interop::dmabuf::kDmaBufDomain)),
+              "DMA-BUF 的 P010 仍被拒绝（没有 nativeP010）");
+        // 容器位宽当有效位写（16 而不是 10）时**不认**：`bitsPerSample` 是有效位，
+        // 混用会让一个 16 bit 的面被当成 P010 喂进去。
+        ImageDescriptor sixteen = p010;
+        sixteen.bitsPerSample = 16;
+        check(!hostOnly.supports(request(sixteen, domains::host)),
+              "unorm16/16 位不被当成 P010");
     }
 
     {

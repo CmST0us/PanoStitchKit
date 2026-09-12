@@ -59,6 +59,9 @@ private:
 
     Result<EncodedAccessUnit> encodeOne(const TimedPicture& frame, bool last);
 
+    // 输入是不是 P010。**从接受的描述里算一次**，不在每帧重新判断——两处各判
+    // 一遍就有两份可以分叉的事实，而分叉的那一刻色度平面会整段错位。
+    bool tenBit_ = false;
     std::unique_ptr<HevcEncoder> encoder_;
     ImageDescriptor input_;
     std::shared_ptr<ResourceAccess> hostAccess_;

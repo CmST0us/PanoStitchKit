@@ -1,5 +1,6 @@
 #include "pano/platforms/rockchip/hevc_encoder.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -37,7 +38,8 @@ struct FramePacket {
 };
 
 bool isNative(EncoderInput input) noexcept {
-    return input != EncoderInput::hostNv12;
+    return input != EncoderInput::hostNv12 &&
+        input != EncoderInput::hostP010;
 }
 
 interop::dmabuf::PixelFormat expectedFormat(EncoderInput input) noexcept {
@@ -109,13 +111,19 @@ Result<std::unique_ptr<HevcEncoder>> HevcEncoder::create(
         auto state = std::make_unique<State>();
         state->config = config;
         const bool rgba = config.input == EncoderInput::nativeRgba8;
+        const bool tenBit = config.input == EncoderInput::hostP010;
         // 64 字节行跨度、16 行存储高度——这是 MPP 的要求，也是 DMA-BUF 调用方
         // 必须按之分配的那两个数（`requiredRowStride` / `requiredStorageHeight`）。
-        state->rowStride = (config.width * (rgba ? 4U : 1U) + 63U) & ~63U;
+        //
+        // 每样本的字节数按输入档次算：RGBA8 四字节、P010 两字节、NV12 一字节。
+        const std::uint32_t sampleBytes = rgba ? 4U : tenBit ? 2U : 1U;
+        state->rowStride = (config.width * sampleBytes + 63U) & ~63U;
         state->storageHeight = (config.height + 15U) & ~15U;
         // MPP 的 RGBA8888 按内存里 R,G,B,A 的字节序解释。**不要**换成别的图形
         // API 里那个小端 ABGR 的名字：两者数值不同，而换错了不报错，只是颜色错。
-        state->format = rgba ? MPP_FMT_RGBA8888 : MPP_FMT_YUV420SP;
+        state->format = rgba      ? MPP_FMT_RGBA8888
+            : tenBit              ? MPP_FMT_YUV420SP_10BIT
+                                  : MPP_FMT_YUV420SP;
 
         checked(mpp_create(&state->context, &state->api), "create");
         checked(mpp_init(state->context, MPP_CTX_ENC, MPP_VIDEO_CodingHEVC),
@@ -152,9 +160,9 @@ Result<std::unique_ptr<HevcEncoder>> HevcEncoder::create(
         set("rc:fps_out_denom", static_cast<int>(config.frameRateDenominator));
         set("rc:gop", static_cast<int>(config.keyframeInterval));
         set("rc:qp_init", static_cast<int>(config.quantizer));
-        // h265:profile 1 = Main。Main10 在这条路上是**拒绝**而不是配置项，见下面
-        // 对 MPP 实际产出的档次的核对。
-        set("h265:profile", 1);
+        // h265:profile：1 = Main、2 = Main10。**配了不等于给了**，所以下面还要
+        // 核对 MPP 实际产出的档次。
+        set("h265:profile", tenBit ? 2 : 1);
         checked(state->api->control(state->context, MPP_ENC_SET_CFG, state->cfg),
                 "set config");
 
@@ -184,14 +192,20 @@ Result<std::unique_ptr<HevcEncoder>> HevcEncoder::create(
             state->parameters.vps, state->parameters.sps,
             state->parameters.pps);
         if (!record) return std::move(record).error();
-        // **核对 MPP 实际产出的档次。** 配了 Main 不等于它给的是 Main：位深或色度
-        // 格式不符时如实失败，而不是让一个 Main10 的封装器隐式收下这些样本。
-        if (record.value().profileIdc != 1U ||
+        // **核对 MPP 实际产出的档次。** 配了 Main10 不等于它给的是 Main10：位深或
+        // 色度格式不符时如实失败，而不是让封装器隐式收下这些样本。
+        const unsigned wantedProfile = tenBit ? 2U : 1U;
+        const unsigned wantedDepth = tenBit ? 2U : 0U;
+        if (record.value().profileIdc != wantedProfile ||
             record.value().chromaFormatIdc != 1U ||
-            record.value().bitDepthLumaMinus8 != 0U ||
-            record.value().bitDepthChromaMinus8 != 0U) {
+            record.value().bitDepthLumaMinus8 != wantedDepth ||
+            record.value().bitDepthChromaMinus8 != wantedDepth) {
             return makeError(domain::platform, ErrorCode::unsupported,
-                             "MPP 没有产出 HEVC Main 8 bit 4:2:0");
+                             tenBit ? "MPP 没有产出 HEVC Main10 4:2:0"
+                                    : "MPP 没有产出 HEVC Main 8 bit 4:2:0")
+                .with("profileIdc", std::to_string(record.value().profileIdc))
+                .with("bitDepth",
+                      std::to_string(record.value().bitDepthLumaMinus8 + 8U));
         }
         auto configuration =
             containers::hevc::buildConfigurationRecord(record.value());
@@ -239,6 +253,9 @@ Result<EncodedAccessUnit> HevcEncoder::encodeHost(const HostNv12Frame& frame,
     if (isNative(state_->config.input)) {
         return invalid("这个编码器配的是 DMA-BUF 输入，不收主机帧");
     }
+    if (state_->config.input == EncoderInput::hostP010) {
+        return invalid("这个编码器配的是主机 P010，不收 NV12");
+    }
     if (frame.luma == nullptr || frame.chroma == nullptr) {
         return invalid("主机帧缺少亮度或色度平面");
     }
@@ -250,7 +267,36 @@ Result<EncodedAccessUnit> HevcEncoder::encodeHost(const HostNv12Frame& frame,
         frame.chromaRowStride < frame.width) {
         return invalid("行跨度小于一行的字节数");
     }
-    return encodeInternal(&frame, nullptr, presentationTime, duration, last);
+    return encodeInternal(&frame, nullptr, nullptr, presentationTime, duration,
+                          last);
+}
+
+Result<EncodedAccessUnit> HevcEncoder::encodeHostP010(
+    const HostP010Frame& frame, MediaTime presentationTime, MediaTime duration,
+    bool last) {
+    if (state_->config.input != EncoderInput::hostP010) {
+        return invalid("这个编码器没有配主机 P010 输入");
+    }
+    if (frame.luma == nullptr || frame.chroma == nullptr) {
+        return invalid("P010 帧缺少亮度或色度平面");
+    }
+    if (frame.width != state_->config.width ||
+        frame.height != state_->config.height) {
+        return invalid("帧尺寸与编码器配置不一致");
+    }
+    // 一行的字节数是 `width * 2`：亮度每个样本两字节，色度一行是 W/2 对
+    // （Cb,Cr），加起来也是 `width * 2`。
+    const std::size_t rowBytes = static_cast<std::size_t>(frame.width) * 2U;
+    if (frame.lumaRowStrideBytes < rowBytes ||
+        frame.chromaRowStrideBytes < rowBytes) {
+        return invalid("P010 的行跨度小于一行的字节数");
+    }
+    if (frame.lumaRowStrideBytes % sizeof(std::uint16_t) != 0U ||
+        frame.chromaRowStrideBytes % sizeof(std::uint16_t) != 0U) {
+        return invalid("P010 的行跨度必须是两字节的整数倍");
+    }
+    return encodeInternal(nullptr, &frame, nullptr, presentationTime, duration,
+                          last);
 }
 
 Result<EncodedAccessUnit> HevcEncoder::encodeDmaBuf(
@@ -273,12 +319,14 @@ Result<EncodedAccessUnit> HevcEncoder::encodeDmaBuf(
         image.storageHeight != state_->storageHeight) {
         return invalid("DMA-BUF 的行跨度或存储高度与编码器要求的对齐不符");
     }
-    return encodeInternal(nullptr, &image, presentationTime, duration, last);
+    return encodeInternal(nullptr, nullptr, &image, presentationTime, duration,
+                          last);
 }
 
 Result<EncodedAccessUnit> HevcEncoder::encodeInternal(
-    const HostNv12Frame* host, const interop::dmabuf::Image* native,
-    MediaTime presentationTime, MediaTime duration, bool last) {
+    const HostNv12Frame* host, const HostP010Frame* hostP010,
+    const interop::dmabuf::Image* native, MediaTime presentationTime,
+    MediaTime duration, bool last) {
     State& state = *state_;
     if (!state.failure) return state.failure.error();
     if (state.done) return invalid("编码器已经提交过 EOS");
@@ -318,22 +366,54 @@ Result<EncodedAccessUnit> HevcEncoder::encodeInternal(
             checked(mpp_buffer_sync_begin(state.input), "input sync begin");
             const std::size_t luma =
                 static_cast<std::size_t>(state.rowStride) * state.storageHeight;
-            // 先把整块填成合法的黑（Y=16、UV=128），再拷有效区。padding 里留着
-            // 上一帧的字节会让编码器在对齐区域上浪费码率，而且那块内容会随帧变。
-            std::memset(bytes, 16, luma);
-            std::memset(bytes + luma, 128, luma / 2U);
-            for (std::uint32_t y = 0; y < host->height; ++y) {
-                std::memcpy(bytes + static_cast<std::size_t>(y) * state.rowStride,
-                            host->luma +
-                                static_cast<std::size_t>(y) * host->lumaRowStride,
-                            host->width);
-            }
-            for (std::uint32_t y = 0; y < host->height / 2U; ++y) {
-                std::memcpy(bytes + luma +
-                                static_cast<std::size_t>(y) * state.rowStride,
-                            host->chroma + static_cast<std::size_t>(y) *
-                                               host->chromaRowStride,
-                            host->width);
+            if (hostP010 != nullptr) {
+                // **10 bit 的合法黑不是 memset 能写的**：limited range 的黑是 64
+                // （10 bit 码值），P010 把它放在 uint16 的高位，也就是 64 << 6 =
+                // 0x1000；色度中性是 512 << 6 = 0x8000。用 memset 写 16/128 会得到
+                // 两个毫无意义的 16 位值，而 padding 区的内容会随帧变、白占码率。
+                auto* words = reinterpret_cast<std::uint16_t*>(bytes);
+                const std::size_t lumaWords = luma / sizeof(std::uint16_t);
+                std::fill(words, words + lumaWords,
+                          static_cast<std::uint16_t>(64U << 6U));
+                std::fill(words + lumaWords, words + lumaWords + lumaWords / 2U,
+                          static_cast<std::uint16_t>(512U << 6U));
+                const std::size_t rowBytes =
+                    static_cast<std::size_t>(hostP010->width) * 2U;
+                for (std::uint32_t y = 0; y < hostP010->height; ++y) {
+                    std::memcpy(
+                        bytes + static_cast<std::size_t>(y) * state.rowStride,
+                        reinterpret_cast<const std::uint8_t*>(hostP010->luma) +
+                            static_cast<std::size_t>(y) *
+                                hostP010->lumaRowStrideBytes,
+                        rowBytes);
+                }
+                for (std::uint32_t y = 0; y < hostP010->height / 2U; ++y) {
+                    std::memcpy(
+                        bytes + luma +
+                            static_cast<std::size_t>(y) * state.rowStride,
+                        reinterpret_cast<const std::uint8_t*>(hostP010->chroma) +
+                            static_cast<std::size_t>(y) *
+                                hostP010->chromaRowStrideBytes,
+                        rowBytes);
+                }
+            } else {
+                // 先把整块填成合法的黑（Y=16、UV=128），再拷有效区。padding 里留着
+                // 上一帧的字节会让编码器在对齐区域上浪费码率，而且那块内容会随帧变。
+                std::memset(bytes, 16, luma);
+                std::memset(bytes + luma, 128, luma / 2U);
+                for (std::uint32_t y = 0; y < host->height; ++y) {
+                    std::memcpy(bytes + static_cast<std::size_t>(y) * state.rowStride,
+                                host->luma +
+                                    static_cast<std::size_t>(y) * host->lumaRowStride,
+                                host->width);
+                }
+                for (std::uint32_t y = 0; y < host->height / 2U; ++y) {
+                    std::memcpy(bytes + luma +
+                                    static_cast<std::size_t>(y) * state.rowStride,
+                                host->chroma + static_cast<std::size_t>(y) *
+                                                   host->chromaRowStride,
+                                host->width);
+                }
             }
             checked(mpp_buffer_sync_end(state.input), "input sync end");
         }
