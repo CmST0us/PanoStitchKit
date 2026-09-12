@@ -5,6 +5,7 @@
 
 #include "pano/platforms/metal/kernels/cylinder.hpp"
 #include "pano/platforms/metal/kernels/global_rotation.hpp"
+#include "pano/platforms/metal/kernels/p010_convert.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
 #include "pano/recipes/studio1211/compensation_tables.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
@@ -28,6 +29,14 @@ bool isRgba16Float(const ImageDescriptor& descriptor) {
     return descriptor.sample == SampleType::float16 &&
         descriptor.channels == ChannelOrder::rgba &&
         descriptor.bitsPerSample == 16;
+}
+
+// 与 host 实现**逐条相同**的判据：10 bit 的半平面。容器宽度由 `sample` 说，
+// `bitsPerSample` 说的是有效位深（见 `ImageDescriptor` 的注释）。
+bool isP010(const ImageDescriptor& descriptor) {
+    return descriptor.sample == SampleType::unorm16 &&
+        descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.bitsPerSample == 10;
 }
 
 // 与 host 实现**逐条相同**的遮罩判据。两边不一致就等于同一个契约有两种解释。
@@ -70,6 +79,19 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
             isRgba16Float(request.output);
     }
+    // **P010 编码这一步在 Metal 上，不只是"也能"。** 产品那条路正是在 Metal 上做
+    // 这一步（`convertGpuRgba16FloatToEncoderP010`），而新链此前只有 host 实现——
+    // 两条路的量化与色度求和顺序各自与自己那侧的旧实现对照过，但**跨后端不保证
+    // 逐位相同**（`p010_convert.hpp` 的抬头写了理由）。于是"与产品逐位一致"这句话
+    // 在 macOS 上一直缺这一块。
+    if (request.kernel == kP010EncodeKernel) {
+        return request.imageInputCount == 1U && request.bufferInputCount == 0U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(P010EncodeKernelParameters) &&
+            isP010(request.output);
+    }
+    // **NV12 那条出口不在这里。** 它是 RK3588 的平台事实（MPP 只出 8 bit），
+    // Apple 的编码器收 P010。在这里返回 true 就等于承诺一条没有 kernel 会写的路。
     // **`studio1211.cylinder`（colorAdjust=0）在这里接不了。** 那条着色器总是
     // 应用 CPST，没有不应用的分支——见头文件。返回 true 然后在第一帧凑一组
     // 中性因子，等于发明一个产品没有的行为。
@@ -187,6 +209,9 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
     if (request.kernel == kGlobalRotationKernel) {
         return submitGlobalRotation(request, images, parameters, outputs);
     }
+    if (request.kernel == kP010EncodeKernel) {
+        return submitP010Encode(request, images, parameters, outputs);
+    }
     return submitPanoRect(request, images, buffers, parameters, outputs);
 }
 
@@ -229,6 +254,59 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitGlobalRotation(
     }
     // 渲染已经 commitAndWait 过，所以发布时给一个立即就绪的 Completion——
     // 与 Cylinder 那一步同一条理由。
+    auto lease = std::move(outputs[0]).publish(immediateCompletion());
+    if (!lease) return std::move(lease).error();
+    ++dispatches_;
+    std::vector<ResourceLease> published;
+    published.push_back(std::move(lease).value());
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Encode(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    P010EncodeKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.width != request.output.width ||
+        params.height != request.output.height) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 编码转换的参数尺寸与输出描述不一致");
+    }
+    // Cb/Cr 每 2×2 一对，所以宽高必须都是偶数。奇数不会报错，只会让最后一行
+    // 或一列的色度取到越界的那一对。
+    if (params.width % 2U != 0U || params.height % 2U != 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 的宽高必须都是偶数");
+    }
+    const ImageDescriptor& source = images[0].descriptor();
+    if (!isRgba16Float(source)) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "P010 编码转换的输入必须是 RGBA16Float");
+    }
+    if (source.width != params.width || source.height != params.height) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "P010 编码转换的输入尺寸与参数不一致");
+    }
+    // **这里不叫 `prepareP010`。** 那条是给便利入口用的（它要解码与编码两条管线）；
+    // `encodeP010Into` 自己就会取编码那一条，而这一步用不到解码。多叫一次只是让
+    // 一条用不到的管线也被编译出来——那不是幂等的代价问题，是一句不成立的话：
+    // 这一步不依赖解码管线，写成依赖它会让"解码那半编不过"变成这一步的失败。
+    // **输出是两张纹理**，不是一张：Y 是 R16Unorm 全分辨率、CbCr 是 RG16Unorm
+    // 半分辨率，见 `metal/resource_pool.hpp` 的抬头。
+    auto rgba = pool_->textureFor(images[0].lease().descriptor());
+    if (!rgba) return std::move(rgba).error();
+    auto luma = pool_->textureFor(outputs[0].descriptor(), 0U);
+    if (!luma) return std::move(luma).error();
+    auto chroma = pool_->textureFor(outputs[0].descriptor(), 1U);
+    if (!chroma) return std::move(chroma).error();
+
+    if (Status ok = platforms::metal::kernels::encodeP010Into(
+            *context_, luma.value(), chroma.value(), rgba.value(), params.width,
+            params.height);
+        !ok) {
+        return std::move(ok).error();
+    }
+    // 已经 commitAndWait 过，所以发布时给一个立即就绪的 Completion。
     auto lease = std::move(outputs[0]).publish(immediateCompletion());
     if (!lease) return std::move(lease).error();
     ++dispatches_;

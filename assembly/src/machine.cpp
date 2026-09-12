@@ -24,6 +24,7 @@
 #if defined(__APPLE__)
 #include "pano/platforms/apple/video_codec.hpp"
 #include "pano/platforms/metal/kernels/cylinder.hpp"
+#include "pano/platforms/metal/kernels/p010_convert.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
 #endif
 
@@ -174,12 +175,16 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
     } else {
         auto handles = std::make_unique<GpuHandles>();
 #if defined(__APPLE__)
-        // **两个 kernel 的着色器源码要一起编进默认库**：一个 `MetalContext` 只有
-        // 一个默认库，而 PanoRect 与 Cylinder 各有自己的源码。分两个上下文会让
-        // 两个 kernel 各自持有一份设备与队列，那样同一帧的两步之间就要跨队列同步。
+        // **每个 kernel 的着色器源码都要一起编进默认库**：一个 `MetalContext`
+        // 只有一个默认库，而 PanoRect、Cylinder 与 P010 各有自己的源码。分几个
+        // 上下文会让它们各自持有一份设备与队列，那样同一帧的几步之间就要跨队列同步。
+        //
+        // 少拼一份不会在这里报错，只会让那个 kernel 在**第一帧**才失败，报的是
+        // "找不到这个函数"——而那句话指向的是着色器名，不是这里。
         const std::string combined =
             std::string{platforms::metal::kernels::panoRectShaderSource()} +
-            "\n" + platforms::metal::kernels::cylinderShaderSource();
+            "\n" + platforms::metal::kernels::cylinderShaderSource() + "\n" +
+            platforms::metal::kernels::p010ShaderSource();
         if (Status ready = handles->metal.initialize(combined); !ready) {
             state->note("gpu.metal", false, ready.error().message());
         } else {

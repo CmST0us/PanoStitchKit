@@ -86,32 +86,27 @@ Result<std::uint64_t> HostResourcePool::imageByteSize(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "图像描述非法，不能算尺寸");
     }
+    // 字节数的算法只有一处（`pano::imageByteSize`）；这里保留的是**拒绝的措辞**
+    // ——0 有两种成因，而对调用方它们指向不同的下一步。
     if (descriptor.channels == ChannelOrder::yuv420SemiPlanar) {
         if (descriptor.sample != SampleType::unorm16 &&
             descriptor.sample != SampleType::unorm8) {
             return makeError(domain::platform, ErrorCode::unsupported,
                              "半平面只支持 8 位与 16 位样本");
         }
+        // **高度必须是偶数。** 色度平面是半高，奇数高度没有唯一的取整方式，
+        // 而各处取整不一致的后果是最后一行错位——那不会报错。
         if (descriptor.height % 2U != 0U) {
             return makeError(domain::platform, ErrorCode::invalidArgument,
                              "4:2:0 半平面的高度必须是偶数");
         }
-        const std::size_t sampleBytes =
-            descriptor.sample == SampleType::unorm16 ? 2U : 1U;
-        const std::size_t lumaStride =
-            static_cast<std::size_t>(descriptor.width) * sampleBytes;
-        // 色度一行是 W/2 个样本对，即与亮度同宽的字节数。
-        return static_cast<std::uint64_t>(lumaStride) * descriptor.height +
-            static_cast<std::uint64_t>(lumaStride) * (descriptor.height / 2U);
     }
-    const std::size_t perPixel =
-        pano::bytesPerPixel(descriptor.sample, descriptor.channels);
-    if (perPixel == 0) {
+    const std::uint64_t bytes = pano::imageByteSize(descriptor);
+    if (bytes == 0) {
         return makeError(domain::platform, ErrorCode::unsupported,
-                         "主机池只分配交错排列的格式");
+                         "主机池只分配交错排列的格式与 4:2:0 半平面");
     }
-    return static_cast<std::uint64_t>(descriptor.width) * perPixel *
-        descriptor.height;
+    return bytes;
 }
 
 Result<WritableLease> HostResourcePool::acquireImage(

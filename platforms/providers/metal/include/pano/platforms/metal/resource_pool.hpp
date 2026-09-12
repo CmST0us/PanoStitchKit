@@ -16,11 +16,23 @@
 // `copyToHost`——那条路会计数、会进预算、会出现在诊断里。
 //
 // `MTLBuffer` 不同：shared 存储的缓冲有 `contents`，那是真映射。
+//
+// ## 半平面（P010）是**两张纹理**，不是一张
+//
+// `MTLTextureType2D` 只有一个像素格式，而 P010 的 Y 是 R16Unorm 全分辨率、CbCr 是
+// RG16Unorm 半分辨率——没有哪个单一格式能同时表达两者。Apple 自己那条路
+// （`CVMetalTextureCacheCreateTextureFromImage`）也是按 `planeIndex` 各建一张。
+// 所以一个 `AllocationID` 下挂**至多两个**原生对象，`textureFor` 因此多一个平面号。
+//
+// 合成一张的诱惑是把 CbCr 也按 R16Unorm 建、宽度记两倍——那能编过，但采样时
+// `read(gid)` 会把 Cb 当成一个独立纹素，色度整体右移半个块而不报错。
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -55,7 +67,21 @@ public:
     Result<WritableLease> acquireBuffer(const BufferDescriptor& descriptor);
 
     // 取原生对象。仅供同域的 adapter 使用；代次不符时拒绝。
-    Result<void*> textureFor(const ResourceDescriptor& resource) const;
+    //
+    // `plane` 是平面号：交错格式只有 0，半平面的 1 是 CbCr。越界如实拒绝——
+    // 悄悄回落到平面 0 会让色度那一步读到亮度。
+    Result<void*> textureFor(const ResourceDescriptor& resource,
+                            std::size_t plane = 0) const;
+    // 这个分配挂了几个平面。
+    Result<std::size_t> planeCountFor(const ResourceDescriptor& resource) const;
+    // 某个平面那张纹理的描述。
+    //
+    // **不是调试用的方便入口。** 平面的格式与尺寸是这个池与 MSL 之间的契约：
+    // 着色器按 `.r` / `.rg` 取分量、并用 `cbcr_plane.get_width()` 做越界判断，
+    // 所以"色度是 (W/2)×(H/2) 的 RG16Unorm"这句话必须有东西钉着。分配得比契约
+    // 大不会报错——多出来的列既没人写也没人读，直到某天派发尺寸变了。
+    Result<TextureDescriptor> planeDescriptorFor(const ResourceDescriptor& resource,
+                                                std::size_t plane) const;
     Result<void*> bufferFor(const ResourceDescriptor& resource) const;
     // shared 缓冲的可写首地址。纹理没有对应物——见抬头。
     Result<std::uint8_t*> bufferContents(const ResourceDescriptor& resource) const;
@@ -78,17 +104,19 @@ private:
         : runtime_(&runtime), device_(device) {}
 
     struct Block {
-        void* object = nullptr;
+        // 至多两个平面。缓冲用 objects[0]，planeCount 为 0。
+        std::array<void*, 2> objects{{nullptr, nullptr}};
+        std::array<TextureDescriptor, 2> textures{};
+        std::size_t planeCount = 0;
         bool isTexture = false;
-        TextureDescriptor texture;
         std::uint64_t byteSize = 0;
         Generation generation = 0;
         bool inUse = false;
     };
 
-    Result<ResourceDescriptor> acquireTexture(const TextureDescriptor& texture,
-                                              std::uint64_t byteSize,
-                                              Access access);
+    Result<ResourceDescriptor> acquireTexture(
+        std::span<const TextureDescriptor> planes, std::uint64_t byteSize,
+        Access access);
     Result<ResourceDescriptor> acquireBufferBlock(std::uint64_t byteSize,
                                                   Access access);
     const Block* find(const ResourceDescriptor& resource) const;

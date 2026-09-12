@@ -175,4 +175,39 @@ constexpr std::size_t bytesPerPixel(SampleType sample,
     return 0;
 }
 
+// 一张面**紧密排列**时的字节数。平面格式按各平面之和算。
+//
+// 它和 `bytesPerPixel` 一样在 Contracts 里，理由更强一层：算这个数的地方有**四
+// 处**——主机池、Metal 池、Metal 的分配器，以及计划编译器的预算——而这件事完全由
+// 描述符决定。四份各写一遍的那天，四份会各自漂移；而"字节算错了"表现出来的不是
+// 一条说得清的错误，是行错位，或者一条不该出现的拒绝（半平面曾经因此被 Metal 的
+// 分配器拒掉，而池明明装得下）。
+//
+// **返回 0 表示这个描述符没有紧密排列的字节数**：不认识的格式，或者 4:2:0
+// 半平面的高度是奇数——色度是半高，奇数没有唯一的取整方式，而各处取整不一致的
+// 后果是最后一行错位。调用方据此如实拒绝，不要拿 0 继续算。
+constexpr std::uint64_t imageByteSize(const ImageDescriptor& descriptor) noexcept {
+    if (descriptor.channels == ChannelOrder::yuv420SemiPlanar) {
+        // 容器宽度由 `sample` 说，`bitsPerSample` 说的是有效位深：P010 是
+        // unorm16 里的 10 bit，NV12 是 unorm8 里的 8 bit。
+        std::uint64_t sampleBytes = 0;
+        switch (descriptor.sample) {
+            case SampleType::unorm8: sampleBytes = 1; break;
+            case SampleType::unorm16: sampleBytes = 2; break;
+            case SampleType::float16:
+            case SampleType::float32: return 0;
+        }
+        if (descriptor.height % 2U != 0U) return 0;
+        // 色度一行是 W/2 个样本对，字节数与亮度一行相同。
+        const std::uint64_t lumaRow =
+            static_cast<std::uint64_t>(descriptor.width) * sampleBytes;
+        return lumaRow * descriptor.height + lumaRow * (descriptor.height / 2U);
+    }
+    const std::uint64_t perPixel =
+        bytesPerPixel(descriptor.sample, descriptor.channels);
+    if (perPixel == 0) return 0;
+    return static_cast<std::uint64_t>(descriptor.width) * descriptor.height *
+        perPixel;
+}
+
 }  // namespace pano

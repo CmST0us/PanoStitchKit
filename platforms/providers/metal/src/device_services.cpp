@@ -41,14 +41,15 @@ Result<WritableLease> MetalAllocator::allocateImage(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "图像描述非法，不能分配");
     }
-    const std::size_t perPixel =
-        bytesPerPixel(descriptor.sample, descriptor.channels);
-    if (perPixel == 0) {
+    // **字节数只有一处算法**（`pano::imageByteSize`）。这里曾经用
+    // `bytesPerPixel`，而它对平面格式返回 0——于是半平面被这个分配器拒掉，
+    // 而池明明装得下。那条拒绝的措辞（"只分配交错排列的格式"）还把人引向池。
+    const std::uint64_t bytes = imageByteSize(descriptor);
+    if (bytes == 0) {
         return makeError(domain::platform, ErrorCode::unsupported,
-                         "Metal 分配器只分配交错排列的格式");
+                         "Metal 分配器算不出这个描述符的字节数")
+            .with("descriptor", descriptor.describe());
     }
-    const std::uint64_t bytes = static_cast<std::uint64_t>(descriptor.width) *
-        descriptor.height * perPixel;
     if (Status ok = checkBudget(bytes); !ok) return std::move(ok).error();
     auto lease = pool_->acquireImage(descriptor);
     if (!lease) return lease;

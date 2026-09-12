@@ -371,6 +371,19 @@ Status run(const Options& options) {
     // 流场不同，成片上表现为接缝一带的内容不同——链路照样跑通。
     assets.coreMlModelDirectory = options.coreMlModel;
     if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
+    // **这台机器上装起来了什么，导出前就说清楚。**
+    //
+    // `Machine::report()` 的抬头写着它"是这一层的主要产出，不是调试辅助"——而在
+    // 此之前没有谁打印它。后果不是少了点信息：`--coreml-model` 给了而 Core ML
+    // 没装起来（模型目录不对、或者那份包读不动）时，计划会**静静**落到 host 那份
+    // 可移植模型上，成片照样出来，只是接缝一带的内容不是产品那份。我为此把
+    // "推理后端换成 Core ML 毫无变化"写进过 ROADMAP——那条结论根本没测到。
+    for (const BackendReport& backend : machine.report()) {
+        std::printf("  后端 %-22s %s%s%s\n", backend.id.c_str(),
+                    backend.available ? "有" : "无",
+                    backend.detail.empty() ? "" : "：",
+                    backend.detail.c_str());
+    }
 
     // ---- 四、计划 ----
     recipe::Oq101GraphOptions graphOptions;
@@ -469,7 +482,11 @@ Status run(const Options& options) {
     // 编译不会把它当成"加速"而优先挑它——两个候选打平时先注册的那个赢，而先注册
     // 的是 host 那份可移植模型。于是"给了 .rknn 却跑了 CPU"是静默的。
     // 显式禁用 host 那一份，让计划只剩 NPU 那条；它编不出来时如实失败。
-    if (!options.rknnModel.empty()) {
+    // **给了 `--coreml-model` 同理。** 两个候选都登记在主机设备上，打平时按名字
+    // 排序——"studio1211.coreml.model" 排在 "studio1211.host.model" 前面，所以这
+    // 一条在 Core ML 真的装起来时是多余的；它防的是**没装起来**那一半：那时禁用
+    // host 那份会让计划编不出来并如实说原因，而不是静静换一份模型。
+    if (!options.rknnModel.empty() || !options.coreMlModel.empty()) {
         composition.execution.disabledProviders.push_back(
             kStudio1211HostModel);
     }

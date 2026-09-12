@@ -6,28 +6,10 @@
 namespace pano {
 namespace {
 
+// 预算用的字节数。算法只有一处：`pano::imageByteSize`（Contracts）——四处都要它，
+// 见那里的抬头。
 std::uint64_t surfaceBytes(const ImageDescriptor& image) noexcept {
-    std::uint64_t bytesPerSample = 1;
-    switch (image.sample) {
-        case SampleType::unorm8: bytesPerSample = 1; break;
-        case SampleType::unorm16:
-        case SampleType::float16: bytesPerSample = 2; break;
-        case SampleType::float32: bytesPerSample = 4; break;
-    }
-    std::uint64_t channels = 4;
-    switch (image.channels) {
-        case ChannelOrder::r: channels = 1; break;
-        case ChannelOrder::rg: channels = 2; break;
-        case ChannelOrder::rgb: channels = 3; break;
-        case ChannelOrder::rgba:
-        case ChannelOrder::bgra: channels = 4; break;
-        // 4:2:0 每像素 1.5 个分量；这里按 2 倍分子避免整数除法丢精度。
-        case ChannelOrder::yuv420SemiPlanar:
-            return static_cast<std::uint64_t>(image.width) * image.height *
-                bytesPerSample * 3 / 2;
-    }
-    return static_cast<std::uint64_t>(image.width) * image.height *
-        bytesPerSample * channels;
+    return imageByteSize(image);
 }
 
 }  // namespace

@@ -285,10 +285,28 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
 
     StageRequirement cylinder;
     cylinder.stage = kOq101CylinderStage;
-    cylinder.name = "OQ101 Cylinder + 全局旋转";
+    cylinder.name = "OQ101 Cylinder";
     cylinder.capability = capabilities::computeProviding;
-    cylinder.output =
-        makeRgba16Float(configuration.outputWidth, configuration.outputHeight);
+    // **柱面渲在它自己的分辨率上（3840×2160），不是输出分辨率。**
+    //
+    // 这一条我曾经**分析上排除过**，而那个排除是错的。当时的推理是：柱面按归一化
+    // 坐标采样、全局旋转按 `outputHeight / (outputWidth/2)` 做纵向 aspect 修正、
+    // 输入一侧按归一化读，所以两者"几何等价，差别只有分辨率"。几何是等价的，
+    // **采样不是**：渲在 7680×3840 上的柱面比渲在 3840×2160 再由旋转放大的那一版
+    // 多一倍采样、少一次双线性放大，于是成片比产品**更清晰**——而"更清晰"在对拍上
+    // 就是整幅的宽带差异。真素材上量到的是十帧一律 `mse_y ≈ 300`（37 dB）；改成
+    // 产品那个分辨率之后第 0 帧 `mse_y 13.8`（50.1 dB），其余帧 50–60（~44 dB）。
+    //
+    // 教训写在这里而不只在 ROADMAP 里：**"几何等价"不蕴含"逐像素等价"**，而此前
+    // 那几条真素材对照喂的是**全白**两眼——全白对任何采样偏移都是不变的，所以它们
+    // 一条都测不到这件事。
+    //
+    // 关掉全局旋转时没有人再放大，柱面只能直接渲在输出尺寸上。那是诊断路径
+    // （`--no-global-rotation`），它本来就不是产品那条链。
+    cylinder.output = options.globalRotation
+        ? makeRgba16Float(configuration.cylinderWidth,
+                          configuration.cylinderHeight)
+        : makeRgba16Float(configuration.outputWidth, configuration.outputHeight);
     ComputeRequest cylinderProbe;
     if (colorAdjust) {
         // 三张图加**七张逐列补偿表**。Metal 那条着色器只有这一个变体，所以这
