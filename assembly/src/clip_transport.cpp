@@ -244,6 +244,8 @@ Result<ClipTransportReport> transportClip(
                                      first.rFrameRate.denominator};
     config.pixelRange = first.pixelRange;
     config.color = options.color.value_or(first.color);
+    // 输出的档次由调用方给，见 `ClipTransportOptions::streamFormat`。
+    config.streamFormat = options.streamFormat;
 
     // 音频原样复用；其余 opaque 流（djmd、dbgi、预览 MJPEG）封装器不收。
     std::vector<osv::OpaqueStreamInfo> audioStreams;
