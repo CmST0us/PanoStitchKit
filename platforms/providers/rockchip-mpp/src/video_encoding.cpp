@@ -236,8 +236,13 @@ bool MppVideoEncoderFactory::supports(
     if (!config) return false;
     // **与 `open()` 一致。** 只看配置能不能解析的话，一个缺 ImageSource 的工厂会
     // 对 DMA-BUF 的请求说"能"，然后第一帧才失败——那正是 `supports()` 要避免的。
-    if (config.value().input == EncoderInput::hostNv12 ||
-        config.value().input == EncoderInput::hostP010) {
+    if (config.value().input == EncoderInput::hostP010) {
+        // **10 bit 能不能编是量出来的**，见 `mppMain10EncoderAvailable`：
+        // RK3588 上配了 Main10 也只交回 Main 8 bit，而在这里说"能"、到
+        // `openEncoder` 再失败，正是这个协议禁止的答法。
+        return hostAccess_ != nullptr && mppMain10EncoderAvailable();
+    }
+    if (config.value().input == EncoderInput::hostNv12) {
         return hostAccess_ != nullptr && mppEncoderAvailable();
     }
     return source_ != nullptr && mppEncoderAvailable();
