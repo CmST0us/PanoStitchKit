@@ -23,6 +23,7 @@ add_library(pano_host_provider STATIC
     src/rgba16_warp.cpp
     src/seam_blend.cpp
     src/sun_glare.cpp
+    src/domain_interop.cpp
 )
 add_library(Pano::HostProvider ALIAS pano_host_provider)
 
@@ -30,7 +31,7 @@ target_include_directories(pano_host_provider
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 find_package(ZLIB REQUIRED)
 target_link_libraries(pano_host_provider
-    PUBLIC Pano::Core Pano::Contracts PRIVATE ZLIB::ZLIB)
+    PUBLIC Pano::Core Pano::Contracts PRIVATE ZLIB::ZLIB Pano::InteropNegotiator)
 # Metal 倒数修正表只在实现文件里展开，不进公开头文件。
 target_include_directories(pano_host_provider PRIVATE src)
 target_compile_features(pano_host_provider PUBLIC cxx_std_20)
