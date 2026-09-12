@@ -108,6 +108,7 @@ Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
     return std::move(lease).publish(immediateCompletion());
 }
 
+
 }  // namespace
 
 bool Studio1211AiCompute::supports(const ComputeRequest& request) const {
@@ -302,9 +303,11 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     if (!upperView) return std::move(upperView).error();
     auto lowerView = access_->mapRead(images[1]);
     if (!lowerView) return std::move(lowerView).error();
-    auto upper = copyFrom(*upperView.value(), images[0].descriptor());
+    // **不拷成自有缓冲**：`composeAiFlow` 只读它们，而映射在这之后一直活着。
+    // 拷一份是一整幅的内存流量——8K 的 seam 是十几 MB，一帧白走两遍。
+    auto upper = platforms::host::viewAsSpan(*upperView.value(), images[0].descriptor());
     if (!upper) return std::move(upper).error();
-    auto lower = copyFrom(*lowerView.value(), images[1].descriptor());
+    auto lower = platforms::host::viewAsSpan(*lowerView.value(), images[1].descriptor());
     if (!lower) return std::move(lower).error();
 
     ImageBuffer firstMotion;
@@ -342,7 +345,7 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
         params.filterVerticalAlphaEdges != 0U;
 
     auto flow = composeAiFlow(
-        upper.value().span(), lower.value().span(),
+        upper.value(), lower.value(),
         params.useTemporal != 0U ? firstMotion.span() : ImageSpan{},
         params.useTemporal != 0U ? secondMotion.span() : ImageSpan{},
         model, flowOptions, params.useTemporal != 0U ? &temporal_ : nullptr);
@@ -356,11 +359,11 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     // 所以写在这里而不是藏在某个 getter 里。
     const bool needsSwap =
         images[0].descriptor().channels == ChannelOrder::bgra;
-    auto upperRgba = platforms::host::reorderRedBlue(upper.value().span(),
-                                                      ChannelOrder::rgba);
+    auto upperRgba =
+        platforms::host::reorderRedBlue(upper.value(), ChannelOrder::rgba);
     if (!upperRgba) return std::move(upperRgba).error();
-    auto lowerRgba = platforms::host::reorderRedBlue(lower.value().span(),
-                                                      ChannelOrder::rgba);
+    auto lowerRgba =
+        platforms::host::reorderRedBlue(lower.value(), ChannelOrder::rgba);
     if (!lowerRgba) return std::move(lowerRgba).error();
 
     AiFlowStitchOptions stitchOptions;
@@ -374,13 +377,10 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
         std::move(flow).value(), stitchOptions);
     if (!stitched) return std::move(stitched).error();
 
-    auto result = platforms::host::reorderRedBlue(
-        stitched.value().seam.span(),
-        needsSwap ? ChannelOrder::bgra : ChannelOrder::rgba);
-    if (!result) return std::move(result).error();
-
-    auto lease = publishImage(*access_, std::move(outputs[0]), request.output,
-                              result.value().span());
+    // 置换与写出**合成一遍**：之前是先换出一块自有缓冲、再拷进输出面。
+    auto lease = platforms::host::publishReordered(*access_, std::move(outputs[0]),
+                                  request.output, stitched.value().seam.span(),
+                                  needsSwap);
     if (!lease) return std::move(lease).error();
     ++dispatches_;
     std::vector<ResourceLease> published;

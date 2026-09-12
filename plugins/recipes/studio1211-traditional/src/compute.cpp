@@ -40,23 +40,7 @@ bool isAcceptedBlendMode(std::uint32_t value) noexcept {
     return studio1211::isLinearBlendMode(static_cast<BlendMode>(value));
 }
 
-Result<ImageBuffer> copyFrom(const MappedImageView& view,
-                             const ImageDescriptor& descriptor) {
-    auto plane = view.plane(0U);
-    if (!plane) return std::move(plane).error();
-    auto allocated = ImageBuffer::allocate(descriptor);
-    if (!allocated) return std::move(allocated).error();
-    ImageBuffer image = std::move(allocated).value();
-    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) *
-        pano::bytesPerPixel(descriptor.sample, descriptor.channels);
-    // **逐行拷**：映射视图的行跨度未必等于宽度，而 `ImageBuffer` 是紧密排列的。
-    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
-        std::memcpy(image.pixels.data() + row * image.rowStride,
-                    plane.value().data + row * plane.value().rowStride,
-                    rowBytes);
-    }
-    return image;
-}
+// 读侧不再拷成自有缓冲：`viewAsSpan` 直接看映射（见 image_view.hpp）。
 
 Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
                                    const ImageDescriptor& descriptor,
@@ -191,9 +175,13 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     if (!upperView) return std::move(upperView).error();
     auto lowerView = access_->mapRead(images[1]);
     if (!lowerView) return std::move(lowerView).error();
-    auto upper = copyFrom(*upperView.value(), images[0].descriptor());
+    // **不拷成自有缓冲**：这两张只被下面那次置换读一遍，而映射还活着。
+    // 拷一份是一整幅的内存流量——8K 的一条 seam 是十几 MB。
+    auto upper = platforms::host::viewAsSpan(*upperView.value(),
+                                            images[0].descriptor());
     if (!upper) return std::move(upper).error();
-    auto lower = copyFrom(*lowerView.value(), images[1].descriptor());
+    auto lower = platforms::host::viewAsSpan(*lowerView.value(),
+                                            images[1].descriptor());
     if (!lower) return std::move(lower).error();
 
     // ## 这里换一次通道顺序
@@ -203,11 +191,11 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     // 的拷贝，所以写在这里而不是藏起来。
     const bool needsSwap =
         images[0].descriptor().channels == ChannelOrder::bgra;
-    auto upperRgba = platforms::host::reorderRedBlue(upper.value().span(),
-                                                      ChannelOrder::rgba);
+    auto upperRgba =
+        platforms::host::reorderRedBlue(upper.value(), ChannelOrder::rgba);
     if (!upperRgba) return std::move(upperRgba).error();
-    auto lowerRgba = platforms::host::reorderRedBlue(lower.value().span(),
-                                                      ChannelOrder::rgba);
+    auto lowerRgba =
+        platforms::host::reorderRedBlue(lower.value(), ChannelOrder::rgba);
     if (!lowerRgba) return std::move(lowerRgba).error();
 
     studio1211::FlowStitchOptions options;
@@ -225,13 +213,10 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
                                                 options);
     if (!stitched) return std::move(stitched).error();
 
-    auto result = platforms::host::reorderRedBlue(
-        stitched.value().seam.span(),
-        needsSwap ? ChannelOrder::bgra : ChannelOrder::rgba);
-    if (!result) return std::move(result).error();
-
-    auto lease = publishImage(*access_, std::move(outputs[0]), request.output,
-                              result.value().span());
+    // 置换与写出**合成一遍**：之前是先换出一块自有缓冲、再拷进输出面。
+    auto lease = platforms::host::publishReordered(
+        *access_, std::move(outputs[0]), request.output,
+        stitched.value().seam.span(), needsSwap);
     if (!lease) return std::move(lease).error();
     ++dispatches_;
     std::vector<ResourceLease> published;
