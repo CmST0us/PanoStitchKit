@@ -97,6 +97,9 @@ struct Oq101Bindings::State {
     bool transcode = false;
     // 图里带着 Cylinder 之后那一步全局旋转。
     bool globalRotation = false;
+    // 转码那条图的出口格式。必须与图一致——给错时挂绑定那一步会失败（计划里
+    // 没有那个 stage），那是对的。
+    Oq101EncodeInput encodeInput = Oq101EncodeInput::p010;
     Oq101FrameParameters frame;
 };
 
@@ -230,9 +233,14 @@ private:
 };
 
 // 转码那条图的倒数第二步：把全景打包成 P010 交给编码器。
-class P010EncodeBinding : public StageBinding {
+// 转码那条图的倒数第二步：把全景打包成编码器要的那种半平面。
+//
+// P010 与 NV12 共用这一个绑定：两条的输入（最后那张全景）与参数块（宽高）**一字
+// 不差**，只有 kernel 名与输出描述不同，而那两样都来自计划里的探针。给两条各写
+// 一个绑定就是留两份可以分叉的事实。
+class PackEncodeBinding : public StageBinding {
 public:
-    explicit P010EncodeBinding(SharedState state) : state_(std::move(state)) {}
+    explicit PackEncodeBinding(SharedState state) : state_(std::move(state)) {}
 
     Result<StageInputs> bind(const FrameSet&,
                              const StageOutputs& produced) override {
@@ -246,6 +254,7 @@ public:
                              "还没有交出全景")
                 .with("count", std::to_string(panorama.size()));
         }
+        // 两条出口的参数块是同一个类型（宽高），见 `Nv12EncodeKernelParameters`。
         P010EncodeKernelParameters params;
         params.width =
             static_cast<std::uint32_t>(state_->configuration.outputWidth);
@@ -643,7 +652,8 @@ Oq101Bindings::~Oq101Bindings() = default;
 
 Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     const Oq101Configuration& configuration, Oq101BindingResources resources,
-    bool colorAdjust, bool transcode, bool globalRotation) {
+    bool colorAdjust, bool transcode, bool globalRotation,
+    Oq101EncodeInput encodeInput) {
     if (!resources.valid()) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "绑定缺网格、遮罩或 texcoord 表，或者两只眼用了同一个"
@@ -673,6 +683,7 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     state->colorAdjust = colorAdjust;
     state->transcode = transcode;
     state->globalRotation = globalRotation;
+    state->encodeInput = encodeInput;
     return std::shared_ptr<Oq101Bindings>{
         new Oq101Bindings{std::move(state)}};
 }
@@ -729,8 +740,11 @@ std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
                            std::make_shared<GlobalRotationBinding>(shared)});
     }
     if (state_->transcode) {
-        entries.push_back({kOq101P010EncodeStage,
-                           std::make_shared<P010EncodeBinding>(shared)});
+        // 出口那一步的 StageID 跟着格式走，见 `Oq101EncodeInput`。
+        entries.push_back({state_->encodeInput == Oq101EncodeInput::nv12
+                               ? kOq101Nv12EncodeStage
+                               : kOq101P010EncodeStage,
+                           std::make_shared<PackEncodeBinding>(shared)});
     }
     return entries;
 }

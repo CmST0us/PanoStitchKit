@@ -142,6 +142,20 @@ inline constexpr const char* kP010EncodeKernel = "studio1211.p010_encode";
 // `kP010EncodeKernel` 的标量参数块。**宽高必须都是偶数**：Cb/Cr 是每 2×2 一对。
 using P010EncodeKernelParameters = P010DecodeKernelParameters;
 
+// RGBA16Float → NV12。**RK3588 那条计划的最后一步（编码之前）。**
+//
+// 与 `kP010EncodeKernel` 是**两条平行的出口，不是一条的降级**：RK3588 的硬件
+// HEVC 编码器只出 8 bit（`h265:profile = 2` 配了也没用，MPP 交回来的仍是
+// profileIdc 1 / bitDepth 8，板子实测），所以那条产品路径的成片是 Main 8 bit；
+// Apple 那条收 P010、出 Main10。输出格式是**平台事实**，两条都要有。
+//
+// 数值契约与 P010 那条**不同**（亮度系数、量化与色度求和方式都不同），各自取自
+// 各自那一侧的旧实现，见 `platforms/host/nv12_bt709.hpp` 的抬头。
+inline constexpr const char* kNv12EncodeKernel = "studio1211.nv12_encode";
+
+// `kNv12EncodeKernel` 的标量参数块。**宽高必须都是偶数**：Cb/Cr 是每 2×2 一对。
+using Nv12EncodeKernelParameters = P010DecodeKernelParameters;
+
 // `studio1211.pano_rect` 的 kernel 名。出现在 `ComputeRequest::kernel` 与
 // 诊断里，是契约的一部分。
 inline constexpr const char* kPanoRectKernel = "studio1211.pano_rect";
@@ -275,6 +289,10 @@ private:
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
     Result<std::vector<ResourceLease>> submitP010Encode(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitNv12Encode(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
