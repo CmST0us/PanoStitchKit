@@ -48,7 +48,20 @@ struct ColorSpec {
         hlg,
         sRgb,
     };
-    enum class Matrix : std::uint8_t { unspecified, identity, bt709, bt2020Ncl };
+    // YCbCr→RGB 的矩阵。
+    //
+    // `bt601` 在这里**不是**为了支持 SD 素材：它是因为有硬件真的按它转，而契约
+    // 表达不了那件事。RK3588 的 RGA 在 YUV→RGB 方向上把色彩空间字段写在了源通道
+    // 上（那个字段属于目的通道），于是被静默忽略，转换回落到 BT.601——见 ROADMAP
+    // 的 D-6。枚举里没有这一项的时候，那个 provider 只能接受一份写着 bt709 的
+    // 请求然后交出 BT.601 的像素，**而且无法如实拒绝**。
+    enum class Matrix : std::uint8_t {
+        unspecified,
+        identity,
+        bt601,
+        bt709,
+        bt2020Ncl,
+    };
     enum class Range : std::uint8_t { unspecified, limited, full };
 
     Primaries primaries = Primaries::unspecified;

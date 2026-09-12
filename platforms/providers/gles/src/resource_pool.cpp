@@ -36,6 +36,17 @@ Result<GlEnum> internalFormatOf(const ImageDescriptor& descriptor) {
         descriptor.channels == ChannelOrder::rgba) {
         return kGlRgba16f;
     }
+    // CPST 的逐列补偿表：一行高的 float32，四通道装 Y/Cr/Cb，两通道装
+    // master/slave 两路。**两种都要列**：只列四通道的那一种时，两通道的表会被
+    // 拒绝（于是柱面接不上），而按四通道分配它则每行多读一倍。
+    if (descriptor.sample == SampleType::float32 &&
+        descriptor.channels == ChannelOrder::rgba) {
+        return kGlRgba32f;
+    }
+    if (descriptor.sample == SampleType::float32 &&
+        descriptor.channels == ChannelOrder::rg) {
+        return kGlRg32f;
+    }
     // 不认识的格式如实拒绝，不退到"差不多"的那个。
     return makeError(domain::platform, ErrorCode::unsupported,
                      "GLES 池不分配这种内部格式")

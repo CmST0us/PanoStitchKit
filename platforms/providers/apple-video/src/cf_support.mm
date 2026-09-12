@@ -41,6 +41,9 @@ CFStringRef matrixValue(ColorSpec::Matrix value) {
             return kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2;
         case ColorSpec::Matrix::bt2020Ncl:
             return kCMFormatDescriptionYCbCrMatrix_ITU_R_2020;
+        // BT.601 在这条链上没有对应的 Apple 常量，也不该有：产品编的是
+        // BT.709 / BT.2020。它存在是为了让 RGA 那条路能如实说出自己在做什么。
+        case ColorSpec::Matrix::bt601:
         case ColorSpec::Matrix::identity:
         case ColorSpec::Matrix::unspecified:
             break;
