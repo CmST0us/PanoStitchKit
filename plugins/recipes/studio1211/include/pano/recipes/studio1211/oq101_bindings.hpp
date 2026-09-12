@@ -47,8 +47,19 @@ struct Oq101BindingResources {
     ImageSurface masterMask;
     ImageSurface slaveMask;
 
-    // Cylinder 的两块 texcoord 表。**与 PanoRect 的网格不是同一对**：那一对是
-    // 投影用的，这一对是柱面采样用的。共用一对会在某些几何上恰好对得上。
+    // Cylinder 的两块 texcoord 表。
+    //
+    // **在 OQ101 的产品路径上，它们与上面那对网格是同一份数据。** 旧实现把同一个
+    // `rolling_mesh` 同时交给 PanoRect 与 Cylinder（`src/oq101_main10_stitcher.cpp`
+    // 的 `render_views` 与 `render_final` 收的是同一个参数），两边都把它当
+    // meshWidth×meshHeight 的 `PanoMeshTexCoord` 解释。
+    //
+    // 这里**仍然是两个字段**，因为两个 stage 各自声明自己的缓冲输入，而"这两路
+    // 恰好相同"是配方这一版的事实，不是 kernel 契约的一部分。装配时把同一对面
+    // 填进四个字段即可——`BufferSurface` 是可复制的只读租约。
+    //
+    // 早先这里写着"与 PanoRect 的网格不是同一对"。那是错的，而它的代价是让人去
+    // 算第二份网格：8K 网格每帧一份，算出来的还与第一份逐位相同。
     BufferSurface masterTexcoord;
     BufferSurface slaveTexcoord;
 

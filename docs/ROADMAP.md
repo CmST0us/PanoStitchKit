@@ -3712,9 +3712,18 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
      都还是拒。补了一棵合成的空树（别处全合法、只有一处类型不对）之后四条才都单独
      可观测；"空根"那一条确认是被 `canonicalDirectory` 的非空检查**顺带拦住**的，
      它换来的是说得清的理由，所以用例改成断言那句理由。
-   * 还差的是把三样拼成 `Oq101BindingResources` 并跑起来：网格与 texcoord 来自
-     `Oq101GeometryDriver`（第 1 项），遮罩来自这里，七张表来自
-     `compensation_tables.hpp`——上传口是 `Machine::uploaderFor()`。
+   * **三样也拼起来了**：`assembly/studio1211_bindings.hpp` 的
+     `uploadOq101ClipResources`（每片段一次的两张遮罩）与
+     `uploadOq101FrameResources`（每帧的网格与七张表）。它住在组合根而不是配方里，
+     因为"把主机字节送进设备域"要同时握住那个域的分配器与映射口。十四个变异抓住
+     十三个；漏掉那个（遮罩码值数量不核对）确认**走不到**：唯一的调用方喂的是加载器
+     的输出，而加载器已经保证了那个长度。留着它是因为少了它就是一次越界读，而越界
+     读既不报错也不一定崩——理由记在源码里。
+   * 顺手改掉一条**写错的注释**。`Oq101BindingResources::masterTexcoord` 原先写着
+     "与 PanoRect 的网格不是同一对：那一对是投影用的，这一对是柱面采样用的"。那是
+     错的：旧实现把同一个 `rolling_mesh` 同时交给 `render_views` 与 `render_final`，
+     两边都按 meshWidth×meshHeight 的 `PanoMeshTexCoord` 解释。这条注释的代价是让人
+     去算第二份 8K 网格，算出来还与第一份逐位相同。
 3. **容器两端**的接线（OSV 解复用 → 会话 → MP4 封装）。两个插件都在，缺的是驱动。
    * **搬运做完了**：`assembly/clip_transport.hpp` 的 `transportClip`。它钉四件不
      报错就发现不了的事：背压是信号（`submit` 的 `wouldBlock` 要先排空再重试同一个

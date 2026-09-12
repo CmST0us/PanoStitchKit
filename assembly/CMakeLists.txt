@@ -5,6 +5,7 @@
 
 add_library(pano_assembly STATIC
     src/clip_transport.cpp
+    src/studio1211_bindings.cpp
     src/machine.cpp
     src/studio1211.cpp
 )
@@ -47,4 +48,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_assembly_clip_transport)
     set_tests_properties(assembly.clip_transport PROPERTIES
         TIMEOUT 120 LABELS "modules;assembly")
+
+    add_executable(pano_test_assembly_studio1211_bindings
+        tests/test_studio1211_bindings.cpp)
+    target_link_libraries(pano_test_assembly_studio1211_bindings
+        PRIVATE Pano::Assembly)
+    target_compile_definitions(pano_test_assembly_studio1211_bindings
+        PRIVATE PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+    set_target_properties(pano_test_assembly_studio1211_bindings PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.studio1211_bindings
+        COMMAND pano_test_assembly_studio1211_bindings)
+    set_tests_properties(assembly.studio1211_bindings PROPERTIES
+        TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
 endif()
