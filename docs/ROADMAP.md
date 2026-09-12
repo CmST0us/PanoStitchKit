@@ -3890,16 +3890,36 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
         构建期生成并内建，`prepareGlobalRotation(context)` 幂等注册。
      5. **非 Apple 平台缺一条桩**，见 `check-boundaries.sh --rule
         platform-stub-parity`（这一条现在是自动检查）。
-   * **对拍现在的状态：大部分逐位吻合，仍有黑楔子。** 与旧实现同素材同帧对拍
-     （两侧都 400 Mbps 以避开编码差异）：seam 带内的 200×200 块与旧实现**逐位
-     吻合**（85.63/69.71/59.04 对 85.64/69.71/59.05），带外也有两块吻合到 0.04
-     以内；但另外几块暗 8%–200%，形状是鱼眼有效圈边界上的黑楔子。已排除：网格
-     （真素材上 28800/28800 逐位相同，见 `sdk.real_material_geometry`）、解码
-     （两只眼与 ffmpeg 的解码逐通道差 <0.01）、编码（我们的 MP4 解回来与编码前
-     的面差 <0.1）、遮罩配对（对调无影响）、逐列补偿（关掉只差 0.5%）。**下一个
-     实验**：新图把柱面渲在 `outputWidth × outputHeight`，而旧实现渲在
-     `cylinderWidth × cylinderHeight`（3840×2160）再由全局旋转放大到 7680×3840
-     ——`Oq101Configuration::cylinderWidth/Height` 在新图里根本没被用过。
+   * **第六个缺件，也是那些黑楔子的真正原因：AI 那四步收到的两眼是反的。**
+     PanoRect 的输出顺序是 `[0]=lower/master、[1]=upper/slave`（host 适配里写明
+     了"按 camera 序号"），而 AI 那条链的入口签名是 `(upper, lower)`
+     （`ai_flow.hpp`），旧实现也是 `processSourceSeamUnlocked(views.upper,
+     views.lower)`。绑定直接按 `{seams[0], seams[1]}` 递过去，于是两只眼在融合里
+     的角色互换——**不报错**，成片上是鱼眼有效圈边界上一圈黑楔子加整体偏暗。
+     换成 `{seams[1], seams[0]}` 之后与旧实现的 PSNR 从 **20.3 dB 跳到 32.5 dB**，
+     目视已无差别。
+   * **定位它的过程本身是一份清单：每一段都在真素材上与旧实现比过。**
+     `sdk.real_material_geometry`（缺 `PSK_OSV_MATERIAL` / `PSK_DJI_RESOURCE_ROOT`
+     时跳过）逐段对照，全部逐位相同：
+     - 每帧网格（28800/28800 点、四个行区间）；
+     - 两张遮罩的字节（3686400/3686400）；
+     - PanoRect 的覆盖（全白两眼喂两侧实现，5898240 像素全同，不透明数也同）；
+     - Cylinder（全白两眼与 seam，7680×3840 全同，两侧都**没有**一个黑像素——
+       所以黑楔子不是 UV 出界，这一条排除了当时最像的那个嫌疑）；
+     - D、E、studioView 与最终的全局旋转矩阵（9/9 项相同）。
+     另外在链外量过：解码（两只眼与 ffmpeg 的解码逐通道差 <0.01）、编码（我们的
+     MP4 解回来与编码前的面差 <0.1）、遮罩配对（对调无影响）、逐列补偿（关掉只差
+     0.5%）、推理后端（换成产品用的 Core ML 毫无变化）。
+   * **一条分析上排除的假设，记下来免得重来**：新图把柱面渲在
+     `outputWidth × outputHeight`，旧实现渲在 `cylinderWidth × cylinderHeight`
+     （3840×2160）再由全局旋转放大。两者**几何等价**：柱面按归一化坐标采样，
+     全局旋转按 `outputHeight / (outputWidth/2)` 做纵向 aspect 修正，输入一侧按
+     归一化读——所以 16:9 的柱面就是一张竖向压扁的等距柱状图，放大回来是同一幅。
+     差别只有分辨率（旧实现那条少一半采样、多一次双线性放大）。
+   * 剩下的 32.5 dB 差异还没归因：候选是 P010 编码两条路径的舍入（我们走 host，
+     产品走 Metal，`p010_convert.hpp` 的抬头明说两条不保证逐位相同）与 seam 一带
+     的残差。下一步是把柱面的输入落成**原始字节**（现在的 dump 是 8 位 PPM），
+     直接对照两侧的 seam。
 
 ---
 

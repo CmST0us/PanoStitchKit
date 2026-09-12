@@ -54,6 +54,7 @@ struct Options {
     std::string output;
     std::string resourceRoot;
     std::string rknnModel;
+    std::string coreMlModel;
     bool colorAdjust = true;
     // 关掉 Cylinder 之后那一步全局旋转。**诊断用**：它是产品链的一部分，关掉
     // 之后成片没有增稳与朝向修正。
@@ -173,6 +174,7 @@ void usage() {
         "选项：\n"
         "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
         "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
+        "  --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n"
         "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
         "  --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n"
         "  --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n"
@@ -208,6 +210,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.resourceRoot = next();
         } else if (argument == "--rknn-model") {
             options.rknnModel = next();
+        } else if (argument == "--coreml-model") {
+            options.coreMlModel = next();
         } else if (argument == "--no-color-adjust") {
             options.colorAdjust = false;
         } else if (argument == "--no-global-rotation") {
@@ -346,6 +350,10 @@ Status run(const Options& options) {
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
     assets.rknnModel = options.rknnModel;
+    // **Core ML 的模型目录也要给。** 不给的话计划会落到 host 那份可移植模型上，
+    // 而产品在 Apple 上用的是这一份（`abc023476389def0.mlmodelc`）。两份模型的
+    // 流场不同，成片上表现为接缝一带的内容不同——链路照样跑通。
+    assets.coreMlModelDirectory = options.coreMlModel;
     if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
 
     // ---- 四、计划 ----
