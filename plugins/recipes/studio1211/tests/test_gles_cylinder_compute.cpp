@@ -8,11 +8,12 @@
 // 这里钉住三件事：
 //
 //   1. GLES 适配把十张图、两块缓冲、一份参数接对了——与便利入口
-//      `kernels::cylinder(...)` **行序倒置后**逐位相同。那条便利入口自己已经与
-//      旧实现对照过，所以这一条把适配层接进了那条链。行序那一条是 D-8 记录的
-//      偏差：GL 的 framebuffer 首行在底部，便利入口在读回时翻转，而
-//      `ComputeProviding` 交出去的是纹理本身。用例显式断言"不倒置时不相同"，
-//      那才是把这个差异钉住而不是绕过它。
+//      `kernels::cylinder(...)` 逐位相同（**同序**——D-8 已统一）。那条便利入口自己已经与
+//      旧实现对照过，所以这一条把适配层接进了那条链。行序曾经是 D-8 记录的
+//      偏差（GL 的 framebuffer 首行在底部，便利入口读回时翻一次、适配层交的是
+//      纹理本身），而它在混合域的计划上是**缺陷**，不只是记录——所以两个光栅
+//      kernel 现在直接写成自上而下。用例显式断言"倒置时不相同"，那条仍然是
+//      非空性守卫。
 //   2. **它拒绝 `studio1211.cylinder`（colorAdjust=0）**，与 Metal 一致而与 host
 //      不同：那条着色器总是应用 CPST，没有不应用的分支。"故意的不同"必须被断言，
 //      否则有人把它"修成一致"时没有任何东西会红。
@@ -447,16 +448,20 @@ int main() {
     auto plane = view.value()->plane(0U);
     if (!plane) return 1;
 
-    // ---- 行序：适配层交出的是**行序倒置**的那一份（D-8）----
+    // ---- 行序：两条路现在**同序**（D-8 已统一）----
     //
-    // GL 的 framebuffer 首行在底部，所以光栅化产生的纹理是自下而上的。便利入口
-    // `cylinder()` 在读回时翻转，于是它交出的是自上而下的图；而
-    // `ComputeProviding` 这条路上交出去的是**纹理本身**，`copyToHost` 逐行照读，
-    // 不翻转。
+    // 曾经不同：GL 的 framebuffer 首行在底部，所以光栅化产生的纹理是自下而上的，
+    // 而便利入口在读回时翻一次、`ComputeProviding` 交出去的是纹理本身。于是同一个
+    // `ImageSurface` 在 GLES 域上与在 host / Metal 域上含义不同，而
+    // `ImageDescriptor` 里没有表达行序的字段。
     //
-    // 这一段因此按"倒置之后逐位相同"来断言，**并且显式断言不倒置时不相同**——
-    // 那才是把这个差异钉住的方式。它是 D-8 记录的偏差，不是这个适配的缺陷：
-    // 同一条路上的 PanoRect 也是这样，两者一起等一次统一。
+    // 那条偏差**在混合域的计划上是缺陷**，不只是记录：产品的计划是 GLES 光栅 →
+    // host AI → GLES 柱面，中间那一步会把纹理读反。板子上实测与旧实现的 PSNR
+    // 15.7 dB，同一条链压到 host 上是 32.6 dB。所以两个光栅 kernel 的顶点着色器
+    // 现在直接把 y 翻过来写成自上而下，读回不再翻。
+    //
+    // 这一段因此改成"**不倒置**时逐位相同"，并且显式断言倒置时不相同——那一条
+    // 仍然是非空性守卫：参考图上下不对称。
     const auto referenceRow = [&](std::uint32_t y) {
         return reinterpret_cast<const std::uint16_t*>(
             reinterpret_cast<const std::uint8_t*>(
@@ -479,13 +484,13 @@ int main() {
             if (direct[index] != have[index]) ++differingDirect;
         }
     }
-    std::printf("  倒置后不同的半字：%zu / %u（不倒置：%zu）\n", differingFlipped,
-                kOutWidth * kOutHeight * 4U, differingDirect);
-    check(differingFlipped == 0U, "GLES 适配与便利入口**行序倒置后**逐位相同");
-    // 非空对照：参考图上下不对称，所以"不倒置"必须**不**相同。少了这条，一张
+    std::printf("  不同的半字：%zu / %u（倒置后：%zu）\n", differingDirect,
+                kOutWidth * kOutHeight * 4U, differingFlipped);
+    check(differingDirect == 0U, "GLES 适配与便利入口**同序**逐位相同");
+    // 非空对照：参考图上下不对称，所以"倒置"必须**不**相同。少了这条，一张
     // 上下对称的图会让上面那条毫无意义。
-    check(differingDirect != 0U,
-          "参考图上下不对称，因此不倒置时确实不同（D-8 的证据）");
+    check(differingFlipped != 0U,
+          "参考图上下不对称，因此倒置时确实不同（这条断言不是空的）");
 
     // ---- textureScale != 1 被拒绝 ----
     //

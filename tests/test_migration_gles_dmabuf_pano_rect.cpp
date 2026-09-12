@@ -347,17 +347,18 @@ int main() {
                 check(false, tag + "：取读回用的 framebuffer");
                 continue;
             }
-            // 光栅化出来的纹理首行在底部，读回要翻转——与 host 路径同一条规则。
+            // 光栅化现在就写成自上而下（D-8 已统一，见
+            // `kernels/pano_rect.cpp` 的顶点着色器），读回**不再翻**。
             if (pano::Status ok = readBackBgra8(
                     context.api(), framebuffer.value(), targets.value().upper,
-                    item.outputWidth, item.rowCount, true, upper, rowStride);
+                    item.outputWidth, item.rowCount, false, upper, rowStride);
                 !ok) {
                 check(false, tag + "：读回 upper 失败");
                 continue;
             }
             if (pano::Status ok = readBackBgra8(
                     context.api(), framebuffer.value(), targets.value().lower,
-                    item.outputWidth, item.rowCount, true, lower, rowStride);
+                    item.outputWidth, item.rowCount, false, lower, rowStride);
                 !ok) {
                 check(false, tag + "：读回 lower 失败");
                 continue;
