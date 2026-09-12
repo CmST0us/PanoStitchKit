@@ -81,6 +81,10 @@ private:
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
+    Result<std::vector<ResourceLease>> submitP010Encode(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs);
     Result<std::vector<ResourceLease>> submitCylinderCpst(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const BufferSurface> buffers,

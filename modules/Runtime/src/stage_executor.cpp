@@ -105,8 +105,13 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
     // 这一次 run 里派发了几步。`dispatches_` 是累计的（用例比的是增量），
     // 而下面那条不变量要比的是**这一次**。
     std::size_t dispatchedThisRun = 0;
+    // 最后一个**由本执行器跑过**的 stage 在计划里的下标。下面那段收尾要用它找
+    // "接下来是谁"。
+    std::optional<std::size_t> lastExecuted;
     StageOutputs produced;
-    for (const PlannedStage& stage : plan_->stages()) {
+    for (std::size_t stageIndex = 0; stageIndex < plan_->stages().size();
+         ++stageIndex) {
+        const PlannedStage& stage = plan_->stages()[stageIndex];
         const auto stageBegan = std::chrono::steady_clock::now();
         // 无论这一步成功还是失败，只要它开始了就记一笔——失败时的耗时恰恰是
         // 最要紧的那份，它说明中止发生在哪一步之后。
@@ -317,6 +322,7 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
         produced.record(stage.stage, std::move(surfaces));
         ++dispatches_;
         ++dispatchedThisRun;
+        lastExecuted = stageIndex;
     }
 
     if (produced.previous().empty()) {
@@ -335,8 +341,38 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
             .with("dispatched", std::to_string(dispatchedThisRun))
             .with("executable", std::to_string(executableStageCount()));
     }
-    return std::vector<ImageSurface>{produced.previous().begin(),
-                                     produced.previous().end()};
+
+    std::vector<ImageSurface> outputs{produced.previous().begin(),
+                                      produced.previous().end()};
+
+    // ---- 交给下一位之前，把面搬到**它的**域上 ----
+    //
+    // 计划里最后一条边常常是"最后一个计算 stage → 编码"，而编码那一步由会话驱动
+    // （见上面循环里的注释）。那条边的跨域搬运**在计划里记着、也算进了预算**，
+    // 但在此之前没有谁执行它：`run()` 把最后一步的输出原样交出去，会话原样提交，
+    // 编码器如实拒绝（"输入帧无效或不在本编码器的资源域上"）。
+    //
+    // 后果是"最后一步在 GPU 上"这件事本身跑不起来。它一直没显形，因为在此之前
+    // 那一步总在 host 上——把 P010 打包搬到 Metal 的第一趟就撞上了。
+    //
+    // 搬运只能由这里做：会话既没有 `DomainTransfer`，也没有域→设备那张表（那张表
+    // 的唯一正确来源是计划）。同域时 `DomainTransfer` 原样返回，所以单域的计划
+    // 不付任何代价。
+    if (lastExecuted && *lastExecuted + 1U < plan_->stages().size()) {
+        const PlannedStage& consumer = plan_->stages()[*lastExecuted + 1U];
+        for (ImageSurface& surface : outputs) {
+            if (!surface.valid() || surface.domain() == consumer.domain) continue;
+            auto mover = transfer();
+            if (!mover) return std::move(mover).error();
+            auto moved =
+                mover.value()->image(surface, consumer.device, consumer.domain);
+            if (!moved) {
+                return std::move(moved).error().with("stage", consumer.name);
+            }
+            surface = std::move(moved).value();
+        }
+    }
+    return outputs;
 }
 
 std::size_t StageExecutor::executableStageCount() const noexcept {

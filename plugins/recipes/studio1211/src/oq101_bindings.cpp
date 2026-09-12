@@ -105,6 +105,23 @@ struct Oq101Bindings::State {
 
 namespace {
 
+// 柱面这一步渲在多大的画布上。**与 `buildOq101StageGraph` 里那一条必须一致**——
+// 参数块里的尺寸与计划里的输出描述不符时 provider 会如实拒绝（"参数块里的输出
+// 尺寸与请求的输出描述不一致"），所以这条错不会静默；但两处各写一遍就是两份可以
+// 分叉的事实，所以这里只写一次。
+//
+// 带全局旋转时是柱面自己的分辨率（3840×2160），由旋转那一步放大到输出；关掉旋转
+// 时没有人再放大，只能直接渲在输出尺寸上。理由与实测在 `oq101_graph.cpp`。
+std::pair<std::uint32_t, std::uint32_t> cylinderTarget(
+    const Oq101Bindings::State& state) {
+    if (state.globalRotation) {
+        return {static_cast<std::uint32_t>(state.configuration.cylinderWidth),
+                static_cast<std::uint32_t>(state.configuration.cylinderHeight)};
+    }
+    return {static_cast<std::uint32_t>(state.configuration.outputWidth),
+            static_cast<std::uint32_t>(state.configuration.outputHeight)};
+}
+
 // 每个绑定都拿着**同一份** State 的指针：六步读的是同一份每帧参数。
 // 各自存一份副本的话，"PanoRect 用了新的行区间而 Cylinder 用了旧的"这种错位
 // 只会表现成接缝错开一点。
@@ -541,10 +558,12 @@ public:
                 inputs.images.push_back(std::move(table));
             }
             CylinderCpstKernelParameters params;
-            params.outputWidth =
-                static_cast<std::uint32_t>(state_->configuration.outputWidth);
-            params.outputHeight =
-                static_cast<std::uint32_t>(state_->configuration.outputHeight);
+            // **柱面的目标尺寸与计划里那一步的输出描述必须是同一个数。**
+            // 它不是输出全景的尺寸：柱面渲在 3840×2160 上，由后面那一步全局旋转
+            // 放大到输出——理由与实测写在 `oq101_graph.cpp` 那一段里。
+            const auto target = cylinderTarget(*state_);
+            params.outputWidth = target.first;
+            params.outputHeight = target.second;
             params.meshWidth =
                 static_cast<std::uint32_t>(state_->configuration.meshWidth);
             params.meshHeight =
@@ -564,10 +583,9 @@ public:
         }
 
         CylinderKernelParameters params;
-        params.outputWidth =
-            static_cast<std::uint32_t>(state_->configuration.outputWidth);
-        params.outputHeight =
-            static_cast<std::uint32_t>(state_->configuration.outputHeight);
+        const auto target = cylinderTarget(*state_);
+        params.outputWidth = target.first;
+        params.outputHeight = target.second;
         params.meshWidth =
             static_cast<std::uint32_t>(state_->configuration.meshWidth);
         params.meshHeight =

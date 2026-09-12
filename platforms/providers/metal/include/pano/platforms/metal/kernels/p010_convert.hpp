@@ -62,4 +62,16 @@ Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
 Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
                               const Rgba16FloatSpan& input);
 
+// 纹理进纹理出的那一形式。**流水线用这条。**
+//
+// 上面那个便利入口会把输入从 host 传上去、再把结果读回来；而产品的链上前一步
+// （全局旋转）的输出已经是一张 Metal 纹理，下一步（编码）要的是 P010 的两个平面
+// ——两端都在设备上，走便利入口等于白走两趟 PCIe。
+//
+// 三张纹理由调用方给：`source` 是 RGBA16Float，`luma` 是 R16Unorm 的 W×H，
+// `chroma` 是 RG16Unorm 的 (W/2)×(H/2)。尺寸与格式不核对——这一层拿到的是
+// `void*`，格式只有池知道；核对由发起方（`Studio1211MetalCompute`）按描述符做。
+Status encodeP010Into(MetalContext& context, void* luma, void* chroma,
+                      void* source, std::size_t width, std::size_t height);
+
 }  // namespace pano::platforms::metal::kernels

@@ -277,9 +277,6 @@ Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "P010 编码要求非零偶数尺寸的 RGBA16Float 输入");
     }
-    auto pipeline = context.computePipeline(kP010Encode);
-    if (!pipeline) return std::move(pipeline).error();
-
     auto rgba = cache.uploadTexture("p010.encode.rgba", input.width, input.height,
                                     kPixelFormatRgba16Float, input.data,
                                     input.rowStride);
@@ -300,32 +297,14 @@ Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
     auto chroma = cache.texture("p010.encode.chroma", chromaTarget);
     if (!chroma) return std::move(chroma).error();
 
-    const ObjcRuntime& runtime = context.runtime();
-    AutoreleasePool pool(runtime);
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
-    if (command == nullptr) {
-        return makeError(domain::platform, ErrorCode::ioError,
-                         "无法创建 P010 编码的 command buffer");
-    }
-    const std::array<void*, 3> textures{rgba.value(), luma.value(), chroma.value()};
-    const Bt709LimitedParameters& parameters = bt709LimitedParameters();
-    ComputeDispatch dispatch;
-    dispatch.pipeline = pipeline.value();
-    dispatch.textures = textures;
-    dispatch.constants = &parameters;
-    dispatch.constantsSize = sizeof(parameters);
-    // 按色度平面的尺寸派发：kernel 一次处理一个 2×2 块，越界判断也用色度的宽高。
-    //
-    // 按亮度尺寸派发**结果一样**——kernel 头上那句 `gid >= cbcr_plane.get_width()`
-    // 会让多出来的线程立刻返回（变异验证过：零处失败）。差别只是白启动四倍的线程，
-    // 其中四分之三是空转。所以这是性能上的选择，不是正确性上的。
-    dispatch.width = input.width / 2U;
-    dispatch.height = input.height / 2U;
-    if (Status ok = encodeCompute(runtime, command, dispatch); !ok) return std::move(ok).error();
-    if (Status ok = commitAndWait(runtime, command, "Metal P010 编码"); !ok) {
+    if (Status ok = encodeP010Into(context, luma.value(), chroma.value(),
+                                   rgba.value(), input.width, input.height);
+        !ok) {
         return std::move(ok).error();
     }
 
+    const ObjcRuntime& runtime = context.runtime();
+    AutoreleasePool pool(runtime);
     auto allocated = P010Buffer::allocate(static_cast<std::uint32_t>(input.width),
                                           static_cast<std::uint32_t>(input.height));
     if (!allocated) return std::move(allocated).error();
@@ -338,6 +317,47 @@ Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
                        static_cast<void*>(frame.chroma.data()), rowBytes,
                        region2d(input.width / 2U, input.height / 2U), std::size_t(0));
     return frame;
+}
+
+Status encodeP010Into(MetalContext& context, void* luma, void* chroma,
+                      void* source, std::size_t width, std::size_t height) {
+    if (luma == nullptr || chroma == nullptr || source == nullptr) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 编码的三张纹理都不能为空");
+    }
+    if (width == 0U || height == 0U || (width & 1U) != 0U ||
+        (height & 1U) != 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 编码要求非零偶数尺寸");
+    }
+    auto pipeline = context.computePipeline(kP010Encode);
+    if (!pipeline) return std::move(pipeline).error();
+
+    const ObjcRuntime& runtime = context.runtime();
+    AutoreleasePool pool(runtime);
+    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    if (command == nullptr) {
+        return makeError(domain::platform, ErrorCode::ioError,
+                         "无法创建 P010 编码的 command buffer");
+    }
+    const std::array<void*, 3> textures{source, luma, chroma};
+    const Bt709LimitedParameters& parameters = bt709LimitedParameters();
+    ComputeDispatch dispatch;
+    dispatch.pipeline = pipeline.value();
+    dispatch.textures = textures;
+    dispatch.constants = &parameters;
+    dispatch.constantsSize = sizeof(parameters);
+    // 按色度平面的尺寸派发：kernel 一次处理一个 2×2 块，越界判断也用色度的宽高。
+    //
+    // 按亮度尺寸派发**结果一样**——kernel 头上那句 `gid >= cbcr_plane.get_width()`
+    // 会让多出来的线程立刻返回（变异验证过：零处失败）。差别只是白启动四倍的线程，
+    // 其中四分之三是空转。所以这是性能上的选择，不是正确性上的。
+    dispatch.width = width / 2U;
+    dispatch.height = height / 2U;
+    if (Status ok = encodeCompute(runtime, command, dispatch); !ok) {
+        return std::move(ok).error();
+    }
+    return commitAndWait(runtime, command, "Metal P010 编码");
 }
 
 }  // namespace pano::platforms::metal::kernels

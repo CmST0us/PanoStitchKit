@@ -162,8 +162,13 @@ dji::VideoMetadata makeMetadata(int frames) {
 
 recipe::Oq101Configuration makeConfiguration() {
     recipe::Oq101Configuration configuration;
-    configuration.cylinderWidth = 3840U;
-    configuration.cylinderHeight = 2160U;
+    // **柱面的画布按产品那条链的比例缩到夹具尺寸上。** 产品是输出 7680×3840、
+    // 柱面 3840×2160：柱面宽是输出宽的一半、16:9。夹具此前照抄了产品的
+    // 3840×2160，而输出只有 128×64——在柱面渲在输出尺寸上的那一版里这两个数
+    // 不参与渲染，所以照抄没有后果；现在它们是柱面的画布，照抄会让一个单元
+    // 用例去渲一张 66 MB 的纹理。
+    configuration.cylinderWidth = kPanoWidth / 2U;
+    configuration.cylinderHeight = kPanoHeight * 9U / 16U;
     configuration.inputWidth = kEyeSize;
     configuration.inputHeight = kEyeSize;
     configuration.outputWidth = kPanoWidth;
@@ -844,13 +849,29 @@ int main() {
         // 做法：同一份元数据再跑一条**不带全局旋转那一步**的链（六步，止于
         // Cylinder）。两条链的网格逐帧相同，所以差别只能来自那一步。带上它之后
         // 过半的半字都该不同；用单位阵去转会让它几乎原样通过，那时这个数是个位数。
+        //
+        // **不带旋转那条要渲在柱面自己的画布上**，否则它交出来的不是带旋转那条链
+        // 喂给旋转的那张图，两者没法逐位比。带旋转时柱面渲在 `cylinderWidth ×
+        // cylinderHeight` 上、由旋转放大到输出（见 `oq101_graph.cpp` 里那一段）；
+        // 所以这里把不带旋转那条的**输出**就设成柱面的画布。
         recipe::Oq101GraphOptions withoutRotation;
         withoutRotation.globalRotation = false;
+        recipe::Oq101Configuration plainConfiguration = geometryConfiguration;
+        plainConfiguration.outputWidth = geometryConfiguration.cylinderWidth;
+        plainConfiguration.outputHeight = geometryConfiguration.cylinderHeight;
+        const auto plainWidth =
+            static_cast<std::uint32_t>(plainConfiguration.outputWidth);
+        const auto plainHeight =
+            static_cast<std::uint32_t>(plainConfiguration.outputHeight);
+        Composition plainComposition = composition;
+        plainComposition.output.width = plainWidth;
+        plainComposition.output.height = plainHeight;
+        plainComposition.output.format = rgba16Float(plainWidth, plainHeight);
         auto plainGraph =
-            recipe::buildOq101StageGraph(geometryConfiguration, withoutRotation);
+            recipe::buildOq101StageGraph(plainConfiguration, withoutRotation);
         check(plainGraph.hasValue(), "不带旋转那条图");
         auto plainPrepared = plainGraph.hasValue()
-            ? context.prepare(asset, composition, plainGraph.value())
+            ? context.prepare(asset, plainComposition, plainGraph.value())
             : Result<PreparedComposition>{
                   makeError(domain::runtime, ErrorCode::internalError, "no graph")};
         check(plainPrepared.hasValue(), "不带旋转的计划");
@@ -862,12 +883,12 @@ int main() {
             check(plainResources.hasValue(), "不带旋转的片段资源");
             if (plainSession && plainResources) {
                 check(attachOq101Geometry(machine, host, metadata,
-                                          geometryConfiguration,
+                                          plainConfiguration,
                                           plainResources.value())
                           .operator bool(),
                       "不带旋转那条也接上每帧几何");
                 auto plainBindings = recipe::Oq101Bindings::create(
-                    geometryConfiguration, plainResources.value(),
+                    plainConfiguration, plainResources.value(),
                     /*colorAdjust=*/false, /*transcode=*/false,
                     /*globalRotation=*/false);
                 check(plainBindings.hasValue(), "不带旋转的绑定");
@@ -925,8 +946,8 @@ int main() {
                                 source.data =
                                     reinterpret_cast<const std::uint16_t*>(
                                         plane.value().data);
-                                source.width = kPanoWidth;
-                                source.height = kPanoHeight;
+                                source.width = plainWidth;
+                                source.height = plainHeight;
                                 source.rowStride = plane.value().rowStride;
                                 auto rotated = pano::platforms::host::
                                     renderGlobalRotationRgba16Float(

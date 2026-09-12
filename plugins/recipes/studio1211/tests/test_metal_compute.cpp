@@ -20,6 +20,7 @@
 
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
+#include "pano/platforms/metal/kernels/p010_convert.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
 #include "pano/platforms/metal/resource_access.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
@@ -78,6 +79,30 @@ ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
     return descriptor;
 }
 
+// 4:2:0 半平面。`bitsPerSample` 是**有效位深**，容器宽度由 `sample` 说——
+// P010 是 unorm16 容器里的 10 bit，NV12 是 unorm8 里的 8 bit。
+ImageDescriptor p010(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::unorm16;
+    descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+    descriptor.bitsPerSample = 10;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    descriptor.color.primaries = ColorSpec::Primaries::bt709;
+    descriptor.color.transfer = ColorSpec::Transfer::bt709;
+    descriptor.color.matrix = ColorSpec::Matrix::bt709;
+    descriptor.color.range = ColorSpec::Range::limited;
+    return descriptor;
+}
+
+ImageDescriptor nv12(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor = p010(width, height);
+    descriptor.sample = SampleType::unorm8;
+    descriptor.bitsPerSample = 8;
+    return descriptor;
+}
+
 // 遮罩：4 通道 8 位，编码方式写在 transfer 里。GL ES 核心没有单通道 sRGB
 // 格式，所以遮罩必须以 4 通道到达，由驱动做硬件 EOTF。
 ImageDescriptor maskDescriptor(std::uint32_t width, std::uint32_t height) {
@@ -118,6 +143,11 @@ PanoRectKernelParameters makeParameters() {
 }
 
 std::span<const std::byte> asBytes(const PanoRectKernelParameters& params) {
+    return std::span<const std::byte>{
+        reinterpret_cast<const std::byte*>(&params), sizeof(params)};
+}
+
+std::span<const std::byte> asBytes(const P010EncodeKernelParameters& params) {
     return std::span<const std::byte>{
         reinterpret_cast<const std::byte*>(&params), sizeof(params)};
 }
@@ -258,12 +288,72 @@ Result<BufferSurface> makeMesh(MetalResourcePool& pool,
     return BufferSurface{descriptor, std::move(published).value()};
 }
 
-// 两个实现必须对同一批请求给出逐条相同的判断。
+// 回读回来的半平面与便利入口交出来的 `P010Buffer` 逐位比。
+//
+// 两个平面都要比，而且**都要有非平凡内容**：亮度全黑或色度恒为中性时"逐位相同"
+// 可以由"两边都没写"满足。
+// 这一段真的比过几次。深层嵌套的守卫里任何一条失败都会让下面那些断言整段
+// 不执行，而"一条都没跑"看起来与"全绿"一模一样。
+int p010Comparisons = 0;
+
+void comparePlanes(const MappedImageView& view,
+                   const pano::P010Buffer& expected) {
+    ++p010Comparisons;
+    check(view.planeCount() == 2U, "P010：回读回来的面有两个平面");
+    if (view.planeCount() != 2U) return;
+    auto luma = view.plane(0U);
+    auto chroma = view.plane(1U);
+    check(luma.hasValue() && chroma.hasValue(), "P010：两个平面都取得到");
+    if (!luma || !chroma) return;
+
+    const std::size_t lumaRowSamples = kOutWidth;
+    std::size_t lumaDiffering = 0;
+    std::size_t distinctLumaCodes = 0;
+    std::uint16_t firstLuma = 0;
+    for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+        const auto* got = reinterpret_cast<const std::uint16_t*>(
+            luma.value().data + y * luma.value().rowStride);
+        const std::uint16_t* want =
+            expected.luma.data() + static_cast<std::size_t>(y) * lumaRowSamples;
+        for (std::uint32_t x = 0; x < kOutWidth; ++x) {
+            if (got[x] != want[x]) ++lumaDiffering;
+            if (y == 0U && x == 0U) firstLuma = got[x];
+            if (got[x] != firstLuma) ++distinctLumaCodes;
+        }
+    }
+    check(lumaDiffering == 0U, "P010：亮度平面与便利入口逐位相同");
+    check(distinctLumaCodes > 0U, "P010：亮度不是一个常数（否则相同是平凡的）");
+
+    std::size_t chromaDiffering = 0;
+    std::size_t nonNeutral = 0;
+    for (std::uint32_t y = 0; y < kOutHeight / 2U; ++y) {
+        const auto* got = reinterpret_cast<const std::uint16_t*>(
+            chroma.value().data + y * chroma.value().rowStride);
+        const std::uint16_t* want =
+            expected.chroma.data() + static_cast<std::size_t>(y) * lumaRowSamples;
+        for (std::uint32_t x = 0; x < kOutWidth; ++x) {
+            if (got[x] != want[x]) ++chromaDiffering;
+            // 中性色度是码值 512，装在高 10 位里。
+            if (got[x] != static_cast<std::uint16_t>(512U << 6U)) ++nonNeutral;
+        }
+    }
+    check(chromaDiffering == 0U, "P010：色度平面与便利入口逐位相同");
+    check(nonNeutral > 0U, "P010：色度不是恒为中性（否则相同是平凡的）");
+}
+
+// 两个实现必须对同一批请求给出逐条相同的判断——**除了显式标出来的那几条**。
+//
+// 分歧只有一处，而它是平台事实不是缺功能：NV12 那条出口只存在于 RK3588
+// （MPP 的硬件编码器只出 8 bit），Apple 的编码器收 P010。让 Metal 对 NV12 说能，
+// 就等于承诺一条没有 kernel 会写的路；让 host 对它说不能，板子上那条产品路径就没了
+// 出口。所以这里把分歧写成用例的一个字段，而不是把断言放宽。
 void testSupportsAgrees(Studio1211MetalCompute& metal,
                         Studio1211HostCompute& host) {
     struct Case {
         const char* name;
         ComputeRequest request;
+        // host 接、Metal 不接，而且是有意的。
+        bool hostOnly = false;
     };
     std::vector<Case> cases;
     cases.push_back({"正常请求", makeRequest()});
@@ -320,16 +410,54 @@ void testSupportsAgrees(Studio1211MetalCompute& metal,
     rotation.parameterBytes = sizeof(GlobalRotationKernelParameters) - 1U;
     cases.push_back({"全局旋转但参数字节数不对", rotation});
 
+    // P010 打包：两边都接。这一条是这次新加的——产品那条路正是在 Metal 上做
+    // 这一步，而新链此前只有 host 实现。
+    ComputeRequest pack = makeRequest();
+    pack.kernel = kP010EncodeKernel;
+    pack.imageInputCount = 1;
+    pack.bufferInputCount = 0;
+    pack.outputCount = 1;
+    pack.parameterBytes = sizeof(P010EncodeKernelParameters);
+    pack.output = p010(kOutWidth, kOutHeight);
+    cases.push_back({"P010 打包", pack});
+    ComputeRequest broken = pack;
+    broken.output = rgba16Float(kOutWidth, kOutHeight);
+    cases.push_back({"P010 打包但输出是 RGBA16Float", broken});
+    broken = pack;
+    broken.output.bitsPerSample = 16;
+    cases.push_back({"P010 打包但有效位深写 16", broken});
+    broken = pack;
+    broken.imageInputCount = 2;
+    cases.push_back({"P010 打包但给两张输入", broken});
+    broken = pack;
+    broken.parameterBytes = sizeof(P010EncodeKernelParameters) - 1U;
+    cases.push_back({"P010 打包但参数字节数不对", broken});
+    // NV12 打包：**只有 host 接**，见上面的抬头。
+    ComputeRequest nv12Pack = pack;
+    nv12Pack.parameterBytes = sizeof(Nv12EncodeKernelParameters);
+    nv12Pack.kernel = kNv12EncodeKernel;
+    nv12Pack.output = nv12(kOutWidth, kOutHeight);
+    cases.push_back({"NV12 打包（只有 host 接）", nv12Pack, true});
+
     bool anyAccepted = false;
     bool anyRefused = false;
+    bool anyDivergent = false;
     for (const Case& item : cases) {
         const bool onMetal = metal.supports(item.request);
         const bool onHost = host.supports(item.request);
         anyAccepted = anyAccepted || onMetal;
         anyRefused = anyRefused || !onMetal;
+        if (item.hostOnly) {
+            anyDivergent = true;
+            check(onHost && !onMetal,
+                  std::string{"「"} + item.name + "」只有 host 接");
+            continue;
+        }
         check(onMetal == onHost,
               std::string{"两个后端对「"} + item.name + "」判断一致");
     }
+    // 分歧那一条必须真的跑过，否则"只有 host 接"这句话没有任何东西在守。
+    check(anyDivergent, "有意分歧的那一条真的比过了");
     // 非空性守卫：这批用例里必须既有接受的也有拒绝的，否则"判断一致"可以由
     // "两边都恒真"或"两边都恒假"意外满足。
     check(anyAccepted, "这批用例里有被接受的");
@@ -347,6 +475,12 @@ void testSupportsAgrees(Studio1211MetalCompute& metal,
     check(host.supports(accepted), "host 也认全局旋转");
     accepted.output = bgra8(kOutWidth, kOutHeight);
     check(!metal.supports(accepted), "Metal 不认 BGRA8 的全局旋转");
+    // 同理钉住 P010 那一条的方向。
+    accepted = pack;
+    check(metal.supports(accepted), "Metal 认 P010 打包");
+    check(host.supports(accepted), "host 也认 P010 打包");
+    check(!metal.supports(nv12Pack), "Metal 不认 NV12 打包");
+    check(host.supports(nv12Pack), "host 认 NV12 打包");
 }
 
 }  // namespace
@@ -355,8 +489,12 @@ int main() {
     std::printf("同一个 kernel 契约，两个后端\n");
 
     MetalContext context;
+    // **P010 的源码也要进默认库。** 一个 `MetalContext` 只有一个默认库；少拼一份
+    // 不会在这里报错，只会让派发那一刻报"找不到这个函数"——与组合根里那一条
+    // （`machine.cpp`）是同一件事。
     const Status ready = context.initialize(
-        pano::platforms::metal::kernels::panoRectShaderSource());
+        std::string{pano::platforms::metal::kernels::panoRectShaderSource()} +
+        "\n" + pano::platforms::metal::kernels::p010ShaderSource());
     if (!ready) {
         std::printf("\n这台机器上没有可用的 Metal：%s\n",
                     ready.error().message().c_str());
@@ -370,6 +508,11 @@ int main() {
     auto hostPool = HostResourcePool::create();
     auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
     MetalResourceAccess metalAccess{metalPool.value(), hostAccess};
+
+    // 便利入口要自己的缓存。与 adapter 内部那一份是两件事：这一段比的正是
+    // 两条路径，共用缓存会让"派发口"与"便利入口"落在同一批纹理上。
+    pano::platforms::metal::MetalResourceCache p010Cache{context.runtime(),
+                                                        context.device()};
 
     Studio1211MetalCompute metal{context, metalPool.value()};
     Studio1211HostCompute host{hostAccess, domains::host};
@@ -791,6 +934,256 @@ int main() {
             }
         }
     }
+
+    // ---- P010 打包：派发口与便利入口逐位相同 ----
+    //
+    // **这一步此前只有 host 实现，而产品那条路走的是 Metal。** 于是 macOS 上"与
+    // 产品逐位一致"一直缺这一块：两条路的量化与色度求和顺序各自与自己那侧的旧
+    // 实现对照过，但跨后端不保证逐位相同（`p010_convert.hpp` 的抬头写了理由）。
+    //
+    // 这里比的不是算法——算法是 `kernels::encodeP010`，它与旧实现已经逐位对照过
+    // （`sdk.metal_p010`）。比的是**派发口**：经 `Studio1211MetalCompute::submit`
+    // 走一遍（池分配的两张纹理 + 显式回读），结果必须与便利入口逐位相同。这条路
+    // 上有三样便利入口没有的东西：半平面在池里是两张纹理、输出经写租约发布、
+    // 回读要逐平面。任意一样错了都不会报错——只会让色度是未初始化内存。
+    {
+        const ImageDescriptor rgba = rgba16Float(kOutWidth, kOutHeight);
+        const ImageDescriptor packed = p010(kOutWidth, kOutHeight);
+        // 彩色的，不是灰的：R/G/B 三条曲线各不相同，否则 Cb/Cr 恒为中性，
+        // "色度逐位相同"可以由"两边都写了 512" 平凡满足。
+        std::vector<std::uint16_t> source(
+            static_cast<std::size_t>(kOutWidth) * kOutHeight * 4U);
+        for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+            for (std::uint32_t x = 0; x < kOutWidth; ++x) {
+                const float u = static_cast<float>(x) /
+                    static_cast<float>(kOutWidth - 1U);
+                const float v = static_cast<float>(y) /
+                    static_cast<float>(kOutHeight - 1U);
+                const std::size_t base =
+                    (static_cast<std::size_t>(y) * kOutWidth + x) * 4U;
+                source[base + 0U] = toHalf(0.05F + 0.90F * u);
+                source[base + 1U] = toHalf(0.05F + 0.90F * v);
+                source[base + 2U] = toHalf(0.05F + 0.90F * (1.0F - u * v));
+                source[base + 3U] = toHalf(1.0F);
+            }
+        }
+        const std::size_t sourceRowBytes =
+            static_cast<std::size_t>(kOutWidth) * 4U * sizeof(std::uint16_t);
+
+        // 上传到 Metal 域：派发口的输入必须已经在设备上。
+        auto hostLease = hostPool->acquireImage(rgba);
+        check(hostLease.hasValue(), "P010：申请主机侧的源");
+        if (hostLease) {
+            {
+                auto view = hostAccess->mapOutput(hostLease.value(), rgba);
+                if (view) {
+                    auto plane = view.value()->plane(0U);
+                    if (plane) {
+                        for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                            std::memcpy(plane.value().data +
+                                            y * plane.value().rowStride,
+                                        source.data() +
+                                            static_cast<std::size_t>(y) *
+                                                kOutWidth * 4U,
+                                        sourceRowBytes);
+                        }
+                    }
+                }
+            }
+            auto hostPublished = std::move(hostLease).value().publish(Completion{});
+            check(hostPublished.hasValue(), "P010：发布主机侧的源");
+            if (hostPublished) {
+                const ImageSurface onHost{rgba, std::move(hostPublished).value()};
+                auto deviceLease = metalPool.value()->acquireImage(rgba);
+                check(deviceLease.hasValue(), "P010：申请 Metal 侧的源");
+                if (deviceLease) {
+                    check(metalAccess
+                              .uploadFromHost(onHost, deviceLease.value(), rgba)
+                              .operator bool(),
+                          "P010：源上传到 Metal");
+                    auto devicePublished =
+                        std::move(deviceLease).value().publish(Completion{});
+                    if (devicePublished) {
+                        const ImageSurface onMetal{
+                            rgba, std::move(devicePublished).value()};
+
+                        ComputeRequest request;
+                        request.kernel = kP010EncodeKernel;
+                        request.imageInputCount = 1;
+                        request.bufferInputCount = 0;
+                        request.outputCount = 1;
+                        request.parameterBytes =
+                            sizeof(P010EncodeKernelParameters);
+                        request.output = packed;
+                        P010EncodeKernelParameters params;
+                        params.width = kOutWidth;
+                        params.height = kOutHeight;
+                        const auto paramBytes = asBytes(params);
+
+                        auto target = metalPool.value()->acquireImage(packed);
+                        check(target.hasValue(),
+                              "P010：Metal 池分得出半平面（两张纹理）");
+                        if (target) {
+                            // **两个平面的格式与尺寸就是池与 MSL 之间的契约**：
+                            // 着色器按 `.r` / `.rg` 取分量，并用
+                            // `cbcr_plane.get_width()` 做越界判断。分配得比契约
+                            // 大不报错——多出来的列既没人写也没人读，直到某天
+                            // 派发尺寸变了；那时错的是画面，不是一条错误。
+                            auto planeCount = metalPool.value()->planeCountFor(
+                                target.value().descriptor());
+                            check(planeCount.hasValue() &&
+                                      planeCount.value() == 2U,
+                                  "P010：这个分配挂着两个平面");
+                            auto lumaPlane =
+                                metalPool.value()->planeDescriptorFor(
+                                    target.value().descriptor(), 0U);
+                            auto chromaPlane =
+                                metalPool.value()->planeDescriptorFor(
+                                    target.value().descriptor(), 1U);
+                            check(lumaPlane.hasValue() && chromaPlane.hasValue(),
+                                  "P010：两个平面的描述都取得到");
+                            if (lumaPlane && chromaPlane) {
+                                // MTLPixelFormatR16Unorm = 20、RG16Unorm = 60。
+                                check(lumaPlane.value().width == kOutWidth &&
+                                          lumaPlane.value().height == kOutHeight &&
+                                          lumaPlane.value().pixelFormat == 20U,
+                                      "P010：亮度是全分辨率的 R16Unorm");
+                                check(chromaPlane.value().width ==
+                                              kOutWidth / 2U &&
+                                          chromaPlane.value().height ==
+                                              kOutHeight / 2U &&
+                                          chromaPlane.value().pixelFormat == 60U,
+                                      "P010：色度是半宽半高的 RG16Unorm");
+                            }
+                            // **两个域必须对同一张面的字节数给出同一个数。**
+                            // 跨域那条边的预算是按字节比的，少算一边会让一条
+                            // 其实超预算的计划通过。
+                            auto hostBytes = HostResourcePool::imageByteSize(packed);
+                            check(hostBytes.hasValue() &&
+                                      hostBytes.value() ==
+                                          target.value().descriptor().sizeInBytes,
+                                  "P010：Metal 与主机池算出同样的字节数");
+                            std::vector<WritableLease> targets;
+                            targets.push_back(std::move(target).value());
+                            const std::vector<ImageSurface> inputs{onMetal};
+                            auto published = metal.submit(
+                                request, inputs, {}, paramBytes,
+                                std::span<WritableLease>{targets});
+                            check(published.hasValue(), "P010：派发成功");
+                            if (published && published.value().size() == 1U) {
+                                // 显式回读到主机域的半平面。两个平面都要。
+                                const ImageSurface result{
+                                    packed, published.value().front()};
+                                auto landing = hostPool->acquireImage(packed);
+                                check(landing.hasValue(),
+                                      "P010：主机池分得出半平面");
+                                if (landing) {
+                                    const std::size_t transfersBefore =
+                                        metalAccess.hostTransferCount();
+                                    const std::uint64_t bytesBefore =
+                                        metalAccess.hostTransferBytes();
+                                    auto landed = metalAccess.copyToHost(
+                                        result, packed,
+                                        std::move(landing).value());
+                                    check(landed.hasValue(),
+                                          "P010：两个平面都回读成功");
+                                    // **跨域的字节数要记全。** 少记一个平面不会
+                                    // 让画面错，只会让"下一步该把哪一步搬上设备"
+                                    // 这个判断建立在小了三分之一的数字上。
+                                    // 半平面是两次搬运，加起来正好是那张面的
+                                    // 字节数。
+                                    check(metalAccess.hostTransferCount() ==
+                                              transfersBefore + 2U,
+                                          "P010：回读记成了两次搬运（两个平面）");
+                                    auto packedBytes =
+                                        HostResourcePool::imageByteSize(packed);
+                                    check(packedBytes.hasValue() &&
+                                              metalAccess.hostTransferBytes() -
+                                                      bytesBefore ==
+                                                  packedBytes.value(),
+                                          "P010：记下的字节数等于整张面的字节数");
+                                    if (landed) {
+                                        const ImageSurface back{
+                                            packed, std::move(landed).value()};
+                                        auto view = hostAccess->mapRead(back);
+                                        check(view.hasValue(),
+                                              "P010：回读回来的面映射成功");
+                                        auto expected =
+                                            pano::platforms::metal::kernels::
+                                                encodeP010(
+                                                    context, p010Cache,
+                                                    pano::Rgba16FloatSpan{
+                                                        source.data(), kOutWidth,
+                                                        kOutHeight,
+                                                        sourceRowBytes});
+                                        check(expected.hasValue(),
+                                              "P010：便利入口跑通");
+                                        if (view && expected) {
+                                            comparePlanes(*view.value(),
+                                                          expected.value());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 拒绝路径。每一条都是"不报错就会静静出错"的那一类。
+        {
+            auto target = metalPool.value()->acquireImage(packed);
+            if (target) {
+                std::vector<WritableLease> targets;
+                targets.push_back(std::move(target).value());
+                ComputeRequest request;
+                request.kernel = kP010EncodeKernel;
+                request.imageInputCount = 1;
+                request.bufferInputCount = 0;
+                request.outputCount = 1;
+                request.parameterBytes = sizeof(P010EncodeKernelParameters);
+                request.output = packed;
+                P010EncodeKernelParameters wrong;
+                wrong.width = kOutWidth;
+                wrong.height = kOutHeight + 2U;
+                const auto wrongBytes = asBytes(wrong);
+                const std::vector<ImageSurface> inputs{master.value()};
+                auto refused = metal.submit(request, inputs, {}, wrongBytes,
+                                            std::span<WritableLease>{targets});
+                check(!refused, "P010：参数尺寸与输出描述不一致被拒绝");
+            }
+        }
+        {
+            // 奇数宽高：Cb/Cr 是每 2×2 一对，奇数会让最后一行或一列取到越界
+            // 的那一对。池那一层也要拒绝。
+            ImageDescriptor odd = p010(kOutWidth + 1U, kOutHeight);
+            auto refused = metalPool.value()->acquireImage(odd);
+            check(!refused, "P010：奇数宽的半平面分配被拒绝");
+        }
+        {
+            // 8 bit 的半平面（NV12）：这个池不装，见 `resource_pool.hpp`。
+            auto refused = metalPool.value()->acquireImage(nv12(kOutWidth,
+                                                               kOutHeight));
+            check(!refused, "NV12：Metal 池如实拒绝（那条出口在 Rockchip 上）");
+        }
+        {
+            // 交错格式只有平面 0。越界要拒绝，不能悄悄回落。
+            auto lease = metalPool.value()->acquireImage(bgra8(kOutWidth,
+                                                              kOutHeight));
+            if (lease) {
+                check(!metalPool.value()->textureFor(lease.value().descriptor(),
+                                                     1U),
+                      "交错格式没有平面 1，越界被拒绝");
+                check(metalPool.value()
+                          ->textureFor(lease.value().descriptor(), 0U)
+                          .hasValue(),
+                      "平面 0 还在");
+            }
+        }
+    }
+
+    check(p010Comparisons == 1, "P010：逐位对照真的跑过一次");
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

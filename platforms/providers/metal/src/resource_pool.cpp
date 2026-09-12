@@ -1,6 +1,7 @@
 #include "pano/platforms/metal/resource_pool.hpp"
 
 #include <utility>
+#include <vector>
 
 namespace pano::platforms::metal {
 namespace {
@@ -20,6 +21,11 @@ constexpr std::size_t kPixelFormatRgba8UnormSrgb = 71U;
 constexpr std::size_t kPixelFormatBgra8Unorm = 80U;
 constexpr std::size_t kPixelFormatBgra8UnormSrgb = 81U;
 constexpr std::size_t kPixelFormatRg32Float = 105U;
+// 半平面的两个平面。Y 单通道 16 位归一化，CbCr 双通道——与
+// `kernels/p010_convert.cpp` 用的是同两个格式，那边的 MSL 按 `read(gid).r` 与
+// `.rg` 取，换格式不会报错，只会让色度读错。
+constexpr std::size_t kPixelFormatR16Unorm = 20U;
+constexpr std::size_t kPixelFormatRg16Unorm = 60U;
 
 Result<std::size_t> pixelFormatFor(const ImageDescriptor& descriptor) {
     if (descriptor.sample == SampleType::unorm8 &&
@@ -62,16 +68,62 @@ Result<std::size_t> pixelFormatFor(const ImageDescriptor& descriptor) {
         .with("descriptor", descriptor.describe());
 }
 
+// 字节数只有一处算法：`pano::imageByteSize`（Contracts）。这里曾经自己算一遍，
+// 而主机池、Metal 的分配器与计划编译器各算一遍——四份各自漂移的那天，表现出来的
+// 是行错位或一条不该出现的拒绝。
+//
+// **这里按 `sample` 算，不按 `bitsPerSample`。** 从前那一版用的是有效位深，于是
+// unorm16 容器里的 10 bit 样本被算成 1 字节（`10 / 8 == 1`）——只有交错格式走到
+// 过那条路，所以它一直没显形。
 std::uint64_t bytesFor(const ImageDescriptor& descriptor) {
-    const std::uint64_t channels =
-        descriptor.channels == ChannelOrder::r          ? 1U
-        : descriptor.channels == ChannelOrder::rg       ? 2U
-        : descriptor.channels == ChannelOrder::rgb      ? 3U
-                                                        : 4U;
-    const std::uint64_t bits =
-        descriptor.bitsPerSample == 0 ? 8U : descriptor.bitsPerSample;
-    return static_cast<std::uint64_t>(descriptor.width) * descriptor.height *
-        channels * (bits / 8U);
+    return imageByteSize(descriptor);
+}
+
+// 一张面在这个池里占哪几个平面。交错格式一个，半平面两个。
+Result<std::vector<TextureDescriptor>> planesFor(
+    const ImageDescriptor& descriptor, std::size_t usage,
+    std::size_t storageMode) {
+    std::vector<TextureDescriptor> planes;
+    if (descriptor.channels == ChannelOrder::yuv420SemiPlanar) {
+        // **这个池只装 10 bit 的半平面。** NV12（8 bit）那条出口在 Rockchip 上，
+        // Apple 的编码器收 P010——在这里顺手支持一个没有 kernel 会写的格式，
+        // 等于留一条从未被走过的路。
+        if (descriptor.sample != SampleType::unorm16 ||
+            descriptor.bitsPerSample != 10) {
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "Metal 池的半平面只装 10 bit（unorm16 容器）")
+                .with("descriptor", descriptor.describe());
+        }
+        // 色度是半宽半高的样本对。奇数尺寸没有唯一的取整方式，而各处取整不一致
+        // 的后果是最后一行或一列错位——那不会报错。
+        if (descriptor.width % 2U != 0U || descriptor.height % 2U != 0U) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "4:2:0 半平面的宽高都必须是偶数");
+        }
+        TextureDescriptor luma;
+        luma.width = descriptor.width;
+        luma.height = descriptor.height;
+        luma.pixelFormat = kPixelFormatR16Unorm;
+        luma.usage = usage;
+        luma.storageMode = storageMode;
+        TextureDescriptor chroma = luma;
+        chroma.width = descriptor.width / 2U;
+        chroma.height = descriptor.height / 2U;
+        chroma.pixelFormat = kPixelFormatRg16Unorm;
+        planes.push_back(luma);
+        planes.push_back(chroma);
+        return planes;
+    }
+    auto format = pixelFormatFor(descriptor);
+    if (!format) return std::move(format).error();
+    TextureDescriptor texture;
+    texture.width = descriptor.width;
+    texture.height = descriptor.height;
+    texture.pixelFormat = format.value();
+    texture.usage = usage;
+    texture.storageMode = storageMode;
+    planes.push_back(texture);
+    return planes;
 }
 
 }  // namespace
@@ -89,26 +141,36 @@ Result<std::shared_ptr<MetalResourcePool>> MetalResourcePool::create(
 MetalResourcePool::~MetalResourcePool() {
     std::lock_guard<std::mutex> guard(mutex_);
     for (auto& entry : blocks_) {
-        if (entry.second.object != nullptr) {
-            runtime_->send<void>(entry.second.object, "release");
+        for (void* object : entry.second.objects) {
+            if (object != nullptr) runtime_->send<void>(object, "release");
         }
     }
     blocks_.clear();
 }
 
 Result<ResourceDescriptor> MetalResourcePool::acquireTexture(
-    const TextureDescriptor& texture, std::uint64_t byteSize, Access access) {
+    std::span<const TextureDescriptor> planes, std::uint64_t byteSize,
+    Access access) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!alive_) {
         return makeError(domain::platform, ErrorCode::deviceLost,
                          "Metal 资源池已标记为丢失，不再分配");
     }
-    // 只复用**描述完全一致**的空闲纹理。更大的纹理不能当小纹理用——
+    if (planes.empty() || planes.size() > 2U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "一个分配只能挂一到两个平面");
+    }
+    // 只复用**每个平面的描述都完全一致**的空闲分配。更大的纹理不能当小纹理用——
     // 采样坐标会错。这与 `MetalResourceCache` 的规则一致，理由也一致。
     for (auto& entry : blocks_) {
         Block& block = entry.second;
         if (block.inUse || !block.isTexture) continue;
-        if (!(block.texture == texture)) continue;
+        if (block.planeCount != planes.size()) continue;
+        bool samePlanes = true;
+        for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+            if (!(block.textures[plane] == planes[plane])) samePlanes = false;
+        }
+        if (!samePlanes) continue;
         block.inUse = true;
         // 复用推进代次：旧租约的 matches() 因此为假。没有它，一个被回收
         // 并重新分配的 allocation 会让旧持有者读到别人的内容而不报错。
@@ -128,31 +190,41 @@ Result<ResourceDescriptor> MetalResourcePool::acquireTexture(
         return makeError(domain::platform, ErrorCode::notReady,
                          "取不到 MTLTextureDescriptor 类");
     }
-    void* handle = runtime_->send<void*>(
-        descriptorClass, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-        texture.pixelFormat, texture.width, texture.height,
-        static_cast<signed char>(0));
-    if (handle == nullptr) {
-        return makeError(domain::platform, ErrorCode::internalError,
-                         "构造 MTLTextureDescriptor 失败");
-    }
-    runtime_->send<void>(handle, "setUsage:", texture.usage);
-    runtime_->send<void>(handle, "setStorageMode:", texture.storageMode);
-    void* object = runtime_->send<void*>(device_, "newTextureWithDescriptor:",
-                                         handle);
-    if (object == nullptr) {
-        return makeError(domain::platform, ErrorCode::insufficientMemory,
-                         "创建 MTLTexture 失败");
-    }
-
-    const std::uint64_t id = nextAllocation_++;
     Block block;
-    block.object = object;
     block.isTexture = true;
-    block.texture = texture;
     block.byteSize = byteSize;
     block.generation = 1;
     block.inUse = true;
+    for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+        const TextureDescriptor& texture = planes[plane];
+        void* handle = runtime_->send<void*>(
+            descriptorClass,
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            texture.pixelFormat, texture.width, texture.height,
+            static_cast<signed char>(0));
+        if (handle == nullptr) {
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "构造 MTLTextureDescriptor 失败");
+        }
+        runtime_->send<void>(handle, "setUsage:", texture.usage);
+        runtime_->send<void>(handle, "setStorageMode:", texture.storageMode);
+        void* object = runtime_->send<void*>(device_,
+                                            "newTextureWithDescriptor:", handle);
+        if (object == nullptr) {
+            // 第二个平面失败时第一个已经建出来了。不释放它就是泄漏一张
+            // 全分辨率纹理，而那在逐帧的路径上会很快变成内存耗尽。
+            for (void* created : block.objects) {
+                if (created != nullptr) runtime_->send<void>(created, "release");
+            }
+            return makeError(domain::platform, ErrorCode::insufficientMemory,
+                             "创建 MTLTexture 失败");
+        }
+        block.objects[plane] = object;
+        block.textures[plane] = texture;
+        ++block.planeCount;
+    }
+
+    const std::uint64_t id = nextAllocation_++;
     blocks_.emplace(id, block);
 
     ResourceDescriptor resource;
@@ -199,7 +271,7 @@ Result<ResourceDescriptor> MetalResourcePool::acquireBufferBlock(
     }
     const std::uint64_t id = nextAllocation_++;
     Block block;
-    block.object = object;
+    block.objects[0] = object;
     block.isTexture = false;
     block.byteSize = byteSize;
     block.generation = 1;
@@ -221,18 +293,13 @@ Result<WritableLease> MetalResourcePool::acquireImage(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "图像描述非法，不能分配");
     }
-    auto format = pixelFormatFor(descriptor);
-    if (!format) return std::move(format).error();
+    auto planes = planesFor(descriptor,
+                            kTextureUsageShaderRead | kTextureUsageShaderWrite |
+                                kTextureUsageRenderTarget,
+                            kStorageModeShared);
+    if (!planes) return std::move(planes).error();
 
-    TextureDescriptor texture;
-    texture.width = descriptor.width;
-    texture.height = descriptor.height;
-    texture.pixelFormat = format.value();
-    texture.usage = kTextureUsageShaderRead | kTextureUsageShaderWrite |
-        kTextureUsageRenderTarget;
-    texture.storageMode = kStorageModeShared;
-
-    auto resource = acquireTexture(texture, bytesFor(descriptor),
+    auto resource = acquireTexture(planes.value(), bytesFor(descriptor),
                                    kTextureAccess);
     if (!resource) return std::move(resource).error();
     return WritableLease{resource.value(), shared_from_this()};
@@ -263,7 +330,39 @@ const MetalResourcePool::Block* MetalResourcePool::find(
     return &found->second;
 }
 
-Result<void*> MetalResourcePool::textureFor(
+Result<void*> MetalResourcePool::textureFor(const ResourceDescriptor& resource,
+                                           std::size_t plane) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const Block* block = find(resource);
+    if (block == nullptr || !block->isTexture) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Metal 池里没有这张纹理（或代次已过期）");
+    }
+    if (plane >= block->planeCount) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "这个分配没有这个平面")
+            .with("plane", std::to_string(plane))
+            .with("planeCount", std::to_string(block->planeCount));
+    }
+    return block->objects[plane];
+}
+
+Result<TextureDescriptor> MetalResourcePool::planeDescriptorFor(
+    const ResourceDescriptor& resource, std::size_t plane) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const Block* block = find(resource);
+    if (block == nullptr || !block->isTexture) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Metal 池里没有这张纹理（或代次已过期）");
+    }
+    if (plane >= block->planeCount) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "这个分配没有这个平面");
+    }
+    return block->textures[plane];
+}
+
+Result<std::size_t> MetalResourcePool::planeCountFor(
     const ResourceDescriptor& resource) const {
     std::lock_guard<std::mutex> guard(mutex_);
     const Block* block = find(resource);
@@ -271,7 +370,7 @@ Result<void*> MetalResourcePool::textureFor(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Metal 池里没有这张纹理（或代次已过期）");
     }
-    return block->object;
+    return block->planeCount;
 }
 
 Result<void*> MetalResourcePool::bufferFor(
@@ -282,7 +381,7 @@ Result<void*> MetalResourcePool::bufferFor(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Metal 池里没有这块缓冲（或代次已过期）");
     }
-    return block->object;
+    return block->objects[0];
 }
 
 Result<std::uint8_t*> MetalResourcePool::bufferContents(

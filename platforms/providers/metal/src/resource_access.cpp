@@ -46,6 +46,40 @@ std::size_t bytesPerPixelOf(const ImageDescriptor& descriptor) {
     return channels * (bits / 8U);
 }
 
+// 一张面在 Metal 域上占几个平面。半平面两个，其余一个。
+std::size_t planeCountOf(const ImageDescriptor& descriptor) noexcept {
+    return descriptor.channels == ChannelOrder::yuv420SemiPlanar ? 2U : 1U;
+}
+
+// 某个平面那张**纹理**的尺寸与行字节数。
+//
+// 注意与 `MappedImageView::Plane` 的宽度不是一回事：那边色度平面报的是**亮度宽**
+// （一行是 W/2 个样本对，报 W/2 会让按 `width × bytesPerPixel` 算行长的调用方少算
+// 一半）。这里要的是纹理的真实宽度，因为 `getBytes:fromRegion:` 按纹素算。
+struct PlaneGeometry {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::size_t rowBytes = 0;
+};
+
+PlaneGeometry planeGeometryOf(const ImageDescriptor& descriptor,
+                              std::size_t plane) noexcept {
+    if (descriptor.channels != ChannelOrder::yuv420SemiPlanar) {
+        return {descriptor.width, descriptor.height,
+                static_cast<std::size_t>(descriptor.width) *
+                    bytesPerPixelOf(descriptor)};
+    }
+    const std::size_t sampleBytes =
+        descriptor.sample == SampleType::unorm16 ? 2U : 1U;
+    if (plane == 0U) {
+        return {descriptor.width, descriptor.height,
+                static_cast<std::size_t>(descriptor.width) * sampleBytes};
+    }
+    // 色度：半宽半高，两个分量——一行的字节数与亮度相同。
+    return {descriptor.width / 2U, descriptor.height / 2U,
+            static_cast<std::size_t>(descriptor.width) * sampleBytes};
+}
+
 }  // namespace
 
 Result<std::unique_ptr<MappedImageView>> MetalResourceAccess::mapRead(
@@ -137,26 +171,40 @@ Result<ResourceLease> MetalResourceAccess::copyToHost(
         return std::move(ready).error();
     }
 
-    auto texture = pool_->textureFor(source.lease().descriptor());
-    if (!texture) return std::move(texture).error();
-
     // 目标在主机域，本对象解析不了它——交给主机侧的 access。
     auto target = hostAccess_->mapOutput(destination, descriptor);
     if (!target) return std::move(target).error();
-    auto plane = target.value()->plane(0U);
-    if (!plane) return std::move(plane).error();
 
-    const std::size_t rowBytes =
-        static_cast<std::size_t>(descriptor.width) * bytesPerPixelOf(descriptor);
-    const MtlRegion region{{0U, 0U, 0U},
-                           {descriptor.width, descriptor.height, 1U}};
-    pool_->runtimeForTransfer().send<void>(
-        texture.value(), "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
-        plane.value().data, plane.value().rowStride, region,
-        static_cast<std::size_t>(0));
+    // **逐平面读回。** 半平面（P010）在这个域上是两张纹理，见
+    // `resource_pool.hpp` 的抬头；只读平面 0 会让色度整段是未初始化内存，
+    // 而那不报错——成片上是一片洋红。
+    const std::size_t planes = planeCountOf(descriptor);
+    if (target.value()->planeCount() < planes) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "主机侧的目标平面数少于源")
+            .with("source", std::to_string(planes))
+            .with("destination", std::to_string(target.value()->planeCount()));
+    }
+    for (std::size_t index = 0; index < planes; ++index) {
+        auto texture = pool_->textureFor(source.lease().descriptor(), index);
+        if (!texture) return std::move(texture).error();
+        auto plane = target.value()->plane(index);
+        if (!plane) return std::move(plane).error();
+        const PlaneGeometry geometry = planeGeometryOf(descriptor, index);
+        if (geometry.rowBytes > plane.value().rowStride) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "主机侧的行跨度装不下这个平面的一行");
+        }
+        const MtlRegion region{{0U, 0U, 0U},
+                               {geometry.width, geometry.height, 1U}};
+        pool_->runtimeForTransfer().send<void>(
+            texture.value(), "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            plane.value().data, plane.value().rowStride, region,
+            static_cast<std::size_t>(0));
+        ++transfers_;
+        bytes_ += static_cast<std::uint64_t>(geometry.rowBytes) * geometry.height;
+    }
 
-    ++transfers_;
-    bytes_ += static_cast<std::uint64_t>(rowBytes) * descriptor.height;
     target.value().reset();
     return std::move(destination).publish(Completion{});
 }
@@ -210,21 +258,34 @@ Status MetalResourceAccess::uploadFromHost(const ImageSurface& source,
     }
     auto view = hostAccess_->mapRead(source);
     if (!view) return std::move(view).error();
-    auto plane = view.value()->plane(0U);
-    if (!plane) return std::move(plane).error();
-    auto texture = pool_->textureFor(destination.descriptor());
-    if (!texture) return std::move(texture).error();
 
-    const MtlRegion region{{0U, 0U, 0U},
-                           {descriptor.width, descriptor.height, 1U}};
-    pool_->runtimeForTransfer().send<void>(
-        texture.value(), "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
-        region, static_cast<std::size_t>(0), plane.value().data,
-        plane.value().rowStride);
-
-    ++transfers_;
-    bytes_ += static_cast<std::uint64_t>(descriptor.width) *
-        bytesPerPixelOf(descriptor) * descriptor.height;
+    // 与 `copyToHost` 对称：半平面要逐平面上传。
+    const std::size_t planes = planeCountOf(descriptor);
+    if (view.value()->planeCount() < planes) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "主机侧的源平面数少于目标")
+            .with("destination", std::to_string(planes))
+            .with("source", std::to_string(view.value()->planeCount()));
+    }
+    for (std::size_t index = 0; index < planes; ++index) {
+        auto plane = view.value()->plane(index);
+        if (!plane) return std::move(plane).error();
+        auto texture = pool_->textureFor(destination.descriptor(), index);
+        if (!texture) return std::move(texture).error();
+        const PlaneGeometry geometry = planeGeometryOf(descriptor, index);
+        if (geometry.rowBytes > plane.value().rowStride) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "主机侧的行跨度装不下这个平面的一行");
+        }
+        const MtlRegion region{{0U, 0U, 0U},
+                               {geometry.width, geometry.height, 1U}};
+        pool_->runtimeForTransfer().send<void>(
+            texture.value(), "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+            region, static_cast<std::size_t>(0), plane.value().data,
+            plane.value().rowStride);
+        ++transfers_;
+        bytes_ += static_cast<std::uint64_t>(geometry.rowBytes) * geometry.height;
+    }
     return success();
 }
 

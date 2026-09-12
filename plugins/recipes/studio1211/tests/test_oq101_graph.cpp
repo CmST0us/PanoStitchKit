@@ -406,6 +406,40 @@ int main() {
             check(positionalDefault.value().stages.back().stage ==
                       recipe::kOq101CylinderStage,
                   "位置参数那条仍然以 Cylinder 结束");
+
+            // ---- 柱面的画布 ----
+            //
+            // **带全局旋转时柱面渲在它自己的分辨率上**（3840×2160），由旋转那一步
+            // 放大到输出；关掉旋转时没有人再放大，只能直接渲在输出尺寸上。
+            //
+            // 这一条要断言，因为它曾经**分析上被排除过**："柱面按归一化坐标采样、
+            // 旋转按 aspect 修正，所以两者几何等价，差别只有分辨率"。几何是等价的，
+            // 采样不是：渲在输出尺寸上的柱面比产品那条多一倍采样、少一次双线性
+            // 放大，成片因此更清晰——真素材上十帧一律 `mse_y ≈ 300`（37 dB），
+            // 改回产品那个分辨率之后第 0 帧 13.8（50.1 dB）。
+            const pano::StageRequirement& rotatedCylinder =
+                structured.value().stages[structured.value().stages.size() - 2U];
+            check(rotatedCylinder.stage == recipe::kOq101CylinderStage,
+                  "带旋转那条的倒数第二步是 Cylinder");
+            check(rotatedCylinder.output.width == configuration.cylinderWidth &&
+                      rotatedCylinder.output.height ==
+                          configuration.cylinderHeight,
+                  "带旋转时柱面渲在柱面自己的分辨率上");
+            // 非空性守卫：柱面的分辨率与输出的分辨率必须**真的不同**，否则上面
+            // 那一条与"渲在输出尺寸上"无法区分。
+            check(configuration.cylinderWidth != configuration.outputWidth ||
+                      configuration.cylinderHeight != configuration.outputHeight,
+                  "夹具里柱面分辨率与输出分辨率不同（否则上一条是平凡的）");
+            check(positionalDefault.value().stages.back().output.width ==
+                          configuration.outputWidth &&
+                      positionalDefault.value().stages.back().output.height ==
+                          configuration.outputHeight,
+                  "关掉旋转时柱面直接渲在输出尺寸上");
+            check(structured.value().stages.back().output.width ==
+                          configuration.outputWidth &&
+                      structured.value().stages.back().output.height ==
+                          configuration.outputHeight,
+                  "旋转那一步交出的是全景尺寸");
         }
     }
 
