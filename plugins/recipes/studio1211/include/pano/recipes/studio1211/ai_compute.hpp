@@ -34,6 +34,7 @@
 
 #include "pano/contracts/interop.hpp"
 #include "pano/contracts/media.hpp"
+#include "pano/recipes/studio1211/ai_compensation.hpp"
 #include "pano/recipes/studio1211/ai_flow.hpp"
 #include "pano/recipes/studio1211/ai_stitch.hpp"
 
@@ -59,13 +60,27 @@ struct AiComposeKernelParameters {
     // 为 0 时不做时序滤波，两张 motion 图也不会被读。
     std::uint32_t useTemporal = 1;
     float seamInnerRatio = 0.1F;
+    // 走产品那条逐列 CPST 补偿。0/1，别的值拒绝。
+    //
+    // 为 1 时这一步多做一件事：**一次补偿分析**，它的参数那一半用在融合里，
+    // 七张表那一半交给柱面那一步（`CompensationTableExchange`）。为 0 时融合是
+    // 不带补偿的纯接缝混合——那是没有颜色调整的那条链，不是"省一步"。
+    // **帧号不在这里。** 七张表按整个 `FrameID` 交接，而那由 ai.compose 的绑定
+    // 在 `expect()` 里声明——参数块里塞一个 64 位序号只能表达身份的三分之一，
+    // seek 之后的第 5 帧与上一段的第 5 帧会看起来是同一帧。
+    std::uint32_t columnCompensation = 0;
 };
 
 class Studio1211AiCompute : public ComputeProviding {
 public:
-    Studio1211AiCompute(std::shared_ptr<ResourceAccess> access,
-                        ResourceDomainID domain)
-        : access_(std::move(access)), domain_(domain) {}
+    // `useLsc` 只改边缘补偿求解器的一个开关（参考实现每帧传的 `use_lsc`），
+    // 在一个片段里不变，所以它在这里而不是在每帧参数里。
+    explicit Studio1211AiCompute(std::shared_ptr<ResourceAccess> access,
+                                 ResourceDomainID domain, bool useLsc = false)
+        : access_(std::move(access)),
+          domain_(domain),
+          compensation_(useLsc),
+          tables_(std::make_shared<CompensationTableExchange>()) {}
 
     bool supports(const ComputeRequest& request) const override;
     // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。
@@ -77,6 +92,16 @@ public:
         std::span<WritableLease> outputs) override;
 
     std::size_t dispatchCount() const noexcept { return dispatches_; }
+    // 本帧七张表的交接口。**这个实例自己的那一份**——它每会话一个，所以宿主必须
+    // 从会话自己的那个实例上取，交给同一个会话的 `Oq101BindingResources`。
+    // 两个会话共用一份会让一条流拿到另一条流的表，而那不会报错。
+    const std::shared_ptr<CompensationTableExchange>& compensationTables()
+        const noexcept {
+        return tables_;
+    }
+    std::size_t compensationFrameCount() const noexcept {
+        return compensation_.frameCount();
+    }
     // seek 或几何变化之后必须调用：时序历史与接缝的帧间约束都属于上一段。
     void reset();
 
@@ -95,6 +120,8 @@ private:
 
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
+    AiCompensationSession compensation_;
+    std::shared_ptr<CompensationTableExchange> tables_;
     AiTemporalState temporal_;
     DynamicSeamFinder seamFinder_;
     std::size_t dispatches_ = 0;

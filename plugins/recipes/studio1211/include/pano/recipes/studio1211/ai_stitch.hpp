@@ -23,11 +23,13 @@
 // 这里照样不提供——加一个"沿用上次边界"的开关等于发明产品没有的行为。
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "pano/core/result.hpp"
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/platforms/host/seam_blend.hpp"
+#include "pano/recipes/studio1211/ai_compensation.hpp"
 #include "pano/recipes/studio1211/ai_flow.hpp"
 #include "pano/recipes/studio1211/dynamic_seam.hpp"
 #include "pano/recipes/studio1211/exposure_field.hpp"
@@ -82,12 +84,31 @@ struct AiFlowStitchOptions {
     bool compensate = false;
     ExposurePipelineOptions exposure;
 
+    // 产品 OQ101 那条路的补偿：逐列 CPST + 边缘，**在融合循环里**做，不是先
+    // 校正两张图再融合。给了它就走那一条（参考实现
+    // `DjiAiOverlapStitcher::process` → `processAndBlend`）：
+    //
+    //   对齐 warp → 覆盖扫描（阈值 0.99）→ 一次补偿分析 → 补偿融合
+    //
+    // 分析要的是**对齐 warp 之后、未校正的**那一对，而那一对只在本函数内部存在
+    // ——所以这里收的是一个口，不是一份算好的参数。
+    //
+    // 它与上面那条曝光增益是**两条互斥的路**：同时给会让同一帧被补两次，而那
+    // 不会报错，只会让重叠带整体偏暗。两个都给时如实拒绝。
+    AiCompensationAnalyzing* columnCompensation = nullptr;
+    // 参考实现的 device_type：OQ101 传 2（`keepTranslucent`）。
+    platforms::host::CompensationDevice compensationDevice =
+        platforms::host::CompensationDevice::keepTranslucent;
+
     // NNColor 那条路由跳过普通补偿，但仍按"已补偿"用 0.99 阈值。只供上层分派。
     bool compensatedCoverageWithoutExposureGains = false;
 };
 
 struct AiFlowSeamStitchResult {
     platforms::host::ImageBuffer seam;
+    // 走了 CPST 那条路时，本帧那一次分析的**两个**产物都在这里：融合已经用掉了
+    // 参数那一半，七张表要交给柱面那一步。没走那条路时是空的。
+    std::optional<AiCompensationFrame> compensation;
     // 光流与下面两项来自 core 域；边界与路径已平移到最终 seam 的坐标系。
     AiFlowResult flow;
     platforms::host::WarpedMaskBoundaries boundaries;

@@ -27,6 +27,8 @@
 #include <memory>
 #include <vector>
 
+#include "pano/platform/upload.hpp"
+#include "pano/recipes/studio1211/ai_compensation.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
@@ -70,7 +72,23 @@ struct Oq101BindingResources {
 
     // colorAdjust 那条分支的七张逐列补偿表。**按那个顺序**——它是 kernel 的
     // 契约，换一换不会报错，只会让补偿加到别的通道上。
+    //
+    // **两条来路，互斥。** 给了 `compensationExchange` 时这七张由柱面那一步每帧
+    // 自己装（分析结果来自 ai.compose 那一步的同一次分析，见
+    // `ai_compensation.hpp`），这个字段留空；没给交接口时才用这里写死的七张——
+    // 那是用例与单帧诊断的入口，产品路径上表是**每帧都变**的。
     std::vector<ImageSurface> compensationTables;
+
+    // 本帧七张表的交接口，以及把它们送进柱面那一步所在域的上传口。
+    //
+    // 两个必须**成对**给：有交接口没上传口就装不出面，有上传口没交接口就没有
+    // 数据。只给一个时 `valid()` 拒绝——那两种都不是"少一个便利字段"，而是
+    // 每帧的颜色补偿整段失效，且不报错。
+    //
+    // 交接口必须是**这个会话自己的** `Studio1211AiCompute` 那一份，见
+    // `Studio1211AiCompute::compensationTables()`。
+    std::shared_ptr<CompensationTableExchange> compensationExchange;
+    std::shared_ptr<const DomainUploader> compensationUploader;
 
     bool valid() const noexcept;
 };

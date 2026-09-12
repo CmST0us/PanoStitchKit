@@ -141,6 +141,12 @@ bool Studio1211AiCompute::supports(const ComputeRequest& request) const {
 void Studio1211AiCompute::reset() {
     temporal_.reset();
     seamFinder_.resetTemporalState();
+    // 补偿那两条历史与时序滤波是同一件事的两半：seek 之后只清其中一半会让这一帧
+    // 的接缝用新的流场、旧的增益。
+    compensation_.reset();
+    // 还没被取走的那一份属于上一段。留着它会让 seek 之后的第一帧拿到旧的表——
+    // 帧号守卫大概能拦住（新旧帧号不同），但"大概"不是守卫。
+    tables_->clear();
 }
 
 Result<std::vector<ResourceLease>> Studio1211AiCompute::submit(
@@ -258,7 +264,8 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     if (!isBoolean(params.applyProductFilter) ||
         !isBoolean(params.applyWrapEdgeProcess) ||
         !isBoolean(params.filterVerticalAlphaEdges) ||
-        !isBoolean(params.useTemporal)) {
+        !isBoolean(params.useTemporal) ||
+        !isBoolean(params.columnCompensation)) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "参数块里的开关只能是 0 或 1");
     }
@@ -372,10 +379,30 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     stitchOptions.temporalState =
         params.useTemporal != 0U ? &temporal_ : nullptr;
     stitchOptions.seamFinder = &seamFinder_;
+    if (params.columnCompensation != 0U) {
+        // 产品那条路：融合在补偿之后、用同一次分析的参数。见
+        // `ai_compensation.hpp` 的抬头。
+        stitchOptions.columnCompensation = &compensation_;
+    }
     auto stitched = stitchAiFlowSeamsWithFlow(
         upperRgba.value().span(), lowerRgba.value().span(),
         std::move(flow).value(), stitchOptions);
     if (!stitched) return std::move(stitched).error();
+    if (params.columnCompensation != 0U) {
+        if (!stitched.value().compensation) {
+            // 走到这里说明编排那一侧的分支条件与这里不一致。它不是可预期的运行
+            // 状况，所以是 internalError 而不是 invalidArgument。
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "要求逐列补偿，但编排没有交出本帧的分析结果");
+        }
+        // 七张表交给柱面那一步。三步守卫都在 `CompensationTableExchange` 里，
+        // 理由写在它的抬头。绑定没有声明本帧时它如实拒绝。
+        if (Status ok = tables_->publish(
+                std::move(stitched.value().compensation->tables));
+            !ok) {
+            return std::move(ok).error();
+        }
+    }
 
     // 置换与写出**合成一遍**：之前是先换出一块自有缓冲、再拷进输出面。
     auto lease = platforms::host::publishReordered(*access_, std::move(outputs[0]),

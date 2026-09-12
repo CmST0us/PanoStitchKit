@@ -181,4 +181,22 @@ Result<AiCompensationFrame> AiCompensationDriver::analyze(
     return out;
 }
 
+Result<AiCompensationFrame> AiCompensationSession::analyze(
+    const platforms::host::ImageSpan& first,
+    const platforms::host::ImageSpan& second) {
+    if (!driver_) {
+        auto created = AiCompensationDriver::create(
+            first.descriptor.width, first.descriptor.height, useLsc_,
+            precedingOverlap_);
+        if (!created) return std::move(created).error();
+        driver_.emplace(std::move(created).value());
+    }
+    // 尺寸变了由驱动自己拒绝（它比这里多一条：两路必须同尺寸同格式）。
+    return driver_->analyze(first, second);
+}
+
+void AiCompensationSession::reset() {
+    if (driver_) driver_->reset();
+}
+
 }  // namespace pano::recipes::studio1211
