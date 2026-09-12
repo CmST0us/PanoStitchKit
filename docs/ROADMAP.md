@@ -3385,6 +3385,93 @@ strided 回读，全都是同一段。所以机制收成一份通用的 Core ML 
 3840/6000/7680 两张表交出去，解析读的是同一份表。`postGeometries()` 同理给出
 PostProcesser 的三套几何——那三个宽度与高精度的三个全景宽度一致，不是巧合。
 
+### 2026-09-12 六复核：那份清单里的"设计不符合预期"，逐条
+
+做完之后回头看，这几条里有一条是**真正的根因**，它一直藏在"只有主机域有真实
+实现"背后。
+
+**一、`ResourceInterop` 只有替身实现（已补）。** `platforms/interop/negotiator`
+是第一个真实实现，四个域的 adapter（host / dmabuf / gles / metal）各自回答自己
+能导出/导入什么。板子上 `dmabuf→gles` 是 `nativeShare`——那条零拷贝边是真的；
+macOS 上 GLES 不可用，同一条边如实 `unsupported`。
+
+**二、有状态的 provider 与 `ProviderRegistry` 共用实例（已修）。** 注册表发的是
+`shared_ptr`，而 AI 合成、传统链、HighPrecision 都带跨帧状态。此前拦着这件事的
+只有那三个头文件里的一行注释，而 `PreparedComposition` 能从同一份注册表造任意
+多个会话。现在实现自己能说出 `requiresPerSessionInstance()`，`add()` 拒绝这样的
+实例，`instantiateForSession()` 给每个会话现造一份。
+
+**三、执行器只有一个分配器——这是根因（已修）。**
+
+`StageExecutor` 从**一份** `DeviceResourceServices` 里取每个 stage 的输出面，于是
+所有输出都来自同一个资源域。一个 Metal 或 GLES 的 stage 因此拿到的是主机内存的
+租约，而 GPU provider 对那样的租约只能拒绝——**新链上根本不存在能跑的 GPU 路径**。
+
+它一直看不出来，因为在此之前唯一有 `ResourceAllocator` 实现的域就是主机域：
+单设备的计划里"按设备取分配器"与"只有一个分配器"完全等价。`MetalDeviceServices`
+与 `GlesDeviceServices` 一落地，这条就立刻现形。
+
+顺带露出两件小事：执行器无条件要求 `hostMappable`（GPU 纹理给不了这一位），
+以及 `HostAllocator::allocateImage` 直接 `(void)access`——**这个接口参数从来没有
+被任何实现看过一眼**。
+
+**四、`StageRequirement` 表达不了逐输出的描述符（不改，记账）。**
+
+`ComputeRequest::outputCount` 的抬头自己定了改的门槛：「已知的两个多输出 kernel
+里，几张输出的描述符完全相同；真出现异构输出时再按那时的证据改」。今天仍然没有
+一个 kernel 的多张输出彼此不同——prepare 与 motion 的尺寸不同，但那是**两步**，
+不是一步的两种输出。改成逐输出的描述符要动 37 个文件、104 处，而换来的是一个
+还没有消费者的表达力。按它自己定的门槛：不改。代价是多一个 stage 边界，而那是
+看得见的。
+
+**五、`InferenceProviding` 没有张量/缓冲通道（未做，与十条同源）。** HighPrecision
+的 warp→blend 之间传的是没有 `ImageDescriptor` 能表达的张量，于是那份中间状态只能
+藏在 provider 内部，顺序也只能在内部检查。这两条（五与十）是同一个根因，要一起
+修：给 `InferenceProviding` 加缓冲进出，让中间张量走租约。
+
+**六、`studio1211.cylinder`（colorAdjust=0）只有 host 后端（部分补）。**
+GLES 后端补上了 **CPST 那个变体**，于是板子上的最后一步不再掉回 CPU。
+colorAdjust=0 那条分支在两个 GPU 后端上都**没有对应实现**——DJI 的着色器总是应用
+CPST。两个后端都如实拒绝它，而用例显式断言这条"故意的不同"：有人把它"修成一致"
+（凑一组中性因子）时必须有东西会红。
+
+**七、AI 四步只有 host 实现（未做）。** 板子上 legacy 走 GLES。这一条要的是
+`Studio1211GlesCompute` 再接三个 kernel，形状与柱面那次相同（把已经在设备上的
+资源直接绑上去），但 AI 的三个 kernel 在 GLES 侧连平台层的着色器都还没有。
+
+**八、执行器按约定跳过编解码 stage（已修）。** `dispatchCount()` 比计划少，可能
+是设计（那两种由会话驱动）也可能是缺陷（漏了一步），而只有一个数字时两者分不开。
+`executableStageCount()` 把设计那一半说出来，`run()` 成功返回前核对这一条。
+
+**九、Apple 的行并行没有嵌套内联那道闸（已修）。** Linux 那条路由
+`HostWorkerPool` 的 thread_local 标记拦住，Apple 走 `dispatch_apply` 的那条没有，
+于是同一段嵌套代码会被超订成 N×N。数值不变、只有吞吐变，而且只在一个平台上变
+——最难发现的那种形态。
+
+**十一、`textureScale` 在三个后端上不一致（已修）。** host 拒 `!= 1`，Metal 接。
+而计划编译**看不到参数字节**：选谁全凭注册顺序，于是同一份请求在两台机器上的
+结果不同。现在配方层的三个后端都只接 1；平台层的 kernel 仍然保留这个参数，那是
+它自己的契约（GPU 着色器里真有这条缩放）。
+
+**十二、没有 provider 填 `NativeLayoutToken`（未做）。** AFBC 是唯一真正非线性的
+布局，它还没有流经 `ResourceLease`。协商方已经按布局做判断（`canImport` 会看它），
+所以这一条现在是"有接口、没有生产者"，而不是"没接口"。
+
+### 2026-09-12 六复核：清单里"必须解决"的两条数值决定
+
+**D-6（RGA 的 YUV→RGB 按 BT.601）**：数值决定仍然悬着，但它旁边有一个不需要等
+决定的洞已经修了——目的描述可以声明 `matrix = bt709`，而 `supports()` 从来不看
+这一项，于是这条路会**接受**那份声明然后交出 BT.601 的像素。现在
+`ColorSpec::Matrix` 有了 `bt601`（契约此前表达不了硬件真的在做的事），
+`rgaActualMatrix()` / `rgaMatrixAgrees()` 是请求的纯函数，`supports()` 据此拒绝
+不相符的声明。D-6 真落地时要改的是这一个函数加 `rga_im2d.cpp` 里那两行。
+
+**D-7（RK3588 上的 .rknn 与原模型不相关）**：判据已经齐了（Core ML 跑转换前的
+模型，与 CPU 复刻相关 1.0000，所以嫌疑全在转换或它在 RK3588 上的执行）。剩下的
+是重做一次转换并用真实素材验证——那需要一次立项，不是重构的一部分。契约测试里
+的 D-7 tripwire（`agreement < 0.9`）钉住的是**当前的实际行为**：转换修好的那一刻
+它会失败，逼这件事被看见。
+
 ---
 
 ## 8. 一句话总结
