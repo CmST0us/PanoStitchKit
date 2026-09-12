@@ -15,8 +15,23 @@ from onnx import TensorProto, helper, numpy_helper
 from ordinary_mil import load
 
 
-def build(resources, output):
+def build(resources, output, stop_at=None):
+    """Export the graph, optionally truncated at ``stop_at``.
+
+    ``stop_at`` exists for the D-7 investigation. The four ``Resize`` ops that
+    RKNN silently places on CPU are **not** trailing operations: each of their
+    outputs feeds both a convolution and a residual ``add`` (verified on the MIL
+    graph). So "cut the four Resizes out of the model" means splitting it into
+    five sub-models with four NPU round trips, not amputating a tail. Truncating
+    before the first Resize lets us ask the prior question instead: does the
+    Resize-free prefix convert faithfully at all?
+    """
     constants, source = load(resources)
+    if stop_at is not None:
+        names = [node["name"] for node in source]
+        if stop_at not in names:
+            raise ValueError("No such node: " + stop_at)
+        source = source[:names.index(stop_at) + 1]
     nodes, initializers, values = [], {}, []
 
     def tensor(name):
@@ -72,11 +87,22 @@ def build(resources, output):
         if name not in ("out0", "out1"):
             values.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, node["shape"]))
 
+    if stop_at is None:
+        outputs = [helper.make_tensor_value_info(name, TensorProto.FLOAT,
+                                                 [1, 2, 48, 480])
+                   for name in ("out0", "out1")]
+    else:
+        # The truncated graph has exactly one output: the node we stopped at.
+        # Its value_info was already emitted above, so drop it from there —
+        # a name may not be both an output and a value_info entry.
+        shape = source[-1]["shape"]
+        values = [v for v in values if v.name != stop_at]
+        outputs = [helper.make_tensor_value_info(stop_at, TensorProto.FLOAT,
+                                                 list(shape))]
     graph = helper.make_graph(nodes, "ordinary_1_2_11_native_float",
         [helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 3, 96, 960])
          for name in ("in0", "in1")],
-        [helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 2, 48, 480])
-         for name in ("out0", "out1")],
+        outputs,
         list(initializers.values()), value_info=values)
     model = helper.make_model(graph, producer_name="PanoStitchKit",
                               opset_imports=[helper.make_opsetid("", 13)])
@@ -96,7 +122,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("resources", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--stop-at", default=None,
+                        help="Truncate the graph after this node; the node "
+                             "becomes the single output. For the D-7 "
+                             "investigation only — never for a shipped model.")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Output already exists")
-    build(args.resources, args.output)
+    build(args.resources, args.output, args.stop_at)
