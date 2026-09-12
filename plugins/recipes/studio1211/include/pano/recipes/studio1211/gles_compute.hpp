@@ -27,6 +27,18 @@
 // 的**：复制一个已知错误会让后面的修复更难，而端到端逐字节对拍现在钉的还是旧
 // 入口，不受影响。CLI 切过来的那一刻就是 D-5 的修复点。
 //
+// ## 交出去的面是**行序倒置**的（D-8）
+//
+// GL 的 framebuffer 首行在底部，所以光栅化写出的纹理是自下而上的。便利入口
+// （`kernels::panoRect()` / `kernels::cylinder()`）在读回时翻转，而这条路交出去
+// 的是**纹理本身**——`GlesResourceAccess::copyToHost` 逐行照读，不翻。
+//
+// 于是同一个 `ImageSurface` 在这里是自下而上的，而在 host / Metal / 上传出来的
+// GLES 纹理上是自上而下的，`ImageDescriptor` 里又没有表达行序的字段。这件事按
+// D-8 单独立项（统一的做法是让光栅化就写成自上而下），眼下由
+// `recipe.studio1211.gles_cylinder` 钉住实际行为。**接手这里输出的消费者必须知道
+// 这一条。**
+//
 // ## 所有输入都必须已经在 GLES 域上
 //
 // 这个 adapter 不做跨域搬运。跨域要由 `ResourceInterop` 协商出一条边、由计划

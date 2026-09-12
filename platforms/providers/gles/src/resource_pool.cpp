@@ -73,6 +73,7 @@ Result<std::shared_ptr<GlesResourcePool>> GlesResourcePool::create(
     // 不代表每个符号都解析到了，缺一个的后果是解引用空指针。
     if (api.glGenTextures == nullptr || api.glDeleteTextures == nullptr ||
         api.glBindTexture == nullptr || api.glTexStorage2D == nullptr ||
+        api.glTexParameteri == nullptr ||
         api.glGenBuffers == nullptr || api.glDeleteBuffers == nullptr ||
         api.glBindBuffer == nullptr || api.glBufferData == nullptr ||
         api.glGetError == nullptr) {
@@ -145,6 +146,23 @@ Result<WritableLease> GlesResourcePool::acquireImage(
     api_->glTexStorage2D(kGlTexture2d, 1, format.value(),
                          static_cast<GlSizei>(descriptor.width),
                          static_cast<GlSizei>(descriptor.height));
+    // **必须显式设采样状态。**
+    //
+    // 不设的话拿到的是 GL 的默认：min filter 是 `NEAREST_MIPMAP_LINEAR`、wrap 是
+    // `REPEAT`。而这些 kernel 采样用的是归一化 UV，复刻的是 Metal 那侧的
+    // **线性 + clamp_to_edge** 采样器（`kernels/cylinder.cpp` 的抬头逐字写着这
+    // 一条）。默认值的后果有两层，都不报错：
+    //
+    //   * 缩小时按 nearest 取点，warp 之后整片都差一点；
+    //   * 边缘按 REPEAT 绕回去，全景接缝处采到另一端的像素。
+    //
+    // `GlesResourceCache` 那边一直是这么设的，池这边漏了——于是同一张图经缓存
+    // 上传与经池分配采出来的结果不同，而两条路的输出从来没有互比过（板子上实测
+    // 32768 个半字里有 22526 个不同，其中行序占一部分，采样状态占另一部分）。
+    api_->glTexParameteri(kGlTexture2d, kGlTextureMinFilter, kGlLinear);
+    api_->glTexParameteri(kGlTexture2d, kGlTextureMagFilter, kGlLinear);
+    api_->glTexParameteri(kGlTexture2d, kGlTextureWrapS, kGlClampToEdge);
+    api_->glTexParameteri(kGlTexture2d, kGlTextureWrapT, kGlClampToEdge);
     api_->glBindTexture(kGlTexture2d, 0);
     if (const GlEnum error = api_->glGetError(); error != kGlNoError) {
         api_->glDeleteTextures(1, &object);
