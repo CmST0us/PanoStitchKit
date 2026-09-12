@@ -116,6 +116,74 @@ Result<FlowBuffer> resizeFlow(FlowSpan flow, std::size_t width,
     return out;
 }
 
+Result<FlowBuffer> resizeFlowAlignCorners(FlowSpan flow, std::size_t width,
+                                          std::size_t height) {
+    if (Status status = flow.validate(); !status) return std::move(status).error();
+    if (width == 0 || height == 0 || width > kMaximumSide ||
+        height > kMaximumSide || flow.width > kMaximumSide ||
+        flow.height > kMaximumSide) {
+        return invalid("align_corners 重采样的尺寸无效");
+    }
+    // 非有限输入会在双线性里传播成整片 NaN，之后分不清源头。与 `resizeFlow`
+    // 同一条理由。
+    for (std::size_t y = 0; y < flow.height; ++y) {
+        for (std::size_t index = 0; index < flow.width * 2; ++index) {
+            if (!std::isfinite(flow.row(y)[index])) {
+                return invalid("align_corners 重采样的输入含非有限值");
+            }
+        }
+    }
+
+    FlowBuffer out;
+    out.width = width;
+    out.height = height;
+    out.rowStride = width * 2;
+    out.values.resize(width * height * 2);
+
+    // `x_in = x_out * (W_in - 1) / (W_out - 1)`。**除数是 W_out - 1，不是 W_out**
+    // ——这一项就是 align_corners 与 half_pixel 的全部差别。W_out == 1 时 ONNX
+    // 规定源位置取 0。
+    const auto ratio = [](std::size_t inSize, std::size_t outSize) -> double {
+        // **这条守卫是载重的。** 没有它，`outSize == 1` 会除以零得到 inf，
+        // 而 `0 * inf` 是 NaN——输出那唯一一个样本会变成 NaN。
+        // （把它改成返回 `inSize - 1` 反而不可观测：唯一的输出下标是 0，
+        // `0 * 任何有限值` 都是 0。）
+        if (outSize <= 1U) return 0.0;
+        return static_cast<double>(inSize - 1U) /
+               static_cast<double>(outSize - 1U);
+    };
+    const double ratioX = ratio(flow.width, width);
+    const double ratioY = ratio(flow.height, height);
+
+    for (std::size_t j = 0; j < height; ++j) {
+        const double py = static_cast<double>(j) * ratioY;
+        const auto y0 = static_cast<std::size_t>(py);
+        const std::size_t y1 = std::min(y0 + 1U, flow.height - 1U);  // 同下
+        const double dy = py - static_cast<double>(y0);
+        for (std::size_t i = 0; i < width; ++i) {
+            const double px = static_cast<double>(i) * ratioX;
+            const auto x0 = static_cast<std::size_t>(px);
+            // 夹取**只为内存安全**，数值上永远用不到：最后一个输出下标的源位置
+            // 恰好是 `W_in - 1`，那时 dx 为 0，右邻的值不参与结果。不夹取的话那
+            // 一次读越界，而越界读通常"照样能跑"——所以这条改了跑不红，理由写在
+            // 这里，免得有人把它当冗余删掉。
+            const std::size_t x1 = std::min(x0 + 1U, flow.width - 1U);
+            const double dx = px - static_cast<double>(x0);
+            for (unsigned component = 0; component < 2; ++component) {
+                const double v00 = flow.at(x0, y0, component);
+                const double v10 = flow.at(x1, y0, component);
+                const double v01 = flow.at(x0, y1, component);
+                const double v11 = flow.at(x1, y1, component);
+                const double top = v00 + (v10 - v00) * dx;
+                const double bottom = v01 + (v11 - v01) * dx;
+                out.values[(j * width + i) * 2U + component] =
+                    static_cast<float>(top + (bottom - top) * dy);
+            }
+        }
+    }
+    return out;
+}
+
 Result<std::vector<float>> packModelInput(ImageSpan input) {
     if (Status status = input.validate(); !status) return std::move(status).error();
     const ImageDescriptor& descriptor = input.descriptor;
