@@ -61,4 +61,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_assembly_studio1211_bindings)
     set_tests_properties(assembly.studio1211_bindings PROPERTIES
         TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
+
+    add_executable(pano_test_assembly_oq101_end_to_end
+        tests/test_oq101_end_to_end.cpp)
+    target_link_libraries(pano_test_assembly_oq101_end_to_end
+        PRIVATE Pano::Assembly)
+    target_compile_definitions(pano_test_assembly_oq101_end_to_end
+        PRIVATE PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+    set_target_properties(pano_test_assembly_oq101_end_to_end PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.oq101_end_to_end
+        COMMAND pano_test_assembly_oq101_end_to_end)
+    set_tests_properties(assembly.oq101_end_to_end PROPERTIES
+        TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
 endif()

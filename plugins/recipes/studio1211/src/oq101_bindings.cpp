@@ -23,6 +23,9 @@ bool Oq101BindingResources::valid() const noexcept {
     // 两只眼的相机号必须不同。相同不会报错，只会让两路都取到同一只眼——
     // 那时画面是对称的，看起来"有结果"。
     if (masterCamera == slaveCamera) return false;
+    // **0 是"未指定"。** 用它取观测永远取不到，而 `FrameSet::observation()` 只会
+    // 返回 nullptr，报出来是"本帧缺一只眼"——那句话指不出真正的原因。
+    if (!masterCamera.valid() || !slaveCamera.valid()) return false;
     return masterMesh.valid() && slaveMesh.valid() && masterMask.valid() &&
         slaveMask.valid() && masterTexcoord.valid() && slaveTexcoord.valid();
 }
@@ -321,16 +324,11 @@ const Oq101FrameParameters& Oq101Bindings::frameParameters() const noexcept {
     return state_->frame;
 }
 
-Status Oq101Bindings::attachTo(StageExecutor& executor) const {
+std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
     // 六个绑定共享**同一份** State。这里把 unique_ptr 里的对象借出去而不是拷贝
     // 一份：拷贝会让 `setFrameParameters` 只改到其中一份。
     const SharedState shared{state_.get(), [](State*) {}};
-
-    struct Entry {
-        StageID stage;
-        std::shared_ptr<StageBinding> binding;
-    };
-    const Entry entries[] = {
+    return {
         {kOq101PanoRectStage, std::make_shared<PanoRectBinding>(shared)},
         {kOq101AiPrepareStage, std::make_shared<AiPrepareBinding>(shared)},
         {kOq101AiMotionStage, std::make_shared<AiMotionBinding>()},
@@ -338,7 +336,10 @@ Status Oq101Bindings::attachTo(StageExecutor& executor) const {
         {kOq101AiComposeStage, std::make_shared<AiComposeBinding>(shared)},
         {kOq101CylinderStage, std::make_shared<CylinderBinding>(shared)},
     };
-    for (const Entry& entry : entries) {
+}
+
+Status Oq101Bindings::attachTo(StageExecutor& executor) const {
+    for (const Attachment& entry : attachments()) {
         if (Status ok = executor.bindStage(entry.stage, entry.binding); !ok) {
             return std::move(ok).error().with(
                 "stage", std::to_string(entry.stage.value()));

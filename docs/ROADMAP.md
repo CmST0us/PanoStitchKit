@@ -3743,6 +3743,21 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
    * 还差的是**真素材那一趟**：它要一条 decode→…→encode 的计划加上装配齐的绑定，
      也就是第 2 项剩下的那半和第 1 项的产出。
 4. 一条**端到端对拍**：新链的导出与 `b31bddd` 的逐字节比较。在那之前不能说"搬完了"。
+   * **前置条件已经齐了**，而且已经跑通一条：`assembly.oq101_end_to_end` 从
+     `Machine::probe()` 出发，走 `registerStudio1211` → `Context::prepare` →
+     `makeFrameSession` → 装配好的绑定，**不写一行夹具注册**跑出一张全景，遮罩是从
+     资源根读的真遮罩。`recipe.studio1211.oq101_chain` 证明的是"这六步接得对"，
+     这一条证明的是"产品路径能把它们接上"——两件事。
+   * 为此给 `Oq101Bindings` 加了 `attachments()`：`PanoramaSession` 也按 stage 收
+     绑定，但它住在 Kit 里，让配方去认识 Kit 只为多一个 `attachTo` 重载，是把一层
+     依赖换一行代码。
+   * 顺手修掉一个会在很远处才失败的默认值：`Oq101BindingResources` 的相机号默认是
+     **0/1**，而 `Identifier::valid()` 说 0 是"未指定"、`CameraDescriptor::valid()`
+     直接拒绝它——跟着默认走的调用方造不出 rig，而那个失败发生在 `CameraRig::make`，
+     离默认值很远。改成 1/2，并让 `Oq101BindingResources::valid()` 要求两个号都合法。
+   * 还差的是**真素材那一趟**：一条以 `videoDecoding` 开头、`videoEncoding` 结尾的
+     计划（`Oq101` 的图目前不含这两步），加上逐帧的 EIS 驱动与补偿求解接上去，再与
+     `b31bddd` 的导出逐字节比。
 
 ---
 

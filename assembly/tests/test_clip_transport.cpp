@@ -221,8 +221,8 @@ ClipTransportOptions makeOptions() {
     options.outputPath = "/tmp/not-actually-written.mp4";
     options.width = 3840;
     options.height = 1920;
-    options.masterCamera = CameraID{0};
-    options.slaveCamera = CameraID{1};
+    options.masterCamera = CameraID{1};
+    options.slaveCamera = CameraID{2};
     return options;
 }
 
@@ -260,8 +260,8 @@ int main() {
             check(sink.finished, "封装器收到了 finish");
             check(session.submittedCameras.size() == 12U, "12 次提交");
             // 两路相机号不能接反：OSV 第一路是 slave。
-            check(session.submittedCameras[0] == CameraID{1} &&
-                      session.submittedCameras[1] == CameraID{0},
+            check(session.submittedCameras[0] == CameraID{2} &&
+                      session.submittedCameras[1] == CameraID{1},
                   "第一路是 slave、第二路是 master");
             // **音频不能攒到最后。** 它出现在第 3 个视频包之后，所以它写下去的
             // 时候已经有样本写过了，但远不到全部 6 个。

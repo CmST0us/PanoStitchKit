@@ -1,0 +1,351 @@
+// OQ101 六步链跑在**产品路径上**。
+//
+// `recipe.studio1211.oq101_chain` 已经证明这六步接得对，但它自己建目录、自己建
+// 注册表、自己写六份资源。这一条问的是不同的问题：**从 `Machine` 出发，不写一行
+// 夹具注册**，走 `registerStudio1211` → `Context::prepare` → `makeFrameSession`
+// → 装配好的绑定，能不能跑出一张全景。
+//
+// 那条路上每一段都已经单独验过了。这一条验的是它们连起来——而这个仓库反复撞到的
+// 形状正是"每一段都好了，段与段之间那条缝没人穿过"。
+//
+// 用真的遮罩（3840×3840，从资源根读）配很小的眼（64×64）：遮罩是按 UV 采的，
+// 尺寸不必与眼一致，而用真遮罩才说明这条路真的不需要旧库读素材了。
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "pano/assembly/studio1211.hpp"
+#include "pano/assembly/studio1211_bindings.hpp"
+#include "pano/core/half.hpp"
+#include "pano/platforms/host/resource_access.hpp"
+#include "pano/recipes/studio1211/oq101_graph.hpp"
+#include "pano/recipes/studio1211/pano_rect.hpp"
+
+namespace {
+
+using namespace pano;
+using namespace pano::assembly;
+namespace recipe = pano::recipes::studio1211;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("  [FAIL] %s\n", what.c_str());
+        ++failures;
+    }
+}
+
+constexpr CameraID kMaster{1};
+constexpr CameraID kSlave{2};
+constexpr std::uint32_t kEyeSize = 64;
+// seam **必须**是 960×96：产品网格由 seam 的宽高比算出来，960:96 正好给出模型
+// 网格 480×48。换成别的比例，推理那一步的输入形状与模型对不上。
+constexpr std::uint32_t kSeamWidth = 960;
+constexpr std::uint32_t kSeamHeight = 96;
+constexpr std::uint32_t kPanoWidth = 128;
+constexpr std::uint32_t kPanoHeight = 64;
+
+std::string resourceRoot() {
+#if defined(PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT)
+    return PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT;
+#else
+    return {};
+#endif
+}
+
+recipe::Oq101Configuration makeConfiguration() {
+    recipe::Oq101Configuration configuration;
+    configuration.cylinderWidth = 3840U;
+    configuration.cylinderHeight = 2160U;
+    configuration.inputWidth = kEyeSize;
+    configuration.inputHeight = kEyeSize;
+    configuration.outputWidth = kPanoWidth;
+    configuration.outputHeight = kPanoHeight;
+    configuration.meshWidth = recipe::kDjiStudio101PanoRectGridWidth1145;
+    configuration.meshHeight = recipe::kDjiStudio101PanoRectGridHeight1145;
+    configuration.seamWidth = kSeamWidth;
+    configuration.seamHeight = kSeamHeight;
+    configuration.seamFirstRow = (kSeamWidth / 2U - kSeamHeight) / 2U;
+    configuration.flowWidth = 480U;
+    configuration.flowHeight = 48U;
+    return configuration;
+}
+
+CameraDescriptor makeCamera(CameraID id, double yawDegrees) {
+    CameraDescriptor camera;
+    camera.id = id;
+    camera.width = kEyeSize;
+    camera.height = kEyeSize;
+    camera.intrinsics.model = LensModel::fisheyeEquidistant;
+    camera.intrinsics.focalLengthX = 32.0;
+    camera.intrinsics.focalLengthY = 32.0;
+    camera.intrinsics.principalPointX = 32.0;
+    camera.intrinsics.principalPointY = 32.0;
+    camera.cameraToRig = Transform<CameraOpticalFrame, RigFrame>{
+        Quaternion::fromAxisAngle(Vector3{0, 1, 0},
+                                  Radians::fromDegrees(yawDegrees))};
+    return camera;
+}
+
+ImageDescriptor rgba16Float(std::uint32_t width, std::uint32_t height) {
+    ImageDescriptor descriptor;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.sample = SampleType::float16;
+    descriptor.channels = ChannelOrder::rgba;
+    descriptor.bitsPerSample = 16;
+    descriptor.hasAlpha = true;
+    descriptor.validRegion = Rect{0, 0, width, height};
+    return descriptor;
+}
+
+// 两只眼给不同的明度梯度：接反、或者某一只根本没进链，都会显出来。
+Result<ImageSurface> makeEye(const DomainUploader& uploader, float level,
+                            bool reversed) {
+    const ImageDescriptor descriptor = rgba16Float(kEyeSize, kEyeSize);
+    std::vector<std::uint16_t> pixels(
+        static_cast<std::size_t>(kEyeSize) * kEyeSize * 4U);
+    for (std::uint32_t y = 0; y < kEyeSize; ++y) {
+        for (std::uint32_t x = 0; x < kEyeSize; ++x) {
+            const float ramp =
+                static_cast<float>(x) / static_cast<float>(kEyeSize - 1U);
+            const float shade =
+                level * (0.25F + 0.7F * (reversed ? 1.0F - ramp : ramp));
+            const std::size_t base =
+                (static_cast<std::size_t>(y) * kEyeSize + x) * 4U;
+            pixels[base + 0U] = encodeBinary16(shade);
+            pixels[base + 1U] = encodeBinary16(shade * 0.8F);
+            pixels[base + 2U] = encodeBinary16(shade * 0.6F);
+            pixels[base + 3U] = encodeBinary16(1.0F);
+        }
+    }
+    return uploader.image(
+        descriptor,
+        std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(pixels.data()),
+            pixels.size() * sizeof(std::uint16_t)});
+}
+
+recipe::EisDualCameraCpuMesh makeMesh(std::size_t width, std::size_t height) {
+    recipe::EisDualCameraCpuMesh mesh;
+    mesh.width = width;
+    mesh.height = height;
+    mesh.master.resize(width * height);
+    mesh.slave.resize(width * height);
+    for (std::size_t y = 0; y < height; ++y) {
+        for (std::size_t x = 0; x < width; ++x) {
+            const float ramp =
+                static_cast<float>(x) / static_cast<float>(width - 1U);
+            const float v =
+                static_cast<float>(y) / static_cast<float>(height - 1U);
+            recipe::PanoMeshTexCoord master;
+            master.u = 0.1F + 0.8F * ramp;
+            master.v = v;
+            recipe::PanoMeshTexCoord slave;
+            slave.u = 0.9F - 0.8F * ramp;
+            slave.v = v;
+            mesh.master[y * width + x] = master;
+            mesh.slave[y * width + x] = slave;
+        }
+    }
+    mesh.masterRowBegin = height * 35U / 100U;
+    mesh.masterRowEnd = height;
+    mesh.slaveRowBegin = 0;
+    mesh.slaveRowEnd = height * 65U / 100U;
+    return mesh;
+}
+
+}  // namespace
+
+int main() {
+    std::printf("OQ101 六步链跑在产品路径上\n");
+
+    const std::string root = resourceRoot();
+    if (root.empty() || !std::filesystem::is_directory(root)) {
+        std::printf("\n这台机器上没有 1.2.11 资源根，跳过\n");
+        return 77;
+    }
+
+    // ---- 一、装机器，登记配方 ----
+    MachineOptions options;
+    // **只要主机域。** 六步的 host kernel 都在，而 GPU 那条路由
+    // `recipe.studio1211.{metal,gles}_cylinder` 覆盖。开着 GPU 会让计划把某几步
+    // 放到 GPU 上，那时这一条测的就不是"六步接得上"而是"跨域协商对不对"。
+    options.enableGpu = false;
+    options.enableRga = false;
+    options.enableDmaBuf = false;
+    options.enableHardwareCodec = false;
+    auto probed = Machine::probe(options);
+    check(probed.hasValue(), "探测机器");
+    if (!probed) return 1;
+    Machine& machine = *probed.value();
+
+    Studio1211Assets assets;
+    assets.resourceRoot = root;
+    check(registerStudio1211(machine, assets).hasValue(), "登记配方的 provider");
+
+    // ---- 二、编计划 ----
+    const recipe::Oq101Configuration configuration = makeConfiguration();
+    auto graph = recipe::buildOq101StageGraph(configuration);
+    check(graph.hasValue(), "六步的图");
+    if (!graph) return 1;
+
+    auto rig = CameraRig::make({makeCamera(kMaster, 0.0), makeCamera(kSlave, 180.0)},
+                               Transform<ImuFrame, RigFrame>::identity());
+    check(rig.hasValue(), "相机装配");
+    if (!rig) return 1;
+    CaptureDescriptor capture;
+    capture.clip = ClipID{7U};
+    capture.productSchema = "oq101";
+    capture.timescale = 90000;
+    capture.frameCount = 2;
+    capture.hasCalibration = true;
+    const Asset asset{capture, std::move(rig).value()};
+    check(asset.valid(), "资产合法");
+
+    Composition composition;
+    composition.recipe = RecipeID{"studio1211", 1};
+    composition.output.projection = Projection::equirectangular;
+    composition.output.width = kPanoWidth;
+    composition.output.height = kPanoHeight;
+    // 输出格式的尺寸必须与意图一致——`OutputIntent::valid()` 要求这一条，理由是
+    // 悄悄不同的两者会让成片是裁剪或拉伸的。Cylinder 交出的是 RGBA16Float。
+    composition.output.format = rgba16Float(kPanoWidth, kPanoHeight);
+
+    Context context = machine.makeContext();
+    auto prepared = context.prepare(asset, composition, graph.value());
+    check(prepared.hasValue(),
+          "计划编译成功" +
+              (prepared ? std::string()
+                        : "：" + prepared.error().describe()));
+    if (!prepared) return 1;
+
+    auto session = prepared.value().makeFrameSession();
+    check(session.hasValue(),
+          "会话建起来" +
+              (session ? std::string() : "：" + session.error().message()));
+    if (!session) return 1;
+    check(!session.value()->decodesInput(),
+          "这条计划不从解码开始（图里没有 videoDecoding）");
+    check(!session.value()->encodesOutput(), "也不以编码结束");
+
+    // ---- 三、装绑定资源：遮罩来自资源根，网格来自几何 ----
+    const BackendDeviceID host = machine.hostDevice();
+    auto resources =
+        uploadOq101ClipResources(machine, host, root, "oq101", kMaster, kSlave);
+    check(resources.hasValue(),
+          "片段资源（两张真遮罩）" +
+              (resources ? std::string() : "：" + resources.error().message()));
+    if (!resources) return 1;
+    const recipe::EisDualCameraCpuMesh mesh =
+        makeMesh(configuration.meshWidth, configuration.meshHeight);
+    const Status frameUploaded = uploadOq101FrameResources(
+        machine, host, mesh, {}, resources.value());
+    check(frameUploaded.operator bool(),
+          "逐帧资源（网格）" +
+              (frameUploaded ? std::string()
+                             : "：" + frameUploaded.error().message()));
+    if (!frameUploaded) return 1;
+    check(resources.value().valid(), "绑定资源齐了");
+
+    // ---- 四、绑定挂到会话上 ----
+    auto bindings = recipe::Oq101Bindings::create(configuration,
+                                                 resources.value(),
+                                                 /*colorAdjust=*/false);
+    check(bindings.hasValue(),
+          "绑定建起来" +
+              (bindings ? std::string() : "：" + bindings.error().message()));
+    if (!bindings) return 1;
+
+    recipe::Oq101FrameParameters frame;
+    frame.masterRowBegin = static_cast<std::uint32_t>(mesh.masterRowBegin);
+    frame.masterRowEnd = static_cast<std::uint32_t>(mesh.masterRowEnd);
+    frame.slaveRowBegin = static_cast<std::uint32_t>(mesh.slaveRowBegin);
+    frame.slaveRowEnd = static_cast<std::uint32_t>(mesh.slaveRowEnd);
+    frame.stitchWidth = 0.2F;
+    frame.meshContainsIntraFrameStabilization = true;
+    frame.cpstSourceHeight = static_cast<std::int32_t>(kEyeSize);
+    check(bindings.value()->setFrameParameters(frame).operator bool(),
+          "本帧参数写进去了");
+
+    for (const auto& attachment : bindings.value()->attachments()) {
+        check(session.value()->bindStage(attachment.stage, attachment.binding)
+                  .operator bool(),
+              "挂上 stage " + std::to_string(attachment.stage.value()));
+    }
+
+    // ---- 五、跑一帧 ----
+    auto uploader = machine.uploaderFor(host);
+    check(uploader.hasValue(), "取 uploader");
+    if (!uploader) return 1;
+    auto master = makeEye(uploader.value(), 0.85F, /*reversed=*/false);
+    auto slave = makeEye(uploader.value(), 0.35F, /*reversed=*/true);
+    check(master.hasValue() && slave.hasValue(), "两只眼建起来");
+    if (!master || !slave) return 1;
+
+    const MediaTime presentation =
+        MediaTime::makeUnchecked(0, 90000, clocks::presentation);
+    const MediaTime duration =
+        MediaTime::makeUnchecked(3000, 90000, clocks::presentation);
+    for (const auto& eye : {std::make_pair(kMaster, master.value()),
+                            std::make_pair(kSlave, slave.value())}) {
+        CameraObservation observation;
+        observation.camera = eye.first;
+        observation.image = eye.second;
+        observation.presentationTime = presentation;
+        observation.duration = duration;
+        check(session.value()->submit(observation).operator bool(),
+              "提交一路观测");
+    }
+
+    auto received = session.value()->tryReceive();
+    check(received.hasValue(),
+          "跑出一帧" +
+              (received ? std::string() : "：" + received.error().describe()));
+    if (!received || !received.value().has_value()) {
+        check(false, "这一帧没有结果");
+        return 1;
+    }
+    const FrameResult& result = *received.value();
+    check(result.output.descriptor().width == kPanoWidth &&
+              result.output.descriptor().height == kPanoHeight,
+          "全景尺寸");
+
+    // **非空性守卫**：一张常数图也"跑通了"。
+    {
+        ResourceAccess& access = *machine.hostAccess();
+        auto view = access.mapRead(result.output);
+        check(view.hasValue(), "读回全景");
+        if (view) {
+            auto plane = view.value()->plane(0U);
+            check(plane.hasValue(), "取平面");
+            if (plane) {
+                const auto* first =
+                    reinterpret_cast<const std::uint16_t*>(plane.value().data);
+                bool varies = false;
+                bool nonZero = false;
+                for (std::uint32_t y = 0; y < kPanoHeight; ++y) {
+                    const auto* row = reinterpret_cast<const std::uint16_t*>(
+                        plane.value().data + y * plane.value().rowStride);
+                    for (std::uint32_t x = 0; x < kPanoWidth * 4U; ++x) {
+                        if (row[x] != first[0]) varies = true;
+                        if (row[x] != 0U) nonZero = true;
+                    }
+                }
+                check(nonZero, "全景不是全零");
+                check(varies, "全景不是一片常数");
+            }
+        }
+    }
+
+    check(session.value()->finish().operator bool(), "收尾");
+
+    if (failures == 0) {
+        std::printf("  从 Machine 到一张全景，中间没有一行夹具注册\n");
+    }
+    return failures == 0 ? 0 : 1;
+}

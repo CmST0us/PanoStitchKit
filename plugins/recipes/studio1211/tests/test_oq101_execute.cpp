@@ -41,8 +41,8 @@ void check(bool ok, const std::string& what) {
 
 constexpr BackendDeviceID kHostDevice{20};
 constexpr StageID kPanoRect{1};
-constexpr CameraID kMasterCamera{0};
-constexpr CameraID kSlaveCamera{1};
+constexpr CameraID kMasterCamera{1};
+constexpr CameraID kSlaveCamera{2};
 constexpr std::uint32_t kSourceSize = 16;
 constexpr std::uint32_t kOutWidth = 8;
 constexpr std::uint32_t kOutHeight = 4;
