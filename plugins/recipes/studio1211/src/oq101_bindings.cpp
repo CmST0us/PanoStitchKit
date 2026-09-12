@@ -100,6 +100,9 @@ struct Oq101Bindings::State {
     // 转码那条图的出口格式。必须与图一致——给错时挂绑定那一步会失败（计划里
     // 没有那个 stage），那是对的。
     Oq101EncodeInput encodeInput = Oq101EncodeInput::p010;
+    // 转码那条图的入口形态。`nativeDmaBuf` 时图里没有 P010 转换那一步，
+    // PanoRect 直接收观测。
+    Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010;
     Oq101FrameParameters frame;
 };
 
@@ -296,8 +299,16 @@ public:
         // 两眼从哪来由图的形态决定：转码那条图里它们是 P010 转换那一步的两张
         // 输出，不转码时它们直接是观测。**这不是"顺便支持两种输入"**——转码那条
         // 路上观测是 P010，而这个 kernel 只收 RGBA16Float。
+        //
+        // **零拷贝那条转码图也从观测来**：那条图里没有 P010 转换那一步，解码器
+        // 的 DMA-BUF 直接被这个 kernel 绑成外部纹理采样（YUV→RGB 由驱动做）。
+        // 所以判据是"两眼从哪来"，不是"转不转码"——把这两件事合成一个布尔，就
+        // 会让零拷贝那条图去找一个不存在的上游输出。
+        const bool fromConvertedP010 =
+            state_->transcode &&
+            state_->decodeOutput == Oq101DecodeOutput::hostP010;
         std::vector<ImageSurface> eyes;
-        if (state_->transcode) {
+        if (fromConvertedP010) {
             const auto converted = produced.of(kOq101P010DecodeStage);
             if (converted.size() != 2U) {
                 return makeError(domain::runtime, ErrorCode::notReady,
@@ -306,7 +317,10 @@ public:
             }
             eyes = {converted[0], converted[1]};
         } else {
-            if (!produced.previous().empty()) {
+            // 不转码时 PanoRect 是第一个 stage，不该有上游输出。**零拷贝那条
+            // 转码图前面有解码那一步，但它由会话驱动、不进 `StageOutputs`**，
+            // 所以这条守卫只对不转码那条成立。
+            if (!state_->transcode && !produced.previous().empty()) {
                 return makeError(domain::runtime, ErrorCode::invalidArgument,
                                  "不转码时 PanoRect 是第一个 stage，"
                                  "不该有上游输出");
@@ -483,12 +497,16 @@ public:
             return makeError(domain::runtime, ErrorCode::notReady,
                              "AI 合成还没有产出拼好的 seam");
         }
-        // 两眼的来源与 PanoRect 那一步同一条规矩：转码那条图里观测是 P010，
-        // 而这个 kernel 只收 RGBA16Float。**这一处也要换**——只改 PanoRect 会让
-        // Cylinder 在转码那条路上收到 P010，报出来是"两眼原图必须是 RGBA16Float"，
-        // 而那句话指向的是 kernel，不是图的形态。
+        // 两眼的来源与 PanoRect 那一步同一条规矩：host P010 那条入口里观测是
+        // P010，而这个 kernel 只收 RGBA16Float，所以要用转换那一步的输出；零拷贝
+        // 那条入口里没有转换那一步，观测就是解码器的 DMA-BUF，柱面自己绑成外部
+        // 纹理采。**两处必须同一个判据**——只改 PanoRect 会让柱面去找一个不存在
+        // 的上游输出。
+        const bool fromConvertedP010 =
+            state_->transcode &&
+            state_->decodeOutput == Oq101DecodeOutput::hostP010;
         std::vector<ImageSurface> eyes;
-        if (state_->transcode) {
+        if (fromConvertedP010) {
             const auto converted = produced.of(kOq101P010DecodeStage);
             if (converted.size() != 2U) {
                 return makeError(domain::runtime, ErrorCode::notReady,
@@ -671,7 +689,7 @@ Oq101Bindings::~Oq101Bindings() = default;
 Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     const Oq101Configuration& configuration, Oq101BindingResources resources,
     bool colorAdjust, bool transcode, bool globalRotation,
-    Oq101EncodeInput encodeInput) {
+    Oq101EncodeInput encodeInput, Oq101DecodeOutput decodeOutput) {
     if (!resources.valid()) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "绑定缺网格、遮罩或 texcoord 表，或者两只眼用了同一个"
@@ -699,6 +717,7 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     state->configuration = configuration;
     state->resources = std::move(resources);
     state->colorAdjust = colorAdjust;
+    state->decodeOutput = decodeOutput;
     state->transcode = transcode;
     state->globalRotation = globalRotation;
     state->encodeInput = encodeInput;
@@ -740,7 +759,11 @@ std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
     // 出去而不是拷贝一份：拷贝会让 `setFrameParameters` 只改到其中一份。
     const SharedState shared{state_.get(), [](State*) {}};
     std::vector<Attachment> entries;
-    if (state_->transcode) {
+    // **零拷贝那条入口没有 P010 转换那一步**，所以也没有它的绑定。挂一个不存在
+    // 的 stage 会让 `bindStage` 如实拒绝（"计划里没有这个 stage"），而那句话指得
+    // 出原因；这里按同一个条件决定，两处才不会分叉。
+    if (state_->transcode &&
+        state_->decodeOutput == Oq101DecodeOutput::hostP010) {
         entries.push_back({kOq101P010DecodeStage,
                            std::make_shared<P010DecodeBinding>(shared)});
     }

@@ -173,6 +173,8 @@ public:
 private:
     // 跨域搬运。按需建（第一次遇到不同域的输入时），因为单域的计划一次都不需要。
     Result<DomainTransfer*> transfer();
+    // 这两个域之间是不是原生共享（判据取自计划）。见实现处的注释。
+    bool nativelyShared(ResourceDomainID source, ResourceDomainID target) const;
 
     const ExecutionPlan* plan_;
     const ProviderRegistry* registry_;

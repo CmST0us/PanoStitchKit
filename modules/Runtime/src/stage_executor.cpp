@@ -82,6 +82,34 @@ std::uint64_t StageExecutor::transferredBytes() const noexcept {
     return transfer_ ? transfer_->movedBytes() : 0U;
 }
 
+// 这两个域之间是不是原生共享。**判据取自计划**，不在这里第二次问协商方。
+//
+// 按**域对**问而不是按"这一步的入边"问：一个 stage 的输入不一定来自它的前一步。
+// 板子上柱面采的两眼就是解码器的那一对——隔着 PanoRect、AI 四步一共五步，而计划
+// 里那条 `dmabuf → gles` 的原生共享边记在 `decode → PanoRect` 上。按入边问会让
+// 柱面那一步照样去搬，而 AFBC 搬不动。
+//
+// 计划里只要有**任意一条**边说这两个域原生共享，就说明目标域的 adapter 能导入源
+// 域的面——那是域的性质，与是哪两步无关。
+bool StageExecutor::nativelyShared(ResourceDomainID source,
+                                   ResourceDomainID target) const {
+    if (!source.valid() || !target.valid()) return false;
+    const std::vector<PlannedStage>& stages = plan_->stages();
+    const auto domainOf = [&](StageID stage) {
+        for (const PlannedStage& planned : stages) {
+            if (planned.stage == stage) return planned.domain;
+        }
+        return ResourceDomainID{};
+    };
+    for (const PlannedTransfer& edge : plan_->transfers()) {
+        if (edge.kind != InteropKind::nativeShare) continue;
+        if (domainOf(edge.from) == source && domainOf(edge.to) == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Result<std::vector<ImageSurface>> StageExecutor::run(
     const FrameSet& frames) {
     if (services_.empty()) {
@@ -189,8 +217,17 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
         // **只搬有效且不同域的面。** 输入有效不有效由 provider 判——它才知道这一路
         // 要什么格式；执行器只管"在不在这一步的域上"。把无效的面也拿来搬会把
         // "绑定给错了"报成"搬不动"，而那两件事的修法不同。
+        // **原生共享的那条边不搬。** 计划编译已经回答过"这两个域能不能原生共享"
+        // （`PlannedTransfer::kind == nativeShare`，字节数记零），而板子上那条正是
+        // 它：解码器的 DMA-BUF 被 GLES 绑成外部纹理采样。在这里照样搬一次的后果
+        // 不是慢一点——AFBC **搬不动**（不可主机映射），报出来的是"不可主机映射"，
+        // 指向 provider 而不是这一步。
+        //
+        // 判据取自计划，不在这里第二次问协商方：线性链上每个 stage 最多一条入边，
+        // 那条边的结论编译期就定了。
         for (ImageSurface& image : inputs.value().images) {
             if (!image.valid() || image.domain() == stage.domain) continue;
+            if (nativelyShared(image.domain(), stage.domain)) continue;
             auto mover = transfer();
             if (!mover) return std::move(mover).error();
             auto moved = mover.value()->image(image, stage.device, stage.domain);

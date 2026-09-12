@@ -185,11 +185,15 @@ public:
     //
     // `encodeInput` 必须与图的 `Oq101GraphOptions::encodeInput` 一致：出口那一步
     // 的 StageID 跟着它走，不一致时挂绑定会失败（计划里没有那个 stage）——那是对的。
+    // `decodeOutput` 必须与图一致：零拷贝那条图里没有 P010 转换那一步，
+    // PanoRect 因此直接收观测。给错了不会静默——PanoRect 的绑定会说
+    // "P010 转换还没交出两只眼"，那句话指得出真正的原因。
     static Result<std::shared_ptr<Oq101Bindings>> create(
         const Oq101Configuration& configuration, Oq101BindingResources resources,
         bool colorAdjust = false, bool transcode = false,
         bool globalRotation = false,
-        Oq101EncodeInput encodeInput = Oq101EncodeInput::p010);
+        Oq101EncodeInput encodeInput = Oq101EncodeInput::p010,
+        Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010);
 
     // 最近一帧那份**现算的**几何。
     //

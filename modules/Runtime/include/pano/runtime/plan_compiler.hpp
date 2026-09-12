@@ -32,6 +32,18 @@ struct StageRequirement {
     // 该 stage 是否必须由加速实现承担。用于严格硬件模式。
     bool requiresAcceleration = false;
 
+    // 这一步的输出**落在哪个域**，当它不等于承担它的那台设备的首个域时。
+    //
+    // 绝大多数 stage 不需要它：kernel 派发的输出就落在它自己的域上。**解码器不
+    // 是**——它的输出域是 `VideoDecoderRequest` 的一个参数（主机 P010，或者
+    // RK3588 上的 DMA-BUF），而那台设备的域列表里第一个是主机。不声明的话计划会
+    // 把一条 `dmabuf → gles` 的原生共享边记成 `host → gles` 的主机搬运，于是
+    // 预算算错、执行器还会去搬一块 AFBC——而 AFBC 根本搬不动（它不可主机映射）。
+    //
+    // **由声明这一步的人给**：解码域与 `VideoDecoderRequest` 里那个是同一个值，
+    // 给的人是同一个。为空时按设备的首个域算，与此前一致。
+    std::optional<ResourceDomainID> outputDomain;
+
     // 这一步**必须在哪些 stage 之后**。
     //
     // 线性链上"在之后"就是"下标更小"，所以这不是排序信息——它是一条**可以被检查

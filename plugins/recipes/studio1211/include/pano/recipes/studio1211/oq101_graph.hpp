@@ -118,6 +118,27 @@ enum class Oq101EncodeInput : std::uint8_t {
     nv12,
 };
 
+// 转码那条图的**入口**形态。
+//
+// `hostP010`：解码器把帧交到主机域（P010），图里因此有一步
+// `studio1211.p010_decode` 把它转成 RGBA16Float。那是**功能基线**——任何机器上
+// 都能跑，不需要 DMA-BUF。
+//
+// `nativeDmaBuf`：解码器把帧交到 DMA-BUF 域（RK3588 上是 AFBC 10 bit），PanoRect
+// 直接把它绑成外部纹理采样，图里**没有** P010 转换那一步。
+//
+// **这不是一个性能开关，两条路的数值不同。** 外部纹理的 YUV→RGB 是**驱动**做的
+// （`samplerExternalOES`），而 host 那条走的是我们精确复刻的 BT.709 limited。旧实现
+// 在板子上走的正是外部纹理那条，所以想与它对上就必须走同一条——我们复刻不了驱动的
+// 那一条。真素材上量过：走 host P010 时两侧的亮度残差随像素值增长（暗部 RMS 3.2、
+// 亮部 14）、自上而下增长，而那既不是几何偏移也不是全局增益，正是 YUV→RGB 的形状。
+//
+// 顺带它也省掉每帧一次 8K P010 的搬运（60 MiB）。
+enum class Oq101DecodeOutput : std::uint8_t {
+    hostP010,
+    nativeDmaBuf,
+};
+
 struct Oq101GraphOptions {
     // 每个 stage 都标成必须由加速实现承担（严格硬件模式）。**不是性能偏好**：
     // 不满足时编译必须失败，而不是悄悄退到 host。
@@ -133,6 +154,13 @@ struct Oq101GraphOptions {
     bool globalRotation = true;
     // 转码那条图的出口格式，见 `Oq101EncodeInput`。只在 `transcode` 为真时有意义。
     Oq101EncodeInput encodeInput = Oq101EncodeInput::p010;
+    // 转码那条图的入口形态，见 `Oq101DecodeOutput`。只在 `transcode` 为真时有意义。
+    Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010;
+    // 解码那一步的输出落在哪个域。**与 `VideoDecoderRequest::outputDomain` 是同一个
+    // 值**，由同一个调用方给：配方不认识具体的域名字（域是平台的概念），它只把这个
+    // 声明放进 stage 里，让计划把那条边算对（见 `StageRequirement::outputDomain`）。
+    // `nativeDmaBuf` 时必须给一个非主机域。
+    ResourceDomainID decodeDomain = domains::host;
 };
 
 Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,

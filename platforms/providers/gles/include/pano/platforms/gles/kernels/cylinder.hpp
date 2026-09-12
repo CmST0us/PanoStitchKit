@@ -25,6 +25,7 @@
 #include "pano/contracts/image16.hpp"
 #include "pano/contracts/warp_mesh.hpp"
 #include "pano/core/result.hpp"
+#include "pano/interop/dmabuf/image.hpp"
 #include "pano/platforms/gles/context.hpp"
 #include "pano/platforms/gles/gl_api.hpp"
 #include "pano/platforms/gles/mesh_slot.hpp"
@@ -68,6 +69,18 @@ struct CylinderBindings {
     GlUint target = 0;
     // **由调用方持有并复用**，理由同 `PanoRectBindings::framebuffer`。
     GlUint framebuffer = 0;
+    // 两眼是不是 DMA-BUF 导入的外部纹理，以及裁剪信息。语义与
+    // `PanoRectBindings` 逐字相同：`external` 为真时两个描述都要给，为假时都
+    // 不能给。
+    //
+    // **柱面也要这条路。** 板子上旧实现那条零拷贝链里，柱面与 PanoRect 采的是
+    // 同一对解码器 DMA-BUF（`cylinderGlobalDmaBuf`：格式不是 rgba8 时走外部
+    // 采样）。只给 PanoRect 补外部采样、柱面仍收主机转好的 RGBA16Float，会让
+    // 同一帧里两步的 YUV→RGB 来自两条不同的实现——而成片上差最大的恰恰是柱面
+    // 直接采两眼的那一大片（真素材上底部 240 行的亮度 RMS 是顶部的近四倍）。
+    bool external = false;
+    const interop::dmabuf::Image* masterImage = nullptr;
+    const interop::dmabuf::Image* slaveImage = nullptr;
 
     Status validate() const;
 };
