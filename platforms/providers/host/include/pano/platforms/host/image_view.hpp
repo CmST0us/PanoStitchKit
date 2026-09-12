@@ -21,27 +21,7 @@
 
 namespace pano::platforms::host {
 
-// 每像素字节数。只对交错排列的格式有意义。
-constexpr std::size_t bytesPerPixel(SampleType sample,
-                                    ChannelOrder order) noexcept {
-    std::size_t channels = 0;
-    switch (order) {
-        case ChannelOrder::r: channels = 1; break;
-        case ChannelOrder::rg: channels = 2; break;
-        case ChannelOrder::rgb: channels = 3; break;
-        case ChannelOrder::rgba:
-        case ChannelOrder::bgra: channels = 4; break;
-        // 平面格式没有单一的"每像素字节数"。
-        case ChannelOrder::yuv420SemiPlanar: return 0;
-    }
-    switch (sample) {
-        case SampleType::unorm8: return channels;
-        case SampleType::unorm16:
-        case SampleType::float16: return channels * 2;
-        case SampleType::float32: return channels * 4;
-    }
-    return 0;
-}
+// 每像素字节数在 `pano/contracts/image.hpp`：三个域的分配器都要它，见那里的抬头。
 
 // 逻辑 R/G/B/A 通道号换算成内存中的分量号。
 //

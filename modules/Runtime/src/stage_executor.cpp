@@ -24,7 +24,7 @@ void StageOutputs::record(StageID stage, std::vector<ImageSurface> produced) {
 
 StageExecutor::StageExecutor(const ExecutionPlan& plan,
                              const ProviderRegistry& registry,
-                             std::shared_ptr<DeviceResourceServices> services)
+                             DeviceServicesSet services)
     : plan_(&plan), registry_(&registry), services_(std::move(services)) {}
 
 Status StageExecutor::bindStage(StageID stage,
@@ -50,7 +50,13 @@ Status StageExecutor::bindStage(StageID stage,
 
 Result<std::vector<ImageSurface>> StageExecutor::run(
     const FrameSet& frames) {
-    if (services_->deviceLost()) {
+    if (services_.empty()) {
+        return makeError(domain::runtime, ErrorCode::notReady,
+                         "没有登记任何设备的资源服务，输出面无从分配");
+    }
+    // **任何**一台设备丢失都算丢失。只看主设备会让一块掉了的 GPU 看起来还在跑，
+    // 而那条链上的每一帧都会失败。
+    if (services_.anyDeviceLost()) {
         return makeError(domain::runtime, ErrorCode::deviceLost,
                          "设备已丢失，不能执行计划");
     }
@@ -130,13 +136,23 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
         //
         // 按**描述**分配，不按字节：字节数推不出行跨度，而后面每一次映射都
         // 要按行寻址。这正是 `ResourceAllocator::allocateImage` 存在的理由。
+        //
+        // 从**这个 stage 所在设备**的分配器里取。计划编译时就选定了设备，
+        // 所以这里不需要新的信息；此前只有一份分配器，于是每个 stage 的输出
+        // 都来自同一个域。
+        auto stageServices = services_.forDevice(stage.device);
+        if (!stageServices) {
+            return std::move(stageServices).error().with("stage", stage.name);
+        }
         std::vector<WritableLease> targets;
         targets.reserve(stage.outputCount);
         for (std::uint32_t index = 0; index < stage.outputCount; ++index) {
-            auto lease = services_->allocator().allocateImage(
-                stage.output,
-                Access::deviceRead | Access::deviceWrite |
-                    Access::hostMappable);
+            // 只要 deviceRead | deviceWrite：这一步要写它，下一步要读它。
+            // **不再要 hostMappable**——GPU 的纹理给不了这一位（见 Metal 与
+            // GLES 资源池里的 `kTextureAccess`），而要不要能被主机映射是域的
+            // 事，不是执行器的事。跨域要读时走的是协商出来的那条边。
+            auto lease = stageServices.value()->allocator().allocateImage(
+                stage.output, Access::deviceRead | Access::deviceWrite);
             if (!lease) return std::move(lease).error();
             targets.push_back(std::move(lease).value());
         }

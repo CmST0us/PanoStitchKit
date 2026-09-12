@@ -215,7 +215,7 @@ int main() {
     // ---- 派发：同一个 StageExecutor ----
     const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1},
                           {CameraObservation{kEye, MediaTime{}, eye.value()}}};
-    StageExecutor executor{plan.value(), registry, services};
+    StageExecutor executor{plan.value(), registry, kHostDevice, services};
     check(executor.bindStage(kPrepareStage, std::make_shared<PrepareBinding>())
               .operator bool(),
           "绑定预处理 stage");

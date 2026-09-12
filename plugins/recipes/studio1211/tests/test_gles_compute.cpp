@@ -21,7 +21,10 @@
 #include "pano/platforms/gles/resource_pool.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
+#include "pano/platform/catalog.hpp"
+#include "pano/platforms/gles/device_services.hpp"
 #include "pano/recipes/studio1211/gles_compute.hpp"
+#include "pano/runtime/stage_executor.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
 
 namespace {
@@ -373,6 +376,37 @@ int main() {
         return targets;
     };
 
+    // GL 纹理只能显式回读。提成 lambda 是为了让下面"走执行器"那一段用**同一条**
+    // 回读路径：两条派发路径的结果要逐位比，回读方式不同就比不出派发的差别。
+    auto readBackAll = [&](const std::vector<ResourceLease>& leases) {
+        std::vector<std::vector<std::uint8_t>> read;
+        for (const ResourceLease& lease : leases) {
+            const ImageSurface surface{bgra8(kOutWidth, kOutHeight), lease};
+            auto landing = hostPool->acquireImage(bgra8(kOutWidth, kOutHeight));
+            if (!landing) break;
+            auto landed = glesAccess.copyToHost(
+                surface, bgra8(kOutWidth, kOutHeight),
+                std::move(landing).value());
+            if (!landed) break;
+            const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
+                                      std::move(landed).value()};
+            auto view = hostAccess->mapRead(onHost);
+            if (!view) break;
+            auto plane = view.value()->plane(0U);
+            if (!plane) break;
+            std::vector<std::uint8_t> pixels(
+                static_cast<std::size_t>(kOutWidth) * kOutHeight * 4U);
+            for (std::uint32_t y = 0; y < kOutHeight; ++y) {
+                std::memcpy(pixels.data() +
+                                static_cast<std::size_t>(y) * kOutWidth * 4U,
+                            plane.value().data + y * plane.value().rowStride,
+                            static_cast<std::size_t>(kOutWidth) * 4U);
+            }
+            read.push_back(std::move(pixels));
+        }
+        return read;
+    };
+
     // ---- 主机域的输入必须被拒绝 ----
     {
         auto hostEye =
@@ -437,32 +471,7 @@ int main() {
             check(published.value().size() == 2U, "拿回两张");
             check(gles.dispatchCount() == 1U, "派发计了一次");
 
-            // 输出是 GL 纹理，读它必须走显式回读。
-            for (const ResourceLease& lease : published.value()) {
-                const ImageSurface surface{bgra8(kOutWidth, kOutHeight), lease};
-                auto landing =
-                    hostPool->acquireImage(bgra8(kOutWidth, kOutHeight));
-                if (!landing) break;
-                auto landed = glesAccess.copyToHost(
-                    surface, bgra8(kOutWidth, kOutHeight),
-                    std::move(landing).value());
-                if (!landed) break;
-                const ImageSurface onHost{bgra8(kOutWidth, kOutHeight),
-                                          std::move(landed).value()};
-                auto view = hostAccess->mapRead(onHost);
-                if (!view) break;
-                auto plane = view.value()->plane(0U);
-                if (!plane) break;
-                std::vector<std::uint8_t> pixels(
-                    static_cast<std::size_t>(kOutWidth) * kOutHeight * 4U);
-                for (std::uint32_t y = 0; y < kOutHeight; ++y) {
-                    std::memcpy(pixels.data() +
-                                    static_cast<std::size_t>(y) * kOutWidth * 4U,
-                                plane.value().data + y * plane.value().rowStride,
-                                static_cast<std::size_t>(kOutWidth) * 4U);
-                }
-                planes.push_back(std::move(pixels));
-            }
+            planes = readBackAll(published.value());
             check(planes.size() == 2U, "两张都回读成功");
         }
     }
@@ -571,6 +580,113 @@ int main() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // ---- 走 StageExecutor：输出面由**GLES 自己的分配器**给 ----
+    //
+    // 板子上的 GPU 路径第一次真的走通执行器。在 `GlesDeviceServices` 之前，
+    // 执行器只有一份 `DeviceResourceServices`，唯一的实现是主机域的——这个
+    // provider 拿到的会是一张主机内存的租约，只能拒绝。也就是说新链上不存在
+    // 能跑的 GPU 路径，而它一直看不出来：所有执行器用例都只有主机域一台设备。
+    {
+        constexpr BackendDeviceID kGlesDevice{31};
+        constexpr StageID kStage{1};
+
+        DeviceCatalog catalog;
+        DeviceDescriptor device;
+        device.physical = PhysicalDeviceID{1};
+        device.backend = kGlesDevice;
+        device.name = context.deviceInfo().renderer;
+        device.domains = {platforms::gles::kGlesDomain};
+        check(catalog.add(device).hasValue(), "登记 GLES 设备");
+
+        ProviderRegistry registry;
+        auto shared = std::shared_ptr<Studio1211GlesCompute>(
+            &gles, [](Studio1211GlesCompute*) {});
+        check(registry
+                  .add<ComputeProviding>("gles.studio1211", kGlesDevice, shared)
+                  .hasValue(),
+              "注册 GLES kernel");
+
+        auto services = std::make_shared<platforms::gles::GlesDeviceServices>(
+            context.api(), glesPool.value(), 0U);
+        DeviceServicesSet servicesSet;
+        check(servicesSet.add(kGlesDevice, services).hasValue(),
+              "登记 GLES 的资源服务");
+
+        PlannedStage planned;
+        planned.stage = kStage;
+        planned.name = "pano_rect on gles";
+        planned.capability = capabilities::computeProviding;
+        planned.provider = "gles.studio1211";
+        planned.device = kGlesDevice;
+        planned.domain = platforms::gles::kGlesDomain;
+        planned.output = bgra8(kOutWidth, kOutHeight);
+        planned.outputCount = 2U;
+        planned.computeProbe = makeRequest();
+        const ExecutionPlan plan{{planned}, {}, 0U};
+
+        class Binding : public StageBinding {
+        public:
+            Binding(std::vector<ImageSurface> images,
+                    std::vector<BufferSurface> buffers,
+                    std::vector<std::byte> parameters)
+                : images_(std::move(images)),
+                  buffers_(std::move(buffers)),
+                  parameters_(std::move(parameters)) {}
+            Result<StageInputs> bind(const FrameSet&,
+                                     const StageOutputs&) override {
+                return StageInputs{images_, buffers_, parameters_};
+            }
+
+        private:
+            std::vector<ImageSurface> images_;
+            std::vector<BufferSurface> buffers_;
+            std::vector<std::byte> parameters_;
+        };
+        // **参数对象要有名字**：`asBytes(makeParameters())` 里的临时量在表达式
+        // 结束时就没了，span 随之悬空。
+        const PanoRectKernelParameters parameters = makeParameters();
+        const auto parameterBytes = asBytes(parameters);
+        auto binding = std::make_shared<Binding>(
+            images, buffers,
+            std::vector<std::byte>{parameterBytes.begin(),
+                                   parameterBytes.end()});
+
+        StageExecutor executor{plan, registry, std::move(servicesSet)};
+        check(executor.bindStage(kStage, binding).hasValue(), "绑定那一步");
+        const FrameSet frames{FrameID{ClipID{1}, Epoch{1}, 1}, {}};
+        auto ran = executor.run(frames);
+        check(ran.hasValue(), "执行器跑通了 GLES 的 stage");
+        if (!ran) {
+            std::printf("  [调试] %s\n", ran.error().describe().c_str());
+        } else {
+            check(ran.value().size() == 2U, "两张 MRT 都交出来了");
+            for (const ImageSurface& surface : ran.value()) {
+                check(surface.domain() == platforms::gles::kGlesDomain,
+                      "输出面在 GLES 域（不是主机域）");
+            }
+            std::vector<std::vector<std::uint8_t>> viaExecutor;
+            for (const ImageSurface& surface : ran.value()) {
+                std::vector<ResourceLease> one{surface.lease()};
+                auto read = readBackAll(one);
+                viaExecutor.push_back(read.empty() ? std::vector<std::uint8_t>{}
+                                                   : std::move(read.front()));
+            }
+            check(planes.size() == 2U && viaExecutor.size() == 2U,
+                  "两条路径的结果都读回来了");
+            if (planes.size() == 2U && viaExecutor.size() == 2U) {
+                bool anyNonZero = false;
+                for (std::uint8_t value : viaExecutor[0]) {
+                    if (value != 0U) { anyNonZero = true; break; }
+                }
+                check(anyNonZero, "走执行器的结果里有渲染内容");
+                check(viaExecutor[0] == planes[0],
+                      "走执行器与直接派发的 outputs[0] 逐位相同");
+                check(viaExecutor[1] == planes[1],
+                      "走执行器与直接派发的 outputs[1] 逐位相同");
             }
         }
     }

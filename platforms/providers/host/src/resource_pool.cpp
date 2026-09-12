@@ -117,14 +117,14 @@ Result<WritableLease> HostResourcePool::acquireImage(
         if (!resource) return std::move(resource).error();
         return WritableLease{resource.value(), shared_from_this()};
     }
-    const std::size_t bytesPerPixel =
-        host::bytesPerPixel(descriptor.sample, descriptor.channels);
-    if (bytesPerPixel == 0) {
+    const std::size_t perPixel =
+        pano::bytesPerPixel(descriptor.sample, descriptor.channels);
+    if (perPixel == 0) {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "主机池只分配交错排列的格式");
     }
     const std::size_t rowStride =
-        static_cast<std::size_t>(descriptor.width) * bytesPerPixel;
+        static_cast<std::size_t>(descriptor.width) * perPixel;
     const auto byteSize =
         static_cast<std::uint64_t>(rowStride) * descriptor.height;
     auto resource = acquire(byteSize, rowStride, kHostAccess);

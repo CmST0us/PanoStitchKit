@@ -327,7 +327,7 @@ int main() {
             std::printf("  [调试] %s\n", compiler.lastFailure().summary.c_str());
             return 1;
         }
-        StageExecutor executor{plan.value(), registry, services};
+        StageExecutor executor{plan.value(), registry, kHostDevice, services};
         check(executor.bindStage(kFlowSeamStage,
                                  std::make_shared<SeamBinding>())
                   .operator bool(),

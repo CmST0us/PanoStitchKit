@@ -121,7 +121,7 @@ Result<platforms::host::ImageBuffer> applyScalarGain(
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "标量增益必须是非负有限数");
     }
-    const std::size_t channels = platforms::host::bytesPerPixel(
+    const std::size_t channels = pano::bytesPerPixel(
         image.descriptor.sample, image.descriptor.channels);
     if (image.descriptor.sample != SampleType::unorm8 || channels == 0U ||
         channels > 4U) {
@@ -162,7 +162,7 @@ Result<platforms::host::ImageBuffer> blendWarpedPanorama(
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "warp 后融合要求两路的尺寸与像素格式完全相同");
     }
-    const std::size_t channels = platforms::host::bytesPerPixel(
+    const std::size_t channels = pano::bytesPerPixel(
         upper.descriptor.sample, upper.descriptor.channels);
     if (upper.descriptor.sample != SampleType::unorm8 || channels == 0U ||
         channels > 4U) {

@@ -200,7 +200,7 @@ Result<std::vector<ResourceLease>> Studio1211CoreMlInference::submit(
                          "两路输出必须是两块不同的分配");
     }
 
-    const std::size_t pixelBytes = platforms::host::bytesPerPixel(
+    const std::size_t pixelBytes = pano::bytesPerPixel(
         request.input.sample, request.input.channels);
     const bool gated = request.input.channels == ChannelOrder::rgba ||
         request.input.channels == ChannelOrder::bgra;

@@ -221,7 +221,7 @@ Result<platforms::host::ImageBuffer> applyViewHoldMap(
     platforms::host::ImageBuffer output = std::move(allocated).value();
     // 只支持交错的 unorm8。平面格式没有单一的"每像素字节数"，在这条路径上也
     // 没有意义——ViewHold 重采样是逐像素的。
-    const std::size_t channels = platforms::host::bytesPerPixel(
+    const std::size_t channels = pano::bytesPerPixel(
         source.descriptor.sample, source.descriptor.channels);
     if (source.descriptor.sample != SampleType::unorm8 || channels == 0U ||
         channels > 4U) {

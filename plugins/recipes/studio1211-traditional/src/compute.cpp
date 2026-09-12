@@ -48,7 +48,7 @@ Result<ImageBuffer> copyFrom(const MappedImageView& view,
     if (!allocated) return std::move(allocated).error();
     ImageBuffer image = std::move(allocated).value();
     const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) *
-        platforms::host::bytesPerPixel(descriptor.sample, descriptor.channels);
+        pano::bytesPerPixel(descriptor.sample, descriptor.channels);
     // **逐行拷**：映射视图的行跨度未必等于宽度，而 `ImageBuffer` 是紧密排列的。
     for (std::uint32_t row = 0; row < descriptor.height; ++row) {
         std::memcpy(image.pixels.data() + row * image.rowStride,
@@ -66,7 +66,7 @@ Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
     auto plane = view.value()->plane(0U);
     if (!plane) return std::move(plane).error();
     const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) *
-        platforms::host::bytesPerPixel(descriptor.sample, descriptor.channels);
+        pano::bytesPerPixel(descriptor.sample, descriptor.channels);
     for (std::uint32_t row = 0; row < descriptor.height; ++row) {
         std::memcpy(plane.value().data + row * plane.value().rowStride,
                     source.data + row * source.rowStride, rowBytes);

@@ -20,6 +20,7 @@ add_library(pano_provider_metal STATIC
     src/resource_access.cpp
     src/resource_pool.cpp
     src/domain_interop.cpp
+    src/device_services.cpp
 )
 add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
 

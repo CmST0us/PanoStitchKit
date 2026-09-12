@@ -298,7 +298,7 @@ Result<std::vector<ResourceLease>> Studio1211HostCompute::submitPanoRect(
     };
 
     const std::size_t rowBytes = static_cast<std::size_t>(params.outputWidth) *
-        platforms::host::bytesPerPixel(request.output.sample,
+        pano::bytesPerPixel(request.output.sample,
                                        request.output.channels);
     std::vector<ResourceLease> published;
     published.reserve(outputs.size());

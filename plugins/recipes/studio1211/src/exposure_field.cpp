@@ -219,7 +219,7 @@ float normalizedChannel(const ImageSpan& image,
                         std::size_t x,
                         std::size_t y,
                         std::size_t channel) noexcept {
-    const std::size_t channels = platforms::host::bytesPerPixel(SampleType::unorm8, image.descriptor.channels);
+    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, image.descriptor.channels);
     const std::uint8_t* pixel =
         image.data + y * image.rowStride + x * channels;
     const std::size_t physical_channel =
@@ -547,7 +547,7 @@ void compensatePixel(const ImageSpan& source,
                      float vertical_alpha,
                      std::int32_t device_type,
                      std::uint8_t* destination) noexcept {
-    const std::size_t channels = platforms::host::bytesPerPixel(SampleType::unorm8, source.descriptor.channels);
+    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, source.descriptor.channels);
     const float alpha = imageAlpha(source, x, y);
     if (floatToHalfBits(alpha) < kAlpha90Half && device_type == 1) {
         std::fill(destination, destination + channels, std::uint8_t{0});
@@ -2871,7 +2871,7 @@ Result<CompensatedPair> applyExposureCompensation(
     }
     CompensatedPair result{std::move(upper_output).value(),
                               std::move(lower_output).value()};
-    const std::size_t channels = platforms::host::bytesPerPixel(SampleType::unorm8, upper.descriptor.channels);
+    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, upper.descriptor.channels);
     for (std::size_t y = 0; y < upper.descriptor.height; ++y) {
         const float upper_alpha = gains.upper_vertical_alpha.empty()
             ? 1.0F : gains.upper_vertical_alpha[y];

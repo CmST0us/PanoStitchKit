@@ -7,6 +7,7 @@
 // P010 与 NV15 就是反例：同样是 10 bit、同样的宽高，前者用 16 位容器承载
 // 一个样本，后者把 4 个 10 bit 分量打包进 5 字节，两者不能互换。
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -132,5 +133,33 @@ public:
     virtual Result<Plane> plane(std::size_t index) const = 0;
     virtual const ImageDescriptor& descriptor() const noexcept = 0;
 };
+
+
+// 每像素字节数。**只对交错排列的格式有意义**，平面格式返回 0。
+//
+// 它在 Contracts 里而不是在某个 provider 里：主机、Metal、GLES 三个域的分配器
+// 都要按描述算字节（预算是按字节比的），而这件事完全由描述符决定，与域无关。
+// 各自抄一份的那天，三份会各自漂移——而"字节算错了"表现出来的是行错位，
+// 不是一条错误。
+constexpr std::size_t bytesPerPixel(SampleType sample,
+                                    ChannelOrder order) noexcept {
+    std::size_t channels = 0;
+    switch (order) {
+        case ChannelOrder::r: channels = 1; break;
+        case ChannelOrder::rg: channels = 2; break;
+        case ChannelOrder::rgb: channels = 3; break;
+        case ChannelOrder::rgba:
+        case ChannelOrder::bgra: channels = 4; break;
+        // 平面格式没有单一的"每像素字节数"。
+        case ChannelOrder::yuv420SemiPlanar: return 0;
+    }
+    switch (sample) {
+        case SampleType::unorm8: return channels;
+        case SampleType::unorm16:
+        case SampleType::float16: return channels * 2;
+        case SampleType::float32: return channels * 4;
+    }
+    return 0;
+}
 
 }  // namespace pano

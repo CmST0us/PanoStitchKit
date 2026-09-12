@@ -32,6 +32,7 @@
 #include "pano/contracts/device_services.hpp"
 #include "pano/contracts/image.hpp"
 #include "pano/contracts/media.hpp"
+#include "pano/platform/device_services.hpp"
 #include "pano/platform/registry.hpp"
 #include "pano/runtime/execution_plan.hpp"
 #include "pano/runtime/frame_set.hpp"
@@ -115,8 +116,21 @@ struct StageTiming {
 // 会被误当成"能用"**，这个项目已经在能力标识上栽过一次。
 class StageExecutor {
 public:
+    // 每台设备一份资源服务。
+    //
+    // 输出面从**这个 stage 所在设备**的分配器里取。只有一份服务时所有输出都
+    // 来自同一个域，于是 GPU 的 stage 会拿到一张主机内存的面——provider 只能
+    // 拒绝，新链上就不存在能跑的 GPU 路径。见 `DeviceServicesSet` 的抬头。
     StageExecutor(const ExecutionPlan& plan, const ProviderRegistry& registry,
-                  std::shared_ptr<DeviceResourceServices> services);
+                  DeviceServicesSet services);
+
+    // 单设备的简写。计划里的每个 stage 都必须在这台设备上；不在时
+    // `run()` 会如实失败，而不是从这一份里分出别的域的面。
+    StageExecutor(const ExecutionPlan& plan, const ProviderRegistry& registry,
+                  BackendDeviceID device,
+                  std::shared_ptr<DeviceResourceServices> services)
+        : StageExecutor(plan, registry,
+                        DeviceServicesSet{device, std::move(services)}) {}
 
     // 绑定一个 stage。每个 computeProviding 的 stage 都必须绑定；漏绑在
     // `run()` 时如实失败，而不是跳过那一步。
@@ -140,7 +154,7 @@ public:
 private:
     const ExecutionPlan* plan_;
     const ProviderRegistry* registry_;
-    std::shared_ptr<DeviceResourceServices> services_;
+    DeviceServicesSet services_;
     std::unordered_map<std::uint64_t, std::shared_ptr<StageBinding>> bindings_;
     std::vector<StageTiming> timings_;
     std::size_t dispatches_ = 0;

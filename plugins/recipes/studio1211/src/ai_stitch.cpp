@@ -134,7 +134,7 @@ Result<platforms::host::ImageBuffer> composeAiSeamWithCaps(
     if (!allocated) return std::move(allocated).error();
     platforms::host::ImageBuffer output = std::move(allocated).value();
     const std::size_t rowBytes =
-        platforms::host::bytesPerPixel(upperWide.descriptor.sample,
+        pano::bytesPerPixel(upperWide.descriptor.sample,
                                        upperWide.descriptor.channels) *
         upperWide.descriptor.width;
 
