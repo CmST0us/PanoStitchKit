@@ -38,8 +38,8 @@ namespace pano::assembly {
 // 指向"文件坏了"。
 Result<recipes::studio1211::Oq101BindingResources> uploadOq101ClipResources(
     Machine& machine, BackendDeviceID device, const std::string& resourceRoot,
-    const std::string& productSchema, CameraID masterCamera = CameraID{0},
-    CameraID slaveCamera = CameraID{1});
+    const std::string& productSchema, CameraID masterCamera = CameraID{1},
+    CameraID slaveCamera = CameraID{2});
 
 // 逐帧：把网格与（可选的）七张补偿表填进 `resources`。
 //

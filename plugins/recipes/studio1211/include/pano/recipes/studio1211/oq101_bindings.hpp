@@ -38,8 +38,12 @@ namespace pano::recipes::studio1211 {
 struct Oq101BindingResources {
     // 两眼在 `FrameSet` 里的相机号。**按号取，不按下标**：少一只眼时
     // `FrameSet::observation()` 返回 nullptr，而按下标会静默地用错一路。
-    CameraID masterCamera{0};
-    CameraID slaveCamera{1};
+    //
+    // **0 是"未指定"，不是"第一路"**（见 `Identifier::valid()`）。默认值原先是
+    // 0/1，于是跟着默认走的调用方拿到的 rig 造不出来——`CameraDescriptor::valid()`
+    // 拒绝 id 为 0 的相机，而那个失败发生在离这里很远的 `CameraRig::make`。
+    CameraID masterCamera{1};
+    CameraID slaveCamera{2};
 
     // PanoRect 的两块网格与两张遮罩。
     BufferSurface masterMesh;
@@ -113,6 +117,21 @@ public:
     // 计划里没有的 stage 不会被挂（比如没有 AI 的那种图），因为 `bindStage`
     // 对计划里不存在的 stage 会拒绝——那正是要的：它说明图与绑定不是一套。
     Status attachTo(StageExecutor& executor) const;
+
+    // 六个 (stage, 绑定) 对。
+    //
+    // **给 `StageExecutor` 之外的宿主用。** `PanoramaSession` 也按 stage 收绑定，
+    // 但它住在 Kit 里；让配方去认识 Kit，只为了多一个 `attachTo` 重载，是把一层
+    // 依赖换一行代码。交出这张表，谁都能自己挂。
+    //
+    // 六个绑定共享**同一份**每帧参数，所以这张表必须整份取走：只挂其中几个会让
+    // 计划里剩下的 stage 在第一帧如实失败（那是对的），但把这张表取两次再各挂一半
+    // 就不对了——两半会指向同一份状态，看起来能跑。
+    struct Attachment {
+        StageID stage;
+        std::shared_ptr<StageBinding> binding;
+    };
+    std::vector<Attachment> attachments() const;
 
     // 六个绑定共享的那份状态。**公开的是类型名，不是内容**：绑定实现住在
     // .cpp 里，它们要能拿到这个类型；字段仍然只有 .cpp 看得见。

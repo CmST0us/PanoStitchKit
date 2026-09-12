@@ -150,8 +150,8 @@ int main() {
         check(clip.value().slaveMask.descriptor().color.transfer ==
                   ColorSpec::Transfer::linear,
               "slave 遮罩也一样");
-        check(clip.value().masterCamera == CameraID{0} &&
-                  clip.value().slaveCamera == CameraID{1},
+        check(clip.value().masterCamera == CameraID{1} &&
+                  clip.value().slaveCamera == CameraID{2},
               "两路相机号");
         // 只有遮罩时还不算齐——网格那几样由逐帧入口补。
         check(!clip.value().valid(), "只有遮罩时资源还不算齐");

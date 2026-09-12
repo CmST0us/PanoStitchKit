@@ -50,8 +50,8 @@ void check(bool ok, const std::string& what) {
 }
 
 constexpr BackendDeviceID kHostDevice{20};
-constexpr CameraID kMasterCamera{0};
-constexpr CameraID kSlaveCamera{1};
+constexpr CameraID kMasterCamera{1};
+constexpr CameraID kSlaveCamera{2};
 
 // 单颗鱼眼故意很小：这一条问的是链接得对不对，不是像素算得多快。
 constexpr std::uint32_t kEyeSize = 64;
@@ -246,8 +246,9 @@ int main() {
     auto slaveMask = makeMask(*pool, *access, 144U);
     auto masterMesh = makeMesh(*pool, *access, meshWidth, meshHeight, false);
     auto slaveMesh = makeMesh(*pool, *access, meshWidth, meshHeight, true);
-    // Cylinder 的 texcoord 表与 PanoRect 的网格**不是同一对**：那一对是投影用
-    // 的，这一对是柱面采样用的。这里给两条不同的斜率，接反会显出来。
+    // 这里故意给 texcoord 一对与网格不同的数据。**产品路径上它们是同一份**
+    // （旧实现把同一个 rolling mesh 同时交给两个 stage），但四个字段是独立接线的，
+    // 给不同的值才能看出接反。
     auto masterTexcoord = makeMesh(*pool, *access, meshWidth, meshHeight, false);
     auto slaveTexcoord = makeMesh(*pool, *access, meshWidth, meshHeight, true);
     check(master.hasValue() && slave.hasValue() && masterMask.hasValue() &&

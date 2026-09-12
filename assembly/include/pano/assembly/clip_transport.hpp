@@ -47,8 +47,9 @@ struct ClipTransportOptions {
     std::optional<ColorSpec> color;
 
     // 会话里两路相机的号。OSV 第一路是 slave、第二路是 master。
-    CameraID masterCamera{0};
-    CameraID slaveCamera{1};
+    // **0 是"未指定"**，所以默认是 1/2 而不是 0/1。
+    CameraID masterCamera{1};
+    CameraID slaveCamera{2};
 
     // 连续多少轮"既提交不进去、也取不出样本"之后放弃。
     //
