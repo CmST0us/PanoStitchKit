@@ -40,10 +40,13 @@ struct PanoRectMrtOutput {
     float4 lower [[color(1)]];
 };
 
+#ifndef PANOSTITCHKIT_VALID_UV
+#define PANOSTITCHKIT_VALID_UV
 inline bool panostitchkit_valid_uv(float2 uv) {
     return all(isfinite(uv)) &&
            all(uv >= float2(0.0f)) && all(uv <= float2(1.0f));
 }
+#endif
 
 fragment PanoRectMrtOutput panostitchkit_pano_rect_fragment(
     PanoRectRasterData input [[stage_in]],

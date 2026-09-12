@@ -14,14 +14,23 @@ constexpr const char* kPipelineName = "cpst_cylinder";
 
 // 源码逐字取自 src/metal_gpu.cpp 的 kPanostitchKitMetalSource：公共前导、
 // panostitchkit_valid_uv，以及第 64 行之后的柱面部分。不重打。
+//
+// `panostitchkit_valid_uv` 带包含保护，**因为组合根会把这份源码与 PanoRect 那份
+// 拼进同一个 Metal 默认库**：一个 `MetalContext` 只有一个默认库，而两个 kernel 各有
+// 自己的源码。没有保护时拼接直接编译失败（"redefinition of
+// panostitchkit_valid_uv"）——两份源码各自都编得过，只是从来没有人把它们放进过同一个
+// 库。这就是 `assembly/` 那一层一装起来就撞到的第一件事。
 constexpr const char* kCylinderShader = R"METAL(
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef PANOSTITCHKIT_VALID_UV
+#define PANOSTITCHKIT_VALID_UV
 inline bool panostitchkit_valid_uv(float2 uv) {
     return all(isfinite(uv)) &&
            all(uv >= float2(0.0f)) && all(uv <= float2(1.0f));
 }
+#endif
 
 
 struct CylinderRasterData {

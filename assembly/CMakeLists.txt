@@ -1,0 +1,33 @@
+# 组合根。**唯一允许同时依赖 `platforms/` 与 `plugins/` 的地方。**
+#
+# 架构的每一层都刻意不认识别的层，那意味着没有任何一层能把它们装起来；在这一层
+# 之前，唯一装得起来的地方是测试文件——于是"新架构能跑"这句话只对测试成立。
+
+add_library(pano_assembly STATIC
+    src/machine.cpp
+)
+add_library(Pano::Assembly ALIAS pano_assembly)
+
+target_include_directories(pano_assembly
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(pano_assembly
+    PUBLIC Pano::Kit Pano::Platform Pano::Runtime
+           Pano::HostProvider Pano::ProviderMetal Pano::ProviderGles
+           Pano::InteropDmaBuf Pano::InteropNegotiator
+           Pano::ProviderRockchipRga Pano::ProviderRockchipMpp)
+if(APPLE)
+    target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo)
+endif()
+target_compile_features(pano_assembly PUBLIC cxx_std_20)
+set_target_properties(pano_assembly PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_assembly_machine tests/test_machine.cpp)
+    target_link_libraries(pano_test_assembly_machine PRIVATE Pano::Assembly)
+    set_target_properties(pano_test_assembly_machine PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.machine COMMAND pano_test_assembly_machine)
+    set_tests_properties(assembly.machine PROPERTIES
+        TIMEOUT 300 LABELS "modules;assembly")
+endif()
