@@ -39,9 +39,17 @@
 #include "pano/platforms/gles/transfer.hpp"
 #include "pano/platforms/rockchip/hevc_decoder.hpp"
 
+#include "gles_flip_parity.hpp"
+
 namespace {
 
 int failures = 0;
+
+// 这一条喂的是真解码帧（3840²），边界样本比合成夹具多：板子上量到的是
+// 1/16384 到 19/32768（0.006%–0.06%）。上限与另两条一致，理由见
+// `gles_flip_parity.hpp`。
+constexpr double kMaxRoundingFraction = 0.005;
+constexpr double kMinInvertedFraction = 0.05;
 
 void check(bool ok, const std::string& what) {
     std::printf("  %s %s\n", ok ? "[ok]  " : "[FAIL]", what.c_str());
@@ -244,6 +252,7 @@ int main() {
 
     unsigned nonZeroOutputs = 0;
     unsigned compared = 0;
+    unsigned rowOrderGuards = 0;
     for (const Layout& layout : layouts) {
         std::printf("\n原生布局：%s\n", layout.name);
         std::vector<rk::DecodedFrame> frames;
@@ -373,24 +382,42 @@ int main() {
                 ++nonZeroOutputs;
             }
 
+            // D-8 之后这一条不再是"逐字节相同"，而是"只差光栅舍入"——理由与
+            // 判据都在 `gles_flip_parity.hpp` 的抬头里。
             const auto compare = [&](const panostitchkit::Image& want,
                                      const std::vector<std::uint8_t>& got,
                                      const char* which) {
-                std::size_t differing = 0;
-                for (std::size_t row = 0; row < item.rowCount; ++row) {
-                    const std::uint8_t* a =
-                        want.pixels.data() + row * want.row_stride;
-                    const std::uint8_t* b = got.data() + row * rowStride;
-                    for (std::size_t byte = 0; byte < rowStride; ++byte) {
-                        if (a[byte] != b[byte]) ++differing;
-                    }
+                const psk_test::FlipParity parity = psk_test::compareRowsBytes(
+                    want.pixels.data(), want.row_stride, got.data(), rowStride,
+                    item.rowCount, rowStride);
+                psk_test::printParity(which, parity);
+                check(parity.withinRoundingNoise(kMaxRoundingFraction),
+                      tag + "：" + which +
+                          " 与旧实现只差光栅舍入（每处正好一步）");
+                // 行序守卫只在参照自身不上下对称时才谈得上——有的行区间整段
+                // 落在某只眼的覆盖之外，那一格全黑，倒置与原样逐位相同。
+                const std::vector<std::uint8_t> inverted =
+                    psk_test::invertRowsBytes(want.pixels.data(),
+                                              want.row_stride, item.rowCount,
+                                              rowStride);
+                const psk_test::FlipParity symmetry =
+                    psk_test::compareRowsBytes(want.pixels.data(),
+                                               want.row_stride,
+                                               inverted.data(), rowStride,
+                                               item.rowCount, rowStride);
+                if (symmetry.fraction() <= kMinInvertedFraction) {
+                    std::printf("      %s：参照上下对称（%.4f%%），"
+                                "这一格不含行序信息，守卫跳过\n",
+                                which, symmetry.fraction() * 100.0);
+                    return;
                 }
-                if (differing != 0) {
-                    std::printf("      %s：%zu / %zu 字节不同\n", which, differing,
-                                rowStride * item.rowCount);
-                }
-                check(differing == 0,
-                      tag + "：" + which + " 与旧实现逐字节相同");
+                const psk_test::FlipParity against = psk_test::compareRowsBytes(
+                    inverted.data(), rowStride, got.data(), rowStride,
+                    item.rowCount, rowStride);
+                check(against.fraction() > kMinInvertedFraction,
+                      tag + "：" + which +
+                          " 与上下倒置的参照差得多得多（行序守卫）");
+                ++rowOrderGuards;
             };
             compare(wantUpper, upper, "upper");
             compare(wantLower, lower, "lower");
@@ -402,6 +429,8 @@ int main() {
     // "逐字节相同"可以由两边都没渲染而成立。
     check(compared == 8U, "两种原生布局 × 四组几何都比过了");
     check(nonZeroOutputs > 0U, "至少有一组渲染出了非零像素");
+    std::printf("  行序守卫真的跑过 %u / 16 格\n", rowOrderGuards);
+    check(rowOrderGuards >= 8U, "行序守卫至少在八格上真的跑过");
 
     std::printf("\n%s\n", failures == 0 ? "全部一致" : "有不一致");
     return failures == 0 ? 0 : 1;
