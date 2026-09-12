@@ -124,4 +124,57 @@ Result<ColumnCompensationStorage> buildColumnCompensation(
     const CompensationAlphaLayout& alpha, std::size_t factorWidth,
     std::size_t alphaSourceHeight, float extentScale);
 
+// —— 一条片段的逐帧补偿 ——
+//
+// 把"构造 → 分析 → 摆成 view"三步串成一条有状态的驱动，理由与
+// `Oq101GeometryDriver` 逐字相同：这一层只有顺序与**跨帧状态**（块均值的历史、
+// 归一化直方图、上一帧的增益、首帧标志），而算法都在别处、也都各自逐位对照过。
+//
+// 三件不报错就发现不了的事：
+//
+//   1. **状态整份换出去，失败时原封不动。** `analyzeCompensationImages` 本来就不改
+//      调用方的 state（它在结果里给出新的一份）；这里守住"摆 view 也成功了才换"。
+//   2. **首帧标志跟着那一份状态一起换。** 它由 `analyzeCompensationImages` 在返回的
+//      状态里落下，驱动只负责"整帧成功了才把那一份换进来"——半帧成功换进去会让第二帧
+//      拿一份没有历史的滤波结果，而时域滤波第二帧才生效。
+//   3. **alpha 布局是片段级的**，只建一次。每帧重建不会报错，只是白算——而它里面
+//      有 `pow` 与双向指数平滑。
+class CompensationFrameDriver {
+public:
+    // `renderWidth` / `renderHeight` 与 `extentHeight` 的含义见
+    // `initializeCompensation`。它们决定 DSP 几何与 extent，而 extent 必须大于 1。
+    static Result<CompensationFrameDriver> create(std::size_t renderWidth,
+                                                 std::size_t renderHeight,
+                                                 std::size_t extentHeight = 0);
+
+    // 输入是**已经准备好的 DSP 统计图**，不是原始鱼眼——与
+    // `analyzeCompensationImages` 同一条要求。
+    //
+    // 返回的 storage 自己持有底下的数组；`view()` 出来的 span 指向它。
+    Result<ColumnCompensationStorage> advance(
+        const platforms::host::ImageSpan& first,
+        const platforms::host::ImageSpan& second);
+
+    // 等价于重建一个分析器：清掉历史与首帧标志。
+    void reset();
+
+    std::size_t frameCount() const noexcept { return frames_; }
+    const CompensationImageOptions& options() const noexcept { return options_; }
+    // 片段级的 alpha 布局。诊断与对照用。
+    const CompensationAlphaLayout& alpha() const noexcept { return alpha_; }
+
+private:
+    CompensationFrameDriver(CompensationInitialization initialization,
+                            CompensationAlphaLayout alpha,
+                            std::size_t renderWidth, std::size_t alphaHeight);
+
+    CompensationImageState state_;
+    CompensationImageOptions options_;
+    CompensationAlphaLayout alpha_;
+    CompensationImageState initialState_;
+    std::size_t renderWidth_ = 0;
+    std::size_t alphaHeight_ = 0;
+    std::size_t frames_ = 0;
+};
+
 }  // namespace pano::recipes::studio1211
