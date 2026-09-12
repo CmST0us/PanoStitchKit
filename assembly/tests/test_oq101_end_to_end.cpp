@@ -344,6 +344,70 @@ int main() {
 
     check(session.value()->finish().operator bool(), "收尾");
 
+    // ---- 六、转码那条图：会话的形态 ----
+    //
+    // `transportClip` 要的正是"从解码开始、到编码结束"的那种会话，而会话的形态由
+    // **计划的第一步与最后一步**决定。这一段验的就是那条计划编得出来、而且形态对。
+    // 真素材那一趟（真的 HEVC 字节进、真的 MP4 出）还要一份码流夹具，那是下一步。
+    {
+        MachineOptions withCodec;
+        withCodec.enableGpu = false;
+        withCodec.enableRga = false;
+        withCodec.enableDmaBuf = false;
+        // 硬件编解码要开：没有它这条计划会如实说"缺 videoDecoding"。
+        withCodec.enableHardwareCodec = true;
+        auto codecMachine = Machine::probe(withCodec);
+        check(codecMachine.hasValue(), "再探一台开着编解码的机器");
+        if (codecMachine) {
+            Machine& coded = *codecMachine.value();
+            check(registerStudio1211(coded, assets).hasValue(),
+                  "在这台上也登记配方");
+            recipe::Oq101GraphOptions transcodeOptions;
+            transcodeOptions.transcode = true;
+            auto transcodeGraph =
+                recipe::buildOq101StageGraph(configuration, transcodeOptions);
+            check(transcodeGraph.hasValue(), "转码那条图");
+            if (transcodeGraph) {
+                Context codedContext = coded.makeContext();
+                auto transcodePlan = codedContext.prepare(asset, composition,
+                                                          transcodeGraph.value());
+                if (!transcodePlan) {
+                    // 这台机器上没有编解码 provider 时如实说明，而不是让
+                    // "形态不对"与"根本没编出来"混在一起。
+                    std::printf("  [说明] 转码计划编不出来：%s\n",
+                                transcodePlan.error().describe().c_str());
+                    const std::string described =
+                        transcodePlan.error().describe();
+                    check(described.find("VideoDecoding") != std::string::npos ||
+                              described.find("VideoEncoding") !=
+                                  std::string::npos,
+                          "编不出来的理由是缺编解码能力，不是别的");
+                } else {
+                    auto transcodeSession =
+                        transcodePlan.value().makeFrameSession();
+                    check(transcodeSession.hasValue(), "转码会话建起来");
+                    if (transcodeSession) {
+                        check(transcodeSession.value()->decodesInput(),
+                              "转码会话从解码开始");
+                        check(transcodeSession.value()->encodesOutput(),
+                              "转码会话以编码结束");
+                        // **反向**：交已解码的观测那条口是关着的。这一条说明形态
+                        // 真的改变了行为，而不只是两个布尔翻了一下。
+                        CameraObservation observation;
+                        observation.camera = kMaster;
+                        observation.image = master.value();
+                        observation.presentationTime = presentation;
+                        observation.duration = duration;
+                        check(!transcodeSession.value()->submit(observation),
+                              "转码会话拒绝已解码的观测");
+                        check(!transcodeSession.value()->tryReceive(),
+                              "转码会话也不给拼好的帧");
+                    }
+                }
+            }
+        }
+    }
+
     if (failures == 0) {
         std::printf("  从 Machine 到一张全景，中间没有一行夹具注册\n");
     }
