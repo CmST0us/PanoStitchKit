@@ -324,6 +324,11 @@ if(PANOSTITCHKIT_HAS_GLES_GPU)
         Pano::ProviderGles Pano::HostProvider Pano::RecipeStudio1211
         Pano::RecipeStudio1211Gles)
     set_tests_properties(sdk.migration_gles_ai_prepare PROPERTIES LABELS "migration")
+    # host 与旧实现 GLES 之间还剩多少差，逐步量。它断言的是**差多少**与
+    # **什么性质**，见文件抬头。
+    psk_test(gles_host_divergence cpp
+        Pano::ProviderGles Pano::HostProvider Pano::RecipeStudio1211)
+    set_tests_properties(sdk.gles_host_divergence PROPERTIES LABELS "migration")
     psk_test(migration_gles_cylinder cpp Pano::ProviderGles)
     set_tests_properties(sdk.migration_gles_cylinder PROPERTIES LABELS "migration")
     psk_test(migration_gles_pano_rect cpp Pano::ProviderGles)
