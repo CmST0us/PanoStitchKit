@@ -79,10 +79,43 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "提交的输入或输出数量与请求声明不一致");
     }
-    for (const ImageSurface& image : images) {
-        if (!image.valid() || image.domain() != kGlesDomain) {
+    // 两眼可以是 DMA-BUF（板子上解码器的缓冲就在那儿），**其余一律 GLES**。
+    //
+    // 遮罩、网格与输出不走这条路：这个 adapter 不做跨域搬运，它只是能**直接采**
+    // 一块已经协商好可以原生共享的 DMA-BUF。
+    const std::size_t eyeCount =
+        request.kernel == kPanoRectKernel ? 2U : 0U;
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        const ImageSurface& image = images[index];
+        if (!image.valid()) {
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                             "输入图像无效或不在 GLES 资源域上");
+                             "输入图像无效");
+        }
+        const bool eye = index < eyeCount;
+        const bool onGles = image.domain() == kGlesDomain;
+        const bool onDmaBuf = image.domain() == interop::dmabuf::kDmaBufDomain;
+        if (onGles) continue;
+        if (eye && onDmaBuf) continue;
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         eye ? "两眼输入必须在 GLES 或 DMA-BUF 资源域上"
+                             : "除两眼之外的输入必须在 GLES 资源域上")
+            .with("index", std::to_string(index))
+            .with("domain", std::string{image.domain().name()});
+    }
+    if (eyeCount == 2U) {
+        // **两眼必须同侧。** `PanoRectBindings` 的抬头写着 external 为真时两个
+        // 描述都要给；混着来会编译通过而采样到错误的坐标系，且不报错。
+        const bool first = images[0].domain() == interop::dmabuf::kDmaBufDomain;
+        const bool second = images[1].domain() == interop::dmabuf::kDmaBufDomain;
+        if (first != second) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "两眼必须同时是 DMA-BUF 或同时是 GLES 纹理");
+        }
+        if (first && dmaBufPool_ == nullptr) {
+            // 没有池就无从把租约换成原生 `Image`。如实拒绝，而不是悄悄退回一条
+            // 经主机内存的路——那正是这条零拷贝边要避免的事。
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "这个 adapter 没有 DMA-BUF 池，收不了 DMA-BUF 的两眼");
         }
     }
     for (const BufferSurface& buffer : buffers) {
@@ -110,10 +143,15 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
     std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
-    if (!isRgba16Float(images[0].descriptor()) ||
-        !isRgba16Float(images[1].descriptor())) {
+    // GLES 的两眼是 RGBA16Float；DMA-BUF 的两眼是解码器给的原生格式
+    // （NV12 / NV15 / AFBC），由导入器绑成外部纹理。两者不是同一个判据。
+    const bool externalEyes =
+        images[0].domain() == interop::dmabuf::kDmaBufDomain;
+    if (!externalEyes &&
+        (!isRgba16Float(images[0].descriptor()) ||
+         !isRgba16Float(images[1].descriptor()))) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "PanoRect 的两眼输入必须是 RGBA16Float");
+                         "PanoRect 的两眼输入（GLES 域）必须是 RGBA16Float");
     }
     if (!isMask(images[2].descriptor()) || !isMask(images[3].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
@@ -163,16 +201,44 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
     const auto texture = [&](const ImageSurface& surface) {
         return pool_->textureFor(surface.lease().descriptor());
     };
-    auto master = texture(images[0]);
-    if (!master) return std::move(master).error();
-    auto slave = texture(images[1]);
-    if (!slave) return std::move(slave).error();
+    // DMA-BUF 的两眼走 EGL 导入。`retainAllocation` 为真：缓存自己 dup 一份 fd
+    // 并按**分配身份**匹配，于是同一块分配跨帧不重复导入而又不拖住分配器。
+    interop::dmabuf::Image masterImage;
+    interop::dmabuf::Image slaveImage;
+    if (externalEyes) {
+        auto first = dmaBufPool_->imageFor(images[0].lease().descriptor());
+        if (!first) return std::move(first).error();
+        auto second = dmaBufPool_->imageFor(images[1].lease().descriptor());
+        if (!second) return std::move(second).error();
+        masterImage = std::move(first).value();
+        slaveImage = std::move(second).value();
+
+        platforms::gles::DmaBufImportCache::Options options;
+        options.retainAllocation = true;
+        auto masterImport =
+            imports_.import("studio1211.pano_rect.master", masterImage, options);
+        if (!masterImport) return std::move(masterImport).error();
+        auto slaveImport =
+            imports_.import("studio1211.pano_rect.slave", slaveImage, options);
+        if (!slaveImport) return std::move(slaveImport).error();
+        bindings.masterTexture = masterImport.value().texture;
+        bindings.slaveTexture = slaveImport.value().texture;
+        bindings.external = true;
+        bindings.masterImage = &masterImage;
+        bindings.slaveImage = &slaveImage;
+    }
+    if (!externalEyes) {
+        auto master = texture(images[0]);
+        if (!master) return std::move(master).error();
+        auto slave = texture(images[1]);
+        if (!slave) return std::move(slave).error();
+        bindings.masterTexture = master.value();
+        bindings.slaveTexture = slave.value();
+    }
     auto masterMask = texture(images[2]);
     if (!masterMask) return std::move(masterMask).error();
     auto slaveMask = texture(images[3]);
     if (!slaveMask) return std::move(slaveMask).error();
-    bindings.masterTexture = master.value();
-    bindings.slaveTexture = slave.value();
     bindings.masterMask = masterMask.value();
     bindings.slaveMask = slaveMask.value();
 
