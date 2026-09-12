@@ -59,8 +59,29 @@ cd ~/$work && git checkout -f --detach $head && git clean -qfd
 cmake --preset linux-rk3588-dev >/dev/null
 cmake --build --preset linux-rk3588-dev --parallel \$(nproc) >/dev/null
 
-~/$baseline_dir/build/linux-rk3588/bin/pano-stitch $material /tmp/parity-baseline.mp4 ${cli_args[*]:-} 2>&1 | tail -1
-~/$work/build/linux-rk3588-dev/bin/pano-stitch $material /tmp/parity-head.mp4 ${cli_args[*]:-} 2>&1 | tail -1
+# **先删掉上一轮的产物。** CLI 见到已存在的输出会拒绝导出
+# （stage=failed error=Output already exists），而管道里的 tail 又把它的退出码
+# 吃掉了——于是这个脚本会把**两个陈旧文件**的摘要拿来比，得出"一致"。
+# 2026-09-12 实测踩到过：两次导出都没跑，报告却是绿的。
+rm -f /tmp/parity-baseline.mp4 /tmp/parity-head.mp4
+
+# **退出码必须看。** 不要用管道接 tail：那会让 pano-stitch 的失败变成 tail 的成功。
+# 日志留到文件里，失败时把它打出来。
+if ! ~/$baseline_dir/build/linux-rk3588/bin/pano-stitch $material /tmp/parity-baseline.mp4 ${cli_args[*]:-} >/tmp/parity-baseline.log 2>&1; then
+    echo '基线导出失败：' >&2; tail -20 /tmp/parity-baseline.log >&2; exit 1
+fi
+tail -1 /tmp/parity-baseline.log
+if ! ~/$work/build/linux-rk3588-dev/bin/pano-stitch $material /tmp/parity-head.mp4 ${cli_args[*]:-} >/tmp/parity-head.log 2>&1; then
+    echo '当前树导出失败：' >&2; tail -20 /tmp/parity-head.log >&2; exit 1
+fi
+tail -1 /tmp/parity-head.log
+
+# 产物必须真的存在且非空——退出码为零但没写出文件的那种失败也要拦住。
+for output in /tmp/parity-baseline.mp4 /tmp/parity-head.mp4; do
+    if [ ! -s "\$output" ]; then
+        echo "导出没有产出 \$output" >&2; exit 1
+    fi
+done
 
 echo '=== SHA-256 ==='
 sha256sum /tmp/parity-baseline.mp4 /tmp/parity-head.mp4
