@@ -6,6 +6,7 @@
 add_library(pano_assembly STATIC
     src/clip_transport.cpp
     src/studio1211_bindings.cpp
+    src/studio1211_geometry.cpp
     src/machine.cpp
     src/studio1211.cpp
 )
@@ -21,7 +22,7 @@ target_link_libraries(pano_assembly
            Pano::ProviderRockchipRknn
            Pano::RecipeStudio1211 Pano::RecipeStudio1211Metal
            Pano::RecipeStudio1211Gles
-           Pano::ContainerOsv Pano::ContainerMp4)
+           Pano::ContainerOsv Pano::ContainerMp4 Pano::CameraDji)
 if(APPLE)
     target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo)
 endif()
@@ -61,6 +62,17 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_assembly_studio1211_bindings)
     set_tests_properties(assembly.studio1211_bindings PROPERTIES
         TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
+
+    add_executable(pano_test_assembly_studio1211_geometry
+        tests/test_studio1211_geometry.cpp)
+    target_link_libraries(pano_test_assembly_studio1211_geometry
+        PRIVATE Pano::Assembly)
+    set_target_properties(pano_test_assembly_studio1211_geometry PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.studio1211_geometry
+        COMMAND pano_test_assembly_studio1211_geometry)
+    set_tests_properties(assembly.studio1211_geometry PROPERTIES
+        TIMEOUT 600 LABELS "modules;assembly")
 
     add_executable(pano_test_assembly_oq101_end_to_end
         tests/test_oq101_end_to_end.cpp)
