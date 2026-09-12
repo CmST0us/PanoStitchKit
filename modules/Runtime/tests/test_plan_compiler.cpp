@@ -539,6 +539,63 @@ void testEmptyAndInvalidGraphs() {
     if (!rejected) CHECK(rejected.error().code() == ErrorCode::invalidFormat);
 }
 
+
+// `dependsOn` 在**编译期**核对，不是到执行期才发现。
+//
+// 为什么要它：有些顺序约束不体现在数据流上。HighPrecision 的 `blend` 要用 `warp`
+// 留下的遮罩，而那是张量、`ImageDescriptor` 表达不了，于是它不出现在 blend 的输入
+// 里。此前这条约束只在 provider 内部检查，图搭反了要到第一帧才失败——而那时诊断
+// 说的是"没有待定帧"，指向一个看起来与顺序无关的原因。
+void testStageOrderPreconditionIsChecked() {
+    const DeviceCatalog catalog = makeCatalog();
+    ProviderRegistry registry;
+    (void)registry.add<ImageProcessing>("fake.gpu.image", kGpu,
+                                        std::make_shared<NoopImageProcessing>());
+    (void)registry.add<VideoEncoderFactory>("fake.gpu.encode", kGpu,
+                                      std::make_shared<NoopEncoderFactory>());
+    const CapabilityGraph graph{catalog, registry};
+    FakeInterop interop;
+    PlanCompiler compiler{catalog, graph, interop};
+
+    // 正面对照：声明了一条**满足**的前置条件，照样编得出来。少了它，"永远拒绝"
+    // 也能让下面两条通过。
+    StageGraph ordered = makeGraph();
+    if (ordered.stages.size() >= 2U) {
+        ordered.stages[1].dependsOn = {ordered.stages[0].stage};
+        CHECK(compiler.compile(ordered, ExecutionPolicy{}).hasValue());
+    }
+
+    // 前置 stage 在它**之后**：拒绝。
+    StageGraph reversed = makeGraph();
+    if (reversed.stages.size() >= 2U) {
+        reversed.stages[0].dependsOn = {reversed.stages[1].stage};
+        auto refused = compiler.compile(reversed, ExecutionPolicy{});
+        CHECK(!refused);
+        if (!refused) {
+            CHECK(refused.error().code() == ErrorCode::invalidArgument);
+            // 诊断要说出缺的是哪一个。只说"顺序不对"得靠人去比。
+            CHECK(refused.error().describe().find("requires") !=
+                  std::string::npos);
+        }
+    }
+
+    // 依赖一个**根本不在图里**的 stage：同样拒绝。写错 StageID 是最常见的那种
+    // 错，而它与"顺序反了"的后果相同。
+    StageGraph missing = makeGraph();
+    if (!missing.stages.empty()) {
+        missing.stages.back().dependsOn = {StageID{9999}};
+        CHECK(!compiler.compile(missing, ExecutionPolicy{}));
+    }
+
+    // 依赖自己：拒绝。它走的是同一条规则（本 stage 还没进"已见过"的集合），
+    // 所以编译器里**没有**单独一条自依赖检查——加过一条，变异实测它是死代码。
+    StageGraph selfDependent = makeGraph();
+    if (!selfDependent.stages.empty()) {
+        selfDependent.stages.front().dependsOn = {
+            selfDependent.stages.front().stage};
+        CHECK(!compiler.compile(selfDependent, ExecutionPolicy{}));
+    }
+}
 }  // namespace
 
 int main() {
@@ -554,6 +611,7 @@ int main() {
     testMultipleOutputsCostAndFingerprintMore();
     testImageStagesAreSingleOutput();
     testEmptyAndInvalidGraphs();
+    testStageOrderPreconditionIsChecked();
 
     if (failures != 0) {
         std::cerr << failures << " plan compiler assertion(s) failed\n";

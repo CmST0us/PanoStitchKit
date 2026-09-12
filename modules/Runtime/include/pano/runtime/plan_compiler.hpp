@@ -32,6 +32,18 @@ struct StageRequirement {
     // 该 stage 是否必须由加速实现承担。用于严格硬件模式。
     bool requiresAcceleration = false;
 
+    // 这一步**必须在哪些 stage 之后**。
+    //
+    // 线性链上"在之后"就是"下标更小"，所以这不是排序信息——它是一条**可以被检查
+    // 的前置条件**。为什么需要它：有些顺序约束不体现在数据流上。HighPrecision 的
+    // `blend` 要用 `warp` 留下的遮罩，而那份遮罩是 `[1,3,96,768]` 的张量，
+    // `ImageDescriptor` 表达不了，于是它不出现在 stage 的输入里。此前这条约束**只
+    // 在 provider 内部检查**：图搭反了要到第一帧才失败，而那时诊断说的是"没有待定
+    // 帧"，指向一个看起来与顺序无关的原因。
+    //
+    // 声明它的是配方——只有配方知道哪两步之间有这种隐含的先后。编译器只核对。
+    std::vector<StageID> dependsOn;
+
     // 编译期问候选"这一步你到底能不能做"的探针。
     //
     // **只按能力过滤是不够的。** `ComputeProviding::supports()` 的注释写着
