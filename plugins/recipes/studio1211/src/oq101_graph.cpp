@@ -104,6 +104,9 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     Oq101GraphOptions options;
     options.requireAcceleration = requireAcceleration;
     options.colorAdjust = colorAdjust;
+    // 位置参数的旧入口**保持原来的形状**（六步，不带全局旋转）：它的调用方与用例
+    // 都按六步写的，默认给它加一步会静默改掉那些计划。想要那一步的用结构体入口。
+    options.globalRotation = false;
     return buildOq101StageGraph(configuration, options);
 }
 
@@ -286,6 +289,24 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     cylinder.computeProbe = cylinderProbe;
     cylinder.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(cylinder));
+
+    if (options.globalRotation) {
+        StageRequirement rotate;
+        rotate.stage = kOq101GlobalRotationStage;
+        rotate.name = "OQ101 global rotation";
+        rotate.capability = capabilities::computeProviding;
+        rotate.output = makeRgba16Float(configuration.outputWidth,
+                                        configuration.outputHeight);
+        rotate.outputCount = 1;
+        ComputeRequest rotateProbe;
+        rotateProbe.kernel = kGlobalRotationKernel;
+        rotateProbe.imageInputCount = 1;
+        rotateProbe.bufferInputCount = 0;
+        rotateProbe.parameterBytes = sizeof(GlobalRotationKernelParameters);
+        rotate.computeProbe = rotateProbe;
+        rotate.requiresAcceleration = requireAcceleration;
+        graph.stages.push_back(std::move(rotate));
+    }
 
     if (options.transcode) {
         StageRequirement pack;

@@ -16,6 +16,7 @@
 
 #include "pano/core/result.hpp"
 #include "pano/recipes/studio1211/eis_rotation.hpp"
+#include "pano/recipes/studio1211/eis_runtime.hpp"
 
 namespace pano::recipes::studio1211 {
 
@@ -38,6 +39,20 @@ using pano::GlobalRotation3;
 Result<GlobalRotation3> composeGlobalRotation(
     const EisMatrix4& directionLock,
     const EisMatrix4& eisAndHorizontal,
+    const GlobalRotation3& userRotation = {});
+
+// 从**已经合成好的** Studio 视图矩阵接着做：把 double 行主序的
+// `(Cᵗ·(D·E)·C)ᵗ` 收窄为 float，再按产品顺序组成
+// `userRotation * studioView * Ry(-π/2)`。
+//
+// 与上面那条的区别只在**起点**：那一条从 D 与 E 开始，自己算 `D*E` 与基变换；
+// 这一条接的是 `composeStudioViewMatrix` 的产物。逐帧驱动走的是后者——`D*E` 的
+// 收窄顺序是契约（先窄到 float 再用 FMA 相乘），让它在两处各算一遍就是留两份
+// 可以分叉的事实。
+//
+// 收窄不了（非有限、超出 float 范围）或退化时**拒绝**，不给一个看起来合法的矩阵。
+Result<GlobalRotation3> makeOsmo360GlobalRotation(
+    const EisRuntimeMatrix3& studioView,
     const GlobalRotation3& userRotation = {});
 
 }  // namespace pano::recipes::studio1211

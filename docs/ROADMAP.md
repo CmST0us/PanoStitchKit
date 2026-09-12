@@ -3808,8 +3808,24 @@ PanoRect 与 Cylinder 各有自己的着色器源码，两份都定义了 `panos
      ——远短于 1 kHz IMU 的一个采样周期，2400 条切片全部落在同一对姿态之间、逐位相同，
      "采样位置算错了"因此不可观测。LRO 是每行的纳秒数，对 30 fps 的 3840 行在 8600
      这个量级。
+   * **全局旋转那一步此前整个缺着。** 旧实现在 Cylinder 之后还有一步（GLES 那条单独
+     调 `renderGlobalRotationRgba16Float`，Metal 那条与 Cylinder 融进一次调用），而新链
+     的 `cylinder_cpst` 参数块里没有旋转矩阵，于是谁都没做——交出来的全景没有经过增稳
+     与坐标基变换。**不报错，画面只是朝向不对。** 现在它是
+     `kOq101GlobalRotationStage`，`Oq101GraphOptions::globalRotation` **默认为真**
+     （它是产品链的一部分，不是可选后处理）；位置参数那条旧入口刻意保持六步，用例
+     断言这个"故意的不同"。做成单独一步而不是塞进 Cylinder：塞进去要改那个 kernel 的
+     参数块，而它的数值被逐位迁移测试钉着。
+   * 配套补上 `makeOsmo360GlobalRotation`：从**已经合成好的** Studio 视图矩阵接着做
+     （收窄到 float、再乘 `Ry(-π/2)` 与用户旋转）。`D*E` 的收窄顺序是契约，让它在
+     `composeStudioViewMatrix` 与 `composeGlobalRotation` 两处各算一遍就是留两份可以
+     分叉的事实。`sdk.migration_osmo360_global_rotation` 与旧实现逐位对照，四组 seed ×
+     两种用户旋转，拒绝路径（NaN / 超出 float 范围 / 退化）也在同一处拒绝。
+   * `assembly.oq101_end_to_end` 现在跑**两帧**，只换旋转矩阵：过半的半字必须不同。
+     四个变异（矩阵不进参数块、绑定不挂、图里不加、kernel 忽略矩阵）全部被抓。
    * 还差的是与 `b31bddd` 的**逐字节对拍**：那要真素材（板子上有 `test.OSV`）跑完整
-     两条链再逐字节比。现编的码流只能证明链路通，证明不了数值。
+     两条链再逐字节比，而新链还缺**补偿求解的逐帧接线**（CPST 那七张表现在能算能传，
+     但没有人按帧从 DSP 统计图算出来）。现编的码流只能证明链路通，证明不了数值。
 
 ---
 

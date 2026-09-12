@@ -255,6 +255,9 @@ int main() {
     {
         recipe::Oq101GraphOptions options;
         options.transcode = true;
+        // **这一条只问转码那几步**，所以把全局旋转关掉——它默认为真（它是产品链的
+        // 一部分），开着会让"多几步"这个数字同时包含它。全局旋转另有一段。
+        options.globalRotation = false;
         auto plain = recipe::buildOq101StageGraph(configuration);
         auto transcode = recipe::buildOq101StageGraph(configuration, options);
         check(plain.hasValue() && transcode.hasValue(), "两张图都造得出");
@@ -361,9 +364,14 @@ int main() {
         check(!recipe::buildOq101StageGraph(noInput, options),
               "转码时缺单眼尺寸被拒绝");
 
-        // 结构体入口与位置参数入口给出同一张图。
+        // 结构体入口与位置参数入口：**位置参数那条刻意保持六步**。
+        //
+        // `globalRotation` 在结构体里默认为真（它是产品链的一部分），而位置参数那条
+        // 旧入口的调用方与用例都按六步写的——给它加一步会静默改掉那些计划。所以两个
+        // 入口在这一项上**故意不同**，而"故意的不同"必须被断言。
         recipe::Oq101GraphOptions colorOnly;
         colorOnly.colorAdjust = true;
+        colorOnly.globalRotation = false;
         auto viaStruct = recipe::buildOq101StageGraph(configuration, colorOnly);
         auto viaPositional =
             recipe::buildOq101StageGraph(configuration, false, true);
@@ -372,10 +380,32 @@ int main() {
         if (viaStruct && viaPositional) {
             check(viaStruct.value().stages.size() ==
                       viaPositional.value().stages.size(),
-                  "两个入口的 stage 数相同");
+                  "关掉全局旋转之后两个入口的 stage 数相同");
             check(viaStruct.value().stages.back().computeProbe->kernel ==
                       viaPositional.value().stages.back().computeProbe->kernel,
                   "两个入口选了同一个 Cylinder 变体");
+        }
+        auto positionalDefault = recipe::buildOq101StageGraph(configuration);
+        recipe::Oq101GraphOptions structDefault;
+        auto structured =
+            recipe::buildOq101StageGraph(configuration, structDefault);
+        check(positionalDefault.hasValue() && structured.hasValue(),
+              "两个默认都造得出");
+        if (positionalDefault && structured) {
+            check(structured.value().stages.size() ==
+                      positionalDefault.value().stages.size() + 1U,
+                  "结构体的默认多一步（全局旋转）");
+            check(structured.value().stages.back().stage ==
+                      recipe::kOq101GlobalRotationStage,
+                  "多出来的那一步是全局旋转");
+            check(structured.value().stages.back().computeProbe.has_value() &&
+                      structured.value()
+                              .stages.back()
+                              .computeProbe->imageInputCount == 1U,
+                  "它的探针是一张图进");
+            check(positionalDefault.value().stages.back().stage ==
+                      recipe::kOq101CylinderStage,
+                  "位置参数那条仍然以 Cylinder 结束");
         }
     }
 

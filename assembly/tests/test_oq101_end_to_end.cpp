@@ -190,7 +190,11 @@ int main() {
 
     // ---- 二、编计划 ----
     const recipe::Oq101Configuration configuration = makeConfiguration();
-    auto graph = recipe::buildOq101StageGraph(configuration);
+    // **带上全局旋转那一步。** 它是产品链的一部分——旧实现在 Cylinder 之后无条件
+    // 做它，而新链此前整个缺着（`cylinder_cpst` 的参数块里没有旋转矩阵）。
+    recipe::Oq101GraphOptions graphOptions;
+    graphOptions.globalRotation = true;
+    auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
     check(graph.hasValue(), "六步的图");
     if (!graph) return 1;
 
@@ -255,7 +259,9 @@ int main() {
     // ---- 四、绑定挂到会话上 ----
     auto bindings = recipe::Oq101Bindings::create(configuration,
                                                  resources.value(),
-                                                 /*colorAdjust=*/false);
+                                                 /*colorAdjust=*/false,
+                                                 /*transcode=*/false,
+                                                 /*globalRotation=*/true);
     check(bindings.hasValue(),
           "绑定建起来" +
               (bindings ? std::string() : "：" + bindings.error().message()));
@@ -269,6 +275,7 @@ int main() {
     frame.stitchWidth = 0.2F;
     frame.meshContainsIntraFrameStabilization = true;
     frame.cpstSourceHeight = static_cast<std::int32_t>(kEyeSize);
+    // 单位矩阵是**合法但错**的值：它不报错，画面只是没有增稳。第一帧就用它当对照。
     check(bindings.value()->setFrameParameters(frame).operator bool(),
           "本帧参数写进去了");
 
@@ -338,6 +345,67 @@ int main() {
                 }
                 check(nonZero, "全景不是全零");
                 check(varies, "全景不是一片常数");
+            }
+        }
+    }
+
+    // ---- 全局旋转那一步真的在起作用 ----
+    //
+    // 同一对眼睛再跑一帧，只把旋转矩阵换掉：输出必须不同。少了这一条，"那一步
+    // 压根没接上"或者"矩阵没进参数块"都不可观测——两者都不报错，画面只是朝向不对。
+    {
+        recipe::Oq101FrameParameters turned = frame;
+        // 绕 z 轴转 90°：行主序。
+        turned.globalRotation.values = {{0.0F, -1.0F, 0.0F,
+                                         1.0F, 0.0F, 0.0F,
+                                         0.0F, 0.0F, 1.0F}};
+        check(bindings.value()->setFrameParameters(turned).operator bool(),
+              "换一个旋转矩阵");
+        const MediaTime second =
+            MediaTime::makeUnchecked(3000, 90000, clocks::presentation);
+        for (const auto& eye : {std::make_pair(kMaster, master.value()),
+                                std::make_pair(kSlave, slave.value())}) {
+            CameraObservation observation;
+            observation.camera = eye.first;
+            observation.image = eye.second;
+            observation.presentationTime = second;
+            observation.duration = duration;
+            check(session.value()->submit(observation).operator bool(),
+                  "提交第二帧的一路观测");
+        }
+        auto rotated = session.value()->tryReceive();
+        check(rotated.hasValue() && rotated.value().has_value(),
+              "第二帧跑出来了");
+        if (rotated && rotated.value()) {
+            ResourceAccess& access = *machine.hostAccess();
+            auto before = access.mapRead(result.output);
+            auto after = access.mapRead(rotated.value()->output);
+            check(before.hasValue() && after.hasValue(), "两帧都读得回");
+            if (before && after) {
+                auto firstPlane = before.value()->plane(0U);
+                auto secondPlane = after.value()->plane(0U);
+                check(firstPlane.hasValue() && secondPlane.hasValue(),
+                      "两个平面");
+                if (firstPlane && secondPlane) {
+                    std::size_t differing = 0;
+                    for (std::uint32_t y = 0; y < kPanoHeight; ++y) {
+                        const auto* a = reinterpret_cast<const std::uint16_t*>(
+                            firstPlane.value().data +
+                            y * firstPlane.value().rowStride);
+                        const auto* b = reinterpret_cast<const std::uint16_t*>(
+                            secondPlane.value().data +
+                            y * secondPlane.value().rowStride);
+                        for (std::uint32_t x = 0; x < kPanoWidth * 4U; ++x) {
+                            if (a[x] != b[x]) ++differing;
+                        }
+                    }
+                    // 过半的半字都不同，不是个别舍入差。
+                    check(differing >
+                              static_cast<std::size_t>(kPanoWidth) * kPanoHeight *
+                                  4U / 2U,
+                          "换了旋转矩阵之后过半的半字不同（" +
+                              std::to_string(differing) + "）");
+                }
             }
         }
     }
