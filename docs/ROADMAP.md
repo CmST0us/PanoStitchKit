@@ -4318,6 +4318,97 @@ macOS 89/89、modules 87/87、板子 90/90、五条边界检查全过、整片�
 
 ---
 
+## 7.8 GridSample 上了 NPU，warp 与 blend 有了自己的实现（2026-09-13）
+
+§7.7 结尾那三件里，第一件的两个子项都动了。
+
+### 一、`GridSample` 走自定义算子，板子上验收通过
+
+librknnrt 2.3.2 **没有 `GridSample` 的 CPU kernel**：只含一个它的最小 .rknn 在板子上
+`rknn_init` 就失败，而 NNFlow 里有十个（相关性查找）。编译期对此是沉默的——产物照常
+生成、那一步被标成 CPU，而"标成 CPU"与"CPU 上有这个 kernel"是两件事（这正是 D-7 的
+教训）。
+
+厂商给的路是自定义算子。做完的是三段：
+
+* **编译期**。导出器加一个 `--custom-grid-sample`，把 `resample` 写成
+  `rknn.custom` 域里的 `cstGridSample`。NNFlow 于是编得出来：670 个算子，十个自定义
+  节点落在 CPU 上、FLOAT16，`status=0`。
+* **运行期**。`platforms/providers/rockchip-rknn/src/grid_sample_custom_op.cpp` 把
+  `platforms::host::gridSampleBilinearBatch` 挂上去。**数值没有第二份**——那一份对着
+  onnxruntime 的六组黄金数据逐值验过。批量入口是新加的：NNFlow 的查找是
+  `[288,1,6,48]` 与 `[1152,1,12,96]`，逐批调单张版等于在一个每帧十次的回调里做一千多
+  次小分配。
+* **判据**。六个只含一个 `cstGridSample` 的最小 .rknn（三种填充 × 两种
+  alignCorners），参照来自 onnxruntime，六组两两差 0.41–1.54。板子实测最大差
+  6.1e-5–2.4e-4（fp16 的输出舍入）。另有一次**故意不注册**：那一次必须失败，否则
+  "六组都对"不能排除这一步被别的实现接走。
+
+四件只有板子能答、而文档答不了的事，逐条量了下来：
+
+| 问题 | 量出来的答案 |
+| --- | --- |
+| `rknn_input::fmt` 填 NCHW 行不行 | **不行**。算子收到**全零**，而 `rknn_inputs_set` 与 `rknn_run` 都返回 0。图的输入在产物里是 NHWC（dims 被 permute），要自己排好再喂 |
+| 注册会不会试调一次 `compute` | 不会（+0 次），所以"回调被调用了恰好一次"数的是真正的派发 |
+| 在不含该算子的模型上注册会不会被拒 | **接受**。于是 `RknnInference::create()` 无条件注册，不需要先问模型用了哪些算子 |
+| 属性能不能是字符串 | 不能。`rknn_custom_op_get_op_attr` 只给 `rknn_tensor_type` + 定长数组，所以 `padding` 编码成整数 0/1/2 |
+
+工具链那一侧还有一条值得记：**`reg_custom_op` 的 `compute` 必须返回列表**。返回裸
+ndarray 时工具链去取它的第一片，症状是一个形状上说 `Invalid rank for input: sampled
+Got: 3 Expected: 4`、另一个形状上是 graph_optimizer 里的 `IndexError`——两条都指不到
+真正的原因。
+
+**NNFlow 整张图在板子上 `rknn_init` 过了**：412 MB 的产物，859 ms，init 后 RSS
+836 MB，19 进 2 出全是 fp16。这一步此前是失败的。
+
+### 二、PostProcesser 的 warp 与 blend 由我们自己实现
+
+那半边编不上 NPU（四个 `scatter`、`reduce_sum`、`real_div`、`logical_not` 都没有 NPU
+目标），而它本来也不是神经网络：166 + 22 个算子里**没有一个学出来的权重**。
+
+按算子逐条搬会得到 188 段代码；读懂之后它是一条可读的流水线：清掉遮罩的两条行带 →
+沿高度淡化两路光流 → 用光流取遮罩并二值化 → 7×7 腐蚀 → 每列数有效行 → 把缺口变成
+修补遮罩 → 模糊 → 乘回光流 → 用最后 7 列闭合 360° 的缝 → 重采样（四次 96×768、两次
+全尺寸）；blend 则是 腐蚀两张遮罩 → 配一条常量行斜坡 → 3×3 模糊 → 权重升到全尺寸 →
+按它把两张图混起来。
+
+**三个"权重"全是算得出来的**，所以代码里没有嵌任何一个数：
+
+| 常量 | 闭式 | 与包里那一份的差 |
+| --- | --- | --- |
+| warp 的 9×9 深度卷积核 | σ = 1.7 的可分离归一化高斯 | 7.45e-9（相对 1.3e-7） |
+| blend 的 3×3 深度卷积核 | σ = 0.8 | 2.98e-8 |
+| blend 的常量行斜坡 `var_95` | `clamp((57−r)/18, 0, 1)` | **1 ulp**（七行，方向两边都有） |
+
+前两个是从包里的核反推的：可分离（SVD 残差 1.4e-9 / 3.7e-9）、各通道逐位相同、和为
+1，而可分离因子的对数比差是**等差**的 −0.34602，也就是 σ² = 2.8900002。第三个没有找
+到逐位相同的写法（linspace、累减、逐项相除都试过），5.96e-8 落在一个混合权重上是 8 位
+色阶的 1.5e-8——用闭式并由用例把它钉在 1e-7 内，比猜作者当年的运算顺序诚实。
+
+还有三条"图里这么写就得这么写"：
+
+* 两条带是**交叉**的：side 00 的网格来自 `flow_lr_01`（上半淡入），配 side 00 的修补
+  遮罩。
+* blend 的节点 13 是 `clip_0 − clip_0·(1−m)`，数学上等于 `clip_0·m` 而在 float 里不是
+  同一个数。
+* 低分辨侧在**三套几何里都是 96×768**，只有最后那次网格升采样的比例不同（4×5 /
+  6.25×7.8125 / 8×10）。所以一个实现带一个几何参数，不是三份。
+
+判据是 `recipe.highprecision.warp`：对着那份 Core ML 验过的 NumPy 参照，warp 的图像
+3.7e-7、遮罩 6.0e-6，blend 的成片 **1.5e-8**。夹具**只用整数运算**（没有一个 `sin`），
+所以 Python 与 C++ 逐位相同，这条用例因此在没有 Core ML 的机器上也是判据。
+
+顺带把 `verify_post_processing.py` 的门槛拆成两条：warp 2e-5、blend 1e-5。warp 的输出是
+输入的一次重采样，残差 = 输入梯度 × Core ML 把归一化坐标舍到 fp16 那一位（在一份每
+像素跳 1/256 的陡夹具上量到等效 0.08 px）；blend 的输出是加权和，没有重采样，落在
+1e-7。**两条门槛不该合成一条。**
+
+### 三、验收
+
+macOS 92/92、modules 90/90、板子 94/94、五条边界检查全过。
+
+---
+
 **D-7 在 2026-09-13 修掉了**，它此前是这张清单的第一条。四个 align_corners 上采样在
 RKNN 2.3.2 里没有 NPU 目标，被编到 CPU 上，而板子上那个夹在两个 NPU 算子之间的 CPU
 `Resize` 交出来的是**零**（同位置的 CPU `Reshape` 算得对，所以归零是那个算子特有的）；导出时把它们写成两次常量矩阵乘（等价、留在 NPU 上）之后，真素材
@@ -4327,43 +4418,29 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
 峰值同量级——相关对整体缩放不敏感）。全过程见
 [behavior-baseline §4.3](validation/behavior-baseline.md)。
 
-**还差的三件，性质各不相同：**
+**还差的，性质各不相同（2026-09-13 更新，见 §7.8）：**
 
-1. **HighPrecision 在非 Apple 上**。它现在在 Apple 上是一条完整的产品链（见 §7.7），
-   而板子上要两件，**两件都还没做**：
+1. **HighPrecision 在非 Apple 上**。它在 Apple 上是一条完整的产品链（见 §7.7）。板子
+   上原本要两件，**第二件已经做完，第一件剩一半**：
 
-   * **NNBackbone 与 NNFlow 的 RKNN 转换。** NNBackbone 已经在板子上验收通过（与
-     ONNX 相关 1.000000）。NNFlow **编得出来了**（导出器把单轴 slice 改写到 rank-3 的
-     视图上，绕开了 RKNN 2.3.2 常量折叠里的那个崩溃），但**在这块板子上跑不动**：
-     librknnrt 里没有 `GridSample` 的 CPU 实现，而它有十个。三条路的代价还没量：注册
-     自定义算子、换更新的运行时、或者在十处切开模型。产物 412 MB（权重 15.7 MB）也还
-     没查。见 behavior-baseline §4.4——**那一节还记着一条方法上的更正**："编译器不报
-     marker"不等于"跑得动"。
+   * **NNBackbone 与 NNFlow 的 RKNN 转换。** NNBackbone 板子上验收通过（与 ONNX 相关
+     1.000000）。NNFlow 现在**编得出来、也 init 得了**：单轴 slice 改写到 rank-3 视图
+     上绕开了常量折叠的崩溃，`GridSample` 走自定义算子（§7.8 一），412 MB 的产物在板子
+     上 `rknn_init` 用 859 ms、RSS 836 MB。**剩下的是两件**：
 
-     注册自定义算子这条路上有一个具体的缺件：`librknnrt.so` **导出**了
-     `rknn_register_custom_ops` 与 `rknn_custom_op_get_op_attr`（`nm -D` 看得到），
-     但仓库里 `third_party/rockchip/include/rknn/` 只有 `rknn_api.h`——那两个的声明在
-     厂商的 `rknn_custom_op.h` 里，而那个头不在。**不要照着 ABI 自己声明**：结构体
-     布局对不上是静默的内存损坏。要走这条路就得先把与 librknnrt 2.3.2 配套的那个头
-     取进来。
-   * **PostProcesser 的 warp 与 blend 由我们自己实现。** 那半边编不上 NPU（四个
-     `ScatterElements` 没有 NPU 目标，下标还是数据相关的），而它本来也不是神经网络。
-
-   **第一个单元是 warp，不是 blend**，而这条顺序不是偏好：blend 那一步的输入里有两张
-   `[1,3,96,768]` 的遮罩，它们是 **warp 留下的状态**（`ImageDescriptor` 表达不了张量，
-   所以它们不在 stage 的输入里，见 `highprecision/inference.hpp` 的抬头）。先做 blend
-   的话它既跑不起来、也只能拿合成遮罩做单元对照。
-
-   两步的规模（MIL 上数出来的）：warp 166 个算子 / 25 种，含 `resample`（归一化坐标的
-   GridSample，align_corners 两种都有）、四个数据相关的 `scatter`、`tile`、
-   `fill_like`、`logical_not`、`ceil`；blend 22 个算子 / 9 种，形状是"遮罩取反 →
-   7×7 max_pool → 非整数比例最近邻回原尺寸 → clip → reflect pad + 3×3 depthwise 卷积
-   → align_corners 8×/10× 双线性升到全尺寸 → 加权融合"。三套几何（384×3840 /
-   600×6000 / 768×7680）的算子表逐项相同，权重文件也逐位相同。
-
-   **预言器是现成的**：产品缓存下来的已解密 `.mlmodelc` 加一个 Swift 的 `MLModel`
-   runner（`computeUnits = .cpuOnly`），见 §7.7 与那条 memory。所以这两步可以逐算子
-   对着 Core ML 写，不必等板子。
+     - 它是 **19 进 2 出**的，而 `RknnInference` 是按"两进两出的图像→流场"写的
+       （in0/in1/out0/out1、`ImageSurface` 进）。跑 NNFlow 要一个按名字取张量的多输入
+       适配层，而那些输入是 192 通道的特征与 64 通道的迭代上下文——`ImageDescriptor`
+       表达不了它们，所以它不是"把现有那个类放宽一点"。
+     - 产物 412 MB 而权重只有 15.7 MB（26 倍），还没查出原因（量到 3.6% 的 16 字节块
+       唯一、48.8% 是零，像是命令缓冲）。`RknnInference::kMaxModelBytes` 是 256 MB，
+       会拒掉它——**那个上限现在是对的**（它防的是被换掉的文件），要动它得先知道 412 MB
+       是不是必要的。
+   * ~~**PostProcesser 的 warp 与 blend 由我们自己实现。**~~ —— **做完了，见 §7.8 二。**
+     `recipe.highprecision.warp` 对着 Core ML 验过的参照：warp 的图像 3.7e-7、遮罩
+     6.0e-6，blend 的成片 1.5e-8。**它们现在是纯函数**，还没有接成一个
+     `InferenceProviding`——Apple 那条走的是 Core ML，非 Apple 那条要一个 host 的后处理
+     provider 才能被计划选中。
 2. ~~**旧实现退场**~~ —— **2026-09-13 做完了，见 §7.7。**
 3. **GLES 的缓冲搬不回主机**——诊断路径（`--no-color-adjust` 在 GPU 机器上）。两条
    候选修法记在十复核那一节；调用方选了"先只记录"。
