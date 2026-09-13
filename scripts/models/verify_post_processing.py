@@ -105,8 +105,9 @@ DIGEST_SAMPLES = 1024
 DIGEST_STRIDE = 104729
 # 摘要里输出的顺序。写死是有意的：按 dict 的顺序会随图变，而那会让两侧错位而
 # 每个数都"看起来像浮点噪声"。
-DIGEST_ORDER = ("warped_image_00", "warped_image_01",
-                "warped_mask_00", "warped_mask_01")
+WARP_DIGEST_ORDER = ("warped_image_00", "warped_image_01",
+                     "warped_mask_00", "warped_mask_01")
+BLEND_DIGEST_ORDER = ("stitched",)
 
 
 def digest(values):
@@ -116,20 +117,19 @@ def digest(values):
     return np.asarray(picks, dtype=np.float32), flat
 
 
-def emit_digest(target, reference):
+def emit_digest(target, stem, order, reference):
     target.mkdir(parents=True, exist_ok=True)
     samples = []
     lines = []
-    for name in DIGEST_ORDER:
+    for name in order:
         picked, flat = digest(reference[name])
         samples.append(picked)
         lines.append(f"{name:18s} n={flat.size:9d} mean={flat.mean():+.9g} "
                      f"min={flat.min():+.9g} max={flat.max():+.9g}")
-    (target / "warp-digest.f32").write_bytes(
+    (target / f"{stem}.f32").write_bytes(
         np.concatenate(samples).astype(np.float32).tobytes())
-    (target / "warp-digest.txt").write_text("\n".join(lines) + "\n")
-    digest_path = target / "warp-digest.f32"
-    print("摘要已写出：" + str(digest_path))
+    (target / f"{stem}.txt").write_text("\n".join(lines) + "\n")
+    print(f"摘要已写出：{target / (stem + '.f32')}")
     for line in lines:
         print("  " + line)
 
@@ -206,11 +206,6 @@ def main():
         # blend 的输出是几张图的加权和，没有重采样，所以它是 1e-7 量级——那条仍
         # 按 1e-5 收着，两条门槛不该合成一条。
         ok &= compare("warp", warp_reference, warp_coreml, 2e-5)
-        if args.emit_digest is not None:
-            # **摘要取自 NumPy 参照，不取自 Core ML**：参照是逐算子写出来的那一份，
-            # 而它与 Core ML 的一致性由上面那一行钉住。写 Core ML 的话，摘要就会
-            # 带上这台机器的 fp16 最后一位。
-            emit_digest(args.emit_digest, warp_reference)
 
         # blend 的输入是 **warp 的真实输出**：那是它在链上真正收到的东西。
         blend = load(blend_pack)
@@ -222,6 +217,26 @@ def main():
         blend_coreml = run_coreml(runner, stage(blend_pack, work / "blend.mlmodelc"),
                                   blend_inputs, work / "blend")
         ok &= compare("blend", blend_reference, blend_coreml, 1e-5)
+
+        if args.emit_digest is not None:
+            # blend 的摘要**不能**建立在上面那次 blend 上：它的输入是 Core ML 跑出
+            # 来的 warp 输出，而那是这台机器的数。摘要要能在 C++ 里逐位重造，所以
+            # 这里用程序化夹具再跑一次——`fixture` 认得 `warped_image_*` 与
+            # `warped_mask_*` 这两组名字，正是为了这条路。
+            blend_fixture = fixture(blend)
+            blend_fixture_reference = evaluate(blend, blend_fixture)
+            blend_fixture_coreml = run_coreml(
+                runner, work / "blend.mlmodelc", blend_fixture,
+                work / "blend-fixture")
+            ok &= compare("blend/夹具", blend_fixture_reference,
+                          blend_fixture_coreml, 1e-5)
+            # **摘要取自 NumPy 参照，不取自 Core ML**：参照是逐算子写出来的那一份，
+            # 而它与 Core ML 的一致性由上面那几行钉住。写 Core ML 的话，摘要就会
+            # 带上这台机器的 fp16 最后一位。
+            emit_digest(args.emit_digest, "warp-digest", WARP_DIGEST_ORDER,
+                        warp_reference)
+            emit_digest(args.emit_digest, "blend-digest", BLEND_DIGEST_ORDER,
+                        blend_fixture_reference)
 
     print("\n全部一致" if ok else "\n有不一致")
     return 0 if ok else 1

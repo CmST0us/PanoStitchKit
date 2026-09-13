@@ -79,8 +79,37 @@ struct WarpResult {
 
 Result<WarpResult> warpPostProcess(const WarpRequest& request);
 
+struct BlendRequest {
+    // warp 的两个输出，`[1,3,height,width]`。产品在这中间施加光度补偿，所以它们
+    // **不一定**就是 `warpPostProcess` 刚刚返回的那两张。
+    std::span<const float> warpedImage00;
+    std::span<const float> warpedImage01;
+    // warp 的另外两个输出，`[1,3,96,768]`。
+    std::span<const float> warpedMask00;
+    std::span<const float> warpedMask01;
+    std::size_t width = 0;
+    std::size_t height = 0;
+};
+
+// 成片，`[1,3,height,width]`。
+Result<std::vector<float>> blendPostProcess(const BlendRequest& request);
+
 // 修补遮罩那个 9×9 深度卷积核的一维因子（σ=1.7 的归一化高斯，九抽头）。
 // 导出来是为了能对着包里的那一份比——见抬头。
 std::array<float, 9> repairKernelTaps();
+
+// blend 那个 3×3 深度卷积核的一维因子。同样是高斯，**σ = 0.8**：可分离
+// （SVD 残差 3.7e-9）、三通道逐位相同、和为 1，重算出来的 3×3 与包里那一份
+// 最大差 2.98e-8。
+std::array<float, 3> blendKernelTaps();
+
+// blend 里那条只随行变化的常量权重（`var_95`）。0..39 行为 1，40..56 行按
+// `(57−r)/18` 递减，57 行起为 0。
+//
+// **它与包里那一份差 1 ulp**：七行上 float32 的最后一位不同，而方向两边都有
+// （linspace、累减、逐项相除都试过，没有一种逐位相同），所以那是作者当年的运算
+// 顺序，不是一个可以猜出来的闭式。5.96e-8 落在一个混合权重上，对成片的影响是
+// 8 位色阶的 1.5e-8——这里因此用闭式，并由用例把这 1 ulp 钉在 1e-7 以内。
+std::array<float, kPostLowHeight> blendRowRamp();
 
 }  // namespace pano::recipes::highprecision
