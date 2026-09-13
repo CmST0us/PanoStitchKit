@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -72,6 +73,13 @@ struct ClipTransportOptions {
     // 比要四百五十五帧有用得多。到了这个数就停止读新包，然后照常排干——所以停在
     // 这里的文件是合法的，只是短。
     std::size_t maxFramePairs = 0;
+
+    // 每写出一份样本调一次，参数是已写出的样本数。
+    //
+    // **进度是可观测性，不是装饰。** 8K 的一帧在主机域上是秒级，整片是几十分钟，
+    // 而在那之前这条链唯一的输出是结束时的一行汇总——"还在跑"与"卡住了"从外面
+    // 看不出区别。空着表示不报。
+    std::function<void(std::size_t)> progress;
 };
 
 struct ClipTransportReport {

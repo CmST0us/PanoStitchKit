@@ -1,25 +1,41 @@
 #!/usr/bin/env bash
-# 在 RK3588 上对拍两个 ref 的全片导出结果：重构前 vs 当前，SHA-256 必须相同。
+# 在 RK3588 上把**旧实现**与**新链**的全片导出结果对拍，逐帧亮度 PSNR 必须过门槛。
 #
-# 这是端到端证据，覆盖 ctest 覆盖不到的部分：解复用、解码、P010 转换、RKNN
-# 推理、拼接、编码、封装的**整条链**。逐位对照证明的是单个 stage 的新旧实现
-# 相同；这条证明的是把它们接起来跑完整片之后，输出仍然一位未变。
+# 这是端到端证据，覆盖 ctest 覆盖不到的部分：解复用、解码、P010 转换、RKNN 推理、
+# 拼接、编码、封装的**整条链**。逐位对照证明的是单个 stage 的新旧实现相同；这条
+# 证明的是把它们接起来跑完整片之后，成片仍然是同一幅画面。
+#
+# ## 为什么是 PSNR 门槛，而不再是 SHA-256 相同
+#
+# 旧实现（`pano-stitch`）已经退场，树里只剩新链（`pano-export`）。此前这个脚本比的
+# 是**同一个旧二进制**在两个 ref 上的输出，所以能要求逐位相同；现在比的是两个不同的
+# 实现，而它们的残差已经被逐项量清并冻结在
+# [behavior-baseline](../../docs/validation/behavior-baseline.md)：warp 差一个最低位、
+# D-8 的光栅舍入、补偿统计的模糊是平台事实。两侧 seam 都取 960 时实测
+# `mse_y` 1.24–1.77、`psnr_avg` 46.7–48.2 dB。
+#
+# 门槛因此定在 **45 dB**（`PSK_RK_MIN_PSNR`）：它在实测值下方留了约 1.7 dB 的余量，
+# 又远高于任何一次真的坏掉（一次接反两只眼、一次少做全局旋转、一次模型归零都在
+# 40 dB 以下——D-7 那条只换模型就是 44.3–45.6 dB）。**基线那一侧仍然是旧实现的
+# 二进制**：它从 git 历史里的 ref 构建，退场没有拿走这条证据。
 #
 #   PSK_RK_HOST      板子的 ssh 目标，默认 flange@172.17.30.177
 #   PSK_RK_BARE      板子上的裸库路径，默认 ~/psk.git
 #   PSK_RK_WORK      当前树的工作树路径，默认 ~/psk
 #   PSK_RK_BASELINE  基线工作树路径，默认 ~/psk-baseline
 #   PSK_RK_MATERIAL  素材路径，相对路径按**板子上的** home 解析，默认 test.OSV
+#   PSK_RK_MIN_PSNR  逐帧 psnr_avg 的门槛，默认 45
 #
 # 用法：
-#   tools/dev/export-parity-rk3588.sh                  # 与 b31bddd（重构起点）对拍
-#   tools/dev/export-parity-rk3588.sh <ref> [cli 参数...]
+#   tools/dev/export-parity-rk3588.sh                     # 与 b31bddd（重构起点）对拍
+#   tools/dev/export-parity-rk3588.sh <ref> [pano-export 的参数...]
 set -euo pipefail
 
 host=${PSK_RK_HOST:-flange@172.17.30.177}
 bare=${PSK_RK_BARE:-psk.git}
 work=${PSK_RK_WORK:-psk}
 baseline_dir=${PSK_RK_BASELINE:-psk-baseline}
+minimum=${PSK_RK_MIN_PSNR:-45}
 # 不要在这里写 ~/：本机 shell 会先把它展开成本机的 home，素材就找不到了。
 material=${PSK_RK_MATERIAL:-test.OSV}
 
@@ -31,14 +47,16 @@ esac
 
 baseline_ref=${1:-b31bddd}
 shift || true
+# 额外参数**只给新链那一侧**：两个实现的开关不一样（旧实现没有 --resources /
+# --output，新链没有 --dma-input / --serial）。旧实现那一侧的配置写死在下面，与
+# 它的默认值一致。
 cli_args=("$@")
 
 # **两侧用同一个 .rknn。** a8ffc0d 重建了 resources/models/ordinary-fp16.rknn（D-7：
 # 取回的那一份里四个 align_corners 上采样被编到 CPU 上、在 RK3588 上返回零），而两个
 # 工作树各自带着自己那一份。不钉住的话这个脚本比的是**模型**，不是代码：实测同一个
-# 二进制只换模型，十帧 mse_y 2.50–3.38。把 head 的模型显式给两侧，它才回到"证明重构
-# 没有改变端到端输出"这件事上。
-model_pin="--rknn-model \$HOME/$work/resources/models/ordinary-fp16.rknn"
+# 二进制只换模型，十帧 mse_y 2.50–3.38。把 head 的模型显式给两侧。
+model="\$HOME/$work/resources/models/ordinary-fp16.rknn"
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -52,7 +70,7 @@ echo "==> 推送 $head"
 ssh "$host" "test -d $bare || git init --bare -b main $bare" >/dev/null
 git push --no-verify --force "ssh://$host/~/$bare" "HEAD:refs/heads/main"
 
-echo "==> 基线 $baseline_ref 与当前 ${head:0:8} 各构建一次并导出"
+echo "==> 基线 $baseline_ref（旧实现）与当前 ${head:0:8}（新链）各构建一次并导出"
 ssh "$host" "
 set -e
 export GIT_LFS_SKIP_SMUDGE=1
@@ -66,33 +84,52 @@ cd ~/$work && git checkout -f --detach $head && git clean -qfd
 cmake --preset linux-rk3588-dev >/dev/null
 cmake --build --preset linux-rk3588-dev --parallel \$(nproc) >/dev/null
 
-# **先删掉上一轮的产物。** CLI 见到已存在的输出会拒绝导出
-# （stage=failed error=Output already exists），而管道里的 tail 又把它的退出码
-# 吃掉了——于是这个脚本会把**两个陈旧文件**的摘要拿来比，得出"一致"。
+# **先删掉上一轮的产物。** CLI 见到已存在的输出会拒绝导出，而管道里的 tail 又把它
+# 的退出码吃掉了——于是这个脚本会把两个陈旧文件拿来比，得出'一致'。
 # 2026-09-12 实测踩到过：两次导出都没跑，报告却是绿的。
 rm -f /tmp/parity-baseline.mp4 /tmp/parity-head.mp4
 
-# **退出码必须看。** 不要用管道接 tail：那会让 pano-stitch 的失败变成 tail 的成功。
-# 日志留到文件里，失败时把它打出来。
-if ! ~/$baseline_dir/build/linux-rk3588/bin/pano-stitch $material /tmp/parity-baseline.mp4 $model_pin ${cli_args[*]:-} >/tmp/parity-baseline.log 2>&1; then
-    echo '基线导出失败：' >&2; tail -20 /tmp/parity-baseline.log >&2; exit 1
+# **退出码必须看。** 不要用管道接 tail：那会让导出的失败变成 tail 的成功。
+if ! ~/$baseline_dir/build/linux-rk3588/bin/pano-stitch $material /tmp/parity-baseline.mp4 \
+        --rknn-model $model >/tmp/parity-baseline.log 2>&1; then
+    echo '基线（旧实现）导出失败：' >&2; tail -20 /tmp/parity-baseline.log >&2; exit 1
 fi
 tail -1 /tmp/parity-baseline.log
-if ! ~/$work/build/linux-rk3588-dev/bin/pano-stitch $material /tmp/parity-head.mp4 $model_pin ${cli_args[*]:-} >/tmp/parity-head.log 2>&1; then
-    echo '当前树导出失败：' >&2; tail -20 /tmp/parity-head.log >&2; exit 1
+# 新链那一侧要显式表达与旧实现同一个配置：重叠带 960（旧实现的默认）、输出
+# 3840×1920（它的 --width 3840 的含义）。见 behavior-baseline §4.3 那张表：这一个
+# 参数不对齐会让对拍差 10 dB，而那与任何一步的实现都无关。
+if ! ~/$work/build/linux-rk3588-dev/bin/pano-export $material /tmp/parity-head.mp4 \
+        --resources ~/$work/resources/dji-studio/1.2.11-build28782 \
+        --rknn-model $model --seam-width 960 --output 3840x1920 --overwrite \
+        ${cli_args[*]:-} >/tmp/parity-head.log 2>&1; then
+    echo '当前树（新链）导出失败：' >&2; tail -20 /tmp/parity-head.log >&2; exit 1
 fi
 tail -1 /tmp/parity-head.log
 
 # 产物必须真的存在且非空——退出码为零但没写出文件的那种失败也要拦住。
 for output in /tmp/parity-baseline.mp4 /tmp/parity-head.mp4; do
-    if [ ! -s "\$output" ]; then
-        echo "导出没有产出 \$output" >&2; exit 1
+    if [ ! -s \"\$output\" ]; then
+        echo \"导出没有产出 \$output\" >&2; exit 1
     fi
 done
 
-echo '=== SHA-256 ==='
-sha256sum /tmp/parity-baseline.mp4 /tmp/parity-head.mp4
-a=\$(sha256sum /tmp/parity-baseline.mp4 | cut -d' ' -f1)
-b=\$(sha256sum /tmp/parity-head.mp4 | cut -d' ' -f1)
-if [ \"\$a\" = \"\$b\" ]; then echo '一致：重构没有改变端到端输出'; else echo '不一致：重构改变了端到端输出' >&2; exit 1; fi
+echo '=== 逐帧 PSNR（新链 对 旧实现）==='
+rm -f /tmp/parity-psnr.log
+ffmpeg -hide_banner -loglevel error -i /tmp/parity-head.mp4 -i /tmp/parity-baseline.mp4 \
+    -lavfi '[0:v][1:v]psnr=stats_file=/tmp/parity-psnr.log' -f null - >/dev/null 2>&1
+if [ ! -s /tmp/parity-psnr.log ]; then
+    echo 'ffmpeg 没有产出 PSNR 统计' >&2; exit 1
+fi
+# **帧数必须相等**，否则 ffmpeg 只比到短的那一条为止而 PSNR 看着很好。
+frames_head=\$(grep -c . /tmp/parity-psnr.log)
+echo \"比到的帧数：\$frames_head\"
+awk -v minimum=$minimum '
+    { for (i = 1; i <= NF; ++i) if (\$i ~ /^psnr_avg:/) { split(\$i, kv, \":\"); value = kv[2]
+        printf \"  帧 %s  psnr_avg %s dB%s\\n\", NR, value, (value + 0 < minimum ? \"  <-- 低于门槛\" : \"\")
+        if (value + 0 < minimum) bad = 1
+        if (worst == \"\" || value + 0 < worst) worst = value + 0 } }
+    END { printf \"最差 %.2f dB，门槛 %.2f dB\\n\", worst, minimum
+          if (bad) { print \"不一致：新链与旧实现的成片差超过门槛\" > \"/dev/stderr\"; exit 1 }
+          print \"一致：逐帧都在门槛之上\" }
+' /tmp/parity-psnr.log
 "

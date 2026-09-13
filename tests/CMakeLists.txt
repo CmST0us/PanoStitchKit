@@ -92,9 +92,6 @@ if(APPLE)
 
     target_sources(psk_test_ai_temporal_portable PRIVATE "${PROJECT_SOURCE_DIR}/src/pis_flow_ai_temporal_portable.cpp")
     target_sources(psk_test_ordinary_portable_model PRIVATE "${PROJECT_SOURCE_DIR}/src/pis_flow_ai_coreml_portable.cpp")
-    if(TARGET pano-stitch)
-        psk_test(osv_main10_cli mm)
-    endif()
 elseif(PANOSTITCHKIT_HAS_GLES_GPU)
     psk_test(pis_flow_ai_resample cpp)
 endif()
@@ -107,11 +104,6 @@ foreach(name eis_half_angle_math eis_heading_atan2 metal_sin_first_stage)
         target_compile_options(psk_test_${name} PRIVATE -ffp-contract=off)
     endif()
 endforeach()
-if(TARGET pano-stitch)
-    add_test(NAME cli.help COMMAND pano-stitch --help)
-    add_test(NAME cli.resources COMMAND pano-stitch --check-resources)
-endif()
-
 if(PANOSTITCHKIT_INSTALL_RESOURCES)
     add_test(NAME package.relocation COMMAND "${CMAKE_COMMAND}"
         "-DSOURCE_ROOT=${PROJECT_SOURCE_DIR}" "-DBINARY_ROOT=${PROJECT_BINARY_DIR}"

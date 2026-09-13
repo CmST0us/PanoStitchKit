@@ -20,13 +20,15 @@ git clone <仓库地址> PanoStitchKit
 cd PanoStitchKit
 cmake --preset release
 cmake --build --preset release --parallel 4
-build/release/bin/pano-stitch --check-resources
-build/release/bin/pano-stitch input.OSV output.mp4
+build/release/bin/pano-export input.OSV output.mp4 \
+    --resources resources/dji-studio/1.2.11-build28782
 ```
 
 `release` 在 macOS 选择 Apple 后端，在 Linux ARM64 选择 RK3588 后端。
 也可显式使用 `macos`、`linux-rk3588`，输出位于 `build/<preset>/bin/`。
 只导出开头若干帧时添加 `--frames 16`；macOS 高精度模式添加 `--high-precision`。
+`--resources` 必须显式给出：算法资源根没有默认搜索路径，同一台机器可以跑不同版本
+的资源，而把它藏成构建选项就等于把配置藏进编译。
 `make` 使用同一套 CMake 构建定义。
 macOS 也可直接 `make macos`、`make macos-install`；若使用 Xcode，执行
 `cmake --preset macos-xcode` 后打开 `build/macos-xcode/PanoStitchKit.xcodeproj`，
@@ -36,7 +38,8 @@ macOS 也可直接 `make macos`、`make macos-install`；若使用 Xcode，执�
 
 ```sh
 cmake --install build/release --prefix "$PWD/dist/PanoStitchKit"
-dist/PanoStitchKit/bin/pano-stitch input.OSV output.mp4
+dist/PanoStitchKit/bin/pano-export input.OSV output.mp4 \
+    --resources dist/PanoStitchKit/share/PanoStitchKit/1.2.11-build28782
 ```
 
 安装目录包含库、公开头文件、命令、模型和算法资源，可以整体移动。
@@ -50,7 +53,7 @@ dist/PanoStitchKit/bin/pano-stitch input.OSV output.mp4
 | `modules/` | 新架构的平台中立模块：Core / Contracts / Platform / Runtime |
 | `include/panostitchkit/` | 现有 SDK 公开接口（迁移期保留） |
 | `src/` | 算法、平台实现、内部类型和 shader 源码 |
-| `apps/cli/` | `pano-stitch` 拼接命令、`pano-inspect` 元数据工具 |
+| `apps/cli/` | `pano-export` 拼接命令、`pano-inspect` 元数据工具 |
 | `cmake/` | 构建依赖、资源校验、安装与 CMake package |
 | `resources/` | 随仓库提供的运行模型、标定与遮罩 |
 | `third_party/rockchip/` | Linux ARM64 的 MPP/RGA/RKNN 头文件与用户态库 |

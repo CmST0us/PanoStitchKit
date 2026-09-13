@@ -108,35 +108,27 @@ def export(args, screen=None):
     # Isolate every partial file. Final output is published only after exit 0.
     with tempfile.TemporaryDirectory(prefix=".panostitch-", dir=args.output.parent) as work:
         partial = Path(work) / "panorama.mp4"
-        command = [str(args.binary), str(args.input), str(partial), "--backend", "source",
-                   "--resources", str(args.resources), "--progress-every", "1"]
-        command += ["--frames", str(args.frames)] if args.frames else ["--all-frames"]
-        if getattr(args, "no_audio", False):
-            command.append("--no-audio")
-        if args.encoder_speed_priority:
-            command.append("--encoder-speed-priority")
+        command = [str(args.binary), str(args.input), str(partial),
+                   "--resources", str(args.resources), "--progress-every", "1",
+                   "--overwrite"]
+        if args.frames:
+            command += ["--frames", str(args.frames)]
         if args.high_precision:
             command.append("--high-precision")
-        if getattr(args, "dma_buf", False):
-            command.append("--dma-buf")
-        if getattr(args, "async_gpu", False):
-            command.append("--async-gpu")
-        if getattr(args, "dma_input", None):
-            command += ["--dma-input", args.dma_input]
-        if getattr(args, "serial", False):
-            command.append("--serial")
-        if getattr(args, "no_ai_lookahead", False):
-            command.append("--no-ai-lookahead")
-        if getattr(args, "nn_native_float", False):
-            command.append("--nn-native-float")
-        if getattr(args, "mnn_model", None):
-            command += ["--mnn-model", str(args.mnn_model)]
+        if getattr(args, "host_only", False):
+            command.append("--host-only")
+        if getattr(args, "no_color_adjust", False):
+            command.append("--no-color-adjust")
         if getattr(args, "rknn_model", None):
             command += ["--rknn-model", str(args.rknn_model)]
-        if getattr(args, "rknn_int8_model", None):
-            command += ["--rknn-int8-model", str(args.rknn_int8_model)]
+        if getattr(args, "coreml_model", None):
+            command += ["--coreml-model", str(args.coreml_model)]
         if getattr(args, "seam_width", None):
             command += ["--seam-width", str(args.seam_width)]
+        if getattr(args, "output_size", None):
+            command += ["--output", args.output_size]
+        if getattr(args, "bitrate", None):
+            command += ["--bitrate", str(args.bitrate)]
         messages = queue.Queue(maxsize=256)
         ended = threading.Event()
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=args.output.name + ".",
@@ -217,27 +209,22 @@ def arguments(argv=None):
     parser.add_argument("input", nargs="?", type=Path)
     parser.add_argument("output", nargs="?", type=Path)
     native = "macos" if sys.platform == "darwin" else "linux-rk3588"
-    candidates = [ROOT / "build" / name / "bin/pano-stitch" for name in (native, "release", "dev")]
+    candidates = [ROOT / "build" / name / "bin/pano-export" for name in (native, "release", "dev")]
     if sys.platform == "darwin":
-        candidates += [ROOT / "build/macos-dev/bin/pano-stitch"]
-        candidates += [ROOT / "build/macos-xcode/bin" / config / "pano-stitch" for config in ("Release", "Debug")]
-    default_binary = next((str(path) for path in candidates if path.is_file()), shutil.which("pano-stitch") or str(candidates[0]))
+        candidates += [ROOT / "build/macos-dev/bin/pano-export"]
+        candidates += [ROOT / "build/macos-xcode/bin" / config / "pano-export" for config in ("Release", "Debug")]
+    default_binary = next((str(path) for path in candidates if path.is_file()), shutil.which("pano-export") or str(candidates[0]))
     parser.add_argument("--binary", type=Path, default=Path(default_binary))
-    parser.add_argument("--dma-buf", action="store_true", help="Linux MPP/RGA/GLES 共享原始与输出画面缓冲；输出 HEVC 8-bit")
-    parser.add_argument("--async-gpu", action="store_true", help="Linux DMA 实验：使用 GPU fence，让编码线程等待最终渲染")
-    parser.add_argument("--dma-input", choices=["rgba", "nv12", "nv15", "afbc"], help="DMA 输入路径：RGA RGBA/NV12、MPP NV15 或实验 AFBC 压缩缓冲直接导入")
-    parser.add_argument("--serial", action="store_true", help="Linux DMA 串行对照：关闭解码、拼接、编码流水线及下一帧 AI 预取")
-    parser.add_argument("--no-ai-lookahead", action="store_true", help="Linux DMA 对照：仅关闭下一帧 AI 预取，保留解码和编码流水线")
-    parser.add_argument("--nn-native-float", action="store_true", help="Linux GPU 原生浮点推理；优先速度，尚未完成精度验收")
-    parser.add_argument("--mnn-model", type=Path, help="Linux 完整普通 MNN 模型文件")
-    parser.add_argument("--rknn-model", type=Path, help="RK3588 NPU 的普通 FP16 RKNN 模型文件")
-    parser.add_argument("--rknn-int8-model", type=Path, help="实验：经过校准的完整 INT8 RKNN 模型；改变 NN 数值精度")
-    parser.add_argument("--seam-width", type=int, choices=[960, 1920, 3840, 7680], help="Linux AI 重叠区分辨率；降低可提升速度，但接缝细节会减少，成片尺寸不变")
+    parser.add_argument("--rknn-model", type=Path, help="RK3588 NPU 的普通 FP16 RKNN 模型文件（给了就用它）")
+    parser.add_argument("--coreml-model", type=Path, help="macOS 上的 Core ML 模型包目录（.mlmodelc）")
+    parser.add_argument("--seam-width", type=int, choices=[960, 1920, 3840, 7680], help="AI 重叠带宽度；只在 GLES 那条链上开放，降低可提升速度，成片尺寸不变")
+    parser.add_argument("--output-size", metavar="WxH", help="输出全景尺寸，默认由元数据推")
+    parser.add_argument("--bitrate", type=positive, help="平均码率，默认 60000000")
+    parser.add_argument("--host-only", action="store_true", help="不用 GPU，整条链跑在主机域上（诊断用）")
+    parser.add_argument("--no-color-adjust", action="store_true", help="不做逐列颜色补偿（默认做）")
     parser.add_argument("--resources", type=Path, default=ROOT / "resources/dji-studio/1.2.11-build28782")
-    parser.add_argument("--high-precision", action="store_true")
-    parser.add_argument("--encoder-speed-priority", action="store_true", help="显式启用编码速度优先；可能改变压缩画质，拼接算法和分辨率不变")
+    parser.add_argument("--high-precision", action="store_true", help="走高精度链（Core ML 的三个模型包，只在 Apple 上）")
     parser.add_argument("--frames", type=positive, help="仅导出前 N 帧；默认完整视频")
-    parser.add_argument("--no-audio", action="store_true", help="Linux 导出时不保留原始 AAC 音轨")
     parser.add_argument("--overwrite", action="store_true", help="成功后替换已有输出")
     parser.add_argument("--no-tui", action="store_true", help="文本进度，适用于重定向或 CI")
     args = parser.parse_args(argv)

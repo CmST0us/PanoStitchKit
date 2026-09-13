@@ -79,6 +79,8 @@ struct Options {
     std::size_t framePairs = 0;
     // 把每一步收到的输入落成 PPM（只第 0 帧）。空串表示不落。
     std::string dumpDirectory;
+    // 每多少帧报一次进度。0 表示不报。
+    std::size_t progressEvery = 0;
 };
 
 // —— 诊断：把每一步收到的输入落成 PPM ——
@@ -192,7 +194,8 @@ void usage() {
         "  --output WxH         输出全景尺寸，默认由元数据推\n"
         "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
         "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n"
-        "  --dump-inputs DIR    把第 0 帧每一步的输入落成 PPM（诊断用）\n");
+        "  --dump-inputs DIR    把第 0 帧每一步的输入落成 PPM（诊断用）\n"
+        "  --progress-every N   每 N 帧报一次进度（frame=i/n 到 stderr）\n");
 }
 
 bool parseSize(const std::string& text, std::size_t& width,
@@ -247,6 +250,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.framePairs = std::strtoull(next().c_str(), nullptr, 10);
         } else if (argument == "--seam-width") {
             options.seamWidth = std::strtoull(next().c_str(), nullptr, 10);
+        } else if (argument == "--progress-every") {
+            options.progressEvery = std::strtoull(next().c_str(), nullptr, 10);
         } else if (argument == "-h" || argument == "--help") {
             usage();
             std::exit(0);
@@ -735,6 +740,18 @@ Status run(const Options& options) {
     transport.masterCamera = swapEyes ? kSlave : kMaster;
     transport.slaveCamera = swapEyes ? kMaster : kSlave;
     transport.maxFramePairs = options.framePairs;
+    if (options.progressEvery != 0U) {
+        // 写到 stderr 并且刷掉：进度是给盯着它的人或外面的壳看的，而 stdout 上是
+        // 计划与后端报告。总数只有给了 `--frames` 时才知道，否则报 0——**不要猜**，
+        // 从包数推帧数会在丢帧或 B 帧重排时给出一个看起来精确的错数。
+        const std::size_t every = options.progressEvery;
+        const std::size_t total = options.framePairs;
+        transport.progress = [every, total](std::size_t done) {
+            if (done % every != 0U) return;
+            std::fprintf(stderr, "frame=%zu/%zu\n", done, total);
+            std::fflush(stderr);
+        };
+    }
     // 档次跟着出口格式走：NV12 那条出来的是 Main 8 bit。封装器不做位深转换，
     // 写错时它如实拒绝，而那句拒绝指向 hvcC，不指向这里。
     transport.streamFormat =
