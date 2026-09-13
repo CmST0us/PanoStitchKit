@@ -38,15 +38,22 @@ def captured_log(sink):
             sys.stderr.flush()
 
 
-def unplaced_ops(log):
-    """Fail if the compiler could not place an op on the NPU.
+def unplaced_ops(log, expected=0):
+    """Fail if the compiler left more ops on the CPU than the caller expects.
 
     This is the check that D-7 needed and nobody had. A ``Resize`` with
     ``align_corners`` has no NPU target in RKNN 2.3.2: the compiler prints
     ``E RKNN: Unkown op target: 0``, puts the op on the CPU, and reports success.
-    A CPU op **between** two NPU ops then hands the next one zeros (measured on a
-    three-op graph; the same op as the model's last one is exact), so the model
-    computes something else while every return code says it is fine.
+    That particular CPU op, **between** two NPU ops, then hands the next one zeros
+    (measured on a three-op graph; the same op as the model's last one is exact),
+    so the model computes something else while every return code says it is fine.
+
+    **CPU placement is a risk signal, not a verdict.** A ``Reshape`` that changes
+    the batch dimension also lands on the CPU and computes correctly in the same
+    sandwich (correlation 1.000000, max diff 2.9e-4, measured on the board). So
+    this takes a number instead of demanding zero: the operator states how many
+    ops this model is known to leave on the CPU, and any change in that number is
+    a change that needs a decision. Default 0.
 
     The check is on the log rather than on the outputs because **the simulator
     cannot see this defect**: running the broken model through
@@ -56,17 +63,20 @@ def unplaced_ops(log):
     one.
     """
     count = log.count(UNPLACED_MARKER)
-    if count == 0:
+    if count == expected:
         return
     raise RuntimeError(
-        f"{count} operation(s) have no NPU target and were placed on the CPU. "
-        f"A CPU op between two NPU ops returns zeros on RK3588 (D-7), so this "
-        f"model would compile cleanly and compute something else. Express the "
-        f"op with something the compiler can place — the align_corners upsample "
-        f"became two constant matrices in export_ordinary_onnx.py.")
+        f"{count} operation(s) have no NPU target and were placed on the CPU; "
+        f"this model expects {expected}. Some CPU ops compute correctly in the "
+        f"middle of a graph and some return zeros (D-7: an align_corners Resize "
+        f"did, a batch-changing Reshape did not), so the number has to be stated "
+        f"and measured on a device, not assumed. Either express the op with "
+        f"something the compiler can place — the align_corners upsample became "
+        f"two constant matrices in export_ordinary_onnx.py — or pass "
+        f"--expect-cpu-ops with the number measured on a board.")
 
 
-def build(source, output, dataset=None):
+def build(source, output, dataset=None, expect_cpu_ops=0):
     source, output = source.resolve(), output.resolve()
     rows = []
     if dataset is not None:
@@ -113,7 +123,7 @@ def build(source, output, dataset=None):
             if result != 0:
                 raise RuntimeError(f"RKNN compilation failed: {result}")
             # Before publishing the file: a successful return is not evidence.
-            unplaced_ops("".join(log))
+            unplaced_ops("".join(log), expected=expect_cpu_ops)
             generated = Path(work) / "ordinary.rknn"
             result = model.export_rknn(str(generated))
             if result != 0:
@@ -210,6 +220,9 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--quantization-dataset", type=Path,
                         help="Opt into INT8; text file with one pair of prepared NCHW input .npy paths per line")
+    parser.add_argument("--expect-cpu-ops", type=int, default=0,
+                        help="How many ops this model is known to leave on the CPU. "
+                             "Measured on a device, never guessed; see unplaced_ops")
     parser.add_argument("--skip-verify", action="store_true",
                         help="Do not compare the compiled model against the ONNX graph. "
                              "Only for hosts without a device; see D-7 for why the check exists")
@@ -220,6 +233,7 @@ if __name__ == "__main__":
         parser.error("Output already exists")
     if args.quantization_dataset is not None and not args.quantization_dataset.is_file():
         parser.error("Quantization dataset does not exist")
-    build(args.source, args.output, args.quantization_dataset)
+    build(args.source, args.output, args.quantization_dataset,
+          expect_cpu_ops=args.expect_cpu_ops)
     if not args.skip_verify:
         verify(args.source, args.output)

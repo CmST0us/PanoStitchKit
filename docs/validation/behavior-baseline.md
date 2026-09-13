@@ -545,9 +545,17 @@ CPU Resize 是每个 225 µs。`export_ordinary_onnx.py` 因此拒绝非 align_c
 
 问题是调用方提的：**先量清楚算子支持，再决定要不要做 RKNN 转换。** 下面每一行都是
 在 RKNN-Toolkit2 2.3.2 上编一遍量出来的，判据是编译器自己那行 `Unkown op target`
-（D-7 之后我们知道它不是警告：没有 NPU 目标的算子会被放到 CPU 上，而夹在两个 NPU
-算子之间的 CPU 算子在板子上交出来的是零）。**属性带着真实值问**——同一个算子换一个
-属性就可能换一边，`align_corners` 就是那样。
+（D-7 之后我们知道它不是警告：没有 NPU 目标的算子会被放到 CPU 上，而那一次，夹在两个
+NPU 算子之间的那个 CPU `Resize` 在板子上交出来的是零）。**属性带着真实值问**——同一个
+算子换一个属性就可能换一边，`align_corners` 就是那样。
+
+> **2026-09-13 更正了这条判据的强度。** "落到 CPU 上就会归零"是**过宽**的：同样落在
+> CPU 上的 `Reshape`（改批量维那种，NNFlow 里有一批）夹在两个 NPU 算子之间**算得对**
+> ——板子上量到相关 1.000000、max diff 2.9e-4（fp16 噪声）。所以归零是 `Resize` 特有
+> 的，而"落到 CPU 上"是**风险信号，不是结论**：每一处都要在板子上量。转换工具那条
+> 判据因此改成"落在 CPU 上的算子数必须等于调用方声明的那个数"
+> （`--expect-cpu-ops`，默认 0），而不是"必须为零"——后者会把 NNFlow 这种本来正确的
+> 图也拒掉。
 
 ### 一、三个包的规模
 
@@ -627,9 +635,18 @@ Core ML 在 fp16 里累加，onnxruntime 在 fp32 里累加。这与 ordinary �
 **NNFlow 还编不出来**：RKNN 2.3.2 在它自己的常量折叠里抛
 `TypeError: argument of type 'NoneType' is not iterable`
 （`graph_optimizer.py:1130 fold_constant.check_inputs`），与 D-7 那种"编译成功但算
-别的"不同——这一次是工具自己崩。先按 D-7 的老办法截断二分定位（`onnx.utils.
-extract_model` 取前缀）：前 643 个节点编得过，前 651 个编不过，范围已经收到八个节点。
-消掉导出的 59 个 `Identity`（改成别名）没有让它过去。
+别的"不同——这一次是工具自己崩。按 D-7 的老办法截断二分（`onnx.utils.extract_model`
+取前缀）：前 645 个节点编得过，前 651 个编不过，**范围收到 646–651 这六个节点**，
+它们是两组 `Slice` + `Reshape`（rank-5 上取第 2 帧再压回 rank-4）。
+
+手搭的最小图**重现不了那次崩溃**：`conv → reshape 到 rank-5 → slice 轴 1 →
+reshape 回 rank-4 → conv` 四种写法（轴全写 / 只写真的在切的那一轴 × 有无
+value_info）都编得过。所以触发点不是"rank-5 的 Slice"本身，还在窗口里的别处。
+
+**不过这一轮量到了一件更要紧的事**（见上面那条更正）：那张最小图在板子上的 perf 表
+里，落在 CPU 上的是**改批量维的 `Reshape`**（1 批变 3 批），`Slice` 反而在 NPU 上；
+而它的输出与 numpy 参考**相关 1.000000**。NNFlow 里有一批这样的 reshape，此前按
+"CPU 算子会归零"的判据它们看起来是致命的——**不是**。
 
 ## 5. 无法重建的资产
 
