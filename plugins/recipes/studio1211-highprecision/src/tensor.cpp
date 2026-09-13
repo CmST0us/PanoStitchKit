@@ -3,6 +3,10 @@
 #include <cmath>
 #include <limits>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace pano::recipes::highprecision {
 namespace {
 
@@ -12,6 +16,18 @@ bool isFourChannel8(const ImageDescriptor& descriptor) {
         (descriptor.channels == ChannelOrder::bgra ||
          descriptor.channels == ChannelOrder::rgba);
 }
+
+#if defined(__aarch64__)
+uint8x8_t unpackEight(const float* source) {
+    // Keep FMUL and FADD separate, matching the scalar volatile intermediate.
+    // FCVTZU saturates to uint32; narrowing deliberately takes the low byte.
+    volatile float32x4_t first = vmulq_n_f32(vld1q_f32(source), 127.5F);
+    volatile float32x4_t second = vmulq_n_f32(vld1q_f32(source + 4), 127.5F);
+    const auto a = vcvtq_u32_f32(vaddq_f32(first, vdupq_n_f32(127.5F)));
+    const auto b = vcvtq_u32_f32(vaddq_f32(second, vdupq_n_f32(127.5F)));
+    return vmovn_u16(vcombine_u16(vmovn_u32(a), vmovn_u32(b)));
+}
+#endif
 
 }  // namespace
 
@@ -105,6 +121,17 @@ Result<platforms::host::ImageBuffer> unpackTensor(
     auto image = platforms::host::ImageBuffer::allocate(descriptor);
     if (!image) return std::move(image).error();
 
+#if defined(__aarch64__)
+    // ImageBuffer owns tight rows and the validated plane is a multiple of 8.
+    for (std::size_t index = 0; index < plane; index += 8U) {
+        uint8x8x4_t pixels;
+        pixels.val[platforms::host::channelIndex(order, 0)] = unpackEight(tensor.data() + index);
+        pixels.val[1] = unpackEight(tensor.data() + plane + index);
+        pixels.val[platforms::host::channelIndex(order, 2)] = unpackEight(tensor.data() + 2U * plane + index);
+        pixels.val[3] = vdup_n_u8(255U);
+        vst4_u8(image.value().pixels.data() + index * 4U, pixels);
+    }
+#else
     for (std::size_t index = 0; index < plane; ++index) {
         const std::size_t y = index / width;
         const std::size_t x = index % width;
@@ -126,6 +153,7 @@ Result<platforms::host::ImageBuffer> unpackTensor(
         }
         row[x * 4U + 3U] = 255U;
     }
+#endif
     return image;
 }
 
