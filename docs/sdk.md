@@ -135,7 +135,7 @@ Core ML的自定义输出reader只能在同步回调期间借用 `CoreMlOutputVi
 返回独立拥有的float数组。Metal打包的借用span由每会话固定槽位保活，同槽位再次
 打包或实例销毁会失效；调用及张量消费必须串行。
 
-`PANO_PROFILE=1` 向stderr输出分层TSV计时。作用域含子调用，不能直接相加；Metal
+`PANO_PROFILE=1` 向stderr输出分层TSV计时，并以 `PANO_SHARED_BUFFER` 报告成功借用的字节范围。作用域含子调用，不能直接相加；Metal
 等待时间含提交/排队，不是纯GPU时间。正常测速关闭诊断。当前host域图像交接仍然
 存在，这些优化不等于整条后处理链已零复制。
 
