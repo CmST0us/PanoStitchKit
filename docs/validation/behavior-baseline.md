@@ -584,7 +584,22 @@ NPU 算子之间的那个 CPU `Resize` 在板子上交出来的是零）。**属
 的 reshape 只有"把通道折进高度"那一种（[1,4,96,768] → [1,2,192,768]），而两个模型
 里没有这种形状。
 
-### 三、剩下的全部编上了 NPU
+### 三、剩下的全部编上了 NPU —— 但"编上了"不等于"跑得动"
+
+> **2026-09-13 更正，而这一条是方法上的错。** 下面这张表是**编译器**的回答：我按
+> `Unkown op target` 判"支持"，而没有把每一条拿到板子上跑一遍。`GridSample` 因此被
+> 报成支持——它编得过、没有 marker，但板子上 `rknn_init` 直接失败：
+>
+> ```
+> E RKNN: Unsupport CPU op: GridSample in this librknnrt.so, please try to
+>         register custom op by calling rknn_register_custom_ops ...
+> ```
+>
+> 也就是说编译器把它**静默放到了 CPU 上**（连 marker 都没有），而这个运行时里没有它的
+> CPU 实现。只含一个 GridSample 的最小图在板子上同样失败，所以这不是别处的连带。
+>
+> **判据因此要两段**：编译期看有没有 marker，**再到板子上 `rknn_init` 加一次推理**。
+> 只做第一段会得出"支持"这个错结论，而它会让人按错的前提立项。
 
 `GridSample`（align_corners、归一化坐标）、`LayerNormalization`、GELU 的 Erf 分解、
 `Softmax`（含 rank-5 上 axis=2）、batch 为 2 与 6 的卷积与 MatMul、rank-3↔rank-5 的
@@ -632,7 +647,22 @@ Core ML 在 fp16 里累加，onnxruntime 在 fp32 里累加。这与 ordinary �
 0.999907——**NPU 与 ONNX 的一致程度高于 ONNX 与 Core ML**，也就是说编译这一步没有
 引入新的偏差。perf 表里除输入输出算子之外没有 CPU 算子。
 
-**NNFlow 还编不出来**：RKNN 2.3.2 在它自己的常量折叠里抛
+**NNFlow 现在编得出来，但在这块板子上跑不动。** 两件事分开说。
+
+*编译那一关过了。* 原先 RKNN 2.3.2 在它自己的常量折叠里抛
+`TypeError: argument of type 'NoneType' is not iterable`，定位收到 646–651 那六个节点
+（两组 rank-5 的 `Slice`+`Reshape`）。改法是导出器把**单轴的 slice 写在 rank-3 的视图
+上**：`[前面所有轴的积, 这一轴, 后面所有轴的积]`，切中间那一轴，再 reshape 成声明的
+形状。元素顺序逐个不变（numpy 上验过两处真实形状），而 rank-5 的切片因此变成任何工具
+链都走得惯的形状。改完整图编过（status=0），产物 412 MB——**那个尺寸本身是个问题**
+（权重只有 15.7 MB），还没查。
+
+*运行那一关没过。* 板子上 `rknn_init` 直接失败：这个 librknnrt 里**没有 `GridSample`
+的 CPU 实现**，而 NNFlow 有十个（MIL 的 `resample`）。三条路各自的代价还没量：
+注册自定义算子（`rknn_register_custom_ops`，我们的 provider 可以实现一个 GridSample）、
+换更新的 librknnrt、或者在十个 GridSample 处把模型切开。
+
+下面这段是崩溃定位期间的记录，留着因为方法可复用：RKNN 2.3.2 在它自己的常量折叠里抛
 `TypeError: argument of type 'NoneType' is not iterable`
 （`graph_optimizer.py:1130 fold_constant.check_inputs`），与 D-7 那种"编译成功但算
 别的"不同——这一次是工具自己崩。按 D-7 的老办法截断二分（`onnx.utils.extract_model`
