@@ -6,6 +6,7 @@
 #include "pano/platforms/gles/resource_access.hpp"
 #include "pano/platforms/metal/resource_access.hpp"
 #include "pano/recipes/studio1211/ai_compute.hpp"
+#include "pano/recipes/studio1211/compensate_pair.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
 #include "pano/recipes/studio1211/host_inference.hpp"
 
@@ -29,6 +30,7 @@ constexpr const char* kHostModel = kStudio1211HostModel;
 constexpr const char* kGpuKernels = kStudio1211GpuKernels;
 constexpr const char* kNpuModel = kStudio1211NpuModel;
 constexpr const char* kCoreMlModel = kStudio1211CoreMlModel;
+constexpr const char* kPairCompensation = kStudio1211PairCompensation;
 
 }  // namespace
 
@@ -96,6 +98,20 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
             kHostModel, hostDevice,
             std::make_shared<recipes::studio1211::Studio1211HostInference>(
                 hostAccess, domains::host));
+        !added) {
+        return std::move(added).error();
+    }
+    // 逐路光度补偿。**同一份统计量前置的口**：那次 σ=1.5 模糊是平台事实，两条链
+    // 必须用同一份，否则高精度那条与 ordinary 那条会在同一台机器上用两个滤波器。
+    // 只有高精度那条链会挑到它（ordinary 的图里没有这个 kernel），登记它不会改变
+    // 任何已有计划——而**每会话一个**是它的性质，不是一个选择：补偿的历史在里面。
+    if (Status added = registry.addPerSession<ComputeProviding>(
+            kPairCompensation, hostDevice,
+            [hostAccess, statistics] {
+                return std::make_shared<
+                    recipes::studio1211::Studio1211PairCompensation>(
+                    hostAccess, domains::host, /*useLsc=*/false, statistics);
+            });
         !added) {
         return std::move(added).error();
     }

@@ -267,13 +267,6 @@ Result<Options> parseOptions(int argc, char** argv) {
     }
     options.input = positional[0];
     options.output = positional[1];
-    if (options.highPrecision && options.colorAdjust) {
-        // **一处说清楚，而不是两处各自判断。** 逐列补偿的七张表由 AI 合成那一步
-        // 交出来，而高精度这条链里没有那一步；留着开关会让 Cylinder 等一份永远
-        // 不来的表，报出来是"补偿表还没到"——一句指不出真正原因的话。
-        std::printf("高精度链暂不做逐列颜色补偿，已自动关掉（见 ROADMAP P4）\n");
-        options.colorAdjust = false;
-    }
     return options;
 }
 
@@ -657,12 +650,16 @@ Status run(const Options& options) {
         return ok;
     }
     if (options.colorAdjust) {
-        if (Status ok = attachOq101Compensation(machine, cylinderDevice.value(),
-                                                *session.value(),
-                                                resources.value());
-            !ok) {
-            return ok;
-        }
+        // 七张表由哪一步交出来跟着链走：ordinary 是 `ai_compose` 里那一次分析，
+        // 高精度是 warp 与 blend 之间那一步。**两条链共用同一个交接口**，接错的
+        // 后果是柱面每帧都取不到表——那一条会如实报出来。
+        const Status attached = options.highPrecision
+            ? attachHighPrecisionCompensation(machine, cylinderDevice.value(),
+                                              *session.value(),
+                                              resources.value())
+            : attachOq101Compensation(machine, cylinderDevice.value(),
+                                      *session.value(), resources.value());
+        if (!attached) return attached;
     }
 
     auto bindings = recipe::Oq101Bindings::create(
@@ -708,8 +705,17 @@ Status run(const Options& options) {
     }
 
     if (options.highPrecision) {
+        // 补偿的交接口从**会话自己的**注册表取，与上面那一步是同一个对象。
+        // 不做补偿时是空指针，那时补偿那一步既不在图里、绑定也不挂。
+        auto exchange = options.colorAdjust
+            ? highPrecisionCompensationExchange(*session.value())
+            : nullptr;
+        if (options.colorAdjust && exchange == nullptr) {
+            return makeError(domain::runtime, ErrorCode::notReady,
+                             "会话里没有补偿那一步的交接口");
+        }
         for (const HighPrecisionAttachment& attachment :
-             highPrecisionAttachments()) {
+             highPrecisionAttachments(std::move(exchange))) {
             if (Status ok = session.value()->bindStage(attachment.stage,
                                                       attachment.binding);
                 !ok) {
