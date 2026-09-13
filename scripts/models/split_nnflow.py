@@ -110,20 +110,68 @@ def segment_nodes(graph, permutations):
     cuts = [entry["produced_at"] for entry in permutations]
     segments, start = [], 0
     for cut in cuts:
-        segments.append([index for index in range(start, cut + 1)
-                         if index not in removed])
+        segments.append({index for index in range(start, cut + 1)
+                         if index not in removed})
         start = cut + 1
-    segments.append([index for index in range(start, len(graph.node))
-                     if index not in removed])
+    segments.append({index for index in range(start, len(graph.node))
+                     if index not in removed})
+    return segments
+
+
+def keep_high_rank_inside(graph, segments, shapes, initializers, graph_inputs,
+                          produced_by_host):
+    """**不让秩 ≥ 5 的张量跨段。**
+
+    这是量出来的：切在 `x_31_cast_fp16`（`[2,1,192,6,48]`）上之后，消费它的那一段把它
+    reshape 成 `[2,192,6,48]`，结果**前 64 个通道对、后面全错**；同一位置 rank-4 的那条
+    （`x_35` → `var_696`）精确 1.000000。运行时对秩 5 的图输入报的 dims 与 size 与我们
+    喂进去的排布不是一回事，而 `rknn_inputs_set` 与 `rknn_run` 都返回 0。
+
+    这些秩 5 的张量在图里本来就是两个 rank-4 张量之间的一次 reshape 绕行，所以**把产出
+    它的节点复制进消费它的那一段**就行——代价是几个 reshape 算两遍。复制而不是搬走：
+    同一个张量可能被多段消费。
+    """
+    def rank(name):
+        return len(shapes.get(name, []))
+
+    producer = {name: index
+                for index, node in enumerate(graph.node) for name in node.output}
+    changed = True
+    rounds = 0
+    while changed:
+        changed = False
+        rounds += 1
+        if rounds > 64:
+            raise SystemExit("秩 5 的张量绕不出来了——这张图不是 reshape 绕行那种情形")
+        for members in segments:
+            inside = {name for index in members
+                      for name in graph.node[index].output}
+            for index in sorted(members):
+                for name in graph.node[index].input:
+                    if (not name or name in initializers or name in graph_inputs
+                            or name in produced_by_host or name in inside):
+                        continue
+                    # **秩未知的也不许跨段**：没有声明形状的输入同样让工具链崩在
+                    # fold_constant 上。导出器那一侧已经补了 `declare`，这里是兜底。
+                    if 1 <= rank(name) <= 4:
+                        continue
+                    source = producer.get(name)
+                    if source is None:
+                        raise SystemExit(f"秩 5 的 {name} 没有产出者")
+                    if source not in members:
+                        members.add(source)
+                        changed = True
+        # 复制进来的节点可能又引入新的秩 5 跨段，所以循环到稳定。
     return segments
 
 
 def boundary(graph, indices, initializers, graph_inputs, graph_outputs,
              needed_outside):
     """一段的输入与输出：跨进来的张量与跨出去的张量。"""
-    inside = {name for index in indices for name in graph.node[index].output}
-    consumed = [name for index in indices for name in graph.node[index].input
-                if name]
+    inside = {name for index in sorted(indices)
+              for name in graph.node[index].output}
+    consumed = [name for index in sorted(indices)
+                for name in graph.node[index].input if name]
     inputs, seen = [], set()
     for name in consumed:
         if name in inside or name in initializers or name in seen:
@@ -146,34 +194,42 @@ def split(source, target, limit=DEFAULT_BATCH_LIMIT):
     initializers = {entry.name for entry in graph.initializer}
     graph_inputs = {entry.name for entry in graph.input}
     graph_outputs = {entry.name for entry in graph.output}
-
-    # 每个张量被哪些段消费：跨段的就必须成为上一段的输出。
-    owner = {}
-    for number, indices in enumerate(segments):
-        for index in indices:
-            for name in graph.node[index].output:
-                owner[name] = number
-    # 排列的结果由主机产生，归属它的第一个消费者之前——记成"外部提供"。
+    # 排列的结果由主机产生，记成"外部提供"。
     produced_by_host = {entry["result"] for entry in permutations}
+    segments = keep_high_rank_inside(graph, segments, shapes, initializers,
+                                     graph_inputs, produced_by_host)
 
+    # 每段产出的张量集合。复制过之后同一个张量可能在多段里产出，所以按段算。
+    produced = [{name for index in members for name in graph.node[index].output}
+                for members in segments]
     needed = {number: set() for number in range(len(segments))}
-    for number, indices in enumerate(segments):
-        for index in indices:
+    for number, members in enumerate(segments):
+        for index in sorted(members):
             for name in graph.node[index].input:
-                if not name or name in initializers or name in graph_inputs:
+                if (not name or name in initializers or name in graph_inputs
+                        or name in produced_by_host or name in produced[number]):
                     continue
-                if name in produced_by_host:
-                    continue
-                home = owner.get(name)
-                if home is not None and home != number:
-                    needed[home].add(name)
+                # 谁最早产出它，就由那一段输出。
+                for home in range(number):
+                    if name in produced[home]:
+                        needed[home].add(name)
+                        break
     for entry in permutations:
-        needed[owner[entry["source"]]].add(entry["source"])
+        for home, names in enumerate(produced):
+            if entry["source"] in names:
+                needed[home].add(entry["source"])
+                break
+
+    # 整图里每个张量的 value_info，给下面补回各段用。
+    known = {}
+    for collection in (graph.value_info, graph.input, graph.output):
+        for entry in collection:
+            known[entry.name] = entry
 
     target.mkdir(parents=True, exist_ok=True)
     manifest = {"segments": [], "permutations": []}
-    for number, indices in enumerate(segments):
-        inputs, outputs = boundary(graph, indices, initializers, graph_inputs,
+    for number, members in enumerate(segments):
+        inputs, outputs = boundary(graph, members, initializers, graph_inputs,
                                    graph_outputs, needed[number])
         path = target / f"segment-{number}.onnx"
         extract_model(str(source), str(path), inputs, outputs)
@@ -186,8 +242,20 @@ def split(source, target, limit=DEFAULT_BATCH_LIMIT):
         for entry in model.opset_import:
             if entry.domain in used and entry.domain not in present:
                 piece.opset_import.append(entry)
-        if used - present:
-            onnx.save(piece, str(path))
+        # **把 value_info 补回来。** `extract_model` 只保留它自己算得出来的那些，而
+        # 少了形状的中间张量会让工具链崩在 `graph_optimizer.fold_constant.check_inputs`
+        # （`TypeError: argument of type 'NoneType' is not iterable`）——切分于是把一张
+        # 能编的图切成了编不过的。
+        declared = {entry.name for entry in piece.graph.value_info}
+        declared |= {entry.name for entry in piece.graph.input}
+        declared |= {entry.name for entry in piece.graph.output}
+        mentioned = {name for node in piece.graph.node
+                     for name in list(node.input) + list(node.output) if name}
+        for name in sorted(mentioned - declared):
+            entry = known.get(name)
+            if entry is not None:
+                piece.graph.value_info.append(entry)
+        onnx.save(piece, str(path))
         manifest["segments"].append({
             "file": path.name,
             "nodes": len(piece.graph.node),
@@ -225,13 +293,13 @@ def split(source, target, limit=DEFAULT_BATCH_LIMIT):
                      f"{entry['shape'][0]} {stride} {parts}")
     (target / "chain.txt").write_text("\n".join(lines) + "\n")
 
-    total = sum(len(indices) for indices in segments)
+    total = sum(len(members) for members in segments)
     manifest["node_count"] = {"original": len(graph.node), "kept": total,
                               "moved_to_host": len(graph.node) - total}
     (target / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
-    print(f"原图 {len(graph.node)} 个节点，切后保留 {total} 个，"
-          f"{len(graph.node) - total} 个（{len(permutations)} 次排列）交给主机",
-          flush=True)
+    print(f"原图 {len(graph.node)} 个节点，各段加起来 {total} 个"
+          f"（秩 5 的绕行被复制进消费段，所以可能多于原图），"
+          f"{len(permutations)} 次排列交给主机", flush=True)
 
 
 def main():

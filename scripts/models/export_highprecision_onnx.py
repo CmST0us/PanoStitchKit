@@ -132,6 +132,7 @@ class Converter:
         # TypeError，编译当场失败）。别名同时让图小 59 个节点。
         # 图的输出不能是别名——ONNX 的输出必须由某个节点产出。
         self.aliases = {}
+        self.declared = set()
 
     # ---- 常量与辅助 ----
 
@@ -201,9 +202,27 @@ class Converter:
     def shape_of(self, reference):
         return self.program.shapes[reference]
 
+    def declare(self, name, shape):
+        """给一个中间张量登记形状。
+
+        **这不是可选的。** MIL 节点的输出在 `convert()` 里统一登记了，但这里造出来的
+        临时张量没有，而整图能编是因为工具链自己把它们推了出来。一旦图被切开
+        （`scripts/models/split_nnflow.py`），那些临时张量会成为某一段的**输入**，
+        而没有声明形状的输入让工具链崩在
+        `graph_optimizer.fold_constant.check_inputs`（`TypeError: argument of type
+        'NoneType' is not iterable`）——切分于是把一张能编的图切成了编不过的。
+        """
+        if (name in self.declared or name in self.program.shapes or
+                name in self.program.outputs):
+            return
+        self.declared.add(name)
+        self.values.append(helper.make_tensor_value_info(
+            name, TensorProto.FLOAT, [int(v) for v in shape]))
+
     def reshape(self, source, shape, sink):
         self.add("Reshape", [source, self.literal(
             np.asarray(shape, dtype=np.int64), sink + "_shape")], [sink])
+        self.declare(sink, shape)
 
     # ---- 逐算子 ----
 
@@ -231,20 +250,49 @@ class Converter:
         left = self.tensor(node.args["x"])
         right = self.tensor(node.args["y"])
         shape = list(node.shape)
-        same = (list(self.shape_of(node.args["x"])) == shape and
-                list(self.shape_of(node.args["y"])) == shape)
-        if len(shape) < 5 or not same:
+        operands = [list(self.shape_of(node.args["x"])),
+                    list(self.shape_of(node.args["y"]))]
+        if len(shape) < 5:
             self.add(mapping[node.op], [left, right], [node.name])
             return
-        merged = [int(np.prod(shape[:-3]))] + [int(v) for v in shape[-3:]]
+        if all(operand == shape for operand in operands):
+            merged = [int(np.prod(shape[:-3]))] + [int(v) for v in shape[-3:]]
+            plans = [merged, merged]
+        else:
+            # 广播的情形：**并末尾的轴**，条件是每个操作数在那两轴上要么都是 1、
+            # 要么都与输出相同。图里那两个 `mul` 正是这样：
+            # `[1152,1,9,8,8] × [1152,2,9,1,1]`，末两轴一边全满、一边全 1，
+            # 并掉之后是 `[1152,1,9,64] × [1152,2,9,1]` —— 秩 4 的广播。
+            #
+            # 前面的轴**不并**：`[1152,1,...]` 与 `[1152,2,...]` 并掉第 1、2 轴会
+            # 把广播的语义改掉，而那比现在的问题更糟。
+            padded = [[1] * (len(shape) - len(operand)) + operand
+                      for operand in operands]
+            merged = list(shape)
+            while len(merged) > 4:
+                ok = True
+                for operand in padded:
+                    tail = (operand[-1], operand[-2])
+                    if tail != (1, 1) and tail != (merged[-1], merged[-2]):
+                        ok = False
+                if not ok:
+                    break
+                for operand in padded:
+                    operand[-2:] = [operand[-2] * operand[-1]]
+                merged[-2:] = [merged[-2] * merged[-1]]
+            if len(merged) > 4:
+                # 并不下来就原样发出。**不猜**：并错一轴的后果是广播的语义变了。
+                self.add(mapping[node.op], [left, right], [node.name])
+                return
+            plans = padded
         folded = []
-        for source in (left, right):
+        for source, plan in zip((left, right), plans):
             sink = self.temporary(node.name + "_r4in")
-            self.reshape(source, merged, sink)
+            self.reshape(source, plan, sink)
             # 临时张量也要登记 value_info：缺了它工具链的形状推断会在这里断掉
             # （切片那一处也是这么做的）。
             self.values.append(helper.make_tensor_value_info(
-                sink, TensorProto.FLOAT, merged))
+                sink, TensorProto.FLOAT, plan))
             folded.append(sink)
         computed = self.temporary(node.name + "_r4")
         self.add(mapping[node.op], folded, [computed])
@@ -280,6 +328,8 @@ class Converter:
         self.add("Mul", [source, shifted], [product])
         self.add("Mul", [product, self.literal(np.float32(0.5), node.name + "_half")],
                  [node.name])
+        for temporary in (scaled, error, shifted, product):
+            self.declare(temporary, node.shape)
 
     def op_softmax(self, node):
         self.add("Softmax", [self.tensor(node.args["x"])], [node.name],
@@ -300,6 +350,7 @@ class Converter:
         transposed = self.literal(np.ascontiguousarray(weight.T), node.name + "_wT")
         product = self.temporary(node.name + "_linear")
         self.add("MatMul", [self.tensor(node.args["x"]), transposed], [product])
+        self.declare(product, node.shape)
         if "bias" in node.args:
             self.add("Add", [product, self.tensor(node.args["bias"])], [node.name])
         else:
@@ -318,6 +369,9 @@ class Converter:
                 perm[-2], perm[-1] = perm[-1], perm[-2]
                 swapped = self.temporary(node.name + "_" + key)
                 self.add("Transpose", [source], [swapped], perm=perm)
+                if node.args[reference] in self.program.shapes:
+                    original = list(self.shape_of(node.args[reference]))
+                    self.declare(swapped, [original[axis] for axis in perm])
                 if reference == "x":
                     left = swapped
                 else:
@@ -574,6 +628,8 @@ class Converter:
         partial = self.temporary(node.name + "_rows")
         self.add("MatMul", [self.literal(rows, node.name + "_rowmat"),
                             self.tensor(node.args["x"])], [partial])
+        self.declare(partial, [source_shape[0], source_shape[1], node.shape[2],
+                               source_shape[3]])
         self.add("MatMul", [partial,
                             self.literal(np.ascontiguousarray(columns.T),
                                          node.name + "_colmat")], [node.name])
