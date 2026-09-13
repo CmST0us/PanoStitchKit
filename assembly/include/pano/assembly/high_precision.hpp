@@ -37,6 +37,7 @@
 
 #include "pano/assembly/machine.hpp"
 #include "pano/kit/session.hpp"
+#include "pano/platforms/apple/coreml.hpp"
 #include "pano/recipes/studio1211/oq101_bindings.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
@@ -63,6 +64,8 @@ struct HighPrecisionAssets {
     std::size_t bandHeight = 0;
     bool metalPreparation = true;
     bool metalTensorIO = true;
+    // NNFlow 可独立选设备；不同策略可能改变浮点结果。Backbone 保持 all。
+    platforms::apple::CoreMlComputeUnits flowUnits = platforms::apple::CoreMlComputeUnits::all;
 };
 
 // 登记 HighPrecision 的推理 provider（warp 与 blend 由同一个实例提供）。

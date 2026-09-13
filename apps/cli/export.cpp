@@ -63,6 +63,8 @@ struct Options {
     bool highPrecision = false;
     bool cpuPreparation = false;
     bool cpuModelIO = false;
+    bool flowComputeSpecified = false;
+    platforms::apple::CoreMlComputeUnits flowUnits = platforms::apple::CoreMlComputeUnits::all;
     bool unbatchedMetal = false;
     bool colorAdjust = true;
     // 关掉 Cylinder 之后那一步全局旋转。**诊断用**：它是产品链的一部分，关掉
@@ -198,6 +200,7 @@ void usage() {
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
+                "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
                 "  --cpu-preparation    使用主机高精度前处理（性能对照）\n"
                 "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
@@ -257,6 +260,16 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.dumpDirectory = next();
         } else if (argument == "--unbatched-metal") {
             options.unbatchedMetal = true;
+        } else if (argument == "--flow-compute") {
+            const auto mode = next();
+            options.flowComputeSpecified = true;
+            using Units = platforms::apple::CoreMlComputeUnits;
+            if (mode == "all") options.flowUnits = Units::all;
+            else if (mode == "gpu") options.flowUnits = Units::cpuAndGpu;
+            else if (mode == "ane") options.flowUnits = Units::cpuAndNeuralEngine;
+            else if (mode == "cpu") options.flowUnits = Units::cpuOnly;
+            else return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                  "--flow-compute 只接受 all、gpu、ane 或 cpu");
         } else if (argument == "--cpu-model-io") {
             options.cpuModelIO = true;
         } else if (argument == "--cpu-preparation") {
@@ -280,6 +293,10 @@ Result<Options> parseOptions(int argc, char** argv) {
         } else {
             positional.push_back(argument);
         }
+    }
+    if (options.flowComputeSpecified && !options.highPrecision) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "--flow-compute 需要 --high-precision");
     }
     if (positional.size() != 2U) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
@@ -439,6 +456,9 @@ Status run(const Options& options) {
         highPrecision.bandHeight = configuration.seamHeight;
         highPrecision.metalPreparation = !options.cpuPreparation;
         highPrecision.metalTensorIO = !options.cpuModelIO;
+        highPrecision.flowUnits = options.flowUnits;
+        const char* flowPolicy[] = {"cpu", "gpu", "all", "ane"};
+        std::printf("  NNFlow compute=%s\n", flowPolicy[static_cast<unsigned>(options.flowUnits)]);
         if (Status ok = registerHighPrecision(machine, highPrecision); !ok) {
             return ok;
         }
