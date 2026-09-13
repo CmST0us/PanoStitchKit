@@ -215,10 +215,42 @@ class Converter:
         self.identity(node, self.tensor(node.args["x"]))
 
     def op_elementwise(self, node):
+        """逐元素运算。**秩 ≥ 5 时降到秩 4 再算。**
+
+        NNFlow 里有两个 `[2,3,192,6,48]` 的 `add`（特征历史那一段）。RKNN 2.3.2 把
+        它们放到 CPU 上，而它们交给下一个算子的是**垃圾**：板子上量到相关 0.0038、
+        `|和|` 从 121288 变成 568263；同一条链上 s8 那一半（没有秩 5 的 add）则是
+        精确的 1.000000。这与 D-7 是同一类缺陷——"编译器把算子标成 CPU 并返回成功"
+        不等于"那个 CPU kernel 是对的"。
+
+        逐元素且两侧同形时，**在哪个形状上算都一样**，所以这里把前几维并掉、在秩 4
+        上算、再 reshape 回声明的形状。广播的情形不动：并维会改变广播的语义，而那
+        比现在的问题更糟。
+        """
         mapping = {"add": "Add", "sub": "Sub", "mul": "Mul", "real_div": "Div"}
-        self.add(mapping[node.op],
-                 [self.tensor(node.args["x"]), self.tensor(node.args["y"])],
-                 [node.name])
+        left = self.tensor(node.args["x"])
+        right = self.tensor(node.args["y"])
+        shape = list(node.shape)
+        same = (list(self.shape_of(node.args["x"])) == shape and
+                list(self.shape_of(node.args["y"])) == shape)
+        if len(shape) < 5 or not same:
+            self.add(mapping[node.op], [left, right], [node.name])
+            return
+        merged = [int(np.prod(shape[:-3]))] + [int(v) for v in shape[-3:]]
+        folded = []
+        for source in (left, right):
+            sink = self.temporary(node.name + "_r4in")
+            self.reshape(source, merged, sink)
+            # 临时张量也要登记 value_info：缺了它工具链的形状推断会在这里断掉
+            # （切片那一处也是这么做的）。
+            self.values.append(helper.make_tensor_value_info(
+                sink, TensorProto.FLOAT, merged))
+            folded.append(sink)
+        computed = self.temporary(node.name + "_r4")
+        self.add(mapping[node.op], folded, [computed])
+        self.values.append(helper.make_tensor_value_info(
+            computed, TensorProto.FLOAT, merged))
+        self.reshape(computed, shape, node.name)
 
     def op_relu(self, node):
         self.add("Relu", [self.tensor(node.args["x"])], [node.name])
