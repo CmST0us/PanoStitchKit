@@ -71,7 +71,15 @@ def resample_matrix(in_size, out_size, scale, align_corners, nearest):
     matrix = np.zeros((out_size, in_size), dtype=np.float32)
     for j in range(out_size):
         if nearest:
-            source = np.floor(j / scale)
+            # **按声明的尺寸算，不按给的 scale。** MIL 给的 scale 与 out/in 不完全相等
+            # （PostProcesser 里是 1.0666677951812744 对 96/90 = 1.0666666…），而
+            # `floor` 在整数点上对这点差异敏感：按 scale 算会在 j = 16/32/48/64/80
+            # 上各掉一格。对着 Core ML 量过（`scripts/models/mil_numpy.py` 那条对拍）：
+            # 按形状算之后 blend 的最大差从 2.9e-3 掉到 1e-7。
+            #
+            # 双线性那两支仍然用 scale：那里的差是连续的、1e-5 像素量级，而实测按
+            # scale 算已经与 Core ML 对到 1e-7，所以那不是同一个问题。
+            source = np.floor(j * in_size / out_size)
         elif align_corners:
             source = j * (in_size - 1) / (out_size - 1) if out_size > 1 else 0.0
         else:

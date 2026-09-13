@@ -15,13 +15,17 @@
 //   3. `alignCorners` 决定 [-1,1] 映到哪里：为真时映到 `[0, n-1]`（两端精确落在
 //      首末像素中心），为假时映到 `[-0.5, n-0.5]`（half-pixel）。两者在 n 较小时
 //      差得很明显，而 PostProcesser 两种都用（96×768 那一处为假、全尺寸那一处为真）。
-//   4. **越界取零，不是夹取**（`padding_mode = zeros`）。warp 的遮罩正是靠这一条
-//      表达无效区：夹取会把边缘像素涂满整个越界区，遮罩就没有了。
-//      四个邻居各自判断——一个点可以只有两个邻居在界内。
+//   4. **越界怎么办有三种，而产品用的是后两种。** 这一条我第一次读错了：只看了
+//      768×7680 那一包的前两个 `resample` 就以为都是零填充，而实际上 warp 那一步
+//      六个 resample 里四个低分辨率的是 `border`（夹取）、两个全尺寸的是
+//      `reflection`（镜像），**一个零填充都没有**。三种都实现，因为三种的结果都不同
+//      而都不会报错。零填充那一种保留：它是 ONNX 的默认，也是这条 kernel 的
+//      预言器覆盖到的那一种。
 //
 // 张量是 planar `[1, C, H, W]` 的 float，与 `highprecision/tensor.hpp` 的打包一致。
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -29,9 +33,20 @@
 
 namespace pano::platforms::host {
 
+// 越界的采样点怎么取。**三种的结果都不同**，见抬头第 4 条。
+enum class GridSamplePadding : std::uint8_t {
+    // 界外贡献 0（ONNX 的默认）。
+    zeros,
+    // 夹到最近的边缘像素。warp 那一步四个低分辨率的 resample 用这个。
+    border,
+    // 把坐标镜像折回界内。warp 那两个全尺寸的 resample 用这个。
+    reflection,
+};
+
 struct GridSampleOptions {
     // 见抬头第 3 条。
     bool alignCorners = false;
+    GridSamplePadding padding = GridSamplePadding::zeros;
 };
 
 // `source` 是 `[1, channels, height, width]`，`coordinates` 是
