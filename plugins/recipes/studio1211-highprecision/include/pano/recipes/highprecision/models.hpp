@@ -75,6 +75,8 @@ public:
     Result<Flows> predict(const std::vector<float>& first,
                           const std::vector<float>& second,
                           const FlowInputs& history) const;
+    Result<Flows> predict(const std::vector<float>& first, const std::vector<float>& second,
+                          const FlowInputViews& history) const;
     std::size_t predictionCount() const noexcept;
 
 private:
