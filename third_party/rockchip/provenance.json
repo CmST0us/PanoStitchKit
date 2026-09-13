@@ -16,7 +16,11 @@
       "version": "2.3.2",
       "upstream": "https://github.com/airockchip/rknn-toolkit2",
       "runtime_sha256": "d31fc19c85b85f6091b2bd0f6af9d962d5264a4e410bfb536402ec92bac738e8",
-      "header_sha256": "c48e11a6f41b451a5fd1e4ad774ea60252d3d94f78bee9b21ea3d21b21deba9a"
+      "header_sha256": {
+        "rknn_api.h": "c48e11a6f41b451a5fd1e4ad774ea60252d3d94f78bee9b21ea3d21b21deba9a",
+        "rknn_custom_op.h": "af5983da0ca244ca31dc3162aa683322b0285531196c7a770f29cd2e3b8ccaa6"
+      },
+      "custom_op_header_origin": "Fetched from the upstream tag v2.3.2 on 2026-09-13 (rknpu2/runtime/Linux/librknn_api/include/rknn_custom_op.h). The tag was proved to match the deployed runtime by fetching rknn_api.h from the same tag and finding it byte-identical to the recovered one (sha256 c48e11a6f41b451a5fd1e4ad774ea60252d3d94f78bee9b21ea3d21b21deba9a). librknnrt.so already exports rknn_register_custom_ops and rknn_custom_op_get_op_attr; only the declarations were missing."
     }
   }
 }

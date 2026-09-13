@@ -6,6 +6,14 @@ known package versions, upstreams and the limits of the available provenance.
 
 The bundled MPP and RGA binaries require glibc 2.38 or newer and compatible Rockchip
 kernel drivers. They were recovered from Ubuntu 24.04. RKNN runtime is 2.3.2.
+
+`include/rknn/rknn_custom_op.h` is the one file **not** recovered from the deployment:
+the deployed tree shipped only `rknn_api.h`, while `librknnrt.so` exports
+`rknn_register_custom_ops`. It was fetched from the upstream tag `v2.3.2`, and that tag
+was proved to match the deployed runtime by fetching `rknn_api.h` from the same tag and
+finding it **byte-identical** to the recovered one. Declaring those structures by hand
+instead would be silent memory corruption whenever a layout disagreed — see
+provenance.json.
 These are CPU-architecture and driver-specific dependencies, not portable SDK code.
 
 CMake selects them for the `linux-rk3588` preset and installs the shared libraries

@@ -45,6 +45,25 @@ from mil_graph import Literal, load
 # LayerNormalization 要 17。实测 RKNN 2.3.2 接受它并把它编上 NPU。
 OPSET = 17
 
+# `GridSample` 换成自定义算子时用的类型名与域。
+#
+# **为什么要换名字**：librknnrt 2.3.2 里没有 `GridSample` 的 CPU 实现，板子上
+# `rknn_init` 直接失败（只含一个 GridSample 的最小图同样失败）。厂商给的路是自定义
+# 算子：编译期 `RKNN.reg_custom_op()` 声明，运行期 `rknn_register_custom_ops()` 把
+# 实现注册上去。而声明按**类型名**匹配，所以图里那一步得叫一个标准算子集里没有的名字。
+#
+# 域也要换：标准域里的未知算子过不了 `onnx.checker` 的形状推断。放进自定义域之后检查器
+# 不再类型检查它，代价是 **onnxruntime 也跑不了这张图**——所以它是一个开关，默认关：
+# 关着导出的那一份是对拍用的预言器（`GridSample` 是标准算子，onnxruntime 跑得动）。
+CUSTOM_GRID_SAMPLE_TYPE = 'cstGridSample'
+CUSTOM_DOMAIN = 'rknn.custom'
+# 填充模式的整数编码。**与 `platforms/host/grid_sample.hpp` 的 `GridSamplePadding`
+# 同序**：0 零填充、1 夹取、2 镜像。两边的顺序错开时结果不同而都不报错，所以
+# C 那一侧对这三个值做了穷举检查，收到别的值就拒绝注册。
+CUSTOM_PADDING_ZEROS = 0
+CUSTOM_PADDING_BORDER = 1
+CUSTOM_PADDING_REFLECTION = 2
+
 # 两个包的指纹。**拿错包必须是一次失败**，不是一次悄悄读成别的图。
 FINGERPRINTS = {
     "NNBackbone.mlmodelc": {
@@ -99,7 +118,9 @@ def resample_matrix(in_size, out_size, scale, align_corners, nearest):
 class Converter:
     """一次 MIL → ONNX 的转换。每种算子一个方法，`_OPS` 是唯一的分派表。"""
 
-    def __init__(self, program):
+    def __init__(self, program, custom_grid_sample=False):
+        # 见 `CUSTOM_GRID_SAMPLE_TYPE` 的抬头：板子那一份要换名字与域。
+        self.custom_grid_sample = custom_grid_sample
         self.program = program
         self.nodes = []
         self.initializers = {}
@@ -474,10 +495,23 @@ class Converter:
         padding = self.text(node.args["padding_mode"])
         if padding != "constant" or self.number(node.args["padding_value"]) != 0.0:
             raise ValueError("只实现了零填充的 resample")
-        self.add("GridSample", [self.tensor(node.args["x"]),
-                                self.tensor(node.args["coordinates"])], [node.name],
-                 mode="bilinear", padding_mode="zeros",
-                 align_corners=int(self.flag(node.args["align_corners"])))
+        align = int(self.flag(node.args["align_corners"]))
+        inputs = [self.tensor(node.args["x"]),
+                  self.tensor(node.args["coordinates"])]
+        if self.custom_grid_sample:
+            # **两个属性都是整数，不是 ONNX 的 `padding_mode` 字符串。**
+            # 运行期取属性的唯一途径是 `rknn_custom_op_get_op_attr`，而它给出的是
+            # `rknn_tensor_type` + 定长数组——那里没有字符串这一种。照抄 ONNX 的
+            # `padding_mode="zeros"` 的话，板子上取不到它，就只能把填充模式写死在
+            # C 里，而写死的那一份在换成 border 的 PostProcesser 上是错的，且不报错。
+            # `cstGridSample` 本来就是我们自己域里的算子，属性怎么编码由我们定。
+            self.nodes.append(helper.make_node(
+                CUSTOM_GRID_SAMPLE_TYPE, inputs, [node.name], name=node.name,
+                domain=CUSTOM_DOMAIN, align_corners=align,
+                padding=CUSTOM_PADDING_ZEROS))
+            return
+        self.add("GridSample", inputs, [node.name], mode="bilinear",
+                 padding_mode="zeros", align_corners=align)
 
     def _upsample(self, node, nearest):
         """见抬头第 2 条：写成两次常量矩阵乘，而不是 `Resize`。"""
@@ -540,20 +574,25 @@ class Converter:
                                            list(self.program.shapes[out]))
              for out in self.program.outputs],
             list(self.initializers.values()), value_info=self.values)
+        opsets = [helper.make_opsetid("", OPSET)]
+        if self.custom_grid_sample:
+            opsets.append(helper.make_opsetid(CUSTOM_DOMAIN, 1))
         model = helper.make_model(graph, producer_name="PanoStitchKit",
-                                  opset_imports=[helper.make_opsetid("", OPSET)])
+                                  opset_imports=opsets)
         model.ir_version = 8
-        onnx.checker.check_model(model, full_check=True)
+        # 自定义域里的算子检查器不做形状推断，所以 `full_check` 只对标准那一份有意义。
+        onnx.checker.check_model(model, full_check=not self.custom_grid_sample)
         return model
 
 
-def build(package, output):
+def build(package, output, custom_grid_sample=False):
     package = Path(package)
     fingerprints = FINGERPRINTS.get(package.name)
     if fingerprints is None:
         raise ValueError(f"只导出 {' / '.join(FINGERPRINTS)}，不是 {package.name}")
     program = load(package, fingerprints)
-    model = Converter(program).convert(package.name.replace(".mlmodelc", ""))
+    model = Converter(program, custom_grid_sample).convert(
+        package.name.replace(".mlmodelc", ""))
     with tempfile.NamedTemporaryFile(prefix=".hp-", suffix=".onnx",
                                     dir=output.parent) as scratch:
         onnx.save(model, scratch.name)
@@ -566,6 +605,8 @@ def build(package, output):
     print(f"exported={output} mil_nodes={len(program.nodes)} "
           f"onnx_nodes={len(model.graph.node)} inputs={len(program.inputs)} "
           f"outputs={len(program.outputs)} resizes={counts.get('Resize', 0)} "
+          f"grid_samples={counts.get('GridSample', 0)} "
+          f"custom_grid_samples={counts.get(CUSTOM_GRID_SAMPLE_TYPE, 0)} "
           f"native_float=1", flush=True)
     print("  " + " ".join(f"{op}={count}" for op, count in sorted(counts.items())),
           flush=True)
@@ -575,7 +616,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="NNBackbone.mlmodelc 或 NNFlow.mlmodelc")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--custom-grid-sample", action="store_true",
+                        help="把 GridSample 发成自定义算子（板子那一份需要；发了之后 "
+                             "onnxruntime 跑不了这张图）")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Output already exists")
-    build(args.package, args.output)
+    build(args.package, args.output, args.custom_grid_sample)

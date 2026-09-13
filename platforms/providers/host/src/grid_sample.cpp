@@ -25,27 +25,13 @@ double reflect(double value, double low, double high) noexcept {
     return shifted <= (high - low) ? low + shifted : low + span - shifted;
 }
 
-}  // namespace
-
-Result<std::vector<float>> gridSampleBilinear(
-    std::span<const float> source, std::size_t channels, std::size_t height,
-    std::size_t width, std::span<const float> coordinates,
-    std::size_t outHeight, std::size_t outWidth, GridSampleOptions options) {
-    if (channels == 0U || height == 0U || width == 0U || outHeight == 0U ||
-        outWidth == 0U) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "重采样的张量尺寸必须非零");
-    }
-    if (source.size() != channels * height * width) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "源张量的元素数与声明的 [1,C,H,W] 不符");
-    }
-    if (coordinates.size() != outHeight * outWidth * 2U) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "坐标张量的元素数与声明的 [1,H,W,2] 不符");
-    }
-
-    std::vector<float> output(channels * outHeight * outWidth, 0.0F);
+// 一批的数值规则。**单张版与批量版共用这一份**：两份分开写的话，头文件那四条
+// 约定就有两处实现，而它们不一致时两个入口都不会报错。
+void sampleOne(std::span<const float> source, std::size_t channels,
+               std::size_t height, std::size_t width,
+               std::span<const float> coordinates, std::size_t outHeight,
+               std::size_t outWidth, GridSampleOptions options,
+               std::span<float> destination) noexcept {
     for (std::size_t row = 0; row < outHeight; ++row) {
         for (std::size_t column = 0; column < outWidth; ++column) {
             const std::size_t at = (row * outWidth + column) * 2U;
@@ -112,12 +98,75 @@ Result<std::vector<float>> gridSampleBilinear(
                                    source[plane + clampedRow * width + clampedColumn]);
                     }
                 }
-                output[channel * outHeight * outWidth + row * outWidth + column] =
+                destination[channel * outHeight * outWidth + row * outWidth + column] =
                     static_cast<float>(sum);
             }
         }
     }
+}
+
+Error nonZero() {
+    return makeError(domain::platform, ErrorCode::invalidArgument,
+                     "重采样的张量尺寸必须非零");
+}
+
+}  // namespace
+
+Result<std::vector<float>> gridSampleBilinear(
+    std::span<const float> source, std::size_t channels, std::size_t height,
+    std::size_t width, std::span<const float> coordinates,
+    std::size_t outHeight, std::size_t outWidth, GridSampleOptions options) {
+    if (channels == 0U || height == 0U || width == 0U || outHeight == 0U ||
+        outWidth == 0U) {
+        return nonZero();
+    }
+    if (source.size() != channels * height * width) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "源张量的元素数与声明的 [1,C,H,W] 不符");
+    }
+    if (coordinates.size() != outHeight * outWidth * 2U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "坐标张量的元素数与声明的 [1,H,W,2] 不符");
+    }
+
+    std::vector<float> output(channels * outHeight * outWidth, 0.0F);
+    sampleOne(source, channels, height, width, coordinates, outHeight, outWidth,
+              options, output);
     return output;
+}
+
+Status gridSampleBilinearBatch(
+    std::span<const float> source, std::size_t batch, std::size_t channels,
+    std::size_t height, std::size_t width, std::span<const float> coordinates,
+    std::size_t outHeight, std::size_t outWidth, std::span<float> destination,
+    GridSampleOptions options) {
+    if (batch == 0U || channels == 0U || height == 0U || width == 0U ||
+        outHeight == 0U || outWidth == 0U) {
+        return nonZero();
+    }
+    const std::size_t sourceStride = channels * height * width;
+    const std::size_t coordinateStride = outHeight * outWidth * 2U;
+    const std::size_t destinationStride = channels * outHeight * outWidth;
+    if (source.size() != batch * sourceStride) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "源张量的元素数与声明的 [N,C,H,W] 不符");
+    }
+    if (coordinates.size() != batch * coordinateStride) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "坐标张量的元素数与声明的 [N,H,W,2] 不符");
+    }
+    if (destination.size() != batch * destinationStride) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "目标张量的元素数与声明的 [N,C,H,W] 不符");
+    }
+    for (std::size_t index = 0; index < batch; ++index) {
+        sampleOne(source.subspan(index * sourceStride, sourceStride), channels,
+                  height, width,
+                  coordinates.subspan(index * coordinateStride, coordinateStride),
+                  outHeight, outWidth, options,
+                  destination.subspan(index * destinationStride, destinationStride));
+    }
+    return {};
 }
 
 }  // namespace pano::platforms::host
