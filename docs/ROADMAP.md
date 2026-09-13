@@ -4428,28 +4428,23 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
      上绕开了常量折叠的崩溃，`GridSample` 走自定义算子（§7.8 一），412 MB 的产物在板子
      上 `rknn_init` 用 859 ms、RSS 836 MB。**剩下的是两件**：
 
-     - **数值还不对，而原因已经缩到一个五节点的最小复现**（见
-       [behavior-baseline §4.6](validation/behavior-baseline.md)）：对**由 NPU 算子
-       产出**的 `[N,3,192]` fp16 张量沿轴 0 做排列，N ≥ 144 时结果是错的（N=6/72
-       精确，N=144/288/576 的相关 0.56/0.27/0.12），而把同一次排列挪到图的输入上
-       则精确。`build()` 与 `rknn_run` 都返回 0。三种 reshape 包装的改写都被编译器
-       折回去了；`optimization_level`、fp16 溢出、秩 5 的 CPU `Add` 都用实验排除了。
-     - 于是只剩**在那三处排列上把图切开、排列交给主机**：整图里批量 576 的排列只有 3 个
-       （另有 4 个批量 6 的，实测正确），也就是 **4 个子模型**，每个切口过 663 KB，
-       来回约 **4 MB/帧**——比当年给 GridSample 估的 26.32 MB/帧便宜得多，而那条路
-       已经不需要了。**这一步没做。**
-     - 做它要一个按名字取张量的多输入 RKNN 会话：NNFlow 是 **19 进 2 出**，而
-       `RknnInference` 是按"两进两出的图像→流场"写的（in0/in1/out0/out1、
-       `ImageSurface` 进）。那些输入是 192 通道的特征与 64 通道的迭代上下文，
-       `ImageDescriptor` 表达不了它们，所以它不是"把现有那个类放宽一点"。
-     - 产物 412 MB 而权重只有 15.7 MB（26 倍），还没查出原因（量到 3.6% 的 16 字节块
-       唯一、48.8% 是零，像是命令缓冲）。`RknnInference::kMaxModelBytes` 是 256 MB，
-       会拒掉它——**那个上限现在是对的**（它防的是被换掉的文件）。切成四段之后每段都会
-       小得多，这一条大概会自己消失。
-     - 编译期新增了一道守卫：`register_task_overflow`。编译器会打
-       `REGTASK: The bit width of field value exceeds the limit`（13 位字段被塞进
-       47120）然后返回成功——与 D-7 同一类。**它不是这次数值错误的原因**（十节点的
-       切片 REGTASK=0 而照样错），但"说了然后返回成功"这一类必须拦。
+     - **跑对了，精度还差一个量级。** 整图编一个 .rknn 必然算错（RKNN 2.3.2 对
+       由 NPU 算子产出的 `[N,3,192]` 沿轴 0 排列，N ≥ 144 就错；五节点的最小复现与
+       三条被排除的假设见 [behavior-baseline §4.6](validation/behavior-baseline.md)）。
+       `scripts/models/split_nnflow.py` 把图在那四处切开、排列交给主机，
+       `RknnTensorSession` / `RknnTensorChain` 在板子上把五段串起来：相关从
+       **0.0966 / 0.1533 变成 0.9860 / 0.9725**，每帧过主机约 5 MB。判据在树里
+       （`provider.rockchip.nnflow_chain`，产物 389 MB 不进仓库，路径由
+       `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指进来，`verify-rk3588.sh` 在
+       `~/nnflow-chain` 存在时自动带上）。
+     - **剩下的是 fp16。** Core ML 自己的 fp16 路（`.all`）对它的 fp32 路是
+       0.9990 / 0.9987，所以 0.986 不是底线。残差的位置量清了：到相关体查找之前每个
+       张量都 ≥ 0.99998，查找那一步把 0.4 px 的坐标误差放大成值上几倍均值的差，再经
+       六次递归累积。**两件试过没用的**也记下来：把那处灾难性相消精确改写
+       （`stabilize_nnflow.py`）在板子上一点没变；更宽的浮点型 RKNN 2.3.2 没有
+       （`tfloat32` 让工具链直接崩）。继续要在单算子的累加宽度上找杠杆。
+     - 产物从 412 MB 变成五段共 393 MB，最大一段 134 MB——`kMaxModelBytes` 那个
+       256 MB 的上限不再挡路。
    * ~~**PostProcesser 的 warp 与 blend 由我们自己实现。**~~ —— **做完了，见 §7.8 二。**
      `recipe.highprecision.warp` 对着 Core ML 验过的参照：warp 的图像 3.7e-7、遮罩
      6.0e-6，blend 的成片 1.5e-8。**它们现在是纯函数**，还没有接成一个
