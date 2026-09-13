@@ -34,6 +34,20 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.highprecision.compute PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 
+    # warp 与 blend 跑真模型的回归守卫。**它填的是退场留下的洞**：那条唯一的数值
+    # 用例的预言器是旧实现。非 Apple 与缺模型包的机器上返回 77。
+    add_executable(pano_test_highprecision_post tests/test_post_processing.cpp)
+    target_link_libraries(pano_test_highprecision_post
+        PRIVATE Pano::RecipeHighPrecision)
+    target_compile_definitions(pano_test_highprecision_post PRIVATE
+        PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT="${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}")
+    set_target_properties(pano_test_highprecision_post PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.highprecision.post_processing
+        COMMAND pano_test_highprecision_post)
+    set_tests_properties(recipe.highprecision.post_processing PROPERTIES
+        TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
+
     add_executable(pano_test_highprecision_tensor tests/test_tensor.cpp)
     target_link_libraries(pano_test_highprecision_tensor
         PRIVATE Pano::RecipeHighPrecision)
