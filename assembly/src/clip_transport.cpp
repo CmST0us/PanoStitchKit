@@ -78,6 +78,7 @@ Result<ClipTransportReport> transportClip(
             }
             ++moved;
             ++report.samplesOut;
+            if (options.progress) options.progress(report.samplesOut);
         }
     };
 

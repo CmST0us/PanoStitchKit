@@ -39,12 +39,7 @@ string(FIND "${output}" "${expected}" resource_position)
 if(NOT status EQUAL 0 OR resource_position EQUAL -1)
     message(FATAL_ERROR "Consumer did not resolve relocated resources: ${output}\n${error}")
 endif()
-if(EXISTS "${stage}/relocated/${INSTALL_BINDIR}/pano-stitch")
-    execute_process(COMMAND "${stage}/relocated/${INSTALL_BINDIR}/pano-stitch" --check-resources
-        WORKING_DIRECTORY "${stage}" RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
-    string(FIND "${output}" "${expected}" resource_position)
-    if(NOT status EQUAL 0 OR resource_position EQUAL -1)
-        message(FATAL_ERROR "CLI did not resolve relocated resources: ${output}\n${error}")
-    endif()
-endif()
-message(STATUS "Relocated SDK consumer and CLI passed")
+# 旧实现的 `pano-stitch --check-resources` 此前在这里再验一遍重定位。它退场之后
+# 这条由上面的 sdk-consumer 单独承担：那一条走的是**安装出来的 SDK 头与库**，
+# 而不是一个命令行开关，覆盖面更宽。
+message(STATUS "Relocated SDK consumer passed")

@@ -9,4 +9,4 @@ build/consumer/sdk-consumer
 ```
 
 这个小程序检验 SDK 链接和安装资源路径。完整视频拼接入口为安装目录中的
-`bin/pano-stitch`；调用流程见 `docs/sdk.md`。
+`bin/pano-export`；调用流程见 `docs/sdk.md`。
