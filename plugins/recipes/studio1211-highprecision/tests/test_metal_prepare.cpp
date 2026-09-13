@@ -42,6 +42,29 @@ int main() {
         auto expected = packTensor(source);
         auto packed = gpu.value()->pack(source, 0);
         if (!expected || !packed || std::memcmp(expected.value().data(), packed.value().data(), expected.value().size()*4)) return 1;
+        {
+            auto ticket = gpu.value()->startPackPair({source, source});
+            if (!ticket || gpu.value()->startPackPair({source, source}) || gpu.value()->pack(source, 0)) return 1;
+            auto finished = ticket.value()->wait();
+            if (!finished || std::memcmp(expected.value().data(), finished.value()[0].data(), expected.value().size()*4)) return 1;
+            if (!ticket.value()->wait()) return 1; // idempotent completion
+        }
+        { // Early return/model failure path: destructor drains before source release.
+            auto ticket = gpu.value()->startPackPair({source, source});
+            if (!ticket) return 1;
+        }
+        if (!gpu.value()->pack(source, 0)) return 1;
+        {
+            auto owner = MetalPrepare::create();
+            if (!owner) return 1;
+            auto ticket = owner.value()->startPackPair({source, source});
+            if (!ticket) return 1;
+            owner.value().reset(); // ticket pins context and scratch storage
+            auto finished = ticket.value()->wait();
+            if (!finished || std::memcmp(expected.value().data(), finished.value()[1].data(), expected.value().size()*4)) return 1;
+        }
+        auto invalid = source; invalid.descriptor.width = 0;
+        if (gpu.value()->startPackPair({source, invalid}) || !gpu.value()->pack(source, 0)) return 1;
         platforms::apple::CoreMlTensor tensor{"image", {1,3,d.height,d.width}};
         std::array<std::size_t,4> strides{3*d.width*d.height,d.width*d.height,d.width,1};
         platforms::apple::CoreMlOutputView view{expected.value().data(), &tensor, strides};

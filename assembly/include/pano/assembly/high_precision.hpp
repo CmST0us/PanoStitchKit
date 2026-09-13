@@ -64,6 +64,7 @@ struct HighPrecisionAssets {
     std::size_t bandHeight = 0;
     bool metalPreparation = true;
     bool metalTensorIO = true;
+    bool overlapModelPreparation = true;
     // NNFlow 可独立选设备；不同策略可能改变浮点结果。Backbone 保持 all。
     platforms::apple::CoreMlComputeUnits flowUnits = platforms::apple::CoreMlComputeUnits::all;
 };

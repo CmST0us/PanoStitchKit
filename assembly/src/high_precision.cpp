@@ -113,10 +113,11 @@ Status registerHighPrecision(Machine& machine,
     const auto postUnits = platforms::apple::CoreMlComputeUnits::cpuAndGpu;
     auto factory = [modelRoot = assets.modelRoot, width, height, cnnUnits, postUnits, hostAccess,
                     metalPreparation = assets.metalPreparation,
-                    metalTensorIO = assets.metalTensorIO, flowUnits = assets.flowUnits]() -> std::shared_ptr<InferenceProviding> {
+                    metalTensorIO = assets.metalTensorIO, flowUnits = assets.flowUnits,
+                    overlap = assets.overlapModelPreparation]() -> std::shared_ptr<InferenceProviding> {
         auto made = hp::HighPrecisionInference::create(modelRoot, width, height, cnnUnits,
                                                        postUnits, hostAccess, domains::host,
-                                                       metalPreparation, metalTensorIO, flowUnits);
+                                                       metalPreparation, metalTensorIO, flowUnits, overlap);
         if (!made)
             return nullptr;
         return std::shared_ptr<InferenceProviding>{

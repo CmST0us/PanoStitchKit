@@ -169,6 +169,7 @@ struct MetalPrepare::State {
     metal::MetalContext context;
     std::unique_ptr<metal::MetalResourceCache> cache;
     std::mutex mutex;
+    bool packing = false;
     std::uint32_t tableWidth = 0, tableHeight = 0;
     Status table(const char *prefix, std::size_t from, std::size_t to) {
         std::vector<std::uint32_t> indices;
@@ -207,6 +208,8 @@ Result<PreparedImage> MetalPrepare::prepare(host::ImageSpan image) {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "Invalid Metal preparation image");
     std::lock_guard lock(state_->mutex);
+    if (state_->packing)
+        return makeError(domain::platform, ErrorCode::notReady, "Pack ticket must finish before reusing scratch");
     auto &ctx = state_->context;
     auto &cache = *state_->cache;
     metal::AutoreleasePool pool(ctx.runtime());
@@ -289,6 +292,8 @@ Result<PreparedImage> MetalPrepare::prepare(host::ImageSpan image) {
 
 Result<std::span<const float>> MetalPrepare::pack(host::ImageSpan image, unsigned slot) {
     std::lock_guard lock(state_->mutex);
+    if (state_->packing)
+        return makeError(domain::platform, ErrorCode::notReady, "Pack ticket must finish before reusing scratch");
     auto &ctx = state_->context;
     metal::AutoreleasePool pool(ctx.runtime());
     void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
@@ -299,23 +304,61 @@ Result<std::span<const float>> MetalPrepare::pack(host::ImageSpan image, unsigne
         return std::move(status).error();
     return result;
 }
-Result<std::array<std::span<const float>, 2>>
-MetalPrepare::packPair(const std::array<host::ImageSpan, 2> &images) {
+struct MetalPrepare::PendingPack::State {
+    std::shared_ptr<MetalPrepare::State> owner;
+    void* command = nullptr;
+    std::array<std::span<const float>, 2> tensors;
+    Status completion = success();
+    bool done = false;
+};
+MetalPrepare::PendingPack::PendingPack(std::unique_ptr<State> state) : state_(std::move(state)) {}
+MetalPrepare::PendingPack::~PendingPack() { (void)wait(); }
+Result<std::array<std::span<const float>, 2>> MetalPrepare::PendingPack::wait() {
+    if (!state_->done) {
+        auto& owner = *state_->owner;
+        std::lock_guard lock(owner.mutex);
+        const auto& runtime = owner.context.runtime();
+        metal::AutoreleasePool pool(runtime);
+        ProfileScope profile("highprecision pack wait");
+        runtime.send<void>(state_->command, "waitUntilCompleted");
+        if (auto error = runtime.send<void*>(state_->command, "error"))
+            state_->completion = makeError(domain::platform, ErrorCode::deviceLost,
+                                           "Pack failed: " + metal::errorDescription(runtime, error));
+        runtime.send<void>(state_->command, "release");
+        state_->command = nullptr;
+        owner.packing = false;
+        state_->done = true;
+    }
+    if (!state_->completion) return state_->completion.error();
+    return state_->tensors;
+}
+Result<std::unique_ptr<MetalPrepare::PendingPack>>
+MetalPrepare::startPackPair(const std::array<host::ImageSpan, 2>& images) {
     std::lock_guard lock(state_->mutex);
-    auto &ctx = state_->context;
+    if (state_->packing)
+        return makeError(domain::platform, ErrorCode::notReady, "A pack is already in flight");
+    auto& ctx = state_->context;
     metal::AutoreleasePool pool(ctx.runtime());
-    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
-    std::array<std::span<const float>, 2> result;
+    auto command = ctx.runtime().send<void*>(ctx.commandQueue(), "commandBuffer");
+    if (!command) return makeError(domain::platform, ErrorCode::notReady, "No pack command buffer");
+    auto pending = std::make_unique<PendingPack::State>();
+    pending->owner = state_;
     for (unsigned slot = 0; slot < 2; ++slot) {
         auto packed = packInto(images[slot], slot, command);
-        if (!packed)
-            return std::move(packed).error();
-        result[slot] = packed.value();
+        if (!packed) return std::move(packed).error();
+        pending->tensors[slot] = packed.value();
     }
-    if (auto status = metal::commitAndWait(ctx.runtime(), command, "highprecision pack pair");
-        !status)
-        return std::move(status).error();
+    pending->command = ctx.runtime().send<void*>(command, "retain");
+    auto result = std::unique_ptr<PendingPack>(new PendingPack(std::move(pending)));
+    state_->packing = true;
+    ctx.runtime().send<void>(command, "commit");
     return result;
+}
+Result<std::array<std::span<const float>, 2>>
+MetalPrepare::packPair(const std::array<host::ImageSpan, 2>& images) {
+    auto pending = startPackPair(images);
+    if (!pending) return std::move(pending).error();
+    return pending.value()->wait();
 }
 Result<std::span<const float>> MetalPrepare::packInto(host::ImageSpan image, unsigned slot,
                                                       void *command) {
@@ -386,6 +429,8 @@ Status MetalPrepare::unpackTo(const platforms::apple::CoreMlOutputView &view,
         static_cast<std::uint32_t>(view.strides[3]),
         view.tensor->type == platforms::apple::CoreMlDataType::float16};
     std::lock_guard lock(state_->mutex);
+    if (state_->packing)
+        return makeError(domain::platform, ErrorCode::notReady, "Pack ticket must finish before reusing scratch");
     auto &ctx = state_->context;
     auto &cache = *state_->cache;
     metal::AutoreleasePool pool(ctx.runtime());

@@ -67,7 +67,8 @@ public:
          CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
          std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
          bool metalPreparation = true, bool metalTensorIO = true,
-         std::optional<CoreMlComputeUnits> flowUnits = std::nullopt);
+         std::optional<CoreMlComputeUnits> flowUnits = std::nullopt,
+         bool overlapModelPreparation = true);
 
   ~HighPrecisionInference() override;
 

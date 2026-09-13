@@ -87,6 +87,7 @@ struct HighPrecisionInference::State {
     std::unique_ptr<PostModels> post;
     std::unique_ptr<MetalPrepare> prepare;
     bool metalPreparation = false, metalTensorIO = false;
+    bool overlapModelPreparation = true;
 
     // 一帧的时序输入与结果。历史只在 blend 成功之后才滚动。
     struct Frame {
@@ -123,7 +124,7 @@ HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, 
                                CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
                                std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
                                bool metalPreparation, bool metalTensorIO,
-                               std::optional<CoreMlComputeUnits> flowUnits) {
+                               std::optional<CoreMlComputeUnits> flowUnits, bool overlapModelPreparation) {
     if (access == nullptr || !domain.valid()) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "推理需要一个资源域和它的访问器来读输入、写输出");
@@ -137,6 +138,7 @@ HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, 
     state->domain = domain;
     state->metalPreparation = metalPreparation;
     state->metalTensorIO = metalTensorIO;
+    state->overlapModelPreparation = overlapModelPreparation;
     if (metalPreparation || metalTensorIO) {
         auto prepare = MetalPrepare::create();
         if (!prepare)
@@ -255,6 +257,14 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
             previous != nullptr ? &previous->flows : nullptr);
         if (!flowInputs) return std::move(flowInputs).error();
 
+        std::unique_ptr<MetalPrepare::PendingPack> pendingPack;
+        if (state_->metalTensorIO && state_->overlapModelPreparation) {
+            auto started = state_->prepare->startPackPair({eyes[0], eyes[1]});
+            if (!started) return std::move(started).error();
+            pendingPack = std::move(started).value();
+        }
+        // Ticket destruction drains on every failure before the mapped inputs
+        // leave scope. Only the pack is concurrent; temporal inference stays serial.
         auto flows = state_->flow->predict(prepared[0].color,
                                             prepared[1].color,
                                             flowInputs.value());
@@ -263,7 +273,7 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         ImageTensors images;
         ImageTensorViews imageViews;
         if (state_->metalTensorIO) {
-            auto packed = state_->prepare->packPair({eyes[0], eyes[1]});
+            auto packed = pendingPack ? pendingPack->wait() : state_->prepare->packPair({eyes[0], eyes[1]});
             if (!packed)
                 return std::move(packed).error();
             imageViews = packed.value();
