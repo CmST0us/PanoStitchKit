@@ -39,8 +39,9 @@ set(PANOSTITCHKIT_RKNN_TEST_MODEL
     CACHE FILEPATH "Path to the .rknn model used by the RKNN contract test")
 option(PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX "Enable FFmpeg MP4 muxing" ON)
 option(PANOSTITCHKIT_ENABLE_GLES_GPU "Enable EGL/OpenGL ES GPU backend" ON)
-option(PANOSTITCHKIT_ENABLE_CUDA_GPU "Enable CUDA driver backend when headers are available" OFF)
-option(PANOSTITCHKIT_ENABLE_MNN "Enable optional system MNN inference" OFF)
+# CUDA 与 MNN 的开关**跟着旧实现一起退场**：新架构里它们没有 provider，而一个
+# 打开之后什么都不改变的开关，比没有这个开关更糟——它看起来是一种能力。
+# CUDA 是 ROADMAP 的 P3.5（只在真有设备可验时启动），MNN 则没有立项。
 option(PANOSTITCHKIT_INSTALL_RESOURCES "Install runtime models, masks and calibration" ON)
 set(PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/resources/dji-studio/1.2.11-build28782" CACHE PATH "Algorithm resource directory")
 set(PANOSTITCHKIT_MODEL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/resources/models" CACHE PATH "Converted Linux model directory")
@@ -63,6 +64,8 @@ endif()
 include(cmake/Ffmpeg.cmake)
 # Rockchip 同理，而且必须在 platforms 之前：RGA provider 按探测结果选源码。
 include(cmake/Rockchip.cmake)
+# EGL/GLES 的探测。见那个文件的抬头：它探的是"这台机器上有 GPU 栈"，而不是链接依赖。
+include(cmake/Gles.cmake)
 # Objective-C++ 也必须在这里启用。apple-video provider 有 .mm 源码，而
 # enable_language() 只对**之后**添加的目录生效——放在 cmake/Library.cmake 里
 # （那是 add_subdirectory(platforms) 之后）会让配置直接失败，报一句
