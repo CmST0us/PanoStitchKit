@@ -84,6 +84,33 @@ std::vector<float> readFloats(const std::filesystem::path& path,
     return values;
 }
 
+// NCHW → NHWC。
+//
+// **两条路都量过，只有这一条对。** 模型的输入张量在产物里是 NHWC
+// （`attr.fmt=1`，dims 从 [2,2,4,5] 被 permute 成 [2,4,5,2]）。`rknn_input::fmt`
+// 文档上说的是"buf 里的字节怎么排、转换由运行时做"，但在 RK3588 / librknnrt 2.3.2
+// 上把它填成 `RKNN_TENSOR_NCHW` 的结果是**算子收到全零**（`rknn_inputs_set` 与
+// `rknn_run` 都返回 0）。填 NHWC 而字节不动则是一张乱掉的图。所以这里自己排。
+std::vector<float> toNhwc(const std::vector<float>& values, std::size_t batch,
+                          std::size_t channels, std::size_t height,
+                          std::size_t width) {
+    std::vector<float> packed(values.size());
+    for (std::size_t n = 0; n < batch; ++n) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            for (std::size_t y = 0; y < height; ++y) {
+                for (std::size_t x = 0; x < width; ++x) {
+                    const std::size_t from =
+                        ((n * channels + c) * height + y) * width + x;
+                    const std::size_t to =
+                        ((n * height + y) * width + x) * channels + c;
+                    packed[to] = values[from];
+                }
+            }
+        }
+    }
+    return packed;
+}
+
 std::vector<unsigned char> readBytes(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) return {};
@@ -102,7 +129,7 @@ std::vector<unsigned char> readBytes(const std::filesystem::path& path) {
 bool runVariant(const std::filesystem::path& model,
                 const std::vector<float>& source,
                 const std::vector<float>& grid, bool registerOp,
-                std::vector<float>& into) {
+                std::vector<float>& into, bool describe = false) {
     const auto bytes = readBytes(model);
     if (bytes.empty()) return false;
     rknn_context context = 0;
@@ -120,10 +147,17 @@ bool runVariant(const std::filesystem::path& model,
     } guard{context};
 
     if (registerOp) {
+        const auto before = gridSampleCustomOpInvocations();
         const auto status = registerGridSampleCustomOp(context);
         if (!status) {
             std::printf("      注册失败：%s\n", status.error().message().c_str());
             return false;
+        }
+        if (describe) {
+            // 注册**不会**试调 compute（量出来是 +0），所以下面那个"恰好一次"
+            // 数的是真正的派发，不是一次验证。
+            std::printf("      注册时回调被调用 %zu 次\n",
+                        gridSampleCustomOpInvocations() - before);
         }
     }
 
@@ -134,6 +168,11 @@ bool runVariant(const std::filesystem::path& model,
         std::printf("      夹具必须是两进一出\n");
         return false;
     }
+    // 坐标张量在 ONNX 里声明成 `[N, Hout, Wout, 2]`，工具链按 NCHW 读它的维度
+    // （N=2, C=3, H=3, W=2），所以这里的 permute 也要按那个解释来。
+    const auto sourceNhwc = toNhwc(source, kBatch, kChannels, kHeight, kWidth);
+    const auto gridNhwc =
+        toNhwc(grid, kBatch, kOutHeight, kOutWidth, 2U);
 
     // 按名字定槽位：下标顺序在不同的转换下会变，而接反不会报错。
     std::array<rknn_input, 2> tensors{};
@@ -144,19 +183,47 @@ bool runVariant(const std::filesystem::path& model,
             RKNN_SUCC) {
             return false;
         }
+        if (describe) {
+            std::printf("      入 %-6s fmt=%d type=%d dims=[%u,%u,%u,%u]\n",
+                        attr.name, static_cast<int>(attr.fmt),
+                        static_cast<int>(attr.type), attr.dims[0], attr.dims[1],
+                        attr.dims[2], attr.dims[3]);
+        }
         const bool isSource = std::string{attr.name} == "source";
-        const auto& values = isSource ? source : grid;
+        const auto& values = isSource ? sourceNhwc : gridNhwc;
         tensors[index].index = index;
         tensors[index].buf = const_cast<float*>(values.data());
         tensors[index].size =
             static_cast<std::uint32_t>(values.size() * sizeof(float));
         tensors[index].type = RKNN_TENSOR_FLOAT32;
+        // **按我们缓冲的布局报，不是按模型的。** `rknn_input::fmt` 说的是
+        // `buf` 里的字节怎么排，转换由运行时做。夹具的两个张量都是 ONNX 声明的
+        // NCHW，而模型内部是 NHWC（`attr.fmt=1`，dims 被permute 成 [2,4,5,2]）——
+        // 照抄 attr.fmt 的话字节不动而语义变了，结果是一张乱掉的图，
+        // 且 `rknn_inputs_set` 照样返回成功。
         tensors[index].fmt = attr.fmt;
         tensors[index].pass_through = 0;
     }
-    if (rknn_inputs_set(context, 2U, tensors.data()) != RKNN_SUCC) return false;
-    if (rknn_run(context, nullptr) != RKNN_SUCC) return false;
+    if (const int code = rknn_inputs_set(context, 2U, tensors.data());
+        code != RKNN_SUCC) {
+        std::printf("      inputs_set=%d\n", code);
+        return false;
+    }
+    const int runCode = rknn_run(context, nullptr);
+    if (runCode != RKNN_SUCC) return false;
 
+    if (describe) {
+        rknn_tensor_attr attr{};
+        attr.index = 0;
+        if (rknn_query(context, RKNN_QUERY_OUTPUT_ATTR, &attr, sizeof(attr)) ==
+            RKNN_SUCC) {
+            // 输出是 NCHW（fmt=0），与参照同序，所以取回来不用再排。
+            std::printf("      出 %-6s fmt=%d type=%d dims=[%u,%u,%u,%u]\n",
+                        attr.name, static_cast<int>(attr.fmt),
+                        static_cast<int>(attr.type), attr.dims[0], attr.dims[1],
+                        attr.dims[2], attr.dims[3]);
+        }
+    }
     into.assign(kOutputElements, 0.0F);
     rknn_output result{};
     result.index = 0;
@@ -201,7 +268,7 @@ int main() {
         const auto before = gridSampleCustomOpInvocations();
         std::vector<float> output;
         const bool ran = runVariant(base / (std::string{name} + ".rknn"), source,
-                                    grid, true, output);
+                                    grid, true, output, measured.empty());
         check(ran, std::string{name} + "：注册之后跑得通");
         if (!ran) continue;
         // **回调真的被调用了**：模型跑通不足以说明这一步是我们算的。
