@@ -318,11 +318,9 @@ Result<std::vector<std::vector<float>>> CoreMlModel::predict(
         }
         // **非有限值在进模型之前就拦住。** 让它进去的话输出会是一片 NaN，
         // 而那看起来像是模型坏了。
-        for (float value : inputs[index]) {
-            if (!std::isfinite(value)) {
-                return makeError(domain::platform, ErrorCode::invalidArgument,
-                                 "输入张量里有非有限值：" + tensor.name);
-            }
+        if (!detail::allFinite(inputs[index])) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "输入张量里有非有限值：" + tensor.name);
         }
     }
 
