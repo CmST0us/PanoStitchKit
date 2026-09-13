@@ -8,6 +8,7 @@ add_library(pano_recipe_highprecision STATIC
     src/compute.cpp
     src/inference.cpp
     src/models.cpp
+    src/post_process.cpp
     src/prepare.cpp
     src/temporal.cpp
     src/tensor.cpp
@@ -47,6 +48,19 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_highprecision_post)
     set_tests_properties(recipe.highprecision.post_processing PROPERTIES
         TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
+
+    # 我们自己那份 warp，对着 Core ML 验过的 NumPy 参照的摘要。**没有 Core ML
+    # 也跑**：摘要是提交进来的，所以这条在板子上同样是判据。
+    add_executable(pano_test_highprecision_warp tests/test_warp_post_process.cpp)
+    target_link_libraries(pano_test_highprecision_warp
+        PRIVATE Pano::RecipeHighPrecision)
+    target_compile_definitions(pano_test_highprecision_warp PRIVATE
+        "PANO_WARP_DIGEST=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/data/warp-digest.f32\"")
+    set_target_properties(pano_test_highprecision_warp PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.highprecision.warp COMMAND pano_test_highprecision_warp)
+    set_tests_properties(recipe.highprecision.warp PROPERTIES
+        TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
 
     add_executable(pano_test_highprecision_tensor tests/test_tensor.cpp)
     target_link_libraries(pano_test_highprecision_tensor

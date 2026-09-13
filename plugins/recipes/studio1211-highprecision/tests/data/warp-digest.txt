@@ -1,0 +1,4 @@
+warped_image_00    n=  4423680 mean=+0.0859465116 min=+0.000215438552 max=+0.171875
+warped_image_01    n=  4423680 mean=+0.0905005563 min=+0.00470502759 max=+0.176308901
+warped_mask_00     n=   221184 mean=+0.340661948 min=+0 max=+1
+warped_mask_01     n=   221184 mean=+0.330358282 min=+0 max=+1
