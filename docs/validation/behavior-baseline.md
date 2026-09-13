@@ -575,7 +575,7 @@ NPU 算子之间的那个 CPU `Resize` 在板子上交出来的是零）。**属
 | --- | --- | --- |
 | `Resize(linear, align_corners)` | 没有 NPU 目标 | **两次常量矩阵乘**（D-7 的修法，已验证） |
 | `Resize(nearest, 非整数比例)`（1.0667/1.0079） | 没有 NPU 目标 | 同上：最近邻也是稀疏线性映射，每行一个 1（夹心探针验过） |
-| `ScatterElements`（扁平下标、axis=0 与 axis=3 都试了） | 没有 NPU 目标 | **没有**：静态掩码融合要求下标是常量，而这里的下标由 `ceil`/`logical_not`/`reduce_sum` 从 warp 网格算出来 |
+| `ScatterElements`（扁平下标、axis=0 与 axis=3 都试了） | 没有 NPU 目标 | **有**（2026-09-13 更正，见下） |
 | `ScatterND` | 工具自己的常量折叠就过不去 | — |
 
 另外两条要记下来，因为它们**是探针的假阴性**：孤立成图的 `Unsqueeze` 与
@@ -607,7 +607,38 @@ reshape、注意力的两个转置、非整数比例的**双线性**下采样（
 `Split`、`ReduceSum`、`Slice`、`Gather`、`Pad(reflect)`、`MaxPool 7×7`、`AveragePool`、
 `BatchNormalization`、`LeakyRelu`、`Clip`、`Not`+bool `Cast`、`Ceil`、`Div`。
 
-### 四、于是分工
+> **2026-09-13 更正：那四个 scatter 的下标是常量，不是数据相关的。** 我从图里有
+> `ceil`/`logical_not`/`reduce_sum` 就推断下标是算出来的，而**没有去查它们的来源**。
+> 查完是这样：
+>
+> | scatter | 下标 | updates | 写的是哪一片 |
+> | --- | --- | --- | --- |
+> | 0 | **常量** int32[59904] | **常量** float32[59904] | 第 70–95 行（底部 26 行），三通道全宽 |
+> | 1 | **常量** int32[64512] | **常量** float32[64512] | 第 0–27 行（顶部 28 行），三通道全宽 |
+> | 2 / 3 | **常量** int32[1344]（两个共用） | 算出来的 | 最后 7 列（x = 761..767），两通道全高 |
+>
+> 四个都是**连续的带写入**：两个常量补丁在顶/底行带（天顶与天底，两眼重叠退化的地方），
+> 两个在 360° 接缝那 7 列。都能静态表达成 `Slice` + `Concat`，而那是 NPU 走得惯的形状
+> （`masked_blend_static` 那条探针已经量过它编得上）。
+>
+> **所以 PostProcesser 编不上 NPU 的理由收窄了**：scatter 不是拦路虎。
+
+### 四、真正的唯一拦路虎是 GridSample，而它卡在运行时
+
+两个模型都要它：NNFlow 十个、warp 六个。而 librknnrt 2.3.2 里**没有它的 CPU 实现**
+（板子上 `rknn_init` 直接失败，只含一个 GridSample 的最小图同样失败）。其余每一样都有
+路：scatter → Slice+Concat（上面那张表）、align_corners 双线性与非整数最近邻 → 常量
+矩阵（D-7 那条修法）、rank-5 的单轴 slice → rank-3 视图（NNFlow 的崩溃就是这么绕过的）。
+
+三条路，代价与依赖各不相同：
+
+| 路 | 代价 | 依赖 |
+| --- | --- | --- |
+| 注册自定义算子（`rknn_register_custom_ops`） | 一份自己的 GridSample（**已经有了**：`platforms/host/grid_sample`） | **缺厂商的 `rknn_custom_op.h`**——库导出了那两个符号，但那个头不在仓库里；照 ABI 自己声明是静默的内存损坏 |
+| 在十处（warp 再六处）切开模型 | NNFlow 变 11 个子模型，每帧跨界 **26.32 MB**（fp16，十个 resample 的输入加输出）；中间张量都很小（[1152,1,12,96] 与 [1152,9,9,2]） | 无外部依赖 |
+| warp 与 blend 自己实现 | 188 个算子，参照已经有了（§4.5） | 无外部依赖，但**它不解决 NNFlow**——那十个 GridSample 还在 |
+
+### 五、于是分工
 
 **两个 CNN 交给 NPU，warp 与 blend 由本项目自己实现。** 后者本来也不是神经网络——
 它是重采样加多带融合，与 ordinary 那条链里已经有的 kernel 同类。
