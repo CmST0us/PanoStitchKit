@@ -709,6 +709,119 @@ value_info）都编得过。所以触发点不是"rank-5 的 Slice"本身，还�
 而它的输出与 numpy 参考**相关 1.000000**。NNFlow 里有一批这样的 reshape，此前按
 "CPU 算子会归零"的判据它们看起来是致命的——**不是**。
 
+## 4.6 GridSample 走通了，NNFlow 跑起来了但数值还不对（2026-09-13）
+
+§4.4 里那三条路，调用方选了第一条：取厂商的 `rknn_custom_op.h`、注册自定义算子。
+
+### 一、自定义算子这条路是通的（板子实测）
+
+导出器把 `resample` 写成 `rknn.custom` 域里的 `cstGridSample`，运行期由
+`platforms/providers/rockchip-rknn/src/grid_sample_custom_op.cpp` 挂上
+`platforms::host::gridSampleBilinearBatch`。**数值没有第二份**。
+
+判据是六个只含一个 `cstGridSample` 的最小 .rknn（三种填充 × 两种 alignCorners），参照
+取自 onnxruntime 的标准 `GridSample`，六组两两差 0.41–1.54（所以属性被忽略不可能平凡
+通过）。板子实测：
+
+| 变体 | 最大绝对差 |
+| --- | --- |
+| zeros / half-pixel | 6.10e-5 |
+| zeros / align_corners | 1.98e-4 |
+| border / half-pixel | 2.44e-4 |
+| border / align_corners | 1.98e-4 |
+| reflection / half-pixel | 2.44e-4 |
+| reflection / align_corners | 1.98e-4 |
+
+都是 fp16 输出舍入的量级。另有一次**故意不注册**：那一次必须失败——不然"六组都对"
+不能排除这一步其实被别的实现接走了。用例是 `provider.rockchip.grid_sample_custom_op`。
+
+### 二、四件只有板子能答的事
+
+厂商文档答不了，所以逐条量：
+
+| 问题 | 量出来的答案 |
+| --- | --- |
+| `rknn_input::fmt` 填 `RKNN_TENSOR_NCHW` 让运行时转换 | **不行**。算子收到**全零**，而 `rknn_inputs_set` 与 `rknn_run` 都返回 0。图的输入在产物里是 NHWC（dims 已被 permute），必须自己排好再喂 |
+| `rknn_register_custom_ops` 会不会先试调一次 `compute` | 不会（回调计数 +0），所以"被调用了恰好一次"数的是真正的派发 |
+| 在不含该算子的模型上注册会不会被拒 | **接受**，于是 `RknnInference::create()` 可以无条件注册 |
+| 算子属性能不能是字符串 | 不能。`rknn_custom_op_get_op_attr` 只给 `rknn_tensor_type` + 定长数组，所以填充模式编码成整数 0/1/2 |
+
+工具链那一侧还有一条：**`reg_custom_op` 的 `compute` 必须返回列表**。返回裸 ndarray 时
+工具链去取它的第一片，症状是一个形状上报 `Invalid rank for input: sampled Got: 3
+Expected: 4`、另一个形状上是 graph_optimizer 里的 `IndexError`——两条都指不到真正的原因。
+
+### 三、NNFlow 整张图跑起来了
+
+412 MB 的产物在板子上：
+
+```
+rknn_init = 0（734 ms），RSS 937.7 MB
+输入 19 个，输出 2 个（全 fp16，输入 NHWC/原生 NC1HWC2，输出 NCHW）
+第 1 次 rknn_run = 0（898 ms），自定义算子被调 10 次，RSS 1030.9 MB
+第 2 次 rknn_run = 0（851 ms），自定义算子被调 10 次
+```
+
+十次恰好对应图里十个 `cstGridSample` 节点。**这一步此前是失败的**（`rknn_init` 直接
+拒绝）。
+
+### 四、但输出还不对，而它被定位到了 s16 的注意力块
+
+夹具走真实链路造：一对有视差的纹理图 → NNBackbone（onnxruntime）→ 特征三槽，
+`is_first_frame=1`、迭代上下文与 p_flow 归零。参照是**同一个导出器**出的标准
+`GridSample` 版在 onnxruntime 上的输出，光流峰值 2.67 / 2.82 px（合理量级）。
+
+板子上实测：`flow_00` 相关 0.0966、`flow_01` 0.1533，峰值 8172 / 26176。
+
+**第一版夹具是随机噪声，参照自己就给出 269 px 的光流。** 那不是这个模型的工作范围，
+拿它对不上说明不了运行时有问题——所以换成了真实链路。这一条要记下来：**夹具不合理
+时，"对不上"是关于夹具的结论，不是关于被测对象的。**
+
+用带中间输出的编译做二分，按拓扑序找首次分叉。两轮之后落到一个具体的算子对上：
+
+| 节点 | 张量 | 相关 | |
+| --- | --- | --- | --- |
+| 0 | `image_00_3` | **1.000000** | 输入喂法是对的 |
+| 78 | `linear_11` | 0.999994 | |
+| 83 | `x_9` | 0.999990 | |
+| 87 | `reshape_1` `[576,3,192]` | 0.999990 | |
+| 89 | `linear_12` `[576,3,192]` | **0.999992** | 批量 576 的 rank-3 MatMul+Add **是对的** |
+| 90–91 | `input_33` `[576,3,192]` | **inf** | ← 首次分叉 |
+| 163 | `var_696` | **1.000000** | s8 那一半一直精确 |
+| 475 | `input_371` | 0.999999 | 另一条数据路一直是对的 |
+
+节点 90–91 是一对**沿批量轴（axis 0）的 `Split` + `Concat`**：把 `[576,3,192]` 切成两个
+`[288,3,192]`、**对调**再接回去（两条带互换，时序注意力要它）。前一个算子同形状、
+同批量、算得对；这一对出来就是 inf。
+
+编译期唯一的迹象是一串（`optimization_level` 0 与 3 都有，只是数量不同）：
+
+```
+E RKNN: REGTASK: The bit width of field value exceeds the limit,
+        target: v2, offset: 0x4038, shift = 0, limit: 0x1fff, value: 0xb810
+```
+
+**一个 13 位的寄存器字段（上限 8191）被塞进 47120。** `build()` 照样返回 0——与 D-7
+同一类：编译器抱怨了，然后报告成功。
+
+### 五、用实验排除掉的三条
+
+每一条都是先有假设、再建一次产物、再在板子上量：
+
+| 假设 | 怎么排除的 |
+| --- | --- |
+| 那两个落在 CPU 上的秩 5 `Add`（`[2,3,192,6,48]`） | 改写到秩 4（onnxruntime 逐位相同，CPU 落点正好少这两个）。板子上分叉**一点没变** |
+| fp16 溢出 | 把 1094 个中间张量全取出来扫幅值，**最大 492**，超过 65504 的有 0 个 |
+| `exSDPAttention` 融合出错（RKNN 把注意力融成一个算子，8 个，序列长只有 3） | `optimization_level=0` 重编一次：REGTASK 照旧，板子上相关 −0.08，**没有变好** |
+
+还有一条方法上的：**第一版夹具是随机噪声，参照自己就给出 269 px 的光流**。那不是这个
+模型的工作范围，拿它对不上说明不了运行时有问题——所以夹具换成了真实链路（NNBackbone
+在一对有视差的纹理图上的输出，`is_first_frame=1`）。**夹具不合理时，"对不上"是关于
+夹具的结论，不是关于被测对象的。**
+
+孤立成图也试过，两种都不是可用的载体：一个只含批量 MatMul + Softmax 的极小图让工具链
+**直接 segfault**（批量从 576 扫到 1 都一样）；把注意力块切成 73 节点的子图倒是编得出来，
+但它只给出相关 0.837 的温和偏差，看不到那个 inf——**上下文变了，缺陷的严重程度也变了**。
+
 ## 5. 无法重建的资产
 
 这些资产没有可复现的生成链，删除即永久丢失，迁移时必须整体保留：
