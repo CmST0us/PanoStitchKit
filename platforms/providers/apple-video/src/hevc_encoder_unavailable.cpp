@@ -25,6 +25,11 @@ Status HevcEncoder::encode(const ConstP010Image&, MediaTime, MediaTime,
                      "这个平台没有 VideoToolbox");
 }
 
+Status HevcEncoder::encodeNative(std::shared_ptr<void>, MediaTime, MediaTime,
+                                std::vector<containers::hevc::Sample>&) {
+    return makeError(domain::platform, ErrorCode::unsupported, "VideoToolbox unavailable");
+}
+
 Status HevcEncoder::drain(std::vector<containers::hevc::Sample>&) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "这个平台没有 VideoToolbox");

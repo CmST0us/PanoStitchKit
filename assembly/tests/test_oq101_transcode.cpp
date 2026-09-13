@@ -197,6 +197,7 @@ public:
     explicit SessionPort(PanoramaSession& session) : session_(&session) {}
     bool decodesInput() const override { return session_->decodesInput(); }
     bool encodesOutput() const override { return session_->encodesOutput(); }
+    bool supportsConcurrentInput() const override { return session_->decodePipelineEnabled(); }
     Status submit(CameraID camera, EncodedSample sample) override {
         return session_->submit(camera, std::move(sample));
     }
@@ -368,7 +369,7 @@ int main() {
     // 报错，只会让成片的两半互换。会话是一次性的（终态不可复用），所以每一遍
     // 都要新的会话、新的解码器与编码器。
     const auto runOnce = [&](bool swapEyes, std::size_t& samplesOut,
-                             std::vector<std::uint8_t>& bytes) -> Status {
+                             std::vector<std::uint8_t>& bytes, bool pipeline = false) -> Status {
         auto prepared = context.prepare(asset, composition, graph.value());
         if (!prepared) {
             return makeError(domain::runtime, ErrorCode::internalError,
@@ -451,6 +452,10 @@ int main() {
                 !ok) {
                 return ok;
             }
+        }
+
+        if (pipeline) {
+            if (auto status = session.value()->enableDecodePipeline(); !status) return status;
         }
 
         const std::filesystem::path outputPath =
@@ -622,6 +627,13 @@ int main() {
               "对调那一趟也是四个样本");
         check(plain != swapped, "两眼对调之后 MP4 的字节不同");
     }
+
+    std::size_t pipelineSamples = 0;
+    std::vector<std::uint8_t> pipelined;
+    const auto parallel = runOnce(false, pipelineSamples, pipelined, true);
+    check(parallel.hasValue(), "有界流水线完成" +
+          (parallel ? std::string{} : parallel.error().describe()));
+    check(pipelineSamples == static_cast<std::size_t>(kFrameCount), "流水线排空保留所有帧");
 
     if (failures == 0) {
         std::printf("  HEVC 进、MP4 出，中间是新架构的九步计划\n");

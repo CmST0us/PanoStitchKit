@@ -1,6 +1,11 @@
 #include "pano/assembly/clip_transport.hpp"
 
 #include <utility>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <variant>
 
 namespace pano::assembly {
@@ -45,6 +50,97 @@ Error transportError(std::string what) {
                      std::move(what));
 }
 
+// Reading and intake must continue while the output thread stitches, otherwise
+// merely moving decode to a worker empties its queue during every frame.
+Result<ClipTransportReport> transportPipelined(
+    ClipPacketSource& source, ClipSessionPort& session, ClipSampleSink& sink,
+    const std::vector<std::int32_t>& audioIndices, const ClipTransportOptions& options) {
+    ClipTransportReport report;
+    std::mutex sinkMutex;
+    std::atomic<bool> stop{false}, done{false};
+    std::optional<Error> inputError; // published by done's release/acquire
+    struct InputThread {
+        std::atomic<bool>& stop;
+        std::thread worker;
+        ~InputThread() { stop = true; if (worker.joinable()) worker.join(); }
+    } input{stop, std::thread{[&] {
+        auto feed = [&]() -> Status {
+            while (!stop) {
+                if (options.maxFramePairs && report.videoPacketsIn >= options.maxFramePairs * 2U)
+                    break;
+                auto packet = source.readPacket();
+                if (!packet) return std::move(packet).error();
+                if (!packet.value()) break;
+                if (auto* video = std::get_if<osv::CameraVideoPacket>(&*packet.value())) {
+                    ++report.videoPacketsIn;
+                    const auto camera = video->camera == osv::Camera::camera00Master
+                        ? options.masterCamera : options.slaveCamera;
+                    std::size_t stalls = 0;
+                    while (!stop) {
+                        auto status = session.submit(camera, toEncodedSample(video->sample));
+                        if (status) break;
+                        if (!isWouldBlock(status)) return status;
+                        ++report.stalls;
+                        if (options.maxStallRounds && ++stalls > options.maxStallRounds)
+                            return makeError(domain::runtime, ErrorCode::wouldBlock,
+                                             "流水线输入持续满载，导出无法推进");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                } else {
+                    const auto& opaque = std::get<osv::OpaquePacket>(*packet.value());
+                    bool audio = false;
+                    for (auto index : audioIndices) if (index == opaque.streamIndex) audio = true;
+                    if (audio) {
+                        std::lock_guard lock(sinkMutex);
+                        if (auto status = sink.writeAudioPacket(opaque); !status) return status;
+                        ++report.audioPacketsIn;
+                    } else ++report.droppedOpaquePackets;
+                }
+            }
+            return success();
+        };
+        auto status = [&]() -> Status {
+            try { return feed(); }
+            catch (const std::exception& error) {
+                return makeError(domain::runtime, ErrorCode::internalError, error.what());
+            }
+            catch (...) {
+                return makeError(domain::runtime, ErrorCode::internalError, "输入工作线程异常");
+            }
+        }();
+        if (!status) inputError = status.error();
+        done = true;
+    }}};
+    auto receive = [&]() -> Result<bool> {
+        auto sample = session.tryReceiveSample();
+        if (!sample) return std::move(sample).error();
+        if (!sample.value()) return false;
+        {
+            std::lock_guard lock(sinkMutex);
+            if (auto status = sink.writeSample(toMuxerSample(std::move(*sample.value()))); !status)
+                return std::move(status).error();
+        }
+        ++report.samplesOut;
+        if (options.progress) options.progress(report.samplesOut);
+        return true;
+    };
+    while (!done) {
+        auto moved = receive();
+        if (!moved) return std::move(moved).error();
+        if (!moved.value()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    input.worker.join();
+    if (inputError) return *inputError;
+    if (auto status = session.finish(); !status) return std::move(status).error();
+    for (;;) {
+        auto moved = receive();
+        if (!moved) return std::move(moved).error();
+        if (!moved.value()) break;
+    }
+    if (auto status = sink.finish(); !status) return std::move(status).error();
+    return report;
+}
+
 }  // namespace
 
 Result<ClipTransportReport> transportClip(
@@ -57,6 +153,9 @@ Result<ClipTransportReport> transportClip(
             .with("decodesInput", session.decodesInput() ? "yes" : "no")
             .with("encodesOutput", session.encodesOutput() ? "yes" : "no");
     }
+
+    if (session.supportsConcurrentInput())
+        return transportPipelined(source, session, sink, audioStreamIndices, options);
 
     ClipTransportReport report;
 
@@ -189,6 +288,7 @@ public:
 
     bool decodesInput() const override { return session_->decodesInput(); }
     bool encodesOutput() const override { return session_->encodesOutput(); }
+    bool supportsConcurrentInput() const override { return session_->decodePipelineEnabled(); }
     Status submit(CameraID camera, EncodedSample sample) override {
         return session_->submit(camera, std::move(sample));
     }

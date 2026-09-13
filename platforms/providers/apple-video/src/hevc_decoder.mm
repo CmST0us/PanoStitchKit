@@ -153,15 +153,28 @@ struct HevcDecoder::State {
             fail("VideoToolbox 丢弃了解码帧");
             return;
         }
-        auto host = copyToHost(buffer);
-        if (!host) {
-            fail(std::move(host).error().message());
-            return;
-        }
         DecodedFrame frame;
         frame.presentationTime = fromCmTime(pts, clocks::presentation);
         frame.duration = fromCmTime(duration, clocks::presentation);
-        frame.host = std::make_shared<P010Buffer>(std::move(host).value());
+        if (config.retainNative) {
+            if (CVPixelBufferGetPixelFormatType(buffer) != kP010VideoRange ||
+                CVPixelBufferGetPlaneCount(buffer) != 2U) {
+                fail("Native decoder did not return P010"); return;
+            }
+            CFRetain(buffer);
+            frame.native = std::shared_ptr<void>(buffer, [](void* p) { CFRelease(p); });
+            frame.descriptor.width = CVPixelBufferGetWidth(buffer);
+            frame.descriptor.height = CVPixelBufferGetHeight(buffer);
+            frame.descriptor.sample = SampleType::unorm16;
+            frame.descriptor.channels = ChannelOrder::yuv420SemiPlanar;
+            frame.descriptor.bitsPerSample = 10;
+            frame.descriptor.validRegion = Rect{0, 0, frame.descriptor.width, frame.descriptor.height};
+            frame.descriptor.color = config.color;
+        } else {
+            auto host = copyToHost(buffer);
+            if (!host) { fail(std::move(host).error().message()); return; }
+            frame.host = std::make_shared<P010Buffer>(std::move(host).value());
+        }
         std::lock_guard<std::mutex> lock(mutex);
         queue.push_back(std::move(frame));
     }

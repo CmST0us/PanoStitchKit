@@ -44,10 +44,16 @@ void DecodedFrameQueue::push(std::vector<QueuedDecodedFrame> frames) {
         // **载荷必须与这个队列的类型对上，而且恰有其一。** 不对上就丢掉并记一笔：
         // 收下它的话后面每一步都要为"这一帧其实是另一种"留一条分支，而真正的
         // 原因（解码器的输出配置与队列的构造方式不是一套）会被埋掉。
+        if (surfaceDomain_.valid()) {
+            if (!frame.surface.valid() || frame.surface.domain() != surfaceDomain_ || frame.host || frame.native) {
+                ++rejected_;
+            } else { ready_.push_back(std::move(frame)); }
+            continue;
+        }
         const bool wantsHost = pool_ != nullptr;
         const bool hasHost = frame.host != nullptr;
         const bool hasNative = frame.native != nullptr;
-        if (hasHost == hasNative || hasHost != wantsHost) {
+        if (hasHost == hasNative || hasHost != wantsHost || frame.surface.valid()) {
             ++rejected_;
             continue;
         }
@@ -75,6 +81,7 @@ Result<ImageDescriptor> DecodedFrameQueue::currentFormat() const {
 
 Result<ImageDescriptor> DecodedFrameQueue::descriptorOf(
     const QueuedDecodedFrame& frame) const {
+    if (frame.surface.valid()) return frame.surface.descriptor();
     if (frame.host != nullptr) {
         return p010Descriptor(frame.host->width, frame.host->height);
     }
@@ -89,6 +96,7 @@ Result<ImageDescriptor> DecodedFrameQueue::descriptorOf(
 
 Result<ImageSurface> DecodedFrameQueue::publish(
     const QueuedDecodedFrame& frame) {
+    if (frame.surface.valid()) return frame.surface;
     if (frame.native != nullptr) return publishNative(frame);
     return publishHost(frame);
 }

@@ -28,6 +28,8 @@
 // `read(gid)` 会把 Cb 当成一个独立纹素，色度整体右移半个块而不报错。
 
 #include <array>
+#include <functional>
+#include <string>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -57,6 +59,21 @@ public:
         MetalContext& context);
 
     ~MetalResourcePool() override;
+
+    struct ExternalTextures {
+        std::array<void*, 2> textures{};
+        std::shared_ptr<void> owner;
+        std::string type;
+        std::uint64_t backingBytes = 0;
+    };
+    // External owners keep all plane textures and their backing alive. These
+    // allocations are removed on final lease release, never recycled as scratch.
+    Result<WritableLease> adoptImage(const ImageDescriptor&, ExternalTextures);
+    Result<std::shared_ptr<void>> externalOwnerFor(const ResourceDescriptor&,
+                                                   const std::string& type) const;
+    using P010Allocator = std::function<Result<ExternalTextures>(const ImageDescriptor&)>;
+    // Configure before sessions start; the factory must not capture this pool.
+    void setP010Allocator(P010Allocator allocator) { p010Allocator_ = std::move(allocator); }
 
     // 申请一张纹理的写租约。
     //
@@ -109,6 +126,8 @@ private:
         std::array<TextureDescriptor, 2> textures{};
         std::size_t planeCount = 0;
         bool isTexture = false;
+        std::shared_ptr<void> externalOwner;
+        std::string externalType;
         std::uint64_t byteSize = 0;
         Generation generation = 0;
         bool inUse = false;
@@ -128,6 +147,7 @@ private:
     std::uint64_t nextAllocation_ = 1;
     std::uint64_t reuseCount_ = 0;
     bool alive_ = true;
+    P010Allocator p010Allocator_;
 };
 
 }  // namespace pano::platforms::metal

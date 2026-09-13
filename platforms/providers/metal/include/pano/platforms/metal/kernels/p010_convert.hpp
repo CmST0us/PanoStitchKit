@@ -52,11 +52,15 @@ Status prepareP010(MetalContext& context);
 
 // P010 → RGBA16Float。上传两个平面、dispatch、读回。
 //
-// 便利入口：等价性对照与单步调试用它。流水线里该用纹理进纹理出的形式，那要等
-// 原生帧互操作迁过来——目前调用方手里拿到的是 CVPixelBuffer，不是这一层的类型。
+// 便利入口：等价性对照与单步调试用它。流水线使用 decodeP010Into，
+// 将 RGBA 输出保留在 Metal 域，交给 PanoRect 与 Cylinder。
 Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
                                      MetalResourceCache& cache,
                                      const ConstP010Image& input);
+
+// P010 planes → RGBA16Float texture; the caller owns and validates textures.
+Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
+                      void* chroma, std::size_t width, std::size_t height);
 
 // RGBA16Float → P010。
 Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,

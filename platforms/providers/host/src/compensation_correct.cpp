@@ -11,8 +11,8 @@ namespace pano::platforms::host {
 namespace {
 
 constexpr std::size_t kMaximumSide = 16384;
-// 253.5/256。着色器比较的是 8 bit 归一化后的 alpha，这个阈值恰好落在
-// 253 与 254 之间，写成 0.99 会把 253 也放进来。
+// 253.5/256。alpha 实际按 byte/255 归一化，所以 252 被拒绝、253 被保留。
+// 保留原浮点阈值；不要把分母误当成 256 而改成 byte >= 254。
 constexpr float kOpaqueThreshold = 0.990234375F;
 
 Error invalid(std::string message) {

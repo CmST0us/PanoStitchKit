@@ -1,9 +1,159 @@
 #include <sstream>
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 #include "pano/kit/session.hpp"
 
 namespace pano {
+
+// Only the worker touches the decoders, announced formats and joiner after start.
+// Only the caller touches the coordinator, executor and encoder. Surfaces cross
+// the boundary as owning leases, never as unpinned native pointers.
+struct PanoramaSession::DecodePipeline {
+    struct Packet { CameraID camera; EncodedSample sample; };
+    static constexpr std::size_t maxPackets = 4;
+    static constexpr std::size_t maxBytes = 32U * 1024U * 1024U;
+    static constexpr std::size_t maxFrames = 2;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Packet> packets;
+    std::deque<FrameSet> frames;
+    std::size_t bytes = 0;
+    bool closing = false, stopped = false, done = false;
+    std::optional<Error> failure;
+    std::thread worker;
+
+    ~DecodePipeline() { stop(); }
+    void stop() {
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+            packets.clear();
+            frames.clear();
+            bytes = 0;
+        }
+        changed.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+    Status push(CameraID camera, EncodedSample sample) {
+        std::lock_guard lock(mutex);
+        if (failure) return *failure;
+        if (closing || stopped) return makeError(domain::kit, ErrorCode::notReady,
+                                                  "解码流水线已停止接收");
+        const auto size = sample.data.size() +
+            (sample.decoderConfiguration ? sample.decoderConfiguration->size() : 0U);
+        if (size > maxBytes) return makeError(domain::kit, ErrorCode::insufficientMemory,
+                                              "压缩包超过流水线的 32 MiB 上限");
+        if (packets.size() == maxPackets || size > maxBytes - bytes)
+            return makeError(domain::kit, ErrorCode::wouldBlock, "解码流水线输入队列已满");
+        bytes += size;
+        packets.push_back({camera, std::move(sample)});
+        changed.notify_all();
+        return success();
+    }
+    Status publish(FrameSet frame) {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return stopped || frames.size() < maxFrames; });
+        if (stopped) return makeError(domain::kit, ErrorCode::cancelled, "解码流水线已取消");
+        frames.push_back(std::move(frame));
+        changed.notify_all();
+        return success();
+    }
+    Result<std::optional<FrameSet>> take() {
+        std::unique_lock lock(mutex);
+        // Bounded wait avoids spinning through the transport's stall budget while
+        // VT is working. Before EOF, never wait indefinitely for another eye.
+        if (closing) changed.wait(lock, [&] { return stopped || done || failure || !frames.empty(); });
+        else changed.wait_for(lock, std::chrono::milliseconds(1),
+                              [&] { return stopped || done || failure || !frames.empty(); });
+        if (failure) return *failure;
+        if (stopped) return makeError(domain::kit, ErrorCode::cancelled, "解码流水线已取消");
+        if (frames.empty()) return std::optional<FrameSet>{};
+        FrameSet frame = std::move(frames.front());
+        frames.pop_front();
+        changed.notify_all();
+        return std::optional<FrameSet>{std::move(frame)};
+    }
+    void close() {
+        std::lock_guard lock(mutex);
+        closing = true;
+        changed.notify_all();
+    }
+    void run(PanoramaSession& session) {
+        auto work = [&]() -> Status {
+            for (;;) {
+                Packet packet;
+                {
+                    std::unique_lock lock(mutex);
+                    changed.wait(lock, [&] { return stopped || closing || !packets.empty(); });
+                    if (stopped) return success();
+                    if (packets.empty()) break;
+                    packet = std::move(packets.front());
+                    packets.pop_front();
+                    bytes -= packet.sample.data.size() + (packet.sample.decoderConfiguration
+                        ? packet.sample.decoderConfiguration->size() : 0U);
+                    changed.notify_all();
+                }
+                // Preserve a rejected packet exactly; bounded retries are for a
+                // provider that needs polling rather than another input packet.
+                std::size_t retries = 0;
+                for (;;) {
+                    auto status = session.decodeSample(packet.camera, packet.sample);
+                    if (status) break;
+                    if (status.error().code() != ErrorCode::wouldBlock || ++retries > 4096)
+                        return status;
+                    std::unique_lock lock(mutex);
+                    changed.wait_for(lock, std::chrono::milliseconds(1), [&] { return stopped; });
+                    if (stopped) return success();
+                }
+            }
+            for (auto& [camera, decoder] : session.decoders_) {
+                if (auto status = decoder->drain(); !status) return status;
+                if (auto status = session.pumpDecoder(camera); !status) return status;
+            }
+            return session.joiner_.endOfStream();
+        };
+        auto status = [&]() -> Status {
+            try { return work(); }
+            catch (const std::exception& error) {
+                return makeError(domain::kit, ErrorCode::internalError, error.what());
+            }
+            catch (...) {
+                return makeError(domain::kit, ErrorCode::internalError, "解码工作线程异常");
+            }
+        }();
+        std::lock_guard lock(mutex);
+        if (!status && !stopped) failure = status.error();
+        done = true;
+        packets.clear();
+        bytes = 0;
+        changed.notify_all();
+    }
+};
+
+PanoramaSession::~PanoramaSession() {
+    // Join before any member used by the worker is destroyed.
+    if (pipeline_) pipeline_->stop();
+}
+
+Status PanoramaSession::enableDecodePipeline() {
+    if (pipeline_ || !decodes_ || decoders_.empty() || (encodes_ && !encoder_) || inputStarted_ || coordinator_.acceptedCount() ||
+        coordinator_.state() != SessionState::ready || !announcedFormats_.empty()) {
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "流水线必须在开好解码器后、首次提交前启用一次");
+    }
+    pipeline_ = std::make_unique<DecodePipeline>();
+    try { pipeline_->worker = std::thread([this] { pipeline_->run(*this); }); }
+    catch (const std::exception& error) {
+        pipeline_.reset();
+        return makeError(domain::kit, ErrorCode::internalError, error.what());
+    }
+    return success();
+}
 
 std::string RecipeID::describe() const {
     std::ostringstream out;
@@ -61,6 +211,7 @@ PanoramaSession::PanoramaSession(
 }
 
 Status PanoramaSession::openEncoder(VideoEncoderRequest request) {
+    if (pipeline_) return makeError(domain::kit, ErrorCode::notReady, "流水线启用后不能重配编解码器");
     if (!encodes_) {
         return makeError(domain::kit, ErrorCode::invalidArgument,
                          "这个计划不以编码结束，不需要编码器");
@@ -141,6 +292,7 @@ PanoramaSession::receiveSampleFromEncoder() {
 
 Status PanoramaSession::openDecoder(CameraID camera,
                                     VideoDecoderRequest request) {
+    if (pipeline_) return makeError(domain::kit, ErrorCode::notReady, "流水线启用后不能重配编解码器");
     if (!decodes_) {
         return makeError(domain::kit, ErrorCode::invalidArgument,
                          "这个计划不从解码开始，不需要解码器");
@@ -165,6 +317,13 @@ Status PanoramaSession::openDecoder(CameraID camera,
 }
 
 Status PanoramaSession::submit(CameraID camera, EncodedSample sample) {
+    // Configuration is frozen once enabled; the intake thread must not read the
+    // coordinator, which belongs exclusively to the output thread.
+    if (pipeline_) {
+        if (decoders_.find(camera) == decoders_.end())
+            return makeError(domain::kit, ErrorCode::notReady, "这一路相机还没有开解码器");
+        return pipeline_->push(camera, std::move(sample));
+    }
     if (!decodes_) {
         return makeError(domain::kit, ErrorCode::invalidArgument,
                          "这个计划不从解码开始；请提交已解码的观测");
@@ -174,11 +333,19 @@ Status PanoramaSession::submit(CameraID camera, EncodedSample sample) {
                          "终态会话不可复用；新片段或 seek 需要新的会话")
             .with("state", std::string{describe(coordinator_.state())});
     }
+    if (decoders_.find(camera) == decoders_.end())
+        return makeError(domain::kit, ErrorCode::notReady, "这一路相机还没有开解码器");
+    inputStarted_ = true;
+    return decodeSample(camera, std::move(sample));
+}
+
+Status PanoramaSession::decodeSample(CameraID camera, EncodedSample sample) {
     const auto found = decoders_.find(camera);
     if (found == decoders_.end()) {
         return makeError(domain::kit, ErrorCode::notReady,
                          "这一路相机还没有开解码器");
     }
+    if (auto status = pumpDecoder(camera); !status) return status;
     auto outcome = found->second->submit(std::move(sample));
     if (!outcome) return Status{std::move(outcome).error()};
     if (outcome.value() == SubmitOutcome::wouldBlock) {
@@ -240,7 +407,7 @@ Status PanoramaSession::pumpDecoder(CameraID camera) {
         // 时长跟着帧走。解码器给了它，观测一度把它丢掉。
         observation.duration = picture.duration;
         observation.image = std::move(picture.image);
-        if (Status accepted = submit(std::move(observation)); !accepted) {
+        if (Status accepted = acceptObservation(std::move(observation)); !accepted) {
             return accepted;
         }
     }
@@ -253,6 +420,12 @@ Status PanoramaSession::bindStage(StageID stage,
 }
 
 Status PanoramaSession::submit(CameraObservation observation) {
+    if (pipeline_) return makeError(domain::kit, ErrorCode::invalidArgument,
+                                     "解码流水线只接收编码样本");
+    return acceptObservation(std::move(observation));
+}
+
+Status PanoramaSession::acceptObservation(CameraObservation observation) {
     // 计划从解码开始时这条口是关着的：直接交已解码的帧会绕过计划里的解码
     // stage，而策略只管得着计划里的东西。
     //
@@ -263,7 +436,7 @@ Status PanoramaSession::submit(CameraObservation observation) {
         return makeError(domain::kit, ErrorCode::invalidArgument,
                          "这个计划从解码开始；请提交编码样本");
     }
-    if (isTerminal(coordinator_.state())) {
+    if (!pipeline_ && isTerminal(coordinator_.state())) {
         return makeError(domain::kit, ErrorCode::notReady,
                          "终态会话不可复用；新片段或 seek 需要新的会话")
             .with("state", std::string{describe(coordinator_.state())});
@@ -290,7 +463,12 @@ Status PanoramaSession::submit(CameraObservation observation) {
         }
     }
     Status accepted = joiner_.submit(std::move(observation));
-    if (!accepted) return accepted;
+    if (!accepted) {
+        if (pipeline_ && accepted.error().code() == ErrorCode::wouldBlock)
+            return makeError(domain::kit, ErrorCode::invalidFormat,
+                             "解码后的双目偏移超过配对窗口，不能重交已解码包");
+        return accepted;
+    }
 
     // 配对成功就交给协调器校验帧序。配不齐时不推进任何状态。
     for (;;) {
@@ -298,6 +476,10 @@ Status PanoramaSession::submit(CameraObservation observation) {
         if (!joined) return Status{std::move(joined).error()};
         if (!joined.value()) break;
         FrameSet frames = std::move(*joined.value());
+        if (pipeline_) {
+            if (auto status = pipeline_->publish(std::move(frames)); !status) return status;
+            continue;
+        }
         Status validated = coordinator_.accept(frames);
         if (!validated) return validated;
         ready_.push_back(std::move(frames));
@@ -325,6 +507,14 @@ Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
         std::optional<FrameResult> held = std::move(pendingPicture_);
         pendingPicture_.reset();
         return held;
+    }
+    if (pipeline_ && ready_.empty()) {
+        auto next = pipeline_->take();
+        if (!next) return std::move(next).error();
+        if (next.value()) {
+            if (auto status = coordinator_.accept(*next.value()); !status) return std::move(status).error();
+            ready_.push_back(std::move(*next.value()));
+        }
     }
     if (ready_.empty()) return std::optional<FrameResult>{};
 
@@ -362,20 +552,53 @@ Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
 }
 
 Status PanoramaSession::finish() {
-    // **先把解码器排空。** 它们的重排序窗口里还压着最后几帧；不 drain 就
-    // `endOfStream()`，那几帧永远不会变成观测。这一步必须在 `beginDrain()`
-    // 之前——之后再提交观测会被协调器如实拒绝。
-    for (auto& entry : decoders_) {
-        if (Status drained = entry.second->drain(); !drained) return drained;
-        if (Status pumped = pumpDecoder(entry.first); !pumped) return pumped;
+    if (pipeline_) {
+        pipeline_->close();
+        // Consume while the worker drains: joining it first would deadlock when
+        // the two-frame queue is full. Keep the coordinator running until EOS.
+        std::size_t idleRounds = 0;
+        for (;;) {
+            const auto committedBefore = coordinator_.committedCount();
+            bool produced = false;
+            if (encodes_) {
+                auto sample = receiveSampleFromEncoder();
+                if (!sample) return std::move(sample).error();
+                produced = sample.value().has_value();
+                if (sample.value()) finishedSamples_.push_back(std::move(*sample.value()));
+            } else {
+                auto frame = runFrame();
+                if (!frame) return std::move(frame).error();
+                produced = frame.value().has_value();
+                if (frame.value()) finishedFrames_.push_back(std::move(*frame.value()));
+            }
+            if (produced || coordinator_.committedCount() != committedBefore) idleRounds = 0;
+            else if (pendingPicture_) {
+                if (++idleRounds > 4096) return makeError(domain::kit, ErrorCode::wouldBlock,
+                                                        "编码器持续拒收，流水线无法排空");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::lock_guard lock(pipeline_->mutex);
+            if (pipeline_->failure) return *pipeline_->failure;
+            if (pipeline_->done && pipeline_->frames.empty() && !pendingPicture_) break;
+        }
+        if (pipeline_->worker.joinable()) pipeline_->worker.join();
     }
-    // 输入结束后先确认两路都排空且没有缺眼，再进入排空。
-    Status ended = joiner_.endOfStream();
-    if (!ended) {
-        Status failed = coordinator_.fail(
-            FrameID{}, Error{ended.error()});
-        (void)failed;
-        return ended;
+    if (!pipeline_) {
+        // **先把解码器排空。** 它们的重排序窗口里还压着最后几帧；不 drain 就
+        // `endOfStream()`，那几帧永远不会变成观测。这一步必须在 `beginDrain()`
+        // 之前——之后再提交观测会被协调器如实拒绝。
+        for (auto& entry : decoders_) {
+            if (Status drained = entry.second->drain(); !drained) return drained;
+            if (Status pumped = pumpDecoder(entry.first); !pumped) return pumped;
+        }
+        // 输入结束后先确认两路都排空且没有缺眼，再进入排空。
+        Status ended = joiner_.endOfStream();
+        if (!ended) {
+            Status failed = coordinator_.fail(
+                FrameID{}, Error{ended.error()});
+            (void)failed;
+            return ended;
+        }
     }
     Status draining = coordinator_.beginDrain();
     if (!draining) return draining;
@@ -435,6 +658,7 @@ Status PanoramaSession::finish() {
 Status PanoramaSession::cancel() {
     Status requested = coordinator_.cancel();
     if (!requested) return requested;
+    if (pipeline_) pipeline_->stop();
     // 先禁止新提交，再等已提交的设备工作终止。
     services_.cancelAll();
     Status drained = services_.drainAll();

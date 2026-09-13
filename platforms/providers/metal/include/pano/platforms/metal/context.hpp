@@ -41,7 +41,8 @@ public:
     MetalContext& operator=(const MetalContext&) = delete;
 
     // 打开框架、创建设备与队列、编译着色器库。已就绪时是空操作。
-    Status initialize(const std::string& shaderSource);
+    // fastMath=false 用于要求显式舍入顺序的 kernel；只影响这次初始化的库。
+    Status initialize(const std::string& shaderSource, bool fastMath = true);
 
     // 释放全部 Metal 对象并关闭框架。之后可以重新 initialize()。
     void reset() noexcept;

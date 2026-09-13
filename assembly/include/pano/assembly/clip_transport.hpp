@@ -113,6 +113,9 @@ public:
     virtual ~ClipSessionPort() = default;
     virtual bool decodesInput() const = 0;
     virtual bool encodesOutput() const = 0;
+    // Explicit opt-in: one input thread may submit while the caller receives.
+    // finish is only called after the input thread has joined.
+    virtual bool supportsConcurrentInput() const { return false; }
     // 满载时返回 `wouldBlock`——那是信号，搬运会先排空再重试同一个包。
     virtual Status submit(CameraID camera, EncodedSample sample) = 0;
     // **尚未就绪是 nullopt，不是 wouldBlock 错误。** 与

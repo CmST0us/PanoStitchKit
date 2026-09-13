@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <utility>
 
@@ -175,16 +176,28 @@ struct HevcEncoder::State {
     std::mutex mutex;
     std::vector<containers::hevc::Sample> queue;
     std::string callbackFailure;
+    std::uintptr_t nextNative = 1;
+    std::unordered_map<std::uintptr_t, std::shared_ptr<void>> nativeFrames;
+    std::shared_ptr<void> releaseNative(void* reference) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto key = reinterpret_cast<std::uintptr_t>(reference);
+        auto found = nativeFrames.find(key);
+        if (found == nativeFrames.end()) return {};
+        auto owner = std::move(found->second);
+        nativeFrames.erase(found);
+        return owner;
+    }
 
     void fail(std::string reason) {
         std::lock_guard<std::mutex> lock(mutex);
         if (callbackFailure.empty()) callbackFailure = std::move(reason);
     }
 
-    static void outputCallback(void* refcon, void*, OSStatus status,
+    static void outputCallback(void* refcon, void* source, OSStatus status,
                                VTEncodeInfoFlags flags,
                                CMSampleBufferRef sampleBuffer) noexcept {
         auto* self = static_cast<State*>(refcon);
+        auto hold = self->releaseNative(source);
         try {
             self->handleOutput(status, flags, sampleBuffer);
         } catch (...) {
@@ -523,6 +536,41 @@ Status HevcEncoder::encode(const ConstP010Image& frame, MediaTime presentationTi
     return state.drainTo(completed);
 }
 
+Status HevcEncoder::encodeNative(std::shared_ptr<void> frame, MediaTime pts,
+                                 MediaTime duration, std::vector<containers::hevc::Sample>& completed) {
+    State& state = *state_;
+    if (!state.session || state.finished || !frame || !pts.valid() ||
+        !duration.valid() || duration.value() <= 0) {
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid native encoding state/frame/time");
+    }
+    auto buffer = static_cast<CVPixelBufferRef>(frame.get());
+    if (CVPixelBufferGetPixelFormatType(buffer) != kP010VideoRange ||
+        CVPixelBufferGetPlaneCount(buffer) != 2 ||
+        CVPixelBufferGetWidth(buffer) != state.config.width || CVPixelBufferGetHeight(buffer) != state.config.height) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface, "Native encoder requires matching P010");
+    }
+    attachColorSpec(buffer, state.config.color);
+    void* reference;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        const auto id = state.nextNative++;
+        state.nativeFrames.emplace(id, std::move(frame));
+        reference = reinterpret_cast<void*>(id);
+    }
+    VTEncodeInfoFlags flags = 0;
+    const OSStatus status = VTCompressionSessionEncodeFrame(state.session, buffer,
+        toCmTime(pts), toCmTime(duration), nullptr, reference, &flags);
+    if (status != noErr) {
+        state.releaseNative(reference);
+        return osStatusError("Submit native HEVC frame", status);
+    }
+    if (flags & kVTEncodeInfo_FrameDropped) {
+        state.releaseNative(reference);
+        return makeError(domain::platform, ErrorCode::ioError, "VideoToolbox dropped native frame");
+    }
+    return state.drainTo(completed);
+}
+
 Status HevcEncoder::drain(std::vector<containers::hevc::Sample>& completed) {
     return state_->drainTo(completed);
 }
@@ -537,6 +585,8 @@ Status HevcEncoder::finish(std::vector<containers::hevc::Sample>& completed) {
             VTCompressionSessionCompleteFrames(state.session, kCMTimeInvalid);
         if (status != noErr) return osStatusError("结束 HEVC 编码", status);
         state.finished = true;
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.nativeFrames.clear();
     }
     return state.drainTo(completed);
 }

@@ -161,6 +161,7 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
         decode.output = makeP010(configuration.inputWidth,
                                  configuration.inputHeight);
         decode.outputCount = 1;
+        decode.outputDomain = options.decodeDomain;
         // **没有探针。** 编解码 stage 由会话按已冻结的计划开出来，它们的输入是
         // 字节流而不是本帧的观测，所以这条链里根本没有"绑定"可言
         // （见 `StageExecutor` 里跳过它们的那一段）。

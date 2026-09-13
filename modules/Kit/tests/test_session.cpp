@@ -7,6 +7,11 @@
 // 全程只用替身 provider，没有任何硬件依赖。
 
 #include <iostream>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <stdexcept>
 #include <vector>
 
 #include "pano/kit/session.hpp"
@@ -61,8 +66,22 @@ public:
 // 一个每提交一帧就吐一帧的解码器替身。
 //
 // 它不解码——这个文件钉的是**会话的两条输入口由计划决定**，不是解码本身。
+struct DecoderControl {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool hold = false;
+    std::size_t calls = 0;
+    std::thread::id worker;
+    bool awaitCalls(std::size_t count) {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(2), [&] { return calls >= count; });
+    }
+    void release() { std::lock_guard lock(mutex); hold = false; changed.notify_all(); }
+};
+
 class EchoDecoder : public VideoDecoding {
 public:
+    explicit EchoDecoder(std::shared_ptr<DecoderControl> control = {}) : control_(std::move(control)) {}
     Result<SubmitOutcome> submit(EncodedSample sample) override {
         // **背压来自输入侧，不是输出侧。**
         //
@@ -70,7 +89,18 @@ public:
         // 抽干——于是它永远不满，那条背压断言一次都没验到。真实的解码器
         // （MPP 就是）在输入缓冲被在途工作占着时会拒收，即使输出已经取空。
         // 这里照那个来：输入槽位只在 drain 时归还。
-        if (inputSlots_ == 0U) return SubmitOutcome::wouldBlock;
+        if (control_) {
+            std::unique_lock lock(control_->mutex);
+            control_->worker = std::this_thread::get_id();
+            ++control_->calls;
+            control_->changed.notify_all();
+            control_->changed.wait(lock, [&] { return !control_->hold; });
+            if (!sample.data.empty() && sample.data.front() == 254U)
+                throw std::runtime_error("injected decode exception");
+            if (!sample.data.empty() && sample.data.front() == 255U)
+                return makeError(domain::platform, ErrorCode::ioError, "injected decode failure");
+        }
+        if (!control_ && inputSlots_ == 0U) return SubmitOutcome::wouldBlock;
         --inputSlots_;
         ++pending_;
         (void)sample;
@@ -112,6 +142,7 @@ public:
     }
 
 private:
+    std::shared_ptr<DecoderControl> control_;
     static constexpr std::size_t kInputSlots = 3U;
     std::size_t inputSlots_ = kInputSlots;
     std::size_t pending_ = 0;
@@ -122,6 +153,7 @@ private:
 
 class EchoDecoderFactory : public VideoDecoderFactory {
 public:
+    std::shared_ptr<DecoderControl> control;
     bool supports(const VideoDecoderRequest& request) const override {
         return request.codec == "test.echo";
     }
@@ -132,7 +164,7 @@ public:
                              "这个替身只认 test.echo");
         }
         ++opened_;
-        return std::unique_ptr<VideoDecoding>{new EchoDecoder{}};
+        return std::unique_ptr<VideoDecoding>{new EchoDecoder{control}};
     }
     // 开了几路。解码器每条流一个——两路相机必须开出两个。
     std::size_t openedCount() const noexcept { return opened_; }
@@ -720,6 +752,96 @@ void testTheInputMouthIsChosenByThePlan() {
 // 这是 §7 的 0.5 的另一半。与输入口一样，它不是两套并行的 API：走错口拿到的是
 // 一条说得清的错误，而不是一份绕过了计划里编码 stage 的输出——策略（禁用、偏好、
 // 拒绝主机搬运）恰恰只管得着计划里的东西。
+void testBoundedDecodePipeline() {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        Fixture fixture;
+        auto control = std::make_shared<DecoderControl>();
+        control->hold = scenario == 0;
+        fixture.decoderFactory->control = control;
+        auto context = fixture.makeContext();
+        auto graph = makeGraph();
+        graph.stages.front().stage = StageID{2};
+        StageRequirement decode;
+        decode.stage = StageID{1};
+        decode.name = "decode";
+        decode.capability = capabilities::videoDecoding;
+        decode.output = makeTestImage(128, 64);
+        graph.stages.insert(graph.stages.begin(), decode);
+        auto prepared = context.prepare(makeAsset(), makeComposition(), graph);
+        CHECK(prepared.hasValue());
+        if (!prepared) continue;
+        auto session = prepared.value().makeFrameSession();
+        CHECK(session.hasValue());
+        if (!session) continue;
+        auto& active = *session.value();
+        CHECK(!active.enableDecodePipeline());
+        VideoDecoderRequest request;
+        request.codec = "test.echo";
+        CHECK(active.openDecoder(kLeft, request).hasValue());
+        CHECK(active.openDecoder(kRight, request).hasValue());
+        CHECK(active.bindStage(StageID{2}, std::make_shared<CopyBinding>()).hasValue());
+        CHECK(active.enableDecodePipeline().hasValue());
+        CHECK(!active.enableDecodePipeline());
+        CHECK(!active.openDecoder(CameraID{3}, request));
+        CHECK(!active.submit(observation(kLeft, 0)));
+        EncodedSample oversized;
+        oversized.data.resize(32U * 1024U * 1024U + 1U);
+        auto rejected = active.submit(kLeft, std::move(oversized));
+        CHECK(!rejected && rejected.error().code() == ErrorCode::insufficientMemory);
+
+        if (scenario == 0) {
+            CHECK(active.submit(kLeft, EncodedSample{}).hasValue());
+            CHECK(control->awaitCalls(1)); // worker holds one packet; exactly four queue slots remain
+            for (auto camera : {kRight, kLeft, kRight, kLeft})
+                CHECK(active.submit(camera, EncodedSample{}).hasValue());
+            auto full = active.submit(kRight, EncodedSample{});
+            CHECK(!full && full.error().code() == ErrorCode::wouldBlock);
+            control->release();
+            CHECK(control->awaitCalls(5));
+            CHECK(active.submit(kRight, EncodedSample{}).hasValue());
+            // The worker blocks publishing its third pair. finish must consume
+            // before joining, preserve all frames and leave their timestamps intact.
+            CHECK(active.finish().hasValue());
+            for (std::uint64_t index = 0; index < 3; ++index) {
+                auto frame = active.tryReceive();
+                CHECK(frame.hasValue() && frame.value().has_value());
+                if (frame && frame.value()) {
+                    CHECK(frame.value()->frame.sequence == index);
+                    CHECK(frame.value()->presentationTime.value() == static_cast<std::int64_t>(index * 1800));
+                }
+            }
+            CHECK(active.committedCount() == 3);
+            CHECK(active.state() == SessionState::completed);
+            CHECK(!active.submit(kLeft, EncodedSample{}));
+        } else if (scenario == 1) {
+            // No output consumer: cancellation must wake a producer blocked on a
+            // full frame queue, then join it before releasing the session.
+            for (int index = 0; index < 6; ++index) {
+                for (int retry = 0; retry < 2000; ++retry) {
+                    auto status = active.submit(index % 2 ? kRight : kLeft, EncodedSample{});
+                    if (status) break;
+                    CHECK(status.error().code() == ErrorCode::wouldBlock);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            CHECK(control->awaitCalls(6));
+            CHECK(active.cancel().hasValue());
+            CHECK(active.state() == SessionState::cancelled);
+            CHECK(!active.submit(kLeft, EncodedSample{}));
+        } else if (scenario == 2 || scenario == 4) {
+            EncodedSample bad; bad.data = {static_cast<std::uint8_t>(scenario == 2 ? 255 : 254)};
+            CHECK(active.submit(kLeft, std::move(bad)).hasValue());
+            auto status = active.finish();
+            CHECK(!status && status.error().code() == (scenario == 2 ? ErrorCode::ioError : ErrorCode::internalError));
+        } else {
+            CHECK(active.submit(kLeft, EncodedSample{}).hasValue());
+            auto status = active.finish();
+            CHECK(!status && status.error().code() == ErrorCode::invalidFormat);
+        }
+        CHECK(control->worker != std::this_thread::get_id());
+    }
+}
+
 void testTheOutputMouthIsChosenByThePlan() {
     Fixture fixture;
     Context context = fixture.makeContext();
@@ -993,6 +1115,7 @@ int main() {
     testEndToEndMinimalLoop();
     testMissingEyeAtEndOfStreamFails();
     testTheInputMouthIsChosenByThePlan();
+    testBoundedDecodePipeline();
     testTheOutputMouthIsChosenByThePlan();
     testMultipleOutputsReachTheCaller();
     testImageStageShapeIsEnforced();

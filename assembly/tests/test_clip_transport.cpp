@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,9 @@ public:
 
 class FakeSession final : public ClipSessionPort {
 public:
+    bool concurrentInput = false;
+    std::mutex mutex;
+    bool supportsConcurrentInput() const override { return concurrentInput; }
     bool decodes = true;
     bool encodes = true;
     // 每收到这么多个提交才吐一个样本。1 表示一进一出。
@@ -117,6 +121,7 @@ public:
     bool encodesOutput() const override { return encodes; }
 
     Status submit(CameraID camera, EncodedSample sample) override {
+        std::lock_guard lock(mutex);
         if (finished) {
             return makeError(domain::runtime, ErrorCode::invalidArgument,
                              "finish 之后还在提交");
@@ -146,6 +151,7 @@ public:
     }
 
     Result<std::optional<EncodedSample>> tryReceiveSample() override {
+        std::lock_guard lock(mutex);
         ++polls;
         if (emitEveryOtherPoll && polls % 2U == 1U) {
             return std::optional<EncodedSample>{};
@@ -162,6 +168,8 @@ public:
     }
 
     Status finish() override {
+        std::lock_guard lock(mutex);
+        if (concurrentInput) inFlight = 0; // all test samples already queued
         finished = true;
         finishedWithInFlight = inFlight;
         // 排空在途：把攒着的那些吐出来。真会话在 finish 里做的就是这件事。
@@ -446,6 +454,41 @@ int main() {
                       report.value().samplesOut == 0U,
                   "只有音频时的计数");
             check(session.finished && sink.finished, "两端都收了尾");
+        }
+    }
+
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        FakeSource source;
+        for (int index = 0; index < 100; ++index) {
+            source.packets.push_back(makeVideo(index % 2 ? osv::Camera::camera00Master
+                                                        : osv::Camera::camera01Slave, index));
+            source.packets.push_back(makeOpaque(7, 0xCC));
+        }
+        FakeSession session;
+        session.concurrentInput = true;
+        session.framesPerSample = 1;
+        session.capacity = 2;
+        FakeSink sink;
+        auto options = makeOptions();
+        if (scenario == 1) source.failAt = 10;
+        if (scenario == 2) sink.failSampleAt = 1;
+        if (scenario == 3) { session.refuseEverything = true; options.maxStallRounds = 3; }
+        auto result = transportClip(source, session, sink, audioIndices, options);
+        if (scenario == 0) {
+            check(result.hasValue(), "并行输入与输出完成");
+            if (result) {
+                check(result.value().videoPacketsIn == 100 && result.value().samplesOut == 100,
+                      "有界并行输入不丢包、不重交");
+                check(result.value().audioPacketsIn == 100 && sink.audioOrder.size() == 100,
+                      "音视频串行访问同一封装器");
+            }
+            for (std::size_t index = 0; index < sink.sampleSizes.size(); ++index)
+                check(sink.sampleSizes[index] == 16 + index, "并行后样本保持输入顺序");
+        } else {
+            check(!result, "并行读写故障与持续背压返回错误且线程退出");
+            if (!result) check(result.error().code() == (scenario == 3 ? ErrorCode::wouldBlock : ErrorCode::ioError),
+                               "并行故障保留原错误码");
+            check(!sink.finished, "失败不发布成片");
         }
     }
 

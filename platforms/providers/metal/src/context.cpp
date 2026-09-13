@@ -73,7 +73,7 @@ MetalContext& MetalContext::operator=(MetalContext&&) noexcept = default;
 
 #if defined(__APPLE__)
 
-Status MetalContext::initialize(const std::string& shaderSource) {
+Status MetalContext::initialize(const std::string& shaderSource, bool fastMath) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->state == ContextState::ready) return success();
     state_->releaseUnlocked();
@@ -101,7 +101,7 @@ Status MetalContext::initialize(const std::string& shaderSource) {
 
     // Metal 对象都在这个 lambda 里创建，让 autorelease pool 与局部对象在
     // 下面的错误清理之前析构——先 dlclose 会让它们的 release 失去 ABI。
-    const Status setup = [this, &shaderSource]() -> Status {
+    const Status setup = [this, &shaderSource, fastMath]() -> Status {
         AutoreleasePool pool(state_->runtime);
         const ObjcRuntime& runtime = state_->runtime;
 
@@ -133,6 +133,7 @@ Status MetalContext::initialize(const std::string& shaderSource) {
         void* allocated = runtime.send<void*>(optionsClass, "alloc");
         RetainedMetalObject options(runtime);
         options.reset(runtime.send<void*>(allocated, "init"));
+        if (!fastMath) runtime.send<void>(options.get(), "setFastMathEnabled:", false);
         void* error = nullptr;
         state_->library = runtime.send<void*>(
             state_->device, "newLibraryWithSource:options:error:", source,
@@ -334,7 +335,7 @@ Result<void*> MetalContext::computePipeline(const std::string& functionName) {
 
 #else
 
-Status MetalContext::initialize(const std::string&) {
+Status MetalContext::initialize(const std::string&, bool) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->state = ContextState::failed;
     return makeError(domain::platform, ErrorCode::unsupported,

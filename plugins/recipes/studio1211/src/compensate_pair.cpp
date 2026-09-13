@@ -9,7 +9,6 @@
 namespace pano::recipes::studio1211 {
 namespace {
 
-using platforms::host::ImageBuffer;
 using platforms::host::ImageSpan;
 
 // 与 `ai_compose` 那一步同一条判据：带 alpha 的 8 位图。
@@ -20,21 +19,12 @@ bool isSeam(const ImageDescriptor& descriptor) {
             descriptor.channels == ChannelOrder::rgba);
 }
 
-Result<ImageBuffer> copyFrom(const MappedImageView& view,
+Result<ImageSpan> mappedSpan(const MappedImageView& view,
                              const ImageDescriptor& descriptor) {
     auto plane = view.plane(0U);
     if (!plane) return std::move(plane).error();
-    auto allocated = ImageBuffer::allocate(descriptor);
-    if (!allocated) return std::move(allocated).error();
-    ImageBuffer image = std::move(allocated).value();
-    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) *
-        pano::bytesPerPixel(descriptor.sample, descriptor.channels);
-    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
-        std::memcpy(image.pixels.data() + row * image.rowStride,
-                    plane.value().data + row * plane.value().rowStride,
-                    rowBytes);
-    }
-    return image;
+    return ImageSpan{reinterpret_cast<const std::uint8_t*>(plane.value().data),
+                     plane.value().rowStride, descriptor};
 }
 
 Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
@@ -59,10 +49,11 @@ Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
 
 Studio1211PairCompensation::Studio1211PairCompensation(
     std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
-    bool useLsc, std::shared_ptr<AiCompensationStatistics> statistics)
+    bool useLsc, std::shared_ptr<AiCompensationStatistics> statistics,
+    PairCorrection correction)
     : access_(std::move(access)),
       domain_(domain),
-      compensation_(useLsc, 0, std::move(statistics)) {}
+      compensation_(useLsc, 0, std::move(statistics)), correction_(std::move(correction)) {}
 
 bool Studio1211PairCompensation::supports(const ComputeRequest& request) const {
     if (request.kernel != kCompensatePairKernel) return false;
@@ -102,13 +93,13 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
     if (!firstView) return std::move(firstView).error();
     auto secondView = access_->mapRead(images[1]);
     if (!secondView) return std::move(secondView).error();
-    auto first = copyFrom(*firstView.value(), images[0].descriptor());
+    auto first = mappedSpan(*firstView.value(), images[0].descriptor());
     if (!first) return std::move(first).error();
-    auto second = copyFrom(*secondView.value(), images[1].descriptor());
+    auto second = mappedSpan(*secondView.value(), images[1].descriptor());
     if (!second) return std::move(second).error();
 
-    auto analyzed = compensation_.analyze(first.value().span(),
-                                         second.value().span());
+    auto analyzed = compensation_.analyze(first.value(),
+                                         second.value());
     if (!analyzed) return std::move(analyzed).error();
     // 七张表先交出去：柱面在这一帧的后面取。交接失败说明没人声明过本帧，
     // 那是绑定与 provider 的顺序问题，必须当场说出来。
@@ -117,8 +108,10 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
     }
     // **采样策略是参考实现写死的 2**（`keepTranslucent`）：旧实现那一行是
     // `correctDjiAiSeamImages(..., 2)`。见头文件抬头。
-    auto corrected = platforms::host::correctCompensation(
-        first.value().span(), second.value().span(),
+    auto corrected = correction_
+        ? correction_(first.value(), second.value(), analyzed.value().parameters)
+        : platforms::host::correctCompensation(
+        first.value(), second.value(),
         analyzed.value().parameters,
         platforms::host::CompensationDevice::keepTranslucent);
     if (!corrected) return std::move(corrected).error();

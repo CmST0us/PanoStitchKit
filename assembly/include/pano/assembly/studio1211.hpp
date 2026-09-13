@@ -55,6 +55,8 @@ struct Studio1211Assets {
     std::string rknnModel;
     // macOS 上的 Core ML 模型包目录（`.mlmodelc`）。空串表示不登记。
     std::string coreMlModelDirectory;
+    // Disable only for a same-plan CPU compensation comparison.
+    bool gpuCompensation = true;
 };
 
 // 登记这条配方能用的每一个 provider，并把结果**逐条**追加到 machine 的报告里。
@@ -62,7 +64,7 @@ struct Studio1211Assets {
 // 缺素材的那些如实跳过并记下原因，而不是静默少登记一个——少一个 provider 的后果是
 // 计划编译说"没有 provider 提供所需能力"，那句话指不出缺的是素材还是后端。
 //
-// 只有"连 host 那一份都登记不上"才是失败：那说明注册表本身有问题。
+// 已选择的后端初始化或注册失败会返回错误；Metal 补偿初始化失败时不静默改走 CPU。
 Status registerStudio1211(Machine& machine, const Studio1211Assets& assets);
 
 }  // namespace pano::assembly

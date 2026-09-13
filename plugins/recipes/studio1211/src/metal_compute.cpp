@@ -79,6 +79,12 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
             isRgba16Float(request.output);
     }
+    if (request.kernel == kP010DecodeKernel) {
+        return request.imageInputCount == 2U && request.bufferInputCount == 0U &&
+            request.outputCount == 2U &&
+            request.parameterBytes == sizeof(P010DecodeKernelParameters) &&
+            isRgba16Float(request.output);
+    }
     // **P010 编码这一步在 Metal 上，不只是"也能"。** 产品那条路正是在 Metal 上做
     // 这一步（`convertGpuRgba16FloatToEncoderP010`），而新链此前只有 host 实现——
     // 两条路的量化与色度求和顺序各自与自己那侧的旧实现对照过，但**跨后端不保证
@@ -212,6 +218,9 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
     if (request.kernel == kP010EncodeKernel) {
         return submitP010Encode(request, images, parameters, outputs);
     }
+    if (request.kernel == kP010DecodeKernel) {
+        return submitP010Decode(request, images, parameters, outputs);
+    }
     return submitPanoRect(request, images, buffers, parameters, outputs);
 }
 
@@ -259,6 +268,43 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitGlobalRotation(
     ++dispatches_;
     std::vector<ResourceLease> published;
     published.push_back(std::move(lease).value());
+    return published;
+}
+
+Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Decode(
+    const ComputeRequest& request, std::span<const ImageSurface> images,
+    std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    P010DecodeKernelParameters params{};
+    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (params.width != request.output.width || params.height != request.output.height ||
+        params.width % 2U != 0U || params.height % 2U != 0U) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "P010 解码参数必须与输出尺寸一致且宽高为偶数");
+    }
+    // Validate both eyes before dispatching either one.
+    for (const auto& image : images) {
+        const auto& source = image.descriptor();
+        if (!isP010(source) || source.width != params.width || source.height != params.height) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "P010 解码输入格式或尺寸不匹配");
+        }
+    }
+    std::vector<ResourceLease> published;
+    for (std::size_t eye = 0; eye < images.size(); ++eye) {
+        auto luma = pool_->textureFor(images[eye].lease().descriptor(), 0U);
+        if (!luma) return std::move(luma).error();
+        auto chroma = pool_->textureFor(images[eye].lease().descriptor(), 1U);
+        if (!chroma) return std::move(chroma).error();
+        auto rgba = pool_->textureFor(outputs[eye].descriptor());
+        if (!rgba) return std::move(rgba).error();
+        if (Status ok = platforms::metal::kernels::decodeP010Into(
+                *context_, rgba.value(), luma.value(), chroma.value(), params.width, params.height);
+            !ok) return std::move(ok).error();
+        auto lease = std::move(outputs[eye]).publish(immediateCompletion());
+        if (!lease) return std::move(lease).error();
+        published.push_back(std::move(lease).value());
+    }
+    ++dispatches_;
     return published;
 }
 

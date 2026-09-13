@@ -13,6 +13,7 @@
 #if defined(__APPLE__)
 #include "pano/recipes/studio1211/coreml_inference.hpp"
 #include "pano/recipes/studio1211/metal_compute.hpp"
+#include "pano/recipes/studio1211/metal_compensation.hpp"
 #else
 #include "pano/platforms/rockchip/rknn_inference.hpp"
 #include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
@@ -56,9 +57,10 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     // 不同、最大步数 94）。这张模糊图是逐列增益求解的输入，增益按列平滑，所以
     // 选错在成片上是整幅的低频偏色——板子上与旧实现的残差主要就是它。
     //
-    // 选择的来源是 `Machine::probe()` 的结果，不是一个开关：有 GLES 就用 GLES
-    // 那一份，否则用主机那一份（它逐位对齐 MPS，正是 Apple 那条产品要的）。
+    // GLES 沿用自己的滤波器；Apple 优先使用与主机 MPS 参照等价的 Metal 实现。
+    // gpuCompensation 只供同数值路径的 CPU 性能对照，不切换算法或历史。
     std::shared_ptr<recipes::studio1211::AiCompensationStatistics> statistics;
+    recipes::studio1211::PairCorrection correction;
 #if !defined(__APPLE__)
     if (Machine::GpuHandles* handles = machine.gpu();
         handles != nullptr && handles->usingGles) {
@@ -71,8 +73,19 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
                             "主机（逐位对齐 MPS）：这台机器上没有 GLES");
     }
 #else
-    machine.noteBackend("recipe.compensation.statistics", true,
-                        "主机（逐位对齐 MPS，Apple 那条产品用的那一份）");
+    if (assets.gpuCompensation && machine.gpu() && machine.gpu()->usingMetal) {
+        auto gpu = recipes::studio1211::MetalCompensation::create();
+        if (!gpu) return std::move(gpu).error();
+        statistics = gpu.value();
+        correction = [gpu = gpu.value()](auto first, auto second, const auto& gains) {
+            return gpu->correct(first, second, gains);
+        };
+        machine.noteBackend("recipe.compensation.statistics", true,
+                            "Metal 裁剪/模糊与逐像素校正，主机增益求解");
+    } else {
+        machine.noteBackend("recipe.compensation.statistics", true,
+                            "主机（逐位对齐 MPS）");
+    }
 #endif
 
     // ---- host：功能基线。它一定要登记上。 ----
@@ -107,10 +120,10 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     // 任何已有计划——而**每会话一个**是它的性质，不是一个选择：补偿的历史在里面。
     if (Status added = registry.addPerSession<ComputeProviding>(
             kPairCompensation, hostDevice,
-            [hostAccess, statistics] {
+            [hostAccess, statistics, correction] {
                 return std::make_shared<
                     recipes::studio1211::Studio1211PairCompensation>(
-                    hostAccess, domains::host, /*useLsc=*/false, statistics);
+                    hostAccess, domains::host, /*useLsc=*/false, statistics, correction);
             });
         !added) {
         return std::move(added).error();

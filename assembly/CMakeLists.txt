@@ -25,7 +25,10 @@ target_link_libraries(pano_assembly
            Pano::RecipeStudio1211Gles Pano::RecipeHighPrecision
            Pano::ContainerOsv Pano::ContainerMp4 Pano::CameraDji)
 if(APPLE)
-    target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo)
+    target_sources(pano_assembly PRIVATE src/apple_video_bridge.mm)
+    set_source_files_properties(src/apple_video_bridge.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo
+        "-framework Metal" "-framework CoreVideo" "-framework Foundation")
 endif()
 target_compile_features(pano_assembly PUBLIC cxx_std_20)
 set_target_properties(pano_assembly PROPERTIES
@@ -103,4 +106,13 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         set_tests_properties(assembly.oq101_transcode PROPERTIES
             TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
     endif()
+endif()
+
+if(APPLE AND PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_apple_video_bridge tests/test_apple_video_bridge.cpp)
+    target_include_directories(pano_test_apple_video_bridge PRIVATE src)
+    target_link_libraries(pano_test_apple_video_bridge PRIVATE Pano::Assembly)
+    set_target_properties(pano_test_apple_video_bridge PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.apple_video_bridge COMMAND pano_test_apple_video_bridge)
+    set_tests_properties(assembly.apple_video_bridge PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
 endif()

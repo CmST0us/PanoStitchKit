@@ -68,6 +68,8 @@ struct Options {
     // 只用 host：把整条链压到主机域上。**诊断用**——它是功能基线，用来把
     // "算错了"与"GPU 那一侧算得不一样"分开。
     bool hostOnly = false;
+    bool serial = false;
+    bool cpuCompensation = false;
     bool requireHardwareEncoder = true;
     bool overwrite = false;
     // 允许经由主机内存连接两个域。**默认允许**，理由见 run() 里那段。
@@ -193,6 +195,8 @@ void usage() {
         "  --bitrate BPS        平均码率，默认 60000000\n"
         "  --output WxH         输出全景尺寸，默认由元数据推\n"
         "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
+        "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
+        "  --serial             关闭有界解码流水线（性能对照）\n"
         "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n"
         "  --dump-inputs DIR    把第 0 帧每一步的输入落成 PPM（诊断用）\n"
         "  --progress-every N   每 N 帧报一次进度（frame=i/n 到 stderr）\n");
@@ -246,6 +250,10 @@ Result<Options> parseOptions(int argc, char** argv) {
             }
         } else if (argument == "--dump-inputs") {
             options.dumpDirectory = next();
+        } else if (argument == "--cpu-compensation") {
+            options.cpuCompensation = true;
+        } else if (argument == "--serial") {
+            options.serial = true;
         } else if (argument == "--frames") {
             options.framePairs = std::strtoull(next().c_str(), nullptr, 10);
         } else if (argument == "--seam-width") {
@@ -399,6 +407,7 @@ Status run(const Options& options) {
     // ---- 四、provider ----
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
+    assets.gpuCompensation = !options.cpuCompensation;
     assets.rknnModel = options.rknnModel;
     // **Core ML 的模型目录也要给。** 不给的话计划会落到 host 那份可移植模型上，
     // 而产品在 Apple 上用的是这一份（`abc023476389def0.mlmodelc`）。两份模型的
@@ -509,7 +518,18 @@ Status run(const Options& options) {
             }
         }
     }
-    if (decodeDomain != domains::host) {
+    if (decodeDomain == domains::host) {
+        VideoDecoderRequest probe;
+        probe.codec = "hevc";
+        probe.configuration = slaveStream.hvcc;
+        probe.outputDomain = ResourceDomainID{"metal"};
+        for (const auto& registration : machine.registry().candidates(capabilities::videoDecoding)) {
+            auto factory = std::static_pointer_cast<VideoDecoderFactory>(registration.instance);
+            if (factory && factory->supports(probe)) { decodeDomain = probe.outputDomain; break; }
+        }
+    }
+    graphOptions.decodeDomain = decodeDomain;
+    if (decodeDomain == interop::dmabuf::kDmaBufDomain) {
         graphOptions.decodeOutput = recipe::Oq101DecodeOutput::nativeDmaBuf;
         graphOptions.decodeDomain = decodeDomain;
         std::printf("解码走零拷贝：DMA-BUF 直接喂 PanoRect（没有 host P010 那一步）\n");
@@ -623,7 +643,9 @@ Status run(const Options& options) {
         VideoEncoderRequest request;
         request.codec = "hevc";
         request.input = outputFormat;
-        request.inputDomain = domains::host;
+        for (const auto& stage : prepared.value().plan().stages()) {
+            if (stage.capability == capabilities::videoEncoding) request.inputDomain = stage.domain;
+        }
         request.averageBitrate = options.bitrate;
         request.frameRateNumerator =
             static_cast<std::uint32_t>(masterStream.averageFrameRate.numerator);
@@ -727,6 +749,12 @@ Status run(const Options& options) {
                 return ok;
             }
         }
+    }
+
+    // Enable on the verified native Apple path; other backends retain their
+    // existing thread-affinity and scheduling behavior.
+    if (!options.serial && graphOptions.decodeDomain == ResourceDomainID{"metal"}) {
+        if (auto status = session.value()->enableDecodePipeline(); !status) return status;
     }
 
     // ---- 七、搬运 ----

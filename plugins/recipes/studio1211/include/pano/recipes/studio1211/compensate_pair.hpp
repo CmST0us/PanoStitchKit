@@ -27,6 +27,7 @@
 // 柱面 `take(frame)`。三步的顺序就是执行器本来的顺序。**这一步不认识柱面**。
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -44,15 +45,21 @@ namespace pano::recipes::studio1211 {
 inline constexpr const char* kCompensatePairKernel =
     "studio1211.compensate_pair";
 
+using PairCorrection = std::function<Result<std::array<platforms::host::ImageBuffer, 2>>(
+    platforms::host::ImageSpan, platforms::host::ImageSpan,
+    const platforms::host::AiCompensation&)>;
+
 class Studio1211PairCompensation : public ComputeProviding {
 public:
     // `useLsc` 与 `statistics` 的含义与 `Studio1211AiCompute` 完全一致：前者只改
     // 边缘求解器的一个开关，后者是补偿统计量前置的口（为空时用主机那一份，
     // 逐位对齐 MPS；板子上要注入 GLES 那一份，因为那次 σ=1.5 模糊是平台事实）。
+    // correction 为空时使用主机校正；注入实现须保持 keepTranslucent 数值契约。
     explicit Studio1211PairCompensation(
         std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
         bool useLsc = false,
-        std::shared_ptr<AiCompensationStatistics> statistics = nullptr);
+        std::shared_ptr<AiCompensationStatistics> statistics = nullptr,
+        PairCorrection correction = {});
 
     bool supports(const ComputeRequest& request) const override;
     // 见抬头：补偿的两条历史在这里面。
@@ -76,6 +83,7 @@ private:
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
     AiCompensationSession compensation_;
+    PairCorrection correction_;
     std::shared_ptr<CompensationTableExchange> tables_ =
         std::make_shared<CompensationTableExchange>();
 };
