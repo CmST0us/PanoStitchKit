@@ -28,8 +28,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         INSTALL_RPATH "$ORIGIN/${PSK_INSTALL_RUNTIME_REL}")
 endif()
 
+# 元数据工具。**只链相机插件**：它不认识旧库了，而同一批字节此前有两份解析。
 add_executable(pano-inspect inspect.cpp)
-target_link_libraries(pano-inspect PRIVATE PanoStitchKit::panostitchkit)
+target_link_libraries(pano-inspect PRIVATE Pano::CameraDji)
 set_target_properties(pano-inspect PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(pano-inspect PROPERTIES INSTALL_RPATH "$ORIGIN/${PSK_INSTALL_RUNTIME_REL}")

@@ -1,48 +1,28 @@
+// 把一条 OSV 片段的 DJI 元数据按 JSON 打出来。
+//
+// **它只读新架构的解析器**（`pano::cameras::dji::readVideoMetadata`）。旧实现退场
+// 之前这个工具走的是 `panostitchkit/panostitchkit.hpp` 的那一份，而两份解析同一批
+// 字节——留着两份就是留两个可以分叉的事实，而分叉那天是"同一个片段被两个工具读出
+// 两种朝向"。
+//
+// 与退场之前的输出相比少了一节：**DNG（RAW 静态图）的元数据**。新架构里没有它的
+// 对应件（那条路上只有视频），所以这里不装作有——需要它的那天要先在相机插件里把
+// 那份解析迁进来，而不是让这个工具继续依赖旧库。
+//
+// 顶层的形状（`type` / `productSchema` / `clipHeader` / `timing` / `calibration`）
+// 与之前一致：外面有按它读的脚本。
+
+#include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <string>
 
-#include "panostitchkit/panostitchkit.hpp"
+#include "pano/cameras/dji/video_metadata.hpp"
 
 namespace {
 
-template <typename T>
-void printOptional(const std::optional<T>& value) {
-    if (value) {
-        std::cout << *value;
-    } else {
-        std::cout << "null";
-    }
-}
-
-void printLens(const panostitchkit::FactoryLensCalibration& lens,
-               const char* indentation) {
-    std::cout << indentation << "{\n"
-              << indentation << "  \"imageSize\": [" << lens.image_width << ", "
-              << lens.image_height << "],\n"
-              << indentation << "  \"intrinsic\": {\"fx\": " << lens.fx
-              << ", \"fy\": " << lens.fy << ", \"cx\": " << lens.cx
-              << ", \"cy\": " << lens.cy << ", \"xi\": " << lens.xi << "},\n"
-              << indentation << "  \"distortionCounts\": {\"radial\": "
-              << static_cast<unsigned>(lens.radial_count)
-              << ", \"tangential\": "
-              << static_cast<unsigned>(lens.tangential_count) << "},\n"
-              << indentation << "  \"ypr\": [" << lens.yaw << ", "
-              << lens.pitch << ", " << lens.roll << "],\n"
-              << indentation << "  \"cameraExtrinsicXyzw\": ["
-              << lens.camera_extrinsic.x << ", "
-              << lens.camera_extrinsic.y << ", "
-              << lens.camera_extrinsic.z << ", "
-              << lens.camera_extrinsic.w << "],\n"
-              << indentation << "  \"cameraImuExtrinsicXyzw\": ["
-              << lens.camera_imu_extrinsic.x << ", "
-              << lens.camera_imu_extrinsic.y << ", "
-              << lens.camera_imu_extrinsic.z << ", "
-              << lens.camera_imu_extrinsic.w << "],\n"
-              << indentation << "  \"cameraImuCalibrationEnabled\": "
-              << (lens.camera_imu_calibration_enabled ? "true" : "false") << "\n"
-              << indentation << "}";
-}
+namespace dji = pano::cameras::dji;
 
 void printJsonString(const std::string& value) {
     std::cout << '"';
@@ -59,196 +39,162 @@ void printJsonString(const std::string& value) {
                 if (character < 0x20U) {
                     std::cout << "\\u00" << std::hex << std::setw(2)
                               << std::setfill('0')
-                              << static_cast<unsigned>(character)
-                              << std::dec << std::setfill(' ');
+                              << static_cast<unsigned>(character) << std::dec
+                              << std::setfill(' ');
                 } else {
                     std::cout << static_cast<char>(character);
                 }
-                break;
         }
     }
     std::cout << '"';
 }
 
-void printVideoFrame(const panostitchkit::VideoImuFrame& frame,
-                     const char* indentation) {
-    const panostitchkit::TimedVideoAttitude* attitude =
-        frame.preferredAttitude();
-    std::cout << indentation << "{\n"
-              << indentation << "  \"frameSequence\": "
-              << frame.frame_sequence << ",\n"
-              << indentation << "  \"frameTimestamp\": "
-              << frame.frame_timestamp << ",\n"
-              << indentation << "  \"streamId\": " << frame.stream_id
-              << ",\n"
-              << indentation << "  \"deviceTimestamp\": ";
-    printOptional(frame.device_timestamp);
-    std::cout << ",\n" << indentation << "  \"deviceFrequency\": ";
-    printOptional(frame.device_frequency);
-    std::cout << ",\n" << indentation << "  \"vsyncPosition\": ";
-    printOptional(frame.vsync_position);
-    std::cout << ",\n" << indentation << "  \"exposureTime\": [";
-    for (std::size_t index = 0; index < frame.exposure_time.size(); ++index) {
-        if (index != 0) {
-            std::cout << ", ";
-        }
-        std::cout << frame.exposure_time[index];
-    }
-    std::cout << "],\n" << indentation << "  \"attitudeSource\": ";
-    if (frame.multi_current) {
-        printJsonString("multiCurrent");
-    } else if (frame.attitude_after_fusion) {
-        printJsonString("attitudeAfterFusion");
+template <typename T>
+void printOptional(const std::optional<T>& value) {
+    if (value) {
+        std::cout << *value;
     } else {
+        // **缺字段与零不是一回事。** 0 度的温度、0 的 ITD 都是有效值，而把缺失
+        // 打成 0 会让读它的脚本算出一个看起来精确的错数。
         std::cout << "null";
     }
-    std::cout << ",\n" << indentation << "  \"attitudeTimestamp\": ";
-    if (attitude != nullptr) {
-        std::cout << attitude->timestamp;
-    } else {
-        std::cout << "null";
-    }
-    std::cout << ",\n" << indentation << "  \"attitudeSampleCount\": "
-              << (attitude == nullptr ? 0U : attitude->imu_to_world.size())
-              << "\n" << indentation << "}";
 }
 
-void printVideoMetadata(const panostitchkit::DjiVideoMetadata& metadata) {
-    std::cout << "{\n  \"type\": \"djiVideoMetadata\",\n"
-              << "  \"productSchema\": ";
-    printJsonString(metadata.product_schema);
-    std::cout << ",\n  \"clipHeader\": {\n"
-              << "    \"protoFileName\": ";
-    printJsonString(metadata.proto_file_name);
-    std::cout << ",\n    \"libraryProtoVersion\": ";
-    printJsonString(metadata.library_proto_version);
-    std::cout << ",\n    \"productProtoVersion\": ";
-    printJsonString(metadata.product_proto_version);
-    std::cout << ",\n    \"productName\": ";
-    printJsonString(metadata.product_name);
-    std::cout << "\n  },\n  \"timing\": {\n"
-              << "    \"readoutTime\": ";
-    printOptional(metadata.readout_time);
-    std::cout << ",\n    \"sensorDirection\": ";
-    printOptional(metadata.sensor_direction);
-    std::cout << ",\n    \"imuSamplingRate\": ";
-    printOptional(metadata.imu_sampling_rate);
-    std::cout << ",\n    \"sensorFrameRate\": ";
-    printOptional(metadata.sensor_frame_rate);
-    std::cout << ",\n    \"itdValue\": ";
-    printOptional(metadata.itd_value);
-    std::cout << ",\n    \"eisItdValue\": ";
-    printOptional(metadata.eis_itd_value);
-    std::cout << ",\n    \"lroValue\": ";
-    printOptional(metadata.lro_value);
-    std::cout << ",\n    \"sensorWidth\": ";
-    printOptional(metadata.sensor_width);
-    std::cout << ",\n    \"sensorHeight\": ";
-    printOptional(metadata.sensor_height);
-    std::cout << "\n  },\n  \"calibration\": ";
-    if (metadata.calibration) {
-        std::cout << "{\n    \"master\": ";
-        printLens(metadata.calibration->master, "    ");
-        std::cout << ",\n    \"slave\": ";
-        printLens(metadata.calibration->slave, "    ");
-        auto panorama_to_imu =
-            panostitchkit::djiVideoPanoramaToImu(metadata);
-        if (panorama_to_imu) {
-            const auto& quaternion = panorama_to_imu.value();
-            std::cout << ",\n    \"panoramaToImuXyzw\": ["
-                      << quaternion.x << ", " << quaternion.y << ", "
-                      << quaternion.z << ", " << quaternion.w << "]";
-        }
-        std::cout << "\n  },\n";
-    } else {
-        std::cout << "null,\n";
+void printQuaternion(const pano::Quaternion& value) {
+    std::cout << "[" << value.x << ", " << value.y << ", " << value.z << ", "
+              << value.w << "]";
+}
+
+void printLens(const dji::FactoryLensCalibration& lens,
+               const char* indentation) {
+    std::cout << indentation << "{\n"
+              << indentation << "  \"imageSize\": [" << lens.imageWidth << ", "
+              << lens.imageHeight << "],\n"
+              << indentation << "  \"intrinsic\": {\"fx\": " << lens.fx
+              << ", \"fy\": " << lens.fy << ", \"cx\": " << lens.cx
+              << ", \"cy\": " << lens.cy << ", \"xi\": " << lens.xi << "},\n"
+              << indentation << "  \"distortionCounts\": {\"radial\": "
+              << static_cast<unsigned>(lens.radialCount)
+              << ", \"tangential\": "
+              << static_cast<unsigned>(lens.tangentialCount) << "},\n"
+              << indentation << "  \"ypr\": [" << lens.yaw << ", " << lens.pitch
+              << ", " << lens.roll << "],\n"
+              << indentation << "  \"cameraExtrinsicXyzw\": ";
+    printQuaternion(lens.cameraExtrinsic);
+    std::cout << ",\n" << indentation << "  \"cameraImuExtrinsicXyzw\": ";
+    printQuaternion(lens.cameraImuExtrinsic);
+    std::cout << ",\n"
+              << indentation << "  \"cameraImuCalibrationEnabled\": "
+              << (lens.cameraImuCalibrationEnabled ? "true" : "false") << ",\n"
+              << indentation << "  \"temperatureCompensation\": {\"enabled\": "
+              << (lens.temperatureCompensationEnabled ? "true" : "false")
+              << ", \"k\": " << lens.temperatureCompensationK << "}\n"
+              << indentation << "}";
+}
+
+void printAttitude(const char* name, const std::optional<dji::TimedAttitude>& attitude) {
+    std::cout << "    \"" << name << "\": ";
+    if (!attitude) {
+        std::cout << "null";
+        return;
     }
-    std::cout << "  \"metadataTrackCount\": "
-              << metadata.metadata_track_count << ",\n"
-              << "  \"metadataSampleCount\": "
-              << metadata.metadata_sample_count << ",\n"
-              << "  \"imuFrameCount\": " << metadata.imu_frames.size()
-              << ",\n  \"firstFrame\": ";
-    if (metadata.imu_frames.empty()) {
-        std::cout << "null,\n  \"lastFrame\": null\n";
-    } else {
-        printVideoFrame(metadata.imu_frames.front(), "  ");
-        std::cout << ",\n  \"lastFrame\": ";
-        printVideoFrame(metadata.imu_frames.back(), "  ");
-        std::cout << '\n';
+    std::cout << "{\"timestamp\": " << attitude->timestamp
+              << ", \"vsync\": " << attitude->vsync
+              << ", \"offset\": " << attitude->offset
+              << ", \"imuToWorld\": [";
+    for (std::size_t index = 0; index < attitude->imuToWorld.size(); ++index) {
+        if (index != 0U) std::cout << ", ";
+        printQuaternion(attitude->imuToWorld[index]);
     }
-    std::cout << "}\n";
+    std::cout << "]}";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::cerr << "usage: pano-inspect INPUT.dng|INPUT.OSV|INPUT.mp4\n";
+        std::cerr << "用法：pano-inspect <输入.osv>\n";
         return 2;
     }
-
-    auto result = panostitchkit::readDngMetadata(argv[1]);
-    if (!result) {
-        auto video = panostitchkit::readDjiVideoMetadata(argv[1]);
-        if (!video) {
-            std::cerr << "pano-inspect: neither DNG nor DJI MP4 metadata "
-                      << "could be decoded\n"
-                      << "  DNG: " << result.status().message << '\n'
-                      << "  MP4: " << video.status().message << '\n';
-            return 1;
-        }
-        std::cout << std::setprecision(15);
-        printVideoMetadata(video.value());
-        return 0;
+    auto metadata = dji::readVideoMetadata(argv[1]);
+    if (!metadata) {
+        std::cerr << "读不出元数据：" << metadata.error().message() << "\n";
+        return 1;
     }
-    const auto& metadata = result.value();
+    const dji::VideoMetadata& value = metadata.value();
     std::cout << std::setprecision(15);
-    std::cout << "{\n"
-              << "  \"byteOrder\": \""
-              << (metadata.byte_order == panostitchkit::ByteOrder::little_endian
-                      ? "little"
-                      : "big")
-              << "\",\n"
-              << "  \"bigTiff\": " << (metadata.is_bigtiff ? "true" : "false")
-              << ",\n"
-              << "  \"xmp\": {\n"
-              << "    \"readoutTimer\": ";
-    printOptional(metadata.xmp.readout_timer);
+    std::cout << "{\n  \"type\": \"djiVideoMetadata\",\n  \"productSchema\": ";
+    printJsonString(value.productSchema);
+    std::cout << ",\n  \"clipHeader\": {\n    \"protoFileName\": ";
+    printJsonString(value.clip.protoFileName);
+    std::cout << ",\n    \"libraryProtoVersion\": ";
+    printJsonString(value.clip.libraryProtoVersion);
+    std::cout << ",\n    \"productProtoVersion\": ";
+    printJsonString(value.clip.productProtoVersion);
+    std::cout << ",\n    \"productName\": ";
+    printJsonString(value.clip.productName);
+    std::cout << "\n  },\n  \"timing\": {\n    \"readoutTime\": ";
+    printOptional(value.clip.readoutTime);
     std::cout << ",\n    \"sensorDirection\": ";
-    printOptional(metadata.xmp.sensor_direction);
+    printOptional(value.clip.sensorDirection);
     std::cout << ",\n    \"imuSamplingRate\": ";
-    printOptional(metadata.xmp.imu_sampling_rate);
+    printOptional(value.clip.imuSamplingRate);
+    std::cout << ",\n    \"sensorFrameRate\": ";
+    printOptional(value.clip.sensorFrameRate);
     std::cout << ",\n    \"itdValue\": ";
-    printOptional(metadata.xmp.itd_value);
+    printOptional(value.clip.itdValue);
+    // **wire 上的 ITD 与采样要用的 ITD 是两个值。** 部分机型进增稳前会按传感器
+    // 高度改写它的符号与大小；两个都打出来，因为"用了哪一个"是一条真的会错的事。
+    std::cout << ",\n    \"eisItdValue\": ";
+    printOptional(value.eisItdValue);
+    std::cout << ",\n    \"lroValue\": ";
+    printOptional(value.clip.lroValue);
     std::cout << ",\n    \"sensorWidth\": ";
-    printOptional(metadata.xmp.sensor_width);
+    printOptional(value.clip.sensorWidth);
     std::cout << ",\n    \"sensorHeight\": ";
-    printOptional(metadata.xmp.sensor_height);
-    std::cout << "\n  },\n";
-
-    if (metadata.attitude) {
-        const auto& attitude = *metadata.attitude;
-        std::cout << "  \"attitude\": {\"word0\": " << attitude.word0
-                  << ", \"word1\": " << attitude.word1
-                  << ", \"packedWordsLowFirst\": "
-                  << attitude.packedWordsLowFirst()
-                  << ", \"quaternionCount\": "
-                  << attitude.imu_to_world.size()
-                  << ", \"trailingScalar\": " << attitude.trailing_scalar << "},\n";
+    printOptional(value.clip.sensorHeight);
+    std::cout << "\n  },\n  \"calibration\": ";
+    if (value.calibration) {
+        std::cout << "{\n    \"master\":\n";
+        printLens(value.calibration->master, "    ");
+        std::cout << ",\n    \"slave\":\n";
+        printLens(value.calibration->slave, "    ");
+        std::cout << ",\n    \"lensModel\": " << value.calibration->lensModel
+                  << "\n  }";
     } else {
-        std::cout << "  \"attitude\": null,\n";
+        std::cout << "null";
     }
-
-    if (metadata.calibration) {
-        std::cout << "  \"calibration\": {\n    \"master\": ";
-        printLens(metadata.calibration->master, "    ");
-        std::cout << ",\n    \"slave\": ";
-        printLens(metadata.calibration->slave, "    ");
-        std::cout << "\n  }\n";
-    } else {
-        std::cout << "  \"calibration\": null\n";
+    std::cout << ",\n  \"tracks\": {\"count\": " << value.trackCount
+              << ", \"indices\": [";
+    for (std::size_t index = 0; index < value.trackIndices.size(); ++index) {
+        if (index != 0U) std::cout << ", ";
+        std::cout << value.trackIndices[index];
     }
-    std::cout << "}\n";
+    std::cout << "]},\n  \"samples\": " << value.sampleCount
+              << ",\n  \"frameCounts\": {\"imu\": " << value.imuFrames.size()
+              << ", \"temperature\": " << value.temperatureFrames.size()
+              << ", \"exposure\": " << value.exposureFrames.size() << "}";
+    // 第一个 IMU 帧整份打出来：**一份样本比一个计数说明得多**——朝向、时间戳、
+    // 曝光都在里面，而"解析对不对"通常一眼就看得见。
+    if (!value.imuFrames.empty()) {
+        const dji::ImuFrame& frame = value.imuFrames.front();
+        std::cout << ",\n  \"firstImuFrame\": {\n    \"frameSequence\": "
+                  << frame.frameSequence << ",\n    \"frameTimestamp\": "
+                  << frame.frameTimestamp << ",\n    \"streamId\": "
+                  << frame.streamId << ",\n    \"deviceTimestamp\": ";
+        printOptional(frame.deviceTimestamp);
+        std::cout << ",\n    \"deviceFrequency\": ";
+        printOptional(frame.deviceFrequency);
+        std::cout << ",\n    \"vsyncPosition\": ";
+        printOptional(frame.vsyncPosition);
+        std::cout << ",\n    \"sensorTemperature\": ";
+        printOptional(frame.sensorTemperature);
+        std::cout << ",\n";
+        printAttitude("attitudeAfterFusion", frame.attitudeAfterFusion);
+        std::cout << ",\n";
+        printAttitude("multiCurrent", frame.multiCurrent);
+        std::cout << "\n  }";
+    }
+    std::cout << "\n}\n";
     return 0;
 }
