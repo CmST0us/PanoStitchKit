@@ -40,6 +40,14 @@ endif()
 psk_test(migration_cylinder_cpst_kernel Pano::RecipeStudio1211 Pano::HostProvider)
 set_tests_properties(sdk.migration_cylinder_cpst_kernel PROPERTIES LABELS "migration")
 
+if(PANOSTITCHKIT_HAS_GLES_GPU)
+    # AI 那两步在 GLES 域与主机域上差多少。**它填的是退场留下的洞**：那条与旧实现
+    # 逐位对照的用例随预言器走了，而这两步的跨域数值关系此前没有别的东西钉着。
+    psk_test(gles_host_parity Pano::ProviderGles Pano::HostProvider
+        Pano::RecipeStudio1211 Pano::RecipeStudio1211Gles)
+    set_tests_properties(sdk.gles_host_parity PROPERTIES LABELS "migration")
+endif()
+
 if(PANOSTITCHKIT_HAS_GLES_GPU AND PANOSTITCHKIT_HAS_MPP)
     # 真实 AFBC 帧的 GLES 导入对齐：补的是 `dmabuf_import` 里那条"AFBC 必须用存储
     # 尺寸"此前无法验证的主张。
