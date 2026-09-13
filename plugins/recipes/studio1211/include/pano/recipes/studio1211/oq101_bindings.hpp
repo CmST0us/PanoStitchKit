@@ -188,12 +188,18 @@ public:
     // `decodeOutput` 必须与图一致：零拷贝那条图里没有 P010 转换那一步，
     // PanoRect 因此直接收观测。给错了不会静默——PanoRect 的绑定会说
     // "P010 转换还没交出两只眼"，那句话指得出真正的原因。
+    //
+    // `seamStage` 是**重叠带由哪一步产出**。默认是这条链自己的 AI 合成；
+    // `Oq101GraphOptions::externalSeam` 那种图里它是组合根插进去的那一步
+    // （HighPrecision 的 blend），此时中间那四步的绑定**不挂**——图里也没有它们。
+    // 两处必须同一个判据，否则挂绑定时会失败（而那句话是对的：图与绑定不是一套）。
     static Result<std::shared_ptr<Oq101Bindings>> create(
         const Oq101Configuration& configuration, Oq101BindingResources resources,
         bool colorAdjust = false, bool transcode = false,
         bool globalRotation = false,
         Oq101EncodeInput encodeInput = Oq101EncodeInput::p010,
-        Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010);
+        Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010,
+        StageID seamStage = kOq101AiComposeStage);
 
     // 最近一帧那份**现算的**几何。
     //

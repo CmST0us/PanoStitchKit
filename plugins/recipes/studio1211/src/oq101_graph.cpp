@@ -225,6 +225,8 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     graph.stages.push_back(std::move(panoRect));
 
     // 产品网格：motion 图与方向流被裁到的那个网格，由 seam 的宽高比决定。
+    // 中间那四步由别人产出时整块跳过，见 `Oq101GraphOptions::externalSeam`。
+    if (!options.externalSeam) {
     // **只在这里算一次**，后面三步都用它——各算各的就等于同一个事实有三份
     // 可以分叉的推导。
     auto grid = aiFlowComputationSize(configuration.seamWidth,
@@ -297,6 +299,7 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
     compose.computeProbe = composeProbe;
     compose.requiresAcceleration = requireAcceleration;
     graph.stages.push_back(std::move(compose));
+    }  // !externalSeam
 
     StageRequirement cylinder;
     cylinder.stage = kOq101CylinderStage;

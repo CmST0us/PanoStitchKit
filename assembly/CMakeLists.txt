@@ -5,6 +5,7 @@
 
 add_library(pano_assembly STATIC
     src/clip_transport.cpp
+    src/high_precision.cpp
     src/studio1211_bindings.cpp
     src/studio1211_geometry.cpp
     src/machine.cpp
@@ -21,7 +22,7 @@ target_link_libraries(pano_assembly
            Pano::ProviderRockchipRga Pano::ProviderRockchipMpp
            Pano::ProviderRockchipRknn
            Pano::RecipeStudio1211 Pano::RecipeStudio1211Metal
-           Pano::RecipeStudio1211Gles
+           Pano::RecipeStudio1211Gles Pano::RecipeHighPrecision
            Pano::ContainerOsv Pano::ContainerMp4 Pano::CameraDji)
 if(APPLE)
     target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo)
