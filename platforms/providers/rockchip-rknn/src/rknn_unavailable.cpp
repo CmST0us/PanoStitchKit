@@ -60,3 +60,72 @@ Status registerGridSampleCustomOp(std::uint64_t) {
 std::size_t gridSampleCustomOpInvocations() noexcept { return 0; }
 
 }  // namespace pano::platforms::rockchip
+
+// 按名字取张量的会话与链在这条路上也要有诚实的答案。清单的解析**不在这里**：
+// 它是纯文本处理，`rknn_chain_manifest.cpp` 到处都编，macOS 上也有用例。
+#include "pano/platforms/rockchip/rknn_tensor_session.hpp"
+
+namespace pano::platforms::rockchip {
+
+struct RknnTensorSession::State {};
+struct RknnTensorChain::State {};
+
+RknnTensorSession::RknnTensorSession(std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+RknnTensorSession::~RknnTensorSession() = default;
+RknnTensorChain::RknnTensorChain(std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+RknnTensorChain::~RknnTensorChain() = default;
+
+Result<std::unique_ptr<RknnTensorSession>> RknnTensorSession::open(
+    const std::string&, std::uintmax_t) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+
+std::span<const RknnTensorInfo> RknnTensorSession::inputs() const noexcept {
+    return {};
+}
+std::span<const RknnTensorInfo> RknnTensorSession::outputs() const noexcept {
+    return {};
+}
+Status RknnTensorSession::setInput(std::string_view, std::span<const float>) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+Status RknnTensorSession::run() {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+Result<std::span<const float>> RknnTensorSession::output(std::string_view) const {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+
+Result<std::unique_ptr<RknnTensorChain>> RknnTensorChain::open(
+    const std::string&, const std::string&) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+
+std::span<const RknnTensorInfo> RknnTensorChain::inputs() const noexcept {
+    return {};
+}
+std::span<const RknnTensorInfo> RknnTensorChain::outputs() const noexcept {
+    return {};
+}
+Status RknnTensorChain::setInput(std::string_view, std::span<const float>) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+Status RknnTensorChain::run() {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+Result<std::span<const float>> RknnTensorChain::output(std::string_view) const {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时");
+}
+std::size_t RknnTensorChain::segmentsRun() const noexcept { return 0; }
+
+}  // namespace pano::platforms::rockchip
