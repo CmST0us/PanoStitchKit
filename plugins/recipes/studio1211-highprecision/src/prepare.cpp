@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/highprecision/prepare.hpp"
 
 #include <algorithm>
@@ -120,6 +121,7 @@ std::uint8_t areaRound(float value) {
 
 Result<platforms::host::ImageBuffer> downsamplePyramid(
     const platforms::host::ImageSpan& image) {
+    ProfileScope profile("hp.downsamplePyramid");
     if (Status ok = image.validate(); !ok) return std::move(ok).error();
     if (!isFourChannel8(image.descriptor)) {
         return makeError(domain::core, ErrorCode::unsupported,
@@ -179,6 +181,7 @@ Result<platforms::host::ImageBuffer> downsamplePyramid(
 Result<platforms::host::ImageBuffer> resizeArea(
     const platforms::host::ImageSpan& image, std::size_t width,
     std::size_t height) {
+    ProfileScope profile("hp.resizeArea");
     if (Status ok = image.validate(); !ok) return std::move(ok).error();
     if (!isFourChannel8(image.descriptor)) {
         return makeError(domain::core, ErrorCode::unsupported,
@@ -258,6 +261,7 @@ Result<platforms::host::ImageBuffer> resizeArea(
 }
 
 Result<PreparedImage> prepareImage(const platforms::host::ImageSpan& image) {
+    ProfileScope profile("hp.prepareImage");
     if (Status ok = image.validate(); !ok) return std::move(ok).error();
     // 两级下采样撑不起来时如实拒绝——补一个产品没有的单级路径会让输出
     // 与产品不同，而那不会报错。

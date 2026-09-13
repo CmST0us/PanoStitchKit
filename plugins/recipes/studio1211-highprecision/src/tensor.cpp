@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/highprecision/tensor.hpp"
 
 #include <cmath>
@@ -33,6 +34,7 @@ uint8x8_t unpackEight(const float* source) {
 
 Result<std::vector<float>> packTensor(const platforms::host::ImageSpan& image,
                                       bool alphaMask) {
+    ProfileScope profile("hp.packTensor");
     if (Status ok = image.validate(); !ok) return std::move(ok).error();
     if (!isFourChannel8(image.descriptor)) {
         return makeError(domain::core, ErrorCode::unsupported,
@@ -85,6 +87,7 @@ Result<std::vector<float>> packTensor(const platforms::host::ImageSpan& image,
 Result<platforms::host::ImageBuffer> unpackTensor(
     const std::vector<float>& tensor, std::size_t width, std::size_t height,
     ChannelOrder order) {
+    ProfileScope profile("hp.unpackTensor");
     if (order != ChannelOrder::bgra && order != ChannelOrder::rgba) {
         return makeError(domain::core, ErrorCode::unsupported,
                          "HighPrecision 的输出只支持 BGRA8 或 RGBA8");

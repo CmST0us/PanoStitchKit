@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/platforms/metal/render_pass.hpp"
 
 namespace pano::platforms::metal {
@@ -45,6 +46,7 @@ Status commitAndWait(const ObjcRuntime& runtime, void* commandBuffer,
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          std::string(label) + "：没有 command buffer");
     }
+    ProfileScope profile(label);
     runtime.send<void>(commandBuffer, "commit");
     runtime.send<void>(commandBuffer, "waitUntilCompleted");
     void* error = runtime.send<void*>(commandBuffer, "error");

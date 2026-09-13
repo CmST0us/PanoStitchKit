@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/platforms/apple/coreml.hpp"
 
 #import <CoreML/CoreML.h>
@@ -299,6 +300,8 @@ std::size_t CoreMlModel::predictionCount() const noexcept {
 
 Result<std::vector<std::vector<float>>> CoreMlModel::predict(
     std::span<const std::span<const float>> inputs) const {
+    ProfileScope total(state_->outputs.front().name);
+    ProfileScope inputProfile("coreml.inputs");
     if (inputs.size() != state_->inputs.size()) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "提交的输入路数与模型声明的不一致");
@@ -348,10 +351,14 @@ Result<std::vector<std::vector<float>>> CoreMlModel::predict(
                                                              error:&detail];
         if (provider == nil) return failure("建不出模型输入", detail);
 
+        inputProfile.finish();
+        ProfileScope predictionProfile("coreml.prediction");
         id<MLFeatureProvider> predicted =
             [state_->model predictionFromFeatures:provider error:&detail];
         if (predicted == nil) return failure("Core ML 预测失败", detail);
 
+        predictionProfile.finish();
+        ProfileScope outputProfile("coreml.outputs");
         std::vector<std::vector<float>> results;
         results.reserve(state_->outputs.size());
         for (const CoreMlTensor& tensor : state_->outputs) {
