@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "pano/core/half.hpp"
+#include "pano/platforms/rockchip/rknn_custom_ops.hpp"
 #include "pano/platforms/host/image_view.hpp"
 
 namespace pano::platforms::rockchip {
@@ -153,6 +154,18 @@ Result<std::unique_ptr<RknnInference>> RknnInference::create(
         return failure("init", code);
     }
     state->initialized = true;
+
+    // 自定义算子**无条件注册**，不看模型里有没有用到它。
+    //
+    // 这不是猜的：`provider.rockchip.grid_sample_custom_op` 顺带量了"在不含
+    // `cstGridSample` 的模型上注册会不会被拒"，板子上的答案是**接受**。所以这里
+    // 不需要先问模型用了哪些算子——而"按需注册"反而要引入一次类型名的匹配，
+    // 那一处写错的后果是 run 时才失败。
+    if (const auto status = registerGridSampleCustomOp(
+            static_cast<std::uint64_t>(state->handle));
+        !status) {
+        return status.error();
+    }
 
     // 三核优先；要不到就退到 AUTO。**退了要说出来**——单核片子上的性能差异
     // 看起来会像是模型变慢了，而不是像"这台机器只有一个核"。
