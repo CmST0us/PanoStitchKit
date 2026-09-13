@@ -62,6 +62,15 @@ Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
 Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
                       void* chroma, std::size_t width, std::size_t height);
 
+// Encode several independent surfaces in one submission and wait once.
+struct P010DecodeTarget {
+    void *rgba;
+    void *luma;
+    void *chroma;
+};
+Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> targets,
+                       std::size_t width, std::size_t height);
+
 // RGBA16Float → P010。
 Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
                               const Rgba16FloatSpan& input);

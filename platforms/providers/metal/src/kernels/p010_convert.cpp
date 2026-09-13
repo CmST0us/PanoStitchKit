@@ -212,6 +212,18 @@ Status prepareP010(MetalContext& context) {
 
 Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
                       void* chroma, std::size_t width, std::size_t height) {
+    const P010DecodeTarget target{rgba, luma, chroma};
+    return decodeP010Batch(context, std::span{&target, 1}, width, height);
+}
+
+Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> targets,
+                       std::size_t width, std::size_t height) {
+    if (targets.empty() || !width || !height)
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Empty P010 decode batch");
+    for (const auto &target : targets)
+        if (!target.rgba || !target.luma || !target.chroma)
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "Invalid P010 decode target");
     auto pipeline = context.computePipeline(kP010Decode);
     if (!pipeline) return std::move(pipeline).error();
     const ObjcRuntime& runtime = context.runtime();
@@ -221,16 +233,19 @@ Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
         return makeError(domain::platform, ErrorCode::ioError,
                          "无法创建 P010 解码的 command buffer");
     }
-    const std::array<void*, 3> textures{luma, chroma, rgba};
-    const auto& parameters = bt709LimitedParameters();
-    ComputeDispatch dispatch;
-    dispatch.pipeline = pipeline.value();
-    dispatch.textures = textures;
-    dispatch.constants = &parameters;
-    dispatch.constantsSize = sizeof(parameters);
-    dispatch.width = width;
-    dispatch.height = height;
-    if (Status ok = encodeCompute(runtime, command, dispatch); !ok) return ok;
+    for (const auto &target : targets) {
+        const std::array<void *, 3> textures{target.luma, target.chroma, target.rgba};
+        const auto &parameters = bt709LimitedParameters();
+        ComputeDispatch dispatch;
+        dispatch.pipeline = pipeline.value();
+        dispatch.textures = textures;
+        dispatch.constants = &parameters;
+        dispatch.constantsSize = sizeof(parameters);
+        dispatch.width = width;
+        dispatch.height = height;
+        if (Status ok = encodeCompute(runtime, command, dispatch); !ok)
+            return ok;
+    }
     return commitAndWait(runtime, command, "Metal P010 解码");
 }
 
