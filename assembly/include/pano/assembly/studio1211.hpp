@@ -32,6 +32,10 @@ inline constexpr const char* kStudio1211HostModel = "studio1211.host.model";
 inline constexpr const char* kStudio1211GpuKernels = "studio1211.gpu.kernels";
 inline constexpr const char* kStudio1211NpuModel = "studio1211.npu.model";
 inline constexpr const char* kStudio1211CoreMlModel = "studio1211.coreml.model";
+// 逐路光度补偿（`studio1211.compensate_pair`）。**每会话一个**：补偿的两条历史
+// 住在里面。高精度那条链用它；ordinary 那条链里同一件事在 `ai_compose` 内部做。
+inline constexpr const char* kStudio1211PairCompensation =
+    "studio1211.host.compensate_pair";
 
 // oq102（Osmo 360 II）的两路**几何角色是交换的**。
 //

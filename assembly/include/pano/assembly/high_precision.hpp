@@ -19,13 +19,16 @@
 // 全局旋转。**号是按图给的、绑定按号挂**，所以组合的时候必须换一套号；换号的地方
 // 只有这里一处，两个配方各自的号都没动。
 //
-// ## 这一版还没有的：逐列颜色补偿
+// ## 逐列颜色补偿在 warp 与 blend 之间
 //
-// 旧实现的高精度那条路在 warp 之后、blend 之前施加光度补偿
-// （`stitchWithCompensationParameters`），并把同一组增益交给 Cylinder。这条链现在
-// 走的是不带补偿的那一条（旧实现里对应 `stitch()`）。**这是一处已知的缺件，不是
-// 一个可以忽略的细节**：成片上它表现为接缝两侧的亮度不连续。记在
-// ROADMAP 的 P4，而不是留在代码里让人以后从行为上发现。
+// 旧实现的高精度那条路是 stepA → 分析 → 两路各自纠正 → stepB，并把同一次分析的
+// 七张表交给 Cylinder（`stitchWithCompensationParameters`）。这条链逐条对应：
+// warp → `studio1211.compensate_pair` → blend，七张表经
+// `CompensationTableExchange` 交给 Cylinder。
+//
+// 开关是 `Oq101GraphOptions::colorAdjust`，与 ordinary 那条链**同一个**开关：为假
+// 时补偿那一步不进图、绑定也不挂，柱面走不带 CPST 的那个变体。两个开关会让"合成
+// 做了补偿但柱面不认"或者反过来，而两种都不报错。
 
 #include <cstddef>
 #include <memory>
@@ -33,6 +36,7 @@
 #include <vector>
 
 #include "pano/assembly/machine.hpp"
+#include "pano/kit/session.hpp"
 #include "pano/recipes/studio1211/oq101_bindings.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
@@ -45,6 +49,8 @@ inline constexpr const char* kHighPrecisionModels = "highprecision.coreml.models
 // 组合链里那两步的 StageID。见抬头：**与配方里的号不同**。
 inline constexpr StageID kHighPrecisionWarpStage{20};
 inline constexpr StageID kHighPrecisionBlendStage{21};
+// 补偿那一步。**只在 `colorAdjust` 为真时进图**，见抬头。
+inline constexpr StageID kHighPrecisionCompensateStage{22};
 
 struct HighPrecisionAssets {
     // 含 NNBackbone / NNFlow / PostProcesser 三套包的目录
@@ -79,6 +85,23 @@ struct HighPrecisionAttachment {
     StageID stage;
     std::shared_ptr<StageBinding> binding;
 };
-std::vector<HighPrecisionAttachment> highPrecisionAttachments();
+// `exchange` 为空时这条链不做补偿：补偿那一步的绑定不挂，而 blend 直接接 warp。
+// **必须与图一致**（同一个 `colorAdjust`）：不一致时挂绑定或者第一帧会如实失败。
+std::vector<HighPrecisionAttachment> highPrecisionAttachments(
+    std::shared_ptr<recipes::studio1211::CompensationTableExchange> exchange =
+        nullptr);
+
+// 把补偿那一步的七张表交接口接到柱面的绑定资源上。
+//
+// 与 `attachOq101Compensation` 是同一件事的两条链版本：**每会话一个**的 provider
+// 要从会话自己的注册表里按名字取，而不是从机器的注册表——后者拿到的是计划编译用的
+// 那个样板实例，它的历史与这条流无关。
+// 会话里那份补偿交接口。绑定与柱面要拿到**同一个**对象，所以两处都从这里取。
+std::shared_ptr<recipes::studio1211::CompensationTableExchange>
+highPrecisionCompensationExchange(const PanoramaSession& session);
+
+Status attachHighPrecisionCompensation(
+    Machine& machine, BackendDeviceID device, const PanoramaSession& session,
+    recipes::studio1211::Oq101BindingResources& resources);
 
 }  // namespace pano::assembly

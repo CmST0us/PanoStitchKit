@@ -37,6 +37,7 @@ add_library(pano_recipe_studio1211 STATIC
     src/optical_flow.cpp
     src/oq101_configuration.cpp
     src/ai_compute.cpp
+    src/compensate_pair.cpp
     src/coreml_inference.cpp
     src/host_compute.cpp
     src/host_inference.cpp

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <utility>
 
+#include "pano/assembly/studio1211.hpp"
 #include "pano/recipes/highprecision/inference.hpp"
+#include "pano/recipes/studio1211/compensate_pair.hpp"
 
 namespace pano::assembly {
 namespace {
@@ -32,24 +34,60 @@ public:
     }
 };
 
-// blend 接 warp 的两张已对齐的图，顺序照抄。
+// 补偿接 warp 的两张已对齐的图。
 //
-// 遮罩不在这里：它们是 `[1,3,96,768]` 的张量，`ImageDescriptor` 表达不了，所以它们
-// 是 provider 的状态（见 `highprecision/inference.hpp` 的抬头）。这也正是图里
-// blend 要声明 `dependsOn = {warp}` 的原因——顺序约束不体现在数据流上。
-class BlendBinding : public StageBinding {
+// 它还要**声明本帧**：七张表的交接三步（`expect` → `publish` → `take`）里第一步
+// 在绑定，理由与 ordinary 那条链的 `AiComposeBinding` 完全一样——帧身份只有绑定
+// 手里的 `FrameSet` 知道，而 provider 只看得见面。
+class CompensateBinding : public StageBinding {
 public:
-    Result<StageInputs> bind(const FrameSet&,
+    explicit CompensateBinding(
+        std::shared_ptr<recipe::CompensationTableExchange> exchange)
+        : exchange_(std::move(exchange)) {}
+
+    Result<StageInputs> bind(const FrameSet& frames,
                              const StageOutputs& produced) override {
         const auto warped = produced.of(kHighPrecisionWarpStage);
         if (warped.size() != 2U) {
             return makeError(domain::runtime, ErrorCode::notReady,
                              "warp 还没有产出两张已对齐的图");
         }
+        if (exchange_ != nullptr) exchange_->expect(frames.id());
         StageInputs inputs;
         inputs.images = {warped[0], warped[1]};
         return inputs;
     }
+
+private:
+    std::shared_ptr<recipe::CompensationTableExchange> exchange_;
+};
+
+// blend 接上一步的两张图，顺序照抄。
+//
+// 遮罩不在这里：它们是 `[1,3,96,768]` 的张量，`ImageDescriptor` 表达不了，所以它们
+// 是 provider 的状态（见 `highprecision/inference.hpp` 的抬头）。这也正是图里
+// blend 要声明 `dependsOn = {warp}` 的原因——顺序约束不体现在数据流上。
+class BlendBinding : public StageBinding {
+public:
+    explicit BlendBinding(StageID upstream) : upstream_(upstream) {}
+
+    Result<StageInputs> bind(const FrameSet&,
+                             const StageOutputs& produced) override {
+        // 上一步是补偿（做补偿时）还是 warp（不做时）。**由构造时定**，与图里插了
+        // 哪几步是同一个事实的两侧。
+        const auto ready = produced.of(upstream_);
+        if (ready.size() != 2U) {
+            return makeError(domain::runtime, ErrorCode::notReady,
+                             "blend 的上一步还没有产出两张图")
+                .with("upstream", std::to_string(upstream_.value()));
+        }
+        StageInputs inputs;
+        inputs.images = {ready[0], ready[1]};
+        return inputs;
+    }
+
+private:
+    StageID upstream_;
 };
 
 }  // namespace
@@ -123,11 +161,34 @@ Result<StageGraph> buildHighPrecisionChainGraph(
     blend.stage = kHighPrecisionBlendStage;
     blend.dependsOn = {kHighPrecisionWarpStage};
 
+    // 补偿那一步在 warp 与 blend 之间，只在 `colorAdjust` 为真时进图。
+    // 输出描述与 warp 的相同（同一对图，逐路纠正之后）。
+    StageRequirement compensate;
+    if (options.colorAdjust) {
+        compensate.stage = kHighPrecisionCompensateStage;
+        compensate.name = "HighPrecision 逐路补偿";
+        compensate.capability = capabilities::computeProviding;
+        compensate.output = warp.output;
+        compensate.outputCount = 2;
+        ComputeRequest probe;
+        probe.kernel = recipe::kCompensatePairKernel;
+        probe.imageInputCount = 2;
+        probe.bufferInputCount = 0;
+        probe.parameterBytes = 0;
+        compensate.computeProbe = probe;
+        compensate.requiresAcceleration = options.requireAcceleration;
+        compensate.dependsOn = {kHighPrecisionWarpStage};
+        blend.dependsOn = {kHighPrecisionCompensateStage};
+    }
+
     // 插在 Cylinder **之前**：计划是线性的，顺序就是执行顺序。
     bool inserted = false;
     for (StageRequirement& stage : base.value().stages) {
         if (!inserted && stage.stage == recipe::kOq101CylinderStage) {
             combined.stages.push_back(std::move(warp));
+            if (options.colorAdjust) {
+                combined.stages.push_back(std::move(compensate));
+            }
             combined.stages.push_back(std::move(blend));
             inserted = true;
             // Cylinder 的上游因此是 blend。绑定那一侧由 `seamStage` 说同一件事。
@@ -142,9 +203,60 @@ Result<StageGraph> buildHighPrecisionChainGraph(
     return combined;
 }
 
-std::vector<HighPrecisionAttachment> highPrecisionAttachments() {
-    return {{kHighPrecisionWarpStage, std::make_shared<WarpBinding>()},
-            {kHighPrecisionBlendStage, std::make_shared<BlendBinding>()}};
+std::vector<HighPrecisionAttachment> highPrecisionAttachments(
+    std::shared_ptr<recipe::CompensationTableExchange> exchange) {
+    std::vector<HighPrecisionAttachment> entries;
+    entries.push_back({kHighPrecisionWarpStage, std::make_shared<WarpBinding>()});
+    if (exchange != nullptr) {
+        entries.push_back({kHighPrecisionCompensateStage,
+                           std::make_shared<CompensateBinding>(exchange)});
+    }
+    // blend 的上一步跟着补偿在不在走，见 `BlendBinding`。
+    entries.push_back(
+        {kHighPrecisionBlendStage,
+         std::make_shared<BlendBinding>(exchange != nullptr
+                                            ? kHighPrecisionCompensateStage
+                                            : kHighPrecisionWarpStage)});
+    return entries;
+}
+
+Status attachHighPrecisionCompensation(
+    Machine& machine, BackendDeviceID device, const PanoramaSession& session,
+    recipe::Oq101BindingResources& resources) {
+    auto provider = session.providers().acquireNamed<ComputeProviding>(
+        kStudio1211PairCompensation);
+    if (!provider) {
+        return std::move(provider).error().with("provider",
+                                                kStudio1211PairCompensation);
+    }
+    // 动态转换而不是静态：注册表交出来的是协议指针，而"它是不是配方那一个实现"
+    // 只有这里能问。转失败说明这个名字被别的实现占了——那时静静接一个空交接口
+    // 会让柱面那一步每帧都失败。
+    auto pair = std::dynamic_pointer_cast<recipe::Studio1211PairCompensation>(
+        provider.value());
+    if (pair == nullptr) {
+        return makeError(domain::runtime, ErrorCode::unsupported,
+                         "会话里那个补偿 provider 不是 studio1211 的实现")
+            .with("provider", kStudio1211PairCompensation);
+    }
+    auto uploader = machine.uploaderFor(device);
+    if (!uploader) return std::move(uploader).error();
+    resources.compensationExchange = pair->compensationTables();
+    resources.compensationUploader =
+        std::make_shared<const DomainUploader>(std::move(uploader).value());
+    // 两条来路互斥，与 `attachOq101Compensation` 同一条规矩。
+    resources.compensationTables.clear();
+    return success();
+}
+
+std::shared_ptr<recipe::CompensationTableExchange>
+highPrecisionCompensationExchange(const PanoramaSession& session) {
+    auto provider = session.providers().acquireNamed<ComputeProviding>(
+        kStudio1211PairCompensation);
+    if (!provider) return nullptr;
+    auto pair = std::dynamic_pointer_cast<recipe::Studio1211PairCompensation>(
+        provider.value());
+    return pair == nullptr ? nullptr : pair->compensationTables();
 }
 
 }  // namespace pano::assembly
