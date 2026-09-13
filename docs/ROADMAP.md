@@ -4437,12 +4437,16 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
        （`provider.rockchip.nnflow_chain`，产物 389 MB 不进仓库，路径由
        `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指进来，`verify-rk3588.sh` 在
        `~/nnflow-chain` 存在时自动带上）。
-     - **剩下的是 fp16。** Core ML 自己的 fp16 路（`.all`）对它的 fp32 路是
-       0.9990 / 0.9987，所以 0.986 不是底线。残差的位置量清了：到相关体查找之前每个
-       张量都 ≥ 0.99998，查找那一步把 0.4 px 的坐标误差放大成值上几倍均值的差，再经
-       六次递归累积。**两件试过没用的**也记下来：把那处灾难性相消精确改写
-       （`stabilize_nnflow.py`）在板子上一点没变；更宽的浮点型 RKNN 2.3.2 没有
-       （`tfloat32` 让工具链直接崩）。继续要在单算子的累加宽度上找杠杆。
+     - **剩下的是 fp16，而它没有杠杆。** Core ML 自己的 fp16 路（`.all`）对它的 fp32
+       路是 0.9990 / 0.9987，所以 0.986 不是底线。但残差**不在某一个算子上**：用 numpy
+       判定过，输入只舍到 fp16、注意力全用 float64 算，光流误差只有 0.026 px，而板子上
+       的 0.4 px 对应输入约 0.2% 的噪声——误差分布在整张图上，从最前面的注意力块就开始。
+       **六种改法逐条排除**（秩 5 的 CPU 加、fp16 溢出、SDPA 融合、三种 reshape 包装的
+       排列改写、精确改掉那处灾难性相消、注意力点积 K 维切分树形求和），另外两条路拿不到
+       （`float_dtype` 没有更宽的、`tfloat32` 崩；`op_target` 不收 MatMul）。逐条见
+       [behavior-baseline §4.6](validation/behavior-baseline.md) 第十、十一节。
+       **往下是调用方的取舍**：换更新的运行时，或者把数值敏感的那一段搬到主机上用
+       float32 算（链已经有主机那一跳，所以路是通的，代价是那一段不跑在 NPU 上）。
      - 产物从 412 MB 变成五段共 393 MB，最大一段 134 MB——`kMaxModelBytes` 那个
        256 MB 的上限不再挡路。
    * ~~**PostProcesser 的 warp 与 blend 由我们自己实现。**~~ —— **做完了，见 §7.8 二。**
