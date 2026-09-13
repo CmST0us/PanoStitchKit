@@ -99,7 +99,7 @@ set_target_properties(pano_recipe_studio1211_gles PROPERTIES
 # Metal 后端的配方 kernel。**单独一个目标**：RK3588 上把 Metal provider 链进
 # 配方是纯粹的死重量，而 Metal provider 本身在所有平台都能编译，所以这里用
 # 目标切分而不是 #ifdef。
-add_library(pano_recipe_studio1211_metal STATIC src/metal_compute.cpp)
+add_library(pano_recipe_studio1211_metal STATIC src/metal_compute.cpp src/metal_compensation.cpp)
 add_library(Pano::RecipeStudio1211Metal ALIAS pano_recipe_studio1211_metal)
 target_link_libraries(pano_recipe_studio1211_metal
     PUBLIC Pano::RecipeStudio1211 Pano::ProviderMetal)
@@ -311,4 +311,12 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_recipe_oq101_graph)
     set_tests_properties(recipe.studio1211.oq101_graph PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_metal_compensation tests/test_metal_compensation.cpp)
+    target_link_libraries(pano_test_metal_compensation PRIVATE Pano::RecipeStudio1211Metal)
+    set_target_properties(pano_test_metal_compensation PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.metal_compensation COMMAND pano_test_metal_compensation)
+    set_tests_properties(recipe.studio1211.metal_compensation PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
 endif()

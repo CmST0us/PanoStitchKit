@@ -52,3 +52,56 @@ Camera00/master"，而 oq102 的几何角色是交换的——用
 
 普通 AI 和高精度的支持范围见 [平台说明](platforms.md)。SDK 只提供本库自有的算法
 实现，公共 API 不暴露任何需要 DJI Studio 运行时的对照后端。
+
+## macOS 原生视频表面
+
+Metal 与 VideoToolbox 可用时，组合根同时登记主机工厂和
+`apple.videotoolbox.metal.decode` / `apple.videotoolbox.metal.encode`。
+CLI 会探测原生解码支持，并将图的 `decodeDomain` 与解码请求的 `outputDomain`
+一致设置为 `metal`；P010→RGBA 仍使用同一个显式转换算子。`hostP010` 是保留的
+入口形态名称，现在也允许 P010 位于 Metal 域，不能仅凭名称推断存储位置。
+
+SDK 调用方应从准备好的计划中读取编码 stage 的域，传给
+`VideoEncoderRequest::inputDomain`，不要固定为 `host`。输入帧的完成信号在编码前
+等待；原生表面及生产者租约持有到编码回调结束。解码帧由队列/调用方的租约保活，
+其生命期可以跨过 decoder 的 flush 和销毁。无法使用 Metal 时仍可选择原有主机路径。
+
+## 有界解码流水线
+
+macOS CLI 在原生 Metal 解码路径上默认启用有界预取；`--serial` 可切回串行路径做
+同设置对照。SDK 可在开好两路解码器、编码器并绑定 stage 后，首次提交前调用
+`PanoramaSession::enableDecodePipeline()`。其他后端仍保持原来的调度方式，若显式
+启用，需要先确认 provider 可从专属工作线程调用。
+
+流水线用独立线程读取压缩包，解码/配对由另一个线程独占；调用线程依次执行完整的
+拼接图和编码提交。VideoToolbox 编码继续异步完成。光流历史、warp→补偿→blend
+顺序与时间戳契约均由原来的串行执行器维护。
+
+待解码队列最多 4 个包，数据及配置字节合计不超过 32 MiB；已配对队列最多 2 对帧。
+原生编码端最多接受 16 帧尚未被调用方取出对应样本的输入，包含异步回调前的帧；
+接收口独立轮询回调结果以归还额度。此外还有输入线程待重试的包、工作中的包/帧，
+以及各 provider 自己的重排序窗口
+和配对器每路最多 8 个未配对观测。队列容量不是进程总内存上限；8K 租约仍受对应
+资源池预算约束。满载返回 `wouldBlock`，超大单包返回 `insufficientMemory`。
+
+启用后允许一个线程调用编码样本 `submit`，另一个线程调用输出接收口；其余配置
+冻结。调用 `finish`、`cancel` 或销毁前须结束输入线程。`transportClip` 的真实会话
+适配器自动遵循这个顺序，并串行访问同一 muxer 的音视频写口。自定义
+`ClipSessionPort` 默认不并发；只有明确实现 `supportsConcurrentInput()` 才使用
+并行搬运。EOF 时一边消费一边排空解码器，随后 join、排空编码器并封装；取消或
+析构会唤醒满队列上的等待者并回收工作线程。
+
+## Metal 颜色补偿
+
+macOS 上 `Studio1211Assets::gpuCompensation` 默认开启。补偿图像的裁剪/缩放、
+σ=1.5 模糊，以及高精度 warp 后两路逐像素颜色校正由 Metal 执行；统计归约、
+增益求解及两条跨帧历史继续在主机维护。`--cpu-compensation` 可在保留 Metal 拼接、
+Core ML、原生视频表面与有界流水线的同时，只关闭这项加速用于对照。
+
+这个版本保留 Core ML warp/blend 的主机图像边界，所以计划中的补偿资源域仍是
+`host`；后端报告会另外说明实际 Metal 图像计算。它尚未消除全部上传/回读。
+GPU 端使用有固定槽位的 shared buffer 缓存，提交完成后才读回，调用间互斥，
+返回图像拥有独立存储。主机输入映射直接用于分析，避免先复制整对输入。
+
+Metal 编译禁用快速数学，用显式 fma、half 量化和整数舍入复现主机数值路径。
+没有用另一个近似高斯替代原模糊，也没有改动补偿历史或七张柱面补偿表的交接。

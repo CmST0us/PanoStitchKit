@@ -210,6 +210,30 @@ Status prepareP010(MetalContext& context) {
     return success();
 }
 
+Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
+                      void* chroma, std::size_t width, std::size_t height) {
+    auto pipeline = context.computePipeline(kP010Decode);
+    if (!pipeline) return std::move(pipeline).error();
+    const ObjcRuntime& runtime = context.runtime();
+    AutoreleasePool pool(runtime);
+    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    if (command == nullptr) {
+        return makeError(domain::platform, ErrorCode::ioError,
+                         "无法创建 P010 解码的 command buffer");
+    }
+    const std::array<void*, 3> textures{luma, chroma, rgba};
+    const auto& parameters = bt709LimitedParameters();
+    ComputeDispatch dispatch;
+    dispatch.pipeline = pipeline.value();
+    dispatch.textures = textures;
+    dispatch.constants = &parameters;
+    dispatch.constantsSize = sizeof(parameters);
+    dispatch.width = width;
+    dispatch.height = height;
+    if (Status ok = encodeCompute(runtime, command, dispatch); !ok) return ok;
+    return commitAndWait(runtime, command, "Metal P010 解码");
+}
+
 Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
                                      MetalResourceCache& cache,
                                      const ConstP010Image& input) {
@@ -217,7 +241,6 @@ Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
     auto pipeline = context.computePipeline(kP010Decode);
     if (!pipeline) return std::move(pipeline).error();
 
-    const std::size_t rowBytes = std::size_t(input.width) * sizeof(std::uint16_t);
     auto luma = cache.uploadTexture("p010.luma", input.width, input.height,
                                     kPixelFormatR16Unorm, input.luma.data.data(),
                                     input.luma.rowStrideBytes);
@@ -228,7 +251,6 @@ Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
         "p010.chroma", input.width / 2U, input.height / 2U, kPixelFormatRg16Unorm,
         input.chroma.data.data(), input.chroma.rowStrideBytes);
     if (!chroma) return std::move(chroma).error();
-    (void)rowBytes;
 
     TextureDescriptor target;
     target.width = input.width;
@@ -239,27 +261,11 @@ Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
     auto rgba = cache.texture("p010.rgba", target);
     if (!rgba) return std::move(rgba).error();
 
-    const ObjcRuntime& runtime = context.runtime();
-    AutoreleasePool pool(runtime);
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
-    if (command == nullptr) {
-        return makeError(domain::platform, ErrorCode::ioError,
-                         "无法创建 P010 解码的 command buffer");
-    }
-    const std::array<void*, 3> textures{luma.value(), chroma.value(),
-                                        rgba.value()};
-    const Bt709LimitedParameters& parameters = bt709LimitedParameters();
-    ComputeDispatch dispatch;
-    dispatch.pipeline = pipeline.value();
-    dispatch.textures = textures;
-    dispatch.constants = &parameters;
-    dispatch.constantsSize = sizeof(parameters);
-    dispatch.width = input.width;
-    dispatch.height = input.height;
-    if (Status ok = encodeCompute(runtime, command, dispatch); !ok) return std::move(ok).error();
-    if (Status ok = commitAndWait(runtime, command, "Metal P010 解码"); !ok) {
+    if (Status ok = decodeP010Into(context, rgba.value(), luma.value(), chroma.value(),
+                                  input.width, input.height); !ok) {
         return std::move(ok).error();
     }
+    const ObjcRuntime& runtime = context.runtime();
 
     auto allocated = Rgba16FloatBuffer::allocate(input.width, input.height);
     if (!allocated) return std::move(allocated).error();

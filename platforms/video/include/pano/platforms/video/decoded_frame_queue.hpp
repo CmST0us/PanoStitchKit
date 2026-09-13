@@ -23,7 +23,7 @@
 
 namespace pano::platforms::video {
 
-// 一帧解码输出：**要么**落在主机内存里，**要么**是一块原生 DMA-BUF。
+// 一帧解码输出：主机 P010、原生 DMA-BUF 或已经持有资源租约的 ImageSurface。
 //
 // 两个载荷在同一个类型里，而不是两个队列——因为队列里那套东西（深度、背压、
 // formatChanged 的时机、flush 之后重新宣告格式）**与载荷无关**。各写一份的结果
@@ -32,7 +32,7 @@ namespace pano::platforms::video {
 //
 // 也**不**模板化：模板会让"这一帧是主机的还是总线上的"从类型上消失，而那件事
 // 恰恰要看得见——两者的所有权、可映射性、以及能不能被 GPU 直接采都不同。
-// 两个字段恰有其一非空，队列在收下时就检查。
+// 三个载荷恰有其一有效，队列在收下时检查载荷类型和域。
 //
 // DMA-BUF 不是某一家硬件的概念：它属于**总线**（见 `dmabuf/resource_pool.hpp`
 // 的抬头），V4L2 与 VAAPI 出来的帧是同一形状。所以它在这一层，不在 Rockchip 那层。
@@ -41,6 +41,7 @@ struct QueuedDecodedFrame {
     MediaTime duration;
     std::shared_ptr<P010Buffer> host;
     std::shared_ptr<interop::dmabuf::Image> native;
+    ImageSurface surface;
 };
 
 // 旧名字。调用方不必改。
@@ -51,6 +52,7 @@ ImageDescriptor p010Descriptor(std::uint32_t width, std::uint32_t height);
 
 class DecodedFrameQueue {
 public:
+    explicit DecodedFrameQueue(ResourceDomainID domain) : surfaceDomain_(domain) {}
     // pool 必须活到本对象之后。只收主机帧的队列。
     explicit DecodedFrameQueue(
         std::shared_ptr<platforms::host::HostResourcePool> pool)
@@ -104,6 +106,7 @@ private:
     ImageDescriptor announced_;
     bool finished_ = false;
     std::size_t rejected_ = 0;
+    ResourceDomainID surfaceDomain_;
 };
 
 }  // namespace pano::platforms::video

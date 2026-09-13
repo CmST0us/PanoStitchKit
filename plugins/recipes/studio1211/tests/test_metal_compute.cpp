@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "pano/platforms/host/p010_bt709.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/platforms/metal/kernels/p010_convert.hpp"
@@ -295,6 +296,7 @@ Result<BufferSurface> makeMesh(MetalResourcePool& pool,
 // 这一段真的比过几次。深层嵌套的守卫里任何一条失败都会让下面那些断言整段
 // 不执行，而"一条都没跑"看起来与"全绿"一模一样。
 int p010Comparisons = 0;
+int decodeComparisons = 0;
 
 void comparePlanes(const MappedImageView& view,
                    const pano::P010Buffer& expected) {
@@ -1121,6 +1123,62 @@ int main() {
                                         if (view && expected) {
                                             comparePlanes(*view.value(),
                                                           expected.value());
+                                            auto oracle = Rgba16FloatBuffer::allocate(kOutWidth, kOutHeight);
+                                            check(oracle.hasValue(), "decode oracle allocation");
+                                            if (oracle) {
+                                                check(platforms::host::convertP010ToRgba16Float(
+                                                    expected.value().view(),
+                                                    {oracle.value().half_bits, kOutWidth, kOutHeight,
+                                                     oracle.value().rowStride}).operator bool(),
+                                                    "CPU decode oracle");
+                                                ComputeRequest decode;
+                                                decode.kernel = kP010DecodeKernel;
+                                                decode.imageInputCount = 2;
+                                                decode.outputCount = 2;
+                                                decode.parameterBytes = sizeof(P010DecodeKernelParameters);
+                                                decode.output = rgba;
+                                                P010DecodeKernelParameters dimensions;
+                                                dimensions.width = kOutWidth;
+                                                dimensions.height = kOutHeight;
+                                                std::vector<WritableLease> decodedTargets;
+                                                for (int eye = 0; eye < 2; ++eye) {
+                                                    auto allocated = metalPool.value()->acquireImage(rgba);
+                                                    check(allocated.hasValue(), "decode target allocation");
+                                                    if (allocated) decodedTargets.push_back(std::move(allocated).value());
+                                                }
+                                                const std::vector<ImageSurface> pair{result, result};
+                                                auto decoded = metal.submit(decode, pair, {}, asBytes(dimensions), decodedTargets);
+                                                check(decoded.hasValue() && decoded.value().size() == 2, "decode both eyes");
+                                                if (decoded) for (const auto& eye : decoded.value()) {
+                                                    auto landingRgba = hostPool->acquireImage(rgba);
+                                                    if (!landingRgba) { check(false, "decode landing allocation"); continue; }
+                                                    auto readback = metalAccess.copyToHost(ImageSurface{rgba, eye}, rgba,
+                                                                                          std::move(landingRgba).value());
+                                                    check(readback.hasValue(), "decode readback");
+                                                    if (!readback) continue;
+                                                    auto mapped = hostAccess->mapRead(ImageSurface{rgba, std::move(readback).value()});
+                                                    check(mapped.hasValue(), "decode map");
+                                                    if (!mapped) continue;
+                                                    auto plane = mapped.value()->plane(0);
+                                                    check(plane.hasValue(), "decode plane");
+                                                    if (!plane) continue;
+                                                    for (std::size_t y = 0; y < kOutHeight; ++y) {
+                                                        check(std::memcmp(plane.value().data + y * plane.value().rowStride,
+                                                              oracle.value().half_bits.data() + y * kOutWidth * 4,
+                                                              sourceRowBytes) == 0, "GPU decode equals CPU oracle");
+                                                    }
+                                                    ++decodeComparisons;
+                                                }
+                                                decodedTargets.clear();
+                                                for (int eye = 0; eye < 2; ++eye) {
+                                                    auto allocated = metalPool.value()->acquireImage(rgba);
+                                                    check(allocated.hasValue(), "invalid decode target allocation");
+                                                    if (allocated) decodedTargets.push_back(std::move(allocated).value());
+                                                }
+                                                dimensions.width += 2;
+                                                auto rejected = metal.submit(decode, pair, {}, asBytes(dimensions), decodedTargets);
+                                                check(!rejected, "decode rejects inconsistent dimensions");
+                                            }
                                         }
                                     }
                                 }
@@ -1183,6 +1241,7 @@ int main() {
         }
     }
 
+    check(decodeComparisons == 2, "both decoded eyes compared with CPU oracle");
     check(p010Comparisons == 1, "P010：逐位对照真的跑过一次");
 
     if (failures != 0) {

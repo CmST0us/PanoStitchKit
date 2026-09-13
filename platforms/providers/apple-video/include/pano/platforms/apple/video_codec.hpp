@@ -20,6 +20,7 @@
 // 配置，并且不报错。
 
 #include <cstddef>
+#include <functional>
 #include <deque>
 #include <memory>
 #include <vector>
@@ -32,6 +33,10 @@
 #include "pano/platforms/video/decoded_frame_queue.hpp"
 
 namespace pano::platforms::apple {
+using NativeImageImporter = std::function<Result<ImageSurface>(const DecodedFrame&)>;
+// Aliasing owner: get() is a CVPixelBuffer; owner also pins its input image lease.
+using NativeImageExporter = std::function<Result<std::shared_ptr<void>>(const ImageSurface&)>;
+
 
 class AppleVideoDecoding : public VideoDecoding {
 public:
@@ -40,6 +45,8 @@ public:
         const HevcDecoderConfig& config,
         std::shared_ptr<platforms::host::HostResourcePool> pool);
 
+    static Result<std::unique_ptr<AppleVideoDecoding>> createNative(
+        const HevcDecoderConfig&, ResourceDomainID, NativeImageImporter);
     Result<SubmitOutcome> submit(EncodedSample sample) override;
     Result<ReceiveOutcome> receive(DecodedPicture* output) override;
     Status drain() override;
@@ -53,6 +60,11 @@ private:
                        std::shared_ptr<platforms::host::HostResourcePool> pool)
         : decoder_(std::move(decoder)), queue_(std::move(pool)) {}
 
+    AppleVideoDecoding(std::unique_ptr<HevcDecoder> decoder, ResourceDomainID domain,
+                       NativeImageImporter importer)
+        : decoder_(std::move(decoder)), queue_(domain), importer_(std::move(importer)) {}
+    Status enqueue(std::vector<DecodedFrame>);
+    NativeImageImporter importer_;
     std::unique_ptr<HevcDecoder> decoder_;
     platforms::video::DecodedFrameQueue queue_;
     bool draining_ = false;
@@ -60,6 +72,8 @@ private:
 
 class AppleVideoDecoderFactory : public VideoDecoderFactory {
 public:
+    AppleVideoDecoderFactory(ResourceDomainID domain, NativeImageImporter importer)
+        : domain_(domain), importer_(std::move(importer)) {}
     explicit AppleVideoDecoderFactory(
         std::shared_ptr<platforms::host::HostResourcePool> pool)
         : pool_(std::move(pool)) {}
@@ -70,6 +84,8 @@ public:
 
 private:
     std::shared_ptr<platforms::host::HostResourcePool> pool_;
+    ResourceDomainID domain_ = domains::host;
+    NativeImageImporter importer_;
 };
 
 class AppleVideoEncoding : public VideoEncoding {
@@ -78,7 +94,7 @@ public:
     // 哪个域、能不能直接映射"是访问器回答的问题，不是编码器的。
     static Result<std::unique_ptr<AppleVideoEncoding>> create(
         const HevcEncoderConfig& config, std::shared_ptr<ResourceAccess> access,
-        ResourceDomainID domain);
+        ResourceDomainID domain, NativeImageExporter exporter = {});
 
     Result<SubmitOutcome> submit(TimedPicture frame) override;
     Result<ReceiveOutcome> receive(EncodedSample* output) override;
@@ -90,22 +106,28 @@ public:
 private:
     AppleVideoEncoding(std::unique_ptr<HevcEncoder> encoder,
                        std::shared_ptr<ResourceAccess> access,
-                       ResourceDomainID domain, ImageDescriptor input)
+                       ResourceDomainID domain, ImageDescriptor input, NativeImageExporter exporter)
         : encoder_(std::move(encoder)),
           access_(std::move(access)),
           domain_(domain),
-          input_(input) {}
+          input_(input), exporter_(std::move(exporter)) {}
 
     std::unique_ptr<HevcEncoder> encoder_;
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
     ImageDescriptor input_;
+    NativeImageExporter exporter_;
     std::deque<containers::hevc::Sample> ready_;
+    // Accepted native frames whose encoded samples have not been consumed yet.
+    // Includes asynchronous VT work, not only the local completed-sample queue.
+    std::size_t nativePending_ = 0;
     bool draining_ = false;
 };
 
 class AppleVideoEncoderFactory : public VideoEncoderFactory {
 public:
+    AppleVideoEncoderFactory(ResourceDomainID domain, NativeImageExporter exporter)
+        : domain_(domain), exporter_(std::move(exporter)) {}
     AppleVideoEncoderFactory(std::shared_ptr<ResourceAccess> access,
                              ResourceDomainID domain)
         : access_(std::move(access)), domain_(domain) {}
@@ -117,6 +139,7 @@ public:
 private:
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
+    NativeImageExporter exporter_;
 };
 
 }  // namespace pano::platforms::apple

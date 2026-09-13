@@ -34,6 +34,8 @@ struct ComputeDispatch {
     // 派发的元素数（不是线程组数）。
     std::size_t width = 0;
     std::size_t height = 0;
+    // Device buffers start at buffer(1); buffer(0) remains the constants slot.
+    std::span<void* const> buffers;
 };
 
 // 把一次 dispatch 编进给定的 command buffer。**不提交**——调用方可能要在同一个

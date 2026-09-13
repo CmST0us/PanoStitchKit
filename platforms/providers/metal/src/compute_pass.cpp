@@ -31,6 +31,11 @@ Status encodeCompute(const ObjcRuntime& runtime, void* commandBuffer,
                            dispatch.constantsSize, std::size_t(0));
     }
 
+    for (std::size_t i = 0; i < dispatch.buffers.size(); ++i) {
+        runtime.send<void>(encoder, "setBuffer:offset:atIndex:", dispatch.buffers[i],
+                           std::size_t(0), i + 1U);
+    }
+
     // 线程组：宽取执行宽度，高取剩下的商。写死 8×8 在执行宽度 32 的设备上只用
     // 四分之一的 SIMD 通道——不报错，只是慢。
     const auto maximum =

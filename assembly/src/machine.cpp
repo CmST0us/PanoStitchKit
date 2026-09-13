@@ -23,6 +23,7 @@
 
 #if defined(__APPLE__)
 #include "pano/platforms/apple/video_codec.hpp"
+#include "apple_video_bridge.hpp"
 #include "pano/platforms/metal/kernels/cylinder.hpp"
 #include "pano/platforms/metal/kernels/p010_convert.hpp"
 #include "pano/platforms/metal/kernels/pano_rect.hpp"
@@ -346,6 +347,12 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
         (void)state->registry.add<VideoEncoderFactory>(
             "apple.videotoolbox.encode", kHostDevice, encoderFactory);
         state->note("codec.videotoolbox", true, "VideoToolbox");
+        if (state->gpuHandles && state->gpuHandles->usingMetal) {
+            auto native = registerAppleMetalVideo(state->gpuHandles->metal,
+                state->gpuHandles->metalPool, state->registry, kGpuDevice);
+            state->note("codec.videotoolbox.metal", bool(native),
+                native ? "CVPixelBuffer shared Metal planes" : native.error().message());
+        }
 #else
         if (!platforms::rockchip::mppAvailable()) {
             state->note("codec.mpp", false, "这台机器上没有 MPP");

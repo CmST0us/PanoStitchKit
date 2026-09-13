@@ -120,9 +120,9 @@ enum class Oq101EncodeInput : std::uint8_t {
 
 // 转码那条图的**入口**形态。
 //
-// `hostP010`：解码器把帧交到主机域（P010），图里因此有一步
-// `studio1211.p010_decode` 把它转成 RGBA16Float。那是**功能基线**——任何机器上
-// 都能跑，不需要 DMA-BUF。
+// `hostP010` 是保留的 P010 入口名称：图里有显式的 `studio1211.p010_decode`
+// 转成 RGBA16Float。存储位置由 decodeDomain 声明，可以是 host，也可以是
+// VideoToolbox 原生共享的 metal 域；二者使用相同的颜色转换数值。
 //
 // `nativeDmaBuf`：解码器把帧交到 DMA-BUF 域（RK3588 上是 AFBC 10 bit），PanoRect
 // 直接把它绑成外部纹理采样，图里**没有** P010 转换那一步。

@@ -1,4 +1,5 @@
 #include "pano/platforms/metal/resource_pool.hpp"
+#include <algorithm>
 
 #include <utility>
 #include <vector>
@@ -141,6 +142,7 @@ Result<std::shared_ptr<MetalResourcePool>> MetalResourcePool::create(
 MetalResourcePool::~MetalResourcePool() {
     std::lock_guard<std::mutex> guard(mutex_);
     for (auto& entry : blocks_) {
+        if (entry.second.externalOwner) continue;
         for (void* object : entry.second.objects) {
             if (object != nullptr) runtime_->send<void>(object, "release");
         }
@@ -293,6 +295,12 @@ Result<WritableLease> MetalResourcePool::acquireImage(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "图像描述非法，不能分配");
     }
+    if (p010Allocator_ && descriptor.channels == ChannelOrder::yuv420SemiPlanar &&
+        descriptor.sample == SampleType::unorm16 && descriptor.bitsPerSample == 10) {
+        auto external = p010Allocator_(descriptor);
+        if (!external) return std::move(external).error();
+        return adoptImage(descriptor, std::move(external).value());
+    }
     auto planes = planesFor(descriptor,
                             kTextureUsageShaderRead | kTextureUsageShaderWrite |
                                 kTextureUsageRenderTarget,
@@ -303,6 +311,57 @@ Result<WritableLease> MetalResourcePool::acquireImage(
                                    kTextureAccess);
     if (!resource) return std::move(resource).error();
     return WritableLease{resource.value(), shared_from_this()};
+}
+
+Result<WritableLease> MetalResourcePool::adoptImage(
+    const ImageDescriptor& descriptor, ExternalTextures external) {
+    if (!descriptor.valid() || !external.owner || external.type.empty()) {
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid external Metal image");
+    }
+    auto planes = planesFor(descriptor, kTextureUsageShaderRead | kTextureUsageShaderWrite |
+                            kTextureUsageRenderTarget, kStorageModeShared);
+    if (!planes) return std::move(planes).error();
+    for (std::size_t i = 0; i < planes.value().size(); ++i) {
+        void* texture = external.textures[i];
+        const auto& expected = planes.value()[i];
+        if (!texture || runtime_->send<void*>(texture, "device") != device_ ||
+            runtime_->send<std::size_t>(texture, "width") != expected.width ||
+            runtime_->send<std::size_t>(texture, "height") != expected.height ||
+            runtime_->send<std::size_t>(texture, "pixelFormat") != expected.pixelFormat) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface, "External Metal planes mismatch");
+        }
+    }
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!alive_) return makeError(domain::platform, ErrorCode::deviceLost, "Metal device lost");
+    Block block;
+    block.objects = external.textures;
+    block.externalOwner = std::move(external.owner);
+    block.externalType = std::move(external.type);
+    block.isTexture = true;
+    block.planeCount = planes.value().size();
+    for (std::size_t i = 0; i < block.planeCount; ++i) block.textures[i] = planes.value()[i];
+    block.byteSize = std::max(bytesFor(descriptor), external.backingBytes);
+    block.generation = 1;
+    block.inUse = true;
+    const auto id = nextAllocation_++;
+    ResourceDescriptor resource;
+    resource.domain = kMetalDomain;
+    resource.allocation = AllocationID{id};
+    resource.generation = 1;
+    resource.sizeInBytes = block.byteSize;
+    resource.access = kTextureAccess;
+    blocks_.emplace(id, std::move(block));
+    return WritableLease{resource, shared_from_this()};
+}
+
+Result<std::shared_ptr<void>> MetalResourcePool::externalOwnerFor(
+    const ResourceDescriptor& resource, const std::string& type) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto* block = find(resource);
+    if (!block || !block->externalOwner || block->externalType != type) {
+        return makeError(domain::platform, ErrorCode::incompatibleSurface, "Not a matching external Metal image");
+    }
+    return block->externalOwner;
 }
 
 Result<WritableLease> MetalResourcePool::acquireBuffer(
@@ -403,6 +462,8 @@ void MetalResourcePool::onLeaseReleased(
     if (found == blocks_.end()) return;
     // 设备丢失后的隔离由 `ResourceLease::State::~State()` 的 alive() 守卫
     // 负责，这里不重复一遍——重复的那一份会是死代码。
+    if (found->second.generation != descriptor.generation) return;
+    if (found->second.externalOwner) { blocks_.erase(found); return; }
     found->second.inUse = false;
 }
 

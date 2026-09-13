@@ -76,6 +76,18 @@ public:
                     DeviceServicesSet services, ExecutionPlan plan,
                     ProviderRegistry registry);
 
+    ~PanoramaSession();
+
+    // 在开好编解码器、绑定 stage 后启用。解码/配对独占一个工作线程，
+    // 拼接与跨帧状态仍由调用线程顺序执行。固定上限：4 个压缩包（32 MiB）、
+    // 2 对已解码帧，另加工作中的一个包及 provider 自身的重排序窗口。
+    // 必须在首次提交之前调用；并发调用范围见下方说明。
+    Status enableDecodePipeline();
+    bool decodePipelineEnabled() const noexcept { return pipeline_ != nullptr; }
+    // 启用后允许一个输入线程调用 submit(camera, sample)，与一个输出线程
+    // 调用 tryReceive/tryReceiveSample 并行。finish/cancel/析构前须停止输入线程。
+
+
     // 绑定一个 stage。**每个 stage 都必须绑定，否则 tryReceive 会失败。**
     //
     // 会话不替调用方猜绑定：`tryReceive()` 曾经在没有任何绑定的情况下返回一张
@@ -167,6 +179,8 @@ public:
     const ProviderRegistry& providers() const noexcept { return registry_; }
 
 private:
+    struct DecodePipeline;
+    std::unique_ptr<DecodePipeline> pipeline_;
     FrameJoiner joiner_;
     SessionCoordinator coordinator_;
     DeviceServicesSet services_;
@@ -177,6 +191,7 @@ private:
     StageExecutor executor_;
     // 计划是不是从解码开始。构造时定下，之后不变。
     bool decodes_ = false;
+    bool inputStarted_ = false;
     // 计划里那个解码 stage 选中的 provider 名。按名字取工厂，理由同执行器。
     std::string decoderProvider_;
     // 每路相机一个解码器。
@@ -218,6 +233,8 @@ private:
     // 把某一路解码器已经解出来的帧全部喂进配对器。`submit(camera, sample)` 与
     // `finish()` 都用它——后者在 drain 之后用，否则最后几帧永远出不来。
     Status pumpDecoder(CameraID camera);
+    Status decodeSample(CameraID camera, EncodedSample sample);
+    Status acceptObservation(CameraObservation observation);
 };
 
 // 已解析并冻结的计划。它已经完成能力协商与预算预留，因此创建会话不会

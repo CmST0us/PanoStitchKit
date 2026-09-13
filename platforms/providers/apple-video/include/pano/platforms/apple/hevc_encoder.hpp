@@ -66,6 +66,11 @@ public:
                   MediaTime duration,
                   std::vector<containers::hevc::Sample>& completed);
 
+    // The alias points to a CVPixelBuffer and pins all producer resources until
+    // the encode callback completes (including dropped/error callbacks).
+    Status encodeNative(std::shared_ptr<void> frame, MediaTime presentationTime,
+                        MediaTime duration, std::vector<containers::hevc::Sample>& completed);
+
     Status drain(std::vector<containers::hevc::Sample>& completed);
     Status finish(std::vector<containers::hevc::Sample>& completed);
 

@@ -9,8 +9,7 @@
 // 不同的地方也说清楚：
 //
 //   输出种类   MPP 能交出原生 DMA-BUF（NV15 / AFBC），这里交出的是 CVPixelBuffer。
-//              **本次只迁 host P010 那一路**——原生那一路要跟 Metal 的 P010 互操作
-//              一起迁，它还没搬。这不是遗漏，是切片边界。
+//              默认输出 host P010；retainNative 保留 CVPixelBuffer，供组合根导入 Metal。
 //   颜色附件   VideoToolbox 解出来的 buffer 在某些 macOS / 码流 VUI 组合下附件不
 //              完整。旧实现用已经 fail-closed 校验过的 decoder config 补齐，
 //              这里照搬——否则"缺标签"会被下游静默当成 BT.709。
@@ -37,6 +36,7 @@ struct HevcDecoderConfig {
     ColorSpec color;
     // 为 false 时允许软件解码器。产品路径应保持 true。
     bool requireHardware = true;
+    bool retainNative = false;
 };
 
 // 配置是否可解。**不碰 VideoToolbox**，因此在非 Apple 机器上也能跑——"这份参数集
@@ -47,6 +47,8 @@ struct DecodedFrame {
     MediaTime presentationTime;
     MediaTime duration;
     std::shared_ptr<P010Buffer> host;
+    std::shared_ptr<void> native;
+    ImageDescriptor descriptor;
 };
 
 // 这台机器上有没有 VideoToolbox。

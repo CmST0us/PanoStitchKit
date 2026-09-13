@@ -14,17 +14,15 @@ namespace {
 constexpr std::size_t kMaxPendingSamples = 16;
 
 // 把请求翻译成解码器配置。**不认识的 codec 如实拒绝**，不去猜。
-Result<HevcDecoderConfig> decoderConfigFor(const VideoDecoderRequest& request) {
+Result<HevcDecoderConfig> decoderConfigFor(const VideoDecoderRequest& request, ResourceDomainID domain) {
     if (request.codec != "hevc") {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "这个 provider 只解 HEVC：" + request.codec);
     }
-    // 这一版只出主机 P010。CVPixelBuffer 的原生那一路要与 Metal 的 P010 互操作
-    // 一起做——**不要**因为调用方要别的域就悄悄给主机域，那会让计划里记的域与
-    // 实际不符，跨域的边随之算错。
-    if (request.outputDomain.valid() && request.outputDomain != domains::host) {
+    // The factory domain must agree with the frozen execution plan.
+    if (request.outputDomain.valid() && request.outputDomain != domain) {
         return makeError(domain::platform, ErrorCode::unsupported,
-                         "这一版只把帧解到主机域")
+                         "解码请求的输出域与工厂不匹配")
             .with("requested", std::string{request.outputDomain.name()});
     }
     auto record =
@@ -42,6 +40,7 @@ Result<HevcDecoderConfig> decoderConfigFor(const VideoDecoderRequest& request) {
     config.color.matrix = ColorSpec::Matrix::bt2020Ncl;
     config.color.range = ColorSpec::Range::limited;
     config.requireHardware = true;
+    config.retainNative = domain != domains::host;
     // 参数集能解析不等于能解码：4:2:0 Main10 之外的东西要在这里就被拒绝，
     // 而不是等到第一帧。这层校验是纯函数，非 Apple 机器上也给同样的答案。
     if (Status ok = validateDecoderConfig(config); !ok) {
@@ -111,10 +110,43 @@ Result<std::unique_ptr<AppleVideoDecoding>> AppleVideoDecoding::create(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "解码器需要一个资源池来安置输出帧");
     }
+    if (config.retainNative) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Native decode requires createNative and an image importer");
+    }
     auto decoder = HevcDecoder::create(config);
     if (!decoder) return std::move(decoder).error();
     return std::unique_ptr<AppleVideoDecoding>{
         new AppleVideoDecoding{std::move(decoder).value(), std::move(pool)}};
+}
+
+Result<std::unique_ptr<AppleVideoDecoding>> AppleVideoDecoding::createNative(
+    const HevcDecoderConfig& config, ResourceDomainID domain, NativeImageImporter importer) {
+    if (!domain.valid() || domain == domains::host || !importer || !config.retainNative) {
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Native decode requires an importer and domain");
+    }
+    auto decoder = HevcDecoder::create(config);
+    if (!decoder) return std::move(decoder).error();
+    return std::unique_ptr<AppleVideoDecoding>{new AppleVideoDecoding{
+        std::move(decoder).value(), domain, std::move(importer)}};
+}
+
+Status AppleVideoDecoding::enqueue(std::vector<DecodedFrame> frames) {
+    if (!importer_) { queue_.push(toHostFrames(std::move(frames))); return success(); }
+    std::vector<platforms::video::QueuedDecodedFrame> converted;
+    for (const auto& frame : frames) {
+        auto image = importer_(frame);
+        if (!image) return std::move(image).error();
+        platforms::video::QueuedDecodedFrame item;
+        item.presentationTime = frame.presentationTime;
+        item.duration = frame.duration;
+        item.surface = std::move(image).value();
+        converted.push_back(std::move(item));
+    }
+    const auto rejectedBefore = queue_.rejectedCount();
+    queue_.push(std::move(converted));
+    if (queue_.rejectedCount() != rejectedBefore) return makeError(domain::platform, ErrorCode::incompatibleSurface, "Native decoder queue rejected an image");
+    return success();
 }
 
 Result<SubmitOutcome> AppleVideoDecoding::submit(EncodedSample sample) {
@@ -133,7 +165,7 @@ Result<SubmitOutcome> AppleVideoDecoding::submit(EncodedSample sample) {
         !ok) {
         return std::move(ok).error();
     }
-    queue_.push(toHostFrames(std::move(completed)));
+    if (Status ok = enqueue(std::move(completed)); !ok) return std::move(ok).error();
     return SubmitOutcome::accepted;
 }
 
@@ -146,7 +178,7 @@ Status AppleVideoDecoding::drain() {
     draining_ = true;
     std::vector<DecodedFrame> completed;
     if (Status ok = decoder_->finish(completed); !ok) return ok;
-    queue_.push(toHostFrames(std::move(completed)));
+    if (Status ok = enqueue(std::move(completed)); !ok) return std::move(ok).error();
     queue_.markFinished();
     return success();
 }
@@ -163,22 +195,23 @@ Result<ImageDescriptor> AppleVideoDecoding::currentFormat() const {
 
 bool AppleVideoDecoderFactory::supports(
     const VideoDecoderRequest& request) const {
-    return decoderConfigFor(request).hasValue();
+    return decoderConfigFor(request, domain_).hasValue();
 }
 
 Result<std::unique_ptr<VideoDecoding>> AppleVideoDecoderFactory::open(
     const VideoDecoderRequest& request) {
-    auto config = decoderConfigFor(request);
+    auto config = decoderConfigFor(request, domain_);
     if (!config) return std::move(config).error();
-    auto decoder = AppleVideoDecoding::create(config.value(), pool_);
+    auto decoder = importer_ ? AppleVideoDecoding::createNative(config.value(), domain_, importer_)
+                             : AppleVideoDecoding::create(config.value(), pool_);
     if (!decoder) return std::move(decoder).error();
     return std::unique_ptr<VideoDecoding>{std::move(decoder).value().release()};
 }
 
 Result<std::unique_ptr<AppleVideoEncoding>> AppleVideoEncoding::create(
     const HevcEncoderConfig& config, std::shared_ptr<ResourceAccess> access,
-    ResourceDomainID domain) {
-    if (access == nullptr || !domain.valid()) {
+    ResourceDomainID domain, NativeImageExporter exporter) {
+    if ((access == nullptr && !exporter) || !domain.valid()) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "编码器需要一个资源域和它的访问器来读输入帧");
     }
@@ -195,7 +228,7 @@ Result<std::unique_ptr<AppleVideoEncoding>> AppleVideoEncoding::create(
     input.color = config.color;
     return std::unique_ptr<AppleVideoEncoding>{
         new AppleVideoEncoding{std::move(encoder).value(), std::move(access),
-                               domain, input}};
+                               domain, input, std::move(exporter)}};
 }
 
 Result<ImageDescriptor> AppleVideoEncoding::acceptedInputFormat() const {
@@ -208,7 +241,8 @@ Result<SubmitOutcome> AppleVideoEncoding::submit(TimedPicture picture) {
                          "已经开始排空，不再接收新帧");
     }
     // **先看队列再编码**，理由与解码侧逐字相同。
-    if (ready_.size() >= kMaxPendingSamples) return SubmitOutcome::wouldBlock;
+    if (ready_.size() >= kMaxPendingSamples ||
+        (exporter_ && nativePending_ >= kMaxPendingSamples)) return SubmitOutcome::wouldBlock;
 
     const ImageSurface& frame = picture.image;
     if (!frame.valid() || frame.domain() != domain_) {
@@ -228,41 +262,49 @@ Result<SubmitOutcome> AppleVideoEncoding::submit(TimedPicture picture) {
         return std::move(ready).error();
     }
 
-    auto view = access_->mapRead(frame);
-    if (!view) return std::move(view).error();
-    if (view.value()->planeCount() < 2U) {
-        return makeError(domain::platform, ErrorCode::incompatibleSurface,
-                         "P010 要两个平面");
-    }
-    auto luma = view.value()->plane(0U);
-    if (!luma) return std::move(luma).error();
-    auto chroma = view.value()->plane(1U);
-    if (!chroma) return std::move(chroma).error();
-
-    // `ConstPlaneView::data` 的范围必须覆盖到最后一行的行尾，`validate()` 据此
-    // 在碰内存之前就拦下越界。**用行跨度算，不用宽度**：两者可以不等。
-    ConstP010Image image;
-    image.width = input_.width;
-    image.height = input_.height;
-    image.luma.rowStrideBytes = luma.value().rowStride;
-    image.luma.data = std::span<const std::uint16_t>{
-        reinterpret_cast<const std::uint16_t*>(luma.value().data),
-        luma.value().rowStride / sizeof(std::uint16_t) * input_.height};
-    image.chroma.rowStrideBytes = chroma.value().rowStride;
-    image.chroma.data = std::span<const std::uint16_t>{
-        reinterpret_cast<const std::uint16_t*>(chroma.value().data),
-        chroma.value().rowStride / sizeof(std::uint16_t) * (input_.height / 2U)};
-    if (Status ok = image.validate(); !ok) return std::move(ok).error();
-
     std::vector<containers::hevc::Sample> completed;
-    if (Status ok = encoder_->encode(image, picture.presentationTime,
-                                     picture.duration, completed);
-        !ok) {
-        return std::move(ok).error();
+    if (exporter_) {
+        auto native = exporter_(frame);
+        if (!native) return std::move(native).error();
+        if (Status ok = encoder_->encodeNative(std::move(native).value(), picture.presentationTime,
+                                               picture.duration, completed); !ok) return std::move(ok).error();
+    } else {
+        auto view = access_->mapRead(frame);
+        if (!view) return std::move(view).error();
+        if (view.value()->planeCount() < 2U) {
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "P010 要两个平面");
+        }
+        auto luma = view.value()->plane(0U);
+        if (!luma) return std::move(luma).error();
+        auto chroma = view.value()->plane(1U);
+        if (!chroma) return std::move(chroma).error();
+
+        // `ConstPlaneView::data` 的范围必须覆盖到最后一行的行尾，`validate()` 据此
+        // 在碰内存之前就拦下越界。**用行跨度算，不用宽度**：两者可以不等。
+        ConstP010Image image;
+        image.width = input_.width;
+        image.height = input_.height;
+        image.luma.rowStrideBytes = luma.value().rowStride;
+        image.luma.data = std::span<const std::uint16_t>{
+            reinterpret_cast<const std::uint16_t*>(luma.value().data),
+            luma.value().rowStride / sizeof(std::uint16_t) * input_.height};
+        image.chroma.rowStrideBytes = chroma.value().rowStride;
+        image.chroma.data = std::span<const std::uint16_t>{
+            reinterpret_cast<const std::uint16_t*>(chroma.value().data),
+            chroma.value().rowStride / sizeof(std::uint16_t) * (input_.height / 2U)};
+        if (Status ok = image.validate(); !ok) return std::move(ok).error();
+
+        if (Status ok = encoder_->encode(image, picture.presentationTime,
+                                         picture.duration, completed);
+            !ok) {
+            return std::move(ok).error();
+        }
     }
     for (containers::hevc::Sample& sample : completed) {
         ready_.push_back(std::move(sample));
     }
+    if (exporter_) ++nativePending_;
     return SubmitOutcome::accepted;
 }
 
@@ -271,6 +313,13 @@ Result<ReceiveOutcome> AppleVideoEncoding::receive(EncodedSample* output) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "receive 需要一个可写的目标");
     }
+    if (exporter_ && ready_.empty() && !draining_) {
+        // Native callbacks can complete while stitching the next frame. Poll
+        // them even when submit is backpressured, otherwise credit never returns.
+        std::vector<containers::hevc::Sample> completed;
+        if (auto status = encoder_->drain(completed); !status) return std::move(status).error();
+        for (auto& sample : completed) ready_.push_back(std::move(sample));
+    }
     if (ready_.empty()) {
         // 排空完且队列空了才是 endOfStream。没排空就只是"暂时没有"。
         return draining_ ? ReceiveOutcome::endOfStream
@@ -278,6 +327,7 @@ Result<ReceiveOutcome> AppleVideoEncoding::receive(EncodedSample* output) {
     }
     containers::hevc::Sample sample = std::move(ready_.front());
     ready_.pop_front();
+    if (exporter_ && nativePending_ != 0U) --nativePending_;
     output->data = std::move(sample.data);
     output->presentationTime = sample.presentationTime;
     output->decodeTime = sample.decodeTime;
@@ -317,7 +367,7 @@ Result<std::unique_ptr<VideoEncoding>> AppleVideoEncoderFactory::open(
     }
     auto config = encoderConfigFor(request);
     if (!config) return std::move(config).error();
-    auto encoder = AppleVideoEncoding::create(config.value(), access_, domain_);
+    auto encoder = AppleVideoEncoding::create(config.value(), access_, domain_, exporter_);
     if (!encoder) return std::move(encoder).error();
     return std::unique_ptr<VideoEncoding>{std::move(encoder).value().release()};
 }
