@@ -90,16 +90,42 @@ struct RknnRowPermutation {
     std::vector<std::pair<std::size_t, std::size_t>> blocks;
 };
 
+// 一次在主机上算的"对应场注意力"。
+//
+// **为什么它不留在 NPU 上。** 这一块是
+// `flow[i] = Σ_j softmax(<X_i, Y_j>·scale)[j]·value[j] − grid[i]`，而 `value` 与 `grid`
+// 是坐标常量：softmax 权重上的误差会被坐标的臂长（±47）放大成光流误差。板子实测——整块
+// 留在 fp16 上，`flow_1` 最大差 **0.4046 px**（RMS 0.0947）；同一份板子产出的输入交给
+// 主机按 double 算，最大差 **0.0144 px**（RMS 0.0019）。而那个光流正是用来采样相关体的，
+// 相关体沿采样方向变化很快，于是 0.4 px 被放大成值上几倍均值，再经六次递归精化累积——
+// 这就是整条链此前停在 0.986 的原因。见 behavior-baseline §4.6。
+//
+// `left` / `right` 都是 `[1, channels, rows]`，结果是 `rows × components` 个元素。
+struct RknnHostAttention {
+    std::string left;
+    std::string right;
+    std::string result;
+    std::size_t rows = 0;
+    std::size_t channels = 0;
+    std::size_t components = 0;
+    float scale = 0.0F;
+    // 两个坐标常量的文件名（相对清单所在目录），各 `rows × components` 个 float32。
+    std::string valueFile;
+    std::string gridFile;
+};
+
 // 一条链的清单。由 `scripts/models/split_nnflow.py` 生成（`chain.txt`）。
 struct RknnChainManifest {
     std::vector<std::string> segments;
     std::vector<RknnRowPermutation> permutations;
+    std::vector<RknnHostAttention> attentions;
 };
 
 // 解析 `chain.txt`。格式是面向行的，见 `split_nnflow.py` 的抬头：
 //
 //     segment <文件名>
 //     permute <源> <结果> <行数> <每行元素数> <起始> <行数> [<起始> <行数> ...]
+//     attention <左> <右> <结果> <行数> <通道数> <分量数> <scale> <value 文件> <grid 文件>
 //
 // 空行与 `#` 开头的行忽略。**不认的行是一次失败**，不是忽略——清单少一行的后果是
 // 少跑一段或少做一次排列，而那不会报错。

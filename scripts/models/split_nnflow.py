@@ -35,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
+from onnx import numpy_helper
 from onnx.utils import extract_model
 
 # 实测的判据：≤72 精确，≥144 开始错。默认按 144 切，低于它的排列不动
@@ -48,6 +49,10 @@ def tensor_shapes(graph):
         for entry in collection:
             shapes[entry.name] = [d.dim_value
                                   for d in entry.type.tensor_type.shape.dim]
+    # **initializer 也要进来**：常量的形状只在这里，只查 value_info 的话那些以"这个常量
+    # 的最后一维是不是 2"为条件的判断会永远判成假，而"没找到"看起来像"图里没有这个模式"。
+    for entry in graph.initializer:
+        shapes[entry.name] = list(entry.dims)
     return shapes
 
 
@@ -104,12 +109,92 @@ def find_permutations(graph, shapes, limit):
     return found
 
 
-def segment_nodes(graph, permutations):
-    """按拓扑序把节点分段。排列本身不属于任何一段——它在主机上做。"""
-    removed = {index for entry in permutations for index in entry["nodes"]}
-    cuts = [entry["produced_at"] for entry in permutations]
+def find_host_attentions(graph, shapes, initializers):
+    """找出那个"对应场注意力"：它在主机上用 float64 算，比留在 NPU 上准 28 倍。
+
+    形状是 `Sub(Reshape(MatMul(Softmax(Mul(MatMul(Transpose(X), Y), scale)), value)), grid)`
+    ——`value` 与 `grid` 是坐标常量（最后一维 2），所以 softmax 的权重误差会被坐标的臂长
+    （±47）放大成光流误差。板子实测：整块留在 fp16 上，`flow_1` 最大差 **0.4046 px**
+    （RMS 0.0947）；同一份板子产出的输入交给主机按 float64 算，最大差 **0.0144 px**
+    （RMS 0.0019）。**所以主导项是这一块自己的 fp16 算术，不是它的输入。**
+
+    而那 0.4 px 正是用来采样相关体的坐标，相关体沿采样方向变化很快，于是被放大成值上几
+    倍均值，再经六次递归精化累积——这就是整条链停在 0.986 的原因。
+
+    每一条前提都检查：认错了的后果是一张算别的东西的图，而它不会报错。
+    """
+    producer = {name: node for node in graph.node for name in node.output}
+    found = []
+    for node in graph.node:
+        if node.op_type != "Sub" or len(node.input) != 2:
+            continue
+        grid = node.input[1]
+        if grid not in initializers:
+            continue
+        reshape = producer.get(node.input[0])
+        if reshape is None or reshape.op_type != "Reshape":
+            continue
+        weighted = producer.get(reshape.input[0])
+        if weighted is None or weighted.op_type != "MatMul":
+            continue
+        value = weighted.input[1]
+        if value not in initializers:
+            continue
+        value_shape = shapes.get(value)
+        if not value_shape or not 1 <= value_shape[-1] <= 4:
+            continue
+        softmax = producer.get(weighted.input[0])
+        if softmax is None or softmax.op_type != "Softmax":
+            continue
+        axis = next((a.i for a in softmax.attribute if a.name == "axis"), -1)
+        weights_shape = shapes.get(softmax.output[0])
+        if not weights_shape or len(weights_shape) != 3:
+            continue
+        if axis not in (-1, len(weights_shape) - 1):
+            continue
+        scaled = producer.get(softmax.input[0])
+        if scaled is None or scaled.op_type != "Mul":
+            continue
+        scale_name = scaled.input[1]
+        if scale_name not in initializers:
+            continue
+        logits = producer.get(scaled.input[0])
+        if logits is None or logits.op_type != "MatMul":
+            continue
+        transpose = producer.get(logits.input[0])
+        if transpose is None or transpose.op_type != "Transpose":
+            continue
+        perm = next((list(a.ints) for a in transpose.attribute if a.name == "perm"), [])
+        if perm != [0, 2, 1]:
+            continue
+        left, right = transpose.input[0], logits.input[1]
+        left_shape, right_shape = shapes.get(left), shapes.get(right)
+        if not left_shape or not right_shape or len(left_shape) != 3:
+            continue
+        if left_shape != right_shape:
+            continue
+        channels, rows = left_shape[1], left_shape[2]
+        if weights_shape[1] != rows or weights_shape[2] != rows:
+            continue
+        found.append({
+            "left": left, "right": right, "result": node.output[0],
+            "rows": rows, "channels": channels,
+            "components": int(value_shape[-1]),
+            "scale_name": scale_name, "value": value, "grid": grid,
+            "nodes": [transpose, logits, scaled, softmax, weighted, reshape, node],
+        })
+    return found
+
+
+def segment_nodes(graph, cuts, removed):
+    """按拓扑序把节点分段。
+
+    `cuts` 是"在这个节点之后切一刀"的下标（升序）；`removed` 是交给主机的那些节点——
+    排列的 Split/Concat，以及主机注意力的整块。它们不属于任何一段。
+    """
+    removed = set(removed)
     segments, start = [], 0
-    for cut in cuts:
+    for cut in sorted(set(cuts)):
         segments.append({index for index in range(start, cut + 1)
                          if index not in removed})
         start = cut + 1
@@ -183,19 +268,35 @@ def boundary(graph, indices, initializers, graph_inputs, graph_outputs,
     return inputs, outputs
 
 
-def split(source, target, limit=DEFAULT_BATCH_LIMIT):
+def split(source, target, limit=DEFAULT_BATCH_LIMIT, host_attention=True):
     model = onnx.load(str(source))
     graph = model.graph
     shapes = tensor_shapes(graph)
+    initializers = {entry.name for entry in graph.initializer}
     permutations = find_permutations(graph, shapes, limit)
     if not permutations:
         raise SystemExit("这张图里没有需要交给主机的批量轴排列，不用切")
-    segments = segment_nodes(graph, permutations)
-    initializers = {entry.name for entry in graph.initializer}
+    attentions = find_host_attentions(graph, shapes, initializers) if host_attention else []
+    index_of = {id(node): number for number, node in enumerate(graph.node)}
+    attention_nodes = [index_of[id(node)]
+                       for entry in attentions for node in entry["nodes"]]
+    producer_index = {name: number
+                      for number, node in enumerate(graph.node)
+                      for name in node.output}
+    # 切点：排列的源产出处，以及每个主机注意力**两路输入都到齐**的地方。后者不能少——
+    # 那一块在段的中间，不切的话同一段既要产出它的输入、又要消费它的输出。
+    cuts = [entry["produced_at"] for entry in permutations]
+    for entry in attentions:
+        cuts.append(max(producer_index[entry["left"]],
+                        producer_index[entry["right"]]))
+    removed_nodes = {index for entry in permutations for index in entry["nodes"]}
+    removed_nodes |= set(attention_nodes)
+    segments = segment_nodes(graph, cuts, removed_nodes)
     graph_inputs = {entry.name for entry in graph.input}
     graph_outputs = {entry.name for entry in graph.output}
-    # 排列的结果由主机产生，记成"外部提供"。
+    # 排列与主机注意力的结果都由主机产生，记成"外部提供"。
     produced_by_host = {entry["result"] for entry in permutations}
+    produced_by_host |= {entry["result"] for entry in attentions}
     segments = keep_high_rank_inside(graph, segments, shapes, initializers,
                                      graph_inputs, produced_by_host)
 
@@ -219,6 +320,13 @@ def split(source, target, limit=DEFAULT_BATCH_LIMIT):
             if entry["source"] in names:
                 needed[home].add(entry["source"])
                 break
+    # 主机注意力的两路输入必须成为产出它们那一段的输出。
+    for entry in attentions:
+        for name in (entry["left"], entry["right"]):
+            for home, names in enumerate(produced):
+                if name in names:
+                    needed[home].add(name)
+                    break
 
     # 整图里每个张量的 value_info，给下面补回各段用。
     known = {}
@@ -277,6 +385,29 @@ def split(source, target, limit=DEFAULT_BATCH_LIMIT):
              "# 批量轴上的排列交给主机做，理由见 docs/validation/behavior-baseline.md §4.6。"]
     for number in range(len(segments)):
         lines.append(f"segment segment-{number}.rknn")
+    constants = {name: numpy_helper.to_array(entry)
+                 for entry in graph.initializer
+                 for name in (entry.name,)}
+    for entry in attentions:
+        value = np.ascontiguousarray(constants[entry["value"]], np.float32)
+        grid = np.ascontiguousarray(constants[entry["grid"]], np.float32)
+        scale = float(np.asarray(constants[entry["scale_name"]]).ravel()[0])
+        value_file = f"{entry['result']}.value.f32"
+        grid_file = f"{entry['result']}.grid.f32"
+        (target / value_file).write_bytes(value.tobytes())
+        (target / grid_file).write_bytes(grid.tobytes())
+        lines.append(f"attention {entry['left']} {entry['right']} {entry['result']} "
+                     f"{entry['rows']} {entry['channels']} {entry['components']} "
+                     f"{scale:.9g} {value_file} {grid_file}")
+        manifest["attentions"] = manifest.get("attentions", [])
+        manifest["attentions"].append({
+            "left": entry["left"], "right": entry["right"],
+            "result": entry["result"], "rows": entry["rows"],
+            "channels": entry["channels"], "components": entry["components"],
+            "scale": scale, "value": value_file, "grid": grid_file})
+        print(f"主机注意力：{entry['left']} × {entry['right']} -> {entry['result']}"
+              f"（{entry['rows']}×{entry['channels']}，臂长 {entry['components']}）",
+              flush=True)
     for entry in permutations:
         order = entry["order"]
         stride = int(np.prod(entry["shape"][1:])) if len(entry["shape"]) > 1 else 1
@@ -308,8 +439,11 @@ def main():
     parser.add_argument("target", type=Path)
     parser.add_argument("--batch-limit", type=int, default=DEFAULT_BATCH_LIMIT,
                         help="批量达到这个数的轴 0 排列才交给主机（实测 ≤72 精确）")
+    parser.add_argument("--no-host-attention", action="store_true",
+                        help="不把对应场注意力搬到主机（留在 NPU 上，光流误差 0.40 px 而不是 0.014）")
     arguments = parser.parse_args()
-    split(arguments.source, arguments.target, arguments.batch_limit)
+    split(arguments.source, arguments.target, arguments.batch_limit,
+          host_attention=not arguments.no_host_attention)
 
 
 if __name__ == "__main__":

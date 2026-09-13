@@ -10,6 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <system_error>
@@ -308,8 +310,74 @@ Result<std::span<const float>> RknnTensorSession::output(
                      "这个模型里没有叫 " + std::string{name} + " 的输出");
 }
 
+// 主机上那一段注意力。**用 double 累加**：留在 NPU 上是 fp16，而这一块的误差会被坐标的
+// 臂长放大成光流误差（0.4046 px 对 0.0144 px，板子实测）。见头文件。
+Status computeHostAttention(const RknnHostAttention& rule,
+                           const std::filesystem::path& directory,
+                           std::span<const float> left,
+                           std::span<const float> right,
+                           std::vector<float>& into) {
+    const std::size_t rows = rule.rows;
+    const std::size_t channels = rule.channels;
+    const std::size_t components = rule.components;
+    if (left.size() != channels * rows || right.size() != channels * rows) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "注意力 " + rule.result + " 的输入元素数与声明的不符");
+    }
+    const auto read = [&](const std::string& file, std::vector<float>& into) {
+        std::ifstream stream(directory / file, std::ios::binary | std::ios::ate);
+        if (!stream) return false;
+        const auto bytes = static_cast<std::size_t>(stream.tellg());
+        if (bytes != rows * components * sizeof(float)) return false;
+        stream.seekg(0);
+        into.resize(rows * components);
+        return static_cast<bool>(
+            stream.read(reinterpret_cast<char*>(into.data()),
+                        static_cast<std::streamsize>(bytes)));
+    };
+    std::vector<float> value;
+    std::vector<float> grid;
+    if (!read(rule.valueFile, value) || !read(rule.gridFile, grid)) {
+        return makeError(domain::platform, ErrorCode::ioError,
+                         "注意力 " + rule.result + " 的常量读不出来（" +
+                             rule.valueFile + " / " + rule.gridFile + "）");
+    }
+    into.assign(rows * components, 0.0F);
+    std::vector<double> logits(rows, 0.0);
+    for (std::size_t i = 0; i < rows; ++i) {
+        double largest = -std::numeric_limits<double>::infinity();
+        for (std::size_t j = 0; j < rows; ++j) {
+            double total = 0.0;
+            for (std::size_t c = 0; c < channels; ++c) {
+                total += static_cast<double>(left[c * rows + i]) *
+                    static_cast<double>(right[c * rows + j]);
+            }
+            logits[j] = total * static_cast<double>(rule.scale);
+            largest = std::max(largest, logits[j]);
+        }
+        // 减最大值再 exp：softmax 的标准做法，避免 exp 溢出。
+        double sum = 0.0;
+        for (std::size_t j = 0; j < rows; ++j) {
+            logits[j] = std::exp(logits[j] - largest);
+            sum += logits[j];
+        }
+        for (std::size_t component = 0; component < components; ++component) {
+            double weighted = 0.0;
+            for (std::size_t j = 0; j < rows; ++j) {
+                weighted += logits[j] *
+                    static_cast<double>(value[j * components + component]);
+            }
+            into[i * components + component] = static_cast<float>(
+                weighted / sum -
+                static_cast<double>(grid[i * components + component]));
+        }
+    }
+    return {};
+}
+
 struct RknnTensorChain::State {
     RknnChainManifest manifest;
+    std::filesystem::path directory;
     std::vector<std::unique_ptr<RknnTensorSession>> sessions;
     std::vector<RknnTensorInfo> inputs;
     std::vector<RknnTensorInfo> outputs;
@@ -337,6 +405,7 @@ Result<std::unique_ptr<RknnTensorChain>> RknnTensorChain::open(
     }
     auto state = std::make_unique<State>();
     state->manifest = std::move(manifest).value();
+    state->directory = directory;
     for (const std::string& file : state->manifest.segments) {
         auto session = RknnTensorSession::open(
             (std::filesystem::path{directory} / file).string());
@@ -354,6 +423,9 @@ Result<std::unique_ptr<RknnTensorChain>> RknnTensorChain::open(
         }
     }
     for (const RknnRowPermutation& rule : state->manifest.permutations) {
+        produced.push_back(rule.result);
+    }
+    for (const RknnHostAttention& rule : state->manifest.attentions) {
         produced.push_back(rule.result);
     }
     for (const auto& session : state->sessions) {
@@ -445,6 +517,19 @@ Status RknnTensorChain::run() {
                                 to.begin() + static_cast<std::ptrdiff_t>(at));
                     at += count * rule.stride;
                 }
+            }
+        }
+        // 两路输入都到齐的注意力就地算掉。
+        for (const RknnHostAttention& rule : state_->manifest.attentions) {
+            if (state_->pool.contains(rule.result)) continue;
+            const auto left = state_->pool.find(rule.left);
+            const auto right = state_->pool.find(rule.right);
+            if (left == state_->pool.end() || right == state_->pool.end()) continue;
+            if (auto status = computeHostAttention(
+                    rule, state_->directory, left->second, right->second,
+                    state_->pool[rule.result]);
+                !status) {
+                return status;
             }
         }
         ++state_->ran;

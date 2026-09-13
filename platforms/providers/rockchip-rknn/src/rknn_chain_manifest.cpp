@@ -67,6 +67,32 @@ Result<RknnChainManifest> parseChainManifest(const std::string& text) {
             manifest.permutations.push_back(std::move(rule));
             continue;
         }
+        if (keyword == "attention") {
+            RknnHostAttention rule;
+            std::size_t rows = 0;
+            std::size_t channels = 0;
+            std::size_t components = 0;
+            double scale = 0.0;
+            if (!(fields >> rule.left >> rule.right >> rule.result >> rows >>
+                  channels >> components >> scale >> rule.valueFile >>
+                  rule.gridFile)) {
+                return makeError(domain::platform, ErrorCode::invalidFormat,
+                                 "清单第 " + std::to_string(number) +
+                                     " 行：attention 要有 左 右 结果 行数 通道数 "
+                                     "分量数 scale value 文件 grid 文件");
+            }
+            if (rows == 0U || channels == 0U || components == 0U) {
+                return makeError(domain::platform, ErrorCode::invalidFormat,
+                                 "清单第 " + std::to_string(number) +
+                                     " 行：行数/通道数/分量数都必须非零");
+            }
+            rule.rows = rows;
+            rule.channels = channels;
+            rule.components = components;
+            rule.scale = static_cast<float>(scale);
+            manifest.attentions.push_back(std::move(rule));
+            continue;
+        }
         return makeError(domain::platform, ErrorCode::invalidFormat,
                          "清单第 " + std::to_string(number) + " 行不认识：" + line);
     }
