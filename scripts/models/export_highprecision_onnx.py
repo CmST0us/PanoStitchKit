@@ -7,9 +7,12 @@
 三套 PostProcesser 包里有四个 `scatter`（ScatterElements，扁平下标、mode=update）。
 在 RKNN 2.3.2 上量过：`ScatterElements` 单独成图与夹在两个卷积之间都**没有 NPU
 目标**，`ScatterND` 连工具自己的常量折叠都过不去。而 D-7 证明了没有 NPU 目标的
-后果不是"慢一点"：一个夹在两个 NPU 算子之间的 CPU 算子在板子上交给下一个算子的是
-**零**。那四个 scatter 的下标又是**数据相关**的（由 `ceil` / `logical_not` /
-`reduce_sum` 从 warp 网格算出来），所以也没有"换成常量掩码融合"那条静态写法。
+后果**可能**不是慢一点：D-7 那次，一个夹在两个 NPU 算子之间的 CPU `Resize` 在板子上
+交给下一个算子的是**零**。但那不是「CPU 算子都会归零」——同样落在 CPU 上的 `Reshape`
+（改批量维那种）在同一个位置算得对（相关 1.000000，板子实测）。所以落到 CPU 上是
+**风险信号，不是结论**，每一处都要在板子上量。`scatter` 这一处还多一层：那四个的下标
+是**数据相关**的（由 `ceil` / `logical_not` / `reduce_sum` 从 warp 网格算出来），
+所以连换成常量掩码融合那条静态写法也没有。
 
 于是分工是：两个 CNN 交给 NPU，warp 与 blend 由本项目自己实现（那本来也不是神经
 网络，是重采样加多带融合）。详见

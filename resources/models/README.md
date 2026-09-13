@@ -14,8 +14,10 @@
 流场峰值 1.14 对 19.34，而且换成全黑输入结果几乎不变。原因是模型里四个
 `Resize`（`mode=linear`、`align_corners`）在 RKNN 2.3.2 里**没有 NPU 目标**，编译器
 把它们放到 CPU 上、打印 `Unkown op target: 0`、然后**返回成功**；而 RK3588 上一个
-夹在两个 NPU 算子之间的 CPU 算子交给下一个算子的是**零**（三算子最小图上量到：
-NPU 卷积 → CPU Resize → NPU 卷积 输出全零，同一个 Resize 作为模型最后一步却精确）。
+夹在两个 NPU 算子之间的那个 CPU `Resize` 交给下一个算子的是**零**（三算子最小图上
+量到：NPU 卷积 → CPU Resize → NPU 卷积 输出全零，同一个 Resize 作为模型最后一步却
+精确）。**这不是「CPU 算子都会归零」**：同样落在 CPU 上的 `Reshape`（改批量维那种）
+在同一个位置算得对（相关 1.000000，板子实测），所以归零是 `Resize` 特有的。
 于是四次上采样全部归零，coarse-to-fine 金字塔的每一级都看不到流场。
 
 重建把那四步写成两次常量矩阵乘（`export_ordinary_onnx.py::align_corners_matrix`）
