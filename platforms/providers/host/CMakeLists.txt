@@ -14,6 +14,7 @@ add_library(pano_host_provider STATIC
     src/flow_resample.cpp
     src/flow_temporal.cpp
     src/global_rotation.cpp
+    src/grid_sample.cpp
     src/gaussian_blur.cpp
     src/histogram_statistics.cpp
     src/image_view.cpp
@@ -40,6 +41,15 @@ set_target_properties(pano_host_provider PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    # 归一化坐标的双线性重采样。预言器是 ONNX 的 GridSample，所以它在任何机器上都跑。
+    add_executable(pano_test_host_grid_sample tests/test_grid_sample.cpp)
+    target_link_libraries(pano_test_host_grid_sample PRIVATE Pano::HostProvider)
+    set_target_properties(pano_test_host_grid_sample PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.host.grid_sample COMMAND pano_test_host_grid_sample)
+    set_tests_properties(provider.host.grid_sample PROPERTIES
+        TIMEOUT 120 LABELS "modules;providers")
+
     add_executable(pano_test_host_flow_align_corners
         tests/test_flow_align_corners.cpp)
     target_link_libraries(pano_test_host_flow_align_corners
