@@ -50,22 +50,88 @@ def stage(package, target):
     return target
 
 
-def fixture(program, seed=11):
-    """确定性输入。**遮罩要有过渡带、图像要有高频**，否则那些 max_pool 与
-    resample 在夹具上恒等，对拍就成了空的。"""
+def fixture(program):
+    """确定性输入，**只用整数运算**。
+
+    遮罩要有过渡带、图像要有高频，否则那些 max_pool 与 resample 在夹具上恒等，
+    对拍就成了空的。
+
+    这里一个 `sin` 都没有是有意的：同一份夹具要在 Python 与 C++ 里**逐位**相同，
+    而 libm 的超越函数在不同平台上最后一位不保证一样——那一位会让"C++ 与参照差
+    多少"这件事混进一个与被测代码无关的变量。下面每个数都是"小整数除以 2 的幂"，
+    在 float32 里精确。取模的两侧都非负，所以 Python 的 `%` 与 C 的一致。
+    """
     inputs = {}
-    for index, (name, _, shape) in enumerate(program.inputs):
-        grid = np.indices(shape[-2:]).astype(np.float64)
-        if name.startswith("image_hr") or name.startswith("warped_image"):
-            base = (0.5 + 0.3 * np.sin((grid[1] + index * 7) * 0.011)
-                    + 0.15 * np.sin(grid[0] * 0.03 + index))
-        elif name.startswith("mask_lr") or name.startswith("warped_mask"):
-            base = np.clip(1.2 - np.abs(grid[0] / shape[-2] - 0.5) * 3.0, 0.0, 1.0)
-        else:  # flow_lr
-            base = (2.0 * np.sin((grid[1] + index * 3) * 0.02)
-                    + np.cos(grid[0] * 0.05))
-        inputs[name] = np.broadcast_to(base, shape).astype(np.float64).copy()
+    for name, _, shape in program.inputs:
+        side = 1 if name.endswith("01") else 0
+        channels, height, width = shape[-3], shape[-2], shape[-1]
+        rows = np.arange(height, dtype=np.int64)[:, None]
+        columns = np.arange(width, dtype=np.int64)[None, :]
+        planes = []
+        for channel in range(channels):
+            if name.startswith("image_hr") or name.startswith("warped_image"):
+                # 两个三角波之和。**梯度刻意压到 1e-3/px 量级**：Core ML 把归一化
+                # 坐标舍到 fp16（实测等效 0.08 px），图像越陡那一位就被放得越大，
+                # 于是"参照对不对"会被一个与算法无关的量支配。折点仍然在（每 ~85
+                # 列、~19 行一个），所以双线性插值在这上面不是恒等的。
+                tx = np.abs(((columns * 3) % 512) - 256)
+                ty = np.abs(((rows * 5) % 192) - 96)
+                value = (tx * 4 + ty * 2 + channel * 96 + side * 37) / 8192.0
+            elif name.startswith("mask_lr") or name.startswith("warped_mask"):
+                # 波浪形的带边界，外加 64 级过渡。**过渡要宽**：产品的 alpha
+                # 遮罩是羽化的，而每像素跳 1/8 的陡边会把 Core ML 那 fp16 的坐标
+                # 舍入放大成 5e-5，让对拍的门槛被一个与算法无关的量决定。
+                edge = rows + ((columns * 3) % 11) - 5
+                distance = (64 - edge) if side == 0 else (edge - 32)
+                value = np.clip(distance, 0, 64) / 64.0
+            elif name.startswith("flow"):
+                if channel == 0:
+                    value = (((columns * 7 + rows * 13) % 257) - 128) / 32.0
+                else:
+                    value = (((columns * 11 + rows * 5) % 129) - 64) / 16.0
+                if side == 1:
+                    value = -value
+            else:
+                raise ValueError("夹具不认识这个输入：" + name)
+            planes.append(np.broadcast_to(value, (height, width)))
+        stacked = np.stack(planes).astype(np.float32).astype(np.float64)
+        inputs[name] = stacked.reshape(shape).copy()
     return inputs
+
+
+# 摘要的采样规则。**与 C++ 用例里那一份必须一致**：`(i · 104729) mod size`。
+# 104729 是素数，与这里所有的 size 互素，所以 1024 个点铺满整张图。
+DIGEST_SAMPLES = 1024
+DIGEST_STRIDE = 104729
+# 摘要里输出的顺序。写死是有意的：按 dict 的顺序会随图变，而那会让两侧错位而
+# 每个数都"看起来像浮点噪声"。
+DIGEST_ORDER = ("warped_image_00", "warped_image_01",
+                "warped_mask_00", "warped_mask_01")
+
+
+def digest(values):
+    flat = np.asarray(values, dtype=np.float64).ravel()
+    picks = [flat[(index * DIGEST_STRIDE) % flat.size]
+             for index in range(DIGEST_SAMPLES)]
+    return np.asarray(picks, dtype=np.float32), flat
+
+
+def emit_digest(target, reference):
+    target.mkdir(parents=True, exist_ok=True)
+    samples = []
+    lines = []
+    for name in DIGEST_ORDER:
+        picked, flat = digest(reference[name])
+        samples.append(picked)
+        lines.append(f"{name:18s} n={flat.size:9d} mean={flat.mean():+.9g} "
+                     f"min={flat.min():+.9g} max={flat.max():+.9g}")
+    (target / "warp-digest.f32").write_bytes(
+        np.concatenate(samples).astype(np.float32).tobytes())
+    (target / "warp-digest.txt").write_text("\n".join(lines) + "\n")
+    digest_path = target / "warp-digest.f32"
+    print("摘要已写出：" + str(digest_path))
+    for line in lines:
+        print("  " + line)
 
 
 def run_coreml(runner, package, inputs, work):
@@ -79,7 +145,7 @@ def run_coreml(runner, package, inputs, work):
     return outdir
 
 
-def compare(label, reference, coreml_dir, shapes):
+def compare(label, reference, coreml_dir, tolerance):
     worst = 0.0
     for name, value in reference.items():
         want = np.fromfile(coreml_dir / f"{name}.f32", dtype=np.float32).astype(np.float64)
@@ -93,9 +159,9 @@ def compare(label, reference, coreml_dir, shapes):
         worst = max(worst, difference)
         print(f"  {label}/{name:18s} corr={correlation:+.8f} "
               f"max_diff={difference:.7f} peak={np.abs(want).max():.5f}")
-    # float32 存下来就是 1e-7 量级；这里留一个量级。
-    ok = worst <= 1e-5
-    print(f"  {label}: 最大差 {worst:.7f} —— {'一致' if ok else '不一致'}")
+    ok = worst <= tolerance
+    print(f"  {label}: 最大差 {worst:.7f}（门槛 {tolerance:g}）"
+          f" —— {'一致' if ok else '不一致'}")
     return ok
 
 
@@ -104,6 +170,8 @@ def main():
     parser.add_argument("resources", type=Path, help="已提取的 1.2.11 资源根")
     parser.add_argument("--geometry", default="384x3840",
                         help="PostProcesser 的几何：384x3840 / 600x6000 / 768x7680")
+    parser.add_argument("--emit-digest", type=Path, default=None,
+                        help="把 warp 参照的摘要写到这个目录，给 C++ 的对拍用")
     args = parser.parse_args()
     if sys.platform != "darwin":
         print("这一步要系统的 Core ML，只能在 macOS 上跑")
@@ -129,7 +197,20 @@ def main():
         warp_reference = evaluate(warp, warp_inputs)
         warp_coreml = run_coreml(runner, stage(warp_pack, work / "warp.mlmodelc"),
                                  warp_inputs, work / "warp")
-        ok &= compare("warp", warp_reference, warp_coreml, None)
+        # ## 两个门槛为什么不同
+        #
+        # warp 的输出是**输入图像/遮罩的一次重采样**，所以残差 = 输入的梯度 ×
+        # 坐标的舍入。Core ML 把归一化坐标舍到 fp16（在一份每像素跳 1/256 的陡
+        # 夹具上量到等效 0.08 px），这一位不是参照的错，也无法从参照这边消掉。
+        # 实测：图像 2.1e-6（梯度压到 1e-3/px），遮罩 1.0e-5（羽化带每像素 1/64）。
+        # blend 的输出是几张图的加权和，没有重采样，所以它是 1e-7 量级——那条仍
+        # 按 1e-5 收着，两条门槛不该合成一条。
+        ok &= compare("warp", warp_reference, warp_coreml, 2e-5)
+        if args.emit_digest is not None:
+            # **摘要取自 NumPy 参照，不取自 Core ML**：参照是逐算子写出来的那一份，
+            # 而它与 Core ML 的一致性由上面那一行钉住。写 Core ML 的话，摘要就会
+            # 带上这台机器的 fp16 最后一位。
+            emit_digest(args.emit_digest, warp_reference)
 
         # blend 的输入是 **warp 的真实输出**：那是它在链上真正收到的东西。
         blend = load(blend_pack)
@@ -140,7 +221,7 @@ def main():
         blend_reference = evaluate(blend, blend_inputs)
         blend_coreml = run_coreml(runner, stage(blend_pack, work / "blend.mlmodelc"),
                                   blend_inputs, work / "blend")
-        ok &= compare("blend", blend_reference, blend_coreml, None)
+        ok &= compare("blend", blend_reference, blend_coreml, 1e-5)
 
     print("\n全部一致" if ok else "\n有不一致")
     return 0 if ok else 1
