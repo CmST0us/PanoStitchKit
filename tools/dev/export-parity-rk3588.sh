@@ -33,6 +33,13 @@ baseline_ref=${1:-b31bddd}
 shift || true
 cli_args=("$@")
 
+# **两侧用同一个 .rknn。** a8ffc0d 重建了 resources/models/ordinary-fp16.rknn（D-7：
+# 取回的那一份里四个 align_corners 上采样被编到 CPU 上、在 RK3588 上返回零），而两个
+# 工作树各自带着自己那一份。不钉住的话这个脚本比的是**模型**，不是代码：实测同一个
+# 二进制只换模型，十帧 mse_y 2.50–3.38。把 head 的模型显式给两侧，它才回到"证明重构
+# 没有改变端到端输出"这件事上。
+model_pin="--rknn-model \$HOME/$work/resources/models/ordinary-fp16.rknn"
+
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 if [ -n "$(git status --porcelain)" ]; then
@@ -67,11 +74,11 @@ rm -f /tmp/parity-baseline.mp4 /tmp/parity-head.mp4
 
 # **退出码必须看。** 不要用管道接 tail：那会让 pano-stitch 的失败变成 tail 的成功。
 # 日志留到文件里，失败时把它打出来。
-if ! ~/$baseline_dir/build/linux-rk3588/bin/pano-stitch $material /tmp/parity-baseline.mp4 ${cli_args[*]:-} >/tmp/parity-baseline.log 2>&1; then
+if ! ~/$baseline_dir/build/linux-rk3588/bin/pano-stitch $material /tmp/parity-baseline.mp4 $model_pin ${cli_args[*]:-} >/tmp/parity-baseline.log 2>&1; then
     echo '基线导出失败：' >&2; tail -20 /tmp/parity-baseline.log >&2; exit 1
 fi
 tail -1 /tmp/parity-baseline.log
-if ! ~/$work/build/linux-rk3588-dev/bin/pano-stitch $material /tmp/parity-head.mp4 ${cli_args[*]:-} >/tmp/parity-head.log 2>&1; then
+if ! ~/$work/build/linux-rk3588-dev/bin/pano-stitch $material /tmp/parity-head.mp4 $model_pin ${cli_args[*]:-} >/tmp/parity-head.log 2>&1; then
     echo '当前树导出失败：' >&2; tail -20 /tmp/parity-head.log >&2; exit 1
 fi
 tail -1 /tmp/parity-head.log
