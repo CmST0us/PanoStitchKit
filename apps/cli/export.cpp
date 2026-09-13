@@ -37,7 +37,9 @@
 #include "pano/containers/osv/demuxer.hpp"
 #include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
+#include "pano/assembly/high_precision.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
+#include "pano/recipes/studio1211/resources.hpp"
 
 namespace {
 
@@ -56,6 +58,9 @@ struct Options {
     std::string resourceRoot;
     std::string rknnModel;
     std::string coreMlModel;
+    // 走 HighPrecision 那条链：中间四步换成 warp + blend（Core ML 的三个模型包）。
+    // **它现在不做逐列颜色补偿**，见 `assembly/high_precision.hpp` 的抬头。
+    bool highPrecision = false;
     bool colorAdjust = true;
     // 关掉 Cylinder 之后那一步全局旋转。**诊断用**：它是产品链的一部分，关掉
     // 之后成片没有增稳与朝向修正。
@@ -176,6 +181,7 @@ void usage() {
         "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
         "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
         "  --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n"
+        "  --high-precision     走高精度链（Core ML 的三个模型包，只在 Apple 上）\n"
         "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
         "  --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n"
         "  --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n"
@@ -213,6 +219,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.rknnModel = next();
         } else if (argument == "--coreml-model") {
             options.coreMlModel = next();
+        } else if (argument == "--high-precision") {
+            options.highPrecision = true;
         } else if (argument == "--no-color-adjust") {
             options.colorAdjust = false;
         } else if (argument == "--no-global-rotation") {
@@ -259,6 +267,13 @@ Result<Options> parseOptions(int argc, char** argv) {
     }
     options.input = positional[0];
     options.output = positional[1];
+    if (options.highPrecision && options.colorAdjust) {
+        // **一处说清楚，而不是两处各自判断。** 逐列补偿的七张表由 AI 合成那一步
+        // 交出来，而高精度这条链里没有那一步；留着开关会让 Cylinder 等一份永远
+        // 不来的表，报出来是"补偿表还没到"——一句指不出真正原因的话。
+        std::printf("高精度链暂不做逐列颜色补偿，已自动关掉（见 ROADMAP P4）\n");
+        options.colorAdjust = false;
+    }
     return options;
 }
 
@@ -359,6 +374,7 @@ Status run(const Options& options) {
     requested.outputHeight = options.outputHeight;
     requested.resourceRoot = options.resourceRoot;
     requested.rknnModel = options.rknnModel;
+    requested.highPrecision = options.highPrecision;
     requested.seamWidth = options.seamWidth;
     // **重叠带的降分辨率是 GLES 那条链的产品限制**（`oq101Limits`：只在普通 GLES
     // 链上开放、只接受四个取值）。这里把后端声明成这台机器上的那个，否则给了
@@ -391,6 +407,21 @@ Status run(const Options& options) {
     // 流场不同，成片上表现为接缝一带的内容不同——链路照样跑通。
     assets.coreMlModelDirectory = options.coreMlModel;
     if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
+    if (options.highPrecision) {
+        // 模型根由资源布局给出，不在这里拼字符串：那份布局是被锁定的版本事实
+        // （`resolveStudio1211Resources`），拼一遍就是第二份说法。
+        auto paths = recipe::resolveStudio1211Resources(options.resourceRoot);
+        if (!paths) return Status{std::move(paths).error()};
+        HighPrecisionAssets highPrecision;
+        highPrecision.modelRoot = paths.value().highPrecisionModelRoot;
+        // 带的几何就是重叠带的几何。**由已解析的配置给**，不再推一遍：
+        // `resolveOq101Configuration` 已经把 highPrecision 的三种全景宽度校验过。
+        highPrecision.bandWidth = configuration.seamWidth;
+        highPrecision.bandHeight = configuration.seamHeight;
+        if (Status ok = registerHighPrecision(machine, highPrecision); !ok) {
+            return ok;
+        }
+    }
     // **这台机器上装起来了什么，导出前就说清楚。**
     //
     // `Machine::report()` 的抬头写着它"是这一层的主要产出，不是调试辅助"——而在
@@ -486,7 +517,9 @@ Status run(const Options& options) {
         std::printf("解码走零拷贝：DMA-BUF 直接喂 PanoRect（没有 host P010 那一步）\n");
     }
 
-    auto graph = recipe::buildOq101StageGraph(configuration, graphOptions);
+    auto graph = options.highPrecision
+        ? buildHighPrecisionChainGraph(configuration, graphOptions)
+        : recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
     const dji::PanoramaCalibration& calibration = *metadata.value().calibration;
@@ -635,7 +668,11 @@ Status run(const Options& options) {
     auto bindings = recipe::Oq101Bindings::create(
         configuration, resources.value(), options.colorAdjust,
         /*transcode=*/true, options.globalRotation, graphOptions.encodeInput,
-        graphOptions.decodeOutput);
+        graphOptions.decodeOutput,
+        // 重叠带由哪一步产出。高精度链里是 blend；给错了 Cylinder 会去找一个
+        // 不存在的上游输出，而那句话指得出原因。
+        options.highPrecision ? kHighPrecisionBlendStage
+                              : recipe::kOq101AiComposeStage);
     if (!bindings) return Status{std::move(bindings).error()};
     recipe::Oq101FrameParameters frame;
     // 四个行区间来自本帧的网格（几何驱动已接上），这里写一份合法的占位——
@@ -667,6 +704,17 @@ Status run(const Options& options) {
                                                   std::move(binding));
             !ok) {
             return ok;
+        }
+    }
+
+    if (options.highPrecision) {
+        for (const HighPrecisionAttachment& attachment :
+             highPrecisionAttachments()) {
+            if (Status ok = session.value()->bindStage(attachment.stage,
+                                                      attachment.binding);
+                !ok) {
+                return ok;
+            }
         }
     }
 

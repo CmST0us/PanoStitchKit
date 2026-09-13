@@ -156,6 +156,18 @@ struct Oq101GraphOptions {
     Oq101EncodeInput encodeInput = Oq101EncodeInput::p010;
     // 转码那条图的入口形态，见 `Oq101DecodeOutput`。只在 `transcode` 为真时有意义。
     Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010;
+    // 中间那四步（降采样 / motion / 推理 / 合成）**不进图**：重叠带由别人产出。
+    //
+    // 这是 HighPrecision 那条链要的形状——它用自己的 warp + blend 代替那四步，而
+    // 那两步属于另一个配方。**这个配方不认识谁来填这个洞**（它不链
+    // `Pano::RecipeHighPrecision`，反过来也不链）：它只表达"重叠带从外面来"，
+    // 由组合根去接——那是唯一允许同时依赖两个配方的地方。
+    //
+    // 为真时 `kOq101SeamStage` / `kOq101AiPrepareStage` / `kOq101AiMotionStage` /
+    // `kOq101AiComposeStage` 都不在图里，Cylinder 的 `dependsOn` 由组合根改写成
+    // 指向它插进去的那一步。**给错不会静默**：图里没有那四步而绑定挂了它们，
+    // `bindStage` 会拒绝；反过来 Cylinder 第一帧会说"合成还没交出重叠带"。
+    bool externalSeam = false;
     // 解码那一步的输出落在哪个域。**与 `VideoDecoderRequest::outputDomain` 是同一个
     // 值**，由同一个调用方给：配方不认识具体的域名字（域是平台的概念），它只把这个
     // 声明放进 stage 里，让计划把那条边算对（见 `StageRequirement::outputDomain`）。

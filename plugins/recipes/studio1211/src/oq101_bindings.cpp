@@ -103,6 +103,9 @@ struct Oq101Bindings::State {
     // 转码那条图的入口形态。`nativeDmaBuf` 时图里没有 P010 转换那一步，
     // PanoRect 直接收观测。
     Oq101DecodeOutput decodeOutput = Oq101DecodeOutput::hostP010;
+    // 重叠带由哪一步产出。默认是这条链自己的 AI 合成；`externalSeam` 那种图里
+    // 它是组合根插进去的那一步，而中间那四步的绑定不挂。
+    StageID seamStage = kOq101AiComposeStage;
     Oq101FrameParameters frame;
 };
 
@@ -492,10 +495,13 @@ public:
 
     Result<StageInputs> bind(const FrameSet& frames,
                              const StageOutputs& produced) override {
-        const auto composed = produced.of(kOq101AiComposeStage);
+        // 重叠带从哪一步来由 `State::seamStage` 说，不写死成 AI 合成：
+        // `externalSeam` 那种图里产出它的是组合根插进去的那一步。
+        const auto composed = produced.of(state_->seamStage);
         if (composed.size() != 1U) {
             return makeError(domain::runtime, ErrorCode::notReady,
-                             "AI 合成还没有产出拼好的 seam");
+                             "上一步还没有产出拼好的 seam")
+                .with("seam_stage", std::to_string(state_->seamStage.value()));
         }
         // 两眼的来源与 PanoRect 那一步同一条规矩：host P010 那条入口里观测是
         // P010，而这个 kernel 只收 RGBA16Float，所以要用转换那一步的输出；零拷贝
@@ -689,7 +695,8 @@ Oq101Bindings::~Oq101Bindings() = default;
 Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     const Oq101Configuration& configuration, Oq101BindingResources resources,
     bool colorAdjust, bool transcode, bool globalRotation,
-    Oq101EncodeInput encodeInput, Oq101DecodeOutput decodeOutput) {
+    Oq101EncodeInput encodeInput, Oq101DecodeOutput decodeOutput,
+    StageID seamStage) {
     if (!resources.valid()) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "绑定缺网格、遮罩或 texcoord 表，或者两只眼用了同一个"
@@ -721,6 +728,7 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
     state->transcode = transcode;
     state->globalRotation = globalRotation;
     state->encodeInput = encodeInput;
+    state->seamStage = seamStage;
     return std::shared_ptr<Oq101Bindings>{
         new Oq101Bindings{std::move(state)}};
 }
@@ -767,15 +775,23 @@ std::vector<Oq101Bindings::Attachment> Oq101Bindings::attachments() const {
         entries.push_back({kOq101P010DecodeStage,
                            std::make_shared<P010DecodeBinding>(shared)});
     }
-    const std::vector<Attachment> rest = {
-        {kOq101PanoRectStage, std::make_shared<PanoRectBinding>(shared)},
-        {kOq101AiPrepareStage, std::make_shared<AiPrepareBinding>(shared)},
-        {kOq101AiMotionStage, std::make_shared<AiMotionBinding>()},
-        {kOq101SeamStage, std::make_shared<AiInferenceBinding>()},
-        {kOq101AiComposeStage, std::make_shared<AiComposeBinding>(shared)},
-        {kOq101CylinderStage, std::make_shared<CylinderBinding>(shared)},
-    };
-    entries.insert(entries.end(), rest.begin(), rest.end());
+    entries.push_back({kOq101PanoRectStage,
+                       std::make_shared<PanoRectBinding>(shared)});
+    // **重叠带由别人产出时那四步不在图里**，所以它们的绑定也不挂。判据与
+    // `buildOq101StageGraph` 里 `externalSeam` 那一条是同一个事实的两侧：挂一个
+    // 图里没有的 stage 会被 `bindStage` 如实拒绝。
+    if (state_->seamStage == kOq101AiComposeStage) {
+        entries.push_back({kOq101AiPrepareStage,
+                           std::make_shared<AiPrepareBinding>(shared)});
+        entries.push_back({kOq101AiMotionStage,
+                           std::make_shared<AiMotionBinding>()});
+        entries.push_back({kOq101SeamStage,
+                           std::make_shared<AiInferenceBinding>()});
+        entries.push_back({kOq101AiComposeStage,
+                           std::make_shared<AiComposeBinding>(shared)});
+    }
+    entries.push_back({kOq101CylinderStage,
+                       std::make_shared<CylinderBinding>(shared)});
     if (state_->globalRotation) {
         entries.push_back({kOq101GlobalRotationStage,
                            std::make_shared<GlobalRotationBinding>(shared)});
