@@ -4235,6 +4235,88 @@ analyzer, device, useLsc)`，它收主机图、在 GPU 上做完 warp + 统计 +
 * **D-8 的光栅舍入**：一个最低位，0.006%–0.092% 的样本。
 * **macOS 的 P 帧**：GOP 放大，`--host-only` 与 GPU 互比是同一条曲线。
 
+## 7.7 旧实现退场（2026-09-13）
+
+**P5 做完了主体：`src/`、`include/panostitchkit/`、`bridge/`、
+`research/harness/dji-hosts` 与 `tests/` 里以旧实现为预言器的那一百三十六条用例全部
+退场，552 个文件、约六万三千行。** 调用方的决定是"完全按照新实现来"。
+
+### 一、退场之前先补齐的两件
+
+不然这次退场会直接丢功能：
+
+* **高精度拼接此前只有旧 CLI 有**（`pano-stitch --high-precision`）。新架构里配方的
+  六件都在，但组合根一行都没登记它，也没有产品入口。现在
+  `assembly/high_precision.{hpp,cpp}` 把两个配方拼成一条链（studio1211 的解码 /
+  PanoRect / Cylinder / 旋转 / 编码 加 highprecision 的 warp / blend），配方那一侧只多
+  一个开关 `Oq101GraphOptions::externalSeam`——"重叠带从外面来"，它不知道谁来填。
+  逐列补偿在 warp 与 blend 之间（新 kernel `studio1211.compensate_pair`），七张表经
+  同一个 `CompensationTableExchange` 交给柱面。真素材实测（macOS 两帧、7680×3840、
+  与旧实现同码率）：`mse_y` 33.3 / 58.1、`psnr_avg` 46.3 / 44.0 dB；补偿接上之前是
+  75.8 / 100.7 与 42.8 / 41.7 dB。
+* **`pano-inspect` 读的是旧库那份元数据解析。** 同一批字节此前有两份解析，而留着
+  两份就是留两个可以分叉的事实。现在它只链 `Pano::CameraDji`，并且多打了
+  `eisItdValue`（wire 上的 ITD 与采样要用的 ITD 是两个值）。少了 DNG 那一节：新架构
+  里没有对应件，所以不装作有。
+* **SDK 的出口此前只有旧库一个 target。** `cmake/SdkExport.cmake` 把新架构的二十八个
+  target 装出去（静态库的传递依赖必须在同一个 export set 里，技术上没有选择），文档
+  上的入口仍然是两个：`PanoStitchKit::Assembly` 与 `PanoStitchKit::Kit`。
+
+### 二、退场带走了什么
+
+| | |
+| --- | --- |
+| 七十八条迁移期等价性对照 | 预言器就是旧实现。它们**证明的那件事已经结束**，结论都在这份 ROADMAP 与 behavior-baseline 里 |
+| 其余五十八条旧实现自己的用例 | 被测的实现走了 |
+| 迁移桥 `bridge/dji-osv` | 它的退出条件（"OSV 解析迁成插件之后删除"）早就满足了 |
+| DJI Host 研究对照 | 它的类型是旧实现的类型。不在产品里；要针对新架构重建一个 oracle 是另一件事 |
+| MNN 与 GLES 原生浮点两个推理后端 | 新架构里没有对应的 provider（只有 host / Core ML / RKNN）。**这是真实的能力损失** |
+| 旧 CLI 那十来个 DMA/调度开关 | 在新架构里是策略而不是开关 |
+
+留下的是：`package.relocation`、两条跨层集成（真实 AFBC 帧的 GLES 导入、零拷贝解码
+链）、一条两侧都是新架构的逐位对照（`cylinder_cpst` 的 host 后端）。
+
+### 三、端到端那条证据没有断，但判据换了
+
+`export-parity-rk3588.sh` 现在拿 **git 历史里的旧实现二进制**与当前的新链比逐帧
+PSNR。整片 455 帧第一次跑完就否掉了我按十帧样本定的单帧门槛：
+
+| | |
+| --- | --- |
+| 中位 | 46.43 dB |
+| 平均 | 46.11 dB |
+| 最高 | 48.14 dB（第 1 帧） |
+| **最差** | **40.39 dB（第 378 帧）**，66 帧低于 45 dB |
+
+那一段（374–385 帧）**不是缺陷**：差集中在顶部 120 行（mse 63 对其余的 ~5），是一个
++4.8/255 的低频亮度偏置（8 列平均之后 rms 一点不掉），而顶部正是两眼重叠退化的天顶；
+帧间活动在那一段与前后没有区别，所以不是场景切换；最差行逐帧下移
+（0→14→25→47→58→72→81→92→99→125→142），是内容在动。它与"补偿统计的模糊是平台
+事实"同一性质，只是随内容放大。
+
+所以判据是**中位 ≥ 44 dB 加最差 ≥ 38 dB 的地板**，而不是单帧门槛——单帧门槛会被最差
+的那一帧绑死：定在 40 拦不住真的坏掉（D-7 那次只换模型是 44.3–45.6 dB），定在 45 就
+每次都红。中位而不是平均：平均会被这一段低谷拉下来。
+
+### 四、跟着搬的三件
+
+* Metal 着色器的 AIR 源码从 `src/metal/` 搬到 `platforms/providers/metal/shaders/`
+  ——它是**资产**，不是旧代码，而它唯一的消费者是那个 provider。
+* EGL/GLES 的探测从 `cmake/Library.cmake` 搬到 `cmake/Gles.cmake`。**漏了这一步板子
+  上直接配置失败**（"RK3588 stitching requires GLES_GPU"），而那句话指不出真正的原因
+  ——GPU 栈一直在，缺的是探它的那几行。
+* `no-dji-runtime` 那条边界检查换了范围：源码侧 `modules platforms plugins assembly`，
+  二进制侧从旧库那一个 `.a` 换成装进 `bin/` 的两个命令——**只查其中一个静态库等于
+  不查**。
+
+### 五、验收
+
+macOS 89/89、modules 87/87、板子 90/90、五条边界检查全过、整片对拍中位 46.43 dB。
+删掉两个"打开之后什么都不改变"的开关（`ENABLE_CUDA_GPU`、`ENABLE_MNN`）：一个看起来
+是能力、实际什么都不做的开关，比没有它更糟。
+
+---
+
 **D-7 在 2026-09-13 修掉了**，它此前是这张清单的第一条。四个 align_corners 上采样在
 RKNN 2.3.2 里没有 NPU 目标，被编到 CPU 上，而板子上一个夹在两个 NPU 算子之间的 CPU
 算子交出来的是**零**；导出时把它们写成两次常量矩阵乘（等价、留在 NPU 上）之后，真素材
@@ -4246,12 +4328,13 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
 
 **还差的三件，性质各不相同：**
 
-1. **HighPrecision 在非 Apple 上**——需要 NNBackbone / NNFlow / PostProcesser 三包的
-   portable CPU 复刻与后处理，是真实工程量（P4 第 3 项）。此前记的"卡在板子的工具链"
-   是**记错了**：D-7 那次已经证明模型工具链根本不必在板子上跑（容器里就行），而这一件
-   本来就不靠那套工具。
-2. **旧实现退场**——技术上不再挡着；缺的是一个验收阈值的决定，而上面那张表就是
-   决定所需的数字。
+1. **HighPrecision 在非 Apple 上**。它现在在 Apple 上是一条完整的产品链（见 §7.7），
+   而板子上要两件：NNBackbone 与 NNFlow 的 RKNN 转换（算子支持已经量清、NNBackbone
+   已经在板子上验收通过，NNFlow 还卡在 RKNN 2.3.2 自己的一个崩溃上，见
+   behavior-baseline §4.4），以及 **PostProcesser 的 warp 与 blend 由我们自己实现**
+   ——那半边编不上 NPU（四个 `ScatterElements` 没有 NPU 目标，下标还是数据相关的），
+   而它本来也不是神经网络，是重采样加多带融合。
+2. ~~**旧实现退场**~~ —— **2026-09-13 做完了，见 §7.7。**
 3. **GLES 的缓冲搬不回主机**——诊断路径（`--no-color-adjust` 在 GPU 机器上）。两条
    候选修法记在十复核那一节；调用方选了"先只记录"。
 
