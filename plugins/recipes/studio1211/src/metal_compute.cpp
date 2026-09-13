@@ -290,6 +290,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Decode(
         }
     }
     std::vector<ResourceLease> published;
+    std::array<platforms::metal::kernels::P010DecodeTarget, 2> targets;
     for (std::size_t eye = 0; eye < images.size(); ++eye) {
         auto luma = pool_->textureFor(images[eye].lease().descriptor(), 0U);
         if (!luma) return std::move(luma).error();
@@ -297,9 +298,13 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Decode(
         if (!chroma) return std::move(chroma).error();
         auto rgba = pool_->textureFor(outputs[eye].descriptor());
         if (!rgba) return std::move(rgba).error();
-        if (Status ok = platforms::metal::kernels::decodeP010Into(
-                *context_, rgba.value(), luma.value(), chroma.value(), params.width, params.height);
-            !ok) return std::move(ok).error();
+        targets[eye] = {rgba.value(), luma.value(), chroma.value()};
+    }
+    if (auto ok = platforms::metal::kernels::decodeP010Batch(*context_, targets, params.width,
+                                                             params.height);
+        !ok)
+        return std::move(ok).error();
+    for (std::size_t eye = 0; eye < images.size(); ++eye) {
         auto lease = std::move(outputs[eye]).publish(immediateCompletion());
         if (!lease) return std::move(lease).error();
         published.push_back(std::move(lease).value());
