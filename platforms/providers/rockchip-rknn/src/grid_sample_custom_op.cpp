@@ -269,7 +269,7 @@ int computeGridSample(rknn_custom_op_context* context,
         destinationHost, options);
     if (!status) {
         std::fprintf(stderr, "cstGridSample: %s\n",
-                     status.error().message.c_str());
+                     status.error().message().c_str());
         return RKNN_ERR_PARAM_INVALID;
     }
     if (!writeFloats(outputs[0], destinationHost)) {
