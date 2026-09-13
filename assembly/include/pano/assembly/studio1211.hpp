@@ -57,6 +57,7 @@ struct Studio1211Assets {
     std::string coreMlModelDirectory;
     // Disable only for a same-plan CPU compensation comparison.
     bool gpuCompensation = true;
+    bool batchMetalCommands = true;
 };
 
 // 登记这条配方能用的每一个 provider，并把结果**逐条**追加到 machine 的报告里。

@@ -63,6 +63,7 @@ struct Options {
     bool highPrecision = false;
     bool cpuPreparation = false;
     bool cpuModelIO = false;
+    bool unbatchedMetal = false;
     bool colorAdjust = true;
     // 关掉 Cylinder 之后那一步全局旋转。**诊断用**：它是产品链的一部分，关掉
     // 之后成片没有增稳与朝向修正。
@@ -196,6 +197,7 @@ void usage() {
                 "  --bitrate BPS        平均码率，默认 60000000\n"
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
+                "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
                 "  --cpu-preparation    使用主机高精度前处理（性能对照）\n"
                 "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
@@ -253,6 +255,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             }
         } else if (argument == "--dump-inputs") {
             options.dumpDirectory = next();
+        } else if (argument == "--unbatched-metal") {
+            options.unbatchedMetal = true;
         } else if (argument == "--cpu-model-io") {
             options.cpuModelIO = true;
         } else if (argument == "--cpu-preparation") {
@@ -415,6 +419,7 @@ Status run(const Options& options) {
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
     assets.gpuCompensation = !options.cpuCompensation;
+    assets.batchMetalCommands = !options.unbatchedMetal;
     assets.rknnModel = options.rknnModel;
     // **Core ML 的模型目录也要给。** 不给的话计划会落到 host 那份可移植模型上，
     // 而产品在 Apple 上用的是这一份（`abc023476389def0.mlmodelc`）。两份模型的

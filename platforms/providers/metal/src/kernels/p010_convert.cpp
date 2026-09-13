@@ -340,8 +340,8 @@ Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
     return frame;
 }
 
-Status encodeP010Into(MetalContext& context, void* luma, void* chroma,
-                      void* source, std::size_t width, std::size_t height) {
+Status encodeP010Into(MetalContext &context, void *luma, void *chroma, void *source,
+                      std::size_t width, std::size_t height, void *commandBuffer) {
     if (luma == nullptr || chroma == nullptr || source == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "P010 编码的三张纹理都不能为空");
@@ -356,7 +356,8 @@ Status encodeP010Into(MetalContext& context, void* luma, void* chroma,
 
     const ObjcRuntime& runtime = context.runtime();
     AutoreleasePool pool(runtime);
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    void *command = commandBuffer ? commandBuffer
+                                  : runtime.send<void *>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::ioError,
                          "无法创建 P010 编码的 command buffer");
@@ -378,7 +379,7 @@ Status encodeP010Into(MetalContext& context, void* luma, void* chroma,
     if (Status ok = encodeCompute(runtime, command, dispatch); !ok) {
         return std::move(ok).error();
     }
-    return commitAndWait(runtime, command, "Metal P010 编码");
+    return commandBuffer ? success() : commitAndWait(runtime, command, "Metal P010 编码");
 }
 
 }  // namespace pano::platforms::metal::kernels

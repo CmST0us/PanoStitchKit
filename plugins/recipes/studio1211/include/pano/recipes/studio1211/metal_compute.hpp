@@ -45,26 +45,30 @@ class Studio1211MetalCompute : public ComputeProviding {
 public:
     // context 必须已经用 `panoRectShaderSource()` 初始化过，并且在本对象的
     // 整个生命期内有效。
-    Studio1211MetalCompute(platforms::metal::MetalContext& context,
-                           std::shared_ptr<platforms::metal::MetalResourcePool> pool)
-        : context_(&context),
-          pool_(std::move(pool)),
-          cache_(context.runtime(), context.device()) {}
+  Studio1211MetalCompute(platforms::metal::MetalContext &context,
+                         std::shared_ptr<platforms::metal::MetalResourcePool> pool,
+                         bool batchCommands = true)
+      : context_(&context), pool_(std::move(pool)), cache_(context.runtime(), context.device()) {
+      batchCommands_ = batchCommands;
+  }
+  ~Studio1211MetalCompute() override;
+  bool requiresPerSessionInstance() const noexcept override { return true; }
 
-    bool supports(const ComputeRequest& request) const override;
-    Result<std::vector<ResourceLease>> submit(
-        const ComputeRequest& request, std::span<const ImageSurface> images,
-        std::span<const BufferSurface> buffers,
-        std::span<const std::byte> parameters,
-        std::span<WritableLease> outputs) override;
+  std::size_t fusedSubmissionCount() const noexcept { return fusedSubmissions_; }
+  bool supports(const ComputeRequest &request) const override;
+  Result<std::vector<ResourceLease>> submit(const ComputeRequest &request,
+                                            std::span<const ImageSurface> images,
+                                            std::span<const BufferSurface> buffers,
+                                            std::span<const std::byte> parameters,
+                                            std::span<WritableLease> outputs) override;
 
-    std::size_t dispatchCount() const noexcept { return dispatches_; }
-    // 网格拓扑重新上传了几次。尺寸不变时它不该增长——每帧重传一次 8K 网格的
-    // 顶点与索引是白付的带宽。
-    std::size_t topologyUploadCount() const noexcept { return uploads_; }
+  std::size_t dispatchCount() const noexcept { return dispatches_; }
+  // 网格拓扑重新上传了几次。尺寸不变时它不该增长——每帧重传一次 8K 网格的
+  // 顶点与索引是白付的带宽。
+  std::size_t topologyUploadCount() const noexcept { return uploads_; }
 
-    // 柱面用的 model UV 重新上传了几次。它与拓扑同理：完全由网格尺寸决定。
-    std::size_t modelUvUploadCount() const noexcept { return modelUvUploads_; }
+  // 柱面用的 model UV 重新上传了几次。它与拓扑同理：完全由网格尺寸决定。
+  std::size_t modelUvUploadCount() const noexcept { return modelUvUploads_; }
 
 private:
     Status ensureTopology(std::uint32_t meshWidth, std::uint32_t meshHeight);
@@ -95,6 +99,10 @@ private:
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
 
+    struct PendingRotation;
+    std::shared_ptr<PendingRotation> pendingRotation_;
+    bool batchCommands_ = true;
+    std::size_t fusedSubmissions_ = 0;
     platforms::metal::MetalContext* context_;
     std::shared_ptr<platforms::metal::MetalResourcePool> pool_;
     platforms::metal::MetalResourceCache cache_;

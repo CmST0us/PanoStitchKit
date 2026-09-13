@@ -84,7 +84,7 @@ Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,
 // 三张纹理由调用方给：`source` 是 RGBA16Float，`luma` 是 R16Unorm 的 W×H，
 // `chroma` 是 RG16Unorm 的 (W/2)×(H/2)。尺寸与格式不核对——这一层拿到的是
 // `void*`，格式只有池知道；核对由发起方（`Studio1211MetalCompute`）按描述符做。
-Status encodeP010Into(MetalContext& context, void* luma, void* chroma,
-                      void* source, std::size_t width, std::size_t height);
+Status encodeP010Into(MetalContext &context, void *luma, void *chroma, void *source,
+                      std::size_t width, std::size_t height, void *commandBuffer = nullptr);
 
 }  // namespace pano::platforms::metal::kernels

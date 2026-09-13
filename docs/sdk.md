@@ -121,3 +121,8 @@ Core ML的自定义输出reader只能在同步回调期间借用 `CoreMlOutputVi
 `PANO_PROFILE=1` 向stderr输出分层TSV计时。作用域含子调用，不能直接相加；Metal
 等待时间含提交/排队，不是纯GPU时间。正常测速关闭诊断。当前host域图像交接仍然
 存在，这些优化不等于整条后处理链已零复制。
+
+Metal配方provider现在按会话创建。默认将全局旋转与紧随其后的P010转换合并提交；
+`--unbatched-metal` 可关闭这段合并。旋转输出可能持有pending Completion，调用方
+必须遵守完成信号：wait会完成旋转，poll也能推进执行；提前消费时下游P010恢复独立
+提交。provider持有在途租约并在析构前排空，不能提前销毁它依赖的MetalContext。

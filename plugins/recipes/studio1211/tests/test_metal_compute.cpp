@@ -13,9 +13,11 @@
 //
 // 没有 Metal 的机器上返回 77（ctest 记为 Skipped）。
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "pano/platforms/host/p010_bt709.hpp"
@@ -841,11 +843,13 @@ int main() {
         check(catalog.add(device).hasValue(), "登记 Metal 设备");
 
         ProviderRegistry registry;
-        auto shared = std::shared_ptr<Studio1211MetalCompute>(
-            &metal, [](Studio1211MetalCompute*) {});
         check(registry
-                  .add<ComputeProviding>("metal.studio1211", kMetalDevice,
-                                         shared)
+                  .addPerSession<ComputeProviding>(
+                      "metal.studio1211", kMetalDevice,
+                      [&] {
+                          return std::make_shared<Studio1211MetalCompute>(context,
+                                                                          metalPool.value());
+                      })
                   .hasValue(),
               "注册 Metal kernel");
 
@@ -1239,6 +1243,116 @@ int main() {
                       "平面 0 还在");
             }
         }
+    }
+
+    // Rotation -> P010 shares a command buffer, but arbitrary consumers can wait
+    // for rotation alone. The producer pins leases until either path completes.
+    {
+        auto rotate = [&](Studio1211MetalCompute &provider) -> Result<ImageSurface> {
+            auto descriptor = rgba16Float(kOutWidth, kOutHeight);
+            auto target = metalPool.value()->acquireImage(descriptor);
+            if (!target)
+                return std::move(target).error();
+            ComputeRequest request;
+            request.kernel = kGlobalRotationKernel;
+            request.imageInputCount = 1;
+            request.outputCount = 1;
+            request.output = descriptor;
+            request.parameterBytes = sizeof(GlobalRotationKernelParameters);
+            GlobalRotationKernelParameters params;
+            params.outputWidth = kOutWidth;
+            params.outputHeight = kOutHeight;
+            ImageSurface input[] = {master.value()};
+            auto result = provider.submit(request, input, {}, std::as_bytes(std::span{&params, 1}),
+                                          std::span{&target.value(), 1});
+            if (!result)
+                return std::move(result).error();
+            return ImageSurface{descriptor, result.value()[0]};
+        };
+        auto pack = [&](Studio1211MetalCompute &provider,
+                        const ImageSurface &image) -> Result<ImageSurface> {
+            auto descriptor = p010(kOutWidth, kOutHeight);
+            auto target = metalPool.value()->acquireImage(descriptor);
+            if (!target)
+                return std::move(target).error();
+            ComputeRequest request;
+            request.kernel = kP010EncodeKernel;
+            request.imageInputCount = 1;
+            request.outputCount = 1;
+            request.output = descriptor;
+            request.parameterBytes = sizeof(P010EncodeKernelParameters);
+            P010EncodeKernelParameters params{kOutWidth, kOutHeight};
+            auto result = provider.submit(request, std::span{&image, 1}, {}, asBytes(params),
+                                          std::span{&target.value(), 1});
+            if (!result)
+                return std::move(result).error();
+            return ImageSurface{descriptor, result.value()[0]};
+        };
+        auto read = [&](const ImageSurface &image) -> std::vector<std::uint8_t> {
+            auto target = hostPool->acquireImage(image.descriptor());
+            if (!target)
+                return {};
+            auto copied =
+                metalAccess.copyToHost(image, image.descriptor(), std::move(target).value());
+            if (!copied)
+                return {};
+            auto bytes = hostPool->bytesFor(copied.value().descriptor());
+            if (!bytes)
+                return {};
+            return {bytes.value().begin(), bytes.value().end()};
+        };
+        Studio1211MetalCompute serial{context, metalPool.value(), false};
+        auto plain = rotate(serial);
+        check(bool(plain), "serial rotation");
+        std::vector<std::uint8_t> reference;
+        if (plain) {
+            auto encoded = pack(serial, plain.value());
+            check(bool(encoded), "serial rotation packing");
+            if (encoded)
+                reference = read(encoded.value());
+        }
+        check(!reference.empty(), "nonempty batch oracle");
+        for (unsigned mode : {0U, 1U, 2U}) {
+            Studio1211MetalCompute batched{context, metalPool.value()};
+            auto rotated = rotate(batched);
+            check(bool(rotated), "deferred rotation");
+            if (!rotated)
+                continue;
+            if (mode == 1)
+                check(bool(rotated.value().ready().wait()), "standalone consumer flushes rotation");
+            if (mode == 2) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!rotated.value().ready().ready() &&
+                       std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                check(rotated.value().ready().ready(), "poll-only consumer makes progress");
+            }
+            auto encoded = pack(batched, rotated.value());
+            check(bool(encoded), "append/fallback packing");
+            if (encoded)
+                check(read(encoded.value()) == reference,
+                      "batch and early wait match synchronous pixels");
+            check(rotated.value().ready().ready(), "rotation completion settles after packing");
+            check(batched.fusedSubmissionCount() == (mode == 0 ? 1U : 0U),
+                  "only unsubmitted rotation shares the packing command");
+        }
+        const auto before = metalPool.value()->liveAllocationCount();
+        Completion completion;
+        {
+            auto provider = std::make_unique<Studio1211MetalCompute>(context, metalPool.value());
+            {
+                auto rotated = rotate(*provider);
+                check(bool(rotated), "rotation to drain on destruction");
+                if (rotated)
+                    completion = rotated.value().ready();
+            }
+            check(metalPool.value()->liveAllocationCount() == before + 1,
+                  "producer pins dropped output lease");
+            provider.reset();
+        }
+        check(completion.ready(), "provider destruction drains pending GPU work");
+        check(metalPool.value()->liveAllocationCount() == before,
+              "drained output lease returns to pool");
     }
 
     check(decodeComparisons == 2, "both decoded eyes compared with CPU oracle");
