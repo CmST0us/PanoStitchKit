@@ -122,7 +122,7 @@ bool runVariant(const std::filesystem::path& model,
     if (registerOp) {
         const auto status = registerGridSampleCustomOp(context);
         if (!status) {
-            std::printf("      注册失败：%s\n", status.error().message.c_str());
+            std::printf("      注册失败：%s\n", status.error().message().c_str());
             return false;
         }
     }
@@ -268,7 +268,7 @@ int main() {
             const auto status = registerGridSampleCustomOp(plain);
             const std::string verdict = status
                 ? std::string{"接受"}
-                : "拒绝（" + status.error().message + "）";
+                : "拒绝（" + status.error().message() + "）";
             std::printf("      在不含 cstGridSample 的模型上注册：%s\n",
                         verdict.c_str());
             rknn_destroy(plain);
