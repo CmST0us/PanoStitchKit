@@ -10,6 +10,9 @@ HighPrecision 的 PostProcesser（warp 与 blend）编不上 NPU，所以那半�
 `ordinary_mil.py` 里有同一形状的东西（那张图的 NumPy 执行器），这份是通用的：它吃
 `mil_graph.load()` 的产物。
 
+**对拍是可复现的**：`verify_post_processing.py` 一条命令走完（解密模型包 → 造确定性
+输入 → 这份求值 → 系统 Core ML → 逐输出比）。只在某一次会话里跑过的对拍等于没有。
+
 ## 数值政策
 
 **float64 累加**，与 Core ML 的 fp16/fp32 不同。这是一份**语义**参照，不是逐位参照；
