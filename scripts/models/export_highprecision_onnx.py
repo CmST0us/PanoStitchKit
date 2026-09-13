@@ -410,15 +410,46 @@ class Converter:
                           (begin[axis] + extent if begin[axis] < 0 else begin[axis]))
             ends.append(extent if end_mask[axis] else
                         (end[axis] + extent if end[axis] < 0 else end[axis]))
-        axes = list(range(len(shape)))
+
+        source = self.tensor(node.args["x"])
         cut = self.temporary(node.name + "_slice")
-        self.add("Slice", [self.tensor(node.args["x"]),
+        # 只有一个轴真的在切时，**在 rank-3 的视图上切**：
+        # `[前面所有轴的积, 这一轴, 后面所有轴的积]`，切中间那一轴。元素顺序逐个不变
+        # （前后两块都是整块搬运），而 rank-5 的切片会变成 rank-3 的——那是任何工具链
+        # 都走得惯的形状。图里真的有 rank-5 的单轴切片（历史三帧那一维）。
+        moving = [axis for axis, extent in enumerate(shape)
+                  if not (starts[axis] == 0 and ends[axis] == extent)]
+        if len(moving) == 1 and len(shape) > 4:
+            axis = moving[0]
+            before = int(np.prod(shape[:axis])) if axis > 0 else 1
+            after = int(np.prod(shape[axis + 1:])) if axis + 1 < len(shape) else 1
+            folded = self.temporary(node.name + "_folded")
+            self.reshape(source, [before, shape[axis], after], folded)
+            self.values.append(helper.make_tensor_value_info(
+                folded, TensorProto.FLOAT, [before, shape[axis], after]))
+            self.add("Slice", [folded,
+                               self.literal(np.asarray([starts[axis]], dtype=np.int64),
+                                            node.name + "_starts"),
+                               self.literal(np.asarray([ends[axis]], dtype=np.int64),
+                                            node.name + "_ends"),
+                               self.literal(np.asarray([1], dtype=np.int64),
+                                            node.name + "_axes")], [cut])
+            self.values.append(helper.make_tensor_value_info(
+                cut, TensorProto.FLOAT,
+                [before, ends[axis] - starts[axis], after]))
+            self.reshape(cut, list(node.shape), node.name)
+            return
+
+        axes = list(range(len(shape)))
+        self.add("Slice", [source,
                            self.literal(np.asarray(starts, dtype=np.int64),
                                         node.name + "_starts"),
                            self.literal(np.asarray(ends, dtype=np.int64),
                                         node.name + "_ends"),
                            self.literal(np.asarray(axes, dtype=np.int64),
                                         node.name + "_axes")], [cut])
+        self.values.append(helper.make_tensor_value_info(
+            cut, TensorProto.FLOAT, [e - s for s, e in zip(starts, ends)]))
         if list(node.shape) == [e - s for s, e in zip(starts, ends)]:
             self.identity(node, cut)
         else:

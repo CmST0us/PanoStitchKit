@@ -4332,11 +4332,13 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
 1. **HighPrecision 在非 Apple 上**。它现在在 Apple 上是一条完整的产品链（见 §7.7），
    而板子上要两件，**两件都还没做**：
 
-   * **NNBackbone 与 NNFlow 的 RKNN 转换。** 算子支持已经量清（behavior-baseline
-     §4.4），NNBackbone 已经在板子上验收通过（与 ONNX 相关 1.000000）；NNFlow 卡在
-     RKNN 2.3.2 自己的一个崩溃上（常量折叠里抛 TypeError），定位收到 646–651 六个
-     节点，四个优化等级全崩，手搭的最小图重现不了。图本身查过是干净的（没有悬空
-     引用、没有幽灵 value_info、没有重复产出），所以那是工具的 bug。
+   * **NNBackbone 与 NNFlow 的 RKNN 转换。** NNBackbone 已经在板子上验收通过（与
+     ONNX 相关 1.000000）。NNFlow **编得出来了**（导出器把单轴 slice 改写到 rank-3 的
+     视图上，绕开了 RKNN 2.3.2 常量折叠里的那个崩溃），但**在这块板子上跑不动**：
+     librknnrt 里没有 `GridSample` 的 CPU 实现，而它有十个。三条路的代价还没量：注册
+     自定义算子、换更新的运行时、或者在十处切开模型。产物 412 MB（权重 15.7 MB）也还
+     没查。见 behavior-baseline §4.4——**那一节还记着一条方法上的更正**："编译器不报
+     marker"不等于"跑得动"。
    * **PostProcesser 的 warp 与 blend 由我们自己实现。** 那半边编不上 NPU（四个
      `ScatterElements` 没有 NPU 目标，下标还是数据相关的），而它本来也不是神经网络。
 
