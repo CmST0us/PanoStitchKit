@@ -1,6 +1,8 @@
 #include "pano/recipes/highprecision/prepare.hpp"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <climits>
 #include <cmath>
 
@@ -133,23 +135,42 @@ Result<platforms::host::ImageBuffer> downsamplePyramid(
         resized(image.descriptor, width / 2U, height / 2U));
     if (!output) return output;
 
-    constexpr unsigned kWeights[] = {1U, 4U, 6U, 4U, 1U};
+    // Separable integer [1,4,6,4,1] filter. Horizontal sums fit uint16;
+    // retain all bits and round only after the vertical sum, as before.
+    const std::size_t outWidth = width / 2U;
+    const std::size_t rowElements = outWidth * 4U;
+    std::vector<std::array<std::size_t, 5>> columns(outWidth);
+    for (std::size_t x = 0; x < outWidth; ++x) {
+        for (int k = -2; k <= 2; ++k) columns[x][k + 2] = reflect101(2U * x, k, width) * 4U;
+    }
+    std::array<std::vector<std::uint16_t>, 5> horizontal;
+    std::array<std::size_t, 5> cached;
+    cached.fill(std::numeric_limits<std::size_t>::max());
+    for (auto& row : horizontal) row.resize(rowElements);
     for (std::size_t y = 0; y < output.value().descriptor.height; ++y) {
-        std::uint8_t* row = output.value().row(y);
-        for (std::size_t x = 0; x < output.value().descriptor.width; ++x) {
-            for (std::size_t c = 0; c < 4U; ++c) {
-                unsigned sum = 0U;
-                for (int ky = -2; ky <= 2; ++ky) {
-                    const std::size_t sy = reflect101(2U * y, ky, height);
-                    for (int kx = -2; kx <= 2; ++kx) {
-                        const std::size_t sx = reflect101(2U * x, kx, width);
-                        sum += kWeights[ky + 2] * kWeights[kx + 2] *
-                            image.row(sy)[sx * 4U + c];
+        std::array<const std::uint16_t*, 5> rows;
+        for (int k = -2; k <= 2; ++k) {
+            const auto sy = reflect101(2U * y, k, height);
+            const auto slot = sy % 5U;
+            if (cached[slot] != sy) {
+                const auto* source = image.row(sy);
+                auto* target = horizontal[slot].data();
+                for (std::size_t x = 0; x < outWidth; ++x) {
+                    const auto& col = columns[x];
+                    for (std::size_t c = 0; c < 4U; ++c) {
+                        target[x * 4U + c] = source[col[0] + c] + 4U * source[col[1] + c] +
+                            6U * source[col[2] + c] + 4U * source[col[3] + c] + source[col[4] + c];
                     }
                 }
-                // 一次整数舍入，在最后。中途按浮点算再取整会不同。
-                row[x * 4U + c] = static_cast<std::uint8_t>((sum + 128U) >> 8U);
+                cached[slot] = sy;
             }
+            rows[k + 2] = horizontal[slot].data();
+        }
+        auto* target = output.value().row(y);
+        for (std::size_t i = 0; i < rowElements; ++i) {
+            const unsigned sum = rows[0][i] + 4U * rows[1][i] + 6U * rows[2][i] +
+                                 4U * rows[3][i] + rows[4][i];
+            target[i] = static_cast<std::uint8_t>((sum + 128U) >> 8U);
         }
     }
     return output;

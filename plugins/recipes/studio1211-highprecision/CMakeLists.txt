@@ -72,3 +72,13 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.highprecision.tensor PROPERTIES
         TIMEOUT 120 LABELS "modules;recipes")
 endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_highprecision_pyramid tests/test_pyramid.cpp)
+    target_link_libraries(pano_test_highprecision_pyramid PRIVATE Pano::RecipeHighPrecision)
+    set_target_properties(pano_test_highprecision_pyramid PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.highprecision.pyramid COMMAND pano_test_highprecision_pyramid)
+    set_tests_properties(recipe.highprecision.pyramid PROPERTIES
+        TIMEOUT 30 LABELS "modules;recipes")
+endif()

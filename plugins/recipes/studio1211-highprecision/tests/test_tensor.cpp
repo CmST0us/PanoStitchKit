@@ -10,6 +10,9 @@
 // 第三条最容易被"顺手改对"：写成 clamp 看起来更合理，但过曝的像素会不同。
 
 #include <cmath>
+#include <bit>
+#include <limits>
+#include <random>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -64,6 +67,35 @@ Result<ImageBuffer> makeImage(std::uint32_t width, std::uint32_t height) {
 
 int main() {
     std::printf("HighPrecision 张量的契约\n");
+
+    // Vector unpack against the scalar numeric contract, including NaN/Inf,
+    // saturation, low-byte wrapping, and widths that cross SIMD row boundaries.
+    {
+        std::mt19937 random(1211);
+        constexpr std::size_t width = 13, height = 128, plane = width * height;
+        std::vector<float> tensor(plane * 3);
+        for (auto& value : tensor) value = std::bit_cast<float>(static_cast<std::uint32_t>(random()));
+        const float boundaries[] = {-1.0F, 0.0F, 1.0F, 3.0F, -0.0F,
+            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(), 4294967296.0F / 127.5F};
+        for (std::size_t i = 0; i < std::size(boundaries); ++i) tensor[i] = boundaries[i];
+        for (auto order : {ChannelOrder::bgra, ChannelOrder::rgba}) {
+            auto image = unpackTensor(tensor, width, height, order);
+            check(image.hasValue(), "vector unpack adversarial tensor");
+            if (!image) continue;
+            for (std::size_t index = 0; index < plane; ++index) {
+                for (std::size_t c = 0; c < 3; ++c) {
+                    volatile float product = tensor[c * plane + index] * 127.5F;
+                    const float value = product + 127.5F;
+                    const auto integer = !(value > 0.0F) ? 0U : value >= 4294967296.0F
+                        ? std::numeric_limits<std::uint32_t>::max() : static_cast<std::uint32_t>(value);
+                    check(image.value().pixels[index * 4 + platforms::host::channelIndex(order, c)] ==
+                          static_cast<std::uint8_t>(integer), "SIMD unpack matches scalar rounding and saturation");
+                }
+                check(image.value().pixels[index * 4 + 3] == 255, "SIMD unpack alpha");
+            }
+        }
+    }
 
     // ---- 打包：形状、通道顺序、归一化区间 ----
     {
