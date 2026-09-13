@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | 纯数学 fixture → golden | `tests/fixtures/` | 139 个头文件，约 1.0 MB | 把单个 stage 的输入与期望输出固定为源码内常量，不依赖外部素材 |
 | Apple 逐位参考用例 | CTest label `apple-reference` | 7 组 | 直接对照 Apple 原版捕获的哈希 |
-| 端到端导出 | `pano-stitch` 全片导出 + SHA-256 | 见第 3 节 | 覆盖解码、配对、调度、编码、封装的完整链 |
+| 端到端导出 | 旧实现（git 历史里的 ref）对新链的逐帧 PSNR | 中位 46.43 dB、最差 40.39 dB（455 帧） | 覆盖解码、配对、调度、编码、封装的完整链；旧实现退场之后判据从 SHA-256 换成中位加地板，见 [ROADMAP §7.7](../ROADMAP.md) |
 
 `apple-reference` 的七组是：`compensation_alpha`、`compensation_curve`、
 `compensation_frame`、`compensation_gains`、`compensation_postprocess`、
