@@ -1,4 +1,4 @@
-// 我们自己实现的 warp，对着那份 Core ML 验过的 NumPy 参照。
+// 我们自己实现的 warp 与 blend，对着那份 Core ML 验过的 NumPy 参照。
 //
 // ## 预言器链条
 //
@@ -121,10 +121,51 @@ std::vector<float> sampleDigest(const std::vector<float>& values) {
     return picked;
 }
 
+std::vector<float> readDigest(const std::filesystem::path& path,
+                              std::size_t outputs) {
+    std::ifstream stream(path, std::ios::binary);
+    std::vector<float> values(outputs * kSamples);
+    if (!stream.read(reinterpret_cast<char*>(values.data()),
+                     static_cast<std::streamsize>(values.size() * sizeof(float)))) {
+        return {};
+    }
+    return values;
+}
+
 double meanOf(const std::vector<float>& values) {
     double total = 0.0;
     for (float value : values) total += static_cast<double>(value);
     return total / static_cast<double>(values.size());
+}
+
+using Outputs = std::vector<std::pair<const char*, const std::vector<float>*>>;
+
+// 门槛 1e-5。参照在 float64 里算，这一份在 float32 的网格上算——两者的差是
+// 归一化坐标那一次窄化，约 1e-7 相对，乘上图像的梯度（~1e-3/px）远在门槛内。
+constexpr float kTolerance = 1.0e-5F;
+
+void compareDigest(const Outputs& outputs, const std::vector<float>& expected) {
+    for (std::size_t index = 0; index < outputs.size(); ++index) {
+        const auto& [name, values] = outputs[index];
+        const auto measured = sampleDigest(*values);
+        float worst = 0.0F;
+        std::size_t at = 0;
+        for (std::size_t sample = 0; sample < kSamples; ++sample) {
+            const float difference = std::fabs(
+                measured[sample] - expected[index * kSamples + sample]);
+            if (difference > worst) {
+                worst = difference;
+                at = sample;
+            }
+        }
+        std::printf("      %-16s 最大差 %.3e（第 %zu 点：参照 %.7f 实测 %.7f）"
+                    " 均值 %.7f\n",
+                    name, static_cast<double>(worst), at,
+                    static_cast<double>(expected[index * kSamples + at]),
+                    static_cast<double>(measured[at]), meanOf(*values));
+        check(worst <= kTolerance,
+              std::string{name} + "：1024 个采样点都与参照一致（1e-5 内）");
+    }
 }
 
 }  // namespace
@@ -135,11 +176,11 @@ int main() {
     return 77;
 #else
     const std::filesystem::path digestPath{PANO_WARP_DIGEST};
-    std::ifstream stream(digestPath, std::ios::binary);
-    std::vector<float> expected(4U * kSamples);
-    if (!stream.read(reinterpret_cast<char*>(expected.data()),
-                     static_cast<std::streamsize>(expected.size() * sizeof(float)))) {
-        std::printf("摘要读不出来：%s，跳过\n", digestPath.c_str());
+    const auto expected = readDigest(digestPath, 4U);
+    const auto blendExpected =
+        readDigest(digestPath.parent_path() / "blend-digest.f32", 1U);
+    if (expected.empty() || blendExpected.empty()) {
+        std::printf("摘要读不出来（%s），跳过\n", digestPath.c_str());
         return 77;
     }
 
@@ -170,36 +211,34 @@ int main() {
 
     // 顺序与 `DIGEST_ORDER` 一致。写死是有意的：按容器顺序会随实现变，而错位
     // 之后每一个数都"看起来像浮点噪声"。
-    const std::vector<std::pair<const char*, const std::vector<float>*>> outputs{
+    const Outputs outputs{
         {"warped_image_00", &result.value().warpedImage00},
         {"warped_image_01", &result.value().warpedImage01},
         {"warped_mask_00", &result.value().warpedMask00},
         {"warped_mask_01", &result.value().warpedMask01}};
 
-    // 门槛 1e-5。参照在 float64 里算，这一份在 float32 的网格上算——两者的差是
-    // 归一化坐标那一次窄化，约 1e-7 相对，乘上图像的梯度（~1e-3/px）远在门槛内。
-    constexpr float kTolerance = 1.0e-5F;
-    for (std::size_t index = 0; index < outputs.size(); ++index) {
-        const auto& [name, values] = outputs[index];
-        const auto measured = sampleDigest(*values);
-        float worst = 0.0F;
-        std::size_t at = 0;
-        for (std::size_t sample = 0; sample < kSamples; ++sample) {
-            const float difference = std::fabs(
-                measured[sample] - expected[index * kSamples + sample]);
-            if (difference > worst) {
-                worst = difference;
-                at = sample;
-            }
-        }
-        std::printf("      %-16s 最大差 %.3e（第 %zu 点：参照 %.7f 实测 %.7f）"
-                    " 均值 %.7f\n",
-                    name, static_cast<double>(worst), at,
-                    static_cast<double>(expected[index * kSamples + at]),
-                    static_cast<double>(measured[at]), meanOf(*values));
-        check(worst <= kTolerance,
-              std::string{name} + "：1024 个采样点都与参照一致（1e-5 内）");
+    compareDigest(outputs, expected);
+
+    // blend：输入是同一份程序化夹具（`warped_*` 那两组名字），不是上面 warp 的
+    // 输出——摘要要能在这里逐位重造，而 warp 的输出带着这一份实现自己的残差。
+    BlendRequest blend;
+    const auto warpedImage00 = imageFixture(0);
+    const auto warpedImage01 = imageFixture(1);
+    const auto warpedMask00 = maskFixture(0);
+    const auto warpedMask01 = maskFixture(1);
+    blend.warpedImage00 = warpedImage00;
+    blend.warpedImage01 = warpedImage01;
+    blend.warpedMask00 = warpedMask00;
+    blend.warpedMask01 = warpedMask01;
+    blend.width = kWidth;
+    blend.height = kHeight;
+    auto stitched = blendPostProcess(blend);
+    check(static_cast<bool>(stitched), "blend 接受这份输入");
+    if (!stitched) {
+        std::printf("  %s\n", stitched.error().message().c_str());
+        return 1;
     }
+    compareDigest({{"stitched", &stitched.value()}}, blendExpected);
 
     // 那个 9×9 深度卷积核：σ=1.7 算出来的。和为 1、对称，而且**中心不是最大值
     // 之外的别的东西**——把 σ 写错时这三条里至少一条会破。
@@ -226,6 +265,35 @@ int main() {
     std::printf("      修补核与包里那一份最大差 %.3e\n",
                 static_cast<double>(worstTap));
     check(worstTap < 1.0e-7F, "修补核与模型包里的逐值一致（1e-7 内）");
+
+    // blend 的 3×3 核与那条常量斜坡，同样对着包里的值。
+    const auto blendTaps = blendKernelTaps();
+    const float packedBlend[3] = {0.23899426F, 0.52201147F, 0.23899426F};
+    float worstBlendTap = 0.0F;
+    for (std::size_t tap = 0; tap < 3U; ++tap) {
+        worstBlendTap =
+            std::max(worstBlendTap, std::fabs(blendTaps[tap] - packedBlend[tap]));
+    }
+    std::printf("      blend 核与包里那一份最大差 %.3e\n",
+                static_cast<double>(worstBlendTap));
+    check(worstBlendTap < 1.0e-7F, "blend 核与模型包里的逐值一致（1e-7 内）");
+
+    // 那条斜坡：前 40 行为 1、第 57 行起为 0、中间十八级单调下降。**与包里那一份
+    // 差 1 ulp**（见头文件），所以门槛是 1e-7 而不是逐位。
+    const auto ramp = blendRowRamp();
+    bool rampShape = ramp[0] == 1.0F && ramp[39] == 1.0F && ramp[57] == 0.0F &&
+        ramp[95] == 0.0F;
+    for (std::size_t row = 40; row <= 56; ++row) {
+        if (!(ramp[row] < ramp[row - 1U])) rampShape = false;
+    }
+    check(rampShape, "blend 的常量斜坡形状对（40 行 1、十八级、57 行起 0）");
+    float worstRamp = 0.0F;
+    for (std::size_t row = 40; row <= 56; ++row) {
+        const float packed =
+            static_cast<float>(57.0 - static_cast<double>(row)) / 18.0F;
+        worstRamp = std::max(worstRamp, std::fabs(ramp[row] - packed));
+    }
+    check(worstRamp < 1.0e-7F, "blend 的常量斜坡与包里那一份在 1e-7 内");
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);
