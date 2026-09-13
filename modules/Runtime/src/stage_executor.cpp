@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/runtime/stage_executor.hpp"
 
 #include "pano/core/cpu_affinity.hpp"
@@ -140,6 +141,7 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
     for (std::size_t stageIndex = 0; stageIndex < plan_->stages().size();
          ++stageIndex) {
         const PlannedStage& stage = plan_->stages()[stageIndex];
+        ProfileScope stageProfile(stage.name);
         const auto stageBegan = std::chrono::steady_clock::now();
         // 无论这一步成功还是失败，只要它开始了就记一笔——失败时的耗时恰恰是
         // 最要紧的那份，它说明中止发生在哪一步之后。
