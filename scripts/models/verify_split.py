@@ -7,6 +7,12 @@
     python3 scripts/models/verify_split.py nnflow.onnx 切分目录/ 夹具目录/
 
 夹具目录里每个图输入一个 `<名字>.f32`（float32，按 ONNX 声明的形状）。
+
+## 门槛为什么不是"逐位"
+
+切开之后 onnxruntime 对各段的融合与整图不同，归约的求和顺序会变，于是 float32 上留一个
+~1e-6 的差。要求恰好 0 会把一个正确的切分判成错的。1e-5 是 float32 在这些量级上的噪声
+量级，而切分真出错的方式（少一段、排列的块错位）会把结果动到 0.1 以上。
 """
 import argparse
 import json
@@ -15,6 +21,8 @@ from pathlib import Path
 import numpy as np
 import onnx
 import onnxruntime
+
+TOLERANCE = 1e-5
 
 
 def session(path):
@@ -78,8 +86,8 @@ def main():
         difference = float(np.abs(np.asarray(want, np.float64) -
                                   got.astype(np.float64)).max())
         print(f"{name}: 最大差 {difference:.3e} 峰值 {np.abs(got).max():.6f}")
-        ok &= difference == 0.0
-    print("\n切分逐位等价" if ok else "\n切分改变了结果")
+        ok &= difference <= TOLERANCE
+    print(f"\n切分等价（{TOLERANCE:g} 内）" if ok else "\n切分改变了结果")
     return 0 if ok else 1
 
 
