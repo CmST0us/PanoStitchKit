@@ -4339,6 +4339,13 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
      自定义算子、换更新的运行时、或者在十处切开模型。产物 412 MB（权重 15.7 MB）也还
      没查。见 behavior-baseline §4.4——**那一节还记着一条方法上的更正**："编译器不报
      marker"不等于"跑得动"。
+
+     注册自定义算子这条路上有一个具体的缺件：`librknnrt.so` **导出**了
+     `rknn_register_custom_ops` 与 `rknn_custom_op_get_op_attr`（`nm -D` 看得到），
+     但仓库里 `third_party/rockchip/include/rknn/` 只有 `rknn_api.h`——那两个的声明在
+     厂商的 `rknn_custom_op.h` 里，而那个头不在。**不要照着 ABI 自己声明**：结构体
+     布局对不上是静默的内存损坏。要走这条路就得先把与 librknnrt 2.3.2 配套的那个头
+     取进来。
    * **PostProcesser 的 warp 与 blend 由我们自己实现。** 那半边编不上 NPU（四个
      `ScatterElements` 没有 NPU 目标，下标还是数据相关的），而它本来也不是神经网络。
 
