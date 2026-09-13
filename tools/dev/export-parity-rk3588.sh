@@ -70,7 +70,7 @@ echo "==> 推送 $head"
 ssh "$host" "test -d $bare || git init --bare -b main $bare" >/dev/null
 git push --no-verify --force "ssh://$host/~/$bare" "HEAD:refs/heads/main"
 
-echo "==> 基线 $baseline_ref（旧实现）与当前 ${head:0:8}（新链）各构建一次并导出"
+echo "==> 基线 ${baseline_ref}（旧实现）与当前 ${head:0:8}（新链）各构建一次并导出"
 ssh "$host" "
 set -e
 export GIT_LFS_SKIP_SMUDGE=1
