@@ -50,28 +50,38 @@ dji_markers='PanoPreview\.full\.bundle|ML_ImageStitcherInit|Versions/A/DualStitc
 
 rule_no_dji_runtime() {
     # 1) 产品源码：注释里提到 DJI 函数名是允许的，字符串字面量里的路径不允许。
+    #
+    # **`src` 与 `include` 已经不在这张表里**：旧实现退场了。现在的产品源码是
+    # modules / platforms / plugins / assembly / apps 这五棵树，检查范围跟着走——
+    # 漏掉一棵不会报错，只会让那棵树上的一条私有路径无人拦。
     hits=$(cd "$root" && grep -rnE "\"[^\"]*($dji_markers)" \
-        src include apps examples 2>/dev/null \
-        | grep -v '^apps/cli/stitch_macos.mm:.*_dyld_' || true)
+        modules platforms plugins assembly apps examples 2>/dev/null || true)
     if [ -n "$hits" ]; then
         report no-dji-runtime FAIL "产品源码含 DJI 私有运行时路径"
         echo "$hits" | sed 's/^/    /'
         return 0
     fi
 
-    # 2) 已构建的静态库不得引用私有 runtime 的符号或路径。
-    lib="$build_dir/lib/libpanostitchkit.a"
-    if [ -f "$lib" ]; then
-        symbols=$(nm -u "$lib" 2>/dev/null | grep -E 'ML_ImageStitcher|EisInit|DjiPisFlowAiAbHost' || true)
-        strings_hit=$(strings "$lib" 2>/dev/null | grep -E "$dji_markers" || true)
+    # 2) 已构建的**产品二进制**不得引用私有 runtime 的符号或路径。
+    #
+    # 此前查的是旧库那一个 .a。它退场之后产品制品是两个命令加二十几个静态库，
+    # 而只查其中一个等于不查——所以这里查装进 bin/ 的那两个可执行文件：它们是
+    # 整条链的闭包，任何一个静态库带进来的私有依赖都会出现在里面。
+    binaries=$(ls "$build_dir"/bin/pano-export "$build_dir"/bin/pano-inspect \
+        2>/dev/null || true)
+    if [ -z "$binaries" ]; then
+        report no-dji-runtime PASS "源码无 DJI 私有运行时依赖（未找到已构建的命令，跳过二进制检查）"
+        return 0
+    fi
+    for binary in $binaries; do
+        symbols=$(nm -u "$binary" 2>/dev/null | grep -E 'ML_ImageStitcher|EisInit|DjiPisFlowAiAbHost' || true)
+        strings_hit=$(strings "$binary" 2>/dev/null | grep -E "$dji_markers" || true)
         if [ -n "$symbols" ] || [ -n "$strings_hit" ]; then
-            report no-dji-runtime FAIL "libpanostitchkit.a 仍引用 DJI 私有运行时"
+            report no-dji-runtime FAIL "$(basename "$binary") 仍引用 DJI 私有运行时"
             return 0
         fi
-        report no-dji-runtime PASS "源码与 $(basename "$lib") 均无 DJI 私有运行时依赖"
-    else
-        report no-dji-runtime PASS "源码无 DJI 私有运行时依赖（未找到已构建的库，跳过二进制检查）"
-    fi
+    done
+    report no-dji-runtime PASS "源码与 pano-export / pano-inspect 均无 DJI 私有运行时依赖" 
 }
 
 rule_no_vendor_headers() {

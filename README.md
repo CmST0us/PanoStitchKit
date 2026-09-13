@@ -43,24 +43,25 @@ dist/PanoStitchKit/bin/pano-export input.OSV output.mp4 \
 ```
 
 安装目录包含库、公开头文件、命令、模型和算法资源，可以整体移动。
-外部工程使用 `find_package(PanoStitchKit CONFIG REQUIRED)` 和
-`PanoStitchKit::panostitchkit`；完整示例见 [SDK 使用说明](docs/sdk.md)。
+外部工程使用 `find_package(PanoStitchKit CONFIG REQUIRED)` 与
+`PanoStitchKit::Assembly`（组合根）或 `PanoStitchKit::Kit`（会话 API）；完整示例见
+[SDK 使用说明](docs/sdk.md)。
 
 ## 目录
 
 | 目录 | 用途 |
 | --- | --- |
-| `modules/` | 新架构的平台中立模块：Core / Contracts / Platform / Runtime |
-| `include/panostitchkit/` | 现有 SDK 公开接口（迁移期保留） |
-| `src/` | 算法、平台实现、内部类型和 shader 源码 |
+| `modules/` | 平台中立模块：Core / Contracts / Platform / Runtime / Kit |
+| `platforms/` | 平台实现：provider（Metal / GLES / Rockchip / Apple）与 interop |
+| `plugins/` | 配方（studio1211、高精度）、容器（OSV / MP4 / HEVC）、相机（DJI） |
+| `assembly/` | 组合根：唯一允许同时依赖 platforms 与 plugins 的地方 |
 | `apps/cli/` | `pano-export` 拼接命令、`pano-inspect` 元数据工具 |
 | `cmake/` | 构建依赖、资源校验、安装与 CMake package |
 | `resources/` | 随仓库提供的运行模型、标定与遮罩 |
 | `third_party/rockchip/` | Linux ARM64 的 MPP/RGA/RKNN 头文件与用户态库 |
 | `examples/` | CMake SDK 集成和可选终端界面示例 |
-| `tests/` | SDK 回归测试及其固定参考数据，默认不编译 |
+| `tests/` | 安装包验证与少数跨层集成用例，默认不编译 |
 | `scripts/` | 构建所需 Metal 生成器和模型维护工具 |
-| `research/` | 研究对照工具，默认不构建、不安装 |
 | `tools/dev/` | 边界检查与资产清单等工程治理工具 |
 | `docs/` | 构建、使用、资源、平台限制与[重构 Roadmap](docs/ROADMAP.md) |
 

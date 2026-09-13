@@ -42,8 +42,8 @@ if(APPLE AND PSK_METAL_TOOLS_FOUND)
     set(PSK_METAL_PROVIDER_METALLIB
         "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation.metallib")
     set(PSK_METAL_PROVIDER_AIR_SOURCES
-        "${PROJECT_SOURCE_DIR}/src/metal/global_rotation_vertex.air.ll"
-        "${PROJECT_SOURCE_DIR}/src/metal/global_rotation_fragment.air.ll")
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/global_rotation_vertex.air.ll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/global_rotation_fragment.air.ll")
     add_custom_command(OUTPUT "${PSK_METAL_PROVIDER_AIR_HEADER}"
         BYPRODUCTS "${PSK_METAL_PROVIDER_METALLIB}"
         COMMAND "${Python3_EXECUTABLE}"
@@ -52,6 +52,7 @@ if(APPLE AND PSK_METAL_TOOLS_FOUND)
             --header "${PSK_METAL_PROVIDER_AIR_HEADER}"
             --air-as "${PSK_air-as_EXECUTABLE}"
             --metallib "${PSK_metallib_EXECUTABLE}"
+            --sources "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
         DEPENDS "${PROJECT_SOURCE_DIR}/scripts/build_global_rotation_air.py"
                 ${PSK_METAL_PROVIDER_AIR_SOURCES}
         COMMENT "Building the Metal provider's embedded global rotation AIR"

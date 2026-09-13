@@ -12,10 +12,16 @@ def main():
     parser.add_argument('--header', type=Path)
     parser.add_argument('--air-as', type=Path, help='Assembler selected by the macOS CMake toolchain')
     parser.add_argument('--metallib', type=Path, help='Linker selected by the macOS CMake toolchain')
+    # 着色器源码的目录。默认是 Metal provider 自己的 shaders/——它是唯一的消费者。
+    # 旧实现退场之前这两个 .air.ll 住在 src/metal/ 并由两处引用（旧库与 provider）。
+    parser.add_argument('--sources', type=Path,
+                        help='Directory holding global_rotation_{vertex,fragment}.air.ll')
     args = parser.parse_args()
     assembler = [str(args.air_as)] if args.air_as else ['xcrun', '--sdk', 'macosx', 'air-as']
     linker = [str(args.metallib)] if args.metallib else ['xcrun', '--sdk', 'macosx', 'metallib']
-    sources = Path(__file__).resolve().parent.parent / 'src' / 'metal'
+    sources = args.sources.resolve() if args.sources else (
+        Path(__file__).resolve().parent.parent / 'platforms' / 'providers' / 'metal'
+        / 'shaders')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='psk-global-air-') as temp:
         objects = []

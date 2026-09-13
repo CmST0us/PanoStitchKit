@@ -1,6 +1,4 @@
-install(TARGETS panostitchkit EXPORT PanoStitchKitTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(DIRECTORY include/panostitchkit DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-# 新架构的那三十个 target。见那个文件的抬头：此前它们一个都没装出去。
+# SDK 的出口。旧库退场之后这里只有新架构的那二十八个 target，见那个文件的抬头。
 include(cmake/SdkExport.cmake)
 install(EXPORT PanoStitchKitTargets NAMESPACE PanoStitchKit:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PanoStitchKit)
 if(PANOSTITCHKIT_INSTALL_RESOURCES)
