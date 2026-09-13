@@ -348,6 +348,100 @@ void testExplicitTransferRoundTrip(const GlApi& api) {
     }
 }
 
+// **产品形状的宽面，逐字节相同。** 这一条是为一个真缺陷立的。
+//
+// `uploadFromHost` 与 `copyToHost` 原先都是**逐行**调 `glTexSubImage2D` /
+// `glReadPixels`（注释写的理由是"源的行跨度可能带 padding"），而那条路在宽面上是
+// 错的：7680×768 的面上传再读回，从 x≈2059 起出现越来越密的像素重复，每行同一列
+// 开始，44%–49% 的字节不同。板子上**每一帧都在过这条路**（seam 就是这个形状），
+// 所以那是一个每帧都在发生的损坏，而它此前没有任何用例看得见——上面那条 16×8 的
+// 往返在窄面上恰好是对的。
+//
+// 修法是整幅传输一次。这条用例守的是不要退回逐行：**它必须是产品的宽度**，
+// 窄面复现不出来。
+void testWideSurfaceRoundTrip(const GlApi& api) {
+    auto pool = GlesResourcePool::create(api);
+    if (!pool) return;
+    auto hostPool = HostResourcePool::create();
+    auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
+    GlesResourceAccess access{pool.value(), hostAccess};
+
+    // 产品那条链上 seam 的形状（`--seam-width 7680`）。
+    const ImageDescriptor descriptor = rgba8(7680, 768);
+
+    // **内容必须是高频的。** 像素重复那种损坏在平滑图上看不见；这里每个像素的四个
+    // 通道都随 x 与 y 变，而且带一个按列的高频项。
+    auto sourceLease = hostPool->acquireImage(descriptor);
+    if (!sourceLease) return;
+    {
+        auto view = hostAccess->mapOutput(sourceLease.value(), descriptor);
+        if (!view) return;
+        auto plane = view.value()->plane(0U);
+        if (!plane) return;
+        for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+            std::uint8_t* row = plane.value().data + y * plane.value().rowStride;
+            for (std::uint32_t x = 0; x < descriptor.width; ++x) {
+                row[x * 4U + 0U] = static_cast<std::uint8_t>(x & 0xffU);
+                row[x * 4U + 1U] = static_cast<std::uint8_t>((x / 7U + y) & 0xffU);
+                row[x * 4U + 2U] = static_cast<std::uint8_t>((x * 3U + y * 5U) & 0xffU);
+                row[x * 4U + 3U] = static_cast<std::uint8_t>(x % 97U == 0U ? 0U : 255U);
+            }
+        }
+    }
+    auto sourcePublished = std::move(sourceLease).value().publish(Completion{});
+    if (!sourcePublished) return;
+    const ImageSurface hostSource{descriptor, std::move(sourcePublished).value()};
+
+    auto deviceLease = pool.value()->acquireImage(descriptor);
+    if (!deviceLease) return;
+    auto uploaded =
+        access.uploadFromHost(hostSource, deviceLease.value(), descriptor);
+    check(uploaded.hasValue(), "宽面上传成功");
+    if (!uploaded) {
+        std::printf("  [调试] %s\n", uploaded.error().message().c_str());
+        return;
+    }
+    auto devicePublished = std::move(deviceLease).value().publish(Completion{});
+    if (!devicePublished) return;
+    const ImageSurface onDevice{descriptor, std::move(devicePublished).value()};
+
+    auto landing = hostPool->acquireImage(descriptor);
+    if (!landing) return;
+    auto landed = access.copyToHost(onDevice, descriptor, std::move(landing).value());
+    check(landed.hasValue(), "宽面回读成功");
+    if (!landed) {
+        std::printf("  [调试] %s\n", landed.error().message().c_str());
+        return;
+    }
+    const ImageSurface back{descriptor, std::move(landed).value()};
+
+    auto want = hostAccess->mapRead(hostSource);
+    auto got = hostAccess->mapRead(back);
+    if (!want || !got) return;
+    auto wantPlane = want.value()->plane(0U);
+    auto gotPlane = got.value()->plane(0U);
+    if (!wantPlane || !gotPlane) return;
+    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) * 4U;
+    std::size_t differing = 0;
+    std::size_t firstColumn = descriptor.width;
+    for (std::uint32_t y = 0; y < descriptor.height; ++y) {
+        const std::uint8_t* a = wantPlane.value().data + y * wantPlane.value().rowStride;
+        const std::uint8_t* b = gotPlane.value().data + y * gotPlane.value().rowStride;
+        for (std::size_t at = 0; at < rowBytes; ++at) {
+            if (a[at] == b[at]) continue;
+            ++differing;
+            if (at / 4U < firstColumn) firstColumn = at / 4U;
+        }
+    }
+    // 差在哪一列**要打出来**：那个缺陷的指纹正是"每行从同一列开始"。
+    std::printf("  宽面往返：%ux%u，不同的字节 %zu / %zu%s\n", descriptor.width,
+                descriptor.height, differing, rowBytes * descriptor.height,
+                differing == 0U ? ""
+                                : ("，最早在第 " + std::to_string(firstColumn) +
+                                   " 列").c_str());
+    check(differing == 0U, "产品形状的宽面上传再读回逐字节相同");
+}
+
 }  // namespace
 
 int main() {
@@ -364,6 +458,7 @@ int main() {
     testLeaseLifecycle(context.api());
     testNothingIsMappable(context.api());
     testExplicitTransferRoundTrip(context.api());
+    testWideSurfaceRoundTrip(context.api());
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);
