@@ -1,5 +1,6 @@
 #include "pano/recipes/highprecision/inference.hpp"
 
+#include "pano/recipes/highprecision/metal_prepare.hpp"
 #include <cstring>
 #include <optional>
 #include <utility>
@@ -73,6 +74,8 @@ struct HighPrecisionInference::State {
     std::unique_ptr<BackboneModel> backbone;
     std::unique_ptr<FlowModel> flow;
     std::unique_ptr<PostModels> post;
+    std::unique_ptr<MetalPrepare> prepare;
+    bool metalPreparation = false, metalTensorIO = false;
 
     // 一帧的时序输入与结果。历史只在 blend 成功之后才滚动。
     struct Frame {
@@ -104,10 +107,11 @@ void HighPrecisionInference::resetHistory() noexcept {
     state_->frames = 0;
 }
 
-Result<std::unique_ptr<HighPrecisionInference>> HighPrecisionInference::create(
-    const std::string& modelRoot, std::size_t width, std::size_t height,
-    CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
-    std::shared_ptr<ResourceAccess> access, ResourceDomainID domain) {
+Result<std::unique_ptr<HighPrecisionInference>>
+HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, std::size_t height,
+                               CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
+                               std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
+                               bool metalPreparation, bool metalTensorIO) {
     if (access == nullptr || !domain.valid()) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "推理需要一个资源域和它的访问器来读输入、写输出");
@@ -119,6 +123,14 @@ Result<std::unique_ptr<HighPrecisionInference>> HighPrecisionInference::create(
     auto state = std::make_unique<State>();
     state->access = std::move(access);
     state->domain = domain;
+    state->metalPreparation = metalPreparation;
+    state->metalTensorIO = metalTensorIO;
+    if (metalPreparation || metalTensorIO) {
+        auto prepare = MetalPrepare::create();
+        if (!prepare)
+            return std::move(prepare).error();
+        state->prepare = std::move(prepare).value();
+    }
     state->width = width;
     state->height = height;
 
@@ -215,7 +227,8 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         }
         PreparedImage prepared[2];
         for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto result = prepareImage(eyes[slot]);
+            auto result = state_->metalPreparation ? state_->prepare->prepare(eyes[slot])
+                                                   : prepareImage(eyes[slot]);
             if (!result) return std::move(result).error();
             prepared[slot] = std::move(result).value();
         }
@@ -236,20 +249,47 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         if (!flows) return std::move(flows).error();
 
         ImageTensors images;
-        for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto tensor = packTensor(eyes[slot]);
-            if (!tensor) return std::move(tensor).error();
-            images[slot] = std::move(tensor).value();
+        ImageTensorViews imageViews;
+        if (state_->metalTensorIO) {
+            auto packed = state_->prepare->packPair({eyes[0], eyes[1]});
+            if (!packed)
+                return std::move(packed).error();
+            imageViews = packed.value();
+        } else {
+            for (unsigned slot = 0; slot < 2; ++slot) {
+                auto tensor = packTensor(eyes[slot]);
+                if (!tensor)
+                    return std::move(tensor).error();
+                images[slot] = std::move(tensor).value();
+                imageViews[slot] = images[slot];
+            }
         }
         const ImageTensors masks = {prepared[0].mask, prepared[1].mask};
-        auto warped = state_->post->warp(images, flows.value(), masks);
+        ImageBuffer gpuImages[2];
+        platforms::apple::CoreMlOutputReader reader;
+        if (state_->metalTensorIO) {
+            reader =
+                [&](const platforms::apple::CoreMlOutputView &view) -> Result<std::vector<float>> {
+                const auto &name = view.tensor->name;
+                if (name != "warped_image_00" && name != "warped_image_01")
+                    return view.copy();
+                const unsigned slot = name == "warped_image_00" ? 0U : 1U;
+                auto image = state_->prepare->unpack(view);
+                if (!image)
+                    return std::move(image).error();
+                gpuImages[slot] = std::move(image).value();
+                return std::vector<float>{};
+            };
+        }
+        auto warped = state_->post->warpViews(imageViews, flows.value(), masks, reader);
         if (!warped) return std::move(warped).error();
 
         std::vector<ResourceLease> published;
         published.reserve(2);
         for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto bytes = unpackTensor(warped.value().images[slot],
-                                       state_->width, state_->height);
+            auto bytes = state_->metalTensorIO ? Result<ImageBuffer>{std::move(gpuImages[slot])}
+                                               : unpackTensor(warped.value().images[slot],
+                                                              state_->width, state_->height);
             if (!bytes) return std::move(bytes).error();
             auto lease = publishImage(*state_->access, std::move(outputs[slot]),
                                       request.output, bytes.value().span());
@@ -271,20 +311,41 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
                          "blend 之前必须有一次成功的 warp：遮罩来自那一步");
     }
     ImageTensors images;
-    for (unsigned slot = 0; slot < 2U; ++slot) {
-        auto tensor = packTensor(eyes[slot]);
-        if (!tensor) return std::move(tensor).error();
-        images[slot] = std::move(tensor).value();
+    ImageTensorViews imageViews;
+    if (state_->metalTensorIO) {
+        auto packed = state_->prepare->packPair({eyes[0], eyes[1]});
+        if (!packed)
+            return std::move(packed).error();
+        imageViews = packed.value();
+    } else {
+        for (unsigned slot = 0; slot < 2; ++slot) {
+            auto tensor = packTensor(eyes[slot]);
+            if (!tensor)
+                return std::move(tensor).error();
+            images[slot] = std::move(tensor).value();
+            imageViews[slot] = images[slot];
+        }
     }
-    auto blended =
-        state_->post->blend(images, state_->pendingFrame.value().masks);
+    ImageBuffer gpuImage;
+    platforms::apple::CoreMlOutputReader reader;
+    if (state_->metalTensorIO) {
+        reader = [&](const platforms::apple::CoreMlOutputView &view) -> Result<std::vector<float>> {
+            auto image = state_->prepare->unpack(view);
+            if (!image)
+                return std::move(image).error();
+            gpuImage = std::move(image).value();
+            return std::vector<float>{};
+        };
+    }
+    auto blended = state_->post->blendViews(imageViews, state_->pendingFrame.value().masks, reader);
     if (!blended) {
         // 失败时丢掉待定帧。留着它会让下一帧拿一个半成品当历史。
         state_->pendingFrame.reset();
         return std::move(blended).error();
     }
-    auto bytes =
-        unpackTensor(blended.value(), state_->width, state_->height);
+    auto bytes = state_->metalTensorIO
+                     ? Result<ImageBuffer>{std::move(gpuImage)}
+                     : unpackTensor(blended.value(), state_->width, state_->height);
     if (!bytes) {
         state_->pendingFrame.reset();
         return std::move(bytes).error();

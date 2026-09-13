@@ -105,3 +105,19 @@ GPU 端使用有固定槽位的 shared buffer 缓存，提交完成后才读回�
 
 Metal 编译禁用快速数学，用显式 fma、half 量化和整数舍入复现主机数值路径。
 没有用另一个近似高斯替代原模糊，也没有改动补偿历史或七张柱面补偿表的交接。
+
+### macOS 高精度前处理与模型张量转换
+
+`HighPrecisionAssets::metalPreparation` 和 `metalTensorIO` 默认开启。前者执行Metal
+金字塔/面积缩放/小张量打包，后者将高分辨率输入写入共享Metal张量，并直接转换
+Core ML的原始输出。CLI分别以 `--cpu-preparation`、`--cpu-model-io` 关闭作性能对照。
+模型计算策略、量化和历史顺序不变；所选Metal路径初始化失败会报错。
+
+Core ML的自定义输出reader只能在同步回调期间借用 `CoreMlOutputView`；必须完成
+逻辑元素有限值校验并保留stride语义，不能保留原始指针到回调之外。默认reader仍
+返回独立拥有的float数组。Metal打包的借用span由每会话固定槽位保活，同槽位再次
+打包或实例销毁会失效；调用及张量消费必须串行。
+
+`PANO_PROFILE=1` 向stderr输出分层TSV计时。作用域含子调用，不能直接相加；Metal
+等待时间含提交/排队，不是纯GPU时间。正常测速关闭诊断。当前host域图像交接仍然
+存在，这些优化不等于整条后处理链已零复制。

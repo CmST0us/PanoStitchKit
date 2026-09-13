@@ -405,13 +405,23 @@ std::size_t PostModels::predictionCount() const noexcept {
     return warp_->predictionCount() + blend_->predictionCount();
 }
 
-Result<WarpOutput> PostModels::warp(const ImageTensors& images,
-                                    const Flows& flows,
-                                    const ImageTensors& masks) const {
-    const std::span<const float> inputs[6] = {
-        viewOf(images[0]), viewOf(images[1]), viewOf(flows[0]),
-        viewOf(flows[1]),  viewOf(masks[0]),  viewOf(masks[1])};
-    auto predicted = warp_->predict(std::span{inputs, 6});
+Result<WarpOutput> PostModels::warp(const ImageTensors &images, const Flows &flows,
+                                    const ImageTensors &masks,
+                                    const platforms::apple::CoreMlOutputReader &reader) const {
+    return warpViews({images[0], images[1]}, flows, masks, reader);
+}
+Result<std::vector<float>>
+PostModels::blend(const ImageTensors &images, const ImageTensors &masks,
+                  const platforms::apple::CoreMlOutputReader &reader) const {
+    return blendViews({images[0], images[1]}, masks, reader);
+}
+
+Result<WarpOutput> PostModels::warpViews(const ImageTensorViews &images, const Flows &flows,
+                                         const ImageTensors &masks,
+                                         const platforms::apple::CoreMlOutputReader &reader) const {
+    const std::span<const float> inputs[6] = {images[0],        images[1],        viewOf(flows[0]),
+                                              viewOf(flows[1]), viewOf(masks[0]), viewOf(masks[1])};
+    auto predicted = warp_->predict(std::span{inputs, 6}, reader);
     if (!predicted) return std::move(predicted).error();
     if (predicted.value().size() != 4U) {
         return makeError(domain::contracts, ErrorCode::invalidFormat,
@@ -425,12 +435,12 @@ Result<WarpOutput> PostModels::warp(const ImageTensors& images,
     return output;
 }
 
-Result<std::vector<float>> PostModels::blend(const ImageTensors& images,
-                                             const ImageTensors& masks) const {
-    const std::span<const float> inputs[4] = {
-        viewOf(images[0]), viewOf(images[1]), viewOf(masks[0]),
-        viewOf(masks[1])};
-    auto predicted = blend_->predict(std::span{inputs, 4});
+Result<std::vector<float>>
+PostModels::blendViews(const ImageTensorViews &images, const ImageTensors &masks,
+                       const platforms::apple::CoreMlOutputReader &reader) const {
+    const std::span<const float> inputs[4] = {images[0], images[1], viewOf(masks[0]),
+                                              viewOf(masks[1])};
+    auto predicted = blend_->predict(std::span{inputs, 4}, reader);
     if (!predicted) return std::move(predicted).error();
     if (predicted.value().size() != 1U) {
         return makeError(domain::contracts, ErrorCode::invalidFormat,

@@ -111,12 +111,14 @@ Status registerHighPrecision(Machine& machine,
     // `cnn_units = all`、`post_units = cpu_and_gpu`），而数值一致性是策略相关的。
     const auto cnnUnits = platforms::apple::CoreMlComputeUnits::all;
     const auto postUnits = platforms::apple::CoreMlComputeUnits::cpuAndGpu;
-    auto factory = [modelRoot = assets.modelRoot, width, height, cnnUnits,
-                    postUnits, hostAccess]() -> std::shared_ptr<InferenceProviding> {
-        auto made = hp::HighPrecisionInference::create(
-            modelRoot, width, height, cnnUnits, postUnits, hostAccess,
-            domains::host);
-        if (!made) return nullptr;
+    auto factory = [modelRoot = assets.modelRoot, width, height, cnnUnits, postUnits, hostAccess,
+                    metalPreparation = assets.metalPreparation,
+                    metalTensorIO = assets.metalTensorIO]() -> std::shared_ptr<InferenceProviding> {
+        auto made = hp::HighPrecisionInference::create(modelRoot, width, height, cnnUnits,
+                                                       postUnits, hostAccess, domains::host,
+                                                       metalPreparation, metalTensorIO);
+        if (!made)
+            return nullptr;
         return std::shared_ptr<InferenceProviding>{
             std::move(made).value().release()};
     };

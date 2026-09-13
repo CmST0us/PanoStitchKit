@@ -1,8 +1,10 @@
 #include "tensor_read.hpp"
 
+#include "pano/platforms/apple/coreml.hpp"
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "pano/core/half.hpp"
@@ -75,3 +77,28 @@ bool readTensor(const void* source, bool half,
 }
 
 }  // namespace pano::platforms::apple::detail
+
+namespace pano::platforms::apple {
+Result<std::vector<float>> CoreMlOutputView::copy() const {
+    if (!data || !tensor || tensor->shape.empty() || strides.size() != tensor->shape.size())
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid tensor view");
+    std::size_t count = 1, extent = 1;
+    const std::size_t maximum = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    for (std::size_t i = 0; i < strides.size(); ++i) {
+        if (!strides[i] || !tensor->shape[i])
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "Invalid tensor stride/shape");
+        if (tensor->shape[i] > maximum / count ||
+            (tensor->shape[i] - 1) > (maximum - extent) / strides[i])
+            return makeError(domain::platform, ErrorCode::outOfBounds, "Tensor extent overflow");
+        count *= tensor->shape[i];
+        extent += (tensor->shape[i] - 1) * strides[i];
+    }
+    std::vector<float> values(count);
+    if (!detail::readTensor(data, tensor->type == CoreMlDataType::float16, tensor->shape, strides,
+                            values))
+        return makeError(domain::platform, ErrorCode::invalidFormat,
+                         "Non-finite model output: " + tensor->name);
+    return values;
+}
+} // namespace pano::platforms::apple

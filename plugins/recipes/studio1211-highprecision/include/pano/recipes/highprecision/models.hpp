@@ -82,6 +82,7 @@ private:
     std::unique_ptr<platforms::apple::CoreMlModel> model_;
 };
 
+using ImageTensorViews = std::array<std::span<const float>, 2>;
 using ImageTensors = std::array<std::vector<float>, 2>;
 
 struct WarpOutput {
@@ -96,10 +97,18 @@ public:
         const std::string& modelRoot, std::size_t width, std::size_t height,
         CoreMlComputeUnits units);
 
-    Result<WarpOutput> warp(const ImageTensors& images, const Flows& flows,
-                            const ImageTensors& masks) const;
-    Result<std::vector<float>> blend(const ImageTensors& images,
-                                     const ImageTensors& masks) const;
+    Result<WarpOutput> warp(const ImageTensors &images, const Flows &flows,
+                            const ImageTensors &masks,
+                            const platforms::apple::CoreMlOutputReader &reader = {}) const;
+    Result<std::vector<float>> blend(const ImageTensors &images, const ImageTensors &masks,
+                                     const platforms::apple::CoreMlOutputReader &reader = {}) const;
+
+    Result<WarpOutput> warpViews(const ImageTensorViews &images, const Flows &flows,
+                                 const ImageTensors &masks,
+                                 const platforms::apple::CoreMlOutputReader &reader = {}) const;
+    Result<std::vector<float>>
+    blendViews(const ImageTensorViews &images, const ImageTensors &masks,
+               const platforms::apple::CoreMlOutputReader &reader = {}) const;
 
     std::size_t width() const noexcept { return width_; }
     std::size_t height() const noexcept { return height_; }

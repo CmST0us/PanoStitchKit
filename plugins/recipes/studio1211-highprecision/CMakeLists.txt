@@ -9,6 +9,7 @@ add_library(pano_recipe_highprecision STATIC
     src/inference.cpp
     src/models.cpp
     src/post_process.cpp
+    src/metal_prepare.cpp
     src/prepare.cpp
     src/temporal.cpp
     src/tensor.cpp
@@ -19,7 +20,7 @@ target_include_directories(pano_recipe_highprecision
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_recipe_highprecision
     PUBLIC Pano::Core Pano::Contracts Pano::HostProvider Pano::Runtime
-           Pano::ProviderAppleCoreMl Pano::CameraDji)
+           Pano::ProviderAppleCoreMl Pano::CameraDji Pano::ProviderMetal)
 target_compile_features(pano_recipe_highprecision PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_highprecision PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
@@ -81,4 +82,11 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME recipe.highprecision.pyramid COMMAND pano_test_highprecision_pyramid)
     set_tests_properties(recipe.highprecision.pyramid PROPERTIES
         TIMEOUT 30 LABELS "modules;recipes")
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_highprecision_metal_prepare tests/test_metal_prepare.cpp)
+    target_link_libraries(pano_test_highprecision_metal_prepare PRIVATE Pano::RecipeHighPrecision)
+    add_test(NAME recipe.highprecision.metal_prepare COMMAND pano_test_highprecision_metal_prepare)
+    set_tests_properties(recipe.highprecision.metal_prepare PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()

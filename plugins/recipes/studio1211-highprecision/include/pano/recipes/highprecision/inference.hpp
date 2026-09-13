@@ -60,26 +60,27 @@ public:
     //
     // 两个计算单元策略分开给：产品对 CNN 与后处理用的**不是同一档**，而数值
     // 一致性是策略相关的——合成一个会让"这份证据是在哪种策略下取的"不可知。
-    static Result<std::unique_ptr<HighPrecisionInference>> create(
-        const std::string& modelRoot, std::size_t width, std::size_t height,
-        CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
-        std::shared_ptr<ResourceAccess> access, ResourceDomainID domain);
+  static Result<std::unique_ptr<HighPrecisionInference>>
+  create(const std::string &modelRoot, std::size_t width, std::size_t height,
+         CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
+         std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
+         bool metalPreparation = true, bool metalTensorIO = true);
 
-    ~HighPrecisionInference() override;
+  ~HighPrecisionInference() override;
 
-    bool supports(const InferenceRequest& request) const override;
-    // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。
-    bool requiresPerSessionInstance() const noexcept override { return true; }
-    Result<std::vector<ResourceLease>> submit(
-        const InferenceRequest& request, std::span<const ImageSurface> inputs,
-        std::span<WritableLease> outputs) override;
+  bool supports(const InferenceRequest &request) const override;
+  // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。
+  bool requiresPerSessionInstance() const noexcept override { return true; }
+  Result<std::vector<ResourceLease>> submit(const InferenceRequest &request,
+                                            std::span<const ImageSurface> inputs,
+                                            std::span<WritableLease> outputs) override;
 
-    // 已经提交成功的帧数。只在 `blend` 成功之后增长。
-    std::uint64_t frameCount() const noexcept;
-    // 有没有一个等着 `blend` 的待定帧。
-    bool pending() const noexcept;
-    // seek 或几何变化之后必须调用。
-    void resetHistory() noexcept;
+  // 已经提交成功的帧数。只在 `blend` 成功之后增长。
+  std::uint64_t frameCount() const noexcept;
+  // 有没有一个等着 `blend` 的待定帧。
+  bool pending() const noexcept;
+  // seek 或几何变化之后必须调用。
+  void resetHistory() noexcept;
 
 private:
     struct State;

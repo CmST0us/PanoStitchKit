@@ -27,8 +27,8 @@ CoreMlModel::~CoreMlModel() = default;
 
 std::size_t CoreMlModel::predictionCount() const noexcept { return 0; }
 
-Result<std::vector<std::vector<float>>> CoreMlModel::predict(
-    std::span<const std::span<const float>>) const {
+Result<std::vector<std::vector<float>>>
+CoreMlModel::predict(std::span<const std::span<const float>>, const CoreMlOutputReader &) const {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "这个平台上没有 Core ML");
 }
