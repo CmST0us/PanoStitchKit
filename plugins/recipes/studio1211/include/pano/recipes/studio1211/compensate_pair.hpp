@@ -49,6 +49,11 @@ using PairCorrection = std::function<Result<std::array<platforms::host::ImageBuf
     platforms::host::ImageSpan, platforms::host::ImageSpan,
     const platforms::host::AiCompensation&)>;
 
+using PairCorrectionInto = std::function<Status(
+    platforms::host::ImageSpan, platforms::host::ImageSpan,
+    const platforms::host::AiCompensation&,
+    const std::array<std::span<std::uint8_t>, 2>&, const std::array<std::size_t, 2>&)>;
+
 class Studio1211PairCompensation : public ComputeProviding {
 public:
     // `useLsc` 与 `statistics` 的含义与 `Studio1211AiCompute` 完全一致：前者只改
@@ -59,7 +64,7 @@ public:
         std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
         bool useLsc = false,
         std::shared_ptr<AiCompensationStatistics> statistics = nullptr,
-        PairCorrection correction = {});
+        PairCorrection correction = {}, PairCorrectionInto correctionInto = {});
 
     bool supports(const ComputeRequest& request) const override;
     // 见抬头：补偿的两条历史在这里面。
@@ -84,6 +89,7 @@ private:
     ResourceDomainID domain_;
     AiCompensationSession compensation_;
     PairCorrection correction_;
+    PairCorrectionInto correctionInto_;
     std::shared_ptr<CompensationTableExchange> tables_ =
         std::make_shared<CompensationTableExchange>();
 };

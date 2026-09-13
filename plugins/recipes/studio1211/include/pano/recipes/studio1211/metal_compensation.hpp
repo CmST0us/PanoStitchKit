@@ -12,6 +12,10 @@ class MetalCompensation final : public AiCompensationStatistics {
     prepare(const platforms::host::ImageSpan &, const platforms::host::ImageSpan &,
             std::uint32_t top, std::uint32_t roiHeight, std::uint32_t width,
             std::uint32_t height) override;
+    Status correctInto(platforms::host::ImageSpan, platforms::host::ImageSpan,
+                       const platforms::host::AiCompensation&,
+                       const std::array<std::span<std::uint8_t>, 2>& destinations,
+                       const std::array<std::size_t, 2>& rowStrides);
     Result<std::array<platforms::host::ImageBuffer, 2>>
     correct(platforms::host::ImageSpan, platforms::host::ImageSpan,
             const platforms::host::AiCompensation &);

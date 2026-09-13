@@ -61,6 +61,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     // gpuCompensation 只供同数值路径的 CPU 性能对照，不切换算法或历史。
     std::shared_ptr<recipes::studio1211::AiCompensationStatistics> statistics;
     recipes::studio1211::PairCorrection correction;
+    recipes::studio1211::PairCorrectionInto correctionInto;
 #if !defined(__APPLE__)
     if (Machine::GpuHandles* handles = machine.gpu();
         handles != nullptr && handles->usingGles) {
@@ -79,6 +80,10 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         statistics = gpu.value();
         correction = [gpu = gpu.value()](auto first, auto second, const auto& gains) {
             return gpu->correct(first, second, gains);
+        };
+        correctionInto = [gpu = gpu.value()](auto first, auto second, const auto& gains,
+                                             const auto& targets, const auto& strides) {
+            return gpu->correctInto(first, second, gains, targets, strides);
         };
         machine.noteBackend("recipe.compensation.statistics", true,
                             "Metal 裁剪/模糊与逐像素校正，主机增益求解");
@@ -120,10 +125,10 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     // 任何已有计划——而**每会话一个**是它的性质，不是一个选择：补偿的历史在里面。
     if (Status added = registry.addPerSession<ComputeProviding>(
             kPairCompensation, hostDevice,
-            [hostAccess, statistics, correction] {
+            [hostAccess, statistics, correction, correctionInto] {
                 return std::make_shared<
                     recipes::studio1211::Studio1211PairCompensation>(
-                    hostAccess, domains::host, /*useLsc=*/false, statistics, correction);
+                    hostAccess, domains::host, /*useLsc=*/false, statistics, correction, correctionInto);
             });
         !added) {
         return std::move(added).error();

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -35,6 +36,26 @@
 #include "pano/core/result.hpp"
 
 namespace pano::platforms::host {
+
+// Large image allocations occupy whole, aligned pages so a device adapter may
+// borrow them without copying. Logical sizes, row strides and lease ownership
+// remain unchanged. Small allocations retain ordinary allocator behavior.
+template<class T> struct ImageStorageAllocator {
+    using value_type = T;
+    ImageStorageAllocator() = default;
+    template<class U> ImageStorageAllocator(const ImageStorageAllocator<U>&) {}
+    T* allocate(std::size_t count) {
+        if (count > std::size_t(-1) / sizeof(T)) throw std::bad_array_new_length{};
+        const auto bytes = count * sizeof(T);
+        return static_cast<T*>(bytes >= 65536
+            ? ::operator new(bytes, std::align_val_t{65536}) : ::operator new(bytes));
+    }
+    void deallocate(T* p, std::size_t count) noexcept {
+        if (count * sizeof(T) >= 65536) ::operator delete(p, std::align_val_t{65536});
+        else ::operator delete(p);
+    }
+    template<class U> bool operator==(const ImageStorageAllocator<U>&) const noexcept { return true; }
+};
 
 class HostResourcePool : public ResourceOwner,
                          public std::enable_shared_from_this<HostResourcePool> {
@@ -106,7 +127,7 @@ private:
     HostResourcePool() = default;
 
     struct Block {
-        std::vector<std::uint8_t> bytes;
+        std::vector<std::uint8_t, ImageStorageAllocator<std::uint8_t>> bytes;
         std::size_t rowStride = 0;
         // 第二个平面在块内的字节偏移与行跨度。0 表示单平面。
         std::size_t secondPlaneOffset = 0;

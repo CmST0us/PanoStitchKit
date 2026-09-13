@@ -1,5 +1,8 @@
 #include "pano/recipes/highprecision/metal_prepare.hpp"
 #include "pano/recipes/highprecision/tensor.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
+#include "pano/platforms/metal/context.hpp"
+#include "pano/platforms/metal/resource_cache.hpp"
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +17,38 @@ int main() {
     if (!gpu) {
         std::fprintf(stderr, "%s\n", gpu.error().message().c_str());
         return 1;
+    }
+    // Whole-page lease storage: GPU pack/unpack must use the exact backing,
+    // preserve byte quantization, and never wrap partial/unaligned pages.
+    {
+        namespace host = platforms::host; namespace metal = platforms::metal;
+        auto pool = host::HostResourcePool::create();
+        ImageDescriptor d; d.width = 512; d.height = 128;
+        d.sample = SampleType::unorm8; d.channels = ChannelOrder::bgra;
+        d.bitsPerSample = 8; d.hasAlpha = true;
+        auto lease = pool->acquireImage(d);
+        if (!lease) return 1;
+        auto bytes = pool->bytesFor(lease.value().descriptor());
+        if (!bytes || reinterpret_cast<std::uintptr_t>(bytes.value().data()) % 65536) return 1;
+        metal::MetalContext ctx;
+        if (!ctx.initialize("#include <metal_stdlib>\nusing namespace metal;", false)) return 1;
+        metal::AutoreleasePool autorelease(ctx.runtime());
+        auto borrowed = metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), bytes.value().data(), bytes.value().size());
+        if (!borrowed || ctx.runtime().send<void*>(borrowed, "contents") != bytes.value().data() ||
+            metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), bytes.value().data()+1, bytes.value().size()-1) ||
+            metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), bytes.value().data(), bytes.value().size()-1)) return 1;
+        for (std::size_t i=0; i<bytes.value().size(); ++i) bytes.value()[i] = i * 13;
+        host::ImageSpan source{bytes.value().data(), d.width * 4, d};
+        auto expected = packTensor(source);
+        auto packed = gpu.value()->pack(source, 0);
+        if (!expected || !packed || std::memcmp(expected.value().data(), packed.value().data(), expected.value().size()*4)) return 1;
+        platforms::apple::CoreMlTensor tensor{"image", {1,3,d.height,d.width}};
+        std::array<std::size_t,4> strides{3*d.width*d.height,d.width*d.height,d.width,1};
+        platforms::apple::CoreMlOutputView view{expected.value().data(), &tensor, strides};
+        auto reference = unpackTensor(expected.value(), d.width, d.height);
+        if (!reference || !gpu.value()->unpackTo(view, bytes.value(), d.width*4) ||
+            std::memcmp(reference.value().pixels.data(), bytes.value().data(), bytes.value().size())) return 1;
+        if (gpu.value()->unpackTo(view, bytes.value().first(4), d.width*4)) return 1;
     }
     std::mt19937 random(1701);
     for (auto size :

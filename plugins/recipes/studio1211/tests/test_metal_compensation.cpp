@@ -1,6 +1,8 @@
 #include "pano/platforms/host/compensation_correct.hpp"
 #include "pano/recipes/studio1211/metal_compensation.hpp"
+#include "pano/platforms/host/resource_pool.hpp"
 #include <cstdio>
+#include <cstring>
 #include <random>
 using namespace pano;
 namespace host = pano::platforms::host;
@@ -106,6 +108,24 @@ int main() {
         }
         for (unsigned eye = 0; eye < 2; eye++)
             compare(c.value()[eye], e.value()[eye], "correct");
+        if (iteration == 16) {
+            auto pool = host::HostResourcePool::create();
+            auto left = pool->acquireImage(d), right = pool->acquireImage(d);
+            if (!left || !right) return 1;
+            auto l = pool->bytesFor(left.value().descriptor()), r = pool->bytesFor(right.value().descriptor());
+            if (!l || !r || !gpu.value()->correctInto(first, b.value().span(), gains,
+                    {l.value(), r.value()}, {d.width*4U, d.width*4U})) return 1;
+            if (std::memcmp(l.value().data(), c.value()[0].pixels.data(), l.value().size()) ||
+                std::memcmp(r.value().data(), c.value()[1].pixels.data(), r.value().size())) return 1;
+            host::ImageSpan nativeLeft{l.value().data(), d.width*4U, d}, nativeRight{r.value().data(), d.width*4U, d};
+            auto ref = host::prepareCompensationImages(nativeLeft, nativeRight, top, roi, dw, dh);
+            auto native = gpu.value()->prepare(nativeLeft, nativeRight, top, roi, dw, dh);
+            if (!ref || !native) return 1;
+            for (unsigned eye=0; eye<2; ++eye) {
+                compare(ref.value().cropped[eye], native.value().cropped[eye], "shared crop");
+                compare(ref.value().statistics[eye], native.value().statistics[eye], "shared blur");
+            }
+        }
         gains.verticalAlpha[0][0] = 2;
         if (gpu.value()->correct(first, b.value().span(), gains))
             return 1;

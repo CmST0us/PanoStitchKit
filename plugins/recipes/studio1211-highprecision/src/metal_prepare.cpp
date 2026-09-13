@@ -330,20 +330,23 @@ Result<std::span<const float>> MetalPrepare::packInto(host::ImageSpan image, uns
     auto &ctx = state_->context;
     auto &cache = *state_->cache;
     const std::size_t plane = std::size_t(d.width) * d.height;
-    auto input = cache.buffer("pack.input." + std::to_string(slot), plane * 4),
-         output = cache.buffer("pack." + std::to_string(slot), plane * 12);
-    if (!input)
-        return std::move(input).error();
-    if (!output)
-        return std::move(output).error();
-    for (unsigned y = 0; y < d.height; ++y)
-        std::memcpy(static_cast<char *>(input.value().contents) + std::size_t(y) * d.width * 4,
-                    image.row(y), d.width * 4);
+    void* inputBuffer = image.rowStride == d.width * 4U
+        ? metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), image.data, plane * 4) : nullptr;
+    if (!inputBuffer) {
+        auto input = cache.buffer("pack.input." + std::to_string(slot), plane * 4);
+        if (!input) return std::move(input).error();
+        for (unsigned y = 0; y < d.height; ++y)
+            std::memcpy(static_cast<char*>(input.value().contents) + std::size_t(y) * d.width * 4,
+                        image.row(y), d.width * 4);
+        inputBuffer = input.value().buffer;
+    }
+    auto output = cache.buffer("pack." + std::to_string(slot), plane * 12);
+    if (!output) return std::move(output).error();
     Params p{d.width, d.height, d.channels == ChannelOrder::bgra ? 2U : 0U, 0, 0, 0};
     auto pipeline = ctx.computePipeline("packHigh");
     if (!pipeline)
         return std::move(pipeline).error();
-    void *buffers[] = {input.value().buffer, output.value().buffer};
+    void *buffers[] = {inputBuffer, output.value().buffer};
     metal::ComputeDispatch dispatch;
     dispatch.pipeline = pipeline.value();
     dispatch.constants = &p;
@@ -355,7 +358,8 @@ Result<std::span<const float>> MetalPrepare::packInto(host::ImageSpan image, uns
         return std::move(status).error();
     return std::span<const float>(static_cast<const float *>(output.value().contents), plane * 3);
 }
-Result<host::ImageBuffer> MetalPrepare::unpack(const platforms::apple::CoreMlOutputView &view) {
+Status MetalPrepare::unpackTo(const platforms::apple::CoreMlOutputView &view,
+                             std::span<std::uint8_t> destination, std::size_t rowStride) {
     ProfileScope profile("hp.metalUnpack");
     if (!view.data || !view.tensor || view.tensor->shape.size() != 4 || view.strides.size() != 4)
         return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid image tensor view");
@@ -385,22 +389,35 @@ Result<host::ImageBuffer> MetalPrepare::unpack(const platforms::apple::CoreMlOut
     auto &ctx = state_->context;
     auto &cache = *state_->cache;
     metal::AutoreleasePool pool(ctx.runtime());
-    auto input = cache.buffer("unpack.input", extent * (p.halfType ? 2 : 4));
-    auto output = cache.buffer("unpack.output", std::size_t(p.w) * p.h * 4);
+    const std::size_t rowBytes = std::size_t(p.w) * 4;
+    if (rowStride < rowBytes || destination.size() / rowStride < p.h)
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid unpack destination");
+    const auto inputBytes = extent * (p.halfType ? 2 : 4);
+    auto inputBuffer = metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), view.data, inputBytes);
+    if (!inputBuffer) {
+        auto input = cache.buffer("unpack.input", inputBytes);
+        if (!input) return std::move(input).error();
+        std::memcpy(input.value().contents, view.data, inputBytes);
+        inputBuffer = input.value().buffer;
+    }
+    auto outputBuffer = rowStride == rowBytes
+        ? metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), destination.data(), rowBytes * p.h)
+        : nullptr;
+    void* copiedOutput = nullptr;
+    if (!outputBuffer) {
+        auto output = cache.buffer("unpack.output", rowBytes * p.h);
+        if (!output) return std::move(output).error();
+        outputBuffer = output.value().buffer;
+        copiedOutput = output.value().contents;
+    }
     auto bad = cache.buffer("unpack.bad", 4);
-    if (!input)
-        return std::move(input).error();
-    if (!output)
-        return std::move(output).error();
-    if (!bad)
-        return std::move(bad).error();
-    std::memcpy(input.value().contents, view.data, extent * (p.halfType ? 2 : 4));
+    if (!bad) return std::move(bad).error();
     *static_cast<std::uint32_t *>(bad.value().contents) = 0;
     auto pipeline = ctx.computePipeline("unpack");
     if (!pipeline)
         return std::move(pipeline).error();
     void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
-    void *buffers[] = {input.value().buffer, output.value().buffer, bad.value().buffer};
+    void *buffers[] = {inputBuffer, outputBuffer, bad.value().buffer};
     metal::ComputeDispatch dispatch;
     dispatch.pipeline = pipeline.value();
     dispatch.constants = &p;
@@ -414,18 +431,25 @@ Result<host::ImageBuffer> MetalPrepare::unpack(const platforms::apple::CoreMlOut
         return std::move(status).error();
     if (*static_cast<std::uint32_t *>(bad.value().contents))
         return makeError(domain::platform, ErrorCode::invalidFormat, "Non-finite image tensor");
+    if (copiedOutput)
+        for (std::size_t y = 0; y < p.h; ++y)
+            std::memcpy(destination.data() + y * rowStride,
+                        static_cast<const char*>(copiedOutput) + y * rowBytes, rowBytes);
+    return success();
+}
+
+Result<host::ImageBuffer> MetalPrepare::unpack(const platforms::apple::CoreMlOutputView &view) {
+    if (!view.tensor || view.tensor->shape.size() != 4 || !view.tensor->shape[2] ||
+        !view.tensor->shape[3] || view.tensor->shape[2] > 16384 || view.tensor->shape[3] > 16384)
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid unpack shape");
     ImageDescriptor d;
-    d.width = p.w;
-    d.height = p.h;
-    d.sample = SampleType::unorm8;
-    d.channels = ChannelOrder::bgra;
-    d.bitsPerSample = 8;
-    d.hasAlpha = true;
-    d.validRegion = {0, 0, p.w, p.h};
+    d.width = view.tensor->shape[3]; d.height = view.tensor->shape[2];
+    d.sample = SampleType::unorm8; d.channels = ChannelOrder::bgra;
+    d.bitsPerSample = 8; d.hasAlpha = true; d.validRegion = {0, 0, d.width, d.height};
     auto image = host::ImageBuffer::allocate(d);
-    if (!image)
-        return std::move(image).error();
-    std::memcpy(image.value().pixels.data(), output.value().contents, image.value().pixels.size());
+    if (!image) return std::move(image).error();
+    if (auto status = unpackTo(view, image.value().pixels, image.value().rowStride); !status)
+        return std::move(status).error();
     return image;
 }
 } // namespace pano::recipes::highprecision

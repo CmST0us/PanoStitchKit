@@ -41,6 +41,17 @@ Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
     return std::move(lease).publish(immediateCompletion());
 }
 
+Status unpackToLease(MetalPrepare& prepare, ResourceAccess& access, const WritableLease& lease,
+                     const ImageDescriptor& descriptor,
+                     const platforms::apple::CoreMlOutputView& tensor) {
+    auto mapped = access.mapOutput(lease, descriptor);
+    if (!mapped) return std::move(mapped).error();
+    auto plane = mapped.value()->plane(0);
+    if (!plane) return std::move(plane).error();
+    return prepare.unpackTo(tensor, {plane.value().data, plane.value().rowStride * descriptor.height},
+                            plane.value().rowStride);
+}
+
 ImageDescriptor chainDescriptor(std::size_t width, std::size_t height) {
     ImageDescriptor descriptor;
     descriptor.width = static_cast<std::uint32_t>(width);
@@ -266,7 +277,6 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
             }
         }
         const ImageTensors masks = {prepared[0].mask, prepared[1].mask};
-        ImageBuffer gpuImages[2];
         platforms::apple::CoreMlOutputReader reader;
         if (state_->metalTensorIO) {
             reader =
@@ -275,10 +285,9 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
                 if (name != "warped_image_00" && name != "warped_image_01")
                     return view.copy();
                 const unsigned slot = name == "warped_image_00" ? 0U : 1U;
-                auto image = state_->prepare->unpack(view);
-                if (!image)
-                    return std::move(image).error();
-                gpuImages[slot] = std::move(image).value();
+                auto status = unpackToLease(*state_->prepare, *state_->access, outputs[slot],
+                                            request.output, view);
+                if (!status) return std::move(status).error();
                 return std::vector<float>{};
             };
         }
@@ -288,12 +297,13 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         std::vector<ResourceLease> published;
         published.reserve(2);
         for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto bytes = state_->metalTensorIO ? Result<ImageBuffer>{std::move(gpuImages[slot])}
-                                               : unpackTensor(warped.value().images[slot],
-                                                              state_->width, state_->height);
-            if (!bytes) return std::move(bytes).error();
-            auto lease = publishImage(*state_->access, std::move(outputs[slot]),
-                                      request.output, bytes.value().span());
+            Result<ResourceLease> lease = [&]() -> Result<ResourceLease> {
+                if (state_->metalTensorIO)
+                    return std::move(outputs[slot]).publish(immediateCompletion());
+                auto bytes = unpackTensor(warped.value().images[slot], state_->width, state_->height);
+                if (!bytes) return std::move(bytes).error();
+                return publishImage(*state_->access, std::move(outputs[slot]), request.output, bytes.value().span());
+            }();
             if (!lease) return std::move(lease).error();
             published.push_back(std::move(lease).value());
         }
@@ -327,14 +337,11 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
             imageViews[slot] = images[slot];
         }
     }
-    ImageBuffer gpuImage;
     platforms::apple::CoreMlOutputReader reader;
     if (state_->metalTensorIO) {
         reader = [&](const platforms::apple::CoreMlOutputView &view) -> Result<std::vector<float>> {
-            auto image = state_->prepare->unpack(view);
-            if (!image)
-                return std::move(image).error();
-            gpuImage = std::move(image).value();
+            auto status = unpackToLease(*state_->prepare, *state_->access, outputs[0], request.output, view);
+            if (!status) return std::move(status).error();
             return std::vector<float>{};
         };
     }
@@ -344,15 +351,12 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         state_->pendingFrame.reset();
         return std::move(blended).error();
     }
-    auto bytes = state_->metalTensorIO
-                     ? Result<ImageBuffer>{std::move(gpuImage)}
-                     : unpackTensor(blended.value(), state_->width, state_->height);
-    if (!bytes) {
-        state_->pendingFrame.reset();
-        return std::move(bytes).error();
-    }
-    auto lease = publishImage(*state_->access, std::move(outputs[0]),
-                              request.output, bytes.value().span());
+    Result<ResourceLease> lease = [&]() -> Result<ResourceLease> {
+        if (state_->metalTensorIO) return std::move(outputs[0]).publish(immediateCompletion());
+        auto bytes = unpackTensor(blended.value(), state_->width, state_->height);
+        if (!bytes) return std::move(bytes).error();
+        return publishImage(*state_->access, std::move(outputs[0]), request.output, bytes.value().span());
+    }();
     if (!lease) {
         state_->pendingFrame.reset();
         return std::move(lease).error();
