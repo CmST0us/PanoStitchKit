@@ -19,6 +19,9 @@
 #include <array>
 #include <cstddef>
 #include <vector>
+#include <span>
+#include <optional>
+#include <cstdint>
 
 #include "pano/core/result.hpp"
 
@@ -37,6 +40,36 @@ struct FlowInputs {
     std::array<std::vector<float>, 2> iterationContext;
     // 第一帧为 1，之后为 0。模型用它决定要不要信任 previousFlow。
     float isFirstFrame = 1.0F;
+};
+
+// Borrowed model inputs. Views remain valid until prepare/discard/reset (or
+// commit for previousFlow); prediction must consume them synchronously.
+struct FlowInputViews {
+    std::array<std::array<std::span<const float>, 3>, 4> features;
+    std::array<std::span<const float>, 2> previousFlow;
+    std::array<std::span<const float>, 2> iterationContext;
+    float isFirstFrame = 1.0F;
+};
+FlowInputViews flowInputViews(const FlowInputs&);
+
+// Three slots: two committed feature frames and one tentative frame. Preparing
+// never overwrites the committed pair. Only a successful blend may commit.
+class FlowHistory {
+public:
+    FlowHistory();
+    Result<FlowInputViews> prepare(Features&&);
+    Status commit(Flows&&);
+    void discard() noexcept;
+    void reset() noexcept;
+    bool pending() const noexcept { return pending_.has_value(); }
+    std::uint64_t frameCount() const noexcept { return frames_; }
+private:
+    std::array<Features, 3> slots_;
+    Flows previousFlow_;
+    std::array<std::vector<float>, 2> contexts_;
+    std::optional<std::size_t> pending_;
+    std::size_t latest_ = 0;
+    std::uint64_t frames_ = 0;
 };
 
 // 两个 previous 指针必须**同时为空或同时非空**。

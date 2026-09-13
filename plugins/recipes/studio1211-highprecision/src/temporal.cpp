@@ -1,4 +1,5 @@
 #include "pano/recipes/highprecision/temporal.hpp"
+#include <algorithm>
 
 namespace pano::recipes::highprecision {
 namespace {
@@ -16,6 +17,64 @@ constexpr std::size_t kContextS16 = 64U * 6U * 48U;
 constexpr std::size_t kContextS8 = 64U * 12U * 96U;
 
 }  // namespace
+
+FlowInputViews flowInputViews(const FlowInputs& input) {
+    FlowInputViews result;
+    for (unsigned f=0; f<4; ++f)
+        for (unsigned t=0; t<3; ++t) result.features[f][t] = input.features[f][t];
+    for (unsigned i=0; i<2; ++i) {
+        result.previousFlow[i] = input.previousFlow[i];
+        result.iterationContext[i] = input.iterationContext[i];
+    }
+    result.isFirstFrame = input.isFirstFrame;
+    return result;
+}
+FlowHistory::FlowHistory() {
+    for (auto& flow : previousFlow_) flow.resize(kFlowSize, 0.0F);
+    contexts_[0].resize(kContextS16, 0.0F);
+    contexts_[1].resize(kContextS8, 0.0F);
+}
+Result<FlowInputViews> FlowHistory::prepare(Features&& current) {
+    if (pending_) return makeError(domain::core, ErrorCode::notReady, "Uncommitted flow history");
+    for (unsigned f=0; f<4; ++f)
+        if (current[f].size() != kFeatureSizes[f])
+            return makeError(domain::core, ErrorCode::invalidArgument, "Invalid feature shape");
+    const auto next = frames_ ? (latest_ + 1) % 3 : 0;
+    slots_[next] = std::move(current);
+    pending_ = next;
+    FlowInputViews result;
+    for (unsigned f=0; f<4; ++f) {
+        result.features[f][0] = slots_[frames_ >= 2 ? (latest_ + 2) % 3 : frames_ ? latest_ : next][f];
+        result.features[f][1] = slots_[frames_ ? latest_ : next][f];
+        result.features[f][2] = slots_[next][f];
+    }
+    for (unsigned i=0; i<2; ++i) {
+        result.previousFlow[i] = previousFlow_[i];
+        result.iterationContext[i] = contexts_[i];
+    }
+    result.isFirstFrame = frames_ ? 0.0F : 1.0F;
+    return result;
+}
+Status FlowHistory::commit(Flows&& flows) {
+    if (!pending_) return makeError(domain::core, ErrorCode::notReady, "No pending flow history");
+    for (const auto& flow : flows)
+        if (flow.size() != kFlowSize)
+            return makeError(domain::core, ErrorCode::invalidArgument, "Invalid flow shape");
+    previousFlow_ = std::move(flows);
+    latest_ = *pending_;
+    pending_.reset();
+    ++frames_;
+    return success();
+}
+void FlowHistory::discard() noexcept {
+    if (pending_) slots_[*pending_] = Features{};
+    pending_.reset();
+}
+void FlowHistory::reset() noexcept {
+    for (auto& slot : slots_) slot = Features{};
+    for (auto& flow : previousFlow_) std::fill(flow.begin(), flow.end(), 0.0F);
+    pending_.reset(); latest_ = 0; frames_ = 0;
+}
 
 Result<FlowInputs> prepareFlowInputs(const Features& current,
                                      const FlowInputs* previous,

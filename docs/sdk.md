@@ -120,6 +120,16 @@ Core ML的原始输出。CLI分别以 `--cpu-preparation`、`--cpu-model-io` 关
 [性能记录](validation/performance-macos-highprecision.md)。这不是跳帧或复用旧流场：
 每帧仍执行完整模型并按原顺序提交历史。
 
+大尺寸host图像租约采用64 KiB对齐存储。在统一内存Mac上，完整页对齐范围可由
+Metal直接借用；Warp/Blend量化直接写输出租约，补偿及张量打包直接消费共享页。
+不满足条件时使用原复制路径。该路径仍是真实可映射host资源，不冒充私有纹理映射；
+CPU补偿求解读取缩小后的统计图，原8位量化及完成后发布规则不变。
+
+`HighPrecisionAssets::overlapModelPreparation`默认开启：NNFlow与高分辨率打包
+重叠，最多一个Metal任务；CLI以 `--serial-model-preparation`关闭作对照。打包任务
+必须在输入映射释放前wait或析构排空；任务持有上下文和缓存，未完成时拒绝槽位复用。
+`FlowHistory`以三槽和只读视图维护时序，只有Blend成功才提交特征与流场。
+
 Core ML的自定义输出reader只能在同步回调期间借用 `CoreMlOutputView`；必须完成
 逻辑元素有限值校验并保留stride语义，不能保留原始指针到回调之外。默认reader仍
 返回独立拥有的float数组。Metal打包的借用span由每会话固定槽位保活，同槽位再次

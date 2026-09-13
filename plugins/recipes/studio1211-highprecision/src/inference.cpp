@@ -91,11 +91,10 @@ struct HighPrecisionInference::State {
 
     // 一帧的时序输入与结果。历史只在 blend 成功之后才滚动。
     struct Frame {
-        FlowInputs inputs;
         Flows flows;
         ImageTensors masks;
     };
-    std::optional<Frame> previous;
+    FlowHistory history;
     std::optional<Frame> pendingFrame;
     std::uint64_t frames = 0;
 };
@@ -114,7 +113,7 @@ bool HighPrecisionInference::pending() const noexcept {
 }
 
 void HighPrecisionInference::resetHistory() noexcept {
-    state_->previous.reset();
+    state_->history.reset();
     state_->pendingFrame.reset();
     state_->frames = 0;
 }
@@ -250,12 +249,13 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
             state_->backbone->predict(prepared[0].color, prepared[1].color);
         if (!features) return std::move(features).error();
 
-        const State::Frame* previous =
-            state_->previous.has_value() ? &state_->previous.value() : nullptr;
-        auto flowInputs = prepareFlowInputs(
-            features.value(), previous != nullptr ? &previous->inputs : nullptr,
-            previous != nullptr ? &previous->flows : nullptr);
+        auto flowInputs = state_->history.prepare(std::move(features).value());
         if (!flowInputs) return std::move(flowInputs).error();
+        struct HistoryGuard {
+            FlowHistory& history;
+            bool keep = false;
+            ~HistoryGuard() { if (!keep) history.discard(); }
+        } historyGuard{state_->history};
 
         std::unique_ptr<MetalPrepare::PendingPack> pendingPack;
         if (state_->metalTensorIO && state_->overlapModelPreparation) {
@@ -319,10 +319,10 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         }
 
         State::Frame frame;
-        frame.inputs = std::move(flowInputs).value();
         frame.flows = std::move(flows).value();
         frame.masks = std::move(warped.value().masks);
         state_->pendingFrame = std::move(frame);
+        historyGuard.keep = true;
         return published;
     }
 
@@ -359,6 +359,7 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
     if (!blended) {
         // 失败时丢掉待定帧。留着它会让下一帧拿一个半成品当历史。
         state_->pendingFrame.reset();
+        state_->history.discard();
         return std::move(blended).error();
     }
     Result<ResourceLease> lease = [&]() -> Result<ResourceLease> {
@@ -369,14 +370,17 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
     }();
     if (!lease) {
         state_->pendingFrame.reset();
+        state_->history.discard();
         return std::move(lease).error();
     }
 
     // **历史只在这里滚动。** 遮罩不是时序输入，只有这一帧的 blend 要它，
     // 所以提交时清掉——留着会让下一帧的内存里多两张用不上的张量。
-    State::Frame committed = std::move(state_->pendingFrame).value();
-    committed.masks = ImageTensors{};
-    state_->previous = std::move(committed);
+    if (auto status = state_->history.commit(std::move(state_->pendingFrame->flows)); !status) {
+        state_->pendingFrame.reset();
+        state_->history.discard();
+        return std::move(status).error();
+    }
     state_->pendingFrame.reset();
     ++state_->frames;
 

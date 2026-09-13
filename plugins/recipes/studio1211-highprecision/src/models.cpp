@@ -308,6 +308,11 @@ std::size_t FlowModel::predictionCount() const noexcept {
 Result<Flows> FlowModel::predict(const std::vector<float>& first,
                                  const std::vector<float>& second,
                                  const FlowInputs& history) const {
+    return predict(first, second, flowInputViews(history));
+}
+Result<Flows> FlowModel::predict(const std::vector<float>& first,
+                                 const std::vector<float>& second,
+                                 const FlowInputViews& history) const {
     for (const std::vector<float>* input : {&first, &second}) {
         if (input->size() != kModelElements) {
             return makeError(domain::contracts, ErrorCode::invalidArgument,
@@ -333,11 +338,11 @@ Result<Flows> FlowModel::predict(const std::vector<float>& first,
     inputs.push_back(viewOf(first));
     inputs.push_back(viewOf(second));
     for (const auto& group : history.features) {
-        for (const auto& slot : group) inputs.push_back(viewOf(slot));
+        for (const auto& slot : group) inputs.push_back(slot);
     }
-    for (const auto& flow : history.previousFlow) inputs.push_back(viewOf(flow));
+    for (const auto& flow : history.previousFlow) inputs.push_back(flow);
     for (const auto& context : history.iterationContext) {
-        inputs.push_back(viewOf(context));
+        inputs.push_back(context);
     }
     inputs.push_back(std::span<const float>{&flag, 1});
 
