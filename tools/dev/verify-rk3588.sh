@@ -10,6 +10,9 @@
 #   PSK_RK_PRESET 要跑的预设，默认 linux-rk3588-dev
 #   PSK_RK_OSV    板子上的 OSV 素材路径（相对按板子的 home 解析），默认 test.OSV
 #                 ——存在时 OSV 容器的两个用例会跑素材相关的检查
+#   PSK_RK_NNFLOW_CHAIN  板子上切开的 NNFlow 目录，默认 nnflow-chain
+#                 ——存在时 provider.rockchip.nnflow_chain 会跑（产物 389 MB，
+#                   进不了仓库，见 scripts/models/split_nnflow.py）
 #
 # 用法：
 #   tools/dev/verify-rk3588.sh                 # 全量：构建 + 全部测试
@@ -22,6 +25,7 @@ work=${PSK_RK_WORK:-psk}
 preset=${PSK_RK_PRESET:-linux-rk3588-dev}
 # 不要在这里写 ~/：本机 shell 会先展开成本机的 home。
 material=${PSK_RK_OSV:-test.OSV}
+chain=${PSK_RK_NNFLOW_CHAIN:-nnflow-chain}
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -66,7 +70,10 @@ set -e
 cd $work
 case '$material' in /*) osv='$material' ;; *) osv=\"\$HOME/$material\" ;; esac
 test -f \"\$osv\" || osv=''
-cmake --preset $preset -DPANOSTITCHKIT_OSV_TEST_MATERIAL=\"\$osv\"
+case '$chain' in /*) nnflow='$chain' ;; *) nnflow=\"\$HOME/$chain\" ;; esac
+test -f \"\$nnflow/chain.txt\" || nnflow=''
+cmake --preset $preset -DPANOSTITCHKIT_OSV_TEST_MATERIAL=\"\$osv\" \\
+      -DPANOSTITCHKIT_NNFLOW_CHAIN_DIR=\"\$nnflow\"
 cmake --build --preset $preset --parallel \$(nproc)
 "
 

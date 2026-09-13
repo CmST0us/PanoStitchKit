@@ -8,10 +8,13 @@
 if(PANOSTITCHKIT_HAS_RKNN)
     # 自定义算子单独一个翻译单元：它与 `RknnInference` 没有共享状态，而它要引
     # 厂商的第二个头 `rknn_custom_op.h`。
-    set(PANO_RKNN_SOURCE src/rknn_runtime.cpp src/grid_sample_custom_op.cpp)
+    set(PANO_RKNN_SOURCE src/rknn_runtime.cpp src/grid_sample_custom_op.cpp
+                         src/rknn_tensor_session.cpp)
 else()
     set(PANO_RKNN_SOURCE src/rknn_unavailable.cpp)
 endif()
+# 链清单的解析到处都编：它是纯文本处理，而它是这一层唯一容易写错的部分。
+list(APPEND PANO_RKNN_SOURCE src/rknn_chain_manifest.cpp)
 
 add_library(pano_provider_rockchip_rknn STATIC ${PANO_RKNN_SOURCE})
 add_library(Pano::ProviderRockchipRknn ALIAS pano_provider_rockchip_rknn)
@@ -50,6 +53,34 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_rknn_inference)
     set_tests_properties(provider.rockchip.rknn_inference PROPERTIES
         TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
+    # 链清单的解析。**在哪儿都跑**：纯文本处理，不碰厂商的 API。
+    add_executable(pano_test_rknn_chain_manifest tests/test_rknn_chain_manifest.cpp)
+    target_link_libraries(pano_test_rknn_chain_manifest
+        PRIVATE Pano::ProviderRockchipRknn)
+    set_target_properties(pano_test_rknn_chain_manifest PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.rockchip.rknn_chain_manifest
+        COMMAND pano_test_rknn_chain_manifest)
+    set_tests_properties(provider.rockchip.rknn_chain_manifest PROPERTIES
+        TIMEOUT 60 LABELS "modules;providers")
+
+    # 切开之后的 NNFlow。产物 389 MB，进不了仓库，所以路径由
+    # `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指进来，没设就返回 77。
+    if(PANOSTITCHKIT_HAS_RKNN)
+        add_executable(pano_test_nnflow_chain tests/test_nnflow_chain.cpp)
+        target_link_libraries(pano_test_nnflow_chain
+            PRIVATE Pano::ProviderRockchipRknn)
+        if(PANOSTITCHKIT_NNFLOW_CHAIN_DIR)
+            target_compile_definitions(pano_test_nnflow_chain PRIVATE
+                "PANO_NNFLOW_CHAIN_DIR=\"${PANOSTITCHKIT_NNFLOW_CHAIN_DIR}\"")
+        endif()
+        set_target_properties(pano_test_nnflow_chain PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+        add_test(NAME provider.rockchip.nnflow_chain COMMAND pano_test_nnflow_chain)
+        set_tests_properties(provider.rockchip.nnflow_chain PROPERTIES
+            TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+    endif()
 
     # 自定义算子的回路。**只有板子能答**：编译期的工具链对"CPU 上有没有这个
     # kernel"是沉默的（D-7 就是这么漏掉的）。

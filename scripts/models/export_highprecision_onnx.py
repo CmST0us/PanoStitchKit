@@ -373,31 +373,17 @@ class Converter:
                 np.float32(self.number(node.args["constant_val"])), node.name + "_fill"))
         self.add("Pad", inputs, [node.name], mode=mode)
 
-    # ## 批量轴上的 split / concat 要在 N=1 的 rank-3 视图上做
+    # ## 批量轴上的 split / concat 原样发出，**不要试图改写它**
     #
-    # 这是板子上量出来的：NNFlow 的时序注意力里有一对 `[576,3,192]` 上沿**轴 0**
-    # 的 split + concat（把两条带对调）。RKNN 2.3.2 编得过、`build()` 返回 0，而板子上
-    # 那个 concat 的输出是 **inf**——它前一个算子（同形状的 `linear_12`）还与参照相关
-    # 0.999992。编译期唯一的迹象是一串
-    # `REGTASK: The bit width of field value exceeds the limit ... limit: 0x1fff,
-    # value: 0xb810`：一个 13 位的寄存器字段被塞进 47120。批量 576 在 NC1HWC2 下每一批
-    # 是一整个 surface，寄存器装不下那个地址步长。
+    # NNFlow 的时序注意力里有三对 `[576,3,192]` 上沿轴 0 的 split + concat（两条带
+    # 对调）。RKNN 2.3.2 在这里算错（见 behavior-baseline §4.6：由 NPU 算子产出的
+    # `[N,3,192]` 沿轴 0 排列，N ≥ 144 就错，N ≤ 72 精确），而**包在 reshape 里的改写
+    # 一律被编译器折回去**——`[1,576,576]` 的 rank-3 视图与 `[2,288,3,192]` 的 N=2 视图
+    # 都试过，板子上的结果与不改写**逐位相同**，算子表里仍然是
+    # `Gather (576,192,1,3),(576)`。用 reshape 包起来不算改写。
     #
-    # 改写的办法与当年绕开 rank-5 单轴 slice 是同一招：把**要动的那一轴放到 rank-3
-    # 视图的中间**，`[1, 这一轴, 后面所有轴的积]`。于是 N 恒为 1，动的是通道——那是
-    # NPU 最常走的形状。元素顺序逐个不变（前后都是整块搬运）。
-    #
-    # 只对轴 0 做：别的轴上的 split/concat 在这两个模型里都验过是对的，而把 61 个
-    # concat 全改写会引入一批没有证据支持的变化。
-
-    def _folded_view(self, source, shape, axis):
-        """`[1, shape[axis], 后面所有轴的积]` 的视图。只在 axis == 0 时用。"""
-        after = int(np.prod(shape[1:])) if len(shape) > 1 else 1
-        folded = self.temporary(source + "_ax0")
-        self.reshape(source, [1, int(shape[0]), after], folded)
-        self.values.append(helper.make_tensor_value_info(
-            folded, TensorProto.FLOAT, [1, int(shape[0]), after]))
-        return folded, after
+    # 所以这里不改写。解决那件事的地方是 `split_nnflow.py`：把图切开，那三次排列
+    # 交给主机做。
 
     def op_concat(self, node):
         if self.flag(node.args["interleave"]):
@@ -407,54 +393,16 @@ class Converter:
             # 单输入的 concat 就是恒等（图里真的有，见 out_3_cast_fp16）。
             self.identity(node, self.tensor(values))
             return
-        axis = int(self.number(node.args["axis"]))
-        shape = list(node.shape)
-        if axis < 0:
-            axis += len(shape)
-        if axis == 0 and len(shape) >= 3:
-            folded = []
-            after = int(np.prod(shape[1:]))
-            for reference in values:
-                source = self.tensor(reference)
-                piece, _ = self._folded_view(
-                    source, list(self.shape_of(reference)), 0)
-                folded.append(piece)
-            joined = self.temporary(node.name + "_ax0cat")
-            self.add("Concat", folded, [joined], axis=1)
-            self.values.append(helper.make_tensor_value_info(
-                joined, TensorProto.FLOAT, [1, int(shape[0]), after]))
-            self.reshape(joined, shape, node.name)
-            return
         self.add("Concat", [self.tensor(v) for v in values], [node.name],
-                 axis=axis)
+                 axis=int(self.number(node.args["axis"])))
 
     def op_split(self, node):
         sizes = self.integers(node.args["split_sizes"])
-        outputs = [(name, list(shape)) for name, shape in node.outputs]
-        axis = int(self.number(node.args["axis"]))
-        source = self.tensor(node.args["x"])
-        shape = list(self.shape_of(node.args["x"]))
-        if axis < 0:
-            axis += len(shape)
-        if axis == 0 and len(shape) >= 3:
-            folded, after = self._folded_view(source, shape, 0)
-            cuts = []
-            for index, size in enumerate(sizes):
-                cut = self.temporary(node.name + f"_ax0cut{index}")
-                cuts.append(cut)
-                self.values.append(helper.make_tensor_value_info(
-                    cut, TensorProto.FLOAT, [1, int(size), after]))
-            self.add("Split", [folded,
-                               self.literal(np.asarray(sizes, dtype=np.int64),
-                                            node.name + "_sizes")],
-                     cuts, axis=1)
-            for cut, (name, declared) in zip(cuts, outputs):
-                self.reshape(cut, declared, name)
-            return
-        self.add("Split", [source,
+        outputs = [name for name, _ in node.outputs]
+        self.add("Split", [self.tensor(node.args["x"]),
                            self.literal(np.asarray(sizes, dtype=np.int64),
                                         node.name + "_sizes")],
-                 [name for name, _ in outputs], axis=axis)
+                 outputs, axis=int(self.number(node.args["axis"])))
 
     def op_stack(self, node):
         values = node.args["values"]
