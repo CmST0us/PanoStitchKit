@@ -4330,11 +4330,31 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
 **还差的三件，性质各不相同：**
 
 1. **HighPrecision 在非 Apple 上**。它现在在 Apple 上是一条完整的产品链（见 §7.7），
-   而板子上要两件：NNBackbone 与 NNFlow 的 RKNN 转换（算子支持已经量清、NNBackbone
-   已经在板子上验收通过，NNFlow 还卡在 RKNN 2.3.2 自己的一个崩溃上，见
-   behavior-baseline §4.4），以及 **PostProcesser 的 warp 与 blend 由我们自己实现**
-   ——那半边编不上 NPU（四个 `ScatterElements` 没有 NPU 目标，下标还是数据相关的），
-   而它本来也不是神经网络，是重采样加多带融合。
+   而板子上要两件，**两件都还没做**：
+
+   * **NNBackbone 与 NNFlow 的 RKNN 转换。** 算子支持已经量清（behavior-baseline
+     §4.4），NNBackbone 已经在板子上验收通过（与 ONNX 相关 1.000000）；NNFlow 卡在
+     RKNN 2.3.2 自己的一个崩溃上（常量折叠里抛 TypeError），定位收到 646–651 六个
+     节点，四个优化等级全崩，手搭的最小图重现不了。图本身查过是干净的（没有悬空
+     引用、没有幽灵 value_info、没有重复产出），所以那是工具的 bug。
+   * **PostProcesser 的 warp 与 blend 由我们自己实现。** 那半边编不上 NPU（四个
+     `ScatterElements` 没有 NPU 目标，下标还是数据相关的），而它本来也不是神经网络。
+
+   **第一个单元是 warp，不是 blend**，而这条顺序不是偏好：blend 那一步的输入里有两张
+   `[1,3,96,768]` 的遮罩，它们是 **warp 留下的状态**（`ImageDescriptor` 表达不了张量，
+   所以它们不在 stage 的输入里，见 `highprecision/inference.hpp` 的抬头）。先做 blend
+   的话它既跑不起来、也只能拿合成遮罩做单元对照。
+
+   两步的规模（MIL 上数出来的）：warp 166 个算子 / 25 种，含 `resample`（归一化坐标的
+   GridSample，align_corners 两种都有）、四个数据相关的 `scatter`、`tile`、
+   `fill_like`、`logical_not`、`ceil`；blend 22 个算子 / 9 种，形状是"遮罩取反 →
+   7×7 max_pool → 非整数比例最近邻回原尺寸 → clip → reflect pad + 3×3 depthwise 卷积
+   → align_corners 8×/10× 双线性升到全尺寸 → 加权融合"。三套几何（384×3840 /
+   600×6000 / 768×7680）的算子表逐项相同，权重文件也逐位相同。
+
+   **预言器是现成的**：产品缓存下来的已解密 `.mlmodelc` 加一个 Swift 的 `MLModel`
+   runner（`computeUnits = .cpuOnly`），见 §7.7 与那条 memory。所以这两步可以逐算子
+   对着 Core ML 写，不必等板子。
 2. ~~**旧实现退场**~~ —— **2026-09-13 做完了，见 §7.7。**
 3. **GLES 的缓冲搬不回主机**——诊断路径（`--no-color-adjust` 在 GPU 机器上）。两条
    候选修法记在十复核那一节；调用方选了"先只记录"。
