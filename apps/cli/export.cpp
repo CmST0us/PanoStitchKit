@@ -61,6 +61,8 @@ struct Options {
     // 走 HighPrecision 那条链：中间四步换成 warp + blend（Core ML 的三个模型包）。
     // **它现在不做逐列颜色补偿**，见 `assembly/high_precision.hpp` 的抬头。
     bool highPrecision = false;
+    bool cpuPreparation = false;
+    bool cpuModelIO = false;
     bool colorAdjust = true;
     // 关掉 Cylinder 之后那一步全局旋转。**诊断用**：它是产品链的一部分，关掉
     // 之后成片没有增稳与朝向修正。
@@ -178,28 +180,29 @@ private:
 };
 
 void usage() {
-    std::printf(
-        "用法：pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]\n"
-        "\n"
-        "选项：\n"
-        "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
-        "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
-        "  --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n"
-        "  --high-precision     走高精度链（Core ML 的三个模型包，只在 Apple 上）\n"
-        "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
-        "  --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n"
-        "  --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n"
-        "  --allow-software     允许软件编码器（默认要求硬件）\n"
-        "  --overwrite          覆盖已存在的输出\n"
-        "  --deny-host-transfer 不允许经由主机内存连接两个域（见下）\n"
-        "  --bitrate BPS        平均码率，默认 60000000\n"
-        "  --output WxH         输出全景尺寸，默认由元数据推\n"
-        "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
-        "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
-        "  --serial             关闭有界解码流水线（性能对照）\n"
-        "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n"
-        "  --dump-inputs DIR    把第 0 帧每一步的输入落成 PPM（诊断用）\n"
-        "  --progress-every N   每 N 帧报一次进度（frame=i/n 到 stderr）\n");
+    std::printf("用法：pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]\n"
+                "\n"
+                "选项：\n"
+                "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
+                "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
+                "  --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n"
+                "  --high-precision     走高精度链（Core ML 的三个模型包，只在 Apple 上）\n"
+                "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
+                "  --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n"
+                "  --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n"
+                "  --allow-software     允许软件编码器（默认要求硬件）\n"
+                "  --overwrite          覆盖已存在的输出\n"
+                "  --deny-host-transfer 不允许经由主机内存连接两个域（见下）\n"
+                "  --bitrate BPS        平均码率，默认 60000000\n"
+                "  --output WxH         输出全景尺寸，默认由元数据推\n"
+                "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
+                "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
+                "  --cpu-preparation    使用主机高精度前处理（性能对照）\n"
+                "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
+                "  --serial             关闭有界解码流水线（性能对照）\n"
+                "  --frames N           只导出前 N 帧（诊断用），0 = 整片\n"
+                "  --dump-inputs DIR    把第 0 帧每一步的输入落成 PPM（诊断用）\n"
+                "  --progress-every N   每 N 帧报一次进度（frame=i/n 到 stderr）\n");
 }
 
 bool parseSize(const std::string& text, std::size_t& width,
@@ -250,6 +253,10 @@ Result<Options> parseOptions(int argc, char** argv) {
             }
         } else if (argument == "--dump-inputs") {
             options.dumpDirectory = next();
+        } else if (argument == "--cpu-model-io") {
+            options.cpuModelIO = true;
+        } else if (argument == "--cpu-preparation") {
+            options.cpuPreparation = true;
         } else if (argument == "--cpu-compensation") {
             options.cpuCompensation = true;
         } else if (argument == "--serial") {
@@ -425,6 +432,8 @@ Status run(const Options& options) {
         // `resolveOq101Configuration` 已经把 highPrecision 的三种全景宽度校验过。
         highPrecision.bandWidth = configuration.seamWidth;
         highPrecision.bandHeight = configuration.seamHeight;
+        highPrecision.metalPreparation = !options.cpuPreparation;
+        highPrecision.metalTensorIO = !options.cpuModelIO;
         if (Status ok = registerHighPrecision(machine, highPrecision); !ok) {
             return ok;
         }

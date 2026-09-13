@@ -61,6 +61,8 @@ struct HighPrecisionAssets {
     // 没被训练过的几何。
     std::size_t bandWidth = 0;
     std::size_t bandHeight = 0;
+    bool metalPreparation = true;
+    bool metalTensorIO = true;
 };
 
 // 登记 HighPrecision 的推理 provider（warp 与 blend 由同一个实例提供）。

@@ -70,6 +70,16 @@ struct CoreMlTensor {
     }
 };
 
+// Borrowed output, valid only during the synchronous reader callback. Readers
+// must validate logical values as finite; padding is not part of the tensor.
+struct CoreMlOutputView {
+    const void *data = nullptr;
+    const CoreMlTensor *tensor = nullptr;
+    std::span<const std::size_t> strides;
+    Result<std::vector<float>> copy() const;
+};
+using CoreMlOutputReader = std::function<Result<std::vector<float>>(const CoreMlOutputView &)>;
+
 // 一个要解出来的资源文件：包内相对路径，加上它的 SHA-256。
 //
 // 指纹是**对源文件**的，不是对解出来的内容——先验证再解码，这样一个被换掉的
@@ -117,8 +127,8 @@ public:
     //
     // **调用必须串行。** Core ML 的同步预测持有调用方的存储，所以输入跨度必须
     // 在返回之前一直有效——这一条由"同步"保证，但并发调用同一个实例不在契约内。
-    Result<std::vector<std::vector<float>>> predict(
-        std::span<const std::span<const float>> inputs) const;
+    Result<std::vector<std::vector<float>>> predict(std::span<const std::span<const float>> inputs,
+                                                    const CoreMlOutputReader &reader = {}) const;
 
     std::size_t predictionCount() const noexcept;
 

@@ -298,8 +298,9 @@ std::size_t CoreMlModel::predictionCount() const noexcept {
     return state_->predictions;
 }
 
-Result<std::vector<std::vector<float>>> CoreMlModel::predict(
-    std::span<const std::span<const float>> inputs) const {
+Result<std::vector<std::vector<float>>>
+CoreMlModel::predict(std::span<const std::span<const float>> inputs,
+                     const CoreMlOutputReader &reader) const {
     ProfileScope total(state_->outputs.front().name);
     ProfileScope inputProfile("coreml.inputs");
     if (inputs.size() != state_->inputs.size()) {
@@ -382,12 +383,11 @@ Result<std::vector<std::vector<float>>> CoreMlModel::predict(
             if (raw == nullptr) {
                 return failure("输出张量没有数据：" + tensor.name);
             }
-            std::vector<float> values(tensor.elementCount());
-            if (!detail::readTensor(raw, tensor.type == CoreMlDataType::float16,
-                                    tensor.shape, strides, values)) {
-                return failure("输出张量里有非有限值：" + tensor.name);
-            }
-            results.push_back(std::move(values));
+            const CoreMlOutputView view{raw, &tensor, strides};
+            auto values = reader ? reader(view) : view.copy();
+            if (!values)
+                return std::move(values).error();
+            results.push_back(std::move(values).value());
         }
         ++state_->predictions;
         return results;
