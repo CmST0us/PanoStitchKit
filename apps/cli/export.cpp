@@ -63,6 +63,7 @@ struct Options {
     bool highPrecision = false;
     bool cpuPreparation = false;
     bool cpuModelIO = false;
+    bool serialModelPreparation = false;
     bool flowComputeSpecified = false;
     platforms::apple::CoreMlComputeUnits flowUnits = platforms::apple::CoreMlComputeUnits::all;
     bool unbatchedMetal = false;
@@ -200,6 +201,7 @@ void usage() {
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
+                "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
                 "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
                 "  --cpu-preparation    使用主机高精度前处理（性能对照）\n"
@@ -260,6 +262,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.dumpDirectory = next();
         } else if (argument == "--unbatched-metal") {
             options.unbatchedMetal = true;
+        } else if (argument == "--serial-model-preparation") {
+            options.serialModelPreparation = true;
         } else if (argument == "--flow-compute") {
             const auto mode = next();
             options.flowComputeSpecified = true;
@@ -456,6 +460,7 @@ Status run(const Options& options) {
         highPrecision.bandHeight = configuration.seamHeight;
         highPrecision.metalPreparation = !options.cpuPreparation;
         highPrecision.metalTensorIO = !options.cpuModelIO;
+        highPrecision.overlapModelPreparation = !options.serialModelPreparation;
         highPrecision.flowUnits = options.flowUnits;
         const char* flowPolicy[] = {"cpu", "gpu", "all", "ane"};
         std::printf("  NNFlow compute=%s\n", flowPolicy[static_cast<unsigned>(options.flowUnits)]);

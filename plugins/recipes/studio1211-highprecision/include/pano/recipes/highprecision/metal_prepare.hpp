@@ -6,11 +6,25 @@
 
 namespace pano::recipes::highprecision {
 // Per-session fixed-slot scratch storage. Calls and consumption of borrowed
-// tensors must be serial. Calls are synchronous; no temporal state.
+// tensors must be serial. Only startPackPair is asynchronous; no temporal history.
 class MetalPrepare {
   public:
     static Result<std::unique_ptr<MetalPrepare>> create();
     ~MetalPrepare();
+    class PendingPack {
+      public:
+        ~PendingPack(); // Drains GPU work, including when the model failed.
+        Result<std::array<std::span<const float>, 2>> wait();
+      private:
+        friend class MetalPrepare;
+        struct State;
+        explicit PendingPack(std::unique_ptr<State>);
+        std::unique_ptr<State> state_;
+    };
+    // Exactly one in-flight pack. Inputs must outlive the ticket (including
+    // destructor); other scratch operations are rejected until wait/drain.
+    Result<std::unique_ptr<PendingPack>> startPackPair(
+        const std::array<platforms::host::ImageSpan, 2>& images);
     Result<PreparedImage> prepare(platforms::host::ImageSpan image);
     // Borrowed shared Metal tensor, valid until this slot is packed again or destruction.
     Result<std::span<const float>> pack(platforms::host::ImageSpan image, unsigned slot);
@@ -26,6 +40,6 @@ class MetalPrepare {
                                             void *command);
     struct State;
     explicit MetalPrepare(std::unique_ptr<State> state);
-    std::unique_ptr<State> state_;
+    std::shared_ptr<State> state_;
 };
 } // namespace pano::recipes::highprecision
