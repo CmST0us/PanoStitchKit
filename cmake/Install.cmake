@@ -1,5 +1,7 @@
 install(TARGETS panostitchkit EXPORT PanoStitchKitTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/panostitchkit DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+# 新架构的那三十个 target。见那个文件的抬头：此前它们一个都没装出去。
+include(cmake/SdkExport.cmake)
 install(EXPORT PanoStitchKitTargets NAMESPACE PanoStitchKit:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/PanoStitchKit)
 if(PANOSTITCHKIT_INSTALL_RESOURCES)
     install(DIRECTORY "${PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT}/" DESTINATION ${CMAKE_INSTALL_DATADIR}/PanoStitchKit/1.2.11-build28782

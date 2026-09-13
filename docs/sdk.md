@@ -7,34 +7,48 @@ cmake_minimum_required(VERSION 3.20)
 project(MyStitcher LANGUAGES CXX)
 find_package(PanoStitchKit CONFIG REQUIRED)
 add_executable(my_stitcher main.cpp)
-target_link_libraries(my_stitcher PRIVATE PanoStitchKit::panostitchkit)
+target_compile_features(my_stitcher PRIVATE cxx_std_20)
+target_link_libraries(my_stitcher PRIVATE PanoStitchKit::Assembly)
 ```
+
+**入口是两个 target**：`PanoStitchKit::Assembly`（组合根：探测机器、登记配方的
+provider、把一条链装起来）与 `PanoStitchKit::Kit`（会话 API）。包里还有另外二十几个
+target，它们是这两个的实现细节——静态库的传递依赖必须在同一个 export set 里，所以
+它们装出去了，但不是公开接口。
 
 `PanoStitchKit_RESOURCE_ROOT` 指向安装目录内的算法数据，
 `PanoStitchKit_COREML_MODEL` 指向普通 Core ML 模型资源目录；其中的编码文件由
-SDK 资源加载器处理，macOS 调用方仍将 `PanoStitchKit_RESOURCE_ROOT` 传给 SDK。
-Linux 的 `PanoStitchKit_MODEL_ROOT` 指向转换模型目录，`PanoStitchKit_RKNN_MODEL`
-指向普通 FP16 RKNN 文件；这两个 Linux 路径在 macOS 包中为空。
-`PanoStitchKit_PLATFORM` 表示所构建的平台。把所需路径通过应用配置传给 SDK。
-它们由当前安装位置计算，不引用原构建者的源码或 `build/`。
+资源加载器处理。Linux 的 `PanoStitchKit_MODEL_ROOT` 指向转换模型目录，
+`PanoStitchKit_RKNN_MODEL` 指向普通 FP16 RKNN 文件；这两个 Linux 路径在 macOS 包中
+为空。`PanoStitchKit_PLATFORM` 表示所构建的平台。它们由当前安装位置计算，不引用原
+构建者的源码或 `build/`。
 
-[最小 CMake 消费者](../examples/sdk-consumer/) 会链接 SDK 并检查资源配置。
+[最小 CMake 消费者](../examples/sdk-consumer/) 会链接 SDK、解析资源并探测一台机器。
 
 ## 一次拼接会话
 
-1. `readDjiVideoMetadata()` 读取 OSV 的标定、IMU 与时序。
-2. 设置 `DjiOq101Main10StitcherOptions` 的输入、输出尺寸及 `resource_root`。
-   `resource_root` 必须显式指向 1.2.11 build 28782 的算法资源目录。
-3. macOS 使用默认 Core ML / Metal；高精度设置 `high_precision=true`。
-   Linux 选择 `compute_backend=opengl_es`、`ordinary_inference_backend=rknn_fp16`，
-   将 `ordinary_rknn_model` 设为普通 FP16 模型路径。
-4. 调用 `initialize()`，检查状态，然后按连续帧序调用 `processFrame()` 或
-   对应的原生 GPU 帧接口。两眼参数顺序为 slave、master，增稳已包含在 SDK 中。
-5. 编码并封装输出。完整解码、调度与编码示例见 `apps/cli/stitch_macos.mm`
-   和 `apps/cli/stitch_linux.cpp`。
+这条链的形状是**配方声明图、编译器选实现、执行器派发**，所以调用方写的是"要什么"，
+不是"用哪个后端"。一次完整的导出见 [`apps/cli/export.cpp`](../apps/cli/export.cpp)：
+它是产品命令，也是这份 API 最完整的示例。骨架是：
 
-CPU 图像接口使用 RGBA16Float。各 GPU 接口的上下文、线程、缓冲所有权与
-完成时机以 `include/panostitchkit/oq101_main10_stitcher.hpp` 的契约为准。
+1. `pano::cameras::dji::readVideoMetadata()` 读 OSV 的标定、IMU 与时序。
+2. `pano::assembly::Machine::probe()` 探这台机器。`report()` 逐条说明装起来了什么、
+   缺什么以及为什么——**导出之前先看它**：给了 `--rknn-model` 而 NPU 没装起来时，
+   计划会静静落到 host 那份可移植模型上。
+3. `pano::recipes::studio1211::resolveOq101Configuration()` 把需求解成配置（它会
+   校验互相咬合的尺寸），然后 `registerStudio1211()` 登记这条配方的 provider。
+4. `buildOq101StageGraph()` 出 stage 图；高精度那条用
+   `pano::assembly::buildHighPrecisionChainGraph()`（它把两个配方拼起来）。
+5. `Machine::makeContext()` → `Context::prepare()` 编出 `ExecutionPlan`：每一步落在
+   哪个 provider、哪台设备、哪个资源域，以及哪几条边要经过主机内存。
+6. `Oq101Bindings::create()` 交出每一步的绑定（"这一步的输入是哪几张面"），
+   `PanoramaSession` 收它们。
+7. `pano::assembly::transportClip()` 把一条片段搬过会话并封成 MP4，或者调用方自己
+   逐帧 `submit()` / `tryReceiveSample()`。
 
-普通 AI 和高精度的支持范围见 [平台说明](platforms.md)。SDK 只提供本库自有的
-算法实现，公共 API 不再暴露需要 DJI Studio 运行时的对照后端。
+两眼的 `CameraID` 由调用方分派：OSV 的固定顺序是"第一路 Camera01/slave、第二路
+Camera00/master"，而 oq102 的几何角色是交换的——用
+`pano::assembly::studio1211EyeRolesSwapped()` 判断，不要在每个调用点各写一遍。
+
+普通 AI 和高精度的支持范围见 [平台说明](platforms.md)。SDK 只提供本库自有的算法
+实现，公共 API 不暴露任何需要 DJI Studio 运行时的对照后端。
