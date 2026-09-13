@@ -15,16 +15,34 @@ from onnx import TensorProto, helper, numpy_helper
 from ordinary_mil import load
 
 
+def align_corners_matrix(n_in, n_out):
+    """The ``(n_out, n_in)`` weights of one align_corners bilinear axis.
+
+    Row ``j`` holds the same two taps ``Resize`` would read at
+    ``j * (n_in - 1) / (n_out - 1)``, so the matrix form is that arithmetic
+    rewritten, not an approximation of it.
+    """
+    matrix = np.zeros((n_out, n_in), dtype=np.float32)
+    for j in range(n_out):
+        source = j * (n_in - 1) / (n_out - 1)
+        low = int(np.floor(source))
+        high = min(low + 1, n_in - 1)
+        fraction = source - low
+        matrix[j, low] += 1.0 - fraction
+        matrix[j, high] += fraction
+    return matrix
+
+
 def build(resources, output, stop_at=None):
     """Export the graph, optionally truncated at ``stop_at``.
 
-    ``stop_at`` exists for the D-7 investigation. The four ``Resize`` ops that
-    RKNN silently places on CPU are **not** trailing operations: each of their
-    outputs feeds both a convolution and a residual ``add`` (verified on the MIL
-    graph). So "cut the four Resizes out of the model" means splitting it into
-    five sub-models with four NPU round trips, not amputating a tail. Truncating
-    before the first Resize lets us ask the prior question instead: does the
-    Resize-free prefix convert faithfully at all?
+    ``stop_at`` is how D-7 was localized, and it is kept for the next question
+    of that shape. Truncation turns "the model computes something else" into a
+    bisection: the prefix that stops before the first upsample matched its ONNX
+    reference on the board at 0.999997, stopping *at* that upsample still
+    matched at 0.999998 — and stopping one node later, at the first NPU op that
+    consumes it, collapsed to 0.29. One op boundary, found by five compiles
+    instead of by reading the compiler's mind.
     """
     constants, source = load(resources)
     if stop_at is not None:
@@ -33,6 +51,9 @@ def build(resources, output, stop_at=None):
             raise ValueError("No such node: " + stop_at)
         source = source[:names.index(stop_at) + 1]
     nodes, initializers, values = [], {}, []
+    # Every tensor's shape, because the upsample below sizes its matrices from
+    # its *input*. The two model inputs are the only shapes no node declares.
+    shapes = {"in0": (1, 3, 96, 960), "in1": (1, 3, 96, 960)}
 
     def tensor(name):
         if name in constants and name not in initializers:
@@ -46,6 +67,7 @@ def build(resources, output, stop_at=None):
 
     for node in source:
         name, op, args = node["name"], node["op"], node["args"]
+        shapes[name] = tuple(node["shape"])
         attrs = {}
         if op == "cast":
             target, inputs = "Identity", [tensor(args["x"])]
@@ -75,12 +97,44 @@ def build(resources, output, stop_at=None):
             width = float(constants[args["scale_factor_width"]])
             if height != 2.0 or width != 2.0:
                 raise ValueError("Expected ordinary model 2x interpolation")
-            scales = name + "_onnx_scales"
-            initializers[scales] = numpy_helper.from_array(
-                np.array([1, 1, height, width], dtype=np.float32), scales)
-            target, inputs = "Resize", [tensor(args["x"]), "", scales]
-            attrs.update(mode="linear", coordinate_transformation_mode=(
-                "align_corners" if bool(constants[args["align_corners"]]) else "half_pixel"))
+            # The ordinary graph's four upsamples are all align_corners. A
+            # half_pixel one would be a different filter, so it is refused here
+            # rather than silently resampled by the matrices below.
+            if not bool(constants[args["align_corners"]]):
+                raise ValueError("Expected align_corners interpolation")
+            # **Not** ``Resize`` — this is the fix for D-7, and the reason it
+            # took months to find. RKNN 2.3.2 has no NPU target for ``Resize``
+            # with ``align_corners`` (it does compile the other two coordinate
+            # modes onto the NPU): it places the op on the CPU, prints
+            # ``E RKNN: Unkown op target: 0``, and **returns success**. A CPU op
+            # between two NPU ops then hands the next one **zeros** — measured on
+            # a three-op graph, NPU conv -> CPU Resize -> NPU conv gives an
+            # all-zero output, while the very same Resize as the model's last op
+            # is exact to 5e-4. So all four upsamples returned zero, every
+            # refinement of the coarse-to-fine pyramid saw no flow at all, and
+            # the compiled model's answer barely moved with its input.
+            #
+            # A separable resample is two constant matrices, and those compile
+            # into transposes and 1x1 convolutions that stay on the NPU. Same
+            # taps, same weights: the two forms agree to 2.4e-6 in ONNX, and the
+            # matrix form matches its ONNX reference on the board.
+            _, channels, in_height, in_width = shapes[args["x"]]
+            rows, columns = name + "_up_rows", name + "_up_columns"
+            initializers[rows] = numpy_helper.from_array(
+                align_corners_matrix(in_height, 2 * in_height), rows)
+            initializers[columns] = numpy_helper.from_array(
+                np.ascontiguousarray(
+                    align_corners_matrix(in_width, 2 * in_width).T), columns)
+            # MatMul broadcasts a 2-D operand over N and C, so no transpose is
+            # needed on our side: (2H,H) x (1,C,H,W) resamples the rows, then
+            # (1,C,2H,W) x (W,2W) the columns.
+            partial = name + "_up_rows_applied"
+            nodes.append(helper.make_node("MatMul", [rows, tensor(args["x"])],
+                                          [partial], name=partial))
+            values.append(helper.make_tensor_value_info(
+                partial, TensorProto.FLOAT,
+                [1, channels, 2 * in_height, in_width]))
+            target, inputs = "MatMul", [partial, columns]
         else:
             raise ValueError("Unsupported ordinary graph operation: " + op)
         nodes.append(helper.make_node(target, inputs, [name], name=name, **attrs))
@@ -113,8 +167,11 @@ def build(resources, output, stop_at=None):
         # Exclusive creation prevents overwriting an existing deployed model.
         with output.open("xb") as dst:
             dst.write(Path(f.name).read_bytes())
+    # ``resizes`` stays in the report on purpose: D-7 is the defect that a
+    # single ``Resize`` reintroduces, so the count belongs where it is read.
     print(f"exported={output} nodes={len(nodes)} convolutions="
-          f"{sum(n.op_type == 'Conv' for n in nodes)} resizes="
+          f"{sum(n.op_type == 'Conv' for n in nodes)} upsamples="
+          f"{sum(n.op_type == 'MatMul' for n in nodes) // 2} resizes="
           f"{sum(n.op_type == 'Resize' for n in nodes)} native_float=1", flush=True)
 
 

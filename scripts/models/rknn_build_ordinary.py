@@ -1,11 +1,69 @@
 """Compile an ordinary ONNX graph to RK3588 FP16 or explicit calibrated INT8."""
 import argparse
+import contextlib
 import os
 import signal
+import sys
 from pathlib import Path
 import tempfile
 
 from rknn.api import RKNN
+
+# The compiler's own spelling of "unknown". It prints this line once per op it
+# cannot place on the NPU and then **returns success**; see `unplaced_ops`.
+UNPLACED_MARKER = "Unkown op target"
+
+
+@contextlib.contextmanager
+def captured_log(sink):
+    """Capture the compiler's log, appending it to ``sink`` as one string.
+
+    ``contextlib.redirect_stderr`` cannot see these lines: they are written to
+    file descriptor 2 by the native library, not through ``sys.stderr``. The text
+    is re-emitted on the way out, so capturing it costs the operator nothing.
+    """
+    with tempfile.TemporaryFile(mode="w+") as buffer:
+        sys.stderr.flush()
+        saved = os.dup(2)
+        os.dup2(buffer.fileno(), 2)
+        try:
+            yield
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+            buffer.seek(0)
+            text = buffer.read()
+            sink.append(text)
+            sys.stderr.write(text)
+            sys.stderr.flush()
+
+
+def unplaced_ops(log):
+    """Fail if the compiler could not place an op on the NPU.
+
+    This is the check that D-7 needed and nobody had. A ``Resize`` with
+    ``align_corners`` has no NPU target in RKNN 2.3.2: the compiler prints
+    ``E RKNN: Unkown op target: 0``, puts the op on the CPU, and reports success.
+    A CPU op **between** two NPU ops then hands the next one zeros (measured on a
+    three-op graph; the same op as the model's last one is exact), so the model
+    computes something else while every return code says it is fine.
+
+    The check is on the log rather than on the outputs because **the simulator
+    cannot see this defect**: running the broken model through
+    ``init_runtime()`` on the host reproduces the ONNX reference at 0.99999,
+    because nothing is on a real NPU there. Only a device shows it — which is
+    what ``verify`` is for, and why this cheap check exists for hosts without
+    one.
+    """
+    count = log.count(UNPLACED_MARKER)
+    if count == 0:
+        return
+    raise RuntimeError(
+        f"{count} operation(s) have no NPU target and were placed on the CPU. "
+        f"A CPU op between two NPU ops returns zeros on RK3588 (D-7), so this "
+        f"model would compile cleanly and compute something else. Express the "
+        f"op with something the compiler can place — the align_corners upsample "
+        f"became two constant matrices in export_ordinary_onnx.py.")
 
 
 def build(source, output, dataset=None):
@@ -40,7 +98,9 @@ def build(source, output, dataset=None):
                                   optimization_level=3, quantized_dtype="w8a8", quantized_method="channel")
             if result != 0:
                 raise RuntimeError(f"RKNN config failed: {result}")
-            result = model.load_onnx(model=str(source))
+            log = []
+            with captured_log(log):
+                result = model.load_onnx(model=str(source))
             if result != 0:
                 raise RuntimeError(f"RKNN ONNX import failed: {result}")
             quantization = {}
@@ -48,9 +108,12 @@ def build(source, output, dataset=None):
                 normalized = Path(work) / "dataset.txt"
                 normalized.write_text("\n".join(rows) + "\n")
                 quantization["dataset"] = str(normalized)
-            result = model.build(do_quantization=dataset is not None, **quantization)
+            with captured_log(log):
+                result = model.build(do_quantization=dataset is not None, **quantization)
             if result != 0:
                 raise RuntimeError(f"RKNN compilation failed: {result}")
+            # Before publishing the file: a successful return is not evidence.
+            unplaced_ops("".join(log))
             generated = Path(work) / "ordinary.rknn"
             result = model.export_rknn(str(generated))
             if result != 0:
@@ -69,12 +132,14 @@ def build(source, output, dataset=None):
 def verify(source, output, minimum_correlation=0.99):
     """Run the ONNX graph and the compiled model on one input and compare.
 
-    This exists because of D-7. The compiler accepted this very graph, printed
-    four ``E RKNN: Unkown op target: 0`` lines (one per ``Resize``), placed those
-    four ops on the CPU, and **returned success**. The resulting model's output is
-    uncorrelated with the ONNX reference (measured: 0.15 / -0.21 / 0.24 / -0.19)
-    with peaks 3-6x too small. Nothing failed; the defect surfaced months later
-    as "the NPU flow field does not match the reference".
+    This exists because of D-7, and it needs a **device**: the compiler accepted
+    the graph, printed four ``E RKNN: Unkown op target: 0`` lines (one per
+    ``Resize``), placed those four ops on the CPU, and returned success, and the
+    resulting model's output was uncorrelated with the ONNX reference on RK3588
+    (measured: 0.15 / -0.21 / 0.24 / -0.19, peaks 3-6x too small). The same file
+    on the host simulator reproduced the reference at 0.99999 — so a host check
+    would have signed off on it. ``unplaced_ops`` is the part that runs anywhere;
+    this is the part that answers the actual question.
 
     So the conversion tool checks its own product. A compile that succeeds but
     computes something else is the failure mode worth spending a minute on.

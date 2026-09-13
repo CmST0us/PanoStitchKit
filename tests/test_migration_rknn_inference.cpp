@@ -1,4 +1,4 @@
-// RKNN 适配器的等价性对照，外加一条已知缺陷的绊线。
+// RKNN 适配器的等价性对照，外加 D-7 的验收。
 //
 // 这是三步迁移法的第二步。被替换的是 `src/internal/ordinary_rknn.hpp`（经由
 // `DjiPisFlowAiCoreMlModel::initializeRknn`），所以**预言器是它**，不是模型的
@@ -14,12 +14,15 @@
 //   遗留 RKNN  vs 遗留 portable CPU  相关 −0.2001，峰值 1.14 对 19.34
 //
 // 也就是说：迁移的两侧各自都对，**分歧在 NPU 这条路本身**，而且早于这次重构。
-// 再往下量一步就看清了它的性质：喂一对全黑的输入，NPU 给出的流场与喂真实纹理
-// 时几乎一样（峰值 1.07 对 1.14，相关 0.79，前八个值完全相同）——这个 .rknn 在
-// RK3588 上的输出**基本不随输入变化**。
+// 那条分歧就是 D-7，它现在**修好了**：模型里四个 `align_corners` 的上采样在
+// RKNN 2.3.2 里没有 NPU 目标，编译器把它们放到 CPU 上还返回成功，而板子上一个
+// 夹在两个 NPU 算子之间的 CPU 算子交出来的是零（三算子最小图上量到）。重新导出
+// 时那四步写成了两次常量矩阵乘（等价、且留在 NPU 上），板子上与 ONNX 参考相关
+// 0.999999。
 //
-// 这条记在 ROADMAP 的 D-7。下面最后那条断言是它的绊线：它现在断言"仍然不一致"。
-// 哪天模型或转换修好了，这条会红，那时该做的是关掉 D-7 并把这条改成正向断言。
+// 所以最后那一段从"断言缺陷仍在"改成了**正向验收**，而且断言两件事：相关高，
+// **以及峰值同量级**——相关对整体缩放不敏感，而当初那个缺陷正是把峰值从 19.34
+// 压到 1.14。只看相关会漏掉它。预言器仍然是遗留实现；CPU 复刻只在这一段出场。
 
 #include <algorithm>
 #include <cmath>
@@ -343,10 +346,10 @@ int main() {
     check(differingElements(legacyFlows[0], *migratedFlows[1]) != 0U,
           "第一个方向不与另一个方向的迁移结果相同");
 
-    // ---- D-7 的绊线 ----
+    // ---- D-7 的验收 ----
     //
     // 同一份权重的 CPU 复刻。新 host provider 与遗留 portable CPU 后端一致
-    // （量到相关 1.0000），所以下面这条不一致指的是 NPU 这条路。
+    // （量到相关 1.0000），所以下面这两条说的是 NPU 这条路本身。
     Studio1211HostInference cpu{access, domains::host};
     auto reference = runProvider(cpu, pool, reader, request, first.value(),
                                  second.value());
@@ -357,15 +360,17 @@ int main() {
     }
     const double agreement =
         correlation(reference.value().first, legacyFlows[0]);
-    std::printf("  D-7 绊线：CPU 复刻峰值 %.4f，NPU 峰值 %.4f，相关 %.4f\n",
-                peakAbs(reference.value().first), peakAbs(legacyFlows[0]),
-                agreement);
-    check(peakAbs(reference.value().first) > 1.0,
-          "CPU 复刻给出了一个有幅度的流场");
-    // **这条断言的是缺陷仍在，不是缺陷不在。** 见抬头：它红了是好消息，
-    // 那时要做的是关掉 D-7、把这里改成 `agreement > 0.98`。
-    check(agreement < 0.9,
-          "D-7 仍未修复：NPU 的输出与同一份权重的 CPU 复刻仍然不相关");
+    const double cpuPeak = peakAbs(reference.value().first);
+    const double npuPeak = peakAbs(legacyFlows[0]);
+    std::printf("  D-7 验收：CPU 复刻峰值 %.4f，NPU 峰值 %.4f，相关 %.4f\n",
+                cpuPeak, npuPeak, agreement);
+    check(cpuPeak > 1.0, "CPU 复刻给出了一个有幅度的流场");
+    check(agreement > 0.98,
+          "NPU 的输出与同一份权重的 CPU 复刻相关");
+    // 峰值这一条不是重复：相关对整体缩放不敏感，而 D-7 的旧行为正是峰值 1.14
+    // 对 19.34。NPU 是 fp16、复刻是 fp32 累加，所以允许百分之几的差。
+    check(npuPeak > 0.9 * cpuPeak && npuPeak < 1.1 * cpuPeak,
+          "NPU 与 CPU 复刻的流场峰值同量级");
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

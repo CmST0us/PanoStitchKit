@@ -1,6 +1,9 @@
 // align_corners 的光流重采样。
 //
-// 它是 D-7 那条修法（"把四个 `Resize` 切出模型、自己上采样"）的核心件。
+// 它曾经是 D-7 那条修法（"把四个 `Resize` 切出模型、自己上采样"）的核心件。
+// 那条修法没有被采用：D-7 最后是在**导出**那一侧修掉的（四步上采样写成常量矩阵
+// 乘，整张图留在 NPU 上），所以产品里没有调用方了。留着是因为它钉住的正是
+// `export_ordinary_onnx.py::align_corners_matrix` 那些矩阵必须满足的性质。
 // 参见 `docs/validation/behavior-baseline.md` §4.2：`ordinary-fp16.rknn` 的缺陷归因
 // 到四个 `mode=linear` / `coordinate_transformation_mode=align_corners` 的 Resize，
 // RKNN 把它们指派到 CPU 而编译仍然返回成功。

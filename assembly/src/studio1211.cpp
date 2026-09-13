@@ -179,11 +179,11 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
                 machine.noteBackend("recipe.inference", false,
                                     added.error().message());
             } else {
-                // **D-7 仍然悬着**：这条路上的 .rknn 与参考不相关，已归因到四个
-                // align_corners 的 Resize（behavior-baseline §4.2）。登记它是因为
-                // 它是产品现在的行为，而不是因为它对。
-                machine.noteBackend("recipe.inference", true,
-                                    "RKNN（注意 D-7）");
+                // D-7 已经修好（behavior-baseline §4.2）：那四个 align_corners
+                // 上采样改成常量矩阵乘之后整张图留在 NPU 上，板子上与 ONNX 参考
+                // 相关 0.999999。所以这里不再挂告警——但**模型是重建的那一份**，
+                // 判据在 `sdk.migration_rknn_inference`。
+                machine.noteBackend("recipe.inference", true, "RKNN");
             }
         }
     }
