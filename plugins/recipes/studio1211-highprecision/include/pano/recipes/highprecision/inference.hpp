@@ -36,6 +36,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "pano/contracts/interop.hpp"
@@ -60,11 +61,13 @@ public:
     //
     // 两个计算单元策略分开给：产品对 CNN 与后处理用的**不是同一档**，而数值
     // 一致性是策略相关的——合成一个会让"这份证据是在哪种策略下取的"不可知。
+    // flowUnits 只覆盖 NNFlow；未指定时沿用 cnnUnits，保留已有调用的数值策略。
   static Result<std::unique_ptr<HighPrecisionInference>>
   create(const std::string &modelRoot, std::size_t width, std::size_t height,
          CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
          std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
-         bool metalPreparation = true, bool metalTensorIO = true);
+         bool metalPreparation = true, bool metalTensorIO = true,
+         std::optional<CoreMlComputeUnits> flowUnits = std::nullopt);
 
   ~HighPrecisionInference() override;
 

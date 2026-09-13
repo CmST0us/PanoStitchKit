@@ -113,6 +113,13 @@ Metal 编译禁用快速数学，用显式 fma、half 量化和整数舍入复�
 Core ML的原始输出。CLI分别以 `--cpu-preparation`、`--cpu-model-io` 关闭作性能对照。
 模型计算策略、量化和历史顺序不变；所选Metal路径初始化失败会报错。
 
+高精度 NNFlow 可通过 `HighPrecisionAssets::flowUnits` 单独选择计算单元，CLI 对应
+`--high-precision --flow-compute gpu`（也支持 `all`、`ane`、`cpu`）。默认 `all`
+保留原路径；Backbone 仍为 `all`、Warp/Blend 仍为 `cpuAndGpu`。M1 Max 上 GPU
+策略有实测导出收益，但浮点输出与 ANE 路径不逐位一致，质量与速度数据见
+[性能记录](validation/performance-macos-highprecision.md)。这不是跳帧或复用旧流场：
+每帧仍执行完整模型并按原顺序提交历史。
+
 Core ML的自定义输出reader只能在同步回调期间借用 `CoreMlOutputView`；必须完成
 逻辑元素有限值校验并保留stride语义，不能保留原始指针到回调之外。默认reader仍
 返回独立拥有的float数组。Metal打包的借用span由每会话固定槽位保活，同槽位再次

@@ -111,7 +111,8 @@ Result<std::unique_ptr<HighPrecisionInference>>
 HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, std::size_t height,
                                CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
                                std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
-                               bool metalPreparation, bool metalTensorIO) {
+                               bool metalPreparation, bool metalTensorIO,
+                               std::optional<CoreMlComputeUnits> flowUnits) {
     if (access == nullptr || !domain.valid()) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "推理需要一个资源域和它的访问器来读输入、写输出");
@@ -142,7 +143,7 @@ HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, 
     auto backbone = BackboneModel::open(modelRoot, cnnUnits);
     if (!backbone) return std::move(backbone).error();
     state->backbone = std::move(backbone).value();
-    auto flow = FlowModel::open(modelRoot, cnnUnits);
+    auto flow = FlowModel::open(modelRoot, flowUnits.value_or(cnnUnits));
     if (!flow) return std::move(flow).error();
     state->flow = std::move(flow).value();
 
