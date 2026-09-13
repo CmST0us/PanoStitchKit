@@ -1,4 +1,5 @@
 #include "pano/platforms/metal/resource_cache.hpp"
+#include "pano/core/profile.hpp"
 
 #include <cstring>
 #include <utility>
@@ -15,7 +16,10 @@ void* borrowSharedBuffer(const ObjcRuntime& runtime, void* device, const void* d
         !runtime.send<bool>(device, "hasUnifiedMemory")) return nullptr;
     auto buffer = runtime.send<void*>(device, "newBufferWithBytesNoCopy:length:options:deallocator:",
         const_cast<void*>(data), bytes, std::size_t{0}, static_cast<void*>(nullptr));
-    if (buffer) runtime.send<void*>(buffer, "autorelease");
+    if (buffer) {
+        runtime.send<void*>(buffer, "autorelease");
+        if (ProfileScope::enabled()) std::fprintf(stderr, "PANO_SHARED_BUFFER\t%zu\n", bytes);
+    }
     return buffer;
 #else
     (void)runtime; (void)device; (void)data; (void)bytes;
