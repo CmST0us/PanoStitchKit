@@ -4428,26 +4428,27 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
      上绕开了常量折叠的崩溃，`GridSample` 走自定义算子（§7.8 一），412 MB 的产物在板子
      上 `rknn_init` 用 859 ms、RSS 836 MB。**剩下的是两件**：
 
-     - **跑对了，精度还差一个量级。** 整图编一个 .rknn 必然算错（RKNN 2.3.2 对
-       由 NPU 算子产出的 `[N,3,192]` 沿轴 0 排列，N ≥ 144 就错；五节点的最小复现与
-       三条被排除的假设见 [behavior-baseline §4.6](validation/behavior-baseline.md)）。
-       `scripts/models/split_nnflow.py` 把图在那四处切开、排列交给主机，
-       `RknnTensorSession` / `RknnTensorChain` 在板子上把五段串起来：相关从
-       **0.0966 / 0.1533 变成 0.9860 / 0.9725**，每帧过主机约 5 MB。判据在树里
-       （`provider.rockchip.nnflow_chain`，产物 389 MB 不进仓库，路径由
-       `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指进来，`verify-rk3588.sh` 在
+     - **跑对了。** 整图编一个 `.rknn` 必然算错（RKNN 2.3.2 对由 NPU 算子产出的
+       `[N,3,192]` 沿轴 0 排列，N ≥ 144 就错；五节点的最小复现见
+       [behavior-baseline §4.6](validation/behavior-baseline.md)）。
+       `scripts/models/split_nnflow.py` 把图切开，四处批量轴排列与那个对应场注意力都
+       交给主机，`RknnTensorSession` / `RknnTensorChain` 在板子上把七段串起来：
+
+       | | 相关（对 float32 参照） |
+       | --- | --- |
+       | 整图一个 .rknn | 0.0966 / 0.1533 |
+       | 五段（只搬排列） | 0.9860 / 0.9725 |
+       | **七段（注意力也搬）** | **0.999895 / 0.999859** |
+       | 参考：Core ML 自己的 fp16 路 | 0.9990 / 0.9987 |
+
+       **比产品自己那条 fp16 路更准。** 那 0.4 px 的坐标误差是逐张量追出来的——把板子
+       自己产出的注意力输入取下来在主机上按 float64 重算，误差从 0.4046 px 掉到
+       0.0144 px，所以主导项是那一块自身的 fp16 算术，不是它的输入。追到这里之前排除了
+       五种改法（含两种精确的图改写），见 §4.6 第十一节。
+       判据是 `provider.rockchip.nnflow_chain`（门槛 0.999 与峰值的 10%；产物 392 MB
+       不进仓库，路径由 `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指进来，`verify-rk3588.sh` 在
        `~/nnflow-chain` 存在时自动带上）。
-     - **剩下的是 fp16，而它没有杠杆。** Core ML 自己的 fp16 路（`.all`）对它的 fp32
-       路是 0.9990 / 0.9987，所以 0.986 不是底线。但残差**不在某一个算子上**：用 numpy
-       判定过，输入只舍到 fp16、注意力全用 float64 算，光流误差只有 0.026 px，而板子上
-       的 0.4 px 对应输入约 0.2% 的噪声——误差分布在整张图上，从最前面的注意力块就开始。
-       **六种改法逐条排除**（秩 5 的 CPU 加、fp16 溢出、SDPA 融合、三种 reshape 包装的
-       排列改写、精确改掉那处灾难性相消、注意力点积 K 维切分树形求和），另外两条路拿不到
-       （`float_dtype` 没有更宽的、`tfloat32` 崩；`op_target` 不收 MatMul）。逐条见
-       [behavior-baseline §4.6](validation/behavior-baseline.md) 第十、十一节。
-       **往下是调用方的取舍**：换更新的运行时，或者把数值敏感的那一段搬到主机上用
-       float32 算（链已经有主机那一跳，所以路是通的，代价是那一段不跑在 NPU 上）。
-     - 产物从 412 MB 变成五段共 393 MB，最大一段 134 MB——`kMaxModelBytes` 那个
+     - 产物从 412 MB 变成七段共 392 MB，最大一段 68.5 MB——`kMaxModelBytes` 那个
        256 MB 的上限不再挡路。
    * ~~**PostProcesser 的 warp 与 blend 由我们自己实现。**~~ —— **做完了，见 §7.8 二。**
      `recipe.highprecision.warp` 对着 Core ML 验过的参照：warp 的图像 3.7e-7、遮罩
