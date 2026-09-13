@@ -6,7 +6,9 @@
 # 而且不报错。
 
 if(PANOSTITCHKIT_HAS_RKNN)
-    set(PANO_RKNN_SOURCE src/rknn_runtime.cpp)
+    # 自定义算子单独一个翻译单元：它与 `RknnInference` 没有共享状态，而它要引
+    # 厂商的第二个头 `rknn_custom_op.h`。
+    set(PANO_RKNN_SOURCE src/rknn_runtime.cpp src/grid_sample_custom_op.cpp)
 else()
     set(PANO_RKNN_SOURCE src/rknn_unavailable.cpp)
 endif()
@@ -16,8 +18,9 @@ add_library(Pano::ProviderRockchipRknn ALIAS pano_provider_rockchip_rknn)
 
 target_include_directories(pano_provider_rockchip_rknn
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-# HostProvider 在这里只提供 image_view.hpp 里的 constexpr 通道换算：同一个
-# ChannelOrder 的分量位置不该在第二个地方再写一遍。
+# HostProvider 提供两样东西：image_view.hpp 里的 constexpr 通道换算（同一个
+# ChannelOrder 的分量位置不该在第二个地方再写一遍），以及自定义算子 `cstGridSample`
+# 真正调用的 `gridSampleBilinearBatch`——**数值只有一份**，见 rknn_custom_ops.hpp。
 target_link_libraries(pano_provider_rockchip_rknn
     PUBLIC Pano::Core Pano::Contracts
     PRIVATE Pano::HostProvider)
@@ -47,4 +50,34 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_rknn_inference)
     set_tests_properties(provider.rockchip.rknn_inference PROPERTIES
         TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+
+    # 自定义算子的回路。**只有板子能答**：编译期的工具链对"CPU 上有没有这个
+    # kernel"是沉默的（D-7 就是这么漏掉的）。
+    #
+    # 与其余用例不同，它**只在有 RKNN 的平台存在**：被测的是厂商那套 C API 的
+    # 集成，用例本身要 include `rknn_api.h` 与 `rknn_custom_op.h`。写成"到处都
+    # 编、没有就返回 77"的话，这两个头在 macOS 上就得有替身，而那替身会把
+    # "签名对不对"这件事一起替掉。
+    if(PANOSTITCHKIT_HAS_RKNN)
+        add_executable(pano_test_rknn_grid_sample_custom_op
+            tests/test_grid_sample_custom_op.cpp)
+        target_link_libraries(pano_test_rknn_grid_sample_custom_op
+            PRIVATE Pano::ProviderRockchipRknn PanoStitchKit::RKNN)
+        target_include_directories(pano_test_rknn_grid_sample_custom_op
+            PRIVATE "${PANOSTITCHKIT_RKNN_INCLUDE_DIR}")
+        target_compile_definitions(pano_test_rknn_grid_sample_custom_op PRIVATE
+            "PANO_GRID_SAMPLE_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/data/grid-sample\"")
+        if(EXISTS "${PANOSTITCHKIT_RKNN_TEST_MODEL}")
+            # 顺带量"在不含自定义算子的模型上注册会不会被拒"——那决定
+            # `RknnInference::create()` 能不能无条件注册。
+            target_compile_definitions(pano_test_rknn_grid_sample_custom_op PRIVATE
+                "PANO_RKNN_TEST_MODEL=\"${PANOSTITCHKIT_RKNN_TEST_MODEL}\"")
+        endif()
+        set_target_properties(pano_test_rknn_grid_sample_custom_op PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+        add_test(NAME provider.rockchip.grid_sample_custom_op
+            COMMAND pano_test_rknn_grid_sample_custom_op)
+        set_tests_properties(provider.rockchip.grid_sample_custom_op PROPERTIES
+            TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+    endif()
 endif()

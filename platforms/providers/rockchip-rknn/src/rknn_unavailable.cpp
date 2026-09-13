@@ -7,6 +7,7 @@
 // 这一份能在 macOS 上编译并被测到，正是为了让"没有 NPU 时会发生什么"有一条
 // 每次 CI 都走的路径，而不是只有插上板子才知道。
 
+#include "pano/platforms/rockchip/rknn_custom_ops.hpp"
 #include "pano/platforms/rockchip/rknn_inference.hpp"
 
 namespace pano::platforms::rockchip {
@@ -44,5 +45,18 @@ Result<std::vector<ResourceLease>> RknnInference::submit(
     return makeError(domain::platform, ErrorCode::unsupported,
                      "这台机器上没有 RKNN 运行时");
 }
+
+}  // namespace pano::platforms::rockchip
+
+// 自定义算子在这条路上也要有一个诚实的答案：调用方（板子上的 HighPrecision 链）
+// 在 macOS 上同样会被编译，而"这台机器上注册不了"是一个可以返回的结果。
+namespace pano::platforms::rockchip {
+
+Status registerGridSampleCustomOp(std::uint64_t) {
+    return makeError(domain::platform, ErrorCode::unsupported,
+                     "这台机器上没有 RKNN 运行时，注册不了自定义算子");
+}
+
+std::size_t gridSampleCustomOpInvocations() noexcept { return 0; }
 
 }  // namespace pano::platforms::rockchip

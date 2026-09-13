@@ -20,6 +20,7 @@ namespace {
 using namespace pano;
 using pano::platforms::host::GridSampleOptions;
 using pano::platforms::host::gridSampleBilinear;
+using pano::platforms::host::gridSampleBilinearBatch;
 
 int failures = 0;
 
@@ -164,6 +165,72 @@ void checkModesDiffer() {
           "三种填充模式在这份夹具上互不相同（夹具真的有越界点）");
 }
 
+// 批量版必须与逐批调用单张版逐位相同，而且**每一批要用自己的坐标**：三批共用
+// 同一份坐标的话，把 coordinates 的批步长写成 0 也能通过。
+void testBatch() {
+    using pano::platforms::host::GridSamplePadding;
+    constexpr std::size_t kBatch = 3;
+    std::vector<float> source(kBatch * kChannels * kHeight * kWidth);
+    std::vector<float> grid(kBatch * kOutHeight * kOutWidth * 2U);
+    for (std::size_t index = 0; index < kBatch; ++index) {
+        const float bias = 0.125F * static_cast<float>(index + 1U);
+        for (std::size_t at = 0; at < kChannels * kHeight * kWidth; ++at) {
+            source[index * kChannels * kHeight * kWidth + at] = kSource[at] + bias;
+        }
+        for (std::size_t at = 0; at < kOutHeight * kOutWidth * 2U; ++at) {
+            // 让三批的坐标真的不同，又都留在会碰到越界的范围里。
+            grid[index * kOutHeight * kOutWidth * 2U + at] =
+                kGrid[at] * (1.0F - 0.25F * static_cast<float>(index));
+        }
+    }
+    const GridSampleOptions options{true, GridSamplePadding::border};
+    std::vector<float> batched(kBatch * kChannels * kOutHeight * kOutWidth, 0.0F);
+    const auto status = gridSampleBilinearBatch(
+        source, kBatch, kChannels, kHeight, kWidth, grid, kOutHeight, kOutWidth,
+        batched, options);
+    check(static_cast<bool>(status), "批量版接受合法的形状");
+    if (!status) return;
+
+    bool identical = true;
+    for (std::size_t index = 0; index < kBatch; ++index) {
+        auto single = gridSampleBilinear(
+            std::span<const float>{source}.subspan(
+                index * kChannels * kHeight * kWidth, kChannels * kHeight * kWidth),
+            kChannels, kHeight, kWidth,
+            std::span<const float>{grid}.subspan(
+                index * kOutHeight * kOutWidth * 2U, kOutHeight * kOutWidth * 2U),
+            kOutHeight, kOutWidth, options);
+        if (!single) {
+            identical = false;
+            break;
+        }
+        const std::size_t stride = kChannels * kOutHeight * kOutWidth;
+        for (std::size_t at = 0; at < stride; ++at) {
+            if (batched[index * stride + at] != single.value()[at]) identical = false;
+        }
+    }
+    check(identical, "批量版与逐批的单张版逐位相同");
+
+    // 三批的结果互不相同：坐标的批步长写错时这一条会抓到。
+    const std::size_t stride = kChannels * kOutHeight * kOutWidth;
+    bool differ = false;
+    for (std::size_t at = 0; at < stride; ++at) {
+        if (batched[at] != batched[stride + at] ||
+            batched[stride + at] != batched[2U * stride + at]) {
+            differ = true;
+        }
+    }
+    check(differ, "三批的结果互不相同");
+
+    std::vector<float> wrong(stride, 0.0F);
+    check(!gridSampleBilinearBatch(source, kBatch, kChannels, kHeight, kWidth,
+                                   grid, kOutHeight, kOutWidth, wrong, options),
+          "目标缓冲太小被拒绝");
+    check(!gridSampleBilinearBatch(source, 0U, kChannels, kHeight, kWidth, grid,
+                                   kOutHeight, kOutWidth, batched, options),
+          "批为零被拒绝");
+}
+
 void testRefusals() {
     check(!gridSampleBilinear(kSource, kChannels, kHeight, kWidth, kGrid, 0U,
                               kOutWidth, {}),
@@ -196,6 +263,7 @@ int main() {
     // **三种模式必须互不相同**，否则"六组都对"可以由夹具里越界点太温和而平凡满足。
     checkModesDiffer();
     testZeroPaddingNotClamp();
+    testBatch();
     testRefusals();
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

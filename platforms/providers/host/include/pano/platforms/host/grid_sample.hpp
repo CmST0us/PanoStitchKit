@@ -57,4 +57,21 @@ Result<std::vector<float>> gridSampleBilinear(
     std::size_t outHeight, std::size_t outWidth,
     GridSampleOptions options = {});
 
+// 批量版，写进调用方给的缓冲。
+//
+// **批不是可有可无的。** NNFlow 的十个相关性查找是 `[288,1,6,48]` 与
+// `[1152,1,12,96]`——批到一千多，而每一批只有 9×9 个输出点。逐批调用上面那个
+// 版本等于一千多次小分配，而它们要在 RKNN 的自定义算子回调里跑，那是每帧十次
+// 的路径。批之间互不影响：每一批各有自己的坐标，所以这里只是外面套一层循环，
+// 数值规则与上面完全是同一份代码。
+//
+// `source` 是 `[batch, channels, height, width]`，`coordinates` 是
+// `[batch, outHeight, outWidth, 2]`，`destination` 是
+// `[batch, channels, outHeight, outWidth]`。
+Status gridSampleBilinearBatch(
+    std::span<const float> source, std::size_t batch, std::size_t channels,
+    std::size_t height, std::size_t width, std::span<const float> coordinates,
+    std::size_t outHeight, std::size_t outWidth, std::span<float> destination,
+    GridSampleOptions options = {});
+
 }  // namespace pano::platforms::host
