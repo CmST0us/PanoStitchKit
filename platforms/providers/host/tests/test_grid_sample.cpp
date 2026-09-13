@@ -46,20 +46,38 @@ const float kGrid[] = {
     -1.000000f, -1.000000f, 0.000000f, 0.000000f, 1.000000f, 1.000000f,
     -0.300000f, 0.700000f, 0.250000f, -0.250000f, 1.400000f, 0.200000f,
     -1.200000f, -0.600000f, 0.900000f, 1.300000f, 0.500000f, 0.500000f};
-// onnxruntime，align_corners = 0。
-const float kHalfPixel[] = {
+// 以下六组全部来自 onnxruntime：三种填充模式 × 两种 alignCorners。
+// **产品用的是 border 与 reflection**（见头文件抬头第 4 条），zeros 是 ONNX 的默认。
+const float kZerosHalfPixel[] = {
     0.1525000f, -0.5197500f, -0.2196000f, -0.1914875f, -0.9050875f, 0.0000000f,
     0.0000000f, 0.0000000f, 0.4778000f, 0.0278000f, 0.3988000f, 0.0992500f,
     0.2561201f, 0.7618375f, 0.0000000f, 0.0000000f, 0.0000000f, -0.3352875f};
-// onnxruntime，align_corners = 1。
-const float kAlignCorners[] = {
+const float kZerosAlignCorners[] = {
     0.6100000f, -0.5197500f, -0.8784000f, -0.2408840f, -0.7415624f, 0.1671998f,
     0.0624120f, -0.3476221f, 0.7996500f, 0.1112000f, 0.3988000f, 0.3970000f,
     -0.1468158f, 0.6641937f, -0.1334799f, 0.2931600f, 0.0974710f, -0.2705000f};
+const float kBorderHalfPixel[] = {
+    0.6100000f, -0.5197500f, -0.8784000f, -0.1914875f, -0.9050875f, 0.8157000f,
+    0.3570101f, -0.8784000f, 0.4778000f, 0.1112000f, 0.3988000f, 0.3970000f,
+    0.2561201f, 0.7618375f, -0.6304500f, 0.2999000f, 0.3970000f, -0.3352875f};
+const float kBorderAlignCorners[] = {
+    0.6100000f, -0.5197500f, -0.8784000f, -0.2408840f, -0.7415624f, 0.8360000f,
+    0.1040200f, -0.6320400f, 0.7996500f, 0.1112000f, 0.3988000f, 0.3970000f,
+    -0.1468158f, 0.6641937f, -0.6674000f, 0.4886000f, 0.1772199f, -0.2705000f};
+const float kReflectionHalfPixel[] = {
+    0.6100000f, -0.5197500f, -0.8784000f, -0.1914875f, -0.9050875f, 0.7895051f,
+    0.3570101f, -0.7110202f, 0.4778000f, 0.1112000f, 0.3988000f, 0.3970000f,
+    0.2561201f, 0.7618375f, -0.3350200f, 0.2998999f, 0.2979501f, -0.3352875f};
+const float kReflectionAlignCorners[] = {
+    0.6100000f, -0.5197500f, -0.8784000f, -0.2408840f, -0.7415624f, 0.6297761f,
+    0.1170120f, 0.0240778f, 0.7996500f, 0.1112000f, 0.3988000f, 0.3970000f,
+    -0.1468158f, 0.6641937f, -0.0954639f, 0.0891279f, -0.1275919f, -0.2705000f};
 
-void compare(const char* label, const float* want, bool alignCorners) {
+void compare(const char* label, const float* want, bool alignCorners,
+             pano::platforms::host::GridSamplePadding padding) {
     GridSampleOptions options;
     options.alignCorners = alignCorners;
+    options.padding = padding;
     auto produced = gridSampleBilinear(kSource, kChannels, kHeight, kWidth, kGrid,
                                        kOutHeight, kOutWidth, options);
     if (!produced) {
@@ -124,6 +142,28 @@ void testZeroPaddingNotClamp() {
           "半越界只用界内那两个邻居的权重（左列越界的那两个贡献零）");
 }
 
+// 三种填充在同一份夹具上必须给出不同的结果。
+void checkModesDiffer() {
+    using pano::platforms::host::GridSamplePadding;
+    std::vector<std::vector<float>> results;
+    for (GridSamplePadding padding : {GridSamplePadding::zeros,
+                                      GridSamplePadding::border,
+                                      GridSamplePadding::reflection}) {
+        GridSampleOptions options;
+        options.padding = padding;
+        auto produced = gridSampleBilinear(kSource, kChannels, kHeight, kWidth,
+                                           kGrid, kOutHeight, kOutWidth, options);
+        if (!produced) {
+            check(false, "三种模式都算得出来");
+            return;
+        }
+        results.push_back(std::move(produced).value());
+    }
+    check(results[0] != results[1] && results[1] != results[2] &&
+              results[0] != results[2],
+          "三种填充模式在这份夹具上互不相同（夹具真的有越界点）");
+}
+
 void testRefusals() {
     check(!gridSampleBilinear(kSource, kChannels, kHeight, kWidth, kGrid, 0U,
                               kOutWidth, {}),
@@ -141,8 +181,20 @@ void testRefusals() {
 
 int main() {
     std::printf("归一化坐标的双线性重采样，对着 ONNX 的 GridSample\n");
-    compare("half-pixel", kHalfPixel, false);
-    compare("align_corners", kAlignCorners, true);
+    using pano::platforms::host::GridSamplePadding;
+    compare("zeros/half-pixel", kZerosHalfPixel, false, GridSamplePadding::zeros);
+    compare("zeros/align_corners", kZerosAlignCorners, true,
+            GridSamplePadding::zeros);
+    compare("border/half-pixel", kBorderHalfPixel, false,
+            GridSamplePadding::border);
+    compare("border/align_corners", kBorderAlignCorners, true,
+            GridSamplePadding::border);
+    compare("reflection/half-pixel", kReflectionHalfPixel, false,
+            GridSamplePadding::reflection);
+    compare("reflection/align_corners", kReflectionAlignCorners, true,
+            GridSamplePadding::reflection);
+    // **三种模式必须互不相同**，否则"六组都对"可以由夹具里越界点太温和而平凡满足。
+    checkModesDiffer();
     testZeroPaddingNotClamp();
     testRefusals();
     if (failures != 0) {

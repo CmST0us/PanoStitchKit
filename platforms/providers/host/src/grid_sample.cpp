@@ -1,5 +1,6 @@
 #include "pano/platforms/host/grid_sample.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace pano::platforms::host {
@@ -13,6 +14,15 @@ double sourceCoordinate(double normalized, std::size_t extent,
         return (normalized + 1.0) / 2.0 * (size - 1.0);
     }
     return ((normalized + 1.0) * size - 1.0) / 2.0;
+}
+
+// 把坐标镜像折回 [low, high]。周期是 2*(high-low)，折点在两端。
+double reflect(double value, double low, double high) noexcept {
+    if (high <= low) return low;
+    const double span = (high - low) * 2.0;
+    double shifted = std::fmod(value - low, span);
+    if (shifted < 0.0) shifted += span;
+    return shifted <= (high - low) ? low + shifted : low + span - shifted;
 }
 
 }  // namespace
@@ -40,10 +50,24 @@ Result<std::vector<float>> gridSampleBilinear(
         for (std::size_t column = 0; column < outWidth; ++column) {
             const std::size_t at = (row * outWidth + column) * 2U;
             // 第 1 条：xy 序。
-            const double x = sourceCoordinate(coordinates[at + 0U], width,
-                                              options.alignCorners);
-            const double y = sourceCoordinate(coordinates[at + 1U], height,
-                                              options.alignCorners);
+            double x = sourceCoordinate(coordinates[at + 0U], width,
+                                        options.alignCorners);
+            double y = sourceCoordinate(coordinates[at + 1U], height,
+                                        options.alignCorners);
+            if (options.padding == GridSamplePadding::reflection) {
+                // **先折坐标，再取邻居。** 折的区间随 alignCorners 变：为真时是
+                // `[0, n-1]`（像素中心），为假时是 `[-0.5, n-0.5]`（像素边界）。
+                const double lowX = options.alignCorners ? 0.0 : -0.5;
+                const double highX = options.alignCorners
+                    ? static_cast<double>(width) - 1.0
+                    : static_cast<double>(width) - 0.5;
+                const double lowY = options.alignCorners ? 0.0 : -0.5;
+                const double highY = options.alignCorners
+                    ? static_cast<double>(height) - 1.0
+                    : static_cast<double>(height) - 0.5;
+                x = reflect(x, lowX, highX);
+                y = reflect(y, lowY, highY);
+            }
             const double leftEdge = std::floor(x);
             const double topEdge = std::floor(y);
             const double dx = x - leftEdge;
@@ -55,28 +79,37 @@ Result<std::vector<float>> gridSampleBilinear(
             const long long rows[2] = {top, top + 1};
             const double weights[2][2] = {{(1.0 - dy) * (1.0 - dx), (1.0 - dy) * dx},
                                           {dy * (1.0 - dx), dy * dx}};
+            const bool zeroPadding = options.padding == GridSamplePadding::zeros;
             for (std::size_t channel = 0; channel < channels; ++channel) {
                 const std::size_t plane = channel * height * width;
                 double sum = 0.0;
                 for (int vertical = 0; vertical < 2; ++vertical) {
                     const long long sampleRow = rows[vertical];
-                    if (sampleRow < 0 ||
-                        sampleRow >= static_cast<long long>(height)) {
+                    if (zeroPadding &&
+                        (sampleRow < 0 ||
+                         sampleRow >= static_cast<long long>(height))) {
                         continue;
                     }
+                    const std::size_t clampedRow = static_cast<std::size_t>(
+                        std::min<long long>(std::max<long long>(sampleRow, 0),
+                                            static_cast<long long>(height) - 1));
                     for (int horizontal = 0; horizontal < 2; ++horizontal) {
                         const long long sampleColumn = columns[horizontal];
-                        if (sampleColumn < 0 ||
-                            sampleColumn >= static_cast<long long>(width)) {
+                        if (zeroPadding &&
+                            (sampleColumn < 0 ||
+                             sampleColumn >= static_cast<long long>(width))) {
                             continue;
                         }
                         const double weight = weights[vertical][horizontal];
                         if (weight == 0.0) continue;
+                        // border 与 reflection 都在这里夹取：reflection 的坐标已经
+                        // 折回界内，剩下的越界只可能是最后半个像素的邻居。
+                        const std::size_t clampedColumn = static_cast<std::size_t>(
+                            std::min<long long>(std::max<long long>(sampleColumn, 0),
+                                                static_cast<long long>(width) - 1));
                         sum += weight *
                                static_cast<double>(
-                                   source[plane +
-                                          static_cast<std::size_t>(sampleRow) * width +
-                                          static_cast<std::size_t>(sampleColumn)]);
+                                   source[plane + clampedRow * width + clampedColumn]);
                     }
                 }
                 output[channel * outHeight * outWidth + row * outWidth + column] =
