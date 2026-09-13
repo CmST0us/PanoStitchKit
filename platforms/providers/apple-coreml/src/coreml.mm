@@ -14,7 +14,7 @@
 #include <sstream>
 #include <system_error>
 
-#include "pano/core/half.hpp"
+#include "tensor_read.hpp"
 #include <utility>
 
 namespace pano::platforms::apple {
@@ -377,30 +377,10 @@ Result<std::vector<std::vector<float>>> CoreMlModel::predict(
             if (raw == nullptr) {
                 return failure("输出张量没有数据：" + tensor.name);
             }
-            const bool half = tensor.type == CoreMlDataType::float16;
-            const auto* floats = static_cast<const float*>(raw);
-            const auto* halves = static_cast<const std::uint16_t*>(raw);
             std::vector<float> values(tensor.elementCount());
-            // 逐元素按多维下标寻址。维数不固定，所以用一个进位计数器而不是
-            // 写死四层循环——写死的那一版只能处理四维张量。
-            std::vector<std::size_t> cursor(tensor.shape.size(), 0);
-            for (std::size_t flat = 0; flat < values.size(); ++flat) {
-                std::size_t offset = 0;
-                for (std::size_t axis = 0; axis < cursor.size(); ++axis) {
-                    offset += cursor[axis] * strides[axis];
-                }
-                // float16 时解半精度。指数位全 1 就是非有限，与先解码再
-                // `isfinite` 等价，但不必先把 NaN 搬进浮点寄存器。
-                const float value =
-                    half ? decodeBinary16(halves[offset]) : floats[offset];
-                if (!std::isfinite(value)) {
-                    return failure("输出张量里有非有限值：" + tensor.name);
-                }
-                values[flat] = value;
-                for (std::size_t axis = cursor.size(); axis-- > 0;) {
-                    if (++cursor[axis] < tensor.shape[axis]) break;
-                    cursor[axis] = 0;
-                }
+            if (!detail::readTensor(raw, tensor.type == CoreMlDataType::float16,
+                                    tensor.shape, strides, values)) {
+                return failure("输出张量里有非有限值：" + tensor.name);
             }
             results.push_back(std::move(values));
         }
