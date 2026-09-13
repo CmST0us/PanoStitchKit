@@ -108,13 +108,10 @@ Status prepareGlobalRotation(MetalContext& context,
 
 #if defined(__APPLE__)
 
-Status encodeGlobalRotationInto(MetalContext& context,
-                                MetalResourceCache& cache, void* target,
-                                void* inputTexture, std::size_t inputWidth,
-                                std::size_t inputHeight,
-                                const GlobalRotation3& rotation,
-                                std::size_t outputWidth,
-                                std::size_t outputHeight) {
+Status encodeGlobalRotationInto(MetalContext &context, MetalResourceCache &cache, void *target,
+                                void *inputTexture, std::size_t inputWidth, std::size_t inputHeight,
+                                const GlobalRotation3 &rotation, std::size_t outputWidth,
+                                std::size_t outputHeight, void *commandBuffer) {
     if (target == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "全局旋转缺少输出纹理");
@@ -160,7 +157,8 @@ Status encodeGlobalRotationInto(MetalContext& context,
     auto pass = makeColorRenderPass(runtime, colorTextures);
     if (!pass) return std::move(pass).error();
 
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    void *command = commandBuffer ? commandBuffer
+                                  : runtime.send<void *>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::internalError,
                          "无法创建 command buffer");
@@ -207,6 +205,8 @@ Status encodeGlobalRotationInto(MetalContext& context,
         elements.value().buffer, std::size_t(0));
     runtime.send<void>(encoder, "endEncoding");
 
+    if (commandBuffer)
+        return success();
     if (Status done = commitAndWait(runtime, command, "Metal 全局旋转"); !done) {
         return std::move(done).error();
     }
@@ -293,10 +293,9 @@ Result<Rgba16FloatBuffer> globalRotation(MetalContext& context,
 // 非 Apple 上的三条桩。**三条都要有**：`encodeGlobalRotationInto` 一度只在上面
 // 那半边实现，于是配方的 Metal 适配在板子上链不起来（`pano_provider_metal` 在所有
 // 平台都编译，这是有意的——目标切分而不是 #ifdef，见配方的 CMakeLists）。
-Status encodeGlobalRotationInto(MetalContext&, MetalResourceCache&, void*, void*,
-                                std::size_t, std::size_t,
-                                const GlobalRotation3&, std::size_t,
-                                std::size_t) {
+Status encodeGlobalRotationInto(MetalContext &, MetalResourceCache &, void *, void *, std::size_t,
+                                std::size_t, const GlobalRotation3 &, std::size_t, std::size_t,
+                                void *) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");
 }

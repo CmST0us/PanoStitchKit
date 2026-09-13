@@ -137,10 +137,12 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
 #if defined(__APPLE__)
         if (!gpu->usingMetal) {
             machine.noteBackend("recipe.gpu", false, "Metal 没有就绪");
-        } else if (Status added = registry.add<ComputeProviding>(
+        } else if (Status added = registry.addPerSession<ComputeProviding>(
                        kGpuKernels, *machine.gpuDevice(),
-                       std::make_shared<recipes::studio1211::Studio1211MetalCompute>(
-                           gpu->metal, gpu->metalPool));
+                       [gpu, batch = assets.batchMetalCommands]() {
+                           return std::make_shared<recipes::studio1211::Studio1211MetalCompute>(
+                               gpu->metal, gpu->metalPool, batch);
+                       });
                    !added) {
             machine.noteBackend("recipe.gpu", false, added.error().message());
         } else {
