@@ -541,6 +541,96 @@ CPU Resize 是每个 225 µs。`export_ordinary_onnx.py` 因此拒绝非 align_c
 `provider.host.flow_align_corners`。它**不在产品路径上**了，留着是因为它钉住的性质正是
 导出矩阵必须满足的那些（两端精确、线性场精确重建、两次 2× 不等于一次 4×）。
 
+## 4.4 HighPrecision 三个模型包能不能上 NPU（2026-09-13）
+
+问题是调用方提的：**先量清楚算子支持，再决定要不要做 RKNN 转换。** 下面每一行都是
+在 RKNN-Toolkit2 2.3.2 上编一遍量出来的，判据是编译器自己那行 `Unkown op target`
+（D-7 之后我们知道它不是警告：没有 NPU 目标的算子会被放到 CPU 上，而夹在两个 NPU
+算子之间的 CPU 算子在板子上交出来的是零）。**属性带着真实值问**——同一个算子换一个
+属性就可能换一边，`align_corners` 就是那样。
+
+### 一、三个包的规模
+
+| 包 | 非 const 算子 | 算子种类 | 权重 |
+| --- | --- | --- | --- |
+| NNBackbone | 47 | 8 | 8.4 MB |
+| NNFlow | 899（多输出的 split 展开后 934） | 26 | 15.7 MB |
+| PostProcesser · WithoutBlending（warp） | 166 | 25 | 1.1 MB |
+| PostProcesser · OnlyBlending（blend） | 22 | 9 | 0.9 MB |
+
+三套 PostProcesser 几何（384×3840 / 600×6000 / 768×7680）的算子表逐项相同，权重
+文件也逐位相同（只有 `model.mil` 不同）。
+
+### 二、编不上 NPU 的四种形式，与它们的等价写法
+
+| 形式 | 结论 | 等价写法 |
+| --- | --- | --- |
+| `Resize(linear, align_corners)` | 没有 NPU 目标 | **两次常量矩阵乘**（D-7 的修法，已验证） |
+| `Resize(nearest, 非整数比例)`（1.0667/1.0079） | 没有 NPU 目标 | 同上：最近邻也是稀疏线性映射，每行一个 1（夹心探针验过） |
+| `ScatterElements`（扁平下标、axis=0 与 axis=3 都试了） | 没有 NPU 目标 | **没有**：静态掩码融合要求下标是常量，而这里的下标由 `ceil`/`logical_not`/`reduce_sum` 从 warp 网格算出来 |
+| `ScatterND` | 工具自己的常量折叠就过不去 | — |
+
+另外两条要记下来，因为它们**是探针的假阴性**：孤立成图的 `Unsqueeze` 与
+`Reshape` 也报"没有 NPU 目标"，但夹在卷积之间就干净了——形状类算子本来要被融进相邻
+的计算算子里，一张只有它自己的图里没有可融的对象。所以探针必须带上下文。真正有问题
+的 reshape 只有"把通道折进高度"那一种（[1,4,96,768] → [1,2,192,768]），而两个模型
+里没有这种形状。
+
+### 三、剩下的全部编上了 NPU
+
+`GridSample`（align_corners、归一化坐标）、`LayerNormalization`、GELU 的 Erf 分解、
+`Softmax`（含 rank-5 上 axis=2）、batch 为 2 与 6 的卷积与 MatMul、rank-3↔rank-5 的
+reshape、注意力的两个转置、非整数比例的**双线性**下采样（0.16667）、`Tile`、
+`Split`、`ReduceSum`、`Slice`、`Gather`、`Pad(reflect)`、`MaxPool 7×7`、`AveragePool`、
+`BatchNormalization`、`LeakyRelu`、`Clip`、`Not`+bool `Cast`、`Ceil`、`Div`。
+
+### 四、于是分工
+
+**两个 CNN 交给 NPU，warp 与 blend 由本项目自己实现。** 后者本来也不是神经网络——
+它是重采样加多带融合，与 ordinary 那条链里已经有的 kernel 同类。
+
+### 五、导出与验收
+
+`scripts/models/mil_graph.py`（通用 MIL 读取器）加
+`scripts/models/export_highprecision_onnx.py`（MIL → ONNX，31 种算子，**没实现的当场
+失败**）。
+
+| | MIL 算子 | ONNX 节点 | 输入 | 输出 |
+| --- | --- | --- | --- | --- |
+| NNBackbone | 47 | 45 | 2 | 4 |
+| NNFlow | 934 | 1055 | 19 | 2 |
+
+**参照是系统的 Core ML**（这套权重的参考实现）：把产品缓存下来的、已解密的
+`.mlmodelc` 交给一个 60 行的 Swift 运行器（`MLModelConfiguration.computeUnits =
+.cpuOnly`），与 onnxruntime 跑同一份确定性输入对拍：
+
+| | 与 Core ML 的相关 | 差的 rms / 信号 rms |
+| --- | --- | --- |
+| NNBackbone `features_s16` | 0.999950 | 1.01% |
+| NNBackbone `features_s8` | 0.999903 | 1.39% |
+| NNFlow `flow_00` / `flow_01` | 0.997548 / 0.998296 | ~2% |
+
+**这 1–2% 不是导出错了，也不是"精度"这个词能打发掉的——两者都量过。** 把同一张
+ONNX 转成 fp16 再跑，与 fp32 的差只有 0.06–1.07（对 Core ML 的差是 2.5–37），所以
+输入与权重的舍入解释不了它；而误差按通道看是**相对**一致的（flow_00 通道 0 是峰值
+的 11%、通道 1 是 9%），不是某一路坏掉的形状。剩下的解释是**卷积的累加精度**：
+Core ML 在 fp16 里累加，onnxruntime 在 fp32 里累加。这与 ordinary 那条链上早就记下
+的同一件事一致——那里 Core ML 对 CPU 复刻的峰值是 19.3438 对 19.4049（0.3%，77 个
+卷积），这里是 178 个卷积。`ordinary_mil.py` 的抬头写的"FP32 卷积累加是一种候选的
+数值政策，不是与 Core ML 逐位相同的声明"说的就是这件事。
+
+**NNBackbone 的 RKNN 产物在板子上验收通过**：与 ONNX 参考相关 **1.000000 /
+0.999996**（差的 rms 是信号的 0.098% / 0.288%），与 Core ML 相关 0.999950 /
+0.999907——**NPU 与 ONNX 的一致程度高于 ONNX 与 Core ML**，也就是说编译这一步没有
+引入新的偏差。perf 表里除输入输出算子之外没有 CPU 算子。
+
+**NNFlow 还编不出来**：RKNN 2.3.2 在它自己的常量折叠里抛
+`TypeError: argument of type 'NoneType' is not iterable`
+（`graph_optimizer.py:1130 fold_constant.check_inputs`），与 D-7 那种"编译成功但算
+别的"不同——这一次是工具自己崩。先按 D-7 的老办法截断二分定位（`onnx.utils.
+extract_model` 取前缀）：前 643 个节点编得过，前 651 个编不过，范围已经收到八个节点。
+消掉导出的 59 个 `Identity`（改成别名）没有让它过去。
+
 ## 5. 无法重建的资产
 
 这些资产没有可复现的生成链，删除即永久丢失，迁移时必须整体保留：
