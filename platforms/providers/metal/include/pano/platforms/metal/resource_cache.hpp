@@ -22,6 +22,12 @@
 
 namespace pano::platforms::metal {
 
+// Returns an autoreleased, non-owning MTLBuffer only for complete aligned pages
+// on a unified-memory device; nullptr selects the copying fallback. Caller must
+// keep the backing allocation alive until all encoded work completes and have an
+// autorelease pool. No pointer rounding or reading beyond the supplied extent.
+void* borrowSharedBuffer(const ObjcRuntime&, void* device, const void* data, std::size_t bytes);
+
 // MTLStorageMode 与 MTLTextureUsage 的稳定数值。
 inline constexpr std::size_t kStorageModeShared = 0U;
 inline constexpr std::size_t kStorageModePrivate = 2U;

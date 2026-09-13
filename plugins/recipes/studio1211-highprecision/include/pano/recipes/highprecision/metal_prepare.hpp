@@ -16,6 +16,9 @@ class MetalPrepare {
     Result<std::span<const float>> pack(platforms::host::ImageSpan image, unsigned slot);
     Result<std::array<std::span<const float>, 2>>
     packPair(const std::array<platforms::host::ImageSpan, 2> &images);
+    // Writes quantized BGRA bytes directly to a mapped writable stage lease.
+    Status unpackTo(const platforms::apple::CoreMlOutputView&, std::span<std::uint8_t> destination,
+                    std::size_t rowStride);
     Result<platforms::host::ImageBuffer> unpack(const platforms::apple::CoreMlOutputView &view);
 
   private:

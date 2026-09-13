@@ -205,6 +205,10 @@ struct MetalCompensation::State {
     std::mutex mutex;
     using Buffer = metal::MetalResourceCache::MappedBuffer;
     Result<Buffer> upload(const std::string &slot, host::ImageSpan image) {
+        if (image.rowStride == std::size_t(image.descriptor.width) * 4)
+            if (auto borrowed = metal::borrowSharedBuffer(context.runtime(), context.device(), image.data,
+                                      image.rowStride * image.descriptor.height))
+                return Buffer{borrowed, const_cast<std::uint8_t*>(image.data)};
         auto buffer =
             cache->buffer(slot, std::size_t(image.descriptor.width) * image.descriptor.height * 4);
         if (!buffer)
@@ -324,9 +328,10 @@ MetalCompensation::prepare(const host::ImageSpan &first, const host::ImageSpan &
     }
     return out;
 }
-Result<std::array<host::ImageBuffer, 2>>
-MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
-                           const host::AiCompensation &gains) {
+Status MetalCompensation::correctInto(host::ImageSpan first, host::ImageSpan second,
+                           const host::AiCompensation &gains,
+                           const std::array<std::span<std::uint8_t>, 2>& destinations,
+                           const std::array<std::size_t, 2>& rowStrides) {
     if (auto s = validate(first, second); !s)
         return std::move(s).error();
     const auto width = first.descriptor.width, height = first.descriptor.height;
@@ -368,17 +373,26 @@ MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
     std::memcpy(norm.value().contents, normalized, sizeof(normalized));
     void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
     State::Buffer results[2];
+    bool copied[2]{};
     host::ImageSpan inputs[] = {first, second};
     for (unsigned eye = 0; eye < 2; eye++) {
         p.eye = eye;
         auto prefix = std::to_string(eye);
         auto input = state_->upload(prefix + ".input", inputs[eye]);
-        auto output = state_->cache->buffer(prefix + ".output", std::size_t(width) * height * 4);
-        if (!input)
-            return std::move(input).error();
-        if (!output)
-            return std::move(output).error();
-        void *buffers[6] = {input.value().buffer, output.value().buffer, nullptr, nullptr, nullptr,
+        if (!input) return std::move(input).error();
+        if (rowStrides[eye] < std::size_t(width) * 4 ||
+            destinations[eye].size() / rowStrides[eye] < height)
+            return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid correction destination");
+        auto borrowed = rowStrides[eye] == std::size_t(width) * 4
+            ? metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), destinations[eye].data(),
+                                        std::size_t(width) * height * 4) : nullptr;
+        State::Buffer output{borrowed, destinations[eye].data()};
+        if (!borrowed) {
+            auto made = state_->cache->buffer(prefix + ".output", std::size_t(width) * height * 4);
+            if (!made) return std::move(made).error();
+            output = made.value(); copied[eye] = true;
+        }
+        void *buffers[6] = {input.value().buffer, output.buffer, nullptr, nullptr, nullptr,
                             norm.value().buffer};
         const std::vector<float> *arrays[] = {&gains.verticalAlpha[eye],
                                               &gains.horizontalFactors[eye], &gains.edgeGains[eye]};
@@ -391,20 +405,32 @@ MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
                         arrays[k]->size() * sizeof(float));
             buffers[k + 2] = buffer.value().buffer;
         }
-        results[eye] = output.value();
+        results[eye] = output;
         if (auto s = state_->dispatch(command, "correct", p, buffers, height); !s)
             return std::move(s).error();
     }
     if (auto s = metal::commitAndWait(ctx.runtime(), command, "compensation correct"); !s)
         return std::move(s).error();
+    for (unsigned eye = 0; eye < 2; ++eye)
+        if (copied[eye])
+            for (std::size_t y = 0; y < height; ++y)
+                std::memcpy(destinations[eye].data() + y * rowStrides[eye],
+                            static_cast<char*>(results[eye].contents) + y * width * 4, width * 4);
+    return success();
+}
+Result<std::array<host::ImageBuffer, 2>>
+MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
+                          const host::AiCompensation& gains) {
+    if (auto status = validate(first, second); !status) return std::move(status).error();
     std::array<host::ImageBuffer, 2> out;
-    for (unsigned eye = 0; eye < 2; eye++) {
+    for (unsigned i = 0; i < 2; ++i) {
         auto image = host::ImageBuffer::allocate(first.descriptor);
-        if (!image)
-            return std::move(image).error();
-        out[eye] = std::move(image).value();
-        std::memcpy(out[eye].pixels.data(), results[eye].contents, out[eye].pixels.size());
+        if (!image) return std::move(image).error();
+        out[i] = std::move(image).value();
     }
+    if (auto status = correctInto(first, second, gains, {out[0].pixels, out[1].pixels},
+                                  {out[0].rowStride, out[1].rowStride}); !status)
+        return std::move(status).error();
     return out;
 }
 } // namespace pano::recipes::studio1211

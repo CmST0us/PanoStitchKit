@@ -2,8 +2,26 @@
 
 #include <cstring>
 #include <utility>
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace pano::platforms::metal {
+
+void* borrowSharedBuffer(const ObjcRuntime& runtime, void* device, const void* data, std::size_t bytes) {
+#if defined(__APPLE__)
+    const auto page = static_cast<std::size_t>(getpagesize());
+    if (!data || !bytes || reinterpret_cast<std::uintptr_t>(data) % page || bytes % page ||
+        !runtime.send<bool>(device, "hasUnifiedMemory")) return nullptr;
+    auto buffer = runtime.send<void*>(device, "newBufferWithBytesNoCopy:length:options:deallocator:",
+        const_cast<void*>(data), bytes, std::size_t{0}, static_cast<void*>(nullptr));
+    if (buffer) runtime.send<void*>(buffer, "autorelease");
+    return buffer;
+#else
+    (void)runtime; (void)device; (void)data; (void)bytes;
+    return nullptr;
+#endif
+}
 
 MetalResourceCache::MetalResourceCache(MetalResourceCache&& other) noexcept
     : runtime_(other.runtime_),

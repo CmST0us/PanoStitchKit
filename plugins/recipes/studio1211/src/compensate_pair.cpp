@@ -50,10 +50,10 @@ Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
 Studio1211PairCompensation::Studio1211PairCompensation(
     std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
     bool useLsc, std::shared_ptr<AiCompensationStatistics> statistics,
-    PairCorrection correction)
+    PairCorrection correction, PairCorrectionInto correctionInto)
     : access_(std::move(access)),
       domain_(domain),
-      compensation_(useLsc, 0, std::move(statistics)), correction_(std::move(correction)) {}
+      compensation_(useLsc, 0, std::move(statistics)), correction_(std::move(correction)), correctionInto_(std::move(correctionInto)) {}
 
 bool Studio1211PairCompensation::supports(const ComputeRequest& request) const {
     if (request.kernel != kCompensatePairKernel) return false;
@@ -89,6 +89,12 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
                          "补偿的两张输入必须是带 alpha 的 8 位图");
     }
 
+    if (!(images[0].descriptor() == request.output) || !(images[1].descriptor() == request.output) ||
+        !outputs[0].valid() || !outputs[1].valid() ||
+        outputs[0].descriptor().allocation == outputs[1].descriptor().allocation)
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "补偿要求同规格输入与不同的输出分配");
+
     auto firstView = access_->mapRead(images[0]);
     if (!firstView) return std::move(firstView).error();
     auto secondView = access_->mapRead(images[1]);
@@ -108,6 +114,31 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
     }
     // **采样策略是参考实现写死的 2**（`keepTranslucent`）：旧实现那一行是
     // `correctDjiAiSeamImages(..., 2)`。见头文件抬头。
+    if (correctionInto_) {
+        std::unique_ptr<MappedImageView> mapped[2];
+        std::array<std::span<std::uint8_t>, 2> destinations;
+        std::array<std::size_t, 2> strides;
+        for (unsigned i = 0; i < 2; ++i) {
+            auto view = access_->mapOutput(outputs[i], request.output);
+            if (!view) return std::move(view).error();
+            mapped[i] = std::move(view).value();
+            auto plane = mapped[i]->plane(0);
+            if (!plane) return std::move(plane).error();
+            strides[i] = plane.value().rowStride;
+            destinations[i] = {plane.value().data, strides[i] * request.output.height};
+        }
+        if (auto status = correctionInto_(first.value(), second.value(), analyzed.value().parameters,
+                                          destinations, strides); !status)
+            return std::move(status).error();
+        mapped[0].reset(); mapped[1].reset();
+        std::vector<ResourceLease> published;
+        for (auto& output : outputs) {
+            auto lease = std::move(output).publish(immediateCompletion());
+            if (!lease) return std::move(lease).error();
+            published.push_back(std::move(lease).value());
+        }
+        return published;
+    }
     auto corrected = correction_
         ? correction_(first.value(), second.value(), analyzed.value().parameters)
         : platforms::host::correctCompensation(
