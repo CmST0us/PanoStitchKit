@@ -296,7 +296,7 @@ Status RknnTensorSession::run() {
 Result<std::span<const float>> RknnTensorSession::output(
     std::string_view name) const {
     if (!state_->ran) {
-        return makeError(domain::platform, ErrorCode::invalidState,
+        return makeError(domain::platform, ErrorCode::notReady,
                          "还没跑过，取不到输出");
     }
     for (std::size_t index = 0; index < state_->outputs.size(); ++index) {
@@ -410,7 +410,7 @@ Status RknnTensorChain::run() {
         for (const RknnTensorInfo& info : session->inputs()) {
             const auto entry = state_->pool.find(info.name);
             if (entry == state_->pool.end()) {
-                return makeError(domain::platform, ErrorCode::invalidState,
+                return makeError(domain::platform, ErrorCode::notReady,
                                  "第 " + std::to_string(state_->ran + 1U) +
                                      " 段要的 " + info.name +
                                      " 还没有人产出——清单的顺序不对");
