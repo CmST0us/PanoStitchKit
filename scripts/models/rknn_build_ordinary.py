@@ -13,6 +13,14 @@ from rknn.api import RKNN
 # cannot place on the NPU and then **returns success**; see `unplaced_ops`.
 UNPLACED_MARKER = "Unkown op target"
 
+# The second thing the compiler says and then ignores. A register field in the
+# NPU command encoding is too narrow for the value the compiler computed; it
+# prints one line per occurrence and `build()` still returns 0. Measured on
+# NNFlow: a 13-bit field (limit 0x1fff) handed 0xb810, and the op downstream of
+# it produced `inf` on the board while its predecessor of the same shape was
+# correct to 0.999992. See behavior-baseline 4.6.
+REGISTER_OVERFLOW_MARKER = "REGTASK: The bit width of field value exceeds the limit"
+
 
 @contextlib.contextmanager
 def captured_log(sink):
@@ -76,6 +84,32 @@ def unplaced_ops(log, expected=0):
         f"--expect-cpu-ops with the number measured on a board.")
 
 
+def register_task_overflow(log):
+    """Fail if the compiler could not encode a value into an NPU register field.
+
+    Unlike CPU placement, this one has no benign form we have found: the field
+    holds a shape or stride the hardware command needs, and when it overflows the
+    op reads or writes the wrong place. On NNFlow it produced `inf` two ops later.
+
+    The reason this needs a guard rather than a comment: **`build()` returns 0**.
+    Exactly like `Unkown op target` (D-7), the compiler states the problem and
+    then reports success, so an unguarded pipeline publishes a model that computes
+    something else. There is no `--expect` escape hatch here on purpose — a number
+    would invite treating it as normal, and we have no measurement showing any
+    occurrence is harmless.
+    """
+    count = log.count(REGISTER_OVERFLOW_MARKER)
+    if count == 0:
+        return
+    raise RuntimeError(
+        f"The compiler reported {count} register-field overflow(s) "
+        f"('{REGISTER_OVERFLOW_MARKER}') and then returned success. The model "
+        f"would compute something else: on NNFlow the op downstream of the "
+        f"overflow produced inf while its predecessor of the same shape was "
+        f"correct to 0.999992. Make the graph smaller (split it) or use a "
+        f"toolkit/runtime where the field fits; do not publish this artifact.")
+
+
 def build(source, output, dataset=None, expect_cpu_ops=0):
     source, output = source.resolve(), output.resolve()
     rows = []
@@ -124,6 +158,7 @@ def build(source, output, dataset=None, expect_cpu_ops=0):
                 raise RuntimeError(f"RKNN compilation failed: {result}")
             # Before publishing the file: a successful return is not evidence.
             unplaced_ops("".join(log), expected=expect_cpu_ops)
+            register_task_overflow("".join(log))
             generated = Path(work) / "ordinary.rknn"
             result = model.export_rknn(str(generated))
             if result != 0:
