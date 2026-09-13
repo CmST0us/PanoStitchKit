@@ -4418,51 +4418,106 @@ CPU 上就拒绝发布产物）与板子上（`sdk.migration_rknn_inference` 的
 峰值同量级——相关对整体缩放不敏感）。全过程见
 [behavior-baseline §4.3](validation/behavior-baseline.md)。
 
-**还差的，性质各不相同（2026-09-13 更新，见 §7.8）：**
+**还差的，性质各不相同（2026-09-13 更新）：**
 
-1. **HighPrecision 在非 Apple 上**。它在 Apple 上是一条完整的产品链（见 §7.7）。板子
-   上原本要两件，**第二件已经做完，第一件剩一半**：
+1. **HighPrecision 在非 Apple 上：三块算法都做完了，还差把它们接进产品命令。**
+   Apple 上 `pano-export --high-precision` 是一条完整的产品链（§7.7）。板子上原本要两件，
+   **两件都做完了**：
 
-   * **NNBackbone 与 NNFlow 的 RKNN 转换。** NNBackbone 板子上验收通过（与 ONNX 相关
-     1.000000）。NNFlow 现在**编得出来、也 init 得了**：单轴 slice 改写到 rank-3 视图
-     上绕开了常量折叠的崩溃，`GridSample` 走自定义算子（§7.8 一），412 MB 的产物在板子
-     上 `rknn_init` 用 859 ms、RSS 836 MB。**剩下的是两件**：
+   * **NNBackbone 与 NNFlow 的 RKNN 转换** —— 做完了，见 §7.8 与
+     [behavior-baseline §4.6](validation/behavior-baseline.md)。NNBackbone 与 ONNX 相关
+     1.000000；NNFlow 切成七段（四处批量轴排列与那个对应场注意力交给主机）之后
+     **0.999895 / 0.999859**，比 Core ML 自己的 fp16 路（0.9990 / 0.9987）更准。判据
+     `provider.rockchip.nnflow_chain`。
+   * **PostProcesser 的 warp 与 blend 由我们自己实现** —— 做完了，见 §7.8 二。对着
+     Core ML 验过的参照：warp 的图像 3.7e-7、遮罩 6.0e-6，blend 的成片 1.5e-8。判据
+     `recipe.highprecision.warp`。
 
-     - **跑对了。** 整图编一个 `.rknn` 必然算错（RKNN 2.3.2 对由 NPU 算子产出的
-       `[N,3,192]` 沿轴 0 排列，N ≥ 144 就错；五节点的最小复现见
-       [behavior-baseline §4.6](validation/behavior-baseline.md)）。
-       `scripts/models/split_nnflow.py` 把图切开，四处批量轴排列与那个对应场注意力都
-       交给主机，`RknnTensorSession` / `RknnTensorChain` 在板子上把七段串起来：
-
-       | | 相关（对 float32 参照） |
-       | --- | --- |
-       | 整图一个 .rknn | 0.0966 / 0.1533 |
-       | 五段（只搬排列） | 0.9860 / 0.9725 |
-       | **七段（注意力也搬）** | **0.999895 / 0.999859** |
-       | 参考：Core ML 自己的 fp16 路 | 0.9990 / 0.9987 |
-
-       **比产品自己那条 fp16 路更准。** 那 0.4 px 的坐标误差是逐张量追出来的——把板子
-       自己产出的注意力输入取下来在主机上按 float64 重算，误差从 0.4046 px 掉到
-       0.0144 px，所以主导项是那一块自身的 fp16 算术，不是它的输入。追到这里之前排除了
-       五种改法（含两种精确的图改写），见 §4.6 第十一节。
-       判据是 `provider.rockchip.nnflow_chain`（门槛 0.999 与峰值的 10%；产物 392 MB
-       不进仓库，路径由 `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指进来，`verify-rk3588.sh` 在
-       `~/nnflow-chain` 存在时自动带上）。
-     - 产物从 412 MB 变成七段共 392 MB，最大一段 68.5 MB——`kMaxModelBytes` 那个
-       256 MB 的上限不再挡路。
-   * ~~**PostProcesser 的 warp 与 blend 由我们自己实现。**~~ —— **做完了，见 §7.8 二。**
-     `recipe.highprecision.warp` 对着 Core ML 验过的参照：warp 的图像 3.7e-7、遮罩
-     6.0e-6，blend 的成片 1.5e-8。**它们现在是纯函数**，还没有接成一个
-     `InferenceProviding`——Apple 那条走的是 Core ML，非 Apple 那条要一个 host 的后处理
-     provider 才能被计划选中。
+   **剩下的是接线，不是算法**（清单见 §7.9 第四节）：warp/blend 现在是纯函数、
+   NNFlow 现在由 `RknnTensorChain` 驱动，两者都还没有各自的 `InferenceProviding`，
+   所以计划编译器选不到它们，`pano-export --high-precision` 在板子上仍然拒绝。
 2. ~~**旧实现退场**~~ —— **2026-09-13 做完了，见 §7.7。**
-3. **GLES 的缓冲搬不回主机**——诊断路径（`--no-color-adjust` 在 GPU 机器上）。两条
-   候选修法记在十复核那一节；调用方选了"先只记录"。
+3. **GLES 的缓冲搬不回主机**——只影响诊断路径（`--no-color-adjust` 在 GPU 机器上）。
+   两条候选修法记在十复核那一节；调用方选了"先只记录"。
 
 **性能上剩下的两件**（都不影响对拍）：把合成那一步搬上 GPU（省两次 7680×768 的
 往返），以及 P010 打包在 Apple 上已经在 Metal 上了、NV12 打包在板子上还在主机。
 
+## 7.9 功能清单（2026-09-13 清点）
+
+前面各节是按"问题"记的。这一节按**功能**记：一个使用者能做什么、在哪个平台上能做、
+以及那句话是由哪条判据支撑的。
+
+### 一、产品命令
+
+| 命令 | 做什么 | macOS | RK3588 | 判据 |
+| --- | --- | --- | --- | --- |
+| `pano-export` | 一条 OSV 片段 → 拼接好的全景 HEVC/MP4 | ✅ | ✅ | `assembly.*`、`sdk.*`、整片对拍中位 46.43 dB |
+| `pano-export --high-precision` | 同上，但中间四步换成 warp + blend | ✅ | ❌ | `recipe.highprecision.*` |
+| `pano-inspect` | DJI OSV 的元数据（含 EIS/IMU） | ✅ | ✅ | `container.osv.*` |
+| SDK 安装包 | 文档上两个入口（`PanoStitchKit::Assembly` / `::Kit`），实际装出整个静态库闭包（macOS 上量到 28 个 `.a`） | ✅ | ✅ | `package.install`、`install-closure` |
+
+板子上那个 ❌ **不是静默失败**，它指名道姓：
+
+```
+导出失败：pano.platform/invalidArgument: per-session 工厂造不出实例
+         [provider=highprecision.coreml.models]
+```
+
+也就是"这条链要的推理 provider 在这台机器上造不出来"——正是第四节那三件接线要补的东西。
+
+### 二、两条拼接链
+
+| 链 | macOS | RK3588 | 数值状态 |
+| --- | --- | --- | --- |
+| **OQ101（ordinary）** 完整产品链 | ✅ | ✅ | 两平台都与各自旧实现基本对上：macOS 50.1 dB（I 帧）、板子 `mse_y` 1.24–1.90 / 46.4–48.2 dB。残差逐项有对拍钉着（§7.6） |
+| **HighPrecision** 完整产品链 | ✅ | ⚠️ 零件齐全、未接线 | Apple 上 46.3 / 44.0 dB。板子上三块算法各自验收通过（下表），但还没接成 provider |
+
+### 三、各能力的后端（"这台机器上有什么就用什么"）
+
+| 能力 | Apple | RK3588 | 主机兜底 |
+| --- | --- | --- | --- |
+| 解码 | VideoToolbox | MPP（含 DMA-BUF NV15 零拷贝） | FFmpeg |
+| 编码 | VideoToolbox | MPP | — |
+| 2D 图像操作 | — | RGA | ✅ |
+| 通用计算（kernel） | Metal | GLES compute | ✅ |
+| 推理 | Core ML | RKNN（含自定义算子 `cstGridSample`） | ✅ |
+| 容器 | ISO-BMFF / HEVC / OSV / MP4 / DNG（平台无关） | 同 | — |
+
+### 四、HighPrecision 上板还缺的接线（三件，都不是算法）
+
+1. **一个 host 的后处理 provider**：`warpPostProcess` / `blendPostProcess` 现在是
+   `plugins/recipes/studio1211-highprecision` 里的纯函数，要包成 `InferenceProviding`
+   才能被计划编译器按能力选到。
+2. **把 `RknnTensorChain` 接成 NNFlow 的推理 provider**：现在它是
+   `platforms/providers/rockchip-rknn` 里一个独立的会话/链，只有板上用例在驱动它。
+3. **那条链的资产要有个家**：七段 392 MB 进不了仓库，现在靠
+   `PANOSTITCHKIT_NNFLOW_CHAIN_DIR` 指路。产品要一个"从哪里装、怎么校验"的约定
+   （`resources/models/` 那套 README + SHA256SUMS 是现成的模式）。
+
+做完这三件，`pano-export --high-precision` 在板子上就能跑；三块算法的数值都已经各自
+验收过，所以这一步的风险是接线错误，不是精度。
+
+### 五、验收现状
+
+| | 用例数 | 备注 |
+| --- | --- | --- |
+| macOS（`ctest --preset macos-dev`） | 93/93 | Metal / VideoToolbox / Core ML 相关的只在这里构建 |
+| 中立模块（`ctest --preset modules`） | 91/91 | 零硬件依赖 |
+| RK3588（`tools/dev/verify-rk3588.sh`） | 97/97 | MPP / RGA / RKNN / GLES 全开 |
+| 边界检查（`tools/dev/check-boundaries.sh --all`） | 5/5 | 含 `no-dji-runtime` |
+
+不在这四项里的（需要素材或产物，因此按需跳过）：整片对拍
+（`tools/dev/export-parity-rk3588.sh`，中位 46.43 dB）、NNFlow 七段链
+（`PANOSTITCHKIT_NNFLOW_CHAIN_DIR`）、PostProcesser 对 Core ML
+（`scripts/models/verify_post_processing.py`，macOS）。
+
 ## 8. 一句话总结
 
-> 工程治理（§13 / §14）已完成大半，**真正未动的是架构本身**：一个 `panostitchkit` STATIC target、121 个平铺源文件、编译期整链后端开关、两套产品命令，以及仍在产品库里的 DJI Host 对照路径。
-> 先用 P0 锁住行为并清掉 DJI 二进制依赖，再用 P1 建立能在零硬件依赖下编译并通过契约测试的中立核心 —— 这两步的质量决定 P2–P4 是重构还是重写。
+> **架构重构做完了**：`modules/`（Core / Contracts / Platform / Runtime / Kit）→
+> `platforms/providers/` → `plugins/` → `assembly/` 的分层立起来了，编译期的整链后端开关
+> 换成了运行期按能力选 provider，旧的 `panostitchkit` STATIC target 与 121 个平铺源文件
+> 连同以它为预言器的 136 条用例一起退场（552 个文件、约六万三千行），SDK 出口重建。
+> 两个平台上 **OQ101 是完整的产品链**；**HighPrecision 在 Apple 上也是**，在 RK3588 上
+> 三块算法都验收通过、还差把它们接成 provider（§7.9 第四节）。
+> 剩下的是一条诊断路径（GLES 的缓冲搬不回主机）与两件性能项，都不影响对拍。
