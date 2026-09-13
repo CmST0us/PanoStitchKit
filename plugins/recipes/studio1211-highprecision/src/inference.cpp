@@ -24,23 +24,6 @@ bool isChainImage(const ImageDescriptor& descriptor) {
         descriptor.channels == ChannelOrder::bgra && descriptor.hasAlpha;
 }
 
-Result<ImageBuffer> copyFrom(const MappedImageView& view,
-                             const ImageDescriptor& descriptor) {
-    auto plane = view.plane(0U);
-    if (!plane) return std::move(plane).error();
-    auto allocated = ImageBuffer::allocate(descriptor);
-    if (!allocated) return std::move(allocated).error();
-    ImageBuffer image = std::move(allocated).value();
-    const std::size_t rowBytes = static_cast<std::size_t>(descriptor.width) * 4U;
-    // **逐行拷**：映射视图的行跨度未必等于宽度。
-    for (std::uint32_t row = 0; row < descriptor.height; ++row) {
-        std::memcpy(image.pixels.data() + row * image.rowStride,
-                    plane.value().data + row * plane.value().rowStride,
-                    rowBytes);
-    }
-    return image;
-}
-
 Result<ResourceLease> publishImage(ResourceAccess& access, WritableLease lease,
                                    const ImageDescriptor& descriptor,
                                    const ImageSpan& source) {
@@ -210,13 +193,17 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
                          "两路输出必须是两块不同的分配");
     }
 
-    ImageBuffer eyes[2];
+    // Keep mapping owners alive until the synchronous model calls finish.
+    // Both stages consume read-only spans; copying whole images here is redundant.
+    std::unique_ptr<MappedImageView> views[2];
+    ImageSpan eyes[2];
     for (unsigned slot = 0; slot < 2U; ++slot) {
         auto view = state_->access->mapRead(inputs[slot]);
         if (!view) return std::move(view).error();
-        auto copied = copyFrom(*view.value(), inputs[slot].descriptor());
-        if (!copied) return std::move(copied).error();
-        eyes[slot] = std::move(copied).value();
+        views[slot] = std::move(view).value();
+        auto plane = views[slot]->plane(0U);
+        if (!plane) return std::move(plane).error();
+        eyes[slot] = {plane.value().data, plane.value().rowStride, inputs[slot].descriptor()};
     }
 
     if (request.model == kWarpModel) {
@@ -228,7 +215,7 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         }
         PreparedImage prepared[2];
         for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto result = prepareImage(eyes[slot].span());
+            auto result = prepareImage(eyes[slot]);
             if (!result) return std::move(result).error();
             prepared[slot] = std::move(result).value();
         }
@@ -250,7 +237,7 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
 
         ImageTensors images;
         for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto tensor = packTensor(eyes[slot].span());
+            auto tensor = packTensor(eyes[slot]);
             if (!tensor) return std::move(tensor).error();
             images[slot] = std::move(tensor).value();
         }
@@ -285,7 +272,7 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
     }
     ImageTensors images;
     for (unsigned slot = 0; slot < 2U; ++slot) {
-        auto tensor = packTensor(eyes[slot].span());
+        auto tensor = packTensor(eyes[slot]);
         if (!tensor) return std::move(tensor).error();
         images[slot] = std::move(tensor).value();
     }

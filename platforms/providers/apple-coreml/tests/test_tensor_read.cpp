@@ -78,6 +78,19 @@ void layout(const std::vector<std::size_t>& shape,
 }
 
 int main() {
+    for (std::size_t size = 0; size < 65; ++size) {
+        std::vector<float> values(size + 1, -0.0F);
+        auto span = std::span<float>(values).subspan(1);
+        check(pano::platforms::apple::detail::allFinite(span), "finite unaligned/tail span");
+        for (std::size_t i = 0; i < size; ++i) {
+            for (auto bits : {0x7f800000U, 0xff800000U, 0x7fc00001U, 0x7f800001U}) {
+                span[i] = std::bit_cast<float>(bits);
+                check(!pano::platforms::apple::detail::allFinite(span), "nonfinite at every lane/tail");
+            }
+            span[i] = std::numeric_limits<float>::denorm_min();
+        }
+    }
+
     std::mt19937 random(1211);
     layout({1, 3, 4, 5}, {1000, 20, 5, 1}, random); // singleton with arbitrary stride
     layout({2, 3, 4, 5}, {96, 32, 8, 1}, random); // padded rows

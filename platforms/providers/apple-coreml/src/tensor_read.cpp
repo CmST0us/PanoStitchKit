@@ -32,16 +32,18 @@ bool readRun(const void* source, bool half, std::size_t offset,
 #endif
         for (; i < output.size(); ++i) output[i] = decodeBinary16(input[i]);
     }
-    // A reduction instead of an early-exit scalar loop lets the compiler check
-    // contiguous values in vectors. Bit tests preserve signed zero/subnormals.
+    return allFinite(output);
+}
+
+}  // namespace
+
+bool allFinite(std::span<const float> values) {
     std::uint32_t nonFinite = 0;
-    for (float value : output) {
+    for (float value : values) {
         nonFinite |= (std::bit_cast<std::uint32_t>(value) & 0x7f800000U) == 0x7f800000U;
     }
     return nonFinite == 0;
 }
-
-}  // namespace
 
 bool readTensor(const void* source, bool half,
                 std::span<const std::size_t> shape,

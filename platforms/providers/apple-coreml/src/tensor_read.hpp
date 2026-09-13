@@ -5,6 +5,8 @@
 
 namespace pano::platforms::apple::detail {
 
+bool allFinite(std::span<const float> values);
+
 // Internal Core ML adapter: shape/strides must be positive and match output.size().
 // Source is owned by MLMultiArray and covers its declared strided layout; output
 // is separate storage. Returns false for a non-finite logical element.
