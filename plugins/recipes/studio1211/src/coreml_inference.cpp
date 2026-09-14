@@ -1,6 +1,9 @@
 #include "pano/recipes/studio1211/coreml_inference.hpp"
 
 #include <cstring>
+#include <atomic>
+#include <array>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -85,7 +88,13 @@ struct Studio1211CoreMlInference::State {
     // 每帧复用的输入缓冲。**同步预测持有它**，所以它必须活过 predict 调用，
     // 而每帧新分配两块 1.1 MiB 只是白付的分配。
     std::vector<float> inputs[2];
-    std::size_t inferences = 0;
+    std::atomic<std::size_t> inferences{0};
+    std::mutex predictionMutex;
+    struct Prepared final : InferencePreparation {
+        const State* owner = nullptr;
+        std::array<ImageSurface,2> sources;
+        std::vector<std::vector<float>> values;
+    };
 };
 
 bool coreMlInferenceAvailable() noexcept {
@@ -148,7 +157,7 @@ Studio1211CoreMlInference::Studio1211CoreMlInference(
 Studio1211CoreMlInference::~Studio1211CoreMlInference() = default;
 
 std::size_t Studio1211CoreMlInference::inferenceCount() const noexcept {
-    return state_->inferences;
+    return state_->inferences.load();
 }
 
 bool Studio1211CoreMlInference::supports(
@@ -161,45 +170,22 @@ bool Studio1211CoreMlInference::supports(
     return isModelInput(request.input) && isFlowSurface(request.output);
 }
 
-Result<std::vector<ResourceLease>> Studio1211CoreMlInference::submit(
-    const InferenceRequest& request, std::span<const ImageSurface> inputs,
-    std::span<WritableLease> outputs) {
-    if (!supports(request)) {
-        return makeError(domain::contracts, ErrorCode::unsupported,
-                         "Core ML 推理不支持这次请求：" + request.model);
-    }
-    if (inputs.size() != request.inputCount ||
-        outputs.size() != request.outputCount) {
-        return makeError(domain::contracts, ErrorCode::invalidArgument,
-                         "提交的输入或输出数量与请求声明不一致");
-    }
-    for (const ImageSurface& input : inputs) {
-        if (!input.valid() || input.domain() != state_->domain) {
-            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
-                             "输入面无效或不在本 provider 的资源域上");
-        }
-        if (!(input.descriptor() == request.input)) {
-            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
-                             "提交的输入描述与请求不一致");
-        }
-        if (Status ready = input.ready().wait(); !ready) {
-            return std::move(ready).error();
-        }
-    }
-    for (const WritableLease& output : outputs) {
-        if (!output.valid() || output.descriptor().domain != state_->domain) {
-            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
-                             "输出写租约无效或不在本 provider 的资源域上");
-        }
-    }
-    // 两路输出是两个方向。同一块的话第二次覆盖第一次，而下游拿到的两个方向
-    // 会完全相同——那看起来像是模型失效，不像是绑错了。
-    if (outputs[0].descriptor().allocation ==
-        outputs[1].descriptor().allocation) {
-        return makeError(domain::contracts, ErrorCode::invalidArgument,
-                         "两路输出必须是两块不同的分配");
-    }
+bool Studio1211CoreMlInference::supportsPreparation(const InferenceRequest& request) const {
+    return supports(request);
+}
 
+Result<std::unique_ptr<InferencePreparation>> Studio1211CoreMlInference::prepare(
+    const InferenceRequest& request, std::span<const ImageSurface> inputs) {
+    if(!supports(request)||inputs.size()!=2)
+        return makeError(domain::contracts,ErrorCode::invalidArgument,"Invalid ordinary preparation request");
+    for(const auto& input:inputs) {
+        if(!input.valid()||input.domain()!=state_->domain||input.descriptor()!=request.input)
+            return makeError(domain::contracts,ErrorCode::incompatibleSurface,"Invalid ordinary preparation input");
+        if(auto ready=input.ready().wait();!ready)return std::move(ready).error();
+    }
+    // One provider may serve several sessions. Only model execution and its reusable
+    // NCHW scratch are serialized; publishing another frame uses packet-owned values.
+    std::lock_guard lock(state_->predictionMutex);
     const std::size_t pixelBytes = pano::bytesPerPixel(
         request.input.sample, request.input.channels);
     const bool gated = request.input.channels == ChannelOrder::rgba ||
@@ -242,10 +228,75 @@ Result<std::vector<ResourceLease>> Studio1211CoreMlInference::submit(
                          "这个模型应当给出两张流场");
     }
 
+    auto packet=std::make_unique<State::Prepared>();
+    packet->owner=state_.get(); packet->sources={inputs[0],inputs[1]};
+    packet->values=std::move(predicted).value();
+    return std::unique_ptr<InferencePreparation>(std::move(packet));
+}
+
+Result<std::vector<ResourceLease>> Studio1211CoreMlInference::submit(
+    const InferenceRequest& request, std::span<const ImageSurface> inputs,
+    std::span<WritableLease> outputs) {
+    return submitPrepared(request,inputs,outputs,{});
+}
+
+Result<std::vector<ResourceLease>> Studio1211CoreMlInference::submitPrepared(
+    const InferenceRequest& request, std::span<const ImageSurface> inputs,
+    std::span<WritableLease> outputs, std::unique_ptr<InferencePreparation> preparation) {
+    if (!supports(request)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "Core ML 推理不支持这次请求：" + request.model);
+    }
+    if (inputs.size() != request.inputCount ||
+        outputs.size() != request.outputCount) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "提交的输入或输出数量与请求声明不一致");
+    }
+    for (const ImageSurface& input : inputs) {
+        if (!input.valid() || input.domain() != state_->domain) {
+            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
+                             "输入面无效或不在本 provider 的资源域上");
+        }
+        if (!(input.descriptor() == request.input)) {
+            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
+                             "提交的输入描述与请求不一致");
+        }
+        if (Status ready = input.ready().wait(); !ready) {
+            return std::move(ready).error();
+        }
+    }
+    for (const WritableLease& output : outputs) {
+        if (!output.valid() || output.descriptor().domain != state_->domain) {
+            return makeError(domain::contracts, ErrorCode::incompatibleSurface,
+                             "输出写租约无效或不在本 provider 的资源域上");
+        }
+    }
+    // 两路输出是两个方向。同一块的话第二次覆盖第一次，而下游拿到的两个方向
+    // 会完全相同——那看起来像是模型失效，不像是绑错了。
+    if (outputs[0].descriptor().allocation ==
+        outputs[1].descriptor().allocation) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "两路输出必须是两块不同的分配");
+    }
+
+    if (!preparation) {
+        auto result=prepare(request,inputs); if(!result)return std::move(result).error();
+        preparation=std::move(result).value();
+    }
+    auto* packet=dynamic_cast<State::Prepared*>(preparation.get());
+    if(!packet || packet->owner!=state_.get())
+        return makeError(domain::contracts,ErrorCode::invalidArgument,"Foreign ordinary inference preparation");
+    for(unsigned i=0;i<2;++i) {
+        const auto& a=packet->sources[i].lease().descriptor();
+        const auto& b=inputs[i].lease().descriptor();
+        if(a.domain!=b.domain||a.allocation!=b.allocation||a.generation!=b.generation||
+           packet->sources[i].descriptor()!=inputs[i].descriptor())
+            return makeError(domain::contracts,ErrorCode::invalidArgument,"Preparation belongs to different inputs");
+    }
     std::vector<ResourceLease> published;
     published.reserve(outputs.size());
     for (unsigned slot = 0; slot < 2U; ++slot) {
-        const std::vector<float>& values = predicted.value()[slot];
+        const std::vector<float>& values = packet->values[slot];
         if (values.size() != kOutputElements) {
             return makeError(domain::contracts, ErrorCode::invalidFormat,
                              "流场的元素数与声明不符");

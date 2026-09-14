@@ -50,6 +50,13 @@ public:
         const InferenceRequest& request, std::span<const ImageSurface> inputs,
         std::span<WritableLease> outputs) override;
 
+    bool supportsPreparation(const InferenceRequest& request) const override;
+    Result<std::unique_ptr<InferencePreparation>> prepare(
+        const InferenceRequest&, std::span<const ImageSurface>) override;
+    Result<std::vector<ResourceLease>> submitPrepared(
+        const InferenceRequest&, std::span<const ImageSurface>,
+        std::span<WritableLease>, std::unique_ptr<InferencePreparation>) override;
+
     std::size_t inferenceCount() const noexcept;
 
 private:
