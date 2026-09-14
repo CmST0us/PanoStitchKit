@@ -7,14 +7,27 @@
 namespace pano::recipes::studio1211 {
 // GPU image work with host-visible boundaries for Core ML warp/blend. The
 // statistical solvers and their temporal history remain in AiCompensationDriver.
-class MetalCompensation final : public AiCompensationStatistics {
+class MetalCompensation final : public AiCompensationStatistics,
+                                public std::enable_shared_from_this<MetalCompensation> {
   public:
-    static Result<std::shared_ptr<MetalCompensation>> create(bool requireSharedInputs = false);
+    static Result<std::shared_ptr<MetalCompensation>> create(bool requireSharedInputs = false,
+                                                             bool gpuStatistics = true);
     ~MetalCompensation();
     Result<platforms::host::CompensationPreparedImages>
     prepare(const platforms::host::ImageSpan &, const platforms::host::ImageSpan &,
             std::uint32_t top, std::uint32_t roiHeight, std::uint32_t width,
             std::uint32_t height) override;
+    Result<AiCompensationPreparedViews> prepareViews(platforms::host::ImageSpan,
+                                                     platforms::host::ImageSpan, std::uint32_t,
+                                                     std::uint32_t, std::uint32_t,
+                                                     std::uint32_t) override;
+    Result<platforms::host::HistogramStatistics>
+    histogram(platforms::host::ImageSpan, platforms::host::ImageSpan, float, float) override;
+    Result<platforms::host::ColorStatistics>
+    color(platforms::host::ImageSpan, platforms::host::ImageSpan, platforms::host::ImageSpan,
+          const platforms::host::ColorColumnGeometry &) override;
+    Result<platforms::host::EdgeFrameInput> edge(platforms::host::ImageSpan,
+                                                 platforms::host::ImageSpan, float) override;
     Result<platforms::host::ImageBuffer> blend(
         platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
@@ -39,6 +52,9 @@ class MetalCompensation final : public AiCompensationStatistics {
             const platforms::host::AiCompensation &);
 
   private:
+    Result<platforms::host::CompensationPreparedImages>
+    prepareImpl(platforms::host::ImageSpan, platforms::host::ImageSpan, std::uint32_t,
+                std::uint32_t, std::uint32_t, std::uint32_t, AiCompensationPreparedViews *);
     Result<platforms::host::ImageBuffer> blendImpl(
         platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,

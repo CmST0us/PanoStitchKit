@@ -1,10 +1,12 @@
 #include "pano/recipes/studio1211/metal_compensation.hpp"
+#include "pano/core/half.hpp"
 #include "pano/platforms/host/metal_compatible_math.hpp"
 #include "pano/platforms/metal/compute_pass.hpp"
 #include "pano/platforms/metal/context.hpp"
 #include "pano/platforms/metal/render_pass.hpp"
 #include "pano/platforms/metal/resource_cache.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -213,7 +215,9 @@ kernel void compensatedBlend(constant P &p [[buffer(0)]],
  float3 rgb=fma(a,weight,fma(-b,weight,b));
  output[g.y*p.w+g.x]=uchar4(quant(rgb.r),quant(rgb.g),quant(rgb.b),255);
 }
-)MSL";
+)MSL"
+#include "metal_compensation_statistics.inc"
+    ;
 struct Params {
     std::uint32_t w = 0, h = 0, sw = 0, sh = 0, top = 0, roi = 0, eye = 0, red = 0;
     float iw = 0, ih = 0, ish = 0, ie = 0;
@@ -238,17 +242,32 @@ Status validate(host::ImageSpan a, host::ImageSpan b) {
 } // namespace
 struct MetalCompensation::State {
     bool requireSharedInputs = false;
+    bool gpuStatistics = true;
     metal::MetalContext context;
     std::unique_ptr<metal::MetalResourceCache> cache;
     std::mutex mutex;
     using Buffer = metal::MetalResourceCache::MappedBuffer;
-    Result<Buffer> upload(const std::string &slot, host::ImageSpan image) {
+    std::atomic<bool> viewsLive{false};
+    std::array<Buffer, 2> statisticsBuffers{};
+    std::uint32_t statisticsWidth = 0, statisticsHeight = 0;
+
+    Result<Buffer> upload(const std::string &slot, host::ImageSpan image,
+                          bool smallStatistics = false) {
+        if (smallStatistics && viewsLive.load(std::memory_order_acquire) &&
+            image.descriptor.width == statisticsWidth &&
+            image.descriptor.height == statisticsHeight &&
+            image.rowStride == std::size_t(statisticsWidth) * 4)
+            for (auto &view : statisticsBuffers)
+                if (view.contents == image.data)
+                    return view;
         if (image.rowStride == std::size_t(image.descriptor.width) * 4)
             if (auto borrowed = metal::borrowSharedBuffer(context.runtime(), context.device(), image.data,
                                       image.rowStride * image.descriptor.height))
                 return Buffer{borrowed, const_cast<std::uint8_t*>(image.data)};
-        if(requireSharedInputs)return makeError(domain::platform,ErrorCode::unsupported,
-            "Resident compensation requires page-aligned shared Metal buffers");
+        if (requireSharedInputs && !(smallStatistics && image.descriptor.width <= 1920 &&
+                                     image.descriptor.height <= 16384))
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "Resident compensation requires page-aligned shared Metal buffers");
         auto buffer =
             cache->buffer(slot, std::size_t(image.descriptor.width) * image.descriptor.height * 4);
         if (!buffer)
@@ -258,6 +277,17 @@ struct MetalCompensation::State {
                             y * image.descriptor.width * 4,
                         image.row(y), image.descriptor.width * 4);
         return buffer;
+    }
+    Result<Buffer> normalized(bool half) {
+        auto made = cache->buffer(half ? "stats.half" : "stats.float", 256 * sizeof(float));
+        if (!made)
+            return std::move(made).error();
+        auto *values = static_cast<float *>(made.value().contents);
+        for (unsigned i = 0; i < 256; ++i) {
+            float v = float(i) / 255.0f;
+            values[i] = half ? decodeBinary16(encodeBinary16(v)) : v;
+        }
+        return made;
     }
     Status dispatch(void *command, const char *name, const Params &params,
                     std::span<void *const> buffers, std::size_t height) {
@@ -276,9 +306,11 @@ struct MetalCompensation::State {
 };
 MetalCompensation::MetalCompensation(std::unique_ptr<State> state) : state_(std::move(state)) {}
 MetalCompensation::~MetalCompensation() = default;
-Result<std::shared_ptr<MetalCompensation>> MetalCompensation::create(bool requireSharedInputs) {
+Result<std::shared_ptr<MetalCompensation>> MetalCompensation::create(bool requireSharedInputs,
+                                                                     bool gpuStatistics) {
     auto state = std::make_unique<State>();
     state->requireSharedInputs = requireSharedInputs;
+    state->gpuStatistics = gpuStatistics;
     if (auto status = state->context.initialize(source, false); !status)
         return std::move(status).error();
     state->cache = std::make_unique<metal::MetalResourceCache>(state->context.runtime(),
@@ -289,6 +321,25 @@ Result<host::CompensationPreparedImages>
 MetalCompensation::prepare(const host::ImageSpan &first, const host::ImageSpan &second,
                            std::uint32_t top, std::uint32_t roi, std::uint32_t width,
                            std::uint32_t height) {
+    return prepareImpl(first, second, top, roi, width, height, nullptr);
+}
+Result<AiCompensationPreparedViews>
+MetalCompensation::prepareViews(host::ImageSpan first, host::ImageSpan second, uint32_t top,
+                                uint32_t roi, uint32_t width, uint32_t height) {
+    // Shared host/high-precision providers can serve concurrent sessions. Their
+    // returned images own storage; only the per-session resident provider lends scratch.
+    if (!state_->requireSharedInputs)
+        return AiCompensationStatistics::prepareViews(first, second, top, roi, width, height);
+    AiCompensationPreparedViews views;
+    auto result = prepareImpl(first, second, top, roi, width, height, &views);
+    if (!result)
+        return std::move(result).error();
+    return views;
+}
+Result<host::CompensationPreparedImages>
+MetalCompensation::prepareImpl(host::ImageSpan first, host::ImageSpan second, uint32_t top,
+                               uint32_t roi, uint32_t width, uint32_t height,
+                               AiCompensationPreparedViews *views) {
     if (auto s = validate(first, second); !s)
         return std::move(s).error();
     if (!width || !height || width > 16384 || height > 16384 || !roi ||
@@ -296,6 +347,9 @@ MetalCompensation::prepare(const host::ImageSpan &first, const host::ImageSpan &
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Invalid compensation ROI/grid");
     std::lock_guard lock(state_->mutex);
+    if (state_->viewsLive.load(std::memory_order_acquire))
+        return makeError(domain::platform, ErrorCode::notReady,
+                         "Compensation statistics views still in use");
     auto &ctx = state_->context;
     metal::AutoreleasePool pool(ctx.runtime());
     Params p;
@@ -353,6 +407,24 @@ MetalCompensation::prepare(const host::ImageSpan &first, const host::ImageSpan &
     }
     if (auto s = metal::commitAndWait(ctx.runtime(), command, "compensation prepare"); !s)
         return std::move(s).error();
+    if (views) {
+        struct Owner {
+            std::shared_ptr<MetalCompensation> compensation;
+            ~Owner() { compensation->state_->viewsLive.store(false, std::memory_order_release); }
+        };
+        auto owner = std::make_shared<Owner>();
+        owner->compensation = shared_from_this();
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            state_->statisticsBuffers[eye] = blurred[eye];
+            views->statistics[eye] = {static_cast<const uint8_t *>(blurred[eye].contents),
+                                      size_t(width) * 4, descriptor};
+        }
+        state_->statisticsWidth = width;
+        state_->statisticsHeight = height;
+        state_->viewsLive.store(true, std::memory_order_release);
+        views->owner = std::move(owner);
+        return out;
+    }
     for (unsigned eye = 0; eye < 2; eye++) {
         auto crop = host::ImageBuffer::allocate(descriptor),
              blur = host::ImageBuffer::allocate(descriptor);
@@ -558,5 +630,225 @@ Status MetalCompensation::blendAndConsume(host::ImageSpan a,host::ImageSpan b,
     if(!consume)return makeError(domain::platform,ErrorCode::invalidArgument,"Missing native blend consumer");
     auto result=blendImpl(a,b,bounds,seam,gains,device,consume);
     if(!result)return std::move(result).error();return success();
+}
+Result<host::HistogramStatistics> MetalCompensation::histogram(host::ImageSpan a, host::ImageSpan b,
+                                                               float masked, float valid) {
+    if (!state_->gpuStatistics)
+        return CompensationPixelStatistics::histogram(a, b, masked, valid);
+    if (auto status = validate(a, b); !status)
+        return std::move(status).error();
+    if (!std::isfinite(masked) || !std::isfinite(valid) || masked < 0 || masked > 1 || valid < 0 ||
+        valid > 1)
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Invalid histogram thresholds");
+    std::lock_guard lock(state_->mutex);
+    auto &ctx = state_->context;
+    metal::AutoreleasePool pool(ctx.runtime());
+    const auto w = a.descriptor.width, h = a.descriptor.height;
+    Params p;
+    p.w = w;
+    p.h = h;
+    p.red = a.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
+    auto first = state_->upload("stats.first", a, true),
+         second = state_->upload("stats.second", b, true);
+    if (!first)
+        return std::move(first).error();
+    if (!second)
+        return std::move(second).error();
+    p.iw = masked;
+    p.ih = valid;
+    auto norm = state_->normalized(true);
+    auto counts = state_->cache->buffer("stats.counts", w * 3 * sizeof(int));
+    auto hist = state_->cache->buffer("stats.histogram", w * 48 * sizeof(int));
+    auto gray = state_->cache->buffer("stats.gray", w * 4 * sizeof(float));
+    auto mask = state_->cache->buffer("stats.mask", size_t(w) * h * 4);
+    if (!norm)
+        return std::move(norm).error();
+    if (!counts)
+        return std::move(counts).error();
+    if (!hist)
+        return std::move(hist).error();
+    if (!gray)
+        return std::move(gray).error();
+    if (!mask)
+        return std::move(mask).error();
+    void *buffers[] = {first.value().buffer,  second.value().buffer, norm.value().buffer,
+                       counts.value().buffer, hist.value().buffer,   gray.value().buffer,
+                       mask.value().buffer};
+    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    if (auto status = state_->dispatch(command, "statHistogram", p, buffers, 1); !status)
+        return std::move(status).error();
+    if (auto status = metal::commitAndWait(ctx.runtime(), command, "compensation histogram");
+        !status)
+        return std::move(status).error();
+    host::HistogramStatistics out;
+    auto image = host::ImageBuffer::allocate(a.descriptor);
+    if (!image)
+        return std::move(image).error();
+    out.comparison = std::move(image).value();
+    std::memcpy(out.comparison.pixels.data(), mask.value().contents, size_t(w) * h * 4);
+    const auto *c = static_cast<int *>(counts.value().contents);
+    out.validLeft.assign(c, c + w);
+    out.validRight.assign(c + w, c + 2 * w);
+    out.matches.assign(c + 2 * w, c + 3 * w);
+    const auto *bins = static_cast<int *>(hist.value().contents);
+    out.histogram.assign(bins, bins + w * 48);
+    const auto *sums = static_cast<float *>(gray.value().contents);
+    out.gray.assign(sums, sums + w * 4);
+    return out;
+}
+Result<host::ColorStatistics> MetalCompensation::color(host::ImageSpan a, host::ImageSpan b,
+                                                       host::ImageSpan maskImage,
+                                                       const host::ColorColumnGeometry &geometry) {
+    if (!state_->gpuStatistics)
+        return CompensationPixelStatistics::color(a, b, maskImage, geometry);
+    if (auto status = validate(a, b); !status)
+        return std::move(status).error();
+    if (auto status = validate(a, maskImage); !status)
+        return std::move(status).error();
+    const auto width = a.descriptor.width;
+    if (geometry.validLeft.size() != width || geometry.validRight.size() != width ||
+        geometry.columnBlocks.size() != width)
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Invalid color geometry length");
+    for (size_t x = 0; x < width; ++x)
+        if (geometry.validLeft[x] < 0 || geometry.validLeft[x] > int(a.descriptor.height) ||
+            geometry.validRight[x] < 0 || geometry.validRight[x] > int(a.descriptor.height) ||
+            geometry.columnBlocks[x] < 0 || geometry.columnBlocks[x] >= 64)
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "Invalid color geometry values");
+    std::lock_guard lock(state_->mutex);
+    auto &ctx = state_->context;
+    metal::AutoreleasePool pool(ctx.runtime());
+    const auto w = a.descriptor.width, h = a.descriptor.height;
+    Params p;
+    p.w = w;
+    p.h = h;
+    p.red = a.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
+    auto first = state_->upload("stats.first", a, true),
+         second = state_->upload("stats.second", b, true);
+    if (!first)
+        return std::move(first).error();
+    if (!second)
+        return std::move(second).error();
+    auto norm = state_->normalized(false),
+         mask = state_->upload("stats.color.mask", maskImage, true);
+    auto geom = state_->cache->buffer("stats.geometry", (3 * w + 64) * sizeof(int));
+    auto counts = state_->cache->buffer("stats.color.counts", w * 4 * sizeof(int));
+    auto sums = state_->cache->buffer("stats.color.sums", w * 12 * sizeof(float));
+    if (!norm)
+        return std::move(norm).error();
+    if (!mask)
+        return std::move(mask).error();
+    if (!geom)
+        return std::move(geom).error();
+    if (!counts)
+        return std::move(counts).error();
+    if (!sums)
+        return std::move(sums).error();
+    auto *g = static_cast<int *>(geom.value().contents);
+    std::copy(geometry.validLeft.begin(), geometry.validLeft.end(), g);
+    std::copy(geometry.validRight.begin(), geometry.validRight.end(), g + w);
+    std::copy(geometry.columnBlocks.begin(), geometry.columnBlocks.end(), g + 2 * w);
+    for (unsigned i = 0; i < 64; ++i)
+        g[3 * w + i] = geometry.blockTrusted[i];
+    void *buffers[] = {first.value().buffer, second.value().buffer, norm.value().buffer,
+                       mask.value().buffer,  geom.value().buffer,   counts.value().buffer,
+                       sums.value().buffer};
+    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    if (auto status = state_->dispatch(command, "statColor", p, buffers, 1); !status)
+        return std::move(status).error();
+    if (auto status = metal::commitAndWait(ctx.runtime(), command, "compensation color statistics");
+        !status)
+        return std::move(status).error();
+    host::ColorStatistics out;
+    auto *c = static_cast<int *>(counts.value().contents);
+    out.counts.assign(c, c + 4 * w);
+    auto *v = static_cast<float *>(sums.value().contents);
+    out.y.assign(v, v + 4 * w);
+    out.cr.assign(v + 4 * w, v + 8 * w);
+    out.cb.assign(v + 8 * w, v + 12 * w);
+    return out;
+}
+Result<host::EdgeFrameInput> MetalCompensation::edge(host::ImageSpan a, host::ImageSpan b,
+                                                     float threshold) {
+    if (!state_->gpuStatistics)
+        return CompensationPixelStatistics::edge(a, b, threshold);
+    if (auto status = validate(a, b); !status)
+        return std::move(status).error();
+    if (a.descriptor.width < 32 || a.descriptor.width > 1920 || !std::isfinite(threshold) ||
+        threshold < 0 || threshold > 1)
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Invalid edge statistics request");
+    std::lock_guard lock(state_->mutex);
+    auto &ctx = state_->context;
+    metal::AutoreleasePool pool(ctx.runtime());
+    const auto w = a.descriptor.width, h = a.descriptor.height;
+    Params p;
+    p.w = w;
+    p.h = h;
+    p.red = a.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
+    auto first = state_->upload("stats.first", a, true),
+         second = state_->upload("stats.second", b, true);
+    if (!first)
+        return std::move(first).error();
+    if (!second)
+        return std::move(second).error();
+    p.iw = threshold;
+    p.ih = host::metalFastReciprocal(float(h));
+    auto norm = state_->normalized(true);
+    auto reciprocals = state_->cache->buffer("stats.reciprocals", (h + 1) * 4 * sizeof(float));
+    auto counts = state_->cache->buffer("stats.edge.counts", w * 3 * sizeof(int));
+    auto curves = state_->cache->buffer("stats.edge.curves", w * 4 * sizeof(float));
+    auto infos = state_->cache->buffer("stats.edge.infos", 2 * 32 * 1920 * sizeof(float));
+    auto bins = state_->cache->buffer("stats.edge.bins", 2 * w * 16 * sizeof(int));
+    if (!norm)
+        return std::move(norm).error();
+    if (!reciprocals)
+        return std::move(reciprocals).error();
+    if (!counts)
+        return std::move(counts).error();
+    if (!curves)
+        return std::move(curves).error();
+    if (!infos)
+        return std::move(infos).error();
+    if (!bins)
+        return std::move(bins).error();
+    auto *r = static_cast<float *>(reciprocals.value().contents);
+    for (unsigned n = 0; n <= h; ++n) {
+        r[n * 4] = n > 1 ? host::metalFastReciprocal(float(n) - 1.0f) : 0;
+        r[n * 4 + 1] = n ? std::max(.1f, 4.0f * host::metalFastReciprocal(float(n))) : .1f;
+        r[n * 4 + 2] = host::metalFastReciprocal(std::fma(float(n), .4f, 1e-5f));
+        r[n * 4 + 3] = 0;
+    }
+    std::memset(infos.value().contents, 0, 2 * 32 * 1920 * sizeof(float));
+    void *buffers[] = {first.value().buffer,       second.value().buffer, norm.value().buffer,
+                       reciprocals.value().buffer, counts.value().buffer, curves.value().buffer,
+                       infos.value().buffer,       bins.value().buffer};
+    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    if (auto status = state_->dispatch(command, "statEdge", p, buffers, 1); !status)
+        return std::move(status).error();
+    if (auto status = metal::commitAndWait(ctx.runtime(), command, "compensation edge statistics");
+        !status)
+        return std::move(status).error();
+    host::EdgeFrameInput out;
+    auto *c = static_cast<int *>(counts.value().contents);
+    auto *v = static_cast<float *>(curves.value().contents);
+    for (unsigned i = 0; i < 3; ++i)
+        out.columns[i].assign(c + i * w, c + (i + 1) * w);
+    for (unsigned i = 0; i < 4; ++i)
+        out.curves[i].assign(v + i * w, v + (i + 1) * w);
+    v = static_cast<float *>(infos.value().contents);
+    c = static_cast<int *>(bins.value().contents);
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        out.lightInfos[eye].assign(v + eye * 32 * 1920, v + (eye + 1) * 32 * 1920);
+        out.histogram[eye].assign(1024, 0);
+        for (size_t x = 0; x < w; ++x) {
+            size_t block = std::min(x / std::max(size_t(w) / 64, size_t(1)), size_t(63));
+            for (unsigned k = 0; k < 16; ++k)
+                out.histogram[eye][block * 16 + k] += c[(eye * w + x) * 16 + k];
+        }
+    }
+    return out;
 }
 } // namespace pano::recipes::studio1211

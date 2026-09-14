@@ -65,7 +65,10 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
       auto input=pool_->linearImage(images[eye].lease().descriptor(),images[eye].descriptor());
       if(!input)return std::move(input).error();
       h::ImageSpan span{input.value().data,input.value().rowStride,images[eye].descriptor()};
-      if(auto st=native_->motionTexture(span,request.output.width,request.output.height,destinations[eye]);!st)return std::move(st).error();
+      if (auto st = native_->motionTexture(span, request.output.width, request.output.height,
+                                           destinations[eye], input.value().buffer);
+          !st)
+          return std::move(st).error();
     }
   } else {
     ProfileScope profile{"ordinary.native.compose"};

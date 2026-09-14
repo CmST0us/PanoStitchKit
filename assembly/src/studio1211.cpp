@@ -77,7 +77,8 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     }
 #else
     if (assets.gpuCompensation && machine.gpu() && machine.gpu()->usingMetal) {
-        auto gpu = recipes::studio1211::MetalCompensation::create();
+        auto gpu =
+            recipes::studio1211::MetalCompensation::create(false, assets.gpuCompensationStatistics);
         if (!gpu) return std::move(gpu).error();
         statistics = gpu.value();
         correction = [gpu = gpu.value()](auto first, auto second, const auto& gains) {
@@ -88,7 +89,9 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
             return gpu->correctInto(first, second, gains, targets, strides);
         };
         machine.noteBackend("recipe.compensation.statistics", true,
-                            "Metal 裁剪/模糊与逐像素校正，主机增益求解");
+                            assets.gpuCompensationStatistics
+                                ? "Metal 裁剪/模糊、直方图/颜色/边缘统计与校正，主机增益求解"
+                                : "Metal 裁剪/模糊与校正，主机统计及增益求解");
     } else {
         machine.noteBackend("recipe.compensation.statistics", true,
                             "主机（逐位对齐 MPS）");
@@ -111,11 +114,15 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         auto pool=machine.gpu()->metalPool;
         pool->setLinearImageLimit(960,96);
         residentOrdinaryActive=true;
-        auto added=registry.addPerSession<ComputeProviding>(kStudio1211MetalAi,*machine.gpuDevice(),
-            [pool]() -> std::shared_ptr<ComputeProviding> {
+        auto added = registry.addPerSession<ComputeProviding>(
+            kStudio1211MetalAi, *machine.gpuDevice(),
+            [pool, gpuStatistics =
+                       assets.gpuCompensationStatistics]() -> std::shared_ptr<ComputeProviding> {
                 auto images=recipes::studio1211::makeResidentMetalAiImages();
-                auto statistics=recipes::studio1211::MetalCompensation::create(true);
-                if(!images||!statistics)return nullptr;
+                auto statistics =
+                    recipes::studio1211::MetalCompensation::create(true, gpuStatistics);
+                if(!images||!statistics)
+                    return nullptr;
                 return std::make_shared<recipes::studio1211::Studio1211MetalAiCompute>(
                     pool,std::move(images).value(),std::move(statistics).value());
             });

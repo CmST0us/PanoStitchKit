@@ -83,6 +83,7 @@ struct Options {
     bool hostOnly = false;
     bool serial = false;
     bool cpuCompensation = false;
+    bool cpuCompensationStatistics = false;
     bool requireHardwareEncoder = true;
     bool overwrite = false;
     // 允许经由主机内存连接两个域。**默认允许**，理由见 run() 里那段。
@@ -209,9 +210,10 @@ void usage() {
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
                 "  --flow-resample-gather  实验性 NNFlow 大批量采样改写（存在数值差异）\n"
+                "  --cpu-compensation-statistics  普通拼接仅统计扫描用 CPU（对照）\n"
                 "  --inference-prefetch    跨帧预处理与 NN 推理流水线\n"
                 "  --fuse-metal-post       合并 Metal 颜色校正与 Blend 提交（需原生后处理）\n"
-        "  --native-metal-post     实验性 Metal Warp/Blend（存在数值差异）\n"
+                "  --native-metal-post     实验性 Metal Warp/Blend（存在数值差异）\n"
                 "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
                 "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
@@ -303,6 +305,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.cpuModelIO = true;
         } else if (argument == "--cpu-preparation") {
             options.cpuPreparation = true;
+        } else if (argument == "--cpu-compensation-statistics") {
+            options.cpuCompensationStatistics = true;
         } else if (argument == "--cpu-compensation") {
             options.cpuCompensation = true;
         } else if (argument == "--serial") {
@@ -473,6 +477,7 @@ Status run(const Options& options) {
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
     assets.gpuCompensation = !options.cpuCompensation;
+    assets.gpuCompensationStatistics = !options.cpuCompensationStatistics;
     assets.gpuOrdinaryImages = !options.cpuOrdinaryImages && !options.highPrecision;
     assets.batchMetalCommands = !options.unbatchedMetal;
     assets.residentOrdinaryImages = options.colorAdjust && !options.cpuCompensation && !options.hostOnly && !options.hostOrdinaryStages;

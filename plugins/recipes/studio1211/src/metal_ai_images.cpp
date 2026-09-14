@@ -453,9 +453,14 @@ public:
     if(!targets[0]||!targets[1])return makeError(domain::platform,ErrorCode::invalidArgument,"Missing model targets");
     auto r=prepareImpl(a,b,edges,&targets);if(!r)return std::move(r).error();return success();
   }
-  Status motionTexture(h::ImageSpan a,size_t w,size_t height,void* target) override {
-    if(!target)return makeError(domain::platform,ErrorCode::invalidArgument,"Missing motion target");
-    auto r=motionImpl(a,w,height,target);if(!r)return std::move(r).error();return success();
+  Status motionTexture(h::ImageSpan a, size_t w, size_t height, void *target,
+                       void *inputBuffer) override {
+      if (!target)
+          return makeError(domain::platform, ErrorCode::invalidArgument, "Missing motion target");
+      auto r = motionImpl(a, w, height, target, inputBuffer);
+      if (!r)
+          return std::move(r).error();
+      return success();
   }
   Result<AiPreparedModelInputs> prepare(h::ImageSpan a,h::ImageSpan b,bool edges) override {
     return prepareImpl(a,b,edges,nullptr);
@@ -543,37 +548,45 @@ public:
     return AiPreparedModelInputs{std::move(x).value(), std::move(y).value()};
   }
   Result<h::ImageBuffer> motion(h::ImageSpan a,size_t w,size_t height) override {return motionImpl(a,w,height,nullptr);}
-  Result<h::ImageBuffer> motionImpl(h::ImageSpan a, size_t w,
-                                size_t height,void* target) {
-    if (auto s = valid(a); !s)
-      return std::move(s).error();
-    if (!w || !height || w > 16384 || height > 16384 ||
-        a.descriptor.channels != ChannelOrder::rgba)
-      return makeError(domain::platform, ErrorCode::invalidArgument,
-                       "Invalid motion grid");
-    std::lock_guard lock(mutex);
-    m::AutoreleasePool pool(ctx.runtime());
-    void *command =
-        ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
-    auto in = upload("motion.input", a);
-    if (!in)
-      return std::move(in).error();
-    auto out = resample(command, "gauss", "motion.output", in.value(),
-                        a.descriptor.width, a.descriptor.height, w, height);
-    if (!out)
-      return std::move(out).error();
-    if(target){Params p;p.w=w;p.h=height;void* bs[]={out.value().buffer};void* ts[]={target};
-      if(auto st=dispatch(command,"exportTexture",p,bs,ts);!st)return std::move(st).error();}
-    if (auto s =
-            m::commitAndWait(ctx.runtime(), command, "ordinary Metal motion");
-        !s)
-      return std::move(s).error();
-    if(target)return h::ImageBuffer{};
-    auto d = a.descriptor;
-    d.width = w;
-    d.height = height;
-    d.validRegion = {};
-    return read(out.value(), d);
+  Result<h::ImageBuffer> motionImpl(h::ImageSpan a, size_t w, size_t height, void *target,
+                                    void *inputBuffer = nullptr) {
+      if (auto s = valid(a); !s)
+          return std::move(s).error();
+      if (!w || !height || w > 16384 || height > 16384 ||
+          a.descriptor.channels != ChannelOrder::rgba)
+          return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid motion grid");
+      std::lock_guard lock(mutex);
+      m::AutoreleasePool pool(ctx.runtime());
+      void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+      if (inputBuffer && a.rowStride != size_t(a.descriptor.width) * 4)
+          return makeError(domain::platform, ErrorCode::invalidArgument,
+                           "Motion model buffer must have packed rows");
+      auto in = inputBuffer ? Result<Buffer>{Buffer{inputBuffer, const_cast<uint8_t *>(a.data)}}
+                            : upload("motion.input", a);
+      if (!in)
+          return std::move(in).error();
+      auto out = resample(command, "gauss", "motion.output", in.value(), a.descriptor.width,
+                          a.descriptor.height, w, height);
+      if (!out)
+          return std::move(out).error();
+      if (target) {
+          Params p;
+          p.w = w;
+          p.h = height;
+          void *bs[] = {out.value().buffer};
+          void *ts[] = {target};
+          if (auto st = dispatch(command, "exportTexture", p, bs, ts); !st)
+              return std::move(st).error();
+      }
+      if (auto s = m::commitAndWait(ctx.runtime(), command, "ordinary Metal motion"); !s)
+          return std::move(s).error();
+      if (target)
+          return h::ImageBuffer{};
+      auto d = a.descriptor;
+      d.width = w;
+      d.height = height;
+      d.validRegion = {};
+      return read(out.value(), d);
   }
   Result<FlowWarpedPair> warp(h::ImageSpan a, h::ImageSpan b,
                               const AiFlowResult &f) override {

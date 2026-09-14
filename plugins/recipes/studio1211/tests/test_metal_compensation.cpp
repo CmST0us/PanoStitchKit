@@ -1,9 +1,10 @@
 #include "pano/platforms/host/compensation_correct.hpp"
-#include "pano/recipes/studio1211/metal_compensation.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
+#include "pano/recipes/studio1211/metal_compensation.hpp"
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <thread>
 using namespace pano;
 namespace host = pano::platforms::host;
 using pano::recipes::studio1211::MetalCompensation;
@@ -39,6 +40,98 @@ int main() {
             ++errors;
         }
     };
+    auto sameVector = [&](const auto &a, const auto &b, const char *label) {
+        if (a.size() != b.size()) {
+            std::printf("%s size differs\n", label);
+            ++errors;
+            return;
+        }
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i]) {
+                if (diff++ < 3)
+                    std::printf("%s[%zu] CPU %.9g GPU %.9g\n", label, i, double(a[i]),
+                                double(b[i]));
+            }
+        if (diff) {
+            std::printf("%s: %zu differences\n", label, diff);
+            ++errors;
+        }
+    };
+    for (unsigned iter = 0; iter < 16; ++iter) {
+        ImageDescriptor d;
+        d.width = iter == 15 ? 1920 : 32 + iter * 31;
+        d.height = iter == 15 ? 146 : 19 + iter * 11;
+        d.sample = SampleType::unorm8;
+        d.bitsPerSample = 8;
+        d.channels = iter % 2 ? ChannelOrder::rgba : ChannelOrder::bgra;
+        d.hasAlpha = true;
+        auto a = host::ImageBuffer::allocate(d).value(), b = host::ImageBuffer::allocate(d).value();
+        for (unsigned y = 0; y < d.height; ++y)
+            for (unsigned x = 0; x < d.width; ++x) {
+                for (unsigned k = 0; k < 3; ++k) {
+                    a.row(y)[4 * x + k] = uint8_t(rng());
+                    b.row(y)[4 * x + k] =
+                        iter % 3 ? uint8_t(std::clamp(
+                                       int(a.row(y)[4 * x + k]) + int(rng() % 21) - 10, 0, 255))
+                                 : uint8_t(rng());
+                }
+                a.row(y)[4 * x + 3] = iter == 0                ? 0
+                                      : iter == 1              ? 255
+                                      : y < d.height - (x % 7) ? uint8_t(252 + rng() % 4)
+                                                               : 0;
+                b.row(y)[4 * x + 3] = iter == 0   ? 0
+                                      : iter == 1 ? 255
+                                      : y > x % 9 ? uint8_t(252 + rng() % 4)
+                                                  : 0;
+            }
+        float masked = iter % 2 ? .18f : .0f, valid = iter % 2 ? .22f : 1.0f;
+        auto ch = host::collectHistogramStatistics(a.span(), b.span(), masked, valid),
+             gh = gpu.value()->histogram(a.span(), b.span(), masked, valid);
+        if (!ch || !gh) {
+            std::puts((!ch ? ch.error() : gh.error()).describe().c_str());
+            return 1;
+        }
+        compare(ch.value().comparison, gh.value().comparison, "histogram mask");
+        sameVector(ch.value().validLeft, gh.value().validLeft, "valid left");
+        sameVector(ch.value().validRight, gh.value().validRight, "valid right");
+        sameVector(ch.value().matches, gh.value().matches, "matches");
+        sameVector(ch.value().gray, gh.value().gray, "gray");
+        sameVector(ch.value().histogram, gh.value().histogram, "histogram");
+        host::ColorColumnGeometry geom;
+        geom.validLeft = ch.value().validLeft;
+        geom.validRight = ch.value().validRight;
+        geom.columnBlocks.resize(d.width);
+        for (auto &block : geom.columnBlocks)
+            block = rng() % 64;
+        for (auto &trust : geom.blockTrusted)
+            trust = rng() % 2;
+        auto cc = host::collectColorStatistics(a.span(), b.span(), ch.value().comparison.span(),
+                                               geom),
+             gc = gpu.value()->color(a.span(), b.span(), ch.value().comparison.span(), geom);
+        if (!cc || !gc) {
+            std::puts((!cc ? cc.error() : gc.error()).describe().c_str());
+            return 1;
+        }
+        sameVector(cc.value().counts, gc.value().counts, "color counts");
+        sameVector(cc.value().y, gc.value().y, "color Y");
+        sameVector(cc.value().cr, gc.value().cr, "color Cr");
+        sameVector(cc.value().cb, gc.value().cb, "color Cb");
+        auto ce = host::collectEdgeFrameInput(a.span(), b.span(), .08f),
+             ge = gpu.value()->edge(a.span(), b.span(), .08f);
+        if (!ce || !ge) {
+            std::puts((!ce ? ce.error() : ge.error()).describe().c_str());
+            return 1;
+        }
+        for (unsigned i = 0; i < 3; ++i)
+            sameVector(ce.value().columns[i], ge.value().columns[i], "edge columns");
+        for (unsigned i = 0; i < 4; ++i)
+            sameVector(ce.value().curves[i], ge.value().curves[i], "edge curves");
+        for (unsigned i = 0; i < 2; ++i) {
+            sameVector(ce.value().histogram[i], ge.value().histogram[i], "edge histogram");
+            sameVector(ce.value().lightInfos[i], ge.value().lightInfos[i], "edge infos");
+        }
+    }
     for (unsigned iteration = 0; iteration < 20; iteration++) {
         ImageDescriptor d;
         d.width = iteration == 0 ? 1 : 128 + iteration * 7;
@@ -87,6 +180,29 @@ int main() {
             compare(x.value().cropped[eye], y.value().cropped[eye], "crop");
             compare(x.value().statistics[eye], y.value().statistics[eye], "blur");
         }
+        {
+            auto views = gpu.value()->prepareViews(first, b.value().span(), top, roi, dw, dh);
+            if (!views)
+                return 1;
+            for (unsigned eye = 0; eye < 2; ++eye)
+                for (unsigned row = 0; row < dh; ++row)
+                    if (std::memcmp(views.value().statistics[eye].row(row),
+                                    y.value().statistics[eye].row(row), dw * 4))
+                        return 1;
+            // Shared provider returns independently owned images for concurrent sessions.
+            auto other=gpu.value()->prepareViews(first,b.value().span(),top,roi,dw,dh);
+            if(!other)return 1;
+            auto hist = gpu.value()->histogram(views.value().statistics[0],
+                                               views.value().statistics[1], .18f, .22f);
+            auto expected = host::collectHistogramStatistics(
+                y.value().statistics[0].span(), y.value().statistics[1].span(), .18f, .22f);
+            if (!hist || !expected)
+                return 1;
+            sameVector(hist.value().gray, expected.value().gray, "resident statistics");
+            std::thread release(
+                [owner = std::move(views.value().owner)]() mutable { owner.reset(); });
+            release.join();
+        }
         host::AiCompensation gains;
         for (unsigned eye = 0; eye < 2; eye++) {
             gains.verticalAlpha[eye].resize(d.height);
@@ -133,6 +249,16 @@ int main() {
             if (std::memcmp(l.value().data(), c.value()[0].pixels.data(), l.value().size()) ||
                 std::memcmp(r.value().data(), c.value()[1].pixels.data(), r.value().size())) return 1;
             host::ImageSpan nativeLeft{l.value().data(), d.width*4U, d}, nativeRight{r.value().data(), d.width*4U, d};
+            auto resident=MetalCompensation::create(true);if(!resident)return 1;
+            auto held=resident.value()->prepareViews(nativeLeft,nativeRight,top,roi,dw,dh);
+            if(!held){std::puts(held.error().describe().c_str());return 1;}
+            if(resident.value()->prepareViews(nativeLeft,nativeRight,top,roi,dw,dh))return 1;
+            auto stats=resident.value()->histogram(held.value().statistics[0],held.value().statistics[1],.18f,.22f);
+            auto expectedStats=host::collectHistogramStatistics(held.value().statistics[0],held.value().statistics[1],.18f,.22f);
+            if(!stats||!expectedStats)return 1;
+            sameVector(stats.value().gray,expectedStats.value().gray,"resident GPU histogram");
+            std::thread release([owner=std::move(held.value().owner)]() mutable {owner.reset();});release.join();
+            if(!resident.value()->prepareViews(nativeLeft,nativeRight,top,roi,dw,dh))return 1;
             auto ref = host::prepareCompensationImages(nativeLeft, nativeRight, top, roi, dw, dh);
             auto native = gpu.value()->prepare(nativeLeft, nativeRight, top, roi, dw, dh);
             if (!ref || !native) return 1;

@@ -59,6 +59,7 @@ struct Studio1211Assets {
     std::string coreMlModelDirectory;
     // Disable only for a same-plan CPU compensation comparison.
     bool gpuCompensation = true;
+    bool gpuCompensationStatistics = true;
     bool gpuOrdinaryImages = true;
     bool batchMetalCommands = true;
     // CPST ordinary graph: full-sized image processing stays on Metal.

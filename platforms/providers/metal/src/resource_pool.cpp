@@ -411,7 +411,8 @@ Result<MetalResourcePool::LinearImage> MetalResourcePool::linearImage(
     auto format=pixelFormatFor(descriptor);if(!format)return std::move(format).error();
     if(block->textures[0].width!=descriptor.width||block->textures[0].height!=descriptor.height||block->textures[0].pixelFormat!=format.value())
         return makeError(domain::platform,ErrorCode::incompatibleSurface,"Linear image descriptor mismatch");
-    return LinearImage{runtime_->send<std::uint8_t*>(block->backingBuffer,"contents"),block->rowStride};
+    return LinearImage{runtime_->send<std::uint8_t *>(block->backingBuffer, "contents"),
+                       block->rowStride, block->backingBuffer};
 }
 
 Result<void*> MetalResourcePool::textureFor(const ResourceDescriptor& resource,

@@ -74,7 +74,11 @@ public:
     void setLinearImageLimit(std::size_t width, std::size_t height) {
         std::lock_guard guard(mutex_); linearWidth_=width; linearHeight_=height;
     }
-    struct LinearImage { std::uint8_t* data; std::size_t rowStride; };
+    struct LinearImage {
+        std::uint8_t *data;
+        std::size_t rowStride;
+        void *buffer;
+    };
     Result<LinearImage> linearImage(const ResourceDescriptor&, const ImageDescriptor&) const;
 
     // 申请一张纹理的写租约。
