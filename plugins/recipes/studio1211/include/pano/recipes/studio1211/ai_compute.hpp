@@ -1,4 +1,5 @@
 #pragma once
+#include "pano/recipes/studio1211/ai_images.hpp"
 
 // AI 重叠这一步的三个 kernel。
 //
@@ -80,9 +81,11 @@ public:
     explicit Studio1211AiCompute(
         std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
         bool useLsc = false,
-        std::shared_ptr<AiCompensationStatistics> statistics = nullptr)
+        std::shared_ptr<AiCompensationStatistics> statistics = nullptr,
+        std::shared_ptr<AiImageProcessing> images = nullptr)
         : access_(std::move(access)),
           domain_(domain),
+          images_(std::move(images)),
           compensation_(useLsc, 0, std::move(statistics)),
           tables_(std::make_shared<CompensationTableExchange>()) {}
 
@@ -124,6 +127,7 @@ private:
 
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
+    std::shared_ptr<AiImageProcessing> images_;
     AiCompensationSession compensation_;
     std::shared_ptr<CompensationTableExchange> tables_;
     AiTemporalState temporal_;

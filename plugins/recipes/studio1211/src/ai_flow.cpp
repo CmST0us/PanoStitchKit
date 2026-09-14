@@ -1507,7 +1507,8 @@ Result<std::vector<float>> calculateAiFlowThresholds(
     std::vector<float> output(first.width, 0.0F);
     const std::int32_t height = static_cast<std::int32_t>(first.height);
     const float height_f = static_cast<float>(height);
-    for (std::size_t x = 0; x < first.width; ++x) {
+    platforms::host::parallelForRows(first.width, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t x = begin; x < end; ++x) {
         std::int32_t top = 0;
         for (std::int32_t y = height - 1; y >= 0; --y) {
             if (alphaAt(second, x, static_cast<std::size_t>(y)) < 0.5F) {
@@ -1547,6 +1548,7 @@ Result<std::vector<float>> calculateAiFlowThresholds(
         output[x] = std::min(
             std::min(first_limit, second_limit), height_f);
     }
+    });
     return output;
 }
 
@@ -1804,14 +1806,20 @@ Result<AiFlowResultInternal> composeAiFlowFromViews(
 
     // 逐列阈值读的是**规范化并按开关处理过**的整张 seam，不是 motion 图。
     // 这一段与 preparePipeline 里那一段是同一件事，所以走同一条路径。
-    auto first_rgba = convertToRgba8(first_seam);
-    if (!first_rgba) return std::move(first_rgba).error();
-    auto second_rgba = convertToRgba8(second_seam);
-    if (!second_rgba) return std::move(second_rgba).error();
-    Image first_filtered = std::move(first_rgba).value();
-    Image second_filtered = std::move(second_rgba).value();
+    // Thresholds read alpha only. RGBA/BGRA share its byte position, so retain
+    // the mapped image unless the explicit edge filter requires a writable copy.
+    Image first_filtered, second_filtered;
+    View first_threshold = first_seam, second_threshold = second_seam;
     if (options.filterVerticalAlphaEdges) {
+        auto first_rgba = convertToRgba8(first_seam);
+        if (!first_rgba) return std::move(first_rgba).error();
+        auto second_rgba = convertToRgba8(second_seam);
+        if (!second_rgba) return std::move(second_rgba).error();
+        first_filtered = std::move(first_rgba).value();
+        second_filtered = std::move(second_rgba).value();
         clearVerticalAlphaEdges(&first_filtered, &second_filtered);
+        first_threshold = first_filtered.view();
+        second_threshold = second_filtered.view();
     }
 
     AiFlowResultInternal output;
@@ -1880,7 +1888,7 @@ Result<AiFlowResultInternal> composeAiFlowFromViews(
             output.alignmentGrid, first_seam.width, first_seam.height);
 
     auto thresholds = calculateAiFlowThresholds(
-        first_filtered.view(), second_filtered.view());
+        first_threshold, second_threshold);
     if (!thresholds) {
         return std::move(thresholds).error();
     }

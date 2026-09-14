@@ -176,6 +176,43 @@ kernel void correct(constant P &p [[buffer(0)]], device const uchar4 *input [[bu
     out.a = src.a;
     output[g.y * p.w + g.x] = out;
 }
+
+float3 blendColor(uchar4 src, uint eye, uint2 g, constant P &p,
+ device const float* alpha, device const float* factors, device const float* edges,
+ device const float* normalized) {
+ if(p.top && normalized[src.a]<0.99f)return float3(0);
+ float r=normalized[src[p.red]], green=normalized[src.g], b=normalized[src[2-p.red]];
+ float luma=fma(b,0.114f,fma(green,0.587f,r*0.299f));
+ float3 c=float3(luma,fma(r-luma,0.713f,0.5f),fma(b-luma,0.564f,0.5f));
+ int offset=int(p.roi)-int(p.h)+int(g.y);
+ float ew=eye ? (offset<0?0.0f:1.0f-clamp(float(offset)*p.ie,0.0f,1.0f)) : clamp(float(g.y)*p.ie,0.0f,1.0f);
+ for(uint k=0;k<3;k++) {
+  float gain=factors[g.x*4+k];
+  float product=eye ? (gain*100.0f)*c[k] : gain*(100.0f*c[k]);
+  float adjusted=clamp(product,0.0f,100.0f)*0.01f;
+  float mixed=fma(adjusted,alpha[g.y],fma(-c[k],alpha[g.y],c[k]));
+  c[k]=clamp(fma(ew,edges[g.x*3+k],mixed),0.0f,1.0f);
+ }
+ b=fma(c.z-0.5f,1.7730495929718018f,c.x);
+ r=fma(c.y-0.5f,1.4025245904922485f,c.x);
+ green=fma(r,-0.299f,fma(b,-0.114f,c.x))*1.7035775184631348f;
+ float3 rgb;rgb[p.red]=r;rgb.g=green;rgb[2-p.red]=b;return rgb;
+}
+kernel void compensatedBlend(constant P &p [[buffer(0)]],
+ device const uchar4* first [[buffer(1)]],device const uchar4* second [[buffer(2)]],
+ device uchar4* output [[buffer(3)]],device const float4* ramps [[buffer(4)]],
+ device const float* alpha0 [[buffer(5)]],device const float* alpha1 [[buffer(6)]],
+ device const float* factors0 [[buffer(7)]],device const float* factors1 [[buffer(8)]],
+ device const float* edges0 [[buffer(9)]],device const float* edges1 [[buffer(10)]],
+ device const float* normalized [[buffer(11)]],uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w||g.y>=p.h)return;
+ float4 ramp=ramps[g.x];
+ float weight=float(g.y)<ramp.x ? 1.0f : float(g.y)>ramp.y ? 0.0f : fma(-(float(g.y)-ramp.x),ramp.z,1.0f);
+ float3 a=blendColor(first[g.y*p.w+g.x],0,g,p,alpha0,factors0,edges0,normalized);
+ float3 b=blendColor(second[g.y*p.w+g.x],1,g,p,alpha1,factors1,edges1,normalized);
+ float3 rgb=fma(a,weight,fma(-b,weight,b));
+ output[g.y*p.w+g.x]=uchar4(quant(rgb.r),quant(rgb.g),quant(rgb.b),255);
+}
 )MSL";
 struct Params {
     std::uint32_t w = 0, h = 0, sw = 0, sh = 0, top = 0, roi = 0, eye = 0, red = 0;
@@ -450,5 +487,56 @@ MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
                                   {out[0].rowStride, out[1].rowStride}); !status)
         return std::move(status).error();
     return out;
+}
+
+Result<host::ImageBuffer> MetalCompensation::blend(host::ImageSpan a, host::ImageSpan b,
+    const host::WarpedMaskBoundaries& bounds, const std::vector<std::int32_t>& seam,
+    const host::AiCompensation& gains, host::CompensationDevice device) {
+    if(auto status=validate(a,b);!status)return std::move(status).error();
+    const auto w=a.descriptor.width,h=a.descriptor.height;
+    // Unusual/invalid requests go through the reference validator without submitting GPU work.
+    const auto fallback=[&]{return host::blendCompensatedSeam(a,b,bounds,seam,gains,device);};
+    if(bounds.firstImageLastValidRow.size()!=w||bounds.secondImageFirstValidRow.size()!=w||seam.size()!=w||
+       (device!=host::CompensationDevice::keepTranslucent && device!=host::CompensationDevice::suppressTranslucent))return fallback();
+    for(std::size_t x=0;x<w;x++)if(bounds.firstImageLastValidRow[x]<0||bounds.firstImageLastValidRow[x]>=int(h)||
+        bounds.secondImageFirstValidRow[x]<0||bounds.secondImageFirstValidRow[x]>int(h)||seam[x]<0||seam[x]>=int(h))return fallback();
+    for(unsigned eye=0;eye<2;eye++) {
+        if(gains.verticalAlpha[eye].size()!=h||gains.horizontalFactors[eye].size()!=w*4||gains.edgeGains[eye].size()!=w*3)return fallback();
+        for(float v:gains.verticalAlpha[eye])if(!std::isfinite(v)||v<0||v>1)return fallback();
+        for(const auto* values:{&gains.horizontalFactors[eye],&gains.edgeGains[eye]})
+            for(float v:*values)if(!std::isfinite(v))return fallback();
+    }
+    unsigned effective=h;
+    if(unsigned(float(h)*0.5f+float(w)*0.019f)==0)return fallback();
+    if(float(w)*0.038f<float(h))effective=unsigned(std::fma(float(w),0.019f,float(h)*0.5f));
+    std::vector<std::array<float,4>> ramps(w);
+    for(std::size_t x=0;x<w;x++) {
+        float margin=float(bounds.firstImageLastValidRow[x]-bounds.secondImageFirstValidRow[x])*0.050000011920928955f;
+        float low=float(bounds.secondImageFirstValidRow[x])+margin, high=float(bounds.firstImageLastValidRow[x])-margin;
+        float start=std::max(std::min(float(seam[x]+55),high)-110.0f,low);
+        int top=std::clamp(int(start),0,int(h)-1),bottom=std::clamp(int(std::min(start+110.0f,high)),0,int(h)-1);
+        bottom=bottom>top?bottom:top+1;
+        ramps[x]={float(top),float(bottom),host::metalFastReciprocal(float(bottom-top)),0};
+    }
+    std::lock_guard lock(state_->mutex);auto& ctx=state_->context;metal::AutoreleasePool pool(ctx.runtime());
+    Params p;p.w=w;p.h=h;p.roi=effective;p.ie=host::metalFastReciprocal(float(effective));
+    p.red=a.descriptor.channels==ChannelOrder::bgra?2:0;p.top=device==host::CompensationDevice::suppressTranslucent;
+    auto first=state_->upload("blend.first",a), second=state_->upload("blend.second",b);
+    auto out=state_->cache->buffer("blend.output",std::size_t(w)*h*4);
+    if(!first)return std::move(first).error();if(!second)return std::move(second).error();if(!out)return std::move(out).error();
+    std::array<float,256> normalized{};for(unsigned i=0;i<256;i++)normalized[i]=float(i)/255.0f;
+    const void* data[]={ramps.data(),gains.verticalAlpha[0].data(),gains.verticalAlpha[1].data(),
+        gains.horizontalFactors[0].data(),gains.horizontalFactors[1].data(),gains.edgeGains[0].data(),gains.edgeGains[1].data(),normalized.data()};
+    std::size_t sizes[]={w*16UL,h*4UL,h*4UL,w*16UL,w*16UL,w*12UL,w*12UL,1024};
+    std::array<void*,11> buffers{first.value().buffer,second.value().buffer,out.value().buffer};
+    for(unsigned i=0;i<8;i++) {
+        auto value=state_->cache->buffer("blend.params"+std::to_string(i),sizes[i]);if(!value)return std::move(value).error();
+        std::memcpy(value.value().contents,data[i],sizes[i]);buffers[i+3]=value.value().buffer;
+    }
+    void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+    if(auto s=state_->dispatch(command,"compensatedBlend",p,buffers,h);!s)return std::move(s).error();
+    if(auto s=metal::commitAndWait(ctx.runtime(),command,"ordinary Metal compensated blend");!s)return std::move(s).error();
+    auto result=host::ImageBuffer::allocate(a.descriptor);if(!result)return std::move(result).error();
+    std::memcpy(result.value().pixels.data(),out.value().contents,std::size_t(w)*h*4);return result;
 }
 } // namespace pano::recipes::studio1211

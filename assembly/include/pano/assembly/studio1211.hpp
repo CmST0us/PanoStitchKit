@@ -57,6 +57,7 @@ struct Studio1211Assets {
     std::string coreMlModelDirectory;
     // Disable only for a same-plan CPU compensation comparison.
     bool gpuCompensation = true;
+    bool gpuOrdinaryImages = true;
     bool batchMetalCommands = true;
 };
 

@@ -14,6 +14,7 @@
 #include "pano/recipes/studio1211/coreml_inference.hpp"
 #include "pano/recipes/studio1211/metal_compute.hpp"
 #include "pano/recipes/studio1211/metal_compensation.hpp"
+#include "pano/recipes/studio1211/metal_ai_images.hpp"
 #else
 #include "pano/platforms/rockchip/rknn_inference.hpp"
 #include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
@@ -93,6 +94,15 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     }
 #endif
 
+    std::shared_ptr<recipes::studio1211::AiImageProcessing> ordinaryImages;
+#if defined(__APPLE__)
+    if (assets.gpuOrdinaryImages && machine.gpu() && machine.gpu()->usingMetal) {
+        auto images = recipes::studio1211::makeMetalAiImages();
+        if (!images) return std::move(images).error();
+        ordinaryImages = std::move(images).value();
+        machine.noteBackend("recipe.ordinary.images", true, "Metal prepare/motion/warp");
+    }
+#endif
     // ---- host：功能基线。它一定要登记上。 ----
     if (Status added = registry.add<ComputeProviding>(
             kHostKernels, hostDevice,
@@ -105,9 +115,9 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     // 拒绝，而那正是想要的——两条流共用一个实例会把两段历史混在一起，不报错。
     if (Status added = registry.addPerSession<ComputeProviding>(
             kHostAi, hostDevice,
-            [hostAccess, statistics] {
+            [hostAccess, statistics, ordinaryImages] {
                 return std::make_shared<recipes::studio1211::Studio1211AiCompute>(
-                    hostAccess, domains::host, /*useLsc=*/false, statistics);
+                    hostAccess, domains::host, /*useLsc=*/false, statistics, ordinaryImages);
             });
         !added) {
         return std::move(added).error();
