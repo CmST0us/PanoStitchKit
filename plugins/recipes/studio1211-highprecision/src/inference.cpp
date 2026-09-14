@@ -1,6 +1,7 @@
 #include "pano/recipes/highprecision/inference.hpp"
 
 #include "pano/recipes/highprecision/metal_prepare.hpp"
+#include "pano/recipes/highprecision/metal_post.hpp"
 #include <cstring>
 #include <optional>
 #include <utility>
@@ -85,6 +86,7 @@ struct HighPrecisionInference::State {
     std::unique_ptr<BackboneModel> backbone;
     std::unique_ptr<FlowModel> flow;
     std::unique_ptr<PostModels> post;
+    std::unique_ptr<MetalPost> nativePost;
     std::unique_ptr<MetalPrepare> prepare;
     bool metalPreparation = false, metalTensorIO = false;
     bool overlapModelPreparation = true;
@@ -123,7 +125,7 @@ HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, 
                                CoreMlComputeUnits cnnUnits, CoreMlComputeUnits postUnits,
                                std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
                                bool metalPreparation, bool metalTensorIO,
-                               std::optional<CoreMlComputeUnits> flowUnits, bool overlapModelPreparation) {
+                               std::optional<CoreMlComputeUnits> flowUnits, bool overlapModelPreparation, bool nativeMetalPost) {
     if (access == nullptr || !domain.valid()) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "推理需要一个资源域和它的访问器来读输入、写输出");
@@ -143,6 +145,11 @@ HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, 
         if (!prepare)
             return std::move(prepare).error();
         state->prepare = std::move(prepare).value();
+    }
+    if (nativeMetalPost) {
+        auto native = MetalPost::create();
+        if (!native) return native.error();
+        state->nativePost = std::move(native).value();
     }
     state->width = width;
     state->height = height;
@@ -258,7 +265,7 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
         } historyGuard{state_->history};
 
         std::unique_ptr<MetalPrepare::PendingPack> pendingPack;
-        if (state_->metalTensorIO && state_->overlapModelPreparation) {
+        if (state_->metalTensorIO && state_->overlapModelPreparation && !state_->nativePost) {
             auto started = state_->prepare->startPackPair({eyes[0], eyes[1]});
             if (!started) return std::move(started).error();
             pendingPack = std::move(started).value();
@@ -270,6 +277,32 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
                                             flowInputs.value());
         if (!flows) return std::move(flows).error();
 
+        if (state_->nativePost) {
+            std::unique_ptr<MappedImageView> mapped[2];
+            std::array<std::span<std::uint8_t>, 2> destinations;
+            std::array<std::size_t, 2> strides;
+            for (unsigned i=0;i<2;++i) {
+                auto view=state_->access->mapOutput(outputs[i], request.output);
+                if (!view) return view.error();
+                auto plane=view.value()->plane(0); if (!plane) return plane.error();
+                strides[i]=plane.value().rowStride;
+                destinations[i]={plane.value().data,strides[i]*state_->height};
+                mapped[i]=std::move(view).value();
+            }
+            ImageTensors masks={prepared[0].mask,prepared[1].mask};
+            auto result=state_->nativePost->warp({eyes[0],eyes[1]},flows.value(),masks,destinations,strides);
+            if (!result) return result.error();
+            mapped[0].reset(); mapped[1].reset();
+            std::vector<ResourceLease> published;
+            for (auto& output:outputs) {
+                auto lease=std::move(output).publish(immediateCompletion());
+                if (!lease) return lease.error();
+                published.push_back(std::move(lease).value());
+            }
+            state_->pendingFrame=State::Frame{std::move(flows).value(),std::move(result).value()};
+            historyGuard.keep=true;
+            return published;
+        }
         ImageTensors images;
         ImageTensorViews imageViews;
         if (state_->metalTensorIO) {
@@ -330,6 +363,25 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
     if (!state_->pendingFrame.has_value()) {
         return makeError(domain::contracts, ErrorCode::notReady,
                          "blend 之前必须有一次成功的 warp：遮罩来自那一步");
+    }
+    if (state_->nativePost) {
+        auto fail=[&](Error error)->Result<std::vector<ResourceLease>> {
+            state_->pendingFrame.reset(); state_->history.discard(); return error;
+        };
+        auto view=state_->access->mapOutput(outputs[0],request.output);
+        if (!view) return fail(view.error());
+        auto plane=view.value()->plane(0); if (!plane) return fail(plane.error());
+        auto status=state_->nativePost->blend({eyes[0],eyes[1]},state_->pendingFrame->masks,
+            {plane.value().data,plane.value().rowStride*state_->height},plane.value().rowStride);
+        if (!status) return fail(status.error());
+        view.value().reset();
+        auto lease=std::move(outputs[0]).publish(immediateCompletion());
+        if (!lease) return fail(lease.error());
+        if (auto committed=state_->history.commit(std::move(state_->pendingFrame->flows));!committed)
+            return fail(committed.error());
+        state_->pendingFrame.reset(); ++state_->frames;
+        std::vector<ResourceLease> published; published.push_back(std::move(lease).value());
+        return published;
     }
     ImageTensors images;
     ImageTensorViews imageViews;

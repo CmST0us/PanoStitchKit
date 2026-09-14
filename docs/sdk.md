@@ -143,3 +143,8 @@ Metal配方provider现在按会话创建。默认将全局旋转与紧随其后�
 `--unbatched-metal` 可关闭这段合并。旋转输出可能持有pending Completion，调用方
 必须遵守完成信号：wait会完成旋转，poll也能推进执行；提前消费时下游P010恢复独立
 提交。provider持有在途租约并在析构前排空，不能提前销毁它依赖的MetalContext。
+
+高精度导出可用 `--native-metal-post` 实验原生 Metal Warp/Blend；SDK 对应
+`HighPrecisionAssets::nativeMetalPost`，默认 false。该路径改变后处理浮点数值，
+目前真实素材对照不满足等价替换要求，仅供性能和画面对照。Core ML 默认路径及
+其输入校验保持不变。

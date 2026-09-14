@@ -114,10 +114,10 @@ Status registerHighPrecision(Machine& machine,
     auto factory = [modelRoot = assets.modelRoot, width, height, cnnUnits, postUnits, hostAccess,
                     metalPreparation = assets.metalPreparation,
                     metalTensorIO = assets.metalTensorIO, flowUnits = assets.flowUnits,
-                    overlap = assets.overlapModelPreparation]() -> std::shared_ptr<InferenceProviding> {
+                    overlap = assets.overlapModelPreparation, nativePost = assets.nativeMetalPost]() -> std::shared_ptr<InferenceProviding> {
         auto made = hp::HighPrecisionInference::create(modelRoot, width, height, cnnUnits,
                                                        postUnits, hostAccess, domains::host,
-                                                       metalPreparation, metalTensorIO, flowUnits, overlap);
+                                                       metalPreparation, metalTensorIO, flowUnits, overlap, nativePost);
         if (!made)
             return nullptr;
         return std::shared_ptr<InferenceProviding>{
