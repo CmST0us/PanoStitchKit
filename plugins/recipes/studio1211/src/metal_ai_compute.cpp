@@ -58,32 +58,14 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
                                           images[0].descriptor());
     if (!source)
       return std::move(source).error();
-    auto result = native_->prepare(source.value().upper, source.value().lower,
-                                   p.filterVerticalAlphaEdges != 0);
-    if (!result)
-      return std::move(result).error();
-    if (auto st = native_->writeTexture(result.value().firstModel.span(),
-                                        destinations[0]);
-        !st)
-      return std::move(st).error();
-    if (auto st = native_->writeTexture(result.value().secondModel.span(),
-                                        destinations[1]);
-        !st)
-      return std::move(st).error();
+    if(auto st=native_->prepareTextures(source.value().upper,source.value().lower,
+        p.filterVerticalAlphaEdges!=0,{destinations[0],destinations[1]});!st)return std::move(st).error();
   } else if (request.kernel == kAiMotionKernel) {
     for (unsigned eye = 0; eye < 2; ++eye) {
-      auto input =
-          native_->readSmallTexture(textures[eye], images[eye].descriptor());
-      if (!input)
-        return std::move(input).error();
-      auto result = native_->motion(input.value().span(), request.output.width,
-                                    request.output.height);
-      if (!result)
-        return std::move(result).error();
-      if (auto st =
-              native_->writeTexture(result.value().span(), destinations[eye]);
-          !st)
-        return std::move(st).error();
+      auto input=pool_->linearImage(images[eye].lease().descriptor(),images[eye].descriptor());
+      if(!input)return std::move(input).error();
+      h::ImageSpan span{input.value().data,input.value().rowStride,images[eye].descriptor()};
+      if(auto st=native_->motionTexture(span,request.output.width,request.output.height,destinations[eye]);!st)return std::move(st).error();
     }
   } else {
     ProfileScope profile{"ordinary.native.compose"};
@@ -118,15 +100,13 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
     if (!source)
       return std::move(source).error();
     auto upper = source.value().upper, lower = source.value().lower;
-    h::ImageBuffer motion[2];
+    h::ImageSpan motion[2];
     AiModelOutput model;
     for (unsigned eye = 0; eye < 2; ++eye) {
       if (p.useTemporal) {
-        auto v = native_->readSmallTexture(textures[2 + eye],
-                                           images[2 + eye].descriptor());
-        if (!v)
-          return std::move(v).error();
-        motion[eye] = std::move(v).value();
+        auto v=pool_->linearImage(images[2+eye].lease().descriptor(),images[2+eye].descriptor());
+        if(!v)return std::move(v).error();
+        motion[eye]={v.value().data,v.value().rowStride,images[2+eye].descriptor()};
       }
       if (images[4 + eye].descriptor().width != kAiFlowOutputWidth ||
           images[4 + eye].descriptor().height != kAiFlowOutputHeight ||
@@ -135,26 +115,24 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
           images[4 + eye].descriptor().bitsPerSample != 32)
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Native flow geometry mismatch");
-      auto f = native_->readSmallTexture(textures[4 + eye],
-                                         images[4 + eye].descriptor());
-      if (!f)
-        return std::move(f).error();
+      auto f=pool_->linearImage(images[4+eye].lease().descriptor(),images[4+eye].descriptor());
+      if(!f)return std::move(f).error();
       auto &out = eye ? model.secondToFirst : model.firstToSecond;
       out.width = kAiFlowOutputWidth;
       out.height = kAiFlowOutputHeight;
       out.rowStride = out.width * 2;
       out.values.resize(out.rowStride * out.height);
-      std::memcpy(out.values.data(), f.value().pixels.data(),
-                  out.values.size() * sizeof(float));
+      for(size_t y=0;y<out.height;++y)
+        std::memcpy(out.values.data()+y*out.rowStride,f.value().data+y*f.value().rowStride,out.rowStride*sizeof(float));
     }
-    auto initial = native_->bounds(upper, lower, 0.5f);
+    auto initial = native_->inspect(upper, lower, p.motionWidth, p.motionHeight);
     if (!initial)
       return std::move(initial).error();
     std::vector<float> thresholds(request.output.width);
     float height = float(request.output.height), epsilon = 1e-6f;
     for (size_t x = 0; x < thresholds.size(); ++x) {
-      int bottom = initial.value().firstImageLastValidRow[x],
-          top = initial.value().secondImageFirstValidRow[x];
+      int bottom = initial.value().bounds.firstImageLastValidRow[x],
+          top = initial.value().bounds.secondImageFirstValidRow[x];
       if (bottom - top < int(kAiFlowMinimumOverlap))
         continue;
       float half = (float(bottom - top) - float(kAiFlowMinimumOverlap)) * 0.5f,
@@ -169,22 +147,16 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
     options.applyProductFilter = p.applyProductFilter;
     options.applyWrapEdgeProcess = p.applyWrapEdgeProcess;
     auto flow = composeAiFlowWithThresholds(
-        request.output.width, request.output.height, motion[0].span(),
-        motion[1].span(), model, std::move(thresholds), options,
+        request.output.width, request.output.height, motion[0],
+        motion[1], model, std::move(thresholds), options,
         p.useTemporal ? &temporal_ : nullptr);
     if (!flow)
       return std::move(flow).error();
-    auto a = native_->mask(upper, p.motionWidth, p.motionHeight),
-         b = native_->mask(lower, p.motionWidth, p.motionHeight);
-    if (!a)
-      return std::move(a).error();
-    if (!b)
-      return std::move(b).error();
     auto seam = seamFinder_.compute(flow.value().firstToSecondGrid.span(),
                                     flow.value().secondToFirstGrid.span(),
-                                    MaskSpan{a.value().data(), p.motionWidth,
+                                    MaskSpan{initial.value().masks[0].data(), p.motionWidth,
                                              p.motionHeight, p.motionWidth},
-                                    MaskSpan{b.value().data(), p.motionWidth,
+                                    MaskSpan{initial.value().masks[1].data(), p.motionWidth,
                                              p.motionHeight, p.motionWidth});
     if (!seam)
       return std::move(seam).error();
@@ -193,19 +165,15 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
                                    request.output.width, request.output.height);
     if (!rows)
       return std::move(rows).error();
-    auto warped = native_->warpViews(upper, lower, flow.value());
+    auto warped = native_->warpBounds(upper, lower, flow.value());
     if (!warped)
       return std::move(warped).error();
-    auto bounds =
-        native_->bounds(warped.value().upper, warped.value().lower, 0.99f);
-    if (!bounds)
-      return std::move(bounds).error();
     auto gains =
-        compensation_.analyze(warped.value().upper, warped.value().lower);
+        compensation_.analyze(warped.value().views.upper, warped.value().views.lower);
     if (!gains)
       return std::move(gains).error();
     if (auto st = native_->blendTexture(
-            warped.value().upper, warped.value().lower, bounds.value(),
+            warped.value().views.upper, warped.value().views.lower, warped.value().bounds,
             rows.value(), gains.value().parameters,
             h::CompensationDevice::keepTranslucent, destinations[0]);
         !st)

@@ -93,6 +93,13 @@ int main() {
     auto mask=resizeMcvLinearMask(MaskSpan{alpha.data(),d.width,d.height,d.width},480,48);
     auto nativeMask=gpu.value()->mask(a.span(),480,48);
     if(!mask||!nativeMask||mask.value()!=nativeMask.value()){std::puts("native mask differs");return 1;}
+    auto inspected=gpu.value()->inspect(a.span(),b.span(),480,48);
+    auto oldBounds=updateWarpedMaskBoundaries(a.span(),b.span(),0.5f);
+    auto maskB=gpu.value()->mask(b.span(),480,48);
+    if(!inspected||!oldBounds||!maskB||inspected.value().masks[0]!=nativeMask.value()||
+       inspected.value().masks[1]!=maskB.value()||
+       inspected.value().bounds.firstImageLastValidRow!=oldBounds.value().firstImageLastValidRow||
+       inspected.value().bounds.secondImageFirstValidRow!=oldBounds.value().secondImageFirstValidRow)return 1;
     auto c = prepareAiFlowModelInputs(a.span(), b.span(), iter == 1),
          g = gpu.value()->prepare(a.span(), b.span(), iter == 1);
     if (!c || !g) {
@@ -128,6 +135,15 @@ int main() {
     }
     same(cw.value().upper, gw.value().upper, "warp upper");
     same(cw.value().lower, gw.value().lower, "warp lower");
+    {
+      auto combined=gpu.value()->warpBounds(a.span(),b.span(),flow);
+      auto expected=updateWarpedMaskBoundaries(cw.value().upper.span(),cw.value().lower.span(),0.99f);
+      if(!combined||!expected||combined.value().bounds.firstImageLastValidRow!=expected.value().firstImageLastValidRow||
+         combined.value().bounds.secondImageFirstValidRow!=expected.value().secondImageFirstValidRow)return 1;
+      for(unsigned y=0;y<d.height;++y)
+        if(std::memcmp(combined.value().views.upper.row(y),cw.value().upper.row(y),d.width*4)||
+           std::memcmp(combined.value().views.lower.row(y),cw.value().lower.row(y),d.width*4))return 1;
+    }
     if(iter==0) {
       auto held=gpu.value()->warpViews(a.span(),b.span(),flow);
       if(!held)return 1;
