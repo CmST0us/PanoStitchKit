@@ -1,3 +1,4 @@
+#include <optional>
 #include "pano/recipes/studio1211/compensation_pipeline.hpp"
 
 #include <cmath>
@@ -70,21 +71,24 @@ Result<CompensationInitialization> initializeCompensation(
 Result<CompensationAnalyzedImages> analyzeCompensationImages(
     const platforms::host::ImageSpan &first, const platforms::host::ImageSpan &second,
     const CompensationImageState &state, const CompensationImageOptions &options,
-    CompensationPixelStatistics *collector) {
+    CompensationPixelStatistics *collector, const CompensationCollectedStatistics* collected) {
     CompensationPixelStatistics hostCollector;
     if (!collector)
         collector = &hostCollector;
-    auto statistics =
-        collector->histogram(first, second, options.maskedThreshold, options.validThreshold);
-    if (!statistics) return std::move(statistics).error();
+    std::optional<platforms::host::HistogramStatistics> owned;
+    if(!collected){
+        auto result=collector->histogram(first,second,options.maskedThreshold,options.validThreshold);
+        if(!result)return std::move(result).error();owned=std::move(result).value();
+    }
+    const auto& statistics=collected?collected->histogram:*owned;
 
     // 转接一：归约只吃向量部分；比较图另有用处，见头文件。
     CompensationHistogram partial;
-    partial.validLeft = statistics.value().validLeft;
-    partial.validRight = statistics.value().validRight;
-    partial.matches = statistics.value().matches;
-    partial.gray = statistics.value().gray;
-    partial.histogram = statistics.value().histogram;
+    partial.validLeft = statistics.validLeft;
+    partial.validRight = statistics.validRight;
+    partial.matches = statistics.matches;
+    partial.gray = statistics.gray;
+    partial.histogram = statistics.histogram;
 
     auto summary = reduceHistogram(partial);
     if (!summary) return std::move(summary).error();
@@ -106,7 +110,7 @@ Result<CompensationAnalyzedImages> analyzeCompensationImages(
     geometry.columnBlocks = boundary.value().blocks.columnBlocks;
     geometry.blockTrusted = trusted.value();
 
-    auto color = collector->color(first, second, statistics.value().comparison.span(), geometry);
+    auto color = collector->color(first, second, collected?collected->comparison():statistics.comparison.span(), geometry);
     if (!color) return std::move(color).error();
     CompensationColorStatistics colorStatistics;
     colorStatistics.counts = std::move(color.value().counts);

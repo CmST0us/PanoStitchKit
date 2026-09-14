@@ -259,6 +259,29 @@ int main() {
             sameVector(stats.value().gray,expectedStats.value().gray,"resident GPU histogram");
             std::thread release([owner=std::move(held.value().owner)]() mutable {owner.reset();});release.join();
             if(!resident.value()->prepareViews(nativeLeft,nativeRight,top,roi,dw,dh))return 1;
+            auto batch=resident.value()->prepareAnalysis(nativeLeft,nativeRight,top,roi,dw,dh,.18f,.22f,.08f);
+            if(!batch){std::puts(batch.error().describe().c_str());return 1;}
+            if(!batch.value().collected.histogram.comparison.pixels.empty())return 1;
+            if(resident.value()->prepareAnalysis(nativeLeft,nativeRight,top,roi,dw,dh,.18f,.22f,.08f))return 1;
+            auto va=batch.value().prepared.statistics[0],vb=batch.value().prepared.statistics[1];
+            auto expectedHist=host::collectHistogramStatistics(va,vb,.18f,.22f);
+            auto expectedEdge=host::collectEdgeFrameInput(va,vb,.08f);
+            if(!expectedHist||!expectedEdge)return 1;
+            sameVector(batch.value().collected.histogram.histogram,expectedHist.value().histogram,"batch histogram");
+            sameVector(batch.value().collected.histogram.gray,expectedHist.value().gray,"batch gray");
+            for(unsigned eye=0;eye<2;++eye)sameVector(batch.value().collected.edge.lightInfos[eye],expectedEdge.value().lightInfos[eye],"batch edge");
+            host::ColorColumnGeometry geometry;geometry.validLeft=expectedHist.value().validLeft;geometry.validRight=expectedHist.value().validRight;
+            geometry.columnBlocks.resize(dw);for(size_t x=0;x<dw;++x)geometry.columnBlocks[x]=int(x%64);
+            auto expectedColor=host::collectColorStatistics(va,vb,expectedHist.value().comparison.span(),geometry);
+            auto actualColor=resident.value()->color(va,vb,batch.value().collected.comparison(),geometry);
+            if(!expectedColor||!actualColor)return 1;
+            sameVector(expectedColor.value().y,actualColor.value().y,"batch mask to color");
+            // The mask's own owner keeps the frame scratch pinned after prepared views leave.
+            batch.value().prepared.owner.reset();
+            if(resident.value()->prepareViews(nativeLeft,nativeRight,top,roi,dw,dh))return 1;
+            batch.value().collected.owner.reset();
+            if(!resident.value()->prepareViews(nativeLeft,nativeRight,top,roi,dw,dh))return 1;
+
             auto ref = host::prepareCompensationImages(nativeLeft, nativeRight, top, roi, dw, dh);
             auto native = gpu.value()->prepare(nativeLeft, nativeRight, top, roi, dw, dh);
             if (!ref || !native) return 1;

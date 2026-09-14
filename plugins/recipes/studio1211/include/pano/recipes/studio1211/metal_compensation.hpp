@@ -21,6 +21,9 @@ class MetalCompensation final : public AiCompensationStatistics,
                                                      platforms::host::ImageSpan, std::uint32_t,
                                                      std::uint32_t, std::uint32_t,
                                                      std::uint32_t) override;
+    Result<AiCompensationAnalysisInputs> prepareAnalysis(
+        platforms::host::ImageSpan,platforms::host::ImageSpan,
+        std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,float,float,float) override;
     Result<platforms::host::HistogramStatistics>
     histogram(platforms::host::ImageSpan, platforms::host::ImageSpan, float, float) override;
     Result<platforms::host::ColorStatistics>
@@ -52,9 +55,10 @@ class MetalCompensation final : public AiCompensationStatistics,
             const platforms::host::AiCompensation &);
 
   private:
+    using PreparedConsumer=std::function<Status(platforms::metal::MetalContext&,void*,const std::array<void*,2>&)>;
     Result<platforms::host::CompensationPreparedImages>
     prepareImpl(platforms::host::ImageSpan, platforms::host::ImageSpan, std::uint32_t,
-                std::uint32_t, std::uint32_t, std::uint32_t, AiCompensationPreparedViews *);
+                std::uint32_t, std::uint32_t, std::uint32_t, AiCompensationPreparedViews *, const PreparedConsumer& = {});
     Result<platforms::host::ImageBuffer> blendImpl(
         platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
