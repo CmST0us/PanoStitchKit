@@ -95,6 +95,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     }
 #endif
 
+    bool residentOrdinaryActive=false;
     std::shared_ptr<recipes::studio1211::AiImageProcessing> ordinaryImages;
 #if defined(__APPLE__)
     if (assets.gpuOrdinaryImages && machine.gpu() && machine.gpu()->usingMetal) {
@@ -108,6 +109,8 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     if(assets.residentOrdinaryImages && assets.gpuOrdinaryImages && assets.gpuCompensation &&
        machine.gpu() && machine.gpu()->usingMetal && machine.gpuDevice()) {
         auto pool=machine.gpu()->metalPool;
+        pool->setLinearImageLimit(960,96);
+        residentOrdinaryActive=true;
         auto added=registry.addPerSession<ComputeProviding>(kStudio1211MetalAi,*machine.gpuDevice(),
             [pool]() -> std::shared_ptr<ComputeProviding> {
                 auto images=recipes::studio1211::makeResidentMetalAiImages();
@@ -206,7 +209,9 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         machine.noteBackend("recipe.inference", false, "没有给 Core ML 模型目录");
     } else {
         auto inference = recipes::studio1211::Studio1211CoreMlInference::create(
-            assets.coreMlModelDirectory, hostAccess, domains::host);
+            assets.coreMlModelDirectory,
+            residentOrdinaryActive ? std::static_pointer_cast<ResourceAccess>(std::make_shared<platforms::metal::MetalResourceAccess>(machine.gpu()->metalPool,hostAccess)) : hostAccess,
+            residentOrdinaryActive ? platforms::metal::kMetalDomain : domains::host);
         if (!inference) {
             machine.noteBackend("recipe.inference", false,
                                 inference.error().message());
@@ -214,7 +219,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
             std::shared_ptr<InferenceProviding> shared{
                 std::move(inference).value().release()};
             if (Status added = registry.add<InferenceProviding>(
-                    kCoreMlModel, hostDevice, std::move(shared));
+                    kCoreMlModel, residentOrdinaryActive ? *machine.gpuDevice() : hostDevice, std::move(shared));
                 !added) {
                 machine.noteBackend("recipe.inference", false,
                                     added.error().message());

@@ -2,18 +2,9 @@
 
 // Metal 域的 `ResourceAccess`。
 //
-// 它与主机域最重要的区别只有一条：**纹理不可映射，而且如实这么说**。
-//
-// `MTLTexture` 没有 `contents`——即使 storageMode 是 shared，读它也只能
-// `getBytes:`，而那是一次拷贝。`interop.hpp` 明确禁止把回读伪装成映射：
-// 「设备私有纹理允许不可映射，此时 mapRead 必须返回 unsupported，而不是内部
-// 悄悄做一次 readback」。所以 `mapRead` / `mapOutput` 一律拒绝，读写纹理必须
-// 走显式的 `copyToHost` / `uploadFromHost`——那条路会计数、会进预算、会出现在
-// 诊断里。
-//
-// 缓冲是另一回事：shared 存储的 `MTLBuffer` 有 `contents`，那是真映射。
-// 这正是 `interop.hpp` 把图像与缓冲的映射**分开声明**的理由：一个域可以让
-// 缓冲可映射而纹理不可。
+// 普通纹理不伪装成映射，必须通过显式 copyToHost / uploadFromHost 传输。
+// 显式启用的线性小图以 shared MTLBuffer 为真实 backing，映射直接返回
+// 同一份 contents 与对齐后的行跨度；读映射等待 completion 并保活租约。
 
 #include <cstdint>
 #include <memory>

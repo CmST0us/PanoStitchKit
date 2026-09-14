@@ -7,15 +7,9 @@
 // 谁持有、什么时候能读、复用后旧持有者是否失效，全部由租约机制回答。渲染中间量
 // 用前者，跨 stage 传递的面用后者。
 //
-// ## 纹理**不**声明 hostMappable
-//
-// `MTLTexture` 没有 `contents`——即使 storageMode 是 shared，读它也只能
-// `getBytes:`，而那是一次拷贝。`interop.hpp` 明确禁止把回读伪装成映射：
-// 「设备私有纹理允许不可映射，此时 mapRead 必须返回 unsupported，而不是内部悄悄
-// 做一次 readback」。所以这里的纹理一律不声明可映射，读它必须走显式的
-// `copyToHost`——那条路会计数、会进预算、会出现在诊断里。
-//
-// `MTLBuffer` 不同：shared 存储的缓冲有 `contents`，那是真映射。
+// 默认纹理不可映射，回读必须显式计数。setLinearImageLimit 可在创建会话前
+// 为小型 RGBA8 / RG32Float 图像启用 shared MTLBuffer backing，只有这些
+// 真实共享内存的纹理视图声明 hostMappable，不会在映射时暗中复制。
 //
 // ## 半平面（P010）是**两张纹理**，不是一张
 //
@@ -75,6 +69,14 @@ public:
     // Configure before sessions start; the factory must not capture this pool.
     void setP010Allocator(P010Allocator allocator) { p010Allocator_ = std::move(allocator); }
 
+    // Opt in before sessions start. Small compute images can have real shared
+    // buffer backing; ordinary private/render textures remain unmappable.
+    void setLinearImageLimit(std::size_t width, std::size_t height) {
+        std::lock_guard guard(mutex_); linearWidth_=width; linearHeight_=height;
+    }
+    struct LinearImage { std::uint8_t* data; std::size_t rowStride; };
+    Result<LinearImage> linearImage(const ResourceDescriptor&, const ImageDescriptor&) const;
+
     // 申请一张纹理的写租约。
     //
     // usage 固定为 shaderRead | shaderWrite | renderTarget：Metal 的纹理**可以**
@@ -126,6 +128,8 @@ private:
         std::array<TextureDescriptor, 2> textures{};
         std::size_t planeCount = 0;
         bool isTexture = false;
+        void* backingBuffer = nullptr;
+        std::size_t rowStride = 0;
         std::shared_ptr<void> externalOwner;
         std::string externalType;
         std::uint64_t byteSize = 0;
@@ -148,6 +152,7 @@ private:
     std::uint64_t reuseCount_ = 0;
     bool alive_ = true;
     P010Allocator p010Allocator_;
+    std::size_t linearWidth_ = 0, linearHeight_ = 0;
 };
 
 }  // namespace pano::platforms::metal

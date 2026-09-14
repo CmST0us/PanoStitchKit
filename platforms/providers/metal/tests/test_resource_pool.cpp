@@ -183,6 +183,43 @@ void testTexturesAreNotMappableButBuffersAre(MetalContext& context) {
     }
 }
 
+void testLinearImages(MetalContext& context) {
+    auto pool = MetalResourcePool::create(context).value();
+    pool->setLinearImageLimit(960, 96);
+    MetalResourceAccess access{pool, std::make_shared<HostResourceAccess>(HostResourcePool::create())};
+    auto d = bgra8(17, 9); d.channels = ChannelOrder::rgba;
+    ResourceDescriptor old;
+    std::unique_ptr<MappedImageView> held;
+    {
+        auto output = pool->acquireImage(d); check(bool(output), "allocate linear texture");
+        if (!output) return;
+        old = output.value().descriptor();
+        check(contains(old.access, Access::hostMappable), "linear texture is mappable");
+        auto writable = access.mapOutput(output.value(), d); if (!writable) {check(false,"map output");return;}
+        auto row = writable.value()->plane(0).value();
+        check(row.rowStride >= d.width * 4, "aligned row stride");
+        row.data[row.rowStride * 8 + 16 * 4] = 91;
+        auto wrong=d; wrong.width++; check(!access.mapOutput(output.value(),wrong),"wrong geometry rejected");
+        writable.value().reset();
+        auto published=std::move(output).value().publish(immediateCompletion()).value();
+        auto mapped=access.mapRead(ImageSurface{d,published}); if(!mapped){check(false,"map read");return;}
+        held=std::move(mapped).value();
+        check(held->plane(0).value().data == row.data, "read and write use same backing");
+        check(row.data[row.rowStride * 8 + 16 * 4] == 91, "last row visible");
+    }
+    check(pool->liveAllocationCount()==1,"read mapping pins allocation");
+    held.reset(); check(pool->liveAllocationCount()==0,"mapping releases allocation");
+    auto reused=pool->acquireImage(d); check(bool(reused),"reuse linear image");
+    check(!pool->linearImage(old,d),"stale generation rejected");
+    auto failed=std::make_shared<CompletionSource>();
+    failed->signalFailed(makeError(domain::platform,ErrorCode::deviceLost,"test"));
+    auto pub=std::move(reused).value().publish(Completion{failed}).value();
+    check(!access.mapRead(ImageSurface{d,pub}),"failed GPU work cannot be mapped");
+    check(access.hostTransferCount()==0,"mapping performs no transfer");
+    d.width=961; auto large=pool->acquireImage(d);
+    check(large && !contains(large.value().descriptor().access,Access::hostMappable),"large texture stays unmappable");
+}
+
 void testExplicitTransferRoundTrip(MetalContext& context) {
     auto pool = MetalResourcePool::create(context);
     if (!pool) return;
@@ -417,6 +454,7 @@ int main() {
     testLeaseLifecycle(context);
     testTexturesAreNotMappableButBuffersAre(context);
     testExplicitTransferRoundTrip(context);
+    testLinearImages(context);
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

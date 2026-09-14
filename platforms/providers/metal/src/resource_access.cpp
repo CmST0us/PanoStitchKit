@@ -8,6 +8,20 @@
 namespace pano::platforms::metal {
 namespace {
 
+class LinearImageView final : public MappedImageView {
+    ImageDescriptor descriptor_; MetalResourcePool::LinearImage backing_;
+    ResourceLease owner_;
+public:
+    LinearImageView(ImageDescriptor d,MetalResourcePool::LinearImage b,ResourceLease owner={})
+        :descriptor_(d),backing_(b),owner_(std::move(owner)){}
+    std::size_t planeCount() const noexcept override {return 1;}
+    Result<Plane> plane(std::size_t i) const override {
+        if(i)return makeError(domain::platform,ErrorCode::outOfBounds,"Linear image has one plane");
+        return Plane{backing_.data,backing_.rowStride,descriptor_.width,descriptor_.height};
+    }
+    const ImageDescriptor& descriptor() const noexcept override {return descriptor_;}
+};
+
 class BufferView : public MappedBufferView {
 public:
     BufferView(BufferDescriptor descriptor, std::uint8_t* data)
@@ -83,13 +97,19 @@ PlaneGeometry planeGeometryOf(const ImageDescriptor& descriptor,
 }  // namespace
 
 Result<std::unique_ptr<MappedImageView>> MetalResourceAccess::mapRead(
-    const ImageSurface&) {
-    return textureIsNotMappable();
+    const ImageSurface& surface) {
+    if(!surface.valid()||!contains(surface.lease().access(),Access::hostMappable))return textureIsNotMappable();
+    if(auto st=surface.ready().wait();!st)return std::move(st).error();
+    auto backing=pool_->linearImage(surface.lease().descriptor(),surface.descriptor());
+    if(!backing)return std::move(backing).error();
+    return std::unique_ptr<MappedImageView>(new LinearImageView(surface.descriptor(),backing.value(),surface.lease()));
 }
 
 Result<std::unique_ptr<MappedImageView>> MetalResourceAccess::mapOutput(
-    const WritableLease&, const ImageDescriptor&) {
-    return textureIsNotMappable();
+    const WritableLease& lease, const ImageDescriptor& descriptor) {
+    if(!lease.valid()||!contains(lease.descriptor().access,Access::hostMappable))return textureIsNotMappable();
+    auto backing=pool_->linearImage(lease.descriptor(),descriptor);if(!backing)return std::move(backing).error();
+    return std::unique_ptr<MappedImageView>(new LinearImageView(descriptor,backing.value()));
 }
 
 Result<std::unique_ptr<MappedBufferView>> MetalResourceAccess::mapReadBuffer(

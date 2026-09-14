@@ -251,6 +251,28 @@ public:
         {static_cast<const uint8_t *>(out[1].contents), size_t(d.width) * 4, d},
         owner};
   }
+  Result<NativeSeamInspection> inspect(h::ImageSpan a,h::ImageSpan b,size_t w,size_t height) override {
+    if(auto st=valid(a);!st)return std::move(st).error();if(auto st=valid(b);!st)return std::move(st).error();
+    if(a.descriptor.width!=b.descriptor.width||a.descriptor.height!=b.descriptor.height||a.descriptor.width<8||
+       w<8||height<8||w>16384||height>16384||(a.descriptor.width==w*2&&a.descriptor.height==height*2))
+      return makeError(domain::platform,ErrorCode::invalidArgument,"Unsupported inspection geometry");
+    std::lock_guard lock(mutex);m::AutoreleasePool pool(ctx.runtime());
+    auto x=upload("inspect.a",a),y=upload("inspect.b",b);if(!x)return std::move(x).error();if(!y)return std::move(y).error();
+    auto bounds=cache->buffer("inspect.bounds",size_t(a.descriptor.width)*8);if(!bounds)return std::move(bounds).error();
+    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+    Params p;p.w=a.descriptor.width;p.h=1;p.sh=a.descriptor.height;p.edges=128;
+    void* bs[]={x.value().buffer,y.value().buffer,bounds.value().buffer};
+    if(auto st=dispatch(cmd,"columnBounds",p,bs);!st)return std::move(st).error();
+    Buffer masks[2];Buffer sources[]={x.value(),y.value()};
+    p.w=w;p.h=height;p.sw=a.descriptor.width;p.sx=float(double(p.sw)/w);p.sy=float(double(p.sh)/height);
+    for(unsigned eye=0;eye<2;++eye){auto out=cache->buffer("inspect.mask"+std::to_string(eye),w*height);if(!out)return std::move(out).error();masks[eye]=out.value();
+      void* bs[]={sources[eye].buffer,out.value().buffer};if(auto st=dispatch(cmd,"validityMask",p,bs);!st)return std::move(st).error();}
+    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary inspection batch");!st)return std::move(st).error();
+    NativeSeamInspection result;auto* rows=static_cast<const int32_t*>(bounds.value().contents);
+    for(size_t x=0;x<a.descriptor.width;++x){result.bounds.firstImageLastValidRow.push_back(rows[2*x]);result.bounds.secondImageFirstValidRow.push_back(rows[2*x+1]);}
+    for(unsigned eye=0;eye<2;++eye){auto* data=static_cast<const uint8_t*>(masks[eye].contents);result.masks[eye].assign(data,data+w*height);}
+    return result;
+  }
   Result<h::WarpedMaskBoundaries> bounds(h::ImageSpan a, h::ImageSpan b,
                                          float threshold) override {
     if (auto st = valid(a); !st)
@@ -427,8 +449,19 @@ public:
                                h::CompensationDevice device) override {
     return compensation->blend(a, b, bounds, seam, gains, device);
   }
-  Result<AiPreparedModelInputs> prepare(h::ImageSpan a, h::ImageSpan b,
-                                        bool edges) override {
+  Status prepareTextures(h::ImageSpan a,h::ImageSpan b,bool edges,const std::array<void*,2>& targets) override {
+    if(!targets[0]||!targets[1])return makeError(domain::platform,ErrorCode::invalidArgument,"Missing model targets");
+    auto r=prepareImpl(a,b,edges,&targets);if(!r)return std::move(r).error();return success();
+  }
+  Status motionTexture(h::ImageSpan a,size_t w,size_t height,void* target) override {
+    if(!target)return makeError(domain::platform,ErrorCode::invalidArgument,"Missing motion target");
+    auto r=motionImpl(a,w,height,target);if(!r)return std::move(r).error();return success();
+  }
+  Result<AiPreparedModelInputs> prepare(h::ImageSpan a,h::ImageSpan b,bool edges) override {
+    return prepareImpl(a,b,edges,nullptr);
+  }
+  Result<AiPreparedModelInputs> prepareImpl(h::ImageSpan a, h::ImageSpan b,
+                                        bool edges,const std::array<void*,2>* targets) {
     if (auto s = valid(a); !s)
       return std::move(s).error();
     if (auto s = valid(b); !s)
@@ -488,11 +521,15 @@ public:
       if (!model)
         return std::move(model).error();
       results[eye] = model.value();
+      if(targets){Params p;p.w=960;p.h=96;void* bs[]={model.value().buffer};void* ts[]={(*targets)[eye]};
+        if(auto st=dispatch(command,"exportTexture",p,bs,ts);!st)return std::move(st).error();}
+
     }
     if (auto s =
             m::commitAndWait(ctx.runtime(), command, "ordinary Metal prepare");
         !s)
       return std::move(s).error();
+    if(targets)return AiPreparedModelInputs{};
     auto d = a.descriptor;
     d.width = 960;
     d.height = 96;
@@ -505,8 +542,9 @@ public:
       return std::move(y).error();
     return AiPreparedModelInputs{std::move(x).value(), std::move(y).value()};
   }
-  Result<h::ImageBuffer> motion(h::ImageSpan a, size_t w,
-                                size_t height) override {
+  Result<h::ImageBuffer> motion(h::ImageSpan a,size_t w,size_t height) override {return motionImpl(a,w,height,nullptr);}
+  Result<h::ImageBuffer> motionImpl(h::ImageSpan a, size_t w,
+                                size_t height,void* target) {
     if (auto s = valid(a); !s)
       return std::move(s).error();
     if (!w || !height || w > 16384 || height > 16384 ||
@@ -524,10 +562,13 @@ public:
                         a.descriptor.width, a.descriptor.height, w, height);
     if (!out)
       return std::move(out).error();
+    if(target){Params p;p.w=w;p.h=height;void* bs[]={out.value().buffer};void* ts[]={target};
+      if(auto st=dispatch(command,"exportTexture",p,bs,ts);!st)return std::move(st).error();}
     if (auto s =
             m::commitAndWait(ctx.runtime(), command, "ordinary Metal motion");
         !s)
       return std::move(s).error();
+    if(target)return h::ImageBuffer{};
     auto d = a.descriptor;
     d.width = w;
     d.height = height;
@@ -553,8 +594,11 @@ public:
     }
     return FlowWarpedPair{std::move(x).value(), std::move(y).value()};
   }
-  Result<AiWarpedViews> warpViews(h::ImageSpan a, h::ImageSpan b,
-                                  const AiFlowResult &f) override {
+  Result<NativeWarp> warpBounds(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f) override {
+    NativeWarp result;auto views=warpImpl(a,b,f,&result.bounds);if(!views)return std::move(views).error();result.views=std::move(views).value();return result;
+  }
+  Result<AiWarpedViews> warpViews(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f) override {return warpImpl(a,b,f,nullptr);}
+  Result<AiWarpedViews> warpImpl(h::ImageSpan a, h::ImageSpan b, const AiFlowResult &f, h::WarpedMaskBoundaries* outputBounds) {
     if (auto s = valid(a); !s)
       return std::move(s).error();
     if (auto s = valid(b); !s)
@@ -635,10 +679,17 @@ public:
       if (auto s = dispatch(command, "warp", p, buffers); !s)
         return std::move(s).error();
     }
+    Buffer boundaryBuffer{};
+    if(outputBounds){auto out=cache->buffer("warp.bounds",size_t(a.descriptor.width)*8);if(!out)return std::move(out).error();boundaryBuffer=out.value();
+      Params p;p.w=a.descriptor.width;p.h=1;p.sh=a.descriptor.height;p.edges=253;
+      void* bs[]={results[0].buffer,results[1].buffer,out.value().buffer};
+      if(auto st=dispatch(command,"columnBounds",p,bs);!st)return std::move(st).error();}
     if (auto s =
             m::commitAndWait(ctx.runtime(), command, "ordinary Metal warp");
         !s)
       return std::move(s).error();
+    if(outputBounds){auto* rows=static_cast<const int32_t*>(boundaryBuffer.contents);
+      for(size_t x=0;x<a.descriptor.width;++x){outputBounds->firstImageLastValidRow.push_back(rows[2*x]);outputBounds->secondImageFirstValidRow.push_back(rows[2*x+1]);}}
     struct Owner {
       std::shared_ptr<Images> images;
       ~Owner() {

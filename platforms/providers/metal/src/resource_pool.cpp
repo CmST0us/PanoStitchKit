@@ -143,6 +143,7 @@ MetalResourcePool::~MetalResourcePool() {
     std::lock_guard<std::mutex> guard(mutex_);
     for (auto& entry : blocks_) {
         if (entry.second.externalOwner) continue;
+        if(entry.second.backingBuffer)runtime_->send<void>(entry.second.backingBuffer,"release");
         for (void* object : entry.second.objects) {
             if (object != nullptr) runtime_->send<void>(object, "release");
         }
@@ -162,11 +163,15 @@ Result<ResourceDescriptor> MetalResourcePool::acquireTexture(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "一个分配只能挂一到两个平面");
     }
+    const bool linear = planes.size()==1 && planes[0].width<=linearWidth_ &&
+        planes[0].height<=linearHeight_ &&
+        (planes[0].pixelFormat==pano::platforms::metal::kPixelFormatRgba8Unorm || planes[0].pixelFormat==pano::platforms::metal::kPixelFormatRg32Float);
+    if(linear)access=access|Access::hostMappable;
     // 只复用**每个平面的描述都完全一致**的空闲分配。更大的纹理不能当小纹理用——
     // 采样坐标会错。这与 `MetalResourceCache` 的规则一致，理由也一致。
     for (auto& entry : blocks_) {
         Block& block = entry.second;
-        if (block.inUse || !block.isTexture) continue;
+        if (block.inUse || !block.isTexture || (block.backingBuffer!=nullptr)!=linear) continue;
         if (block.planeCount != planes.size()) continue;
         bool samePlanes = true;
         for (std::size_t plane = 0; plane < planes.size(); ++plane) {
@@ -210,9 +215,19 @@ Result<ResourceDescriptor> MetalResourcePool::acquireTexture(
         }
         runtime_->send<void>(handle, "setUsage:", texture.usage);
         runtime_->send<void>(handle, "setStorageMode:", texture.storageMode);
-        void* object = runtime_->send<void*>(device_,
-                                            "newTextureWithDescriptor:", handle);
+        void* object=nullptr;
+        if(linear) {
+            const auto alignment=runtime_->send<std::size_t>(device_,"minimumLinearTextureAlignmentForPixelFormat:",texture.pixelFormat);
+            if(!alignment)return makeError(domain::platform,ErrorCode::unsupported,"Linear texture alignment unavailable");
+            const auto rowBytes=texture.width*(texture.pixelFormat==pano::platforms::metal::kPixelFormatRg32Float?8:4);
+            block.rowStride=(rowBytes+alignment-1)/alignment*alignment;
+            block.byteSize=block.rowStride*texture.height;
+            block.backingBuffer=runtime_->send<void*>(device_,"newBufferWithLength:options:",block.byteSize,std::size_t{0});
+            if(block.backingBuffer)object=runtime_->send<void*>(block.backingBuffer,
+                "newTextureWithDescriptor:offset:bytesPerRow:",handle,std::size_t{0},block.rowStride);
+        } else object=runtime_->send<void*>(device_,"newTextureWithDescriptor:",handle);
         if (object == nullptr) {
+            if(block.backingBuffer)runtime_->send<void>(block.backingBuffer,"release");
             // 第二个平面失败时第一个已经建出来了。不释放它就是泄漏一张
             // 全分辨率纹理，而那在逐帧的路径上会很快变成内存耗尽。
             for (void* created : block.objects) {
@@ -233,7 +248,7 @@ Result<ResourceDescriptor> MetalResourcePool::acquireTexture(
     resource.domain = kMetalDomain;
     resource.allocation = AllocationID{id};
     resource.generation = 1;
-    resource.sizeInBytes = byteSize;
+    resource.sizeInBytes = block.byteSize;
     resource.access = access;
     return resource;
 }
@@ -387,6 +402,16 @@ const MetalResourcePool::Block* MetalResourcePool::find(
     // 内容——**这正是代次机制存在的全部理由**。
     if (found->second.generation != resource.generation) return nullptr;
     return &found->second;
+}
+
+Result<MetalResourcePool::LinearImage> MetalResourcePool::linearImage(
+    const ResourceDescriptor& resource,const ImageDescriptor& descriptor) const {
+    std::lock_guard guard(mutex_);const auto* block=find(resource);
+    if(!block||!block->backingBuffer)return makeError(domain::platform,ErrorCode::unsupported,"Texture has no shared buffer backing");
+    auto format=pixelFormatFor(descriptor);if(!format)return std::move(format).error();
+    if(block->textures[0].width!=descriptor.width||block->textures[0].height!=descriptor.height||block->textures[0].pixelFormat!=format.value())
+        return makeError(domain::platform,ErrorCode::incompatibleSurface,"Linear image descriptor mismatch");
+    return LinearImage{runtime_->send<std::uint8_t*>(block->backingBuffer,"contents"),block->rowStride};
 }
 
 Result<void*> MetalResourcePool::textureFor(const ResourceDescriptor& resource,
