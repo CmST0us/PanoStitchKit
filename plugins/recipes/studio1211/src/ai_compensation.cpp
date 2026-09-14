@@ -1,6 +1,7 @@
 #include "pano/recipes/studio1211/ai_compensation.hpp"
 
 #include <algorithm>
+#include "pano/core/profile.hpp"
 #include <cmath>
 #include <string>
 #include <utility>
@@ -181,7 +182,9 @@ Result<AiCompensationFrame> AiCompensationDriver::analyze(
     edgeInput.columns = std::move(collected.value().columns);
     edgeInput.histogram = std::move(collected.value().histogram);
     edgeInput.lightInfos = std::move(collected.value().lightInfos);
+    ProfileScope edgeProfile{"compensation.edge_solve"};
     auto edge = analyzeEdgeFrame(edgeInput, edgeState_, edgeOptions_);
+    edgeProfile.finish();
     if (!edge) return std::move(edge).error();
     auto ordinary = ordinary_.advance(left, right, statistics_.get());
     if (!ordinary) return std::move(ordinary).error();

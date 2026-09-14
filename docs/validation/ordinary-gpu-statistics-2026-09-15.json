@@ -1,0 +1,397 @@
+{
+  "date": "2026-09-15",
+  "machine": "Apple M1 Max / macOS",
+  "implementation_commit": "f9aaa1f",
+  "input": "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+  "output": {
+    "width": 7680,
+    "height": 3840,
+    "frames": 600,
+    "fps": 50,
+    "codec": "HEVC Main10",
+    "pixel_format": "yuv420p10le",
+    "bitrate": 60000000
+  },
+  "runs": [
+    {
+      "tag": "stats-serial600",
+      "returncode": 0,
+      "seconds": 23.31938145798631,
+      "progress": [
+        [
+          50,
+          4.458912832895294
+        ],
+        [
+          100,
+          6.168098791968077
+        ],
+        [
+          150,
+          7.890107499901205
+        ],
+        [
+          200,
+          9.567872083047405
+        ],
+        [
+          250,
+          11.268835125025362
+        ],
+        [
+          300,
+          12.969258375000209
+        ],
+        [
+          350,
+          14.671051000012085
+        ],
+        [
+          400,
+          16.37217004201375
+        ],
+        [
+          450,
+          18.072039457969368
+        ],
+        [
+          500,
+          19.77402383298613
+        ],
+        [
+          550,
+          21.475144875003025
+        ],
+        [
+          600,
+          23.180260125081986
+        ]
+      ],
+      "steady_fps": 29.383708376961405,
+      "maximum_resident_set_size_bytes": 375013376,
+      "peak_memory_footprint_bytes": 1943455016
+    },
+    {
+      "tag": "stats-prefetch600",
+      "returncode": 0,
+      "seconds": 22.194462375016883,
+      "progress": [
+        [
+          50,
+          3.35595624987036
+        ],
+        [
+          100,
+          5.038653916912153
+        ],
+        [
+          150,
+          6.736329542007297
+        ],
+        [
+          200,
+          8.437429082812741
+        ],
+        [
+          250,
+          10.138661499833688
+        ],
+        [
+          300,
+          11.844844207866117
+        ],
+        [
+          350,
+          13.545391832944006
+        ],
+        [
+          400,
+          15.25599033292383
+        ],
+        [
+          450,
+          16.971127374796197
+        ],
+        [
+          500,
+          18.651159666944295
+        ],
+        [
+          550,
+          20.372836666880175
+        ],
+        [
+          600,
+          22.059425791958347
+        ]
+      ],
+      "steady_fps": 29.38258880283413,
+      "maximum_resident_set_size_bytes": 393216000,
+      "peak_memory_footprint_bytes": 2279343448
+    },
+    {
+      "tag": "cpu-stats600",
+      "returncode": 0,
+      "seconds": 27.139600208960474,
+      "progress": [
+        [
+          50,
+          4.3349797918926924
+        ],
+        [
+          100,
+          6.3074110839515924
+        ],
+        [
+          150,
+          8.420171208912507
+        ],
+        [
+          200,
+          10.752948666922748
+        ],
+        [
+          250,
+          12.899259458994493
+        ],
+        [
+          300,
+          14.805362208979204
+        ],
+        [
+          350,
+          16.8072316669859
+        ],
+        [
+          400,
+          18.876067833974957
+        ],
+        [
+          450,
+          20.875486999982968
+        ],
+        [
+          500,
+          22.705158999888226
+        ],
+        [
+          550,
+          24.793502792017534
+        ],
+        [
+          600,
+          27.02887437492609
+        ]
+      ],
+      "steady_fps": 24.43969195610792,
+      "maximum_resident_set_size_bytes": 389054464,
+      "peak_memory_footprint_bytes": 1322108056
+    },
+    {
+      "tag": "final600",
+      "returncode": 0,
+      "seconds": 21.97688708291389,
+      "progress": [
+        [
+          50,
+          3.1179715420585126
+        ],
+        [
+          100,
+          4.830930958036333
+        ],
+        [
+          150,
+          6.510453625116497
+        ],
+        [
+          200,
+          8.211930041899905
+        ],
+        [
+          250,
+          9.911991416942328
+        ],
+        [
+          300,
+          11.626391374971718
+        ],
+        [
+          350,
+          13.318502082955092
+        ],
+        [
+          400,
+          15.019043917069212
+        ],
+        [
+          450,
+          16.720624832902104
+        ],
+        [
+          500,
+          18.42099658306688
+        ],
+        [
+          550,
+          20.1224541249685
+        ],
+        [
+          600,
+          21.82742333295755
+        ]
+      ],
+      "steady_fps": 29.404011416525837,
+      "maximum_resident_set_size_bytes": 392265728,
+      "peak_memory_footprint_bytes": 1943274816
+    }
+  ],
+  "profile": {
+    "frames": 12,
+    "trim": "drop first 2 samples per scope; nested inclusive wall durations, not additive",
+    "median_scopes": {
+      "OQ101 decode": {
+        "n": 12,
+        "median_ms": 0.000375
+      },
+      "Metal P010 解码": {
+        "n": 12,
+        "median_ms": 1.6132084999999998
+      },
+      "OQ101 P010 → RGBA16Float": {
+        "n": 12,
+        "median_ms": 1.6761045
+      },
+      "Metal PanoRect": {
+        "n": 12,
+        "median_ms": 0.9717914999999999
+      },
+      "OQ101 PanoRect": {
+        "n": 12,
+        "median_ms": 2.4472505
+      },
+      "ordinary native import": {
+        "n": 24,
+        "median_ms": 0.856583
+      },
+      "ordinary Metal prepare": {
+        "n": 12,
+        "median_ms": 1.3474374999999998
+      },
+      "OQ101 AI 降采样": {
+        "n": 12,
+        "median_ms": 2.0567705
+      },
+      "ordinary Metal motion": {
+        "n": 24,
+        "median_ms": 0.222854
+      },
+      "OQ101 AI motion 图": {
+        "n": 12,
+        "median_ms": 0.5050414999999999
+      },
+      "coreml.inputs": {
+        "n": 12,
+        "median_ms": 0.06522900000000001
+      },
+      "coreml.prediction": {
+        "n": 12,
+        "median_ms": 3.837562
+      },
+      "coreml.outputs": {
+        "n": 12,
+        "median_ms": 0.0466875
+      },
+      "out0": {
+        "n": 12,
+        "median_ms": 3.987271
+      },
+      "OQ101 AI 重叠推理": {
+        "n": 12,
+        "median_ms": 4.265583
+      },
+      "ordinary inspection batch": {
+        "n": 12,
+        "median_ms": 1.2423745
+      },
+      "ordinary.native.flow": {
+        "n": 12,
+        "median_ms": 4.082063
+      },
+      "ordinary.native.seam": {
+        "n": 12,
+        "median_ms": 0.2425
+      },
+      "ordinary Metal warp": {
+        "n": 12,
+        "median_ms": 2.3239375
+      },
+      "compensation prepare": {
+        "n": 12,
+        "median_ms": 1.799792
+      },
+      "compensation edge statistics": {
+        "n": 12,
+        "median_ms": 0.31827099999999997
+      },
+      "compensation.edge_solve": {
+        "n": 12,
+        "median_ms": 0.5144584999999999
+      },
+      "compensation histogram": {
+        "n": 12,
+        "median_ms": 0.2856875
+      },
+      "compensation color statistics": {
+        "n": 12,
+        "median_ms": 0.247875
+      },
+      "ordinary.native.compensation_analysis": {
+        "n": 12,
+        "median_ms": 4.2239375
+      },
+      "ordinary Metal compensated blend": {
+        "n": 12,
+        "median_ms": 1.3564165
+      },
+      "ordinary.native.compose": {
+        "n": 12,
+        "median_ms": 14.9796455
+      },
+      "OQ101 AI 合成": {
+        "n": 12,
+        "median_ms": 14.9964585
+      },
+      "Metal CPST Cylinder": {
+        "n": 12,
+        "median_ms": 0.924083
+      },
+      "OQ101 Cylinder": {
+        "n": 12,
+        "median_ms": 1.1079379999999999
+      },
+      "OQ101 global rotation": {
+        "n": 12,
+        "median_ms": 0.079854
+      },
+      "Metal rotation + packing batch": {
+        "n": 12,
+        "median_ms": 2.5529585
+      },
+      "OQ101 RGBA16Float → P010": {
+        "n": 12,
+        "median_ms": 2.6195209999999998
+      },
+      "OQ101 encode": {
+        "n": 12,
+        "median_ms": 0.0002915
+      }
+    }
+  },
+  "parity": {
+    "reference_commit": "80aaef4",
+    "decoded_frames": 120,
+    "identical": true,
+    "framemd5_file_sha256": "951508215cbe313869fd96aceb2aa26362f017a314f619402322b4db7f731018"
+  }
+}

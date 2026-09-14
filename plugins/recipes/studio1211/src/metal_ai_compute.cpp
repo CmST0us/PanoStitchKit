@@ -149,12 +149,15 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
     options.materializeDiagnosticFlows = false;
     options.applyProductFilter = p.applyProductFilter;
     options.applyWrapEdgeProcess = p.applyWrapEdgeProcess;
+    ProfileScope flowProfile{"ordinary.native.flow"};
     auto flow = composeAiFlowWithThresholds(
         request.output.width, request.output.height, motion[0],
         motion[1], model, std::move(thresholds), options,
         p.useTemporal ? &temporal_ : nullptr);
+    flowProfile.finish();
     if (!flow)
       return std::move(flow).error();
+    ProfileScope seamProfile{"ordinary.native.seam"};
     auto seam = seamFinder_.compute(flow.value().firstToSecondGrid.span(),
                                     flow.value().secondToFirstGrid.span(),
                                     MaskSpan{initial.value().masks[0].data(), p.motionWidth,
@@ -168,11 +171,14 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
                                    request.output.width, request.output.height);
     if (!rows)
       return std::move(rows).error();
+    seamProfile.finish();
     auto warped = native_->warpBounds(upper, lower, flow.value());
     if (!warped)
       return std::move(warped).error();
+    ProfileScope analysisProfile{"ordinary.native.compensation_analysis"};
     auto gains =
         compensation_.analyze(warped.value().views.upper, warped.value().views.lower);
+    analysisProfile.finish();
     if (!gains)
       return std::move(gains).error();
     if (auto st = native_->blendTexture(
