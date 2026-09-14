@@ -130,9 +130,9 @@ struct MetalPost::State {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Invalid Metal post input");
       for (float v : masks[s])
-        if (!std::isfinite(v))
+        if (!std::isfinite(v) || v < -0.000001F || v > 1.000001F)
           return makeError(domain::platform, ErrorCode::invalidArgument,
-                           "Nonfinite Metal post mask");
+                           "Invalid Metal post mask range");
     }
     if (images[0].descriptor != images[1].descriptor)
       return makeError(domain::platform, ErrorCode::invalidArgument,

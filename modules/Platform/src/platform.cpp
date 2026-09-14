@@ -49,7 +49,10 @@ Status ProviderRegistry::addErased(ProviderRegistration registration) {
 
 Result<ProviderRegistry> ProviderRegistry::isolate(std::span<const std::string> ids) const {
     ProviderRegistry result=*this;
+    std::vector<std::string> visited;
     for (const auto& id:ids) {
+        if (std::find(visited.begin(),visited.end(),id)!=visited.end()) continue;
+        visited.push_back(id);
         bool found=false;
         for (auto& registration:result.registrations_) if (registration.id==id) {
             found=true;
