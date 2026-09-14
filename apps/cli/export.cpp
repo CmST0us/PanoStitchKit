@@ -63,6 +63,7 @@ struct Options {
     // **它现在不做逐列颜色补偿**，见 `assembly/high_precision.hpp` 的抬头。
     bool highPrecision = false;
     bool cpuOrdinaryImages = false;
+    bool hostOrdinaryStages = false;
     bool cpuPreparation = false;
     bool cpuModelIO = false;
     bool serialModelPreparation = false;
@@ -214,6 +215,7 @@ void usage() {
                 "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
                 "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
+                "  --host-ordinary-stages 普通AI阶段放在host（GPU图像处理对照）\n"
                 "  --cpu-ordinary-images  使用主机普通 NN 图像处理（性能对照）\n"
                 "  --cpu-preparation    使用主机高精度前处理（性能对照）\n"
                 "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
@@ -247,6 +249,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.rknnModel = next();
         } else if (argument == "--coreml-model") {
             options.coreMlModel = next();
+        } else if (argument == "--host-ordinary-stages") {
+            options.hostOrdinaryStages = true;
         } else if (argument == "--cpu-ordinary-images") {
             options.cpuOrdinaryImages = true;
         } else if (argument == "--high-precision") {
@@ -471,7 +475,7 @@ Status run(const Options& options) {
     assets.gpuCompensation = !options.cpuCompensation;
     assets.gpuOrdinaryImages = !options.cpuOrdinaryImages && !options.highPrecision;
     assets.batchMetalCommands = !options.unbatchedMetal;
-    assets.residentOrdinaryImages = options.colorAdjust && !options.cpuCompensation && !options.hostOnly;
+    assets.residentOrdinaryImages = options.colorAdjust && !options.cpuCompensation && !options.hostOnly && !options.hostOrdinaryStages;
     assets.rknnModel = options.rknnModel;
     assets.coreMlModelDirectory = options.coreMlModel;
     if (!assets.coreMlModelDirectory.empty()) {

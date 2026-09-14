@@ -4,8 +4,10 @@
 #include "pano/platforms/metal/render_pass.hpp"
 #include "pano/platforms/metal/resource_cache.hpp"
 #include "pano/recipes/studio1211/metal_compensation.hpp"
-#include <cmath>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 namespace pano::recipes::studio1211 {
@@ -121,11 +123,14 @@ Status valid(h::ImageSpan a) {
                      "Invalid ordinary Metal image");
   return success();
 }
-class Images final : public MetalAiImages, public std::enable_shared_from_this<Images> {
+class Images final : public MetalAiImages,
+                     public std::enable_shared_from_this<Images> {
   m::MetalContext ctx;
   std::shared_ptr<MetalCompensation> compensation;
   std::unique_ptr<m::MetalResourceCache> cache;
   std::mutex mutex;
+  std::array<const void *, 4> residentAddresses{};
+  bool requireSharedInputs = false;
   std::atomic<bool> warpedViewsLive{false}, importedViewsLive{false};
   using Buffer = m::MetalResourceCache::MappedBuffer;
   Result<Buffer> upload(const std::string &name, h::ImageSpan a) {
@@ -135,6 +140,12 @@ class Images final : public MetalAiImages, public std::enable_shared_from_this<I
                                     a.rowStride * a.descriptor.height))
         return Buffer{borrowed, const_cast<uint8_t *>(a.data)};
 
+    if (requireSharedInputs &&
+        std::find(residentAddresses.begin(), residentAddresses.end(), a.data) !=
+            residentAddresses.end())
+      return makeError(
+          domain::platform, ErrorCode::unsupported,
+          "Resident ordinary buffers cannot fall back to CPU copies");
     auto b = cache->buffer(name, size_t(a.descriptor.width) *
                                      a.descriptor.height * 4);
     if (!b)
@@ -146,7 +157,8 @@ class Images final : public MetalAiImages, public std::enable_shared_from_this<I
     return b;
   }
   Status dispatch(void *command, const char *name, Params p,
-                  std::span<void *const> buffers, std::span<void *const> textures = {}) {
+                  std::span<void *const> buffers,
+                  std::span<void *const> textures = {}) {
     auto pipeline = ctx.computePipeline(name);
     if (!pipeline)
       return std::move(pipeline).error();
@@ -188,100 +200,221 @@ class Images final : public MetalAiImages, public std::enable_shared_from_this<I
   }
 
 public:
-  Result<AiWarpedViews> importTextures(void* first, void* second, ImageDescriptor d) override {
-    if(!first||!second||d.width==0||d.height==0||d.width>16384||d.height>16384||
-       d.sample!=SampleType::unorm8||d.bitsPerSample!=8||!d.hasAlpha||
-       (d.channels!=ChannelOrder::rgba&&d.channels!=ChannelOrder::bgra))
-      return makeError(domain::platform,ErrorCode::invalidArgument,"Invalid native ordinary textures");
+  Result<AiWarpedViews> importTextures(void *first, void *second,
+                                       ImageDescriptor d) override {
+    if (!first || !second || d.width == 0 || d.height == 0 || d.width > 16384 ||
+        d.height > 16384 || d.sample != SampleType::unorm8 ||
+        d.bitsPerSample != 8 || !d.hasAlpha ||
+        (d.channels != ChannelOrder::rgba && d.channels != ChannelOrder::bgra))
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Invalid native ordinary textures");
     std::lock_guard lock(mutex);
-    if(importedViewsLive.load(std::memory_order_acquire))
-      return makeError(domain::platform,ErrorCode::notReady,"Native ordinary inputs still in use");
+    if (importedViewsLive.load(std::memory_order_acquire))
+      return makeError(domain::platform, ErrorCode::notReady,
+                       "Native ordinary inputs still in use");
     m::AutoreleasePool pool(ctx.runtime());
-    void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
-    void* textures[]={first,second};Buffer out[2];Params p;p.w=d.width;p.h=d.height;
-    for(unsigned eye=0;eye<2;++eye){
-      auto b=cache->buffer("native.input"+std::to_string(eye),size_t(d.width)*d.height*4);
-      if(!b)return std::move(b).error();out[eye]=b.value();
-      void* buffers[]={out[eye].buffer};void* tex[]={textures[eye]};
-      if(auto st=dispatch(command,"importTexture",p,buffers,tex);!st)return std::move(st).error();
+    void *command =
+        ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    void *textures[] = {first, second};
+    Buffer out[2];
+    Params p;
+    p.w = d.width;
+    p.h = d.height;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+      auto b = cache->buffer("native.input" + std::to_string(eye),
+                             size_t(d.width) * d.height * 4);
+      if (!b)
+        return std::move(b).error();
+      out[eye] = b.value();
+      residentAddresses[eye] = out[eye].contents;
+      void *buffers[] = {out[eye].buffer};
+      void *tex[] = {textures[eye]};
+      if (auto st = dispatch(command, "importTexture", p, buffers, tex); !st)
+        return std::move(st).error();
     }
-    if(auto st=m::commitAndWait(ctx.runtime(),command,"ordinary native import");!st)return std::move(st).error();
-    struct Owner {std::shared_ptr<Images> images;~Owner(){images->importedViewsLive.store(false,std::memory_order_release);}};
-    auto owner=std::make_shared<Owner>();owner->images=shared_from_this();importedViewsLive.store(true,std::memory_order_release);
-    d.channels=ChannelOrder::rgba;
-    return AiWarpedViews{{static_cast<const uint8_t*>(out[0].contents),size_t(d.width)*4,d},
-                        {static_cast<const uint8_t*>(out[1].contents),size_t(d.width)*4,d},owner};
+    if (auto st =
+            m::commitAndWait(ctx.runtime(), command, "ordinary native import");
+        !st)
+      return std::move(st).error();
+    struct Owner {
+      std::shared_ptr<Images> images;
+      ~Owner() {
+        images->importedViewsLive.store(false, std::memory_order_release);
+      }
+    };
+    auto owner = std::make_shared<Owner>();
+    owner->images = shared_from_this();
+    importedViewsLive.store(true, std::memory_order_release);
+    d.channels = ChannelOrder::rgba;
+    return AiWarpedViews{
+        {static_cast<const uint8_t *>(out[0].contents), size_t(d.width) * 4, d},
+        {static_cast<const uint8_t *>(out[1].contents), size_t(d.width) * 4, d},
+        owner};
   }
-  Result<h::WarpedMaskBoundaries> bounds(h::ImageSpan a,h::ImageSpan b,float threshold) override {
-    if(auto st=valid(a);!st)return std::move(st).error();if(auto st=valid(b);!st)return std::move(st).error();
-    if(a.descriptor.width!=b.descriptor.width||a.descriptor.height!=b.descriptor.height||
-       !std::isfinite(threshold)||threshold<0||threshold>1)
-      return makeError(domain::platform,ErrorCode::invalidArgument,"Invalid native bounds");
-    std::lock_guard lock(mutex);m::AutoreleasePool pool(ctx.runtime());
-    auto x=upload("bounds.a",a),y=upload("bounds.b",b);if(!x)return std::move(x).error();if(!y)return std::move(y).error();
-    auto out=cache->buffer("native.bounds",size_t(a.descriptor.width)*8);if(!out)return std::move(out).error();
-    Params p;p.w=a.descriptor.width;p.h=1;p.sh=a.descriptor.height;
+  Result<h::WarpedMaskBoundaries> bounds(h::ImageSpan a, h::ImageSpan b,
+                                         float threshold) override {
+    if (auto st = valid(a); !st)
+      return std::move(st).error();
+    if (auto st = valid(b); !st)
+      return std::move(st).error();
+    if (a.descriptor.width != b.descriptor.width ||
+        a.descriptor.height != b.descriptor.height ||
+        !std::isfinite(threshold) || threshold < 0 || threshold > 1)
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Invalid native bounds");
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    auto x = upload("bounds.a", a), y = upload("bounds.b", b);
+    if (!x)
+      return std::move(x).error();
+    if (!y)
+      return std::move(y).error();
+    auto out = cache->buffer("native.bounds", size_t(a.descriptor.width) * 8);
+    if (!out)
+      return std::move(out).error();
+    Params p;
+    p.w = a.descriptor.width;
+    p.h = 1;
+    p.sh = a.descriptor.height;
     // Integer cut-off exactly matches byte/255 < threshold on the CPU.
-    while(p.edges<256 && float(p.edges)/255.0f<threshold)++p.edges;
-    void* buffers[]={x.value().buffer,y.value().buffer,out.value().buffer};
-    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
-    if(auto st=dispatch(cmd,"columnBounds",p,buffers);!st)return std::move(st).error();
-    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary native bounds");!st)return std::move(st).error();
-    h::WarpedMaskBoundaries result;auto* values=static_cast<const int32_t*>(out.value().contents);
-    for(size_t i=0;i<p.w;++i){result.firstImageLastValidRow.push_back(values[2*i]);result.secondImageFirstValidRow.push_back(values[2*i+1]);}
+    while (p.edges < 256 && float(p.edges) / 255.0f < threshold)
+      ++p.edges;
+    void *buffers[] = {x.value().buffer, y.value().buffer, out.value().buffer};
+    void *cmd = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    if (auto st = dispatch(cmd, "columnBounds", p, buffers); !st)
+      return std::move(st).error();
+    if (auto st =
+            m::commitAndWait(ctx.runtime(), cmd, "ordinary native bounds");
+        !st)
+      return std::move(st).error();
+    h::WarpedMaskBoundaries result;
+    auto *values = static_cast<const int32_t *>(out.value().contents);
+    for (size_t i = 0; i < p.w; ++i) {
+      result.firstImageLastValidRow.push_back(values[2 * i]);
+      result.secondImageFirstValidRow.push_back(values[2 * i + 1]);
+    }
     return result;
   }
-  Result<std::vector<uint8_t>> mask(h::ImageSpan a,size_t w,size_t height) override {
-    if(auto st=valid(a);!st)return std::move(st).error();
-    if(a.descriptor.width<8||w<8||height<8||w>16384||height>16384||
-       (a.descriptor.width==w*2&&a.descriptor.height==height*2))
-      return makeError(domain::platform,ErrorCode::unsupported,"Native mask requires Carotene geometry");
-    std::lock_guard lock(mutex);m::AutoreleasePool pool(ctx.runtime());auto input=upload("mask.input",a);
-    if(!input)return std::move(input).error();auto out=cache->buffer("native.mask",w*height);if(!out)return std::move(out).error();
-    Params p;p.w=w;p.h=height;p.sw=a.descriptor.width;p.sh=a.descriptor.height;
-    p.sx=float(double(p.sw)/w);p.sy=float(double(p.sh)/height);
-    void* buffers[]={input.value().buffer,out.value().buffer};void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
-    if(auto st=dispatch(cmd,"validityMask",p,buffers);!st)return std::move(st).error();
-    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary native mask");!st)return std::move(st).error();
-    auto* bytes=static_cast<const uint8_t*>(out.value().contents);return std::vector<uint8_t>(bytes,bytes+w*height);
+  Result<std::vector<uint8_t>> mask(h::ImageSpan a, size_t w,
+                                    size_t height) override {
+    if (auto st = valid(a); !st)
+      return std::move(st).error();
+    if (a.descriptor.width < 8 || w < 8 || height < 8 || w > 16384 ||
+        height > 16384 ||
+        (a.descriptor.width == w * 2 && a.descriptor.height == height * 2))
+      return makeError(domain::platform, ErrorCode::unsupported,
+                       "Native mask requires Carotene geometry");
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    auto input = upload("mask.input", a);
+    if (!input)
+      return std::move(input).error();
+    auto out = cache->buffer("native.mask", w * height);
+    if (!out)
+      return std::move(out).error();
+    Params p;
+    p.w = w;
+    p.h = height;
+    p.sw = a.descriptor.width;
+    p.sh = a.descriptor.height;
+    p.sx = float(double(p.sw) / w);
+    p.sy = float(double(p.sh) / height);
+    void *buffers[] = {input.value().buffer, out.value().buffer};
+    void *cmd = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    if (auto st = dispatch(cmd, "validityMask", p, buffers); !st)
+      return std::move(st).error();
+    if (auto st = m::commitAndWait(ctx.runtime(), cmd, "ordinary native mask");
+        !st)
+      return std::move(st).error();
+    auto *bytes = static_cast<const uint8_t *>(out.value().contents);
+    return std::vector<uint8_t>(bytes, bytes + w * height);
   }
-  Status writeTexture(h::ImageSpan a,void* texture) override {
-    if(auto st=valid(a);!st)return st;if(!texture||a.descriptor.channels!=ChannelOrder::rgba)return makeError(domain::platform,ErrorCode::invalidArgument,"Native output requires RGBA pixels and a texture");
-    std::lock_guard lock(mutex);m::AutoreleasePool pool(ctx.runtime());auto in=upload("native.write",a);if(!in)return std::move(in).error();
-    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");Params p;p.w=a.descriptor.width;p.h=a.descriptor.height;
-    void* buffers[]={in.value().buffer};void* tex[]={texture};
-    if(auto st=dispatch(cmd,"exportTexture",p,buffers,tex);!st)return st;
-    return m::commitAndWait(ctx.runtime(),cmd,"ordinary native export");
+  Status writeTexture(h::ImageSpan a, void *texture) override {
+    if (auto st = valid(a); !st)
+      return st;
+    if (!texture || a.descriptor.channels != ChannelOrder::rgba)
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Native output requires RGBA pixels and a texture");
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    auto in = upload("native.write", a);
+    if (!in)
+      return std::move(in).error();
+    void *cmd = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    Params p;
+    p.w = a.descriptor.width;
+    p.h = a.descriptor.height;
+    void *buffers[] = {in.value().buffer};
+    void *tex[] = {texture};
+    if (auto st = dispatch(cmd, "exportTexture", p, buffers, tex); !st)
+      return st;
+    return m::commitAndWait(ctx.runtime(), cmd, "ordinary native export");
   }
-  Result<h::ImageBuffer> readSmallTexture(void* texture,ImageDescriptor d) override {
-    bool flow=d.sample==SampleType::float32&&d.channels==ChannelOrder::rg;
-    if(!texture||!d.width||!d.height||size_t(d.width)*d.height>960*96||
-       (!flow&&(d.sample!=SampleType::unorm8||d.channels!=ChannelOrder::rgba)))
-      return makeError(domain::platform,ErrorCode::invalidArgument,"Only small model grids may be read back");
-    std::lock_guard lock(mutex);m::AutoreleasePool pool(ctx.runtime());
-    auto out=cache->buffer("native.small",size_t(d.width)*d.height*(flow?8:4));if(!out)return std::move(out).error();
-    Params p;p.w=d.width;p.h=d.height;void* buffers[]={out.value().buffer};void* tex[]={texture};
-    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
-    if(auto st=dispatch(cmd,flow?"readFlowTexture":"importTexture",p,buffers,tex);!st)return std::move(st).error();
-    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary small grid readback");!st)return std::move(st).error();
-    auto result=h::ImageBuffer::allocate(d);if(!result)return std::move(result).error();
-    std::memcpy(result.value().pixels.data(),out.value().contents,result.value().pixels.size());return result;
+  Result<h::ImageBuffer> readSmallTexture(void *texture,
+                                          ImageDescriptor d) override {
+    bool flow =
+        d.sample == SampleType::float32 && d.channels == ChannelOrder::rg;
+    if (!texture || !d.width || !d.height ||
+        size_t(d.width) * d.height > 960 * 96 ||
+        (!flow &&
+         (d.sample != SampleType::unorm8 || d.channels != ChannelOrder::rgba)))
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Only small model grids may be read back");
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    auto out = cache->buffer("native.small",
+                             size_t(d.width) * d.height * (flow ? 8 : 4));
+    if (!out)
+      return std::move(out).error();
+    Params p;
+    p.w = d.width;
+    p.h = d.height;
+    void *buffers[] = {out.value().buffer};
+    void *tex[] = {texture};
+    void *cmd = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+    if (auto st = dispatch(cmd, flow ? "readFlowTexture" : "importTexture", p,
+                           buffers, tex);
+        !st)
+      return std::move(st).error();
+    if (auto st = m::commitAndWait(ctx.runtime(), cmd,
+                                   "ordinary small grid readback");
+        !st)
+      return std::move(st).error();
+    auto result = h::ImageBuffer::allocate(d);
+    if (!result)
+      return std::move(result).error();
+    std::memcpy(result.value().pixels.data(), out.value().contents,
+                result.value().pixels.size());
+    return result;
   }
-  Status blendTexture(h::ImageSpan a,h::ImageSpan b,const h::WarpedMaskBoundaries& bounds,
-      const std::vector<int32_t>& seam,const h::AiCompensation& gains,h::CompensationDevice device,void* texture) override {
-    if(!texture||a.descriptor.channels!=ChannelOrder::rgba||b.descriptor.channels!=ChannelOrder::rgba)
-      return makeError(domain::platform,ErrorCode::invalidArgument,"Native blend requires RGBA inputs and a texture");
-    return compensation->blendAndConsume(a,b,bounds,seam,gains,device,[&](m::MetalContext&,void* cmd,void* buffer){
-      Params p;p.w=a.descriptor.width;p.h=a.descriptor.height;void* buffers[]={buffer};void* textures[]={texture};
-      return dispatch(cmd,"exportTexture",p,buffers,textures);
-    });
+  Status blendTexture(h::ImageSpan a, h::ImageSpan b,
+                      const h::WarpedMaskBoundaries &bounds,
+                      const std::vector<int32_t> &seam,
+                      const h::AiCompensation &gains,
+                      h::CompensationDevice device, void *texture) override {
+    if (!texture || a.descriptor.channels != ChannelOrder::rgba ||
+        b.descriptor.channels != ChannelOrder::rgba)
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Native blend requires RGBA inputs and a texture");
+    std::lock_guard lock(mutex);
+    return compensation->blendAndConsume(
+        a, b, bounds, seam, gains, device,
+        [&](m::MetalContext &, void *cmd, void *buffer) {
+          Params p;
+          p.w = a.descriptor.width;
+          p.h = a.descriptor.height;
+          void *buffers[] = {buffer};
+          void *textures[] = {texture};
+          return dispatch(cmd, "exportTexture", p, buffers, textures);
+        });
   }
-  Status initialize() {
+  Status initialize(bool strict = false) {
+    requireSharedInputs = strict;
     if (auto s = ctx.initialize(source, false); !s)
       return s;
     cache =
         std::make_unique<m::MetalResourceCache>(ctx.runtime(), ctx.device());
-    auto c = MetalCompensation::create();
+    auto c = MetalCompensation::create(strict);
     if (!c)
       return std::move(c).error();
     compensation = std::move(c).value();
@@ -317,19 +450,23 @@ public:
       auto in = upload(prefix + ".input", inputs[eye]);
       if (!in)
         return std::move(in).error();
-      auto converted = cache->buffer(prefix + ".rgba", size_t(w) * height * 4);
-      if (!converted)
-        return std::move(converted).error();
-      Params p;
-      p.w = w;
-      p.h = height;
-      p.red = a.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
-      p.eye = eye;
-      p.edges = edges;
-      void *buffers[] = {in.value().buffer, converted.value().buffer};
-      if (auto s = dispatch(command, "convert", p, buffers); !s)
-        return std::move(s).error();
-      Buffer level = converted.value();
+      Buffer level = in.value();
+      if (edges || a.descriptor.channels == ChannelOrder::bgra) {
+        auto converted =
+            cache->buffer(prefix + ".rgba", size_t(w) * height * 4);
+        if (!converted)
+          return std::move(converted).error();
+        Params p;
+        p.w = w;
+        p.h = height;
+        p.red = a.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
+        p.eye = eye;
+        p.edges = edges;
+        void *buffers[] = {in.value().buffer, converted.value().buffer};
+        if (auto st = dispatch(command, "convert", p, buffers); !st)
+          return std::move(st).error();
+        level = converted.value();
+      }
       if (double(height) / 96.0 > 4.0) {
         unsigned index = 0;
         do {
@@ -397,26 +534,39 @@ public:
     d.validRegion = {};
     return read(out.value(), d);
   }
-  Result<FlowWarpedPair> warp(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f) override {
-    auto v=warpViews(a,b,f);if(!v)return std::move(v).error();
-    auto x=h::ImageBuffer::allocate(a.descriptor),y=h::ImageBuffer::allocate(b.descriptor);
-    if(!x)return std::move(x).error();if(!y)return std::move(y).error();
-    for(size_t row=0;row<a.descriptor.height;row++) {
-      std::memcpy(x.value().row(row),v.value().upper.row(row),a.descriptor.width*4);
-      std::memcpy(y.value().row(row),v.value().lower.row(row),b.descriptor.width*4);
+  Result<FlowWarpedPair> warp(h::ImageSpan a, h::ImageSpan b,
+                              const AiFlowResult &f) override {
+    auto v = warpViews(a, b, f);
+    if (!v)
+      return std::move(v).error();
+    auto x = h::ImageBuffer::allocate(a.descriptor),
+         y = h::ImageBuffer::allocate(b.descriptor);
+    if (!x)
+      return std::move(x).error();
+    if (!y)
+      return std::move(y).error();
+    for (size_t row = 0; row < a.descriptor.height; row++) {
+      std::memcpy(x.value().row(row), v.value().upper.row(row),
+                  a.descriptor.width * 4);
+      std::memcpy(y.value().row(row), v.value().lower.row(row),
+                  b.descriptor.width * 4);
     }
-    return FlowWarpedPair{std::move(x).value(),std::move(y).value()};
+    return FlowWarpedPair{std::move(x).value(), std::move(y).value()};
   }
   Result<AiWarpedViews> warpViews(h::ImageSpan a, h::ImageSpan b,
-                              const AiFlowResult &f) override {
+                                  const AiFlowResult &f) override {
     if (auto s = valid(a); !s)
       return std::move(s).error();
     if (auto s = valid(b); !s)
       return std::move(s).error();
     // Rare explicit alpha-filter and legacy full-grid cases keep their
     // reference path.
-    if (f.filteredVerticalAlphaEdges || f.alignmentGrid.values.empty())
+    if (f.filteredVerticalAlphaEdges || f.alignmentGrid.values.empty()) {
+      if (requireSharedInputs)
+        return makeError(domain::platform, ErrorCode::unsupported,
+                         "Resident warp cannot use the CPU reference fallback");
       return ownedAiWarpedViews(warpAiFlowAlignedPair(a, b, f));
+    }
     auto grid = f.alignmentGrid.span();
     if (auto s = grid.validate(); !s)
       return std::move(s).error();
@@ -440,8 +590,9 @@ public:
           return makeError(domain::platform, ErrorCode::invalidArgument,
                            "Invalid flow value");
     std::lock_guard lock(mutex);
-    if(warpedViewsLive.load(std::memory_order_acquire))
-      return makeError(domain::platform,ErrorCode::notReady,"Previous ordinary warp views are still in use");
+    if (warpedViewsLive.load(std::memory_order_acquire))
+      return makeError(domain::platform, ErrorCode::notReady,
+                       "Previous ordinary warp views are still in use");
     m::AutoreleasePool pool(ctx.runtime());
     auto flow = cache->buffer("warp.flow", grid.width * grid.height * 8);
     if (!flow)
@@ -470,6 +621,7 @@ public:
       if (!out)
         return std::move(out).error();
       results[eye] = out.value();
+      residentAddresses[2 + eye] = out.value().contents;
       Params p;
       p.w = a.descriptor.width;
       p.h = a.descriptor.height;
@@ -489,20 +641,26 @@ public:
       return std::move(s).error();
     struct Owner {
       std::shared_ptr<Images> images;
-      ~Owner(){images->warpedViewsLive.store(false,std::memory_order_release);}
+      ~Owner() {
+        images->warpedViewsLive.store(false, std::memory_order_release);
+      }
     };
-    auto owner=std::make_shared<Owner>();
-    owner->images=shared_from_this();
-    warpedViewsLive.store(true,std::memory_order_release);
+    auto owner = std::make_shared<Owner>();
+    owner->images = shared_from_this();
+    warpedViewsLive.store(true, std::memory_order_release);
     return AiWarpedViews{
-      h::ImageSpan{static_cast<const uint8_t*>(results[0].contents),size_t(a.descriptor.width)*4,a.descriptor},
-      h::ImageSpan{static_cast<const uint8_t*>(results[1].contents),size_t(b.descriptor.width)*4,b.descriptor},owner};
-
+        h::ImageSpan{static_cast<const uint8_t *>(results[0].contents),
+                     size_t(a.descriptor.width) * 4, a.descriptor},
+        h::ImageSpan{static_cast<const uint8_t *>(results[1].contents),
+                     size_t(b.descriptor.width) * 4, b.descriptor},
+        owner};
   }
 };
 } // namespace
 Result<std::shared_ptr<MetalAiImages>> makeResidentMetalAiImages() {
-  auto x=std::make_shared<Images>();if(auto st=x->initialize();!st)return std::move(st).error();
+  auto x = std::make_shared<Images>();
+  if (auto st = x->initialize(true); !st)
+    return std::move(st).error();
   return std::shared_ptr<MetalAiImages>(std::move(x));
 }
 Result<std::shared_ptr<AiImageProcessing>> makeMetalAiImages() {
