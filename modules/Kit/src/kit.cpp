@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <sstream>
 #include <chrono>
 #include <condition_variable>
@@ -21,7 +22,11 @@ struct PanoramaSession::DecodePipeline {
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<Packet> packets;
-    std::deque<FrameSet> frames;
+    struct PreparedFrame {
+        FrameSet frames;
+        std::unique_ptr<PreparedExecution> execution;
+    };
+    std::deque<PreparedFrame> frames;
     std::size_t bytes = 0;
     bool closing = false, stopped = false, done = false;
     std::optional<Error> failure;
@@ -55,15 +60,24 @@ struct PanoramaSession::DecodePipeline {
         changed.notify_all();
         return success();
     }
-    Status publish(FrameSet frame) {
+    Status publish(FrameSet frame, PanoramaSession& session) {
         std::unique_lock lock(mutex);
-        changed.wait(lock, [&] { return stopped || frames.size() < maxFrames; });
+        const auto limit=session.prefetchExecutor_ ? 1U : maxFrames;
+        changed.wait(lock, [&] { return stopped || frames.size() < limit; });
         if (stopped) return makeError(domain::kit, ErrorCode::cancelled, "解码流水线已取消");
-        frames.push_back(std::move(frame));
+        lock.unlock();
+        std::unique_ptr<PreparedExecution> execution;
+        if (session.prefetchExecutor_) {
+            auto result=session.prefetchExecutor_->prepareUntil(frame,*session.prefetchIndex_);
+            if (!result) return result.error(); execution=std::move(result).value();
+        }
+        lock.lock();
+        if (stopped) return makeError(domain::kit,ErrorCode::cancelled,"Preparation cancelled");
+        frames.push_back(PreparedFrame{std::move(frame),std::move(execution)});
         changed.notify_all();
         return success();
     }
-    Result<std::optional<FrameSet>> take() {
+    Result<std::optional<PreparedFrame>> take() {
         std::unique_lock lock(mutex);
         // Bounded wait avoids spinning through the transport's stall budget while
         // VT is working. Before EOF, never wait indefinitely for another eye.
@@ -72,11 +86,11 @@ struct PanoramaSession::DecodePipeline {
                               [&] { return stopped || done || failure || !frames.empty(); });
         if (failure) return *failure;
         if (stopped) return makeError(domain::kit, ErrorCode::cancelled, "解码流水线已取消");
-        if (frames.empty()) return std::optional<FrameSet>{};
-        FrameSet frame = std::move(frames.front());
+        if (frames.empty()) return std::optional<PreparedFrame>{};
+        PreparedFrame frame = std::move(frames.front());
         frames.pop_front();
         changed.notify_all();
-        return std::optional<FrameSet>{std::move(frame)};
+        return std::optional<PreparedFrame>{std::move(frame)};
     }
     void close() {
         std::lock_guard lock(mutex);
@@ -138,6 +152,30 @@ struct PanoramaSession::DecodePipeline {
 PanoramaSession::~PanoramaSession() {
     // Join before any member used by the worker is destroyed.
     if (pipeline_) pipeline_->stop();
+}
+
+Status PanoramaSession::enableInferencePrefetch() {
+    if (pipeline_ || prefetchExecutor_ || inputStarted_ || !decodes_ || decoders_.empty())
+        return makeError(domain::kit,ErrorCode::invalidArgument,"Enable preparation after binding/opening codecs and before decode pipeline");
+    std::vector<std::string> isolate;
+    for (std::size_t index=0;index<plan_.stages().size();++index) {
+        const auto& stage=plan_.stages()[index];
+        if (stage.capability==capabilities::videoDecoding) continue;
+        if (stage.capability==capabilities::inferenceProviding) {
+            auto provider=registry_.acquireNamed<InferenceProviding>(stage.provider);
+            if (!provider) return provider.error();
+            if (!stage.inferenceProbe || !provider.value()->supportsPreparation(*stage.inferenceProbe))
+                return makeError(domain::kit,ErrorCode::unsupported,"First inference does not support isolated preparation");
+            auto registry=registry_.isolate(isolate); if (!registry) return registry.error();
+            prefetchRegistry_=std::make_unique<ProviderRegistry>(std::move(registry).value());
+            prefetchExecutor_=executor_.withRegistry(*prefetchRegistry_); prefetchIndex_=index;
+            return success();
+        }
+        if (stage.capability!=capabilities::computeProviding)
+            return makeError(domain::kit,ErrorCode::unsupported,"Preparation prefix must contain only isolated compute stages");
+        if (std::find(isolate.begin(),isolate.end(),stage.provider)==isolate.end()) isolate.push_back(stage.provider);
+    }
+    return makeError(domain::kit,ErrorCode::unsupported,"No preparable inference stage");
 }
 
 Status PanoramaSession::enableDecodePipeline() {
@@ -416,6 +454,7 @@ Status PanoramaSession::pumpDecoder(CameraID camera) {
 
 Status PanoramaSession::bindStage(StageID stage,
                                   std::shared_ptr<StageBinding> binding) {
+    if (prefetchExecutor_ || pipeline_) return makeError(domain::kit,ErrorCode::notReady,"Cannot rebind a running/prepared pipeline");
     return executor_.bindStage(stage, std::move(binding));
 }
 
@@ -477,7 +516,7 @@ Status PanoramaSession::acceptObservation(CameraObservation observation) {
         if (!joined.value()) break;
         FrameSet frames = std::move(*joined.value());
         if (pipeline_) {
-            if (auto status = pipeline_->publish(std::move(frames)); !status) return status;
+            if (auto status = pipeline_->publish(std::move(frames),*this); !status) return status;
             continue;
         }
         Status validated = coordinator_.accept(frames);
@@ -512,8 +551,9 @@ Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
         auto next = pipeline_->take();
         if (!next) return std::move(next).error();
         if (next.value()) {
-            if (auto status = coordinator_.accept(*next.value()); !status) return std::move(status).error();
-            ready_.push_back(std::move(*next.value()));
+            if (auto status = coordinator_.accept(next.value()->frames); !status) return std::move(status).error();
+            readyPreparation_=std::move(next.value()->execution);
+            ready_.push_back(std::move(next.value()->frames));
         }
     }
     if (ready_.empty()) return std::optional<FrameResult>{};
@@ -527,8 +567,10 @@ Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
     // 然后把那张**未初始化**的面当作结果返回。会话的全部测试都过，因为它们
     // 断言的是状态机——accept / commit / drain 的顺序、credit、终态不可复用。
     // 那些都是真的，只是没有一条问过"结果里有没有东西"。
-    auto outputs = executor_.run(frames);
+    auto outputs = readyPreparation_ ? executor_.resume(frames,std::move(readyPreparation_))
+                                     : executor_.run(frames);
     if (!outputs) {
+        if (pipeline_) pipeline_->stop();
         Status failed = coordinator_.fail(frames.id(), outputs.error());
         (void)failed;
         return std::move(outputs).error();
@@ -664,6 +706,7 @@ Status PanoramaSession::cancel() {
     Status drained = services_.drainAll();
     if (!drained) return drained;
     ready_.clear();
+    readyPreparation_.reset();
     return coordinator_.finishCancel();
 }
 

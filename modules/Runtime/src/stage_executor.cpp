@@ -80,7 +80,7 @@ Result<DomainTransfer*> StageExecutor::transfer() {
 }
 
 std::uint64_t StageExecutor::transferredBytes() const noexcept {
-    return transfer_ ? transfer_->movedBytes() : 0U;
+    return preparedTransferBytes_ + (transfer_ ? transfer_->movedBytes() : 0U);
 }
 
 // 这两个域之间是不是原生共享。**判据取自计划**，不在这里第二次问协商方。
@@ -111,8 +111,35 @@ bool StageExecutor::nativelyShared(ResourceDomainID source,
     return false;
 }
 
-Result<std::vector<ImageSurface>> StageExecutor::run(
-    const FrameSet& frames) {
+std::unique_ptr<StageExecutor> StageExecutor::withRegistry(const ProviderRegistry& registry) const {
+    auto result=std::make_unique<StageExecutor>(*plan_,registry,services_);
+    result->bindings_=bindings_; return result;
+}
+Result<std::unique_ptr<PreparedExecution>> StageExecutor::prepareUntil(
+    const FrameSet& frames,std::size_t inferenceIndex) {
+    if (inferenceIndex>=plan_->stages().size() || !plan_->stages()[inferenceIndex].inferenceProbe)
+        return makeError(domain::runtime,ErrorCode::invalidArgument,"Invalid preparation boundary");
+    auto prepared=std::make_unique<PreparedExecution>(); prepared->plan=plan_; prepared->frame=frames.id();
+    const auto before=transferredBytes();
+    auto result=runRange(frames,*prepared,inferenceIndex); if (!result) return result.error();
+    prepared->transferredBytes=transferredBytes()-before;
+    prepared->prefixTimings=timings_;
+    if (!prepared->prefixTimings.empty()) prepared->prefixTimings.back().name += " (prepare)";
+    return prepared;
+}
+Result<std::vector<ImageSurface>> StageExecutor::resume(const FrameSet& frames,
+    std::unique_ptr<PreparedExecution> prepared) {
+    if (!prepared || prepared->plan!=plan_ || prepared->frame!=frames.id() || !prepared->preparation)
+        return makeError(domain::runtime,ErrorCode::invalidArgument,"Invalid execution continuation");
+    dispatches_+=prepared->dispatched; preparedTransferBytes_+=prepared->transferredBytes;
+    return runRange(frames,*prepared,std::nullopt);
+}
+Result<std::vector<ImageSurface>> StageExecutor::run(const FrameSet& frames) {
+    PreparedExecution execution; execution.plan=plan_; execution.frame=frames.id();
+    return runRange(frames,execution,std::nullopt);
+}
+Result<std::vector<ImageSurface>> StageExecutor::runRange(
+    const FrameSet& frames,PreparedExecution& execution,std::optional<std::size_t> prepareAt) {
     if (services_.empty()) {
         return makeError(domain::runtime, ErrorCode::notReady,
                          "没有登记任何设备的资源服务，输出面无从分配");
@@ -130,15 +157,15 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
 
     // 每一次 run 从空开始。留着上一帧的耗时会让"这一帧只跑了两步"看起来像
     // 跑满了六步。
-    timings_.clear();
+    timings_=std::move(execution.prefixTimings);
     // 这一次 run 里派发了几步。`dispatches_` 是累计的（用例比的是增量），
     // 而下面那条不变量要比的是**这一次**。
-    std::size_t dispatchedThisRun = 0;
+    std::size_t dispatchedThisRun = execution.dispatched;
     // 最后一个**由本执行器跑过**的 stage 在计划里的下标。下面那段收尾要用它找
     // "接下来是谁"。
     std::optional<std::size_t> lastExecuted;
-    StageOutputs produced;
-    for (std::size_t stageIndex = 0; stageIndex < plan_->stages().size();
+    StageOutputs& produced = execution.produced;
+    for (std::size_t stageIndex = execution.next; stageIndex < plan_->stages().size();
          ++stageIndex) {
         const PlannedStage& stage = plan_->stages()[stageIndex];
         ProfileScope stageProfile(stage.name);
@@ -201,7 +228,9 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                 .with("stage", stage.name);
         }
 
-        auto inputs = found->second->bind(frames, produced);
+        auto inputs = execution.inputs ? Result<StageInputs>(std::move(*execution.inputs))
+                                       : found->second->bind(frames, produced);
+        execution.inputs.reset();
         if (!inputs) return std::move(inputs).error();
 
         // ---- 把不在这一步域上的输入搬过来 ----
@@ -247,6 +276,20 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                 return std::move(moved).error().with("stage", stage.name);
             }
             buffer = std::move(moved).value();
+        }
+
+        if (prepareAt && stageIndex == *prepareAt) {
+            auto provider=registry_->acquireNamed<InferenceProviding>(stage.provider);
+            if (!provider) return provider.error();
+            if (!stage.inferenceProbe || !inputs.value().buffers.empty() || !inputs.value().parameters.empty() ||
+                !provider.value()->supportsPreparation(*stage.inferenceProbe))
+                return makeError(domain::runtime,ErrorCode::unsupported,"Provider cannot prepare this stage");
+            auto prepared=provider.value()->prepare(*stage.inferenceProbe,inputs.value().images);
+            if (!prepared) return prepared.error();
+            execution.preparation=std::move(prepared).value();
+            execution.inputs=std::move(inputs).value(); execution.next=stageIndex;
+            execution.dispatched=dispatchedThisRun;
+            return std::vector<ImageSurface>{};
         }
 
         // 输出从设备预算里取。取不到是预算问题，如实报告而不是绕过预算。
@@ -314,9 +357,9 @@ Result<std::vector<ImageSurface>> StageExecutor::run(
                     .with("stage", stage.name)
                     .with("provider", stage.provider);
             }
-            auto result = provider.value()->submit(
+            auto result = provider.value()->submitPrepared(
                 request, inputs.value().images,
-                std::span<WritableLease>{targets});
+                std::span<WritableLease>{targets},std::move(execution.preparation));
             if (!result) return std::move(result).error();
             leases = std::move(result).value();
         } else {

@@ -79,6 +79,13 @@ public:
                                             std::span<const ImageSurface> inputs,
                                             std::span<WritableLease> outputs) override;
 
+  bool supportsPreparation(const InferenceRequest&) const override;
+  Result<std::unique_ptr<InferencePreparation>> prepare(
+      const InferenceRequest&, std::span<const ImageSurface>) override;
+  Result<std::vector<ResourceLease>> submitPrepared(const InferenceRequest&,
+      std::span<const ImageSurface>, std::span<WritableLease>,
+      std::unique_ptr<InferencePreparation>) override;
+
   // 已经提交成功的帧数。只在 `blend` 成功之后增长。
   std::uint64_t frameCount() const noexcept;
   // 有没有一个等着 `blend` 的待定帧。

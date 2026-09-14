@@ -65,6 +65,7 @@ struct Options {
     bool cpuModelIO = false;
     bool serialModelPreparation = false;
     bool nativeMetalPost = false;
+    bool inferencePrefetch = false;
     bool flowComputeSpecified = false;
     platforms::apple::CoreMlComputeUnits flowUnits = platforms::apple::CoreMlComputeUnits::all;
     bool unbatchedMetal = false;
@@ -202,6 +203,7 @@ void usage() {
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
+                "  --inference-prefetch    实验性跨帧预处理与 Backbone 流水线\n"
                 "  --native-metal-post     实验性 Metal Warp/Blend（存在数值差异）\n"
                 "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
                 "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
@@ -264,6 +266,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.dumpDirectory = next();
         } else if (argument == "--unbatched-metal") {
             options.unbatchedMetal = true;
+        } else if (argument == "--inference-prefetch") {
+            options.inferencePrefetch = true;
         } else if (argument == "--native-metal-post") {
             options.nativeMetalPost = true;
         } else if (argument == "--serial-model-preparation") {
@@ -302,6 +306,10 @@ Result<Options> parseOptions(int argc, char** argv) {
             positional.push_back(argument);
         }
     }
+    if ((options.nativeMetalPost || options.inferencePrefetch) && !options.highPrecision)
+        return makeError(domain::kit,ErrorCode::invalidArgument,"Experimental inference options require --high-precision");
+    if (options.inferencePrefetch && options.serial)
+        return makeError(domain::kit,ErrorCode::invalidArgument,"--inference-prefetch requires the decode pipeline");
     if (options.flowComputeSpecified && !options.highPrecision) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "--flow-compute 需要 --high-precision");
@@ -798,6 +806,8 @@ Status run(const Options& options) {
     // Enable on the verified native Apple path; other backends retain their
     // existing thread-affinity and scheduling behavior.
     if (!options.serial && graphOptions.decodeDomain == ResourceDomainID{"metal"}) {
+        if (options.inferencePrefetch)
+            if (auto status = session.value()->enableInferencePrefetch(); !status) return status;
         if (auto status = session.value()->enableDecodePipeline(); !status) return status;
     }
 

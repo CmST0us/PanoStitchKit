@@ -63,12 +63,19 @@ public:
     // 上一个跑完的 stage 的输出。第一个 stage 拿到空跨度。
     std::span<const ImageSurface> previous() const;
 
+    // Frame-owned recipe data, pinned with the continuation across pipeline stages.
+    std::shared_ptr<const void> attachment(const void* key) const {
+        auto it=attachments_.find(key); return it==attachments_.end()?nullptr:it->second;
+    }
+    void attach(const void* key,std::shared_ptr<const void> value) const { attachments_[key]=std::move(value); }
+
     // 执行器用。配方侧只读。
     void record(StageID stage, std::vector<ImageSurface> produced);
 
 private:
     std::unordered_map<std::uint64_t, std::vector<ImageSurface>> byStage_;
     std::vector<ImageSurface> previous_;
+    mutable std::unordered_map<const void*,std::shared_ptr<const void>> attachments_;
 };
 
 // 配方为一个 stage 提供的每帧绑定。
@@ -116,6 +123,17 @@ struct StageTiming {
 // 目前执行 `computeProviding` 与 `imageProcessing` 两种 stage。推理与编解码
 // 各有自己的输入形状，逐个接入而不是先摆一个空壳——**声明了却没有实现的能力
 // 会被误当成"能用"**，这个项目已经在能力标识上栽过一次。
+// Move-only continuation pins prefix surfaces and single-use inference preparation.
+struct PreparedExecution {
+    const ExecutionPlan* plan = nullptr;
+    FrameID frame;
+    StageOutputs produced;
+    std::size_t next = 0, dispatched = 0;
+    std::uint64_t transferredBytes = 0;
+    std::vector<StageTiming> prefixTimings;
+    std::optional<StageInputs> inputs;
+    std::unique_ptr<InferencePreparation> preparation;
+};
 class StageExecutor {
 public:
     // 每台设备一份资源服务。
@@ -140,6 +158,12 @@ public:
 
     // 跑完整条链，返回最后一个 stage 的全部输出面。
     Result<std::vector<ImageSurface>> run(const FrameSet& frames);
+
+    Result<std::unique_ptr<PreparedExecution>> prepareUntil(
+        const FrameSet& frames, std::size_t inferenceIndex);
+    Result<std::vector<ImageSurface>> resume(const FrameSet& frames,
+        std::unique_ptr<PreparedExecution> prepared);
+    std::unique_ptr<StageExecutor> withRegistry(const ProviderRegistry& registry) const;
 
     // 实际派发了多少次，**累计**。
     //
@@ -171,6 +195,8 @@ public:
     std::uint64_t transferredBytes() const noexcept;
 
 private:
+    Result<std::vector<ImageSurface>> runRange(const FrameSet&, PreparedExecution&,
+                                              std::optional<std::size_t> prepareAt);
     // 跨域搬运。按需建（第一次遇到不同域的输入时），因为单域的计划一次都不需要。
     Result<DomainTransfer*> transfer();
     // 这两个域之间是不是原生共享（判据取自计划）。见实现处的注释。
@@ -183,6 +209,7 @@ private:
     std::unordered_map<std::uint64_t, std::shared_ptr<StageBinding>> bindings_;
     std::vector<StageTiming> timings_;
     std::size_t dispatches_ = 0;
+    std::uint64_t preparedTransferBytes_ = 0;
 };
 
 }  // namespace pano

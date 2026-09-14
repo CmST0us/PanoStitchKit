@@ -88,6 +88,17 @@ struct HighPrecisionInference::State {
     std::unique_ptr<PostModels> post;
     std::unique_ptr<MetalPost> nativePost;
     std::unique_ptr<MetalPrepare> prepare;
+    std::string modelRoot;
+    CoreMlComputeUnits cnnUnits;
+    // Producer-only objects are initialized lazily by the serial prepare caller.
+    std::unique_ptr<MetalPrepare> prefetchPrepare;
+    std::unique_ptr<BackboneModel> prefetchBackbone;
+    struct Prepared : InferencePreparation {
+        const State* owner = nullptr;
+        std::array<ImageSurface, 2> sources;
+        std::array<PreparedImage, 2> images;
+        Features features;
+    };
     bool metalPreparation = false, metalTensorIO = false;
     bool overlapModelPreparation = true;
 
@@ -135,6 +146,8 @@ HighPrecisionInference::create(const std::string &modelRoot, std::size_t width, 
                          "HighPrecision 只有三套 PostProcesser 包的几何");
     }
     auto state = std::make_unique<State>();
+    state->modelRoot = modelRoot;
+    state->cnnUnits = cnnUnits;
     state->access = std::move(access);
     state->domain = domain;
     state->metalPreparation = metalPreparation;
@@ -185,9 +198,56 @@ bool HighPrecisionInference::supports(const InferenceRequest& request) const {
     return false;
 }
 
+bool HighPrecisionInference::supportsPreparation(const InferenceRequest& request) const {
+    return supports(request) && request.model == kWarpModel;
+}
+Result<std::unique_ptr<InferencePreparation>> HighPrecisionInference::prepare(
+    const InferenceRequest& request, std::span<const ImageSurface> inputs) {
+    if (!supportsPreparation(request) || inputs.size()!=2)
+        return makeError(domain::contracts,ErrorCode::invalidArgument,"Invalid preparation request");
+    if (!state_->prefetchBackbone) {
+        auto model=BackboneModel::open(state_->modelRoot,state_->cnnUnits);
+        if (!model) return model.error();
+        state_->prefetchBackbone=std::move(model).value();
+    }
+    if (state_->metalPreparation && !state_->prefetchPrepare) {
+        auto p=MetalPrepare::create(); if (!p) return p.error();
+        state_->prefetchPrepare=std::move(p).value();
+    }
+    auto result=std::make_unique<State::Prepared>(); result->owner=state_.get();
+    for (unsigned i=0;i<2;++i) {
+        if (!inputs[i].valid() || inputs[i].domain()!=state_->domain || inputs[i].descriptor()!=request.input)
+            return makeError(domain::contracts,ErrorCode::invalidArgument,"Invalid preparation image");
+        if (auto status=inputs[i].ready().wait();!status) return status.error();
+        auto view=state_->access->mapRead(inputs[i]); if (!view) return view.error();
+        auto plane=view.value()->plane(0); if (!plane) return plane.error();
+        ImageSpan image{plane.value().data,plane.value().rowStride,inputs[i].descriptor()};
+        auto p=state_->metalPreparation?state_->prefetchPrepare->prepare(image):prepareImage(image);
+        if (!p) return p.error();
+        result->images[i]=std::move(p).value(); result->sources[i]=inputs[i];
+    }
+    auto features=state_->prefetchBackbone->predict(result->images[0].color,result->images[1].color);
+    if (!features) return features.error(); result->features=std::move(features).value();
+    return std::unique_ptr<InferencePreparation>(std::move(result));
+}
 Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
     const InferenceRequest& request, std::span<const ImageSurface> inputs,
     std::span<WritableLease> outputs) {
+    return submitPrepared(request,inputs,outputs,{});
+}
+Result<std::vector<ResourceLease>> HighPrecisionInference::submitPrepared(
+    const InferenceRequest& request, std::span<const ImageSurface> inputs,
+    std::span<WritableLease> outputs, std::unique_ptr<InferencePreparation> preparation) {
+    auto* prefetched = dynamic_cast<State::Prepared*>(preparation.get());
+    if (preparation && (!prefetched || prefetched->owner!=state_.get() || request.model!=kWarpModel || inputs.size()!=2))
+        return makeError(domain::contracts,ErrorCode::invalidArgument,"Foreign preparation");
+    if (prefetched) for(unsigned i=0;i<2;++i) {
+        const auto& a=prefetched->sources[i].lease().descriptor();
+        const auto& b=inputs[i].lease().descriptor();
+        if (a.domain!=b.domain || a.allocation!=b.allocation || a.generation!=b.generation ||
+            prefetched->sources[i].descriptor()!=inputs[i].descriptor())
+            return makeError(domain::contracts,ErrorCode::invalidArgument,"Preparation belongs to different inputs");
+    }
     if (!supports(request)) {
         return makeError(domain::contracts, ErrorCode::unsupported,
                          "HighPrecision 不支持这次请求：" + request.model);
@@ -245,18 +305,20 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submit(
             return makeError(domain::contracts, ErrorCode::notReady,
                              "上一帧的 blend 还没做；先 blend 或 resetHistory");
         }
-        PreparedImage prepared[2];
-        for (unsigned slot = 0; slot < 2U; ++slot) {
-            auto result = state_->metalPreparation ? state_->prepare->prepare(eyes[slot])
-                                                   : prepareImage(eyes[slot]);
-            if (!result) return std::move(result).error();
-            prepared[slot] = std::move(result).value();
+        std::array<PreparedImage,2> prepared;
+        Features featureValues;
+        if (prefetched) {
+            prepared=std::move(prefetched->images);
+            featureValues=std::move(prefetched->features);
+        } else {
+            for (unsigned slot=0;slot<2;++slot) {
+                auto result=state_->metalPreparation?state_->prepare->prepare(eyes[slot]):prepareImage(eyes[slot]);
+                if (!result) return result.error(); prepared[slot]=std::move(result).value();
+            }
+            auto features=state_->backbone->predict(prepared[0].color,prepared[1].color);
+            if (!features) return features.error(); featureValues=std::move(features).value();
         }
-        auto features =
-            state_->backbone->predict(prepared[0].color, prepared[1].color);
-        if (!features) return std::move(features).error();
-
-        auto flowInputs = state_->history.prepare(std::move(features).value());
+        auto flowInputs = state_->history.prepare(std::move(featureValues));
         if (!flowInputs) return std::move(flowInputs).error();
         struct HistoryGuard {
             FlowHistory& history;

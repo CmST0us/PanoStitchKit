@@ -1,3 +1,4 @@
+#include <atomic>
 // 端到端最小闭环。
 //
 // 这是新架构第一次把各层串起来跑：Context 编译计划 → PreparedComposition
@@ -842,6 +843,58 @@ void testBoundedDecodePipeline() {
     }
 }
 
+void testInferencePrefetchLifecycle() {
+    struct Token : InferencePreparation {
+        std::atomic<int>* live;
+        explicit Token(std::atomic<int>* n):live(n){++*live;}
+        ~Token(){--*live;}
+    };
+    struct Model : InferenceProviding {
+        std::atomic<int> live{0}; bool fail=false;
+        bool supports(const InferenceRequest&) const override {return true;}
+        bool supportsPreparation(const InferenceRequest&) const override {return true;}
+        Result<std::unique_ptr<InferencePreparation>> prepare(const InferenceRequest&,std::span<const ImageSurface>) override {
+            if(fail)return makeError(domain::kit,ErrorCode::ioError,"injected prepare failure");
+            return std::unique_ptr<InferencePreparation>(new Token(&live));
+        }
+        Result<std::vector<ResourceLease>> submit(const InferenceRequest&,std::span<const ImageSurface>,std::span<WritableLease>) override {
+            return makeError(domain::kit,ErrorCode::internalError,"preparation bypassed");
+        }
+        Result<std::vector<ResourceLease>> submitPrepared(const InferenceRequest&,std::span<const ImageSurface>,std::span<WritableLease> outputs,std::unique_ptr<InferencePreparation> token) override {
+            if(!dynamic_cast<Token*>(token.get()))return makeError(domain::kit,ErrorCode::invalidArgument,"missing token");
+            std::vector<ResourceLease> result;
+            for(auto& output:outputs){auto lease=std::move(output).publish(immediateCompletion());if(!lease)return lease.error();result.push_back(std::move(lease).value());}return result;
+        }
+    };
+    for(int scenario=0;scenario<4;++scenario) {
+        Fixture fixture;auto control=std::make_shared<DecoderControl>();fixture.decoderFactory->control=control;
+        auto model=std::make_shared<Model>();model->fail=scenario==2;
+        CHECK(fixture.registry.add<InferenceProviding>("prefetch.model",kDevice,model));
+        auto graph=makeGraph();auto& inference=graph.stages.front();inference.stage=StageID{2};
+        inference.capability=capabilities::inferenceProviding;inference.imageProbe.reset();
+        InferenceRequest probe;probe.model="prefetch";probe.input=makeTestImage(128,64);probe.output=probe.input;inference.inferenceProbe=probe;
+        StageRequirement decode;decode.stage=StageID{1};decode.name="decode";decode.capability=capabilities::videoDecoding;decode.output=probe.input;
+        graph.stages.insert(graph.stages.begin(),decode);
+        auto context=fixture.makeContext();auto prepared=context.prepare(makeAsset(),makeComposition(),graph);CHECK(prepared);if(!prepared)continue;
+        auto session=prepared.value().makeFrameSession();CHECK(session);if(!session)continue;auto& active=*session.value();
+        VideoDecoderRequest request;request.codec="test.echo";
+        CHECK(active.openDecoder(kLeft,request));CHECK(active.openDecoder(kRight,request));
+        CHECK(active.bindStage(StageID{2},std::make_shared<CopyBinding>()));
+        CHECK(active.enableInferencePrefetch());CHECK(!active.enableInferencePrefetch());CHECK(active.enableDecodePipeline());
+        for(auto camera:{kLeft,kRight,kLeft,kRight})CHECK(active.submit(camera,EncodedSample{}));
+        if(scenario==0) {
+            CHECK(active.finish());CHECK(active.committedCount()==2);
+            for(unsigned i=0;i<2;++i){auto result=active.tryReceive();CHECK(result&&result.value());if(result&&result.value())CHECK(result.value()->frame.sequence==i);}
+        } else if(scenario==2) {
+            auto status=active.finish();CHECK(!status&&status.error().code()==ErrorCode::ioError);
+        } else {
+            CHECK(control->awaitCalls(4));
+            if(scenario==1)CHECK(active.cancel());else session.value().reset();
+        }
+        CHECK(model->live==0);
+    }
+}
+
 void testTheOutputMouthIsChosenByThePlan() {
     Fixture fixture;
     Context context = fixture.makeContext();
@@ -1116,6 +1169,7 @@ int main() {
     testMissingEyeAtEndOfStreamFails();
     testTheInputMouthIsChosenByThePlan();
     testBoundedDecodePipeline();
+    testInferencePrefetchLifecycle();
     testTheOutputMouthIsChosenByThePlan();
     testMultipleOutputsReachTheCaller();
     testImageStageShapeIsEnforced();

@@ -313,9 +313,29 @@ struct InferenceRequest {
 // 分开声明是有代价的（多一个协议、多一次注册），但合并的代价更大：只有 NPU
 // 的设备会因为不提供通用图像处理而被整条排除；反过来，一块能做 2D 但不能做
 // 推理的 GPU 会被错误地选中，然后在第一帧失败。这两种错法都不会在编译期暴露。
+// Opaque, owning, single-use preparation. It contains no committed temporal state.
+class InferencePreparation {
+public:
+    virtual ~InferencePreparation() = default;
+};
+
 class InferenceProviding {
 public:
     virtual ~InferenceProviding() = default;
+    // One serial producer may prepare while the consumer submits earlier frames.
+    // Opt-in implementations must isolate producer scratch and never advance history.
+    virtual bool supportsPreparation(const InferenceRequest&) const { return false; }
+    virtual Result<std::unique_ptr<InferencePreparation>> prepare(
+        const InferenceRequest&, std::span<const ImageSurface>) {
+        return makeError(domain::contracts, ErrorCode::unsupported, "Inference preparation unavailable");
+    }
+    virtual Result<std::vector<ResourceLease>> submitPrepared(
+        const InferenceRequest& request, std::span<const ImageSurface> inputs,
+        std::span<WritableLease> outputs, std::unique_ptr<InferencePreparation> prepared) {
+        if (prepared) return makeError(domain::contracts, ErrorCode::invalidArgument, "Unexpected preparation");
+        return submit(request, inputs, outputs);
+    }
+
 
     // 这个模型在这组形状上是否真的能跑。缺权重、形状不支持、精度不满足都要
     // 如实拒绝——**不要**返回 true 然后在 submit 里退化成另一种精度。
