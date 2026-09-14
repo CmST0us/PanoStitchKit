@@ -54,12 +54,14 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
         !(images[0].descriptor() == images[1].descriptor()))
       return makeError(domain::platform, ErrorCode::invalidArgument,
                        "Invalid native prepare geometry");
+    preparedSource_.reset();
     auto source = native_->importTextures(textures[0], textures[1],
                                           images[0].descriptor());
     if (!source)
       return std::move(source).error();
     if(auto st=native_->prepareTextures(source.value().upper,source.value().lower,
         p.filterVerticalAlphaEdges!=0,{destinations[0],destinations[1]});!st)return std::move(st).error();
+    preparedSource_.emplace(PreparedSource{{images[0],images[1]},std::move(source).value()});
   } else if (request.kernel == kAiMotionKernel) {
     for (unsigned eye = 0; eye < 2; ++eye) {
       auto input=pool_->linearImage(images[eye].lease().descriptor(),images[eye].descriptor());
@@ -98,8 +100,14 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Native motion input mismatch");
     }
-    auto source =
-        native_->importTextures(textures[0], textures[1], request.output);
+    auto source = [&]() -> Result<AiWarpedViews> {
+      if(preparedSource_ && preparedSource_->matches(images)) {
+        auto result=std::move(preparedSource_->views);
+        preparedSource_.reset();return result;
+      }
+      preparedSource_.reset();
+      return native_->importTextures(textures[0],textures[1],request.output);
+    }();
     if (!source)
       return std::move(source).error();
     auto upper = source.value().upper, lower = source.value().lower;
