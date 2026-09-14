@@ -165,8 +165,11 @@ Status uploadOq101FrameResources(
 Status attachOq101Compensation(Machine& machine, BackendDeviceID device,
                                const PanoramaSession& session,
                                recipe::Oq101BindingResources& resources) {
-    auto provider = session.providers().acquireNamed<ComputeProviding>(
-        kStudio1211HostAi);
+    std::string providerName=kStudio1211HostAi;
+    for(const auto& stage:session.plan().stages())
+        if(stage.computeProbe && stage.computeProbe->kernel==recipe::kAiComposeKernel)
+            providerName=stage.provider;
+    auto provider = session.providers().acquireNamed<ComputeProviding>(providerName);
     if (!provider) {
         return std::move(provider).error().with("provider",
                                                 kStudio1211HostAi);

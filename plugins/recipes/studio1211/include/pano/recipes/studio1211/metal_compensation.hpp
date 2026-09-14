@@ -19,6 +19,11 @@ class MetalCompensation final : public AiCompensationStatistics {
         platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
         const platforms::host::AiCompensation&, platforms::host::CompensationDevice);
+    using BlendedConsumer = std::function<Status(platforms::metal::MetalContext&, void*, void*)>;
+    Status blendAndConsume(platforms::host::ImageSpan, platforms::host::ImageSpan,
+        const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
+        const platforms::host::AiCompensation&, platforms::host::CompensationDevice,
+        const BlendedConsumer&);
     Status correctInto(platforms::host::ImageSpan, platforms::host::ImageSpan,
                        const platforms::host::AiCompensation&,
                        const std::array<std::span<std::uint8_t>, 2>& destinations,
@@ -34,6 +39,11 @@ class MetalCompensation final : public AiCompensationStatistics {
             const platforms::host::AiCompensation &);
 
   private:
+    Result<platforms::host::ImageBuffer> blendImpl(
+        platforms::host::ImageSpan, platforms::host::ImageSpan,
+        const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
+        const platforms::host::AiCompensation&, platforms::host::CompensationDevice,
+        const BlendedConsumer&);
     Status correctImpl(platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::AiCompensation&,
         const std::array<std::span<std::uint8_t>, 2>&,

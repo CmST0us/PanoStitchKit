@@ -112,7 +112,7 @@ public:
     // seek 或几何变化之后必须调用：时序历史与接缝的帧间约束都属于上一段。
     void reset();
 
-private:
+protected:
     Result<std::vector<ResourceLease>> submitPrepare(
         const ComputeRequest& request, std::span<const ImageSurface> images,
         std::span<const std::byte> parameters,

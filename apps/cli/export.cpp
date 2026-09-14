@@ -471,6 +471,7 @@ Status run(const Options& options) {
     assets.gpuCompensation = !options.cpuCompensation;
     assets.gpuOrdinaryImages = !options.cpuOrdinaryImages && !options.highPrecision;
     assets.batchMetalCommands = !options.unbatchedMetal;
+    assets.residentOrdinaryImages = options.colorAdjust && !options.cpuCompensation && !options.hostOnly;
     assets.rknnModel = options.rknnModel;
     assets.coreMlModelDirectory = options.coreMlModel;
     if (!assets.coreMlModelDirectory.empty()) {
