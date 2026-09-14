@@ -88,6 +88,13 @@ Result<PanoRectMaskPair> loadMaskPair(const std::string& resourceRoot,
 
 }  // namespace
 
+Result<std::string> resolveStudio1211OrdinaryModel(const std::string& resourceRoot) {
+    auto paths = resolveStudio1211Resources(resourceRoot);
+    if (!paths) return std::move(paths).error();
+    return canonicalDirectory(fs::path(paths.value().aiModelRoot) /
+        "abc023476389def0.mlmodelc", "普通 Core ML 模型");
+}
+
 Result<Studio1211ResourcePaths> resolveStudio1211Resources(
     const std::string& resourceRoot) {
     if (resourceRoot.empty()) {

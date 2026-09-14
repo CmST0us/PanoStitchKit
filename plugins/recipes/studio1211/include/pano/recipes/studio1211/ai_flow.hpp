@@ -157,7 +157,6 @@ struct AiFlowOptions {
 // 宿主结果。modelOutput 是固定的模型网格；*Grid 是产品网格；不带后缀的
 // 三张场只是按位移比例换算到输入 seam 尺寸的诊断副本。
 struct AiFlowResult {
-    std::size_t sourceWidth = 0, sourceHeight = 0;
     AiModelOutput modelOutput;
     platforms::host::FlowBuffer firstToSecondGrid;
     platforms::host::FlowBuffer secondToFirstGrid;
@@ -177,6 +176,8 @@ struct AiFlowResult {
     // 为真时，便捷 warp 会再次应用 alpha 边界过滤，确保推理、阈值与最终
     // 图像采样用的是同一对输入。
     bool filteredVerticalAlphaEdges = false;
+    // Appended to preserve positional aggregate source compatibility.
+    std::size_t sourceWidth = 0, sourceHeight = 0;
 };
 
 // seam 的宽高比决定的产品网格尺寸，也就是 motion 图与方向流被裁到的那个网格。

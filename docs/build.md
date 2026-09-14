@@ -31,6 +31,9 @@ Python 仅用于从已纳入 Git 的 AIR 源码生成 Metal 库，运行拼接�
 
 普通 NN 使用仓库中 `Stitcher-Mac.bundle/case_00/ai_stitcher_model/` 下的
 `abc023476389def0.mlmodelc`，高精度模型也位于同一算法资源树。
+macOS 的 `pano-export` 普通模式会从显式 `--resources` 根解析该模型，加载失败会报错，
+不会静默切换到 host 参考模型。`--coreml-model` 可覆盖模型路径（支持相对路径）；
+`--host-only` 保留 CPU 诊断行为，`--cpu-ordinary-images` 仅切换普通图像处理。
 macOS 只校验、安装其共用算法资源，不要求 `resources/models/` 中的 Linux
 RKNN/MNN 转换模型，也不安装 Rockchip 用户态库。`pano-export` 每次导出前会打印
 整份后端报告：这台机器上装起来了什么、每一步落在哪个 provider 与哪个域上。

@@ -22,6 +22,7 @@
 // 不做 seek、不做多片段、不做进度回调。这些属于宿主，而这条命令的职责是**把新链
 // 在真素材上跑完一遍**，好让它的输出能与重构前的导出逐字节对照。
 
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -471,10 +472,22 @@ Status run(const Options& options) {
     assets.gpuOrdinaryImages = !options.cpuOrdinaryImages && !options.highPrecision;
     assets.batchMetalCommands = !options.unbatchedMetal;
     assets.rknnModel = options.rknnModel;
-    // **Core ML 的模型目录也要给。** 不给的话计划会落到 host 那份可移植模型上，
-    // 而产品在 Apple 上用的是这一份（`abc023476389def0.mlmodelc`）。两份模型的
-    // 流场不同，成片上表现为接缝一带的内容不同——链路照样跑通。
     assets.coreMlModelDirectory = options.coreMlModel;
+    if (!assets.coreMlModelDirectory.empty()) {
+        std::error_code error;
+        auto path = std::filesystem::canonical(assets.coreMlModelDirectory, error);
+        if (error) return Status{makeError(domain::contracts, ErrorCode::ioError,
+            "无法解析 Core ML 模型目录").with("reason", error.message())};
+        assets.coreMlModelDirectory = path.string();
+    }
+#if defined(__APPLE__)
+    if (assets.coreMlModelDirectory.empty() && !options.highPrecision &&
+        !options.hostOnly && options.rknnModel.empty()) {
+        auto model = recipe::resolveStudio1211OrdinaryModel(options.resourceRoot);
+        if (!model) return Status{std::move(model).error()};
+        assets.coreMlModelDirectory = std::move(model).value();
+    }
+#endif
     if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
     if (options.highPrecision) {
         // 模型根由资源布局给出，不在这里拼字符串：那份布局是被锁定的版本事实
@@ -659,7 +672,7 @@ Status run(const Options& options) {
     // 排序——"studio1211.coreml.model" 排在 "studio1211.host.model" 前面，所以这
     // 一条在 Core ML 真的装起来时是多余的；它防的是**没装起来**那一半：那时禁用
     // host 那份会让计划编不出来并如实说原因，而不是静静换一份模型。
-    if (!options.rknnModel.empty() || !options.coreMlModel.empty()) {
+    if (!options.rknnModel.empty() || !assets.coreMlModelDirectory.empty()) {
         composition.execution.disabledProviders.push_back(
             kStudio1211HostModel);
     }

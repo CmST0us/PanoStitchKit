@@ -46,6 +46,9 @@ struct Studio1211ResourcePaths {
 Result<Studio1211ResourcePaths> resolveStudio1211Resources(
     const std::string& resourceRoot);
 
+// 普通 Apple Core ML 模型；仅在选择该后端时校验，不影响其他平台资源包。
+Result<std::string> resolveStudio1211OrdinaryModel(const std::string& resourceRoot);
+
 // OQ101：`101_mask_fisheye_91_8_r` 绑 master、`..._l` 绑 slave，两路都不过
 // sRGB EOTF。**两路绑反不会报错**，画面上下两半会互换遮罩。
 Result<PanoRectMaskPair> loadOq101PanoRectMasks(const std::string& resourceRoot);
