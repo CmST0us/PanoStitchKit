@@ -1,0 +1,1063 @@
+{
+  "date": "2026-09-15",
+  "machine": "Apple M1 Max / macOS",
+  "build": {
+    "preset": "macos-dev",
+    "type": "Release",
+    "cxx_flags_release": "-O3 -DNDEBUG",
+    "numerical_flags": "Existing per-source floating-point flags preserved"
+  },
+  "runs": [
+    {
+      "tag": "measured600",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/eki/Project/AI/PanoStitchKit/build/macos-dev/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-next-four/measured600.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "600",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50"
+      ],
+      "returncode": 0,
+      "seconds": 22.071199500001967,
+      "progress": [
+        [
+          50,
+          3.1293540839105844
+        ],
+        [
+          100,
+          4.784259291831404
+        ],
+        [
+          150,
+          6.4852241249755025
+        ],
+        [
+          200,
+          8.194793500006199
+        ],
+        [
+          250,
+          9.899583583930507
+        ],
+        [
+          300,
+          11.68101004185155
+        ],
+        [
+          350,
+          13.412761333864182
+        ],
+        [
+          400,
+          15.152256958885118
+        ],
+        [
+          450,
+          16.82552633387968
+        ],
+        [
+          500,
+          18.526966499863192
+        ],
+        [
+          550,
+          20.222371208947152
+        ],
+        [
+          600,
+          21.924866124987602
+        ]
+      ],
+      "steady_fps_50_550": 29.25171117202226,
+      "commit": "1d96687",
+      "profile_enabled": false,
+      "maximum_resident_set_size": 395198464,
+      "peak_memory_footprint": 1946092888,
+      "instructions_retired": 74853289016
+    },
+    {
+      "tag": "baseline600",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/tmp/pano-next-four/baseline-build/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-next-four/baseline600.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "600",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50"
+      ],
+      "returncode": 0,
+      "seconds": 26.281740916892886,
+      "progress": [
+        [
+          50,
+          7.460712166968733
+        ],
+        [
+          100,
+          9.137266124831513
+        ],
+        [
+          150,
+          10.838271458866075
+        ],
+        [
+          200,
+          12.53857637499459
+        ],
+        [
+          250,
+          14.239253041800112
+        ],
+        [
+          300,
+          15.946037208894268
+        ],
+        [
+          350,
+          17.64701958396472
+        ],
+        [
+          400,
+          19.346910249907523
+        ],
+        [
+          450,
+          21.0483064588625
+        ],
+        [
+          500,
+          22.749832208966836
+        ],
+        [
+          550,
+          24.450341999996454
+        ],
+        [
+          600,
+          26.165014375001192
+        ]
+      ],
+      "steady_fps_50_550": 29.42971712238271,
+      "commit": "fa90ef1",
+      "profile_enabled": false,
+      "maximum_resident_set_size": 395149312,
+      "peak_memory_footprint": 1942619528,
+      "instructions_retired": 92555055045
+    },
+    {
+      "tag": "baseline600-warm",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/tmp/pano-next-four/baseline-build/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-next-four/baseline600-warm.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "600",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50"
+      ],
+      "returncode": 0,
+      "seconds": 21.471550000132993,
+      "progress": [
+        [
+          50,
+          2.6451133750379086
+        ],
+        [
+          100,
+          4.330899292137474
+        ],
+        [
+          150,
+          6.02915208414197
+        ],
+        [
+          200,
+          7.728471250040457
+        ],
+        [
+          250,
+          9.427406792063266
+        ],
+        [
+          300,
+          11.131232084007934
+        ],
+        [
+          350,
+          12.829918750096112
+        ],
+        [
+          400,
+          14.528706042096019
+        ],
+        [
+          450,
+          16.228471625130624
+        ],
+        [
+          500,
+          17.926220667082816
+        ],
+        [
+          550,
+          19.625454167136922
+        ],
+        [
+          600,
+          21.32946270913817
+        ]
+      ],
+      "steady_fps_50_550": 29.445816554674273,
+      "commit": "fa90ef1",
+      "profile_enabled": false,
+      "maximum_resident_set_size": 395902976,
+      "peak_memory_footprint": 1942881576,
+      "instructions_retired": 92027461859
+    },
+    {
+      "tag": "measured600-repeat",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/eki/Project/AI/PanoStitchKit/build/macos-dev/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-next-four/measured600-repeat.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "600",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50"
+      ],
+      "returncode": 0,
+      "seconds": 21.715182250132784,
+      "progress": [
+        [
+          50,
+          2.8572618749458343
+        ],
+        [
+          100,
+          4.55822691693902
+        ],
+        [
+          150,
+          6.259134917054325
+        ],
+        [
+          200,
+          7.961766500025988
+        ],
+        [
+          250,
+          9.669329709140584
+        ],
+        [
+          300,
+          11.365842709084973
+        ],
+        [
+          350,
+          13.066640666918829
+        ],
+        [
+          400,
+          14.766975916922092
+        ],
+        [
+          450,
+          16.46787687507458
+        ],
+        [
+          500,
+          18.169483124976978
+        ],
+        [
+          550,
+          19.87568787508644
+        ],
+        [
+          600,
+          21.576462709112093
+        ]
+      ],
+      "steady_fps_50_550": 29.37992032846451,
+      "commit": "1d96687",
+      "profile_enabled": false,
+      "maximum_resident_set_size": 393658368,
+      "peak_memory_footprint": 1944569128,
+      "instructions_retired": 74232415070
+    },
+    {
+      "tag": "prefetch120",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/eki/Project/AI/PanoStitchKit/build/macos-dev/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-next-four/prefetch120.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "120",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50",
+        "--inference-prefetch"
+      ],
+      "returncode": 0,
+      "seconds": 5.541392665822059,
+      "progress": [
+        [
+          50,
+          3.036528415977955
+        ],
+        [
+          100,
+          4.71195949986577
+        ]
+      ],
+      "commit": "1d96687",
+      "profile_enabled": true,
+      "maximum_resident_set_size": 391839744,
+      "peak_memory_footprint": 2273330520,
+      "instructions_retired": 18207160908
+    }
+  ],
+  "profile_scopes": "Inclusive, nested; never sum parent and child; CPU scope includes submission/wait; GPU durations only for opt-in commitAndWait instrumentation",
+  "profiles": {
+    "profile-before": {
+      "PANO_PROFILE OQ101 decode": {
+        "count": 12,
+        "median_ms_after_first_two": 0.000375
+      },
+      "PANO_PROFILE Metal P010 解码": {
+        "count": 12,
+        "median_ms_after_first_two": 1.8560625000000002
+      },
+      "PANO_PROFILE OQ101 P010 → RGBA16Float": {
+        "count": 12,
+        "median_ms_after_first_two": 1.9251875
+      },
+      "PANO_PROFILE Metal PanoRect": {
+        "count": 12,
+        "median_ms_after_first_two": 0.984688
+      },
+      "PANO_PROFILE OQ101 PanoRect": {
+        "count": 12,
+        "median_ms_after_first_two": 2.5882500000000004
+      },
+      "PANO_PROFILE ordinary native import": {
+        "count": 24,
+        "median_ms_after_first_two": 0.8456045
+      },
+      "PANO_PROFILE ordinary Metal prepare": {
+        "count": 12,
+        "median_ms_after_first_two": 1.2305835
+      },
+      "PANO_PROFILE OQ101 AI 降采样": {
+        "count": 12,
+        "median_ms_after_first_two": 1.9715625
+      },
+      "PANO_PROFILE ordinary Metal motion": {
+        "count": 24,
+        "median_ms_after_first_two": 0.215083
+      },
+      "PANO_PROFILE OQ101 AI motion 图": {
+        "count": 12,
+        "median_ms_after_first_two": 0.48247850000000003
+      },
+      "PANO_PROFILE coreml.inputs": {
+        "count": 12,
+        "median_ms_after_first_two": 0.06418750000000001
+      },
+      "PANO_PROFILE coreml.prediction": {
+        "count": 12,
+        "median_ms_after_first_two": 3.6138955
+      },
+      "PANO_PROFILE coreml.outputs": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0450415
+      },
+      "PANO_PROFILE out0": {
+        "count": 12,
+        "median_ms_after_first_two": 3.760458
+      },
+      "PANO_PROFILE OQ101 AI 重叠推理": {
+        "count": 12,
+        "median_ms_after_first_two": 4.0368545000000005
+      },
+      "PANO_PROFILE ordinary inspection batch": {
+        "count": 12,
+        "median_ms_after_first_two": 1.295646
+      },
+      "PANO_PROFILE ordinary.flow.fusion": {
+        "count": 12,
+        "median_ms_after_first_two": 0.078292
+      },
+      "PANO_PROFILE ordinary.flow.temporal": {
+        "count": 12,
+        "median_ms_after_first_two": 3.6683545
+      },
+      "PANO_PROFILE ordinary.flow.box5": {
+        "count": 12,
+        "median_ms_after_first_two": 0.2135835
+      },
+      "PANO_PROFILE ordinary.flow.wrap": {
+        "count": 12,
+        "median_ms_after_first_two": 0.030625
+      },
+      "PANO_PROFILE ordinary.native.flow": {
+        "count": 12,
+        "median_ms_after_first_two": 4.056834
+      },
+      "PANO_PROFILE ordinary.native.seam": {
+        "count": 12,
+        "median_ms_after_first_two": 0.24183349999999998
+      },
+      "PANO_PROFILE ordinary Metal warp": {
+        "count": 12,
+        "median_ms_after_first_two": 2.268
+      },
+      "PANO_PROFILE compensation prepare": {
+        "count": 12,
+        "median_ms_after_first_two": 1.702792
+      },
+      "PANO_PROFILE compensation edge statistics": {
+        "count": 12,
+        "median_ms_after_first_two": 0.3225205
+      },
+      "PANO_PROFILE compensation.edge_solve": {
+        "count": 12,
+        "median_ms_after_first_two": 0.513687
+      },
+      "PANO_PROFILE compensation histogram": {
+        "count": 12,
+        "median_ms_after_first_two": 0.286083
+      },
+      "PANO_PROFILE compensation color statistics": {
+        "count": 12,
+        "median_ms_after_first_two": 0.2485
+      },
+      "PANO_PROFILE ordinary.native.compensation_analysis": {
+        "count": 12,
+        "median_ms_after_first_two": 4.098229
+      },
+      "PANO_PROFILE ordinary Metal compensated blend": {
+        "count": 12,
+        "median_ms_after_first_two": 1.309625
+      },
+      "PANO_PROFILE ordinary.native.compose": {
+        "count": 12,
+        "median_ms_after_first_two": 14.9174165
+      },
+      "PANO_PROFILE OQ101 AI 合成": {
+        "count": 12,
+        "median_ms_after_first_two": 14.933771
+      },
+      "PANO_PROFILE Metal CPST Cylinder": {
+        "count": 12,
+        "median_ms_after_first_two": 0.9115625
+      },
+      "PANO_PROFILE OQ101 Cylinder": {
+        "count": 12,
+        "median_ms_after_first_two": 1.0940625000000002
+      },
+      "PANO_PROFILE OQ101 global rotation": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0638125
+      },
+      "PANO_PROFILE Metal rotation + packing batch": {
+        "count": 12,
+        "median_ms_after_first_two": 2.555396
+      },
+      "PANO_PROFILE OQ101 RGBA16Float → P010": {
+        "count": 12,
+        "median_ms_after_first_two": 2.6174795
+      },
+      "PANO_PROFILE OQ101 encode": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0002085
+      }
+    },
+    "flow-cache": {
+      "PANO_PROFILE OQ101 decode": {
+        "count": 120,
+        "median_ms_after_first_two": 0.000292
+      },
+      "PANO_PROFILE Metal P010 解码": {
+        "count": 120,
+        "median_ms_after_first_two": 1.4048545
+      },
+      "PANO_PROFILE OQ101 P010 → RGBA16Float": {
+        "count": 120,
+        "median_ms_after_first_two": 1.452979
+      },
+      "PANO_PROFILE Metal PanoRect": {
+        "count": 120,
+        "median_ms_after_first_two": 1.017729
+      },
+      "PANO_PROFILE OQ101 PanoRect": {
+        "count": 120,
+        "median_ms_after_first_two": 2.6534164999999996
+      },
+      "PANO_PROFILE ordinary native import": {
+        "count": 120,
+        "median_ms_after_first_two": 0.6041875000000001
+      },
+      "PANO_PROFILE ordinary Metal prepare": {
+        "count": 120,
+        "median_ms_after_first_two": 1.4703335
+      },
+      "PANO_PROFILE OQ101 AI 降采样": {
+        "count": 120,
+        "median_ms_after_first_two": 2.2734379999999996
+      },
+      "PANO_PROFILE ordinary Metal motion": {
+        "count": 240,
+        "median_ms_after_first_two": 0.22929149999999998
+      },
+      "PANO_PROFILE OQ101 AI motion 图": {
+        "count": 120,
+        "median_ms_after_first_two": 0.527021
+      },
+      "PANO_PROFILE coreml.inputs": {
+        "count": 120,
+        "median_ms_after_first_two": 0.06764600000000001
+      },
+      "PANO_PROFILE coreml.prediction": {
+        "count": 120,
+        "median_ms_after_first_two": 3.7864585
+      },
+      "PANO_PROFILE coreml.outputs": {
+        "count": 120,
+        "median_ms_after_first_two": 0.0441255
+      },
+      "PANO_PROFILE out0": {
+        "count": 120,
+        "median_ms_after_first_two": 3.9380625
+      },
+      "PANO_PROFILE OQ101 AI 重叠推理": {
+        "count": 120,
+        "median_ms_after_first_two": 4.2371665
+      },
+      "PANO_PROFILE ordinary inspection batch": {
+        "count": 120,
+        "median_ms_after_first_two": 1.5316455
+      },
+      "PANO_PROFILE ordinary.flow.fusion": {
+        "count": 120,
+        "median_ms_after_first_two": 0.0791665
+      },
+      "PANO_PROFILE ordinary.flow.temporal": {
+        "count": 120,
+        "median_ms_after_first_two": 0.619479
+      },
+      "PANO_PROFILE ordinary.flow.box5": {
+        "count": 120,
+        "median_ms_after_first_two": 0.2216665
+      },
+      "PANO_PROFILE ordinary.flow.wrap": {
+        "count": 120,
+        "median_ms_after_first_two": 0.0584375
+      },
+      "PANO_PROFILE ordinary.native.flow": {
+        "count": 120,
+        "median_ms_after_first_two": 1.044604
+      },
+      "PANO_PROFILE ordinary.native.seam": {
+        "count": 120,
+        "median_ms_after_first_two": 0.246979
+      },
+      "PANO_PROFILE ordinary Metal warp": {
+        "count": 120,
+        "median_ms_after_first_two": 2.462583
+      },
+      "PANO_PROFILE compensation prepare": {
+        "count": 120,
+        "median_ms_after_first_two": 1.823875
+      },
+      "PANO_PROFILE compensation edge statistics": {
+        "count": 120,
+        "median_ms_after_first_two": 0.34322850000000005
+      },
+      "PANO_PROFILE compensation.edge_solve": {
+        "count": 120,
+        "median_ms_after_first_two": 0.5221045
+      },
+      "PANO_PROFILE compensation histogram": {
+        "count": 120,
+        "median_ms_after_first_two": 0.3148755
+      },
+      "PANO_PROFILE compensation color statistics": {
+        "count": 120,
+        "median_ms_after_first_two": 0.269625
+      },
+      "PANO_PROFILE ordinary.native.compensation_analysis": {
+        "count": 120,
+        "median_ms_after_first_two": 4.2908125
+      },
+      "PANO_PROFILE ordinary Metal compensated blend": {
+        "count": 120,
+        "median_ms_after_first_two": 1.5131665
+      },
+      "PANO_PROFILE ordinary.native.compose": {
+        "count": 120,
+        "median_ms_after_first_two": 11.870646
+      },
+      "PANO_PROFILE OQ101 AI 合成": {
+        "count": 120,
+        "median_ms_after_first_two": 11.888020999999998
+      },
+      "PANO_PROFILE Metal CPST Cylinder": {
+        "count": 120,
+        "median_ms_after_first_two": 0.9498125
+      },
+      "PANO_PROFILE OQ101 Cylinder": {
+        "count": 120,
+        "median_ms_after_first_two": 1.137229
+      },
+      "PANO_PROFILE OQ101 global rotation": {
+        "count": 120,
+        "median_ms_after_first_two": 0.07035350000000001
+      },
+      "PANO_PROFILE Metal rotation + packing batch": {
+        "count": 120,
+        "median_ms_after_first_two": 2.5814375
+      },
+      "PANO_PROFILE OQ101 RGBA16Float → P010": {
+        "count": 120,
+        "median_ms_after_first_two": 2.6543335
+      },
+      "PANO_PROFILE OQ101 encode": {
+        "count": 120,
+        "median_ms_after_first_two": 0.000208
+      }
+    },
+    "batched": {
+      "PANO_PROFILE OQ101 decode": {
+        "count": 120,
+        "median_ms_after_first_two": 0.000333
+      },
+      "PANO_PROFILE Metal P010 解码": {
+        "count": 120,
+        "median_ms_after_first_two": 1.575938
+      },
+      "PANO_PROFILE OQ101 P010 → RGBA16Float": {
+        "count": 120,
+        "median_ms_after_first_two": 1.6224794999999999
+      },
+      "PANO_PROFILE Metal PanoRect": {
+        "count": 120,
+        "median_ms_after_first_two": 1.0212085
+      },
+      "PANO_PROFILE OQ101 PanoRect": {
+        "count": 120,
+        "median_ms_after_first_two": 2.586125
+      },
+      "PANO_PROFILE ordinary native import": {
+        "count": 120,
+        "median_ms_after_first_two": 0.5998749999999999
+      },
+      "PANO_PROFILE ordinary Metal prepare": {
+        "count": 120,
+        "median_ms_after_first_two": 1.5680215
+      },
+      "PANO_PROFILE OQ101 AI 降采样": {
+        "count": 120,
+        "median_ms_after_first_two": 2.3129165
+      },
+      "PANO_PROFILE ordinary Metal motion": {
+        "count": 240,
+        "median_ms_after_first_two": 0.2260005
+      },
+      "PANO_PROFILE OQ101 AI motion 图": {
+        "count": 120,
+        "median_ms_after_first_two": 0.514146
+      },
+      "PANO_PROFILE coreml.inputs": {
+        "count": 120,
+        "median_ms_after_first_two": 0.06560450000000001
+      },
+      "PANO_PROFILE coreml.prediction": {
+        "count": 120,
+        "median_ms_after_first_two": 3.745896
+      },
+      "PANO_PROFILE coreml.outputs": {
+        "count": 120,
+        "median_ms_after_first_two": 0.047
+      },
+      "PANO_PROFILE out0": {
+        "count": 120,
+        "median_ms_after_first_two": 3.8889165
+      },
+      "PANO_PROFILE OQ101 AI 重叠推理": {
+        "count": 120,
+        "median_ms_after_first_two": 4.173000500000001
+      },
+      "PANO_PROFILE ordinary inspection batch": {
+        "count": 120,
+        "median_ms_after_first_two": 1.5565630000000001
+      },
+      "PANO_PROFILE ordinary.flow.fusion": {
+        "count": 120,
+        "median_ms_after_first_two": 0.07875
+      },
+      "PANO_PROFILE ordinary.flow.temporal": {
+        "count": 120,
+        "median_ms_after_first_two": 0.612584
+      },
+      "PANO_PROFILE ordinary.flow.box5": {
+        "count": 120,
+        "median_ms_after_first_two": 0.220021
+      },
+      "PANO_PROFILE ordinary.flow.wrap": {
+        "count": 120,
+        "median_ms_after_first_two": 0.0559585
+      },
+      "PANO_PROFILE ordinary.native.flow": {
+        "count": 120,
+        "median_ms_after_first_two": 1.0321669999999998
+      },
+      "PANO_PROFILE ordinary.native.seam": {
+        "count": 120,
+        "median_ms_after_first_two": 0.250375
+      },
+      "PANO_PROFILE ordinary Metal warp": {
+        "count": 120,
+        "median_ms_after_first_two": 2.4920415
+      },
+      "PANO_PROFILE compensation prepare + statistics": {
+        "count": 120,
+        "median_ms_after_first_two": 2.1740835
+      },
+      "PANO_PROFILE compensation.edge_solve": {
+        "count": 120,
+        "median_ms_after_first_two": 0.512375
+      },
+      "PANO_PROFILE compensation color statistics": {
+        "count": 120,
+        "median_ms_after_first_two": 0.2815
+      },
+      "PANO_PROFILE ordinary.native.compensation_analysis": {
+        "count": 120,
+        "median_ms_after_first_two": 3.8304165
+      },
+      "PANO_PROFILE ordinary Metal compensated blend": {
+        "count": 120,
+        "median_ms_after_first_two": 1.5203335
+      },
+      "PANO_PROFILE ordinary.native.compose": {
+        "count": 120,
+        "median_ms_after_first_two": 11.2993335
+      },
+      "PANO_PROFILE OQ101 AI 合成": {
+        "count": 120,
+        "median_ms_after_first_two": 11.3205835
+      },
+      "PANO_PROFILE Metal CPST Cylinder": {
+        "count": 120,
+        "median_ms_after_first_two": 0.9426245
+      },
+      "PANO_PROFILE OQ101 Cylinder": {
+        "count": 120,
+        "median_ms_after_first_two": 1.1286665
+      },
+      "PANO_PROFILE OQ101 global rotation": {
+        "count": 120,
+        "median_ms_after_first_two": 0.068271
+      },
+      "PANO_PROFILE Metal rotation + packing batch": {
+        "count": 120,
+        "median_ms_after_first_two": 2.5742085
+      },
+      "PANO_PROFILE OQ101 RGBA16Float → P010": {
+        "count": 120,
+        "median_ms_after_first_two": 2.642417
+      },
+      "PANO_PROFILE OQ101 encode": {
+        "count": 120,
+        "median_ms_after_first_two": 0.000208
+      }
+    },
+    "final-profile": {
+      "PANO_PROFILE OQ101 decode": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0003545
+      },
+      "PANO_GPU Metal P010 解码": {
+        "count": 12,
+        "median_ms_after_first_two": 1.110729
+      },
+      "PANO_PROFILE Metal P010 解码": {
+        "count": 12,
+        "median_ms_after_first_two": 1.906479
+      },
+      "PANO_PROFILE OQ101 P010 → RGBA16Float": {
+        "count": 12,
+        "median_ms_after_first_two": 1.9596874999999998
+      },
+      "PANO_GPU Metal PanoRect": {
+        "count": 12,
+        "median_ms_after_first_two": 0.6944375
+      },
+      "PANO_PROFILE Metal PanoRect": {
+        "count": 12,
+        "median_ms_after_first_two": 0.990063
+      },
+      "PANO_PROFILE OQ101 PanoRect": {
+        "count": 12,
+        "median_ms_after_first_two": 2.5312704999999998
+      },
+      "PANO_GPU ordinary native import": {
+        "count": 12,
+        "median_ms_after_first_two": 0.3697085
+      },
+      "PANO_PROFILE ordinary native import": {
+        "count": 12,
+        "median_ms_after_first_two": 0.6226875000000001
+      },
+      "PANO_GPU ordinary Metal prepare": {
+        "count": 12,
+        "median_ms_after_first_two": 0.40218750000000003
+      },
+      "PANO_PROFILE ordinary Metal prepare": {
+        "count": 12,
+        "median_ms_after_first_two": 1.3148545
+      },
+      "PANO_PROFILE OQ101 AI 降采样": {
+        "count": 12,
+        "median_ms_after_first_two": 2.0988745
+      },
+      "PANO_GPU ordinary Metal motion": {
+        "count": 24,
+        "median_ms_after_first_two": 0.0356875
+      },
+      "PANO_PROFILE ordinary Metal motion": {
+        "count": 24,
+        "median_ms_after_first_two": 0.237854
+      },
+      "PANO_PROFILE OQ101 AI motion 图": {
+        "count": 12,
+        "median_ms_after_first_two": 0.513646
+      },
+      "PANO_PROFILE coreml.inputs": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0654585
+      },
+      "PANO_PROFILE coreml.prediction": {
+        "count": 12,
+        "median_ms_after_first_two": 3.8766249999999998
+      },
+      "PANO_PROFILE coreml.outputs": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0463125
+      },
+      "PANO_PROFILE out0": {
+        "count": 12,
+        "median_ms_after_first_two": 4.0058125
+      },
+      "PANO_PROFILE OQ101 AI 重叠推理": {
+        "count": 12,
+        "median_ms_after_first_two": 4.2830205
+      },
+      "PANO_GPU ordinary inspection batch": {
+        "count": 12,
+        "median_ms_after_first_two": 0.47191649999999996
+      },
+      "PANO_PROFILE ordinary inspection batch": {
+        "count": 12,
+        "median_ms_after_first_two": 1.396875
+      },
+      "PANO_PROFILE ordinary.flow.fusion": {
+        "count": 12,
+        "median_ms_after_first_two": 0.07835400000000001
+      },
+      "PANO_PROFILE ordinary.flow.temporal": {
+        "count": 12,
+        "median_ms_after_first_two": 0.6448754999999999
+      },
+      "PANO_PROFILE ordinary.flow.box5": {
+        "count": 12,
+        "median_ms_after_first_two": 0.219521
+      },
+      "PANO_PROFILE ordinary.flow.wrap": {
+        "count": 12,
+        "median_ms_after_first_two": 0.052020500000000004
+      },
+      "PANO_PROFILE ordinary.native.flow": {
+        "count": 12,
+        "median_ms_after_first_two": 1.050271
+      },
+      "PANO_PROFILE ordinary.native.seam": {
+        "count": 12,
+        "median_ms_after_first_two": 0.247229
+      },
+      "PANO_GPU ordinary Metal warp": {
+        "count": 12,
+        "median_ms_after_first_two": 1.463896
+      },
+      "PANO_PROFILE ordinary Metal warp": {
+        "count": 12,
+        "median_ms_after_first_two": 2.4273335
+      },
+      "PANO_GPU compensation prepare + statistics": {
+        "count": 12,
+        "median_ms_after_first_two": 1.017375
+      },
+      "PANO_PROFILE compensation prepare + statistics": {
+        "count": 12,
+        "median_ms_after_first_two": 1.9831245
+      },
+      "PANO_PROFILE compensation.edge_solve": {
+        "count": 12,
+        "median_ms_after_first_two": 0.509208
+      },
+      "PANO_GPU compensation color statistics": {
+        "count": 12,
+        "median_ms_after_first_two": 0.074271
+      },
+      "PANO_PROFILE compensation color statistics": {
+        "count": 12,
+        "median_ms_after_first_two": 0.28700000000000003
+      },
+      "PANO_PROFILE ordinary.native.compensation_analysis": {
+        "count": 12,
+        "median_ms_after_first_two": 3.610854
+      },
+      "PANO_GPU ordinary Metal compensated blend": {
+        "count": 12,
+        "median_ms_after_first_two": 0.5700625
+      },
+      "PANO_PROFILE ordinary Metal compensated blend": {
+        "count": 12,
+        "median_ms_after_first_two": 1.4557495
+      },
+      "PANO_PROFILE ordinary.native.compose": {
+        "count": 12,
+        "median_ms_after_first_two": 10.712791500000002
+      },
+      "PANO_PROFILE OQ101 AI 合成": {
+        "count": 12,
+        "median_ms_after_first_two": 10.728354
+      },
+      "PANO_GPU Metal CPST Cylinder": {
+        "count": 12,
+        "median_ms_after_first_two": 0.697104
+      },
+      "PANO_PROFILE Metal CPST Cylinder": {
+        "count": 12,
+        "median_ms_after_first_two": 0.9718755
+      },
+      "PANO_PROFILE OQ101 Cylinder": {
+        "count": 12,
+        "median_ms_after_first_two": 1.1357705
+      },
+      "PANO_PROFILE OQ101 global rotation": {
+        "count": 12,
+        "median_ms_after_first_two": 0.0676875
+      },
+      "PANO_GPU Metal rotation + packing batch": {
+        "count": 12,
+        "median_ms_after_first_two": 2.3023335
+      },
+      "PANO_PROFILE Metal rotation + packing batch": {
+        "count": 12,
+        "median_ms_after_first_two": 2.5578335
+      },
+      "PANO_PROFILE OQ101 RGBA16Float → P010": {
+        "count": 12,
+        "median_ms_after_first_two": 2.617521
+      },
+      "PANO_PROFILE OQ101 encode": {
+        "count": 12,
+        "median_ms_after_first_two": 0.00018800000000000002
+      }
+    }
+  },
+  "fusion_experiment": {
+    "commit": "c446f05",
+    "branch": "codex/rotation-p010-experiment",
+    "enabled_in_product": false,
+    "width": 7680,
+    "height": 3840,
+    "yaw_radians": 0.62,
+    "p010_word_count": 44236800,
+    "mismatched_words": 0,
+    "coordinate_cache_bytes": 235929600,
+    "iterations_per_pass": 100,
+    "original_ms": [
+      3.022,
+      2.89,
+      2.894
+    ],
+    "fused_ms": [
+      3.084,
+      3.084,
+      3.11
+    ],
+    "decision": "Rejected for default pipeline: nonzero rotation slower, extra memory"
+  },
+  "validation": {
+    "ffprobe": {
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "hevc",
+          "profile": "Main 10",
+          "width": 7680,
+          "height": 3840,
+          "pix_fmt": "yuv420p10le",
+          "r_frame_rate": "50/1",
+          "nb_frames": "600"
+        }
+      ]
+    },
+    "reference_framemd5_sha256": "951508215cbe313869fd96aceb2aa26362f017a314f619402322b4db7f731018",
+    "main_600_first_120_equal": true,
+    "flow_cache_120_equal": true,
+    "batched_120_equal": true,
+    "builds": [
+      "macos-dev",
+      "modules",
+      "sdk-only"
+    ],
+    "build_platform": "macOS; portable configurations are compile checks, not physical Linux validation",
+    "boundary_rules": [
+      "no-vendor-headers",
+      "platform-stub-parity",
+      "no-dji-runtime",
+      "install-closure"
+    ],
+    "tests": "Test project /Users/eki/Project/AI/PanoStitchKit/build/macos-dev\n      Start  34: provider.metal.context\n 1/10 Test  #34: provider.metal.context ......................   Passed    0.31 sec\n      Start  67: recipe.studio1211.ai_flow_split\n 2/10 Test  #67: recipe.studio1211.ai_flow_split .............   Passed   21.90 sec\n      Start  73: recipe.studio1211.metal_compute\n 3/10 Test  #73: recipe.studio1211.metal_compute .............   Passed    0.51 sec\n      Start  77: recipe.studio1211.oq101_compensated_chain\n 4/10 Test  #77: recipe.studio1211.oq101_compensated_chain ...   Passed    4.28 sec\n      Start  79: recipe.studio1211.compensation_driver\n 5/10 Test  #79: recipe.studio1211.compensation_driver .......   Passed    0.26 sec\n      Start  83: recipe.studio1211.metal_compensation\n 6/10 Test  #83: recipe.studio1211.metal_compensation ........   Passed    3.83 sec\n      Start  84: recipe.studio1211.metal_ai_images\n 7/10 Test  #84: recipe.studio1211.metal_ai_images ...........   Passed    2.27 sec\n      Start  85: recipe.studio1211.coreml_preparation\n 8/10 Test  #85: recipe.studio1211.coreml_preparation ........***Skipped   0.39 sec\n      Start  86: recipe.studio1211.ai_temporal_bytes\n 9/10 Test  #86: recipe.studio1211.ai_temporal_bytes .........   Passed    0.49 sec\n      Start 104: assembly.metal_post_fusion\n10/10 Test #104: assembly.metal_post_fusion ..................   Passed    0.75 sec\n\n100% tests passed, 0 tests failed out of 10\n\nLabel Time Summary:\nassembly     =   0.75 sec*proc (1 test)\nmodules      =  34.99 sec*proc (10 tests)\nproviders    =   0.31 sec*proc (1 test)\nrecipes      =  33.93 sec*proc (8 tests)\nresources    =   0.39 sec*proc (1 test)\n\nTotal Test time (real) =  35.01 sec\n\nThe following tests did not run:\n\t 85 - recipe.studio1211.coreml_preparation (Skipped)\n",
+    "coreml_explicit_model_retest": "Test project /Users/eki/Project/AI/PanoStitchKit/build/macos-dev\n    Start 85: recipe.studio1211.coreml_preparation\n1/1 Test #85: recipe.studio1211.coreml_preparation ...   Passed    0.12 sec\n\n100% tests passed, 0 tests failed out of 1\n\nLabel Time Summary:\nmodules      =   0.12 sec*proc (1 test)\nrecipes      =   0.12 sec*proc (1 test)\nresources    =   0.12 sec*proc (1 test)\n\nTotal Test time (real) =   0.12 sec\n",
+    "prefetch_120_equal": true
+  },
+  "gpu_profile_commit": "1b28527"
+}

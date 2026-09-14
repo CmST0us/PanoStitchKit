@@ -274,3 +274,85 @@ yuv420p10le、50/1 fps。此证据不代表与历史 `a612b40799` 逐字节一�
 保留 GPU 准备/合成，供同版性能对照；SDK 对应 `gpuCompensationStatistics=false`。
 `--inference-prefetch` 显式开启有界普通 NN 预取，需解码流水线。
 临时成片、原始 profile/构建日志在结果归档后删除；输入 OSV 和模型资源保留。
+
+## 2026-09-15：流场查表、同帧源转换复用、补偿批处理，以及旋转融合实验
+
+本轮主线实现：`21576e8`（前两项）、`1d96687`（补偿批处理）；
+`1b28527` 添加仅 `PANO_PROFILE=1` 时输出的 GPU 命令实际时长。
+均已推送 GitHub / GitLab。**局部计算明显减少，但完整导出稳态没有提高，仍未达到 1:1。**
+原始时间点、配置、分项、测试及数值对照见
+[机器可读结果](ordinary-flow-cache-batch-2026-09-15.json)。
+
+1. 时序滤波保留原始 half 舍入和求和顺序，将 byte→half 差值改为一次初始化的
+   256×256 查表。RGBA 连续行使用 memcpy。实现留在平台中立配方代码，不引入
+   ARM 或 Apple 头。穷举 65,536 byte 对及 RGBA/BGRA/RGB/R 布局，与独立标量
+   half 参考逐位比较通过。
+2. 每个普通 Metal AI 实例保留最多一帧转换后的源纹理，以资源域、allocation、
+   generation 和描述匹配输入租约；compose 消费后释放。真实 120 帧中 native
+   import 从 240 次减为 120 次。预取使用独立 producer/consumer 实例，未匹配时
+   继续原路径，避免跨帧或跨会话错误复用。
+3. 将补偿裁剪/模糊、直方图和边缘扫描编码到一个 Metal command buffer。
+   CPU 仅读取统计向量求解；颜色扫描直接使用 GPU comparison mask。
+   prepared/collected 所有者共同约束 scratch 生命周期，仍有活跃视图时拒绝下一帧
+   覆写；共享 host/high-precision 路径保持独立拥有的数据。
+4. 实现并评估“缓存原网格插值坐标，旋转采样直接输出 P010”。**实验未合入主线**，
+   保留在 `codex/rotation-p010-experiment` / `c446f05`，两个远端均已推送。
+   [实验代码与说明](https://github.com/CmST0us/PanoStitchKit/blob/c446f05/docs/validation/rotation-p010-experiment.md)。
+   小尺寸多角度及 8K 随机 half 输入的全部 P010 Y/CbCr 字均一致；但 8K、yaw=0.62
+   的两轮暖态均值为原路径 2.890/2.894ms，融合路径 3.084/3.110ms，额外坐标图
+   235,929,600 字节。零旋转约 0.03ms 的初步收益没有在非零旋转中保持，因此拒绝
+   默认启用。没有拿带额外缓存的实验实现充当产品优化。
+
+### 相同 Release 配置的同场 A/B
+
+macOS/M1 Max；同一 OSV、普通 NN、颜色补偿/EIS、7680×3840、50 fps、60Mbps
+HEVC Main10，600 帧 = 12 秒。`macos-dev` 为 **Release / -O3 -DNDEBUG**，保留
+各数值源文件既有浮点选项。旧版 `fa90ef1` 在临时独立 worktree 以相同 Release
+配置构建。计时期间没有并行构建、测试、ffmpeg 或另一路导出。
+稳态取第 50→550 帧；总时间含启动、模型/管线初始化和收尾。
+
+| 路径 | 总耗时 | 稳态 fps |
+| --- | ---: | ---: |
+| 本轮主线，首个带时间点记录 | 22.071s | 29.252 |
+| 旧版 fa90ef1，首次启动 | 26.282s | 29.430 |
+| 旧版 fa90ef1，复测 | 21.472s | 29.446 |
+| 本轮主线，复测 | 21.715s | 29.380 |
+
+复测吞吐差约 -0.22%，不能作为性能改善。首次启动的总耗时差也不能作为加速证据。
+当前约 **34.04ms/帧**，目标仍是 20ms/帧；12 秒素材约 21.7 秒导出。
+主线首次无时间点记录的 `/usr/bin/time` 总时间为 23.83 秒，同样有初始化波动。
+
+### 局部耗时与完整吞吐的区别
+
+独立 12 帧诊断，去前两次取中位数；以下为嵌套包含范围，**不能相加**。
+
+| 范围 | 本轮起点 | 当前 |
+| --- | ---: | ---: |
+| ordinary.flow.temporal | 3.668ms | 0.645ms |
+| ordinary.native.flow | 4.057ms | 1.050ms |
+| ordinary.native.compensation_analysis | 4.098ms | 3.611ms |
+| ordinary.native.compose（包含上述两项） | 14.917ms | 10.713ms |
+| coreml.prediction | 3.614ms | 3.877ms |
+
+GPU 实际执行时长与 CPU 提交/等待范围也不同。例如补偿批次为 1.017ms GPU /
+1.983ms CPU 范围，rotation+packing 为 2.302ms GPU / 2.558ms CPU 范围。
+两者之差还包括提交和驱动开销，不能全部归因于排队。
+这些结果说明局部计算减少，但不足以认定完整链路的限制已解除。下一步应独立测
+双路解码和 8K HEVC 编码的吞吐，并记录队列空闲、编码背压与提交等待，避免继续
+仅按局部 kernel 时间推算端到端速度。此处尚未判定硬件编解码器就是最终瓶颈。
+
+### 工程与回归
+
+- `macos-dev`、`modules`、`sdk-only` 构建通过；后两项是在 macOS 上的配置构建，
+  不代表已在实体 Linux/RK3588 上运行。
+- `no-vendor-headers`、`platform-stub-parity`、`no-dji-runtime`、`install-closure`
+  四项工程边界检查通过。Metal 对象和 GPU 时间 API 仍只在对应 provider/适配中。
+- 10 项相关回归通过：首次 Core ML preparation 因缺模型环境变量跳过，指定
+  现有真实普通模型后补跑通过。包含流场穷举、缓冲生命周期、补偿批次/颜色统计、
+  Core ML 包身份和预取、Metal compute 及高精度融合兼容性。
+- 120 帧源转换复用版、120 帧补偿批处理版，以及最终 600 帧成片的前 120 帧，
+  解码 framemd5 均与本轮起点完全一致。另跑 120 帧 `--inference-prefetch`，
+  framemd5 同样完全一致。ffprobe 确认最终 600 帧、7680×3840、
+  HEVC Main10、yuv420p10le、50/1 fps。
+
+临时视频、构建/诊断日志和旧版 worktree 在结果归档后清理，原始输入及模型保留。
