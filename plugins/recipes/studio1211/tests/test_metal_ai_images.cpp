@@ -1,4 +1,5 @@
 #include "pano/recipes/studio1211/metal_ai_images.hpp"
+#include "pano/recipes/studio1211/metal_ai_compute.hpp"
 #include "pano/recipes/studio1211/optical_flow.hpp"
 #include "pano/recipes/studio1211/dynamic_seam.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
@@ -39,6 +40,20 @@ int main() {
   {auto again=gpu.value()->importTextures(texture.value(),texture.value(),tiny);if(!again)return 1;}
   auto big=tiny;big.width=7680;big.height=1536;
   if(gpu.value()->readSmallTexture(texture.value(),big)){std::puts("large texture CPU readback allowed");return 1;}
+  {
+    auto published=std::move(target).value().publish(immediateCompletion());if(!published)return 1;
+    ImageSurface input{tiny,published.value()};std::array<ImageSurface,2> inputs{input,input};
+    auto output0=pool.value()->acquireImage(tiny),output1=pool.value()->acquireImage(tiny);
+    if(!output0||!output1)return 1;
+    std::array<WritableLease,2> outputs{std::move(output0).value(),std::move(output1).value()};
+    ComputeRequest request;request.kernel=kAiPrepareKernel;request.imageInputCount=2;request.outputCount=2;
+    request.parameterBytes=sizeof(AiPrepareKernelParameters);request.output=tiny;request.output.width=960;request.output.height=96;
+    Studio1211MetalAiCompute provider(pool.value(),gpu.value(),nullptr);
+    AiPrepareKernelParameters params;
+    auto result=provider.submit(request,inputs,{},std::as_bytes(std::span{&params,1}),outputs);
+    if(result){std::puts("native provider accepted wrong output dimensions");return 1;}
+    if(!outputs[0].valid()||!outputs[1].valid()){std::puts("failed native output was published");return 1;}
+  }
   int errors = 0;
   std::mt19937 rng(9891);
   auto same = [&](const h::ImageBuffer &a, const h::ImageBuffer &b,

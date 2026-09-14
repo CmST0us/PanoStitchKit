@@ -273,6 +273,7 @@ int main() {
     {
         AiTemporalState referenceState;
         AiTemporalState splitState;
+        AiTemporalState geometryState;
         const ImageBuffer moved = makeSeam(11U, true);
         const ImageSpan movedSpan = moved.span();
         const ImageSpan* frames[2] = {&secondSpan, &movedSpan};
@@ -303,6 +304,15 @@ int main() {
                             splitFrame.error().message().c_str());
                 return 1;
             }
+            auto geometryFrame = composeAiFlowWithThresholds(firstSpan.descriptor.width,
+                firstSpan.descriptor.height, prepared.value().firstMotion.span(),
+                prepared.value().secondMotion.span(), model.value(), reference.flowThresholds,
+                {}, &geometryState);
+            if (!geometryFrame) return 1;
+            compare(reference, geometryFrame.value(), "GPU geometry-only flow composition");
+            auto invalid = composeAiFlowWithThresholds(firstSpan.descriptor.width,
+                firstSpan.descriptor.height, {}, {}, model.value(), {}, {}, nullptr);
+            if (invalid) {std::puts("empty thresholds accepted"); return 1;}
             split = std::move(splitFrame).value();
         }
         compare(reference, split, "带时序第二帧");

@@ -113,3 +113,78 @@ Runtime同帧两消费者只搬运一次、下一帧重新搬运、不同发布�
 已验证最终视频600帧、HEVC Main10、7680×3840、yuv420p10le、50/1fps。
 默认模型选择和显式相对模型路径均完成真实素材导出验证。架构边界5项全部通过。
 临时视频、profile日志、历史构建worktree在结果归档后清理；输入素材与资源模型保留。
+
+## 2026-09-15：普通接缝大图常驻 Metal
+
+新增 `studio1211.metal.ai` 每会话 provider。PanoRect输出纹理直接在GPU上转换为
+RGBA共享缓冲，prepare/motion/warp/补偿融合在Metal执行，融合输出直接写到柱面
+所用纹理。仅光流小网格、掩码、列边界、补偿统计小图及参数由CPU处理。
+时序光流和补偿算法沿用原实现，没有换模型、降低分辨率或跳帧。
+
+把flow后处理拆为基于几何与预计算阈值的入口；CPU入口也走同一个核心函数。
+GPU列扫描逐字节阈值对齐原实现，小掩码保留Carotene七位权重及两次字节舍入。
+原始BGRA纹理读取时转成逻辑RGBA，保持补偿统计与原路径的通道顺序；避免上轮
+BGRA全链直通产生的差异。融合与写回在同一个command buffer内完成。
+
+模型接口仍为host，因此**不是整条链零传输**。执行计划显示的跨host边从
+141,557,760降为1,105,920字节/帧（减少99.22%），剩余为模型输入和输出流场。
+此数字仅是图上的边，provider内部的小图/列结果读取不包含在内。
+常驻路径禁止大图shared buffer借用失败后回落到CPU复制，也禁止warp回落到
+CPU参考实现；这些不支持的情况会报错。图像缓冲数量有界，视图持有期间不得
+覆盖缓存；原始与warp视图分开保护，允许跨线程释放，每会话独立持有。
+
+### 同素材同二进制600帧对照
+
+保持7680×3840 Main10、50fps、60Mbps、颜色补偿、EIS，12秒片段。
+`--host-ordinary-stages` 恢复上轮host阶段布局，仍使用Metal图像算子；默认常驻路径
+使用相同模型和数值算法。进度第50→550帧计算稳态；总耗时含启动与编码收尾。
+构建、测试和ffmpeg对拍均未与导出计时并行。
+
+| 路径 | 总耗时 | 稳态 | 总耗时/12秒 |
+| --- | ---: | ---: | ---: |
+| host阶段，同二进制对照 | 45.360s | 14.709fps | 3.780× |
+| GPU大图常驻，最终版 | 25.443s | 25.049fps | 2.120× |
+
+前两次常驻路径复测为26.684s/24.463fps及25.079s/25.445fps。
+最终对照总时间减少43.9%，稳态吞吐提升70.3%；**尚未达到50fps的1:1导出**。
+历史a612b40799在上一轮同素材测得47.6–48.0fps，仍快于当前路径。
+
+`/usr/bin/time -l` 最终对照：maximum resident set size由692,617,216降至
+401,522,688字节；peak memory footprint由1,408,255,344降至1,329,562,824字节。
+RSS不是GPU总内存占用，不能将前者当作整条管线的全部内存。
+
+独立12帧profile（各scope去前2次取中位数，含等待、不可相加）：
+
+| 范围 | 中位数 |
+| --- | ---: |
+| coreml.prediction | 4.010ms |
+| ordinary.native.compose | 25.172ms |
+| ordinary native import | 0.745ms |
+| ordinary native bounds | 1.677ms |
+| ordinary native mask | 0.682ms |
+| ordinary Metal warp | 1.883ms |
+| compensation prepare | 1.794ms |
+| ordinary Metal compensated blend | 1.872ms |
+
+剩余提升方向是小图补偿统计/求解、flow后处理与提交等待；本次完成的是大图
+GPU常驻，不将它等同于所有CPU工作已经消除。
+
+### 使用与验证
+
+CLI普通颜色补偿模式默认启用；`--host-ordinary-stages` 用于回退对照。
+SDK直接注册时设置 `Studio1211Assets::residentOrdinaryImages=true`，适用于标准
+普通CPST图，需关闭垂直alpha边缘过滤并有页对齐共享Metal缓冲。无颜色补偿和CPU
+诊断模式的CLI保留host路径。高精度路径不受此开关影响。
+
+```sh
+/usr/bin/time -l build/macos-dev/bin/pano-export \
+  '/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV' /tmp/ordinary-resident.mp4 \
+  --resources "$PWD/resources/dji-studio/1.2.11-build28782" \
+  --frames 600 --output 7680x3840 --progress-every 50
+```
+
+新增/扩展验证：GPU列边界的0/0.5/0.99/1阈值、Carotene掩码、纹理字节往返、
+活跃视图防覆写与跨线程释放、拒绝大纹理CPU读取、错误输出几何不发布、几何入口
+两帧时序对拍及无效阈值拒绝。相关6项回归与5项架构边界检查通过。
+120帧真实素材解码framemd5与本轮host阶段参考全部一致；不代表与历史版逐字节一致。
+临时成片及日志在结果归档后清理，保留输入OSV与资源模型。

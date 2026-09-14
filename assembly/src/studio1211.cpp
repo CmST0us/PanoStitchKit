@@ -111,7 +111,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         auto added=registry.addPerSession<ComputeProviding>(kStudio1211MetalAi,*machine.gpuDevice(),
             [pool]() -> std::shared_ptr<ComputeProviding> {
                 auto images=recipes::studio1211::makeResidentMetalAiImages();
-                auto statistics=recipes::studio1211::MetalCompensation::create();
+                auto statistics=recipes::studio1211::MetalCompensation::create(true);
                 if(!images||!statistics)return nullptr;
                 return std::make_shared<recipes::studio1211::Studio1211MetalAiCompute>(
                     pool,std::move(images).value(),std::move(statistics).value());

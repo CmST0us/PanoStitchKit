@@ -9,7 +9,7 @@ namespace pano::recipes::studio1211 {
 // statistical solvers and their temporal history remain in AiCompensationDriver.
 class MetalCompensation final : public AiCompensationStatistics {
   public:
-    static Result<std::shared_ptr<MetalCompensation>> create();
+    static Result<std::shared_ptr<MetalCompensation>> create(bool requireSharedInputs = false);
     ~MetalCompensation();
     Result<platforms::host::CompensationPreparedImages>
     prepare(const platforms::host::ImageSpan &, const platforms::host::ImageSpan &,

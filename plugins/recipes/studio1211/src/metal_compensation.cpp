@@ -237,6 +237,7 @@ Status validate(host::ImageSpan a, host::ImageSpan b) {
 }
 } // namespace
 struct MetalCompensation::State {
+    bool requireSharedInputs = false;
     metal::MetalContext context;
     std::unique_ptr<metal::MetalResourceCache> cache;
     std::mutex mutex;
@@ -246,6 +247,8 @@ struct MetalCompensation::State {
             if (auto borrowed = metal::borrowSharedBuffer(context.runtime(), context.device(), image.data,
                                       image.rowStride * image.descriptor.height))
                 return Buffer{borrowed, const_cast<std::uint8_t*>(image.data)};
+        if(requireSharedInputs)return makeError(domain::platform,ErrorCode::unsupported,
+            "Resident compensation requires page-aligned shared Metal buffers");
         auto buffer =
             cache->buffer(slot, std::size_t(image.descriptor.width) * image.descriptor.height * 4);
         if (!buffer)
@@ -273,8 +276,9 @@ struct MetalCompensation::State {
 };
 MetalCompensation::MetalCompensation(std::unique_ptr<State> state) : state_(std::move(state)) {}
 MetalCompensation::~MetalCompensation() = default;
-Result<std::shared_ptr<MetalCompensation>> MetalCompensation::create() {
+Result<std::shared_ptr<MetalCompensation>> MetalCompensation::create(bool requireSharedInputs) {
     auto state = std::make_unique<State>();
+    state->requireSharedInputs = requireSharedInputs;
     if (auto status = state->context.initialize(source, false); !status)
         return std::move(status).error();
     state->cache = std::make_unique<metal::MetalResourceCache>(state->context.runtime(),
