@@ -188,3 +188,89 @@ SDK直接注册时设置 `Studio1211Assets::residentOrdinaryImages=true`，适�
 两帧时序对拍及无效阈值拒绝。相关6项回归与5项架构边界检查通过。
 120帧真实素材解码framemd5与本轮host阶段参考全部一致；不代表与历史版逐字节一致。
 临时成片及日志在结果归档后清理，保留输入OSV与资源模型。
+
+## 2026-09-15：共享小图、批量提交、GPU 统计与普通 NN 预取
+
+实现分为 `9327996`、`cc66195`、`f9aaa1f` 三批，均推送 GitHub / GitLab。
+没有换模型、减分辨率、跳帧或改变补偿历史。当前四项进展：
+
+- 将初始列边界与两路小掩码合成一次提交；warp 后覆盖范围扫描附在 warp 命令中。
+- 模型输入、motion、流场使用显式启用的 shared MTLBuffer 纹理视图，Core ML
+  直接映射同一份内存。motion 直接绑定模型 backing buffer，避免页大小不整除时
+  落入小图复制。计划上的 host 传输边已消除；CPU 仍读取小网格及统计向量，
+  **不代表所有数据都由 GPU 消费**。prepare/compose 仍各自转换源纹理一次。
+- 直方图、颜色、边缘光度的逐像素扫描移到 Metal。保留每列原始 y 顺序、每次
+  half 舍入、明确的 FMA 顺序，以及 CPU 上的向量求解和时序历史。
+  native 每会话实例将裁剪/模糊后的 GPU 缓冲直接交给统计核，视图存活期间禁止
+  scratch 覆写。可共享的 host/high-precision 实例仍返回独立拥有的准备图像。
+  直方图比较掩码接口仍有小图复制，可继续优化。
+- 普通 Core ML 支持 `prepare/submitPrepared`，使用现有有界解码流水线。
+  完整预测在 producer 执行，consumer 发布所属帧的输出；包绑定输入租约和独立
+  provider 身份，丢弃不会推进历史。模型及复用输入缓冲加锁，输出由各包独立拥有。
+  `--inference-prefetch` 显式启用，**没有默认开启**：此素材稳态无净收益且内存更高。
+
+### 600 帧对照
+
+相同输入及 7680×3840 HEVC Main10 / 50 fps / 60 Mbps / 颜色补偿 / EIS。
+片段 12 秒，总耗时包括进程启动、模型/管线初始化及编码收尾；稳态取第 50→550 帧。
+构建、测试、ffmpeg 对拍均未与计时导出并行。原始时间点与统计保存在
+[机器可读结果](ordinary-gpu-statistics-2026-09-15.json)。
+
+| 路径 | 总耗时 | 稳态 | 总耗时 / 12 秒 |
+| --- | ---: | ---: | ---: |
+| 上轮大图常驻参考 | 25.443s | 25.049fps | 2.120× |
+| 本轮同版，CPU 统计 | 27.140s | 24.440fps | 2.262× |
+| 本轮 GPU 统计，默认 | 21.977s | 29.404fps | 1.831× |
+| 本轮 GPU 统计 + NN 预取 | 22.194s | 29.383fps | 1.850× |
+
+GPU 默认首次测量为 23.319s / 29.384fps；初始化波动会影响短片段总时间。
+同版统计开关对照总耗时减少 **19.0%**，稳态提高 **20.3%**。
+与上轮大图常驻参考相比，稳态提高 **17.4%**。距离 50 fps 仍有差距：当前稳态
+约 34ms/帧，目标是 20ms/帧。NN 预取本次没有提高稳态吞吐，不能把重叠当作加速证据。
+
+`/usr/bin/time -l` 同版 CPU 统计 / GPU 默认 / GPU+预取的 peak memory footprint
+分别为 **1,322,108,056 / 1,943,274,816 / 2,279,343,448 字节**；maximum RSS
+分别为 389,054,464 / 392,265,728 / 393,216,000 字节。GPU 统计增加了峰值内存足迹，
+预取进一步增加约 336 MB；这些是进程峰值，包含初始化，不能当作稳态 GPU 内存。
+
+### 分项与剩余工作
+
+独立 12 帧 profile，每项去前两次取中位数，嵌套范围含等待、不可相加：
+
+| 范围 | 中位数 |
+| --- | ---: |
+| ordinary.native.compose | 14.980ms |
+| ordinary.native.flow | 4.082ms |
+| ordinary.native.compensation_analysis（含准备、扫描、求解） | 4.224ms |
+| coreml.prediction | 3.838ms |
+| compensation prepare | 1.800ms |
+| compensation edge statistics | 0.318ms |
+| compensation histogram | 0.286ms |
+| compensation color statistics | 0.248ms |
+| compensation.edge_solve | 0.514ms |
+| ordinary.native.seam | 0.243ms |
+| ordinary Metal warp（含覆盖范围扫描） | 2.324ms |
+| ordinary inspection batch | 1.242ms |
+| Metal rotation + packing batch | 2.553ms |
+
+下一步应针对约 4.1ms 的流场后处理，以及 8K 映射/格式转换之间的读写与等待做
+独立实验。还可消除重复源纹理转换、比较掩码复制；本次没有宣称这些已经完成。
+NN 预测仍约 3.8ms，直接去掉它不足以填平 34→20ms 的差距。
+
+### 验证与开关
+
+共享资源的代次、映射行跨度、就绪失败、映射保活与尺寸拒绝通过；批量边界/掩码、
+warp+覆盖范围与原路径一致。GPU 三类统计在随机 RGBA/BGRA、alpha 252–255、
+全透明/全不透明、宽度非整线程组及真实 DSP 网格上与 CPU 逐项精确一致。
+准备视图的防覆写、跨线程释放、共享 provider 的独立图像，以及 Core ML 预取包
+错帧/异种包拒绝、丢弃不推进计数、并发 prepare 与 publish 均有用例。
+7 项相关回归（含真实普通模型）和 5 项架构边界检查通过。
+
+120 帧真实素材 framemd5 与本轮起点 `80aaef4` 完全一致，最终 600 帧成片的前
+120 帧也完全一致。ffprobe 确认最终成片 600 帧、7680×3840、HEVC Main10、
+yuv420p10le、50/1 fps。此证据不代表与历史 `a612b40799` 逐字节一致。
+
+默认命令沿用上一节。`--cpu-compensation-statistics` 仅将普通统计扫描切回 CPU，
+保留 GPU 准备/合成，供同版性能对照；SDK 对应 `gpuCompensationStatistics=false`。
+`--inference-prefetch` 显式开启有界普通 NN 预取，需解码流水线。
+临时成片、原始 profile/构建日志在结果归档后删除；输入 OSV 和模型资源保留。
