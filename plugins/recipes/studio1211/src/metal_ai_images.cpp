@@ -5,6 +5,7 @@
 #include "pano/platforms/metal/resource_cache.hpp"
 #include "pano/recipes/studio1211/metal_compensation.hpp"
 #include <cmath>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 namespace pano::recipes::studio1211 {
@@ -89,11 +90,12 @@ Status valid(h::ImageSpan a) {
                      "Invalid ordinary Metal image");
   return success();
 }
-class Images final : public AiImageProcessing {
+class Images final : public AiImageProcessing, public std::enable_shared_from_this<Images> {
   m::MetalContext ctx;
   std::shared_ptr<MetalCompensation> compensation;
   std::unique_ptr<m::MetalResourceCache> cache;
   std::mutex mutex;
+  std::atomic<bool> warpedViewsLive{false};
   using Buffer = m::MetalResourceCache::MappedBuffer;
   Result<Buffer> upload(const std::string &name, h::ImageSpan a) {
     if (a.rowStride == size_t(a.descriptor.width) * 4)
@@ -275,7 +277,17 @@ public:
     d.validRegion = {};
     return read(out.value(), d);
   }
-  Result<FlowWarpedPair> warp(h::ImageSpan a, h::ImageSpan b,
+  Result<FlowWarpedPair> warp(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f) override {
+    auto v=warpViews(a,b,f);if(!v)return std::move(v).error();
+    auto x=h::ImageBuffer::allocate(a.descriptor),y=h::ImageBuffer::allocate(b.descriptor);
+    if(!x)return std::move(x).error();if(!y)return std::move(y).error();
+    for(size_t row=0;row<a.descriptor.height;row++) {
+      std::memcpy(x.value().row(row),v.value().upper.row(row),a.descriptor.width*4);
+      std::memcpy(y.value().row(row),v.value().lower.row(row),b.descriptor.width*4);
+    }
+    return FlowWarpedPair{std::move(x).value(),std::move(y).value()};
+  }
+  Result<AiWarpedViews> warpViews(h::ImageSpan a, h::ImageSpan b,
                               const AiFlowResult &f) override {
     if (auto s = valid(a); !s)
       return std::move(s).error();
@@ -284,7 +296,7 @@ public:
     // Rare explicit alpha-filter and legacy full-grid cases keep their
     // reference path.
     if (f.filteredVerticalAlphaEdges || f.alignmentGrid.values.empty())
-      return warpAiFlowAlignedPair(a, b, f);
+      return ownedAiWarpedViews(warpAiFlowAlignedPair(a, b, f));
     auto grid = f.alignmentGrid.span();
     if (auto s = grid.validate(); !s)
       return std::move(s).error();
@@ -308,6 +320,8 @@ public:
           return makeError(domain::platform, ErrorCode::invalidArgument,
                            "Invalid flow value");
     std::lock_guard lock(mutex);
+    if(warpedViewsLive.load(std::memory_order_acquire))
+      return makeError(domain::platform,ErrorCode::notReady,"Previous ordinary warp views are still in use");
     m::AutoreleasePool pool(ctx.runtime());
     auto flow = cache->buffer("warp.flow", grid.width * grid.height * 8);
     if (!flow)
@@ -353,12 +367,17 @@ public:
             m::commitAndWait(ctx.runtime(), command, "ordinary Metal warp");
         !s)
       return std::move(s).error();
-    auto x = read(results[0], a.descriptor), y = read(results[1], b.descriptor);
-    if (!x)
-      return std::move(x).error();
-    if (!y)
-      return std::move(y).error();
-    return FlowWarpedPair{std::move(x).value(), std::move(y).value()};
+    struct Owner {
+      std::shared_ptr<Images> images;
+      ~Owner(){images->warpedViewsLive.store(false,std::memory_order_release);}
+    };
+    auto owner=std::make_shared<Owner>();
+    owner->images=shared_from_this();
+    warpedViewsLive.store(true,std::memory_order_release);
+    return AiWarpedViews{
+      h::ImageSpan{static_cast<const uint8_t*>(results[0].contents),size_t(a.descriptor.width)*4,a.descriptor},
+      h::ImageSpan{static_cast<const uint8_t*>(results[1].contents),size_t(b.descriptor.width)*4,b.descriptor},owner};
+
   }
 };
 } // namespace

@@ -4,6 +4,7 @@
 #include "pano/core/cpu_affinity.hpp"
 
 #include <chrono>
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -259,12 +260,23 @@ Result<std::vector<ImageSurface>> StageExecutor::runRange(
         for (ImageSurface& image : inputs.value().images) {
             if (!image.valid() || image.domain() == stage.domain) continue;
             if (nativelyShared(image.domain(), stage.domain)) continue;
+            const auto cached = std::find_if(execution.transferredImages.begin(),
+                execution.transferredImages.end(), [&](const auto& entry) {
+                    return entry.device == stage.device && entry.destination.domain() == stage.domain &&
+                        entry.source.lease().samePublication(image.lease()) &&
+                        entry.source.descriptor() == image.descriptor();
+                });
+            if (cached != execution.transferredImages.end()) {
+                image = cached->destination;
+                continue;
+            }
             auto mover = transfer();
             if (!mover) return std::move(mover).error();
             auto moved = mover.value()->image(image, stage.device, stage.domain);
             if (!moved) {
                 return std::move(moved).error().with("stage", stage.name);
             }
+            execution.transferredImages.push_back({image, moved.value(), stage.device});
             image = std::move(moved).value();
         }
         for (BufferSurface& buffer : inputs.value().buffers) {
