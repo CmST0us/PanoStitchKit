@@ -45,3 +45,13 @@ resampling with four bounded gathers at NNFlow's two correlation shapes, using
 fixed synthetic inputs and explicit all/GPU policies. Results include wrapper
 costs and are not a full-model speedup or temporal-quality guarantee. Models and
 JSON stay inside the output directory; delete it after recording measurements.
+
+For full-model research, `coreml_patch_large_resamples.py` copies a compiled NNFlow
+and splices only its eight `[1152,1,9,9]` resamples. Supply `--source-sha256` for
+`model.mil`; the source and replacement must use the same MIL opset (NNFlow uses
+iOS17). Generate the replacement with
+`program(1152, 12, 96, True, ct.target.iOS17)` from the experiment module, convert
+with that deployment target and compile it. The compiled representation is
+implementation-specific, so the splicer is a research tool, not a general model
+converter. The product's opt-in variant embeds only our generated gather program,
+with no learned weights, and validates the verified source shape/opset/count.

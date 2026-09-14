@@ -6,6 +6,7 @@
 
 add_library(pano_recipe_highprecision STATIC
     src/compute.cpp
+    src/flow_resample.cpp
     src/inference.cpp
     src/models.cpp
     src/post_process.cpp
@@ -104,4 +105,10 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     target_link_libraries(pano_test_highprecision_metal_post PRIVATE Pano::RecipeHighPrecision)
     add_test(NAME recipe.highprecision.metal_post COMMAND pano_test_highprecision_metal_post)
     set_tests_properties(recipe.highprecision.metal_post PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_highprecision_flow_resample tests/test_flow_resample.cpp)
+    target_link_libraries(pano_test_highprecision_flow_resample PRIVATE Pano::RecipeHighPrecision)
+    add_test(NAME recipe.highprecision.flow_resample COMMAND pano_test_highprecision_flow_resample)
 endif()

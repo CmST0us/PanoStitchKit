@@ -68,7 +68,7 @@ public:
          std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
          bool metalPreparation = true, bool metalTensorIO = true,
          std::optional<CoreMlComputeUnits> flowUnits = std::nullopt,
-         bool overlapModelPreparation = true, bool nativeMetalPost = false);
+         bool overlapModelPreparation = true, bool nativeMetalPost = false, bool gatherFlowResamples = false);
 
   ~HighPrecisionInference() override;
 

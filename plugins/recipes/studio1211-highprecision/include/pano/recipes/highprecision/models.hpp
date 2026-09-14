@@ -70,7 +70,7 @@ private:
 class FlowModel {
 public:
     static Result<std::unique_ptr<FlowModel>> open(
-        const std::string& modelRoot, CoreMlComputeUnits units);
+        const std::string& modelRoot, CoreMlComputeUnits units, bool gatherResamples = false);
 
     Result<Flows> predict(const std::vector<float>& first,
                           const std::vector<float>& second,

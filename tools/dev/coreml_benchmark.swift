@@ -8,6 +8,7 @@ func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(1)
 }
+func run() throws {
 let args = CommandLine.arguments
 guard args.count == 7, let iterations = Int(args[5]), iterations > 0,
       let warmup = Int(args[6]), warmup >= 0 else {
@@ -83,3 +84,5 @@ let json = try JSONSerialization.data(withJSONObject: result, options: [.prettyP
 try json.write(to: outputRoot.appendingPathComponent("timing.json"), options: .withoutOverwriting)
 FileHandle.standardOutput.write(json)
 FileHandle.standardOutput.write(Data("\n".utf8))
+}
+do { try run() } catch { fail(error.localizedDescription) }

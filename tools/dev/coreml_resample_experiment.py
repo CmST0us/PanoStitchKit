@@ -15,10 +15,10 @@ from coremltools.converters.mil import Builder as mb
 from coremltools.converters.mil.mil import types
 
 
-def program(batch, height, width, gathered):
+def program(batch, height, width, gathered, target=ct.target.iOS16):
     @mb.program(input_specs=[mb.TensorSpec((batch, 1, height, width), dtype=types.fp16),
                              mb.TensorSpec((batch, 9, 9, 2), dtype=types.fp16)],
-                opset_version=ct.target.iOS16)
+                opset_version=target)
     def main(image, coordinates):
         if not gathered:
             return mb.resample(x=image, coordinates=coordinates, sampling_mode="bilinear",
@@ -42,6 +42,8 @@ def program(batch, height, width, gathered):
                                                    y=mb.less(x=xx,y=float(width))),
                                   y=mb.logical_and(x=mb.greater_equal(x=yy,y=0.0),
                                                    y=mb.less(x=yy,y=float(height))))
+            xx=mb.select(cond=good,a=xx,b=0.0)
+            yy=mb.select(cond=good,a=yy,b=0.0)
             cx = mb.cast(x=mb.clip(x=xx,alpha=0.0,beta=float(width-1)),dtype="int32")
             cy = mb.cast(x=mb.clip(x=yy,alpha=0.0,beta=float(height-1)),dtype="int32")
             at = mb.add(x=mb.add(x=cx,y=mb.mul(x=cy,y=width)),y=offsets)
