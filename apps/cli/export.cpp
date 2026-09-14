@@ -209,7 +209,7 @@ void usage() {
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
                 "  --flow-resample-gather  实验性 NNFlow 大批量采样改写（存在数值差异）\n"
-                "  --inference-prefetch    实验性跨帧预处理与 Backbone 流水线\n"
+                "  --inference-prefetch    跨帧预处理与 NN 推理流水线\n"
                 "  --fuse-metal-post       合并 Metal 颜色校正与 Blend 提交（需原生后处理）\n"
         "  --native-metal-post     实验性 Metal Warp/Blend（存在数值差异）\n"
                 "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
@@ -323,7 +323,7 @@ Result<Options> parseOptions(int argc, char** argv) {
             positional.push_back(argument);
         }
     }
-    if ((options.nativeMetalPost || options.inferencePrefetch || options.gatherFlowResamples) && !options.highPrecision)
+    if ((options.nativeMetalPost || options.gatherFlowResamples) && !options.highPrecision)
         return makeError(domain::kit,ErrorCode::invalidArgument,"Experimental inference options require --high-precision");
     if (options.fuseMetalPost && (!options.highPrecision || !options.nativeMetalPost ||
             !options.colorAdjust || options.cpuCompensation || options.hostOnly))
