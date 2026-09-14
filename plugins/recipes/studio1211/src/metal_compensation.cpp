@@ -249,6 +249,7 @@ struct MetalCompensation::State {
     using Buffer = metal::MetalResourceCache::MappedBuffer;
     std::atomic<bool> viewsLive{false};
     std::array<Buffer, 2> statisticsBuffers{};
+    Buffer comparisonBuffer{};
     std::uint32_t statisticsWidth = 0, statisticsHeight = 0;
 
     Result<Buffer> upload(const std::string &slot, host::ImageSpan image,
@@ -257,9 +258,11 @@ struct MetalCompensation::State {
             image.descriptor.width == statisticsWidth &&
             image.descriptor.height == statisticsHeight &&
             image.rowStride == std::size_t(statisticsWidth) * 4)
+        {
             for (auto &view : statisticsBuffers)
-                if (view.contents == image.data)
-                    return view;
+                if (view.contents == image.data)return view;
+            if(comparisonBuffer.contents==image.data)return comparisonBuffer;
+        }
         if (image.rowStride == std::size_t(image.descriptor.width) * 4)
             if (auto borrowed = metal::borrowSharedBuffer(context.runtime(), context.device(), image.data,
                                       image.rowStride * image.descriptor.height))
@@ -288,6 +291,114 @@ struct MetalCompensation::State {
             values[i] = half ? decodeBinary16(encodeBinary16(v)) : v;
         }
         return made;
+    }
+    struct HistogramWork { Buffer counts,hist,gray,mask; };
+    struct EdgeWork { Buffer counts,curves,infos,bins; };
+    Result<HistogramWork> encodeHistogram(void* command,Buffer first,Buffer second,Params p,
+                                          float masked,float valid,const std::string& prefix) {
+        const auto w=p.w,h=p.h;
+    p.iw = masked;
+    p.ih = valid;
+    auto norm = normalized(true);
+    auto counts = cache->buffer((prefix + "counts"), w * 3 * sizeof(int));
+    auto hist = cache->buffer((prefix + "histogram"), w * 48 * sizeof(int));
+    auto gray = cache->buffer((prefix + "gray"), w * 4 * sizeof(float));
+    auto mask = cache->buffer((prefix + "mask"), size_t(w) * h * 4);
+    if (!norm)
+        return std::move(norm).error();
+    if (!counts)
+        return std::move(counts).error();
+    if (!hist)
+        return std::move(hist).error();
+    if (!gray)
+        return std::move(gray).error();
+    if (!mask)
+        return std::move(mask).error();
+    void *buffers[] = {first.buffer,  second.buffer, norm.value().buffer,
+                       counts.value().buffer, hist.value().buffer,   gray.value().buffer,
+                       mask.value().buffer};
+    if (auto status = dispatch(command, "statHistogram", p, buffers, 1); !status)
+        return std::move(status).error();
+        return HistogramWork{counts.value(),hist.value(),gray.value(),mask.value()};
+    }
+    Result<EdgeWork> encodeEdge(void* command,Buffer first,Buffer second,Params p,
+                               float threshold,const std::string& prefix) {
+        const auto w=p.w,h=p.h;
+    p.iw = threshold;
+    p.ih = host::metalFastReciprocal(float(h));
+    auto norm = normalized(true);
+    auto reciprocals = cache->buffer((prefix + "reciprocals"), (h + 1) * 4 * sizeof(float));
+    auto counts = cache->buffer((prefix + "edge.counts"), w * 3 * sizeof(int));
+    auto curves = cache->buffer((prefix + "edge.curves"), w * 4 * sizeof(float));
+    auto infos = cache->buffer((prefix + "edge.infos"), 2 * 32 * 1920 * sizeof(float));
+    auto bins = cache->buffer((prefix + "edge.bins"), 2 * w * 16 * sizeof(int));
+    if (!norm)
+        return std::move(norm).error();
+    if (!reciprocals)
+        return std::move(reciprocals).error();
+    if (!counts)
+        return std::move(counts).error();
+    if (!curves)
+        return std::move(curves).error();
+    if (!infos)
+        return std::move(infos).error();
+    if (!bins)
+        return std::move(bins).error();
+    auto *r = static_cast<float *>(reciprocals.value().contents);
+    for (unsigned n = 0; n <= h; ++n) {
+        r[n * 4] = n > 1 ? host::metalFastReciprocal(float(n) - 1.0f) : 0;
+        r[n * 4 + 1] = n ? std::max(.1f, 4.0f * host::metalFastReciprocal(float(n))) : .1f;
+        r[n * 4 + 2] = host::metalFastReciprocal(std::fma(float(n), .4f, 1e-5f));
+        r[n * 4 + 3] = 0;
+    }
+    std::memset(infos.value().contents, 0, 2 * 32 * 1920 * sizeof(float));
+    void *buffers[] = {first.buffer,       second.buffer, norm.value().buffer,
+                       reciprocals.value().buffer, counts.value().buffer, curves.value().buffer,
+                       infos.value().buffer,       bins.value().buffer};
+    if (auto status = dispatch(command, "statEdge", p, buffers, 1); !status)
+        return std::move(status).error();
+        return EdgeWork{counts.value(),curves.value(),infos.value(),bins.value()};
+    }
+    Result<host::HistogramStatistics> readHistogram(const HistogramWork& work,ImageDescriptor descriptor,bool copyMask) {
+        const auto w=descriptor.width,h=descriptor.height;
+    host::HistogramStatistics out;
+    if(copyMask) {
+    auto image = host::ImageBuffer::allocate(descriptor);
+    if (!image)
+        return std::move(image).error();
+    out.comparison = std::move(image).value();
+    std::memcpy(out.comparison.pixels.data(), work.mask.contents, size_t(w) * h * 4);
+    }
+    const auto *c = static_cast<int *>(work.counts.contents);
+    out.validLeft.assign(c, c + w);
+    out.validRight.assign(c + w, c + 2 * w);
+    out.matches.assign(c + 2 * w, c + 3 * w);
+    const auto *bins = static_cast<int *>(work.hist.contents);
+    out.histogram.assign(bins, bins + w * 48);
+    const auto *sums = static_cast<float *>(work.gray.contents);
+    out.gray.assign(sums, sums + w * 4);
+    return out;
+    }
+    host::EdgeFrameInput readEdge(const EdgeWork& work,unsigned w) {
+    host::EdgeFrameInput out;
+    auto *c = static_cast<int *>(work.counts.contents);
+    auto *v = static_cast<float *>(work.curves.contents);
+    for (unsigned i = 0; i < 3; ++i)
+        out.columns[i].assign(c + i * w, c + (i + 1) * w);
+    for (unsigned i = 0; i < 4; ++i)
+        out.curves[i].assign(v + i * w, v + (i + 1) * w);
+    v = static_cast<float *>(work.infos.contents);
+    c = static_cast<int *>(work.bins.contents);
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        out.lightInfos[eye].assign(v + eye * 32 * 1920, v + (eye + 1) * 32 * 1920);
+        out.histogram[eye].assign(1024, 0);
+        for (size_t x = 0; x < w; ++x) {
+            size_t block = std::min(x / std::max(size_t(w) / 64, size_t(1)), size_t(63));
+            for (unsigned k = 0; k < 16; ++k)
+                out.histogram[eye][block * 16 + k] += c[(eye * w + x) * 16 + k];
+        }
+    }
+    return out;
     }
     Status dispatch(void *command, const char *name, const Params &params,
                     std::span<void *const> buffers, std::size_t height) {
@@ -339,7 +450,7 @@ MetalCompensation::prepareViews(host::ImageSpan first, host::ImageSpan second, u
 Result<host::CompensationPreparedImages>
 MetalCompensation::prepareImpl(host::ImageSpan first, host::ImageSpan second, uint32_t top,
                                uint32_t roi, uint32_t width, uint32_t height,
-                               AiCompensationPreparedViews *views) {
+                               AiCompensationPreparedViews *views, const PreparedConsumer& consume) {
     if (auto s = validate(first, second); !s)
         return std::move(s).error();
     if (!width || !height || width > 16384 || height > 16384 || !roi ||
@@ -405,7 +516,9 @@ MetalCompensation::prepareImpl(host::ImageSpan first, host::ImageSpan second, ui
         if (auto s = state_->dispatch(command, "blurH", p, c, height); !s)
             return std::move(s).error();
     }
-    if (auto s = metal::commitAndWait(ctx.runtime(), command, "compensation prepare"); !s)
+    if(consume){auto status=consume(ctx,command,{blurred[0].buffer,blurred[1].buffer});
+        if(!status)return std::move(status).error();}
+    if (auto s = metal::commitAndWait(ctx.runtime(), command, consume?"compensation prepare + statistics":"compensation prepare"); !s)
         return std::move(s).error();
     if (views) {
         struct Owner {
@@ -655,47 +768,11 @@ Result<host::HistogramStatistics> MetalCompensation::histogram(host::ImageSpan a
         return std::move(first).error();
     if (!second)
         return std::move(second).error();
-    p.iw = masked;
-    p.ih = valid;
-    auto norm = state_->normalized(true);
-    auto counts = state_->cache->buffer("stats.counts", w * 3 * sizeof(int));
-    auto hist = state_->cache->buffer("stats.histogram", w * 48 * sizeof(int));
-    auto gray = state_->cache->buffer("stats.gray", w * 4 * sizeof(float));
-    auto mask = state_->cache->buffer("stats.mask", size_t(w) * h * 4);
-    if (!norm)
-        return std::move(norm).error();
-    if (!counts)
-        return std::move(counts).error();
-    if (!hist)
-        return std::move(hist).error();
-    if (!gray)
-        return std::move(gray).error();
-    if (!mask)
-        return std::move(mask).error();
-    void *buffers[] = {first.value().buffer,  second.value().buffer, norm.value().buffer,
-                       counts.value().buffer, hist.value().buffer,   gray.value().buffer,
-                       mask.value().buffer};
-    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
-    if (auto status = state_->dispatch(command, "statHistogram", p, buffers, 1); !status)
-        return std::move(status).error();
-    if (auto status = metal::commitAndWait(ctx.runtime(), command, "compensation histogram");
-        !status)
-        return std::move(status).error();
-    host::HistogramStatistics out;
-    auto image = host::ImageBuffer::allocate(a.descriptor);
-    if (!image)
-        return std::move(image).error();
-    out.comparison = std::move(image).value();
-    std::memcpy(out.comparison.pixels.data(), mask.value().contents, size_t(w) * h * 4);
-    const auto *c = static_cast<int *>(counts.value().contents);
-    out.validLeft.assign(c, c + w);
-    out.validRight.assign(c + w, c + 2 * w);
-    out.matches.assign(c + 2 * w, c + 3 * w);
-    const auto *bins = static_cast<int *>(hist.value().contents);
-    out.histogram.assign(bins, bins + w * 48);
-    const auto *sums = static_cast<float *>(gray.value().contents);
-    out.gray.assign(sums, sums + w * 4);
-    return out;
+    void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+    auto work=state_->encodeHistogram(command,first.value(),second.value(),p,masked,valid,"stats.");
+    if(!work)return std::move(work).error();
+    if(auto status=metal::commitAndWait(ctx.runtime(),command,"compensation histogram");!status)return std::move(status).error();
+    return state_->readHistogram(work.value(),a.descriptor,true);
 }
 Result<host::ColorStatistics> MetalCompensation::color(host::ImageSpan a, host::ImageSpan b,
                                                        host::ImageSpan maskImage,
@@ -794,61 +871,38 @@ Result<host::EdgeFrameInput> MetalCompensation::edge(host::ImageSpan a, host::Im
         return std::move(first).error();
     if (!second)
         return std::move(second).error();
-    p.iw = threshold;
-    p.ih = host::metalFastReciprocal(float(h));
-    auto norm = state_->normalized(true);
-    auto reciprocals = state_->cache->buffer("stats.reciprocals", (h + 1) * 4 * sizeof(float));
-    auto counts = state_->cache->buffer("stats.edge.counts", w * 3 * sizeof(int));
-    auto curves = state_->cache->buffer("stats.edge.curves", w * 4 * sizeof(float));
-    auto infos = state_->cache->buffer("stats.edge.infos", 2 * 32 * 1920 * sizeof(float));
-    auto bins = state_->cache->buffer("stats.edge.bins", 2 * w * 16 * sizeof(int));
-    if (!norm)
-        return std::move(norm).error();
-    if (!reciprocals)
-        return std::move(reciprocals).error();
-    if (!counts)
-        return std::move(counts).error();
-    if (!curves)
-        return std::move(curves).error();
-    if (!infos)
-        return std::move(infos).error();
-    if (!bins)
-        return std::move(bins).error();
-    auto *r = static_cast<float *>(reciprocals.value().contents);
-    for (unsigned n = 0; n <= h; ++n) {
-        r[n * 4] = n > 1 ? host::metalFastReciprocal(float(n) - 1.0f) : 0;
-        r[n * 4 + 1] = n ? std::max(.1f, 4.0f * host::metalFastReciprocal(float(n))) : .1f;
-        r[n * 4 + 2] = host::metalFastReciprocal(std::fma(float(n), .4f, 1e-5f));
-        r[n * 4 + 3] = 0;
-    }
-    std::memset(infos.value().contents, 0, 2 * 32 * 1920 * sizeof(float));
-    void *buffers[] = {first.value().buffer,       second.value().buffer, norm.value().buffer,
-                       reciprocals.value().buffer, counts.value().buffer, curves.value().buffer,
-                       infos.value().buffer,       bins.value().buffer};
-    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
-    if (auto status = state_->dispatch(command, "statEdge", p, buffers, 1); !status)
-        return std::move(status).error();
-    if (auto status = metal::commitAndWait(ctx.runtime(), command, "compensation edge statistics");
-        !status)
-        return std::move(status).error();
-    host::EdgeFrameInput out;
-    auto *c = static_cast<int *>(counts.value().contents);
-    auto *v = static_cast<float *>(curves.value().contents);
-    for (unsigned i = 0; i < 3; ++i)
-        out.columns[i].assign(c + i * w, c + (i + 1) * w);
-    for (unsigned i = 0; i < 4; ++i)
-        out.curves[i].assign(v + i * w, v + (i + 1) * w);
-    v = static_cast<float *>(infos.value().contents);
-    c = static_cast<int *>(bins.value().contents);
-    for (unsigned eye = 0; eye < 2; ++eye) {
-        out.lightInfos[eye].assign(v + eye * 32 * 1920, v + (eye + 1) * 32 * 1920);
-        out.histogram[eye].assign(1024, 0);
-        for (size_t x = 0; x < w; ++x) {
-            size_t block = std::min(x / std::max(size_t(w) / 64, size_t(1)), size_t(63));
-            for (unsigned k = 0; k < 16; ++k)
-                out.histogram[eye][block * 16 + k] += c[(eye * w + x) * 16 + k];
-        }
-    }
+    void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+    auto work=state_->encodeEdge(command,first.value(),second.value(),p,threshold,"stats.");
+    if(!work)return std::move(work).error();
+    if(auto status=metal::commitAndWait(ctx.runtime(),command,"compensation edge statistics");!status)return std::move(status).error();
+    return state_->readEdge(work.value(),w);
+}
+Result<AiCompensationAnalysisInputs> MetalCompensation::prepareAnalysis(
+    host::ImageSpan a,host::ImageSpan b,uint32_t top,uint32_t roi,uint32_t w,uint32_t h,
+    float masked,float valid,float threshold) {
+    if(!state_->requireSharedInputs || !state_->gpuStatistics)
+        return AiCompensationStatistics::prepareAnalysis(a,b,top,roi,w,h,masked,valid,threshold);
+    if(w<32||w>1920||!std::isfinite(masked)||masked<0||masked>1||
+       !std::isfinite(valid)||valid<0||valid>1||!std::isfinite(threshold)||threshold<0||threshold>1)
+        return makeError(domain::platform,ErrorCode::invalidArgument,"Invalid batched compensation statistics");
+    State::HistogramWork hist;State::EdgeWork edge;
+    AiCompensationAnalysisInputs out;
+    auto prepared=prepareImpl(a,b,top,roi,w,h,&out.prepared,
+        [&](metal::MetalContext&,void* command,const std::array<void*,2>& images)->Status {
+            Params p;p.w=w;p.h=h;p.red=a.descriptor.channels==ChannelOrder::bgra?2:0;
+            auto first=State::Buffer{images[0],nullptr},second=State::Buffer{images[1],nullptr};
+            auto hw=state_->encodeHistogram(command,first,second,p,masked,valid,"frame.");
+            if(!hw)return std::move(hw).error();hist=hw.value();
+            auto ew=state_->encodeEdge(command,first,second,p,threshold,"frame.");
+            if(!ew)return std::move(ew).error();edge=ew.value();
+            state_->comparisonBuffer=hist.mask;return success();
+        });
+    if(!prepared)return std::move(prepared).error();
+    auto descriptor=out.prepared.statistics[0].descriptor;
+    auto histogram=state_->readHistogram(hist,descriptor,false);if(!histogram)return std::move(histogram).error();
+    out.collected.histogram=std::move(histogram).value();out.collected.edge=state_->readEdge(edge,w);
+    out.collected.comparisonView={static_cast<const uint8_t*>(hist.mask.contents),size_t(w)*4,descriptor};
+    out.collected.owner=out.prepared.owner;
     return out;
 }
 } // namespace pano::recipes::studio1211

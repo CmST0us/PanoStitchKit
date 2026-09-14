@@ -79,7 +79,8 @@ struct CompensationAnalyzedImages {
 Result<CompensationAnalyzedImages> analyzeCompensationImages(
     const platforms::host::ImageSpan &first, const platforms::host::ImageSpan &second,
     const CompensationImageState &state, const CompensationImageOptions &options,
-    CompensationPixelStatistics *statistics = nullptr);
+    CompensationPixelStatistics *statistics = nullptr,
+    const CompensationCollectedStatistics* collected = nullptr);
 
 // —— 一帧补偿的最后一步：摆成 `ColumnCompensationView` 的形状 ——
 //
@@ -180,7 +181,8 @@ public:
     // 返回的 storage 自己持有底下的数组；`view()` 出来的 span 指向它。
     Result<CompensationAdvancedFrame> advance(const platforms::host::ImageSpan &first,
                                               const platforms::host::ImageSpan &second,
-                                              CompensationPixelStatistics *statistics = nullptr);
+                                              CompensationPixelStatistics *statistics = nullptr,
+    const CompensationCollectedStatistics* collected = nullptr);
 
     // 等价于重建一个分析器：清掉历史与首帧标志。
     void reset();

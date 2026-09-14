@@ -89,6 +89,10 @@ struct AiCompensationPreparedViews {
     std::array<platforms::host::ImageSpan, 2> statistics;
     std::shared_ptr<void> owner;
 };
+struct AiCompensationAnalysisInputs {
+    AiCompensationPreparedViews prepared;
+    CompensationCollectedStatistics collected;
+};
 class AiCompensationStatistics : public CompensationPixelStatistics {
   public:
     virtual ~AiCompensationStatistics() = default;
@@ -104,6 +108,18 @@ class AiCompensationStatistics : public CompensationPixelStatistics {
             std::move(prepared).value());
         return AiCompensationPreparedViews{
             {owner->statistics[0].span(), owner->statistics[1].span()}, owner};
+    }
+
+    virtual Result<AiCompensationAnalysisInputs> prepareAnalysis(
+        platforms::host::ImageSpan a, platforms::host::ImageSpan b,
+        std::uint32_t top,std::uint32_t roi,std::uint32_t w,std::uint32_t h,
+        float masked,float valid,float edgeThreshold) {
+        auto prepared=prepareViews(a,b,top,roi,w,h);if(!prepared)return std::move(prepared).error();
+        auto first=prepared.value().statistics[0],second=prepared.value().statistics[1];
+        auto edges=edge(first,second,edgeThreshold);if(!edges)return std::move(edges).error();
+        auto hist=histogram(first,second,masked,valid);if(!hist)return std::move(hist).error();
+        AiCompensationAnalysisInputs out;out.prepared=std::move(prepared).value();
+        out.collected.histogram=std::move(hist).value();out.collected.edge=std::move(edges).value();return out;
     }
 
     // `top` / `roiHeight` 是源图上的垂直裁剪窗口；`width` / `height` 是 DSP 网格。
