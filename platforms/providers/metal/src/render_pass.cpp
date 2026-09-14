@@ -49,6 +49,12 @@ Status commitAndWait(const ObjcRuntime& runtime, void* commandBuffer,
     ProfileScope profile(label);
     runtime.send<void>(commandBuffer, "commit");
     runtime.send<void>(commandBuffer, "waitUntilCompleted");
+    if (ProfileScope::enabled()) {
+        const double began = runtime.send<double>(commandBuffer, "GPUStartTime");
+        const double ended = runtime.send<double>(commandBuffer, "GPUEndTime");
+        if (began > 0 && ended >= began)
+            std::fprintf(stderr, "PANO_GPU\t%s\t%.6f\n", label, (ended - began) * 1000.0);
+    }
     void* error = runtime.send<void*>(commandBuffer, "error");
     if (error != nullptr) {
         // GPU 侧的失败只能在这里发现。丢掉它的描述就只剩"结果不对"。
