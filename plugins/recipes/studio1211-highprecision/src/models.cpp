@@ -1,5 +1,6 @@
 #include "pano/recipes/highprecision/models.hpp"
 #include <array>
+#include "flow_resample.hpp"
 #include <cmath>
 #include <utility>
 #include "pano/cameras/dji/model_resource.hpp"
@@ -288,7 +289,7 @@ FlowModel::FlowModel(std::unique_ptr<CoreMlModel> model)
     : model_(std::move(model)) {}
 
 Result<std::unique_ptr<FlowModel>> FlowModel::open(
-    const std::string& modelRoot, CoreMlComputeUnits units) {
+    const std::string& modelRoot, CoreMlComputeUnits units, bool gatherResamples) {
     CoreMlModelRequest request;
     request.directory = modelRoot + "/NNFlow.mlmodelc";
     request.packageName = "HighPrecision NNFlow.mlmodelc";
@@ -296,7 +297,12 @@ Result<std::unique_ptr<FlowModel>> FlowModel::open(
     request.inputs = flowInputs();
     request.outputs = flowOutputs();
     request.units = units;
-    auto model = CoreMlModel::open(request, decoder());
+    auto decode=decoder();
+    if(gatherResamples)decode=[original=std::move(decode)](std::span<const std::uint8_t> bytes)->Result<std::vector<std::uint8_t>> {
+        auto decoded=original(bytes); if(!decoded)return decoded.error();
+        return rewriteLargeFlowResamples(std::move(decoded).value());
+    };
+    auto model = CoreMlModel::open(request, decode);
     if (!model) return std::move(model).error();
     return std::unique_ptr<FlowModel>{new FlowModel{std::move(model).value()}};
 }

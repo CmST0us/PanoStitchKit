@@ -155,3 +155,9 @@ Metal配方provider现在按会话创建。默认将全局旋转与紧随其后�
 前缀计算provider必须提供独立实例工厂。准备票据不推进时序历史；帧参数在运行中
 不得由另一线程修改。排队上限为1帧，另有1帧准备中和1帧消费中，内存预算需容纳
 这些持有的租约。普通同步入口仍可使用。
+
+`--flow-resample-gather` / `HighPrecisionAssets::gatherFlowResamples` 默认关闭，实验
+将NNFlow的8处大批量相关性采样展开成有界gather。原加密资源仍先校验；派生模型
+独立缓存，不修改源资源，不需要运行时Python。该变体改变完整模型及时序数值。
+可与 `--native-metal-post --inference-prefetch` 组合做性能/画面对照；两项模型数值
+替代都不是无损保证。详细计时与质量界限见高精度macOS性能验证报告。
