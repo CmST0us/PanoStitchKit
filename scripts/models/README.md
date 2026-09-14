@@ -35,3 +35,13 @@ swiftc -O tools/dev/coreml_benchmark.swift -o /tmp/coreml-benchmark
 目录包含每次预测耗时、加载耗时和按逻辑索引展开的 float32 输出，避免把 padded 或
 fp16 原生存储误当作密集 float32。拒绝覆盖已有目录。不同策略的输出需要单独做数值
 对照，不能默认逐位一致。测量时停止其他构建、测试和导出；对照结束后清理中间输出。
+
+### macOS correlation-resample experiment
+
+With `coremltools` and `numpy` installed, run
+`python tools/dev/coreml_resample_experiment.py /tmp/new-resample-results`.
+The output directory must not already exist. It compares normalized bilinear
+resampling with four bounded gathers at NNFlow's two correlation shapes, using
+fixed synthetic inputs and explicit all/GPU policies. Results include wrapper
+costs and are not a full-model speedup or temporal-quality guarantee. Models and
+JSON stay inside the output directory; delete it after recording measurements.
