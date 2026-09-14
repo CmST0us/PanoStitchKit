@@ -82,6 +82,11 @@ public:
 
     // 该租约描述的仍是当初那一代内容吗。池复用后旧租约必须为 false。
     bool matches(const ResourceDescriptor& expected) const noexcept;
+    // Copies of one immutable publication share identity. Matching allocation
+    // numbers from different owners or separately published views do not.
+    bool samePublication(const ResourceLease& other) const noexcept {
+        return state_ && state_ == other.state_;
+    }
 
 private:
     struct State {

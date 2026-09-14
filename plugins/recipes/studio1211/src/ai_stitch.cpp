@@ -261,11 +261,13 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
     seamProfile.finish();
     ProfileScope warpProfile{"ordinary.warp"};
     auto warped = options.images
-        ? options.images->warp(upperCore, lowerCore, flow)
-        : warpAiFlowAlignedPair(upperCore, lowerCore, flow);
+        ? options.images->warpViews(upperCore, lowerCore, flow)
+        : ownedAiWarpedViews(warpAiFlowAlignedPair(upperCore, lowerCore, flow));
     if (!warped) return std::move(warped).error();
     warpProfile.finish();
-    FlowWarpedPair fusionViews = std::move(warped).value();
+    AiWarpedViews warpedViews = std::move(warped).value();
+    auto firstWarped = warpedViews.upper, secondWarped = warpedViews.lower;
+    FlowWarpedPair fusionViews;
 
     // ---- 产品 OQ101 那条：逐列 CPST 补偿，在融合循环里做 ----
     //
@@ -284,7 +286,7 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
         }
         ProfileScope boundsProfile{"ordinary.bounds"};
         auto updatedForCompensation = updateWarpedMaskBoundaries(
-            fusionViews.upper.span(), fusionViews.lower.span(), 0.99F);
+            firstWarped, secondWarped, 0.99F);
         if (!updatedForCompensation) {
             return std::move(updatedForCompensation).error();
         }
@@ -293,15 +295,15 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
         boundsProfile.finish();
         ProfileScope analysisProfile{"ordinary.compensation_analysis"};
         auto analyzed = options.columnCompensation->analyze(
-            fusionViews.upper.span(), fusionViews.lower.span());
+            firstWarped, secondWarped);
         if (!analyzed) return std::move(analyzed).error();
         analysisProfile.finish();
         ProfileScope blendProfile{"ordinary.compensated_blend"};
         auto blendedCore = options.images ? options.images->blend(
-            fusionViews.upper.span(), fusionViews.lower.span(),
+            firstWarped, secondWarped,
             compensatedBounds, seamRow, analyzed.value().parameters, options.compensationDevice)
             : platforms::host::blendCompensatedSeam(
-            fusionViews.upper.span(), fusionViews.lower.span(),
+            firstWarped, secondWarped,
             compensatedBounds, seamRow, analyzed.value().parameters,
             options.compensationDevice,
             platforms::host::studio1211CompensatedSeamBlend());
@@ -329,17 +331,19 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
     const ExposureGainField* activeGains = options.exposureGains;
     if (activeGains == nullptr && options.compensate) {
         auto calculated = computeExposureGainField(
-            fusionViews.upper.span(), fusionViews.lower.span(), options.exposure);
+            firstWarped, secondWarped, options.exposure);
         if (!calculated) return std::move(calculated).error();
         computedGains = std::move(calculated).value();
         activeGains = &computedGains;
     }
     if (activeGains != nullptr) {
         auto compensated = applyExposureCompensation(
-            fusionViews.upper.span(), fusionViews.lower.span(), *activeGains);
+            firstWarped, secondWarped, *activeGains);
         if (!compensated) return std::move(compensated).error();
         fusionViews.upper = std::move(compensated.value().upper);
         fusionViews.lower = std::move(compensated.value().lower);
+        firstWarped = fusionViews.upper.span();
+        secondWarped = fusionViews.lower.span();
     }
 
     // aiStitchSeams 没有 isDynamic：产品每次都在 AI warp 之后刷新边界。
@@ -348,14 +352,14 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
             ? 0.5F
             : 0.99F;
     auto updated = updateWarpedMaskBoundaries(
-        fusionViews.upper.span(), fusionViews.lower.span(), coverageThreshold);
+        firstWarped, secondWarped, coverageThreshold);
     if (!updated) return std::move(updated).error();
     platforms::host::WarpedMaskBoundaries boundaries = std::move(updated).value();
 
     BlendOptions blend = options.blend;
     if (blendUsesSeam(blend.mode)) blend.seamRow = seamRow;
-    auto blendedCore = blendWarpedByMode(fusionViews.upper.span(),
-                                         fusionViews.lower.span(), boundaries,
+    auto blendedCore = blendWarpedByMode(firstWarped,
+                                         secondWarped, boundaries,
                                          blend);
     if (!blendedCore) return std::move(blendedCore).error();
     auto composed = composeAiSeamWithCaps(upper, lower, blendedCore.value().span(),

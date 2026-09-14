@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <limits>
 #include <random>
+#include <thread>
+#include <cstring>
 using namespace pano;
 using namespace pano::recipes::studio1211;
 namespace h = pano::platforms::host;
@@ -78,6 +80,15 @@ int main() {
     }
     same(cw.value().upper, gw.value().upper, "warp upper");
     same(cw.value().lower, gw.value().lower, "warp lower");
+    if(iter==0) {
+      auto held=gpu.value()->warpViews(a.span(),b.span(),flow);
+      if(!held)return 1;
+      if(gpu.value()->warpViews(a.span(),b.span(),flow)){std::puts("live warp scratch overwritten");return 1;}
+      for(unsigned row=0;row<d.height;row++)
+        if(std::memcmp(cw.value().upper.row(row),held.value().upper.row(row),d.width*4)){std::puts("held view differs");return 1;}
+      std::thread release([owner=std::move(held.value().owner)]() mutable {owner.reset();});release.join();
+      auto again=gpu.value()->warpViews(a.span(),b.span(),flow);if(!again)return 1;
+    }
     flow.alignmentGrid.values[0] = std::numeric_limits<float>::quiet_NaN();
     if (gpu.value()->warp(a.span(), b.span(), flow)) {
       errors++;

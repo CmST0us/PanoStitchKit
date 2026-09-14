@@ -128,6 +128,13 @@ struct PreparedExecution {
     const ExecutionPlan* plan = nullptr;
     FrameID frame;
     StageOutputs produced;
+    struct TransferredImage {
+        ImageSurface source, destination;
+        BackendDeviceID device;
+    };
+    // One-frame cache, owned by this continuation across prepare/resume. It is
+    // released on completion or failure, never reused across frames or seeks.
+    std::vector<TransferredImage> transferredImages;
     std::size_t next = 0, dispatched = 0;
     std::uint64_t transferredBytes = 0;
     std::vector<StageTiming> prefixTimings;

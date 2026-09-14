@@ -351,6 +351,45 @@ void testCodecStagesAreNotThisExecutorsToRun() {
               "第一笔耗时是那个编解码 stage");
     }
 }
+
+void testOneFrameTransferReuse() {
+    auto hostPool=FakeResourcePool::make(domains::host, Access::deviceRead|Access::deviceWrite|Access::hostMappable|Access::deviceCopySource);
+    auto gpuPool=FakeResourcePool::make(kGpuDomain, Access::deviceRead|Access::deviceWrite|Access::deviceCopySource);
+    auto host=std::make_shared<FakeDeviceServices>(hostPool,0,4);
+    auto gpu=std::make_shared<FakeDeviceServices>(gpuPool,0,4);
+    auto hostAccess=std::make_shared<testing::FakeResourceAccess>();
+    auto gpuAccess=std::make_shared<testing::FakeResourceAccess>();
+    DeviceServicesSet services;
+    (void)services.add(kHostDevice,host,hostAccess);(void)services.add(kGpuDevice,gpu,gpuAccess);
+    ProviderRegistry registry;
+    (void)registry.add<ComputeProviding>("gpu",kGpuDevice,std::make_shared<RecordingCompute>());
+    (void)registry.add<ComputeProviding>("host",kHostDevice,std::make_shared<RecordingCompute>());
+    auto first=recordStage(kFirst,"source","gpu",kGpuDevice,kGpuDomain);
+    auto second=recordStage(kSecond,"consumer 1","host",kHostDevice,domains::host);
+    auto third=recordStage(StageID{3},"consumer 2","host",kHostDevice,domains::host);
+    second.computeProbe->imageInputCount=1;third.computeProbe->imageInputCount=1;
+    ExecutionPlan plan{{first,second,third},{},0};StageExecutor executor{plan,registry,services};
+    struct ReadFirst final:StageBinding {
+        Result<StageInputs> bind(const FrameSet&,const StageOutputs& outputs) override {
+            StageInputs inputs;inputs.images.push_back(outputs.of(kFirst)[0]);return inputs;
+        }
+    };
+    (void)executor.bindStage(kFirst,std::make_shared<EmptyBinding>());
+    (void)executor.bindStage(kSecond,std::make_shared<ReadFirst>());
+    (void)executor.bindStage(StageID{3},std::make_shared<ReadFirst>());
+    for(unsigned frame=0;frame<2;frame++) {
+        auto out=executor.run(FrameSet{FrameID{ClipID{1},Epoch{1},frame},{}});
+        check(bool(out),"transfer reuse graph runs");
+        if(!out)std::puts(out.error().describe().c_str());
+        check(gpuAccess->hostTransferCount()==frame+1,"one copy per source publication per frame");
+        check(executor.transferredBytes()==(frame+1)*128,"actual transferred bytes exclude reuse");
+    }
+    auto a=gpuPool->acquire(128),b=FakeResourcePool::make(kGpuDomain,Access::deviceRead)->acquire(128);
+    check(a && b,"identity fixtures allocated");
+    if(a&&b){auto x=std::move(a).value().publish(immediateCompletion());auto y=std::move(b).value().publish(immediateCompletion());
+      check(x&&y&&!x.value().samePublication(y.value()),"different owners never share publication");
+      if(x){auto copied=x.value();check(x.value().samePublication(copied),"copied read lease shares identity");}}
+}
 }  // namespace
 
 int main() {
@@ -362,6 +401,7 @@ int main() {
     testDuplicateDeviceIsRejected();
     testSingleDeviceShorthandMatchesExplicitSet();
     testCodecStagesAreNotThisExecutorsToRun();
+    testOneFrameTransferReuse();
 
     if (failures != 0) {
         std::printf("%d 条断言失败\n", failures);
