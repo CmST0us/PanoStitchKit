@@ -65,6 +65,7 @@ struct HighPrecisionAssets {
     bool metalPreparation = true;
     bool metalTensorIO = true;
     bool overlapModelPreparation = true;
+    bool nativeMetalPost = false; // Experimental numerical alternative to Core ML postprocessing.
     // NNFlow 可独立选设备；不同策略可能改变浮点结果。Backbone 保持 all。
     platforms::apple::CoreMlComputeUnits flowUnits = platforms::apple::CoreMlComputeUnits::all;
 };

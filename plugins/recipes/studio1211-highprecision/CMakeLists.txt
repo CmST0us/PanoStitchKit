@@ -9,6 +9,7 @@ add_library(pano_recipe_highprecision STATIC
     src/inference.cpp
     src/models.cpp
     src/post_process.cpp
+    src/metal_post.cpp
     src/metal_prepare.cpp
     src/prepare.cpp
     src/temporal.cpp
@@ -96,4 +97,11 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     target_link_libraries(pano_test_highprecision_temporal PRIVATE Pano::RecipeHighPrecision)
     add_test(NAME recipe.highprecision.temporal COMMAND pano_test_highprecision_temporal)
     set_tests_properties(recipe.highprecision.temporal PROPERTIES TIMEOUT 30 LABELS "modules;recipes")
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_highprecision_metal_post tests/test_metal_post.cpp)
+    target_link_libraries(pano_test_highprecision_metal_post PRIVATE Pano::RecipeHighPrecision)
+    add_test(NAME recipe.highprecision.metal_post COMMAND pano_test_highprecision_metal_post)
+    set_tests_properties(recipe.highprecision.metal_post PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
