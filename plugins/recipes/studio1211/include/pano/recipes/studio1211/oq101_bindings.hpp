@@ -218,6 +218,7 @@ public:
         std::uint32_t slaveRowEnd = 0;
         GlobalRotation3 rotation;
     };
+    // Latest generated geometry; prefetch can be ahead of the last exported frame.
     FrameGeometrySnapshot frameGeometry() const noexcept;
 
     // 本帧的参数。调用方在 submit 之前写，六个绑定读同一份。

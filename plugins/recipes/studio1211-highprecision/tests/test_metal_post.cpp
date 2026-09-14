@@ -119,6 +119,9 @@ int main() {
     if (gpu.value()->warp({a.value().span(), b.value().span()}, f, m,
                           {out[0], out[1]}, {stride, stride}))
       return 1;
+    m[0][0] = 2.0F;
+    if (gpu.value()->blend({a.value().span(), b.value().span()}, m, out[0], stride))
+      return 1;
     m[0][0] = std::numeric_limits<float>::infinity();
     if (gpu.value()->blend({a.value().span(), b.value().span()}, m, out[0],
                            stride))

@@ -46,6 +46,11 @@ int main(){
  auto wrong=producer->prepareUntil(first,0);REQUIRE(wrong);REQUIRE(!consumer.resume(second,std::move(wrong).value()));REQUIRE(model->live==0&&model->submits==1);
  model->fail=true;REQUIRE(!producer->prepareUntil(first,0));REQUIRE(model->live==0);
  const std::string names[]={"model"};REQUIRE(!registry.isolate(names));
+ int created=0;ProviderRegistry isolatedRegistry;
+ REQUIRE(isolatedRegistry.addPerSession<InferenceProviding>("independent",device,[&](){++created;return std::make_shared<Model>();}));
+ const std::string duplicates[]={"independent","independent"};auto isolated=isolatedRegistry.isolate(duplicates);
+ REQUIRE(isolated&&created==2);
+ REQUIRE(isolated.value().acquireNamed<InferenceProviding>("independent").value()!=isolatedRegistry.acquireNamed<InferenceProviding>("independent").value());
  StageOutputs a,b;int key=0;auto value=std::make_shared<int>(7);std::weak_ptr<int> weak=value;a.attach(&key,value);value.reset();REQUIRE(!weak.expired()&&!b.attachment(&key));a=StageOutputs{};REQUIRE(weak.expired());
  return 0;
 }
