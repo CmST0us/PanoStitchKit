@@ -81,9 +81,12 @@ Status registerHighPrecision(Machine& machine, const HighPrecisionAssets& assets
 //
 // `options` 里的 `externalSeam` 由这里设置，调用方给什么都会被覆盖——那是这条链
 // 的定义，不是一个选项。
+// fuseMetalPost requires colorAdjust and a native Metal inference registration.
+// Pass the same value to attachments and attachHighPrecisionCompensation; the
+// fused graph uses an explicit compensated-blend model, never plain Blend.
 Result<StageGraph> buildHighPrecisionChainGraph(
     const recipes::studio1211::Oq101Configuration& configuration,
-    recipes::studio1211::Oq101GraphOptions options);
+    recipes::studio1211::Oq101GraphOptions options, bool fuseMetalPost = false);
 
 // warp 与 blend 的绑定。
 //
@@ -95,9 +98,11 @@ struct HighPrecisionAttachment {
 };
 // `exchange` 为空时这条链不做补偿：补偿那一步的绑定不挂，而 blend 直接接 warp。
 // **必须与图一致**（同一个 `colorAdjust`）：不一致时挂绑定或者第一帧会如实失败。
+// With fuseMetalPost, Blend binds the warped pair and expects the table exchange
+// itself; no separate compensation-stage binding is installed.
 std::vector<HighPrecisionAttachment> highPrecisionAttachments(
     std::shared_ptr<recipes::studio1211::CompensationTableExchange> exchange =
-        nullptr);
+        nullptr, bool fuseMetalPost = false);
 
 // 把补偿那一步的七张表交接口接到柱面的绑定资源上。
 //
@@ -110,6 +115,6 @@ highPrecisionCompensationExchange(const PanoramaSession& session);
 
 Status attachHighPrecisionCompensation(
     Machine& machine, BackendDeviceID device, const PanoramaSession& session,
-    recipes::studio1211::Oq101BindingResources& resources);
+    recipes::studio1211::Oq101BindingResources& resources, bool fuseMetalPost = false);
 
 }  // namespace pano::assembly

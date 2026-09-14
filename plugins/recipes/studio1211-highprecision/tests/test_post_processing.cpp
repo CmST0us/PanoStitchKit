@@ -340,6 +340,42 @@ int main() {
     check(bool(preparedBlend),"Blend after discarding speculative work");
     if(preparedBlend)check(differingBytes(preparedBlend.value()[0],stitched.value()[0])==0,"prepared sequence is byte identical");
 
+    // The fused model is opt-in and must never silently skip compensation when
+    // its assembly callback is missing. Failure must discard the pending flow.
+    auto native = HighPrecisionInference::create(modelRoot.string(), kWidth, kHeight,
+        CoreMlComputeUnits::all, CoreMlComputeUnits::cpuAndGpu, sharedAccess,
+        domains::host, true, true, std::nullopt, true, true);
+    check(bool(native), "native provider for fused model lifecycle");
+    if (native) {
+        auto& provider = *native.value();
+        auto w = runStep(provider,*pool,access,kWarpModel,2,first.value(),second.value());
+        check(bool(w), "native warp before unattached fused blend");
+        auto missing = runStep(provider,*pool,access,kCompensatedBlendModel,1,
+                               first.value(),second.value());
+        check(!missing && !provider.pending() && provider.frameCount()==0,
+              "missing fused callback fails without committing history");
+        bool failNext = true;
+        auto callback = [&](MetalPost& post, const auto& images, const auto& masks,
+                             auto output, auto stride) -> Status {
+            if (failNext) return makeError(domain::platform,ErrorCode::internalError,
+                                           "injected fused consumer failure");
+            return post.blend(images,masks,output,stride);
+        };
+        check(bool(provider.setCompensatedBlend(callback)), "attach native callback before first commit");
+        check(!provider.setCompensatedBlend(callback), "reject duplicate callback attachment");
+        w = runStep(provider,*pool,access,kWarpModel,2,first.value(),second.value());
+        auto failed = runStep(provider,*pool,access,kCompensatedBlendModel,1,
+                              first.value(),second.value());
+        check(bool(w) && !failed && !provider.pending() && provider.frameCount()==0,
+              "fused callback failure rolls back pending flow");
+        failNext = false;
+        w = runStep(provider,*pool,access,kWarpModel,2,first.value(),second.value());
+        auto ok = runStep(provider,*pool,access,kCompensatedBlendModel,1,
+                          first.value(),second.value());
+        check(bool(w) && bool(ok) && !provider.pending() && provider.frameCount()==1,
+              "fused retry commits history once after successful publication");
+    }
+
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);
         return 1;

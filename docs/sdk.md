@@ -161,3 +161,18 @@ Metal配方provider现在按会话创建。默认将全局旋转与紧随其后�
 独立缓存，不修改源资源，不需要运行时Python。该变体改变完整模型及时序数值。
 可与 `--native-metal-post --inference-prefetch` 组合做性能/画面对照；两项模型数值
 替代都不是无损保证。详细计时与质量界限见高精度macOS性能验证报告。
+
+`--fuse-metal-post` 在原生 Metal 高精度路径上合并颜色校正与 Blend 的 GPU 提交，
+默认关闭；需要颜色补偿开启，不能与 `--cpu-compensation` 或 `--host-only` 同用。
+校正后的两路图只存在于 GPU scratch，不再作为两个中间资源面发布。Warp 与补偿
+统计后的 CPU 增益求解仍同步完成，Blend 成功发布之后才提交光流历史。
+
+SDK 将 `fuseMetalPost=true` 同时传给 `buildHighPrecisionChainGraph`、
+`attachHighPrecisionCompensation` 和 `highPrecisionAttachments`，并事先登记
+`HighPrecisionAssets::nativeMetalPost=true`。装配会给会话自己的推理实例设置同步
+补偿回调，图中的 `highprecision.compensated_blend` 显式区别于普通 Blend；漏接
+回调会失败，不会静默跳过校正。配置完成后再启用跨帧预处理。两份配方仍互不依赖，
+仅由 assembly 连接；回调不得重入相同后处理实例，也不得在返回后继续使用借用缓冲。
+
+原生 Warp/Blend 的 packed、整页对齐且不与输入重叠的目标可直接借给 Metal 写入。
+其余布局使用 scratch 与逐行复制回退；两种路径都等 GPU 完成才发布输出租约。

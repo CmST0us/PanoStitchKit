@@ -70,6 +70,24 @@ std::size_t Studio1211PairCompensation::compensationFrameCount() const noexcept 
 
 void Studio1211PairCompensation::reset() { compensation_.reset(); }
 
+Result<platforms::host::AiCompensation> Studio1211PairCompensation::analyzePair(
+    ImageSpan first, ImageSpan second) {
+    if (auto status = first.validate(); !status) return status.error();
+    if (auto status = second.validate(); !status) return status.error();
+    if (!isSeam(first.descriptor) || first.descriptor != second.descriptor)
+        return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                         "Invalid compensation analysis pair");
+    auto analyzed = compensation_.analyze(first,
+                                         second);
+    if (!analyzed) return std::move(analyzed).error();
+    // 七张表先交出去：柱面在这一帧的后面取。交接失败说明没人声明过本帧，
+    // 那是绑定与 provider 的顺序问题，必须当场说出来。
+    if (Status ok = tables_->publish(std::move(analyzed.value().tables)); !ok) {
+        return std::move(ok).error();
+    }
+    return std::move(analyzed.value().parameters);
+}
+
 Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
@@ -104,14 +122,8 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
     auto second = mappedSpan(*secondView.value(), images[1].descriptor());
     if (!second) return std::move(second).error();
 
-    auto analyzed = compensation_.analyze(first.value(),
-                                         second.value());
-    if (!analyzed) return std::move(analyzed).error();
-    // 七张表先交出去：柱面在这一帧的后面取。交接失败说明没人声明过本帧，
-    // 那是绑定与 provider 的顺序问题，必须当场说出来。
-    if (Status ok = tables_->publish(std::move(analyzed.value().tables)); !ok) {
-        return std::move(ok).error();
-    }
+    auto analyzed = analyzePair(first.value(), second.value());
+    if (!analyzed) return analyzed.error();
     // **采样策略是参考实现写死的 2**（`keepTranslucent`）：旧实现那一行是
     // `correctDjiAiSeamImages(..., 2)`。见头文件抬头。
     if (correctionInto_) {
@@ -127,7 +139,7 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
             strides[i] = plane.value().rowStride;
             destinations[i] = {plane.value().data, strides[i] * request.output.height};
         }
-        if (auto status = correctionInto_(first.value(), second.value(), analyzed.value().parameters,
+        if (auto status = correctionInto_(first.value(), second.value(), analyzed.value(),
                                           destinations, strides); !status)
             return std::move(status).error();
         mapped[0].reset(); mapped[1].reset();
@@ -140,10 +152,10 @@ Result<std::vector<ResourceLease>> Studio1211PairCompensation::submit(
         return published;
     }
     auto corrected = correction_
-        ? correction_(first.value(), second.value(), analyzed.value().parameters)
+        ? correction_(first.value(), second.value(), analyzed.value())
         : platforms::host::correctCompensation(
         first.value(), second.value(),
-        analyzed.value().parameters,
+        analyzed.value(),
         platforms::host::CompensationDevice::keepTranslucent);
     if (!corrected) return std::move(corrected).error();
 

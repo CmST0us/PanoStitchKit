@@ -1,4 +1,6 @@
 #pragma once
+#include <functional>
+#include "pano/platforms/metal/context.hpp"
 #include "pano/recipes/studio1211/ai_compensation.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -16,11 +18,21 @@ class MetalCompensation final : public AiCompensationStatistics {
                        const platforms::host::AiCompensation&,
                        const std::array<std::span<std::uint8_t>, 2>& destinations,
                        const std::array<std::size_t, 2>& rowStrides);
+    // Consumer encodes into the same command, without committing/waiting. The
+    // corrected packed BGRA/RGBA buffers live until the synchronous call returns.
+    using CorrectedConsumer = std::function<Status(platforms::metal::MetalContext&,
+        void*, const std::array<void*, 2>&)>;
+    Status correctAndConsume(platforms::host::ImageSpan, platforms::host::ImageSpan,
+                             const platforms::host::AiCompensation&, const CorrectedConsumer&);
     Result<std::array<platforms::host::ImageBuffer, 2>>
     correct(platforms::host::ImageSpan, platforms::host::ImageSpan,
             const platforms::host::AiCompensation &);
 
   private:
+    Status correctImpl(platforms::host::ImageSpan, platforms::host::ImageSpan,
+        const platforms::host::AiCompensation&,
+        const std::array<std::span<std::uint8_t>, 2>&,
+        const std::array<std::size_t, 2>&, const CorrectedConsumer&);
     struct State;
     explicit MetalCompensation(std::unique_ptr<State>);
     std::unique_ptr<State> state_;
