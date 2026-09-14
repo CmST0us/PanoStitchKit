@@ -47,6 +47,24 @@ Status ProviderRegistry::addErased(ProviderRegistration registration) {
     return success();
 }
 
+Result<ProviderRegistry> ProviderRegistry::isolate(std::span<const std::string> ids) const {
+    ProviderRegistry result=*this;
+    for (const auto& id:ids) {
+        bool found=false;
+        for (auto& registration:result.registrations_) if (registration.id==id) {
+            found=true;
+            if (registration.lifetime!=ProviderLifetime::perSession || !registration.factory)
+                return makeError(domain::platform,ErrorCode::unsupported,"Producer requires an independent provider factory").with("provider",id);
+            auto fresh=registration.factory();
+            if (!fresh || fresh==registration.instance)
+                return makeError(domain::platform,ErrorCode::invalidArgument,"Producer factory did not isolate state").with("provider",id);
+            registration.instance=std::move(fresh); break;
+        }
+        if (!found) return makeError(domain::platform,ErrorCode::invalidArgument,"Unknown producer provider").with("provider",id);
+    }
+    return result;
+}
+
 Result<ProviderRegistry> ProviderRegistry::instantiateForSession() const {
     ProviderRegistry session;
     session.registrations_.reserve(registrations_.size());

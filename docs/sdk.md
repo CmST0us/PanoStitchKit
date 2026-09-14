@@ -148,3 +148,10 @@ Metal配方provider现在按会话创建。默认将全局旋转与紧随其后�
 `HighPrecisionAssets::nativeMetalPost`，默认 false。该路径改变后处理浮点数值，
 目前真实素材对照不满足等价替换要求，仅供性能和画面对照。Core ML 默认路径及
 其输入校验保持不变。
+
+`--inference-prefetch` 可实验跨帧PanoRect、图像预处理与Backbone流水线，必须同时
+使用高精度及解码流水线。SDK在绑定和开启解码器后、启用解码流水线前调用
+`PanoramaSession::enableInferencePrefetch()`。首个推理provider必须支持独立准备，
+前缀计算provider必须提供独立实例工厂。准备票据不推进时序历史；帧参数在运行中
+不得由另一线程修改。排队上限为1帧，另有1帧准备中和1帧消费中，内存预算需容纳
+这些持有的租约。普通同步入口仍可使用。

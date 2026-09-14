@@ -83,6 +83,8 @@ public:
     // 2 对已解码帧，另加工作中的一个包及 provider 自身的重排序窗口。
     // 必须在首次提交之前调用；并发调用范围见下方说明。
     Status enableDecodePipeline();
+    // Opt-in prefix/Backbone preparation on the decode worker. Call before enabling decode.
+    Status enableInferencePrefetch();
     bool decodePipelineEnabled() const noexcept { return pipeline_ != nullptr; }
     // 启用后允许一个输入线程调用 submit(camera, sample)，与一个输出线程
     // 调用 tryReceive/tryReceiveSample 并行。finish/cancel/析构前须停止输入线程。
@@ -179,6 +181,10 @@ public:
     const ProviderRegistry& providers() const noexcept { return registry_; }
 
 private:
+    std::unique_ptr<ProviderRegistry> prefetchRegistry_;
+    std::unique_ptr<StageExecutor> prefetchExecutor_;
+    std::optional<std::size_t> prefetchIndex_;
+    std::unique_ptr<PreparedExecution> readyPreparation_;
     struct DecodePipeline;
     std::unique_ptr<DecodePipeline> pipeline_;
     FrameJoiner joiner_;

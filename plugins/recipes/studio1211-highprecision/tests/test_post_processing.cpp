@@ -135,7 +135,7 @@ Result<std::vector<ImageBuffer>> runStep(HighPrecisionInference& inference,
                                          HostResourceAccess& access,
                                          const char* model, unsigned outputCount,
                                          const ImageSurface& first,
-                                         const ImageSurface& second) {
+                                         const ImageSurface& second, bool prefetch = false) {
     InferenceRequest request;
     request.model = model;
     request.input = chainDescriptor();
@@ -151,8 +151,13 @@ Result<std::vector<ImageBuffer>> runStep(HighPrecisionInference& inference,
         targets.push_back(std::move(acquired).value());
     }
     const ImageSurface sources[2] = {first, second};
-    auto leases = inference.submit(request, std::span{sources, 2},
-                                   std::span<WritableLease>{targets});
+    std::unique_ptr<InferencePreparation> prepared;
+    if (prefetch) {
+        auto result=inference.prepare(request,sources);
+        if (!result) return result.error(); prepared=std::move(result).value();
+    }
+    auto leases = inference.submitPrepared(request, std::span{sources, 2},
+                                   std::span<WritableLease>{targets},std::move(prepared));
     if (!leases) return std::move(leases).error();
     std::vector<ImageBuffer> results;
     for (ResourceLease& lease : leases.value()) {
@@ -316,6 +321,24 @@ int main() {
     expect("warp[1]", warpedSecond, 158.4347, 255U, warpedSecondSamples);
     expect("blend", summarize(stitched.value()[0]), 158.3454, 255U,
            stitchedSamples);
+
+    models.resetHistory();
+    auto preparedWarp=runStep(models,*pool,access,kWarpModel,2,first.value(),second.value(),true);
+    check(bool(preparedWarp),"prepared Warp succeeds");
+    if (preparedWarp) for(unsigned i=0;i<2;++i)
+        check(differingBytes(preparedWarp.value()[i],warped.value()[i])==0,"prepared Warp is byte identical");
+    check(models.frameCount()==0 && models.pending(),"preparation does not commit history");
+    InferenceRequest prepareRequest;
+    prepareRequest.model=kWarpModel; prepareRequest.input=chainDescriptor();
+    prepareRequest.output=chainDescriptor();prepareRequest.inputCount=2;prepareRequest.outputCount=2;
+    const ImageSurface prepSources[]={first.value(),second.value()};
+    auto discarded=models.prepare(prepareRequest,prepSources);
+    check(bool(discarded),"next preparation can run before current Blend");
+    if (discarded) discarded.value().reset();
+    check(models.frameCount()==0 && models.pending(),"discarded preparation leaves temporal state intact");
+    auto preparedBlend=runStep(models,*pool,access,kBlendModel,1,blendInputFirst.value(),blendInputSecond.value());
+    check(bool(preparedBlend),"Blend after discarding speculative work");
+    if(preparedBlend)check(differingBytes(preparedBlend.value()[0],stitched.value()[0])==0,"prepared sequence is byte identical");
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

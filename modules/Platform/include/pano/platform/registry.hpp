@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 // Composition Root 显式装配，不是全局服务定位器。
 //
 // Registry 是局部对象：应用创建它、往里注册自己选定的 provider、把它交给
@@ -146,6 +148,9 @@ public:
     // 会话持有它，于是执行器按名字解析到的就是这个会话自己的那一个。两个会话
     // 因此拿不到同一个有状态的实例——而那是此前唯一拦着这件事的东西（一行注释）。
     Result<ProviderRegistry> instantiateForSession() const;
+
+    // Isolate named producer providers; reject shared/missing/non-independent factories.
+    Result<ProviderRegistry> isolate(std::span<const std::string> ids) const;
 
     // 取用某设备上的某项能力。找不到时给出可解释的失败，而不是空指针。
     template <typename Protocol>

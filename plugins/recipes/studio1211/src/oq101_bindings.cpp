@@ -1,3 +1,4 @@
+#include <mutex>
 #include "pano/recipes/studio1211/oq101_bindings.hpp"
 
 #include "pano/recipes/studio1211/compensation_tables.hpp"
@@ -92,6 +93,7 @@ struct Oq101Bindings::State {
     Oq101Configuration configuration;
     Oq101BindingResources resources;
     Oq101FrameGeometrySlot geometrySlot;
+    mutable std::mutex geometryMutex;
     bool colorAdjust = false;
     // 图里带着解码那一步。为真时两眼从 P010 转换那一步的输出来，不从观测来。
     bool transcode = false;
@@ -137,10 +139,14 @@ using SharedState = std::shared_ptr<Oq101Bindings::State>;
 //
 // **一帧只做一次。** 已经是本帧的就直接用——三个绑定都会叫它，而驱动每帧只能
 // 推进一次（它带跨帧状态：level-2 网格缓存与温度滤波）。
-Result<const Oq101FrameGeometrySlot*> ensureFrameGeometry(
-    Oq101Bindings::State& state, const FrameSet& frames) {
+Result<std::shared_ptr<const Oq101FrameGeometrySlot>> ensureFrameGeometry(
+    Oq101Bindings::State& state, const FrameSet& frames, const StageOutputs& produced) {
+    if (auto saved=produced.attachment(&state))
+        return std::static_pointer_cast<const Oq101FrameGeometrySlot>(saved);
+    std::lock_guard lock(state.geometryMutex);
     if (state.geometrySlot.filled && state.geometrySlot.frame == frames.id()) {
-        return &state.geometrySlot;
+        auto saved=std::make_shared<const Oq101FrameGeometrySlot>(state.geometrySlot);
+        produced.attach(&state,saved); return saved;
     }
     auto attitudes =
         state.resources.attitudes->attitudesFor(frames.id().sequence);
@@ -174,7 +180,8 @@ Result<const Oq101FrameGeometrySlot*> ensureFrameGeometry(
         static_cast<std::uint32_t>(geometry.value().mesh.slaveRowEnd);
     slot.rotation = std::move(rotation).value();
     state.geometrySlot = std::move(slot);
-    return &state.geometrySlot;
+    auto saved=std::make_shared<const Oq101FrameGeometrySlot>(state.geometrySlot);
+    produced.attach(&state,saved); return saved;
 }
 
 // 转码那条图的第一步：把两只眼的 P010 观测转成 RGBA16Float。
@@ -241,7 +248,7 @@ public:
         // 值**：它不报错，画面只是没有增稳。
         params.rowMajor = state_->frame.globalRotation.values;
         if (state_->resources.geometry != nullptr) {
-            auto slot = ensureFrameGeometry(*state_, frames);
+            auto slot = ensureFrameGeometry(*state_, frames, produced);
             if (!slot) return std::move(slot).error();
             params.rowMajor = slot.value()->rotation.values;
         }
@@ -364,7 +371,7 @@ public:
         BufferSurface masterMesh = state_->resources.masterMesh;
         BufferSurface slaveMesh = state_->resources.slaveMesh;
         if (state_->resources.geometry != nullptr) {
-            auto slot = ensureFrameGeometry(*state_, frames);
+            auto slot = ensureFrameGeometry(*state_, frames, produced);
             if (!slot) return std::move(slot).error();
             params.masterRowBegin = slot.value()->masterRowBegin;
             params.masterRowEnd = slot.value()->masterRowEnd;
@@ -544,7 +551,7 @@ public:
         std::uint32_t slaveRowBegin = state_->frame.slaveRowBegin;
         std::uint32_t slaveRowEnd = state_->frame.slaveRowEnd;
         if (state_->resources.geometry != nullptr) {
-            auto slot = ensureFrameGeometry(*state_, frames);
+            auto slot = ensureFrameGeometry(*state_, frames, produced);
             if (!slot) return std::move(slot).error();
             inputs.buffers = {slot.value()->masterMesh,
                               slot.value()->slaveMesh};
@@ -736,6 +743,7 @@ Result<std::shared_ptr<Oq101Bindings>> Oq101Bindings::create(
 Oq101Bindings::FrameGeometrySnapshot Oq101Bindings::frameGeometry()
     const noexcept {
     FrameGeometrySnapshot snapshot;
+    std::lock_guard lock(state_->geometryMutex);
     if (!state_->geometrySlot.filled) return snapshot;
     snapshot.valid = true;
     snapshot.sequence = state_->geometrySlot.frame.sequence;
