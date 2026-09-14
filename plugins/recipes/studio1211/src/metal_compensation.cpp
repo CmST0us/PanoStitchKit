@@ -489,13 +489,15 @@ MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
     return out;
 }
 
-Result<host::ImageBuffer> MetalCompensation::blend(host::ImageSpan a, host::ImageSpan b,
+Result<host::ImageBuffer> MetalCompensation::blendImpl(host::ImageSpan a, host::ImageSpan b,
     const host::WarpedMaskBoundaries& bounds, const std::vector<std::int32_t>& seam,
-    const host::AiCompensation& gains, host::CompensationDevice device) {
+    const host::AiCompensation& gains, host::CompensationDevice device, const BlendedConsumer& consume) {
     if(auto status=validate(a,b);!status)return std::move(status).error();
     const auto w=a.descriptor.width,h=a.descriptor.height;
     // Unusual/invalid requests go through the reference validator without submitting GPU work.
-    const auto fallback=[&]{return host::blendCompensatedSeam(a,b,bounds,seam,gains,device);};
+    const auto fallback=[&]() -> Result<host::ImageBuffer> {
+        if(consume)return makeError(domain::platform,ErrorCode::invalidArgument,"Invalid native compensated blend");
+        return host::blendCompensatedSeam(a,b,bounds,seam,gains,device);};
     if(bounds.firstImageLastValidRow.size()!=w||bounds.secondImageFirstValidRow.size()!=w||seam.size()!=w||
        (device!=host::CompensationDevice::keepTranslucent && device!=host::CompensationDevice::suppressTranslucent))return fallback();
     for(std::size_t x=0;x<w;x++)if(bounds.firstImageLastValidRow[x]<0||bounds.firstImageLastValidRow[x]>=int(h)||
@@ -535,8 +537,22 @@ Result<host::ImageBuffer> MetalCompensation::blend(host::ImageSpan a, host::Imag
     }
     void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
     if(auto s=state_->dispatch(command,"compensatedBlend",p,buffers,h);!s)return std::move(s).error();
+    if(consume){if(auto st=consume(ctx,command,out.value().buffer);!st)return std::move(st).error();}
     if(auto s=metal::commitAndWait(ctx.runtime(),command,"ordinary Metal compensated blend");!s)return std::move(s).error();
+    if(consume)return host::ImageBuffer{};
     auto result=host::ImageBuffer::allocate(a.descriptor);if(!result)return std::move(result).error();
     std::memcpy(result.value().pixels.data(),out.value().contents,std::size_t(w)*h*4);return result;
+}
+Result<host::ImageBuffer> MetalCompensation::blend(host::ImageSpan a,host::ImageSpan b,
+    const host::WarpedMaskBoundaries& bounds,const std::vector<int32_t>& seam,
+    const host::AiCompensation& gains,host::CompensationDevice device) {
+    return blendImpl(a,b,bounds,seam,gains,device,{});
+}
+Status MetalCompensation::blendAndConsume(host::ImageSpan a,host::ImageSpan b,
+    const host::WarpedMaskBoundaries& bounds,const std::vector<int32_t>& seam,
+    const host::AiCompensation& gains,host::CompensationDevice device,const BlendedConsumer& consume) {
+    if(!consume)return makeError(domain::platform,ErrorCode::invalidArgument,"Missing native blend consumer");
+    auto result=blendImpl(a,b,bounds,seam,gains,device,consume);
+    if(!result)return std::move(result).error();return success();
 }
 } // namespace pano::recipes::studio1211

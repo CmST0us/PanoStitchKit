@@ -1,4 +1,7 @@
 #include "pano/recipes/studio1211/metal_ai_images.hpp"
+#include "pano/recipes/studio1211/optical_flow.hpp"
+#include "pano/recipes/studio1211/dynamic_seam.hpp"
+#include "pano/platforms/metal/resource_pool.hpp"
 #include <cstdio>
 #include <limits>
 #include <random>
@@ -8,7 +11,7 @@ using namespace pano;
 using namespace pano::recipes::studio1211;
 namespace h = pano::platforms::host;
 int main() {
-  auto gpu = makeMetalAiImages();
+  auto gpu = makeResidentMetalAiImages();
   if (!gpu) {
     std::puts(gpu.error().describe().c_str());
 #ifdef __APPLE__
@@ -17,6 +20,25 @@ int main() {
     return 77;
 #endif
   }
+  platforms::metal::MetalContext context;
+  if(!context.initialize("#include <metal_stdlib>\nusing namespace metal; kernel void unused(){}",false))return 1;
+  auto pool=platforms::metal::MetalResourcePool::create(context);if(!pool)return 1;
+  ImageDescriptor tiny;tiny.width=64;tiny.height=64;tiny.sample=SampleType::unorm8;
+  tiny.bitsPerSample=8;tiny.channels=ChannelOrder::rgba;tiny.hasAlpha=true;
+  auto target=pool.value()->acquireImage(tiny);if(!target)return 1;
+  auto texture=pool.value()->textureFor(target.value().descriptor());if(!texture)return 1;
+  auto pixels=h::ImageBuffer::allocate(tiny).value();
+  for(size_t i=0;i<pixels.pixels.size();++i)pixels.pixels[i]=uint8_t(i*31+7);
+  if(!gpu.value()->writeTexture(pixels.span(),texture.value()))return 1;
+  auto read=gpu.value()->readSmallTexture(texture.value(),tiny);
+  if(!read||read.value().pixels!=pixels.pixels){std::puts("native texture roundtrip differs");return 1;}
+  auto imported=gpu.value()->importTextures(texture.value(),texture.value(),tiny);if(!imported)return 1;
+  if(std::memcmp(imported.value().upper.data,pixels.pixels.data(),pixels.pixels.size()))return 1;
+  if(gpu.value()->importTextures(texture.value(),texture.value(),tiny)){std::puts("live native inputs overwritten");return 1;}
+  std::thread releaseImport([owner=std::move(imported.value().owner)]() mutable {owner.reset();});releaseImport.join();
+  {auto again=gpu.value()->importTextures(texture.value(),texture.value(),tiny);if(!again)return 1;}
+  auto big=tiny;big.width=7680;big.height=1536;
+  if(gpu.value()->readSmallTexture(texture.value(),big)){std::puts("large texture CPU readback allowed");return 1;}
   int errors = 0;
   std::mt19937 rng(9891);
   auto same = [&](const h::ImageBuffer &a, const h::ImageBuffer &b,
@@ -45,6 +67,17 @@ int main() {
     for (auto *im : {&a, &b})
       for (auto &v : im->pixels)
         v = uint8_t(rng());
+    for(float threshold:{0.0f,0.5f,0.99f,1.0f}) {
+      auto cpu=updateWarpedMaskBoundaries(a.span(),b.span(),threshold);
+      auto native=gpu.value()->bounds(a.span(),b.span(),threshold);
+      if(!cpu||!native||cpu.value().firstImageLastValidRow!=native.value().firstImageLastValidRow||
+         cpu.value().secondImageFirstValidRow!=native.value().secondImageFirstValidRow){std::puts("native bounds differ");return 1;}
+    }
+    std::vector<uint8_t> alpha(size_t(d.width)*d.height);
+    for(size_t y=0;y<d.height;++y)for(size_t x=0;x<d.width;++x)alpha[y*d.width+x]=a.row(y)[x*4+3];
+    auto mask=resizeMcvLinearMask(MaskSpan{alpha.data(),d.width,d.height,d.width},480,48);
+    auto nativeMask=gpu.value()->mask(a.span(),480,48);
+    if(!mask||!nativeMask||mask.value()!=nativeMask.value()){std::puts("native mask differs");return 1;}
     auto c = prepareAiFlowModelInputs(a.span(), b.span(), iter == 1),
          g = gpu.value()->prepare(a.span(), b.span(), iter == 1);
     if (!c || !g) {

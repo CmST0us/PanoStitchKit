@@ -99,7 +99,7 @@ set_target_properties(pano_recipe_studio1211_gles PROPERTIES
 # Metal 后端的配方 kernel。**单独一个目标**：RK3588 上把 Metal provider 链进
 # 配方是纯粹的死重量，而 Metal provider 本身在所有平台都能编译，所以这里用
 # 目标切分而不是 #ifdef。
-add_library(pano_recipe_studio1211_metal STATIC src/metal_compute.cpp src/metal_compensation.cpp src/metal_ai_images.cpp)
+add_library(pano_recipe_studio1211_metal STATIC src/metal_compute.cpp src/metal_compensation.cpp src/metal_ai_images.cpp src/metal_ai_compute.cpp)
 add_library(Pano::RecipeStudio1211Metal ALIAS pano_recipe_studio1211_metal)
 target_link_libraries(pano_recipe_studio1211_metal
     PUBLIC Pano::RecipeStudio1211 Pano::ProviderMetal)

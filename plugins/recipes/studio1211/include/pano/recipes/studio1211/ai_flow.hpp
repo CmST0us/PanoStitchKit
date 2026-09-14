@@ -198,6 +198,14 @@ Result<std::pair<std::size_t, std::size_t>> aiFlowComputationSize(
 // `firstMotion` / `secondMotion` 只在 `temporalState` 非空时被读；它们必须
 // 正好在 `aiFlowComputationSize` 给出的网格上，尺寸不符如实拒绝——重采样一下
 // "凑合用"会让时序项作用在另一个网格上，而那不会报错。
+// Device paths supply only the reduced alpha thresholds; no full image mapping.
+Result<AiFlowResult> composeAiFlowWithThresholds(
+    std::size_t width, std::size_t height,
+    const platforms::host::ImageSpan& firstMotion,
+    const platforms::host::ImageSpan& secondMotion,
+    const AiModelOutput&, std::vector<float> thresholds,
+    AiFlowOptions, AiTemporalState*);
+
 Result<AiFlowResult> composeAiFlow(
     const platforms::host::ImageSpan& firstSeam,
     const platforms::host::ImageSpan& secondSeam,

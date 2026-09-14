@@ -1779,6 +1779,88 @@ Status validateSeamPair(const View& first_seam, const View& second_seam,
 // 它与推理之间**只隔着模型输出与两张 motion 图**，别的都由 seam 本身决定。
 // 这一点是拆分能成立的全部理由：中间那一步可以落到 NPU 上，前后两步留在
 // 哪个域由计划决定，而不是三步绑在一次函数调用里。
+Result<AiFlowResultInternal> composeAiFlowFromGeometry(
+    std::size_t width, std::size_t height, const View& first_motion,
+    const View& second_motion, ModelOutputInternal modelOutput,
+    AiFlowOptions options, AiTemporalState* temporal_state,
+    std::vector<float> thresholds) {
+    auto size = computationSizeForSeam(width, height);
+    if (!size) return std::move(size).error();
+    if (thresholds.size() != width || std::any_of(thresholds.begin(), thresholds.end(),
+        [](float x){return !std::isfinite(x) || x < 0;}))
+        return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid flow thresholds");
+    const auto computationWidth = size.value().first, computationHeight = size.value().second;
+    AiFlowResultInternal output;
+    output.sourceWidth = width;
+    output.sourceHeight = height;
+    output.modelOutput = std::move(modelOutput);
+    // Studio 在模型结果上直接执行 computeSeam、FusionMaxFlow、
+    // 时序、5x5 与 edgeProcess；位移只在最终 warp 前按 seam
+    // 尺寸缩放。因此这里保留产品网格，不提前放大方向流。
+    output.firstToSecondGrid = cropFlowGrid(
+        output.modelOutput.firstToSecond,
+        computationWidth, computationHeight);
+    output.secondToFirstGrid = cropFlowGrid(
+        output.modelOutput.secondToFirst,
+        computationWidth, computationHeight);
+    if (options.materializeDiagnosticFlows) {
+    output.firstToSecond = resizeFlowToInput(
+        output.firstToSecondGrid,
+        width, height);
+    output.secondToFirst = resizeFlowToInput(
+        output.secondToFirstGrid,
+        width, height);
+    }
+    auto fused = fuseAiFlowsFromViews(
+        output.firstToSecondGrid.view(),
+        output.secondToFirstGrid.view());
+    if (!fused) {
+        return std::move(fused).error();
+    }
+    output.alignmentGrid = std::move(fused).value();
+
+    if (temporal_state != nullptr) {
+        auto filtered = applyAiTemporalFilterFromViews(
+            first_motion, second_motion,
+            output.alignmentGrid.view(), temporal_state);
+        if (!filtered) {
+            return std::move(filtered).error();
+        }
+        output.alignmentGrid = std::move(filtered).value();
+    }
+    if (options.applyProductFilter) {
+        auto filtered = filterAiFlowBox5x5FromViews(
+            output.alignmentGrid.view());
+        if (!filtered) {
+            return std::move(filtered).error();
+        }
+        output.alignmentGrid = std::move(filtered).value();
+    }
+    if (options.applyWrapEdgeProcess) {
+        auto edge_processed = processAiFlowWrapEdgesFromViews(
+            output.alignmentGrid.view());
+        if (!edge_processed) {
+            return std::move(edge_processed).error();
+        }
+        output.alignmentGrid = std::move(edge_processed).value();
+    }
+
+    output.computationWidth = computationWidth;
+    output.computationHeight = computationHeight;
+    output.flowScaleW = static_cast<float>(width) /
+                          static_cast<float>(computationWidth);
+    output.flowScaleH = static_cast<float>(height) /
+                          static_cast<float>(computationHeight);
+    if (options.materializeDiagnosticFlows)
+        output.alignment = resizeFlowToInput(
+            output.alignmentGrid, width, height);
+
+    output.flowThresholds = std::move(thresholds);
+    output.filteredVerticalAlphaEdges =
+        options.filterVerticalAlphaEdges;
+    return output;
+}
+
 Result<AiFlowResultInternal> composeAiFlowFromViews(
     const View& first_seam,
     const View& second_seam,
@@ -1822,80 +1904,11 @@ Result<AiFlowResultInternal> composeAiFlowFromViews(
         second_threshold = second_filtered.view();
     }
 
-    AiFlowResultInternal output;
-    output.sourceWidth = first_seam.width;
-    output.sourceHeight = first_seam.height;
-    output.modelOutput = std::move(modelOutput);
-    // Studio 在模型结果上直接执行 computeSeam、FusionMaxFlow、
-    // 时序、5x5 与 edgeProcess；位移只在最终 warp 前按 seam
-    // 尺寸缩放。因此这里保留产品网格，不提前放大方向流。
-    output.firstToSecondGrid = cropFlowGrid(
-        output.modelOutput.firstToSecond,
-        computationWidth, computationHeight);
-    output.secondToFirstGrid = cropFlowGrid(
-        output.modelOutput.secondToFirst,
-        computationWidth, computationHeight);
-    if (options.materializeDiagnosticFlows) {
-    output.firstToSecond = resizeFlowToInput(
-        output.firstToSecondGrid,
-        first_seam.width, first_seam.height);
-    output.secondToFirst = resizeFlowToInput(
-        output.secondToFirstGrid,
-        first_seam.width, first_seam.height);
-    }
-    auto fused = fuseAiFlowsFromViews(
-        output.firstToSecondGrid.view(),
-        output.secondToFirstGrid.view());
-    if (!fused) {
-        return std::move(fused).error();
-    }
-    output.alignmentGrid = std::move(fused).value();
-
-    if (temporal_state != nullptr) {
-        auto filtered = applyAiTemporalFilterFromViews(
-            first_motion, second_motion,
-            output.alignmentGrid.view(), temporal_state);
-        if (!filtered) {
-            return std::move(filtered).error();
-        }
-        output.alignmentGrid = std::move(filtered).value();
-    }
-    if (options.applyProductFilter) {
-        auto filtered = filterAiFlowBox5x5FromViews(
-            output.alignmentGrid.view());
-        if (!filtered) {
-            return std::move(filtered).error();
-        }
-        output.alignmentGrid = std::move(filtered).value();
-    }
-    if (options.applyWrapEdgeProcess) {
-        auto edge_processed = processAiFlowWrapEdgesFromViews(
-            output.alignmentGrid.view());
-        if (!edge_processed) {
-            return std::move(edge_processed).error();
-        }
-        output.alignmentGrid = std::move(edge_processed).value();
-    }
-
-    output.computationWidth = computationWidth;
-    output.computationHeight = computationHeight;
-    output.flowScaleW = static_cast<float>(first_seam.width) /
-                          static_cast<float>(computationWidth);
-    output.flowScaleH = static_cast<float>(first_seam.height) /
-                          static_cast<float>(computationHeight);
-    if (options.materializeDiagnosticFlows)
-        output.alignment = resizeFlowToInput(
-            output.alignmentGrid, first_seam.width, first_seam.height);
-
-    auto thresholds = calculateAiFlowThresholds(
-        first_threshold, second_threshold);
-    if (!thresholds) {
-        return std::move(thresholds).error();
-    }
-    output.flowThresholds = std::move(thresholds).value();
-    output.filteredVerticalAlphaEdges =
-        options.filterVerticalAlphaEdges;
-    return output;
+    auto thresholds = calculateAiFlowThresholds(first_threshold, second_threshold);
+    if (!thresholds) return std::move(thresholds).error();
+    return composeAiFlowFromGeometry(first_seam.width, first_seam.height,
+        first_motion, second_motion, std::move(modelOutput), options, temporal_state,
+        std::move(thresholds).value());
 }
 
 Result<AiFlowResultInternal> estimateAiFlowFromViews(
@@ -2270,6 +2283,28 @@ Result<AiFlowResult> composeAiFlow(
     Result<AiFlowResultInternal> result = composeAiFlowFromViews(
         a.value(), b.value(), firstMotionView, secondMotionView,
         std::move(internal), options, temporalState);
+    if (!result) return std::move(result).error();
+    return toPublicResult(std::move(result).value());
+}
+
+Result<AiFlowResult> composeAiFlowWithThresholds(
+    std::size_t width, std::size_t height,
+    const platforms::host::ImageSpan& firstMotion,
+    const platforms::host::ImageSpan& secondMotion,
+    const AiModelOutput& modelOutput, std::vector<float> thresholds,
+    AiFlowOptions options, AiTemporalState* temporalState) {
+    View a{}, b{};
+    if (temporalState) {
+        auto first = toView(firstMotion), second = toView(secondMotion);
+        if (!first) return std::move(first).error();
+        if (!second) return std::move(second).error();
+        a = first.value(); b = second.value();
+    }
+    ModelOutputInternal model;
+    model.firstToSecond = toFlow(modelOutput.firstToSecond.span());
+    model.secondToFirst = toFlow(modelOutput.secondToFirst.span());
+    auto result = composeAiFlowFromGeometry(width,height,a,b,std::move(model),
+        options,temporalState,std::move(thresholds));
     if (!result) return std::move(result).error();
     return toPublicResult(std::move(result).value());
 }

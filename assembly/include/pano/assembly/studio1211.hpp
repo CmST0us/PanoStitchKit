@@ -48,6 +48,8 @@ inline constexpr const char* kStudio1211PairCompensation =
 // 的角色就一致了——遮罩、网格与 kernel 的输入顺序都不必再各自判断一次。
 bool studio1211EyeRolesSwapped(std::string_view productSchema) noexcept;
 
+inline constexpr const char* kStudio1211MetalAi = "studio1211.metal.ai";
+
 struct Studio1211Assets {
     // 已提取的 DJI 1.2.11 资源根。配方的遮罩、remap 表与模型都从这里来。
     std::string resourceRoot;
@@ -59,6 +61,8 @@ struct Studio1211Assets {
     bool gpuCompensation = true;
     bool gpuOrdinaryImages = true;
     bool batchMetalCommands = true;
+    // CPST ordinary graph: full-sized image processing stays on Metal.
+    bool residentOrdinaryImages = false;
 };
 
 // 登记这条配方能用的每一个 provider，并把结果**逐条**追加到 machine 的报告里。

@@ -15,6 +15,7 @@
 #include "pano/recipes/studio1211/metal_compute.hpp"
 #include "pano/recipes/studio1211/metal_compensation.hpp"
 #include "pano/recipes/studio1211/metal_ai_images.hpp"
+#include "pano/recipes/studio1211/metal_ai_compute.hpp"
 #else
 #include "pano/platforms/rockchip/rknn_inference.hpp"
 #include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
@@ -101,6 +102,22 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         if (!images) return std::move(images).error();
         ordinaryImages = std::move(images).value();
         machine.noteBackend("recipe.ordinary.images", true, "Metal prepare/motion/warp");
+    }
+#endif
+#if defined(__APPLE__)
+    if(assets.residentOrdinaryImages && assets.gpuOrdinaryImages && assets.gpuCompensation &&
+       machine.gpu() && machine.gpu()->usingMetal && machine.gpuDevice()) {
+        auto pool=machine.gpu()->metalPool;
+        auto added=registry.addPerSession<ComputeProviding>(kStudio1211MetalAi,*machine.gpuDevice(),
+            [pool]() -> std::shared_ptr<ComputeProviding> {
+                auto images=recipes::studio1211::makeResidentMetalAiImages();
+                auto statistics=recipes::studio1211::MetalCompensation::create();
+                if(!images||!statistics)return nullptr;
+                return std::make_shared<recipes::studio1211::Studio1211MetalAiCompute>(
+                    pool,std::move(images).value(),std::move(statistics).value());
+            });
+        if(!added)return added;
+        machine.noteBackend("recipe.ordinary.resident",true,"Metal大图常驻；仅小模型网格、掩码和列参数在host处理");
     }
 #endif
     // ---- host：功能基线。它一定要登记上。 ----
