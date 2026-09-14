@@ -150,11 +150,14 @@ struct AiFlowOptions {
     // 默认关闭的 alpha 边界过滤：开启时第一张图底部 19 行、第二张图顶部
     // 20 行的 alpha 被清零。
     bool filterVerticalAlphaEdges = false;
+    // Full-resolution flows are diagnostic copies; rendering uses the grids.
+    bool materializeDiagnosticFlows = true;
 };
 
 // 宿主结果。modelOutput 是固定的模型网格；*Grid 是产品网格；不带后缀的
 // 三张场只是按位移比例换算到输入 seam 尺寸的诊断副本。
 struct AiFlowResult {
+    std::size_t sourceWidth = 0, sourceHeight = 0;
     AiModelOutput modelOutput;
     platforms::host::FlowBuffer firstToSecondGrid;
     platforms::host::FlowBuffer secondToFirstGrid;

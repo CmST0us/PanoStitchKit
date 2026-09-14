@@ -1,5 +1,7 @@
 #include "pano/recipes/studio1211/ai_compute.hpp"
 
+#include "pano/core/profile.hpp"
+
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -189,6 +191,7 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submit(
 Result<std::vector<ResourceLease>> Studio1211AiCompute::submitPrepare(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    ProfileScope profile{"ordinary.prepare"};
     AiPrepareKernelParameters params{};
     std::memcpy(&params, parameters.data(), sizeof(params));
     if (!isBoolean(params.filterVerticalAlphaEdges)) {
@@ -231,6 +234,7 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitPrepare(
 Result<std::vector<ResourceLease>> Studio1211AiCompute::submitMotion(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<WritableLease> outputs) {
+    ProfileScope profile{"ordinary.motion"};
     if (!isModelInput(images[0].descriptor()) ||
         !isModelInput(images[1].descriptor())) {
         return makeError(domain::platform, ErrorCode::incompatibleSurface,
@@ -259,6 +263,7 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitMotion(
 Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    ProfileScope profile{"ordinary.compose"};
     AiComposeKernelParameters params{};
     std::memcpy(&params, parameters.data(), sizeof(params));
     if (!isBoolean(params.applyProductFilter) ||
@@ -346,6 +351,7 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     model.secondToFirst = std::move(secondFlow).value();
 
     AiFlowOptions flowOptions;
+    flowOptions.materializeDiagnosticFlows = false;
     flowOptions.applyProductFilter = params.applyProductFilter != 0U;
     flowOptions.applyWrapEdgeProcess = params.applyWrapEdgeProcess != 0U;
     flowOptions.filterVerticalAlphaEdges =
