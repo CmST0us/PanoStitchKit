@@ -8,6 +8,7 @@
 // provider 的 ImageSpan / FlowSpan 转换一次。
 
 #include "pano/recipes/studio1211/ai_flow.hpp"
+#include "pano/core/profile.hpp"
 
 #include <algorithm>
 #include <array>
@@ -767,6 +768,12 @@ Result<Image> convertToRgba8(const View& source) {
         return std::move(allocated).error();
     }
     Image output = std::move(allocated).value();
+    if (source.format == ChannelOrder::rgba) {
+        for (std::size_t y=0;y<source.height;++y)
+            std::memcpy(output.pixels.data()+y*output.row_stride,
+                        source.data+y*source.row_stride,source.width*4);
+        return output;
+    }
     const std::size_t source_channels = channelCount(source.format);
     for (std::size_t y = 0; y < source.height; ++y) {
         for (std::size_t x = 0; x < source.width; ++x) {
@@ -1301,6 +1308,7 @@ Result<Flow> fuseAiFlowsFromViews(
     const FlowView& firstToSecond,
     const FlowView& secondToFirst,
     int maxclip = kAiFlowFusionMaxClip) {
+    ProfileScope profile{"ordinary.flow.fusion"};
     const Status geometry_status = validateFlowPair(
         firstToSecond, secondToFirst);
     if (!geometry_status) {
@@ -1349,6 +1357,7 @@ Result<Flow> fuseAiFlowsFromViews(
 
 Result<Flow> filterAiFlowBox5x5FromViews(
     const FlowView& source) {
+    ProfileScope profile{"ordinary.flow.box5"};
     const Status status = source.validate();
     if (!status) {
         return std::move(status).error();
@@ -1388,6 +1397,7 @@ Result<Flow> filterAiFlowBox5x5FromViews(
 
 Result<Flow> processAiFlowWrapEdgesFromViews(
     const FlowView& source) {
+    ProfileScope profile{"ordinary.flow.wrap"};
     const Status status = source.validate();
     if (!status) {
         return std::move(status).error();
@@ -1557,6 +1567,7 @@ Result<Flow> applyAiTemporalFilterFromViews(
     const View& secondMotion,
     const FlowView& current_fusion,
     AiTemporalState* temporal_state) {
+    ProfileScope profile{"ordinary.flow.temporal"};
     if (temporal_state == nullptr) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
             "PISFlowAi 时序滤波需要有效状态对象");
@@ -1631,19 +1642,27 @@ Result<Flow> applyAiTemporalFilterFromViews(
     const std::size_t upper_quarter = current_fusion.height / 4;
     const std::size_t lower_quarter =
         current_fusion.height - (current_fusion.height + 3) / 4;
+    // The motion inputs are RGBA8. Materialize their exact normalized-half
+    // differences once; no architecture intrinsics or changed FP rounding mode.
+    static const auto byteDifference = [] {
+        std::array<float,256> normalized{};
+        std::array<float,256*256> table{};
+        for(std::size_t i=0;i<256;++i)
+            normalized[i]=halfRound(float(i)*(1.0F/255.0F));
+        for(std::size_t a=0;a<256;++a)for(std::size_t b=0;b<256;++b)
+            table[a*256+b]=std::fabs(halfRound(normalized[a]-normalized[b]));
+        return table;
+    }();
     for (std::size_t y = 0; y < current_fusion.height; ++y) {
         for (std::size_t x = 0; x < current_fusion.width; ++x) {
             const auto rgb_distance = [&](const View& current,
                                           const View& previous) {
-                std::array<float, 3> difference{};
-                for (std::size_t channel = 0; channel < 3; ++channel) {
-                    const float current_value = halfRound(
-                        normalizedImageChannel(current, x, y, channel));
-                    const float previous_value = halfRound(
-                        normalizedImageChannel(previous, x, y, channel));
-                    difference[channel] = std::fabs(halfRound(
-                        current_value - previous_value));
-                }
+                const auto* now=current.data+y*current.row_stride+x*4;
+                const auto* old=previous.data+y*previous.row_stride+x*4;
+                const std::array<float,3> difference{
+                    byteDifference[std::size_t(now[0])*256+old[0]],
+                    byteDifference[std::size_t(now[1])*256+old[1]],
+                    byteDifference[std::size_t(now[2])*256+old[2]]};
                 return halfRound(
                     halfRound(difference[0] + difference[1]) +
                     difference[2]);
