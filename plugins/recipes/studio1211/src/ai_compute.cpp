@@ -207,14 +207,13 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitPrepare(
     if (!upperView) return std::move(upperView).error();
     auto lowerView = access_->mapRead(images[1]);
     if (!lowerView) return std::move(lowerView).error();
-    auto upper = copyFrom(*upperView.value(), images[0].descriptor());
+    auto upper = platforms::host::viewAsSpan(*upperView.value(), images[0].descriptor());
     if (!upper) return std::move(upper).error();
-    auto lower = copyFrom(*lowerView.value(), images[1].descriptor());
+    auto lower = platforms::host::viewAsSpan(*lowerView.value(), images[1].descriptor());
     if (!lower) return std::move(lower).error();
-
-    auto prepared = prepareAiFlowModelInputs(
-        upper.value().span(), lower.value().span(),
-        params.filterVerticalAlphaEdges != 0U);
+    auto prepared = images_
+        ? images_->prepare(upper.value(), lower.value(), params.filterVerticalAlphaEdges != 0U)
+        : prepareAiFlowModelInputs(upper.value(), lower.value(), params.filterVerticalAlphaEdges != 0U);
     if (!prepared) return std::move(prepared).error();
 
     const ImageBuffer* ordered[2] = {&prepared.value().firstModel,
@@ -245,11 +244,11 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitMotion(
     for (std::size_t index = 0; index < outputs.size(); ++index) {
         auto view = access_->mapRead(images[index]);
         if (!view) return std::move(view).error();
-        auto source = copyFrom(*view.value(), images[index].descriptor());
+        auto source = platforms::host::viewAsSpan(*view.value(), images[index].descriptor());
         if (!source) return std::move(source).error();
-        auto motion = resampleAiFlowMotion(source.value().span(),
-                                           request.output.width,
-                                           request.output.height);
+        auto motion = images_
+            ? images_->motion(source.value(), request.output.width, request.output.height)
+            : resampleAiFlowMotion(source.value(), request.output.width, request.output.height);
         if (!motion) return std::move(motion).error();
         auto lease = publishImage(*access_, std::move(outputs[index]),
                                   request.output, motion.value().span());
@@ -357,12 +356,14 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     flowOptions.filterVerticalAlphaEdges =
         params.filterVerticalAlphaEdges != 0U;
 
+    ProfileScope flowProfile{"ordinary.flow_post"};
     auto flow = composeAiFlow(
         upper.value(), lower.value(),
         params.useTemporal != 0U ? firstMotion.span() : ImageSpan{},
         params.useTemporal != 0U ? secondMotion.span() : ImageSpan{},
         model, flowOptions, params.useTemporal != 0U ? &temporal_ : nullptr);
     if (!flow) return std::move(flow).error();
+    flowProfile.finish();
 
     // ## 这里换一次通道顺序
     //
@@ -380,6 +381,7 @@ Result<std::vector<ResourceLease>> Studio1211AiCompute::submitCompose(
     if (!lowerRgba) return std::move(lowerRgba).error();
 
     AiFlowStitchOptions stitchOptions;
+    stitchOptions.images = images_;
     stitchOptions.flow = flowOptions;
     stitchOptions.seamInnerRatio = params.seamInnerRatio;
     stitchOptions.temporalState =

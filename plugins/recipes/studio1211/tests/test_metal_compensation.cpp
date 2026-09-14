@@ -99,6 +99,21 @@ int main() {
             for (auto &f : gains.edgeGains[eye])
                 f = float(int(rng() % 1001) - 500) / 1000;
         }
+        host::WarpedMaskBoundaries bounds;
+        bounds.firstImageLastValidRow.resize(d.width);
+        bounds.secondImageFirstValidRow.resize(d.width);
+        std::vector<std::int32_t> seam(d.width);
+        for(unsigned col=0;col<d.width;col++) {
+            bounds.firstImageLastValidRow[col]=rng()%d.height;
+            bounds.secondImageFirstValidRow[col]=rng()%(d.height+1);
+            seam[col]=rng()%d.height;
+        }
+        for(auto device:{host::CompensationDevice::keepTranslucent,host::CompensationDevice::suppressTranslucent}) {
+            auto expected=host::blendCompensatedSeam(first,b.value().span(),bounds,seam,gains,device);
+            auto actual=gpu.value()->blend(first,b.value().span(),bounds,seam,gains,device);
+            if(!expected||!actual){std::puts((!expected?expected.error():actual.error()).describe().c_str());return 1;}
+            compare(expected.value(),actual.value(),"compensated blend");
+        }
         auto c = host::correctCompensation(first, b.value().span(), gains,
                                            host::CompensationDevice::keepTranslucent);
         auto e = gpu.value()->correct(first, b.value().span(), gains);

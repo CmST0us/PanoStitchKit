@@ -239,6 +239,7 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
         options.seamFinder != nullptr ? options.seamFinder : &localFinder;
     const std::size_t flowWidth = flow.computationWidth;
     const std::size_t flowHeight = flow.computationHeight;
+    ProfileScope seamProfile{"ordinary.seam"};
     auto upperMask = resizeValidityMask(upperCore, flowWidth, flowHeight);
     if (!upperMask) return std::move(upperMask).error();
     auto lowerMask = resizeValidityMask(lowerCore, flowWidth, flowHeight);
@@ -257,8 +258,11 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
     if (!upscaled) return std::move(upscaled).error();
     std::vector<std::int32_t> seamRow = std::move(upscaled).value();
 
+    seamProfile.finish();
     ProfileScope warpProfile{"ordinary.warp"};
-    auto warped = warpAiFlowAlignedPair(upperCore, lowerCore, flow);
+    auto warped = options.images
+        ? options.images->warp(upperCore, lowerCore, flow)
+        : warpAiFlowAlignedPair(upperCore, lowerCore, flow);
     if (!warped) return std::move(warped).error();
     warpProfile.finish();
     FlowWarpedPair fusionViews = std::move(warped).value();
@@ -278,6 +282,7 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
             return makeError(domain::contracts, ErrorCode::unsupportedCombination,
                              "逐列 CPST 补偿的融合要用动态接缝，融合模式不带接缝");
         }
+        ProfileScope boundsProfile{"ordinary.bounds"};
         auto updatedForCompensation = updateWarpedMaskBoundaries(
             fusionViews.upper.span(), fusionViews.lower.span(), 0.99F);
         if (!updatedForCompensation) {
@@ -285,11 +290,17 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
         }
         platforms::host::WarpedMaskBoundaries compensatedBounds =
             std::move(updatedForCompensation).value();
+        boundsProfile.finish();
+        ProfileScope analysisProfile{"ordinary.compensation_analysis"};
         auto analyzed = options.columnCompensation->analyze(
             fusionViews.upper.span(), fusionViews.lower.span());
         if (!analyzed) return std::move(analyzed).error();
+        analysisProfile.finish();
         ProfileScope blendProfile{"ordinary.compensated_blend"};
-        auto blendedCore = platforms::host::blendCompensatedSeam(
+        auto blendedCore = options.images ? options.images->blend(
+            fusionViews.upper.span(), fusionViews.lower.span(),
+            compensatedBounds, seamRow, analyzed.value().parameters, options.compensationDevice)
+            : platforms::host::blendCompensatedSeam(
             fusionViews.upper.span(), fusionViews.lower.span(),
             compensatedBounds, seamRow, analyzed.value().parameters,
             options.compensationDevice,

@@ -1,4 +1,5 @@
 #pragma once
+#include "pano/recipes/studio1211/ai_images.hpp"
 
 // AI 光流对齐的拼接编排。
 //
@@ -102,6 +103,7 @@ struct AiFlowStitchOptions {
 
     // NNColor 那条路由跳过普通补偿，但仍按"已补偿"用 0.99 阈值。只供上层分派。
     bool compensatedCoverageWithoutExposureGains = false;
+    std::shared_ptr<AiImageProcessing> images;
 };
 
 struct AiFlowSeamStitchResult {

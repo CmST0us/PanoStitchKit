@@ -1,5 +1,6 @@
 #pragma once
 #include <functional>
+#include "pano/platforms/host/seam_blend.hpp"
 #include "pano/platforms/metal/context.hpp"
 #include "pano/recipes/studio1211/ai_compensation.hpp"
 
@@ -14,6 +15,10 @@ class MetalCompensation final : public AiCompensationStatistics {
     prepare(const platforms::host::ImageSpan &, const platforms::host::ImageSpan &,
             std::uint32_t top, std::uint32_t roiHeight, std::uint32_t width,
             std::uint32_t height) override;
+    Result<platforms::host::ImageBuffer> blend(
+        platforms::host::ImageSpan, platforms::host::ImageSpan,
+        const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
+        const platforms::host::AiCompensation&, platforms::host::CompensationDevice);
     Status correctInto(platforms::host::ImageSpan, platforms::host::ImageSpan,
                        const platforms::host::AiCompensation&,
                        const std::array<std::span<std::uint8_t>, 2>& destinations,

@@ -61,6 +61,7 @@ struct Options {
     // 走 HighPrecision 那条链：中间四步换成 warp + blend（Core ML 的三个模型包）。
     // **它现在不做逐列颜色补偿**，见 `assembly/high_precision.hpp` 的抬头。
     bool highPrecision = false;
+    bool cpuOrdinaryImages = false;
     bool cpuPreparation = false;
     bool cpuModelIO = false;
     bool serialModelPreparation = false;
@@ -212,6 +213,7 @@ void usage() {
                 "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
                 "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
+                "  --cpu-ordinary-images  使用主机普通 NN 图像处理（性能对照）\n"
                 "  --cpu-preparation    使用主机高精度前处理（性能对照）\n"
                 "  --cpu-compensation   使用主机颜色补偿（性能对照）\n"
                 "  --serial             关闭有界解码流水线（性能对照）\n"
@@ -244,6 +246,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.rknnModel = next();
         } else if (argument == "--coreml-model") {
             options.coreMlModel = next();
+        } else if (argument == "--cpu-ordinary-images") {
+            options.cpuOrdinaryImages = true;
         } else if (argument == "--high-precision") {
             options.highPrecision = true;
         } else if (argument == "--no-color-adjust") {
@@ -464,6 +468,7 @@ Status run(const Options& options) {
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
     assets.gpuCompensation = !options.cpuCompensation;
+    assets.gpuOrdinaryImages = !options.cpuOrdinaryImages && !options.highPrecision;
     assets.batchMetalCommands = !options.unbatchedMetal;
     assets.rknnModel = options.rknnModel;
     // **Core ML 的模型目录也要给。** 不给的话计划会落到 host 那份可移植模型上，
