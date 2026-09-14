@@ -2,6 +2,8 @@
 #include "pano/recipes/highprecision/post_process.hpp"
 #include "pano/recipes/highprecision/tensor.hpp"
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <limits>
 using namespace pano;
@@ -92,6 +94,25 @@ int main() {
       if (maxByte > 1)
         return 1;
     }
+    // Packed page-aligned write leases exercise direct GPU output, while the
+    // padded vectors above exercise scratch/copy. Compare exact bytes and masks.
+    const std::size_t packedStride = d.width * 4, packedBytes = packedStride * d.height;
+    std::unique_ptr<std::uint8_t, decltype(&std::free)> direct[2] = {
+        {nullptr, &std::free}, {nullptr, &std::free}};
+    for (auto &v : direct) {
+      void *ptr = nullptr;
+      if (posix_memalign(&ptr, 65536, packedBytes)) return 1;
+      v.reset(static_cast<std::uint8_t *>(ptr));
+      std::memset(ptr, 0xcd, packedBytes);
+    }
+    auto directMasks = gpu.value()->warp({a.value().span(), b.value().span()}, f, m,
+        {std::span{direct[0].get(), packedBytes}, std::span{direct[1].get(), packedBytes}},
+        {packedStride, packedStride});
+    if (!directMasks || directMasks.value() != got.value()) return 1;
+    for (unsigned eye = 0; eye < 2; ++eye)
+      for (unsigned y = 0; y < d.height; ++y)
+        if (std::memcmp(direct[eye].get() + y * packedStride,
+                        out[eye].data() + y * stride, packedStride)) return 1;
     auto blendRef = blendPostProcess({pa.value(), pb.value(), got.value()[0],
                                       got.value()[1], d.width, d.height});
     if (!blendRef)
@@ -113,6 +134,28 @@ int main() {
     std::printf("blend byte max %d\n", maxByte);
     if (maxByte > 1)
       return 1;
+    if (!gpu.value()->blend({a.value().span(), b.value().span()}, got.value(),
+                            {direct[0].get(), packedBytes}, packedStride)) return 1;
+    for (unsigned y = 0; y < d.height; ++y)
+      if (std::memcmp(direct[0].get() + y * packedStride,
+                      out[0].data() + y * stride, packedStride)) return 1;
+    // An aliased destination must take scratch/copy rather than overwrite input
+    // while neighboring pixels are still being sampled.
+    std::memcpy(direct[0].get(), a.value().pixels.data(), packedBytes);
+    std::memcpy(direct[1].get(), b.value().pixels.data(), packedBytes);
+    auto aliasMasks = gpu.value()->warp(
+        {platforms::host::ImageSpan{direct[0].get(), packedStride, d},
+         platforms::host::ImageSpan{direct[1].get(), packedStride, d}}, f, m,
+        {std::span{direct[0].get(), packedBytes}, std::span{direct[1].get(), packedBytes}},
+        {packedStride, packedStride});
+    if (!aliasMasks || aliasMasks.value() != got.value()) return 1;
+    auto expectedWarp = gpu.value()->warp({a.value().span(), b.value().span()}, f, m,
+        {out[0], out[1]}, {stride, stride});
+    if (!expectedWarp) return 1;
+    for (unsigned eye = 0; eye < 2; ++eye)
+      for (unsigned y = 0; y < d.height; ++y)
+        if (std::memcmp(direct[eye].get() + y * packedStride,
+                        out[eye].data() + y * stride, packedStride)) return 1;
     if (gpu.value()->blend({a.value().span(), b.value().span()}, m, {}, stride))
       return 1;
     f[0][0] = std::numeric_limits<float>::quiet_NaN();

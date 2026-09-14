@@ -139,8 +139,31 @@ struct MetalPost::State {
                        "Mismatched Metal post images");
     return success();
   }
+  // Borrow only the exact packed, whole-page destination. If it aliases any
+  // input, retain the scratch path so a warp cannot overwrite unsampled pixels.
+  Result<Buffer> destination(const std::string &key,
+                             std::span<std::uint8_t> dst, std::size_t stride,
+                             const std::array<Image, 2> &images,
+                             bool independent = true) {
+    const auto w = images[0].descriptor.width, h = images[0].descriptor.height;
+    const auto bytes = std::size_t(w) * h * 4;
+    bool separate = independent;
+    for (const auto &input : images) {
+      const auto a = reinterpret_cast<std::uintptr_t>(dst.data());
+      const auto b = reinterpret_cast<std::uintptr_t>(input.data);
+      const auto inputBytes = input.rowStride * (h - 1) + std::size_t(w) * 4;
+      separate &= a >= b ? a - b >= inputBytes : b - a >= bytes;
+    }
+    if (separate && stride == std::size_t(w) * 4)
+      if (auto borrowed = metal::borrowSharedBuffer(ctx.runtime(), ctx.device(),
+                                                    dst.data(), bytes))
+        return Buffer{borrowed, dst.data()};
+    return buffer(key, bytes);
+  }
   Status copyOutput(const Buffer &b, std::span<std::uint8_t> dst,
                     std::size_t stride, unsigned w, unsigned h) {
+    if (b.contents == dst.data())
+      return success();
     for (unsigned y = 0; y < h; ++y)
       std::memcpy(dst.data() + y * stride,
                   static_cast<const char *>(b.contents) +
@@ -183,6 +206,10 @@ MetalPost::warp(const std::array<Image, 2> &images, const Flows &flows,
   metal::AutoreleasePool pool(s.ctx.runtime());
   auto cmd =
       s.ctx.runtime().send<void *>(s.ctx.commandQueue(), "commandBuffer");
+  const auto a = reinterpret_cast<std::uintptr_t>(output[0].data());
+  const auto b = reinterpret_cast<std::uintptr_t>(output[1].data());
+  const bool independent = a >= b ? a - b >= strides[1] * h
+                                  : b - a >= strides[0] * h;
   State::Buffer faded[2], cleared[2], binary[2], eroded[2], repair[2], mid[2],
       blurred[2], repaired[2], outMask[2], outImage[2];
   for (unsigned i = 0; i < 2; ++i) {
@@ -198,7 +225,8 @@ MetalPost::warp(const std::array<Image, 2> &images, const Flows &flows,
       *target = b.value();
     }
     auto image =
-        s.buffer("warp.image." + std::to_string(i), std::size_t(w) * h * 4);
+        s.destination("warp.image." + std::to_string(i), output[i], strides[i],
+                      images, independent);
     if (!image)
       return image.error();
     outImage[i] = image.value();
@@ -311,7 +339,7 @@ Status MetalPost::blend(const std::array<Image, 2> &images,
   auto weight = s.buffer("blend.weight", plane * 3 * 4),
        mid = s.buffer("blend.mid", plane * 3 * 4),
        blur = s.buffer("blend.blur", plane * 3 * 4),
-       out = s.buffer("blend.output", std::size_t(w) * h * 4);
+       out = s.destination("blend.output", output, stride, images);
   if (!weight)
     return weight.error();
   if (!mid)
