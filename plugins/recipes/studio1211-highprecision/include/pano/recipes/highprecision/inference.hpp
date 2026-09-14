@@ -42,12 +42,14 @@
 #include "pano/contracts/interop.hpp"
 #include "pano/contracts/media.hpp"
 #include "pano/recipes/highprecision/models.hpp"
+#include "pano/recipes/highprecision/metal_post.hpp"
 #include "pano/runtime/plan_compiler.hpp"
 
 namespace pano::recipes::highprecision {
 
 inline constexpr const char* kWarpModel = "highprecision.warp";
 inline constexpr const char* kBlendModel = "highprecision.blend";
+inline constexpr const char* kCompensatedBlendModel = "highprecision.compensated_blend";
 
 // 生产链的两个 stage 标识。与 `kPrepareStage` 分开编号：那一步是独立验过的
 // 金字塔下采样 kernel，不是这条链的一环（warp 自己做预处理，与产品的 StepA
@@ -71,6 +73,12 @@ public:
          bool overlapModelPreparation = true, bool nativeMetalPost = false, bool gatherFlowResamples = false);
 
   ~HighPrecisionInference() override;
+  using CompensatedBlend = std::function<Status(MetalPost&,
+      const std::array<platforms::host::ImageSpan, 2>&, const ImageTensors&,
+      std::span<std::uint8_t>, std::size_t)>;
+  // Configure before submission. Only the explicit compensated-blend model uses
+  // this synchronous callback; normal blend preserves its original contract.
+  Status setCompensatedBlend(CompensatedBlend);
 
   bool supports(const InferenceRequest &request) const override;
   // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。

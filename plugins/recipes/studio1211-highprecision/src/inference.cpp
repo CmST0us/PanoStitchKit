@@ -87,6 +87,7 @@ struct HighPrecisionInference::State {
     std::unique_ptr<FlowModel> flow;
     std::unique_ptr<PostModels> post;
     std::unique_ptr<MetalPost> nativePost;
+    CompensatedBlend compensatedBlend;
     std::unique_ptr<MetalPrepare> prepare;
     std::string modelRoot;
     CoreMlComputeUnits cnnUnits;
@@ -116,6 +117,15 @@ HighPrecisionInference::HighPrecisionInference(std::unique_ptr<State> state)
     : state_(std::move(state)) {}
 
 HighPrecisionInference::~HighPrecisionInference() = default;
+
+Status HighPrecisionInference::setCompensatedBlend(CompensatedBlend callback) {
+    if (!state_->nativePost || !callback || state_->frames || state_->pendingFrame ||
+        state_->compensatedBlend)
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "Compensated blend requires an unused native Metal session");
+    state_->compensatedBlend = std::move(callback);
+    return success();
+}
 
 std::uint64_t HighPrecisionInference::frameCount() const noexcept {
     return state_->frames;
@@ -194,7 +204,9 @@ bool HighPrecisionInference::supports(const InferenceRequest& request) const {
     }
     if (request.inputCount != 2U) return false;
     if (request.model == kWarpModel) return request.outputCount == 2U;
-    if (request.model == kBlendModel) return request.outputCount == 1U;
+    if (request.model == kBlendModel ||
+        (request.model == kCompensatedBlendModel && state_->nativePost))
+        return request.outputCount == 1U;
     return false;
 }
 
@@ -433,8 +445,16 @@ Result<std::vector<ResourceLease>> HighPrecisionInference::submitPrepared(
         auto view=state_->access->mapOutput(outputs[0],request.output);
         if (!view) return fail(view.error());
         auto plane=view.value()->plane(0); if (!plane) return fail(plane.error());
-        auto status=state_->nativePost->blend({eyes[0],eyes[1]},state_->pendingFrame->masks,
-            {plane.value().data,plane.value().rowStride*state_->height},plane.value().rowStride);
+        if (request.model == kCompensatedBlendModel && !state_->compensatedBlend)
+            return fail(makeError(domain::contracts, ErrorCode::notReady,
+                                  "Compensated blend callback not attached"));
+        const std::span<std::uint8_t> destination{plane.value().data,
+                                                 plane.value().rowStride*state_->height};
+        auto status = request.model == kCompensatedBlendModel
+            ? state_->compensatedBlend(*state_->nativePost, {eyes[0], eyes[1]},
+                state_->pendingFrame->masks, destination, plane.value().rowStride)
+            : state_->nativePost->blend({eyes[0],eyes[1]},state_->pendingFrame->masks,
+                destination,plane.value().rowStride);
         if (!status) return fail(status.error());
         view.value().reset();
         auto lease=std::move(outputs[0]).publish(immediateCompletion());

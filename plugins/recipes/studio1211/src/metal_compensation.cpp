@@ -328,10 +328,11 @@ MetalCompensation::prepare(const host::ImageSpan &first, const host::ImageSpan &
     }
     return out;
 }
-Status MetalCompensation::correctInto(host::ImageSpan first, host::ImageSpan second,
+Status MetalCompensation::correctImpl(host::ImageSpan first, host::ImageSpan second,
                            const host::AiCompensation &gains,
                            const std::array<std::span<std::uint8_t>, 2>& destinations,
-                           const std::array<std::size_t, 2>& rowStrides) {
+                           const std::array<std::size_t, 2>& rowStrides,
+                           const CorrectedConsumer& consume) {
     if (auto s = validate(first, second); !s)
         return std::move(s).error();
     const auto width = first.descriptor.width, height = first.descriptor.height;
@@ -380,10 +381,10 @@ Status MetalCompensation::correctInto(host::ImageSpan first, host::ImageSpan sec
         auto prefix = std::to_string(eye);
         auto input = state_->upload(prefix + ".input", inputs[eye]);
         if (!input) return std::move(input).error();
-        if (rowStrides[eye] < std::size_t(width) * 4 ||
-            destinations[eye].size() / rowStrides[eye] < height)
+        if (!consume && (rowStrides[eye] < std::size_t(width) * 4 ||
+            destinations[eye].size() / rowStrides[eye] < height))
             return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid correction destination");
-        auto borrowed = rowStrides[eye] == std::size_t(width) * 4
+        auto borrowed = !consume && rowStrides[eye] == std::size_t(width) * 4
             ? metal::borrowSharedBuffer(ctx.runtime(), ctx.device(), destinations[eye].data(),
                                         std::size_t(width) * height * 4) : nullptr;
         State::Buffer output{borrowed, destinations[eye].data()};
@@ -409,14 +410,31 @@ Status MetalCompensation::correctInto(host::ImageSpan first, host::ImageSpan sec
         if (auto s = state_->dispatch(command, "correct", p, buffers, height); !s)
             return std::move(s).error();
     }
-    if (auto s = metal::commitAndWait(ctx.runtime(), command, "compensation correct"); !s)
+    if (consume) {
+        if (auto status = consume(ctx, command, {results[0].buffer, results[1].buffer}); !status)
+            return status;
+    }
+    if (auto s = metal::commitAndWait(ctx.runtime(), command,
+             consume ? "compensation correct + consumer" : "compensation correct"); !s)
         return std::move(s).error();
     for (unsigned eye = 0; eye < 2; ++eye)
-        if (copied[eye])
+        if (!consume && copied[eye])
             for (std::size_t y = 0; y < height; ++y)
                 std::memcpy(destinations[eye].data() + y * rowStrides[eye],
                             static_cast<char*>(results[eye].contents) + y * width * 4, width * 4);
     return success();
+}
+Status MetalCompensation::correctInto(host::ImageSpan first, host::ImageSpan second,
+    const host::AiCompensation& gains,
+    const std::array<std::span<std::uint8_t>, 2>& targets,
+    const std::array<std::size_t, 2>& strides) {
+    return correctImpl(first, second, gains, targets, strides, {});
+}
+Status MetalCompensation::correctAndConsume(host::ImageSpan first, host::ImageSpan second,
+    const host::AiCompensation& gains, const CorrectedConsumer& consume) {
+    if (!consume) return makeError(domain::platform, ErrorCode::invalidArgument,
+                                   "Missing corrected-image consumer");
+    return correctImpl(first, second, gains, {}, {}, consume);
 }
 Result<std::array<host::ImageBuffer, 2>>
 MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,

@@ -65,6 +65,7 @@ struct Options {
     bool cpuModelIO = false;
     bool serialModelPreparation = false;
     bool nativeMetalPost = false;
+    bool fuseMetalPost = false;
     bool inferencePrefetch = false;
     bool gatherFlowResamples = false;
     bool flowComputeSpecified = false;
@@ -206,7 +207,8 @@ void usage() {
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
                 "  --flow-resample-gather  实验性 NNFlow 大批量采样改写（存在数值差异）\n"
                 "  --inference-prefetch    实验性跨帧预处理与 Backbone 流水线\n"
-                "  --native-metal-post     实验性 Metal Warp/Blend（存在数值差异）\n"
+                "  --fuse-metal-post       合并 Metal 颜色校正与 Blend 提交（需原生后处理）\n"
+        "  --native-metal-post     实验性 Metal Warp/Blend（存在数值差异）\n"
                 "  --serial-model-preparation  等待 NNFlow 后再打包（性能对照）\n"
                 "  --flow-compute <all|gpu|ane|cpu>  NNFlow 计算策略（默认 all；数值可能不同）\n"
                 "  --cpu-model-io   使用主机模型张量转换（性能对照）\n"
@@ -270,6 +272,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.unbatchedMetal = true;
         } else if (argument == "--flow-resample-gather") {
             options.gatherFlowResamples = true;
+        } else if (argument == "--fuse-metal-post") {
+            options.fuseMetalPost = true;
         } else if (argument == "--inference-prefetch") {
             options.inferencePrefetch = true;
         } else if (argument == "--native-metal-post") {
@@ -312,6 +316,10 @@ Result<Options> parseOptions(int argc, char** argv) {
     }
     if ((options.nativeMetalPost || options.inferencePrefetch || options.gatherFlowResamples) && !options.highPrecision)
         return makeError(domain::kit,ErrorCode::invalidArgument,"Experimental inference options require --high-precision");
+    if (options.fuseMetalPost && (!options.highPrecision || !options.nativeMetalPost ||
+            !options.colorAdjust || options.cpuCompensation || options.hostOnly))
+        return makeError(domain::kit, ErrorCode::invalidArgument,
+                         "--fuse-metal-post requires --high-precision --native-metal-post and GPU color compensation");
     if (options.inferencePrefetch && options.serial)
         return makeError(domain::kit,ErrorCode::invalidArgument,"--inference-prefetch requires the decode pipeline");
     if (options.flowComputeSpecified && !options.highPrecision) {
@@ -593,7 +601,7 @@ Status run(const Options& options) {
     }
 
     auto graph = options.highPrecision
-        ? buildHighPrecisionChainGraph(configuration, graphOptions)
+        ? buildHighPrecisionChainGraph(configuration, graphOptions, options.fuseMetalPost)
         : recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
@@ -740,7 +748,7 @@ Status run(const Options& options) {
         const Status attached = options.highPrecision
             ? attachHighPrecisionCompensation(machine, cylinderDevice.value(),
                                               *session.value(),
-                                              resources.value())
+                                              resources.value(), options.fuseMetalPost)
             : attachOq101Compensation(machine, cylinderDevice.value(),
                                       *session.value(), resources.value());
         if (!attached) return attached;
@@ -799,7 +807,7 @@ Status run(const Options& options) {
                              "会话里没有补偿那一步的交接口");
         }
         for (const HighPrecisionAttachment& attachment :
-             highPrecisionAttachments(std::move(exchange))) {
+             highPrecisionAttachments(std::move(exchange), options.fuseMetalPost)) {
             if (Status ok = session.value()->bindStage(attachment.stage,
                                                       attachment.binding);
                 !ok) {

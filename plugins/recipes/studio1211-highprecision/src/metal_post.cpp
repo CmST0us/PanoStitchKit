@@ -208,8 +208,8 @@ MetalPost::warp(const std::array<Image, 2> &images, const Flows &flows,
       s.ctx.runtime().send<void *>(s.ctx.commandQueue(), "commandBuffer");
   const auto a = reinterpret_cast<std::uintptr_t>(output[0].data());
   const auto b = reinterpret_cast<std::uintptr_t>(output[1].data());
-  const bool independent = a >= b ? a - b >= strides[1] * h
-                                  : b - a >= strides[0] * h;
+  const bool independent =
+      a >= b ? a - b >= strides[1] * h : b - a >= strides[0] * h;
   State::Buffer faded[2], cleared[2], binary[2], eroded[2], repair[2], mid[2],
       blurred[2], repaired[2], outMask[2], outImage[2];
   for (unsigned i = 0; i < 2; ++i) {
@@ -224,9 +224,8 @@ MetalPost::warp(const std::array<Image, 2> &images, const Flows &flows,
         return b.error();
       *target = b.value();
     }
-    auto image =
-        s.destination("warp.image." + std::to_string(i), output[i], strides[i],
-                      images, independent);
+    auto image = s.destination("warp.image." + std::to_string(i), output[i],
+                               strides[i], images, independent);
     if (!image)
       return image.error();
     outImage[i] = image.value();
@@ -303,9 +302,10 @@ MetalPost::warp(const std::array<Image, 2> &images, const Flows &flows,
   }
   return result;
 }
-Status MetalPost::blend(const std::array<Image, 2> &images,
-                        const ImageTensors &masks,
-                        std::span<std::uint8_t> output, std::size_t stride) {
+Status MetalPost::blendImpl(const std::array<Image, 2> &images,
+                            const ImageTensors &masks,
+                            std::span<std::uint8_t> output, std::size_t stride,
+                            const ImageProducer &producer) {
   auto &s = *state_;
   std::lock_guard lock(s.mutex);
   if (auto v = s.validate(images, masks); !v)
@@ -316,69 +316,113 @@ Status MetalPost::blend(const std::array<Image, 2> &images,
     return makeError(domain::platform, ErrorCode::invalidArgument,
                      "Invalid Metal blend output");
   metal::AutoreleasePool pool(s.ctx.runtime());
-  auto cmd =
-      s.ctx.runtime().send<void *>(s.ctx.commandQueue(), "commandBuffer");
-  State::Buffer e[2];
-  void *imagesGpu[2];
-  for (unsigned i = 0; i < 2; ++i) {
-    auto b = s.buffer("blend.erode." + std::to_string(i), plane * 3 * 4);
-    if (!b)
-      return b.error();
-    e[i] = b.value();
-    auto m = s.upload("blend.mask." + std::to_string(i), masks[i].data(),
-                      plane * 3 * 4);
-    if (!m)
-      return m.error();
-    if (auto v = s.dispatch(cmd, "erode", {}, {m.value(), e[i].buffer}); !v)
-      return v;
-    auto im = s.image("blend.input." + std::to_string(i), images[i]);
-    if (!im)
-      return im.error();
-    imagesGpu[i] = im.value();
-  }
-  auto weight = s.buffer("blend.weight", plane * 3 * 4),
-       mid = s.buffer("blend.mid", plane * 3 * 4),
-       blur = s.buffer("blend.blur", plane * 3 * 4),
-       out = s.destination("blend.output", output, stride, images);
-  if (!weight)
-    return weight.error();
-  if (!mid)
-    return mid.error();
-  if (!blur)
-    return blur.error();
+  auto out = s.destination("blend.output", output, stride, images);
   if (!out)
     return out.error();
-  auto ramp = blendRowRamp();
-  auto r = s.upload("blend.ramp", ramp.data(), sizeof(ramp));
-  if (!r)
-    return r.error();
-  auto taps = blendKernelTaps();
-  auto t = s.upload("blend.taps", taps.data(), sizeof(taps));
-  if (!t)
-    return t.error();
-  if (auto v = s.dispatch(
-          cmd, "weight", {},
-          {e[0].buffer, e[1].buffer, r.value(), weight.value().buffer});
-      !v)
-    return v;
-  if (auto v =
-          s.dispatch(cmd, "blur", {768, 96, 3, 0, 3},
-                     {weight.value().buffer, t.value(), mid.value().buffer});
-      !v)
-    return v;
-  if (auto v = s.dispatch(cmd, "blur", {768, 96, 3, 1, 3},
-                          {mid.value().buffer, t.value(), blur.value().buffer});
-      !v)
-    return v;
-  if (auto v = s.dispatch(cmd, "blendImage", {w, h},
-                          {blur.value().buffer, imagesGpu[0], imagesGpu[1],
-                           out.value().buffer});
-      !v)
-    return v;
-  if (auto v = metal::commitAndWait(s.ctx.runtime(), cmd,
-                                    "highprecision metal blend");
-      !v)
-    return v;
+  bool encoded = false;
+  auto encode = [&](metal::MetalContext &context, void *cmd,
+                    const std::array<void *, 2> &supplied) -> Status {
+    if (encoded || !cmd || context.device() != s.ctx.device())
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Invalid Metal blend producer command/device");
+    encoded = true;
+    State::Buffer e[2];
+    void *imagesGpu[2];
+    for (unsigned i = 0; i < 2; ++i) {
+      auto b = s.buffer("blend.erode." + std::to_string(i), plane * 3 * 4);
+      if (!b)
+        return b.error();
+      e[i] = b.value();
+      auto m = s.upload("blend.mask." + std::to_string(i), masks[i].data(),
+                        plane * 3 * 4);
+      if (!m)
+        return m.error();
+      if (auto v = s.dispatch(cmd, "erode", {}, {m.value(), e[i].buffer}); !v)
+        return v;
+      if (producer) {
+        if (!supplied[i])
+          return makeError(domain::platform, ErrorCode::invalidArgument,
+                           "Missing Metal blend producer buffer");
+        imagesGpu[i] = supplied[i];
+      } else {
+        auto im = s.image("blend.input." + std::to_string(i), images[i]);
+        if (!im)
+          return im.error();
+        imagesGpu[i] = im.value();
+      }
+    }
+    auto weight = s.buffer("blend.weight", plane * 3 * 4),
+         mid = s.buffer("blend.mid", plane * 3 * 4),
+         blur = s.buffer("blend.blur", plane * 3 * 4);
+    if (!weight)
+      return weight.error();
+    if (!mid)
+      return mid.error();
+    if (!blur)
+      return blur.error();
+    if (!out)
+      return out.error();
+    auto ramp = blendRowRamp();
+    auto r = s.upload("blend.ramp", ramp.data(), sizeof(ramp));
+    if (!r)
+      return r.error();
+    auto taps = blendKernelTaps();
+    auto t = s.upload("blend.taps", taps.data(), sizeof(taps));
+    if (!t)
+      return t.error();
+    if (auto v = s.dispatch(
+            cmd, "weight", {},
+            {e[0].buffer, e[1].buffer, r.value(), weight.value().buffer});
+        !v)
+      return v;
+    if (auto v =
+            s.dispatch(cmd, "blur", {768, 96, 3, 0, 3},
+                       {weight.value().buffer, t.value(), mid.value().buffer});
+        !v)
+      return v;
+    if (auto v =
+            s.dispatch(cmd, "blur", {768, 96, 3, 1, 3},
+                       {mid.value().buffer, t.value(), blur.value().buffer});
+        !v)
+      return v;
+    if (auto v = s.dispatch(cmd, "blendImage", {w, h},
+                            {blur.value().buffer, imagesGpu[0], imagesGpu[1],
+                             out.value().buffer});
+        !v)
+      return v;
+    return success();
+  };
+  if (producer) {
+    if (auto status = producer(encode); !status)
+      return status;
+    if (!encoded)
+      return makeError(domain::platform, ErrorCode::invalidArgument,
+                       "Metal blend producer did not encode images");
+  } else {
+    auto cmd =
+        s.ctx.runtime().send<void *>(s.ctx.commandQueue(), "commandBuffer");
+    if (auto status = encode(s.ctx, cmd, {}); !status)
+      return status;
+    if (auto status = metal::commitAndWait(s.ctx.runtime(), cmd,
+                                           "highprecision metal blend");
+        !status)
+      return status;
+  }
   return s.copyOutput(out.value(), output, stride, w, h);
+}
+Status MetalPost::blend(const std::array<Image, 2> &images,
+                        const ImageTensors &masks,
+                        std::span<std::uint8_t> output, std::size_t stride) {
+  return blendImpl(images, masks, output, stride, {});
+}
+Status MetalPost::blendProduced(const std::array<Image, 2> &images,
+                                const ImageTensors &masks,
+                                std::span<std::uint8_t> output,
+                                std::size_t stride,
+                                const ImageProducer &producer) {
+  if (!producer)
+    return makeError(domain::platform, ErrorCode::invalidArgument,
+                     "Missing Metal blend producer");
+  return blendImpl(images, masks, output, stride, producer);
 }
 } // namespace pano::recipes::highprecision

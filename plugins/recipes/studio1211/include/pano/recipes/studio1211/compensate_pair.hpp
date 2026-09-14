@@ -83,6 +83,11 @@ public:
     std::size_t compensationFrameCount() const noexcept;
     // seek 或几何变化之后必须调用。
     void reset();
+    // Same analysis/history/table exchange used by submit. The assembly may
+    // consume the gains in a fused correction+blend stage instead of publishing
+    // two corrected intermediate surfaces. Caller must expect the current frame.
+    Result<platforms::host::AiCompensation> analyzePair(
+        platforms::host::ImageSpan, platforms::host::ImageSpan);
 
 private:
     std::shared_ptr<ResourceAccess> access_;

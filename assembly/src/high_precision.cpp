@@ -6,6 +6,7 @@
 #include "pano/assembly/studio1211.hpp"
 #include "pano/recipes/highprecision/inference.hpp"
 #include "pano/recipes/studio1211/compensate_pair.hpp"
+#include "pano/recipes/studio1211/metal_compensation.hpp"
 
 namespace pano::assembly {
 namespace {
@@ -140,7 +141,10 @@ Status registerHighPrecision(Machine& machine,
 
 Result<StageGraph> buildHighPrecisionChainGraph(
     const recipe::Oq101Configuration& configuration,
-    recipe::Oq101GraphOptions options) {
+    recipe::Oq101GraphOptions options, bool fuseMetalPost) {
+    if (fuseMetalPost && !options.colorAdjust)
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "Fused Metal post requires color compensation");
     // 这条链的定义，不是一个选项：中间那四步由 warp + blend 代替。
     options.externalSeam = true;
     auto base = recipe::buildOq101StageGraph(configuration, options);
@@ -166,8 +170,12 @@ Result<StageGraph> buildHighPrecisionChainGraph(
 
     // 补偿那一步在 warp 与 blend 之间，只在 `colorAdjust` 为真时进图。
     // 输出描述与 warp 的相同（同一对图，逐路纠正之后）。
+    if (fuseMetalPost) {
+        blend.name = "HighPrecision Metal compensation + Blend";
+        blend.inferenceProbe->model = hp::kCompensatedBlendModel;
+    }
     StageRequirement compensate;
-    if (options.colorAdjust) {
+    if (options.colorAdjust && !fuseMetalPost) {
         compensate.stage = kHighPrecisionCompensateStage;
         compensate.name = "HighPrecision 逐路补偿";
         compensate.capability = capabilities::computeProviding;
@@ -189,7 +197,7 @@ Result<StageGraph> buildHighPrecisionChainGraph(
     for (StageRequirement& stage : base.value().stages) {
         if (!inserted && stage.stage == recipe::kOq101CylinderStage) {
             combined.stages.push_back(std::move(warp));
-            if (options.colorAdjust) {
+            if (options.colorAdjust && !fuseMetalPost) {
                 combined.stages.push_back(std::move(compensate));
             }
             combined.stages.push_back(std::move(blend));
@@ -207,9 +215,14 @@ Result<StageGraph> buildHighPrecisionChainGraph(
 }
 
 std::vector<HighPrecisionAttachment> highPrecisionAttachments(
-    std::shared_ptr<recipe::CompensationTableExchange> exchange) {
+    std::shared_ptr<recipe::CompensationTableExchange> exchange, bool fuseMetalPost) {
     std::vector<HighPrecisionAttachment> entries;
     entries.push_back({kHighPrecisionWarpStage, std::make_shared<WarpBinding>()});
+    if (fuseMetalPost) {
+        entries.push_back({kHighPrecisionBlendStage,
+                          std::make_shared<CompensateBinding>(exchange)});
+        return entries;
+    }
     if (exchange != nullptr) {
         entries.push_back({kHighPrecisionCompensateStage,
                            std::make_shared<CompensateBinding>(exchange)});
@@ -225,7 +238,7 @@ std::vector<HighPrecisionAttachment> highPrecisionAttachments(
 
 Status attachHighPrecisionCompensation(
     Machine& machine, BackendDeviceID device, const PanoramaSession& session,
-    recipe::Oq101BindingResources& resources) {
+    recipe::Oq101BindingResources& resources, bool fuseMetalPost) {
     auto provider = session.providers().acquireNamed<ComputeProviding>(
         kStudio1211PairCompensation);
     if (!provider) {
@@ -244,6 +257,31 @@ Status attachHighPrecisionCompensation(
     }
     auto uploader = machine.uploaderFor(device);
     if (!uploader) return std::move(uploader).error();
+    if (fuseMetalPost) {
+        if (!machine.gpu() || !machine.gpu()->usingMetal)
+            return makeError(domain::platform, ErrorCode::unsupported,
+                             "Fused post requires Metal");
+        auto inference = session.providers().acquireNamed<InferenceProviding>(kHighPrecisionModels);
+        if (!inference) return inference.error();
+        auto native = std::dynamic_pointer_cast<hp::HighPrecisionInference>(inference.value());
+        if (!native) return makeError(domain::platform, ErrorCode::unsupported,
+                                       "Fused post requires highprecision inference");
+        // Correction scratch is private to this session; statistics and their
+        // history remain in the same pair provider used by the unfused graph.
+        auto gpu = recipe::MetalCompensation::create();
+        if (!gpu) return gpu.error();
+        auto status = native->setCompensatedBlend(
+            [pair, gpu = gpu.value()](hp::MetalPost& post, const auto& images,
+                const auto& masks, auto output, auto stride) -> Status {
+                auto gains = pair->analyzePair(images[0], images[1]);
+                if (!gains) return gains.error();
+                return post.blendProduced(images, masks, output, stride,
+                    [&](const hp::MetalPost::ImageConsumer& consume) {
+                        return gpu->correctAndConsume(images[0], images[1], gains.value(), consume);
+                    });
+            });
+        if (!status) return status;
+    }
     resources.compensationExchange = pair->compensationTables();
     resources.compensationUploader =
         std::make_shared<const DomainUploader>(std::move(uploader).value());
