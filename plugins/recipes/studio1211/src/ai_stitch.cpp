@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/ai_stitch.hpp"
 
 #include <algorithm>
@@ -222,8 +223,12 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
         cropRows(lower, 0U, geometry.value().coreHeight);
     // 光流必须是在 **core** 上算的。拿整张 Hwide 上算的流进来会让 warp 整体
     // 错开一个 cap，而尺寸仍然对得上——所以这一条要在用它之前就拦住。
-    if (flowResult.alignment.width != upperCore.descriptor.width ||
-        flowResult.alignment.height != upperCore.descriptor.height) {
+    const auto flowWidthAtSource = flowResult.sourceWidth != 0
+        ? flowResult.sourceWidth : flowResult.alignment.width;
+    const auto flowHeightAtSource = flowResult.sourceHeight != 0
+        ? flowResult.sourceHeight : flowResult.alignment.height;
+    if (flowWidthAtSource != upperCore.descriptor.width ||
+        flowHeightAtSource != upperCore.descriptor.height) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "传入的光流不是在 core 上算的：尺寸与裁剪后的 seam 不符");
     }
@@ -252,8 +257,10 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
     if (!upscaled) return std::move(upscaled).error();
     std::vector<std::int32_t> seamRow = std::move(upscaled).value();
 
+    ProfileScope warpProfile{"ordinary.warp"};
     auto warped = warpAiFlowAlignedPair(upperCore, lowerCore, flow);
     if (!warped) return std::move(warped).error();
+    warpProfile.finish();
     FlowWarpedPair fusionViews = std::move(warped).value();
 
     // ---- 产品 OQ101 那条：逐列 CPST 补偿，在融合循环里做 ----
@@ -281,11 +288,13 @@ Result<AiFlowSeamStitchResult> stitchAiFlowSeamsWithFlow(
         auto analyzed = options.columnCompensation->analyze(
             fusionViews.upper.span(), fusionViews.lower.span());
         if (!analyzed) return std::move(analyzed).error();
+        ProfileScope blendProfile{"ordinary.compensated_blend"};
         auto blendedCore = platforms::host::blendCompensatedSeam(
             fusionViews.upper.span(), fusionViews.lower.span(),
             compensatedBounds, seamRow, analyzed.value().parameters,
             options.compensationDevice,
             platforms::host::studio1211CompensatedSeamBlend());
+        blendProfile.finish();
         if (!blendedCore) return std::move(blendedCore).error();
         auto composedSeam = composeAiSeamWithCaps(
             upper, lower, blendedCore.value().span(), geometry.value());

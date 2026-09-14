@@ -1,3 +1,4 @@
+#include "pano/platforms/host/parallel_for.hpp"
 // AI 路径的 PISFlowAi 光流。
 //
 // 模型推理是无运行时依赖的 CPU 实现——不 dlopen 任何厂商库。本文件是逐位
@@ -842,7 +843,8 @@ Result<Image> resizeRgba8Half(const View& source,
                           static_cast<float>(width);
     const float scale_y = static_cast<float>(source.height) /
                           static_cast<float>(height);
-    for (std::size_t y = 0; y < height; ++y) {
+    platforms::host::parallelForRows(height, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t y = begin; y < end; ++y) {
         const float source_y =
             (static_cast<float>(y) + 0.5F) * scale_y - 0.5F;
         for (std::size_t x = 0; x < width; ++x) {
@@ -859,6 +861,7 @@ Result<Image> resizeRgba8Half(const View& source,
             }
         }
     }
+    });
     return output;
 }
 
@@ -874,7 +877,8 @@ Result<Image> gaussianResampleRgba8(const View& source,
                           static_cast<float>(width);
     const float scale_y = static_cast<float>(source.height) /
                           static_cast<float>(height);
-    for (std::size_t y = 0; y < height; ++y) {
+    platforms::host::parallelForRows(height, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t y = begin; y < end; ++y) {
         const float center_y =
             (static_cast<float>(y) + 0.5F) * scale_y - 0.5F;
         for (std::size_t x = 0; x < width; ++x) {
@@ -908,6 +912,7 @@ Result<Image> gaussianResampleRgba8(const View& source,
                 center[3] * (1.0F / 255.0F));
         }
     }
+    });
     return output;
 }
 
@@ -924,6 +929,7 @@ struct ModelOutputInternal {
 
 // 与公开的 AiFlowResult 同形，但用内部的 Flow。
 struct AiFlowResultInternal {
+    std::size_t sourceWidth = 0, sourceHeight = 0;
     ModelOutputInternal modelOutput;
     Flow firstToSecondGrid;
     Flow secondToFirstGrid;
@@ -1809,6 +1815,8 @@ Result<AiFlowResultInternal> composeAiFlowFromViews(
     }
 
     AiFlowResultInternal output;
+    output.sourceWidth = first_seam.width;
+    output.sourceHeight = first_seam.height;
     output.modelOutput = std::move(modelOutput);
     // Studio 在模型结果上直接执行 computeSeam、FusionMaxFlow、
     // 时序、5x5 与 edgeProcess；位移只在最终 warp 前按 seam
@@ -1819,12 +1827,14 @@ Result<AiFlowResultInternal> composeAiFlowFromViews(
     output.secondToFirstGrid = cropFlowGrid(
         output.modelOutput.secondToFirst,
         computationWidth, computationHeight);
+    if (options.materializeDiagnosticFlows) {
     output.firstToSecond = resizeFlowToInput(
         output.firstToSecondGrid,
         first_seam.width, first_seam.height);
     output.secondToFirst = resizeFlowToInput(
         output.secondToFirstGrid,
         first_seam.width, first_seam.height);
+    }
     auto fused = fuseAiFlowsFromViews(
         output.firstToSecondGrid.view(),
         output.secondToFirstGrid.view());
@@ -1865,8 +1875,9 @@ Result<AiFlowResultInternal> composeAiFlowFromViews(
                           static_cast<float>(computationWidth);
     output.flowScaleH = static_cast<float>(first_seam.height) /
                           static_cast<float>(computationHeight);
-    output.alignment = resizeFlowToInput(
-        output.alignmentGrid, first_seam.width, first_seam.height);
+    if (options.materializeDiagnosticFlows)
+        output.alignment = resizeFlowToInput(
+            output.alignmentGrid, first_seam.width, first_seam.height);
 
     auto thresholds = calculateAiFlowThresholds(
         first_filtered.view(), second_filtered.view());
@@ -1964,7 +1975,9 @@ Result<WarpedPairInternal> warpAiFlowAlignedPairFromViews(
     const float width = static_cast<float>(upper.width);
     const float height = static_cast<float>(upper.height);
     const std::size_t channels = channelCount(upper.format);
-    for (std::size_t y = 0; y < upper.height; ++y) {
+    std::atomic<bool> invalidFlow{false};
+    platforms::host::parallelForRows(upper.height, [&](std::size_t begin, std::size_t end) {
+    for (std::size_t y = begin; y < end; ++y) {
         const float t =
             (static_cast<float>(y) + 0.5F) / height;
         const float one_minus_t = 1.0F - t;
@@ -1979,8 +1992,8 @@ Result<WarpedPairInternal> warpAiFlowAlignedPairFromViews(
             const float threshold = flowThresholds[x];
             if (!std::isfinite(flow_x) || !std::isfinite(flow_y) ||
                 !std::isfinite(threshold) || threshold < 0.0F) {
-                return makeError(domain::contracts, ErrorCode::invalidArgument,
-                    "PISFlowAi warp 的光流或 threshold 包含非法值");
+                invalidFlow.store(true, std::memory_order_relaxed);
+                continue;
             }
 
             std::uint8_t* upper_pixel =
@@ -2021,6 +2034,10 @@ Result<WarpedPairInternal> warpAiFlowAlignedPairFromViews(
             }
         }
     }
+    });
+    if (invalidFlow.load(std::memory_order_relaxed))
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "PISFlowAi warp 的光流或 threshold 包含非法值");
     return output;
 }
 
@@ -2078,6 +2095,8 @@ namespace {
 
 Result<AiFlowResult> toPublicResult(AiFlowResultInternal&& value) {
     AiFlowResult out;
+    out.sourceWidth = value.sourceWidth;
+    out.sourceHeight = value.sourceHeight;
     out.modelOutput.firstToSecond =
         toFlowBuffer(std::move(value.modelOutput.firstToSecond));
     out.modelOutput.secondToFirst =

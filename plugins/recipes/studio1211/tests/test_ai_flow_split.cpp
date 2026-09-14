@@ -243,6 +243,27 @@ int main() {
             return 1;
         }
         compare(reference.value(), split.value(), "无时序");
+        AiFlowOptions compactOptions;
+        compactOptions.materializeDiagnosticFlows = false;
+        auto compact = composeAiFlow(firstSpan, secondSpan,
+            prepared.value().firstMotion.span(), prepared.value().secondMotion.span(),
+            model.value(), compactOptions, nullptr);
+        check(bool(compact), "compact flow succeeds");
+        if (!compact) return 1;
+        check(compact.value().alignment.values.empty() &&
+              compact.value().firstToSecond.values.empty() &&
+              compact.value().secondToFirst.values.empty(), "no diagnostic full-size allocations");
+        check(compact.value().sourceWidth == kSeamWidth &&
+              compact.value().sourceHeight == kSeamHeight, "compact source geometry retained");
+        check(sameFlow(compact.value().alignmentGrid, split.value().alignmentGrid) &&
+              compact.value().flowThresholds == split.value().flowThresholds,
+              "compact render inputs are exact");
+        auto a = warpAiFlowAlignedPair(firstSpan, secondSpan, split.value());
+        auto b = warpAiFlowAlignedPair(firstSpan, secondSpan, compact.value());
+        check(a && b && a.value().upper.pixels == b.value().upper.pixels &&
+              a.value().lower.pixels == b.value().lower.pixels,
+              "compact and diagnostic flows render identical pixels");
+
     }
 
     // ---- 带时序：两帧 ----
