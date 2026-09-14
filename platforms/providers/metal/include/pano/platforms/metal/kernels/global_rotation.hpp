@@ -57,6 +57,14 @@ Status encodeGlobalRotationInto(MetalContext &context, MetalResourceCache &cache
                                 const GlobalRotation3 &rotation, std::size_t outputWidth,
                                 std::size_t outputHeight, void *commandBuffer = nullptr);
 
+// Experimental exact-sampling fused path. Coordinate texture is RG32Float and
+// must be regenerated when output geometry changes.
+Status encodeRotationCoordinates(MetalContext &, MetalResourceCache &, void *target, void *source,
+                                 std::size_t width, std::size_t height);
+Status encodeRotatedP010(MetalContext &, void *source, void *uv, void *luma, void *chroma,
+                         std::size_t inputWidth, std::size_t inputHeight,
+                         const GlobalRotation3 &, std::size_t width, std::size_t height);
+
 // 把 inputTexture 渲染到缓存里的输出纹理，返回它。调用方负责读回。
 Result<void*> encodeGlobalRotation(MetalContext& context,
                                    MetalResourceCache& cache, void* inputTexture,

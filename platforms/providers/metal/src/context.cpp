@@ -300,12 +300,22 @@ Result<void*> MetalContext::renderPipeline(const RenderPipelineRequest& request)
 }
 
 Result<void*> MetalContext::computePipeline(const std::string& functionName) {
+    return computePipeline(functionName, {});
+}
+Result<void*> MetalContext::computePipeline(const std::string& functionName, const std::string& libraryName) {
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (state_->state != ContextState::ready) {
         return makeError(domain::platform, ErrorCode::notReady,
                          "Metal 上下文尚未就绪");
     }
-    const auto cached = state_->pipelines.find(functionName);
+    void* library=state_->library;
+    if(!libraryName.empty()) {
+        auto found=state_->libraries.find(libraryName);
+        if(found==state_->libraries.end())return makeError(domain::platform,ErrorCode::unsupported,"Unknown Metal library "+libraryName);
+        library=found->second.object;
+    }
+    const std::string key=libraryName.empty()?functionName:libraryName+"::"+functionName;
+    const auto cached = state_->pipelines.find(key);
     if (cached != state_->pipelines.end()) return cached->second;
 
     AutoreleasePool pool(state_->runtime);
@@ -314,7 +324,7 @@ Result<void*> MetalContext::computePipeline(const std::string& functionName) {
     void* name = runtime.send<void*>(stringClass, "stringWithUTF8String:",
                                      functionName.c_str());
     RetainedMetalObject function(runtime);
-    function.reset(runtime.send<void*>(state_->library,
+    function.reset(runtime.send<void*>(library,
                                        "newFunctionWithName:", name));
     if (function.get() == nullptr) {
         return makeError(domain::platform, ErrorCode::unsupported,
@@ -329,7 +339,7 @@ Result<void*> MetalContext::computePipeline(const std::string& functionName) {
                          "创建计算管线失败：" +
                              errorDescription(runtime, error));
     }
-    state_->pipelines.emplace(functionName, pipeline);
+    state_->pipelines.emplace(key, pipeline);
     return pipeline;
 }
 
@@ -342,6 +352,9 @@ Status MetalContext::initialize(const std::string&, bool) {
                      "Metal 只在 Apple 平台可用");
 }
 
+Result<void*> MetalContext::computePipeline(const std::string&, const std::string&) {
+    return makeError(domain::platform,ErrorCode::unsupported,"Metal only available on Apple");
+}
 Result<void*> MetalContext::computePipeline(const std::string&) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");

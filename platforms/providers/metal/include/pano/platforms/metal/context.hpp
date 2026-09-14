@@ -70,6 +70,7 @@ public:
     // 按函数名取计算管线，缓存命中时不重新编译。用 initialize() 编译出的
     // 默认库。
     Result<void*> computePipeline(const std::string& functionName);
+    Result<void*> computePipeline(const std::string& functionName, const std::string& libraryName);
 
     // 渲染管线。libraryName 为空时用默认库；否则用 addLibraryFromData 注册的
     // 那个。colorFormats 是各个 color attachment 的 MTLPixelFormat。

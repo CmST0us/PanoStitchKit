@@ -5,6 +5,8 @@
 #include "psk_global_rotation_metallib.hpp"
 #endif
 
+#include "pano/platforms/metal/compute_pass.hpp"
+#include "pano/platforms/metal/kernels/p010_convert.hpp"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -108,10 +110,10 @@ Status prepareGlobalRotation(MetalContext& context,
 
 #if defined(__APPLE__)
 
-Status encodeGlobalRotationInto(MetalContext &context, MetalResourceCache &cache, void *target,
+static Status drawRotation(MetalContext &context, MetalResourceCache &cache, void *target,
                                 void *inputTexture, std::size_t inputWidth, std::size_t inputHeight,
                                 const GlobalRotation3 &rotation, std::size_t outputWidth,
-                                std::size_t outputHeight, void *commandBuffer) {
+                                std::size_t outputHeight, void *commandBuffer, bool coordinatesOnly) {
     if (target == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "全局旋转缺少输出纹理");
@@ -125,8 +127,9 @@ Status encodeGlobalRotationInto(MetalContext &context, MetalResourceCache &cache
                          "全局旋转的输出尺寸为空");
     }
     auto pipeline = context.renderPipeline(MetalContext::RenderPipelineRequest{
-        kPipelineName, kGlobalRotationVertex, kGlobalRotationFragment,
-        {kPixelFormatRgba16Float}, kGlobalRotationLibrary});
+        coordinatesOnly ? "rotation.coordinates" : kPipelineName, kGlobalRotationVertex,
+        coordinatesOnly ? "psk_global_rotation_coordinates" : kGlobalRotationFragment,
+        {coordinatesOnly ? std::size_t(105) : kPixelFormatRgba16Float}, kGlobalRotationLibrary});
     if (!pipeline) return std::move(pipeline).error();
 
     const ObjcRuntime& runtime = context.runtime();
@@ -213,6 +216,41 @@ Status encodeGlobalRotationInto(MetalContext &context, MetalResourceCache &cache
     return success();
 }
 
+Status encodeGlobalRotationInto(MetalContext &context, MetalResourceCache &cache, void *target,
+                                void *inputTexture, std::size_t inputWidth, std::size_t inputHeight,
+                                const GlobalRotation3 &rotation, std::size_t outputWidth,
+                                std::size_t outputHeight, void *commandBuffer) {
+    return drawRotation(context, cache, target, inputTexture, inputWidth, inputHeight,
+                        rotation, outputWidth, outputHeight, commandBuffer, false);
+}
+
+Status encodeRotationCoordinates(MetalContext &context, MetalResourceCache &cache, void *target,
+                                 void *source, std::size_t width, std::size_t height) {
+    return drawRotation(context, cache, target, source, width, height, {}, width, height, nullptr, true);
+}
+
+Status encodeRotatedP010(MetalContext &context, void *source, void *uv, void *luma, void *chroma,
+                         std::size_t inputWidth, std::size_t inputHeight,
+                         const GlobalRotation3 &rotation, std::size_t width, std::size_t height) {
+    auto pipeline = context.computePipeline("psk_rotation_p010", kGlobalRotationLibrary);
+    if (!pipeline) return std::move(pipeline).error();
+    struct alignas(16) Parameters {
+        Bt709LimitedParameters color;
+        std::array<float, 12> rotation;
+        std::array<float, 2> destination, source;
+    } p{bt709LimitedParameters(), {}, {float(width), float(height)}, {float(inputWidth), float(inputHeight)}};
+    for (unsigned c=0;c<3;++c) for(unsigned r=0;r<3;++r) p.rotation[c*4+r]=rotation.values[r*3+c];
+    const auto &runtime=context.runtime();
+    AutoreleasePool pool(runtime);
+    void *command=runtime.send<void *>(context.commandQueue(), "commandBuffer");
+    std::array<void *,4> textures{source,luma,chroma,uv};
+    ComputeDispatch d;
+    d.pipeline=pipeline.value(); d.textures=textures; d.constants=&p; d.constantsSize=sizeof(p);
+    d.width=width/2; d.height=height/2;
+    if(auto ok=encodeCompute(runtime,command,d);!ok)return ok;
+    return commitAndWait(runtime,command,"fused rotation P010");
+}
+
 // 输出纹理从 cache 里拿的那一版。便利入口与对照用例用它；流水线里用上面那条，
 // 把输出留在执行器给的那块面上。
 Status prepareGlobalRotation(MetalContext& context) {
@@ -289,6 +327,14 @@ Result<Rgba16FloatBuffer> globalRotation(MetalContext& context,
 }
 
 #else
+
+Status encodeRotationCoordinates(MetalContext &, MetalResourceCache &, void *, void *, std::size_t, std::size_t) {
+    return makeError(domain::platform, ErrorCode::unsupported, "Metal requires Apple");
+}
+Status encodeRotatedP010(MetalContext &, void *, void *, void *, void *, std::size_t, std::size_t,
+                         const GlobalRotation3 &, std::size_t, std::size_t) {
+    return makeError(domain::platform, ErrorCode::unsupported, "Metal requires Apple");
+}
 
 // 非 Apple 上的三条桩。**三条都要有**：`encodeGlobalRotationInto` 一度只在上面
 // 那半边实现，于是配方的 Metal 适配在板子上链不起来（`pano_provider_metal` 在所有

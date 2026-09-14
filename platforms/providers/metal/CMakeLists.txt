@@ -43,7 +43,8 @@ if(APPLE AND PSK_METAL_TOOLS_FOUND)
         "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation.metallib")
     set(PSK_METAL_PROVIDER_AIR_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/global_rotation_vertex.air.ll"
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/global_rotation_fragment.air.ll")
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/global_rotation_fragment.air.ll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/global_rotation_coordinates.air.ll")
     add_custom_command(OUTPUT "${PSK_METAL_PROVIDER_AIR_HEADER}"
         BYPRODUCTS "${PSK_METAL_PROVIDER_METALLIB}"
         COMMAND "${Python3_EXECUTABLE}"
@@ -55,6 +56,7 @@ if(APPLE AND PSK_METAL_TOOLS_FOUND)
             --sources "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
         DEPENDS "${PROJECT_SOURCE_DIR}/scripts/build_global_rotation_air.py"
                 ${PSK_METAL_PROVIDER_AIR_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/p010_convert.cpp"
         COMMENT "Building the Metal provider's embedded global rotation AIR"
         VERBATIM)
     target_sources(pano_provider_metal PRIVATE "${PSK_METAL_PROVIDER_AIR_HEADER}")
@@ -100,4 +102,12 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         COMMAND pano_test_provider_metal_native_frame)
     set_tests_properties(provider.metal.native_frame PROPERTIES
         TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_rotation_p010 tests/test_rotation_p010.cpp)
+    target_link_libraries(pano_test_rotation_p010 PRIVATE Pano::ProviderMetal)
+    set_target_properties(pano_test_rotation_p010 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME provider.metal.rotation_p010 COMMAND pano_test_rotation_p010)
+    set_tests_properties(provider.metal.rotation_p010 PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
 endif()
