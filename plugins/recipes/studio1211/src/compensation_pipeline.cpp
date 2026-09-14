@@ -68,12 +68,14 @@ Result<CompensationInitialization> initializeCompensation(
 }
 
 Result<CompensationAnalyzedImages> analyzeCompensationImages(
-    const platforms::host::ImageSpan& first,
-    const platforms::host::ImageSpan& second,
-    const CompensationImageState& state,
-    const CompensationImageOptions& options) {
-    auto statistics = platforms::host::collectHistogramStatistics(
-        first, second, options.maskedThreshold, options.validThreshold);
+    const platforms::host::ImageSpan &first, const platforms::host::ImageSpan &second,
+    const CompensationImageState &state, const CompensationImageOptions &options,
+    CompensationPixelStatistics *collector) {
+    CompensationPixelStatistics hostCollector;
+    if (!collector)
+        collector = &hostCollector;
+    auto statistics =
+        collector->histogram(first, second, options.maskedThreshold, options.validThreshold);
     if (!statistics) return std::move(statistics).error();
 
     // 转接一：归约只吃向量部分；比较图另有用处，见头文件。
@@ -104,8 +106,7 @@ Result<CompensationAnalyzedImages> analyzeCompensationImages(
     geometry.columnBlocks = boundary.value().blocks.columnBlocks;
     geometry.blockTrusted = trusted.value();
 
-    auto color = platforms::host::collectColorStatistics(
-        first, second, statistics.value().comparison.span(), geometry);
+    auto color = collector->color(first, second, statistics.value().comparison.span(), geometry);
     if (!color) return std::move(color).error();
     CompensationColorStatistics colorStatistics;
     colorStatistics.counts = std::move(color.value().counts);

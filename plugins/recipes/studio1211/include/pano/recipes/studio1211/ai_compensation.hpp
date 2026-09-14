@@ -85,9 +85,26 @@ public:
 // 旧实现"，那个值在计划里没有来源。
 //
 // 缩放那一步两边**逐位相同**（同一条定点规则），所以只有模糊需要分平台。
-class AiCompensationStatistics {
-public:
+struct AiCompensationPreparedViews {
+    std::array<platforms::host::ImageSpan, 2> statistics;
+    std::shared_ptr<void> owner;
+};
+class AiCompensationStatistics : public CompensationPixelStatistics {
+  public:
     virtual ~AiCompensationStatistics() = default;
+
+    virtual Result<AiCompensationPreparedViews> prepareViews(platforms::host::ImageSpan a,
+                                                             platforms::host::ImageSpan b,
+                                                             std::uint32_t top, std::uint32_t roi,
+                                                             std::uint32_t w, std::uint32_t h) {
+        auto prepared = prepare(a, b, top, roi, w, h);
+        if (!prepared)
+            return std::move(prepared).error();
+        auto owner = std::make_shared<platforms::host::CompensationPreparedImages>(
+            std::move(prepared).value());
+        return AiCompensationPreparedViews{
+            {owner->statistics[0].span(), owner->statistics[1].span()}, owner};
+    }
 
     // `top` / `roiHeight` 是源图上的垂直裁剪窗口；`width` / `height` 是 DSP 网格。
     virtual Result<platforms::host::CompensationPreparedImages> prepare(

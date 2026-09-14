@@ -1,4 +1,5 @@
 #pragma once
+#include "pano/recipes/studio1211/compensation_statistics.hpp"
 
 // 传统补偿（CPST）的一帧编排。
 //
@@ -76,10 +77,9 @@ struct CompensationAnalyzedImages {
 
 // 输入是**已经准备好的 DSP 统计图**，不是原始鱼眼。
 Result<CompensationAnalyzedImages> analyzeCompensationImages(
-    const platforms::host::ImageSpan& first,
-    const platforms::host::ImageSpan& second,
-    const CompensationImageState& state,
-    const CompensationImageOptions& options);
+    const platforms::host::ImageSpan &first, const platforms::host::ImageSpan &second,
+    const CompensationImageState &state, const CompensationImageOptions &options,
+    CompensationPixelStatistics *statistics = nullptr);
 
 // —— 一帧补偿的最后一步：摆成 `ColumnCompensationView` 的形状 ——
 //
@@ -178,9 +178,9 @@ public:
     // `analyzeCompensationImages` 同一条要求。
     //
     // 返回的 storage 自己持有底下的数组；`view()` 出来的 span 指向它。
-    Result<CompensationAdvancedFrame> advance(
-        const platforms::host::ImageSpan& first,
-        const platforms::host::ImageSpan& second);
+    Result<CompensationAdvancedFrame> advance(const platforms::host::ImageSpan &first,
+                                              const platforms::host::ImageSpan &second,
+                                              CompensationPixelStatistics *statistics = nullptr);
 
     // 等价于重建一个分析器：清掉历史与首帧标志。
     void reset();

@@ -17,7 +17,8 @@ public:
   virtual Result<NativeWarp> warpBounds(platforms::host::ImageSpan,platforms::host::ImageSpan,const AiFlowResult&)=0;
   virtual Status prepareTextures(platforms::host::ImageSpan,platforms::host::ImageSpan,
       bool,const std::array<void*,2>&) = 0;
-  virtual Status motionTexture(platforms::host::ImageSpan,std::size_t,std::size_t,void*) = 0;
+  virtual Status motionTexture(platforms::host::ImageSpan, std::size_t, std::size_t, void *,
+                               void *inputBuffer = nullptr) = 0;
   virtual Status writeTexture(platforms::host::ImageSpan, void *) = 0;
   virtual Result<platforms::host::ImageBuffer>
   readSmallTexture(void *, ImageDescriptor) = 0;

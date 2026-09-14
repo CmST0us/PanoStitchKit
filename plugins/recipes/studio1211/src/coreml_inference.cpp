@@ -90,8 +90,9 @@ struct Studio1211CoreMlInference::State {
     std::vector<float> inputs[2];
     std::atomic<std::size_t> inferences{0};
     std::mutex predictionMutex;
+    std::shared_ptr<const int> identity = std::make_shared<const int>(0);
     struct Prepared final : InferencePreparation {
-        const State* owner = nullptr;
+        std::shared_ptr<const int> owner;
         std::array<ImageSurface,2> sources;
         std::vector<std::vector<float>> values;
     };
@@ -229,7 +230,8 @@ Result<std::unique_ptr<InferencePreparation>> Studio1211CoreMlInference::prepare
     }
 
     auto packet=std::make_unique<State::Prepared>();
-    packet->owner=state_.get(); packet->sources={inputs[0],inputs[1]};
+    packet->owner = state_->identity;
+    packet->sources = {inputs[0], inputs[1]};
     packet->values=std::move(predicted).value();
     return std::unique_ptr<InferencePreparation>(std::move(packet));
 }
@@ -284,7 +286,7 @@ Result<std::vector<ResourceLease>> Studio1211CoreMlInference::submitPrepared(
         preparation=std::move(result).value();
     }
     auto* packet=dynamic_cast<State::Prepared*>(preparation.get());
-    if(!packet || packet->owner!=state_.get())
+    if (!packet || packet->owner != state_->identity)
         return makeError(domain::contracts,ErrorCode::invalidArgument,"Foreign ordinary inference preparation");
     for(unsigned i=0;i<2;++i) {
         const auto& a=packet->sources[i].lease().descriptor();

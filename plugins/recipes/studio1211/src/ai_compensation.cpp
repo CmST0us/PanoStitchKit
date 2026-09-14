@@ -161,23 +161,29 @@ Result<AiCompensationFrame> AiCompensationDriver::analyze(
         static_cast<std::uint32_t>((renderHeight_ - roiHeight_) / 2U);
     // 前置走那个口，不直接调主机那份实现：**那次模糊是平台事实**，见
     // `AiCompensationStatistics` 的抬头。
-    auto prepared = statistics_->prepare(
-        first, second, top, roiHeight_,
-        static_cast<std::uint32_t>(dspWidth_),
-        static_cast<std::uint32_t>(dspHeight_));
+    auto prepared = statistics_->prepareViews(first, second, top, roiHeight_,
+                                              static_cast<std::uint32_t>(dspWidth_),
+                                              static_cast<std::uint32_t>(dspHeight_));
     if (!prepared) return std::move(prepared).error();
     // **两条分析喂同一张缩放图**（模糊之后那一张）。各自再缩一次会引入新的舍入，
     // `compensation_prepare.hpp` 的抬头把这条写成了它同时给出两张图的理由。
-    const platforms::host::ImageSpan left = prepared.value().statistics[0].span();
-    const platforms::host::ImageSpan right = prepared.value().statistics[1].span();
+    const platforms::host::ImageSpan left = prepared.value().statistics[0];
+    const platforms::host::ImageSpan right = prepared.value().statistics[1];
 
     // **边缘那条先算、后提交。** 它是纯函数（状态在返回值里），所以失败时常规
     // 那条还没被推进；反过来常规那条一成功就把自己的状态换掉了，放在前面会让
     // 边缘失败的那一帧留下一份错开一帧的历史。
-    auto edge = analyzeEdgeImages(left, right, edgeState_, edgeOptions_,
-                                 edgeThreshold_);
+    auto collected = statistics_->edge(left, right, edgeThreshold_);
+    if (!collected)
+        return std::move(collected).error();
+    EdgeFrameInput edgeInput;
+    edgeInput.curves = std::move(collected.value().curves);
+    edgeInput.columns = std::move(collected.value().columns);
+    edgeInput.histogram = std::move(collected.value().histogram);
+    edgeInput.lightInfos = std::move(collected.value().lightInfos);
+    auto edge = analyzeEdgeFrame(edgeInput, edgeState_, edgeOptions_);
     if (!edge) return std::move(edge).error();
-    auto ordinary = ordinary_.advance(left, right);
+    auto ordinary = ordinary_.advance(left, right, statistics_.get());
     if (!ordinary) return std::move(ordinary).error();
 
     AiCompensationFrame out;

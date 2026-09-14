@@ -132,10 +132,11 @@ void CompensationFrameDriver::reset() {
     frames_ = 0;
 }
 
-Result<CompensationAdvancedFrame> CompensationFrameDriver::advance(
-    const platforms::host::ImageSpan& first,
-    const platforms::host::ImageSpan& second) {
-    auto analyzed = analyzeCompensationImages(first, second, state_, options_);
+Result<CompensationAdvancedFrame>
+CompensationFrameDriver::advance(const platforms::host::ImageSpan &first,
+                                 const platforms::host::ImageSpan &second,
+                                 CompensationPixelStatistics *statistics) {
+    auto analyzed = analyzeCompensationImages(first, second, state_, options_, statistics);
     if (!analyzed) return std::move(analyzed).error();
     auto storage = buildColumnCompensation(
         analyzed.value().frame.output.columns, alpha_, renderWidth_,
