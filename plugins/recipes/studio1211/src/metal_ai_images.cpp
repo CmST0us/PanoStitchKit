@@ -57,15 +57,33 @@ kernel void gauss(constant P& p [[buffer(0)]],device const uchar4* src [[buffer(
  float a=pixel(src,p.sw,p.sh,x,y).a*(1.0f/255.0f);
  dst[g.y*p.w+g.x]=q(clamp(float4(rgb,a),0.0f,1.0f)*255.0f);
 }
+// The warp mapping is separable before flow interpolation. Compute the exact
+// per-axis divisions and clamped grid indices once instead of per pixel.
+kernel void warpAxes(constant P& p [[buffer(0)]], device float4* axes [[buffer(1)]],
+ uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w||g.y)return;
+ if(g.x<p.sw) {
+  float u=precise::divide(float(g.x)+0.5f,float(p.sw));
+  float x=clamp(fma(u,float(p.fw),-0.5f),0.0f,float(p.fw-1));
+  uint x0=uint(floor(x)),x1=min(x0+1,p.fw-1);
+  axes[g.x]=float4(u,x,float(x0),float(x1));
+ }
+ if(g.x<p.sh) {
+  float t=precise::divide(float(g.x)+0.5f,float(p.sh));
+  float y=clamp(fma(t,float(p.fh),-0.5f),0.0f,float(p.fh-1));
+  uint y0=uint(floor(y)),y1=min(y0+1,p.fh-1);
+  axes[p.sw+g.x]=float4(t,y,float(y0),float(y1));
+ }
+}
 kernel void warpPair(constant P& p [[buffer(0)]], device const uchar4* srcA [[buffer(1)]],
  device uchar4* dstA [[buffer(2)]], device const uchar4* srcB [[buffer(3)]],
  device uchar4* dstB [[buffer(4)]], device const float2* flow [[buffer(5)]],
- device const float* thresholds [[buffer(6)]],uint2 g [[thread_position_in_grid]]) {
+ device const float* thresholds [[buffer(6)]], device const float4* axes [[buffer(7)]],
+ uint2 g [[thread_position_in_grid]]) {
  if(g.x>=p.w||g.y>=p.h)return;
- float u=precise::divide(float(g.x)+0.5f,float(p.w)), t=precise::divide(float(g.y)+0.5f,float(p.h));
- float x=clamp(fma(u,float(p.fw),-0.5f),0.0f,float(p.fw-1));
- float y=clamp(fma(t,float(p.fh),-0.5f),0.0f,float(p.fh-1));
- uint x0=uint(floor(x)),y0=uint(floor(y)),x1=min(x0+1,p.fw-1),y1=min(y0+1,p.fh-1);
+ float4 ax=axes[g.x],ay=axes[p.w+g.y];
+ float u=ax.x,t=ay.x,x=ax.y,y=ay.y;
+ uint x0=uint(ax.z),x1=uint(ax.w),y0=uint(ay.z),y1=uint(ay.w);
  float2 a=flow[y0*p.fw+x0],b=flow[y0*p.fw+x1],c=flow[y1*p.fw+x0],d=flow[y1*p.fw+x1];
  float2 top=fma(b-a,x-float(x0),a),bottom=fma(d-c,x-float(x0),c);
  float2 f=fma(bottom-top,y-float(y0),top)*float2(p.sx,p.sy);
@@ -751,6 +769,8 @@ public:
       return std::move(thresholds).error();
     std::memcpy(thresholds.value().contents, f.flowThresholds.data(),
                 a.descriptor.width * 4);
+    auto axes = cache->buffer("warp.axes", (size_t(a.descriptor.width) + a.descriptor.height) * 16);
+    if (!axes) return std::move(axes).error();
     Buffer results[2], boundaryBuffer{};
     auto encode=[&](void* command)->Status {
     h::ImageSpan inputs[] = {a, b};
@@ -776,9 +796,17 @@ public:
     p.fh = grid.height;
     p.sx = f.flowScaleW;
     p.sy = f.flowScaleH;
+    Params axisParams = p;
+    axisParams.sw = p.w;
+    axisParams.sh = p.h;
+    axisParams.w = std::max(p.w, p.h);
+    axisParams.h = 1;
+    void* axisBuffers[] = {axes.value().buffer};
+    if (auto s = dispatch(command, "warpAxes", axisParams, axisBuffers); !s)
+      return std::move(s).error();
     void *buffers[] = {sources[0].buffer, results[0].buffer,
                        sources[1].buffer, results[1].buffer,
-                       flow.value().buffer, thresholds.value().buffer};
+                       flow.value().buffer, thresholds.value().buffer, axes.value().buffer};
     if (auto s = dispatch(command, "warpPair", p, buffers); !s)
       return std::move(s).error();
     if(outputBounds){auto out=cache->buffer("warp.bounds",size_t(a.descriptor.width)*8);if(!out)return std::move(out).error();boundaryBuffer=out.value();
