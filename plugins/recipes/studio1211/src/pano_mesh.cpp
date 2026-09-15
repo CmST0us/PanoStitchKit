@@ -499,10 +499,9 @@ double focalTemperatureScale(
         1.0);
 }
 
-PanoMeshVertex applyExtrinsicAndSliceRotation(
+PanoMeshVertex applyExtrinsic(
     const PanoMeshVertex& ray,
-    const EisExtrinsicMatrix3& extrinsic,
-    const EisMatrix4& rotation) noexcept {
+    const EisExtrinsicMatrix3& extrinsic) noexcept {
     const auto& matrix = extrinsic.rowMajor;
     const double ray_x = static_cast<double>(ray.x);
     const double ray_y = static_cast<double>(ray.y);
@@ -517,6 +516,12 @@ PanoMeshVertex applyExtrinsicAndSliceRotation(
         matrix[8], ray_z,
         std::fma(matrix[6], ray_x, matrix[7] * ray_y)));
 
+    return {qx, qy, qz, 1.0F};
+}
+
+PanoMeshVertex applySliceRotation(const PanoMeshVertex& point,
+                                  const EisMatrix4& rotation) noexcept {
+    const float qx = point.x, qy = point.y, qz = point.z;
     // computeMeshData 对列主序 float4x4 依次读取 0/1/2、4/5/6、8/9/10。
     return {
         std::fma(rotation.values[2], qz,
@@ -674,7 +679,7 @@ Status fillCameraCoordinates(
     double sensor_height_minus_one,
     EisCameraLensType lens_type,
     const EisCpuCameraParameters& camera,
-    std::vector<PanoMeshTexCoord>& output) {
+    std::vector<PanoMeshTexCoord>& output, bool extrinsicApplied) {
     const EisMatrix4 identity = identityMatrix4();
     const double focal_scale = focalTemperatureScale(
         camera.intrinsic, camera.effectiveSensorTemperature);
@@ -689,8 +694,8 @@ Status fillCameraCoordinates(
             const EisMatrix4& rotation = camera.rotations.empty()
                 ? identity
                 : camera.rotations[static_cast<std::size_t>(rotation_index)];
-            const PanoMeshVertex point = applyExtrinsicAndSliceRotation(
-                rays[index], camera.extrinsic, rotation);
+            const PanoMeshVertex point = applySliceRotation(
+                extrinsicApplied ? rays[index] : applyExtrinsic(rays[index], camera.extrinsic), rotation);
             if (lens_type == EisCameraLensType::fTheta8) {
                 output[index] = projectFTheta8(
                     point, camera.intrinsic, focal_scale,
@@ -1628,7 +1633,9 @@ static Result<EisDualCameraCpuMesh> buildCpuMesh(
     // frame's rotations or temperature. Reuse them across rolling iterations.
     struct RayCache {
         std::size_t width=0,height=0;std::int32_t lens=-1;
-        EisDualCameraPanoRays rays;
+        EisDualCameraPanoRays rays, cameraRays;
+        EisExtrinsicMatrix3 masterExtrinsic, slaveExtrinsic;
+        bool cameraRaysValid = false;
     };
     static thread_local RayCache cache;
     EisDualCameraPanoRays uncached;
@@ -1641,7 +1648,31 @@ static Result<EisDualCameraCpuMesh> buildCpuMesh(
         if(count<=262144){
             cache.width=options.gridWidth;cache.height=options.gridHeight;cache.lens=options.panoLensType;
             cache.rays=std::move(built).value();rays=&cache.rays;
+            cache.cameraRaysValid=false;
         } else {uncached=std::move(built).value();rays=&uncached;}
+    }
+
+    // Cache only the rounded extrinsic result. Slice rotation remains a separate
+    // operation, preserving the original double FMA -> float -> float FMA order.
+    // Bitwise keys distinguish signed zero and invalidate when calibration changes.
+    const bool extrinsicApplied = rays == &cache.rays;
+    if (extrinsicApplied) {
+        auto same = [](const EisExtrinsicMatrix3& a, const EisExtrinsicMatrix3& b) {
+            return std::memcmp(a.rowMajor.data(), b.rowMajor.data(), sizeof(double) * a.rowMajor.size()) == 0;
+        };
+        if (!cache.cameraRaysValid || !same(cache.masterExtrinsic, master.extrinsic) ||
+            !same(cache.slaveExtrinsic, slave.extrinsic)) {
+            cache.cameraRays.master.resize(count);
+            cache.cameraRays.slave.resize(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                cache.cameraRays.master[i] = applyExtrinsic(cache.rays.master[i], master.extrinsic);
+                cache.cameraRays.slave[i] = applyExtrinsic(cache.rays.slave[i], slave.extrinsic);
+            }
+            cache.masterExtrinsic = master.extrinsic;
+            cache.slaveExtrinsic = slave.extrinsic;
+            cache.cameraRaysValid = true;
+        }
+        rays = &cache.cameraRays;
     }
 
     EisDualCameraCpuMesh output;
@@ -1666,7 +1697,7 @@ static Result<EisDualCameraCpuMesh> buildCpuMesh(
         rays->master, options.gridWidth,
         full_static_rows ? 0U : output.masterRowBegin, output.masterRowEnd,
         sensor_width_minus_one, sensor_height_minus_one,
-        options.cameraLensType, master, output.master);
+        options.cameraLensType, master, output.master, extrinsicApplied);
     if (!status) {
         return std::move(status).error();
     }
@@ -1674,7 +1705,7 @@ static Result<EisDualCameraCpuMesh> buildCpuMesh(
         rays->slave, options.gridWidth,
         output.slaveRowBegin, full_static_rows ? options.gridHeight : output.slaveRowEnd,
         sensor_width_minus_one, sensor_height_minus_one,
-        options.cameraLensType, slave, output.slave);
+        options.cameraLensType, slave, output.slave, extrinsicApplied);
     if (!status) {
         return std::move(status).error();
     }

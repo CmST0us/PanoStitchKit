@@ -11,6 +11,9 @@
 //      与"推进了但下一帧刚好一样"分不开。
 
 #include <cmath>
+#include <bit>
+#include <cstdint>
+#include <future>
 #include <cstdio>
 #include <limits>
 #include <string>
@@ -168,6 +171,34 @@ int main() {
     std::printf("OQ101 每帧几何驱动\n");
 
     const recipe::Oq101GeometrySetup base = makeSetup();
+    // Warm the ray cache, then change each part of its key independently.
+    // A fresh thread supplies a cold-cache reference for the same inputs.
+    {
+        auto options = base.meshOptions;
+        auto master = base.master, slave = base.slave;
+        const auto sameBits = [](const auto& a, const auto& b) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                if (std::bit_cast<std::uint32_t>(a[i].u) != std::bit_cast<std::uint32_t>(b[i].u) ||
+                    std::bit_cast<std::uint32_t>(a[i].v) != std::bit_cast<std::uint32_t>(b[i].v)) return false;
+            return true;
+        };
+        for (unsigned change = 0; change < 5; ++change) {
+            if (change == 1) master.extrinsic.rowMajor[1] += 0.01;
+            if (change == 2) slave.extrinsic.rowMajor[3] -= 0.02;
+            if (change == 3) options.panoLensType = 1;
+            if (change == 4) options.gridWidth += 2;
+            auto warm = recipe::buildEisDualCameraCpuMesh(options, master, slave);
+            auto cold = std::async(std::launch::async, [=] {
+                return recipe::buildEisDualCameraCpuMesh(options, master, slave);
+            }).get();
+            check(warm.hasValue() && cold.hasValue(), "ray cache mutation builds");
+            if (warm && cold)
+                check(sameBits(warm.value().master, cold.value().master) &&
+                      sameBits(warm.value().slave, cold.value().slave),
+                      "ray cache invalidates both calibration and grid/lens keys bit exactly");
+        }
+    }
     check(!base.master.intrinsic.radial.empty(), "标定转换出了相机参数");
     check(base.master.rotations.empty() && base.slave.rotations.empty(),
           "基准相机本来不带旋转表");
