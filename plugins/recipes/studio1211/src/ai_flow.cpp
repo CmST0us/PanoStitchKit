@@ -1,3 +1,4 @@
+#include "ai_motion_rounding.hpp"
 #include "pano/platforms/host/parallel_for.hpp"
 // AI 路径的 PISFlowAi 光流。
 //
@@ -1666,8 +1667,8 @@ Result<Flow> applyAiTemporalFilterFromViews(
                     byteDifference[std::size_t(now[0])*256+old[0]],
                     byteDifference[std::size_t(now[1])*256+old[1]],
                     byteDifference[std::size_t(now[2])*256+old[2]]};
-                return halfRound(
-                    halfRound(difference[0] + difference[1]) +
+                return detail::roundMotionSum(
+                    detail::roundMotionSum(difference[0] + difference[1]) +
                     difference[2]);
             };
             const float first_difference = rgb_distance(
