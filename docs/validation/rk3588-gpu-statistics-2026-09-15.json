@@ -1,0 +1,432 @@
+{
+  "code_commit": "aba45ca",
+  "baseline_code_commit": "507e34b",
+  "host": "Rock5B RK3588, Mali-G610/Panfrost",
+  "input": {
+    "path": "/home/flange/test.OSV",
+    "frames": 455,
+    "fps": 50,
+    "eye_dimensions": [
+      3840,
+      3840
+    ],
+    "output_dimensions": [
+      3840,
+      1920
+    ],
+    "seam_width": 960
+  },
+  "timings": {
+    "baseline": {
+      "seconds": 29.173593656974845,
+      "returncode": 0,
+      "command": [
+        "/home/flange/psk-sdk-507e34b/bin/pano-export",
+        "/home/flange/test.OSV",
+        "/tmp/psk-gpustats/baseline.mp4",
+        "--resources",
+        "/home/flange/psk/resources/dji-studio/1.2.11-build28782",
+        "--rknn-model",
+        "/home/flange/psk/resources/models/ordinary-fp16.rknn",
+        "--output",
+        "3840x1920",
+        "--seam-width",
+        "960",
+        "--progress-every",
+        "100"
+      ],
+      "fps": 15.596295929460108
+    },
+    "gpu": {
+      "seconds": 28.126262067002244,
+      "returncode": 0,
+      "command": [
+        "/home/flange/psk/build/linux-rk3588-dev/bin/pano-export",
+        "/home/flange/test.OSV",
+        "/tmp/psk-gpustats/gpu.mp4",
+        "--resources",
+        "/home/flange/psk/resources/dji-studio/1.2.11-build28782",
+        "--rknn-model",
+        "/home/flange/psk/resources/models/ordinary-fp16.rknn",
+        "--output",
+        "3840x1920",
+        "--seam-width",
+        "960",
+        "--progress-every",
+        "100"
+      ],
+      "fps": 16.17705185694783
+    }
+  },
+  "throughput_gain": 0.03723678558770627,
+  "profiles": {
+    "OQ101 decode": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00191906
+    },
+    "OQ101 PanoRect": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 13.17882642
+    },
+    "OQ101 AI 降采样": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.71197716
+    },
+    "OQ101 AI motion 图": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.44049064
+    },
+    "OQ101 AI 重叠推理": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 18.8351653
+    },
+    "ordinary.flow.fusion": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.2076603
+    },
+    "ordinary.flow.temporal.prepare": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.0472719
+    },
+    "ordinary.flow.temporal": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.83437434
+    },
+    "ordinary.flow.box5": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.63865446
+    },
+    "ordinary.flow.wrap": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.14949785999999998
+    },
+    "ordinary.flow_post": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 2.12819696
+    },
+    "ordinary.seam": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 1.31345702
+    },
+    "ordinary.warp": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 2.63323718
+    },
+    "ordinary.bounds": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.34313532
+    },
+    "compensation.gles.upload": {
+      "samples": 120,
+      "selected_samples": 100,
+      "mean_ms": 0.19775853
+    },
+    "compensation.gles.dispatch": {
+      "samples": 120,
+      "selected_samples": 100,
+      "mean_ms": 0.33321886
+    },
+    "compensation.gles.prepare": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 1.11153668
+    },
+    "compensation.gles.summary_read": {
+      "samples": 120,
+      "selected_samples": 100,
+      "mean_ms": 2.21972495
+    },
+    "compensation.gles.reduce": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 4.70771658
+    },
+    "cpu.searchEdgeBoundary": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.09052482
+    },
+    "cpu.reduceEdgeLightStatistics.validate": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.16612246
+    },
+    "cpu.reduceEdgeLightStatistics": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.24843996
+    },
+    "cpu.solveEdgeGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.26327364
+    },
+    "cpu.interpolateEdgeGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.02441766
+    },
+    "cpu.smoothEdgeTemporalGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.02435928
+    },
+    "cpu.smoothEdgeBlocks": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.02424266
+    },
+    "cpu.extendEdgeGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.03861546
+    },
+    "cpu.postprocessEdgeGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.14019398
+    },
+    "compensation.edge_solve": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.57509642
+    },
+    "cpu.reduceHistogram": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.12968266
+    },
+    "cpu.searchBoundary": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.10238346
+    },
+    "cpu.calculateGrayStatistics": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.0618956
+    },
+    "cpu.trustedColorBlocks": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00372746
+    },
+    "compensation.gles.color": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.72717268
+    },
+    "cpu.adjustGainFactors": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00664974
+    },
+    "cpu.calculateGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.09916948
+    },
+    "cpu.interpolateInvalidGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.05308168
+    },
+    "cpu.removeGainOutliers": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00888384
+    },
+    "cpu.smoothTemporalGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.05184498
+    },
+    "cpu.smoothSpatialGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00645154
+    },
+    "cpu.extendGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.050165140000000004
+    },
+    "cpu.smoothColumnGains.validate": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.04758104
+    },
+    "cpu.smoothColumnGains.filterAndCopy": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.07684012
+    },
+    "cpu.smoothColumnGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.13254085999999998
+    },
+    "cpu.postprocessGains": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.32773572
+    },
+    "cpu.solveCompensationFrame": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.49883962
+    },
+    "ordinary.compensation_analysis": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 8.1190439
+    },
+    "ordinary.compensated_blend": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 1.97647082
+    },
+    "ordinary.compose": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 17.33457492
+    },
+    "OQ101 AI 合成": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 19.33817576
+    },
+    "OQ101 Cylinder": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 1.58429608
+    },
+    "OQ101 global rotation": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.29875664
+    },
+    "output.rga.slot_wait": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00105002
+    },
+    "output.rga.quantize_submit": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.27904058
+    },
+    "OQ101 GPU RGBA8 → RGA NV12": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.34583022
+    },
+    "OQ101 encode": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 0.00177326
+    },
+    "output.rga.gpu_wait": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 17.3023526
+    },
+    "output.rga.convert": {
+      "samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 4.78165174
+    },
+    "ordinary.flow.temporal.pixels": {
+      "samples": 59,
+      "selected_samples": 49,
+      "mean_ms": 0.7619407142857143
+    },
+    "ordinary.flow.temporal.history": {
+      "samples": 59,
+      "selected_samples": 49,
+      "mean_ms": 0.011368755102040816
+    },
+    "histogram_edge_summary_read": {
+      "selected_samples": 50,
+      "mean_ms": 3.9538516
+    },
+    "color_summary_read": {
+      "selected_samples": 50,
+      "mean_ms": 0.4855983
+    }
+  },
+  "previous_validation_profiles": {
+    "ordinary.compensation_analysis": {
+      "total_samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 10.3735835
+    },
+    "OQ101 AI 合成": {
+      "total_samples": 60,
+      "selected_samples": 50,
+      "mean_ms": 21.61306814
+    }
+  },
+  "profile_selection": "Separate 60-frame PANO_PROFILE=1 run, frames 5 through 54. Two-call scopes select indices 10:110. Inclusive CPU wall times include GPU waits and must not be summed.",
+  "parity": {
+    "complete_mp4_byte_identical": true,
+    "sha256": "113e0646725d7ab1f9c11b0f50e9a32a66bef70e31eb4cf31c8053fc68fb7b6c",
+    "baseline_probe": {
+      "programs": [],
+      "streams": [
+        {
+          "codec_name": "hevc",
+          "width": 3840,
+          "height": 1920,
+          "has_b_frames": 0,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "50/1",
+          "nb_read_frames": "455"
+        },
+        {
+          "codec_name": "aac",
+          "r_frame_rate": "0/0",
+          "nb_read_frames": "427"
+        }
+      ]
+    },
+    "probe_provenance": "Same complete file SHA-256 as the fully decoded and probed preceding output-pipeline validation."
+  },
+  "tests": {
+    "board_passed": 102,
+    "board_skipped": 10,
+    "board_failed": 0,
+    "board_full_log": "Test project /home/flange/psk/build/linux-rk3588-dev\n        Start   1: module.core.time\n  1/112 Test   #1: module.core.time ...................................   Passed    0.00 sec\n        Start   2: module.core.identifiers\n  2/112 Test   #2: module.core.identifiers ............................   Passed    0.00 sec\n        Start   3: module.core.error\n  3/112 Test   #3: module.core.error ..................................   Passed    0.01 sec\n        Start   4: module.core.math\n  4/112 Test   #4: module.core.math ...................................   Passed    0.00 sec\n        Start   5: module.core.half\n  5/112 Test   #5: module.core.half ...................................   Passed    0.01 sec\n        Start   6: module.core.digest\n  6/112 Test   #6: module.core.digest .................................   Passed    0.01 sec\n        Start   7: module.core.wire\n  7/112 Test   #7: module.core.wire ...................................   Passed    0.00 sec\n        Start   8: module.core.cpu_affinity\n  8/112 Test   #8: module.core.cpu_affinity ...........................   Passed    0.00 sec\n        Start   9: module.contracts.resource\n  9/112 Test   #9: module.contracts.resource ..........................   Passed    0.00 sec\n        Start  10: module.contracts.buffer\n 10/112 Test  #10: module.contracts.buffer ............................   Passed    0.00 sec\n        Start  11: module.contracts.image\n 11/112 Test  #11: module.contracts.image .............................   Passed    0.00 sec\n        Start  12: module.contracts.completion\n 12/112 Test  #12: module.contracts.completion ........................   Passed    0.02 sec\n        Start  13: module.contracts.geometry\n 13/112 Test  #13: module.contracts.geometry ..........................   Passed    0.00 sec\n        Start  14: module.platform.catalog\n 14/112 Test  #14: module.platform.catalog ............................   Passed    0.00 sec\n        Start  15: module.runtime.frame_joiner\n 15/112 Test  #15: module.runtime.frame_joiner ........................   Passed    0.01 sec\n        Start  16: module.runtime.session\n 16/112 Test  #16: module.runtime.session .............................   Passed    0.00 sec\n        Start  17: module.runtime.plan_compiler\n 17/112 Test  #17: module.runtime.plan_compiler .......................   Passed    0.01 sec\n        Start  18: module.runtime.channel\n 18/112 Test  #18: module.runtime.channel .............................   Passed    0.05 sec\n        Start  19: module.runtime.stage_devices\n 19/112 Test  #19: module.runtime.stage_devices .......................   Passed    0.01 sec\n        Start  20: runtime.prefetch\n 20/112 Test  #20: runtime.prefetch ...................................   Passed    0.01 sec\n        Start  21: module.kit.session\n 21/112 Test  #21: module.kit.session .................................   Passed    0.10 sec\n        Start  22: conformance.resources\n 22/112 Test  #22: conformance.resources ..............................   Passed    0.01 sec\n        Start  23: conformance.execution\n 23/112 Test  #23: conformance.execution ..............................   Passed    0.03 sec\n        Start  24: provider.host.grid_sample\n 24/112 Test  #24: provider.host.grid_sample ..........................   Passed    0.01 sec\n        Start  25: provider.host.flow_align_corners\n 25/112 Test  #25: provider.host.flow_align_corners ...................   Passed    0.00 sec\n        Start  26: provider.host.upload\n 26/112 Test  #26: provider.host.upload ...............................   Passed    0.00 sec\n        Start  27: provider.host.parallel_for\n 27/112 Test  #27: provider.host.parallel_for .........................   Passed    0.01 sec\n        Start  28: provider.host.worker_pool\n 28/112 Test  #28: provider.host.worker_pool ..........................   Passed    0.01 sec\n        Start  29: provider.host.nv12\n 29/112 Test  #29: provider.host.nv12 .................................   Passed    0.01 sec\n        Start  30: provider.host.p010\n 30/112 Test  #30: provider.host.p010 .................................   Passed    0.00 sec\n        Start  31: provider.host.photometric\n 31/112 Test  #31: provider.host.photometric ..........................   Passed    0.01 sec\n        Start  32: provider.host.resource_pool\n 32/112 Test  #32: provider.host.resource_pool ........................   Passed    0.01 sec\n        Start  33: provider.metal.resource_pool\n 33/112 Test  #33: provider.metal.resource_pool .......................***Skipped   0.00 sec\n        Start  34: provider.metal.context\n 34/112 Test  #34: provider.metal.context .............................   Passed    0.00 sec\n        Start  35: provider.metal.native_frame\n 35/112 Test  #35: provider.metal.native_frame ........................***Skipped   0.00 sec\n        Start  36: provider.gles.fence\n 36/112 Test  #36: provider.gles.fence ................................   Passed    0.07 sec\n        Start  37: provider.gles.resource_pool\n 37/112 Test  #37: provider.gles.resource_pool ........................   Passed    0.20 sec\n        Start  38: provider.gles.context\n 38/112 Test  #38: provider.gles.context ..............................   Passed    0.12 sec\n        Start  39: provider.gles.external_sampling\n 39/112 Test  #39: provider.gles.external_sampling ....................   Passed    0.01 sec\n        Start  40: interop.negotiator\n 40/112 Test  #40: interop.negotiator .................................   Passed    0.00 sec\n        Start  41: interop.policy_paths\n 41/112 Test  #41: interop.policy_paths ...............................   Passed    0.01 sec\n        Start  42: interop.real_domains\n 42/112 Test  #42: interop.real_domains ...............................   Passed    0.06 sec\n        Start  43: interop.dmabuf.resource_pool\n 43/112 Test  #43: interop.dmabuf.resource_pool .......................   Passed    0.01 sec\n        Start  44: interop.dmabuf.image\n 44/112 Test  #44: interop.dmabuf.image ...............................   Passed    0.01 sec\n        Start  45: platform.video.decoded_frame_queue\n 45/112 Test  #45: platform.video.decoded_frame_queue .................   Passed    0.01 sec\n        Start  46: provider.rockchip.rga_image_processing\n 46/112 Test  #46: provider.rockchip.rga_image_processing .............   Passed    0.01 sec\n        Start  47: provider.rockchip.rga\n 47/112 Test  #47: provider.rockchip.rga ..............................   Passed    0.03 sec\n        Start  48: provider.rockchip.video_decoding\n 48/112 Test  #48: provider.rockchip.video_decoding ...................   Passed    0.01 sec\n        Start  49: provider.rockchip.video_encoding\n 49/112 Test  #49: provider.rockchip.video_encoding ...................   Passed    0.03 sec\n        Start  50: provider.rockchip.mpp_p010\n 50/112 Test  #50: provider.rockchip.mpp_p010 .........................   Passed    0.00 sec\n        Start  51: provider.rockchip.mpp_decoder\n 51/112 Test  #51: provider.rockchip.mpp_decoder ......................   Passed    0.00 sec\n        Start  52: provider.rockchip.rknn_inference\n 52/112 Test  #52: provider.rockchip.rknn_inference ...................   Passed    0.22 sec\n        Start  53: provider.rockchip.rknn_chain_manifest\n 53/112 Test  #53: provider.rockchip.rknn_chain_manifest ..............   Passed    0.01 sec\n        Start  54: provider.rockchip.nnflow_chain\n 54/112 Test  #54: provider.rockchip.nnflow_chain .....................   Passed    2.72 sec\n        Start  55: provider.rockchip.grid_sample_custom_op\n 55/112 Test  #55: provider.rockchip.grid_sample_custom_op ............   Passed    0.16 sec\n        Start  56: provider.apple.coreml\n 56/112 Test  #56: provider.apple.coreml ..............................   Passed    0.01 sec\n        Start  57: provider.apple.coreml_tensor_read\n 57/112 Test  #57: provider.apple.coreml_tensor_read ..................   Passed    0.01 sec\n        Start  58: provider.apple.video_codec\n 58/112 Test  #58: provider.apple.video_codec .........................   Passed    0.02 sec\n        Start  59: provider.apple.video_decoder\n 59/112 Test  #59: provider.apple.video_decoder .......................   Passed    0.00 sec\n        Start  60: container.hevc.configuration\n 60/112 Test  #60: container.hevc.configuration .......................   Passed    0.00 sec\n        Start  61: container.isobmff\n 61/112 Test  #61: container.isobmff ..................................   Passed    0.00 sec\n        Start  62: container.mp4.hevc_muxer\n 62/112 Test  #62: container.mp4.hevc_muxer ...........................   Passed    0.03 sec\n        Start  63: container.osv.demuxer\n 63/112 Test  #63: container.osv.demuxer ..............................   Passed    0.05 sec\n        Start  64: plugin.camera.dji\n 64/112 Test  #64: plugin.camera.dji ..................................   Passed    0.00 sec\n        Start  65: plugin.camera.dji.schema\n 65/112 Test  #65: plugin.camera.dji.schema ...........................   Passed    0.00 sec\n        Start  66: recipe.studio1211.multiband\n 66/112 Test  #66: recipe.studio1211.multiband ........................   Passed    0.01 sec\n        Start  67: recipe.studio1211.heading\n 67/112 Test  #67: recipe.studio1211.heading ..........................   Passed    0.00 sec\n        Start  68: recipe.studio1211.oq101_execute\n 68/112 Test  #68: recipe.studio1211.oq101_execute ....................   Passed    0.00 sec\n        Start  69: recipe.studio1211.ai_flow_split\n 69/112 Test  #69: recipe.studio1211.ai_flow_split ....................   Passed   25.08 sec\n        Start  70: recipe.studio1211.host_inference\n 70/112 Test  #70: recipe.studio1211.host_inference ...................   Passed    3.53 sec\n        Start  71: recipe.studio1211.gles_compute\n 71/112 Test  #71: recipe.studio1211.gles_compute .....................   Passed    0.08 sec\n        Start  72: recipe.studio1211.gles_dmabuf\n 72/112 Test  #72: recipe.studio1211.gles_dmabuf ......................   Passed    0.07 sec\n        Start  73: recipe.studio1211.gles_cylinder\n 73/112 Test  #73: recipe.studio1211.gles_cylinder ....................   Passed    0.07 sec\n        Start  74: recipe.studio1211.metal_cylinder\n 74/112 Test  #74: recipe.studio1211.metal_cylinder ...................***Skipped   0.00 sec\n        Start  75: recipe.studio1211.metal_compute\n 75/112 Test  #75: recipe.studio1211.metal_compute ....................***Skipped   0.00 sec\n        Start  76: recipe.studio1211.host_compute\n 76/112 Test  #76: recipe.studio1211.host_compute .....................   Passed    0.01 sec\n        Start  77: recipe.studio1211.ai_stages\n 77/112 Test  #77: recipe.studio1211.ai_stages ........................   Passed    7.14 sec\n        Start  78: recipe.studio1211.oq101_chain\n 78/112 Test  #78: recipe.studio1211.oq101_chain ......................   Passed    3.55 sec\n        Start  79: recipe.studio1211.oq101_compensated_chain\n 79/112 Test  #79: recipe.studio1211.oq101_compensated_chain ..........   Passed    7.20 sec\n        Start  80: recipe.studio1211.oq101_limits\n 80/112 Test  #80: recipe.studio1211.oq101_limits .....................   Passed    0.01 sec\n        Start  81: recipe.studio1211.compensation_driver\n 81/112 Test  #81: recipe.studio1211.compensation_driver ..............   Passed    0.40 sec\n        Start  82: recipe.studio1211.oq101_geometry\n 82/112 Test  #82: recipe.studio1211.oq101_geometry ...................   Passed    0.13 sec\n        Start  83: recipe.studio1211.compensation_tables\n 83/112 Test  #83: recipe.studio1211.compensation_tables ..............   Passed    0.01 sec\n        Start  84: recipe.studio1211.oq101_graph\n 84/112 Test  #84: recipe.studio1211.oq101_graph ......................   Passed    0.01 sec\n        Start  85: recipe.studio1211.metal_compensation\n 85/112 Test  #85: recipe.studio1211.metal_compensation ...............***Skipped   0.00 sec\n        Start  86: recipe.studio1211.metal_ai_images\n 86/112 Test  #86: recipe.studio1211.metal_ai_images ..................***Skipped   0.01 sec\n        Start  87: recipe.studio1211.coreml_preparation\n 87/112 Test  #87: recipe.studio1211.coreml_preparation ...............***Skipped   0.00 sec\n        Start  88: recipe.studio1211.ai_temporal_bytes\n 88/112 Test  #88: recipe.studio1211.ai_temporal_bytes ................   Passed    0.07 sec\n        Start  89: recipe.studio1211.compensation_validation\n 89/112 Test  #89: recipe.studio1211.compensation_validation ..........   Passed    0.03 sec\n        Start  90: recipe.studio1211.gles_compensation_statistics\n 90/112 Test  #90: recipe.studio1211.gles_compensation_statistics .....   Passed    0.73 sec\n        Start  91: recipe.studio1211.native_compensation_statistics\n 91/112 Test  #91: recipe.studio1211.native_compensation_statistics ...   Passed    0.10 sec\n        Start  92: recipe.highprecision.compute\n 92/112 Test  #92: recipe.highprecision.compute .......................   Passed    0.04 sec\n        Start  93: recipe.highprecision.post_processing\n 93/112 Test  #93: recipe.highprecision.post_processing ...............***Skipped   0.01 sec\n        Start  94: recipe.highprecision.warp\n 94/112 Test  #94: recipe.highprecision.warp ..........................   Passed    0.45 sec\n        Start  95: recipe.highprecision.tensor\n 95/112 Test  #95: recipe.highprecision.tensor ........................   Passed    0.01 sec\n        Start  96: recipe.highprecision.pyramid\n 96/112 Test  #96: recipe.highprecision.pyramid .......................   Passed    0.06 sec\n        Start  97: recipe.highprecision.metal_prepare\n 97/112 Test  #97: recipe.highprecision.metal_prepare .................***Skipped   0.00 sec\n        Start  98: recipe.highprecision.temporal\n 98/112 Test  #98: recipe.highprecision.temporal ......................   Passed    0.19 sec\n        Start  99: recipe.highprecision.metal_post\n 99/112 Test  #99: recipe.highprecision.metal_post ....................***Skipped   0.00 sec\n        Start 100: recipe.highprecision.flow_resample\n100/112 Test #100: recipe.highprecision.flow_resample .................   Passed    0.01 sec\n        Start 101: recipe.traditional.flow_seam\n101/112 Test #101: recipe.traditional.flow_seam .......................   Passed    0.09 sec\n        Start 102: assembly.machine\n102/112 Test #102: assembly.machine ...................................   Passed    0.07 sec\n        Start 103: assembly.clip_transport\n103/112 Test #103: assembly.clip_transport ............................   Passed    0.59 sec\n        Start 104: assembly.studio1211_bindings\n104/112 Test #104: assembly.studio1211_bindings .......................   Passed    0.62 sec\n        Start 105: assembly.studio1211_geometry\n105/112 Test #105: assembly.studio1211_geometry .......................   Passed    0.05 sec\n        Start 106: assembly.oq101_end_to_end\n106/112 Test #106: assembly.oq101_end_to_end ..........................   Passed   22.78 sec\n        Start 107: assembly.rga_output\n107/112 Test #107: assembly.rga_output ................................   Passed    0.54 sec\n        Start 108: package.relocation\n108/112 Test #108: package.relocation .................................   Passed    3.88 sec\n        Start 109: sdk.migration_cylinder_cpst_kernel\n109/112 Test #109: sdk.migration_cylinder_cpst_kernel .................   Passed    0.01 sec\n        Start 110: sdk.gles_host_parity\n110/112 Test #110: sdk.gles_host_parity ...............................   Passed    0.68 sec\n        Start 111: sdk.afbc_import_alignment\n111/112 Test #111: sdk.afbc_import_alignment ..........................   Passed    0.32 sec\n        Start 112: sdk.native_decode_chain\n112/112 Test #112: sdk.native_decode_chain ............................   Passed    0.55 sec\n\n100% tests passed, 0 tests failed out of 112\n\nLabel Time Summary:\nassembly       =  24.65 sec*proc (6 tests)\nconformance    =   0.03 sec*proc (2 tests)\ncontainers     =   0.08 sec*proc (4 tests)\nintegration    =   0.87 sec*proc (2 tests)\ninterop        =   0.09 sec*proc (5 tests)\nmigration      =   0.68 sec*proc (2 tests)\nmodules        =  77.88 sec*proc (103 tests)\nplugins        =   0.00 sec*proc (2 tests)\nproviders      =   3.70 sec*proc (31 tests)\nrecipes        =  49.08 sec*proc (33 tests)\nresources      =   0.00 sec*proc (1 test)\n\nTotal Test time (real) =  83.40 sec\n\nThe following tests did not run:\n\t 33 - provider.metal.resource_pool (Skipped)\n\t 35 - provider.metal.native_frame (Skipped)\n\t 74 - recipe.studio1211.metal_cylinder (Skipped)\n\t 75 - recipe.studio1211.metal_compute (Skipped)\n\t 85 - recipe.studio1211.metal_compensation (Skipped)\n\t 86 - recipe.studio1211.metal_ai_images (Skipped)\n\t 87 - recipe.studio1211.coreml_preparation (Skipped)\n\t 93 - recipe.highprecision.post_processing (Skipped)\n\t 97 - recipe.highprecision.metal_prepare (Skipped)\n\t 99 - recipe.highprecision.metal_post (Skipped)\n",
+    "macos_targeted_log": "Test project /Users/eki/Project/AI/PanoStitchKit/build/macos-dev\n    Start 37: provider.gles.resource_pool\n1/7 Test #37: provider.gles.resource_pool ........................***Skipped   0.01 sec\n    Start 79: recipe.studio1211.compensation_driver\n2/7 Test #79: recipe.studio1211.compensation_driver ..............   Passed    0.13 sec\n    Start 81: recipe.studio1211.compensation_tables\n3/7 Test #81: recipe.studio1211.compensation_tables ..............   Passed    0.01 sec\n    Start 83: recipe.studio1211.metal_compensation\n4/7 Test #83: recipe.studio1211.metal_compensation ...............   Passed    1.77 sec\n    Start 87: recipe.studio1211.compensation_validation\n5/7 Test #87: recipe.studio1211.compensation_validation ..........   Passed    0.01 sec\n    Start 88: recipe.studio1211.gles_compensation_statistics\n6/7 Test #88: recipe.studio1211.gles_compensation_statistics .....***Skipped   0.14 sec\n    Start 89: recipe.studio1211.native_compensation_statistics\n7/7 Test #89: recipe.studio1211.native_compensation_statistics ...   Passed    0.17 sec\n\n100% tests passed, 0 tests failed out of 7\n\nLabel Time Summary:\nmodules      =   2.22 sec*proc (7 tests)\nproviders    =   0.01 sec*proc (1 test)\nrecipes      =   2.21 sec*proc (6 tests)\n\nTotal Test time (real) =   2.23 sec\n\nThe following tests did not run:\n\t 37 - provider.gles.resource_pool (Skipped)\n\t 88 - recipe.studio1211.gles_compensation_statistics (Skipped)\n",
+    "boundaries": "no-vendor-headers    PASS   中立模块无供应商头\nplatform-stub-parity PASS   Metal provider 的每条入口两半都有定义\n"
+  },
+  "installed_sdk": "/home/flange/psk-sdk-aba45ca",
+  "installed_smoke": {
+    "export_log": "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x55c5bc5810] stream 0, timescale not set\n编码策略：default\nrga_api version 1.9.3_[2]\n  后端 host                   有：HostResourcePool\n  后端 gpu.gles               有：Mali-G610 (Panfrost)\n  后端 dmabuf                 有：系统堆\n  后端 rga                    有：librga\n  后端 codec.mpp              有：librockchip_mpp\n  后端 recipe.compensation.statistics 有：GLES 的 5×5 高斯（旧实现 GLES 那条产品用的那一份）\n  后端 recipe.gpu             有：GLES kernel（收 DMA-BUF 的两眼）\n  后端 recipe.inference       有：RKNN\n  后端 recipe.resources       有：/home/flange/psk-sdk-aba45ca/share/PanoStitchKit/1.2.11-build28782\n编码器不接 P010，出口改成 NV12（8 bit）\n解码走零拷贝：DMA-BUF 直接喂 PanoRect（没有 host P010 那一步）\n计划：\n  OQ101 decode                 rockchip.mpp.decode                device=1 domain=dmabuf（软件替代）\n  OQ101 PanoRect               studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 AI 降采样           studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 AI motion 图          studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 AI 重叠推理        studio1211.npu.model               device=1 domain=host（软件替代）\n  OQ101 AI 合成              studio1211.host.ai                 device=1 domain=host（软件替代）\n  OQ101 Cylinder               studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 global rotation        studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 GPU RGBA8 → RGA NV12 studio1211.gles.rga.output         device=3 domain=dmabuf\n  OQ101 encode                 rockchip.mpp.encode                device=1 domain=dmabuf（软件替代）\n  经主机的连接：stage 5 → 2，每帧 368640 字节\n  经主机的连接：stage 6 → 3，每帧 737280 字节\n  经主机搬运合计：每帧 1105920 字节\n导出完成：视频包 12、音频包 0、丢弃的 opaque 包 26、出样本 6、背压轮数 0\n",
+    "decode_log": "",
+    "result": "Six 4K frames exported using installed resources and model, then decoded successfully."
+  },
+  "export_log": "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x55c25d4830] stream 0, timescale not set\nframe=100/0\nframe=200/0\nframe=300/0\nframe=400/0\n编码策略：default\nrga_api version 1.9.3_[2]\n  后端 host                   有：HostResourcePool\n  后端 gpu.gles               有：Mali-G610 (Panfrost)\n  后端 dmabuf                 有：系统堆\n  后端 rga                    有：librga\n  后端 codec.mpp              有：librockchip_mpp\n  后端 recipe.compensation.statistics 有：GLES 的 5×5 高斯（旧实现 GLES 那条产品用的那一份）\n  后端 recipe.gpu             有：GLES kernel（收 DMA-BUF 的两眼）\n  后端 recipe.inference       有：RKNN\n  后端 recipe.resources       有：/home/flange/psk/resources/dji-studio/1.2.11-build28782\n编码器不接 P010，出口改成 NV12（8 bit）\n解码走零拷贝：DMA-BUF 直接喂 PanoRect（没有 host P010 那一步）\n计划：\n  OQ101 decode                 rockchip.mpp.decode                device=1 domain=dmabuf（软件替代）\n  OQ101 PanoRect               studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 AI 降采样           studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 AI motion 图          studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 AI 重叠推理        studio1211.npu.model               device=1 domain=host（软件替代）\n  OQ101 AI 合成              studio1211.host.ai                 device=1 domain=host（软件替代）\n  OQ101 Cylinder               studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 global rotation        studio1211.gpu.kernels             device=2 domain=gles\n  OQ101 GPU RGBA8 → RGA NV12 studio1211.gles.rga.output         device=3 domain=dmabuf\n  OQ101 encode                 rockchip.mpp.encode                device=1 domain=dmabuf（软件替代）\n  经主机的连接：stage 5 → 2，每帧 368640 字节\n  经主机的连接：stage 6 → 3，每帧 737280 字节\n  经主机搬运合计：每帧 1105920 字节\n导出完成：视频包 910、音频包 427、丢弃的 opaque 包 1823、出样本 455、背压轮数 0\n",
+  "notes": [
+    "Release -O3 -DNDEBUG, explicit ordinary FP16 RKNN, no quality/resolution/clock changes.",
+    "Full exports ran sequentially without overlapping board builds/tests/video analysis. Shader caches had been warmed by validation. Single full-clip A/B; no confidence interval claimed.",
+    "Naive GPU per-column edge arrays were slower and are not the final implementation. Specialized kernels parallelize eye/region while preserving each accumulation row order.",
+    "Only summary arrays return to CPU. Pixel masks and blur textures remain resident. CPU retains boundary/color/edge solving, temporal state and integer merging of per-column edge bins.",
+    "Diagnostic prepare/prepareViews and direct host collectors retain their original materialized interfaces.",
+    "Scratch videos/logs/scripts are removed after saving this report; intentional SDK installations remain."
+  ]
+}
