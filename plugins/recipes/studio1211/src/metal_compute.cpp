@@ -87,7 +87,7 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(GlobalRotationKernelParameters) &&
             isRgba16Float(request.output);
     }
-    if (request.kernel == kP010DecodeKernel) {
+    if (request.kernel == kP010DecodeKernel || request.kernel == kP010DecodeHalfKernel) {
         return request.imageInputCount == 2U && request.bufferInputCount == 0U &&
             request.outputCount == 2U &&
             request.parameterBytes == sizeof(P010DecodeKernelParameters) &&
@@ -248,7 +248,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
     if (request.kernel == kP010EncodeKernel) {
         return submitP010Encode(request, images, parameters, outputs);
     }
-    if (request.kernel == kP010DecodeKernel) {
+    if (request.kernel == kP010DecodeKernel || request.kernel == kP010DecodeHalfKernel) {
         return submitP010Decode(request, images, parameters, outputs);
     }
     return submitPanoRect(request, images, buffers, parameters, outputs);
@@ -325,10 +325,12 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Decode(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "P010 解码参数必须与输出尺寸一致且宽高为偶数");
     }
+    const bool halfSize = request.kernel == kP010DecodeHalfKernel;
+    const std::uint64_t scale = halfSize ? 2U : 1U;
     // Validate both eyes before dispatching either one.
     for (const auto& image : images) {
         const auto& source = image.descriptor();
-        if (!isP010(source) || source.width != params.width || source.height != params.height) {
+        if (!isP010(source) || source.width != params.width * scale || source.height != params.height * scale) {
             return makeError(domain::platform, ErrorCode::incompatibleSurface,
                              "P010 解码输入格式或尺寸不匹配");
         }
@@ -353,7 +355,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Decode(
     }
     auto encode = [&](void* command) {
         return platforms::metal::kernels::decodeP010Batch(*context_, targets,
-                                                         params.width, params.height, command);
+                                                         params.width, params.height, command, halfSize);
     };
     if (pending) {
         auto appended = pending->append(encode);

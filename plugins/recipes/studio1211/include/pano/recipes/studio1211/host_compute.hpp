@@ -94,6 +94,9 @@ namespace pano::recipes::studio1211 {
 // 它与旧实现逐位对照过（`sdk.migration_p010_bt709`）。这个 kernel 只是它的
 // **派发口**。
 inline constexpr const char* kP010DecodeKernel = "studio1211.p010_decode";
+// P010 → half-size RGBA, 2x2 box filtering of decoded half RGB.
+// Separate capability: providers without input resizing must reject it.
+inline constexpr const char* kP010DecodeHalfKernel = "studio1211.p010_decode_half";
 
 // `kP010DecodeKernel` 的标量参数块。尺寸写在这里而不是从描述符推导，理由与
 // PanoRect 的那一份相同：provider 要能核对两者一致。

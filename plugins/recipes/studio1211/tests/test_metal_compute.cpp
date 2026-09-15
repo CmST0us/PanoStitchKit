@@ -14,6 +14,8 @@
 // 没有 Metal 的机器上返回 77（ctest 记为 Skipped）。
 
 #include <chrono>
+#include <cmath>
+#include "pano/core/half.hpp"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1172,6 +1174,47 @@ int main() {
                                                               sourceRowBytes) == 0, "GPU decode equals CPU oracle");
                                                     }
                                                     ++decodeComparisons;
+                                                }
+                                                // Compare fused reduction with full CPU decode followed by
+                                                // independent double-precision 2x2 box filtering.
+                                                auto halfRgba = rgba;
+                                                halfRgba.width /= 2; halfRgba.height /= 2;
+                                                halfRgba.validRegion = Rect{0, 0, halfRgba.width, halfRgba.height};
+                                                auto halfRequest = decode;
+                                                halfRequest.kernel = kP010DecodeHalfKernel;
+                                                halfRequest.output = halfRgba;
+                                                check(!host.supports(halfRequest), "host rejects unsupported half decode");
+                                                std::vector<WritableLease> halfTargets;
+                                                for (int i = 0; i < 2; ++i) {
+                                                    auto allocated = metalPool.value()->acquireImage(halfRgba);
+                                                    check(bool(allocated), "half target allocation");
+                                                    if (allocated) halfTargets.push_back(std::move(allocated).value());
+                                                }
+                                                P010DecodeKernelParameters halfDimensions{halfRgba.width, halfRgba.height};
+                                                auto halves = metal.submit(halfRequest, pair, {}, asBytes(halfDimensions), halfTargets);
+                                                check(bool(halves) && halves.value().size() == 2, "fused half decode both eyes");
+                                                if (halves) for (const auto& eye : halves.value()) {
+                                                    auto landing = hostPool->acquireImage(halfRgba);
+                                                    if (!landing) { check(false, "half landing"); continue; }
+                                                    auto back = metalAccess.copyToHost(ImageSurface{halfRgba, eye}, halfRgba, std::move(landing).value());
+                                                    if (!back) { check(false, "half readback"); continue; }
+                                                    auto mapped = hostAccess->mapRead(ImageSurface{halfRgba, std::move(back).value()});
+                                                    if (!mapped) { check(false, "half map"); continue; }
+                                                    auto plane = mapped.value()->plane(0);
+                                                    if (!plane) { check(false, "half plane"); continue; }
+                                                    bool matches = true;
+                                                    for (unsigned y = 0; y < halfRgba.height; ++y) for (unsigned x = 0; x < halfRgba.width; ++x) {
+                                                        unsigned x0 = x*2, y0 = y*2;
+                                                        unsigned x1 = x0+1, y1 = y0+1;
+                                                        const auto* row = reinterpret_cast<const std::uint16_t*>(plane.value().data+y*plane.value().rowStride);
+                                                        for (unsigned c = 0; c < 4; ++c) {
+                                                            auto pixel = [&](unsigned xx, unsigned yy) { return double(decodeBinary16(oracle.value().half_bits[(yy*kOutWidth+xx)*4+c])); };
+                                                            double expectedHalf = (pixel(x0,y0)+pixel(x1,y0)+pixel(x0,y1)+pixel(x1,y1))*0.25;
+                                                            matches &= std::abs(decodeBinary16(row[x*4+c])-expectedHalf) <= 0.0005;
+
+                                                        }
+                                                    }
+                                                    check(matches, "half decode matches CPU box filter including boundary pixels");
                                                 }
                                                 decodedTargets.clear();
                                                 for (int eye = 0; eye < 2; ++eye) {

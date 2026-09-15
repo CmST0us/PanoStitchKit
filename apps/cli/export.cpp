@@ -498,10 +498,21 @@ Status run(const Options& options) {
     if (!options.rknnModel.empty()) {
         requested.inferenceBackend = recipe::Oq101InferenceBackend::rknnFp16;
     }
+    if (!options.highPrecision && requested.computeBackend == recipe::Oq101ComputeBackend::metal &&
+        options.outputWidth == 3840U && options.outputHeight == 1920U &&
+        requested.inputWidth == 3840U && requested.inputHeight == 3840U) {
+        requested.inputScale = 2;
+        std::printf("4K 拼接：GPU 将双眼 3840×3840 缩为 1920×1920；传感器标定与时序保持原始尺寸\n");
+    }
     auto resolved = resolveOq101Configuration(requested, factsOf(metadata.value()));
     if (!resolved) return Status{std::move(resolved).error()};
     const recipe::Oq101Configuration configuration =
         resolved.value().configuration;
+
+    std::printf("拼接工作尺寸：双眼 %zu×%zu，接缝 %zu×%zu\n",
+                configuration.inputWidth / configuration.inputScale,
+                configuration.inputHeight / configuration.inputScale,
+                configuration.seamWidth, configuration.seamHeight);
 
     // ---- 四、provider ----
     configurationPhase.finish();

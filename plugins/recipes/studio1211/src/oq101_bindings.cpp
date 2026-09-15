@@ -210,9 +210,9 @@ public:
         }
         P010DecodeKernelParameters params;
         params.width =
-            static_cast<std::uint32_t>(state_->configuration.inputWidth);
+            static_cast<std::uint32_t>(state_->configuration.inputWidth / state_->configuration.inputScale);
         params.height =
-            static_cast<std::uint32_t>(state_->configuration.inputHeight);
+            static_cast<std::uint32_t>(state_->configuration.inputHeight / state_->configuration.inputScale);
         StageInputs inputs;
         inputs.images = {master->image, slave->image};
         writeParameters(inputs, params);
@@ -606,7 +606,9 @@ public:
             params.stitchWidth = state_->frame.stitchWidth;
             params.meshContainsIntraFrameStabilization =
                 state_->frame.meshContainsIntraFrameStabilization ? 1U : 0U;
-            params.cpstSourceHeight = state_->frame.cpstSourceHeight;
+            params.cpstSourceHeight = state_->configuration.inputScale == 2U
+                ? static_cast<std::int32_t>(eyes[0].descriptor().height)
+                : state_->frame.cpstSourceHeight;
             params.extAlphaHeight = extAlphaHeight;
             params.edgeExtAlphaHeight = state_->frame.edgeExtAlphaHeight;
             writeParameters(inputs, params);

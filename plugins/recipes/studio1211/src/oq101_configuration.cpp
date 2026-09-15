@@ -166,11 +166,20 @@ Result<Oq101Resolution> resolveOq101Configuration(
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "显式重叠宽度只支持普通 GLES 链的 960/1920/3840/7680");
     }
-    // seam 的投影宽度跟着**单眼输入宽**，不跟着输出视口。
+    if (requested.inputScale != 1U &&
+        (requested.inputScale != 2U || requested.highPrecision ||
+         requested.computeBackend != Oq101ComputeBackend::metal ||
+         requested.seamWidth != 0U || requested.inputWidth % 4U != 0U ||
+         requested.inputHeight % 4U != 0U)) {
+        return makeError(domain::contracts, ErrorCode::unsupported,
+                         "Half-size eyes require ordinary Metal, even half dimensions and automatic seam geometry");
+    }
+    // Seam follows the working eye size; calibration still uses native input.
+
     const double seamHalfSize =
         requested.seamWidth != 0U
             ? static_cast<double>(requested.seamWidth) / 2.0
-            : static_cast<double>(resolved.requirements.inputWidth);
+            : static_cast<double>(resolved.requirements.inputWidth / requested.inputScale);
 
     if (resolved.requirements.highPrecision &&
         !listed(limits.highPrecisionOutputWidths,
@@ -208,6 +217,7 @@ Result<Oq101Resolution> resolveOq101Configuration(
     }
 
     Oq101Configuration& configuration = resolved.configuration;
+    configuration.inputScale = requested.inputScale;
     configuration.inputWidth = resolved.requirements.inputWidth;
     configuration.inputHeight = resolved.requirements.inputHeight;
     configuration.outputWidth = resolved.requirements.outputWidth;
