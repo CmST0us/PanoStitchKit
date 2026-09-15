@@ -207,7 +207,7 @@ void usage() {
                 "  --allow-software     允许软件编码器（默认要求硬件）\n"
                 "  --overwrite          覆盖已存在的输出\n"
                 "  --deny-host-transfer 不允许经由主机内存连接两个域（见下）\n"
-                "  --encoder-policy P    macOS: default / speed / realtime / speed-realtime（可能影响画质）\n"
+                "  --encoder-policy P    macOS: default / speed（均启用 RealTime；兼容 realtime / speed-realtime）\n"
                 "  --bitrate BPS        平均码率，默认 60000000\n"
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"

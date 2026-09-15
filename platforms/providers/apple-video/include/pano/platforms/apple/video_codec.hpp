@@ -125,10 +125,10 @@ private:
 };
 
 // Apple-specific tuning is configured at provider registration, not placed in
-// the platform-neutral video request. Defaults preserve existing export policy.
+// the platform-neutral video request. Both default and speed policies use RealTime.
 struct AppleEncoderPolicy {
     bool prioritizeSpeedOverQuality = false;
-    bool realTime = false;
+    bool realTime = true;
     std::optional<double> quality;
 };
 

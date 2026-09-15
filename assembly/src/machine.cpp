@@ -139,7 +139,8 @@ std::string Machine::describe() const {
 }
 
 Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
-    const bool tunedAppleEncoder = options.appleEncoderPolicy.realTime ||
+    const bool tunedAppleEncoder =
+        options.appleEncoderPolicy.realTime != platforms::apple::AppleEncoderPolicy{}.realTime ||
         options.appleEncoderPolicy.prioritizeSpeedOverQuality || options.appleEncoderPolicy.quality.has_value();
     if (tunedAppleEncoder && !options.enableHardwareCodec)
         return makeError(domain::platform, ErrorCode::invalidArgument, "Encoder policy requires enabled codec backend");

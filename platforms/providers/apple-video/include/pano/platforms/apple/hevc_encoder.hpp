@@ -38,7 +38,7 @@ struct HevcEncoderConfig {
     std::uint32_t frameRateNumerator = 30000;
     std::uint32_t frameRateDenominator = 1001;
     ColorSpec color;
-    bool realTime = false;
+    bool realTime = true;
     // 未设置时完全沿用编码器在给定码率下的默认策略。
     std::optional<double> quality;
     // 只在调用方明确选择时设置；VideoToolbox 不支持该属性时创建失败，不静默忽略。
