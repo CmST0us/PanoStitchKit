@@ -39,6 +39,7 @@
 #include "pano/platforms/gles/context.hpp"
 #include "pano/platforms/gles/resource_pool.hpp"
 #include "pano/platforms/metal/context.hpp"
+#include "pano/platforms/apple/video_codec.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
 
 namespace pano::assembly {
@@ -62,6 +63,8 @@ struct MachineOptions {
     bool enableRga = true;
     bool enableDmaBuf = true;
     bool enableHardwareCodec = true;
+    // Apple provider registration only; unsupported platforms reject non-default tuning.
+    platforms::apple::AppleEncoderPolicy appleEncoderPolicy;
 };
 
 class Machine {

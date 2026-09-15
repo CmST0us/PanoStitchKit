@@ -124,13 +124,21 @@ private:
     bool draining_ = false;
 };
 
+// Apple-specific tuning is configured at provider registration, not placed in
+// the platform-neutral video request. Defaults preserve existing export policy.
+struct AppleEncoderPolicy {
+    bool prioritizeSpeedOverQuality = false;
+    bool realTime = false;
+    std::optional<double> quality;
+};
+
 class AppleVideoEncoderFactory : public VideoEncoderFactory {
 public:
-    AppleVideoEncoderFactory(ResourceDomainID domain, NativeImageExporter exporter)
-        : domain_(domain), exporter_(std::move(exporter)) {}
+    AppleVideoEncoderFactory(ResourceDomainID domain, NativeImageExporter exporter, AppleEncoderPolicy policy = {})
+        : domain_(domain), exporter_(std::move(exporter)), policy_(policy) {}
     AppleVideoEncoderFactory(std::shared_ptr<ResourceAccess> access,
-                             ResourceDomainID domain)
-        : access_(std::move(access)), domain_(domain) {}
+                             ResourceDomainID domain, AppleEncoderPolicy policy = {})
+        : access_(std::move(access)), domain_(domain), policy_(policy) {}
 
     bool supports(const VideoEncoderRequest& request) const override;
     Result<std::unique_ptr<VideoEncoding>> open(
@@ -140,6 +148,7 @@ private:
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
     NativeImageExporter exporter_;
+    AppleEncoderPolicy policy_;
 };
 
 }  // namespace pano::platforms::apple

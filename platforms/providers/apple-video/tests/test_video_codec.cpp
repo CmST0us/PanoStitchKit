@@ -170,6 +170,11 @@ int main() {
 
     // ---- 编码工厂 ----
     {
+        AppleEncoderPolicy invalid;
+        invalid.quality=2.0;
+        AppleVideoEncoderFactory rejected{access, domains::host, invalid};
+        check(!rejected.supports(encoderRequest()), "Invalid registered quality policy rejected by supports");
+        check(!rejected.open(encoderRequest()), "Invalid registered quality policy rejected by open");
         AppleVideoEncoderFactory factory{access, domains::host};
         const VideoEncoderRequest good = encoderRequest();
         check(factory.supports(good), "合法请求被接受（非空性守卫）");

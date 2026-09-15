@@ -58,7 +58,7 @@ bool isHostP010(const ImageDescriptor& descriptor) {
         descriptor.height > 0U;
 }
 
-Result<HevcEncoderConfig> encoderConfigFor(const VideoEncoderRequest& request) {
+Result<HevcEncoderConfig> encoderConfigFor(const VideoEncoderRequest& request, const AppleEncoderPolicy& policy) {
     if (request.codec != "hevc") {
         return makeError(domain::platform, ErrorCode::unsupported,
                          "这个 provider 只编 HEVC：" + request.codec);
@@ -81,6 +81,9 @@ Result<HevcEncoderConfig> encoderConfigFor(const VideoEncoderRequest& request) {
     }
     config.color = request.input.color;
     config.requireHardware = request.requireHardware;
+    config.realTime = policy.realTime;
+    config.prioritizeSpeedOverQuality = policy.prioritizeSpeedOverQuality;
+    config.quality = policy.quality;
     // 配置是否可用是**纯函数**，不碰 VideoToolbox——所以 supports() 在任何机器
     // 上都给同样的答案，而不是"这台机器上能开起来吗"。
     if (Status ok = validateEncoderConfig(config); !ok) {
@@ -355,7 +358,7 @@ bool AppleVideoEncoderFactory::supports(
     if (request.inputDomain.valid() && request.inputDomain != domain_) {
         return false;
     }
-    return encoderConfigFor(request).hasValue();
+    return encoderConfigFor(request, policy_).hasValue();
 }
 
 Result<std::unique_ptr<VideoEncoding>> AppleVideoEncoderFactory::open(
@@ -365,7 +368,7 @@ Result<std::unique_ptr<VideoEncoding>> AppleVideoEncoderFactory::open(
                          "这个编码器只从自己的资源域读帧")
             .with("requested", std::string{request.inputDomain.name()});
     }
-    auto config = encoderConfigFor(request);
+    auto config = encoderConfigFor(request, policy_);
     if (!config) return std::move(config).error();
     auto encoder = AppleVideoEncoding::create(config.value(), access_, domain_, exporter_);
     if (!encoder) return std::move(encoder).error();

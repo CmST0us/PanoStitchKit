@@ -112,7 +112,7 @@ struct Bridge : std::enable_shared_from_this<Bridge> {
 };
 }  // namespace
 Status registerAppleMetalVideo(platforms::metal::MetalContext& context,
-    std::shared_ptr<MetalResourcePool> pool, ProviderRegistry& registry, BackendDeviceID device) {
+    std::shared_ptr<MetalResourcePool> pool, ProviderRegistry& registry, BackendDeviceID device, platforms::apple::AppleEncoderPolicy policy) {
     auto bridge = std::make_shared<Bridge>();
     bridge->pool = pool;
     const auto status = CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr,
@@ -123,7 +123,7 @@ Status registerAppleMetalVideo(platforms::metal::MetalContext& context,
     auto decoder = std::make_shared<platforms::apple::AppleVideoDecoderFactory>(
         platforms::metal::kMetalDomain, [bridge](const auto& frame) { return bridge->import(frame); });
     auto encoder = std::make_shared<platforms::apple::AppleVideoEncoderFactory>(
-        platforms::metal::kMetalDomain, [bridge](const auto& frame) { return bridge->exportImage(frame); });
+        platforms::metal::kMetalDomain, [bridge](const auto& frame) { return bridge->exportImage(frame); }, policy);
     if (Status ok = registry.add<VideoDecoderFactory>("apple.videotoolbox.metal.decode", device, decoder); !ok) return ok;
     if (Status ok = registry.add<VideoEncoderFactory>("apple.videotoolbox.metal.encode", device, encoder); !ok) return ok;
     pool->setP010Allocator([bridge](const auto& descriptor) { return bridge->allocate(descriptor); });

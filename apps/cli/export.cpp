@@ -89,6 +89,8 @@ struct Options {
     // 允许经由主机内存连接两个域。**默认允许**，理由见 run() 里那段。
     bool allowHostTransfer = true;
     std::uint32_t bitrate = 60'000'000U;
+    platforms::apple::AppleEncoderPolicy appleEncoderPolicy;
+    std::string encoderPolicyName = "default";
     std::size_t outputWidth = 0;
     std::size_t outputHeight = 0;
     std::size_t seamWidth = 0;
@@ -205,6 +207,7 @@ void usage() {
                 "  --allow-software     允许软件编码器（默认要求硬件）\n"
                 "  --overwrite          覆盖已存在的输出\n"
                 "  --deny-host-transfer 不允许经由主机内存连接两个域（见下）\n"
+                "  --encoder-policy P    macOS: default / speed / realtime / speed-realtime（可能影响画质）\n"
                 "  --bitrate BPS        平均码率，默认 60000000\n"
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
@@ -269,6 +272,15 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.overwrite = true;
         } else if (argument == "--deny-host-transfer") {
             options.allowHostTransfer = false;
+        } else if (argument == "--encoder-policy") {
+            options.encoderPolicyName = next();
+            options.appleEncoderPolicy = {};
+            if (options.encoderPolicyName == "speed") options.appleEncoderPolicy.prioritizeSpeedOverQuality = true;
+            else if (options.encoderPolicyName == "realtime") options.appleEncoderPolicy.realTime = true;
+            else if (options.encoderPolicyName == "speed-realtime")
+                options.appleEncoderPolicy.realTime = options.appleEncoderPolicy.prioritizeSpeedOverQuality = true;
+            else if (options.encoderPolicyName != "default")
+                return makeError(domain::runtime, ErrorCode::invalidArgument, "Unknown encoder policy");
         } else if (argument == "--bitrate") {
             options.bitrate = static_cast<std::uint32_t>(
                 std::strtoul(next().c_str(), nullptr, 10));
@@ -437,6 +449,8 @@ Status run(const Options& options) {
     // 产品限制），而"这台机器上是哪个后端"只有探测回答得了。探测本身不依赖几何。
     MachineOptions machineOptions;
     machineOptions.enableGpu = !options.hostOnly;
+    machineOptions.appleEncoderPolicy = options.appleEncoderPolicy;
+    std::printf("编码策略：%s\n", options.encoderPolicyName.c_str());
     auto probed = Machine::probe(machineOptions);
     if (!probed) return Status{std::move(probed).error()};
     Machine& machine = *probed.value();

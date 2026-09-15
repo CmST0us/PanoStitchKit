@@ -2,6 +2,7 @@
 // Preload/generate/upload is outside timing. No stitch, scaling, muxing or disk I/O
 // in timed loops. A decode pair means one completed picture from each OSV eye.
 #include "apple_video_bridge.hpp"
+#include "pano/containers/mp4/hevc_muxer.hpp"
 #include "pano/platforms/apple/video_codec.hpp"
 #include "pano/containers/osv/demuxer.hpp"
 #include "pano/platforms/host/resource_access.hpp"
@@ -41,6 +42,22 @@ struct Timing {
         std::printf("BENCH_RESULT\t%zu\t%.9f\t%.6f\n",completed,seconds,completed/seconds);}
 };
 int main(int argc,char**argv) try {
+    pano::platforms::apple::AppleEncoderPolicy policy;
+    std::string policyName="default", outputPath;
+    // Evaluation flags are tool-only; product registration remains unchanged.
+    std::vector<char*> positional{argv[0]};
+    for(int i=1;i<argc;++i) {
+        std::string_view arg=argv[i];
+        if(arg=="--policy" && i+1<argc) {
+            policyName=argv[++i];policy={};
+            if(policyName=="speed")policy.prioritizeSpeedOverQuality=true;
+            else if(policyName=="realtime")policy.realTime=true;
+            else if(policyName=="speed-realtime")policy.realTime=policy.prioritizeSpeedOverQuality=true;
+            else if(policyName!="default")throw std::runtime_error("Unknown encoder policy");
+        } else if(arg=="--output" && i+1<argc)outputPath=argv[++i];
+        else positional.push_back(argv[i]);
+    }
+    argc=static_cast<int>(positional.size());argv=positional.data();
     if(argc<3)throw std::runtime_error("Usage: pano-bench-apple-codec decode INPUT.OSV FRAMES | encode FRAMES [RAW_P010]");
     const bool decode=std::string_view(argv[1])=="decode";
     if(!decode && std::string_view(argv[1])!="encode")throw std::runtime_error("Unknown mode");
@@ -52,7 +69,7 @@ int main(int argc,char**argv) try {
     check(context.initialize(metal::kernels::p010ShaderSource(),false));
     auto pool=take(metal::MetalResourcePool::create(context));
     ProviderRegistry registry;
-    check(pano::assembly::registerAppleMetalVideo(context,pool,registry,BackendDeviceID{2}));
+    check(pano::assembly::registerAppleMetalVideo(context,pool,registry,BackendDeviceID{2},policy));
     if(decode) {
         auto demux=take(osv::Demuxer::open(argv[2]));
         std::array<std::vector<EncodedSample>,2> packets;
@@ -110,6 +127,9 @@ int main(int argc,char**argv) try {
         metal::MetalResourceAccess metalAccess(pool,access);
         const std::size_t width=7680,height=3840;
         auto descriptor=platforms::video::p010Descriptor(width,height);
+        // The generic queue helper defaults to HDR. Export is limited BT.709.
+        descriptor.color={ColorSpec::Primaries::bt709,ColorSpec::Transfer::bt709,
+                          ColorSpec::Matrix::bt709,ColorSpec::Range::limited};
         std::ifstream raw;
         if(argc==4) {raw.open(argv[3],std::ios::binary);if(!raw)throw std::runtime_error("Cannot open raw P010");}
         std::vector<ImageSurface> inputs;
@@ -135,11 +155,18 @@ int main(int argc,char**argv) try {
         request.averageBitrate=60000000;request.frameRateNumerator=50;request.frameRateDenominator=1;request.requireHardware=true;
         auto factory=take(registry.acquireNamed<VideoEncoderFactory>("apple.videotoolbox.metal.encode"));
         auto encoder=take(factory->open(request));
-        std::printf("BENCH_CONFIG\tencode\t7680x3840\tMain10\t50/1\t60000000\t%s four-frame loop\n",raw.is_open()?"real P010":"gradient");
+        std::printf("BENCH_CONFIG\tencode\t7680x3840\tMain10\t50/1\t60000000\tBT.709 limited\t%s four-frame loop\n",raw.is_open()?"real P010":"gradient");
+        std::printf("BENCH_POLICY\t%s\n",policyName.c_str());
+        // Keep only compressed samples during timing; mux afterwards.
+        std::vector<EncodedSample> saved;
         Timing timer(count);std::size_t received=0,sent=0,bytes=0;
         auto drainReady=[&](){for(;;){EncodedSample sample;auto outcome=take(encoder->receive(&sample));
             if(outcome!=ReceiveOutcome::produced)break;
-            bytes+=sample.data.size();timer.progress(++received);}};
+            bytes+=sample.data.size();timer.progress(++received);
+            if(!outputPath.empty()) {
+                if(bytes>512U*1024U*1024U)throw std::runtime_error("Compressed output exceeds 512 MiB cap");
+                saved.push_back(std::move(sample));
+            }}};
         while(sent<count) {
             drainReady();TimedPicture picture;picture.image=inputs[sent%inputs.size()];
             picture.presentationTime=MediaTime::makeUnchecked(sent,50,clocks::presentation);
@@ -151,6 +178,17 @@ int main(int argc,char**argv) try {
         }
         check(encoder->drain());drainReady();timer.finish();
         std::printf("BENCH_BYTES\t%zu\n",bytes);
+        if(!outputPath.empty()) {
+            containers::mp4::MuxerConfig config;config.outputPath=outputPath;config.width=width;config.height=height;
+            config.timeBase={1,50000};config.frameRate={50,1};config.color=descriptor.color;
+            auto mux=take(containers::mp4::HevcMuxer::create(config));
+            for(auto& sample:saved) {
+                containers::mp4::VideoSample v;v.data=std::move(sample.data);v.presentationTime=sample.presentationTime;
+                v.decodeTime=sample.decodeTime;v.duration=sample.duration;v.keyframe=sample.keyframe;
+                v.decoderConfigurationRecord=std::move(sample.decoderConfiguration);check(mux->writeSample(v));
+            }
+            check(mux->finish());
+        }
     }
     return 0;
 } catch(const std::exception& e) {std::fprintf(stderr,"%s\n",e.what());return 1;}

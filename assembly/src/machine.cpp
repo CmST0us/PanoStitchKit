@@ -139,6 +139,14 @@ std::string Machine::describe() const {
 }
 
 Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
+    const bool tunedAppleEncoder = options.appleEncoderPolicy.realTime ||
+        options.appleEncoderPolicy.prioritizeSpeedOverQuality || options.appleEncoderPolicy.quality.has_value();
+    if (tunedAppleEncoder && !options.enableHardwareCodec)
+        return makeError(domain::platform, ErrorCode::invalidArgument, "Encoder policy requires enabled codec backend");
+#if !defined(__APPLE__)
+    if (tunedAppleEncoder)
+        return makeError(domain::platform, ErrorCode::unsupported, "Apple encoder policy requires an Apple platform");
+#endif
     auto state = std::make_unique<State>();
     state->options = options;
 
@@ -341,7 +349,7 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
                 state->hostPool);
         auto encoderFactory =
             std::make_shared<platforms::apple::AppleVideoEncoderFactory>(
-                state->hostAccess, domains::host);
+                state->hostAccess, domains::host, options.appleEncoderPolicy);
         (void)state->registry.add<VideoDecoderFactory>(
             "apple.videotoolbox.decode", kHostDevice, decoderFactory);
         (void)state->registry.add<VideoEncoderFactory>(
@@ -349,7 +357,7 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
         state->note("codec.videotoolbox", true, "VideoToolbox");
         if (state->gpuHandles && state->gpuHandles->usingMetal) {
             auto native = registerAppleMetalVideo(state->gpuHandles->metal,
-                state->gpuHandles->metalPool, state->registry, kGpuDevice);
+                state->gpuHandles->metalPool, state->registry, kGpuDevice, options.appleEncoderPolicy);
             state->note("codec.videotoolbox.metal", bool(native),
                 native ? "CVPixelBuffer shared Metal planes" : native.error().message());
         }

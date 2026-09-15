@@ -56,6 +56,14 @@ bool has(const Machine& machine, const std::string& id) {
 int main() {
     std::printf("组合根：这台机器上装起来的是什么\n");
 
+    MachineOptions tuned;
+    tuned.appleEncoderPolicy.prioritizeSpeedOverQuality = true;
+    tuned.enableHardwareCodec = false;
+    check(!Machine::probe(tuned), "Explicit encoder tuning cannot be silently ignored with codecs disabled");
+#if !defined(__APPLE__)
+    tuned.enableHardwareCodec = true;
+    check(!Machine::probe(tuned), "Apple encoder policy rejected on non-Apple platforms");
+#endif
     auto machine = Machine::probe();
     check(machine.hasValue(), "探测成功");
     if (!machine) {
