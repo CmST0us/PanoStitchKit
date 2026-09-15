@@ -378,6 +378,21 @@ void testFingerprintTracksTheWholePlan() {
         CHECK(first.value().fingerprint() == second.value().fingerprint());
     }
 
+    auto crossDevice = makeGraph();
+    crossDevice.stages.back().inputDevice = kHost;
+    ExecutionPolicy transferPolicy;
+    transferPolicy.allowHostTransfer = true;
+    auto crossPlan = compiler.compile(crossDevice, transferPolicy);
+    CHECK(crossPlan.hasValue());
+    if (crossPlan && first) {
+        CHECK(crossPlan.value().stages().back().consumingDevice() == kHost);
+        CHECK(crossPlan.value().stages().back().consumingDomain() == domains::host);
+        CHECK(crossPlan.value().hostTransferBytes() > 0);
+        CHECK(crossPlan.value().fingerprint() != first.value().fingerprint());
+    }
+    crossDevice.stages.back().inputDevice = BackendDeviceID{999};
+    CHECK(!compiler.compile(crossDevice, transferPolicy));
+
     StageGraph larger = makeGraph();
     larger.stages.front().output = makeTestImage(128, 128);
     auto changed = compiler.compile(larger, ExecutionPolicy{});

@@ -43,6 +43,9 @@ struct StageRequirement {
     // **由声明这一步的人给**：解码域与 `VideoDecoderRequest` 里那个是同一个值，
     // 给的人是同一个。为空时按设备的首个域算，与此前一致。
     std::optional<ResourceDomainID> outputDomain;
+    // Cross-device kernels may consume images on a different device.
+    // Outputs still use the selected provider device allocator.
+    std::optional<BackendDeviceID> inputDevice;
 
     // 这一步**必须在哪些 stage 之后**。
     //

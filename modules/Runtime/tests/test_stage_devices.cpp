@@ -208,6 +208,31 @@ void testEachStageAllocatesFromItsOwnDevice() {
 //
 // 退回会让一个 GPU stage 悄悄拿到主机内存的输出面，而那只表现为 provider 拒绝
 // 或者画面不对，不表现为"少登记了一台设备"。
+void testSeparateInputDeviceAvoidsHostTransfer() {
+    Fixture fixture;
+    auto first = recordStage(kFirst, "producer", "test.gpu.compute", kGpuDevice, kGpuDomain);
+    auto second = recordStage(kSecond, "cross-device consumer", "test.host.compute", kHostDevice, kHostDomain);
+    second.inputDevice = kGpuDevice;
+    second.inputDomain = kGpuDomain;
+    second.computeProbe->imageInputCount = 1;
+    ExecutionPlan plan{{first, second}, {}, 0};
+    StageExecutor executor{plan, fixture.registry, fixture.bothDevices()};
+    struct Previous final : StageBinding {
+        Result<StageInputs> bind(const FrameSet&, const StageOutputs& produced) override {
+            StageInputs inputs;
+            inputs.images.push_back(produced.previous()[0]);
+            return inputs;
+        }
+    };
+    (void)executor.bindStage(kFirst, std::make_shared<EmptyBinding>());
+    (void)executor.bindStage(kSecond, std::make_shared<Previous>());
+    auto out = executor.run(FrameSet{FrameID{ClipID{1}, Epoch{1}, 0}, {}});
+    // No access adapters exist in this fixture: an implicit transfer must fail.
+    check(bool(out), "different input/output devices execute without a host transfer");
+    check(executor.transferredBytes() == 0, "cross-device kernel input is not copied");
+    if (out) check(out.value()[0].domain() == kHostDomain, "output still uses provider allocator");
+}
+
 void testMissingDeviceServicesIsExplained() {
     Fixture fixture;
     const ExecutionPlan plan{
@@ -395,6 +420,7 @@ void testOneFrameTransferReuse() {
 int main() {
     std::printf("每个 stage 的输出来自它自己那台设备\n");
     testEachStageAllocatesFromItsOwnDevice();
+    testSeparateInputDeviceAvoidsHostTransfer();
     testMissingDeviceServicesIsExplained();
     testAnyLostDeviceStopsTheRun();
     testEmptyServicesSetIsRefused();

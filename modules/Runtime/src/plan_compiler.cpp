@@ -241,6 +241,13 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
             // （`PanoramaSession::submit(CameraObservation)`）。
             entry.domain = *stage.outputDomain;
         }
+        if (stage.inputDevice) {
+            auto input = catalog_->device(*stage.inputDevice);
+            if (!input || input.value().domains.empty())
+                return makeError(domain::runtime, ErrorCode::invalidArgument, "Invalid input device").at(stage.stage);
+            entry.inputDevice = stage.inputDevice;
+            entry.inputDomain = input.value().domains.front();
+        }
         entry.output = stage.output;
         entry.outputCount = stage.outputCount;
         entry.accelerated = isAccelerated(*chosen);
@@ -260,7 +267,7 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
 
         InteropRequest request;
         request.source = from.domain;
-        request.target = to.domain;
+        request.target = to.consumingDomain();
         request.image = from.output;
         request.intendedUse = Access::deviceRead;
         request.allowHostTransfer = policy.allowHostTransfer;

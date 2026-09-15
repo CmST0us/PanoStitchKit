@@ -35,6 +35,10 @@ ExecutionPlan::ExecutionPlan(std::vector<PlannedStage> stages,
         mix(hash, stage.capability.version());
         mix(hash, stage.device.value());
         mix(hash, stage.domain.name());
+        if (stage.inputDevice) {
+            mix(hash, stage.consumingDevice().value());
+            mix(hash, stage.consumingDomain().name());
+        }
         // 张数进指纹：同样的描述出一张还是出两张，是两份不同的计划
         // （预算不同、下游拿到的面不同）。
         mix(hash, stage.outputCount);
@@ -80,6 +84,10 @@ std::string ExecutionPlan::describe() const {
             << stage.provider << " on device " << stage.device.value() << '/'
             << stage.domain.name() << " -> " << stage.output.describe()
             << (stage.accelerated ? " [accelerated]" : " [software]") << '\n';
+    }
+    for (const PlannedStage& stage : stages_) {
+        if (stage.inputDevice) out << "  stage " << stage.stage.value() << " input device "
+            << stage.consumingDevice().value() << '/' << stage.consumingDomain().name() << '\n';
     }
     for (const PlannedTransfer& transfer : transfers_) {
         out << "  edge " << transfer.from.value() << " -> "

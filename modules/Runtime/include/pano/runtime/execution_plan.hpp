@@ -44,6 +44,10 @@ struct PlannedStage {
     std::optional<ComputeRequest> computeProbe;
     std::optional<InferenceRequest> inferenceProbe;
     std::optional<ImageOperationRequest> imageProbe;
+    std::optional<BackendDeviceID> inputDevice;
+    std::optional<ResourceDomainID> inputDomain;
+    BackendDeviceID consumingDevice() const { return inputDevice.value_or(device); }
+    ResourceDomainID consumingDomain() const { return inputDomain.value_or(domain); }
 };
 
 // 两个 stage 之间的连接。nativeShare 之外的每一条都要计入传输量。

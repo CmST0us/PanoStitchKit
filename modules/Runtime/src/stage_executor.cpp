@@ -72,10 +72,22 @@ Result<DomainTransfer*> StageExecutor::transfer() {
     if (!made) return std::move(made).error();
     transfer_.emplace(std::move(made).value());
     // (设备, 域) 的对应关系**只从计划里来**，见 `DomainTransfer::mapDomain`。
-    for (const PlannedStage& stage : plan_->stages()) {
-        if (Status ok = transfer_->mapDomain(stage.domain, stage.device); !ok) {
-            transfer_.reset();
-            return std::move(ok).error().with("stage", stage.name);
+    std::vector<ResourceDomainID> mapped;
+    for (bool codecs : {false, true}) {
+        for (const PlannedStage& stage : plan_->stages()) {
+            const bool isCodec = stage.capability == capabilities::videoDecoding ||
+                stage.capability == capabilities::videoEncoding;
+            if (isCodec != codecs) continue;
+            if (codecs && std::find(mapped.begin(), mapped.end(), stage.domain) != mapped.end()) continue;
+            if (Status ok = transfer_->mapDomain(stage.domain, stage.device); !ok) {
+                transfer_.reset();
+                return std::move(ok).error().with("stage", stage.name);
+            }
+            mapped.push_back(stage.domain);
+            if (stage.inputDevice) {
+                if (Status ok = transfer_->mapDomain(stage.consumingDomain(), stage.consumingDevice()); !ok)
+                    return std::move(ok).error();
+            }
         }
     }
     return &*transfer_;
@@ -98,15 +110,15 @@ bool StageExecutor::nativelyShared(ResourceDomainID source,
                                    ResourceDomainID target) const {
     if (!source.valid() || !target.valid()) return false;
     const std::vector<PlannedStage>& stages = plan_->stages();
-    const auto domainOf = [&](StageID stage) {
+    const auto domainOf = [&](StageID stage, bool input) {
         for (const PlannedStage& planned : stages) {
-            if (planned.stage == stage) return planned.domain;
+            if (planned.stage == stage) return input ? planned.consumingDomain() : planned.domain;
         }
         return ResourceDomainID{};
     };
     for (const PlannedTransfer& edge : plan_->transfers()) {
         if (edge.kind != InteropKind::nativeShare) continue;
-        if (domainOf(edge.from) == source && domainOf(edge.to) == target) {
+        if (domainOf(edge.from, false) == source && domainOf(edge.to, true) == target) {
             return true;
         }
     }
@@ -273,11 +285,11 @@ Result<std::vector<ImageSurface>> StageExecutor::runRange(
         // 判据取自计划，不在这里第二次问协商方：线性链上每个 stage 最多一条入边，
         // 那条边的结论编译期就定了。
         for (ImageSurface& image : inputs.value().images) {
-            if (!image.valid() || image.domain() == stage.domain) continue;
-            if (nativelyShared(image.domain(), stage.domain)) continue;
+            if (!image.valid() || image.domain() == stage.consumingDomain()) continue;
+            if (nativelyShared(image.domain(), stage.consumingDomain())) continue;
             const auto cached = std::find_if(execution.transferredImages.begin(),
                 execution.transferredImages.end(), [&](const auto& entry) {
-                    return entry.device == stage.device && entry.destination.domain() == stage.domain &&
+                    return entry.device == stage.consumingDevice() && entry.destination.domain() == stage.consumingDomain() &&
                         entry.source.lease().samePublication(image.lease()) &&
                         entry.source.descriptor() == image.descriptor();
                 });
@@ -287,18 +299,18 @@ Result<std::vector<ImageSurface>> StageExecutor::runRange(
             }
             auto mover = transfer();
             if (!mover) return std::move(mover).error();
-            auto moved = mover.value()->image(image, stage.device, stage.domain);
+            auto moved = mover.value()->image(image, stage.consumingDevice(), stage.consumingDomain());
             if (!moved) {
                 return std::move(moved).error().with("stage", stage.name);
             }
-            execution.transferredImages.push_back({image, moved.value(), stage.device});
+            execution.transferredImages.push_back({image, moved.value(), stage.consumingDevice()});
             image = std::move(moved).value();
         }
         for (BufferSurface& buffer : inputs.value().buffers) {
-            if (!buffer.valid() || buffer.domain() == stage.domain) continue;
+            if (!buffer.valid() || buffer.domain() == stage.consumingDomain()) continue;
             auto mover = transfer();
             if (!mover) return std::move(mover).error();
-            auto moved = mover.value()->buffer(buffer, stage.device, stage.domain);
+            auto moved = mover.value()->buffer(buffer, stage.consumingDevice(), stage.consumingDomain());
             if (!moved) {
                 return std::move(moved).error().with("stage", stage.name);
             }
@@ -473,11 +485,11 @@ Result<std::vector<ImageSurface>> StageExecutor::runRange(
     if (lastExecuted && *lastExecuted + 1U < plan_->stages().size()) {
         const PlannedStage& consumer = plan_->stages()[*lastExecuted + 1U];
         for (ImageSurface& surface : outputs) {
-            if (!surface.valid() || surface.domain() == consumer.domain) continue;
+            if (!surface.valid() || surface.domain() == consumer.consumingDomain()) continue;
             auto mover = transfer();
             if (!mover) return std::move(mover).error();
             auto moved =
-                mover.value()->image(surface, consumer.device, consumer.domain);
+                mover.value()->image(surface, consumer.consumingDevice(), consumer.consumingDomain());
             if (!moved) {
                 return std::move(moved).error().with("stage", consumer.name);
             }
