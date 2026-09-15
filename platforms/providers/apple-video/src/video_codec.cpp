@@ -1,6 +1,10 @@
 #include "pano/platforms/apple/video_codec.hpp"
 
 #include <cstring>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <system_error>
 #include <string>
 #include <utility>
 
@@ -229,16 +233,92 @@ Result<std::unique_ptr<AppleVideoEncoding>> AppleVideoEncoding::create(
     input.bitsPerSample = 10;
     input.validRegion = Rect{0, 0, config.width, config.height};
     input.color = config.color;
-    return std::unique_ptr<AppleVideoEncoding>{
-        new AppleVideoEncoding{std::move(encoder).value(), std::move(access),
-                               domain, input, std::move(exporter)}};
+    try {
+        return std::unique_ptr<AppleVideoEncoding>{
+            new AppleVideoEncoding{std::move(encoder).value(), std::move(access),
+                                   domain, input, std::move(exporter)}};
+    } catch (const std::system_error& error) {
+        return makeError(domain::platform, ErrorCode::internalError,
+                         "Cannot start native encoder submission worker: " + std::string(error.what()));
+    }
 }
+
+// The worker exclusively submits native frames. The caller may drain VT only
+// after collect() reports idle, so drained sample batches retain their order.
+struct AppleVideoEncoding::NativeSubmission {
+    struct Job { std::shared_ptr<void> frame; MediaTime pts, duration; };
+    HevcEncoder& encoder;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Job> jobs;
+    std::vector<containers::hevc::Sample> completed;
+    std::optional<Error> error;
+    bool active = false, stopping = false;
+    std::thread worker;
+
+    explicit NativeSubmission(HevcEncoder& value) : encoder(value), worker([this] { run(); }) {}
+    ~NativeSubmission() {
+        { std::lock_guard lock(mutex); stopping = true; jobs.clear(); }
+        changed.notify_all();
+        worker.join();
+    }
+    void run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock lock(mutex);
+                changed.wait(lock, [&] { return stopping || !jobs.empty(); });
+                if (stopping) return;
+                job = std::move(jobs.front()); jobs.pop_front(); active = true;
+            }
+            std::vector<containers::hevc::Sample> output;
+            auto status = encoder.encodeNative(std::move(job.frame), job.pts, job.duration, output);
+            {
+                std::lock_guard lock(mutex);
+                for (auto& sample : output) completed.push_back(std::move(sample));
+                if (!status) { error = std::move(status).error(); jobs.clear(); }
+                active = false;
+            }
+            changed.notify_all();
+        }
+    }
+    Status push(Job job) {
+        std::lock_guard lock(mutex);
+        if (error) return *error;
+        // submit() reserves from the shared 16-frame nativePending_ window;
+        // queued, active, VT-in-flight and unconsumed outputs share that bound.
+        jobs.push_back(std::move(job));
+        changed.notify_one();
+        return success();
+    }
+    Result<bool> collect(std::deque<containers::hevc::Sample>& out, bool wait = false) {
+        std::unique_lock lock(mutex);
+        if (wait) changed.wait(lock, [&] { return !active && jobs.empty(); });
+        if (error) return *error;
+        for (auto& sample : completed) out.push_back(std::move(sample));
+        completed.clear();
+        return !active && jobs.empty();
+    }
+};
+
+AppleVideoEncoding::AppleVideoEncoding(std::unique_ptr<HevcEncoder> encoder,
+    std::shared_ptr<ResourceAccess> access, ResourceDomainID domain,
+    ImageDescriptor input, NativeImageExporter exporter)
+    : encoder_(std::move(encoder)), access_(std::move(access)), domain_(domain),
+      input_(input), exporter_(std::move(exporter)) {
+    if (exporter_) submission_ = std::make_unique<NativeSubmission>(*encoder_);
+}
+AppleVideoEncoding::~AppleVideoEncoding() = default;
 
 Result<ImageDescriptor> AppleVideoEncoding::acceptedInputFormat() const {
     return input_;
 }
 
 Result<SubmitOutcome> AppleVideoEncoding::submit(TimedPicture picture) {
+    if (submission_) {
+        auto collected = submission_->collect(ready_);
+        if (!collected) return std::move(collected).error();
+    }
     if (draining_) {
         return makeError(domain::platform, ErrorCode::notReady,
                          "已经开始排空，不再接收新帧");
@@ -269,8 +349,10 @@ Result<SubmitOutcome> AppleVideoEncoding::submit(TimedPicture picture) {
     if (exporter_) {
         auto native = exporter_(frame);
         if (!native) return std::move(native).error();
-        if (Status ok = encoder_->encodeNative(std::move(native).value(), picture.presentationTime,
-                                               picture.duration, completed); !ok) return std::move(ok).error();
+        if (!picture.presentationTime.valid() || !picture.duration.valid() || picture.duration.value() <= 0)
+            return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid native encoding time");
+        if (auto status = submission_->push({std::move(native).value(), picture.presentationTime,
+                                            picture.duration}); !status) return std::move(status).error();
     } else {
         auto view = access_->mapRead(frame);
         if (!view) return std::move(view).error();
@@ -316,7 +398,13 @@ Result<ReceiveOutcome> AppleVideoEncoding::receive(EncodedSample* output) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "receive 需要一个可写的目标");
     }
-    if (exporter_ && ready_.empty() && !draining_) {
+    bool submissionIdle = true;
+    if (submission_) {
+        auto collected = submission_->collect(ready_);
+        if (!collected) return std::move(collected).error();
+        submissionIdle = collected.value();
+    }
+    if (exporter_ && submissionIdle && ready_.empty() && !draining_) {
         // Native callbacks can complete while stitching the next frame. Poll
         // them even when submit is backpressured, otherwise credit never returns.
         std::vector<containers::hevc::Sample> completed;
@@ -343,6 +431,10 @@ Result<ReceiveOutcome> AppleVideoEncoding::receive(EncodedSample* output) {
 }
 
 Status AppleVideoEncoding::drain() {
+    if (submission_) {
+        auto collected = submission_->collect(ready_, true);
+        if (!collected) return std::move(collected).error();
+    }
     if (draining_) return success();
     draining_ = true;
     std::vector<containers::hevc::Sample> completed;

@@ -90,12 +90,16 @@ private:
 
 class AppleVideoEncoding : public VideoEncoding {
 public:
+    ~AppleVideoEncoding() override;
     // `access` 用来读输入帧。编码器要的是主机内存里的两个平面，而"这一帧在
     // 哪个域、能不能直接映射"是访问器回答的问题，不是编码器的。
     static Result<std::unique_ptr<AppleVideoEncoding>> create(
         const HevcEncoderConfig& config, std::shared_ptr<ResourceAccess> access,
         ResourceDomainID domain, NativeImageExporter exporter = {});
 
+    // Native inputs are submitted in order by one bounded worker. Accepted
+    // inputs retain their native owner; worker errors surface on submit,
+    // receive, or drain. drain waits for pending submissions before flushing VT.
     Result<SubmitOutcome> submit(TimedPicture frame) override;
     Result<ReceiveOutcome> receive(EncodedSample* output) override;
     Status drain() override;
@@ -106,11 +110,7 @@ public:
 private:
     AppleVideoEncoding(std::unique_ptr<HevcEncoder> encoder,
                        std::shared_ptr<ResourceAccess> access,
-                       ResourceDomainID domain, ImageDescriptor input, NativeImageExporter exporter)
-        : encoder_(std::move(encoder)),
-          access_(std::move(access)),
-          domain_(domain),
-          input_(input), exporter_(std::move(exporter)) {}
+                       ResourceDomainID domain, ImageDescriptor input, NativeImageExporter exporter);
 
     std::unique_ptr<HevcEncoder> encoder_;
     std::shared_ptr<ResourceAccess> access_;
@@ -122,6 +122,9 @@ private:
     // Includes asynchronous VT work, not only the local completed-sample queue.
     std::size_t nativePending_ = 0;
     bool draining_ = false;
+    struct NativeSubmission;
+    // Destroy/join the worker before encoder_ or its supporting resources.
+    std::unique_ptr<NativeSubmission> submission_;
 };
 
 // Apple-specific tuning is configured at provider registration, not placed in

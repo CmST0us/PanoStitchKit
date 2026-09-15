@@ -22,6 +22,9 @@ add_library(pano_provider_apple_video STATIC
 )
 add_library(Pano::ProviderAppleVideo ALIAS pano_provider_apple_video)
 
+find_package(Threads REQUIRED)
+target_link_libraries(pano_provider_apple_video PRIVATE Threads::Threads)
+
 target_include_directories(pano_provider_apple_video
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_provider_apple_video

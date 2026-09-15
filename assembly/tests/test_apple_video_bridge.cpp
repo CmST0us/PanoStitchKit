@@ -174,7 +174,10 @@ int main() {
         EncodedSample sample;
         auto result = bounded.value()->receive(&sample);
         REQUIRE(result);
-        if (result.value() == ReceiveOutcome::produced) ++collected;
+        if (result.value() == ReceiveOutcome::produced) {
+            REQUIRE(sample.presentationTime.value() == 0);
+            ++collected;
+        }
         else std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     REQUIRE(collected == 1);
@@ -187,10 +190,42 @@ int main() {
         REQUIRE(result);
         if (result.value() == ReceiveOutcome::endOfStream) break;
         REQUIRE(result.value() == ReceiveOutcome::produced);
+        REQUIRE(sample.presentationTime.value() == static_cast<std::int64_t>(collected));
         ++collected;
     }
     REQUIRE(collected == 17);
     bounded.value().reset();
+
+    // Destroy with submissions still queued/in flight: the worker must stop
+    // before its encoder is destroyed, without requiring an explicit drain.
+    auto cancelled = factory.value()->open(encoding);
+    REQUIRE(cancelled);
+    for (int index = 0; index < 16; ++index) {
+        auto accepted = cancelled.value()->submit(pictureAt(index));
+        REQUIRE(accepted && accepted.value() == SubmitOutcome::accepted);
+    }
+    cancelled.value().reset();
+
+    // A native exporter that returns an empty handle fails on the worker.
+    // The accepted submission must surface that error on all later operations.
+    apple::HevcEncoderConfig failureConfig;
+    failureConfig.width = 640; failureConfig.height = 480;
+    failureConfig.averageBitrate = 4000000;
+    failureConfig.color = descriptor.color;
+    auto failed = apple::AppleVideoEncoding::create(failureConfig, {}, metal::kMetalDomain,
+        [](const ImageSurface&) -> Result<std::shared_ptr<void>> { return std::shared_ptr<void>{}; });
+    REQUIRE(failed);
+    auto invalidTime = pictureAt(0);
+    invalidTime.duration = {};
+    REQUIRE(!failed.value()->submit(std::move(invalidTime)));
+    auto acceptedFailure = failed.value()->submit(pictureAt(0));
+    REQUIRE(acceptedFailure && acceptedFailure.value() == SubmitOutcome::accepted);
+    REQUIRE(!failed.value()->drain());
+    EncodedSample failedOutput;
+    REQUIRE(!failed.value()->receive(&failedOutput));
+    REQUIRE(!failed.value()->submit(pictureAt(1)));
+    REQUIRE(!failed.value()->drain());
+    failed.value().reset();
 
     auto stale = images[0][0].image.lease().descriptor();
     REQUIRE(!pool->externalOwnerFor(stale, "wrong.type"));
