@@ -1,0 +1,727 @@
+{
+  "date": "2026-09-15",
+  "machine": "Apple M1 Max / macOS",
+  "input": "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+  "build": {
+    "preset": "macos-dev",
+    "type": "Release",
+    "flags": "-O3 -DNDEBUG",
+    "fp_flags": "Existing per-source flags preserved"
+  },
+  "codec_benchmark_commit": "670d709",
+  "codec_runs": [
+    {
+      "tag": "decode600",
+      "result": {
+        "count": 600,
+        "seconds": 3.332643625,
+        "fps": 180.037252
+      },
+      "progress": [
+        [
+          50,
+          0.321074292
+        ],
+        [
+          100,
+          0.593644709
+        ],
+        [
+          150,
+          0.867405417
+        ],
+        [
+          200,
+          1.143297
+        ],
+        [
+          250,
+          1.415747
+        ],
+        [
+          300,
+          1.690717667
+        ],
+        [
+          350,
+          1.965108167
+        ],
+        [
+          400,
+          2.239975792
+        ],
+        [
+          450,
+          2.514857042
+        ],
+        [
+          500,
+          2.788515417
+        ],
+        [
+          550,
+          3.062674417
+        ],
+        [
+          600,
+          3.332631125
+        ]
+      ],
+      "steady_fps_50_550": 182.37524701017438,
+      "raw_log": "[mov,mp4,m4a,3gp,3g2,mj2 @ 0xa2109c000] stream 0, timescale not set\nBENCH_INPUT\t0\t3840x3840\nBENCH_INPUT\t1\t3840x3840\nBENCH_CONFIG\tdecode\t600 pairs\t252570445 compressed bytes\tnative Metal import\nBENCH_PROGRESS\t50\t0.321074292\nBENCH_PROGRESS\t100\t0.593644709\nBENCH_PROGRESS\t150\t0.867405417\nBENCH_PROGRESS\t200\t1.143297000\nBENCH_PROGRESS\t250\t1.415747000\nBENCH_PROGRESS\t300\t1.690717667\nBENCH_PROGRESS\t350\t1.965108167\nBENCH_PROGRESS\t400\t2.239975792\nBENCH_PROGRESS\t450\t2.514857042\nBENCH_PROGRESS\t500\t2.788515417\nBENCH_PROGRESS\t550\t3.062674417\nBENCH_PROGRESS\t600\t3.332631125\nBENCH_RESULT\t600\t3.332643625\t180.037252\n        4.08 real         0.25 user         0.27 sys\n           338952192  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               22466  page reclaims\n                 184  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  17  voluntary context switches\n               10731  involuntary context switches\n          1799476505  instructions retired\n          1329501180  cycles elapsed\n           322421672  peak memory footprint\n"
+    },
+    {
+      "tag": "decode600-repeat",
+      "result": {
+        "count": 600,
+        "seconds": 3.309216125,
+        "fps": 181.31182
+      },
+      "progress": [
+        [
+          50,
+          0.292611625
+        ],
+        [
+          100,
+          0.566873292
+        ],
+        [
+          150,
+          0.843099292
+        ],
+        [
+          200,
+          1.114536625
+        ],
+        [
+          250,
+          1.38930625
+        ],
+        [
+          300,
+          1.664474792
+        ],
+        [
+          350,
+          1.939478375
+        ],
+        [
+          400,
+          2.214432167
+        ],
+        [
+          450,
+          2.492980375
+        ],
+        [
+          500,
+          2.764
+        ],
+        [
+          550,
+          3.037293833
+        ],
+        [
+          600,
+          3.309204917
+        ]
+      ],
+      "steady_fps_50_550": 182.17045257284664,
+      "raw_log": "[mov,mp4,m4a,3gp,3g2,mj2 @ 0xc2d564000] stream 0, timescale not set\nBENCH_INPUT\t0\t3840x3840\nBENCH_INPUT\t1\t3840x3840\nBENCH_CONFIG\tdecode\t600 pairs\t252570445 compressed bytes\tnative Metal import\nBENCH_PROGRESS\t50\t0.292611625\nBENCH_PROGRESS\t100\t0.566873292\nBENCH_PROGRESS\t150\t0.843099292\nBENCH_PROGRESS\t200\t1.114536625\nBENCH_PROGRESS\t250\t1.389306250\nBENCH_PROGRESS\t300\t1.664474792\nBENCH_PROGRESS\t350\t1.939478375\nBENCH_PROGRESS\t400\t2.214432167\nBENCH_PROGRESS\t450\t2.492980375\nBENCH_PROGRESS\t500\t2.764000000\nBENCH_PROGRESS\t550\t3.037293833\nBENCH_PROGRESS\t600\t3.309204917\nBENCH_RESULT\t600\t3.309216125\t181.311820\n        3.53 real         0.23 user         0.22 sys\n           340099072  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               22675  page reclaims\n                  36  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   3  voluntary context switches\n               10333  involuntary context switches\n          1611043472  instructions retired\n          1141720781  cycles elapsed\n           323601320  peak memory footprint\n"
+    },
+    {
+      "tag": "encode-gradient600",
+      "result": {
+        "count": 600,
+        "seconds": 20.572539542,
+        "fps": 29.165092
+      },
+      "progress": [
+        [
+          50,
+          1.865833625
+        ],
+        [
+          100,
+          3.562675834
+        ],
+        [
+          150,
+          5.262543709
+        ],
+        [
+          200,
+          6.964013792
+        ],
+        [
+          250,
+          8.6619065
+        ],
+        [
+          300,
+          10.366705334
+        ],
+        [
+          350,
+          12.066778584
+        ],
+        [
+          400,
+          13.766841334
+        ],
+        [
+          450,
+          15.46946125
+        ],
+        [
+          500,
+          17.171577709
+        ],
+        [
+          550,
+          18.868940459
+        ],
+        [
+          600,
+          20.572531667
+        ]
+      ],
+      "steady_fps_50_550": 29.406390542708507,
+      "raw_log": "BENCH_CONFIG\tencode\t7680x3840\tMain10\t50/1\t60000000\tgradient four-frame loop\nBENCH_PROGRESS\t50\t1.865833625\nBENCH_PROGRESS\t100\t3.562675834\nBENCH_PROGRESS\t150\t5.262543709\nBENCH_PROGRESS\t200\t6.964013792\nBENCH_PROGRESS\t250\t8.661906500\nBENCH_PROGRESS\t300\t10.366705334\nBENCH_PROGRESS\t350\t12.066778584\nBENCH_PROGRESS\t400\t13.766841334\nBENCH_PROGRESS\t450\t15.469461250\nBENCH_PROGRESS\t500\t17.171577709\nBENCH_PROGRESS\t550\t18.868940459\nBENCH_PROGRESS\t600\t20.572531667\nBENCH_RESULT\t600\t20.572539542\t29.165092\nBENCH_BYTES\t19145886\n       20.84 real         0.25 user         0.15 sys\n           481722368  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               30134  page reclaims\n                  30  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   1  voluntary context switches\n                5398  involuntary context switches\n          1601615285  instructions retired\n           975365433  cycles elapsed\n           451806288  peak memory footprint\n"
+    },
+    {
+      "tag": "encode-real600",
+      "result": {
+        "count": 600,
+        "seconds": 20.5790135,
+        "fps": 29.155917
+      },
+      "progress": [
+        [
+          50,
+          1.851933666
+        ],
+        [
+          100,
+          3.555161208
+        ],
+        [
+          150,
+          5.255131375
+        ],
+        [
+          200,
+          6.964991958
+        ],
+        [
+          250,
+          8.663141708
+        ],
+        [
+          300,
+          10.367263125
+        ],
+        [
+          350,
+          12.069463125
+        ],
+        [
+          400,
+          13.768888875
+        ],
+        [
+          450,
+          15.474557291
+        ],
+        [
+          500,
+          17.173061125
+        ],
+        [
+          550,
+          18.877966708
+        ],
+        [
+          600,
+          20.5790055
+        ]
+      ],
+      "steady_fps_50_550": 29.36679370741233,
+      "raw_log": "BENCH_CONFIG\tencode\t7680x3840\tMain10\t50/1\t60000000\treal P010 four-frame loop\nBENCH_PROGRESS\t50\t1.851933666\nBENCH_PROGRESS\t100\t3.555161208\nBENCH_PROGRESS\t150\t5.255131375\nBENCH_PROGRESS\t200\t6.964991958\nBENCH_PROGRESS\t250\t8.663141708\nBENCH_PROGRESS\t300\t10.367263125\nBENCH_PROGRESS\t350\t12.069463125\nBENCH_PROGRESS\t400\t13.768888875\nBENCH_PROGRESS\t450\t15.474557291\nBENCH_PROGRESS\t500\t17.173061125\nBENCH_PROGRESS\t550\t18.877966708\nBENCH_PROGRESS\t600\t20.579005500\nBENCH_RESULT\t600\t20.579013500\t29.155917\nBENCH_BYTES\t92289023\n       20.89 real         0.27 user         0.20 sys\n           487309312  maximum resident set size\n                   0  average shared memory size\n                   0  average unshared data size\n                   0  average unshared stack size\n               31615  page reclaims\n                  43  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                   6  voluntary context switches\n                5701  involuntary context switches\n          1963356669  instructions retired\n          1172817565  cycles elapsed\n           457442360  peak memory footprint\n"
+    }
+  ],
+  "export_runs": [
+    {
+      "tag": "timeline600",
+      "returncode": 0,
+      "seconds": 23.46066691703163,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/eki/Project/AI/PanoStitchKit/build/macos-dev/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-codec-study/timeline600.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "600",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50"
+      ],
+      "timeline": "1",
+      "progress": [
+        [
+          50,
+          4.503617083886638
+        ],
+        [
+          100,
+          6.185957874869928
+        ],
+        [
+          150,
+          7.887212417088449
+        ],
+        [
+          200,
+          9.587337624980137
+        ],
+        [
+          250,
+          11.28507004189305
+        ],
+        [
+          300,
+          12.987895374884829
+        ],
+        [
+          350,
+          14.686016541905701
+        ],
+        [
+          400,
+          16.407532916869968
+        ],
+        [
+          450,
+          18.20829345891252
+        ],
+        [
+          500,
+          19.905677916947752
+        ],
+        [
+          550,
+          21.605245749931782
+        ],
+        [
+          600,
+          23.311368708964437
+        ]
+      ],
+      "steady_fps_50_550": 29.236981445675845
+    },
+    {
+      "tag": "control600",
+      "returncode": 0,
+      "seconds": 21.96973849995993,
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/Users/eki/Project/AI/PanoStitchKit/build/macos-dev/bin/pano-export",
+        "/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV",
+        "/tmp/pano-codec-study/control600.mp4",
+        "--resources",
+        "/Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782",
+        "--frames",
+        "600",
+        "--output",
+        "7680x3840",
+        "--progress-every",
+        "50"
+      ],
+      "timeline": "0",
+      "progress": [
+        [
+          50,
+          3.0867031251545995
+        ],
+        [
+          100,
+          4.787387584103271
+        ],
+        [
+          150,
+          6.48903433396481
+        ],
+        [
+          200,
+          8.190573750063777
+        ],
+        [
+          250,
+          9.891689417185262
+        ],
+        [
+          300,
+          11.597429750021547
+        ],
+        [
+          350,
+          13.29713866696693
+        ],
+        [
+          400,
+          14.997237584087998
+        ],
+        [
+          450,
+          16.700153375044465
+        ],
+        [
+          500,
+          18.40106387506239
+        ],
+        [
+          550,
+          20.103635209146887
+        ],
+        [
+          600,
+          21.810916041955352
+        ]
+      ],
+      "steady_fps_50_550": 29.382499591118812
+    }
+  ],
+  "pipeline": {
+    "record_count": 49222,
+    "frame_count": 600,
+    "selected_frames": 500,
+    "selection": [
+      50,
+      550
+    ],
+    "cpu_scopes": {
+      "vt.decode.call": {
+        "count": 1000,
+        "mean_ms": 0.332082,
+        "median_ms": 0.315,
+        "p95_ms": 0.453,
+        "total_ms": 332.082
+      },
+      "queue.wait_room": {
+        "count": 500,
+        "mean_ms": 33.18241,
+        "median_ms": 33.206500000000005,
+        "p95_ms": 44.194,
+        "total_ms": 16591.205
+      },
+      "OQ101 decode": {
+        "count": 500,
+        "mean_ms": 0.004268,
+        "median_ms": 0.002,
+        "p95_ms": 0.019,
+        "total_ms": 2.134
+      },
+      "Metal P010 解码": {
+        "count": 500,
+        "mean_ms": 1.70448,
+        "median_ms": 1.612,
+        "p95_ms": 2.798,
+        "total_ms": 852.24
+      },
+      "OQ101 P010 → RGBA16Float": {
+        "count": 500,
+        "mean_ms": 1.749052,
+        "median_ms": 1.6585,
+        "p95_ms": 2.861,
+        "total_ms": 874.526
+      },
+      "Metal PanoRect": {
+        "count": 500,
+        "mean_ms": 1.127506,
+        "median_ms": 1.032,
+        "p95_ms": 1.795,
+        "total_ms": 563.753
+      },
+      "OQ101 PanoRect": {
+        "count": 500,
+        "mean_ms": 2.698054,
+        "median_ms": 2.645,
+        "p95_ms": 3.449,
+        "total_ms": 1349.027
+      },
+      "ordinary native import": {
+        "count": 500,
+        "mean_ms": 0.728752,
+        "median_ms": 0.6225,
+        "p95_ms": 1.198,
+        "total_ms": 364.376
+      },
+      "ordinary Metal prepare": {
+        "count": 500,
+        "mean_ms": 2.034164,
+        "median_ms": 1.9140000000000001,
+        "p95_ms": 2.78,
+        "total_ms": 1017.082
+      },
+      "OQ101 AI 降采样": {
+        "count": 500,
+        "mean_ms": 2.884454,
+        "median_ms": 2.6864999999999997,
+        "p95_ms": 3.936,
+        "total_ms": 1442.227
+      },
+      "ordinary Metal motion": {
+        "count": 1000,
+        "mean_ms": 0.269081,
+        "median_ms": 0.244,
+        "p95_ms": 0.336,
+        "total_ms": 269.081
+      },
+      "OQ101 AI motion 图": {
+        "count": 500,
+        "mean_ms": 0.58979,
+        "median_ms": 0.5415000000000001,
+        "p95_ms": 0.756,
+        "total_ms": 294.895
+      },
+      "OQ101 AI 重叠推理": {
+        "count": 500,
+        "mean_ms": 4.596838,
+        "median_ms": 4.2935,
+        "p95_ms": 7.975,
+        "total_ms": 2298.419
+      },
+      "ordinary inspection batch": {
+        "count": 500,
+        "mean_ms": 1.870816,
+        "median_ms": 1.8119999999999998,
+        "p95_ms": 2.406,
+        "total_ms": 935.408
+      },
+      "ordinary Metal warp": {
+        "count": 500,
+        "mean_ms": 3.166382,
+        "median_ms": 2.8085,
+        "p95_ms": 5.549,
+        "total_ms": 1583.191
+      },
+      "compensation prepare + statistics": {
+        "count": 500,
+        "mean_ms": 2.799546,
+        "median_ms": 2.4965,
+        "p95_ms": 4.691,
+        "total_ms": 1399.773
+      },
+      "compensation color statistics": {
+        "count": 500,
+        "mean_ms": 0.341844,
+        "median_ms": 0.303,
+        "p95_ms": 0.494,
+        "total_ms": 170.922
+      },
+      "ordinary Metal compensated blend": {
+        "count": 500,
+        "mean_ms": 2.011982,
+        "median_ms": 1.8885,
+        "p95_ms": 3.019,
+        "total_ms": 1005.991
+      },
+      "OQ101 AI 合成": {
+        "count": 500,
+        "mean_ms": 13.341128,
+        "median_ms": 12.545,
+        "p95_ms": 19.252,
+        "total_ms": 6670.564
+      },
+      "Metal CPST Cylinder": {
+        "count": 500,
+        "mean_ms": 1.0496779999999999,
+        "median_ms": 0.9604999999999999,
+        "p95_ms": 1.65,
+        "total_ms": 524.8389999999999
+      },
+      "OQ101 Cylinder": {
+        "count": 500,
+        "mean_ms": 1.225592,
+        "median_ms": 1.136,
+        "p95_ms": 1.805,
+        "total_ms": 612.796
+      },
+      "OQ101 global rotation": {
+        "count": 500,
+        "mean_ms": 0.076036,
+        "median_ms": 0.07,
+        "p95_ms": 0.105,
+        "total_ms": 38.018
+      },
+      "Metal rotation + packing batch": {
+        "count": 500,
+        "mean_ms": 3.308402,
+        "median_ms": 2.6574999999999998,
+        "p95_ms": 5.963,
+        "total_ms": 1654.201
+      },
+      "OQ101 RGBA16Float → P010": {
+        "count": 500,
+        "mean_ms": 3.373482,
+        "median_ms": 2.7205,
+        "p95_ms": 6.025,
+        "total_ms": 1686.741
+      },
+      "OQ101 encode": {
+        "count": 500,
+        "mean_ms": 0.00106,
+        "median_ms": 0.001,
+        "p95_ms": 0.002,
+        "total_ms": 0.53
+      },
+      "frame.execute": {
+        "count": 500,
+        "mean_ms": 30.57593,
+        "median_ms": 28.628999999999998,
+        "p95_ms": 43.919,
+        "total_ms": 15287.965
+      },
+      "vt.encode.call": {
+        "count": 500,
+        "mean_ms": 3.221388,
+        "median_ms": 3.3985000000000003,
+        "p95_ms": 7.454,
+        "total_ms": 1610.694
+      },
+      "encoder.submit": {
+        "count": 500,
+        "mean_ms": 3.248756,
+        "median_ms": 3.4295,
+        "p95_ms": 7.477,
+        "total_ms": 1624.378
+      },
+      "queue.wait_frame": {
+        "count": 499,
+        "mean_ms": 0.002911823647294589,
+        "median_ms": 0.003,
+        "p95_ms": 0.005,
+        "total_ms": 1.453
+      }
+    },
+    "queue_residency": {
+      "count": 500,
+      "mean_ms": 67.940896,
+      "median_ms": 68.019,
+      "p95_ms": 86.793,
+      "total_ms": 33970.448
+    },
+    "pair_callback_to_take": {
+      "count": 500,
+      "mean_ms": 129.17334400000001,
+      "median_ms": 129.6735,
+      "p95_ms": 162.68,
+      "total_ms": 64586.672
+    },
+    "execute_end_to_encode_callback": {
+      "count": 500,
+      "mean_ms": 232.392276,
+      "median_ms": 273.558,
+      "p95_ms": 279.582,
+      "total_ms": 116196.138
+    },
+    "encode_submit_to_callback": {
+      "count": 500,
+      "mean_ms": 232.353052,
+      "median_ms": 273.5175,
+      "p95_ms": 279.546,
+      "total_ms": 116176.526
+    },
+    "encode_outstanding_at_submit": {
+      "5": 25,
+      "6": 22,
+      "7": 33,
+      "8": 72,
+      "9": 275,
+      "4": 22,
+      "3": 24,
+      "2": 24,
+      "1": 3
+    },
+    "ready_to_received": {
+      "count": 500,
+      "mean_ms": 371.111684,
+      "median_ms": 405.53599999999994,
+      "p95_ms": 421.56,
+      "total_ms": 185555.842
+    },
+    "callback_errors": 0,
+    "encoder_backpressure_events": 0,
+    "queue_depth_on_take": {
+      "1": 500
+    },
+    "gpu_duration": {
+      "count": 6500,
+      "mean_ms": 0.9395089230769231,
+      "median_ms": 0.681,
+      "p95_ms": 2.7,
+      "total_ms": 6106.808
+    },
+    "note": "Inclusive CPU scopes must not be summed with nested children; callback latency includes queueing."
+  },
+  "validation": {
+    "ffprobe": {
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+        {
+          "codec_name": "hevc",
+          "profile": "Main 10",
+          "width": 7680,
+          "height": 3840,
+          "pix_fmt": "yuv420p10le",
+          "color_space": "bt709",
+          "color_transfer": "bt709",
+          "color_primaries": "bt709",
+          "r_frame_rate": "50/1",
+          "nb_frames": "600"
+        }
+      ]
+    },
+    "comparison": {
+      "vcl": {
+        "equal": true,
+        "sha256": "f94f1442666f48590978630526f948923f1e274a2e5ede9ee32eec066c215063"
+      },
+      "no-sei": {
+        "equal": true,
+        "sha256": "f94f1442666f48590978630526f948923f1e274a2e5ede9ee32eec066c215063"
+      },
+      "first": {
+        "equal": true,
+        "sha256": "7ba30fda8a90c8fa9b36291cf0faebf1e77fffdea02ce04d7bf593090b519d2b"
+      }
+    },
+    "raw_hevc_packets_equal": false,
+    "packet_difference": "Differences disappear after removing SEI NALs; VCL and extradata match; first decoded frame matches.",
+    "regression_off": "Test project /Users/eki/Project/AI/PanoStitchKit/build/macos-dev\n    Start  21: module.kit.session\n1/7 Test  #21: module.kit.session ...............   Passed    3.25 sec\n    Start  23: conformance.execution\n2/7 Test  #23: conformance.execution ............   Passed    0.16 sec\n    Start  34: provider.metal.context\n3/7 Test  #34: provider.metal.context ...........   Passed    0.23 sec\n    Start  56: provider.apple.video_codec\n4/7 Test  #56: provider.apple.video_codec .......   Passed    0.41 sec\n    Start  57: provider.apple.video_decoder\n5/7 Test  #57: provider.apple.video_decoder .....   Passed    0.15 sec\n    Start  98: assembly.clip_transport\n6/7 Test  #98: assembly.clip_transport ..........   Passed    1.03 sec\n    Start 103: assembly.apple_video_bridge\n7/7 Test #103: assembly.apple_video_bridge ......   Passed    0.49 sec\n\n100% tests passed, 0 tests failed out of 7\n\nLabel Time Summary:\nassembly       =   1.52 sec*proc (2 tests)\nconformance    =   0.16 sec*proc (1 test)\nmodules        =   5.72 sec*proc (7 tests)\nproviders      =   0.80 sec*proc (3 tests)\n\nTotal Test time (real) =   5.73 sec\n",
+    "regression_on": "Test project /Users/eki/Project/AI/PanoStitchKit/build/macos-dev\n    Start  21: module.kit.session\n1/7 Test  #21: module.kit.session ...............   Passed    0.01 sec\n    Start  23: conformance.execution\n2/7 Test  #23: conformance.execution ............   Passed    0.03 sec\n    Start  34: provider.metal.context\n3/7 Test  #34: provider.metal.context ...........   Passed    0.10 sec\n    Start  56: provider.apple.video_codec\n4/7 Test  #56: provider.apple.video_codec .......   Passed    0.24 sec\n    Start  57: provider.apple.video_decoder\n5/7 Test  #57: provider.apple.video_decoder .....   Passed    0.01 sec\n    Start  98: assembly.clip_transport\n6/7 Test  #98: assembly.clip_transport ..........   Passed    0.81 sec\n    Start 103: assembly.apple_video_bridge\n7/7 Test #103: assembly.apple_video_bridge ......   Passed    0.36 sec\n\n100% tests passed, 0 tests failed out of 7\n\nLabel Time Summary:\nassembly       =   1.16 sec*proc (2 tests)\nconformance    =   0.03 sec*proc (1 test)\nmodules        =   1.56 sec*proc (7 tests)\nproviders      =   0.35 sec*proc (3 tests)\n\nTotal Test time (real) =   1.58 sec\n",
+    "boundaries": "no-vendor-headers    PASS   中立模块无供应商头\nplatform-stub-parity PASS   Metal provider 的每条入口两半都有定义\nno-dji-runtime       PASS   源码与 pano-export / pano-inspect 均无 DJI 私有运行时依赖\ninstall-closure      PASS   安装清单只含产品制品\n",
+    "builds": [
+      "macos-dev",
+      "modules",
+      "sdk-only"
+    ],
+    "build_host": "macOS; not a Linux hardware run"
+  },
+  "limits": [
+    "Pure encoder uses a four-frame immutable GPU loop, including a real-image loop; does not cover arbitrary footage.",
+    "Same default encoding policy as export; not a universal physical hardware maximum.",
+    "Pure decode preloads 252570445 compressed bytes and includes native Metal import, excludes disk/demux.",
+    "Encode timing excludes generation/read/upload, includes bounded provider polling, hardware completion and final drain.",
+    "CPU trace scopes are inclusive; callback latency includes queued work.",
+    "No simultaneous builds, tests, ffmpeg or other exports during timed runs."
+  ],
+  "timeline_commit": "3c06a7e"
+}
