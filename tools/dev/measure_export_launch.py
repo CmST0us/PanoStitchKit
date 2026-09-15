@@ -31,6 +31,15 @@ def main():
         parser.error('Cross-process clock matching is verified only on macOS')
     if args.log.resolve() == args.output.resolve():
         parser.error('Log and summary paths must differ')
+    processes = subprocess.check_output(['ps', '-axo', 'pid=,comm='], text=True)
+    active_tests = []
+    for line in processes.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and Path(fields[1]).name.startswith('pano_test_'):
+            active_tests.append(f'{fields[0]} ({Path(fields[1]).name})')
+    if active_tests:
+        parser.error('Pano test processes are still running; resolve them before timing: ' +
+                     ', '.join(active_tests))
     env = os.environ.copy()
     if args.no_timeline:
         env.pop('PANO_TIMELINE', None)
