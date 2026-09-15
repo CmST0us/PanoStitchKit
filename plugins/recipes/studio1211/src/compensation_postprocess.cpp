@@ -1,3 +1,4 @@
+#include "compensation_validation.hpp"
 #include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/compensation_postprocess.hpp"
 
@@ -291,7 +292,7 @@ Result<CompensationSmoothedColumns> smoothColumnGains(
   blocks.ends.size()!=n||blocks.peakGroups.size()!=n||areas.overlapValid.size()!=n||areas.coverage.size()!=n)return invalid();
  bool has_dsp=false;for(const auto& v:columns.dsp)has_dsp=has_dsp||!v.empty();
  for(unsigned kind=0;kind<2;++kind){const auto& buffers=kind?columns.dsp:columns.render;const auto size=kind?(has_dsp?dspWidth*4:0):width*4;
-  for(const auto& v:buffers){if(v.size()!=size)return invalid();for(std::size_t i=0;i<v.size();++i)if(!std::isfinite(v[i])||(i%4!=3&&(v[i]<0||v[i]>4)))return invalid();}
+  for(const auto& v:buffers){if(v.size()!=size)return invalid();if(!detail::validGainColumns(v))return invalid();}
  }
  for(std::size_t i=0;i<n;++i)if(classes[i]<0||classes[i]>4||areas.overlapValid[i]<0||areas.overlapValid[i]>1||!std::isfinite(areas.coverage[i])||areas.coverage[i]<0||areas.coverage[i]>1||blocks.ends[i]<0||blocks.ends[i]>int(dspWidth)||(i&&blocks.ends[i]<blocks.ends[i-1]))return invalid();
  validateProfile.finish();

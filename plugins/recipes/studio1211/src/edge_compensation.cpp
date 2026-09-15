@@ -1,3 +1,4 @@
+#include "compensation_validation.hpp"
 #include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/edge_compensation.hpp"
 
@@ -365,7 +366,7 @@ Result<EdgeRegionStatistics> reduceEdgeLightStatistics(
     ProfileScope validateProfile{"cpu.reduceEdgeLightStatistics.validate"};
  if(ends.size()!=64||overlap.size()!=64||classes.size()!=64||height==0||height>16384||blockWidth==0||blockWidth>1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge region layout");
  int previous=0;for(unsigned i=0;i<64;++i){if(ends[i]<previous||ends[i]>1920||overlap[i]<0||overlap[i]>1||classes[i]<0||classes[i]>1)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge region blocks");previous=ends[i];}
- for(const auto& v:infos){if(v.size()!=32*1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light plane size");for(unsigned plane=0;plane<4;++plane)for(unsigned region=0;region<8;++region)for(int x=0;x<ends.back();++x){float value=v[(plane*8+region)*1920+x];if(!std::isfinite(value)||value<0||value>float(height))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light value");}}
+ for(const auto& v:infos){if(v.size()!=32*1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light plane size");for(unsigned plane=0;plane<4;++plane)for(unsigned region=0;region<8;++region)if(!detail::validLightValues(std::span<const float>(v.data()+(plane*8+region)*1920,std::size_t(ends.back())),float(height)))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light value");}
  validateProfile.finish();
  EdgeRegionStatistics out;for(auto& v:out.means)v.resize(512);for(auto& v:out.valid)v.resize(512);
  previous=0;for(unsigned block=0;block<64;++block){int end=ends[block];
