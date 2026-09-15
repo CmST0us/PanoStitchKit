@@ -404,6 +404,18 @@ const MetalResourcePool::Block* MetalResourcePool::find(
     return &found->second;
 }
 
+Status MetalResourcePool::attachBatch(const ResourceDescriptor& resource,
+    const std::shared_ptr<MetalCommandBatch>& batch) {
+    std::lock_guard guard(mutex_);
+    if(!find(resource))return makeError(domain::platform,ErrorCode::invalidArgument,"Invalid batch resource");
+    blocks_.at(resource.allocation.value()).batch=batch;
+    return success();
+}
+std::shared_ptr<MetalCommandBatch> MetalResourcePool::batchFor(const ResourceDescriptor& resource) const {
+    std::lock_guard guard(mutex_);auto* block=find(resource);
+    return block?block->batch.lock():nullptr;
+}
+
 Result<MetalResourcePool::LinearImage> MetalResourcePool::linearImage(
     const ResourceDescriptor& resource,const ImageDescriptor& descriptor) const {
     std::lock_guard guard(mutex_);const auto* block=find(resource);
@@ -490,6 +502,7 @@ void MetalResourcePool::onLeaseReleased(
     // 负责，这里不重复一遍——重复的那一份会是死代码。
     if (found->second.generation != descriptor.generation) return;
     if (found->second.externalOwner) { blocks_.erase(found); return; }
+    found->second.batch.reset();
     found->second.inUse = false;
 }
 

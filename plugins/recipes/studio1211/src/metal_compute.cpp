@@ -59,99 +59,9 @@ bool isMask(const ImageDescriptor& descriptor) {
 
 }  // namespace
 
-// A bounded, unsubmitted rotation can be extended by P010 packing. Its producer
-// owns both leases until completion; the Completion only weakly references it,
-// so consumers can wait without creating a resource/completion ownership cycle.
-struct Studio1211MetalCompute::PendingRotation : std::enable_shared_from_this<PendingRotation> {
-    struct Signal : CompletionSource {
-        std::weak_ptr<PendingRotation> pending;
-        Status wait() const override {
-            if (auto p = pending.lock())
-                return p->finish();
-            return CompletionSource::wait();
-        }
-        CompletionState state() const noexcept override {
-            if (auto p = pending.lock()) {
-                try {
-                    return p->poll();
-                } catch (...) {
-                    return CompletionSource::state();
-                }
-            }
-            return CompletionSource::state();
-        }
-    };
-    platforms::metal::MetalContext *context;
-    platforms::metal::RetainedMetalObject command;
-    std::shared_ptr<Signal> signal = std::make_shared<Signal>();
-    ResourceLease input, output;
-    ResourceDescriptor target;
-    std::mutex mutex;
-    bool closed = false, submitted = false;
-    explicit PendingRotation(platforms::metal::MetalContext &ctx)
-        : context(&ctx), command(ctx.runtime()) {}
-    Status settle(Status status) {
-        closed = true;
-        if (status)
-            signal->signalReady();
-        else
-            signal->signalFailed(status.error());
-        command.reset();
-        input = {};
-        output = {};
-        return status;
-    }
-    Status completeLocked() {
-        if (closed)
-            return signal->CompletionSource::wait();
-        if (!submitted) {
-            return settle(platforms::metal::commitAndWait(context->runtime(), command.get(),
-                                                          "Metal rotation + packing batch"));
-        }
-        context->runtime().send<void>(command.get(), "waitUntilCompleted");
-        void *error = context->runtime().send<void *>(command.get(), "error");
-        if (error)
-            return settle(makeError(domain::platform, ErrorCode::deviceLost,
-                                    platforms::metal::errorDescription(context->runtime(), error)));
-        return settle(success());
-    }
-    Status finish() {
-        std::lock_guard lock(mutex);
-        return completeLocked();
-    }
-    CompletionState poll() {
-        std::lock_guard lock(mutex);
-        if (!closed) {
-            if (!submitted) {
-                context->runtime().send<void>(command.get(), "commit");
-                submitted = true;
-            }
-            auto status = context->runtime().send<unsigned long long>(command.get(), "status");
-            if (status == 4 || status == 5)
-                (void)completeLocked();
-        }
-        return signal->CompletionSource::state();
-    }
-    // Atomically decide whether to append: a polling/waiting consumer can have
-    // submitted rotation first. It then remains a valid standalone operation.
-    Result<bool> appendAndFinish(const std::function<Status(void *)> &append) {
-        std::lock_guard lock(mutex);
-        if (closed || submitted) {
-            if (auto status = completeLocked(); !status)
-                return std::move(status).error();
-            return false;
-        }
-        auto status = append(command.get());
-        if (!status)
-            return settle(std::move(status)).error();
-        if (auto done = completeLocked(); !done)
-            return std::move(done).error();
-        return true;
-    }
-};
 Studio1211MetalCompute::~Studio1211MetalCompute() {
-    if (pendingRotation_)
-        (void)pendingRotation_->finish();
+    if (pendingBatch_)
+        (void)pendingBatch_->finish();
 }
 
 bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
@@ -307,19 +217,20 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
         }
     }
 
-    const bool appendRotation = pendingRotation_ && request.kernel == kP010EncodeKernel &&
-                                images[0].lease().matches(pendingRotation_->target);
-    if (pendingRotation_ && !appendRotation) {
-        auto status = pendingRotation_->finish();
-        pendingRotation_.reset();
-        if (!status)
-            return std::move(status).error();
+    std::shared_ptr<platforms::metal::MetalCommandBatch> incoming;
+    if(batchCommands_) {
+        if(request.kernel==kCylinderCpstKernel)incoming=pool_->batchFor(images[2].lease().descriptor());
+        else if(request.kernel==kGlobalRotationKernel || request.kernel==kP010EncodeKernel)
+            incoming=pool_->batchFor(images[0].lease().descriptor());
     }
-    for (const auto &image : images) {
-        if (appendRotation && image.lease().matches(pendingRotation_->target))
-            continue;
-        if (auto status = image.ready().wait(); !status)
-            return std::move(status).error();
+    if(pendingBatch_ && pendingBatch_!=incoming) {
+        auto status=pendingBatch_->finish();pendingBatch_.reset();
+        if(!status)return std::move(status).error();
+    }
+    pendingBatch_=incoming;
+    for(const auto& image:images) {
+        if(incoming && pool_->batchFor(image.lease().descriptor())==incoming)continue;
+        if(auto status=image.ready().wait();!status)return std::move(status).error();
     }
     for (const auto &buffer : buffers)
         if (auto status = buffer.ready().wait(); !status)
@@ -371,32 +282,29 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitGlobalRotation(
     platforms::metal::kernels::GlobalRotation3 rotation;
     rotation.values = params.rowMajor;
     platforms::metal::AutoreleasePool autorelease(context_->runtime());
-    std::shared_ptr<PendingRotation> pending;
-    if (batchCommands_) {
-        pending = std::make_shared<PendingRotation>(*context_);
-        void *command = context_->runtime().send<void *>(context_->commandQueue(), "commandBuffer");
-        if (!command)
-            return makeError(domain::platform, ErrorCode::internalError,
-                             "Cannot create rotation batch");
-        context_->runtime().send<void>(command, "retain");
-        pending->command.reset(command);
-        pending->signal->pending = pending;
-        pending->input = images[0].lease();
-        pending->target = outputs[0].descriptor();
+    auto pending=pendingBatch_;
+    if(batchCommands_ && !pending) {
+        auto created=platforms::metal::MetalCommandBatch::create(*context_);
+        if(!created)return std::move(created).error();pending=std::move(created).value();
     }
-    if (Status ok = platforms::metal::kernels::encodeGlobalRotationInto(
-            *context_, cache_, target.value(), source.value(), images[0].descriptor().width,
-            images[0].descriptor().height, rotation, params.outputWidth, params.outputHeight,
-            pending ? pending->command.get() : nullptr);
-        !ok)
-        return std::move(ok).error();
-    auto lease = std::move(outputs[0])
-                     .publish(pending ? Completion{pending->signal} : immediateCompletion());
-    if (!lease)
-        return std::move(lease).error();
-    if (pending) {
-        pending->output = lease.value();
-        pendingRotation_ = std::move(pending);
+    auto encode=[&](void* command) {
+        return platforms::metal::kernels::encodeGlobalRotationInto(
+            *context_,cache_,target.value(),source.value(),images[0].descriptor().width,
+            images[0].descriptor().height,rotation,params.outputWidth,params.outputHeight,command);
+    };
+    bool deferred=false;
+    if(pending) {
+        pending->hold(images[0].lease());
+        auto appended=pending->append(encode);if(!appended)return std::move(appended).error();
+        deferred=appended.value();
+    }
+    if(!deferred) {if(auto st=encode(nullptr);!st)return std::move(st).error();}
+    auto lease=std::move(outputs[0]).publish(deferred?pending->completion():immediateCompletion());
+    if(!lease) {if(pending)(void)pending->finish();return std::move(lease).error();}
+    if(deferred) {
+        pending->hold(lease.value());
+        if(auto st=pool_->attachBatch(lease.value().descriptor(),pending);!st)return std::move(st).error();
+        pendingBatch_=std::move(pending);
     }
     ++dispatches_;
     std::vector<ResourceLease> published;
@@ -485,13 +393,13 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Encode(
     if (!chroma) return std::move(chroma).error();
 
     bool batched = false;
-    if (pendingRotation_ && images[0].lease().matches(pendingRotation_->target)) {
-        auto done = pendingRotation_->appendAndFinish([&](void *command) {
+    if (pendingBatch_ && pool_->batchFor(images[0].lease().descriptor())==pendingBatch_) {
+        auto done = pendingBatch_->append([&](void *command) {
             return platforms::metal::kernels::encodeP010Into(*context_, luma.value(),
                                                              chroma.value(), rgba.value(),
                                                              params.width, params.height, command);
-        });
-        pendingRotation_.reset();
+        }, true);
+        pendingBatch_.reset();
         if (!done)
             return std::move(done).error();
         batched = done.value();
@@ -762,16 +670,31 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
     const platforms::metal::kernels::CylinderCompensationScalars scalars{
         params.extAlphaHeight, params.edgeExtAlphaHeight};
 
-    if (Status ok = platforms::metal::kernels::encodeCylinderInto(
-            *context_, resources, options, scalars, params.outputWidth,
-            params.outputHeight, indexCount_);
-        !ok) {
-        return std::move(ok).error();
+    platforms::metal::AutoreleasePool autorelease(context_->runtime());
+    auto pending=pendingBatch_;
+    if(batchCommands_ && !pending) {
+        auto created=platforms::metal::MetalCommandBatch::create(*context_);
+        if(!created)return std::move(created).error();pending=std::move(created).value();
     }
-
-    // 渲染已经 commitAndWait 过，所以发布时给一个立即就绪的 Completion。
-    auto lease = std::move(outputs[0]).publish(immediateCompletion());
-    if (!lease) return std::move(lease).error();
+    auto encode=[&](void* command) {
+        return platforms::metal::kernels::encodeCylinderInto(*context_,resources,options,scalars,
+            params.outputWidth,params.outputHeight,indexCount_,command);
+    };
+    bool deferred=false;
+    if(pending) {
+        for(const auto& image:images)pending->hold(image.lease());
+        for(const auto& buffer:buffers)pending->hold(buffer.lease());
+        auto appended=pending->append(encode);if(!appended)return std::move(appended).error();
+        deferred=appended.value();
+    }
+    if(!deferred) {if(auto st=encode(nullptr);!st)return std::move(st).error();}
+    auto lease=std::move(outputs[0]).publish(deferred?pending->completion():immediateCompletion());
+    if(!lease) {if(pending)(void)pending->finish();return std::move(lease).error();}
+    if(deferred) {
+        pending->hold(lease.value());
+        if(auto st=pool_->attachBatch(lease.value().descriptor(),pending);!st)return std::move(st).error();
+        pendingBatch_=std::move(pending);
+    }
     ++dispatches_;
     std::vector<ResourceLease> published;
     published.push_back(std::move(lease).value());

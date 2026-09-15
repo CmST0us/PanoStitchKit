@@ -40,6 +40,7 @@
 #include "pano/platforms/metal/resource_cache.hpp"
 
 namespace pano::platforms::metal {
+class MetalCommandBatch;
 
 // Metal 的资源域标识。它与 `domains::host` 是两个域，两者之间的每一次搬运
 // 都要经过 `ResourceInterop` 协商并计入预算。
@@ -113,6 +114,9 @@ public:
     // 任意对象发消息，那会绕过这里的代次与在用检查。
     const ObjcRuntime& runtimeForTransfer() const noexcept { return *runtime_; }
 
+    // Weak, generation-checked annotation; never extends the resource lifetime.
+    Status attachBatch(const ResourceDescriptor&, const std::shared_ptr<MetalCommandBatch>&);
+    std::shared_ptr<MetalCommandBatch> batchFor(const ResourceDescriptor&) const;
     void onLeaseReleased(const ResourceDescriptor& descriptor) noexcept override;
     bool alive() const noexcept override;
     void markLost() noexcept;
@@ -139,6 +143,7 @@ private:
         std::uint64_t byteSize = 0;
         Generation generation = 0;
         bool inUse = false;
+        std::weak_ptr<MetalCommandBatch> batch;
     };
 
     Result<ResourceDescriptor> acquireTexture(

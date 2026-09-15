@@ -5,6 +5,7 @@
 # 成为一个可以返回的结果，而不是链接期的失败。
 
 add_library(pano_provider_metal STATIC
+    src/command_batch.cpp
     src/compute_pass.cpp
     src/context.cpp
     src/native_frame.cpp

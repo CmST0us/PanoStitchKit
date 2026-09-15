@@ -13,6 +13,7 @@ public:
       : Studio1211AiCompute(nullptr, platforms::metal::kMetalDomain, false,
                             std::move(statistics), images),
         pool_(std::move(pool)), native_(std::move(images)) {}
+  ~Studio1211MetalAiCompute() override { if(pendingPostprocess_)(void)pendingPostprocess_->finish(); }
   Result<std::vector<ResourceLease>> submit(const ComputeRequest &,
                                             std::span<const ImageSurface>,
                                             std::span<const BufferSurface>,
@@ -35,6 +36,7 @@ private:
   // Per-session only. The isolated prefetch producer may replace its own cache;
   // consumer compose imports independently when it has no matching preparation.
   std::optional<PreparedSource> preparedSource_;
+  std::shared_ptr<platforms::metal::MetalCommandBatch> pendingPostprocess_;
   std::shared_ptr<platforms::metal::MetalResourcePool> pool_;
   std::shared_ptr<MetalAiImages> native_;
 };

@@ -15,6 +15,10 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
       outputs.size() != request.outputCount)
     return makeError(domain::platform, ErrorCode::invalidArgument,
                      "Invalid native ordinary request");
+  if(pendingPostprocess_) {
+    auto status=pendingPostprocess_->finish();pendingPostprocess_.reset();
+    if(!status)return std::move(status).error();
+  }
   std::vector<void *> textures;
   for (const auto &image : images) {
     if (!image.valid() || image.domain() != domain_)
@@ -195,20 +199,29 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
     analysisProfile.finish();
     if (!gains)
       return std::move(gains).error();
-    if (auto st = native_->blendTexture(
-            warped.value().views.upper, warped.value().views.lower, warped.value().bounds,
-            rows.value(), gains.value().parameters,
-            h::CompensationDevice::keepTranslucent, destinations[0]);
-        !st)
+    auto batch=native_->blendTextureBatch(
+        warped.value().views.upper,warped.value().views.lower,warped.value().bounds,
+        rows.value(),gains.value().parameters,h::CompensationDevice::keepTranslucent,destinations[0]);
+    if(!batch)return std::move(batch).error();
+    pendingPostprocess_=std::move(batch).value();
+    pendingPostprocess_->holdOwner(warped.value().views.owner);
+    for(const auto& image:images)pendingPostprocess_->hold(image.lease());
+    if (auto st = tables_->publish(std::move(gains.value().tables)); !st) {
+      (void)pendingPostprocess_->finish();pendingPostprocess_.reset();
       return std::move(st).error();
-    if (auto st = tables_->publish(std::move(gains.value().tables)); !st)
-      return std::move(st).error();
+    }
   }
   std::vector<ResourceLease> result;
   for (auto &output : outputs) {
-    auto lease = std::move(output).publish(immediateCompletion());
-    if (!lease)
+    auto lease = std::move(output).publish(pendingPostprocess_?pendingPostprocess_->completion():immediateCompletion());
+    if (!lease) {
+      if(pendingPostprocess_) { (void)pendingPostprocess_->finish();pendingPostprocess_.reset(); }
       return std::move(lease).error();
+    }
+    if(pendingPostprocess_) {
+      pendingPostprocess_->hold(lease.value());
+      if(auto st=pool_->attachBatch(lease.value().descriptor(),pendingPostprocess_);!st)return std::move(st).error();
+    }
     result.push_back(std::move(lease).value());
   }
   ++dispatches_;

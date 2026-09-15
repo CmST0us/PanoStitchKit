@@ -680,7 +680,7 @@ MetalCompensation::correct(host::ImageSpan first, host::ImageSpan second,
 
 Result<host::ImageBuffer> MetalCompensation::blendImpl(host::ImageSpan a, host::ImageSpan b,
     const host::WarpedMaskBoundaries& bounds, const std::vector<std::int32_t>& seam,
-    const host::AiCompensation& gains, host::CompensationDevice device, const BlendedConsumer& consume) {
+    const host::AiCompensation& gains, host::CompensationDevice device, const BlendedConsumer& consume, void* commandBuffer) {
     if(auto status=validate(a,b);!status)return std::move(status).error();
     const auto w=a.descriptor.width,h=a.descriptor.height;
     // Unusual/invalid requests go through the reference validator without submitting GPU work.
@@ -724,10 +724,10 @@ Result<host::ImageBuffer> MetalCompensation::blendImpl(host::ImageSpan a, host::
         auto value=state_->cache->buffer("blend.params"+std::to_string(i),sizes[i]);if(!value)return std::move(value).error();
         std::memcpy(value.value().contents,data[i],sizes[i]);buffers[i+3]=value.value().buffer;
     }
-    void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+    void* command=commandBuffer?commandBuffer:ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
     if(auto s=state_->dispatch(command,"compensatedBlend",p,buffers,h);!s)return std::move(s).error();
     if(consume){if(auto st=consume(ctx,command,out.value().buffer);!st)return std::move(st).error();}
-    if(auto s=metal::commitAndWait(ctx.runtime(),command,"ordinary Metal compensated blend");!s)return std::move(s).error();
+    if(!commandBuffer)if(auto s=metal::commitAndWait(ctx.runtime(),command,"ordinary Metal compensated blend");!s)return std::move(s).error();
     if(consume)return host::ImageBuffer{};
     auto result=host::ImageBuffer::allocate(a.descriptor);if(!result)return std::move(result).error();
     std::memcpy(result.value().pixels.data(),out.value().contents,std::size_t(w)*h*4);return result;
@@ -739,9 +739,9 @@ Result<host::ImageBuffer> MetalCompensation::blend(host::ImageSpan a,host::Image
 }
 Status MetalCompensation::blendAndConsume(host::ImageSpan a,host::ImageSpan b,
     const host::WarpedMaskBoundaries& bounds,const std::vector<int32_t>& seam,
-    const host::AiCompensation& gains,host::CompensationDevice device,const BlendedConsumer& consume) {
+    const host::AiCompensation& gains,host::CompensationDevice device,const BlendedConsumer& consume, void* commandBuffer) {
     if(!consume)return makeError(domain::platform,ErrorCode::invalidArgument,"Missing native blend consumer");
-    auto result=blendImpl(a,b,bounds,seam,gains,device,consume);
+    auto result=blendImpl(a,b,bounds,seam,gains,device,consume,commandBuffer);
     if(!result)return std::move(result).error();return success();
 }
 Result<host::HistogramStatistics> MetalCompensation::histogram(host::ImageSpan a, host::ImageSpan b,

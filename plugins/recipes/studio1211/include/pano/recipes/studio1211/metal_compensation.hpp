@@ -36,10 +36,12 @@ class MetalCompensation final : public AiCompensationStatistics,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
         const platforms::host::AiCompensation&, platforms::host::CompensationDevice);
     using BlendedConsumer = std::function<Status(platforms::metal::MetalContext&, void*, void*)>;
+    // With an external command, the caller owns submission and must retain the
+    // source storage and this instance, without reusing its scratch until done.
     Status blendAndConsume(platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
         const platforms::host::AiCompensation&, platforms::host::CompensationDevice,
-        const BlendedConsumer&);
+        const BlendedConsumer&, void* commandBuffer = nullptr);
     Status correctInto(platforms::host::ImageSpan, platforms::host::ImageSpan,
                        const platforms::host::AiCompensation&,
                        const std::array<std::span<std::uint8_t>, 2>& destinations,
@@ -63,7 +65,7 @@ class MetalCompensation final : public AiCompensationStatistics,
         platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
         const platforms::host::AiCompensation&, platforms::host::CompensationDevice,
-        const BlendedConsumer&);
+        const BlendedConsumer&, void* commandBuffer = nullptr);
     Status correctImpl(platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::AiCompensation&,
         const std::array<std::span<std::uint8_t>, 2>&,

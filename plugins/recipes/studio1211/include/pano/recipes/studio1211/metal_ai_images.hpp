@@ -1,4 +1,5 @@
 #pragma once
+#include "pano/platforms/metal/command_batch.hpp"
 #include "pano/recipes/studio1211/ai_images.hpp"
 namespace pano::recipes::studio1211 {
 // Native textures and shared buffers remain on the GPU. Only reduced masks,
@@ -8,6 +9,10 @@ struct NativePreparation { AiWarpedViews views; NativeSeamInspection inspection;
 struct NativeWarp { AiWarpedViews views; platforms::host::WarpedMaskBoundaries bounds; };
 class MetalAiImages : public AiImageProcessing {
 public:
+  virtual Result<std::shared_ptr<platforms::metal::MetalCommandBatch>> blendTextureBatch(
+      platforms::host::ImageSpan, platforms::host::ImageSpan,
+      const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,
+      const platforms::host::AiCompensation&, platforms::host::CompensationDevice, void*) = 0;
   // One completed command: import source textures, model pyramid and seam inspection.
   // Returned views retain the resident storage until compose releases them.
   virtual Result<NativePreparation> prepareNative(

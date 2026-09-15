@@ -345,7 +345,7 @@ Status encodeCylinderInto(MetalContext& context,
                           const CylinderOptions& options,
                           const CylinderCompensationScalars& scalars,
                           std::size_t outputWidth, std::size_t outputHeight,
-                          std::size_t indexCount) {
+                          std::size_t indexCount, void* commandBuffer) {
     if (Status ok = resources.validate(); !ok) return ok;
     if (Status ok = options.validate(); !ok) return ok;
     if (outputWidth == 0 || outputHeight == 0) {
@@ -368,7 +368,7 @@ Status encodeCylinderInto(MetalContext& context,
     auto pass = makeColorRenderPass(runtime, attachments);
     if (!pass) return std::move(pass).error();
 
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    void* command = commandBuffer ? commandBuffer : runtime.send<void*>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::internalError,
                          "无法创建 command buffer");
@@ -421,7 +421,7 @@ Status encodeCylinderInto(MetalContext& context,
         resources.indices, std::size_t(0));
     runtime.send<void>(encoder, "endEncoding");
 
-    return commitAndWait(runtime, command, "Metal CPST Cylinder");
+    return commandBuffer ? success() : commitAndWait(runtime, command, "Metal CPST Cylinder");
 }
 
 Result<void*> encodeCylinder(MetalContext& context, MetalResourceCache& cache,
@@ -648,7 +648,7 @@ Status CylinderResources::validate() const {
 Status encodeCylinderInto(MetalContext&, const CylinderResources&,
                           const CylinderOptions&,
                           const CylinderCompensationScalars&, std::size_t,
-                          std::size_t, std::size_t) {
+                          std::size_t, std::size_t, void*) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");
 }

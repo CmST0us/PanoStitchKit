@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "pano/contracts/completion.hpp"
+#include "pano/platforms/metal/command_batch.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/platforms/metal/resource_access.hpp"
@@ -56,6 +57,45 @@ void testPoolNeedsAReadyContext() {
     if (!pool) {
         check(pool.error().code() == ErrorCode::notReady, "理由是尚未就绪");
     }
+}
+
+void testCommandBatch(MetalContext& context) {
+    auto pool=MetalResourcePool::create(context).value();
+    auto batch=MetalCommandBatch::create(context).value();
+    auto writable=pool->acquireImage(bgra8(64,64)).value();
+    auto resource=writable.descriptor();
+    auto lease=std::move(writable).publish(batch->completion()).value();
+    batch->hold(lease);
+    check(bool(pool->attachBatch(resource,batch)),"attach batch to live resource");
+    check(pool->batchFor(resource)==batch,"find pending batch");
+    auto stale=resource;++stale.generation;
+    check(!pool->batchFor(stale),"batch lookup rejects stale generation");
+    check(!pool->attachBatch(stale,batch),"batch attachment rejects stale generation");
+    lease={};
+    check(pool->liveAllocationCount()==1,"batch retains unpublished work resources");
+    auto completion=batch->completion();
+    check(bool(completion.wait()),"ordinary consumer flushes batch");
+    check(pool->liveAllocationCount()==0,"completed batch releases leases");
+    check(!pool->batchFor(resource),"released allocation loses batch association");
+    bool encoded=false;
+    auto late=batch->append([&](void*) {encoded=true;return success();});
+    check(late && !late.value() && !encoded,"completed batch refuses append without executing it");
+    auto failed=MetalCommandBatch::create(context).value();
+    auto failedCompletion=failed->completion();
+    auto error=failed->append([](void*) -> Status {
+        return makeError(domain::platform,ErrorCode::invalidArgument,"injected encode failure");
+    });
+    check(!error && !failedCompletion.wait(),"encode failure settles completion");
+    auto bounded=MetalCommandBatch::create(context).value();
+    for(unsigned i=0;i<4;++i) {
+        auto added=bounded->append([](void*) {return success();});
+        check(added && added.value(),"bounded chain accepts four stages");
+    }
+    auto fifth=bounded->append([](void*) {return success();});
+    check(fifth && !fifth.value() && bounded->completion().ready(),"fifth stage flushes instead of growing chain");
+    auto last=MetalCommandBatch::create(context).value();
+    auto lastCompletion=last->completion();last.reset();
+    check(bool(lastCompletion.wait()),"last producer drains abandoned batch");
 }
 
 void testLeaseLifecycle(MetalContext& context) {
@@ -451,6 +491,7 @@ int main() {
         return failures == 0 ? 77 : 1;
     }
 
+    testCommandBatch(context);
     testLeaseLifecycle(context);
     testTexturesAreNotMappableButBuffersAre(context);
     testExplicitTransferRoundTrip(context);

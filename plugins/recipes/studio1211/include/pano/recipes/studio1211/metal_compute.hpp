@@ -35,6 +35,7 @@
 
 #include "pano/contracts/media.hpp"
 #include "pano/platforms/metal/context.hpp"
+#include "pano/platforms/metal/command_batch.hpp"
 #include "pano/platforms/metal/resource_cache.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
@@ -99,8 +100,7 @@ private:
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs);
 
-    struct PendingRotation;
-    std::shared_ptr<PendingRotation> pendingRotation_;
+    std::shared_ptr<platforms::metal::MetalCommandBatch> pendingBatch_;
     bool batchCommands_ = true;
     std::size_t fusedSubmissions_ = 0;
     platforms::metal::MetalContext* context_;

@@ -98,12 +98,13 @@ struct CylinderCompensationScalars {
 //
 // `encodeCylinder` 是它的便利包装：从缓存取/上传出同一组资源再调这里。
 // 两条路走的是**同一段编码逻辑**，所以不会分叉。
+// An external command is encoded only; its owner retains resources and submits it.
 Status encodeCylinderInto(MetalContext& context,
                           const CylinderResources& resources,
                           const CylinderOptions& options,
                           const CylinderCompensationScalars& scalars,
                           std::size_t outputWidth, std::size_t outputHeight,
-                          std::size_t indexCount);
+                          std::size_t indexCount, void* commandBuffer = nullptr);
 
 // 光栅化到缓存里的 RGBA16Float 纹理，返回它。调用方负责读回。
 //

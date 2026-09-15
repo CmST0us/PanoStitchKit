@@ -461,11 +461,27 @@ public:
                 result.value().pixels.size());
     return result;
   }
+  Result<std::shared_ptr<m::MetalCommandBatch>> blendTextureBatch(h::ImageSpan a,h::ImageSpan b,
+      const h::WarpedMaskBoundaries& bounds,const std::vector<int32_t>& seam,
+      const h::AiCompensation& gains,h::CompensationDevice device,void* texture) override {
+    auto batch=m::MetalCommandBatch::create(ctx);if(!batch)return std::move(batch).error();
+    batch.value()->holdOwner(shared_from_this());
+    auto encoded=batch.value()->append([&](void* command) {
+      return blendTextureImpl(a,b,bounds,seam,gains,device,texture,command);
+    });
+    if(!encoded)return std::move(encoded).error();
+    return std::move(batch).value();
+  }
   Status blendTexture(h::ImageSpan a, h::ImageSpan b,
                       const h::WarpedMaskBoundaries &bounds,
                       const std::vector<int32_t> &seam,
                       const h::AiCompensation &gains,
                       h::CompensationDevice device, void *texture) override {
+    return blendTextureImpl(a,b,bounds,seam,gains,device,texture,nullptr);
+  }
+  Status blendTextureImpl(h::ImageSpan a,h::ImageSpan b,
+      const h::WarpedMaskBoundaries& bounds,const std::vector<int32_t>& seam,
+      const h::AiCompensation& gains,h::CompensationDevice device,void* texture,void* commandBuffer) {
     if (!texture || a.descriptor.channels != ChannelOrder::rgba ||
         b.descriptor.channels != ChannelOrder::rgba)
       return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -480,7 +496,7 @@ public:
           void *buffers[] = {buffer};
           void *textures[] = {texture};
           return dispatch(cmd, "exportTexture", p, buffers, textures);
-        });
+        }, commandBuffer);
   }
   Status initialize(bool strict = false) {
     requireSharedInputs = strict;
