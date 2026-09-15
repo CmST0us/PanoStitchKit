@@ -1,5 +1,6 @@
 #include "pano/recipes/studio1211/gles_compensation_statistics.hpp"
 
+#include "pano/core/profile.hpp"
 #include <cstring>
 #include <string>
 #include <utility>
@@ -21,10 +22,28 @@ public:
         : context_(&context), cache_(context.api()) {}
 
     Result<platforms::host::CompensationPreparedImages> prepare(
+        const platforms::host::ImageSpan& first, const platforms::host::ImageSpan& second,
+        std::uint32_t top, std::uint32_t roi, std::uint32_t width, std::uint32_t height) override {
+        return prepareImpl(first, second, top, roi, width, height, true);
+    }
+
+    Result<AiCompensationPreparedViews> prepareViews(
+        platforms::host::ImageSpan first, platforms::host::ImageSpan second,
+        std::uint32_t top, std::uint32_t roi, std::uint32_t width, std::uint32_t height) override {
+        // Analysis consumes only blurred statistics. The unblurred crop remains
+        // a GPU intermediate; materialize it only for the diagnostic prepare API.
+        auto prepared = prepareImpl(first, second, top, roi, width, height, false);
+        if (!prepared) return prepared.error();
+        auto owner = std::make_shared<platforms::host::CompensationPreparedImages>(std::move(prepared).value());
+        return AiCompensationPreparedViews{{owner->statistics[0].span(), owner->statistics[1].span()}, owner};
+    }
+
+private:
+    Result<platforms::host::CompensationPreparedImages> prepareImpl(
         const platforms::host::ImageSpan& first,
         const platforms::host::ImageSpan& second, std::uint32_t top,
         std::uint32_t roiHeight, std::uint32_t width,
-        std::uint32_t height) override {
+        std::uint32_t height, bool materializeCrops) {
         if (Status ok = first.validate(); !ok) return std::move(ok).error();
         if (Status ok = second.validate(); !ok) return std::move(ok).error();
         const ImageDescriptor& a = first.descriptor;
@@ -47,20 +66,25 @@ public:
         }
         if (Status ok = context_->makeCurrent(); !ok) return std::move(ok).error();
 
+        ProfileScope prepareProfile{"compensation.gles.prepare"};
         platforms::host::CompensationPreparedImages result;
         ImageDescriptor target = a;
         target.width = width;
         target.height = height;
         target.validRegion = Rect{};
         const platforms::host::ImageSpan inputs[] = {first, second};
+        std::array<GlUint, 2> crops{}, blurs{};
         for (unsigned eye = 0; eye < 2U; ++eye) {
             const std::string prefix =
                 "studio1211.compensation." + std::to_string(eye);
             // **倒着上传**：旧实现那条的源是倒置的 warp 纹理，裁剪按
             // `sourceFlipped=true` 采。见头文件——这里翻与不翻不是逐位等价的。
+            ProfileScope uploadProfile{"compensation.gles.upload"};
             auto source = uploadFlipped(prefix + ".input", inputs[eye]);
             if (!source) return std::move(source).error();
 
+            uploadProfile.finish();
+            ProfileScope dispatchProfile{"compensation.gles.dispatch"};
             platforms::gles::kernels::ResampleOptions crop;
             crop.filter = platforms::gles::kernels::ResampleFilter::linearHalf;
             crop.sampling = platforms::gles::kernels::ResampleSampling::native;
@@ -84,14 +108,24 @@ public:
                 prefix + ".blur");
             if (!blurred) return std::move(blurred).error();
 
-            auto croppedImage = readBack(prefix + ".crop.readback",
-                                        cropped.value(), target);
-            if (!croppedImage) return std::move(croppedImage).error();
-            auto blurredImage = readBack(prefix + ".blur.readback",
-                                        blurred.value(), target);
-            if (!blurredImage) return std::move(blurredImage).error();
-            result.cropped[eye] = std::move(croppedImage).value();
-            result.statistics[eye] = std::move(blurredImage).value();
+            dispatchProfile.finish();
+            crops[eye] = cropped.value();
+            blurs[eye] = blurred.value();
+        }
+        // Submit both eyes before the first blocking readback, so the CPU does
+        // not drain the GPU queue between the two independent preparations.
+        for (unsigned eye = 0; eye < 2U; ++eye) {
+            const std::string prefix = "studio1211.compensation." + std::to_string(eye);
+            if (materializeCrops) {
+                ProfileScope cropReadProfile{"compensation.gles.read_crop"};
+                auto cropped = readBack(prefix + ".crop.readback", crops[eye], target);
+                if (!cropped) return cropped.error();
+                result.cropped[eye] = std::move(cropped).value();
+            }
+            ProfileScope blurReadProfile{"compensation.gles.read_blur"};
+            auto blurred = readBack(prefix + ".blur.readback", blurs[eye], target);
+            if (!blurred) return blurred.error();
+            result.statistics[eye] = std::move(blurred).value();
         }
         return result;
     }
