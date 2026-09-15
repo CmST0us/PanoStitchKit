@@ -124,3 +124,12 @@ if(APPLE AND PANOSTITCHKIT_BUILD_TESTS)
     add_test(NAME assembly.metal_post_fusion COMMAND pano_test_metal_post_fusion)
     set_tests_properties(assembly.metal_post_fusion PROPERTIES TIMEOUT 120 LABELS "modules;assembly")
 endif()
+
+# Diagnostic only: never installed or run automatically by CTest. Apple APIs
+# remain behind the existing native provider/bridge; OSV needs FFmpeg demuxing.
+if(APPLE AND PANOSTITCHKIT_BUILD_TESTS AND PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX)
+    add_executable(pano-bench-apple-codec tools/apple_codec_benchmark.cpp)
+    target_include_directories(pano-bench-apple-codec PRIVATE src)
+    target_link_libraries(pano-bench-apple-codec PRIVATE Pano::Assembly)
+    set_target_properties(pano-bench-apple-codec PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/tools")
+endif()
