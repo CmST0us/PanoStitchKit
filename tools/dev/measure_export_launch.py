@@ -3,7 +3,8 @@
 
 Example: python3 tools/dev/measure_export_launch.py --log /tmp/run.log
   --output /tmp/run.json -- build/macos-dev/bin/pano-export ...
-This enables PANO_TIMELINE. It does not validate or delete the exported video.
+This enables PANO_TIMELINE unless --no-timeline is set for production timing.
+It does not validate or delete the exported video.
 """
 import argparse
 import json
@@ -19,6 +20,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--log', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--no-timeline', action='store_true',
+                        help='Measure production timing without C++ timeline events')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
@@ -29,7 +32,10 @@ def main():
     if args.log.resolve() == args.output.resolve():
         parser.error('Log and summary paths must differ')
     env = os.environ.copy()
-    env['PANO_TIMELINE'] = '1'
+    if args.no_timeline:
+        env.pop('PANO_TIMELINE', None)
+    else:
+        env['PANO_TIMELINE'] = '1'
     env.pop('PANO_PROFILE', None)
     # macOS libc++ steady_clock uses CLOCK_MONOTONIC_RAW. Python monotonic()
     # uses a different clock here; mixing them can produce false launch delays.
@@ -56,7 +62,8 @@ def main():
                 progress[match[1]] = arrived - start
         returncode = process.wait()
         total = clock() - start
-    result = {'command': command, 'returncode': returncode, 'total_seconds': total,
+    result = {'command': command, 'timeline_enabled': not args.no_timeline,
+              'returncode': returncode, 'total_seconds': total,
               'markers': markers, 'progress_arrival_seconds': progress}
     entry = markers.get('export.lifecycle.B')
     end = markers.get('export.lifecycle.E')
