@@ -87,6 +87,7 @@ Result<DomainTransfer*> StageExecutor::transfer() {
             if (stage.inputDevice) {
                 if (Status ok = transfer_->mapDomain(stage.consumingDomain(), stage.consumingDevice()); !ok)
                     return std::move(ok).error();
+                mapped.push_back(stage.consumingDomain());
             }
         }
     }

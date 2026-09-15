@@ -327,11 +327,10 @@ int main() {
                   std::string(haveGpu ? "GPU" : "主机") + "域上传了七张表");
         }
 
-        // 反向：没登记映射口的设备如实失败。DMA-BUF 那台设备在目录里但没有登记
-        // 资源服务，所以它正好是这条的样本——**不能**悄悄退回主机域。
+        // The bus now has an allocator/access service for native RGA output.
         if (assembled.dmaBufDevice()) {
-            auto refused = assembled.uploaderFor(*assembled.dmaBufDevice());
-            check(!refused, "没登记资源服务的设备建不出 uploader");
+            auto native = assembled.uploaderFor(*assembled.dmaBufDevice());
+            check(bool(native), "DMA-BUF device exposes its own resource service");
         }
         auto bogus = assembled.uploaderFor(BackendDeviceID{99});
         check(!bogus, "不存在的设备号建不出 uploader");

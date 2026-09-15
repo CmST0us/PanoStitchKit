@@ -15,6 +15,7 @@ add_library(pano_provider_gles STATIC
     src/dmabuf_import.cpp
     src/external_sampling.cpp
     src/gl_api.cpp
+    src/kernels/rgba8.cpp
     src/kernels/ai_resample.cpp
     src/kernels/cylinder.cpp
     src/kernels/global_rotation.cpp

@@ -1,3 +1,5 @@
+#include "pano/interop/dmabuf/device_services.hpp"
+#include "pano/interop/dmabuf/resource_access.hpp"
 #include "pano/assembly/machine.hpp"
 
 #include <sstream>
@@ -110,6 +112,8 @@ Machine::GpuHandles* Machine::gpu() noexcept {
 const Machine::GpuHandles* Machine::gpu() const noexcept {
     return state_->gpuHandles.get();
 }
+const std::shared_ptr<interop::dmabuf::DmaBufResourcePool>& Machine::dmaBufPool() const noexcept { return state_->dmaBufPool; }
+
 const std::shared_ptr<interop::dmabuf::ImageSource>& Machine::dmaBufSource()
     const noexcept {
     return state_->dmaBufSource;
@@ -298,6 +302,9 @@ Result<std::unique_ptr<Machine>> Machine::probe(MachineOptions options) {
             bus.domains = {interop::dmabuf::kDmaBufDomain};
             if (Status added = state->catalog.add(bus); added) {
                 state->dmaBuf = kDmaBufDevice;
+                (void)state->services.add(kDmaBufDevice,
+                    std::make_shared<interop::dmabuf::DmaBufDeviceServices>(state->dmaBufPool),
+                    std::make_shared<interop::dmabuf::DmaBufResourceAccess>(state->dmaBufPool, state->hostAccess));
             }
             (void)state->negotiator.add(
                 std::make_shared<interop::dmabuf::DmaBufDomainInterop>());

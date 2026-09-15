@@ -1,4 +1,5 @@
 #pragma once
+#include "pano/interop/dmabuf/resource_pool.hpp"
 
 // 组合根：把这台机器上**真的有**的后端装成一套可用的 `Context`。
 //
@@ -94,6 +95,7 @@ public:
     // 供配方层登记自己的 provider 用。没有对应后端时为空。
     const std::shared_ptr<ResourceAccess>& hostAccess() const noexcept;
     // DMA-BUF 那两样。配方层的 GLES 适配要 `ImageSource` 才收得下解码器的帧。
+    const std::shared_ptr<interop::dmabuf::DmaBufResourcePool>& dmaBufPool() const noexcept;
     const std::shared_ptr<interop::dmabuf::ImageSource>& dmaBufSource()
         const noexcept;
 

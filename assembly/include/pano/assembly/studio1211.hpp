@@ -75,3 +75,8 @@ struct Studio1211Assets {
 Status registerStudio1211(Machine& machine, const Studio1211Assets& assets);
 
 }  // namespace pano::assembly
+
+namespace pano::assembly {
+// Select the native GPU/RGA/MPP output path when the machine supports it.
+Status enableStudio1211RgaOutput(Machine& machine, StageGraph& graph);
+}

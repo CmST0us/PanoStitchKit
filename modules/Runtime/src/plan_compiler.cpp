@@ -284,7 +284,7 @@ Result<ExecutionPlan> PlanCompiler::compile(const StageGraph& graph,
                              failure_.summary)
                 .at(to.stage)
                 .with("sourceDomain", std::string{from.domain.name()})
-                .with("targetDomain", std::string{to.domain.name()})
+                .with("targetDomain", std::string{to.consumingDomain().name()})
                 .with("reason", edge.value().reason);
         }
         // **一条边上搬的是上一步的全部输出，不是一张。** 协商只问"这种面能不能

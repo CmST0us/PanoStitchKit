@@ -9,6 +9,7 @@ add_library(pano_assembly STATIC
     src/studio1211_bindings.cpp
     src/studio1211_geometry.cpp
     src/machine.cpp
+    src/rga_output.cpp
     src/studio1211.cpp
 )
 add_library(Pano::Assembly ALIAS pano_assembly)
@@ -136,4 +137,14 @@ if(APPLE AND PANOSTITCHKIT_BUILD_TESTS AND PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX)
     target_include_directories(pano-bench-apple-codec PRIVATE src)
     target_link_libraries(pano-bench-apple-codec PRIVATE Pano::Assembly)
     set_target_properties(pano-bench-apple-codec PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/tools")
+endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_rga_output tests/test_rga_output.cpp)
+    target_link_libraries(pano_test_rga_output PRIVATE Pano::Assembly)
+    set_target_properties(pano_test_rga_output PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.rga_output COMMAND pano_test_rga_output)
+    set_tests_properties(assembly.rga_output PROPERTIES
+        TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "modules;assembly")
 endif()

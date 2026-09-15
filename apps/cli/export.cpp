@@ -666,6 +666,8 @@ Status run(const Options& options) {
         : recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
+    if (Status ok = enableStudio1211RgaOutput(machine, graph.value()); !ok) return ok;
+
     const dji::PanoramaCalibration& calibration = *metadata.value().calibration;
     auto rig = CameraRig::make(
         {makeCamera(kMaster, configuration.inputWidth, calibration.master, 0.0),
