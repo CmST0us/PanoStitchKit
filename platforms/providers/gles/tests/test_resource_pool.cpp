@@ -7,7 +7,7 @@
 //   | 缓冲可映射 | 是 | 是 | **否** |
 //
 // GL 对象是句柄不是地址：纹理只能 `glReadPixels` / `glTexSubImage2D`，而这个
-// provider 的入口表里没有 `glMapBufferRange`。所以四个映射入口全部如实拒绝，
+// 资源租约没有主机映射契约，所以四个映射入口全部如实拒绝，
 // 读写一律走显式传输。`interop.hpp` 把图像与缓冲的可映射性分开声明，理由正是
 // 上面这三列都真实存在——合并成一个 bool 的话中间那一列没法表达。
 //
@@ -108,7 +108,7 @@ void testLeaseLifecycle(const GlApi& api) {
     if (bufferLease) {
         check(!contains(bufferLease.value().descriptor().access,
                         Access::hostMappable),
-              "缓冲也没有声明 hostMappable（没有 glMapBufferRange）");
+              "缓冲租约没有声明 hostMappable");
         check(gles->bufferFor(bufferLease.value().descriptor()).hasValue(),
               "拿得到缓冲句柄");
         check(!gles->textureFor(bufferLease.value().descriptor()),

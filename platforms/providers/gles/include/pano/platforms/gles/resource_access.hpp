@@ -2,9 +2,8 @@
 
 // GLES 域的 `ResourceAccess`。
 //
-// **四个映射入口全部如实拒绝。** GL 对象是句柄不是地址：纹理只能
-// `glReadPixels` / `glTexSubImage2D`，而这个 provider 的入口表里没有
-// `glMapBufferRange`，所以缓冲也只能 `glBufferData`。读写一律走显式传输。
+// 四个资源映射入口均拒绝。GL 对象受当前上下文约束，资源访问走显式传输。
+// 私有统计缓冲使用 glMapBufferRange 回读不等于资源租约可以跨线程映射。
 //
 // 这是三个域里唯一一个连缓冲都不可映射的。`interop.hpp` 把图像与缓冲的可映射性
 // 分开声明，理由正是这三种组合都真实存在：

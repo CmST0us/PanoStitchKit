@@ -9,7 +9,7 @@ namespace {
 // GL 纹理可以是渲染目标，但**不可 host 映射**——见头文件那张表。
 constexpr Access kTextureAccess = Access::deviceRead | Access::deviceWrite |
     Access::renderTarget | Access::deviceCopySource | Access::deviceCopyTarget;
-// 缓冲同样不可映射：这个 provider 的入口表里没有 glMapBufferRange。
+// 缓冲租约同样不开放主机映射；私有统计缓冲另走显式回读。
 constexpr Access kBufferAccess = Access::deviceRead | Access::deviceWrite |
     Access::deviceCopySource | Access::deviceCopyTarget;
 

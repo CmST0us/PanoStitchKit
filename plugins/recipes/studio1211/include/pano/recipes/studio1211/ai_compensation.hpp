@@ -90,6 +90,9 @@ struct AiCompensationPreparedViews {
     std::array<platforms::host::ImageSpan, 2> statistics;
     std::shared_ptr<void> owner;
 };
+// A resident prepareAnalysis may populate only statistics descriptors and owner.
+// In that case collected.collectColor supplies pixel work; data remains null.
+// prepare/prepareViews continue to return materialized, readable host views.
 struct AiCompensationAnalysisInputs {
     AiCompensationPreparedViews prepared;
     CompensationCollectedStatistics collected;

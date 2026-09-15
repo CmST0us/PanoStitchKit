@@ -110,7 +110,9 @@ Result<CompensationAnalyzedImages> analyzeCompensationImages(
     geometry.columnBlocks = boundary.value().blocks.columnBlocks;
     geometry.blockTrusted = trusted.value();
 
-    auto color = collector->color(first, second, collected?collected->comparison():statistics.comparison.span(), geometry);
+    auto color = collected && collected->collectColor
+        ? collected->collectColor(geometry)
+        : collector->color(first, second, collected?collected->comparison():statistics.comparison.span(), geometry);
     if (!color) return std::move(color).error();
     CompensationColorStatistics colorStatistics;
     colorStatistics.counts = std::move(color.value().counts);

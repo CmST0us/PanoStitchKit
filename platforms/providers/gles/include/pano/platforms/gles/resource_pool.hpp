@@ -8,9 +8,9 @@
 //
 // ## 这个域里**什么都不可映射**
 //
-// GL 对象是句柄，不是地址。纹理只能 `glReadPixels` / `glTexSubImage2D`，缓冲在
-// 这个 provider 的入口表里只有 `glBufferData`——**没有** `glMapBufferRange`。
-// 所以图像与缓冲都不声明 `hostMappable`，读写一律走显式传输。
+// GL 对象是句柄，不是地址。资源租约不声明 hostMappable，读写走显式传输。
+// 内部统计缓冲可在上下文线程用 glMapBufferRange 做显式回读；这不提供
+// 任意线程可持有的 ResourceAccess 映射，也不改变资源域的映射契约。
 //
 // 三个资源域到这里凑齐了三种答案：
 //

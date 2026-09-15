@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <memory>
 #include "pano/platforms/host/color_statistics.hpp"
 #include "pano/platforms/host/edge_light.hpp"
@@ -7,6 +8,9 @@ namespace pano::recipes::studio1211 {
 // One immutable frame of reductions. A backend may lend its comparison mask;
 // ownership and the mask travel together, never as an unpinned native handle.
 struct CompensationCollectedStatistics {
+    // Resident backends defer color collection until CPU boundary solving supplies
+    // geometry. The callback owns its GPU inputs; no fake host pixel view is needed.
+    std::function<Result<platforms::host::ColorStatistics>(const platforms::host::ColorColumnGeometry&)> collectColor;
     platforms::host::HistogramStatistics histogram;
     platforms::host::EdgeFrameInput edge;
     platforms::host::ImageSpan comparisonView;

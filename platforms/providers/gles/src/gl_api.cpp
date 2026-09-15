@@ -139,6 +139,8 @@ Status GlApi::load() {
     PANO_GL(glBindBuffer);
     PANO_GL(glBindBufferBase);
     PANO_GL(glBufferData);
+    PANO_GL(glMapBufferRange);
+    PANO_GL(glUnmapBuffer);
     PANO_GL(glBufferSubData);
     PANO_GL(glActiveTexture);
     PANO_GL(glBindImageTexture);

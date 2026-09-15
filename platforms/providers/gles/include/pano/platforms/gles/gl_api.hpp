@@ -101,6 +101,8 @@ public:
     void (*glGenBuffers)(GlSizei, GlUint*) = nullptr;
     void (*glDeleteBuffers)(GlSizei, const GlUint*) = nullptr;
     void (*glBindBuffer)(GlEnum, GlUint) = nullptr;
+    void* (*glMapBufferRange)(GlEnum, GlIntptr, GlSizeiptr, GlBitfield) = nullptr;
+    GlBoolean (*glUnmapBuffer)(GlEnum) = nullptr;
     void (*glBindBufferBase)(GlEnum, GlUint, GlUint) = nullptr;
     void (*glBufferData)(GlEnum, GlSizeiptr, const void*, GlEnum) = nullptr;
     void (*glBufferSubData)(GlEnum, GlIntptr, GlSizeiptr, const void*) = nullptr;
