@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/compensation_histogram.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@ Result<CompensationHistogramSummary> reduceHistogram(const CompensationHistogram
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.reduceHistogram"};
  const auto w=in.validLeft.size();
  if(!w||w>16384||in.validRight.size()!=w||in.matches.size()!=w||in.gray.size()!=w*4||in.histogram.size()!=w*48)
   return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid partial histogram dimensions");
@@ -123,6 +125,7 @@ Result<CompensationAreas> evaluateAreas(std::size_t height,
 Result<CompensationBoundary> searchBoundary(const CompensationHistogramSummary& summary,
  const CompensationHistogram& partial,std::size_t height,std::size_t blockWidth,
  const std::vector<std::int32_t>& centers,float alpha){
+    ProfileScope profile{"cpu.searchBoundary"};
  const auto w=summary.gray[0].size();
  if(w!=partial.validLeft.size())return makeError(domain::contracts, ErrorCode::invalidArgument, "Boundary curve and count widths differ");
  auto geometry=adjustBlocks(w,blockWidth,centers,{});if(!geometry)return std::move(geometry).error();
@@ -152,6 +155,7 @@ Result<CompensationGrayStatistics> calculateGrayStatistics(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.calculateGrayStatistics"};
  const auto w=summary.gray[0].size(),n=blocks.ends.size();
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation gray statistics inputs");};
  if(!w||w>16384||!n||n>64||!blockWidth||blockWidth>w||n>w/blockWidth||

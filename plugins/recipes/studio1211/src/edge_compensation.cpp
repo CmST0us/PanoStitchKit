@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/edge_compensation.hpp"
 
 #include <algorithm>
@@ -24,6 +25,7 @@ Result<EdgeCompensationColumns> extendEdgeGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.extendEdgeGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid edge compensation blocks or dimensions");};
  const std::size_t n=b.ends.size();
  if(!n||n>64||!dspWidth||dspWidth>16384||!width||width>16384||!std::isfinite(extent)||
@@ -107,6 +109,7 @@ Result<std::array<std::vector<float>,6>> smoothEdgeBlocks(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.smoothEdgeBlocks"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid 64-block edge spatial inputs");};
  if(!validEdgeBlockGains(gains)||stats.groups.size()!=64||!std::isfinite(yStrength)||!std::isfinite(chromaStrength)||
     yStrength<0||yStrength>1||chromaStrength<0||chromaStrength>1)return invalid();
@@ -189,6 +192,7 @@ Result<EdgeCompensationTemporalGains> smoothEdgeTemporalGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.smoothEdgeTemporalGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid edge temporal inputs");};
  if(!validEdgeBlockGains(b.gains))return invalid();
  EdgeCompensationTemporalGains out{b.gains,history};if(options.firstFrame)return out;
@@ -223,6 +227,7 @@ Result<std::array<std::vector<float>,6>> interpolateEdgeGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.interpolateEdgeGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid edge interpolation inputs");};
  if(!validEdgeBlockGains(b.gains)||b.classes.size()!=64||previous.size()!=64||centers.size()!=64||!width||width>16384)return invalid();
  for(unsigned i=0;i<64;++i)if(b.classes[i]<0||b.classes[i]>4||previous[i]<0||previous[i]>4||centers[i]<0||std::size_t(centers[i])>=width)return invalid();
@@ -248,6 +253,7 @@ Result<EdgeCompensationPostprocessed> postprocessEdgeGains(
  const EdgeCompensationHistory& history,const std::vector<std::int32_t>& centers,
  const std::vector<float>& peak,std::size_t dspWidth,std::size_t renderWidth,float extent,
  EdgeCompensationTemporalOptions options){
+    ProfileScope profile{"cpu.postprocessEdgeGains"};
  EdgeCompensationPostprocessed out{b,history,{}};
  auto interpolate=interpolateEdgeGains(b,stats,history.classes,centers,dspWidth);if(!interpolate)return std::move(interpolate).error();out.blocks.gains=std::move(interpolate.value());
  auto outliers=removeEdgeOutliers(out.blocks);if(!outliers)return std::move(outliers).error();out.blocks.gains=std::move(outliers.value());
@@ -331,6 +337,7 @@ Result<EdgeSearchedBoundary> searchEdgeBoundary(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.searchEdgeBoundary"};
  const std::size_t width=curves[0].size();
  if(!width||width>16384||!bw||bw>width/63||!std::isfinite(alpha)||alpha<0||alpha>1)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge boundary curves");
  for(const auto& c:curves){if(c.size()!=width)return makeError(domain::contracts, ErrorCode::invalidArgument,"Mismatched edge curves");for(float v:c)if(!std::isfinite(v))return makeError(domain::contracts, ErrorCode::invalidArgument,"Nonfinite edge curve");}
@@ -354,9 +361,12 @@ Result<EdgeRegionStatistics> reduceEdgeLightStatistics(
  const std::array<std::vector<float>,2>& infos,const std::vector<std::int32_t>& ends,
  const std::vector<std::int32_t>& overlap,const std::vector<std::int32_t>& classes,
  std::size_t height,std::size_t blockWidth){
+    ProfileScope profile{"cpu.reduceEdgeLightStatistics"};
+    ProfileScope validateProfile{"cpu.reduceEdgeLightStatistics.validate"};
  if(ends.size()!=64||overlap.size()!=64||classes.size()!=64||height==0||height>16384||blockWidth==0||blockWidth>1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge region layout");
  int previous=0;for(unsigned i=0;i<64;++i){if(ends[i]<previous||ends[i]>1920||overlap[i]<0||overlap[i]>1||classes[i]<0||classes[i]>1)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge region blocks");previous=ends[i];}
  for(const auto& v:infos){if(v.size()!=32*1920)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light plane size");for(unsigned plane=0;plane<4;++plane)for(unsigned region=0;region<8;++region)for(int x=0;x<ends.back();++x){float value=v[(plane*8+region)*1920+x];if(!std::isfinite(value)||value<0||value>float(height))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge light value");}}
+ validateProfile.finish();
  EdgeRegionStatistics out;for(auto& v:out.means)v.resize(512);for(auto& v:out.valid)v.resize(512);
  previous=0;for(unsigned block=0;block<64;++block){int end=ends[block];
   double threshold=std::min(double(end-previous)*4.0,double(overlap[block]?height*blockWidth/16:blockWidth*4));
@@ -373,6 +383,7 @@ Result<EdgeSolved> solveEdgeGains(
  const std::array<std::vector<float>,2>& infos,const EdgeCompensationBlocks& previous,
  const EdgeGrayStatistics& gray,const std::vector<float>& mismatch,
  std::size_t height,std::size_t bw,EdgeSolverOptions options){
+    ProfileScope profile{"cpu.solveEdgeGains"};
  auto reduced=reduceEdgeLightStatistics(infos,previous.ends,previous.overlapValid,previous.classes,height,bw);if(!reduced)return reduced.error();
  for(const auto& v:previous.gains){if(v.size()!=64)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge carried gains");for(float f:v)if(!std::isfinite(f))return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge carried gain");}
  if(gray.peakMass.size()!=64||gray.similarity.size()!=64||mismatch.size()!=64||!std::isfinite(options.differenceThreshold)||options.differenceThreshold<0||!std::isfinite(options.interiorThreshold)||options.interiorThreshold<0)return makeError(domain::contracts, ErrorCode::invalidArgument,"Invalid edge solver statistics");

@@ -1609,6 +1609,7 @@ Result<Flow> applyAiTemporalFilterFromViews(
             "PISFlowAi 时序状态几何已改变；请先 reset");
     }
 
+    ProfileScope prepareProfile{"ordinary.flow.temporal.prepare"};
     auto current_first_rgba = convertToRgba8(firstMotion);
     if (!current_first_rgba) {
         return std::move(current_first_rgba).error();
@@ -1621,6 +1622,7 @@ Result<Flow> applyAiTemporalFilterFromViews(
     Image current_second = std::move(current_second_rgba).value();
     Flow output = copyFlow(current_fusion);
 
+    prepareProfile.finish();
     if (!state->initialized) {
         state->initialized = true;
         state->width = current_fusion.width;
@@ -1653,6 +1655,7 @@ Result<Flow> applyAiTemporalFilterFromViews(
             table[a*256+b]=std::fabs(halfRound(normalized[a]-normalized[b]));
         return table;
     }();
+    ProfileScope pixelsProfile{"ordinary.flow.temporal.pixels"};
     for (std::size_t y = 0; y < current_fusion.height; ++y) {
         for (std::size_t x = 0; x < current_fusion.width; ++x) {
             const auto rgb_distance = [&](const View& current,
@@ -1703,6 +1706,8 @@ Result<Flow> applyAiTemporalFilterFromViews(
         }
     }
 
+    pixelsProfile.finish();
+    ProfileScope historyProfile{"ordinary.flow.temporal.history"};
     state->previous_first_motion = std::move(current_first);
     state->previous_second_motion = std::move(current_second);
     state->previous_fusion = output;

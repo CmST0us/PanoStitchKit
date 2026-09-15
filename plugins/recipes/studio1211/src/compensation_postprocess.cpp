@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/compensation_postprocess.hpp"
 
 #include <algorithm>
@@ -36,6 +37,7 @@ Result<CompensationGainInterpolation> interpolateInvalidGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.interpolateInvalidGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation gain interpolation inputs");};
  const auto n=gains.classes.size();
  // Native endpoint repair reads blocks 1 and n-2, so a single block is unsupported.
@@ -86,6 +88,7 @@ Result<CompensationBlockGains> removeGainOutliers(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.removeGainOutliers"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation outlier inputs");};
  const auto n=gains.classes.size();if(n<4||n>64||areas.overlapValid.size()!=n)return invalid();
  for(const auto&v:gains.values){if(v.size()!=n)return invalid();for(float f:v)if(!std::isfinite(f)||f<0||f>4)return invalid();}
@@ -123,6 +126,7 @@ Result<CompensationBlockGains> smoothTemporalGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.smoothTemporalGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation temporal smoothing inputs");};
  const auto n=gains.classes.size();if(!n||n>64)return invalid();
  auto validGains=[&](const CompensationBlockGains& g){
@@ -204,6 +208,7 @@ Result<CompensationSpatialGains> smoothSpatialGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.smoothSpatialGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation spatial smoothing inputs");};
  const auto n=gains.classes.size();if(n<2||n>64||blocks.peakGroups.size()!=n)return invalid();
  for(const auto& v:gains.values){if(v.size()!=n)return invalid();for(float f:v)if(!std::isfinite(f)||f<0||f>4)return invalid();}
@@ -240,6 +245,7 @@ Result<CompensationColumnGains> extendGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.extendGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation column gain inputs");};
  const auto n=gains.classes.size(),width=columnGray[0].size();
  if(!n||n>64||!width||width>16384||!renderWidth||renderWidth>16384||blocks.ends.size()!=n)return invalid();
@@ -277,6 +283,8 @@ Result<CompensationSmoothedColumns> smoothColumnGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.smoothColumnGains"};
+    ProfileScope validateProfile{"cpu.smoothColumnGains.validate"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation column smoothing inputs");};
  const auto n=classes.size(),width=columns.render[0].size()/4;
  if(!n||n>64||!width||width>16384||!dspWidth||dspWidth>16384||!std::isfinite(extent)||extent<0||
@@ -286,6 +294,8 @@ Result<CompensationSmoothedColumns> smoothColumnGains(
   for(const auto& v:buffers){if(v.size()!=size)return invalid();for(std::size_t i=0;i<v.size();++i)if(!std::isfinite(v[i])||(i%4!=3&&(v[i]<0||v[i]>4)))return invalid();}
  }
  for(std::size_t i=0;i<n;++i)if(classes[i]<0||classes[i]>4||areas.overlapValid[i]<0||areas.overlapValid[i]>1||!std::isfinite(areas.coverage[i])||areas.coverage[i]<0||areas.coverage[i]>1||blocks.ends[i]<0||blocks.ends[i]>int(dspWidth)||(i&&blocks.ends[i]<blocks.ends[i-1]))return invalid();
+ validateProfile.finish();
+ ProfileScope filterProfile{"cpu.smoothColumnGains.filterAndCopy"};
  CompensationSmoothedColumns out;out.columns=columns;
  auto filter=[&](std::array<std::vector<float>,4>& buffers,std::size_t output_width,bool render){
   const float scaled=float(output_width)*0.0078125f;
@@ -320,6 +330,7 @@ Result<CompensationPostprocessedGains> postprocessGains(
  const CompensationBlocks& blocks,const CompensationAreas& areas,
  const CompensationHistory& history,const std::array<std::vector<float>,2>& columnGray,
  std::size_t renderWidth,bool includeDsp,float extent,const CompensationTemporalOptions& temporal){
+    ProfileScope profile{"cpu.postprocessGains"};
  auto interpolated=interpolateInvalidGains(gains,gray,blocks,areas,columnGray[0].size());if(!interpolated)return std::move(interpolated).error();
  auto filtered=removeGainOutliers(interpolated.value().gains,areas);if(!filtered)return std::move(filtered).error();
  auto time=smoothTemporalGains(filtered.value(),gray,areas,history.gains,history.normalizedHistogram,temporal);if(!time)return std::move(time).error();

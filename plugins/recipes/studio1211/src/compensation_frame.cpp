@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/compensation_postprocess.hpp"
 
 #include <utility>
@@ -9,6 +10,7 @@ Result<CompensationSolvedFrame> solveCompensationFrame(
  const CompensationBlocks& blocks,const CompensationAreas& areas,
  const CompensationHistory& history,const CompensationHistogramSummary& summary,
  std::size_t renderWidth,bool includeDsp,float extent,bool firstFrame){
+    ProfileScope profile{"cpu.solveCompensationFrame"};
  if(summary.gray[0].size()*4!=color.counts.size())return makeError(domain::contracts, ErrorCode::invalidArgument, "Compensation statistics widths differ");
  auto factors=adjustGainFactors(gray,areas);if(!factors)return std::move(factors).error();
  auto gains=calculateGains(color,gray,blocks,areas,factors.value(),history.gains);if(!gains)return std::move(gains).error();

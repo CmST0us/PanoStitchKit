@@ -1,3 +1,4 @@
+#include "pano/core/profile.hpp"
 #include "pano/recipes/studio1211/compensation_gains.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@ Result<CompensationGainFactors> adjustGainFactors(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.adjustGainFactors"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation gain factor inputs");};
  const auto n=gray.similarity.size();
  if(!n||n>64||gray.peakMass.size()!=n||gray.spread.size()!=n||areas.overlapValid.size()!=n||
@@ -57,6 +59,7 @@ Result<CompensationBlockGains> calculateGains(
 #if defined(__clang__)
  #pragma clang fp contract(off)
 #endif
+    ProfileScope profile{"cpu.calculateGains"};
  auto invalid=[](){return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid compensation gain solver inputs");};
  const auto n=blocks.ends.size(),w=color.counts.size()/4;
  if(!n||n>64||!w||w>16384||color.counts.size()!=w*4||color.y.size()!=w*4||color.cr.size()!=w*4||color.cb.size()!=w*4||
@@ -182,6 +185,7 @@ namespace pano::recipes::studio1211 {
 
 Result<std::array<bool, 64>> trustedColorBlocks(
     const CompensationGrayStatistics& gray, const CompensationBlocks& blocks) {
+    ProfileScope profile{"cpu.trustedColorBlocks"};
     // metadata 是 uint32 缓冲，前 384 项按平面存 float 位型，之后是分类。
     const auto plane = [&](unsigned index, std::int32_t block) {
         float value = 0.0F;
