@@ -15,9 +15,13 @@ add_library(Pano::Assembly ALIAS pano_assembly)
 
 target_include_directories(pano_assembly
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+# The public MachineOptions contains a portable Apple policy value. Declare
+# its provider dependency on every platform; non-Apple builds use its stubs,
+# and only the APPLE branch below links Apple frameworks.
 target_link_libraries(pano_assembly
     PUBLIC Pano::Kit Pano::Platform Pano::Runtime
            Pano::HostProvider Pano::ProviderMetal Pano::ProviderGles
+           Pano::ProviderAppleVideo
            Pano::InteropDmaBuf Pano::InteropNegotiator
            Pano::ProviderRockchipRga Pano::ProviderRockchipMpp
            Pano::ProviderRockchipRknn
@@ -27,7 +31,7 @@ target_link_libraries(pano_assembly
 if(APPLE)
     target_sources(pano_assembly PRIVATE src/apple_video_bridge.mm)
     set_source_files_properties(src/apple_video_bridge.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(pano_assembly PUBLIC Pano::ProviderAppleVideo
+    target_link_libraries(pano_assembly PUBLIC
         "-framework Metal" "-framework CoreVideo" "-framework Foundation")
 endif()
 target_compile_features(pano_assembly PUBLIC cxx_std_20)
