@@ -57,9 +57,10 @@ kernel void gauss(constant P& p [[buffer(0)]],device const uchar4* src [[buffer(
  float a=pixel(src,p.sw,p.sh,x,y).a*(1.0f/255.0f);
  dst[g.y*p.w+g.x]=q(clamp(float4(rgb,a),0.0f,1.0f)*255.0f);
 }
-kernel void warp(constant P& p [[buffer(0)]], device const uchar4* src [[buffer(1)]],
- device uchar4* dst [[buffer(2)]],device const float2* flow [[buffer(3)]],
- device const float* thresholds [[buffer(4)]],uint2 g [[thread_position_in_grid]]) {
+kernel void warpPair(constant P& p [[buffer(0)]], device const uchar4* srcA [[buffer(1)]],
+ device uchar4* dstA [[buffer(2)]], device const uchar4* srcB [[buffer(3)]],
+ device uchar4* dstB [[buffer(4)]], device const float2* flow [[buffer(5)]],
+ device const float* thresholds [[buffer(6)]],uint2 g [[thread_position_in_grid]]) {
  if(g.x>=p.w||g.y>=p.h)return;
  float u=precise::divide(float(g.x)+0.5f,float(p.w)), t=precise::divide(float(g.y)+0.5f,float(p.h));
  float x=clamp(fma(u,float(p.fw),-0.5f),0.0f,float(p.fw-1));
@@ -68,11 +69,16 @@ kernel void warp(constant P& p [[buffer(0)]], device const uchar4* src [[buffer(
  float2 a=flow[y0*p.fw+x0],b=flow[y0*p.fw+x1],c=flow[y1*p.fw+x0],d=flow[y1*p.fw+x1];
  float2 top=fma(b-a,x-float(x0),a),bottom=fma(d-c,x-float(x0),c);
  float2 f=fma(bottom-top,y-float(y0),top)*float2(p.sx,p.sy);
- float cy=p.eye==0?(float(p.h)+min(-f.y,thresholds[g.x]))*t:
-    fma(float(p.h),t,max(f.y,-thresholds[g.x])*(1.0f-t));
- float cx=p.eye==0?fma(float(p.w),u,(-f.x)*t):fma(float(p.w),u,f.x*(1.0f-t));
- if(cx>float(p.w))cx+=1.0f-float(p.w);
- dst[g.y*p.w+g.x]=cy>=0.0f&&cy<=float(p.h)?q(pixel(src,p.w,p.h,cx-0.5f,cy-0.5f)):uchar4(0);
+ // Both eyes use exactly the same interpolated flow. Keep their sampling
+ // expressions separate to preserve the original arithmetic and quantization.
+ float cyA=(float(p.h)+min(-f.y,thresholds[g.x]))*t;
+ float cyB=fma(float(p.h),t,max(f.y,-thresholds[g.x])*(1.0f-t));
+ float cxA=fma(float(p.w),u,(-f.x)*t);
+ float cxB=fma(float(p.w),u,f.x*(1.0f-t));
+ if(cxA>float(p.w))cxA+=1.0f-float(p.w);
+ if(cxB>float(p.w))cxB+=1.0f-float(p.w);
+ dstA[g.y*p.w+g.x]=cyA>=0.0f&&cyA<=float(p.h)?q(pixel(srcA,p.w,p.h,cxA-0.5f,cyA-0.5f)):uchar4(0);
+ dstB[g.y*p.w+g.x]=cyB>=0.0f&&cyB<=float(p.h)?q(pixel(srcB,p.w,p.h,cxB-0.5f,cyB-0.5f)):uchar4(0);
 }
 
 kernel void importTexture(constant P& p [[buffer(0)]], texture2d<float,access::read> tex [[texture(0)]],
@@ -748,6 +754,7 @@ public:
     Buffer results[2], boundaryBuffer{};
     auto encode=[&](void* command)->Status {
     h::ImageSpan inputs[] = {a, b};
+    Buffer sources[2];
     for (uint32_t eye = 0; eye < 2; eye++) {
       auto prefix = std::to_string(eye);
       auto input = upload(prefix + ".warpinput", inputs[eye]);
@@ -760,19 +767,20 @@ public:
         return std::move(out).error();
       results[eye] = out.value();
       residentAddresses[2 + eye] = out.value().contents;
-      Params p;
-      p.w = a.descriptor.width;
-      p.h = a.descriptor.height;
-      p.fw = grid.width;
-      p.fh = grid.height;
-      p.eye = eye;
-      p.sx = f.flowScaleW;
-      p.sy = f.flowScaleH;
-      void *buffers[] = {input.value().buffer, out.value().buffer,
-                         flow.value().buffer, thresholds.value().buffer};
-      if (auto s = dispatch(command, "warp", p, buffers); !s)
-        return std::move(s).error();
+      sources[eye] = input.value();
     }
+    Params p;
+    p.w = a.descriptor.width;
+    p.h = a.descriptor.height;
+    p.fw = grid.width;
+    p.fh = grid.height;
+    p.sx = f.flowScaleW;
+    p.sy = f.flowScaleH;
+    void *buffers[] = {sources[0].buffer, results[0].buffer,
+                       sources[1].buffer, results[1].buffer,
+                       flow.value().buffer, thresholds.value().buffer};
+    if (auto s = dispatch(command, "warpPair", p, buffers); !s)
+      return std::move(s).error();
     if(outputBounds){auto out=cache->buffer("warp.bounds",size_t(a.descriptor.width)*8);if(!out)return std::move(out).error();boundaryBuffer=out.value();
       Params p;p.w=a.descriptor.width;p.h=1;p.sh=a.descriptor.height;p.edges=253;
       void* bs[]={results[0].buffer,results[1].buffer,out.value().buffer};

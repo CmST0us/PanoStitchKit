@@ -53,7 +53,7 @@ Speed + RealTime、补偿、单帧预取开启，CoreML all，禁止 B 帧。
 ```sh
 env -u PANO_TIMELINE -u PANO_PROFILE build/macos-dev/bin/pano-export \
   '/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV' /tmp/pano-production.mp4 \
-  --resources resources/dji-studio/1.2.11-build28782 \
+  --resources /Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782 \
   --frames 3000 --output 7680x3840 --encoder-policy speed \
   --inference-prefetch --progress-every 50
 ```
