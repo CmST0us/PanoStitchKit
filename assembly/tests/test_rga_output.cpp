@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <cmath>
 #include <vector>
+#include <future>
+#include "pano/platforms/gles/fence.hpp"
 #include "pano/interop/dmabuf/heap.hpp"
 #include "pano/platforms/gles/dmabuf_import.hpp"
 #include "pano/platforms/gles/kernels/rgba8.hpp"
@@ -35,9 +37,16 @@ Status verify(gl::GlesContext& context) {
         if (!source) return source.error();
         if (!target) return target.error();
         auto status = gl::kernels::encodeRgba8Into(context, source.value(), target.value().texture, width, height);
-        context.api().glFinish();
-        if (!status) return status;
-        if (auto ok = platforms::rockchip::convertDmaBuf(rgba.value(), nv12.value()); !ok) return ok;
+        if (!status) { context.api().glFinish(); return status; }
+        auto fence = gl::publishFence(context.api(), context.display());
+        if (!fence) { context.api().glFinish(); return fence.error(); }
+        // The conversion worker has no GL context. Only the native completion
+        // crosses threads; pixel contents must still match the synchronous path.
+        auto converted = std::async(std::launch::async, [&, ready = fence.value()]() -> Status {
+            if (auto ok = ready.wait(); !ok) return ok;
+            return platforms::rockchip::convertDmaBuf(rgba.value(), nv12.value());
+        });
+        if (auto ok = converted.get(); !ok) return ok;
         auto rgbMap = dma::HeapMapping::map(rgba.value());
         auto yuvMap = dma::HeapMapping::map(nv12.value());
         if (!rgbMap) return rgbMap.error();

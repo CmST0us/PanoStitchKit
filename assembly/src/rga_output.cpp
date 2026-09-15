@@ -1,6 +1,13 @@
 #include "pano/assembly/studio1211.hpp"
 
 #include <cstring>
+#include <array>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include "pano/core/profile.hpp"
+#include "pano/platforms/gles/fence.hpp"
 #include "pano/platforms/gles/dmabuf_import.hpp"
 #include "pano/platforms/gles/kernels/rgba8.hpp"
 #include "pano/platforms/gles/transfer.hpp"
@@ -20,7 +27,12 @@ public:
     NativeNv12(platforms::gles::GlesContext& context,
                std::shared_ptr<platforms::gles::GlesResourcePool> textures,
                std::shared_ptr<interop::dmabuf::DmaBufResourcePool> pool)
-        : context_(context), textures_(std::move(textures)), pool_(std::move(pool)), imports_(context) {}
+        : context_(context), textures_(std::move(textures)), pool_(std::move(pool)), imports_(context), worker_([this] { work(); }) {}
+    ~NativeNv12() override {
+        { std::lock_guard lock(mutex_); stopping_ = true; }
+        changed_.notify_all();
+        worker_.join();
+    }
     bool requiresPerSessionInstance() const noexcept override { return true; }
     bool supports(const ComputeRequest& request) const override {
         const auto& out = request.output;
@@ -47,31 +59,50 @@ public:
             params.width != source.width || params.height != source.height)
             return makeError(domain::platform, ErrorCode::incompatibleSurface, "Native NV12 requires matching GLES RGBA16Float");
         if (auto ok = context_.makeCurrent(); !ok) return ok.error();
-        if (auto ok = images[0].lease().ready().wait(); !ok) return ok.error();
+        // Source textures belong to this context's pool. GL command order carries
+        // the dependency into quantization; the worker also checks source failure.
+        // Hold the source lease through the fence so the pool cannot reuse it.
         auto texture = textures_->textureFor(images[0].lease().descriptor());
         if (!texture) return texture.error();
         auto target = pool_->imageFor(outputs[0].descriptor());
         if (!target) return target.error();
-        if (rgba_.width != source.width || rgba_.height != source.height) {
-            imports_.clear();
+        Slot& slot = slots_[nextSlot_];
+        {
+            ProfileScope wait("output.rga.slot_wait");
+            if (auto ok = slot.done.wait(); !ok) return ok.error();
+        }
+        if (slot.rgba.width != source.width || slot.rgba.height != source.height) {
             auto allocated = interop::dmabuf::allocateFromHeap(source.width, source.height,
                 interop::dmabuf::PixelFormat::rgba8);
             if (!allocated) return allocated.error();
-            rgba_ = std::move(allocated).value();
+            slot.rgba = std::move(allocated).value();
         }
-        auto imported = imports_.import("encode.rgba", rgba_);
+        auto imported = imports_.import("encode.rgba." + std::to_string(nextSlot_), slot.rgba);
         if (!imported) return imported.error();
         if (imported.value().target != platforms::gles::kGlTexture2d)
             return makeError(domain::platform, ErrorCode::unsupported, "RGBA DMA-BUF is not writable GL_TEXTURE_2D");
+        ProfileScope dispatch("output.rga.quantize_submit");
         auto encoded = platforms::gles::kernels::encodeRgba8Into(context_, texture.value(),
             imported.value().texture, source.width, source.height);
-        // RGA has no GL fence import here. Complete all writes before exposing memory
-        // to RGA, including on a failed dispatch before the scratch allocation dies.
-        context_.api().glFinish();
-        if (!encoded) return encoded.error();
-        if (auto ok = platforms::rockchip::convertDmaBuf(rgba_, target.value()); !ok) return ok.error();
-        auto published = std::move(outputs[0]).publish(immediateCompletion());
-        if (!published) return published.error();
+        if (!encoded) { context_.api().glFinish(); return encoded.error(); }
+        auto fence = platforms::gles::publishFence(context_.api(), context_.display());
+        if (!fence) { context_.api().glFinish(); return fence.error(); }
+        dispatch.finish();
+        auto done = std::make_shared<CompletionSource>();
+        auto published = std::move(outputs[0]).publish(Completion{done});
+        if (!published) { (void)fence.value().wait(); return published.error(); }
+        // GLES pool retirement stays on the context thread. The worker only owns
+        // completion handles and DMA allocations, never the GL resource lease.
+        slot.source = images[0];
+        slot.output = published.value();
+        slot.done = Completion{done};
+        {
+            std::lock_guard lock(mutex_);
+            jobs_.push_back(Job{images[0].ready(), slot.rgba, target.value(),
+                                std::move(fence).value(), std::move(done)});
+        }
+        changed_.notify_one();
+        nextSlot_ = (nextSlot_ + 1) % slots_.size();
         std::vector<ResourceLease> result;
         result.push_back(std::move(published).value());
         return result;
@@ -80,8 +111,50 @@ private:
     platforms::gles::GlesContext& context_;
     std::shared_ptr<platforms::gles::GlesResourcePool> textures_;
     std::shared_ptr<interop::dmabuf::DmaBufResourcePool> pool_;
-    interop::dmabuf::Image rgba_;
+    struct Slot {
+        interop::dmabuf::Image rgba;
+        Completion done;
+        ImageSurface source;
+        ResourceLease output;
+    };
+    struct Job {
+        Completion sourceReady;
+        interop::dmabuf::Image rgba, nv12;
+        Completion gpu;
+        std::shared_ptr<CompletionSource> done;
+    };
+    void work() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock lock(mutex_);
+                changed_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+                if (jobs_.empty()) return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            Status status;
+            {
+                ProfileScope wait("output.rga.gpu_wait");
+                status = job.gpu.wait();
+                if (status) status = job.sourceReady.wait();
+            }
+            if (status) {
+                ProfileScope convert("output.rga.convert");
+                status = platforms::rockchip::convertDmaBuf(job.rgba, job.nv12);
+            }
+            if (status) job.done->signalReady();
+            else job.done->signalFailed(std::move(status).error());
+        }
+    }
+    std::array<Slot, 2> slots_;
+    std::size_t nextSlot_ = 0;
     platforms::gles::DmaBufImportCache imports_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Job> jobs_;
+    bool stopping_ = false;
+    std::thread worker_;
 };
 } // namespace
 
