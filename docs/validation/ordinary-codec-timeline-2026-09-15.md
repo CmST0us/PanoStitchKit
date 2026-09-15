@@ -1,5 +1,11 @@
 # 普通 NN 导出：编解码吞吐与整帧时间线（2026-09-15）
 
+> 后续更正：本报告的纯编码工具继承了 P010 helper 的 BT.2020/PQ 标签，
+> 与正式导出的 BT.709 标签不同，因此旧纯编码表不是严格同配置对照。
+> `c07b7c2` 已将工具显式改为 limited BT.709；同一素材重测默认策略为
+> 29.385 fps，仍与完整导出吻合。原始数据保留，最新策略与画质评估见
+> [编码策略报告](encoder-policy-2026-09-15.md)。本报告的整帧时间线与正式导出参数不受影响。
+
 **当前默认编码配置的实测吞吐约 29.4 fps，已经限制 50 fps / 1:1 目标。**
 双路纯解码约 182 对帧/秒，完整导出也约 29.4 fps。下一步优先评估编码器速度策略；
 本轮没有修改编码质量、码率、模型、调度或队列上限，也没有宣称达到 1:1。
@@ -15,7 +21,8 @@
 - Apple M1 Max / macOS；素材 `/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV`。
 - CMake `macos-dev`，Release / `-O3 -DNDEBUG`，保留已有逐源文件浮点选项。
 - 双路输入各 3840×3840；输出 7680×3840、50/1 fps、HEVC Main10、60Mbps、BT.709。
-- 与导出相同的 native VideoToolbox/Metal factory、硬件要求与默认编码策略。
+- 与导出相同的 native VideoToolbox/Metal factory、硬件要求与默认编码策略；
+  旧纯编码的色彩标签差异见上方更正。
   不设置额外 quality 或 prioritizeSpeedOverQuality，禁止帧重排；保留 factory 的有界信用。
 - 每轮 600 帧（解码为 600 对）；稳态按第 50→550 个完成输出计时。
   计时期间没有并行构建、测试、ffmpeg 或另一条导出。

@@ -723,5 +723,14 @@
     "CPU trace scopes are inclusive; callback latency includes queued work.",
     "No simultaneous builds, tests, ffmpeg or other exports during timed runs."
   ],
-  "timeline_commit": "3c06a7e"
+  "timeline_commit": "3c06a7e",
+  "erratum": {
+    "discovered_during": "encoder policy evaluation",
+    "old_pure_encode_color": "BT.2020 / PQ / BT.2020 NCL / limited, inherited from p010Descriptor",
+    "export_color": "BT.709 limited",
+    "fix_commit": "c07b7c2",
+    "corrected_bt709_default_steady_fps": 29.38459317531492,
+    "new_report": "encoder-policy-2026-09-15.md",
+    "historical_raw_data_preserved": true
+  }
 }
