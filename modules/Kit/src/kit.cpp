@@ -1,3 +1,4 @@
+#include "pano/core/timeline.hpp"
 #include <algorithm>
 #include <sstream>
 #include <chrono>
@@ -63,7 +64,11 @@ struct PanoramaSession::DecodePipeline {
     Status publish(FrameSet frame, PanoramaSession& session) {
         std::unique_lock lock(mutex);
         const auto limit=session.prefetchExecutor_ ? 1U : maxFrames;
+        const auto pts = frame.observations().empty() ? MediaTime{} : frame.observations().front().presentationTime;
+        Timeline::event("frame.ready", pts, reinterpret_cast<std::uintptr_t>(this));
+        TimelineScope room("queue.wait_room", pts, reinterpret_cast<std::uintptr_t>(this));
         changed.wait(lock, [&] { return stopped || frames.size() < limit; });
+        room.finish();
         if (stopped) return makeError(domain::kit, ErrorCode::cancelled, "解码流水线已取消");
         lock.unlock();
         std::unique_ptr<PreparedExecution> execution;
@@ -74,6 +79,7 @@ struct PanoramaSession::DecodePipeline {
         lock.lock();
         if (stopped) return makeError(domain::kit,ErrorCode::cancelled,"Preparation cancelled");
         frames.push_back(PreparedFrame{std::move(frame),std::move(execution)});
+        Timeline::event("queue.push", pts, reinterpret_cast<std::uintptr_t>(this), frames.size());
         changed.notify_all();
         return success();
     }
@@ -81,14 +87,18 @@ struct PanoramaSession::DecodePipeline {
         std::unique_lock lock(mutex);
         // Bounded wait avoids spinning through the transport's stall budget while
         // VT is working. Before EOF, never wait indefinitely for another eye.
+        TimelineScope waiting("queue.wait_frame", {}, reinterpret_cast<std::uintptr_t>(this));
         if (closing) changed.wait(lock, [&] { return stopped || done || failure || !frames.empty(); });
         else changed.wait_for(lock, std::chrono::milliseconds(1),
                               [&] { return stopped || done || failure || !frames.empty(); });
+        waiting.finish();
         if (failure) return *failure;
         if (stopped) return makeError(domain::kit, ErrorCode::cancelled, "解码流水线已取消");
         if (frames.empty()) return std::optional<PreparedFrame>{};
         PreparedFrame frame = std::move(frames.front());
         frames.pop_front();
+        const auto pts = frame.frames.observations().empty() ? MediaTime{} : frame.frames.observations().front().presentationTime;
+        Timeline::event("queue.take", pts, reinterpret_cast<std::uintptr_t>(this), frames.size());
         changed.notify_all();
         return std::optional<PreparedFrame>{std::move(frame)};
     }
@@ -297,6 +307,7 @@ PanoramaSession::receiveSampleFromEncoder() {
         auto outcome = encoder_->receive(&sample);
         if (!outcome) return std::move(outcome).error();
         if (outcome.value() == ReceiveOutcome::produced) {
+            Timeline::event("encoder.received", sample.presentationTime);
             return std::optional<EncodedSample>{std::move(sample)};
         }
         return std::optional<EncodedSample>{};
@@ -317,11 +328,14 @@ PanoramaSession::receiveSampleFromEncoder() {
     picture.image = produced.value()->outputs.front();
     picture.presentationTime = produced.value()->presentationTime;
     picture.duration = produced.value()->duration;
+    TimelineScope encoding("encoder.submit", picture.presentationTime);
     auto submitted = encoder_->submit(std::move(picture));
+    encoding.finish();
     if (!submitted) return std::move(submitted).error();
     if (submitted.value() == SubmitOutcome::wouldBlock) {
         // 编码器满了。这一帧**没有被接收**，所以不能当它已经处理过——
         // 但它已经跑过了，丢掉就是白跑。留在待发布队列的头部。
+        Timeline::event("encoder.backpressure", produced.value()->presentationTime);
         pendingPicture_ = std::move(produced.value());
         return std::optional<EncodedSample>{};
     }
@@ -567,6 +581,7 @@ Result<std::optional<FrameResult>> PanoramaSession::runFrame() {
     // 然后把那张**未初始化**的面当作结果返回。会话的全部测试都过，因为它们
     // 断言的是状态机——accept / commit / drain 的顺序、credit、终态不可复用。
     // 那些都是真的，只是没有一条问过"结果里有没有东西"。
+    TimelineScope executionScope("frame.execute", frames.observations().empty() ? MediaTime{} : frames.observations().front().presentationTime);
     auto outputs = readyPreparation_ ? executor_.resume(frames,std::move(readyPreparation_))
                                      : executor_.run(frames);
     if (!outputs) {

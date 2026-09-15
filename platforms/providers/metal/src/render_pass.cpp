@@ -1,3 +1,4 @@
+#include "pano/core/timeline.hpp"
 #include "pano/core/profile.hpp"
 #include "pano/platforms/metal/render_pass.hpp"
 
@@ -46,13 +47,16 @@ Status commitAndWait(const ObjcRuntime& runtime, void* commandBuffer,
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          std::string(label) + "：没有 command buffer");
     }
+    TimelineScope timeline(label, Timeline::current(), reinterpret_cast<std::uintptr_t>(commandBuffer));
     ProfileScope profile(label);
     runtime.send<void>(commandBuffer, "commit");
     runtime.send<void>(commandBuffer, "waitUntilCompleted");
-    if (ProfileScope::enabled()) {
+    if (ProfileScope::enabled() || Timeline::enabled()) {
         const double began = runtime.send<double>(commandBuffer, "GPUStartTime");
         const double ended = runtime.send<double>(commandBuffer, "GPUEndTime");
         if (began > 0 && ended >= began)
+            Timeline::event("gpu.duration_us", Timeline::current(), reinterpret_cast<std::uintptr_t>(commandBuffer), static_cast<std::int64_t>((ended-began)*1e6));
+        if (ProfileScope::enabled() && began > 0 && ended >= began)
             std::fprintf(stderr, "PANO_GPU\t%s\t%.6f\n", label, (ended - began) * 1000.0);
     }
     void* error = runtime.send<void*>(commandBuffer, "error");

@@ -1,3 +1,4 @@
+#include "pano/core/timeline.hpp"
 #include "pano/platforms/apple/hevc_encoder.hpp"
 
 #include <cstring>
@@ -197,6 +198,7 @@ struct HevcEncoder::State {
                                VTEncodeInfoFlags flags,
                                CMSampleBufferRef sampleBuffer) noexcept {
         auto* self = static_cast<State*>(refcon);
+        Timeline::event("vt.encode.callback", sampleBuffer ? fromCmTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), clocks::presentation) : MediaTime{}, reinterpret_cast<std::uintptr_t>(self), status);
         auto hold = self->releaseNative(source);
         try {
             self->handleOutput(status, flags, sampleBuffer);
@@ -558,8 +560,10 @@ Status HevcEncoder::encodeNative(std::shared_ptr<void> frame, MediaTime pts,
         reference = reinterpret_cast<void*>(id);
     }
     VTEncodeInfoFlags flags = 0;
+    TimelineScope submitted("vt.encode.call", pts, reinterpret_cast<std::uintptr_t>(&state));
     const OSStatus status = VTCompressionSessionEncodeFrame(state.session, buffer,
         toCmTime(pts), toCmTime(duration), nullptr, reference, &flags);
+    submitted.finish();
     if (status != noErr) {
         state.releaseNative(reference);
         return osStatusError("Submit native HEVC frame", status);

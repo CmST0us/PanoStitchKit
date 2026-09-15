@@ -1,3 +1,4 @@
+#include "pano/core/timeline.hpp"
 #include "pano/platforms/apple/hevc_decoder.hpp"
 
 #include <array>
@@ -127,6 +128,7 @@ struct HevcDecoder::State {
                                VTDecodeInfoFlags flags, CVImageBufferRef buffer,
                                CMTime pts, CMTime duration) noexcept {
         auto* self = static_cast<State*>(refcon);
+        Timeline::event("vt.decode.callback", fromCmTime(pts, clocks::presentation), reinterpret_cast<std::uintptr_t>(self), status);
         try {
             self->handleOutput(status, flags, buffer, pts, duration);
         } catch (...) {
@@ -316,9 +318,11 @@ Status HevcDecoder::decode(std::span<const std::uint8_t> accessUnit,
     }
 
     VTDecodeInfoFlags flags = 0;
+    TimelineScope submitted("vt.decode.call", presentationTime, reinterpret_cast<std::uintptr_t>(&state));
     status = VTDecompressionSessionDecodeFrame(
         state.session, sampleBuffer.get(),
         kVTDecodeFrame_EnableAsynchronousDecompression, nullptr, &flags);
+    submitted.finish();
     if (status != noErr) {
         return osStatusError("提交 HEVC 解码样本", status);
     }
