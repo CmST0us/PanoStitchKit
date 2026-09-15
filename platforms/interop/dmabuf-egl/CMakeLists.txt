@@ -28,9 +28,10 @@ set_target_properties(pano_interop_dmabuf PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    find_package(Threads REQUIRED)
     add_executable(pano_test_dmabuf_resource_pool tests/test_resource_pool.cpp)
     target_link_libraries(pano_test_dmabuf_resource_pool
-        PRIVATE Pano::InteropDmaBuf Pano::HostProvider)
+        PRIVATE Pano::InteropDmaBuf Pano::HostProvider Threads::Threads)
     set_target_properties(pano_test_dmabuf_resource_pool PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME interop.dmabuf.resource_pool

@@ -9,6 +9,7 @@
 // `supports()` 存在要避免的事。
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -182,6 +183,62 @@ int main() {
     if (!mppEncoderAvailable()) {
         check(!HevcEncoder::create(good), "没有 MPP 时构造失败");
         std::printf("\n这台机器上没有 MPP：真正的编码在板子上验。\n");
+    }
+
+    if (mppEncoderAvailable()) {
+        HevcEncoderConfig config;
+        config.width = 1920;
+        config.height = 1080;
+        config.input = EncoderInput::hostNv12;
+        const auto descriptor = nv12(config.width, config.height);
+        auto encoder = MppVideoEncoding::create(config, descriptor, hostAccess);
+        check(bool(encoder), "异步编码器可创建");
+        if (encoder) {
+            auto gate = std::make_shared<CompletionSource>();
+            auto lease = hostPool->acquireImage(descriptor);
+            if (!lease) return 1;
+            auto view = hostAccess->mapOutput(lease.value(), descriptor);
+            if (!view) return 1;
+            for (unsigned plane = 0; plane != 2; ++plane) {
+                auto mapped = view.value()->plane(plane);
+                if (!mapped) return 1;
+                std::memset(mapped.value().data, plane ? 128 : 64,
+                            mapped.value().rowStride * (plane ? 540 : 1080));
+            }
+            view.value().reset();
+            auto published = std::move(lease).value().publish(Completion{gate});
+            if (!published) return 1;
+            TimedPicture picture;
+            picture.image = ImageSurface{descriptor, std::move(published).value()};
+            picture.duration = MediaTime::makeUnchecked(1, 50, clocks::presentation);
+            for (int i = 0; i != 3; ++i) {
+                picture.presentationTime = MediaTime::makeUnchecked(i, 50, clocks::presentation);
+                auto sent = encoder.value()->submit(picture);
+                check(sent && sent.value() == SubmitOutcome::accepted,
+                      "未完成的输入不阻塞 submit，且保留 lease");
+            }
+            auto blocked = encoder.value()->submit(picture);
+            check(blocked && blocked.value() == SubmitOutcome::wouldBlock,
+                  "包括在途输入的队列严格限制为三帧");
+            picture = {};
+            gate->signalReady();
+            check(bool(encoder.value()->drain()), "drain 等待全部已接收帧");
+            for (int i = 0; i != 3; ++i) {
+                EncodedSample sample;
+                auto received = encoder.value()->receive(&sample);
+                check(received && received.value() == ReceiveOutcome::produced &&
+                          !sample.data.empty() &&
+                          sample.presentationTime.value() == i && sample.presentationTime.timescale() == 50 &&
+                          sample.decodeTime.value() == sample.presentationTime.value() &&
+                          sample.decodeTime.timescale() == sample.presentationTime.timescale(),
+                      "排空无丢帧，顺序与无 B 帧时间戳保留");
+            }
+            EncodedSample sample;
+            auto ended = encoder.value()->receive(&sample);
+            check(ended && ended.value() == ReceiveOutcome::endOfStream, "仅全部取完后结束");
+            check(!encoder.value()->submit({}), "排空后拒绝提交");
+            check(encoder.value()->pendingCount() == 0, "排空并取完后无在途资源");
+        }
     }
 
     if (failures != 0) {

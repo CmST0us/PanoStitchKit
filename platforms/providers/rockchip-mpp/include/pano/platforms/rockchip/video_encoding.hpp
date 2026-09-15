@@ -14,15 +14,16 @@
 //   * 时间随帧走。`TimedPicture` 带着呈现时间与时长，编码器不按提交顺序编号
 //     ——那在丢帧或变帧率时立刻就错。
 //
-// ## 它是同步的，而且如实这么说
-//
-// `HevcEncoder::encode*` 提交即返回一个 access unit（MPP 的 FIXQP 路径没有 B 帧
-// 重排），所以 `submit()` 里就编好、`receive()` 只是把它交出去。**不假装异步**：
-// 假装意味着要么真的起线程，要么返回一个永远 notReady 的结果让调用方死等。
+// 编码工作在线程内串行执行；队列同时限制输入、在途和待取样本总数。
+// drain 等到所有已接收帧完成，析构等待在途设备操作并丢弃尚未开始的帧。
 
 #include <cstddef>
 #include <deque>
 #include <memory>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
 
 #include "pano/contracts/interop.hpp"
 #include "pano/contracts/media.hpp"
@@ -41,12 +42,14 @@ public:
         std::shared_ptr<ResourceAccess> hostAccess,
         std::shared_ptr<interop::dmabuf::ImageSource> source = nullptr);
 
+    ~MppVideoEncoding() override;
+
     Result<SubmitOutcome> submit(TimedPicture frame) override;
     Result<ReceiveOutcome> receive(EncodedSample* output) override;
     Status drain() override;
     Result<ImageDescriptor> acceptedInputFormat() const override;
 
-    std::size_t pendingCount() const noexcept { return ready_.size(); }
+    std::size_t pendingCount() const noexcept;
 
 private:
     MppVideoEncoding(std::unique_ptr<HevcEncoder> encoder, ImageDescriptor input,
@@ -67,7 +70,16 @@ private:
     std::shared_ptr<ResourceAccess> hostAccess_;
     std::shared_ptr<interop::dmabuf::ImageSource> source_;
     std::deque<EncodedSample> ready_;
+    void work();
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<TimedPicture> queued_;
+    std::optional<Error> failure_;
+    std::size_t outstanding_ = 0;
+    bool active_ = false;
     bool finished_ = false;
+    bool stopping_ = false;
+    std::thread worker_;
 };
 
 // 按 `capabilities::videoEncoding` 注册的那个工厂。

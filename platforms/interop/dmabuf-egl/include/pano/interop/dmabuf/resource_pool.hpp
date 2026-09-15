@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "pano/contracts/image.hpp"
@@ -79,6 +80,8 @@ private:
 
     const Block* find(const ResourceDescriptor& resource) const;
 
+    // Allocation, encoder lookup and lease retirement can run on different threads.
+    mutable std::mutex mutex_;
     HeapKind kind_ = HeapKind::systemUncached;
     std::unordered_map<std::uint64_t, Block> blocks_;
     std::uint64_t nextAllocation_ = 1;

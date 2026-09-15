@@ -5,9 +5,8 @@
 namespace pano::platforms::rockchip {
 namespace {
 
-// 队列上限。满了返回 wouldBlock——背压信号，不是错误。取 8 的理由与解码侧同：
-// 再大也只是多攒几帧未被取走的 access unit。
-constexpr std::size_t kMaxPending = 8;
+// 包含已编码未取走的样本，防止消费者停止时无界增长。
+constexpr std::size_t kMaxPending = 3;
 
 bool isNv12(const ImageDescriptor& descriptor) noexcept {
     return descriptor.sample == SampleType::unorm8 &&
@@ -118,6 +117,7 @@ Result<std::unique_ptr<MppVideoEncoding>> MppVideoEncoding::create(
         std::move(encoder).value(), std::move(input), std::move(hostAccess),
         std::move(source)}};
     made->tenBit_ = tenBit;
+    made->worker_ = std::thread([self = made.get()] { self->work(); });
     return made;
 }
 
@@ -184,49 +184,89 @@ Result<EncodedAccessUnit> MppVideoEncoding::encodeOne(const TimedPicture& frame,
                                 last);
 }
 
-Result<SubmitOutcome> MppVideoEncoding::submit(TimedPicture frame) {
-    if (finished_) {
-        return makeError(domain::platform, ErrorCode::notReady,
-                         "已经排空，不再接收新帧");
+MppVideoEncoding::~MppVideoEncoding() {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+        queued_.clear();
     }
-    // **先看队列再编码。** 反过来的话这一次编出来的样本仍然要进队列，
-    // wouldBlock 就成了谎话——调用方以为没被接收，其实已经编了。
-    if (ready_.size() >= kMaxPending) return SubmitOutcome::wouldBlock;
+    changed_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
 
-    auto unit = encodeOne(frame, /*last=*/false);
-    if (!unit) return std::move(unit).error();
-    EncodedSample sample;
-    sample.data = std::move(unit.value().data);
-    sample.presentationTime = unit.value().presentationTime;
-    // FIXQP 路径没有 B 帧重排，所以 DTS 等于 PTS。**这不是省事**：编造一个不同的
-    // DTS 会让封装器写出一个与码流不符的时序。
-    sample.decodeTime = unit.value().presentationTime;
-    sample.duration = unit.value().duration;
-    sample.keyframe = unit.value().keyframe;
-    sample.decoderConfiguration = unit.value().configuration;
-    ready_.push_back(std::move(sample));
+std::size_t MppVideoEncoding::pendingCount() const noexcept {
+    std::lock_guard lock(mutex_);
+    return outstanding_;
+}
+
+void MppVideoEncoding::work() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        changed_.wait(lock, [this] { return stopping_ || !queued_.empty(); });
+        if (stopping_) return;
+        TimedPicture frame = std::move(queued_.front());
+        queued_.pop_front();
+        active_ = true;
+        lock.unlock();
+        auto unit = encodeOne(frame, false);
+        // 设备已完成才能释放输入 lease。
+        frame = {};
+        lock.lock();
+        active_ = false;
+        if (!unit) {
+            failure_ = std::move(unit).error();
+            queued_.clear();
+            changed_.notify_all();
+            return;
+        }
+        EncodedSample sample;
+        sample.data = std::move(unit.value().data);
+        sample.presentationTime = unit.value().presentationTime;
+        // FIXQP 无 B 帧，保持原来的 DTS/PTS 与参数集。
+        sample.decodeTime = unit.value().presentationTime;
+        sample.duration = unit.value().duration;
+        sample.keyframe = unit.value().keyframe;
+        sample.decoderConfiguration = unit.value().configuration;
+        ready_.push_back(std::move(sample));
+        changed_.notify_all();
+    }
+}
+
+Result<SubmitOutcome> MppVideoEncoding::submit(TimedPicture frame) {
+    std::lock_guard lock(mutex_);
+    if (failure_) return *failure_;
+    if (finished_) return makeError(domain::platform, ErrorCode::notReady,
+                                   "已经排空，不再接收新帧");
+    if (!frame.image.valid()) return makeError(domain::platform, ErrorCode::invalidArgument,
+                                              "提交的帧没有有效的面");
+    if (outstanding_ >= kMaxPending) return SubmitOutcome::wouldBlock;
+    queued_.push_back(std::move(frame));
+    ++outstanding_;
+    changed_.notify_all();
     return SubmitOutcome::accepted;
 }
 
 Result<ReceiveOutcome> MppVideoEncoding::receive(EncodedSample* output) {
-    if (output == nullptr) {
-        return makeError(domain::platform, ErrorCode::invalidArgument,
-                         "receive 需要一个可写的目标");
-    }
-    if (ready_.empty()) {
-        // 排空过且队列空了才是 endOfStream。没排空就只是"暂时没有"。
+    if (!output) return makeError(domain::platform, ErrorCode::invalidArgument,
+                                  "receive 需要一个可写的目标");
+    std::unique_lock lock(mutex_);
+    // 满队列时等待一个 credit，避免 session 的有限排空重试预算被忙轮询耗尽。
+    if (outstanding_ >= kMaxPending)
+        changed_.wait(lock, [this] { return failure_ || !ready_.empty(); });
+    if (failure_) return *failure_;
+    if (ready_.empty())
         return finished_ ? ReceiveOutcome::endOfStream : ReceiveOutcome::notReady;
-    }
     *output = std::move(ready_.front());
     ready_.pop_front();
+    --outstanding_;
     return ReceiveOutcome::produced;
 }
 
 Status MppVideoEncoding::drain() {
-    // MPP 的 EOS 要跟着**一帧**提交。这里没有帧可提交（调用方已经交完了），
-    // 所以只把队列标成结束——`encoder_->finished()` 为假时也不再要求补一帧：
-    // 那会凭空多出一帧画面。
+    std::unique_lock lock(mutex_);
     finished_ = true;
+    changed_.wait(lock, [this] { return failure_ || (queued_.empty() && !active_); });
+    if (failure_) return *failure_;
     return success();
 }
 

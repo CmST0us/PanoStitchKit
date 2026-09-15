@@ -14,6 +14,9 @@
 // 没有 dma_heap 的机器上返回 77（ctest 记为 Skipped）。
 
 #include <cstdio>
+#include <atomic>
+#include <thread>
+#include <array>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -215,6 +218,29 @@ int main() {
                       "DMA-BUF 池拒绝同号但属于主机域的描述符");
             }
         }
+    }
+
+    // Concurrent allocation/lookup/retirement models the encoder worker and producer.
+    {
+        auto shared = DmaBufResourcePool::create();
+        if (!shared) return 1;
+        std::atomic<bool> valid{true};
+        std::array<std::thread, 4> workers;
+        for (auto& worker : workers) worker = std::thread([&] {
+            for (unsigned i = 0; i != 200; ++i) {
+                auto lease = shared.value()->acquireImage(rgba8(64, 32));
+                if (!lease) { valid = false; return; }
+                auto image = shared.value()->imageFor(lease.value().descriptor());
+                if (!image || !image.value().validate()) { valid = false; return; }
+                auto published = std::move(lease).value().publish(pano::Completion{});
+                if (!published || !published.value().valid()) { valid = false; return; }
+                (void)shared.value()->liveBytes();
+            }
+        });
+        for (auto& worker : workers) worker.join();
+        check(valid && shared.value()->liveAllocationCount() == 0 &&
+                  shared.value()->freeBlockCount() <= workers.size(),
+              "并发分配、查询及释放保持代次和池容量正确");
     }
 
     // ---- 不认识的格式如实拒绝 ----

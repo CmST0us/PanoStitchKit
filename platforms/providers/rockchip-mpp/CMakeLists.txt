@@ -16,6 +16,8 @@ else()
     set(PANO_MPP_ENCODER src/hevc_encoder_unavailable.cpp)
 endif()
 
+find_package(Threads REQUIRED)
+
 add_library(pano_provider_rockchip_mpp STATIC
     src/hevc_decoder_validate.cpp
     src/hevc_encoder_validate.cpp
@@ -31,7 +33,8 @@ target_include_directories(pano_provider_rockchip_mpp
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(pano_provider_rockchip_mpp
     PUBLIC Pano::Core Pano::Contracts Pano::ContainerHevc Pano::InteropDmaBuf
-           Pano::HostProvider Pano::VideoProtocol)
+           Pano::HostProvider Pano::VideoProtocol
+    PRIVATE Threads::Threads)
 if(PANOSTITCHKIT_HAS_MPP)
     target_include_directories(pano_provider_rockchip_mpp
         PRIVATE "${PANOSTITCHKIT_MPP_INCLUDE_DIR}")

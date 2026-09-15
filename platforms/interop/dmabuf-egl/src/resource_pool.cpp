@@ -50,6 +50,7 @@ Result<std::shared_ptr<DmaBufResourcePool>> DmaBufResourcePool::create(
 
 Result<WritableLease> DmaBufResourcePool::acquireImage(
     const ImageDescriptor& descriptor) {
+    std::lock_guard lock(mutex_);
     if (!alive_) {
         return makeError(domain::platform, ErrorCode::deviceLost,
                          "DMA-BUF 资源池已标记为丢失，不再分配");
@@ -119,6 +120,7 @@ const DmaBufResourcePool::Block* DmaBufResourcePool::find(
 
 Result<Image> DmaBufResourcePool::imageFor(
     const ResourceDescriptor& resource) const {
+    std::lock_guard lock(mutex_);
     const Block* block = find(resource);
     if (block == nullptr) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -129,15 +131,17 @@ Result<Image> DmaBufResourcePool::imageFor(
 
 void DmaBufResourcePool::onLeaseReleased(
     const ResourceDescriptor& descriptor) noexcept {
+    std::lock_guard lock(mutex_);
     const auto found = blocks_.find(descriptor.allocation.value());
     if (found == blocks_.end()) return;
     found->second.inUse = false;
 }
 
-bool DmaBufResourcePool::alive() const noexcept { return alive_; }
-void DmaBufResourcePool::markLost() noexcept { alive_ = false; }
+bool DmaBufResourcePool::alive() const noexcept { std::lock_guard lock(mutex_); return alive_; }
+void DmaBufResourcePool::markLost() noexcept { std::lock_guard lock(mutex_); alive_ = false; }
 
 std::size_t DmaBufResourcePool::liveAllocationCount() const noexcept {
+    std::lock_guard lock(mutex_);
     std::size_t count = 0;
     for (const auto& entry : blocks_) {
         if (entry.second.inUse) ++count;
@@ -146,6 +150,7 @@ std::size_t DmaBufResourcePool::liveAllocationCount() const noexcept {
 }
 
 std::size_t DmaBufResourcePool::freeBlockCount() const noexcept {
+    std::lock_guard lock(mutex_);
     std::size_t count = 0;
     for (const auto& entry : blocks_) {
         if (!entry.second.inUse) ++count;
@@ -154,10 +159,12 @@ std::size_t DmaBufResourcePool::freeBlockCount() const noexcept {
 }
 
 std::uint64_t DmaBufResourcePool::reuseCount() const noexcept {
+    std::lock_guard lock(mutex_);
     return reuseCount_;
 }
 
 std::uint64_t DmaBufResourcePool::liveBytes() const noexcept {
+    std::lock_guard lock(mutex_);
     std::uint64_t total = 0;
     for (const auto& entry : blocks_) {
         if (entry.second.inUse) total += entry.second.image.sizeBytes;
