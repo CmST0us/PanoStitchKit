@@ -68,42 +68,6 @@ int main() {
     check(!limits.seamWidths.empty(), "重叠宽度表非空");
     check(!limits.highPrecisionOutputWidths.empty(), "高精度全景宽度表非空");
 
-    // Working eyes may be reduced without changing sensor/calibration facts.
-    {
-        auto request = baseline();
-        request.computeBackend = recipe::Oq101ComputeBackend::metal;
-        request.inputWidth = request.inputHeight = 3840;
-        request.outputWidth = 3840; request.outputHeight = 1920;
-        request.inputScale = 2;
-        auto nativeFacts = facts();
-        nativeFacts.sensorWidth = nativeFacts.sensorHeight = 3840;
-        auto reduced = recipe::resolveOq101Configuration(request, nativeFacts);
-        check(bool(reduced), "half-size Metal eyes resolve");
-        if (reduced) {
-            const auto& c = reduced.value().configuration;
-            check(c.inputWidth == 3840 && c.inputHeight == 3840 && c.inputScale == 2,
-                  "original sensor dimensions retained");
-            check(c.seamWidth == 3840 && c.seamHeight == 384, "seam follows 2K working eyes");
-            recipe::Oq101GraphOptions options; options.transcode = true;
-            auto graph = recipe::buildOq101StageGraph(c, options);
-            check(bool(graph), "half-size graph resolves");
-            if (graph) for (const auto& stage : graph.value().stages) {
-                if (stage.stage == recipe::kOq101DecodeStage)
-                    check(stage.output.width == 3840, "decoder remains native");
-                if (stage.stage == recipe::kOq101P010DecodeStage)
-                    check(stage.output.width == 1920 && stage.output.height == 1920 &&
-                          stage.computeProbe->kernel == recipe::kP010DecodeHalfKernel,
-                          "GPU conversion produces 2K eyes");
-            }
-        }
-        request.inputScale = 0;
-        check(!recipe::resolveOq101Configuration(request, nativeFacts), "zero scale rejected");
-        request.inputScale = 2; request.computeBackend = recipe::Oq101ComputeBackend::cpu;
-        check(!recipe::resolveOq101Configuration(request, nativeFacts), "unsupported CPU reduction rejected");
-        request.computeBackend = recipe::Oq101ComputeBackend::metal; request.highPrecision = true;
-        check(!recipe::resolveOq101Configuration(request, nativeFacts), "high precision reduction rejected");
-    }
-
     // ---- 表里的每一个重叠宽度都真的能解析 ----
     {
         std::size_t accepted = 0;

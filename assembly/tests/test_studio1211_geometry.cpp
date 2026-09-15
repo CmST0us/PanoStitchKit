@@ -186,22 +186,6 @@ int main() {
               (sources ? std::string() : "：" + sources.error().describe()));
     if (!sources) return 1;
 
-    {
-        auto working = configuration;
-        working.inputScale = 2;
-        working.outputWidth = 3840; working.outputHeight = 1920;
-        auto reduced = makeOq101GeometrySources(metadata, working);
-        check(bool(reduced), "2K working eyes accept original sensor metadata");
-        if (reduced) {
-            check(reduced.value().setup.meshOptions.sensorWidth == 3840 &&
-                  reduced.value().setup.meshOptions.sensorHeight == 3840,
-                  "input reduction preserves calibration coordinate dimensions");
-            check(reduced.value().sliceInputs.sensorHeight == sources.value().sliceInputs.sensorHeight &&
-                  reduced.value().globalFacts.sensorHeight == sources.value().globalFacts.sensorHeight,
-                  "input reduction preserves physical sensor row timing");
-        }
-    }
-
     // ---- 片段级 ----
     {
         check(sources.value().setup.meshOptions.gridWidth ==

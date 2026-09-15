@@ -69,10 +69,15 @@ inline float psk_pack_unorm(uint code, uint shift, uint mask) {
     return float(word) * (1.0f / 65535.0f);
 }
 
-inline half4 psk_decode_pixel(
-    texture2d<float, access::read> y_plane,
-    texture2d<float, access::read> cbcr_plane,
-    constant P010Parameters& parameters, uint2 gid) {
+kernel void psk_p010_decode(
+    texture2d<float, access::read> y_plane [[texture(0)]],
+    texture2d<float, access::read> cbcr_plane [[texture(1)]],
+    texture2d<half, access::write> rgba [[texture(2)]],
+    constant P010Parameters& parameters [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= rgba.get_width() || gid.y >= rgba.get_height()) {
+        return;
+    }
 
     uint y_code = psk_unpack_code(
         y_plane.read(gid).r,
@@ -103,35 +108,7 @@ inline half4 psk_decode_pixel(
     float r = psk_clip_unit(psk_dot3(parameters.ycbcr_to_r, y, cb, cr));
     float g = psk_clip_unit(psk_dot3(parameters.ycbcr_to_g, y, cb, cr));
     float b = psk_clip_unit(psk_dot3(parameters.ycbcr_to_b, y, cb, cr));
-    return half4(half(r), half(g), half(b), half(1.0f));
-}
-
-kernel void psk_p010_decode(
-    texture2d<float, access::read> y_plane [[texture(0)]],
-    texture2d<float, access::read> cbcr_plane [[texture(1)]],
-    texture2d<half, access::write> rgba [[texture(2)]],
-    constant P010Parameters& parameters [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= rgba.get_width() || gid.y >= rgba.get_height()) return;
-    rgba.write(psk_decode_pixel(y_plane, cbcr_plane, parameters, gid), gid);
-}
-
-kernel void psk_p010_decode_half(
-    texture2d<float, access::read> y_plane [[texture(0)]],
-    texture2d<float, access::read> cbcr_plane [[texture(1)]],
-    texture2d<half, access::write> rgba [[texture(2)]],
-    constant P010Parameters& parameters [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= rgba.get_width() || gid.y >= rgba.get_height()) return;
-    // Average each 2x2 cell. The reduced pixel center has the same normalized
-    // texture coordinate as the center of its source cell; downstream samplers
-    // therefore keep the original normalized calibration/rolling-shutter mesh.
-    uint2 p = gid * 2u;
-    float4 a = float4(psk_decode_pixel(y_plane, cbcr_plane, parameters, p));
-    float4 b = float4(psk_decode_pixel(y_plane, cbcr_plane, parameters, p+uint2(1,0)));
-    float4 c = float4(psk_decode_pixel(y_plane, cbcr_plane, parameters, p+uint2(0,1)));
-    float4 d = float4(psk_decode_pixel(y_plane, cbcr_plane, parameters, p+uint2(1,1)));
-    rgba.write(half4(((a+b)+(c+d))*0.25f), gid);
+    rgba.write(half4(half(r), half(g), half(b), half(1.0f)), gid);
 }
 
 inline float3 psk_read_rgb(
@@ -240,14 +217,14 @@ Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
 }
 
 Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> targets,
-                       std::size_t width, std::size_t height, void* commandBuffer, bool halfSize) {
+                       std::size_t width, std::size_t height, void* commandBuffer) {
     if (targets.empty() || !width || !height)
         return makeError(domain::platform, ErrorCode::invalidArgument, "Empty P010 decode batch");
     for (const auto &target : targets)
         if (!target.rgba || !target.luma || !target.chroma)
             return makeError(domain::platform, ErrorCode::invalidArgument,
                              "Invalid P010 decode target");
-    auto pipeline = context.computePipeline(halfSize ? "psk_p010_decode_half" : kP010Decode);
+    auto pipeline = context.computePipeline(kP010Decode);
     if (!pipeline) return std::move(pipeline).error();
     const ObjcRuntime& runtime = context.runtime();
     AutoreleasePool pool(runtime);

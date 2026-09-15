@@ -16,10 +16,10 @@
 // ## 几组尺寸彼此独立，不要互相推导
 //
 //   * **中间圆柱固定 3840×2160**，与最终全景尺寸无关；
-//   * **seam 的投影宽度跟着单眼工作尺寸（inputWidth/inputScale）**，不跟着输出视口——8K 的眼可以出 4K 全景；
+//   * **seam 的投影宽度跟着单眼输入宽**，不跟着输出视口——8K 的眼可以出 4K 全景；
 //   * **AI 光流高度固定 48**，宽度由 seam 几何整除得到。
 //
-// 输入缩放必须显式声明，不能由输出视口在底层隐式改变传感器标定。
+// 把其中任意一组按另一组缩放，都会在某些分辨率上恰好对得上、在另一些上错位。
 
 #include <cstddef>
 #include <cstdint>
@@ -50,9 +50,6 @@ struct Oq101Requirements {
     std::size_t outputWidth = 0;
     std::size_t outputHeight = 0;
 
-    // 1: native eyes; 2: GPU half-size eyes before stitching (ordinary Metal).
-    // Sensor dimensions and EIS timing remain native.
-    std::size_t inputScale = 1;
     bool highPrecision = false;
     Oq101ComputeBackend computeBackend = Oq101ComputeBackend::metal;
     Oq101InferenceBackend inferenceBackend = Oq101InferenceBackend::platformDefault;
@@ -93,15 +90,12 @@ struct Oq101Configuration {
     std::size_t outputHeight = 0;
     std::size_t meshWidth = 0;
     std::size_t meshHeight = 0;
-    // 跟着单眼工作尺寸，不跟着输出视口。
+    // 跟着单眼输入宽，不跟着输出视口。
     std::size_t seamWidth = 0;
     std::size_t seamHeight = 0;
     std::size_t seamFirstRow = 0;
     std::size_t flowWidth = 0;
     std::size_t flowHeight = 0;
-    // 1: native eyes; 2: GPU half-size eyes before stitching (ordinary Metal).
-    // Sensor dimensions and EIS timing remain native.
-    std::size_t inputScale = 1;
     bool highPrecision = false;
     Oq101ComputeBackend computeBackend = Oq101ComputeBackend::metal;
     Oq101InferenceBackend inferenceBackend = Oq101InferenceBackend::platformDefault;

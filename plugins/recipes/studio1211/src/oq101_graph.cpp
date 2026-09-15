@@ -145,15 +145,6 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
 
     StageGraph graph;
 
-    if (configuration.inputScale != 1U &&
-        (configuration.inputScale != 2U || !options.transcode ||
-         options.decodeOutput == Oq101DecodeOutput::nativeDmaBuf ||
-         configuration.computeBackend != Oq101ComputeBackend::metal ||
-         configuration.highPrecision || configuration.inputWidth % 4U ||
-         configuration.inputHeight % 4U)) {
-        return makeError(domain::contracts, ErrorCode::unsupported,
-                         "Half-size eyes require the ordinary Metal P010 graph");
-    }
     if (options.transcode) {
         StageRequirement decode;
         decode.stage = kOq101DecodeStage;
@@ -193,13 +184,13 @@ Result<StageGraph> buildOq101StageGraph(const Oq101Configuration& configuration,
             convert.stage = kOq101P010DecodeStage;
             convert.name = "OQ101 P010 → RGBA16Float";
             convert.capability = capabilities::computeProviding;
-            convert.output = makeRgba16Float(configuration.inputWidth / configuration.inputScale,
-                                             configuration.inputHeight / configuration.inputScale);
+            convert.output = makeRgba16Float(configuration.inputWidth,
+                                             configuration.inputHeight);
             // 一次两只眼。分两次派发也行，但那样这一步的输出就不是"一对眼睛"，
             // 下游要自己把两次结果配起来。
             convert.outputCount = 2;
             ComputeRequest convertProbe;
-            convertProbe.kernel = configuration.inputScale == 2U ? kP010DecodeHalfKernel : kP010DecodeKernel;
+            convertProbe.kernel = kP010DecodeKernel;
             convertProbe.imageInputCount = 2;
             convertProbe.bufferInputCount = 0;
             convertProbe.parameterBytes = sizeof(P010DecodeKernelParameters);

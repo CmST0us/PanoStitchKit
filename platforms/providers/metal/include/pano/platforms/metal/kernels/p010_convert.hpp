@@ -62,7 +62,6 @@ Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,
 Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
                       void* chroma, std::size_t width, std::size_t height);
 
-// halfSize selects 2:1 input reduction with 2x2 box filtering.
 // Encode several independent surfaces. With no command buffer, submit and wait
 // once; otherwise only encode. The caller must retain resources until completion.
 struct P010DecodeTarget {
@@ -71,7 +70,7 @@ struct P010DecodeTarget {
     void *chroma;
 };
 Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> targets,
-                       std::size_t width, std::size_t height, void* commandBuffer = nullptr, bool halfSize = false);
+                       std::size_t width, std::size_t height, void* commandBuffer = nullptr);
 
 // RGBA16Float → P010。
 Result<P010Buffer> encodeP010(MetalContext& context, MetalResourceCache& cache,

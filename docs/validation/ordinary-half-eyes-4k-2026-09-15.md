@@ -1,5 +1,7 @@
 # 4K export with 2K working eyes — 2026-09-15
 
+Historical experiment: reverted at the user’s request. The current CLI again stitches native 3840×3840 eyes and only changes the final output viewport to 4K.
+
 Ordinary Metal 4K exports from 3840×3840 eyes now reduce each eye to 1920×1920 before stitching. The CLI selects `inputScale=2` for this case. The SDK exposes that setting explicitly, defaulting to native input size. Other configurations retain their existing behavior; unsupported half-size CPU/GLES/high-precision requests fail rather than silently producing a different pipeline.
 
 The new Metal P010 conversion kernel performs decoded-RGB 2×2 box filtering in the existing decode/PanoRect command batch. It writes only the reduced RGBA textures. Both PanoRect and Cylinder consume those textures. Seam geometry follows the working width: 3840×384 instead of 7680×768. Cylinder remains 3840×2160. HEVC decoding still produces native P010; this is not decoder-side reduced-resolution decoding. Sensor dimensions, calibration and IMU readout timing remain original, while normalized texture coordinates apply to the reduced eyes. Compensation uses the actual working eye height.
