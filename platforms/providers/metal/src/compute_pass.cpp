@@ -36,15 +36,16 @@ Status encodeCompute(const ObjcRuntime& runtime, void* commandBuffer,
                            std::size_t(0), i + 1U);
     }
 
-    // 线程组：宽取执行宽度，高取剩下的商。写死 8×8 在执行宽度 32 的设备上只用
-    // 四分之一的 SIMD 通道——不报错，只是慢。
+    // Keep full SIMD rows, but do not equate the pipeline's legal maximum
+    // with its best scheduling granularity. Bound independent pixel kernels to
+    // 256 threads while respecting each pipeline's smaller hardware limit.
     const auto maximum =
         runtime.send<std::size_t>(dispatch.pipeline, "maxTotalThreadsPerThreadgroup");
     const auto executionWidth =
         runtime.send<std::size_t>(dispatch.pipeline, "threadExecutionWidth");
     const std::size_t groupWidth = std::max<std::size_t>(1U, executionWidth);
     const std::size_t groupHeight =
-        std::max<std::size_t>(1U, std::max<std::size_t>(1U, maximum) / groupWidth);
+        std::max<std::size_t>(1U, std::min<std::size_t>(256U, std::max<std::size_t>(1U, maximum)) / groupWidth);
     const MtlSize threadsPerGroup{groupWidth, groupHeight, 1U};
     const MtlSize grid{dispatch.width, dispatch.height, 1U};
     runtime.send<void>(encoder, "dispatchThreads:threadsPerThreadgroup:", grid,
