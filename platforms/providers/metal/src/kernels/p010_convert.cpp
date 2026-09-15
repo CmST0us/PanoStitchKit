@@ -217,7 +217,7 @@ Status decodeP010Into(MetalContext& context, void* rgba, void* luma,
 }
 
 Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> targets,
-                       std::size_t width, std::size_t height) {
+                       std::size_t width, std::size_t height, void* commandBuffer) {
     if (targets.empty() || !width || !height)
         return makeError(domain::platform, ErrorCode::invalidArgument, "Empty P010 decode batch");
     for (const auto &target : targets)
@@ -228,7 +228,7 @@ Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> 
     if (!pipeline) return std::move(pipeline).error();
     const ObjcRuntime& runtime = context.runtime();
     AutoreleasePool pool(runtime);
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    void* command = commandBuffer ? commandBuffer : runtime.send<void*>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::ioError,
                          "无法创建 P010 解码的 command buffer");
@@ -246,7 +246,7 @@ Status decodeP010Batch(MetalContext &context, std::span<const P010DecodeTarget> 
         if (Status ok = encodeCompute(runtime, command, dispatch); !ok)
             return ok;
     }
-    return commitAndWait(runtime, command, "Metal P010 解码");
+    return commandBuffer ? success() : commitAndWait(runtime, command, "Metal P010 解码");
 }
 
 Result<Rgba16FloatBuffer> decodeP010(MetalContext& context,

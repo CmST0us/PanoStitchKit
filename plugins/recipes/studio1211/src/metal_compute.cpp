@@ -219,7 +219,10 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
 
     std::shared_ptr<platforms::metal::MetalCommandBatch> incoming;
     if(batchCommands_) {
-        if(request.kernel==kCylinderCpstKernel)incoming=pool_->batchFor(images[2].lease().descriptor());
+        if(request.kernel==kPanoRectKernel) {
+            incoming=pool_->batchFor(images[0].lease().descriptor());
+            if(incoming != pool_->batchFor(images[1].lease().descriptor())) incoming.reset();
+        } else if(request.kernel==kCylinderCpstKernel)incoming=pool_->batchFor(images[2].lease().descriptor());
         else if(request.kernel==kGlobalRotationKernel || request.kernel==kP010EncodeKernel)
             incoming=pool_->batchFor(images[0].lease().descriptor());
     }
@@ -341,15 +344,32 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitP010Decode(
         if (!rgba) return std::move(rgba).error();
         targets[eye] = {rgba.value(), luma.value(), chroma.value()};
     }
-    if (auto ok = platforms::metal::kernels::decodeP010Batch(*context_, targets, params.width,
-                                                             params.height);
-        !ok)
-        return std::move(ok).error();
+    std::shared_ptr<platforms::metal::MetalCommandBatch> pending;
+    if (batchCommands_) {
+        auto created = platforms::metal::MetalCommandBatch::create(*context_, "Metal decode + PanoRect batch");
+        if (!created) return std::move(created).error();
+        pending = std::move(created).value();
+        for (const auto& image : images) pending->hold(image.lease());
+    }
+    auto encode = [&](void* command) {
+        return platforms::metal::kernels::decodeP010Batch(*context_, targets,
+                                                         params.width, params.height, command);
+    };
+    if (pending) {
+        auto appended = pending->append(encode);
+        if (!appended) return std::move(appended).error();
+    } else if (auto ok = encode(nullptr); !ok) return std::move(ok).error();
     for (std::size_t eye = 0; eye < images.size(); ++eye) {
-        auto lease = std::move(outputs[eye]).publish(immediateCompletion());
+        auto lease = std::move(outputs[eye]).publish(pending ? pending->completion() : immediateCompletion());
         if (!lease) return std::move(lease).error();
+        if (pending) {
+            pending->hold(lease.value());
+            if (auto ok = pool_->attachBatch(lease.value().descriptor(), pending); !ok)
+                return std::move(ok).error();
+        }
         published.push_back(std::move(lease).value());
     }
+    pendingBatch_ = std::move(pending);
     ++dispatches_;
     return published;
 }
@@ -521,11 +541,21 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitPanoRect(
                          "PanoRect 的带子越出全幅光栅");
     }
 
-    if (Status ok = platforms::metal::kernels::encodePanoRectInto(
-            *context_, resources, geometry);
-        !ok) {
-        return std::move(ok).error();
+    auto encode = [&](void* command) {
+        return platforms::metal::kernels::encodePanoRectInto(*context_, resources, geometry, command);
+    };
+    bool appended = false;
+    if (pendingBatch_) {
+        // Finish before returning: all masks, mesh buffers and output write
+        // leases remain live in this call, including failure paths.
+        auto result = pendingBatch_->append(encode, true);
+        if (!result) return std::move(result).error();
+        appended = result.value();
     }
+    if (!appended) {
+        if (auto ok = encode(nullptr); !ok) return std::move(ok).error();
+    }
+    pendingBatch_.reset();
 
     std::vector<ResourceLease> published;
     published.reserve(outputs.size());

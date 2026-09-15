@@ -81,9 +81,10 @@ struct PanoRectResources {
 //
 // `encodePanoRect` 是它的便利包装：从缓存取/上传出同一组资源再调这里。
 // 两条路走的是**同一段编码逻辑**，所以不会分叉。
+// 提供 commandBuffer 时只编码；调用方负责提交、等待及保活全部资源。
 Status encodePanoRectInto(MetalContext& context,
                           const PanoRectResources& resources,
-                          const PanoRectGeometry& geometry);
+                          const PanoRectGeometry& geometry, void* commandBuffer = nullptr);
 
 // 光栅化到缓存里的两张 BGRA8Unorm 纹理，返回它们。调用方负责读回。
 Result<PanoRectTargets> encodePanoRect(MetalContext& context,

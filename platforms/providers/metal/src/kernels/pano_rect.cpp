@@ -254,7 +254,7 @@ Status PanoRectResources::validate() const {
 
 Status encodePanoRectInto(MetalContext& context,
                           const PanoRectResources& resources,
-                          const PanoRectGeometry& geometry) {
+                          const PanoRectGeometry& geometry, void* commandBuffer) {
     if (Status ok = resources.validate(); !ok) return ok;
     if (Status ok = geometry.validate(); !ok) return ok;
 
@@ -270,7 +270,7 @@ Status encodePanoRectInto(MetalContext& context,
     auto pass = makeColorRenderPass(runtime, attachments);
     if (!pass) return std::move(pass).error();
 
-    void* command = runtime.send<void*>(context.commandQueue(), "commandBuffer");
+    void* command = commandBuffer ? commandBuffer : runtime.send<void*>(context.commandQueue(), "commandBuffer");
     if (command == nullptr) {
         return makeError(domain::platform, ErrorCode::internalError,
                          "无法创建 command buffer");
@@ -315,7 +315,7 @@ Status encodePanoRectInto(MetalContext& context,
         resources.indices, std::size_t(0));
     runtime.send<void>(encoder, "endEncoding");
 
-    return commitAndWait(runtime, command, "Metal PanoRect");
+    return commandBuffer ? success() : commitAndWait(runtime, command, "Metal PanoRect");
 }
 
 Status panoRect(MetalContext& context, MetalResourceCache& cache,
@@ -373,7 +373,7 @@ Status PanoRectResources::validate() const {
 }
 
 Status encodePanoRectInto(MetalContext&, const PanoRectResources&,
-                          const PanoRectGeometry&) {
+                          const PanoRectGeometry&, void*) {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");
 }
