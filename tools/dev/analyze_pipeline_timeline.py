@@ -60,6 +60,10 @@ def analyze(path, skip, end, trace_path):
             instants[r['name']].append(r)
     if any(starts.values()):
         raise ValueError('Incomplete timeline scopes')
+    unframed = collections.defaultdict(list)
+    for r, _, ms in spans:
+        if r['pts'] is None:
+            unframed[r['name']].append(ms)
     grouped = collections.defaultdict(list)
     by_thread = collections.defaultdict(lambda: collections.defaultdict(list))
     gpu_scopes = collections.defaultdict(list)
@@ -121,6 +125,8 @@ def analyze(path, skip, end, trace_path):
     result = {'record_count':len(records), 'frame_count':len(frames),
               'selected_frames':len(selected), 'selection':[skip,end],
               'cpu_scopes':{k:summary(v) for k,v in grouped.items()},
+              # Startup has no PTS; these scopes cover the entire recording.
+              'unframed_cpu_scopes':{k:summary(v) for k,v in unframed.items()},
               'cpu_scopes_by_thread':{t:{k:summary(v) for k,v in scopes.items()}
                                       for t,scopes in by_thread.items()},
               'frame_execute_threads':sorted({r['thread'] for r,_,_ in spans

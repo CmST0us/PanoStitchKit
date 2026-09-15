@@ -1,3 +1,4 @@
+#include "pano/core/timeline.hpp"
 #include "pano/recipes/studio1211/oq101_geometry.hpp"
 
 #include <cmath>
@@ -119,10 +120,12 @@ Result<Oq101FrameGeometry> Oq101GeometryDriver::advance(
     slave.effectiveSensorTemperature = effective.slave;
 
     EisPanoRollingCpuMeshState meshCandidate = meshState_;
+    TimelineScope meshScope{"geometry.mesh"};
     auto mesh = updateEisPanoRollingCpuMesh(
         meshCandidate, setup_.meshOptions, master, slave,
         setup_.requestedDerollingLevel, setup_.videoMode,
         setup_.rollingIndices);
+    meshScope.finish();
     if (!mesh) return std::move(mesh).error();
 
     // 全局那一路。**D 不重算**：它是片段级的，每帧重算会让画面跟着相机转过去。

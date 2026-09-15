@@ -35,6 +35,7 @@
 #include "pano/assembly/studio1211_geometry.hpp"
 #include "pano/cameras/dji/video_metadata.hpp"
 #include "pano/core/half.hpp"
+#include "pano/core/timeline.hpp"
 #include "pano/containers/osv/demuxer.hpp"
 #include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
@@ -428,11 +429,17 @@ Result<BackendDeviceID> deviceOfStage(const ExecutionPlan& plan, StageID stage) 
 }
 
 Status run(const Options& options) {
+    TimelineScope startup{"export.startup"};
+    TimelineScope sourcePhase{"export.source"};
     // ---- 一、素材 ----
+    TimelineScope metadataPhase{"export.metadata"};
     auto metadata = dji::readVideoMetadata(options.input);
     if (!metadata) return Status{std::move(metadata).error()};
+    metadataPhase.finish();
+    TimelineScope demuxPhase{"export.demux"};
     auto demuxer = osv::Demuxer::open(options.input);
     if (!demuxer) return Status{std::move(demuxer).error()};
+    demuxPhase.finish();
     const osv::DemuxInfo& info = demuxer.value()->info();
     // **两路码流与几何角色的对应关系由 schema 定**，见
     // `studio1211EyeRolesSwapped`：oq102 上容器的 camera00 在几何上是 slave。
@@ -451,9 +458,14 @@ Status run(const Options& options) {
     machineOptions.enableGpu = !options.hostOnly;
     machineOptions.appleEncoderPolicy = options.appleEncoderPolicy;
     std::printf("编码策略：%s\n", options.encoderPolicyName.c_str());
+    sourcePhase.finish();
+    TimelineScope probePhase{"export.probe"};
+    TimelineScope machineLifetime{"export.machine_lifetime"};
     auto probed = Machine::probe(machineOptions);
     if (!probed) return Status{std::move(probed).error()};
     Machine& machine = *probed.value();
+    probePhase.finish();
+    TimelineScope configurationPhase{"export.configuration"};
 
     // ---- 三、几何 ----
     recipe::Oq101Requirements requested;
@@ -488,6 +500,8 @@ Status run(const Options& options) {
         resolved.value().configuration;
 
     // ---- 四、provider ----
+    configurationPhase.finish();
+    TimelineScope providersPhase{"export.providers"};
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
     assets.gpuCompensation = !options.cpuCompensation;
@@ -513,6 +527,7 @@ Status run(const Options& options) {
     }
 #endif
     if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
+    providersPhase.finish();
     if (options.highPrecision) {
         // 模型根由资源布局给出，不在这里拼字符串：那份布局是被锁定的版本事实
         // （`resolveStudio1211Resources`），拼一遍就是第二份说法。
@@ -702,6 +717,7 @@ Status run(const Options& options) {
     }
 
     Context context = machine.makeContext();
+    TimelineScope preparePhase{"export.prepare_plan"};
     auto prepared = context.prepare(asset, composition, graph.value());
     if (!prepared) return Status{std::move(prepared).error()};
     // 计划落在哪儿、哪几条边经过主机：**导出前就说清楚**。
@@ -726,6 +742,9 @@ Status run(const Options& options) {
                     static_cast<unsigned long long>(hostBytes));
     }
 
+    preparePhase.finish();
+    TimelineScope sessionPhase{"export.session"};
+    TimelineScope sessionLifetime{"export.session_lifetime"};
     auto session = prepared.value().makeFrameSession();
     if (!session) return Status{std::move(session).error()};
     if (!session.value()->decodesInput() || !session.value()->encodesOutput()) {
@@ -733,6 +752,8 @@ Status run(const Options& options) {
                          "会话的形态不是从解码开始、到编码结束");
     }
 
+    sessionPhase.finish();
+    TimelineScope codecsPhase{"export.codecs"};
     // ---- 五、解码器与编码器 ----
     for (const auto& eye : {std::make_pair(kMaster, &masterStream),
                             std::make_pair(kSlave, &slaveStream)}) {
@@ -766,6 +787,8 @@ Status run(const Options& options) {
     //
     // 三样都按**那一步落在的设备**取上传口：遮罩与网格给 PanoRect，七张表给
     // Cylinder。同一台机器上它们通常是同一台设备，但那是计划的结论，不是前提。
+    codecsPhase.finish();
+    TimelineScope bindingsPhase{"export.bindings"};
     auto panoRectDevice =
         deviceOfStage(prepared.value().plan(), recipe::kOq101PanoRectStage);
     if (!panoRectDevice) return Status{std::move(panoRectDevice).error()};
@@ -858,6 +881,8 @@ Status run(const Options& options) {
         }
     }
 
+    bindingsPhase.finish();
+    TimelineScope pipelinePhase{"export.pipeline"};
     // Enable on the verified native Apple path; other backends retain their
     // existing thread-affinity and scheduling behavior.
     if (!options.serial && graphOptions.decodeDomain == ResourceDomainID{"metal"}) {
@@ -895,7 +920,11 @@ Status run(const Options& options) {
         graphOptions.encodeInput == recipe::Oq101EncodeInput::p010
         ? containers::mp4::StreamFormat::main10_420
         : containers::mp4::StreamFormat::main_420_8bit;
+    pipelinePhase.finish();
+    startup.finish();
+    TimelineScope transportPhase{"export.transport"};
     auto report = transportClip(*demuxer.value(), *session.value(), transport);
+    transportPhase.finish();
     if (!report) return Status{std::move(report).error()};
 
     std::printf(
@@ -910,6 +939,7 @@ Status run(const Options& options) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    TimelineScope lifecycle{"export.lifecycle"};
     auto options = parseOptions(argc, argv);
     if (!options) {
         std::fprintf(stderr, "%s\n", options.error().message().c_str());

@@ -1,6 +1,7 @@
 #include "pano/cameras/dji/video_metadata.hpp"
 
 #include <fstream>
+#include "pano/core/timeline.hpp"
 
 #include "pano/cameras/dji/metadata_schema.hpp"
 #include "pano/containers/isobmff/reader.hpp"
@@ -27,12 +28,15 @@ Result<VideoMetadata> parseSource(const isobmff::RandomAccessSource& source) {
     if (source.size() < 8) {
         return malformed("文件太短，不可能是 ISO BMFF");
     }
+    TimelineScope indexPhase{"metadata.index"};
     Result<isobmff::SampleIndex> index =
         isobmff::findSamples(source, kAcceptedEntryTypes,
                              kMaximumMetadataTracks);
     if (!index) return std::move(index).error();
     const isobmff::SampleIndex samples = std::move(index).value();
 
+    indexPhase.finish();
+    TimelineScope payloadPhase{"metadata.payloads"};
     VideoMetadata out;
     out.trackCount = samples.trackCount;
     out.sampleCount = samples.samples.size();
@@ -63,6 +67,8 @@ Result<VideoMetadata> parseSource(const isobmff::RandomAccessSource& source) {
         out.productSchema = std::move(name);
     }
 
+    payloadPhase.finish();
+    TimelineScope parsePhase{"metadata.parse"};
     // 第二遍：按机型解内容。schema 为 nullptr 时帧解析走结构推断。
     const MetadataSchema* schema = schemaFor(out.productSchema);
     for (std::size_t item = 0; item < payloads.size(); ++item) {
