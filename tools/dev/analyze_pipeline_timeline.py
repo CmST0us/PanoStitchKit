@@ -61,9 +61,26 @@ def analyze(path, skip, end, trace_path):
     if any(starts.values()):
         raise ValueError('Incomplete timeline scopes')
     grouped = collections.defaultdict(list)
+    by_thread = collections.defaultdict(lambda: collections.defaultdict(list))
+    gpu_scopes = collections.defaultdict(list)
     for r, _, ms in spans:
         if r['pts'] in selected:
             grouped[r['name']].append(ms)
+            by_thread[r['thread']][r['name']].append(ms)
+    # Command-buffer addresses can be reused. Match both frame identity and
+    # enclosing scope, never just the pointer or the nearest event in the log.
+    command_spans = collections.defaultdict(list)
+    for r, stop, _ in spans:
+        if r['pts'] in selected:
+            command_spans[(r['thread'], r['pts'], r['source'])].append((r, stop))
+    for r in instants['gpu.duration_us']:
+        if r['pts'] not in selected:
+            continue
+        candidates = [(began, stop) for began, stop in
+                      command_spans[(r['thread'], r['pts'], r['source'])]
+                      if began['wall'] <= r['wall'] <= stop]
+        name = min(candidates, key=lambda s: s[1]-s[0]['wall'])[0]['name'] if candidates else 'unmatched'
+        gpu_scopes[name].append(r['detail']/1000)
     points = collections.defaultdict(dict)
     for name in ['queue.push','queue.take','frame.ready','encoder.received','vt.encode.callback']:
         for r in instants[name]:
@@ -104,6 +121,11 @@ def analyze(path, skip, end, trace_path):
     result = {'record_count':len(records), 'frame_count':len(frames),
               'selected_frames':len(selected), 'selection':[skip,end],
               'cpu_scopes':{k:summary(v) for k,v in grouped.items()},
+              'cpu_scopes_by_thread':{t:{k:summary(v) for k,v in scopes.items()}
+                                      for t,scopes in by_thread.items()},
+              'frame_execute_threads':sorted({r['thread'] for r,_,_ in spans
+                                              if r['name']=='frame.execute' and r['pts'] in selected}),
+              'gpu_duration_by_scope':{k:summary(v) for k,v in gpu_scopes.items()},
               'queue_residency':deltas('queue.push','queue.take'),
               'pair_callback_to_take':pair_to_take,
               'execute_end_to_encode_callback':execute_to_callback,

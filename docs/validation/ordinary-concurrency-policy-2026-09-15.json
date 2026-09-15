@@ -1,0 +1,2596 @@
+{
+  "baseline": {
+    "run": {
+      "name": "baseline",
+      "frames": 600,
+      "rc": 0,
+      "seconds": 15.153670249972492,
+      "progress": {
+        "50": 2.586117000086233,
+        "100": 3.5314181249123067,
+        "150": 4.531915707979351,
+        "200": 5.7136789578944445,
+        "250": 6.887745083076879,
+        "300": 8.108585875015706,
+        "350": 9.33077908307314,
+        "400": 10.314811541931704,
+        "450": 11.477593374904245,
+        "500": 12.66561337490566,
+        "550": 13.905362041899934,
+        "600": 15.040266083087772
+      },
+      "fps": 44.17255728213161
+    },
+    "verification": {
+      "packets": 600,
+      "pictures_sha256": "3b30dcf6810a3cc020afd405cd5fb70fb23b6c0e1b0b6cb1f67c3dcd210ef8d5",
+      "matches_baseline": true,
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "nb_frames": "600"
+      },
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f"
+    },
+    "timeline": {
+      "record_count": 40782,
+      "frame_count": 600,
+      "selected_frames": 500,
+      "selection": [
+        50,
+        550
+      ],
+      "cpu_scopes": {
+        "vt.decode.call": {
+          "count": 1000,
+          "mean_ms": 0.756795,
+          "median_ms": 0.325,
+          "p95_ms": 2.972,
+          "total_ms": 756.795
+        },
+        "queue.wait_room": {
+          "count": 500,
+          "mean_ms": 0.241876,
+          "median_ms": 0.001,
+          "p95_ms": 0.794,
+          "total_ms": 120.938
+        },
+        "OQ101 decode": {
+          "count": 500,
+          "mean_ms": 0.002622,
+          "median_ms": 0.002,
+          "p95_ms": 0.005,
+          "total_ms": 1.311
+        },
+        "Metal P010 \u89e3\u7801": {
+          "count": 500,
+          "mean_ms": 3.15053,
+          "median_ms": 2.5389999999999997,
+          "p95_ms": 6.604,
+          "total_ms": 1575.265
+        },
+        "OQ101 P010 \u2192 RGBA16Float": {
+          "count": 500,
+          "mean_ms": 3.215308,
+          "median_ms": 2.5869999999999997,
+          "p95_ms": 6.685,
+          "total_ms": 1607.654
+        },
+        "Metal PanoRect": {
+          "count": 500,
+          "mean_ms": 1.45752,
+          "median_ms": 1.187,
+          "p95_ms": 2.722,
+          "total_ms": 728.76
+        },
+        "OQ101 PanoRect": {
+          "count": 500,
+          "mean_ms": 4.18004,
+          "median_ms": 3.2135,
+          "p95_ms": 10.09,
+          "total_ms": 2090.02
+        },
+        "ordinary preprocessing batch": {
+          "count": 500,
+          "mean_ms": 3.17792,
+          "median_ms": 2.2775,
+          "p95_ms": 7.867,
+          "total_ms": 1588.96
+        },
+        "OQ101 AI \u964d\u91c7\u6837": {
+          "count": 500,
+          "mean_ms": 3.297156,
+          "median_ms": 2.3795,
+          "p95_ms": 8.188,
+          "total_ms": 1648.578
+        },
+        "ordinary motion pair batch": {
+          "count": 500,
+          "mean_ms": 1.0069,
+          "median_ms": 0.405,
+          "p95_ms": 3.412,
+          "total_ms": 503.45
+        },
+        "OQ101 AI motion \u56fe": {
+          "count": 500,
+          "mean_ms": 1.074218,
+          "median_ms": 0.456,
+          "p95_ms": 3.451,
+          "total_ms": 537.109
+        },
+        "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+          "count": 1000,
+          "mean_ms": 4.5197,
+          "median_ms": 5.352,
+          "p95_ms": 10.599,
+          "total_ms": 4519.7
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 500,
+          "mean_ms": 6.676902,
+          "median_ms": 5.913,
+          "p95_ms": 12.568,
+          "total_ms": 3338.451
+        },
+        "compensation color statistics": {
+          "count": 500,
+          "mean_ms": 0.631288,
+          "median_ms": 0.435,
+          "p95_ms": 1.437,
+          "total_ms": 315.644
+        },
+        "OQ101 AI \u5408\u6210": {
+          "count": 500,
+          "mean_ms": 11.009006,
+          "median_ms": 9.7695,
+          "p95_ms": 19.325,
+          "total_ms": 5504.503
+        },
+        "OQ101 Cylinder": {
+          "count": 500,
+          "mean_ms": 0.18161,
+          "median_ms": 0.158,
+          "p95_ms": 0.245,
+          "total_ms": 90.805
+        },
+        "OQ101 global rotation": {
+          "count": 500,
+          "mean_ms": 0.071002,
+          "median_ms": 0.061,
+          "p95_ms": 0.114,
+          "total_ms": 35.501
+        },
+        "Metal postprocess batch": {
+          "count": 500,
+          "mean_ms": 6.542358,
+          "median_ms": 5.773,
+          "p95_ms": 10.641,
+          "total_ms": 3271.179
+        },
+        "OQ101 RGBA16Float \u2192 P010": {
+          "count": 500,
+          "mean_ms": 6.656714,
+          "median_ms": 5.869,
+          "p95_ms": 10.746,
+          "total_ms": 3328.357
+        },
+        "OQ101 encode": {
+          "count": 500,
+          "mean_ms": 0.001398,
+          "median_ms": 0.001,
+          "p95_ms": 0.003,
+          "total_ms": 0.6990000000000001
+        },
+        "frame.execute": {
+          "count": 500,
+          "mean_ms": 18.014352,
+          "median_ms": 16.579,
+          "p95_ms": 29.21,
+          "total_ms": 9007.176
+        },
+        "vt.encode.call": {
+          "count": 500,
+          "mean_ms": 0.865122,
+          "median_ms": 0.38,
+          "p95_ms": 3.901,
+          "total_ms": 432.561
+        },
+        "encoder.submit": {
+          "count": 500,
+          "mean_ms": 0.921206,
+          "median_ms": 0.41,
+          "p95_ms": 4.14,
+          "total_ms": 460.603
+        },
+        "queue.wait_frame": {
+          "count": 986,
+          "mean_ms": 0.9359918864097363,
+          "median_ms": 1.0745,
+          "p95_ms": 1.645,
+          "total_ms": 922.888
+        }
+      },
+      "cpu_scopes_by_thread": {
+        "16008323547669305681": {
+          "vt.decode.call": {
+            "count": 1000,
+            "mean_ms": 0.756795,
+            "median_ms": 0.325,
+            "p95_ms": 2.972,
+            "total_ms": 756.795
+          },
+          "queue.wait_room": {
+            "count": 500,
+            "mean_ms": 0.241876,
+            "median_ms": 0.001,
+            "p95_ms": 0.794,
+            "total_ms": 120.938
+          },
+          "OQ101 decode": {
+            "count": 500,
+            "mean_ms": 0.002622,
+            "median_ms": 0.002,
+            "p95_ms": 0.005,
+            "total_ms": 1.311
+          },
+          "Metal P010 \u89e3\u7801": {
+            "count": 500,
+            "mean_ms": 3.15053,
+            "median_ms": 2.5389999999999997,
+            "p95_ms": 6.604,
+            "total_ms": 1575.265
+          },
+          "OQ101 P010 \u2192 RGBA16Float": {
+            "count": 500,
+            "mean_ms": 3.215308,
+            "median_ms": 2.5869999999999997,
+            "p95_ms": 6.685,
+            "total_ms": 1607.654
+          },
+          "Metal PanoRect": {
+            "count": 500,
+            "mean_ms": 1.45752,
+            "median_ms": 1.187,
+            "p95_ms": 2.722,
+            "total_ms": 728.76
+          },
+          "OQ101 PanoRect": {
+            "count": 500,
+            "mean_ms": 4.18004,
+            "median_ms": 3.2135,
+            "p95_ms": 10.09,
+            "total_ms": 2090.02
+          },
+          "ordinary preprocessing batch": {
+            "count": 500,
+            "mean_ms": 3.17792,
+            "median_ms": 2.2775,
+            "p95_ms": 7.867,
+            "total_ms": 1588.96
+          },
+          "OQ101 AI \u964d\u91c7\u6837": {
+            "count": 500,
+            "mean_ms": 3.297156,
+            "median_ms": 2.3795,
+            "p95_ms": 8.188,
+            "total_ms": 1648.578
+          },
+          "ordinary motion pair batch": {
+            "count": 500,
+            "mean_ms": 1.0069,
+            "median_ms": 0.405,
+            "p95_ms": 3.412,
+            "total_ms": 503.45
+          },
+          "OQ101 AI motion \u56fe": {
+            "count": 500,
+            "mean_ms": 1.074218,
+            "median_ms": 0.456,
+            "p95_ms": 3.451,
+            "total_ms": 537.109
+          },
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 500,
+            "mean_ms": 8.984578,
+            "median_ms": 8.2095,
+            "p95_ms": 13.369,
+            "total_ms": 4492.289
+          }
+        },
+        "6176801744655141858": {
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 500,
+            "mean_ms": 0.054822,
+            "median_ms": 0.031,
+            "p95_ms": 0.075,
+            "total_ms": 27.411
+          },
+          "ordinary warp + compensation statistics": {
+            "count": 500,
+            "mean_ms": 6.676902,
+            "median_ms": 5.913,
+            "p95_ms": 12.568,
+            "total_ms": 3338.451
+          },
+          "compensation color statistics": {
+            "count": 500,
+            "mean_ms": 0.631288,
+            "median_ms": 0.435,
+            "p95_ms": 1.437,
+            "total_ms": 315.644
+          },
+          "OQ101 AI \u5408\u6210": {
+            "count": 500,
+            "mean_ms": 11.009006,
+            "median_ms": 9.7695,
+            "p95_ms": 19.325,
+            "total_ms": 5504.503
+          },
+          "OQ101 Cylinder": {
+            "count": 500,
+            "mean_ms": 0.18161,
+            "median_ms": 0.158,
+            "p95_ms": 0.245,
+            "total_ms": 90.805
+          },
+          "OQ101 global rotation": {
+            "count": 500,
+            "mean_ms": 0.071002,
+            "median_ms": 0.061,
+            "p95_ms": 0.114,
+            "total_ms": 35.501
+          },
+          "Metal postprocess batch": {
+            "count": 500,
+            "mean_ms": 6.542358,
+            "median_ms": 5.773,
+            "p95_ms": 10.641,
+            "total_ms": 3271.179
+          },
+          "OQ101 RGBA16Float \u2192 P010": {
+            "count": 500,
+            "mean_ms": 6.656714,
+            "median_ms": 5.869,
+            "p95_ms": 10.746,
+            "total_ms": 3328.357
+          },
+          "OQ101 encode": {
+            "count": 500,
+            "mean_ms": 0.001398,
+            "median_ms": 0.001,
+            "p95_ms": 0.003,
+            "total_ms": 0.6990000000000001
+          },
+          "frame.execute": {
+            "count": 500,
+            "mean_ms": 18.014352,
+            "median_ms": 16.579,
+            "p95_ms": 29.21,
+            "total_ms": 9007.176
+          },
+          "vt.encode.call": {
+            "count": 500,
+            "mean_ms": 0.865122,
+            "median_ms": 0.38,
+            "p95_ms": 3.901,
+            "total_ms": 432.561
+          },
+          "encoder.submit": {
+            "count": 500,
+            "mean_ms": 0.921206,
+            "median_ms": 0.41,
+            "p95_ms": 4.14,
+            "total_ms": 460.603
+          }
+        }
+      },
+      "frame_execute_threads": [
+        "6176801744655141858"
+      ],
+      "gpu_duration_by_scope": {
+        "Metal P010 \u89e3\u7801": {
+          "count": 500,
+          "mean_ms": 2.346312,
+          "median_ms": 2.0205,
+          "p95_ms": 4.763,
+          "total_ms": 1173.156
+        },
+        "Metal PanoRect": {
+          "count": 500,
+          "mean_ms": 1.09433,
+          "median_ms": 0.8885000000000001,
+          "p95_ms": 2.22,
+          "total_ms": 547.165
+        },
+        "ordinary preprocessing batch": {
+          "count": 500,
+          "mean_ms": 1.983036,
+          "median_ms": 1.7205,
+          "p95_ms": 3.736,
+          "total_ms": 991.518
+        },
+        "ordinary motion pair batch": {
+          "count": 500,
+          "mean_ms": 0.437578,
+          "median_ms": 0.107,
+          "p95_ms": 2.112,
+          "total_ms": 218.789
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 500,
+          "mean_ms": 5.55734,
+          "median_ms": 5.2125,
+          "p95_ms": 8.78,
+          "total_ms": 2778.67
+        },
+        "compensation color statistics": {
+          "count": 500,
+          "mean_ms": 0.212672,
+          "median_ms": 0.149,
+          "p95_ms": 0.515,
+          "total_ms": 106.336
+        },
+        "Metal postprocess batch": {
+          "count": 500,
+          "mean_ms": 4.871506,
+          "median_ms": 4.346500000000001,
+          "p95_ms": 8.07,
+          "total_ms": 2435.753
+        }
+      },
+      "queue_residency": {
+        "count": 500,
+        "mean_ms": 0.866766,
+        "median_ms": 0.3495,
+        "p95_ms": 3.327,
+        "total_ms": 433.383
+      },
+      "pair_callback_to_take": {
+        "count": 500,
+        "mean_ms": 38.440636,
+        "median_ms": 37.041,
+        "p95_ms": 56.178,
+        "total_ms": 19220.318
+      },
+      "execute_end_to_encode_callback": {
+        "count": 500,
+        "mean_ms": 92.210984,
+        "median_ms": 88.83699999999999,
+        "p95_ms": 139.351,
+        "total_ms": 46105.492
+      },
+      "encode_submit_to_callback": {
+        "count": 500,
+        "mean_ms": 92.14307,
+        "median_ms": 88.7955,
+        "p95_ms": 139.305,
+        "total_ms": 46071.535
+      },
+      "encode_outstanding_at_submit": {
+        "7": 21,
+        "6": 52,
+        "8": 23,
+        "9": 15,
+        "5": 52,
+        "4": 313,
+        "3": 7,
+        "2": 16,
+        "1": 1
+      },
+      "ready_to_received": {
+        "count": 500,
+        "mean_ms": 141.383902,
+        "median_ms": 141.0035,
+        "p95_ms": 181.234,
+        "total_ms": 70691.951
+      },
+      "callback_errors": 0,
+      "encoder_backpressure_events": 0,
+      "queue_depth_on_take": {
+        "0": 500
+      },
+      "gpu_duration": {
+        "count": 3500,
+        "mean_ms": 2.357539142857143,
+        "median_ms": 1.5845,
+        "p95_ms": 6.597,
+        "total_ms": 8251.387
+      },
+      "note": "Inclusive CPU scopes must not be summed with nested children; callback latency includes queueing."
+    }
+  },
+  "ane": {
+    "run": {
+      "name": "ane",
+      "frames": 600,
+      "rc": 0,
+      "seconds": 18.857239709002897,
+      "progress": {
+        "50": 6.459512292174622,
+        "100": 7.501780959079042,
+        "150": 8.445814500097185,
+        "200": 9.601838459027931,
+        "250": 10.836133250035346,
+        "300": 12.030825667083263,
+        "350": 13.285599500173703,
+        "400": 14.42898775008507,
+        "450": 15.52838533418253,
+        "500": 16.74455420905724,
+        "550": 17.70903883408755,
+        "600": 18.719209792092443
+      },
+      "fps": 44.44631497486804
+    },
+    "verification": {
+      "packets": 600,
+      "pictures_sha256": "3b30dcf6810a3cc020afd405cd5fb70fb23b6c0e1b0b6cb1f67c3dcd210ef8d5",
+      "matches_baseline": true,
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "nb_frames": "600"
+      },
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f"
+    },
+    "timeline": {
+      "record_count": 40706,
+      "frame_count": 600,
+      "selected_frames": 500,
+      "selection": [
+        50,
+        550
+      ],
+      "cpu_scopes": {
+        "vt.decode.call": {
+          "count": 1000,
+          "mean_ms": 0.78541,
+          "median_ms": 0.324,
+          "p95_ms": 3.035,
+          "total_ms": 785.41
+        },
+        "queue.wait_room": {
+          "count": 500,
+          "mean_ms": 0.233612,
+          "median_ms": 0.001,
+          "p95_ms": 0.704,
+          "total_ms": 116.806
+        },
+        "OQ101 decode": {
+          "count": 500,
+          "mean_ms": 0.002604,
+          "median_ms": 0.002,
+          "p95_ms": 0.005,
+          "total_ms": 1.302
+        },
+        "Metal P010 \u89e3\u7801": {
+          "count": 500,
+          "mean_ms": 3.228174,
+          "median_ms": 2.4610000000000003,
+          "p95_ms": 6.887,
+          "total_ms": 1614.087
+        },
+        "OQ101 P010 \u2192 RGBA16Float": {
+          "count": 500,
+          "mean_ms": 3.332076,
+          "median_ms": 2.551,
+          "p95_ms": 6.993,
+          "total_ms": 1666.038
+        },
+        "Metal PanoRect": {
+          "count": 500,
+          "mean_ms": 1.425994,
+          "median_ms": 1.1925,
+          "p95_ms": 2.528,
+          "total_ms": 712.997
+        },
+        "OQ101 PanoRect": {
+          "count": 500,
+          "mean_ms": 3.898028,
+          "median_ms": 3.1565000000000003,
+          "p95_ms": 7.728,
+          "total_ms": 1949.014
+        },
+        "ordinary preprocessing batch": {
+          "count": 500,
+          "mean_ms": 3.09088,
+          "median_ms": 2.3295000000000003,
+          "p95_ms": 6.664,
+          "total_ms": 1545.44
+        },
+        "OQ101 AI \u964d\u91c7\u6837": {
+          "count": 500,
+          "mean_ms": 3.210156,
+          "median_ms": 2.426,
+          "p95_ms": 6.935,
+          "total_ms": 1605.078
+        },
+        "ordinary motion pair batch": {
+          "count": 500,
+          "mean_ms": 0.957696,
+          "median_ms": 0.3825,
+          "p95_ms": 3.118,
+          "total_ms": 478.848
+        },
+        "OQ101 AI motion \u56fe": {
+          "count": 500,
+          "mean_ms": 1.00738,
+          "median_ms": 0.426,
+          "p95_ms": 3.165,
+          "total_ms": 503.69
+        },
+        "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+          "count": 1000,
+          "mean_ms": 4.442259,
+          "median_ms": 5.4165,
+          "p95_ms": 10.434,
+          "total_ms": 4442.259
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 500,
+          "mean_ms": 6.724108,
+          "median_ms": 5.8525,
+          "p95_ms": 12.392,
+          "total_ms": 3362.054
+        },
+        "compensation color statistics": {
+          "count": 500,
+          "mean_ms": 0.589152,
+          "median_ms": 0.44,
+          "p95_ms": 1.166,
+          "total_ms": 294.576
+        },
+        "OQ101 AI \u5408\u6210": {
+          "count": 500,
+          "mean_ms": 10.97219,
+          "median_ms": 9.241,
+          "p95_ms": 20.536,
+          "total_ms": 5486.095
+        },
+        "OQ101 Cylinder": {
+          "count": 500,
+          "mean_ms": 0.176906,
+          "median_ms": 0.16,
+          "p95_ms": 0.231,
+          "total_ms": 88.453
+        },
+        "OQ101 global rotation": {
+          "count": 500,
+          "mean_ms": 0.070226,
+          "median_ms": 0.061,
+          "p95_ms": 0.115,
+          "total_ms": 35.113
+        },
+        "Metal postprocess batch": {
+          "count": 500,
+          "mean_ms": 6.67861,
+          "median_ms": 5.9105,
+          "p95_ms": 11.409,
+          "total_ms": 3339.305
+        },
+        "OQ101 RGBA16Float \u2192 P010": {
+          "count": 500,
+          "mean_ms": 6.7545399999999995,
+          "median_ms": 5.9805,
+          "p95_ms": 11.496,
+          "total_ms": 3377.27
+        },
+        "OQ101 encode": {
+          "count": 500,
+          "mean_ms": 0.001412,
+          "median_ms": 0.001,
+          "p95_ms": 0.003,
+          "total_ms": 0.706
+        },
+        "frame.execute": {
+          "count": 500,
+          "mean_ms": 18.096087999999998,
+          "median_ms": 16.13,
+          "p95_ms": 30.364,
+          "total_ms": 9048.044
+        },
+        "vt.encode.call": {
+          "count": 500,
+          "mean_ms": 0.72643,
+          "median_ms": 0.378,
+          "p95_ms": 1.903,
+          "total_ms": 363.215
+        },
+        "encoder.submit": {
+          "count": 500,
+          "mean_ms": 0.775494,
+          "median_ms": 0.408,
+          "p95_ms": 2.124,
+          "total_ms": 387.747
+        },
+        "queue.wait_frame": {
+          "count": 931,
+          "mean_ms": 0.9097056928034372,
+          "median_ms": 1.045,
+          "p95_ms": 1.557,
+          "total_ms": 846.936
+        }
+      },
+      "cpu_scopes_by_thread": {
+        "15531919793131535658": {
+          "vt.decode.call": {
+            "count": 1000,
+            "mean_ms": 0.78541,
+            "median_ms": 0.324,
+            "p95_ms": 3.035,
+            "total_ms": 785.41
+          },
+          "queue.wait_room": {
+            "count": 500,
+            "mean_ms": 0.233612,
+            "median_ms": 0.001,
+            "p95_ms": 0.704,
+            "total_ms": 116.806
+          },
+          "OQ101 decode": {
+            "count": 500,
+            "mean_ms": 0.002604,
+            "median_ms": 0.002,
+            "p95_ms": 0.005,
+            "total_ms": 1.302
+          },
+          "Metal P010 \u89e3\u7801": {
+            "count": 500,
+            "mean_ms": 3.228174,
+            "median_ms": 2.4610000000000003,
+            "p95_ms": 6.887,
+            "total_ms": 1614.087
+          },
+          "OQ101 P010 \u2192 RGBA16Float": {
+            "count": 500,
+            "mean_ms": 3.332076,
+            "median_ms": 2.551,
+            "p95_ms": 6.993,
+            "total_ms": 1666.038
+          },
+          "Metal PanoRect": {
+            "count": 500,
+            "mean_ms": 1.425994,
+            "median_ms": 1.1925,
+            "p95_ms": 2.528,
+            "total_ms": 712.997
+          },
+          "OQ101 PanoRect": {
+            "count": 500,
+            "mean_ms": 3.898028,
+            "median_ms": 3.1565000000000003,
+            "p95_ms": 7.728,
+            "total_ms": 1949.014
+          },
+          "ordinary preprocessing batch": {
+            "count": 500,
+            "mean_ms": 3.09088,
+            "median_ms": 2.3295000000000003,
+            "p95_ms": 6.664,
+            "total_ms": 1545.44
+          },
+          "OQ101 AI \u964d\u91c7\u6837": {
+            "count": 500,
+            "mean_ms": 3.210156,
+            "median_ms": 2.426,
+            "p95_ms": 6.935,
+            "total_ms": 1605.078
+          },
+          "ordinary motion pair batch": {
+            "count": 500,
+            "mean_ms": 0.957696,
+            "median_ms": 0.3825,
+            "p95_ms": 3.118,
+            "total_ms": 478.848
+          },
+          "OQ101 AI motion \u56fe": {
+            "count": 500,
+            "mean_ms": 1.00738,
+            "median_ms": 0.426,
+            "p95_ms": 3.165,
+            "total_ms": 503.69
+          },
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 500,
+            "mean_ms": 8.823216,
+            "median_ms": 8.103,
+            "p95_ms": 12.435,
+            "total_ms": 4411.608
+          }
+        },
+        "6176801744655141858": {
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 500,
+            "mean_ms": 0.061302,
+            "median_ms": 0.03,
+            "p95_ms": 0.077,
+            "total_ms": 30.651
+          },
+          "ordinary warp + compensation statistics": {
+            "count": 500,
+            "mean_ms": 6.724108,
+            "median_ms": 5.8525,
+            "p95_ms": 12.392,
+            "total_ms": 3362.054
+          },
+          "compensation color statistics": {
+            "count": 500,
+            "mean_ms": 0.589152,
+            "median_ms": 0.44,
+            "p95_ms": 1.166,
+            "total_ms": 294.576
+          },
+          "OQ101 AI \u5408\u6210": {
+            "count": 500,
+            "mean_ms": 10.97219,
+            "median_ms": 9.241,
+            "p95_ms": 20.536,
+            "total_ms": 5486.095
+          },
+          "OQ101 Cylinder": {
+            "count": 500,
+            "mean_ms": 0.176906,
+            "median_ms": 0.16,
+            "p95_ms": 0.231,
+            "total_ms": 88.453
+          },
+          "OQ101 global rotation": {
+            "count": 500,
+            "mean_ms": 0.070226,
+            "median_ms": 0.061,
+            "p95_ms": 0.115,
+            "total_ms": 35.113
+          },
+          "Metal postprocess batch": {
+            "count": 500,
+            "mean_ms": 6.67861,
+            "median_ms": 5.9105,
+            "p95_ms": 11.409,
+            "total_ms": 3339.305
+          },
+          "OQ101 RGBA16Float \u2192 P010": {
+            "count": 500,
+            "mean_ms": 6.7545399999999995,
+            "median_ms": 5.9805,
+            "p95_ms": 11.496,
+            "total_ms": 3377.27
+          },
+          "OQ101 encode": {
+            "count": 500,
+            "mean_ms": 0.001412,
+            "median_ms": 0.001,
+            "p95_ms": 0.003,
+            "total_ms": 0.706
+          },
+          "frame.execute": {
+            "count": 500,
+            "mean_ms": 18.096087999999998,
+            "median_ms": 16.13,
+            "p95_ms": 30.364,
+            "total_ms": 9048.044
+          },
+          "vt.encode.call": {
+            "count": 500,
+            "mean_ms": 0.72643,
+            "median_ms": 0.378,
+            "p95_ms": 1.903,
+            "total_ms": 363.215
+          },
+          "encoder.submit": {
+            "count": 500,
+            "mean_ms": 0.775494,
+            "median_ms": 0.408,
+            "p95_ms": 2.124,
+            "total_ms": 387.747
+          }
+        }
+      },
+      "frame_execute_threads": [
+        "6176801744655141858"
+      ],
+      "gpu_duration_by_scope": {
+        "Metal P010 \u89e3\u7801": {
+          "count": 500,
+          "mean_ms": 2.361156,
+          "median_ms": 1.845,
+          "p95_ms": 4.742,
+          "total_ms": 1180.578
+        },
+        "Metal PanoRect": {
+          "count": 500,
+          "mean_ms": 1.077874,
+          "median_ms": 0.891,
+          "p95_ms": 2.116,
+          "total_ms": 538.937
+        },
+        "ordinary preprocessing batch": {
+          "count": 500,
+          "mean_ms": 1.880814,
+          "median_ms": 1.718,
+          "p95_ms": 3.148,
+          "total_ms": 940.407
+        },
+        "ordinary motion pair batch": {
+          "count": 500,
+          "mean_ms": 0.39753,
+          "median_ms": 0.106,
+          "p95_ms": 2.064,
+          "total_ms": 198.765
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 500,
+          "mean_ms": 5.686492,
+          "median_ms": 5.2185,
+          "p95_ms": 9.234,
+          "total_ms": 2843.246
+        },
+        "compensation color statistics": {
+          "count": 500,
+          "mean_ms": 0.208232,
+          "median_ms": 0.1615,
+          "p95_ms": 0.489,
+          "total_ms": 104.116
+        },
+        "Metal postprocess batch": {
+          "count": 500,
+          "mean_ms": 4.923374,
+          "median_ms": 4.420999999999999,
+          "p95_ms": 8.479,
+          "total_ms": 2461.687
+        }
+      },
+      "queue_residency": {
+        "count": 500,
+        "mean_ms": 0.862978,
+        "median_ms": 0.3575,
+        "p95_ms": 3.153,
+        "total_ms": 431.489
+      },
+      "pair_callback_to_take": {
+        "count": 500,
+        "mean_ms": 37.735554,
+        "median_ms": 36.7325,
+        "p95_ms": 53.76,
+        "total_ms": 18867.777
+      },
+      "execute_end_to_encode_callback": {
+        "count": 500,
+        "mean_ms": 82.818754,
+        "median_ms": 84.5955,
+        "p95_ms": 103.607,
+        "total_ms": 41409.377
+      },
+      "encode_submit_to_callback": {
+        "count": 500,
+        "mean_ms": 82.756382,
+        "median_ms": 84.5555,
+        "p95_ms": 103.561,
+        "total_ms": 41378.191
+      },
+      "encode_outstanding_at_submit": {
+        "2": 21,
+        "1": 3,
+        "3": 14,
+        "4": 331,
+        "5": 93,
+        "6": 33,
+        "7": 5
+      },
+      "ready_to_received": {
+        "count": 500,
+        "mean_ms": 132.134574,
+        "median_ms": 134.3275,
+        "p95_ms": 161.883,
+        "total_ms": 66067.287
+      },
+      "callback_errors": 0,
+      "encoder_backpressure_events": 0,
+      "queue_depth_on_take": {
+        "0": 500
+      },
+      "gpu_duration": {
+        "count": 3500,
+        "mean_ms": 2.3622102857142857,
+        "median_ms": 1.5234999999999999,
+        "p95_ms": 6.666,
+        "total_ms": 8267.736
+      },
+      "note": "Inclusive CPU scopes must not be summed with nested children; callback latency includes queueing."
+    }
+  },
+  "ane-long": {
+    "run": {
+      "name": "ane-long",
+      "frames": 3000,
+      "rc": 0,
+      "seconds": 65.62969208392315,
+      "progress": {
+        "50": 2.164731791941449,
+        "100": 3.3248085000086576,
+        "150": 4.476241041906178,
+        "200": 5.501318291993812,
+        "250": 6.436033708974719,
+        "300": 7.697990542044863,
+        "350": 8.63761058403179,
+        "400": 9.601733041927218,
+        "450": 10.67047516698949,
+        "500": 11.896832583937794,
+        "550": 13.156383666908368,
+        "600": 14.337075042072684,
+        "650": 15.3328648339957,
+        "700": 16.304829749977216,
+        "750": 17.344343125121668,
+        "800": 18.528809333918616,
+        "850": 19.632241500075907,
+        "900": 20.7893910841085,
+        "950": 21.89522658404894,
+        "1000": 22.822933749994263,
+        "1050": 23.821431499905884,
+        "1100": 24.907980459043756,
+        "1150": 26.07206854200922,
+        "1200": 27.18252362497151,
+        "1250": 28.354239583946764,
+        "1300": 29.51744612492621,
+        "1350": 30.66891545895487,
+        "1400": 31.70798599999398,
+        "1450": 32.81188162509352,
+        "1500": 33.891373709077016,
+        "1550": 34.99860700010322,
+        "1600": 36.15161016699858,
+        "1650": 37.288127209059894,
+        "1700": 38.59937558392994,
+        "1750": 39.852394291898236,
+        "1800": 41.00888604205102,
+        "1850": 42.13225954212248,
+        "1900": 43.178836416918784,
+        "1950": 44.226579000009224,
+        "2000": 45.26549254194833,
+        "2050": 46.190108959097415,
+        "2100": 47.26359933405183,
+        "2150": 48.24841691693291,
+        "2200": 49.20403450005688,
+        "2250": 50.13689333410002,
+        "2300": 51.069979833904654,
+        "2350": 52.08668112498708,
+        "2400": 53.087094666901976,
+        "2450": 54.015045708976686,
+        "2500": 55.08449604199268,
+        "2550": 56.079417292028666,
+        "2600": 56.99956733407453,
+        "2650": 57.9365400839597,
+        "2700": 59.01476916694082,
+        "2750": 60.06445808405988,
+        "2800": 61.21808187500574,
+        "2850": 62.1893907089252,
+        "2900": 63.13635745900683,
+        "2950": 64.25144554208964,
+        "3000": 65.501242792001
+      },
+      "fps": 46.70886611377588
+    },
+    "verification": {
+      "packets": 3000,
+      "pictures_sha256": "d9612dcc0743a3bd6b4b6e4283e0f5895bca240b33464b93533e7af1b56e166a",
+      "matches_baseline": true,
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "nb_frames": "3000"
+      },
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f"
+    },
+    "timeline": {
+      "record_count": 203540,
+      "frame_count": 3000,
+      "selected_frames": 2900,
+      "selection": [
+        50,
+        2950
+      ],
+      "cpu_scopes": {
+        "vt.decode.call": {
+          "count": 5800,
+          "mean_ms": 0.7137182758620689,
+          "median_ms": 0.326,
+          "p95_ms": 2.506,
+          "total_ms": 4139.566
+        },
+        "queue.wait_room": {
+          "count": 2900,
+          "mean_ms": 0.25068724137931037,
+          "median_ms": 0.001,
+          "p95_ms": 1.324,
+          "total_ms": 726.993
+        },
+        "OQ101 decode": {
+          "count": 2900,
+          "mean_ms": 0.0026379310344827587,
+          "median_ms": 0.002,
+          "p95_ms": 0.005,
+          "total_ms": 7.65
+        },
+        "Metal P010 \u89e3\u7801": {
+          "count": 2900,
+          "mean_ms": 2.9961782758620688,
+          "median_ms": 2.3265000000000002,
+          "p95_ms": 6.364,
+          "total_ms": 8688.917
+        },
+        "OQ101 P010 \u2192 RGBA16Float": {
+          "count": 2900,
+          "mean_ms": 3.0645431034482757,
+          "median_ms": 2.3955,
+          "p95_ms": 6.452,
+          "total_ms": 8887.175
+        },
+        "Metal PanoRect": {
+          "count": 2900,
+          "mean_ms": 1.4561344827586207,
+          "median_ms": 1.202,
+          "p95_ms": 2.644,
+          "total_ms": 4222.79
+        },
+        "OQ101 PanoRect": {
+          "count": 2900,
+          "mean_ms": 3.8797286206896553,
+          "median_ms": 3.206,
+          "p95_ms": 7.317,
+          "total_ms": 11251.213
+        },
+        "ordinary preprocessing batch": {
+          "count": 2900,
+          "mean_ms": 2.8265044827586205,
+          "median_ms": 2.207,
+          "p95_ms": 5.878,
+          "total_ms": 8196.863
+        },
+        "OQ101 AI \u964d\u91c7\u6837": {
+          "count": 2900,
+          "mean_ms": 2.940795517241379,
+          "median_ms": 2.3045,
+          "p95_ms": 6.083,
+          "total_ms": 8528.307
+        },
+        "ordinary motion pair batch": {
+          "count": 2900,
+          "mean_ms": 0.9317651724137931,
+          "median_ms": 0.355,
+          "p95_ms": 3.167,
+          "total_ms": 2702.119
+        },
+        "OQ101 AI motion \u56fe": {
+          "count": 2900,
+          "mean_ms": 0.9862672413793103,
+          "median_ms": 0.397,
+          "p95_ms": 3.244,
+          "total_ms": 2860.175
+        },
+        "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+          "count": 5800,
+          "mean_ms": 4.328967068965517,
+          "median_ms": 6.6735,
+          "p95_ms": 9.831,
+          "total_ms": 25108.009
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 2900,
+          "mean_ms": 6.245888965517241,
+          "median_ms": 5.5495,
+          "p95_ms": 11.252,
+          "total_ms": 18113.078
+        },
+        "compensation color statistics": {
+          "count": 2900,
+          "mean_ms": 0.5805986206896552,
+          "median_ms": 0.432,
+          "p95_ms": 1.26,
+          "total_ms": 1683.736
+        },
+        "OQ101 AI \u5408\u6210": {
+          "count": 2900,
+          "mean_ms": 10.25614896551724,
+          "median_ms": 8.887,
+          "p95_ms": 18.685,
+          "total_ms": 29742.832
+        },
+        "OQ101 Cylinder": {
+          "count": 2900,
+          "mean_ms": 0.1863,
+          "median_ms": 0.163,
+          "p95_ms": 0.219,
+          "total_ms": 540.27
+        },
+        "OQ101 global rotation": {
+          "count": 2900,
+          "mean_ms": 0.07173310344827587,
+          "median_ms": 0.063,
+          "p95_ms": 0.109,
+          "total_ms": 208.026
+        },
+        "Metal postprocess batch": {
+          "count": 2900,
+          "mean_ms": 6.138925862068965,
+          "median_ms": 5.523,
+          "p95_ms": 9.925,
+          "total_ms": 17802.885
+        },
+        "OQ101 RGBA16Float \u2192 P010": {
+          "count": 2900,
+          "mean_ms": 6.2205537931034485,
+          "median_ms": 5.593500000000001,
+          "p95_ms": 10.081,
+          "total_ms": 18039.606
+        },
+        "OQ101 encode": {
+          "count": 2900,
+          "mean_ms": 0.002291034482758621,
+          "median_ms": 0.001,
+          "p95_ms": 0.003,
+          "total_ms": 6.644
+        },
+        "frame.execute": {
+          "count": 2900,
+          "mean_ms": 16.82525379310345,
+          "median_ms": 15.091999999999999,
+          "p95_ms": 27.594,
+          "total_ms": 48793.236
+        },
+        "vt.encode.call": {
+          "count": 2900,
+          "mean_ms": 0.9575389655172414,
+          "median_ms": 0.387,
+          "p95_ms": 4.748,
+          "total_ms": 2776.863
+        },
+        "encoder.submit": {
+          "count": 2900,
+          "mean_ms": 1.006083448275862,
+          "median_ms": 0.418,
+          "p95_ms": 4.939,
+          "total_ms": 2917.642
+        },
+        "queue.wait_frame": {
+          "count": 5549,
+          "mean_ms": 0.9021056046134438,
+          "median_ms": 1.06,
+          "p95_ms": 1.545,
+          "total_ms": 5005.784
+        }
+      },
+      "cpu_scopes_by_thread": {
+        "13019019539899167117": {
+          "vt.decode.call": {
+            "count": 5800,
+            "mean_ms": 0.7137182758620689,
+            "median_ms": 0.326,
+            "p95_ms": 2.506,
+            "total_ms": 4139.566
+          },
+          "queue.wait_room": {
+            "count": 2900,
+            "mean_ms": 0.25068724137931037,
+            "median_ms": 0.001,
+            "p95_ms": 1.324,
+            "total_ms": 726.993
+          },
+          "OQ101 decode": {
+            "count": 2900,
+            "mean_ms": 0.0026379310344827587,
+            "median_ms": 0.002,
+            "p95_ms": 0.005,
+            "total_ms": 7.65
+          },
+          "Metal P010 \u89e3\u7801": {
+            "count": 2900,
+            "mean_ms": 2.9961782758620688,
+            "median_ms": 2.3265000000000002,
+            "p95_ms": 6.364,
+            "total_ms": 8688.917
+          },
+          "OQ101 P010 \u2192 RGBA16Float": {
+            "count": 2900,
+            "mean_ms": 3.0645431034482757,
+            "median_ms": 2.3955,
+            "p95_ms": 6.452,
+            "total_ms": 8887.175
+          },
+          "Metal PanoRect": {
+            "count": 2900,
+            "mean_ms": 1.4561344827586207,
+            "median_ms": 1.202,
+            "p95_ms": 2.644,
+            "total_ms": 4222.79
+          },
+          "OQ101 PanoRect": {
+            "count": 2900,
+            "mean_ms": 3.8797286206896553,
+            "median_ms": 3.206,
+            "p95_ms": 7.317,
+            "total_ms": 11251.213
+          },
+          "ordinary preprocessing batch": {
+            "count": 2900,
+            "mean_ms": 2.8265044827586205,
+            "median_ms": 2.207,
+            "p95_ms": 5.878,
+            "total_ms": 8196.863
+          },
+          "OQ101 AI \u964d\u91c7\u6837": {
+            "count": 2900,
+            "mean_ms": 2.940795517241379,
+            "median_ms": 2.3045,
+            "p95_ms": 6.083,
+            "total_ms": 8528.307
+          },
+          "ordinary motion pair batch": {
+            "count": 2900,
+            "mean_ms": 0.9317651724137931,
+            "median_ms": 0.355,
+            "p95_ms": 3.167,
+            "total_ms": 2702.119
+          },
+          "OQ101 AI motion \u56fe": {
+            "count": 2900,
+            "mean_ms": 0.9862672413793103,
+            "median_ms": 0.397,
+            "p95_ms": 3.244,
+            "total_ms": 2860.175
+          },
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 2900,
+            "mean_ms": 8.605302068965518,
+            "median_ms": 8.0775,
+            "p95_ms": 11.815,
+            "total_ms": 24955.376
+          }
+        },
+        "6176801744655141858": {
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 2900,
+            "mean_ms": 0.05263206896551724,
+            "median_ms": 0.031,
+            "p95_ms": 0.074,
+            "total_ms": 152.633
+          },
+          "ordinary warp + compensation statistics": {
+            "count": 2900,
+            "mean_ms": 6.245888965517241,
+            "median_ms": 5.5495,
+            "p95_ms": 11.252,
+            "total_ms": 18113.078
+          },
+          "compensation color statistics": {
+            "count": 2900,
+            "mean_ms": 0.5805986206896552,
+            "median_ms": 0.432,
+            "p95_ms": 1.26,
+            "total_ms": 1683.736
+          },
+          "OQ101 AI \u5408\u6210": {
+            "count": 2900,
+            "mean_ms": 10.25614896551724,
+            "median_ms": 8.887,
+            "p95_ms": 18.685,
+            "total_ms": 29742.832
+          },
+          "OQ101 Cylinder": {
+            "count": 2900,
+            "mean_ms": 0.1863,
+            "median_ms": 0.163,
+            "p95_ms": 0.219,
+            "total_ms": 540.27
+          },
+          "OQ101 global rotation": {
+            "count": 2900,
+            "mean_ms": 0.07173310344827587,
+            "median_ms": 0.063,
+            "p95_ms": 0.109,
+            "total_ms": 208.026
+          },
+          "Metal postprocess batch": {
+            "count": 2900,
+            "mean_ms": 6.138925862068965,
+            "median_ms": 5.523,
+            "p95_ms": 9.925,
+            "total_ms": 17802.885
+          },
+          "OQ101 RGBA16Float \u2192 P010": {
+            "count": 2900,
+            "mean_ms": 6.2205537931034485,
+            "median_ms": 5.593500000000001,
+            "p95_ms": 10.081,
+            "total_ms": 18039.606
+          },
+          "OQ101 encode": {
+            "count": 2900,
+            "mean_ms": 0.002291034482758621,
+            "median_ms": 0.001,
+            "p95_ms": 0.003,
+            "total_ms": 6.644
+          },
+          "frame.execute": {
+            "count": 2900,
+            "mean_ms": 16.82525379310345,
+            "median_ms": 15.091999999999999,
+            "p95_ms": 27.594,
+            "total_ms": 48793.236
+          },
+          "vt.encode.call": {
+            "count": 2900,
+            "mean_ms": 0.9575389655172414,
+            "median_ms": 0.387,
+            "p95_ms": 4.748,
+            "total_ms": 2776.863
+          },
+          "encoder.submit": {
+            "count": 2900,
+            "mean_ms": 1.006083448275862,
+            "median_ms": 0.418,
+            "p95_ms": 4.939,
+            "total_ms": 2917.642
+          }
+        }
+      },
+      "frame_execute_threads": [
+        "6176801744655141858"
+      ],
+      "gpu_duration_by_scope": {
+        "Metal P010 \u89e3\u7801": {
+          "count": 2900,
+          "mean_ms": 2.218401379310345,
+          "median_ms": 1.7565,
+          "p95_ms": 4.407,
+          "total_ms": 6433.364
+        },
+        "Metal PanoRect": {
+          "count": 2900,
+          "mean_ms": 1.0868034482758622,
+          "median_ms": 0.893,
+          "p95_ms": 2.1,
+          "total_ms": 3151.73
+        },
+        "ordinary preprocessing batch": {
+          "count": 2900,
+          "mean_ms": 1.9019803448275863,
+          "median_ms": 1.716,
+          "p95_ms": 3.401,
+          "total_ms": 5515.743
+        },
+        "ordinary motion pair batch": {
+          "count": 2900,
+          "mean_ms": 0.3866003448275862,
+          "median_ms": 0.106,
+          "p95_ms": 2.029,
+          "total_ms": 1121.141
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 2900,
+          "mean_ms": 5.377474827586207,
+          "median_ms": 5.055,
+          "p95_ms": 8.566,
+          "total_ms": 15594.677
+        },
+        "compensation color statistics": {
+          "count": 2900,
+          "mean_ms": 0.22484689655172413,
+          "median_ms": 0.174,
+          "p95_ms": 0.588,
+          "total_ms": 652.056
+        },
+        "Metal postprocess batch": {
+          "count": 2900,
+          "mean_ms": 4.704574137931035,
+          "median_ms": 4.2535,
+          "p95_ms": 7.364,
+          "total_ms": 13643.265
+        }
+      },
+      "queue_residency": {
+        "count": 2900,
+        "mean_ms": 0.8036886206896552,
+        "median_ms": 0.283,
+        "p95_ms": 3.097,
+        "total_ms": 2330.697
+      },
+      "pair_callback_to_take": {
+        "count": 2900,
+        "mean_ms": 36.047178275862066,
+        "median_ms": 33.607,
+        "p95_ms": 53.261,
+        "total_ms": 104536.817
+      },
+      "execute_end_to_encode_callback": {
+        "count": 2900,
+        "mean_ms": 97.51230241379311,
+        "median_ms": 90.72,
+        "p95_ms": 153.076,
+        "total_ms": 282785.677
+      },
+      "encode_submit_to_callback": {
+        "count": 2900,
+        "mean_ms": 97.44383068965517,
+        "median_ms": 90.62049999999999,
+        "p95_ms": 153.024,
+        "total_ms": 282587.109
+      },
+      "encode_outstanding_at_submit": {
+        "3": 25,
+        "2": 78,
+        "1": 10,
+        "4": 1315,
+        "5": 513,
+        "6": 293,
+        "7": 257,
+        "8": 187,
+        "9": 222
+      },
+      "ready_to_received": {
+        "count": 2900,
+        "mean_ms": 142.95419896551724,
+        "median_ms": 140.313,
+        "p95_ms": 188.131,
+        "total_ms": 414567.177
+      },
+      "callback_errors": 0,
+      "encoder_backpressure_events": 0,
+      "queue_depth_on_take": {
+        "0": 2900
+      },
+      "gpu_duration": {
+        "count": 20300,
+        "mean_ms": 2.271525911330049,
+        "median_ms": 1.511,
+        "p95_ms": 6.199,
+        "total_ms": 46111.976
+      },
+      "note": "Inclusive CPU scopes must not be summed with nested children; callback latency includes queueing."
+    }
+  },
+  "serial": {
+    "run": {
+      "name": "serial",
+      "frames": 600,
+      "rc": 0,
+      "seconds": 23.562582541955635,
+      "progress": {
+        "50": 3.3322635418735445,
+        "100": 5.250238291919231,
+        "150": 7.104755332926288,
+        "200": 8.94805704196915,
+        "250": 10.877413041889668,
+        "300": 12.527875208063051,
+        "350": 14.517680832883343,
+        "400": 16.1656962078996,
+        "450": 18.015438667032868,
+        "500": 20.047276332974434,
+        "550": 21.945156124886125,
+        "600": 23.44589504203759
+      },
+      "fps": 26.86310028223849
+    },
+    "verification": {
+      "packets": 600,
+      "pictures_sha256": "3b30dcf6810a3cc020afd405cd5fb70fb23b6c0e1b0b6cb1f67c3dcd210ef8d5",
+      "matches_baseline": true,
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "nb_frames": "600"
+      },
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f"
+    },
+    "timeline": {
+      "record_count": 42692,
+      "frame_count": 600,
+      "selected_frames": 500,
+      "selection": [
+        50,
+        550
+      ],
+      "cpu_scopes": {
+        "vt.decode.call": {
+          "count": 1000,
+          "mean_ms": 1.245276,
+          "median_ms": 0.409,
+          "p95_ms": 5.573,
+          "total_ms": 1245.276
+        },
+        "queue.wait_room": {
+          "count": 500,
+          "mean_ms": 0.190166,
+          "median_ms": 0.001,
+          "p95_ms": 0.758,
+          "total_ms": 95.083
+        },
+        "OQ101 decode": {
+          "count": 500,
+          "mean_ms": 0.002598,
+          "median_ms": 0.002,
+          "p95_ms": 0.005,
+          "total_ms": 1.299
+        },
+        "Metal P010 \u89e3\u7801": {
+          "count": 500,
+          "mean_ms": 3.912108,
+          "median_ms": 2.3895,
+          "p95_ms": 11.858,
+          "total_ms": 1956.054
+        },
+        "OQ101 P010 \u2192 RGBA16Float": {
+          "count": 500,
+          "mean_ms": 4.023534,
+          "median_ms": 2.4539999999999997,
+          "p95_ms": 11.902,
+          "total_ms": 2011.767
+        },
+        "Metal PanoRect": {
+          "count": 500,
+          "mean_ms": 6.750466,
+          "median_ms": 5.4665,
+          "p95_ms": 15.537,
+          "total_ms": 3375.233
+        },
+        "OQ101 PanoRect": {
+          "count": 500,
+          "mean_ms": 9.497978,
+          "median_ms": 7.927,
+          "p95_ms": 18.905,
+          "total_ms": 4748.989
+        },
+        "ordinary preprocessing batch": {
+          "count": 500,
+          "mean_ms": 4.103388,
+          "median_ms": 2.7824999999999998,
+          "p95_ms": 11.17,
+          "total_ms": 2051.694
+        },
+        "OQ101 AI \u964d\u91c7\u6837": {
+          "count": 500,
+          "mean_ms": 4.278324,
+          "median_ms": 2.908,
+          "p95_ms": 11.294,
+          "total_ms": 2139.162
+        },
+        "ordinary motion pair batch": {
+          "count": 500,
+          "mean_ms": 6.10796,
+          "median_ms": 5.8105,
+          "p95_ms": 14.718,
+          "total_ms": 3053.98
+        },
+        "OQ101 AI motion \u56fe": {
+          "count": 500,
+          "mean_ms": 6.212286,
+          "median_ms": 5.8525,
+          "p95_ms": 14.785,
+          "total_ms": 3106.143
+        },
+        "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+          "count": 1000,
+          "mean_ms": 5.019351,
+          "median_ms": 6.4195,
+          "p95_ms": 13.949,
+          "total_ms": 5019.351
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 500,
+          "mean_ms": 8.722372,
+          "median_ms": 7.676500000000001,
+          "p95_ms": 16.933,
+          "total_ms": 4361.186
+        },
+        "compensation color statistics": {
+          "count": 500,
+          "mean_ms": 2.115052,
+          "median_ms": 0.8685,
+          "p95_ms": 8.715,
+          "total_ms": 1057.526
+        },
+        "OQ101 AI \u5408\u6210": {
+          "count": 500,
+          "mean_ms": 16.265672,
+          "median_ms": 14.4315,
+          "p95_ms": 29.716,
+          "total_ms": 8132.836
+        },
+        "OQ101 Cylinder": {
+          "count": 500,
+          "mean_ms": 0.218836,
+          "median_ms": 0.167,
+          "p95_ms": 0.37,
+          "total_ms": 109.418
+        },
+        "OQ101 global rotation": {
+          "count": 500,
+          "mean_ms": 0.12979,
+          "median_ms": 0.064,
+          "p95_ms": 0.13,
+          "total_ms": 64.895
+        },
+        "Metal postprocess batch": {
+          "count": 500,
+          "mean_ms": 9.08755,
+          "median_ms": 7.997,
+          "p95_ms": 16.54,
+          "total_ms": 4543.775
+        },
+        "OQ101 RGBA16Float \u2192 P010": {
+          "count": 500,
+          "mean_ms": 9.189662,
+          "median_ms": 8.1295,
+          "p95_ms": 16.683,
+          "total_ms": 4594.831
+        },
+        "OQ101 encode": {
+          "count": 500,
+          "mean_ms": 0.00256,
+          "median_ms": 0.002,
+          "p95_ms": 0.003,
+          "total_ms": 1.28
+        },
+        "frame.execute": {
+          "count": 500,
+          "mean_ms": 25.964316,
+          "median_ms": 24.095,
+          "p95_ms": 42.348,
+          "total_ms": 12982.158
+        },
+        "vt.encode.call": {
+          "count": 500,
+          "mean_ms": 1.049978,
+          "median_ms": 0.4635,
+          "p95_ms": 3.092,
+          "total_ms": 524.989
+        },
+        "encoder.submit": {
+          "count": 500,
+          "mean_ms": 1.122546,
+          "median_ms": 0.5025,
+          "p95_ms": 3.305,
+          "total_ms": 561.273
+        },
+        "queue.wait_frame": {
+          "count": 1745,
+          "mean_ms": 1.3881203438395415,
+          "median_ms": 1.352,
+          "p95_ms": 3.445,
+          "total_ms": 2422.27
+        }
+      },
+      "cpu_scopes_by_thread": {
+        "13127932774323054940": {
+          "vt.decode.call": {
+            "count": 1000,
+            "mean_ms": 1.245276,
+            "median_ms": 0.409,
+            "p95_ms": 5.573,
+            "total_ms": 1245.276
+          },
+          "queue.wait_room": {
+            "count": 500,
+            "mean_ms": 0.190166,
+            "median_ms": 0.001,
+            "p95_ms": 0.758,
+            "total_ms": 95.083
+          },
+          "OQ101 decode": {
+            "count": 500,
+            "mean_ms": 0.002598,
+            "median_ms": 0.002,
+            "p95_ms": 0.005,
+            "total_ms": 1.299
+          },
+          "Metal P010 \u89e3\u7801": {
+            "count": 500,
+            "mean_ms": 3.912108,
+            "median_ms": 2.3895,
+            "p95_ms": 11.858,
+            "total_ms": 1956.054
+          },
+          "OQ101 P010 \u2192 RGBA16Float": {
+            "count": 500,
+            "mean_ms": 4.023534,
+            "median_ms": 2.4539999999999997,
+            "p95_ms": 11.902,
+            "total_ms": 2011.767
+          },
+          "Metal PanoRect": {
+            "count": 500,
+            "mean_ms": 6.750466,
+            "median_ms": 5.4665,
+            "p95_ms": 15.537,
+            "total_ms": 3375.233
+          },
+          "OQ101 PanoRect": {
+            "count": 500,
+            "mean_ms": 9.497978,
+            "median_ms": 7.927,
+            "p95_ms": 18.905,
+            "total_ms": 4748.989
+          },
+          "ordinary preprocessing batch": {
+            "count": 500,
+            "mean_ms": 4.103388,
+            "median_ms": 2.7824999999999998,
+            "p95_ms": 11.17,
+            "total_ms": 2051.694
+          },
+          "OQ101 AI \u964d\u91c7\u6837": {
+            "count": 500,
+            "mean_ms": 4.278324,
+            "median_ms": 2.908,
+            "p95_ms": 11.294,
+            "total_ms": 2139.162
+          },
+          "ordinary motion pair batch": {
+            "count": 500,
+            "mean_ms": 6.10796,
+            "median_ms": 5.8105,
+            "p95_ms": 14.718,
+            "total_ms": 3053.98
+          },
+          "OQ101 AI motion \u56fe": {
+            "count": 500,
+            "mean_ms": 6.212286,
+            "median_ms": 5.8525,
+            "p95_ms": 14.785,
+            "total_ms": 3106.143
+          },
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 500,
+            "mean_ms": 9.944244,
+            "median_ms": 8.8455,
+            "p95_ms": 15.665,
+            "total_ms": 4972.122
+          }
+        },
+        "6176801744655141858": {
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 500,
+            "mean_ms": 0.094458,
+            "median_ms": 0.055,
+            "p95_ms": 0.171,
+            "total_ms": 47.229
+          },
+          "ordinary warp + compensation statistics": {
+            "count": 500,
+            "mean_ms": 8.722372,
+            "median_ms": 7.676500000000001,
+            "p95_ms": 16.933,
+            "total_ms": 4361.186
+          },
+          "compensation color statistics": {
+            "count": 500,
+            "mean_ms": 2.115052,
+            "median_ms": 0.8685,
+            "p95_ms": 8.715,
+            "total_ms": 1057.526
+          },
+          "OQ101 AI \u5408\u6210": {
+            "count": 500,
+            "mean_ms": 16.265672,
+            "median_ms": 14.4315,
+            "p95_ms": 29.716,
+            "total_ms": 8132.836
+          },
+          "OQ101 Cylinder": {
+            "count": 500,
+            "mean_ms": 0.218836,
+            "median_ms": 0.167,
+            "p95_ms": 0.37,
+            "total_ms": 109.418
+          },
+          "OQ101 global rotation": {
+            "count": 500,
+            "mean_ms": 0.12979,
+            "median_ms": 0.064,
+            "p95_ms": 0.13,
+            "total_ms": 64.895
+          },
+          "Metal postprocess batch": {
+            "count": 500,
+            "mean_ms": 9.08755,
+            "median_ms": 7.997,
+            "p95_ms": 16.54,
+            "total_ms": 4543.775
+          },
+          "OQ101 RGBA16Float \u2192 P010": {
+            "count": 500,
+            "mean_ms": 9.189662,
+            "median_ms": 8.1295,
+            "p95_ms": 16.683,
+            "total_ms": 4594.831
+          },
+          "OQ101 encode": {
+            "count": 500,
+            "mean_ms": 0.00256,
+            "median_ms": 0.002,
+            "p95_ms": 0.003,
+            "total_ms": 1.28
+          },
+          "frame.execute": {
+            "count": 500,
+            "mean_ms": 25.964316,
+            "median_ms": 24.095,
+            "p95_ms": 42.348,
+            "total_ms": 12982.158
+          },
+          "vt.encode.call": {
+            "count": 500,
+            "mean_ms": 1.049978,
+            "median_ms": 0.4635,
+            "p95_ms": 3.092,
+            "total_ms": 524.989
+          },
+          "encoder.submit": {
+            "count": 500,
+            "mean_ms": 1.122546,
+            "median_ms": 0.5025,
+            "p95_ms": 3.305,
+            "total_ms": 561.273
+          }
+        }
+      },
+      "frame_execute_threads": [
+        "6176801744655141858"
+      ],
+      "gpu_duration_by_scope": {
+        "Metal P010 \u89e3\u7801": {
+          "count": 500,
+          "mean_ms": 2.02424,
+          "median_ms": 1.588,
+          "p95_ms": 4.627,
+          "total_ms": 1012.12
+        },
+        "Metal PanoRect": {
+          "count": 500,
+          "mean_ms": 0.895926,
+          "median_ms": 0.743,
+          "p95_ms": 1.971,
+          "total_ms": 447.963
+        },
+        "ordinary preprocessing batch": {
+          "count": 500,
+          "mean_ms": 2.268506,
+          "median_ms": 1.9825,
+          "p95_ms": 4.237,
+          "total_ms": 1134.253
+        },
+        "ordinary motion pair batch": {
+          "count": 500,
+          "mean_ms": 0.23755,
+          "median_ms": 0.1155,
+          "p95_ms": 1.27,
+          "total_ms": 118.775
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 500,
+          "mean_ms": 5.60372,
+          "median_ms": 5.2010000000000005,
+          "p95_ms": 9.178,
+          "total_ms": 2801.86
+        },
+        "compensation color statistics": {
+          "count": 500,
+          "mean_ms": 0.149776,
+          "median_ms": 0.115,
+          "p95_ms": 0.184,
+          "total_ms": 74.888
+        },
+        "Metal postprocess batch": {
+          "count": 500,
+          "mean_ms": 5.661538,
+          "median_ms": 5.1495,
+          "p95_ms": 9.723,
+          "total_ms": 2830.769
+        }
+      },
+      "queue_residency": {
+        "count": 500,
+        "mean_ms": 0.955926,
+        "median_ms": 0.432,
+        "p95_ms": 3.89,
+        "total_ms": 477.963
+      },
+      "pair_callback_to_take": {
+        "count": 500,
+        "mean_ms": 66.909252,
+        "median_ms": 66.02199999999999,
+        "p95_ms": 92.173,
+        "total_ms": 33454.626
+      },
+      "execute_end_to_encode_callback": {
+        "count": 500,
+        "mean_ms": 74.823878,
+        "median_ms": 78.21199999999999,
+        "p95_ms": 111.564,
+        "total_ms": 37411.939
+      },
+      "encode_submit_to_callback": {
+        "count": 500,
+        "mean_ms": 74.686474,
+        "median_ms": 78.15,
+        "p95_ms": 111.317,
+        "total_ms": 37343.237
+      },
+      "encode_outstanding_at_submit": {
+        "2": 167,
+        "1": 67,
+        "3": 192,
+        "4": 74
+      },
+      "ready_to_received": {
+        "count": 500,
+        "mean_ms": 147.641948,
+        "median_ms": 149.8735,
+        "p95_ms": 190.333,
+        "total_ms": 73820.974
+      },
+      "callback_errors": 0,
+      "encoder_backpressure_events": 0,
+      "queue_depth_on_take": {
+        "0": 500
+      },
+      "gpu_duration": {
+        "count": 3500,
+        "mean_ms": 2.4058937142857144,
+        "median_ms": 1.587,
+        "p95_ms": 7.487,
+        "total_ms": 8420.628
+      },
+      "note": "Inclusive CPU scopes must not be summed with nested children; callback latency includes queueing."
+    }
+  },
+  "restored-long": {
+    "run": {
+      "name": "restored-long",
+      "frames": 3000,
+      "rc": 0,
+      "seconds": 64.93036254215986,
+      "progress": {
+        "50": 2.304520000005141,
+        "100": 3.3573807501234114,
+        "150": 4.3178587921429425,
+        "200": 5.493843417149037,
+        "250": 6.513351208996028,
+        "300": 7.652578125009313,
+        "350": 8.584567209007218,
+        "400": 9.52251712512225,
+        "450": 10.497341708978638,
+        "500": 11.64269958413206,
+        "550": 12.833315375028178,
+        "600": 13.774254000047222,
+        "650": 14.781037542037666,
+        "700": 15.867024209117517,
+        "750": 16.81356062507257,
+        "800": 17.959274334134534,
+        "850": 19.057396959047765,
+        "900": 20.122390375006944,
+        "950": 21.300981875043362,
+        "1000": 22.4552246669773,
+        "1050": 23.62791575002484,
+        "1100": 24.78131770901382,
+        "1150": 25.947641834151,
+        "1200": 27.102845209185034,
+        "1250": 28.273139541968703,
+        "1300": 29.212898666970432,
+        "1350": 30.16278037498705,
+        "1400": 31.18729841709137,
+        "1450": 32.30891950009391,
+        "1500": 33.33735100016929,
+        "1550": 34.270895584020764,
+        "1600": 35.23120795912109,
+        "1650": 36.32747233402915,
+        "1700": 37.282395333983004,
+        "1750": 38.23199704219587,
+        "1800": 39.16907670907676,
+        "1850": 40.27976412512362,
+        "1900": 41.31467262515798,
+        "1950": 42.50231062504463,
+        "2000": 43.64090033411048,
+        "2050": 44.79837204213254,
+        "2100": 45.7293893750757,
+        "2150": 46.74175062519498,
+        "2200": 47.68783579207957,
+        "2250": 48.802820209180936,
+        "2300": 49.734104125062004,
+        "2350": 50.87759741698392,
+        "2400": 52.09463491709903,
+        "2450": 53.2468593751546,
+        "2500": 54.380075375083834,
+        "2550": 55.30169741716236,
+        "2600": 56.23939166706987,
+        "2650": 57.20426533417776,
+        "2700": 58.135950667085126,
+        "2750": 59.10165429208428,
+        "2800": 60.20971337519586,
+        "2850": 61.42799087497406,
+        "2900": 62.75285783410072,
+        "2950": 63.795551917050034,
+        "3000": 64.79317383398302
+      },
+      "fps": 47.16134872988105
+    },
+    "verification": {
+      "packets": 3000,
+      "pictures_sha256": "d9612dcc0743a3bd6b4b6e4283e0f5895bca240b33464b93533e7af1b56e166a",
+      "matches_baseline": true,
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "nb_frames": "3000"
+      },
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f"
+    },
+    "timeline": {
+      "record_count": 203394,
+      "frame_count": 3000,
+      "selected_frames": 2900,
+      "selection": [
+        50,
+        2950
+      ],
+      "cpu_scopes": {
+        "vt.decode.call": {
+          "count": 5800,
+          "mean_ms": 0.6585174137931035,
+          "median_ms": 0.327,
+          "p95_ms": 2.282,
+          "total_ms": 3819.401
+        },
+        "queue.wait_room": {
+          "count": 2900,
+          "mean_ms": 0.2772006896551724,
+          "median_ms": 0.001,
+          "p95_ms": 1.697,
+          "total_ms": 803.882
+        },
+        "OQ101 decode": {
+          "count": 2900,
+          "mean_ms": 0.002896206896551724,
+          "median_ms": 0.002,
+          "p95_ms": 0.006,
+          "total_ms": 8.399000000000001
+        },
+        "Metal P010 \u89e3\u7801": {
+          "count": 2900,
+          "mean_ms": 3.0124175862068965,
+          "median_ms": 2.317,
+          "p95_ms": 6.348,
+          "total_ms": 8736.011
+        },
+        "OQ101 P010 \u2192 RGBA16Float": {
+          "count": 2900,
+          "mean_ms": 3.0864641379310345,
+          "median_ms": 2.3819999999999997,
+          "p95_ms": 6.492,
+          "total_ms": 8950.746
+        },
+        "Metal PanoRect": {
+          "count": 2900,
+          "mean_ms": 1.4623610344827587,
+          "median_ms": 1.218,
+          "p95_ms": 2.564,
+          "total_ms": 4240.847
+        },
+        "OQ101 PanoRect": {
+          "count": 2900,
+          "mean_ms": 3.840114482758621,
+          "median_ms": 3.1805000000000003,
+          "p95_ms": 7.405,
+          "total_ms": 11136.332
+        },
+        "ordinary preprocessing batch": {
+          "count": 2900,
+          "mean_ms": 2.839160689655172,
+          "median_ms": 2.2165,
+          "p95_ms": 5.978,
+          "total_ms": 8233.566
+        },
+        "OQ101 AI \u964d\u91c7\u6837": {
+          "count": 2900,
+          "mean_ms": 2.9454327586206897,
+          "median_ms": 2.312,
+          "p95_ms": 6.077,
+          "total_ms": 8541.755
+        },
+        "ordinary motion pair batch": {
+          "count": 2900,
+          "mean_ms": 0.8545096551724138,
+          "median_ms": 0.353,
+          "p95_ms": 3.053,
+          "total_ms": 2478.078
+        },
+        "OQ101 AI motion \u56fe": {
+          "count": 2900,
+          "mean_ms": 0.9014362068965517,
+          "median_ms": 0.3955,
+          "p95_ms": 3.103,
+          "total_ms": 2614.165
+        },
+        "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+          "count": 5800,
+          "mean_ms": 4.318149137931035,
+          "median_ms": 7.4425,
+          "p95_ms": 9.549,
+          "total_ms": 25045.265
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 2900,
+          "mean_ms": 6.196464827586207,
+          "median_ms": 5.502,
+          "p95_ms": 10.775,
+          "total_ms": 17969.748
+        },
+        "compensation color statistics": {
+          "count": 2900,
+          "mean_ms": 0.5707210344827586,
+          "median_ms": 0.426,
+          "p95_ms": 1.205,
+          "total_ms": 1655.091
+        },
+        "OQ101 AI \u5408\u6210": {
+          "count": 2900,
+          "mean_ms": 10.131205172413793,
+          "median_ms": 8.77,
+          "p95_ms": 18.751,
+          "total_ms": 29380.495
+        },
+        "OQ101 Cylinder": {
+          "count": 2900,
+          "mean_ms": 0.19205137931034483,
+          "median_ms": 0.162,
+          "p95_ms": 0.225,
+          "total_ms": 556.949
+        },
+        "OQ101 global rotation": {
+          "count": 2900,
+          "mean_ms": 0.07336586206896552,
+          "median_ms": 0.063,
+          "p95_ms": 0.105,
+          "total_ms": 212.761
+        },
+        "Metal postprocess batch": {
+          "count": 2900,
+          "mean_ms": 6.243898275862069,
+          "median_ms": 5.579,
+          "p95_ms": 10.137,
+          "total_ms": 18107.305
+        },
+        "OQ101 RGBA16Float \u2192 P010": {
+          "count": 2900,
+          "mean_ms": 6.324415862068966,
+          "median_ms": 5.6535,
+          "p95_ms": 10.204,
+          "total_ms": 18340.806
+        },
+        "OQ101 encode": {
+          "count": 2900,
+          "mean_ms": 0.0014410344827586207,
+          "median_ms": 0.001,
+          "p95_ms": 0.003,
+          "total_ms": 4.179
+        },
+        "frame.execute": {
+          "count": 2900,
+          "mean_ms": 16.819986896551725,
+          "median_ms": 15.086,
+          "p95_ms": 27.398,
+          "total_ms": 48777.962
+        },
+        "vt.encode.call": {
+          "count": 2900,
+          "mean_ms": 0.9440717241379311,
+          "median_ms": 0.383,
+          "p95_ms": 4.894,
+          "total_ms": 2737.808
+        },
+        "encoder.submit": {
+          "count": 2900,
+          "mean_ms": 0.9912834482758621,
+          "median_ms": 0.414,
+          "p95_ms": 4.965,
+          "total_ms": 2874.722
+        },
+        "queue.wait_frame": {
+          "count": 5479,
+          "mean_ms": 0.8841983938674941,
+          "median_ms": 1.041,
+          "p95_ms": 1.531,
+          "total_ms": 4844.523
+        }
+      },
+      "cpu_scopes_by_thread": {
+        "87606744034726599": {
+          "vt.decode.call": {
+            "count": 5800,
+            "mean_ms": 0.6585174137931035,
+            "median_ms": 0.327,
+            "p95_ms": 2.282,
+            "total_ms": 3819.401
+          },
+          "queue.wait_room": {
+            "count": 2900,
+            "mean_ms": 0.2772006896551724,
+            "median_ms": 0.001,
+            "p95_ms": 1.697,
+            "total_ms": 803.882
+          },
+          "OQ101 decode": {
+            "count": 2900,
+            "mean_ms": 0.002896206896551724,
+            "median_ms": 0.002,
+            "p95_ms": 0.006,
+            "total_ms": 8.399000000000001
+          },
+          "Metal P010 \u89e3\u7801": {
+            "count": 2900,
+            "mean_ms": 3.0124175862068965,
+            "median_ms": 2.317,
+            "p95_ms": 6.348,
+            "total_ms": 8736.011
+          },
+          "OQ101 P010 \u2192 RGBA16Float": {
+            "count": 2900,
+            "mean_ms": 3.0864641379310345,
+            "median_ms": 2.3819999999999997,
+            "p95_ms": 6.492,
+            "total_ms": 8950.746
+          },
+          "Metal PanoRect": {
+            "count": 2900,
+            "mean_ms": 1.4623610344827587,
+            "median_ms": 1.218,
+            "p95_ms": 2.564,
+            "total_ms": 4240.847
+          },
+          "OQ101 PanoRect": {
+            "count": 2900,
+            "mean_ms": 3.840114482758621,
+            "median_ms": 3.1805000000000003,
+            "p95_ms": 7.405,
+            "total_ms": 11136.332
+          },
+          "ordinary preprocessing batch": {
+            "count": 2900,
+            "mean_ms": 2.839160689655172,
+            "median_ms": 2.2165,
+            "p95_ms": 5.978,
+            "total_ms": 8233.566
+          },
+          "OQ101 AI \u964d\u91c7\u6837": {
+            "count": 2900,
+            "mean_ms": 2.9454327586206897,
+            "median_ms": 2.312,
+            "p95_ms": 6.077,
+            "total_ms": 8541.755
+          },
+          "ordinary motion pair batch": {
+            "count": 2900,
+            "mean_ms": 0.8545096551724138,
+            "median_ms": 0.353,
+            "p95_ms": 3.053,
+            "total_ms": 2478.078
+          },
+          "OQ101 AI motion \u56fe": {
+            "count": 2900,
+            "mean_ms": 0.9014362068965517,
+            "median_ms": 0.3955,
+            "p95_ms": 3.103,
+            "total_ms": 2614.165
+          },
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 2900,
+            "mean_ms": 8.576116896551724,
+            "median_ms": 8.056,
+            "p95_ms": 11.632,
+            "total_ms": 24870.739
+          }
+        },
+        "6176801744655141858": {
+          "OQ101 AI \u91cd\u53e0\u63a8\u7406": {
+            "count": 2900,
+            "mean_ms": 0.060181379310344826,
+            "median_ms": 0.031,
+            "p95_ms": 0.078,
+            "total_ms": 174.526
+          },
+          "ordinary warp + compensation statistics": {
+            "count": 2900,
+            "mean_ms": 6.196464827586207,
+            "median_ms": 5.502,
+            "p95_ms": 10.775,
+            "total_ms": 17969.748
+          },
+          "compensation color statistics": {
+            "count": 2900,
+            "mean_ms": 0.5707210344827586,
+            "median_ms": 0.426,
+            "p95_ms": 1.205,
+            "total_ms": 1655.091
+          },
+          "OQ101 AI \u5408\u6210": {
+            "count": 2900,
+            "mean_ms": 10.131205172413793,
+            "median_ms": 8.77,
+            "p95_ms": 18.751,
+            "total_ms": 29380.495
+          },
+          "OQ101 Cylinder": {
+            "count": 2900,
+            "mean_ms": 0.19205137931034483,
+            "median_ms": 0.162,
+            "p95_ms": 0.225,
+            "total_ms": 556.949
+          },
+          "OQ101 global rotation": {
+            "count": 2900,
+            "mean_ms": 0.07336586206896552,
+            "median_ms": 0.063,
+            "p95_ms": 0.105,
+            "total_ms": 212.761
+          },
+          "Metal postprocess batch": {
+            "count": 2900,
+            "mean_ms": 6.243898275862069,
+            "median_ms": 5.579,
+            "p95_ms": 10.137,
+            "total_ms": 18107.305
+          },
+          "OQ101 RGBA16Float \u2192 P010": {
+            "count": 2900,
+            "mean_ms": 6.324415862068966,
+            "median_ms": 5.6535,
+            "p95_ms": 10.204,
+            "total_ms": 18340.806
+          },
+          "OQ101 encode": {
+            "count": 2900,
+            "mean_ms": 0.0014410344827586207,
+            "median_ms": 0.001,
+            "p95_ms": 0.003,
+            "total_ms": 4.179
+          },
+          "frame.execute": {
+            "count": 2900,
+            "mean_ms": 16.819986896551725,
+            "median_ms": 15.086,
+            "p95_ms": 27.398,
+            "total_ms": 48777.962
+          },
+          "vt.encode.call": {
+            "count": 2900,
+            "mean_ms": 0.9440717241379311,
+            "median_ms": 0.383,
+            "p95_ms": 4.894,
+            "total_ms": 2737.808
+          },
+          "encoder.submit": {
+            "count": 2900,
+            "mean_ms": 0.9912834482758621,
+            "median_ms": 0.414,
+            "p95_ms": 4.965,
+            "total_ms": 2874.722
+          }
+        }
+      },
+      "frame_execute_threads": [
+        "6176801744655141858"
+      ],
+      "gpu_duration_by_scope": {
+        "Metal P010 \u89e3\u7801": {
+          "count": 2900,
+          "mean_ms": 2.2339310344827585,
+          "median_ms": 1.7610000000000001,
+          "p95_ms": 4.553,
+          "total_ms": 6478.4
+        },
+        "Metal PanoRect": {
+          "count": 2900,
+          "mean_ms": 1.0880327586206897,
+          "median_ms": 0.9085000000000001,
+          "p95_ms": 2.122,
+          "total_ms": 3155.295
+        },
+        "ordinary preprocessing batch": {
+          "count": 2900,
+          "mean_ms": 1.8729417241379311,
+          "median_ms": 1.693,
+          "p95_ms": 3.332,
+          "total_ms": 5431.531
+        },
+        "ordinary motion pair batch": {
+          "count": 2900,
+          "mean_ms": 0.36591551724137933,
+          "median_ms": 0.105,
+          "p95_ms": 2.028,
+          "total_ms": 1061.155
+        },
+        "ordinary warp + compensation statistics": {
+          "count": 2900,
+          "mean_ms": 5.3214686206896555,
+          "median_ms": 5.003,
+          "p95_ms": 8.24,
+          "total_ms": 15432.259
+        },
+        "compensation color statistics": {
+          "count": 2900,
+          "mean_ms": 0.2109755172413793,
+          "median_ms": 0.163,
+          "p95_ms": 0.536,
+          "total_ms": 611.829
+        },
+        "Metal postprocess batch": {
+          "count": 2900,
+          "mean_ms": 4.629878620689655,
+          "median_ms": 4.1765,
+          "p95_ms": 7.311,
+          "total_ms": 13426.648
+        }
+      },
+      "queue_residency": {
+        "count": 2900,
+        "mean_ms": 0.8265510344827586,
+        "median_ms": 0.3595,
+        "p95_ms": 3.238,
+        "total_ms": 2396.998
+      },
+      "pair_callback_to_take": {
+        "count": 2900,
+        "mean_ms": 35.73597275862069,
+        "median_ms": 33.435,
+        "p95_ms": 53.34,
+        "total_ms": 103634.321
+      },
+      "execute_end_to_encode_callback": {
+        "count": 2900,
+        "mean_ms": 99.8039848275862,
+        "median_ms": 92.19200000000001,
+        "p95_ms": 154.364,
+        "total_ms": 289431.556
+      },
+      "encode_submit_to_callback": {
+        "count": 2900,
+        "mean_ms": 99.73693482758621,
+        "median_ms": 92.13050000000001,
+        "p95_ms": 154.315,
+        "total_ms": 289237.111
+      },
+      "encode_outstanding_at_submit": {
+        "6": 354,
+        "5": 513,
+        "4": 1271,
+        "3": 20,
+        "2": 25,
+        "1": 2,
+        "7": 284,
+        "8": 213,
+        "9": 218
+      },
+      "ready_to_received": {
+        "count": 2900,
+        "mean_ms": 145.22865310344827,
+        "median_ms": 141.98250000000002,
+        "p95_ms": 189.449,
+        "total_ms": 421163.094
+      },
+      "callback_errors": 0,
+      "encoder_backpressure_events": 0,
+      "queue_depth_on_take": {
+        "0": 2900
+      },
+      "gpu_duration": {
+        "count": 20300,
+        "mean_ms": 2.2461633990147782,
+        "median_ms": 1.481,
+        "p95_ms": 6.158,
+        "total_ms": 45597.117
+      },
+      "note": "Inclusive CPU scopes must not be summed with nested children; callback latency includes queueing."
+    }
+  }
+}
