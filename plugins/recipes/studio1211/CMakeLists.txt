@@ -362,3 +362,12 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     set_tests_properties(recipe.studio1211.gles_compensation_statistics PROPERTIES
         TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
 endif()
+
+if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_native_compensation_statistics tests/test_native_compensation_statistics.cpp)
+    target_link_libraries(pano_test_native_compensation_statistics PRIVATE Pano::RecipeStudio1211Gles)
+    set_target_properties(pano_test_native_compensation_statistics PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.native_compensation_statistics COMMAND pano_test_native_compensation_statistics)
+    set_tests_properties(recipe.studio1211.native_compensation_statistics PROPERTIES TIMEOUT 60 LABELS "modules;recipes")
+endif()

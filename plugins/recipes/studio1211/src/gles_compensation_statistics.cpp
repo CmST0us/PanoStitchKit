@@ -38,6 +38,29 @@ public:
         return AiCompensationPreparedViews{{owner->statistics[0].span(), owner->statistics[1].span()}, owner};
     }
 
+    // Reuse the host provider's guarded ARM conversion, preserving per-row half
+    // accumulation. Its worker-local FPCR check falls back to portable rounding
+    // for incompatible environments; non-ARM builds also remain portable.
+    Result<platforms::host::HistogramStatistics> histogram(
+        platforms::host::ImageSpan a, platforms::host::ImageSpan b, float masked, float valid) override {
+        ProfileScope profile{"compensation.cpu.histogram"};
+        return platforms::host::collectHistogramStatistics(a, b, masked, valid,
+            platforms::host::HalfRounding::nativeFp16);
+    }
+    Result<platforms::host::ColorStatistics> color(
+        platforms::host::ImageSpan a, platforms::host::ImageSpan b, platforms::host::ImageSpan mask,
+        const platforms::host::ColorColumnGeometry& geometry) override {
+        ProfileScope profile{"compensation.cpu.color"};
+        return platforms::host::collectColorStatistics(a, b, mask, geometry,
+            platforms::host::HalfRounding::nativeFp16);
+    }
+    Result<platforms::host::EdgeFrameInput> edge(
+        platforms::host::ImageSpan a, platforms::host::ImageSpan b, float threshold) override {
+        ProfileScope profile{"compensation.cpu.edge"};
+        return platforms::host::collectEdgeFrameInput(a, b, threshold,
+            platforms::host::HalfRounding::nativeFp16);
+    }
+
 private:
     Result<platforms::host::CompensationPreparedImages> prepareImpl(
         const platforms::host::ImageSpan& first,
