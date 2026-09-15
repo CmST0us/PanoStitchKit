@@ -4,9 +4,18 @@ namespace pano::recipes::studio1211 {
 // Native textures and shared buffers remain on the GPU. Only reduced masks,
 // column bounds and model grids are returned to CPU consumers.
 struct NativeSeamInspection { platforms::host::WarpedMaskBoundaries bounds; std::array<std::vector<uint8_t>,2> masks; };
+struct NativePreparation { AiWarpedViews views; NativeSeamInspection inspection; };
 struct NativeWarp { AiWarpedViews views; platforms::host::WarpedMaskBoundaries bounds; };
 class MetalAiImages : public AiImageProcessing {
 public:
+  // One completed command: import source textures, model pyramid and seam inspection.
+  // Returned views retain the resident storage until compose releases them.
+  virtual Result<NativePreparation> prepareNative(
+      void *, void *, ImageDescriptor, bool, const std::array<void *, 2> &,
+      std::size_t motionWidth, std::size_t motionHeight) = 0;
+  virtual Status motionTextures(const std::array<platforms::host::ImageSpan, 2> &,
+      std::size_t, std::size_t, const std::array<void *, 2> &targets,
+      const std::array<void *, 2> &inputBuffers) = 0;
   virtual Result<AiWarpedViews> importTextures(void *, void *,
                                                ImageDescriptor) = 0;
   virtual Result<platforms::host::WarpedMaskBoundaries>

@@ -24,6 +24,7 @@ int main() {
   platforms::metal::MetalContext context;
   if(!context.initialize("#include <metal_stdlib>\nusing namespace metal; kernel void unused(){}",false))return 1;
   auto pool=platforms::metal::MetalResourcePool::create(context);if(!pool)return 1;
+  pool.value()->setLinearImageLimit(960,96);
   ImageDescriptor tiny;tiny.width=64;tiny.height=64;tiny.sample=SampleType::unorm8;
   tiny.bitsPerSample=8;tiny.channels=ChannelOrder::rgba;tiny.hasAlpha=true;
   auto target=pool.value()->acquireImage(tiny);if(!target)return 1;
@@ -108,6 +109,48 @@ int main() {
     }
     same(c.value().firstModel, g.value().firstModel, "prepare first");
     same(c.value().secondModel, g.value().secondModel, "prepare second");
+    // Exercise the batched native path with distinct eyes and successive frames.
+    // Compare every model/motion byte and inspection result against the CPU path.
+    if (d.channels == ChannelOrder::rgba) {
+      std::array<WritableLease,2> sources, models, motions;
+      std::array<void*,2> sourceTextures, modelTextures, motionTextures, modelBuffers;
+      std::array<h::ImageSpan,2> modelSpans;
+      auto md=d;md.width=960;md.height=96;
+      auto motionDesc=d;motionDesc.width=240;motionDesc.height=48;
+      for(unsigned eye=0;eye<2;++eye) {
+        auto src=pool.value()->acquireImage(d),model=pool.value()->acquireImage(md),mot=pool.value()->acquireImage(motionDesc);
+        if(!src||!model||!mot)return 1;
+        sources[eye]=std::move(src).value();models[eye]=std::move(model).value();motions[eye]=std::move(mot).value();
+        sourceTextures[eye]=pool.value()->textureFor(sources[eye].descriptor()).value();
+        modelTextures[eye]=pool.value()->textureFor(models[eye].descriptor()).value();
+        motionTextures[eye]=pool.value()->textureFor(motions[eye].descriptor()).value();
+        if(!gpu.value()->writeTexture(eye?b.span():a.span(),sourceTextures[eye]))return 1;
+      }
+      // Fail after importing, then retry: failed batches must release resident ownership.
+      if(gpu.value()->prepareNative(sourceTextures[0],sourceTextures[1],d,false,modelTextures,0,48))return 1;
+      auto batch=gpu.value()->prepareNative(sourceTextures[0],sourceTextures[1],d,iter==2,modelTextures,240,48);
+      if(!batch){std::puts(batch.error().describe().c_str());return 1;}
+      if(gpu.value()->prepareNative(sourceTextures[0],sourceTextures[1],d,false,modelTextures,240,48))return 1;
+      auto expected=prepareAiFlowModelInputs(a.span(),b.span(),iter==2);if(!expected)return 1;
+      auto expectedBounds=updateWarpedMaskBoundaries(a.span(),b.span(),0.5f);if(!expectedBounds)return 1;
+      if(batch.value().inspection.bounds.firstImageLastValidRow!=expectedBounds.value().firstImageLastValidRow ||
+         batch.value().inspection.bounds.secondImageFirstValidRow!=expectedBounds.value().secondImageFirstValidRow)return 1;
+      for(unsigned eye=0;eye<2;++eye) {
+        auto model=gpu.value()->readSmallTexture(modelTextures[eye],md);if(!model)return 1;
+        same(model.value(),eye?expected.value().secondModel:expected.value().firstModel,"batch model");
+        auto expectedMask=gpu.value()->mask(eye?b.span():a.span(),240,48);
+        if(!expectedMask||batch.value().inspection.masks[eye]!=expectedMask.value())return 1;
+        auto linear=pool.value()->linearImage(models[eye].descriptor(),md);if(!linear)return 1;
+        modelSpans[eye]={linear.value().data,linear.value().rowStride,md};modelBuffers[eye]=linear.value().buffer;
+      }
+      if(!gpu.value()->motionTextures(modelSpans,240,48,motionTextures,modelBuffers))return 1;
+      for(unsigned eye=0;eye<2;++eye) {
+        auto expectedMotion=resampleAiFlowMotion(eye?expected.value().secondModel.span():expected.value().firstModel.span(),240,48);
+        auto actual=gpu.value()->readSmallTexture(motionTextures[eye],motionDesc);
+        if(!expectedMotion||!actual)return 1;
+        same(actual.value(),expectedMotion.value(),"batch motion");
+      }
+    }
     auto cm = resampleAiFlowMotion(c.value().firstModel.span(), 240, 48),
          gm = gpu.value()->motion(c.value().firstModel.span(), 240, 48);
     if (!cm || !gm)

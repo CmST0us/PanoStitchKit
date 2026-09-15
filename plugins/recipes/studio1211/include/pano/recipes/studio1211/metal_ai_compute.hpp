@@ -23,6 +23,7 @@ private:
   struct PreparedSource {
     std::array<ImageSurface,2> inputs;
     AiWarpedViews views;
+    NativeSeamInspection inspection;
     bool matches(std::span<const ImageSurface> images) const {
       if(images.size()<2)return false;
       for(unsigned eye=0;eye<2;++eye)

@@ -55,23 +55,25 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
       return makeError(domain::platform, ErrorCode::invalidArgument,
                        "Invalid native prepare geometry");
     preparedSource_.reset();
-    auto source = native_->importTextures(textures[0], textures[1],
-                                          images[0].descriptor());
-    if (!source)
-      return std::move(source).error();
-    if(auto st=native_->prepareTextures(source.value().upper,source.value().lower,
-        p.filterVerticalAlphaEdges!=0,{destinations[0],destinations[1]});!st)return std::move(st).error();
-    preparedSource_.emplace(PreparedSource{{images[0],images[1]},std::move(source).value()});
+    auto size=aiFlowComputationSize(images[0].descriptor().width,images[0].descriptor().height);
+    if(!size)return std::move(size).error();
+    auto prepared=native_->prepareNative(textures[0],textures[1],images[0].descriptor(),
+        p.filterVerticalAlphaEdges!=0,{destinations[0],destinations[1]},
+        size.value().first,size.value().second);
+    if(!prepared)return std::move(prepared).error();
+    preparedSource_.emplace(PreparedSource{{images[0],images[1]},
+        std::move(prepared.value().views),std::move(prepared.value().inspection)});
   } else if (request.kernel == kAiMotionKernel) {
+    std::array<h::ImageSpan,2> spans;
+    std::array<void*,2> inputBuffers;
     for (unsigned eye = 0; eye < 2; ++eye) {
       auto input=pool_->linearImage(images[eye].lease().descriptor(),images[eye].descriptor());
       if(!input)return std::move(input).error();
-      h::ImageSpan span{input.value().data,input.value().rowStride,images[eye].descriptor()};
-      if (auto st = native_->motionTexture(span, request.output.width, request.output.height,
-                                           destinations[eye], input.value().buffer);
-          !st)
-          return std::move(st).error();
+      spans[eye]={input.value().data,input.value().rowStride,images[eye].descriptor()};
+      inputBuffers[eye]=input.value().buffer;
     }
+    if(auto st=native_->motionTextures(spans,request.output.width,request.output.height,
+        {destinations[0],destinations[1]},inputBuffers);!st)return std::move(st).error();
   } else {
     ProfileScope profile{"ordinary.native.compose"};
     AiComposeKernelParameters p{};
@@ -100,8 +102,10 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Native motion input mismatch");
     }
+    std::optional<NativeSeamInspection> preparedInspection;
     auto source = [&]() -> Result<AiWarpedViews> {
       if(preparedSource_ && preparedSource_->matches(images)) {
+        preparedInspection=std::move(preparedSource_->inspection);
         auto result=std::move(preparedSource_->views);
         preparedSource_.reset();return result;
       }
@@ -136,7 +140,9 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
       for(size_t y=0;y<out.height;++y)
         std::memcpy(out.values.data()+y*out.rowStride,f.value().data+y*f.value().rowStride,out.rowStride*sizeof(float));
     }
-    auto initial = native_->inspect(upper, lower, p.motionWidth, p.motionHeight);
+    auto initial = preparedInspection
+        ? Result<NativeSeamInspection>{std::move(*preparedInspection)}
+        : native_->inspect(upper, lower, p.motionWidth, p.motionHeight);
     if (!initial)
       return std::move(initial).error();
     std::vector<float> thresholds(request.output.width);

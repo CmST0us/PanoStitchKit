@@ -133,7 +133,14 @@ class Images final : public MetalAiImages,
   bool requireSharedInputs = false;
   std::atomic<bool> warpedViewsLive{false}, importedViewsLive{false};
   using Buffer = m::MetalResourceCache::MappedBuffer;
+  std::array<Buffer,2> importedBuffers{};
   Result<Buffer> upload(const std::string &name, h::ImageSpan a) {
+    // Reuse the actual resource, not a new no-copy alias: Metal must track the
+    // import write and subsequent reads within the same command buffer.
+    if (importedViewsLive.load(std::memory_order_acquire) &&
+        a.rowStride == size_t(a.descriptor.width) * 4)
+      for (const auto& buffer : importedBuffers)
+        if (a.data == buffer.contents) return buffer;
     if (a.rowStride == size_t(a.descriptor.width) * 4)
       if (auto borrowed =
               m::borrowSharedBuffer(ctx.runtime(), ctx.device(), a.data,
@@ -199,22 +206,19 @@ class Images final : public MetalAiImages,
     return out;
   }
 
-public:
-  Result<AiWarpedViews> importTextures(void *first, void *second,
-                                       ImageDescriptor d) override {
+private:
+  // Caller holds mutex and owns the uncommitted command; no CPU pixel reads here.
+  Result<AiWarpedViews> importTexturesLocked(void *first, void *second,
+                                       ImageDescriptor d, void *command) {
     if (!first || !second || d.width == 0 || d.height == 0 || d.width > 16384 ||
         d.height > 16384 || d.sample != SampleType::unorm8 ||
         d.bitsPerSample != 8 || !d.hasAlpha ||
         (d.channels != ChannelOrder::rgba && d.channels != ChannelOrder::bgra))
       return makeError(domain::platform, ErrorCode::invalidArgument,
                        "Invalid native ordinary textures");
-    std::lock_guard lock(mutex);
     if (importedViewsLive.load(std::memory_order_acquire))
       return makeError(domain::platform, ErrorCode::notReady,
                        "Native ordinary inputs still in use");
-    m::AutoreleasePool pool(ctx.runtime());
-    void *command =
-        ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
     void *textures[] = {first, second};
     Buffer out[2];
     Params p;
@@ -226,16 +230,13 @@ public:
       if (!b)
         return std::move(b).error();
       out[eye] = b.value();
+      importedBuffers[eye] = b.value();
       residentAddresses[eye] = out[eye].contents;
       void *buffers[] = {out[eye].buffer};
       void *tex[] = {textures[eye]};
       if (auto st = dispatch(command, "importTexture", p, buffers, tex); !st)
         return std::move(st).error();
     }
-    if (auto st =
-            m::commitAndWait(ctx.runtime(), command, "ordinary native import");
-        !st)
-      return std::move(st).error();
     struct Owner {
       std::shared_ptr<Images> images;
       ~Owner() {
@@ -251,15 +252,14 @@ public:
         {static_cast<const uint8_t *>(out[1].contents), size_t(d.width) * 4, d},
         owner};
   }
-  Result<NativeSeamInspection> inspect(h::ImageSpan a,h::ImageSpan b,size_t w,size_t height) override {
+  struct InspectionBuffers { Buffer bounds; std::array<Buffer,2> masks; };
+  Result<InspectionBuffers> encodeInspection(h::ImageSpan a,h::ImageSpan b,size_t w,size_t height,void* cmd) {
     if(auto st=valid(a);!st)return std::move(st).error();if(auto st=valid(b);!st)return std::move(st).error();
     if(a.descriptor.width!=b.descriptor.width||a.descriptor.height!=b.descriptor.height||a.descriptor.width<8||
        w<8||height<8||w>16384||height>16384||(a.descriptor.width==w*2&&a.descriptor.height==height*2))
       return makeError(domain::platform,ErrorCode::invalidArgument,"Unsupported inspection geometry");
-    std::lock_guard lock(mutex);m::AutoreleasePool pool(ctx.runtime());
     auto x=upload("inspect.a",a),y=upload("inspect.b",b);if(!x)return std::move(x).error();if(!y)return std::move(y).error();
     auto bounds=cache->buffer("inspect.bounds",size_t(a.descriptor.width)*8);if(!bounds)return std::move(bounds).error();
-    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
     Params p;p.w=a.descriptor.width;p.h=1;p.sh=a.descriptor.height;p.edges=128;
     void* bs[]={x.value().buffer,y.value().buffer,bounds.value().buffer};
     if(auto st=dispatch(cmd,"columnBounds",p,bs);!st)return std::move(st).error();
@@ -267,12 +267,64 @@ public:
     p.w=w;p.h=height;p.sw=a.descriptor.width;p.sx=float(double(p.sw)/w);p.sy=float(double(p.sh)/height);
     for(unsigned eye=0;eye<2;++eye){auto out=cache->buffer("inspect.mask"+std::to_string(eye),w*height);if(!out)return std::move(out).error();masks[eye]=out.value();
       void* bs[]={sources[eye].buffer,out.value().buffer};if(auto st=dispatch(cmd,"validityMask",p,bs);!st)return std::move(st).error();}
-    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary inspection batch");!st)return std::move(st).error();
-    NativeSeamInspection result;auto* rows=static_cast<const int32_t*>(bounds.value().contents);
-    for(size_t x=0;x<a.descriptor.width;++x){result.bounds.firstImageLastValidRow.push_back(rows[2*x]);result.bounds.secondImageFirstValidRow.push_back(rows[2*x+1]);}
-    for(unsigned eye=0;eye<2;++eye){auto* data=static_cast<const uint8_t*>(masks[eye].contents);result.masks[eye].assign(data,data+w*height);}
+    return InspectionBuffers{bounds.value(), {masks[0], masks[1]}};
+  }
+  NativeSeamInspection readInspection(const InspectionBuffers& buffers, size_t width,
+                                      size_t w, size_t height) {
+    NativeSeamInspection result;auto* rows=static_cast<const int32_t*>(buffers.bounds.contents);
+    for(size_t x=0;x<width;++x){result.bounds.firstImageLastValidRow.push_back(rows[2*x]);result.bounds.secondImageFirstValidRow.push_back(rows[2*x+1]);}
+    for(unsigned eye=0;eye<2;++eye){auto* data=static_cast<const uint8_t*>(buffers.masks[eye].contents);result.masks[eye].assign(data,data+w*height);}
     return result;
   }
+public:
+  Result<AiWarpedViews> importTextures(void* first, void* second, ImageDescriptor d) override {
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(), "commandBuffer");
+    auto views=importTexturesLocked(first,second,d,cmd);
+    if(!views)return std::move(views).error();
+    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary native import");!st)return std::move(st).error();
+    return std::move(views).value();
+  }
+  Result<NativeSeamInspection> inspect(h::ImageSpan a,h::ImageSpan b,size_t w,size_t height) override {
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(), "commandBuffer");
+    auto buffers=encodeInspection(a,b,w,height,cmd);
+    if(!buffers)return std::move(buffers).error();
+    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary inspection batch");!st)return std::move(st).error();
+    return readInspection(buffers.value(),a.descriptor.width,w,height);
+  }
+  Result<NativePreparation> prepareNative(void* first,void* second,ImageDescriptor d,
+      bool edges,const std::array<void*,2>& targets,size_t w,size_t height) override {
+    if(!targets[0]||!targets[1])return makeError(domain::platform,ErrorCode::invalidArgument,"Missing model targets");
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(), "commandBuffer");
+    auto views=importTexturesLocked(first,second,d,cmd);
+    if(!views)return std::move(views).error();
+    auto prepared=prepareImpl(views.value().upper,views.value().lower,edges,&targets,cmd);
+    if(!prepared)return std::move(prepared).error();
+    auto buffers=encodeInspection(views.value().upper,views.value().lower,w,height,cmd);
+    if(!buffers)return std::move(buffers).error();
+    if(auto st=m::commitAndWait(ctx.runtime(),cmd,"ordinary preprocessing batch");!st)return std::move(st).error();
+    auto inspection=readInspection(buffers.value(),d.width,w,height);
+    return NativePreparation{std::move(views).value(),std::move(inspection)};
+  }
+  Status motionTextures(const std::array<h::ImageSpan,2>& inputs,size_t w,size_t height,
+      const std::array<void*,2>& targets,const std::array<void*,2>& inputBuffers) override {
+    for(unsigned eye=0;eye<2;++eye)
+      if(!targets[eye]||!inputBuffers[eye])return makeError(domain::platform,ErrorCode::invalidArgument,"Missing native motion buffers");
+    std::lock_guard lock(mutex);
+    m::AutoreleasePool pool(ctx.runtime());
+    void* cmd=ctx.runtime().send<void*>(ctx.commandQueue(), "commandBuffer");
+    for(unsigned eye=0;eye<2;++eye) {
+      auto r=motionImpl(inputs[eye],w,height,targets[eye],inputBuffers[eye],cmd);
+      if(!r)return std::move(r).error();
+    }
+    return m::commitAndWait(ctx.runtime(),cmd,"ordinary motion pair batch");
+  }
+
   Result<h::WarpedMaskBoundaries> bounds(h::ImageSpan a, h::ImageSpan b,
                                          float threshold) override {
     if (auto st = valid(a); !st)
@@ -465,8 +517,10 @@ public:
   Result<AiPreparedModelInputs> prepare(h::ImageSpan a,h::ImageSpan b,bool edges) override {
     return prepareImpl(a,b,edges,nullptr);
   }
+  // A batch command is uncommitted and mutex-protected by the caller; targets
+  // are required in that mode and CPU reads are deferred to the outer completion.
   Result<AiPreparedModelInputs> prepareImpl(h::ImageSpan a, h::ImageSpan b,
-                                        bool edges,const std::array<void*,2>* targets) {
+                                        bool edges,const std::array<void*,2>* targets, void* batchCommand = nullptr) {
     if (auto s = valid(a); !s)
       return std::move(s).error();
     if (auto s = valid(b); !s)
@@ -476,9 +530,10 @@ public:
         a.descriptor.channels != b.descriptor.channels)
       return makeError(domain::platform, ErrorCode::invalidArgument,
                        "Mismatched ordinary images");
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!batchCommand) lock.lock();
     m::AutoreleasePool pool(ctx.runtime());
-    void *command =
+    void *command = batchCommand ? batchCommand :
         ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
     Buffer results[2];
     h::ImageSpan inputs[] = {a, b};
@@ -530,6 +585,7 @@ public:
         if(auto st=dispatch(command,"exportTexture",p,bs,ts);!st)return std::move(st).error();}
 
     }
+    if (batchCommand) return AiPreparedModelInputs{};
     if (auto s =
             m::commitAndWait(ctx.runtime(), command, "ordinary Metal prepare");
         !s)
@@ -548,16 +604,19 @@ public:
     return AiPreparedModelInputs{std::move(x).value(), std::move(y).value()};
   }
   Result<h::ImageBuffer> motion(h::ImageSpan a,size_t w,size_t height) override {return motionImpl(a,w,height,nullptr);}
+  // Batched calls require a target and an existing input buffer. In particular,
+  // never CPU-upload both eyes into the same scratch before GPU execution.
   Result<h::ImageBuffer> motionImpl(h::ImageSpan a, size_t w, size_t height, void *target,
-                                    void *inputBuffer = nullptr) {
+                                    void *inputBuffer = nullptr, void* batchCommand = nullptr) {
       if (auto s = valid(a); !s)
           return std::move(s).error();
       if (!w || !height || w > 16384 || height > 16384 ||
           a.descriptor.channels != ChannelOrder::rgba)
           return makeError(domain::platform, ErrorCode::invalidArgument, "Invalid motion grid");
-      std::lock_guard lock(mutex);
+      std::unique_lock lock(mutex, std::defer_lock);
+      if (!batchCommand) lock.lock();
       m::AutoreleasePool pool(ctx.runtime());
-      void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
+      void *command = batchCommand ? batchCommand : ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
       if (inputBuffer && a.rowStride != size_t(a.descriptor.width) * 4)
           return makeError(domain::platform, ErrorCode::invalidArgument,
                            "Motion model buffer must have packed rows");
@@ -578,6 +637,7 @@ public:
           if (auto st = dispatch(command, "exportTexture", p, bs, ts); !st)
               return std::move(st).error();
       }
+      if (batchCommand) return h::ImageBuffer{};
       if (auto s = m::commitAndWait(ctx.runtime(), command, "ordinary Metal motion"); !s)
           return std::move(s).error();
       if (target)
