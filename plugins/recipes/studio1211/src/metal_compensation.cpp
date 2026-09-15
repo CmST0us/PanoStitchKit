@@ -450,7 +450,9 @@ MetalCompensation::prepareViews(host::ImageSpan first, host::ImageSpan second, u
 Result<host::CompensationPreparedImages>
 MetalCompensation::prepareImpl(host::ImageSpan first, host::ImageSpan second, uint32_t top,
                                uint32_t roi, uint32_t width, uint32_t height,
-                               AiCompensationPreparedViews *views, const PreparedConsumer& consume) {
+                               AiCompensationPreparedViews *views, const PreparedConsumer& consume,
+                               const std::shared_ptr<metal::MetalCommandBatch>& batch,
+                               const std::array<void*,2>* sourceBuffers) {
     if (auto s = validate(first, second); !s)
         return std::move(s).error();
     if (!width || !height || width > 16384 || height > 16384 || !roi ||
@@ -488,11 +490,13 @@ MetalCompensation::prepareImpl(host::ImageSpan first, host::ImageSpan second, ui
     descriptor.width = width;
     descriptor.height = height;
     descriptor.validRegion = {};
-    void *command = ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
     State::Buffer cropped[2], blurred[2];
+    auto encode=[&](void* command)->Status {
     for (unsigned eye = 0; eye < 2; eye++) {
         auto prefix = std::to_string(eye);
-        auto input = state_->upload(prefix + ".input", inputs[eye]);
+        auto input = sourceBuffers
+            ? Result<State::Buffer>{State::Buffer{(*sourceBuffers)[eye],const_cast<uint8_t*>(inputs[eye].data)}}
+            : state_->upload(prefix + ".input", inputs[eye]);
         auto crop = state_->cache->buffer(prefix + ".crop", std::size_t(width) * height * 4);
         auto mid = state_->cache->buffer(prefix + ".mid", std::size_t(width) * (height + 2) * 16);
         auto blur = state_->cache->buffer(prefix + ".blur", std::size_t(width) * height * 4);
@@ -518,8 +522,22 @@ MetalCompensation::prepareImpl(host::ImageSpan first, host::ImageSpan second, ui
     }
     if(consume){auto status=consume(ctx,command,{blurred[0].buffer,blurred[1].buffer});
         if(!status)return std::move(status).error();}
-    if (auto s = metal::commitAndWait(ctx.runtime(), command, consume?"compensation prepare + statistics":"compensation prepare"); !s)
-        return std::move(s).error();
+    return success();
+    };
+    if(batch) {
+        auto appended=batch->append(encode,true);
+        if(!appended)return std::move(appended).error();
+        // A consumer may already have completed the upstream batch.
+        if(!appended.value()) {
+            void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+            if(auto st=encode(command);!st)return std::move(st).error();
+            if(auto st=metal::commitAndWait(ctx.runtime(),command,"compensation prepare + statistics");!st)return std::move(st).error();
+        }
+    } else {
+        void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+        if(auto st=encode(command);!st)return std::move(st).error();
+        if(auto st=metal::commitAndWait(ctx.runtime(),command,consume?"compensation prepare + statistics":"compensation prepare");!st)return std::move(st).error();
+    }
     if (views) {
         struct Owner {
             std::shared_ptr<MetalCompensation> compensation;
@@ -880,6 +898,18 @@ Result<host::EdgeFrameInput> MetalCompensation::edge(host::ImageSpan a, host::Im
 Result<AiCompensationAnalysisInputs> MetalCompensation::prepareAnalysis(
     host::ImageSpan a,host::ImageSpan b,uint32_t top,uint32_t roi,uint32_t w,uint32_t h,
     float masked,float valid,float threshold) {
+    return prepareAnalysisInBatch(a,b,top,roi,w,h,masked,valid,threshold,{},{});
+}
+bool MetalCompensation::canBatchAnalysis() const noexcept {
+    return state_->requireSharedInputs && state_->gpuStatistics;
+}
+Result<AiCompensationAnalysisInputs> MetalCompensation::prepareAnalysisInBatch(
+    host::ImageSpan a,host::ImageSpan b,uint32_t top,uint32_t roi,uint32_t w,uint32_t h,
+    float masked,float valid,float threshold,const std::shared_ptr<metal::MetalCommandBatch>& batch,
+    const std::array<void*,2>& buffers) {
+    if(batch && (!canBatchAnalysis() || !buffers[0] || !buffers[1] ||
+        a.rowStride!=size_t(a.descriptor.width)*4 || b.rowStride!=size_t(b.descriptor.width)*4))
+        return makeError(domain::platform,ErrorCode::invalidArgument,"Invalid upstream compensation batch");
     if(!state_->requireSharedInputs || !state_->gpuStatistics)
         return AiCompensationStatistics::prepareAnalysis(a,b,top,roi,w,h,masked,valid,threshold);
     if(w<32||w>1920||!std::isfinite(masked)||masked<0||masked>1||
@@ -896,7 +926,7 @@ Result<AiCompensationAnalysisInputs> MetalCompensation::prepareAnalysis(
             auto ew=state_->encodeEdge(command,first,second,p,threshold,"frame.");
             if(!ew)return std::move(ew).error();edge=ew.value();
             state_->comparisonBuffer=hist.mask;return success();
-        });
+        },batch,batch?&buffers:nullptr);
     if(!prepared)return std::move(prepared).error();
     auto descriptor=out.prepared.statistics[0].descriptor;
     auto histogram=state_->readHistogram(hist,descriptor,false);if(!histogram)return std::move(histogram).error();

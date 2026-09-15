@@ -190,13 +190,24 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
     if (!rows)
       return std::move(rows).error();
     seamProfile.finish();
-    auto warped = native_->warpBounds(upper, lower, flow.value());
-    if (!warped)
-      return std::move(warped).error();
-    ProfileScope analysisProfile{"ordinary.native.compensation_analysis"};
-    auto gains =
-        compensation_.analyze(warped.value().views.upper, warped.value().views.lower);
-    analysisProfile.finish();
+    std::optional<AiCompensationFrame> batchedGains;
+    auto warped = [&]() -> Result<NativeWarp> {
+      if(!metalStatistics_ || !metalStatistics_->canBatchAnalysis())
+        return native_->warpBounds(upper,lower,flow.value());
+      return native_->warpBoundsAndConsume(upper,lower,flow.value(),
+          [&](const std::shared_ptr<platforms::metal::MetalCommandBatch>& batch,
+              h::ImageSpan a,h::ImageSpan b,const std::array<void*,2>& buffers)->Status {
+            auto analyzed=compensation_.analyzeWithPreparation(a,b,
+                [&](uint32_t top,uint32_t roi,uint32_t w,uint32_t height,float masked,float valid,float edge) {
+                  return metalStatistics_->prepareAnalysisInBatch(a,b,top,roi,w,height,masked,valid,edge,batch,buffers);
+                });
+            if(!analyzed)return std::move(analyzed).error();
+            batchedGains=std::move(analyzed).value();return success();
+          });
+    }();
+    if (!warped)return std::move(warped).error();
+    auto gains=batchedGains?Result<AiCompensationFrame>{std::move(*batchedGains)}:
+        compensation_.analyze(warped.value().views.upper,warped.value().views.lower);
     if (!gains)
       return std::move(gains).error();
     auto batch=native_->blendTextureBatch(

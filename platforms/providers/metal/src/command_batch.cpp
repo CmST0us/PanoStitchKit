@@ -16,8 +16,9 @@ struct MetalCommandBatch::Signal : CompletionSource {
 };
 MetalCommandBatch::MetalCommandBatch(MetalContext& ctx)
     : context_(&ctx), command_(ctx.runtime()), signal_(std::make_shared<Signal>()) {}
-Result<std::shared_ptr<MetalCommandBatch>> MetalCommandBatch::create(MetalContext& ctx) {
+Result<std::shared_ptr<MetalCommandBatch>> MetalCommandBatch::create(MetalContext& ctx, std::string label) {
     auto batch=std::shared_ptr<MetalCommandBatch>(new MetalCommandBatch(ctx));
+    batch->label_=std::move(label);
     AutoreleasePool pool(ctx.runtime());
     void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
     if(!command)return makeError(domain::platform,ErrorCode::unsupported,"Cannot create Metal command batch");
@@ -35,7 +36,7 @@ Status MetalCommandBatch::settle(Status status) {
 }
 Status MetalCommandBatch::completeLocked() {
     if(closed_)return signal_->CompletionSource::wait();
-    if(!submitted_)return settle(commitAndWait(context_->runtime(),command_.get(),"Metal postprocess batch"));
+    if(!submitted_)return settle(commitAndWait(context_->runtime(),command_.get(),label_.c_str()));
     context_->runtime().send<void>(command_.get(),"waitUntilCompleted");
     auto error=context_->runtime().send<void*>(command_.get(),"error");
     if(error)return settle(makeError(domain::platform,ErrorCode::deviceLost,errorDescription(context_->runtime(),error)));

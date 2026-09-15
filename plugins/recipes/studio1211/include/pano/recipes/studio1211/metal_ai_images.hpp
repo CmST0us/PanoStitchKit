@@ -28,6 +28,13 @@ public:
   virtual Result<std::vector<std::uint8_t>> mask(platforms::host::ImageSpan,
                                                  std::size_t, std::size_t) = 0;
   virtual Result<NativeSeamInspection> inspect(platforms::host::ImageSpan,platforms::host::ImageSpan,std::size_t,std::size_t)=0;
+  // The consumer appends statistics and waits before reading them. Source views
+  // and the actual Metal buffers remain valid throughout this synchronous call.
+  using WarpedConsumer = std::function<Status(
+      const std::shared_ptr<platforms::metal::MetalCommandBatch>&,
+      platforms::host::ImageSpan,platforms::host::ImageSpan,const std::array<void*,2>&)>;
+  virtual Result<NativeWarp> warpBoundsAndConsume(platforms::host::ImageSpan,
+      platforms::host::ImageSpan,const AiFlowResult&,const WarpedConsumer&)=0;
   virtual Result<NativeWarp> warpBounds(platforms::host::ImageSpan,platforms::host::ImageSpan,const AiFlowResult&)=0;
   virtual Status prepareTextures(platforms::host::ImageSpan,platforms::host::ImageSpan,
       bool,const std::array<void*,2>&) = 0;

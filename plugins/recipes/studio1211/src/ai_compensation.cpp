@@ -136,6 +136,11 @@ std::shared_ptr<AiCompensationStatistics> hostCompensationStatistics() {
 Result<AiCompensationFrame> AiCompensationDriver::analyze(
     const platforms::host::ImageSpan& first,
     const platforms::host::ImageSpan& second) {
+    return analyzeWithPreparation(first,second,{});
+}
+Result<AiCompensationFrame> AiCompensationDriver::analyzeWithPreparation(
+    const platforms::host::ImageSpan& first, const platforms::host::ImageSpan& second,
+    const AiCompensationPreparation& preparation) {
     if (Status ok = first.validate(); !ok) return std::move(ok).error();
     if (Status ok = second.validate(); !ok) return std::move(ok).error();
     const ImageDescriptor& a = first.descriptor;
@@ -162,10 +167,13 @@ Result<AiCompensationFrame> AiCompensationDriver::analyze(
         static_cast<std::uint32_t>((renderHeight_ - roiHeight_) / 2U);
     // 前置走那个口，不直接调主机那份实现：**那次模糊是平台事实**，见
     // `AiCompensationStatistics` 的抬头。
-    auto prepared = statistics_->prepareAnalysis(first, second, top, roiHeight_,
-                                              static_cast<std::uint32_t>(dspWidth_),
-                                              static_cast<std::uint32_t>(dspHeight_),ordinary_.options().maskedThreshold,
-                                              ordinary_.options().validThreshold,edgeThreshold_);
+    auto prepared = preparation
+        ? preparation(top,roiHeight_,static_cast<std::uint32_t>(dspWidth_),
+                      static_cast<std::uint32_t>(dspHeight_),ordinary_.options().maskedThreshold,
+                      ordinary_.options().validThreshold,edgeThreshold_)
+        : statistics_->prepareAnalysis(first,second,top,roiHeight_,
+                      static_cast<std::uint32_t>(dspWidth_),static_cast<std::uint32_t>(dspHeight_),
+                      ordinary_.options().maskedThreshold,ordinary_.options().validThreshold,edgeThreshold_);
     if (!prepared) return std::move(prepared).error();
     // **两条分析喂同一张缩放图**（模糊之后那一张）。各自再缩一次会引入新的舍入，
     // `compensation_prepare.hpp` 的抬头把这条写成了它同时给出两张图的理由。
@@ -224,6 +232,11 @@ Result<AiCompensationFrame> AiCompensationDriver::analyze(
 Result<AiCompensationFrame> AiCompensationSession::analyze(
     const platforms::host::ImageSpan& first,
     const platforms::host::ImageSpan& second) {
+    return analyzeWithPreparation(first,second,{});
+}
+Result<AiCompensationFrame> AiCompensationSession::analyzeWithPreparation(
+    const platforms::host::ImageSpan& first, const platforms::host::ImageSpan& second,
+    const AiCompensationPreparation& preparation) {
     if (!driver_) {
         auto created = AiCompensationDriver::create(
             first.descriptor.width, first.descriptor.height, useLsc_,
@@ -232,7 +245,7 @@ Result<AiCompensationFrame> AiCompensationSession::analyze(
         driver_.emplace(std::move(created).value());
     }
     // 尺寸变了由驱动自己拒绝（它比这里多一条：两路必须同尺寸同格式）。
-    return driver_->analyze(first, second);
+    return driver_->analyzeWithPreparation(first, second, preparation);
 }
 
 void AiCompensationSession::reset() {

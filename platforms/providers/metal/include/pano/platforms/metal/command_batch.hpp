@@ -3,6 +3,7 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <string>
 #include "pano/contracts/resource.hpp"
 #include "pano/platforms/metal/context.hpp"
 namespace pano::platforms::metal {
@@ -11,7 +12,7 @@ namespace pano::platforms::metal {
 // annotations refer to it weakly, avoiding lease/completion ownership cycles.
 class MetalCommandBatch : public std::enable_shared_from_this<MetalCommandBatch> {
 public:
-    static Result<std::shared_ptr<MetalCommandBatch>> create(MetalContext&);
+    static Result<std::shared_ptr<MetalCommandBatch>> create(MetalContext&, std::string label = "Metal postprocess batch");
     ~MetalCommandBatch();
     Completion completion() const;
     Result<bool> append(const std::function<Status(void*)>&, bool finish = false);
@@ -24,6 +25,7 @@ private:
     Status completeLocked();
     Status settle(Status);
     CompletionState poll();
+    std::string label_;
     MetalContext* context_;
     RetainedMetalObject command_;
     std::shared_ptr<Signal> signal_;

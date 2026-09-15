@@ -2,6 +2,7 @@
 #include "pano/recipes/studio1211/metal_ai_compute.hpp"
 #include "pano/recipes/studio1211/optical_flow.hpp"
 #include "pano/recipes/studio1211/dynamic_seam.hpp"
+#include "pano/platforms/host/compensation_prepare.hpp"
 #include "pano/platforms/metal/resource_pool.hpp"
 #include <cstdio>
 #include <limits>
@@ -186,6 +187,41 @@ int main() {
       for(unsigned y=0;y<d.height;++y)
         if(std::memcmp(combined.value().views.upper.row(y),cw.value().upper.row(y),d.width*4)||
            std::memcmp(combined.value().views.lower.row(y),cw.value().lower.row(y),d.width*4))return 1;
+    }
+    if(iter==0 || iter==3) {
+      auto statistics=MetalCompensation::create(true,true);if(!statistics)return 1;
+      auto expected=h::prepareCompensationImages(cw.value().upper.span(),cw.value().lower.span(),0,d.height,192,32);
+      if(!expected)return 1;
+      auto failed=gpu.value()->warpBoundsAndConsume(a.span(),b.span(),flow,
+          [](const auto&,h::ImageSpan,h::ImageSpan,const auto&)->Status {
+            return makeError(domain::platform,ErrorCode::invalidArgument,"injected statistics failure");
+          });
+      if(failed){std::puts("warp accepted failed consumer");return 1;}
+      std::optional<AiCompensationAnalysisInputs> collected;
+      auto combined=gpu.value()->warpBoundsAndConsume(a.span(),b.span(),flow,
+          [&](const auto& batch,h::ImageSpan left,h::ImageSpan right,const auto& buffers)->Status {
+            auto prepared=statistics.value()->prepareAnalysisInBatch(left,right,0,d.height,192,32,.18f,.22f,.08f,batch,buffers);
+            if(!prepared)return std::move(prepared).error();
+            if(!batch->completion().ready())return makeError(domain::platform,ErrorCode::internalError,"batch not completed before statistics read");
+            collected=std::move(prepared).value();return success();
+          });
+      if(!combined||!collected){std::puts("combined warp statistics failed");return 1;}
+      auto bounds=updateWarpedMaskBoundaries(cw.value().upper.span(),cw.value().lower.span(),.99f);
+      if(!bounds||combined.value().bounds.firstImageLastValidRow!=bounds.value().firstImageLastValidRow||
+          combined.value().bounds.secondImageFirstValidRow!=bounds.value().secondImageFirstValidRow)return 1;
+      for(unsigned eye=0;eye<2;++eye)
+        for(unsigned row=0;row<32;++row)
+          if(std::memcmp(collected->prepared.statistics[eye].row(row),expected.value().statistics[eye].row(row),192*4)) {
+            std::puts("combined warp statistics pixels differ");return 1;
+          }
+      auto histogram=h::collectHistogramStatistics(expected.value().statistics[0].span(),expected.value().statistics[1].span(),.18f,.22f);
+      if(!histogram || collected->collected.histogram.gray!=histogram.value().gray ||
+         collected->collected.histogram.histogram!=histogram.value().histogram ||
+         collected->collected.histogram.matches!=histogram.value().matches ||
+         collected->collected.histogram.validLeft!=histogram.value().validLeft ||
+         collected->collected.histogram.validRight!=histogram.value().validRight) {
+          std::puts("combined warp histogram differs");return 1;
+      }
     }
     if(iter==0) {
       auto held=gpu.value()->warpViews(a.span(),b.span(),flow);

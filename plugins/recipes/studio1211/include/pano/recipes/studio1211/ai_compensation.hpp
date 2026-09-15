@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 // AI 重叠那一帧的补偿分析：**一次分析，两个产物**。
 //
@@ -133,6 +134,11 @@ class AiCompensationStatistics : public CompensationPixelStatistics {
 // 不注入别的实现时就是它——Apple 那条产品路径要的正是这一份。
 std::shared_ptr<AiCompensationStatistics> hostCompensationStatistics();
 
+// Synchronous preparation hook: geometry and thresholds still come from the
+// driver. A backend may finish upstream GPU work together with the reductions.
+using AiCompensationPreparation = std::function<Result<AiCompensationAnalysisInputs>(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, float, float, float)>;
+
 class AiCompensationDriver final : public AiCompensationAnalyzing {
 public:
     // `renderWidth` / `renderHeight` 是**对齐 warp 之后那一对**的尺寸，也就是
@@ -150,6 +156,9 @@ public:
     Result<AiCompensationFrame> analyze(
         const platforms::host::ImageSpan& first,
         const platforms::host::ImageSpan& second) override;
+    Result<AiCompensationFrame> analyzeWithPreparation(
+        const platforms::host::ImageSpan&, const platforms::host::ImageSpan&,
+        const AiCompensationPreparation&);
 
     // 等价于重建：两条历史一起清掉。seek 与几何变化之后必须调用。
     void reset();
@@ -197,6 +206,9 @@ public:
     Result<AiCompensationFrame> analyze(
         const platforms::host::ImageSpan& first,
         const platforms::host::ImageSpan& second) override;
+    Result<AiCompensationFrame> analyzeWithPreparation(
+        const platforms::host::ImageSpan&, const platforms::host::ImageSpan&,
+        const AiCompensationPreparation&);
 
     // 清跨帧历史，**保留几何**。seek 之后用它。
     void reset();

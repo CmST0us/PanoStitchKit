@@ -2,6 +2,7 @@
 #include <functional>
 #include "pano/platforms/host/seam_blend.hpp"
 #include "pano/platforms/metal/context.hpp"
+#include "pano/platforms/metal/command_batch.hpp"
 #include "pano/recipes/studio1211/ai_compensation.hpp"
 
 namespace pano::recipes::studio1211 {
@@ -24,6 +25,13 @@ class MetalCompensation final : public AiCompensationStatistics,
     Result<AiCompensationAnalysisInputs> prepareAnalysis(
         platforms::host::ImageSpan,platforms::host::ImageSpan,
         std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,float,float,float) override;
+    bool canBatchAnalysis() const noexcept;
+    // Append reductions to the upstream batch and complete before CPU reads.
+    Result<AiCompensationAnalysisInputs> prepareAnalysisInBatch(
+        platforms::host::ImageSpan,platforms::host::ImageSpan,
+        std::uint32_t,std::uint32_t,std::uint32_t,std::uint32_t,float,float,float,
+        const std::shared_ptr<platforms::metal::MetalCommandBatch>&,
+        const std::array<void*,2>&);
     Result<platforms::host::HistogramStatistics>
     histogram(platforms::host::ImageSpan, platforms::host::ImageSpan, float, float) override;
     Result<platforms::host::ColorStatistics>
@@ -60,7 +68,9 @@ class MetalCompensation final : public AiCompensationStatistics,
     using PreparedConsumer=std::function<Status(platforms::metal::MetalContext&,void*,const std::array<void*,2>&)>;
     Result<platforms::host::CompensationPreparedImages>
     prepareImpl(platforms::host::ImageSpan, platforms::host::ImageSpan, std::uint32_t,
-                std::uint32_t, std::uint32_t, std::uint32_t, AiCompensationPreparedViews *, const PreparedConsumer& = {});
+                std::uint32_t, std::uint32_t, std::uint32_t, AiCompensationPreparedViews *, const PreparedConsumer& = {},
+                const std::shared_ptr<platforms::metal::MetalCommandBatch>& = {},
+                const std::array<void*,2>* = nullptr);
     Result<platforms::host::ImageBuffer> blendImpl(
         platforms::host::ImageSpan, platforms::host::ImageSpan,
         const platforms::host::WarpedMaskBoundaries&, const std::vector<std::int32_t>&,

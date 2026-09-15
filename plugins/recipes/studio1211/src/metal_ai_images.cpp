@@ -683,11 +683,17 @@ public:
     }
     return FlowWarpedPair{std::move(x).value(), std::move(y).value()};
   }
+  Result<NativeWarp> warpBoundsAndConsume(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f,
+      const WarpedConsumer& consume) override {
+    if(!consume)return makeError(domain::platform,ErrorCode::invalidArgument,"Missing warped consumer");
+    NativeWarp result;auto views=warpImpl(a,b,f,&result.bounds,consume);
+    if(!views)return std::move(views).error();result.views=std::move(views).value();return result;
+  }
   Result<NativeWarp> warpBounds(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f) override {
     NativeWarp result;auto views=warpImpl(a,b,f,&result.bounds);if(!views)return std::move(views).error();result.views=std::move(views).value();return result;
   }
   Result<AiWarpedViews> warpViews(h::ImageSpan a,h::ImageSpan b,const AiFlowResult& f) override {return warpImpl(a,b,f,nullptr);}
-  Result<AiWarpedViews> warpImpl(h::ImageSpan a, h::ImageSpan b, const AiFlowResult &f, h::WarpedMaskBoundaries* outputBounds) {
+  Result<AiWarpedViews> warpImpl(h::ImageSpan a, h::ImageSpan b, const AiFlowResult &f, h::WarpedMaskBoundaries* outputBounds,const WarpedConsumer& consume = {}) {
     if (auto s = valid(a); !s)
       return std::move(s).error();
     if (auto s = valid(b); !s)
@@ -695,7 +701,7 @@ public:
     // Rare explicit alpha-filter and legacy full-grid cases keep their
     // reference path.
     if (f.filteredVerticalAlphaEdges || f.alignmentGrid.values.empty()) {
-      if (requireSharedInputs)
+      if (requireSharedInputs || consume)
         return makeError(domain::platform, ErrorCode::unsupported,
                          "Resident warp cannot use the CPU reference fallback");
       return ownedAiWarpedViews(warpAiFlowAlignedPair(a, b, f));
@@ -739,9 +745,8 @@ public:
       return std::move(thresholds).error();
     std::memcpy(thresholds.value().contents, f.flowThresholds.data(),
                 a.descriptor.width * 4);
-    void *command =
-        ctx.runtime().send<void *>(ctx.commandQueue(), "commandBuffer");
-    Buffer results[2];
+    Buffer results[2], boundaryBuffer{};
+    auto encode=[&](void* command)->Status {
     h::ImageSpan inputs[] = {a, b};
     for (uint32_t eye = 0; eye < 2; eye++) {
       auto prefix = std::to_string(eye);
@@ -768,15 +773,27 @@ public:
       if (auto s = dispatch(command, "warp", p, buffers); !s)
         return std::move(s).error();
     }
-    Buffer boundaryBuffer{};
     if(outputBounds){auto out=cache->buffer("warp.bounds",size_t(a.descriptor.width)*8);if(!out)return std::move(out).error();boundaryBuffer=out.value();
       Params p;p.w=a.descriptor.width;p.h=1;p.sh=a.descriptor.height;p.edges=253;
       void* bs[]={results[0].buffer,results[1].buffer,out.value().buffer};
       if(auto st=dispatch(command,"columnBounds",p,bs);!st)return std::move(st).error();}
-    if (auto s =
-            m::commitAndWait(ctx.runtime(), command, "ordinary Metal warp");
-        !s)
-      return std::move(s).error();
+    return success();
+    };
+    if(consume) {
+      auto batch=m::MetalCommandBatch::create(ctx,"ordinary warp + compensation statistics");
+      if(!batch)return std::move(batch).error();
+      auto encoded=batch.value()->append(encode);if(!encoded)return std::move(encoded).error();
+      h::ImageSpan first{static_cast<const uint8_t*>(results[0].contents),size_t(a.descriptor.width)*4,a.descriptor};
+      h::ImageSpan second{static_cast<const uint8_t*>(results[1].contents),size_t(b.descriptor.width)*4,b.descriptor};
+      auto status=consume(batch.value(),first,second,{results[0].buffer,results[1].buffer});
+      auto done=batch.value()->finish();
+      if(!status)return std::move(status).error();
+      if(!done)return std::move(done).error();
+    } else {
+      void* command=ctx.runtime().send<void*>(ctx.commandQueue(),"commandBuffer");
+      if(auto st=encode(command);!st)return std::move(st).error();
+      if(auto st=m::commitAndWait(ctx.runtime(),command,"ordinary Metal warp");!st)return std::move(st).error();
+    }
     if(outputBounds){auto* rows=static_cast<const int32_t*>(boundaryBuffer.contents);
       for(size_t x=0;x<a.descriptor.width;++x){outputBounds->firstImageLastValidRow.push_back(rows[2*x]);outputBounds->secondImageFirstValidRow.push_back(rows[2*x+1]);}}
     struct Owner {

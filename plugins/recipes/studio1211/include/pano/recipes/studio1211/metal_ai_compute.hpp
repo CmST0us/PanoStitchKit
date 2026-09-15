@@ -3,6 +3,7 @@
 #include "pano/platforms/metal/resource_pool.hpp"
 #include "pano/recipes/studio1211/ai_compute.hpp"
 #include "pano/recipes/studio1211/metal_ai_images.hpp"
+#include "pano/recipes/studio1211/metal_compensation.hpp"
 namespace pano::recipes::studio1211 {
 class Studio1211MetalAiCompute final : public Studio1211AiCompute {
 public:
@@ -11,8 +12,9 @@ public:
       std::shared_ptr<MetalAiImages> images,
       std::shared_ptr<AiCompensationStatistics> statistics)
       : Studio1211AiCompute(nullptr, platforms::metal::kMetalDomain, false,
-                            std::move(statistics), images),
-        pool_(std::move(pool)), native_(std::move(images)) {}
+                            statistics, images),
+        pool_(std::move(pool)), native_(std::move(images)),
+        metalStatistics_(std::dynamic_pointer_cast<MetalCompensation>(statistics)) {}
   ~Studio1211MetalAiCompute() override { if(pendingPostprocess_)(void)pendingPostprocess_->finish(); }
   Result<std::vector<ResourceLease>> submit(const ComputeRequest &,
                                             std::span<const ImageSurface>,
@@ -39,5 +41,6 @@ private:
   std::shared_ptr<platforms::metal::MetalCommandBatch> pendingPostprocess_;
   std::shared_ptr<platforms::metal::MetalResourcePool> pool_;
   std::shared_ptr<MetalAiImages> native_;
+  std::shared_ptr<MetalCompensation> metalStatistics_;
 };
 } // namespace pano::recipes::studio1211
