@@ -20,7 +20,8 @@ configure_file(runtime_config.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/runtime_config
 # 新架构的导出命令。**只链新目标**：它不认识 `panostitchkit`（旧库），这一条
 # 本身就是"新链能不能独立跑完一条片段"的证据。
 add_executable(pano-export export.cpp)
-target_link_libraries(pano-export PRIVATE Pano::Assembly)
+find_package(Threads REQUIRED)
+target_link_libraries(pano-export PRIVATE Pano::Assembly Threads::Threads)
 set_target_properties(pano-export PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

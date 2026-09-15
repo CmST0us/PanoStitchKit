@@ -23,6 +23,7 @@
 // 在真素材上跑完一遍**，好让它的输出能与重构前的导出逐字节对照。
 
 #include <filesystem>
+#include <future>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -430,12 +431,29 @@ Result<BackendDeviceID> deviceOfStage(const ExecutionPlan& plan, StageID stage) 
 
 Status run(const Options& options) {
     TimelineScope startup{"export.startup"};
-    TimelineScope sourcePhase{"export.source"};
-    // ---- 一、素材 ----
-    TimelineScope metadataPhase{"export.metadata"};
-    auto metadata = dji::readVideoMetadata(options.input);
+    // Metadata parsing uses independent file handles; keep GPU discovery on
+    // the calling thread for backends with thread-affine contexts.
+    auto metadataFuture = std::async(std::launch::async, [&options] {
+        TimelineScope metadataPhase{"export.metadata"};
+        return dji::readVideoMetadata(options.input);
+    });
+    // ---- 二、这台机器 ----
+    //
+    // **探测排在几何之前**：几何要声明计算后端（重叠带的降分辨率是 GLES 那条链的
+    // 产品限制），而"这台机器上是哪个后端"只有探测回答得了。探测本身不依赖几何。
+    MachineOptions machineOptions;
+    machineOptions.enableGpu = !options.hostOnly;
+    machineOptions.appleEncoderPolicy = options.appleEncoderPolicy;
+    std::printf("编码策略：%s\n", options.encoderPolicyName.c_str());
+    TimelineScope probePhase{"export.probe"};
+    TimelineScope machineLifetime{"export.machine_lifetime"};
+    auto probed = Machine::probe(machineOptions);
+    if (!probed) return Status{std::move(probed).error()};
+    Machine& machine = *probed.value();
+    probePhase.finish();
+    TimelineScope sourcePhase{"export.source_wait"};
+    auto metadata = metadataFuture.get();
     if (!metadata) return Status{std::move(metadata).error()};
-    metadataPhase.finish();
     TimelineScope demuxPhase{"export.demux"};
     auto demuxer = osv::Demuxer::open(options.input);
     if (!demuxer) return Status{std::move(demuxer).error()};
@@ -450,21 +468,7 @@ Status run(const Options& options) {
     const osv::CameraStreamInfo& masterStream =
         info.cameraStreams[swapEyes ? 0U : 1U];
 
-    // ---- 二、这台机器 ----
-    //
-    // **探测排在几何之前**：几何要声明计算后端（重叠带的降分辨率是 GLES 那条链的
-    // 产品限制），而"这台机器上是哪个后端"只有探测回答得了。探测本身不依赖几何。
-    MachineOptions machineOptions;
-    machineOptions.enableGpu = !options.hostOnly;
-    machineOptions.appleEncoderPolicy = options.appleEncoderPolicy;
-    std::printf("编码策略：%s\n", options.encoderPolicyName.c_str());
     sourcePhase.finish();
-    TimelineScope probePhase{"export.probe"};
-    TimelineScope machineLifetime{"export.machine_lifetime"};
-    auto probed = Machine::probe(machineOptions);
-    if (!probed) return Status{std::move(probed).error()};
-    Machine& machine = *probed.value();
-    probePhase.finish();
     TimelineScope configurationPhase{"export.configuration"};
 
     // ---- 三、几何 ----
