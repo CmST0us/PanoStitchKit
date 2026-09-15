@@ -1,0 +1,646 @@
+{
+  "implementation": "42d4f11",
+  "base": "fc1212c",
+  "scope": "ordinary NN, 600 frames, Speed + RealTime, 7680x3840, M1 Max, Release -O3 -DNDEBUG",
+  "measurement": "PANO_PROFILE steady-clock inclusive scopes; per-frame sums grouped at OQ101 AI 合成; select frames 51–550; p95 nearest rank; nested scopes must not be added",
+  "runs": [
+    {
+      "name": "baseline",
+      "returncode": 0,
+      "seconds": 18.589161208132282,
+      "progress": {
+        "50": 6.033020958071575,
+        "100": 7.146294708130881,
+        "150": 8.247677375096828,
+        "200": 9.466127499938011,
+        "250": 10.570876416983083,
+        "300": 11.672409750055522,
+        "350": 12.781308999983594,
+        "400": 13.880079875001684,
+        "450": 15.106573458062485,
+        "500": 16.202039333060384,
+        "550": 17.32261983305216,
+        "600": 18.46019100002013
+      },
+      "steady_fps": 44.28855316623106
+    },
+    {
+      "name": "profile",
+      "returncode": 0,
+      "seconds": 14.925144583918154,
+      "progress": {
+        "50": 2.405693583888933,
+        "100": 3.4885991669725627,
+        "150": 4.587536791805178,
+        "200": 5.789166666800156,
+        "250": 6.881733041955158,
+        "300": 7.986093749990687,
+        "350": 9.077230583876371,
+        "400": 10.296788124833256,
+        "450": 11.408187333960086,
+        "500": 12.54166233399883,
+        "550": 13.649410541867837,
+        "600": 14.807861416833475
+      },
+      "steady_fps": 44.469280209440335
+    },
+    {
+      "name": "profile",
+      "returncode": 0,
+      "seconds": 14.470262584043667,
+      "progress": {
+        "50": 2.0856530419550836,
+        "100": 3.1882851670961827,
+        "150": 4.287027542013675,
+        "200": 5.503479083999991,
+        "250": 6.642926041968167,
+        "300": 7.74111054209061,
+        "350": 8.839728000108153,
+        "400": 9.928208166966215,
+        "450": 11.01325233397074,
+        "500": 12.113391584018245,
+        "550": 13.218578083906323,
+        "600": 14.36515233409591
+      },
+      "steady_fps": 44.91182668668775
+    }
+  ],
+  "timings": {
+    "Metal P010 解码": {
+      "mean_ms": 1.414844154,
+      "p95_ms": 2.016,
+      "calls_all_600": 600
+    },
+    "Metal PanoRect": {
+      "mean_ms": 1.094766254,
+      "p95_ms": 1.381542,
+      "calls_all_600": 600
+    },
+    "Metal postprocess batch": {
+      "mean_ms": 4.4053952,
+      "p95_ms": 5.305042,
+      "calls_all_600": 600
+    },
+    "OQ101 AI motion 图": {
+      "mean_ms": 0.346050514,
+      "p95_ms": 0.433583,
+      "calls_all_600": 600
+    },
+    "OQ101 AI 合成": {
+      "mean_ms": 6.55504556,
+      "p95_ms": 7.452667,
+      "calls_all_600": 600
+    },
+    "OQ101 AI 重叠推理": {
+      "mean_ms": 4.128073104,
+      "p95_ms": 4.845292,
+      "calls_all_600": 600
+    },
+    "OQ101 AI 降采样": {
+      "mean_ms": 1.673854654,
+      "p95_ms": 2.297875,
+      "calls_all_600": 600
+    },
+    "OQ101 Cylinder": {
+      "mean_ms": 0.1610451,
+      "p95_ms": 0.191167,
+      "calls_all_600": 600
+    },
+    "OQ101 P010 → RGBA16Float": {
+      "mean_ms": 1.456851036,
+      "p95_ms": 2.058417,
+      "calls_all_600": 600
+    },
+    "OQ101 PanoRect": {
+      "mean_ms": 2.764186392,
+      "p95_ms": 3.439958,
+      "calls_all_600": 600
+    },
+    "OQ101 RGBA16Float → P010": {
+      "mean_ms": 4.46018159,
+      "p95_ms": 5.358875,
+      "calls_all_600": 600
+    },
+    "OQ101 decode": {
+      "mean_ms": 0.000402662,
+      "p95_ms": 0.000792,
+      "calls_all_600": 600
+    },
+    "OQ101 encode": {
+      "mean_ms": 0.000204838,
+      "p95_ms": 0.000333,
+      "calls_all_600": 600
+    },
+    "OQ101 global rotation": {
+      "mean_ms": 0.062599234,
+      "p95_ms": 0.083208,
+      "calls_all_600": 600
+    },
+    "compensation color statistics": {
+      "mean_ms": 0.320669108,
+      "p95_ms": 0.436583,
+      "calls_all_600": 600
+    },
+    "compensation.edge_solve": {
+      "mean_ms": 0.547454968,
+      "p95_ms": 0.59075,
+      "calls_all_600": 600
+    },
+    "coreml.inputs": {
+      "mean_ms": 0.06879550200000001,
+      "p95_ms": 0.079208,
+      "calls_all_600": 600
+    },
+    "coreml.outputs": {
+      "mean_ms": 0.042140386,
+      "p95_ms": 0.060292,
+      "calls_all_600": 600
+    },
+    "coreml.prediction": {
+      "mean_ms": 3.697322178,
+      "p95_ms": 4.387167,
+      "calls_all_600": 600
+    },
+    "cpu.adjustGainFactors": {
+      "mean_ms": 0.002937154,
+      "p95_ms": 0.003583,
+      "calls_all_600": 600
+    },
+    "cpu.calculateGains": {
+      "mean_ms": 0.03416425,
+      "p95_ms": 0.043666,
+      "calls_all_600": 600
+    },
+    "cpu.calculateGrayStatistics": {
+      "mean_ms": 0.028427362,
+      "p95_ms": 0.031625,
+      "calls_all_600": 600
+    },
+    "cpu.extendEdgeGains": {
+      "mean_ms": 0.114944162,
+      "p95_ms": 0.128125,
+      "calls_all_600": 600
+    },
+    "cpu.extendGains": {
+      "mean_ms": 0.065262186,
+      "p95_ms": 0.075458,
+      "calls_all_600": 600
+    },
+    "cpu.interpolateEdgeGains": {
+      "mean_ms": 0.01454152,
+      "p95_ms": 0.019292,
+      "calls_all_600": 600
+    },
+    "cpu.interpolateInvalidGains": {
+      "mean_ms": 0.020568244,
+      "p95_ms": 0.030792,
+      "calls_all_600": 600
+    },
+    "cpu.postprocessEdgeGains": {
+      "mean_ms": 0.163057968,
+      "p95_ms": 0.18025,
+      "calls_all_600": 600
+    },
+    "cpu.postprocessGains": {
+      "mean_ms": 0.367075814,
+      "p95_ms": 0.406708,
+      "calls_all_600": 600
+    },
+    "cpu.reduceEdgeLightStatistics": {
+      "mean_ms": 0.26386817,
+      "p95_ms": 0.290625,
+      "calls_all_600": 600
+    },
+    "cpu.reduceEdgeLightStatistics.validate": {
+      "mean_ms": 0.234087464,
+      "p95_ms": 0.254459,
+      "calls_all_600": 600
+    },
+    "cpu.reduceHistogram": {
+      "mean_ms": 0.053163422,
+      "p95_ms": 0.063583,
+      "calls_all_600": 600
+    },
+    "cpu.removeGainOutliers": {
+      "mean_ms": 0.004258238,
+      "p95_ms": 0.00525,
+      "calls_all_600": 600
+    },
+    "cpu.searchBoundary": {
+      "mean_ms": 0.074885672,
+      "p95_ms": 0.088416,
+      "calls_all_600": 600
+    },
+    "cpu.searchEdgeBoundary": {
+      "mean_ms": 0.072637664,
+      "p95_ms": 0.08725,
+      "calls_all_600": 600
+    },
+    "cpu.smoothColumnGains": {
+      "mean_ms": 0.239090184,
+      "p95_ms": 0.263917,
+      "calls_all_600": 600
+    },
+    "cpu.smoothColumnGains.filterAndCopy": {
+      "mean_ms": 0.133451572,
+      "p95_ms": 0.152833,
+      "calls_all_600": 600
+    },
+    "cpu.smoothColumnGains.validate": {
+      "mean_ms": 0.09951383,
+      "p95_ms": 0.109583,
+      "calls_all_600": 600
+    },
+    "cpu.smoothEdgeBlocks": {
+      "mean_ms": 0.00957409,
+      "p95_ms": 0.010875,
+      "calls_all_600": 600
+    },
+    "cpu.smoothEdgeTemporalGains": {
+      "mean_ms": 0.007755832,
+      "p95_ms": 0.0095,
+      "calls_all_600": 600
+    },
+    "cpu.smoothSpatialGains": {
+      "mean_ms": 0.003188422,
+      "p95_ms": 0.003833,
+      "calls_all_600": 600
+    },
+    "cpu.smoothTemporalGains": {
+      "mean_ms": 0.020434694,
+      "p95_ms": 0.022791,
+      "calls_all_600": 600
+    },
+    "cpu.solveCompensationFrame": {
+      "mean_ms": 0.454516488,
+      "p95_ms": 0.495542,
+      "calls_all_600": 600
+    },
+    "cpu.solveEdgeGains": {
+      "mean_ms": 0.272571996,
+      "p95_ms": 0.298541,
+      "calls_all_600": 600
+    },
+    "cpu.trustedColorBlocks": {
+      "mean_ms": 0.002042844,
+      "p95_ms": 0.002208,
+      "calls_all_600": 600
+    },
+    "ordinary motion pair batch": {
+      "mean_ms": 0.3100321,
+      "p95_ms": 0.396,
+      "calls_all_600": 600
+    },
+    "ordinary preprocessing batch": {
+      "mean_ms": 1.577490564,
+      "p95_ms": 2.211,
+      "calls_all_600": 600
+    },
+    "ordinary warp + compensation statistics": {
+      "mean_ms": 3.14245458,
+      "p95_ms": 4.019791,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.box5": {
+      "mean_ms": 0.228774456,
+      "p95_ms": 0.248666,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.fusion": {
+      "mean_ms": 0.081080752,
+      "p95_ms": 0.09225,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.temporal": {
+      "mean_ms": 0.655144894,
+      "p95_ms": 0.713917,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.temporal.history": {
+      "mean_ms": 0.005441846,
+      "p95_ms": 0.007042,
+      "calls_all_600": 599
+    },
+    "ordinary.flow.temporal.pixels": {
+      "mean_ms": 0.624359086,
+      "p95_ms": 0.6775,
+      "calls_all_600": 599
+    },
+    "ordinary.flow.temporal.prepare": {
+      "mean_ms": 0.01659708,
+      "p95_ms": 0.021209,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.wrap": {
+      "mean_ms": 0.050783662,
+      "p95_ms": 0.072292,
+      "calls_all_600": 600
+    },
+    "ordinary.native.compose": {
+      "mean_ms": 6.538371246,
+      "p95_ms": 7.429208,
+      "calls_all_600": 600
+    },
+    "ordinary.native.flow": {
+      "mean_ms": 1.067161368,
+      "p95_ms": 1.137209,
+      "calls_all_600": 600
+    },
+    "ordinary.native.seam": {
+      "mean_ms": 0.258943852,
+      "p95_ms": 0.280959,
+      "calls_all_600": 600
+    },
+    "out0": {
+      "mean_ms": 3.823442912,
+      "p95_ms": 4.528375,
+      "calls_all_600": 600
+    }
+  },
+  "initial_timings": {
+    "Metal P010 解码": {
+      "mean_ms": 1.425841412,
+      "p95_ms": 2.054958,
+      "calls_all_600": 600
+    },
+    "Metal PanoRect": {
+      "mean_ms": 1.11147474,
+      "p95_ms": 1.625375,
+      "calls_all_600": 600
+    },
+    "Metal postprocess batch": {
+      "mean_ms": 4.41157552,
+      "p95_ms": 5.234334,
+      "calls_all_600": 600
+    },
+    "OQ101 AI motion 图": {
+      "mean_ms": 0.34764075,
+      "p95_ms": 0.46125,
+      "calls_all_600": 600
+    },
+    "OQ101 AI 合成": {
+      "mean_ms": 6.643315058,
+      "p95_ms": 7.486,
+      "calls_all_600": 600
+    },
+    "OQ101 AI 重叠推理": {
+      "mean_ms": 4.146033852,
+      "p95_ms": 4.946792,
+      "calls_all_600": 600
+    },
+    "OQ101 AI 降采样": {
+      "mean_ms": 1.671937104,
+      "p95_ms": 2.301334,
+      "calls_all_600": 600
+    },
+    "OQ101 Cylinder": {
+      "mean_ms": 0.16649575,
+      "p95_ms": 0.195375,
+      "calls_all_600": 600
+    },
+    "OQ101 P010 → RGBA16Float": {
+      "mean_ms": 1.467985826,
+      "p95_ms": 2.103167,
+      "calls_all_600": 600
+    },
+    "OQ101 PanoRect": {
+      "mean_ms": 2.826330168,
+      "p95_ms": 3.563875,
+      "calls_all_600": 600
+    },
+    "OQ101 RGBA16Float → P010": {
+      "mean_ms": 4.470306918,
+      "p95_ms": 5.290709,
+      "calls_all_600": 600
+    },
+    "OQ101 decode": {
+      "mean_ms": 0.000546926,
+      "p95_ms": 0.000875,
+      "calls_all_600": 600
+    },
+    "OQ101 encode": {
+      "mean_ms": 0.000225824,
+      "p95_ms": 0.000334,
+      "calls_all_600": 600
+    },
+    "OQ101 global rotation": {
+      "mean_ms": 0.062590442,
+      "p95_ms": 0.081334,
+      "calls_all_600": 600
+    },
+    "compensation color statistics": {
+      "mean_ms": 0.317693528,
+      "p95_ms": 0.393375,
+      "calls_all_600": 600
+    },
+    "compensation.edge_solve": {
+      "mean_ms": 0.564568334,
+      "p95_ms": 0.626792,
+      "calls_all_600": 600
+    },
+    "coreml.inputs": {
+      "mean_ms": 0.070604436,
+      "p95_ms": 0.083083,
+      "calls_all_600": 600
+    },
+    "coreml.outputs": {
+      "mean_ms": 0.04333717,
+      "p95_ms": 0.060834,
+      "calls_all_600": 600
+    },
+    "coreml.prediction": {
+      "mean_ms": 3.72141449,
+      "p95_ms": 4.541083,
+      "calls_all_600": 600
+    },
+    "cpu.adjustGainFactors": {
+      "mean_ms": 0.003093526,
+      "p95_ms": 0.003917,
+      "calls_all_600": 600
+    },
+    "cpu.calculateGains": {
+      "mean_ms": 0.034673602,
+      "p95_ms": 0.039792,
+      "calls_all_600": 600
+    },
+    "cpu.calculateGrayStatistics": {
+      "mean_ms": 0.028760182,
+      "p95_ms": 0.032708,
+      "calls_all_600": 600
+    },
+    "cpu.extendEdgeGains": {
+      "mean_ms": 0.118506584,
+      "p95_ms": 0.133208,
+      "calls_all_600": 600
+    },
+    "cpu.extendGains": {
+      "mean_ms": 0.06721859,
+      "p95_ms": 0.076958,
+      "calls_all_600": 600
+    },
+    "cpu.interpolateEdgeGains": {
+      "mean_ms": 0.014938188,
+      "p95_ms": 0.020791,
+      "calls_all_600": 600
+    },
+    "cpu.interpolateInvalidGains": {
+      "mean_ms": 0.021323514000000002,
+      "p95_ms": 0.0325,
+      "calls_all_600": 600
+    },
+    "cpu.postprocessEdgeGains": {
+      "mean_ms": 0.16792466,
+      "p95_ms": 0.18875,
+      "calls_all_600": 600
+    },
+    "cpu.postprocessGains": {
+      "mean_ms": 0.378178842,
+      "p95_ms": 0.426,
+      "calls_all_600": 600
+    },
+    "cpu.reduceHistogram": {
+      "mean_ms": 0.054559242,
+      "p95_ms": 0.061792,
+      "calls_all_600": 600
+    },
+    "cpu.removeGainOutliers": {
+      "mean_ms": 0.00434017,
+      "p95_ms": 0.005583,
+      "calls_all_600": 600
+    },
+    "cpu.searchBoundary": {
+      "mean_ms": 0.076328008,
+      "p95_ms": 0.089917,
+      "calls_all_600": 600
+    },
+    "cpu.searchEdgeBoundary": {
+      "mean_ms": 0.074205776,
+      "p95_ms": 0.088125,
+      "calls_all_600": 600
+    },
+    "cpu.smoothColumnGains": {
+      "mean_ms": 0.241681006,
+      "p95_ms": 0.275958,
+      "calls_all_600": 600
+    },
+    "cpu.smoothEdgeBlocks": {
+      "mean_ms": 0.009741544,
+      "p95_ms": 0.011,
+      "calls_all_600": 600
+    },
+    "cpu.smoothEdgeTemporalGains": {
+      "mean_ms": 0.008189348,
+      "p95_ms": 0.010416,
+      "calls_all_600": 600
+    },
+    "cpu.smoothSpatialGains": {
+      "mean_ms": 0.003504506,
+      "p95_ms": 0.004083,
+      "calls_all_600": 600
+    },
+    "cpu.smoothTemporalGains": {
+      "mean_ms": 0.02184127,
+      "p95_ms": 0.026042,
+      "calls_all_600": 600
+    },
+    "cpu.solveCompensationFrame": {
+      "mean_ms": 0.468138388,
+      "p95_ms": 0.526625,
+      "calls_all_600": 600
+    },
+    "cpu.solveEdgeGains": {
+      "mean_ms": 0.280843678,
+      "p95_ms": 0.32075,
+      "calls_all_600": 600
+    },
+    "cpu.trustedColorBlocks": {
+      "mean_ms": 0.002139394,
+      "p95_ms": 0.002458,
+      "calls_all_600": 600
+    },
+    "ordinary motion pair batch": {
+      "mean_ms": 0.311831264,
+      "p95_ms": 0.395458,
+      "calls_all_600": 600
+    },
+    "ordinary preprocessing batch": {
+      "mean_ms": 1.575496508,
+      "p95_ms": 2.212958,
+      "calls_all_600": 600
+    },
+    "ordinary warp + compensation statistics": {
+      "mean_ms": 3.153305668,
+      "p95_ms": 4.012792,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.box5": {
+      "mean_ms": 0.237045266,
+      "p95_ms": 0.2735,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.fusion": {
+      "mean_ms": 0.084403404,
+      "p95_ms": 0.10125,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.temporal": {
+      "mean_ms": 0.666276168,
+      "p95_ms": 0.757833,
+      "calls_all_600": 600
+    },
+    "ordinary.flow.wrap": {
+      "mean_ms": 0.051956608,
+      "p95_ms": 0.075166,
+      "calls_all_600": 600
+    },
+    "ordinary.native.compose": {
+      "mean_ms": 6.626536668,
+      "p95_ms": 7.475584,
+      "calls_all_600": 600
+    },
+    "ordinary.native.flow": {
+      "mean_ms": 1.095369328,
+      "p95_ms": 1.227209,
+      "calls_all_600": 600
+    },
+    "ordinary.native.seam": {
+      "mean_ms": 0.265146066,
+      "p95_ms": 0.29475,
+      "calls_all_600": 600
+    },
+    "out0": {
+      "mean_ms": 3.85133185,
+      "p95_ms": 4.667125,
+      "calls_all_600": 600
+    }
+  },
+  "verification": {
+    "baseline": {
+      "packets": 600,
+      "picture_packets_sha256": "3b30dcf6810a3cc020afd405cd5fb70fb23b6c0e1b0b6cb1f67c3dcd210ef8d5",
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f",
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "pix_fmt": "yuv420p10le",
+        "nb_frames": "600"
+      }
+    },
+    "profile": {
+      "packets": 600,
+      "picture_packets_sha256": "3b30dcf6810a3cc020afd405cd5fb70fb23b6c0e1b0b6cb1f67c3dcd210ef8d5",
+      "hvcc_sha256": "472c64d13ab4685830515987a2557073d7e37e40067115012083ed76d88e699f",
+      "stream": {
+        "width": 7680,
+        "height": 3840,
+        "has_b_frames": 0,
+        "pix_fmt": "yuv420p10le",
+        "nb_frames": "600"
+      }
+    }
+  },
+  "tests": "Test project /Users/eki/Project/AI/PanoStitchKit/build/macos-dev\n    Start 67: recipe.studio1211.ai_flow_split\n1/7 Test #67: recipe.studio1211.ai_flow_split .........   Passed    7.28 sec\n    Start 73: recipe.studio1211.metal_compute\n2/7 Test #73: recipe.studio1211.metal_compute .........   Passed    0.44 sec\n    Start 79: recipe.studio1211.compensation_driver\n3/7 Test #79: recipe.studio1211.compensation_driver ...   Passed    0.52 sec\n    Start 81: recipe.studio1211.compensation_tables\n4/7 Test #81: recipe.studio1211.compensation_tables ...   Passed    0.37 sec\n    Start 83: recipe.studio1211.metal_compensation\n5/7 Test #83: recipe.studio1211.metal_compensation ....   Passed    2.20 sec\n    Start 84: recipe.studio1211.metal_ai_images\n6/7 Test #84: recipe.studio1211.metal_ai_images .......   Passed    1.49 sec\n    Start 86: recipe.studio1211.ai_temporal_bytes\n7/7 Test #86: recipe.studio1211.ai_temporal_bytes .....   Passed    0.45 sec\n\n100% tests passed, 0 tests failed out of 7\n\nLabel Time Summary:\nmodules    =  12.75 sec*proc (7 tests)\nrecipes    =  12.75 sec*proc (7 tests)\n\nTotal Test time (real) =  12.76 sec\n",
+  "boundaries": "no-vendor-headers    PASS   中立模块无供应商头\nplatform-stub-parity PASS   Metal provider 的每条入口两半都有定义\nno-dji-runtime       PASS   源码与 pano-export / pano-inspect 均无 DJI 私有运行时依赖\ninstall-closure      PASS   安装清单只含产品制品\n",
+  "excluded_attempt": "Detailed rerun initially refused existing owned output path before rendering; removed that temporary output and reran successfully."
+}
