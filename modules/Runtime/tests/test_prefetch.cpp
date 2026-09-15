@@ -21,6 +21,31 @@ struct Model : InferenceProviding {
   ++submits;std::vector<ResourceLease> result;for(auto& target:out){auto lease=std::move(target).publish(immediateCompletion());if(!lease)return lease.error();result.push_back(std::move(lease).value());}return result;
  }
 };
+struct ComputePacket : ComputePreparation {
+ int* live; int id; ComputePacket(int* count,int frame):live(count),id(frame){++*live;}
+ ~ComputePacket(){--*live;}
+};
+struct PreparedCompute : ComputeProviding {
+ int* live; int serial=0,consumed=0; bool fail=false;
+ std::unique_ptr<ComputePreparation> pending;
+ explicit PreparedCompute(int* n):live(n){}
+ bool supports(const ComputeRequest&)const override{return true;}
+ Result<std::vector<ResourceLease>> submit(const ComputeRequest& r,std::span<const ImageSurface>,
+     std::span<const BufferSurface>,std::span<const std::byte>,std::span<WritableLease>)override{
+  if(r.kernel!="prefix")return makeError(domain::runtime,ErrorCode::internalError,"missing compute packet");
+  pending=std::make_unique<ComputePacket>(live,++serial);return std::vector<ResourceLease>{};
+ }
+ std::unique_ptr<ComputePreparation> takeFramePreparation()override{return std::move(pending);}
+ Result<std::vector<ResourceLease>> submitPrepared(const ComputeRequest& r,std::span<const ImageSurface> images,
+     std::span<const BufferSurface> buffers,std::span<const std::byte> parameters,std::span<WritableLease> out,
+     std::unique_ptr<ComputePreparation> packet)override{
+  if(r.kernel=="prefix")return submit(r,images,buffers,parameters,out);
+  auto* value=dynamic_cast<ComputePacket*>(packet.get());
+  if(!value || fail)return makeError(domain::runtime,ErrorCode::invalidArgument,"bad compute packet");
+  consumed=value->id;std::vector<ResourceLease> leases;
+  for(auto& target:out){auto published=std::move(target).publish(immediateCompletion());if(!published)return published.error();leases.push_back(std::move(published).value());}return leases;
+ }
+};
 struct Binding : StageBinding {
  int calls=0;
  Result<StageInputs> bind(const FrameSet&,const StageOutputs&)override{++calls;return StageInputs{};}
@@ -51,6 +76,31 @@ int main(){
  const std::string duplicates[]={"independent","independent"};auto isolated=isolatedRegistry.isolate(duplicates);
  REQUIRE(isolated&&created==2);
  REQUIRE(isolated.value().acquireNamed<InferenceProviding>("independent").value()!=isolatedRegistry.acquireNamed<InferenceProviding>("independent").value());
+ // Frame-owned compute packets cross distinct producer/consumer registries.
+ int computeLive=0;
+ auto pc=std::make_shared<PreparedCompute>(&computeLive),cc=std::make_shared<PreparedCompute>(&computeLive);
+ auto preparedModel=std::make_shared<Model>();ProviderRegistry producerRegistry,consumerRegistry;
+ REQUIRE(producerRegistry.add<ComputeProviding>("compute",device,pc));
+ REQUIRE(consumerRegistry.add<ComputeProviding>("compute",device,cc));
+ REQUIRE(producerRegistry.add<InferenceProviding>("model",device,preparedModel));
+ REQUIRE(consumerRegistry.add<InferenceProviding>("model",device,preparedModel));
+ PlannedStage prefix=stage;prefix.stage=StageID{2};prefix.name="prefix";prefix.provider="compute";
+ prefix.capability=capabilities::computeProviding;prefix.inferenceProbe.reset();prefix.outputCount=0;
+ ComputeRequest compute;compute.kernel="prefix";compute.imageInputCount=0;compute.outputCount=0;compute.output=stage.output;prefix.computeProbe=compute;
+ PlannedStage suffix=prefix;suffix.stage=StageID{3};suffix.name="suffix";suffix.computeProbe->kernel="suffix";suffix.outputCount=1;suffix.computeProbe->outputCount=1;
+ ExecutionPlan preparedPlan{{prefix,stage,suffix},{},0};
+ StageExecutor preparedConsumer{preparedPlan,consumerRegistry,device,services};
+ for(auto id:{StageID{2},stageId,StageID{3}})REQUIRE(preparedConsumer.bindStage(id,std::make_shared<Binding>()));
+ auto preparedProducer=preparedConsumer.withRegistry(producerRegistry);
+ auto packet1=preparedProducer->prepareUntil(first,1),packet2=preparedProducer->prepareUntil(second,1);
+ REQUIRE(packet1&&packet2&&computeLive==2&&!pc->pending);
+ {auto consumed=preparedConsumer.resume(first,std::move(packet1).value());REQUIRE(consumed&&cc->consumed==1&&computeLive==1);}
+ packet2.value().reset();REQUIRE(computeLive==0&&preparedModel->live==0);
+ auto rejected=preparedProducer->prepareUntil(first,1);REQUIRE(rejected&&computeLive==1);
+ REQUIRE(!preparedConsumer.resume(second,std::move(rejected).value()));REQUIRE(computeLive==0);
+ auto failure=preparedProducer->prepareUntil(first,1);REQUIRE(failure);cc->fail=true;
+ REQUIRE(!preparedConsumer.resume(first,std::move(failure).value()));REQUIRE(computeLive==0&&preparedModel->live==0);
+ preparedModel->fail=true;REQUIRE(!preparedProducer->prepareUntil(first,1));REQUIRE(computeLive==0&&!pc->pending);
  StageOutputs a,b;int key=0;auto value=std::make_shared<int>(7);std::weak_ptr<int> weak=value;a.attach(&key,value);value.reset();REQUIRE(!weak.expired()&&!b.attachment(&key));a=StageOutputs{};REQUIRE(weak.expired());
  return 0;
 }

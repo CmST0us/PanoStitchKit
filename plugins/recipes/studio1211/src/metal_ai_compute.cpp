@@ -6,6 +6,33 @@
 #include <cstring>
 namespace pano::recipes::studio1211 {
 namespace h = platforms::host;
+std::unique_ptr<ComputePreparation> Studio1211MetalAiCompute::takeFramePreparation() {
+  if (!preparedSource_) return {};
+  auto packet=std::make_unique<PreparedPacket>();
+  packet->source=std::move(*preparedSource_); preparedSource_.reset();
+  packet->images=native_;
+  packet->reservation=std::make_shared<int>(0);
+  reservations_[preparationSlot_]=packet->reservation;
+  return packet;
+}
+Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submitPrepared(
+    const ComputeRequest& request,std::span<const ImageSurface> images,
+    std::span<const BufferSurface> buffers,std::span<const std::byte> parameters,
+    std::span<WritableLease> outputs,std::unique_ptr<ComputePreparation> preparation) {
+  if (!preparation) return submit(request,images,buffers,parameters,outputs);
+  auto* packet=dynamic_cast<PreparedPacket*>(preparation.get());
+  if (!packet || request.kernel!=kAiComposeKernel || !packet->source.matches(images))
+    return makeError(domain::platform,ErrorCode::invalidArgument,"Mismatched native frame preparation");
+  // Consume on the originating backend to retain actual Metal buffer identity.
+  // Its reservation prevents the producer from reusing scratch until completion.
+  auto previous=native_;
+  native_=packet->images;
+  preparedSource_=std::move(packet->source);
+  auto result=submit(request,images,buffers,parameters,outputs);
+  if (pendingPostprocess_) pendingPostprocess_->holdOwner(packet->reservation);
+  preparedSource_.reset(); native_=std::move(previous);
+  return result;
+}
 Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
     const ComputeRequest &request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
@@ -59,6 +86,17 @@ Result<std::vector<ResourceLease>> Studio1211MetalAiCompute::submit(
       return makeError(domain::platform, ErrorCode::invalidArgument,
                        "Invalid native prepare geometry");
     preparedSource_.reset();
+    if (!preparationImages_[0]) preparationImages_[0]=native_;
+    std::size_t slot=0;
+    while (slot<reservations_.size() && !reservations_[slot].expired()) ++slot;
+    if (slot==reservations_.size())
+      return makeError(domain::platform,ErrorCode::notReady,"Both native preparation slots are in use");
+    if (!preparationImages_[slot]) {
+      auto backend=makeResidentMetalAiImages();
+      if (!backend) return std::move(backend).error();
+      preparationImages_[slot]=std::move(backend).value();
+    }
+    preparationSlot_=slot; native_=preparationImages_[slot];
     auto size=aiFlowComputationSize(images[0].descriptor().width,images[0].descriptor().height);
     if(!size)return std::move(size).error();
     auto prepared=native_->prepareNative(textures[0],textures[1],images[0].descriptor(),

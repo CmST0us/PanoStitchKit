@@ -140,6 +140,11 @@ struct PreparedExecution {
     std::vector<StageTiming> prefixTimings;
     std::optional<StageInputs> inputs;
     std::unique_ptr<InferencePreparation> preparation;
+    struct PreparedCompute {
+        std::string provider;
+        std::unique_ptr<ComputePreparation> state;
+    };
+    std::vector<PreparedCompute> computePreparations;
 };
 class StageExecutor {
 public:

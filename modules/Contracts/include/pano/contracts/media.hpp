@@ -260,6 +260,12 @@ struct ComputeRequest {
     std::size_t parameterBytes = 0;
 };
 
+// Move-only frame-local compute state. Backend types stay behind this interface.
+class ComputePreparation {
+public:
+    virtual ~ComputePreparation() = default;
+};
+
 class ComputeProviding {
 public:
     virtual ~ComputeProviding() = default;
@@ -286,6 +292,18 @@ public:
         std::span<const BufferSurface> buffers,
         std::span<const std::byte> parameters,
         std::span<WritableLease> outputs) = 0;
+
+    // Drain frame-local state at an isolated prefix boundary, including failure
+    // cleanup. Default providers have no transferable state.
+    virtual std::unique_ptr<ComputePreparation> takeFramePreparation() { return {}; }
+    virtual Result<std::vector<ResourceLease>> submitPrepared(
+        const ComputeRequest& request, std::span<const ImageSurface> images,
+        std::span<const BufferSurface> buffers, std::span<const std::byte> parameters,
+        std::span<WritableLease> outputs, std::unique_ptr<ComputePreparation> preparation) {
+        if (preparation) return makeError(domain::contracts, ErrorCode::unsupported,
+                                         "Compute provider cannot consume preparation");
+        return submit(request, images, buffers, parameters, outputs);
+    }
 };
 
 // 一次推理请求。

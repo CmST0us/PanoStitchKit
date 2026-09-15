@@ -123,7 +123,20 @@ Result<std::unique_ptr<PreparedExecution>> StageExecutor::prepareUntil(
         return makeError(domain::runtime,ErrorCode::invalidArgument,"Invalid preparation boundary");
     auto prepared=std::make_unique<PreparedExecution>(); prepared->plan=plan_; prepared->frame=frames.id();
     const auto before=transferredBytes();
-    auto result=runRange(frames,*prepared,inferenceIndex); if (!result) return result.error();
+    auto result=runRange(frames,*prepared,inferenceIndex);
+    // One packet per prefix provider, owned by this frame (including cancellation).
+    std::vector<std::string> captured;
+    for (std::size_t i=0; i<inferenceIndex; ++i) {
+        const auto& stage=plan_->stages()[i];
+        if (stage.capability!=capabilities::computeProviding ||
+            std::find(captured.begin(),captured.end(),stage.provider)!=captured.end()) continue;
+        captured.push_back(stage.provider);
+        auto provider=registry_->acquireNamed<ComputeProviding>(stage.provider);
+        if (!provider) return provider.error();
+        if (auto state=provider.value()->takeFramePreparation())
+            prepared->computePreparations.push_back({stage.provider,std::move(state)});
+    }
+    if (!result) return result.error(); // captured packets are released on failure too
     prepared->transferredBytes=transferredBytes()-before;
     prepared->prefixTimings=timings_;
     if (!prepared->prefixTimings.empty()) prepared->prefixTimings.back().name += " (prepare)";
@@ -346,9 +359,12 @@ Result<std::vector<ImageSurface>> StageExecutor::runRange(
                     .with("stage", stage.name)
                     .with("provider", stage.provider);
             }
-            auto result = provider.value()->submit(
+            std::unique_ptr<ComputePreparation> preparation;
+            for (auto& saved : execution.computePreparations)
+                if (saved.provider==stage.provider) { preparation=std::move(saved.state); break; }
+            auto result = provider.value()->submitPrepared(
                 request, inputs.value().images, inputs.value().buffers,
-                inputs.value().parameters, std::span<WritableLease>{targets});
+                inputs.value().parameters, std::span<WritableLease>{targets},std::move(preparation));
             if (!result) return std::move(result).error();
             leases = std::move(result).value();
         } else if (isInference) {

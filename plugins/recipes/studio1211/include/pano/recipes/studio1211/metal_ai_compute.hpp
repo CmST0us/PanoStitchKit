@@ -22,6 +22,11 @@ public:
                                             std::span<const std::byte>,
                                             std::span<WritableLease>) override;
 
+  std::unique_ptr<ComputePreparation> takeFramePreparation() override;
+  Result<std::vector<ResourceLease>> submitPrepared(const ComputeRequest&,
+      std::span<const ImageSurface>, std::span<const BufferSurface>,
+      std::span<const std::byte>, std::span<WritableLease>,
+      std::unique_ptr<ComputePreparation>) override;
 private:
   struct PreparedSource {
     std::array<ImageSurface,2> inputs;
@@ -35,8 +40,16 @@ private:
       return true;
     }
   };
-  // Per-session only. The isolated prefetch producer may replace its own cache;
-  // consumer compose imports independently when it has no matching preparation.
+  struct PreparedPacket : ComputePreparation {
+    PreparedSource source;
+    std::shared_ptr<MetalAiImages> images;
+    std::shared_ptr<void> reservation;
+  };
+  // Two bounded backend slots; a frame reserves its slot through GPU completion.
+  std::array<std::shared_ptr<MetalAiImages>,2> preparationImages_;
+  std::array<std::weak_ptr<void>,2> reservations_;
+  std::size_t preparationSlot_ = 0;
+  // Direct execution consumes locally; isolated execution moves this into its frame.
   std::optional<PreparedSource> preparedSource_;
   std::shared_ptr<platforms::metal::MetalCommandBatch> pendingPostprocess_;
   std::shared_ptr<platforms::metal::MetalResourcePool> pool_;
