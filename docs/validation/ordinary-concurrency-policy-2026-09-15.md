@@ -14,7 +14,7 @@ PANO_TIMELINE=1，PANO_PROFILE 未设置。每轮顺序运行；导出期间不�
 ```sh
 PANO_TIMELINE=1 build/macos-dev/bin/pano-export \
   '/Users/eki/Downloads/3 8k50p Dlog-M iso max 800.OSV' /tmp/result.mp4 \
-  --resources resources/dji-studio/1.2.11-build28782 \
+  --resources /Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782 \
   --frames 3000 --output 7680x3840 --encoder-policy speed \
   --progress-every 50 --inference-prefetch
 ```
