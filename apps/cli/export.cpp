@@ -41,6 +41,7 @@
 #include "pano/interop/dmabuf/resource_pool.hpp"
 #include "pano/recipes/studio1211/oq101_configuration.hpp"
 #include "pano/assembly/high_precision.hpp"
+#include "pano/assembly/traditional.hpp"
 #include "pano/recipes/studio1211/oq101_graph.hpp"
 #include "pano/recipes/studio1211/resources.hpp"
 
@@ -64,6 +65,9 @@ struct Options {
     // 走 HighPrecision 那条链：中间四步换成 warp + blend（Core ML 的三个模型包）。
     // **它现在不做逐列颜色补偿**，见 `assembly/high_precision.hpp` 的抬头。
     bool highPrecision = false;
+    // DJI 内部 AI_FLOW/PISFlowAi_Sep。默认为假：不加参数时对齐
+    // Studio UI 的“普通拼接”，即传统 PISFlowAB。
+    bool aiFlow = false;
     bool cpuOrdinaryImages = false;
     bool hostOrdinaryStages = false;
     bool cpuPreparation = false;
@@ -199,9 +203,10 @@ void usage() {
     std::printf("用法：pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]\n"
                 "\n"
                 "选项：\n"
-                "  --resources DIR     已提取的算法资源根（遮罩、模型）。必须给。\n"
+                "  --resources DIR     已提取的算法资源根（遮罩、标定及可选模型）。必须给。\n"
                 "  --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n"
                 "  --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n"
+                "  --ai-flow           显式使用内部 AI 光流链（PISFlowAi）\n"
                 "  --high-precision     走高精度链（Core ML 的三个模型包，只在 Apple 上）\n"
                 "  --no-color-adjust    不做逐列颜色补偿（默认做）\n"
                 "  --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n"
@@ -256,6 +261,8 @@ Result<Options> parseOptions(int argc, char** argv) {
             options.rknnModel = next();
         } else if (argument == "--coreml-model") {
             options.coreMlModel = next();
+        } else if (argument == "--ai-flow") {
+            options.aiFlow = true;
         } else if (argument == "--host-ordinary-stages") {
             options.hostOrdinaryStages = true;
         } else if (argument == "--cpu-ordinary-images") {
@@ -352,6 +359,29 @@ Result<Options> parseOptions(int argc, char** argv) {
     if (options.flowComputeSpecified && !options.highPrecision) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
                          "--flow-compute 需要 --high-precision");
+    }
+    if (options.aiFlow && options.highPrecision) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "--ai-flow 与 --high-precision 不能同时给");
+    }
+    if ((!options.rknnModel.empty() || !options.coreMlModel.empty()) &&
+        !options.aiFlow) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "普通 PISFlowAB 不使用模型；模型参数需要显式给 --ai-flow");
+    }
+    if (options.seamWidth != 0U && !options.aiFlow) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "--seam-width 是 AI 重叠带性能选项，需要 --ai-flow");
+    }
+    if ((options.hostOrdinaryStages || options.cpuOrdinaryImages) &&
+        !options.aiFlow) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "普通 AI 阶段的对照选项需要 --ai-flow");
+    }
+    if (options.inferencePrefetch &&
+        !options.aiFlow && !options.highPrecision) {
+        return makeError(domain::runtime, ErrorCode::invalidArgument,
+                         "--inference-prefetch 只适用于含模型的拼接链");
     }
     if (positional.size() != 2U) {
         return makeError(domain::runtime, ErrorCode::invalidArgument,
@@ -479,7 +509,10 @@ Status run(const Options& options) {
     requested.outputHeight = options.outputHeight;
     requested.resourceRoot = options.resourceRoot;
     requested.rknnModel = options.rknnModel;
-    requested.highPrecision = options.highPrecision;
+    requested.stitchMode = options.highPrecision
+        ? recipe::Oq101StitchMode::highPrecision
+        : options.aiFlow ? recipe::Oq101StitchMode::aiFlow
+                         : recipe::Oq101StitchMode::traditionalFlow;
     requested.seamWidth = options.seamWidth;
     // **重叠带的降分辨率是 GLES 那条链的产品限制**（`oq101Limits`：只在普通 GLES
     // 链上开放、只接受四个取值）。这里把后端声明成这台机器上的那个，否则给了
@@ -510,9 +543,10 @@ Status run(const Options& options) {
     assets.resourceRoot = options.resourceRoot;
     assets.gpuCompensation = !options.cpuCompensation;
     assets.gpuCompensationStatistics = !options.cpuCompensationStatistics;
-    assets.gpuOrdinaryImages = !options.cpuOrdinaryImages && !options.highPrecision;
+    assets.enableAiFlow = options.aiFlow;
+    assets.gpuOrdinaryImages = options.aiFlow && !options.cpuOrdinaryImages;
     assets.batchMetalCommands = !options.unbatchedMetal;
-    assets.residentOrdinaryImages = options.colorAdjust && !options.cpuCompensation && !options.hostOnly && !options.hostOrdinaryStages;
+    assets.residentOrdinaryImages = options.aiFlow && options.colorAdjust && !options.cpuCompensation && !options.hostOnly && !options.hostOrdinaryStages;
     assets.rknnModel = options.rknnModel;
     assets.coreMlModelDirectory = options.coreMlModel;
     if (!assets.coreMlModelDirectory.empty()) {
@@ -523,7 +557,7 @@ Status run(const Options& options) {
         assets.coreMlModelDirectory = path.string();
     }
 #if defined(__APPLE__)
-    if (assets.coreMlModelDirectory.empty() && !options.highPrecision &&
+    if (options.aiFlow && assets.coreMlModelDirectory.empty() &&
         !options.hostOnly && options.rknnModel.empty()) {
         auto model = recipe::resolveStudio1211OrdinaryModel(options.resourceRoot);
         if (!model) return Status{std::move(model).error()};
@@ -531,6 +565,9 @@ Status run(const Options& options) {
     }
 #endif
     if (Status ok = registerStudio1211(machine, assets); !ok) return ok;
+    if (!options.aiFlow && !options.highPrecision) {
+        if (Status ok = registerTraditional(machine); !ok) return ok;
+    }
     providersPhase.finish();
     if (options.highPrecision) {
         // 模型根由资源布局给出，不在这里拼字符串：那份布局是被锁定的版本事实
@@ -661,9 +698,12 @@ Status run(const Options& options) {
         std::printf("解码走零拷贝：DMA-BUF 直接喂 PanoRect（没有 host P010 那一步）\n");
     }
 
+    const bool traditionalFlow = !options.aiFlow && !options.highPrecision;
     auto graph = options.highPrecision
         ? buildHighPrecisionChainGraph(configuration, graphOptions, options.fuseMetalPost)
-        : recipe::buildOq101StageGraph(configuration, graphOptions);
+        : traditionalFlow
+            ? buildTraditionalChainGraph(configuration, graphOptions)
+            : recipe::buildOq101StageGraph(configuration, graphOptions);
     if (!graph) return Status{std::move(graph).error()};
 
     if (Status ok = enableStudio1211RgaOutput(machine, graph.value()); !ok) return ok;
@@ -717,7 +757,8 @@ Status run(const Options& options) {
     // 排序——"studio1211.coreml.model" 排在 "studio1211.host.model" 前面，所以这
     // 一条在 Core ML 真的装起来时是多余的；它防的是**没装起来**那一半：那时禁用
     // host 那份会让计划编不出来并如实说原因，而不是静静换一份模型。
-    if (!options.rknnModel.empty() || !assets.coreMlModelDirectory.empty()) {
+    if (options.aiFlow &&
+        (!options.rknnModel.empty() || !assets.coreMlModelDirectory.empty())) {
         composition.execution.disabledProviders.push_back(
             kStudio1211HostModel);
     }
@@ -812,7 +853,7 @@ Status run(const Options& options) {
         !ok) {
         return ok;
     }
-    if (options.colorAdjust) {
+    if (options.colorAdjust && !traditionalFlow) {
         // 七张表由哪一步交出来跟着链走：ordinary 是 `ai_compose` 里那一次分析，
         // 高精度是 warp 与 blend 之间那一步。**两条链共用同一个交接口**，接错的
         // 后果是柱面每帧都取不到表——那一条会如实报出来。
@@ -826,13 +867,14 @@ Status run(const Options& options) {
     }
 
     auto bindings = recipe::Oq101Bindings::create(
-        configuration, resources.value(), options.colorAdjust,
+        configuration, resources.value(), options.colorAdjust && !traditionalFlow,
         /*transcode=*/true, options.globalRotation, graphOptions.encodeInput,
         graphOptions.decodeOutput,
         // 重叠带由哪一步产出。高精度链里是 blend；给错了 Cylinder 会去找一个
         // 不存在的上游输出，而那句话指得出原因。
         options.highPrecision ? kHighPrecisionBlendStage
-                              : recipe::kOq101AiComposeStage);
+                              : traditionalFlow ? kTraditionalFlowStage
+                                                : recipe::kOq101AiComposeStage);
     if (!bindings) return Status{std::move(bindings).error()};
     recipe::Oq101FrameParameters frame;
     // 四个行区间来自本帧的网格（几何驱动已接上），这里写一份合法的占位——
@@ -841,7 +883,11 @@ Status run(const Options& options) {
     frame.masterRowEnd = 1;
     frame.slaveRowBegin = 0;
     frame.slaveRowEnd = 1;
-    frame.stitchWidth = 0.2F;
+    // Cylinder 要的是 seam 占全景高度的比例。AI/high-precision 恰好
+    // 是 0.2，传统 PISFlowAB 是 2*0.038=0.076；写死 0.2 会让普通
+    // seam 被 Cylinder 按 AI 高度回填。
+    frame.stitchWidth = static_cast<float>(configuration.seamHeight) /
+        static_cast<float>(configuration.seamWidth / 2U);
     frame.meshContainsIntraFrameStabilization = true;
     // CPST 的源图高度是**两眼原图**的高度（`ext_alpha_ratio` 相对它算）。
     frame.cpstSourceHeight = static_cast<std::int32_t>(configuration.inputHeight);
@@ -864,6 +910,17 @@ Status run(const Options& options) {
                                                   std::move(binding));
             !ok) {
             return ok;
+        }
+    }
+
+    if (traditionalFlow) {
+        for (const TraditionalAttachment& attachment :
+             traditionalAttachments(options.colorAdjust)) {
+            if (Status ok = session.value()->bindStage(attachment.stage,
+                                                       attachment.binding);
+                !ok) {
+                return ok;
+            }
         }
     }
 

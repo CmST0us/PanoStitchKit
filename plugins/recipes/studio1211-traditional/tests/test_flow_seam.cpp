@@ -115,7 +115,7 @@ Result<ImageSurface> upload(HostResourcePool& pool, HostResourceAccess& access,
 
 FlowSeamKernelParameters defaults() {
     FlowSeamKernelParameters params;
-    params.blendMode = static_cast<std::uint32_t>(BlendMode::novelLinear);
+    params.blendMode = static_cast<std::uint32_t>(BlendMode::multibandLowHigh);
     return params;
 }
 
@@ -254,16 +254,16 @@ int main() {
                                   std::span{outputs, 1});
         };
 
-        // multiband：整条链的中间才会拒它，**在这里拦住**。
+        // 产品默认的非 AI multiband 可以直接跑，不调用模型。
         FlowSeamKernelParameters multiband = defaults();
         multiband.blendMode =
             static_cast<std::uint32_t>(BlendMode::multibandLowHigh);
-        auto refusedMultiband = run(multiband);
-        check(!refusedMultiband, "multiband 融合模式被拒绝");
-        if (!refusedMultiband) {
-            check(refusedMultiband.error().code() == ErrorCode::unsupported,
-                  "理由是不支持，不是参数不合法");
-        }
+        check(run(multiband).hasValue(), "非 AI multiband 融合模式被接受");
+
+        FlowSeamKernelParameters aiColor = defaults();
+        aiColor.blendMode =
+            static_cast<std::uint32_t>(BlendMode::multibandAiColor);
+        check(!run(aiColor), "AI-color 融合模式被拒绝");
 
         // 枚举范围之外的值。
         FlowSeamKernelParameters garbage = defaults();
@@ -289,7 +289,7 @@ int main() {
         // 因为这条路压根跑不起来。
         auto accepted = run(defaults());
         check(accepted.hasValue(), "默认参数真的跑通了");
-        check(compute.dispatchCount() == 1U, "派发计数只加了成功那一次");
+        check(compute.dispatchCount() == 2U, "派发计数只计成功的两次");
     }
 
     // ---- 按计划跑一遍，与直接调 `stitchFlowSeams` 逐位相同 ----
@@ -348,7 +348,6 @@ int main() {
         // 那个去比会比到"第二帧"。
         pano::recipes::studio1211::PisTemporalState temporal;
         pano::recipes::studio1211::FlowStitchOptions options;
-        options.blend.mode = BlendMode::novelLinear;
         options.temporalState = &temporal;
         // 参考路径吃 RGBA8：`stitchFlowSeams` 只接 rgba（曝光补偿那一路按逻辑
         // 通道算）。kernel 里那次置换就是为这一条做的，所以这里也要做一次，

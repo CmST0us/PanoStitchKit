@@ -101,7 +101,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     bool residentOrdinaryActive=false;
     std::shared_ptr<recipes::studio1211::AiImageProcessing> ordinaryImages;
 #if defined(__APPLE__)
-    if (assets.gpuOrdinaryImages && machine.gpu() && machine.gpu()->usingMetal) {
+    if (assets.enableAiFlow && assets.gpuOrdinaryImages && machine.gpu() && machine.gpu()->usingMetal) {
         auto images = recipes::studio1211::makeMetalAiImages();
         if (!images) return std::move(images).error();
         ordinaryImages = std::move(images).value();
@@ -109,7 +109,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     }
 #endif
 #if defined(__APPLE__)
-    if(assets.residentOrdinaryImages && assets.gpuOrdinaryImages && assets.gpuCompensation &&
+    if(assets.enableAiFlow && assets.residentOrdinaryImages && assets.gpuOrdinaryImages && assets.gpuCompensation &&
        machine.gpu() && machine.gpu()->usingMetal && machine.gpuDevice()) {
         auto pool=machine.gpu()->metalPool;
         pool->setLinearImageLimit(960,96);
@@ -140,21 +140,23 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
     }
     // **AI 的三个 kernel 带跨帧状态，所以是每会话一个。** 用 `add` 会被注册表
     // 拒绝，而那正是想要的——两条流共用一个实例会把两段历史混在一起，不报错。
-    if (Status added = registry.addPerSession<ComputeProviding>(
-            kHostAi, hostDevice,
-            [hostAccess, statistics, ordinaryImages] {
-                return std::make_shared<recipes::studio1211::Studio1211AiCompute>(
-                    hostAccess, domains::host, /*useLsc=*/false, statistics, ordinaryImages);
-            });
-        !added) {
-        return std::move(added).error();
-    }
-    if (Status added = registry.add<InferenceProviding>(
-            kHostModel, hostDevice,
-            std::make_shared<recipes::studio1211::Studio1211HostInference>(
-                hostAccess, domains::host));
-        !added) {
-        return std::move(added).error();
+    if (assets.enableAiFlow) {
+        if (Status added = registry.addPerSession<ComputeProviding>(
+                kHostAi, hostDevice,
+                [hostAccess, statistics, ordinaryImages] {
+                    return std::make_shared<recipes::studio1211::Studio1211AiCompute>(
+                        hostAccess, domains::host, /*useLsc=*/false, statistics, ordinaryImages);
+                });
+            !added) {
+            return std::move(added).error();
+        }
+        if (Status added = registry.add<InferenceProviding>(
+                kHostModel, hostDevice,
+                std::make_shared<recipes::studio1211::Studio1211HostInference>(
+                    hostAccess, domains::host));
+            !added) {
+            return std::move(added).error();
+        }
     }
     // 逐路光度补偿。**同一份统计量前置的口**：那次 σ=1.5 模糊是平台事实，两条链
     // 必须用同一份，否则高精度那条与 ordinary 那条会在同一台机器上用两个滤波器。
@@ -212,7 +214,10 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
 
     // ---- 加速的推理。素材缺就如实跳过。 ----
 #if defined(__APPLE__)
-    if (assets.coreMlModelDirectory.empty()) {
+    if (!assets.enableAiFlow) {
+        machine.noteBackend("recipe.inference", false,
+                            "普通 PISFlowAB 不使用模型");
+    } else if (assets.coreMlModelDirectory.empty()) {
         machine.noteBackend("recipe.inference", false, "没有给 Core ML 模型目录");
     } else {
         auto inference = recipes::studio1211::Studio1211CoreMlInference::create(
@@ -236,7 +241,10 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         }
     }
 #else
-    if (assets.rknnModel.empty()) {
+    if (!assets.enableAiFlow) {
+        machine.noteBackend("recipe.inference", false,
+                            "普通 PISFlowAB 不使用模型");
+    } else if (assets.rknnModel.empty()) {
         machine.noteBackend("recipe.inference", false, "没有给 .rknn 模型");
     } else {
         auto inference = platforms::rockchip::RknnInference::create(

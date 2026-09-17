@@ -14,6 +14,6 @@ macOS 还支持 `build/macos-dev` 及 `build/macos-xcode/bin/{Release,Debug}`，
 最后查找 PATH 中的安装命令。可用 `--binary PATH` 显式指定。
 `--frames 16` 导出前 16 帧，`--no-tui` 使用文本日志，`--overwrite` 仅在成功后替换输出。
 
-Linux 正式命令自动选取仓库/安装包中的 FP16 模型。指定其他模型时使用
-`--rknn-model PATH` 或启用 MNN 后使用 `--mnn-model PATH`。
+默认使用无模型的传统 PISFlowAB。使用 AI 光流时加 `--ai-flow`；
+Linux NPU 模型用 `--ai-flow --rknn-model PATH`。
 平台输出格式、音频和高精度范围见 [平台说明](../../docs/platforms.md)。

@@ -2,7 +2,8 @@
 
 | 能力 | macOS arm64 | Linux RK3588 |
 | --- | --- | --- |
-| 普通 NN、补偿、增稳 | Core ML + Metal | RKNN FP16 + GLES + CPU 时域处理 |
+| 普通 PISFlowAB、补偿、增稳 | CPU + Metal | CPU + GLES |
+| 显式 AI 光流 | Core ML + Metal | RKNN FP16 + GLES + CPU 时域处理 |
 | 高精度 | 支持现有实现 | 正式 CLI 尚未支持 |
 | 视频硬件解码 | VideoToolbox Main10 | MPP Main10 |
 | 编码 | HEVC Main10 | HEVC Main / 8-bit |

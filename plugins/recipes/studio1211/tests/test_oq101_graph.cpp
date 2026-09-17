@@ -29,6 +29,7 @@ void check(bool ok, const std::string& what) {
 recipe::Oq101Configuration resolve(std::size_t inputWidth,
                                    std::size_t inputHeight) {
     recipe::Oq101Requirements requirements;
+    requirements.stitchMode = recipe::Oq101StitchMode::aiFlow;
     requirements.inputWidth = inputWidth;
     requirements.inputHeight = inputHeight;
     requirements.resourceRoot = "/tmp/resources";

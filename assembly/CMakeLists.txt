@@ -11,6 +11,7 @@ add_library(pano_assembly STATIC
     src/machine.cpp
     src/rga_output.cpp
     src/studio1211.cpp
+    src/traditional.cpp
 )
 add_library(Pano::Assembly ALIAS pano_assembly)
 
@@ -28,6 +29,7 @@ target_link_libraries(pano_assembly
            Pano::ProviderRockchipRknn
            Pano::RecipeStudio1211 Pano::RecipeStudio1211Metal
            Pano::RecipeStudio1211Gles Pano::RecipeHighPrecision
+           Pano::RecipeTraditional
            Pano::ContainerOsv Pano::ContainerMp4 Pano::CameraDji)
 if(APPLE)
     target_sources(pano_assembly PRIVATE src/apple_video_bridge.mm)
@@ -40,6 +42,14 @@ set_target_properties(pano_assembly PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_assembly_traditional tests/test_traditional.cpp)
+    target_link_libraries(pano_test_assembly_traditional PRIVATE Pano::Assembly)
+    set_target_properties(pano_test_assembly_traditional PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME assembly.traditional COMMAND pano_test_assembly_traditional)
+    set_tests_properties(assembly.traditional PROPERTIES
+        TIMEOUT 120 LABELS "modules;assembly")
+
     add_executable(pano_test_assembly_machine tests/test_machine.cpp)
     target_link_libraries(pano_test_assembly_machine PRIVATE Pano::Assembly)
     set_target_properties(pano_test_assembly_machine PROPERTIES

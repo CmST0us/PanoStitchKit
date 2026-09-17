@@ -86,13 +86,20 @@ Status validateOq101Facts(const Oq101MetadataFacts& facts,
 
 Result<Oq101Resolution> resolveOq101Configuration(
     const Oq101Requirements& requested, const Oq101MetadataFacts& facts) {
+    if (requested.stitchMode != Oq101StitchMode::traditionalFlow &&
+        requested.stitchMode != Oq101StitchMode::aiFlow &&
+        requested.stitchMode != Oq101StitchMode::highPrecision) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "拼接模式枚举值无效");
+    }
     if (!knownInferenceBackend(requested.inferenceBackend)) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "推理后端枚举值无效");
     }
-    // 显式选推理后端只对普通链有意义；高精度那条自己带模型。
+    // 显式选推理后端只对内部 AI-flow 有意义；传统链没有模型，
+    // 高精度则由自己的配方选三个模型。
     if (requested.inferenceBackend != Oq101InferenceBackend::platformDefault &&
-        requested.highPrecision) {
+        requested.stitchMode != Oq101StitchMode::aiFlow) {
         return makeError(domain::contracts, ErrorCode::unsupported,
                          "显式推理后端只能用在普通 AI 链上");
     }
@@ -144,6 +151,10 @@ Result<Oq101Resolution> resolveOq101Configuration(
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "正式全景输出必须严格是 2:1");
     }
+    const bool highPrecision = resolved.requirements.stitchMode ==
+        Oq101StitchMode::highPrecision;
+    const bool traditionalFlow = resolved.requirements.stitchMode ==
+        Oq101StitchMode::traditionalFlow;
     if (resolved.requirements.inputHeight >
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         return makeError(domain::contracts, ErrorCode::outOfBounds,
@@ -160,7 +171,7 @@ Result<Oq101Resolution> resolveOq101Configuration(
     const Oq101Limits limits = oq101Limits();
     if (requested.seamWidth != 0U &&
         (requested.computeBackend != limits.seamWidthBackend ||
-         (requested.highPrecision &&
+        (requested.stitchMode == Oq101StitchMode::highPrecision &&
           !limits.seamWidthAllowedWithHighPrecision) ||
          !listed(limits.seamWidths, requested.seamWidth))) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
@@ -172,7 +183,7 @@ Result<Oq101Resolution> resolveOq101Configuration(
             ? static_cast<double>(requested.seamWidth) / 2.0
             : static_cast<double>(resolved.requirements.inputWidth);
 
-    if (resolved.requirements.highPrecision &&
+    if (highPrecision &&
         !listed(limits.highPrecisionOutputWidths,
                 resolved.requirements.outputWidth)) {
         return makeError(domain::contracts, ErrorCode::unsupported,
@@ -181,23 +192,25 @@ Result<Oq101Resolution> resolveOq101Configuration(
 
     SeamGeometryOptions geometryOptions;
     geometryOptions.halfSize = seamHalfSize;
-    geometryOptions.stitchType = 3;
-    geometryOptions.highPrecision = resolved.requirements.highPrecision;
+    geometryOptions.stitchType =
+        traditionalFlow ? 0 : 3;
+    geometryOptions.highPrecision = highPrecision;
     geometryOptions.aiCropRatioTop = 1.0F;
     geometryOptions.aiCropRatioBottom = 1.0F;
     auto geometry = calculateSeamGeometry(geometryOptions);
-    // 解出来的几何必须与目标咬合：宽度对得上、高度非零、不超过半幅、且 AI 那条
-    // 路上 core 与 extracted 相同（对称裁切）。任何一条不成立都当场失败。
+    // 解出来的几何必须与目标咬合：宽度对得上、高度非零、不超过半幅。
+    // AI wide seam 另外要求 core 与 extracted 相同（当前是对称裁切）。
     if (!geometry) return std::move(geometry).error();
     if (geometry.value().width !=
             static_cast<std::size_t>(seamHalfSize * 2.0) ||
         geometry.value().extractedHeight == 0U ||
         geometry.value().extractedHeight > geometry.value().width / 2U ||
-        geometry.value().coreHeight != geometry.value().extractedHeight) {
+        (!traditionalFlow &&
+         geometry.value().coreHeight != geometry.value().extractedHeight)) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
-                         "解出的 AI seam 几何与目标全景不咬合");
+                         "解出的 seam 几何与目标全景不咬合");
     }
-    if (!resolved.requirements.highPrecision &&
+    if (!highPrecision && !traditionalFlow &&
         (geometry.value().width >
              std::numeric_limits<std::size_t>::max() / kAiFlowHeight ||
          (geometry.value().width * kAiFlowHeight) %
@@ -224,11 +237,19 @@ Result<Oq101Resolution> resolveOq101Configuration(
     configuration.flowWidth =
         configuration.seamWidth * kAiFlowHeight / configuration.seamHeight;
     configuration.flowHeight = kAiFlowHeight;
-    configuration.highPrecision = resolved.requirements.highPrecision;
+    configuration.highPrecision = highPrecision;
+    configuration.traditionalFlow = traditionalFlow;
     if (configuration.highPrecision) {
         // 高精度那条链的光流几何是另一组固定值，不由 seam 推导。
         configuration.flowWidth = kHighPrecisionFlowWidth;
         configuration.flowHeight = kHighPrecisionFlowHeight;
+    } else if (configuration.traditionalFlow) {
+        // PISFlowAB 的最细网格高度是 30（DEVICE_TYPE 2 / OQ101）。
+        // 产品 kernel 自己会重建金字塔，这里只保留可诊断的几何事实。
+        configuration.flowHeight = 30U;
+        configuration.flowWidth =
+            configuration.seamWidth * configuration.flowHeight /
+            configuration.seamHeight;
     }
     configuration.computeBackend = resolved.requirements.computeBackend;
     configuration.inferenceBackend = resolved.requirements.inferenceBackend;

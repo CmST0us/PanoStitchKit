@@ -42,6 +42,14 @@ enum class Oq101InferenceBackend : std::uint8_t {
     rknnInt8,
 };
 
+// 与 DJI Studio 的产品语义对齐。AI flow 是内部算法分支，不是
+// UI 的“普通”同义词，因此必须显式选它。
+enum class Oq101StitchMode : std::uint8_t {
+    traditionalFlow,
+    aiFlow,
+    highPrecision,
+};
+
 struct Oq101Requirements {
     // 单颗鱼眼的尺寸。输出宽高同时为 0 时解析成 2*inputWidth × inputHeight；
     // **只给其中一项会被拒绝**——那多半是调用方漏填，而不是想要某种默认。
@@ -50,7 +58,8 @@ struct Oq101Requirements {
     std::size_t outputWidth = 0;
     std::size_t outputHeight = 0;
 
-    bool highPrecision = false;
+    // 默认就是 DJI Studio UI 的“普通/光流拼接”。
+    Oq101StitchMode stitchMode = Oq101StitchMode::traditionalFlow;
     Oq101ComputeBackend computeBackend = Oq101ComputeBackend::metal;
     Oq101InferenceBackend inferenceBackend = Oq101InferenceBackend::platformDefault;
 
@@ -97,6 +106,7 @@ struct Oq101Configuration {
     std::size_t flowWidth = 0;
     std::size_t flowHeight = 0;
     bool highPrecision = false;
+    bool traditionalFlow = false;
     Oq101ComputeBackend computeBackend = Oq101ComputeBackend::metal;
     Oq101InferenceBackend inferenceBackend = Oq101InferenceBackend::platformDefault;
 };

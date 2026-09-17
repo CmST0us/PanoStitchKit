@@ -115,6 +115,8 @@ def export(args, screen=None):
             command += ["--frames", str(args.frames)]
         if args.high_precision:
             command.append("--high-precision")
+        if getattr(args, "ai_flow", False):
+            command.append("--ai-flow")
         if getattr(args, "host_only", False):
             command.append("--host-only")
         if getattr(args, "no_color_adjust", False):
@@ -205,7 +207,7 @@ def positive(value):
 
 
 def arguments(argv=None):
-    parser = argparse.ArgumentParser(description="OQ101/OQ102 OSV → 全景 MP4（普通 NN 与增稳；macOS Main10 / Linux MPP 8-bit）")
+    parser = argparse.ArgumentParser(description="OQ101/OQ102 OSV → 全景 MP4（默认传统光流；可选 AI 光流/高精度）")
     parser.add_argument("input", nargs="?", type=Path)
     parser.add_argument("output", nargs="?", type=Path)
     native = "macos" if sys.platform == "darwin" else "linux-rk3588"
@@ -223,11 +225,16 @@ def arguments(argv=None):
     parser.add_argument("--host-only", action="store_true", help="不用 GPU，整条链跑在主机域上（诊断用）")
     parser.add_argument("--no-color-adjust", action="store_true", help="不做逐列颜色补偿（默认做）")
     parser.add_argument("--resources", type=Path, default=ROOT / "resources/dji-studio/1.2.11-build28782")
+    parser.add_argument("--ai-flow", action="store_true", help="使用内部 AI 光流链（默认是无模型 PISFlowAB）")
     parser.add_argument("--high-precision", action="store_true", help="走高精度链（Core ML 的三个模型包，只在 Apple 上）")
     parser.add_argument("--frames", type=positive, help="仅导出前 N 帧；默认完整视频")
     parser.add_argument("--overwrite", action="store_true", help="成功后替换已有输出")
     parser.add_argument("--no-tui", action="store_true", help="文本进度，适用于重定向或 CI")
     args = parser.parse_args(argv)
+    if args.ai_flow and args.high_precision:
+        parser.error("--ai-flow 与 --high-precision 不能同时给")
+    if (args.rknn_model or args.coreml_model or args.seam_width) and not args.ai_flow:
+        parser.error("模型与 AI 重叠带参数需要 --ai-flow")
     if args.async_gpu and not args.dma_buf:
         parser.error("--async-gpu 需要 --dma-buf")
     if args.dma_input and not args.dma_buf:

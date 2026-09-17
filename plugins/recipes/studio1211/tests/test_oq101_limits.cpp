@@ -55,6 +55,8 @@ recipe::Oq101Requirements baseline() {
     value.inputHeight = 1920;
     value.resourceRoot = "/tmp/resources";
     value.computeBackend = recipe::Oq101ComputeBackend::openglEs;
+    // 这个旧用例的大部分是 AI wide seam 限制；普通默认另行专测。
+    value.stitchMode = recipe::Oq101StitchMode::aiFlow;
     return value;
 }
 
@@ -67,6 +69,27 @@ int main() {
     // 非空性守卫：空表会让下面每一条"表外的值被拒绝"都通过。
     check(!limits.seamWidths.empty(), "重叠宽度表非空");
     check(!limits.highPrecisionOutputWidths.empty(), "高精度全景宽度表非空");
+
+    // ---- DJI UI 普通模式使用传统 seam 几何 ----
+    {
+        recipe::Oq101Requirements requirements = baseline();
+        requirements.stitchMode = recipe::Oq101StitchMode::traditionalFlow;
+        auto resolved =
+            recipe::resolveOq101Configuration(requirements, facts());
+        check(resolved.hasValue(), "传统 PISFlowAB 几何能解析");
+        if (resolved) {
+            check(resolved.value().configuration.seamWidth == 3840U,
+                  "传统 seam 宽度跟随单眼宽度");
+            check(resolved.value().configuration.seamHeight == 146U,
+                  "传统 seam 用 0.038 重叠比，不用 AI wide 高度");
+            check(resolved.value().configuration.flowHeight == 30U,
+                  "OQ101 PISFlowAB 最细光流网格高度是 30");
+        }
+
+        requirements.stitchMode = recipe::Oq101StitchMode::highPrecision;
+        check(recipe::resolveOq101Configuration(requirements, facts()).hasValue(),
+              "单一模式枚举可显式切换到高精度");
+    }
 
     // ---- 表里的每一个重叠宽度都真的能解析 ----
     {
@@ -133,7 +156,7 @@ int main() {
               "声明里写着高精度不接受显式重叠宽度");
         recipe::Oq101Requirements requirements = baseline();
         requirements.seamWidth = limits.seamWidths.front();
-        requirements.highPrecision = true;
+        requirements.stitchMode = recipe::Oq101StitchMode::highPrecision;
         requirements.outputWidth = limits.highPrecisionOutputWidths.front();
         requirements.outputHeight = requirements.outputWidth / 2U;
         check(!recipe::resolveOq101Configuration(requirements, facts()),
@@ -145,7 +168,7 @@ int main() {
         std::size_t accepted = 0;
         for (std::size_t width : limits.highPrecisionOutputWidths) {
             recipe::Oq101Requirements requirements = baseline();
-            requirements.highPrecision = true;
+            requirements.stitchMode = recipe::Oq101StitchMode::highPrecision;
             requirements.outputWidth = width;
             requirements.outputHeight = width / 2U;
             auto resolved =
@@ -174,7 +197,7 @@ int main() {
         }
         check(!listedValue, "夹具：4096 确实不在表里");
         recipe::Oq101Requirements requirements = baseline();
-        requirements.highPrecision = true;
+        requirements.stitchMode = recipe::Oq101StitchMode::highPrecision;
         requirements.outputWidth = 4096;
         requirements.outputHeight = 2048;
         check(!recipe::resolveOq101Configuration(requirements, facts()),
@@ -251,6 +274,7 @@ int main() {
             requested.outputWidth = width;
             requested.outputHeight = width / 2U;
             requested.resourceRoot = "/tmp";
+            requested.stitchMode = recipe::Oq101StitchMode::aiFlow;
             recipe::Oq101MetadataFacts facts;
             facts.productSchema = "oq101";
             facts.productName = "Osmo 360";

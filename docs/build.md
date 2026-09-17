@@ -29,9 +29,10 @@ Python 仅用于从已纳入 Git 的 AIR 源码生成 Metal 库，运行拼接�
 `make macos`、`make macos-install` 使用同一预设；测试使用 `make macos-test`
 或 `cmake --preset macos-dev`、`cmake --build --preset macos-dev`、`ctest --preset macos-dev`。
 
-普通 NN 使用仓库中 `Stitcher-Mac.bundle/case_00/ai_stitcher_model/` 下的
+默认普通模式对齐 DJI Studio UI，使用不调用模型的 `PISFlowAB`。
+显式 `--ai-flow` 模式使用仓库中 `Stitcher-Mac.bundle/case_00/ai_stitcher_model/` 下的
 `abc023476389def0.mlmodelc`，高精度模型也位于同一算法资源树。
-macOS 的 `pano-export` 普通模式会从显式 `--resources` 根解析该模型，加载失败会报错，
+macOS 的 `pano-export --ai-flow` 会从显式 `--resources` 根解析该模型，加载失败会报错，
 不会静默切换到 host 参考模型。`--coreml-model` 可覆盖模型路径（支持相对路径）；
 `--host-only` 保留 CPU 诊断行为，`--cpu-ordinary-images` 仅切换普通图像处理。
 普通颜色补偿模式默认使用 `studio1211.metal.ai`，prepare/warp/融合的大图保留在GPU。
@@ -81,10 +82,11 @@ cmake --preset linux-rk3588
 cmake --build --preset linux-rk3588 --parallel 6
 build/linux-rk3588/bin/pano-export input.OSV output.mp4 \
     --resources resources/dji-studio/1.2.11-build28782 \
+    --ai-flow \
     --rknn-model resources/models/ordinary-fp16.rknn
 ```
 
-`--rknn-model` 给了就是要用它：NPU 的推理 provider 登记在主机设备上，不给的话计划
+`--ai-flow --rknn-model` 给了就是要用它：NPU 的推理 provider 登记在主机设备上，不给的话计划
 会挑到 host 那份可移植模型而**不报错**。`--output WxH` 调整输出全景尺寸，
 `--seam-width` 调整 AI 重叠带宽度；二者是不同参数，而后者只在 GLES 这条链上开放
 （960/1920/3840/7680）。性能和数值范围见 [平台说明](platforms.md)。

@@ -20,12 +20,11 @@
 // 声明的**——`modules/Runtime`、`modules/Kit`、`modules/Contracts` 都不知道这个
 // 配方存在。
 //
-// ## 只接线性融合模式
+// ## 只接非 AI 融合模式
 //
-// `FlowStitchOptions::blend` 的产品默认是 multiband，而 `blendWarpedByMode`
-// 明确拒绝 multiband / AI-color（它们依赖产品 shader 与 MNN 推理，那两条路上没有
-// 等价实现）。所以这个 kernel 的参数块**只接受线性模式**，不接受一个会在下游
-// 被拒的默认值——那种失败离现场太远。
+// 产品 dynamic/PISFlowAB 的默认是 `multibandLowHigh`。它已经由
+// `blendWarpedByMode` 路由到已迁移的 host multiband 实现，不调用模型。
+// 只有带 `AiColor` 的三种融合依赖 NNColor，传统链必须拒绝它们。
 
 #include <cstdint>
 #include <memory>
@@ -49,9 +48,10 @@ inline constexpr StageID kCylinderStage{3};
 
 // `kFlowSeamKernel` 的标量参数块。
 struct FlowSeamKernelParameters {
-    // 只接受 `isLinearBlendMode()` 为真的那几个。别的值如实拒绝，
-    // 而不是退化成线性——退化会让一次配置失误变成"画面差不多但接缝不对"。
-    std::uint32_t blendMode = static_cast<std::uint32_t>(BlendMode::novelLinear);
+    // 默认与 DJI dynamic/PISFlowAB 一致：非 AI multiband。AiColor 模式
+    // 如实拒绝，不会因为名字里也有 multiband 就偷偷调模型。
+    std::uint32_t blendMode =
+        static_cast<std::uint32_t>(BlendMode::multibandLowHigh);
     std::int32_t multibandStep = 2;
     // 0/1。产品默认关。
     std::uint32_t enableSunGlare = 0;

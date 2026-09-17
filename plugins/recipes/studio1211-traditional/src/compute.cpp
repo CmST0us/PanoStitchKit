@@ -28,16 +28,20 @@ bool isBoolean(std::uint32_t value) noexcept {
     return value == 0U || value == 1U;
 }
 
-// 参数块里的融合模式是否是这个 kernel 接的那几个。
-//
-// `blendWarpedByMode` 会拒绝 multiband / AI-color，但那次拒绝发生在整条链的
-// 中间——**在这里拦住**，理由与 `supports()` 存在的理由相同：一个接不了的请求
-// 不该先跑完去眩光和估流再失败。
+// 参数块里的融合模式是否不需要 AI color 模型。
 bool isAcceptedBlendMode(std::uint32_t value) noexcept {
     if (value > static_cast<std::uint32_t>(BlendMode::novelLinearShrink)) {
         return false;
     }
-    return studio1211::isLinearBlendMode(static_cast<BlendMode>(value));
+    const auto mode = static_cast<BlendMode>(value);
+    // seam 两种还要每列 seamRow，现有标量参数块表达不了。
+    if (mode == BlendMode::seamLinear ||
+        mode == BlendMode::multibandSeamLowHigh) {
+        return false;
+    }
+    return mode != BlendMode::novelLinearAiColor &&
+        mode != BlendMode::seamLinearAiColor &&
+        mode != BlendMode::multibandAiColor;
 }
 
 // 读侧不再拷成自有缓冲：`viewAsSpan` 直接看映射（见 image_view.hpp）。
@@ -136,8 +140,8 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     std::memcpy(&params, parameters.data(), sizeof(params));
     if (!isAcceptedBlendMode(params.blendMode)) {
         return makeError(domain::platform, ErrorCode::unsupported,
-                         "这个 kernel 只做线性融合模式；multiband / AI-color "
-                         "在这条路上没有等价实现");
+                         "传统 kernel 只接不需要模型、也不需要逐列 "
+                         "seamRow 的融合模式");
     }
     if (!isBoolean(params.enableSunGlare) ||
         !isBoolean(params.updateDynamicBoundaries) ||

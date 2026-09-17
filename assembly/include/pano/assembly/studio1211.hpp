@@ -57,6 +57,9 @@ struct Studio1211Assets {
     std::string rknnModel;
     // macOS 上的 Core ML 模型包目录（`.mlmodelc`）。空串表示不登记。
     std::string coreMlModelDirectory;
+    // 只有显式 AI-flow 模式才登记 AI compute/inference provider。
+    // 普通 PISFlowAB 为假，保证不会在后台构造或加载模型。
+    bool enableAiFlow = true;
     // Disable only for a same-plan CPU compensation comparison.
     bool gpuCompensation = true;
     bool gpuOrdinaryImages = true;
