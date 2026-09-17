@@ -75,6 +75,12 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(PanoRectKernelParameters) &&
             isBgra8(request.output);
     }
+    if (request.kernel == kCylinderKernel) {
+        return request.imageInputCount == 3U && request.bufferInputCount == 2U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(CylinderKernelParameters) &&
+            isRgba16Float(request.output);
+    }
     if (request.kernel == kCylinderCpstKernel) {
         return request.imageInputCount == 10U &&
             request.bufferInputCount == 2U && request.outputCount == 1U &&
@@ -106,9 +112,6 @@ bool Studio1211MetalCompute::supports(const ComputeRequest& request) const {
     }
     // **NV12 那条出口不在这里。** 它是 RK3588 的平台事实（MPP 只出 8 bit），
     // Apple 的编码器收 P010。在这里返回 true 就等于承诺一条没有 kernel 会写的路。
-    // **`studio1211.cylinder`（colorAdjust=0）在这里接不了。** 那条着色器总是
-    // 应用 CPST，没有不应用的分支——见头文件。返回 true 然后在第一帧凑一组
-    // 中性因子，等于发明一个产品没有的行为。
     return false;
 }
 
@@ -222,7 +225,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
         if(request.kernel==kPanoRectKernel) {
             incoming=pool_->batchFor(images[0].lease().descriptor());
             if(incoming != pool_->batchFor(images[1].lease().descriptor())) incoming.reset();
-        } else if(request.kernel==kCylinderCpstKernel)incoming=pool_->batchFor(images[2].lease().descriptor());
+        } else if(request.kernel==kCylinderCpstKernel || request.kernel==kCylinderKernel)incoming=pool_->batchFor(images[2].lease().descriptor());
         else if(request.kernel==kGlobalRotationKernel || request.kernel==kP010EncodeKernel)
             incoming=pool_->batchFor(images[0].lease().descriptor());
     }
@@ -239,7 +242,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submit(
         if (auto status = buffer.ready().wait(); !status)
             return std::move(status).error();
 
-    if (request.kernel == kCylinderCpstKernel) {
+    if (request.kernel == kCylinderCpstKernel || request.kernel == kCylinderKernel) {
         return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
     if (request.kernel == kGlobalRotationKernel) {
@@ -576,6 +579,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
     std::span<const BufferSurface> buffers,
     std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
     // 顺序：slave 原图、master 原图、AI seam，然后七张逐列补偿表。
+    const bool cpst = request.kernel == kCylinderCpstKernel;
     // **与 PanoRect 相反**——柱面 framebuffer 顶部用 slave/Camera01。
     if (!isRgba16Float(images[0].descriptor()) ||
         !isRgba16Float(images[1].descriptor())) {
@@ -589,7 +593,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
     // 七张表：一行高的 float32。四通道的三个分量装 Y/Cr/Cb，两通道的装
     // master/slave 两路——与 host 那边逐条相同的判据。
     const bool wide[7] = {true, true, false, false, true, true, false};
-    for (unsigned table = 0; table < 7U; ++table) {
+    for (unsigned table = 0; cpst && table < 7U; ++table) {
         const ImageDescriptor& descriptor = images[3U + table].descriptor();
         if (descriptor.height != 1U || descriptor.width == 0U ||
             descriptor.sample != SampleType::float32 ||
@@ -606,7 +610,22 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
     }
 
     CylinderCpstKernelParameters params{};
-    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (cpst) {
+        std::memcpy(&params, parameters.data(), sizeof(params));
+    } else {
+        CylinderKernelParameters plain{};
+        std::memcpy(&plain, parameters.data(), sizeof(plain));
+        if (plain.effectTextureHeight < 0) {
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "Cylinder effect texture height must not be negative");
+        }
+        params.outputWidth = plain.outputWidth;
+        params.outputHeight = plain.outputHeight;
+        params.meshWidth = plain.meshWidth;
+        params.meshHeight = plain.meshHeight;
+        params.stitchWidth = plain.stitchWidth;
+        params.textureScale = 1.0F;
+    }
     if (params.outputWidth != request.output.width ||
         params.outputHeight != request.output.height) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -618,11 +637,11 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
     }
     // **因子表的宽度必须等于 seam 的宽度。** 着色器把因子的列索引直接当 seam
     // 的列索引用；错位不报错，只会让接缝处颜色整体偏移。
-    if (images[3].descriptor().width != images[2].descriptor().width) {
+    if (cpst && images[3].descriptor().width != images[2].descriptor().width) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "CPST 因子表的宽度必须等于 seam 宽度");
     }
-    if (params.cpstSourceHeight <= 0) {
+    if (cpst && params.cpstSourceHeight <= 0) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "CPST 的源图高度必须为正");
     }
@@ -676,7 +695,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
                   "七张表前面是 slave、master、seam 三张图");
     static_assert(cylinderCpstImageIndex(CompensationTableSlot::meanGray) == 6U,
                   "mean_gray 占第 6 格");
-    for (unsigned index = 0; index < 10U; ++index) {
+    for (unsigned index = 0; index < (cpst ? 10U : 3U); ++index) {
         auto handle = texture(images[index]);
         if (!handle) return std::move(handle).error();
         *slots[index] = handle.value();
@@ -694,6 +713,7 @@ Result<std::vector<ResourceLease>> Studio1211MetalCompute::submitCylinderCpst(
     resources.target = target.value();
 
     platforms::metal::kernels::CylinderOptions options;
+    options.applyCompensation = cpst;
     options.stitchWidth = params.stitchWidth;
     options.textureScale = params.textureScale;
     options.sourceHeight = static_cast<float>(params.cpstSourceHeight);

@@ -65,6 +65,28 @@ struct CpstCylinderParams {
     float edge_ext_alpha_ratio;
 };
 
+fragment half4 panostitchkit_ordinary_cylinder_fragment(
+    CylinderRasterData input [[stage_in]],
+    texture2d<half, access::sample> slave [[texture(0)]],
+    texture2d<half, access::sample> master [[texture(1)]],
+    texture2d<half, access::sample> seam [[texture(2)]],
+    constant CpstCylinderParams& params [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    const float lower = 0.5f - params.stitch_width * 0.5f;
+    const float upper = 0.5f + params.stitch_width * 0.5f;
+    const float v = input.model_uv.y;
+    if (v < lower) {
+        const float2 uv = (input.slave_uv - 0.5f) / params.texture_scale + 0.5f;
+        return panostitchkit_valid_uv(uv) ? slave.sample(s, uv) : half4(0, 0, 0, 1);
+    }
+    if (v > upper) {
+        const float2 uv = (input.master_uv - 0.5f) / params.texture_scale + 0.5f;
+        return panostitchkit_valid_uv(uv) ? master.sample(s, uv) : half4(0, 0, 0, 1);
+    }
+    const float2 uv(input.model_uv.x, (v - 0.5f) / params.stitch_width + 0.5f);
+    return panostitchkit_valid_uv(uv) ? seam.sample(s, uv) : half4(0, 0, 0, 1);
+}
+
 inline float4 panostitchkit_apply_cpst(
     float4 color,
     float posx,
@@ -267,7 +289,7 @@ Status CylinderOptions::validate() const {
     }
     // sourceHeight 是 ext_alpha_ratio 的分母；为零会得到 inf 或 NaN，而那在
     // 着色器里不报错，只会整片变黑或变白。
-    if (!std::isfinite(sourceHeight) || sourceHeight <= 0.0F) {
+    if (applyCompensation && (!std::isfinite(sourceHeight) || sourceHeight <= 0.0F)) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "Cylinder 的 source_height 必须为正");
     }
@@ -319,12 +341,10 @@ Result<void*> uploadFactorRow(MetalResourceCache& cache, const std::string& slot
 
 }  // namespace
 
-Status CylinderResources::validate() const {
+Status CylinderResources::validate(bool applyCompensation) const {
     const void* const required[] = {positions, masterUv,     slaveUv,
                                     modelUv,   indices,      slaveTexture,
-                                    masterTexture, seamTexture, factor00,
-                                    factor01,  alpha,        meanGray,
-                                    edgeFactor00, edgeFactor01, edgeAlpha,
+                                    masterTexture, seamTexture,
                                     target};
     for (const void* handle : required) {
         if (handle == nullptr) {
@@ -332,6 +352,11 @@ Status CylinderResources::validate() const {
             return makeError(domain::platform, ErrorCode::invalidArgument,
                              "Cylinder 的原生资源不完整");
         }
+    }
+    if (applyCompensation && (!factor00 || !factor01 || !alpha || !meanGray ||
+                             !edgeFactor00 || !edgeFactor01 || !edgeAlpha)) {
+        return makeError(domain::platform, ErrorCode::invalidArgument,
+                         "Cylinder CPST tables are incomplete");
     }
     if (indexCount == 0U) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -346,7 +371,7 @@ Status encodeCylinderInto(MetalContext& context,
                           const CylinderCompensationScalars& scalars,
                           std::size_t outputWidth, std::size_t outputHeight,
                           std::size_t indexCount, void* commandBuffer) {
-    if (Status ok = resources.validate(); !ok) return ok;
+    if (Status ok = resources.validate(options.applyCompensation); !ok) return ok;
     if (Status ok = options.validate(); !ok) return ok;
     if (outputWidth == 0 || outputHeight == 0) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -357,7 +382,8 @@ Status encodeCylinderInto(MetalContext& context,
                          "Cylinder 的索引数不能为零");
     }
     auto pipeline = context.renderPipeline(MetalContext::RenderPipelineRequest{
-        kPipelineName, kCylinderVertex, kCylinderFragment,
+        options.applyCompensation ? kPipelineName : "ordinary_cylinder", kCylinderVertex,
+        options.applyCompensation ? kCylinderFragment : "panostitchkit_ordinary_cylinder_fragment",
         {kPixelFormatRgba16Float}, {}});
     if (!pipeline) return std::move(pipeline).error();
 
@@ -399,6 +425,7 @@ Status encodeCylinderInto(MetalContext& context,
     setFragmentTexture(resources.slaveTexture, 0U);
     setFragmentTexture(resources.masterTexture, 1U);
     setFragmentTexture(resources.seamTexture, 2U);
+    if (options.applyCompensation) {
     setFragmentTexture(resources.factor00, 3U);
     setFragmentTexture(resources.factor01, 4U);
     setFragmentTexture(resources.alpha, 5U);
@@ -406,11 +433,12 @@ Status encodeCylinderInto(MetalContext& context,
     setFragmentTexture(resources.edgeFactor00, 7U);
     setFragmentTexture(resources.edgeFactor01, 8U);
     setFragmentTexture(resources.edgeAlpha, 9U);
+    }
 
     const CpstCylinderParams params{
         options.stitchWidth, options.textureScale,
-        static_cast<float>(scalars.extAlphaHeight) / options.sourceHeight,
-        static_cast<float>(scalars.edgeExtAlphaHeight) / options.sourceHeight};
+        options.applyCompensation ? static_cast<float>(scalars.extAlphaHeight) / options.sourceHeight : 0.0F,
+        options.applyCompensation ? static_cast<float>(scalars.edgeExtAlphaHeight) / options.sourceHeight : 0.0F};
     runtime.send<void>(encoder, "setFragmentBytes:length:atIndex:",
                        static_cast<const void*>(&params), sizeof(params),
                        std::size_t(0));
@@ -640,7 +668,7 @@ Result<Rgba16FloatBuffer> cylinder(MetalContext& context,
 
 // 非 Apple 上的那一份。**不是空壳**：它的契约是"如实报告不可用"——编译得过、
 // 链接得上，于是"这台机器上没有 Metal"是一个可以返回的结果，而不是构建失败。
-Status CylinderResources::validate() const {
+Status CylinderResources::validate(bool) const {
     return makeError(domain::platform, ErrorCode::unsupported,
                      "Metal 只在 Apple 平台可用");
 }

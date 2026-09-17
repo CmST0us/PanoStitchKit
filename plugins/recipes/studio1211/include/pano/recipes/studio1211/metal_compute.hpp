@@ -16,12 +16,8 @@
 // 显式的 Transfer 节点——在 kernel 里"顺手上传一下"就等于绕过预算与诊断，而
 // 那正是 `interop.hpp` 整篇在反对的事。
 //
-// ## 它认两个 kernel，而 cylinder 只有 CPST 那一个变体
-//
-// 产品的柱面 fragment **总是**应用逐列颜色补偿（`cylinder.hpp` 的抬头列了它的
-// 七张查表纹理），所以 colorAdjust=0 那条分支在 Metal 上没有对应实现——
-// `studio1211.cylinder` 这个 kernel 在这里接不了，只有
-// `studio1211.cylinder_cpst` 能。这不是"还没做"，是那条着色器就是这样。
+// 普通 Cylinder 与 CPST Cylinder 使用独立 fragment。普通模式只绑定两眼和
+// seam 三张纹理；CPST 模式额外绑定七张补偿表，共用网格和命令批处理。
 //
 // ## 顶点位置与索引不随请求传
 //

@@ -231,9 +231,7 @@ struct CylinderKernelParameters {
 // 就是筛候选的依据，同一个名字挂两种输入数量会让 `supports()` 无法回答"这一步
 // 你能不能做"——它只能回答其中一种。
 //
-// 这也解释了 Metal 那边为什么只有这一个：那条着色器**总是**应用 CPST
-// （`cylinder.hpp` 的抬头写着它的七张查表纹理），所以 colorAdjust=0 那条分支在
-// Metal 上没有对应实现。cylinder 这个 kernel 的第二个后端只能是这一个。
+// Metal 后端也按这两个契约选择独立的普通/CPST fragment。
 struct CylinderCpstKernelParameters {
     std::uint32_t outputWidth = 0;
     std::uint32_t outputHeight = 0;

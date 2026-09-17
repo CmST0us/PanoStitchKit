@@ -1,7 +1,7 @@
 #pragma once
 
-// CPST Cylinder（Metal 渲染路径）：把两路输入与中央 seam 按网格光栅化成一张
-// RGBA16Float，并按逐列补偿因子调整颜色。
+// Cylinder（Metal 渲染路径）：把两路输入与中央 seam 按网格光栅化成一张
+// RGBA16Float。普通 fragment 只做采样；CPST fragment 额外应用逐列补偿。
 //
 // 与 GLES 侧共用 `column_compensation.hpp` 的契约，但**查表纹理的取法不同**：
 // Metal 用线性采样器直接采 float32 纹理；GL ES 3.1 不保证 float32 可线性过滤，
@@ -42,6 +42,8 @@ struct CylinderOptions {
     // 两眼原图高度。ext_alpha_ratio 是 alpha 高度相对**它**的比例，
     // 不是相对 seam 高度。
     float sourceHeight = 0.0F;
+    // Ordinary stitching samples only the eyes and seam, with no CPST tables.
+    bool applyCompensation = true;
 
     Status validate() const;
 };
@@ -74,7 +76,7 @@ struct CylinderResources {
     void* slaveTexture = nullptr;
     void* masterTexture = nullptr;
     void* seamTexture = nullptr;
-    // 逐列补偿的七张表。编号 3..9，与着色器一致。
+    // CPST 模式的七张表。普通模式无需这些资源。编号 3..9 与着色器一致。
     void* factor00 = nullptr;
     void* factor01 = nullptr;
     void* alpha = nullptr;
@@ -85,7 +87,7 @@ struct CylinderResources {
     // 渲染目标：一张 RGBA16Float。
     void* target = nullptr;
 
-    Status validate() const;
+    Status validate(bool applyCompensation = true) const;
 };
 
 // 逐列补偿的两个标量。它们不在纹理里，也推不出来。

@@ -1,15 +1,11 @@
 // `studio1211.cylinder_cpst` 的 **Metal 后端**：与 `kernels::cylinder(...)` 逐位对照。
 //
-// cylinder 这个 kernel 此前只有 host 一个后端。给它第二个后端只能是这个 CPST
-// 变体——Metal 那条着色器**总是**应用逐列颜色补偿，colorAdjust=0 那条分支在
-// Metal 上没有对应实现。所以这里同时钉住两件事：
+// 同时验证普通三纹理 fragment 与 CPST 十纹理 fragment：
 //
 //   1. Metal 适配把十张图、两块缓冲、一份参数接对了——与便利入口
 //      `kernels::cylinder(...)` 逐位相同。那条便利入口自己已经与旧实现对照过
 //      （`sdk.migration_metal_cylinder`），所以这一条把适配层接进了那条链。
-//   2. **两个后端对 `studio1211.cylinder` 的判断故意不同。** host 接，Metal 拒。
-//      那不是不一致，是那条着色器的事实——而"故意的不同"必须被断言，否则有人
-//      把它"修成一致"时没有任何东西会红。
+//   2. 普通 fragment 只接三张纹理，采样与已有 Metal 路径关闭补偿区域时一致。
 //
 // 两个后端的**输出**不互比：`cylinder.hpp` 的抬头写着三条路径各自只与自己那侧
 // 的旧实现对照。
@@ -213,11 +209,8 @@ int main() {
     plain.outputCount = 1;
     plain.parameterBytes = sizeof(CylinderKernelParameters);
     plain.output = rgba16Float(kOutWidth, kOutHeight);
-    // **故意的不同。** 不断言它的话，有人把 Metal"修成一致"（凑一组中性因子）
-    // 时没有任何东西会红，而那是在发明一个产品没有的行为。
     check(host.supports(plain), "host 接受 colorAdjust=0 的 cylinder");
-    check(!metal.supports(plain),
-          "Metal 拒绝它：那条着色器总是应用 CPST，没有不应用的分支");
+    check(metal.supports(plain), "Metal 接受独立的普通 Cylinder fragment");
 
     // ---- 真的跑一次，与便利入口逐位对照 ----
     std::vector<std::uint16_t> eyes[2];
@@ -467,6 +460,49 @@ int main() {
         (void)metal.submit(cpst, images, buffers, bytes, std::span{more, 1});
         check(metal.modelUvUploadCount() == uploadsBefore,
               "尺寸没变时 model UV 不重传");
+    }
+
+    // Ordinary sampling must match the established Metal sampling path when
+    // the CPST shader's correction regions are disabled. Only the oracle gets
+    // tables; the ordinary provider is submitted exactly three textures.
+    compensation.extAlphaHeight = 0;
+    compensation.edgeExtAlphaHeight = 0;
+    auto plainReference = kernels::cylinder(
+        context, cache, meshView, compensation, options, kOutWidth, kOutHeight,
+        masterSpan, slaveSpan, seamBytes, kSeamWidth, kSeamHeight, kSeamWidth * 4U);
+    if (!plainReference) return 1;
+    CylinderKernelParameters ordinary;
+    ordinary.outputWidth = kOutWidth;
+    ordinary.outputHeight = kOutHeight;
+    ordinary.meshWidth = kMeshWidth;
+    ordinary.meshHeight = kMeshHeight;
+    ordinary.stitchWidth = options.stitchWidth;
+    auto ordinaryTarget = metalPool.value()->acquireImage(plain.output);
+    if (!ordinaryTarget) return 1;
+    WritableLease ordinaryTargets[] = {std::move(ordinaryTarget).value()};
+    auto ordinaryResult = metal.submit(
+        plain, std::span<const ImageSurface>(images.data(), 3), buffers,
+        asBytesOf(&ordinary, sizeof(ordinary)), ordinaryTargets);
+    if (!ordinaryResult) {
+        check(false, ordinaryResult.error().message());
+        return 1;
+    }
+    auto plainLanding = hostPool->acquireImage(plain.output);
+    if (!plainLanding) return 1;
+    auto plainCopy = metalAccess.copyToHost(
+        ImageSurface{plain.output, ordinaryResult.value().front()}, plain.output,
+        std::move(plainLanding).value());
+    if (!plainCopy) return 1;
+    auto plainView = hostAccess->mapRead(ImageSurface{plain.output, plainCopy.value()});
+    if (!plainView) return 1;
+    auto plainPlane = plainView.value()->plane(0U);
+    if (!plainPlane) return 1;
+    for (std::size_t y = 0; y < kOutHeight; ++y) {
+        check(std::memcmp(plainPlane.value().data + y * plainPlane.value().rowStride,
+                          reinterpret_cast<const std::uint8_t*>(plainReference.value().half_bits.data()) +
+                              y * plainReference.value().rowStride,
+                          kOutWidth * 8U) == 0,
+              "普通 Cylinder 与已有 Metal 采样路径逐位相同");
     }
 
     if (failures != 0) {
