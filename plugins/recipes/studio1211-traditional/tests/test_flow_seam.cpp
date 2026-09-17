@@ -2,9 +2,8 @@
 //
 // 两件事：
 //
-//   1. **拒绝什么。** 这个 kernel 只做线性融合模式与动态边界，两条都要在提交
-//      之前拦住——multiband 在整条链的中间才会被拒，静态边界更是悄悄改用动态
-//      就"看起来仍然合理"。
+//   1. **拒绝什么。** 接受非 AI 融合与动态边界；需要模型或逐列 seamRow 的
+//      模式、缺少逐列数据的静态边界必须在提交时拒绝。
 //   2. **按计划跑一遍的结果与直接调 `stitchFlowSeams` 逐位相同。** 一个新配方
 //      接进这套执行链，只有在数值不变的时候才算接对了。
 //
@@ -13,11 +12,13 @@
 
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "pano/platform/catalog.hpp"
 #include "pano/platforms/host/device_services.hpp"
+#include "pano/platforms/host/parallel_for.hpp"
 #include "pano/platforms/host/resource_access.hpp"
 #include "pano/platforms/host/resource_pool.hpp"
 #include "pano/recipes/studio1211/host_compute.hpp"
@@ -393,6 +394,43 @@ int main() {
         // **非空性守卫**：一张纯色的 seam 也"逐位相同"。
         check(varies, "拼好的 seam 不是一片常数");
         check(differing == 0U, "按计划跑与直接调用逐位相同");
+
+        // The worker pool executes nested parallelForRows calls inline on both
+        // Apple and Linux. Run one whole stitch inside a worker to exercise the
+        // serial path, and compare against normal row/column scheduling.
+        pano::recipes::studio1211::PisTemporalState serialState;
+        pano::recipes::studio1211::PisTemporalState parallelState;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            for (std::size_t i = 0; i < upperRgba.value().pixels.size(); i += 4) {
+                upperRgba.value().pixels[i] ^= static_cast<std::uint8_t>(frame * 7);
+            }
+            options.temporalState = &parallelState;
+            auto parallel = pano::recipes::studio1211::stitchFlowSeams(
+                upperRgba.value().span(), lowerRgba.value().span(), options);
+            if (!parallel) return 1;
+            options.temporalState = &serialState;
+            std::optional<pano::recipes::studio1211::FlowSeamStitchResult> serial;
+            pano::platforms::host::parallelForRows(8, [&](std::size_t begin, std::size_t) {
+                if (begin != 0) return;
+                auto value = pano::recipes::studio1211::stitchFlowSeams(
+                    upperRgba.value().span(), lowerRgba.value().span(), options);
+                if (value) serial = std::move(value).value();
+            });
+            check(serial.has_value(), "串行参考路径成功");
+            if (!serial) return 1;
+            check(serial->seam.pixels == parallel.value().seam.pixels,
+                  "多帧串行/并行补偿与 multiband 输出逐位相同");
+            const auto& a = serial->flow.alignment.values;
+            const auto& b = parallel.value().flow.alignment.values;
+            check(a.size() == b.size() &&
+                      std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+                  "多帧光流时序结果逐位相同");
+            check(serial->boundaries.firstImageLastValidRow ==
+                      parallel.value().boundaries.firstImageLastValidRow &&
+                      serial->boundaries.secondImageFirstValidRow ==
+                      parallel.value().boundaries.secondImageFirstValidRow,
+                  "串行/并行覆盖边界相同");
+        }
     }
 
     if (failures != 0) {

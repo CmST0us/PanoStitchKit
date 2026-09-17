@@ -16,6 +16,7 @@
 
 #include "multiband_internal.hpp"
 #include "optical_flow_image.hpp"
+#include "pano/platforms/host/parallel_for.hpp"
 
 namespace pano::recipes::studio1211 {
 namespace {
@@ -81,42 +82,41 @@ std::vector<float> gaussian5x5(const View& image) {
     const std::int64_t last_x = static_cast<std::int64_t>(image.width - 1);
     const std::int64_t last_y = static_cast<std::int64_t>(image.height - 1);
 
-    for (std::size_t y = 0; y < image.height; ++y) {
-        for (std::size_t x = 0; x < image.width; ++x) {
-            float* destination = output.data() +
-                (y * image.width + x) * channels;
-            std::size_t kernel_index = 0;
-            for (std::int64_t ky = -2; ky <= 2; ++ky) {
-                const std::size_t source_y = static_cast<std::size_t>(
-                    std::clamp(static_cast<std::int64_t>(y) + ky,
-                               std::int64_t{0}, last_y));
-                const std::uint8_t* row =
-                    image.data + source_y * image.row_stride;
-                for (std::int64_t kx = -2; kx <= 2; ++kx) {
-                    const std::size_t source_x = static_cast<std::size_t>(
-                        std::clamp(static_cast<std::int64_t>(x) + kx,
-                                   std::int64_t{0}, last_x));
-                    const float weight = kDjiGaussian5x5[kernel_index++];
-                    const std::uint8_t* source =
-                        row + source_x * channels;
-                    for (std::size_t channel = 0; channel < channels;
-                         ++channel) {
-                        destination[channel] +=
-                            (static_cast<float>(source[channel]) / 255.0F) *
-                            weight;
+    // Independent rows retain the original 25-tap accumulation order.
+    platforms::host::parallelForRows(image.height, [&](std::size_t begin,
+                                                       std::size_t end) {
+        for (std::size_t y = begin; y < end; ++y) {
+            for (std::size_t x = 0; x < image.width; ++x) {
+                float* destination = output.data() + (y * image.width + x) * channels;
+                std::size_t kernel_index = 0;
+                for (std::int64_t ky = -2; ky <= 2; ++ky) {
+                    const std::size_t source_y = static_cast<std::size_t>(std::clamp(
+                        static_cast<std::int64_t>(y) + ky, std::int64_t{0}, last_y));
+                    const std::uint8_t* row = image.data + source_y * image.row_stride;
+                    for (std::int64_t kx = -2; kx <= 2; ++kx) {
+                        const std::size_t source_x = static_cast<std::size_t>(
+                            std::clamp(static_cast<std::int64_t>(x) + kx,
+                                       std::int64_t{0}, last_x));
+                        const float weight = kDjiGaussian5x5[kernel_index++];
+                        const std::uint8_t* source = row + source_x * channels;
+                        for (std::size_t channel = 0; channel < channels; ++channel) {
+                            destination[channel] +=
+                                (static_cast<float>(source[channel]) / 255.0F) * weight;
+                        }
                     }
                 }
-            }
-            // 在 8 位 SDK 路径中，Studio 的 MPS 卷积目标与 warp 输入使用相同
-            // UNorm 格式。因此片元阶段采样到的是已按 8 位舍入的低频，而不是
-            // 累加器的完整精度。
-            for (std::size_t channel = 0; channel < channels; ++channel) {
-                destination[channel] = std::round(
-                    std::clamp(destination[channel], 0.0F, 1.0F) * 255.0F) /
-                    255.0F;
+                // 在 8 位 SDK 路径中，Studio 的 MPS 卷积目标与 warp 输入使用相同
+                // UNorm 格式。因此片元阶段采样到的是已按 8 位舍入的低频，而不是
+                // 累加器的完整精度。
+                for (std::size_t channel = 0; channel < channels; ++channel) {
+                    destination[channel] =
+                        std::round(std::clamp(destination[channel], 0.0F, 1.0F) *
+                                   255.0F) /
+                        255.0F;
+                }
             }
         }
-    }
+    });
     return output;
 }
 
