@@ -342,6 +342,19 @@ computeExposureColumnStatistics(
     const MaskView& valid_mask,
     const ExposureStatisticsOptions& options);
 
+// Optional image-pass accelerator. Results are owning host buffers so the
+// established block analysis and temporal gain solver remain unchanged.
+class ExposureStatisticsComputing {
+public:
+    virtual ~ExposureStatisticsComputing() = default;
+    virtual Result<ExposureHistogramPrepass> histogram(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const ExposureHistogramPrepassOptions& options) = 0;
+    virtual Result<std::vector<ExposureColumnStatistics>> columns(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const MaskView& mask, const ExposureStatisticsOptions& options) = 0;
+};
+
 // 整条增益场链的编排选项。
 struct ExposurePipelineOptions {
     ExposureHistogramPrepassOptions histogram_prepass;
@@ -350,6 +363,8 @@ struct ExposurePipelineOptions {
     ExposureTemporalState* temporal_state = nullptr;
     // 原样写入最终增益场，供补偿内核的设备专属 alpha 分支使用。
     std::int32_t device_type = 0;
+    // Borrowed only during computeExposureGainField; null keeps the CPU path.
+    ExposureStatisticsComputing* statisticsComputer = nullptr;
 };
 
 // 把上面那些步骤按 Compensator::calc 的顺序串起来：

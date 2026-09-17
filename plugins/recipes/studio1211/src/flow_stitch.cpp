@@ -63,8 +63,12 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
     ExposureGainField computedGains;
     const ExposureGainField* activeGains = options.exposureGains;
     if (activeGains == nullptr && options.compensate) {
+        auto exposure = options.exposure;
+        if (!exposure.statisticsComputer && options.acceleratedBlend)
+            exposure.statisticsComputer =
+                options.acceleratedBlend->exposureStatisticsComputer();
         auto calculated = computeExposureGainField(
-            fusionViews.upper.span(), fusionViews.lower.span(), options.exposure);
+            fusionViews.upper.span(), fusionViews.lower.span(), exposure);
         if (!calculated) return std::move(calculated).error();
         computedGains = std::move(calculated).value();
         activeGains = &computedGains;

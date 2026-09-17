@@ -201,13 +201,67 @@ excluding the same pre-existing post-processing hang.
 All 500 decoded frame hashes also match the previous `metal-compact-8k500`
 export, validating the complete 10-second sequence across both CPU optimizations.
 
+## Metal exposure statistics
+
+The ordinary Metal helper now implements the two image-statistics passes used
+by `computeExposureGainField`: histogram preprocessing (including comparison
+mask generation), then Y/Cr/Cb column statistics. Block analysis, block
+aggregation, gain solving, temporal history and gain post-processing continue
+to use the existing CPU code. A borrowed optional `ExposureStatisticsComputing`
+interface connects these passes; null preserves the original host path.
+
+Both kernels assign a column to a GPU thread and preserve increasing row order.
+The shader uses explicit binary16 rounding at the reference's conversion and
+accumulation points, precise division where required, and the same float FMA
+order. It does not replace float-add-then-half-round with half-precision addition
+of an already-rounded operand. Histogram override decisions use the unchanged
+host formula. RGB inputs and invalid/unsupported requests retain host validation
+and fallback behavior. The helper remains synchronized and returns owning copies;
+neither solver history nor caller-owned inputs live in its reusable buffers.
+
+Alternating 8K/100-frame runs against `874c622` (same settings, no profiling):
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| CPU statistics A1 | 9.72 | 33.01 |
+| Metal statistics B1 | 8.30 | 20.41 |
+| Metal statistics B2 | 6.86 | 20.41 |
+| CPU statistics A2 | 8.67 | 33.01 |
+
+Mean wall time drops from 9.195 to 7.58 seconds (17.6%, 1.21x throughput);
+user CPU time drops 38.2%. Background desktop load is not fixed and two runs per
+version are not a broad statistical benchmark. The earlier histogram-only
+experiment also improved throughput, but the final implementation includes both
+passes and is measured independently here.
+
+In consecutive 8K/500-frame runs, CPU statistics took **40.93 s** (user CPU
+162.33 s) and Metal statistics took **34.41 s** (user CPU 100.84 s). Both outputs
+represent 10 seconds of 50 fps video. The new export/video ratio is **3.44**
+(14.53 fps); this paired long run reduces wall time by 15.9%, but still does not
+achieve the 1:1 target.
+
+Validation adds 108 exact histogram comparisons and 324 exact color-statistics
+comparisons, from 1x1 through 7680x584. Coverage includes RGBA/BGRA, padded rows,
+black/white/random colors, full/partial coverage, alpha threshold bytes, three
+difference thresholds, histogram override enabled/disabled/rejected, and padded
+comparison masks with 127/128 selection boundaries. Counts, bins, float sums and
+mask bytes match the CPU implementation. The integrated three-frame test also
+uses independent exposure temporal states. All 100 decoded B1 frame hashes match
+the established Metal-composition baseline.
+The complete 500-frame Metal-statistics export also matches all decoded hashes
+from the established `metal-compact-8k500` baseline. All 113 selected regression
+tests completed without failure (12 platform skips); the same pre-existing
+`recipe.highprecision.post_processing` hang remains explicitly excluded.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.
-Full-resolution warp and exposure statistics remain on CPU; PanoRect seams must
-still be read back and the composed seam uploaded. The plan reports 53,821,440
-host-mediated bytes/frame, plus the helper has its own explicit host staging
-copies. This is not a GPU-resident flow provider or zero-copy pipeline.
+Full-resolution warp, low-image preparation and the flow solver remain on CPU;
+PanoRect seams must still be read back and the composed seam uploaded. The plan
+reports 53,821,440 host-mediated bytes/frame, plus the helper has its own explicit
+host staging copies for each statistics/composition pass. Statistics now run on
+Metal, but their host-facing interface still copies input images and returns
+host masks/column records. This is not a GPU-resident or zero-copy flow pipeline.
 Reaching 20 ms/frame will require profiling the remaining image passes, moving
 more of them to Metal, and keeping full-resolution seam pixels on the GPU while
 transferring only the small flow grid/statistics needed by host solvers. These

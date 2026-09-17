@@ -49,6 +49,9 @@ struct FlowSeamComposition {
 class FlowSeamBlending {
 public:
     virtual ~FlowSeamBlending() = default;
+    virtual ExposureStatisticsComputing* exposureStatisticsComputer() noexcept {
+        return nullptr;
+    }
     virtual Result<platforms::host::ImageBuffer> multiband(
         platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
         const platforms::host::WarpedMaskBoundaries& boundaries,

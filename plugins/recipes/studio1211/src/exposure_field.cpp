@@ -2941,8 +2941,9 @@ Result<ExposureGainField> computeExposureGainField(
     const platforms::host::ImageSpan& upper,
     const platforms::host::ImageSpan& lower,
     const ExposurePipelineOptions& options) {
-    auto prepass =
-        computeExposureHistogramPrepass(upper, lower, options.histogram_prepass);
+    auto prepass = options.statisticsComputer
+        ? options.statisticsComputer->histogram(upper, lower, options.histogram_prepass)
+        : computeExposureHistogramPrepass(upper, lower, options.histogram_prepass);
     if (!prepass) return std::move(prepass).error();
 
     ExposureBlockAnalysisOptions block_options = options.block_analysis;
@@ -2978,8 +2979,11 @@ Result<ExposureGainField> computeExposureGainField(
         destination.valid = source.state;
     }
 
-    auto columns = computeExposureColumnStatistics(
-        upper, lower, prepass.value().maskView(), statistics_options);
+    auto columns = options.statisticsComputer
+        ? options.statisticsComputer->columns(
+              upper, lower, prepass.value().maskView(), statistics_options)
+        : computeExposureColumnStatistics(
+              upper, lower, prepass.value().maskView(), statistics_options);
     if (!columns) return std::move(columns).error();
     auto block_statistics = aggregateExposureBlockStatistics(
         columns.value(), analysis.layout.block_end_columns);

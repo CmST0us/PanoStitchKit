@@ -4,6 +4,7 @@
 #include "pano/platforms/metal/context.hpp"
 #include "pano/platforms/metal/render_pass.hpp"
 #include "pano/platforms/metal/resource_cache.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -20,9 +21,122 @@ constexpr const char* source = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
-struct Params { uint w, h; int step; uint red, eye; int deviceType; float threshold; };
+struct Params { uint w, h; int step; uint red, eye; int deviceType;
+ float threshold, validDifference, maskedDifference; };
 float4 pisNormalized(uchar4 value, constant float* table) {
  return float4(table[value.r],table[value.g],table[value.b],table[value.a]);
+}
+float4 pisHistogramPixel(uchar4 value, uint red, constant float* table) {
+ if(red==2)value=value.bgra;
+ return float4(half4(pisNormalized(value,table)));
+}
+float pisHistogramLuma(float3 value) {
+ return fma(value.r,0.2125999927520752f,
+            fma(value.g,0.7152000069618225f,value.b*0.0722000002861023f));
+}
+kernel void pisHistogram(constant Params& p [[buffer(0)]],
+ device const uchar4* upper [[buffer(1)]],device const uchar4* lower [[buffer(2)]],
+ device uchar* mask [[buffer(3)]],device uint* columns [[buffer(4)]],
+ constant float* table [[buffer(5)]],uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w || g.y)return;
+ int uh=0,lh=0,count=0;
+ for(uint y=0;y<p.h;++y) {
+  uh+=as_type<ushort>(half(table[upper[y*p.w+g.x].a]))>0x3bec;
+  lh+=as_type<ushort>(half(table[lower[y*p.w+g.x].a]))>0x3bec;
+ }
+ int height=int(p.h),overlapBegin=height-lh;
+ bool strong=overlapBegin<uh+height/-10;
+ int begin=clamp(strong?overlapBegin:0,0,height);
+ int end=clamp(strong?uh:height,begin,height);
+ float ratio=precise::divide(float(max(uh+lh-height,0)),float(height));
+ float gap=float(half(clamp(1.0f-ratio,0.0f,0.2f)*5.0f));
+ float masked=float(half(p.maskedDifference)),valid=float(half(p.validDifference));
+ float delta=float(half(float(half(valid-masked))*gap));
+ float threshold=float(half(delta+masked));
+ float4 gray=0;
+ uint upperBins[24]={0},lowerBins[24]={0};
+ for(int row=0;row<height;++row) {
+  uint i=uint(row)*p.w+g.x;
+  mask[i]=0;
+  if(row<begin || row>=end)continue;
+  float4 a=pisHistogramPixel(upper[i],p.red,table);
+  float4 b=pisHistogramPixel(lower[i],p.red,table);
+  bool av=as_type<ushort>(half(a.a))>=0x3bec;
+  bool bv=as_type<ushort>(half(b.a))>=0x3bec;
+  float ay=av?pisHistogramLuma(a.rgb):0;
+  float by=bv?pisHistogramLuma(b.rgb):0;
+  if(av) {gray.x+=ay;gray.y+=1;upperBins[clamp(int(fma(ay,23.0f,0.5f)),0,23)]++;}
+  if(bv) {gray.z+=by;gray.w+=1;lowerBins[clamp(int(fma(by,23.0f,0.5f)),0,23)]++;}
+  if(!av || !bv)continue;
+  float3 differences=abs(float3(half3(a.rgb-b.rgb)));
+  float maximum=max(differences.r,max(differences.g,differences.b));
+  bool rejected=maximum>threshold;
+  if(!rejected) {
+   float bright=float(half(max(ay,by)+0.0010004043579101562f));
+   float dark=float(half(min(ay,by)+0.0010004043579101562f));
+   float contrast=float(half(precise::divide(bright,dark)));
+   float darkRelative=float(half(precise::divide(maximum,dark)));
+   float brightRelative=float(half(precise::divide(maximum,bright)));
+   rejected=contrast>2.2000000476837158f || darkRelative>1.2998046875f ||
+            brightRelative>0.300048828125f;
+  }
+  if(!rejected){mask[i]=255;count++;}
+ }
+ // Packed scalar layout, deliberately not float4-aligned: three ints, four
+ // floats and two 24-bin histograms match ExposureHistogramColumnStatistics.
+ uint base=g.x*55;
+ columns[base]=uint(uh);columns[base+1]=uint(lh);columns[base+2]=uint(count);
+ for(uint c=0;c<4;++c)columns[base+3+c]=as_type<uint>(gray[c]);
+ for(uint bin=0;bin<24;++bin) {
+  columns[base+7+bin]=upperBins[bin];columns[base+31+bin]=lowerBins[bin];
+ }
+}
+struct ColumnConfig { int upperHeight, lowerHeight; uint histogramOverride; };
+struct ColorStatistics { int4 count; float4 y, cr, cb; };
+float3 pisStatisticsColor(float3 rgb) {
+ float y=fma(rgb.b,0.11400000005960464f,
+             fma(rgb.r,0.29899999499320984f,rgb.g*0.5870000123977661f));
+ return float3(y*100.0f,fma(rgb.r-y,71.30000305175781f,50.0f),
+               fma(rgb.b-y,56.400001525878906f,50.0f))*0.01f;
+}
+kernel void pisColorStatistics(constant Params& p [[buffer(0)]],
+ device const uchar4* upper [[buffer(1)]],device const uchar4* lower [[buffer(2)]],
+ device const uchar* mask [[buffer(3)]],device const ColumnConfig* config [[buffer(4)]],
+ device ColorStatistics* output [[buffer(5)]],constant float* table [[buffer(6)]],
+ uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w || g.y)return;
+ ColumnConfig c=config[g.x];
+ ColorStatistics out;out.count=0;out.y=0;out.cr=0;out.cb=0;
+ int begin=int(p.h)-c.lowerHeight,end=c.upperHeight;
+ for(int row=begin;row<end;++row) {
+  uint i=uint(row)*p.w+g.x;
+  if(mask[i]<=127 && !c.histogramOverride)continue;
+  float4 a=pisHistogramPixel(upper[i],p.red,table);
+  float4 b=pisHistogramPixel(lower[i],p.red,table);
+  bool av=as_type<ushort>(half(a.a))>=0x3bec;
+  bool bv=as_type<ushort>(half(b.a))>=0x3bec;
+  float3 ac=pisStatisticsColor(av?a.rgb:float3(0));
+  float3 bc=pisStatisticsColor(bv?b.rgb:float3(0));
+  if(av) {
+   out.count[0]++;
+   out.y[0]=float(half(out.y[0]+ac.x));
+   out.cr[0]=float(half(out.cr[0]+ac.y));
+   out.cb[0]=float(half(out.cb[0]+ac.z));
+  }
+  if(bv) {
+   out.count[3]++;
+   out.y[3]=float(half(out.y[3]+bc.x));
+   out.cr[3]=float(half(out.cr[3]+bc.y));
+   out.cb[3]=float(half(out.cb[3]+bc.z));
+  }
+  if(av && bv && row>=begin+4 && row<end-4) {
+   out.count[1]++;out.count[2]++;
+   out.y[1]=float(half(out.y[1]+ac.x));out.y[2]=float(half(out.y[2]+bc.x));
+   out.cr[1]=float(half(out.cr[1]+ac.y));out.cr[2]=float(half(out.cr[2]+bc.y));
+   out.cb[1]=float(half(out.cb[1]+ac.z));out.cb[2]=float(half(out.cb[2]+bc.z));
+  }
+ }
+ output[g.x]=out;
 }
 kernel void pisCompensate(constant Params& p [[buffer(0)]],
  device uchar4* image [[buffer(1)]],device const float4* gains [[buffer(2)]],
@@ -118,13 +232,23 @@ struct Params {
     std::uint32_t red = 0, eye = 0;
     std::int32_t deviceType = 0;
     float threshold = 0.5F;
+    float validDifference = 0.22F, maskedDifference = 0.18F;
 };
 
-class MetalBlend final : public studio1211::FlowSeamBlending {
+class MetalBlend final : public studio1211::FlowSeamBlending,
+                         public studio1211::ExposureStatisticsComputing {
     m::MetalContext context_;
     std::unique_ptr<m::MetalResourceCache> cache_;
     std::mutex mutex_;
     using Buffer = m::MetalResourceCache::MappedBuffer;
+
+    static bool supported(h::ImageSpan image) {
+        return image.validate() && image.descriptor.sample == SampleType::unorm8 &&
+               image.descriptor.bitsPerSample == 8 && image.descriptor.hasAlpha &&
+               (image.descriptor.channels == ChannelOrder::rgba ||
+                image.descriptor.channels == ChannelOrder::bgra) &&
+               image.descriptor.width <= 16384 && image.descriptor.height <= 16384;
+    }
 
     Result<Buffer> upload(const char* slot, h::ImageSpan image) {
         const auto rowBytes = static_cast<std::size_t>(image.descriptor.width) * 4;
@@ -166,12 +290,175 @@ class MetalBlend final : public studio1211::FlowSeamBlending {
             return std::move(normalization).error();
         for (unsigned i = 0; i < 256; ++i)
             static_cast<float*>(normalization.value().contents)[i] = float(i) / 255.0F;
-        for (auto name : {"pisGaussian", "pisBlend", "pisCompensate", "pisBounds"}) {
+        for (auto name : {"pisGaussian", "pisBlend", "pisCompensate", "pisBounds",
+                          "pisHistogram", "pisColorStatistics"}) {
             auto p = context_.computePipeline(name);
             if (!p)
                 return std::move(p).error();
         }
         return success();
+    }
+
+    studio1211::ExposureStatisticsComputing*
+    exposureStatisticsComputer() noexcept override {
+        return this;
+    }
+
+    Result<studio1211::ExposureHistogramPrepass>
+    histogram(h::ImageSpan upper, h::ImageSpan lower,
+              const studio1211::ExposureHistogramPrepassOptions& options) override {
+        // Other public formats and invalid arguments retain the host reference's
+        // validation contract. The product path provides matching RGBA8 seams.
+        if (!supported(upper) || !supported(lower) ||
+            upper.descriptor.width != lower.descriptor.width ||
+            upper.descriptor.height != lower.descriptor.height ||
+            upper.descriptor.channels != lower.descriptor.channels ||
+            !std::isfinite(options.valid_difference_threshold) ||
+            !std::isfinite(options.masked_difference_threshold))
+            return studio1211::computeExposureHistogramPrepass(upper, lower, options);
+        std::lock_guard lock(mutex_);
+        m::AutoreleasePool pool(context_.runtime());
+        const auto w = upper.descriptor.width, height = upper.descriptor.height;
+        auto a = upload("upper", upper), b = upload("lower", lower);
+        if (!a)
+            return std::move(a).error();
+        if (!b)
+            return std::move(b).error();
+        using Column = studio1211::ExposureHistogramColumnStatistics;
+        static_assert(sizeof(Column) == 55 * sizeof(std::uint32_t));
+        static_assert(offsetof(Column, gray_info) == 3 * sizeof(std::uint32_t));
+        static_assert(offsetof(Column, upper_histogram) == 7 * sizeof(std::uint32_t));
+        static_assert(offsetof(Column, lower_histogram) == 31 * sizeof(std::uint32_t));
+        const auto pixels = std::size_t(w) * height;
+        auto mask = cache_->buffer("histogram-mask", pixels);
+        auto columns = cache_->buffer("histogram-columns", w * sizeof(Column));
+        auto normalization = cache_->buffer("normalization", 256 * sizeof(float));
+        if (!mask)
+            return std::move(mask).error();
+        if (!columns)
+            return std::move(columns).error();
+        if (!normalization)
+            return std::move(normalization).error();
+        void* command =
+            context_.runtime().send<void*>(context_.commandQueue(), "commandBuffer");
+        if (!command)
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "Missing histogram command buffer");
+        Params p{w, height, 2};
+        p.red = upper.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
+        p.validDifference = options.valid_difference_threshold;
+        p.maskedDifference = options.masked_difference_threshold;
+        void* buffers[] = {a.value().buffer, b.value().buffer, mask.value().buffer,
+                           columns.value().buffer, normalization.value().buffer};
+        if (auto st = dispatch(command, "pisHistogram", p, buffers, 1); !st)
+            return std::move(st).error();
+        if (auto st =
+                m::commitAndWait(context_.runtime(), command, "PISFlowAB histogram");
+            !st)
+            return std::move(st).error();
+        studio1211::ExposureHistogramPrepass out;
+        out.width = w;
+        out.height = height;
+        out.mask_row_stride = w;
+        out.comparison_mask.resize(pixels);
+        out.columns.resize(w);
+        std::memcpy(out.comparison_mask.data(), mask.value().contents, pixels);
+        std::memcpy(out.columns.data(), columns.value().contents, w * sizeof(Column));
+        return out;
+    }
+
+    Result<std::vector<studio1211::ExposureColumnStatistics>>
+    columns(h::ImageSpan upper, h::ImageSpan lower, const studio1211::MaskView& mask,
+            const studio1211::ExposureStatisticsOptions& options) override {
+        const auto fallback = [&] {
+            return studio1211::computeExposureColumnStatistics(upper, lower, mask,
+                                                               options);
+        };
+        const auto w = upper.descriptor.width, height = upper.descriptor.height;
+        const bool disabled =
+            options.column_to_block.empty() && options.histogram_blocks.empty();
+        if (!supported(upper) || !supported(lower) || w != lower.descriptor.width ||
+            height != lower.descriptor.height ||
+            upper.descriptor.channels != lower.descriptor.channels ||
+            !mask.validate() || mask.width != w || mask.height != height ||
+            options.upper_valid_height.size() != w ||
+            options.lower_valid_height.size() != w ||
+            (!disabled && options.column_to_block.size() != w))
+            return fallback();
+        struct ColumnConfig {
+            std::int32_t upperHeight, lowerHeight;
+            std::uint32_t histogramOverride;
+        };
+        static_assert(sizeof(ColumnConfig) == 12);
+        std::vector<ColumnConfig> config(w);
+        for (std::size_t x = 0; x < w; ++x) {
+            const auto uh = options.upper_valid_height[x],
+                       lh = options.lower_valid_height[x];
+            if (uh < 0 || uh > int(height) || lh < 0 || lh > int(height))
+                return fallback();
+            bool override = false;
+            if (!disabled) {
+                const auto block = options.column_to_block[x];
+                if (block < 0 || std::size_t(block) >= options.histogram_blocks.size())
+                    return fallback();
+                const auto& info = options.histogram_blocks[std::size_t(block)];
+                const auto ratio = std::clamp(
+                    float(uh - (int(height) - lh)) / float(height), 0.0F, 1.0F);
+                override = info.peak >= 0.99000000953674316F &&
+                           info.cosine_similarity >= 0.75F &&
+                           std::fabs(info.mean_upper - info.mean_lower) <
+                               0.30000001192092896F &&
+                           ratio > 0.94999998807907104F && info.valid != 4;
+            }
+            config[x] = {uh, lh, std::uint32_t(override)};
+        }
+        std::lock_guard lock(mutex_);
+        m::AutoreleasePool pool(context_.runtime());
+        auto a = upload("upper", upper), b = upload("lower", lower);
+        if (!a)
+            return std::move(a).error();
+        if (!b)
+            return std::move(b).error();
+        using Column = studio1211::ExposureColumnStatistics;
+        static_assert(sizeof(Column) == 64 && offsetof(Column, sum_y) == 16 &&
+                      offsetof(Column, sum_cr) == 32 && offsetof(Column, sum_cb) == 48);
+        auto maskBuffer = cache_->buffer("histogram-mask", std::size_t(w) * height);
+        auto configBuffer =
+            cache_->buffer("statistics-config", w * sizeof(ColumnConfig));
+        auto result = cache_->buffer("statistics-columns", w * sizeof(Column));
+        auto normalization = cache_->buffer("normalization", 256 * sizeof(float));
+        if (!maskBuffer)
+            return std::move(maskBuffer).error();
+        if (!configBuffer)
+            return std::move(configBuffer).error();
+        if (!result)
+            return std::move(result).error();
+        if (!normalization)
+            return std::move(normalization).error();
+        for (std::size_t y = 0; y < height; ++y)
+            std::memcpy(static_cast<std::uint8_t*>(maskBuffer.value().contents) + y * w,
+                        mask.data + y * mask.rowStride, w);
+        std::memcpy(configBuffer.value().contents, config.data(),
+                    w * sizeof(ColumnConfig));
+        void* command =
+            context_.runtime().send<void*>(context_.commandQueue(), "commandBuffer");
+        if (!command)
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "Missing statistics command buffer");
+        Params p{w, height, 2};
+        p.red = upper.descriptor.channels == ChannelOrder::bgra ? 2 : 0;
+        void* buffers[] = {a.value().buffer,          b.value().buffer,
+                           maskBuffer.value().buffer, configBuffer.value().buffer,
+                           result.value().buffer,     normalization.value().buffer};
+        if (auto st = dispatch(command, "pisColorStatistics", p, buffers, 1); !st)
+            return std::move(st).error();
+        if (auto st = m::commitAndWait(context_.runtime(), command,
+                                       "PISFlowAB color statistics");
+            !st)
+            return std::move(st).error();
+        std::vector<Column> out(w);
+        std::memcpy(out.data(), result.value().contents, w * sizeof(Column));
+        return out;
     }
 
     Result<h::ImageBuffer> multiband(h::ImageSpan upper, h::ImageSpan lower,

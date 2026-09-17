@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using namespace pano;
@@ -19,6 +20,134 @@ int main() {
     }
     std::uint32_t random = 17;
     int failures = 0;
+    auto* histogram = gpu.value()->exposureStatisticsComputer();
+    if (!histogram)
+        return 1;
+    unsigned histogramCases = 0;
+    for (auto size : {std::pair{1U, 1U},
+                      {7U, 3U},
+                      {33U, 17U},
+                      {256U, 64U},
+                      {1537U, 117U},
+                      {7680U, 584U}})
+        for (auto order : {ChannelOrder::rgba, ChannelOrder::bgra}) {
+            ImageDescriptor d;
+            d.width = size.first;
+            d.height = size.second;
+            d.channels = order;
+            d.sample = SampleType::unorm8;
+            d.bitsPerSample = 8;
+            d.hasAlpha = true;
+            const std::size_t stride = d.width * 4 + 12;
+            std::vector<std::uint8_t> a(stride * d.height), b(a.size());
+            for (unsigned pattern = 0; pattern < 3; ++pattern) {
+                for (unsigned y = 0; y < d.height; ++y)
+                    for (unsigned x = 0; x < d.width; ++x) {
+                        const auto i = y * stride + x * 4;
+                        for (unsigned c = 0; c < 3; ++c) {
+                            random = random * 1664525U + 1013904223U;
+                            a[i + c] = std::uint8_t(random >> 24);
+                            b[i + c] = std::uint8_t((random >> 24) + (x % 7) * 3);
+                            if (x % 11 == 0)
+                                a[i + c] = b[i + c] = 0;
+                            if (x % 11 == 1)
+                                a[i + c] = b[i + c] = 255;
+                        }
+                        a[i + 3] = pattern == 0   ? 255
+                                   : pattern == 1 ? (y < d.height - x % 17 ? 255 : 0)
+                                                  : std::uint8_t(252 + x % 4);
+                        b[i + 3] = pattern == 0   ? 255
+                                   : pattern == 1 ? (y > x % 13 ? 255 : 0)
+                                                  : std::uint8_t(252 + (x + 1) % 4);
+                    }
+                h::ImageSpan upper{a.data(), stride, d}, lower{b.data(), stride, d};
+                for (float threshold : {0.0F, 0.22F, 1.0F}) {
+                    s::ExposureHistogramPrepassOptions options;
+                    options.valid_difference_threshold = threshold;
+                    auto cpu =
+                        s::computeExposureHistogramPrepass(upper, lower, options);
+                    auto metal = histogram->histogram(upper, lower, options);
+                    if (!cpu || !metal)
+                        return 1;
+                    if (cpu.value().comparison_mask != metal.value().comparison_mask) {
+                        std::printf("Histogram mask differs %ux%u order=%d pattern=%u "
+                                    "threshold=%g\n",
+                                    d.width, d.height, int(order), pattern,
+                                    double(threshold));
+                        return 1;
+                    }
+                    for (unsigned x = 0; x < d.width; ++x) {
+                        const auto& c = cpu.value().columns[x];
+                        const auto& m = metal.value().columns[x];
+                        if (c.upper_valid_height != m.upper_valid_height ||
+                            c.lower_valid_height != m.lower_valid_height ||
+                            c.valid_pair_count != m.valid_pair_count ||
+                            c.gray_info != m.gray_info ||
+                            c.upper_histogram != m.upper_histogram ||
+                            c.lower_histogram != m.lower_histogram) {
+                            std::printf("Histogram column differs %ux%u x=%u order=%d "
+                                        "pattern=%u threshold=%g\n",
+                                        d.width, d.height, x, int(order), pattern,
+                                        double(threshold));
+                            for (unsigned cidx = 0; cidx < 4; ++cidx)
+                                std::printf("gray[%u]: %.9g %.9g\n", cidx,
+                                            c.gray_info[cidx], m.gray_info[cidx]);
+                            return 1;
+                        }
+                    }
+                    s::ExposureStatisticsOptions statistics;
+                    for (const auto& column : cpu.value().columns) {
+                        statistics.upper_valid_height.push_back(
+                            column.upper_valid_height);
+                        statistics.lower_valid_height.push_back(
+                            column.lower_valid_height);
+                    }
+                    const std::size_t maskStride = d.width + 5;
+                    std::vector<std::uint8_t> paddedMask(maskStride * d.height, 255);
+                    for (unsigned y = 0; y < d.height; ++y)
+                        for (unsigned x = 0; x < d.width; ++x)
+                            paddedMask[y * maskStride + x] =
+                                cpu.value().comparison_mask[y * d.width + x] ? 128
+                                                                             : 127;
+                    s::MaskView maskView{paddedMask.data(), d.width, d.height,
+                                         maskStride};
+                    for (unsigned mode = 0; mode < 3; ++mode) {
+                        if (mode > 0) {
+                            statistics.column_to_block.assign(d.width, 0);
+                            statistics.histogram_blocks = {
+                                {1.0F, 1.0F, 0.5F, 0.5F, mode == 2 ? 4 : 0}};
+                        }
+                        auto cpuColumns = s::computeExposureColumnStatistics(
+                            upper, lower, maskView, statistics);
+                        auto gpuColumns =
+                            histogram->columns(upper, lower, maskView, statistics);
+                        if (!cpuColumns || !gpuColumns)
+                            return 1;
+                        for (unsigned x = 0; x < d.width; ++x) {
+                            const auto& c = cpuColumns.value()[x];
+                            const auto& m = gpuColumns.value()[x];
+                            if (c.sample_count != m.sample_count ||
+                                c.sum_y != m.sum_y || c.sum_cr != m.sum_cr ||
+                                c.sum_cb != m.sum_cb) {
+                                std::printf("Color statistics differ %ux%u x=%u "
+                                            "pattern=%u mode=%u\n",
+                                            d.width, d.height, x, pattern, mode);
+                                for (unsigned lane = 0; lane < 4; ++lane)
+                                    std::printf("lane %u Y %.9g/%.9g Cr %.9g/%.9g Cb "
+                                                "%.9g/%.9g\n",
+                                                lane, c.sum_y[lane], m.sum_y[lane],
+                                                c.sum_cr[lane], m.sum_cr[lane],
+                                                c.sum_cb[lane], m.sum_cb[lane]);
+                                return 1;
+                            }
+                        }
+                    }
+                    ++histogramCases;
+                }
+            }
+        }
+    std::printf("Exact histogram cases: %u; color statistics cases: %u\n",
+                histogramCases, histogramCases * 3);
     for (auto size : {std::pair{1U, 1U},
                       {7U, 3U},
                       {33U, 17U},
@@ -145,6 +274,7 @@ int main() {
     if (!a || !b)
         return 1;
     s::PisTemporalState cpuState, gpuState;
+    s::ExposureTemporalState cpuExposure, gpuExposure;
     for (unsigned frame = 0; frame < 3; ++frame) {
         for (unsigned y = 0; y < d.height; ++y)
             for (unsigned x = 0; x < d.width; ++x) {
@@ -161,8 +291,10 @@ int main() {
         s::FlowStitchOptions options;
         options.compensate = true;
         options.temporalState = &cpuState;
+        options.exposure.temporal_state = &cpuExposure;
         auto cpu = s::stitchFlowSeams(a.value().span(), b.value().span(), options);
         options.temporalState = &gpuState;
+        options.exposure.temporal_state = &gpuExposure;
         options.acceleratedBlend = gpu.value().get();
         auto metal = s::stitchFlowSeams(a.value().span(), b.value().span(), options);
         if (!cpu || !metal)
@@ -173,6 +305,35 @@ int main() {
         }
     }
     h::WarpedMaskBoundaries missing;
+    // Invalid requests keep the CPU validation contract, and RGB callers use
+    // the existing host fallback rather than being rejected by the accelerator.
+    s::ExposureHistogramPrepassOptions invalidHistogram;
+    invalidHistogram.valid_difference_threshold =
+        std::numeric_limits<float>::quiet_NaN();
+    if (histogram->histogram(a.value().span(), b.value().span(), invalidHistogram))
+        ++failures;
+    s::ExposureStatisticsOptions invalidStatistics;
+    auto prepass = histogram->histogram(a.value().span(), b.value().span(), {});
+    if (!prepass)
+        return 1;
+    if (histogram->columns(a.value().span(), b.value().span(),
+                           prepass.value().maskView(), invalidStatistics))
+        ++failures;
+    ImageDescriptor rgb = d;
+    rgb.channels = ChannelOrder::rgb;
+    rgb.hasAlpha = false;
+    rgb.width = 7;
+    rgb.height = 9;
+    auto rgbImage = h::ImageBuffer::allocate(rgb);
+    if (!rgbImage)
+        return 1;
+    auto rgbCpu = s::computeExposureHistogramPrepass(rgbImage.value().span(),
+                                                     rgbImage.value().span(), {});
+    auto rgbGpu =
+        histogram->histogram(rgbImage.value().span(), rgbImage.value().span(), {});
+    if (!rgbCpu || !rgbGpu ||
+        rgbCpu.value().comparison_mask != rgbGpu.value().comparison_mask)
+        ++failures;
     for (bool compensate : {false, true})
         for (bool dynamic : {false, true})
             for (bool scalarGain : {false, true}) {
