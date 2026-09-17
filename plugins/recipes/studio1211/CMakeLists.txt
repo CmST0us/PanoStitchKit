@@ -364,6 +364,25 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_flow_gray_cache tests/test_flow_gray_cache.cpp)
+    # The reference TU resolves the solver symbols before the static library;
+    # all other dependencies and numerical compiler flags stay identical.
+    add_executable(pano_test_flow_gray_reference
+        tests/test_flow_gray_cache.cpp src/optical_flow.cpp)
+    target_compile_definitions(pano_test_flow_gray_reference
+        PRIVATE PANO_TEST_UNCACHED_GRAY_BYTES=1)
+    foreach(target pano_test_flow_gray_cache pano_test_flow_gray_reference)
+        target_link_libraries(${target} PRIVATE Pano::RecipeStudio1211)
+        set_target_properties(${target} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    endforeach()
+    add_test(NAME recipe.studio1211.flow_gray_cache COMMAND ${CMAKE_COMMAND}
+        -DCACHED=$<TARGET_FILE:pano_test_flow_gray_cache>
+        -DREFERENCE=$<TARGET_FILE:pano_test_flow_gray_reference>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_flow_gray_cache.cmake)
+    set_tests_properties(recipe.studio1211.flow_gray_cache PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
+
     add_executable(pano_test_ab_low_images tests/test_ab_low_images.cpp)
     target_link_libraries(pano_test_ab_low_images PRIVATE Pano::RecipeStudio1211)
     set_target_properties(pano_test_ab_low_images PROPERTIES

@@ -397,6 +397,48 @@ with the same known `recipe.highprecision.post_processing` hang excluded.
 All 500 decoded B1 frame hashes match the established `metal-compact-8k500`
 reference. FFprobe confirms 7680x3840, 500 frames and 10.000000 seconds.
 
+## Cached byte-domain gray pyramid
+
+A five-second steady-state CPU sample of `4d72d46` identified substantial patch
+search work as well as Metal waits; CPU wait stacks alone do not measure individual
+GPU kernel duration. An experiment bounding single-row compute threadgroup height
+to one gave 100-frame ABBA means of 5.595 s (original) and 5.545 s (experiment),
+within the observed run variation. That dispatch change was discarded.
+
+Patch evaluation and Sobel gradients repeatedly convert the same normalized
+pyramid samples using `grayByte` (clamp, multiply, lround, clamp). Each finalized
+pyramid layer now owns a float plane holding those exact integer-valued results.
+Both flow directions reuse these values. The original normalized gray and mask
+planes remain unchanged for pyramid construction and densification; search order,
+interpolation, gradient arithmetic and temporal filtering are unchanged. The
+additional storage is four bytes per low-resolution pyramid pixel per eye.
+
+A test-only reference solver is compiled from the same source with per-read
+`grayByte` conversions enabled. Two executables emit every float's hexadecimal
+bit pattern, and CTest compares their complete outputs (not rounded decimal values
+or only a checksum). All 72 cases match: three image geometries including padded
+odd widths, RGBA/BGRA, scales 1/2, direct/prepared-low entry points and three frames
+of temporal state. Coverage also toggles diagnostic materialization, product
+filtering and alpha-mask use. The test-only macro is absent from production builds.
+
+8K/500-frame ABBA runs against `4d72d46`, without concurrent tests or hash decoding:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Per-read conversion A1 | 23.26 | 25.88 |
+| Cached gray B1 | 20.42 | 23.57 |
+| Cached gray B2 | 19.80 | 23.51 |
+| Per-read conversion A2 | 22.57 | 25.89 |
+
+Mean wall time drops from **22.915 to 20.11 seconds (12.2%)**; mean user CPU
+time drops 9.1%. For this 10-second clip, the mean export/video ratio is **2.01**
+(24.86 fps). Individual new runs span 1.98–2.04, so the best run is not used as
+the headline result. Desktop load remains uncontrolled; 1:1 is not yet achieved.
+All 500 decoded B1 frame hashes match the established `metal-compact-8k500`
+reference. FFprobe confirms 7680x3840, 500 frames and 10.000000 seconds.
+All 116 selected regression tests complete without failure (12 platform skips),
+excluding the same known `recipe.highprecision.post_processing` hang.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.

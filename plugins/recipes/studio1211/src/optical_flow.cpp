@@ -131,6 +131,10 @@ struct Plane {
 struct GrayMask {
     Plane gray;
     Plane mask;
+    // Immutable byte-domain values for repeated patch/gradient reads. The
+    // normalized plane remains unchanged for pyramid building and densification.
+    Plane gray_bytes;
+    float byteAt(std::size_t x, std::size_t y) const;
 };
 
 struct DownsampledColor {
@@ -654,6 +658,8 @@ void applyProductTemporalFilter(
     state->previous_second_color = second_color;
 }
 
+float grayByte(float value);
+
 std::vector<GrayMask> buildPyramid(GrayMask finest, int coarsestScale) {
     std::vector<GrayMask> levels;
     levels.reserve(static_cast<std::size_t>(coarsestScale + 1));
@@ -674,6 +680,11 @@ std::vector<GrayMask> buildPyramid(GrayMask finest, int coarsestScale) {
                          height,
                          PlaneQuantization::unorm8)});
     }
+    for (auto& level : levels) {
+        level.gray_bytes = Plane(level.gray.width, level.gray.height);
+        std::transform(level.gray.values.begin(), level.gray.values.end(),
+                       level.gray_bytes.values.begin(), grayByte);
+    }
     return levels;
 }
 
@@ -681,6 +692,15 @@ float grayByte(float value) {
     return static_cast<float>(std::clamp(
         std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F),
         0L, 255L));
+}
+
+float GrayMask::byteAt(std::size_t x, std::size_t y) const {
+#if defined(PANO_TEST_UNCACHED_GRAY_BYTES)
+    // Test-only reference executable retains the original per-read conversion.
+    return grayByte(gray.at(x, y));
+#else
+    return gray_bytes.at(x, y);
+#endif
 }
 
 std::pair<Plane, Plane> sobelGradient(const GrayMask& image) {
@@ -699,14 +719,14 @@ std::pair<Plane, Plane> sobelGradient(const GrayMask& image) {
                 static_cast<std::ptrdiff_t>(x) - 1, image.gray.width);
             const std::size_t right = reflectCoordinate(
                 static_cast<std::ptrdiff_t>(x) + 1, image.gray.width);
-            const float top_left = grayByte(image.gray.at(left, top));
-            const float top_center = grayByte(image.gray.at(x, top));
-            const float top_right = grayByte(image.gray.at(right, top));
-            const float center_left = grayByte(image.gray.at(left, y));
-            const float center_right = grayByte(image.gray.at(right, y));
-            const float bottom_left = grayByte(image.gray.at(left, bottom));
-            const float bottom_center = grayByte(image.gray.at(x, bottom));
-            const float bottom_right = grayByte(image.gray.at(right, bottom));
+            const float top_left = image.byteAt(left, top);
+            const float top_center = image.byteAt(x, top);
+            const float top_right = image.byteAt(right, top);
+            const float center_left = image.byteAt(left, y);
+            const float center_right = image.byteAt(right, y);
+            const float bottom_left = image.byteAt(left, bottom);
+            const float bottom_center = image.byteAt(x, bottom);
+            const float bottom_right = image.byteAt(right, bottom);
             gradient_x.at(x, y) =
                 (top_right + bottom_right - top_left - bottom_left) +
                 2.0F * (center_right - center_left);
@@ -894,7 +914,7 @@ PatchStatistics evaluatePatch(const GrayMask& source,
             if (!maskValid(target.mask.at(tx, ty))) {
                 continue;
             }
-            float sampled = grayByte(target.gray.at(tx, ty));
+            float sampled = target.byteAt(tx, ty);
             const bool interpolate =
                 dx + 1 < source_box.width && dy + 1 < source_box.height;
             if (interpolate) {
@@ -904,12 +924,12 @@ PatchStatistics evaluatePatch(const GrayMask& source,
                     continue;
                 }
                 sampled =
-                    grayByte(target.gray.at(tx, ty)) * weight_00 +
-                    grayByte(target.gray.at(tx + 1, ty)) * weight_10 +
-                    grayByte(target.gray.at(tx, ty + 1)) * weight_01 +
-                    grayByte(target.gray.at(tx + 1, ty + 1)) * weight_11;
+                    target.byteAt(tx, ty) * weight_00 +
+                    target.byteAt(tx + 1, ty) * weight_10 +
+                    target.byteAt(tx, ty + 1) * weight_01 +
+                    target.byteAt(tx + 1, ty + 1) * weight_11;
             }
-            const float difference = sampled - grayByte(source.gray.at(sx, sy));
+            const float difference = sampled - source.byteAt(sx, sy);
             const float gx = gradient_x.at(sx, sy);
             const float gy = gradient_y.at(sx, sy);
             count += 1.0F;
