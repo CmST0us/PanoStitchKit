@@ -2,12 +2,29 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <limits>
 #include <vector>
 
 using namespace pano;
 namespace s = pano::recipes::studio1211;
 namespace h = pano::platforms::host;
+
+// An external statistics callback is allowed to re-enter the same Metal helper.
+struct StatisticsProxy final : s::ExposureStatisticsComputing {
+    s::ExposureStatisticsComputing* target;
+    explicit StatisticsProxy(s::ExposureStatisticsComputing* value) : target(value) {}
+    Result<s::ExposureHistogramPrepass>
+    histogram(h::ImageSpan upper, h::ImageSpan lower,
+              const s::ExposureHistogramPrepassOptions& options) override {
+        return target->histogram(upper, lower, options);
+    }
+    Result<std::vector<s::ExposureColumnStatistics>>
+    columns(h::ImageSpan upper, h::ImageSpan lower, const s::MaskView& mask,
+            const s::ExposureStatisticsOptions& options) override {
+        return target->columns(upper, lower, mask, options);
+    }
+};
 
 int main() {
 #if !defined(__APPLE__)
@@ -191,6 +208,64 @@ int main() {
                 return 1;
             }
             h::WarpedMaskBoundaries bounds;
+            // Transactions must match split calls, discard staging on errors,
+            // and re-upload mutated pixels even when the host address is reused.
+            if (d.width >= 256) {
+                s::ExposurePipelineOptions exposure;
+                exposure.block_analysis.block_count = 8;
+                exposure.statisticsComputer = gpu.value()->exposureStatisticsComputer();
+                for (unsigned iteration = 0; iteration < 2; ++iteration) {
+                    auto invalid = exposure;
+                    invalid.block_analysis.block_count = 0;
+                    if (gpu.value()->composeWithExposure(upper, lower, invalid, 0.99F,
+                                                         2))
+                        return 1;
+                    const auto originalA = a, originalB = b;
+                    auto gains = s::computeExposureGainField(upper, lower, exposure);
+                    if (!gains) {
+                        std::printf("Staging reference gains failed %ux%u: %s\n",
+                                    d.width, d.height, gains.error().message().c_str());
+                        return 1;
+                    }
+                    auto split =
+                        gpu.value()->compose(upper, lower, &gains.value(), 0.99F, 2);
+                    auto combined = gpu.value()->composeWithExposure(
+                        upper, lower, exposure, 0.99F, 2);
+                    if (!split || !combined || a != originalA || b != originalB ||
+                        split.value().seam.pixels != combined.value().seam.pixels ||
+                        split.value().boundaries.firstImageLastValidRow !=
+                            combined.value().boundaries.firstImageLastValidRow ||
+                        split.value().boundaries.secondImageFirstValidRow !=
+                            combined.value().boundaries.secondImageFirstValidRow) {
+                        std::printf("Staging transaction differs %ux%u iteration=%u\n",
+                                    d.width, d.height, iteration);
+                        return 1;
+                    }
+                    if (d.width == 256) {
+                        StatisticsProxy proxy(exposure.statisticsComputer);
+                        auto external = exposure;
+                        external.statisticsComputer = &proxy;
+                        auto fallback = gpu.value()->composeWithExposure(
+                            upper, lower, external, 0.99F, 2);
+                        auto concurrent = std::async(std::launch::async, [&] {
+                            return gpu.value()->composeWithExposure(upper, lower,
+                                                                    exposure, 0.99F, 2);
+                        });
+                        auto current = gpu.value()->composeWithExposure(
+                            upper, lower, exposure, 0.99F, 2);
+                        auto other = concurrent.get();
+                        if (!fallback || !current || !other ||
+                            fallback.value().seam.pixels != split.value().seam.pixels ||
+                            current.value().seam.pixels != split.value().seam.pixels ||
+                            other.value().seam.pixels != split.value().seam.pixels)
+                            return 1;
+                    }
+                    for (auto& byte : a)
+                        byte ^= 0x5a;
+                    for (auto& byte : b)
+                        byte ^= 0xa5;
+                }
+            }
             for (unsigned x = 0; x < d.width; ++x) {
                 bounds.firstImageLastValidRow.push_back(int(x % (d.height + 2)) - 1);
                 bounds.secondImageFirstValidRow.push_back(

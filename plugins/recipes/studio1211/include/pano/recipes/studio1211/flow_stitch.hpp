@@ -68,6 +68,12 @@ public:
         platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
         const ExposureGainField* gains, float coverageThreshold,
         std::int32_t bandStep) = 0;
+    // Synchronous transaction: implementations may reuse image staging across
+    // exposure statistics and composition, but must not retain borrowed inputs.
+    virtual Result<FlowSeamComposition> composeWithExposure(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const ExposurePipelineOptions& exposure, float coverageThreshold,
+        std::int32_t bandStep);
 };
 
 struct FlowStitchOptions {

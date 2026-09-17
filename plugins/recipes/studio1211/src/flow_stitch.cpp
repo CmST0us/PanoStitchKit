@@ -7,6 +7,14 @@
 
 namespace pano::recipes::studio1211 {
 
+Result<FlowSeamComposition> FlowSeamBlending::composeWithExposure(
+    platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+    const ExposurePipelineOptions& exposure, float threshold, std::int32_t bandStep) {
+    auto gains = computeExposureGainField(upper, lower, exposure);
+    if (!gains) return std::move(gains).error();
+    return compose(upper, lower, &gains.value(), threshold, bandStep);
+}
+
 Result<FlowSeamStitchResult> stitchFlowSeams(
     const platforms::host::ImageSpan& upper,
     const platforms::host::ImageSpan& lower, const FlowStitchOptions& options,
@@ -65,27 +73,25 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
     FlowWarpedPair fusionViews = std::move(warped).value();
     ExposureGainField computedGains;
     const ExposureGainField* activeGains = options.exposureGains;
-    if (activeGains == nullptr && options.compensate) {
-        auto exposure = options.exposure;
-        if (!exposure.statisticsComputer && options.acceleratedBlend)
-            exposure.statisticsComputer =
-                options.acceleratedBlend->exposureStatisticsComputer();
-        auto calculated = computeExposureGainField(
-            fusionViews.upper.span(), fusionViews.lower.span(), exposure);
-        if (!calculated) return std::move(calculated).error();
-        computedGains = std::move(calculated).value();
-        activeGains = &computedGains;
-    }
     const bool accelerateBlend = options.acceleratedBlend &&
         options.blend.mode == BlendMode::multibandLowHigh &&
         options.blend.masterGain == 1.0 && options.blend.slaveGain == 1.0;
+    auto exposure = options.exposure;
+    if (!exposure.statisticsComputer && options.acceleratedBlend)
+        exposure.statisticsComputer =
+            options.acceleratedBlend->exposureStatisticsComputer();
     if (accelerateBlend && options.updateDynamicBoundaries) {
         const float threshold =
-            activeGains == nullptr && !options.compensatedCoverageWithoutExposureGains
+            activeGains == nullptr && !options.compensate &&
+                    !options.compensatedCoverageWithoutExposureGains
                 ? 0.5F : 0.99F;
-        auto composed = options.acceleratedBlend->compose(
-            fusionViews.upper.span(), fusionViews.lower.span(), activeGains,
-            threshold, options.blend.multibandStep);
+        auto composed = activeGains == nullptr && options.compensate
+            ? options.acceleratedBlend->composeWithExposure(
+                fusionViews.upper.span(), fusionViews.lower.span(), exposure,
+                threshold, options.blend.multibandStep)
+            : options.acceleratedBlend->compose(
+                fusionViews.upper.span(), fusionViews.lower.span(), activeGains,
+                threshold, options.blend.multibandStep);
         if (!composed) return std::move(composed).error();
         FlowSeamStitchResult result;
         result.seam = std::move(composed.value().seam);
@@ -93,6 +99,13 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         result.flow = std::move(flow).value();
         result.sunGlareGamma = std::move(sunGlareResult.gamma);
         return result;
+    }
+    if (activeGains == nullptr && options.compensate) {
+        auto calculated = computeExposureGainField(
+            fusionViews.upper.span(), fusionViews.lower.span(), exposure);
+        if (!calculated) return std::move(calculated).error();
+        computedGains = std::move(calculated).value();
+        activeGains = &computedGains;
     }
     if (activeGains != nullptr) {
         auto compensated = applyExposureCompensation(

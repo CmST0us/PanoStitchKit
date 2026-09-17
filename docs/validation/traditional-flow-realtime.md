@@ -339,13 +339,72 @@ The final 500 decoded frame hashes all match the established
 (12 platform skips); the known `recipe.highprecision.post_processing` hang
 remains excluded.
 
+## Scoped exposure/composition staging
+
+The dynamic-boundary, unit-gain multiband path now groups exposure estimation
+and composition in a synchronous helper transaction. Metal uploads the warped
+image pair once, reuses it read-only for histogram and column statistics, then
+applies compensation and composition to the staging buffers. Caller inputs are
+never modified. The host exposure solver and its temporal update order remain
+unchanged. Other accelerators inherit the original split implementation.
+
+An outer recursive lock covers the entire transaction and its existing image
+passes. Borrowed-input identities are scoped to that call and cleared on success
+or error, not cached across frames. External statistics callbacks use the split
+path without a staging transaction, allowing re-entry. Static boundaries,
+explicit gains, disabled compensation and non-unit blend gains retain their
+existing routes.
+
+For a 7680x584 seam pair this removes two repeated pair uploads: **71,761,920
+copied bytes/frame**. It does not eliminate warp readback, the first pair upload,
+mask copies, or the plan's domain crossings; this is not a zero-copy pipeline.
+
+Alternating 8K/100-frame runs against `37a11a7`:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Split staging A1 | 6.64 | 5.39 |
+| Scoped staging B1 | 5.50 | 5.32 |
+| Scoped staging B2 | 5.32 | 5.29 |
+| Split staging A2 | 5.07 | 5.40 |
+
+The mean is 5.855 vs 5.41 seconds (7.6% lower), but the first-run/startup and
+desktop variation are large relative to this change; longer paired runs are
+needed before interpreting this as an end-to-end speedup.
+
+The 8K/500-frame ABBA sequence, with no concurrent tests or decoding checks:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Split staging A1 | 23.17 | 26.43 |
+| Scoped staging B1 | 22.58 | 26.11 |
+| Scoped staging B2 | 22.58 | 26.04 |
+| Split staging A2 | 23.13 | 26.44 |
+
+The mean drops from **23.15 to 22.58 seconds (2.5%)**; this is a small
+end-to-end improvement, not the 7.6% suggested by the noisier short runs.
+For 10 seconds of 50 fps video, the new export/video ratio is **2.26**
+(22.14 fps). The removed copies do not dominate the remaining critical path.
+
+Direct tests compare 12 scoped compositions against separate statistics and
+composition calls, covering RGBA/BGRA, padded rows, 256x64, 1537x117 and 7680x584.
+Each runs after an intentional error and is repeated with changed pixels at the
+same addresses. Inputs must remain unchanged. Additional 256x64 cases cover an
+external callback that re-enters the helper and concurrent calls sharing one
+helper. The existing integrated temporal test continues to compare against CPU.
+All 115 selected regression tests complete without failure (12 platform skips),
+with the same known `recipe.highprecision.post_processing` hang excluded.
+All 500 decoded B1 frame hashes match the established `metal-compact-8k500`
+reference. FFprobe confirms 7680x3840, 500 frames and 10.000000 seconds.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.
 Low-image preparation and the non-AI flow solver remain on CPU;
 PanoRect seams must still be read back and the composed seam uploaded. The plan
 reports 53,821,440 host-mediated bytes/frame, plus the helper has its own explicit
-host staging copies for each warp/statistics/composition pass. Warp and statistics
+host staging copies for warp and the grouped statistics/composition transaction.
+Warp and statistics
 now run on Metal, but their host-facing interfaces still copy input images and
 return owning host images/masks/column records. Warped images are uploaded again
 for statistics. This is not a GPU-resident or zero-copy flow pipeline.

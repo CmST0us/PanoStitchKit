@@ -278,8 +278,15 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
                          public studio1211::ExposureStatisticsComputing {
     m::MetalContext context_;
     std::unique_ptr<m::MetalResourceCache> cache_;
-    std::mutex mutex_;
+    // A composition transaction calls the ordinary statistics/compose methods
+    // synchronously while holding this lock across their shared staging buffers.
+    std::recursive_mutex mutex_;
     using Buffer = m::MetalResourceCache::MappedBuffer;
+    struct PreparedPair {
+        h::ImageSpan upper, lower;
+        Buffer upperBuffer, lowerBuffer;
+    };
+    const PreparedPair* prepared_ = nullptr;
 
     static bool supported(h::ImageSpan image) {
         return image.validate() && image.descriptor.sample == SampleType::unorm8 &&
@@ -290,6 +297,17 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
     }
 
     Result<Buffer> upload(const char* slot, h::ImageSpan image) {
+        if (prepared_) {
+            const bool upper = std::strcmp(slot, "upper") == 0;
+            const bool lower = std::strcmp(slot, "lower") == 0;
+            const auto& source = upper ? prepared_->upper : prepared_->lower;
+            if ((upper || lower) && image.data == source.data &&
+                image.rowStride == source.rowStride &&
+                image.descriptor.width == source.descriptor.width &&
+                image.descriptor.height == source.descriptor.height &&
+                image.descriptor.channels == source.descriptor.channels)
+                return upper ? prepared_->upperBuffer : prepared_->lowerBuffer;
+        }
         const auto rowBytes = static_cast<std::size_t>(image.descriptor.width) * 4;
         auto buffer = cache_->buffer(slot, rowBytes * image.descriptor.height);
         if (!buffer)
@@ -600,6 +618,37 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         if (!result)
             return std::move(result).error();
         return std::move(result.value().seam);
+    }
+
+    Result<studio1211::FlowSeamComposition>
+    composeWithExposure(h::ImageSpan upper, h::ImageSpan lower,
+                        const studio1211::ExposurePipelineOptions& exposure,
+                        float threshold, std::int32_t bandStep) override {
+        // External statistics implementations may call arbitrary code, including
+        // this helper. Never hold a staging transaction across such a callback.
+        if (exposure.statisticsComputer != this || !supported(upper) ||
+            !supported(lower) || upper.descriptor.width != lower.descriptor.width ||
+            upper.descriptor.height != lower.descriptor.height ||
+            upper.descriptor.channels != lower.descriptor.channels)
+            return FlowSeamBlending::composeWithExposure(upper, lower, exposure,
+                                                         threshold, bandStep);
+        std::lock_guard lock(mutex_);
+        m::AutoreleasePool pool(context_.runtime());
+        auto a = upload("upper", upper), b = upload("lower", lower);
+        if (!a)
+            return std::move(a).error();
+        if (!b)
+            return std::move(b).error();
+        const PreparedPair prepared{upper, lower, a.value(), b.value()};
+        struct Scope {
+            const PreparedPair*& slot;
+            ~Scope() { slot = nullptr; }
+        } scope{prepared_};
+        prepared_ = &prepared;
+        // Histogram and columns only read the pair. compose mutates the staging
+        // images last; the scope is invalidated on success and every error path.
+        return FlowSeamBlending::composeWithExposure(upper, lower, exposure, threshold,
+                                                     bandStep);
     }
 
     Result<studio1211::FlowSeamComposition>
