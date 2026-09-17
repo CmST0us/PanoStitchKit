@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "optical_flow_image.hpp"
+#include "pano/platforms/host/parallel_for.hpp"
 
 namespace pano::recipes::studio1211 {
 namespace {
@@ -231,25 +232,26 @@ Result<Image> resizeHalf(const View& source,
         return std::move(allocated).error();
     }
     Image output = std::move(allocated).value();
-    for (std::size_t y = 0; y < height; ++y) {
-        const float texture_y =
-            (static_cast<float>(y) + 0.5F) / static_cast<float>(height);
-        const float source_y = texture_y *
-                               static_cast<float>(source.height) - 0.5F;
-        for (std::size_t x = 0; x < width; ++x) {
-            const float texture_x =
-                (static_cast<float>(x) + 0.5F) / static_cast<float>(width);
-            const float source_x = texture_x *
-                                   static_cast<float>(source.width) - 0.5F;
-            const auto pixel = sampleLinear(source, source_x, source_y);
-            std::uint8_t* destination =
-                output.pixels.data() + y * output.row_stride + x * 4U;
-            for (std::size_t channel = 0; channel < 4U; ++channel) {
-                destination[channel] = quantizeUnorm8(
-                    halfRound(normalizeUnorm8Fixed4(pixel[channel])));
+    platforms::host::parallelForRows(height, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t y = begin; y < end; ++y) {
+            const float texture_y =
+                (static_cast<float>(y) + 0.5F) / static_cast<float>(height);
+            const float source_y = texture_y * static_cast<float>(source.height) - 0.5F;
+            for (std::size_t x = 0; x < width; ++x) {
+                const float texture_x =
+                    (static_cast<float>(x) + 0.5F) / static_cast<float>(width);
+                const float source_x =
+                    texture_x * static_cast<float>(source.width) - 0.5F;
+                const auto pixel = sampleLinear(source, source_x, source_y);
+                std::uint8_t* destination =
+                    output.pixels.data() + y * output.row_stride + x * 4U;
+                for (std::size_t channel = 0; channel < 4U; ++channel) {
+                    destination[channel] = quantizeUnorm8(
+                        halfRound(normalizeUnorm8Fixed4(pixel[channel])));
+                }
             }
         }
-    }
+    });
     return output;
 }
 
@@ -263,52 +265,50 @@ Result<Image> gaussianResize(const View& source,
     Image output = std::move(allocated).value();
     const float source_width = static_cast<float>(source.width);
     const float source_height = static_cast<float>(source.height);
-    for (std::size_t y = 0; y < height; ++y) {
-        const float texture_y =
-            (static_cast<float>(y) + 0.5F) / static_cast<float>(height);
-        for (std::size_t x = 0; x < width; ++x) {
-            const float texture_x =
-                (static_cast<float>(x) + 0.5F) / static_cast<float>(width);
-            std::array<float, 3> rgb{};
-            for (int ky = -2; ky <= 2; ++ky) {
-                for (int kx = -2; kx <= 2; ++kx) {
-                    // AIR 先在归一化纹理坐标中计算 offset/srcSize，再由
-                    // sampler 转换为 texel 坐标；保留该运算顺序可避免阈值处
-                    // 出现另一种代数等价但舍入不同的结果。
-                    const float sample_x =
-                        (static_cast<float>(kx) / source_width + texture_x) *
-                            source_width -
-                        0.5F;
-                    const float sample_y =
-                        (static_cast<float>(ky) / source_height + texture_y) *
-                            source_height -
-                        0.5F;
-                    const auto sample = sampleLinear(
-                        source, sample_x, sample_y);
-                    const float weight = kGaussianKernel[
-                        static_cast<std::size_t>(ky + 2)][
-                        static_cast<std::size_t>(kx + 2)];
-                    for (std::size_t channel = 0; channel < 3U; ++channel) {
-                        rgb[channel] = std::fma(
-                            normalizeUnorm8Fixed4(sample[channel]),
-                            weight,
-                            rgb[channel]);
+    platforms::host::parallelForRows(height, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t y = begin; y < end; ++y) {
+            const float texture_y =
+                (static_cast<float>(y) + 0.5F) / static_cast<float>(height);
+            for (std::size_t x = 0; x < width; ++x) {
+                const float texture_x =
+                    (static_cast<float>(x) + 0.5F) / static_cast<float>(width);
+                std::array<float, 3> rgb{};
+                for (int ky = -2; ky <= 2; ++ky) {
+                    for (int kx = -2; kx <= 2; ++kx) {
+                        // AIR 先在归一化纹理坐标中计算 offset/srcSize，再由
+                        // sampler 转换为 texel 坐标；保留该运算顺序可避免阈值处
+                        // 出现另一种代数等价但舍入不同的结果。
+                        const float sample_x =
+                            (static_cast<float>(kx) / source_width + texture_x) *
+                                source_width -
+                            0.5F;
+                        const float sample_y =
+                            (static_cast<float>(ky) / source_height + texture_y) *
+                                source_height -
+                            0.5F;
+                        const auto sample = sampleLinear(source, sample_x, sample_y);
+                        const float weight =
+                            kGaussianKernel[static_cast<std::size_t>(ky + 2)]
+                                           [static_cast<std::size_t>(kx + 2)];
+                        for (std::size_t channel = 0; channel < 3U; ++channel) {
+                            rgb[channel] =
+                                std::fma(normalizeUnorm8Fixed4(sample[channel]), weight,
+                                         rgb[channel]);
+                        }
                     }
                 }
+                const auto center =
+                    sampleLinear(source, texture_x * source_width - 0.5F,
+                                 texture_y * source_height - 0.5F);
+                std::uint8_t* destination =
+                    output.pixels.data() + y * output.row_stride + x * 4U;
+                for (std::size_t channel = 0; channel < 3U; ++channel) {
+                    destination[channel] = quantizeUnorm8(rgb[channel]);
+                }
+                destination[3] = quantizeUnorm8(normalizeUnorm8Fixed4(center[3]));
             }
-            const auto center = sampleLinear(
-                source,
-                texture_x * source_width - 0.5F,
-                texture_y * source_height - 0.5F);
-            std::uint8_t* destination =
-                output.pixels.data() + y * output.row_stride + x * 4U;
-            for (std::size_t channel = 0; channel < 3U; ++channel) {
-                destination[channel] = quantizeUnorm8(rgb[channel]);
-            }
-            destination[3] =
-                quantizeUnorm8(normalizeUnorm8Fixed4(center[3]));
         }
-    }
+    });
     return output;
 }
 

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1921,12 +1922,14 @@ Result<BidirectionalFlow> estimatePisFlowCore(
     result.firstToSecondGrid = toFlowBuffer(packFlowField(forward));
     result.secondToFirstGrid = toFlowBuffer(packFlowField(backward));
     result.alignmentGrid = toFlowBuffer(packFlowField(alignment));
-    result.firstToSecond = toFlowBuffer(scaleToInput(
-        forward, first.width, first.height));
-    result.secondToFirst = toFlowBuffer(scaleToInput(
-        backward, first.width, first.height));
-    result.alignment = toFlowBuffer(scaleToInput(
-        alignment, first.width, first.height));
+    if (options.materializeDiagnosticFields) {
+        result.firstToSecond =
+            toFlowBuffer(scaleToInput(forward, first.width, first.height));
+        result.secondToFirst =
+            toFlowBuffer(scaleToInput(backward, first.width, first.height));
+        result.alignment =
+            toFlowBuffer(scaleToInput(alignment, first.width, first.height));
+    }
     result.computationWidth = computationWidth;
     result.computationHeight = computationHeight;
     result.horizontalBorder = border;
@@ -2031,63 +2034,66 @@ Result<WarpedPairInternal> warpFlowAlignedPairFromViews(
     const float width = static_cast<float>(upper.width);
     const float height = static_cast<float>(upper.height);
 
-    for (std::size_t y = 0; y < upper.height; ++y) {
-        const float t =
-            (static_cast<float>(y) + 0.5F) / height;
-        for (std::size_t x = 0; x < upper.width; ++x) {
-            const float u =
-                (static_cast<float>(x) + 0.5F) / width;
-            const std::array<float, 2> flow =
-                sampleFlowNormalized(upper_to_lower, u, t);
-            if (!std::isfinite(flow[0]) || !std::isfinite(flow[1])) {
-                return makeError(domain::contracts, ErrorCode::invalidArgument,
-                    "DJI flow warp field contains a non-finite value");
-            }
+    std::atomic<bool> invalidFlow{false};
+    platforms::host::parallelForRows(upper.height, [&](std::size_t begin,
+                                                       std::size_t end) {
+        for (std::size_t y = begin; y < end; ++y) {
+            const float t = (static_cast<float>(y) + 0.5F) / height;
+            for (std::size_t x = 0; x < upper.width; ++x) {
+                const float u = (static_cast<float>(x) + 0.5F) / width;
+                const std::array<float, 2> flow =
+                    sampleFlowNormalized(upper_to_lower, u, t);
+                if (!std::isfinite(flow[0]) || !std::isfinite(flow[1])) {
+                    invalidFlow.store(true, std::memory_order_relaxed);
+                    continue;
+                }
 
-            std::uint8_t* upper_pixel =
-                output.upper.pixels.data() +
-                y * output.upper.row_stride + x * channels;
-            std::uint8_t* lower_pixel =
-                output.lower.pixels.data() +
-                y * output.lower.row_stride + x * channels;
+                std::uint8_t* upper_pixel = output.upper.pixels.data() +
+                                            y * output.upper.row_stride + x * channels;
+                std::uint8_t* lower_pixel = output.lower.pixels.data() +
+                                            y * output.lower.row_stride + x * channels;
 
-            // FlowResizeWithRGBAWarpFragment 先在像素中心坐标中检查范围，再为
-            // 纹理采样器做归一化。
-            float upper_center_y =
-                (height - options.scaleFactorH * flow[1]) * t;
-            if (upper_center_y >= 0.0F && upper_center_y < height) {
-                float upper_center_x = width * u -
-                    options.scaleFactorH * flow[0] * t;
-                if (upper_center_x < 0.0F) {
-                    upper_center_x += width;
+                // FlowResizeWithRGBAWarpFragment 先在像素中心坐标中检查范围，再为
+                // 纹理采样器做归一化。
+                float upper_center_y = (height - options.scaleFactorH * flow[1]) * t;
+                if (upper_center_y >= 0.0F && upper_center_y < height) {
+                    float upper_center_x =
+                        width * u - options.scaleFactorH * flow[0] * t;
+                    if (upper_center_x < 0.0F) {
+                        upper_center_x += width;
+                    }
+                    if (upper_center_x >= width) {
+                        upper_center_x -= width;
+                    }
+                    sampleImageAtCenter(upper, upper_center_x, upper_center_y,
+                                        upper_pixel);
+                } else {
+                    std::fill_n(upper_pixel, channels, std::uint8_t{0});
                 }
-                if (upper_center_x >= width) {
-                    upper_center_x -= width;
-                }
-                sampleImageAtCenter(
-                    upper, upper_center_x, upper_center_y, upper_pixel);
-            } else {
-                std::fill_n(upper_pixel, channels, std::uint8_t{0});
-            }
 
-            const float one_minus_t = 1.0F - t;
-            float lower_center_y = height * t +
-                options.scaleFactorW * flow[1] * one_minus_t;
-            if (lower_center_y >= 0.0F && lower_center_y < height) {
-                float lower_center_x = width * u +
-                    options.scaleFactorW * flow[0] * one_minus_t;
-                if (lower_center_x < 0.0F) {
-                    lower_center_x += width;
+                const float one_minus_t = 1.0F - t;
+                float lower_center_y =
+                    height * t + options.scaleFactorW * flow[1] * one_minus_t;
+                if (lower_center_y >= 0.0F && lower_center_y < height) {
+                    float lower_center_x =
+                        width * u + options.scaleFactorW * flow[0] * one_minus_t;
+                    if (lower_center_x < 0.0F) {
+                        lower_center_x += width;
+                    }
+                    if (lower_center_x >= width) {
+                        lower_center_x -= width;
+                    }
+                    sampleImageAtCenter(lower, lower_center_x, lower_center_y,
+                                        lower_pixel);
+                } else {
+                    std::fill_n(lower_pixel, channels, std::uint8_t{0});
                 }
-                if (lower_center_x >= width) {
-                    lower_center_x -= width;
-                }
-                sampleImageAtCenter(
-                    lower, lower_center_x, lower_center_y, lower_pixel);
-            } else {
-                std::fill_n(lower_pixel, channels, std::uint8_t{0});
             }
         }
+    });
+    if (invalidFlow.load(std::memory_order_relaxed)) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "DJI flow warp field contains a non-finite value");
     }
     return output;
 }

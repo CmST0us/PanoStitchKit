@@ -225,8 +225,16 @@ float normalizedChannel(const ImageSpan& image,
         image.data + y * image.rowStride + x * channels;
     const std::size_t physical_channel =
         platforms::host::channelIndex(image.descriptor.channels, channel);
-    return roundToHalf(
-        static_cast<float>(pixel[physical_channel]) / 255.0F);
+    // UNorm8 has only 256 possible inputs. Cache the exact existing binary16
+    // conversion instead of repeating its software bit conversion per sample.
+    static const std::array<float, 256> normalized = [] {
+        std::array<float, 256> values{};
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            values[i] = roundToHalf(static_cast<float>(i) / 255.0F);
+        }
+        return values;
+    }();
+    return normalized[pixel[physical_channel]];
 }
 
 float histogramLuma(const ImageSpan& image,
@@ -2709,117 +2717,126 @@ computeExposureColumnStatistics(
 
     const std::int32_t height = static_cast<std::int32_t>(upper.descriptor.height);
     std::vector<ExposureColumnStatistics> output(upper.descriptor.width);
+    // Validate before dispatch so worker callbacks only write independent
+    // columns. Keep each column's half accumulation in its original row order.
     for (std::size_t x = 0; x < upper.descriptor.width; ++x) {
         const std::int32_t upper_height = options.upper_valid_height[x];
         const std::int32_t lower_height = options.lower_valid_height[x];
-        if (upper_height < 0 || upper_height > height ||
-            lower_height < 0 || lower_height > height) {
+        if (upper_height < 0 || upper_height > height || lower_height < 0 ||
+            lower_height > height) {
             return makeError(domain::contracts, ErrorCode::invalidArgument,
-                                 "exposure valid height lies outside the image");
+                             "exposure valid height lies outside the image");
         }
-        const std::int32_t lower_begin = height - lower_height;
-        const float overlap_ratio = height > 0
-            ? std::clamp(static_cast<float>(upper_height - lower_begin) /
-                             static_cast<float>(height),
-                         0.0F, 1.0F)
-            : 0.0F;
-
-        bool histogram_override = false;
         if (!histogram_disabled) {
-            const std::int32_t block = options.column_to_block[x];
-            if (block < 0 || static_cast<std::size_t>(block) >=
-                                 options.histogram_blocks.size()) {
-                return makeError(domain::contracts, ErrorCode::invalidArgument,
-                                     "exposure column references an invalid histogram block");
-            }
-            const ExposureHistogramBlockInfo& info =
-                options.histogram_blocks[static_cast<std::size_t>(block)];
-            histogram_override =
-                info.peak >= 0.99000000953674316F &&
-                info.cosine_similarity >= 0.75F &&
-                std::fabs(info.mean_upper - info.mean_lower) <
-                    0.30000001192092896F &&
-                overlap_ratio > 0.94999998807907104F &&
-                info.valid != 4;
-        }
-
-        if (upper_height <= lower_begin) {
-            continue;
-        }
-        const std::int32_t inner_begin = lower_begin + 4;
-        const std::int32_t inner_end = upper_height - 4;
-        ExposureColumnStatistics& stats = output[x];
-        for (std::int32_t row = lower_begin; row < upper_height; ++row) {
-            const std::size_t y = static_cast<std::size_t>(row);
-            const bool selected = valid_mask.data[y * valid_mask.rowStride + x] >
-                                      127U ||
-                                  histogram_override;
-            if (!selected) {
-                continue;
-            }
-            const float upper_alpha = imageAlpha(upper, x, y);
-            const float lower_alpha = imageAlpha(lower, x, y);
-            const bool upper_valid =
-                floatToHalfBits(upper_alpha) >= kAlpha99Half;
-            const bool lower_valid =
-                floatToHalfBits(lower_alpha) >= kAlpha99Half;
-
-            const float upper_red = upper_valid
-                ? normalizedChannel(upper, x, y, 0) : 0.0F;
-            const float upper_green = upper_valid
-                ? normalizedChannel(upper, x, y, 1) : 0.0F;
-            const float upper_blue = upper_valid
-                ? normalizedChannel(upper, x, y, 2) : 0.0F;
-            const float lower_red = lower_valid
-                ? normalizedChannel(lower, x, y, 0) : 0.0F;
-            const float lower_green = lower_valid
-                ? normalizedChannel(lower, x, y, 1) : 0.0F;
-            const float lower_blue = lower_valid
-                ? normalizedChannel(lower, x, y, 2) : 0.0F;
-
-            const YCrCb100 upper_color =
-                rgbToYCrCb100(upper_red, upper_green, upper_blue);
-            const YCrCb100 lower_color =
-                rgbToYCrCb100(lower_red, lower_green, lower_blue);
-            const float upper_y = upper_color.y * 0.01F;
-            const float upper_cr = upper_color.cr * 0.01F;
-            const float upper_cb = upper_color.cb * 0.01F;
-            const float lower_y = lower_color.y * 0.01F;
-            const float lower_cr = lower_color.cr * 0.01F;
-            const float lower_cb = lower_color.cb * 0.01F;
-
-            if (upper_valid) {
-                ++stats.sample_count[0];
-                stats.sum_y[0] = halfAdd(stats.sum_y[0], upper_y);
-                stats.sum_cr[0] = halfAdd(stats.sum_cr[0], upper_cr);
-                stats.sum_cb[0] = halfAdd(stats.sum_cb[0], upper_cb);
-            }
-            if (lower_valid) {
-                ++stats.sample_count[3];
-                stats.sum_y[3] = halfAdd(stats.sum_y[3], lower_y);
-                stats.sum_cr[3] = halfAdd(stats.sum_cr[3], lower_cr);
-                stats.sum_cb[3] = halfAdd(stats.sum_cb[3], lower_cb);
-            }
-            if (upper_valid && lower_valid &&
-                row >= inner_begin && row < inner_end) {
-                ++stats.sample_count[1];
-                ++stats.sample_count[2];
-                stats.sum_y[1] = halfAdd(stats.sum_y[1], upper_y);
-                stats.sum_cr[1] = halfAdd(stats.sum_cr[1], upper_cr);
-                stats.sum_cb[1] = halfAdd(stats.sum_cb[1], upper_cb);
-                stats.sum_y[2] = halfAdd(stats.sum_y[2], lower_y);
-                stats.sum_cr[2] = halfAdd(stats.sum_cr[2], lower_cr);
-                stats.sum_cb[2] = halfAdd(stats.sum_cb[2], lower_cb);
+            const auto block = options.column_to_block[x];
+            if (block < 0 ||
+                static_cast<std::size_t>(block) >= options.histogram_blocks.size()) {
+                return makeError(
+                    domain::contracts, ErrorCode::invalidArgument,
+                    "exposure column references an invalid histogram block");
             }
         }
     }
+    platforms::host::parallelForRows(upper.descriptor.width, [&](std::size_t begin,
+                                                                 std::size_t end) {
+        for (std::size_t x = begin; x < end; ++x) {
+            const std::int32_t upper_height = options.upper_valid_height[x];
+            const std::int32_t lower_height = options.lower_valid_height[x];
+            const std::int32_t lower_begin = height - lower_height;
+            const float overlap_ratio =
+                height > 0 ? std::clamp(static_cast<float>(upper_height - lower_begin) /
+                                            static_cast<float>(height),
+                                        0.0F, 1.0F)
+                           : 0.0F;
+
+            bool histogram_override = false;
+            if (!histogram_disabled) {
+                const std::int32_t block = options.column_to_block[x];
+                const ExposureHistogramBlockInfo& info =
+                    options.histogram_blocks[static_cast<std::size_t>(block)];
+                histogram_override = info.peak >= 0.99000000953674316F &&
+                                     info.cosine_similarity >= 0.75F &&
+                                     std::fabs(info.mean_upper - info.mean_lower) <
+                                         0.30000001192092896F &&
+                                     overlap_ratio > 0.94999998807907104F &&
+                                     info.valid != 4;
+            }
+
+            if (upper_height <= lower_begin) {
+                continue;
+            }
+            const std::int32_t inner_begin = lower_begin + 4;
+            const std::int32_t inner_end = upper_height - 4;
+            ExposureColumnStatistics& stats = output[x];
+            for (std::int32_t row = lower_begin; row < upper_height; ++row) {
+                const std::size_t y = static_cast<std::size_t>(row);
+                const bool selected =
+                    valid_mask.data[y * valid_mask.rowStride + x] > 127U ||
+                    histogram_override;
+                if (!selected) {
+                    continue;
+                }
+                const float upper_alpha = imageAlpha(upper, x, y);
+                const float lower_alpha = imageAlpha(lower, x, y);
+                const bool upper_valid = floatToHalfBits(upper_alpha) >= kAlpha99Half;
+                const bool lower_valid = floatToHalfBits(lower_alpha) >= kAlpha99Half;
+
+                const float upper_red =
+                    upper_valid ? normalizedChannel(upper, x, y, 0) : 0.0F;
+                const float upper_green =
+                    upper_valid ? normalizedChannel(upper, x, y, 1) : 0.0F;
+                const float upper_blue =
+                    upper_valid ? normalizedChannel(upper, x, y, 2) : 0.0F;
+                const float lower_red =
+                    lower_valid ? normalizedChannel(lower, x, y, 0) : 0.0F;
+                const float lower_green =
+                    lower_valid ? normalizedChannel(lower, x, y, 1) : 0.0F;
+                const float lower_blue =
+                    lower_valid ? normalizedChannel(lower, x, y, 2) : 0.0F;
+
+                const YCrCb100 upper_color =
+                    rgbToYCrCb100(upper_red, upper_green, upper_blue);
+                const YCrCb100 lower_color =
+                    rgbToYCrCb100(lower_red, lower_green, lower_blue);
+                const float upper_y = upper_color.y * 0.01F;
+                const float upper_cr = upper_color.cr * 0.01F;
+                const float upper_cb = upper_color.cb * 0.01F;
+                const float lower_y = lower_color.y * 0.01F;
+                const float lower_cr = lower_color.cr * 0.01F;
+                const float lower_cb = lower_color.cb * 0.01F;
+
+                if (upper_valid) {
+                    ++stats.sample_count[0];
+                    stats.sum_y[0] = halfAdd(stats.sum_y[0], upper_y);
+                    stats.sum_cr[0] = halfAdd(stats.sum_cr[0], upper_cr);
+                    stats.sum_cb[0] = halfAdd(stats.sum_cb[0], upper_cb);
+                }
+                if (lower_valid) {
+                    ++stats.sample_count[3];
+                    stats.sum_y[3] = halfAdd(stats.sum_y[3], lower_y);
+                    stats.sum_cr[3] = halfAdd(stats.sum_cr[3], lower_cr);
+                    stats.sum_cb[3] = halfAdd(stats.sum_cb[3], lower_cb);
+                }
+                if (upper_valid && lower_valid && row >= inner_begin &&
+                    row < inner_end) {
+                    ++stats.sample_count[1];
+                    ++stats.sample_count[2];
+                    stats.sum_y[1] = halfAdd(stats.sum_y[1], upper_y);
+                    stats.sum_cr[1] = halfAdd(stats.sum_cr[1], upper_cr);
+                    stats.sum_cb[1] = halfAdd(stats.sum_cb[1], upper_cb);
+                    stats.sum_y[2] = halfAdd(stats.sum_y[2], lower_y);
+                    stats.sum_cr[2] = halfAdd(stats.sum_cr[2], lower_cr);
+                    stats.sum_cb[2] = halfAdd(stats.sum_cb[2], lower_cb);
+                }
+            }
+        }
+    });
     return output;
 }
 
-Result<CompensatedPair> applyExposureCompensation(
-    const ImageSpan& upper,
-    const ImageSpan& lower,
-    const ExposureGainField& gains) {
+Result<CompensatedPair> applyExposureCompensation(const ImageSpan& upper,
+                                                  const ImageSpan& lower,
+                                                  const ExposureGainField& gains) {
     const Status pair_status = validatePair(upper, lower);
     if (!pair_status) {
         return std::move(pair_status).error();

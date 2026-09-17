@@ -203,6 +203,7 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     if (!lowerRgba) return std::move(lowerRgba).error();
 
     studio1211::FlowStitchOptions options;
+    options.flow.materializeDiagnosticFields = false;
     options.blend.mode = static_cast<BlendMode>(params.blendMode);
     options.blend.multibandStep = params.multibandStep;
     options.enableSunGlare = params.enableSunGlare != 0U;

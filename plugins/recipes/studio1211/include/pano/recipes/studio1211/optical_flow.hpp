@@ -70,11 +70,15 @@ struct PisFlowOptions {
     // Studio 移除两路方向场边框，形成 (l2r-r2l)/2，再对该对称对齐场应用
     // 可分离 5×5 box filter。仅在数值研究和诊断时关闭。
     bool applyProductFilter = true;
+    // Export warps sample alignmentGrid directly. Full-size flow fields are
+    // diagnostic outputs; omit their allocation/resampling in the product path.
+    bool materializeDiagnosticFields = true;
 };
 
 struct BidirectionalFlow {
     // 去边框并重采样到输入尺寸的方向 PIS 估计。它们是诊断场，Studio 不会把
     // 任一路直接传给 FlowResizeWithRGBAWarpFragment；分量单位为输入图像像素。
+    // materializeDiagnosticFields=false 时这三张全尺寸诊断场为空。
     platforms::host::FlowBuffer firstToSecond;
     platforms::host::FlowBuffer secondToFirst;
 

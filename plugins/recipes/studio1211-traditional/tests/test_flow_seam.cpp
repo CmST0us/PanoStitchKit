@@ -400,15 +400,22 @@ int main() {
         // serial path, and compare against normal row/column scheduling.
         pano::recipes::studio1211::PisTemporalState serialState;
         pano::recipes::studio1211::PisTemporalState parallelState;
+        options.compensate = true;
         for (unsigned frame = 0; frame < 3; ++frame) {
             for (std::size_t i = 0; i < upperRgba.value().pixels.size(); i += 4) {
                 upperRgba.value().pixels[i] ^= static_cast<std::uint8_t>(frame * 7);
             }
             options.temporalState = &parallelState;
+            options.flow.materializeDiagnosticFields = false;
             auto parallel = pano::recipes::studio1211::stitchFlowSeams(
                 upperRgba.value().span(), lowerRgba.value().span(), options);
             if (!parallel) return 1;
+            check(parallel.value().flow.alignment.values.empty() &&
+                      parallel.value().flow.firstToSecond.values.empty() &&
+                      parallel.value().flow.secondToFirst.values.empty(),
+                  "产品路径不物化全尺寸诊断光流");
             options.temporalState = &serialState;
+            options.flow.materializeDiagnosticFields = true;
             std::optional<pano::recipes::studio1211::FlowSeamStitchResult> serial;
             pano::platforms::host::parallelForRows(8, [&](std::size_t begin, std::size_t) {
                 if (begin != 0) return;
@@ -420,8 +427,8 @@ int main() {
             if (!serial) return 1;
             check(serial->seam.pixels == parallel.value().seam.pixels,
                   "多帧串行/并行补偿与 multiband 输出逐位相同");
-            const auto& a = serial->flow.alignment.values;
-            const auto& b = parallel.value().flow.alignment.values;
+            const auto& a = serial->flow.alignmentGrid.values;
+            const auto& b = parallel.value().flow.alignmentGrid.values;
             check(a.size() == b.size() &&
                       std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
                   "多帧光流时序结果逐位相同");
