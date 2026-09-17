@@ -125,6 +125,47 @@ otherwise it retains CPU composition. The helper serializes its reusable device
 buffers, returns owning images and does not own cross-frame solver state. The
 public host-only recipe remains usable without this optional Metal target.
 
+## Exact host exposure follow-up
+
+Two CPU changes target the remaining histogram/statistics cost:
+
+- A normal-range binary16 round-trip shortcut operates directly on binary32
+  mantissa bits with a ties-to-even bias. It preserves overflow-to-infinity and
+  leaves small/subnormal, large and NaN inputs on the existing software path.
+  It neither changes FPCR nor depends on native half support.
+- Histogram preprocessing scans eight neighboring columns together to reuse
+  pixel cache lines. Each column still accumulates rows in increasing order;
+  histogram bins, thresholds, overlap rules and solver parameters are unchanged.
+
+Background desktop load changed during this round, so comparisons use alternating
+executables on the same machine rather than only comparing with the earlier
+10.76-second result. The baseline executable was rebuilt from the `e14d400`
+exposure implementation; the other uses both changes. Neither was sampled.
+
+| Run order, 8K / 100 frames | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Baseline A1 | 12.75 | 47.45 |
+| Optimized B1 | 10.30 | 36.29 |
+| Optimized B2 | 9.90 | 36.29 |
+| Baseline A2 | 11.51 | 47.57 |
+
+Mean wall time drops from 12.13 to 10.10 seconds (16.7%, 1.20x throughput).
+Mean user CPU time drops 23.6%. These short runs include startup and encode
+finalization; two runs per executable are not a broad statistical benchmark.
+
+Validation adds 713,687 exact normal-range rounding comparisons, covering every
+finite half value, both signs, all adjacent half-bin boundaries and four million
+random binary32 bit patterns (only normal-range inputs take the shortcut).
+Special-value fallback routing is checked separately. Histogram tests compare
+full tiled output to independent one-column scans across RGB/RGBA/BGRA, padded
+rows, partial tiles, alpha boundary values and three difference thresholds.
+All 100 decoded frames in B1 match the previous Metal-composition baseline.
+The final 500-frame/10-second 8K run took 45.37 seconds (11.02 fps, ratio 4.54),
+with 182.89 user CPU seconds. Unlike the alternating short runs, this is not a
+paired long-run comparison under identical background load. All 112 selected
+regression tests completed without failure (12 skips), with the same unrelated
+post-processing test explicitly excluded.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.

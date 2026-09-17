@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 
+#include "exposure_rounding.hpp"
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/platforms/host/parallel_for.hpp"
 
@@ -204,6 +205,8 @@ float halfBitsToFloat(std::uint16_t half) noexcept {
 }
 
 float roundToHalf(float value) noexcept {
+    float rounded;
+    if (detail::roundNormalExposureHalf(value, rounded)) return rounded;
     return halfBitsToFloat(floatToHalfBits(value));
 }
 
@@ -694,102 +697,128 @@ Result<ExposureHistogramPrepass> computeExposureHistogramPrepass(
     output.columns.resize(upper.descriptor.width);
     const std::int32_t height = static_cast<std::int32_t>(upper.descriptor.height);
 
-    // Columns are independent; keep the per-column half/float summation order.
-    platforms::host::parallelForRows(upper.descriptor.width, [&](std::size_t begin,
-                                                                 std::size_t end) {
-        for (std::size_t x = begin; x < end; ++x) {
-            ExposureHistogramColumnStatistics& column = output.columns[x];
+    // Eight neighboring columns share cache lines. Interleave their row scans,
+    // without changing the increasing row order of any column's accumulation.
+    constexpr std::size_t tileWidth = 8;
+    const auto tileCount = (upper.descriptor.width + tileWidth - 1) / tileWidth;
+    platforms::host::parallelForRows(tileCount, [&](std::size_t begin,
+                                                    std::size_t end) {
+        for (std::size_t tile = begin; tile < end; ++tile) {
+            const auto first = tile * tileWidth;
+            const auto last =
+                std::min(first + tileWidth, std::size_t(upper.descriptor.width));
             for (std::size_t y = 0; y < upper.descriptor.height; ++y) {
-                if (floatToHalfBits(imageAlpha(upper, x, y)) > kAlpha99Half) {
-                    ++column.upper_valid_height;
-                }
-                if (floatToHalfBits(imageAlpha(lower, x, y)) > kAlpha99Half) {
-                    ++column.lower_valid_height;
+                for (std::size_t x = first; x < last; ++x) {
+                    auto& column = output.columns[x];
+                    if (floatToHalfBits(imageAlpha(upper, x, y)) > kAlpha99Half) {
+                        ++column.upper_valid_height;
+                    }
+                    if (floatToHalfBits(imageAlpha(lower, x, y)) > kAlpha99Half) {
+                        ++column.lower_valid_height;
+                    }
                 }
             }
 
-            const std::int32_t overlap_begin = height - column.lower_valid_height;
-            const std::int32_t upper_with_margin =
-                column.upper_valid_height + height / -10;
-            const bool strong_overlap = overlap_begin < upper_with_margin;
-            const std::int32_t row_begin =
-                std::clamp(strong_overlap ? overlap_begin : 0, std::int32_t{0}, height);
-            const std::int32_t row_end = std::clamp(
-                strong_overlap ? column.upper_valid_height : height, row_begin, height);
-            const std::int32_t overlap_height = std::max(
-                column.upper_valid_height + column.lower_valid_height - height, 0);
-            const float overlap_ratio =
-                height > 0
-                    ? static_cast<float>(overlap_height) / static_cast<float>(height)
-                    : 0.0F;
-            const float gap_amount =
-                std::clamp(1.0F - overlap_ratio, 0.0F, 0.2F) * 5.0F;
-            const float gap_half = roundToHalf(gap_amount);
-            const float masked_half = roundToHalf(options.masked_difference_threshold);
-            const float valid_half = roundToHalf(options.valid_difference_threshold);
-            // Metal 将这些步骤分别计算为 half 精度的 fsub/fmul/fadd。显式保留乘积
-            // 舍入，避免宿主编译器把乘法和加法收缩成一次 FMA。
-            const float threshold_delta =
-                roundToHalf(roundToHalf(valid_half - masked_half) * gap_half);
-            const float difference_threshold =
-                roundToHalf(threshold_delta + masked_half);
+            struct Geometry {
+                std::int32_t begin, end;
+                float threshold;
+            } geometry[tileWidth];
+            for (std::size_t x = first; x < last; ++x) {
+                const auto& column = output.columns[x];
+                const std::int32_t overlap_begin = height - column.lower_valid_height;
+                const std::int32_t upper_with_margin =
+                    column.upper_valid_height + height / -10;
+                const bool strong_overlap = overlap_begin < upper_with_margin;
+                const std::int32_t row_begin = std::clamp(
+                    strong_overlap ? overlap_begin : 0, std::int32_t{0}, height);
+                const std::int32_t row_end =
+                    std::clamp(strong_overlap ? column.upper_valid_height : height,
+                               row_begin, height);
+                const std::int32_t overlap_height = std::max(
+                    column.upper_valid_height + column.lower_valid_height - height, 0);
+                const float overlap_ratio = height > 0
+                                                ? static_cast<float>(overlap_height) /
+                                                      static_cast<float>(height)
+                                                : 0.0F;
+                const float gap_amount =
+                    std::clamp(1.0F - overlap_ratio, 0.0F, 0.2F) * 5.0F;
+                const float gap_half = roundToHalf(gap_amount);
+                const float masked_half =
+                    roundToHalf(options.masked_difference_threshold);
+                const float valid_half =
+                    roundToHalf(options.valid_difference_threshold);
+                // Metal 将这些步骤分别计算为 half 精度的 fsub/fmul/fadd。显式保留乘积
+                // 舍入，避免宿主编译器把乘法和加法收缩成一次 FMA。
+                const float threshold_delta =
+                    roundToHalf(roundToHalf(valid_half - masked_half) * gap_half);
+                const float difference_threshold =
+                    roundToHalf(threshold_delta + masked_half);
+                geometry[x - first] = {row_begin, row_end, difference_threshold};
+            }
 
             for (std::int32_t row = 0; row < height; ++row) {
-                if (row < row_begin || row >= row_end) {
-                    continue;
-                }
-                const std::size_t y = static_cast<std::size_t>(row);
-                const bool upper_valid =
-                    floatToHalfBits(imageAlpha(upper, x, y)) >= kAlpha99Half;
-                const bool lower_valid =
-                    floatToHalfBits(imageAlpha(lower, x, y)) >= kAlpha99Half;
-                const float upper_luma =
-                    upper_valid ? histogramLuma(upper, x, y) : 0.0F;
-                const float lower_luma =
-                    lower_valid ? histogramLuma(lower, x, y) : 0.0F;
-                if (upper_valid) {
-                    column.gray_info[0] += upper_luma;
-                    column.gray_info[1] += 1.0F;
-                    const std::int32_t bin = std::clamp(
-                        static_cast<std::int32_t>(upper_luma * 23.0F + 0.5F), 0, 23);
-                    ++column.upper_histogram[static_cast<std::size_t>(bin)];
-                }
-                if (lower_valid) {
-                    column.gray_info[2] += lower_luma;
-                    column.gray_info[3] += 1.0F;
-                    const std::int32_t bin = std::clamp(
-                        static_cast<std::int32_t>(lower_luma * 23.0F + 0.5F), 0, 23);
-                    ++column.lower_histogram[static_cast<std::size_t>(bin)];
-                }
-                if (!upper_valid || !lower_valid) {
-                    continue;
-                }
+                for (std::size_t x = first; x < last; ++x) {
+                    const auto& window = geometry[x - first];
+                    auto& column = output.columns[x];
+                    if (row < window.begin || row >= window.end) {
+                        continue;
+                    }
+                    const std::size_t y = static_cast<std::size_t>(row);
+                    const bool upper_valid =
+                        floatToHalfBits(imageAlpha(upper, x, y)) >= kAlpha99Half;
+                    const bool lower_valid =
+                        floatToHalfBits(imageAlpha(lower, x, y)) >= kAlpha99Half;
+                    const float upper_luma =
+                        upper_valid ? histogramLuma(upper, x, y) : 0.0F;
+                    const float lower_luma =
+                        lower_valid ? histogramLuma(lower, x, y) : 0.0F;
+                    if (upper_valid) {
+                        column.gray_info[0] += upper_luma;
+                        column.gray_info[1] += 1.0F;
+                        const std::int32_t bin = std::clamp(
+                            static_cast<std::int32_t>(upper_luma * 23.0F + 0.5F), 0,
+                            23);
+                        ++column.upper_histogram[static_cast<std::size_t>(bin)];
+                    }
+                    if (lower_valid) {
+                        column.gray_info[2] += lower_luma;
+                        column.gray_info[3] += 1.0F;
+                        const std::int32_t bin = std::clamp(
+                            static_cast<std::int32_t>(lower_luma * 23.0F + 0.5F), 0,
+                            23);
+                        ++column.lower_histogram[static_cast<std::size_t>(bin)];
+                    }
+                    if (!upper_valid || !lower_valid) {
+                        continue;
+                    }
 
-                float maximum_difference = 0.0F;
-                for (std::size_t channel = 0; channel < 3; ++channel) {
-                    const float difference =
-                        std::fabs(roundToHalf(normalizedChannel(upper, x, y, channel) -
-                                              normalizedChannel(lower, x, y, channel)));
-                    maximum_difference = std::max(maximum_difference, difference);
-                }
-                bool rejected = maximum_difference > difference_threshold;
-                if (!rejected) {
-                    constexpr float kLumaBias = 0.0010004043579101562F;
-                    const float bright =
-                        roundToHalf(std::max(upper_luma, lower_luma) + kLumaBias);
-                    const float dark =
-                        roundToHalf(std::min(upper_luma, lower_luma) + kLumaBias);
-                    const float contrast_ratio = roundToHalf(bright / dark);
-                    const float dark_relative = roundToHalf(maximum_difference / dark);
-                    const float bright_relative =
-                        roundToHalf(maximum_difference / bright);
-                    rejected = contrast_ratio > 2.2000000476837158F ||
-                               dark_relative > 1.2998046875F ||
-                               bright_relative > 0.300048828125F;
-                }
-                if (!rejected) {
-                    output.comparison_mask[y * output.mask_row_stride + x] = 255;
-                    ++column.valid_pair_count;
+                    float maximum_difference = 0.0F;
+                    for (std::size_t channel = 0; channel < 3; ++channel) {
+                        const float difference = std::fabs(
+                            roundToHalf(normalizedChannel(upper, x, y, channel) -
+                                        normalizedChannel(lower, x, y, channel)));
+                        maximum_difference = std::max(maximum_difference, difference);
+                    }
+                    bool rejected = maximum_difference > window.threshold;
+                    if (!rejected) {
+                        constexpr float kLumaBias = 0.0010004043579101562F;
+                        const float bright =
+                            roundToHalf(std::max(upper_luma, lower_luma) + kLumaBias);
+                        const float dark =
+                            roundToHalf(std::min(upper_luma, lower_luma) + kLumaBias);
+                        const float contrast_ratio = roundToHalf(bright / dark);
+                        const float dark_relative =
+                            roundToHalf(maximum_difference / dark);
+                        const float bright_relative =
+                            roundToHalf(maximum_difference / bright);
+                        rejected = contrast_ratio > 2.2000000476837158F ||
+                                   dark_relative > 1.2998046875F ||
+                                   bright_relative > 0.300048828125F;
+                    }
+                    if (!rejected) {
+                        output.comparison_mask[y * output.mask_row_stride + x] = 255;
+                        ++column.valid_pair_count;
+                    }
                 }
             }
         }
@@ -799,14 +828,12 @@ Result<ExposureHistogramPrepass> computeExposureHistogramPrepass(
 
 float exposureCurveFilterAlpha(std::size_t width) noexcept {
     if (width == 0 ||
-        width > static_cast<std::size_t>(
-                    std::numeric_limits<std::int32_t>::max())) {
+        width > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         return 0.0F;
     }
-    const float scaled_width =
-        (static_cast<float>(width) * 50.0F) / 7680.0F;
-    const float denominator = static_cast<float>(
-        std::max(static_cast<double>(scaled_width), 5.0));
+    const float scaled_width = (static_cast<float>(width) * 50.0F) / 7680.0F;
+    const float denominator =
+        static_cast<float>(std::max(static_cast<double>(scaled_width), 5.0));
     return std::exp(-2.995732307434082F / denominator);
 }
 

@@ -364,6 +364,14 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_exposure_rounding tests/test_exposure_rounding.cpp)
+    target_link_libraries(pano_test_exposure_rounding PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_exposure_rounding PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.exposure_rounding COMMAND pano_test_exposure_rounding)
+    set_tests_properties(recipe.studio1211.exposure_rounding PROPERTIES
+        TIMEOUT 60 LABELS "modules;recipes")
+
     add_executable(pano_test_native_compensation_statistics tests/test_native_compensation_statistics.cpp)
     target_link_libraries(pano_test_native_compensation_statistics PRIVATE Pano::RecipeStudio1211Gles)
     set_target_properties(pano_test_native_compensation_statistics PROPERTIES
