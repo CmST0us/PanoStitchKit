@@ -364,6 +364,14 @@ if(PANOSTITCHKIT_BUILD_TESTS)
 endif()
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_ab_low_images tests/test_ab_low_images.cpp)
+    target_link_libraries(pano_test_ab_low_images PRIVATE Pano::RecipeStudio1211)
+    set_target_properties(pano_test_ab_low_images PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.studio1211.ab_low_images COMMAND pano_test_ab_low_images)
+    set_tests_properties(recipe.studio1211.ab_low_images PROPERTIES
+        TIMEOUT 120 LABELS "modules;recipes")
+
     add_executable(pano_test_flow_warp_coordinates tests/test_flow_warp_coordinates.cpp)
     target_link_libraries(pano_test_flow_warp_coordinates PRIVATE Pano::RecipeStudio1211)
     set_target_properties(pano_test_flow_warp_coordinates PROPERTIES

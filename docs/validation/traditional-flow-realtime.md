@@ -295,6 +295,50 @@ All 500 decoded frames of the final long export also match the established
 tests complete without failure (12 platform skips), excluding the same known
 `recipe.highprecision.post_processing` hang.
 
+## Low-image preparation conversion cache
+
+The CPU low-image preparation now borrows the source for its first read-only
+resize instead of allocating and copying both full-resolution seam images.
+Intermediate images and returned images remain owned; caller input is unchanged.
+For the 7680x584 seam pair this avoids 35,880,960 copied image bytes per frame
+(not a reduction in the plan's host-domain transfer count).
+
+The sampler already returns an exact 8.4 fixed-point value, so the complete
+conversion domain is only 4,081 entries. A shared immutable table evaluates the
+original normalization and half-round-to-byte formulas once; subsequent resize
+and Gaussian passes reuse these exact values. Sampling coordinates, 5x5 tap
+order, weights, accumulation, half-rounding points and image sizes are unchanged.
+This is not a lower-precision approximation or a different low-image algorithm.
+
+Alternating 8K/100-frame runs against `920eae3`:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Original preparation A1 | 8.11 | 12.52 |
+| Cached conversions B1 | 5.94 | 5.43 |
+| Cached conversions B2 | 5.28 | 5.39 |
+| Original preparation A2 | 6.21 | 12.50 |
+
+Mean wall time drops from 7.16 to 5.61 seconds (21.6%); mean user CPU time
+drops 56.8%. Desktop load and startup remain variable; the comparison includes
+both runs of each version, not just the best timings.
+
+Consecutive 8K/500-frame runs take **28.84 s** for the original preparation
+(user CPU 62.59 s) and **23.16 s** for cached conversions (user CPU 26.43 s).
+Wall time drops 19.7% and user CPU time drops 57.8%. The output is 10 seconds of
+50 fps video: export/video ratio **2.32**, throughput **21.59 fps**. These runs
+exclude concurrent regression tests and hash decoding; 1:1 is not yet achieved.
+
+A frozen pre-optimization reference independently checks both output low images
+in 120 cases: random/black/white pixels, RGBA/BGRA, padded rows, both scales,
+one-pixel/odd dimensions, either side of half-resolution allocation thresholds,
+and full 7680x584 seams. The test also checks that input storage is unchanged.
+The final 500 decoded frame hashes all match the established
+`metal-compact-8k500` reference. FFprobe confirms 7680x3840, 500 frames and
+10.000000 seconds. All 115 selected regression tests complete without failure
+(12 platform skips); the known `recipe.highprecision.post_processing` hang
+remains excluded.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.

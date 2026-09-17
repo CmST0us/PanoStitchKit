@@ -169,6 +169,29 @@ float normalizeUnorm8Fixed4(float byte_value) noexcept {
     return numerator / kNormalizedDenominator;
 }
 
+// sampleLinear produces exactly N/16, N in [0, 4080]. Cache the original
+// conversion for that complete domain, including the half round used only by
+// resizeHalf. Construct once before launching row workers, not per pixel.
+struct SampleConversions {
+    std::array<float, 4081> normalized;
+    std::array<std::uint8_t, 4081> halfBytes;
+    SampleConversions() {
+        for (std::size_t i = 0; i < normalized.size(); ++i) {
+            normalized[i] = normalizeUnorm8Fixed4(float(i) / 16.0F);
+            halfBytes[i] = quantizeUnorm8(halfRound(normalized[i]));
+        }
+    }
+};
+
+const SampleConversions& sampleConversions() {
+    static const SampleConversions conversions;
+    return conversions;
+}
+
+std::size_t sampleIndex(float value) noexcept {
+    return static_cast<std::size_t>(value * 16.0F);
+}
+
 std::array<float, 4> sampleLinear(const View& image,
                                   float source_x,
                                   float source_y) noexcept {
@@ -232,6 +255,7 @@ Result<Image> resizeHalf(const View& source,
         return std::move(allocated).error();
     }
     Image output = std::move(allocated).value();
+    const auto& conversions = sampleConversions();
     platforms::host::parallelForRows(height, [&](std::size_t begin, std::size_t end) {
         for (std::size_t y = begin; y < end; ++y) {
             const float texture_y =
@@ -246,8 +270,8 @@ Result<Image> resizeHalf(const View& source,
                 std::uint8_t* destination =
                     output.pixels.data() + y * output.row_stride + x * 4U;
                 for (std::size_t channel = 0; channel < 4U; ++channel) {
-                    destination[channel] = quantizeUnorm8(
-                        halfRound(normalizeUnorm8Fixed4(pixel[channel])));
+                    destination[channel] =
+                        conversions.halfBytes[sampleIndex(pixel[channel])];
                 }
             }
         }
@@ -263,6 +287,7 @@ Result<Image> gaussianResize(const View& source,
         return std::move(allocated).error();
     }
     Image output = std::move(allocated).value();
+    const auto& conversions = sampleConversions();
     const float source_width = static_cast<float>(source.width);
     const float source_height = static_cast<float>(source.height);
     platforms::host::parallelForRows(height, [&](std::size_t begin, std::size_t end) {
@@ -291,9 +316,9 @@ Result<Image> gaussianResize(const View& source,
                             kGaussianKernel[static_cast<std::size_t>(ky + 2)]
                                            [static_cast<std::size_t>(kx + 2)];
                         for (std::size_t channel = 0; channel < 3U; ++channel) {
-                            rgb[channel] =
-                                std::fma(normalizeUnorm8Fixed4(sample[channel]), weight,
-                                         rgb[channel]);
+                            rgb[channel] = std::fma(
+                                conversions.normalized[sampleIndex(sample[channel])],
+                                weight, rgb[channel]);
                         }
                     }
                 }
@@ -305,7 +330,8 @@ Result<Image> gaussianResize(const View& source,
                 for (std::size_t channel = 0; channel < 3U; ++channel) {
                     destination[channel] = quantizeUnorm8(rgb[channel]);
                 }
-                destination[3] = quantizeUnorm8(normalizeUnorm8Fixed4(center[3]));
+                destination[3] = quantizeUnorm8(
+                    conversions.normalized[sampleIndex(center[3])]);
             }
         }
     });
@@ -315,31 +341,31 @@ Result<Image> gaussianResize(const View& source,
 Result<Image> antiAliasingDownsample(const View& source,
                                      std::size_t target_width,
                                      std::size_t target_height) {
-    auto initial = copyImage(source);
-    if (!initial) {
-        return std::move(initial).error();
-    }
-    Image current = std::move(initial).value();
+    // The first resize only reads its input; borrow it until an intermediate
+    // exists instead of allocating and copying a full-resolution seam.
+    Image current;
+    View currentView = source;
 
     // prepareDownsampleBuffers 在 H/2 >= 4*targetH 时至少创建一个二分层；
     // 之后只要当前层仍大于四倍目标高度，就继续二分。
-    const std::size_t half_height = current.height / 2U;
+    const std::size_t half_height = currentView.height / 2U;
     if (half_height >= target_height * 4U) {
         do {
-            const std::size_t next_width = current.width / 2U;
-            const std::size_t next_height = current.height / 2U;
+            const std::size_t next_width = currentView.width / 2U;
+            const std::size_t next_height = currentView.height / 2U;
             if (next_width == 0U || next_height == 0U) {
                 return makeError(domain::contracts, ErrorCode::unsupported,
                     "PISFlowAB 二分预处理产生了空纹理");
             }
-            auto next = resizeHalf(current.view(), next_width, next_height);
+            auto next = resizeHalf(currentView, next_width, next_height);
             if (!next) {
                 return std::move(next).error();
             }
             current = std::move(next).value();
-        } while (current.height > target_height * 4U);
+            currentView = current.view();
+        } while (currentView.height > target_height * 4U);
     }
-    return gaussianResize(current.view(), target_width, target_height);
+    return gaussianResize(currentView, target_width, target_height);
 }
 
 Status validateInputs(const View& upper,
