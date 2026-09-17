@@ -75,8 +75,9 @@ struct FlowSeamKernelParameters {
 class TraditionalHostCompute : public ComputeProviding {
 public:
     TraditionalHostCompute(std::shared_ptr<ResourceAccess> access,
-                           ResourceDomainID domain)
-        : access_(std::move(access)), domain_(domain) {}
+                           ResourceDomainID domain,
+                           std::shared_ptr<studio1211::FlowSeamBlending> blend = {})
+        : access_(std::move(access)), domain_(domain), blend_(std::move(blend)) {}
 
     bool supports(const ComputeRequest& request) const override;
     // 见上：这个实现有跨帧状态。注册表据此拒绝把它当共享实例注册。
@@ -95,6 +96,7 @@ private:
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;
     studio1211::PisTemporalState temporal_;
+    std::shared_ptr<studio1211::FlowSeamBlending> blend_;
     std::size_t dispatches_ = 0;
 };
 

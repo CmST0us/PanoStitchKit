@@ -39,6 +39,29 @@
 
 namespace pano::recipes::studio1211 {
 
+// Optional image accelerator. Inputs/outputs remain host-addressable here;
+// implementations must finish device work before returning an owning image.
+struct FlowSeamComposition {
+    platforms::host::ImageBuffer seam;
+    platforms::host::WarpedMaskBoundaries boundaries;
+};
+
+class FlowSeamBlending {
+public:
+    virtual ~FlowSeamBlending() = default;
+    virtual Result<platforms::host::ImageBuffer> multiband(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const platforms::host::WarpedMaskBoundaries& boundaries,
+        std::int32_t bandStep) = 0;
+    // Same order as the host reference: optional exposure compensation, dynamic
+    // alpha coverage scan, then multibandLowHigh with unit scalar blend gains.
+    // Inputs must not be modified; gains are borrowed only for this call.
+    virtual Result<FlowSeamComposition> compose(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const ExposureGainField* gains, float coverageThreshold,
+        std::int32_t bandStep) = 0;
+};
+
 struct FlowStitchOptions {
     PisFlowOptions flow;
 
@@ -67,6 +90,7 @@ struct FlowStitchOptions {
     // AI 颜色那条路由仍把自己当作"已补偿"并用 0.99 重扫边界，但它跳过普通的
     // 曝光补偿。只供上层分派表达这条已恢复的分支；底层调用方保持 false。
     bool compensatedCoverageWithoutExposureGains = false;
+    FlowSeamBlending* acceleratedBlend = nullptr;
 };
 
 struct FlowSeamStitchResult {

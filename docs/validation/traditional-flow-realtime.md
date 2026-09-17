@@ -73,12 +73,66 @@ Validation: Release build and 110 selected regression tests completed without
 failure (12 platform-dependent skips). The previously hanging, unrelated
 `recipe.highprecision.post_processing` test was excluded explicitly.
 
+## Metal seam composition follow-up
+
+The next implementation keeps the PIS solver and gain-field solver unchanged,
+but runs exposure application, dynamic coverage scanning, both 25-tap Gaussian
+passes and low/high blending in one Metal command buffer. It uses reusable
+buffers, an exact 256-entry binary32 UNorm8 normalization table and 8-bit
+Gaussian intermediates (the reference already quantizes at this boundary).
+It does not reduce flow resolution, iterations, or multiband quality.
+
+Same machine, source, Release build, and 100-frame/2-second export:
+
+| Configuration | Wall seconds | Frames/s | Export time / video time |
+| --- | ---: | ---: | ---: |
+| This round's baseline, 8K (`3d9f1f6`, sampled) | 23.74 | 4.21 | 11.87 |
+| Metal multiband alone, before precise-division removal | 25.34 | 3.95 | 12.67 |
+| Fused Metal composition + normalization lookup, 8K | 10.97 | 9.12 | 5.49 |
+| Plus compact Gaussian buffers, 8K | 10.76 | 9.29 | 5.38 |
+| Same compact implementation, 4K | 10.56 | 9.47 | 5.28 |
+
+These are individual end-to-end runs including startup. The baseline was sampled
+for five seconds; the optimized runs above were not sampled. Relative to the
+previous unsampled 8K measurement (21.85 s), the final run is 2.03x faster; relative
+to this round's sampled baseline it is 2.21x faster. A multiband-only GPU port was
+slower and was not accepted as the final implementation.
+
+A longer 8K run of **500 frames / 10 seconds** took **47.85 seconds**
+(10.45 fps, export/video ratio **4.79**). It includes startup and finalization,
+but amortizes them across five times as many frames. This is a throughput check,
+not a directly paired 500-frame before/after benchmark.
+
+Validation against the current CPU reference:
+
+- 36 exact multiband comparisons: RGBA/BGRA, padded input rows, six sizes from
+  1x1 through 7680x584, three band steps, invalid/degenerate coverage intervals.
+- 160 fused composition comparisons: arbitrary per-column exposure gains,
+  optional per-row alpha curves, device alpha gating and four coverage thresholds.
+  Seam bytes and both boundary arrays match exactly.
+- Three changing frames with independent temporal states; eight routing cases
+  covering compensation on/off, static/dynamic coverage, and non-unit scalar
+  gains (which retain the CPU path). Exact seam/boundary comparisons.
+- All 100 decoded 8K frame hashes match the baseline export (`next-baseline-100`
+  versus `metal-compact-100`). This validates this optimization, not native DJI
+  equivalence; the earlier Cylinder caveat still applies.
+- 111 selected regression tests completed without failure, with 12 platform
+  skips; the same previously hanging `recipe.highprecision.post_processing`
+  test remains explicitly excluded.
+
+The ordinary assembly enables this helper when Metal initializes successfully;
+otherwise it retains CPU composition. The helper serializes its reusable device
+buffers, returns owning images and does not own cross-frame solver state. The
+public host-only recipe remains usable without this optional Metal target.
+
 ## Remaining work toward 1:1
 
-The seam kernel is still a host provider. Its full-resolution warp, exposure,
-and multiband passes still traverse host image buffers; PanoRect seams must be
-read back and the composed seam uploaded. Reaching 20 ms/frame will require
-moving those image passes to Metal, keeping full-resolution seam pixels on the
-GPU, and transferring only the small flow grid and compensation statistics
-needed by host solvers. Reprofile after each step, and validate numerical
-behavior before accepting speed gains. These changes do not claim 1:1 export.
+The seam stage is still a host provider with a hybrid Metal composition helper.
+Full-resolution warp and exposure statistics remain on CPU; PanoRect seams must
+still be read back and the composed seam uploaded. The plan reports 53,821,440
+host-mediated bytes/frame, plus the helper has its own explicit host staging
+copies. This is not a GPU-resident flow provider or zero-copy pipeline.
+Reaching 20 ms/frame will require profiling the remaining image passes, moving
+more of them to Metal, and keeping full-resolution seam pixels on the GPU while
+transferring only the small flow grid/statistics needed by host solvers. These
+changes do not claim 1:1 export.

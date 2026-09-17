@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "pano/recipes/traditional/compute.hpp"
+#include "pano/recipes/traditional/metal_blend.hpp"
 
 namespace pano::assembly {
 namespace {
@@ -46,9 +47,21 @@ Status registerTraditional(Machine& machine) {
         return makeError(domain::platform, ErrorCode::notReady,
                          "这台机器还没有主机访问器");
     }
-    const auto factory = [access]() -> std::shared_ptr<ComputeProviding> {
+    std::shared_ptr<oq::FlowSeamBlending> blend;
+    if (machine.gpu() && machine.gpu()->usingMetal) {
+        auto accelerated = traditional::makeMetalFlowSeamBlending();
+        if (accelerated) {
+            blend = std::move(accelerated).value();
+            machine.noteBackend("recipe.traditional.multiband", true,
+                                "Metal compensation/coverage/multiband with host staging");
+        } else {
+            machine.noteBackend("recipe.traditional.multiband", false,
+                                accelerated.error().message());
+        }
+    }
+    const auto factory = [access, blend]() -> std::shared_ptr<ComputeProviding> {
         return std::make_shared<traditional::TraditionalHostCompute>(
-            access, domains::host);
+            access, domains::host, blend);
     };
     if (Status added = machine.registry().addPerSession<ComputeProviding>(
             kTraditionalHostFlow, machine.hostDevice(), factory);

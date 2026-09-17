@@ -23,7 +23,22 @@ target_compile_features(pano_recipe_traditional PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_traditional PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
+add_library(pano_recipe_traditional_metal STATIC src/metal_blend.cpp)
+add_library(Pano::RecipeTraditionalMetal ALIAS pano_recipe_traditional_metal)
+target_link_libraries(pano_recipe_traditional_metal
+    PUBLIC Pano::RecipeTraditional Pano::ProviderMetal)
+target_compile_features(pano_recipe_traditional_metal PUBLIC cxx_std_20)
+set_target_properties(pano_recipe_traditional_metal PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_traditional_metal_blend tests/test_metal_blend.cpp)
+    target_link_libraries(pano_test_traditional_metal_blend PRIVATE Pano::RecipeTraditionalMetal)
+    set_target_properties(pano_test_traditional_metal_blend PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.traditional.metal_blend COMMAND pano_test_traditional_metal_blend)
+    set_tests_properties(recipe.traditional.metal_blend PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
     add_executable(pano_test_traditional_seam tests/test_flow_seam.cpp)
     target_link_libraries(pano_test_traditional_seam
         PRIVATE Pano::RecipeTraditional Pano::Platform Pano::Testing)

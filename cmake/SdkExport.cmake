@@ -38,6 +38,7 @@ set(PANOSTITCHKIT_SDK_TARGETS
     pano_recipe_studio1211:RecipeStudio1211
     pano_recipe_highprecision:RecipeHighPrecision
     pano_recipe_traditional:RecipeTraditional
+    pano_recipe_traditional_metal:RecipeTraditionalMetal
     pano_assembly:Assembly
 )
 # 平台相关的那些按探测结果追加：装一个在这台机器上根本没编出来的 target 会让

@@ -69,6 +69,24 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         computedGains = std::move(calculated).value();
         activeGains = &computedGains;
     }
+    const bool accelerateBlend = options.acceleratedBlend &&
+        options.blend.mode == BlendMode::multibandLowHigh &&
+        options.blend.masterGain == 1.0 && options.blend.slaveGain == 1.0;
+    if (accelerateBlend && options.updateDynamicBoundaries) {
+        const float threshold =
+            activeGains == nullptr && !options.compensatedCoverageWithoutExposureGains
+                ? 0.5F : 0.99F;
+        auto composed = options.acceleratedBlend->compose(
+            fusionViews.upper.span(), fusionViews.lower.span(), activeGains,
+            threshold, options.blend.multibandStep);
+        if (!composed) return std::move(composed).error();
+        FlowSeamStitchResult result;
+        result.seam = std::move(composed.value().seam);
+        result.boundaries = std::move(composed.value().boundaries);
+        result.flow = std::move(flow).value();
+        result.sunGlareGamma = std::move(sunGlareResult.gamma);
+        return result;
+    }
     if (activeGains != nullptr) {
         auto compensated = applyExposureCompensation(
             fusionViews.upper.span(), fusionViews.lower.span(), *activeGains);
@@ -93,9 +111,12 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         boundaries = *staticBoundaries;
     }
 
-    auto seam = blendWarpedByMode(fusionViews.upper.span(),
-                                  fusionViews.lower.span(), boundaries,
-                                  options.blend);
+    auto seam = accelerateBlend
+        ? options.acceleratedBlend->multiband(fusionViews.upper.span(),
+                                            fusionViews.lower.span(), boundaries,
+                                            options.blend.multibandStep)
+        : blendWarpedByMode(fusionViews.upper.span(), fusionViews.lower.span(),
+                            boundaries, options.blend);
     if (!seam) return std::move(seam).error();
 
     FlowSeamStitchResult result;

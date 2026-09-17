@@ -1,0 +1,207 @@
+#include "pano/recipes/traditional/metal_blend.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+using namespace pano;
+namespace s = pano::recipes::studio1211;
+namespace h = pano::platforms::host;
+
+int main() {
+#if !defined(__APPLE__)
+    return 77;
+#endif
+    auto gpu = pano::recipes::traditional::makeMetalFlowSeamBlending();
+    if (!gpu) {
+        std::printf("%s\n", gpu.error().message().c_str());
+        return 1;
+    }
+    std::uint32_t random = 17;
+    int failures = 0;
+    for (auto size : {std::pair{1U, 1U},
+                      {7U, 3U},
+                      {33U, 17U},
+                      {256U, 64U},
+                      {1537U, 117U},
+                      {7680U, 584U}}) {
+        for (auto order : {ChannelOrder::rgba, ChannelOrder::bgra}) {
+            ImageDescriptor d;
+            d.width = size.first;
+            d.height = size.second;
+            d.channels = order;
+            d.sample = SampleType::unorm8;
+            d.bitsPerSample = 8;
+            d.hasAlpha = true;
+            // Padded input rows also verify upload stride handling.
+            const std::size_t stride = d.width * 4 + 12;
+            std::vector<std::uint8_t> a(stride * d.height), b(a.size());
+            for (auto* v : {&a, &b})
+                for (auto& byte : *v) {
+                    random = random * 1664525U + 1013904223U;
+                    byte = static_cast<std::uint8_t>(random >> 24);
+                }
+            h::ImageSpan upper{a.data(), stride, d}, lower{b.data(), stride, d};
+            h::WarpedMaskBoundaries bounds;
+            for (unsigned x = 0; x < d.width; ++x) {
+                bounds.firstImageLastValidRow.push_back(int(x % (d.height + 2)) - 1);
+                bounds.secondImageFirstValidRow.push_back(
+                    int((x * 7) % (d.height + 2)) - 1);
+            }
+            for (int step : {1, 2, 7}) {
+                s::BlendOptions options;
+                options.mode = s::BlendMode::multibandLowHigh;
+                options.multibandStep = step;
+                auto cpu = s::blendWarpedByMode(upper, lower, bounds, options);
+                auto metal = gpu.value()->multiband(upper, lower, bounds, step);
+                if (!cpu || !metal) {
+                    std::printf("blend failed %s\n",
+                                !cpu ? cpu.error().message().c_str()
+                                     : metal.error().message().c_str());
+                    return 1;
+                }
+                std::size_t different = 0;
+                int maximum = 0;
+                for (std::size_t i = 0; i < cpu.value().pixels.size(); ++i) {
+                    const int error = std::abs(int(cpu.value().pixels[i]) -
+                                               int(metal.value().pixels[i]));
+                    if (error)
+                        ++different;
+                    maximum = std::max(maximum, error);
+                }
+                std::printf("%ux%u %s step=%d: differing=%zu max=%d\n", d.width,
+                            d.height, order == ChannelOrder::rgba ? "RGBA" : "BGRA",
+                            step, different, maximum);
+                if (different)
+                    ++failures;
+            }
+            if (d.width > 1537)
+                continue;
+            // Exercise the fused path against its three independent CPU stages.
+            // Include half-rounding, arbitrary gains/curves, alpha gates and BGRA.
+            for (int device : {0, 1})
+                for (bool curves : {false, true}) {
+                    s::ExposureGainField gains;
+                    gains.device_type = device;
+                    for (unsigned x = 0; x < d.width; ++x) {
+                        gains.upper.push_back({0.5F + float(x % 17) * 0.091F,
+                                               0.8F + float(x % 11) * 0.037F,
+                                               1.2F - float(x % 13) * 0.031F, 0.5F});
+                        gains.lower.push_back({1.4F - float(x % 19) * 0.047F,
+                                               1.1F - float(x % 7) * 0.041F,
+                                               0.7F + float(x % 9) * 0.067F, 0.5F});
+                    }
+                    if (curves)
+                        for (unsigned y = 0; y < d.height; ++y) {
+                            gains.upper_vertical_alpha.push_back(float(y % 23) *
+                                                                 0.0437F);
+                            gains.lower_vertical_alpha.push_back(float(y % 29) *
+                                                                 0.0341F);
+                        }
+                    auto compensated =
+                        s::applyExposureCompensation(upper, lower, gains);
+                    if (!compensated)
+                        return 1;
+                    for (float threshold : {0.0F, 0.5F, 0.99F, 1.0F}) {
+                        auto limits = s::updateWarpedMaskBoundaries(
+                            compensated.value().upper.span(),
+                            compensated.value().lower.span(), threshold);
+                        if (!limits)
+                            return 1;
+                        s::BlendOptions options;
+                        options.mode = s::BlendMode::multibandLowHigh;
+                        auto cpu = s::blendWarpedByMode(
+                            compensated.value().upper.span(),
+                            compensated.value().lower.span(), limits.value(), options);
+                        auto metal = gpu.value()->compose(
+                            upper, lower, &gains, threshold, options.multibandStep);
+                        if (!cpu || !metal)
+                            return 1;
+                        if (cpu.value().pixels != metal.value().seam.pixels ||
+                            limits.value().firstImageLastValidRow !=
+                                metal.value().boundaries.firstImageLastValidRow ||
+                            limits.value().secondImageFirstValidRow !=
+                                metal.value().boundaries.secondImageFirstValidRow) {
+                            std::printf(
+                                "compose differs: %ux%u order=%d device=%d curves=%d "
+                                "threshold=%g\n",
+                                d.width, d.height, int(order), device, int(curves),
+                                double(threshold));
+                            ++failures;
+                        }
+                    }
+                }
+        }
+    }
+    // Integrated temporal chain, including exposure compensation and borders.
+    ImageDescriptor d;
+    d.width = 256;
+    d.height = 64;
+    d.channels = ChannelOrder::rgba;
+    d.sample = SampleType::unorm8;
+    d.bitsPerSample = 8;
+    d.hasAlpha = true;
+    auto a = h::ImageBuffer::allocate(d), b = h::ImageBuffer::allocate(d);
+    if (!a || !b)
+        return 1;
+    s::PisTemporalState cpuState, gpuState;
+    for (unsigned frame = 0; frame < 3; ++frame) {
+        for (unsigned y = 0; y < d.height; ++y)
+            for (unsigned x = 0; x < d.width; ++x) {
+                auto i = (y * d.width + x) * 4;
+                for (unsigned c = 0; c < 3; ++c) {
+                    a.value().pixels[i + c] =
+                        std::uint8_t(x * 7 + y * 13 + c * 19 + frame * 3);
+                    b.value().pixels[i + c] =
+                        std::uint8_t((x + 3) * 7 + y * 13 + c * 19 + frame * 3);
+                }
+                a.value().pixels[i + 3] = y > 59 ? 0 : 255;
+                b.value().pixels[i + 3] = y < 4 ? 0 : 255;
+            }
+        s::FlowStitchOptions options;
+        options.compensate = true;
+        options.temporalState = &cpuState;
+        auto cpu = s::stitchFlowSeams(a.value().span(), b.value().span(), options);
+        options.temporalState = &gpuState;
+        options.acceleratedBlend = gpu.value().get();
+        auto metal = s::stitchFlowSeams(a.value().span(), b.value().span(), options);
+        if (!cpu || !metal)
+            return 1;
+        if (cpu.value().seam.pixels != metal.value().seam.pixels) {
+            std::printf("Integrated frame %u differs\n", frame);
+            ++failures;
+        }
+    }
+    h::WarpedMaskBoundaries missing;
+    for (bool compensate : {false, true})
+        for (bool dynamic : {false, true})
+            for (bool scalarGain : {false, true}) {
+                s::FlowStitchOptions options;
+                options.compensate = compensate;
+                options.updateDynamicBoundaries = dynamic;
+                if (scalarGain)
+                    options.blend.masterGain = 1.1;
+                h::WarpedMaskBoundaries bounds;
+                bounds.firstImageLastValidRow.assign(d.width, 59);
+                bounds.secondImageFirstValidRow.assign(d.width, 4);
+                auto cpu = s::stitchFlowSeams(a.value().span(), b.value().span(),
+                                              options, &bounds);
+                options.acceleratedBlend = gpu.value().get();
+                auto metal = s::stitchFlowSeams(a.value().span(), b.value().span(),
+                                                options, &bounds);
+                if (!cpu || !metal)
+                    return 1;
+                if (cpu.value().seam.pixels != metal.value().seam.pixels ||
+                    cpu.value().boundaries.firstImageLastValidRow !=
+                        metal.value().boundaries.firstImageLastValidRow ||
+                    cpu.value().boundaries.secondImageFirstValidRow !=
+                        metal.value().boundaries.secondImageFirstValidRow) {
+                    std::printf("Routing differs compensate=%d dynamic=%d scalar=%d\n",
+                                int(compensate), int(dynamic), int(scalarGain));
+                    ++failures;
+                }
+            }
+    if (gpu.value()->multiband(a.value().span(), b.value().span(), missing, 2))
+        ++failures;
+    return failures ? 1 : 0;
+}

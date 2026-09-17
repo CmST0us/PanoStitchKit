@@ -204,6 +204,7 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
 
     studio1211::FlowStitchOptions options;
     options.flow.materializeDiagnosticFields = false;
+    options.acceleratedBlend = blend_.get();
     options.blend.mode = static_cast<BlendMode>(params.blendMode);
     options.blend.multibandStep = params.multibandStep;
     options.enableSunGlare = params.enableSunGlare != 0U;
