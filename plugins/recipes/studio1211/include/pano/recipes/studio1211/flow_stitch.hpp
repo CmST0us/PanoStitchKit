@@ -49,6 +49,11 @@ struct FlowSeamComposition {
 class FlowSeamBlending {
 public:
     virtual ~FlowSeamBlending() = default;
+    virtual Result<FlowWarpedPair> warp(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const BidirectionalFlow& flow) {
+        return warpFlowAlignedPair(upper, lower, flow);
+    }
     virtual ExposureStatisticsComputing* exposureStatisticsComputer() noexcept {
         return nullptr;
     }

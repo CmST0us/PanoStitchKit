@@ -32,6 +32,16 @@ set_target_properties(pano_recipe_traditional_metal PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_traditional_metal_warp
+        ../studio1211/tests/test_flow_warp_coordinates.cpp)
+    target_compile_definitions(pano_test_traditional_metal_warp PRIVATE PANO_TEST_METAL_WARP=1)
+    target_link_libraries(pano_test_traditional_metal_warp PRIVATE Pano::RecipeTraditionalMetal)
+    set_target_properties(pano_test_traditional_metal_warp PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.traditional.metal_warp COMMAND pano_test_traditional_metal_warp)
+    set_tests_properties(recipe.traditional.metal_warp PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
+
     add_executable(pano_test_traditional_metal_blend tests/test_metal_blend.cpp)
     target_link_libraries(pano_test_traditional_metal_blend PRIVATE Pano::RecipeTraditionalMetal)
     set_target_properties(pano_test_traditional_metal_blend PROPERTIES

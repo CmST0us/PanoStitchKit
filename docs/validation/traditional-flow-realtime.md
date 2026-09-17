@@ -253,15 +253,58 @@ from the established `metal-compact-8k500` baseline. All 113 selected regression
 tests completed without failure (12 platform skips); the same pre-existing
 `recipe.highprecision.post_processing` hang remains explicitly excluded.
 
+## Metal full-resolution warp
+
+The ordinary helper now warps both seam images on Metal using the existing
+non-AI flow grid. Grid interpolation, image sampling, single horizontal wrap,
+vertical rejection and byte rounding retain the host reference behavior.
+Normalized axes are computed on CPU to retain its division results; explicit
+shader FMA order matches the current macOS Release host implementation. Direct
+testing caught and corrected a one-byte difference caused by contracting the
+wrong multiply/add pair in the output coordinates. RGB, unsupported requests,
+non-finite grids and extreme finite displacement values retain the CPU fallback.
+The optional helper's default warp method remains the original CPU implementation.
+
+Alternating 8K/100-frame runs against `84c4e8d` behavior:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| CPU warp A1 | 8.56 | 19.99 |
+| Metal warp B1 | 7.43 | 12.59 |
+| Metal warp B2 | 6.16 | 12.57 |
+| CPU warp A2 | 7.31 | 20.04 |
+
+Mean wall time drops from 7.935 to 6.795 seconds (14.4%); mean user CPU time
+drops 37.1%. Desktop load varies; these are paired measurements, not a controlled
+comparison with earlier historical timings.
+
+The final consecutive 8K/500-frame comparison takes **33.93 s** with CPU warp
+(user CPU 100.02 s) and **29.55 s** with Metal warp (user CPU 62.48 s). For this
+10-second 50 fps clip, wall time drops 12.9%, user CPU time drops 37.5%, and the
+export/video ratio is **2.96** (16.92 fps). This is still short of 1:1. Neither
+tests nor frame-hash decoding ran concurrently with these timed exports.
+
+The dedicated Metal test repeats all 135 scalar-reference warp cases, including
+RGB fallback, padded image/flow rows, odd sizes, three grids and three scale
+pairs. Non-finite and extreme finite values also check fallback behavior.
+The seam helper test adds 12 direct CPU/Metal warp comparisons through 7680x584
+in RGBA/BGRA. All 100 decoded B1 frames match the established reference export.
+All 500 decoded frames of the final long export also match the established
+`metal-compact-8k500` reference byte-for-byte by frame hash. FFprobe confirms
+7680x3840, 500 frames and 10.000000 seconds. The final 114 selected regression
+tests complete without failure (12 platform skips), excluding the same known
+`recipe.highprecision.post_processing` hang.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.
-Full-resolution warp, low-image preparation and the flow solver remain on CPU;
+Low-image preparation and the non-AI flow solver remain on CPU;
 PanoRect seams must still be read back and the composed seam uploaded. The plan
 reports 53,821,440 host-mediated bytes/frame, plus the helper has its own explicit
-host staging copies for each statistics/composition pass. Statistics now run on
-Metal, but their host-facing interface still copies input images and returns
-host masks/column records. This is not a GPU-resident or zero-copy flow pipeline.
+host staging copies for each warp/statistics/composition pass. Warp and statistics
+now run on Metal, but their host-facing interfaces still copy input images and
+return owning host images/masks/column records. Warped images are uploaded again
+for statistics. This is not a GPU-resident or zero-copy flow pipeline.
 Reaching 20 ms/frame will require profiling the remaining image passes, moving
 more of them to Metal, and keeping full-resolution seam pixels on the GPU while
 transferring only the small flow grid/statistics needed by host solvers. These

@@ -1,4 +1,7 @@
 #include "pano/recipes/studio1211/optical_flow.hpp"
+#if defined(PANO_TEST_METAL_WARP) && defined(__APPLE__)
+#include "pano/recipes/traditional/metal_blend.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -25,6 +28,14 @@ float bilinear(float x, float y, std::size_t width, std::size_t height, Read rea
 }
 
 int main() {
+#if defined(PANO_TEST_METAL_WARP) && !defined(__APPLE__)
+    return 77;
+#endif
+#if defined(PANO_TEST_METAL_WARP) && defined(__APPLE__)
+    auto gpu = pano::recipes::traditional::makeMetalFlowSeamBlending();
+    if (!gpu)
+        return 1;
+#endif
     std::uint32_t random = 37;
     unsigned cases = 0;
     for (auto size :
@@ -61,6 +72,39 @@ int main() {
                         s::warpFlowAlignedPair(upper, lower, field.span(), scales);
                     if (!actual)
                         return 1;
+#if defined(PANO_TEST_METAL_WARP) && defined(__APPLE__)
+                    s::BidirectionalFlow product;
+                    product.alignmentGrid = field;
+                    product.computationWidth = field.width;
+                    product.computationHeight = field.height;
+                    product.flowScaleW = scales.scaleFactorW;
+                    product.flowScaleH = scales.scaleFactorH;
+                    auto metal = gpu.value()->warp(upper, lower, product);
+                    if (!metal)
+                        return 1;
+                    if (metal.value().upper.pixels != actual.value().upper.pixels ||
+                        metal.value().lower.pixels != actual.value().lower.pixels) {
+                        std::printf(
+                            "Metal warp mismatch %ux%u grid=%ux%u scales=%g,%g\n",
+                            d.width, d.height, grid.first, grid.second,
+                            double(scales.scaleFactorW), double(scales.scaleFactorH));
+                        for (unsigned eye = 0; eye < 2; ++eye) {
+                            const auto& c = eye ? actual.value().lower.pixels
+                                                : actual.value().upper.pixels;
+                            const auto& m = eye ? metal.value().lower.pixels
+                                                : metal.value().upper.pixels;
+                            for (std::size_t i = 0; i < c.size(); ++i)
+                                if (c[i] != m[i]) {
+                                    std::printf("eye=%u x=%zu y=%zu channel=%zu cpu=%u "
+                                                "gpu=%u\n",
+                                                eye, (i / 4) % d.width, i / 4 / d.width,
+                                                i % 4, c[i], m[i]);
+                                    break;
+                                }
+                        }
+                        return 1;
+                    }
+#endif
                     for (unsigned y = 0; y < d.height; ++y)
                         for (unsigned x = 0; x < d.width; ++x) {
                             const float w = float(d.width), ht = float(d.height);
@@ -122,6 +166,30 @@ int main() {
                           std::numeric_limits<float>::quiet_NaN());
                 if (s::warpFlowAlignedPair(upper, lower, field.span()))
                     return 1;
+#if defined(PANO_TEST_METAL_WARP) && defined(__APPLE__)
+                s::BidirectionalFlow invalid;
+                invalid.alignmentGrid = field;
+                invalid.computationWidth = field.width;
+                invalid.computationHeight = field.height;
+                invalid.flowScaleW = invalid.flowScaleH = 1.0F;
+                if (gpu.value()->warp(upper, lower, invalid))
+                    return 1;
+                // Extreme finite samples must retain the host overflow/validation
+                // behavior instead of silently producing undefined GPU indices.
+                std::fill(invalid.alignmentGrid.values.begin(),
+                          invalid.alignmentGrid.values.end(),
+                          std::numeric_limits<float>::max());
+                invalid.flowScaleW = invalid.flowScaleH = 13.0F;
+                auto hostExtreme = s::warpFlowAlignedPair(upper, lower, invalid);
+                auto metalExtreme = gpu.value()->warp(upper, lower, invalid);
+                if (bool(hostExtreme) != bool(metalExtreme))
+                    return 1;
+                if (hostExtreme && (hostExtreme.value().upper.pixels !=
+                                        metalExtreme.value().upper.pixels ||
+                                    hostExtreme.value().lower.pixels !=
+                                        metalExtreme.value().lower.pixels))
+                    return 1;
+#endif
             }
         }
     std::printf("Scalar-reference warp cases: %u\n", cases);

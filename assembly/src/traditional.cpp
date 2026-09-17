@@ -53,7 +53,7 @@ Status registerTraditional(Machine& machine) {
         if (accelerated) {
             blend = std::move(accelerated).value();
             machine.noteBackend("recipe.traditional.multiband", true,
-                                "Metal exposure statistics/compensation/coverage/multiband with host staging");
+                                "Metal warp/exposure statistics/compensation/coverage/multiband with host staging");
         } else {
             machine.noteBackend("recipe.traditional.multiband", false,
                                 accelerated.error().message());

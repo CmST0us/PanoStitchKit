@@ -4,7 +4,7 @@
 #include <memory>
 
 namespace pano::recipes::traditional {
-// A synchronized reusable Metal accelerator for ordinary (non-AI) histogram
+// A synchronized reusable Metal accelerator for ordinary (non-AI) warp, histogram
 // preprocessing, column statistics, exposure application, coverage and multiband.
 // CPU input/output staging is explicit; this is not a native Metal flow
 // provider.

@@ -171,6 +171,25 @@ int main() {
                     byte = static_cast<std::uint8_t>(random >> 24);
                 }
             h::ImageSpan upper{a.data(), stride, d}, lower{b.data(), stride, d};
+            s::BidirectionalFlow product;
+            product.computationWidth = product.alignmentGrid.width = 11;
+            product.computationHeight = product.alignmentGrid.height = 5;
+            product.alignmentGrid.rowStride = 26;
+            product.alignmentGrid.values.resize(26 * 5);
+            for (auto& value : product.alignmentGrid.values) {
+                random = random * 1664525U + 1013904223U;
+                value = float(int(random % 2001) - 1000) / 317.0F;
+            }
+            product.flowScaleW = 7;
+            product.flowScaleH = 9;
+            auto hostWarp = s::warpFlowAlignedPair(upper, lower, product);
+            auto metalWarp = gpu.value()->warp(upper, lower, product);
+            if (!hostWarp || !metalWarp ||
+                hostWarp.value().upper.pixels != metalWarp.value().upper.pixels ||
+                hostWarp.value().lower.pixels != metalWarp.value().lower.pixels) {
+                std::printf("Full-size warp differs %ux%u\n", d.width, d.height);
+                return 1;
+            }
             h::WarpedMaskBoundaries bounds;
             for (unsigned x = 0; x < d.width; ++x) {
                 bounds.firstImageLastValidRow.push_back(int(x % (d.height + 2)) - 1);

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 namespace pano::recipes::traditional {
@@ -22,7 +23,43 @@ constexpr const char* source = R"MSL(
 using namespace metal;
 #pragma clang fp contract(off)
 struct Params { uint w, h; int step; uint red, eye; int deviceType;
- float threshold, validDifference, maskedDifference; };
+ float threshold, validDifference, maskedDifference;
+ uint gridW,gridH;float scaleW,scaleH; };
+float4 pisWarpSample(device const uchar4* image, uint w,uint h,float x,float y) {
+ float2 p=clamp(float2(x,y)-0.5f,float2(0),float2(w-1,h-1));
+ uint2 a=uint2(floor(p)),b=min(a+1,uint2(w-1,h-1));float2 f=p-float2(a);
+ float4 tl=float4(image[a.y*w+a.x]),tr=float4(image[a.y*w+b.x]);
+ float4 bl=float4(image[b.y*w+a.x]),br=float4(image[b.y*w+b.x]);
+ float4 top=fma(tr-tl,f.x,tl),bottom=fma(br-bl,f.x,bl);
+ return fma(bottom-top,f.y,top);
+}
+kernel void pisWarp(constant Params& p [[buffer(0)]],
+ device const uchar4* upper [[buffer(1)]],device const uchar4* lower [[buffer(2)]],
+ device const float2* grid [[buffer(3)]],device const float* axes [[buffer(4)]],
+ device uchar4* outUpper [[buffer(5)]],device uchar4* outLower [[buffer(6)]],
+ uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w || g.y>=p.h)return;
+ float u=axes[g.x],t=axes[p.w+g.y],w=float(p.w),h=float(p.h);
+ float2 pos=clamp(fma(float2(u,t),float2(p.gridW,p.gridH),-0.5f),
+                   float2(0),float2(p.gridW-1,p.gridH-1));
+ uint2 a=uint2(floor(pos)),b=min(a+1,uint2(p.gridW-1,p.gridH-1));
+ float2 f=pos-float2(a);
+ float2 tl=grid[a.y*p.gridW+a.x],tr=grid[a.y*p.gridW+b.x];
+ float2 bl=grid[b.y*p.gridW+a.x],br=grid[b.y*p.gridW+b.x];
+ float2 top=fma(tr-tl,f.x,tl),bottom=fma(br-bl,f.x,bl);
+ float2 flow=fma(bottom-top,f.y,top);
+ float uy=fma(-p.scaleH,flow.y,h)*t;
+ // Match the host compiler's contraction: fuse w*u with the already-rounded
+ // displacement, not displacement*t with an already-rounded w*u.
+ float ux=fma(w,u,(p.scaleH*flow.x)*(-t));
+ float ly=fma(h,t,(p.scaleW*flow.y)*(1.0f-t));
+ float lx=fma(w,u,(p.scaleW*flow.x)*(1.0f-t));
+ if(ux<0)ux+=w;if(ux>=w)ux-=w;
+ if(lx<0)lx+=w;if(lx>=w)lx-=w;
+ uint i=g.y*p.w+g.x;
+ outUpper[i]=uy>=0 && uy<h?uchar4(round(clamp(pisWarpSample(upper,p.w,p.h,ux,uy),0.0f,255.0f))):uchar4(0);
+ outLower[i]=ly>=0 && ly<h?uchar4(round(clamp(pisWarpSample(lower,p.w,p.h,lx,ly),0.0f,255.0f))):uchar4(0);
+}
 float4 pisNormalized(uchar4 value, constant float* table) {
  return float4(table[value.r],table[value.g],table[value.b],table[value.a]);
 }
@@ -233,6 +270,8 @@ struct Params {
     std::int32_t deviceType = 0;
     float threshold = 0.5F;
     float validDifference = 0.22F, maskedDifference = 0.18F;
+    std::uint32_t gridW = 0, gridH = 0;
+    float scaleW = 1, scaleH = 1;
 };
 
 class MetalBlend final : public studio1211::FlowSeamBlending,
@@ -291,12 +330,105 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         for (unsigned i = 0; i < 256; ++i)
             static_cast<float*>(normalization.value().contents)[i] = float(i) / 255.0F;
         for (auto name : {"pisGaussian", "pisBlend", "pisCompensate", "pisBounds",
-                          "pisHistogram", "pisColorStatistics"}) {
+                          "pisHistogram", "pisColorStatistics", "pisWarp"}) {
             auto p = context_.computePipeline(name);
             if (!p)
                 return std::move(p).error();
         }
         return success();
+    }
+
+    Result<studio1211::FlowWarpedPair>
+    warp(h::ImageSpan upper, h::ImageSpan lower,
+         const studio1211::BidirectionalFlow& flow) override {
+        const auto fallback = [&] {
+            return studio1211::warpFlowAlignedPair(upper, lower, flow);
+        };
+        const auto grid = flow.alignmentGrid.span();
+        if (!supported(upper) || !supported(lower) || !grid.validate() ||
+            upper.descriptor.width != lower.descriptor.width ||
+            upper.descriptor.height != lower.descriptor.height ||
+            upper.descriptor.channels != lower.descriptor.channels ||
+            grid.width != flow.computationWidth ||
+            grid.height != flow.computationHeight || grid.width > 16384 ||
+            grid.height > 16384 || !std::isfinite(flow.flowScaleW) ||
+            !std::isfinite(flow.flowScaleH) || flow.flowScaleW <= 0 ||
+            flow.flowScaleH <= 0)
+            return fallback();
+        // Preserve the host's sampled-nonfinite validation even for extreme
+        // finite values that could overflow interpolation or scaled displacement.
+        const float safeMagnitude = std::numeric_limits<float>::max() / 16.0F /
+                                    std::max({1.0F, flow.flowScaleW, flow.flowScaleH});
+        for (std::size_t y = 0; y < grid.height; ++y)
+            for (std::size_t x = 0; x < grid.width * 2; ++x)
+                if (!std::isfinite(grid.row(y)[x]) ||
+                    std::fabs(grid.row(y)[x]) > safeMagnitude)
+                    return fallback();
+        std::lock_guard lock(mutex_);
+        m::AutoreleasePool pool(context_.runtime());
+        const auto w = upper.descriptor.width, height = upper.descriptor.height;
+        const auto bytes = std::size_t(w) * height * 4;
+        auto a = upload("upper", upper), b = upload("lower", lower);
+        if (!a)
+            return std::move(a).error();
+        if (!b)
+            return std::move(b).error();
+        auto gb =
+            cache_->buffer("warp-grid", grid.width * grid.height * 2 * sizeof(float));
+        auto axes =
+            cache_->buffer("warp-axes", (std::size_t(w) + height) * sizeof(float));
+        auto oa = cache_->buffer("warp-upper", bytes),
+             ob = cache_->buffer("warp-lower", bytes);
+        if (!gb)
+            return std::move(gb).error();
+        if (!axes)
+            return std::move(axes).error();
+        if (!oa)
+            return std::move(oa).error();
+        if (!ob)
+            return std::move(ob).error();
+        for (std::size_t y = 0; y < grid.height; ++y)
+            std::memcpy(static_cast<float*>(gb.value().contents) + y * grid.width * 2,
+                        grid.row(y), grid.width * 2 * sizeof(float));
+        auto* axis = static_cast<float*>(axes.value().contents);
+        for (std::size_t x = 0; x < w; ++x)
+            axis[x] = (float(x) + 0.5F) / float(w);
+        for (std::size_t y = 0; y < height; ++y)
+            axis[w + y] = (float(y) + 0.5F) / float(height);
+        Params p{w, height, 2};
+        p.gridW = grid.width;
+        p.gridH = grid.height;
+        p.scaleW = flow.flowScaleW;
+        p.scaleH = flow.flowScaleH;
+        void* command =
+            context_.runtime().send<void*>(context_.commandQueue(), "commandBuffer");
+        if (!command)
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "Missing warp command buffer");
+        void* buffers[] = {a.value().buffer,    b.value().buffer,  gb.value().buffer,
+                           axes.value().buffer, oa.value().buffer, ob.value().buffer};
+        if (auto st = dispatch(command, "pisWarp", p, buffers); !st)
+            return std::move(st).error();
+        if (auto st = m::commitAndWait(context_.runtime(), command, "PISFlowAB warp");
+            !st)
+            return std::move(st).error();
+        // Match the host warp's fresh image descriptor, not input color/ROI metadata.
+        ImageDescriptor descriptor;
+        descriptor.width = w;
+        descriptor.height = height;
+        descriptor.sample = SampleType::unorm8;
+        descriptor.channels = upper.descriptor.channels;
+        descriptor.hasAlpha = true;
+        auto first = h::ImageBuffer::allocate(descriptor),
+             second = h::ImageBuffer::allocate(descriptor);
+        if (!first)
+            return std::move(first).error();
+        if (!second)
+            return std::move(second).error();
+        std::memcpy(first.value().pixels.data(), oa.value().contents, bytes);
+        std::memcpy(second.value().pixels.data(), ob.value().contents, bytes);
+        return studio1211::FlowWarpedPair{std::move(first).value(),
+                                          std::move(second).value()};
     }
 
     studio1211::ExposureStatisticsComputing*

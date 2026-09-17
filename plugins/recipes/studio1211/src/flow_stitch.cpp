@@ -55,8 +55,11 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         sunGlareResult.upper_low.span(), sunGlareResult.lower_low.span(),
         options.flow, options.temporalState);
     if (!flow) return std::move(flow).error();
-    auto warped = warpFlowAlignedPair(sunGlareResult.upper.span(),
-                                      sunGlareResult.lower.span(), flow.value());
+    auto warped = options.acceleratedBlend
+        ? options.acceleratedBlend->warp(sunGlareResult.upper.span(),
+                                         sunGlareResult.lower.span(), flow.value())
+        : warpFlowAlignedPair(sunGlareResult.upper.span(),
+                              sunGlareResult.lower.span(), flow.value());
     if (!warped) return std::move(warped).error();
 
     FlowWarpedPair fusionViews = std::move(warped).value();
