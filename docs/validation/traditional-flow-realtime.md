@@ -166,6 +166,41 @@ paired long-run comparison under identical background load. All 112 selected
 regression tests completed without failure (12 skips), with the same unrelated
 post-processing test explicitly excluded.
 
+## Warp coordinate reuse
+
+The host warp now computes normalized X coordinates, flow-grid column indices
+and horizontal interpolation fractions once per output column. Grid row indices
+and vertical fractions are computed once per output row. The per-pixel flow and
+image interpolation arithmetic, one-wrap behavior, vertical rejection and byte
+rounding remain unchanged. No lower-resolution warp or flow approximation is used.
+
+Alternating 8K/100-frame runs against the exposure-optimized `1bf820d` executable:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Exposure-only A1 | 10.53 | 36.66 |
+| Cached coordinates B1 | 9.06 | 33.17 |
+| Cached coordinates B2 | 8.91 | 33.48 |
+| Exposure-only A2 | 9.31 | 36.27 |
+
+Mean wall time drops from 9.92 to 8.985 seconds (9.4%). This is a separate paired
+comparison; do not combine it with earlier measurements as a controlled cumulative
+speedup. The background desktop load is not fixed.
+
+135 independent scalar-reference cases cover RGB/RGBA/BGRA, padded image and
+flow rows, one-pixel and odd image sizes, three flow grids and three scale pairs.
+They match both warped images byte-for-byte, with non-finite sampled flow still
+rejected. All 100 decoded B1 frames also match the pre-exposure-optimization
+Metal-composition baseline.
+
+The final 8K/500-frame export took **43.60 seconds** for **10 seconds of video**
+(11.47 fps, export/video ratio **4.36**, user CPU time 167.31 seconds). As above,
+the long-run measurement is not an alternating controlled baseline comparison.
+All 113 selected regression tests completed without failure (12 platform skips),
+excluding the same pre-existing post-processing hang.
+All 500 decoded frame hashes also match the previous `metal-compact-8k500`
+export, validating the complete 10-second sequence across both CPU optimizations.
+
 ## Remaining work toward 1:1
 
 The seam stage is still a host provider with a hybrid Metal composition helper.

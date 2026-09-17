@@ -1637,25 +1637,25 @@ Flow scaleToInput(const DenseFlow& product_flow,
     return packFlowField(resized);
 }
 
+struct FlowSampleAxis {
+    std::size_t first, second;
+    float fraction;
+};
+
+FlowSampleAxis flowSampleAxis(float normalized, std::size_t extent) {
+    const float source = normalized * static_cast<float>(extent) - 0.5F;
+    const float clamped = std::clamp(source, 0.0F, static_cast<float>(extent - 1));
+    const auto first = static_cast<std::size_t>(std::floor(clamped));
+    return {first, std::min(first + 1, extent - 1),
+            clamped - static_cast<float>(first)};
+}
+
 std::array<float, 2> sampleFlowNormalized(const FlowView& flow,
-                                          float u,
-                                          float v) {
-    const float source_x =
-        u * static_cast<float>(flow.width) - 0.5F;
-    const float source_y =
-        v * static_cast<float>(flow.height) - 0.5F;
-    const float clamped_x = std::clamp(
-        source_x, 0.0F, static_cast<float>(flow.width - 1));
-    const float clamped_y = std::clamp(
-        source_y, 0.0F, static_cast<float>(flow.height - 1));
-    const std::size_t x0 = static_cast<std::size_t>(
-        std::floor(clamped_x));
-    const std::size_t y0 = static_cast<std::size_t>(
-        std::floor(clamped_y));
-    const std::size_t x1 = std::min(x0 + 1, flow.width - 1);
-    const std::size_t y1 = std::min(y0 + 1, flow.height - 1);
-    const float tx = clamped_x - static_cast<float>(x0);
-    const float ty = clamped_y - static_cast<float>(y0);
+                                        const FlowSampleAxis& horizontal,
+                                        const FlowSampleAxis& vertical) {
+    const auto x0 = horizontal.first, x1 = horizontal.second;
+    const auto y0 = vertical.first, y1 = vertical.second;
+    const float tx = horizontal.fraction, ty = vertical.fraction;
     std::array<float, 2> output{};
     for (std::size_t channel = 0; channel < 2; ++channel) {
         const float top_left =
@@ -2034,15 +2034,29 @@ Result<WarpedPairInternal> warpFlowAlignedPairFromViews(
     const float width = static_cast<float>(upper.width);
     const float height = static_cast<float>(upper.height);
 
+    // Normalized coordinates and grid neighbors depend on the output column,
+    // not on the current row or flow values. Preserve the original division and
+    // clamp/floor arithmetic, but perform it once per column rather than pixel.
+    struct WarpColumn {
+        float normalized;
+        FlowSampleAxis sample;
+    };
+    std::vector<WarpColumn> columns(upper.width);
+    for (std::size_t x = 0; x < upper.width; ++x) {
+        const float u = (static_cast<float>(x) + 0.5F) / width;
+        columns[x] = {u, flowSampleAxis(u, upper_to_lower.width)};
+    }
+
     std::atomic<bool> invalidFlow{false};
     platforms::host::parallelForRows(upper.height, [&](std::size_t begin,
                                                        std::size_t end) {
         for (std::size_t y = begin; y < end; ++y) {
             const float t = (static_cast<float>(y) + 0.5F) / height;
+            const auto vertical = flowSampleAxis(t, upper_to_lower.height);
             for (std::size_t x = 0; x < upper.width; ++x) {
-                const float u = (static_cast<float>(x) + 0.5F) / width;
+                const float u = columns[x].normalized;
                 const std::array<float, 2> flow =
-                    sampleFlowNormalized(upper_to_lower, u, t);
+                    sampleFlowNormalized(upper_to_lower, columns[x].sample, vertical);
                 if (!std::isfinite(flow[0]) || !std::isfinite(flow[1])) {
                     invalidFlow.store(true, std::memory_order_relaxed);
                     continue;
