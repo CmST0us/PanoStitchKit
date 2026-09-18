@@ -219,15 +219,7 @@ bool supportedColorFormat(ChannelOrder format) noexcept {
            format == ChannelOrder::bgra;
 }
 
-float normalizedChannel(const ImageSpan& image,
-                        std::size_t x,
-                        std::size_t y,
-                        std::size_t channel) noexcept {
-    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, image.descriptor.channels);
-    const std::uint8_t* pixel =
-        image.data + y * image.rowStride + x * channels;
-    const std::size_t physical_channel =
-        platforms::host::channelIndex(image.descriptor.channels, channel);
+const std::array<float, 256>& normalizedByteTable() noexcept {
     // UNorm8 has only 256 possible inputs. Cache the exact existing binary16
     // conversion instead of repeating its software bit conversion per sample.
     static const std::array<float, 256> normalized = [] {
@@ -237,7 +229,17 @@ float normalizedChannel(const ImageSpan& image,
         }
         return values;
     }();
-    return normalized[pixel[physical_channel]];
+    return normalized;
+}
+
+float normalizedChannel(const ImageSpan& image,
+                        std::size_t x,
+                        std::size_t y,
+                        std::size_t channel) noexcept {
+    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, image.descriptor.channels);
+    const std::uint8_t* pixel = image.data + y * image.rowStride + x * channels;
+    return normalizedByteTable()[pixel[platforms::host::channelIndex(
+        image.descriptor.channels, channel)]];
 }
 
 float histogramLuma(const ImageSpan& image,
@@ -552,23 +554,23 @@ std::uint8_t normalizedToByte(float value) noexcept {
     return static_cast<std::uint8_t>(std::lround(scaled));
 }
 
-void compensatePixel(const ImageSpan& source,
-                     std::size_t x,
-                     std::size_t y,
+template <ChannelOrder order>
+void compensatePixel(const std::uint8_t* source,
+                     const std::array<float, 256>& normalized,
                      const ExposureGain& gain,
                      float vertical_alpha,
                      std::int32_t device_type,
                      std::uint8_t* destination) noexcept {
-    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, source.descriptor.channels);
-    const float alpha = imageAlpha(source, x, y);
-    if (floatToHalfBits(alpha) < kAlpha90Half && device_type == 1) {
+    constexpr std::size_t channels = order == ChannelOrder::rgb ? 3 : 4;
+    if (device_type == 1 && channels == 4 &&
+        floatToHalfBits(normalized[source[3]]) < kAlpha90Half) {
         std::fill(destination, destination + channels, std::uint8_t{0});
         return;
     }
 
-    const float red = normalizedChannel(source, x, y, 0);
-    const float green = normalizedChannel(source, x, y, 1);
-    const float blue = normalizedChannel(source, x, y, 2);
+    const float red = normalized[source[platforms::host::channelIndex(order, 0)]];
+    const float green = normalized[source[1]];
+    const float blue = normalized[source[platforms::host::channelIndex(order, 2)]];
     YCrCb100 corrected = rgbToYCrCb100(red, green, blue);
     corrected.y = std::min(gain.y_gain * corrected.y, 100.0F);
     corrected.cr = std::min(gain.cr_gain * corrected.cr, 100.0F);
@@ -582,11 +584,12 @@ void compensatePixel(const ImageSpan& source,
             : (logical_channel == 1 ? green : blue);
         const float mixed = original + vertical_alpha *
             (corrected_rgb[logical_channel] - original);
-        destination[platforms::host::channelIndex(source.descriptor.channels, logical_channel)] =
+        destination[platforms::host::channelIndex(order, logical_channel)] =
             normalizedToByte(roundToHalf(mixed));
     }
     if (channels == 4) {
-        destination[3] = normalizedToByte(alpha);
+        // Every UNorm8 alpha survives byte -> half -> byte unchanged.
+        destination[3] = source[3];
     }
 }
 
@@ -2910,30 +2913,50 @@ Result<CompensatedPair> applyExposureCompensation(const ImageSpan& upper,
     }
     CompensatedPair result{std::move(upper_output).value(),
                               std::move(lower_output).value()};
-    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, upper.descriptor.channels);
-    platforms::host::parallelForRows(upper.descriptor.height, [&](std::size_t begin,
-                                                                  std::size_t end) {
-        for (std::size_t y = begin; y < end; ++y) {
-            const float upper_alpha = gains.upper_vertical_alpha.empty()
-                                          ? 1.0F
-                                          : gains.upper_vertical_alpha[y];
-            // 下方分支在 air.mix 前显式把缓冲区值收窄为 half；这里保留 AIR 模块中
-            // 这一细微的不对称行为。
-            const float lower_alpha = gains.lower_vertical_alpha.empty()
-                                          ? 1.0F
-                                          : roundToHalf(gains.lower_vertical_alpha[y]);
-            for (std::size_t x = 0; x < upper.descriptor.width; ++x) {
-                std::uint8_t* upper_pixel = result.upper.pixels.data() +
-                                            y * result.upper.rowStride + x * channels;
-                std::uint8_t* lower_pixel = result.lower.pixels.data() +
-                                            y * result.lower.rowStride + x * channels;
-                compensatePixel(upper, x, y, gains.upper[x], upper_alpha,
-                                gains.device_type, upper_pixel);
-                compensatePixel(lower, x, y, gains.lower[x], lower_alpha,
-                                gains.device_type, lower_pixel);
-            }
-        }
-    });
+    const auto& normalized = normalizedByteTable();
+    // Resolve layout and normalization once, outside the multi-million-pixel loop.
+    const auto apply = [&]<ChannelOrder order>() {
+        constexpr std::size_t channels = order == ChannelOrder::rgb ? 3 : 4;
+        platforms::host::parallelForRows(
+            upper.descriptor.height, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t y = begin; y < end; ++y) {
+                    const float upper_alpha = gains.upper_vertical_alpha.empty()
+                                                  ? 1.0F
+                                                  : gains.upper_vertical_alpha[y];
+                    // 下方分支在 air.mix 前显式把缓冲区值收窄为 half；
+                    // 保留 AIR 模块中这一细微的不对称行为。
+                    const float lower_alpha =
+                        gains.lower_vertical_alpha.empty()
+                            ? 1.0F
+                            : roundToHalf(gains.lower_vertical_alpha[y]);
+                    for (std::size_t x = 0; x < upper.descriptor.width; ++x) {
+                        std::uint8_t* upper_pixel = result.upper.pixels.data() +
+                                                    y * result.upper.rowStride +
+                                                    x * channels;
+                        std::uint8_t* lower_pixel = result.lower.pixels.data() +
+                                                    y * result.lower.rowStride +
+                                                    x * channels;
+                        compensatePixel<order>(upper.row(y) + x * channels, normalized,
+                                               gains.upper[x], upper_alpha,
+                                               gains.device_type, upper_pixel);
+                        compensatePixel<order>(lower.row(y) + x * channels, normalized,
+                                               gains.lower[x], lower_alpha,
+                                               gains.device_type, lower_pixel);
+                    }
+                }
+            });
+    };
+    switch (upper.descriptor.channels) {
+    case ChannelOrder::rgb:
+        apply.template operator()<ChannelOrder::rgb>();
+        break;
+    case ChannelOrder::rgba:
+        apply.template operator()<ChannelOrder::rgba>();
+        break;
+    default:
+        apply.template operator()<ChannelOrder::bgra>();
+        break;
+    }
     return result;
 }
 

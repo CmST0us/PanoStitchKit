@@ -6,8 +6,90 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <algorithm>
+
+// Independent scalar pixel oracle for the layout-specialized application path.
+// Use the public color transforms but retain per-pixel normalization/half steps.
+bool checkExposurePixels() {
+    using namespace pano;
+    namespace s = pano::recipes::studio1211;
+    const auto half = [](float v) { return decodeBinary16(encodeBinary16(v)); };
+    const auto byte = [](float v) {
+        return static_cast<std::uint8_t>(std::lround(std::clamp(v, 0.0F, 1.0F) * 255.0F));
+    };
+    for (unsigned alpha = 0; alpha < 256; ++alpha)
+        if (byte(half(float(alpha) / 255.0F)) != alpha) return false;
+    for (auto order : {ChannelOrder::rgb, ChannelOrder::rgba, ChannelOrder::bgra}) {
+        for (unsigned height : {1U, 7U, 19U}) {
+            ImageDescriptor d;
+            d.width = 37; d.height = height; d.channels = order;
+            d.sample = SampleType::unorm8; d.bitsPerSample = 8;
+            d.hasAlpha = order != ChannelOrder::rgb;
+            const auto channels = bytesPerPixel(d.sample, order);
+            const auto stride = d.width * channels + 17;
+            std::vector<std::uint8_t> a(stride * height), b(a.size());
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                a[i] = static_cast<std::uint8_t>(i * 19U + 31U);
+                b[i] = static_cast<std::uint8_t>(i * 43U + 17U);
+            }
+            platforms::host::ImageSpan upper{a.data(), stride, d}, lower{b.data(), stride, d};
+            for (int device : {1, 2}) for (bool curves : {false, true}) {
+                s::ExposureGainField gains;
+                gains.device_type = device;
+                gains.upper.resize(d.width); gains.lower.resize(d.width);
+                for (unsigned x = 0; x < d.width; ++x) {
+                    gains.upper[x] = {float(x % 7) * .37F, float(x % 5) * .6F, 1.0F};
+                    gains.lower[x] = {1.0F, float(x % 3) * .7F, float(x % 11) * .29F};
+                }
+                if (curves) {
+                    for (unsigned y = 0; y < height; ++y) {
+                        gains.upper_vertical_alpha.push_back(float(y % 9) / 7.0F);
+                        gains.lower_vertical_alpha.push_back(float(y % 7) / 9.0F);
+                    }
+                }
+                auto actual = s::applyExposureCompensation(upper, lower, gains);
+                if (!actual) return false;
+                for (unsigned eye = 0; eye < 2; ++eye) {
+                    const auto& input = eye ? lower : upper;
+                    const auto& output = eye ? actual.value().lower : actual.value().upper;
+                    const auto& records = eye ? gains.lower : gains.upper;
+                    const auto& alphaCurve = eye ? gains.lower_vertical_alpha : gains.upper_vertical_alpha;
+                    for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < d.width; ++x) {
+                        const auto* p = input.row(y) + x * channels;
+                        const auto* q = output.span().row(y) + x * channels;
+                        const float alpha = channels == 4 ? half(float(p[3]) / 255.0F) : 1.0F;
+                        if (device == 1 && encodeBinary16(alpha) < 0x3b33U) {
+                            for (unsigned c = 0; c < channels; ++c) if (q[c]) return false;
+                            continue;
+                        }
+                        std::array<float, 3> rgb{};
+                        for (unsigned c = 0; c < 3; ++c)
+                            rgb[c] = half(float(p[platforms::host::channelIndex(order, c)]) / 255.0F);
+                        auto color = s::rgbToYCrCb100(rgb[0], rgb[1], rgb[2]);
+                        color.y = std::min(records[x].y_gain * color.y, 100.0F);
+                        color.cr = std::min(records[x].cr_gain * color.cr, 100.0F);
+                        color.cb = std::min(records[x].cb_gain * color.cb, 100.0F);
+                        const auto corrected = s::yCrCb100ToRgb(color);
+                        float v = alphaCurve.empty() ? 1.0F : alphaCurve[y];
+                        if (eye) v = half(v);
+                        for (unsigned c = 0; c < 3; ++c) {
+                            const float mixed = rgb[c] + v * (corrected[c] - rgb[c]);
+                            if (q[platforms::host::channelIndex(order, c)] != byte(half(mixed))) return false;
+                        }
+                        if (channels == 4 && q[3] != byte(alpha)) return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
 
 int main() {
+    if (!checkExposurePixels()) {
+        std::puts("Exposure pixel layout/reference mismatch");
+        return 1;
+    }
     std::size_t tested = 0;
     const auto check = [&](float value) {
         float actual = 0;
