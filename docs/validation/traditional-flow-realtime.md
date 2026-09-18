@@ -4,10 +4,11 @@ Real-time means export wall time divided by video duration equals 1. For this
 50 fps source the budget is 20 ms per output frame, including decode, stitching,
 rotation, and encoding. Report 4K and 8K output separately.
 
-Latest 8K result (shared-seam/parallel-direction round): **1.13:1** averaged over
-two 1500-frame/30-second exports, including startup and finalization. The same
-code averages **1.24:1** on two 500-frame/10-second exports. These are different
-clip lengths, not interchangeable benchmark results; neither is yet 1:1.
+Latest 8K speed-policy evaluation: **1.126:1** averaged over two 1500-frame/
+30-second exports, including startup and finalization. The individual runs are
+29.72 and 37.84 seconds, so the fastest result is not repeatable evidence of 1:1.
+A 6000-frame/120-second speed export takes 132.39 seconds (**1.103:1**).
+The default policy remains unchanged; see the evaluation section below.
 
 ## Measurement
 
@@ -632,6 +633,90 @@ Artifacts: `/tmp/pano-target-profile.TD3AZc/` (`fusion-profile-*`,
 `fusion-final-500.*`, `codec-four.p010`) and `/tmp/pano-codec-real-default.log`,
 `/tmp/pano-codec-real-speed.log`, `/tmp/pano-codec-depth32.log`,
 `/tmp/pano-codec-qos.log`. These temporary files are not committed.
+
+## Approved speed-policy evaluation
+
+The user approved evaluating speed priority, not changing the default. The
+existing `--encoder-policy speed` option is used explicitly; production defaults,
+ordinary non-AI flow, 7680x3840/50 fps, Main10 and the 60 Mbps target remain
+unchanged. Current source sets RealTime for both policies; the evaluated
+difference is `prioritizeSpeedOverQuality`.
+
+Codec-only 500-frame runs with saved output reproduced 10.858262 s / 46.047883 fps
+for default versus 9.722569 s / 51.426736 fps for speed. Saved compressed payloads
+were 77,532,443 and 77,544,949 bytes respectively. Muxing occurs after this timer;
+these numbers must not be reported as end-to-end export throughput.
+
+For a first fidelity check, decode each saved output to planar 10-bit YUV and
+compare with its exact pre-encode P010 input, cycling the four immutable frames
+at 50 fps. FFmpeg's two-filter graph processes 101 comparison frames when its
+output is capped at 100; both policy logs contain the same 101 comparisons.
+
+| Policy | PSNR average (dB) | PSNR Y (dB) | SSIM all | SSIM Y |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 41.101774 | 39.674759 | 0.990662 | 0.987875 |
+| Speed | 41.138264 | 39.715388 | 0.990695 | 0.987941 |
+
+No regression is measured on this limited fixture, but the small difference is
+not evidence of a general quality improvement. The P010 fixture was itself
+decoded from an earlier export, and a four-frame loop does not cover realistic
+long motion, scene changes, fine texture or difficult seam content. This is
+additional compression error against those inputs, not fidelity to camera raw
+data or a comprehensive visual acceptance gate.
+
+Sequential ABBA full-export runs on the actual OSV (1500 frames / 30 seconds):
+
+| Trial | Policy | Wall seconds | User CPU seconds |
+| --- | --- | ---: | ---: |
+| A1 | Default | 35.70 | 20.35 |
+| B1 | Speed | 29.72 | 19.85 |
+| B2 | Speed | 37.84 | 20.32 |
+| A2 | Default | 33.21 | 20.28 |
+
+The means are 34.455 s default and 33.780 s speed (1.1485 and 1.1260 export/video
+ratios). The single 29.72 s result is below real-time, but **repeated 1:1 is not
+established**. Other desktop applications were active; their contribution is not
+isolated, and they were not stopped. No thermal/performance warning was reported
+by `pmset -g therm`. Do not discard B2 or attribute its entire slowdown to another
+application without evidence. FFprobe confirms both speed exports have 1500
+frames, 30.000000 s, Main10, 7680x3840, 50/1 fps and 60,267,060 bps video bitrate.
+
+A follow-up speed-policy run of 6000 frames takes 132.39 s wall (82.33 s user,
+11.26 s system), or 45.3206 fps and a 1.10325 export/video ratio. FFprobe confirms
+6000 frames, 120.000000 s and 60,213,662 bps. This single longer run also does
+not establish 1:1 and is not a matched long-clip default/speed comparison.
+
+Two actual-motion comparisons decode ten frames starting at 5 s and 20 s from
+the default-A1 and speed-B1 exports. Inter-policy PSNR/SSIM are 36.540668 dB /
+0.961060 and 35.842393 dB / 0.951399 respectively. These measure **differences
+between two lossy encodes**, not loss against a raw reference or proof that one
+policy is better. A native-resolution 768x512 foliage crop at 5 s shows similar
+overall detail with local compression differences; still-image inspection does
+not evaluate temporal artifacts. The policies are not pixel-identical, and the
+limited four-frame quality result must not be generalized to the entire clip.
+
+Reproduce end-to-end timing (replace OUTPUT with a fresh path for each run):
+
+```sh
+/usr/bin/time -p build/macos-dev/bin/pano-export "$INPUT" "$OUTPUT" \
+  --resources /Users/eki/Project/AI/PanoStitchKit/resources/dji-studio/1.2.11-build28782 \
+  --output 7680x3840 --frames 1500 --encoder-policy speed --overwrite
+```
+
+Use `--encoder-policy default` for the control and `--frames 6000` for the long
+run. No other export, codec benchmark, compilation or quality decoding ran
+concurrently with these timed exports. Default selection has not been changed;
+speed priority remains an explicit evaluation option rather than a validated
+replacement for the current default.
+
+Artifacts: `/tmp/pano-target-profile.TD3AZc/quality-{default,speed}.mp4`,
+`policy-{default-A1,speed-B1,speed-B2,default-A2}-1500.{mp4,log}`;
+`/tmp/pano-quality-{default,speed}.log`,
+`/tmp/pano-quality-{default,speed}-{metrics,psnr,ssim}.log`.
+The long export is `policy-speed-6000.{mp4,log}` in the same artifact directory;
+actual-motion metric logs are `/tmp/pano-real-policy-difference-{5,20}s.log` and
+the visual crop is `policy-foliage-default-left-speed-right.png` (default left,
+speed right). Artifacts remain local and are not committed.
 
 ## Remaining work toward 1:1
 
