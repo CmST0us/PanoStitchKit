@@ -1,10 +1,12 @@
 #include "pano/assembly/traditional.hpp"
 
 #include <cstring>
+#include <cstdlib>
 #include <utility>
 
 #include "pano/recipes/traditional/compute.hpp"
 #include "pano/recipes/traditional/metal_blend.hpp"
+#include "pano/recipes/traditional/gles_blend.hpp"
 #include "pano/platforms/metal/resource_access.hpp"
 
 namespace pano::assembly {
@@ -83,6 +85,24 @@ Status registerTraditional(Machine& machine) {
                                 accelerated.error().message());
         }
     }
+    // Auto-enable only on the validated Mali-G610. Keep an exact CPU control
+    // (0) and an explicit diagnostic opt-in for other GLES hardware (1).
+    const char* glesBlend = std::getenv("PANO_TRADITIONAL_GLES_BLEND");
+    const bool forceGles = glesBlend && std::strcmp(glesBlend, "1") == 0;
+    const bool disableGles = glesBlend && std::strcmp(glesBlend, "0") == 0;
+    if (machine.gpu() && !machine.gpu()->usingMetal && !disableGles &&
+        (forceGles || machine.gpu()->gles.deviceInfo().renderer == "Mali-G610")) {
+        auto accelerated = traditional::makeGlesFlowSeamBlending();
+        if (!accelerated) {
+            if (forceGles) return std::move(accelerated).error();
+            machine.noteBackend("recipe.traditional.multiband", false,
+                                accelerated.error().message());
+        } else {
+            blend = std::move(accelerated).value();
+            machine.noteBackend("recipe.traditional.multiband", true,
+                                "GLES multiband; host staging/exposure/flow (no model)");
+        }
+    }
     const auto factory = [access, blend]() -> std::shared_ptr<ComputeProviding> {
         return std::make_shared<traditional::TraditionalHostCompute>(
             access, domains::host, blend);
@@ -94,7 +114,7 @@ Status registerTraditional(Machine& machine) {
                             added.error().message());
         return added;
     }
-    if (blend && machine.gpuDevice()) {
+    if (blend && machine.gpuDevice() && machine.gpu()->usingMetal) {
         auto pool = machine.gpu()->metalPool;
         pool->setLinearBgraImageLimit(16384, 4096);
         auto mapped = std::make_shared<platforms::metal::MetalResourceAccess>(pool, access);
@@ -106,7 +126,9 @@ Status registerTraditional(Machine& machine) {
                 }); !status) return status;
     }
     machine.noteBackend("recipe.traditional.flow", true,
-                        blend ? "shared Metal seams; CPU PISFlowAB + Metal image passes (no model)"
+                        blend ? (machine.gpu()->usingMetal
+                            ? "shared Metal seams; CPU PISFlowAB + Metal image passes (no model)"
+                            : "host PISFlowAB + staged GLES multiband (no model)")
                               : "host PISFlowAB（无模型）");
     return success();
 }

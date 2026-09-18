@@ -31,7 +31,24 @@ target_compile_features(pano_recipe_traditional_metal PUBLIC cxx_std_20)
 set_target_properties(pano_recipe_traditional_metal PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
+add_library(pano_recipe_traditional_gles STATIC src/gles_blend.cpp)
+add_library(Pano::RecipeTraditionalGles ALIAS pano_recipe_traditional_gles)
+target_link_libraries(pano_recipe_traditional_gles
+    PUBLIC Pano::RecipeTraditional Pano::ProviderGles)
+target_compile_features(pano_recipe_traditional_gles PUBLIC cxx_std_20)
+set_target_properties(pano_recipe_traditional_gles PROPERTIES
+    CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+
 if(PANOSTITCHKIT_BUILD_TESTS)
+    add_executable(pano_test_traditional_gles_blend tests/test_gles_blend.cpp)
+    target_link_libraries(pano_test_traditional_gles_blend
+        PRIVATE Pano::RecipeTraditionalGles)
+    set_target_properties(pano_test_traditional_gles_blend PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
+    add_test(NAME recipe.traditional.gles_blend
+        COMMAND pano_test_traditional_gles_blend)
+    set_tests_properties(recipe.traditional.gles_blend PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
     add_executable(pano_test_traditional_metal_low
         ../studio1211/tests/test_ab_low_images.cpp)
     target_compile_definitions(pano_test_traditional_metal_low PRIVATE PANO_TEST_METAL_LOW=1)

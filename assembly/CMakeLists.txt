@@ -29,7 +29,7 @@ target_link_libraries(pano_assembly
            Pano::ProviderRockchipRknn
            Pano::RecipeStudio1211 Pano::RecipeStudio1211Metal
            Pano::RecipeStudio1211Gles Pano::RecipeHighPrecision
-           Pano::RecipeTraditional Pano::RecipeTraditionalMetal
+           Pano::RecipeTraditional Pano::RecipeTraditionalMetal Pano::RecipeTraditionalGles
            Pano::ContainerOsv Pano::ContainerMp4 Pano::CameraDji)
 if(APPLE)
     target_sources(pano_assembly PRIVATE src/apple_video_bridge.mm)
