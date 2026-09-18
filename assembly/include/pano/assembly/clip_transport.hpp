@@ -122,6 +122,9 @@ public:
     // `PanoramaSession::tryReceiveSample` 一致。两种表示都接受会多出一条永远走
     // 不到的分支，而那种分支没人验得了。
     virtual Result<std::optional<EncodedSample>> tryReceiveSample() = 0;
+    // Consumer-thread progress, including frames submitted to an asynchronous
+    // encoder that has not produced a sample yet. Unknown ports keep returning 0.
+    virtual std::uint64_t committedCount() const noexcept { return 0; }
     virtual Status finish() = 0;
 };
 

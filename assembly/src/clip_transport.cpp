@@ -125,9 +125,11 @@ Result<ClipTransportReport> transportPipelined(
         return true;
     };
     while (!done) {
+        const auto committedBefore = session.committedCount();
         auto moved = receive();
         if (!moved) return std::move(moved).error();
-        if (!moved.value()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!moved.value() && session.committedCount() == committedBefore)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     input.worker.join();
     if (inputError) return *inputError;
@@ -294,6 +296,9 @@ public:
     }
     Result<std::optional<EncodedSample>> tryReceiveSample() override {
         return session_->tryReceiveSample();
+    }
+    std::uint64_t committedCount() const noexcept override {
+        return session_->committedCount();
     }
     Status finish() override { return session_->finish(); }
 

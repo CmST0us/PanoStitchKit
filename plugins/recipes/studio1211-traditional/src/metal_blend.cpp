@@ -262,11 +262,18 @@ constant float weights[25] = {
  .013306f,.059634f,.098320f,.059634f,.013306f,
  .002969f,.013306f,.021938f,.013306f,.002969f
 };
-kernel void pisGaussian(constant Params& p [[buffer(0)]],
- device const uchar4* image [[buffer(1)]], device uchar4* out [[buffer(2)]],
- constant float* table [[buffer(3)]],
- uint2 g [[thread_position_in_grid]]) {
- if(g.x>=p.w || g.y>=p.h)return;
+float4 pisBlendLimits(float l,float r,constant Params& p) {
+ float delta=l-r,halfFloor=floor(delta*0.5f);
+ float loMargin=(delta-min(halfFloor,110.0f))*0.5f;
+ float hiMargin=(delta-min(halfFloor,float(p.step)))*0.5f;
+ float loBegin=clamp(r+loMargin,0.0f,float(p.h-1)),loEnd=clamp(l-loMargin,0.0f,float(p.h-1));
+ float hiBegin=clamp(r+hiMargin,0.0f,float(p.h-1)),hiEnd=clamp(l-hiMargin,0.0f,float(p.h-1));
+ if(!(loEnd>loBegin))loEnd=loBegin+1.0f;
+ if(!(hiEnd>hiBegin))hiEnd=hiBegin+1.0f;
+ return float4(loBegin,loEnd,hiBegin,hiEnd);
+}
+uchar4 pisGaussianAt(constant Params& p, device const uchar4* image,
+ constant float* table, uint2 g) {
  float4 sum=0; uint k=0;
  for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x) {
   uint sx=uint(clamp(int(g.x)+x,0,int(p.w)-1));
@@ -274,7 +281,7 @@ kernel void pisGaussian(constant Params& p [[buffer(0)]],
   float4 value=pisNormalized(image[sy*p.w+sx],table);
   sum=fma(value,weights[k++],sum);
  }
- out[g.y*p.w+g.x]=uchar4(round(clamp(sum,0.0f,1.0f)*255.0f));
+ return uchar4(round(clamp(sum,0.0f,1.0f)*255.0f));
 }
 float rightWeight(float y,float begin,float end) {
  if(y<begin)return 0; if(y>end)return 1;
@@ -282,22 +289,19 @@ float rightWeight(float y,float begin,float end) {
 }
 kernel void pisBlend(constant Params& p [[buffer(0)]],
  device const uchar4* a [[buffer(1)]],device const uchar4* b [[buffer(2)]],
- device const uchar4* ga [[buffer(3)]],device const uchar4* gb [[buffer(4)]],
- device const int* last [[buffer(5)]],device const int* first [[buffer(6)]],
- device uchar4* out [[buffer(7)]],constant float* table [[buffer(8)]], uint2 g [[thread_position_in_grid]]) {
+ device const int* last [[buffer(3)]],device const int* first [[buffer(4)]],
+ device uchar4* out [[buffer(5)]],constant float* table [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
  if(g.x>=p.w || g.y>=p.h)return;
- float l=float(last[g.x]),r=float(first[g.x]),delta=l-r,halfFloor=floor(delta*0.5f);
- float loMargin=(delta-min(halfFloor,110.0f))*0.5f;
- float hiMargin=(delta-min(halfFloor,float(p.step)))*0.5f;
- float loBegin=clamp(r+loMargin,0.0f,float(p.h-1)),loEnd=clamp(l-loMargin,0.0f,float(p.h-1));
- float hiBegin=clamp(r+hiMargin,0.0f,float(p.h-1)),hiEnd=clamp(l-hiMargin,0.0f,float(p.h-1));
- if(!(loEnd>loBegin))loEnd=loBegin+1.0f;
- if(!(hiEnd>hiBegin))hiEnd=hiBegin+1.0f;
+ float4 limits=pisBlendLimits(float(last[g.x]),float(first[g.x]),p);
+ float loBegin=limits.x,loEnd=limits.y,hiBegin=limits.z,hiEnd=limits.w;
  float y=float(g.y),lo=rightWeight(y,loBegin,loEnd),hi=rightWeight(y,hiBegin,hiEnd);
  float center=float(p.h)*0.5f;
  float scale=1.0f+(y<center?precise::divide(y,center):precise::divide(float(p.h)-y,center))*0.5f;
  uint i=g.y*p.w+g.x;
- float4 al=pisNormalized(ga[i],table),bl=pisNormalized(gb[i],table);
+ // Keep the original UNorm8 boundary even though no intermediate image is
+ // stored. Omit a blur only when both low/high weights exclude that eye.
+ float4 al=y>=max(limits.y,limits.w)?float4(0):pisNormalized(pisGaussianAt(p,a,table,g),table);
+ float4 bl=y<=min(limits.x,limits.z)?float4(0):pisNormalized(pisGaussianAt(p,b,table,g),table);
  float4 ah=pisNormalized(a[i],table)-al;
  float4 bh=pisNormalized(b[i],table)-bl;
  float4 low=fma(al,1.0f-lo,bl*lo),high=fma(ah,1.0f-hi,bh*hi);
@@ -428,7 +432,7 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         for (unsigned i = 0; i < 256; ++i)
             static_cast<float*>(normalization.value().contents)[i] = float(i) / 255.0F;
         for (auto name :
-             {"pisGaussian", "pisBlend", "pisCompensate", "pisBounds", "pisHistogram",
+             {"pisBlend", "pisCompensate", "pisBounds", "pisHistogram",
               "pisColorStatistics", "pisWarp", "pisLowResize", "pisLowGaussian"}) {
             auto p = context_.computePipeline(name);
             if (!p)
@@ -973,18 +977,12 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         if (!b)
             return std::move(b).error();
         const std::size_t pixels = static_cast<std::size_t>(w) * height;
-        // The reference already quantizes Gaussian outputs to UNorm8; storing
-        // float4 here would quadruple intermediate memory without more precision.
-        auto ga = cache_->buffer("ga", pixels * 4),
-             gb = cache_->buffer("gb", pixels * 4);
+        // Gaussian UNorm8 quantization stays in the fused shader; no owning
+        // intermediate blur images are required by the pixel-local blend.
         auto last = cache_->buffer("last", w * sizeof(std::int32_t));
         auto first = cache_->buffer("first", w * sizeof(std::int32_t));
         auto result = cache_->buffer("out", pixels * 4);
         auto normalization = cache_->buffer("normalization", 256 * sizeof(float));
-        if (!ga)
-            return std::move(ga).error();
-        if (!gb)
-            return std::move(gb).error();
         if (!last)
             return std::move(last).error();
         if (!first)
@@ -1048,16 +1046,9 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
             if (auto st = dispatch(command, "pisBounds", p, scan, 1); !st)
                 return std::move(st).error();
         }
-        void* upperBuffers[] = {a.value().buffer, ga.value().buffer, table};
-        void* lowerBuffers[] = {b.value().buffer, gb.value().buffer, table};
         void* blendBuffers[] = {a.value().buffer,      b.value().buffer,
-                                ga.value().buffer,     gb.value().buffer,
                                 last.value().buffer,   first.value().buffer,
                                 result.value().buffer, table};
-        if (auto st = dispatch(command, "pisGaussian", p, upperBuffers); !st)
-            return std::move(st).error();
-        if (auto st = dispatch(command, "pisGaussian", p, lowerBuffers); !st)
-            return std::move(st).error();
         if (auto st = dispatch(command, "pisBlend", p, blendBuffers); !st)
             return std::move(st).error();
         if (auto st =

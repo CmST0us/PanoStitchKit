@@ -571,6 +571,64 @@ comparisons for contiguous/padded shared textures over three temporal frames,
 plus concurrent calls, failed producer completion and unchanged input bytes.
 All 500 decoded `native-B1` hashes match the established 8K reference exactly.
 
+## Fused blur/blend and the encoding bottleneck
+
+Multiband now computes Gaussian values inside the final blend kernel, retaining
+the exact 25-tap order and explicit UNorm8 rounding/normalization boundary.
+A Gaussian is omitted only when both low/high weights for that eye are zero.
+This removes two 17,940,480-byte intermediate images at 7680x584 and their
+write/read traffic (71,761,920 logical bytes/frame). The final owning seam and
+publication copy remain. This is neither a separable blur approximation nor a
+reduction in the taps of any contributing Gaussian.
+
+The transport also distinguishes completed frames from emitted codec samples:
+an asynchronous encoder may have accepted a newly stitched frame without yet
+returning a sample. The loop no longer adds a 1 ms idle sleep in that case.
+Genuine no-progress polling and the existing input backpressure/stall limit are
+unchanged. Ports that do not expose a progress count keep the previous behavior.
+
+Two 100-frame diagnostic profiles against `2d64ad5` show the multiband GPU batch
+at 3.107 ms before versus 1.954 ms after. Other GPU stages varied too (postprocess
+4.984 vs 4.659 ms), so this is hotspot evidence, not an isolated or repeated
+end-to-end speedup claim. Single 1500-frame runs were 33.58 s with fused blending
+and 33.70 s with progress-aware polling; neither reaches the 30-second target.
+The final 500-frame validation export took 14.10 s under varying desktop load;
+it is not used as an improvement headline.
+
+Validation: all 117 selected CTests complete without failure (12 platform skips;
+the same known high-precision hang excluded). All 500 decoded final-export frame
+hashes match the established 8K reference exactly. Transport coverage includes
+committed-frame progress before an asynchronous sample becomes available.
+
+The next diagnostic isolates encoding entirely from stitching. Four frames were
+decoded from the established 8K export into packed P010 and cycled through the
+existing `pano-bench-apple-codec` tool for 500 frames. All runs use 7680x3840,
+HEVC Main10, 50 fps timestamps, 60 Mbps and BT.709 limited range:
+
+| Encoding-only experiment | Seconds | Frames/s |
+| --- | ---: | ---: |
+| Default policy, 16 pending frames | 10.79494 | 46.318 |
+| Default policy, 32 pending frames | 10.94901 | 45.666 |
+| Default policy, foreground-priority submission worker | 10.80756 | 46.264 |
+| Speed-priority policy (diagnostic tool only) | 9.72068 | 51.437 |
+
+The default gradient-fixture benchmark was also below 50 fps (47.738 fps).
+These are sampled workloads, not a proof of an absolute hardware ceiling, but
+they show why reducing stitching work alone has not delivered 1:1 with the
+current default encoding path. Queue growth and thread-priority experiments were
+reverted. A private-RGBA16 texture experiment had noisy 500-frame ABBA means of
+12.585 vs 12.320 s (new runs spanned 11.94–12.70 s) and was also reverted.
+
+**Production encoding settings remain unchanged.** Speed priority may change
+compressed image quality; a throughput result or similar output byte count is
+not quality validation. User direction is required before treating a different
+encoding policy as the product solution. The 1:1 goal remains unmet.
+
+Artifacts: `/tmp/pano-target-profile.TD3AZc/` (`fusion-profile-*`,
+`fusion-final-500.*`, `codec-four.p010`) and `/tmp/pano-codec-real-default.log`,
+`/tmp/pano-codec-real-speed.log`, `/tmp/pano-codec-depth32.log`,
+`/tmp/pano-codec-qos.log`. These temporary files are not committed.
+
 ## Remaining work toward 1:1
 
 The non-AI patch solver and exposure gain solver still run on CPU. Contiguous
@@ -578,7 +636,11 @@ native input buffers are now borrowed by low preparation and warp; host or padde
 inputs still need staging. Small low images, masks and column records return to CPU, and the final
 owning seam is copied into its shared output texture. The graph has no host-domain
 crossings for this fixture, but the implementation is not zero-copy or all-GPU.
-Remaining work includes profiling GPU postprocessing and command submission/wait
-costs, eliminating final-seam materialization where ownership permits, and
-measuring more scenes and longer exports. The verified repeated 30-second
-baseline still exceeds real-time by 4.02 seconds; 1:1 remains unproven.
+The current priority is the default encoder's measured sub-50-fps throughput.
+Any approved encoding-policy alternative needs image-quality comparisons and
+full end-to-end measurements; a codec-only speed result is insufficient.
+GPU postprocessing, final-seam materialization and command waits remain useful
+optimization targets but cannot by themselves establish 1:1 while encoding is
+slower than the source frame rate. More scenes and repeated longer exports are
+still needed. The verified repeated 30-second baseline exceeds real-time by
+4.02 seconds; 1:1 remains unproven.

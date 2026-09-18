@@ -109,6 +109,13 @@ public:
     // 满载从来没发生过，"把 wouldBlock 当错误"那个变异一次都没红。
     bool emitEveryOtherPoll = false;
     std::size_t polls = 0;
+    bool progressBeforeSample = false;
+    std::uint64_t committed = 0;
+    mutable std::size_t progressQueries = 0;
+    std::uint64_t committedCount() const noexcept override {
+        ++progressQueries;
+        return committed;
+    }
 
     std::vector<CameraID> submittedCameras;
     std::deque<EncodedSample> ready;
@@ -154,6 +161,7 @@ public:
         std::lock_guard lock(mutex);
         ++polls;
         if (emitEveryOtherPoll && polls % 2U == 1U) {
+            if (progressBeforeSample && !ready.empty()) ++committed;
             return std::optional<EncodedSample>{};
         }
         if (ready.empty()) return std::optional<EncodedSample>{};
@@ -169,7 +177,10 @@ public:
 
     Status finish() override {
         std::lock_guard lock(mutex);
-        if (concurrentInput) inFlight = 0; // all test samples already queued
+        if (concurrentInput) {
+            inFlight = 0; // all test samples already queued
+            emitEveryOtherPoll = false;
+        }
         finished = true;
         finishedWithInFlight = inFlight;
         // 排空在途：把攒着的那些吐出来。真会话在 finish 里做的就是这件事。
@@ -457,7 +468,7 @@ int main() {
         }
     }
 
-    for (int scenario = 0; scenario < 4; ++scenario) {
+    for (int scenario = 0; scenario < 5; ++scenario) {
         FakeSource source;
         for (int index = 0; index < 100; ++index) {
             source.packets.push_back(makeVideo(index % 2 ? osv::Camera::camera00Master
@@ -473,8 +484,12 @@ int main() {
         if (scenario == 1) source.failAt = 10;
         if (scenario == 2) sink.failSampleAt = 1;
         if (scenario == 3) { session.refuseEverything = true; options.maxStallRounds = 3; }
+        if (scenario == 4) {
+            session.emitEveryOtherPoll = true;
+            session.progressBeforeSample = true;
+        }
         auto result = transportClip(source, session, sink, audioIndices, options);
-        if (scenario == 0) {
+        if (scenario == 0 || scenario == 4) {
             check(result.hasValue(), "并行输入与输出完成");
             if (result) {
                 check(result.value().videoPacketsIn == 100 && result.value().samplesOut == 100,
@@ -484,6 +499,9 @@ int main() {
             }
             for (std::size_t index = 0; index < sink.sampleSizes.size(); ++index)
                 check(sink.sampleSizes[index] == 16 + index, "并行后样本保持输入顺序");
+            if (scenario == 4)
+                check(session.committed > 0 && session.progressQueries > 0,
+                      "区分已完成拼接与尚未返回的编码样本");
         } else {
             check(!result, "并行读写故障与持续背压返回错误且线程退出");
             if (!result) check(result.error().code() == (scenario == 3 ? ErrorCode::wouldBlock : ErrorCode::ioError),
