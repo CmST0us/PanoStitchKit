@@ -11,12 +11,26 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <utility>
 
 #include "pano/core/result.hpp"
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/platforms/host/sun_glare.hpp"
 
 namespace pano::recipes::studio1211 {
+
+using AbLowImagePair = std::pair<platforms::host::ImageBuffer,
+                                 platforms::host::ImageBuffer>;
+Result<AbLowImagePair> prepareAbLowImages(
+    platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+    std::size_t width, std::size_t height);
+class AbLowImagePreparing {
+public:
+    virtual ~AbLowImagePreparing() = default;
+    virtual Result<AbLowImagePair> prepareLow(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        std::size_t width, std::size_t height) = 0;
+};
 
 // DJI Studio 1.1.45 传统 PISFlow/PISFlowAB 中 SunGlare 的两个宿主入口。
 // simple_stitch 对应 PISFlowAB::calcSunGlare；flow_stitch 对应传统
@@ -45,6 +59,12 @@ struct AbSunGlareOptions {
     // 分支都不读取该值。保留它是为了让研究调用能记录高层路由；2、3、4
     // 选择 PISFlowAB，其他值选择 PISFlow，但两者的传统 SunGlare 前导一致。
     int device_type = 2;
+    // Borrowed synchronous helper; returned low images must own their storage.
+    AbLowImagePreparing* low_preparer = nullptr;
+    // Internal orchestration may keep borrowing its inputs when render is skipped.
+    // If false and rendered=false, result.upper/lower are empty; gamma and lows
+    // remain owned. Default preserves the public owning-output contract.
+    bool copy_unmodified_full = true;
 };
 
 struct AbSunGlareResult {

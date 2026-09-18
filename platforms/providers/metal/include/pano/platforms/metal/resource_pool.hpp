@@ -75,6 +75,10 @@ public:
     void setLinearImageLimit(std::size_t width, std::size_t height) {
         std::lock_guard guard(mutex_); linearWidth_=width; linearHeight_=height;
     }
+    // Independent opt-in for CPU-visible ordinary seam render targets.
+    void setLinearBgraImageLimit(std::size_t width, std::size_t height) {
+        std::lock_guard guard(mutex_); linearBgraWidth_=width; linearBgraHeight_=height;
+    }
     struct LinearImage {
         std::uint8_t *data;
         std::size_t rowStride;
@@ -162,6 +166,7 @@ private:
     bool alive_ = true;
     P010Allocator p010Allocator_;
     std::size_t linearWidth_ = 0, linearHeight_ = 0;
+    std::size_t linearBgraWidth_ = 0, linearBgraHeight_ = 0;
 };
 
 }  // namespace pano::platforms::metal

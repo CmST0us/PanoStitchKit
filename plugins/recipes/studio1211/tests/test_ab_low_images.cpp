@@ -3,6 +3,9 @@
 #include "../src/optical_flow_image.hpp"
 #include "pano/platforms/host/parallel_for.hpp"
 #include "pano/recipes/studio1211/ab_sun_glare.hpp"
+#if defined(PANO_TEST_METAL_LOW) && defined(__APPLE__)
+#include "pano/recipes/traditional/metal_blend.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -286,6 +289,13 @@ Result<Image> antiAliasingDownsample(const View& source, std::size_t target_widt
 } // namespace pano::recipes::studio1211::reference
 
 int main() {
+#if defined(PANO_TEST_METAL_LOW) && !defined(__APPLE__)
+    return 77;
+#endif
+#if defined(PANO_TEST_METAL_LOW) && defined(__APPLE__)
+    auto gpu = pano::recipes::traditional::makeMetalFlowSeamBlending();
+    if (!gpu) return 1;
+#endif
     using namespace pano;
     namespace h = platforms::host;
     namespace s = recipes::studio1211;
@@ -320,6 +330,9 @@ int main() {
                     const auto before = bytes;
                     h::ImageSpan input{bytes.data(), stride, d};
                     s::AbSunGlareOptions options;
+#if defined(PANO_TEST_METAL_LOW) && defined(__APPLE__)
+                    options.low_preparer = gpu.value()->lowImagePreparer();
+#endif
                     options.entry = s::DjiPisFlowAbSunGlareEntry::flow_stitch;
                     options.coarsest_scale = scale;
                     auto actual = s::applyAbSunGlare(input, input, nullptr, options);
@@ -336,6 +349,14 @@ int main() {
                                     d.height, scale);
                         return 1;
                     }
+                    options.copy_unmodified_full = false;
+                    auto borrowed = s::applyAbSunGlare(input, input, nullptr, options);
+                    if (!borrowed || borrowed.value().rendered ||
+                        !borrowed.value().upper.pixels.empty() ||
+                        !borrowed.value().lower.pixels.empty() ||
+                        borrowed.value().upper_low.pixels != expected.value().pixels ||
+                        borrowed.value().lower_low.pixels != expected.value().pixels ||
+                        bytes != before) return 1;
                     ++cases;
                 }
     std::printf("Low-image reference cases: %u\n", cases);

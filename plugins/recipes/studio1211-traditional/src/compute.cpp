@@ -179,8 +179,8 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     if (!upperView) return std::move(upperView).error();
     auto lowerView = access_->mapRead(images[1]);
     if (!lowerView) return std::move(lowerView).error();
-    // **不拷成自有缓冲**：这两张只被下面那次置换读一遍，而映射还活着。
-    // 拷一份是一整幅的内存流量——8K 的一条 seam 是十几 MB。
+    // Borrow the mapped images for the synchronous stitch. Both mappings stay
+    // alive until all CPU and GPU reads have completed.
     auto upper = platforms::host::viewAsSpan(*upperView.value(),
                                             images[0].descriptor());
     if (!upper) return std::move(upper).error();
@@ -188,19 +188,9 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
                                             images[1].descriptor());
     if (!lower) return std::move(lower).error();
 
-    // ## 这里换一次通道顺序
-    //
-    // 下游的接缝链要求 `rgba`（曝光补偿那一路按逻辑通道算 YCbCr），而投影那一步
-    // 的 MRT 是 BGRA8。置换是无损的字节重排，不是另一条数值链——但它是一次真实
-    // 的拷贝，所以写在这里而不是藏起来。
-    const bool needsSwap =
-        images[0].descriptor().channels == ChannelOrder::bgra;
-    auto upperRgba =
-        platforms::host::reorderRedBlue(upper.value(), ChannelOrder::rgba);
-    if (!upperRgba) return std::move(upperRgba).error();
-    auto lowerRgba =
-        platforms::host::reorderRedBlue(lower.value(), ChannelOrder::rgba);
-    if (!lowerRgba) return std::move(lowerRgba).error();
+    // The seam algorithms address logical channels and preserve RGBA/BGRA.
+    // Borrow the mapped images directly; do not swap two full seam images and
+    // swap the composed image back merely to satisfy the old orchestration gate.
 
     studio1211::FlowStitchOptions options;
     options.flow.materializeDiagnosticFields = false;
@@ -214,15 +204,15 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     // 一组标量——它是这条流的历史。
     options.temporalState = &temporal_;
 
-    auto stitched = studio1211::stitchFlowSeams(upperRgba.value().span(),
-                                                lowerRgba.value().span(),
+    auto stitched = studio1211::stitchFlowSeams(upper.value(),
+                                                lower.value(),
                                                 options);
     if (!stitched) return std::move(stitched).error();
 
-    // 置换与写出**合成一遍**：之前是先换出一块自有缓冲、再拷进输出面。
+    // The result has the same physical channel order as the input/output lease.
     auto lease = platforms::host::publishReordered(
         *access_, std::move(outputs[0]), request.output,
-        stitched.value().seam.span(), needsSwap);
+        stitched.value().seam.span(), false);
     if (!lease) return std::move(lease).error();
     ++dispatches_;
     std::vector<ResourceLease> published;

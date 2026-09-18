@@ -4,6 +4,11 @@ Real-time means export wall time divided by video duration equals 1. For this
 50 fps source the budget is 20 ms per output frame, including decode, stitching,
 rotation, and encoding. Report 4K and 8K output separately.
 
+Latest 8K result (shared-seam/parallel-direction round): **1.13:1** averaged over
+two 1500-frame/30-second exports, including startup and finalization. The same
+code averages **1.24:1** on two 500-frame/10-second exports. These are different
+clip lengths, not interchangeable benchmark results; neither is yet 1:1.
+
 ## Measurement
 
 Machine: Apple M1 Max. Build: `macos-dev`, Release (`-O3 -DNDEBUG`).
@@ -439,18 +444,86 @@ reference. FFprobe confirms 7680x3840, 500 frames and 10.000000 seconds.
 All 116 selected regression tests complete without failure (12 platform skips),
 excluding the same known `recipe.highprecision.post_processing` hang.
 
+## Shared seams, exact Metal low images, and parallel flow directions
+
+The ordinary path now accepts BGRA directly, without swapping both inputs to
+RGBA and swapping the result back. Skipped SunGlare rendering explicitly borrows
+the caller's full images instead of copying them; the public default still
+returns owning images. Low images are prepared on Metal with the original
+fixed-point bilinear sampling, half rounding, Gaussian coefficients and CPU-built
+coordinate axes. Both eyes and all low-image levels share one command buffer.
+Forward and backward CPU flow solves run concurrently over immutable pyramids;
+their dependency-ordered patch propagation and subsequent temporal update are
+unchanged. No model, lower flow resolution, fewer iterations, or weaker blend
+mode is introduced.
+
+Ordinary registration opts BGRA textures up to 16384x4096 into shared
+buffer-backed Metal storage. A Metal-domain provider maps those seams only after
+producer completion. The host provider remains available for unsupported formats
+or dimensions. The 8K product plan no longer inserts the three host-mediated
+domain crossings (previously 53,821,440 bytes/frame). This is a resource-domain
+change, **not** proof that the CPU solver or all host copies have disappeared.
+
+A synchronous warp/exposure/composition transaction also keeps private warped
+buffers under the helper's cache lock until the owning final seam is ready.
+Statistics and blending reuse them, avoiding an owning host pair and its upload.
+Public standalone warp still returns owning images; external statistics callbacks
+take the independent-image path. Error exits restore the borrowed-buffer scope.
+
+Same M1 Max, Release configuration, 7680x3840, 50 fps source and default HEVC
+settings. ABBA sequence against the saved `352c2f8` executable, with no concurrent
+tests, builds, or hash decoding:
+
+| Run order, 500 frames / 10 seconds | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Previous A1 | 20.50 | 23.66 |
+| New B1 | 12.73 | 7.57 |
+| New B2 | 12.08 | 7.49 |
+| Previous A2 | 19.67 | 23.55 |
+
+Mean wall time falls from **20.085 to 12.405 seconds (38.2%)**. At this fixed
+10-second length the export/video ratio is **1.24**, or **40.31 fps**. An earlier
+single 12.54-second shared-seam run was exploratory, not the headline mean.
+
+To amortize initialization/finalization, two additional exports use `--frames
+1500` (30 seconds) with otherwise identical settings:
+
+| 1500-frame run | Wall seconds | User CPU seconds | Export / video |
+| --- | ---: | ---: | ---: |
+| 1 | 33.77 | 22.00 | 1.126 |
+| 2 | 34.27 | 22.03 | 1.142 |
+
+Mean: **34.02 seconds**, **44.09 fps**, **1.134:1** end-to-end. These are actual
+timed exports, not a startup-subtracted estimate. There is no paired old-version
+1500-frame benchmark, so the 38.2% improvement above applies only to 500 frames.
+Desktop load and thermal state remain uncontrolled. This result is close to
+real-time on this fixture, not a guarantee for every clip or a claim of 1:1.
+
+Regression coverage adds 120 frozen CPU-reference low-image cases on Metal,
+including odd/padded sizes, RGBA/BGRA, scales 1/2 and extreme/random pixels;
+each also checks the explicit no-full-copy option. The 72-case float-bit flow
+comparison now uses serial directions in the reference executable. Integration
+covers changing temporal state, BGRA equivalence, private-buffer cleanup after
+errors, shared-helper concurrency, external reentrant callbacks and unchanged
+caller inputs. Resource-pool tests cover opt-in BGRA mapping, shared backing,
+lease pinning, stale generations, failed completions and oversize rejection.
+
+All 117 selected CTests complete without failure (12 platform skips), excluding
+the same previously hanging `recipe.highprecision.post_processing` test.
+All 500 decoded B1 frame hashes exactly match the established
+`metal-compact-8k500` reference. FFprobe confirms the short export is 7680x3840,
+500 frames / 10.000000 s, and the second long export is 7680x3840, 1500 frames /
+30.000000 s. Hash equality is against this repository's existing output, not a
+new independent DJI-native equivalence claim. Raw artifacts and timing logs for
+this round are under `/tmp/pano-target-profile.TD3AZc/` (temporary, not committed).
+
 ## Remaining work toward 1:1
 
-The seam stage is still a host provider with a hybrid Metal composition helper.
-Low-image preparation and the non-AI flow solver remain on CPU;
-PanoRect seams must still be read back and the composed seam uploaded. The plan
-reports 53,821,440 host-mediated bytes/frame, plus the helper has its own explicit
-host staging copies for warp and the grouped statistics/composition transaction.
-Warp and statistics
-now run on Metal, but their host-facing interfaces still copy input images and
-return owning host images/masks/column records. Warped images are uploaded again
-for statistics. This is not a GPU-resident or zero-copy flow pipeline.
-Reaching 20 ms/frame will require profiling the remaining image passes, moving
-more of them to Metal, and keeping full-resolution seam pixels on the GPU while
-transferring only the small flow grid/statistics needed by host solvers. These
-changes do not claim 1:1 export.
+The non-AI patch solver and exposure gain solver still run on CPU. Metal low
+preparation and warp still stage their input pixels into helper-owned buffers;
+small low images, masks and column records are returned to CPU, and the final
+owning seam is copied into its shared output texture. The graph has no host-domain
+crossings for this fixture, but the implementation is not zero-copy or all-GPU.
+Remaining work includes profiling these private staging copies and command
+submission/wait costs, and measuring more scenes and longer exports. The measured
+30-second average still exceeds real-time by 4.02 seconds.

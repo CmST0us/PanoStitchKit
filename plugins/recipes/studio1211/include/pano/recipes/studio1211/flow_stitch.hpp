@@ -30,6 +30,7 @@
 #include "pano/platforms/host/image_view.hpp"
 #include "pano/platforms/host/seam_blend.hpp"
 #include "pano/recipes/studio1211/exposure_field.hpp"
+#include "pano/recipes/studio1211/ab_sun_glare.hpp"
 #include "pano/recipes/studio1211/optical_flow.hpp"
 #include "pano/recipes/studio1211/pano_mesh.hpp"
 #include "pano/recipes/studio1211/panorama_remap.hpp"
@@ -49,6 +50,7 @@ struct FlowSeamComposition {
 class FlowSeamBlending {
 public:
     virtual ~FlowSeamBlending() = default;
+    virtual AbLowImagePreparing* lowImagePreparer() noexcept { return nullptr; }
     virtual Result<FlowWarpedPair> warp(
         platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
         const BidirectionalFlow& flow) {
@@ -74,6 +76,12 @@ public:
         platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
         const ExposurePipelineOptions& exposure, float coverageThreshold,
         std::int32_t bandStep);
+    // Extends the transaction across warp so accelerators need not materialize
+    // owning host intermediates. The returned seam still owns its pixels.
+    virtual Result<FlowSeamComposition> warpAndComposeWithExposure(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const BidirectionalFlow& flow, const ExposurePipelineOptions& exposure,
+        float coverageThreshold, std::int32_t bandStep);
 };
 
 struct FlowStitchOptions {

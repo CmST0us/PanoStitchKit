@@ -1,16 +1,29 @@
 #include "pano/recipes/studio1211/flow_stitch.hpp"
 
 #include <utility>
+#include "pano/core/profile.hpp"
 
 #include "pano/recipes/studio1211/ab_sun_glare.hpp"
 #include "pano/recipes/studio1211/studio_dispatch.hpp"
 
 namespace pano::recipes::studio1211 {
 
+Result<FlowSeamComposition> FlowSeamBlending::warpAndComposeWithExposure(
+    platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+    const BidirectionalFlow& flow, const ExposurePipelineOptions& exposure,
+    float threshold, std::int32_t bandStep) {
+    auto warped = warp(upper, lower, flow);
+    if (!warped) return std::move(warped).error();
+    return composeWithExposure(warped.value().upper.span(),
+                               warped.value().lower.span(), exposure, threshold, bandStep);
+}
+
 Result<FlowSeamComposition> FlowSeamBlending::composeWithExposure(
     platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
     const ExposurePipelineOptions& exposure, float threshold, std::int32_t bandStep) {
+    ProfileScope exposureProfile("PISFlowAB exposure solver and statistics");
     auto gains = computeExposureGainField(upper, lower, exposure);
+    exposureProfile.finish();
     if (!gains) return std::move(gains).error();
     return compose(upper, lower, &gains.value(), threshold, bandStep);
 }
@@ -19,6 +32,7 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
     const platforms::host::ImageSpan& upper,
     const platforms::host::ImageSpan& lower, const FlowStitchOptions& options,
     const platforms::host::WarpedMaskBoundaries* staticBoundaries) {
+    ProfileScope stitchProfile("PISFlowAB stitch total");
     if (Status valid = upper.validate(); !valid) return std::move(valid).error();
     if (Status valid = lower.validate(); !valid) return std::move(valid).error();
     if (upper.descriptor.width != lower.descriptor.width ||
@@ -28,7 +42,8 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
     }
     if (upper.descriptor.sample != lower.descriptor.sample ||
         upper.descriptor.channels != lower.descriptor.channels ||
-        upper.descriptor.channels != ChannelOrder::rgba) {
+        (upper.descriptor.channels != ChannelOrder::rgba &&
+         upper.descriptor.channels != ChannelOrder::bgra)) {
         return makeError(domain::contracts, ErrorCode::unsupported,
                          "光流拼接要求同格式、带 alpha 的四通道 seam 输入");
     }
@@ -46,33 +61,32 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
     }
 
     AbSunGlareOptions sunGlareOptions;
+    sunGlareOptions.copy_unmodified_full = false;
+    if (options.acceleratedBlend)
+        sunGlareOptions.low_preparer = options.acceleratedBlend->lowImagePreparer();
     sunGlareOptions.entry = DjiPisFlowAbSunGlareEntry::flow_stitch;
     sunGlareOptions.enable_sun_glare = options.enableSunGlare;
     sunGlareOptions.low_level = options.sunGlareLowLevel;
     sunGlareOptions.coarsest_scale = options.flow.coarsestScale;
     sunGlareOptions.device_type = options.sunGlareDeviceType;
+    ProfileScope preparationProfile("PISFlowAB low preparation");
     auto sunGlare =
         applyAbSunGlare(upper, lower, options.sunGlareGamma, sunGlareOptions);
+    preparationProfile.finish();
     if (!sunGlare) return std::move(sunGlare).error();
     AbSunGlareResult sunGlareResult = std::move(sunGlare).value();
+    const auto fullUpper = sunGlareResult.rendered ? sunGlareResult.upper.span() : upper;
+    const auto fullLower = sunGlareResult.rendered ? sunGlareResult.lower.span() : lower;
 
     // 见头文件：low 是去眩光**之前**那一份，full 才是可能被改写的。改用
     // estimatePisFlow 让它自己下采样，实测五档全部分叉（含去眩光关闭的四档）。
+    ProfileScope flowProfile("PISFlowAB flow solver");
     auto flow = estimatePisFlowWithPreparedLow(
-        sunGlareResult.upper.span(), sunGlareResult.lower.span(),
+        fullUpper, fullLower,
         sunGlareResult.upper_low.span(), sunGlareResult.lower_low.span(),
         options.flow, options.temporalState);
+    flowProfile.finish();
     if (!flow) return std::move(flow).error();
-    auto warped = options.acceleratedBlend
-        ? options.acceleratedBlend->warp(sunGlareResult.upper.span(),
-                                         sunGlareResult.lower.span(), flow.value())
-        : warpFlowAlignedPair(sunGlareResult.upper.span(),
-                              sunGlareResult.lower.span(), flow.value());
-    if (!warped) return std::move(warped).error();
-
-    FlowWarpedPair fusionViews = std::move(warped).value();
-    ExposureGainField computedGains;
-    const ExposureGainField* activeGains = options.exposureGains;
     const bool accelerateBlend = options.acceleratedBlend &&
         options.blend.mode == BlendMode::multibandLowHigh &&
         options.blend.masterGain == 1.0 && options.blend.slaveGain == 1.0;
@@ -80,16 +94,33 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
     if (!exposure.statisticsComputer && options.acceleratedBlend)
         exposure.statisticsComputer =
             options.acceleratedBlend->exposureStatisticsComputer();
+    if (accelerateBlend && options.updateDynamicBoundaries &&
+        !options.exposureGains && options.compensate) {
+        auto composed = options.acceleratedBlend->warpAndComposeWithExposure(
+            fullUpper, fullLower, flow.value(), exposure, 0.99F,
+            options.blend.multibandStep);
+        if (!composed) return std::move(composed).error();
+        return FlowSeamStitchResult{std::move(composed.value().seam),
+                                   std::move(flow).value(),
+                                   std::move(composed.value().boundaries),
+                                   std::move(sunGlareResult.gamma)};
+    }
+    ProfileScope warpProfile("PISFlowAB warp complete");
+    auto warped = options.acceleratedBlend
+        ? options.acceleratedBlend->warp(fullUpper, fullLower, flow.value())
+        : warpFlowAlignedPair(fullUpper, fullLower, flow.value());
+    warpProfile.finish();
+    if (!warped) return std::move(warped).error();
+
+    FlowWarpedPair fusionViews = std::move(warped).value();
+    ExposureGainField computedGains;
+    const ExposureGainField* activeGains = options.exposureGains;
     if (accelerateBlend && options.updateDynamicBoundaries) {
         const float threshold =
             activeGains == nullptr && !options.compensate &&
                     !options.compensatedCoverageWithoutExposureGains
                 ? 0.5F : 0.99F;
-        auto composed = activeGains == nullptr && options.compensate
-            ? options.acceleratedBlend->composeWithExposure(
-                fusionViews.upper.span(), fusionViews.lower.span(), exposure,
-                threshold, options.blend.multibandStep)
-            : options.acceleratedBlend->compose(
+        auto composed = options.acceleratedBlend->compose(
                 fusionViews.upper.span(), fusionViews.lower.span(), activeGains,
                 threshold, options.blend.multibandStep);
         if (!composed) return std::move(composed).error();

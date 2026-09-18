@@ -370,7 +370,7 @@ if(PANOSTITCHKIT_BUILD_TESTS)
     add_executable(pano_test_flow_gray_reference
         tests/test_flow_gray_cache.cpp src/optical_flow.cpp)
     target_compile_definitions(pano_test_flow_gray_reference
-        PRIVATE PANO_TEST_UNCACHED_GRAY_BYTES=1)
+        PRIVATE PANO_TEST_UNCACHED_GRAY_BYTES=1 PANO_TEST_SERIAL_DIRECTIONS=1)
     foreach(target pano_test_flow_gray_cache pano_test_flow_gray_reference)
         target_link_libraries(${target} PRIVATE Pano::RecipeStudio1211)
         set_target_properties(${target} PROPERTIES

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <utility>
 
@@ -1917,8 +1918,20 @@ Result<BidirectionalFlow> estimatePisFlowCore(
         buildPyramid(std::move(second_base), options.coarsestScale);
 
     // Studio 分别以 cur_dir=-1 和 cur_dir=+1 分派两个 PIS 方向。
+#if defined(PANO_TEST_SERIAL_DIRECTIONS)
     DenseFlow forward = estimateOneDirection(first_pyramid, second_pyramid, -1);
     DenseFlow backward = estimateOneDirection(second_pyramid, first_pyramid, 1);
+#else
+    // Directions only read the completed pyramids and own all search state.
+    // Join before touching the shared temporal history; never parallelize the
+    // dependency-ordered patch propagation within a direction.
+    auto forwardTask = std::async(std::launch::async, [&] {
+        platforms::host::applyWorkerQosClass();
+        return estimateOneDirection(first_pyramid, second_pyramid, -1);
+    });
+    DenseFlow backward = estimateOneDirection(second_pyramid, first_pyramid, 1);
+    DenseFlow forward = forwardTask.get();
+#endif
     if (temporal_state != nullptr) {
         applyProductTemporalFilter(
             &forward, &backward,

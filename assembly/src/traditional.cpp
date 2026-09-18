@@ -5,12 +5,23 @@
 
 #include "pano/recipes/traditional/compute.hpp"
 #include "pano/recipes/traditional/metal_blend.hpp"
+#include "pano/platforms/metal/resource_access.hpp"
 
 namespace pano::assembly {
 namespace {
 
 namespace oq = pano::recipes::studio1211;
 namespace traditional = pano::recipes::traditional;
+
+class SharedTraditionalCompute final : public traditional::TraditionalHostCompute {
+public:
+    using TraditionalHostCompute::TraditionalHostCompute;
+    bool supports(const ComputeRequest& request) const override {
+        return request.output.channels == ChannelOrder::bgra &&
+            request.output.width <= 16384 && request.output.height <= 4096 &&
+            TraditionalHostCompute::supports(request);
+    }
+};
 
 class TraditionalFlowBinding final : public StageBinding {
 public:
@@ -53,7 +64,7 @@ Status registerTraditional(Machine& machine) {
         if (accelerated) {
             blend = std::move(accelerated).value();
             machine.noteBackend("recipe.traditional.multiband", true,
-                                "Metal warp/exposure statistics/compensation/coverage/multiband with host staging");
+                                "Metal low preparation/warp/exposure statistics/compensation/coverage/multiband; CPU flow and gain solvers");
         } else {
             machine.noteBackend("recipe.traditional.multiband", false,
                                 accelerated.error().message());
@@ -70,8 +81,20 @@ Status registerTraditional(Machine& machine) {
                             added.error().message());
         return added;
     }
+    if (blend && machine.gpuDevice()) {
+        auto pool = machine.gpu()->metalPool;
+        pool->setLinearBgraImageLimit(16384, 4096);
+        auto mapped = std::make_shared<platforms::metal::MetalResourceAccess>(pool, access);
+        if (auto status = machine.registry().addPerSession<ComputeProviding>(
+                "traditional.metal.shared", *machine.gpuDevice(),
+                [mapped, blend]() -> std::shared_ptr<ComputeProviding> {
+                    return std::make_shared<SharedTraditionalCompute>(
+                        mapped, platforms::metal::kMetalDomain, blend);
+                }); !status) return status;
+    }
     machine.noteBackend("recipe.traditional.flow", true,
-                        "host PISFlowAB（无模型）");
+                        blend ? "shared Metal seams; CPU PISFlowAB + Metal image passes (no model)"
+                              : "host PISFlowAB（无模型）");
     return success();
 }
 

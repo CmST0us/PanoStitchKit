@@ -3,7 +3,8 @@
 // 与主机域的那份对照着看：租约、代次、回收的规则完全相同，**唯一的实质差别**
 // 是可映射性——而那一条差别正是资源域这个概念存在的理由。
 //
-//   * `MTLTexture` 没有 contents，所以纹理一律不可映射，`mapRead` 如实拒绝；
+//   * 普通 `MTLTexture` 不可映射，`mapRead` 如实拒绝；显式启用的
+//     buffer-backed RGBA/BGRA 纹理可以映射，并遵守完成事件与租约生命周期；
 //   * shared 的 `MTLBuffer` 有 contents，所以缓冲是真映射；
 //   * 读纹理必须走显式的 `copyToHost`，它会计数、会进预算、会出现在诊断里。
 //
@@ -223,11 +224,17 @@ void testTexturesAreNotMappableButBuffersAre(MetalContext& context) {
     }
 }
 
-void testLinearImages(MetalContext& context) {
+void testLinearImages(MetalContext& context, ChannelOrder order) {
     auto pool = MetalResourcePool::create(context).value();
     pool->setLinearImageLimit(960, 96);
+    if (order == ChannelOrder::bgra) {
+        auto ordinary = pool->acquireImage(bgra8(17, 9));
+        check(ordinary && !contains(ordinary.value().descriptor().access, Access::hostMappable),
+              "BGRA stays unmappable without explicit opt-in");
+        pool->setLinearBgraImageLimit(960, 96);
+    }
     MetalResourceAccess access{pool, std::make_shared<HostResourceAccess>(HostResourcePool::create())};
-    auto d = bgra8(17, 9); d.channels = ChannelOrder::rgba;
+    auto d = bgra8(17, 9); d.channels = order;
     ResourceDescriptor old;
     std::unique_ptr<MappedImageView> held;
     {
@@ -495,7 +502,8 @@ int main() {
     testLeaseLifecycle(context);
     testTexturesAreNotMappableButBuffersAre(context);
     testExplicitTransferRoundTrip(context);
-    testLinearImages(context);
+    testLinearImages(context, ChannelOrder::rgba);
+    testLinearImages(context, ChannelOrder::bgra);
 
     if (failures != 0) {
         std::printf("\n%d 处不满足\n", failures);

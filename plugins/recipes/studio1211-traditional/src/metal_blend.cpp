@@ -25,6 +25,48 @@ using namespace metal;
 struct Params { uint w, h; int step; uint red, eye; int deviceType;
  float threshold, validDifference, maskedDifference;
  uint gridW,gridH;float scaleW,scaleH; };
+uint4 pisLowSample(device const uchar4* image,uint w,uint h,float x,float y) {
+ float2 pos=float2(x,y),base=floor(pos);
+ int2 a=clamp(int2(base),int2(0),int2(w-1,h-1));
+ int2 b=clamp(int2(base)+1,int2(0),int2(w-1,h-1));
+ float2 f=floor((pos-base)*256.0f+0.5f)*(1.0f/256.0f);
+ float4 tl=float4(image[a.y*w+a.x]),tr=float4(image[a.y*w+b.x]);
+ float4 bl=float4(image[b.y*w+a.x]),br=float4(image[b.y*w+b.x]);
+ float4 top=fma(tr-tl,f.x,tl),bottom=fma(br-bl,f.x,bl);
+ return uint4(floor(fma(fma(bottom-top,f.y,top),16.0f,0.5f)));
+}
+float4 pisLowNormalized(uint4 i,constant float* table) {
+ return float4(table[i.r],table[i.g],table[i.b],table[i.a]);
+}
+constant float lowWeights[25]={
+ .0144195556640625f,.0280914306640625f,.035064697265625f,.0280914306640625f,.0144195556640625f,
+ .0280914306640625f,.0546875f,.06829833984375f,.0546875f,.0280914306640625f,
+ .035064697265625f,.06829833984375f,.0853271484375f,.06829833984375f,.035064697265625f,
+ .0280914306640625f,.0546875f,.06829833984375f,.0546875f,.0280914306640625f,
+ .0144195556640625f,.0280914306640625f,.035064697265625f,.0280914306640625f,.0144195556640625f};
+kernel void pisLowResize(constant Params& p [[buffer(0)]],
+ device const uchar4* input [[buffer(1)]],device uchar4* output [[buffer(2)]],
+ device const float* axes [[buffer(3)]],constant float* table [[buffer(4)]],
+ uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w || g.y>=p.h)return;
+ float4 value=pisLowNormalized(pisLowSample(input,p.gridW,p.gridH,axes[g.x],axes[p.w+g.y]),table);
+ output[g.y*p.w+g.x]=uchar4(rint(clamp(float4(half4(value)),0.0f,1.0f)*255.0f));
+}
+kernel void pisLowGaussian(constant Params& p [[buffer(0)]],
+ device const uchar4* input [[buffer(1)]],device uchar4* output [[buffer(2)]],
+ device const float* axes [[buffer(3)]],constant float* table [[buffer(4)]],
+ uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w || g.y>=p.h)return;
+ float3 sum=0;
+ for(uint y=0;y<5;++y)for(uint x=0;x<5;++x){
+  float4 value=pisLowNormalized(pisLowSample(input,p.gridW,p.gridH,
+    axes[g.x*6+x],axes[p.w*6+g.y*6+y]),table);
+  sum=fma(value.rgb,lowWeights[y*5+x],sum);
+ }
+ float4 center=pisLowNormalized(pisLowSample(input,p.gridW,p.gridH,
+   axes[g.x*6+5],axes[p.w*6+g.y*6+5]),table);
+ output[g.y*p.w+g.x]=uchar4(rint(clamp(float4(sum,center.a),0.0f,1.0f)*255.0f));
+}
 float4 pisWarpSample(device const uchar4* image, uint w,uint h,float x,float y) {
  float2 p=clamp(float2(x,y)-0.5f,float2(0),float2(w-1,h-1));
  uint2 a=uint2(floor(p)),b=min(a+1,uint2(w-1,h-1));float2 f=p-float2(a);
@@ -275,7 +317,8 @@ struct Params {
 };
 
 class MetalBlend final : public studio1211::FlowSeamBlending,
-                         public studio1211::ExposureStatisticsComputing {
+                         public studio1211::ExposureStatisticsComputing,
+                         public studio1211::AbLowImagePreparing {
     m::MetalContext context_;
     std::unique_ptr<m::MetalResourceCache> cache_;
     // A composition transaction calls the ordinary statistics/compose methods
@@ -347,8 +390,9 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
             return std::move(normalization).error();
         for (unsigned i = 0; i < 256; ++i)
             static_cast<float*>(normalization.value().contents)[i] = float(i) / 255.0F;
-        for (auto name : {"pisGaussian", "pisBlend", "pisCompensate", "pisBounds",
-                          "pisHistogram", "pisColorStatistics", "pisWarp"}) {
+        for (auto name :
+             {"pisGaussian", "pisBlend", "pisCompensate", "pisBounds", "pisHistogram",
+              "pisColorStatistics", "pisWarp", "pisLowResize", "pisLowGaussian"}) {
             auto p = context_.computePipeline(name);
             if (!p)
                 return std::move(p).error();
@@ -356,12 +400,183 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         return success();
     }
 
+    studio1211::AbLowImagePreparing* lowImagePreparer() noexcept override {
+        return this;
+    }
+
+    Result<studio1211::AbLowImagePair> prepareLow(h::ImageSpan upper,
+                                                  h::ImageSpan lower, std::size_t width,
+                                                  std::size_t height) override {
+        if (!supported(upper) || !supported(lower) || width == 0 || height == 0 ||
+            width > 16384 || height > 16384 ||
+            upper.descriptor.width != lower.descriptor.width ||
+            upper.descriptor.height != lower.descriptor.height ||
+            upper.descriptor.channels != lower.descriptor.channels)
+            return studio1211::prepareAbLowImages(upper, lower, width, height);
+        std::lock_guard lock(mutex_);
+        m::AutoreleasePool pool(context_.runtime());
+        auto a = upload("low-source-upper", upper),
+             b = upload("low-source-lower", lower);
+        if (!a)
+            return std::move(a).error();
+        if (!b)
+            return std::move(b).error();
+        auto table = cache_->buffer("low-normalization", 4081 * sizeof(float));
+        if (!table)
+            return std::move(table).error();
+        for (unsigned i = 0; i <= 4080; ++i)
+            static_cast<float*>(table.value().contents)[i] = float(i) / 4080.0F;
+        std::vector<std::pair<std::size_t, std::size_t>> levels;
+        std::size_t sw = upper.descriptor.width, sh = upper.descriptor.height;
+        if (sh / 2 >= height * 4) {
+            auto w = sw, h = sh;
+            do {
+                w /= 2;
+                h /= 2;
+                levels.emplace_back(w, h);
+            } while (h > height * 4);
+        }
+        levels.emplace_back(width, height);
+        void* command =
+            context_.runtime().send<void*>(context_.commandQueue(), "commandBuffer");
+        if (!command)
+            return makeError(domain::platform, ErrorCode::internalError,
+                             "Missing low-image command buffer");
+        Buffer first = a.value(), second = b.value();
+        for (std::size_t level = 0; level < levels.size(); ++level) {
+            const auto [w, h] = levels[level];
+            if (!w || !h)
+                return studio1211::prepareAbLowImages(upper, lower, width, height);
+            const bool gaussian = level + 1 == levels.size();
+            const std::string suffix = std::to_string(level);
+            auto oa = cache_->buffer("low-upper-" + suffix, w * h * 4);
+            auto ob = cache_->buffer("low-lower-" + suffix, w * h * 4);
+            auto axes = cache_->buffer("low-axes-" + suffix,
+                                       (w + h) * (gaussian ? 6 : 1) * sizeof(float));
+            if (!oa)
+                return std::move(oa).error();
+            if (!ob)
+                return std::move(ob).error();
+            if (!axes)
+                return std::move(axes).error();
+            auto* values = static_cast<float*>(axes.value().contents);
+            const auto fillAxis = [&](std::size_t count, std::size_t source,
+                                      float* out) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    const float texture = (float(i) + 0.5F) / float(count);
+                    if (gaussian) {
+                        for (int k = -2; k <= 2; ++k)
+                            out[i * 6 + std::size_t(k + 2)] =
+                                (float(k) / float(source) + texture) * float(source) -
+                                0.5F;
+                        out[i * 6 + 5] = texture * float(source) - 0.5F;
+                    } else
+                        out[i] = texture * float(source) - 0.5F;
+                }
+            };
+            fillAxis(w, sw, values);
+            fillAxis(h, sh, values + w * (gaussian ? 6 : 1));
+            Params p{std::uint32_t(w), std::uint32_t(h), 2};
+            p.gridW = sw;
+            p.gridH = sh;
+            void* firstBuffers[] = {first.buffer, oa.value().buffer,
+                                    axes.value().buffer, table.value().buffer};
+            void* secondBuffers[] = {second.buffer, ob.value().buffer,
+                                     axes.value().buffer, table.value().buffer};
+            const char* kernel = gaussian ? "pisLowGaussian" : "pisLowResize";
+            if (auto st = dispatch(command, kernel, p, firstBuffers); !st)
+                return std::move(st).error();
+            if (auto st = dispatch(command, kernel, p, secondBuffers); !st)
+                return std::move(st).error();
+            first = oa.value();
+            second = ob.value();
+            sw = w;
+            sh = h;
+        }
+        if (auto st =
+                m::commitAndWait(context_.runtime(), command, "PISFlowAB low images");
+            !st)
+            return std::move(st).error();
+        ImageDescriptor d;
+        d.width = width;
+        d.height = height;
+        d.channels = upper.descriptor.channels;
+        d.sample = SampleType::unorm8;
+        d.hasAlpha = true;
+        auto outA = h::ImageBuffer::allocate(d), outB = h::ImageBuffer::allocate(d);
+        if (!outA)
+            return std::move(outA).error();
+        if (!outB)
+            return std::move(outB).error();
+        std::memcpy(outA.value().pixels.data(), first.contents, width * height * 4);
+        std::memcpy(outB.value().pixels.data(), second.contents, width * height * 4);
+        return studio1211::AbLowImagePair{std::move(outA).value(),
+                                          std::move(outB).value()};
+    }
+
     Result<studio1211::FlowWarpedPair>
     warp(h::ImageSpan upper, h::ImageSpan lower,
          const studio1211::BidirectionalFlow& flow) override {
+        return warpThen<studio1211::FlowWarpedPair>(
+            upper, lower, flow,
+            [](const ImageDescriptor& descriptor, Buffer a,
+               Buffer b) -> Result<studio1211::FlowWarpedPair> {
+                auto first = h::ImageBuffer::allocate(descriptor),
+                     second = h::ImageBuffer::allocate(descriptor);
+                if (!first)
+                    return std::move(first).error();
+                if (!second)
+                    return std::move(second).error();
+                const auto bytes =
+                    std::size_t(descriptor.width) * descriptor.height * 4;
+                std::memcpy(first.value().pixels.data(), a.contents, bytes);
+                std::memcpy(second.value().pixels.data(), b.contents, bytes);
+                return studio1211::FlowWarpedPair{std::move(first).value(),
+                                                  std::move(second).value()};
+            },
+            [&] { return studio1211::warpFlowAlignedPair(upper, lower, flow); });
+    }
+
+    Result<studio1211::FlowSeamComposition>
+    warpAndComposeWithExposure(h::ImageSpan upper, h::ImageSpan lower,
+                               const studio1211::BidirectionalFlow& flow,
+                               const studio1211::ExposurePipelineOptions& exposure,
+                               float threshold, std::int32_t bandStep) override {
         const auto fallback = [&] {
-            return studio1211::warpFlowAlignedPair(upper, lower, flow);
+            return FlowSeamBlending::warpAndComposeWithExposure(
+                upper, lower, flow, exposure, threshold, bandStep);
         };
+        // External callbacks retain independent owning intermediates and cannot
+        // re-enter and overwrite this transaction's private warp buffers.
+        if (exposure.statisticsComputer != this)
+            return fallback();
+        return warpThen<studio1211::FlowSeamComposition>(
+            upper, lower, flow,
+            [&](const ImageDescriptor& descriptor, Buffer a, Buffer b) {
+                const auto stride = std::size_t(descriptor.width) * 4;
+                h::ImageSpan first{static_cast<const std::uint8_t*>(a.contents), stride,
+                                   descriptor};
+                h::ImageSpan second{static_cast<const std::uint8_t*>(b.contents),
+                                    stride, descriptor};
+                const PreparedPair prepared{first, second, a, b};
+                struct Scope {
+                    const PreparedPair*& slot;
+                    const PreparedPair* previous;
+                    ~Scope() { slot = previous; }
+                } scope{prepared_, prepared_};
+                prepared_ = &prepared;
+                return FlowSeamBlending::composeWithExposure(first, second, exposure,
+                                                             threshold, bandStep);
+            },
+            fallback);
+    }
+
+  private:
+    // Callback runs under the cache lock; no borrowed mapped view escapes it.
+    template <typename Output, typename Finish, typename Fallback>
+    Result<Output> warpThen(h::ImageSpan upper, h::ImageSpan lower,
+                            const studio1211::BidirectionalFlow& flow, Finish finish,
+                            Fallback fallback) {
         const auto grid = flow.alignmentGrid.span();
         if (!supported(upper) || !supported(lower) || !grid.validate() ||
             upper.descriptor.width != lower.descriptor.width ||
@@ -437,18 +652,10 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         descriptor.sample = SampleType::unorm8;
         descriptor.channels = upper.descriptor.channels;
         descriptor.hasAlpha = true;
-        auto first = h::ImageBuffer::allocate(descriptor),
-             second = h::ImageBuffer::allocate(descriptor);
-        if (!first)
-            return std::move(first).error();
-        if (!second)
-            return std::move(second).error();
-        std::memcpy(first.value().pixels.data(), oa.value().contents, bytes);
-        std::memcpy(second.value().pixels.data(), ob.value().contents, bytes);
-        return studio1211::FlowWarpedPair{std::move(first).value(),
-                                          std::move(second).value()};
+        return finish(descriptor, oa.value(), ob.value());
     }
 
+  public:
     studio1211::ExposureStatisticsComputing*
     exposureStatisticsComputer() noexcept override {
         return this;

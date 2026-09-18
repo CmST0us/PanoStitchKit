@@ -367,8 +367,8 @@ int main() {
     auto a = h::ImageBuffer::allocate(d), b = h::ImageBuffer::allocate(d);
     if (!a || !b)
         return 1;
-    s::PisTemporalState cpuState, gpuState;
-    s::ExposureTemporalState cpuExposure, gpuExposure;
+    s::PisTemporalState cpuState, gpuState, bgraState;
+    s::ExposureTemporalState cpuExposure, gpuExposure, bgraExposure;
     for (unsigned frame = 0; frame < 3; ++frame) {
         for (unsigned y = 0; y < d.height; ++y)
             for (unsigned x = 0; x < d.width; ++x) {
@@ -396,6 +396,63 @@ int main() {
         if (cpu.value().seam.pixels != metal.value().seam.pixels) {
             std::printf("Integrated frame %u differs\n", frame);
             ++failures;
+        }
+        auto bgraA = h::reorderRedBlue(a.value().span(), ChannelOrder::bgra);
+        auto bgraB = h::reorderRedBlue(b.value().span(), ChannelOrder::bgra);
+        if (!bgraA || !bgraB)
+            return 1;
+        options.temporalState = &bgraState;
+        options.exposure.temporal_state = &bgraExposure;
+        auto bgra =
+            s::stitchFlowSeams(bgraA.value().span(), bgraB.value().span(), options);
+        if (!bgra)
+            return 1;
+        auto rgba = h::reorderRedBlue(bgra.value().seam.span(), ChannelOrder::rgba);
+        if (!rgba || rgba.value().pixels != cpu.value().seam.pixels) {
+            std::printf("BGRA integration differs at frame %u\n", frame);
+            return 1;
+        }
+        // The combined transaction borrows private warp buffers, including on
+        // errors and concurrent/reentrant use. Public inputs remain unchanged.
+        if (frame == 0) {
+            const auto savedA = a.value().pixels, savedB = b.value().pixels;
+            s::ExposurePipelineOptions exposure;
+            exposure.statisticsComputer = histogram;
+            auto warped = gpu.value()->warp(a.value().span(), b.value().span(),
+                                            metal.value().flow);
+            if (!warped)
+                return 1;
+            auto split = gpu.value()->composeWithExposure(warped.value().upper.span(),
+                                                          warped.value().lower.span(),
+                                                          exposure, 0.99F, 2);
+            if (!split)
+                return 1;
+            if (gpu.value()->warpAndComposeWithExposure(
+                    a.value().span(), b.value().span(), metal.value().flow, exposure,
+                    2.0F, 2))
+                return 1;
+            auto combined = [&] {
+                return gpu.value()->warpAndComposeWithExposure(
+                    a.value().span(), b.value().span(), metal.value().flow, exposure,
+                    0.99F, 2);
+            };
+            auto concurrent = std::async(std::launch::async, combined);
+            auto first = combined();
+            auto second = concurrent.get();
+            StatisticsProxy proxy{histogram};
+            exposure.statisticsComputer = &proxy;
+            auto external = combined();
+            for (const auto* result : {&first, &second, &external}) {
+                if (!*result ||
+                    result->value().seam.pixels != split.value().seam.pixels ||
+                    result->value().boundaries.firstImageLastValidRow !=
+                        split.value().boundaries.firstImageLastValidRow ||
+                    result->value().boundaries.secondImageFirstValidRow !=
+                        split.value().boundaries.secondImageFirstValidRow)
+                    return 1;
+            }
+            if (a.value().pixels != savedA || b.value().pixels != savedB)
+                return 1;
         }
     }
     h::WarpedMaskBoundaries missing;

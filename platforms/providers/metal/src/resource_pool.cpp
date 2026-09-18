@@ -163,9 +163,11 @@ Result<ResourceDescriptor> MetalResourcePool::acquireTexture(
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "一个分配只能挂一到两个平面");
     }
-    const bool linear = planes.size()==1 && planes[0].width<=linearWidth_ &&
+    const bool linear = planes.size()==1 && ((planes[0].width<=linearWidth_ &&
         planes[0].height<=linearHeight_ &&
-        (planes[0].pixelFormat==pano::platforms::metal::kPixelFormatRgba8Unorm || planes[0].pixelFormat==pano::platforms::metal::kPixelFormatRg32Float);
+        (planes[0].pixelFormat==pano::platforms::metal::kPixelFormatRgba8Unorm || planes[0].pixelFormat==pano::platforms::metal::kPixelFormatRg32Float)) ||
+        (planes[0].width<=linearBgraWidth_ && planes[0].height<=linearBgraHeight_ &&
+         planes[0].pixelFormat==pano::platforms::metal::kPixelFormatBgra8Unorm));
     if(linear)access=access|Access::hostMappable;
     // 只复用**每个平面的描述都完全一致**的空闲分配。更大的纹理不能当小纹理用——
     // 采样坐标会错。这与 `MetalResourceCache` 的规则一致，理由也一致。

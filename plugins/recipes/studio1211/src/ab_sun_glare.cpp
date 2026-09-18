@@ -429,6 +429,23 @@ Result<std::pair<Image, Image>> makeLowPair(
 
 }  // 匿名命名空间
 
+Result<AbLowImagePair> prepareAbLowImages(
+    platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+    std::size_t width, std::size_t height) {
+    auto a = toView(upper), b = toView(lower);
+    if (!a) return std::move(a).error();
+    if (!b) return std::move(b).error();
+    if (width == 0 || height == 0 || height > std::numeric_limits<std::size_t>::max()/4)
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "Invalid low-image geometry");
+    auto valid = validateInputs(a.value(), b.value(), nullptr, {});
+    if (!valid) return std::move(valid).error();
+    auto pair = makeLowPair(a.value(), b.value(), width, height);
+    if (!pair) return std::move(pair).error();
+    return AbLowImagePair{toImageBuffer(std::move(pair.value().first)),
+                          toImageBuffer(std::move(pair.value().second))};
+}
+
 AbSunGlare::AbSunGlare(
     AbSunGlareOptions options)
     : options_(options),
@@ -483,8 +500,9 @@ Result<AbSunGlareResult> AbSunGlare::process(
     }
 
     // calcSunGlare/calcBidirection 无条件先刷新 low 纹理，随后才判断开关与 gamma。
-    auto low_pair = makeLowPair(
-        upper, lower, target_width, target_height);
+    auto low_pair = options_.low_preparer
+        ? options_.low_preparer->prepareLow(upperSpan, lowerSpan, target_width, target_height)
+        : prepareAbLowImages(upperSpan, lowerSpan, target_width, target_height);
     if (!low_pair) {
         return std::move(low_pair).error();
     }
@@ -492,8 +510,8 @@ Result<AbSunGlareResult> AbSunGlare::process(
 
     if (options_.enable_sun_glare && gamma != nullptr) {
         auto rendered = pass_.render(toSpan(upper), toSpan(lower),
-                                     toSpan(lows.first.view()),
-                                     toSpan(lows.second.view()),
+                                     lows.first.span(),
+                                     lows.second.span(),
                                      gamma->width, gamma->height);
         if (!rendered) {
             return std::move(rendered).error();
@@ -504,17 +522,19 @@ Result<AbSunGlareResult> AbSunGlare::process(
             std::move(result.lower),
             std::optional<platforms::host::ImageBuffer>(
                 std::move(result.gamma)),
-            toImageBuffer(std::move(lows.first)),
-            toImageBuffer(std::move(lows.second)),
+            std::move(lows.first),
+            std::move(lows.second),
             true,
         };
     }
 
-    auto upper_copy = copyImage(upper);
+    auto upper_copy = options_.copy_unmodified_full ? copyImage(upper)
+                                                   : Result<Image>{Image{}};
     if (!upper_copy) {
         return std::move(upper_copy).error();
     }
-    auto lower_copy = copyImage(lower);
+    auto lower_copy = options_.copy_unmodified_full ? copyImage(lower)
+                                                   : Result<Image>{Image{}};
     if (!lower_copy) {
         return std::move(lower_copy).error();
     }
@@ -534,8 +554,8 @@ Result<AbSunGlareResult> AbSunGlare::process(
         toImageBuffer(std::move(upper_copy).value()),
         toImageBuffer(std::move(lower_copy).value()),
         std::move(gammaOut),
-        toImageBuffer(std::move(lows.first)),
-        toImageBuffer(std::move(lows.second)),
+        std::move(lows.first),
+        std::move(lows.second),
         false,
     };
 }
