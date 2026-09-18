@@ -3,10 +3,13 @@
 // 这些性质决定接缝两侧如何过渡。它们看起来只是几条曲线，但夹取顺序和区间
 // 修复的分支会改变最低位，而最低位在长序列上累积成可见的接缝亮度跳变。
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 
 #include "pano/recipes/studio1211/multiband_weights.hpp"
+#include "pano/recipes/studio1211/multiband.hpp"
 
 namespace {
 
@@ -135,9 +138,102 @@ void testSeamCentresTheTransition() {
     CHECK(below.highImageR == 1.0F);
 }
 
+// Scalar oracle retains the original spatial tap order, normalization and
+// rounding. Exercise padded rows, tiny edges and both parallel/serial sizes.
+void testPixelParity() {
+    constexpr std::array<float, 25> kernel{
+        .002969F, .013306F, .021938F, .013306F, .002969F, .013306F, .059634F,
+        .098320F, .059634F, .013306F, .021938F, .098320F, .162103F, .098320F,
+        .021938F, .013306F, .059634F, .098320F, .059634F, .013306F, .002969F,
+        .013306F, .021938F, .013306F, .002969F};
+    for (auto format : {pano::ChannelOrder::r, pano::ChannelOrder::rgb,
+                        pano::ChannelOrder::rgba, pano::ChannelOrder::bgra}) {
+        const auto channels = pano::bytesPerPixel(pano::SampleType::unorm8, format);
+        for (const auto size :
+             {std::array<unsigned, 2>{1, 1}, {2, 3}, {37, 19}, {129, 65}}) {
+            const auto width = size[0], height = size[1];
+            pano::ImageDescriptor descriptor;
+            descriptor.width = width;
+            descriptor.height = height;
+            descriptor.sample = pano::SampleType::unorm8;
+            descriptor.channels = format;
+            descriptor.bitsPerSample = 8;
+            descriptor.hasAlpha = channels == 4;
+            const auto stride = width * channels + 13;
+            std::vector<std::uint8_t> a(stride * height), b(stride * height);
+            std::uint32_t state = 12345;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                state = state * 1664525U + 1013904223U;
+                a[i] = state >> 24;
+                state = state * 1664525U + 1013904223U;
+                b[i] = state >> 24;
+            }
+            pano::platforms::host::ImageSpan left{a.data(), stride, descriptor};
+            pano::platforms::host::ImageSpan right{b.data(), stride, descriptor};
+            const auto blur = [&](const auto& image, int x, int y, std::size_t c) {
+                float sum = 0;
+                unsigned k = 0;
+                for (int dy = -2; dy <= 2; ++dy)
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const auto sx = std::clamp(x + dx, 0, int(width) - 1);
+                        const auto sy = std::clamp(y + dy, 0, int(height) - 1);
+                        sum += (float(image.row(sy)[sx * channels + c]) / 255.0F) *
+                               kernel[k++];
+                    }
+                return std::round(std::clamp(sum, 0.0F, 1.0F) * 255.0F) / 255.0F;
+            };
+            std::vector<std::int32_t> last(width), first(width);
+            for (unsigned x = 0; x < width; ++x) {
+                last[x] = (x * 7) % height;
+                first[x] = (x * 11) % height;
+            }
+            for (bool seam : {false, true}) {
+                MultiBandOptions options;
+                if (seam)
+                    options.seam_y.assign(width, height / 2);
+                auto result =
+                    blendMultiBandLowHigh(left, right, last, first, options);
+                CHECK(result);
+                if (!result)
+                    continue;
+                bool equal = true;
+                for (unsigned y = 0; y < height; ++y)
+                    for (unsigned x = 0; x < width; ++x) {
+                        const auto w =
+                            seam ? multiBandSeamLowHighWeights(
+                                       last[x], first[x], options.seam_y[x], height,
+                                       y, options.band_step)
+                                 : multiBandLowHighWeights(last[x], first[x], height,
+                                                           y, options.band_step);
+                        for (std::size_t c = 0; c < channels; ++c) {
+                            const float l = blur(left, x, y, c),
+                                        r = blur(right, x, y, c);
+                            const float hl =
+                                float(left.row(y)[x * channels + c]) / 255.0F - l;
+                            const float hr =
+                                float(right.row(y)[x * channels + c]) / 255.0F - r;
+                            const float low =
+                                l * (1.0F - w.lowImageR) + r * w.lowImageR;
+                            const float high =
+                                hl * (1.0F - w.highImageR) + hr * w.highImageR;
+                            const auto expected = std::lround(
+                                std::clamp(low + high * w.highFrequencyScale, 0.0F,
+                                           1.0F) *
+                                255.0F);
+                            equal &=
+                                result.value().row(y)[x * channels + c] == expected;
+                        }
+                    }
+                CHECK(equal);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    testPixelParity();
     testDegenerateHeightYieldsNeutralWeights();
     testWeightsAreBounded();
     testTransitionIsMonotonic();

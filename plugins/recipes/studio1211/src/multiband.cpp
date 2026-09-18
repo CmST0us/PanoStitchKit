@@ -76,8 +76,8 @@ float highFrequencyScale(float y, float height) noexcept {
     return 1.0F + pole_weight * 0.5F;
 }
 
-std::vector<float> gaussian5x5(const View& image) {
-    const std::size_t channels = channelCount(image.format);
+template <std::size_t channels>
+std::vector<float> gaussian5x5Channels(const View& image) {
     std::vector<float> output(image.width * image.height * channels, 0.0F);
     const std::int64_t last_x = static_cast<std::int64_t>(image.width - 1);
     const std::int64_t last_y = static_cast<std::int64_t>(image.height - 1);
@@ -88,6 +88,9 @@ std::vector<float> gaussian5x5(const View& image) {
         for (std::size_t y = begin; y < end; ++y) {
             for (std::size_t x = 0; x < image.width; ++x) {
                 float* destination = output.data() + (y * image.width + x) * channels;
+                // Keep independent channel accumulators in registers. Fixed channel
+                // counts allow SIMD without regrouping the 25 spatial taps.
+                std::array<float, channels> sums{};
                 std::size_t kernel_index = 0;
                 for (std::int64_t ky = -2; ky <= 2; ++ky) {
                     const std::size_t source_y = static_cast<std::size_t>(std::clamp(
@@ -100,7 +103,7 @@ std::vector<float> gaussian5x5(const View& image) {
                         const float weight = kDjiGaussian5x5[kernel_index++];
                         const std::uint8_t* source = row + source_x * channels;
                         for (std::size_t channel = 0; channel < channels; ++channel) {
-                            destination[channel] +=
+                            sums[channel] +=
                                 (static_cast<float>(source[channel]) / 255.0F) * weight;
                         }
                     }
@@ -110,7 +113,7 @@ std::vector<float> gaussian5x5(const View& image) {
                 // 累加器的完整精度。
                 for (std::size_t channel = 0; channel < channels; ++channel) {
                     destination[channel] =
-                        std::round(std::clamp(destination[channel], 0.0F, 1.0F) *
+                        std::round(std::clamp(sums[channel], 0.0F, 1.0F) *
                                    255.0F) /
                         255.0F;
                 }
@@ -118,6 +121,14 @@ std::vector<float> gaussian5x5(const View& image) {
         }
     });
     return output;
+}
+
+std::vector<float> gaussian5x5(const View& image) {
+    switch (channelCount(image.format)) {
+        case 1: return gaussian5x5Channels<1>(image);
+        case 3: return gaussian5x5Channels<3>(image);
+        default: return gaussian5x5Channels<4>(image);
+    }
 }
 
 using Float4 = std::array<float, 4>;
@@ -506,46 +517,46 @@ Result<Image> blendMultiBandLowHighFromViews(
     }
     Image output = std::move(allocated).value();
 
-    for (std::size_t y = 0; y < image_l.height; ++y) {
-        const std::uint8_t* row_l = image_l.data + y * image_l.row_stride;
-        const std::uint8_t* row_r = image_r.data + y * image_r.row_stride;
-        std::uint8_t* destination =
-            output.pixels.data() + y * output.row_stride;
-        for (std::size_t x = 0; x < image_l.width; ++x) {
-            const MultiBandWeights weights = options.seam_y.empty()
-                ? multiBandLowHighWeights(
-                      imageL_last_valid_row[x], imageR_first_valid_row[x],
-                      image_l.height, y, options.band_step)
-                : multiBandSeamLowHighWeights(
-                      imageL_last_valid_row[x], imageR_first_valid_row[x],
-                      options.seam_y[x], image_l.height, y,
-                      options.band_step);
-            const float low_l_weight = 1.0F - weights.lowImageR;
-            const float high_l_weight = 1.0F - weights.highImageR;
-            const std::size_t image_offset =
-                (y * image_l.width + x) * channels;
-            const std::size_t row_offset = x * channels;
-            for (std::size_t channel = 0; channel < channels; ++channel) {
-                const float low_l = gaussian_l[image_offset + channel];
-                const float low_r = gaussian_r[image_offset + channel];
-                const float high_l =
-                    static_cast<float>(row_l[row_offset + channel]) / 255.0F -
-                    low_l;
-                const float high_r =
-                    static_cast<float>(row_r[row_offset + channel]) / 255.0F -
-                    low_r;
-                const float low = low_l * low_l_weight +
-                                  low_r * weights.lowImageR;
-                const float high = high_l * high_l_weight +
-                                   high_r * weights.highImageR;
-                const float value =
-                    low + high * weights.highFrequencyScale;
-                destination[row_offset + channel] =
-                    static_cast<std::uint8_t>(std::lround(
-                        std::clamp(value, 0.0F, 1.0F) * 255.0F));
+    platforms::host::parallelForRows(image_l.height, [&](std::size_t begin,
+                                                       std::size_t end) {
+        for (std::size_t y = begin; y < end; ++y) {
+            const std::uint8_t* row_l = image_l.data + y * image_l.row_stride;
+            const std::uint8_t* row_r = image_r.data + y * image_r.row_stride;
+            std::uint8_t* destination = output.pixels.data() + y * output.row_stride;
+            for (std::size_t x = 0; x < image_l.width; ++x) {
+                const MultiBandWeights weights =
+                    options.seam_y.empty()
+                        ? multiBandLowHighWeights(
+                              imageL_last_valid_row[x], imageR_first_valid_row[x],
+                              image_l.height, y, options.band_step)
+                        : multiBandSeamLowHighWeights(
+                              imageL_last_valid_row[x], imageR_first_valid_row[x],
+                              options.seam_y[x], image_l.height, y,
+                              options.band_step);
+                const float low_l_weight = 1.0F - weights.lowImageR;
+                const float high_l_weight = 1.0F - weights.highImageR;
+                const std::size_t image_offset = (y * image_l.width + x) * channels;
+                const std::size_t row_offset = x * channels;
+                for (std::size_t channel = 0; channel < channels; ++channel) {
+                    const float low_l = gaussian_l[image_offset + channel];
+                    const float low_r = gaussian_r[image_offset + channel];
+                    const float high_l =
+                        static_cast<float>(row_l[row_offset + channel]) / 255.0F -
+                        low_l;
+                    const float high_r =
+                        static_cast<float>(row_r[row_offset + channel]) / 255.0F -
+                        low_r;
+                    const float low =
+                        low_l * low_l_weight + low_r * weights.lowImageR;
+                    const float high =
+                        high_l * high_l_weight + high_r * weights.highImageR;
+                    const float value = low + high * weights.highFrequencyScale;
+                    destination[row_offset + channel] = static_cast<std::uint8_t>(
+                        std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
+                }
             }
         }
-    }
+    });
     return output;
 }
 

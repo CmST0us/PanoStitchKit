@@ -132,6 +132,7 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         return result;
     }
     if (activeGains == nullptr && options.compensate) {
+        ProfileScope profile{"PISFlowAB exposure statistics"};
         auto calculated = computeExposureGainField(
             fusionViews.upper.span(), fusionViews.lower.span(), exposure);
         if (!calculated) return std::move(calculated).error();
@@ -139,6 +140,7 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         activeGains = &computedGains;
     }
     if (activeGains != nullptr) {
+        ProfileScope profile{"PISFlowAB exposure apply"};
         auto compensated = applyExposureCompensation(
             fusionViews.upper.span(), fusionViews.lower.span(), *activeGains);
         if (!compensated) return std::move(compensated).error();
@@ -148,6 +150,7 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
 
     platforms::host::WarpedMaskBoundaries boundaries;
     if (options.updateDynamicBoundaries) {
+        ProfileScope profile{"PISFlowAB boundaries"};
         // AI 颜色那条路由没跑普通补偿，却仍要按"已补偿"用 0.99 重扫。
         const float coverageThreshold =
             activeGains == nullptr &&
@@ -162,6 +165,7 @@ Result<FlowSeamStitchResult> stitchFlowSeams(
         boundaries = *staticBoundaries;
     }
 
+    ProfileScope blendProfile{"PISFlowAB blend"};
     auto seam = accelerateBlend
         ? options.acceleratedBlend->multiband(fusionViews.upper.span(),
                                             fusionViews.lower.span(), boundaries,
