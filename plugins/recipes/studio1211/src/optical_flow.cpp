@@ -1698,7 +1698,7 @@ struct FlowSampleAxis {
 };
 
 FlowSampleAxis flowSampleAxis(float normalized, std::size_t extent) {
-    const float source = normalized * static_cast<float>(extent) - 0.5F;
+    const float source = std::fma(normalized, static_cast<float>(extent), -0.5F);
     const float clamped = std::clamp(source, 0.0F, static_cast<float>(extent - 1));
     const auto first = static_cast<std::size_t>(std::floor(clamped));
     return {first, std::min(first + 1, extent - 1),
@@ -1721,10 +1721,9 @@ std::array<float, 2> sampleFlowNormalized(const FlowView& flow,
             flow.data[y1 * flow.row_stride + x0 * 2 + channel];
         const float bottom_right =
             flow.data[y1 * flow.row_stride + x1 * 2 + channel];
-        const float top = top_left + (top_right - top_left) * tx;
-        const float bottom = bottom_left +
-                             (bottom_right - bottom_left) * tx;
-        output[channel] = top + (bottom - top) * ty;
+        const float top = std::fma(top_right - top_left, tx, top_left);
+        const float bottom = std::fma(bottom_right - bottom_left, tx, bottom_left);
+        output[channel] = std::fma(bottom - top, ty, top);
     }
     return output;
 }
@@ -1747,16 +1746,16 @@ void sampleImageAtCenter(const View& image,
     const std::uint8_t* row0 = image.data + y0 * image.row_stride;
     const std::uint8_t* row1 = image.data + y1 * image.row_stride;
     for (std::size_t channel = 0; channel < channels; ++channel) {
-        const float top =
-            static_cast<float>(row0[x0 * channels + channel]) +
+        const float top = std::fma(
             (static_cast<float>(row0[x1 * channels + channel]) -
-             static_cast<float>(row0[x0 * channels + channel])) * tx;
-        const float bottom =
-            static_cast<float>(row1[x0 * channels + channel]) +
+             static_cast<float>(row0[x0 * channels + channel])), tx,
+            static_cast<float>(row0[x0 * channels + channel]));
+        const float bottom = std::fma(
             (static_cast<float>(row1[x1 * channels + channel]) -
-             static_cast<float>(row1[x0 * channels + channel])) * tx;
+             static_cast<float>(row1[x0 * channels + channel])), tx,
+            static_cast<float>(row1[x0 * channels + channel]));
         destination[channel] = static_cast<std::uint8_t>(std::lround(
-            std::clamp(top + (bottom - top) * ty, 0.0F, 255.0F)));
+            std::clamp(std::fma(bottom - top, ty, top), 0.0F, 255.0F)));
     }
 }
 
@@ -2136,10 +2135,12 @@ Result<WarpedPairInternal> warpFlowAlignedPairFromViews(
 
                 // FlowResizeWithRGBAWarpFragment 先在像素中心坐标中检查范围，再为
                 // 纹理采样器做归一化。
-                float upper_center_y = (height - options.scaleFactorH * flow[1]) * t;
+                // Explicit contraction matches the Metal oracle on every
+                // compiler; GCC and Clang otherwise choose different FMA terms.
+                float upper_center_y = std::fma(-options.scaleFactorH, flow[1], height) * t;
                 if (upper_center_y >= 0.0F && upper_center_y < height) {
                     float upper_center_x =
-                        width * u - options.scaleFactorH * flow[0] * t;
+                        std::fma(width, u, (options.scaleFactorH * flow[0]) * (-t));
                     if (upper_center_x < 0.0F) {
                         upper_center_x += width;
                     }
@@ -2154,10 +2155,10 @@ Result<WarpedPairInternal> warpFlowAlignedPairFromViews(
 
                 const float one_minus_t = 1.0F - t;
                 float lower_center_y =
-                    height * t + options.scaleFactorW * flow[1] * one_minus_t;
+                    std::fma(height, t, (options.scaleFactorW * flow[1]) * one_minus_t);
                 if (lower_center_y >= 0.0F && lower_center_y < height) {
                     float lower_center_x =
-                        width * u + options.scaleFactorW * flow[0] * one_minus_t;
+                        std::fma(width, u, (options.scaleFactorW * flow[0]) * one_minus_t);
                     if (lower_center_x < 0.0F) {
                         lower_center_x += width;
                     }

@@ -34,24 +34,43 @@ using CreateImage = EglImage (*)(EglDisplay, EglContext, EglEnum, EglClientBuffe
                                  const EglInt*);
 using DestroyImage = EglBoolean (*)(EglDisplay, EglImage);
 using BindImage = void (*)(GlEnum, EglImage);
+using BindImageStorage = void (*)(GlEnum, EglImage, const GlInt*);
 
 struct Entries {
     CreateImage create = nullptr;
     DestroyImage destroy = nullptr;
     BindImage bind = nullptr;
+    BindImageStorage bindStorage = nullptr;
 
     bool complete() const noexcept {
         return create != nullptr && destroy != nullptr && bind != nullptr;
     }
 };
 
-Entries resolveEntries(const GlApi& api) {
+Entries resolveEntries(const GlApi& api, bool queryStorage = false) {
     Entries entries;
     entries.create = reinterpret_cast<CreateImage>(api.procAddress("eglCreateImageKHR"));
     entries.destroy =
         reinterpret_cast<DestroyImage>(api.procAddress("eglDestroyImageKHR"));
     entries.bind = reinterpret_cast<BindImage>(
         api.procAddress("glEGLImageTargetTexture2DOES"));
+    // imageStore requires immutable texture storage on proprietary Mali.
+    // The OES binding remains necessary for external YUV textures.
+    using GetStringAt = const GlUbyte* (*)(GlEnum, GlUint);
+    auto extensionAt = reinterpret_cast<GetStringAt>(api.procAddress("glGetStringi"));
+    if (queryStorage && extensionAt) {
+        GlInt count = 0;
+        api.glGetIntegerv(0x821D, &count); // GL_NUM_EXTENSIONS
+        for (GlInt i = 0; i < count; ++i) {
+            const auto* name = extensionAt(0x1F03, static_cast<GlUint>(i)); // GL_EXTENSIONS
+            if (name && std::strcmp(reinterpret_cast<const char*>(name),
+                                    "GL_EXT_EGL_image_storage") == 0) {
+                entries.bindStorage = reinterpret_cast<BindImageStorage>(
+                    api.procAddress("glEGLImageTargetTexStorageEXT"));
+                break;
+            }
+        }
+    }
     return entries;
 }
 
@@ -149,6 +168,7 @@ DmaBufImportSupport queryDmaBufImportSupport(const GlesContext& context) {
 struct DmaBufImportCache::State {
     GlesContext* context = nullptr;
     Entries entries;
+    bool storageResolved = false;
 
     struct Cached {
         GlUint texture = 0;
@@ -246,6 +266,12 @@ Result<ImportedTexture> DmaBufImportCache::import(const std::string& slot,
         return std::move(current).error();
     }
     const GlApi& api = context.api();
+    // GL extension queries require this cache's context to be current. Merely
+    // resolving EGL entry points in the constructor must not query another one.
+    if (!state_->storageResolved) {
+        state_->entries = resolveEntries(api, true);
+        state_->storageResolved = true;
+    }
     const GlEnum target = targetFor(image.format);
 
     struct stat identity{};
@@ -313,7 +339,10 @@ Result<ImportedTexture> DmaBufImportCache::import(const std::string& slot,
     GlUint texture = 0;
     api.glGenTextures(1, &texture);
     api.glBindTexture(target, texture);
-    state_->entries.bind(target, eglImage);
+    if (target == kGlTexture2d && state_->entries.bindStorage)
+        state_->entries.bindStorage(target, eglImage, nullptr);
+    else
+        state_->entries.bind(target, eglImage);
     api.glTexParameteri(target, kGlTextureMinFilter, kGlLinear);
     api.glTexParameteri(target, kGlTextureMagFilter, kGlLinear);
     api.glTexParameteri(target, kGlTextureWrapS, kGlClampToEdge);

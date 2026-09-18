@@ -686,6 +686,19 @@ int main() {
         std::printf("\n这台机器没有 dma_heap 或没有 EGL DMA-BUF 导入，跳过往返验证\n");
     }
     testResetAndReinitialize(context);
+    // GBM native-display ownership must not terminate a different live context.
+    {
+        GlesContext second;
+        auto ready = second.initialize();
+        check(bool(ready), "第二个独立上下文初始化");
+        if (ready) {
+            context.reset();
+            check(bool(second.makeCurrent()), "释放第一个上下文不破坏第二个");
+            check(bool(second.computeProgram("independent", kTrivialCompute)),
+                  "第二个上下文仍可编译 shader");
+        }
+    }
+    check(bool(context.initialize()), "释放两个上下文后可以再次初始化");
 
     std::printf("\n%s\n", failures == 0 ? "全部通过" : "有失败项");
     return failures == 0 ? 0 : 1;

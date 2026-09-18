@@ -225,10 +225,10 @@ int main() {
     plain.outputCount = 1;
     plain.parameterBytes = sizeof(CylinderKernelParameters);
     plain.output = rgba16Float(kOutWidth, kOutHeight);
-    // **故意的不同**，与 Metal 同一条。
+    // 普通路径与 CPST 路径使用不同的输入数量与参数契约。
     check(host.supports(plain), "host 接受 colorAdjust=0 的 cylinder");
-    check(!gles.supports(plain),
-          "GLES 拒绝它：那条着色器总是应用 CPST，没有不应用的分支");
+    check(gles.supports(plain),
+          "GLES 支持普通 Cylinder，关闭两个 CPST 补偿区域");
 
     // ---- 夹具 ----
     std::vector<std::uint16_t> eyes[2];
@@ -533,6 +533,59 @@ int main() {
             check(gles.topologyGeneration() == before,
                   "同一 kernel 连续两次不重建 VAO");
         }
+    }
+
+    // Ordinary Cylinder has only three image inputs. Compare every output byte
+    // with the existing CPST renderer with both correction regions disabled.
+    {
+        auto disabled = params;
+        disabled.extAlphaHeight = disabled.edgeExtAlphaHeight = 0;
+        std::vector<std::byte> disabledBytes(sizeof(disabled));
+        std::memcpy(disabledBytes.data(), &disabled, sizeof(disabled));
+        CylinderKernelParameters plain{};
+        plain.outputWidth = params.outputWidth;
+        plain.outputHeight = params.outputHeight;
+        plain.meshWidth = params.meshWidth;
+        plain.meshHeight = params.meshHeight;
+        plain.stitchWidth = params.stitchWidth;
+        auto plainRequest = cpst;
+        plainRequest.kernel = kCylinderKernel;
+        plainRequest.imageInputCount = 3;
+        plainRequest.parameterBytes = sizeof(plain);
+        check(gles.supports(plainRequest), "普通 Cylinder 三输入契约");
+        auto render = [&](const ComputeRequest& req, std::span<const ImageSurface> inputs,
+                          std::span<const std::byte> payload) {
+            std::vector<std::uint8_t> result;
+            auto target = glesPool.value()->acquireImage(req.output);
+            if (!target) return result;
+            WritableLease slots[1]{std::move(target).value()};
+            auto rendered = gles.submit(req, inputs, buffers, payload, slots);
+            if (!rendered) return result;
+            auto host = hostPool->acquireImage(req.output);
+            if (!host) return result;
+            auto copied = glesAccess.copyToHost(
+                ImageSurface{req.output, rendered.value().front()}, req.output,
+                std::move(host).value());
+            if (!copied) return result;
+            auto view = hostAccess->mapRead(ImageSurface{req.output, std::move(copied).value()});
+            if (!view) return result;
+            auto plane = view.value()->plane(0);
+            if (!plane) return result;
+            for (unsigned y = 0; y < kOutHeight; ++y) {
+                const auto* row = plane.value().data + y * plane.value().rowStride;
+                result.insert(result.end(), row, row + kOutWidth * 8);
+            }
+            return result;
+        };
+        const auto expected = render(cpst, images, disabledBytes);
+        const auto plainBytes = std::as_bytes(std::span{&plain, 1});
+        const auto actual = render(plainRequest, std::span{images}.first(3), plainBytes);
+        check(!expected.empty() && actual == expected,
+              "普通 Cylinder 与关闭 CPST 的路径逐字节一致");
+        plain.effectTextureHeight = -1;
+        check(render(plainRequest, std::span{images}.first(3),
+                     std::as_bytes(std::span{&plain, 1})).empty(),
+              "普通 Cylinder 拒绝负的 effect 高度");
     }
 
     if (failures != 0) {

@@ -79,6 +79,12 @@ bool Studio1211GlesCompute::supports(const ComputeRequest& request) const {
             request.parameterBytes == sizeof(PanoRectKernelParameters) &&
             isBgra8(request.output);
     }
+    if (request.kernel == kCylinderKernel) {
+        return request.imageInputCount == 3U && request.bufferInputCount == 2U &&
+            request.outputCount == 1U &&
+            request.parameterBytes == sizeof(CylinderKernelParameters) &&
+            isRgba16Float(request.output);
+    }
     if (request.kernel == kCylinderCpstKernel) {
         // 三张图 + 七张逐列补偿表，两块网格 texcoord 缓冲，出一张 RGBA16Float。
         // 与 Metal 那一侧逐条相同的判据——三边不一致就等于同一个契约有三种解释。
@@ -154,7 +160,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
     // 在 GLES 域上——那条拒绝要留着：一张走错域的表不报错，只会让某一路补偿失效。
     const std::size_t eyeCount =
         (request.kernel == kPanoRectKernel ||
-         request.kernel == kCylinderCpstKernel)
+         request.kernel == kCylinderCpstKernel || request.kernel == kCylinderKernel)
         ? 2U
         : 0U;
     for (std::size_t index = 0; index < images.size(); ++index) {
@@ -205,7 +211,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submit(
     if (Status current = context_->makeCurrent(); !current) {
         return std::move(current).error();
     }
-    if (request.kernel == kCylinderCpstKernel) {
+    if (request.kernel == kCylinderCpstKernel || request.kernel == kCylinderKernel) {
         return submitCylinderCpst(request, images, buffers, parameters, outputs);
     }
     if (request.kernel == kGlobalRotationKernel) {
@@ -620,6 +626,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     const ComputeRequest& request, std::span<const ImageSurface> images,
     std::span<const BufferSurface> buffers,
     std::span<const std::byte> parameters, std::span<WritableLease> outputs) {
+    const bool cpst = request.kernel == kCylinderCpstKernel;
     // 顺序：slave 原图、master 原图、AI seam，然后七张逐列补偿表。
     // **与 PanoRect 相反**——柱面 framebuffer 顶部用 slave/Camera01。
     //
@@ -652,7 +659,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     // 七张表：一行高的 float32。四通道的三个分量装 Y/Cr/Cb，两通道的装
     // master/slave 两路——与 host 和 Metal 两侧逐条相同的判据。
     const bool wide[7] = {true, true, false, false, true, true, false};
-    for (unsigned table = 0; table < 7U; ++table) {
+    for (unsigned table = 0; cpst && table < 7U; ++table) {
         const ImageDescriptor& descriptor = images[3U + table].descriptor();
         if (descriptor.height != 1U || descriptor.width == 0U ||
             descriptor.sample != SampleType::float32 ||
@@ -669,7 +676,22 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     }
 
     CylinderCpstKernelParameters params{};
-    std::memcpy(&params, parameters.data(), sizeof(params));
+    if (cpst) {
+        std::memcpy(&params, parameters.data(), sizeof(params));
+    } else {
+        CylinderKernelParameters plain{};
+        std::memcpy(&plain, parameters.data(), sizeof(plain));
+        if (plain.effectTextureHeight < 0)
+            return makeError(domain::platform, ErrorCode::invalidArgument,
+                             "Cylinder effect texture height must not be negative");
+        params.outputWidth = plain.outputWidth;
+        params.outputHeight = plain.outputHeight;
+        params.meshWidth = plain.meshWidth;
+        params.meshHeight = plain.meshHeight;
+        params.stitchWidth = plain.stitchWidth;
+        params.textureScale = 1.0F;
+        params.cpstSourceHeight = static_cast<std::int32_t>(images[0].descriptor().height);
+    }
     if (params.outputWidth != request.output.width ||
         params.outputHeight != request.output.height) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
@@ -681,7 +703,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     }
     // **因子表的宽度必须等于 seam 的宽度。** 着色器把因子的列索引直接当 seam
     // 的列索引用；错位不报错，只会让接缝处颜色整体偏移。
-    if (images[3].descriptor().width != images[2].descriptor().width) {
+    if (cpst && images[3].descriptor().width != images[2].descriptor().width) {
         return makeError(domain::platform, ErrorCode::invalidArgument,
                          "CPST 因子表的宽度必须等于 seam 宽度");
     }
@@ -779,7 +801,7 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
         bindings.slaveImage = &slaveImage;
         bindings.masterImage = &masterImage;
     }
-    for (unsigned index = firstPooled; index < 10U; ++index) {
+    for (unsigned index = firstPooled; index < (cpst ? 10U : 3U); ++index) {
         if (slots[index] == nullptr) continue;
         auto handle = texture(images[index]);
         if (!handle) return std::move(handle).error();
@@ -798,28 +820,33 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
     options.sourceHeight = static_cast<float>(params.cpstSourceHeight);
 
     platforms::gles::kernels::CylinderCompensationScalars scalars;
-    scalars.extAlphaHeight = params.extAlphaHeight;
-    scalars.edgeExtAlphaHeight = params.edgeExtAlphaHeight;
-    // 宽度从**纹理的描述符**读，不从参数块读：表已经在 GPU 上了，它们的宽度
-    // 是那几张面的事实。参数块里再写一遍就是给同一件事留两份可以分叉的事实。
-    // 下标与上面那张绑定表**同一套**：3=factor00、5=alpha、7=edgeFactor00、
-    // 9=edgeAlpha（6 是 mean_gray）。这四个宽度错一个就是整片偏色。
-    scalars.factorWidth =
-        images[cylinderCpstImageIndex(CompensationTableSlot::factor00)]
-            .descriptor()
-            .width;
-    scalars.alphaWidth =
-        images[cylinderCpstImageIndex(CompensationTableSlot::alpha)]
-            .descriptor()
-            .width;
-    scalars.edgeFactorWidth =
-        images[cylinderCpstImageIndex(CompensationTableSlot::edgeFactor00)]
-            .descriptor()
-            .width;
-    scalars.edgeAlphaWidth =
-        images[cylinderCpstImageIndex(CompensationTableSlot::edgeAlpha)]
-            .descriptor()
-            .width;
+    if (!cpst) {
+        // Both correction regions are disabled. Complete sampler bindings are
+        // still required by GLES even though those shader branches are not run.
+        auto placeholder = cache_.texture("studio1211.cylinder.plain.placeholder",
+            {platforms::gles::kGlRgba32f, 1, 1, false});
+        if (!placeholder) return std::move(placeholder).error();
+        bindings.factor00 = bindings.factor01 = bindings.alpha =
+            bindings.edgeFactor00 = bindings.edgeFactor01 = bindings.edgeAlpha =
+                placeholder.value().object;
+        scalars.factorWidth = 1;
+    } else {
+        scalars.extAlphaHeight = params.extAlphaHeight;
+        scalars.edgeExtAlphaHeight = params.edgeExtAlphaHeight;
+        // Widths come from the resident table descriptors, not parameter bytes.
+        scalars.factorWidth =
+            images[cylinderCpstImageIndex(CompensationTableSlot::factor00)]
+                .descriptor().width;
+        scalars.alphaWidth =
+            images[cylinderCpstImageIndex(CompensationTableSlot::alpha)]
+                .descriptor().width;
+        scalars.edgeFactorWidth =
+            images[cylinderCpstImageIndex(CompensationTableSlot::edgeFactor00)]
+                .descriptor().width;
+        scalars.edgeAlphaWidth =
+            images[cylinderCpstImageIndex(CompensationTableSlot::edgeAlpha)]
+                .descriptor().width;
+    }
 
     if (Status ok = platforms::gles::kernels::encodeCylinderInto(
             *context_, meshSlot_, bindings, options, scalars, params.outputWidth,

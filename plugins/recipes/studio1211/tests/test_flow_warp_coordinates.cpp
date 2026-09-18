@@ -23,8 +23,8 @@ float bilinear(float x, float y, std::size_t width, std::size_t height, Read rea
     const auto x1 = std::min(x0 + 1, width - 1), y1 = std::min(y0 + 1, height - 1);
     const float tx = x - float(x0), ty = y - float(y0);
     const float a = read(x0, y0), b = read(x1, y0), c = read(x0, y1), d = read(x1, y1);
-    const float top = a + (b - a) * tx, bottom = c + (d - c) * tx;
-    return top + (bottom - top) * ty;
+    const float top = std::fma(b - a, tx, a), bottom = std::fma(d - c, tx, c);
+    return std::fma(bottom - top, ty, top);
 }
 
 int main() {
@@ -113,22 +113,20 @@ int main() {
                             std::array<float, 2> flow;
                             for (unsigned c = 0; c < 2; ++c)
                                 flow[c] = bilinear(
-                                    u * float(field.width) - 0.5F,
-                                    t * float(field.height) - 0.5F, field.width,
+                                    std::fma(u, float(field.width), -0.5F),
+                                    std::fma(t, float(field.height), -0.5F), field.width,
                                     field.height, [&](auto sx, auto sy) {
                                         return field.span().at(sx, sy, c);
                                     });
                             for (unsigned eye = 0; eye < 2; ++eye) {
                                 float cy, cx;
                                 if (eye == 0) {
-                                    cy = (ht - scales.scaleFactorH * flow[1]) * t;
-                                    cx = w * u - scales.scaleFactorH * flow[0] * t;
+                                    cy = std::fma(-scales.scaleFactorH, flow[1], ht) * t;
+                                    cx = std::fma(w, u, (scales.scaleFactorH * flow[0]) * (-t));
                                 } else {
                                     const float remaining = 1.0F - t;
-                                    cy = ht * t +
-                                         scales.scaleFactorW * flow[1] * remaining;
-                                    cx = w * u +
-                                         scales.scaleFactorW * flow[0] * remaining;
+                                    cy = std::fma(ht, t, (scales.scaleFactorW * flow[1]) * remaining);
+                                    cx = std::fma(w, u, (scales.scaleFactorW * flow[0]) * remaining);
                                 }
                                 if (cx < 0)
                                     cx += w;

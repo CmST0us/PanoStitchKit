@@ -1,5 +1,9 @@
 # ROCK 5B ordinary non-AI deployment — 2026-09-19
 
+Follow-up: [GBM and ordinary-export fixes](rock5b-traditional-gbm-2026-09-19.md)
+now enable 4K/8K exports. The initial failures below are retained as historical
+evidence; two unrelated AI-path numerical gates remain unresolved.
+
 Tested source: `1736afd`. Host: `flange@172.17.10.177`, Radxa ROCK 5B,
 aarch64, Ubuntu 24.04.4, kernel `6.1.115-g847bc9cd7ecd`, 16 GB RAM.
 The current board uses ARM's proprietary Mali-G610 driver, **not** the Panfrost

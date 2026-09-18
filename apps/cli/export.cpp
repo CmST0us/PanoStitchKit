@@ -666,7 +666,8 @@ Status run(const Options& options) {
     // DMA-BUF 域、而且 GPU 真的在跑 GLES。少任何一条就退回 host 那条——那是功能
     // 基线，任何机器上都能跑。
     ResourceDomainID decodeDomain = domains::host;
-    if (machine.dmaBufSource() != nullptr) {
+    if (machine.dmaBufSource() != nullptr && machine.gpu() &&
+        !machine.gpu()->usingMetal) {
         VideoDecoderRequest probe;
         probe.codec = "hevc";
         probe.configuration = slaveStream.hvcc;

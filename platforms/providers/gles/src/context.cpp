@@ -5,6 +5,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace pano::platforms::gles {
 namespace {
@@ -31,6 +36,12 @@ struct GlesContext::State {
     ContextState phase = ContextState::idle;
     EglDisplay display = nullptr;
     EglContext context = nullptr;
+#if defined(__linux__)
+    void* gbmLibrary = nullptr;
+    void* gbmDevice = nullptr;
+    void (*destroyGbm)(void*) = nullptr;
+    int drmFd = -1;
+#endif
     DeviceInfo info;
     // 名字 → (program, 源码指纹)。指纹用来挡住"同名不同源"。
     struct Program {
@@ -54,7 +65,20 @@ struct GlesContext::State {
             }
             // display 是进程级共享的，这里只放掉自己这一份引用。eglTerminate
             // 会作用于同一 display 的**所有**使用者，所以不调用它。
+#if defined(__linux__)
+            // GBM displays instead belong to our unique native device. Destroy
+            // EGL before releasing that device, its fd, and the GBM library.
+            if (gbmDevice != nullptr) api.eglTerminate(display);
+#endif
         }
+#if defined(__linux__)
+        if (gbmDevice != nullptr) destroyGbm(gbmDevice);
+        if (drmFd >= 0) close(drmFd);
+        if (gbmLibrary != nullptr) dlclose(gbmLibrary);
+        gbmDevice = gbmLibrary = nullptr;
+        destroyGbm = nullptr;
+        drmFd = -1;
+#endif
         programs.clear();
         context = nullptr;
         display = nullptr;
@@ -109,6 +133,36 @@ Status GlesContext::initialize() {
         }
     }
     if (state_->display == nullptr) tryDisplay(api.eglGetDisplay(kDefaultDisplay));
+#if defined(__linux__)
+    // Proprietary Mali's headless entry is GBM, not Mesa surfaceless. Load it
+    // optionally: portable builds and systems without GBM keep existing paths.
+    if (state_->display == nullptr && getPlatformDisplay != nullptr) {
+        void* library = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
+        auto create = library ? reinterpret_cast<void* (*)(int)>(
+                                    dlsym(library, "gbm_create_device")) : nullptr;
+        auto destroy = library ? reinterpret_cast<void (*)(void*)>(
+                                     dlsym(library, "gbm_device_destroy")) : nullptr;
+        if (create && destroy) {
+            for (unsigned card = 0; card < 16; ++card) {
+                const auto path = "/dev/dri/card" + std::to_string(card);
+                const int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+                if (fd < 0) continue;
+                void* device = create(fd);
+                constexpr EglEnum platformGbm = 0x31D7; // EGL_PLATFORM_GBM_KHR
+                if (device && tryDisplay(getPlatformDisplay(platformGbm, device, nullptr))) {
+                    state_->gbmLibrary = library;
+                    state_->gbmDevice = device;
+                    state_->destroyGbm = destroy;
+                    state_->drmFd = fd;
+                    break;
+                }
+                if (device) destroy(device);
+                close(fd);
+            }
+        }
+        if (!state_->gbmDevice && library) dlclose(library);
+    }
+#endif
     if (state_->display == nullptr) {
         state_->phase = ContextState::failed;
         state_->api.unload();
@@ -123,8 +177,14 @@ Status GlesContext::initialize() {
                          "当前 EGL 实现不支持 OpenGL ES API");
     }
 
+    EglInt surfaceType = kEglPbufferBit;
+#if defined(__linux__)
+    // GBM drivers may advertise window-only configs; rendering still uses
+    // offscreen FBOs and EGL_KHR_surfaceless_context, never a display window.
+    if (state_->gbmDevice) surfaceType = 0x0004; // EGL_WINDOW_BIT
+#endif
     const EglInt configAttributes[] = {
-        kEglSurfaceType,    kEglPbufferBit,
+        kEglSurfaceType,    surfaceType,
         kEglRenderableType, kEglOpenGlEs3Bit,
         kEglNone,
     };
