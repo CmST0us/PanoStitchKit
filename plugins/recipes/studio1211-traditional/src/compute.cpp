@@ -204,9 +204,7 @@ Result<std::vector<ResourceLease>> TraditionalHostCompute::submit(
     // 一组标量——它是这条流的历史。
     options.temporalState = &temporal_;
 
-    auto stitched = studio1211::stitchFlowSeams(upper.value(),
-                                                lower.value(),
-                                                options);
+    auto stitched = stitch(upper.value(), lower.value(), options, images);
     if (!stitched) return std::move(stitched).error();
 
     // The result has the same physical channel order as the input/output lease.

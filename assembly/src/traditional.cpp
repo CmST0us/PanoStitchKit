@@ -15,12 +15,25 @@ namespace traditional = pano::recipes::traditional;
 
 class SharedTraditionalCompute final : public traditional::TraditionalHostCompute {
 public:
-    using TraditionalHostCompute::TraditionalHostCompute;
+    SharedTraditionalCompute(std::shared_ptr<ResourceAccess> access,
+        std::shared_ptr<oq::FlowSeamBlending> blend,
+        std::shared_ptr<platforms::metal::MetalResourcePool> pool)
+        : TraditionalHostCompute(std::move(access), platforms::metal::kMetalDomain,
+                                 std::move(blend)), pool_(std::move(pool)) {}
     bool supports(const ComputeRequest& request) const override {
         return request.output.channels == ChannelOrder::bgra &&
             request.output.width <= 16384 && request.output.height <= 4096 &&
             TraditionalHostCompute::supports(request);
     }
+protected:
+    Result<oq::FlowSeamStitchResult> stitch(
+        platforms::host::ImageSpan, platforms::host::ImageSpan,
+        const oq::FlowStitchOptions& options,
+        std::span<const ImageSurface> images) override {
+        return traditional::stitchMetalFlowSeams(images[0], images[1], *pool_, options);
+    }
+private:
+    std::shared_ptr<platforms::metal::MetalResourcePool> pool_;
 };
 
 class TraditionalFlowBinding final : public StageBinding {
@@ -87,9 +100,9 @@ Status registerTraditional(Machine& machine) {
         auto mapped = std::make_shared<platforms::metal::MetalResourceAccess>(pool, access);
         if (auto status = machine.registry().addPerSession<ComputeProviding>(
                 "traditional.metal.shared", *machine.gpuDevice(),
-                [mapped, blend]() -> std::shared_ptr<ComputeProviding> {
+                [mapped, blend, pool]() -> std::shared_ptr<ComputeProviding> {
                     return std::make_shared<SharedTraditionalCompute>(
-                        mapped, platforms::metal::kMetalDomain, blend);
+                        mapped, blend, pool);
                 }); !status) return status;
     }
     machine.noteBackend("recipe.traditional.flow", true,

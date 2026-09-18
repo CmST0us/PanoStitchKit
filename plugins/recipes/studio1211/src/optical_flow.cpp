@@ -135,6 +135,9 @@ struct GrayMask {
     // Immutable byte-domain values for repeated patch/gradient reads. The
     // normalized plane remains unchanged for pyramid building and densification.
     Plane gray_bytes;
+    // Summed invalid-pixel counts let wholly valid patch rectangles skip mask
+    // reads without changing interpolation, reduction order or mixed-mask cases.
+    std::vector<std::size_t> invalid_prefix;
     float byteAt(std::size_t x, std::size_t y) const;
 };
 
@@ -685,6 +688,16 @@ std::vector<GrayMask> buildPyramid(GrayMask finest, int coarsestScale) {
         level.gray_bytes = Plane(level.gray.width, level.gray.height);
         std::transform(level.gray.values.begin(), level.gray.values.end(),
                        level.gray_bytes.values.begin(), grayByte);
+        const auto stride = level.mask.width + 1;
+        level.invalid_prefix.assign(stride * (level.mask.height + 1), 0);
+        for (std::size_t y = 0; y < level.mask.height; ++y) {
+            std::size_t invalid = 0;
+            for (std::size_t x = 0; x < level.mask.width; ++x) {
+                invalid += !(level.mask.at(x, y) >= kPisMaskThreshold);
+                level.invalid_prefix[(y + 1) * stride + x + 1] =
+                    level.invalid_prefix[y * stride + x + 1] + invalid;
+            }
+        }
     }
     return levels;
 }
@@ -903,43 +916,64 @@ PatchStatistics evaluatePatch(const GrayMask& source,
     const float weight_01 = one_minus_x * fraction_y;
     const float weight_11 = fraction_x * fraction_y;
 
-    for (int dy = 0; dy < source_box.height; ++dy) {
-        const std::size_t sy = static_cast<std::size_t>(source_box.y + dy);
-        const std::size_t ty = static_cast<std::size_t>(target_box.y + dy);
-        for (int dx = 0; dx < source_box.width; ++dx) {
-            const std::size_t sx = static_cast<std::size_t>(source_box.x + dx);
-            const std::size_t tx = static_cast<std::size_t>(target_box.x + dx);
-            if (!maskValid(source.mask.at(sx, sy))) {
-                continue;
-            }
-            if (!maskValid(target.mask.at(tx, ty))) {
-                continue;
-            }
-            float sampled = target.byteAt(tx, ty);
-            const bool interpolate =
-                dx + 1 < source_box.width && dy + 1 < source_box.height;
-            if (interpolate) {
-                if (!maskValid(target.mask.at(tx + 1, ty)) ||
-                    !maskValid(target.mask.at(tx, ty + 1)) ||
-                    !maskValid(target.mask.at(tx + 1, ty + 1))) {
-                    continue;
+    const auto allValid = [](const GrayMask& image, const PatchBox& box) {
+        const auto stride = image.mask.width + 1;
+        const auto x = std::size_t(box.x), y = std::size_t(box.y);
+        const auto right = x + box.width, bottom = y + box.height;
+        const auto& prefix = image.invalid_prefix;
+        return prefix[bottom * stride + right] - prefix[y * stride + right] ==
+               prefix[bottom * stride + x] - prefix[y * stride + x];
+    };
+    const auto accumulate = [&]<bool CheckMasks>() {
+        for (int dy = 0; dy < source_box.height; ++dy) {
+            const std::size_t sy = static_cast<std::size_t>(source_box.y + dy);
+            const std::size_t ty = static_cast<std::size_t>(target_box.y + dy);
+            for (int dx = 0; dx < source_box.width; ++dx) {
+                const std::size_t sx = static_cast<std::size_t>(source_box.x + dx);
+                const std::size_t tx = static_cast<std::size_t>(target_box.x + dx);
+                if constexpr (CheckMasks) {
+                    if (!maskValid(source.mask.at(sx, sy))) {
+                        continue;
+                    }
+                    if (!maskValid(target.mask.at(tx, ty))) {
+                        continue;
+                    }
                 }
-                sampled =
-                    target.byteAt(tx, ty) * weight_00 +
-                    target.byteAt(tx + 1, ty) * weight_10 +
-                    target.byteAt(tx, ty + 1) * weight_01 +
-                    target.byteAt(tx + 1, ty + 1) * weight_11;
+                float sampled = target.byteAt(tx, ty);
+                const bool interpolate =
+                    dx + 1 < source_box.width && dy + 1 < source_box.height;
+                if (interpolate) {
+                    if constexpr (CheckMasks) {
+                        if (!maskValid(target.mask.at(tx + 1, ty)) ||
+                            !maskValid(target.mask.at(tx, ty + 1)) ||
+                            !maskValid(target.mask.at(tx + 1, ty + 1))) {
+                            continue;
+                        }
+                    }
+                    sampled = target.byteAt(tx, ty) * weight_00 +
+                              target.byteAt(tx + 1, ty) * weight_10 +
+                              target.byteAt(tx, ty + 1) * weight_01 +
+                              target.byteAt(tx + 1, ty + 1) * weight_11;
+                }
+                const float difference = sampled - source.byteAt(sx, sy);
+                const float gx = gradient_x.at(sx, sy);
+                const float gy = gradient_y.at(sx, sy);
+                count += 1.0F;
+                sum_difference += difference;
+                sum_squared_difference += difference * difference;
+                sum_gradient_x_difference += gx * difference;
+                sum_gradient_y_difference += gy * difference;
             }
-            const float difference = sampled - source.byteAt(sx, sy);
-            const float gx = gradient_x.at(sx, sy);
-            const float gy = gradient_y.at(sx, sy);
-            count += 1.0F;
-            sum_difference += difference;
-            sum_squared_difference += difference * difference;
-            sum_gradient_x_difference += gx * difference;
-            sum_gradient_y_difference += gy * difference;
         }
-    }
+    };
+#if defined(PANO_TEST_UNCACHED_GRAY_BYTES)
+    accumulate.template operator()<true>();
+#else
+    if (allValid(source, source_box) && allValid(target, target_box))
+        accumulate.template operator()<false>();
+    else
+        accumulate.template operator()<true>();
+#endif
 
     PatchStatistics statistics;
     if (count < 16.0F) {

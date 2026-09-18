@@ -4,6 +4,7 @@
 #include "pano/platforms/metal/context.hpp"
 #include "pano/platforms/metal/render_pass.hpp"
 #include "pano/platforms/metal/resource_cache.hpp"
+#include "pano/platforms/metal/resource_pool.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -330,6 +331,10 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         Buffer upperBuffer, lowerBuffer;
     };
     const PreparedPair* prepared_ = nullptr;
+    const PreparedPair* readOnlyInputs_ = nullptr;
+    // Only the combined warp transaction may defer its first submission to
+    // histogram. No CPU pixel reads occur before that histogram completes.
+    void* pendingWarp_ = nullptr;
 
     static bool supported(h::ImageSpan image) {
         return image.validate() && image.descriptor.sample == SampleType::unorm8 &&
@@ -362,6 +367,24 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         return buffer;
     }
 
+    Result<Buffer> readOnlyInput(const char* slot, h::ImageSpan image) {
+        if (readOnlyInputs_ &&
+            image.rowStride == std::size_t(image.descriptor.width) * 4) {
+            for (bool upper : {true, false}) {
+                const auto& source =
+                    upper ? readOnlyInputs_->upper : readOnlyInputs_->lower;
+                const auto buffer =
+                    upper ? readOnlyInputs_->upperBuffer : readOnlyInputs_->lowerBuffer;
+                if (image.data == source.data && image.rowStride == source.rowStride &&
+                    image.descriptor == source.descriptor &&
+                    context_.runtime().send<void*>(buffer.buffer, "device") ==
+                        context_.device())
+                    return buffer;
+            }
+        }
+        return upload(slot, image);
+    }
+
     Status dispatch(void* command, const char* name, const Params& params,
                     std::span<void* const> buffers, std::size_t dispatchHeight = 0) {
         auto pipeline = context_.computePipeline(name);
@@ -378,6 +401,20 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
     }
 
   public:
+    Result<studio1211::FlowSeamStitchResult>
+    stitchNative(h::ImageSpan upper, h::ImageSpan lower, Buffer a, Buffer b,
+                 const studio1211::FlowStitchOptions& options) {
+        std::lock_guard lock(mutex_);
+        const PreparedPair inputs{upper, lower, a, b};
+        struct Scope {
+            const PreparedPair*& slot;
+            const PreparedPair* previous;
+            ~Scope() { slot = previous; }
+        } scope{readOnlyInputs_, readOnlyInputs_};
+        readOnlyInputs_ = &inputs;
+        return studio1211::stitchFlowSeams(upper, lower, options);
+    }
+
     Status initialize() {
         if (auto status = context_.initialize(source, false); !status)
             return status;
@@ -415,8 +452,8 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
             return studio1211::prepareAbLowImages(upper, lower, width, height);
         std::lock_guard lock(mutex_);
         m::AutoreleasePool pool(context_.runtime());
-        auto a = upload("low-source-upper", upper),
-             b = upload("low-source-lower", lower);
+        auto a = readOnlyInput("low-source-upper", upper),
+             b = readOnlyInput("low-source-lower", lower);
         if (!a)
             return std::move(a).error();
         if (!b)
@@ -548,7 +585,9 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         };
         // External callbacks retain independent owning intermediates and cannot
         // re-enter and overwrite this transaction's private warp buffers.
-        if (exposure.statisticsComputer != this)
+        if (exposure.statisticsComputer != this ||
+            !std::isfinite(exposure.histogram_prepass.valid_difference_threshold) ||
+            !std::isfinite(exposure.histogram_prepass.masked_difference_threshold))
             return fallback();
         return warpThen<studio1211::FlowSeamComposition>(
             upper, lower, flow,
@@ -568,7 +607,7 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
                 return FlowSeamBlending::composeWithExposure(first, second, exposure,
                                                              threshold, bandStep);
             },
-            fallback);
+            fallback, true);
     }
 
   private:
@@ -576,7 +615,7 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
     template <typename Output, typename Finish, typename Fallback>
     Result<Output> warpThen(h::ImageSpan upper, h::ImageSpan lower,
                             const studio1211::BidirectionalFlow& flow, Finish finish,
-                            Fallback fallback) {
+                            Fallback fallback, bool deferSubmission = false) {
         const auto grid = flow.alignmentGrid.span();
         if (!supported(upper) || !supported(lower) || !grid.validate() ||
             upper.descriptor.width != lower.descriptor.width ||
@@ -601,7 +640,7 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
         m::AutoreleasePool pool(context_.runtime());
         const auto w = upper.descriptor.width, height = upper.descriptor.height;
         const auto bytes = std::size_t(w) * height * 4;
-        auto a = upload("upper", upper), b = upload("lower", lower);
+        auto a = readOnlyInput("upper", upper), b = readOnlyInput("lower", lower);
         if (!a)
             return std::move(a).error();
         if (!b)
@@ -642,9 +681,19 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
                            axes.value().buffer, oa.value().buffer, ob.value().buffer};
         if (auto st = dispatch(command, "pisWarp", p, buffers); !st)
             return std::move(st).error();
-        if (auto st = m::commitAndWait(context_.runtime(), command, "PISFlowAB warp");
-            !st)
-            return std::move(st).error();
+        if (!deferSubmission) {
+            if (auto st =
+                    m::commitAndWait(context_.runtime(), command, "PISFlowAB warp");
+                !st)
+                return std::move(st).error();
+        }
+        struct PendingScope {
+            void*& slot;
+            void* previous;
+            ~PendingScope() { slot = previous; }
+        } pendingScope{pendingWarp_, pendingWarp_};
+        if (deferSubmission)
+            pendingWarp_ = command;
         // Match the host warp's fresh image descriptor, not input color/ROI metadata.
         ImageDescriptor descriptor;
         descriptor.width = w;
@@ -696,8 +745,10 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
             return std::move(columns).error();
         if (!normalization)
             return std::move(normalization).error();
-        void* command =
-            context_.runtime().send<void*>(context_.commandQueue(), "commandBuffer");
+        const bool includesWarp = pendingWarp_ != nullptr;
+        void* command = includesWarp ? pendingWarp_
+                                     : context_.runtime().send<void*>(
+                                           context_.commandQueue(), "commandBuffer");
         if (!command)
             return makeError(domain::platform, ErrorCode::internalError,
                              "Missing histogram command buffer");
@@ -709,8 +760,10 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
                            columns.value().buffer, normalization.value().buffer};
         if (auto st = dispatch(command, "pisHistogram", p, buffers, 1); !st)
             return std::move(st).error();
-        if (auto st =
-                m::commitAndWait(context_.runtime(), command, "PISFlowAB histogram");
+        pendingWarp_ = nullptr;
+        if (auto st = m::commitAndWait(context_.runtime(), command,
+                                       includesWarp ? "PISFlowAB warp + histogram"
+                                                    : "PISFlowAB histogram");
             !st)
             return std::move(st).error();
         studio1211::ExposureHistogramPrepass out;
@@ -1025,6 +1078,35 @@ class MetalBlend final : public studio1211::FlowSeamBlending,
     }
 };
 } // namespace
+
+Result<studio1211::FlowSeamStitchResult>
+stitchMetalFlowSeams(const ImageSurface& upper, const ImageSurface& lower,
+                     m::MetalResourcePool& pool,
+                     const studio1211::FlowStitchOptions& options) {
+    for (const auto* image : {&upper, &lower}) {
+        if (!image->valid() || image->domain() != m::kMetalDomain)
+            return makeError(domain::platform, ErrorCode::incompatibleSurface,
+                             "Native flow requires valid Metal surfaces");
+        if (auto status = image->ready().wait(); !status)
+            return std::move(status).error();
+    }
+    auto a = pool.linearImage(upper.lease().descriptor(), upper.descriptor());
+    auto b = pool.linearImage(lower.lease().descriptor(), lower.descriptor());
+    if (!a)
+        return std::move(a).error();
+    if (!b)
+        return std::move(b).error();
+    h::ImageSpan first{a.value().data, a.value().rowStride, upper.descriptor()};
+    h::ImageSpan second{b.value().data, b.value().rowStride, lower.descriptor()};
+    if (auto* helper = dynamic_cast<MetalBlend*>(options.acceleratedBlend)) {
+        // Never hold a cache transaction across arbitrary external callbacks.
+        if (!options.exposure.statisticsComputer ||
+            options.exposure.statisticsComputer == helper->exposureStatisticsComputer())
+            return helper->stitchNative(first, second, {a.value().buffer, a.value().data},
+                                        {b.value().buffer, b.value().data}, options);
+    }
+    return studio1211::stitchFlowSeams(first, second, options);
+}
 
 Result<std::shared_ptr<studio1211::FlowSeamBlending>> makeMetalFlowSeamBlending() {
     auto result = std::make_shared<MetalBlend>();

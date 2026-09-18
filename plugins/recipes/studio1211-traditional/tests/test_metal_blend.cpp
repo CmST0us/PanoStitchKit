@@ -1,7 +1,9 @@
+#include "pano/platforms/metal/resource_pool.hpp"
 #include "pano/recipes/traditional/metal_blend.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <vector>
@@ -13,15 +15,23 @@ namespace h = pano::platforms::host;
 // An external statistics callback is allowed to re-enter the same Metal helper.
 struct StatisticsProxy final : s::ExposureStatisticsComputing {
     s::ExposureStatisticsComputing* target;
-    explicit StatisticsProxy(s::ExposureStatisticsComputing* value) : target(value) {}
+    bool threaded;
+    explicit StatisticsProxy(s::ExposureStatisticsComputing* value, bool inWorker = false)
+        : target(value), threaded(inWorker) {}
     Result<s::ExposureHistogramPrepass>
     histogram(h::ImageSpan upper, h::ImageSpan lower,
               const s::ExposureHistogramPrepassOptions& options) override {
+        if (threaded) return std::async(std::launch::async, [&] {
+            return target->histogram(upper, lower, options);
+        }).get();
         return target->histogram(upper, lower, options);
     }
     Result<std::vector<s::ExposureColumnStatistics>>
     columns(h::ImageSpan upper, h::ImageSpan lower, const s::MaskView& mask,
-            const s::ExposureStatisticsOptions& options) override {
+              const s::ExposureStatisticsOptions& options) override {
+        if (threaded) return std::async(std::launch::async, [&] {
+            return target->columns(upper, lower, mask, options);
+        }).get();
         return target->columns(upper, lower, mask, options);
     }
 };
@@ -431,6 +441,13 @@ int main() {
                     a.value().span(), b.value().span(), metal.value().flow, exposure,
                     2.0F, 2))
                 return 1;
+            auto invalidExposure = exposure;
+            invalidExposure.histogram_prepass.valid_difference_threshold =
+                std::numeric_limits<float>::quiet_NaN();
+            if (gpu.value()->warpAndComposeWithExposure(
+                    a.value().span(), b.value().span(), metal.value().flow,
+                    invalidExposure, 0.99F, 2))
+                return 1;
             auto combined = [&] {
                 return gpu.value()->warpAndComposeWithExposure(
                     a.value().span(), b.value().span(), metal.value().flow, exposure,
@@ -515,5 +532,107 @@ int main() {
             }
     if (gpu.value()->multiband(a.value().span(), b.value().span(), missing, 2))
         ++failures;
+    // Native read-only input borrowing: contiguous and padded rows, recycled
+    // leases and temporal frames. Neither warp nor compensation may mutate inputs.
+    platforms::metal::MetalContext context;
+    if (!context.initialize(""))
+        return 1;
+    auto pool = platforms::metal::MetalResourcePool::create(context);
+    if (!pool)
+        return 1;
+    pool.value()->setLinearBgraImageLimit(1024, 128);
+    for (auto width : {256U, 257U}) {
+        s::PisTemporalState cpuState, nativeState;
+        ImageDescriptor descriptor = d;
+        descriptor.width = width;
+        descriptor.channels = ChannelOrder::bgra;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            auto wa = pool.value()->acquireImage(descriptor);
+            auto wb = pool.value()->acquireImage(descriptor);
+            if (!wa || !wb)
+                return 1;
+            auto ma = pool.value()->linearImage(wa.value().descriptor(), descriptor);
+            auto mb = pool.value()->linearImage(wb.value().descriptor(), descriptor);
+            if (!ma || !mb)
+                return 1;
+            const auto bytes = ma.value().rowStride * descriptor.height;
+            std::memset(ma.value().data, 0, bytes);
+            std::memset(mb.value().data, 0, bytes);
+            for (unsigned y = 0; y < descriptor.height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto i = y * ma.value().rowStride + x * 4;
+                    for (unsigned c = 0; c < 3; ++c) {
+                        ma.value().data[i + c] =
+                            std::uint8_t(x * 7 + y * 13 + c * 19 + frame * 3);
+                        mb.value().data[i + c] =
+                            std::uint8_t((x + 3) * 7 + y * 13 + c * 19 + frame * 3);
+                    }
+                    ma.value().data[i + 3] = y > 59 ? 0 : 255;
+                    mb.value().data[i + 3] = y < 4 ? 0 : 255;
+                }
+            std::vector<std::uint8_t> savedA(ma.value().data, ma.value().data + bytes);
+            std::vector<std::uint8_t> savedB(mb.value().data, mb.value().data + bytes);
+            auto la = std::move(wa).value().publish(immediateCompletion());
+            auto lb = std::move(wb).value().publish(immediateCompletion());
+            if (!la || !lb)
+                return 1;
+            ImageSurface first{descriptor, la.value()}, second{descriptor, lb.value()};
+            s::FlowStitchOptions options;
+            options.compensate = true;
+            options.temporalState = &cpuState;
+            auto reference = s::stitchFlowSeams(
+                {savedA.data(), ma.value().rowStride, descriptor},
+                {savedB.data(), mb.value().rowStride, descriptor}, options);
+            options.temporalState = &nativeState;
+            options.acceleratedBlend = gpu.value().get();
+            auto result = recipes::traditional::stitchMetalFlowSeams(
+                first, second, *pool.value(), options);
+            if (!reference || !result ||
+                reference.value().seam.pixels != result.value().seam.pixels ||
+                reference.value().boundaries.firstImageLastValidRow !=
+                    result.value().boundaries.firstImageLastValidRow ||
+                reference.value().boundaries.secondImageFirstValidRow !=
+                    result.value().boundaries.secondImageFirstValidRow ||
+                std::memcmp(savedA.data(), ma.value().data, bytes) ||
+                std::memcmp(savedB.data(), mb.value().data, bytes))
+                return 1;
+            if (frame == 0) {
+                auto independent = options;
+                independent.temporalState = nullptr;
+                auto invoke = [&] {
+                    return recipes::traditional::stitchMetalFlowSeams(
+                        first, second, *pool.value(), independent);
+                };
+                auto async = std::async(std::launch::async, invoke);
+                auto one = invoke();
+                auto two = async.get();
+                if (!one || !two || one.value().seam.pixels != two.value().seam.pixels)
+                    return 1;
+                auto failedWrite = pool.value()->acquireImage(descriptor);
+                if (!failedWrite)
+                    return 1;
+                auto failed = std::make_shared<CompletionSource>();
+                failed->signalFailed(
+                    makeError(domain::platform, ErrorCode::deviceLost, "test"));
+                auto failedLease =
+                    std::move(failedWrite).value().publish(Completion{failed});
+                if (!failedLease)
+                    return 1;
+                if (recipes::traditional::stitchMetalFlowSeams(
+                        ImageSurface{descriptor, failedLease.value()}, second,
+                        *pool.value(), independent))
+                    return 1;
+                auto after = invoke();
+                if (!after || after.value().seam.pixels != one.value().seam.pixels)
+                    return 1;
+                StatisticsProxy proxy{histogram, true};
+                independent.exposure.statisticsComputer = &proxy;
+                auto external = invoke();
+                if (!external || external.value().seam.pixels != one.value().seam.pixels ||
+                    std::memcmp(savedA.data(), ma.value().data, bytes) ||
+                    std::memcmp(savedB.data(), mb.value().data, bytes)) return 1;
+            }
+        }
+    }
     return failures ? 1 : 0;
 }

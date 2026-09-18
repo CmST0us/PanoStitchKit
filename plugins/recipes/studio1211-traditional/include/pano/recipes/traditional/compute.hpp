@@ -92,6 +92,14 @@ public:
     // seek 或几何变化之后必须调用：时序历史属于上一段。
     void reset() noexcept;
 
+protected:
+    virtual Result<studio1211::FlowSeamStitchResult> stitch(
+        platforms::host::ImageSpan upper, platforms::host::ImageSpan lower,
+        const studio1211::FlowStitchOptions& options,
+        std::span<const ImageSurface>) {
+        return studio1211::stitchFlowSeams(upper, lower, options);
+    }
+
 private:
     std::shared_ptr<ResourceAccess> access_;
     ResourceDomainID domain_;

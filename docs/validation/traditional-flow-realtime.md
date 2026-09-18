@@ -517,13 +517,68 @@ All 500 decoded B1 frame hashes exactly match the established
 new independent DJI-native equivalence claim. Raw artifacts and timing logs for
 this round are under `/tmp/pano-target-profile.TD3AZc/` (temporary, not committed).
 
+## Read-only native inputs and exact patch-mask shortcuts
+
+The next round removes the helper's two full input-pair staging copies for
+contiguous native seams: low preparation and warp borrow the pool's actual
+shared Metal buffers. The native entry checks producer completion and resolves
+each lease through the generation-checked pool API, never by guessing a buffer
+from a host address. Inputs remain pinned for the synchronous call. Borrowing
+requires matching descriptors, tightly packed rows and the helper's Metal device;
+padded rows and ordinary host inputs retain staging. Exposure compensation still
+mutates only private warp buffers. For 7680x584 this avoids **71,761,920 copied
+bytes/frame**, but it does not remove the owning final seam or output publication
+copy. The native transaction serializes calls sharing the helper.
+
+Warp and its first histogram dispatch now share one command buffer and wait.
+Standalone warp, external statistics callbacks and unsupported prepass options
+keep the independently completed path. Borrowed input and pending-command scopes
+are restored on every return path.
+
+Each CPU pyramid level also caches integral counts of invalid mask pixels.
+Patch evaluation may skip mask loads only when both complete rectangles contain
+zero invalid pixels. Mixed/edge masks retain the original checks, and pixel
+interpolation and accumulation order are unchanged. The serial reference still
+uses per-pixel checks. Coverage grows from 72 to **216 float-bit comparisons**,
+adding interior holes and alpha values 199/200/201 around the mask threshold.
+
+Two experiments were discarded: row-parallel densification did not show a useful
+end-to-end gain, and spawning both directions on foreground-priority threads did
+not show a reliable improvement over one worker plus the calling thread.
+
+Final 500-frame ABBA comparison against `86f33d7`, without concurrent tests,
+builds or hash decoding:
+
+| Run order | Wall seconds | User CPU seconds |
+| --- | ---: | ---: |
+| Previous A1 | 12.03 | 7.44 |
+| New B1 | 12.36 | 6.74 |
+| New B2 | 11.79 | 6.85 |
+| Previous A2 | 12.05 | 7.49 |
+
+Mean user CPU time drops **9.0%** (7.465 to 6.795 s), but mean wall time is
+**12.040 vs 12.075 s**: **no demonstrated end-to-end speedup**. The new 10-second
+export/video ratio is **1.208**, not 1:1. A preliminary 1500-frame native-input
+run took 33.90 s (19.83 s user CPU); it is a single run, not a repeated mean.
+Earlier measurements during changing desktop load were substantially slower
+even for the saved baseline and are not used as improvement evidence. GPU
+postprocessing and scheduling/wait costs now require the next investigation;
+reduced memory traffic alone does not establish completion of the real-time goal.
+
+Validation: all 117 selected CTests complete without failure (12 platform skips;
+the same known high-precision hang excluded). The native entry adds CPU-reference
+comparisons for contiguous/padded shared textures over three temporal frames,
+plus concurrent calls, failed producer completion and unchanged input bytes.
+All 500 decoded `native-B1` hashes match the established 8K reference exactly.
+
 ## Remaining work toward 1:1
 
-The non-AI patch solver and exposure gain solver still run on CPU. Metal low
-preparation and warp still stage their input pixels into helper-owned buffers;
-small low images, masks and column records are returned to CPU, and the final
+The non-AI patch solver and exposure gain solver still run on CPU. Contiguous
+native input buffers are now borrowed by low preparation and warp; host or padded
+inputs still need staging. Small low images, masks and column records return to CPU, and the final
 owning seam is copied into its shared output texture. The graph has no host-domain
 crossings for this fixture, but the implementation is not zero-copy or all-GPU.
-Remaining work includes profiling these private staging copies and command
-submission/wait costs, and measuring more scenes and longer exports. The measured
-30-second average still exceeds real-time by 4.02 seconds.
+Remaining work includes profiling GPU postprocessing and command submission/wait
+costs, eliminating final-seam materialization where ownership permits, and
+measuring more scenes and longer exports. The verified repeated 30-second
+baseline still exceeds real-time by 4.02 seconds; 1:1 remains unproven.
