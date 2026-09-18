@@ -159,7 +159,9 @@ public:
 
     Result<std::optional<EncodedSample>> tryReceiveSample() override {
         std::lock_guard lock(mutex);
-        ++polls;
+        // Empty polls depend on thread scheduling; alternate only once there
+        // is pending output so the delayed-sample scenario is deterministic.
+        if (!concurrentInput || !progressBeforeSample || !ready.empty()) ++polls;
         if (emitEveryOtherPoll && polls % 2U == 1U) {
             if (progressBeforeSample && !ready.empty()) ++committed;
             return std::optional<EncodedSample>{};
@@ -468,7 +470,7 @@ int main() {
         }
     }
 
-    for (int scenario = 0; scenario < 5; ++scenario) {
+    for (int scenario = 0; scenario < 6; ++scenario) {
         FakeSource source;
         for (int index = 0; index < 100; ++index) {
             source.packets.push_back(makeVideo(index % 2 ? osv::Camera::camera00Master
@@ -484,12 +486,15 @@ int main() {
         if (scenario == 1) source.failAt = 10;
         if (scenario == 2) sink.failSampleAt = 1;
         if (scenario == 3) { session.refuseEverything = true; options.maxStallRounds = 3; }
-        if (scenario == 4) {
+        if (scenario == 4 || scenario == 5) {
             session.emitEveryOtherPoll = true;
             session.progressBeforeSample = true;
         }
+        // Exercise frequent full/available transitions with only one slot,
+        // including progress that precedes the encoded output sample.
+        if (scenario == 5) session.capacity = 1;
         auto result = transportClip(source, session, sink, audioIndices, options);
-        if (scenario == 0 || scenario == 4) {
+        if (scenario == 0 || scenario == 4 || scenario == 5) {
             check(result.hasValue(), "并行输入与输出完成");
             if (result) {
                 check(result.value().videoPacketsIn == 100 && result.value().samplesOut == 100,
@@ -499,7 +504,7 @@ int main() {
             }
             for (std::size_t index = 0; index < sink.sampleSizes.size(); ++index)
                 check(sink.sampleSizes[index] == 16 + index, "并行后样本保持输入顺序");
-            if (scenario == 4)
+            if (scenario == 4 || scenario == 5)
                 check(session.committed > 0 && session.progressQueries > 0,
                       "区分已完成拼接与尚未返回的编码样本");
         } else {

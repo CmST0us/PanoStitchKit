@@ -4,11 +4,12 @@ Real-time means export wall time divided by video duration equals 1. For this
 50 fps source the budget is 20 ms per output frame, including decode, stitching,
 rotation, and encoding. Report 4K and 8K output separately.
 
-Latest 8K speed-policy evaluation: **1.126:1** averaged over two 1500-frame/
-30-second exports, including startup and finalization. The individual runs are
-29.72 and 37.84 seconds, so the fastest result is not repeatable evidence of 1:1.
-A 6000-frame/120-second speed export takes 132.39 seconds (**1.103:1**).
-The default policy remains unchanged; see the evaluation section below.
+Latest 8K input-wakeup evaluation: **1.005:1** averaged over two 1500-frame/
+30-second speed-policy exports (30.31 and 30.00 seconds), including startup and
+finalization. The matched old-code mean is 30.805 seconds; baseline variability
+exceeds the mean improvement, so stable 1:1 is still unproven. Before this change,
+a 6000-frame/120-second speed export took 132.39 seconds (**1.103:1**); no new
+120-second comparison is claimed. The default encoding policy remains unchanged.
 
 ## Measurement
 
@@ -717,6 +718,56 @@ The long export is `policy-speed-6000.{mp4,log}` in the same artifact directory;
 actual-motion metric logs are `/tmp/pano-real-policy-difference-{5,20}s.log` and
 the visual crop is `policy-foliage-default-left-speed-right.png` (default left,
 speed right). Artifacts remain local and are not committed.
+
+## Progress-triggered input wakeup
+
+The input producer previously slept for a fixed 10 ms after every rejected
+submission, even if the consumer immediately completed another frame. It now
+waits on a condition variable with the same 10 ms fallback timeout. A completed
+frame or emitted sample advances a generation counter and wakes the producer;
+unknown ports can still signal progress through produced samples. Decode-only
+progress that does not reach the consumer is covered by the timeout.
+
+The generation is sampled before submitting and checked under the same mutex
+as consumer publication, avoiding a lost wakeup between rejection and waiting.
+No session method is called with that mutex held. Shutdown also wakes the
+producer before joining it. Queue limits, stall-round limits, codec settings,
+frame order and all pixel computations remain unchanged. Backpressure retry
+counts can increase because useful progress permits earlier retries; they are
+not elapsed-time or CPU-time measurements.
+
+Sequential ABBA, same 8K50p source and explicit `--encoder-policy speed`, first
+1500 frames, 30 seconds of video (baseline binary from `4d6df59`):
+
+| Trial | Input waiting | Wall seconds | User CPU seconds | Backpressure rounds |
+| --- | --- | ---: | ---: | ---: |
+| A1 | Fixed timeout | 31.82 | 20.14 | 2380 |
+| B1 | Progress wakeup | 30.31 | 20.07 | 3838 |
+| B2 | Progress wakeup | 30.00 | 20.61 | 3325 |
+| A2 | Fixed timeout | 29.79 | 20.40 | 2334 |
+
+Means: **30.805 versus 30.155 seconds**, a sampled reduction of 0.650 seconds
+(2.11%). The new export/video ratio is **1.00517**, or 49.742995 fps. The old
+runs span 2.03 seconds, larger than the mean difference; do not describe this as
+a proven stable 2.11% end-to-end gain or round it down to achieved 1:1. User CPU
+means are 20.27 versus 20.34 seconds, with no demonstrated CPU saving.
+
+Validation: all 117 selected CTests complete without failure (12 platform skips;
+the same known high-precision hang excluded). The transport test additionally
+passes 20 consecutive runs. Coverage includes a one-slot producer queue,
+progress before encoded output, source/sink errors and persistent backpressure.
+The concurrent delayed-output fixture now counts only polls with pending output
+so empty-poll scheduling cannot accidentally skip its progress assertion.
+
+All four exports contain 1500 video packets. Packet timestamps, durations and
+sizes agree; payload hashes for packets 2 through 1500 agree exactly. Packet 1's
+encoded hash varies even between two baseline runs; its decoded frame hash
+matches across all four runs. This is packet-level plus first-frame validation,
+not a claim that all 1500 decoded frame hashes were separately computed.
+
+Artifacts: `/tmp/pano-input-wakeup.yC9rld/{A1,B1,B2,A2}.{mp4,log,packets}` and
+`*-first.framemd5`; test logs `/tmp/pano-input-wakeup-{test,regression}.log`.
+No build, regression suite or quality decode ran during the timed exports.
 
 ## Remaining work toward 1:1
 

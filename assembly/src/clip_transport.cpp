@@ -3,6 +3,7 @@
 #include <utility>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -58,12 +59,21 @@ Result<ClipTransportReport> transportPipelined(
     ClipTransportReport report;
     std::mutex sinkMutex;
     std::atomic<bool> stop{false}, done{false};
+    std::mutex progressMutex;
+    std::condition_variable progressChanged;
+    std::uint64_t progressGeneration = 0;
     std::optional<Error> inputError; // published by done's release/acquire
     struct InputThread {
         std::atomic<bool>& stop;
+        std::mutex& mutex;
+        std::condition_variable& changed;
         std::thread worker;
-        ~InputThread() { stop = true; if (worker.joinable()) worker.join(); }
-    } input{stop, std::thread{[&] {
+        ~InputThread() {
+            { std::lock_guard lock(mutex); stop = true; }
+            changed.notify_one();
+            if (worker.joinable()) worker.join();
+        }
+    } input{stop, progressMutex, progressChanged, std::thread{[&] {
         auto feed = [&]() -> Status {
             while (!stop) {
                 if (options.maxFramePairs && report.videoPacketsIn >= options.maxFramePairs * 2U)
@@ -77,6 +87,11 @@ Result<ClipTransportReport> transportPipelined(
                         ? options.masterCamera : options.slaveCamera;
                     std::size_t stalls = 0;
                     while (!stop) {
+                        // Snapshot before submit: progress between rejection and
+                        // waiting must not be lost. Never hold this mutex across
+                        // session calls (the consumer can be inside receive).
+                        std::uint64_t observed;
+                        { std::lock_guard lock(progressMutex); observed = progressGeneration; }
                         auto status = session.submit(camera, toEncodedSample(video->sample));
                         if (status) break;
                         if (!isWouldBlock(status)) return status;
@@ -84,7 +99,10 @@ Result<ClipTransportReport> transportPipelined(
                         if (options.maxStallRounds && ++stalls > options.maxStallRounds)
                             return makeError(domain::runtime, ErrorCode::wouldBlock,
                                              "流水线输入持续满载，导出无法推进");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        std::unique_lock lock(progressMutex);
+                        progressChanged.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                            return stop || progressGeneration != observed;
+                        });
                     }
                 } else {
                     const auto& opaque = std::get<osv::OpaquePacket>(*packet.value());
@@ -128,7 +146,10 @@ Result<ClipTransportReport> transportPipelined(
         const auto committedBefore = session.committedCount();
         auto moved = receive();
         if (!moved) return std::move(moved).error();
-        if (!moved.value() && session.committedCount() == committedBefore)
+        if (moved.value() || session.committedCount() != committedBefore) {
+            { std::lock_guard lock(progressMutex); ++progressGeneration; }
+            progressChanged.notify_one();
+        } else
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     input.worker.join();
