@@ -140,7 +140,7 @@ void testSeamCentresTheTransition() {
 
 // Scalar oracle retains the original spatial tap order, normalization and
 // rounding. Exercise padded rows, tiny edges and both parallel/serial sizes.
-void testPixelParity() {
+void testPixelParity(unsigned pattern) {
     constexpr std::array<float, 25> kernel{
         .002969F, .013306F, .021938F, .013306F, .002969F, .013306F, .059634F,
         .098320F, .059634F, .013306F, .021938F, .098320F, .162103F, .098320F,
@@ -167,6 +167,13 @@ void testPixelParity() {
                 a[i] = state >> 24;
                 state = state * 1664525U + 1013904223U;
                 b[i] = state >> 24;
+                if (pattern == 1) {
+                    a[i] = static_cast<std::uint8_t>(i);
+                    b[i] = static_cast<std::uint8_t>(255U - (i % 256U));
+                } else if (pattern == 2) {
+                    a[i] = 0;
+                    b[i] = 255;
+                }
             }
             pano::platforms::host::ImageSpan left{a.data(), stride, descriptor};
             pano::platforms::host::ImageSpan right{b.data(), stride, descriptor};
@@ -233,7 +240,8 @@ void testPixelParity() {
 }  // namespace
 
 int main() {
-    testPixelParity();
+    for (unsigned pattern = 0; pattern < 3; ++pattern)
+        testPixelParity(pattern);
     testDegenerateHeightYieldsNeutralWeights();
     testWeightsAreBounded();
     testTransitionIsMonotonic();

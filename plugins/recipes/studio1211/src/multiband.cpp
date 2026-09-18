@@ -77,34 +77,45 @@ float highFrequencyScale(float y, float height) noexcept {
 }
 
 template <std::size_t channels>
-std::vector<float> gaussian5x5Channels(const View& image) {
-    std::vector<float> output(image.width * image.height * channels, 0.0F);
+std::vector<std::uint8_t> gaussian5x5Channels(const View& image) {
+    std::vector<std::uint8_t> output(image.width * image.height * channels);
     const std::int64_t last_x = static_cast<std::int64_t>(image.width - 1);
     const std::int64_t last_y = static_cast<std::int64_t>(image.height - 1);
+    // Exact UNorm8 division, reused for every tap (not a reciprocal estimate).
+    std::array<float, 256> normalized{};
+    for (std::size_t i = 0; i < normalized.size(); ++i)
+        normalized[i] = static_cast<float>(i) / 255.0F;
+    // Clamp/stride calculations depend only on the column or row, not on the
+    // channel or tap value. Reuse them without changing floating-point order.
+    std::vector<std::array<std::size_t, 5>> columns(image.width);
+    for (std::size_t x = 0; x < image.width; ++x)
+        for (std::int64_t kx = -2; kx <= 2; ++kx)
+            columns[x][kx + 2] = static_cast<std::size_t>(std::clamp(
+                static_cast<std::int64_t>(x) + kx, std::int64_t{0}, last_x)) * channels;
 
     // Independent rows retain the original 25-tap accumulation order.
     platforms::host::parallelForRows(image.height, [&](std::size_t begin,
                                                        std::size_t end) {
         for (std::size_t y = begin; y < end; ++y) {
+            std::array<const std::uint8_t*, 5> rows{};
+            for (std::int64_t ky = -2; ky <= 2; ++ky) {
+                const auto sy = static_cast<std::size_t>(std::clamp(
+                    static_cast<std::int64_t>(y) + ky, std::int64_t{0}, last_y));
+                rows[ky + 2] = image.data + sy * image.row_stride;
+            }
             for (std::size_t x = 0; x < image.width; ++x) {
-                float* destination = output.data() + (y * image.width + x) * channels;
+                auto* destination = output.data() + (y * image.width + x) * channels;
                 // Keep independent channel accumulators in registers. Fixed channel
                 // counts allow SIMD without regrouping the 25 spatial taps.
                 std::array<float, channels> sums{};
                 std::size_t kernel_index = 0;
-                for (std::int64_t ky = -2; ky <= 2; ++ky) {
-                    const std::size_t source_y = static_cast<std::size_t>(std::clamp(
-                        static_cast<std::int64_t>(y) + ky, std::int64_t{0}, last_y));
-                    const std::uint8_t* row = image.data + source_y * image.row_stride;
-                    for (std::int64_t kx = -2; kx <= 2; ++kx) {
-                        const std::size_t source_x = static_cast<std::size_t>(
-                            std::clamp(static_cast<std::int64_t>(x) + kx,
-                                       std::int64_t{0}, last_x));
+                for (std::size_t ky = 0; ky < 5; ++ky) {
+                    for (std::size_t kx = 0; kx < 5; ++kx) {
                         const float weight = kDjiGaussian5x5[kernel_index++];
-                        const std::uint8_t* source = row + source_x * channels;
+                        const std::uint8_t* source = rows[ky] + columns[x][kx];
                         for (std::size_t channel = 0; channel < channels; ++channel) {
                             sums[channel] +=
-                                (static_cast<float>(source[channel]) / 255.0F) * weight;
+                                normalized[source[channel]] * weight;
                         }
                     }
                 }
@@ -112,10 +123,9 @@ std::vector<float> gaussian5x5Channels(const View& image) {
                 // UNorm 格式。因此片元阶段采样到的是已按 8 位舍入的低频，而不是
                 // 累加器的完整精度。
                 for (std::size_t channel = 0; channel < channels; ++channel) {
-                    destination[channel] =
+                    destination[channel] = static_cast<std::uint8_t>(
                         std::round(std::clamp(sums[channel], 0.0F, 1.0F) *
-                                   255.0F) /
-                        255.0F;
+                                   255.0F));
                 }
             }
         }
@@ -123,7 +133,10 @@ std::vector<float> gaussian5x5Channels(const View& image) {
     return output;
 }
 
-std::vector<float> gaussian5x5(const View& image) {
+// The low-frequency image is already UNorm8 after convolution. Store those
+// bytes, then perform the same float / 255 at the consumer, avoiding four-byte
+// storage of a value with only 256 possible states.
+std::vector<std::uint8_t> gaussian5x5(const View& image) {
     switch (channelCount(image.format)) {
         case 1: return gaussian5x5Channels<1>(image);
         case 3: return gaussian5x5Channels<3>(image);
@@ -508,8 +521,8 @@ Result<Image> blendMultiBandLowHighFromViews(
                              "DJI multiband channel count overflows");
     }
 
-    const std::vector<float> gaussian_l = gaussian5x5(image_l);
-    const std::vector<float> gaussian_r = gaussian5x5(image_r);
+    const auto gaussian_l = gaussian5x5(image_l);
+    const auto gaussian_r = gaussian5x5(image_r);
     auto allocated = Image::allocate(
         image_l.width, image_l.height, image_l.format);
     if (!allocated) {
@@ -538,8 +551,8 @@ Result<Image> blendMultiBandLowHighFromViews(
                 const std::size_t image_offset = (y * image_l.width + x) * channels;
                 const std::size_t row_offset = x * channels;
                 for (std::size_t channel = 0; channel < channels; ++channel) {
-                    const float low_l = gaussian_l[image_offset + channel];
-                    const float low_r = gaussian_r[image_offset + channel];
+                    const float low_l = float(gaussian_l[image_offset + channel]) / 255.0F;
+                    const float low_r = float(gaussian_r[image_offset + channel]) / 255.0F;
                     const float high_l =
                         static_cast<float>(row_l[row_offset + channel]) / 255.0F -
                         low_l;
@@ -635,8 +648,8 @@ Result<Image> blendMultiBandWithGainFromViews(
         }
     }
 
-    const std::vector<float> gaussian_l = gaussian5x5(image_l);
-    const std::vector<float> gaussian_r = gaussian5x5(image_r);
+    const auto gaussian_l = gaussian5x5(image_l);
+    const auto gaussian_r = gaussian5x5(image_r);
     auto allocated = Image::allocate(
         image_l.width, image_l.height, image_l.format);
     if (!allocated) {
@@ -687,9 +700,9 @@ Result<Image> blendMultiBandWithGainFromViews(
                 source_r[logical_channel] = static_cast<float>(
                     row_r[row_offset + physical_channel]) / 255.0F;
                 low_l[logical_channel] =
-                    gaussian_l[image_offset + physical_channel];
+                    float(gaussian_l[image_offset + physical_channel]) / 255.0F;
                 low_r[logical_channel] =
-                    gaussian_r[image_offset + physical_channel];
+                    float(gaussian_r[image_offset + physical_channel]) / 255.0F;
             }
             const bool valid_l = source_l[3] >= 0.001F;
             const bool valid_r = source_r[3] >= 0.001F;
