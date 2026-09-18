@@ -613,6 +613,10 @@ HEVC Main10, 50 fps timestamps, 60 Mbps and BT.709 limited range:
 | Speed-priority policy (diagnostic tool only) | 9.72068 | 51.437 |
 
 The default gradient-fixture benchmark was also below 50 fps (47.738 fps).
+A subsequent 1500-frame default-policy run of the same real P010 loop took
+32.206259 s (46.574798 fps, 227,875,315 compressed bytes), confirming that the
+sub-50-fps result persists over 30 seconds of source timestamps rather than
+being only a 500-frame startup effect. Log: `/tmp/pano-codec-default-1500.log`.
 These are sampled workloads, not a proof of an absolute hardware ceiling, but
 they show why reducing stitching work alone has not delivered 1:1 with the
 current default encoding path. Queue growth and thread-priority experiments were
