@@ -18,6 +18,9 @@
 #include <future>
 #include <limits>
 #include <utility>
+#if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
+#endif
 
 #include "pano/platforms/host/parallel_for.hpp"
 #include "optical_flow_image.hpp"
@@ -1728,11 +1731,12 @@ std::array<float, 2> sampleFlowNormalized(const FlowView& flow,
     return output;
 }
 
+template <std::size_t fixedChannels>
 void sampleImageAtCenter(const View& image,
                          float center_x,
                          float center_y,
                          std::uint8_t* destination) {
-    const std::size_t channels = channelCount(image.format);
+    const std::size_t channels = fixedChannels ? fixedChannels : channelCount(image.format);
     const float pixel_x = std::clamp(
         center_x - 0.5F, 0.0F, static_cast<float>(image.width - 1));
     const float pixel_y = std::clamp(
@@ -1745,6 +1749,29 @@ void sampleImageAtCenter(const View& image,
     const float ty = pixel_y - static_cast<float>(y0);
     const std::uint8_t* row0 = image.data + y0 * image.row_stride;
     const std::uint8_t* row1 = image.data + y1 * image.row_stride;
+#if defined(__aarch64__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if constexpr (fixedChannels == 4) {
+        // Four independent physical channels, preserving scalar FMA order.
+        // memcpy handles unaligned RGBA/BGRA input without reading padding.
+        const auto load = [](const std::uint8_t* pixel) {
+            std::uint32_t packed;
+            std::memcpy(&packed, pixel, sizeof(packed));
+            return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(packed)))));
+        };
+        const auto a = load(row0 + x0 * 4), b = load(row0 + x1 * 4);
+        const auto c = load(row1 + x0 * 4), d = load(row1 + x1 * 4);
+        const auto top = vfmaq_n_f32(a, vsubq_f32(b, a), tx);
+        const auto bottom = vfmaq_n_f32(c, vsubq_f32(d, c), tx);
+        const auto value = vfmaq_n_f32(top, vsubq_f32(bottom, top), ty);
+        const auto clamped = vmaxq_f32(vdupq_n_f32(0), vminq_f32(vdupq_n_f32(255), value));
+        // FCVTAU rounds ties away from zero, matching positive std::lround.
+        const auto words = vmovn_u32(vcvtaq_u32_f32(clamped));
+        const auto bytes = vmovn_u16(vcombine_u16(words, words));
+        const auto packed = vget_lane_u32(vreinterpret_u32_u8(bytes), 0);
+        std::memcpy(destination, &packed, sizeof(packed));
+        return;
+    }
+#endif
     for (std::size_t channel = 0; channel < channels; ++channel) {
         const float top = std::fma(
             (static_cast<float>(row0[x1 * channels + channel]) -
@@ -2096,7 +2123,6 @@ Result<WarpedPairInternal> warpFlowAlignedPairFromViews(
     WarpedPairInternal output{
         std::move(upper_allocated).value(),
         std::move(lower_allocated).value()};
-    const std::size_t channels = channelCount(upper.format);
     const float width = static_cast<float>(upper.width);
     const float height = static_cast<float>(upper.height);
 
@@ -2114,65 +2140,83 @@ Result<WarpedPairInternal> warpFlowAlignedPairFromViews(
     }
 
     std::atomic<bool> invalidFlow{false};
-    platforms::host::parallelForRows(upper.height, [&](std::size_t begin,
-                                                       std::size_t end) {
-        for (std::size_t y = begin; y < end; ++y) {
-            const float t = (static_cast<float>(y) + 0.5F) / height;
-            const auto vertical = flowSampleAxis(t, upper_to_lower.height);
-            for (std::size_t x = 0; x < upper.width; ++x) {
-                const float u = columns[x].normalized;
-                const std::array<float, 2> flow =
-                    sampleFlowNormalized(upper_to_lower, columns[x].sample, vertical);
-                if (!std::isfinite(flow[0]) || !std::isfinite(flow[1])) {
-                    invalidFlow.store(true, std::memory_order_relaxed);
-                    continue;
-                }
+    // Dispatch pixel layout once: a fixed channel count lets the compiler
+    // unroll independent bilinear samples without changing their FMA/rounding.
+    const auto warp = [&]<std::size_t fixedChannels>() {
+        const std::size_t channels =
+            fixedChannels ? fixedChannels : channelCount(upper.format);
+        platforms::host::parallelForRows(upper.height, [&](std::size_t begin,
+                                                           std::size_t end) {
+            for (std::size_t y = begin; y < end; ++y) {
+                const float t = (static_cast<float>(y) + 0.5F) / height;
+                const auto vertical = flowSampleAxis(t, upper_to_lower.height);
+                for (std::size_t x = 0; x < upper.width; ++x) {
+                    const float u = columns[x].normalized;
+                    const std::array<float, 2> flow =
+                        sampleFlowNormalized(upper_to_lower, columns[x].sample, vertical);
+                    if (!std::isfinite(flow[0]) || !std::isfinite(flow[1])) {
+                        invalidFlow.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
 
-                std::uint8_t* upper_pixel = output.upper.pixels.data() +
-                                            y * output.upper.row_stride + x * channels;
-                std::uint8_t* lower_pixel = output.lower.pixels.data() +
-                                            y * output.lower.row_stride + x * channels;
+                    std::uint8_t* upper_pixel = output.upper.pixels.data() +
+                                                y * output.upper.row_stride + x * channels;
+                    std::uint8_t* lower_pixel = output.lower.pixels.data() +
+                                                y * output.lower.row_stride + x * channels;
 
-                // FlowResizeWithRGBAWarpFragment 先在像素中心坐标中检查范围，再为
-                // 纹理采样器做归一化。
-                // Explicit contraction matches the Metal oracle on every
-                // compiler; GCC and Clang otherwise choose different FMA terms.
-                float upper_center_y = std::fma(-options.scaleFactorH, flow[1], height) * t;
-                if (upper_center_y >= 0.0F && upper_center_y < height) {
-                    float upper_center_x =
-                        std::fma(width, u, (options.scaleFactorH * flow[0]) * (-t));
-                    if (upper_center_x < 0.0F) {
-                        upper_center_x += width;
+                    // FlowResizeWithRGBAWarpFragment 先在像素中心坐标中检查范围，再为
+                    // 纹理采样器做归一化。
+                    // Explicit contraction matches the Metal oracle on every
+                    // compiler; GCC and Clang otherwise choose different FMA terms.
+                    float upper_center_y =
+                        std::fma(-options.scaleFactorH, flow[1], height) * t;
+                    if (upper_center_y >= 0.0F && upper_center_y < height) {
+                        float upper_center_x =
+                            std::fma(width, u, (options.scaleFactorH * flow[0]) * (-t));
+                        if (upper_center_x < 0.0F) {
+                            upper_center_x += width;
+                        }
+                        if (upper_center_x >= width) {
+                            upper_center_x -= width;
+                        }
+                        sampleImageAtCenter<fixedChannels>(upper, upper_center_x,
+                                                           upper_center_y, upper_pixel);
+                    } else {
+                        std::fill_n(upper_pixel, channels, std::uint8_t{0});
                     }
-                    if (upper_center_x >= width) {
-                        upper_center_x -= width;
-                    }
-                    sampleImageAtCenter(upper, upper_center_x, upper_center_y,
-                                        upper_pixel);
-                } else {
-                    std::fill_n(upper_pixel, channels, std::uint8_t{0});
-                }
 
-                const float one_minus_t = 1.0F - t;
-                float lower_center_y =
-                    std::fma(height, t, (options.scaleFactorW * flow[1]) * one_minus_t);
-                if (lower_center_y >= 0.0F && lower_center_y < height) {
-                    float lower_center_x =
-                        std::fma(width, u, (options.scaleFactorW * flow[0]) * one_minus_t);
-                    if (lower_center_x < 0.0F) {
-                        lower_center_x += width;
+                    const float one_minus_t = 1.0F - t;
+                    float lower_center_y =
+                        std::fma(height, t, (options.scaleFactorW * flow[1]) * one_minus_t);
+                    if (lower_center_y >= 0.0F && lower_center_y < height) {
+                        float lower_center_x =
+                            std::fma(width, u, (options.scaleFactorW * flow[0]) * one_minus_t);
+                        if (lower_center_x < 0.0F) {
+                            lower_center_x += width;
+                        }
+                        if (lower_center_x >= width) {
+                            lower_center_x -= width;
+                        }
+                        sampleImageAtCenter<fixedChannels>(lower, lower_center_x,
+                                                           lower_center_y, lower_pixel);
+                    } else {
+                        std::fill_n(lower_pixel, channels, std::uint8_t{0});
                     }
-                    if (lower_center_x >= width) {
-                        lower_center_x -= width;
-                    }
-                    sampleImageAtCenter(lower, lower_center_x, lower_center_y,
-                                        lower_pixel);
-                } else {
-                    std::fill_n(lower_pixel, channels, std::uint8_t{0});
                 }
             }
-        }
-    });
+        });
+    };
+    switch (channelCount(upper.format)) {
+    case 4:
+        warp.template operator()<4>();
+        break;
+    case 3:
+        warp.template operator()<3>();
+        break;
+    default:
+        warp.template operator()<0>();
+        break;
+    }
     if (invalidFlow.load(std::memory_order_relaxed)) {
         return makeError(domain::contracts, ErrorCode::invalidArgument,
                          "DJI flow warp field contains a non-finite value");

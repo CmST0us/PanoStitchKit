@@ -236,10 +236,14 @@ float normalizedChannel(const ImageSpan& image,
                         std::size_t x,
                         std::size_t y,
                         std::size_t channel) noexcept {
-    const std::size_t channels = pano::bytesPerPixel(SampleType::unorm8, image.descriptor.channels);
+    // Exposure inputs are validated RGB8/RGBA8/BGRA8. Resolve their physical
+    // layout here instead of calling general format helpers for every sample.
+    const auto order = image.descriptor.channels;
+    const std::size_t channels = order == ChannelOrder::rgb ? 3 : 4;
+    const std::size_t physical = order == ChannelOrder::bgra && channel < 3
+                                     ? 2 - channel : channel;
     const std::uint8_t* pixel = image.data + y * image.rowStride + x * channels;
-    return normalizedByteTable()[pixel[platforms::host::channelIndex(
-        image.descriptor.channels, channel)]];
+    return normalizedByteTable()[pixel[physical]];
 }
 
 float histogramLuma(const ImageSpan& image,

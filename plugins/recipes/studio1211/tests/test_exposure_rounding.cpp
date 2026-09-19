@@ -85,7 +85,78 @@ bool checkExposurePixels() {
     return true;
 }
 
+// Identical logical pixels must produce identical statistics regardless of
+// byte layout. Include padding, all byte values and alpha threshold edges.
+bool checkStatisticsLayouts() {
+    using namespace pano;
+    namespace s = pano::recipes::studio1211;
+    for (bool opaque : {true, false}) {
+        s::ExposureHistogramPrepass reference;
+        std::vector<s::ExposureColumnStatistics> referenceStats;
+        bool first = true;
+        for (auto order : {ChannelOrder::rgba, ChannelOrder::bgra, ChannelOrder::rgb}) {
+            if (!opaque && order == ChannelOrder::rgb) continue;
+            ImageDescriptor d;
+            d.width = 137; d.height = 39; d.channels = order;
+            d.sample = SampleType::unorm8; d.bitsPerSample = 8;
+            d.hasAlpha = order != ChannelOrder::rgb;
+            const auto channels = bytesPerPixel(d.sample, order);
+            const auto stride = d.width * channels + 17;
+            std::vector<std::uint8_t> a(stride * d.height), b(a.size());
+            for (unsigned y = 0; y < d.height; ++y)
+                for (unsigned x = 0; x < d.width; ++x) {
+                    const auto offset = y * stride + x * channels;
+                    for (unsigned c = 0; c < 3; ++c) {
+                        const auto physical = platforms::host::channelIndex(order, c);
+                        a[offset + physical] = std::uint8_t(x * 19 + y * 31 + c * 73);
+                        b[offset + physical] = std::uint8_t(x * 17 + y * 29 + c * 67);
+                    }
+                    if (d.hasAlpha) {
+                        a[offset + 3] = opaque ? 255 : std::uint8_t(251 + (x + y) % 5);
+                        b[offset + 3] = opaque ? 255 : std::uint8_t(251 + (x + 2*y) % 5);
+                    }
+                }
+            platforms::host::ImageSpan upper{a.data(), stride, d}, lower{b.data(), stride, d};
+            auto histogram = s::computeExposureHistogramPrepass(upper, lower);
+            if (!histogram) return false;
+            s::ExposureStatisticsOptions options;
+            options.upper_valid_height.assign(d.width, d.height);
+            options.lower_valid_height.assign(d.width, d.height);
+            // Include every pixel in the statistics comparison, independently
+            // of whether the histogram rejects the pair's color difference.
+            std::vector<std::uint8_t> mask(d.width * d.height, 255);
+            auto stats = s::computeExposureColumnStatistics(
+                upper, lower, {mask.data(), d.width, d.height, d.width}, options);
+            if (!stats) return false;
+            if (first) {
+                reference = std::move(histogram).value();
+                referenceStats = std::move(stats).value();
+                first = false;
+                continue;
+            }
+            if (reference.comparison_mask != histogram.value().comparison_mask) return false;
+            for (unsigned x = 0; x < d.width; ++x) {
+                const auto& l = reference.columns[x];
+                const auto& r = histogram.value().columns[x];
+                const auto& ls = referenceStats[x];
+                const auto& rs = stats.value()[x];
+                if (l.upper_valid_height != r.upper_valid_height ||
+                    l.lower_valid_height != r.lower_valid_height ||
+                    l.valid_pair_count != r.valid_pair_count || l.gray_info != r.gray_info ||
+                    l.upper_histogram != r.upper_histogram || l.lower_histogram != r.lower_histogram ||
+                    ls.sample_count != rs.sample_count || ls.sum_y != rs.sum_y ||
+                    ls.sum_cr != rs.sum_cr || ls.sum_cb != rs.sum_cb) return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!checkStatisticsLayouts()) {
+        std::puts("Exposure statistics layout mismatch");
+        return 1;
+    }
     if (!checkExposurePixels()) {
         std::puts("Exposure pixel layout/reference mismatch");
         return 1;

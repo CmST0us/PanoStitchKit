@@ -39,7 +39,8 @@ int main() {
     std::uint32_t random = 37;
     unsigned cases = 0;
     for (auto size :
-         {std::pair{1U, 1U}, {7U, 3U}, {37U, 19U}, {257U, 63U}, {541U, 83U}})
+         {std::pair{1U, 1U}, {7U, 3U}, {37U, 19U}, {257U, 63U}, {541U, 83U},
+          {513U, 129U}})
         for (auto order : {ChannelOrder::rgb, ChannelOrder::rgba, ChannelOrder::bgra}) {
             ImageDescriptor d;
             d.width = size.first;
