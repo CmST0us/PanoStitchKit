@@ -58,6 +58,7 @@
 // **直接采**一块已经协商好可以原生共享的 DMA-BUF。
 
 #include <cstddef>
+#include <array>
 #include <memory>
 #include <string>
 
@@ -92,13 +93,14 @@ public:
     Studio1211GlesCompute(
         platforms::gles::GlesContext& context,
         std::shared_ptr<platforms::gles::GlesResourcePool> pool,
-        std::shared_ptr<interop::dmabuf::ImageSource> dmaBufSource)
+        std::shared_ptr<interop::dmabuf::ImageSource> dmaBufSource,
+        std::uint32_t fisheyeSize = 0)
         : context_(&context),
           pool_(std::move(pool)),
           dmaBufSource_(std::move(dmaBufSource)),
           cache_(context.api()),
           meshSlot_(context.api()),
-          imports_(context) {}
+          imports_(context), fisheyeSize_(fisheyeSize) {}
 
     bool supports(const ComputeRequest& request) const override;
     Result<std::vector<ResourceLease>> submit(
@@ -175,6 +177,10 @@ private:
     Result<platforms::gles::GlesMeshSlot::MeshTopology> topology(
         std::uint32_t meshWidth, std::uint32_t meshHeight);
 
+    Result<std::array<platforms::gles::GlUint, 2>> resizeEyes(
+        platforms::gles::GlUint master, platforms::gles::GlUint slave,
+        const interop::dmabuf::Image* masterImage,
+        const interop::dmabuf::Image* slaveImage, const std::string& slot);
     platforms::gles::GlesContext* context_;
     std::shared_ptr<platforms::gles::GlesResourcePool> pool_;
     // 可以为空：为空就是"这条 adapter 不收 DMA-BUF"。
@@ -182,6 +188,7 @@ private:
     platforms::gles::GlesResourceCache cache_;
     platforms::gles::GlesMeshSlot meshSlot_;
     platforms::gles::DmaBufImportCache imports_;
+    std::uint32_t fisheyeSize_ = 0;
     std::vector<PanoMeshVertex> positions_;
     std::vector<std::uint32_t> indices_;
     std::uint32_t topologyWidth_ = 0;

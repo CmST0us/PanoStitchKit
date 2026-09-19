@@ -4,6 +4,9 @@
 #include <utility>
 
 #include "pano/platforms/gles/fence.hpp"
+#include "pano/platforms/gles/external_sampling.hpp"
+#include "pano/platforms/gles/transfer.hpp"
+#include "pano/core/profile.hpp"
 #include "pano/platforms/gles/kernels/ai_resample.hpp"
 #include "pano/platforms/gles/kernels/cylinder.hpp"
 #include "pano/platforms/gles/kernels/global_rotation.hpp"
@@ -70,6 +73,72 @@ bool isRgba8(const ImageDescriptor& descriptor) {
 }
 
 }  // namespace
+
+Result<std::array<platforms::gles::GlUint, 2>> Studio1211GlesCompute::resizeEyes(
+    platforms::gles::GlUint master, platforms::gles::GlUint slave,
+    const interop::dmabuf::Image* masterImage, const interop::dmabuf::Image* slaveImage,
+    const std::string& slot) {
+    using namespace platforms::gles;
+    ProfileScope profile{"ordinary.fisheye_resize"};
+    if (fisheyeSize_ < 256 || fisheyeSize_ > 8192 ||
+        fisheyeSize_ > context_->deviceInfo().maxTextureSize || !master || !slave ||
+        bool(masterImage) != bool(slaveImage))
+        return makeError(domain::contracts, ErrorCode::invalidArgument, "Invalid fisheye resize");
+    const bool external = masterImage != nullptr;
+    if (external && !externalSamplingSupported(context_->api()))
+        return makeError(domain::platform, ErrorCode::unsupported, "External GLES resize unavailable");
+    std::string source = R"GLSL(#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x=16,local_size_y=16) in;
+uniform highp sampler2D master_texture;
+uniform highp sampler2D slave_texture;
+uniform uvec2 size;
+layout(rgba16f,binding=0) writeonly uniform highp image2D master_output;
+layout(rgba16f,binding=1) writeonly uniform highp image2D slave_output;
+void main() {
+ uvec2 p=gl_GlobalInvocationID.xy;
+ if(any(greaterThanEqual(p,size)))return;
+ vec2 uv=(vec2(p)+0.5)/vec2(size);
+ imageStore(master_output,ivec2(p),texture(master_texture, uv));
+ imageStore(slave_output,ivec2(p),texture(slave_texture, uv));
+}
+)GLSL";
+    if (external) {
+        auto rewritten = externalSamplingSource(std::move(source));
+        if (!rewritten) return std::move(rewritten).error();
+        source = std::move(rewritten).value();
+    }
+    auto program = context_->computeProgram(external ? "fisheye.resize.external" : "fisheye.resize", source.c_str());
+    if (!program) return std::move(program).error();
+    const auto& gl = context_->api();
+    std::array<GlUint, 2> output{};
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        auto texture = cache_.texture("fisheye." + slot + std::to_string(eye),
+                                     {kGlRgba16f, fisheyeSize_, fisheyeSize_, true});
+        if (!texture) return std::move(texture).error();
+        output[eye] = texture.value().object;
+    }
+    // Cache allocation binds textures. Bind both sources only after all output
+    // allocation is finished, including the first frame and size changes.
+    gl.glUseProgram(program.value());
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        gl.glActiveTexture(kGlTexture0 + eye);
+        gl.glBindTexture(external ? kGlTextureExternalOes : kGlTexture2d, eye ? slave : master);
+        const char* name = eye ? kSlaveSamplerName : kMasterSamplerName;
+        gl.glUniform1i(gl.glGetUniformLocation(program.value(), name), eye);
+        if (external) {
+            auto ok = bindExternalSampling(gl, program.value(), name, eye ? *slaveImage : *masterImage);
+            if (!ok) return std::move(ok).error();
+        }
+        gl.glBindImageTexture(eye, output[eye], 0, kGlFalse, 0, kGlWriteOnly, kGlRgba16f);
+    }
+    gl.glUniform2ui(gl.glGetUniformLocation(program.value(), "size"), fisheyeSize_, fisheyeSize_);
+    gl.glDispatchCompute((fisheyeSize_ + 15) / 16, (fisheyeSize_ + 15) / 16, 1);
+    gl.glMemoryBarrier(kGlShaderImageAccessBarrierBit | kGlTextureFetchBarrierBit);
+    if (auto ok = checkGlError(gl, "Fish-eye resize"); !ok) return std::move(ok).error();
+    return output;
+}
 
 bool Studio1211GlesCompute::supports(const ComputeRequest& request) const {
     if (!request.output.valid()) return false;
@@ -521,6 +590,16 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitPanoRect(
         bindings.masterTexture = master.value();
         bindings.slaveTexture = slave.value();
     }
+    if (fisheyeSize_) {
+        auto resized = resizeEyes(bindings.masterTexture, bindings.slaveTexture,
+                                  externalEyes ? &masterImage : nullptr,
+                                  externalEyes ? &slaveImage : nullptr, "pano_rect");
+        if (!resized) return std::move(resized).error();
+        bindings.masterTexture = resized.value()[0];
+        bindings.slaveTexture = resized.value()[1];
+        bindings.external = false;
+        bindings.masterImage = bindings.slaveImage = nullptr;
+    }
     auto masterMask = texture(images[2]);
     if (!masterMask) return std::move(masterMask).error();
     auto slaveMask = texture(images[3]);
@@ -806,6 +885,16 @@ Result<std::vector<ResourceLease>> Studio1211GlesCompute::submitCylinderCpst(
         auto handle = texture(images[index]);
         if (!handle) return std::move(handle).error();
         *slots[index] = handle.value();
+    }
+    if (fisheyeSize_) {
+        auto resized = resizeEyes(bindings.masterTexture, bindings.slaveTexture,
+                                  externalEyes ? &masterImage : nullptr,
+                                  externalEyes ? &slaveImage : nullptr, "cylinder");
+        if (!resized) return std::move(resized).error();
+        bindings.masterTexture = resized.value()[0];
+        bindings.slaveTexture = resized.value()[1];
+        bindings.external = false;
+        bindings.masterImage = bindings.slaveImage = nullptr;
     }
     auto target = pool_->textureFor(outputs[0].descriptor());
     if (!target) return std::move(target).error();

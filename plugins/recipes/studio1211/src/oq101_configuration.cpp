@@ -155,6 +155,14 @@ Result<Oq101Resolution> resolveOq101Configuration(
         Oq101StitchMode::highPrecision;
     const bool traditionalFlow = resolved.requirements.stitchMode ==
         Oq101StitchMode::traditionalFlow;
+    if (requested.fisheyeSize &&
+        (!traditionalFlow || requested.computeBackend != Oq101ComputeBackend::openglEs ||
+         requested.inputWidth != requested.inputHeight ||
+         requested.fisheyeSize < 256 || requested.fisheyeSize > requested.inputWidth ||
+         requested.fisheyeSize > 8192 || requested.seamWidth != 0)) {
+        return makeError(domain::contracts, ErrorCode::invalidArgument,
+                         "Fish-eye resizing requires ordinary GLES, square source, size 256..min(source,8192), and no seam-width override");
+    }
     if (resolved.requirements.inputHeight >
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         return makeError(domain::contracts, ErrorCode::outOfBounds,
@@ -181,7 +189,8 @@ Result<Oq101Resolution> resolveOq101Configuration(
     const double seamHalfSize =
         requested.seamWidth != 0U
             ? static_cast<double>(requested.seamWidth) / 2.0
-            : static_cast<double>(resolved.requirements.inputWidth);
+            : static_cast<double>(requested.fisheyeSize ? requested.fisheyeSize
+                                                       : resolved.requirements.inputWidth);
 
     if (highPrecision &&
         !listed(limits.highPrecisionOutputWidths,

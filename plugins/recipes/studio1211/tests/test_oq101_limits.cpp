@@ -66,6 +66,38 @@ int main() {
     std::printf("OQ101 声明出来的几何限制\n");
 
     const recipe::Oq101Limits limits = recipe::oq101Limits();
+    {
+        auto r = baseline();
+        r.stitchMode = recipe::Oq101StitchMode::traditionalFlow;
+        r.fisheyeSize = 1080;
+        r.outputWidth = 2160;
+        r.outputHeight = 1080;
+        auto scaled = recipe::resolveOq101Configuration(r, facts());
+        check(scaled.hasValue(), "1080 fisheye processing geometry resolves");
+        if (scaled) {
+            check(scaled.value().configuration.inputWidth == 1920,
+                  "resize preserves original decode/calibration dimensions");
+            check(scaled.value().configuration.seamWidth == 2160,
+                  "resize reduces the actual seam raster");
+        }
+        for (auto size : {1U, 255U, 1921U, 8193U}) {
+            auto invalid = r;
+            invalid.fisheyeSize = size;
+            check(!recipe::resolveOq101Configuration(invalid, facts()), "reject invalid resize size");
+        }
+        auto invalid = r;
+        invalid.seamWidth = 1920;
+        check(!recipe::resolveOq101Configuration(invalid, facts()), "reject two seam size controls");
+        invalid = r;
+        invalid.computeBackend = recipe::Oq101ComputeBackend::cpu;
+        check(!recipe::resolveOq101Configuration(invalid, facts()), "reject resize without GLES");
+        invalid = r;
+        invalid.stitchMode = recipe::Oq101StitchMode::aiFlow;
+        check(!recipe::resolveOq101Configuration(invalid, facts()), "reject AI resize path");
+        auto mismatched = facts();
+        mismatched.sensorWidth = 1080;
+        check(!recipe::resolveOq101Configuration(r, mismatched), "resize cannot hide source metadata mismatch");
+    }
     // 非空性守卫：空表会让下面每一条"表外的值被拒绝"都通过。
     check(!limits.seamWidths.empty(), "重叠宽度表非空");
     check(!limits.highPrecisionOutputWidths.empty(), "高精度全景宽度表非空");

@@ -60,6 +60,7 @@ struct Studio1211Assets {
     // 只有显式 AI-flow 模式才登记 AI compute/inference provider。
     // 普通 PISFlowAB 为假，保证不会在后台构造或加载模型。
     bool enableAiFlow = true;
+    std::uint32_t fisheyeSize = 0;
     // Disable only for a same-plan CPU compensation comparison.
     bool gpuCompensation = true;
     bool gpuOrdinaryImages = true;

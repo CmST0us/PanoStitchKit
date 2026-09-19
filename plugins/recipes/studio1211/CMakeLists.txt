@@ -167,6 +167,10 @@ if(PANOSTITCHKIT_BUILD_TESTS)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
     add_test(NAME recipe.studio1211.gles_compute
         COMMAND pano_test_recipe_gles_compute)
+    add_test(NAME recipe.studio1211.gles_fisheye_resize
+        COMMAND pano_test_recipe_gles_compute --resize)
+    set_tests_properties(recipe.studio1211.gles_fisheye_resize PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 LABELS "modules;recipes")
     set_tests_properties(recipe.studio1211.gles_compute PROPERTIES
         TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;recipes")
 

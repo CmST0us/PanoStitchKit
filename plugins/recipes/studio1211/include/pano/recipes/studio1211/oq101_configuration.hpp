@@ -72,6 +72,10 @@ struct Oq101Requirements {
     // 可选的性能取舍：只降低 AI 重叠区的分辨率，全景与视频帧不受影响。
     // 0 表示沿用源几何；其余取值只接受 960 / 1920 / 3840 / 7680。
     std::size_t seamWidth = 0;
+    // Optional square processing raster after decode. Source dimensions and
+    // normalized calibration UVs remain unchanged; caller must resize both eyes.
+    // Currently supported only by the ordinary GLES pipeline.
+    std::size_t fisheyeSize = 0;
 };
 
 // 调用方从元数据里取出来的事实。配方只看这些，不看容器。

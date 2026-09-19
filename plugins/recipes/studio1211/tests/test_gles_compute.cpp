@@ -46,7 +46,7 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-constexpr std::uint32_t kSourceSize = 32;
+std::uint32_t kSourceSize = 32;
 constexpr std::uint32_t kOutWidth = 16;
 constexpr std::uint32_t kOutHeight = 8;
 constexpr std::uint32_t kMeshWidth = 8;
@@ -291,7 +291,9 @@ void testSupportsAgrees(Studio1211GlesCompute& gles,
 
 }  // namespace
 
-int main() {
+int main(int argc, char**) {
+    const bool resize = argc > 1;
+    if (resize) kSourceSize = 512;
     std::printf("同一个 kernel 契约，第三个后端\n");
 
     // 网格拓扑的校验是纯函数，没有 GLES 的机器上照样该跑。
@@ -340,7 +342,7 @@ int main() {
     auto hostAccess = std::make_shared<HostResourceAccess>(hostPool);
     GlesResourceAccess glesAccess{glesPool.value(), hostAccess};
 
-    Studio1211GlesCompute gles{context, glesPool.value()};
+    Studio1211GlesCompute gles{context, glesPool.value(), nullptr, resize ? 256U : 0U};
     Studio1211HostCompute host{hostAccess, domains::host};
     testSupportsAgrees(gles, host);
 

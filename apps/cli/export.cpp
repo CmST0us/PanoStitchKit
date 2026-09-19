@@ -100,6 +100,7 @@ struct Options {
     std::size_t outputWidth = 0;
     std::size_t outputHeight = 0;
     std::size_t seamWidth = 0;
+    std::size_t fisheyeSize = 0;
     std::size_t framePairs = 0;
     // 把每一步收到的输入落成 PPM（只第 0 帧）。空串表示不落。
     std::string dumpDirectory;
@@ -217,6 +218,7 @@ void usage() {
                 "  --encoder-policy P    macOS: default / speed（均启用 RealTime；兼容 realtime / speed-realtime）\n"
                 "  --bitrate BPS        平均码率，默认 60000000\n"
                 "  --output WxH         输出全景尺寸，默认由元数据推\n"
+                "  --fisheye-size N     普通 GLES：解码后把每眼缩到 NxN，再拼接（保留原始解码成本）\n"
                 "  --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n"
                 "  --unbatched-metal    逐阶段提交旋转与P010（性能对照）\n"
                 "  --flow-resample-gather  实验性 NNFlow 大批量采样改写（存在数值差异）\n"
@@ -298,6 +300,14 @@ Result<Options> parseOptions(int argc, char** argv) {
                 return makeError(domain::runtime, ErrorCode::invalidArgument,
                                  "--output 要写成 WxH");
             }
+        } else if (argument == "--fisheye-size") {
+            const auto value = next();
+            char* end = nullptr;
+            const auto size = std::strtoul(value.c_str(), &end, 10);
+            if (value.empty() || end != value.c_str() + value.size() || size < 256 || size > 8192)
+                return makeError(domain::runtime, ErrorCode::invalidArgument,
+                                 "--fisheye-size requires an integer from 256 to 8192");
+            options.fisheyeSize = size;
         } else if (argument == "--dump-inputs") {
             options.dumpDirectory = next();
         } else if (argument == "--unbatched-metal") {
@@ -514,6 +524,7 @@ Status run(const Options& options) {
         : options.aiFlow ? recipe::Oq101StitchMode::aiFlow
                          : recipe::Oq101StitchMode::traditionalFlow;
     requested.seamWidth = options.seamWidth;
+    requested.fisheyeSize = options.fisheyeSize;
     // **重叠带的降分辨率是 GLES 那条链的产品限制**（`oq101Limits`：只在普通 GLES
     // 链上开放、只接受四个取值）。这里把后端声明成这台机器上的那个，否则给了
     // `--seam-width` 会被那条限制拒掉——而拒绝的理由听起来像"这个值不合法"，
@@ -541,6 +552,16 @@ Status run(const Options& options) {
     TimelineScope providersPhase{"export.providers"};
     Studio1211Assets assets;
     assets.resourceRoot = options.resourceRoot;
+    assets.fisheyeSize = static_cast<std::uint32_t>(options.fisheyeSize);
+    if (options.fisheyeSize) {
+        if (masterStream.width != slaveStream.width || masterStream.height != slaveStream.height ||
+            !machine.gpu() || !machine.gpu()->usingGles)
+            return makeError(domain::runtime, ErrorCode::unsupported,
+                             "Fish-eye resize needs matching eyes and GLES");
+        std::printf("GPU fish-eye resize: each %ux%u -> %zux%zu; original decode retained; seam=%zux%zu\n",
+                    masterStream.width, masterStream.height, options.fisheyeSize, options.fisheyeSize,
+                    configuration.seamWidth, configuration.seamHeight);
+    }
     assets.gpuCompensation = !options.cpuCompensation;
     assets.gpuCompensationStatistics = !options.cpuCompensationStatistics;
     assets.enableAiFlow = options.aiFlow;

@@ -198,7 +198,7 @@ Status registerStudio1211(Machine& machine, const Studio1211Assets& assets) {
         } else if (Status added = registry.add<ComputeProviding>(
                        kGpuKernels, *machine.gpuDevice(),
                        std::make_shared<recipes::studio1211::Studio1211GlesCompute>(
-                           gpu->gles, gpu->glesPool, machine.dmaBufSource()));
+                           gpu->gles, gpu->glesPool, machine.dmaBufSource(), assets.fisheyeSize));
                    !added) {
             machine.noteBackend("recipe.gpu", false, added.error().message());
         } else {
