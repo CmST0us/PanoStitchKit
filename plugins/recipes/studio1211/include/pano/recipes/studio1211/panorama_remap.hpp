@@ -138,8 +138,7 @@ Result<platforms::host::Rgba16Buffer> blendRemapRgba16(
 // **只做线性模式。** multiband 与 AI-color 不在这里实现——它们已经在
 // `multiband.hpp` 里，调用方用 `renderRemapViews()` warp 出两张图再交给那边即可。
 // 在这里再包一层会把"编排"与"算法"重新缝回一个函数，而那正是旧实现里
-// `applyPanoramaRemap` 变成三百行的原因。`tests/test_migration_panorama_remap.cpp`
-// 证明了这条组合路径与旧的融合实现逐字节相同。
+// `applyPanoramaRemap` 变成三百行的原因。这条组合路径与旧的融合实现逐字节相同。
 Result<platforms::host::ImageBuffer> blendRemap(
     const platforms::host::ImageSpan& master,
     const platforms::host::ImageSpan& slave, const PanoramaRemap& remap,

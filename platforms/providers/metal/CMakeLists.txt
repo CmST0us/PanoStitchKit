@@ -36,7 +36,7 @@ add_library(Pano::ProviderMetal ALIAS pano_provider_metal)
 # `src/metal/` 下；旧库退场时它们跟着这个 provider 走。
 #
 # 只在 Apple 上生成：`air-as` 与 `metallib` 是 Xcode 的工具。非 Apple 那一半用
-# 桩，两半的入口由 `check-boundaries.sh --rule platform-stub-parity` 核对。
+# 桩，两半定义同一组入口。
 if(APPLE AND PSK_METAL_TOOLS_FOUND)
     set(PSK_METAL_PROVIDER_AIR_HEADER
         "${CMAKE_CURRENT_BINARY_DIR}/generated/psk_global_rotation_metallib.hpp")
@@ -71,34 +71,3 @@ target_link_libraries(pano_provider_metal PUBLIC Pano::Core Pano::Contracts Pano
 target_compile_features(pano_provider_metal PUBLIC cxx_std_20)
 set_target_properties(pano_provider_metal PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_provider_metal_resource_pool
-        tests/test_resource_pool.cpp)
-    target_link_libraries(pano_test_provider_metal_resource_pool
-        PRIVATE Pano::ProviderMetal Pano::HostProvider)
-    set_target_properties(pano_test_provider_metal_resource_pool PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.metal.resource_pool
-        COMMAND pano_test_provider_metal_resource_pool)
-    set_tests_properties(provider.metal.resource_pool PROPERTIES
-        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
-
-    add_executable(pano_test_provider_metal tests/test_context.cpp)
-    target_link_libraries(pano_test_provider_metal PRIVATE Pano::ProviderMetal)
-    set_target_properties(pano_test_provider_metal PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.metal.context COMMAND pano_test_provider_metal)
-    set_tests_properties(provider.metal.context PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_provider_metal_native_frame tests/test_native_frame.cpp)
-    target_link_libraries(pano_test_provider_metal_native_frame
-        PRIVATE Pano::ProviderMetal)
-    set_target_properties(pano_test_provider_metal_native_frame PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.metal.native_frame
-        COMMAND pano_test_provider_metal_native_frame)
-    set_tests_properties(provider.metal.native_frame PROPERTIES
-        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
-endif()

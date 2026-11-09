@@ -48,8 +48,7 @@
 // 根本用不上——解码出来的帧必须先经主机内存搬一遍，而那正是整条设计要避免的事。
 //
 // 平台层早就备好了：`PanoRectBindings::external` + `DmaBufImportCache` +
-// 改写出来的外部采样着色器，并且由 `tests/test_migration_gles_dmabuf_pano_rect.cpp`
-// 用 MPP 解出来的真实 AFBC / NV15 帧与旧实现逐位对照过。缺的只是这一层的接线。
+// 改写出来的外部采样着色器，用 MPP 解出来的真实 AFBC / NV15 帧与旧实现逐位对照过。缺的只是这一层的接线。
 //
 // **两眼必须同时是 DMA-BUF 或同时是 GLES**：`PanoRectBindings` 的抬头写着
 // external 为真时两个描述都要给。混着来会编译通过而采样到错误的坐标系，且不报错。

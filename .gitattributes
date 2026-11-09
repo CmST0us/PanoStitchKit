@@ -3,7 +3,6 @@ resources/** -filter
 resources/**/*.bin binary
 resources/**/*.eng.enc binary
 resources/models/*.rknn binary
-resources/models/*.mnn binary
 third_party/rockchip/linux-aarch64/* binary -filter
 # Preserve upstream headers/license bytes and their recorded fingerprints.
 third_party/rockchip/** -whitespace

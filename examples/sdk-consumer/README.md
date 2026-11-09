@@ -1,12 +1,11 @@
-# 外部 CMake 集成示例
+# SDK 接入示例
 
-先安装 SDK，再从任意目录编译本例：
+一个使用 `find_package(PanoStitchKit)` 的最小外部工程。它链接 SDK、解析安装包中的资源路径，并探测本机设备。
 
 ```sh
-cmake -S examples/sdk-consumer -B build/consumer -DCMAKE_PREFIX_PATH=/path/to/installed/PanoStitchKit
+cmake -S examples/sdk-consumer -B build/consumer -DCMAKE_PREFIX_PATH=/path/to/PanoStitchKit
 cmake --build build/consumer
 build/consumer/sdk-consumer
 ```
 
-这个小程序检验 SDK 链接和安装资源路径。完整视频拼接入口为安装目录中的
-`bin/pano-export`；调用流程见 `docs/sdk.md`。
+完整的拼接流程见 [SDK 集成](../../docs/sdk.md)。

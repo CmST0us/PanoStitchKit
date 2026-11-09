@@ -1,0 +1,90 @@
+# 命令行工具
+
+## 1. pano-export
+
+```
+pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]
+```
+
+`pano-export` 把一个 OSV 文件导出为全景 MP4。启动时它会先打印后端报告和执行计划，说明每个 stage 由哪个 provider 在哪个资源域上执行，然后开始导出。
+
+### 1.1 拼接模式
+
+| 参数 | 模式 | 平台 |
+| --- | --- | --- |
+| （不加） | 传统光流 PISFlowAB，不调用模型，对应 DJI Studio 的"普通拼接" | 全部 |
+| `--ai-flow` | 内部 AI 光流（PISFlowAi） | 全部 |
+| `--high-precision` | 高精度：Core ML 的 Backbone、NNFlow、Warp/Blend | macOS |
+
+### 1.2 输入与资源
+
+| 参数 | 说明 |
+| --- | --- |
+| `--resources DIR` | 算法数据根目录，必须提供 |
+| `--rknn-model FILE` | RK3588 NPU 模型。AI 光流使用 NPU 时必须提供 |
+| `--coreml-model DIR` | 覆盖 macOS 上的 Core ML 模型路径，默认从 `--resources` 中解析 |
+
+RK3588 上，如果用了 `--ai-flow` 却没有提供 `--rknn-model`，计划会选择 host 上的可移植模型，导出不会报错。所以要检查启动时的后端报告，确认推理 stage 实际落在 NPU 上。
+
+### 1.3 输出与编码
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--output WxH` | macOS 7680×3840，RK3588 3840×1920 | 输出全景尺寸 |
+| `--bitrate BPS` | 60000000 | 平均码率 |
+| `--encoder-policy P` | `default` | macOS 编码策略：`default` 或 `speed` |
+| `--allow-software` | 关闭 | 允许使用软件编码器 |
+| `--overwrite` | 关闭 | 覆盖已有的输出文件 |
+| `--frames N` | 0（整段） | 只导出前 N 帧 |
+| `--progress-every N` | — | 每 N 帧向 stderr 输出一次进度 |
+
+### 1.4 画质与几何
+
+| 参数 | 说明 |
+| --- | --- |
+| `--no-color-adjust` | 关闭逐列颜色补偿 |
+| `--seam-width N` | AI 重叠带宽度（960、1920、3840、7680），只在 GLES 链上有效，RK3588 默认 960；值越小速度越快，接缝细节也越少，不影响输出尺寸 |
+| `--fisheye-size N` | 只用于 GLES 普通链：解码后把每路鱼眼缩放到 N×N 再拼接 |
+
+### 1.5 执行路径控制
+
+下列参数会改变 stage 的执行位置或提交方式，主要用于性能对比和问题定位，默认都关闭。表中写明了已知会改变输出数值的参数。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--host-only` | 整条链在主机域执行。结果与 GPU 路径有浮点差异 |
+| `--deny-host-transfer` | 禁止经主机内存连接两个资源域，无法直接连接时计划编译失败 |
+| `--serial` | 关闭有界解码流水线 |
+| `--unbatched-metal` | 全局旋转与 P010 转换分开提交 |
+| `--host-ordinary-stages` | 普通 AI 的各 stage 放在 host 执行 |
+| `--cpu-ordinary-images` | 普通 NN 图像处理使用主机实现 |
+| `--cpu-compensation` | 颜色补偿使用主机实现 |
+| `--cpu-compensation-statistics` | 普通链的补偿统计扫描使用 CPU |
+| `--cpu-preparation` | 高精度前处理使用主机实现 |
+| `--cpu-model-io` | 高精度模型张量转换使用主机实现 |
+| `--serial-model-preparation` | 等 NNFlow 完成后再打包下一批输入 |
+| `--inference-prefetch` | 跨帧预取预处理与推理，需要同时开启高精度和解码流水线 |
+| `--flow-compute <all\|gpu\|ane\|cpu>` | 高精度 NNFlow 使用的计算单元，默认 `all`。`gpu` 与 ANE 的结果不逐位一致 |
+| `--native-metal-post` | 高精度 Warp/Blend 改用原生 Metal 实现。结果与默认路径不同 |
+| `--fuse-metal-post` | 把颜色校正与 Blend 合并为一次 GPU 提交，需要 `--native-metal-post` 且开启颜色补偿。结果与默认路径不同 |
+| `--flow-resample-gather` | 把 NNFlow 中的大批量相关采样改写为有界 gather。结果与默认路径不同 |
+
+### 1.6 诊断
+
+| 参数或变量 | 说明 |
+| --- | --- |
+| `--no-global-rotation` | 跳过柱面渲染之后的全局旋转 |
+| `--dump-inputs DIR` | 把第 0 帧每个 stage 的输入写成 PPM |
+| `PANO_PROFILE=1` | 向 stderr 输出分层 TSV 计时。作用域包含子调用，各行不能直接相加 |
+
+## 2. pano-inspect
+
+```
+pano-inspect <输入.osv>
+```
+
+`pano-inspect` 读取 OSV 的相机标定、IMU 和时序元数据并打印出来。它按以下顺序查找资源目录：
+
+1. 环境变量 `PANOSTITCHKIT_RESOURCE_ROOT`（算法数据）和 `PANOSTITCHKIT_MODEL_ROOT`（Linux 模型）；
+2. 可执行文件旁边的安装资源；
+3. 构建时的源码资源目录。

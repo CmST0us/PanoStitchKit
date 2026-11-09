@@ -259,7 +259,6 @@ fragment float4 panostitchkit_cpst_cylinder_fragment(
 // 两者真正会分叉的地方在 2²⁴ 之外——那时 `size_t → float` 的转换本身就已经
 // 舍入了（例如 16777217/16777219 两条路径不同）。网格尺寸离那里差好几个数量级。
 // 保留 double 写法是因为迁移期的规则是逐字搬运，不是因为它改变结果。
-// 详见 docs/validation/fp-contract-hypothesis.md 末节。
 std::vector<float> makeModelUv(std::size_t width, std::size_t height) {
     std::vector<float> uv(width * height * 2U);
     for (std::size_t row = 0; row < height; ++row) {

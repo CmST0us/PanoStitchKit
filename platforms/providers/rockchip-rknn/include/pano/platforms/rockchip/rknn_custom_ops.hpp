@@ -31,8 +31,8 @@
 
 namespace pano::platforms::rockchip {
 
-// 自定义算子的类型名。对侧是 `scripts/models/export_highprecision_onnx.py` 的
-// `CUSTOM_GRID_SAMPLE_TYPE`；**两处对不上时 run 会失败**，而失败信息里有这个名字。
+// 自定义算子的类型名，必须与模型导出时声明的类型名一致；对不上时 run 会失败，
+// 失败信息里有这个名字。
 inline constexpr const char* kGridSampleCustomOpType = "cstGridSample";
 
 // 填充模式在算子属性里的整数编码，与 `platforms/host/grid_sample.hpp` 的

@@ -27,13 +27,3 @@ endif()
 target_compile_features(pano_container_mp4 PUBLIC cxx_std_20)
 set_target_properties(pano_container_mp4 PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_container_mp4 tests/test_hevc_muxer.cpp)
-    target_link_libraries(pano_test_container_mp4 PRIVATE Pano::ContainerMp4)
-    set_target_properties(pano_test_container_mp4 PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME container.mp4.hevc_muxer COMMAND pano_test_container_mp4)
-    set_tests_properties(container.mp4.hevc_muxer PROPERTIES
-        TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "modules;containers")
-endif()

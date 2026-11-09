@@ -34,19 +34,15 @@ Result<FlowBuffer> resizeFlow(FlowSpan flow, std::size_t width,
 //
 // `ordinary-fp16.rknn` 的缺陷归因到四个 `Resize`（`mode=linear`、
 // `coordinate_transformation_mode=align_corners`、`scales=[1,1,2,2]`），RKNN 把它们
-// 指派到 CPU 而编译仍然返回成功——见 `docs/validation/behavior-baseline.md` §4.2。
+// 指派到 CPU 而编译仍然返回成功。
 // 当时看得见的两条修法里，只有"把这四个算子切出模型、自己上采样"保得住复刻语义，
 // 而自己上采样就需要**这一个**函数。
 //
 // **最后走的是第三条**：那四步在导出时写成两次常量矩阵乘（采样位置与权重与
 // align_corners 逐个相同），编译器把它变成转置加 1×1 卷积，整张图留在 NPU 上，
-// 于是模型不用切开，产品里也就没有调用这个函数的地方了。留着它是因为
-// `export_ordinary_onnx.py::align_corners_matrix` 生成的矩阵必须满足的性质正是
-// `provider.host.flow_align_corners` 钉住的那些（两端精确、线性场精确重建、两次 2×
-// 不等于一次 4×），而那是一份 C++ 里可运行的陈述。**它不在产品路径上。**
+// 于是模型不用切开，产品里也就没有调用这个函数的地方了。**它不在产品路径上。**
 //
-// **不要用 `resizeFlow` 代替它。** ROADMAP 一度把代价记成"三个后端都已经有流场
-// 重采样"，但那两个（`resizeFlow` 与 `ai_resample`）都是 half_pixel 的输入侧缩放，
+// **不要用 `resizeFlow` 代替它。** 那两个（`resizeFlow` 与 `ai_resample`）都是 half_pixel 的输入侧缩放，
 // 拿它们顶上就等于悄悄换掉了模型的语义——那是另一条修法（"换一种上采样表达"），
 // 而那条的代价正是"不再是复刻"。
 //

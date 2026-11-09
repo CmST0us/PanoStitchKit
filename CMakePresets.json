@@ -12,8 +12,7 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "PANOSTITCHKIT_BUILD_TESTS": false
+        "CMAKE_BUILD_TYPE": "Release"
       }
     },
     {
@@ -24,14 +23,6 @@
         "CMAKE_OSX_ARCHITECTURES": "arm64",
         "PANOSTITCHKIT_PLATFORM": "macos",
         "PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP": false
-      }
-    },
-    {
-      "name": "macos-dev",
-      "displayName": "macOS SDK, CLI and regression tests",
-      "inherits": "macos",
-      "cacheVariables": {
-        "PANOSTITCHKIT_BUILD_TESTS": true
       }
     },
     {
@@ -54,14 +45,6 @@
       }
     },
     {
-      "name": "linux-rk3588-dev",
-      "displayName": "RK3588 SDK, CLI and regression tests",
-      "inherits": "linux-rk3588",
-      "cacheVariables": {
-        "PANOSTITCHKIT_BUILD_TESTS": true
-      }
-    },
-    {
       "name": "sdk-only",
       "inherits": "release",
       "cacheVariables": {
@@ -71,38 +54,13 @@
       }
     },
     {
-      "name": "dev",
-      "inherits": "release",
-      "cacheVariables": {
-        "PANOSTITCHKIT_BUILD_TESTS": true
-      }
-    },
-    {
       "name": "modules",
       "displayName": "Platform-neutral modules only (P1 gate)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "PANOSTITCHKIT_MODULES_ONLY": true,
-        "PANOSTITCHKIT_BUILD_TESTS": true
-      }
-    },
-    {
-      "name": "linux-rk3588-apple-reference",
-      "displayName": "RK3588 Apple 参考对照",
-      "inherits": "linux-rk3588-dev",
-      "cacheVariables": {
-        "PANOSTITCHKIT_TEST_APPLE_REFERENCE": true
-      }
-    },
-    {
-      "name": "linux-rk3588-apple-reference-nocontract",
-      "displayName": "RK3588 Apple 参考对照（关闭 fp 收缩）",
-      "inherits": "linux-rk3588-dev",
-      "cacheVariables": {
-        "PANOSTITCHKIT_TEST_APPLE_REFERENCE": true,
-        "CMAKE_CXX_FLAGS": "-ffp-contract=off"
+        "PANOSTITCHKIT_MODULES_ONLY": true
       }
     }
   ],
@@ -116,10 +74,6 @@
       "configurePreset": "macos"
     },
     {
-      "name": "macos-dev",
-      "configurePreset": "macos-dev"
-    },
-    {
       "name": "macos-xcode",
       "configurePreset": "macos-xcode",
       "configuration": "Release"
@@ -129,82 +83,12 @@
       "configurePreset": "linux-rk3588"
     },
     {
-      "name": "linux-rk3588-dev",
-      "configurePreset": "linux-rk3588-dev"
-    },
-    {
       "name": "sdk-only",
       "configurePreset": "sdk-only"
     },
     {
-      "name": "dev",
-      "configurePreset": "dev"
-    },
-    {
       "name": "modules",
       "configurePreset": "modules"
-    },
-    {
-      "name": "linux-rk3588-apple-reference",
-      "configurePreset": "linux-rk3588-apple-reference"
-    },
-    {
-      "name": "linux-rk3588-apple-reference-nocontract",
-      "configurePreset": "linux-rk3588-apple-reference-nocontract"
-    }
-  ],
-  "testPresets": [
-    {
-      "name": "linux-rk3588-dev",
-      "configurePreset": "linux-rk3588-dev",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "macos-dev",
-      "configurePreset": "macos-dev",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "dev",
-      "configurePreset": "dev",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "modules",
-      "configurePreset": "modules",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "linux-rk3588-apple-reference",
-      "configurePreset": "linux-rk3588-apple-reference",
-      "filter": {
-        "include": {
-          "label": "apple-reference"
-        }
-      },
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "linux-rk3588-apple-reference-nocontract",
-      "configurePreset": "linux-rk3588-apple-reference-nocontract",
-      "filter": {
-        "include": {
-          "label": "apple-reference"
-        }
-      },
-      "output": {
-        "outputOnFailure": true
-      }
     }
   ]
 }

@@ -355,7 +355,6 @@ Result<std::unique_ptr<HevcEncoder>> HevcEncoder::create(
     // **顺序与旧实现逐条一致，而且这不是洁癖**：第一版按"同类归拢"排过一次，
     // 结果第 0 个样本的码流与旧实现不同（其余七个相同）。VideoToolbox 会在设置
     // 属性的过程中逐步确定码率控制的初始状态，顺序一变，第一帧的决策就变。
-    // 详见 ROADMAP 里这一节。
     const auto set = [&](CFStringRef key, CFTypeRef value, const char* stage) {
         return setSessionProperty(state->session, key, value, stage);
     };

@@ -6,7 +6,6 @@
 // 重组后在某些 extent 上 ceil 的结果差一——那会让 alpha 表整体长一格或短一格，
 // 表现是接缝一侧的补偿淡入错位一行，不是一个错误。所以这一份也关掉收缩，而不是
 // 把开关加到 `compensation_pipeline.cpp`（那会改动那个文件里别的运算）。
-// 详见 docs/validation/fp-contract-hypothesis.md。
 
 #include <algorithm>
 #include <cmath>

@@ -618,8 +618,7 @@ Status run(const Options& options) {
     // `Machine::report()` 的抬头写着它"是这一层的主要产出，不是调试辅助"——而在
     // 此之前没有谁打印它。后果不是少了点信息：`--coreml-model` 给了而 Core ML
     // 没装起来（模型目录不对、或者那份包读不动）时，计划会**静静**落到 host 那份
-    // 可移植模型上，成片照样出来，只是接缝一带的内容不是产品那份。我为此把
-    // "推理后端换成 Core ML 毫无变化"写进过 ROADMAP——那条结论根本没测到。
+    // 可移植模型上，成片照样出来，只是接缝一带的内容不是产品那份。
     for (const BackendReport& backend : machine.report()) {
         std::printf("  后端 %-22s %s%s%s\n", backend.id.c_str(),
                     backend.available ? "有" : "无",

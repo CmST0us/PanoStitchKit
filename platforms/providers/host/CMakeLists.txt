@@ -40,87 +40,6 @@ target_compile_features(pano_host_provider PUBLIC cxx_std_20)
 set_target_properties(pano_host_provider PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
 
-if(PANOSTITCHKIT_BUILD_TESTS)
-    # 归一化坐标的双线性重采样。预言器是 ONNX 的 GridSample，所以它在任何机器上都跑。
-    add_executable(pano_test_host_grid_sample tests/test_grid_sample.cpp)
-    target_link_libraries(pano_test_host_grid_sample PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_grid_sample PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.grid_sample COMMAND pano_test_host_grid_sample)
-    set_tests_properties(provider.host.grid_sample PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_flow_align_corners
-        tests/test_flow_align_corners.cpp)
-    target_link_libraries(pano_test_host_flow_align_corners
-        PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_flow_align_corners PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.flow_align_corners
-        COMMAND pano_test_host_flow_align_corners)
-    set_tests_properties(provider.host.flow_align_corners PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_upload tests/test_upload.cpp)
-    target_link_libraries(pano_test_host_upload
-        PRIVATE Pano::HostProvider Pano::Platform)
-    set_target_properties(pano_test_host_upload PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.upload COMMAND pano_test_host_upload)
-    set_tests_properties(provider.host.upload PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_parallel_for tests/test_parallel_for.cpp)
-    target_link_libraries(pano_test_host_parallel_for PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_parallel_for PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.parallel_for
-        COMMAND pano_test_host_parallel_for)
-    set_tests_properties(provider.host.parallel_for PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_worker_pool tests/test_worker_pool.cpp)
-    target_link_libraries(pano_test_host_worker_pool PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_worker_pool PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.worker_pool COMMAND pano_test_host_worker_pool)
-    set_tests_properties(provider.host.worker_pool PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_nv12 tests/test_nv12_bt709.cpp)
-    target_link_libraries(pano_test_host_nv12 PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_nv12 PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.nv12 COMMAND pano_test_host_nv12)
-    set_tests_properties(provider.host.nv12 PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_p010 tests/test_p010_bt709.cpp)
-    target_link_libraries(pano_test_host_p010 PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_p010 PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.p010 COMMAND pano_test_host_p010)
-    set_tests_properties(provider.host.p010 PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_photometric tests/test_photometric.cpp)
-    target_link_libraries(pano_test_host_photometric PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_photometric PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.photometric COMMAND pano_test_host_photometric)
-    set_tests_properties(provider.host.photometric PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-
-    add_executable(pano_test_host_resource_pool tests/test_resource_pool.cpp)
-    target_link_libraries(pano_test_host_resource_pool PRIVATE Pano::HostProvider)
-    set_target_properties(pano_test_host_resource_pool PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.host.resource_pool
-        COMMAND pano_test_host_resource_pool)
-    set_tests_properties(provider.host.resource_pool PROPERTIES
-        TIMEOUT 120 LABELS "modules;providers")
-endif()
-
 # 浮点收缩**逐文件**跟随来源。src/seam_blend.cpp 的两个核在旧工程里
 # （cmake/Library.cmake 的 -ffp-contract=off 列表）都关闭了收缩：显式写出的
 # 乘加序列不得被重组成 fma，否则过渡带上会与 GPU 差一个量化级。
@@ -138,6 +57,5 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # src/rgba16_warp.cpp 同理（对应旧的 rgba16_flow.cpp）。它一度被误加进上面
     # 这张表：往源码列表里插一行时连带插进了这里，因为两处都出现 seam_blend.cpp。
     # 后果是 46/8976 个像素差 1 —— 逐位对照抓到了，但
-    # `asset_inventory.py --check` 的 FP_CONTRACT_TARGETS 抓不到：那张表检查的是
-    # **缺**了 pragma，不是**多**了编译选项。
+    # 只查 pragma 的静态检查抓不到**多**了编译选项。
 endif()

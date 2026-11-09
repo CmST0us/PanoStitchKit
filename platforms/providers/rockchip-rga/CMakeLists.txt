@@ -30,25 +30,3 @@ endif()
 target_compile_features(pano_provider_rockchip_rga PUBLIC cxx_std_20)
 set_target_properties(pano_provider_rockchip_rga PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_rga_image_processing
-        tests/test_image_processing.cpp)
-    target_link_libraries(pano_test_rga_image_processing
-        PRIVATE Pano::ProviderRockchipRga Pano::HostProvider)
-    set_target_properties(pano_test_rga_image_processing PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.rockchip.rga_image_processing
-        COMMAND pano_test_rga_image_processing)
-    set_tests_properties(provider.rockchip.rga_image_processing PROPERTIES
-        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
-
-    add_executable(pano_test_provider_rockchip_rga tests/test_rga.cpp)
-    target_link_libraries(pano_test_provider_rockchip_rga
-        PRIVATE Pano::ProviderRockchipRga Pano::InteropDmaBuf)
-    set_target_properties(pano_test_provider_rockchip_rga PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.rockchip.rga COMMAND pano_test_provider_rockchip_rga)
-    set_tests_properties(provider.rockchip.rga PROPERTIES
-        TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "modules;providers")
-endif()

@@ -1,148 +1,120 @@
 # 构建与安装
 
-## 系统前提
+## 1. 依赖
 
-CMake 3.20+、C++17 编译器、Zlib 和线程库。正式视频命令还需要
-pkg-config 能找到 `libavformat`、`libavcodec`、`libavutil`。
-缺少正式入口所需依赖时，CMake 会在配置阶段报错。
+| 依赖 | macOS arm64 | Linux RK3588 | 其他平台（`sdk-only`） |
+| --- | --- | --- | --- |
+| CMake 3.20+、C++20 编译器、Zlib | 需要 | 需要 | 需要 |
+| Ninja | 预设使用 | 预设使用 | 预设使用 |
+| pkg-config、FFmpeg（libavformat、libavcodec、libavutil） | 需要 | 需要 | 不需要 |
+| Xcode 与 Metal Toolchain（`air-as`、`metallib`） | 需要 | — | — |
+| Python 3 | 构建时生成 Metal 库 | — | — |
+| EGL/GLES 开发头 | — | 需要 | — |
+| MPP、RGA、RKNN 用户态库 | — | 随仓库提供 | — |
+| 内核驱动与设备访问权限 | — | 系统提供 | — |
 
-### macOS arm64
+如果缺少导出命令所需的依赖，CMake 会在配置阶段报错。
 
-安装 Xcode，并选择其开发工具目录。Metal 编译器需要包含 `air-as` 和
-`metallib`；若 Xcode 尚未安装 Metal Toolchain，在 Xcode 中安装对应组件，
-或执行 `xcodebuild -downloadComponent MetalToolchain`。
+### macOS
 
 ```sh
 brew install cmake ninja pkg-config ffmpeg python
-xcrun --find air-as
-xcrun --find metallib
-cmake --preset macos
-cmake --build --preset macos --parallel 4
-build/macos/bin/pano-export input.OSV output.mp4 \
-    --resources resources/dji-studio/1.2.11-build28782
-cmake --install build/macos --prefix "$PWD/dist/PanoStitchKit"
+xcrun --find air-as && xcrun --find metallib
 ```
 
-Python 仅用于从已纳入 Git 的 AIR 源码生成 Metal 库，运行拼接不依赖 Python。
-`macos` 预设显式构建 arm64；Apple framework 和 Metal 工具由当前 Xcode 工具链
-解析，产物统一位于 `build/macos/lib/` 和 `build/macos/bin/`。
-`make macos`、`make macos-install` 使用同一预设；测试使用 `make macos-test`
-或 `cmake --preset macos-dev`、`cmake --build --preset macos-dev`、`ctest --preset macos-dev`。
+如果 `air-as` 或 `metallib` 不存在，执行 `xcodebuild -downloadComponent MetalToolchain` 安装。目前只支持 Apple Silicon（arm64），不支持 Intel 和 Universal 构建。
 
-默认普通模式对齐 DJI Studio UI，使用不调用模型的 `PISFlowAB`。
-显式 `--ai-flow` 模式使用仓库中 `Stitcher-Mac.bundle/case_00/ai_stitcher_model/` 下的
-`abc023476389def0.mlmodelc`，高精度模型也位于同一算法资源树。
-macOS 的 `pano-export --ai-flow` 会从显式 `--resources` 根解析该模型，加载失败会报错，
-不会静默切换到 host 参考模型。`--coreml-model` 可覆盖模型路径（支持相对路径）；
-`--host-only` 保留 CPU 诊断行为，`--cpu-ordinary-images` 仅切换普通图像处理。
-普通颜色补偿模式默认使用 `studio1211.metal.ai`，prepare/warp/融合的大图保留在GPU。
-`--host-ordinary-stages` 可切回原host阶段，同时保留Metal图像处理，供同二进制测速对照。
-SDK直接注册时可设置 `Studio1211Assets::residentOrdinaryImages=true` 启用该provider；
-它用于标准普通CPST图（不启用垂直alpha边缘过滤），要求可复用的页对齐共享Metal缓冲。
-关闭颜色补偿或使用CPU诊断选项时，CLI沿用host阶段。
-macOS 只校验、安装其共用算法资源，不要求 `resources/models/` 中的 Linux
-RKNN/MNN 转换模型，也不安装 Rockchip 用户态库。`pano-export` 每次导出前会打印
-整份后端报告：这台机器上装起来了什么、每一步落在哪个 provider 与哪个域上。
-
-高精度拼接使用 `pano-export input.OSV output.mp4 --resources <DIR> --high-precision`。
-它在光流变形（Core ML 的 PostProcesser warp）之后、模型融合（blend）之前对两路
-接缝图像施加颜色补偿，并把同一次分析的七张逐列补偿表交给接缝外侧的柱面渲染，
-保证接缝内外接到同一片颜色场上。这条链的组合在 `assembly/high_precision.hpp`：
-它是唯一同时依赖两个配方的地方。
-
-#### 使用 Xcode
+### Linux RK3588
 
 ```sh
-cmake --preset macos-xcode
-open build/macos-xcode/PanoStitchKit.xcodeproj
-cmake --build --preset macos-xcode --parallel 4
-cmake --install build/macos-xcode --config Release --prefix "$PWD/dist/PanoStitchKit"
-```
-
-生成的工程包含 `panostitchkit`、`pano-export`、`pano-inspect` scheme。
-在 Xcode 中选择 `pano-export`，在 Run 的 Arguments 中传入输入 OSV、输出 MP4 与
-`--resources <DIR>`。Debug/Release 的产物分开保存于
-`bin/<配置>/` 和 `lib/<配置>/`；命令行切换使用 `--config Debug`。
-需要在此工程运行 CTest 时，配置加 `-DPANOSTITCHKIT_BUILD_TESTS=ON`，构建后执行
-`ctest --test-dir build/macos-xcode -C Release --output-on-failure`。
-Xcode 工程由 CMake 生成并留在忽略的 `build/` 内，不手工维护第二份工程文件。
-
-### Linux RK3588 / ARM64
-
-目标是带有可用 MPP、RGA、NPU 和硬件 GLES 驱动的 RK3588 Linux 系统。
-随仓库的 MPP/RGA 用户态库来自现用设备，要求 **glibc 2.38+**；本次部署验证
-使用 Ubuntu 24.04。RKNN runtime 为 2.3.2。内核驱动及 GPU/NPU 的设备访问权限
-由系统提供；这些文件无法代替支持 RK3588 的内核/BSP。
-
-```sh
-sudo apt-get update
 sudo apt-get install --no-install-recommends build-essential cmake ninja-build pkg-config \
   zlib1g-dev libavformat-dev libavcodec-dev libavutil-dev libegl-dev libgles-dev
-cmake --preset linux-rk3588
-cmake --build --preset linux-rk3588 --parallel 6
-build/linux-rk3588/bin/pano-export input.OSV output.mp4 \
-    --resources resources/dji-studio/1.2.11-build28782 \
-    --ai-flow \
-    --rknn-model resources/models/ordinary-fp16.rknn
 ```
 
-`--ai-flow --rknn-model` 给了就是要用它：NPU 的推理 provider 登记在主机设备上，不给的话计划
-会挑到 host 那份可移植模型而**不报错**。`--output WxH` 调整输出全景尺寸，
-`--seam-width` 调整 AI 重叠带宽度；二者是不同参数，而后者只在 GLES 这条链上开放
-（960/1920/3840/7680）。性能和数值范围见 [平台说明](platforms.md)。
-缩小接缝区域时，颜色补偿的过渡范围会换算回原图比例；接缝区域的细节仍受
-`--seam-width` 限制，可用 `--seam-width 7680` 与默认 960 做画质对照。
+随仓库提供的 MPP、RGA 用户态库要求 glibc 2.38 或更高版本（Ubuntu 24.04），RKNN runtime 版本为 2.3.2。内核驱动和 GPU/NPU 设备的访问权限由系统提供。
 
-更换系统版本或驱动栈时，可使用系统兼容的 MPP/RGA/RKNN 用户态开发库：
+## 2. 预设
+
+| 预设 | 平台 | 产物 |
+| --- | --- | --- |
+| `macos` | macOS arm64 | SDK、`pano-export`、`pano-inspect`，输出到 `build/macos/` |
+| `macos-xcode` | macOS arm64 | Xcode 工程，输出到 `build/macos-xcode/` |
+| `linux-rk3588` | Linux ARM64 | SDK 与 CLI，使用随仓库提供的 Rockchip 运行库 |
+| `sdk-only` | 任意 | 可移植 SDK 库，不含 CLI |
+| `modules` | 任意 | 仅构建平台中立模块 |
+| `release` | 自动检测 | 按当前平台构建 |
 
 ```sh
-cmake -S . -B build/system-runtime -DPANOSTITCHKIT_PLATFORM=rk3588 \
-  -DPANOSTITCHKIT_USE_BUNDLED_ROCKCHIP=OFF \
-  -DCMAKE_PREFIX_PATH=/path/to/compatible/rockchip/runtime
+cmake --preset <name>
+cmake --build --preset <name> --parallel 4
 ```
 
-也可逐一设置 `PANOSTITCHKIT_{MPP,RGA,RKNN}_INCLUDE_DIR` 和
-`PANOSTITCHKIT_{MPP,RGA,RKNN}_LIBRARY`。必须在新的构建目录配置。
-使用系统运行库时，由应用部署者提供并安装相应动态库。
-
-## 无 Ninja / Make
+不使用预设时：
 
 ```sh
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
 cmake --build build/release --parallel 4
 ```
 
-或 `make JOBS=4`。`make test` 启用回归测试，`make install PREFIX=/path/to/sdk`
-安装；`make clean` 只清理当前构建目录中的编译产物。
-
-## 仅构建 SDK
+### Xcode
 
 ```sh
-cmake --preset sdk-only
-cmake --build --preset sdk-only --parallel 4
+cmake --preset macos-xcode
+open build/macos-xcode/PanoStitchKit.xcodeproj
 ```
 
-此配置不构建完整视频命令，不强制 Rockchip 硬件。通用 Linux 仍可使用
-可移植算法/API，但不应据此推断具有完整 NN 视频导出能力。
+生成的工程包含 `panostitchkit`、`pano-export`、`pano-inspect` 三个 scheme。运行 `pano-export` 时，要在 scheme 的 Arguments 中填入输入、输出和 `--resources`。Debug 与 Release 的产物分别输出到 `bin/<配置>/` 和 `lib/<配置>/`。
 
-## 安装包与迁移
+## 3. CMake 选项
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PANOSTITCHKIT_PLATFORM` | 自动检测 | `macos`、`rk3588` 或 `portable` |
+| `PANOSTITCHKIT_BUILD_CLI` | `portable` 时为 OFF，其余为 ON | 构建 `pano-export` 与 `pano-inspect` |
+| `PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX` | ON | OSV 解复用 |
+| `PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX` | ON | MP4 封装 |
+| `PANOSTITCHKIT_ENABLE_GLES_GPU` | ON | EGL/GLES 后端 |
+| `PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP` | `rk3588` 时为 ON | 使用 `third_party/rockchip` 中的运行库 |
+| `PANOSTITCHKIT_{MPP,RGA,RKNN}_INCLUDE_DIR` / `_LIBRARY` | 随仓库提供的路径 | 手动指定 Rockchip 头文件与库 |
+| `PANOSTITCHKIT_INSTALL_RESOURCES` | ON | 安装算法数据与模型 |
+| `PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT` | `resources/dji-studio/1.2.11-build28782` | 算法数据目录 |
+| `PANOSTITCHKIT_MODEL_ROOT` | `resources/models` | Linux 转换模型目录 |
+| `PANOSTITCHKIT_MODULES_ONLY` | OFF | 仅构建平台中立模块 |
+
+如果要改用系统中的 Rockchip 运行库，需要在一个新的构建目录中配置：
 
 ```sh
-cmake --install build/release --prefix /path/to/PanoStitchKit
-/path/to/PanoStitchKit/bin/pano-export --help
+cmake -S . -B build/system-runtime -DPANOSTITCHKIT_PLATFORM=rk3588 \
+  -DPANOSTITCHKIT_USE_BUNDLED_ROCKCHIP=OFF \
+  -DCMAKE_PREFIX_PATH=/path/to/rockchip/runtime
 ```
 
-`pano-inspect` 先读取环境覆盖，再查找可执行文件旁的安装资源，最后使用本次构建对应
-的源码资源目录；`pano-export` 的 `--resources` 必须显式给出。环境变量
-`PANOSTITCHKIT_RESOURCE_ROOT` 和 `PANOSTITCHKIT_MODEL_ROOT` 分别覆盖算法数据
-和 Linux 转换模型目录。相对路径相对启动目录解析。
+## 4. 资源校验
 
-Linux 安装包的 `lib/PanoStitchKit/` 包含随仓库提供的三种 Rockchip 用户态库，
-CLI 用相对 RPATH 加载。FFmpeg、Zlib、C/C++ 系统运行库和驱动仍由目标系统提供。
-macOS 安装包使用系统 Apple frameworks，并需要与构建时兼容的 FFmpeg 动态库；
-不会把 Homebrew 或 Xcode SDK 打包到仓库。当前验证平台为 Apple Silicon，
-未承诺 Intel、Universal 或低于依赖库要求的 macOS 部署版本。
-`PANOSTITCHKIT_INSTALL_RESOURCES=OFF` 仅供自行管理资源的调用方使用。
+配置和编译阶段都会按 `SHA256SUMS` 校验运行资源，文件缺失或内容不符时构建中断。也可以单独执行校验：
 
-每次配置和编译都会按 SHA256SUMS 核对运行数据。也可单独执行
-`cmake --build build/release --target verify-resources`。
+```sh
+cmake --build build/macos --target verify-resources
+```
+
+macOS 只校验和安装共用的算法数据，不需要 `resources/models/` 中的 Linux 模型。
+
+## 5. 安装
+
+```sh
+cmake --install build/macos --prefix /path/to/PanoStitchKit
+```
+
+| 路径 | 内容 |
+| --- | --- |
+| `bin/` | `pano-export`、`pano-inspect`（启用 CLI 时） |
+| `include/` | 公开头文件 |
+| `lib/` | 静态库与 CMake 包配置 |
+| `lib/PanoStitchKit/` | Rockchip 用户态库（仅 RK3588；CLI 通过相对 RPATH 加载） |
+| `share/PanoStitchKit/1.2.11-build28782/` | 算法数据 |
+| `share/PanoStitchKit/models/` | RKNN 模型（仅 Linux） |
+
+安装包可以整体移动到其他目录，资源路径由包配置根据安装位置计算。以下运行时依赖由目标系统提供：
+
+- macOS：系统 framework，以及与构建时兼容的 FFmpeg 动态库。
+- Linux：FFmpeg、Zlib、libc、libstdc++ 和内核驱动。

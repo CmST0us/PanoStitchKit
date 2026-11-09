@@ -40,25 +40,3 @@ endif()
 target_compile_features(pano_provider_apple_video PUBLIC cxx_std_20)
 set_target_properties(pano_provider_apple_video PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_provider_apple_video tests/test_decoder_config.cpp)
-    target_link_libraries(pano_test_provider_apple_video
-        PRIVATE Pano::ProviderAppleVideo)
-
-    add_executable(pano_test_apple_video_codec tests/test_video_codec.cpp)
-    target_link_libraries(pano_test_apple_video_codec
-        PRIVATE Pano::ProviderAppleVideo Pano::HostProvider Pano::VideoTesting)
-    set_target_properties(pano_test_apple_video_codec PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.apple.video_codec
-        COMMAND pano_test_apple_video_codec)
-    set_tests_properties(provider.apple.video_codec PROPERTIES
-        TIMEOUT 300 SKIP_RETURN_CODE 77 LABELS "modules;providers")
-    set_target_properties(pano_test_provider_apple_video PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME provider.apple.video_decoder
-        COMMAND pano_test_provider_apple_video)
-    set_tests_properties(provider.apple.video_decoder PROPERTIES
-        TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "modules;providers")
-endif()

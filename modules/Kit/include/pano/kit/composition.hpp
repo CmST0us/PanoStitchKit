@@ -52,7 +52,7 @@ struct OutputIntent {
 // 现在它必须带一个 `ErrorEnvelope`，`validate()` 会要求——与 `reference` 必须带
 // profile 是同一条规矩。
 //
-// 阈值不是编出来的，来自实测（见 `docs/validation/behavior-baseline.md` 第 4 节）。
+// 阈值不是编出来的，来自实测。
 // **两个层次的数字不一样，这里要的是后者**：
 //
 //   单次调用   `compensation_alpha` 上量过：107,074 次 `powf` 里 259 次不同

@@ -3041,8 +3041,7 @@ Result<ExposureGainField> computeExposureGainField(
         // 这一行在最终增益场上**不可观测**，但不要因此删掉它：实测中首尾两块总是
         // state 0，求解结果随后被 interpolateInvalidExposureGains 用邻块锚点覆盖，
         // 所以标记打不打都一样。把标记挪到第 1 块与倒数第 2 块则立刻改变输出——
-        // 通路是活的，只是端点被流水线自己挡住了。详见
-        // tests/test_migration_stitch.cpp 里的同名说明。
+        // 通路是活的，只是端点被流水线自己挡住了。
         metrics.boundary = index == 0 || index + 1 == analysis.blocks.size();
         const SolveWeights weights = adjustSolveWeights(metrics);
         const ExposureBlockGains previous =

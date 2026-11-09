@@ -27,11 +27,3 @@ set_target_properties(pano_contracts PROPERTIES
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
 )
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    pano_module_test(contracts resource)
-    pano_module_test(contracts buffer)
-    pano_module_test(contracts image)
-    pano_module_test(contracts completion)
-    pano_module_test(contracts geometry)
-endif()

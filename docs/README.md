@@ -1,10 +1,15 @@
-# 使用文档
+# 文档
 
-- [重构 Roadmap](ROADMAP.md)
-- [行为基线](validation/behavior-baseline.md) · [资产清单](validation/asset-inventory.md) · [djmd proto 参考](validation/djmd-metadata-reference.md) · [fp-contract 假设](validation/fp-contract-hypothesis.md)
-- [正向架构设计](panostitchkit-forward-architecture.html)
-- [构建、依赖与安装](build.md)
-- [SDK 集成](sdk.md)
-- [平台能力与当前限制](platforms.md)
+| 文档 | 读者 | 内容 |
+| --- | --- | --- |
+| [架构](architecture.md) | 开发者 | 分层、模块职责、执行模型、资源域 |
+| [构建与安装](build.md) | 所有人 | 依赖、预设、CMake 选项、安装包结构 |
+| [命令行工具](cli.md) | 使用者 | `pano-export`、`pano-inspect` 的参数 |
+| [SDK 集成](sdk.md) | 集成方 | CMake 接入、调用流程、线程与生命周期约束 |
+| [平台支持](platforms.md) | 所有人 | 能力矩阵、数值一致性、已知限制 |
+
+相关目录说明：
+
 - [运行资源](../resources/README.md)
-- [Rockchip 用户态依赖](../third_party/rockchip/README.md)
+- [普通 NN 模型](../resources/models/README.md)
+- [Rockchip 运行库](../third_party/rockchip/README.md)

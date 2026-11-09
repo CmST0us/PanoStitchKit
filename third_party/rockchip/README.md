@@ -1,25 +1,24 @@
-# Rockchip Linux ARM64 runtime
+# Rockchip Linux ARM64 运行库
 
-`include/{mpp,rga,rknn}` and `linux-aarch64/` preserve the working deployment's public
-headers and userspace libraries. SHA256SUMS locks every file; provenance.json records
-known package versions, upstreams and the limits of the available provenance.
+| 路径 | 内容 |
+| --- | --- |
+| `include/{mpp,rga,rknn}/` | 公开头文件 |
+| `linux-aarch64/` | MPP、RGA、RKNN 用户态动态库 |
+| `licenses/` | 上游许可证文本 |
+| `SHA256SUMS` | 头文件、库与许可证的校验值 |
 
-The bundled MPP and RGA binaries require glibc 2.38 or newer and compatible Rockchip
-kernel drivers. They were recovered from Ubuntu 24.04. RKNN runtime is 2.3.2.
+## 版本与要求
 
-`include/rknn/rknn_custom_op.h` is the one file **not** recovered from the deployment:
-the deployed tree shipped only `rknn_api.h`, while `librknnrt.so` exports
-`rknn_register_custom_ops`. It was fetched from the upstream tag `v2.3.2`, and that tag
-was proved to match the deployed runtime by fetching `rknn_api.h` from the same tag and
-finding it **byte-identical** to the recovered one. Declaring those structures by hand
-instead would be silent memory corruption whenever a layout disagreed — see
-provenance.json.
-These are CPU-architecture and driver-specific dependencies, not portable SDK code.
+| 组件 | 要求 |
+| --- | --- |
+| MPP、RGA | glibc 2.38 或更高版本（取自 Ubuntu 24.04），以及兼容的 Rockchip 内核驱动 |
+| RKNN runtime | 2.3.2 |
 
-CMake selects them for the `linux-rk3588` preset and installs the shared libraries
-under `lib/PanoStitchKit`. No model compiler, Python wheel or development virtualenv
-is required at runtime. Set `PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP=OFF` in a fresh build
-to use compatible system development packages instead.
+`include/rknn/rknn_custom_op.h` 来自上游 `v2.3.2` 标签。从同一标签取得的 `rknn_api.h` 与部署版本逐字节相同，因此确认它与部署的 `librknnrt.so` 匹配。
 
-Upstream license texts and copyright notices are retained in `licenses/` and headers.
-Kernel drivers, FFmpeg, Zlib, libc and libstdc++ remain system dependencies.
+## 构建与安装
+
+- `linux-rk3588` 预设默认使用本目录，并把动态库安装到 `lib/PanoStitchKit/`。
+- 要改用系统中兼容的开发包，在新的构建目录中设置 `PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP=OFF`。
+- 运行时不需要模型编译器、Python 或虚拟环境。
+- 内核驱动、FFmpeg、Zlib、libc 和 libstdc++ 由系统提供。

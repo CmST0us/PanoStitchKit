@@ -22,7 +22,7 @@
 //
 // RKNN 2.3.2 在一件事上算错：对由 NPU 算子产出的 `[N,3,192]` fp16 张量沿轴 0 做排列，
 // `N ≥ 144` 就错（`N ≤ 72` 精确，同一次排列作用在图的输入上也精确）。NNFlow 的时序
-// 注意力里有四处这样的排列，所以它不能编成一个 .rknn。`scripts/models/split_nnflow.py`
+// 注意力里有四处这样的排列，所以它不能编成一个 .rknn。模型转换时
 // 把图在那四处切开，排列交给主机——`RknnTensorChain` 就是"按顺序跑各段、段间做那次
 // 排列"这件事，manifest 是它的契约。
 //
@@ -114,14 +114,14 @@ struct RknnHostAttention {
     std::string gridFile;
 };
 
-// 一条链的清单。由 `scripts/models/split_nnflow.py` 生成（`chain.txt`）。
+// 一条链的清单（`chain.txt`），由模型转换时生成。
 struct RknnChainManifest {
     std::vector<std::string> segments;
     std::vector<RknnRowPermutation> permutations;
     std::vector<RknnHostAttention> attentions;
 };
 
-// 解析 `chain.txt`。格式是面向行的，见 `split_nnflow.py` 的抬头：
+// 解析 `chain.txt`。格式是面向行的：
 //
 //     segment <文件名>
 //     permute <源> <结果> <行数> <每行元素数> <起始> <行数> [<起始> <行数> ...]

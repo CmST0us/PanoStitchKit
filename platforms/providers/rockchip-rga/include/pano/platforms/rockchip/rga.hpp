@@ -14,7 +14,7 @@
 //                通道——写在源通道上会被静默忽略，转换按 RGA 的默认（BT.601）
 //                进行，一切正常返回。legacy 的 RGB→YUV 放对了，YUV→RGB 放错
 //                了；本实现逐字保留这个不对称（见 src/rga_im2d.cpp 里的实测
-//                数据与 ROADMAP 的 D-6）。
+//                数据）。
 //   AFBC         RGA 不接受 AFBC 的源或目的。必须明确拒绝——压缩面只能走 GLES
 //                直接导入（见 `pano/platforms/gles/dmabuf_import.hpp`）。
 //

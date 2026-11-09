@@ -93,8 +93,6 @@ Result<CompensationAnalyzedImages> analyzeCompensationImages(
 // 旧实现在 `src/compensation_images.cpp` 里写明了原因：
 // `ai_compensateWarpedSeams 0x4ed98..0x4ed9c` 把 load 出来的 s0 当 d0 存，
 // 高 32 位清掉了 Stitcher +0x14c，于是那个 getter **省略全部 edge key**。
-// `tests/test_compensation_images.cpp` 与
-// `tests/test_high_precision_compensation_parameters.cpp` 把这件事钉成了断言。
 // 所以 `edgeExtAlphaHeight` 恒为 0，边缘那三张表是 1 宽占位。哪天有证据说
 // 某条路要带边缘表，那是给这里加一个入口，不是改这一个。
 

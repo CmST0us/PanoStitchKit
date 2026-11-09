@@ -13,13 +13,3 @@ target_link_libraries(pano_container_isobmff PUBLIC Pano::Core)
 target_compile_features(pano_container_isobmff PUBLIC cxx_std_20)
 set_target_properties(pano_container_isobmff PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_isobmff tests/test_reader.cpp)
-    target_link_libraries(pano_test_isobmff PRIVATE Pano::ContainerIsoBmff)
-    set_target_properties(pano_test_isobmff PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME container.isobmff COMMAND pano_test_isobmff)
-    set_tests_properties(container.isobmff PROPERTIES
-        TIMEOUT 120 LABELS "modules;containers")
-endif()

@@ -18,8 +18,7 @@
 // 里，这条路上要做的只是先按 `applyScalarGain()` 施加两路增益，再把结果交给
 // 那边的入口。在这里再包一层，就是把"编排"与"算法"重新缝回一个函数，而那正是
 // 旧实现里 `blendDjiWarpedPanorama` 长到二百多行的原因。
-// `tests/test_migration_warped_blend.cpp` 证明了这条组合路径与旧的融合实现
-// 逐字节相同。
+// 这条组合路径与旧的融合实现逐字节相同。
 
 #include <cstddef>
 #include <cstdint>

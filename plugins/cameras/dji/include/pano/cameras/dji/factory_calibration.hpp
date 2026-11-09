@@ -76,8 +76,7 @@ Result<FactoryLensCalibration> parseDewarpParams(
 // 片段都带内置标定。只有结构存在但内容不合法时才返回错误。
 //
 // PanoDewarpParams 有 24 组标定（镜头保护罩、水下等），本项目只用
-// native_refine 这一组；其余组在这个数据结构里无法表达，见
-// docs/validation/djmd-metadata-reference.md。
+// native_refine 这一组；其余组在这个数据结构里无法表达。
 Result<std::optional<PanoramaCalibration>> parsePanoramaCalibration(
     std::span<const std::uint8_t> productMeta, std::string_view schema);
 

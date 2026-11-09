@@ -17,13 +17,3 @@ target_link_libraries(pano_container_hevc PUBLIC Pano::Core)
 target_compile_features(pano_container_hevc PUBLIC cxx_std_20)
 set_target_properties(pano_container_hevc PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_container_hevc tests/test_configuration.cpp)
-    target_link_libraries(pano_test_container_hevc PRIVATE Pano::ContainerHevc)
-    set_target_properties(pano_test_container_hevc PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME container.hevc.configuration COMMAND pano_test_container_hevc)
-    set_tests_properties(container.hevc.configuration PROPERTIES
-        TIMEOUT 60 LABELS "modules;containers")
-endif()

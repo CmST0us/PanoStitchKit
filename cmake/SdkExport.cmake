@@ -12,9 +12,6 @@
 # 装起来）与 `PanoStitchKit::Kit`（会话 API）。其余是它们的实现细节，列在这里是因为
 # CMake 要求，不是因为它们是公开接口。
 #
-# 测试支持库（`Pano::Testing`、`Pano::VideoTesting`）**不装**：`install-closure`
-# 那条边界检查要的就是"安装清单只含产品制品"。
-#
 # ## 约定
 #
 # 每个 target 都是 `pano_<snake>`，源码目录下有一个 `include/`，并且有一个

@@ -1,18 +1,14 @@
-# DJI Studio 1.2.11 build 28782 algorithm data
+# DJI Studio 1.2.11 build 28782 算法数据
 
-This directory contains the graph/weight files, calibration, masks and configuration
-used by the SDK. SHA256SUMS covers all retained runtime payloads. The SDK decodes the
-ordinary model's encoded resources itself; no DJI private executable is distributed.
+| 内容 | 说明 |
+| --- | --- |
+| `Stitcher-Mac.bundle/` | 普通拼接的模型、标定配置与遮罩 |
+| `ml_fis.framework/` | 高精度拼接的模型与配置 |
+| `SHA256SUMS` | 本目录全部运行文件的校验值 |
 
-source-fingerprints.json preserves the source snapshot provenance and original
-executable fingerprints for traceability. The original data_file_count describes
-the source snapshot, before SDK exclusions and derived masks. It is not the current
-number of files in this directory.
+## 说明
 
-The unused audio-highlight classifier was excluded when preparing the SDK repository:
-the old checkout contained its Git LFS pointer rather than a model. No stitching
-code refers to that file. All retained payloads are complete and checksum-verified.
-
-Derived PanoRect mask planes for OQ101 and OQ102 are included as runtime data. Their
-hashes and source information remain recorded in the manifests. Converted Linux
-ordinary models are maintained separately in resources/models/.
+- 普通模型的编码资源由 SDK 自行解码，不分发任何 DJI 私有可执行文件。
+- OQ101、OQ102 的 PanoRect 遮罩平面是派生数据，哈希记录在 `SHA256SUMS` 中。
+- 未使用的音频高光分类器没有收录。没有任何拼接代码引用它。
+- Linux 转换模型单独存放在 `resources/models/`。

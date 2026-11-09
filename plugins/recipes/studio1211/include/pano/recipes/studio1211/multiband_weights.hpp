@@ -60,7 +60,7 @@ float seamLinearMasterWeight(std::int32_t imageLLastValidRow,
 // 另：`int32_t(float(delta) * 0.5F)` 逐字来自 AIR，但它**不承重**——C++ 的整数
 // 除法同样向零截断，两者在 |delta| ≤ 2×10⁶ 内一处都不差，首个分叉在
 // delta = 2²⁴ + 3（那时 `float(delta)` 自己已经舍入）。保留写法是逐字搬运的规则，
-// 不是因为它改变结果。详见 tests/test_migration_blend_weights.cpp。
+// 不是因为它改变结果。
 float novelLinearShrinkMasterWeight(std::int32_t imageLLastValidRow,
                                     std::int32_t imageRFirstValidRow,
                                     std::size_t panoramaHeight,

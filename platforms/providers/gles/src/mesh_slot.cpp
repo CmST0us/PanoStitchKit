@@ -90,7 +90,7 @@ Status GlesMeshSlot::upload(const WarpMeshView& mesh, bool withModelUv) {
         // 两者真正会分叉的地方在 2²⁴ 之外——那时 `size_t → float` 的转换本身
         // 就已经舍入了（16777217/16777219 两条路径不同）。网格尺寸离那里差好
         // 几个数量级。保留 double 写法是因为迁移期的规则是逐字搬运，不是因为
-        // 它改变结果。详见 docs/validation/fp-contract-hypothesis.md 末节。
+        // 它改变结果。
         std::vector<float> modelUv;
         if (withModelUv) {
             modelUv.resize(mesh.width * mesh.height * 2U);

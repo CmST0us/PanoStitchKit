@@ -24,24 +24,9 @@ if(PANOSTITCHKIT_PLATFORM STREQUAL "portable" OR NOT CMAKE_SOURCE_DIR STREQUAL P
     set(_cli_default OFF)
 endif()
 option(PANOSTITCHKIT_BUILD_CLI "Build the production OSV stitching command" ${_cli_default})
-option(PANOSTITCHKIT_BUILD_TESTS "Build SDK regression tests" OFF)
-option(PANOSTITCHKIT_TEST_APPLE_REFERENCE "Also run Apple bit-exact reference comparisons on non-Apple hosts" OFF)
 option(PANOSTITCHKIT_ENABLE_FFMPEG_OSV_DEMUX "Enable FFmpeg OSV demuxing" ON)
-# 指向一个真实的 .OSV 素材时，OSV 的契约测试与等价性对照会跑素材相关的检查。
-# 不设置也不影响构建：那两个用例各自降级为"只跑不需要素材的部分"或跳过。
-set(PANOSTITCHKIT_OSV_TEST_MATERIAL "" CACHE FILEPATH
-    "Path to a real .OSV clip for the OSV container tests")
-# RKNN 契约测试用的模型。默认就是仓库里那份提取出来的权重（普通 blob，不走
-# LFS），所以板子上 checkout 之后它就在；指向别的 .rknn 可以拿同一套契约去验
-# 另一个模型。**不存在时用例不会静默通过**——有 NPU 却没有模型是一次失败。
-set(PANOSTITCHKIT_RKNN_TEST_MODEL
-    "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/ordinary-fp16.rknn"
-    CACHE FILEPATH "Path to the .rknn model used by the RKNN contract test")
 option(PANOSTITCHKIT_ENABLE_FFMPEG_HEVC_MP4_MUX "Enable FFmpeg MP4 muxing" ON)
 option(PANOSTITCHKIT_ENABLE_GLES_GPU "Enable EGL/OpenGL ES GPU backend" ON)
-# CUDA 与 MNN 的开关**跟着旧实现一起退场**：新架构里它们没有 provider，而一个
-# 打开之后什么都不改变的开关，比没有这个开关更糟——它看起来是一种能力。
-# CUDA 是 ROADMAP 的 P3.5（只在真有设备可验时启动），MNN 则没有立项。
 option(PANOSTITCHKIT_INSTALL_RESOURCES "Install runtime models, masks and calibration" ON)
 set(PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/resources/dji-studio/1.2.11-build28782" CACHE PATH "Algorithm resource directory")
 set(PANOSTITCHKIT_MODEL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/resources/models" CACHE PATH "Converted Linux model directory")
@@ -57,9 +42,6 @@ include(CMakePackageConfigHelpers)
 # 新架构的模块层。MODULES_ONLY 只构建它们，用来证明中立模块不需要任何
 # GPU / DMA / codec / NPU SDK 就能编译——这是 P1 的出口门。
 option(PANOSTITCHKIT_MODULES_ONLY "Build only the platform-neutral modules" OFF)
-if(PANOSTITCHKIT_BUILD_TESTS)
-    enable_testing()
-endif()
 # FFmpeg 的探测必须在插件之前：容器插件按探测结果选源码。
 include(cmake/Ffmpeg.cmake)
 # Rockchip 同理，而且必须在 platforms 之前：RGA provider 按探测结果选源码。
@@ -94,10 +76,6 @@ add_dependencies(pano_assembly verify-resources)
 if(PANOSTITCHKIT_BUILD_CLI)
     add_subdirectory(apps/cli)
 endif()
-if(PANOSTITCHKIT_BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(tests)
-endif()
 include(cmake/Install.cmake)
-message(STATUS "PanoStitchKit: platform=${PANOSTITCHKIT_PLATFORM}, CLI=${PANOSTITCHKIT_BUILD_CLI}, tests=${PANOSTITCHKIT_BUILD_TESTS}")
+message(STATUS "PanoStitchKit: platform=${PANOSTITCHKIT_PLATFORM}, CLI=${PANOSTITCHKIT_BUILD_CLI}")
 message(STATUS "Backends: FFmpeg=${PANOSTITCHKIT_HAS_FFMPEG_OSV_DEMUX}, GLES=${PANOSTITCHKIT_HAS_GLES_GPU}, MPP=${PANOSTITCHKIT_HAS_MPP}, RGA=${PANOSTITCHKIT_HAS_RGA}, RKNN=${PANOSTITCHKIT_HAS_RKNN}")

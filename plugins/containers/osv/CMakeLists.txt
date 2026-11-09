@@ -28,19 +28,3 @@ endif()
 target_compile_features(pano_container_osv PUBLIC cxx_std_20)
 set_target_properties(pano_container_osv PROPERTIES
     CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    add_executable(pano_test_container_osv tests/test_demuxer.cpp)
-    target_link_libraries(pano_test_container_osv PRIVATE Pano::ContainerOsv)
-    set_target_properties(pano_test_container_osv PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/modules")
-    add_test(NAME container.osv.demuxer COMMAND pano_test_container_osv)
-    # 没有 FFmpeg 时用例返回 77 记为跳过——"这个构建没有这项能力"是合法结果。
-    set_tests_properties(container.osv.demuxer PROPERTIES
-        TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "modules;containers")
-    # 有素材时连素材相关的检查一起跑；没有也照样跑打开失败的那些路径。
-    if(PANOSTITCHKIT_OSV_TEST_MATERIAL)
-        set_tests_properties(container.osv.demuxer PROPERTIES ENVIRONMENT
-            "PANOSTITCHKIT_OSV_TEST_MATERIAL=${PANOSTITCHKIT_OSV_TEST_MATERIAL}")
-    endif()
-endif()

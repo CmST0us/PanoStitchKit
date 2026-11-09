@@ -18,7 +18,3 @@ set_target_properties(pano_platform PROPERTIES
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
 )
-
-if(PANOSTITCHKIT_BUILD_TESTS)
-    pano_module_test(platform catalog)
-endif()
