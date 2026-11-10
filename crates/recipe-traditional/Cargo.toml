@@ -1,0 +1,26 @@
+[package]
+name = "pano-recipe-traditional"
+description = "studio1211 Traditional（PISFlowAB）配方：传统光流拼接的数值复刻与加速实现"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+gles = ["dep:pano-provider-gles"]
+metal = ["dep:pano-provider-metal", "dep:pano-objc"]
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-runtime = { path = "../runtime" }
+pano-provider-host = { path = "../provider-host" }
+pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-provider-gles = { path = "../provider-gles", optional = true }
+pano-provider-metal = { path = "../provider-metal", optional = true }
+pano-objc = { path = "../objc", optional = true }
+
+[lints]
+workspace = true

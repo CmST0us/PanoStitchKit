@@ -1,0 +1,56 @@
+[package]
+name = "pano-assembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pano-core = { workspace = true }
+pano-sys-libc = { workspace = true }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+pano-runtime = { path = "../runtime" }
+pano-kit = { path = "../kit" }
+pano-video = { path = "../video" }
+
+pano-interop-dmabuf = { path = "../interop-dmabuf" }
+pano-interop-negotiator = { path = "../interop-negotiator" }
+
+pano-provider-host = { path = "../provider-host" }
+pano-provider-metal = { path = "../provider-metal" }
+pano-provider-gles = { path = "../provider-gles" }
+pano-provider-apple-video = { path = "../provider-apple-video" }
+pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
+pano-provider-rockchip-mpp = { path = "../provider-rockchip-mpp" }
+pano-provider-rockchip-rga = { path = "../provider-rockchip-rga" }
+pano-provider-rockchip-rknn = { path = "../provider-rockchip-rknn" }
+
+pano-container-isobmff = { path = "../container-isobmff" }
+pano-container-hevc = { path = "../container-hevc" }
+pano-container-mp4 = { path = "../container-mp4", features = ["ffmpeg"] }
+pano-container-osv = { path = "../container-osv", features = ["ffmpeg"] }
+pano-camera-dji = { path = "../camera-dji" }
+
+pano-recipe-highprecision = { path = "../recipe-highprecision" }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+pano-sys-apple = { path = "../sys-apple" }
+pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["metal"] }
+pano-recipe-traditional = { path = "../recipe-traditional", features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pano-sys-gles = { path = "../sys-gles" }
+pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["gles"] }
+pano-recipe-traditional = { path = "../recipe-traditional", features = ["gles"] }
+
+[target.'cfg(not(any(target_vendor = "apple", target_os = "linux")))'.dependencies]
+pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-recipe-traditional = { path = "../recipe-traditional" }
+
+
+

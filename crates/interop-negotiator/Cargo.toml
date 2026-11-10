@@ -1,0 +1,15 @@
+[package]
+name = "pano-interop-negotiator"
+description = "跨资源域连接的真实协商方"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+
+[lints]
+workspace = true

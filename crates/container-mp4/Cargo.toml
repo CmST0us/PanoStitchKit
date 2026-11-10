@@ -1,0 +1,23 @@
+[package]
+name = "pano-container-mp4"
+description = "HEVC 样本与可选 AAC 直通的普通 MP4 封装（FFmpeg libavformat；构建时没有 FFmpeg 则诚实报告不可用）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["ffmpeg"]
+# 关闭时编译"不可用"实现：available() 返回 false，create() 返回 unsupported。
+ffmpeg = ["dep:pano-sys-ffmpeg", "pano-sys-ffmpeg/ffmpeg", "pano-container-osv/ffmpeg"]
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-container-hevc = { path = "../container-hevc" }
+pano-container-osv = { path = "../container-osv", default-features = false }
+pano-sys-ffmpeg = { path = "../sys-ffmpeg", default-features = false, optional = true }
+
+[lints]
+workspace = true

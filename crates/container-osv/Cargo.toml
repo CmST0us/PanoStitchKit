@@ -1,0 +1,22 @@
+[package]
+name = "pano-container-osv"
+description = "DJI OQ101 OSV 容器解复用（FFmpeg libavformat；构建时没有 FFmpeg 则诚实报告不可用）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["ffmpeg"]
+# 关闭时编译"不可用"实现：available() 返回 false，open() 返回 unsupported。
+ffmpeg = ["dep:pano-sys-ffmpeg", "pano-sys-ffmpeg/ffmpeg"]
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-container-hevc = { path = "../container-hevc" }
+pano-sys-ffmpeg = { path = "../sys-ffmpeg", default-features = false, optional = true }
+
+[lints]
+workspace = true

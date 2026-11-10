@@ -1,0 +1,19 @@
+[package]
+name = "pano-provider-host"
+description = "不依赖任何加速硬件的可移植实现：每个已发布配方的功能基线"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-interop-negotiator = { path = "../interop-negotiator" }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+pano-sys-libc = { path = "../sys-libc" }
+
+[lints]
+workspace = true

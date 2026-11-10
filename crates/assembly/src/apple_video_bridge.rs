@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! Apple 平台的 Metal 纹理与 `VideoToolbox` `CVPixelBuffer` 之间的零拷贝桥接。
+//!
+//! 在 macOS 上，`CVPixelBuffer` 能够通过 `CVMetalTextureCache` 导出为两个 Metal 平面纹理（P010：Y 平面 R16Unorm，UV 平面 `RG16Unorm`）。
+//! 本模块实现原生平面的导入与导出，使得硬件解码与硬件编码直接在 Metal 纹理池上运行，免除经由主机内存的中转。
+
+use std::sync::Arc;
+
+use pano_core::Result;
+#[cfg(not(target_vendor = "apple"))]
+use pano_core::{Error, ErrorCode, domain};
+use pano_platform::{BackendDeviceId, ProviderRegistry};
+use pano_provider_apple_video::AppleEncoderPolicy;
+use pano_provider_metal::{MetalContext, MetalResourcePool};
+
+#[cfg(target_vendor = "apple")]
+mod sys_bridge {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, Weak};
+
+    use pano_contracts::{
+        ImageDescriptor, ImageSurface, VideoDecoderFactory, VideoEncoderFactory,
+        immediate_completion,
+    };
+    use pano_core::{Error, ErrorCode, Result, domain};
+    use pano_platform::{BackendDeviceId, ProviderRegistry};
+    use pano_provider_apple_video::{
+        AppleEncoderPolicy, AppleVideoDecoderFactory, AppleVideoEncoderFactory, DecodedFrame,
+        NativeEncoderFrame, NativePixelBuffer,
+    };
+    use pano_provider_metal::{ExternalTextures, METAL_DOMAIN, MetalContext, MetalResourcePool};
+    use pano_sys_apple as sys;
+
+    const BACKING_TYPE: &str = "apple.cv-p010";
+
+    struct Backing {
+        buffer: sys::CVPixelBufferRef,
+        planes: [sys::CVMetalTextureRef; 2],
+    }
+
+    // SAFETY: CVPixelBufferRef 与 CVMetalTextureRef 为线程安全的 CF 引用类型。
+    unsafe impl Send for Backing {}
+    // SAFETY: 同上。
+    unsafe impl Sync for Backing {}
+
+    impl Drop for Backing {
+        fn drop(&mut self) {
+            for plane in &mut self.planes {
+                if !plane.is_null() {
+                    // SAFETY: plane 经过检查非空且持有 +1 引用。
+                    unsafe { sys::CFRelease((*plane).cast()) };
+                    *plane = core::ptr::null_mut();
+                }
+            }
+            if !self.buffer.is_null() {
+                // SAFETY: buffer 经过检查非空且持有 +1 引用。
+                unsafe { sys::CFRelease(self.buffer.cast()) };
+                self.buffer = core::ptr::null_mut();
+            }
+        }
+    }
+
+    struct BridgeState {
+        cache: sys::CVMetalTextureCacheRef,
+        pools: HashMap<(u32, u32), sys::CVPixelBufferPoolRef>,
+    }
+
+    // SAFETY: 结构内部指针在互斥锁保护下访问或释放。
+    unsafe impl Send for BridgeState {}
+
+    impl Drop for BridgeState {
+        fn drop(&mut self) {
+            for (_, pool) in self.pools.drain() {
+                if !pool.is_null() {
+                    // SAFETY: pool 为有效的 CVPixelBufferPoolRef 引用。
+                    unsafe { sys::CFRelease(pool.cast()) };
+                }
+            }
+            if !self.cache.is_null() {
+                // SAFETY: cache 为有效的 CVMetalTextureCacheRef 引用。
+                unsafe { sys::CFRelease(self.cache.cast()) };
+            }
+        }
+    }
+
+    struct Bridge {
+        pool: Weak<MetalResourcePool>,
+        state: Mutex<BridgeState>,
+    }
+
+    impl Bridge {
+        #[allow(clippy::unused_self)]
+        fn wrap(
+            &self,
+            state: &BridgeState,
+            buffer: sys::CVPixelBufferRef,
+            desc: &ImageDescriptor,
+        ) -> Result<ExternalTextures> {
+            if buffer.is_null() {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::IncompatibleSurface,
+                    "CVPixelBuffer 为空",
+                ));
+            }
+            // SAFETY: buffer 有效。
+            let format = unsafe { sys::CVPixelBufferGetPixelFormatType(buffer) };
+            if format != sys::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::IncompatibleSurface,
+                    "CVPixelBuffer 格式不是 10 位 BiPlanar P010",
+                ));
+            }
+            // SAFETY: buffer 有效。
+            let plane_count = unsafe { sys::CVPixelBufferGetPlaneCount(buffer) };
+            // SAFETY: buffer 有效。
+            let width = unsafe { sys::CVPixelBufferGetWidth(buffer) as u32 };
+            // SAFETY: buffer 有效。
+            let height = unsafe { sys::CVPixelBufferGetHeight(buffer) as u32 };
+
+            if plane_count != 2 || width != desc.width || height != desc.height {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::IncompatibleSurface,
+                    "CVPixelBuffer 尺寸或平面数与描述符不匹配",
+                ));
+            }
+
+            // SAFETY: 对 buffer 执行 retain。
+            unsafe { sys::CFRetain(buffer.cast()) };
+            let mut backing = Box::new(Backing {
+                buffer,
+                planes: [core::ptr::null_mut(); 2],
+            });
+
+            let mut external = ExternalTextures {
+                textures: [core::ptr::null_mut(); 2],
+                owner: None,
+                type_name: BACKING_TYPE.to_string(),
+                // SAFETY: buffer 有效。
+                backing_bytes: unsafe { sys::CVPixelBufferGetDataSize(buffer) as u64 },
+            };
+
+            for i in 0..2 {
+                // 20 = MTLPixelFormatR16Unorm, 60 = MTLPixelFormatRG16Unorm
+                let pixel_format: usize = if i == 0 { 20 } else { 60 };
+                let plane_w = (desc.width / (i as u32 + 1)) as usize;
+                let plane_h = (desc.height / (i as u32 + 1)) as usize;
+                let mut texture_ref: sys::CVMetalTextureRef = core::ptr::null_mut();
+
+                // SAFETY: 创建 Metal 纹理对象。
+                let status = unsafe {
+                    sys::CVMetalTextureCacheCreateTextureFromImage(
+                        core::ptr::null_mut(),
+                        state.cache,
+                        buffer,
+                        core::ptr::null_mut(),
+                        pixel_format,
+                        plane_w,
+                        plane_h,
+                        i,
+                        &raw mut texture_ref,
+                    )
+                };
+                if status != 0 || texture_ref.is_null() {
+                    return Err(Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::Unsupported,
+                        "无法为 CVPixelBuffer 导入 Metal 纹理平面",
+                    )
+                    .with("CVReturn", status.to_string()));
+                }
+
+                backing.planes[i] = texture_ref;
+                // SAFETY: texture_ref 为有效 CVMetalTextureRef。
+                let mtl_tex = unsafe { sys::CVMetalTextureGetTexture(texture_ref) };
+                external.textures[i] = mtl_tex;
+            }
+
+            external.owner = Some(Arc::new(*backing));
+            Ok(external)
+        }
+
+        fn allocate(&self, desc: &ImageDescriptor) -> Result<ExternalTextures> {
+            let mut state = self.state.lock().map_err(|_| {
+                Error::new(domain::PLATFORM, ErrorCode::InternalError, "获取锁失败")
+            })?;
+            let key = (desc.width, desc.height);
+            let pool_ref = match state.pools.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut pool_ref: sys::CVPixelBufferPoolRef = core::ptr::null_mut();
+                    // SAFETY: 调用 CVPixelBufferPoolCreate 创建缓冲池。
+                    let status = unsafe {
+                        sys::CVPixelBufferPoolCreate(
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            &raw mut pool_ref,
+                        )
+                    };
+                    if status != 0 || pool_ref.is_null() {
+                        return Err(Error::new(
+                            domain::PLATFORM,
+                            ErrorCode::InsufficientMemory,
+                            "无法创建原生 P010 缓冲池",
+                        ));
+                    }
+                    *entry.insert(pool_ref)
+                }
+            };
+
+            let mut buf_ref: sys::CVPixelBufferRef = core::ptr::null_mut();
+            // SAFETY: 从池中创建 CVPixelBuffer。
+            let status = unsafe {
+                sys::CVPixelBufferPoolCreatePixelBuffer(
+                    core::ptr::null_mut(),
+                    pool_ref,
+                    &raw mut buf_ref,
+                )
+            };
+            if status != 0 || buf_ref.is_null() {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InsufficientMemory,
+                    "无法分配原生 P010 缓冲区",
+                ));
+            }
+
+            let res = self.wrap(&state, buf_ref, desc);
+            // SAFETY: 释放池创建返回的局部所有权。
+            unsafe { sys::CFRelease(buf_ref.cast()) };
+            res
+        }
+
+        fn import(&self, frame: &DecodedFrame) -> Result<ImageSurface> {
+            let target = self.pool.upgrade().ok_or_else(|| {
+                Error::new(domain::PLATFORM, ErrorCode::DeviceLost, "Metal 池已失效")
+            })?;
+            let native_buf = frame.native.as_ref().ok_or_else(|| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InvalidArgument,
+                    "缺少原生 CVPixelBuffer 引用",
+                )
+            })?;
+            let native_ptr = native_buf.as_ptr().cast::<sys::__CVBuffer>();
+            let state = self.state.lock().map_err(|_| {
+                Error::new(domain::PLATFORM, ErrorCode::InternalError, "获取锁失败")
+            })?;
+            let wrapped = self.wrap(&state, native_ptr, &frame.descriptor)?;
+            // SAFETY: wrapped 包含正确平面的 Metal 纹理对象和生命周期所有者。
+            let lease = unsafe { target.adopt_image(&frame.descriptor, wrapped)? };
+            let ready = lease.publish(immediate_completion())?;
+            Ok(ImageSurface::new(frame.descriptor, ready))
+        }
+
+        fn export_image(&self, image: &ImageSurface) -> Result<NativeEncoderFrame> {
+            let target = self.pool.upgrade().ok_or_else(|| {
+                Error::new(domain::PLATFORM, ErrorCode::DeviceLost, "Metal 池已失效")
+            })?;
+            let external = target.external_owner_for(image.lease().descriptor(), BACKING_TYPE)?;
+            let backing = external.downcast::<Backing>().map_err(|_| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::IncompatibleSurface,
+                    "外部拥有者类型不匹配",
+                )
+            })?;
+
+            // SAFETY: backing.buffer 为有效 CVPixelBufferRef。
+            let native =
+                unsafe { NativePixelBuffer::retain(backing.buffer.cast()) }.ok_or_else(|| {
+                    Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::InternalError,
+                        "无法保留 CVPixelBuffer",
+                    )
+                })?;
+
+            Ok(NativeEncoderFrame::new(
+                native,
+                Some(Box::new(image.clone())),
+            ))
+        }
+    }
+
+    /// 登记 Apple Metal 原生视频解码器与编码器。
+    pub(super) fn register_apple_metal_video_impl(
+        context: &MetalContext,
+        pool: &Arc<MetalResourcePool>,
+        registry: &mut ProviderRegistry,
+        device: BackendDeviceId,
+        policy: AppleEncoderPolicy,
+    ) -> Result<()> {
+        let mut cache: sys::CVMetalTextureCacheRef = core::ptr::null_mut();
+        // SAFETY: 创建 CVMetalTextureCache。
+        let status = unsafe {
+            sys::CVMetalTextureCacheCreate(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                context.device(),
+                core::ptr::null_mut(),
+                &raw mut cache,
+            )
+        };
+        if status != 0 || cache.is_null() {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::Unsupported,
+                "无法创建 CVMetalTextureCache",
+            ));
+        }
+
+        let bridge = Arc::new(Bridge {
+            pool: Arc::downgrade(pool),
+            state: Mutex::new(BridgeState {
+                cache,
+                pools: HashMap::new(),
+            }),
+        });
+
+        let bridge_dec = bridge.clone();
+        let decoder = Arc::new(AppleVideoDecoderFactory::new_native(
+            METAL_DOMAIN,
+            Arc::new(move |frame| bridge_dec.import(frame)),
+        ));
+
+        let bridge_enc = bridge.clone();
+        let encoder = Arc::new(AppleVideoEncoderFactory::new_native(
+            METAL_DOMAIN,
+            Arc::new(move |image| bridge_enc.export_image(image)),
+            policy,
+        ));
+
+        registry.add::<dyn VideoDecoderFactory>(
+            "apple.videotoolbox.metal.decode",
+            device,
+            decoder,
+        )?;
+        registry.add::<dyn VideoEncoderFactory>(
+            "apple.videotoolbox.metal.encode",
+            device,
+            encoder,
+        )?;
+
+        let bridge_alloc = bridge;
+        // SAFETY: bridge 持有纹理缓存与像素缓冲池，在 Metal 池存活期间保证分配安全。
+        unsafe {
+            pool.set_p010_allocator(Some(Arc::new(move |desc| bridge_alloc.allocate(desc))));
+        }
+        Ok(())
+    }
+}
+
+/// 登记 Apple Metal 原生视频编解码器工厂。
+///
+/// # Errors
+///
+/// 当 Metal 上下文不可用、纹理缓存创建失败或系统不支持时返回错误。
+pub fn register_apple_metal_video(
+    context: &MetalContext,
+    pool: &Arc<MetalResourcePool>,
+    registry: &mut ProviderRegistry,
+    device: BackendDeviceId,
+    policy: AppleEncoderPolicy,
+) -> Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        sys_bridge::register_apple_metal_video_impl(context, pool, registry, device, policy)
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (context, pool, registry, device, policy);
+        Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::Unsupported,
+            "Apple Metal 视频桥接仅在 Apple 平台支持",
+        ))
+    }
+}

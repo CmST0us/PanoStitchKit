@@ -1,0 +1,30 @@
+[package]
+name = "pano-recipe-studio1211"
+description = "studio1211 配方：双鱼眼全景视频拼接的版本化数值复刻"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# GLES 后端的配方 kernel（C++ 的 pano_recipe_studio1211_gles）。
+gles = ["dep:pano-provider-gles"]
+# Metal 后端的配方 kernel（C++ 的 pano_recipe_studio1211_metal）。
+metal = ["dep:pano-provider-metal"]
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+pano-runtime = { path = "../runtime" }
+pano-provider-host = { path = "../provider-host" }
+pano-camera-dji = { path = "../camera-dji" }
+pano-interop-dmabuf = { path = "../interop-dmabuf" }
+pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
+pano-provider-gles = { path = "../provider-gles", optional = true }
+pano-provider-metal = { path = "../provider-metal", optional = true }
+
+[lints]
+workspace = true

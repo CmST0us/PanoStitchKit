@@ -1,0 +1,16 @@
+[package]
+name = "pano-camera-dji"
+description = "DJI OQ 系列相机 profile、djmd 元数据 schema、出厂标定与逐帧元数据"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-container-isobmff = { path = "../container-isobmff" }
+
+[lints]
+workspace = true

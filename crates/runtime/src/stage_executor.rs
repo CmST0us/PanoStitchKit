@@ -1,0 +1,937 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! 按已冻结的计划**真的执行**每一个 stage。
+//!
+//! ## 职责边界：运行时管"在哪儿、什么时候"，配方管"是什么"
+//!
+//! 运行时不知道 `studio1211.pano_rect` 需要一张 remap 表、一个网格尺寸、一段参数
+//! 字节——那是配方的知识。反过来，配方也不该知道计划把这个 stage 排到了哪个 provider、
+//! 哪块设备、预算还剩多少。所以每个 stage 有一个 **binding**：配方实现它，每帧回答
+//! "这一步的输入是什么"；运行时负责解析 provider、按计划分配输出、按序执行、把失败
+//! 如实报出来。
+//!
+//! ## 用名字解析 provider，不用能力+设备
+//!
+//! `PlannedStage::provider` 是编译阶段在诸多候选里**选定的那一个**。按能力+设备去找会
+//! 在同一设备注册了两个同能力 provider 时取到先注册的那个——那样执行的就不是计划里写
+//! 的实现，而且不会有任何报错。
+
+use core::any::Any;
+use core::fmt;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use pano_contracts::{
+    Access, BufferSurface, ComputePreparation, ComputeProviding, ImageProcessing, ImageSurface,
+    InferencePreparation, InferenceProviding, InteropKind, ResourceDomainId, ResourceLease,
+    WritableLease, capabilities, domains,
+};
+use pano_core::cpu_affinity::HighCapacityCpuScope;
+use pano_core::profile::{Timeline, profile_enabled, timeline_enabled};
+use pano_core::{Error, ErrorCode, FrameId, MediaTime, Result, StageId, Status, domain};
+use pano_platform::{BackendDeviceId, DeviceServicesSet, DomainTransfer, ProviderRegistry};
+
+use crate::execution_plan::{ExecutionPlan, PlannedStage};
+use crate::frame_set::FrameSet;
+
+/// 一个 stage 本帧的输入。三路与 `ComputeProviding::submit` 一一对应。
+#[derive(Clone, Debug, Default)]
+pub struct StageInputs {
+    /// 图像输入。
+    pub images: Vec<ImageSurface>,
+    /// 缓冲输入。
+    pub buffers: Vec<BufferSurface>,
+    /// 标量参数字节。
+    pub parameters: Vec<u8>,
+}
+
+/// 帧局部附件：配方的每帧数据，随续体跨流水线阶段钉住。
+pub type Attachment = Arc<dyn Any + Send + Sync>;
+
+/// 到目前为止每个 stage 的输出。
+///
+/// 按 [`StageId`] 取，取不到返回**空切片**——调用方据此如实报错，而不是拿到"第 0 个
+/// stage 的输出"。
+#[derive(Default)]
+pub struct StageOutputs {
+    by_stage: HashMap<u32, Vec<ImageSurface>>,
+    previous: Vec<ImageSurface>,
+    attachments: Mutex<HashMap<usize, Attachment>>,
+}
+
+impl fmt::Debug for StageOutputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StageOutputs")
+            .field("by_stage", &self.by_stage)
+            .field("previous", &self.previous)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StageOutputs {
+    /// 某个 stage 的输出。
+    #[must_use]
+    pub fn of(&self, stage: StageId) -> &[ImageSurface] {
+        self.by_stage.get(&stage.value()).map_or(&[], Vec::as_slice)
+    }
+
+    /// 上一个跑完的 stage 的输出。第一个 stage 拿到空切片。
+    #[must_use]
+    pub fn previous(&self) -> &[ImageSurface] {
+        &self.previous
+    }
+
+    /// 按键取帧局部附件。键通常是绑定对象里某个成员的地址。
+    #[must_use]
+    pub fn attachment(&self, key: *const ()) -> Option<Attachment> {
+        self.attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key.addr())
+            .cloned()
+    }
+
+    /// 挂一个帧局部附件。
+    pub fn attach(&self, key: *const (), value: Attachment) {
+        self.attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.addr(), value);
+    }
+
+    /// 执行器用。配方侧只读。
+    pub fn record(&mut self, stage: StageId, produced: Vec<ImageSurface>) {
+        self.previous.clone_from(&produced);
+        self.by_stage.insert(stage.value(), produced);
+    }
+}
+
+/// 配方为一个 stage 提供的每帧绑定。
+///
+/// `produced` 是到目前为止每个 stage 的输出。把它交给绑定而不是由执行器自动接上，是
+/// 因为**接法不唯一**：Cylinder 要的是两眼原图加上 AI seam，不是"上一步的输出"。
+///
+/// 绑定可能在预取线程与调用线程之间共享，所以需要 `Send + Sync`，状态用内部可变性。
+pub trait StageBinding: Send + Sync {
+    /// 本帧这个 stage 的输入。
+    ///
+    /// **绑定不声明请求。** 请求的形状来自计划里的探针——那是编译期用来筛候选的同一份
+    /// 事实。`frames` 按 [`pano_core::CameraId`] 取，不要按下标。
+    ///
+    /// # Errors
+    ///
+    /// 输入缺失或配方状态不满足时返回错误。
+    fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs>;
+}
+
+/// 一个 stage 本帧花了多久（墙钟）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StageTiming {
+    /// stage。
+    pub stage: StageId,
+    /// stage 名。
+    pub name: String,
+    /// provider 的注册名。同一个 stage 在两次编译里可能落到不同实现上。
+    pub provider: String,
+    /// 毫秒。
+    pub milliseconds: f64,
+}
+
+/// 一帧内已搬过的图像缓存项。
+#[derive(Clone, Debug)]
+pub struct TransferredImage {
+    /// 源面。
+    pub source: ImageSurface,
+    /// 搬到目标域后的面。
+    pub destination: ImageSurface,
+    /// 目标设备。
+    pub device: BackendDeviceId,
+}
+
+/// 前缀 provider 交出的帧局部状态。
+pub struct PreparedCompute {
+    /// provider 注册名。
+    pub provider: String,
+    /// 状态。被消费后为 `None`。
+    pub state: Option<Box<dyn ComputePreparation>>,
+}
+
+impl fmt::Debug for PreparedCompute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedCompute")
+            .field("provider", &self.provider)
+            .field("state", &self.state.is_some())
+            .finish()
+    }
+}
+
+/// 只可移动的续体：钉住前缀产出的面与只用一次的推理预备结果。
+#[derive(Default)]
+pub struct PreparedExecution {
+    /// 产生它的计划。
+    pub plan: Option<Arc<ExecutionPlan>>,
+    /// 所属帧。
+    pub frame: FrameId,
+    /// 到目前为止的输出。
+    pub produced: StageOutputs,
+    /// 一帧内的搬运缓存。只属于这个续体，完成或失败时释放，不跨帧、不跨 seek。
+    pub transferred_images: Vec<TransferredImage>,
+    /// 下一个要跑的 stage 下标。
+    pub next: usize,
+    /// 前缀已派发的次数。
+    pub dispatched: usize,
+    /// 前缀搬运的字节数。
+    pub transferred_bytes: u64,
+    /// 前缀的耗时。
+    pub prefix_timings: Vec<StageTiming>,
+    /// 预备那一步已绑定的输入。
+    pub inputs: Option<StageInputs>,
+    /// 推理预备结果。
+    pub preparation: Option<Box<dyn InferencePreparation>>,
+    /// 前缀 compute provider 的帧局部状态。
+    pub compute_preparations: Vec<PreparedCompute>,
+}
+
+impl fmt::Debug for PreparedExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedExecution")
+            .field("frame", &self.frame)
+            .field("next", &self.next)
+            .field("dispatched", &self.dispatched)
+            .field("preparation", &self.preparation.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 一个 stage 的诊断计时：动态名字版本的 `ProfileScope` + `TimelineScope`。
+struct StageTrace<'a> {
+    name: &'a str,
+    pts: MediaTime,
+    began: Option<Instant>,
+    timeline: bool,
+}
+
+impl<'a> StageTrace<'a> {
+    fn new(name: &'a str, pts: MediaTime) -> Self {
+        let timeline = timeline_enabled();
+        if timeline {
+            Timeline::event(name, pts, 0, 0, 'B');
+        }
+        Self {
+            name,
+            pts,
+            began: profile_enabled().then(Instant::now),
+            timeline,
+        }
+    }
+}
+
+impl Drop for StageTrace<'_> {
+    fn drop(&mut self) {
+        if let Some(began) = self.began.take() {
+            let ms = began.elapsed().as_secs_f64() * 1000.0;
+            // 诊断输出失败不影响处理结果，忽略写入错误。
+            let _ = writeln!(std::io::stderr(), "PANO_PROFILE\t{}\t{ms:.6}", self.name);
+        }
+        if self.timeline {
+            Timeline::event(self.name, self.pts, 0, 0, 'E');
+        }
+    }
+}
+
+/// 一个 stage 的结局。
+enum StageStep {
+    /// 编解码 stage，由会话驱动。
+    Skipped,
+    /// 派发了一次。
+    Dispatched,
+    /// 在预备边界停下。
+    Prepared,
+}
+
+fn is_executable(capability: pano_contracts::CapabilityId) -> bool {
+    capability == capabilities::COMPUTE_PROVIDING
+        || capability == capabilities::IMAGE_PROCESSING
+        || capability == capabilities::INFERENCE_PROVIDING
+}
+
+/// 执行一条线性计划。
+///
+/// 目前执行 kernel 派发、固定功能 2D 与推理三种 stage。编解码 stage 由会话驱动。
+pub struct StageExecutor {
+    plan: Arc<ExecutionPlan>,
+    registry: Arc<ProviderRegistry>,
+    services: DeviceServicesSet,
+    transfer: Option<DomainTransfer>,
+    bindings: HashMap<u32, Arc<dyn StageBinding>>,
+    timings: Vec<StageTiming>,
+    dispatches: usize,
+    prepared_transfer_bytes: u64,
+}
+
+impl fmt::Debug for StageExecutor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StageExecutor")
+            .field("plan", &self.plan.fingerprint())
+            .field("dispatches", &self.dispatches)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StageExecutor {
+    /// 每台设备一份资源服务。输出面从**这个 stage 所在设备**的分配器里取。
+    #[must_use]
+    pub fn new(
+        plan: Arc<ExecutionPlan>,
+        registry: Arc<ProviderRegistry>,
+        services: DeviceServicesSet,
+    ) -> Self {
+        Self {
+            plan,
+            registry,
+            services,
+            transfer: None,
+            bindings: HashMap::new(),
+            timings: Vec::new(),
+            dispatches: 0,
+            prepared_transfer_bytes: 0,
+        }
+    }
+
+    /// 执行的计划。
+    #[must_use]
+    pub fn plan(&self) -> &Arc<ExecutionPlan> {
+        &self.plan
+    }
+
+    /// 绑定一个 stage。每个可执行的 stage 都必须绑定；漏绑在 `run()` 时如实失败。
+    ///
+    /// # Errors
+    ///
+    /// 计划里没有这个 stage 时返回 [`ErrorCode::InvalidArgument`]。
+    pub fn bind_stage(&mut self, stage: StageId, binding: Arc<dyn StageBinding>) -> Status {
+        // 绑一个不存在的 stage 通常是 StageId 写错了，静默接受会让它在 run() 时表现成
+        // "漏绑了另一个"。
+        if !self
+            .plan
+            .stages()
+            .iter()
+            .any(|planned| planned.stage == stage)
+        {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "计划里没有这个 stage",
+            )
+            .with("stage", stage.value()));
+        }
+        self.bindings.insert(stage.value(), binding);
+        Ok(())
+    }
+
+    /// 同一计划、同一绑定，换一份注册表。预取线程用它拿到隔离的 provider 实例。
+    #[must_use]
+    pub fn with_registry(&self, registry: Arc<ProviderRegistry>) -> Self {
+        let mut result = Self::new(Arc::clone(&self.plan), registry, self.services.clone());
+        result.bindings.clone_from(&self.bindings);
+        result
+    }
+
+    /// 跨域搬运。按需建（第一次遇到不同域的输入时），因为单域的计划一次都不需要。
+    fn transfer(&mut self) -> Result<&mut DomainTransfer> {
+        if self.transfer.is_none() {
+            let made = self.make_transfer()?;
+            self.transfer = Some(made);
+        }
+        self.transfer.as_mut().ok_or_else(|| {
+            Error::new(
+                domain::RUNTIME,
+                ErrorCode::InternalError,
+                "跨域搬运器构造后缺失",
+            )
+        })
+    }
+
+    fn make_transfer(&self) -> Result<DomainTransfer> {
+        // 主机那台设备是每条跨域路径的中转站。**按域找，不按下标**。
+        let Some(host_device) = self
+            .plan
+            .stages()
+            .iter()
+            .find(|stage| stage.domain == domains::HOST)
+            .map(|stage| stage.device)
+        else {
+            // 计划里一步也不在主机域上，却出现了跨域的输入——两个设备域之间需要直连，
+            // 而这一层只实现了经主机那条。
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::Unsupported,
+                "计划里没有主机域的 stage，无处中转跨域搬运",
+            ));
+        };
+        let mut transfer = DomainTransfer::create(&self.services, host_device)?;
+        // (设备, 域) 的对应关系**只从计划里来**。编解码 stage 排在后面，且只登记尚未
+        // 登记过的域。
+        let mut mapped: Vec<ResourceDomainId> = Vec::new();
+        for codecs in [false, true] {
+            for stage in self.plan.stages() {
+                let is_codec = stage.capability == capabilities::VIDEO_DECODING
+                    || stage.capability == capabilities::VIDEO_ENCODING;
+                if is_codec != codecs {
+                    continue;
+                }
+                if codecs && mapped.contains(&stage.domain) {
+                    continue;
+                }
+                transfer
+                    .map_domain(stage.domain, stage.device)
+                    .map_err(|error| error.with("stage", &stage.name))?;
+                mapped.push(stage.domain);
+                if stage.input_device.is_some() {
+                    transfer.map_domain(stage.consuming_domain(), stage.consuming_device())?;
+                    mapped.push(stage.consuming_domain());
+                }
+            }
+        }
+        Ok(transfer)
+    }
+
+    /// 这两个域之间是不是原生共享。**判据取自计划**，不在这里第二次问协商方。
+    ///
+    /// 按**域对**问而不是按"这一步的入边"问：一个 stage 的输入不一定来自它的前一步。
+    /// 计划里只要有**任意一条**边说这两个域原生共享，就说明目标域的 adapter 能导入源域
+    /// 的面——那是域的性质，与是哪两步无关。
+    fn natively_shared(&self, source: ResourceDomainId, target: ResourceDomainId) -> bool {
+        if !source.valid() || !target.valid() {
+            return false;
+        }
+        let domain_of = |stage: StageId, input: bool| {
+            self.plan
+                .stages()
+                .iter()
+                .find(|planned| planned.stage == stage)
+                .map_or(ResourceDomainId::default(), |planned| {
+                    if input {
+                        planned.consuming_domain()
+                    } else {
+                        planned.domain
+                    }
+                })
+        };
+        self.plan.transfers().iter().any(|edge| {
+            edge.kind == InteropKind::NativeShare
+                && domain_of(edge.from, false) == source
+                && domain_of(edge.to, true) == target
+        })
+    }
+
+    /// 跑到第 `inference_index` 个 stage（一个推理 stage）为止，在那里做预备并停下。
+    ///
+    /// # Errors
+    ///
+    /// 边界不是推理 stage 返回 [`ErrorCode::InvalidArgument`]；前缀执行或预备失败时
+    /// 透传。失败时前缀 provider 的帧局部状态同样被取走并释放。
+    pub fn prepare_until(
+        &mut self,
+        frames: &FrameSet,
+        inference_index: usize,
+    ) -> Result<Box<PreparedExecution>> {
+        let plan = Arc::clone(&self.plan);
+        if plan
+            .stages()
+            .get(inference_index)
+            .is_none_or(|stage| stage.inference_probe.is_none())
+        {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "Invalid preparation boundary",
+            ));
+        }
+        let mut prepared = Box::new(PreparedExecution {
+            plan: Some(Arc::clone(&plan)),
+            frame: *frames.id(),
+            ..PreparedExecution::default()
+        });
+        let before = self.transferred_bytes();
+        let result = self.run_range(frames, &mut prepared, Some(inference_index));
+        // 每个前缀 provider 一份，归这一帧所有（包括取消）。
+        let mut captured: Vec<&str> = Vec::new();
+        for stage in plan.stages().iter().take(inference_index) {
+            if stage.capability != capabilities::COMPUTE_PROVIDING
+                || captured.contains(&stage.provider.as_str())
+            {
+                continue;
+            }
+            captured.push(&stage.provider);
+            let provider = self
+                .registry
+                .acquire_named::<dyn ComputeProviding>(&stage.provider)?;
+            if let Some(state) = provider.take_frame_preparation() {
+                prepared.compute_preparations.push(PreparedCompute {
+                    provider: stage.provider.clone(),
+                    state: Some(state),
+                });
+            }
+        }
+        // 失败时取走的状态随 `prepared` 一起释放。
+        result?;
+        prepared.transferred_bytes = self.transferred_bytes().saturating_sub(before);
+        prepared.prefix_timings.clone_from(&self.timings);
+        if let Some(last) = prepared.prefix_timings.last_mut() {
+            last.name.push_str(" (prepare)");
+        }
+        Ok(prepared)
+    }
+
+    /// 从预备好的续体继续跑完整条链。
+    ///
+    /// # Errors
+    ///
+    /// 续体不属于这个计划或这一帧、或没有预备结果时返回
+    /// [`ErrorCode::InvalidArgument`]；其余同 [`StageExecutor::run`]。
+    pub fn resume(
+        &mut self,
+        frames: &FrameSet,
+        mut prepared: Box<PreparedExecution>,
+    ) -> Result<Vec<ImageSurface>> {
+        let same_plan = prepared
+            .plan
+            .as_ref()
+            .is_some_and(|plan| Arc::ptr_eq(plan, &self.plan));
+        if !same_plan || prepared.frame != *frames.id() || prepared.preparation.is_none() {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "Invalid execution continuation",
+            ));
+        }
+        self.dispatches = self.dispatches.saturating_add(prepared.dispatched);
+        self.prepared_transfer_bytes = self
+            .prepared_transfer_bytes
+            .saturating_add(prepared.transferred_bytes);
+        self.run_range(frames, &mut prepared, None)
+    }
+
+    /// 跑完整条链，返回最后一个 stage 的全部输出面。
+    ///
+    /// # Errors
+    ///
+    /// 没有服务、设备丢失、漏绑、没有探针、provider 拒绝或失败、搬运失败、派发次数
+    /// 与计划不符时失败。
+    pub fn run(&mut self, frames: &FrameSet) -> Result<Vec<ImageSurface>> {
+        let mut execution = PreparedExecution {
+            plan: Some(Arc::clone(&self.plan)),
+            frame: *frames.id(),
+            ..PreparedExecution::default()
+        };
+        self.run_range(frames, &mut execution, None)
+    }
+
+    fn run_range(
+        &mut self,
+        frames: &FrameSet,
+        execution: &mut PreparedExecution,
+        prepare_at: Option<usize>,
+    ) -> Result<Vec<ImageSurface>> {
+        if self.services.empty() {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::NotReady,
+                "没有登记任何设备的资源服务，输出面无从分配",
+            ));
+        }
+        // **任何**一台设备丢失都算丢失。
+        if self.services.any_device_lost() {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::DeviceLost,
+                "设备已丢失，不能执行计划",
+            ));
+        }
+        let plan = Arc::clone(&self.plan);
+
+        // 计划说要收窄就收窄，作用域是这一次 run。**只影响这条线程**。
+        let _cpu_scope = HighCapacityCpuScope::new(plan.prefer_high_capacity_cores());
+
+        // 每一次 run 从前缀的耗时开始。
+        self.timings = core::mem::take(&mut execution.prefix_timings);
+        let mut dispatched_this_run = execution.dispatched;
+        let mut last_executed: Option<usize> = None;
+        let pts = frames.first_presentation_time();
+        for stage_index in execution.next..plan.stages().len() {
+            let Some(stage) = plan.stages().get(stage_index) else {
+                break;
+            };
+            let trace = StageTrace::new(&stage.name, pts);
+            let began = Instant::now();
+            let step = self.run_stage(
+                stage,
+                stage_index,
+                frames,
+                execution,
+                prepare_at,
+                dispatched_this_run,
+            );
+            // 无论这一步成功还是失败，只要它开始了就记一笔——失败时的耗时恰恰是最要紧
+            // 的那份，它说明中止发生在哪一步之后。
+            self.timings.push(StageTiming {
+                stage: stage.stage,
+                name: stage.name.clone(),
+                provider: stage.provider.clone(),
+                milliseconds: began.elapsed().as_secs_f64() * 1000.0,
+            });
+            drop(trace);
+            match step? {
+                StageStep::Skipped => {}
+                StageStep::Prepared => return Ok(Vec::new()),
+                StageStep::Dispatched => {
+                    self.dispatches = self.dispatches.saturating_add(1);
+                    dispatched_this_run += 1;
+                    last_executed = Some(stage_index);
+                }
+            }
+        }
+
+        if execution.produced.previous().is_empty() {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::NotReady,
+                "计划没有产出任何输出面",
+            ));
+        }
+        // **这一条必须成立，否则上面的循环漏了一步。**
+        if dispatched_this_run != self.executable_stage_count() {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InternalError,
+                "派发次数与本执行器负责的 stage 数不一致",
+            )
+            .with("dispatched", dispatched_this_run)
+            .with("executable", self.executable_stage_count()));
+        }
+
+        let mut outputs = execution.produced.previous().to_vec();
+
+        // ---- 交给下一位之前，把面搬到**它的**域上 ----
+        //
+        // 计划里最后一条边常常是"最后一个计算 stage → 编码"，而编码那一步由会话驱动。
+        // 搬运只能由这里做：会话既没有搬运器，也没有域→设备那张表。同域时原样返回。
+        if let Some(consumer) = last_executed.and_then(|index| plan.stages().get(index + 1)) {
+            for surface in &mut outputs {
+                if !surface.valid() || surface.domain() == consumer.consuming_domain() {
+                    continue;
+                }
+                let moved = self
+                    .transfer()?
+                    .image(
+                        surface,
+                        consumer.consuming_device(),
+                        consumer.consuming_domain(),
+                    )
+                    .map_err(|error| error.with("stage", &consumer.name))?;
+                *surface = moved;
+            }
+        }
+        Ok(outputs)
+    }
+
+    fn run_stage(
+        &mut self,
+        stage: &PlannedStage,
+        stage_index: usize,
+        frames: &FrameSet,
+        execution: &mut PreparedExecution,
+        prepare_at: Option<usize>,
+        dispatched_this_run: usize,
+    ) -> Result<StageStep> {
+        let is_compute = stage.capability == capabilities::COMPUTE_PROVIDING;
+        let is_image_op = stage.capability == capabilities::IMAGE_PROCESSING;
+        let is_inference = stage.capability == capabilities::INFERENCE_PROVIDING;
+        // **编解码 stage 由会话驱动，不由这里。** 解码器与编码器是每条流一个的有状态
+        // 对象，它们的输入输出是字节流，在这条链里根本没有"绑定"可言。耗时仍然记一笔。
+        if stage.capability == capabilities::VIDEO_DECODING
+            || stage.capability == capabilities::VIDEO_ENCODING
+        {
+            return Ok(StageStep::Skipped);
+        }
+        if !is_compute && !is_image_op && !is_inference {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::Unsupported,
+                "这一版执行器还不跑这种能力的 stage",
+            )
+            .with("stage", &stage.name)
+            .with("capability", stage.capability));
+        }
+        let Some(binding) = self.bindings.get(&stage.stage.value()).cloned() else {
+            return Err(
+                Error::new(domain::RUNTIME, ErrorCode::NotReady, "这个 stage 没有绑定")
+                    .with("stage", &stage.name),
+            );
+        };
+
+        // 请求来自计划里的探针——编译期筛候选用的就是它。
+        let has_probe = if is_compute {
+            stage.compute_probe.is_some()
+        } else if is_inference {
+            stage.inference_probe.is_some()
+        } else {
+            stage.image_probe.is_some()
+        };
+        if !has_probe {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::NotReady,
+                "这个 stage 没有探针，编译期没有验证过候选",
+            )
+            .with("stage", &stage.name));
+        }
+
+        let mut inputs = match execution.inputs.take() {
+            Some(inputs) => inputs,
+            None => binding.bind(frames, &execution.produced)?,
+        };
+
+        // ---- 把不在这一步域上的输入搬过来 ----
+        //
+        // 计划编译会算出"这条边要经主机"、把字节数计进预算，而执行器在这里真的搬。同域
+        // 时原样返回，所以单域的计划不会付任何代价。**只搬有效且不同域的面**；**原生
+        // 共享的那条边不搬**（判据取自计划）。
+        let consuming_domain = stage.consuming_domain();
+        let consuming_device = stage.consuming_device();
+        for image in &mut inputs.images {
+            if !image.valid() || image.domain() == consuming_domain {
+                continue;
+            }
+            if self.natively_shared(image.domain(), consuming_domain) {
+                continue;
+            }
+            let cached = execution.transferred_images.iter().find(|entry| {
+                entry.device == consuming_device
+                    && entry.destination.domain() == consuming_domain
+                    && entry.source.lease().same_publication(image.lease())
+                    && entry.source.descriptor() == image.descriptor()
+            });
+            if let Some(entry) = cached {
+                *image = entry.destination.clone();
+                continue;
+            }
+            let moved = self
+                .transfer()?
+                .image(image, consuming_device, consuming_domain)
+                .map_err(|error| error.with("stage", &stage.name))?;
+            execution.transferred_images.push(TransferredImage {
+                source: image.clone(),
+                destination: moved.clone(),
+                device: consuming_device,
+            });
+            *image = moved;
+        }
+        for buffer in &mut inputs.buffers {
+            if !buffer.valid() || buffer.domain() == consuming_domain {
+                continue;
+            }
+            let moved = self
+                .transfer()?
+                .buffer(buffer, consuming_device, consuming_domain)
+                .map_err(|error| error.with("stage", &stage.name))?;
+            *buffer = moved;
+        }
+
+        if prepare_at == Some(stage_index) {
+            let provider = self
+                .registry
+                .acquire_named::<dyn InferenceProviding>(&stage.provider)?;
+            let Some(probe) = stage.inference_probe.as_ref() else {
+                return Err(cannot_prepare());
+            };
+            if !inputs.buffers.is_empty()
+                || !inputs.parameters.is_empty()
+                || !provider.supports_preparation(probe)
+            {
+                return Err(cannot_prepare());
+            }
+            let prepared = provider.prepare(probe, &inputs.images)?;
+            execution.preparation = Some(prepared);
+            execution.inputs = Some(inputs);
+            execution.next = stage_index;
+            execution.dispatched = dispatched_this_run;
+            return Ok(StageStep::Prepared);
+        }
+
+        // 输出从这个 stage 所在设备的预算里取，按**描述**分配，不按字节。只要
+        // DEVICE_READ | DEVICE_WRITE：这一步要写它，下一步要读它；不要 HOST_MAPPABLE。
+        let stage_services = Arc::clone(
+            self.services
+                .for_device(stage.device)
+                .map_err(|error| error.with("stage", &stage.name))?,
+        );
+        let mut targets: Vec<WritableLease> = Vec::with_capacity(stage.output_count as usize);
+        for _ in 0..stage.output_count {
+            targets.push(
+                stage_services
+                    .allocator()
+                    .allocate_image(&stage.output, Access::DEVICE_READ | Access::DEVICE_WRITE)?,
+            );
+        }
+
+        let leases: Vec<ResourceLease> = if is_compute {
+            // 按**名字**解析。计划选定的是哪一个实现，执行的就必须是哪一个。
+            let provider = self
+                .registry
+                .acquire_named::<dyn ComputeProviding>(&stage.provider)?;
+            let Some(request) = stage.compute_probe.as_ref() else {
+                return Err(missing_probe(stage));
+            };
+            if !provider.supports(request) {
+                // 编译期它说能做，执行时说不能——必须如实报出来，不能换一个顶上。
+                return Err(refused(stage));
+            }
+            let preparation = execution
+                .compute_preparations
+                .iter_mut()
+                .find(|saved| saved.provider == stage.provider)
+                .and_then(|saved| saved.state.take());
+            provider.submit_prepared(
+                request,
+                &inputs.images,
+                &inputs.buffers,
+                &inputs.parameters,
+                &mut targets,
+                preparation,
+            )?
+        } else if is_inference {
+            // 推理：只收图像面。**没有缓冲、没有参数字节**。
+            if !inputs.buffers.is_empty() || !inputs.parameters.is_empty() {
+                return Err(Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InvalidArgument,
+                    "推理 stage 不收缓冲或参数字节",
+                )
+                .with("stage", &stage.name));
+            }
+            let provider = self
+                .registry
+                .acquire_named::<dyn InferenceProviding>(&stage.provider)?;
+            let Some(request) = stage.inference_probe.as_ref() else {
+                return Err(missing_probe(stage));
+            };
+            if !provider.supports(request) {
+                return Err(refused(stage));
+            }
+            provider.submit_prepared(
+                request,
+                &inputs.images,
+                &mut targets,
+                execution.preparation.take(),
+            )?
+        } else {
+            // 固定功能 2D：一张进、一张出。输出张数是图的性质，编译期已经拒绝过。
+            let [source] = inputs.images.as_slice() else {
+                return Err(Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InvalidArgument,
+                    "固定功能 2D 的 stage 只收一张输入",
+                )
+                .with("stage", &stage.name));
+            };
+            let provider = self
+                .registry
+                .acquire_named::<dyn ImageProcessing>(&stage.provider)?;
+            let Some(request) = stage.image_probe.as_ref() else {
+                return Err(missing_probe(stage));
+            };
+            if !provider.supports(request) {
+                return Err(refused(stage));
+            }
+            let Some(target) = targets.into_iter().next() else {
+                return Err(Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InternalError,
+                    "固定功能 2D 的 stage 没有输出面",
+                )
+                .with("stage", &stage.name));
+            };
+            vec![provider.submit(request, source, target)?]
+        };
+
+        if leases.len() != stage.output_count as usize {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::IncompatibleSurface,
+                "provider 返回的租约数与计划的输出张数不一致",
+            )
+            .with("stage", &stage.name));
+        }
+        let surfaces = leases
+            .into_iter()
+            .map(|lease| ImageSurface::new(stage.output, lease))
+            .collect();
+        execution.produced.record(stage.stage, surfaces);
+        Ok(StageStep::Dispatched)
+    }
+
+    /// 实际派发了多少次，**累计**。
+    #[must_use]
+    pub fn dispatch_count(&self) -> usize {
+        self.dispatches
+    }
+
+    /// 这条计划里**由本执行器负责**的 stage 数：compute、固定功能 2D、推理。一次成功的
+    /// `run()` 必须正好派发这么多次。
+    #[must_use]
+    pub fn executable_stage_count(&self) -> usize {
+        self.plan
+            .stages()
+            .iter()
+            .filter(|stage| is_executable(stage.capability))
+            .count()
+    }
+
+    /// 最近一次 `run()` 里每个 stage 的耗时，按执行顺序。失败的那一次也留着已经跑完的
+    /// 那几步。
+    #[must_use]
+    pub fn timings(&self) -> &[StageTiming] {
+        &self.timings
+    }
+
+    /// 这一趟跨域搬了多少字节。**累计**。
+    #[must_use]
+    pub fn transferred_bytes(&self) -> u64 {
+        self.prepared_transfer_bytes.saturating_add(
+            self.transfer
+                .as_ref()
+                .map_or(0, DomainTransfer::moved_bytes),
+        )
+    }
+}
+
+fn cannot_prepare() -> Error {
+    Error::new(
+        domain::RUNTIME,
+        ErrorCode::Unsupported,
+        "Provider cannot prepare this stage",
+    )
+}
+
+fn missing_probe(stage: &PlannedStage) -> Error {
+    Error::new(
+        domain::RUNTIME,
+        ErrorCode::NotReady,
+        "这个 stage 没有探针，编译期没有验证过候选",
+    )
+    .with("stage", &stage.name)
+}
+
+fn refused(stage: &PlannedStage) -> Error {
+    Error::new(
+        domain::RUNTIME,
+        ErrorCode::Unsupported,
+        "计划选定的 provider 拒绝了这次请求",
+    )
+    .with("stage", &stage.name)
+    .with("provider", &stage.provider)
+}

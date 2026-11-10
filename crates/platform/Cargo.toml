@@ -1,0 +1,15 @@
+[package]
+name = "pano-platform"
+description = "聚合设备与能力，绑定资源服务"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+
+[lints]
+workspace = true

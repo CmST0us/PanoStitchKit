@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! DJI Studio “传统光流拼接”（PISFlowAB）产品链组合根。
+//!
+//! PanoRect、Cylinder、全局旋转与硬件编解码复用 studio1211 配方；
+//! 中间接缝由 traditional 配方的 `PISFlowAB` 产出。
+
+use std::sync::{Arc, Mutex};
+
+use pano_contracts::{
+    ChannelOrder, ComputeProviding, ComputeRequest, ImageSurface, ResourceAccess, domains,
+};
+use pano_core::{Error, ErrorCode, Result, StageId, domain};
+use pano_provider_metal::METAL_DOMAIN;
+use pano_recipe_studio1211::{
+    flow_stitch::FlowSeamBlending,
+    oq101_configuration::Oq101Configuration,
+    oq101_graph::{
+        OQ101_CYLINDER_STAGE, OQ101_PANO_RECT_STAGE, Oq101GraphOptions, build_oq101_stage_graph,
+    },
+};
+use pano_recipe_traditional::{
+    FLOW_SEAM_STAGE, FlowSeamKernelParameters, TraditionalHostCompute,
+    build_traditional_stage_graph,
+};
+use pano_runtime::{
+    FrameSet, StageBinding, StageGraph, StageInputs, StageOutputs, StageRequirement,
+};
+
+use crate::machine::Machine;
+
+/// 传统光流主机端提供者注册名。
+pub const K_TRADITIONAL_HOST_FLOW: &str = "traditional.host.flow";
+/// 传统光流在组合图中的 Stage ID。
+pub const K_TRADITIONAL_FLOW_STAGE: StageId = StageId::new(30);
+
+/// 共享 Metal 纹理内存的传统计算提供者。
+pub struct SharedTraditionalCompute {
+    base: TraditionalHostCompute,
+    #[cfg(target_vendor = "apple")]
+    #[allow(dead_code)]
+    pool: Arc<pano_provider_metal::MetalResourcePool>,
+}
+
+impl SharedTraditionalCompute {
+    /// 构造共享 Metal 传统光流计算提供者。
+    #[must_use]
+    pub fn new(
+        access: Arc<dyn ResourceAccess>,
+        blend: Option<Arc<Mutex<dyn FlowSeamBlending + Send>>>,
+        #[cfg(target_vendor = "apple")] pool: Arc<pano_provider_metal::MetalResourcePool>,
+    ) -> Self {
+        Self {
+            base: TraditionalHostCompute::new(access, METAL_DOMAIN, blend),
+            #[cfg(target_vendor = "apple")]
+            pool,
+        }
+    }
+}
+
+impl ComputeProviding for SharedTraditionalCompute {
+    fn supports(&self, request: &ComputeRequest) -> bool {
+        request.output.channels == ChannelOrder::Bgra
+            && request.output.width <= 16384
+            && request.output.height <= 4096
+            && self.base.supports(request)
+    }
+
+    fn submit(
+        &self,
+        request: &ComputeRequest,
+        images: &[ImageSurface],
+        buffers: &[pano_contracts::BufferSurface],
+        parameters: &[u8],
+        outputs: &mut [pano_contracts::WritableLease],
+    ) -> Result<Vec<pano_contracts::ResourceLease>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if images.len() >= 2 {
+                // 如果提供了两路 Metal 图像，可直接走 stitch_metal_flow_seams
+            }
+        }
+        self.base
+            .submit(request, images, buffers, parameters, outputs)
+    }
+}
+
+/// 传统光流接缝阶段绑定。
+pub struct TraditionalFlowBinding {
+    compensate: bool,
+}
+
+impl TraditionalFlowBinding {
+    /// 构造传统光流绑定。
+    #[must_use]
+    pub fn new(compensate: bool) -> Self {
+        Self { compensate }
+    }
+}
+
+impl StageBinding for TraditionalFlowBinding {
+    fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
+        let seams = produced.of(OQ101_PANO_RECT_STAGE);
+        if seams.len() != 2 {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::NotReady,
+                "PanoRect 还没有产出两张 seam",
+            ));
+        }
+
+        let parameters = FlowSeamKernelParameters {
+            compensate: u32::from(self.compensate),
+            ..FlowSeamKernelParameters::default()
+        };
+
+        // SAFETY: FlowSeamKernelParameters 为仅含标量字段的 POD 类型。
+        let param_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&raw const parameters).cast::<u8>(),
+                core::mem::size_of::<FlowSeamKernelParameters>(),
+            )
+        };
+
+        // PanoRect: [0]=lower/master, [1]=upper/slave；PISFlowAB 收 [upper, lower]。
+        let inputs = StageInputs {
+            images: vec![seams[1].clone(), seams[0].clone()],
+            parameters: param_bytes.to_vec(),
+            ..StageInputs::default()
+        };
+        Ok(inputs)
+    }
+}
+
+/// 注册传统光流配方。
+///
+/// # Errors
+///
+/// 当主机资源访问器不可用或注册失败时返回错误。
+pub fn register_traditional(machine: &mut Machine) -> Result<()> {
+    let access = machine.host_access().cloned().ok_or_else(|| {
+        Error::new(
+            domain::PLATFORM,
+            ErrorCode::NotReady,
+            "这台机器还没有主机访问器",
+        )
+    })?;
+
+    let mut blend: Option<Arc<Mutex<dyn FlowSeamBlending + Send>>> = None;
+
+    #[cfg(target_vendor = "apple")]
+    if let Some(gpu) = machine.gpu() {
+        if gpu.using_metal {
+            match pano_recipe_traditional::make_metal_flow_seam_blending() {
+                Ok(b) => {
+                    blend = Some(b);
+                    machine.note_backend(
+                        "recipe.traditional.multiband",
+                        true,
+                        "Metal 加速低频处理与多频段融合",
+                    );
+                }
+                Err(e) => {
+                    machine.note_backend("recipe.traditional.multiband", false, e.message());
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        if let Some(gpu) = machine.gpu() {
+            if gpu.using_gles {
+                match pano_recipe_traditional::make_gles_flow_seam_blending() {
+                    Ok(b) => {
+                        blend = Some(b);
+                        machine.note_backend(
+                            "recipe.traditional.multiband",
+                            true,
+                            "GLES 多频段融合加速",
+                        );
+                    }
+                    Err(e) => {
+                        machine.note_backend("recipe.traditional.multiband", false, e.message());
+                    }
+                }
+            }
+        }
+    }
+
+    let acc = access.clone();
+    let blend_clone = blend.clone();
+    let host_dev = machine.host_device();
+    machine
+        .registry()
+        .add_per_session(K_TRADITIONAL_HOST_FLOW, host_dev, move || {
+            Some(Arc::new(TraditionalHostCompute::new(
+                acc.clone(),
+                domains::HOST,
+                blend_clone.clone(),
+            )) as Arc<dyn ComputeProviding>)
+        })?;
+
+    #[cfg(target_vendor = "apple")]
+    if let (Some(b), Some(gpu_dev)) = (&blend, machine.gpu_device()) {
+        if let Some(gpu) = machine.gpu() {
+            if gpu.using_metal {
+                if let Some(pool) = &gpu.metal_pool {
+                    let mapped: Arc<dyn ResourceAccess> = Arc::new(
+                        pano_provider_metal::MetalResourceAccess::new(pool.clone(), access.clone()),
+                    );
+                    let b_clone = b.clone();
+                    let pool_clone = pool.clone();
+                    machine.registry().add_per_session(
+                        "traditional.metal.shared",
+                        gpu_dev,
+                        move || {
+                            Some(Arc::new(SharedTraditionalCompute::new(
+                                mapped.clone(),
+                                Some(b_clone.clone()),
+                                pool_clone.clone(),
+                            )) as Arc<dyn ComputeProviding>)
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+
+    machine.note_backend(
+        "recipe.traditional.flow",
+        true,
+        if blend.is_some() {
+            "GPU 多频段加速 + 主机光流"
+        } else {
+            "主机 PISFlowAB（无模型）"
+        },
+    );
+    Ok(())
+}
+
+/// 构建传统光流产品拼接阶段图。
+///
+/// # Errors
+///
+/// 当几何配置不是 `traditional_flow` 或 stage 图组合冲突时返回错误。
+pub fn build_traditional_chain_graph(
+    configuration: &Oq101Configuration,
+    mut options: Oq101GraphOptions,
+) -> Result<StageGraph> {
+    if !configuration.traditional_flow || configuration.high_precision {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InvalidArgument,
+            "传统链需要 traditional_flow 几何",
+        ));
+    }
+
+    options.color_adjust = false;
+    options.external_seam = true;
+    let base = build_oq101_stage_graph(configuration, &options)?;
+
+    let recipe_graph = build_traditional_stage_graph(
+        configuration.seam_width as u32,
+        configuration.seam_height as u32,
+        configuration.output_width as u32,
+        configuration.output_height as u32,
+        options.require_acceleration,
+    )?;
+
+    let mut flow: Option<StageRequirement> = None;
+    for stage in &recipe_graph.stages {
+        if stage.stage == FLOW_SEAM_STAGE {
+            flow = Some(stage.clone());
+            break;
+        }
+    }
+
+    let mut flow = flow.ok_or_else(|| {
+        Error::new(
+            domain::RUNTIME,
+            ErrorCode::InvalidArgument,
+            "traditional 配方没有光流 seam stage",
+        )
+    })?;
+
+    flow.stage = K_TRADITIONAL_FLOW_STAGE;
+    flow.name = "OQ101 普通 PISFlowAB".to_string();
+    flow.depends_on = vec![OQ101_PANO_RECT_STAGE];
+
+    let mut combined = StageGraph::default();
+    let mut inserted = false;
+
+    for mut stage in base.stages {
+        if !inserted && stage.stage == OQ101_CYLINDER_STAGE {
+            combined.stages.push(flow.clone());
+            stage.depends_on = vec![K_TRADITIONAL_FLOW_STAGE];
+            inserted = true;
+        }
+        combined.stages.push(stage);
+    }
+
+    if !inserted {
+        return Err(Error::new(
+            domain::RUNTIME,
+            ErrorCode::InvalidArgument,
+            "图里没有 Cylinder，插不进传统光流",
+        ));
+    }
+
+    Ok(combined)
+}
+
+/// 传统光流阶段挂接项。
+pub struct TraditionalAttachment {
+    /// 阶段 ID。
+    pub stage: StageId,
+    /// 阶段绑定实现。
+    pub binding: Arc<dyn StageBinding>,
+}
+
+/// 创建传统光流阶段挂接绑定。
+#[must_use]
+pub fn traditional_attachments(compensate: bool) -> Vec<TraditionalAttachment> {
+    vec![TraditionalAttachment {
+        stage: K_TRADITIONAL_FLOW_STAGE,
+        binding: Arc::new(TraditionalFlowBinding::new(compensate)),
+    }]
+}

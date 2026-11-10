@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! ISO base media file format 的只读盒子遍历与样本定位。
+//!
+//! 这里只做容器层的事：走盒子树、解样本表、把"第 n 个样本在文件的哪个字节
+//! 范围"算出来。样本里装的是什么，容器不关心——这是它能被相机插件、编解码
+//! provider 和工具共用的前提。
+//!
+//! 读取通过 [`RandomAccessSource`] 抽象，因为同一份解析要同时服务于内存里的
+//! 一段字节和磁盘上的一个文件。它不做缓存：缓存策略属于调用方，不同调用方的
+//! 取舍不同。
+//!
+//! 全程不信任输入。每一个长度、偏移和计数都对源的实际大小校验过——媒体
+//! 文件是外部数据，损坏的样本表可以指向文件之外。
+
+use core::cell::RefCell;
+use std::collections::BTreeSet;
+use std::io::{Read, Seek, SeekFrom};
+
+use pano_core::{Error, ErrorCode, Result, domain};
+
+/// 把四个字符拼成盒子类型。大端，与文件里的字节序一致。
+#[must_use]
+pub const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    u32::from_be_bytes([a, b, c, d])
+}
+
+/// 随机访问的字节源。
+pub trait RandomAccessSource {
+    /// 源的总字节数。
+    fn size(&self) -> u64;
+
+    /// 从 `offset` 起读满 `destination`。越界或读取失败返回 `false`，不部分读。
+    fn read(&self, offset: u64, destination: &mut [u8]) -> bool;
+}
+
+/// 借用内存中一段字节的源。
+#[derive(Clone, Copy, Debug)]
+pub struct MemorySource<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> MemorySource<'a> {
+    /// 以一段字节构造。
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl RandomAccessSource for MemorySource<'_> {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read(&self, offset: u64, destination: &mut [u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(destination.len()) else {
+            return false;
+        };
+        match self.bytes.get(start..end) {
+            Some(source) => {
+                destination.copy_from_slice(source);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// 可 seek 的流上的源。
+///
+/// `size` 由调用方给出，读取前先对它校验；流本身可以是 `File`，也可以是
+/// `&mut File` 这样的借用。
+#[derive(Debug)]
+pub struct FileSource<R> {
+    stream: RefCell<R>,
+    size: u64,
+}
+
+impl<R: Read + Seek> FileSource<R> {
+    /// 以流和它的字节数构造。
+    #[must_use]
+    pub fn new(stream: R, size: u64) -> Self {
+        Self {
+            stream: RefCell::new(stream),
+            size,
+        }
+    }
+
+    /// 取回底层流。
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.stream.into_inner()
+    }
+}
+
+impl<R: Read + Seek> RandomAccessSource for FileSource<R> {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, offset: u64, destination: &mut [u8]) -> bool {
+        if !range_fits(offset, destination.len() as u64, self.size) {
+            return false;
+        }
+        let Ok(mut stream) = self.stream.try_borrow_mut() else {
+            return false;
+        };
+        if stream.seek(SeekFrom::Start(offset)).is_err() {
+            return false;
+        }
+        // 读到文件尾但字节数够，仍然算成功——最后一个样本常常正好贴着尾部。
+        stream.read_exact(destination).is_ok()
+    }
+}
+
+/// 一个样本在文件里的位置，以及它来自哪条轨道的第几个样本。
+///
+/// `track` 是**源文件里的轨道序号**，不是被接受的轨道的序号——诊断时需要
+/// 能指回原始文件。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleReference {
+    /// 样本在源里的字节偏移。
+    pub offset: u64,
+    /// 样本字节数。
+    pub size: u32,
+    /// 源文件里的轨道序号。
+    pub track: usize,
+    /// 该轨道内的样本序号。
+    pub sample: usize,
+}
+
+/// [`find_samples`] 的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SampleIndex {
+    /// 所有被接受轨道的样本，按轨道、再按样本顺序排列。
+    pub samples: Vec<SampleReference>,
+    /// 实际被接受的轨道数。
+    pub track_count: usize,
+}
+
+const MOOV: u32 = fourcc(b'm', b'o', b'o', b'v');
+const TRAK: u32 = fourcc(b't', b'r', b'a', b'k');
+const MDIA: u32 = fourcc(b'm', b'd', b'i', b'a');
+const MINF: u32 = fourcc(b'm', b'i', b'n', b'f');
+const STBL: u32 = fourcc(b's', b't', b'b', b'l');
+const STSD: u32 = fourcc(b's', b't', b's', b'd');
+const STSZ: u32 = fourcc(b's', b't', b's', b'z');
+const STZ2: u32 = fourcc(b's', b't', b'z', b'2');
+const STSC: u32 = fourcc(b's', b't', b's', b'c');
+const STCO: u32 = fourcc(b's', b't', b'c', b'o');
+const CO64: u32 = fourcc(b'c', b'o', b'6', b'4');
+
+fn malformed(message: &str) -> Error {
+    Error::new(domain::CONTRACTS, ErrorCode::InvalidFormat, message)
+}
+
+fn out_of_bounds(message: &str) -> Error {
+    Error::new(domain::CONTRACTS, ErrorCode::OutOfBounds, message)
+}
+
+fn unsupported(message: &str) -> Error {
+    Error::new(domain::CONTRACTS, ErrorCode::Unsupported, message)
+}
+
+/// `offset + length` 落在 `capacity` 内，且加法不溢出。
+fn range_fits(offset: u64, length: u64, capacity: u64) -> bool {
+    offset <= capacity && length <= capacity - offset
+}
+
+/// 从 `bytes` 的 `offset` 处读大端 u32；越界返回 `None`。
+fn be32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let raw: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_be_bytes(raw))
+}
+
+/// 从 `bytes` 的 `offset` 处读大端 u64；越界返回 `None`。
+fn be64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let raw: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_be_bytes(raw))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoxHeader {
+    payload: u64,
+    end: u64,
+    kind: u32,
+}
+
+fn read_box<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    offset: u64,
+    parent_end: u64,
+) -> Result<BoxHeader> {
+    let mut header = [0_u8; 16];
+    if !range_fits(offset, 8, parent_end) || !source.read(offset, &mut header[..8]) {
+        return Err(out_of_bounds("ISO BMFF 盒子头被截断"));
+    }
+
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let kind = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let mut header_size = 8_u64;
+    let mut box_size = u64::from(size32);
+    if size32 == 1 {
+        // 扩展大小：真正的长度在头之后的 8 个字节里。
+        if !range_fits(offset, 16, parent_end) || !source.read(offset + 8, &mut header[8..]) {
+            return Err(out_of_bounds("扩展的 ISO BMFF 盒子头被截断"));
+        }
+        header_size = 16;
+        box_size = u64::from_be_bytes([
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
+        ]);
+    } else if size32 == 0 {
+        // 0 表示"一直到父盒子结束"。
+        box_size = parent_end - offset;
+    }
+    if box_size < header_size
+        || !range_fits(offset, box_size, parent_end)
+        || !range_fits(offset, box_size, source.size())
+    {
+        return Err(malformed("ISO BMFF 盒子长度无效"));
+    }
+    Ok(BoxHeader {
+        payload: offset + header_size,
+        end: offset + box_size,
+        kind,
+    })
+}
+
+fn child_boxes<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    begin: u64,
+    end: u64,
+) -> Result<Vec<BoxHeader>> {
+    if begin > end || end > source.size() {
+        return Err(out_of_bounds("ISO BMFF 子盒子范围落在源之外"));
+    }
+    let mut output = Vec::new();
+    let mut offset = begin;
+    while offset < end {
+        if end - offset < 8 {
+            return Err(malformed("尾部字节不足以构成一个盒子"));
+        }
+        let value = read_box(source, offset, end)?;
+        // 长度为零的盒子会让遍历原地打转。
+        if value.end <= offset {
+            return Err(malformed("ISO BMFF 子盒子没有推进"));
+        }
+        output.push(value);
+        offset = value.end;
+    }
+    Ok(output)
+}
+
+fn first_box(boxes: &[BoxHeader], kind: u32) -> Option<&BoxHeader> {
+    boxes.iter().find(|candidate| candidate.kind == kind)
+}
+
+fn box_payload<S: RandomAccessSource + ?Sized>(source: &S, header: &BoxHeader) -> Result<Vec<u8>> {
+    let length = header.end - header.payload;
+    let Ok(length) = usize::try_from(length) else {
+        return Err(out_of_bounds("ISO BMFF 盒子超出本进程可寻址的大小"));
+    };
+    let mut output = vec![0_u8; length];
+    if !output.is_empty() && !source.read(header.payload, &mut output) {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::IoError,
+            "无法读取 ISO BMFF 盒子内容",
+        ));
+    }
+    Ok(output)
+}
+
+fn find_sample_table<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    track: &BoxHeader,
+) -> Result<BoxHeader> {
+    // trak → mdia → minf → stbl。缺任何一层都不是可用的轨道。
+    let levels = [
+        (MDIA, "轨道没有 mdia 盒子"),
+        (MINF, "轨道没有 minf 盒子"),
+        (STBL, "轨道没有 stbl 盒子"),
+    ];
+    let mut current = *track;
+    for (kind, missing) in levels {
+        let children = child_boxes(source, current.payload, current.end)?;
+        let Some(found) = first_box(&children, kind) else {
+            return Err(malformed(missing));
+        };
+        current = *found;
+    }
+    Ok(current)
+}
+
+/// 返回被接受的样本条目编号（1 起）。
+fn accepted_descriptions<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    stsd: &BoxHeader,
+    accepted_types: &[u32],
+) -> Result<BTreeSet<u32>> {
+    let payload = box_payload(source, stsd)?;
+    if payload.len() < 8 {
+        return Err(malformed("stsd 内容被截断"));
+    }
+    let count = be32_at(&payload, 4).ok_or_else(|| malformed("stsd 内容被截断"))?;
+    let mut offset = 8_usize;
+    let mut accepted = BTreeSet::new();
+    for index in 1..=count {
+        let truncated = || malformed("stsd 样本条目被截断");
+        if offset > payload.len() || payload.len() - offset < 8 {
+            return Err(truncated());
+        }
+        let entry_size = be32_at(&payload, offset).ok_or_else(truncated)?;
+        let entry_type = be32_at(&payload, offset + 4).ok_or_else(truncated)?;
+        let entry_size = entry_size as usize;
+        if entry_size < 8 || entry_size > payload.len() - offset {
+            return Err(malformed("stsd 样本条目长度无效"));
+        }
+        if accepted_types.contains(&entry_type) {
+            accepted.insert(index);
+        }
+        offset += entry_size;
+    }
+    Ok(accepted)
+}
+
+/// 预留 `count` 个元素的空间；失败时报告内存不足而不是中止进程。
+fn reserved<T>(count: usize) -> Result<Vec<T>> {
+    let mut output = Vec::new();
+    if output.try_reserve_exact(count).is_err() {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InsufficientMemory,
+            "ISO BMFF 样本表过大，无法分配",
+        ));
+    }
+    Ok(output)
+}
+
+fn sample_sizes<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    header: &BoxHeader,
+) -> Result<Vec<u32>> {
+    let payload = box_payload(source, header)?;
+
+    if header.kind == STSZ {
+        let truncated = || malformed("stsz 内容被截断");
+        if payload.len() < 12 {
+            return Err(truncated());
+        }
+        // 固定长度不为零时数组不存在，所有样本同一大小。
+        let fixed_size = be32_at(&payload, 4).ok_or_else(truncated)?;
+        let count = be32_at(&payload, 8).ok_or_else(truncated)?;
+        let array_truncated = || malformed("stsz 样本长度数组被截断");
+        if fixed_size == 0 && u64::from(count) * 4 > (payload.len() - 12) as u64 {
+            return Err(array_truncated());
+        }
+        let mut output = reserved(count as usize)?;
+        if fixed_size == 0 {
+            for index in 0..count as usize {
+                output.push(be32_at(&payload, 12 + index * 4).ok_or_else(array_truncated)?);
+            }
+        } else {
+            output.resize(count as usize, fixed_size);
+        }
+        return Ok(output);
+    }
+
+    if header.kind != STZ2 || payload.len() < 12 {
+        return Err(malformed("紧凑样本长度盒子被截断"));
+    }
+    let array_truncated = || malformed("stz2 样本长度数组被截断");
+    let field_size = payload.get(7).copied().ok_or_else(array_truncated)?;
+    let count = be32_at(&payload, 8).ok_or_else(array_truncated)?;
+    let encoded_size = match field_size {
+        4 => u64::from(count).div_ceil(2),
+        8 => u64::from(count),
+        16 => u64::from(count) * 2,
+        _ => return Err(unsupported("stz2 使用了不支持的字段宽度")),
+    };
+    if encoded_size > (payload.len() - 12) as u64 {
+        return Err(array_truncated());
+    }
+    let mut output = reserved(count as usize)?;
+    for index in 0..count as usize {
+        let byte = |position: usize| payload.get(position).copied().ok_or_else(array_truncated);
+        let value = match field_size {
+            4 => {
+                let packed = byte(12 + index / 2)?;
+                if index & 1 == 0 {
+                    u32::from(packed >> 4)
+                } else {
+                    u32::from(packed & 0x0F)
+                }
+            }
+            8 => u32::from(byte(12 + index)?),
+            _ => (u32::from(byte(12 + index * 2)?) << 8) | u32::from(byte(13 + index * 2)?),
+        };
+        output.push(value);
+    }
+    Ok(output)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SampleToChunk {
+    first_chunk: u32,
+    samples_per_chunk: u32,
+    description: u32,
+}
+
+fn sample_to_chunk<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    stsc: &BoxHeader,
+) -> Result<Vec<SampleToChunk>> {
+    let payload = box_payload(source, stsc)?;
+    if payload.len() < 8 {
+        return Err(malformed("stsc 内容被截断"));
+    }
+    let array_truncated = || malformed("stsc 条目数组被截断");
+    let count = be32_at(&payload, 4).ok_or_else(array_truncated)?;
+    if u64::from(count) * 12 > (payload.len() - 8) as u64 {
+        return Err(array_truncated());
+    }
+    let mut output: Vec<SampleToChunk> = reserved(count as usize)?;
+    for index in 0..count as usize {
+        let entry = 8 + index * 12;
+        let value = SampleToChunk {
+            first_chunk: be32_at(&payload, entry).ok_or_else(array_truncated)?,
+            samples_per_chunk: be32_at(&payload, entry + 4).ok_or_else(array_truncated)?,
+            description: be32_at(&payload, entry + 8).ok_or_else(array_truncated)?,
+        };
+        // 条目必须严格递增：不递增的表会让下面的遍历读到错误的分组。
+        let not_increasing = output
+            .last()
+            .is_some_and(|previous| value.first_chunk <= previous.first_chunk);
+        if value.first_chunk == 0
+            || value.samples_per_chunk == 0
+            || value.description == 0
+            || not_increasing
+        {
+            return Err(malformed("stsc 条目无效或未按 chunk 递增"));
+        }
+        output.push(value);
+    }
+    if output.first().is_none_or(|first| first.first_chunk != 1) {
+        return Err(malformed("stsc 没有描述第一个 chunk"));
+    }
+    Ok(output)
+}
+
+fn chunk_offsets<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    header: &BoxHeader,
+) -> Result<Vec<u64>> {
+    let payload = box_payload(source, header)?;
+    if payload.len() < 8 {
+        return Err(malformed("chunk 偏移盒子被截断"));
+    }
+    let array_truncated = || malformed("chunk 偏移数组被截断");
+    let count = be32_at(&payload, 4).ok_or_else(array_truncated)?;
+    let width: usize = if header.kind == CO64 { 8 } else { 4 };
+    if u64::from(count) * width as u64 > (payload.len() - 8) as u64 {
+        return Err(array_truncated());
+    }
+    let mut output = reserved(count as usize)?;
+    for index in 0..count as usize {
+        let entry = 8 + index * width;
+        let value = if width == 8 {
+            be64_at(&payload, entry)
+        } else {
+            be32_at(&payload, entry).map(u64::from)
+        };
+        output.push(value.ok_or_else(array_truncated)?);
+    }
+    Ok(output)
+}
+
+fn references_for_track<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    stbl: &BoxHeader,
+    track_index: usize,
+    accepted_types: &[u32],
+) -> Result<Vec<SampleReference>> {
+    let children = child_boxes(source, stbl.payload, stbl.end)?;
+
+    let stsd = first_box(&children, STSD);
+    let stsz = first_box(&children, STSZ).or_else(|| first_box(&children, STZ2));
+    let stsc = first_box(&children, STSC);
+    let offsets = first_box(&children, STCO).or_else(|| first_box(&children, CO64));
+
+    // 没有 stsd 的轨道不是"损坏"，只是不是我们要的轨道。
+    let Some(stsd) = stsd else {
+        return Ok(Vec::new());
+    };
+    let descriptions = accepted_descriptions(source, stsd, accepted_types)?;
+    if descriptions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 到这里已经确定是要找的轨道，缺表就是真的不支持了。
+    let (Some(stsz), Some(stsc), Some(offsets)) = (stsz, stsc, offsets) else {
+        return Err(unsupported("目标轨道没有经典样本表"));
+    };
+
+    let sizes = sample_sizes(source, stsz)?;
+    let mapping = sample_to_chunk(source, stsc)?;
+    let chunks = chunk_offsets(source, offsets)?;
+
+    let mut output = Vec::new();
+    let mut sample_index = 0_usize;
+    let mut mapping_index = 0_usize;
+    for (chunk_index, &chunk_offset) in chunks.iter().enumerate() {
+        let one_based_chunk = (chunk_index + 1) as u32;
+        while mapping
+            .get(mapping_index + 1)
+            .is_some_and(|next| next.first_chunk <= one_based_chunk)
+        {
+            mapping_index += 1;
+        }
+        // sample_to_chunk 保证 mapping 非空，且 mapping_index 只在下一项存在时推进。
+        let Some(entry) = mapping.get(mapping_index) else {
+            return Err(malformed("stsc 没有描述第一个 chunk"));
+        };
+        let mut sample_offset = chunk_offset;
+        for _ in 0..entry.samples_per_chunk {
+            let Some(&size) = sizes.get(sample_index) else {
+                return Err(malformed("stsc 描述的样本数多于 stsz"));
+            };
+            if !range_fits(sample_offset, u64::from(size), source.size()) {
+                return Err(out_of_bounds("样本落在媒体文件之外"));
+            }
+            if descriptions.contains(&entry.description) {
+                output.push(SampleReference {
+                    offset: sample_offset,
+                    size,
+                    track: track_index,
+                    sample: sample_index,
+                });
+            }
+            let Some(next) = sample_offset.checked_add(u64::from(size)) else {
+                return Err(out_of_bounds("样本偏移溢出"));
+            };
+            sample_offset = next;
+            sample_index += 1;
+        }
+    }
+    // 少于 stsz 说明表不自洽；这会让后面的样本序号与时间轴错位。
+    if sample_index != sizes.len() {
+        return Err(malformed("stsc 描述的样本数少于 stsz"));
+    }
+    Ok(output)
+}
+
+/// 找出所有 stsd 样本条目类型落在 `accepted_types` 里的轨道，返回它们的样本。
+///
+/// `max_tracks` 限制接受多少条这样的轨道；超出的被忽略而不是报错——多出来的
+/// 轨道通常是同一份数据的另一种封装，取前几条与参考实现一致。
+///
+/// # Errors
+///
+/// 盒子树或样本表损坏时返回 [`ErrorCode::InvalidFormat`] 或
+/// [`ErrorCode::OutOfBounds`]；目标轨道没有经典样本表、或文件里没有任何目标
+/// 类型的轨道时返回 [`ErrorCode::Unsupported`]；读取失败时返回
+/// [`ErrorCode::IoError`]。
+pub fn find_samples<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    accepted_types: &[u32],
+    max_tracks: usize,
+) -> Result<SampleIndex> {
+    let top_level = child_boxes(source, 0, source.size())?;
+
+    let mut index = SampleIndex::default();
+    let mut source_track_index = 0_usize;
+    for top in top_level.iter().filter(|candidate| candidate.kind == MOOV) {
+        let moov_children = child_boxes(source, top.payload, top.end)?;
+        for track in moov_children
+            .iter()
+            .filter(|candidate| candidate.kind == TRAK)
+        {
+            let Ok(stbl) = find_sample_table(source, track) else {
+                // 结构不完整的轨道跳过，但序号仍然推进：诊断要能指回
+                // 原始文件里的第几条轨道。
+                source_track_index += 1;
+                continue;
+            };
+            let references =
+                references_for_track(source, &stbl, source_track_index, accepted_types)?;
+            if !references.is_empty() && index.track_count < max_tracks {
+                index.track_count += 1;
+                index.samples.extend(references);
+            }
+            source_track_index += 1;
+        }
+    }
+    if index.track_count == 0 {
+        return Err(unsupported("文件里没有目标类型的轨道"));
+    }
+    Ok(index)
+}
+
+/// 按引用读出样本字节。
+///
+/// # Errors
+///
+/// 引用落在源之外或读取失败时返回 [`ErrorCode::IoError`]。
+pub fn read_sample<S: RandomAccessSource + ?Sized>(
+    source: &S,
+    reference: &SampleReference,
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![0_u8; reference.size as usize];
+    if !bytes.is_empty() && !source.read(reference.offset, &mut bytes) {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::IoError,
+            "无法读取样本内容",
+        ));
+    }
+    Ok(bytes)
+}

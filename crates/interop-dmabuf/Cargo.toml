@@ -1,0 +1,17 @@
+[package]
+name = "pano-interop-dmabuf"
+description = "DMA-BUF 资源域：布局、所有权、DMA heap 分配与映射"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-interop-negotiator = { path = "../interop-negotiator" }
+pano-sys-libc = { path = "../sys-libc" }
+
+[lints]
+workspace = true

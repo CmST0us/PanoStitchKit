@@ -1,0 +1,21 @@
+[package]
+name = "pano-provider-rockchip-rga"
+description = "RGA provider：DMA-BUF 之间的格式转换与缩放"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-interop-dmabuf = { path = "../interop-dmabuf" }
+
+# 与 cmake/Rockchip.cmake 一致：只有 Linux ARM64 链接 librga，编译真实实现；其余
+# 平台编译"如实报告不可用"的那一份，两者产出同一个 crate、同一套 API。
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+pano-sys-rockchip = { path = "../sys-rockchip" }
+
+[lints]
+workspace = true

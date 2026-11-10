@@ -1,0 +1,16 @@
+[package]
+name = "pano-runtime"
+description = "把意图变成合法计划并执行：配对、调度、状态提交、取消与预算"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+
+[lints]
+workspace = true

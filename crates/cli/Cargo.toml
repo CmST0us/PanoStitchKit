@@ -1,0 +1,36 @@
+[package]
+name = "pano-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pano-inspect"
+path = "src/inspect.rs"
+
+[[bin]]
+name = "pano-export"
+path = "src/export.rs"
+
+[dependencies]
+pano-core = { workspace = true }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+pano-runtime = { path = "../runtime" }
+pano-kit = { path = "../kit" }
+pano-camera-dji = { path = "../camera-dji" }
+pano-container-osv = { path = "../container-osv" }
+pano-container-mp4 = { path = "../container-mp4" }
+pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-recipe-highprecision = { path = "../recipe-highprecision" }
+pano-recipe-traditional = { path = "../recipe-traditional" }
+pano-assembly = { path = "../assembly" }
+pano-provider-apple-video = { path = "../provider-apple-video" }
+pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
+pano-provider-metal = { path = "../provider-metal" }
+pano-interop-dmabuf = { path = "../interop-dmabuf" }

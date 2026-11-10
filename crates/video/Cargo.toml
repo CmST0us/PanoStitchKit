@@ -1,0 +1,17 @@
+[package]
+name = "pano-video"
+description = "与编解码协议有关、但与任何一家硬件无关的那一部分：解码输出队列"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-provider-host = { path = "../provider-host" }
+pano-interop-dmabuf = { path = "../interop-dmabuf" }
+
+[lints]
+workspace = true

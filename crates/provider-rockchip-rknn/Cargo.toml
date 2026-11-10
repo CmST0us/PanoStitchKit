@@ -1,0 +1,23 @@
+[package]
+name = "pano-provider-rockchip-rknn"
+description = "RKNN provider：NPU 上的光流推理、按名字取张量的会话与链，以及 cstGridSample 自定义算子"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+# 两样东西：通道换算（同一个 ChannelOrder 的分量位置不该在第二个地方再写一遍），
+# 以及自定义算子 `cstGridSample` 真正调用的 `grid_sample_bilinear_batch`——数值只有一份。
+pano-provider-host = { path = "../provider-host" }
+
+# 与 cmake/Rockchip.cmake 一致：只有 Linux ARM64 链接 librknnrt，编译真实实现；其余
+# 平台编译"如实报告不可用"的那一份。链清单的解析与主机侧的链逻辑到处都编。
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+pano-sys-rockchip = { path = "../sys-rockchip" }
+
+[lints]
+workspace = true

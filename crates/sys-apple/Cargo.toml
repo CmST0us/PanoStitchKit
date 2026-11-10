@@ -1,0 +1,38 @@
+[package]
+name = "pano-sys-apple"
+description = "bindgen 生成的 Objective-C 运行时、CoreFoundation、CoreVideo、CoreMedia、VideoToolbox、libdispatch 与 Metal 入口绑定（仅 SDK 实际使用的部分）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# 每个 feature 对应 C++ 中一个 provider 实际用到的一组框架，链接方式与 C++ 一致：
+#
+# - Objective-C 运行时（`objc/runtime.h`、`objc/message.h`）始终生成并链接 libobjc。
+# - `foundation`、`coreml`：Core ML provider 在 C++ 中以 `-framework Foundation`、
+#   `-framework CoreML` 链接。
+# - `core-foundation`、`core-video`、`core-media`、`video-toolbox`：VideoToolbox
+#   provider 在 C++ 中以 `-framework` 链接。
+# - `dispatch`：libdispatch 属于 libSystem，Metal provider 直接调用。
+# - `metal`：Metal provider 在 C++ 中用 `dlopen` 按路径加载 Metal.framework，
+#   这里用 bindgen 的 `dynamic_library_name` 生成 libloading 加载器。
+[features]
+foundation = []
+coreml = ["foundation"]
+core-foundation = []
+core-video = ["core-foundation"]
+core-media = ["core-foundation", "core-video"]
+video-toolbox = ["core-media"]
+dispatch = []
+metal = ["dep:libloading"]
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libloading = { workspace = true, optional = true }
+
+[build-dependencies]
+bindgen = { workspace = true }
+
+[lints]
+workspace = true

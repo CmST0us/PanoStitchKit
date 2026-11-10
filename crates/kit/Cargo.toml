@@ -1,0 +1,17 @@
+[package]
+name = "pano-kit"
+description = "公共用例层：表达用户用例，控制任务生命周期"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+pano-runtime = { path = "../runtime" }
+
+[lints]
+workspace = true

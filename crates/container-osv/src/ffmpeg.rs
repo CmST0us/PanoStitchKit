@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! 基于 libavformat demux API 的实现。
+//!
+//! 只读容器层：`AVFormatContext`、`AVStream`、`AVCodecParameters` 与 `AVPacket`。
+//! **从不**查找、打开或调用任何 decoder，也故意不调用
+//! `avformat_find_stream_info`——它会为探测信息尝试打开软件 decoder，而 MOV 的
+//! sample entry 已经给出了所需的 codec parameters 与 hvcC。
+
+use core::ffi::{CStr, c_int};
+use core::ptr::{self, NonNull};
+use std::ffi::CString;
+
+use pano_container_hevc::{
+    DecoderConfigurationRecord, extract_parameter_sets, parse_configuration_record,
+    validate_access_unit,
+};
+use pano_contracts::{ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, TransferFunction};
+use pano_core::{ClockId, Error, ErrorCode, MediaTime, Result, clocks, domain};
+use pano_sys_ffmpeg as ff;
+
+use crate::{
+    Camera, CameraStreamInfo, CameraVideoPacket, DemuxInfo, DemuxedPacket, MediaKind, OpaquePacket,
+    OpaqueStreamInfo, PacketSideData, PacketTiming, PixelRange, Rational, TimeBase, VideoSample,
+};
+
+const MAXIMUM_EXTRADATA_SIZE: usize = 16 * 1024 * 1024;
+const MAXIMUM_PACKET_SIZE: usize = 512 * 1024 * 1024;
+const MAXIMUM_PACKET_SIDE_DATA_SIZE: usize = 64 * 1024 * 1024;
+const MAXIMUM_SIDE_DATA_ELEMENTS: c_int = 1024;
+
+fn error(code: ErrorCode, message: impl Into<String>) -> Error {
+    Error::new(domain::CONTRACTS, code, message)
+}
+
+/// `av_strerror` 的文字说明；查不到时退回 `FFmpeg error <n>`。
+fn ffmpeg_status(operation: &str, code: c_int) -> Error {
+    let mut text = [0_u8; ff::AV_ERROR_MAX_STRING_SIZE as usize];
+    // SAFETY: `text` 是长度为 `text.len()` 的可写缓冲，av_strerror 最多写入这么多
+    // 字节并以 NUL 结尾；调用期间缓冲一直有效。
+    let found = unsafe { ff::av_strerror(code, text.as_mut_ptr().cast(), text.len()) };
+    let detail = if found < 0 {
+        format!("FFmpeg error {code}")
+    } else {
+        CStr::from_bytes_until_nul(&text).map_or_else(
+            |_| format!("FFmpeg error {code}"),
+            |value| value.to_string_lossy().into_owned(),
+        )
+    };
+    error(
+        ErrorCode::IoError,
+        format!("{operation} 失败：{detail} ({code})"),
+    )
+}
+
+const fn mktag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+}
+
+fn is_iso_bmff_name(name: &str) -> bool {
+    name.contains("mov") || name.contains("mp4")
+}
+
+fn media_type(value: ff::AVMediaType) -> MediaKind {
+    match value {
+        ff::AVMEDIA_TYPE_VIDEO => MediaKind::Video,
+        ff::AVMEDIA_TYPE_AUDIO => MediaKind::Audio,
+        ff::AVMEDIA_TYPE_DATA => MediaKind::Data,
+        ff::AVMEDIA_TYPE_SUBTITLE => MediaKind::Subtitle,
+        ff::AVMEDIA_TYPE_ATTACHMENT => MediaKind::Attachment,
+        _ => MediaKind::Unknown,
+    }
+}
+
+fn fourcc(tag: u32) -> String {
+    (0..4)
+        .map(|index| {
+            let value = ((tag >> (index * 8)) & 0xff) as u8;
+            if (0x20..=0x7e).contains(&value) {
+                char::from(value)
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+fn codec_name(codec_id: ff::AVCodecID, codec_tag: u32) -> String {
+    match codec_id {
+        ff::AV_CODEC_ID_HEVC => "hevc".to_owned(),
+        ff::AV_CODEC_ID_H264 => "h264".to_owned(),
+        ff::AV_CODEC_ID_AAC => "aac".to_owned(),
+        ff::AV_CODEC_ID_MJPEG => "mjpeg".to_owned(),
+        ff::AV_CODEC_ID_MOV_TEXT => "mov_text".to_owned(),
+        ff::AV_CODEC_ID_NONE => {
+            if codec_tag != 0 {
+                fourcc(codec_tag)
+            } else {
+                "none".to_owned()
+            }
+        }
+        other => format!("codec_id:{}", other as c_int),
+    }
+}
+
+fn time_base(value: ff::AVRational) -> Result<TimeBase> {
+    if value.num <= 0 || value.den <= 0 {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            "stream timeBase 必须为正数",
+        ));
+    }
+    Ok(Rational::new(value.num, value.den))
+}
+
+fn frame_rate(value: ff::AVRational, label: &str) -> Result<Rational> {
+    if value.num <= 0 || value.den <= 0 {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            format!("{label} 必须为正有理数"),
+        ));
+    }
+    Ok(Rational::new(value.num, value.den))
+}
+
+fn equal_time_base(left: TimeBase, right: TimeBase) -> bool {
+    i64::from(left.numerator) * i64::from(right.denominator)
+        == i64::from(right.numerator) * i64::from(left.denominator)
+}
+
+/// 只比 primaries / transfer / matrix 三项：range 由 `pixel_range` 单独表达，
+/// 两路必须一致这件事按 `pixel_range` 检查。
+fn equal_color_info(left: ColorSpec, right: ColorSpec) -> bool {
+    left.primaries == right.primaries
+        && left.transfer == right.transfer
+        && left.matrix == right.matrix
+}
+
+fn pixel_range(range: ff::AVColorRange) -> Result<PixelRange> {
+    match range {
+        ff::AVCOL_RANGE_MPEG => Ok(PixelRange::VideoRange),
+        ff::AVCOL_RANGE_JPEG => Ok(PixelRange::FullRange),
+        _ => Err(error(
+            ErrorCode::Unsupported,
+            "camera color_range 必须明确为 video/MPEG 或 full/JPEG",
+        )),
+    }
+}
+
+fn color_primaries(primaries: ff::AVColorPrimaries) -> Result<ColorPrimaries> {
+    match primaries {
+        ff::AVCOL_PRI_BT709 => Ok(ColorPrimaries::Bt709),
+        ff::AVCOL_PRI_BT2020 => Ok(ColorPrimaries::Bt2020),
+        _ => Err(error(
+            ErrorCode::Unsupported,
+            "camera color_primaries 只支持明确的 BT.709/BT.2020",
+        )),
+    }
+}
+
+fn transfer_function(transfer: ff::AVColorTransferCharacteristic) -> Result<TransferFunction> {
+    match transfer {
+        ff::AVCOL_TRC_BT709 => Ok(TransferFunction::Bt709),
+        ff::AVCOL_TRC_SMPTE2084 => Ok(TransferFunction::Pq),
+        ff::AVCOL_TRC_ARIB_STD_B67 => Ok(TransferFunction::Hlg),
+        _ => Err(error(
+            ErrorCode::Unsupported,
+            "camera color_transfer 只支持明确的 BT.709/PQ/HLG",
+        )),
+    }
+}
+
+fn ycbcr_matrix(matrix: ff::AVColorSpace) -> Result<ColorMatrix> {
+    match matrix {
+        ff::AVCOL_SPC_BT709 => Ok(ColorMatrix::Bt709),
+        ff::AVCOL_SPC_BT2020_NCL | ff::AVCOL_SPC_BT2020_CL => Ok(ColorMatrix::Bt2020Ncl),
+        _ => Err(error(
+            ErrorCode::Unsupported,
+            "camera color_space 只支持明确的 BT.709/BT.2020",
+        )),
+    }
+}
+
+const fn gcd(mut a: i32, mut b: i32) -> i32 {
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a.abs()
+}
+
+/// 把容器 tick 换算成带时钟标签的 [`MediaTime`]。
+///
+/// 先用 gcd 约掉 `time_base`，再乘 tick。顺序不能反——先乘后约会在长片上更早
+/// 溢出 i64。没有时间戳时返回默认的 [`MediaTime`]（timescale 为 0，即无效）。
+fn codec_time(ticks: Option<i64>, time_base: TimeBase, clock: ClockId) -> Result<MediaTime> {
+    let Some(ticks) = ticks else {
+        return Ok(MediaTime::default());
+    };
+    let divisor = gcd(time_base.numerator, time_base.denominator);
+    let numerator = i64::from(time_base.numerator / divisor);
+    let denominator = time_base.denominator / divisor;
+    if ticks > i64::MAX / numerator {
+        return Err(error(
+            ErrorCode::OutOfBounds,
+            "packet 时间戳乘 timeBase 后溢出 int64",
+        ));
+    }
+    if ticks < i64::MIN / numerator {
+        return Err(error(
+            ErrorCode::OutOfBounds,
+            "packet 负时间戳乘 timeBase 后溢出 int64",
+        ));
+    }
+    MediaTime::new(ticks * numerator, denominator, clock)
+}
+
+fn packet_timing(packet: &ff::AVPacket, time_base: TimeBase) -> Result<PacketTiming> {
+    if packet.duration < 0 {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            "packet duration 不能为负数",
+        ));
+    }
+    Ok(PacketTiming {
+        time_base,
+        presentation_ticks: (packet.pts != ff::AV_NOPTS_VALUE).then_some(packet.pts),
+        decode_ticks: (packet.dts != ff::AV_NOPTS_VALUE).then_some(packet.dts),
+        duration_ticks: packet.duration,
+    })
+}
+
+/// 校验并拷贝一段 `FFmpeg` 持有的字节。
+///
+/// # Safety
+///
+/// `data` 非空时必须指向至少 `size` 个可读字节，且在调用期间有效。
+unsafe fn copy_bytes(data: *const u8, size: usize, maximum: usize, label: &str) -> Result<Vec<u8>> {
+    if size > maximum {
+        return Err(error(
+            ErrorCode::OutOfBounds,
+            format!("{label} 超过安全上限"),
+        ));
+    }
+    if size != 0 && data.is_null() {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            format!("{label} 指针为空但长度非零"),
+        ));
+    }
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: 上面已排除空指针；调用方保证 `data` 指向至少 `size` 个有效字节。
+    let bytes = unsafe { core::slice::from_raw_parts(data, size) };
+    Ok(bytes.to_vec())
+}
+
+fn copy_side_data(packet: &ff::AVPacket) -> Result<Vec<PacketSideData>> {
+    let count = packet.side_data_elems;
+    if !(0..=MAXIMUM_SIDE_DATA_ELEMENTS).contains(&count)
+        || (count != 0 && packet.side_data.is_null())
+    {
+        return Err(error(ErrorCode::OutOfBounds, "packet side-data 数量越界"));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: av_read_frame 填好的 packet 的 side_data 指向 side_data_elems 个元素，
+    // 指针已确认非空、数量已确认在 1..=1024；packet 在本函数返回前不会被 unref。
+    let entries = unsafe { core::slice::from_raw_parts(packet.side_data, count as usize) };
+    let mut result = Vec::with_capacity(entries.len());
+    let mut total_size = 0_usize;
+    for source in entries {
+        if source.size > MAXIMUM_PACKET_SIDE_DATA_SIZE - total_size {
+            return Err(error(
+                ErrorCode::OutOfBounds,
+                "packet side-data 总大小超过安全上限",
+            ));
+        }
+        total_size += source.size;
+        // SAFETY: FFmpeg 保证每个 side-data 元素的 data 指向 size 个字节，且随
+        // packet 存活。
+        let data = unsafe {
+            copy_bytes(
+                source.data,
+                source.size,
+                MAXIMUM_PACKET_SIDE_DATA_SIZE,
+                "packet side-data",
+            )
+        }?;
+        result.push(PacketSideData {
+            kind: source.type_ as i32,
+            data,
+        });
+    }
+    Ok(result)
+}
+
+fn is_hevc_sample_entry(codec_tag: u32) -> bool {
+    codec_tag == mktag(b'h', b'v', b'c', b'1') || codec_tag == mktag(b'h', b'e', b'v', b'1')
+}
+
+fn main10_profile_compatible(configuration: &DecoderConfigurationRecord) -> bool {
+    const MAIN10_PROFILE_IDC: u8 = 2;
+    let compatibility = (configuration.profile_compatibility_flags
+        & (1_u32 << (31 - u32::from(MAIN10_PROFILE_IDC))))
+        != 0;
+    configuration.profile_idc == MAIN10_PROFILE_IDC || compatibility
+}
+
+fn codec_parameters(stream: &ff::AVStream) -> Option<&ff::AVCodecParameters> {
+    // SAFETY: codecpar 由 libavformat 分配并归 stream 所有，生命周期不短于 stream；
+    // 空指针由 `as_ref` 映射为 None。
+    unsafe { stream.codecpar.as_ref() }
+}
+
+fn parse_camera_stream(stream: &ff::AVStream, camera_order: u32) -> Result<CameraStreamInfo> {
+    let parameters = codec_parameters(stream)
+        .filter(|parameters| {
+            parameters.codec_type == ff::AVMEDIA_TYPE_VIDEO
+                && parameters.codec_id == ff::AV_CODEC_ID_HEVC
+        })
+        .ok_or_else(|| error(ErrorCode::InvalidFormat, "camera stream 不是 HEVC video"))?;
+    if !is_hevc_sample_entry(parameters.codec_tag) {
+        return Err(error(
+            ErrorCode::Unsupported,
+            "camera HEVC sample entry 必须是 hvc1 或 hev1",
+        ));
+    }
+    if parameters.width <= 0
+        || parameters.height <= 0
+        || parameters.width % 2 != 0
+        || parameters.height % 2 != 0
+    {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            "camera HEVC 尺寸必须为正偶数",
+        ));
+    }
+    if parameters.extradata_size <= 0
+        || parameters.extradata.is_null()
+        || parameters.extradata_size as usize > MAXIMUM_EXTRADATA_SIZE
+    {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            "camera stream 缺少有效 hvcC extradata",
+        ));
+    }
+
+    // SAFETY: extradata 非空、长度为正且不超过上限；它由 libavformat 分配，
+    // 至少有 extradata_size 个字节，随 codecpar 存活。
+    let hvcc = unsafe {
+        copy_bytes(
+            parameters.extradata,
+            parameters.extradata_size as usize,
+            MAXIMUM_EXTRADATA_SIZE,
+            "camera hvcC",
+        )
+    }?;
+    let configuration = parse_configuration_record(&hvcc)?;
+    if !main10_profile_compatible(&configuration)
+        || configuration.chroma_format_idc != 1
+        || configuration.bit_depth_luma_minus8 != 2
+        || configuration.bit_depth_chroma_minus8 != 2
+        || configuration.nal_length_size != 4
+    {
+        return Err(error(
+            ErrorCode::Unsupported,
+            "camera hvcC 必须为 Main10 4:2:0 10-bit/4-byte NAL length",
+        ));
+    }
+    let parameter_sets = extract_parameter_sets(&configuration)?;
+    let stream_time_base = time_base(stream.time_base)?;
+    let real_frame_rate = frame_rate(stream.r_frame_rate, "rFrameRate")?;
+    let average_frame_rate = frame_rate(stream.avg_frame_rate, "averageFrameRate")?;
+    let range = pixel_range(parameters.color_range)?;
+    let primaries = color_primaries(parameters.color_primaries)?;
+    let transfer = transfer_function(parameters.color_trc)?;
+    let matrix = ycbcr_matrix(parameters.color_space)?;
+
+    Ok(CameraStreamInfo {
+        camera: if camera_order == 0 {
+            Camera::Camera01Slave
+        } else {
+            Camera::Camera00Master
+        },
+        stream_index: stream.index,
+        camera_order,
+        width: parameters.width as u32,
+        height: parameters.height as u32,
+        time_base: stream_time_base,
+        r_frame_rate: real_frame_rate,
+        average_frame_rate,
+        pixel_range: range,
+        color: ColorSpec {
+            primaries,
+            transfer,
+            matrix,
+            range: match range {
+                PixelRange::VideoRange => ColorRange::Limited,
+                PixelRange::FullRange => ColorRange::Full,
+            },
+        },
+        codec_tag: parameters.codec_tag,
+        codec_tag_fourcc: fourcc(parameters.codec_tag),
+        hvcc,
+        decoder_configuration: configuration,
+        parameter_sets,
+    })
+}
+
+fn parse_opaque_stream(stream: &ff::AVStream) -> Result<OpaqueStreamInfo> {
+    let parameters = codec_parameters(stream)
+        .ok_or_else(|| error(ErrorCode::InvalidFormat, "AVStream 缺少 codec parameters"))?;
+    let stream_time_base = time_base(stream.time_base)?;
+    if parameters.extradata_size < 0
+        || parameters.extradata_size as usize > MAXIMUM_EXTRADATA_SIZE
+        || (parameters.extradata_size != 0 && parameters.extradata.is_null())
+    {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            "opaque stream extradata 非法或过大",
+        ));
+    }
+    // SAFETY: 长度非负且不超过上限；长度非零时指针非空，由 libavformat 分配并随
+    // codecpar 存活。
+    let codec_extradata = unsafe {
+        copy_bytes(
+            parameters.extradata,
+            parameters.extradata_size as usize,
+            MAXIMUM_EXTRADATA_SIZE,
+            "opaque stream extradata",
+        )
+    }?;
+    let positive = |value: c_int| if value > 0 { value as u32 } else { 0 };
+    Ok(OpaqueStreamInfo {
+        stream_index: stream.index,
+        media_kind: media_type(parameters.codec_type),
+        codec_name: codec_name(parameters.codec_id, parameters.codec_tag),
+        codec_tag: parameters.codec_tag,
+        codec_tag_fourcc: fourcc(parameters.codec_tag),
+        time_base: stream_time_base,
+        codec_extradata,
+        width: positive(parameters.width),
+        height: positive(parameters.height),
+        sample_rate: positive(parameters.sample_rate),
+        channel_count: positive(parameters.ch_layout.nb_channels),
+    })
+}
+
+/// 输入侧 `AVFormatContext` 的所有者。
+///
+/// # Invariants
+///
+/// `ptr` 来自成功的 `avformat_open_input`，由本对象独占，[`Drop`] 时用
+/// `avformat_close_input` 关闭。
+struct InputContext {
+    ptr: NonNull<ff::AVFormatContext>,
+}
+
+impl InputContext {
+    fn get(&self) -> &ff::AVFormatContext {
+        // SAFETY: 按类型不变量，`ptr` 指向一个由本对象独占、尚未关闭的上下文；
+        // 返回的引用借用 self，因此不会比上下文活得久。
+        unsafe { self.ptr.as_ref() }
+    }
+
+    fn streams(&self) -> &[*mut ff::AVStream] {
+        let context = self.get();
+        if context.streams.is_null() || context.nb_streams == 0 {
+            return &[];
+        }
+        // SAFETY: libavformat 保证 streams 指向 nb_streams 个元素的数组，数组归
+        // 上下文所有；返回的切片借用 self，因此不会比上下文活得久。
+        unsafe { core::slice::from_raw_parts(context.streams, context.nb_streams as usize) }
+    }
+
+    fn stream(&self, index: usize) -> Option<&ff::AVStream> {
+        let pointer = *self.streams().get(index)?;
+        // SAFETY: 数组元素要么为空（as_ref 给出 None），要么指向归上下文所有的
+        // AVStream；返回的引用借用 self。
+        unsafe { pointer.as_ref() }
+    }
+
+    fn format_name(&self) -> Option<String> {
+        // SAFETY: iformat 由 avformat_open_input 设置，指向静态的 demuxer 描述；
+        // 空指针由 `as_ref` 映射为 None。
+        let format = unsafe { self.get().iformat.as_ref() }?;
+        if format.name.is_null() {
+            return None;
+        }
+        // SAFETY: name 非空，指向 demuxer 描述里以 NUL 结尾的静态字符串。
+        let name = unsafe { CStr::from_ptr(format.name) };
+        Some(name.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for InputContext {
+    fn drop(&mut self) {
+        let mut raw = self.ptr.as_ptr();
+        // SAFETY: 按类型不变量，raw 是由本对象独占的已打开上下文；这里是唯一一次
+        // 关闭，之后 self 不再被使用。
+        unsafe { ff::avformat_close_input(&raw mut raw) };
+    }
+}
+
+/// `AVPacket` 的所有者。
+///
+/// # Invariants
+///
+/// `ptr` 来自 `av_packet_alloc`，由本对象独占，[`Drop`] 时用 `av_packet_free`
+/// 释放（同时释放它引用的 payload）。
+struct OwnedPacket {
+    ptr: NonNull<ff::AVPacket>,
+}
+
+impl OwnedPacket {
+    fn new() -> Option<Self> {
+        // SAFETY: av_packet_alloc 没有前置条件；返回空指针表示分配失败。
+        let raw = unsafe { ff::av_packet_alloc() };
+        // INVARIANT: 非空指针来自 av_packet_alloc，此后只由本对象持有。
+        NonNull::new(raw).map(|ptr| Self { ptr })
+    }
+
+    fn get(&self) -> &ff::AVPacket {
+        // SAFETY: 按类型不变量，`ptr` 指向本对象独占的有效 packet；引用借用 self。
+        unsafe { self.ptr.as_ref() }
+    }
+
+    fn unref(&mut self) {
+        // SAFETY: `ptr` 指向有效 packet；av_packet_unref 对空 packet 也是安全的。
+        unsafe { ff::av_packet_unref(self.ptr.as_ptr()) };
+    }
+}
+
+impl Drop for OwnedPacket {
+    fn drop(&mut self) {
+        let mut raw = self.ptr.as_ptr();
+        // SAFETY: 按类型不变量，raw 由本对象独占；这里是唯一一次释放。
+        unsafe { ff::av_packet_free(&raw mut raw) };
+    }
+}
+
+/// 本构建是否带有 OSV 解复用能力。
+#[must_use]
+pub fn available() -> bool {
+    true
+}
+
+/// OSV 解复用器。
+///
+/// packet 顺序与 `av_read_frame` / 容器顺序完全一致；同一实例由调用方串行读取。
+pub struct Demuxer {
+    // 字段顺序即析构顺序：先释放 packet，再关闭上下文，与参考实现一致。
+    packet: OwnedPacket,
+    format: InputContext,
+    info: DemuxInfo,
+    camera_slot_by_stream: Vec<Option<usize>>,
+    eof: bool,
+}
+
+// SAFETY: Demuxer 独占它的 AVFormatContext 与 AVPacket，二者不绑定创建线程；
+// 所有访问都经过 &mut self 或 &self 的只读字段，因此整体移交给另一个线程是安全的。
+unsafe impl Send for Demuxer {}
+
+impl core::fmt::Debug for Demuxer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Demuxer")
+            .field("info", &self.info)
+            .field("eof", &self.eof)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Demuxer {
+    /// 打开本地 OSV 文件并校验两路 HEVC。
+    ///
+    /// # Errors
+    ///
+    /// 路径为空返回 [`ErrorCode::InvalidArgument`]；URL、非 ISO BMFF 容器或不受支持
+    /// 的 hvcC / 颜色标签返回 [`ErrorCode::Unsupported`]；打开失败返回
+    /// [`ErrorCode::IoError`]；stream 结构不符合 OSV 约定返回
+    /// [`ErrorCode::InvalidFormat`]。
+    pub fn open(path: &str) -> Result<Self> {
+        if path.is_empty() {
+            return Err(error(ErrorCode::InvalidArgument, "OSV 路径不能为空"));
+        }
+        if path.contains("://") {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "OSV demux 第一版只允许本地文件路径",
+            ));
+        }
+        let c_path = CString::new(path)
+            .map_err(|_| error(ErrorCode::InvalidArgument, "OSV 路径不能包含 NUL 字符"))?;
+
+        let mut raw: *mut ff::AVFormatContext = ptr::null_mut();
+        // SAFETY: raw 是可写的出参；c_path 是以 NUL 结尾、在调用期间有效的字符串；
+        // fmt 与 options 传空表示自动探测、无选项。失败时 FFmpeg 释放并清空 *ps。
+        let result = unsafe {
+            ff::avformat_open_input(&raw mut raw, c_path.as_ptr(), ptr::null(), ptr::null_mut())
+        };
+        // INVARIANT: 非空的 raw 来自 avformat_open_input，从此由 InputContext 独占。
+        let format = NonNull::new(raw).map(|ptr| InputContext { ptr });
+        let format = match format {
+            Some(format) if result >= 0 => format,
+            _ => return Err(ffmpeg_status("打开 OSV", result)),
+        };
+
+        let Some(container_name) = format.format_name().filter(|name| is_iso_bmff_name(name))
+        else {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "OSV 必须是 ISO BMFF/MOV 家族容器",
+            ));
+        };
+        let stream_count = format.get().nb_streams;
+        if stream_count == 0 || i32::try_from(stream_count).is_err() {
+            return Err(error(ErrorCode::InvalidFormat, "OSV stream 数量为空或越界"));
+        }
+        let duration = format.get().duration;
+        let duration_microseconds =
+            (duration != ff::AV_NOPTS_VALUE && duration >= 0).then_some(duration);
+
+        let mut camera_streams: Vec<CameraStreamInfo> = Vec::with_capacity(2);
+        let mut opaque_streams = Vec::new();
+        for index in 0..stream_count as usize {
+            let stream = format
+                .stream(index)
+                .filter(|stream| codec_parameters(stream).is_some())
+                .ok_or_else(|| error(ErrorCode::InvalidFormat, "OSV 含空 AVStream/codecpar"))?;
+            let is_camera = codec_parameters(stream).is_some_and(|parameters| {
+                parameters.codec_type == ff::AVMEDIA_TYPE_VIDEO
+                    && parameters.codec_id == ff::AV_CODEC_ID_HEVC
+            });
+            if is_camera {
+                camera_streams.push(parse_camera_stream(stream, camera_streams.len() as u32)?);
+            } else {
+                opaque_streams.push(parse_opaque_stream(stream)?);
+            }
+        }
+        let Ok([first, second]) = <[CameraStreamInfo; 2]>::try_from(camera_streams) else {
+            return Err(error(
+                ErrorCode::InvalidFormat,
+                "OSV 必须恰有两路 HEVC Main10 camera stream",
+            ));
+        };
+        if first.width != second.width
+            || first.height != second.height
+            || !equal_time_base(first.time_base, second.time_base)
+            || !equal_time_base(first.r_frame_rate, second.r_frame_rate)
+            || !equal_time_base(first.average_frame_rate, second.average_frame_rate)
+            || first.pixel_range != second.pixel_range
+            || !equal_color_info(first.color, second.color)
+        {
+            return Err(error(
+                ErrorCode::InvalidFormat,
+                "两路 camera stream 的尺寸、时间、range 或色彩标签不一致",
+            ));
+        }
+
+        let mut camera_slot_by_stream = vec![None; stream_count as usize];
+        for (slot, camera) in [&first, &second].into_iter().enumerate() {
+            let entry = usize::try_from(camera.stream_index)
+                .ok()
+                .and_then(|index| camera_slot_by_stream.get_mut(index))
+                .ok_or_else(|| error(ErrorCode::InvalidFormat, "camera stream index 越界"))?;
+            *entry = Some(slot);
+        }
+
+        let packet = OwnedPacket::new()
+            .ok_or_else(|| error(ErrorCode::IoError, "无法分配 FFmpeg AVPacket"))?;
+        Ok(Self {
+            packet,
+            format,
+            info: DemuxInfo {
+                container_name,
+                duration_microseconds,
+                camera_streams: [first, second],
+                opaque_streams,
+            },
+            camera_slot_by_stream,
+            eof: false,
+        })
+    }
+
+    /// 容器描述。
+    #[must_use]
+    pub fn info(&self) -> &DemuxInfo {
+        &self.info
+    }
+
+    /// 读下一个 packet。成功且为 `None` 表示 EOF。
+    ///
+    /// # Errors
+    ///
+    /// 读取失败返回 [`ErrorCode::IoError`]；packet 结构、时长或 access unit 非法返回
+    /// [`ErrorCode::InvalidFormat`]；时间戳换算溢出返回 [`ErrorCode::OutOfBounds`]。
+    pub fn read_packet(&mut self) -> Result<Option<DemuxedPacket>> {
+        if self.eof {
+            return Ok(None);
+        }
+        self.packet.unref();
+        // SAFETY: 两个指针都由 self 独占且有效；packet 刚被 unref，可以接收新数据。
+        let result =
+            unsafe { ff::av_read_frame(self.format.ptr.as_ptr(), self.packet.ptr.as_ptr()) };
+        if result == ff::AVERROR_EOF {
+            self.eof = true;
+            return Ok(None);
+        }
+        if result < 0 {
+            return Err(ffmpeg_status("读取 OSV packet", result));
+        }
+        // 拷出全部内容后立即归还 payload 引用，成功与失败路径都一样。
+        let converted = self.convert_current_packet();
+        self.packet.unref();
+        converted.map(Some)
+    }
+
+    fn convert_current_packet(&self) -> Result<DemuxedPacket> {
+        let packet = self.packet.get();
+        let invalid = || error(ErrorCode::InvalidFormat, "OSV packet stream/size/data 非法");
+        let stream_index = usize::try_from(packet.stream_index).map_err(|_| invalid())?;
+        let slot = *self
+            .camera_slot_by_stream
+            .get(stream_index)
+            .ok_or_else(invalid)?;
+        let size = usize::try_from(packet.size).map_err(|_| invalid())?;
+        if size > MAXIMUM_PACKET_SIZE || (size != 0 && packet.data.is_null()) {
+            return Err(invalid());
+        }
+
+        let stream = self.format.stream(stream_index).ok_or_else(invalid)?;
+        let stream_time_base = time_base(stream.time_base)?;
+        let timing = packet_timing(packet, stream_time_base)?;
+        let side_data = copy_side_data(packet)?;
+        // SAFETY: av_read_frame 成功后 data 指向 size 个字节（size 为 0 时不读）；
+        // packet 在拷贝完成前不会被 unref。
+        let payload = unsafe { copy_bytes(packet.data, size, MAXIMUM_PACKET_SIZE, "OSV packet") }?;
+        let keyframe = packet.flags & ff::AV_PKT_FLAG_KEY as c_int != 0;
+
+        let Some(slot) = slot else {
+            return Ok(DemuxedPacket::Opaque(OpaquePacket {
+                stream_index: packet.stream_index,
+                original_timing: timing,
+                data: payload,
+                side_data,
+                keyframe,
+                corrupt: packet.flags & ff::AV_PKT_FLAG_CORRUPT as c_int != 0,
+                discard: packet.flags & ff::AV_PKT_FLAG_DISCARD as c_int != 0,
+            }));
+        };
+        let camera = self.info.camera_streams.get(slot).ok_or_else(invalid)?;
+        validate_access_unit(&payload, camera.parameter_sets.nal_length_size)?;
+        // 三个时间分属不同时钟：PTS 在 presentation 上，DTS 在 decode 上，
+        // duration 是 presentation 上的间隔。
+        let presentation_time = codec_time(
+            timing.presentation_ticks,
+            timing.time_base,
+            clocks::PRESENTATION,
+        )?;
+        let decode_time = codec_time(timing.decode_ticks, timing.time_base, clocks::DECODE)?;
+        let duration = codec_time(
+            Some(timing.duration_ticks),
+            timing.time_base,
+            clocks::PRESENTATION,
+        )?;
+
+        Ok(DemuxedPacket::Camera(CameraVideoPacket {
+            camera: camera.camera,
+            stream_index: packet.stream_index,
+            original_timing: timing,
+            side_data,
+            sample: VideoSample {
+                data: payload,
+                presentation_time,
+                decode_time,
+                duration,
+                keyframe,
+                parameter_sets: keyframe.then(|| camera.parameter_sets.clone()),
+                decoder_configuration_record: keyframe.then(|| camera.hvcc.clone()),
+            },
+        }))
+    }
+}

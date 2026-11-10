@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! BT.709 non-constant-luminance、video range 的 P010 ↔ `RGBA16Float` 转换。
+//!
+//! 参数块是 CPU 与 shader 的**唯一**来源（`pano_contracts::BT709_LIMITED_PARAMETERS`）。
+//!
+//! 本模块不执行 OETF/EOTF：矩阵作用于 BT.709 非线性 R'G'B' 信号值。逐行点积顺序固定为
+//! `fma(row.z, z, fma(row.y, y, row.x * x))`，以便 GPU 端用同样的 fma 顺序得到相同结果。
+//!
+//! ## 舍入模式
+//!
+//! C++ 在批处理期间把浮点环境固定为 `FE_TONEAREST`。Rust 的浮点语义本身就规定为就近
+//! 偶数且不受线程浮点环境影响，所以这里没有对应的作用域对象。
+//!
+//! ## 重叠检查
+//!
+//! C++ 显式检查输入与输出不重叠。这里输入是共享借用、输出是独占借用，借用规则已经保证
+//! 两者不重叠。
+
+pub use pano_contracts::{
+    BT709_LIMITED_PARAMETERS, Bt709LimitedParameters, ConstP010Image, ConstPlaneView, P010Image,
+    PlaneView, bt709_limited_parameters,
+};
+use pano_core::half::{decode_binary16, encode_binary16};
+use pano_core::{Error, ErrorCode, Status, domain};
+
+const CHANNELS: usize = 4;
+const BYTES_PER_RGBA_PIXEL: usize = CHANNELS * size_of::<u16>();
+const PARAMETERS: &Bt709LimitedParameters = &BT709_LIMITED_PARAMETERS;
+
+/// 固定的点积顺序，GPU 端使用同一顺序。
+fn dot3(row: &[f32; 4], first: f32, second: f32, third: f32) -> f32 {
+    row[2].mul_add(third, row[1].mul_add(second, row[0] * first))
+}
+
+/// NaN 的比较全为假，因此这个顺序把 NaN 归到 0。
+fn clamp_unit(value: f32) -> f32 {
+    if value.is_nan() || value <= 0.0 {
+        return 0.0;
+    }
+    if value >= 1.0 {
+        return 1.0;
+    }
+    value
+}
+
+fn quantize_code(value: f32, offset: f32, scale: f32, minimum: f32, maximum: f32) -> u32 {
+    let code = minimum.max(maximum.min(value.mul_add(scale, offset)));
+    (code + 0.5).floor() as u32
+}
+
+fn pack_p010(code: u32) -> u16 {
+    ((code & PARAMETERS.storage[1]) << PARAMETERS.storage[0]) as u16
+}
+
+fn unpack_p010(sample: u16) -> u32 {
+    u32::from(sample) >> PARAMETERS.storage[0]
+}
+
+fn dimension_error(what: &str) -> Error {
+    Error::new(domain::PLATFORM, ErrorCode::InvalidArgument, what)
+}
+
+/// 检查 `row_count` 行、每行 `bytes_per_row` 字节是否落在范围内。
+fn validate_plane_extent(
+    size_bytes: usize,
+    row_stride_bytes: usize,
+    bytes_per_row: usize,
+    row_count: usize,
+    what: &str,
+) -> Status {
+    if bytes_per_row == 0 || row_count == 0 {
+        return Err(dimension_error(what));
+    }
+    if row_stride_bytes < bytes_per_row || row_stride_bytes % size_of::<u16>() != 0 {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::InvalidArgument,
+            "row stride 小于一行的有效字节数或未按 16 位对齐",
+        )
+        .with("plane", what));
+    }
+    // 最后一行只需要 bytes_per_row，不必占满一个 stride。
+    let required = row_stride_bytes
+        .checked_mul(row_count - 1)
+        .and_then(|value| value.checked_add(bytes_per_row));
+    match required {
+        Some(required) if size_bytes >= required => Ok(()),
+        required => Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::OutOfBounds,
+            "plane 范围不足以容纳全部行",
+        )
+        .with("plane", what)
+        .with(
+            "requiredBytes",
+            required.map_or_else(|| "overflow".to_owned(), |value| value.to_string()),
+        )
+        .with("actualBytes", size_bytes)),
+    }
+}
+
+fn validate_dimensions(width: u32, height: u32) -> Status {
+    // 4:2:0 要求宽高均为非零偶数，否则 2×2 block 不完整。
+    if width == 0 || height == 0 {
+        return Err(dimension_error("宽高必须非零"));
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(dimension_error("P010 4:2:0 要求宽高均为偶数"));
+    }
+    Ok(())
+}
+
+fn validate_rgba(data_len: usize, width: u32, height: u32, row_stride_bytes: usize) -> Status {
+    validate_dimensions(width, height)?;
+    validate_plane_extent(
+        data_len * size_of::<u16>(),
+        row_stride_bytes,
+        width as usize * BYTES_PER_RGBA_PIXEL,
+        height as usize,
+        "rgba",
+    )
+}
+
+/// 只读 `RGBA16Float`：每像素四个 binary16 位型。允许行尾 padding。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConstRgba16FloatImage<'a> {
+    /// 位型数据。
+    pub data: &'a [u16],
+    /// 宽。
+    pub width: u32,
+    /// 高。
+    pub height: u32,
+    /// 行跨度（字节）。
+    pub row_stride_bytes: usize,
+}
+
+impl ConstRgba16FloatImage<'_> {
+    /// 校验尺寸与范围。
+    ///
+    /// # Errors
+    ///
+    /// 尺寸非法或行跨度不足返回 [`ErrorCode::InvalidArgument`]；范围不足返回
+    /// [`ErrorCode::OutOfBounds`]。
+    pub fn validate(&self) -> Status {
+        validate_rgba(
+            self.data.len(),
+            self.width,
+            self.height,
+            self.row_stride_bytes,
+        )
+    }
+}
+
+/// 可写 `RGBA16Float`。
+#[derive(Debug, Default)]
+pub struct Rgba16FloatImage<'a> {
+    /// 位型数据。
+    pub data: &'a mut [u16],
+    /// 宽。
+    pub width: u32,
+    /// 高。
+    pub height: u32,
+    /// 行跨度（字节）。
+    pub row_stride_bytes: usize,
+}
+
+impl Rgba16FloatImage<'_> {
+    /// 校验尺寸与范围。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`ConstRgba16FloatImage::validate`]。
+    pub fn validate(&self) -> Status {
+        validate_rgba(
+            self.data.len(),
+            self.width,
+            self.height,
+            self.row_stride_bytes,
+        )
+    }
+}
+
+fn require_even_stride(stride: usize) -> Status {
+    if stride % size_of::<u16>() != 0 {
+        return Err(dimension_error("plane 的行跨度未按 16 位对齐"));
+    }
+    Ok(())
+}
+
+/// P010 → `RGBA16Float`。
+///
+/// 1. 每个 u16 右移 6 位；Y clamp 到 [64,940]，Cb/Cr clamp 到 [64,960]；
+/// 2. Y = (code-64)/876，Cb/Cr = (code-512)/896；
+/// 3. 每个交错 `CbCr` 对直接复制给对应 2×2 luma block，不做额外插值；随后使用参数块中的
+///    BT.709 NCL 矩阵；
+/// 4. RGB 分别 clamp 到 [0,1]，alpha 固定为 1，按 IEEE RNE 写 binary16。
+///
+/// # Errors
+///
+/// 视图非法或尺寸不一致时返回错误。
+pub fn convert_p010_to_rgba16_float(
+    input: &ConstP010Image<'_>,
+    output: &mut Rgba16FloatImage<'_>,
+) -> Status {
+    input.validate()?;
+    output.validate()?;
+    require_even_stride(input.luma.row_stride_bytes)?;
+    require_even_stride(input.chroma.row_stride_bytes)?;
+    if input.width != output.width || input.height != output.height {
+        return Err(dimension_error("输入与输出尺寸必须相同"));
+    }
+
+    let luma_stride = input.luma.row_stride_bytes / 2;
+    let chroma_stride = input.chroma.row_stride_bytes / 2;
+    let output_stride = output.row_stride_bytes / 2;
+    let limits = PARAMETERS.code_limits;
+    let decode = PARAMETERS.decode_code;
+    for y in 0..input.height as usize {
+        let luma_row = &input.luma.data[y * luma_stride..];
+        let chroma_row = &input.chroma.data[(y / 2) * chroma_stride..];
+        let destination_row = &mut output.data[y * output_stride..];
+        for x in 0..input.width as usize {
+            let luma_code = unpack_p010(luma_row[x]).clamp(limits[0] as u32, limits[1] as u32);
+            // 每个交错 CbCr 对直接复制给 2×2 block，不做插值。
+            let chroma_index = (x / 2) * 2;
+            let cb_code =
+                unpack_p010(chroma_row[chroma_index]).clamp(limits[2] as u32, limits[3] as u32);
+            let cr_code =
+                unpack_p010(chroma_row[chroma_index + 1]).clamp(limits[2] as u32, limits[3] as u32);
+
+            let luma = (luma_code as f32 - decode[0]) * decode[1];
+            let cb = (cb_code as f32 - decode[2]) * decode[3];
+            let cr = (cr_code as f32 - decode[2]) * decode[3];
+
+            let pixel = &mut destination_row[x * CHANNELS..x * CHANNELS + CHANNELS];
+            pixel[0] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_r, luma, cb, cr)));
+            pixel[1] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_g, luma, cb, cr)));
+            pixel[2] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_b, luma, cb, cr)));
+            pixel[3] = encode_binary16(1.0);
+        }
+    }
+    Ok(())
+}
+
+/// `RGBA16Float` → P010。
+///
+/// 1. RGB half 精确提升到 float；NaN 与负数记 0，大于 1 记 1，alpha 忽略；
+/// 2. 每像素计算 BT.709 NCL 的 Y/Cb/Cr；Y 独立量化，Cb/Cr 在每个 2×2 block 内对**未量化
+///    值**按 `((c00+c01)+(c10+c11)) * 0.25` 求平均后再量化；
+/// 3. code clamp 到 legal range，按 `floor(code+0.5)` 的正数 half-up 量化；
+/// 4. 10-bit code 左移 6 位写入，低 6 位始终清零。
+///
+/// # Errors
+///
+/// 视图非法或尺寸不一致时返回错误。
+pub fn convert_rgba16_float_to_p010(
+    input: &ConstRgba16FloatImage<'_>,
+    output: &mut P010Image<'_>,
+) -> Status {
+    input.validate()?;
+    output.validate()?;
+    require_even_stride(output.luma.row_stride_bytes)?;
+    require_even_stride(output.chroma.row_stride_bytes)?;
+    if input.width != output.width || input.height != output.height {
+        return Err(dimension_error("输入与输出尺寸必须相同"));
+    }
+
+    let input_stride = input.row_stride_bytes / 2;
+    let luma_stride = output.luma.row_stride_bytes / 2;
+    let chroma_stride = output.chroma.row_stride_bytes / 2;
+    let encode = PARAMETERS.encode_code;
+    let limits = PARAMETERS.code_limits;
+    let rgb_at = |x: usize, y: usize| {
+        let pixel = &input.data[y * input_stride + x * CHANNELS..];
+        // alpha 被忽略。
+        [
+            clamp_unit(decode_binary16(pixel[0])),
+            clamp_unit(decode_binary16(pixel[1])),
+            clamp_unit(decode_binary16(pixel[2])),
+        ]
+    };
+
+    for block_y in (0..output.height as usize).step_by(2) {
+        for block_x in (0..output.width as usize).step_by(2) {
+            let mut cb_sum = [0.0f32; 4];
+            let mut cr_sum = [0.0f32; 4];
+            let mut corner = 0;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let [r, g, b] = rgb_at(block_x + dx, block_y + dy);
+                    // Y 独立量化。
+                    let luma = dot3(&PARAMETERS.rgb_to_y, r, g, b);
+                    output.luma.data[(block_y + dy) * luma_stride + block_x + dx] = pack_p010(
+                        quantize_code(luma, encode[0], encode[1], limits[0], limits[1]),
+                    );
+                    // Cb/Cr 先收集未量化值，整块平均后再量化。
+                    cb_sum[corner] = dot3(&PARAMETERS.rgb_to_cb, r, g, b);
+                    cr_sum[corner] = dot3(&PARAMETERS.rgb_to_cr, r, g, b);
+                    corner += 1;
+                }
+            }
+            // 求和顺序固定为 ((c00+c01)+(c10+c11))*0.25，换顺序会改变最低位。
+            let cb = ((cb_sum[0] + cb_sum[1]) + (cb_sum[2] + cb_sum[3])) * 0.25;
+            let cr = ((cr_sum[0] + cr_sum[1]) + (cr_sum[2] + cr_sum[3])) * 0.25;
+            let chroma_row = (block_y / 2) * chroma_stride;
+            output.chroma.data[chroma_row + block_x] = pack_p010(quantize_code(
+                cb, encode[2], encode[3], limits[2], limits[3],
+            ));
+            output.chroma.data[chroma_row + block_x + 1] = pack_p010(quantize_code(
+                cr, encode[2], encode[3], limits[2], limits[3],
+            ));
+        }
+    }
+    Ok(())
+}

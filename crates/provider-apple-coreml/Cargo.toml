@@ -1,0 +1,18 @@
+[package]
+name = "pano-provider-apple-coreml"
+description = "Core ML 上的模型执行：资源指纹校验、解码装包、张量契约校验与同步预测"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pano-core = { path = "../core" }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+pano-objc = { path = "../objc" }
+pano-sys-apple = { path = "../sys-apple", features = ["coreml"] }
+
+[lints]
+workspace = true

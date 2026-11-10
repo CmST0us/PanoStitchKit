@@ -1,0 +1,24 @@
+[package]
+name = "pano-recipe-highprecision"
+description = "studio1211 HighPrecision 配方：高精度双鱼眼全景拼接的数值复刻与推理适配"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+metal = []
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-runtime = { path = "../runtime" }
+pano-provider-host = { path = "../provider-host" }
+pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
+pano-camera-dji = { path = "../camera-dji" }
+pano-provider-metal = { path = "../provider-metal" }
+
+[lints]
+workspace = true

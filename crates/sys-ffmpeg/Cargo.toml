@@ -1,0 +1,20 @@
+[package]
+name = "pano-sys-ffmpeg"
+description = "bindgen 生成的 FFmpeg libavformat/libavcodec/libavutil 绑定（仅 OSV 解复用与 MP4 封装实际使用的部分）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[features]
+default = ["ffmpeg"]
+# 关闭时本 crate 为空、不探测也不链接 FFmpeg；容器 crate 随之编译"不可用"实现。
+ffmpeg = []
+
+[build-dependencies]
+bindgen = { workspace = true }
+
+[lints]
+workspace = true

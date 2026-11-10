@@ -1,0 +1,25 @@
+[package]
+name = "pano-provider-gles"
+description = "OpenGL ES 3.1 provider：无头 EGL 上下文、GLES 资源域、DMA-BUF 导入、原生 fence 与 kernel 包"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# EGL、GLES 与 GBM 全部在运行时打开（见 pano-sys-gles），所以本 crate 在所有平台上都能
+# 编译；没有 GPU 栈的机器上 `GlesContext::initialize` 如实返回 unsupported。
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+pano-interop-dmabuf = { path = "../interop-dmabuf" }
+pano-interop-negotiator = { path = "../interop-negotiator" }
+pano-sys-gles = { path = "../sys-gles" }
+
+# 原生 fence 的 sync_file fd 用 poll 查询。
+[target.'cfg(unix)'.dependencies]
+pano-sys-libc = { path = "../sys-libc" }
+
+[lints]
+workspace = true
