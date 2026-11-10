@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
+[package]
+name = "pano-workbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "pano-workbench"
+
+[[bin]]
+name = "pano-workbench"
+path = "src/main.rs"
+
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-platform = { path = "../platform" }
+pano-runtime = { path = "../runtime" }
+pano-camera-dji = { path = "../camera-dji" }
+pano-container-osv = { path = "../container-osv" }
+pano-assembly = { path = "../assembly" }
+pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-recipe-highprecision = { path = "../recipe-highprecision" }
+pano-recipe-traditional = { path = "../recipe-traditional" }
+pano-container-mp4 = { path = "../container-mp4" }
+pano-video = { path = "../video" }
+pano-provider-metal = { path = "../provider-metal" }
+
+slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "renderer-femtovg", "backend-winit"] }
+rfd = "0.18.0"
+
+[build-dependencies]
+slint-build = "1.18.1"
+
+[lints]
+workspace = true

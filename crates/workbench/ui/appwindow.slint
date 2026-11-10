@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+import { Button, Slider, LineEdit, CheckBox, ComboBox, ScrollView, GroupBox } from "std-widgets.slint";
+
+export struct MetadataInfo {
+    product_name: string,
+    dimensions: string,
+    frame_rate: string,
+    duration: string,
+    imu_count: string,
+    calib_status: string,
+    color_space: string,
+    bit_depth: string,
+}
+
+export struct ExportProgress {
+    is_exporting: bool,
+    progress_ratio: float,
+    current_frame: int,
+    total_frames: int,
+    fps: float,
+    status_text: string,
+}
+
+export component AppWindow inherits Window {
+    title: "PanoStitchKit - 全景视频拼接工作台";
+    min_width: 1200px;
+    min_height: 800px;
+    preferred_width: 1360px;
+    preferred_height: 880px;
+    background: #1e1e24;
+    default_font_family: "PingFang SC, Hiragino Sans GB, Microsoft YaHei, sans-serif";
+
+    // 属性暴露给 Rust 逻辑层
+    in-out property <string> input_path: "";
+    in-out property <string> output_path: "";
+    in-out property <string> resource_path: "resources/dji-studio/1.2.11-build28782";
+    in-out property <MetadataInfo> metadata: {
+        product_name: "未载入素材",
+        dimensions: "--",
+        frame_rate: "--",
+        duration: "--",
+        imu_count: "--",
+        calib_status: "--",
+        color_space: "--",
+        bit_depth: "--",
+    };
+
+    in-out property <int> selected_recipe_index: 0; // 0: Studio1211, 1: HighPrecision, 2: Traditional
+    in-out property <bool> opt_color_adjust: true;
+    in-out property <bool> opt_global_rotation: true;
+    in-out property <bool> opt_ai_flow: true;
+    in-out property <int> opt_seam_width: 0;
+    in-out property <int> output_resolution_index: 0; // 0: 7680x3840, 1: 3840x1920
+    in-out property <int> target_bitrate_mbps: 60;
+    in-out property <int> max_frames: 0;
+    in-out property <bool> opt_overwrite: true;
+
+    // 交互预览状态
+    in-out property <image> preview_image;
+    in-out property <int> preview_mode: 0; // 0: 等距柱状全景展开, 1: 双鱼眼对比, 2: 重叠接缝带
+    in-out property <float> panorama_yaw: 0.0; // -180.0 ~ 180.0
+    in-out property <int> preview_frame_index: 0;
+    in-out property <int> preview_max_frame: 100;
+    in-out property <bool> is_preview_loading: false;
+
+    // 导出状态
+    in-out property <ExportProgress> export_state: {
+        is_exporting: false,
+        progress_ratio: 0.0,
+        current_frame: 0,
+        total_frames: 0,
+        fps: 0.0,
+        status_text: "就绪",
+    };
+
+    // 回调给 Rust
+    callback browse_input_file();
+    callback browse_output_file();
+    callback browse_resource_dir();
+    callback trigger_load_metadata();
+    callback request_render_preview(int, float, int); // frame_index, yaw, mode
+    callback start_export();
+    callback cancel_export();
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // 顶部工具栏：素材加载与路径栏
+        Rectangle {
+            background: #282830;
+            border-radius: 8px;
+            height: 56px;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                alignment: center;
+                spacing: 12px;
+
+                Text {
+                    text: "素材路径:";
+                    color: #d0d0d8;
+                    vertical-alignment: center;
+                    font-size: 13px;
+                }
+
+                LineEdit {
+                    text: root.input_path;
+                    placeholder_text: "请选择或拖入 .OSV 全景视频文件...";
+                    horizontal-stretch: 1;
+                    read-only: true;
+                }
+
+                Button {
+                    text: "浏览 OSV...";
+                    primary: true;
+                    clicked => { root.browse_input_file(); }
+                }
+
+                Rectangle { width: 1px; background: #3d3d4a; height: 28px; }
+
+                Text {
+                    text: "输出路径:";
+                    color: #d0d0d8;
+                    vertical-alignment: center;
+                    font-size: 13px;
+                }
+
+                LineEdit {
+                    text: root.output_path;
+                    placeholder_text: "输出 .mp4 文件路径...";
+                    horizontal-stretch: 1;
+                    read-only: true;
+                }
+
+                Button {
+                    text: "设置导出目标...";
+                    clicked => { root.browse_output_file(); }
+                }
+            }
+        }
+
+        // 中间主区域：左侧参数调优与元数据，右侧全景视口交互与检视
+        HorizontalLayout {
+            spacing: 12px;
+            horizontal-stretch: 1;
+
+            // 左侧面板：精细化拼接参数与元数据
+            Rectangle {
+                width: 380px;
+                background: #25252e;
+                border-radius: 8px;
+
+                ScrollView {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 14px;
+
+                        // 1. 素材硬件与元数据
+                        GroupBox {
+                            title: "素材元数据与传感器";
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                padding-top: 4px;
+
+                                HorizontalLayout {
+                                    Text { text: "相机型号:"; color: #9090a0; font-size: 12px; width: 80px; }
+                                    Text { text: root.metadata.product_name; color: #4fa3ff; font-weight: 600; font-size: 12px; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "双眼分辨率:"; color: #9090a0; font-size: 12px; width: 80px; }
+                                    Text { text: root.metadata.dimensions; color: #f0f0f4; font-size: 12px; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "帧率 / 色彩:"; color: #9090a0; font-size: 12px; width: 80px; }
+                                    Text { text: root.metadata.frame_rate + " / " + root.metadata.color_space; color: #f0f0f4; font-size: 12px; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "IMU 帧数:"; color: #9090a0; font-size: 12px; width: 80px; }
+                                    Text { text: root.metadata.imu_count; color: #4cd964; font-size: 12px; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "出厂标定:"; color: #9090a0; font-size: 12px; width: 80px; }
+                                    Text { text: root.metadata.calib_status; color: #f0f0f4; font-size: 12px; }
+                                }
+                            }
+                        }
+
+                        // 2. 配方与算法参数微调
+                        GroupBox {
+                            title: "算法配方与参数调优";
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                padding-top: 6px;
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: "拼接配方模式:"; color: #c0c0cc; font-size: 12px; }
+                                    ComboBox {
+                                        model: ["Studio 1211 (标准基准配方)", "HighPrecision (Core ML 神经网络)", "Traditional (传统光流)"];
+                                        current-value: "Studio 1211 (标准基准配方)";
+                                        selected(val) => {
+                                            if (val == "Studio 1211 (标准基准配方)") { root.selected_recipe_index = 0; }
+                                            else if (val == "HighPrecision (Core ML 神经网络)") { root.selected_recipe_index = 1; }
+                                            else { root.selected_recipe_index = 2; }
+                                        }
+                                    }
+                                }
+
+                                CheckBox {
+                                    text: "逐列光度与颜色补偿 (Color Adjust)";
+                                    checked: root.opt_color_adjust;
+                                    toggled => { root.opt_color_adjust = !root.opt_color_adjust; }
+                                }
+
+                                CheckBox {
+                                    text: "增稳与全局水平旋转 (Global Rotation)";
+                                    checked: root.opt_global_rotation;
+                                    toggled => { root.opt_global_rotation = !root.opt_global_rotation; }
+                                }
+
+                                CheckBox {
+                                    text: "启用内部 AI 光流推断 (PISFlowAi)";
+                                    checked: root.opt_ai_flow;
+                                    toggled => { root.opt_ai_flow = !root.opt_ai_flow; }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: "AI 重叠缝合带宽度 (Seam Width):"; color: #c0c0cc; font-size: 12px; }
+                                    ComboBox {
+                                        model: ["沿用源分辨率 (默认)", "960 像素", "1920 像素", "3840 像素"];
+                                        current-value: "沿用源分辨率 (默认)";
+                                        selected(val) => {
+                                            if (val == "960 像素") { root.opt_seam_width = 960; }
+                                            else if (val == "1920 像素") { root.opt_seam_width = 1920; }
+                                            else if (val == "3840 像素") { root.opt_seam_width = 3840; }
+                                            else { root.opt_seam_width = 0; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. 编码与导出设置
+                        GroupBox {
+                            title: "输出编码与规格";
+
+                            VerticalLayout {
+                                spacing: 10px;
+                                padding-top: 6px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "分辨率:"; color: #c0c0cc; font-size: 12px; vertical-alignment: center; }
+                                    ComboBox {
+                                        model: ["8K 全景 (7680×3840)", "4K 全景 (3840×1920)"];
+                                        current-value: "8K 全景 (7680×3840)";
+                                        selected(val) => {
+                                            if (val == "4K 全景 (3840×1920)") { root.output_resolution_index = 1; }
+                                            else { root.output_resolution_index = 0; }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "目标码率:"; color: #c0c0cc; font-size: 12px; vertical-alignment: center; }
+                                    Slider {
+                                        minimum: 20;
+                                        maximum: 160;
+                                        value: root.target_bitrate_mbps;
+                                        changed(v) => { root.target_bitrate_mbps = round(v); }
+                                    }
+                                    Text { text: root.target_bitrate_mbps + " Mbps"; color: #4fa3ff; font-size: 12px; width: 60px; vertical-alignment: center; }
+                                }
+
+                                CheckBox {
+                                    text: "覆盖已存在的目标文件";
+                                    checked: root.opt_overwrite;
+                                    toggled => { root.opt_overwrite = !root.opt_overwrite; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 右侧面板：全景交互式检视区
+            Rectangle {
+                background: #18181c;
+                border-radius: 8px;
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+
+                    // 检视顶栏控制
+                    HorizontalLayout {
+                        spacing: 12px;
+                        height: 36px;
+
+                        Text {
+                            text: "检视模式:";
+                            color: #d0d0d8;
+                            vertical-alignment: center;
+                            font-size: 13px;
+                        }
+
+                        ComboBox {
+                            model: ["全景等距柱状展开 (Equirectangular)", "双目原画面对比 (Dual Fisheye)", "拼接带光流检视 (Seam Blend)"];
+                            current-value: "全景等距柱状展开 (Equirectangular)";
+                            selected(val) => {
+                                if (val == "双目原画面对比 (Dual Fisheye)") {
+                                    root.preview_mode = 1;
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 1);
+                                } else if (val == "拼接带光流检视 (Seam Blend)") {
+                                    root.preview_mode = 2;
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 2);
+                                } else {
+                                    root.preview_mode = 0;
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 0);
+                                }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        Button {
+                            text: "刷新检视帧";
+                            clicked => {
+                                root.request_render_preview(root.preview_frame_index, root.panorama_yaw, root.preview_mode);
+                            }
+                        }
+                    }
+
+                    // 画面呈现视口
+                    Rectangle {
+                        background: #0f0f12;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2e2e38;
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        Image {
+                            source: root.preview_image;
+                            width: 100%;
+                            height: 100%;
+                            image-fit: contain;
+                        }
+
+                        if (root.input_path == ""): Text {
+                            text: "请从左上方导入 .OSV 视频素材开始拼接检视";
+                            color: #606070;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if (root.is_preview_loading): Rectangle {
+                            background: #000000aa;
+                            Text {
+                                text: "正在渲染检视帧...";
+                                color: #ffffff;
+                                font-size: 15px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // 全景视口交互控制器（水平航向角拖动平移）
+                    HorizontalLayout {
+                        spacing: 12px;
+                        height: 32px;
+                        alignment: center;
+
+                        Text {
+                            text: "全景平移 (Yaw):";
+                            color: #a0a0b0;
+                            vertical-alignment: center;
+                            font-size: 12px;
+                        }
+
+                        Slider {
+                            minimum: -180.0;
+                            maximum: 180.0;
+                            value: root.panorama_yaw;
+                            horizontal-stretch: 1;
+                            changed(v) => {
+                                root.panorama_yaw = v;
+                                root.request_render_preview(root.preview_frame_index, v, root.preview_mode);
+                            }
+                        }
+
+                        Text {
+                            text: round(root.panorama_yaw) + "°";
+                            color: #f0f0f4;
+                            vertical-alignment: center;
+                            font-size: 12px;
+                            width: 45px;
+                        }
+
+                        Button {
+                            text: "归零";
+                            clicked => {
+                                root.panorama_yaw = 0.0;
+                                root.request_render_preview(root.preview_frame_index, 0.0, root.preview_mode);
+                            }
+                        }
+                    }
+
+                    // 帧选滑块
+                    HorizontalLayout {
+                        spacing: 12px;
+                        height: 32px;
+                        alignment: center;
+
+                        Text {
+                            text: "定位预览帧:";
+                            color: #a0a0b0;
+                            vertical-alignment: center;
+                            font-size: 12px;
+                        }
+
+                        Slider {
+                            minimum: 0;
+                            maximum: root.preview_max_frame;
+                            value: root.preview_frame_index;
+                            horizontal-stretch: 1;
+                            changed(v) => {
+                                root.preview_frame_index = round(v);
+                                root.request_render_preview(round(v), root.panorama_yaw, root.preview_mode);
+                            }
+                        }
+
+                        Text {
+                            text: "帧 #" + root.preview_frame_index;
+                            color: #4fa3ff;
+                            vertical-alignment: center;
+                            font-size: 12px;
+                            width: 60px;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部导出控制与进度状态条
+        Rectangle {
+            background: #282830;
+            border-radius: 8px;
+            height: 64px;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                alignment: center;
+                spacing: 16px;
+
+                // 状态指示
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    width: 280px;
+
+                    Text {
+                        text: root.export_state.status_text;
+                        color: #f0f0f8;
+                        font-size: 13px;
+                        font-weight: 500;
+                    }
+
+                    if (root.export_state.is_exporting): Text {
+                        text: "进度: " + root.export_state.current_frame + " / " + root.export_state.total_frames + " 帧 (" + round(root.export_state.fps * 10.0) / 10.0 + " FPS)";
+                        color: #a0a0b0;
+                        font-size: 11px;
+                    }
+                }
+
+                // 进度条槽
+                Rectangle {
+                    background: #18181e;
+                    border-radius: 4px;
+                    height: 12px;
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * max(0.0, min(1.0, root.export_state.progress_ratio));
+                        height: parent.height;
+                        background: #007aff;
+                        border-radius: 4px;
+                    }
+                }
+
+                Text {
+                    text: round(root.export_state.progress_ratio * 100.0) + "%";
+                    color: #d0d0e0;
+                    font-size: 13px;
+                    font-weight: 600;
+                    width: 45px;
+                    vertical-alignment: center;
+                }
+
+                if (!root.export_state.is_exporting): Button {
+                    text: "开始导出全景视频";
+                    primary: true;
+                    enabled: root.input_path != "" && root.output_path != "";
+                    clicked => { root.start_export(); }
+                }
+
+                if (root.export_state.is_exporting): Button {
+                    text: "取消导出";
+                    clicked => { root.cancel_export(); }
+                }
+            }
+        }
+    }
+}

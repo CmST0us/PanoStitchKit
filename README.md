@@ -29,6 +29,7 @@ PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust �
 | `pano_recipe_highprecision` | `pano-recipe-highprecision` | `crates/recipe-highprecision` |
 | `pano_assembly` | `pano-assembly` | `crates/assembly` |
 | `apps/cli` | `pano-cli`（二进制 `pano-export`、`pano-inspect`） | `crates/cli` |
+| 工作台 GUI | `pano-workbench`（基于 Slint 的单素材精细化全景拼接工作台） | `crates/workbench` |
 | 原生库绑定 | `pano-sys-*` | `crates/sys-*` |
 
 C++ 中按平台分开的 `_gles`、`_metal` target 合并为同一 crate 的 cargo feature（`gles`、`metal`）。
@@ -89,7 +90,13 @@ C++ 中按平台分开的 `_gles`、`_metal` target 合并为同一 crate 的 ca
 ## 5. 构建
 
 ```sh
+# 编译并构建整个工作区
 cargo build --release
+
+# 运行 Slint 全景素材拼接工作台
+cargo run --release -p pano-workbench
+
+# 代码静态分析与格式检查
 cargo clippy --all-targets
 cargo fmt --check
 ```
