@@ -38,7 +38,7 @@ pub use studio1211_bindings::{
 };
 pub use studio1211_geometry::{
     Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry,
-    make_oq101_frame_attitudes, make_oq101_geometry_sources,
+    make_oq101_frame_attitudes, make_oq101_geometry_sources, to_recipe_lens,
 };
 pub use traditional::{
     K_TRADITIONAL_FLOW_STAGE, K_TRADITIONAL_HOST_FLOW, TraditionalAttachment,

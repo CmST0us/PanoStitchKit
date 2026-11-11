@@ -21,17 +21,25 @@ pano-camera-dji = { path = "../camera-dji" }
 pano-container-osv = { path = "../container-osv" }
 pano-assembly = { path = "../assembly" }
 pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-provider-host = { path = "../provider-host" }
 pano-recipe-highprecision = { path = "../recipe-highprecision" }
 pano-recipe-traditional = { path = "../recipe-traditional" }
 pano-container-mp4 = { path = "../container-mp4" }
 pano-video = { path = "../video" }
 pano-provider-metal = { path = "../provider-metal" }
+pano-provider-apple-video = { path = "../provider-apple-video" }
 
 slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "renderer-femtovg", "backend-winit"] }
 rfd = "0.18.0"
+rayon = "1.10"
 
 [build-dependencies]
 slint-build = "1.18.1"
+
+# 仅供 examples/snapshot.rs 离屏渲染界面截图使用，不进入发布二进制。
+[dev-dependencies]
+slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-systemfonts", "software-renderer-path"] }
+png = "0.18"
 
 [lints]
 workspace = true

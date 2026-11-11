@@ -33,7 +33,11 @@ fn missing_error(message: impl Into<String>) -> Error {
     Error::new(domain::RUNTIME, ErrorCode::InvalidFormat, message)
 }
 
-fn to_recipe_lens(lens: &FactoryLensCalibration) -> LensCalibration {
+/// 把相机插件解出的出厂标定搬成配方层的镜头标定（逐字段，不做任何近似）。
+///
+/// 组合层与工作台预览共用这一份转换，避免两处各写一遍导致几何漂移。
+#[must_use]
+pub fn to_recipe_lens(lens: &FactoryLensCalibration) -> LensCalibration {
     LensCalibration {
         fx: lens.fx,
         fy: lens.fy,

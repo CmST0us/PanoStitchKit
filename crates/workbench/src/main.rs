@@ -19,12 +19,14 @@
 //! 传感器与相机元数据检视、全景交互式检视与全景视频导出功能。
 
 mod export_task;
+mod extractor;
+mod player;
 mod preview;
 
 use export_task::{ExportTaskConfig, ExportTaskHandle, start_export_task};
 use pano_camera_dji::VideoMetadata;
 use pano_core::{Error, ErrorCode, Result, domain};
-use preview::{PreviewEngine, PreviewMode};
+use preview::{PreviewEngine, PreviewMode, PreviewRenderOptions};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +50,6 @@ struct WorkbenchState {
     input_path: Option<PathBuf>,
     output_path: Option<PathBuf>,
     metadata: Option<VideoMetadata>,
-    preview_engine: PreviewEngine,
     active_export: Option<ExportTaskHandle>,
 }
 
@@ -65,14 +66,25 @@ fn main() -> Result<()> {
         input_path: None,
         output_path: None,
         metadata: None,
-        preview_engine: PreviewEngine::new(960, 480),
         active_export: None,
     }));
 
+    let preview_engine = Arc::new(Mutex::new(PreviewEngine::new(960, 480)));
+    let player = Arc::new(player::start_playback_engine(
+        app.as_weak(),
+        Arc::clone(&preview_engine),
+    ));
+
     // 默认提供一幅空初始预览
     {
-        let engine = PreviewEngine::new(960, 480);
-        let init_img = engine.render_preview(None, 0.0, PreviewMode::Equirectangular, 0);
+        let mut engine = PreviewEngine::new(960, 480);
+        let init_img = engine.render_preview(
+            None,
+            0.0,
+            PreviewMode::Equirectangular,
+            0,
+            PreviewRenderOptions::default(),
+        );
         app.set_preview_image(init_img);
     }
 
@@ -80,6 +92,9 @@ fn main() -> Result<()> {
     {
         let app_weak = app.as_weak();
         let state_clone = Arc::clone(&state);
+        let preview_engine_clone = Arc::clone(&preview_engine);
+        let player_clone = Arc::clone(&player);
+
         app.on_browse_input_file(move || {
             let file = rfd::FileDialog::new()
                 .set_title("选择 DJI 全景素材 (.OSV)")
@@ -90,21 +105,31 @@ fn main() -> Result<()> {
             let path_str = path.to_string_lossy().to_string();
 
             let meta_res = {
-                let guard = match state_clone.lock() {
+                let guard = match preview_engine_clone.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                guard.preview_engine.load_metadata(&path)
+                guard.load_metadata(&path)
             };
 
             let Some(ui) = app_weak.upgrade() else { return };
             ui.set_input_path(path_str.clone().into());
+            let in_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path_str);
+            ui.set_input_name(in_name.into());
 
             // 自动推导默认输出路径
             let mut default_out = path.clone();
             default_out.set_extension("stitched.mp4");
             let out_str = default_out.to_string_lossy().to_string();
             ui.set_output_path(out_str.clone().into());
+            let out_name = default_out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&out_str);
+            ui.set_output_name(out_name.into());
 
             match meta_res {
                 Ok(meta) => {
@@ -144,18 +169,13 @@ fn main() -> Result<()> {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    guard.input_path = Some(path);
+                    guard.input_path = Some(path.clone());
                     guard.output_path = Some(default_out);
-                    guard.metadata = Some(meta);
+                    guard.metadata = Some(meta.clone());
+                    drop(guard);
 
-                    // 触发首帧预览渲染
-                    let initial_img = guard.preview_engine.render_preview(
-                        guard.metadata.as_ref(),
-                        0.0,
-                        PreviewMode::Equirectangular,
-                        0,
-                    );
-                    ui.set_preview_image(initial_img);
+                    // 通知播放器装载该素材源并即时就绪
+                    player_clone.load_source(path, meta);
                 }
                 Err(e) => {
                     ui.set_metadata(MetadataInfo {
@@ -188,6 +208,8 @@ fn main() -> Result<()> {
 
             if let Some(ui) = app_weak.upgrade() {
                 ui.set_output_path(path_str.into());
+                let out_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                ui.set_output_name(out_name.into());
             }
 
             let mut guard = match state_clone.lock() {
@@ -214,25 +236,96 @@ fn main() -> Result<()> {
         });
     }
 
-    // 4. 请求渲染视口预览
+    // 4. 实时播放控制
     {
-        let app_weak = app.as_weak();
+        let player_clone = Arc::clone(&player);
+        app.on_toggle_playback(move || {
+            player_clone.toggle();
+        });
+    }
+
+    // 5. 关键帧跳转定位
+    {
+        let player_clone = Arc::clone(&player);
+        app.on_seek_frame(move |frame| {
+            player_clone.seek(frame.max(0) as usize);
+        });
+    }
+
+    // 6. 请求渲染视口预览 (平移视角 Yaw 或检视模式)
+    {
+        let player_clone = Arc::clone(&player);
+        let preview_engine_clone = Arc::clone(&preview_engine);
         let state_clone = Arc::clone(&state);
+        let app_weak = app.as_weak();
+
         app.on_request_render_preview(move |frame_idx, yaw, mode_idx| {
-            let guard = match state_clone.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
+            player_clone.set_yaw(yaw);
+            player_clone.set_mode(mode_idx);
+
+            // 若当前未播放，立即触发视口重绘以获得平滑即时拖动响应
+            if !player_clone.is_playing() {
+                let Some(ui) = app_weak.upgrade() else { return };
+                let options = PreviewRenderOptions {
+                    high_precision: ui.get_opt_high_precision(),
+                    horizon_correct: ui.get_opt_horizon_correct(),
+                    stabilize: ui.get_opt_stabilize(),
+                    achromatization: ui.get_opt_achromatization(),
+                };
+                let mut guard = match preview_engine_clone.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let st = match state_clone.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let mode = PreviewMode::from_index(mode_idx);
+                let img = guard.render_preview(
+                    st.metadata.as_ref(),
+                    yaw,
+                    mode,
+                    frame_idx.max(0) as usize,
+                    options,
+                );
+                ui.set_preview_image(img);
+            }
+        });
+    }
+
+    // 7. 左边栏拼接管线选项实时联动
+    {
+        let player_clone = Arc::clone(&player);
+        let preview_engine_clone = Arc::clone(&preview_engine);
+        let state_clone = Arc::clone(&state);
+        let app_weak = app.as_weak();
+
+        app.on_update_pipeline_options(move || {
+            let Some(ui) = app_weak.upgrade() else { return };
+            let options = PreviewRenderOptions {
+                high_precision: ui.get_opt_high_precision(),
+                horizon_correct: ui.get_opt_horizon_correct(),
+                stabilize: ui.get_opt_stabilize(),
+                achromatization: ui.get_opt_achromatization(),
             };
 
-            let mode = PreviewMode::from_index(mode_idx);
-            let img = guard.preview_engine.render_preview(
-                guard.metadata.as_ref(),
-                yaw,
-                mode,
-                frame_idx.max(0) as usize,
-            );
+            // 同步给后台实时播放调度器
+            player_clone.set_options(options);
 
-            if let Some(ui) = app_weak.upgrade() {
+            // 若当前未处于播放中，立即重新计算并刷新当前视口静止画面
+            if !player_clone.is_playing() {
+                let mut guard = match preview_engine_clone.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let st = match state_clone.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let yaw = ui.get_panorama_yaw();
+                let mode = PreviewMode::from_index(ui.get_preview_mode());
+                let frame_idx = ui.get_preview_frame_index().max(0) as usize;
+                let img = guard.render_preview(st.metadata.as_ref(), yaw, mode, frame_idx, options);
                 ui.set_preview_image(img);
             }
         });
@@ -265,10 +358,10 @@ fn main() -> Result<()> {
                 output_path: out_path,
                 resource_root: res_path,
                 recipe_index: ui.get_selected_recipe_index(),
-                color_adjust: ui.get_opt_color_adjust(),
-                global_rotation: ui.get_opt_global_rotation(),
-                ai_flow: ui.get_opt_ai_flow(),
-                seam_width: ui.get_opt_seam_width() as usize,
+                high_precision: ui.get_opt_high_precision(),
+                horizon_correct: ui.get_opt_horizon_correct(),
+                stabilize: ui.get_opt_stabilize(),
+                achromatization: ui.get_opt_achromatization(),
                 output_width: out_w,
                 output_height: out_h,
                 bitrate: (ui.get_target_bitrate_mbps() as u32).saturating_mul(1_000_000),
