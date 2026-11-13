@@ -65,6 +65,8 @@ export component AppWindow inherits Window {
     in-out property <float> panorama_yaw: 0.0; // -180.0 ~ 180.0
     in-out property <float> panorama_pitch: 0.0; // -90.0 ~ 90.0
     in-out property <float> panorama_fov: 90.0; // 透视垂直视场角，20.0 ~ 140.0，滚轮缩放
+    in-out property <bool> undistort_slave: false; // 单目去畸变选副目(Slave)，false=主目(Master)
+    in-out property <bool> player_undistort: true; // 播放器去畸变：true=矩形透视(校正)，false=鱼眼(畸变)
     property <length> drag-last-x: 0px;
     property <length> drag-last-y: 0px;
     in-out property <int> preview_frame_index: 0;
@@ -646,6 +648,45 @@ export component AppWindow inherits Window {
                                         root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 2);
                                     }
                                 }
+                                TabButton {
+                                    text: "单目去畸变";
+                                    active: root.preview_mode == 4;
+                                    clicked => {
+                                        root.preview_mode = 4;
+                                        root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 4);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 全景播放器：去畸变开关（开=矩形透视校正，关=鱼眼畸变原貌）
+                        if root.preview_mode == 3: TabButton {
+                            text: "去畸变";
+                            active: root.player_undistort;
+                            clicked => {
+                                root.player_undistort = !root.player_undistort;
+                                root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 3);
+                            }
+                        }
+
+                        // 单目去畸变：主目 / 副目切换（仅该模式显示）
+                        if root.preview_mode == 4: HorizontalLayout {
+                            spacing: 2px;
+                            TabButton {
+                                text: "主目 Master";
+                                active: !root.undistort_slave;
+                                clicked => {
+                                    root.undistort_slave = false;
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 4);
+                                }
+                            }
+                            TabButton {
+                                text: "副目 Slave";
+                                active: root.undistort_slave;
+                                clicked => {
+                                    root.undistort_slave = true;
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 4);
+                                }
                             }
                         }
 
@@ -689,7 +730,7 @@ export component AppWindow inherits Window {
                             }
                             moved => {
                                 if self.pressed {
-                                    if root.preview_mode == 3 {
+                                    if root.preview_mode == 3 || root.preview_mode == 4 {
                                         root.panorama_yaw = Math.mod(root.panorama_yaw - ((self.mouse-x - root.drag-last-x) / 1px) * (root.panorama_fov / (self.width / 1px)) + 180.0, 360.0) - 180.0;
                                         root.panorama_pitch = Math.max(-90.0, Math.min(90.0, root.panorama_pitch + ((self.mouse-y - root.drag-last-y) / 1px) * (root.panorama_fov / (self.width / 1px))));
                                     } else {
@@ -702,7 +743,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             scroll-event(event) => {
-                                if root.preview_mode == 3 {
+                                if root.preview_mode == 3 || root.preview_mode == 4 {
                                     root.panorama_fov = Math.max(20.0, Math.min(140.0, root.panorama_fov + (event.delta-y / 1px) * 0.05));
                                     root.request_render_preview(root.preview_frame_index, root.panorama_yaw, root.preview_mode);
                                     return accept;
@@ -798,7 +839,7 @@ export component AppWindow inherits Window {
                                 if root.is_playing: Rectangle { width: 1px; height: 12px; background: #262c3d; }
 
                                 Text {
-                                    text: root.preview_mode == 3 ? "PERSPECTIVE PLAYER" : (root.preview_mode == 0 ? "EQUIRECTANGULAR (360°)" : (root.preview_mode == 1 ? "DUAL FISHEYE (RAW)" : "SEAM BLEND"));
+                                    text: root.preview_mode == 4 ? "UNDISTORT (RECTILINEAR)" : (root.preview_mode == 3 ? (root.player_undistort ? "PERSPECTIVE PLAYER" : "FISHEYE (DISTORTED)") : (root.preview_mode == 0 ? "EQUIRECTANGULAR (360°)" : (root.preview_mode == 1 ? "DUAL FISHEYE (RAW)" : "SEAM BLEND")));
                                     color: #94a3b8;
                                     font-size: 10px;
                                     font-weight: 700;

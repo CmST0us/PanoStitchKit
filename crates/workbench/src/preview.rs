@@ -15,6 +15,8 @@ use pano_assembly::{
 use pano_camera_dji::{PanoramaCalibration, VideoMetadata, read_video_metadata};
 use pano_contracts::{GlobalRotation3, ImageDescriptor, P010Buffer};
 use pano_core::Result;
+use pano_core::math::Vector3;
+use pano_recipe_studio1211::projection::{FThetaCalibration, project_f_theta};
 use pano_provider_host::photometric::AiCompensation;
 use pano_provider_host::{CompensationDevice, ImageBuffer, correct_compensation};
 use pano_recipe_studio1211::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
@@ -263,6 +265,11 @@ pub struct PreviewRenderOptions {
     pub pitch_deg: f32,
     /// 透视播放器垂直视场角 (FOV)，度。滚轮缩放改变；越小越「放大」。仅透视模式生效。
     pub fov_deg: f32,
+    /// 单目去畸变模式选副目 (Slave)；false 为主目 (Master)。仅去畸变模式生效。
+    pub undistort_slave: bool,
+    /// 全景播放器去畸变开关：true=矩形透视（校正后），false=等距鱼眼（畸变原貌）。
+    /// 仅透视播放器模式生效；两种投影采样同一张拼接全景，便于对比畸变与校正。
+    pub undistort: bool,
 }
 
 impl Default for PreviewRenderOptions {
@@ -274,6 +281,8 @@ impl Default for PreviewRenderOptions {
             achromatization: true,
             pitch_deg: 0.0,
             fov_deg: 90.0,
+            undistort_slave: false,
+            undistort: true,
         }
     }
 }
@@ -289,6 +298,8 @@ pub enum PreviewMode {
     SeamBlend,
     /// 全景播放器透视视角 (Perspective / Rectilinear)：有限视场角虚拟相机，拖动环顾、滚轮缩放。
     Perspective,
+    /// 单目去畸变 (Undistort)：用出厂 f-theta 标定把原始鱼眼校正成矩形透视画面。
+    Undistort,
 }
 
 impl PreviewMode {
@@ -298,6 +309,7 @@ impl PreviewMode {
             1 => Self::DualFisheye,
             2 => Self::SeamBlend,
             3 => Self::Perspective,
+            4 => Self::Undistort,
             _ => Self::Equirectangular,
         }
     }
@@ -427,6 +439,18 @@ impl PreviewEngine {
                         options,
                     );
                 }
+                PreviewMode::Undistort => {
+                    Self::draw_real_undistort(
+                        pixels,
+                        self.width,
+                        self.height,
+                        &frames.master,
+                        &frames.slave,
+                        metadata,
+                        yaw_rad,
+                        options,
+                    );
+                }
             }
         } else {
             // 未载入真实帧时使用模拟几何网格作为引导
@@ -455,7 +479,7 @@ impl PreviewEngine {
                 PreviewMode::SeamBlend => {
                     Self::draw_simulated_seam(pixels, self.width, self.height, yaw_rad);
                 }
-                PreviewMode::Perspective => {
+                PreviewMode::Perspective | PreviewMode::Undistort => {
                     Self::draw_simulated_equirectangular(
                         pixels,
                         self.width,
@@ -763,8 +787,10 @@ impl PreviewEngine {
 
         let m = perspective_matrix(yaw_rad, options.pitch_deg, orientation);
         let fov = f64::from(options.fov_deg).clamp(20.0, 140.0);
-        let tan_half = (fov * std::f64::consts::PI / 180.0 * 0.5).tan();
+        let half_fov = fov * std::f64::consts::PI / 180.0 * 0.5;
+        let tan_half = half_fov.tan();
         let aspect = f64::from(w) / f64::from(h);
+        let undistort = options.undistort;
         let wf = f64::from(w);
         let hf = f64::from(h);
         let width = w as usize;
@@ -793,11 +819,25 @@ impl PreviewEngine {
             .par_chunks_exact_mut(row_stride)
             .enumerate()
             .for_each(|(y, row)| {
-                let ny = ((y as f64 + 0.5) / hf * 2.0 - 1.0) * tan_half;
+                let ndc_y = (y as f64 + 0.5) / hf * 2.0 - 1.0;
+                let ny = ndc_y * tan_half;
                 for x in 0..width {
-                    let nx = ((x as f64 + 0.5) / wf * 2.0 - 1.0) * tan_half * aspect;
-                    let inv = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
-                    let dir = [nx * inv, ny * inv, inv];
+                    let ndc_x = (x as f64 + 0.5) / wf * 2.0 - 1.0;
+                    // 去畸变开=矩形透视（tan）；关=等距鱼眼（theta 随半径线性），采样同一张全景。
+                    let dir = if undistort {
+                        let nx = ndc_x * tan_half * aspect;
+                        let inv = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+                        [nx * inv, ny * inv, inv]
+                    } else {
+                        let px = ndc_x * aspect;
+                        let r = (px * px + ndc_y * ndc_y).sqrt();
+                        let (s, c) = (r * half_fov).sin_cos();
+                        if r > 1e-9 {
+                            [s * px / r, s * ndc_y / r, c]
+                        } else {
+                            [0.0, 0.0, 1.0]
+                        }
+                    };
                     let world = mat3_vec(&m, dir);
                     let (u, v) = ray_to_uv(world);
                     let gx = u * wf - 0.5;
@@ -812,6 +852,115 @@ impl PreviewEngine {
                             )
                         }
                         _ => Self::blend_remap_point(&point, master, slave),
+                    };
+                    let offset = x * 3;
+                    row[offset] = r;
+                    row[offset + 1] = g;
+                    row[offset + 2] = b;
+                }
+            });
+    }
+
+    /// 单目去畸变 (Undistort / Rectilinear)：把原始鱼眼用出厂 f-theta 标定校正成矩形透视画面。
+    ///
+    /// 每个输出像素按视场角生成矩形相机射线（镜头自身光轴系，+Z 前向），经 `R_yaw·R_pitch`
+    /// 环顾后，用 [`project_f_theta`] **正向**投到原始鱼眼像素（含真实径向/切向畸变），再按
+    /// remap 同款「标定分辨率→源图分辨率」换算双线性采样。无需数值求逆、不做任何假投影。
+    /// 矩形视场超出鱼眼覆盖处显示暗底。纯预览，不建 remap 表、不走接缝补偿。
+    fn draw_real_undistort(
+        pixels: &mut [u8],
+        w: u32,
+        h: u32,
+        master: &P010Buffer,
+        slave: &P010Buffer,
+        metadata: Option<&VideoMetadata>,
+        yaw_rad: f32,
+        options: PreviewRenderOptions,
+    ) {
+        let Some(calib) = metadata.and_then(|m| m.calibration.as_ref()) else {
+            Self::draw_simulated_equirectangular(
+                pixels,
+                w,
+                h,
+                yaw_rad,
+                false,
+                0,
+                PreviewRenderOptions::default(),
+            );
+            return;
+        };
+        let (eye, lens) = if options.undistort_slave {
+            (slave, &calib.slave)
+        } else {
+            (master, &calib.master)
+        };
+        let ftheta = FThetaCalibration {
+            focal_length_x: lens.fx,
+            focal_length_y: lens.fy,
+            principal_point_x: lens.cx,
+            principal_point_y: lens.cy,
+            radial: lens.radial[..usize::from(lens.radial_count).min(lens.radial.len())].to_vec(),
+            tangential: lens.tangential
+                [..usize::from(lens.tangential_count).min(lens.tangential.len())]
+                .to_vec(),
+        };
+
+        // 标定分辨率 → 源图（已降采样）分辨率换算，与 remap_camera_coordinate 完全一致。
+        let src_last_x = f64::from(eye.width) - 1.0;
+        let src_last_y = f64::from(eye.height) - 1.0;
+        let cal_w = if lens.image_width > 1 {
+            f64::from(lens.image_width - 1)
+        } else {
+            src_last_x
+        };
+        let cal_h = if lens.image_height > 1 {
+            f64::from(lens.image_height - 1)
+        } else {
+            src_last_y
+        };
+        let scale_x = if eye.width > 1 { src_last_x / cal_w } else { 1.0 };
+        let scale_y = if eye.height > 1 { src_last_y / cal_h } else { 1.0 };
+
+        let m = perspective_matrix(yaw_rad, options.pitch_deg, None);
+        let fov = f64::from(options.fov_deg).clamp(20.0, 140.0);
+        let tan_half = (fov * std::f64::consts::PI / 180.0 * 0.5).tan();
+        let aspect = f64::from(w) / f64::from(h);
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        let width = w as usize;
+        let row_stride = (w * 3) as usize;
+
+        pixels
+            .par_chunks_exact_mut(row_stride)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let ny = ((y as f64 + 0.5) / hf * 2.0 - 1.0) * tan_half;
+                for x in 0..width {
+                    let nx = ((x as f64 + 0.5) / wf * 2.0 - 1.0) * tan_half * aspect;
+                    let inv = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+                    let dir = [nx * inv, ny * inv, inv];
+                    let ray = mat3_vec(&m, dir);
+                    let (r, g, b) = match project_f_theta(
+                        &ftheta,
+                        Vector3::new(ray[0], ray[1], ray[2]),
+                        1.0,
+                    ) {
+                        Ok(p) => {
+                            let sx = p.x * scale_x;
+                            let sy = p.y * scale_y;
+                            if sx < 0.0 || sy < 0.0 || sx > src_last_x || sy > src_last_y {
+                                (15u8, 17u8, 24u8)
+                            } else {
+                                let (rf, gf, bf) =
+                                    Self::sample_p010_bilinear(eye, sx as f32, sy as f32);
+                                (
+                                    rf.clamp(0.0, 255.0) as u8,
+                                    gf.clamp(0.0, 255.0) as u8,
+                                    bf.clamp(0.0, 255.0) as u8,
+                                )
+                            }
+                        }
+                        Err(_) => (15, 17, 24),
                     };
                     let offset = x * 3;
                     row[offset] = r;

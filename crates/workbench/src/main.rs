@@ -319,6 +319,8 @@ fn main() -> Result<()> {
                 achromatization: ui.get_opt_achromatization(),
                 pitch_deg: ui.get_panorama_pitch(),
                 fov_deg: ui.get_panorama_fov(),
+                undistort_slave: ui.get_undistort_slave(),
+                undistort: ui.get_player_undistort(),
             };
             // 同步俯仰/视场角给后台播放器，使播放中拖动环顾、滚轮缩放也即时生效。
             player_clone.set_options(options);
@@ -362,6 +364,8 @@ fn main() -> Result<()> {
                 achromatization: ui.get_opt_achromatization(),
                 pitch_deg: ui.get_panorama_pitch(),
                 fov_deg: ui.get_panorama_fov(),
+                undistort_slave: ui.get_undistort_slave(),
+                undistort: ui.get_player_undistort(),
             };
 
             // 同步给后台实时播放调度器
