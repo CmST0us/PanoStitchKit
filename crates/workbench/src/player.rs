@@ -4,6 +4,9 @@
 //!
 //! 支持双目码流硬件流式解码、等距柱状全景多核实时重投影、360° 无缝视角平移、
 //! 关键帧定位检索、循环播放与自适应帧率时钟同步。
+//!
+//! 播放以“PTS 对齐的解码帧对”驱动（而非固定 tick）：每 tick 解出一帧对，帧号取自
+//! 帧对计数，按内容帧率节拍；seek 会重定位流式会话，使画面与帧号一致。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,17 +16,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pano_camera_dji::VideoMetadata;
-use pano_contracts::P010Buffer;
-use pano_core::MediaTime;
 
 use crate::extractor::DecodedFramePair;
 use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions};
 use crate::ui::AppWindow;
 
 #[cfg(target_vendor = "apple")]
-use pano_container_osv::{Camera, DemuxedPacket, Demuxer};
+use pano_container_osv::{DemuxedPacket, Demuxer};
+
 #[cfg(target_vendor = "apple")]
-use pano_provider_apple_video::{DecodedFrame, HevcDecoder, HevcDecoderConfig};
+use crate::extractor::DualEyeDecoder;
 
 /// 播放器指令
 #[derive(Debug)]
@@ -50,7 +52,6 @@ pub enum PlayerCommand {
         metadata: VideoMetadata,
     },
     /// 清除素材源
-    #[allow(dead_code)]
     ClearSource,
     /// 退出播放线程
     Shutdown,
@@ -105,7 +106,6 @@ impl PlayerHandle {
     }
 
     /// 清空素材
-    #[allow(dead_code)]
     pub fn clear_source(&self) {
         self.send(PlayerCommand::ClearSource);
     }
@@ -117,18 +117,15 @@ impl Drop for PlayerHandle {
     }
 }
 
-/// 流式双目硬件解码会话 (macOS)
+/// 流式双目硬件解码会话 (macOS)。
+///
+/// 包装 [`DualEyeDecoder`]（PTS 对齐配对）+ 解复用器；`next_frame_pair` 每次产出一帧对，
+/// EOF 自动循环重置；`seek_to` 重定位解码位置，使播放/seek 共用同一会话位置。
 #[cfg(target_vendor = "apple")]
 struct VideoPlaybackSession {
     path: PathBuf,
     demuxer: Option<Demuxer>,
-    master_decoder: Option<HevcDecoder>,
-    slave_decoder: Option<HevcDecoder>,
-    master_completed: Vec<DecodedFrame>,
-    slave_completed: Vec<DecodedFrame>,
-    latest_master: Option<Arc<P010Buffer>>,
-    latest_slave: Option<Arc<P010Buffer>>,
-    latest_pts: MediaTime,
+    decoder: Option<DualEyeDecoder>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -137,13 +134,7 @@ impl VideoPlaybackSession {
         let mut session = Self {
             path,
             demuxer: None,
-            master_decoder: None,
-            slave_decoder: None,
-            master_completed: Vec::new(),
-            slave_completed: Vec::new(),
-            latest_master: None,
-            latest_slave: None,
-            latest_pts: MediaTime::default(),
+            decoder: None,
         };
         session.reset();
         session
@@ -151,113 +142,72 @@ impl VideoPlaybackSession {
 
     fn reset(&mut self) {
         self.demuxer = None;
-        self.master_decoder = None;
-        self.slave_decoder = None;
-        self.latest_master = None;
-        self.latest_slave = None;
+        self.decoder = None;
 
         let path_str = self.path.to_string_lossy();
         let Ok(demuxer) = Demuxer::open(&path_str) else {
             return;
         };
-
-        let streams = demuxer.info().camera_streams.clone();
-        if streams.len() < 2 {
+        let info = demuxer.info();
+        let Some(decoder) = DualEyeDecoder::new(&info.camera_streams[1], &info.camera_streams[0])
+        else {
             return;
-        }
-
-        let slave_stream = &streams[0];
-        let master_stream = &streams[1];
-
-        let slave_config = HevcDecoderConfig {
-            parameter_sets: slave_stream.parameter_sets.clone(),
-            color: slave_stream.color,
-            require_hardware: false,
-            retain_native: false,
         };
-
-        let master_config = HevcDecoderConfig {
-            parameter_sets: master_stream.parameter_sets.clone(),
-            color: master_stream.color,
-            require_hardware: false,
-            retain_native: false,
-        };
-
-        self.slave_decoder = HevcDecoder::create(&slave_config).ok();
-        self.master_decoder = HevcDecoder::create(&master_config).ok();
+        self.decoder = Some(decoder);
         self.demuxer = Some(demuxer);
     }
 
-    /// 读取并解出下一个双目帧对，到达文件末尾时自动循环重置
+    /// 当前已产出的帧对数（= 下一帧对帧号）。
+    fn pair_count(&self) -> usize {
+        self.decoder.as_ref().map_or(0, DualEyeDecoder::pair_count)
+    }
+
+    /// 解出下一个 PTS 对齐双目帧对；EOF 自动循环重置并返回 `None`（下一 tick 从头推进）。
     fn next_frame_pair(&mut self) -> Option<DecodedFramePair> {
-        let mut retry_count = 0;
         loop {
-            let Some(demuxer) = self.demuxer.as_mut() else {
+            // 先尝试从已解码队列取配对。
+            if let Some(decoder) = self.decoder.as_mut() {
+                if let Some(pair) = decoder.next_pair() {
+                    return Some(pair);
+                }
+            } else {
                 return None;
-            };
+            }
 
-            let read_res = demuxer.read_packet();
-            match read_res {
-                Ok(Some(packet)) => {
-                    if let DemuxedPacket::Camera(cam_pkt) = packet {
-                        match cam_pkt.camera {
-                            Camera::Camera00Master => {
-                                if let Some(dec) = self.master_decoder.as_mut() {
-                                    let _ = dec.decode(
-                                        &cam_pkt.sample.data,
-                                        cam_pkt.sample.presentation_time,
-                                        cam_pkt.sample.decode_time,
-                                        cam_pkt.sample.duration,
-                                        &mut self.master_completed,
-                                    );
-                                    while let Some(f) = self.master_completed.pop() {
-                                        if let Some(host) = f.host {
-                                            self.latest_master = Some(host);
-                                            self.latest_pts = f.presentation_time;
-                                        }
-                                    }
-                                }
-                            }
-                            Camera::Camera01Slave => {
-                                if let Some(dec) = self.slave_decoder.as_mut() {
-                                    let _ = dec.decode(
-                                        &cam_pkt.sample.data,
-                                        cam_pkt.sample.presentation_time,
-                                        cam_pkt.sample.decode_time,
-                                        cam_pkt.sample.duration,
-                                        &mut self.slave_completed,
-                                    );
-                                    while let Some(f) = self.slave_completed.pop() {
-                                        if let Some(host) = f.host {
-                                            self.latest_slave = Some(host);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if let (Some(m), Some(s)) =
-                            (self.latest_master.as_ref(), self.latest_slave.as_ref())
-                        {
-                            return Some(DecodedFramePair {
-                                master: Arc::clone(m),
-                                slave: Arc::clone(s),
-                                presentation_time: self.latest_pts,
-                                frame_index: 0,
-                            });
-                        }
+            // 读下一包喂入解码器。
+            let read = self.demuxer.as_mut()?.read_packet();
+            match read {
+                Ok(Some(DemuxedPacket::Camera(cam_pkt))) => {
+                    if let Some(decoder) = self.decoder.as_mut() {
+                        decoder.push(&cam_pkt);
                     }
                 }
+                Ok(Some(_)) => { /* 非相机包（音频/数据），继续读 */ }
                 _ => {
-                    // EOF 或读取错误，自动循环重置
-                    retry_count += 1;
-                    if retry_count > 1 {
-                        return None;
-                    }
+                    // EOF 或读取错误：循环重置，本 tick 不产帧。
                     self.reset();
+                    return None;
                 }
             }
         }
+    }
+
+    /// 重定位到第 `target` 帧并返回该帧对。
+    ///
+    /// 前进则从当前位置继续解码（增量，拖动友好）；后退则重置从头解码。解码到目标帧
+    /// 为止（decode-and-discard），使会话位置与帧号一致——播放中 seek 不再被旧位置覆盖。
+    fn seek_to(&mut self, target: usize) -> Option<DecodedFramePair> {
+        if target < self.pair_count() {
+            self.reset();
+        }
+        let mut last = None;
+        while self.pair_count() <= target {
+            match self.next_frame_pair() {
+                Some(pair) => last = Some(pair),
+                None => break, // EOF
+            }
+        }
+        last
     }
 }
 
@@ -284,6 +234,16 @@ pub fn start_playback_engine(
     }
 }
 
+/// 点亮/熄灭“正在解算全景检视帧”加载遮罩。
+fn set_loading(app_weak: &slint::Weak<AppWindow>, loading: bool) {
+    let app = app_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = app.upgrade() {
+            ui.set_is_preview_loading(loading);
+        }
+    });
+}
+
 fn run_playback_loop(
     app_weak: slint::Weak<AppWindow>,
     preview_engine: Arc<Mutex<PreviewEngine>>,
@@ -303,13 +263,13 @@ fn run_playback_loop(
     #[cfg(target_vendor = "apple")]
     let mut session: Option<VideoPlaybackSession> = None;
 
-    let target_frame_duration = Duration::from_millis(33); // 约 30 FPS (33.3ms)
+    // 按内容帧率节拍（LoadSource 时由 sensor_frame_rate 更新）。
+    let mut target_frame_duration = Duration::from_millis(33);
     let mut last_frame_time = Instant::now();
     let mut fps_accum: f32 = 30.0;
 
     loop {
-        // 1. 处理传入指令
-        // 当未播放时阻塞等待，正在播放时非阻塞检查
+        // 1. 处理传入指令：未播放时阻塞等待，播放时非阻塞检查。
         let timeout = if is_playing {
             Duration::from_millis(0)
         } else {
@@ -357,21 +317,41 @@ fn run_playback_loop(
                 }
                 PlayerCommand::Seek(target) => {
                     current_frame = target.min(max_frames);
+                    set_loading(&app_weak, true);
+                    // 重定位流式会话到目标帧，使后续播放从该帧继续（画面与帧号一致）。
+                    // 会话尚未建立时回退到提取器顺序解码。
                     #[cfg(target_vendor = "apple")]
-                    if let Some(path) = &current_path {
-                        if let Ok(Some(pair)) =
+                    {
+                        let pair = if let Some(sess) = session.as_mut() {
+                            sess.seek_to(current_frame)
+                        } else if let Some(path) = &current_path {
                             crate::extractor::VideoFrameExtractor::extract_sample_frame(
                                 path,
                                 current_frame,
                             )
-                        {
-                            if let Ok(mut engine) = preview_engine.lock() {
-                                engine.set_decoded_frame(Some(pair));
-                            }
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        if let Ok(mut engine) = preview_engine.lock() {
+                            engine.set_decoded_frame(pair);
+                        }
+                    }
+                    #[cfg(not(target_vendor = "apple"))]
+                    if let Some(path) = &current_path {
+                        let pair =
+                            crate::extractor::VideoFrameExtractor::extract_sample_frame(
+                                path,
+                                current_frame,
+                            )
+                            .ok()
+                            .flatten();
+                        if let Ok(mut engine) = preview_engine.lock() {
+                            engine.set_decoded_frame(pair);
                         }
                     }
 
-                    // 触发单帧刷新
                     render_and_push(
                         &app_weak,
                         &preview_engine,
@@ -383,65 +363,44 @@ fn run_playback_loop(
                         options,
                     );
                 }
+                // 暂停时即时渲染由 UI 线程负责（on_request_render_preview /
+                // on_update_pipeline_options），这里只更新状态，避免重复渲染与引擎锁争用。
                 PlayerCommand::SetYaw(yaw) => {
                     yaw_deg = yaw;
-                    if !is_playing {
-                        render_and_push(
-                            &app_weak,
-                            &preview_engine,
-                            current_meta.as_ref(),
-                            yaw_deg,
-                            mode_idx,
-                            current_frame,
-                            30.0,
-                            options,
-                        );
-                    }
                 }
                 PlayerCommand::SetMode(m) => {
                     mode_idx = m;
-                    if !is_playing {
-                        render_and_push(
-                            &app_weak,
-                            &preview_engine,
-                            current_meta.as_ref(),
-                            yaw_deg,
-                            mode_idx,
-                            current_frame,
-                            30.0,
-                            options,
-                        );
-                    }
                 }
                 PlayerCommand::SetOptions(opt) => {
                     options = opt;
-                    if !is_playing {
-                        render_and_push(
-                            &app_weak,
-                            &preview_engine,
-                            current_meta.as_ref(),
-                            yaw_deg,
-                            mode_idx,
-                            current_frame,
-                            30.0,
-                            options,
-                        );
-                    }
                 }
                 PlayerCommand::LoadSource { path, metadata } => {
-                    max_frames = metadata.sample_count.saturating_sub(1).max(1);
+                    // 帧号范围用真实视频帧数（每视频帧恰有一条 IMU 帧），而非元数据样本总数
+                    // （djmd+xtmd 两轨合计，约 2x），否则时间轴上半区是死区。
+                    max_frames = metadata.imu_frames.len().saturating_sub(1).max(1);
+                    let fps = f64::from(metadata.clip.sensor_frame_rate.unwrap_or(29.97));
+                    target_frame_duration = Duration::from_secs_f64(1.0 / fps.max(1.0));
                     current_frame = 0;
                     current_meta = Some(metadata);
+                    set_loading(&app_weak, true);
                     #[cfg(target_vendor = "apple")]
                     {
-                        if let Ok(Some(pair)) =
-                            crate::extractor::VideoFrameExtractor::extract_sample_frame(&path, 0)
-                        {
-                            if let Ok(mut engine) = preview_engine.lock() {
-                                engine.set_decoded_frame(Some(pair));
-                            }
+                        let mut sess = VideoPlaybackSession::new(path.clone());
+                        let first = sess.seek_to(0);
+                        session = Some(sess);
+                        if let Ok(mut engine) = preview_engine.lock() {
+                            engine.set_decoded_frame(first);
                         }
-                        session = Some(VideoPlaybackSession::new(path.clone()));
+                    }
+                    #[cfg(not(target_vendor = "apple"))]
+                    {
+                        let first =
+                            crate::extractor::VideoFrameExtractor::extract_sample_frame(&path, 0)
+                                .ok()
+                                .flatten();
+                        if let Ok(mut engine) = preview_engine.lock() {
+                            engine.set_decoded_frame(first);
+                        }
                     }
                     current_path = Some(path);
 
@@ -459,6 +418,7 @@ fn run_playback_loop(
                 PlayerCommand::ClearSource => {
                     current_path = None;
                     current_meta = None;
+                    max_frames = 100;
                     #[cfg(target_vendor = "apple")]
                     {
                         session = None;
@@ -481,31 +441,31 @@ fn run_playback_loop(
             }
         }
 
-        // 2. 如果正在播放，执行当前帧渲染推进
+        // 2. 播放推进：以解码帧对驱动，帧号取自帧对计数，按内容帧率节拍。
         if is_playing {
             let frame_start = Instant::now();
 
-            // 若有真实解码会话，持续解码真实视频帧
             #[cfg(target_vendor = "apple")]
             if let Some(sess) = session.as_mut() {
                 if let Some(pair) = sess.next_frame_pair() {
+                    current_frame = pair.frame_index;
                     if let Ok(mut engine) = preview_engine.lock() {
                         engine.set_decoded_frame(Some(pair));
                     }
                 }
+                // EOF 循环：next_frame_pair 返回 None 且已重置，下一 tick 从帧 0 推进。
+            } else {
+                current_frame = (current_frame + 1) % (max_frames + 1);
             }
-
-            // 推进帧序号 (到达结尾自动循环)
-            current_frame += 1;
-            if current_frame > max_frames {
-                current_frame = 0;
-                #[cfg(target_vendor = "apple")]
-                if let Some(sess) = session.as_mut() {
-                    sess.reset();
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                current_frame += 1;
+                if current_frame > max_frames {
+                    current_frame = 0;
                 }
             }
 
-            // 测量实际瞬时 FPS
+            // 测量实际瞬时 FPS。
             let elapsed_since_last = last_frame_time.elapsed().as_secs_f32();
             last_frame_time = Instant::now();
             let instant_fps = if elapsed_since_last > 0.001 {
@@ -515,7 +475,6 @@ fn run_playback_loop(
             };
             fps_accum = fps_accum * 0.9 + instant_fps.clamp(1.0, 120.0) * 0.1;
 
-            // 渲染并推送到 Slint UI
             render_and_push(
                 &app_weak,
                 &preview_engine,
@@ -527,7 +486,7 @@ fn run_playback_loop(
                 options,
             );
 
-            // 精准时钟节拍控制
+            // 按内容帧率精准节拍。
             let compute_time = frame_start.elapsed();
             if let Some(sleep_dur) = target_frame_duration.checked_sub(compute_time) {
                 thread::sleep(sleep_dur);
@@ -565,6 +524,8 @@ fn render_and_push(
             ui.set_preview_image(img);
             ui.set_preview_frame_index(frame_i32);
             ui.set_playback_fps(fps_round);
+            // 帧已落地，熄灭加载遮罩。
+            ui.set_is_preview_loading(false);
         }
     });
 }

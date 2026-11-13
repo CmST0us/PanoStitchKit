@@ -7,6 +7,7 @@
 
 use core::ptr;
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pano_contracts::{
@@ -145,6 +146,15 @@ struct Prepared {
     sources: [ImageSurface; 2],
     images: [PreparedImage; 2],
     features: Features,
+    /// worker 用私有影子历史投机预计算的流场。**非权威提交**：权威 `FlowHistory` 仍只在
+    /// 主线程 BLEND 推进（见 `submit_prepared` 的 `state.history.commit`）。主线程 WARP
+    /// 在 `epoch`/`history_frame` 校验通过时直接消费它（跳过 ANE），否则用 `features` 经
+    /// 权威历史内联重算。本结构不含已提交的权威时序状态（调和 `media.rs` 的 preparation 契约）。
+    flows: Flows,
+    /// 影子历史提交本帧后的帧计数（1-based），用于与主线程 `state.frames + 1` 对齐校验。
+    history_frame: u64,
+    /// 产生本预备时的会话 epoch，用于 `reset_history` 后的陈旧检测。
+    epoch: u64,
 }
 
 impl InferencePreparation for Prepared {
@@ -158,12 +168,30 @@ struct Frame {
     masks: ImageTensors,
 }
 
+/// 预取工作线程独占的工具：独立的 `MetalPrepare`、`BackboneModel` 与 `FlowModel` 实例，
+/// 以及 worker 私有的影子时序历史。
+///
+/// 把它们与主线程的 [`MutableState`] 分到两把锁，是为了让 worker 的预备（预处理 GPU +
+/// 主干 ANE + 光流 ANE）与主线程的提交（warp/blend GPU）真正并行，而不是在同一把
+/// `state` 锁上排队（互斥车队）。worker 从不锁 `state`；主线程仅在 WARP 内联回退与
+/// `reset_history` 时按固定顺序 `state`→`prefetch` 锁 `prefetch`（无环→无死锁）。
+///
+/// `flow` 是单一 `FlowModel` 实例（create 时即编译就位），worker 投机与主线程内联回退
+/// 共用它，所有 `predict_views` 都在 `prefetch` 锁内串行（`CoreMlModel` 是 `Send` 但
+/// `!Sync`）。`shadow` 是 worker 私有的投机历史副本：worker 在其上 `prepare`→`predict`
+/// →`commit` 推进以预计算流场，**绝不触碰权威 `state.history`**——权威转移序列仍逐字
+/// 只在主线程 WARP `prepare` / BLEND `commit` 发生。
+struct PrefetchTools {
+    prepare: Option<MetalPrepare>,
+    backbone: Option<BackboneModel>,
+    flow: FlowModel,
+    shadow: FlowHistory,
+    shadow_epoch: u64,
+}
+
 struct MutableState {
     backbone: BackboneModel,
-    flow: FlowModel,
     post: PostModels,
-    prefetch_prepare: Option<MetalPrepare>,
-    prefetch_backbone: Option<BackboneModel>,
     compensated_blend: Option<CompensatedBlend>,
     history: FlowHistory,
     pending_frame: Option<Frame>,
@@ -185,6 +213,10 @@ pub struct HighPrecisionInference {
     overlap_model_preparation: bool,
     identity: Arc<()>,
     state: Mutex<MutableState>,
+    prefetch: Mutex<PrefetchTools>,
+    /// 会话 epoch：`reset_history` 递增。worker `prepare` 与主线程 WARP 读取它做陈旧
+    /// 检测——epoch 失配的投机 `Prepared.flows` 绝不被静默消费（退化为内联重算或 `NotReady`）。
+    epoch: AtomicU64,
 }
 
 impl core::fmt::Debug for HighPrecisionInference {
@@ -294,19 +326,28 @@ impl HighPrecisionInference {
             identity: Arc::new(()),
             state: Mutex::new(MutableState {
                 backbone,
-                flow,
                 post,
-                prefetch_prepare: None,
-                prefetch_backbone: None,
                 compensated_blend: None,
                 history: FlowHistory::new(),
                 pending_frame: None,
                 frames: 0,
             }),
+            prefetch: Mutex::new(PrefetchTools {
+                prepare: None,
+                backbone: None,
+                flow,
+                shadow: FlowHistory::new(),
+                shadow_epoch: 0,
+            }),
+            epoch: AtomicU64::new(0),
         })
     }
 
     /// 配置 [`COMPENSATED_BLEND_MODEL`] 使用的同步光度补偿融合回调。
+    ///
+    /// 契约收窄（影子流水）：`frames == 0 && pending_frame.is_none()` 守卫在 worker 跑
+    /// ahead 下不再充分——影子历史可能已投机提交数帧而权威 `state.frames` 仍为 0。当前
+    /// 全 workspace 无调用方，无实际影响；未来接入须把守卫扩展到 prefetch 侧影子状态。
     ///
     /// # Errors
     ///
@@ -348,11 +389,21 @@ impl HighPrecisionInference {
     }
 
     /// 清空跨帧时序历史与待定帧（seek 或几何变化后调用）。
+    ///
+    /// 按固定顺序锁 `state`→`prefetch`（与 WARP 内联回退一致，无环），同时复位权威历史
+    /// 与 worker 影子历史，并递增 epoch 作废所有在途投机 `Prepared`。
+    ///
+    /// 前置条件：跑 ahead 时续跑需会话层先排空管线（quiesce）。本方法仅保证陈旧投机流场
+    /// 绝不被静默消费（epoch 失配→内联重算或 `NotReady`），不自动恢复已丢弃的帧。
     pub fn reset_history(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefetch = self.prefetch.lock().unwrap_or_else(PoisonError::into_inner);
         guard.history.reset();
         guard.pending_frame = None;
         guard.frames = 0;
+        prefetch.shadow.reset();
+        let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        prefetch.shadow_epoch = new_epoch;
     }
 }
 
@@ -399,12 +450,14 @@ impl InferenceProviding for HighPrecisionInference {
                 "Invalid preparation request",
             ));
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.prefetch_backbone.is_none() {
-            guard.prefetch_backbone = Some(BackboneModel::open(&self.model_root, self.cnn_units)?);
+        // 只锁 worker 独占的 `prefetch`：主线程的提交锁的是 `state`，两把锁互不相干，
+        // 预备的设备工作（主干 ANE + 预处理 GPU）得以与主线程的 warp/blend 并行。
+        let mut guard = self.prefetch.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.backbone.is_none() {
+            guard.backbone = Some(BackboneModel::open(&self.model_root, self.cnn_units)?);
         }
-        if self.metal_preparation && guard.prefetch_prepare.is_none() {
-            guard.prefetch_prepare = Some(MetalPrepare::create()?);
+        if self.metal_preparation && guard.prepare.is_none() {
+            guard.prepare = Some(MetalPrepare::create()?);
         }
         let mut images = [PreparedImage::default(), PreparedImage::default()];
         let sources = [inputs[0].clone(), inputs[1].clone()];
@@ -422,13 +475,13 @@ impl InferenceProviding for HighPrecisionInference {
             inputs[i].ready().wait()?;
             let view = self.access.map_read(&inputs[i])?;
             let span = view_as_span(view.as_ref(), inputs[i].descriptor())?;
-            images[i] = if let Some(ref mp) = guard.prefetch_prepare {
+            images[i] = if let Some(ref mp) = guard.prepare {
                 mp.prepare(span)?
             } else {
                 prepare_image(&span)?
             };
         }
-        let Some(ref pb) = guard.prefetch_backbone else {
+        let Some(ref pb) = guard.backbone else {
             return Err(Error::new(
                 domain::CONTRACTS,
                 ErrorCode::InternalError,
@@ -436,11 +489,38 @@ impl InferenceProviding for HighPrecisionInference {
             ));
         };
         let features = pb.predict(&images[0].color, &images[1].color)?;
+        // 影子投机 flow 链：在 worker 私有影子历史上 prepare→predict→commit，预计算本帧
+        // 流场，使 backbone+flow ANE 与主线程 warp/blend GPU 重叠。**绝不触碰权威
+        // state.history**——权威转移序列仍逐字只在主线程 WARP prepare / BLEND commit 发生。
+        // 单一 FlowModel 实例的所有 predict 都在本 prefetch 锁内串行（Send 但 !Sync）。
+        let epoch = self.epoch.load(Ordering::Acquire);
+        // 一次性解引用为 &mut PrefetchTools，使 shadow 与 flow 成为普通结构体的不相交
+        // 字段借用（NLL）：flow_inputs 借 shadow，predict_views 借 flow，二者共存；
+        // flow_inputs  last use 在 predict_views，其后 commit 再 mutable 借 shadow 合法。
+        let tools = &mut *guard;
+        if tools.shadow_epoch != epoch {
+            tools.shadow.reset();
+            tools.shadow_epoch = epoch;
+        }
+        let flow_inputs = tools.shadow.prepare(features.clone())?;
+        let flows = match tools.flow.predict_views(&images[0].color, &images[1].color, &flow_inputs)
+        {
+            Ok(flows) => flows,
+            Err(e) => {
+                tools.shadow.discard();
+                return Err(e);
+            }
+        };
+        tools.shadow.commit(flows.clone())?;
+        let history_frame = tools.shadow.frame_count();
         Ok(Box::new(Prepared {
             owner: self.identity.clone(),
             sources,
             images,
             features,
+            flows,
+            history_frame,
+            epoch,
         }))
     }
 
@@ -567,8 +647,9 @@ impl InferenceProviding for HighPrecisionInference {
                     "上一帧的 blend 还没做；先 blend 或 resetHistory",
                 ));
             }
-            let (prepared, feature_values) = if let Some(pre) = prefetched {
-                (pre.images, pre.features)
+            let (prepared, feature_values, speculative) = if let Some(pre) = prefetched {
+                let speculative = (pre.flows, pre.history_frame, pre.epoch);
+                (pre.images, pre.features, Some(speculative))
             } else {
                 let mut prep = [PreparedImage::default(), PreparedImage::default()];
                 for slot in 0..2 {
@@ -579,7 +660,7 @@ impl InferenceProviding for HighPrecisionInference {
                     };
                 }
                 let feats = state.backbone.predict(&prep[0].color, &prep[1].color)?;
-                (prep, feats)
+                (prep, feats, None)
             };
 
             let flows_res = {
@@ -597,10 +678,27 @@ impl InferenceProviding for HighPrecisionInference {
                     None
                 };
 
-                let predicted_flows =
-                    state
-                        .flow
-                        .predict_views(&prepared[0].color, &prepared[1].color, &flow_inputs);
+                // 投机流场通过 epoch + 帧序校验时直接消费（跳过 ANE，与权威本应算出的
+                // 逐位相同）；否则（内联路径或 epoch 陈旧/帧序失配）锁 prefetch 用单一
+                // FlowModel 实例经权威 flow_inputs 重算——与今日路径逐位相同。锁序
+                // state→prefetch（state 已持），worker 只锁 prefetch 绝不锁 state，无环。
+                let predicted_flows = match speculative {
+                    Some((spec_flows, spec_frame, spec_epoch))
+                        if spec_epoch == self.epoch.load(Ordering::Acquire)
+                            && spec_frame == state.frames + 1 =>
+                    {
+                        Ok(spec_flows)
+                    }
+                    _ => {
+                        let prefetch =
+                            self.prefetch.lock().unwrap_or_else(PoisonError::into_inner);
+                        prefetch.flow.predict_views(
+                            &prepared[0].color,
+                            &prepared[1].color,
+                            &flow_inputs,
+                        )
+                    }
+                };
 
                 match predicted_flows {
                     Ok(flows) => Ok((flows, pending_pack.take())),

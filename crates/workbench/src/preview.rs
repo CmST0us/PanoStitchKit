@@ -15,6 +15,7 @@ use pano_assembly::{
 use pano_camera_dji::{PanoramaCalibration, VideoMetadata, read_video_metadata};
 use pano_contracts::{GlobalRotation3, ImageDescriptor, P010Buffer};
 use pano_core::Result;
+use pano_provider_host::photometric::AiCompensation;
 use pano_provider_host::{CompensationDevice, ImageBuffer, correct_compensation};
 use pano_recipe_studio1211::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
 use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
@@ -61,6 +62,11 @@ struct OrientationCache {
 
 const IDENTITY_MAT: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
+/// 预览颜色补偿的重新分析间隔（帧）。CPST analyze 约 70ms/帧，是预览的主要开销；
+/// 参数随画面缓慢变化，播放时隔若干帧才重新分析一次，中间帧复用参数只做轻量校正。
+/// 仅影响实时预览的播放流畅度，静态首帧与导出链路仍逐帧分析。
+const COMP_ANALYZE_INTERVAL: usize = 6;
+
 /// 颜色补偿缓存：片段级 DJI CPST 会话 + 最近一帧已校正的两眼 warped 视图。
 ///
 /// 会话持有常规/边缘两条跨帧历史，几何（标定+尺寸）变化时重建；同一帧重复渲染复用
@@ -74,6 +80,10 @@ struct CompensationCache {
     slave: Vec<u8>,
     seam_first_row: usize,
     seam_height: usize,
+    /// 最近一次 CPST 分析的参数，供间隔内的中间帧复用（见 COMP_ANALYZE_INTERVAL）。
+    parameters: Option<AiCompensation>,
+    /// 最近一次真正执行 analyze 的帧号。
+    last_analyze_frame: usize,
 }
 
 /// 等距柱状像素中心 → 单位射线，逐字复刻配方层 `equirectangular_ray` 的约定
@@ -126,7 +136,11 @@ pub struct PreviewRenderOptions {
     pub high_precision: bool,
     /// 地平线校准 (Horizon Correct)：基于机载 IMU 姿态锁定水平线
     pub horizon_correct: bool,
-    /// 画面增稳 (Stabilization / RockSteady)：平滑各帧运动抖动
+    /// 画面增稳 (Stabilization / RockSteady)：帧间全局朝向稳定。
+    ///
+    /// 移植里帧间增稳与地平线校准融合在同一个 EIS D·E 矩阵中（不可分），故本开关与
+    /// `horizon_correct` 共同门控该既有阶段：任一关闭都退回相机原生朝向。要真正分离
+    /// 产品的 horizon-only / intra-frame 独立路径属新行为，需用户批准（禁止自作主张加链路）。
     pub stabilize: bool,
     /// 消色差 / 颜色补偿 (Achromatization)：消除双目光照与色彩阶跃
     pub achromatization: bool,
@@ -252,6 +266,7 @@ impl PreviewEngine {
                         metadata,
                         yaw_rad,
                         frame_idx,
+                        options,
                     );
                 }
                 PreviewMode::SeamBlend => {
@@ -264,6 +279,7 @@ impl PreviewEngine {
                         metadata,
                         yaw_rad,
                         frame_idx,
+                        options,
                     );
                 }
             }
@@ -397,6 +413,7 @@ impl PreviewEngine {
         metadata: Option<&VideoMetadata>,
         yaw_rad: f32,
         frame_idx: usize,
+        options: PreviewRenderOptions,
     ) {
         let Some(calib) = metadata.and_then(|m| m.calibration.as_ref()) else {
             // 没有出厂标定就没有真实几何可言：退回引导网格，绝不拿假投影冒充 1:1。
@@ -411,7 +428,10 @@ impl PreviewEngine {
             );
             return;
         };
-        let orientation = self.compute_orientation(metadata, frame_idx);
+        // 地平线校准与画面增稳在移植里共用同一条融合 EIS D·E 全局朝向阶段（不可分），
+        // 任一关闭都退回相机原生朝向，与导出的 --no-global-rotation 一致。
+        let orientation =
+            self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             Self::draw_simulated_equirectangular(
                 pixels,
@@ -434,9 +454,10 @@ impl PreviewEngine {
         // CPST 分析 + 逐路校正；输出采样时重叠带融合已校正条带，带外仍按原色融合。
         // 朝向/偏航作为渲染后球面旋转施加（与 DJI 同序）。
         let comp_key = Self::compensation_key(calib, master, slave, w, h);
-        if self
-            .compensate_frame(&remap, master, slave, w, h, frame_idx, comp_key)
-            .is_some()
+        if options.achromatization
+            && self
+                .compensate_frame(&remap, master, slave, w, h, frame_idx, comp_key)
+                .is_some()
         {
             if let Some(cache) = self.compensation_cache.as_ref() {
                 let cm = &cache.master;
@@ -498,13 +519,17 @@ impl PreviewEngine {
         metadata: Option<&VideoMetadata>,
         yaw_rad: f32,
         frame_idx: usize,
+        options: PreviewRenderOptions,
     ) {
-        self.draw_real_equirectangular(pixels, w, h, master, slave, metadata, yaw_rad, frame_idx);
+        self.draw_real_equirectangular(
+            pixels, w, h, master, slave, metadata, yaw_rad, frame_idx, options,
+        );
 
         let Some(calib) = metadata.and_then(|m| m.calibration.as_ref()) else {
             return;
         };
-        let orientation = self.compute_orientation(metadata, frame_idx);
+        let orientation =
+            self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             return;
         };
@@ -674,6 +699,8 @@ impl PreviewEngine {
                 slave: Vec::new(),
                 seam_first_row: 0,
                 seam_height: 0,
+                parameters: None,
+                last_analyze_frame: 0,
             });
         }
         let cache = self.compensation_cache.as_mut()?;
@@ -682,6 +709,7 @@ impl PreviewEngine {
         }
         if cache.has_last && frame_idx != cache.last_frame + 1 {
             cache.session.reset();
+            cache.parameters = None;
         }
 
         // 重叠带 = remap 的 master_overlap_begin..end（默认 35%~65% 行）。seam 条带是宽而短
@@ -726,14 +754,24 @@ impl PreviewEngine {
                 }
             });
 
-        let frame = cache
-            .session
-            .analyze(&master_seam.span(), &slave_seam.span())
-            .ok()?;
+        // CPST 分析（analyze）是补偿里唯一的重头（约 70ms/帧），校正（correct）只要 ~1ms。
+        // 补偿参数随画面缓慢变化，故按固定间隔重新分析，中间帧复用上一份参数对当前帧条带
+        // 做校正：静态首帧仍逐字分析，播放时把分析开销摊薄，预览得以流畅。导出链路不受影响。
+        let need_analyze = cache.parameters.is_none()
+            || frame_idx.saturating_sub(cache.last_analyze_frame) >= COMP_ANALYZE_INTERVAL;
+        if need_analyze {
+            let frame = cache
+                .session
+                .analyze(&master_seam.span(), &slave_seam.span())
+                .ok()?;
+            cache.parameters = Some(frame.parameters);
+            cache.last_analyze_frame = frame_idx;
+        }
+        let parameters = cache.parameters.as_ref()?;
         let [corrected_master, corrected_slave] = correct_compensation(
             &master_seam.span(),
             &slave_seam.span(),
-            &frame.parameters,
+            parameters,
             CompensationDevice::SuppressTranslucent,
         )
         .ok()?;
@@ -790,7 +828,13 @@ impl PreviewEngine {
         &mut self,
         metadata: Option<&VideoMetadata>,
         frame_idx: usize,
+        horizon_correct: bool,
     ) -> Option<Mat3> {
+        // 地平线校准关闭时不施加 EIS 全局旋转，与导出的 --no-global-rotation 一致：
+        // 预览退回相机原生朝向，开关因此可见地改变画面水平。
+        if !horizon_correct {
+            return None;
+        }
         let metadata = metadata?;
         let key = Self::orientation_key(metadata);
         let rebuild = match &self.orientation_cache {

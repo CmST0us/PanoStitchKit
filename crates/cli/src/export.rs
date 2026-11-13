@@ -531,6 +531,13 @@ fn run(options: &Options) -> Result<()> {
     let mut demuxer = Demuxer::open(&options.input)?;
     let metadata = read_video_metadata(Path::new(&options.input))?;
 
+    // 资源根规范化为绝对路径：高精度 CoreML 用相对路径加载 `.mlmodelc` 会失败
+    // （per-session 工厂造不出实例）。传统资源内部虽会 canonicalize，模型目录不会。
+    let resource_root = std::fs::canonicalize(&options.resource_root).map_or_else(
+        |_| options.resource_root.clone(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+
     let slave_stream = demuxer.info().camera_streams[0].clone();
     let master_stream = demuxer.info().camera_streams[1].clone();
 
@@ -551,7 +558,7 @@ fn run(options: &Options) -> Result<()> {
         output_width: options.output_width,
         output_height: options.output_height,
         stitch_mode,
-        resource_root: options.resource_root.clone(),
+        resource_root: resource_root.clone(),
         rknn_model: options.rknn_model.clone(),
         seam_width: options.seam_width,
         fisheye_size: options.fisheye_size,
@@ -581,7 +588,7 @@ fn run(options: &Options) -> Result<()> {
 
     // 注册 studio1211 配方
     let assets = Studio1211Assets {
-        resource_root: options.resource_root.clone(),
+        resource_root: resource_root.clone(),
         rknn_model: options.rknn_model.clone(),
         coreml_model_directory: options.coreml_model.clone(),
         enable_ai_flow: options.ai_flow,
@@ -597,7 +604,7 @@ fn run(options: &Options) -> Result<()> {
     if options.high_precision {
         let hp_assets = HighPrecisionAssets {
             model_root: if options.coreml_model.is_empty() {
-                format!("{}/models", options.resource_root)
+                format!("{resource_root}/ml_fis.framework/Resources/model")
             } else {
                 options.coreml_model.clone()
             },
@@ -862,7 +869,7 @@ fn run(options: &Options) -> Result<()> {
     let mut resources = upload_oq101_clip_resources(
         &machine,
         pano_rect_device,
-        &options.resource_root,
+        &resource_root,
         &metadata.product_schema,
         K_MASTER,
         K_SLAVE,
@@ -949,9 +956,9 @@ fn run(options: &Options) -> Result<()> {
 
     if !options.serial && graph_options.decode_domain == pano_provider_metal::METAL_DOMAIN {
         if options.inference_prefetch {
-            let _ = session.enable_inference_prefetch();
+            session.enable_inference_prefetch()?;
         }
-        let _ = session.enable_decode_pipeline();
+        session.enable_decode_pipeline()?;
     }
 
     // 配置 MP4 封装器
@@ -989,7 +996,14 @@ fn run(options: &Options) -> Result<()> {
 
     let progress_cb = if options.progress_every > 0 {
         let every = options.progress_every;
-        let total = options.frame_pairs;
+        // 整片导出（未指定 --frames，frame_pairs=0）时用真实视频帧数作进度总数，
+        // 与 capture.frame_count 同源（每视频帧恰有一条 IMU 帧）；否则进度恒为 X/0，
+        // 工作台解析成 X/1、第一帧即 100%，长任务看起来像卡死。
+        let total = if options.frame_pairs > 0 {
+            options.frame_pairs
+        } else {
+            metadata.imu_frames.len()
+        };
         Some(Arc::new(move |done: usize| {
             if done % every == 0 {
                 eprintln!("frame={done}/{total}");

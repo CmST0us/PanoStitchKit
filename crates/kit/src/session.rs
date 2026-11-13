@@ -299,6 +299,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const MAX_PACKETS: usize = 4;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAMES: usize = 2;
+/// 预取时输出队列的深度：给 worker 两帧的提前量，让它的主干 ANE 与主线程的 GPU 重叠，
+/// 而不是被编码器背压逼停（深度 1 时 worker 取走一帧就得等主线程消化）。
+const PREFETCH_FRAMES: usize = 2;
 const MAX_RETRIES: usize = 4096;
 
 struct Packet {
@@ -824,7 +827,11 @@ impl PanoramaSession {
         let shared = Arc::new(PipelineShared {
             state: Mutex::new(PipelineState::default()),
             changed: Condvar::new(),
-            frame_limit: if prefetch.is_some() { 1 } else { MAX_FRAMES },
+            frame_limit: if prefetch.is_some() {
+                PREFETCH_FRAMES
+            } else {
+                MAX_FRAMES
+            },
         });
         let worker_shared = Arc::clone(&shared);
         let decode = Arc::clone(&self.decode);

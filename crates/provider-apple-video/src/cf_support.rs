@@ -264,6 +264,48 @@ pub(crate) fn p010_pixel_buffer_attributes(
     Some(attributes)
 }
 
+/// 创建一个 P010 video-range、`IOSurface` backing、Metal 兼容的 `CVPixelBufferPool`。
+///
+/// 返回 **+1 引用**的池，调用方负责 `CFRelease`。像素格式与尺寸必须显式写进
+/// `pixelBufferAttributes`：传 NULL 属性会让 `CVPixelBufferPoolCreate` 直接失败
+/// （Metal 编码桥曾因此报“无法创建原生 P010 缓冲池”）。
+///
+/// # Errors
+///
+/// 属性构造失败或 `CVPixelBufferPoolCreate` 返回非零时返回错误。
+pub fn create_p010_pixel_buffer_pool(
+    width: u32,
+    height: u32,
+) -> pano_core::Result<sys::CVPixelBufferPoolRef> {
+    let attributes = p010_pixel_buffer_attributes(width, height).ok_or_else(|| {
+        Error::new(
+            domain::PLATFORM,
+            ErrorCode::InternalError,
+            "无法构造 P010 像素缓冲属性",
+        )
+    })?;
+    let mut pool: sys::CVPixelBufferPoolRef = core::ptr::null_mut();
+    // SAFETY: allocator/poolAttributes 取默认（NULL）；pixelBufferAttributes 是刚构造的
+    // 有效 CFDictionary；pool 是出参。成功时返回 +1 引用，由调用方释放。
+    let status = unsafe {
+        sys::CVPixelBufferPoolCreate(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            attributes.get().cast_const().cast(),
+            &raw mut pool,
+        )
+    };
+    if status != CV_RETURN_SUCCESS || pool.is_null() {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::InsufficientMemory,
+            "无法创建原生 P010 缓冲池",
+        )
+        .with("CVReturn", status.to_string()));
+    }
+    Ok(pool)
+}
+
 /// 原色对应的 `CoreMedia` 常量。未指定时没有对应值。
 pub(crate) fn primaries_value(value: ColorPrimaries) -> Option<sys::CFStringRef> {
     match value {

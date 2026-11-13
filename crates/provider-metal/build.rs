@@ -22,6 +22,7 @@ const STAGES: [&str; 2] = ["vertex", "fragment"];
 fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(pano_metal_embedded_global_rotation_air)");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     for stage in STAGES {
         println!("cargo:rerun-if-changed=shaders/global_rotation_{stage}.air.ll");
     }
@@ -29,7 +30,11 @@ fn main() -> Result<(), String> {
     if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() != Ok("apple") {
         return Ok(());
     }
-    let (Some(assembler), Some(linker)) = (find_tool("air-as"), find_tool("metallib")) else {
+    let developers = candidate_developer_dirs();
+    let (Some(assembler), Some(linker)) = (
+        find_tool("air-as", &developers),
+        find_tool("metallib", &developers),
+    ) else {
         // 与 CMake 的 `message(STATUS ...)` 一样只是一条信息，不是警告。
         return Ok(());
     };
@@ -54,18 +59,79 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// `xcrun --sdk macosx --find <tool>`。返回值必须是一个存在的文件。
-fn find_tool(tool: &str) -> Option<PathBuf> {
-    let output = Command::new("xcrun")
-        .args(["--sdk", "macosx", "--find", tool])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+/// 候选 Developer 目录，按优先级排列。
+///
+/// `None` 表示用继承环境（含调用方设的 `DEVELOPER_DIR`）直接跑 `xcrun`。随后补上
+/// `DEVELOPER_DIR`、`xcode-select -p` 的指向，以及 `/Applications` 下所有 `Xcode*.app`。
+/// 关键场景：`xcode-select` 指向 Command Line Tools 时，CLT **没有** Metal 离线工具
+/// （`air-as` / `metallib`），但同机安装的 Xcode.app 有——逐个探测，找到为止，于是无需
+/// 调用方手动设 `DEVELOPER_DIR` 也能嵌入全局旋转 AIR。
+fn candidate_developer_dirs() -> Vec<Option<String>> {
+    let mut dirs: Vec<Option<String>> = vec![None];
+    if let Ok(dir) = env::var("DEVELOPER_DIR") {
+        if !dir.is_empty() {
+            dirs.push(Some(dir));
+        }
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let path = PathBuf::from(text.trim());
-    Path::exists(&path).then_some(path)
+    if let Ok(output) = Command::new("xcode-select").arg("-p").output() {
+        if output.status.success() {
+            if let Ok(text) = String::from_utf8(output.stdout) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    dirs.push(Some(trimmed.to_string()));
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/Applications") {
+        let mut apps: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let named_xcode = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("Xcode"));
+                let is_app = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+                named_xcode && is_app
+            })
+            .collect();
+        apps.sort();
+        for app in apps {
+            dirs.push(Some(
+                app.join("Contents/Developer").to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    dirs
+}
+
+/// 在候选 Developer 目录里逐个跑 `xcrun --sdk macosx --find <tool>`，返回第一个存在的文件。
+fn find_tool(tool: &str, developers: &[Option<String>]) -> Option<PathBuf> {
+    for developer in developers {
+        let mut command = Command::new("xcrun");
+        command.args(["--sdk", "macosx", "--find", tool]);
+        if let Some(dir) = developer {
+            command.env("DEVELOPER_DIR", dir);
+        }
+        let Ok(output) = command.output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(output.stdout) else {
+            continue;
+        };
+        let path = PathBuf::from(text.trim());
+        if Path::exists(&path) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn run(command: &mut Command) -> Result<(), String> {

@@ -24,7 +24,7 @@ use pano_contracts::{
 use pano_core::{ErrorCode, Result, Status};
 
 use super::{command_or_new, get_bytes};
-use crate::compute_pass::{ComputeDispatch, encode_compute};
+use crate::compute_pass::{ComputeDispatch, encode_compute, encode_compute_concurrent};
 use crate::context::MetalContext;
 use crate::objc_runtime::{
     AutoreleasePool, MetalObject, PIXEL_FORMAT_RGBA16_FLOAT, platform_error,
@@ -156,14 +156,20 @@ pub unsafe fn decode_p010_batch(
         ErrorCode::IoError,
         "无法创建 P010 解码的 command buffer",
     )?;
-    for target in targets {
-        let textures = [target.luma, target.chroma, target.rgba];
-        let parameters = bt709_limited_parameters();
-        let dispatch = parameters_dispatch(pipeline, &textures, parameters, width, height);
-        // SAFETY: 命令缓冲存活且未提交；管线来自上下文；纹理由调用方保证；常量指向一份
-        // `'static` 的参数表。
-        unsafe { encode_compute(command, &dispatch) }?;
-    }
+    // 两眼解码合并进同一个 concurrent encoder：各眼读写的纹理两两不相交（池保证独立写
+    // 租约），去掉串行 encoder 之间的 drain 屏障让驱动交错调度，逐像素算术不变。
+    let parameters = bt709_limited_parameters();
+    let texture_sets: Vec<[MetalObject; 3]> = targets
+        .iter()
+        .map(|target| [target.luma, target.chroma, target.rgba])
+        .collect();
+    let dispatches: Vec<ComputeDispatch<'_>> = texture_sets
+        .iter()
+        .map(|textures| parameters_dispatch(pipeline, textures, parameters, width, height))
+        .collect();
+    // SAFETY: 命令缓冲存活且未提交；管线来自上下文；纹理由调用方保证且两两不相交；常量
+    // 指向一份 `'static` 的参数表。concurrent 只改 dispatch 间调度，不改任何线程指令序列。
+    unsafe { encode_compute_concurrent(command, &dispatches) }?;
     if command_buffer.is_null() {
         // SAFETY: `command` 是本函数取得、尚未提交的命令缓冲。
         unsafe { commit_and_wait(command, "Metal P010 解码") }

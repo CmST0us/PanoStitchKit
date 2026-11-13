@@ -4,16 +4,26 @@
 //!
 //! 负责从 OSV / MP4 容器中抽取双目（Master / Slave）HEVC 码流，
 //! 并调用硬件解码器解码出真正的双目 P010 原始图像帧，供视口拼接预览。
+//!
+//! 双目配对**按 PTS 对齐**：硬件解码异步、两路延迟不同，若各取“最新已解码帧”会把
+//! 相邻甚至更远的两眼错配成一对，运动画面在重叠区出现重影。这里用 [`DualEyeDecoder`]
+//! 维护两路按 PTS 排序的队列，只有同一时刻的两眼都解出才计一帧并融合，与 DJI 同时戳
+//! 双目融合一致。帧号按“帧对”而非“包”计数（每视频帧有 master+slave 两个包）。
 
 use std::path::Path;
 use std::sync::Arc;
 
-use pano_container_osv::{Camera, DemuxedPacket, Demuxer};
+use pano_container_osv::{DemuxedPacket, Demuxer};
 use pano_contracts::P010Buffer;
 use pano_core::{MediaTime, Result};
 
 #[cfg(target_vendor = "apple")]
-use pano_provider_apple_video::{HevcDecoder, HevcDecoderConfig};
+use std::collections::VecDeque;
+
+#[cfg(target_vendor = "apple")]
+use pano_container_osv::{Camera, CameraStreamInfo, CameraVideoPacket};
+#[cfg(target_vendor = "apple")]
+use pano_provider_apple_video::{DecodedFrame, HevcDecoder, HevcDecoderConfig};
 
 /// 单次解出的真实双目画面对
 #[derive(Clone)]
@@ -25,16 +35,147 @@ pub struct DecodedFramePair {
     /// 帧呈现时间戳
     #[allow(dead_code)]
     pub presentation_time: MediaTime,
-    /// 帧序号（近似值）
+    /// 帧序号（按 PTS 对齐的帧对计数，0 起）
     #[allow(dead_code)]
     pub frame_index: usize,
+}
+
+/// 把 PTS 归一化成微秒整数键：两路同步帧同一时刻，键相等即配对；
+/// 跨 timescale 也能比较（不依赖两路 time_base 恰好相同）。
+#[cfg(target_vendor = "apple")]
+fn pts_key_us(pts: MediaTime) -> i64 {
+    (pts.approximate_seconds() * 1_000_000.0).round() as i64
+}
+
+/// 一帧已解码画面及其 PTS。
+#[cfg(target_vendor = "apple")]
+struct StampedFrame {
+    key_us: i64,
+    pts: MediaTime,
+    buffer: Arc<P010Buffer>,
+}
+
+/// 双目 PTS 对齐解码器：两路各自按 PTS 排序缓存，只有同一时刻的两眼都解出才产出一帧对。
+///
+/// 复用既有 `HevcDecoder` 解码阶段，不新增任何产品管线；只修正“如何配对/计数”。
+#[cfg(target_vendor = "apple")]
+pub struct DualEyeDecoder {
+    master: HevcDecoder,
+    slave: HevcDecoder,
+    master_frames: VecDeque<StampedFrame>,
+    slave_frames: VecDeque<StampedFrame>,
+    master_done: Vec<DecodedFrame>,
+    slave_done: Vec<DecodedFrame>,
+    pair_count: usize,
+}
+
+#[cfg(target_vendor = "apple")]
+impl DualEyeDecoder {
+    /// 由两路流信息建解码器；任一创建失败返回 `None`。
+    pub fn new(master_stream: &CameraStreamInfo, slave_stream: &CameraStreamInfo) -> Option<Self> {
+        let master = HevcDecoder::create(&HevcDecoderConfig {
+            parameter_sets: master_stream.parameter_sets.clone(),
+            color: master_stream.color,
+            require_hardware: false,
+            retain_native: false,
+        })
+        .ok()?;
+        let slave = HevcDecoder::create(&HevcDecoderConfig {
+            parameter_sets: slave_stream.parameter_sets.clone(),
+            color: slave_stream.color,
+            require_hardware: false,
+            retain_native: false,
+        })
+        .ok()?;
+        Some(Self {
+            master,
+            slave,
+            master_frames: VecDeque::new(),
+            slave_frames: VecDeque::new(),
+            master_done: Vec::new(),
+            slave_done: Vec::new(),
+            pair_count: 0,
+        })
+    }
+
+    /// 已产出的帧对数（= 下一帧对的帧号）。
+    pub fn pair_count(&self) -> usize {
+        self.pair_count
+    }
+
+    /// 喂入一路相机包并把已解出的帧按 PTS 插入对应队列。
+    pub fn push(&mut self, cam_pkt: &CameraVideoPacket) {
+        let (dec, done, queue) = match cam_pkt.camera {
+            Camera::Camera00Master => (
+                &mut self.master,
+                &mut self.master_done,
+                &mut self.master_frames,
+            ),
+            Camera::Camera01Slave => (
+                &mut self.slave,
+                &mut self.slave_done,
+                &mut self.slave_frames,
+            ),
+        };
+        let _ = dec.decode(
+            &cam_pkt.sample.data,
+            cam_pkt.sample.presentation_time,
+            cam_pkt.sample.decode_time,
+            cam_pkt.sample.duration,
+            done,
+        );
+        for frame in done.drain(..) {
+            if let Some(host) = frame.host {
+                let key_us = pts_key_us(frame.presentation_time);
+                let pos = queue.partition_point(|s| s.key_us < key_us);
+                queue.insert(
+                    pos,
+                    StampedFrame {
+                        key_us,
+                        pts: frame.presentation_time,
+                        buffer: host,
+                    },
+                );
+            }
+        }
+    }
+
+    /// 取下一个 PTS 对齐的双目帧对（按时间顺序）；暂无配对时返回 `None`。
+    ///
+    /// 两路队首 PTS 相等才融合并计一帧；不等则丢弃滞后的一眼（宁可丢帧也不重影）。
+    pub fn next_pair(&mut self) -> Option<DecodedFramePair> {
+        loop {
+            let mk = self.master_frames.front()?.key_us;
+            let sk = self.slave_frames.front()?.key_us;
+            if mk == sk {
+                let m = self.master_frames.pop_front()?;
+                let s = self.slave_frames.pop_front()?;
+                let idx = self.pair_count;
+                self.pair_count += 1;
+                return Some(DecodedFramePair {
+                    master: m.buffer,
+                    slave: s.buffer,
+                    presentation_time: m.pts,
+                    frame_index: idx,
+                });
+            } else if mk < sk {
+                self.master_frames.pop_front();
+            } else {
+                self.slave_frames.pop_front();
+            }
+        }
+    }
 }
 
 /// 真实视频帧提取器
 pub struct VideoFrameExtractor;
 
 impl VideoFrameExtractor {
-    /// 尝试从本地 OSV / MP4 视频中提取前 N 帧内的首个有效双目帧对
+    /// 顺序解码到第 `target_frame` 个 PTS 对齐帧对并返回它。
+    ///
+    /// 按帧对（而非包）计数，去掉旧实现的包数封顶——旧实现把时间轴约 98% 冻死在
+    /// 前 ~2.5s。解复用器暂无 seek API，故顺序解码到目标帧（关键帧加速 seek 属后续
+    /// 基础设施增强）。到达 EOF 仍未及目标帧时诚实回退到已解出的最后一对。
     ///
     /// # Errors
     ///
@@ -63,115 +204,61 @@ impl VideoFrameExtractor {
             Err(_) => return Ok(None),
         };
 
-        let streams = demuxer.info().camera_streams.clone();
-        if streams.len() < 2 {
+        let info = demuxer.info();
+        let Some(mut decoder) = DualEyeDecoder::new(&info.camera_streams[1], &info.camera_streams[0])
+        else {
             return Ok(None);
-        }
-
-        let slave_stream = &streams[0];
-        let master_stream = &streams[1];
-
-        let slave_config = HevcDecoderConfig {
-            parameter_sets: slave_stream.parameter_sets.clone(),
-            color: slave_stream.color,
-            require_hardware: false,
-            retain_native: false,
         };
 
-        let master_config = HevcDecoderConfig {
-            parameter_sets: master_stream.parameter_sets.clone(),
-            color: master_stream.color,
-            require_hardware: false,
-            retain_native: false,
-        };
-
-        let mut slave_decoder = match HevcDecoder::create(&slave_config) {
-            Ok(d) => d,
-            Err(_) => return Ok(None),
-        };
-
-        let mut master_decoder = match HevcDecoder::create(&master_config) {
-            Ok(d) => d,
-            Err(_) => return Ok(None),
-        };
-
-        let mut latest_master: Option<Arc<P010Buffer>> = None;
-        let mut latest_slave: Option<Arc<P010Buffer>> = None;
-        let mut latest_pts = MediaTime::default();
-
-        let mut master_completed = Vec::new();
-        let mut slave_completed = Vec::new();
-
-        let mut current_pair_idx = 0usize;
-        // 为避免快速检索时耗费过多时间，最多扫描前 (target_frame + 30) 个包
-        let max_packets = (target_frame.saturating_add(1) * 4).max(60).min(600);
-        let mut packet_count = 0usize;
-
+        let mut last: Option<DecodedFramePair> = None;
         while let Ok(Some(packet)) = demuxer.read_packet() {
-            packet_count += 1;
-            if packet_count > max_packets {
-                break;
+            if let DemuxedPacket::Camera(cam_pkt) = &packet {
+                decoder.push(cam_pkt);
             }
-
-            if let DemuxedPacket::Camera(cam_pkt) = packet {
-                match cam_pkt.camera {
-                    Camera::Camera00Master => {
-                        let _ = master_decoder.decode(
-                            &cam_pkt.sample.data,
-                            cam_pkt.sample.presentation_time,
-                            cam_pkt.sample.decode_time,
-                            cam_pkt.sample.duration,
-                            &mut master_completed,
-                        );
-                        while let Some(f) = master_completed.pop() {
-                            if let Some(host) = f.host {
-                                latest_master = Some(host);
-                                latest_pts = f.presentation_time;
-                            }
-                        }
-                    }
-                    Camera::Camera01Slave => {
-                        let _ = slave_decoder.decode(
-                            &cam_pkt.sample.data,
-                            cam_pkt.sample.presentation_time,
-                            cam_pkt.sample.decode_time,
-                            cam_pkt.sample.duration,
-                            &mut slave_completed,
-                        );
-                        while let Some(f) = slave_completed.pop() {
-                            if let Some(host) = f.host {
-                                latest_slave = Some(host);
-                            }
-                        }
-                    }
+            while let Some(pair) = decoder.next_pair() {
+                if pair.frame_index >= target_frame {
+                    return Ok(Some(pair));
                 }
-
-                if let (Some(master_buf), Some(slave_buf)) =
-                    (latest_master.as_ref(), latest_slave.as_ref())
-                {
-                    if current_pair_idx >= target_frame {
-                        return Ok(Some(DecodedFramePair {
-                            master: Arc::clone(master_buf),
-                            slave: Arc::clone(slave_buf),
-                            presentation_time: latest_pts,
-                            frame_index: current_pair_idx,
-                        }));
-                    }
-                    current_pair_idx += 1;
-                }
+                last = Some(pair);
             }
         }
 
-        // 如果未精确到达 target_frame 但已解码出至少一对画面，返回已有的最新画面
-        if let (Some(m), Some(s)) = (latest_master, latest_slave) {
-            return Ok(Some(DecodedFramePair {
-                master: m,
-                slave: s,
-                presentation_time: latest_pts,
-                frame_index: current_pair_idx,
-            }));
-        }
+        // EOF：未精确到达 target_frame，返回已解出的最后一对（诚实回退）。
+        Ok(last)
+    }
+}
 
-        Ok(None)
+/// 探测素材真实色彩域与位深（供元数据面板显示，避免凭空填充硬编码值）。
+///
+/// 读取既有 `Demuxer::info().camera_streams[].color` 的 primaries 与 hvcC 位深；
+/// 非 Apple 平台或探测失败时返回 `("--", "--")`，绝不编造。
+pub fn probe_color_info(path: &Path) -> (String, String) {
+    #[cfg(target_vendor = "apple")]
+    {
+        use pano_contracts::ColorPrimaries;
+        let path_str = path.to_string_lossy();
+        if let Ok(demuxer) = Demuxer::open(&path_str) {
+            let stream = &demuxer.info().camera_streams[0];
+            let color_space = match stream.color.primaries {
+                ColorPrimaries::Bt709 => "Rec.709".to_string(),
+                ColorPrimaries::Bt2020 => "Rec.2020".to_string(),
+                ColorPrimaries::P3 => "Display P3".to_string(),
+                ColorPrimaries::Unspecified => "未指定".to_string(),
+            };
+            let bits = stream.decoder_configuration.bit_depth_luma_minus8 + 8;
+            let bit_depth = if bits == 10 {
+                "10-bit P010".to_string()
+            } else {
+                format!("{bits}-bit")
+            };
+            return (color_space, bit_depth);
+        }
+        ("--".to_string(), "--".to_string())
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = path;
+        ("--".to_string(), "--".to_string())
     }
 }

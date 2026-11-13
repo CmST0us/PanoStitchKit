@@ -138,6 +138,33 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
     }
 
     // 3. 登记逐路光度补偿提供者（每会话一个）
+    // 逐像素校正可上 GPU：MetalCompensation 的 correct 核与 host 校正是同一 DJI fragment
+    // shader 的逐字移植（设计逐位一致）。统计/求解仍留 host（逐位对齐 MPS），只改变校正的
+    // 执行设备、直接写已映射输出平面，不新增产品阶段。gpu_compensation 此前是死标志。
+    let mut correction_into: Option<pano_recipe_studio1211::compensate_pair::PairCorrectionInto> =
+        None;
+    let mut gpu_statistics: Option<
+        pano_recipe_studio1211::ai_compensation::SharedAiCompensationStatistics,
+    > = None;
+    #[cfg(target_vendor = "apple")]
+    if assets.gpu_compensation {
+        if let Some(gpu) = machine.gpu() {
+            if gpu.using_metal {
+                // gpu_statistics=true：裁剪+缩放+模糊+直方图+边缘统计走 Metal（与 host 同为
+                // C++ 逐字移植，fp contract off），求解器与跨帧历史仍留 host。同一句柄克隆
+                // 既作统计前置口又作校正口，共享 GPU 状态。
+                if let Ok(metal) =
+                    pano_recipe_studio1211::metal_compensation::MetalCompensation::create(false, true)
+                {
+                    gpu_statistics = Some(metal.shared_statistics());
+                    correction_into = Some(Arc::new(move |a, b, g, dst, strides| {
+                        let (x, y) = dst.split_at_mut(1);
+                        metal.correct_into(a, b, g, [&mut *x[0], &mut *y[0]], *strides)
+                    }));
+                }
+            }
+        }
+    }
     let acc_comp = host_access.clone();
     machine
         .registry()
@@ -146,9 +173,9 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
                 acc_comp.clone(),
                 domains::HOST,
                 false,
+                gpu_statistics.clone(),
                 None,
-                None,
-                None,
+                correction_into.clone(),
             )) as Arc<dyn ComputeProviding>)
         })?;
     machine.note_backend(

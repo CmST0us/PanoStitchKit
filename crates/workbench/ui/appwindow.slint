@@ -83,7 +83,6 @@ export component AppWindow inherits Window {
     callback browse_input_file();
     callback browse_output_file();
     callback browse_resource_dir();
-    callback trigger_load_metadata();
     callback request_render_preview(int, float, int); // frame_index, yaw, mode
     callback toggle_playback();
     callback seek_frame(int);
@@ -427,7 +426,7 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                     }
                                     Text {
-                                        text: root.opt_high_precision ? "调用 DualStitcher PISFlowHp 调度 Core ML 模型在重叠缝隙直接推理融合带，近景视差无伪影" : "调用 DualStitcher PISFlowAi 与 DP Seam 计算动态接缝，性能极快，适合大纵深常规场景";
+                                        text: root.opt_high_precision ? "调用 DualStitcher PISFlowHp 调度 Core ML 模型在重叠缝隙直接推理融合带，近景视差无伪影" : "调用 DualStitcher PISFlowAB 传统光流 + DP Seam 动态寻缝，性能极快，适合大纵深常规场景";
                                         color: #94a3b8;
                                         font-size: 10px;
                                         wrap: word-wrap;
@@ -459,7 +458,7 @@ export component AppWindow inherits Window {
 
                                     SwitchItem {
                                         title: "画面增稳 (Stabilization)";
-                                        subtitle: "平滑机身剧烈运动抖动，保持视线平稳 (RockSteady)";
+                                        subtitle: "帧间全局朝向稳定 (RockSteady)；移植中与地平线共用同一 EIS 阶段，关闭任一即回相机原生朝向";
                                         checked: root.opt_stabilize;
                                         toggled(v) => {
                                             root.opt_stabilize = v;
@@ -547,6 +546,28 @@ export component AppWindow inherits Window {
                                         checked: root.opt_overwrite;
                                         toggled(v) => { root.opt_overwrite = v; }
                                     }
+
+                                    Rectangle { height: 1px; background: #181b26; }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "算法资源目录 (Stitcher-Mac.bundle):"; color: #94a3b8; font-size: 11px; font-weight: 500; }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: root.resource_path != "" ? root.resource_path : "未指定（自动探测仓库资源包）";
+                                                color: root.resource_path != "" ? #cbd5e1 : #475569;
+                                                font-size: 10px;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            SecondaryButton {
+                                                text: "更改...";
+                                                clicked => { root.browse_resource_dir(); }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -619,7 +640,8 @@ export component AppWindow inherits Window {
                         SecondaryButton {
                             text: "重载检视帧";
                             clicked => {
-                                root.request_render_preview(root.preview_frame_index, root.panorama_yaw, root.preview_mode);
+                                // 真正重新解码当前帧（而非仅重渲缓存），走 seek 路径。
+                                root.seek_frame(root.preview_frame_index);
                             }
                         }
                     }

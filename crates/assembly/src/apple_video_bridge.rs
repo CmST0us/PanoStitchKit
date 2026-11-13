@@ -191,23 +191,12 @@ mod sys_bridge {
             let pool_ref = match state.pools.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut pool_ref: sys::CVPixelBufferPoolRef = core::ptr::null_mut();
-                    // SAFETY: 调用 CVPixelBufferPoolCreate 创建缓冲池。
-                    let status = unsafe {
-                        sys::CVPixelBufferPoolCreate(
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            &raw mut pool_ref,
-                        )
-                    };
-                    if status != 0 || pool_ref.is_null() {
-                        return Err(Error::new(
-                            domain::PLATFORM,
-                            ErrorCode::InsufficientMemory,
-                            "无法创建原生 P010 缓冲池",
-                        ));
-                    }
+                    // 像素格式与尺寸必须显式写进 pixelBufferAttributes：全 NULL 会让
+                    // CVPixelBufferPoolCreate 直接失败。复用编码器侧的 P010 属性构造器。
+                    let pool_ref = pano_provider_apple_video::create_p010_pixel_buffer_pool(
+                        desc.width,
+                        desc.height,
+                    )?;
                     *entry.insert(pool_ref)
                 }
             };

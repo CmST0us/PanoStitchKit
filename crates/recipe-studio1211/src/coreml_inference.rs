@@ -96,6 +96,7 @@ fn tensor(
         name: name.to_owned(),
         shape: vec![1, channels, height, width],
         data_type,
+        trusted_finite: false,
     }
 }
 

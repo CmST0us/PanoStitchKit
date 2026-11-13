@@ -82,7 +82,9 @@ pub const fn decode_binary16_local(value: u16) -> f32 {
     } else if exponent == 0x1f {
         sign | 0x7f80_0000 | (mantissa << 13)
     } else {
-        exponent = exponent - 15 + 127;
+        // exponent∈[1,30]；-15+127 即 +112。先减 15 会在 debug 下对 u32 下溢 panic，
+        // 直接加 112 与之逐位等价（release 的 wrapping 结果也是 exponent+112）。
+        exponent += 112;
         sign | (exponent << 23) | (mantissa << 13)
     };
     f32::from_bits(bits)

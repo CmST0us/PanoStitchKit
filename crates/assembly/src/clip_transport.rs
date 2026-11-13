@@ -84,6 +84,17 @@ fn is_would_block(err: &Error) -> bool {
     err.code() == ErrorCode::WouldBlock
 }
 
+/// 把容器原始 tick 换算成微秒，用于跨流比较先后（视频与音频时间基不同）。
+fn timing_microseconds(timing: &pano_container_osv::PacketTiming) -> Option<f64> {
+    let ticks = timing.presentation_ticks?;
+    let numerator = f64::from(timing.time_base.numerator);
+    let denominator = f64::from(timing.time_base.denominator);
+    if denominator == 0.0 {
+        return None;
+    }
+    Some(ticks as f64 * numerator / denominator * 1_000_000.0)
+}
+
 /// 搬运一条 OSV 片段穿过全景会话并封装进 MP4。
 ///
 /// # Errors
@@ -109,6 +120,9 @@ pub fn transport_clip(
     let mut report = ClipTransportReport::default();
     let mut pending: Option<CameraVideoPacket> = None;
     let mut stall_rounds = 0;
+    // 已搬运视频的最大显示时间（微秒）。截断导出（max_frame_pairs）时用来界定
+    // 应当补喂的音频范围，避免声明了音轨却没有 packet 导致封装收尾失败。
+    let mut video_bound_us: Option<f64> = None;
 
     while pending.is_some()
         || (options.max_frame_pairs == 0 || report.video_packets_in < options.max_frame_pairs * 2)
@@ -121,6 +135,9 @@ pub fn transport_clip(
 
             match packet {
                 DemuxedPacket::Camera(video) => {
+                    if let Some(us) = timing_microseconds(&video.original_timing) {
+                        video_bound_us = Some(video_bound_us.map_or(us, |last| last.max(us)));
+                    }
                     pending = Some(video);
                     report.video_packets_in += 1;
                 }
@@ -178,6 +195,27 @@ pub fn transport_clip(
                 .with("rounds", stall_rounds.to_string())
                 .with("video_packets_in", report.video_packets_in.to_string())
                 .with("samples_out", report.samples_out.to_string()));
+            }
+        }
+    }
+
+    // 截断导出时主循环会在读到音频包之前就停下（DJI OSV 的音频不与前几帧视频交错）。
+    // 这里继续读到 EOF，只补喂显示时间落在已搬运视频范围内的音频包，保证声明的音轨
+    // 都有 packet；完整导出时主循环已读到 EOF，此循环立即结束。
+    if !audio_stream_indices.is_empty() {
+        if let Some(bound_us) = video_bound_us {
+            while let Some(packet) = demuxer.read_packet()? {
+                if let DemuxedPacket::Opaque(opaque) = packet {
+                    if !audio_stream_indices.contains(&opaque.stream_index) {
+                        continue;
+                    }
+                    let within = timing_microseconds(&opaque.original_timing)
+                        .is_some_and(|us| us <= bound_us);
+                    if within {
+                        muxer.write_audio_packet(&opaque)?;
+                        report.audio_packets_in += 1;
+                    }
+                }
             }
         }
     }

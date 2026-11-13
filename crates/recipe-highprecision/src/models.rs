@@ -81,6 +81,16 @@ fn tensor(name: &str, shape: &[usize]) -> CoreMlTensor {
         name: name.to_owned(),
         shape: shape.to_vec(),
         data_type: CoreMlDataType::Float32,
+        trusted_finite: false,
+    }
+}
+
+/// u8 派生输入（packHigh/areaPack 的 u8→f32 归一化）：由构造保证有限，跳过进模型前全量扫描。
+/// 仅用于确由解码帧 u8 派生的张量；模型输出派生张量一律用 [`tensor`]。
+fn tensor_trusted(name: &str, shape: &[usize]) -> CoreMlTensor {
+    CoreMlTensor {
+        trusted_finite: true,
+        ..tensor(name, shape)
     }
 }
 
@@ -290,12 +300,12 @@ fn post_resources(geometry: usize, stage: usize) -> Vec<CoreMlResource> {
 
 fn warp_inputs(width: usize, height: usize) -> Vec<CoreMlTensor> {
     vec![
-        tensor("image_hr_00", &[1, 3, height, width]),
-        tensor("image_hr_01", &[1, 3, height, width]),
+        tensor_trusted("image_hr_00", &[1, 3, height, width]),
+        tensor_trusted("image_hr_01", &[1, 3, height, width]),
         tensor("flow_lr_00", &[1, 2, 96, 768]),
         tensor("flow_lr_01", &[1, 2, 96, 768]),
-        tensor("mask_lr_00", &[1, 3, 96, 768]),
-        tensor("mask_lr_01", &[1, 3, 96, 768]),
+        tensor_trusted("mask_lr_00", &[1, 3, 96, 768]),
+        tensor_trusted("mask_lr_01", &[1, 3, 96, 768]),
     ]
 }
 
@@ -339,8 +349,8 @@ impl BackboneModel {
             package_name: "HighPrecision NNBackbone.mlmodelc".to_owned(),
             resources: backbone_resources(),
             inputs: vec![
-                tensor("image_00", &[1, 3, 96, 768]),
-                tensor("image_01", &[1, 3, 96, 768]),
+                tensor_trusted("image_00", &[1, 3, 96, 768]),
+                tensor_trusted("image_01", &[1, 3, 96, 768]),
             ],
             outputs: vec![
                 tensor("features_s16_00", &[2, 192, 6, 48]),
@@ -422,8 +432,8 @@ impl FlowModel {
             package_name: "HighPrecision NNFlow.mlmodelc".to_owned(),
             resources: flow_resources(),
             inputs: vec![
-                tensor("image_00", &[1, 3, 96, 768]),
-                tensor("image_01", &[1, 3, 96, 768]),
+                tensor_trusted("image_00", &[1, 3, 96, 768]),
+                tensor_trusted("image_01", &[1, 3, 96, 768]),
                 tensor("features_s16_00_0", &[2, 192, 6, 48]),
                 tensor("features_s16_00_1", &[2, 192, 6, 48]),
                 tensor("features_s16_00_2", &[2, 192, 6, 48]),

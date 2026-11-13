@@ -53,6 +53,17 @@ struct WorkbenchState {
     active_export: Option<ExportTaskHandle>,
 }
 
+/// 把秒数格式化为可读时长（分秒或秒）。
+fn format_duration(secs: f64) -> String {
+    if secs >= 60.0 {
+        let minutes = (secs / 60.0).floor() as u64;
+        let rest = secs - (minutes as f64) * 60.0;
+        format!("{minutes} 分 {rest:.1} 秒")
+    } else {
+        format!("{secs:.1} 秒")
+    }
+}
+
 fn main() -> Result<()> {
     let app = AppWindow::new().map_err(|e| {
         Error::new(
@@ -150,18 +161,36 @@ fn main() -> Result<()> {
                         "未检测到标定数据".to_string()
                     };
 
+                    // 真实帧率（来自元数据 sensor_frame_rate），缺失显示 "--"，不硬编码。
+                    let fps = meta.clip.sensor_frame_rate;
+                    let frame_rate = match fps {
+                        Some(f) if f > 0.0 => format!("{f:.2} FPS"),
+                        _ => "--".to_string(),
+                    };
+                    // 真实时长 = 视频帧数 / 帧率（每视频帧恰有一条 IMU 帧）。
+                    let duration = match fps {
+                        Some(f) if f > 0.0 => {
+                            format_duration(meta.imu_frames.len() as f64 / f64::from(f))
+                        }
+                        _ => format!("{} 帧", meta.imu_frames.len()),
+                    };
+                    // 真实色彩域与位深（探测容器流信息），无法取得显示 "--"，不凭空填充。
+                    let (color_space, bit_depth) = extractor::probe_color_info(&path);
+
                     ui.set_metadata(MetadataInfo {
                         product_name: p_name.into(),
                         dimensions: dim_str.into(),
-                        frame_rate: "29.97 FPS".into(),
-                        duration: format!("{} 采样", meta.sample_count).into(),
+                        frame_rate: frame_rate.into(),
+                        duration: duration.into(),
                         imu_count: imu_count.into(),
                         calib_status: calib_str.into(),
-                        color_space: "Rec.709".into(),
-                        bit_depth: "10-bit P010".into(),
+                        color_space: color_space.into(),
+                        bit_depth: bit_depth.into(),
                     });
 
-                    let max_frame = meta.sample_count.saturating_sub(1) as i32;
+                    // 帧号范围用真实视频帧数（与播放器 max_frames、导出 frame_count 同源），
+                    // 而非元数据样本总数（两轨合计约 2x），否则时间轴上半区是死区。
+                    let max_frame = meta.imu_frames.len().saturating_sub(1) as i32;
                     ui.set_preview_max_frame(max_frame.max(1));
 
                     // 保存状态
@@ -174,6 +203,8 @@ fn main() -> Result<()> {
                     guard.metadata = Some(meta.clone());
                     drop(guard);
 
+                    // 装载/首帧解算期间点亮加载遮罩（帧落地后由 render_and_push 熄灭）。
+                    ui.set_is_preview_loading(true);
                     // 通知播放器装载该素材源并即时就绪
                     player_clone.load_source(path, meta);
                 }
@@ -188,6 +219,23 @@ fn main() -> Result<()> {
                         color_space: "--".into(),
                         bit_depth: "--".into(),
                     });
+                    // 坏素材：回退已被更新的输入/输出路径与状态，清空预览回诚实占位，
+                    // 熄灭 READY 绿标并禁用导出按钮，避免在新文件名下冒充旧素材。
+                    ui.set_input_path("".into());
+                    ui.set_input_name("".into());
+                    ui.set_output_path("".into());
+                    ui.set_output_name("".into());
+                    ui.set_preview_max_frame(1);
+                    ui.set_is_preview_loading(false);
+                    let mut guard = match state_clone.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.input_path = None;
+                    guard.output_path = None;
+                    guard.metadata = None;
+                    drop(guard);
+                    player_clone.clear_source();
                 }
             }
         });

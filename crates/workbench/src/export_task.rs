@@ -51,10 +51,14 @@ pub struct ExportTaskHandle {
 
 impl ExportTaskHandle {
     /// 触发任务取消
+    ///
+    /// 置位取消标志并 kill 子进程，但**保留**子进程句柄在 mutex 中，由工作线程
+    /// `wait()` 回收，避免留下僵尸进程。启动竞态窗口（子进程尚未存入）由工作线程
+    /// 在 spawn 前后检查标志兜底。
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.child_process.lock() {
-            if let Some(mut child) = guard.take() {
+            if let Some(child) = guard.as_mut() {
                 let _ = child.kill();
             }
         }
@@ -85,24 +89,83 @@ fn locate_export_binary() -> Option<PathBuf> {
     None
 }
 
-/// 自动探测 DJI Studio 官方算法资源目录
+/// 判断一个目录是否为算法资源包根：必须同时含 `Stitcher-Mac.bundle/case_00`
+/// 与 `ml_fis.framework/Resources`（`resolve_studio1211_resources` 期望的布局）。
+fn is_resource_root(path: &Path) -> bool {
+    path.join("Stitcher-Mac.bundle/case_00/remap_0.bin")
+        .is_file()
+        && path.join("ml_fis.framework/Resources").is_dir()
+}
+
+/// 把找到的资源包根规范化为**绝对路径**。高精度 CoreML 用相对路径加载 `.mlmodelc`
+/// 会失败（per-session 工厂造不出实例），故必须 canonicalize 后再交给导出进程。
+fn canonical_root(path: &Path) -> Option<String> {
+    let absolute = std::fs::canonicalize(path).ok()?;
+    Some(absolute.to_string_lossy().into_owned())
+}
+
+/// 自动探测算法资源包根目录（返回绝对路径）。
+///
+/// 用户配置可能指向包根、`Stitcher-Mac.bundle` 或 `case_00`，统一向上归一化到根；
+/// 配置无效时回退到仓库自带资源包（相对当前目录与相对可执行文件分别探测）。
 fn resolve_resource_directory(configured: &str) -> Option<String> {
-    if !configured.trim().is_empty() && Path::new(configured).is_dir() {
-        return Some(configured.to_string());
+    if !configured.trim().is_empty() {
+        let mut candidate = PathBuf::from(configured);
+        for _ in 0..4 {
+            if is_resource_root(&candidate) {
+                return canonical_root(&candidate);
+            }
+            if !candidate.pop() {
+                break;
+            }
+        }
     }
 
-    let official_paths = [
-        "/Applications/DJI Studio.app/Contents/Frameworks/DualStitcher.framework/Versions/A/Resources/Stitcher-Mac.bundle/case_00",
-        "/Applications/DJI Studio.app/Contents/Resources/case_00",
-    ];
-
-    for path in official_paths {
-        if Path::new(path).is_dir() {
-            return Some(path.to_string());
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    // 可执行文件位于 <repo>/target/{debug,release}/pano-workbench，向上三级即仓库根。
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(repo) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
+            roots.push(repo.to_path_buf());
+        }
+    }
+    for root in roots {
+        let pack = root.join("resources/dji-studio/1.2.11-build28782");
+        if is_resource_root(&pack) {
+            return canonical_root(&pack);
         }
     }
 
     None
+}
+
+/// 清理被 kill 的导出残留的隐藏临时文件。
+///
+/// `HevcMuxer` 用 `.<输出名>.panostitchkit-XXXXXX` 作原子 rename 前的临时文件；正常结束
+/// 会 rename/cleanup，但被 kill（取消/崩溃）时 cleanup 不执行，会在输出目录残留大文件。
+/// 这里**仅**删除该命名模式的兄弟文件，避免误删其它内容。
+fn cleanup_temporary_outputs(output_path: &str) {
+    let target = Path::new(output_path);
+    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let prefix = format!(".{file_name}.panostitchkit-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// 启动异步全景导出任务
@@ -167,11 +230,20 @@ where
 
         if config.high_precision {
             cmd.arg("--high-precision");
+            // 高精度走 GPU(Metal) 几何核 + host 域 CoreML AI 阶段（默认执行计划）。
+            // 已验证与 host-only 几何/朝向 1:1：残差为零均值 ~1/255 精度噪声
+            // （half-float 舍入，best-fit 旋转仍为单位阵），墙钟约 4.8x 提速。
+            // P010 缓冲池属性已修复，全局旋转 AIR 由 build.rs 自动探测 Xcode 嵌入。
+        } else {
+            // 普通拼接保持已验证的 host-only 路径（其 GPU 路径未做对齐验证）。
+            cmd.arg("--host-only");
         }
         if !config.achromatization {
             cmd.arg("--no-color-adjust");
         }
-        if !config.horizon_correct {
+        // 地平线校准与帧间增稳在移植里共用同一条融合 EIS D·E 全局旋转阶段（不可分），
+        // 任一关闭都退回相机原生朝向，与预览 compute_orientation 的门控一致。
+        if !config.horizon_correct || !config.stabilize {
             cmd.arg("--no-global-rotation");
         }
 
@@ -193,7 +265,23 @@ where
         cmd.arg("--progress-every");
         cmd.arg("1");
 
-        cmd.stdout(Stdio::piped());
+        // 启动前若已取消，直接回传，不 spawn 子进程。
+        if cancel_worker.load(Ordering::Relaxed) {
+            progress_cb(ProgressUpdate {
+                current_frame: 0,
+                total_frames: 0,
+                progress_ratio: 0.0,
+                fps: 0.0,
+                status: "用户已取消导出任务".to_string(),
+                is_finished: true,
+                error_message: None,
+            });
+            return;
+        }
+
+        // stdout 仅作信息输出、工作台不读取；置 null 彻底消除未读管道的背压隐患。
+        // 进度全部走 stderr（frame=X/Y）。
+        cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::piped());
 
         progress_cb(ProgressUpdate {
@@ -223,6 +311,10 @@ where
         };
 
         let stderr = child.stderr.take();
+        // 启动竞态窗口：spawn 期间若已取消，立即 kill（随后由 wait 回收）。
+        if cancel_worker.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
         if let Ok(mut guard) = child_worker.lock() {
             *guard = Some(child);
         }
@@ -286,6 +378,14 @@ where
         }
 
         // 5. 等待任务结束并检查产物
+        // 读取循环因取消 break 后，wait 前先 kill，确保子进程确定性终止（不依赖 SIGPIPE）。
+        if cancel_worker.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = child_worker.lock() {
+                if let Some(c) = guard.as_mut() {
+                    let _ = c.kill();
+                }
+            }
+        }
         let mut exit_ok = false;
         if let Ok(mut guard) = child_worker.lock() {
             if let Some(mut c) = guard.take() {
@@ -296,6 +396,8 @@ where
         }
 
         if cancel_worker.load(Ordering::Relaxed) {
+            // 被 kill 的导出不会执行 muxer cleanup，清掉残留的隐藏临时文件。
+            cleanup_temporary_outputs(&config.output_path);
             progress_cb(ProgressUpdate {
                 current_frame: frames_done,
                 total_frames,

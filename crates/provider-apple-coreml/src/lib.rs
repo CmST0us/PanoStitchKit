@@ -86,6 +86,10 @@ pub struct CoreMlTensor {
     pub shape: Vec<usize>,
     /// 模型声明的元素类型。
     pub data_type: CoreMlDataType,
+    /// 输入是否由构造保证有限（如 u8→f32 归一化派生），可跳过进模型前的全量 finite 扫描。
+    /// 仅对**确由 u8 派生**的输入置真；模型输出派生的输入必须保持假以保留 NaN 拦截。
+    /// 等价性仅在有限输入域成立：置真即断言该输入永不含非有限值。
+    pub trusted_finite: bool,
 }
 
 impl CoreMlTensor {

@@ -259,17 +259,40 @@ impl MetalPrepare {
             buffer: ptr::null_mut(),
             contents: ptr::null_mut(),
         }; 9];
+        // 输入零拷贝借用（与 pack_into 同款）：紧密排列且页对齐时直接借 host 租约内存，
+        // 省去每帧 width*height*4 字节的逐行拷贝。数值不变由构造保证：pyramid/areaPack
+        // 收到的字节完全相同。生存期不变量：输入租约 `image` 活过整个 prepare()，且
+        // batch.append(..., true) 在返回前等待 GPU 完成——若未来把此批改异步，必须延长
+        // 租约到对应 GPU event 完成（阶段4b 前置不变量）。
+        let plane = d.width as usize * d.height as usize;
+        let borrowed_input = if image.row_stride == d.width as usize * 4 {
+            // SAFETY: `ctx.device()` 存活；`image.data` 覆盖 `plane * 4` 字节；持有自动释放池。
+            unsafe {
+                borrow_shared_buffer(ctx.device(), image.data.as_ptr().cast::<c_void>(), plane * 4)
+            }
+        } else {
+            ptr::null_mut()
+        };
         for i in 0..9 {
+            if i == 0 && !borrowed_input.is_null() {
+                // 借用成功：跳过 "input" cache 分配，pyramid 直接读借用缓冲（contents 不被读取）。
+                buffers[0] = MappedBuffer {
+                    buffer: borrowed_input,
+                    contents: ptr::null_mut(),
+                };
+                continue;
+            }
             buffers[i] = guard.cache.buffer(names[i], sizes[i])?;
         }
-
-        let row_bytes = d.width as usize * 4;
-        for y in 0..d.height as usize {
-            let src = &image.row(y)[..row_bytes];
-            // SAFETY: `buffers[0]` 分配了 `width * height * 4` 字节，`y * row_bytes` 在界内。
-            let dst = unsafe { buffers[0].contents.cast::<u8>().add(y * row_bytes) };
-            // SAFETY: 源与目标不重叠，且此时无在途 GPU 命令。
-            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, row_bytes) };
+        if borrowed_input.is_null() {
+            let row_bytes = d.width as usize * 4;
+            for y in 0..d.height as usize {
+                let src = &image.row(y)[..row_bytes];
+                // SAFETY: `buffers[0]` 分配了 `width * height * 4` 字节，`y * row_bytes` 在界内。
+                let dst = unsafe { buffers[0].contents.cast::<u8>().add(y * row_bytes) };
+                // SAFETY: 源与目标不重叠，且此时无在途 GPU 命令。
+                unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, row_bytes) };
+            }
         }
 
         let pyr = ctx.compute_pipeline("pyramid")?;

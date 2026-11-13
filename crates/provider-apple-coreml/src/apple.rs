@@ -481,8 +481,8 @@ pub(crate) fn predict(
             ));
         }
         // **非有限值在进模型之前就拦住。** 让它进去的话输出会是一片 NaN，而那看起来
-        // 像是模型坏了。
-        if !all_finite(input) {
+        // 像是模型坏了。u8 派生输入（trusted_finite）由构造保证有限，跳过全量扫描。
+        if !tensor.trusted_finite && !all_finite(input) {
             return Err(error(
                 ErrorCode::InvalidArgument,
                 format!("输入张量里有非有限值：{}", tensor.name),
