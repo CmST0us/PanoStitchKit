@@ -311,15 +311,20 @@ fn main() -> Result<()> {
             player_clone.set_yaw(yaw);
             player_clone.set_mode(mode_idx);
 
+            let Some(ui) = app_weak.upgrade() else { return };
+            let options = PreviewRenderOptions {
+                high_precision: ui.get_opt_high_precision(),
+                horizon_correct: ui.get_opt_horizon_correct(),
+                stabilize: ui.get_opt_stabilize(),
+                achromatization: ui.get_opt_achromatization(),
+                pitch_deg: ui.get_panorama_pitch(),
+                fov_deg: ui.get_panorama_fov(),
+            };
+            // 同步俯仰/视场角给后台播放器，使播放中拖动环顾、滚轮缩放也即时生效。
+            player_clone.set_options(options);
+
             // 若当前未播放，立即触发视口重绘以获得平滑即时拖动响应
             if !player_clone.is_playing() {
-                let Some(ui) = app_weak.upgrade() else { return };
-                let options = PreviewRenderOptions {
-                    high_precision: ui.get_opt_high_precision(),
-                    horizon_correct: ui.get_opt_horizon_correct(),
-                    stabilize: ui.get_opt_stabilize(),
-                    achromatization: ui.get_opt_achromatization(),
-                };
                 let mut guard = match preview_engine_clone.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
@@ -355,6 +360,8 @@ fn main() -> Result<()> {
                 horizon_correct: ui.get_opt_horizon_correct(),
                 stabilize: ui.get_opt_stabilize(),
                 achromatization: ui.get_opt_achromatization(),
+                pitch_deg: ui.get_panorama_pitch(),
+                fov_deg: ui.get_panorama_fov(),
             };
 
             // 同步给后台实时播放调度器

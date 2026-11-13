@@ -254,7 +254,7 @@ fn run_playback_loop(
     let mut current_frame: usize = 0;
     let mut max_frames: usize = 100;
     let mut yaw_deg: f32 = 0.0;
-    let mut mode_idx: i32 = 0;
+    let mut mode_idx: i32 = 3; // 默认全景播放器透视视角（与 UI preview_mode 默认一致）
     let mut options = PreviewRenderOptions::default();
 
     let mut current_path: Option<PathBuf> = None;

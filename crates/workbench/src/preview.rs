@@ -124,13 +124,128 @@ fn mat3_vec(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// 预览单目源的最大边长。原片单目（如 3840×3840）降采样到此尺寸再做 remap 采样，
+/// 降低内存带宽、提升缓存命中；**仅预览**，导出链路仍用全分辨率。1080 为偶数，保证
+/// 4:2:0 色度半高/半宽整除。
+const PREVIEW_MAX_EYE_DIM: u32 = 1080;
+
+/// P010（4:2:0，10-bit 左对齐存于 u16）面积平均降采样到最大边 `max_dim`。
+///
+/// 亮度按目标像素的源 footprint 做盒式平均；色度按 Cb/Cr **分别**平均（绝不把交错的
+/// Cb、Cr 混在一起），保持 4:2:0 配对。源不大于 `max_dim` 时原样克隆。按目标行 rayon 并行。
+fn downsample_p010(buf: &P010Buffer, max_dim: u32) -> P010Buffer {
+    let (w, h) = (buf.width, buf.height);
+    let max_wh = w.max(h);
+    if max_wh <= max_dim || max_wh == 0 {
+        return buf.clone();
+    }
+    // 保持宽高比，目标宽高取偶数（色度半宽/半高需整除）。
+    let tw = ((u64::from(w) * u64::from(max_dim) / u64::from(max_wh)) as u32).max(2) & !1;
+    let th = ((u64::from(h) * u64::from(max_dim) / u64::from(max_wh)) as u32).max(2) & !1;
+    let (wu, hu, tu, tv) = (w as usize, h as usize, tw as usize, th as usize);
+
+    let mut luma = vec![0u16; tu * tv];
+    luma.par_chunks_mut(tu).enumerate().for_each(|(ty, row)| {
+        let sy0 = ty * hu / tv;
+        let sy1 = ((ty + 1) * hu / tv).max(sy0 + 1).min(hu);
+        for (tx, dst) in row.iter_mut().enumerate() {
+            let sx0 = tx * wu / tu;
+            let sx1 = ((tx + 1) * wu / tu).max(sx0 + 1).min(wu);
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    sum += u64::from(buf.luma[sy * wu + sx]);
+                    cnt += 1;
+                }
+            }
+            *dst = (sum / cnt.max(1)) as u16;
+        }
+    });
+
+    // 色度：源 (h/2) 行 × w 个 u16（w/2 对 CbCr）；目标 (th/2) 行 × tw 个 u16。
+    let src_ch_rows = hu / 2;
+    let dst_ch_rows = tv / 2;
+    let src_pairs = wu / 2;
+    let dst_pairs = tu / 2;
+    let mut chroma = vec![0u16; tu * dst_ch_rows];
+    chroma
+        .par_chunks_mut(tu)
+        .enumerate()
+        .for_each(|(cty, row)| {
+            let sy0 = cty * src_ch_rows / dst_ch_rows;
+            let sy1 = ((cty + 1) * src_ch_rows / dst_ch_rows).max(sy0 + 1).min(src_ch_rows);
+            for ctx in 0..dst_pairs {
+                let sx0 = ctx * src_pairs / dst_pairs;
+                let sx1 = ((ctx + 1) * src_pairs / dst_pairs).max(sx0 + 1).min(src_pairs);
+                let mut sum_cb = 0u64;
+                let mut sum_cr = 0u64;
+                let mut cnt = 0u64;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let idx = sy * wu + sx * 2;
+                        sum_cb += u64::from(buf.chroma[idx]);
+                        sum_cr += u64::from(buf.chroma[idx + 1]);
+                        cnt += 1;
+                    }
+                }
+                let c = cnt.max(1);
+                row[ctx * 2] = (sum_cb / c) as u16;
+                row[ctx * 2 + 1] = (sum_cr / c) as u16;
+            }
+        });
+
+    P010Buffer {
+        width: tw,
+        height: th,
+        luma,
+        chroma,
+    }
+}
+
 /// 视口实时拼接参数选项（对应 DJI Studio 官方 PanoramaFilterViewModel 的开关）。
 ///
+/// 把用户俯仰（pitch）折叠进朝向矩阵：`orientation · R_pitch`。
+///
+/// yaw 由经度循环移位单独处理（正确的 360° 平移）；pitch 绕相机 X 轴旋转采样射线，
+/// 与 EIS 朝向同序叠加。pitch=0 时原样返回 orientation，保持既有快路径。
+fn view_rotation(orientation: Option<Mat3>, pitch_deg: f32) -> Option<Mat3> {
+    if pitch_deg == 0.0 {
+        return orientation;
+    }
+    let p = f64::from(pitch_deg) * std::f64::consts::PI / 180.0;
+    let (s, c) = p.sin_cos();
+    let pitch: Mat3 = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+    Some(match orientation {
+        Some(o) => mat3_mul(&o, &pitch),
+        None => pitch,
+    })
+}
+
+/// 透视播放器的「相机方向 → 原生帧方向」合成矩阵 `A · R_yaw · R_pitch`。
+///
+/// 相机本地系：前向 +Z、右 +X、上 -Y（与 `equirect_ray` 的 +Y 朝下约定一致）。
+/// yaw 绕 Y 轴（水平环顾），pitch 绕 X 轴（俯仰，正=抬头）。朝向矩阵 A 与等距展开
+/// 同源（DJI EIS 直立→原生），故透视中心像素与等距展开中心像素指向同一方向。
+fn perspective_matrix(yaw_rad: f32, pitch_deg: f32, orientation: Option<Mat3>) -> Mat3 {
+    let y = f64::from(yaw_rad);
+    let p = f64::from(pitch_deg) * std::f64::consts::PI / 180.0;
+    let (sy, cy) = y.sin_cos();
+    let (sp, cp) = p.sin_cos();
+    let r_yaw: Mat3 = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+    let r_pitch: Mat3 = [[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]];
+    let view = mat3_mul(&r_yaw, &r_pitch);
+    match orientation {
+        Some(a) => mat3_mul(&a, &view),
+        None => view,
+    }
+}
+
 /// 预览一律用真实出厂标定驱动的 `build_panorama_remap` 投影与真实接缝权重渲染，
 /// **不再**用假抖动 / 假倾角 / 假色彩乘数去"模拟"这些开关。朝向已接入 DJI 真实 EIS 链
 /// （`osmo360_global_rotation`），输出与 DJI 一样直立。颜色补偿与高精度接缝内核仍属
 /// 后续阶段，接入前这些开关在预览里不产生假效果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewRenderOptions {
     /// 拼接模式：false: 光流拼接 (Optical Flow), true: 高精度拼接 (High-Precision)
     pub high_precision: bool,
@@ -144,6 +259,10 @@ pub struct PreviewRenderOptions {
     pub stabilize: bool,
     /// 消色差 / 颜色补偿 (Achromatization)：消除双目光照与色彩阶跃
     pub achromatization: bool,
+    /// 视角俯仰 (Pitch)，度，-90~90。拖动视口垂直方向改变，绕相机 X 轴旋转采样射线。
+    pub pitch_deg: f32,
+    /// 透视播放器垂直视场角 (FOV)，度。滚轮缩放改变；越小越「放大」。仅透视模式生效。
+    pub fov_deg: f32,
 }
 
 impl Default for PreviewRenderOptions {
@@ -153,6 +272,8 @@ impl Default for PreviewRenderOptions {
             horizon_correct: true,
             stabilize: true,
             achromatization: true,
+            pitch_deg: 0.0,
+            fov_deg: 90.0,
         }
     }
 }
@@ -166,6 +287,8 @@ pub enum PreviewMode {
     DualFisheye,
     /// 接缝带重叠区 (Seam Blend)
     SeamBlend,
+    /// 全景播放器透视视角 (Perspective / Rectilinear)：有限视场角虚拟相机，拖动环顾、滚轮缩放。
+    Perspective,
 }
 
 impl PreviewMode {
@@ -174,6 +297,7 @@ impl PreviewMode {
         match index {
             1 => Self::DualFisheye,
             2 => Self::SeamBlend,
+            3 => Self::Perspective,
             _ => Self::Equirectangular,
         }
     }
@@ -205,9 +329,17 @@ impl PreviewEngine {
         }
     }
 
-    /// 设置当前已解码的双目真实画面帧
+    /// 设置当前已解码的双目真实画面帧。
+    ///
+    /// 预览专用：把单目源降采样到 [`PREVIEW_MAX_EYE_DIM`]（如 3840→1080）再缓存，remap
+    /// 与采样都在降采样后的源上进行，省内存带宽。导出链路不经此引擎，仍用全分辨率。
     pub fn set_decoded_frame(&mut self, frame: Option<DecodedFramePair>) {
-        self.cached_frame = frame;
+        self.cached_frame = frame.map(|pair| DecodedFramePair {
+            master: Arc::new(downsample_p010(&pair.master, PREVIEW_MAX_EYE_DIM)),
+            slave: Arc::new(downsample_p010(&pair.slave, PREVIEW_MAX_EYE_DIM)),
+            presentation_time: pair.presentation_time,
+            frame_index: pair.frame_index,
+        });
     }
 
     /// 获取当前是否有真实解码帧
@@ -282,6 +414,19 @@ impl PreviewEngine {
                         options,
                     );
                 }
+                PreviewMode::Perspective => {
+                    self.draw_real_perspective(
+                        pixels,
+                        self.width,
+                        self.height,
+                        &frames.master,
+                        &frames.slave,
+                        metadata,
+                        yaw_rad,
+                        frame_idx,
+                        options,
+                    );
+                }
             }
         } else {
             // 未载入真实帧时使用模拟几何网格作为引导
@@ -309,6 +454,17 @@ impl PreviewEngine {
                 }
                 PreviewMode::SeamBlend => {
                     Self::draw_simulated_seam(pixels, self.width, self.height, yaw_rad);
+                }
+                PreviewMode::Perspective => {
+                    Self::draw_simulated_equirectangular(
+                        pixels,
+                        self.width,
+                        self.height,
+                        yaw_rad,
+                        has_calib,
+                        frame_idx,
+                        options,
+                    );
                 }
             }
         }
@@ -432,6 +588,7 @@ impl PreviewEngine {
         // 任一关闭都退回相机原生朝向，与导出的 --no-global-rotation 一致。
         let orientation =
             self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
+        let view = view_rotation(orientation, options.pitch_deg);
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             Self::draw_simulated_equirectangular(
                 pixels,
@@ -470,7 +627,7 @@ impl PreviewEngine {
                     .for_each(|(y, row)| {
                         for x in 0..width {
                             let index =
-                                Self::oriented_remap_index(x, y, w, h, shift, orientation.as_ref());
+                                Self::oriented_remap_index(x, y, w, h, shift, view.as_ref());
                             let point = &remap.points[index];
                             let yn = index / width;
                             let (r, g, b) = if (r0..r1).contains(&yn) {
@@ -495,7 +652,7 @@ impl PreviewEngine {
             .enumerate()
             .for_each(|(y, row)| {
                 for x in 0..width {
-                    let index = Self::oriented_remap_index(x, y, w, h, shift, orientation.as_ref());
+                    let index = Self::oriented_remap_index(x, y, w, h, shift, view.as_ref());
                     let point = &remap.points[index];
                     let (r, g, b) = Self::blend_remap_point(point, master, slave);
                     let offset = x * 3;
@@ -530,6 +687,7 @@ impl PreviewEngine {
         };
         let orientation =
             self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
+        let view = view_rotation(orientation, options.pitch_deg);
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             return;
         };
@@ -543,7 +701,7 @@ impl PreviewEngine {
             .enumerate()
             .for_each(|(y, row)| {
                 for x in 0..width {
-                    let index = Self::oriented_remap_index(x, y, w, h, shift, orientation.as_ref());
+                    let index = Self::oriented_remap_index(x, y, w, h, shift, view.as_ref());
                     let point = &remap.points[index];
                     let both_valid =
                         (point.valid & MASTER_VALID != 0) && (point.valid & SLAVE_VALID != 0);
@@ -556,6 +714,239 @@ impl PreviewEngine {
                     }
                 }
             });
+    }
+
+    /// 全景播放器透视视角 (Perspective / Rectilinear)。
+    ///
+    /// 与等距展开共用同一张真实 remap 表与同一条 DJI 朝向/颜色补偿链路，只是把「输出像素
+    /// → 采样方向」换成透视投影：每个视口像素按视场角生成相机射线，经 `A·R_yaw·R_pitch`
+    /// 旋到原生帧，反投影到等距网格后**双线性插值** remap 点（鱼眼坐标/权重），再对高分辨率
+    /// 鱼眼源双线性采样。因此放大（小 FOV）时仍清晰，不出现等距网格的马赛克。不做任何假投影。
+    fn draw_real_perspective(
+        &mut self,
+        pixels: &mut [u8],
+        w: u32,
+        h: u32,
+        master: &P010Buffer,
+        slave: &P010Buffer,
+        metadata: Option<&VideoMetadata>,
+        yaw_rad: f32,
+        frame_idx: usize,
+        options: PreviewRenderOptions,
+    ) {
+        let Some(calib) = metadata.and_then(|m| m.calibration.as_ref()) else {
+            Self::draw_simulated_equirectangular(
+                pixels,
+                w,
+                h,
+                yaw_rad,
+                false,
+                0,
+                PreviewRenderOptions::default(),
+            );
+            return;
+        };
+        let orientation =
+            self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
+        let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
+            Self::draw_simulated_equirectangular(
+                pixels,
+                w,
+                h,
+                yaw_rad,
+                true,
+                0,
+                PreviewRenderOptions::default(),
+            );
+            return;
+        };
+
+        let m = perspective_matrix(yaw_rad, options.pitch_deg, orientation);
+        let fov = f64::from(options.fov_deg).clamp(20.0, 140.0);
+        let tan_half = (fov * std::f64::consts::PI / 180.0 * 0.5).tan();
+        let aspect = f64::from(w) / f64::from(h);
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        let width = w as usize;
+        let row_stride = (w * 3) as usize;
+
+        // 颜色补偿与等距展开一致：重叠带融合已校正条带，带外原色融合。
+        let comp_key = Self::compensation_key(calib, master, slave, w, h);
+        let comp = if options.achromatization
+            && self
+                .compensate_frame(&remap, master, slave, w, h, frame_idx, comp_key)
+                .is_some()
+        {
+            self.compensation_cache.as_ref().map(|c| {
+                (
+                    c.master.as_slice(),
+                    c.slave.as_slice(),
+                    c.seam_first_row,
+                    c.seam_height,
+                )
+            })
+        } else {
+            None
+        };
+
+        pixels
+            .par_chunks_exact_mut(row_stride)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let ny = ((y as f64 + 0.5) / hf * 2.0 - 1.0) * tan_half;
+                for x in 0..width {
+                    let nx = ((x as f64 + 0.5) / wf * 2.0 - 1.0) * tan_half * aspect;
+                    let inv = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+                    let dir = [nx * inv, ny * inv, inv];
+                    let world = mat3_vec(&m, dir);
+                    let (u, v) = ray_to_uv(world);
+                    let gx = u * wf - 0.5;
+                    let gy = v * hf - 0.5;
+                    let point = Self::interp_remap_point(&remap.points, gx, gy, w, h);
+                    let (r, g, b) = match comp {
+                        Some((cm, cs, r0, sh))
+                            if sh > 0 && gy >= r0 as f64 && gy < (r0 + sh) as f64 =>
+                        {
+                            Self::blend_corrected_bilinear(
+                                &point, cm, cs, gx, gy - r0 as f64, width, sh,
+                            )
+                        }
+                        _ => Self::blend_remap_point(&point, master, slave),
+                    };
+                    let offset = x * 3;
+                    row[offset] = r;
+                    row[offset + 1] = g;
+                    row[offset + 2] = b;
+                }
+            });
+    }
+
+    /// 在等距 remap 网格上按分数坐标 (gx, gy) 双线性插值出一个 [`RemapPoint`]。
+    ///
+    /// 经度方向环形、纬度方向夹取。鱼眼坐标按「有效角点」加权平均（无效角点不参与，避免
+    /// 视场边界把坐标拉飞）；融合权重直接双线性。透视放大时由此获得平滑的高分辨率采样。
+    fn interp_remap_point(
+        points: &[pano_recipe_studio1211::panorama_remap::RemapPoint],
+        gx: f64,
+        gy: f64,
+        w: u32,
+        h: u32,
+    ) -> pano_recipe_studio1211::panorama_remap::RemapPoint {
+        use pano_recipe_studio1211::panorama_remap::RemapPoint;
+        let width = w as usize;
+        let x0f = gx.floor();
+        let y0f = gy.floor();
+        let tx = (gx - x0f) as f32;
+        let ty = (gy - y0f) as f32;
+        let xi0 = (x0f as i32).rem_euclid(w as i32) as usize;
+        let xi1 = (xi0 + 1) % width;
+        let yi0 = (y0f as i32).clamp(0, h as i32 - 1) as usize;
+        let yi1 = (y0f as i32 + 1).clamp(0, h as i32 - 1) as usize;
+        let corners = [
+            (points[yi0 * width + xi0], (1.0 - tx) * (1.0 - ty)),
+            (points[yi0 * width + xi1], tx * (1.0 - ty)),
+            (points[yi1 * width + xi0], (1.0 - tx) * ty),
+            (points[yi1 * width + xi1], tx * ty),
+        ];
+        let mut mw_sum = 0.0_f32;
+        let mut mx = 0.0_f32;
+        let mut my = 0.0_f32;
+        let mut sw_sum = 0.0_f32;
+        let mut sx = 0.0_f32;
+        let mut sy = 0.0_f32;
+        let mut master_weight = 0.0_f32;
+        for (p, wt) in corners {
+            master_weight += p.master_weight * wt;
+            if p.valid & MASTER_VALID != 0 {
+                mw_sum += wt;
+                mx += p.master_x * wt;
+                my += p.master_y * wt;
+            }
+            if p.valid & SLAVE_VALID != 0 {
+                sw_sum += wt;
+                sx += p.slave_x * wt;
+                sy += p.slave_y * wt;
+            }
+        }
+        let master_ok = mw_sum > 1e-6;
+        let slave_ok = sw_sum > 1e-6;
+        if master_ok {
+            mx /= mw_sum;
+            my /= mw_sum;
+        }
+        if slave_ok {
+            sx /= sw_sum;
+            sy /= sw_sum;
+        }
+        RemapPoint {
+            master_x: mx,
+            master_y: my,
+            slave_x: sx,
+            slave_y: sy,
+            master_weight,
+            valid: u8::from(master_ok) * MASTER_VALID | u8::from(slave_ok) * SLAVE_VALID,
+        }
+    }
+
+    /// 透视模式下融合已校正条带：在分数条带坐标 (gx, gy_local) 上对两眼 RGBA 双线性采样，
+    /// 再按插值后的 novel-linear 权重融合。与 [`Self::blend_corrected`] 同权重同暗底。
+    fn blend_corrected_bilinear(
+        point: &pano_recipe_studio1211::panorama_remap::RemapPoint,
+        cm: &[u8],
+        cs: &[u8],
+        gx: f64,
+        gy_local: f64,
+        width: usize,
+        sh: usize,
+    ) -> (u8, u8, u8) {
+        if point.valid == 0 {
+            return (15, 17, 24);
+        }
+        let sample = |buf: &[u8]| -> (f32, f32, f32) {
+            let x0f = gx.floor();
+            let y0f = gy_local.floor();
+            let tx = (gx - x0f) as f32;
+            let ty = (gy_local - y0f) as f32;
+            let xi0 = (x0f as i32).rem_euclid(width as i32) as usize;
+            let xi1 = (xi0 + 1) % width;
+            let yi0 = (y0f as i32).clamp(0, sh as i32 - 1) as usize;
+            let yi1 = (y0f as i32 + 1).clamp(0, sh as i32 - 1) as usize;
+            let px = |xi: usize, yi: usize| -> (f32, f32, f32) {
+                let o = (yi * width + xi) * 4;
+                (
+                    f32::from(buf[o]),
+                    f32::from(buf[o + 1]),
+                    f32::from(buf[o + 2]),
+                )
+            };
+            let (r00, g00, b00) = px(xi0, yi0);
+            let (r10, g10, b10) = px(xi1, yi0);
+            let (r01, g01, b01) = px(xi0, yi1);
+            let (r11, g11, b11) = px(xi1, yi1);
+            let lerp = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+            (
+                lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), ty),
+                lerp(lerp(g00, g10, tx), lerp(g01, g11, tx), ty),
+                lerp(lerp(b00, b10, tx), lerp(b01, b11, tx), ty),
+            )
+        };
+        let mw = point.master_weight;
+        let sw = 1.0 - mw;
+        let (mr, mg, mb) = if point.valid & MASTER_VALID != 0 {
+            sample(cm)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let (sr, sg, sb) = if point.valid & SLAVE_VALID != 0 {
+            sample(cs)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        (
+            (mr * mw + sr * sw).clamp(0.0, 255.0) as u8,
+            (mg * mw + sg * sw).clamp(0.0, 255.0) as u8,
+            (mb * mw + sb * sw).clamp(0.0, 255.0) as u8,
+        )
     }
 
     /// 取（或按标定 + 尺寸重建）真实全景 remap 表。

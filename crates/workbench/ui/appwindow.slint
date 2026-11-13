@@ -61,8 +61,12 @@ export component AppWindow inherits Window {
 
     // 交互预览与实时播放状态
     in-out property <image> preview_image;
-    in-out property <int> preview_mode: 0; // 0: 等距柱状全景展开, 1: 双鱼眼对比, 2: 重叠接缝带
+    in-out property <int> preview_mode: 3; // 0: 等距展开, 1: 双鱼眼对比, 2: 接缝带, 3: 全景播放器透视
     in-out property <float> panorama_yaw: 0.0; // -180.0 ~ 180.0
+    in-out property <float> panorama_pitch: 0.0; // -90.0 ~ 90.0
+    in-out property <float> panorama_fov: 90.0; // 透视垂直视场角，20.0 ~ 140.0，滚轮缩放
+    property <length> drag-last-x: 0px;
+    property <length> drag-last-y: 0px;
     in-out property <int> preview_frame_index: 0;
     in-out property <int> preview_max_frame: 100;
     in-out property <bool> is_preview_loading: false;
@@ -611,6 +615,14 @@ export component AppWindow inherits Window {
                                 spacing: 2px;
 
                                 TabButton {
+                                    text: "全景播放器";
+                                    active: root.preview_mode == 3;
+                                    clicked => {
+                                        root.preview_mode = 3;
+                                        root.request_render_preview(root.preview_frame_index, root.panorama_yaw, 3);
+                                    }
+                                }
+                                TabButton {
                                     text: "全景等距展开";
                                     active: root.preview_mode == 0;
                                     clicked => {
@@ -661,6 +673,42 @@ export component AppWindow inherits Window {
                             width: 100%;
                             height: 100%;
                             image-fit: contain;
+                        }
+
+                        // 拖动改视角：水平拖=yaw（环顾），垂直拖=pitch（俯仰），抓取球面手感。
+                        // 透视播放器模式灵敏度=FOV/视口宽（1:1 抓取、随缩放自适应）；滚轮缩放 FOV。
+                        viewport_drag := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: grab;
+                            changed pressed => {
+                                if self.pressed {
+                                    root.drag-last-x = self.mouse-x;
+                                    root.drag-last-y = self.mouse-y;
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    if root.preview_mode == 3 {
+                                        root.panorama_yaw = Math.mod(root.panorama_yaw - ((self.mouse-x - root.drag-last-x) / 1px) * (root.panorama_fov / (self.width / 1px)) + 180.0, 360.0) - 180.0;
+                                        root.panorama_pitch = Math.max(-90.0, Math.min(90.0, root.panorama_pitch + ((self.mouse-y - root.drag-last-y) / 1px) * (root.panorama_fov / (self.width / 1px))));
+                                    } else {
+                                        root.panorama_yaw = Math.mod(root.panorama_yaw - ((self.mouse-x - root.drag-last-x) / 1px) * 0.25 + 180.0, 360.0) - 180.0;
+                                        root.panorama_pitch = Math.max(-90.0, Math.min(90.0, root.panorama_pitch + ((self.mouse-y - root.drag-last-y) / 1px) * 0.2));
+                                    }
+                                    root.drag-last-x = self.mouse-x;
+                                    root.drag-last-y = self.mouse-y;
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, root.preview_mode);
+                                }
+                            }
+                            scroll-event(event) => {
+                                if root.preview_mode == 3 {
+                                    root.panorama_fov = Math.max(20.0, Math.min(140.0, root.panorama_fov + (event.delta-y / 1px) * 0.05));
+                                    root.request_render_preview(root.preview_frame_index, root.panorama_yaw, root.preview_mode);
+                                    return accept;
+                                }
+                                return reject;
+                            }
                         }
 
                         // 未载入素材时的友好占位
@@ -750,7 +798,7 @@ export component AppWindow inherits Window {
                                 if root.is_playing: Rectangle { width: 1px; height: 12px; background: #262c3d; }
 
                                 Text {
-                                    text: root.preview_mode == 0 ? "EQUIRECTANGULAR (360°)" : (root.preview_mode == 1 ? "DUAL FISHEYE (RAW)" : "SEAM BLEND");
+                                    text: root.preview_mode == 3 ? "PERSPECTIVE PLAYER" : (root.preview_mode == 0 ? "EQUIRECTANGULAR (360°)" : (root.preview_mode == 1 ? "DUAL FISHEYE (RAW)" : "SEAM BLEND"));
                                     color: #94a3b8;
                                     font-size: 10px;
                                     font-weight: 700;
@@ -832,7 +880,7 @@ export component AppWindow inherits Window {
                                 Rectangle { width: 1px; height: 12px; background: #262c3d; }
 
                                 Text {
-                                    text: "YAW: " + round(root.panorama_yaw) + "°";
+                                    text: "YAW: " + round(root.panorama_yaw) + "°  PITCH: " + round(root.panorama_pitch) + "°  FOV: " + round(root.panorama_fov) + "°";
                                     color: #38bdf8;
                                     font-size: 10px;
                                     font-weight: 700;
@@ -999,6 +1047,7 @@ export component AppWindow inherits Window {
                                     text: "0°";
                                     clicked => {
                                         root.panorama_yaw = 0.0;
+                                        root.panorama_pitch = 0.0;
                                         root.request_render_preview(root.preview_frame_index, 0.0, root.preview_mode);
                                     }
                                 }
