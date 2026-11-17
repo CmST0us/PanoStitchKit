@@ -22,6 +22,8 @@ PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust �
 | `pano_provider_apple_video` | `pano-provider-apple-video` | `crates/provider-apple-video` |
 | `pano_provider_apple_coreml` | `pano-provider-apple-coreml` | `crates/provider-apple-coreml` |
 | `pano_provider_rockchip_{mpp,rga,rknn}` | `pano-provider-rockchip-{mpp,rga,rknn}` | `crates/provider-rockchip-*` |
+| `pano_provider_nvidia` | `pano-provider-nvidia` | `crates/provider-nvidia` |
+| （NVIDIA 原生绑定） | `pano-sys-nvidia` | `crates/sys-nvidia` |
 | `pano_container_*` | `pano-container-*` | `crates/container-*` |
 | `pano_camera_dji` | `pano-camera-dji` | `crates/camera-dji` |
 | `pano_recipe_studio1211`（含 `_gles`、`_metal`） | `pano-recipe-studio1211` | `crates/recipe-studio1211` |

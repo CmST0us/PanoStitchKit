@@ -121,7 +121,7 @@ pub fn register_high_precision(machine: &mut Machine, assets: &HighPrecisionAsse
     machine
         .registry()
         .add_per_session(K_HIGH_PRECISION_MODELS, host_dev, move || {
-            HighPrecisionInference::create_with_config(
+            match HighPrecisionInference::create_with_config(
                 &model_root,
                 band_w,
                 band_h,
@@ -130,12 +130,23 @@ pub fn register_high_precision(machine: &mut Machine, assets: &HighPrecisionAsse
                 host_access.clone(),
                 domains::HOST,
                 factory_config.clone(),
-            )
-            .ok()
-            .map(|instance| Arc::new(instance) as Arc<dyn InferenceProviding>)
+            ) {
+                Ok(instance) => Some(Arc::new(instance) as Arc<dyn InferenceProviding>),
+                Err(_) => None,
+            }
         })?;
 
-    machine.note_backend("highprecision.inference", true, "Core ML（每会话一个）");
+    machine.note_backend(
+        "highprecision.inference",
+        true,
+        if cfg!(target_vendor = "apple") {
+            "Core ML（每会话一个）"
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "CUDA MIL 执行器（同一份 Core ML 模型，每会话一个）"
+        } else {
+            "每会话一个"
+        },
+    );
     Ok(())
 }
 

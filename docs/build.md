@@ -2,16 +2,17 @@
 
 ## 1. 依赖
 
-| 依赖 | macOS arm64 | Linux RK3588 | 其他平台（`sdk-only`） |
-| --- | --- | --- | --- |
-| CMake 3.20+、C++20 编译器、Zlib | 需要 | 需要 | 需要 |
-| Ninja | 预设使用 | 预设使用 | 预设使用 |
-| pkg-config、FFmpeg（libavformat、libavcodec、libavutil） | 需要 | 需要 | 不需要 |
-| Xcode 与 Metal Toolchain（`air-as`、`metallib`） | 需要 | — | — |
-| Python 3 | 构建时生成 Metal 库 | — | — |
-| EGL/GLES 开发头 | — | 需要 | — |
-| MPP、RGA、RKNN 用户态库 | — | 随仓库提供 | — |
-| 内核驱动与设备访问权限 | — | 系统提供 | — |
+| 依赖 | macOS arm64 | Linux RK3588 | Linux x86_64 + NVIDIA | 其他平台（`sdk-only`） |
+| --- | --- | --- | --- | --- |
+| CMake 3.20+、C++20 编译器、Zlib | 需要 | 需要 | 需要 | 需要 |
+| Ninja | 预设使用 | 预设使用 | 预设使用 | 预设使用 |
+| pkg-config、FFmpeg（libavformat、libavcodec、libavutil） | 需要 | 需要 | 需要 | 不需要 |
+| Xcode 与 Metal Toolchain（`air-as`、`metallib`） | 需要 | — | — | — |
+| Python 3 | 构建时生成 Metal 库 | — | — | — |
+| EGL/GLES 开发头 | — | 需要 | 可选（GLES 探测） | — |
+| MPP、RGA、RKNN 用户态库 | — | 随仓库提供 | — | — |
+| NVIDIA 驱动（libcuda / libnvcuvid / libnvidia-encode） | — | — | 运行时加载，不链接 | — |
+| 内核驱动与设备访问权限 | — | 系统提供 | 系统提供 | — |
 
 如果缺少导出命令所需的依赖，CMake 会在配置阶段报错。
 
@@ -32,6 +33,29 @@ sudo apt-get install --no-install-recommends build-essential cmake ninja-build p
 ```
 
 随仓库提供的 MPP、RGA 用户态库要求 glibc 2.38 或更高版本（Ubuntu 24.04），RKNN runtime 版本为 2.3.2。内核驱动和 GPU/NPU 设备的访问权限由系统提供。
+
+### Linux x86_64 + NVIDIA
+
+```sh
+sudo apt-get install --no-install-recommends build-essential pkg-config \
+  zlib1g-dev libavformat-dev libavcodec-dev libavutil-dev
+```
+
+NVIDIA 的三个用户态库（`libcuda.so.1`、`libnvcuvid.so.1`、`libnvidia-encode.so.1`）由
+驱动安装器提供，运行时 `dlopen`，构建期不需要 CUDA Toolkit。NVENC/NVDEC 头文件随仓库
+提供在 `third_party/nvidia/include`（FFmpeg nv-codec-headers，MIT）。bindgen 需要
+libclang；发行版的 `libclang-dev` 即可。
+
+工作台 GUI（`pano-workbench`）额外需要 fontconfig / freetype 的开发文件
+（`libfontconfig-dev`、`libfreetype-dev`，Slint 文本渲染经 fontique 链接它们）：
+
+```sh
+sudo apt-get install --no-install-recommends libfontconfig-dev libfreetype-dev
+cargo run --release -p pano-workbench
+```
+
+GUI 的导出按钮在探测到 NVENC 时走 `pano-export --ai-flow --seam-width 960` 硬件路径
+（NVDEC 解码 + NVENC Main10 编码）；预览/播放器的双目解码在 NVIDIA 上走 NVDEC。
 
 ## 2. 预设
 

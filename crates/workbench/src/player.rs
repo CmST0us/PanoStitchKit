@@ -21,10 +21,8 @@ use crate::extractor::DecodedFramePair;
 use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions};
 use crate::ui::AppWindow;
 
-#[cfg(target_vendor = "apple")]
 use pano_container_osv::{DemuxedPacket, Demuxer};
 
-#[cfg(target_vendor = "apple")]
 use crate::extractor::DualEyeDecoder;
 
 /// 播放器指令
@@ -117,18 +115,16 @@ impl Drop for PlayerHandle {
     }
 }
 
-/// 流式双目硬件解码会话 (macOS)。
+/// 流式双目硬件解码会话。
 ///
 /// 包装 [`DualEyeDecoder`]（PTS 对齐配对）+ 解复用器；`next_frame_pair` 每次产出一帧对，
 /// EOF 自动循环重置；`seek_to` 重定位解码位置，使播放/seek 共用同一会话位置。
-#[cfg(target_vendor = "apple")]
 struct VideoPlaybackSession {
     path: PathBuf,
     demuxer: Option<Demuxer>,
     decoder: Option<DualEyeDecoder>,
 }
 
-#[cfg(target_vendor = "apple")]
 impl VideoPlaybackSession {
     fn new(path: PathBuf) -> Self {
         let mut session = Self {
@@ -260,7 +256,6 @@ fn run_playback_loop(
     let mut current_path: Option<PathBuf> = None;
     let mut current_meta: Option<VideoMetadata> = None;
 
-    #[cfg(target_vendor = "apple")]
     let mut session: Option<VideoPlaybackSession> = None;
 
     // 按内容帧率节拍（LoadSource 时由 sensor_frame_rate 更新）。
@@ -277,7 +272,13 @@ fn run_playback_loop(
         };
 
         let cmd = if is_playing {
-            rx.try_recv().ok()
+            // 播放中每 tick 排空指令队列：只取一条会让积压的 SetYaw/SetOptions 以每帧
+            // 一条的速度回放，UI 的交互看起来"延迟数秒"。最后一条同类指令生效。
+            let mut last = rx.try_recv().ok();
+            while let Ok(next) = rx.try_recv() {
+                last = Some(next);
+            }
+            last
         } else {
             rx.recv_timeout(timeout).ok()
         };
@@ -320,36 +321,20 @@ fn run_playback_loop(
                     set_loading(&app_weak, true);
                     // 重定位流式会话到目标帧，使后续播放从该帧继续（画面与帧号一致）。
                     // 会话尚未建立时回退到提取器顺序解码。
-                    #[cfg(target_vendor = "apple")]
-                    {
-                        let pair = if let Some(sess) = session.as_mut() {
-                            sess.seek_to(current_frame)
-                        } else if let Some(path) = &current_path {
-                            crate::extractor::VideoFrameExtractor::extract_sample_frame(
-                                path,
-                                current_frame,
-                            )
-                            .ok()
-                            .flatten()
-                        } else {
-                            None
-                        };
-                        if let Ok(mut engine) = preview_engine.lock() {
-                            engine.set_decoded_frame(pair);
-                        }
-                    }
-                    #[cfg(not(target_vendor = "apple"))]
-                    if let Some(path) = &current_path {
-                        let pair =
-                            crate::extractor::VideoFrameExtractor::extract_sample_frame(
-                                path,
-                                current_frame,
-                            )
-                            .ok()
-                            .flatten();
-                        if let Ok(mut engine) = preview_engine.lock() {
-                            engine.set_decoded_frame(pair);
-                        }
+                    let pair = if let Some(sess) = session.as_mut() {
+                        sess.seek_to(current_frame)
+                    } else if let Some(path) = &current_path {
+                        crate::extractor::VideoFrameExtractor::extract_sample_frame(
+                            path,
+                            current_frame,
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    if let Ok(mut engine) = preview_engine.lock() {
+                        engine.set_decoded_frame(pair);
                     }
 
                     render_and_push(
@@ -383,24 +368,11 @@ fn run_playback_loop(
                     current_frame = 0;
                     current_meta = Some(metadata);
                     set_loading(&app_weak, true);
-                    #[cfg(target_vendor = "apple")]
-                    {
-                        let mut sess = VideoPlaybackSession::new(path.clone());
-                        let first = sess.seek_to(0);
-                        session = Some(sess);
-                        if let Ok(mut engine) = preview_engine.lock() {
-                            engine.set_decoded_frame(first);
-                        }
-                    }
-                    #[cfg(not(target_vendor = "apple"))]
-                    {
-                        let first =
-                            crate::extractor::VideoFrameExtractor::extract_sample_frame(&path, 0)
-                                .ok()
-                                .flatten();
-                        if let Ok(mut engine) = preview_engine.lock() {
-                            engine.set_decoded_frame(first);
-                        }
+                    let mut sess = VideoPlaybackSession::new(path.clone());
+                    let first = sess.seek_to(0);
+                    session = Some(sess);
+                    if let Ok(mut engine) = preview_engine.lock() {
+                        engine.set_decoded_frame(first);
                     }
                     current_path = Some(path);
 
@@ -419,10 +391,7 @@ fn run_playback_loop(
                     current_path = None;
                     current_meta = None;
                     max_frames = 100;
-                    #[cfg(target_vendor = "apple")]
-                    {
-                        session = None;
-                    }
+                    session = None;
                     if let Ok(mut engine) = preview_engine.lock() {
                         engine.set_decoded_frame(None);
                     }
@@ -445,7 +414,6 @@ fn run_playback_loop(
         if is_playing {
             let frame_start = Instant::now();
 
-            #[cfg(target_vendor = "apple")]
             if let Some(sess) = session.as_mut() {
                 if let Some(pair) = sess.next_frame_pair() {
                     current_frame = pair.frame_index;
@@ -456,13 +424,6 @@ fn run_playback_loop(
                 // EOF 循环：next_frame_pair 返回 None 且已重置，下一 tick 从帧 0 推进。
             } else {
                 current_frame = (current_frame + 1) % (max_frames + 1);
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                current_frame += 1;
-                if current_frame > max_frames {
-                    current_frame = 0;
-                }
             }
 
             // 测量实际瞬时 FPS。

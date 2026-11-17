@@ -17,13 +17,13 @@ use pano_container_osv::{DemuxedPacket, Demuxer};
 use pano_contracts::P010Buffer;
 use pano_core::{MediaTime, Result};
 
-#[cfg(target_vendor = "apple")]
 use std::collections::VecDeque;
 
-#[cfg(target_vendor = "apple")]
 use pano_container_osv::{Camera, CameraStreamInfo, CameraVideoPacket};
 #[cfg(target_vendor = "apple")]
 use pano_provider_apple_video::{DecodedFrame, HevcDecoder, HevcDecoderConfig};
+#[cfg(not(target_vendor = "apple"))]
+use pano_provider_nvidia::{CudaContext, DecodedFrame, HevcDecoder, HevcDecoderConfig};
 
 /// 单次解出的真实双目画面对
 #[derive(Clone)]
@@ -42,13 +42,11 @@ pub struct DecodedFramePair {
 
 /// 把 PTS 归一化成微秒整数键：两路同步帧同一时刻，键相等即配对；
 /// 跨 timescale 也能比较（不依赖两路 time_base 恰好相同）。
-#[cfg(target_vendor = "apple")]
 fn pts_key_us(pts: MediaTime) -> i64 {
     (pts.approximate_seconds() * 1_000_000.0).round() as i64
 }
 
 /// 一帧已解码画面及其 PTS。
-#[cfg(target_vendor = "apple")]
 struct StampedFrame {
     key_us: i64,
     pts: MediaTime,
@@ -58,7 +56,6 @@ struct StampedFrame {
 /// 双目 PTS 对齐解码器：两路各自按 PTS 排序缓存，只有同一时刻的两眼都解出才产出一帧对。
 ///
 /// 复用既有 `HevcDecoder` 解码阶段，不新增任何产品管线；只修正“如何配对/计数”。
-#[cfg(target_vendor = "apple")]
 pub struct DualEyeDecoder {
     master: HevcDecoder,
     slave: HevcDecoder,
@@ -69,10 +66,10 @@ pub struct DualEyeDecoder {
     pair_count: usize,
 }
 
-#[cfg(target_vendor = "apple")]
 impl DualEyeDecoder {
     /// 由两路流信息建解码器；任一创建失败返回 `None`。
     pub fn new(master_stream: &CameraStreamInfo, slave_stream: &CameraStreamInfo) -> Option<Self> {
+        #[cfg(target_vendor = "apple")]
         let master = HevcDecoder::create(&HevcDecoderConfig {
             parameter_sets: master_stream.parameter_sets.clone(),
             color: master_stream.color,
@@ -80,6 +77,7 @@ impl DualEyeDecoder {
             retain_native: false,
         })
         .ok()?;
+        #[cfg(target_vendor = "apple")]
         let slave = HevcDecoder::create(&HevcDecoderConfig {
             parameter_sets: slave_stream.parameter_sets.clone(),
             color: slave_stream.color,
@@ -87,6 +85,27 @@ impl DualEyeDecoder {
             retain_native: false,
         })
         .ok()?;
+        #[cfg(not(target_vendor = "apple"))]
+        let (master, slave) = {
+            // NVIDIA 路径：NVDEC 解到主机 P010。没有 CUDA/NVDEC 时如实返回 None，
+            // 预览回退到无真实帧的状态，不编造画面。
+            let context = Arc::new(CudaContext::initialize(0).ok()?);
+            let master = HevcDecoder::create(
+                context.clone(),
+                &HevcDecoderConfig {
+                    parameter_sets: master_stream.parameter_sets.clone(),
+                },
+            )
+            .ok()?;
+            let slave = HevcDecoder::create(
+                context,
+                &HevcDecoderConfig {
+                    parameter_sets: slave_stream.parameter_sets.clone(),
+                },
+            )
+            .ok()?;
+            (master, slave)
+        };
         Some(Self {
             master,
             slave,
@@ -117,6 +136,7 @@ impl DualEyeDecoder {
                 &mut self.slave_frames,
             ),
         };
+        #[cfg(target_vendor = "apple")]
         let _ = dec.decode(
             &cam_pkt.sample.data,
             cam_pkt.sample.presentation_time,
@@ -124,8 +144,20 @@ impl DualEyeDecoder {
             cam_pkt.sample.duration,
             done,
         );
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = dec.decode(
+            &cam_pkt.sample.data,
+            cam_pkt.sample.presentation_time,
+            cam_pkt.sample.duration,
+            cam_pkt.sample.keyframe,
+            done,
+        );
         for frame in done.drain(..) {
-            if let Some(host) = frame.host {
+            #[cfg(target_vendor = "apple")]
+            let host = frame.host;
+            #[cfg(not(target_vendor = "apple"))]
+            let host = Some(frame.host);
+            if let Some(host) = host {
                 let key_us = pts_key_us(frame.presentation_time);
                 let pos = queue.partition_point(|s| s.key_us < key_us);
                 queue.insert(
@@ -184,20 +216,6 @@ impl VideoFrameExtractor {
         path: &Path,
         target_frame: usize,
     ) -> Result<Option<DecodedFramePair>> {
-        #[cfg(target_vendor = "apple")]
-        {
-            Self::extract_apple(path, target_frame)
-        }
-
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            let _ = (path, target_frame);
-            Ok(None)
-        }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn extract_apple(path: &Path, target_frame: usize) -> Result<Option<DecodedFramePair>> {
         let path_str = path.to_string_lossy();
         let mut demuxer = match Demuxer::open(&path_str) {
             Ok(d) => d,
@@ -205,7 +223,8 @@ impl VideoFrameExtractor {
         };
 
         let info = demuxer.info();
-        let Some(mut decoder) = DualEyeDecoder::new(&info.camera_streams[1], &info.camera_streams[0])
+        let Some(mut decoder) =
+            DualEyeDecoder::new(&info.camera_streams[1], &info.camera_streams[0])
         else {
             return Ok(None);
         };
@@ -231,34 +250,25 @@ impl VideoFrameExtractor {
 /// 探测素材真实色彩域与位深（供元数据面板显示，避免凭空填充硬编码值）。
 ///
 /// 读取既有 `Demuxer::info().camera_streams[].color` 的 primaries 与 hvcC 位深；
-/// 非 Apple 平台或探测失败时返回 `("--", "--")`，绝不编造。
+/// 探测失败时返回 `("--", "--")`，绝不编造。
 pub fn probe_color_info(path: &Path) -> (String, String) {
-    #[cfg(target_vendor = "apple")]
-    {
-        use pano_contracts::ColorPrimaries;
-        let path_str = path.to_string_lossy();
-        if let Ok(demuxer) = Demuxer::open(&path_str) {
-            let stream = &demuxer.info().camera_streams[0];
-            let color_space = match stream.color.primaries {
-                ColorPrimaries::Bt709 => "Rec.709".to_string(),
-                ColorPrimaries::Bt2020 => "Rec.2020".to_string(),
-                ColorPrimaries::P3 => "Display P3".to_string(),
-                ColorPrimaries::Unspecified => "未指定".to_string(),
-            };
-            let bits = stream.decoder_configuration.bit_depth_luma_minus8 + 8;
-            let bit_depth = if bits == 10 {
-                "10-bit P010".to_string()
-            } else {
-                format!("{bits}-bit")
-            };
-            return (color_space, bit_depth);
-        }
-        ("--".to_string(), "--".to_string())
+    use pano_contracts::ColorPrimaries;
+    let path_str = path.to_string_lossy();
+    if let Ok(demuxer) = Demuxer::open(&path_str) {
+        let stream = &demuxer.info().camera_streams[0];
+        let color_space = match stream.color.primaries {
+            ColorPrimaries::Bt709 => "Rec.709".to_string(),
+            ColorPrimaries::Bt2020 => "Rec.2020".to_string(),
+            ColorPrimaries::P3 => "Display P3".to_string(),
+            ColorPrimaries::Unspecified => "未指定".to_string(),
+        };
+        let bits = stream.decoder_configuration.bit_depth_luma_minus8 + 8;
+        let bit_depth = if bits == 10 {
+            "10-bit P010".to_string()
+        } else {
+            format!("{bits}-bit")
+        };
+        return (color_space, bit_depth);
     }
-
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = path;
-        ("--".to_string(), "--".to_string())
-    }
+    ("--".to_string(), "--".to_string())
 }

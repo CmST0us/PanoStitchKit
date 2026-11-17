@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 pano-core = { path = "../core" }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+pano-provider-nvidia = { path = "../provider-nvidia" }
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 pano-objc = { path = "../objc" }
 pano-sys-apple = { path = "../sys-apple", features = ["coreml"] }

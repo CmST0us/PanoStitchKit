@@ -28,10 +28,35 @@ pub const K_STUDIO1211_GPU_KERNELS: &str = "studio1211.gpu.kernels";
 pub const K_STUDIO1211_NPU_MODEL: &str = "studio1211.npu.model";
 /// Apple Core ML 模型推理提供者注册名。
 pub const K_STUDIO1211_CORE_ML_MODEL: &str = "studio1211.coreml.model";
+/// GLES 模型推理提供者注册名（每会话一个）。
+pub const K_STUDIO1211_GPU_MODEL: &str = "studio1211.gpu.model";
 /// 逐路光度补偿提供者注册名（每会话一个）。
 pub const K_STUDIO1211_PAIR_COMPENSATION: &str = "studio1211.host.compensate_pair";
 /// Metal 常驻大图 AI 计算提供者注册名。
 pub const K_STUDIO1211_METAL_AI: &str = "studio1211.metal.ai";
+
+/// Linux 上取一份共享的 GLES 上下文与它对应的资源池。
+///
+/// 配方的 GLES kernel 与补偿统计口共享**同一个**上下文（理由见
+/// [`pano_recipe_studio1211::gles_compute::SharedGlesContext`]）。上下文的所有权从机器
+/// 移到这个互斥量里，资源池仍然由机器持有——它拿的是入口表，不是上下文本身。
+///
+/// 软件光栅化（llvmpipe 等）在这里如实拒绝：它能跑出正确结果，但比 host provider 还慢，
+/// 把它当加速后端注册会让"上了 GPU"这句话变成假的。
+#[cfg(target_os = "linux")]
+fn shared_gles(
+    machine: &mut Machine,
+) -> Option<(
+    pano_recipe_studio1211::gles_compute::SharedGlesContext,
+    Arc<pano_provider_gles::GlesResourcePool>,
+)> {
+    let pool = machine.gpu_ref()?.gles_pool.clone()?;
+    let context = machine.take_gles_context()?;
+    if context.device_info().software_rasterizer {
+        return None;
+    }
+    Some((Arc::new(std::sync::Mutex::new(context)), pool))
+}
 
 /// 检查给定产品 Schema 下的双眼几何角色是否互换。
 ///
@@ -100,6 +125,15 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
 
     let host_device = machine.host_device();
 
+    // GLES 上下文要在第 2/3 节之前就取出来：AI 计算与逐路补偿都要注入**同一个**统计口，
+    // 而那个口与 GPU kernel 共享上下文。等到第 4 节再取就晚了——那两个 provider 已经造好。
+    #[cfg(target_os = "linux")]
+    let gles = if assets.gpu_ordinary_images {
+        shared_gles(machine)
+    } else {
+        None
+    };
+
     // 1. 登记基础主机 Kernel 计算提供者
     machine.registry().add::<dyn ComputeProviding>(
         K_STUDIO1211_HOST_KERNELS,
@@ -112,6 +146,23 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
 
     // 2. 登记 AI Flow 提供者
     if assets.enable_ai_flow {
+        // 统计前置口：GLES 那份的 σ=1.5 模糊是**平台事实**（GLSL 显式 5×5 核），与 host
+        // 逐位对齐 MPS 的那份不是同一个滤波器。这台机器用 GLES 出图，就要用 GLES 那份。
+        #[cfg(target_os = "linux")]
+        let ai_statistics = match (&gles, assets.gpu_compensation_statistics) {
+            (Some((context, _)), true) => {
+                pano_recipe_studio1211::gles_compensation_statistics::create_gles_compensation_statistics(
+                    Arc::clone(context),
+                )
+                .ok()
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ai_statistics: Option<
+            pano_recipe_studio1211::ai_compensation::SharedAiCompensationStatistics,
+        > = None;
+
         let acc_ai = host_access.clone();
         machine
             .registry()
@@ -121,7 +172,7 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
                         acc_ai.clone(),
                         domains::HOST,
                         false,
-                        None,
+                        ai_statistics.clone(),
                         None,
                     ),
                 ) as Arc<dyn ComputeProviding>)
@@ -141,8 +192,10 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
     // 逐像素校正可上 GPU：MetalCompensation 的 correct 核与 host 校正是同一 DJI fragment
     // shader 的逐字移植（设计逐位一致）。统计/求解仍留 host（逐位对齐 MPS），只改变校正的
     // 执行设备、直接写已映射输出平面，不新增产品阶段。gpu_compensation 此前是死标志。
-    let mut correction_into: Option<pano_recipe_studio1211::compensate_pair::PairCorrectionInto> =
-        None;
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+    let mut correction_into: Option<
+        pano_recipe_studio1211::compensate_pair::PairCorrectionInto,
+    > = None;
     let mut gpu_statistics: Option<
         pano_recipe_studio1211::ai_compensation::SharedAiCompensationStatistics,
     > = None;
@@ -154,7 +207,9 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
                 // C++ 逐字移植，fp contract off），求解器与跨帧历史仍留 host。同一句柄克隆
                 // 既作统计前置口又作校正口，共享 GPU 状态。
                 if let Ok(metal) =
-                    pano_recipe_studio1211::metal_compensation::MetalCompensation::create(false, true)
+                    pano_recipe_studio1211::metal_compensation::MetalCompensation::create(
+                        false, true,
+                    )
                 {
                     gpu_statistics = Some(metal.shared_statistics());
                     correction_into = Some(Arc::new(move |a, b, g, dst, strides| {
@@ -166,6 +221,23 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
         }
     }
     let acc_comp = host_access.clone();
+    // 逐路补偿走的是另一份统计会话（它自己分析 warp 后的一对上/下带），但**滤波器必须
+    // 与上面那份是同一个**：同一个 GLES 上下文上的同一个前置口类型。
+    #[cfg(target_os = "linux")]
+    if let (Some((context, _)), true) = (&gles, assets.gpu_compensation_statistics) {
+        if let Ok(statistics) =
+            pano_recipe_studio1211::gles_compensation_statistics::create_gles_compensation_statistics(
+                Arc::clone(context),
+            )
+        {
+            gpu_statistics = Some(statistics);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let statistics_on_gpu = gpu_statistics.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let statistics_on_gpu = false;
+
     machine
         .registry()
         .add_per_session(K_STUDIO1211_PAIR_COMPENSATION, host_device, move || {
@@ -181,7 +253,11 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
     machine.note_backend(
         "recipe.compensation.statistics",
         true,
-        "主机（逐位对齐 MPS）",
+        if statistics_on_gpu {
+            "GLES（GLSL 5×5 显式核 + GPU 归约）"
+        } else {
+            "主机（逐位对齐 MPS）"
+        },
     );
 
     // 4. GPU Kernel 登记
@@ -213,7 +289,45 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
             }
         }
 
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(target_os = "linux")]
+        {
+            match &gles {
+                Some((context, pool)) => {
+                    let context = Arc::clone(context);
+                    let pool = Arc::clone(pool);
+                    let dma_buf = machine.dma_buf_source().cloned();
+                    let fisheye_size = assets.fisheye_size;
+                    machine.registry().add_per_session(
+                        K_STUDIO1211_GPU_KERNELS,
+                        gpu_dev,
+                        move || {
+                            pano_recipe_studio1211::gles_compute::Studio1211GlesCompute::create(
+                                Arc::clone(&context),
+                                Arc::clone(&pool),
+                                dma_buf.clone(),
+                                fisheye_size,
+                            )
+                            .ok()
+                            .map(|compute| Arc::new(compute) as Arc<dyn ComputeProviding>)
+                        },
+                    )?;
+                    machine.note_backend(
+                        "recipe.gpu",
+                        true,
+                        "GLES kernel（PanoRect / Cylinder / 全局旋转 / AI 前两步）",
+                    );
+                }
+                None => {
+                    machine.note_backend(
+                        "recipe.gpu",
+                        false,
+                        "GLES 上下文不可用、是软件光栅化，或调用方要求普通图留在主机",
+                    );
+                }
+            }
+        }
+
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
         {
             let _ = gpu_dev;
             machine.note_backend("recipe.gpu", false, "当前平台未配置 GPU 加速 Kernel");
@@ -254,10 +368,53 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
     {
         if !assets.enable_ai_flow {
             machine.note_backend("recipe.inference", false, "普通 PISFlowAB 不使用模型");
-        } else if assets.rknn_model.is_empty() {
-            machine.note_backend("recipe.inference", false, "没有给 .rknn 模型");
         } else {
-            machine.note_backend("recipe.inference", false, "RKNN 模型加载未在此平台实现");
+            // GLES 上跑的是**产品模型本体**：同一张固定图、同一份权重（见
+            // `gles_inference` 的模块文档）。它收主机上的两条带、写主机上的两张流场，
+            // 所以注册在**主机设备**上——上下游那两步都在主机域，注册到 GPU 设备会凭空
+            // 多出四次全尺寸搬运。
+            #[cfg(target_os = "linux")]
+            let mut registered = false;
+            #[cfg(target_os = "linux")]
+            if let Some((context, _)) = &gles {
+                let context = Arc::clone(context);
+                let access = host_access.clone();
+                match machine.registry().add_per_session(
+                    K_STUDIO1211_GPU_MODEL,
+                    host_device,
+                    move || {
+                        pano_recipe_studio1211::gles_inference::Studio1211GlesInference::create(
+                            Arc::clone(&context),
+                            Arc::clone(&access),
+                            domains::HOST,
+                        )
+                        .ok()
+                        .map(|inference| Arc::new(inference) as Arc<dyn InferenceProviding>)
+                    },
+                ) {
+                    Ok(()) => {
+                        registered = true;
+                        machine.note_backend(
+                            "recipe.inference",
+                            true,
+                            "GLES 计算着色器（PISFlowAi 固定图，产品权重）",
+                        );
+                    }
+                    Err(err) => {
+                        machine.note_backend("recipe.inference", false, err.message().to_string());
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if !registered {
+                machine.note_backend("recipe.inference", false, "GLES 推理不可用，回退主机复刻");
+            }
+            #[cfg(not(target_os = "linux"))]
+            if assets.rknn_model.is_empty() {
+                machine.note_backend("recipe.inference", false, "没有给 .rknn 模型");
+            } else {
+                machine.note_backend("recipe.inference", false, "RKNN 模型加载未在此平台实现");
+            }
         }
     }
 

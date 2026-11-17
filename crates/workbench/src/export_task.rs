@@ -230,10 +230,17 @@ where
 
         if config.high_precision {
             cmd.arg("--high-precision");
-            // 高精度走 GPU(Metal) 几何核 + host 域 CoreML AI 阶段（默认执行计划）。
-            // 已验证与 host-only 几何/朝向 1:1：残差为零均值 ~1/255 精度噪声
-            // （half-float 舍入，best-fit 旋转仍为单位阵），墙钟约 4.8x 提速。
-            // P010 缓冲池属性已修复，全局旋转 AIR 由 build.rs 自动探测 Xcode 嵌入。
+            // Apple：GPU(Metal) 几何核 + host 域 CoreML AI 阶段（默认执行计划）。
+            // Linux x86_64：同一份 CoreML MIL 模型在 CUDA 上执行（provider-apple-coreml
+            // 的 cuda 后端），几何核走 GLES，NVDEC/NVENC 编解码。CLI 已按平台把
+            // Metal 前处理/张量 IO 关到主机路径，这里不需要额外开关。
+        } else if cfg!(target_os = "linux") && pano_provider_nvidia::nvenc_available() {
+            // NVIDIA 桌面：NVDEC 解码 + NVENC Main10 编码的已验证硬件路径。
+            // 传统光流在 8K 全幅 seam 上有既有的下溢缺陷，AI 链 + 960 重叠带是
+            // 桌面侧已部署的性能配置（见 docs/platforms.md）。
+            cmd.arg("--ai-flow");
+            cmd.arg("--seam-width");
+            cmd.arg("960");
         } else {
             // 普通拼接保持已验证的 host-only 路径（其 GPU 路径未做对齐验证）。
             cmd.arg("--host-only");

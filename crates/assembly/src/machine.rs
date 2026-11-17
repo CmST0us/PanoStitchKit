@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use pano_contracts::{ResourceAccess, VideoDecoderFactory, VideoEncoderFactory, domains};
 use pano_core::{Error, ErrorCode, Result, domain};
-use pano_interop_dmabuf::{AdoptedDmaBufTable, DmaBufResourcePool, ImageSource};
+use pano_interop_dmabuf::{
+    AdoptedDmaBufTable, CompositeImageSource, DmaBufDeviceServices, DmaBufDomainInterop,
+    DmaBufResourceAccess, DmaBufResourcePool, HeapKind, ImageSource,
+};
 use pano_interop_negotiator::Negotiator;
 use pano_kit::session::Context;
 use pano_platform::{
@@ -18,10 +21,14 @@ use pano_platform::{
     PhysicalDeviceId, ProviderRegistry,
 };
 use pano_provider_apple_video::AppleEncoderPolicy;
-use pano_provider_gles::{GlesContext, GlesResourcePool};
+use pano_provider_gles::{
+    GLES_DOMAIN, GlesContext, GlesDeviceServices, GlesDomainInterop, GlesResourceAccess,
+    GlesResourcePool,
+};
 use pano_provider_host::{
     HostDeviceServices, HostDomainInterop, HostResourceAccess, HostResourcePool,
 };
+#[cfg(target_vendor = "apple")]
 use pano_provider_metal::{
     METAL_DOMAIN, MetalContext, MetalDeviceServices, MetalDomainInterop, MetalResourceAccess,
     MetalResourcePool,
@@ -30,7 +37,10 @@ use pano_provider_metal::{
         pano_rect::pano_rect_shader_source,
     },
 };
+#[cfg(not(target_vendor = "apple"))]
+use pano_provider_metal::{MetalContext, MetalResourcePool};
 
+#[cfg(target_vendor = "apple")]
 use crate::apple_video_bridge::register_apple_metal_video;
 
 /// 主机设备 ID。
@@ -39,6 +49,8 @@ pub const HOST_DEVICE: BackendDeviceId = BackendDeviceId::new(1);
 pub const GPU_DEVICE: BackendDeviceId = BackendDeviceId::new(2);
 /// DMA-BUF 总线设备 ID。
 pub const DMA_BUF_DEVICE: BackendDeviceId = BackendDeviceId::new(3);
+/// NVIDIA CUDA 设备 ID。
+pub const CUDA_DEVICE: BackendDeviceId = BackendDeviceId::new(4);
 
 /// 单个后端硬件/特性的探测诊断报告项。
 #[derive(Clone, Debug)]
@@ -67,6 +79,8 @@ pub struct MachineOptions {
     pub enable_dma_buf: bool,
     /// 是否允许启用硬件视频编解码器（VideoToolbox 或 MPP）。
     pub enable_hardware_codec: bool,
+    /// 是否允许启用 NVIDIA CUDA/NVDEC/NVENC 后端。
+    pub enable_cuda: bool,
     /// Apple `VideoToolbox` 编码策略调优参数。
     pub apple_encoder_policy: AppleEncoderPolicy,
 }
@@ -80,6 +94,7 @@ impl Default for MachineOptions {
             enable_rga: true,
             enable_dma_buf: true,
             enable_hardware_codec: true,
+            enable_cuda: true,
             apple_encoder_policy: AppleEncoderPolicy::default(),
         }
     }
@@ -119,6 +134,8 @@ pub struct Machine {
     gpu: Option<BackendDeviceId>,
     dma_buf: Option<BackendDeviceId>,
     gpu_handles: Option<GpuHandles>,
+    cuda: Option<BackendDeviceId>,
+    cuda_context: Option<Arc<pano_provider_nvidia::CudaContext>>,
 }
 
 impl Machine {
@@ -265,7 +282,7 @@ impl Machine {
                 let mut gles_context = GlesContext::new();
                 match gles_context.initialize() {
                     Ok(()) => {
-                        let pool = Arc::new(GlesResourcePool::new(&gles_context));
+                        let pool = GlesResourcePool::create(gles_context.loaded_api()?)?;
                         let detail = gles_context.device_info().renderer.clone();
                         report.push(BackendReport {
                             id: "gpu.gles".to_string(),
@@ -281,6 +298,20 @@ impl Machine {
                             ..Default::default()
                         };
                         catalog.add(gpu_desc)?;
+
+                        let gles_access: Arc<dyn ResourceAccess> =
+                            Arc::new(GlesResourceAccess::new(pool.clone(), host_access.clone()));
+                        gpu_access = Some(gles_access.clone());
+                        services.add(
+                            GPU_DEVICE,
+                            Arc::new(GlesDeviceServices::new(
+                                gles_context.loaded_api()?,
+                                pool.clone(),
+                                options.device_budget_bytes,
+                            )),
+                            Some(gles_access),
+                        )?;
+                        negotiator.add(Arc::new(GlesDomainInterop::new(&gles_context)))?;
                         gpu_device_id = Some(GPU_DEVICE);
 
                         gpu_handles = Some(GpuHandles {
@@ -322,41 +353,54 @@ impl Machine {
         } else {
             #[cfg(target_os = "linux")]
             {
-                let pool = Arc::new(DmaBufResourcePool::new());
-                let table = Arc::new(AdoptedDmaBufTable::new());
-                let source: Arc<dyn ImageSource> = Arc::new(CompositeImageSource::new(vec![
-                    pool.clone() as Arc<dyn ImageSource>,
-                    table.clone() as Arc<dyn ImageSource>,
-                ]));
+                // 桌面 Linux（如 NVIDIA）没有 /dev/dma_heap：如实报告不可用，而不是
+                // 让一次分配在第一帧才失败。
+                match DmaBufResourcePool::create(HeapKind::SystemUncached) {
+                    Ok(pool) => {
+                        let table = AdoptedDmaBufTable::create();
+                        let source: Arc<dyn ImageSource> =
+                            Arc::new(CompositeImageSource::new(vec![
+                                pool.clone() as Arc<dyn ImageSource>,
+                                table.clone() as Arc<dyn ImageSource>,
+                            ]));
 
-                let bus_desc = DeviceDescriptor {
-                    physical: PhysicalDeviceId::new(3),
-                    backend: DMA_BUF_DEVICE,
-                    name: "DMA-BUF".to_string(),
-                    domains: vec![DMA_BUF_DOMAIN],
-                    ..Default::default()
-                };
-                catalog.add(bus_desc)?;
+                        let bus_desc = DeviceDescriptor {
+                            physical: PhysicalDeviceId::new(3),
+                            backend: DMA_BUF_DEVICE,
+                            name: "DMA-BUF".to_string(),
+                            domains: vec![pano_interop_dmabuf::DMABUF_DOMAIN],
+                            ..Default::default()
+                        };
+                        catalog.add(bus_desc)?;
 
-                services.add(
-                    DMA_BUF_DEVICE,
-                    Arc::new(DmaBufDeviceServices::new(pool.clone())),
-                    Some(Arc::new(DmaBufResourceAccess::new(
-                        pool.clone(),
-                        host_access.clone(),
-                    ))),
-                )?;
-                negotiator.add(Arc::new(DmaBufDomainInterop))?;
+                        services.add(
+                            DMA_BUF_DEVICE,
+                            Arc::new(DmaBufDeviceServices::new(pool.clone())),
+                            Some(Arc::new(DmaBufResourceAccess::new(
+                                pool.clone(),
+                                host_access.clone(),
+                            ))),
+                        )?;
+                        negotiator.add(Arc::new(DmaBufDomainInterop))?;
 
-                dma_buf_pool = Some(pool);
-                adoptions = Some(table);
-                dma_buf_source = Some(source);
-                dma_buf_device_id = Some(DMA_BUF_DEVICE);
-                report.push(BackendReport {
-                    id: "dmabuf".to_string(),
-                    available: true,
-                    detail: "系统堆".to_string(),
-                });
+                        dma_buf_pool = Some(pool);
+                        adoptions = Some(table);
+                        dma_buf_source = Some(source);
+                        dma_buf_device_id = Some(DMA_BUF_DEVICE);
+                        report.push(BackendReport {
+                            id: "dmabuf".to_string(),
+                            available: true,
+                            detail: "系统堆".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        report.push(BackendReport {
+                            id: "dmabuf".to_string(),
+                            available: false,
+                            detail: err.message().to_string(),
+                        });
+                    }
+                }
             }
 
             #[cfg(not(target_os = "linux"))]
@@ -459,6 +503,139 @@ impl Machine {
             }
         }
 
+        // 6. NVIDIA CUDA / NVDEC / NVENC 探测与登记。
+        //
+        // 与编解码器开关分开：CUDA 资源域是独立的设备，NVDEC/NVENC 只是它的两个编解码
+        // 能力。库全部运行时加载，没有驱动的机器在这里如实报告不可用。
+        let mut cuda_device_id: Option<BackendDeviceId> = None;
+        let mut cuda_context: Option<Arc<pano_provider_nvidia::CudaContext>> = None;
+        if !options.enable_cuda {
+            report.push(BackendReport {
+                id: "gpu.cuda".to_string(),
+                available: false,
+                detail: "调用方显式关闭".to_string(),
+            });
+        } else {
+            match pano_provider_nvidia::CudaContext::initialize(0) {
+                Ok(context) => {
+                    let context = Arc::new(context);
+                    let info = context.info().clone();
+                    report.push(BackendReport {
+                        id: "gpu.cuda".to_string(),
+                        available: true,
+                        detail: format!(
+                            "{}（驱动 {}，SM {}{}）",
+                            info.name, info.driver_version, info.compute_major, info.compute_minor
+                        ),
+                    });
+                    let cuda_desc = DeviceDescriptor {
+                        physical: PhysicalDeviceId::new(4),
+                        backend: CUDA_DEVICE,
+                        name: "NVIDIA CUDA".to_string(),
+                        // 主机域在前：NVDEC 的解码输出与 NVENC 的编码输入都落在主机
+                        // P010/NV12 上（与 VideoToolbox 同一形态），计划编译按设备的
+                        // 第一个域给编解码 stage 定域。CUDA 域同时声明，供显式传输与
+                        // 将来的 CUDA kernel 使用。
+                        domains: vec![domains::HOST, pano_provider_nvidia::CUDA_DOMAIN],
+                        ..Default::default()
+                    };
+                    catalog.add(cuda_desc)?;
+                    let cuda_pool = pano_provider_nvidia::CudaResourcePool::create(context.clone());
+                    let cuda_access: Arc<dyn ResourceAccess> =
+                        Arc::new(pano_provider_nvidia::CudaResourceAccess::new(
+                            cuda_pool.clone(),
+                            host_pool.clone(),
+                            Arc::new(HostResourceAccess::new(host_pool.clone())),
+                        ));
+                    services.add(
+                        CUDA_DEVICE,
+                        Arc::new(pano_provider_nvidia::CudaDeviceServices::new(
+                            cuda_pool,
+                            options.device_budget_bytes,
+                        )),
+                        Some(cuda_access),
+                    )?;
+                    negotiator.add(Arc::new(pano_provider_nvidia::CudaDomainInterop))?;
+                    cuda_device_id = Some(CUDA_DEVICE);
+
+                    if options.enable_hardware_codec {
+                        let decoder =
+                            Arc::new(pano_provider_nvidia::NvidiaVideoDecoderFactory::new(
+                                Some(context.clone()),
+                                Some(host_pool.clone()),
+                            ));
+                        let encoder =
+                            Arc::new(pano_provider_nvidia::NvidiaVideoEncoderFactory::new(
+                                Some(context.clone()),
+                                Some(host_access.clone()),
+                            ));
+                        registry.add::<dyn VideoDecoderFactory>(
+                            "nvidia.nvdec.decode",
+                            CUDA_DEVICE,
+                            decoder,
+                        )?;
+                        registry.add::<dyn VideoEncoderFactory>(
+                            "nvidia.nvenc.encode",
+                            CUDA_DEVICE,
+                            encoder,
+                        )?;
+                        let dec_available = pano_provider_nvidia::nvdec_available();
+                        report.push(BackendReport {
+                            id: "codec.nvdec".to_string(),
+                            available: dec_available,
+                            detail: if dec_available {
+                                "NVDEC HEVC Main10/Main".to_string()
+                            } else {
+                                context
+                                    .api()
+                                    .cuvid_error
+                                    .clone()
+                                    .unwrap_or_else(|| "HEVC 解码能力查询失败".to_string())
+                            },
+                        });
+                        let enc_available = pano_provider_nvidia::nvenc_available();
+                        let main10 =
+                            enc_available && pano_provider_nvidia::nvenc_main10_available();
+                        report.push(BackendReport {
+                            id: "codec.nvenc".to_string(),
+                            available: enc_available,
+                            detail: if enc_available {
+                                format!(
+                                    "NVENC HEVC Main{}",
+                                    if main10 { "10/Main" } else { "（仅 8 bit）" }
+                                )
+                            } else {
+                                context
+                                    .api()
+                                    .nvenc_error
+                                    .clone()
+                                    .unwrap_or_else(|| "编码会话打开失败".to_string())
+                            },
+                        });
+                    } else {
+                        report.push(BackendReport {
+                            id: "codec.nvdec".to_string(),
+                            available: false,
+                            detail: "调用方显式关闭硬件编解码".to_string(),
+                        });
+                        report.push(BackendReport {
+                            id: "codec.nvenc".to_string(),
+                            available: false,
+                            detail: "调用方显式关闭硬件编解码".to_string(),
+                        });
+                    }
+                    cuda_context = Some(context);
+                }
+                Err(err) => {
+                    report.push(BackendReport {
+                        id: "gpu.cuda".to_string(),
+                        available: false,
+                        detail: err.message().to_string(),
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             options,
             catalog,
@@ -475,6 +652,8 @@ impl Machine {
             gpu: gpu_device_id,
             dma_buf: dma_buf_device_id,
             gpu_handles,
+            cuda: cuda_device_id,
+            cuda_context,
         })
     }
 
@@ -530,6 +709,18 @@ impl Machine {
         self.dma_buf
     }
 
+    /// 获取 NVIDIA CUDA 设备 ID（若可用）。
+    #[must_use]
+    pub fn cuda_device(&self) -> Option<BackendDeviceId> {
+        self.cuda
+    }
+
+    /// 获取 CUDA 上下文（若可用）。
+    #[must_use]
+    pub fn cuda_context(&self) -> Option<&Arc<pano_provider_nvidia::CudaContext>> {
+        self.cuda_context.as_ref()
+    }
+
     /// 获取主机资源访问接口。
     #[must_use]
     pub fn host_access(&self) -> Option<&Arc<dyn ResourceAccess>> {
@@ -581,6 +772,19 @@ impl Machine {
     #[must_use]
     pub fn gpu_ref(&self) -> Option<&GpuHandles> {
         self.gpu_handles.as_ref()
+    }
+
+    /// 取走 GLES 上下文，交给配方层的共享上下文持有。
+    ///
+    /// 配方的 GLES kernel 与统计口共享**同一个** [`GlesContext`]（编译 program 需要
+    /// `&mut`，所以它们共同持有一个互斥量）。机器不能同时留着所有权：两份上下文各自
+    /// make-current 会互相顶掉对方的绑定。取走后 [`GpuHandles::gles`] 为空，而
+    /// [`GpuHandles::using_gles`] 与 [`GpuHandles::gles_pool`] 不变——设备目录、资源池与
+    /// 域适配器持有的是上下文的共享句柄，不受这次移动影响。
+    ///
+    /// 只在装配期调用一次；第二次返回 `None`。
+    pub fn take_gles_context(&mut self) -> Option<GlesContext> {
+        self.gpu_handles.as_mut()?.gles.take()
     }
 
     /// 基于当前探测状态构造会话上下文 `Context`。

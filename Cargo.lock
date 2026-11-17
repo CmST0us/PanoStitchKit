@@ -3049,6 +3049,7 @@ dependencies = [
  "pano-provider-gles",
  "pano-provider-host",
  "pano-provider-metal",
+ "pano-provider-nvidia",
  "pano-provider-rockchip-mpp",
  "pano-provider-rockchip-rga",
  "pano-provider-rockchip-rknn",
@@ -3198,6 +3199,7 @@ version = "0.1.0"
 dependencies = [
  "pano-core",
  "pano-objc",
+ "pano-provider-nvidia",
  "pano-sys-apple",
 ]
 
@@ -3248,6 +3250,19 @@ dependencies = [
  "pano-platform",
  "pano-sys-apple",
  "pano-sys-libc",
+]
+
+[[package]]
+name = "pano-provider-nvidia"
+version = "0.1.0"
+dependencies = [
+ "pano-container-hevc",
+ "pano-contracts",
+ "pano-core",
+ "pano-interop-negotiator",
+ "pano-provider-host",
+ "pano-sys-nvidia",
+ "pano-video",
 ]
 
 [[package]]
@@ -3366,6 +3381,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pano-sys-nvidia"
+version = "0.1.0"
+dependencies = [
+ "bindgen 0.71.1",
+ "libloading",
+]
+
+[[package]]
 name = "pano-sys-rockchip"
 version = "0.1.0"
 dependencies = [
@@ -3388,6 +3411,7 @@ version = "0.1.0"
 dependencies = [
  "pano-assembly",
  "pano-camera-dji",
+ "pano-container-hevc",
  "pano-container-mp4",
  "pano-container-osv",
  "pano-contracts",
@@ -3396,6 +3420,7 @@ dependencies = [
  "pano-provider-apple-video",
  "pano-provider-host",
  "pano-provider-metal",
+ "pano-provider-nvidia",
  "pano-recipe-highprecision",
  "pano-recipe-studio1211",
  "pano-recipe-traditional",

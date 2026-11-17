@@ -16,6 +16,12 @@
 //!
 //! C++ 显式检查输入与输出不重叠。这里输入是共享借用、输出是独占借用，借用规则已经保证
 //! 两者不重叠。
+//!
+//! ## 行并行
+//!
+//! 两个方向的每一行（编码方向是每一个 2×2 块行）都只写自己那一段输出，读的是共享输入，
+//! 所以按行切分**逐位不变**：点积顺序、量化与求和顺序都在行内，跨行没有任何归约。
+//! 8K 一帧 3840 行单线程标量跑要几百毫秒，而这条链上每一步都在等它。
 
 pub use pano_contracts::{
     BT709_LIMITED_PARAMETERS, Bt709LimitedParameters, ConstP010Image, ConstPlaneView, P010Image,
@@ -23,6 +29,8 @@ pub use pano_contracts::{
 };
 use pano_core::half::{decode_binary16, encode_binary16};
 use pano_core::{Error, ErrorCode, Status, domain};
+
+use crate::parallel_for::{SharedMut, parallel_for_rows};
 
 const CHANNELS: usize = 4;
 const BYTES_PER_RGBA_PIXEL: usize = CHANNELS * size_of::<u16>();
@@ -216,30 +224,38 @@ pub fn convert_p010_to_rgba16_float(
     let output_stride = output.row_stride_bytes / 2;
     let limits = PARAMETERS.code_limits;
     let decode = PARAMETERS.decode_code;
-    for y in 0..input.height as usize {
-        let luma_row = &input.luma.data[y * luma_stride..];
-        let chroma_row = &input.chroma.data[(y / 2) * chroma_stride..];
-        let destination_row = &mut output.data[y * output_stride..];
-        for x in 0..input.width as usize {
-            let luma_code = unpack_p010(luma_row[x]).clamp(limits[0] as u32, limits[1] as u32);
-            // 每个交错 CbCr 对直接复制给 2×2 block，不做插值。
-            let chroma_index = (x / 2) * 2;
-            let cb_code =
-                unpack_p010(chroma_row[chroma_index]).clamp(limits[2] as u32, limits[3] as u32);
-            let cr_code =
-                unpack_p010(chroma_row[chroma_index + 1]).clamp(limits[2] as u32, limits[3] as u32);
+    let height = input.height as usize;
+    let width = input.width as usize;
+    let destination = SharedMut::new(output.data);
+    parallel_for_rows(height, |begin, end| {
+        for y in begin..end {
+            let luma_row = &input.luma.data[y * luma_stride..];
+            let chroma_row = &input.chroma.data[(y / 2) * chroma_stride..];
+            // SAFETY: `parallel_for_rows` 交出的行区间互不重叠，第 y 行的元素区间只在这里
+            // 取一次；`validate()` 已保证输出覆盖 height 行、每行 width*4 个 u16。
+            let destination_row =
+                unsafe { destination.slice(y * output_stride, (y + 1) * output_stride) };
+            for x in 0..width {
+                let luma_code = unpack_p010(luma_row[x]).clamp(limits[0] as u32, limits[1] as u32);
+                // 每个交错 CbCr 对直接复制给 2×2 block，不做插值。
+                let chroma_index = (x / 2) * 2;
+                let cb_code =
+                    unpack_p010(chroma_row[chroma_index]).clamp(limits[2] as u32, limits[3] as u32);
+                let cr_code = unpack_p010(chroma_row[chroma_index + 1])
+                    .clamp(limits[2] as u32, limits[3] as u32);
 
-            let luma = (luma_code as f32 - decode[0]) * decode[1];
-            let cb = (cb_code as f32 - decode[2]) * decode[3];
-            let cr = (cr_code as f32 - decode[2]) * decode[3];
+                let luma = (luma_code as f32 - decode[0]) * decode[1];
+                let cb = (cb_code as f32 - decode[2]) * decode[3];
+                let cr = (cr_code as f32 - decode[2]) * decode[3];
 
-            let pixel = &mut destination_row[x * CHANNELS..x * CHANNELS + CHANNELS];
-            pixel[0] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_r, luma, cb, cr)));
-            pixel[1] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_g, luma, cb, cr)));
-            pixel[2] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_b, luma, cb, cr)));
-            pixel[3] = encode_binary16(1.0);
+                let pixel = &mut destination_row[x * CHANNELS..x * CHANNELS + CHANNELS];
+                pixel[0] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_r, luma, cb, cr)));
+                pixel[1] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_g, luma, cb, cr)));
+                pixel[2] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_b, luma, cb, cr)));
+                pixel[3] = encode_binary16(1.0);
+            }
         }
-    }
+    });
     Ok(())
 }
 
@@ -281,36 +297,59 @@ pub fn convert_rgba16_float_to_p010(
         ]
     };
 
-    for block_y in (0..output.height as usize).step_by(2) {
-        for block_x in (0..output.width as usize).step_by(2) {
-            let mut cb_sum = [0.0f32; 4];
-            let mut cr_sum = [0.0f32; 4];
-            let mut corner = 0;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let [r, g, b] = rgb_at(block_x + dx, block_y + dy);
-                    // Y 独立量化。
-                    let luma = dot3(&PARAMETERS.rgb_to_y, r, g, b);
-                    output.luma.data[(block_y + dy) * luma_stride + block_x + dx] = pack_p010(
-                        quantize_code(luma, encode[0], encode[1], limits[0], limits[1]),
-                    );
-                    // Cb/Cr 先收集未量化值，整块平均后再量化。
-                    cb_sum[corner] = dot3(&PARAMETERS.rgb_to_cb, r, g, b);
-                    cr_sum[corner] = dot3(&PARAMETERS.rgb_to_cr, r, g, b);
-                    corner += 1;
+    let height = output.height as usize;
+    let width = output.width as usize;
+    let block_rows = height / 2;
+    let luma = SharedMut::new(output.luma.data);
+    let chroma = SharedMut::new(output.chroma.data);
+    parallel_for_rows(block_rows, |begin, end| {
+        for block_row in begin..end {
+            let block_y = block_row * 2;
+            // SAFETY: 块行区间互不重叠。第 block_row 个块行只写 luma 的第 block_y 与
+            // block_y+1 行、chroma 的第 block_row 行，这三段都只在这里取一次；
+            // `validate()` 已保证两个平面覆盖各自的行数与行宽。
+            let luma_top =
+                unsafe { luma.slice(block_y * luma_stride, (block_y + 1) * luma_stride) };
+            // SAFETY: 同上，且与上一段不重叠（相邻行）。
+            let luma_bottom =
+                unsafe { luma.slice((block_y + 1) * luma_stride, (block_y + 2) * luma_stride) };
+            // SAFETY: 同上，chroma 是另一个平面。
+            let chroma_row =
+                unsafe { chroma.slice(block_row * chroma_stride, (block_row + 1) * chroma_stride) };
+            for block_x in (0..width).step_by(2) {
+                let mut cb_sum = [0.0f32; 4];
+                let mut cr_sum = [0.0f32; 4];
+                let mut corner = 0;
+                for dy in 0..2 {
+                    let luma_row = if dy == 0 {
+                        &mut *luma_top
+                    } else {
+                        &mut *luma_bottom
+                    };
+                    for dx in 0..2 {
+                        let [r, g, b] = rgb_at(block_x + dx, block_y + dy);
+                        // Y 独立量化。
+                        let luma_value = dot3(&PARAMETERS.rgb_to_y, r, g, b);
+                        luma_row[block_x + dx] = pack_p010(quantize_code(
+                            luma_value, encode[0], encode[1], limits[0], limits[1],
+                        ));
+                        // Cb/Cr 先收集未量化值，整块平均后再量化。
+                        cb_sum[corner] = dot3(&PARAMETERS.rgb_to_cb, r, g, b);
+                        cr_sum[corner] = dot3(&PARAMETERS.rgb_to_cr, r, g, b);
+                        corner += 1;
+                    }
                 }
+                // 求和顺序固定为 ((c00+c01)+(c10+c11))*0.25，换顺序会改变最低位。
+                let cb = ((cb_sum[0] + cb_sum[1]) + (cb_sum[2] + cb_sum[3])) * 0.25;
+                let cr = ((cr_sum[0] + cr_sum[1]) + (cr_sum[2] + cr_sum[3])) * 0.25;
+                chroma_row[block_x] = pack_p010(quantize_code(
+                    cb, encode[2], encode[3], limits[2], limits[3],
+                ));
+                chroma_row[block_x + 1] = pack_p010(quantize_code(
+                    cr, encode[2], encode[3], limits[2], limits[3],
+                ));
             }
-            // 求和顺序固定为 ((c00+c01)+(c10+c11))*0.25，换顺序会改变最低位。
-            let cb = ((cb_sum[0] + cb_sum[1]) + (cb_sum[2] + cb_sum[3])) * 0.25;
-            let cr = ((cr_sum[0] + cr_sum[1]) + (cr_sum[2] + cr_sum[3])) * 0.25;
-            let chroma_row = (block_y / 2) * chroma_stride;
-            output.chroma.data[chroma_row + block_x] = pack_p010(quantize_code(
-                cb, encode[2], encode[3], limits[2], limits[3],
-            ));
-            output.chroma.data[chroma_row + block_x + 1] = pack_p010(quantize_code(
-                cr, encode[2], encode[3], limits[2], limits[3],
-            ));
         }
-    }
+    });
     Ok(())
 }

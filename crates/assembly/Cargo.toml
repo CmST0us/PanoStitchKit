@@ -26,6 +26,7 @@ pano-provider-metal = { path = "../provider-metal" }
 pano-provider-gles = { path = "../provider-gles" }
 pano-provider-apple-video = { path = "../provider-apple-video" }
 pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
+pano-provider-nvidia = { path = "../provider-nvidia" }
 pano-provider-rockchip-mpp = { path = "../provider-rockchip-mpp" }
 pano-provider-rockchip-rga = { path = "../provider-rockchip-rga" }
 pano-provider-rockchip-rknn = { path = "../provider-rockchip-rknn" }

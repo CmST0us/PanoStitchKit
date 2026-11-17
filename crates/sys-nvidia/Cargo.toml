@@ -1,0 +1,20 @@
+[package]
+name = "pano-sys-nvidia"
+description = "bindgen 生成的 CUDA Driver / NVDEC / NVENC 绑定（运行时加载，仅 SDK 实际使用的部分）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+# 头文件随仓库提供（third_party/nvidia/include），所以绑定在所有平台上都能生成；
+# libcuda、libnvcuvid 与 libnvidia-encode 只在运行时由 libloading 打开，从不参与链接。
+[dependencies]
+libloading = { workspace = true }
+
+[build-dependencies]
+bindgen = { workspace = true }
+
+[lints]
+workspace = true

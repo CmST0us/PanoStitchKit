@@ -43,7 +43,8 @@ use pano_recipe_studio1211::oq101_bindings::{
     Oq101BindingOptions, Oq101Bindings, Oq101FrameParameters,
 };
 use pano_recipe_studio1211::oq101_configuration::{
-    Oq101MetadataFacts, Oq101Requirements, Oq101StitchMode, resolve_oq101_configuration,
+    Oq101ComputeBackend, Oq101MetadataFacts, Oq101Requirements, Oq101StitchMode,
+    resolve_oq101_configuration,
 };
 use pano_recipe_studio1211::oq101_graph::{
     OQ101_AI_COMPOSE_STAGE, OQ101_CYLINDER_STAGE, OQ101_PANO_RECT_STAGE, Oq101DecodeOutput,
@@ -78,6 +79,8 @@ struct Options {
     color_adjust: bool,
     global_rotation: bool,
     host_only: bool,
+    no_cuda: bool,
+    force_nv12: bool,
     serial: bool,
     cpu_compensation: bool,
     cpu_compensation_statistics: bool,
@@ -119,6 +122,8 @@ impl Default for Options {
             color_adjust: true,
             global_rotation: true,
             host_only: false,
+            no_cuda: false,
+            force_nv12: false,
             serial: false,
             cpu_compensation: false,
             cpu_compensation_statistics: false,
@@ -149,6 +154,8 @@ fn print_usage() {
         --no-color-adjust    不做逐列颜色补偿（默认启用）\n  \
         --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n  \
         --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n  \
+        --no-cuda            不探测 NVIDIA CUDA/NVDEC/NVENC 后端\n  \
+        --nv12               强制 8-bit NV12/Main 出口（诊断用，默认 Main10）\n  \
         --allow-software     允许软件编码器（默认要求硬件加速）\n  \
         --overwrite          覆盖已存在的输出文件\n  \
         --deny-host-transfer 不允许经由主机内存连接两个资源域\n  \
@@ -216,6 +223,8 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--no-color-adjust" => options.color_adjust = false,
             "--no-global-rotation" => options.global_rotation = false,
             "--host-only" => options.host_only = true,
+            "--no-cuda" => options.no_cuda = true,
+            "--nv12" => options.force_nv12 = true,
             "--allow-software" => options.require_hardware_encoder = false,
             "--overwrite" => options.overwrite = true,
             "--deny-host-transfer" => options.allow_host_transfer = false,
@@ -558,6 +567,13 @@ fn run(options: &Options) -> Result<()> {
         output_width: options.output_width,
         output_height: options.output_height,
         stitch_mode,
+        // 计算后端是平台事实：Apple 上是 Metal，其余平台（RK3588 与桌面 NVIDIA）走
+        // GLES。默认值 Metal 会让 seam-width / fisheye 的 GLES 限制在 Linux 上误拒。
+        compute_backend: if cfg!(target_vendor = "apple") {
+            Oq101ComputeBackend::Metal
+        } else {
+            Oq101ComputeBackend::OpenglEs
+        },
         resource_root: resource_root.clone(),
         rknn_model: options.rknn_model.clone(),
         seam_width: options.seam_width,
@@ -581,6 +597,7 @@ fn run(options: &Options) -> Result<()> {
     let machine_options = MachineOptions {
         enable_gpu: !options.host_only,
         enable_hardware_codec: options.require_hardware_encoder,
+        enable_cuda: !options.no_cuda && !options.host_only,
         apple_encoder_policy: options.apple_encoder_policy,
         ..Default::default()
     };
@@ -610,11 +627,15 @@ fn run(options: &Options) -> Result<()> {
             },
             band_width: configuration.seam_width,
             band_height: configuration.seam_height,
-            metal_preparation: !options.cpu_preparation,
-            metal_tensor_io: !options.cpu_model_io,
+            // Metal 前处理/张量 IO 是 Apple 平台事实；其余平台没有 Metal，走主机
+            // 前处理与主机张量转换（模型本体仍按平台后端执行：Apple 走 Core ML，
+            // Linux x86_64 走 CUDA 上的同一份 MIL 图）。
+            metal_preparation: cfg!(target_vendor = "apple") && !options.cpu_preparation,
+            metal_tensor_io: cfg!(target_vendor = "apple") && !options.cpu_model_io,
             flow_units: options.flow_units,
-            overlap_model_preparation: !options.serial_model_preparation,
-            native_metal_post: options.native_metal_post,
+            overlap_model_preparation: cfg!(target_vendor = "apple")
+                && !options.serial_model_preparation,
+            native_metal_post: cfg!(target_vendor = "apple") && options.native_metal_post,
             gather_flow_resamples: options.gather_flow_resamples,
         };
         register_high_precision(&mut machine, &hp_assets)?;
@@ -680,7 +701,7 @@ fn run(options: &Options) -> Result<()> {
         false
     };
 
-    if check_encoder(&p010_desc) {
+    if !options.force_nv12 && check_encoder(&p010_desc) {
         graph_options.encode_input = Oq101EncodeInput::P010;
     } else if check_encoder(&nv12_desc) {
         graph_options.encode_input = Oq101EncodeInput::Nv12;
@@ -954,8 +975,11 @@ fn run(options: &Options) -> Result<()> {
         }
     }
 
-    if !options.serial && graph_options.decode_domain == pano_provider_metal::METAL_DOMAIN {
-        if options.inference_prefetch {
+    // 解码流水线与推理预取不依赖 Metal：NVDEC 路径同样受益（解码线程与拼接重叠）。
+    // 预取要求第一个推理 stage 支持隔离预备——HighPrecision 的 WARP 支持；
+    // 普通 AI 链的第一个推理是模型 stage（不支持预备），跳过预取只开解码流水线。
+    if !options.serial {
+        if options.inference_prefetch && options.high_precision {
             session.enable_inference_prefetch()?;
         }
         session.enable_decode_pipeline()?;
@@ -1065,7 +1089,9 @@ fn main() -> ExitCode {
     match run(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("导出失败：{}", e.message());
+            // 用完整的 Display：它带上 stage、frame 与 provider 附加的上下文键值。
+            // 只打 message() 会把"哪一个算子、形状差在哪"全部丢掉。
+            eprintln!("导出失败：{e}");
             ExitCode::from(1)
         }
     }

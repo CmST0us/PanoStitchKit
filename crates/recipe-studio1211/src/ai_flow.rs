@@ -298,6 +298,119 @@ fn embedded_model() -> Result<&'static EmbeddedModel> {
     }
 }
 
+/// 嵌入模型里的一条卷积记录，供**同一张图的其他后端**读取。
+///
+/// 存在的理由：GLES 那条推理跑的是同一个固定图、同一份权重。让它自己再解一遍
+/// `data/recipe-studio1211/ai_flow_model_*.bin` 就有两份解码逻辑，而两份对"记录第 84
+/// 字节是 relu"的理解一旦分叉，两个后端会给出不同的结果且都不报错。
+#[derive(Clone, Copy, Debug)]
+pub struct AiFlowConvolution {
+    /// 图里的算子号（与张量号一致）。
+    pub operation: usize,
+    /// 权重在参数表里的元素下标。
+    pub weight_offset: usize,
+    /// 偏置在参数表里的元素下标。
+    pub bias_offset: usize,
+    /// 输入通道数。
+    pub input_count: usize,
+    /// 输出通道数。
+    pub output_count: usize,
+    /// 核宽。
+    pub kernel_x: usize,
+    /// 核高。
+    pub kernel_y: usize,
+    /// 横向填充。
+    pub pad_x: usize,
+    /// 纵向填充。
+    pub pad_y: usize,
+    /// 横向步长。
+    pub stride_x: usize,
+    /// 纵向步长。
+    pub stride_y: usize,
+    /// 横向膨胀。
+    pub dilate_x: usize,
+    /// 纵向膨胀。
+    pub dilate_y: usize,
+    /// 分组数。
+    pub group: usize,
+    /// 是否接 ReLU。
+    pub relu: bool,
+    /// 是否接 ReLU6。
+    pub relu6: bool,
+}
+
+/// 嵌入模型的只读视图：参数表与卷积表。
+///
+/// 权重**只有一份**（`data/recipe-studio1211/ai_flow_model_parameters.bin`），host 复刻与
+/// GLES 推理都从这里取。见 [`AiFlowConvolution`]。
+#[derive(Debug)]
+pub struct AiFlowModelView {
+    parameters: &'static [f32],
+    convolutions: Vec<AiFlowConvolution>,
+}
+
+impl AiFlowModelView {
+    /// 全部参数（权重与偏置共用这一张表，下标见每条卷积记录）。
+    #[must_use]
+    pub fn parameters(&self) -> &[f32] {
+        self.parameters
+    }
+
+    /// 全部卷积记录，按表里的顺序。
+    #[must_use]
+    pub fn convolutions(&self) -> &[AiFlowConvolution] {
+        &self.convolutions
+    }
+
+    /// 按算子号取一条卷积。取不到返回 `None`——调用方据此如实报错，而不是退回首项。
+    #[must_use]
+    pub fn convolution(&self, operation: usize) -> Option<&AiFlowConvolution> {
+        self.convolutions
+            .iter()
+            .find(|convolution| convolution.operation == operation)
+    }
+}
+
+/// 取嵌入模型的只读视图。**与 host 复刻用的是同一份解码结果**（同一个 `OnceLock`）。
+///
+/// # Errors
+///
+/// 数据资产长度或记录内容不合法时返回 [`ErrorCode::InvalidFormat`]。
+pub fn ai_flow_model_view() -> Result<&'static AiFlowModelView> {
+    static VIEW: OnceLock<Result<AiFlowModelView>> = OnceLock::new();
+    match VIEW.get_or_init(|| {
+        let model = embedded_model()?;
+        Ok(AiFlowModelView {
+            parameters: &model.parameters,
+            convolutions: model
+                .convolutions
+                .iter()
+                .map(|convolution| AiFlowConvolution {
+                    operation: convolution.operation,
+                    weight_offset: convolution.weight_offset,
+                    bias_offset: convolution.bias_offset,
+                    input_count: convolution.input_count,
+                    output_count: convolution.output_count,
+                    kernel_x: convolution.kernel_x,
+                    kernel_y: convolution.kernel_y,
+                    pad_x: convolution.pad_x,
+                    pad_y: convolution.pad_y,
+                    stride_x: convolution.stride_x,
+                    stride_y: convolution.stride_y,
+                    dilate_x: convolution.dilate_x,
+                    dilate_y: convolution.dilate_y,
+                    group: convolution.group,
+                    relu: convolution.relu,
+                    relu6: convolution.relu6,
+                })
+                .collect(),
+        })
+    }) {
+        Ok(view) => Ok(view),
+        Err(failure) => Err(failure.clone()),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Tensor {
     channels: usize,

@@ -54,6 +54,8 @@ pub mod flow_stitch;
 pub mod gles_compensation_statistics;
 #[cfg(feature = "gles")]
 pub mod gles_compute;
+#[cfg(feature = "gles")]
+pub mod gles_inference;
 pub mod global_rotation;
 pub mod heading_math;
 pub mod host_compute;

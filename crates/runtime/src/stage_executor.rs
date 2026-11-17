@@ -24,9 +24,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use pano_contracts::{
-    Access, BufferSurface, ComputePreparation, ComputeProviding, ImageProcessing, ImageSurface,
-    InferencePreparation, InferenceProviding, InteropKind, ResourceDomainId, ResourceLease,
-    WritableLease, capabilities, domains,
+    Access, BufferSurface, ChannelOrder, ComputePreparation, ComputeProviding, ImageDescriptor,
+    ImageProcessing, ImageSurface, InferencePreparation, InferenceProviding, InteropKind,
+    ResourceDomainId, ResourceLease, SampleType, WritableLease, capabilities, domains,
 };
 use pano_core::cpu_affinity::HighCapacityCpuScope;
 use pano_core::profile::{Timeline, profile_enabled, timeline_enabled};
@@ -356,19 +356,52 @@ impl StageExecutor {
 
     fn make_transfer(&self) -> Result<DomainTransfer> {
         // 主机那台设备是每条跨域路径的中转站。**按域找，不按下标**。
-        let Some(host_device) = self
+        //
+        // **不是"第一个落在主机域上的 stage 的设备"。** 一台设备可以同时提供主机域与
+        // 它自己的设备域：NVDEC/NVENC 的解码输出与编码输入就是主机 P010/NV12，而它们
+        // 登记在 CUDA 设备上。取到那台设备时，中转面会向 CUDA 分配器申请
+        // `HOST_MAPPABLE`——设备内存给不了这一位，于是每一次跨域搬运都失败。
+        //
+        // 中转站的判据是**它真的能给出可映射的主机中转面**，所以逐个候选问一次分配器。
+        let staging_access =
+            Access::from_bits(Access::HOST_MAPPABLE.bits() | Access::DEVICE_COPY_SOURCE.bits());
+        let mut candidates = self
             .plan
             .stages()
             .iter()
-            .find(|stage| stage.domain == domains::HOST)
+            .filter(|stage| stage.domain == domains::HOST)
             .map(|stage| stage.device)
-        else {
+            .collect::<Vec<_>>();
+        // 计划里一步也不在主机域上时仍然要给出可解释的失败，而不是空列表上的 unwrap。
+        candidates.dedup();
+        let host_device = candidates.into_iter().find(|device| {
+            let Ok(services) = self.services.for_device(*device) else {
+                return false;
+            };
+            if self.services.access_for(*device).is_err() {
+                return false;
+            }
+            // 一张 1×1 的 R8：只为问"这台设备给得出可映射的主机面吗"，用完即弃。
+            let probe = ImageDescriptor {
+                width: 1,
+                height: 1,
+                sample: SampleType::Unorm8,
+                channels: ChannelOrder::R,
+                bits_per_sample: 8,
+                ..ImageDescriptor::default()
+            };
+            services
+                .allocator()
+                .allocate_image(&probe, staging_access)
+                .is_ok()
+        });
+        let Some(host_device) = host_device else {
             // 计划里一步也不在主机域上，却出现了跨域的输入——两个设备域之间需要直连，
             // 而这一层只实现了经主机那条。
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::Unsupported,
-                "计划里没有主机域的 stage，无处中转跨域搬运",
+                "计划里没有能给出可映射主机中转面的设备，无处中转跨域搬运",
             ));
         };
         let mut transfer = DomainTransfer::create(&self.services, host_device)?;

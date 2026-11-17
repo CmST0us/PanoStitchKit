@@ -732,6 +732,16 @@ impl GlApi {
         unsafe { self.gles.glUniform2ui(location, v0, v1) };
     }
 
+    /// `glUniform2i`。
+    ///
+    /// **`ivec2` 的 uniform 只能用这一个。** GL ES 对 uniform 的类型是严格匹配的：
+    /// 拿 `glUniform2ui` 去写一个 `ivec2` 会置 `GL_INVALID_OPERATION`，而且**不在写入
+    /// 时报**——错误要到下一次 `glDispatchCompute` 才被看到。
+    pub fn uniform_2i(&self, location: GlInt, v0: GlInt, v1: GlInt) {
+        // SAFETY: 数值参数。
+        unsafe { self.gles.glUniform2i(location, v0, v1) };
+    }
+
     /// `glUniform1f`。
     pub fn uniform_1f(&self, location: GlInt, v0: GlFloat) {
         // SAFETY: 数值参数。

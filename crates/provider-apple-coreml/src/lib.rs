@@ -36,7 +36,17 @@ use pano_core::{Error, ErrorCode, Result, domain};
 #[cfg(target_vendor = "apple")]
 #[path = "apple.rs"]
 mod imp;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(
+    not(target_vendor = "apple"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[path = "cuda.rs"]
+mod imp;
+#[cfg(not(any(
+    target_vendor = "apple",
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
 #[path = "unavailable.rs"]
 mod imp;
 mod tensor_read;

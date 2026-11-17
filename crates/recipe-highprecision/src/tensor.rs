@@ -14,7 +14,7 @@ use core::mem::size_of;
 
 use pano_contracts::{ChannelOrder, ImageDescriptor, Rect, SampleType};
 use pano_core::{Error, ErrorCode, Result, domain};
-use pano_provider_host::{ImageBuffer, ImageSpan, channel_index};
+use pano_provider_host::{ImageBuffer, ImageSpan, SharedMut, channel_index, parallel_for_rows};
 
 fn is_four_channel8(descriptor: &ImageDescriptor) -> bool {
     descriptor.sample == SampleType::Unorm8
@@ -58,25 +58,32 @@ pub fn pack_tensor(image: &ImageSpan<'_>, alpha_mask: bool) -> Result<Vec<f32>> 
     } else {
         (2.0f64 / 255.0f64) as f32
     };
-    for y in 0..height {
-        let row = image.row(y);
-        for x in 0..width {
+    // 行并行：每行只写三个平面的第 y 行，区间互不重叠，结果与串行逐位相同。
+    let shared = SharedMut::new(&mut output);
+    parallel_for_rows(height, |begin, end| {
+        for y in begin..end {
+            let row = image.row(y);
             for c in 0..3 {
                 let component = if alpha_mask {
                     3
                 } else {
                     channel_index(image.descriptor.channels, c)
                 };
-                let value = f32::from(row[x * 4 + component]);
-                output[c * plane + y * width + x] = if !alpha_mask && plane >= 8 {
-                    value.mul_add(scale, -1.0f32)
-                } else {
-                    let scaled = black_box(value * scale);
-                    if alpha_mask { scaled } else { scaled - 1.0f32 }
-                };
+                // SAFETY: 行区间互不重叠；第 c 个平面的第 y 行只在这里取一次。
+                let out_row =
+                    unsafe { shared.slice(c * plane + y * width, c * plane + (y + 1) * width) };
+                for x in 0..width {
+                    let value = f32::from(row[x * 4 + component]);
+                    out_row[x] = if !alpha_mask && plane >= 8 {
+                        value.mul_add(scale, -1.0f32)
+                    } else {
+                        let scaled = black_box(value * scale);
+                        if alpha_mask { scaled } else { scaled - 1.0f32 }
+                    };
+                }
             }
         }
-    }
+    });
     Ok(output)
 }
 
@@ -154,23 +161,30 @@ pub fn unpack_tensor(
     let b_idx = channel_index(order, 2);
     let ch_map = [r_idx, g_idx, b_idx];
 
-    for index in 0..plane {
-        let y = index / width;
-        let x = index % width;
-        let row = image.row_mut(y);
-        for (c, &dst_c) in ch_map.iter().enumerate() {
-            let product = black_box(tensor[c * plane + index] * 127.5f32);
-            let value = product + 127.5f32;
-            let integer = if value <= 0.0f32 || value.is_nan() {
-                0u32
-            } else if value >= 4_294_967_296.0f32 {
-                u32::MAX
-            } else {
-                value as u32
-            };
-            row[x * 4 + dst_c] = integer as u8;
+    // 行并行：每行只写自己的输出行，逐位不变。
+    let row_len = image.row_stride;
+    let shared = SharedMut::new(&mut image.pixels);
+    parallel_for_rows(height, |begin, end| {
+        for y in begin..end {
+            // SAFETY: 行区间互不重叠；第 y 行只在这里取一次。
+            let row = unsafe { shared.slice(y * row_len, (y + 1) * row_len) };
+            for x in 0..width {
+                let index = y * width + x;
+                for (c, &dst_c) in ch_map.iter().enumerate() {
+                    let product = black_box(tensor[c * plane + index] * 127.5f32);
+                    let value = product + 127.5f32;
+                    let integer = if value <= 0.0f32 || value.is_nan() {
+                        0u32
+                    } else if value >= 4_294_967_296.0f32 {
+                        u32::MAX
+                    } else {
+                        value as u32
+                    };
+                    row[x * 4 + dst_c] = integer as u8;
+                }
+                row[x * 4 + 3] = 255;
+            }
         }
-        row[x * 4 + 3] = 255;
-    }
+    });
     Ok(image)
 }

@@ -14,7 +14,7 @@ pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]
 | --- | --- | --- |
 | （不加） | 传统光流 PISFlowAB，不调用模型，对应 DJI Studio 的"普通拼接" | 全部 |
 | `--ai-flow` | 内部 AI 光流（PISFlowAi） | 全部 |
-| `--high-precision` | 高精度：Core ML 的 Backbone、NNFlow、Warp/Blend | macOS |
+| `--high-precision` | 高精度：Backbone、NNFlow、Warp/Blend（macOS 走 Core ML；Linux x86_64 走 CUDA 上的同一份 MIL 模型） | macOS / Linux x86_64+NVIDIA |
 
 ### 1.2 输入与资源
 
@@ -22,9 +22,13 @@ pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]
 | --- | --- |
 | `--resources DIR` | 算法数据根目录，必须提供 |
 | `--rknn-model FILE` | RK3588 NPU 模型。AI 光流使用 NPU 时必须提供 |
-| `--coreml-model DIR` | 覆盖 macOS 上的 Core ML 模型路径，默认从 `--resources` 中解析 |
+| `--coreml-model DIR` | 覆盖 Core ML 模型包目录（macOS 与 Linux CUDA MIL 后端共用同一份 `.mlmodelc`），默认从 `--resources` 中解析 |
 
 RK3588 上，如果用了 `--ai-flow` 却没有提供 `--rknn-model`，计划会选择 host 上的可移植模型，导出不会报错。所以要检查启动时的后端报告，确认推理 stage 实际落在 NPU 上。
+
+桌面 NVIDIA 上，解码走 NVDEC、编码走 NVENC（HEVC Main10，CBR），拼接 kernel 目前落在
+host 实现上；`--ai-flow --seam-width 960` 是已部署的性能配置。后端报告里的
+`codec.nvdec` / `codec.nvenc` 说明硬件编解码是否可用。
 
 ### 1.3 输出与编码
 
@@ -34,6 +38,8 @@ RK3588 上，如果用了 `--ai-flow` 却没有提供 `--rknn-model`，计划会
 | `--bitrate BPS` | 60000000 | 平均码率 |
 | `--encoder-policy P` | `default` | macOS 编码策略：`default` 或 `speed` |
 | `--allow-software` | 关闭 | 允许使用软件编码器 |
+| `--nv12` | 关闭 | 强制 8-bit NV12/Main 出口（诊断用；默认 Main10） |
+| `--no-cuda` | 关闭 | 不探测 NVIDIA CUDA/NVDEC/NVENC 后端 |
 | `--overwrite` | 关闭 | 覆盖已有的输出文件 |
 | `--frames N` | 0（整段） | 只导出前 N 帧 |
 | `--progress-every N` | — | 每 N 帧向 stderr 输出一次进度 |

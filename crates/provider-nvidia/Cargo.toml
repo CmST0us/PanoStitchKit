@@ -1,0 +1,23 @@
+[package]
+name = "pano-provider-nvidia"
+description = "NVIDIA provider：CUDA 资源域、NVDEC HEVC Main10 硬件解码与 NVENC HEVC Main10/Main 硬件编码"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 与 GLES provider 同一套模式：libcuda / libnvcuvid / libnvidia-encode 全部在运行时由
+# libloading 打开，不链接任何 NVIDIA 库。没有驱动的机器上编译出的是一份"如实报告不可用"
+# 的实现，crate 与 API 在所有平台上完全相同。
+[dependencies]
+pano-core = { path = "../core" }
+pano-contracts = { path = "../contracts" }
+pano-container-hevc = { path = "../container-hevc" }
+pano-interop-negotiator = { path = "../interop-negotiator" }
+pano-provider-host = { path = "../provider-host" }
+pano-video = { path = "../video" }
+pano-sys-nvidia = { path = "../sys-nvidia" }
+
+[lints]
+workspace = true

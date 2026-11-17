@@ -73,6 +73,7 @@ const GLES_FUNCTIONS: &[&str] = &[
     "glGetUniformLocation",
     "glUniform1i",
     "glUniform1ui",
+    "glUniform2i",
     "glUniform2ui",
     "glUniform1f",
     "glUniform2f",
