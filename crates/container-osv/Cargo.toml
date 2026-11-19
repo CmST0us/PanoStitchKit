@@ -15,6 +15,7 @@ ffmpeg = ["dep:pano-sys-ffmpeg", "pano-sys-ffmpeg/ffmpeg"]
 [dependencies]
 pano-core = { path = "../core" }
 pano-contracts = { path = "../contracts" }
+pano-container-isobmff = { path = "../container-isobmff" }
 pano-container-hevc = { path = "../container-hevc" }
 pano-sys-ffmpeg = { path = "../sys-ffmpeg", default-features = false, optional = true }
 

@@ -118,6 +118,8 @@ pub struct GpuHandles {
 
 /// 机器装配实体（组合根）。
 pub struct Machine {
+    #[cfg(target_os = "linux")]
+    pub(crate) shared_gles: Option<pano_recipe_studio1211::gles_compute::SharedGlesContext>,
     options: MachineOptions,
     catalog: DeviceCatalog,
     registry: ProviderRegistry,
@@ -135,6 +137,7 @@ pub struct Machine {
     dma_buf: Option<BackendDeviceId>,
     gpu_handles: Option<GpuHandles>,
     cuda: Option<BackendDeviceId>,
+    cuda_pool: Option<Arc<pano_provider_nvidia::CudaResourcePool>>,
     cuda_context: Option<Arc<pano_provider_nvidia::CudaContext>>,
 }
 
@@ -508,6 +511,7 @@ impl Machine {
         // 与编解码器开关分开：CUDA 资源域是独立的设备，NVDEC/NVENC 只是它的两个编解码
         // 能力。库全部运行时加载，没有驱动的机器在这里如实报告不可用。
         let mut cuda_device_id: Option<BackendDeviceId> = None;
+        let mut codec_pool = None;
         let mut cuda_context: Option<Arc<pano_provider_nvidia::CudaContext>> = None;
         if !options.enable_cuda {
             report.push(BackendReport {
@@ -541,6 +545,7 @@ impl Machine {
                     };
                     catalog.add(cuda_desc)?;
                     let cuda_pool = pano_provider_nvidia::CudaResourcePool::create(context.clone());
+                    codec_pool = Some(cuda_pool.clone());
                     let cuda_access: Arc<dyn ResourceAccess> =
                         Arc::new(pano_provider_nvidia::CudaResourceAccess::new(
                             cuda_pool.clone(),
@@ -559,16 +564,20 @@ impl Machine {
                     cuda_device_id = Some(CUDA_DEVICE);
 
                     if options.enable_hardware_codec {
-                        let decoder =
-                            Arc::new(pano_provider_nvidia::NvidiaVideoDecoderFactory::new(
+                        let decoder = Arc::new(
+                            pano_provider_nvidia::NvidiaVideoDecoderFactory::new(
                                 Some(context.clone()),
                                 Some(host_pool.clone()),
-                            ));
-                        let encoder =
-                            Arc::new(pano_provider_nvidia::NvidiaVideoEncoderFactory::new(
+                            )
+                            .with_device_pool(codec_pool.clone()),
+                        );
+                        let encoder = Arc::new(
+                            pano_provider_nvidia::NvidiaVideoEncoderFactory::new(
                                 Some(context.clone()),
                                 Some(host_access.clone()),
-                            ));
+                            )
+                            .with_pool(codec_pool.clone()),
+                        );
                         registry.add::<dyn VideoDecoderFactory>(
                             "nvidia.nvdec.decode",
                             CUDA_DEVICE,
@@ -651,8 +660,11 @@ impl Machine {
             dma_buf_source,
             gpu: gpu_device_id,
             dma_buf: dma_buf_device_id,
+            #[cfg(target_os = "linux")]
+            shared_gles: None,
             gpu_handles,
             cuda: cuda_device_id,
+            cuda_pool: codec_pool,
             cuda_context,
         })
     }
@@ -719,6 +731,11 @@ impl Machine {
     #[must_use]
     pub fn cuda_context(&self) -> Option<&Arc<pano_provider_nvidia::CudaContext>> {
         self.cuda_context.as_ref()
+    }
+
+    /// CUDA 图像租约池。
+    pub fn cuda_pool(&self) -> Option<&Arc<pano_provider_nvidia::CudaResourcePool>> {
+        self.cuda_pool.as_ref()
     }
 
     /// 获取主机资源访问接口。

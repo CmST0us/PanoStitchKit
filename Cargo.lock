@@ -3060,6 +3060,7 @@ dependencies = [
  "pano-sys-apple",
  "pano-sys-gles",
  "pano-sys-libc",
+ "pano-sys-nvidia",
  "pano-video",
 ]
 
@@ -3131,6 +3132,7 @@ name = "pano-container-osv"
 version = "0.1.0"
 dependencies = [
  "pano-container-hevc",
+ "pano-container-isobmff",
  "pano-contracts",
  "pano-core",
  "pano-sys-ffmpeg",
@@ -3308,6 +3310,7 @@ dependencies = [
  "pano-provider-apple-coreml",
  "pano-provider-host",
  "pano-provider-metal",
+ "pano-provider-nvidia",
  "pano-runtime",
 ]
 
@@ -3324,6 +3327,7 @@ dependencies = [
  "pano-provider-gles",
  "pano-provider-host",
  "pano-provider-metal",
+ "pano-provider-nvidia",
  "pano-runtime",
 ]
 
@@ -3337,6 +3341,7 @@ dependencies = [
  "pano-provider-gles",
  "pano-provider-host",
  "pano-provider-metal",
+ "pano-provider-nvidia",
  "pano-recipe-studio1211",
  "pano-runtime",
 ]

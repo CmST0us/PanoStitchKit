@@ -32,6 +32,10 @@ use pano_core::{Error, ErrorCode, Status, domain};
 
 use crate::parallel_for::{SharedMut, parallel_for_rows};
 
+#[cfg(target_arch = "x86_64")]
+#[path = "p010_bt709_x86.rs"]
+mod x86;
+
 const CHANNELS: usize = 4;
 const BYTES_PER_RGBA_PIXEL: usize = CHANNELS * size_of::<u16>();
 const PARAMETERS: &Bt709LimitedParameters = &BT709_LIMITED_PARAMETERS;
@@ -226,6 +230,8 @@ pub fn convert_p010_to_rgba16_float(
     let decode = PARAMETERS.decode_code;
     let height = input.height as usize;
     let width = input.width as usize;
+    #[cfg(target_arch = "x86_64")]
+    let vectorized = x86::available();
     let destination = SharedMut::new(output.data);
     parallel_for_rows(height, |begin, end| {
         for y in begin..end {
@@ -235,7 +241,22 @@ pub fn convert_p010_to_rgba16_float(
             // 取一次；`validate()` 已保证输出覆盖 height 行、每行 width*4 个 u16。
             let destination_row =
                 unsafe { destination.slice(y * output_stride, (y + 1) * output_stride) };
-            for x in 0..width {
+            let vector_end = 0;
+            #[cfg(target_arch = "x86_64")]
+            let vector_end = if vectorized {
+                // SAFETY: 已检测 AVX2/FMA/F16C；视图已校验，每行读写有效像素，
+                // SIMD 只处理完整的 8 像素块，余下像素继续走标量路径。
+                unsafe {
+                    x86::decode_row(
+                        &luma_row[..width],
+                        &chroma_row[..width],
+                        &mut destination_row[..width * CHANNELS],
+                    )
+                }
+            } else {
+                vector_end
+            };
+            for x in vector_end..width {
                 let luma_code = unpack_p010(luma_row[x]).clamp(limits[0] as u32, limits[1] as u32);
                 // 每个交错 CbCr 对直接复制给 2×2 block，不做插值。
                 let chroma_index = (x / 2) * 2;

@@ -39,6 +39,8 @@ pub struct StageRequirement {
     pub output_domain: Option<ResourceDomainId>,
     /// 跨设备 kernel 可以消费另一台设备上的图像。输出仍用选中 provider 的设备分配器。
     pub input_device: Option<BackendDeviceId>,
+    /// 多域输入设备实际交接图像的域。省略时使用该设备的首个域。
+    pub input_domain: Option<ResourceDomainId>,
     /// 这一步**必须在哪些 stage 之后**。线性链上这是一条可以被检查的前置条件：有些
     /// 顺序约束不体现在数据流上。声明它的是配方，编译器只核对。
     pub depends_on: Vec<StageId>,
@@ -62,6 +64,7 @@ impl Default for StageRequirement {
             requires_acceleration: false,
             output_domain: None,
             input_device: None,
+            input_domain: None,
             depends_on: Vec::new(),
             compute_probe: None,
             inference_probe: None,
@@ -448,23 +451,31 @@ impl<'a> PlanCompiler<'a> {
             }
             output_domain = declared;
         }
-        let mut input_domain = None;
-        if let Some(input_device) = stage.input_device {
-            let Some(first) = self
-                .catalog
-                .device(input_device)
-                .ok()
-                .and_then(|input| input.domains.first().copied())
-            else {
-                return Err(Error::new(
-                    domain::RUNTIME,
-                    ErrorCode::InvalidArgument,
-                    "Invalid input device",
-                )
-                .at_stage(stage.stage));
-            };
-            input_domain = Some(first);
-        }
+        let input_domain = if let Some(input_device) = stage.input_device {
+            let input = self.catalog.device(input_device)?;
+            let domain = stage
+                .input_domain
+                .or_else(|| input.domains.first().copied())
+                .filter(|domain| input.domains.contains(domain))
+                .ok_or_else(|| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "输入设备不提供请求的资源域",
+                    )
+                    .at_stage(stage.stage)
+                })?;
+            Some(domain)
+        } else if stage.input_domain.is_some() {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "指定输入域时需要输入设备",
+            )
+            .at_stage(stage.stage));
+        } else {
+            None
+        };
         let accelerated = self.is_accelerated(&chosen);
         Ok(PlannedStage {
             stage: stage.stage,

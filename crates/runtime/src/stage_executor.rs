@@ -124,6 +124,12 @@ pub trait StageBinding: Send + Sync {
     ///
     /// 输入缺失或配方状态不满足时返回错误。
     fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs>;
+    /// Prepare ordered, frame-local binding data on the producer before its GPU submission.
+    /// # Errors
+    /// Propagates frame preparation errors.
+    fn prepare_frame(&self, _frames: &FrameSet, _produced: &StageOutputs) -> Status {
+        Ok(())
+    }
 }
 
 /// 一个 stage 本帧花了多久（墙钟）。
@@ -188,6 +194,8 @@ pub struct PreparedExecution {
     pub prefix_timings: Vec<StageTiming>,
     /// 预备那一步已绑定的输入。
     pub inputs: Option<StageInputs>,
+    /// Compute preparation at the suspension point, consumed once on resume.
+    pub prepared_outputs: Option<Vec<ResourceLease>>,
     /// 推理预备结果。
     pub preparation: Option<Box<dyn InferencePreparation>>,
     /// 前缀 compute provider 的帧局部状态。
@@ -460,23 +468,24 @@ impl StageExecutor {
         })
     }
 
-    /// 跑到第 `inference_index` 个 stage（一个推理 stage）为止，在那里做预备并停下。
+    /// 在指定的推理或计算 stage 做帧局部预备，随后交给消费线程。
     ///
     /// # Errors
     ///
-    /// 边界不是推理 stage 返回 [`ErrorCode::InvalidArgument`]；前缀执行或预备失败时
+    /// 边界不支持预备 返回 [`ErrorCode::InvalidArgument`]；前缀执行或预备失败时
     /// 透传。失败时前缀 provider 的帧局部状态同样被取走并释放。
     pub fn prepare_until(
         &mut self,
         frames: &FrameSet,
-        inference_index: usize,
+        boundary_index: usize,
     ) -> Result<Box<PreparedExecution>> {
         let plan = Arc::clone(&self.plan);
-        if plan
-            .stages()
-            .get(inference_index)
-            .is_none_or(|stage| stage.inference_probe.is_none())
-        {
+        if plan.stages().get(boundary_index).is_none_or(|stage| {
+            !(stage.capability == capabilities::INFERENCE_PROVIDING
+                && stage.inference_probe.is_some()
+                || stage.capability == capabilities::COMPUTE_PROVIDING
+                    && stage.compute_probe.is_some())
+        }) {
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::InvalidArgument,
@@ -489,10 +498,10 @@ impl StageExecutor {
             ..PreparedExecution::default()
         });
         let before = self.transferred_bytes();
-        let result = self.run_range(frames, &mut prepared, Some(inference_index));
+        let result = self.run_range(frames, &mut prepared, Some(boundary_index));
         // 每个前缀 provider 一份，归这一帧所有（包括取消）。
         let mut captured: Vec<&str> = Vec::new();
-        for stage in plan.stages().iter().take(inference_index) {
+        for stage in plan.stages().iter().take(boundary_index) {
             if stage.capability != capabilities::COMPUTE_PROVIDING
                 || captured.contains(&stage.provider.as_str())
             {
@@ -534,7 +543,15 @@ impl StageExecutor {
             .plan
             .as_ref()
             .is_some_and(|plan| Arc::ptr_eq(plan, &self.plan));
-        if !same_plan || prepared.frame != *frames.id() || prepared.preparation.is_none() {
+        let boundary_matches = self.plan.stages().get(prepared.next).is_some_and(|stage| {
+            (stage.capability == capabilities::INFERENCE_PROVIDING
+                && prepared.preparation.is_some()
+                && prepared.prepared_outputs.is_none())
+                || (stage.capability == capabilities::COMPUTE_PROVIDING
+                    && prepared.prepared_outputs.is_some()
+                    && prepared.preparation.is_none())
+        });
+        if !same_plan || prepared.frame != *frames.id() || !boundary_matches {
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::InvalidArgument,
@@ -723,6 +740,9 @@ impl StageExecutor {
             .with("stage", &stage.name));
         }
 
+        if let Some(leases) = execution.prepared_outputs.take() {
+            return Self::record_outputs(stage, execution, leases);
+        }
         let mut inputs = match execution.inputs.take() {
             Some(inputs) => inputs,
             None => binding.bind(frames, &execution.produced)?,
@@ -775,21 +795,42 @@ impl StageExecutor {
         }
 
         if prepare_at == Some(stage_index) {
-            let provider = self
-                .registry
-                .acquire_named::<dyn InferenceProviding>(&stage.provider)?;
-            let Some(probe) = stage.inference_probe.as_ref() else {
-                return Err(cannot_prepare());
-            };
-            if !inputs.buffers.is_empty()
-                || !inputs.parameters.is_empty()
-                || !provider.supports_preparation(probe)
-            {
+            if is_compute {
+                let probe = stage.compute_probe.as_ref().ok_or_else(cannot_prepare)?;
+                let provider = self
+                    .registry
+                    .acquire_named::<dyn ComputeProviding>(&stage.provider)?;
+                if !provider.supports_preparation(probe) {
+                    return Err(cannot_prepare());
+                }
+                let services = self.services.for_device(stage.device)?;
+                binding.prepare_frame(frames, &execution.produced)?;
+                execution.prepared_outputs = Some(provider.prepare_outputs(
+                    probe,
+                    &inputs.images,
+                    &inputs.buffers,
+                    &inputs.parameters,
+                    services.allocator(),
+                )?);
+            } else if is_inference {
+                let provider = self
+                    .registry
+                    .acquire_named::<dyn InferenceProviding>(&stage.provider)?;
+                let Some(probe) = stage.inference_probe.as_ref() else {
+                    return Err(cannot_prepare());
+                };
+                if !inputs.buffers.is_empty()
+                    || !inputs.parameters.is_empty()
+                    || !provider.supports_preparation(probe)
+                {
+                    return Err(cannot_prepare());
+                }
+                let prepared = provider.prepare(probe, &inputs.images)?;
+                execution.preparation = Some(prepared);
+                execution.inputs = Some(inputs);
+            } else {
                 return Err(cannot_prepare());
             }
-            let prepared = provider.prepare(probe, &inputs.images)?;
-            execution.preparation = Some(prepared);
-            execution.inputs = Some(inputs);
             execution.next = stage_index;
             execution.dispatched = dispatched_this_run;
             return Ok(StageStep::Prepared);
@@ -891,6 +932,14 @@ impl StageExecutor {
             vec![provider.submit(request, source, target)?]
         };
 
+        Self::record_outputs(stage, execution, leases)
+    }
+
+    fn record_outputs(
+        stage: &PlannedStage,
+        execution: &mut PreparedExecution,
+        leases: Vec<ResourceLease>,
+    ) -> Result<StageStep> {
         if leases.len() != stage.output_count as usize {
             return Err(Error::new(
                 domain::RUNTIME,

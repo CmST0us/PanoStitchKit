@@ -69,17 +69,17 @@ const IDENTITY_MAT: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// 仅影响实时预览的播放流畅度，静态首帧与导出链路仍逐帧分析。
 const COMP_ANALYZE_INTERVAL: usize = 6;
 
-/// 颜色补偿缓存：片段级 DJI CPST 会话 + 最近一帧已校正的两眼 warped 视图。
+/// 颜色补偿缓存：片段级 DJI CPST 会话和最近一帧两眼各自的 RGB 校正差值。
 ///
 /// 会话持有常规/边缘两条跨帧历史，几何（标定+尺寸）变化时重建；同一帧重复渲染复用
-/// 已校正视图，顺序播放逐帧推进，seek（非相邻帧）时清空历史，与 DJI 片段级行为一致。
+/// 校正差值，顺序播放逐帧推进，seek（非相邻帧）时清空历史，与 DJI 片段级行为一致。
 struct CompensationCache {
     key: u64,
     session: AiCompensationSession,
     last_frame: usize,
     has_last: bool,
-    master: Vec<u8>,
-    slave: Vec<u8>,
+    master: Vec<[i16; 3]>,
+    slave: Vec<[i16; 3]>,
     seam_first_row: usize,
     seam_height: usize,
     /// 最近一次 CPST 分析的参数，供间隔内的中间帧复用（见 COMP_ANALYZE_INTERVAL）。
@@ -130,6 +130,29 @@ fn mat3_vec(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
 /// 降低内存带宽、提升缓存命中；**仅预览**，导出链路仍用全分辨率。1080 为偶数，保证
 /// 4:2:0 色度半高/半宽整除。
 const PREVIEW_MAX_EYE_DIM: u32 = 1080;
+
+// 预览采样会对同一批 10-bit 码值反复做归一化和矩阵乘法。
+// 按原表达式预计算每个码值的贡献，保留 clamp 与双线性插值的位置和求值顺序。
+const fn preview_color_tables() -> [[f32; 1024]; 5] {
+    let mut tables = [[0.0; 1024]; 5];
+    let mut code = 0;
+    while code < 1024 {
+        tables[0][code] = if code > 64 {
+            (code as f32 - 64.0) / 876.0
+        } else {
+            0.0
+        };
+        let chroma = (code as f32 - 512.0) / 896.0;
+        tables[1][code] = 1.5748 * chroma;
+        tables[2][code] = 0.1873 * chroma;
+        tables[3][code] = 0.4681 * chroma;
+        tables[4][code] = 1.8556 * chroma;
+        code += 1;
+    }
+    tables
+}
+
+static PREVIEW_COLOR_TABLES: [[f32; 1024]; 5] = preview_color_tables();
 
 /// P010（4:2:0，10-bit 左对齐存于 u16）面积平均降采样到最大边 `max_dim`。
 ///
@@ -632,7 +655,7 @@ impl PreviewEngine {
         let row_stride = (w * 3) as usize;
 
         // 颜色补偿：在原生 remap 网格的重叠带（35%~65% 行）上生成两眼 seam 条带，走 DJI
-        // CPST 分析 + 逐路校正；输出采样时重叠带融合已校正条带，带外仍按原色融合。
+        // CPST 分析与逐路校正。按 remap 坐标给 P010 源像素叠加对应的颜色差值。
         // 朝向/偏航作为渲染后球面旋转施加（与 DJI 同序）。
         let comp_key = Self::compensation_key(calib, master, slave, w, h);
         if options.achromatization
@@ -656,7 +679,15 @@ impl PreviewEngine {
                             let yn = index / width;
                             let (r, g, b) = if (r0..r1).contains(&yn) {
                                 let strip_index = (yn - r0) * width + index % width;
-                                Self::blend_corrected(point, cm, cs, strip_index)
+                                Self::blend_remap_corrected(
+                                    point,
+                                    master,
+                                    slave,
+                                    [
+                                        cm[strip_index].map(f32::from),
+                                        cs[strip_index].map(f32::from),
+                                    ],
+                                )
                             } else {
                                 Self::blend_remap_point(point, master, slave)
                             };
@@ -796,7 +827,7 @@ impl PreviewEngine {
         let width = w as usize;
         let row_stride = (w * 3) as usize;
 
-        // 颜色补偿与等距展开一致：重叠带融合已校正条带，带外原色融合。
+        // 与等距展开共用补偿；透视视口只从条带插值颜色差值。
         let comp_key = Self::compensation_key(calib, master, slave, w, h);
         let comp = if options.achromatization
             && self
@@ -844,12 +875,11 @@ impl PreviewEngine {
                     let gy = v * hf - 0.5;
                     let point = Self::interp_remap_point(&remap.points, gx, gy, w, h);
                     let (r, g, b) = match comp {
-                        Some((cm, cs, r0, sh))
-                            if sh > 0 && gy >= r0 as f64 && gy < (r0 + sh) as f64 =>
-                        {
-                            Self::blend_corrected_bilinear(
-                                &point, cm, cs, gx, gy - r0 as f64, width, sh,
-                            )
+                        Some((cm, cs, r0, sh)) if gy > r0 as f64 - 1.0 && gy < (r0 + sh) as f64 => {
+                            let delta = [cm, cs].map(|strip| {
+                                Self::sample_correction(strip, gx, gy - r0 as f64, width, sh)
+                            });
+                            Self::blend_remap_corrected(&point, master, slave, delta)
                         }
                         _ => Self::blend_remap_point(&point, master, slave),
                     };
@@ -1037,65 +1067,33 @@ impl PreviewEngine {
         }
     }
 
-    /// 透视模式下融合已校正条带：在分数条带坐标 (gx, gy_local) 上对两眼 RGBA 双线性采样，
-    /// 再按插值后的 novel-linear 权重融合。与 [`Self::blend_corrected`] 同权重同暗底。
-    fn blend_corrected_bilinear(
-        point: &pano_recipe_studio1211::panorama_remap::RemapPoint,
-        cm: &[u8],
-        cs: &[u8],
-        gx: f64,
-        gy_local: f64,
+    /// Interpolate the color correction only. Detail still comes from both full-resolution eyes.
+    fn sample_correction(
+        strip: &[[i16; 3]],
+        x: f64,
+        y: f64,
         width: usize,
-        sh: usize,
-    ) -> (u8, u8, u8) {
-        if point.valid == 0 {
-            return (15, 17, 24);
-        }
-        let sample = |buf: &[u8]| -> (f32, f32, f32) {
-            let x0f = gx.floor();
-            let y0f = gy_local.floor();
-            let tx = (gx - x0f) as f32;
-            let ty = (gy_local - y0f) as f32;
-            let xi0 = (x0f as i32).rem_euclid(width as i32) as usize;
-            let xi1 = (xi0 + 1) % width;
-            let yi0 = (y0f as i32).clamp(0, sh as i32 - 1) as usize;
-            let yi1 = (y0f as i32 + 1).clamp(0, sh as i32 - 1) as usize;
-            let px = |xi: usize, yi: usize| -> (f32, f32, f32) {
-                let o = (yi * width + xi) * 4;
-                (
-                    f32::from(buf[o]),
-                    f32::from(buf[o + 1]),
-                    f32::from(buf[o + 2]),
-                )
-            };
-            let (r00, g00, b00) = px(xi0, yi0);
-            let (r10, g10, b10) = px(xi1, yi0);
-            let (r01, g01, b01) = px(xi0, yi1);
-            let (r11, g11, b11) = px(xi1, yi1);
-            let lerp = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
-            (
-                lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), ty),
-                lerp(lerp(g00, g10, tx), lerp(g01, g11, tx), ty),
-                lerp(lerp(b00, b10, tx), lerp(b01, b11, tx), ty),
-            )
+        height: usize,
+    ) -> [f32; 3] {
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let tx = (x - x.floor()) as f32;
+        let ty = (y - y.floor()) as f32;
+        let tap = |x: i32, y: i32| {
+            if !(0..height as i32).contains(&y) {
+                return [0.0; 3];
+            }
+            strip[y as usize * width + x.rem_euclid(width as i32) as usize].map(f32::from)
         };
-        let mw = point.master_weight;
-        let sw = 1.0 - mw;
-        let (mr, mg, mb) = if point.valid & MASTER_VALID != 0 {
-            sample(cm)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let (sr, sg, sb) = if point.valid & SLAVE_VALID != 0 {
-            sample(cs)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        (
-            (mr * mw + sr * sw).clamp(0.0, 255.0) as u8,
-            (mg * mw + sg * sw).clamp(0.0, 255.0) as u8,
-            (mb * mw + sb * sw).clamp(0.0, 255.0) as u8,
-        )
+        let (a, b, c, d) = (
+            tap(x0, y0),
+            tap(x0 + 1, y0),
+            tap(x0, y0 + 1),
+            tap(x0 + 1, y0 + 1),
+        );
+        std::array::from_fn(|k| {
+            (a[k] * (1.0 - tx) + b[k] * tx) * (1.0 - ty) + (c[k] * (1.0 - tx) + d[k] * tx) * ty
+        })
     }
 
     /// 取（或按标定 + 尺寸重建）真实全景 remap 表。
@@ -1164,6 +1162,15 @@ impl PreviewEngine {
         master: &P010Buffer,
         slave: &P010Buffer,
     ) -> (u8, u8, u8) {
+        Self::blend_remap_corrected(point, master, slave, [[0.0; 3]; 2])
+    }
+
+    fn blend_remap_corrected(
+        point: &pano_recipe_studio1211::panorama_remap::RemapPoint,
+        master: &P010Buffer,
+        slave: &P010Buffer,
+        delta: [[f32; 3]; 2],
+    ) -> (u8, u8, u8) {
         let master_valid = point.valid & MASTER_VALID != 0;
         let slave_valid = point.valid & SLAVE_VALID != 0;
         if !master_valid && !slave_valid {
@@ -1182,11 +1189,10 @@ impl PreviewEngine {
         } else {
             (0.0, 0.0, 0.0)
         };
-        (
-            (mr * mw + sr * sw).clamp(0.0, 255.0) as u8,
-            (mg * mw + sg * sw).clamp(0.0, 255.0) as u8,
-            (mb * mw + sb * sw).clamp(0.0, 255.0) as u8,
-        )
+        let mix = |m: f32, s: f32, k: usize| {
+            ((m + delta[0][k]) * mw + (s + delta[1][k]) * sw).clamp(0.0, 255.0) as u8
+        };
+        (mix(mr, sr, 0), mix(mg, sg, 1), mix(mb, sb, 2))
     }
 
     /// 颜色补偿缓存键：与 remap 重建触发一致（标定指纹 + 两眼源尺寸 + 输出尺寸）。
@@ -1206,7 +1212,7 @@ impl PreviewEngine {
         key
     }
 
-    /// 逐帧生成两眼 seam 条带并走 DJI 颜色补偿（CPST 常规 + 边缘），把已校正条带存入缓存。
+    /// 逐帧生成两眼 seam 条带并走 DJI 颜色补偿（CPST 常规 + 边缘），把相对两眼原色的逐像素差值存入缓存。
     ///
     /// 输入是**对齐 warp 之后、未校正**的那一对（与参考实现一致）：在原生 remap 网格的重叠带
     /// （`master_overlap_begin..end`，默认 35%~65% 行）上对每路按表内鱼眼坐标双线性采样成
@@ -1297,65 +1303,42 @@ impl PreviewEngine {
         // CPST 分析（analyze）是补偿里唯一的重头（约 70ms/帧），校正（correct）只要 ~1ms。
         // 补偿参数随画面缓慢变化，故按固定间隔重新分析，中间帧复用上一份参数对当前帧条带
         // 做校正：静态首帧仍逐字分析，播放时把分析开销摊薄，预览得以流畅。导出链路不受影响。
+        // The native remap covers the top with slave and the bottom with master.
+        // CPST eye 0 is the upper strip, including its vertical and edge gains.
         let need_analyze = cache.parameters.is_none()
             || frame_idx.saturating_sub(cache.last_analyze_frame) >= COMP_ANALYZE_INTERVAL;
         if need_analyze {
             let frame = cache
                 .session
-                .analyze(&master_seam.span(), &slave_seam.span())
+                .analyze(&slave_seam.span(), &master_seam.span())
                 .ok()?;
             cache.parameters = Some(frame.parameters);
             cache.last_analyze_frame = frame_idx;
         }
         let parameters = cache.parameters.as_ref()?;
-        let [corrected_master, corrected_slave] = correct_compensation(
-            &master_seam.span(),
+        let [corrected_slave, corrected_master] = correct_compensation(
             &slave_seam.span(),
+            &master_seam.span(),
             parameters,
             CompensationDevice::SuppressTranslucent,
         )
         .ok()?;
-        cache.master = corrected_master.pixels;
-        cache.slave = corrected_slave.pixels;
+        // Store signed differences so uncorrected detail and sampling precision
+        // match on both sides of the band, including in a zoomed viewport.
+        let deltas = |original: &[u8], corrected: &[u8]| {
+            original
+                .chunks_exact(4)
+                .zip(corrected.chunks_exact(4))
+                .map(|(a, b)| std::array::from_fn(|k| i16::from(b[k]) - i16::from(a[k])))
+                .collect()
+        };
+        cache.master = deltas(&master_seam.pixels, &corrected_master.pixels);
+        cache.slave = deltas(&slave_seam.pixels, &corrected_slave.pixels);
         cache.seam_first_row = r0;
         cache.seam_height = seam_height;
         cache.last_frame = frame_idx;
         cache.has_last = true;
         Some(())
-    }
-
-    /// 融合已校正的两眼 warped 视图（原生 remap 网格下标 `index`）：真实 novel-linear 权重。
-    ///
-    /// 与 [`Self::blend_remap_point`] 同权重同暗底，只是颜色取自补偿后的 8-bit 视图。
-    fn blend_corrected(
-        point: &pano_recipe_studio1211::panorama_remap::RemapPoint,
-        cm: &[u8],
-        cs: &[u8],
-        index: usize,
-    ) -> (u8, u8, u8) {
-        let master_valid = point.valid & MASTER_VALID != 0;
-        let slave_valid = point.valid & SLAVE_VALID != 0;
-        if !master_valid && !slave_valid {
-            return (15, 17, 24);
-        }
-        let mw = point.master_weight;
-        let sw = 1.0 - mw;
-        let o = index * 4;
-        let (mr, mg, mb) = if master_valid {
-            (f32::from(cm[o]), f32::from(cm[o + 1]), f32::from(cm[o + 2]))
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let (sr, sg, sb) = if slave_valid {
-            (f32::from(cs[o]), f32::from(cs[o + 1]), f32::from(cs[o + 2]))
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        (
-            (mr * mw + sr * sw).clamp(0.0, 255.0) as u8,
-            (mg * mw + sg * sw).clamp(0.0, 255.0) as u8,
-            (mb * mw + sb * sw).clamp(0.0, 255.0) as u8,
-        )
     }
 
     /// 逐帧合成 DJI 真实方向旋转（remap 约定下的「直立→原生」矩阵 A）。
@@ -1551,12 +1534,12 @@ impl PreviewEngine {
         let y_raw = buf.luma[luma_idx] >> 6;
         let cb_raw = buf.chroma[chroma_idx] >> 6;
         let cr_raw = buf.chroma[chroma_idx + 1] >> 6;
-        let y_val = (y_raw as f32 - 64.0).max(0.0) / 876.0;
-        let cb_val = (cb_raw as f32 - 512.0) / 896.0;
-        let cr_val = (cr_raw as f32 - 512.0) / 896.0;
-        let r = (y_val + 1.5748 * cr_val).clamp(0.0, 1.0);
-        let g = (y_val - 0.1873 * cb_val - 0.4681 * cr_val).clamp(0.0, 1.0);
-        let b = (y_val + 1.8556 * cb_val).clamp(0.0, 1.0);
+        let y_val = PREVIEW_COLOR_TABLES[0][y_raw as usize];
+        let r = (y_val + PREVIEW_COLOR_TABLES[1][cr_raw as usize]).clamp(0.0, 1.0);
+        let g = (y_val - PREVIEW_COLOR_TABLES[2][cb_raw as usize]
+            - PREVIEW_COLOR_TABLES[3][cr_raw as usize])
+            .clamp(0.0, 1.0);
+        let b = (y_val + PREVIEW_COLOR_TABLES[4][cb_raw as usize]).clamp(0.0, 1.0);
         (r * 255.0, g * 255.0, b * 255.0)
     }
 

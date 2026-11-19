@@ -420,7 +420,8 @@ struct EncodedPreparation {
     blurs: [GlUint; 2],
 }
 
-struct GlesStatistics {
+/// GLES resampling and reduction workspace shared with the photometric solver.
+pub struct GlesStatistics {
     context: SharedGlesContext,
     api: Arc<GlApi>,
     cache: GlesResourceCache,
@@ -435,8 +436,14 @@ fn validate_inputs(
 ) -> Result<ImageDescriptor> {
     first.validate()?;
     second.validate()?;
-    let a = first.descriptor;
-    let b = second.descriptor;
+    validate_geometry(first.descriptor, second.descriptor, window)
+}
+
+fn validate_geometry(
+    a: ImageDescriptor,
+    b: ImageDescriptor,
+    window: &AiCompensationWindow,
+) -> Result<ImageDescriptor> {
     if a.width != b.width
         || a.height != b.height
         || a.sample != b.sample
@@ -500,22 +507,42 @@ fn upload_flipped(
 }
 
 /// 两眼各自上传、裁剪、模糊。只编码 GPU 工作，不读回。
+#[derive(Clone, Copy)]
+pub(crate) enum WarpSource<'a> {
+    Host([ImageSpan<'a>; 2]),
+    Textures(ImageDescriptor, [GlUint; 2]),
+}
+
+impl WarpSource<'_> {
+    fn descriptor(self) -> ImageDescriptor {
+        match self {
+            Self::Host(pair) => pair[0].descriptor,
+            Self::Textures(d, _) => d,
+        }
+    }
+}
+
 fn encode_preparation(
     context: &mut GlesContext,
     api: &GlApi,
     cache: &mut GlesResourceCache,
-    inputs: [&ImageSpan<'_>; 2],
+    source: WarpSource<'_>,
     window: &AiCompensationWindow,
 ) -> Result<EncodedPreparation> {
-    let source_height = inputs[0].descriptor.height as f32;
+    let source_height = source.descriptor().height as f32;
     let width = window.width as usize;
     let height = window.height as usize;
     let mut crops = [0; 2];
     let mut blurs = [0; 2];
-    for (eye, input) in inputs.iter().enumerate() {
+    for eye in 0..2 {
         let prefix = format!("studio1211.compensation.{eye}");
         let mut upload_profile = ProfileScope::new("compensation.gles.upload");
-        let source = upload_flipped(api, cache, &format!("{prefix}.input"), input)?;
+        let source = match source {
+            WarpSource::Textures(_, textures) => textures[eye],
+            WarpSource::Host(pair) => {
+                upload_flipped(api, cache, &format!("{prefix}.input"), &pair[eye])?
+            }
+        };
         upload_profile.finish();
 
         let mut dispatch_profile = ProfileScope::new("compensation.gles.dispatch");
@@ -602,7 +629,7 @@ impl GlesStatistics {
                 &mut context,
                 &self.api,
                 &mut self.cache,
-                [first, second],
+                WarpSource::Host([*first, *second]),
                 window,
             )?
         };
@@ -698,8 +725,39 @@ impl AiCompensationStatistics for GlesStatistics {
         window: &AiCompensationWindow,
         thresholds: &AiCompensationThresholds,
     ) -> Result<AiCompensationAnalysisInputs> {
+        self.analysis_from_warp(WarpSource::Host([*first, *second]), window, thresholds)
+    }
+}
+
+impl GlesStatistics {
+    /// Analyze a pair in the vertically flipped RGBA upload layout used by this resampler.
+    ///
+    /// # Errors
+    /// Propagates texture preparation, reduction and photometric solver errors.
+    pub fn analyze_texture_pair(
+        &mut self,
+        session: &mut crate::ai_compensation::AiCompensationSession,
+        descriptor: ImageDescriptor,
+        textures: [GlUint; 2],
+    ) -> Result<crate::ai_compensation::AiCompensationFrame> {
+        session.analyze_textures(descriptor, &mut |window, thresholds| {
+            self.analysis_from_warp(
+                WarpSource::Textures(descriptor, textures),
+                window,
+                thresholds,
+            )
+        })
+    }
+
+    pub(crate) fn analysis_from_warp(
+        &mut self,
+        source: WarpSource<'_>,
+        window: &AiCompensationWindow,
+        thresholds: &AiCompensationThresholds,
+    ) -> Result<AiCompensationAnalysisInputs> {
+        let desc = source.descriptor();
         let (w, h) = (window.width, window.height);
-        if !second.descriptor.has_alpha
+        if !desc.has_alpha
             || !(32..=1920).contains(&w)
             || h > 16384
             || !valid_unit(thresholds.masked)
@@ -725,7 +783,10 @@ impl AiCompensationStatistics for GlesStatistics {
         };
         let descriptor = {
             let mut resident = lock(&frame)?;
-            validate_inputs(first, second, window)?;
+            match source {
+                WarpSource::Host(pair) => validate_inputs(&pair[0], &pair[1], window)?,
+                WarpSource::Textures(d, _) => validate_geometry(d, d, window)?,
+            };
             {
                 let shared = Arc::clone(&self.context);
                 let mut context = lock(&shared)?;
@@ -735,12 +796,12 @@ impl AiCompensationStatistics for GlesStatistics {
                     &mut context,
                     &self.api,
                     &mut resident.cache,
-                    [first, second],
+                    source,
                     window,
                 )?;
                 resident.textures = encoded.blurs;
             }
-            let mut descriptor = first.descriptor;
+            let mut descriptor = desc;
             descriptor.width = w;
             descriptor.height = h;
             descriptor.valid_region = Rect::default();
@@ -778,11 +839,21 @@ impl AiCompensationStatistics for GlesStatistics {
 pub fn create_gles_compensation_statistics(
     context: SharedGlesContext,
 ) -> Result<SharedAiCompensationStatistics> {
-    let api = lock(&context)?.loaded_api()?;
-    Ok(Arc::new(Mutex::new(GlesStatistics {
-        cache: GlesResourceCache::new(Arc::clone(&api)),
-        api,
-        context,
-        frame: None,
-    })))
+    Ok(Arc::new(Mutex::new(GlesStatistics::new(context)?)))
+}
+
+impl GlesStatistics {
+    /// Create the statistics workspace on the rendering context.
+    ///
+    /// # Errors
+    /// Returns an error if the context is unavailable.
+    pub fn new(context: SharedGlesContext) -> Result<Self> {
+        let api = lock(&context)?.loaded_api()?;
+        Ok(Self {
+            cache: GlesResourceCache::new(Arc::clone(&api)),
+            api,
+            context,
+            frame: None,
+        })
+    }
 }

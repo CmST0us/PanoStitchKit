@@ -624,3 +624,141 @@ pub fn read_sample<S: RandomAccessSource + ?Sized>(
     }
     Ok(bytes)
 }
+
+/// Identify classic audio tracks whose presentation times follow sample order.
+/// An unknown layout, fragmented movie, composition offsets or complex edit
+/// list cannot certify an early stop while trimming audio.
+/// # Errors
+/// Returns an error if a required box cannot be read.
+pub fn ordered_audio_tracks(source: &impl RandomAccessSource) -> Result<Vec<u32>> {
+    let tag = u32::from_be_bytes;
+    let top = child_boxes(source, 0, source.size())?;
+    let movies: Vec<_> = top.iter().filter(|b| b.kind == MOOV).collect();
+    let [movie] = movies.as_slice() else {
+        return Ok(Vec::new());
+    };
+    let children = child_boxes(source, movie.payload, movie.end)?;
+    if first_box(&top, tag(*b"moof")).is_some() || first_box(&children, tag(*b"mvex")).is_some() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for track in children.iter().filter(|b| b.kind == TRAK) {
+        let boxes = child_boxes(source, track.payload, track.end)?;
+        let Some(mdia) = first_box(&boxes, MDIA) else {
+            continue;
+        };
+        let media = child_boxes(source, mdia.payload, mdia.end)?;
+        let Some(handler) = first_box(&media, tag(*b"hdlr")) else {
+            continue;
+        };
+        let mut h = [0; 12];
+        if handler.end - handler.payload < 12
+            || !source.read(handler.payload, &mut h)
+            || &h[8..] != b"soun"
+        {
+            continue;
+        }
+        let stbl = find_sample_table(source, track)?;
+        let st = child_boxes(source, stbl.payload, stbl.end)?;
+        if first_box(&st, tag(*b"ctts")).is_some() {
+            continue;
+        }
+        let Some(stts) = first_box(&st, tag(*b"stts")) else {
+            continue;
+        };
+        let mut timing = [0u8; 8];
+        if stts.end - stts.payload < 8
+            || !source.read(stts.payload, &mut timing)
+            || timing[..4] != [0; 4]
+        {
+            continue;
+        }
+        let count = u64::from(be32_at(&timing, 4).unwrap_or(0));
+        if count == 0
+            || stts.end - stts.payload != 8 + 8 * count
+            || !(0..count).all(|i| {
+                source.read(stts.payload + 8 + 8 * i, &mut timing)
+                    && be32_at(&timing, 0).is_some_and(|n| n > 0)
+                    && be32_at(&timing, 4).is_some_and(|n| n > 0 && n <= i32::MAX as u32)
+            })
+        {
+            continue;
+        }
+        if let Some(edts) = first_box(&boxes, tag(*b"edts")) {
+            let edits = child_boxes(source, edts.payload, edts.end)?;
+            let Some(elst) = first_box(&edits, tag(*b"elst")) else {
+                continue;
+            };
+            // Only a single forward, unit-rate edit. Other valid files use the EOF scan.
+            let mut e = [0u8; 20];
+            if elst.end - elst.payload != 20
+                || !source.read(elst.payload, &mut e)
+                || e[..8] != [0, 0, 0, 0, 0, 0, 0, 1]
+                || e[12] & 0x80 != 0
+                || e[16..] != [0, 1, 0, 0]
+            {
+                continue;
+            }
+        }
+        let Some(header) = first_box(&boxes, tag(*b"tkhd")) else {
+            continue;
+        };
+        let mut tk = [0u8; 24];
+        if header.end - header.payload >= 24 && source.read(header.payload, &mut tk) {
+            let offset = match tk[0] {
+                0 => 12,
+                1 => 20,
+                _ => continue,
+            };
+            if let Some(id) = be32_at(&tk, offset) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    fn atom(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut bytes = ((data.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend(tag);
+        bytes.extend(data);
+        bytes
+    }
+    fn tracks(extra_table: &[u8], extra_track: &[u8], extra_movie: &[u8], delta: u32) -> Vec<u32> {
+        let mut timing = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 10];
+        timing.extend(delta.to_be_bytes());
+        let mut table = atom(b"stts", &timing);
+        table.extend(extra_table);
+        let mut handler = vec![0; 8];
+        handler.extend(b"soun");
+        let mut media = atom(b"hdlr", &handler);
+        media.extend(atom(b"minf", &atom(b"stbl", &table)));
+        let mut header = vec![0; 24];
+        header[15] = 7;
+        let mut track = atom(b"tkhd", &header);
+        track.extend(atom(b"mdia", &media));
+        track.extend(extra_track);
+        let mut movie = atom(b"trak", &track);
+        movie.extend(extra_movie);
+        ordered_audio_tracks(&MemorySource::new(&atom(b"moov", &movie))).unwrap()
+    }
+    #[test]
+    fn accepts_only_ordered_classic_audio() {
+        assert_eq!(tracks(&[], &[], &[], 1024), vec![7]);
+        assert!(tracks(&atom(b"ctts", &[]), &[], &[], 1024).is_empty());
+        assert!(tracks(&[], &[], &atom(b"mvex", &[]), 1024).is_empty());
+        assert!(tracks(&[], &[], &[], u32::MAX).is_empty());
+        let mut edit = vec![0; 20];
+        edit[7] = 1;
+        edit[17] = 1;
+        assert_eq!(
+            tracks(&[], &atom(b"edts", &atom(b"elst", &edit)), &[], 1024),
+            vec![7]
+        );
+        edit[7] = 2;
+        assert!(tracks(&[], &atom(b"edts", &atom(b"elst", &edit)), &[], 1024).is_empty());
+    }
+}

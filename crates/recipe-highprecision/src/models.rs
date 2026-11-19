@@ -337,6 +337,25 @@ pub struct BackboneModel {
     model: CoreMlModel,
 }
 
+fn backbone_request(model_root: &str, units: CoreMlComputeUnits) -> CoreMlModelRequest {
+    CoreMlModelRequest {
+        directory: format!("{model_root}/NNBackbone.mlmodelc"),
+        package_name: "HighPrecision NNBackbone.mlmodelc".to_owned(),
+        resources: backbone_resources(),
+        inputs: vec![
+            tensor_trusted("image_00", &[1, 3, 96, 768]),
+            tensor_trusted("image_01", &[1, 3, 96, 768]),
+        ],
+        outputs: vec![
+            tensor("features_s16_00", &[2, 192, 6, 48]),
+            tensor("features_s16_01", &[2, 192, 6, 48]),
+            tensor("features_s8_00", &[2, 192, 12, 96]),
+            tensor("features_s8_01", &[2, 192, 12, 96]),
+        ],
+        units,
+    }
+}
+
 impl BackboneModel {
     /// 打开 `model_root/NNBackbone.mlmodelc`。
     ///
@@ -344,22 +363,7 @@ impl BackboneModel {
     ///
     /// 当模型包缺失、指纹不符或 Core ML 加载失败时透传错误。
     pub fn open(model_root: &str, units: CoreMlComputeUnits) -> Result<Self> {
-        let request = CoreMlModelRequest {
-            directory: format!("{model_root}/NNBackbone.mlmodelc"),
-            package_name: "HighPrecision NNBackbone.mlmodelc".to_owned(),
-            resources: backbone_resources(),
-            inputs: vec![
-                tensor_trusted("image_00", &[1, 3, 96, 768]),
-                tensor_trusted("image_01", &[1, 3, 96, 768]),
-            ],
-            outputs: vec![
-                tensor("features_s16_00", &[2, 192, 6, 48]),
-                tensor("features_s16_01", &[2, 192, 6, 48]),
-                tensor("features_s8_00", &[2, 192, 12, 96]),
-                tensor("features_s8_01", &[2, 192, 12, 96]),
-            ],
-            units,
-        };
+        let request = backbone_request(model_root, units);
         let model = CoreMlModel::open(&request, &decode_dinfer_resource)?;
         Ok(Self { model })
     }
@@ -416,6 +420,40 @@ pub struct FlowModel {
     model: CoreMlModel,
 }
 
+fn flow_request(model_root: &str, units: CoreMlComputeUnits) -> CoreMlModelRequest {
+    CoreMlModelRequest {
+        directory: format!("{model_root}/NNFlow.mlmodelc"),
+        package_name: "HighPrecision NNFlow.mlmodelc".to_owned(),
+        resources: flow_resources(),
+        inputs: vec![
+            tensor_trusted("image_00", &[1, 3, 96, 768]),
+            tensor_trusted("image_01", &[1, 3, 96, 768]),
+            tensor("features_s16_00_0", &[2, 192, 6, 48]),
+            tensor("features_s16_00_1", &[2, 192, 6, 48]),
+            tensor("features_s16_00_2", &[2, 192, 6, 48]),
+            tensor("features_s16_01_0", &[2, 192, 6, 48]),
+            tensor("features_s16_01_1", &[2, 192, 6, 48]),
+            tensor("features_s16_01_2", &[2, 192, 6, 48]),
+            tensor("features_s8_00_0", &[2, 192, 12, 96]),
+            tensor("features_s8_00_1", &[2, 192, 12, 96]),
+            tensor("features_s8_00_2", &[2, 192, 12, 96]),
+            tensor("features_s8_01_0", &[2, 192, 12, 96]),
+            tensor("features_s8_01_1", &[2, 192, 12, 96]),
+            tensor("features_s8_01_2", &[2, 192, 12, 96]),
+            tensor("p_flow_00", &[1, 2, 96, 768]),
+            tensor("p_flow_01", &[1, 2, 96, 768]),
+            tensor("iter_context_s16", &[1, 64, 6, 48]),
+            tensor("iter_context_s8", &[1, 64, 12, 96]),
+            tensor("is_first_frame", &[1]),
+        ],
+        outputs: vec![
+            tensor("flow_00", &[1, 2, 96, 768]),
+            tensor("flow_01", &[1, 2, 96, 768]),
+        ],
+        units,
+    }
+}
+
 impl FlowModel {
     /// 打开 `model_root/NNFlow.mlmodelc`。
     ///
@@ -427,37 +465,7 @@ impl FlowModel {
         units: CoreMlComputeUnits,
         gather_resamples: bool,
     ) -> Result<Self> {
-        let request = CoreMlModelRequest {
-            directory: format!("{model_root}/NNFlow.mlmodelc"),
-            package_name: "HighPrecision NNFlow.mlmodelc".to_owned(),
-            resources: flow_resources(),
-            inputs: vec![
-                tensor_trusted("image_00", &[1, 3, 96, 768]),
-                tensor_trusted("image_01", &[1, 3, 96, 768]),
-                tensor("features_s16_00_0", &[2, 192, 6, 48]),
-                tensor("features_s16_00_1", &[2, 192, 6, 48]),
-                tensor("features_s16_00_2", &[2, 192, 6, 48]),
-                tensor("features_s16_01_0", &[2, 192, 6, 48]),
-                tensor("features_s16_01_1", &[2, 192, 6, 48]),
-                tensor("features_s16_01_2", &[2, 192, 6, 48]),
-                tensor("features_s8_00_0", &[2, 192, 12, 96]),
-                tensor("features_s8_00_1", &[2, 192, 12, 96]),
-                tensor("features_s8_00_2", &[2, 192, 12, 96]),
-                tensor("features_s8_01_0", &[2, 192, 12, 96]),
-                tensor("features_s8_01_1", &[2, 192, 12, 96]),
-                tensor("features_s8_01_2", &[2, 192, 12, 96]),
-                tensor("p_flow_00", &[1, 2, 96, 768]),
-                tensor("p_flow_01", &[1, 2, 96, 768]),
-                tensor("iter_context_s16", &[1, 64, 6, 48]),
-                tensor("iter_context_s8", &[1, 64, 12, 96]),
-                tensor("is_first_frame", &[1]),
-            ],
-            outputs: vec![
-                tensor("flow_00", &[1, 2, 96, 768]),
-                tensor("flow_01", &[1, 2, 96, 768]),
-            ],
-            units,
-        };
+        let request = flow_request(model_root, units);
         let decoder: &pano_provider_apple_coreml::CoreMlResourceDecoder = if gather_resamples {
             &decode_flow_with_gather
         } else {
@@ -558,6 +566,38 @@ pub struct PostModels {
     height: usize,
 }
 
+fn post_request(
+    model_root: &str,
+    width: usize,
+    height: usize,
+    units: CoreMlComputeUnits,
+    index: usize,
+    stage: usize,
+) -> CoreMlModelRequest {
+    let prefix = if stage != 0 {
+        "OnlyBlending_"
+    } else {
+        "WithoutBlending_"
+    };
+    let name = format!("PostProcesser+{prefix}{height}x{width}.mlmodelc");
+    CoreMlModelRequest {
+        directory: format!("{model_root}/{name}"),
+        package_name: name,
+        resources: post_resources(index, stage),
+        inputs: if stage != 0 {
+            blend_inputs(width, height)
+        } else {
+            warp_inputs(width, height)
+        },
+        outputs: if stage != 0 {
+            blend_outputs(width, height)
+        } else {
+            warp_outputs(width, height)
+        },
+        units,
+    }
+}
+
 impl PostModels {
     /// 打开指定几何尺寸下的 `WithoutBlending` 与 `OnlyBlending` 两个模型包。
     ///
@@ -583,28 +623,7 @@ impl PostModels {
         };
 
         let open_stage = |stage: usize| -> Result<CoreMlModel> {
-            let prefix = if stage != 0 {
-                "OnlyBlending_"
-            } else {
-                "WithoutBlending_"
-            };
-            let name = format!("PostProcesser+{prefix}{height}x{width}.mlmodelc");
-            let request = CoreMlModelRequest {
-                directory: format!("{model_root}/{name}"),
-                package_name: name,
-                resources: post_resources(index, stage),
-                inputs: if stage != 0 {
-                    blend_inputs(width, height)
-                } else {
-                    warp_inputs(width, height)
-                },
-                outputs: if stage != 0 {
-                    blend_outputs(width, height)
-                } else {
-                    warp_outputs(width, height)
-                },
-                units,
-            };
+            let request = post_request(model_root, width, height, units, index, stage);
             CoreMlModel::open(&request, &decode_dinfer_resource)
         };
 
@@ -738,4 +757,47 @@ impl PostModels {
     pub fn prediction_count(&self) -> usize {
         self.warp.prediction_count() + self.blend.prediction_count()
     }
+}
+
+/// Original CUDA model graphs in backbone, flow, warp, blend order.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn cuda_graphs(
+    root: &str,
+    width: usize,
+    height: usize,
+) -> Result<[pano_provider_nvidia::MilGraph; 4]> {
+    let units = CoreMlComputeUnits::All;
+    let index = POST_GEOMETRIES
+        .iter()
+        .position(|g| (g.width, g.height) == (width, height))
+        .ok_or_else(|| {
+            Error::new(
+                domain::CONTRACTS,
+                ErrorCode::Unsupported,
+                "Unsupported post geometry",
+            )
+        })?;
+    let load =
+        |request| pano_provider_apple_coreml::load_cuda_graph(&request, &decode_dinfer_resource);
+    let requests = [
+        backbone_request(root, units),
+        flow_request(root, units),
+        post_request(root, width, height, units, index, 0),
+        post_request(root, width, height, units, index, 1),
+    ];
+    std::thread::scope(|scope| {
+        let tasks = requests.map(|request| scope.spawn(move || load(request)));
+        let [backbone, flow, warp, blend] = tasks.map(|task| {
+            task.join()
+                .map_err(|_| {
+                    Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::InternalError,
+                        "CUDA model loader stopped",
+                    )
+                })
+                .and_then(|graph| graph)
+        });
+        Ok([backbone?, flow?, warp?, blend?])
+    })
 }

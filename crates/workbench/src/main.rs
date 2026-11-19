@@ -22,6 +22,8 @@ mod export_task;
 mod extractor;
 mod player;
 mod preview;
+mod stitched_preview;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use export_task::{ExportTaskConfig, ExportTaskHandle, start_export_task};
 use pano_camera_dji::VideoMetadata;
@@ -64,6 +66,32 @@ fn format_duration(secs: f64) -> String {
     }
 }
 
+fn pipeline_settings(ui: &AppWindow) -> ExportTaskConfig {
+    let res_idx = ui.get_output_resolution_index();
+    let (out_w, out_h) = if res_idx == 1 {
+        (3840usize, 1920usize)
+    } else {
+        (7680usize, 3840usize)
+    };
+
+    ExportTaskConfig {
+        input_path: ui.get_input_path().to_string(),
+        output_path: ui.get_output_path().to_string(),
+        resource_root: ui.get_resource_path().to_string(),
+        recipe_index: ui.get_selected_recipe_index(),
+        ai_flow: ui.get_opt_ai_flow(),
+        high_precision: ui.get_opt_high_precision(),
+        horizon_correct: ui.get_opt_horizon_correct(),
+        stabilize: ui.get_opt_stabilize(),
+        achromatization: ui.get_opt_achromatization(),
+        output_width: out_w,
+        output_height: out_h,
+        bitrate: (ui.get_target_bitrate_mbps() as u32).saturating_mul(1_000_000),
+        max_frames: ui.get_max_frames() as usize,
+        overwrite: ui.get_opt_overwrite(),
+    }
+}
+
 fn main() -> Result<()> {
     let app = AppWindow::new().map_err(|e| {
         Error::new(
@@ -73,6 +101,13 @@ fn main() -> Result<()> {
         )
     })?;
 
+    run_window(&app, || app.run())
+}
+
+fn run_window(
+    app: &AppWindow,
+    event_loop: impl FnOnce() -> std::result::Result<(), slint::PlatformError>,
+) -> Result<()> {
     let state = Arc::new(Mutex::new(WorkbenchState {
         input_path: None,
         output_path: None,
@@ -85,6 +120,24 @@ fn main() -> Result<()> {
         app.as_weak(),
         Arc::clone(&preview_engine),
     ));
+
+    let stitched = Rc::new(RefCell::new(stitched_preview::StitchedPreview::default()));
+    let timer = slint::Timer::default();
+    {
+        let ui = app.as_weak();
+        let stitched = Rc::clone(&stitched);
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(5),
+            move || {
+                if let Some(ui) = ui.upgrade()
+                    && ui.get_preview_mode() == stitched_preview::MODE
+                {
+                    stitched.borrow_mut().tick(&ui);
+                }
+            },
+        );
+    }
 
     // 默认提供一幅空初始预览
     {
@@ -106,13 +159,21 @@ fn main() -> Result<()> {
         let preview_engine_clone = Arc::clone(&preview_engine);
         let player_clone = Arc::clone(&player);
 
+        let picker_window = app.as_weak();
         app.on_browse_input_file(move || {
             let file = rfd::FileDialog::new()
                 .set_title("选择 DJI 全景素材 (.OSV)")
                 .add_filter("DJI 全景视频", &["osv", "OSV", "mp4", "MP4"])
                 .pick_file();
 
-            let Some(path) = file else { return };
+            if let (Some(ui), Some(path)) = (picker_window.upgrade(), file) {
+                ui.invoke_open_source(path.to_string_lossy().as_ref().into());
+            }
+        });
+        let stitched = Rc::clone(&stitched);
+        app.on_open_source(move |source| {
+            stitched.borrow_mut().stop();
+            let path = PathBuf::from(source.as_str());
             let path_str = path.to_string_lossy().to_string();
 
             let meta_res = {
@@ -206,7 +267,12 @@ fn main() -> Result<()> {
                     // 装载/首帧解算期间点亮加载遮罩（帧落地后由 render_and_push 熄灭）。
                     ui.set_is_preview_loading(true);
                     // 通知播放器装载该素材源并即时就绪
-                    player_clone.load_source(path, meta);
+                    if ui.get_preview_mode() == stitched_preview::MODE {
+                        ui.set_preview_frame_index(0);
+                        ui.invoke_update_pipeline_options();
+                    } else {
+                        player_clone.load_source(path, meta);
+                    }
                 }
                 Err(e) => {
                     ui.set_metadata(MetadataInfo {
@@ -236,6 +302,7 @@ fn main() -> Result<()> {
                     guard.metadata = None;
                     drop(guard);
                     player_clone.clear_source();
+                    ui.invoke_update_pipeline_options();
                 }
             }
         });
@@ -280,6 +347,7 @@ fn main() -> Result<()> {
             let path_str = path.to_string_lossy().to_string();
             if let Some(ui) = app_weak.upgrade() {
                 ui.set_resource_path(path_str.into());
+                ui.invoke_update_pipeline_options();
             }
         });
     }
@@ -287,16 +355,36 @@ fn main() -> Result<()> {
     // 4. 实时播放控制
     {
         let player_clone = Arc::clone(&player);
+        let stitched = Rc::clone(&stitched);
+        let weak = app.as_weak();
         app.on_toggle_playback(move || {
-            player_clone.toggle();
+            if let Some(ui) = weak.upgrade()
+                && ui.get_preview_mode() == stitched_preview::MODE
+            {
+                if !ui.get_export_state().is_exporting {
+                    stitched.borrow_mut().toggle(&ui);
+                }
+            } else {
+                player_clone.toggle();
+            }
         });
     }
 
     // 5. 关键帧跳转定位
     {
         let player_clone = Arc::clone(&player);
+        let stitched = Rc::clone(&stitched);
+        let weak = app.as_weak();
         app.on_seek_frame(move |frame| {
-            player_clone.seek(frame.max(0) as usize);
+            if let Some(ui) = weak.upgrade()
+                && ui.get_preview_mode() == stitched_preview::MODE
+            {
+                if !ui.get_export_state().is_exporting {
+                    stitched.borrow_mut().seek(&ui, frame.max(0) as usize);
+                }
+            } else {
+                player_clone.seek(frame.max(0) as usize);
+            }
         });
     }
 
@@ -307,11 +395,31 @@ fn main() -> Result<()> {
         let state_clone = Arc::clone(&state);
         let app_weak = app.as_weak();
 
+        let stitched = Rc::clone(&stitched);
+        let in_stitched = RefCell::new(false);
         app.on_request_render_preview(move |frame_idx, yaw, mode_idx| {
+            let Some(ui) = app_weak.upgrade() else { return };
+            let was_stitched = in_stitched.replace(mode_idx == stitched_preview::MODE);
+            if mode_idx == stitched_preview::MODE {
+                if !was_stitched {
+                    player_clone.send(player::PlayerCommand::Pause);
+                    player_clone.clear_source();
+                }
+                ui.invoke_update_pipeline_options();
+                return;
+            }
+            if was_stitched {
+                stitched.borrow_mut().stop();
+                ui.set_preview_error("".into());
+                ui.set_is_playing(false);
+                let state = state_clone.lock().unwrap_or_else(|e| e.into_inner());
+                if let (Some(path), Some(meta)) = (&state.input_path, &state.metadata) {
+                    player_clone.load_source(path.clone(), meta.clone());
+                    player_clone.seek(frame_idx.max(0) as usize);
+                }
+            }
             player_clone.set_yaw(yaw);
             player_clone.set_mode(mode_idx);
-
-            let Some(ui) = app_weak.upgrade() else { return };
             let options = PreviewRenderOptions {
                 high_precision: ui.get_opt_high_precision(),
                 horizon_correct: ui.get_opt_horizon_correct(),
@@ -355,8 +463,28 @@ fn main() -> Result<()> {
         let state_clone = Arc::clone(&state);
         let app_weak = app.as_weak();
 
+        let stitched = Rc::clone(&stitched);
         app.on_update_pipeline_options(move || {
             let Some(ui) = app_weak.upgrade() else { return };
+            if ui.get_preview_mode() == stitched_preview::MODE {
+                if ui.get_export_state().is_exporting || ui.get_input_path().is_empty() {
+                    stitched.borrow_mut().stop();
+                    return;
+                }
+                let state = state_clone.lock().unwrap_or_else(|e| e.into_inner());
+                let fps = state
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.clip.sensor_frame_rate)
+                    .unwrap_or(30.);
+                stitched.borrow_mut().configure(
+                    &ui,
+                    pipeline_settings(&ui),
+                    ui.get_preview_frame_index().max(0) as usize,
+                    fps.into(),
+                );
+                return;
+            }
             let options = PreviewRenderOptions {
                 high_precision: ui.get_opt_high_precision(),
                 horizon_correct: ui.get_opt_horizon_correct(),
@@ -394,39 +522,26 @@ fn main() -> Result<()> {
     {
         let app_weak = app.as_weak();
         let state_clone = Arc::clone(&state);
+        let stitched = Rc::clone(&stitched);
+        let player_clone = Arc::clone(&player);
         app.on_start_export(move || {
             let Some(ui) = app_weak.upgrade() else { return };
 
             let in_path = ui.get_input_path().to_string();
             let out_path = ui.get_output_path().to_string();
-            let res_path = ui.get_resource_path().to_string();
+            if ui.get_export_state().is_exporting {
+                return;
+            }
 
             if in_path.is_empty() || out_path.is_empty() {
                 return;
             }
 
-            let res_idx = ui.get_output_resolution_index();
-            let (out_w, out_h) = if res_idx == 1 {
-                (3840usize, 1920usize)
-            } else {
-                (7680usize, 3840usize)
-            };
-
-            let config = ExportTaskConfig {
-                input_path: in_path,
-                output_path: out_path,
-                resource_root: res_path,
-                recipe_index: ui.get_selected_recipe_index(),
-                high_precision: ui.get_opt_high_precision(),
-                horizon_correct: ui.get_opt_horizon_correct(),
-                stabilize: ui.get_opt_stabilize(),
-                achromatization: ui.get_opt_achromatization(),
-                output_width: out_w,
-                output_height: out_h,
-                bitrate: (ui.get_target_bitrate_mbps() as u32).saturating_mul(1_000_000),
-                max_frames: ui.get_max_frames() as usize,
-                overwrite: ui.get_opt_overwrite(),
-            };
+            let config = pipeline_settings(&ui);
+            stitched.borrow_mut().stop();
+            player_clone.send(player::PlayerCommand::Pause);
+            ui.set_is_playing(false);
+            ui.set_is_preview_loading(false);
 
             ui.set_export_state(ExportProgress {
                 is_exporting: true,
@@ -450,6 +565,9 @@ fn main() -> Result<()> {
                         fps: event.fps,
                         status_text: event.status.into(),
                     });
+                    if event.is_finished && ui.get_preview_mode() == stitched_preview::MODE {
+                        ui.invoke_update_pipeline_options();
+                    }
                 });
             });
 
@@ -475,11 +593,151 @@ fn main() -> Result<()> {
         });
     }
 
-    app.run().map_err(|e| {
+    let result = event_loop().map_err(|e| {
         Error::new(
             domain::PLATFORM,
             ErrorCode::DeviceLost,
             format!("Slint 运行循环退出异常：{e}"),
         )
-    })
+    });
+    timer.stop();
+    stitched.borrow_mut().stop();
+    if let Some(active) = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_export
+        .take()
+    {
+        active.cancel();
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::ComponentHandle;
+    use std::{cell::Cell, time::Instant};
+
+    #[test]
+    #[ignore = "requires a display, matching pano-export binary, OSV and model assets"]
+    fn stitched_playback_seek_and_export() {
+        let source = std::env::var("PANO_TEST_CLIP").unwrap();
+        let directory = PathBuf::from(std::env::var_os("PANO_TEST_OUTPUT_DIR").unwrap());
+        let assets = std::env::var("PANO_TEST_RESOURCES").unwrap();
+        let frames: i32 = std::env::var("PANO_TEST_FRAMES")
+            .unwrap_or_else(|_| "6".into())
+            .parse()
+            .unwrap();
+        let app = AppWindow::new().unwrap();
+        let weak = app.as_weak();
+        let timer = slint::Timer::default();
+        let step = Cell::new(0);
+        let reference = RefCell::new(Vec::new());
+        let started = Instant::now();
+        let outcome = Rc::new(RefCell::new(None));
+        let output = Rc::clone(&outcome);
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                let ui = weak.unwrap();
+                let error = ui.get_preview_error();
+                let progress = ui.get_export_state();
+                let mut failure = None;
+                if !error.is_empty() || started.elapsed() > Duration::from_secs(240) {
+                    failure = Some(format!(
+                        "phase {}: {error} / {}",
+                        step.get(),
+                        progress.status_text
+                    ));
+                } else {
+                    match step.get() {
+                        0 => {
+                            ui.set_opt_high_precision(true);
+                            ui.set_opt_ai_flow(false);
+                            ui.set_preview_mode(stitched_preview::MODE);
+                            ui.set_output_resolution_index(1);
+                            ui.set_resource_path(assets.as_str().into());
+                            ui.invoke_open_source(source.as_str().into());
+                            ui.invoke_request_render_preview(0, 0., stitched_preview::MODE);
+                            step.set(1);
+                        }
+                        1 if !ui.get_is_preview_loading() => {
+                            ui.invoke_seek_frame(1);
+                            step.set(2);
+                        }
+                        2 if !ui.get_is_preview_loading() && ui.get_preview_frame_index() == 1 => {
+                            let buffer = ui.get_preview_image().to_rgba8().unwrap();
+                            if buffer.width() != 960
+                                || buffer.height() != 480
+                                || buffer
+                                    .as_bytes()
+                                    .chunks_exact(4)
+                                    .all(|p| p == &buffer.as_bytes()[..4])
+                            {
+                                failure = Some("empty viewport".into());
+                            }
+                            reference.replace(buffer.as_bytes().to_vec());
+                            ui.invoke_toggle_playback();
+                            step.set(3);
+                        }
+                        3 if ui.get_preview_frame_index() >= 3 => {
+                            ui.invoke_toggle_playback();
+                            ui.invoke_seek_frame(1);
+                            step.set(4);
+                        }
+                        4 if !ui.get_is_preview_loading() && ui.get_preview_frame_index() == 1 => {
+                            if ui.get_preview_image().to_rgba8().unwrap().as_bytes()
+                                != reference.borrow().as_slice()
+                            {
+                                failure = Some("backward seek changed frame 1".into());
+                            }
+                            let config = pipeline_settings(&ui);
+                            if config.input_path != source
+                                || !config.high_precision
+                                || config.ai_flow
+                            {
+                                failure = Some("Workbench changed source or recipe".into());
+                            }
+                            ui.set_max_frames(frames);
+                            ui.set_output_path(
+                                directory.join("workbench-4k.mp4").to_str().unwrap().into(),
+                            );
+                            ui.invoke_start_export();
+                            step.set(5);
+                        }
+                        phase @ (5 | 6) if !progress.is_exporting => {
+                            eprintln!(
+                                "{} frames {}, {}",
+                                if phase == 5 { "4K" } else { "8K" },
+                                progress.current_frame,
+                                progress.status_text
+                            );
+                            if progress.progress_ratio != 1. || progress.current_frame != frames {
+                                failure = Some(progress.status_text.to_string());
+                            } else if phase == 5 {
+                                ui.set_output_resolution_index(0);
+                                ui.set_output_path(
+                                    directory.join("workbench-8k.mp4").to_str().unwrap().into(),
+                                );
+                                ui.invoke_start_export();
+                                step.set(6);
+                            } else {
+                                output.replace(Some(Ok(())));
+                                slint::quit_event_loop().unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(message) = failure {
+                    output.replace(Some(Err(message)));
+                    slint::quit_event_loop().unwrap();
+                }
+            },
+        );
+        run_window(&app, slint::run_event_loop_until_quit).unwrap();
+        assert_eq!(outcome.take(), Some(Ok(())));
+    }
 }

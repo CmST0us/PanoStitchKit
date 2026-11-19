@@ -183,6 +183,7 @@ pub struct EncodedAccessUnit {
 
 /// 交给实现的一帧输入。
 pub(crate) enum EncodeInput<'a> {
+    Device(crate::resource_pool::CudaPlanes),
     Nv12(&'a HostNv12Frame<'a>),
     P010(&'a HostP010EncodeFrame<'a>),
 }
@@ -218,6 +219,17 @@ impl HevcEncoder {
     pub fn create(context: Arc<CudaContext>, config: &HevcEncoderConfig) -> Result<Self> {
         validate_encoder_config(config)?;
         imp::Encoder::create(context, config).map(|inner| Self { inner })
+    }
+
+    pub(crate) fn encode_device(
+        &mut self,
+        planes: crate::resource_pool::CudaPlanes,
+        pts: MediaTime,
+        duration: MediaTime,
+        last: bool,
+    ) -> Result<EncodedAccessUnit> {
+        self.inner
+            .encode(&EncodeInput::Device(planes), pts, duration, last)
     }
 
     /// 主机 NV12。配置成 P010 时拒绝——不要替调用方做位深转换。

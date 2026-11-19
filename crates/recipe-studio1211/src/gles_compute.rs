@@ -45,7 +45,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pano_contracts::{
     BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, GlobalRotation3,
-    ImageDescriptor, ImageSurface, ResourceLease, SampleType, TransferFunction, WritableLease,
+    ImageDescriptor, ImageSurface, ResourceDescriptor, ResourceLease, SampleType, TransferFunction,
+    WritableLease,
 };
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, Status, domain};
@@ -177,6 +178,8 @@ struct CascadeResult {
 /// 互斥量后面的那一份：GL 对象缓存、网格槽、导入缓存与 CPU 侧拓扑。
 struct GlesComputeState {
     cache: GlesResourceCache,
+    // The two passes consume the same immutable GLES leases, in opposite binding order.
+    resized_eyes: Option<([ResourceDescriptor; 2], [GlUint; 2])>,
     mesh_slot: GlesMeshSlot,
     imports: DmaBufImportCache,
     positions: Vec<f32>,
@@ -234,8 +237,7 @@ impl GlesComputeState {
 /// `studio1211.pano_rect`、`studio1211.cylinder(_cpst)`、`studio1211.global_rotation`、
 /// `studio1211.ai_prepare` 与 `studio1211.ai_motion` 的 GLES 实现。
 ///
-/// **`studio1211.ai_compose` 不在这里，而那是有意的**：那一步是 warp + 时序滤波 + 融合 +
-/// 逐列补偿分析，还带跨帧状态；GLES 侧连平台层的着色器都还没有。
+/// `studio1211.ai_compose` 的跨帧时序和补偿求解由会话持有。NVIDIA 上该会话把 warp、统计和融合交给 GLES。
 pub struct Studio1211GlesCompute {
     context: SharedGlesContext,
     api: Arc<GlApi>,
@@ -245,6 +247,7 @@ pub struct Studio1211GlesCompute {
     dma_buf_source: Option<Arc<dyn ImageSource>>,
     fisheye_size: u32,
     state: Mutex<GlesComputeState>,
+    host_input: Option<Arc<dyn pano_contracts::ResourceAccess>>,
     dispatches: AtomicUsize,
 }
 
@@ -294,6 +297,7 @@ impl Studio1211GlesCompute {
         Ok(Self {
             state: Mutex::new(GlesComputeState {
                 cache: GlesResourceCache::new(Arc::clone(&api)),
+                resized_eyes: None,
                 mesh_slot: GlesMeshSlot::new(Arc::clone(&api)),
                 imports,
                 positions: Vec::new(),
@@ -308,8 +312,73 @@ impl Studio1211GlesCompute {
             pool,
             dma_buf_source,
             fisheye_size,
+            host_input: None,
             dispatches: AtomicUsize::new(0),
         })
+    }
+
+    /// 在主机 P010 解码入口启用紧凑平面上传。
+    pub fn with_host_input(mut self, access: Arc<dyn pano_contracts::ResourceAccess>) -> Self {
+        self.host_input = Some(access);
+        self
+    }
+
+    fn decode_host_eyes(
+        &self,
+        request: &ComputeRequest,
+        images: &[ImageSurface],
+        parameters: &[u8],
+        outputs: &mut [WritableLease],
+    ) -> Result<Vec<ResourceLease>> {
+        use crate::host_compute::{P010DecodeKernelParameters, is_p010, plane_words};
+        use pano_contracts::{ConstP010Image, ConstPlaneView};
+        let params = decode(parameters, P010DecodeKernelParameters::from_bytes)?;
+        let access = self
+            .host_input
+            .as_ref()
+            .ok_or_else(|| platform_error(ErrorCode::Unsupported, "没有主机映射口"))?;
+        let mut state = lock(&self.state)?;
+        let mut context = lock(&self.context)?;
+        for (image, output) in images.iter().zip(outputs.iter()) {
+            let d = image.descriptor();
+            if image.domain() != pano_contracts::domains::HOST
+                || !is_p010(d)
+                || (d.width, d.height) != (params.width, params.height)
+                || (d.width, d.height) != (request.output.width, request.output.height)
+            {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "GLES P010 输入格式或尺寸不符",
+                ));
+            }
+            let view = access.map_read(image)?;
+            let plane = |index, rows| -> Result<ConstPlaneView<'_>> {
+                let (data, row_stride_bytes) =
+                    plane_words(view.as_ref(), index, rows, d.width as usize * 2)?;
+                Ok(ConstPlaneView {
+                    data,
+                    row_stride_bytes,
+                })
+            };
+            let input = ConstP010Image {
+                width: d.width,
+                height: d.height,
+                luma: plane(0, d.height as usize)?,
+                chroma: plane(1, d.height as usize / 2)?,
+            };
+            pano_provider_gles::kernels::p010_convert::upload_p010_into(
+                &mut context,
+                &mut state.cache,
+                "studio1211.decode",
+                &input,
+                self.output_texture(output)?,
+            )?;
+        }
+        let fence = self.completion(&context)?;
+        outputs
+            .iter_mut()
+            .map(|o| core::mem::take(o).publish(fence.clone()))
+            .collect()
     }
 
     /// 成功派发的次数。
@@ -380,7 +449,7 @@ impl Studio1211GlesCompute {
         slave: GlUint,
         master_image: Option<&Image>,
         slave_image: Option<&Image>,
-        slot: &str,
+        inputs: [&ImageSurface; 2],
     ) -> Result<[GlUint; 2]> {
         let _profile = ProfileScope::new("ordinary.fisheye_resize");
         let size = self.fisheye_size;
@@ -397,6 +466,22 @@ impl Studio1211GlesCompute {
             ));
         }
         let external = master_image.is_some();
+        // Both pooled sources already have RGBA16F storage and linear/clamp samplers.
+        // An equal-size resize samples their texel centers without changing the image.
+        if !external
+            && inputs.iter().all(|eye| {
+                let d = eye.descriptor();
+                d.width == size && d.height == size
+            })
+        {
+            return Ok([master, slave]);
+        }
+        let key = (!external).then(|| inputs.map(|image| image.lease().descriptor().clone()));
+        if let (Some(ids), Some((cached, textures))) = (&key, &state.resized_eyes)
+            && ids == cached
+        {
+            return Ok(*textures);
+        }
         let api = &self.api;
         if external && !external_sampling_supported(api) {
             return Err(platform_error(
@@ -418,11 +503,12 @@ impl Studio1211GlesCompute {
             &source,
         )?;
         let mut output = [0; 2];
+        state.resized_eyes = None;
         for (eye, texture) in output.iter_mut().enumerate() {
             *texture = state
                 .cache
                 .texture(
-                    &format!("fisheye.{slot}{eye}"),
+                    &format!("fisheye.resized{eye}"),
                     &TextureDescriptor {
                         internal_format: GL_RGBA16F,
                         width: size as usize,
@@ -463,9 +549,12 @@ impl Studio1211GlesCompute {
             );
         }
         api.uniform_2ui(api.get_uniform_location(program, "size"), size, size);
+        // The previous draw may still be sampling this pair when it is reused.
+        api.memory_barrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
         api.dispatch_compute(size.div_ceil(16), size.div_ceil(16), 1);
         api.memory_barrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
         check_gl_error(api, "Fish-eye resize")?;
+        state.resized_eyes = key.map(|ids| (ids, output));
         Ok(output)
     }
 
@@ -806,7 +895,7 @@ impl Studio1211GlesCompute {
                 bindings.slave_texture,
                 bindings.master_image,
                 bindings.slave_image,
-                "pano_rect",
+                [&images[0], &images[1]],
             )?;
             bindings.master_texture = resized[0];
             bindings.slave_texture = resized[1];
@@ -1045,7 +1134,7 @@ impl Studio1211GlesCompute {
                 bindings.slave_texture,
                 bindings.master_image,
                 bindings.slave_image,
-                "cylinder",
+                [&images[1], &images[0]],
             )?;
             bindings.master_texture = resized[0];
             bindings.slave_texture = resized[1];
@@ -1142,6 +1231,15 @@ impl ComputeProviding for Studio1211GlesCompute {
         }
         let kernel = request.kernel.as_str();
         match kernel {
+            crate::host_compute::P010_DECODE_KERNEL => {
+                self.host_input.is_some()
+                    && request.image_input_count == 2
+                    && request.buffer_input_count == 0
+                    && request.output_count == 2
+                    && is_rgba16_float(&request.output)
+                    && request.parameter_bytes
+                        == crate::host_compute::P010DecodeKernelParameters::BYTES
+            }
             PANO_RECT_KERNEL => {
                 request.image_input_count == 4
                     && request.buffer_input_count == 2
@@ -1226,6 +1324,9 @@ impl ComputeProviding for Studio1211GlesCompute {
         // 其余输入都是这条链自己产的，必须在 GLES 域上——一张走错域的表不报错，只会让某
         // 一路补偿失效。
         let kernel = request.kernel.as_str();
+        if kernel == crate::host_compute::P010_DECODE_KERNEL {
+            return self.decode_host_eyes(request, images, parameters, outputs);
+        }
         let eye_count = if matches!(
             kernel,
             PANO_RECT_KERNEL | CYLINDER_CPST_KERNEL | CYLINDER_KERNEL

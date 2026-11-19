@@ -516,6 +516,7 @@ impl Encoder {
         // 色度基址按驱动 pitch × 高度偏移；NVENC 的半平面布局色度紧跟亮度整面。
         let chroma_base = pitch * height;
         match frame {
+            EncodeInput::Device(_) => Err(invalid("设备帧需要映射资源")),
             EncodeInput::Nv12(frame) => {
                 copy_rows(
                     base,
@@ -750,7 +751,73 @@ impl Encoder {
         last: bool,
     ) -> Result<EncodedAccessUnit> {
         let _guard = self.context.enter()?;
+        if let EncodeInput::Device(planes) = frame {
+            let f = self.api.functions;
+            let register = f
+                .nvEncRegisterResource
+                .ok_or_else(|| unsupported("NVENC register"))?;
+            let map = f
+                .nvEncMapInputResource
+                .ok_or_else(|| unsupported("NVENC map"))?;
+            let unmap = f
+                .nvEncUnmapInputResource
+                .ok_or_else(|| unsupported("NVENC unmap"))?;
+            let unregister = f
+                .nvEncUnregisterResource
+                .ok_or_else(|| unsupported("NVENC unregister"))?;
+            let mut reg = sys::NV_ENC_REGISTER_RESOURCE {
+                version: sys::NV_ENC_REGISTER_RESOURCE_VER,
+                resourceType: sys::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+                width: self.config.width,
+                height: self.config.height,
+                pitch: planes.luma.row_stride as u32,
+                resourceToRegister: planes.luma.pointer as usize as *mut _,
+                bufferFormat: sys::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+                ..Default::default()
+            };
+            // SAFETY: 设备帧由队列租约持有直到同步收取码流。
+            let status = unsafe { register(self.session, &raw mut reg) };
+            // SAFETY: encoder session remains live during error retrieval.
+            unsafe { check_nvenc(&self.api, self.session, status, "register CUDA P010") }?;
+            let result = (|| {
+                let mut mapped = sys::NV_ENC_MAP_INPUT_RESOURCE {
+                    version: sys::NV_ENC_MAP_INPUT_RESOURCE_VER,
+                    registeredResource: reg.registeredResource,
+                    ..Default::default()
+                };
+                // SAFETY: 已注册且未注销。
+                let status = unsafe { map(self.session, &raw mut mapped) };
+                // SAFETY: encoder session remains live during error retrieval.
+                unsafe { check_nvenc(&self.api, self.session, status, "map CUDA P010") }?;
+                let input = core::mem::replace(&mut self.input, mapped.mappedResource);
+                let pitch = core::mem::replace(&mut self.input_pitch, reg.pitch);
+                let unit = self.encode_ready(presentation_time, duration, timestamp, last);
+                self.input = input;
+                self.input_pitch = pitch;
+                // SAFETY: 对应上面的成功映射。
+                let status = unsafe { unmap(self.session, mapped.mappedResource) };
+                // SAFETY: encoder session remains live during error retrieval.
+                let released =
+                    unsafe { check_nvenc(&self.api, self.session, status, "unmap CUDA P010") };
+                released.and(unit)
+            })();
+            // SAFETY: 资源只注销一次。
+            let status = unsafe { unregister(self.session, reg.registeredResource) };
+            // SAFETY: encoder session remains live during error retrieval.
+            unsafe { check_nvenc(&self.api, self.session, status, "unregister CUDA P010") }?;
+            return result;
+        }
         self.fill_input(frame)?;
+        self.encode_ready(presentation_time, duration, timestamp, last)
+    }
+
+    fn encode_ready(
+        &mut self,
+        presentation_time: MediaTime,
+        duration: MediaTime,
+        timestamp: u64,
+        last: bool,
+    ) -> Result<EncodedAccessUnit> {
         self.in_flight = Some(InFlight {
             presentation_time,
             duration,

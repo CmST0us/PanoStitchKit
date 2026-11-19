@@ -234,7 +234,9 @@ pub fn start_playback_engine(
 fn set_loading(app_weak: &slint::Weak<AppWindow>, loading: bool) {
     let app = app_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = app.upgrade() {
+        if let Some(ui) = app.upgrade()
+            && ui.get_preview_mode() != crate::stitched_preview::MODE
+        {
             ui.set_is_preview_loading(loading);
         }
     });
@@ -272,13 +274,7 @@ fn run_playback_loop(
         };
 
         let cmd = if is_playing {
-            // 播放中每 tick 排空指令队列：只取一条会让积压的 SetYaw/SetOptions 以每帧
-            // 一条的速度回放，UI 的交互看起来"延迟数秒"。最后一条同类指令生效。
-            let mut last = rx.try_recv().ok();
-            while let Ok(next) = rx.try_recv() {
-                last = Some(next);
-            }
-            last
+            rx.try_recv().ok()
         } else {
             rx.recv_timeout(timeout).ok()
         };
@@ -290,7 +286,9 @@ fn run_playback_loop(
                     is_playing_flag.store(true, Ordering::Relaxed);
                     let app = app_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = app.upgrade() {
+                        if let Some(ui) = app.upgrade()
+                            && ui.get_preview_mode() != crate::stitched_preview::MODE
+                        {
                             ui.set_is_playing(true);
                         }
                     });
@@ -300,7 +298,9 @@ fn run_playback_loop(
                     is_playing_flag.store(false, Ordering::Relaxed);
                     let app = app_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = app.upgrade() {
+                        if let Some(ui) = app.upgrade()
+                            && ui.get_preview_mode() != crate::stitched_preview::MODE
+                        {
                             ui.set_is_playing(false);
                         }
                     });
@@ -311,7 +311,9 @@ fn run_playback_loop(
                     let app = app_weak.clone();
                     let playing = is_playing;
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = app.upgrade() {
+                        if let Some(ui) = app.upgrade()
+                            && ui.get_preview_mode() != crate::stitched_preview::MODE
+                        {
                             ui.set_is_playing(playing);
                         }
                     });
@@ -408,6 +410,7 @@ fn run_playback_loop(
                 }
                 PlayerCommand::Shutdown => break,
             }
+            continue;
         }
 
         // 2. 播放推进：以解码帧对驱动，帧号取自帧对计数，按内容帧率节拍。
@@ -480,7 +483,9 @@ fn render_and_push(
     let fps_round = (measured_fps * 10.0).round() / 10.0;
 
     let _ = slint::invoke_from_event_loop(move || {
-        if let Some(ui) = app.upgrade() {
+        if let Some(ui) = app.upgrade()
+            && ui.get_preview_mode() != crate::stitched_preview::MODE
+        {
             let img = slint::Image::from_rgb8(buffer);
             ui.set_preview_image(img);
             ui.set_preview_frame_index(frame_i32);

@@ -20,6 +20,21 @@ fn read_f32(path: &str) -> Vec<f32> {
         .collect()
 }
 
+fn assert_repeat(first: &[Vec<f32>], next: &[Vec<f32>]) {
+    assert_eq!(first.len(), next.len(), "重复执行输出路数不同");
+    for (a, b) in first.iter().zip(next) {
+        assert_eq!(a.len(), b.len(), "重复执行输出长度不同");
+        let mismatch = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x.to_bits() != y.to_bits());
+        assert!(
+            mismatch.is_none(),
+            "重复执行结果不同，首个差异下标 {mismatch:?}"
+        );
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().expect("模型目录");
@@ -42,11 +57,16 @@ fn main() {
         .collect();
     let feed_refs: Vec<&[f32]> = feeds.iter().map(Vec::as_slice).collect();
     let start = std::time::Instant::now();
-    let outputs = program.run(&feed_refs).expect("执行");
+    let first_outputs = program.run(&feed_refs).expect("执行");
     eprintln!("首帧耗时 {:?}", start.elapsed());
     let start = std::time::Instant::now();
     let outputs = program.run(&feed_refs).expect("执行2");
     eprintln!("次帧耗时 {:?}", start.elapsed());
+    assert_repeat(&first_outputs, &outputs);
+    let start = std::time::Instant::now();
+    let outputs = program.run(&feed_refs).expect("执行3");
+    eprintln!("三帧耗时（图回放） {:?}", start.elapsed());
+    assert_repeat(&first_outputs, &outputs);
     let mut worst = 0.0_f32;
     for (name, got) in program.outputs().iter().zip(&outputs) {
         let want = read_f32(&format!("{prefix}.{name}.bin"));

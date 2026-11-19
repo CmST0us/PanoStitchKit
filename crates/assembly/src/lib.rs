@@ -9,12 +9,19 @@
 pub mod apple_video_bridge;
 pub mod clip_transport;
 pub mod high_precision;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod high_precision_gpu;
 pub mod machine;
+#[cfg(target_os = "linux")]
+pub mod p010_input;
+#[cfg(target_os = "linux")]
+pub mod p010_output;
 pub mod rga_output;
 pub mod studio1211;
 pub mod studio1211_bindings;
 pub mod studio1211_geometry;
 pub mod traditional;
+pub mod viewport;
 
 pub use apple_video_bridge::register_apple_metal_video;
 pub use clip_transport::{ClipTransportOptions, ClipTransportReport, transport_clip};
@@ -44,3 +51,6 @@ pub use traditional::{
     K_TRADITIONAL_FLOW_STAGE, K_TRADITIONAL_HOST_FLOW, TraditionalAttachment,
     build_traditional_chain_graph, register_traditional, traditional_attachments,
 };
+
+#[cfg(target_os = "linux")]
+pub use pano_recipe_traditional::gles_blend::native::KERNEL as TRADITIONAL_TEXTURE_KERNEL;

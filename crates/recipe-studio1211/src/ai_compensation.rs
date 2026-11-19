@@ -396,12 +396,30 @@ impl AiCompensationDriver {
         &mut self,
         first: &ImageSpan<'_>,
         second: &ImageSpan<'_>,
-        preparation: Option<&mut AiCompensationPreparation<'_>>,
+        mut preparation: Option<&mut AiCompensationPreparation<'_>>,
     ) -> Result<AiCompensationFrame> {
         first.validate()?;
         second.validate()?;
-        let a = first.descriptor;
-        let b = second.descriptor;
+        let stats = self.statistics.clone();
+        self.analyze_prepared(
+            first.descriptor,
+            second.descriptor,
+            &mut |window, thresholds| match preparation.as_deref_mut() {
+                Some(prepare) => prepare(window, thresholds),
+                None => stats
+                    .lock()
+                    .map_err(|_| lock_poisoned())?
+                    .prepare_analysis(first, second, window, thresholds),
+            },
+        )
+    }
+
+    fn analyze_prepared(
+        &mut self,
+        a: pano_contracts::ImageDescriptor,
+        b: pano_contracts::ImageDescriptor,
+        prepare: &mut AiCompensationPreparation<'_>,
+    ) -> Result<AiCompensationFrame> {
         if a.width as usize != self.render_width
             || a.height as usize != self.render_height
             || b.width as usize != self.render_width
@@ -439,14 +457,7 @@ impl AiCompensationDriver {
         };
         // 前置走那个口，不直接调主机那份实现：**那次模糊是平台事实**。钩子调用时不持有
         // 前置口的锁——后端的钩子可能正要锁同一个对象。
-        let prepared = match preparation {
-            Some(preparation) => preparation(&window, &thresholds)?,
-            None => self
-                .statistics
-                .lock()
-                .map_err(|_| lock_poisoned())?
-                .prepare_analysis(first, second, &window, &thresholds)?,
-        };
+        let prepared = prepare(&window, &thresholds)?;
         let AiCompensationAnalysisInputs {
             prepared,
             mut collected,
@@ -592,18 +603,35 @@ impl AiCompensationSession {
         second: &ImageSpan<'_>,
         preparation: Option<&mut AiCompensationPreparation<'_>>,
     ) -> Result<AiCompensationFrame> {
-        let driver = match &mut self.driver {
-            Some(driver) => driver,
-            None => self.driver.insert(AiCompensationDriver::create(
-                first.descriptor.width as usize,
-                first.descriptor.height as usize,
+        self.driver_for(first.descriptor)?
+            .analyze_with_preparation(first, second, preparation)
+    }
+
+    #[cfg(feature = "gles")]
+    pub(crate) fn analyze_textures(
+        &mut self,
+        desc: pano_contracts::ImageDescriptor,
+        prepare: &mut AiCompensationPreparation<'_>,
+    ) -> Result<AiCompensationFrame> {
+        self.driver_for(desc)?.analyze_prepared(desc, desc, prepare)
+    }
+
+    fn driver_for(
+        &mut self,
+        desc: pano_contracts::ImageDescriptor,
+    ) -> Result<&mut AiCompensationDriver> {
+        if self.driver.is_none() {
+            self.driver = Some(AiCompensationDriver::create(
+                desc.width as usize,
+                desc.height as usize,
                 self.use_lsc,
                 self.preceding_overlap,
                 self.statistics.clone(),
-            )?),
+            )?);
         };
-        // 尺寸变了由驱动自己拒绝（它比这里多一条：两路必须同尺寸同格式）。
-        driver.analyze_with_preparation(first, second, preparation)
+        self.driver
+            .as_mut()
+            .ok_or_else(|| invalid("Missing compensation driver"))
     }
 
     /// 清跨帧历史，**保留几何**。seek 之后用它。

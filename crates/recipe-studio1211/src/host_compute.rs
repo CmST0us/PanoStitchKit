@@ -649,7 +649,7 @@ fn is_nv12(descriptor: &ImageDescriptor) -> bool {
 /// `bits_per_sample` 是 **10**，不是 16：容器宽度由 `sample` 说，这一项说的是**有效
 /// 位深**。编码器的 P010 判据也是 10；写成 16 会让这一步声明的格式与解码器宣告的格式不
 /// 相等，而计划里那个描述符正是下游唯一能核对的东西。
-fn is_p010(descriptor: &ImageDescriptor) -> bool {
+pub(crate) fn is_p010(descriptor: &ImageDescriptor) -> bool {
     descriptor.sample == SampleType::Unorm16
         && descriptor.channels == ChannelOrder::Yuv420SemiPlanar
         && descriptor.bits_per_sample == 10
@@ -697,7 +697,7 @@ fn require_u16_aligned(data: *mut u8) -> Status {
 
 /// 第 `index` 个平面上 `rows` 行的只读 16 位视图（以及字节行跨度）。
 #[expect(clippy::cast_ptr_alignment, reason = "首地址已在运行时核对按 u16 对齐")]
-fn plane_words(
+pub(crate) fn plane_words(
     view: &dyn MappedImageView,
     index: usize,
     rows: usize,

@@ -479,13 +479,60 @@ pub fn compute_exposure_gain_field(
         None => compute_exposure_histogram_prepass(upper, lower, &options.histogram_prepass)?,
     };
 
-    let mut block_options = options.block_analysis;
-    let width = upper.descriptor.width as usize;
+    if prepass.width != upper.descriptor.width as usize
+        || prepass.height != upper.descriptor.height as usize
+        || prepass.columns.len() != prepass.width
+        || prepass
+            .mask_row_stride
+            .checked_mul(prepass.height)
+            .is_none_or(|n| prepass.comparison_mask.len() < n)
+    {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InvalidArgument,
+            "Invalid exposure prepass dimensions",
+        ));
+    }
+    prepass.mask_view().validate()?;
+    solve_exposure_from_columns(
+        prepass.height,
+        &prepass.columns,
+        options.block_analysis,
+        options.device_type,
+        options.temporal_state.as_deref_mut(),
+        |statistics_options| match options.statistics_computer.as_deref_mut() {
+            Some(computer) => {
+                computer.columns(*upper, *lower, &prepass.mask_view(), statistics_options)
+            }
+            None => compute_exposure_column_statistics(
+                upper,
+                lower,
+                &prepass.mask_view(),
+                statistics_options,
+            ),
+        },
+    )
+}
+
+/// Solve the product gain field with a comparison mask owned by the statistics backend.
+/// The callback consumes the geometry computed from this frame's histograms.
+///
+/// # Errors
+/// Propagates statistics, block analysis, and temporal history errors.
+pub fn solve_exposure_from_columns(
+    height: usize,
+    histograms: &[ExposureHistogramColumnStatistics],
+    mut block_options: ExposureBlockAnalysisOptions,
+    device_type: i32,
+    history: Option<&mut ExposureTemporalState>,
+    collect_colors: impl FnOnce(&ExposureStatisticsOptions) -> Result<Vec<ExposureColumnStatistics>>,
+) -> Result<ExposureGainField> {
+    let width = histograms.len();
     // 块数不能多于列数：多了之后块划分退化成空块，而窄图上这真的会发生。
     if block_options.block_count > width {
         block_options.block_count = width;
     }
-    let mut analysis = compute_exposure_block_analysis(&prepass, &block_options)?;
+    let mut analysis = analysis::analyze_columns(height, histograms, &block_options)?;
 
     let mut statistics_options = ExposureStatisticsOptions {
         upper_valid_height: vec![0; width],
@@ -493,7 +540,7 @@ pub fn compute_exposure_gain_field(
         column_to_block: analysis.layout.column_to_block.clone(),
         histogram_blocks: Vec::with_capacity(analysis.blocks.len()),
     };
-    for (x, column) in prepass.columns.iter().enumerate().take(width) {
+    for (x, column) in histograms.iter().enumerate().take(width) {
         statistics_options.upper_valid_height[x] = column.upper_valid_height;
         statistics_options.lower_valid_height[x] = column.lower_valid_height;
     }
@@ -512,17 +559,7 @@ pub fn compute_exposure_gain_field(
                 }),
         );
 
-    let columns = match options.statistics_computer.as_deref_mut() {
-        Some(computer) => {
-            computer.columns(*upper, *lower, &prepass.mask_view(), &statistics_options)?
-        }
-        None => compute_exposure_column_statistics(
-            upper,
-            lower,
-            &prepass.mask_view(),
-            &statistics_options,
-        )?,
-    };
+    let columns = collect_colors(&statistics_options)?;
     let block_statistics =
         aggregate_exposure_block_statistics(&columns, &analysis.layout.block_end_columns)?;
     if block_statistics.len() != analysis.blocks.len() {
@@ -533,11 +570,8 @@ pub fn compute_exposure_gain_field(
         ));
     }
 
-    let history = options
-        .temporal_state
-        .as_deref()
-        .filter(|state| state.initialized);
-    if history.is_some_and(|state| state.previous_gains.len() != analysis.blocks.len()) {
+    let previous_history = history.as_deref().filter(|state| state.initialized);
+    if previous_history.is_some_and(|state| state.previous_gains.len() != analysis.blocks.len()) {
         return Err(Error::new(
             domain::CONTRACTS,
             ErrorCode::InvalidArgument,
@@ -567,7 +601,7 @@ pub fn compute_exposure_gain_field(
             boundary: index == 0 || index + 1 == block_count,
         };
         let weights = adjust_solve_weights(&metrics);
-        let previous = history
+        let previous = previous_history
             .and_then(|state| state.previous_gains.get(index).copied())
             .unwrap_or_default();
         let solved = solve_exposure_block_gains(statistics, &weights, block, &previous);
@@ -576,12 +610,7 @@ pub fn compute_exposure_gain_field(
         block.state = solved.state;
     }
 
-    let mut field = post_process_exposure_gains(
-        &mut gains,
-        &mut analysis,
-        width,
-        options.temporal_state.as_deref_mut(),
-    )?;
-    field.device_type = options.device_type;
+    let mut field = post_process_exposure_gains(&mut gains, &mut analysis, width, history)?;
+    field.device_type = device_type;
     Ok(field)
 }

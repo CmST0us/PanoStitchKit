@@ -20,5 +20,8 @@ pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
 pano-camera-dji = { path = "../camera-dji" }
 pano-provider-metal = { path = "../provider-metal" }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+pano-provider-nvidia = { path = "../provider-nvidia" }
+
 [lints]
 workspace = true

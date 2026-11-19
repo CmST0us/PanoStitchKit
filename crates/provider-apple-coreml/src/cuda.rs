@@ -85,6 +85,28 @@ fn read_verified(path: &Path, expected: &str, decoder: &CoreMlResourceDecoder) -
 }
 
 pub(crate) fn open(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder) -> Result<State> {
+    let context = Arc::new(CudaContext::initialize(0).map_err(|e| {
+        error(
+            ErrorCode::Unsupported,
+            format!("CUDA 不可用：{}", e.message()),
+        )
+    })?);
+    let program = MilProgram::load(&context, load_graph(request, decoder)?)?;
+    Ok(State {
+        program,
+        inputs: request.inputs.clone(),
+        outputs: request.outputs.clone(),
+        predictions: Cell::new(0),
+    })
+}
+
+/// Load and validate the original MIL program and the SHA-256 fingerprints of its resources.
+/// # Errors
+/// Returns resource, parsing or model contract errors.
+pub fn load_graph(
+    request: &CoreMlModelRequest,
+    decoder: &CoreMlResourceDecoder,
+) -> Result<pano_provider_nvidia::MilGraph> {
     if request.directory.is_empty() || !Path::new(&request.directory).is_absolute() {
         return Err(error(ErrorCode::InvalidArgument, "模型目录必须是绝对路径"));
     }
@@ -140,19 +162,7 @@ pub(crate) fn open(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder
             return Err(failure(format!("模型输出契约不符：{}", tensor.name)));
         }
     }
-    let context = Arc::new(CudaContext::initialize(0).map_err(|e| {
-        error(
-            ErrorCode::Unsupported,
-            format!("CUDA 不可用：{}", e.message()),
-        )
-    })?);
-    let program = MilProgram::load(&context, graph)?;
-    Ok(State {
-        program,
-        inputs: request.inputs.clone(),
-        outputs: request.outputs.clone(),
-        predictions: Cell::new(0),
-    })
+    Ok(graph)
 }
 
 pub(crate) fn predict(
@@ -197,7 +207,15 @@ pub(crate) fn predict(
             .ok_or_else(|| failure(format!("模型没有输入 {}", value.name)))?;
         ordered.push(inputs[at]);
     }
+    let run_start = std::time::Instant::now();
     let outputs = state.program.run(&ordered)?;
+    if pano_core::profile::profile_enabled() {
+        eprintln!(
+            "MIL_RUN\t{}\t{:.3}",
+            state.inputs.len(),
+            run_start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     if outputs.len() != state.outputs.len() {
         return Err(failure("模型输出路数与声明不符"));
     }

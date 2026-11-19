@@ -33,18 +33,21 @@ pub mod context;
 pub mod cuda_api;
 pub mod device_services;
 pub mod domain_interop;
+pub mod graph;
 pub mod hevc_decoder;
 pub mod hevc_encoder;
 pub mod kernel;
 pub mod mil;
 pub mod resource_access;
 pub mod resource_pool;
+pub mod texture_writer;
 pub mod video_decoding;
 pub mod video_encoding;
 
 pub use context::{CudaContext, CudaDeviceInfo};
 pub use device_services::CudaDeviceServices;
 pub use domain_interop::CudaDomainInterop;
+pub use graph::{CudaGraphExec, StreamCapture};
 pub use hevc_decoder::{
     DecodedFrame, HevcDecoder, HevcDecoderConfig, nvdec_available, validate_decoder_config,
 };
@@ -54,6 +57,7 @@ pub use hevc_encoder::{
 };
 pub use kernel::{CudaFunction, CudaModule, DeviceBuffer};
 pub use mil::{MilProgram, MilTensor, parse_mil};
+pub use mil::{MilAttr, MilDType, MilData, MilGraph, MilOp, MilValue};
 pub use resource_access::CudaResourceAccess;
 pub use resource_pool::{CUDA_DOMAIN, CudaResourcePool};
 pub use video_decoding::{NvidiaVideoDecoderFactory, NvidiaVideoDecoding};

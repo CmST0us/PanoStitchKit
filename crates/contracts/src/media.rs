@@ -351,6 +351,30 @@ pub trait ComputeProviding: Send + Sync {
         outputs: &mut [WritableLease],
     ) -> Result<Vec<ResourceLease>>;
 
+    /// Whether frame-local work can be prepared on a producer thread.
+    fn supports_preparation(&self, _request: &ComputeRequest) -> bool {
+        false
+    }
+
+    /// Produce frame-local outputs on the decode worker using the planned device allocator.
+    /// The provider owns its worker context and returns leases ready for cross-thread use.
+    /// # Errors
+    /// Returns Unsupported when the provider has no isolated preparation.
+    fn prepare_outputs(
+        &self,
+        _request: &ComputeRequest,
+        _images: &[ImageSurface],
+        _buffers: &[BufferSurface],
+        _parameters: &[u8],
+        _allocator: &dyn crate::ResourceAllocator,
+    ) -> Result<Vec<ResourceLease>> {
+        Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::Unsupported,
+            "Compute provider cannot prepare frames",
+        ))
+    }
+
     /// 在隔离的前缀边界上取走帧局部状态，包括失败清理。默认实现没有可转移的状态。
     fn take_frame_preparation(&self) -> Option<Box<dyn ComputePreparation>> {
         None

@@ -413,6 +413,17 @@ fn validate_options(options: &DynamicSeamOptions) -> Status {
 ///
 /// 源掩码布局非法时透传 [`MaskSpan::validate`] 的错误；目标尺寸为空、溢出或任一尺寸
 /// 超过 `i32` 时返回 [`ErrorCode::InvalidArgument`]。
+pub fn resize_mcv_linear_mask(
+    source: &MaskSpan<'_>,
+    destination_width: usize,
+    destination_height: usize,
+) -> Result<Vec<u8>> {
+    source.validate()?;
+    resize_mask_channel::<1>(source, destination_width, destination_height)
+}
+
+// The input has been validated by the caller. A stride of four samples the
+// alpha channel directly from the packed seam at the exact same coordinates.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -424,7 +435,7 @@ fn validate_options(options: &DynamicSeamOptions) -> Status {
     clippy::too_many_lines,
     reason = "与 C++ 的单一函数逐段对应，便于逐位对照"
 )]
-pub fn resize_mcv_linear_mask(
+pub(crate) fn resize_mask_channel<const PIXEL_STRIDE: usize>(
     source: &MaskSpan<'_>,
     destination_width: usize,
     destination_height: usize,
@@ -440,7 +451,6 @@ pub fn resize_mcv_linear_mask(
         second_weight: i32,
     }
 
-    source.validate()?;
     let int_max = i32::MAX.unsigned_abs() as usize;
     if destination_width == 0
         || destination_height == 0
@@ -481,8 +491,10 @@ pub fn resize_mcv_linear_mask(
                 let left = (x1 - 1).clamp(0, last_column) as usize;
                 let right = x1.clamp(0, last_column) as usize;
                 let vertical = |column: usize| {
-                    (i32::from(source.data[top * source.row_stride + column]) * wy
-                        + i32::from(source.data[bottom * source.row_stride + column]) * (128 - wy)
+                    (i32::from(source.data[top * source.row_stride + column * PIXEL_STRIDE]) * wy
+                        + i32::from(
+                            source.data[bottom * source.row_stride + column * PIXEL_STRIDE],
+                        ) * (128 - wy)
                         + 64)
                         >> 7
                 };
@@ -537,12 +549,14 @@ pub fn resize_mcv_linear_mask(
         let first_row = &source.data[vertical_sample.first * source.row_stride..];
         let second_row = &source.data[vertical_sample.second * source.row_stride..];
         for (x, horizontal_sample) in horizontal.iter().enumerate() {
-            let first_horizontal = i32::from(first_row[horizontal_sample.first])
+            let first_horizontal = i32::from(first_row[horizontal_sample.first * PIXEL_STRIDE])
                 * horizontal_sample.first_weight
-                + i32::from(first_row[horizontal_sample.second]) * horizontal_sample.second_weight;
-            let second_horizontal = i32::from(second_row[horizontal_sample.first])
+                + i32::from(first_row[horizontal_sample.second * PIXEL_STRIDE])
+                    * horizontal_sample.second_weight;
+            let second_horizontal = i32::from(second_row[horizontal_sample.first * PIXEL_STRIDE])
                 * horizontal_sample.first_weight
-                + i32::from(second_row[horizontal_sample.second]) * horizontal_sample.second_weight;
+                + i32::from(second_row[horizontal_sample.second * PIXEL_STRIDE])
+                    * horizontal_sample.second_weight;
 
             let value = if x < simd_width {
                 // 对应 v_shr<4>、有符号 v_mul_hi 与 v_rshr_pack_u<2>。

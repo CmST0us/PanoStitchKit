@@ -31,4 +31,4 @@ pub mod exec;
 pub mod parse;
 
 pub use exec::{MilProgram, MilTensor};
-pub use parse::{MilGraph, MilOp, MilValue, parse_mil};
+pub use parse::{MilAttr, MilDType, MilData, MilGraph, MilOp, MilValue, parse_mil};

@@ -3,36 +3,25 @@
 //! NVDEC 解码器的 `VideoDecoding` 适配。
 //!
 //! 队列语义与 MPP / `VideoToolbox` 是同一份（`pano-video`）：背压是信号、格式变化要能
-//! 说出来、时间随帧走。这里只做翻译：把 [`crate::hevc_decoder::DecodedFrame`] 的主机
-//! P010 载荷交给队列，由它拷进主机池并带上租约。
+//! 说出来、时间随帧走。按请求发布主机 P010 或 CUDA 图像池中的 Main10 解码面。
 
 use std::sync::Arc;
 
-use pano_container_hevc::{extract_parameter_sets, parse_configuration_record};
+use pano_container_hevc::{
+    extract_parameter_sets, parse_configuration_record, parse_sps_configuration_fields,
+};
 use pano_contracts::{
     DecodedPicture, EncodedSample, ImageDescriptor, ReceiveOutcome, SubmitOutcome,
     VideoDecoderFactory, VideoDecoderRequest, VideoDecoding, domains,
 };
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::HostResourcePool;
-use pano_video::{DecodedFrameQueue, QueuedDecodedFrame};
+use pano_video::DecodedFrameQueue;
 
 use crate::context::CudaContext;
 use crate::hevc_decoder::{
-    DecodedFrame, HevcDecoder, HevcDecoderConfig, nvdec_available, validate_decoder_config,
+    HevcDecoder, HevcDecoderConfig, nvdec_available, validate_decoder_config,
 };
-
-fn to_queued_frames(frames: Vec<DecodedFrame>) -> Vec<QueuedDecodedFrame> {
-    frames
-        .into_iter()
-        .map(|frame| QueuedDecodedFrame {
-            presentation_time: frame.presentation_time,
-            duration: frame.duration,
-            host: Some(frame.host),
-            ..QueuedDecodedFrame::default()
-        })
-        .collect()
-}
 
 /// 一路 NVDEC 解码，接在 [`VideoDecoding`] 协议上。
 #[derive(Debug)]
@@ -82,14 +71,14 @@ impl VideoDecoding for NvidiaVideoDecoding {
             return Ok(SubmitOutcome::WouldBlock);
         }
         let mut completed = Vec::new();
-        self.decoder.decode(
+        self.decoder.decode_queued(
             &sample.data,
             sample.presentation_time,
             sample.duration,
             sample.keyframe,
             &mut completed,
         )?;
-        self.queue.push(to_queued_frames(completed));
+        self.queue.push(completed);
         Ok(SubmitOutcome::Accepted)
     }
 
@@ -103,8 +92,8 @@ impl VideoDecoding for NvidiaVideoDecoding {
         }
         self.draining = true;
         let mut completed = Vec::new();
-        self.decoder.finish(&mut completed)?;
-        self.queue.push(to_queued_frames(completed));
+        self.decoder.finish_queued(&mut completed)?;
+        self.queue.push(completed);
         self.queue.mark_finished();
         Ok(())
     }
@@ -131,13 +120,15 @@ fn config_for(request: &VideoDecoderRequest) -> Result<HevcDecoderConfig> {
             format!("这个 provider 只解 HEVC：{}", request.codec),
         ));
     }
-    // 输出域由请求说。本 provider 只把帧解到主机域——不要因为调用方要别的域就悄悄
-    // 给主机域，那会让计划里记的域与实际不符。
-    if request.output_domain.valid() && request.output_domain != domains::HOST {
+    // 两路 decoder 使用同一个请求域；CUDA 输出还要检查码流的位深。
+    if request.output_domain.valid()
+        && request.output_domain != domains::HOST
+        && request.output_domain != crate::CUDA_DOMAIN
+    {
         return Err(Error::new(
             domain::PLATFORM,
             ErrorCode::Unsupported,
-            "NVDEC provider 只把帧解到主机域（P010）",
+            "NVDEC 解码输出需要主机域或 CUDA 域",
         )
         .with("requested", request.output_domain.name()));
     }
@@ -146,6 +137,15 @@ fn config_for(request: &VideoDecoderRequest) -> Result<HevcDecoderConfig> {
         parameter_sets: extract_parameter_sets(&record)?,
     };
     validate_decoder_config(&config)?;
+    if request.output_domain == crate::CUDA_DOMAIN
+        && parse_sps_configuration_fields(&config.parameter_sets.sps)?.bit_depth_luma_minus8 != 2
+    {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::Unsupported,
+            "CUDA 输入链需要 Main10 码流",
+        ));
+    }
     Ok(config)
 }
 
@@ -154,6 +154,7 @@ fn config_for(request: &VideoDecoderRequest) -> Result<HevcDecoderConfig> {
 pub struct NvidiaVideoDecoderFactory {
     context: Option<Arc<CudaContext>>,
     pool: Option<Arc<HostResourcePool>>,
+    device_pool: Option<Arc<crate::CudaResourcePool>>,
 }
 
 impl core::fmt::Debug for NvidiaVideoDecoderFactory {
@@ -169,7 +170,22 @@ impl NvidiaVideoDecoderFactory {
     /// 以 CUDA 上下文与主机池构造。任一为 `None` 时如实拒绝所有请求。
     #[must_use]
     pub fn new(context: Option<Arc<CudaContext>>, pool: Option<Arc<HostResourcePool>>) -> Self {
-        Self { context, pool }
+        Self {
+            context,
+            pool,
+            device_pool: None,
+        }
+    }
+
+    /// 允许从解码回调直接发布该池中的 P010 面。
+    #[must_use]
+    pub fn with_device_pool(mut self, pool: Option<Arc<crate::CudaResourcePool>>) -> Self {
+        self.device_pool = pool.filter(|p| {
+            self.context
+                .as_ref()
+                .is_some_and(|ctx| Arc::ptr_eq(ctx, p.context()))
+        });
+        self
     }
 }
 
@@ -177,7 +193,11 @@ impl VideoDecoderFactory for NvidiaVideoDecoderFactory {
     fn supports(&self, request: &VideoDecoderRequest) -> bool {
         // supports() 必须与 open() 一致：配置能解析但硬件不在时也要说"不能"。
         self.context.is_some()
-            && self.pool.is_some()
+            && (if request.output_domain == crate::CUDA_DOMAIN {
+                self.device_pool.is_some()
+            } else {
+                self.pool.is_some()
+            })
             && nvdec_available()
             && config_for(request).is_ok()
     }
@@ -191,6 +211,22 @@ impl VideoDecoderFactory for NvidiaVideoDecoderFactory {
                 "这台机器没有 CUDA 上下文，NVDEC 不可用",
             )
         })?;
+        if request.output_domain == crate::CUDA_DOMAIN {
+            let pool = self.device_pool.clone().ok_or_else(|| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::Unsupported,
+                    "CUDA 解码池不可用",
+                )
+            })?;
+            let mut decoder = HevcDecoder::create(context, &config)?;
+            decoder.set_device_pool(pool)?;
+            return Ok(Box::new(NvidiaVideoDecoding {
+                decoder,
+                queue: DecodedFrameQueue::for_surfaces(crate::CUDA_DOMAIN),
+                draining: false,
+            }));
+        }
         let pool = self.pool.clone().ok_or_else(|| {
             Error::new(
                 domain::PLATFORM,

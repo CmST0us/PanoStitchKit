@@ -33,6 +33,14 @@ pub struct Demuxer {
 }
 
 impl Demuxer {
+    /// A disabled demuxer cannot verify track order.
+    pub fn audio_pts_ordered(&self, _indices: &[i32]) -> bool {
+        false
+    }
+
+    /// No streams are available without the demux backend.
+    pub fn retain_streams(&mut self, _indices: &[i32]) {}
+
     /// 打开本地 OSV 文件。
     ///
     /// # Errors

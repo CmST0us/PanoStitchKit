@@ -23,7 +23,7 @@ layout(rgba32f, binding = 0) readonly uniform highp image2D src;
 layout(rgba32f, binding = 1) readonly uniform highp image2D src2;
 layout(rgba32f, binding = 2) writeonly uniform highp image2D dst;
 
-layout(std430, binding = 3) readonly buffer Weights { float weights[]; };
+layout(std430, binding = 3) readonly buffer Weights { vec4 weights[]; };
 layout(std430, binding = 4) readonly buffer Biases { float biases[]; };
 
 uniform int mode;
@@ -78,49 +78,43 @@ void convolve(ivec2 at, int output_block) {
             sum[lane] = biases[bias_base + output_channel];
         }
     }
-    if (kernel.x == 1 && kernel.y == 1 && pad.x == 0 && pad.y == 0) {
-        // 点积分支：输入通道按 vec4 取，权重按标量取。分组在这一支同样生效——
-        // 与 host 的 convolve_pointwise 一样按 output_channel 定 group。
+    int area = kernel.x * kernel.y;
+    int base = weight_base + output_block * input_per_group * area;
+    if (kernel == ivec2(1) && pad == ivec2(0) && input_per_group == src_channels) {
+        // Four output channels share each input fetch. Each accumulator sees the
+        // original sequence of scalar products, including a possible short tail.
         ivec2 source_at = at * stride;
-        for (int lane = 0; lane < 4; ++lane) {
-            int output_channel = base_channel + lane;
-            if (output_channel >= dst_channels) { break; }
-            int group = output_channel / output_per_group;
-            int input_begin = group * input_per_group;
-            float accumulator = sum[lane];
-            int row = output_channel * input_per_group;
-            for (int local = 0; local < input_per_group; local += 4) {
-                vec4 input_value = load_block(source_at, (input_begin + local) / 4);
-                for (int sub = 0; sub < 4; ++sub) {
-                    if (local + sub >= input_per_group) { break; }
-                    accumulator += lane_of(input_value, sub) * weights[weight_base + row + local + sub];
-                }
+        int local = 0;
+        for (; local + 3 < input_per_group; local += 4) {
+            vec4 value = load_block(source_at, local / 4);
+            sum += value.x * weights[base + local];
+            sum += value.y * weights[base + local + 1];
+            sum += value.z * weights[base + local + 2];
+            sum += value.w * weights[base + local + 3];
+        }
+        for (; local < input_per_group; ++local) {
+            sum += load_channel(source_at, local) * weights[base + local];
+        }
+    } else if (input_per_group == 1 && output_per_group == 1) {
+        for (int y=0; y<kernel.y; ++y) {
+            for (int x=0; x<kernel.x; ++x) {
+                ivec2 q = at*stride + ivec2(x,y)*dilate - pad;
+                if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,src_size))) continue;
+                sum += load_block(q,output_block) * weights[base+y*kernel.x+x];
             }
-            sum[lane] = accumulator;
         }
     } else {
-        for (int lane = 0; lane < 4; ++lane) {
-            int output_channel = base_channel + lane;
-            if (output_channel >= dst_channels) { break; }
-            int group = output_channel / output_per_group;
-            int input_begin = group * input_per_group;
-            float accumulator = sum[lane];
-            for (int local = 0; local < input_per_group; ++local) {
-                int input_channel = input_begin + local;
-                for (int ky = 0; ky < kernel.y; ++ky) {
-                    int source_y = at.y * stride.y + ky * dilate.y - pad.y;
-                    if (source_y < 0 || source_y >= src_size.y) { continue; }
-                    for (int kx = 0; kx < kernel.x; ++kx) {
-                        int source_x = at.x * stride.x + kx * dilate.x - pad.x;
-                        if (source_x < 0 || source_x >= src_size.x) { continue; }
-                        float input_value = load_channel(ivec2(source_x, source_y), input_channel);
-                        int weight_index =
-                            ((output_channel * input_per_group + local) * kernel.y + ky) * kernel.x + kx;
-                        accumulator += input_value * weights[weight_base + weight_index];
+        for (int lane=0; lane<4 && base_channel+lane<dst_channels; ++lane) {
+            int input_begin = (base_channel+lane)/output_per_group*input_per_group;
+            for (int local=0; local<input_per_group; ++local) {
+                for (int y=0; y<kernel.y; ++y) {
+                    for (int x=0; x<kernel.x; ++x) {
+                        ivec2 q = at*stride + ivec2(x,y)*dilate - pad;
+                        if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,src_size))) continue;
+                        sum[lane] += load_channel(q,input_begin+local) * weights[base+local*area+y*kernel.x+x][lane];
                     }
                 }
             }
-            sum[lane] = accumulator;
         }
     }
     store_block(at, output_block, activate(sum));
@@ -167,10 +161,10 @@ void main() {
     if (any(greaterThanEqual(at, dst_size))) { return; }
     int channels = mode == 3 ? src_channels : dst_channels;
     int blocks = (channels + 3) / 4;
-    for (int block_index = 0; block_index < blocks; ++block_index) {
-        if (mode == 0) { convolve(at, block_index); }
-        else if (mode == 1) { resize(at, block_index); }
-        else if (mode == 2) { elementwise(at, block_index); }
-        else { concat_block(at, block_index); }
-    }
+    int block_index = int(gl_GlobalInvocationID.z);
+    if (block_index >= blocks) { return; }
+    if (mode == 0) { convolve(at, block_index); }
+    else if (mode == 1) { resize(at, block_index); }
+    else if (mode == 2) { elementwise(at, block_index); }
+    else { concat_block(at, block_index); }
 }

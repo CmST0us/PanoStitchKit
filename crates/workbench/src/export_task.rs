@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Instant;
 
 /// 导出任务请求参数
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct ExportTaskConfig {
     pub input_path: String,
@@ -20,6 +20,7 @@ pub struct ExportTaskConfig {
     pub resource_root: String,
     pub recipe_index: i32,
     pub high_precision: bool,
+    pub ai_flow: bool,
     pub horizon_correct: bool,
     pub stabilize: bool,
     pub achromatization: bool,
@@ -47,6 +48,7 @@ pub struct ProgressUpdate {
 pub struct ExportTaskHandle {
     cancel_flag: Arc<AtomicBool>,
     child_process: Arc<Mutex<Option<Child>>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl ExportTaskHandle {
@@ -65,25 +67,41 @@ impl ExportTaskHandle {
     }
 }
 
+impl Drop for ExportTaskHandle {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// 自动探测系统的 pano-export 二进制工具路径
 fn locate_export_binary() -> Option<PathBuf> {
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(parent) = current.parent() {
-            let candidate = parent.join("pano-export");
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("pano-export");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        // Cargo may place harnesses in <profile>/deps or <profile>/build/<crate>/<hash>/out.
+        if let Some(profile) = parent
+            .ancestors()
+            .find(|p| p.ends_with("deps") || p.ends_with("build"))
+            .and_then(Path::parent)
+        {
+            let candidate = profile.join("pano-export");
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-
-    let debug_path = PathBuf::from("target/debug/pano-export");
-    if debug_path.is_file() {
-        return Some(debug_path);
-    }
-
-    let release_path = PathBuf::from("target/release/pano-export");
-    if release_path.is_file() {
-        return Some(release_path);
+    for profile in ["release", "debug"] {
+        let candidate = Path::new("target").join(profile).join("pano-export");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
 
     None
@@ -108,7 +126,7 @@ fn canonical_root(path: &Path) -> Option<String> {
 ///
 /// 用户配置可能指向包根、`Stitcher-Mac.bundle` 或 `case_00`，统一向上归一化到根；
 /// 配置无效时回退到仓库自带资源包（相对当前目录与相对可执行文件分别探测）。
-fn resolve_resource_directory(configured: &str) -> Option<String> {
+pub fn resolve_resource_directory(configured: &str) -> Option<String> {
     if !configured.trim().is_empty() {
         let mut candidate = PathBuf::from(configured);
         for _ in 0..4 {
@@ -168,6 +186,56 @@ fn cleanup_temporary_outputs(output_path: &str) {
     }
 }
 
+/// Build both display and file jobs from the same stitch settings.
+pub fn pipeline_command(
+    config: &ExportTaskConfig,
+    resolved_resources: &str,
+    output: &str,
+) -> Command {
+    let mut cmd = if let Some(bin_path) = locate_export_binary() {
+        Command::new(bin_path)
+    } else {
+        let mut c = Command::new("cargo");
+        c.args([
+            "run",
+            "--release",
+            "-p",
+            "pano-cli",
+            "--bin",
+            "pano-export",
+            "--",
+        ]);
+        c
+    };
+
+    cmd.arg(&config.input_path);
+    cmd.arg(output);
+    cmd.arg("--resources");
+    cmd.arg(resolved_resources);
+
+    if config.high_precision {
+        cmd.arg("--high-precision");
+    } else if config.ai_flow {
+        cmd.arg("--ai-flow");
+    }
+    if !config.achromatization {
+        cmd.arg("--no-color-adjust");
+    }
+    // 地平线校准与帧间增稳在移植里共用同一条融合 EIS D·E 全局旋转阶段（不可分），
+    // 任一关闭都退回相机原生朝向，与预览 compute_orientation 的门控一致。
+    if !config.horizon_correct || !config.stabilize {
+        cmd.arg("--no-global-rotation");
+    }
+
+    cmd.arg("--output");
+    cmd.arg(format!("{}x{}", config.output_width, config.output_height));
+
+    cmd.arg("--bitrate");
+    cmd.arg(config.bitrate.to_string());
+
+    cmd
+}
+
 /// 启动异步全景导出任务
 pub fn start_export_task<F>(config: ExportTaskConfig, on_progress: F) -> ExportTaskHandle
 where
@@ -179,7 +247,7 @@ where
     let child_worker = Arc::clone(&child_holder);
     let progress_cb = Arc::new(on_progress);
 
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
         let start_time = Instant::now();
 
         // 1. 基础合法性校验
@@ -214,51 +282,7 @@ where
             }
         };
 
-        // 3. 构建 pano-export 命令行调用
-        let mut cmd = if let Some(bin_path) = locate_export_binary() {
-            Command::new(bin_path)
-        } else {
-            let mut c = Command::new("cargo");
-            c.args(["run", "-p", "pano-cli", "--bin", "pano-export", "--"]);
-            c
-        };
-
-        cmd.arg(&config.input_path);
-        cmd.arg(&config.output_path);
-        cmd.arg("--resources");
-        cmd.arg(&resolved_resources);
-
-        if config.high_precision {
-            cmd.arg("--high-precision");
-            // Apple：GPU(Metal) 几何核 + host 域 CoreML AI 阶段（默认执行计划）。
-            // Linux x86_64：同一份 CoreML MIL 模型在 CUDA 上执行（provider-apple-coreml
-            // 的 cuda 后端），几何核走 GLES，NVDEC/NVENC 编解码。CLI 已按平台把
-            // Metal 前处理/张量 IO 关到主机路径，这里不需要额外开关。
-        } else if cfg!(target_os = "linux") && pano_provider_nvidia::nvenc_available() {
-            // NVIDIA 桌面：NVDEC 解码 + NVENC Main10 编码的已验证硬件路径。
-            // 传统光流在 8K 全幅 seam 上有既有的下溢缺陷，AI 链 + 960 重叠带是
-            // 桌面侧已部署的性能配置（见 docs/platforms.md）。
-            cmd.arg("--ai-flow");
-            cmd.arg("--seam-width");
-            cmd.arg("960");
-        } else {
-            // 普通拼接保持已验证的 host-only 路径（其 GPU 路径未做对齐验证）。
-            cmd.arg("--host-only");
-        }
-        if !config.achromatization {
-            cmd.arg("--no-color-adjust");
-        }
-        // 地平线校准与帧间增稳在移植里共用同一条融合 EIS D·E 全局旋转阶段（不可分），
-        // 任一关闭都退回相机原生朝向，与预览 compute_orientation 的门控一致。
-        if !config.horizon_correct || !config.stabilize {
-            cmd.arg("--no-global-rotation");
-        }
-
-        cmd.arg("--output");
-        cmd.arg(format!("{}x{}", config.output_width, config.output_height));
-
-        cmd.arg("--bitrate");
-        cmd.arg(config.bitrate.to_string());
+        let mut cmd = pipeline_command(&config, &resolved_resources, &config.output_path);
 
         if config.overwrite {
             cmd.arg("--overwrite");
@@ -319,10 +343,10 @@ where
 
         let stderr = child.stderr.take();
         // 启动竞态窗口：spawn 期间若已取消，立即 kill（随后由 wait 回收）。
-        if cancel_worker.load(Ordering::Relaxed) {
-            let _ = child.kill();
-        }
         if let Ok(mut guard) = child_worker.lock() {
+            if cancel_worker.load(Ordering::Acquire) {
+                let _ = child.kill();
+            }
             *guard = Some(child);
         }
 
@@ -393,14 +417,28 @@ where
                 }
             }
         }
-        let mut exit_ok = false;
-        if let Ok(mut guard) = child_worker.lock() {
-            if let Some(mut c) = guard.take() {
-                if let Ok(status) = c.wait() {
-                    exit_ok = status.success();
+        // Allow cancellation even if the child closed stderr before exiting.
+        let exit_ok = loop {
+            let mut guard = child_worker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(child) = guard.as_mut() else {
+                break false;
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    guard.take();
+                    break status.success();
                 }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    guard.take();
+                    break false;
+                }
+                Ok(None) => {}
             }
-        }
+            drop(guard);
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
 
         if cancel_worker.load(Ordering::Relaxed) {
             // 被 kill 的导出不会执行 muxer cleanup，清掉残留的隐藏临时文件。
@@ -463,5 +501,6 @@ where
     ExportTaskHandle {
         cancel_flag,
         child_process: child_holder,
+        worker: Some(worker),
     }
 }

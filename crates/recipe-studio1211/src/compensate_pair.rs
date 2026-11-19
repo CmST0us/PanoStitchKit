@@ -302,7 +302,14 @@ impl ComputeProviding for Studio1211PairCompensation {
         let first = view_as_span(&*first_view, images[0].descriptor())?;
         let second = view_as_span(&*second_view, images[1].descriptor())?;
 
+        let analyze_start = std::time::Instant::now();
         let analyzed = self.analyze_pair(&first, &second)?;
+        if pano_core::profile::profile_enabled() {
+            eprintln!(
+                "PAIR_COMP\tanalyze\t{:.3}",
+                analyze_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         // **采样策略是参考实现写死的 2**（`KeepTranslucent`）：旧实现那一行是
         // `correctDjiAiSeamImages(..., 2)`。见模块文档。
         if let Some(correction_into) = &self.correction_into {
@@ -354,6 +361,12 @@ impl ComputeProviding for Studio1211PairCompensation {
                 CompensationDevice::KeepTranslucent,
             )?,
         };
+        if pano_core::profile::profile_enabled() {
+            eprintln!(
+                "PAIR_COMP\tcorrect\t{:.3}",
+                analyze_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         let mut published = Vec::with_capacity(outputs.len());
         for (index, output) in outputs.iter_mut().enumerate() {

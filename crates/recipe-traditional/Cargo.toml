@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 default = []
+cuda = ["gles", "dep:pano-provider-nvidia"]
 gles = ["dep:pano-provider-gles"]
 metal = ["dep:pano-provider-metal", "dep:pano-objc"]
 
@@ -18,6 +19,7 @@ pano-contracts = { path = "../contracts" }
 pano-runtime = { path = "../runtime" }
 pano-provider-host = { path = "../provider-host" }
 pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-provider-nvidia = { path = "../provider-nvidia", optional = true }
 pano-provider-gles = { path = "../provider-gles", optional = true }
 pano-provider-metal = { path = "../provider-metal", optional = true }
 pano-objc = { path = "../objc", optional = true }

@@ -36,7 +36,7 @@ use crate::ai_flow::{
     AiFlowOptions, AiFlowResult, AiTemporalState, estimate_ai_flow, warp_ai_result_aligned_pair,
 };
 use crate::ai_images::{AiImageProcessing, owned_ai_warped_views};
-use crate::dynamic_seam::{DynamicSeamFinder, MaskSpan, resize_mcv_linear_mask};
+use crate::dynamic_seam::{DynamicSeamFinder, MaskSpan, resize_mask_channel};
 use crate::exposure_field::{
     ExposureGainField, ExposurePipelineOptions, apply_exposure_compensation,
     compute_exposure_gain_field,
@@ -171,25 +171,19 @@ const fn blend_uses_seam(mode: BlendMode) -> bool {
 /// 把一张图的 alpha 取出来、缩放成光流网格大小的有效性掩码。
 /// 不带 alpha 的输入视为**全有效**——而不是全无效：产品的 RGB 输入没有掩码概念。
 fn resize_validity_mask(source: &ImageSpan<'_>, width: usize, height: usize) -> Result<Vec<u8>> {
-    if source.descriptor.channels != ChannelOrder::Rgba {
+    if !matches!(
+        source.descriptor.channels,
+        ChannelOrder::Rgba | ChannelOrder::Bgra
+    ) {
         return Ok(vec![255u8; width * height]);
     }
-    let src_width = source.descriptor.width as usize;
-    let src_height = source.descriptor.height as usize;
-    let mut alpha = vec![0u8; src_width * src_height];
-    for y in 0..src_height {
-        let row = source.row(y);
-        for x in 0..src_width {
-            alpha[y * src_width + x] = row[x * 4 + 3];
-        }
-    }
     let view = MaskSpan {
-        data: &alpha,
-        width: src_width,
-        height: src_height,
-        row_stride: src_width,
+        data: &source.data[3..],
+        width: source.descriptor.width as usize,
+        height: source.descriptor.height as usize,
+        row_stride: source.row_stride,
     };
-    resize_mcv_linear_mask(&view, width, height)
+    resize_mask_channel::<4>(&view, width, height)
 }
 
 #[expect(
@@ -360,6 +354,54 @@ pub fn compose_ai_seam_with_caps(
     Ok(output)
 }
 
+pub(crate) fn find_flow_seam(
+    upper_core: &ImageSpan<'_>,
+    lower_core: &ImageSpan<'_>,
+    flow: &AiFlowResult,
+    finder: &mut DynamicSeamFinder,
+) -> Result<Vec<i32>> {
+    let flow_width = flow.computation_width;
+    let flow_height = flow.computation_height;
+    let _seam_profile = ProfileScope::new("ordinary.seam");
+    let upper_mask = resize_validity_mask(upper_core, flow_width, flow_height)?;
+    let lower_mask = resize_validity_mask(lower_core, flow_width, flow_height)?;
+    seam_from_masks(flow, finder, &upper_mask, &lower_mask)
+}
+
+pub(crate) fn seam_from_masks(
+    flow: &AiFlowResult,
+    finder: &mut DynamicSeamFinder,
+    upper_mask: &[u8],
+    lower_mask: &[u8],
+) -> Result<Vec<i32>> {
+    let (flow_width, flow_height) = (flow.computation_width, flow.computation_height);
+    let upper_mask_view = MaskSpan {
+        data: upper_mask,
+        width: flow_width,
+        height: flow_height,
+        row_stride: flow_width,
+    };
+    let lower_mask_view = MaskSpan {
+        data: lower_mask,
+        width: flow_width,
+        height: flow_height,
+        row_stride: flow_width,
+    };
+    let dynamic_seam = finder.compute(
+        &flow.first_to_second_grid.span(),
+        &flow.second_to_first_grid.span(),
+        &upper_mask_view,
+        &lower_mask_view,
+    )?;
+    upscale_seam_precise(
+        &dynamic_seam.seam_y,
+        dynamic_seam.seam_y.len(),
+        flow_height,
+        flow.source_width,
+        flow.source_height,
+    )
+}
+
 /// 对已提取的两张 `Hwide` seam 执行：裁 core → AI 估流 → 动态接缝 → 对齐 warp →
 /// 曝光补偿 → 覆盖扫描 → 融合 → 回填 cap。
 ///
@@ -489,38 +531,7 @@ pub fn stitch_ai_flow_seams_with_flow(
     } else {
         &mut local_finder
     };
-    let flow_width = flow.computation_width;
-    let flow_height = flow.computation_height;
-    let seam_row = {
-        let _seam_profile = ProfileScope::new("ordinary.seam");
-        let upper_mask = resize_validity_mask(&upper_core, flow_width, flow_height)?;
-        let lower_mask = resize_validity_mask(&lower_core, flow_width, flow_height)?;
-        let upper_mask_view = MaskSpan {
-            data: &upper_mask,
-            width: flow_width,
-            height: flow_height,
-            row_stride: flow_width,
-        };
-        let lower_mask_view = MaskSpan {
-            data: &lower_mask,
-            width: flow_width,
-            height: flow_height,
-            row_stride: flow_width,
-        };
-        let dynamic_seam = finder.compute(
-            &flow.first_to_second_grid.span(),
-            &flow.second_to_first_grid.span(),
-            &upper_mask_view,
-            &lower_mask_view,
-        )?;
-        upscale_seam_precise(
-            &dynamic_seam.seam_y,
-            dynamic_seam.seam_y.len(),
-            flow_height,
-            upper_core.descriptor.width as usize,
-            upper_core.descriptor.height as usize,
-        )?
-    };
+    let seam_row = find_flow_seam(&upper_core, &lower_core, &flow, finder)?;
 
     let warped_views = {
         let _warp_profile = ProfileScope::new("ordinary.warp");

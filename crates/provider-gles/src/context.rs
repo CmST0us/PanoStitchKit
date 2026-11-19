@@ -85,6 +85,76 @@ impl EglHandle {
     }
 }
 
+/// Surfaceless ES context for a dedicated worker operating on textures in the parent share group.
+pub struct TextureWorkerContext {
+    api: Arc<GlApi>,
+    display: EglHandle,
+    context: EglHandle,
+    _parent: Arc<Mutex<GlesContext>>,
+}
+
+impl TextureWorkerContext {
+    /// Create a second context with the parent's exact EGL config and share group.
+    /// # Errors
+    /// Propagates EGL initialization and context creation errors.
+    pub fn new(parent: &Arc<Mutex<GlesContext>>) -> Result<Self> {
+        let gl = parent.lock().unwrap_or_else(PoisonError::into_inner);
+        let api = gl.loaded_api()?;
+        let attrs = [
+            EGL_CONTEXT_MAJOR_VERSION,
+            3,
+            EGL_CONTEXT_MINOR_VERSION,
+            1,
+            EGL_NONE,
+        ];
+        if api.egl_bind_api(EGL_OPENGL_ES_API as EglEnum) != EGL_TRUE as EglBoolean {
+            return Err(not_initialized());
+        }
+        let child =
+            api.egl_create_context(gl.display.ptr(), gl.config.ptr(), gl.context.ptr(), &attrs);
+        if child.is_null() {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::Unsupported,
+                "Cannot create shared texture context",
+            ));
+        }
+        Ok(Self {
+            api,
+            display: gl.display,
+            context: EglHandle::from_ptr(child),
+            _parent: parent.clone(),
+        })
+    }
+
+    /// Run on a worker thread with no other current EGL context, detaching on return.
+    /// # Errors
+    /// Propagates binding and operation errors.
+    pub fn with_current<T>(&mut self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        make_current_with(&self.api, self.display, self.context)?;
+        struct Detach<'a>(&'a TextureWorkerContext);
+        impl Drop for Detach<'_> {
+            fn drop(&mut self) {
+                self.0.api.egl_make_current(
+                    self.0.display.ptr(),
+                    EGL_NO_HANDLE,
+                    EGL_NO_HANDLE,
+                    EGL_NO_HANDLE,
+                );
+            }
+        }
+        let _guard = Detach(self);
+        operation()
+    }
+}
+
+impl Drop for TextureWorkerContext {
+    fn drop(&mut self) {
+        self.api
+            .egl_destroy_context(self.display.ptr(), self.context.ptr());
+    }
+}
+
 struct Live {
     api: Arc<GlApi>,
     display: EglHandle,
@@ -199,6 +269,7 @@ pub struct GlesContext {
     handle: GlesContextHandle,
     api: Option<Arc<GlApi>>,
     phase: ContextState,
+    config: EglHandle,
     display: EglHandle,
     context: EglHandle,
     #[cfg(target_os = "linux")]
@@ -259,6 +330,7 @@ impl GlesContext {
             handle: GlesContextHandle::default(),
             api: None,
             phase: ContextState::Idle,
+            config: EglHandle::default(),
             display: EglHandle::default(),
             context: EglHandle::default(),
             #[cfg(target_os = "linux")]
@@ -494,6 +566,7 @@ impl GlesContext {
                 "无法创建 OpenGL ES 3.1 上下文；GPU 计算需要 compute shader",
             ));
         }
+        self.config = EglHandle::from_ptr(config);
         self.context = EglHandle::from_ptr(context);
 
         // phase 要先置 ready，make_current 才肯做事。失败时再退回去。

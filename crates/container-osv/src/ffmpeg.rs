@@ -559,6 +559,7 @@ pub struct Demuxer {
     info: DemuxInfo,
     camera_slot_by_stream: Vec<Option<usize>>,
     eof: bool,
+    timing_source: Option<std::fs::File>,
 }
 
 // SAFETY: Demuxer 独占它的 AVFormatContext 与 AVPacket，二者不绑定创建线程；
@@ -575,6 +576,35 @@ impl core::fmt::Debug for Demuxer {
 }
 
 impl Demuxer {
+    /// Verify that all chosen tracks have monotonic presentation timestamps.
+    pub fn audio_pts_ordered(&self, indices: &[i32]) -> bool {
+        let Some(file) = &self.timing_source else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        let source = pano_container_isobmff::FileSource::new(file, meta.len());
+        let Ok(ids) = pano_container_isobmff::ordered_audio_tracks(&source) else {
+            return false;
+        };
+        indices.iter().all(|&i| {
+            self.format
+                .stream(i as usize)
+                .is_some_and(|s| ids.contains(&(s.id as u32)))
+        })
+    }
+
+    /// Discard unneeded tracks for the remainder of this demux session.
+    pub fn retain_streams(&mut self, indices: &[i32]) {
+        for (index, &stream) in self.format.streams().iter().enumerate() {
+            if !stream.is_null() && !indices.contains(&(index as i32)) {
+                // SAFETY: the demuxer exclusively owns every stream until close.
+                unsafe { (*stream).discard = ff::AVDISCARD_ALL };
+            }
+        }
+    }
+
     /// 打开本地 OSV 文件并校验两路 HEVC。
     ///
     /// # Errors
@@ -593,6 +623,27 @@ impl Demuxer {
                 "OSV demux 第一版只允许本地文件路径",
             ));
         }
+        // Keep the timing index on the exact inode opened by FFmpeg, even if a file
+        // chooser replaces the path during a long export. Other layouts use the EOF scan.
+        #[cfg(target_os = "linux")]
+        let timing_source = std::path::Path::new(path)
+            .is_file()
+            .then(|| std::fs::File::open(path).ok())
+            .flatten()
+            .filter(|file| {
+                use std::os::fd::AsRawFd;
+                file.metadata().is_ok_and(|m| m.is_file())
+                    && std::path::Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())).exists()
+            });
+        #[cfg(not(target_os = "linux"))]
+        let timing_source: Option<std::fs::File> = None;
+        #[cfg(target_os = "linux")]
+        let pinned = timing_source.as_ref().map(|file| {
+            use std::os::fd::AsRawFd;
+            format!("/proc/self/fd/{}", file.as_raw_fd())
+        });
+        #[cfg(target_os = "linux")]
+        let path = pinned.as_deref().unwrap_or(path);
         let c_path = CString::new(path)
             .map_err(|_| error(ErrorCode::InvalidArgument, "OSV 路径不能包含 NUL 字符"))?;
 
@@ -683,6 +734,7 @@ impl Demuxer {
             },
             camera_slot_by_stream,
             eof: false,
+            timing_source,
         })
     }
 

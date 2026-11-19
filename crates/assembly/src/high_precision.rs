@@ -87,6 +87,18 @@ impl Default for HighPrecisionAssets {
 ///
 /// 当模型目录未指定或模型初始化失败时返回错误。
 pub fn register_high_precision(machine: &mut Machine, assets: &HighPrecisionAssets) -> Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    crate::high_precision_gpu::register(machine, assets)?;
+    register_high_precision_inference(machine, assets)
+}
+
+/// Register the standalone warp and blend inference stages used by the portable graph.
+/// # Errors
+/// Propagates registration and model validation errors.
+pub fn register_high_precision_inference(
+    machine: &mut Machine,
+    assets: &HighPrecisionAssets,
+) -> Result<()> {
     let host_access = machine.host_access().cloned().ok_or_else(|| {
         Error::new(
             domain::PLATFORM,

@@ -23,11 +23,7 @@
 //! **不关闭浮点收缩也做不到逐位一致**：GLSL 的 `+`/`*` 允许驱动重排与 fma，而 host 那份
 //! 是标量顺序累加。所以这是一条**对拍上有差异**的实现，与 GLES 降采样那一步同一立场。
 //!
-//! ## 输入输出都在主机域
-//!
-//! 这个 provider 收主机上的两条 seam、写主机上的两张流场：上游 `ai_prepare`/`ai_motion`
-//! 与下游 `ai_compose` 都在主机域，让它去 GLES 域会凭空多出四次全尺寸搬运。GPU 只用来
-//! 算这张图，进出各一次上传/回读（960×96×2 上行、480×48×2 下行），那是这条路的真实代价。
+//! NVIDIA 的纹理路径直接读取准备好的两眼，写 RG32F 流场租约。主机接口复用同一张推理图。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -289,6 +285,9 @@ struct Resident {
     program: GlUint,
     readback: GlUint,
     weights: GlUint,
+    weight_offsets: Vec<usize>,
+    pointwise_programs: std::collections::BTreeMap<usize, GlUint>,
+    spatial_programs: std::collections::BTreeMap<usize, GlUint>,
     biases: GlUint,
     /// 按张量号索引。纹理按需建、按形状复用——同一张图每帧的形状完全一样。
     tensors: Vec<Tensor>,
@@ -303,9 +302,67 @@ impl Resident {
         let view = ai_flow_model_view()?;
         let parameters = view.parameters();
 
+        // Pack the same four output-channel weights contiguously for each input tap.
+        // The shader still visits the taps in the model's original accumulation order.
+        let mut pointwise_programs = std::collections::BTreeMap::new();
+        if context.device_info().vendor.contains("NVIDIA") {
+            for conv in view.convolutions().iter().filter(|c| is_dense_pointwise(c)) {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    pointwise_programs.entry(conv.input_count)
+                {
+                    let channels = conv.input_count;
+                    let source = format!(
+                        "#version 310 es\n#define INPUT_CHANNELS {channels}\n{}",
+                        include_str!("../shaders/gles_ai_pointwise.glsl")
+                    );
+                    entry.insert(
+                        context.compute_program(&format!("ai.pointwise.{channels}"), &source)?,
+                    );
+                }
+            }
+        }
+        let mut spatial_programs = std::collections::BTreeMap::new();
+        if context.device_info().vendor.contains("NVIDIA") {
+            for c in view.convolutions().iter().filter(|c| {
+                c.group == 1
+                    && c.kernel_x == 3
+                    && c.kernel_y == 3
+                    && c.dilate_x == 1
+                    && c.dilate_y == 1
+                    && c.stride_x == c.stride_y
+                    && c.pad_x == c.pad_y
+            }) {
+                let (channels, stride, pad) = (c.input_count, c.stride_x, c.pad_x);
+                let source = format!(
+                    "#version 310 es\n#define IN_CHANNELS {channels}\n#define STRIDE {stride}\n#define PAD {pad}\n{}",
+                    include_str!("../shaders/gles_ai_spatial.glsl")
+                );
+                let program = context
+                    .compute_program(&format!("ai.spatial.{channels}.{stride}.{pad}"), &source)?;
+                spatial_programs.insert(c.operation, program);
+            }
+        }
+        let mut packed = Vec::new();
+        let mut weight_offsets = Vec::new();
+        for conv in view.convolutions() {
+            weight_offsets.resize(weight_offsets.len().max(conv.operation + 1), 0);
+            weight_offsets[conv.operation] = packed.len() / 4;
+            let taps = conv.kernel_x * conv.kernel_y * (conv.input_count / conv.group);
+            for block in (0..conv.output_count).step_by(4) {
+                for tap in 0..taps {
+                    for channel in block..block + 4 {
+                        packed.push(if channel < conv.output_count {
+                            parameters[conv.weight_offset + channel * taps + tap]
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+            }
+        }
         let weights = api.gen_buffer();
         api.bind_buffer(GL_SHADER_STORAGE_BUFFER, weights);
-        api.buffer_data(GL_SHADER_STORAGE_BUFFER, parameters, GL_STATIC_DRAW);
+        api.buffer_data(GL_SHADER_STORAGE_BUFFER, &packed, GL_STATIC_DRAW);
 
         let biases = api.gen_buffer();
         api.bind_buffer(GL_SHADER_STORAGE_BUFFER, biases);
@@ -317,6 +374,9 @@ impl Resident {
             program,
             readback,
             weights,
+            weight_offsets,
+            pointwise_programs,
+            spatial_programs,
             biases,
             tensors: vec![Tensor::default(); 114],
             steps: graph(),
@@ -384,6 +444,7 @@ pub struct Studio1211GlesInference {
     context: SharedGlesContext,
     access: Arc<dyn ResourceAccess>,
     domain: ResourceDomainId,
+    texture_io: Option<(Arc<pano_provider_gles::GlesResourcePool>, GlUint)>,
     resident: Mutex<Option<Resident>>,
     inferences: AtomicUsize,
 }
@@ -396,6 +457,16 @@ impl core::fmt::Debug for Studio1211GlesInference {
             .field("inferences", &self.inference_count())
             .finish_non_exhaustive()
     }
+}
+
+/// Compile the native model surface kernels in the current GLES context.
+/// # Errors
+/// Returns an error for unsupported shader image formats.
+pub fn texture_io_program(ctx: &mut GlesContext) -> Result<GlUint> {
+    ctx.compute_program(
+        "ai.model.io",
+        include_str!("../shaders/gles_ai_model_io.glsl"),
+    )
 }
 
 impl Studio1211GlesInference {
@@ -420,9 +491,107 @@ impl Studio1211GlesInference {
             context,
             access,
             domain,
+            texture_io: None,
             resident: Mutex::new(Some(resident)),
             inferences: AtomicUsize::new(0),
         })
+    }
+
+    /// Bind this model to GLES input and output leases on NVIDIA.
+    ///
+    /// # Errors
+    /// Returns a shader or context error if native RG32F storage is unavailable.
+    pub fn with_texture_io(
+        mut self,
+        pool: Arc<pano_provider_gles::GlesResourcePool>,
+    ) -> Result<Self> {
+        let program = {
+            let mut ctx = lock(&self.context)?;
+            ctx.make_current()?;
+            texture_io_program(&mut ctx)?
+        };
+        self.domain = pano_provider_gles::GLES_DOMAIN;
+        self.texture_io = Some((pool, program));
+        Ok(self)
+    }
+
+    fn submit_textures(
+        &self,
+        inputs: &[ImageSurface],
+        outputs: &mut [WritableLease],
+        pool: &pano_provider_gles::GlesResourcePool,
+        program: GlUint,
+    ) -> Result<Vec<ResourceLease>> {
+        for input in inputs {
+            input.ready().wait()?;
+        }
+        let ctx = lock(&self.context)?;
+        ctx.make_current()?;
+        let mut resident = lock(&self.resident)?;
+        let r = resident
+            .as_mut()
+            .ok_or_else(|| platform_error(ErrorCode::NotReady, "Missing model"))?;
+        let api = Arc::clone(&r.api);
+        let input = r.tensor(8, 6, AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH)?;
+        api.use_program(program);
+        for (eye, name) in ["first_image", "second_image"].into_iter().enumerate() {
+            let texture = pool.texture_for(inputs[eye].lease().descriptor())?;
+            api.active_texture(pano_provider_gles::gl_types::GL_TEXTURE0 + eye as u32);
+            api.bind_texture(GL_TEXTURE_2D, texture);
+            api.uniform_1i(location(&api, program, name), eye as i32);
+        }
+        api.bind_image_texture(0, input.texture, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        api.uniform_1f(location(&api, program, "scale"), INPUT_SCALE);
+        api.uniform_1f(location(&api, program, "zero"), 0.0);
+        api.uniform_1i(location(&api, program, "publish_flow"), 0);
+        api.dispatch_compute(
+            input.width.div_ceil(16) as u32,
+            input.height.div_ceil(8) as u32,
+            1,
+        );
+        api.memory_barrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        let tensors = execute_graph(r, input)?;
+        api.use_program(program);
+        api.uniform_1i(location(&api, program, "publish_flow"), 1);
+        for (out, tensor) in outputs.iter().zip(tensors) {
+            let target = pool.texture_for(out.descriptor())?;
+            api.bind_image_texture(
+                0,
+                tensor.texture,
+                0,
+                0,
+                0,
+                pano_provider_gles::gl_types::GL_READ_ONLY,
+                GL_RGBA32F,
+            );
+            api.bind_image_texture(
+                1,
+                target,
+                0,
+                0,
+                0,
+                GL_WRITE_ONLY,
+                pano_provider_gles::gl_types::GL_RG32F,
+            );
+            api.dispatch_compute(
+                tensor.width.div_ceil(16) as u32,
+                tensor.height.div_ceil(8) as u32,
+                1,
+            );
+        }
+        api.memory_barrier(
+            GL_SHADER_IMAGE_ACCESS_BARRIER_BIT
+                | GL_TEXTURE_FETCH_BARRIER_BIT
+                | pano_provider_gles::gl_types::GL_FRAMEBUFFER_BARRIER_BIT,
+        );
+        check_gl_error(&api, "AI flow texture publication")?;
+        let ready = pano_provider_gles::publish_fence(&api, ctx.display())?;
+        let published = outputs
+            .iter_mut()
+            .map(|o| core::mem::take(o).publish(ready.clone()))
+            .collect::<Result<_>>()?;
+        self.inferences.fetch_add(1, Ordering::Relaxed);
+        Ok(published)
     }
 
     /// 成功跑过几次。
@@ -432,9 +601,33 @@ impl Studio1211GlesInference {
     }
 }
 
+impl Drop for Studio1211GlesInference {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.context.lock()
+            && guard.make_current().is_ok()
+            && let Ok(slot) = self.resident.get_mut()
+            && let Some(r) = slot.take()
+        {
+            // The graph aliases input tensor 8 as tensor 9.
+            let textures: std::collections::BTreeSet<_> = r
+                .tensors
+                .iter()
+                .map(|t| t.texture)
+                .filter(|t| *t != 0)
+                .collect();
+            for texture in textures {
+                r.api.delete_texture(texture);
+            }
+            r.api.delete_buffer(r.weights);
+            r.api.delete_buffer(r.biases);
+        }
+    }
+}
+
 impl InferenceProviding for Studio1211GlesInference {
     fn supports(&self, request: &InferenceRequest) -> bool {
         supports_overlap_request(request)
+            && (self.texture_io.is_none() || request.input.channels == ChannelOrder::Rgba)
     }
 
     fn requires_per_session_instance(&self) -> bool {
@@ -491,6 +684,18 @@ impl InferenceProviding for Studio1211GlesInference {
             }
         }
 
+        if let Some((pool, program)) = &self.texture_io {
+            if inputs
+                .iter()
+                .any(|i| i.descriptor().channels != ChannelOrder::Rgba)
+            {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "Texture model requires RGBA8 inputs",
+                ));
+            }
+            return self.submit_textures(inputs, outputs, pool, *program);
+        }
         let first_view = self.access.map_read(&inputs[0])?;
         let second_view = self.access.map_read(&inputs[1])?;
         let first = view_as_span(first_view.as_ref(), inputs[0].descriptor())?;
@@ -595,15 +800,11 @@ fn pack_model_input(first: &ImageSpan<'_>, second: &ImageSpan<'_>) -> Result<Vec
 /// 跑完整张图，返回两张流场（交错 rg，行优先）。
 fn run_graph(resident: &mut Resident, packed: &[f32]) -> Result<[Vec<f32>; 2]> {
     let api = Arc::clone(&resident.api);
-    let program = resident.program;
     let width = AI_FLOW_INPUT_WIDTH;
     let height = AI_FLOW_INPUT_HEIGHT;
 
     // 输入张量号 8：6 通道，两张 tile 横向拼。
     let input = resident.tensor(8, 6, height, width)?;
-    // 张量 9 是原图里那一步 `ConvertTensor(NCHW → NC4HW4)`。**通道分块本身就是那个
-    // 布局**，所以它不是一步计算，而是同一块存储的别名。第一个卷积（算子 10）读的是 9。
-    resident.tensors[9] = input;
     api.bind_texture(GL_TEXTURE_2D, input.texture);
     api.pixel_store_i(pano_provider_gles::gl_types::GL_UNPACK_ALIGNMENT, 1);
     // **行长必须显式归零。** 它是上下文状态，不是本次调用的参数：同一上下文里
@@ -627,6 +828,19 @@ fn run_graph(resident: &mut Resident, packed: &[f32]) -> Result<[Vec<f32>; 2]> {
     };
     check_gl_error(&api, "AI 模型输入上传")?;
 
+    let [first, second] = execute_graph(resident, input)?;
+    Ok([
+        read_tensor(resident, first)?,
+        read_tensor(resident, second)?,
+    ])
+}
+
+fn execute_graph(resident: &mut Resident, input: Tensor) -> Result<[Tensor; 2]> {
+    let api = Arc::clone(&resident.api);
+    let program = resident.program;
+    // 张量 9 是原图里那一步 `ConvertTensor(NCHW → NC4HW4)`。**通道分块本身就是那个
+    // 布局**，所以它不是一步计算，而是同一块存储的别名。第一个卷积（算子 10）读的是 9。
+    resident.tensors[9] = input;
     let view = ai_flow_model_view()?;
     let steps = resident.steps.clone();
     for step in steps {
@@ -708,9 +922,8 @@ fn run_graph(resident: &mut Resident, packed: &[f32]) -> Result<[Vec<f32>; 2]> {
         }
     }
 
-    let mut flows = [Vec::new(), Vec::new()];
-    for (slot, index) in [112_usize, 85].into_iter().enumerate() {
-        let tensor = resident.tensors[index];
+    let flows = [resident.tensors[112], resident.tensors[85]];
+    for tensor in flows {
         if tensor.channels != 2
             || tensor.height != AI_FLOW_OUTPUT_HEIGHT
             || tensor.width != AI_FLOW_OUTPUT_WIDTH
@@ -720,7 +933,6 @@ fn run_graph(resident: &mut Resident, packed: &[f32]) -> Result<[Vec<f32>; 2]> {
                 "AI 模型的输出张量形状与流场契约不一致",
             ));
         }
-        flows[slot] = read_tensor(resident, tensor)?;
     }
     Ok(flows)
 }
@@ -795,6 +1007,18 @@ fn set_common(resident: &Resident, mode: GlInt, source: Tensor, target: Tensor) 
     api.uniform_1f(location(api, program, "factor"), 1.0);
 }
 
+fn is_dense_pointwise(c: &AiFlowConvolution) -> bool {
+    c.group == 1
+        && c.kernel_x == 1
+        && c.kernel_y == 1
+        && c.stride_x == 1
+        && c.stride_y == 1
+        && c.pad_x == 0
+        && c.pad_y == 0
+        && c.output_count % 4 == 0
+        && c.input_count % 4 == 0
+}
+
 fn dispatch_convolution(
     resident: &mut Resident,
     source: Tensor,
@@ -830,6 +1054,61 @@ fn dispatch_convolution(
         output_height,
         output_width,
     )?;
+    let specialized = if is_dense_pointwise(convolution) {
+        resident.pointwise_programs.get(&convolution.input_count)
+    } else {
+        resident.spatial_programs.get(&convolution.operation)
+    }
+    .copied();
+    if let Some(program) = specialized {
+        let api = &resident.api;
+        api.use_program(program);
+        api.bind_image_texture(
+            0,
+            source.texture,
+            0,
+            0,
+            0,
+            pano_provider_gles::gl_types::GL_READ_ONLY,
+            GL_RGBA32F,
+        );
+        api.bind_image_texture(2, target.texture, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 3, resident.weights);
+        api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 4, resident.biases);
+        api.uniform_2i(
+            location(api, program, "size"),
+            target.width as GlInt,
+            target.height as GlInt,
+        );
+        api.uniform_1i(
+            location(api, program, "bias_base"),
+            convolution.bias_offset as GlInt,
+        );
+        api.uniform_1i(
+            location(api, program, "weight_base"),
+            resident.weight_offsets[convolution.operation] as GlInt,
+        );
+        api.uniform_1i(
+            location(api, program, "activation"),
+            if convolution.relu6 {
+                2
+            } else {
+                i32::from(convolution.relu)
+            },
+        );
+        if convolution.kernel_x == 3 {
+            api.uniform_2i(
+                location(api, program, "source_size"),
+                source.width as i32,
+                source.height as i32,
+            );
+            api.uniform_1i(
+                location(api, program, "output_channels"),
+                target.channels as i32,
+            );
+        }
+        return dispatch(api, target);
+    }
     let api = Arc::clone(&resident.api);
     let program = resident.program;
     bind_step(resident, source, None, target)?;
@@ -874,7 +1153,7 @@ fn dispatch_convolution(
     );
     api.uniform_1i(
         location(&api, program, "weight_base"),
-        convolution.weight_offset as GlInt,
+        resident.weight_offsets[convolution.operation] as GlInt,
     );
     api.uniform_1i(
         location(&api, program, "bias_base"),
@@ -887,7 +1166,7 @@ fn dispatch(api: &GlApi, target: Tensor) -> Status {
     api.dispatch_compute(
         target.width.div_ceil(8) as GlUint,
         target.height.div_ceil(8) as GlUint,
-        1,
+        target.blocks() as GlUint,
     );
     // 每一步的输出都是下一步的 imageLoad 源，所以要 image 访问屏障；权重缓冲只读，
     // 不需要 buffer 屏障。

@@ -6,8 +6,8 @@
 //! 说出收什么、时间随帧走。编码工作在线程内串行执行；队列同时限制输入、在途和待取样本
 //! 总数。drain 等到所有已接收帧完成，析构等待在途设备操作并丢弃尚未开始的帧。
 //!
-//! 输入帧在**主机域**（NV12 / P010）。CUDA 域的面要先经显式 `HostTransfer` 边搬回来——
-//! 那是计划编译的事，不在这里顺手搬。
+//! 主机域接收 NV12 / P010。CUDA 域直接注册池中的双平面 P010 分配，工作线程
+//! 持有输入租约直到 NVENC 返回该帧的码流。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -61,8 +61,8 @@ fn config_for(request: &VideoEncoderRequest) -> Result<HevcEncoderConfig> {
         ));
     }
     let host = !request.input_domain.valid() || request.input_domain == domains::HOST;
-    if !host {
-        return Err(unsupported("NVENC provider 只接主机域的输入帧")
+    if !(host || request.input_domain == crate::CUDA_DOMAIN && is_p010(&request.input)) {
+        return Err(unsupported("NVENC 输入需要主机 NV12/P010 或 CUDA P010")
             .with("domain", request.input_domain.name()));
     }
     let ten_bit = if is_p010(&request.input) {
@@ -131,6 +131,7 @@ impl Shared {
 
 /// 工作线程持有的编码器与输入来源。
 struct Worker {
+    pool: Option<Arc<crate::CudaResourcePool>>,
     encoder: HevcEncoder,
     /// 输入是不是 P010。从接受的描述里算一次，不在每帧重新判断。
     ten_bit: bool,
@@ -161,6 +162,27 @@ impl Worker {
         }
         // 持有句柄不等于可以读。
         frame.image.ready().wait()?;
+        if frame.image.domain() == crate::CUDA_DOMAIN {
+            let planes = self
+                .pool
+                .as_ref()
+                .ok_or_else(|| unsupported("CUDA 输入未配置"))?
+                .planes_for(frame.image.lease().descriptor())?;
+            let d = frame.image.descriptor();
+            if !is_p010(d)
+                || planes.luma.height != d.height
+                || planes.luma.row_stride < d.width as usize * 2
+                || planes.chroma.pointer != planes.luma.pointer + planes.luma.bytes as u64
+            {
+                return Err(unsupported("CUDA P010 布局不匹配"));
+            }
+            return self.encoder.encode_device(
+                planes,
+                frame.presentation_time,
+                frame.duration,
+                last,
+            );
+        }
         if frame.image.domain() != domains::HOST {
             return Err(Error::new(
                 domain::PLATFORM,
@@ -314,8 +336,19 @@ impl NvidiaVideoEncoding {
         input: ImageDescriptor,
         host_access: Arc<dyn ResourceAccess>,
     ) -> Result<Self> {
+        Self::create_with_pool(context, config, input, host_access, None)
+    }
+
+    fn create_with_pool(
+        context: Arc<CudaContext>,
+        config: &HevcEncoderConfig,
+        input: ImageDescriptor,
+        host_access: Arc<dyn ResourceAccess>,
+        pool: Option<Arc<crate::CudaResourcePool>>,
+    ) -> Result<Self> {
         let encoder = HevcEncoder::create(context, config)?;
         let worker = Worker {
+            pool,
             encoder,
             ten_bit: config.ten_bit,
             host_access,
@@ -380,6 +413,22 @@ impl VideoEncoding for NvidiaVideoEncoding {
                 "提交的帧没有有效的面",
             ));
         }
+        let descriptor = frame.image.descriptor();
+        if (
+            descriptor.width,
+            descriptor.height,
+            descriptor.channels,
+            descriptor.sample,
+            descriptor.bits_per_sample,
+        ) != (
+            self.input.width,
+            self.input.height,
+            self.input.channels,
+            self.input.sample,
+            self.input.bits_per_sample,
+        ) {
+            return Err(unsupported("提交帧的尺寸或像素格式与 NVENC 会话配置不符"));
+        }
         if guard.outstanding >= MAX_PENDING {
             return Ok(SubmitOutcome::WouldBlock);
         }
@@ -433,6 +482,7 @@ impl VideoEncoding for NvidiaVideoEncoding {
 /// 按 `capabilities::VIDEO_ENCODING` 注册的工厂。
 #[derive(Clone)]
 pub struct NvidiaVideoEncoderFactory {
+    pool: Option<Arc<crate::CudaResourcePool>>,
     context: Option<Arc<CudaContext>>,
     host_access: Option<Arc<dyn ResourceAccess>>,
 }
@@ -447,6 +497,12 @@ impl core::fmt::Debug for NvidiaVideoEncoderFactory {
 }
 
 impl NvidiaVideoEncoderFactory {
+    /// 为设备帧配置共享的 CUDA 图像池。
+    #[must_use]
+    pub fn with_pool(mut self, pool: Option<Arc<crate::CudaResourcePool>>) -> Self {
+        self.pool = pool;
+        self
+    }
     /// 以 CUDA 上下文与主机访问器构造。任一为 `None` 时如实拒绝所有请求。
     #[must_use]
     pub fn new(
@@ -454,6 +510,7 @@ impl NvidiaVideoEncoderFactory {
         host_access: Option<Arc<dyn ResourceAccess>>,
     ) -> Self {
         Self {
+            pool: None,
             context,
             host_access,
         }
@@ -465,6 +522,9 @@ impl VideoEncoderFactory for NvidiaVideoEncoderFactory {
         let Ok(config) = config_for(request) else {
             return false;
         };
+        if request.input_domain == crate::CUDA_DOMAIN && self.pool.is_none() {
+            return false;
+        }
         if self.context.is_none() || self.host_access.is_none() {
             return false;
         }
@@ -489,7 +549,22 @@ impl VideoEncoderFactory for NvidiaVideoEncoderFactory {
                 "主机输入需要一个 ResourceAccess 来映射那一帧",
             )
         })?;
-        let encoder = NvidiaVideoEncoding::create(context, &config, request.input, host_access)?;
+        let pool = if request.input_domain == crate::CUDA_DOMAIN {
+            Some(
+                self.pool
+                    .clone()
+                    .ok_or_else(|| unsupported("CUDA 输入未配置"))?,
+            )
+        } else {
+            None
+        };
+        let encoder = NvidiaVideoEncoding::create_with_pool(
+            context,
+            &config,
+            request.input,
+            host_access,
+            pool,
+        )?;
         Ok(Box::new(encoder))
     }
 }

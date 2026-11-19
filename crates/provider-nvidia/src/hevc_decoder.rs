@@ -11,10 +11,10 @@
 //! 三个回调（sequence / decode / display）都由驱动在 `cuvidParseVideoData` 内**同步**
 //! 调用，所以整条解码路径都在提交线程上串行发生，不需要额外的解码线程。
 //!
-//! ## 输出：主机 P010 / NV12
+//! ## 输出：主机 P010 与 CUDA P010
 //!
 //! display 回调里 `cuvidMapVideoFrame64` 把解码面映射成设备指针，`cuMemcpy2D` 逐平面
-//! 搬回主机，随即 unmap。**不放掉映射，解码器的输出面池就会耗尽**，而耗尽表现为解码
+//! 搬至请求域并在完成后 unmap。**不放掉映射，解码器的输出面池就会耗尽**，而耗尽表现为解码
 //! 卡住而不是一个明确的错误——所以映射与拷贝在同一个函数里闭合。
 //!
 //! 10 bit 输出是 P016 布局（样本在 u16 高位），低 6 位由驱动清零后即是 P010；8 bit
@@ -32,6 +32,7 @@ use pano_contracts::P010Buffer;
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
 
 use crate::context::CudaContext;
+use pano_video::QueuedDecodedFrame;
 
 mod imp;
 
@@ -137,13 +138,48 @@ impl HevcDecoder {
         keyframe: bool,
         completed: &mut Vec<DecodedFrame>,
     ) -> Status {
-        self.inner.decode(
+        let mut frames = Vec::new();
+        let status = self.decode_queued(
             access_unit,
             presentation_time,
             duration,
             keyframe,
-            completed,
-        )
+            &mut frames,
+        );
+        Self::append_host(frames, completed)?;
+        status
+    }
+
+    pub(crate) fn set_device_pool(&mut self, pool: Arc<crate::CudaResourcePool>) -> Status {
+        self.inner.set_device_pool(pool)
+    }
+
+    pub(crate) fn decode_queued(
+        &mut self,
+        data: &[u8],
+        pts: MediaTime,
+        duration: MediaTime,
+        key: bool,
+        frames: &mut Vec<QueuedDecodedFrame>,
+    ) -> Status {
+        self.inner.decode(data, pts, duration, key, frames)
+    }
+
+    fn append_host(frames: Vec<QueuedDecodedFrame>, output: &mut Vec<DecodedFrame>) -> Status {
+        for frame in frames {
+            output.push(DecodedFrame {
+                presentation_time: frame.presentation_time,
+                duration: frame.duration,
+                host: frame.host.ok_or_else(|| {
+                    Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::InternalError,
+                        "expected host decoder output",
+                    )
+                })?,
+            });
+        }
+        Ok(())
     }
 
     /// 发 EOS 并排空。之后这个实例不再接受提交。
@@ -153,6 +189,13 @@ impl HevcDecoder {
     /// 驱动失败，或到达 EOS 时仍有提交的 access unit 没有产出帧时返回
     /// [`ErrorCode::IoError`]。
     pub fn finish(&mut self, completed: &mut Vec<DecodedFrame>) -> Status {
+        let mut frames = Vec::new();
+        let status = self.finish_queued(&mut frames);
+        Self::append_host(frames, completed)?;
+        status
+    }
+
+    pub(crate) fn finish_queued(&mut self, completed: &mut Vec<QueuedDecodedFrame>) -> Status {
         self.inner.finish(completed)
     }
 }

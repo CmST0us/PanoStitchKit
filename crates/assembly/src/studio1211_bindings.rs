@@ -201,7 +201,9 @@ pub fn attach_oq101_compensation(
     let mut provider_name = K_STUDIO1211_HOST_AI.to_string();
     for stage in session.plan().stages() {
         if let Some(probe) = &stage.compute_probe {
-            if probe.kernel == AI_COMPOSE_KERNEL {
+            if probe.kernel == AI_COMPOSE_KERNEL
+                || probe.kernel == pano_recipe_studio1211::ai_compute::AI_TEXTURE_COMPOSE_KERNEL
+            {
                 provider_name.clone_from(&stage.provider);
             }
         }

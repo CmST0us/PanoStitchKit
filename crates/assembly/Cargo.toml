@@ -45,9 +45,10 @@ pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["metal"] }
 pano-recipe-traditional = { path = "../recipe-traditional", features = ["metal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+pano-sys-nvidia = { path = "../sys-nvidia" }
 pano-sys-gles = { path = "../sys-gles" }
-pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["gles"] }
-pano-recipe-traditional = { path = "../recipe-traditional", features = ["gles"] }
+pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["gles", "cuda"] }
+pano-recipe-traditional = { path = "../recipe-traditional", features = ["gles", "cuda"] }
 
 [target.'cfg(not(any(target_vendor = "apple", target_os = "linux")))'.dependencies]
 pano-recipe-studio1211 = { path = "../recipe-studio1211" }

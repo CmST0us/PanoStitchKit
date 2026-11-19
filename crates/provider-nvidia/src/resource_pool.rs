@@ -235,21 +235,17 @@ impl CudaResourcePool {
         drop(state);
 
         // 分配在锁外做：cuMemAlloc 可能慢，不该挡住别的线程回收租约。
-        planes.luma.pointer = self.context.alloc(planes.luma.bytes)?;
+        planes.luma.pointer = self
+            .context
+            .alloc(planes.luma.bytes + planes.chroma.bytes)?;
         if planes.chroma.bytes != 0 {
-            match self.context.alloc(planes.chroma.bytes) {
-                Ok(pointer) => planes.chroma.pointer = pointer,
-                Err(error) => {
-                    self.context.free(planes.luma.pointer);
-                    return Err(error);
-                }
-            }
+            planes.chroma.pointer = planes.luma.pointer + planes.luma.bytes as u64;
         }
 
         let mut state = self.lock();
         if !state.alive {
             self.context.free(planes.luma.pointer);
-            self.context.free(planes.chroma.pointer);
+
             return Err(Error::new(
                 domain::PLATFORM,
                 ErrorCode::DeviceLost,
@@ -372,7 +368,6 @@ impl Drop for CudaResourcePool {
         let state = self.lock();
         for block in state.blocks.values() {
             self.context.free(block.planes.luma.pointer);
-            self.context.free(block.planes.chroma.pointer);
         }
     }
 }

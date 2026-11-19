@@ -101,6 +101,36 @@ pub fn upload_p010(
 ) -> Result<GlUint> {
     input.validate()?;
     context.make_current()?;
+    let width = input.width as usize;
+    let height = input.height as usize;
+    let output = cache.texture(
+        &format!("{slot}.rgb"),
+        &TextureDescriptor {
+            internal_format: GL_RGBA16F,
+            width,
+            height,
+            linear_filter: true,
+        },
+    )?;
+
+    upload_p010_into(context, cache, slot, input, output.object)?;
+    Ok(output.object)
+}
+
+/// 上传紧凑 P010 平面，直接写入调用方持有的同尺寸 RGBA16F 纹理。
+///
+/// # Errors
+///
+/// 输入无效、上下文或 GL 操作失败时返回错误。
+pub fn upload_p010_into(
+    context: &mut GlesContext,
+    cache: &mut GlesResourceCache,
+    slot: &str,
+    input: &ConstP010Image<'_>,
+    destination: GlUint,
+) -> Status {
+    input.validate()?;
+    context.make_current()?;
     let program = context.compute_program(PROGRAM_NAME, P010_COMPUTE)?;
 
     let width = input.width as usize;
@@ -123,16 +153,6 @@ pub fn upload_p010(
             linear_filter: false,
         },
     )?;
-    let output = cache.texture(
-        &format!("{slot}.rgb"),
-        &TextureDescriptor {
-            internal_format: GL_RGBA16F,
-            width,
-            height,
-            linear_filter: true,
-        },
-    )?;
-
     let api = context.loaded_api()?;
     upload_plane(
         &api,
@@ -179,7 +199,7 @@ pub fn upload_p010(
     api.bind_texture(GL_TEXTURE_2D, chroma.object);
     api.bind_image_texture(
         0,
-        output.object,
+        destination,
         0,
         GL_FALSE as GlBoolean,
         0,
@@ -197,7 +217,7 @@ pub fn upload_p010(
             | GL_FRAMEBUFFER_BARRIER_BIT,
     );
     check_gl_error(&api, "P010 转换")?;
-    Ok(output.object)
+    Ok(())
 }
 
 /// 便利入口：上传、转换、读回。等价性对照与单步验证用它。

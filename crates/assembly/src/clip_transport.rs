@@ -8,6 +8,8 @@
 //! 3. **会话排空（Drain）**：输入结束（EOF）后，先令会话 `finish()`，排干内部在途处理的剩余视频帧，再使封装器收尾；
 //! 4. **双路映射**：根据调用方配置确定 master/slave 相机 ID。
 
+mod packets;
+use packets::ClipReader;
 use std::sync::Arc;
 
 use pano_container_hevc::Sample;
@@ -15,7 +17,7 @@ use pano_container_mp4::HevcMuxer;
 use pano_container_osv::{Camera, CameraVideoPacket, DemuxedPacket, Demuxer};
 use pano_contracts::{ColorSpec, EncodedSample};
 use pano_core::{CameraId, Error, ErrorCode, Result, domain};
-use pano_kit::session::PanoramaSession;
+use pano_kit::session::{FrameResult, PanoramaSession};
 
 /// 片段搬运执行选项。
 #[derive(Clone, Default)]
@@ -107,11 +109,50 @@ pub fn transport_clip(
     audio_stream_indices: &[i32],
     options: &ClipTransportOptions,
 ) -> Result<ClipTransportReport> {
-    if !session.decodes_input() || !session.encodes_output() {
+    let mut sink = ClipSink::Export(muxer);
+    let reader = ClipReader::new(demuxer, audio_stream_indices, options.max_frame_pairs);
+    packets::with_read_ahead(reader, |next| {
+        transport(next, session, &mut sink, audio_stream_indices, options)
+    })
+}
+
+/// Deliver the fully projected, stabilized frames in presentation order to a display sink.
+///
+/// # Errors
+/// Propagates errors from the decoder, stitch graph, or display sink.
+pub fn preview_clip(
+    demuxer: &mut Demuxer,
+    session: &mut PanoramaSession,
+    options: &ClipTransportOptions,
+    mut display: impl FnMut(FrameResult) -> Result<()>,
+) -> Result<ClipTransportReport> {
+    let mut reader = ClipReader::new(demuxer, &[], options.max_frame_pairs);
+    transport(
+        &mut || reader.next(),
+        session,
+        &mut ClipSink::Preview(&mut display),
+        &[],
+        options,
+    )
+}
+
+enum ClipSink<'a> {
+    Export(&'a mut HevcMuxer),
+    Preview(&'a mut dyn FnMut(FrameResult) -> Result<()>),
+}
+
+fn transport(
+    next: &mut dyn FnMut() -> Result<Option<DemuxedPacket>>,
+    session: &mut PanoramaSession,
+    sink: &mut ClipSink<'_>,
+    audio_stream_indices: &[i32],
+    options: &ClipTransportOptions,
+) -> Result<ClipTransportReport> {
+    if !session.decodes_input() || session.encodes_output() != matches!(sink, ClipSink::Export(_)) {
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::InvalidArgument,
-            "搬运需要一条从解码开始、到编码结束的会话",
+            "解码会话的输出类型与目标不匹配",
         )
         .with("decodes_input", session.decodes_input().to_string())
         .with("encodes_output", session.encodes_output().to_string()));
@@ -120,30 +161,24 @@ pub fn transport_clip(
     let mut report = ClipTransportReport::default();
     let mut pending: Option<CameraVideoPacket> = None;
     let mut stall_rounds = 0;
-    // 已搬运视频的最大显示时间（微秒）。截断导出（max_frame_pairs）时用来界定
-    // 应当补喂的音频范围，避免声明了音轨却没有 packet 导致封装收尾失败。
-    let mut video_bound_us: Option<f64> = None;
-
-    while pending.is_some()
-        || (options.max_frame_pairs == 0 || report.video_packets_in < options.max_frame_pairs * 2)
-    {
+    let prefetch = session.frame_preparation_enabled();
+    loop {
         if pending.is_none() {
-            let packet_opt = demuxer.read_packet()?;
+            let packet_opt = next()?;
             let Some(packet) = packet_opt else {
                 break;
             };
 
             match packet {
                 DemuxedPacket::Camera(video) => {
-                    if let Some(us) = timing_microseconds(&video.original_timing) {
-                        video_bound_us = Some(video_bound_us.map_or(us, |last| last.max(us)));
-                    }
                     pending = Some(video);
                     report.video_packets_in += 1;
                 }
                 DemuxedPacket::Opaque(opaque) => {
                     let is_audio = audio_stream_indices.contains(&opaque.stream_index);
-                    if is_audio {
+                    if let ClipSink::Export(muxer) = sink
+                        && is_audio
+                    {
                         muxer.write_audio_packet(&opaque)?;
                         report.audio_packets_in += 1;
                     } else {
@@ -180,7 +215,19 @@ pub fn transport_clip(
             }
         }
 
-        let moved = drain_session_samples(session, muxer, &mut report, options.progress.as_ref())?;
+        // Feed the bounded decode queue before rendering. On backpressure render one
+        // picture, then refill, so both compressed eyes are available to the worker.
+        if submitted_ok && prefetch {
+            stall_rounds = 0;
+            continue;
+        }
+        let moved = drain_session_samples(
+            session,
+            sink,
+            &mut report,
+            options.progress.as_ref(),
+            if prefetch { 1 } else { usize::MAX },
+        )?;
         if submitted_ok || moved != 0 {
             stall_rounds = 0;
         } else {
@@ -199,35 +246,22 @@ pub fn transport_clip(
         }
     }
 
-    // 截断导出时主循环会在读到音频包之前就停下（DJI OSV 的音频不与前几帧视频交错）。
-    // 这里继续读到 EOF，只补喂显示时间落在已搬运视频范围内的音频包，保证声明的音轨
-    // 都有 packet；完整导出时主循环已读到 EOF，此循环立即结束。
-    if !audio_stream_indices.is_empty() {
-        if let Some(bound_us) = video_bound_us {
-            while let Some(packet) = demuxer.read_packet()? {
-                if let DemuxedPacket::Opaque(opaque) = packet {
-                    if !audio_stream_indices.contains(&opaque.stream_index) {
-                        continue;
-                    }
-                    let within = timing_microseconds(&opaque.original_timing)
-                        .is_some_and(|us| us <= bound_us);
-                    if within {
-                        muxer.write_audio_packet(&opaque)?;
-                        report.audio_packets_in += 1;
-                    }
-                }
-            }
-        }
-    }
-
     session.finish()?;
     loop {
-        let moved = drain_session_samples(session, muxer, &mut report, options.progress.as_ref())?;
+        let moved = drain_session_samples(
+            session,
+            sink,
+            &mut report,
+            options.progress.as_ref(),
+            usize::MAX,
+        )?;
         if moved == 0 {
             break;
         }
     }
-    muxer.finish()?;
+    if let ClipSink::Export(muxer) = sink {
+        muxer.finish()?;
+    }
 
     Ok(report)
 }
@@ -239,17 +273,27 @@ pub fn transport_clip(
 /// 当接收样本或写入混合器失败时返回错误。
 fn drain_session_samples(
     session: &mut PanoramaSession,
-    muxer: &mut HevcMuxer,
+    sink: &mut ClipSink<'_>,
     report: &mut ClipTransportReport,
     progress: Option<&Arc<dyn Fn(usize) + Send + Sync>>,
+    limit: usize,
 ) -> Result<usize> {
     let mut moved = 0;
-    loop {
-        let sample_opt = session.try_receive_sample()?;
-        let Some(sample) = sample_opt else {
-            break;
-        };
-        muxer.write_sample(&to_muxer_sample(sample))?;
+    while moved < limit {
+        match sink {
+            ClipSink::Export(muxer) => {
+                let Some(sample) = session.try_receive_sample()? else {
+                    break;
+                };
+                muxer.write_sample(&to_muxer_sample(sample))?;
+            }
+            ClipSink::Preview(display) => {
+                let Some(frame) = session.try_receive()? else {
+                    break;
+                };
+                display(frame)?;
+            }
+        }
         moved += 1;
         report.samples_out += 1;
         if let Some(cb) = progress {

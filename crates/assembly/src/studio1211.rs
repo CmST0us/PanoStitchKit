@@ -55,7 +55,9 @@ fn shared_gles(
     if context.device_info().software_rasterizer {
         return None;
     }
-    Some((Arc::new(std::sync::Mutex::new(context)), pool))
+    let shared = Arc::new(std::sync::Mutex::new(context));
+    machine.shared_gles = Some(shared.clone());
+    Some((shared, pool))
 }
 
 /// 检查给定产品 Schema 下的双眼几何角色是否互换。
@@ -88,6 +90,8 @@ pub struct Studio1211Assets {
     pub batch_metal_commands: bool,
     /// 是否使普通图常驻 Metal 显存。
     pub resident_ordinary_images: bool,
+    /// 在主机 P010 输入与 GLES 输出间直接转换（要求图指定主机输入设备）。
+    pub gpu_p010_input: bool,
     /// 是否在 GPU 上计算补偿统计量。
     pub gpu_compensation_statistics: bool,
 }
@@ -104,6 +108,7 @@ impl Default for Studio1211Assets {
             gpu_ordinary_images: true,
             batch_metal_commands: true,
             resident_ordinary_images: false,
+            gpu_p010_input: false,
             gpu_compensation_statistics: true,
         }
     }
@@ -134,6 +139,64 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
         None
     };
 
+    #[cfg(target_os = "linux")]
+    if let (Some((context, textures)), Some(pool), Some(device)) =
+        (&gles, machine.cuda_pool().cloned(), machine.cuda_device())
+    {
+        match crate::p010_output::P010Output::create(
+            context.clone(),
+            textures.clone(),
+            pool.clone(),
+        ) {
+            Ok(provider) => {
+                machine.registry().add::<dyn ComputeProviding>(
+                    crate::p010_output::KERNEL,
+                    device,
+                    Arc::new(provider),
+                )?;
+                machine.note_backend(crate::p010_output::KERNEL, true, "GLES → CUDA P010");
+                if let Some(gpu) = machine.gpu_device() {
+                    match crate::p010_input::P010Input::create(
+                        context.clone(),
+                        textures.clone(),
+                        pool,
+                    ) {
+                        Ok(provider) => machine.registry().add::<dyn ComputeProviding>(
+                            crate::p010_input::KERNEL,
+                            gpu,
+                            Arc::new(provider),
+                        )?,
+                        Err(error) => machine.note_backend(
+                            crate::p010_input::KERNEL,
+                            false,
+                            &error.to_string(),
+                        ),
+                    }
+                }
+            }
+            Err(error) => {
+                machine.note_backend(crate::p010_output::KERNEL, false, &error.to_string())
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !assets.enable_ai_flow
+        && let (Some((ctx, pool)), Some(cuda), Some(device)) =
+            (&gles, machine.cuda_pool(), machine.gpu_device())
+    {
+        use pano_recipe_traditional::gles_blend::native::{KERNEL, TextureFlow};
+        let (ctx, pool, cuda) = (ctx.clone(), pool.clone(), cuda.context().clone());
+        let factory = move || {
+            TextureFlow::create(ctx.clone(), pool.clone(), cuda.clone())
+                .ok()
+                .map(|p| Arc::new(p) as Arc<dyn ComputeProviding>)
+        };
+        if factory().is_some() {
+            machine
+                .registry()
+                .add_per_session(KERNEL, device, factory)?;
+        }
+    }
     // 1. 登记基础主机 Kernel 计算提供者
     machine.registry().add::<dyn ComputeProviding>(
         K_STUDIO1211_HOST_KERNELS,
@@ -163,19 +226,59 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
             pano_recipe_studio1211::ai_compensation::SharedAiCompensationStatistics,
         > = None;
 
+        #[cfg(target_os = "linux")]
+        let compose_context = gles
+            .as_ref()
+            .filter(|_| ai_statistics.is_some())
+            .map(|(ctx, _)| ctx.clone());
+        #[cfg(target_os = "linux")]
+        if let (Some(stats), Some((context, pool)), Some(gpu)) =
+            (&ai_statistics, &gles, machine.gpu_device())
+        {
+            use pano_recipe_studio1211::ai_compute::{
+                AI_TEXTURE_COMPOSE_KERNEL, Studio1211AiCompute,
+            };
+            let (context, pool, stats, access) = (
+                context.clone(),
+                pool.clone(),
+                stats.clone(),
+                host_access.clone(),
+            );
+            let factory = move || {
+                Studio1211AiCompute::new(
+                    access.clone(),
+                    domains::HOST,
+                    false,
+                    Some(stats.clone()),
+                    None,
+                )
+                .with_texture_composition(&context, pool.clone())
+                .ok()
+                .map(|p| Arc::new(p) as Arc<dyn ComputeProviding>)
+            };
+            if factory().is_some() {
+                machine
+                    .registry()
+                    .add_per_session(AI_TEXTURE_COMPOSE_KERNEL, gpu, factory)?;
+            }
+        }
         let acc_ai = host_access.clone();
         machine
             .registry()
             .add_per_session(K_STUDIO1211_HOST_AI, host_device, move || {
-                Some(Arc::new(
-                    pano_recipe_studio1211::ai_compute::Studio1211AiCompute::new(
-                        acc_ai.clone(),
-                        domains::HOST,
-                        false,
-                        ai_statistics.clone(),
-                        None,
-                    ),
-                ) as Arc<dyn ComputeProviding>)
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                let mut provider = pano_recipe_studio1211::ai_compute::Studio1211AiCompute::new(
+                    acc_ai.clone(),
+                    domains::HOST,
+                    false,
+                    ai_statistics.clone(),
+                    None,
+                );
+                #[cfg(target_os = "linux")]
+                if let Some(context) = &compose_context {
+                    provider.enable_gles_composition(context);
+                }
+                Some(Arc::new(provider) as Arc<dyn ComputeProviding>)
             })?;
 
         machine.registry().add::<dyn InferenceProviding>(
@@ -296,6 +399,7 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
                     let context = Arc::clone(context);
                     let pool = Arc::clone(pool);
                     let dma_buf = machine.dma_buf_source().cloned();
+                    let host_input = assets.gpu_p010_input.then(|| host_access.clone());
                     let fisheye_size = assets.fisheye_size;
                     machine.registry().add_per_session(
                         K_STUDIO1211_GPU_KERNELS,
@@ -308,7 +412,12 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
                                 fisheye_size,
                             )
                             .ok()
-                            .map(|compute| Arc::new(compute) as Arc<dyn ComputeProviding>)
+                            .map(|mut compute| {
+                                if let Some(access) = &host_input {
+                                    compute = compute.with_host_input(access.clone());
+                                }
+                                Arc::new(compute) as Arc<dyn ComputeProviding>
+                            })
                         },
                     )?;
                     machine.note_backend(
@@ -369,25 +478,38 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
         if !assets.enable_ai_flow {
             machine.note_backend("recipe.inference", false, "普通 PISFlowAB 不使用模型");
         } else {
-            // GLES 上跑的是**产品模型本体**：同一张固定图、同一份权重（见
-            // `gles_inference` 的模块文档）。它收主机上的两条带、写主机上的两张流场，
-            // 所以注册在**主机设备**上——上下游那两步都在主机域，注册到 GPU 设备会凭空
-            // 多出四次全尺寸搬运。
             #[cfg(target_os = "linux")]
             let mut registered = false;
             #[cfg(target_os = "linux")]
-            if let Some((context, _)) = &gles {
+            if let Some((context, pool)) = &gles {
+                // Probe the native image format once before binding the factory to a device.
+                let native_device = context.lock().ok().and_then(|mut ctx| {
+                    if !ctx.device_info().vendor.contains("NVIDIA") {
+                        return None;
+                    }
+                    ctx.make_current().ok()?;
+                    pano_recipe_studio1211::gles_inference::texture_io_program(&mut ctx).ok()?;
+                    machine.gpu_device()
+                });
+                let pool = Arc::clone(pool);
                 let context = Arc::clone(context);
                 let access = host_access.clone();
                 match machine.registry().add_per_session(
                     K_STUDIO1211_GPU_MODEL,
-                    host_device,
+                    native_device.unwrap_or(host_device),
                     move || {
                         pano_recipe_studio1211::gles_inference::Studio1211GlesInference::create(
                             Arc::clone(&context),
                             Arc::clone(&access),
                             domains::HOST,
                         )
+                        .and_then(|model| {
+                            if native_device.is_some() {
+                                model.with_texture_io(pool.clone())
+                            } else {
+                                Ok(model)
+                            }
+                        })
                         .ok()
                         .map(|inference| Arc::new(inference) as Arc<dyn InferenceProviding>)
                     },

@@ -17,8 +17,8 @@ use pano_core::{Error, ErrorCode, Result, Status, domain};
 use crate::context::GlesContext;
 use crate::gl_api::check_gl_error;
 use crate::gl_types::{
-    GL_FALSE, GL_FRAMEBUFFER_BARRIER_BIT, GL_RGBA16F, GL_TEXTURE_2D, GL_TEXTURE_UPDATE_BARRIER_BIT,
-    GL_TEXTURE0, GL_WRITE_ONLY, GlBoolean, GlUint,
+    GL_FALSE, GL_FRAMEBUFFER_BARRIER_BIT, GL_RGBA16F, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT,
+    GL_TEXTURE_2D, GL_TEXTURE_UPDATE_BARRIER_BIT, GL_TEXTURE0, GL_WRITE_ONLY, GlBoolean, GlUint,
 };
 use crate::resource_cache::{GlesResourceCache, TextureDescriptor};
 use crate::transfer::{read_back_rgba16_float, upload_rgba16_float};
@@ -88,9 +88,12 @@ pub fn encode_global_rotation_into(
         output_height.div_ceil(8) as GlUint,
         1,
     );
-    // glReadPixels 自带同步；这里只需保证 imageStore 对后续 framebuffer 读取可见，不再
-    // 额外 glFinish。
-    api.memory_barrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT);
+    // 导出路径的 P010 着色器用 imageLoad 读全景，读回路径通过 framebuffer。
+    api.memory_barrier(
+        GL_SHADER_IMAGE_ACCESS_BARRIER_BIT
+            | GL_TEXTURE_UPDATE_BARRIER_BIT
+            | GL_FRAMEBUFFER_BARRIER_BIT,
+    );
     check_gl_error(&api, "全局旋转 compute dispatch")
 }
 

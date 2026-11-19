@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! 将 GLES 全景纹理量化至 NVENC 可注册的 CUDA P010 分配。
+use pano_contracts::{
+    BufferSurface, ChannelOrder, Completion, CompletionSource, ComputeProviding, ComputeRequest,
+    ImageSurface, ResourceLease, SampleType, WritableLease, bt709_limited_parameters,
+};
+use pano_core::{Error, ErrorCode, Result, domain};
+use pano_provider_gles::GlesResourcePool;
+use pano_provider_gles::context::TextureWorkerContext;
+use pano_provider_nvidia::{CudaModule, CudaResourcePool, texture_writer::GlTextureSurfaces};
+use pano_recipe_studio1211::{
+    gles_compute::SharedGlesContext, host_compute::P010EncodeKernelParameters,
+};
+use std::sync::{
+    Arc,
+    mpsc::{SyncSender, sync_channel},
+};
+
+/// GLES 全景纹理到连续 CUDA P010 两平面。
+pub const KERNEL: &str = "studio1211.gles_cuda_p010";
+pub use pano_provider_nvidia::CUDA_DOMAIN;
+pub(crate) struct P010Output {
+    jobs: Option<SyncSender<Conversion>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pool: Arc<CudaResourcePool>,
+    textures: Arc<GlesResourcePool>,
+}
+struct Conversion {
+    image: ImageSurface,
+    _output: ResourceLease,
+    done: Arc<CompletionSource>,
+    texture: u32,
+    pointer: u64,
+    pitch: u32,
+}
+impl Drop for Conversion {
+    fn drop(&mut self) {
+        use pano_contracts::{CompletionSignal, CompletionState};
+        if self.done.state() == CompletionState::Pending {
+            self.done.signal_failed(Error::new(
+                domain::PLATFORM,
+                ErrorCode::DeviceLost,
+                "P010 worker stopped before completion",
+            ));
+        }
+    }
+}
+impl Drop for P010Output {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+impl P010Output {
+    pub(crate) fn create(
+        context: SharedGlesContext,
+        textures: Arc<GlesResourcePool>,
+        pool: Arc<CudaResourcePool>,
+    ) -> Result<Self> {
+        let module = CudaModule::load(pool.context(), include_bytes!("p010_decode.ptx"))?;
+        let convert = module.function("p010_encode_surface")?;
+        let mut mapped = GlTextureSurfaces::new(pool.context())?;
+        // Reject mismatched graphics/CUDA devices during planning.
+        {
+            use pano_provider_gles::{GlesResourceCache, TextureDescriptor, gl_types::GL_RGBA16F};
+            let gl = context.lock().unwrap_or_else(|e| e.into_inner());
+            gl.make_current()?;
+            let mut scratch = GlesResourceCache::new(gl.loaded_api()?);
+            let probe = scratch.texture(
+                "probe",
+                &TextureDescriptor {
+                    width: 2,
+                    height: 2,
+                    internal_format: GL_RGBA16F,
+                    linear_filter: true,
+                },
+            )?;
+            let mut registration = GlTextureSurfaces::new(pool.context())?;
+            // SAFETY: scratch owns the texture until after registration drops.
+            unsafe {
+                registration.with_mapped([probe.object], |_, _| Ok(()))?;
+            }
+        }
+        let mut worker_gl = TextureWorkerContext::new(&context)?;
+        let (jobs, work) = sync_channel::<Conversion>(1);
+        let worker = std::thread::Builder::new()
+            .name("pano-p010-output".into())
+            .spawn(move || {
+                let _module = module;
+                for job in work {
+                    let result = job.image.ready().wait().and_then(|()| {
+                        worker_gl.with_current(|| {
+                            let d = job.image.descriptor();
+                            let (mut width, mut height) = (d.width, d.height);
+                            let (mut dst, mut pitch) = (job.pointer, job.pitch);
+                            let mut matrix = *bt709_limited_parameters();
+                            // SAFETY: both leases and the registered storage remain live through the stream drain.
+                            unsafe {
+                                mapped.with_mapped([job.texture], |[mut surface], stream| {
+                                    let mut args = [
+                                        (&raw mut surface).cast(),
+                                        (&raw mut dst).cast(),
+                                        (&raw mut pitch).cast(),
+                                        (&raw mut width).cast(),
+                                        (&raw mut height).cast(),
+                                        (&raw mut matrix).cast(),
+                                    ];
+                                    convert.launch_on(
+                                        stream,
+                                        [width.div_ceil(32), height.div_ceil(16), 1],
+                                        [16, 8, 1],
+                                        0,
+                                        &mut args,
+                                    )
+                                })
+                            }
+                        })
+                    });
+                    match result {
+                        Ok(()) => job.done.signal_ready(),
+                        Err(error) => job.done.signal_failed(error),
+                    }
+                }
+            })
+            .map_err(|e| Error::new(domain::PLATFORM, ErrorCode::InternalError, e.to_string()))?;
+        Ok(Self {
+            jobs: Some(jobs),
+            worker: Some(worker),
+            pool,
+            textures,
+        })
+    }
+}
+impl ComputeProviding for P010Output {
+    fn supports(&self, r: &ComputeRequest) -> bool {
+        r.kernel == KERNEL
+            && r.image_input_count == 1
+            && r.buffer_input_count == 0
+            && r.output_count == 1
+            && r.parameter_bytes == P010EncodeKernelParameters::BYTES
+            && r.output.sample == SampleType::Unorm16
+            && r.output.channels == ChannelOrder::Yuv420SemiPlanar
+            && r.output.bits_per_sample == 10
+            && r.output.valid()
+            && r.output.width % 2 == 0
+            && r.output.height % 2 == 0
+    }
+    fn submit(
+        &self,
+        r: &ComputeRequest,
+        images: &[ImageSurface],
+        buffers: &[BufferSurface],
+        params: &[u8],
+        outputs: &mut [WritableLease],
+    ) -> Result<Vec<ResourceLease>> {
+        let invalid = || {
+            Error::new(
+                domain::PLATFORM,
+                ErrorCode::InvalidArgument,
+                "GLES/CUDA P010 输入或平面布局不匹配",
+            )
+        };
+        let ([image], [out], Some(size)) = (
+            images,
+            outputs,
+            P010EncodeKernelParameters::from_bytes(params),
+        ) else {
+            return Err(invalid());
+        };
+        let src = image.descriptor();
+        if !self.supports(r)
+            || !buffers.is_empty()
+            || image.domain() != pano_provider_gles::GLES_DOMAIN
+            || src.channels != ChannelOrder::Rgba
+            || src.sample != SampleType::Float16
+            || (src.width, src.height) != (size.width, size.height)
+            || (size.width, size.height) != (r.output.width, r.output.height)
+        {
+            return Err(invalid());
+        }
+        let planes = self.pool.planes_for(out.descriptor())?;
+        let y = planes.luma;
+        let uv = planes.chroma;
+        if y.height != size.height
+            || uv.height != size.height / 2
+            || y.row_stride != uv.row_stride
+            || y.row_stride < size.width as usize * 2
+            || y.row_stride % 4 != 0
+            || uv.pointer != y.pointer + y.bytes as u64
+        {
+            return Err(invalid());
+        }
+        let texture = self.textures.texture_for(image.lease().descriptor())?;
+        let pitch = u32::try_from(y.row_stride / 4).map_err(|_| invalid())?;
+        let done = Arc::new(CompletionSource::new());
+        let result = std::mem::take(out).publish(Completion::new(done.clone()))?;
+        let job = Conversion {
+            image: image.clone(),
+            _output: result.clone(),
+            done: done.clone(),
+            texture,
+            pointer: y.pointer,
+            pitch,
+        };
+        if self.jobs.as_ref().ok_or_else(invalid)?.send(job).is_err() {
+            let error = Error::new(
+                domain::PLATFORM,
+                ErrorCode::DeviceLost,
+                "P010 conversion worker stopped",
+            );
+            done.signal_failed(error.clone());
+            return Err(error);
+        }
+        Ok(vec![result])
+    }
+}

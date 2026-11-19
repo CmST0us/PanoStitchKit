@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-import { Button, Slider, ScrollView } from "std-widgets.slint";
+import { Button, Slider, SpinBox, ScrollView } from "std-widgets.slint";
 import { Card, SectionHeader, PrimaryButton, SecondaryButton, TabButton, SwitchItem, MetaRow } from "components.slint";
 
 export struct MetadataInfo {
@@ -26,7 +26,7 @@ export struct ExportProgress {
 export component AppWindow inherits Window {
     title: "PanoStitchKit - 全景视频拼接工作台";
     min_width: 1200px;
-    min_height: 800px;
+    min_height: 640px;
     preferred_width: 1380px;
     preferred_height: 890px;
     background: #0f1015;
@@ -51,6 +51,8 @@ export component AppWindow inherits Window {
 
     in-out property <int> selected_recipe_index: 0; // 锁定 0: DJI Studio 1.2.11 官方复刻管线
     in-out property <bool> opt_high_precision: true; // 官方拼接模式：true: 高精度拼接 (High-Precision), false: 光流拼接 (Optical Flow)
+    in-out property <bool> opt_ai_flow: false;
+    in-out property <string> preview_error;
     in-out property <bool> opt_horizon_correct: true; // 地平线校准 (isUseHorizonCorrect)
     in-out property <bool> opt_stabilize: true; // 画面增稳 (isUseStabilize)
     in-out property <bool> opt_achromatization: true; // 消色差 / 颜色补偿 (isAchromatization)
@@ -87,6 +89,7 @@ export component AppWindow inherits Window {
 
     // 事件回调
     callback browse_input_file();
+    callback open_source(string);
     callback browse_output_file();
     callback browse_resource_dir();
     callback request_render_preview(int, float, int); // frame_index, yaw, mode
@@ -240,15 +243,27 @@ export component AppWindow inherits Window {
             horizontal-stretch: 1;
 
             // ---------------- 左侧参数面板 ----------------
-            Card {
+            sidebar := Card {
                 width: 380px;
+                horizontal-stretch: 0;
                 background: #14151d;
                 border-color: #212433;
                 clip: true;
 
-                ScrollView {
-                    VerticalLayout {
+                sidebar-scroll := ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-scrollbar-policy: always-off;
+                    vertical-scrollbar-policy: as-needed;
+                    content-width: self.visible-width;
+                    content-height: sidebar-content.preferred-height;
+
+                    sidebar-content := VerticalLayout {
+                        width: sidebar-scroll.visible-width;
+                        height: self.preferred-height;
+                        alignment: start;
                         padding: 12px;
+                        padding-right: 18px;
                         spacing: 12px;
 
                         // 1. 素材硬件与传感器信息
@@ -391,21 +406,33 @@ export component AppWindow inherits Window {
                                     spacing: 6px;
 
                                     SecondaryButton {
-                                        text: "光流拼接 (Optical Flow)";
-                                        active: !root.opt_high_precision;
+                                        text: "普通光流";
+                                        active: !root.opt_high_precision && !root.opt_ai_flow;
                                         horizontal-stretch: 1;
                                         clicked => {
                                             root.opt_high_precision = false;
+                                            root.opt_ai_flow = false;
                                             root.update_pipeline_options();
                                         }
                                     }
 
                                     SecondaryButton {
-                                        text: "高精度拼接 (High-Precision)";
+                                        text: "AI 光流";
+                                        active: root.opt_ai_flow;
+                                        horizontal-stretch: 1;
+                                        clicked => {
+                                            root.opt_high_precision = false;
+                                            root.opt_ai_flow = true;
+                                            root.update_pipeline_options();
+                                        }
+                                    }
+                                    SecondaryButton {
+                                        text: "高精度拼接";
                                         active: root.opt_high_precision;
                                         horizontal-stretch: 1;
                                         clicked => {
                                             root.opt_high_precision = true;
+                                            root.opt_ai_flow = false;
                                             root.update_pipeline_options();
                                         }
                                     }
@@ -426,13 +453,13 @@ export component AppWindow inherits Window {
                                     spacing: 4px;
 
                                     Text {
-                                        text: root.opt_high_precision ? "Core ML 深度模型端到端直接生成拼接带" : "几何投影 + PISFlow 动态寻缝与羽化融合";
+                                        text: root.opt_high_precision ? "高精度模型生成拼接带" : (root.opt_ai_flow ? "AI 光流拼接" : "普通光流动态寻缝与羽化融合");
                                         color: root.opt_high_precision ? #c084fc : #60a5fa;
                                         font-size: 11px;
                                         font-weight: 600;
                                     }
                                     Text {
-                                        text: root.opt_high_precision ? "调用 DualStitcher PISFlowHp 调度 Core ML 模型在重叠缝隙直接推理融合带，近景视差无伪影" : "调用 DualStitcher PISFlowAB 传统光流 + DP Seam 动态寻缝，性能极快，适合大纵深常规场景";
+                                        text: root.opt_high_precision ? "使用 PISFlowHp 原模型、时序光流和逐路颜色补偿。" : (root.opt_ai_flow ? "使用 PISFlowAi 的光流与接缝合成。" : "使用 PISFlowAB 传统光流与动态接缝。");
                                         color: #94a3b8;
                                         font-size: 10px;
                                         wrap: word-wrap;
@@ -517,13 +544,13 @@ export component AppWindow inherits Window {
                                                 text: "8K 全景 (7680×3840)";
                                                 active: root.output_resolution_index == 0;
                                                 horizontal-stretch: 1;
-                                                clicked => { root.output_resolution_index = 0; }
+                                                clicked => { root.output_resolution_index = 0; root.update_pipeline_options(); }
                                             }
                                             SecondaryButton {
                                                 text: "4K 全景 (3840×1920)";
                                                 active: root.output_resolution_index == 1;
                                                 horizontal-stretch: 1;
-                                                clicked => { root.output_resolution_index = 1; }
+                                                clicked => { root.output_resolution_index = 1; root.update_pipeline_options(); }
                                             }
                                         }
                                     }
@@ -547,6 +574,11 @@ export component AppWindow inherits Window {
 
                                     Rectangle { height: 1px; background: #181b26; }
 
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: "导出帧数（0 为整片）"; color: #94a3b8; font-size: 11px; vertical-alignment: center; }
+                                        SpinBox { minimum: 0; maximum: 2147483647; value <=> root.max_frames; }
+                                    }
                                     SwitchItem {
                                         title: "覆盖已存在的同名文件";
                                         checked: root.opt_overwrite;
@@ -616,6 +648,14 @@ export component AppWindow inherits Window {
                                 padding: 2px;
                                 spacing: 2px;
 
+                                TabButton {
+                                    text: "成片预览";
+                                    active: root.preview_mode == 5;
+                                    clicked => {
+                                        root.preview_mode = 5;
+                                        root.request_render_preview(root.preview_frame_index, 0, 5);
+                                    }
+                                }
                                 TabButton {
                                     text: "全景播放器";
                                     active: root.preview_mode == 3;
@@ -719,6 +759,7 @@ export component AppWindow inherits Window {
                         // 拖动改视角：水平拖=yaw（环顾），垂直拖=pitch（俯仰），抓取球面手感。
                         // 透视播放器模式灵敏度=FOV/视口宽（1:1 抓取、随缩放自适应）；滚轮缩放 FOV。
                         viewport_drag := TouchArea {
+                            enabled: root.preview_mode != 5;
                             width: 100%;
                             height: 100%;
                             mouse-cursor: grab;
@@ -839,7 +880,7 @@ export component AppWindow inherits Window {
                                 if root.is_playing: Rectangle { width: 1px; height: 12px; background: #262c3d; }
 
                                 Text {
-                                    text: root.preview_mode == 4 ? "UNDISTORT (RECTILINEAR)" : (root.preview_mode == 3 ? (root.player_undistort ? "PERSPECTIVE PLAYER" : "FISHEYE (DISTORTED)") : (root.preview_mode == 0 ? "EQUIRECTANGULAR (360°)" : (root.preview_mode == 1 ? "DUAL FISHEYE (RAW)" : "SEAM BLEND")));
+                                    text: root.preview_mode == 5 ? "成片预览" : root.preview_mode == 4 ? "UNDISTORT (RECTILINEAR)" : (root.preview_mode == 3 ? (root.player_undistort ? "PERSPECTIVE PLAYER" : "FISHEYE (DISTORTED)") : (root.preview_mode == 0 ? "EQUIRECTANGULAR (360°)" : (root.preview_mode == 1 ? "DUAL FISHEYE (RAW)" : "SEAM BLEND")));
                                     color: #94a3b8;
                                     font-size: 10px;
                                     font-weight: 700;
@@ -850,7 +891,7 @@ export component AppWindow inherits Window {
                                 Rectangle { width: 1px; height: 12px; background: #262c3d; }
 
                                 Text {
-                                    text: root.opt_high_precision ? "HIGH-PRECISION (CORE ML)" : "OPTICAL FLOW (PISFLOW)";
+                                    text: root.opt_high_precision ? "HIGH-PRECISION" : (root.opt_ai_flow ? "AI FLOW" : "OPTICAL FLOW");
                                     color: root.opt_high_precision ? #c084fc : #60a5fa;
                                     font-size: 10px;
                                     font-weight: 700;
@@ -931,12 +972,13 @@ export component AppWindow inherits Window {
                         }
 
                         // 渲染中遮罩
-                        if root.is_preview_loading: Rectangle {
+                        if root.is_preview_loading || (root.preview_mode == 5 && root.preview_error != ""): Rectangle {
                             background: #08080baa;
                             HorizontalLayout {
                                 alignment: center;
                                 Text {
-                                    text: "正在解算全景检视帧...";
+                                    text: root.preview_error != "" ? root.preview_error : "正在解算全景检视帧...";
+                                    wrap: word-wrap;
                                     color: #ffffff;
                                     font-size: 14px;
                                     font-weight: 600;

@@ -57,6 +57,38 @@ cargo run --release -p pano-workbench
 GUI 的导出按钮在探测到 NVENC 时走 `pano-export --ai-flow --seam-width 960` 硬件路径
 （NVDEC 解码 + NVENC Main10 编码）；预览/播放器的双目解码在 NVIDIA 上走 NVDEC。
 
+在 NVIDIA 上导出普通和 AI Main10 视频时，执行计划中的 `nvidia.nvdec.decode` 可直接交出 CUDA P010 面，`studio1211.cuda_p010_to_gles` 将双眼转换为 RGBA16F 纹理。输出端由 `studio1211.gles_cuda_p010` 将全景转为 NVENC 所需的 CUDA P010。普通模式在 GPU 上准备光流小图、变形并校正曝光，再把纹理交给多频段融合。AI 模式在 GPU 上复用变形纹理做统计和补偿融合。普通光流求解、AI 动态接缝和时序处理仍能从本机 CPU 指令集优化中受益。
+
+```sh
+RUSTFLAGS='-C target-cpu=native' cargo build --release -p pano-cli -p pano-workbench
+./target/release/pano-workbench
+```
+
+该产物面向构建机器的 CPU；分发到其他 CPU 时使用普通 release 构建。
+后续通过 Cargo 重建时需保留同样的 `RUSTFLAGS`，否则会恢复通用指令集构建。
+性能测量应使用 release，并通过 `PANO_PROFILE=1` 查看各 stage 的实际耗时。
+CUDA MIL 的逐算子计时会同步 GPU，因此最终吞吐量需在关闭该环境变量后测量。
+
+P010 → RGBA16Float 的主机转换会在运行时检测 AVX2、FMA、F16C，满足条件时一次处理
+8 个像素；其他 CPU 与行尾不足 8 像素的部分继续使用标量实现。此优化在通用 release
+构建中也生效，保持原来的 BT.709 矩阵、clamp 和 binary16 舍入规则。
+
+离屏预览基准（固定一帧素材、1280×640、预热后改变视角重绘 12 次，包含像素 hash）：
+
+```sh
+RUSTFLAGS='-C target-cpu=native' cargo run --release -p pano-workbench \
+  --example preview_bench -- /path/to/input.OSV
+```
+
+该基准单独输出预览准备时间与各模式的平均重绘时间，不包含视频解码和 GUI 呈现时间，
+不能直接当作播放帧率。
+
+NVIDIA GPU 回归测试（需要实际驱动与 GPU，默认测试会跳过）：
+
+```sh
+cargo test -p pano-provider-nvidia --test mil_graph -- --ignored
+```
+
 ## 2. 预设
 
 | 预设 | 平台 | 产物 |

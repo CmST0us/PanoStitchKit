@@ -72,12 +72,12 @@ fn generate() -> Result<(), String> {
         .allowlist_function("avformat_alloc_output_context2|avformat_free_context")
         .allowlist_function("avformat_new_stream|avformat_write_header|av_write_trailer")
         .allowlist_function("av_write_frame|av_interleaved_write_frame")
-        .allowlist_function("avio_open|avio_closep")
+        .allowlist_function("avio_open|avio_closep|avio_alloc_context|avio_context_free|avio_flush")
         // AVPacket。
         .allowlist_function("av_packet_alloc|av_packet_free|av_packet_unref")
         .allowlist_function("av_new_packet|av_packet_new_side_data")
         // libavutil。
-        .allowlist_function("av_strerror|av_mallocz|av_channel_layout_default")
+        .allowlist_function("av_strerror|av_mallocz|av_free|av_channel_layout_default")
         .allowlist_type("AVFormatContext|AVStream|AVCodecParameters|AVPacket")
         .allowlist_type("AVPacketSideData|AVPacketSideDataType|AVRational|AVChannelLayout")
         .allowlist_type("AVCodecID|AVMediaType|AVPixelFormat|AVFieldOrder|AVChromaLocation")
@@ -87,6 +87,7 @@ fn generate() -> Result<(), String> {
         .allowlist_var("AV_PKT_FLAG_KEY|AV_PKT_FLAG_CORRUPT|AV_PKT_FLAG_DISCARD")
         .allowlist_var("AV_PROFILE_HEVC_MAIN|AV_PROFILE_HEVC_MAIN_10|AV_PROFILE_AAC_LOW")
         .allowlist_var("LIBAVFORMAT_VERSION_MAJOR|LIBAVCODEC_VERSION_MAJOR|LIBAVUTIL_VERSION_MAJOR")
+        .allowlist_var("AVSEEK_SIZE|AVSEEK_FORCE|AVFMT_FLAG_CUSTOM_IO")
         .allowlist_var("PANO_AVERROR_EOF|PANO_AV_NOPTS_VALUE")
         .generate()
         .map_err(|error| format!("bindgen 无法解析 wrapper.h：{error}"))?;

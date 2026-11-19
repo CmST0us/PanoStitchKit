@@ -13,10 +13,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use pano_contracts::{
-    CameraRig, CaptureDescriptor, DeviceResourceServices, EncodedSample, ImageDescriptor,
-    ImageSurface, InferenceProviding, ReceiveOutcome, ResourceDomainId, ResourceInterop,
-    SubmitOutcome, TimedPicture, VideoDecoderFactory, VideoDecoderRequest, VideoDecoding,
-    VideoEncoderFactory, VideoEncoderRequest, VideoEncoding, capabilities,
+    CameraRig, CaptureDescriptor, ComputeProviding, DeviceResourceServices, EncodedSample,
+    ImageDescriptor, ImageSurface, InferenceProviding, ReceiveOutcome, ResourceDomainId,
+    ResourceInterop, SubmitOutcome, TimedPicture, VideoDecoderFactory, VideoDecoderRequest,
+    VideoDecoding, VideoEncoderFactory, VideoEncoderRequest, VideoEncoding, capabilities,
 };
 use pano_core::profile::{Timeline, TimelineScope};
 use pano_core::{
@@ -405,7 +405,7 @@ impl PipelineShared {
         let mut state = lock(&self.state);
         Timeline::event("frame.ready", pts, self.source(), 0, 'I');
         let mut room = TimelineScope::new("queue.wait_room", pts, self.source());
-        while !(state.stopped || state.frames.len() < self.frame_limit) {
+        while !state.stopped && state.frames.len() >= self.frame_limit {
             state = self.wait(state);
         }
         room.finish();
@@ -733,6 +733,17 @@ impl PanoramaSession {
     /// 时机不对返回 [`ErrorCode::InvalidArgument`]；计划的前缀或推理不支持隔离预备时
     /// 返回 [`ErrorCode::Unsupported`]。
     pub fn enable_inference_prefetch(&mut self) -> Status {
+        self.enable_prefetch(None).map(|_| ())
+    }
+
+    /// Overlap frame-local GPU preparation of the first compute stage with rendering.
+    /// # Errors
+    /// Returns false for plans without this boundary. Setup and registry errors propagate.
+    pub fn enable_compute_prefetch(&mut self, provider: &str) -> Result<bool> {
+        self.enable_prefetch(Some(provider))
+    }
+
+    fn enable_prefetch(&mut self, compute: Option<&str>) -> Result<bool> {
         let no_decoders = lock(&self.decode).decoders.is_empty();
         if self.pipeline.is_some()
             || self.prefetch_enabled
@@ -750,6 +761,23 @@ impl PanoramaSession {
         for (index, stage) in self.plan.stages().iter().enumerate() {
             if stage.capability == capabilities::VIDEO_DECODING {
                 continue;
+            }
+            if let Some(name) = compute {
+                let Some(probe) = &stage.compute_probe else {
+                    return Ok(false);
+                };
+                if stage.capability != capabilities::COMPUTE_PROVIDING
+                    || stage.provider != name
+                    || !self
+                        .registry
+                        .acquire_named::<dyn ComputeProviding>(name)?
+                        .supports_preparation(probe)
+                {
+                    return Ok(false);
+                }
+                self.prefetch = Some((self.executor.with_registry(self.registry.clone()), index));
+                self.prefetch_enabled = true;
+                return Ok(true);
             }
             if stage.capability == capabilities::INFERENCE_PROVIDING {
                 let provider = self
@@ -769,7 +797,7 @@ impl PanoramaSession {
                 let registry = Arc::new(self.registry.isolate(&isolate)?);
                 self.prefetch = Some((self.executor.with_registry(registry), index));
                 self.prefetch_enabled = true;
-                return Ok(());
+                return Ok(true);
             }
             if stage.capability != capabilities::COMPUTE_PROVIDING {
                 return Err(Error::new(
@@ -782,11 +810,20 @@ impl PanoramaSession {
                 isolate.push(stage.provider.clone());
             }
         }
+        if compute.is_some() {
+            return Ok(false);
+        }
         Err(Error::new(
             domain::KIT,
             ErrorCode::Unsupported,
             "No preparable inference stage",
         ))
+    }
+
+    /// Whether the decode worker prepares frame-local work ahead of rendering.
+    #[must_use]
+    pub fn frame_preparation_enabled(&self) -> bool {
+        self.prefetch_enabled && self.pipeline.is_some()
     }
 
     /// 在开好编解码器、绑定 stage 后启用解码流水线。
@@ -827,7 +864,11 @@ impl PanoramaSession {
         let shared = Arc::new(PipelineShared {
             state: Mutex::new(PipelineState::default()),
             changed: Condvar::new(),
-            frame_limit: if prefetch.is_some() {
+            frame_limit: if prefetch.as_ref().is_some_and(|(_, index)| {
+                self.plan.stages()[*index].capability == capabilities::COMPUTE_PROVIDING
+            }) {
+                1
+            } else if prefetch.is_some() {
                 PREFETCH_FRAMES
             } else {
                 MAX_FRAMES

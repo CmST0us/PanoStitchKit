@@ -201,7 +201,7 @@ extern "C" __global__ void stack_copy_##suffix(const void* in, void* out, i64 in
 } \
 extern "C" __global__ void conv2d_##suffix(const void* x, const void* w, const void* bias, void* out, \
     int N, int C, int Hh, int W, int OC, int KH, int KW, int sy, int sx, int dy, int dx, \
-    int pl, int pt, int groups, int OH, int OW) { \
+    int pl, int pt, int groups, int OH, int OW, int activation) { \
     typedef typename Ty<H>::T T; \
     const T* X=(const T*)x; const T* Wt=(const T*)w; const T* B=(const T*)bias; T* O=(T*)out; \
     i64 i=(i64)blockIdx.x*blockDim.x+threadIdx.x; \
@@ -227,6 +227,41 @@ extern "C" __global__ void conv2d_##suffix(const void* x, const void* w, const v
             } \
         } \
     } \
+    if(activation==1) acc=fmaxf(acc,0.0f); \
+    else if(activation==2) acc=fminf(fmaxf(acc,0.0f),6.0f); \
+    st(O,i,acc); \
+} \
+extern "C" __global__ void conv2d_3x3_##suffix(const void* x, const void* w, const void* bias, void* out, \
+    int N, int C, int Hh, int W, int OC, int unused_KH, int unused_KW, int sy, int sx, int dy, int dx, \
+    int pl, int pt, int groups, int OH, int OW, int activation) { \
+    constexpr int KH=3, KW=3; \
+    typedef typename Ty<H>::T T; \
+    const T* X=(const T*)x; const T* Wt=(const T*)w; const T* B=(const T*)bias; T* O=(T*)out; \
+    i64 i=(i64)blockIdx.x*blockDim.x+threadIdx.x; \
+    i64 total=(i64)N*OC*OH*OW; \
+    if(i>=total) return; \
+    int ow=i%OW; i64 r=i/OW; \
+    int oh=r%OH; r/=OH; \
+    int oc=r%OC; int n=r/OC; \
+    int g=oc/(OC/groups); \
+    int icg=C/groups; \
+    float acc = B ? ld(B,oc) : 0.0f; \
+    int ih0=oh*sy-pt, iw0=ow*sx-pl; \
+    for(int ic=0;ic<icg;++ic){ \
+        const T* xp = X + (((i64)n*C + g*icg+ic)*Hh)*W; \
+        const T* wp = Wt + ((i64)oc*icg+ic)*KH*KW; \
+        for(int ky=0;ky<KH;++ky){ \
+            int ih=ih0+ky*dy; \
+            if(ih<0||ih>=Hh) continue; \
+            for(int kx=0;kx<KW;++kx){ \
+                int iw=iw0+kx*dx; \
+                if(iw<0||iw>=W) continue; \
+                acc += ld(xp,(i64)ih*W+iw)*ld(wp,ky*KW+kx); \
+            } \
+        } \
+    } \
+    if(activation==1) acc=fmaxf(acc,0.0f); \
+    else if(activation==2) acc=fminf(fmaxf(acc,0.0f),6.0f); \
     st(O,i,acc); \
 } \
 extern "C" __global__ void pool2d_##suffix(const void* x, void* out, \
@@ -504,3 +539,370 @@ extern "C" __global__ void logical_not_u8(const unsigned char* in, unsigned char
     if(i>=total) return;
     out[i]=in[i]?0:1;
 }
+
+// A block computes 64 x 64 outputs. Each lane owns 4 x 4 independent FP32
+// accumulators. K is traversed in the same order as the scalar MIL operators.
+template <bool TransposeA, bool TransposeB>
+__device__ void gemm_tile(const __half *A, const __half *B, const __half *bias, __half *out, int M,
+                          int N, int K, int batch_a, int batch_b, int bias_rows) {
+    __shared__ float tile_a[16][65], tile_b[16][65];
+    int lane = threadIdx.x, m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
+    A += (i64)blockIdx.z * batch_a;
+    B += (i64)blockIdx.z * batch_b;
+    out += (i64)blockIdx.z * M * N;
+    int row = lane / 16, col = lane % 16;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int b = bias_rows ? m0 + row + i * 16 : n0 + col + j * 16;
+            acc[i][j] = (bias && b < (bias_rows ? M : N)) ? ld(bias, b) : 0.f;
+        }
+    }
+    for (int kb = 0; kb < K; kb += 16) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            int t = lane + l * 256, r = t / 16, k = t % 16;
+            if (TransposeA) {
+                int s = t / 64, c = t % 64;
+                tile_a[s][c] = (kb + s < K && m0 + c < M) ? ld(A, (i64)(kb+s)*M+m0+c) : 0.f;
+            } else {
+                tile_a[k][r] = (m0 + r < M && kb + k < K) ? ld(A, (i64)(m0 + r)*K+kb+k) : 0.f;
+            }
+            if (TransposeB)
+                tile_b[k][r] = (n0 + r < N && kb + k < K) ? ld(B, (i64)(n0 + r) * K + kb + k) : 0.f;
+            else {
+                int s = t / 64, c = t % 64;
+                tile_b[s][c] = (kb + s < K && n0 + c < N) ? ld(B, (i64)(kb + s) * N + n0 + c) : 0.f;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            float av[4], bv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                av[i] = tile_a[k][row + i * 16];
+                bv[i] = tile_b[k][col + i * 16];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (m0 + row + i * 16 < M && n0 + col + j * 16 < N)
+                st(out, (i64)(m0 + row + i * 16) * N + n0 + col + j * 16, acc[i][j]);
+    }
+}
+#define GEMM_ENTRY(name, ta, tb)                                                                    \
+    extern "C" __global__ void name(const __half *a, const __half *b, const __half *bias,          \
+                                    __half *out, int m, int n, int k, int sa, int sb,              \
+                                    int bias_rows) {                                               \
+        gemm_tile<ta,tb>(a, b, bias, out, m, n, k, sa, sb, bias_rows);                             \
+    }
+GEMM_ENTRY(gemm_nn, false, false)
+GEMM_ENTRY(gemm_nt, false, true)
+GEMM_ENTRY(gemm_tn, true, false)
+
+// NCHW -> K x spatial. The innermost three axes of K retain IC, KY, KX order.
+extern "C" __global__ void mil_im2col(const __half *src, __half *out, int C, int H, int W, int OH,
+                                      int OW, int KH, int KW, int sy, int sx, int dy, int dx,
+                                      int pl, int pt) {
+    int xy = blockIdx.x * blockDim.x + threadIdx.x;
+    if (xy >= OH * OW)
+        return;
+    int k = blockIdx.y, b = blockIdx.z;
+    int x = (xy % OW) * sx - pl + (k % KW) * dx, y = (xy / OW) * sy - pt + (k / KW % KH) * dy;
+    out[((i64)b * C * KH * KW + k) * OH * OW + xy] =
+        (x >= 0 && x < W && y >= 0 && y < H) ? src[(((i64)b * C + k / (KH * KW)) * H + y) * W + x]
+                                             : __float2half(0.f);
+}
+
+// Neighboring lanes load consecutive elements. Each row's sums still follow
+// ascending channel order, including the original FP32 fused variance update.
+extern "C" __global__ void norm_rows_h(const __half *x, const __half *gamma, const __half *beta,
+                                       __half *out, i64 rows, int D, float eps) {
+    extern __shared__ float values[];
+    int lane = threadIdx.x, eye = lane / 32;
+    int r = blockIdx.x * 4 + eye;
+    if (r >= rows)
+        return;
+    float *v = values + eye * D;
+    for (int i = lane % 32; i < D; i += 32)
+        v[i] = __half2float(x[(i64)r * D + i]);
+    __syncwarp();
+    float mean = 0.f, inv = 0.f;
+    if ((lane % 32) == 0) {
+        for (int i = 0; i < D; i++)
+            mean += v[i];
+        mean /= D;
+        float variance = 0.f;
+        for (int i = 0; i < D; i++) {
+            float t = v[i] - mean;
+            variance = fmaf(t, t, variance);
+        }
+        inv = rsqrtf(variance / D + eps);
+    }
+    mean = __shfl_sync(0xffffffff, mean, 0);
+    inv = __shfl_sync(0xffffffff, inv, 0);
+    for (int i = lane % 32; i < D; i += 32)
+        out[(i64)r * D + i] =
+            __float2half((v[i] - mean) * inv * __half2float(gamma[i]) + __half2float(beta[i]));
+}
+extern "C" __global__ void softmax_rows_h(const __half *x, __half *out, i64 rows, int D,
+                                          i64 inner) {
+    extern __shared__ float values[];
+    int lane = threadIdx.x % 32, r = blockIdx.x * 4 + threadIdx.x / 32;
+    if (r >= rows)
+        return;
+    float *v = values + (threadIdx.x / 32) * D;
+    float maximum = -PANO_INF;
+    for (int i = lane; i < D; i += 32) {
+        float a = __half2float(x[(i64)r * D + i]);
+        v[i] = a;
+        maximum = fmaxf(maximum, a);
+    }
+    for (int s = 16; s; s /= 2)
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, s));
+    for (int i = lane; i < D; i += 32)
+        v[i] = expf(v[i] - maximum);
+    __syncwarp();
+    float inv = 0.f;
+    if (!lane) {
+        for (int i = 0; i < D; i++)
+            inv += v[i];
+        inv = 1.f / inv;
+    }
+    inv = __shfl_sync(0xffffffff, inv, 0);
+    for (int i = lane; i < D; i += 32)
+        out[(i64)r * D + i] = __float2half(v[i] * inv);
+}
+#define FLAT_BINARY(T, name)                                                                       \
+    extern "C" __global__ void name(const T *a, const T *b, T *out, int ia, int ib, int op,        \
+                                    int total) {                                                   \
+        int i = blockIdx.x * blockDim.x + threadIdx.x;                                             \
+        if (i >= total)                                                                            \
+            return;                                                                                \
+        float x = ld(a, ia * i), y = ld(b, ib * i);                                                \
+        st(out, i, op == 0 ? x * y : op == 1 ? x + y : op == 2 ? x - y : x / y);                   \
+    }
+FLAT_BINARY(__half, flat_binary_h)
+FLAT_BINARY(float, flat_binary_f)
+extern "C" __global__ void columns_3x3_h(const __half *src, __half *out, int C, int H, int W,
+                                         int OH, int OW, int KH, int KW, int sy, int sx, int dy,
+                                         int dx, int pl, int pt) {
+    int xy = blockIdx.x * blockDim.x + threadIdx.x;
+    if (xy >= OH * OW)
+        return;
+    int b = blockIdx.z, c = blockIdx.y, x = (xy % OW) * sx - pl, y = xy / OW * sy - pt;
+    src += ((i64)b * C + c) * H * W;
+    out += ((i64)b * C + c) * 9 * OH * OW + xy;
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+#pragma unroll
+        for (int i = 0; i < 3; i++) {
+            int xn = x + i * dx, yn = y + j * dy;
+            out[(j * 3 + i) * OH * OW] =
+                (xn >= 0 && xn < W && yn >= 0 && yn < H) ? src[yn * W + xn] : __float2half(0.f);
+        }
+    }
+}
+
+// Adjacent outputs share two of their three horizontal taps. Store the padded
+// input window once, and vector-load the three taps of each filter row together.
+extern "C" __global__ void pack_windows_3x3(const __half *src, float4 *out, int channels,
+                                            int height, int width, int oh, int ow, int sy, int dy,
+                                            int left, int top, int span) {
+    int vectors = (span + 5) / 4, count = oh * (ow / span) * vectors;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    int channel = blockIdx.y / 3, ky = blockIdx.y % 3, group = i / vectors;
+    int y = (group / (ow / span)) * sy - top + ky * dy;
+    int x = (group % (ow / span)) * span - left + (i % vectors) * 4;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        v[j] = (y >= 0 && y < height && x + j >= 0 && x + j < width)
+                   ? __half2float(
+                         src[(((i64)blockIdx.z * channels + channel) * height + y) * width + x + j])
+                   : 0.f;
+    out[((i64)blockIdx.z * channels * 3 + blockIdx.y) * count + i] =
+        make_float4(v[0], v[1], v[2], v[3]);
+}
+
+template <int Span, int WarpColumns, int Warps>
+__device__ void window_conv(const float4 *weights, const float4 *windows, const __half *bias,
+                            __half *output, int channels, int positions, int filter_rows) {
+    constexpr int vectors = (Span + 5) / 4;
+    int lane = threadIdx.x % 32;
+    int ch = (blockIdx.y * (32 / WarpColumns) + lane / WarpColumns) * 2;
+    int p = (blockIdx.x * (WarpColumns * Warps) + (threadIdx.x / 32) * WarpColumns +
+             lane % WarpColumns) *
+            Span;
+    if (ch >= channels || p >= positions)
+        return;
+    int groups = positions / Span;
+    windows += ((i64)blockIdx.z * filter_rows * groups + p / Span) * vectors;
+    weights += ch;
+    output += ((i64)blockIdx.z * channels + ch) * positions + p;
+    float acc[2][Span];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+#pragma unroll
+        for (int s = 0; s < Span; s++)
+            acc[r][s] = bias ? __half2float(bias[ch + r]) : 0.f;
+    }
+// Scan IC, KY, then KX in the same order as the MIL convolution.
+#pragma unroll 3
+    for (int k = 0; k < filter_rows; k++) {
+        float weight[2][3], samples[vectors * 4];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            float4 v = weights[k * channels + r];
+            weight[r][0] = v.x;
+            weight[r][1] = v.y;
+            weight[r][2] = v.z;
+        }
+#pragma unroll
+        for (int i = 0; i < vectors; i++) {
+            float4 v = windows[k * groups * vectors + i];
+            samples[4 * i] = v.x;
+            samples[4 * i + 1] = v.y;
+            samples[4 * i + 2] = v.z;
+            samples[4 * i + 3] = v.w;
+        }
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+#pragma unroll
+                for (int s = 0; s < Span; s++)
+                    acc[r][s] = fmaf(weight[r][j], samples[s + j], acc[r][s]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+#pragma unroll
+        for (int s = 0; s < Span; s++)
+            output[r * positions + s] = __float2half(acc[r][s]);
+    }
+}
+#define WINDOW_ENTRY(name, span, cols, warps)                                                      \
+    extern "C" __global__ void name(const float4 *w, const float4 *x, const __half *bias,          \
+                                    __half *y, int m, int n, int rows) {                           \
+        window_conv<span, cols, warps>(w, x, bias, y, m, n, rows);                                 \
+    }
+WINDOW_ENTRY(conv_windows_4, 4, 4, 1)
+WINDOW_ENTRY(conv_windows_8, 8, 8, 2)
+
+// A tile of Rows by two outputs shares (Rows + 2) four-pixel rows.
+// Adjacent lanes read neighboring patches at the same row and input channel.
+extern "C" __global__ void pack_patches_3x3(const __half *x, float4 *patches,
+                                            int C, int H, int W, int left,
+                                            int top, int rows) {
+  int groups = H / rows * (W / 2), i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= groups * (rows + 2))
+    return;
+  int g = i % groups, y = g / (W / 2) * rows + i / groups - top,
+      col = g % (W / 2) * 2 - left;
+  float v[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++)
+    v[j] =
+        (y >= 0 && y < H && col + j >= 0 && col + j < W)
+            ? __half2float(
+                  x[(((i64)blockIdx.z * C + blockIdx.y) * H + y) * W + col + j])
+            : 0.f;
+  patches[((i64)blockIdx.z * C + blockIdx.y) * groups * (rows + 2) + i] =
+      make_float4(v[0], v[1], v[2], v[3]);
+}
+template <int Rows, int Channels, int Columns, int Warps, int Unroll>
+__device__ void conv_patches(const float4 *weights, const float4 *patches,
+                             const __half *bias, __half *out, int M, int H,
+                             int W, int C, float leaky_slope) {
+  int groups = H / Rows * (W / 2), lane = threadIdx.x % 32;
+  int g = (blockIdx.x * Warps + threadIdx.x / 32) * Columns + lane % Columns;
+  int m = (blockIdx.y * (32 / Columns) + lane / Columns) * Channels;
+  if (m >= M || g >= groups)
+    return;
+  out += ((i64)blockIdx.z * M + m) * H * W + (g / (W / 2)) * Rows * W +
+         g % (W / 2) * 2;
+  patches += (i64)blockIdx.z * C * (Rows + 2) * groups + g;
+  weights += m;
+  float acc[Channels][Rows][2];
+#pragma unroll
+  for (int r = 0; r < Channels; r++)
+    for (int y = 0; y < Rows; y++)
+      for (int j = 0; j < 2; j++)
+        acc[r][y][j] = bias ? __half2float(bias[m + r]) : 0.f;
+#pragma unroll Unroll
+  for (int c = 0; c < C; c++) {
+    float4 x[Rows + 2];
+#pragma unroll
+    for (int y = 0; y < Rows + 2; y++)
+      x[y] = patches[(c * (Rows + 2) + y) * groups];
+#pragma unroll
+    for (int ky = 0; ky < 3; ky++) {
+#pragma unroll
+      for (int r = 0; r < Channels; r++) {
+        float4 w = weights[(c * 3 + ky) * M + r];
+#pragma unroll
+        for (int y = 0; y < Rows; y++) {
+          float4 t = x[y + ky];
+          acc[r][y][0] =
+              fmaf(w.z, t.z, fmaf(w.y, t.y, fmaf(w.x, t.x, acc[r][y][0])));
+          acc[r][y][1] =
+              fmaf(w.z, t.w, fmaf(w.y, t.z, fmaf(w.x, t.y, acc[r][y][1])));
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Channels; r++)
+    for (int y = 0; y < Rows; y++)
+      for (int j = 0; j < 2; j++) {
+        // MIL stores the convolution to FP16 before the activation reads it.
+        __half v = __float2half(acc[r][y][j]);
+        float x = __half2float(v);
+        out[r * H * W + y * W + j] =
+            leaky_slope == 1.f || x >= 0.f ? v : __float2half(x * leaky_slope);
+      }
+}
+
+#define PATCH_ENTRY(name, rows, channels, columns, warps, unroll)              \
+  extern "C" __global__ void name(const float4 *w, const float4 *x,            \
+                                  const __half *bias, __half *out, int m,      \
+                                  int h, int width, int c, float slope) {      \
+    conv_patches<rows, channels, columns, warps, unroll>(w, x, bias, out, m,   \
+                                                         h, width, c, slope);  \
+  }
+PATCH_ENTRY(conv_patches_3x2, 3, 2, 8, 2, 1)
+PATCH_ENTRY(conv_patches_6x2, 6, 1, 8, 2, 3)
+PATCH_ENTRY(conv_patches_short, 3, 1, 4, 1, 3)
+
+// Copy one contiguous interval of the concatenation axis for each outer index.
+template <class T>
+__device__ void concat_rows(const T *src, T *dst, int count, int width,
+                            int pitch, int offset) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    dst[(i / width) * pitch + offset + i % width] = src[i];
+}
+#define CONCAT_ROWS(name, T)                                                   \
+  extern "C" __global__ void name(const T *src, T *dst, int count, int width,  \
+                                  int pitch, int offset) {                     \
+    concat_rows(src, dst, count, width, pitch, offset);                        \
+  }
+CONCAT_ROWS(concat_rows_h, __half)
+CONCAT_ROWS(concat_rows_f, float)

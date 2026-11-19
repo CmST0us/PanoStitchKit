@@ -168,12 +168,13 @@ export component SwitchItem inherits Rectangle {
     callback toggled(bool);
 
     background: transparent;
-    height: 32px;
+    height: max(32px, switch-text.preferred-height + 4px);
 
     HorizontalLayout {
-        alignment: space-between;
+        spacing: 8px;
 
-        VerticalLayout {
+        switch-text := VerticalLayout {
+            min-width: 0px;
             spacing: 2px;
             alignment: center;
             horizontal-stretch: 1;
@@ -186,6 +187,7 @@ export component SwitchItem inherits Rectangle {
             }
             if root.subtitle != "": Text {
                 text: root.subtitle;
+                wrap: word-wrap;
                 color: #64748b;
                 font-size: 10px;
             }

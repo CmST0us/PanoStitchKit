@@ -33,6 +33,7 @@ fn is_four_channel8(descriptor: &ImageDescriptor) -> bool {
 /// - 图像不是 8-bit BGRA/RGBA 时返回 [`ErrorCode::Unsupported`]；
 /// - 尺寸乘法溢出时返回 [`ErrorCode::OutOfBounds`]。
 pub fn pack_tensor(image: &ImageSpan<'_>, alpha_mask: bool) -> Result<Vec<f32>> {
+    let _profile = pano_core::profile::ProfileScope::new("hp.pack_tensor");
     image.validate()?;
     if !is_four_channel8(&image.descriptor) {
         return Err(Error::new(
@@ -102,6 +103,7 @@ pub fn unpack_tensor(
     height: usize,
     order: ChannelOrder,
 ) -> Result<ImageBuffer> {
+    let _profile = pano_core::profile::ProfileScope::new("hp.unpack_tensor");
     if order != ChannelOrder::Bgra && order != ChannelOrder::Rgba {
         return Err(Error::new(
             domain::CORE,

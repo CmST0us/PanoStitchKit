@@ -256,6 +256,160 @@ impl CudaContext {
         Ok(pointer)
     }
 
+    /// Copy between device allocations on the default stream.
+    /// # Safety
+    /// Both pointers must address at least `bytes` bytes on this context.
+    /// # Errors
+    /// Propagates context and CUDA driver errors.
+    pub unsafe fn copy_device(&self, dest: u64, src: u64, bytes: usize) -> Result<()> {
+        let _guard = self.enter()?;
+        // SAFETY: the caller owns and bounds-checks both allocations.
+        check_cuda(
+            &self.api.cuda,
+            unsafe { self.api.cuda.cuMemcpyDtoD_v2(dest, src, bytes) },
+            "CUDA tensor copy",
+        )
+    }
+    /// 将当前 GL 上下文的缓冲传至同一 GPU 的 CUDA 分配。
+    ///
+    /// # Safety
+    /// GL 缓冲必须存活至返回，目标必须可写且至少容纳 bytes 字节。
+    ///
+    /// # Errors
+    /// 图形互操作、映射或设备拷贝失败时返回驱动错误。
+    pub unsafe fn copy_gl_buffer(&self, buffer: u32, destination: u64, bytes: usize) -> Result<()> {
+        // SAFETY: the caller owns both allocations for the duration of the mapping.
+        unsafe {
+            self.with_mapped_gl_buffer(buffer, false, |ptr, size| {
+                if size < bytes {
+                    return Err(Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::OutOfBounds,
+                        "GL P010 缓冲不足",
+                    ));
+                }
+                check_cuda(
+                    &self.api.cuda,
+                    self.api.cuda.cuMemcpyDtoD_v2(destination, ptr, bytes),
+                    "copy P010 on GPU",
+                )
+            })
+        }
+    }
+
+    /// Run a default-stream operation on a GL buffer while CUDA owns the mapping.
+    ///
+    /// # Safety
+    /// The GL context must be current and the caller must hold the buffer live and
+    /// exclusively accessible. The callback must respect the mapped extent, access
+    /// direction and lifetime, ordering all asynchronous work on the default stream.
+    ///
+    /// # Errors
+    /// Returns the first driver or callback failure after releasing the mapping.
+    pub unsafe fn with_mapped_gl_buffer(
+        &self,
+        buffer: u32,
+        write_discard: bool,
+        operation: impl FnOnce(u64, usize) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.enter()?;
+        let api = &self.api.cuda;
+        let mut resource = core::ptr::null_mut();
+        let flags = if write_discard { 2 } else { 1 };
+        // SAFETY: current GL context and live buffer guaranteed by caller.
+        let status = unsafe { api.cuGraphicsGLRegisterBuffer(&raw mut resource, buffer, flags) };
+        check_cuda(api, status, "register GL buffer")?;
+        let result = self.map_registered(resource, operation);
+        // SAFETY: 回收本次注册。
+        let release = check_cuda(
+            api,
+            unsafe { api.cuGraphicsUnregisterResource(resource) },
+            "unregister GL P010",
+        );
+        result.and(release)
+    }
+
+    fn map_registered(
+        &self,
+        mut resource: sys::CUgraphicsResource,
+        operation: impl FnOnce(u64, usize) -> Result<()>,
+    ) -> Result<()> {
+        let api = &self.api.cuda;
+        let stream = core::ptr::null_mut();
+
+        check_cuda(
+            api,
+            // SAFETY: 已成功注册，映射单个资源。
+            unsafe { api.cuGraphicsMapResources(1, &raw mut resource, stream) },
+            "map GL P010",
+        )?;
+        let mut ptr = 0;
+        let mut size = 0;
+        // SAFETY: 当前映射存活，两个输出变量有效。
+        let copy = check_cuda(
+            api,
+            unsafe {
+                api.cuGraphicsResourceGetMappedPointer_v2(&raw mut ptr, &raw mut size, resource)
+            },
+            "get GL pointer",
+        )
+        .and_then(|()| operation(ptr, size));
+        // SAFETY: 同一流结束映射。
+        let unmap = check_cuda(
+            api,
+            unsafe { api.cuGraphicsUnmapResources(1, &raw mut resource, stream) },
+            "unmap GL P010",
+        );
+        copy.and(unmap)
+    }
+
+    /// 创建一条非阻塞流（不与默认流隐式同步）。
+    ///
+    /// # Errors
+    ///
+    /// 上下文绑定或驱动调用失败时返回错误。
+    pub fn create_stream(&self) -> Result<sys::CUstream> {
+        self.create_stream_with_flags(sys::CU_STREAM_NON_BLOCKING)
+    }
+
+    pub(crate) fn create_stream_with_flags(&self, flags: u32) -> Result<sys::CUstream> {
+        let _guard = self.enter()?;
+        let mut stream: sys::CUstream = core::ptr::null_mut();
+        check_cuda(
+            &self.api.cuda,
+            // SAFETY: stream 是本地出参；flags 是头文件常量；上下文已绑定。
+            unsafe { self.api.cuda.cuStreamCreate(&raw mut stream, flags) },
+            "cuStreamCreate",
+        )?;
+        Ok(stream)
+    }
+
+    /// 等一条流上已提交的全部工作完成。
+    ///
+    /// # Errors
+    ///
+    /// 上下文绑定或驱动调用失败时返回错误。
+    pub fn synchronize_stream(&self, stream: sys::CUstream) -> Result<()> {
+        let _guard = self.enter()?;
+        check_cuda(
+            &self.api.cuda,
+            // SAFETY: stream 由本上下文创建且仍存活（调用方保证）；上下文已绑定。
+            unsafe { self.api.cuda.cuStreamSynchronize(stream) },
+            "cuStreamSynchronize",
+        )
+    }
+
+    /// 销毁一条流（其上未完成的工作会先完成）。
+    pub fn destroy_stream(&self, stream: sys::CUstream) {
+        if stream.is_null() {
+            return;
+        }
+        if let Ok(_guard) = self.enter() {
+            // SAFETY: stream 由本上下文创建且只销毁一次（调用方保证）。
+            let _ = unsafe { self.api.cuda.cuStreamDestroy_v2(stream) };
+        }
+    }
+
     /// 释放设备内存。失败只影响诊断，不改变对象状态。
     pub fn free(&self, pointer: sys::CUdeviceptr) {
         if pointer == 0 {
@@ -367,5 +521,104 @@ impl Drop for CudaContext {
     fn drop(&mut self) {
         // SAFETY: device 有效；本对象持有的一次 Retain 在此归还。
         let _ = unsafe { self.api.cuda.cuDevicePrimaryCtxRelease(self.device) };
+    }
+}
+
+/// A fixed-size GL buffer registered once for the lifetime of the rendering session.
+pub struct RegisteredGlBuffer {
+    context: Arc<CudaContext>,
+    resource: sys::CUgraphicsResource,
+    to_gl: bool,
+    buffer: u32,
+}
+// SAFETY: transfers require exclusive access, and every driver call enters the owning context.
+unsafe impl Send for RegisteredGlBuffer {}
+impl RegisteredGlBuffer {
+    /// Register the entire buffer for reading or overwriting.
+    ///
+    /// # Safety
+    /// The GL context must be current. The caller must retain the buffer storage
+    /// unchanged until this registration is dropped, and exclude GL access during transfer.
+    ///
+    /// # Errors
+    /// Returns a driver error if the buffer and CUDA device cannot interoperate.
+    pub unsafe fn new(context: &Arc<CudaContext>, buffer: u32, to_gl: bool) -> Result<Self> {
+        let _guard = context.enter()?;
+        let mut resource = core::ptr::null_mut();
+        let api = &context.api.cuda;
+        // SAFETY: the constructor's caller owns the live GL allocation.
+        check_cuda(
+            api,
+            unsafe {
+                api.cuGraphicsGLRegisterBuffer(&raw mut resource, buffer, if to_gl { 2 } else { 1 })
+            },
+            "register model buffer",
+        )?;
+        Ok(Self {
+            context: context.clone(),
+            resource,
+            to_gl,
+            buffer,
+        })
+    }
+    /// GL name for use while unmapped.
+    pub fn buffer(&self) -> u32 {
+        self.buffer
+    }
+
+    /// Copy an ordered group of device tensors on the default stream. Unmapping
+    /// orders subsequent graphics commands after the copies without a host fence.
+    ///
+    /// # Errors
+    /// Returns an error for a mismatched context or size, or a failed CUDA operation.
+    pub fn transfer(&mut self, tensors: &[&crate::DeviceBuffer]) -> Result<()> {
+        let _guard = self.context.enter()?;
+        self.context.map_registered(self.resource, |base, bytes| {
+            let size = tensors
+                .iter()
+                .try_fold(0usize, |n, t| n.checked_add(t.bytes()));
+            if size != Some(bytes)
+                || tensors
+                    .iter()
+                    .any(|t| !Arc::ptr_eq(t.context(), &self.context))
+            {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InvalidArgument,
+                    "CUDA/GL tensor layout mismatch",
+                ));
+            }
+            let api = &self.context.api.cuda;
+            let mut offset = 0;
+            for t in tensors {
+                let gl = base + offset;
+                let (dst, src) = if self.to_gl {
+                    (gl, t.pointer())
+                } else {
+                    (t.pointer(), gl)
+                };
+                // SAFETY: both ranges were checked above and the mapping is released on this stream.
+                check_cuda(
+                    api,
+                    unsafe { api.cuMemcpyDtoDAsync_v2(dst, src, t.bytes(), core::ptr::null_mut()) },
+                    "copy mapped tensor",
+                )?;
+                offset += t.bytes() as u64;
+            }
+            Ok(())
+        })
+    }
+}
+impl Drop for RegisteredGlBuffer {
+    fn drop(&mut self) {
+        if let Ok(_guard) = self.context.enter() {
+            // SAFETY: this object owns the registration and no transfer is in progress.
+            unsafe {
+                self.context
+                    .api
+                    .cuda
+                    .cuGraphicsUnregisterResource(self.resource)
+            };
+        }
     }
 }

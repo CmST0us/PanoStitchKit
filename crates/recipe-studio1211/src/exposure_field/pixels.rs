@@ -478,6 +478,59 @@ pub fn compute_exposure_column_statistics(
     Ok(output)
 }
 
+impl ExposureGainField {
+    /// Check the per-column gains and optional per-row weights for a render size.
+    ///
+    /// # Errors
+    /// Returns an error for inconsistent dimensions or non-finite values.
+    pub fn validate(&self, width: usize, height: usize) -> Status {
+        if self.upper.len() != width || self.lower.len() != width {
+            return Err(contract_error(
+                ErrorCode::InvalidArgument,
+                "exposure gain field needs one record per image column",
+            ));
+        }
+        if (!self.upper_vertical_alpha.is_empty() && self.upper_vertical_alpha.len() != height)
+            || (!self.lower_vertical_alpha.is_empty() && self.lower_vertical_alpha.len() != height)
+        {
+            return Err(contract_error(
+                ErrorCode::InvalidArgument,
+                "exposure vertical alpha field needs one value per image row",
+            ));
+        }
+        for (upper_gain, lower_gain) in self.upper.iter().zip(self.lower.iter()) {
+            if !finite_gain(upper_gain) || !finite_gain(lower_gain) {
+                return Err(contract_error(
+                    ErrorCode::InvalidArgument,
+                    "exposure gain field contains a non-finite value",
+                ));
+            }
+        }
+        if self
+            .upper_vertical_alpha
+            .iter()
+            .any(|alpha| !alpha.is_finite())
+        {
+            return Err(contract_error(
+                ErrorCode::InvalidArgument,
+                "upper exposure alpha curve contains a non-finite value",
+            ));
+        }
+        if self
+            .lower_vertical_alpha
+            .iter()
+            .any(|alpha| !alpha.is_finite())
+        {
+            return Err(contract_error(
+                ErrorCode::InvalidArgument,
+                "lower exposure alpha curve contains a non-finite value",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 /// `CompensateSeamsShader` 的 CPU 实现。
 ///
 /// 在 Studio Y/Cr/Cb 域应用逐列增益，按逐行 alpha 曲线混合，普通分支保留源 alpha，并输出
@@ -494,48 +547,7 @@ pub fn apply_exposure_compensation(
     validate_pair(upper, lower)?;
     let width = upper.descriptor.width as usize;
     let height = upper.descriptor.height as usize;
-    if gains.upper.len() != width || gains.lower.len() != width {
-        return Err(contract_error(
-            ErrorCode::InvalidArgument,
-            "exposure gain field needs one record per image column",
-        ));
-    }
-    if (!gains.upper_vertical_alpha.is_empty() && gains.upper_vertical_alpha.len() != height)
-        || (!gains.lower_vertical_alpha.is_empty() && gains.lower_vertical_alpha.len() != height)
-    {
-        return Err(contract_error(
-            ErrorCode::InvalidArgument,
-            "exposure vertical alpha field needs one value per image row",
-        ));
-    }
-    for (upper_gain, lower_gain) in gains.upper.iter().zip(gains.lower.iter()) {
-        if !finite_gain(upper_gain) || !finite_gain(lower_gain) {
-            return Err(contract_error(
-                ErrorCode::InvalidArgument,
-                "exposure gain field contains a non-finite value",
-            ));
-        }
-    }
-    if gains
-        .upper_vertical_alpha
-        .iter()
-        .any(|alpha| !alpha.is_finite())
-    {
-        return Err(contract_error(
-            ErrorCode::InvalidArgument,
-            "upper exposure alpha curve contains a non-finite value",
-        ));
-    }
-    if gains
-        .lower_vertical_alpha
-        .iter()
-        .any(|alpha| !alpha.is_finite())
-    {
-        return Err(contract_error(
-            ErrorCode::InvalidArgument,
-            "lower exposure alpha curve contains a non-finite value",
-        ));
-    }
+    gains.validate(width, height)?;
 
     let descriptor = upper.descriptor;
     let mut upper_output = ImageBuffer::allocate(descriptor)?;

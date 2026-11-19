@@ -47,7 +47,7 @@ use crate::host_compute::{
     P010DecodeKernelParameters, P010EncodeKernelParameters, PanoRectKernelParameters,
 };
 use crate::oq101_configuration::Oq101Configuration;
-use crate::oq101_geometry::{Oq101FrameAttitudes, Oq101GeometryDriver};
+use crate::oq101_geometry::{Oq101FrameAttitudes, Oq101FrameGeometry, Oq101GeometryDriver};
 use crate::oq101_graph::{
     OQ101_AI_COMPOSE_STAGE, OQ101_AI_MOTION_STAGE, OQ101_AI_PREPARE_STAGE, OQ101_CYLINDER_STAGE,
     OQ101_GLOBAL_ROTATION_STAGE, OQ101_NV12_ENCODE_STAGE, OQ101_P010_DECODE_STAGE,
@@ -436,18 +436,18 @@ fn ensure_frame_geometry(
         produced.attach(key, saved.clone());
         return Ok(saved);
     }
-    let (Some(attitudes), Some(geometry), Some(uploader)) = (
-        state.resources.attitudes.as_ref(),
-        state.resources.geometry.as_ref(),
-        state.resources.geometry_uploader.as_ref(),
-    ) else {
-        return Err(runtime_error(
-            ErrorCode::InternalError,
-            "没有接几何驱动，却要求本帧现算几何",
-        ));
+    let uploader = state
+        .resources
+        .geometry_uploader
+        .as_ref()
+        .ok_or_else(|| runtime_error(ErrorCode::InternalError, "No geometry uploader"))?;
+    let geometry = match produced
+        .attachment(key)
+        .and_then(|v| v.downcast::<Oq101FrameGeometry>().ok())
+    {
+        Some(saved) => saved,
+        None => Arc::new(advance_geometry(state, frames)?),
     };
-    let attitudes = lock(attitudes).attitudes_for(frames.id().sequence)?;
-    let geometry = lock(geometry).advance(&attitudes)?;
     let rotation = osmo360_global_rotation(&geometry.studio_view, &state.frame().global_rotation)?;
     let master = upload_pano_mesh_side(uploader, &geometry.mesh.master)?;
     let slave = upload_pano_mesh_side(uploader, &geometry.mesh.slave)?;
@@ -470,6 +470,18 @@ fn ensure_frame_geometry(
     Ok(saved)
 }
 
+fn advance_geometry(state: &State, frames: &FrameSet) -> Result<Oq101FrameGeometry> {
+    let (Some(attitudes), Some(geometry)) = (&state.resources.attitudes, &state.resources.geometry)
+    else {
+        return Err(runtime_error(
+            ErrorCode::InternalError,
+            "No frame geometry driver",
+        ));
+    };
+    let attitudes = lock(attitudes).attitudes_for(frames.id().sequence)?;
+    lock(geometry).advance(&attitudes)
+}
+
 /// 转码那条图的第一步：把两只眼的 P010 观测转成 `RGBA16Float`。
 ///
 /// **两眼的顺序是 master、slave**，与 `PanoRect` 那一步一致；Cylinder 才是反的。
@@ -478,6 +490,14 @@ struct P010DecodeBinding {
 }
 
 impl StageBinding for P010DecodeBinding {
+    fn prepare_frame(&self, frames: &FrameSet, produced: &StageOutputs) -> Status {
+        if self.state.resources.geometry.is_some() {
+            let geometry = advance_geometry(&self.state, frames)?;
+            produced.attach(Arc::as_ptr(&self.state).cast(), Arc::new(geometry));
+        }
+        Ok(())
+    }
+
     fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         // 它是这个执行器负责的第一步：解码那一步由会话跑，不出现在上游输出里。
         if !produced.previous().is_empty() {

@@ -26,6 +26,10 @@ use pano_contracts::{ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, Transfe
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
 use pano_sys_ffmpeg as ff;
 
+#[path = "async_output.rs"]
+mod async_output;
+use async_output::AsyncOutput;
+
 use crate::{MuxerConfig, Rational, StreamFormat, VideoSample};
 
 const MAXIMUM_SAMPLE_SIZE: usize = 512 * 1024 * 1024;
@@ -159,7 +163,7 @@ fn random_suffix(state: &mut u64) -> String {
         .collect()
 }
 
-fn create_temporary_output(output_path: &str) -> Result<PathBuf> {
+fn create_temporary_output(output_path: &str) -> Result<(PathBuf, fs::File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let target = Path::new(output_path);
     // `Path::file_name` 会忽略末尾的 `/`；带 `/` 结尾的路径没有普通文件名。
@@ -203,7 +207,7 @@ fn create_temporary_output(output_path: &str) -> Result<PathBuf> {
             options.mode(0o600);
         }
         match options.open(&candidate) {
-            Ok(_file) => return Ok(candidate),
+            Ok(file) => return Ok((candidate, file)),
             Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {
                 last_error = failure;
             }
@@ -369,10 +373,11 @@ fn validate_decoder_configuration(
 /// # Invariants
 ///
 /// `ptr` 来自成功的 `avformat_alloc_output_context2`，由本对象独占；[`Drop`] 时
-/// 先用 `avio_closep` 关闭仍打开的 `pb`，再用 `avformat_free_context` 释放上下文
+/// 先排空并回收自定义 AVIO 与写线程，再用 `avformat_free_context` 释放上下文
 /// （连同它拥有的 stream、codecpar 与 extradata）。
 struct OutputContext {
     ptr: NonNull<ff::AVFormatContext>,
+    io: Option<AsyncOutput>,
 }
 
 impl OutputContext {
@@ -424,13 +429,9 @@ impl OutputContext {
 
     /// 关闭 `pb`。已关闭时返回 0。
     fn close_io(&mut self) -> c_int {
-        let context = self.get_mut();
-        if context.pb.is_null() {
-            return 0;
-        }
-        // SAFETY: pb 由 avio_open 打开且尚未关闭；avio_closep 关闭后把它置空，
-        // 因此不会重复关闭。
-        unsafe { ff::avio_closep(&raw mut context.pb) }
+        let Some(io) = self.io.take() else { return 0 };
+        self.get_mut().pb = ptr::null_mut();
+        io.close()
     }
 }
 
@@ -711,16 +712,9 @@ impl HevcMuxer {
     }
 
     fn initialize_output(&mut self, parsed: &DecoderConfigurationRecord) -> Status {
-        let temporary = create_temporary_output(&self.config.output_path)?;
-        let temporary_text = temporary
-            .to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| error(ErrorCode::InvalidArgument, "MP4 临时路径不是 UTF-8"))?;
+        let (temporary, file) = create_temporary_output(&self.config.output_path)?;
         self.temporary_path = Some(temporary);
-
         let output_name = CString::new(self.config.output_path.as_str())
-            .map_err(|_| error(ErrorCode::InvalidArgument, "MP4 输出路径不能包含 NUL 字符"))?;
-        let temporary_name = CString::new(temporary_text)
             .map_err(|_| error(ErrorCode::InvalidArgument, "MP4 输出路径不能包含 NUL 字符"))?;
         let mut raw: *mut ff::AVFormatContext = ptr::null_mut();
         // SAFETY: raw 是可写出参；格式名与文件名都是在调用期间有效的 C 字符串；
@@ -735,7 +729,7 @@ impl HevcMuxer {
         };
         // INVARIANT: 非空的 raw 来自 avformat_alloc_output_context2，从此由
         // OutputContext 独占。
-        let output = NonNull::new(raw).map(|ptr| OutputContext { ptr });
+        let output = NonNull::new(raw).map(|ptr| OutputContext { ptr, io: None });
         let output = match output {
             Some(output) if result >= 0 => output,
             _ => return Err(ffmpeg_status("创建 MP4 output context", result)),
@@ -860,18 +854,11 @@ impl HevcMuxer {
         }
 
         let output = self.output_mut()?;
-        let context = output.get_mut();
-        // SAFETY: pb 是上下文里的出参字段，此前为空；文件名是在调用期间有效的 C 字符串。
-        let result = unsafe {
-            ff::avio_open(
-                &raw mut context.pb,
-                temporary_name.as_ptr(),
-                ff::AVIO_FLAG_WRITE as c_int,
-            )
-        };
-        if result < 0 {
-            return Err(ffmpeg_status("打开 MP4 输出文件", result));
-        }
+        let io = AsyncOutput::new(file)
+            .map_err(|e| error(ErrorCode::IoError, format!("打开 MP4 写线程失败：{e}")))?;
+        output.get_mut().pb = io.as_ptr();
+        output.get_mut().flags |= ff::AVFMT_FLAG_CUSTOM_IO as c_int;
+        output.io = Some(io);
         // SAFETY: 上下文有效、stream 已配置、pb 已打开；options 传空。
         let result = unsafe { ff::avformat_write_header(output.ptr.as_ptr(), ptr::null_mut()) };
         if result < 0 {

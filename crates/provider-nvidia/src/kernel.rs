@@ -138,6 +138,12 @@ impl core::fmt::Debug for CudaFunction {
 }
 
 impl CudaFunction {
+    /// 所属上下文（录制/回放 CUDA Graph 时需要同一个上下文）。
+    #[must_use]
+    pub fn context(&self) -> &Arc<CudaContext> {
+        &self.context
+    }
+
     /// 同步 launch：提交到默认流并等它完成。
     ///
     /// `args` 是**指向各参数值的指针**数组，与 `cuLaunchKernel` 的 `kernelParams`
@@ -158,14 +164,52 @@ impl CudaFunction {
         shared_bytes: u32,
         args: &mut [*mut core::ffi::c_void],
     ) -> Result<()> {
+        // SAFETY: 直接透传给 launch_on，参数契约相同。
+        unsafe { self.launch_on(core::ptr::null_mut(), grid, block, shared_bytes, args) }?;
         let _guard = self.context.enter()?;
-        let api = &self.context.api().cuda;
         check_cuda(
-            api,
-            // SAFETY: 调用方保证 args 与签名一致且存活；function 由模块持有且模块
-            // 活得比本对象久（CudaFunction 不持有模块引用——调用方保证模块存活）。
+            &self.context.api().cuda,
+            // SAFETY: 默认流句柄合法；上下文已绑定。
             unsafe {
-                api.cuLaunchKernel(
+                self.context
+                    .api()
+                    .cuda
+                    .cuStreamSynchronize(core::ptr::null_mut())
+            },
+            "cuStreamSynchronize",
+        )
+    }
+
+    /// 异步 launch：提交到给定流，**不等待完成**。
+    ///
+    /// `stream` 为 null 时提交到默认（legacy）流。同一线程连续提交到同一条流按
+    /// 提交序执行；跨流/跨设备可见性由调用方用同步或事件保证。
+    ///
+    /// # Safety
+    ///
+    /// 与 [`Self::launch_sync`] 相同的参数契约；此外 `stream` 必须是本上下文里
+    /// 创建且仍存活的流（或 null），且调用方保证在完成同步之前不覆写/释放
+    /// kernel 读写的设备内存。
+    ///
+    /// # Errors
+    ///
+    /// 上下文绑定或 launch 失败时返回错误。
+    pub unsafe fn launch_on(
+        &self,
+        stream: sys::CUstream,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        args: &mut [*mut core::ffi::c_void],
+    ) -> Result<()> {
+        let _guard = self.context.enter()?;
+        check_cuda(
+            &self.context.api().cuda,
+            // SAFETY: 调用方保证 args 与签名一致且在本次调用期间存活（驱动在
+            // cuLaunchKernel 返回前拷走参数值）；function 由模块持有且模块活得比
+            // 本对象久；stream 契约由调用方保证。
+            unsafe {
+                self.context.api().cuda.cuLaunchKernel(
                     self.function,
                     grid[0],
                     grid[1],
@@ -174,18 +218,12 @@ impl CudaFunction {
                     block[1],
                     block[2],
                     shared_bytes,
-                    core::ptr::null_mut(),
+                    stream,
                     args.as_mut_ptr(),
                     core::ptr::null_mut(),
                 )
             },
             "cuLaunchKernel",
-        )?;
-        check_cuda(
-            api,
-            // SAFETY: 默认流句柄合法；上下文已绑定。
-            unsafe { api.cuStreamSynchronize(core::ptr::null_mut()) },
-            "cuStreamSynchronize",
         )
     }
 }
@@ -271,6 +309,25 @@ impl DeviceBuffer {
             return Err(invalid("读回长度与设备缓冲容量不符"));
         }
         self.context.copy_d2h(bytes, self.pointer)
+    }
+
+    /// Copy an equal-sized tensor within this CUDA context.
+    /// # Errors
+    /// Reports incompatible buffers and driver errors.
+    pub fn copy_from(&self, other: &Self) -> Result<()> {
+        if self.bytes != other.bytes || !Arc::ptr_eq(&self.context, &other.context) {
+            return Err(invalid("Incompatible CUDA device buffers"));
+        }
+        // SAFETY: both buffers are live and their sizes and context have been checked.
+        unsafe {
+            self.context
+                .copy_device(self.pointer, other.pointer, self.bytes)
+        }
+    }
+    /// 所属上下文。
+    #[must_use]
+    pub fn context(&self) -> &Arc<CudaContext> {
+        &self.context
     }
 }
 

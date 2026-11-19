@@ -12,9 +12,12 @@ use pano_contracts::P010Buffer;
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
 use pano_sys_nvidia as sys;
 
-use super::{DecodedFrame, HevcDecoderConfig};
+use super::HevcDecoderConfig;
+use crate::CudaResourcePool;
 use crate::context::CudaContext;
 use crate::cuda_api::check_cuda;
+use pano_contracts::{Completion, ImageSurface};
+use pano_video::{QueuedDecodedFrame, p010_descriptor};
 
 /// parser 的重排序窗口上限。HEVC 的 DPB 最多 16 张，这里给驱动足够的周转空间。
 const MAX_DECODE_SURFACES: u32 = 20;
@@ -50,7 +53,9 @@ struct CallbackState {
     coded_height: u32,
     /// 时间随标识走：pts 字段当标识符用，真正的时间由这张表带过去。
     pending: BTreeMap<i64, Timing>,
-    completed: Vec<DecodedFrame>,
+    completed: Vec<QueuedDecodedFrame>,
+    device_pool: Option<Arc<CudaResourcePool>>,
+    output_stream: sys::CUstream,
     failure: Option<String>,
 }
 
@@ -148,6 +153,7 @@ impl CallbackState {
         };
         let mut params = sys::CUVIDPROCPARAMS {
             progressive_frame: info.progressive_frame,
+            output_stream: self.output_stream,
             second_field: 0,
             top_field_first: info.top_field_first,
             unpaired_field: 0,
@@ -172,7 +178,19 @@ impl CallbackState {
         if let Err(error) = check_cuda(&self.context.api().cuda, status, "cuvidMapVideoFrame") {
             return self.fail(error.message().to_owned());
         }
-        let read = self.read_frame(pointer, pitch as usize);
+        let read = if let Some(pool) = &self.device_pool {
+            self.copy_device_frame(pool, pointer, pitch as usize)
+                .map(|surface| QueuedDecodedFrame {
+                    surface,
+                    ..Default::default()
+                })
+        } else {
+            self.read_frame(pointer, pitch as usize)
+                .map(|host| QueuedDecodedFrame {
+                    host: Some(Arc::new(host)),
+                    ..Default::default()
+                })
+        };
         // SAFETY: pointer 来自上面成功的映射，恰好 unmap 一次。
         let unmapped = unsafe { cuvid.cuvidUnmapVideoFrame64(self.decoder, pointer) };
         if let Err(error) = &read {
@@ -182,16 +200,58 @@ impl CallbackState {
             return self.fail(error.message().to_owned());
         }
         match read {
-            Ok(host) => {
-                self.completed.push(DecodedFrame {
+            Ok(frame) => {
+                self.completed.push(QueuedDecodedFrame {
                     presentation_time: timing.presentation_time,
                     duration: timing.duration,
-                    host: Arc::new(host),
+                    ..frame
                 });
                 1
             }
             Err(error) => self.fail(error.message().to_owned()),
         }
+    }
+
+    fn copy_device_frame(
+        &self,
+        pool: &Arc<CudaResourcePool>,
+        source: sys::CUdeviceptr,
+        pitch: usize,
+    ) -> Result<ImageSurface> {
+        let row_bytes = self.width as usize * 2;
+        if !self.ten_bit || pitch < row_bytes {
+            return Err(io_error("Expected a mapped P016 decode surface"));
+        }
+        let descriptor = p010_descriptor(self.width, self.height);
+        let lease = pool.acquire_image(&descriptor)?;
+        let planes = pool.planes_for(lease.descriptor())?;
+        let chroma = source + (pitch * self.coded_height as usize) as u64;
+        let api = &self.context.api().cuda;
+        let copies = [(source, planes.luma), (chroma, planes.chroma)]
+            .into_iter()
+            .try_for_each(|(src, plane)| {
+                let copy = sys::CUDA_MEMCPY2D {
+                    srcMemoryType: sys::CU_MEMORYTYPE_DEVICE,
+                    srcDevice: src,
+                    srcPitch: pitch,
+                    dstMemoryType: sys::CU_MEMORYTYPE_DEVICE,
+                    dstDevice: plane.pointer,
+                    dstPitch: plane.row_stride,
+                    WidthInBytes: row_bytes,
+                    Height: plane.height as usize,
+                    ..Default::default()
+                };
+                // SAFETY: display holds the mapped source and the writable lease covers the destination plane.
+                let status = unsafe { api.cuMemcpy2DAsync_v2(&raw const copy, self.output_stream) };
+                check_cuda(api, status, "NVDEC → CUDA P010")
+            });
+        // Keep both plane allocations and the mapping live even if the second submission fails.
+        // Only this decoder's postprocessing and copies must finish before recycling the surface.
+        copies.and(self.context.synchronize_stream(self.output_stream))?;
+        Ok(ImageSurface::new(
+            descriptor,
+            lease.publish(Completion::immediate())?,
+        ))
     }
 
     /// 把映射出的 NV12/P016 面拷回主机并统一成 P010。
@@ -231,22 +291,18 @@ impl CallbackState {
         row_bytes: usize,
         rows: usize,
     ) -> Status {
-        // SAFETY: target 恰有 rows * width 个 u16（调用方按尺寸分配），Vec 保证两字节
-        // 对齐；设备侧每行至少 row_bytes 字节（pitch 已核对）。
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(target.as_mut_ptr().cast::<u8>(), target.len() * 2)
-        };
-        // 紧密目标：逐行拷贝时目标行跨度就是 row_bytes。
-        let mut offset = 0_usize;
-        for row in 0..rows {
-            let Some(chunk) = bytes.get_mut(offset..offset + row_bytes) else {
-                return Err(io_error("P010 目标缓冲被截断"));
-            };
-            self.context
-                .copy_d2h(chunk, source + (row * pitch) as u64)?;
-            offset += row_bytes;
+        if row_bytes.checked_mul(rows) != Some(std::mem::size_of_val(target)) {
+            return Err(io_error("P010 目标缓冲大小不匹配"));
         }
-        Ok(())
+        self.context.copy_2d(
+            target.as_mut_ptr().cast(),
+            row_bytes,
+            source,
+            pitch,
+            row_bytes,
+            rows,
+            false,
+        )
     }
 
     fn copy_plane_8(
@@ -257,18 +313,21 @@ impl CallbackState {
         width: usize,
         rows: usize,
     ) -> Status {
-        let mut row = vec![0_u8; width];
-        for index in 0..rows {
-            self.context
-                .copy_d2h(&mut row, source + (index * pitch) as u64)?;
-            let start = index * width;
-            let Some(target_row) = target.get_mut(start..start + width) else {
-                return Err(io_error("P010 目标缓冲被截断"));
-            };
-            for (sample, &byte) in target_row.iter_mut().zip(row.iter()) {
-                // 8 bit → P010：样本进高 8 位，低 6 位为 0。
-                *sample = u16::from(byte) << 8;
-            }
+        if width.checked_mul(rows) != Some(target.len()) {
+            return Err(io_error("P010 目标缓冲大小不匹配"));
+        }
+        let mut packed = vec![0_u8; target.len()];
+        self.context.copy_2d(
+            packed.as_mut_ptr(),
+            width,
+            source,
+            pitch,
+            width,
+            rows,
+            false,
+        )?;
+        for (sample, byte) in target.iter_mut().zip(packed) {
+            *sample = u16::from(byte) << 8;
         }
         Ok(())
     }
@@ -404,6 +463,8 @@ impl Decoder {
             coded_height: 0,
             pending: BTreeMap::new(),
             completed: Vec::new(),
+            device_pool: None,
+            output_stream: core::ptr::null_mut(),
             failure: None,
         });
         {
@@ -452,6 +513,14 @@ impl Decoder {
         })
     }
 
+    pub(super) fn set_device_pool(&mut self, pool: Arc<CudaResourcePool>) -> Status {
+        if self.state.output_stream.is_null() {
+            self.state.output_stream = self.context.create_stream()?;
+        }
+        self.state.device_pool = Some(pool);
+        Ok(())
+    }
+
     fn fail(&mut self, message: impl Into<String>) -> Error {
         let failure = self.failure.get_or_insert_with(|| message.into());
         io_error(failure.clone())
@@ -462,7 +531,7 @@ impl Decoder {
     }
 
     /// 把回调里攒下的帧与失败搬出来。
-    fn harvest(&mut self, completed: &mut Vec<DecodedFrame>) -> Status {
+    fn harvest(&mut self, completed: &mut Vec<QueuedDecodedFrame>) -> Status {
         self.produced += self.state.completed.len();
         completed.append(&mut self.state.completed);
         if let Some(failure) = self.state.failure.take() {
@@ -490,7 +559,7 @@ impl Decoder {
         presentation_time: MediaTime,
         duration: MediaTime,
         keyframe: bool,
-        completed: &mut Vec<DecodedFrame>,
+        completed: &mut Vec<QueuedDecodedFrame>,
     ) -> Status {
         if let Some(failed) = self.failed() {
             return Err(failed);
@@ -558,7 +627,7 @@ impl Decoder {
         harvested
     }
 
-    pub(super) fn finish(&mut self, completed: &mut Vec<DecodedFrame>) -> Status {
+    pub(super) fn finish(&mut self, completed: &mut Vec<QueuedDecodedFrame>) -> Status {
         if let Some(failed) = self.failed() {
             return Err(failed);
         }
@@ -595,6 +664,9 @@ impl Drop for Decoder {
                 if !self.state.decoder.is_null() {
                     // SAFETY: decoder 有效且只销毁一次。
                     let _ = unsafe { cuvid.cuvidDestroyDecoder(self.state.decoder) };
+                }
+                if !self.state.output_stream.is_null() {
+                    self.context.destroy_stream(self.state.output_stream);
                 }
                 if !self.state.lock.is_null() {
                     // SAFETY: lock 有效且只销毁一次。

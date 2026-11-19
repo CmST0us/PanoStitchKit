@@ -103,7 +103,7 @@ impl FlowSeamKernelParameters {
     }
 }
 
-fn is_seam(descriptor: &ImageDescriptor) -> bool {
+pub(crate) fn is_seam(descriptor: &ImageDescriptor) -> bool {
     if descriptor.sample != SampleType::Unorm8
         || descriptor.bits_per_sample != 8
         || !descriptor.has_alpha

@@ -46,12 +46,13 @@ use pano_provider_host::{
 };
 
 use crate::ai_compensation::{
-    AiCompensationSession, CompensationTableExchange, SharedAiCompensationStatistics,
+    AiCompensationFrame, AiCompensationSession, CompensationTableExchange,
+    SharedAiCompensationStatistics,
 };
 use crate::ai_flow::{
     AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH, AI_FLOW_OUTPUT_HEIGHT, AI_FLOW_OUTPUT_WIDTH,
-    AiFlowOptions, AiModelOutput, AiTemporalState, ai_flow_computation_size, compose_ai_flow,
-    prepare_ai_flow_model_inputs, resample_ai_flow_motion,
+    AiFlowOptions, AiFlowResult, AiModelOutput, AiTemporalState, ai_flow_computation_size,
+    compose_ai_flow, prepare_ai_flow_model_inputs, resample_ai_flow_motion,
 };
 use crate::ai_images::AiImageProcessing;
 use crate::ai_stitch::{AiFlowStitchOptions, stitch_ai_flow_seams_with_flow};
@@ -60,6 +61,8 @@ use crate::oq101_bindings::SharedCompensationTableExchange;
 
 /// AI 降采样：两张 seam → 两张模型输入。
 pub const AI_PREPARE_KERNEL: &str = "studio1211.ai_prepare";
+/// Resident compensated seam composition with GLES texture leases.
+pub const AI_TEXTURE_COMPOSE_KERNEL: &str = "studio1211.gles.ai_compose";
 /// AI motion：两张模型输入 → 两张产品网格上的 motion 图。
 pub const AI_MOTION_KERNEL: &str = "studio1211.ai_motion";
 /// AI 合成：两张 seam + 两张 motion + 两张流场 → 一张拼好的 seam。
@@ -396,6 +399,10 @@ pub struct Studio1211AiCompute {
     access: Arc<dyn ResourceAccess>,
     domain: ResourceDomainId,
     images: Option<Arc<dyn AiImageProcessing>>,
+    #[cfg(feature = "gles")]
+    gles_compose: Option<Mutex<crate::gles_ai_compose::GlesAiCompose>>,
+    #[cfg(feature = "gles")]
+    texture_pool: Option<Arc<pano_provider_gles::GlesResourcePool>>,
     tables: SharedCompensationTableExchange,
     state: Mutex<AiComputeState>,
 }
@@ -426,9 +433,39 @@ impl Studio1211AiCompute {
             access,
             domain,
             images,
+            #[cfg(feature = "gles")]
+            gles_compose: None,
+            #[cfg(feature = "gles")]
+            texture_pool: None,
             tables: Arc::new(Mutex::new(CompensationTableExchange::default())),
             state: Mutex::new(AiComputeState::new(use_lsc, statistics)),
         }
+    }
+
+    /// Enable resident warp, GLES statistics and compensated blend for this session.
+    /// The host provider retains its normal path on unsupported renderers.
+    #[cfg(feature = "gles")]
+    pub fn enable_gles_composition(&mut self, context: &crate::gles_compute::SharedGlesContext) {
+        self.gles_compose = crate::gles_ai_compose::GlesAiCompose::new(context)
+            .ok()
+            .map(Mutex::new);
+    }
+
+    /// Enable GPU input and output leases for the compensated seam kernel.
+    /// # Errors
+    /// Propagates GLES initialization failures.
+    #[cfg(feature = "gles")]
+    pub fn with_texture_composition(
+        mut self,
+        context: &crate::gles_compute::SharedGlesContext,
+        pool: Arc<pano_provider_gles::GlesResourcePool>,
+    ) -> Result<Self> {
+        self.gles_compose = Some(Mutex::new(crate::gles_ai_compose::GlesAiCompose::new(
+            context,
+        )?));
+        self.texture_pool = Some(pool);
+        self.domain = pano_provider_gles::GLES_DOMAIN;
+        Ok(self)
     }
 
     fn lock_state(&self) -> Result<MutexGuard<'_, AiComputeState>> {
@@ -635,6 +672,31 @@ impl Studio1211AiCompute {
             ));
         }
 
+        #[cfg(feature = "gles")]
+        if let (Some(pool), Some(backend)) = (&self.texture_pool, &self.gles_compose) {
+            let mut state = self.lock_state()?;
+            let (ready, frame) = backend
+                .lock()
+                .map_err(|_| {
+                    platform_error(ErrorCode::InternalError, "GLES compose lock poisoned")
+                })?
+                .submit_textures(pool, images, &outputs[0], &params, &mut state)?;
+            if let Some(frame) = frame {
+                self.tables
+                    .lock()
+                    .map_err(|_| {
+                        platform_error(
+                            ErrorCode::InternalError,
+                            "Compensation exchange lock poisoned",
+                        )
+                    })?
+                    .publish(frame.tables)?;
+            }
+            let output = core::mem::take(&mut outputs[0]).publish(ready)?;
+            state.dispatches += 1;
+            return Ok(vec![output]);
+        }
+
         let upper_view = self.access.map_read(&images[0])?;
         let lower_view = self.access.map_read(&images[1])?;
         // **不拷成自有缓冲**：`compose_ai_flow` 只读它们，而映射在这之后一直活着。
@@ -701,17 +763,71 @@ impl Studio1211AiCompute {
             )?
         };
 
+        let (seam, analyzed) =
+            self.render_seam(&upper, &lower, flow, flow_options, &params, &mut state)?;
+        if params.column_compensation != 0 {
+            let Some(comp_frame) = analyzed else {
+                return Err(platform_error(
+                    ErrorCode::InternalError,
+                    "要求逐列补偿，但编排没有交出本帧的分析结果",
+                ));
+            };
+            self.tables
+                .lock()
+                .map_err(|_| {
+                    platform_error(
+                        ErrorCode::InternalError,
+                        "CompensationTableExchange 互斥量已中毒",
+                    )
+                })?
+                .publish(comp_frame.tables)?;
+        }
+
+        let lease = publish_reordered(
+            &*self.access,
+            core::mem::take(&mut outputs[0]),
+            &request.output,
+            &seam.span(),
+            seam.descriptor.channels != request.output.channels,
+        )?;
+        state.dispatches += 1;
+        Ok(vec![lease])
+    }
+
+    fn render_seam(
+        &self,
+        upper: &ImageSpan<'_>,
+        lower: &ImageSpan<'_>,
+        flow: AiFlowResult,
+        flow_options: AiFlowOptions,
+        params: &AiComposeKernelParameters,
+        state: &mut AiComputeState,
+    ) -> Result<(ImageBuffer, Option<AiCompensationFrame>)> {
+        #[cfg(feature = "gles")]
+        if params.column_compensation != 0
+            && let Some(backend) = &self.gles_compose
+        {
+            let mut backend = backend.lock().map_err(|_| {
+                platform_error(ErrorCode::InternalError, "GLES AI compose lock poisoned")
+            })?;
+            if backend.supports([upper, lower], &flow) {
+                let seam =
+                    crate::ai_stitch::find_flow_seam(upper, lower, &flow, &mut state.seam_finder)?;
+                let (blended, analyzed) =
+                    backend.compose([upper, lower], &flow, &seam, &mut state.compensation)?;
+                return Ok((blended, Some(analyzed)));
+            }
+        }
         // 下游的 AI 拼接链要求 `Rgba`，而 PanoRect 的 MRT 是 BGRA8。
-        let needs_swap = images[0].descriptor().channels == ChannelOrder::Bgra;
-        let upper_rgba = reorder_red_blue(&upper, ChannelOrder::Rgba)?;
-        let lower_rgba = reorder_red_blue(&lower, ChannelOrder::Rgba)?;
+        let upper_rgba = reorder_red_blue(upper, ChannelOrder::Rgba)?;
+        let lower_rgba = reorder_red_blue(lower, ChannelOrder::Rgba)?;
 
         let AiComputeState {
-            ref mut compensation,
-            ref mut temporal,
-            ref mut seam_finder,
-            ref mut dispatches,
-        } = *state;
+            compensation,
+            temporal,
+            seam_finder,
+            ..
+        } = state;
 
         let mut stitch_options = AiFlowStitchOptions {
             images: self.images.clone(),
@@ -736,38 +852,26 @@ impl Studio1211AiCompute {
             flow,
             &mut stitch_options,
         )?;
-        if params.column_compensation != 0 {
-            let Some(comp_frame) = stitched.compensation else {
-                return Err(platform_error(
-                    ErrorCode::InternalError,
-                    "要求逐列补偿，但编排没有交出本帧的分析结果",
-                ));
-            };
-            self.tables
-                .lock()
-                .map_err(|_| {
-                    platform_error(
-                        ErrorCode::InternalError,
-                        "CompensationTableExchange 互斥量已中毒",
-                    )
-                })?
-                .publish(comp_frame.tables)?;
-        }
-
-        let lease = publish_reordered(
-            &*self.access,
-            core::mem::take(&mut outputs[0]),
-            &request.output,
-            &stitched.seam.span(),
-            needs_swap,
-        )?;
-        *dispatches += 1;
-        Ok(vec![lease])
+        Ok((stitched.seam, stitched.compensation))
     }
 }
 
 impl ComputeProviding for Studio1211AiCompute {
     fn supports(&self, request: &ComputeRequest) -> bool {
+        #[cfg(feature = "gles")]
+        if self.texture_pool.is_some() {
+            if request.kernel != AI_TEXTURE_COMPOSE_KERNEL {
+                return false;
+            }
+            let mut signature = request.clone();
+            signature.kernel = AI_COMPOSE_KERNEL.to_owned();
+            return supports_ai_compute_request(&signature)
+                && self
+                    .gles_compose
+                    .as_ref()
+                    .and_then(|b| b.lock().ok())
+                    .is_some_and(|b| b.supports_texture_geometry(&request.output));
+        }
         supports_ai_compute_request(request)
     }
 

@@ -42,6 +42,7 @@ float weight(float y,float begin,float end) {
  if(y>end)return 1.0;
  return divide(clamp(y,begin,end)-begin,end-begin);
 }
+uniform int swap_output;
 void main() {
  uvec2 p=gl_GlobalInvocationID.xy;
  if(any(greaterThanEqual(p,size)))return;
@@ -69,5 +70,5 @@ void main() {
  precise vec4 low=fma(l,vec4(1.0-lw),r*lw);
  precise vec4 high=fma(hl,vec4(1.0-hw),hr*hw);
  uvec4 q=uvec4(quantize(fma(high,vec4(scale),low)));
- imageStore(outputImage,ivec2(p),vec4(q)/255.0);
+ imageStore(outputImage,ivec2(p),vec4(swap_output!=0?q.bgra:q)/255.0);
 }

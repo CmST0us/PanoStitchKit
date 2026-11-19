@@ -13,6 +13,8 @@ default = []
 gles = ["dep:pano-provider-gles"]
 # Metal 后端的配方 kernel（C++ 的 pano_recipe_studio1211_metal）。
 metal = ["dep:pano-provider-metal"]
+# CUDA 后端的配方 kernel 与推理（Linux + NVIDIA）。
+cuda = ["dep:pano-provider-nvidia"]
 
 [dependencies]
 pano-core = { path = "../core" }
@@ -25,6 +27,7 @@ pano-interop-dmabuf = { path = "../interop-dmabuf" }
 pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
 pano-provider-gles = { path = "../provider-gles", optional = true }
 pano-provider-metal = { path = "../provider-metal", optional = true }
+pano-provider-nvidia = { path = "../provider-nvidia", optional = true }
 
 [lints]
 workspace = true

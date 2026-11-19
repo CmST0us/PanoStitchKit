@@ -1411,8 +1411,6 @@ fn calculate_ai_flow_thresholds_from_views(
 
     let mut output = vec![0.0f32; first.width];
     let height = first.height as i32;
-    let height_f = height as f32;
-    let minimum_overlap = AI_FLOW_MINIMUM_OVERLAP as i32;
     let shared = SharedMut::new(&mut output);
     parallel_for_rows(first.width, |begin, end| {
         // SAFETY: 每次回调只写自己分到的列区间，`parallel_for_rows` 交出的区间互不重叠。
@@ -1434,20 +1432,24 @@ fn calculate_ai_flow_thresholds_from_views(
                 }
             }
 
-            let overlap = bottom - top;
-            if overlap < minimum_overlap {
-                output[x - begin] = 0.0;
-                continue;
-            }
-            let half = (overlap as f32 - AI_FLOW_MINIMUM_OVERLAP as f32) * 0.5;
-            let height_epsilon = height_f + THRESHOLD_EPSILON;
-            let first_limit =
-                half / (1.0 - (bottom as f32 - half) / height_epsilon) + THRESHOLD_EPSILON;
-            let second_limit = height_epsilon * half / (top as f32 + half) + THRESHOLD_EPSILON;
-            output[x - begin] = cpp_min(cpp_min(first_limit, second_limit), height_f);
+            output[x - begin] = threshold_from_bounds(bottom, top, height);
         }
     });
     Ok(output)
+}
+
+pub(crate) fn threshold_from_bounds(bottom: i32, top: i32, height: i32) -> f32 {
+    let height_f = height as f32;
+    let minimum_overlap = AI_FLOW_MINIMUM_OVERLAP as i32;
+    let overlap = bottom - top;
+    if overlap < minimum_overlap {
+        return 0.0;
+    }
+    let half = (overlap as f32 - AI_FLOW_MINIMUM_OVERLAP as f32) * 0.5;
+    let height_epsilon = height_f + THRESHOLD_EPSILON;
+    let first_limit = half / (1.0 - (bottom as f32 - half) / height_epsilon) + THRESHOLD_EPSILON;
+    let second_limit = height_epsilon * half / (top as f32 + half) + THRESHOLD_EPSILON;
+    cpp_min(cpp_min(first_limit, second_limit), height_f)
 }
 
 /// 每个 RGBA8 字节对的归一化 half 差值的绝对值，`[a * 256 + b]`。

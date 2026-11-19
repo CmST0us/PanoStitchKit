@@ -407,17 +407,38 @@ pub fn compute_exposure_block_analysis(
     prepass: &ExposureHistogramPrepass,
     options: &ExposureBlockAnalysisOptions,
 ) -> Result<ExposureBlockAnalysis> {
+    let mask_fits = prepass.columns.len() == prepass.width
+        && prepass.mask_row_stride >= prepass.width
+        && prepass
+            .height
+            .checked_mul(prepass.mask_row_stride)
+            .is_some_and(|required| prepass.comparison_mask.len() >= required);
+    if !mask_fits {
+        return Err(contract_error(
+            ErrorCode::InvalidArgument,
+            "exposure prepass comparison mask is inconsistent with its dimensions",
+        ));
+    }
+
+    analyze_columns(prepass.height, &prepass.columns, options)
+}
+
+pub(super) fn analyze_columns(
+    image_height: usize,
+    columns: &[super::ExposureHistogramColumnStatistics],
+    options: &ExposureBlockAnalysisOptions,
+) -> Result<ExposureBlockAnalysis> {
     const CURVE_EPSILON: f32 = 1e-5;
-    if prepass.width == 0 || prepass.height == 0 || prepass.columns.len() != prepass.width {
+    if columns.is_empty() || image_height == 0 {
         return Err(contract_error(
             ErrorCode::InvalidArgument,
             "exposure block analysis needs a non-empty, internally consistent prepass",
         ));
     }
-    if !fits_i32(prepass.width)
-        || !fits_i32(prepass.height)
+    if !fits_i32(columns.len())
+        || !fits_i32(image_height)
         || options.block_count == 0
-        || options.block_count > prepass.width
+        || options.block_count > columns.len()
         || !fits_i32(options.block_count)
     {
         return Err(contract_error(
@@ -436,25 +457,13 @@ pub fn compute_exposure_block_analysis(
             "exposure block-analysis coefficients are invalid",
         ));
     }
-    let mask_fits = prepass.mask_row_stride >= prepass.width
-        && prepass
-            .height
-            .checked_mul(prepass.mask_row_stride)
-            .is_some_and(|required| prepass.comparison_mask.len() >= required);
-    if !mask_fits {
-        return Err(contract_error(
-            ErrorCode::InvalidArgument,
-            "exposure prepass comparison mask is inconsistent with its dimensions",
-        ));
-    }
-
-    let width = prepass.width as i32;
-    let height = prepass.height as i32;
+    let width = columns.len() as i32;
+    let height = image_height as i32;
     let block_count = options.block_count as i32;
     let count = options.block_count;
     let nominal_block_width = width / block_count;
     let filter_alpha = if options.curve_filter_alpha < 0.0 {
-        exposure_curve_filter_alpha(prepass.width)
+        exposure_curve_filter_alpha(columns.len())
     } else {
         options.curve_filter_alpha
     };
@@ -464,9 +473,9 @@ pub fn compute_exposure_block_analysis(
         options.boundary_suppression_radius
     };
 
-    let mut upper_curve = vec![0.0_f32; prepass.width];
-    let mut lower_curve = vec![0.0_f32; prepass.width];
-    for (column, source) in prepass.columns.iter().enumerate() {
+    let mut upper_curve = vec![0.0_f32; columns.len()];
+    let mut lower_curve = vec![0.0_f32; columns.len()];
+    for (column, source) in columns.iter().enumerate() {
         let gray = &source.gray_info;
         upper_curve[column] = (gray[0] * 255.0) / (gray[1] + CURVE_EPSILON);
         lower_curve[column] = (gray[2] * 255.0) / (gray[3] + CURVE_EPSILON);
@@ -492,7 +501,7 @@ pub fn compute_exposure_block_analysis(
         let end = layout.block_end_columns[block_index];
         let mut strongly_overlapped_columns = 0_u32;
         for column in begin..end {
-            let source = &prepass.columns[column as usize];
+            let source = &columns[column as usize];
             let raw_overlap = source.upper_valid_height + source.lower_valid_height - height;
             let overlap = raw_overlap.clamp(0, height);
             let overlap_float = overlap as f32;
@@ -543,7 +552,7 @@ pub fn compute_exposure_block_analysis(
 
     let histogram_block_width =
         ((i64::from(width) + i64::from(block_count) - 1) / i64::from(block_count)).max(1) as i32;
-    for (column, source) in prepass.columns.iter().enumerate() {
+    for (column, source) in columns.iter().enumerate() {
         let block_index = (column as i32 / histogram_block_width).min(block_count - 1);
         let block = &mut blocks[block_index as usize];
         for bin in 0..24 {

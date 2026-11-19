@@ -290,6 +290,7 @@ pub fn resize_area(image: &ImageSpan<'_>, width: usize, height: usize) -> Result
 ///
 /// 当输入小于两级下采样的契约尺寸（`1536×192`）时返回 [`ErrorCode::Unsupported`]。
 pub fn prepare_image(image: &ImageSpan<'_>) -> Result<PreparedImage> {
+    let _profile = pano_core::profile::ProfileScope::new("hp.prepare_image");
     image.validate()?;
     if image.descriptor.width < 1536 || image.descriptor.height < 192 {
         return Err(Error::new(

@@ -50,6 +50,8 @@ mod imp;
 #[path = "unavailable.rs"]
 mod imp;
 mod tensor_read;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use imp::load_graph as load_cuda_graph;
 
 /// Core ML 的计算单元策略，数值与 `MLComputeUnits` 一致。
 ///
