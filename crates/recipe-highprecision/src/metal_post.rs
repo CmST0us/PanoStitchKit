@@ -4,9 +4,10 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use pano_contracts::{ChannelOrder, SampleType};
+use pano_contracts::{ChannelOrder, SampleType, SeamColumnRoi};
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::ImageSpan;
 use pano_provider_metal::{
@@ -35,6 +36,8 @@ struct Params {
     slot: u32,
     axis: u32,
     taps: u32,
+    col_begin: u32,
+    col_count: u32,
 }
 
 impl Default for Params {
@@ -45,6 +48,8 @@ impl Default for Params {
             slot: 0,
             axis: 0,
             taps: 0,
+            col_begin: 0,
+            col_count: 0,
         }
     }
 }
@@ -78,12 +83,17 @@ impl State {
         buffers: &[MetalObject],
     ) -> Status {
         let pipeline = self.ctx.compute_pipeline(name)?;
+        let dispatch_width = if p.col_count != 0 {
+            p.col_count as usize
+        } else {
+            p.w as usize
+        };
         let d = ComputeDispatch {
             pipeline,
             textures: &[],
             constants: (&raw const p).cast::<c_void>(),
             constants_size: core::mem::size_of::<Params>(),
-            width: p.w as usize,
+            width: dispatch_width,
             height: p.h as usize,
             buffers,
         };
@@ -222,6 +232,7 @@ impl State {
 #[derive(Clone)]
 pub struct MetalPost {
     state: Arc<Mutex<State>>,
+    column_roi: Arc<AtomicU64>,
 }
 
 impl core::fmt::Debug for MetalPost {
@@ -242,7 +253,19 @@ impl MetalPost {
         let cache = MetalResourceCache::new(&ctx);
         Ok(Self {
             state: Arc::new(Mutex::new(State { ctx, cache })),
+            column_roi: Arc::new(AtomicU64::new(SeamColumnRoi::full().pack())),
         })
+    }
+
+    /// 设置下一次 `blend` / `blend_produced` 的高分辨局部列窗口。
+    pub fn set_column_roi(&self, roi: SeamColumnRoi) {
+        self.column_roi.store(roi.pack(), Ordering::Release);
+    }
+
+    /// 读取当前生效的高分辨局部列窗口。
+    #[must_use]
+    pub fn column_roi(&self) -> SeamColumnRoi {
+        SeamColumnRoi::unpack(self.column_roi.load(Ordering::Acquire))
     }
 
     /// 在 GPU 上执行 `warp` 后处理，将对齐后的两张图写入 `output`，并返回对齐后的两张遮罩张量。
@@ -344,6 +367,7 @@ impl MetalPost {
                             slot: i as u32,
                             axis: 0,
                             taps: 0,
+                            ..Params::default()
                         },
                         &[flow_buf[i], mask_buf[i], faded[i].buffer, cleared[i].buffer],
                     )?;
@@ -356,6 +380,7 @@ impl MetalPost {
                             slot: i as u32,
                             axis: 1,
                             taps: 0,
+                            ..Params::default()
                         },
                         &[faded[i].buffer, cleared[i].buffer, binary[i].buffer],
                     )?;
@@ -376,6 +401,7 @@ impl MetalPost {
                             slot: i as u32,
                             axis: 0,
                             taps: 0,
+                            ..Params::default()
                         },
                         &[
                             eroded[0].buffer,
@@ -393,6 +419,7 @@ impl MetalPost {
                             slot: 2,
                             axis: 0,
                             taps: 9,
+                            ..Params::default()
                         },
                         &[repair[i].buffer, t_buf, mid[i].buffer],
                     )?;
@@ -405,6 +432,7 @@ impl MetalPost {
                             slot: 2,
                             axis: 1,
                             taps: 9,
+                            ..Params::default()
                         },
                         &[mid[i].buffer, t_buf, blurred[i].buffer],
                     )?;
@@ -429,6 +457,7 @@ impl MetalPost {
                             slot: 0,
                             axis: 0,
                             taps: 0,
+                            ..Params::default()
                         },
                         &[repaired[i].buffer, in_image[i], out_image[i].buffer],
                     )?;
@@ -500,6 +529,15 @@ impl MetalPost {
                 "Invalid Metal blend output",
             ));
         }
+        let roi = self.column_roi();
+        if roi.is_skip() {
+            return Ok(());
+        }
+        let (col_begin, col_count) = if roi.col_count > 0 && (roi.col_count as usize) < w {
+            (roi.col_begin % w as u32, roi.col_count)
+        } else {
+            (0, 0)
+        };
         let _pool = AutoreleasePool::new();
         let out = s.destination("blend.output", output, stride, images, true)?;
         let ctx_clone = s.ctx.clone();
@@ -554,6 +592,7 @@ impl MetalPost {
                         slot: 3,
                         axis: 0,
                         taps: 3,
+                        ..Params::default()
                     },
                     &[weight.buffer, t, mid.buffer],
                 )?;
@@ -566,6 +605,7 @@ impl MetalPost {
                         slot: 3,
                         axis: 1,
                         taps: 3,
+                        ..Params::default()
                     },
                     &[mid.buffer, t, blur.buffer],
                 )?;
@@ -578,6 +618,8 @@ impl MetalPost {
                         slot: 0,
                         axis: 0,
                         taps: 0,
+                        col_begin,
+                        col_count,
                     },
                     &[blur.buffer, images_gpu[0], images_gpu[1], out.buffer],
                 )

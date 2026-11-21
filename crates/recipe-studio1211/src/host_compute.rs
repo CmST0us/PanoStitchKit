@@ -83,6 +83,10 @@ use crate::compensation_tables::{
     COMPENSATION_TABLE_COUNT, CompensationTableSlot, compensation_table_channels,
     compensation_table_name, cylinder_cpst_image_index,
 };
+use crate::direct_reframe::{
+    DIRECT_REFRAME_RGBA16F_KERNEL, DirectReframeKernelParameters,
+    render_direct_reframe_rgba16f_host,
+};
 use crate::pano_mesh::{EisDualCameraCpuMesh, PanoMeshTexCoord};
 use crate::pano_rect::{
     AiSepCpstPayload, EisCpuCylinderOptions, PanoRectBgra8Pair, PanoRectMaskPair, PanoRectSrgbMask,
@@ -1736,6 +1740,114 @@ impl Studio1211HostCompute {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         Ok(vec![lease])
     }
+
+    fn submit_direct_reframe_rgba16f(
+        &self,
+        request: &ComputeRequest,
+        images: &[ImageSurface],
+        buffers: &[BufferSurface],
+        parameters: &[u8],
+        outputs: &mut [WritableLease],
+    ) -> Result<Vec<ResourceLease>> {
+        let params = decode_parameters(parameters, DirectReframeKernelParameters::from_bytes)?;
+        if params.output_width != request.output.width
+            || params.output_height != request.output.height
+            || params.mesh_width < 2
+            || params.mesh_height < 2
+        {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "DirectReframe 参数尺寸与输出描述不一致",
+            ));
+        }
+        let (Some(slave_img), Some(master_img), Some(seam_img)) =
+            (images.first(), images.get(1), images.get(2))
+        else {
+            return Err(count_mismatch());
+        };
+        let [master_buf, slave_buf] = buffers else {
+            return Err(count_mismatch());
+        };
+        let [output] = outputs else {
+            return Err(count_mismatch());
+        };
+        let mesh_points = params.mesh_width as usize * params.mesh_height as usize;
+        validate_mesh_buffers(buffers, mesh_points)?;
+        let master_mesh = read_mesh(self.access.as_ref(), master_buf, mesh_points)?;
+        let slave_mesh = read_mesh(self.access.as_ref(), slave_buf, mesh_points)?;
+
+        let slave_view = if slave_img.valid() {
+            if !is_rgba16_float(slave_img.descriptor()) {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "host DirectReframe 副目输入必须是 RGBA16Float",
+                ));
+            }
+            Some(self.access.map_read(slave_img)?)
+        } else {
+            None
+        };
+        let master_view = if master_img.valid() {
+            if !is_rgba16_float(master_img.descriptor()) {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "host DirectReframe 主目输入必须是 RGBA16Float",
+                ));
+            }
+            Some(self.access.map_read(master_img)?)
+        } else {
+            None
+        };
+        let seam_view = if seam_img.valid() {
+            if !is_bgra8(seam_img.descriptor()) {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "host DirectReframe 接缝输入必须是 BGRA8",
+                ));
+            }
+            Some(self.access.map_read(seam_img)?)
+        } else {
+            None
+        };
+
+        let slave_span = match &slave_view {
+            Some(view) => Some(as_rgba16_float(view.as_ref())?),
+            None => None,
+        };
+        let master_span = match &master_view {
+            Some(view) => Some(as_rgba16_float(view.as_ref())?),
+            None => None,
+        };
+        let seam_slice = if let Some(view) = &seam_view {
+            let plane = view.plane(0)?;
+            let w = plane.width as usize;
+            let h = plane.height as usize;
+            let extent = plane_extent(plane.data, plane.row_stride, plane.height, h, w * 4)?;
+            // SAFETY: 映射在 `seam_view` 存活期间有效，字节范围已由 `plane_extent` 校验。
+            let bytes = unsafe { core::slice::from_raw_parts(plane.data.cast_const(), extent) };
+            Some((bytes, w, h, plane.row_stride))
+        } else {
+            None
+        };
+
+        let rendered = render_direct_reframe_rgba16f_host(
+            slave_span.as_ref(),
+            master_span.as_ref(),
+            seam_slice,
+            &master_mesh,
+            &slave_mesh,
+            &params,
+        )?;
+        let lease = self.publish_cylinder(
+            request,
+            output,
+            &rendered,
+            params.output_width,
+            params.output_height,
+        )?;
+        self.dispatches.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![lease])
+    }
 }
 
 fn count_mismatch() -> Error {
@@ -1797,6 +1909,11 @@ impl ComputeProviding for Studio1211HostCompute {
                 shape(10, 2, 1, CylinderCpstKernelParameters::BYTES)
                     && is_rgba16_float(&request.output)
             }
+            DIRECT_REFRAME_RGBA16F_KERNEL => {
+                (shape(3, 2, 1, DirectReframeKernelParameters::BYTES)
+                    || shape(10, 2, 1, DirectReframeKernelParameters::BYTES))
+                    && is_rgba16_float(&request.output)
+            }
             _ => false,
         }
     }
@@ -1837,8 +1954,12 @@ impl ComputeProviding for Studio1211HostCompute {
         }
         // 所有输入必须与本 provider 同域。跨域要先由 `ResourceInterop` 协商出一条边并插入
         // 显式的 Transfer 节点——在这里"顺手读一下"就等于绕过预算与诊断。
+        let allow_optional_images = request.kernel == DIRECT_REFRAME_RGBA16F_KERNEL;
         for image in images {
             if !image.valid() {
+                if allow_optional_images {
+                    continue;
+                }
                 return Err(platform_error(ErrorCode::InvalidArgument, "输入图像面无效"));
             }
             if image.domain() != self.domain {
@@ -1867,6 +1988,9 @@ impl ComputeProviding for Studio1211HostCompute {
             CYLINDER_KERNEL => self.submit_cylinder(request, images, buffers, parameters, outputs),
             CYLINDER_CPST_KERNEL => {
                 self.submit_cylinder_cpst(request, images, buffers, parameters, outputs)
+            }
+            DIRECT_REFRAME_RGBA16F_KERNEL => {
+                self.submit_direct_reframe_rgba16f(request, images, buffers, parameters, outputs)
             }
             _ => self.submit_pano_rect(request, images, buffers, parameters, outputs),
         }

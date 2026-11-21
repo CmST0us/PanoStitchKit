@@ -20,6 +20,7 @@ pub mod interop;
 pub mod media;
 pub mod native_layout;
 pub mod p010;
+pub mod reframe;
 pub mod resource;
 pub mod resource_domain;
 pub mod warp_mesh;
@@ -60,6 +61,12 @@ pub use media::{
 };
 pub use native_layout::NativeLayoutToken;
 pub use p010::{ConstP010Image, ConstPlaneView, P010Buffer, P010Image, PlaneView};
+pub use reframe::{
+    EyeRole, FrameStitchDirective, FrustumVisibilityPlanner, GopDecodeEntry, RawFrameVisibility,
+    ReframeCamera, ReframeInterpolation, ReframeKeyframe, ReframeProjection, ReframeTrack,
+    RequiredEyes, SeamArc, SeamColumnRoi, VisibilityPlanOptions, VisibilitySummary,
+    sphere_direction_to_cylinder_uv,
+};
 pub use resource::{
     AllocationId, Generation, ResourceDescriptor, ResourceLease, ResourceOwner, WritableLease,
 };

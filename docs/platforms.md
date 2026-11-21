@@ -6,11 +6,25 @@
 | --- | --- | --- | --- |
 | 传统光流（PISFlowAB）、颜色补偿、增稳 | CPU + Metal | CPU + GLES | GLES 几何核 + GLES 多频段融合，光流在 CPU 上 |
 | AI 光流 | Core ML + Metal | RKNN FP16 + GLES，时域处理在 CPU 上 | **GLES 跑产品模型本体** + GLES 几何核，时域处理在 CPU 上 |
-| 高精度 | 支持 | CLI 不支持 | **支持：同一份 Core ML MIL 模型在 CUDA 上执行** |
+| 高精度 | 支持（Core ML + Metal 零拷贝 + 三引擎流水线） | CLI 不支持 | **支持：同一份 Core ML MIL 模型在 CUDA 上执行** |
+| DirectReframe 取景直出 | **原生 Metal 零拷贝 P010 + GOP 跳解码 + 局部列 ROI** | 主机参考路径 | 主机参考路径 |
 | 硬件解码 | VideoToolbox，HEVC Main10 | MPP，HEVC Main10 | NVDEC，HEVC Main10/Main |
 | 编码 | HEVC Main10 | HEVC Main（8-bit） | NVENC，HEVC Main10（CBR） |
 | 音频 | 不输出 | 2-byte AAC-LC 配置的单/双声道包直通 | 同 RK3588 |
 | 默认输出 | 7680×3840 | 3840×1920 | 7680×3840 |
+
+### Apple Silicon 路径（macOS arm64）
+
+- **全链路统一内存零拷贝（`METAL_DOMAIN`）**：启用 `MetalResourcePool::set_linear_bgra_image_limit(7680, 768)`，使 `HighPrecision` 推理与 `Studio1211PairCompensation` 直接在 `METAL_DOMAIN` 上借用 shared `MTLBuffer` 线性纹理，与 `VideoToolbox`（`CVPixelBuffer` shared Metal planes）、`PanoRectP010` 及 `DirectReframeP010` 构成 0 字节主机中转的全 GPU/ANE 链路。
+- **DirectReframe 取景直出**：单 Pass 反向投射融合 `Cylinder + GlobalRotation + Reframe + P010Encode`，配合全轨视锥可见性规划：
+  - 单镜头帧通过 `StageDirective::Skip` 整段跳过接缝管线，整段单目闭合 GOP 自动跳过闲置眼的 `VideoToolbox` 解码；
+  - 跨接缝帧仅对视锥覆盖的局部列弧（含 `±16px` 安全余量）派发高分辨补偿校正与融合，预热帧跳过高分辨像素写出；
+  - `--fuse-metal-post` 将光度校正与融合合并至单次 Metal 命令缓冲提交。
+- **三引擎硬件并发流水线（`--inference-prefetch`）**：
+  - 阶段 1（`pano-decode`）：`VideoToolbox` 硬件解码 + CPU 滚动网格 + `PanoRectP010` + 双目合批 `MetalPrepare::prepare_pair`；
+  - 阶段 2（`pano-prefetch`）：纯 ANE（`NNBackbone + NNFlow`）；
+  - 阶段 3（主线程）：`MetalPost::warp` + 融合 `Compensate+Blend (ROI)` + `DirectReframe → P010` + `VideoToolbox` 硬件编码。
+- **实测参考（Apple M4，8K30p 10-bit OSV → 4K30p 10-bit HEVC 高精度取景）**：全片 4,384 帧（2 分 26 秒）总耗时 `1:15.94`（平均 **57.7 fps**，纯 100% 跨接缝稳态 **~49.7 fps / 20.1 ms/帧**，经主机搬运 **0 字节/帧**）。
 
 ### NVIDIA 路径
 

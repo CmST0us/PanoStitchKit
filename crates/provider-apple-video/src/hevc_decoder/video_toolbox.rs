@@ -567,6 +567,37 @@ impl HevcDecoder {
         self.session.target.drain_to(completed)
     }
 
+    /// 排空当前 GOP 的延迟重排帧但不终止解码会话，以便跳过后续整段 GOP 后在下一 IDR 恢复。
+    ///
+    /// # Errors
+    ///
+    /// 排空或等待失败，或之前的回调失败时返回错误。
+    pub fn flush_gop(&mut self, completed: &mut Vec<DecodedFrame>) -> Status {
+        if !self.finished {
+            // SAFETY: 会话有效。
+            let status =
+                unsafe { sys::VTDecompressionSessionFinishDelayedFrames(self.session.raw) };
+            if status != NO_ERR {
+                return Err(os_status_error(
+                    "排空 GOP 延迟帧",
+                    status,
+                    ErrorCode::IoError,
+                ));
+            }
+            // SAFETY: 会话有效。
+            let status =
+                unsafe { sys::VTDecompressionSessionWaitForAsynchronousFrames(self.session.raw) };
+            if status != NO_ERR {
+                return Err(os_status_error(
+                    "等待 GOP 异步解码结束",
+                    status,
+                    ErrorCode::IoError,
+                ));
+            }
+        }
+        self.session.target.drain_to(completed)
+    }
+
     /// 排空延迟帧、等待异步解码结束，并取走全部输出。重复调用只取输出。
     ///
     /// # Errors

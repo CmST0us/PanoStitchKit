@@ -24,12 +24,14 @@ pub mod traditional;
 pub mod viewport;
 
 pub use apple_video_bridge::register_apple_metal_video;
-pub use clip_transport::{ClipTransportOptions, ClipTransportReport, transport_clip};
+pub use clip_transport::{ClipTransportOptions, ClipTransportReport, GopEyePlan, transport_clip};
 pub use high_precision::{
     HighPrecisionAssets, HighPrecisionAttachment, K_HIGH_PRECISION_BLEND_STAGE,
     K_HIGH_PRECISION_COMPENSATE_STAGE, K_HIGH_PRECISION_MODELS, K_HIGH_PRECISION_WARP_STAGE,
     attach_high_precision_compensation, build_high_precision_chain_graph,
-    high_precision_attachments, high_precision_compensation_exchange, register_high_precision,
+    high_precision_attachments, high_precision_attachments_for_session,
+    high_precision_attachments_with_reframe, high_precision_compensation_exchange,
+    register_high_precision,
 };
 pub use machine::{
     BackendReport, DMA_BUF_DEVICE, GPU_DEVICE, GpuHandles, HOST_DEVICE, Machine, MachineOptions,
@@ -45,11 +47,13 @@ pub use studio1211_bindings::{
 };
 pub use studio1211_geometry::{
     Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry,
-    make_oq101_frame_attitudes, make_oq101_geometry_sources, to_recipe_lens,
+    make_oq101_frame_attitudes, make_oq101_geometry_sources, precompute_oq101_global_rotations,
+    to_recipe_lens,
 };
 pub use traditional::{
     K_TRADITIONAL_FLOW_STAGE, K_TRADITIONAL_HOST_FLOW, TraditionalAttachment,
     build_traditional_chain_graph, register_traditional, traditional_attachments,
+    traditional_attachments_with_reframe,
 };
 
 #[cfg(target_os = "linux")]

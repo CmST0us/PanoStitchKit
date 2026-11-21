@@ -102,7 +102,9 @@ fn candidate_developer_dirs() -> Vec<Option<String>> {
         apps.sort();
         for app in apps {
             dirs.push(Some(
-                app.join("Contents/Developer").to_string_lossy().into_owned(),
+                app.join("Contents/Developer")
+                    .to_string_lossy()
+                    .into_owned(),
             ));
         }
     }

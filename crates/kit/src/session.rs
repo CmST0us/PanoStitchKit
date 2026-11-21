@@ -133,6 +133,8 @@ struct DecodeSide {
     decoders: BTreeMap<CameraId, Box<dyn VideoDecoding>>,
     // 每路已经宣告过的格式。**第一次 FormatChanged 是初次宣告，不是变化**。
     announced_formats: BTreeMap<CameraId, ImageDescriptor>,
+    // 记录各路解码器当前是否正处于已提交未排空 GOP 的活跃态。
+    active_decode: BTreeMap<CameraId, bool>,
     joiner: FrameJoiner,
     decodes: bool,
     // 计划里解码那一步声明的输出域。
@@ -164,7 +166,37 @@ impl DecodeSide {
                 "解码器满载，等 credit 后重试",
             ));
         }
+        self.active_decode.insert(camera, true);
         self.pump(camera, sink)
+    }
+
+    /// 按需跳过一路相机的该帧解码：若前一个 GOP 有未吐出的延迟帧，先局部排空再注入
+    /// 占位的空面观测，保持严格 PTS 配对与帧序连续性。
+    fn skip_sample(
+        &mut self,
+        camera: CameraId,
+        presentation_time: MediaTime,
+        duration: MediaTime,
+        sink: &mut dyn FrameSink,
+    ) -> Status {
+        if !self.decoders.contains_key(&camera) {
+            return Err(decoder_not_open());
+        }
+        if self.active_decode.get(&camera).copied().unwrap_or(false) {
+            self.decoders
+                .get_mut(&camera)
+                .ok_or_else(decoder_not_open)?
+                .drain_gop()?;
+            self.pump(camera, sink)?;
+            self.active_decode.insert(camera, false);
+        }
+        let observation = CameraObservation {
+            camera,
+            presentation_time,
+            duration,
+            image: ImageSurface::default(),
+        };
+        self.accept_observation(observation, sink)
     }
 
     /// 把这一路已经解出来的帧喂进配对器。`finish()` 也要用：解码器的重排序窗口里还
@@ -297,20 +329,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 const MAX_PACKETS: usize = 4;
+/// 三级流水线（独立解码 + 独立预取）下的压缩包输入队列深度，防止主线程渲染期间解码线程断粮。
+const SPLIT_MAX_PACKETS: usize = 16;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAMES: usize = 2;
+/// 推理预取拆分时，解码线程与预取线程之间的有界帧队列深度：
+/// 让硬件解码（VideoToolbox）与推理预取（ANE）真正并行，同时将驻留显存帧数严格封顶。
+const DECODED_FRAMES: usize = 2;
 /// 预取时输出队列的深度：给 worker 两帧的提前量，让它的主干 ANE 与主线程的 GPU 重叠，
 /// 而不是被编码器背压逼停（深度 1 时 worker 取走一帧就得等主线程消化）。
 const PREFETCH_FRAMES: usize = 2;
 const MAX_RETRIES: usize = 4096;
 
-struct Packet {
-    camera: CameraId,
-    sample: EncodedSample,
+enum PacketPayload {
+    Encoded(EncodedSample),
+    Skipped {
+        presentation_time: MediaTime,
+        duration: MediaTime,
+    },
 }
 
-fn packet_bytes(sample: &EncodedSample) -> usize {
-    sample.data.len() + sample.decoder_configuration.as_ref().map_or(0, Vec::len)
+struct Packet {
+    camera: CameraId,
+    payload: PacketPayload,
+}
+
+fn packet_bytes(payload: &PacketPayload) -> usize {
+    match payload {
+        PacketPayload::Encoded(sample) => {
+            sample.data.len() + sample.decoder_configuration.as_ref().map_or(0, Vec::len)
+        }
+        PacketPayload::Skipped { .. } => 0,
+    }
 }
 
 struct PreparedFrame {
@@ -318,13 +368,19 @@ struct PreparedFrame {
     execution: Option<Box<PreparedExecution>>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "四项生命周期标志分别对应关闭输入、强停、解码结束与整链结束"
+)]
 #[derive(Default)]
 struct PipelineState {
     packets: VecDeque<Packet>,
+    decoded: VecDeque<PreparedFrame>,
     frames: VecDeque<PreparedFrame>,
     bytes: usize,
     closing: bool,
     stopped: bool,
+    decode_done: bool,
     done: bool,
     failure: Option<Error>,
 }
@@ -332,7 +388,11 @@ struct PipelineState {
 struct PipelineShared {
     state: Mutex<PipelineState>,
     changed: Condvar,
-    // 有预取时输出队列只放一帧：预备结果只用一次，排得越多越占资源。
+    /// 压缩包输入队列上限。
+    packet_limit: usize,
+    /// 拆分出独立预取线程时的中间已解码帧队列上限（0 表示未拆分）。
+    decoded_limit: usize,
+    // 输出队列上限：推理预取给 2 帧提前量，计算预取保留 1 帧防止显存积压。
     frame_limit: usize,
 }
 
@@ -356,11 +416,25 @@ impl PipelineShared {
             .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard)
     }
 
+    fn wait_for_progress(&self, timeout: Duration) {
+        let state = lock(&self.state);
+        if state.stopped
+            || state.done
+            || state.failure.is_some()
+            || !state.frames.is_empty()
+            || (state.packets.len() < self.packet_limit && state.bytes < MAX_BYTES)
+        {
+            return;
+        }
+        let _ = self.changed.wait_timeout(state, timeout);
+    }
+
     fn stop(&self) {
         {
             let mut state = lock(&self.state);
             state.stopped = true;
             state.packets.clear();
+            state.decoded.clear();
             state.frames.clear();
             state.bytes = 0;
         }
@@ -368,6 +442,25 @@ impl PipelineShared {
     }
 
     fn push(&self, camera: CameraId, sample: EncodedSample) -> Status {
+        self.push_payload(camera, PacketPayload::Encoded(sample))
+    }
+
+    fn push_skipped(
+        &self,
+        camera: CameraId,
+        presentation_time: MediaTime,
+        duration: MediaTime,
+    ) -> Status {
+        self.push_payload(
+            camera,
+            PacketPayload::Skipped {
+                presentation_time,
+                duration,
+            },
+        )
+    }
+
+    fn push_payload(&self, camera: CameraId, payload: PacketPayload) -> Status {
         let mut state = lock(&self.state);
         if let Some(failure) = &state.failure {
             return Err(failure.clone());
@@ -379,7 +472,7 @@ impl PipelineShared {
                 "解码流水线已停止接收",
             ));
         }
-        let size = packet_bytes(&sample);
+        let size = packet_bytes(&payload);
         if size > MAX_BYTES {
             return Err(Error::new(
                 domain::KIT,
@@ -387,7 +480,7 @@ impl PipelineShared {
                 "压缩包超过流水线的 32 MiB 上限",
             ));
         }
-        if state.packets.len() == MAX_PACKETS || size > MAX_BYTES - state.bytes {
+        if state.packets.len() == self.packet_limit || size > MAX_BYTES - state.bytes {
             return Err(Error::new(
                 domain::KIT,
                 ErrorCode::WouldBlock,
@@ -395,7 +488,49 @@ impl PipelineShared {
             ));
         }
         state.bytes += size;
-        state.packets.push_back(Packet { camera, sample });
+        state.packets.push_back(Packet { camera, payload });
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn publish_decoded(
+        &self,
+        frames: FrameSet,
+        prefix: &mut Option<(StageExecutor, usize)>,
+    ) -> Status {
+        let pts = frames.first_presentation_time();
+        {
+            let mut state = lock(&self.state);
+            Timeline::event("frame.decoded", pts, self.source(), 0, 'I');
+            let mut room = TimelineScope::new("queue.wait_decoded_room", pts, self.source());
+            while !state.stopped
+                && state.failure.is_none()
+                && state.decoded.len() >= self.decoded_limit
+            {
+                state = self.wait(state);
+            }
+            room.finish();
+            if state.stopped || state.failure.is_some() {
+                return Err(Error::new(
+                    domain::KIT,
+                    ErrorCode::Cancelled,
+                    "解码流水线已取消",
+                ));
+            }
+        }
+        let execution = match prefix.as_mut() {
+            Some((executor, index)) => Some(executor.prepare_prefix(&frames, *index)?),
+            None => None,
+        };
+        let mut state = lock(&self.state);
+        if state.stopped || state.failure.is_some() {
+            return Err(Error::new(
+                domain::KIT,
+                ErrorCode::Cancelled,
+                "解码流水线已取消",
+            ));
+        }
+        state.decoded.push_back(PreparedFrame { frames, execution });
         self.changed.notify_all();
         Ok(())
     }
@@ -486,22 +621,31 @@ impl PipelineShared {
         self.changed.notify_all();
     }
 
-    /// 工作线程主体。
-    fn run(&self, decode: &Mutex<DecodeSide>, mut prefetch: Option<(StageExecutor, usize)>) {
+    /// 解码工作线程主体（阶段 1）。
+    fn run(
+        &self,
+        decode: &Mutex<DecodeSide>,
+        mut prefetch: Option<(StageExecutor, usize)>,
+        split_prefetch: bool,
+    ) {
         let work = || -> Status {
             loop {
                 let packet = {
                     let mut state = lock(&self.state);
-                    while !(state.stopped || state.closing || !state.packets.is_empty()) {
+                    while !(state.stopped
+                        || state.failure.is_some()
+                        || state.closing
+                        || !state.packets.is_empty())
+                    {
                         state = self.wait(state);
                     }
-                    if state.stopped {
+                    if state.stopped || state.failure.is_some() {
                         return Ok(());
                     }
                     let Some(packet) = state.packets.pop_front() else {
                         break;
                     };
-                    state.bytes = state.bytes.saturating_sub(packet_bytes(&packet.sample));
+                    state.bytes = state.bytes.saturating_sub(packet_bytes(&packet.payload));
                     self.changed.notify_all();
                     packet
                 };
@@ -511,9 +655,22 @@ impl PipelineShared {
                     let mut sink = PipelineSink {
                         shared: self,
                         prefetch: &mut prefetch,
+                        split_prefetch,
                     };
-                    let status =
-                        lock(decode).decode_sample(packet.camera, packet.sample.clone(), &mut sink);
+                    let status = match &packet.payload {
+                        PacketPayload::Encoded(sample) => {
+                            lock(decode).decode_sample(packet.camera, sample.clone(), &mut sink)
+                        }
+                        PacketPayload::Skipped {
+                            presentation_time,
+                            duration,
+                        } => lock(decode).skip_sample(
+                            packet.camera,
+                            *presentation_time,
+                            *duration,
+                            &mut sink,
+                        ),
+                    };
                     let Err(error) = status else {
                         break;
                     };
@@ -522,7 +679,7 @@ impl PipelineShared {
                         return Err(error);
                     }
                     let state = self.wait_briefly(lock(&self.state));
-                    if state.stopped {
+                    if state.stopped || state.failure.is_some() {
                         return Ok(());
                     }
                 }
@@ -530,6 +687,7 @@ impl PipelineShared {
             let mut sink = PipelineSink {
                 shared: self,
                 prefetch: &mut prefetch,
+                split_prefetch,
             };
             let mut side = lock(decode);
             side.drain_all(&mut sink)?;
@@ -545,21 +703,105 @@ impl PipelineShared {
             });
         let mut state = lock(&self.state);
         if let Err(error) = status {
-            if !state.stopped {
+            if !state.stopped && state.failure.is_none() {
                 state.failure = Some(error);
             }
         }
-        state.done = true;
+        state.decode_done = true;
+        if !split_prefetch {
+            state.done = true;
+        }
         state.packets.clear();
         state.bytes = 0;
         self.changed.notify_all();
     }
+
+    /// 独立推理预取工作线程主体（阶段 2）：仅运行模型主体推理（如 ANE `Backbone + NNFlow`），
+    /// 前缀（解码、网格、`PanoRect`、`MetalPrepare`）已由阶段 1（`pano-decode`）提前完成。
+    fn run_prefetch(&self, mut executor: StageExecutor, boundary_index: usize) {
+        let work = || -> Status {
+            loop {
+                let mut item = {
+                    let mut state = lock(&self.state);
+                    while !(state.stopped
+                        || state.failure.is_some()
+                        || !state.decoded.is_empty()
+                        || state.decode_done)
+                    {
+                        state = self.wait(state);
+                    }
+                    if state.stopped || state.failure.is_some() {
+                        return Ok(());
+                    }
+                    let Some(item) = state.decoded.pop_front() else {
+                        break;
+                    };
+                    // 立即唤醒解码线程，让下一帧的解码 + PanoRect + MetalPrepare 与本帧 ANE 完全并行。
+                    self.changed.notify_all();
+                    item
+                };
+                let pts = item.frames.first_presentation_time();
+                {
+                    let mut state = lock(&self.state);
+                    Timeline::event("frame.ready", pts, self.source(), 0, 'I');
+                    let mut room = TimelineScope::new("queue.wait_room", pts, self.source());
+                    while !state.stopped
+                        && state.failure.is_none()
+                        && state.frames.len() >= self.frame_limit
+                    {
+                        state = self.wait(state);
+                    }
+                    room.finish();
+                    if state.stopped || state.failure.is_some() {
+                        return Ok(());
+                    }
+                }
+                if let Some(execution) = item.execution.as_deref_mut() {
+                    executor.finish_prepared_boundary(execution)?;
+                } else {
+                    item.execution = Some(executor.prepare_until(&item.frames, boundary_index)?);
+                }
+                let mut state = lock(&self.state);
+                if state.stopped || state.failure.is_some() {
+                    return Ok(());
+                }
+                state.frames.push_back(item);
+                Timeline::event(
+                    "queue.push",
+                    pts,
+                    self.source(),
+                    i64::try_from(state.frames.len()).unwrap_or(i64::MAX),
+                    'I',
+                );
+                self.changed.notify_all();
+            }
+            Ok(())
+        };
+        let status =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+                Err(Error::new(
+                    domain::KIT,
+                    ErrorCode::InternalError,
+                    "推理预取工作线程异常",
+                ))
+            });
+        let mut state = lock(&self.state);
+        if let Err(error) = status {
+            if !state.stopped && state.failure.is_none() {
+                state.failure = Some(error);
+            }
+        }
+        state.done = true;
+        state.decoded.clear();
+        self.changed.notify_all();
+    }
 }
 
-/// 流水线：配好对的帧进输出队列，必要时先做推理预备。
+/// 流水线：配好对的帧进输出队列，必要时先交由独立预取线程或内联做推理预备。
 struct PipelineSink<'a> {
     shared: &'a PipelineShared,
     prefetch: &'a mut Option<(StageExecutor, usize)>,
+    split_prefetch: bool,
 }
 
 impl FrameSink for PipelineSink<'_> {
@@ -572,13 +814,18 @@ impl FrameSink for PipelineSink<'_> {
     }
 
     fn publish(&mut self, frames: FrameSet) -> Status {
-        self.shared.publish(frames, self.prefetch)
+        if self.split_prefetch {
+            self.shared.publish_decoded(frames, self.prefetch)
+        } else {
+            self.shared.publish(frames, self.prefetch)
+        }
     }
 }
 
 struct DecodePipeline {
     shared: Arc<PipelineShared>,
     worker: Option<JoinHandle<()>>,
+    prefetch_worker: Option<JoinHandle<()>>,
     // 启用时开过解码器的那几路。输入线程据此判断，不去碰解码侧。
     cameras: Vec<CameraId>,
 }
@@ -593,6 +840,9 @@ impl DecodePipeline {
         if let Some(worker) = self.worker.take() {
             // 工作线程自己捕获了 panic，join 的错误只可能来自那之外，忽略即可。
             let _ = worker.join();
+        }
+        if let Some(prefetch_worker) = self.prefetch_worker.take() {
+            let _ = prefetch_worker.join();
         }
     }
 }
@@ -692,6 +942,7 @@ impl PanoramaSession {
         let decode = DecodeSide {
             decoders: BTreeMap::new(),
             announced_formats: BTreeMap::new(),
+            active_decode: BTreeMap::new(),
             joiner: FrameJoiner::new(clip, epoch, cameras, JoinPolicy::default()),
             decodes,
             declared_domain: if decodes {
@@ -861,12 +1112,20 @@ impl PanoramaSession {
             ));
         }
         let prefetch = self.prefetch.take();
+        let is_compute_prefetch = prefetch.as_ref().is_some_and(|(_, index)| {
+            self.plan.stages()[*index].capability == capabilities::COMPUTE_PROVIDING
+        });
+        let split_prefetch = prefetch.is_some() && !is_compute_prefetch;
         let shared = Arc::new(PipelineShared {
             state: Mutex::new(PipelineState::default()),
             changed: Condvar::new(),
-            frame_limit: if prefetch.as_ref().is_some_and(|(_, index)| {
-                self.plan.stages()[*index].capability == capabilities::COMPUTE_PROVIDING
-            }) {
+            packet_limit: if split_prefetch {
+                SPLIT_MAX_PACKETS
+            } else {
+                MAX_PACKETS
+            },
+            decoded_limit: if split_prefetch { DECODED_FRAMES } else { 0 },
+            frame_limit: if is_compute_prefetch {
                 1
             } else if prefetch.is_some() {
                 PREFETCH_FRAMES
@@ -874,17 +1133,45 @@ impl PanoramaSession {
                 MAX_FRAMES
             },
         });
+        let (decode_prefetch, split_prefetch_task) = if split_prefetch {
+            let boundary_index = prefetch.as_ref().map_or(0, |(_, idx)| *idx);
+            let ane_executor = self.executor.with_registry(Arc::clone(&self.registry));
+            (prefetch, Some((ane_executor, boundary_index)))
+        } else {
+            (prefetch, None)
+        };
         let worker_shared = Arc::clone(&shared);
         let decode = Arc::clone(&self.decode);
         let spawned = std::thread::Builder::new()
             .name("pano-decode".to_owned())
-            .spawn(move || worker_shared.run(&decode, prefetch));
+            .spawn(move || worker_shared.run(&decode, decode_prefetch, split_prefetch));
         let worker = spawned.map_err(|error| {
             Error::new(domain::KIT, ErrorCode::InternalError, error.to_string())
         })?;
+        let prefetch_worker = if let Some((executor, boundary_index)) = split_prefetch_task {
+            let prefetch_shared = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name("pano-prefetch".to_owned())
+                .spawn(move || prefetch_shared.run_prefetch(executor, boundary_index))
+            {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    shared.stop();
+                    let _ = worker.join();
+                    return Err(Error::new(
+                        domain::KIT,
+                        ErrorCode::InternalError,
+                        error.to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         self.pipeline = Some(DecodePipeline {
             shared,
             worker: Some(worker),
+            prefetch_worker,
             cameras,
         });
         Ok(())
@@ -1020,6 +1307,53 @@ impl PanoramaSession {
             ready: &mut self.ready,
         };
         side.decode_sample(camera, sample, &mut sink)
+    }
+
+    /// 按需跳过一路相机的该帧解码（用于 GOP 级单镜头直出），仅向配对器登记时间戳占位。
+    ///
+    /// # Errors
+    ///
+    /// 流水线队列满返回 [`ErrorCode::WouldBlock`]；计划不从解码开始、终态或未开解码器时报错。
+    pub fn submit_skipped_sample(
+        &mut self,
+        camera: CameraId,
+        presentation_time: MediaTime,
+        duration: MediaTime,
+    ) -> Status {
+        if let Some(pipeline) = &self.pipeline {
+            if !pipeline.cameras.contains(&camera) {
+                return Err(decoder_not_open());
+            }
+            return pipeline
+                .shared
+                .push_skipped(camera, presentation_time, duration);
+        }
+        if !self.decodes {
+            return Err(Error::new(
+                domain::KIT,
+                ErrorCode::InvalidArgument,
+                "这个计划不从解码开始；不能跳过编码样本",
+            ));
+        }
+        let state = self.coordinator.state();
+        if state.is_terminal() {
+            return Err(Error::new(
+                domain::KIT,
+                ErrorCode::NotReady,
+                "终态会话不可复用；新片段或 seek 需要新的会话",
+            )
+            .with("state", state));
+        }
+        let mut side = lock(&self.decode);
+        if !side.decoders.contains_key(&camera) {
+            return Err(decoder_not_open());
+        }
+        self.input_started = true;
+        let mut sink = DirectSink {
+            coordinator: &mut self.coordinator,
+            ready: &mut self.ready,
+        };
+        side.skip_sample(camera, presentation_time, duration, &mut sink)
     }
 
     /// 这个会话的输出是**编码样本**吗。由已冻结的计划决定。
@@ -1381,6 +1715,32 @@ impl PanoramaSession {
     #[must_use]
     pub fn failure(&self) -> Option<&Error> {
         self.coordinator.failure()
+    }
+
+    /// 执行器实际派发的 stage 累计次数。
+    #[must_use]
+    pub fn executor_dispatch_count(&self) -> usize {
+        self.executor.dispatch_count()
+    }
+
+    /// 执行器按需跳过的 stage 累计次数。
+    #[must_use]
+    pub fn executor_bypassed_count(&self) -> usize {
+        self.executor.bypassed_count()
+    }
+
+    /// 当输入提交受背压且暂无可取输出时，阻塞等待解码/预取流水线状态推进或超时，
+    /// 避免搬运主循环空转自旋。
+    pub fn wait_for_progress(&self, timeout: Duration) {
+        if self.pending_picture.is_some() {
+            std::thread::sleep(timeout.min(Duration::from_micros(250)));
+            return;
+        }
+        if let Some(pipeline) = &self.pipeline {
+            pipeline.shared.wait_for_progress(timeout);
+        } else {
+            std::thread::yield_now();
+        }
     }
 
     /// 这个会话自己的那一份注册表。

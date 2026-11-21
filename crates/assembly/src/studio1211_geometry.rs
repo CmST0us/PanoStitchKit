@@ -8,12 +8,17 @@
 use std::sync::{Arc, Mutex};
 
 use pano_camera_dji::{FactoryLensCalibration, TemperatureTimeline, TimedAttitude, VideoMetadata};
+use pano_contracts::GlobalRotation3;
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_platform::BackendDeviceId;
 use pano_recipe_studio1211::{
     eis::{oq101_pano_rolling_options, oq102_pano_rolling_options},
-    eis_rotation::{build_eis_default_direction, oq101_eis_fine_tuning, oq102_eis_fine_tuning},
-    eis_runtime::{EisSamplingFacts, sample_oq101_eis_attitude},
+    eis_rotation::{
+        build_eis_default_direction, compose_eis_and_horizontal_rotation, oq101_eis_fine_tuning,
+        oq102_eis_fine_tuning,
+    },
+    eis_runtime::{EisSamplingFacts, compose_studio_view_matrix, sample_oq101_eis_attitude},
+    global_rotation::osmo360_global_rotation,
     oq101_bindings::{Oq101AttitudeSource, Oq101BindingResources},
     oq101_configuration::Oq101Configuration,
     oq101_geometry::{Oq101FrameAttitudes, Oq101GeometryDriver, Oq101GeometrySetup},
@@ -352,6 +357,80 @@ impl Oq101AttitudeSource for Oq101MetadataAttitudes {
     fn attitudes_for(&mut self, sequence: u64) -> Result<Oq101FrameAttitudes> {
         make_oq101_frame_attitudes(&self.metadata, &self.sources, sequence as usize)
     }
+}
+
+/// 轻量预计算整条片段（或前 `frame_limit` 帧）的全局旋转矩阵序列，不计算 rolling 网格。
+///
+/// `DirectReframe` 的 [`FrustumVisibilityPlanner`](pano_contracts::FrustumVisibilityPlanner)
+/// 在导出启动前仅需每帧 `GlobalRotation3` 即可在毫秒级完成整条时间轴的视锥可见性分析与
+/// GOP 解码跳过规划，无需提前生成每帧的 `240×120` 网格。
+///
+/// # Errors
+///
+/// 某帧缺少姿态或曝光数据、或 `studio_view` 含非有限值时返回错误。
+pub fn precompute_oq101_global_rotations(
+    metadata: &VideoMetadata,
+    sources: &Oq101GeometrySources,
+    frame_limit: usize,
+    user_rotation: &GlobalRotation3,
+) -> Result<Vec<GlobalRotation3>> {
+    let total = if frame_limit == 0 {
+        metadata.imu_frames.len()
+    } else {
+        frame_limit.min(metadata.imu_frames.len())
+    };
+    let mut rotations = Vec::with_capacity(total);
+    for frame_index in 0..total {
+        let frame = &metadata.imu_frames[frame_index];
+        let current = frame.preferred_attitude().ok_or_else(|| {
+            missing_error("这一帧没有姿态").with("frame_index", frame_index.to_string())
+        })?;
+        if current.imu_to_world.is_empty() {
+            return Err(
+                missing_error("这一帧姿态列表为空").with("frame_index", frame_index.to_string())
+            );
+        }
+        if frame.exposure_time.len() < 2
+            || frame.exposure_time[0] < 0
+            || frame.exposure_time[1] <= 0
+        {
+            return Err(
+                missing_error("这一帧的曝光时长无效").with("frame_index", frame_index.to_string())
+            );
+        }
+        let previous_frame = neighbour(metadata, frame_index, -1);
+        let previous = if let Some(mp) = &frame.multi_previous {
+            if !mp.imu_to_world.is_empty() {
+                &mp.imu_to_world
+            } else if let Some(pf) = previous_frame {
+                &pf.imu_to_world
+            } else {
+                &current.imu_to_world
+            }
+        } else if let Some(pf) = previous_frame {
+            &pf.imu_to_world
+        } else {
+            &current.imu_to_world
+        };
+
+        let mut global_facts = sources.global_facts;
+        global_facts.vsync_position = frame.vsync_position.unwrap_or(0);
+        global_facts.exposure_numerator = frame.exposure_time[0];
+        global_facts.exposure_denominator = frame.exposure_time[1];
+
+        let global_attitude =
+            sample_oq101_eis_attitude(&global_facts, &current.imu_to_world, previous)?;
+        let eis =
+            compose_eis_and_horizontal_rotation(&global_attitude, &sources.setup.fine_tuning)?;
+        let studio_view = compose_studio_view_matrix(&sources.setup.direction, &eis);
+        if !studio_view.row_major.iter().all(|v| v.is_finite()) {
+            return Err(missing_error("预计算 Studio 视图矩阵含非有限值")
+                .with("frame_index", frame_index.to_string()));
+        }
+        let rotation = osmo360_global_rotation(&studio_view, user_rotation)?;
+        rotations.push(rotation);
+    }
+    Ok(rotations)
 }
 
 /// 将视频元数据驱动挂接到 OQ101 绑定资源中。

@@ -99,6 +99,15 @@ pub trait VideoDecoding: Send {
     /// 解码器失败时返回错误。
     fn drain(&mut self) -> Status;
 
+    /// 排空当前 GOP 内已提交的延迟帧而不关闭解码器，以便跳过后续整段 GOP 后在下一 IDR 恢复。
+    ///
+    /// # Errors
+    ///
+    /// 解码器失败时返回错误。
+    fn drain_gop(&mut self) -> Status {
+        Ok(())
+    }
+
     /// 丢弃在途工作与内部状态，用于 seek。之后属于新的 epoch。
     ///
     /// # Errors
@@ -472,6 +481,49 @@ pub trait InferenceProviding: Send + Sync {
         ))
     }
 
+    /// 是否支持将输入预处理（如 GPU 降采样）与模型主体推理（如 ANE）拆成独立两级预备。
+    fn supports_split_preparation(&self, request: &InferenceRequest) -> bool {
+        let _ = request;
+        false
+    }
+
+    /// 两级预备的第一步：仅做输入预处理，不占用模型主体推理引擎（如 ANE）。
+    ///
+    /// # Errors
+    ///
+    /// 默认实现返回 [`ErrorCode::Unsupported`]。
+    fn prepare_inputs(
+        &self,
+        request: &InferenceRequest,
+        inputs: &[ImageSurface],
+    ) -> Result<Box<dyn InferencePreparation>> {
+        let _ = (request, inputs);
+        Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::Unsupported,
+            "Split inference input preparation unavailable",
+        ))
+    }
+
+    /// 两级预备的第二步：消费 [`Self::prepare_inputs`] 产出的中间输入并执行模型主体预备推理。
+    ///
+    /// # Errors
+    ///
+    /// 默认实现返回 [`ErrorCode::Unsupported`]。
+    fn prepare_from_inputs(
+        &self,
+        request: &InferenceRequest,
+        inputs: &[ImageSurface],
+        prepared_inputs: Box<dyn InferencePreparation>,
+    ) -> Result<Box<dyn InferencePreparation>> {
+        let _ = (request, inputs, prepared_inputs);
+        Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::Unsupported,
+            "Split inference model preparation unavailable",
+        ))
+    }
+
     /// 带预备结果的提交。
     ///
     /// # Errors
@@ -502,6 +554,11 @@ pub trait InferenceProviding: Send + Sync {
     /// [`ComputeProviding::requires_per_session_instance`]。
     fn requires_per_session_instance(&self) -> bool {
         false
+    }
+
+    /// 返回 `&dyn Any` 供组合根查询具体推理实现（如原生 Metal 融合回调或局部列 ROI）。默认返回 `None`。
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
     }
 
     /// 提交。返回已发布的只读租约，顺序与传入的写租约一一对应。

@@ -33,8 +33,8 @@ use pano_provider_metal::{
     METAL_DOMAIN, MetalContext, MetalDeviceServices, MetalDomainInterop, MetalResourceAccess,
     MetalResourcePool,
     kernels::{
-        cylinder::cylinder_shader_source, p010_convert::p010_shader_source,
-        pano_rect::pano_rect_shader_source,
+        cylinder::cylinder_shader_source, direct_reframe::direct_reframe_shader_source,
+        p010_convert::p010_shader_source, pano_rect::pano_rect_shader_source,
     },
 };
 #[cfg(not(target_vendor = "apple"))]
@@ -221,10 +221,11 @@ impl Machine {
             {
                 let context = MetalContext::new();
                 let combined = format!(
-                    "{}\n{}\n{}",
+                    "{}\n{}\n{}\n{}",
                     pano_rect_shader_source(),
                     cylinder_shader_source(),
-                    p010_shader_source()
+                    p010_shader_source(),
+                    direct_reframe_shader_source(),
                 );
                 match context.initialize(&combined, false) {
                     Ok(()) => {

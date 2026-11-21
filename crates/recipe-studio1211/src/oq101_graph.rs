@@ -50,6 +50,10 @@ use crate::ai_flow::{
     AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH, AI_FLOW_OUTPUT_HEIGHT, AI_FLOW_OUTPUT_WIDTH,
     ai_flow_computation_size,
 };
+use crate::direct_reframe::{
+    DIRECT_REFRAME_P010_KERNEL, DIRECT_REFRAME_RGBA16F_KERNEL, DirectReframeKernelParameters,
+    PANO_RECT_P010_KERNEL, PanoRectP010KernelParameters,
+};
 use crate::host_compute::{
     CYLINDER_CPST_KERNEL, CYLINDER_KERNEL, CylinderCpstKernelParameters, CylinderKernelParameters,
     GLOBAL_ROTATION_KERNEL, GlobalRotationKernelParameters, NV12_ENCODE_KERNEL,
@@ -90,6 +94,8 @@ pub const OQ101_GLOBAL_ROTATION_STAGE: StageId = StageId::new(11);
 /// `RGBA16Float` → NV12（RK3588 那条出口）。**与 P010 那一步是两个不同的 stage**：绑定按
 /// `StageId` 挂，两者共用一个号会让"图里有哪一步"取决于一个布尔。
 pub const OQ101_NV12_ENCODE_STAGE: StageId = StageId::new(12);
+/// 取景直出 stage（替代 Cylinder + `GlobalRotation` [+ `P010Encode`]）。
+pub const OQ101_DIRECT_REFRAME_STAGE: StageId = StageId::new(13);
 
 /// 转码那条图的**出口格式**。
 ///
@@ -117,8 +123,21 @@ pub enum Oq101DecodeOutput {
     /// 显式 P010 转换。
     #[default]
     HostP010,
-    /// 外部纹理零拷贝。
+    /// 外部纹理零拷贝（Linux DMA-BUF）。
     NativeDmaBuf,
+    /// Apple Metal 零拷贝 P010 双平面（跳过 `P010Decode`，直接喂给 `PanoRectP010` 与 `DirectReframe`）。
+    NativeMetalP010,
+}
+
+/// 取景直出（DirectReframe）的图构建选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Oq101ReframeOptions {
+    /// 取景输出宽（像素）。
+    pub output_width: usize,
+    /// 取景输出高（像素）。
+    pub output_height: usize,
+    /// 是否由 `DirectReframe` 直接写出 P010（省掉单独的 `RGBA16Float → P010` 阶段）。
+    pub direct_p010_output: bool,
 }
 
 /// 图的开关。用结构体而不是位置参数：四个相邻的 bool 接错两个不会报错，只会换一条照样
@@ -151,8 +170,10 @@ pub struct Oq101GraphOptions {
     /// 它插进去的那一步。
     pub external_seam: bool,
     /// 解码那一步的输出落在哪个域。**与 `VideoDecoderRequest::output_domain` 是同一个值**。
-    /// `NativeDmaBuf` 时必须给一个非主机域。
+    /// `NativeDmaBuf` / `NativeMetalP010` 时必须给一个非主机域。
     pub decode_domain: ResourceDomainId,
+    /// 取景直出选项。非 `None` 时用单 Pass `DirectReframe` 替换 `Cylinder + GlobalRotation`。
+    pub reframe: Option<Oq101ReframeOptions>,
 }
 
 impl Default for Oq101GraphOptions {
@@ -166,6 +187,7 @@ impl Default for Oq101GraphOptions {
             decode_output: Oq101DecodeOutput::HostP010,
             external_seam: false,
             decode_domain: domains::HOST,
+            reframe: None,
         }
     }
 }
@@ -378,7 +400,9 @@ pub fn build_oq101_stage_graph(
         };
         // **零拷贝那条入口没有转换这一步。** 插一步 host 转换会让那条路多走一次 8K 搬运，
         // 而且**换掉数值**。
-        if options.decode_output == Oq101DecodeOutput::NativeDmaBuf {
+        if options.decode_output == Oq101DecodeOutput::NativeDmaBuf
+            || options.decode_output == Oq101DecodeOutput::NativeMetalP010
+        {
             // 域必须显式给，而且不能是主机域：零拷贝那条的整个意义就是帧不落在主机上。
             if !options.decode_domain.valid() || options.decode_domain == domains::HOST {
                 return Err(invalid("零拷贝那条入口要一个非主机的解码输出域"));
@@ -409,18 +433,19 @@ pub fn build_oq101_stage_graph(
 
     // **不是 ImageProcessing。** 两张 MRT：upper=slave、lower=master；声明成一张会让预算少
     // 算一半。探针：两眼 + 两张遮罩；两块网格 texcoord 缓冲。
+    let (pano_rect_kernel, pano_rect_param_bytes) =
+        if options.decode_output == Oq101DecodeOutput::NativeMetalP010 {
+            (PANO_RECT_P010_KERNEL, PanoRectP010KernelParameters::BYTES)
+        } else {
+            (PANO_RECT_KERNEL, PanoRectKernelParameters::BYTES)
+        };
     graph.stages.push(StageRequirement {
         stage: OQ101_PANO_RECT_STAGE,
         name: "OQ101 PanoRect".to_owned(),
         capability: capabilities::COMPUTE_PROVIDING,
         output: make_bgra8(configuration.seam_width, configuration.seam_height),
         output_count: 2,
-        compute_probe: Some(compute_probe(
-            PANO_RECT_KERNEL,
-            4,
-            2,
-            PanoRectKernelParameters::BYTES,
-        )),
+        compute_probe: Some(compute_probe(pano_rect_kernel, 4, 2, pano_rect_param_bytes)),
         requires_acceleration: require_acceleration,
         ..StageRequirement::default()
     });
@@ -493,6 +518,91 @@ pub fn build_oq101_stage_graph(
             requires_acceleration: require_acceleration,
             ..StageRequirement::default()
         });
+    }
+
+    if let Some(reframe) = options.reframe {
+        if reframe.output_width == 0 || reframe.output_height == 0 {
+            return Err(invalid("DirectReframe 输出尺寸不能为零"));
+        }
+        let image_inputs = if options.color_adjust { 10 } else { 3 };
+        let (kernel, output) = if reframe.direct_p010_output {
+            if reframe.output_width % 2 != 0 || reframe.output_height % 2 != 0 {
+                return Err(invalid("DirectReframe P010 输出宽高必须为偶数"));
+            }
+            (
+                DIRECT_REFRAME_P010_KERNEL,
+                make_p010(reframe.output_width, reframe.output_height),
+            )
+        } else {
+            (
+                DIRECT_REFRAME_RGBA16F_KERNEL,
+                make_rgba16_float(reframe.output_width, reframe.output_height),
+            )
+        };
+        graph.stages.push(StageRequirement {
+            stage: OQ101_DIRECT_REFRAME_STAGE,
+            name: if reframe.direct_p010_output {
+                "OQ101 DirectReframe → P010".to_owned()
+            } else {
+                "OQ101 DirectReframe".to_owned()
+            },
+            capability: capabilities::COMPUTE_PROVIDING,
+            output,
+            output_count: 1,
+            compute_probe: Some(compute_probe(
+                kernel,
+                image_inputs,
+                2,
+                DirectReframeKernelParameters::BYTES,
+            )),
+            requires_acceleration: require_acceleration,
+            ..StageRequirement::default()
+        });
+
+        if options.transcode {
+            let ten_bit = options.encode_input == Oq101EncodeInput::P010;
+            let encoded = if ten_bit {
+                make_p010(reframe.output_width, reframe.output_height)
+            } else {
+                make_nv12(reframe.output_width, reframe.output_height)
+            };
+            if !reframe.direct_p010_output {
+                let (stage, name, pack_kernel, bytes) = if ten_bit {
+                    (
+                        OQ101_P010_ENCODE_STAGE,
+                        "OQ101 RGBA16Float → P010",
+                        P010_ENCODE_KERNEL,
+                        P010EncodeKernelParameters::BYTES,
+                    )
+                } else {
+                    (
+                        OQ101_NV12_ENCODE_STAGE,
+                        "OQ101 RGBA16Float → NV12",
+                        NV12_ENCODE_KERNEL,
+                        Nv12EncodeKernelParameters::BYTES,
+                    )
+                };
+                graph.stages.push(StageRequirement {
+                    stage,
+                    name: name.to_owned(),
+                    capability: capabilities::COMPUTE_PROVIDING,
+                    output: encoded,
+                    output_count: 1,
+                    compute_probe: Some(compute_probe(pack_kernel, 1, 0, bytes)),
+                    requires_acceleration: require_acceleration,
+                    ..StageRequirement::default()
+                });
+            }
+            graph.stages.push(StageRequirement {
+                stage: OQ101_ENCODE_STAGE,
+                name: "OQ101 encode".to_owned(),
+                capability: capabilities::VIDEO_ENCODING,
+                output: encoded,
+                output_count: 1,
+                ..StageRequirement::default()
+            });
+        }
+        return Ok(graph);
     }
 
     // **柱面渲在它自己的分辨率上（3840×2160），不是输出分辨率。** "几何等价"不蕴含"逐像素

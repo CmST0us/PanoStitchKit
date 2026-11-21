@@ -303,27 +303,45 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
         pano_recipe_studio1211::ai_compensation::SharedAiCompensationStatistics,
     > = None;
     #[cfg(target_vendor = "apple")]
+    let mut metal_compensation_handle: Option<
+        pano_recipe_studio1211::metal_compensation::MetalCompensation,
+    > = None;
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+    let mut comp_device = host_device;
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+    let mut comp_access = host_access.clone();
+    #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+    let mut comp_domain = domains::HOST;
+    #[cfg(target_vendor = "apple")]
     if assets.gpu_compensation {
-        if let Some(gpu) = machine.gpu() {
-            if gpu.using_metal {
-                // gpu_statistics=true：裁剪+缩放+模糊+直方图+边缘统计走 Metal（与 host 同为
-                // C++ 逐字移植，fp contract off），求解器与跨帧历史仍留 host。同一句柄克隆
-                // 既作统计前置口又作校正口，共享 GPU 状态。
-                if let Ok(metal) =
-                    pano_recipe_studio1211::metal_compensation::MetalCompensation::create(
-                        false, true,
-                    )
-                {
-                    gpu_statistics = Some(metal.shared_statistics());
-                    correction_into = Some(Arc::new(move |a, b, g, dst, strides| {
-                        let (x, y) = dst.split_at_mut(1);
-                        metal.correct_into(a, b, g, [&mut *x[0], &mut *y[0]], *strides)
-                    }));
-                }
+        let apple_gpu = machine.gpu_device().zip(machine.gpu_access().cloned()).zip(
+            machine
+                .gpu_ref()
+                .filter(|gpu| gpu.using_metal)
+                .and_then(|gpu| gpu.metal_pool.clone()),
+        );
+        if let Some(((gpu_dev, gpu_acc), pool)) = apple_gpu {
+            // gpu_statistics=true：裁剪+缩放+模糊+直方图+边缘统计走 Metal（与 host 同为
+            // C++ 逐字移植，fp contract off），求解器与跨帧历史仍留 host。同一句柄克隆
+            // 既作统计前置口又作校正口，共享 GPU 状态。
+            // 同时开启 shared MTLBuffer 线性 BGRA8 纹理支持，将补偿阶段直接放在 METAL_DOMAIN，
+            // 消除 PanoRect → HighPrecision → Compensate → Blend → DirectReframe 间的整帧拷贝。
+            if let Ok(metal) =
+                pano_recipe_studio1211::metal_compensation::MetalCompensation::create(false, true)
+            {
+                pool.set_linear_bgra_image_limit(7680, 768);
+                gpu_statistics = Some(metal.shared_statistics());
+                metal_compensation_handle = Some(metal.clone());
+                correction_into = Some(Arc::new(move |a, b, g, dst, strides| {
+                    let (x, y) = dst.split_at_mut(1);
+                    metal.correct_into(a, b, g, [&mut *x[0], &mut *y[0]], *strides)
+                }));
+                comp_device = gpu_dev;
+                comp_access = gpu_acc;
+                comp_domain = pano_provider_metal::METAL_DOMAIN;
             }
         }
     }
-    let acc_comp = host_access.clone();
     // 逐路补偿走的是另一份统计会话（它自己分析 warp 后的一对上/下带），但**滤波器必须
     // 与上面那份是同一个**：同一个 GLES 上下文上的同一个前置口类型。
     #[cfg(target_os = "linux")]
@@ -336,32 +354,35 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
             gpu_statistics = Some(statistics);
         }
     }
-    #[cfg(target_os = "linux")]
-    let statistics_on_gpu = gpu_statistics.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let statistics_on_gpu = false;
+    let statistics_detail = if gpu_statistics.is_some() {
+        if cfg!(target_vendor = "apple") {
+            "Metal（统计前置 + GPU 归约）"
+        } else {
+            "GLES（GLSL 5×5 显式核 + GPU 归约）"
+        }
+    } else {
+        "主机（逐位对齐 MPS）"
+    };
 
     machine
         .registry()
-        .add_per_session(K_STUDIO1211_PAIR_COMPENSATION, host_device, move || {
-            Some(Arc::new(Studio1211PairCompensation::new(
-                acc_comp.clone(),
-                domains::HOST,
+        .add_per_session(K_STUDIO1211_PAIR_COMPENSATION, comp_device, move || {
+            #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
+            let mut provider = Studio1211PairCompensation::new(
+                comp_access.clone(),
+                comp_domain,
                 false,
                 gpu_statistics.clone(),
                 None,
                 correction_into.clone(),
-            )) as Arc<dyn ComputeProviding>)
+            );
+            #[cfg(target_vendor = "apple")]
+            if let Some(metal) = &metal_compensation_handle {
+                provider = provider.with_metal_compensation(metal.clone());
+            }
+            Some(Arc::new(provider) as Arc<dyn ComputeProviding>)
         })?;
-    machine.note_backend(
-        "recipe.compensation.statistics",
-        true,
-        if statistics_on_gpu {
-            "GLES（GLSL 5×5 显式核 + GPU 归约）"
-        } else {
-            "主机（逐位对齐 MPS）"
-        },
-    );
+    machine.note_backend("recipe.compensation.statistics", true, statistics_detail);
 
     // 4. GPU Kernel 登记
     if let Some(gpu_dev) = machine.gpu_device() {

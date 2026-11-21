@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use pano_contracts::{
     ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, ImageDescriptor,
     ImageSurface, InferencePreparation, InferenceProviding, InferenceRequest, Rect, ResourceAccess,
-    ResourceDomainId, ResourceLease, SampleType, TransferFunction, WritableLease, capabilities,
-    immediate_completion,
+    ResourceDomainId, ResourceLease, SampleType, SeamColumnRoi, TransferFunction, WritableLease,
+    capabilities, immediate_completion,
 };
 use pano_core::{Error, ErrorCode, Result, StageId, Status, domain};
 use pano_provider_apple_coreml::{CoreMlComputeUnits, CoreMlOutputView};
@@ -141,6 +141,18 @@ fn supported_geometry(width: usize, height: usize) -> bool {
         .any(|g| g.width == width && g.height == height)
 }
 
+struct PreparedInputs {
+    owner: Arc<()>,
+    sources: [ImageSurface; 2],
+    images: [PreparedImage; 2],
+}
+
+impl InferencePreparation for PreparedInputs {
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
 struct Prepared {
     owner: Arc<()>,
     sources: [ImageSurface; 2],
@@ -213,6 +225,7 @@ pub struct HighPrecisionInference {
     overlap_model_preparation: bool,
     identity: Arc<()>,
     state: Mutex<MutableState>,
+    input_prepare: Mutex<Option<MetalPrepare>>,
     prefetch: Mutex<PrefetchTools>,
     /// 会话 epoch：`reset_history` 递增。worker `prepare` 与主线程 WARP 读取它做陈旧
     /// 检测——epoch 失配的投机 `Prepared.flows` 绝不被静默消费（退化为内联重算或 `NotReady`）。
@@ -332,6 +345,7 @@ impl HighPrecisionInference {
                 pending_frame: None,
                 frames: 0,
             }),
+            input_prepare: Mutex::new(None),
             prefetch: Mutex::new(PrefetchTools {
                 prepare: None,
                 backbone: None,
@@ -367,6 +381,13 @@ impl HighPrecisionInference {
         }
         guard.compensated_blend = Some(callback);
         Ok(())
+    }
+
+    /// 设置原生 Metal 融合阶段的高分辨局部列窗口（未开启 `native_metal_post` 时为空操作）。
+    pub fn set_blend_column_roi(&self, roi: SeamColumnRoi) {
+        if let Some(ref post) = self.native_post {
+            post.set_column_roi(roi);
+        }
     }
 
     /// 已经提交成功的帧数（只在 `blend` 成功之后增长）。
@@ -434,8 +455,144 @@ impl InferenceProviding for HighPrecisionInference {
         true
     }
 
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+
     fn supports_preparation(&self, request: &InferenceRequest) -> bool {
         self.supports(request) && request.model == WARP_MODEL
+    }
+
+    fn supports_split_preparation(&self, request: &InferenceRequest) -> bool {
+        self.supports_preparation(request)
+    }
+
+    fn prepare_inputs(
+        &self,
+        request: &InferenceRequest,
+        inputs: &[ImageSurface],
+    ) -> Result<Box<dyn InferencePreparation>> {
+        if !self.supports_preparation(request) || inputs.len() != 2 {
+            return Err(Error::new(
+                domain::CONTRACTS,
+                ErrorCode::InvalidArgument,
+                "Invalid preparation request",
+            ));
+        }
+        let sources = [inputs[0].clone(), inputs[1].clone()];
+        for input in inputs {
+            if !input.valid()
+                || input.domain() != self.domain
+                || *input.descriptor() != request.input
+            {
+                return Err(Error::new(
+                    domain::CONTRACTS,
+                    ErrorCode::InvalidArgument,
+                    "Invalid preparation image",
+                ));
+            }
+            input.ready().wait()?;
+        }
+        let view0 = self.access.map_read(&inputs[0])?;
+        let view1 = self.access.map_read(&inputs[1])?;
+        let span0 = view_as_span(view0.as_ref(), inputs[0].descriptor())?;
+        let span1 = view_as_span(view1.as_ref(), inputs[1].descriptor())?;
+        let images = if self.metal_preparation {
+            let mut prep_guard = self
+                .input_prepare
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if prep_guard.is_none() {
+                *prep_guard = Some(MetalPrepare::create()?);
+            }
+            let Some(ref mp) = *prep_guard else {
+                return Err(Error::new(
+                    domain::CONTRACTS,
+                    ErrorCode::InternalError,
+                    "Missing input MetalPrepare",
+                ));
+            };
+            mp.prepare_pair([span0, span1])?
+        } else {
+            [prepare_image(&span0)?, prepare_image(&span1)?]
+        };
+        Ok(Box::new(PreparedInputs {
+            owner: self.identity.clone(),
+            sources,
+            images,
+        }))
+    }
+
+    fn prepare_from_inputs(
+        &self,
+        request: &InferenceRequest,
+        inputs: &[ImageSurface],
+        prepared_inputs: Box<dyn InferencePreparation>,
+    ) -> Result<Box<dyn InferencePreparation>> {
+        if !self.supports_preparation(request) || inputs.len() != 2 {
+            return Err(Error::new(
+                domain::CONTRACTS,
+                ErrorCode::InvalidArgument,
+                "Invalid split preparation request",
+            ));
+        }
+        let Ok(concrete) = prepared_inputs.into_any().downcast::<PreparedInputs>() else {
+            return Err(Error::new(
+                domain::CONTRACTS,
+                ErrorCode::InvalidArgument,
+                "Foreign split input preparation",
+            ));
+        };
+        if !Arc::ptr_eq(&concrete.owner, &self.identity) {
+            return Err(Error::new(
+                domain::CONTRACTS,
+                ErrorCode::InvalidArgument,
+                "Foreign split input preparation",
+            ));
+        }
+        let PreparedInputs {
+            sources, images, ..
+        } = *concrete;
+        let mut guard = self.prefetch.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.backbone.is_none() {
+            guard.backbone = Some(BackboneModel::open(&self.model_root, self.cnn_units)?);
+        }
+        let Some(ref pb) = guard.backbone else {
+            return Err(Error::new(
+                domain::CONTRACTS,
+                ErrorCode::InternalError,
+                "Missing prefetch backbone",
+            ));
+        };
+        let features = pb.predict(&images[0].color, &images[1].color)?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let tools = &mut *guard;
+        if tools.shadow_epoch != epoch {
+            tools.shadow.reset();
+            tools.shadow_epoch = epoch;
+        }
+        let flow_inputs = tools.shadow.prepare(features.clone())?;
+        let flows = match tools
+            .flow
+            .predict_views(&images[0].color, &images[1].color, &flow_inputs)
+        {
+            Ok(flows) => flows,
+            Err(e) => {
+                tools.shadow.discard();
+                return Err(e);
+            }
+        };
+        tools.shadow.commit(flows.clone())?;
+        let history_frame = tools.shadow.frame_count();
+        Ok(Box::new(Prepared {
+            owner: self.identity.clone(),
+            sources,
+            images,
+            features,
+            flows,
+            history_frame,
+            epoch,
+        }))
     }
 
     fn prepare(
@@ -503,7 +660,9 @@ impl InferenceProviding for HighPrecisionInference {
             tools.shadow_epoch = epoch;
         }
         let flow_inputs = tools.shadow.prepare(features.clone())?;
-        let flows = match tools.flow.predict_views(&images[0].color, &images[1].color, &flow_inputs)
+        let flows = match tools
+            .flow
+            .predict_views(&images[0].color, &images[1].color, &flow_inputs)
         {
             Ok(flows) => flows,
             Err(e) => {
@@ -690,8 +849,7 @@ impl InferenceProviding for HighPrecisionInference {
                         Ok(spec_flows)
                     }
                     _ => {
-                        let prefetch =
-                            self.prefetch.lock().unwrap_or_else(PoisonError::into_inner);
+                        let prefetch = self.prefetch.lock().unwrap_or_else(PoisonError::into_inner);
                         prefetch.flow.predict_views(
                             &prepared[0].color,
                             &prepared[1].color,

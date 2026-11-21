@@ -292,6 +292,16 @@ impl VideoDecoding for AppleVideoDecoding {
         Ok(())
     }
 
+    fn drain_gop(&mut self) -> Status {
+        if self.queue.finished() {
+            return Ok(());
+        }
+        let mut completed = Vec::new();
+        self.decoder.flush_gop(&mut completed)?;
+        self.enqueue(completed)?;
+        Ok(())
+    }
+
     fn flush(&mut self) -> Status {
         self.queue.reset();
         self.draining = false;

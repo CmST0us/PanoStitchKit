@@ -13,10 +13,12 @@ use pano_contracts::{
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_provider_metal::METAL_DOMAIN;
 use pano_recipe_studio1211::{
+    direct_reframe::SharedOq101ReframeSchedule,
     flow_stitch::FlowSeamBlending,
     oq101_configuration::Oq101Configuration,
     oq101_graph::{
-        OQ101_CYLINDER_STAGE, OQ101_PANO_RECT_STAGE, Oq101GraphOptions, build_oq101_stage_graph,
+        OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE, OQ101_PANO_RECT_STAGE, Oq101GraphOptions,
+        build_oq101_stage_graph,
     },
 };
 use pano_recipe_traditional::{
@@ -24,7 +26,7 @@ use pano_recipe_traditional::{
     build_traditional_stage_graph,
 };
 use pano_runtime::{
-    FrameSet, StageBinding, StageGraph, StageInputs, StageOutputs, StageRequirement,
+    FrameSet, StageBinding, StageDirective, StageGraph, StageInputs, StageOutputs, StageRequirement,
 };
 
 use crate::machine::Machine;
@@ -88,17 +90,43 @@ impl ComputeProviding for SharedTraditionalCompute {
 /// 传统光流接缝阶段绑定。
 pub struct TraditionalFlowBinding {
     compensate: bool,
+    reframe: Option<SharedOq101ReframeSchedule>,
 }
 
 impl TraditionalFlowBinding {
     /// 构造传统光流绑定。
     #[must_use]
     pub fn new(compensate: bool) -> Self {
-        Self { compensate }
+        Self {
+            compensate,
+            reframe: None,
+        }
+    }
+
+    /// 构造带取景直出按需跳过调度表的传统光流绑定。
+    #[must_use]
+    pub fn with_reframe(compensate: bool, reframe: Option<SharedOq101ReframeSchedule>) -> Self {
+        Self {
+            compensate,
+            reframe,
+        }
     }
 }
 
 impl StageBinding for TraditionalFlowBinding {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        let needs = self.reframe.as_ref().is_none_or(|schedule| {
+            schedule
+                .directive_for(frames.id().sequence)
+                .needs_seam_pipeline()
+        });
+        Ok(if needs {
+            StageDirective::Full
+        } else {
+            StageDirective::Skip
+        })
+    }
+
     fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let seams = produced.of(OQ101_PANO_RECT_STAGE);
         if seams.len() != 2 {
@@ -292,7 +320,9 @@ pub fn build_traditional_chain_graph(
     let mut inserted = false;
 
     for mut stage in base.stages {
-        if !inserted && stage.stage == OQ101_CYLINDER_STAGE {
+        if !inserted
+            && (stage.stage == OQ101_CYLINDER_STAGE || stage.stage == OQ101_DIRECT_REFRAME_STAGE)
+        {
             combined.stages.push(flow.clone());
             stage.depends_on = vec![K_TRADITIONAL_FLOW_STAGE];
             inserted = true;
@@ -304,7 +334,7 @@ pub fn build_traditional_chain_graph(
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::InvalidArgument,
-            "图里没有 Cylinder，插不进传统光流",
+            "图里没有 Cylinder 或 DirectReframe，插不进传统光流",
         ));
     }
 
@@ -322,8 +352,17 @@ pub struct TraditionalAttachment {
 /// 创建传统光流阶段挂接绑定。
 #[must_use]
 pub fn traditional_attachments(compensate: bool) -> Vec<TraditionalAttachment> {
+    traditional_attachments_with_reframe(compensate, None)
+}
+
+/// 创建支持取景直出按需跳过的传统光流阶段挂接绑定。
+#[must_use]
+pub fn traditional_attachments_with_reframe(
+    compensate: bool,
+    reframe: Option<SharedOq101ReframeSchedule>,
+) -> Vec<TraditionalAttachment> {
     vec![TraditionalAttachment {
         stage: K_TRADITIONAL_FLOW_STAGE,
-        binding: Arc::new(TraditionalFlowBinding::new(compensate)),
+        binding: Arc::new(TraditionalFlowBinding::with_reframe(compensate, reframe)),
     }]
 }

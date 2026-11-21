@@ -31,11 +31,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pano_contracts::{
     BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ImageDescriptor, ImageSurface,
-    ResourceLease, SampleType, TransferFunction, WritableLease, immediate_completion,
+    ResourceLease, SampleType, TransferFunction, WritableLease, bt709_limited_parameters,
+    immediate_completion,
 };
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_metal::kernels::cylinder::{
     CylinderCompensationScalars, CylinderOptions, CylinderResources, encode_cylinder_into,
+};
+use pano_provider_metal::kernels::direct_reframe::{
+    DirectReframeResources, DirectReframeUniforms, PanoRectP010Resources,
+    encode_direct_reframe_p010_into, encode_direct_reframe_rgba16f_into,
+    encode_pano_rect_p010_into, flags as dr_flags, make_pano_rect_p010_uniforms,
 };
 use pano_provider_metal::kernels::global_rotation::{
     GlobalRotation3, encode_global_rotation_into, prepare_global_rotation,
@@ -46,7 +52,10 @@ use pano_provider_metal::kernels::p010_convert::{
 use pano_provider_metal::kernels::pano_rect::{
     PanoRectGeometry, PanoRectResources, encode_pano_rect_into,
 };
-use pano_provider_metal::resource_cache::as_bytes;
+use pano_provider_metal::objc_runtime::PIXEL_FORMAT_RGBA8_UNORM;
+use pano_provider_metal::resource_cache::{
+    STORAGE_MODE_SHARED, TEXTURE_USAGE_SHADER_READ, TextureDescriptor, as_bytes,
+};
 use pano_provider_metal::{
     METAL_DOMAIN, MetalCommandBatch, MetalContext, MetalObject, MetalResourceCache,
     MetalResourcePool,
@@ -54,6 +63,10 @@ use pano_provider_metal::{
 
 use crate::compensation_tables::{
     CYLINDER_CPST_FIRST_TABLE_INPUT, CompensationTableSlot, cylinder_cpst_image_index,
+};
+use crate::direct_reframe::{
+    DIRECT_REFRAME_P010_KERNEL, DIRECT_REFRAME_RGBA16F_KERNEL, DirectReframeKernelParameters,
+    PANO_RECT_P010_KERNEL, PanoRectP010KernelParameters, reframe_flags,
 };
 use crate::host_compute::{
     CYLINDER_CPST_KERNEL, CYLINDER_KERNEL, CylinderCpstKernelParameters, CylinderKernelParameters,
@@ -932,6 +945,301 @@ impl Studio1211MetalCompute {
         state.dispatches += 1;
         Ok(vec![lease])
     }
+
+    fn dummy_texture(state: &mut State) -> Result<MetalObject> {
+        state.cache.texture(
+            "studio1211.direct_reframe.dummy_1x1",
+            &TextureDescriptor {
+                width: 1,
+                height: 1,
+                pixel_format: PIXEL_FORMAT_RGBA8_UNORM,
+                usage: TEXTURE_USAGE_SHADER_READ,
+                storage_mode: STORAGE_MODE_SHARED,
+            },
+        )
+    }
+
+    fn submit_pano_rect_p010(
+        &self,
+        state: &mut State,
+        request: &ComputeRequest,
+        images: &[ImageSurface],
+        buffers: &[BufferSurface],
+        parameters: &[u8],
+        outputs: &mut [WritableLease],
+    ) -> Result<Vec<ResourceLease>> {
+        let [master, slave, master_mask, slave_mask] = images else {
+            return Err(count_mismatch());
+        };
+        let [master_uv, slave_uv] = buffers else {
+            return Err(count_mismatch());
+        };
+        let [lower, upper] = &*outputs else {
+            return Err(count_mismatch());
+        };
+        if !is_p010(master.descriptor()) || !is_p010(slave.descriptor()) {
+            return Err(platform_error(
+                ErrorCode::IncompatibleSurface,
+                "PanoRect P010 的两眼输入必须是原生 P010",
+            ));
+        }
+        if !is_mask(master_mask.descriptor()) || !is_mask(slave_mask.descriptor()) {
+            return Err(platform_error(
+                ErrorCode::IncompatibleSurface,
+                "PanoRect P010 的两张遮罩必须是 4 通道 8 位，且显式标明 sRGB 或线性编码",
+            ));
+        }
+        let params = decode(parameters, PanoRectP010KernelParameters::from_bytes)?;
+        if params.output_width != request.output.width
+            || params.output_height != request.output.height
+            || params.mesh_width < 2
+            || params.mesh_height < 2
+        {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "PanoRect P010 参数尺寸与请求描述不符",
+            ));
+        }
+        validate_mesh_buffers(buffers, params.mesh_width, params.mesh_height)?;
+        let panorama_height = if params.panorama_height != 0 {
+            params.panorama_height
+        } else {
+            params.output_height
+        };
+        let col_begin = params.col_begin.min(params.output_width);
+        let col_end = if params.col_end == 0 {
+            params.output_width
+        } else {
+            params.col_end.min(params.output_width)
+        };
+        let uniforms = make_pano_rect_p010_uniforms(
+            params.output_width,
+            params.output_height,
+            panorama_height,
+            params.first_row,
+            params.mesh_width,
+            params.mesh_height,
+            col_begin,
+            col_end,
+        );
+        let resources = PanoRectP010Resources {
+            master_y: self.pool.texture_for(master.lease().descriptor(), 0)?,
+            master_cbcr: self.pool.texture_for(master.lease().descriptor(), 1)?,
+            slave_y: self.pool.texture_for(slave.lease().descriptor(), 0)?,
+            slave_cbcr: self.pool.texture_for(slave.lease().descriptor(), 1)?,
+            master_mask: self.texture(master_mask)?,
+            slave_mask: self.texture(slave_mask)?,
+            out_lower: self.pool.texture_for(lower.descriptor(), 0)?,
+            out_upper: self.pool.texture_for(upper.descriptor(), 0)?,
+            master_mesh: self.pool.buffer_for(master_uv.lease().descriptor())?,
+            slave_mesh: self.pool.buffer_for(slave_uv.lease().descriptor())?,
+        };
+        let context = &self.context;
+        // SAFETY: 所有纹理与网格缓冲均来自 Metal 池，调用期间由输入租约保活，立即提交并等待。
+        unsafe {
+            encode_pano_rect_p010_into(context, &resources, &uniforms, core::ptr::null_mut())
+        }?;
+        let mut published = Vec::with_capacity(outputs.len());
+        for output in outputs.iter_mut() {
+            published.push(core::mem::take(output).publish(immediate_completion())?);
+        }
+        state.dispatches += 1;
+        Ok(published)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "DirectReframe 单 Pass 同时支持 P010/RGBA16F 双眼、单目跳过与 CPST 绑定"
+    )]
+    fn submit_direct_reframe(
+        &self,
+        state: &mut State,
+        request: &ComputeRequest,
+        images: &[ImageSurface],
+        buffers: &[BufferSurface],
+        parameters: &[u8],
+        outputs: &mut [WritableLease],
+    ) -> Result<Vec<ResourceLease>> {
+        let p010_output = request.kernel == DIRECT_REFRAME_P010_KERNEL;
+        let (Some(slave), Some(master), Some(seam)) =
+            (images.first(), images.get(1), images.get(2))
+        else {
+            return Err(count_mismatch());
+        };
+        let [master_uv, slave_uv] = buffers else {
+            return Err(count_mismatch());
+        };
+        let [output] = outputs else {
+            return Err(count_mismatch());
+        };
+        let params = decode(parameters, DirectReframeKernelParameters::from_bytes)?;
+        if params.output_width != request.output.width
+            || params.output_height != request.output.height
+            || params.mesh_width < 2
+            || params.mesh_height < 2
+        {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "DirectReframe 参数尺寸与请求输出描述不符",
+            ));
+        }
+        if !slave.valid() && !master.valid() {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "DirectReframe 至少需要一路有效鱼眼输入",
+            ));
+        }
+        validate_mesh_buffers(buffers, params.mesh_width, params.mesh_height)?;
+        let dummy = Self::dummy_texture(state)?;
+
+        let mut p010_eyes = (params.flags & reframe_flags::P010_EYES) != 0;
+        let mut shader_flags = 0_u32;
+
+        let mut resolve_eye =
+            |surface: &ImageSurface, bit: u32| -> Result<(MetalObject, MetalObject)> {
+                if !surface.valid() {
+                    return Ok((dummy, dummy));
+                }
+                shader_flags |= bit;
+                if is_p010(surface.descriptor()) {
+                    p010_eyes = true;
+                    Ok((
+                        self.pool.texture_for(surface.lease().descriptor(), 0)?,
+                        self.pool.texture_for(surface.lease().descriptor(), 1)?,
+                    ))
+                } else if is_rgba16_float(surface.descriptor()) {
+                    Ok((
+                        self.pool.texture_for(surface.lease().descriptor(), 0)?,
+                        dummy,
+                    ))
+                } else {
+                    Err(platform_error(
+                        ErrorCode::IncompatibleSurface,
+                        "DirectReframe 鱼眼输入必须是原生 P010 或 RGBA16Float",
+                    ))
+                }
+            };
+
+        let (slave_plane0, slave_plane1) = resolve_eye(slave, dr_flags::HAS_SLAVE)?;
+        let (master_plane0, master_plane1) = resolve_eye(master, dr_flags::HAS_MASTER)?;
+        if p010_eyes {
+            shader_flags |= dr_flags::P010_EYES;
+        }
+
+        let seam_texture = if (params.flags & reframe_flags::HAS_SEAM) != 0 && seam.valid() {
+            if !is_bgra8(seam.descriptor()) {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "DirectReframe 的 seam 输入必须是 BGRA8",
+                ));
+            }
+            shader_flags |= dr_flags::HAS_SEAM;
+            self.texture(seam)?
+        } else {
+            dummy
+        };
+
+        let mut cpst_weight = params.cpst_weight;
+        let mut table_handles = [dummy; 7];
+        if images.len() == 10 && cpst_weight > 0.0 {
+            let all_valid = images[3..10].iter().all(ImageSurface::valid);
+            if all_valid {
+                for (dst, src) in table_handles.iter_mut().zip(&images[3..10]) {
+                    *dst = self.texture(src)?;
+                }
+            } else {
+                cpst_weight = 0.0;
+            }
+        } else {
+            cpst_weight = 0.0;
+        }
+
+        let output_plane0 = self.pool.texture_for(output.descriptor(), 0)?;
+        let output_plane1 = if p010_output {
+            self.pool.texture_for(output.descriptor(), 1)?
+        } else {
+            core::ptr::null_mut()
+        };
+
+        let resources = DirectReframeResources {
+            slave_plane0,
+            slave_plane1,
+            master_plane0,
+            master_plane1,
+            seam_texture,
+            factor00: table_handles[0],
+            factor01: table_handles[1],
+            alpha: table_handles[2],
+            edge_factor00: table_handles[4],
+            edge_factor01: table_handles[5],
+            edge_alpha: table_handles[6],
+            output_plane0,
+            output_plane1,
+            master_mesh: self.pool.buffer_for(master_uv.lease().descriptor())?,
+            slave_mesh: self.pool.buffer_for(slave_uv.lease().descriptor())?,
+        };
+
+        let aspect = params.output_width as f32 / params.output_height as f32;
+        let half_fov = params.fov_deg.to_radians() * 0.5;
+        let tan_half_y = half_fov.tan();
+        let tan_half_x = tan_half_y * aspect;
+        let stereo_scale = (half_fov * 0.5).tan();
+        let m = params.m_reframe;
+
+        let uniforms = DirectReframeUniforms {
+            m_row0: [m[0], m[1], m[2], tan_half_x],
+            m_row1: [m[3], m[4], m[5], tan_half_y],
+            m_row2: [m[6], m[7], m[8], aspect],
+            dims_proj: [
+                params.output_width,
+                params.output_height,
+                params.projection,
+                shader_flags,
+            ],
+            mesh_dims: [params.mesh_width, params.mesh_height, 0, 0],
+            stitch_params: [
+                params.stitch_width,
+                params.texture_scale,
+                params.ext_alpha_ratio,
+                params.edge_ext_alpha_ratio,
+            ],
+            blend_params: [cpst_weight, half_fov, stereo_scale, 0.0],
+            bt709: *bt709_limited_parameters(),
+        };
+
+        let context = &self.context;
+        let encode = |command: MetalObject| {
+            if p010_output {
+                // SAFETY: 资源来自池或缓存且类型匹配，在完成前保活。
+                unsafe { encode_direct_reframe_p010_into(context, &resources, &uniforms, command) }
+            } else {
+                // SAFETY: 同上。
+                unsafe {
+                    encode_direct_reframe_rgba16f_into(context, &resources, &uniforms, command)
+                }
+            }
+        };
+
+        let mut batched = false;
+        if let Some(pending) = state.pending_batch.take() {
+            for image in images.iter().filter(|img| img.valid()) {
+                pending.hold(image.lease().clone());
+            }
+            for buffer in buffers {
+                pending.hold(buffer.lease().clone());
+            }
+            batched = pending.append(encode, true)?;
+            if batched {
+                state.fused_submissions += 1;
+            }
+        }
+        if !batched {
+            encode(core::ptr::null_mut())?;
+        }
+        let lease = core::mem::take(output).publish(immediate_completion())?;
+        state.dispatches += 1;
+        Ok(vec![lease])
+    }
 }
 
 fn count_mismatch() -> Error {
@@ -966,11 +1274,24 @@ impl ComputeProviding for Studio1211MetalCompute {
             PANO_RECT_KERNEL => {
                 shape(4, 2, 2, PanoRectKernelParameters::BYTES) && is_bgra8(&request.output)
             }
+            PANO_RECT_P010_KERNEL => {
+                shape(4, 2, 2, PanoRectP010KernelParameters::BYTES) && is_bgra8(&request.output)
+            }
             CYLINDER_KERNEL => {
                 shape(3, 2, 1, CylinderKernelParameters::BYTES) && is_rgba16_float(&request.output)
             }
             CYLINDER_CPST_KERNEL => {
                 shape(10, 2, 1, CylinderCpstKernelParameters::BYTES)
+                    && is_rgba16_float(&request.output)
+            }
+            DIRECT_REFRAME_P010_KERNEL => {
+                (shape(3, 2, 1, DirectReframeKernelParameters::BYTES)
+                    || shape(10, 2, 1, DirectReframeKernelParameters::BYTES))
+                    && is_p010(&request.output)
+            }
+            DIRECT_REFRAME_RGBA16F_KERNEL => {
+                (shape(3, 2, 1, DirectReframeKernelParameters::BYTES)
+                    || shape(10, 2, 1, DirectReframeKernelParameters::BYTES))
                     && is_rgba16_float(&request.output)
             }
             GLOBAL_ROTATION_KERNEL => {
@@ -1017,11 +1338,17 @@ impl ComputeProviding for Studio1211MetalCompute {
         {
             return Err(count_mismatch());
         }
-        // 所有资源都必须已经在 Metal 域上。这个 adapter 不做跨域搬运。
-        if images
-            .iter()
-            .any(|image| !image.valid() || image.domain() != METAL_DOMAIN)
-        {
+        let kernel = request.kernel.as_str();
+        let allow_optional_images =
+            kernel == DIRECT_REFRAME_P010_KERNEL || kernel == DIRECT_REFRAME_RGBA16F_KERNEL;
+        // 所有有效资源都必须已经在 Metal 域上。这个 adapter 不做跨域搬运。
+        if images.iter().any(|image| {
+            if allow_optional_images && !image.valid() {
+                false
+            } else {
+                !image.valid() || image.domain() != METAL_DOMAIN
+            }
+        }) {
             return Err(platform_error(
                 ErrorCode::IncompatibleSurface,
                 "输入图像无效或不在 Metal 资源域上",
@@ -1046,10 +1373,10 @@ impl ComputeProviding for Studio1211MetalCompute {
             ));
         }
 
-        let kernel = request.kernel.as_str();
         let batch_of = |index: usize| {
             images
                 .get(index)
+                .filter(|image| image.valid())
                 .and_then(|image| self.pool.batch_for(image.lease().descriptor()))
         };
         let mut incoming = None;
@@ -1061,7 +1388,10 @@ impl ComputeProviding for Studio1211MetalCompute {
                         incoming = None;
                     }
                 }
-                CYLINDER_CPST_KERNEL | CYLINDER_KERNEL => incoming = batch_of(2),
+                CYLINDER_CPST_KERNEL
+                | CYLINDER_KERNEL
+                | DIRECT_REFRAME_P010_KERNEL
+                | DIRECT_REFRAME_RGBA16F_KERNEL => incoming = batch_of(2),
                 GLOBAL_ROTATION_KERNEL | P010_ENCODE_KERNEL => incoming = batch_of(0),
                 _ => {}
             }
@@ -1074,6 +1404,9 @@ impl ComputeProviding for Studio1211MetalCompute {
         }
         state.pending_batch.clone_from(&incoming);
         for image in images {
+            if !image.valid() {
+                continue;
+            }
             if let Some(incoming) = &incoming {
                 if self
                     .pool
@@ -1093,6 +1426,12 @@ impl ComputeProviding for Studio1211MetalCompute {
         match kernel {
             CYLINDER_CPST_KERNEL | CYLINDER_KERNEL => {
                 self.submit_cylinder(state, request, images, buffers, parameters, outputs)
+            }
+            DIRECT_REFRAME_P010_KERNEL | DIRECT_REFRAME_RGBA16F_KERNEL => {
+                self.submit_direct_reframe(state, request, images, buffers, parameters, outputs)
+            }
+            PANO_RECT_P010_KERNEL => {
+                self.submit_pano_rect_p010(state, request, images, buffers, parameters, outputs)
             }
             GLOBAL_ROTATION_KERNEL => {
                 self.submit_global_rotation(state, request, images, parameters, outputs)

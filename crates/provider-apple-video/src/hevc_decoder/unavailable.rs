@@ -68,6 +68,15 @@ impl HevcDecoder {
         Err(unavailable())
     }
 
+    /// 排空当前 GOP 的延迟帧。
+    ///
+    /// # Errors
+    ///
+    /// 总是返回 [`ErrorCode::Unsupported`]。
+    pub fn flush_gop(&mut self, _completed: &mut Vec<DecodedFrame>) -> Status {
+        Err(unavailable())
+    }
+
     /// 排空延迟帧并取走全部输出。
     ///
     /// # Errors

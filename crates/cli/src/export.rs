@@ -16,13 +16,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use pano_assembly::{
-    ClipTransportOptions, HighPrecisionAssets, K_HIGH_PRECISION_BLEND_STAGE,
+    ClipTransportOptions, GopEyePlan, HighPrecisionAssets, K_HIGH_PRECISION_BLEND_STAGE,
     K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, Machine, MachineOptions, Studio1211Assets,
     attach_high_precision_compensation, attach_oq101_compensation, attach_oq101_geometry,
-    build_high_precision_chain_graph, build_traditional_chain_graph, high_precision_attachments,
-    high_precision_compensation_exchange, register_studio1211, register_traditional,
-    studio1211_eye_roles_swapped, traditional_attachments, transport_clip,
-    upload_oq101_clip_resources,
+    build_high_precision_chain_graph, build_traditional_chain_graph,
+    high_precision_attachments_for_session, high_precision_compensation_exchange,
+    make_oq101_geometry_sources, precompute_oq101_global_rotations, register_studio1211,
+    register_traditional, studio1211_eye_roles_swapped, traditional_attachments_with_reframe,
+    transport_clip, upload_oq101_clip_resources,
 };
 use pano_camera_dji::read_video_metadata;
 use pano_camera_dji::video_metadata::VideoMetadata;
@@ -30,8 +31,10 @@ use pano_container_mp4::{HevcMuxer, MuxerConfig, PixelRange, StreamFormat};
 use pano_container_osv::{Demuxer, MediaKind, Rational};
 use pano_contracts::{
     CameraDescriptor, CameraIntrinsics, CameraRig, CaptureDescriptor, ChannelOrder, ColorSpec,
-    ImageDescriptor, InteropKind, LensModel, Rect, ResourceDomainId, SampleType, Transform,
-    VideoDecoderRequest, VideoEncoderRequest, capabilities, domains,
+    GlobalRotation3, ImageDescriptor, InteropKind, LensModel, Rect, ReframeCamera,
+    ReframeInterpolation, ReframeKeyframe, ReframeProjection, ReframeTrack, ResourceDomainId,
+    SampleType, Transform, VideoDecoderRequest, VideoEncoderRequest, VisibilityPlanOptions,
+    capabilities, domains,
 };
 use pano_core::{CameraId, ClipId, Epoch, Error, ErrorCode, Result, StageId, domain};
 use pano_kit::composition::{Composition, OutputIntent, Projection, RecipeId};
@@ -39,6 +42,7 @@ use pano_kit::session::Asset;
 use pano_platform::BackendDeviceId;
 use pano_provider_apple_coreml::CoreMlComputeUnits;
 use pano_provider_apple_video::AppleEncoderPolicy;
+use pano_recipe_studio1211::direct_reframe::Oq101ReframeSchedule;
 use pano_recipe_studio1211::oq101_bindings::{
     Oq101BindingOptions, Oq101Bindings, Oq101FrameParameters,
 };
@@ -47,8 +51,9 @@ use pano_recipe_studio1211::oq101_configuration::{
     resolve_oq101_configuration,
 };
 use pano_recipe_studio1211::oq101_graph::{
-    OQ101_AI_COMPOSE_STAGE, OQ101_CYLINDER_STAGE, OQ101_PANO_RECT_STAGE, Oq101DecodeOutput,
-    Oq101EncodeInput, Oq101GraphOptions, build_oq101_stage_graph,
+    OQ101_AI_COMPOSE_STAGE, OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE,
+    OQ101_PANO_RECT_STAGE, Oq101DecodeOutput, Oq101EncodeInput, Oq101GraphOptions,
+    Oq101ReframeOptions, build_oq101_stage_graph,
 };
 use pano_runtime::{ExecutionPlan, ExecutionPolicy};
 
@@ -97,6 +102,14 @@ struct Options {
     frame_pairs: usize,
     progress_every: usize,
     viewport: bool,
+    reframe: bool,
+    reframe_yaw_deg: f32,
+    reframe_pitch_deg: f32,
+    reframe_roll_deg: f32,
+    reframe_fov_deg: f32,
+    reframe_projection: ReframeProjection,
+    reframe_keyframes: String,
+    no_gop_skip: bool,
 }
 
 impl Default for Options {
@@ -142,6 +155,14 @@ impl Default for Options {
             frame_pairs: 0,
             progress_every: 0,
             viewport: false,
+            reframe: false,
+            reframe_yaw_deg: 0.0,
+            reframe_pitch_deg: 0.0,
+            reframe_roll_deg: 0.0,
+            reframe_fov_deg: 90.0,
+            reframe_projection: ReframeProjection::Perspective,
+            reframe_keyframes: String::new(),
+            no_gop_skip: false,
         }
     }
 }
@@ -155,6 +176,14 @@ fn print_usage() {
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
         --ai-flow           显式使用内部 AI 光流链（PISFlowAi）\n  \
         --high-precision     走高精度链（原版 Core ML 模型包，支持 Apple 和 Linux x86_64 NVIDIA）\n  \
+        --reframe            启用 DirectReframe 取景直出与按需拼接（跳过整幅 8K ERP）\n  \
+        --reframe-yaw DEG    虚拟相机偏航角（度，默认 0）\n  \
+        --reframe-pitch DEG  虚拟相机俯仰角（度，默认 0）\n  \
+        --reframe-roll DEG   虚拟相机滚转角（度，默认 0）\n  \
+        --reframe-fov DEG    虚拟相机垂直视场角（度，默认 90）\n  \
+        --reframe-projection <perspective|equidistant|stereographic> 取景投影（默认 perspective）\n  \
+        --reframe-keyframes SPEC 关键帧轨道 frame:yaw:pitch:roll:fov[;...]\n  \
+        --no-gop-skip        关闭 GOP 级单目解码跳过（诊断对比用）\n  \
         --no-color-adjust    不做逐列颜色补偿（默认启用）\n  \
         --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n  \
         --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n  \
@@ -166,7 +195,7 @@ fn print_usage() {
         --deny-host-transfer 不允许经由主机内存连接两个资源域\n  \
         --encoder-policy P   macOS 编码策略: default / speed / realtime / speed-realtime\n  \
         --bitrate BPS        平均码率，默认 60000000\n  \
-        --output WxH         输出全景尺寸，默认由元数据推导\n  \
+        --output WxH         输出尺寸（全景默认由元数据推导；--reframe 默认 1920x1080）\n  \
         --fisheye-size N     普通 GLES 模式：解码后把每眼缩放到 NxN 再拼接\n  \
         --seam-width N       AI 重叠带宽度（960/1920/3840/7680），0 = 沿用源\n  \
         --unbatched-metal    逐阶段提交旋转与 P010\n  \
@@ -188,6 +217,45 @@ fn print_usage() {
         --progress-every N   每 N 帧报一次进度到 stderr\n  \
         -h, --help           显示此帮助信息"
     );
+}
+
+fn parse_reframe_keyframes(spec: &str, projection: ReframeProjection) -> Result<ReframeTrack> {
+    let mut keyframes = Vec::new();
+    for entry in spec.split(';').filter(|s| !s.trim().is_empty()) {
+        let parts: Vec<&str> = entry.split(':').collect();
+        if parts.len() != 5 {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                format!("无效的关键帧项 `{entry}`，应为 frame:yaw:pitch:roll:fov"),
+            ));
+        }
+        let parse_f32 = |text: &str, label: &str| -> Result<f32> {
+            text.trim().parse::<f32>().map_err(|_| {
+                Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InvalidArgument,
+                    format!("关键帧 `{entry}` 的 {label} 不是有效浮点数"),
+                )
+            })
+        };
+        let frame = parts[0].trim().parse::<u64>().map_err(|_| {
+            Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                format!("关键帧 `{entry}` 的帧号无效"),
+            )
+        })?;
+        let camera = ReframeCamera {
+            yaw_deg: parse_f32(parts[1], "yaw")?,
+            pitch_deg: parse_f32(parts[2], "pitch")?,
+            roll_deg: parse_f32(parts[3], "roll")?,
+            fov_deg: parse_f32(parts[4], "fov")?,
+            projection,
+        };
+        keyframes.push(ReframeKeyframe { frame, camera });
+    }
+    ReframeTrack::from_keyframes(keyframes, ReframeInterpolation::Smooth)
 }
 
 fn parse_size(text: &str) -> Option<(usize, usize)> {
@@ -227,6 +295,80 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--coreml-model" => options.coreml_model = next()?,
             "--ai-flow" => options.ai_flow = true,
             "--high-precision" => options.high_precision = true,
+            "--reframe" => options.reframe = true,
+            "--reframe-yaw" => {
+                options.reframe = true;
+                let s = next()?;
+                options.reframe_yaw_deg = s.parse::<f32>().map_err(|_| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "无效的 --reframe-yaw 参数",
+                    )
+                })?;
+            }
+            "--reframe-pitch" => {
+                options.reframe = true;
+                let s = next()?;
+                options.reframe_pitch_deg = s.parse::<f32>().map_err(|_| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "无效的 --reframe-pitch 参数",
+                    )
+                })?;
+            }
+            "--reframe-roll" => {
+                options.reframe = true;
+                let s = next()?;
+                options.reframe_roll_deg = s.parse::<f32>().map_err(|_| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "无效的 --reframe-roll 参数",
+                    )
+                })?;
+            }
+            "--reframe-fov" => {
+                options.reframe = true;
+                let s = next()?;
+                let fov = s.parse::<f32>().map_err(|_| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "无效的 --reframe-fov 参数",
+                    )
+                })?;
+                if !(1.0..=175.0).contains(&fov) {
+                    return Err(Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "--reframe-fov 必须在 1 到 175 度之间",
+                    ));
+                }
+                options.reframe_fov_deg = fov;
+            }
+            "--reframe-projection" => {
+                options.reframe = true;
+                let p = next()?;
+                options.reframe_projection = match p.as_str() {
+                    "perspective" => ReframeProjection::Perspective,
+                    "equidistant" => ReframeProjection::Equidistant,
+                    "stereographic" => ReframeProjection::Stereographic,
+                    _ => {
+                        return Err(Error::new(
+                            domain::RUNTIME,
+                            ErrorCode::InvalidArgument,
+                            "--reframe-projection 仅支持 perspective、equidistant 或 stereographic",
+                        ));
+                    }
+                };
+            }
+            "--reframe-keyframes" => {
+                options.reframe = true;
+                options.reframe_keyframes = next()?;
+            }
+            "--no-gop-skip" => options.no_gop_skip = true,
             "--no-color-adjust" => options.color_adjust = false,
             "--no-global-rotation" => options.global_rotation = false,
             "--host-only" => options.host_only = true,
@@ -601,8 +743,17 @@ fn run(options: &Options) -> Result<()> {
     let requirements = Oq101Requirements {
         input_width: master_stream.width as usize,
         input_height: master_stream.height as usize,
-        output_width: options.output_width,
-        output_height: options.output_height,
+        // 取景模式输出非 2:1 比例（如 16:9），配置解析阶段保留源全景默认尺寸以得出正确接缝几何。
+        output_width: if options.reframe {
+            0
+        } else {
+            options.output_width
+        },
+        output_height: if options.reframe {
+            0
+        } else {
+            options.output_height
+        },
         stitch_mode,
         // 计算后端是平台事实：Apple 上是 Metal，其余平台（RK3588 与桌面 NVIDIA）走
         // GLES。默认值 Metal 会让 seam-width / fisheye 的 GLES 限制在 Linux 上误拒。
@@ -620,14 +771,42 @@ fn run(options: &Options) -> Result<()> {
     let resolution = resolve_oq101_configuration(&requirements, &facts)?;
     let configuration = resolution.configuration;
 
+    let (effective_output_width, effective_output_height) = if options.reframe {
+        let w = if options.output_width != 0 {
+            options.output_width
+        } else {
+            1920
+        };
+        let h = if options.output_height != 0 {
+            options.output_height
+        } else {
+            1080
+        };
+        if w % 2 != 0 || h % 2 != 0 {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "DirectReframe 输出宽高必须为偶数",
+            ));
+        }
+        (w, h)
+    } else {
+        (configuration.output_width, configuration.output_height)
+    };
+
     report!(
-        "解析配置：输入={}x{} 输出={}x{} seam={}x{}",
+        "解析配置：输入={}x{} 输出={}x{} seam={}x{}{}",
         configuration.input_width,
         configuration.input_height,
-        configuration.output_width,
-        configuration.output_height,
+        effective_output_width,
+        effective_output_height,
         configuration.seam_width,
-        configuration.seam_height
+        configuration.seam_height,
+        if options.reframe {
+            "（DirectReframe 模式）"
+        } else {
+            ""
+        }
     );
 
     // 探测硬件机器
@@ -679,14 +858,14 @@ fn run(options: &Options) -> Result<()> {
     };
 
     let p010_desc = semi_planar(
-        configuration.output_width,
-        configuration.output_height,
+        effective_output_width,
+        effective_output_height,
         10,
         slave_stream.color,
     );
     let nv12_desc = semi_planar(
-        configuration.output_width,
-        configuration.output_height,
+        effective_output_width,
+        effective_output_height,
         8,
         slave_stream.color,
     );
@@ -783,7 +962,82 @@ fn run(options: &Options) -> Result<()> {
     if decode_domain == pano_interop_dmabuf::DMABUF_DOMAIN {
         graph_options.decode_output = Oq101DecodeOutput::NativeDmaBuf;
         report!("解码走零拷贝 DMA-BUF 直接输入 PanoRect");
+    } else if options.reframe
+        && !options.host_only
+        && decode_domain == pano_provider_metal::METAL_DOMAIN
+    {
+        graph_options.decode_output = Oq101DecodeOutput::NativeMetalP010;
+        report!("DirectReframe 启用 Apple Metal 零拷贝原生 P010（跳过 P010→RGBA16Float 展开）");
     }
+
+    let direct_p010_output = options.reframe
+        && cfg!(target_vendor = "apple")
+        && !options.host_only
+        && !options.viewport
+        && graph_options.encode_input == Oq101EncodeInput::P010
+        && decode_domain == pano_provider_metal::METAL_DOMAIN;
+    if options.reframe {
+        graph_options.reframe = Some(Oq101ReframeOptions {
+            output_width: effective_output_width,
+            output_height: effective_output_height,
+            direct_p010_output,
+        });
+    }
+
+    let stitch_width_ratio =
+        (configuration.seam_height as f32) / ((configuration.seam_width / 2) as f32);
+    let reframe_schedule = if options.reframe {
+        let track = if options.reframe_keyframes.is_empty() {
+            ReframeTrack::constant(ReframeCamera {
+                yaw_deg: options.reframe_yaw_deg,
+                pitch_deg: options.reframe_pitch_deg,
+                roll_deg: options.reframe_roll_deg,
+                fov_deg: options.reframe_fov_deg,
+                projection: options.reframe_projection,
+            })?
+        } else {
+            parse_reframe_keyframes(&options.reframe_keyframes, options.reframe_projection)?
+        };
+        let rotations = if options.global_rotation {
+            let sources = make_oq101_geometry_sources(&metadata, &configuration)?;
+            precompute_oq101_global_rotations(
+                &metadata,
+                &sources,
+                options.frame_pairs,
+                &GlobalRotation3::default(),
+            )?
+        } else {
+            let total = if options.frame_pairs > 0 {
+                options.frame_pairs.min(metadata.imu_frames.len())
+            } else {
+                metadata.imu_frames.len()
+            };
+            vec![GlobalRotation3::default(); total]
+        };
+        let plan_options = VisibilityPlanOptions {
+            output_width: effective_output_width as u32,
+            output_height: effective_output_height as u32,
+            stitch_width: stitch_width_ratio,
+            warmup_frames: if options.high_precision { 3 } else { 2 },
+            cpst_ramp_frames: 4,
+            ..VisibilityPlanOptions::default()
+        };
+        let schedule = Oq101ReframeSchedule::build(&rotations, track, &plan_options)?;
+        let summary = schedule.summary();
+        report!(
+            "DirectReframe 视锥规划：总帧 {} | 单目直出 {}（主目 {} / 副目 {}）| 预热 {} | 跨接缝 {} | 平均接缝弧宽 {:.1}%",
+            summary.total_frames,
+            summary.single_eye_master_frames + summary.single_eye_slave_frames,
+            summary.single_eye_master_frames,
+            summary.single_eye_slave_frames,
+            summary.warmup_frames,
+            summary.partial_seam_frames,
+            summary.average_seam_arc_fraction * 100.0
+        );
+        Some(schedule)
+    } else {
+        None
+    };
 
     let mut graph = if options.high_precision {
         build_high_precision_chain_graph(&configuration, graph_options, options.fuse_metal_post)?
@@ -940,8 +1194,8 @@ fn run(options: &Options) -> Result<()> {
     let asset = Asset::new(capture, rig);
 
     let output_format = semi_planar(
-        configuration.output_width,
-        configuration.output_height,
+        effective_output_width,
+        effective_output_height,
         if graph_options.encode_input == Oq101EncodeInput::P010 {
             10
         } else {
@@ -957,9 +1211,13 @@ fn run(options: &Options) -> Result<()> {
             minor: 0,
         },
         output: OutputIntent {
-            projection: Projection::Equirectangular,
-            width: configuration.output_width as u32,
-            height: configuration.output_height as u32,
+            projection: if options.reframe {
+                Projection::Reframe
+            } else {
+                Projection::Equirectangular
+            },
+            width: effective_output_width as u32,
+            height: effective_output_height as u32,
             format: output_format,
         },
         execution: ExecutionPolicy {
@@ -1065,7 +1323,12 @@ fn run(options: &Options) -> Result<()> {
 
     // 绑定资源与几何
     let pano_rect_device = device_of_stage(prepared.plan(), OQ101_PANO_RECT_STAGE)?;
-    let cylinder_device = device_of_stage(prepared.plan(), OQ101_CYLINDER_STAGE)?;
+    let terminal_stage = if options.reframe {
+        OQ101_DIRECT_REFRAME_STAGE
+    } else {
+        OQ101_CYLINDER_STAGE
+    };
+    let cylinder_device = device_of_stage(prepared.plan(), terminal_stage)?;
 
     let mut resources = upload_oq101_clip_resources(
         &machine,
@@ -1120,6 +1383,8 @@ fn run(options: &Options) -> Result<()> {
         } else {
             OQ101_AI_COMPOSE_STAGE
         },
+        reframe: reframe_schedule.clone(),
+        direct_p010_output,
     };
 
     let bindings = Oq101Bindings::create(&configuration, resources, binding_options)?;
@@ -1129,7 +1394,7 @@ fn run(options: &Options) -> Result<()> {
         master_row_end: 1,
         slave_row_begin: 0,
         slave_row_end: 1,
-        stitch_width: (configuration.seam_height as f32) / ((configuration.seam_width / 2) as f32),
+        stitch_width: stitch_width_ratio,
         mesh_contains_intra_frame_stabilization: true,
         cpst_source_height: configuration.input_height as i32,
         ..Oq101FrameParameters::default()
@@ -1149,7 +1414,9 @@ fn run(options: &Options) -> Result<()> {
     }
 
     if traditional_flow {
-        for attachment in traditional_attachments(options.color_adjust) {
+        for attachment in
+            traditional_attachments_with_reframe(options.color_adjust, reframe_schedule.clone())
+        {
             session.bind_stage(attachment.stage, attachment.binding)?;
         }
     }
@@ -1170,7 +1437,12 @@ fn run(options: &Options) -> Result<()> {
                 "会话中未找到 HighPrecision 逐路光度补偿接口",
             ));
         }
-        for attachment in high_precision_attachments(exchange, options.fuse_metal_post) {
+        for attachment in high_precision_attachments_for_session(
+            &session,
+            exchange,
+            options.fuse_metal_post,
+            reframe_schedule.clone(),
+        ) {
             session.bind_stage(attachment.stage, attachment.binding)?;
         }
     }
@@ -1178,6 +1450,7 @@ fn run(options: &Options) -> Result<()> {
     // 解码流水线与推理预取不依赖 Metal：NVDEC 路径同样受益（解码线程与拼接重叠）。
     // 预取要求第一个推理 stage 支持隔离预备——HighPrecision 的 WARP 支持；
     // 普通 AI 链的第一个推理是模型 stage（不支持预备），跳过预取只开解码流水线。
+    // DirectReframe 下 `StageExecutor` 支持跳过预备边界并保持逐帧几何严格递增。
     if !options.serial {
         if options.inference_prefetch && options.high_precision {
             session.enable_inference_prefetch()?;
@@ -1189,17 +1462,37 @@ fn run(options: &Options) -> Result<()> {
         session.enable_decode_pipeline()?;
     }
 
+    let gop_eye_plan = if options.reframe
+        && !options.no_gop_skip
+        && graph_options.decode_output == Oq101DecodeOutput::NativeMetalP010
+        && let Some(schedule) = &reframe_schedule
+    {
+        let frames: Arc<[_]> = schedule
+            .directives()
+            .iter()
+            .map(pano_contracts::FrameStitchDirective::required_eyes)
+            .collect();
+        Some(GopEyePlan {
+            logical_master: K_MASTER,
+            logical_slave: K_SLAVE,
+            frames,
+        })
+    } else {
+        None
+    };
+
     let mut transport_options = ClipTransportOptions {
         output_path: options.output.clone(),
         overwrite_existing: options.overwrite,
-        width: configuration.output_width as u32,
-        height: configuration.output_height as u32,
+        width: effective_output_width as u32,
+        height: effective_output_height as u32,
         color: Some(slave_stream.color),
         master_camera: if swap_eyes { K_SLAVE } else { K_MASTER },
         slave_camera: if swap_eyes { K_MASTER } else { K_SLAVE },
         max_stall_rounds: 0,
         max_frame_pairs: options.frame_pairs,
         progress: None,
+        gop_eye_plan,
     };
 
     if options.viewport {
@@ -1228,8 +1521,8 @@ fn run(options: &Options) -> Result<()> {
     let muxer_config = MuxerConfig {
         output_path: options.output.clone(),
         overwrite_existing: options.overwrite,
-        width: configuration.output_width as u32,
-        height: configuration.output_height as u32,
+        width: effective_output_width as u32,
+        height: effective_output_height as u32,
         time_base: Rational::new(
             master_stream.time_base.numerator,
             master_stream.time_base.denominator,
@@ -1290,12 +1583,15 @@ fn run(options: &Options) -> Result<()> {
     muxer.finish()?;
 
     report!(
-        "导出完成：视频包 {}、音频包 {}、丢弃的 opaque 包 {}、出样本 {}、背压等待轮数 {}",
+        "导出完成：视频包 {}（GOP 跳过 {}）、音频包 {}、丢弃的 opaque 包 {}、出样本 {}、背压等待轮数 {}、阶段派发 {}（按需跳过 {}）",
         report.video_packets_in,
+        report.skipped_video_packets,
         report.audio_packets_in,
         report.dropped_opaque_packets,
         report.samples_out,
-        report.stalls
+        report.stalls,
+        session.executor_dispatch_count(),
+        session.executor_bypassed_count(),
     );
 
     Ok(())

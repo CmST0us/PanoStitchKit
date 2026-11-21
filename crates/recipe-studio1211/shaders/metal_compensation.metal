@@ -6,6 +6,7 @@ struct P {
     uint w, h, sw, sh, top, roi, eye, red;
     float iw, ih, ish, ie;
     float offsets[4], factors[4];
+    uint col_begin, col_count;
 };
 // Exact round-to-even of float32 * 255, without Metal double support. A float
 // multiplication would first round the product and create false byte ties.
@@ -135,11 +136,14 @@ kernel void correct(constant P &p [[buffer(0)]], device const uchar4 *input [[bu
                     device const float *edges [[buffer(5)]],
                     device const float *normalized [[buffer(6)]],
                     uint2 g [[thread_position_in_grid]]) {
-    if (g.x >= p.w || g.y >= p.h)
+    uint cols = p.col_count ? p.col_count : p.w;
+    if (g.x >= cols || g.y >= p.h)
         return;
-    uchar4 src = input[g.y * p.w + g.x], out = uchar4(0);
+    uint x = (p.col_begin + g.x) % p.w;
+    uint idx = g.y * p.w + x;
+    uchar4 src = input[idx], out = uchar4(0);
     if (src.a < 253) {
-        output[g.y * p.w + g.x] = out;
+        output[idx] = out;
         return;
     }
     float r = normalized[src[p.red]], green = normalized[src.g], b = normalized[src[2 - p.red]];
@@ -148,9 +152,9 @@ kernel void correct(constant P &p [[buffer(0)]], device const uchar4 *input [[bu
     float weight = p.eye ? clamp(fma(-float(p.roi - p.h + g.y), p.ie, 1.0f), 0.0f, 1.0f)
                          : clamp(float(g.y) * p.ie, 0.0f, 1.0f);
     for (uint k = 0; k < 3; k++) {
-        float adjusted = clamp((factors[g.x * 4 + k] * 100.0f) * color[k], 0.0f, 100.0f) * 0.01f;
+        float adjusted = clamp((factors[x * 4 + k] * 100.0f) * color[k], 0.0f, 100.0f) * 0.01f;
         float mixed = fma(adjusted, alpha[g.y], fma(-color[k], alpha[g.y], color[k]));
-        color[k] = clamp(fma(weight, edges[g.x * 3 + k], mixed), 0.0f, 1.0f);
+        color[k] = clamp(fma(weight, edges[x * 3 + k], mixed), 0.0f, 1.0f);
     }
     b = fma(color[2] - 0.5f, 1.7730495929718018f, color[0]);
     r = fma(color[1] - 0.5f, 1.4025245904922485f, color[0]);
@@ -159,7 +163,7 @@ kernel void correct(constant P &p [[buffer(0)]], device const uchar4 *input [[bu
     out.g = quant(green);
     out[2 - p.red] = quant(b);
     out.a = src.a;
-    output[g.y * p.w + g.x] = out;
+    output[idx] = out;
 }
 
 float3 blendColor(uchar4 src, uint eye, uint2 g, constant P &p,

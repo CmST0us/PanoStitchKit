@@ -268,7 +268,11 @@ impl MetalPrepare {
         let borrowed_input = if image.row_stride == d.width as usize * 4 {
             // SAFETY: `ctx.device()` 存活；`image.data` 覆盖 `plane * 4` 字节；持有自动释放池。
             unsafe {
-                borrow_shared_buffer(ctx.device(), image.data.as_ptr().cast::<c_void>(), plane * 4)
+                borrow_shared_buffer(
+                    ctx.device(),
+                    image.data.as_ptr().cast::<c_void>(),
+                    plane * 4,
+                )
             }
         } else {
             ptr::null_mut()
@@ -365,6 +369,211 @@ impl MetalPrepare {
             color: color_src.to_vec(),
             mask: mask_src.to_vec(),
         })
+    }
+
+    /// 在单次 Metal 命令缓冲中成对执行双眼两级下采样并打包出 `768×96` 图像、颜色与遮罩张量，
+    /// 将两次同步等待合并为一次，减少命令提交开销。
+    ///
+    /// # Errors
+    ///
+    /// - 输入视图无效或双眼尺寸/格式不一致时返回错误；
+    /// - 存在未完成的 [`PendingPack`] 时返回 [`ErrorCode::NotReady`]。
+    pub fn prepare_pair(&self, images: [ImageSpan<'_>; 2]) -> Result<[PreparedImage; 2]> {
+        for image in &images {
+            image.validate()?;
+            let d = &image.descriptor;
+            if d.width < 1536
+                || d.height < 192
+                || d.width > 16384
+                || d.height > 16384
+                || d.sample != SampleType::Unorm8
+                || d.bits_per_sample != 8
+                || (d.channels != ChannelOrder::Rgba && d.channels != ChannelOrder::Bgra)
+            {
+                return Err(platform_error(
+                    ErrorCode::Unsupported,
+                    "Invalid Metal preparation image",
+                ));
+            }
+        }
+        if images[0].descriptor != images[1].descriptor {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "Mismatched Metal preparation image pair",
+            ));
+        }
+        let d = &images[0].descriptor;
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.packing {
+            return Err(platform_error(
+                ErrorCode::NotReady,
+                "Pack ticket must finish before reusing scratch",
+            ));
+        }
+        let ctx = &self.shared.context;
+        let _pool = AutoreleasePool::new();
+        let mut p = Params {
+            w: d.width,
+            h: d.height,
+            red: if d.channels == ChannelOrder::Bgra {
+                2
+            } else {
+                0
+            },
+            sx: 0,
+            sy: 0,
+            scale: 0.0,
+        };
+        if (d.width / 2) % 768 == 0 && (d.height / 2) % 96 == 0 {
+            p.sx = (d.width / 2) / 768;
+            p.sy = (d.height / 2) / 96;
+            p.scale = 1.0f32 / ((p.sx * p.sy) as f32);
+        }
+        if guard.table_width != d.width || guard.table_height != d.height {
+            guard.upload_table("x", (d.width / 2) as usize, 768)?;
+            guard.upload_table("y", (d.height / 2) as usize, 96)?;
+            guard.table_width = d.width;
+            guard.table_height = d.height;
+        }
+        let xi = guard.cache.buffer("xi", 1)?;
+        let xt = guard.cache.buffer("xt", 1)?;
+        let yi = guard.cache.buffer("yi", 1)?;
+        let yt = guard.cache.buffer("yt", 1)?;
+
+        let full_bytes = d.width as usize * d.height as usize * 4;
+        let half_bytes = (d.width as usize / 2) * (d.height as usize / 2) * 4;
+        let row_bytes = d.width as usize * 4;
+        let mut eye_bufs = [[MappedBuffer {
+            buffer: ptr::null_mut(),
+            contents: ptr::null_mut(),
+        }; 5]; 2];
+        for slot in 0..2 {
+            let borrowed_input = if images[slot].row_stride == row_bytes {
+                // SAFETY: `ctx.device()` 存活；`images[slot].data` 覆盖 `full_bytes` 字节；持有自动释放池。
+                unsafe {
+                    borrow_shared_buffer(
+                        ctx.device(),
+                        images[slot].data.as_ptr().cast::<c_void>(),
+                        full_bytes,
+                    )
+                }
+            } else {
+                ptr::null_mut()
+            };
+            eye_bufs[slot][0] = if borrowed_input.is_null() {
+                let buf = guard
+                    .cache
+                    .buffer(&format!("pair.{slot}.input"), full_bytes)?;
+                for y in 0..d.height as usize {
+                    let src = &images[slot].row(y)[..row_bytes];
+                    // SAFETY: `buf.contents` 分配了 `full_bytes` 字节，`y * row_bytes` 在界内。
+                    let dst = unsafe { buf.contents.cast::<u8>().add(y * row_bytes) };
+                    // SAFETY: 源与目标不重叠，且此时无在途 GPU 命令。
+                    unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, row_bytes) };
+                }
+                buf
+            } else {
+                MappedBuffer {
+                    buffer: borrowed_input,
+                    contents: ptr::null_mut(),
+                }
+            };
+            eye_bufs[slot][1] = guard
+                .cache
+                .buffer(&format!("pair.{slot}.pyramid"), half_bytes)?;
+            eye_bufs[slot][2] = guard
+                .cache
+                .buffer(&format!("pair.{slot}.image"), 73728 * 4)?;
+            eye_bufs[slot][3] = guard
+                .cache
+                .buffer(&format!("pair.{slot}.color"), 73728 * 12)?;
+            eye_bufs[slot][4] = guard
+                .cache
+                .buffer(&format!("pair.{slot}.mask"), 73728 * 12)?;
+        }
+
+        let pyr = ctx.compute_pipeline("pyramid")?;
+        let area = ctx.compute_pipeline("areaPack")?;
+        let batch = MetalCommandBatch::create(ctx, Some("highprecision prepare pair"))?;
+        batch.append(
+            |command| {
+                for eye in &eye_bufs {
+                    let first = [eye[0].buffer, eye[1].buffer];
+                    let d1 = ComputeDispatch {
+                        pipeline: pyr,
+                        textures: &[],
+                        constants: (&raw const p).cast::<c_void>(),
+                        constants_size: core::mem::size_of::<Params>(),
+                        width: (d.width / 2) as usize,
+                        height: (d.height / 2) as usize,
+                        buffers: &first,
+                    };
+                    // SAFETY: `command`、`pyr` 与 `first` 缓冲均存活且属于同一设备。
+                    unsafe { encode_compute(command, &d1) }?;
+
+                    let second = [
+                        eye[1].buffer,
+                        eye[2].buffer,
+                        eye[3].buffer,
+                        eye[4].buffer,
+                        xi.buffer,
+                        xt.buffer,
+                        yi.buffer,
+                        yt.buffer,
+                    ];
+                    let d2 = ComputeDispatch {
+                        pipeline: area,
+                        textures: &[],
+                        constants: (&raw const p).cast::<c_void>(),
+                        constants_size: core::mem::size_of::<Params>(),
+                        width: 768,
+                        height: 96,
+                        buffers: &second,
+                    };
+                    // SAFETY: `command`、`area` 与 `second` 缓冲均存活且属于同一设备。
+                    unsafe { encode_compute(command, &d2) }?;
+                }
+                Ok(())
+            },
+            true,
+        )?;
+
+        let mut descriptor = *d;
+        descriptor.width = 768;
+        descriptor.height = 96;
+        descriptor.valid_region = Rect {
+            x: 0,
+            y: 0,
+            width: 768,
+            height: 96,
+        };
+        let mut out = [PreparedImage::default(), PreparedImage::default()];
+        for slot in 0..2 {
+            let mut small = ImageBuffer::allocate(descriptor)?;
+            // SAFETY: `eye_bufs[slot][2]` 含 `73728 * 4` 字节且 GPU 已完成写入。
+            let small_src = unsafe {
+                core::slice::from_raw_parts(eye_bufs[slot][2].contents.cast::<u8>(), 73728 * 4)
+            };
+            small.pixels[..73728 * 4].copy_from_slice(small_src);
+            // SAFETY: `eye_bufs[slot][3]` 含 `73728 * 3` 个 `f32` 且 GPU 已完成写入。
+            let color_src = unsafe {
+                core::slice::from_raw_parts(eye_bufs[slot][3].contents.cast::<f32>(), 73728 * 3)
+            };
+            // SAFETY: `eye_bufs[slot][4]` 含 `73728 * 3` 个 `f32` 且 GPU 已完成写入。
+            let mask_src = unsafe {
+                core::slice::from_raw_parts(eye_bufs[slot][4].contents.cast::<f32>(), 73728 * 3)
+            };
+            out[slot] = PreparedImage {
+                image: small,
+                color: color_src.to_vec(),
+                mask: mask_src.to_vec(),
+            };
+        }
+        Ok(out)
     }
 
     /// 将单张全尺寸图打包进指定槽位（`0` 或 `1`），返回借用的共享缓冲切片。

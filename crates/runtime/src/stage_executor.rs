@@ -106,6 +106,21 @@ impl StageOutputs {
         self.previous.clone_from(&produced);
         self.by_stage.insert(stage.value(), produced);
     }
+
+    /// 记录被本帧按需跳过的 stage：写入空输出槽，不覆盖 `previous`。
+    pub fn record_bypassed(&mut self, stage: StageId) {
+        self.by_stage.insert(stage.value(), Vec::new());
+    }
+}
+
+/// 单个 stage 在当前帧的执行指令。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StageDirective {
+    /// 正常执行（默认，完全兼容既有绑定）。
+    #[default]
+    Full,
+    /// 本帧按需跳过：不分配输出面、不做跨域搬运、不派发 provider。
+    Skip,
 }
 
 /// 配方为一个 stage 提供的每帧绑定。
@@ -115,6 +130,15 @@ impl StageOutputs {
 ///
 /// 绑定可能在预取线程与调用线程之间共享，所以需要 `Send + Sync`，状态用内部可变性。
 pub trait StageBinding: Send + Sync {
+    /// 查询本帧该 stage 是否需要执行；默认返回 [`StageDirective::Full`]。
+    ///
+    /// # Errors
+    ///
+    /// 状态不可用或参数非法时返回错误。
+    fn directive(&self, _frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(StageDirective::Full)
+    }
+
     /// 本帧这个 stage 的输入。
     ///
     /// **绑定不声明请求。** 请求的形状来自计划里的探针——那是编译期用来筛候选的同一份
@@ -186,8 +210,14 @@ pub struct PreparedExecution {
     pub transferred_images: Vec<TransferredImage>,
     /// 下一个要跑的 stage 下标。
     pub next: usize,
-    /// 前缀已派发的次数。
+    /// 前缀已处理的可执行 stage 数（含派发与按需跳过）。
     pub dispatched: usize,
+    /// 前缀中按需跳过的可执行 stage 数。
+    pub bypassed: usize,
+    /// 预备边界本身是否按需跳过（例如单目帧跳过首个推理 stage）。
+    pub boundary_bypassed: bool,
+    /// 是否处于两级预备中间态（前缀与输入预处理已完成，等待第二级工作线程运行模型主体推理）。
+    pub split_boundary_pending: bool,
     /// 前缀搬运的字节数。
     pub transferred_bytes: u64,
     /// 前缀的耗时。
@@ -249,10 +279,29 @@ impl Drop for StageTrace<'_> {
     }
 }
 
+/// 预备模式：全量执行到底、预备至边界，或仅预备边界前缀与输入预处理。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareMode {
+    None,
+    Full(usize),
+    PrefixOnly(usize),
+}
+
+impl PrepareMode {
+    const fn boundary(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Full(index) | Self::PrefixOnly(index) => Some(index),
+        }
+    }
+}
+
 /// 一个 stage 的结局。
 enum StageStep {
     /// 编解码 stage，由会话驱动。
     Skipped,
+    /// 本帧按需跳过（单镜头直出等场景）。
+    Bypassed,
     /// 派发了一次。
     Dispatched,
     /// 在预备边界停下。
@@ -276,6 +325,7 @@ pub struct StageExecutor {
     bindings: HashMap<u32, Arc<dyn StageBinding>>,
     timings: Vec<StageTiming>,
     dispatches: usize,
+    bypassed: usize,
     prepared_transfer_bytes: u64,
 }
 
@@ -304,6 +354,7 @@ impl StageExecutor {
             bindings: HashMap::new(),
             timings: Vec::new(),
             dispatches: 0,
+            bypassed: 0,
             prepared_transfer_bytes: 0,
         }
     }
@@ -479,6 +530,85 @@ impl StageExecutor {
         frames: &FrameSet,
         boundary_index: usize,
     ) -> Result<Box<PreparedExecution>> {
+        self.prepare_impl(frames, boundary_index, PrepareMode::Full(boundary_index))
+    }
+
+    /// 两级预备的第一步：执行前缀 stage 与边界推理的输入预处理（如 GPU 降采样），
+    /// 不阻塞在模型主体推理（如 ANE）上。随后交给独立推理线程调用 [`Self::finish_prepared_boundary`]。
+    ///
+    /// # Errors
+    ///
+    /// 边界不是推理 stage 时返回 [`ErrorCode::InvalidArgument`]；前缀或输入预处理失败时透传。
+    pub fn prepare_prefix(
+        &mut self,
+        frames: &FrameSet,
+        boundary_index: usize,
+    ) -> Result<Box<PreparedExecution>> {
+        if self.plan.stages().get(boundary_index).is_none_or(|stage| {
+            stage.capability != capabilities::INFERENCE_PROVIDING || stage.inference_probe.is_none()
+        }) {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "Invalid split preparation boundary",
+            ));
+        }
+        self.prepare_impl(
+            frames,
+            boundary_index,
+            PrepareMode::PrefixOnly(boundary_index),
+        )
+    }
+
+    /// 两级预备的第二步：在独立推理线程上消费 [`Self::prepare_prefix`] 产出的中间输入并执行
+    /// 边界推理的模型主体预备（如 ANE）。若该帧边界已按需跳过，直接成功返回。
+    ///
+    /// # Errors
+    ///
+    /// 续体状态不匹配或模型主体预备失败时返回错误。
+    pub fn finish_prepared_boundary(&mut self, execution: &mut PreparedExecution) -> Status {
+        if !execution.split_boundary_pending {
+            return Ok(());
+        }
+        let stage = self
+            .plan
+            .stages()
+            .get(execution.next)
+            .ok_or_else(cannot_prepare)?;
+        if stage.capability != capabilities::INFERENCE_PROVIDING {
+            return Err(cannot_prepare());
+        }
+        let provider = self
+            .registry
+            .acquire_named::<dyn InferenceProviding>(&stage.provider)?;
+        let probe = stage.inference_probe.as_ref().ok_or_else(cannot_prepare)?;
+        let inputs = execution.inputs.as_ref().ok_or_else(cannot_prepare)?;
+        let trace = StageTrace::new(&stage.name, MediaTime::default());
+        let began = Instant::now();
+        let prepared = match execution.preparation.take() {
+            Some(prepared_inputs) => {
+                provider.prepare_from_inputs(probe, &inputs.images, prepared_inputs)?
+            }
+            None => provider.prepare(probe, &inputs.images)?,
+        };
+        drop(trace);
+        execution.preparation = Some(prepared);
+        execution.split_boundary_pending = false;
+        execution.prefix_timings.push(StageTiming {
+            stage: stage.stage,
+            name: format!("{} (prepare)", stage.name),
+            provider: stage.provider.clone(),
+            milliseconds: began.elapsed().as_secs_f64() * 1000.0,
+        });
+        Ok(())
+    }
+
+    fn prepare_impl(
+        &mut self,
+        frames: &FrameSet,
+        boundary_index: usize,
+        mode: PrepareMode,
+    ) -> Result<Box<PreparedExecution>> {
         let plan = Arc::clone(&self.plan);
         if plan.stages().get(boundary_index).is_none_or(|stage| {
             !(stage.capability == capabilities::INFERENCE_PROVIDING
@@ -498,7 +628,7 @@ impl StageExecutor {
             ..PreparedExecution::default()
         });
         let before = self.transferred_bytes();
-        let result = self.run_range(frames, &mut prepared, Some(boundary_index));
+        let result = self.run_range(frames, &mut prepared, mode);
         // 每个前缀 provider 一份，归这一帧所有（包括取消）。
         let mut captured: Vec<&str> = Vec::new();
         for stage in plan.stages().iter().take(boundary_index) {
@@ -523,7 +653,11 @@ impl StageExecutor {
         prepared.transferred_bytes = self.transferred_bytes().saturating_sub(before);
         prepared.prefix_timings.clone_from(&self.timings);
         if let Some(last) = prepared.prefix_timings.last_mut() {
-            last.name.push_str(" (prepare)");
+            if matches!(mode, PrepareMode::Full(_)) {
+                last.name.push_str(" (prepare)");
+            } else {
+                last.name.push_str(" (prepare inputs)");
+            }
         }
         Ok(prepared)
     }
@@ -543,26 +677,39 @@ impl StageExecutor {
             .plan
             .as_ref()
             .is_some_and(|plan| Arc::ptr_eq(plan, &self.plan));
-        let boundary_matches = self.plan.stages().get(prepared.next).is_some_and(|stage| {
-            (stage.capability == capabilities::INFERENCE_PROVIDING
-                && prepared.preparation.is_some()
-                && prepared.prepared_outputs.is_none())
-                || (stage.capability == capabilities::COMPUTE_PROVIDING
-                    && prepared.prepared_outputs.is_some()
-                    && prepared.preparation.is_none())
-        });
-        if !same_plan || prepared.frame != *frames.id() || !boundary_matches {
+        let boundary_matches = if prepared.boundary_bypassed {
+            prepared.preparation.is_none()
+                && prepared.prepared_outputs.is_none()
+                && prepared.next <= self.plan.stages().len()
+        } else {
+            self.plan.stages().get(prepared.next).is_some_and(|stage| {
+                (stage.capability == capabilities::INFERENCE_PROVIDING
+                    && prepared.preparation.is_some()
+                    && prepared.prepared_outputs.is_none())
+                    || (stage.capability == capabilities::COMPUTE_PROVIDING
+                        && prepared.prepared_outputs.is_some()
+                        && prepared.preparation.is_none())
+            })
+        };
+        if !same_plan
+            || prepared.frame != *frames.id()
+            || prepared.split_boundary_pending
+            || !boundary_matches
+        {
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::InvalidArgument,
                 "Invalid execution continuation",
             ));
         }
-        self.dispatches = self.dispatches.saturating_add(prepared.dispatched);
+        self.dispatches = self
+            .dispatches
+            .saturating_add(prepared.dispatched.saturating_sub(prepared.bypassed));
+        self.bypassed = self.bypassed.saturating_add(prepared.bypassed);
         self.prepared_transfer_bytes = self
             .prepared_transfer_bytes
             .saturating_add(prepared.transferred_bytes);
-        self.run_range(frames, &mut prepared, None)
+        self.run_range(frames, &mut prepared, PrepareMode::None)
     }
 
     /// 跑完整条链，返回最后一个 stage 的全部输出面。
@@ -577,14 +724,14 @@ impl StageExecutor {
             frame: *frames.id(),
             ..PreparedExecution::default()
         };
-        self.run_range(frames, &mut execution, None)
+        self.run_range(frames, &mut execution, PrepareMode::None)
     }
 
     fn run_range(
         &mut self,
         frames: &FrameSet,
         execution: &mut PreparedExecution,
-        prepare_at: Option<usize>,
+        prepare_mode: PrepareMode,
     ) -> Result<Vec<ImageSurface>> {
         if self.services.empty() {
             return Err(Error::new(
@@ -622,7 +769,7 @@ impl StageExecutor {
                 stage_index,
                 frames,
                 execution,
-                prepare_at,
+                prepare_mode,
                 dispatched_this_run,
             );
             // 无论这一步成功还是失败，只要它开始了就记一笔——失败时的耗时恰恰是最要紧
@@ -636,6 +783,13 @@ impl StageExecutor {
             drop(trace);
             match step? {
                 StageStep::Skipped => {}
+                StageStep::Bypassed => {
+                    self.bypassed = self.bypassed.saturating_add(1);
+                    if prepare_mode.boundary().is_some() {
+                        execution.bypassed = execution.bypassed.saturating_add(1);
+                    }
+                    dispatched_this_run += 1;
+                }
                 StageStep::Prepared => return Ok(Vec::new()),
                 StageStep::Dispatched => {
                     self.dispatches = self.dispatches.saturating_add(1);
@@ -694,9 +848,10 @@ impl StageExecutor {
         stage_index: usize,
         frames: &FrameSet,
         execution: &mut PreparedExecution,
-        prepare_at: Option<usize>,
+        prepare_mode: PrepareMode,
         dispatched_this_run: usize,
     ) -> Result<StageStep> {
+        let prepare_at = prepare_mode.boundary();
         let is_compute = stage.capability == capabilities::COMPUTE_PROVIDING;
         let is_image_op = stage.capability == capabilities::IMAGE_PROCESSING;
         let is_inference = stage.capability == capabilities::INFERENCE_PROVIDING;
@@ -742,6 +897,22 @@ impl StageExecutor {
 
         if let Some(leases) = execution.prepared_outputs.take() {
             return Self::record_outputs(stage, execution, leases);
+        }
+        if execution.inputs.is_none()
+            && binding.directive(frames, &execution.produced)? == StageDirective::Skip
+        {
+            if prepare_at.is_some() {
+                binding.prepare_frame(frames, &execution.produced)?;
+            }
+            execution.produced.record_bypassed(stage.stage);
+            if prepare_at == Some(stage_index) {
+                execution.bypassed = execution.bypassed.saturating_add(1);
+                execution.boundary_bypassed = true;
+                execution.next = stage_index + 1;
+                execution.dispatched = dispatched_this_run + 1;
+                return Ok(StageStep::Prepared);
+            }
+            return Ok(StageStep::Bypassed);
         }
         let mut inputs = match execution.inputs.take() {
             Some(inputs) => inputs,
@@ -825,9 +996,19 @@ impl StageExecutor {
                 {
                     return Err(cannot_prepare());
                 }
-                let prepared = provider.prepare(probe, &inputs.images)?;
-                execution.preparation = Some(prepared);
-                execution.inputs = Some(inputs);
+                if matches!(prepare_mode, PrepareMode::PrefixOnly(_)) {
+                    execution.preparation = if provider.supports_split_preparation(probe) {
+                        Some(provider.prepare_inputs(probe, &inputs.images)?)
+                    } else {
+                        None
+                    };
+                    execution.split_boundary_pending = true;
+                    execution.inputs = Some(inputs);
+                } else {
+                    let prepared = provider.prepare(probe, &inputs.images)?;
+                    execution.preparation = Some(prepared);
+                    execution.inputs = Some(inputs);
+                }
             } else {
                 return Err(cannot_prepare());
             }
@@ -962,6 +1143,12 @@ impl StageExecutor {
         self.dispatches
     }
 
+    /// 按需跳过了多少次可执行 stage，**累计**。
+    #[must_use]
+    pub fn bypassed_count(&self) -> usize {
+        self.bypassed
+    }
+
     /// 这条计划里**由本执行器负责**的 stage 数：compute、固定功能 2D、推理。一次成功的
     /// `run()` 必须正好派发这么多次。
     #[must_use]
@@ -1016,4 +1203,289 @@ fn refused(stage: &PlannedStage) -> Error {
     )
     .with("stage", &stage.name)
     .with("provider", &stage.provider)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use pano_contracts::{
+        ChannelOrder, ComputeRequest, DeviceResourceServices, Executor, ExecutorWork,
+        ImageDescriptor, NativeLayoutToken, Rect, ResourceAllocator, ResourceOwner, SampleType,
+        domains, immediate_completion,
+    };
+    use pano_core::{Epoch, FrameId};
+    use pano_platform::BackendDeviceId;
+
+    struct DummyAllocator;
+    impl ResourceAllocator for DummyAllocator {
+        fn allocate(
+            &self,
+            size_in_bytes: u64,
+            access: Access,
+            layout: NativeLayoutToken,
+        ) -> Result<WritableLease> {
+            let desc = pano_contracts::ResourceDescriptor {
+                allocation: pano_contracts::AllocationId::new(1),
+                generation: 1,
+                domain: domains::HOST,
+                access,
+                layout,
+                size_in_bytes,
+            };
+            Ok(WritableLease::new(desc, Arc::new(DummyOwner)))
+        }
+        fn allocate_image(
+            &self,
+            descriptor: &ImageDescriptor,
+            access: Access,
+        ) -> Result<WritableLease> {
+            self.allocate(
+                u64::from(descriptor.width) * u64::from(descriptor.height) * 4,
+                access,
+                NativeLayoutToken::default(),
+            )
+        }
+        fn reserved_bytes(&self) -> u64 {
+            0
+        }
+        fn budget_bytes(&self) -> u64 {
+            0
+        }
+    }
+    struct DummyOwner;
+    impl ResourceOwner for DummyOwner {
+        fn on_lease_released(&self, _descriptor: &pano_contracts::ResourceDescriptor) {}
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    struct DummyExecutor;
+    impl Executor for DummyExecutor {
+        fn try_submit(&self, work: ExecutorWork) -> Result<pano_contracts::Completion> {
+            let _ = work();
+            Ok(immediate_completion())
+        }
+        fn cancel(&self) {}
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn drain(&self) -> Status {
+            Ok(())
+        }
+        fn in_flight(&self) -> usize {
+            0
+        }
+        fn capacity(&self) -> usize {
+            1
+        }
+    }
+
+    struct DummyServices {
+        allocator: DummyAllocator,
+        executor: DummyExecutor,
+    }
+    impl DeviceResourceServices for DummyServices {
+        fn allocator(&self) -> &dyn ResourceAllocator {
+            &self.allocator
+        }
+        fn executor(&self) -> &dyn Executor {
+            &self.executor
+        }
+        fn device_lost(&self) -> bool {
+            false
+        }
+    }
+
+    struct CountingCompute {
+        hits: Arc<AtomicUsize>,
+    }
+    impl ComputeProviding for CountingCompute {
+        fn supports(&self, _request: &ComputeRequest) -> bool {
+            true
+        }
+        fn submit(
+            &self,
+            _request: &ComputeRequest,
+            _images: &[ImageSurface],
+            _buffers: &[pano_contracts::BufferSurface],
+            _parameters: &[u8],
+            outputs: &mut [WritableLease],
+        ) -> Result<Vec<ResourceLease>> {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            let mut out = Vec::with_capacity(outputs.len());
+            for lease in outputs.iter_mut() {
+                out.push(core::mem::take(lease).publish(immediate_completion())?);
+            }
+            Ok(out)
+        }
+    }
+
+    struct ConditionalSkipBinding {
+        skip_even: bool,
+    }
+    impl StageBinding for ConditionalSkipBinding {
+        fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+            if self.skip_even && frames.id().sequence.is_multiple_of(2) {
+                Ok(StageDirective::Skip)
+            } else {
+                Ok(StageDirective::Full)
+            }
+        }
+        fn bind(&self, _frames: &FrameSet, _produced: &StageOutputs) -> Result<StageInputs> {
+            Ok(StageInputs::default())
+        }
+    }
+
+    #[test]
+    fn stage_executor_bypasses_skipped_stages_without_dispatching() {
+        let desc = ImageDescriptor {
+            width: 16,
+            height: 16,
+            sample: SampleType::Unorm8,
+            channels: ChannelOrder::Rgba,
+            bits_per_sample: 8,
+            valid_region: Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            ..ImageDescriptor::default()
+        };
+        let probe = ComputeRequest {
+            kernel: "test.noop".to_owned(),
+            output: desc,
+            output_count: 1,
+            ..ComputeRequest::default()
+        };
+        let device = BackendDeviceId::new(1);
+        let plan = Arc::new(ExecutionPlan::new(
+            vec![
+                PlannedStage {
+                    stage: StageId::new(1),
+                    name: "upstream-seam".to_owned(),
+                    capability: capabilities::COMPUTE_PROVIDING,
+                    device,
+                    provider: "test.compute".to_owned(),
+                    domain: domains::HOST,
+                    output: desc,
+                    output_count: 1,
+                    compute_probe: Some(probe.clone()),
+                    ..PlannedStage::default()
+                },
+                PlannedStage {
+                    stage: StageId::new(2),
+                    name: "direct-reframe".to_owned(),
+                    capability: capabilities::COMPUTE_PROVIDING,
+                    device,
+                    provider: "test.compute".to_owned(),
+                    domain: domains::HOST,
+                    output: desc,
+                    output_count: 1,
+                    compute_probe: Some(probe),
+                    ..PlannedStage::default()
+                },
+            ],
+            Vec::new(),
+            0,
+            false,
+        ));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut registry = ProviderRegistry::new();
+        let hits_clone = Arc::clone(&hits);
+        assert!(
+            registry
+                .add_per_session("test.compute", device, move || {
+                    Some(Arc::new(CountingCompute {
+                        hits: Arc::clone(&hits_clone),
+                    }) as Arc<dyn ComputeProviding>)
+                })
+                .is_ok()
+        );
+        let mut services = DeviceServicesSet::new();
+        assert!(
+            services
+                .add(
+                    device,
+                    Arc::new(DummyServices {
+                        allocator: DummyAllocator,
+                        executor: DummyExecutor,
+                    }),
+                    None,
+                )
+                .is_ok()
+        );
+        let mut executor = StageExecutor::new(plan, Arc::new(registry), services);
+        assert!(
+            executor
+                .bind_stage(
+                    StageId::new(1),
+                    Arc::new(ConditionalSkipBinding { skip_even: true }),
+                )
+                .is_ok()
+        );
+        assert!(
+            executor
+                .bind_stage(
+                    StageId::new(2),
+                    Arc::new(ConditionalSkipBinding { skip_even: false }),
+                )
+                .is_ok()
+        );
+
+        // 帧 0（偶数）：stage 1 被跳过，仅 stage 2 派发。
+        let f0 = FrameSet::new(
+            FrameId {
+                clip: pano_core::ClipId::new(1),
+                epoch: Epoch::new(1),
+                sequence: 0,
+            },
+            Vec::new(),
+        );
+        let out0 = executor.run(&f0);
+        assert!(out0.is_ok(), "f0 执行失败: {out0:?}");
+        assert_eq!(executor.dispatch_count(), 1);
+        assert_eq!(executor.bypassed_count(), 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 帧 1（奇数）：两个 stage 都完整派发。
+        let f1 = FrameSet::new(
+            FrameId {
+                clip: pano_core::ClipId::new(1),
+                epoch: Epoch::new(1),
+                sequence: 1,
+            },
+            Vec::new(),
+        );
+        let out1 = executor.run(&f1);
+        assert!(out1.is_ok(), "f1 执行失败: {out1:?}");
+        assert_eq!(executor.dispatch_count(), 3);
+        assert_eq!(executor.bypassed_count(), 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        // 预取模式：准备边界本身在偶数帧返回 Skip，prepare_until + resume 必须正确传递 bypassed 计数。
+        let f2 = FrameSet::new(
+            FrameId {
+                clip: pano_core::ClipId::new(1),
+                epoch: Epoch::new(1),
+                sequence: 2,
+            },
+            Vec::new(),
+        );
+        let mut worker = executor.with_registry(Arc::clone(&executor.registry));
+        let prepared = worker.prepare_until(&f2, 0);
+        assert!(prepared.is_ok(), "prepare_until 跳过边界失败: {prepared:?}");
+        if let Ok(prepared) = prepared {
+            assert!(prepared.boundary_bypassed);
+            assert_eq!(prepared.bypassed, 1);
+            let out2 = executor.resume(&f2, prepared);
+            assert!(out2.is_ok(), "resume 跳过边界失败: {out2:?}");
+            assert_eq!(executor.dispatch_count(), 4);
+            assert_eq!(executor.bypassed_count(), 2);
+            assert_eq!(hits.load(Ordering::Relaxed), 4);
+        }
+    }
 }

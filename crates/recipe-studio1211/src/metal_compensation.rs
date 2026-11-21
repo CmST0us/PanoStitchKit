@@ -27,10 +27,10 @@
 use core::ffi::c_void;
 use core::ptr;
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pano_contracts::{ChannelOrder, ImageDescriptor, Rect, SampleType};
+use pano_contracts::{ChannelOrder, ImageDescriptor, Rect, SampleType, SeamColumnRoi};
 use pano_core::half::{decode_binary16, encode_binary16};
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::{
@@ -79,6 +79,8 @@ struct Params {
     ie: f32,
     offsets: [f32; 4],
     factors: [f32; 4],
+    col_begin: u32,
+    col_count: u32,
 }
 
 fn platform_error(code: ErrorCode, message: impl Into<String>) -> Error {
@@ -528,6 +530,7 @@ struct Shared {
     context: MetalContext,
     locked: Mutex<Locked>,
     views_live: AtomicBool,
+    column_roi: AtomicU64,
 }
 
 /// 前置结果怎么交出去。
@@ -671,8 +674,20 @@ impl MetalCompensation {
                 context,
                 locked: Mutex::new(locked),
                 views_live: AtomicBool::new(false),
+                column_roi: AtomicU64::new(SeamColumnRoi::full().pack()),
             }),
         })
+    }
+
+    /// 设置下一次 `correct_into` / `correct_and_consume` 的高分辨局部列窗口。
+    pub fn set_column_roi(&self, roi: SeamColumnRoi) {
+        self.shared.column_roi.store(roi.pack(), Ordering::Release);
+    }
+
+    /// 读取当前生效的高分辨局部列窗口。
+    #[must_use]
+    pub fn column_roi(&self) -> SeamColumnRoi {
+        SeamColumnRoi::unpack(self.shared.column_roi.load(Ordering::Acquire))
     }
 
     /// 把这个句柄的一份克隆包成驱动收的共享前置口。两者指向同一份 GPU 状态。
@@ -1301,6 +1316,16 @@ impl MetalCompensation {
         if consume.is_none() && targets.is_none() {
             return Err(invalid("Missing correction destination"));
         }
+        let roi = self.column_roi();
+        if roi.is_skip() && consume.is_none() {
+            return Ok(());
+        }
+        let (col_begin, col_count, dispatch_w) =
+            if !roi.is_skip() && roi.col_count > 0 && (roi.col_count as usize) < w {
+                (roi.col_begin % width, roi.col_count, roi.col_count as usize)
+            } else {
+                (0, 0, w)
+            };
         let mut locked = self.lock()?;
         let shared = &*self.shared;
         let context = &shared.context;
@@ -1309,6 +1334,8 @@ impl MetalCompensation {
             w: width,
             h: height,
             red: red_index(&first.descriptor),
+            col_begin,
+            col_count,
             ..Params::default()
         };
         p.roi = if width as f32 * 0.038 < height as f32 {
@@ -1394,7 +1421,16 @@ impl MetalCompensation {
                     buffers[k + 2] = buffer.buffer;
                 }
                 results[eye] = output;
-                dispatch(context, command, "correct", &p, &buffers, h)?;
+                dispatch_params(
+                    context,
+                    command,
+                    "correct",
+                    &p,
+                    dispatch_w,
+                    h,
+                    &buffers,
+                    &[],
+                )?;
             }
             if let Some(consume) = consume.as_mut() {
                 consume(context, command, [results[0].buffer, results[1].buffer])?;

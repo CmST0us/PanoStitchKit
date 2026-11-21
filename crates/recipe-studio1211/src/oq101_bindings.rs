@@ -33,13 +33,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use pano_contracts::{BufferDescriptor, BufferSurface, GlobalRotation3, ImageSurface};
 use pano_core::{CameraId, Error, ErrorCode, FrameId, Result, StageId, Status, domain};
 use pano_platform::DomainUploader;
-use pano_runtime::{FrameSet, StageBinding, StageExecutor, StageInputs, StageOutputs};
+use pano_runtime::{
+    FrameSet, StageBinding, StageDirective, StageExecutor, StageInputs, StageOutputs,
+};
 
 use crate::ai_compensation::CompensationTableExchange;
 use crate::ai_compute::{AiComposeKernelParameters, AiPrepareKernelParameters};
 use crate::compensation_tables::{
     COMPENSATION_TABLE_COUNT, CompensationTableSlot, compensation_table_name,
     pack_compensation_tables,
+};
+use crate::direct_reframe::{
+    DirectReframeKernelParameters, PanoRectP010KernelParameters, SharedOq101ReframeSchedule,
+    reframe_flags,
 };
 use crate::global_rotation::osmo360_global_rotation;
 use crate::host_compute::{
@@ -50,9 +56,9 @@ use crate::oq101_configuration::Oq101Configuration;
 use crate::oq101_geometry::{Oq101FrameAttitudes, Oq101FrameGeometry, Oq101GeometryDriver};
 use crate::oq101_graph::{
     OQ101_AI_COMPOSE_STAGE, OQ101_AI_MOTION_STAGE, OQ101_AI_PREPARE_STAGE, OQ101_CYLINDER_STAGE,
-    OQ101_GLOBAL_ROTATION_STAGE, OQ101_NV12_ENCODE_STAGE, OQ101_P010_DECODE_STAGE,
-    OQ101_P010_ENCODE_STAGE, OQ101_PANO_RECT_STAGE, OQ101_SEAM_STAGE, Oq101DecodeOutput,
-    Oq101EncodeInput,
+    OQ101_DIRECT_REFRAME_STAGE, OQ101_GLOBAL_ROTATION_STAGE, OQ101_NV12_ENCODE_STAGE,
+    OQ101_P010_DECODE_STAGE, OQ101_P010_ENCODE_STAGE, OQ101_PANO_RECT_STAGE, OQ101_SEAM_STAGE,
+    Oq101DecodeOutput, Oq101EncodeInput,
 };
 use crate::pano_mesh::PanoMeshTexCoord;
 
@@ -346,6 +352,10 @@ struct Oq101FrameGeometrySlot {
 }
 
 /// 各绑定共享的那份状态。
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "与 Oq101GraphOptions 形态开关逐项对应"
+)]
 struct State {
     configuration: Oq101Configuration,
     resources: Oq101BindingResources,
@@ -356,6 +366,8 @@ struct State {
     encode_input: Oq101EncodeInput,
     decode_output: Oq101DecodeOutput,
     seam_stage: StageId,
+    reframe: Option<SharedOq101ReframeSchedule>,
+    direct_p010_output: bool,
     frame: Mutex<Oq101FrameParameters>,
 }
 
@@ -395,6 +407,18 @@ impl State {
         self.transcode && self.decode_output == Oq101DecodeOutput::HostP010
     }
 
+    /// 本帧是否需要运行接缝流水线（`PanoRect`、光流、融合、补偿分析）。
+    ///
+    /// 非取景模式下始终返回 true；取景直出模式下由可见性调度表按帧裁决，单镜头帧
+    /// 返回 false 以通过 `StageDirective::Skip` 整段跳过。
+    fn needs_seam_pipeline(&self, frames: &FrameSet) -> bool {
+        self.reframe.as_ref().is_none_or(|schedule| {
+            schedule
+                .directive_for(frames.id().sequence)
+                .needs_seam_pipeline()
+        })
+    }
+
     fn observed_eyes(&self, frames: &FrameSet) -> Result<[ImageSurface; 2]> {
         let master = frames.observation(self.resources.master_camera);
         let slave = frames.observation(self.resources.slave_camera);
@@ -402,6 +426,18 @@ impl State {
             (Some(master), Some(slave)) => Ok([master.image.clone(), slave.image.clone()]),
             _ => Err(runtime_error(ErrorCode::InvalidArgument, "本帧缺一只眼")),
         }
+    }
+
+    fn observed_eyes_optional(&self, frames: &FrameSet) -> [ImageSurface; 2] {
+        let master = frames
+            .observation(self.resources.master_camera)
+            .map(|obs| obs.image.clone())
+            .unwrap_or_default();
+        let slave = frames
+            .observation(self.resources.slave_camera)
+            .map(|obs| obs.image.clone())
+            .unwrap_or_default();
+        [master, slave]
     }
 
     fn converted_eyes(produced: &StageOutputs) -> Result<[ImageSurface; 2]> {
@@ -557,28 +593,29 @@ impl StageBinding for GlobalRotationBinding {
 ///
 /// P010 与 NV12 共用这一个绑定：两条的输入与参数块（宽高）一字不差，只有 kernel 名与输出
 /// 描述不同，而那两样都来自计划里的探针。
-struct PackEncodeBinding {
-    state: SharedState,
-}
+struct PackEncodeBinding;
 
 impl StageBinding for PackEncodeBinding {
     fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
-        // **吃的是最后那张全景**：图里带全局旋转时是它的输出，不是 Cylinder 的。
+        // **吃的是最后那张成图**：取景直出优先，其次全局旋转，最后 Cylinder。
+        let reframed = produced.of(OQ101_DIRECT_REFRAME_STAGE);
         let rotated = produced.of(OQ101_GLOBAL_ROTATION_STAGE);
-        let panorama = if rotated.is_empty() {
-            produced.of(OQ101_CYLINDER_STAGE)
-        } else {
+        let panorama = if !reframed.is_empty() {
+            reframed
+        } else if !rotated.is_empty() {
             rotated
+        } else {
+            produced.of(OQ101_CYLINDER_STAGE)
         };
         let [panorama] = panorama else {
             return Err(
                 runtime_error(ErrorCode::NotReady, "还没有交出全景").with("count", panorama.len())
             );
         };
-        // 两条出口的参数块是同一个类型（宽高）。
+        // 两条出口的参数块是同一个类型（宽高）；取景模式下以实际输出面尺寸为准。
         let params = P010EncodeKernelParameters {
-            width: self.state.configuration.output_width as u32,
-            height: self.state.configuration.output_height as u32,
+            width: panorama.descriptor().width,
+            height: panorama.descriptor().height,
         };
         Ok(StageInputs {
             images: vec![panorama.clone()],
@@ -593,6 +630,21 @@ struct PanoRectBinding {
 }
 
 impl StageBinding for PanoRectBinding {
+    fn prepare_frame(&self, frames: &FrameSet, produced: &StageOutputs) -> Status {
+        if self.state.resources.geometry.is_some() {
+            let _ = ensure_frame_geometry(&self.state, frames, produced)?;
+        }
+        Ok(())
+    }
+
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(if self.state.needs_seam_pipeline(frames) {
+            StageDirective::Full
+        } else {
+            StageDirective::Skip
+        })
+    }
+
     fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let state = &self.state;
         // 两眼从哪来由图的形态决定：转码那条图里它们是 P010 转换那一步的两张输出，不转码
@@ -613,31 +665,56 @@ impl StageBinding for PanoRectBinding {
 
         let frame = state.frame();
         let configuration = &state.configuration;
-        // **这一步只渲染全景中央的一条带。** 全幅高度是 `seam_width / 2`，首行是
-        // `seam_first_row`。
-        let mut params = PanoRectKernelParameters {
-            output_width: configuration.seam_width as u32,
-            output_height: configuration.seam_height as u32,
-            panorama_height: (configuration.seam_width / 2) as u32,
-            first_row: configuration.seam_first_row as u32,
-            mesh_width: configuration.mesh_width as u32,
-            mesh_height: configuration.mesh_height as u32,
-            master_row_begin: frame.master_row_begin,
-            master_row_end: frame.master_row_end,
-            slave_row_begin: frame.slave_row_begin,
-            slave_row_end: frame.slave_row_end,
-        };
         let mut master_mesh = state.resources.master_mesh.clone();
         let mut slave_mesh = state.resources.slave_mesh.clone();
+        let (mut master_row_begin, mut master_row_end, mut slave_row_begin, mut slave_row_end) = (
+            frame.master_row_begin,
+            frame.master_row_end,
+            frame.slave_row_begin,
+            frame.slave_row_end,
+        );
         if state.resources.geometry.is_some() {
             let slot = ensure_frame_geometry(state, frames, produced)?;
-            params.master_row_begin = slot.master_row_begin;
-            params.master_row_end = slot.master_row_end;
-            params.slave_row_begin = slot.slave_row_begin;
-            params.slave_row_end = slot.slave_row_end;
+            master_row_begin = slot.master_row_begin;
+            master_row_end = slot.master_row_end;
+            slave_row_begin = slot.slave_row_begin;
+            slave_row_end = slot.slave_row_end;
             master_mesh = slot.master_mesh.clone();
             slave_mesh = slot.slave_mesh.clone();
         }
+
+        let parameters = if state.decode_output == Oq101DecodeOutput::NativeMetalP010 {
+            // 原生 P010 零拷贝路径：全宽渲染整条接缝带，确保池化纹理与下游全宽光流/统计一致；
+            // 单镜头帧已由 `directive()` 整步跳过。
+            let output_width = configuration.seam_width as u32;
+            PanoRectP010KernelParameters {
+                output_width,
+                output_height: configuration.seam_height as u32,
+                panorama_height: (configuration.seam_width / 2) as u32,
+                first_row: configuration.seam_first_row as u32,
+                mesh_width: configuration.mesh_width as u32,
+                mesh_height: configuration.mesh_height as u32,
+                col_begin: 0,
+                col_end: output_width,
+            }
+            .to_bytes()
+        } else {
+            // **这一步只渲染全景中央的一条带。** 全幅高度是 `seam_width / 2`，首行是
+            // `seam_first_row`。
+            PanoRectKernelParameters {
+                output_width: configuration.seam_width as u32,
+                output_height: configuration.seam_height as u32,
+                panorama_height: (configuration.seam_width / 2) as u32,
+                first_row: configuration.seam_first_row as u32,
+                mesh_width: configuration.mesh_width as u32,
+                mesh_height: configuration.mesh_height as u32,
+                master_row_begin,
+                master_row_end,
+                slave_row_begin,
+                slave_row_end,
+            }
+            .to_bytes()
+        };
 
         let [master, slave] = eyes;
         Ok(StageInputs {
@@ -648,15 +725,25 @@ impl StageBinding for PanoRectBinding {
                 state.resources.slave_mask.clone(),
             ],
             buffers: vec![master_mesh, slave_mesh],
-            parameters: params.to_bytes(),
+            parameters,
         })
     }
 }
 
 /// 降采样接的是 `PanoRect` 的**两张 MRT**。
-struct AiPrepareBinding;
+struct AiPrepareBinding {
+    state: SharedState,
+}
 
 impl StageBinding for AiPrepareBinding {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(if self.state.needs_seam_pipeline(frames) {
+            StageDirective::Full
+        } else {
+            StageDirective::Skip
+        })
+    }
+
     fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let [lower, upper] = produced.of(OQ101_PANO_RECT_STAGE) else {
             return Err(runtime_error(
@@ -677,9 +764,19 @@ impl StageBinding for AiPrepareBinding {
 /// motion 与推理都接降采样的两张模型输入，都不要参数字节。
 ///
 /// **推理接的是降采样，不是上一个 stage**：上一个是 motion，形状完全不同。
-struct AiModelInputsBinding;
+struct AiModelInputsBinding {
+    state: SharedState,
+}
 
 impl StageBinding for AiModelInputsBinding {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(if self.state.needs_seam_pipeline(frames) {
+            StageDirective::Full
+        } else {
+            StageDirective::Skip
+        })
+    }
+
     fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let models = produced.of(OQ101_AI_PREPARE_STAGE);
         if models.len() != 2 {
@@ -700,6 +797,14 @@ struct AiComposeBinding {
 }
 
 impl StageBinding for AiComposeBinding {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(if self.state.needs_seam_pipeline(frames) {
+            StageDirective::Full
+        } else {
+            StageDirective::Skip
+        })
+    }
+
     fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let ([lower, upper], [first_motion, second_motion], [first_flow, second_flow]) = (
             produced.of(OQ101_PANO_RECT_STAGE),
@@ -744,60 +849,63 @@ struct FrameTables {
     ext_alpha_height: i32,
 }
 
+/// 本帧的七张表：从交接口取分析结果 → 打包 → 上传到柱面/DirectReframe 所在的域。
+fn build_frame_tables(state: &State, frames: &FrameSet) -> Result<FrameTables> {
+    let (Some(exchange), Some(uploader)) = (
+        state.resources.compensation_exchange.as_ref(),
+        state.resources.compensation_uploader.as_ref(),
+    ) else {
+        return Err(runtime_error(
+            ErrorCode::InternalError,
+            "没有补偿交接口或上传口",
+        ));
+    };
+    let taken = {
+        let mut exchange = lock(exchange);
+        let Some(taken) = exchange.take(frames.id()) else {
+            // 三种情形都到这里：合成那一步没跑、跑了但没交出来、以及交接口里那一份
+            // 属于别的帧。诊断里把交接口的状态原样写出来。
+            let held = if exchange.pending() {
+                exchange.frame().to_string()
+            } else {
+                "none".to_owned()
+            };
+            return Err(
+                runtime_error(ErrorCode::NotReady, "本帧没有可用的逐列补偿分析结果")
+                    .with("frame", frames.id())
+                    .with("held", held),
+            );
+        };
+        taken
+    };
+    let packed = pack_compensation_tables(&taken.view())?;
+    let mut images = Vec::with_capacity(COMPENSATION_TABLE_COUNT);
+    for (slot, (descriptor, values)) in CompensationTableSlot::ALL
+        .into_iter()
+        .zip(packed.descriptors.iter().zip(packed.values.iter()))
+    {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let surface = uploader
+            .image(descriptor, &bytes, 0)
+            .map_err(|error| error.with("table", compensation_table_name(slot)))?;
+        images.push(surface);
+    }
+    Ok(FrameTables {
+        images,
+        ext_alpha_height: taken.ext_alpha_height,
+    })
+}
+
 struct CylinderBinding {
     state: SharedState,
 }
 
 impl CylinderBinding {
-    /// 本帧的七张表：从交接口取分析结果 → 打包 → 上传到柱面那一步所在的域。七张表每帧
-    /// 都不同，所以上传发生在每一帧。
     fn build_frame_tables(&self, frames: &FrameSet) -> Result<FrameTables> {
-        let (Some(exchange), Some(uploader)) = (
-            self.state.resources.compensation_exchange.as_ref(),
-            self.state.resources.compensation_uploader.as_ref(),
-        ) else {
-            return Err(runtime_error(
-                ErrorCode::InternalError,
-                "没有补偿交接口或上传口",
-            ));
-        };
-        let taken = {
-            let mut exchange = lock(exchange);
-            let Some(taken) = exchange.take(frames.id()) else {
-                // 三种情形都到这里：合成那一步没跑、跑了但没交出来、以及交接口里那一份
-                // 属于别的帧。诊断里把交接口的状态原样写出来。
-                let held = if exchange.pending() {
-                    exchange.frame().to_string()
-                } else {
-                    "none".to_owned()
-                };
-                return Err(
-                    runtime_error(ErrorCode::NotReady, "本帧没有可用的逐列补偿分析结果")
-                        .with("frame", frames.id())
-                        .with("held", held),
-                );
-            };
-            taken
-        };
-        let packed = pack_compensation_tables(&taken.view())?;
-        let mut images = Vec::with_capacity(COMPENSATION_TABLE_COUNT);
-        for (slot, (descriptor, values)) in CompensationTableSlot::ALL
-            .into_iter()
-            .zip(packed.descriptors.iter().zip(packed.values.iter()))
-        {
-            let bytes: Vec<u8> = values
-                .iter()
-                .flat_map(|value| value.to_ne_bytes())
-                .collect();
-            let surface = uploader
-                .image(descriptor, &bytes, 0)
-                .map_err(|error| error.with("table", compensation_table_name(slot)))?;
-            images.push(surface);
-        }
-        Ok(FrameTables {
-            images,
-            ext_alpha_height: taken.ext_alpha_height,
-        })
+        build_frame_tables(&self.state, frames)
     }
 }
 
@@ -920,6 +1028,169 @@ impl StageBinding for CylinderBinding {
     }
 }
 
+/// 取景直出绑定：单 Pass 融合 `Cylinder + GlobalRotation + Reframe [+ P010Encode]`。
+struct DirectReframeBinding {
+    state: SharedState,
+}
+
+impl StageBinding for DirectReframeBinding {
+    fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
+        let state = &self.state;
+        let schedule = state.reframe.as_ref().ok_or_else(|| {
+            runtime_error(ErrorCode::InternalError, "DirectReframe 绑定缺少调度表")
+        })?;
+        let seq = frames.id().sequence;
+        let directive = schedule.directive_for(seq);
+        let camera = schedule.camera_at(seq);
+        let required = directive.required_eyes();
+        let displays_seam = directive.displays_seam();
+        let needs_seam = directive.needs_seam_pipeline();
+
+        let [master, slave] = if state.eyes_from_converted_p010() {
+            State::converted_eyes(produced)?
+        } else {
+            state.observed_eyes_optional(frames)
+        };
+        if required.needs_master() && !master.valid() {
+            return Err(runtime_error(
+                ErrorCode::InvalidArgument,
+                "DirectReframe 缺少本帧所需的主目图像",
+            ));
+        }
+        if required.needs_slave() && !slave.valid() {
+            return Err(runtime_error(
+                ErrorCode::InvalidArgument,
+                "DirectReframe 缺少本帧所需的副目图像",
+            ));
+        }
+
+        let seam = if displays_seam {
+            let [composed] = produced.of(state.seam_stage) else {
+                return Err(runtime_error(
+                    ErrorCode::NotReady,
+                    "DirectReframe 缺少本帧所需的接缝图",
+                )
+                .with("seam_stage", state.seam_stage.value()));
+            };
+            composed.clone()
+        } else {
+            ImageSurface::default()
+        };
+
+        let frame = state.frame();
+        let (buffers, rotation) = if state.resources.geometry.is_some() {
+            let slot = ensure_frame_geometry(state, frames, produced)?;
+            let rot = if state.global_rotation {
+                slot.rotation
+            } else {
+                GlobalRotation3::default()
+            };
+            (vec![slot.master_mesh.clone(), slot.slave_mesh.clone()], rot)
+        } else {
+            let rot = if state.global_rotation {
+                frame.global_rotation
+            } else {
+                GlobalRotation3::default()
+            };
+            (
+                vec![
+                    state.resources.master_texcoord.clone(),
+                    state.resources.slave_texcoord.clone(),
+                ],
+                rot,
+            )
+        };
+
+        // 图像顺序契约：`[0]=slave, [1]=master, [2]=seam`（与 Cylinder 一致）。
+        let mut images = vec![slave, master, seam];
+        let mut ext_alpha_height = frame.ext_alpha_height;
+
+        if state.color_adjust {
+            if needs_seam {
+                if let Some(exchange) = &state.resources.compensation_exchange {
+                    if displays_seam {
+                        let built = build_frame_tables(state, frames)?;
+                        ext_alpha_height = built.ext_alpha_height;
+                        images.extend(built.images);
+                    } else {
+                        // WarmupSeam 帧：上游补偿分析已产出，必须取走避免滞留交接口，但
+                        // 无需上传七张纹理到 GPU。
+                        let _ = lock(exchange).take(frames.id());
+                        images.resize_with(3 + COMPENSATION_TABLE_COUNT, ImageSurface::default);
+                    }
+                } else if displays_seam {
+                    if state.resources.compensation_tables.len() != COMPENSATION_TABLE_COUNT {
+                        return Err(runtime_error(
+                            ErrorCode::InvalidArgument,
+                            "DirectReframe colorAdjust 需要七张逐列补偿表",
+                        )
+                        .with("count", state.resources.compensation_tables.len()));
+                    }
+                    images.extend(state.resources.compensation_tables.clone());
+                } else {
+                    images.resize_with(3 + COMPENSATION_TABLE_COUNT, ImageSurface::default);
+                }
+            } else {
+                // SingleEye 帧：上游未执行补偿分析，填占位面。
+                images.resize_with(3 + COMPENSATION_TABLE_COUNT, ImageSurface::default);
+            }
+        }
+
+        let mut flags = 0_u32;
+        if displays_seam {
+            flags |= reframe_flags::HAS_SEAM;
+        }
+        if state.decode_output == Oq101DecodeOutput::NativeMetalP010 {
+            flags |= reframe_flags::P010_EYES;
+        }
+        if images[0].valid() {
+            flags |= reframe_flags::HAS_SLAVE;
+        }
+        if images[1].valid() {
+            flags |= reframe_flags::HAS_MASTER;
+        }
+
+        let cpst_weight = if state.color_adjust && displays_seam {
+            directive.cpst_weight()
+        } else {
+            0.0
+        };
+        let src_h = frame.cpst_source_height as f32;
+        let ext_alpha_ratio = if src_h > 0.0 && ext_alpha_height > 0 {
+            ext_alpha_height as f32 / src_h
+        } else {
+            0.0
+        };
+        let edge_ext_alpha_ratio = if src_h > 0.0 && frame.edge_ext_alpha_height > 0 {
+            frame.edge_ext_alpha_height as f32 / src_h
+        } else {
+            0.0
+        };
+
+        let m_reframe = camera.compose_reframe_matrix(&rotation)?;
+        let params = DirectReframeKernelParameters {
+            output_width: schedule.output_width(),
+            output_height: schedule.output_height(),
+            mesh_width: state.configuration.mesh_width as u32,
+            mesh_height: state.configuration.mesh_height as u32,
+            projection: camera.projection as u32,
+            flags,
+            fov_deg: camera.fov_deg,
+            stitch_width: frame.stitch_width,
+            texture_scale: 1.0,
+            ext_alpha_ratio,
+            edge_ext_alpha_ratio,
+            cpst_weight,
+            m_reframe,
+        };
+        Ok(StageInputs {
+            images,
+            buffers,
+            parameters: params.to_bytes(),
+        })
+    }
+}
+
 /// 一个 (stage, 绑定) 对。
 #[derive(Clone)]
 pub struct Oq101Attachment {
@@ -962,9 +1233,13 @@ impl fmt::Debug for Oq101Bindings {
 /// [`Oq101Bindings::create`] 的形态开关。**每一项都必须与图的形态一致**（见
 /// [`Oq101GraphOptions`](crate::oq101_graph::Oq101GraphOptions)）：给错时挂绑定会失败，或者
 /// 第一帧的绑定会说出缺的是哪一步。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "与 Oq101GraphOptions 形态开关逐项对应"
+)]
 pub struct Oq101BindingOptions {
-    /// 图的最后一步是 `cylinder_cpst`。
+    /// 图的最后一步是 `cylinder_cpst`（或 `DirectReframe` 开启 CPST 颜色补偿）。
     pub color_adjust: bool,
     /// 图带解码与编码。
     pub transcode: bool,
@@ -977,6 +1252,10 @@ pub struct Oq101BindingOptions {
     /// 重叠带由哪一步产出。默认是这条链自己的 AI 合成；`external_seam` 那种图里它是组合根
     /// 插进去的那一步，此时中间那四步的绑定**不挂**。
     pub seam_stage: StageId,
+    /// 取景直出调度表。非 `None` 时挂 [`OQ101_DIRECT_REFRAME_STAGE`] 并在单镜头帧跳过上游。
+    pub reframe: Option<SharedOq101ReframeSchedule>,
+    /// `DirectReframe` 是否直接写出 P010（为 true 时不再挂独立的 `P010Encode` stage）。
+    pub direct_p010_output: bool,
 }
 
 impl Default for Oq101BindingOptions {
@@ -988,6 +1267,8 @@ impl Default for Oq101BindingOptions {
             encode_input: Oq101EncodeInput::P010,
             decode_output: Oq101DecodeOutput::HostP010,
             seam_stage: OQ101_AI_COMPOSE_STAGE,
+            reframe: None,
+            direct_p010_output: false,
         }
     }
 }
@@ -1041,6 +1322,8 @@ impl Oq101Bindings {
                 encode_input: options.encode_input,
                 decode_output: options.decode_output,
                 seam_stage: options.seam_stage,
+                reframe: options.reframe,
+                direct_p010_output: options.direct_p010_output,
                 frame: Mutex::new(Oq101FrameParameters::default()),
             }),
         }))
@@ -1116,9 +1399,24 @@ impl Oq101Bindings {
         );
         // **重叠带由别人产出时那四步不在图里**，所以它们的绑定也不挂。
         if shared.seam_stage == OQ101_AI_COMPOSE_STAGE {
-            push(OQ101_AI_PREPARE_STAGE, Arc::new(AiPrepareBinding));
-            push(OQ101_AI_MOTION_STAGE, Arc::new(AiModelInputsBinding));
-            push(OQ101_SEAM_STAGE, Arc::new(AiModelInputsBinding));
+            push(
+                OQ101_AI_PREPARE_STAGE,
+                Arc::new(AiPrepareBinding {
+                    state: Arc::clone(shared),
+                }),
+            );
+            push(
+                OQ101_AI_MOTION_STAGE,
+                Arc::new(AiModelInputsBinding {
+                    state: Arc::clone(shared),
+                }),
+            );
+            push(
+                OQ101_SEAM_STAGE,
+                Arc::new(AiModelInputsBinding {
+                    state: Arc::clone(shared),
+                }),
+            );
             push(
                 OQ101_AI_COMPOSE_STAGE,
                 Arc::new(AiComposeBinding {
@@ -1126,32 +1424,43 @@ impl Oq101Bindings {
                 }),
             );
         }
-        push(
-            OQ101_CYLINDER_STAGE,
-            Arc::new(CylinderBinding {
-                state: Arc::clone(shared),
-            }),
-        );
-        if shared.global_rotation {
+        if shared.reframe.is_some() {
             push(
-                OQ101_GLOBAL_ROTATION_STAGE,
-                Arc::new(GlobalRotationBinding {
+                OQ101_DIRECT_REFRAME_STAGE,
+                Arc::new(DirectReframeBinding {
                     state: Arc::clone(shared),
                 }),
             );
-        }
-        if shared.transcode {
-            // 出口那一步的 StageId 跟着格式走。
-            let stage = match shared.encode_input {
-                Oq101EncodeInput::Nv12 => OQ101_NV12_ENCODE_STAGE,
-                Oq101EncodeInput::P010 => OQ101_P010_ENCODE_STAGE,
-            };
+            if shared.transcode && !shared.direct_p010_output {
+                let stage = match shared.encode_input {
+                    Oq101EncodeInput::Nv12 => OQ101_NV12_ENCODE_STAGE,
+                    Oq101EncodeInput::P010 => OQ101_P010_ENCODE_STAGE,
+                };
+                push(stage, Arc::new(PackEncodeBinding));
+            }
+        } else {
             push(
-                stage,
-                Arc::new(PackEncodeBinding {
+                OQ101_CYLINDER_STAGE,
+                Arc::new(CylinderBinding {
                     state: Arc::clone(shared),
                 }),
             );
+            if shared.global_rotation {
+                push(
+                    OQ101_GLOBAL_ROTATION_STAGE,
+                    Arc::new(GlobalRotationBinding {
+                        state: Arc::clone(shared),
+                    }),
+                );
+            }
+            if shared.transcode {
+                // 出口那一步的 StageId 跟着格式走。
+                let stage = match shared.encode_input {
+                    Oq101EncodeInput::Nv12 => OQ101_NV12_ENCODE_STAGE,
+                    Oq101EncodeInput::P010 => OQ101_P010_ENCODE_STAGE,
+                };
+                push(stage, Arc::new(PackEncodeBinding));
+            }
         }
         entries
     }

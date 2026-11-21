@@ -10,6 +10,7 @@
 //! 走的是**同一段编码逻辑**。
 
 pub mod cylinder;
+pub mod direct_reframe;
 pub mod global_rotation;
 pub mod p010_convert;
 pub mod pano_rect;

@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use pano_contracts::{
     BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ImageDescriptor, ImageSurface,
-    ResourceAccess, ResourceDomainId, ResourceLease, SampleType, WritableLease, bytes_per_pixel,
-    immediate_completion,
+    ResourceAccess, ResourceDomainId, ResourceLease, SampleType, SeamColumnRoi, WritableLease,
+    bytes_per_pixel, immediate_completion,
 };
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::{
@@ -117,6 +117,8 @@ pub struct Studio1211PairCompensation {
     compensation: Mutex<AiCompensationSession>,
     correction: Option<PairCorrection>,
     correction_into: Option<PairCorrectionInto>,
+    #[cfg(feature = "metal")]
+    metal_compensation: Option<crate::metal_compensation::MetalCompensation>,
     tables: SharedCompensationTableExchange,
 }
 
@@ -152,8 +154,38 @@ impl Studio1211PairCompensation {
             compensation: Mutex::new(AiCompensationSession::new(use_lsc, 0, statistics)),
             correction,
             correction_into,
+            #[cfg(feature = "metal")]
+            metal_compensation: None,
             tables: Arc::new(Mutex::new(CompensationTableExchange::default())),
         }
+    }
+
+    /// 绑定对应的原生 Metal 光度补偿句柄（供融合阶段直连或局部列 ROI 配置）。
+    #[cfg(feature = "metal")]
+    #[must_use]
+    pub fn with_metal_compensation(
+        mut self,
+        metal: crate::metal_compensation::MetalCompensation,
+    ) -> Self {
+        self.metal_compensation = Some(metal);
+        self
+    }
+
+    /// 获取绑定的原生 Metal 光度补偿句柄（若存在）。
+    #[cfg(feature = "metal")]
+    #[must_use]
+    pub fn metal_compensation(&self) -> Option<&crate::metal_compensation::MetalCompensation> {
+        self.metal_compensation.as_ref()
+    }
+
+    /// 设置下一次逐路校正的高分辨局部列窗口（非 Metal 后端为空操作）。
+    pub fn set_column_roi(&self, roi: SeamColumnRoi) {
+        #[cfg(feature = "metal")]
+        if let Some(metal) = &self.metal_compensation {
+            metal.set_column_roi(roi);
+        }
+        #[cfg(not(feature = "metal"))]
+        let _ = roi;
     }
 
     /// 绑定的资源域。

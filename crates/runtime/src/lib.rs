@@ -21,6 +21,6 @@ pub use frame_set::{CameraObservation, FrameSet};
 pub use plan_compiler::{ExecutionPolicy, PlanCompiler, PlanFailure, StageGraph, StageRequirement};
 pub use session::{SessionCoordinator, SessionState, StageStateCandidate};
 pub use stage_executor::{
-    Attachment, PreparedCompute, PreparedExecution, StageBinding, StageExecutor, StageInputs,
-    StageOutputs, StageTiming, TransferredImage,
+    Attachment, PreparedCompute, PreparedExecution, StageBinding, StageDirective, StageExecutor,
+    StageInputs, StageOutputs, StageTiming, TransferredImage,
 };

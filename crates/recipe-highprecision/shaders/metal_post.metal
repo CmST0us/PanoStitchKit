@@ -2,7 +2,7 @@
 using namespace metal;
 #pragma clang fp contract(off)
 constant uint W=768,H=96,N=73728;
-struct P {uint w,h,slot,axis,taps;};
+struct P {uint w,h,slot,axis,taps,col_begin,col_count;};
 uint reflectIndex(int x,uint n) {int period=2*(int(n)-1); x=(x%period+period)%period;return uint(x<int(n)?x:period-x);}
 float samplePlane(device const float* a,float2 q,uint w,uint h) {
  q=clamp(q,float2(0),float2(w-1,h-1));uint2 lo=uint2(floor(q)),hi=min(lo+1,uint2(w-1,h-1));float2 d=q-float2(lo);
@@ -49,5 +49,5 @@ kernel void weight(constant P& p [[buffer(0)]],device const float* a [[buffer(1)
  if(g.x>=W||g.y>=H)return;for(uint c=0;c<3;++c){uint i=c*N+g.y*W+g.x;float v=clamp(ramp[g.y]+(1-b[i]),0.0f,1.0f);float removed=v*(1-a[i]);out[i]=clamp(v-removed,0.0f,1.0f);}
 }
 kernel void blendImage(constant P& p [[buffer(0)]],device const float* weight [[buffer(1)]],device const uchar4* a [[buffer(2)]],device const uchar4* b [[buffer(3)]],device uchar4* out [[buffer(4)]],uint2 g [[thread_position_in_grid]]){
- if(g.x>=p.w||g.y>=p.h)return;uint i=g.y*p.w+g.x;float2 q=float2(g)*float2(767.0f/float(p.w-1),95.0f/float(p.h-1));float3 va=color(a[i]),vb=color(b[i]);uchar4 pixel(0,0,0,255);for(uint c=0;c<3;++c){float w=samplePlane(weight+(2-c)*N,q,W,H);pixel[c]=quantize(va[c]*w+vb[c]*(1-w));}out[i]=pixel;
+ uint cols=p.col_count?p.col_count:p.w;if(g.x>=cols||g.y>=p.h)return;uint x=(p.col_begin+g.x)%p.w;uint i=g.y*p.w+x;float2 q=float2(float(x),float(g.y))*float2(767.0f/float(p.w-1),95.0f/float(p.h-1));float3 va=color(a[i]),vb=color(b[i]);uchar4 pixel(0,0,0,255);for(uint c=0;c<3;++c){float w=samplePlane(weight+(2-c)*N,q,W,H);pixel[c]=quantize(va[c]*w+vb[c]*(1-w));}out[i]=pixel;
 }

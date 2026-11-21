@@ -49,6 +49,8 @@ pub enum Projection {
     /// 等距柱状投影。
     #[default]
     Equirectangular,
+    /// 取景平面/虚拟相机投影（DirectReframe）。
+    Reframe,
 }
 
 /// 输出意图。尺寸与颜色是硬约束。

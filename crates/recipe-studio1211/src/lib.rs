@@ -40,6 +40,7 @@ pub mod compensation_tables;
 #[doc(hidden)]
 pub mod compensation_validation;
 pub mod coreml_inference;
+pub mod direct_reframe;
 pub mod dynamic_seam;
 pub mod edge_compensation;
 pub mod eis;

@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use pano_contracts::{ComputeProviding, ComputeRequest, InferenceProviding, capabilities, domains};
+use pano_contracts::{
+    ComputeProviding, ComputeRequest, InferenceProviding, SeamColumnRoi, capabilities, domains,
+};
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_kit::session::PanoramaSession;
 use pano_platform::BackendDeviceId;
@@ -18,14 +20,16 @@ use pano_recipe_highprecision::{
 };
 use pano_recipe_studio1211::{
     compensate_pair::{COMPENSATE_PAIR_KERNEL, Studio1211PairCompensation},
+    direct_reframe::SharedOq101ReframeSchedule,
     oq101_bindings::{Oq101BindingResources, SharedCompensationTableExchange},
     oq101_configuration::Oq101Configuration,
     oq101_graph::{
-        OQ101_CYLINDER_STAGE, OQ101_PANO_RECT_STAGE, Oq101GraphOptions, build_oq101_stage_graph,
+        OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE, OQ101_PANO_RECT_STAGE, Oq101GraphOptions,
+        build_oq101_stage_graph,
     },
 };
 use pano_runtime::{
-    FrameSet, StageBinding, StageGraph, StageInputs, StageOutputs, StageRequirement,
+    FrameSet, StageBinding, StageDirective, StageGraph, StageInputs, StageOutputs, StageRequirement,
 };
 
 use crate::machine::Machine;
@@ -129,18 +133,41 @@ pub fn register_high_precision_inference(
     let factory_config = config;
     let band_w = assets.band_width;
     let band_h = assets.band_height;
-    let host_dev = machine.host_device();
+    let mut target_dev = machine.host_device();
+    let mut target_access = host_access;
+    let mut target_domain = domains::HOST;
+    let mut using_zero_copy_metal = false;
+
+    #[cfg(target_vendor = "apple")]
+    {
+        let apple_gpu = machine.gpu_device().zip(machine.gpu_access().cloned()).zip(
+            machine
+                .gpu_ref()
+                .filter(|gpu| gpu.using_metal)
+                .and_then(|gpu| gpu.metal_pool.clone()),
+        );
+        if let Some(((gpu_dev, gpu_acc), pool)) = apple_gpu {
+            // 开启 shared MTLBuffer 线性 BGRA8 纹理支持，将 HighPrecision 推理直接放在
+            // METAL_DOMAIN，与上游 PanoRect、下游 Compensate/DirectReframe 零拷贝共享统一内存。
+            pool.set_linear_bgra_image_limit(band_w.max(7680), band_h.max(768));
+            target_dev = gpu_dev;
+            target_access = gpu_acc;
+            target_domain = pano_provider_metal::METAL_DOMAIN;
+            using_zero_copy_metal = true;
+        }
+    }
+
     machine
         .registry()
-        .add_per_session(K_HIGH_PRECISION_MODELS, host_dev, move || {
+        .add_per_session(K_HIGH_PRECISION_MODELS, target_dev, move || {
             match HighPrecisionInference::create_with_config(
                 &model_root,
                 band_w,
                 band_h,
                 CoreMlComputeUnits::All,
                 CoreMlComputeUnits::CpuAndGpu,
-                host_access.clone(),
-                domains::HOST,
+                target_access.clone(),
+                target_domain,
                 factory_config.clone(),
             ) {
                 Ok(instance) => Some(Arc::new(instance) as Arc<dyn InferenceProviding>),
@@ -151,7 +178,9 @@ pub fn register_high_precision_inference(
     machine.note_backend(
         "highprecision.inference",
         true,
-        if cfg!(target_vendor = "apple") {
+        if using_zero_copy_metal {
+            "Core ML + Metal 零拷贝（每会话一个）"
+        } else if cfg!(target_vendor = "apple") {
             "Core ML（每会话一个）"
         } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             "CUDA MIL 执行器（同一份 Core ML 模型，每会话一个）"
@@ -162,10 +191,41 @@ pub fn register_high_precision_inference(
     Ok(())
 }
 
+fn seam_directive(
+    reframe: Option<&SharedOq101ReframeSchedule>,
+    frames: &FrameSet,
+) -> StageDirective {
+    let needs = reframe.is_none_or(|schedule| {
+        schedule
+            .directive_for(frames.id().sequence)
+            .needs_seam_pipeline()
+    });
+    if needs {
+        StageDirective::Full
+    } else {
+        StageDirective::Skip
+    }
+}
+
 /// Warp 阶段绑定。
-pub struct WarpBinding;
+#[derive(Default)]
+pub struct WarpBinding {
+    reframe: Option<SharedOq101ReframeSchedule>,
+}
+
+impl WarpBinding {
+    /// 构造 Warp 阶段绑定。
+    #[must_use]
+    pub fn new(reframe: Option<SharedOq101ReframeSchedule>) -> Self {
+        Self { reframe }
+    }
+}
 
 impl StageBinding for WarpBinding {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(seam_directive(self.reframe.as_ref(), frames))
+    }
+
     fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let seams = produced.of(OQ101_PANO_RECT_STAGE);
         if seams.len() != 2 {
@@ -184,20 +244,63 @@ impl StageBinding for WarpBinding {
     }
 }
 
+/// 局部接缝列窗口双侧安全余量（像素）：确保下游双线性采样在任何视锥边界下均逐位一致。
+const SEAM_COLUMN_ROI_HALO_PX: u32 = 16;
+
+/// 每帧高分辨局部接缝列窗口下发回调。
+pub type SeamColumnRoiSink = Arc<dyn Fn(SeamColumnRoi) + Send + Sync>;
+
 /// 逐路光度补偿阶段绑定。
 pub struct CompensateBinding {
     exchange: Option<SharedCompensationTableExchange>,
+    reframe: Option<SharedOq101ReframeSchedule>,
+    roi_sink: Option<SeamColumnRoiSink>,
 }
 
 impl CompensateBinding {
     /// 构造补偿阶段绑定。
     #[must_use]
     pub fn new(exchange: Option<SharedCompensationTableExchange>) -> Self {
-        Self { exchange }
+        Self {
+            exchange,
+            reframe: None,
+            roi_sink: None,
+        }
+    }
+
+    /// 构造支持取景直出按需跳过的补偿阶段绑定。
+    #[must_use]
+    pub fn with_reframe(
+        exchange: Option<SharedCompensationTableExchange>,
+        reframe: Option<SharedOq101ReframeSchedule>,
+    ) -> Self {
+        Self {
+            exchange,
+            reframe,
+            roi_sink: None,
+        }
+    }
+
+    /// 构造支持取景直出按需跳过与局部列 ROI 裁剪的补偿阶段绑定。
+    #[must_use]
+    pub fn with_reframe_and_roi(
+        exchange: Option<SharedCompensationTableExchange>,
+        reframe: Option<SharedOq101ReframeSchedule>,
+        roi_sink: Option<SeamColumnRoiSink>,
+    ) -> Self {
+        Self {
+            exchange,
+            reframe,
+            roi_sink,
+        }
     }
 }
 
 impl StageBinding for CompensateBinding {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(seam_directive(self.reframe.as_ref(), frames))
+    }
+
     fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let warped = produced.of(K_HIGH_PRECISION_WARP_STAGE);
         if warped.len() != 2 {
@@ -206,6 +309,17 @@ impl StageBinding for CompensateBinding {
                 ErrorCode::NotReady,
                 "warp 还没有产出两张已对齐的图",
             ));
+        }
+        if let Some(sink) = &self.roi_sink {
+            let roi = self
+                .reframe
+                .as_ref()
+                .map_or_else(SeamColumnRoi::full, |schedule| {
+                    schedule
+                        .directive_for(frames.id().sequence)
+                        .seam_column_roi(warped[0].descriptor().width, SEAM_COLUMN_ROI_HALO_PX)
+                });
+            sink(roi);
         }
         if let Some(exchange) = &self.exchange {
             if let Ok(mut ex) = exchange.lock() {
@@ -223,18 +337,52 @@ impl StageBinding for CompensateBinding {
 /// Blend 阶段绑定。
 pub struct BlendBinding {
     upstream: StageId,
+    reframe: Option<SharedOq101ReframeSchedule>,
+    roi_sink: Option<SeamColumnRoiSink>,
 }
 
 impl BlendBinding {
     /// 构造融合阶段绑定。
     #[must_use]
     pub fn new(upstream: StageId) -> Self {
-        Self { upstream }
+        Self {
+            upstream,
+            reframe: None,
+            roi_sink: None,
+        }
+    }
+
+    /// 构造支持取景直出按需跳过的融合阶段绑定。
+    #[must_use]
+    pub fn with_reframe(upstream: StageId, reframe: Option<SharedOq101ReframeSchedule>) -> Self {
+        Self {
+            upstream,
+            reframe,
+            roi_sink: None,
+        }
+    }
+
+    /// 构造支持取景直出按需跳过与局部列 ROI 裁剪的融合阶段绑定。
+    #[must_use]
+    pub fn with_reframe_and_roi(
+        upstream: StageId,
+        reframe: Option<SharedOq101ReframeSchedule>,
+        roi_sink: Option<SeamColumnRoiSink>,
+    ) -> Self {
+        Self {
+            upstream,
+            reframe,
+            roi_sink,
+        }
     }
 }
 
 impl StageBinding for BlendBinding {
-    fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
+    fn directive(&self, frames: &FrameSet, _produced: &StageOutputs) -> Result<StageDirective> {
+        Ok(seam_directive(self.reframe.as_ref(), frames))
+    }
+
+    fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let ready = produced.of(self.upstream);
         if ready.len() != 2 {
             return Err(Error::new(
@@ -243,6 +391,17 @@ impl StageBinding for BlendBinding {
                 "blend 的上一步还没有产出两张图",
             )
             .with("upstream", self.upstream.value().to_string()));
+        }
+        if let Some(sink) = &self.roi_sink {
+            let roi = self
+                .reframe
+                .as_ref()
+                .map_or_else(SeamColumnRoi::full, |schedule| {
+                    schedule
+                        .directive_for(frames.id().sequence)
+                        .seam_column_roi(ready[0].descriptor().width, SEAM_COLUMN_ROI_HALO_PX)
+                });
+            sink(roi);
         }
         let inputs = StageInputs {
             images: vec![ready[0].clone(), ready[1].clone()],
@@ -332,7 +491,9 @@ pub fn build_high_precision_chain_graph(
     let mut inserted = false;
 
     for mut stage in base.stages {
-        if !inserted && stage.stage == OQ101_CYLINDER_STAGE {
+        if !inserted
+            && (stage.stage == OQ101_CYLINDER_STAGE || stage.stage == OQ101_DIRECT_REFRAME_STAGE)
+        {
             combined.stages.push(warp.clone());
             if let Some(comp) = &compensate {
                 combined.stages.push(comp.clone());
@@ -348,7 +509,7 @@ pub fn build_high_precision_chain_graph(
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::InvalidArgument,
-            "图里没有 Cylinder，插不进 warp 与 blend",
+            "图里没有 Cylinder 或 DirectReframe，插不进 warp 与 blend",
         ));
     }
 
@@ -369,46 +530,148 @@ pub fn high_precision_attachments(
     exchange: Option<SharedCompensationTableExchange>,
     fuse_metal_post: bool,
 ) -> Vec<HighPrecisionAttachment> {
+    high_precision_attachments_with_reframe(exchange, fuse_metal_post, None)
+}
+
+/// 构造支持取景直出按需跳过的 `HighPrecision` 绑定挂接项。
+#[must_use]
+pub fn high_precision_attachments_with_reframe(
+    exchange: Option<SharedCompensationTableExchange>,
+    fuse_metal_post: bool,
+    reframe: Option<SharedOq101ReframeSchedule>,
+) -> Vec<HighPrecisionAttachment> {
     let mut entries = Vec::new();
     entries.push(HighPrecisionAttachment {
         stage: K_HIGH_PRECISION_WARP_STAGE,
-        binding: Arc::new(WarpBinding),
+        binding: Arc::new(WarpBinding::new(reframe.clone())),
     });
     if fuse_metal_post {
         entries.push(HighPrecisionAttachment {
             stage: K_HIGH_PRECISION_BLEND_STAGE,
-            binding: Arc::new(CompensateBinding::new(exchange)),
+            binding: Arc::new(CompensateBinding::with_reframe(exchange, reframe)),
         });
         return entries;
     }
     if let Some(ex) = &exchange {
         entries.push(HighPrecisionAttachment {
             stage: K_HIGH_PRECISION_COMPENSATE_STAGE,
-            binding: Arc::new(CompensateBinding::new(Some(ex.clone()))),
+            binding: Arc::new(CompensateBinding::with_reframe(
+                Some(ex.clone()),
+                reframe.clone(),
+            )),
         });
     }
     entries.push(HighPrecisionAttachment {
         stage: K_HIGH_PRECISION_BLEND_STAGE,
-        binding: Arc::new(BlendBinding::new(if exchange.is_some() {
-            K_HIGH_PRECISION_COMPENSATE_STAGE
-        } else {
-            K_HIGH_PRECISION_WARP_STAGE
-        })),
+        binding: Arc::new(BlendBinding::with_reframe(
+            if exchange.is_some() {
+                K_HIGH_PRECISION_COMPENSATE_STAGE
+            } else {
+                K_HIGH_PRECISION_WARP_STAGE
+            },
+            reframe,
+        )),
     });
     entries
 }
 
-/// 挂接 `HighPrecision` 逐路补偿表。
+/// 构造支持取景直出按需跳过与局部列 ROI 裁剪的 `HighPrecision` 绑定挂接项。
+#[must_use]
+pub fn high_precision_attachments_for_session(
+    session: &PanoramaSession,
+    exchange: Option<SharedCompensationTableExchange>,
+    fuse_metal_post: bool,
+    reframe: Option<SharedOq101ReframeSchedule>,
+) -> Vec<HighPrecisionAttachment> {
+    let comp_provider = session
+        .providers()
+        .acquire_named::<dyn ComputeProviding>(K_STUDIO1211_PAIR_COMPENSATION)
+        .ok();
+    let hp_provider = session
+        .providers()
+        .acquire_named::<dyn InferenceProviding>(K_HIGH_PRECISION_MODELS)
+        .ok();
+
+    let comp_roi_sink: Option<SeamColumnRoiSink> = comp_provider.clone().map(|provider| {
+        Arc::new(move |roi: SeamColumnRoi| {
+            if let Some(comp) = provider
+                .as_any()
+                .and_then(|any| any.downcast_ref::<Studio1211PairCompensation>())
+            {
+                comp.set_column_roi(roi);
+            }
+        }) as SeamColumnRoiSink
+    });
+    let blend_roi_sink: Option<SeamColumnRoiSink> = hp_provider.clone().map(|provider| {
+        Arc::new(move |roi: SeamColumnRoi| {
+            if let Some(hp) = provider
+                .as_any()
+                .and_then(|any| any.downcast_ref::<HighPrecisionInference>())
+            {
+                hp.set_blend_column_roi(roi);
+            }
+        }) as SeamColumnRoiSink
+    });
+
+    let mut entries = Vec::new();
+    entries.push(HighPrecisionAttachment {
+        stage: K_HIGH_PRECISION_WARP_STAGE,
+        binding: Arc::new(WarpBinding::new(reframe.clone())),
+    });
+    if fuse_metal_post {
+        let fused_sink: Option<SeamColumnRoiSink> = match (comp_roi_sink, blend_roi_sink) {
+            (Some(c), Some(b)) => Some(Arc::new(move |roi: SeamColumnRoi| {
+                c(roi);
+                b(roi);
+            })),
+            (Some(c), None) => Some(c),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        entries.push(HighPrecisionAttachment {
+            stage: K_HIGH_PRECISION_BLEND_STAGE,
+            binding: Arc::new(CompensateBinding::with_reframe_and_roi(
+                exchange, reframe, fused_sink,
+            )),
+        });
+        return entries;
+    }
+    if let Some(ex) = &exchange {
+        entries.push(HighPrecisionAttachment {
+            stage: K_HIGH_PRECISION_COMPENSATE_STAGE,
+            binding: Arc::new(CompensateBinding::with_reframe_and_roi(
+                Some(ex.clone()),
+                reframe.clone(),
+                comp_roi_sink,
+            )),
+        });
+    }
+    entries.push(HighPrecisionAttachment {
+        stage: K_HIGH_PRECISION_BLEND_STAGE,
+        binding: Arc::new(BlendBinding::with_reframe_and_roi(
+            if exchange.is_some() {
+                K_HIGH_PRECISION_COMPENSATE_STAGE
+            } else {
+                K_HIGH_PRECISION_WARP_STAGE
+            },
+            reframe,
+            blend_roi_sink,
+        )),
+    });
+    entries
+}
+
+/// 挂接 `HighPrecision` 逐路补偿表（并在启用 `fuse_metal_post` 时挂载融合补偿回调）。
 ///
 /// # Errors
 ///
-/// 当会话中找不到逐路补偿提供者或获取失败时返回错误。
+/// 当会话中找不到逐路补偿提供者、融合模式缺少原生 Metal 句柄或获取失败时返回错误。
 pub fn attach_high_precision_compensation(
     machine: &Machine,
     device: BackendDeviceId,
     session: &PanoramaSession,
     resources: &mut Oq101BindingResources,
-    _fuse_metal_post: bool,
+    fuse_metal_post: bool,
 ) -> Result<()> {
     let provider = session
         .providers()
@@ -430,6 +693,72 @@ pub fn attach_high_precision_compensation(
                 "提供者不是 Studio1211PairCompensation 实现",
             )
         })?;
+
+    if fuse_metal_post {
+        #[cfg(target_vendor = "apple")]
+        {
+            let metal_comp = comp.metal_compensation().cloned().ok_or_else(|| {
+                Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::NotReady,
+                    "融合补偿需要原生 Metal 光度补偿后端",
+                )
+            })?;
+            let inf_provider = session
+                .providers()
+                .acquire_named::<dyn InferenceProviding>(K_HIGH_PRECISION_MODELS)?;
+            let inf_any = inf_provider.as_any().ok_or_else(|| {
+                Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::Unsupported,
+                    "HighPrecision 推理提供者未实现 Any 反射",
+                )
+            })?;
+            let hp = inf_any
+                .downcast_ref::<HighPrecisionInference>()
+                .ok_or_else(|| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::Unsupported,
+                        "提供者不是 HighPrecisionInference 实现",
+                    )
+                })?;
+            let comp_provider = Arc::clone(&provider);
+            hp.set_compensated_blend(Box::new(move |post, eyes, masks, dst, stride| {
+                let comp_ref = comp_provider
+                    .as_any()
+                    .and_then(|any| any.downcast_ref::<Studio1211PairCompensation>())
+                    .ok_or_else(|| {
+                        Error::new(
+                            domain::RUNTIME,
+                            ErrorCode::InternalError,
+                            "无法取回 Studio1211PairCompensation 实例",
+                        )
+                    })?;
+                let gains = comp_ref.analyze_pair(&eyes[0], &eyes[1])?;
+                if post.column_roi().is_skip() {
+                    return Ok(());
+                }
+                post.blend_produced(eyes, masks, dst, stride, &|consume| {
+                    let mut adapter =
+                        |ctx: &pano_provider_metal::MetalContext,
+                         cmd: pano_provider_metal::MetalObject,
+                         bufs: [pano_provider_metal::MetalObject; 2]| {
+                            consume(ctx, cmd, &bufs)
+                        };
+                    metal_comp.correct_and_consume(&eyes[0], &eyes[1], &gains, &mut adapter)
+                })
+            }))?;
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::Unsupported,
+                "--fuse-metal-post 仅在 Apple Metal 平台受支持",
+            ));
+        }
+    }
 
     let uploader = machine.uploader_for(device)?;
     resources.compensation_exchange = Some(comp.compensation_tables().clone());
