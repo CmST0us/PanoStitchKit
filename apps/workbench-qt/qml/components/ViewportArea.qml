@@ -349,7 +349,7 @@ Rectangle {
                         yaw: root.controller ? root.controller.yaw : 0
                         pitch: root.controller ? root.controller.pitch : 0
                         fov: root.controller ? root.controller.fov : 86
-                        frameGeneration: root.controller ? root.controller.frameGeneration : 0
+                        frameGeneration: minimapBox.visible && root.controller ? root.controller.frameGeneration : 0
                     }
 
                     MouseArea {

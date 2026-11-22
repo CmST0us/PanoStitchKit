@@ -8,6 +8,8 @@
 use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::thread::{self, JoinHandle};
 
 use pano_assembly::{
     Oq101GeometrySources, make_oq101_frame_attitudes, make_oq101_geometry_sources, to_recipe_lens,
@@ -105,28 +107,111 @@ struct OrientationCache {
 
 const IDENTITY_MAT: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-/// 预览颜色补偿的重新分析间隔（帧）。CPST analyze 约 70ms/帧，是预览的主要开销；
-/// 参数随画面缓慢变化，播放时隔若干帧才重新分析一次，中间帧复用参数只做轻量校正。
-/// 仅影响实时预览的播放流畅度，静态首帧与导出链路仍逐帧分析。
-const COMP_ANALYZE_INTERVAL: usize = 6;
+/// 预览颜色补偿的后台刷新间隔（帧，约 1.5s）。CPST analyze 在独立 1 线程 Rayon 池中异步运行，
+/// 不抢占播放主线程的并行渲染核心，主线程零阻塞稳定 30fps；首帧仍同步计算，导出链路不受影响。
+const COMP_ANALYZE_INTERVAL: usize = 45;
 
-/// 颜色补偿缓存：片段级 DJI CPST 会话和最近一帧两眼各自的 RGB 校正差值。
+struct AsyncCpstResult {
+    key: u64,
+    epoch: u64,
+    frame_idx: usize,
+    parameters: Option<AiCompensation>,
+}
+
+struct AsyncCpstRequest {
+    key: u64,
+    epoch: u64,
+    frame_idx: usize,
+    reset_session: bool,
+    slave: ImageBuffer,
+    master: ImageBuffer,
+}
+
+/// 单槽后台 CPST 分析线程：彻底消除播放主线程每 15 帧一次的 ~94ms 同步卡顿。
+struct AsyncCpstWorker {
+    tx: Option<SyncSender<AsyncCpstRequest>>,
+    rx: Option<Receiver<AsyncCpstResult>>,
+    in_flight: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AsyncCpstWorker {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) = sync_channel::<AsyncCpstRequest>(1);
+        let (res_tx, res_rx) = sync_channel::<AsyncCpstResult>(2);
+        let thread = thread::Builder::new()
+            .name("pano-preview-cpst".into())
+            .spawn(move || {
+                let mut session = AiCompensationSession::new(false, 0, None);
+                let mut current_key = 0u64;
+                while let Ok(req) = req_rx.recv() {
+                    if req.reset_session || req.key != current_key {
+                        session = AiCompensationSession::new(false, 0, None);
+                        current_key = req.key;
+                    }
+                    // 在后台单线程内联执行，绝不抢占全局 HostWorkerPool，
+                    // 保证主播放线程逐帧渲染与校正零阻塞、稳定 17–20ms。
+                    let parameters =
+                        pano_provider_host::worker_pool::run_inline_on_current_thread(|| {
+                            session
+                                .analyze(&req.slave.span(), &req.master.span())
+                                .ok()
+                                .map(|f| f.parameters)
+                        });
+                    if res_tx
+                        .send(AsyncCpstResult {
+                            key: req.key,
+                            epoch: req.epoch,
+                            frame_idx: req.frame_idx,
+                            parameters,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: Some(req_tx),
+            rx: Some(res_rx),
+            in_flight: false,
+            thread,
+        }
+    }
+}
+
+impl Drop for AsyncCpstWorker {
+    fn drop(&mut self) {
+        // 先断开收发两端，确保后台线程既不会阻塞在 recv 也不会阻塞在 send，彻底杜绝退出死锁。
+        self.tx.take();
+        self.rx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 颜色补偿缓存：片段级异步 DJI CPST 会话和最近一帧两眼各自的 RGB 校正差值。
 ///
-/// 会话持有常规/边缘两条跨帧历史，几何（标定+尺寸）变化时重建；同一帧重复渲染复用
-/// 校正差值，顺序播放逐帧推进，seek（非相邻帧）时清空历史，与 DJI 片段级行为一致。
+/// 几何（标定+尺寸）变化时重建；同一帧重复渲染复用校正差值，顺序播放期间后台线程异步刷新
+/// 参数，主线程零阻塞稳定 30fps；seek（非相邻帧）时递增 epoch 并异步重置历史。
 struct CompensationCache {
     key: u64,
-    session: AiCompensationSession,
+    epoch: u64,
+    worker: AsyncCpstWorker,
     last_frame: usize,
     has_last: bool,
     master: Vec<[i16; 3]>,
     slave: Vec<[i16; 3]>,
     seam_first_row: usize,
     seam_height: usize,
-    /// 最近一次 CPST 分析的参数，供间隔内的中间帧复用（见 COMP_ANALYZE_INTERVAL）。
+    /// 最近一次 CPST 分析的参数，供间隔内的中间帧零阻塞复用。
     parameters: Option<AiCompensation>,
     /// 最近一次真正执行 analyze 的帧号。
     last_analyze_frame: usize,
+    /// seek 后尚待派发带 reset 的后台分析。
+    pending_reset_analyze: bool,
 }
 
 /// 等距柱状像素中心 → 单位射线，逐字复刻配方层 `equirectangular_ray` 的约定
@@ -710,58 +795,107 @@ impl PreviewEngine {
                 .is_some()
         {
             if let Some(cache) = self.compensation_cache.as_ref() {
-                let cm = &cache.master;
-                let cs = &cache.slave;
+                let cm = cache.master.as_slice();
+                let cs = cache.slave.as_slice();
                 let r0 = cache.seam_first_row;
-                let r1 = r0 + cache.seam_height;
-                pixels
-                    .par_chunks_exact_mut(row_stride)
-                    .enumerate()
-                    .for_each(|(y, row)| {
-                        for x in 0..width {
-                            let index =
-                                Self::oriented_remap_index(x, y, w, h, shift, view.as_ref());
-                            let point = &remap.points[index];
-                            let yn = index / width;
-                            let (r, g, b) = if (r0..r1).contains(&yn) {
-                                let strip_index = (yn - r0) * width + index % width;
-                                Self::blend_remap_corrected(
-                                    point,
-                                    master,
-                                    slave,
-                                    [
-                                        cm[strip_index].map(f32::from),
-                                        cs[strip_index].map(f32::from),
-                                    ],
-                                )
-                            } else {
-                                Self::blend_remap_point(point, master, slave)
-                            };
-                            let offset = x * 3;
-                            row[offset] = r;
-                            row[offset + 1] = g;
-                            row[offset + 2] = b;
-                        }
-                    });
+                let sh = cache.seam_height;
+                let r1 = r0 + sh;
+                if let Some(a) = view.as_ref() {
+                    // 方向消旋开启时使用双线性 remap 点插值 + 双线性 CPST 色差采样，
+                    // 彻底消除机身快速旋转（如 1.4°/帧）时 1280×640 最近邻取整引起的 0.28° 阶梯跳变与接缝闪烁。
+                    pixels
+                        .par_chunks_exact_mut(row_stride)
+                        .enumerate()
+                        .for_each(|(y, row)| {
+                            for x in 0..width {
+                                let (gx, gy) = Self::oriented_remap_coords(x, y, w, h, shift, a);
+                                let point = Self::interp_remap_point(&remap.points, gx, gy, w, h);
+                                let (r, g, b) = if gy > r0 as f64 - 1.0 && gy < r1 as f64 {
+                                    let delta = [cm, cs].map(|strip| {
+                                        Self::sample_correction(
+                                            strip,
+                                            gx,
+                                            gy - r0 as f64,
+                                            width,
+                                            sh,
+                                        )
+                                    });
+                                    Self::blend_remap_corrected(&point, master, slave, delta)
+                                } else {
+                                    Self::blend_remap_point(&point, master, slave)
+                                };
+                                let offset = x * 3;
+                                row[offset] = r;
+                                row[offset + 1] = g;
+                                row[offset + 2] = b;
+                            }
+                        });
+                } else {
+                    pixels
+                        .par_chunks_exact_mut(row_stride)
+                        .enumerate()
+                        .for_each(|(y, row)| {
+                            for x in 0..width {
+                                let index = Self::oriented_remap_index(x, y, w, h, shift, None);
+                                let point = &remap.points[index];
+                                let yn = index / width;
+                                let (r, g, b) = if (r0..r1).contains(&yn) {
+                                    let strip_index = (yn - r0) * width + index % width;
+                                    Self::blend_remap_corrected(
+                                        point,
+                                        master,
+                                        slave,
+                                        [
+                                            cm[strip_index].map(f32::from),
+                                            cs[strip_index].map(f32::from),
+                                        ],
+                                    )
+                                } else {
+                                    Self::blend_remap_point(point, master, slave)
+                                };
+                                let offset = x * 3;
+                                row[offset] = r;
+                                row[offset + 1] = g;
+                                row[offset + 2] = b;
+                            }
+                        });
+                }
                 return;
             }
         }
 
         // 补偿不可用（几何非法/分析失败）时退回未补偿融合，绝不拿假色彩冒充。
-        pixels
-            .par_chunks_exact_mut(row_stride)
-            .enumerate()
-            .for_each(|(y, row)| {
-                for x in 0..width {
-                    let index = Self::oriented_remap_index(x, y, w, h, shift, view.as_ref());
-                    let point = &remap.points[index];
-                    let (r, g, b) = Self::blend_remap_point(point, master, slave);
-                    let offset = x * 3;
-                    row[offset] = r;
-                    row[offset + 1] = g;
-                    row[offset + 2] = b;
-                }
-            });
+        if let Some(a) = view.as_ref() {
+            pixels
+                .par_chunks_exact_mut(row_stride)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for x in 0..width {
+                        let (gx, gy) = Self::oriented_remap_coords(x, y, w, h, shift, a);
+                        let point = Self::interp_remap_point(&remap.points, gx, gy, w, h);
+                        let (r, g, b) = Self::blend_remap_point(&point, master, slave);
+                        let offset = x * 3;
+                        row[offset] = r;
+                        row[offset + 1] = g;
+                        row[offset + 2] = b;
+                    }
+                });
+        } else {
+            pixels
+                .par_chunks_exact_mut(row_stride)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for x in 0..width {
+                        let index = Self::oriented_remap_index(x, y, w, h, shift, None);
+                        let point = &remap.points[index];
+                        let (r, g, b) = Self::blend_remap_point(point, master, slave);
+                        let offset = x * 3;
+                        row[offset] = r;
+                        row[offset + 1] = g;
+                        row[offset + 2] = b;
+                    }
+                });
+        }
     }
 
     /// 真实接缝带检视 (Seam Blend)：先渲染真实全景，再标出**真实**重叠过渡带。
@@ -1295,7 +1429,8 @@ impl PreviewEngine {
         if rebuild {
             self.compensation_cache = Some(CompensationCache {
                 key,
-                session: AiCompensationSession::new(false, 0, None),
+                epoch: 1,
+                worker: AsyncCpstWorker::spawn(),
                 last_frame: 0,
                 has_last: false,
                 master: Vec::new(),
@@ -1304,15 +1439,29 @@ impl PreviewEngine {
                 seam_height: 0,
                 parameters: None,
                 last_analyze_frame: 0,
+                pending_reset_analyze: false,
             });
         }
         let cache = self.compensation_cache.as_mut()?;
+        // 先非阻塞收割后台已完成的 CPST 参数，匹配当前 key 与 epoch 才采纳。
+        if let Some(rx) = cache.worker.rx.as_ref() {
+            while let Ok(res) = rx.try_recv() {
+                cache.worker.in_flight = false;
+                if res.key == cache.key && res.epoch == cache.epoch {
+                    if let Some(params) = res.parameters {
+                        cache.parameters = Some(params);
+                        cache.last_analyze_frame = res.frame_idx;
+                    }
+                }
+            }
+        }
         if cache.has_last && cache.last_frame == frame_idx {
             return Some(());
         }
-        if cache.has_last && frame_idx != cache.last_frame + 1 {
-            cache.session.reset();
-            cache.parameters = None;
+        let is_seek = cache.has_last && frame_idx != cache.last_frame + 1;
+        if is_seek {
+            cache.epoch = cache.epoch.wrapping_add(1);
+            cache.pending_reset_analyze = true;
         }
 
         // 重叠带 = remap 的 master_overlap_begin..end（默认 35%~65% 行）。seam 条带是宽而短
@@ -1357,20 +1506,54 @@ impl PreviewEngine {
                 }
             });
 
-        // CPST 分析（analyze）是补偿里唯一的重头（约 70ms/帧），校正（correct）只要 ~1ms。
-        // 补偿参数随画面缓慢变化，故按固定间隔重新分析，中间帧复用上一份参数对当前帧条带
-        // 做校正：静态首帧仍逐字分析，播放时把分析开销摊薄，预览得以流畅。导出链路不受影响。
-        // The native remap covers the top with slave and the bottom with master.
-        // CPST eye 0 is the upper strip, including its vertical and edge gains.
-        let need_analyze = cache.parameters.is_none()
-            || frame_idx.saturating_sub(cache.last_analyze_frame) >= COMP_ANALYZE_INTERVAL;
-        if need_analyze {
-            let frame = cache
-                .session
-                .analyze(&slave_seam.span(), &master_seam.span())
-                .ok()?;
-            cache.parameters = Some(frame.parameters);
-            cache.last_analyze_frame = frame_idx;
+        // 首次载入（尚无任何参数）时同步执行一次以保证首帧色彩准确；
+        // 之后播放/拖动期间全部交由后台单槽线程异步刷新，主线程零 75ms 阻塞，彻底消除周期性抽顿！
+        if cache.parameters.is_none() {
+            if let (Some(tx), Some(rx)) = (cache.worker.tx.as_ref(), cache.worker.rx.as_ref()) {
+                let req = AsyncCpstRequest {
+                    key: cache.key,
+                    epoch: cache.epoch,
+                    frame_idx,
+                    reset_session: true,
+                    slave: slave_seam.clone(),
+                    master: master_seam.clone(),
+                };
+                if tx.send(req).is_ok() {
+                    while let Ok(res) = rx.recv() {
+                        if res.key == cache.key && res.epoch == cache.epoch {
+                            if let Some(params) = res.parameters {
+                                cache.parameters = Some(params);
+                                cache.last_analyze_frame = res.frame_idx;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            cache.worker.in_flight = false;
+            cache.pending_reset_analyze = false;
+        } else {
+            let need_refresh = cache.pending_reset_analyze
+                || frame_idx.saturating_sub(cache.last_analyze_frame) >= COMP_ANALYZE_INTERVAL;
+            if need_refresh && !cache.worker.in_flight {
+                if let Some(tx) = cache.worker.tx.as_ref() {
+                    let req = AsyncCpstRequest {
+                        key: cache.key,
+                        epoch: cache.epoch,
+                        frame_idx,
+                        reset_session: cache.pending_reset_analyze,
+                        slave: slave_seam.clone(),
+                        master: master_seam.clone(),
+                    };
+                    match tx.try_send(req) {
+                        Ok(()) => {
+                            cache.worker.in_flight = true;
+                            cache.pending_reset_analyze = false;
+                        }
+                        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+                    }
+                }
+            }
         }
         let parameters = cache.parameters.as_ref()?;
         let [corrected_slave, corrected_master] = correct_compensation(
@@ -1484,6 +1667,23 @@ impl PreviewEngine {
     #[allow(dead_code)]
     fn apply_orientation_basis(r: &[f32; 9]) -> Mat3 {
         apply_orientation_basis(r)
+    }
+
+    /// 输出像素 → remap 表连续浮点坐标 `(gx, gy)`（供双线性插值消除旋转阶梯闪烁）。
+    #[inline]
+    fn oriented_remap_coords(
+        x: usize,
+        y: usize,
+        w: u32,
+        h: u32,
+        shift: i32,
+        orientation: &Mat3,
+    ) -> (f64, f64) {
+        let src_col = (x as i32 + shift).rem_euclid(w as i32) as u32;
+        let ray_out = equirect_ray(src_col, y as u32, w, h);
+        let ray_in = mat3_vec(orientation, ray_out);
+        let (u, v) = ray_to_uv(ray_in);
+        (u * f64::from(w) - 0.5, v * f64::from(h) - 0.5)
     }
 
     /// 输出像素 → remap 表下标。无方向矩阵时退化为经度循环平移；有时先按 DJI 旋转

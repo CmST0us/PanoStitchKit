@@ -3,10 +3,13 @@
 #include "pano_controller.h"
 #include "pano_ffi.h"
 
+#include <QElapsedTimer>
 #include <QFile>
+#include <QQuickWindow>
 #include <rhi/qrhi.h>
 #include <rhi/qshader.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -55,41 +58,38 @@ public:
     }
 
     void synchronize(QQuickRhiItem *baseItem) override {
+        if (!m_syncClock.isValid()) {
+            m_syncClock.start();
+        }
+        const qint64 syncEnterNs = m_syncClock.nsecsElapsed();
+
         auto *item = static_cast<PanoViewportItem *>(baseItem);
-        m_engine = item->controller() ? item->controller()->engineHandle() : nullptr;
+        auto *ctrl = item->controller();
+        m_engine = ctrl ? ctrl->engineHandle() : nullptr;
 
-        m_yawRad = static_cast<float>(item->yaw()) * kDegToRad;
-        m_pitchRad = static_cast<float>(item->pitch()) * kDegToRad;
-        m_rollRad = static_cast<float>(item->roll()) * kDegToRad;
-        m_fovRad = static_cast<float>(item->fov()) * kDegToRad;
-        m_mode = static_cast<float>(item->renderMode());
-        m_abSplit = item->abCompare() ? static_cast<float>(item->abSplit()) : -1.0f;
-        m_dlogLut = item->dlogLut() ? 1.0f : 0.0f;
-        m_exposure = static_cast<float>(item->exposure());
-        m_contrast = static_cast<float>(item->contrast()) / 100.0f;
-        m_saturation = static_cast<float>(item->saturation()) / 100.0f;
-        m_tempShift = static_cast<float>(item->temperature() - 5200) / 2300.0f;
-        m_showRoi = item->showRoiBox() ? 1.0f : 0.0f;
-
+        PanoPlaybackSnapshot snap{};
         if (m_engine) {
-            PanoPlaybackSnapshot snap{};
             pano_wb_get_snapshot(m_engine, &snap);
             if (snap.frame_generation == 0 || snap.frame_width == 0 || snap.frame_height == 0) {
                 m_hasFrame = false;
                 m_uploadedGen = 0;
+                m_uploadedFrameIndex = 0;
+                m_pendingFrameIndex = 0;
                 m_hasPendingUpload = false;
             } else if (snap.frame_generation != m_uploadedGen) {
                 const size_t need = static_cast<size_t>(snap.frame_width) * snap.frame_height * 4;
                 if (m_stagingRgba.size() < need) {
                     m_stagingRgba.resize(need);
                 }
-                uint32_t w = 0, h = 0, kind = 0;
+                uint32_t w = 0, h = 0, kind = 0, frameIdx = 0;
                 const uint64_t gen = pano_wb_copy_frame_rgba(
-                    m_engine, m_uploadedGen, m_stagingRgba.data(), m_stagingRgba.size(), &w, &h, &kind);
+                    m_engine, m_uploadedGen, m_stagingRgba.data(), m_stagingRgba.size(),
+                    &w, &h, &kind, &frameIdx);
                 if (gen != 0 && w > 0 && h > 0) {
                     m_pendingGen = gen;
                     m_pendingW = w;
                     m_pendingH = h;
+                    m_pendingFrameIndex = frameIdx;
                     m_sourceKind = static_cast<float>(kind);
                     m_hasPendingUpload = true;
                     m_hasFrame = true;
@@ -100,6 +100,96 @@ public:
         } else {
             m_hasFrame = false;
         }
+
+        // 移动跟随模式下：
+        // - 暂停/拖动时严格锁定「即将上屏的真实整数帧号」；
+        // - 播放时基于硬件 VSync 周期均值 + Rust 高精度帧发布时戳驱动 60Hz/120Hz 锁相单调亚帧插值，
+        //   彻底消除 CPU 拷帧耗时差引起的奇偶拍微幅差，实现显示器满帧率等速丝滑转向。
+        double yawDeg = item->yaw();
+        double pitchDeg = item->pitch();
+        if (m_engine && ctrl && ctrl->reframeTrackMode() == 1 && ctrl->hasImuTrack() && m_hasFrame) {
+            const uint32_t activeFrameIndex =
+                m_hasPendingUpload ? m_pendingFrameIndex : m_uploadedFrameIndex;
+            double evalFramePos = static_cast<double>(activeFrameIndex);
+            if (snap.is_playing != 0 && snap.is_loading == 0) {
+                const double fps = snap.content_fps > 1.0f
+                                       ? static_cast<double>(snap.content_fps)
+                                       : 29.97003;
+                // 扣除 synchronize 入口后可能发生的 CPU 拷帧耗时，对齐真实 VSync 采样时刻
+                const double copyElapsedSec =
+                    std::max(0.0, (m_syncClock.nsecsElapsed() - syncEnterNs) * 1e-9);
+                const double rawAgeSec =
+                    std::max(0.0, static_cast<double>(snap.frame_age_secs) - copyElapsedSec);
+                const double ageFrames = std::clamp(rawAgeSec * fps, 0.0, 1.5);
+                const double targetFrame = static_cast<double>(activeFrameIndex) + ageFrames;
+                const double dtSec = (m_lastSyncNs > 0)
+                                         ? std::clamp((syncEnterNs - m_lastSyncNs) * 1e-9, 0.0, 0.1)
+                                         : 0.0;
+                m_lastSyncNs = syncEnterNs;
+
+                if (dtSec >= 0.004 && dtSec <= 0.040) {
+                    if (m_avgVsyncSec <= 0.0) {
+                        m_avgVsyncSec = dtSec;
+                    } else {
+                        m_avgVsyncSec += (dtSec - m_avgVsyncSec) * 0.08;
+                    }
+                }
+
+                if (!m_wasSmoothPlaying || std::abs(targetFrame - m_smoothFramePos) > 1.8) {
+                    m_smoothFramePos = targetFrame;
+                    m_wasSmoothPlaying = true;
+                } else if (dtSec > 1e-4) {
+                    const double vsyncSec =
+                        (m_avgVsyncSec > 0.0 && std::abs(dtSec - m_avgVsyncSec) < m_avgVsyncSec * 0.45)
+                            ? m_avgVsyncSec
+                            : dtSec;
+                    const double nominalStep = vsyncSec * fps;
+                    const double err = targetFrame - m_smoothFramePos;
+                    const double step = std::clamp(
+                        nominalStep + err * 0.06,
+                        nominalStep * 0.40,
+                        std::max(nominalStep * 1.60, 0.02));
+                    const double maxFrame = static_cast<double>(
+                        std::max<uint32_t>(1, snap.total_frames) - 1);
+                    m_smoothFramePos = std::clamp(m_smoothFramePos + step, 0.0, maxFrame);
+                }
+                evalFramePos = m_smoothFramePos;
+            } else {
+                m_wasSmoothPlaying = false;
+                m_lastSyncNs = 0;
+                m_smoothFramePos = evalFramePos;
+            }
+
+            float baseYaw = 0.0f;
+            float basePitch = 0.0f;
+            if (pano_wb_eval_imu_track_subframe(
+                    m_engine,
+                    evalFramePos,
+                    static_cast<float>(ctrl->imuSmoothness()),
+                    ctrl->imuFollowPitch() ? 1 : 0,
+                    ctrl->imuReverse() ? 1 : 0,
+                    &baseYaw,
+                    &basePitch)) {
+                yawDeg = static_cast<double>(baseYaw) + ctrl->imuOffsetYaw();
+                pitchDeg = static_cast<double>(basePitch) + ctrl->imuOffsetPitch();
+            }
+        } else {
+            m_wasSmoothPlaying = false;
+            m_lastSyncNs = 0;
+        }
+
+        m_yawRad = static_cast<float>(yawDeg) * kDegToRad;
+        m_pitchRad = static_cast<float>(pitchDeg) * kDegToRad;
+        m_rollRad = static_cast<float>(item->roll()) * kDegToRad;
+        m_fovRad = static_cast<float>(item->fov()) * kDegToRad;
+        m_mode = static_cast<float>(item->renderMode());
+        m_abSplit = item->abCompare() ? static_cast<float>(item->abSplit()) : -1.0f;
+        m_dlogLut = item->dlogLut() ? 1.0f : 0.0f;
+        m_exposure = static_cast<float>(item->exposure());
+        m_contrast = static_cast<float>(item->contrast()) / 100.0f;
+        m_saturation = static_cast<float>(item->saturation()) / 100.0f;
+        m_tempShift = static_cast<float>(item->temperature() - 5200) / 2300.0f;
+        m_showRoi = item->showRoiBox() ? 1.0f : 0.0f;
     }
 
     void render(QRhiCommandBuffer *cb) override {
@@ -122,6 +212,7 @@ public:
                 static_cast<int>(static_cast<size_t>(m_pendingW) * m_pendingH * 4));
             u->uploadTexture(m_tex.get(), QRhiTextureUploadDescription({0, 0, sub}));
             m_uploadedGen = m_pendingGen;
+            m_uploadedFrameIndex = m_pendingFrameIndex;
             m_hasPendingUpload = false;
         }
 
@@ -220,6 +311,8 @@ private:
     std::vector<uint8_t> m_stagingRgba;
     uint64_t m_uploadedGen = 0;
     uint64_t m_pendingGen = 0;
+    uint32_t m_uploadedFrameIndex = 0;
+    uint32_t m_pendingFrameIndex = 0;
     uint32_t m_pendingW = 0;
     uint32_t m_pendingH = 0;
     bool m_hasPendingUpload = false;
@@ -238,6 +331,11 @@ private:
     float m_showRoi = 0.0f;
     float m_sourceKind = 0.0f;
     bool m_hasFrame = false;
+    bool m_wasSmoothPlaying = false;
+    double m_smoothFramePos = 0.0;
+    double m_avgVsyncSec = 0.0;
+    QElapsedTimer m_syncClock;
+    qint64 m_lastSyncNs = 0;
 };
 
 } // namespace
@@ -245,15 +343,54 @@ private:
 PanoViewportItem::PanoViewportItem(QQuickItem *parent)
     : QQuickRhiItem(parent) {
     setAlphaBlending(false);
+    QObject::connect(this, &QQuickItem::windowChanged, this, &PanoViewportItem::bindWindow);
 }
 
 QQuickRhiItemRenderer *PanoViewportItem::createRenderer() {
     return new PanoViewportRenderer();
 }
 
+void PanoViewportItem::bindWindow(QQuickWindow *win) {
+    if (m_winConn) {
+        QObject::disconnect(m_winConn);
+        m_winConn = {};
+    }
+    if (win) {
+        m_winConn = QObject::connect(
+            win, &QQuickWindow::frameSwapped,
+            this, &PanoViewportItem::onFrameSwapped,
+            Qt::QueuedConnection);
+    }
+}
+
+void PanoViewportItem::onFrameSwapped() {
+    if (!isVisible() || !m_controller) return;
+    if (m_controller->isPlaying() &&
+        m_controller->reframeTrackMode() == 1 &&
+        m_controller->hasImuTrack()) {
+        if (m_renderMode <= 2 || m_renderMode == 6) {
+            update();
+        }
+    }
+}
+
 void PanoViewportItem::setController(PanoController *c) {
     if (m_controller == c) return;
+    if (m_trackConn) {
+        QObject::disconnect(m_trackConn);
+        m_trackConn = {};
+    }
+    if (m_playConn) {
+        QObject::disconnect(m_playConn);
+        m_playConn = {};
+    }
     m_controller = c;
+    if (m_controller) {
+        m_trackConn = QObject::connect(
+            m_controller, &PanoController::reframeTrackChanged, this, &QQuickItem::update);
+        m_playConn = QObject::connect(
+            m_controller, &PanoController::playbackStateChanged, this, &QQuickItem::update);
+    }
     emit controllerChanged();
     update();
 }

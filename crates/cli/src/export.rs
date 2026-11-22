@@ -5,7 +5,7 @@
 //! 支持三种核心模式：
 //! 1. 默认：传统光流（PISFlowAB，对齐 DJI Studio 普通拼接）；
 //! 2. `--ai-flow`：内部 AI 光流（PISFlowAi）；
-//! 3. `--high-precision`：高精度神经网络拼接（Apple Core ML 或 Linux x86_64 NVIDIA CUDA）。
+//! 3. `--high-precision`：高精度神经网络拼接（Apple Core ML 或 Linux `x86_64` NVIDIA CUDA）。
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -220,8 +220,14 @@ fn print_usage() {
 }
 
 fn parse_reframe_keyframes(spec: &str, projection: ReframeProjection) -> Result<ReframeTrack> {
+    let trimmed = spec.trim();
+    let (interp, body) = if let Some(rest) = trimmed.strip_prefix("linear;") {
+        (ReframeInterpolation::Linear, rest)
+    } else {
+        (ReframeInterpolation::Smooth, trimmed)
+    };
     let mut keyframes = Vec::new();
-    for entry in spec.split(';').filter(|s| !s.trim().is_empty()) {
+    for entry in body.split(';').filter(|s| !s.trim().is_empty()) {
         let parts: Vec<&str> = entry.split(':').collect();
         if parts.len() != 5 {
             return Err(Error::new(
@@ -255,7 +261,7 @@ fn parse_reframe_keyframes(spec: &str, projection: ReframeProjection) -> Result<
         };
         keyframes.push(ReframeKeyframe { frame, camera });
     }
-    ReframeTrack::from_keyframes(keyframes, ReframeInterpolation::Smooth)
+    ReframeTrack::from_keyframes(keyframes, interp)
 }
 
 fn parse_size(text: &str) -> Option<(usize, usize)> {

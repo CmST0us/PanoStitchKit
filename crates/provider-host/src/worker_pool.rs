@@ -65,6 +65,15 @@ fn participating() -> bool {
     PARTICIPATING.with(Cell::get)
 }
 
+/// 在当前线程内串行执行闭包，使闭包期间的 [`HostWorkerPool::run`] 全部自动内联，
+/// 不抢占全局共享 worker 池（供后台异步预览任务避免与前台播放线程竞争 CPU 核与任务队列）。
+///
+/// 由动态分块的区间互不重叠性保证，内联串行与多线程并行产出逐位一致的数值结果。
+pub fn run_inline_on_current_thread<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = Participation::enter();
+    f()
+}
+
 /// 区间处理器。生存期被擦除：见 [`Job::body`] 的不变量。
 type Body = dyn Fn(usize, usize) + Sync;
 

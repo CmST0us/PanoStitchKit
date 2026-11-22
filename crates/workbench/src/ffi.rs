@@ -24,10 +24,12 @@ pub struct PanoPlaybackSnapshot {
     pub total_frames: u32,
     pub content_fps: f32,
     pub playback_fps: f32,
+    pub frame_age_secs: f32,
     pub is_playing: u8,
     pub is_loading: u8,
     pub has_real_source: u8,
     pub gpu_backend: u8,
+    pub _pad: [u8; 4],
 }
 
 /// 素材元信息与 IMU 曲线摘要（C ABI）。
@@ -437,10 +439,12 @@ pub unsafe extern "C" fn pano_wb_get_snapshot(
     out.total_frames = snap.total_frames;
     out.content_fps = snap.content_fps;
     out.playback_fps = snap.playback_fps;
+    out.frame_age_secs = snap.frame_age_secs;
     out.is_playing = u8::from(snap.is_playing);
     out.is_loading = u8::from(snap.is_loading);
     out.has_real_source = u8::from(snap.has_real_source);
     out.gpu_backend = snap.gpu_backend;
+    out._pad = [0; 4];
 }
 
 /// 读取最新一帧的 64-bin RGB 直方图（0..=1000）。
@@ -490,11 +494,12 @@ pub unsafe extern "C" fn pano_wb_get_error(
     write_c_slice(dst, &msg);
 }
 
-/// 若最新帧代次大于 `last_generation`，拷贝 RGBA8 像素并返回新代次号；否则返回 0。
+/// 若最新帧代次大于 `last_generation`，拷贝 RGBA8 像素并原子写出对应帧号，返回新代次号；否则返回 0。
 ///
 /// # Safety
-/// `wb` 有效，`dst_rgba` 至少有 `dst_capacity` 可写字节。
+/// `wb` 有效，`dst_rgba` 至少有 `dst_capacity` 可写字节；非空输出指针可写。
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn pano_wb_copy_frame_rgba(
     wb: *const WorkbenchEngine,
     last_generation: u64,
@@ -503,6 +508,7 @@ pub unsafe extern "C" fn pano_wb_copy_frame_rgba(
     out_w: *mut u32,
     out_h: *mut u32,
     out_source_kind: *mut u32,
+    out_frame_index: *mut u32,
 ) -> u64 {
     if wb.is_null() || dst_rgba.is_null() || dst_capacity == 0 {
         return 0;
@@ -511,7 +517,8 @@ pub unsafe extern "C" fn pano_wb_copy_frame_rgba(
     let engine = unsafe { &*wb };
     // SAFETY: 调用方保证缓冲可写。
     let dst = unsafe { std::slice::from_raw_parts_mut(dst_rgba, dst_capacity) };
-    let Some((gen_id, w, h, kind)) = engine.copy_frame_if_newer(last_generation, dst) else {
+    let Some((gen_id, w, h, kind, frame_index)) = engine.copy_frame_if_newer(last_generation, dst)
+    else {
         return 0;
     };
     if !out_w.is_null() {
@@ -525,6 +532,10 @@ pub unsafe extern "C" fn pano_wb_copy_frame_rgba(
     if !out_source_kind.is_null() {
         // SAFETY: 调用方保证指针可写。
         unsafe { *out_source_kind = kind };
+    }
+    if !out_frame_index.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_frame_index = frame_index };
     }
     gen_id
 }
@@ -646,6 +657,42 @@ pub unsafe extern "C" fn pano_wb_eval_imu_track_frame(
     let engine = unsafe { &*wb };
     let Some((yaw, pitch)) =
         engine.eval_imu_track_at_frame(frame_index, smoothness, follow_pitch != 0, reverse != 0)
+    else {
+        return 0;
+    };
+    if !out_yaw_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_yaw_deg = yaw };
+    }
+    if !out_pitch_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_pitch_deg = pitch };
+    }
+    1
+}
+
+/// 按**连续浮点帧坐标 `frame_pos`** C1 评估平滑后的移动速度方向 `(yaw_deg, pitch_deg)`，
+/// 供 60Hz/120Hz GPU 视口在相邻 30fps 视频帧之间做原生 VSync 丝滑相机旋转插值。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_eval_imu_track_subframe(
+    wb: *const WorkbenchEngine,
+    frame_pos: f64,
+    smoothness: f32,
+    follow_pitch: u8,
+    reverse: u8,
+    out_yaw_deg: *mut f32,
+    out_pitch_deg: *mut f32,
+) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let Some((yaw, pitch)) =
+        engine.eval_imu_track_at_subframe(frame_pos, smoothness, follow_pitch != 0, reverse != 0)
     else {
         return 0;
     };

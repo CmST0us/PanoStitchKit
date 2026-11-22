@@ -278,6 +278,8 @@ public:
     int imuSmoothness() const { return m_imuSmoothness; }
     bool hasImuTrack() const { return m_hasImuTrack; }
     bool hasImuOffset() const { return std::abs(m_imuOffsetYaw) > 0.5 || std::abs(m_imuOffsetPitch) > 0.5; }
+    double imuOffsetYaw() const { return m_imuOffsetYaw; }
+    double imuOffsetPitch() const { return m_imuOffsetPitch; }
     QString imuFollowStatusText() const;
     QVariantList followCurve() const { return m_followCurve; }
     int projectionPreset() const { return m_projectionPreset; }

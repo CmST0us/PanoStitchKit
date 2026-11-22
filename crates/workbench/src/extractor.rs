@@ -138,6 +138,11 @@ impl DualEyeDecoder {
         self.pair_count
     }
 
+    /// 设置下一帧对的起始帧号（供 GOP 级快速定位对齐真实帧序号）。
+    pub fn set_pair_count(&mut self, count: usize) {
+        self.pair_count = count;
+    }
+
     fn ingest_completed(done: &mut Vec<DecodedFrame>, queue: &mut VecDeque<StampedFrame>) {
         for frame in done.drain(..) {
             #[cfg(target_vendor = "apple")]
@@ -236,6 +241,14 @@ impl DualEyeDecoder {
         }
         Self::ingest_completed(&mut self.master_done, &mut self.master_frames);
         Self::ingest_completed(&mut self.slave_done, &mut self.slave_frames);
+    }
+
+    /// 清空双路未配对的滞留帧队列（跳跃 GOP 边界时避免旧 GOP 残帧跨段错配）。
+    pub fn clear_queues(&mut self) {
+        self.master_frames.clear();
+        self.slave_frames.clear();
+        self.master_done.clear();
+        self.slave_done.clear();
     }
 
     /// 取下一个 PTS 对齐的双目帧对（按时间顺序）；暂无配对时返回 `None`。

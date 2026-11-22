@@ -10,8 +10,6 @@
 //! - 初始瞬时提供基于 DJI EIS 世界系的机身航向轨迹，并在后台由 `velocity_track` 的
 //!   EIS 消旋 360° 球面 FOE 视觉速度估计无缝升级为真实 3D 平移速度方向。
 
-use std::f32::consts::PI;
-
 use pano_assembly::{
     Oq101GeometrySources, make_oq101_geometry_sources, precompute_oq101_global_rotations,
 };
@@ -318,6 +316,37 @@ impl ImuHeadingTrack {
     }
 }
 
+/// 连续展开序列上的 C1 Catmull-Rom 三次样条采样（整数帧处严格等于原样点，跨帧角速度连续无折角）。
+#[inline]
+fn sample_catmull_rom(arr: &[f32], frame_pos: f64) -> f32 {
+    let n = arr.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return arr[0];
+    }
+    let f = frame_pos.clamp(0.0, (n - 1) as f64);
+    let i1 = (f.floor() as usize).min(n - 1);
+    let t = (f - i1 as f64) as f32;
+    if t <= 1e-6 || i1 + 1 >= n {
+        return arr[i1];
+    }
+    let p0 = f64::from(arr[i1.saturating_sub(1)]);
+    let p1 = f64::from(arr[i1]);
+    let p2 = f64::from(arr[(i1 + 1).min(n - 1)]);
+    let p3 = f64::from(arr[(i1 + 2).min(n - 1)]);
+    let tf = f64::from(t);
+    let t2 = tf * tf;
+    let t3 = t2 * tf;
+    let val = 0.5
+        * ((2.0 * p1)
+            + (-p0 + p2) * tf
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+    val as f32
+}
+
 impl SmoothedImuTrack {
     /// 轨迹来源类型。
     #[must_use]
@@ -355,22 +384,22 @@ impl SmoothedImuTrack {
         }
     }
 
-    /// 按归一化时间轴位置 `pos ∈ [0, 1]` 采样（基于 `total_frames` 映射回真实帧号并线性插值）。
+    /// 按**连续浮点帧坐标 `frame_pos`** C1 平滑采样 `(yaw_deg, pitch_deg)`，
+    /// 供 60Hz/120Hz GPU 视口在相邻 30fps 视频帧之间做原生 VSync 丝滑相机旋转插值。
     #[must_use]
-    pub fn sample_at_normalized(&self, pos: f64, follow_pitch: bool, reverse: bool) -> (f32, f32) {
+    pub fn sample_at_subframe(
+        &self,
+        frame_pos: f64,
+        follow_pitch: bool,
+        reverse: bool,
+    ) -> (f32, f32) {
         let n = self.yaw_unwrapped.len();
         if n == 0 {
             return (0.0, 0.0);
         }
-        let last_video = self.total_frames.saturating_sub(1).max(1) as f64;
-        let f = (pos.clamp(0.0, 1.0) * last_video).min((n - 1) as f64);
-        let i0 = (f.floor() as usize).min(n - 1);
-        let i1 = (i0 + 1).min(n - 1);
-        let t = (f - i0 as f64) as f32;
-        let raw_yaw =
-            self.yaw_unwrapped[i0] + (self.yaw_unwrapped[i1] - self.yaw_unwrapped[i0]) * t;
+        let raw_yaw = sample_catmull_rom(&self.yaw_unwrapped, frame_pos);
         let raw_pitch = if follow_pitch {
-            self.pitch_deg[i0] + (self.pitch_deg[i1] - self.pitch_deg[i0]) * t
+            sample_catmull_rom(&self.pitch_deg, frame_pos).clamp(-90.0, 90.0)
         } else {
             0.0
         };
@@ -379,6 +408,18 @@ impl SmoothedImuTrack {
         } else {
             (wrap_angle_180(raw_yaw), raw_pitch)
         }
+    }
+
+    /// 按归一化时间轴位置 `pos ∈ [0, 1]` 采样（基于 `total_frames` 映射回连续帧坐标并 C1 插值）。
+    #[must_use]
+    pub fn sample_at_normalized(&self, pos: f64, follow_pitch: bool, reverse: bool) -> (f32, f32) {
+        let n = self.yaw_unwrapped.len();
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let last_video = self.total_frames.saturating_sub(1).max(1) as f64;
+        let f = (pos.clamp(0.0, 1.0) * last_video).min((n - 1) as f64);
+        self.sample_at_subframe(f, follow_pitch, reverse)
     }
 
     /// 生成供时间轴 GPU 曲线渲染用的归一化纵向坐标（`[0.14, 0.86]`，连续无跨 `±180°` 跳变）。
@@ -461,7 +502,7 @@ impl SmoothedImuTrack {
             chosen_indices.clear();
             chosen_indices.push(0);
             if n > 1 {
-                rdp_smooth_subdivide(
+                rdp_linear_subdivide(
                     &self.yaw_unwrapped,
                     &pitches,
                     0,
@@ -537,7 +578,10 @@ impl SmoothedImuTrack {
         points
     }
 
-    /// 序列化为 `pano-export --reframe-keyframes` 规格字符串（`frame:yaw:pitch:roll:fov;...`）。
+    /// 序列化为 `pano-export --reframe-keyframes` 规格字符串（`linear;frame:yaw:pitch:roll:fov;...`）。
+    ///
+    /// 采用线性插值 + `0.08°` 紧容差 RDP 折线逼近，彻底消除 `ReframeInterpolation::Smooth`
+    /// 在连续转向中间关键帧处角速度归零再加速造成的周期性“一顿一抽”。
     #[must_use]
     pub fn format_export_keyframes(
         &self,
@@ -555,13 +599,14 @@ impl SmoothedImuTrack {
             offset_pitch,
             roll,
             fov,
-            0.5,
-            180,
+            0.08,
+            900,
         );
         if pts.len() < 2 {
             return String::new();
         }
-        let mut out = String::with_capacity(pts.len() * 32);
+        let mut out = String::with_capacity(pts.len() * 32 + 8);
+        out.push_str("linear;");
         for (i, p) in pts.iter().enumerate() {
             if i > 0 {
                 out.push(';');
@@ -577,8 +622,10 @@ impl SmoothedImuTrack {
     }
 }
 
-/// 递归余弦误差 RDP 划分（不包含端点 `start`、`end` 本身）。
-fn rdp_smooth_subdivide(
+/// 递归线性误差 RDP 划分（不包含端点 `start`、`end` 本身）。
+///
+/// 与 `ReframeInterpolation::Linear` 及时间轴线性关键帧严格对齐，保持匀速/加速转向斜率连续无停顿。
+fn rdp_linear_subdivide(
     yaw: &[f32],
     pitch: &[f32],
     start: usize,
@@ -600,17 +647,16 @@ fn rdp_smooth_subdivide(
     // 偏航跨度超过 120° 强制二分，保证 `ReframeTrack::camera_at` 最短弧插值不反转。
     if dy.abs() > 120.0 {
         let mid = start + (end - start) / 2;
-        rdp_smooth_subdivide(yaw, pitch, start, mid, tol, out_interior);
+        rdp_linear_subdivide(yaw, pitch, start, mid, tol, out_interior);
         out_interior.push(mid);
-        rdp_smooth_subdivide(yaw, pitch, mid, end, tol, out_interior);
+        rdp_linear_subdivide(yaw, pitch, mid, end, tol, out_interior);
         return;
     }
 
     let mut max_err = -1.0_f32;
     let mut best_idx = start;
     for i in (start + 1)..end {
-        let raw_t = (i - start) as f32 / span_f;
-        let t = 0.5 * (1.0 - (PI * raw_t).cos());
+        let t = (i - start) as f32 / span_f;
         let pred_y = y0 + dy * t;
         let pred_p = p0 + dp * t;
         let err = (yaw[i] - pred_y).hypot(pitch[i] - pred_p);
@@ -621,16 +667,16 @@ fn rdp_smooth_subdivide(
     }
 
     if max_err > tol && best_idx > start && best_idx < end {
-        rdp_smooth_subdivide(yaw, pitch, start, best_idx, tol, out_interior);
+        rdp_linear_subdivide(yaw, pitch, start, best_idx, tol, out_interior);
         out_interior.push(best_idx);
-        rdp_smooth_subdivide(yaw, pitch, best_idx, end, tol, out_interior);
+        rdp_linear_subdivide(yaw, pitch, best_idx, end, tol, out_interior);
     }
 }
 
 /// 4 阶零相位双向指数低通滤波（2 次前向+反向对称扫描，点对称线性延拓边界消除端点滞后）。
 ///
-/// `smoothness ∈ [0, 100]` 经二次映射到标准差时间窗 `sigma_secs = 0.55 * (s/100)^2`
-/// （默认 60% 时 `σ ≈ 0.20s`，彻底滤除 2–8Hz 脚步/手部抖动同时紧贴急转弯，避免超前拐弯模糊）。
+/// `smoothness ∈ [0, 100]` 经二次映射到标准差时间窗 `sigma_secs = 2.3 * (s/100)^2`
+/// （默认 60% 时 `σ ≈ 0.83s`，彻底压平 0.8–2Hz 步行步态/手持摆臂回抽与脉冲加速，同时保持转弯零相位响应）。
 #[must_use]
 pub fn smooth_zero_phase(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
     let n = input.len();
@@ -638,7 +684,7 @@ pub fn smooth_zero_phase(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
         return input.to_vec();
     }
     let s = f64::from(smoothness.clamp(0.0, 100.0)) / 100.0;
-    let sigma_secs = 0.55 * s * s;
+    let sigma_secs = 2.3 * s * s;
     let sigma_frames = sigma_secs * f64::from(fps.clamp(1.0, 240.0));
     if sigma_frames < 0.25 {
         return input.to_vec();
@@ -824,9 +870,15 @@ mod tests {
     };
     use pano_recipe_studio1211::eis_rotation::oq101_eis_fine_tuning;
     use pano_recipe_studio1211::pano_mesh::{DualLensCalibration, LensCalibration};
+    use std::f32::consts::PI;
 
     fn parse_keyframes_for_test(spec: &str) -> ReframeTrack {
-        let kfs: Vec<ReframeKeyframe> = spec
+        let (interp, body) = if let Some(rest) = spec.trim().strip_prefix("linear;") {
+            (ReframeInterpolation::Linear, rest)
+        } else {
+            (ReframeInterpolation::Smooth, spec.trim())
+        };
+        let kfs: Vec<ReframeKeyframe> = body
             .split(';')
             .filter(|s| !s.trim().is_empty())
             .map(|entry| {
@@ -844,7 +896,7 @@ mod tests {
                 }
             })
             .collect();
-        ReframeTrack::from_keyframes(kfs, ReframeInterpolation::Smooth)
+        ReframeTrack::from_keyframes(kfs, interp)
             .expect("serialized IMU keyframes must form a valid ReframeTrack")
     }
 
@@ -1003,13 +1055,13 @@ mod tests {
 
     #[test]
     fn zero_phase_smoothing_suppresses_jitter_without_turn_lag() {
-        let n = 180usize;
+        let n = 300usize;
         let mut raw = Vec::with_capacity(n);
         for i in 0..n {
-            let base = if i < 60 {
+            let base = if i < 120 {
                 0.0_f32
-            } else if i < 120 {
-                let u = (i - 60) as f32 / 60.0;
+            } else if i < 180 {
+                let u = (i - 120) as f32 / 60.0;
                 90.0 * 0.5 * (1.0 - (PI * u).cos())
             } else {
                 90.0_f32
@@ -1020,15 +1072,16 @@ mod tests {
         let track = ImuHeadingTrack::from_raw_angles(&raw, n as u32, 30.0).unwrap();
         let smoothed = track.smoothed(60.0);
 
-        let straight_peak = (10..45)
+        // 在远离转弯提前量（frame 120 开始转弯，σ ≈ 0.83s）的直线段检验高频抖动压制效果。
+        let straight_peak = (15..55)
             .map(|i| smoothed.sample_at_frame(i as u32, false, false).0.abs())
             .fold(0.0_f32, f32::max);
         assert!(
-            straight_peak < 1.2,
-            "expected high-frequency jitter damped below 1.2°, got {straight_peak}°"
+            straight_peak < 0.5,
+            "expected high-frequency jitter damped below 0.5°, got {straight_peak}°"
         );
 
-        let (mid_yaw, _) = smoothed.sample_at_frame(90, false, false);
+        let (mid_yaw, _) = smoothed.sample_at_frame(150, false, false);
         assert!(
             (mid_yaw - 45.0).abs() < 1.5,
             "expected zero-phase midpoint near 45°, got {mid_yaw}°"
@@ -1139,5 +1192,55 @@ mod tests {
             (dy - 60.0).abs() < 0.5,
             "tilted fallback expected +60° yaw shift, got {dy}°"
         );
+    }
+
+    #[test]
+    fn subframe_catmull_rom_and_linear_export_have_uniform_turn_velocity() {
+        // 模拟类似 0:50 / 1:59 的跨 ±180° 高速连续右转（30fps 下 1.2°/帧 = 36°/s）。
+        let n = 180usize;
+        let samples: Vec<(f32, f32, bool)> = (0..n)
+            .map(|i| {
+                let raw_yaw = 140.0 + (i as f32) * 1.2;
+                (wrap_angle_180(raw_yaw), -4.0, true)
+            })
+            .collect();
+        let track = ImuHeadingTrack::from_raw_angles(&samples, n as u32, 30.0).unwrap();
+        let smoothed = track.smoothed(60.0);
+
+        // 1) 60Hz 半帧采样（步长 0.5 帧）在跨 +180° -> -180° 处必须严格等速单调，无折角或抽动。
+        let mut prev_sub = smoothed.sample_at_subframe(20.0, true, false).0;
+        for step_idx in 41..=280 {
+            let f_pos = f64::from(step_idx) * 0.5;
+            let (y, p) = smoothed.sample_at_subframe(f_pos, true, false);
+            let dy = shortest_delta_deg(prev_sub, y);
+            assert!(
+                (dy - 0.60).abs() < 0.02,
+                "subframe 0.5 step at f={f_pos} expected ~0.60°, got {dy}°"
+            );
+            assert!((p - (-4.0)).abs() < 0.05);
+            prev_sub = y;
+        }
+        // 整数帧处与 sample_at_frame 严格一致。
+        for f in [0u32, 33, 34, 90, 179] {
+            let (yf, pf) = smoothed.sample_at_frame(f, true, false);
+            let (ys, ps) = smoothed.sample_at_subframe(f64::from(f), true, false);
+            assert!(shortest_delta_deg(yf, ys).abs() < 1e-4);
+            assert!((pf - ps).abs() < 1e-4);
+        }
+
+        // 2) 导出关键帧串必须以 linear; 驱动线性插值，消除中间关键帧余弦归零造成的“一顿一抽”。
+        let spec = smoothed.format_export_keyframes(true, false, 0.0, 0.0, 0.0, 86.0);
+        assert!(spec.starts_with("linear;"));
+        let exported = parse_keyframes_for_test(&spec);
+        let mut prev_exp = exported.camera_at(20).yaw_deg;
+        for f in 21..160u64 {
+            let cam = exported.camera_at(f);
+            let dy = shortest_delta_deg(prev_exp, cam.yaw_deg);
+            assert!(
+                (dy - 1.20).abs() < 0.06,
+                "exported frame {f} expected steady ~1.20°/frame, got {dy}°"
+            );
+            prev_exp = cam.yaw_deg;
+        }
     }
 }

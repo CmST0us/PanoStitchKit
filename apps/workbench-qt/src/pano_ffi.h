@@ -23,10 +23,12 @@ typedef struct PanoPlaybackSnapshot {
     uint32_t total_frames;
     float content_fps;
     float playback_fps;
+    float frame_age_secs;
     uint8_t is_playing;
     uint8_t is_loading;
     uint8_t has_real_source;
     uint8_t gpu_backend;
+    uint8_t _pad[4];
 } PanoPlaybackSnapshot;
 
 typedef struct PanoMetadataC {
@@ -135,7 +137,8 @@ uint64_t pano_wb_copy_frame_rgba(
     size_t dst_capacity,
     uint32_t *out_w,
     uint32_t *out_h,
-    uint32_t *out_source_kind);
+    uint32_t *out_source_kind,
+    uint32_t *out_frame_index);
 
 int32_t pano_wb_start_export(PanoWorkbench *wb, const PanoExportRequestC *req);
 void pano_wb_cancel_export(PanoWorkbench *wb);
@@ -144,6 +147,14 @@ void pano_wb_get_export_state(const PanoWorkbench *wb, PanoExportStateC *out_sta
 uint8_t pano_wb_eval_imu_track_frame(
     const PanoWorkbench *wb,
     uint32_t frame_index,
+    float smoothness,
+    uint8_t follow_pitch,
+    uint8_t reverse,
+    float *out_yaw_deg,
+    float *out_pitch_deg);
+uint8_t pano_wb_eval_imu_track_subframe(
+    const PanoWorkbench *wb,
+    double frame_pos,
     float smoothness,
     uint8_t follow_pitch,
     uint8_t reverse,

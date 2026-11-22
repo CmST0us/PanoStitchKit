@@ -198,8 +198,8 @@ void PanoController::pollEngine() {
         }
     }
 
-    // Real 64-bin RGB histogram update on every new frame
-    if (frameChanged) {
+    // Real 64-bin RGB histogram update (throttled to ~10Hz during playback to minimize QVariant heap churn)
+    if (frameChanged && (!m_isPlaying || m_frameIndex == 0 || (m_frameIndex % 3) == 0)) {
         if (m_frameGen > 0) {
             std::array<uint32_t, PANO_HISTOGRAM_BINS> r{}, g{}, b{};
             pano_wb_get_histogram(m_engine, r.data(), g.data(), b.data());
@@ -1303,7 +1303,7 @@ void PanoController::bakeImuTrackToKeyframes() {
         kf.roll = wrapAngle180(static_cast<double>(buf[i].roll_deg));
         kf.fov = std::clamp(static_cast<double>(buf[i].fov_deg), 15.0, maxFov());
         kf.projectionPreset = m_projectionPreset;
-        kf.easing = 0;
+        kf.easing = 1; // Linear: 保持连续转向角速度恒定，避免段间余弦归零“一顿一抽”
         kf.curveY = computeCurveY(kf.yaw, kf.fov);
         m_keyframes.append(kf);
     }
@@ -1494,7 +1494,7 @@ QUrl PanoController::suggestedExportFileUrl() const {
 
 QString PanoController::serializeKeyframesForExport(int totalFrames) const {
     if (m_reframeTrackMode == 1 && m_hasImuTrack && m_engine) {
-        std::vector<char> buf(16384, '\0');
+        std::vector<char> buf(65536, '\0');
         const int32_t written = pano_wb_format_imu_keyframes(
             m_engine,
             static_cast<float>(m_imuSmoothness),

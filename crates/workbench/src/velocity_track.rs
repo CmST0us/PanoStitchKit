@@ -838,6 +838,29 @@ pub fn estimate_spherical_foe(
 /// - 严格零相位，端点自然边界不产生转向滞后。
 #[must_use]
 pub fn solve_weighted_whittaker(y: &[f64], w: &[f64], lambda1: f64, lambda2: f64) -> Vec<f64> {
+    solve_weighted_whittaker_ex(
+        y,
+        w,
+        lambda1,
+        lambda1,
+        lambda2,
+        0,
+        y.len().saturating_sub(1),
+    )
+}
+
+/// 扩展版五对角加权 Whittaker 平滑器：在首尾无观测外延区间 `[0, first_obs)` 与 `[last_obs, n)`
+/// 使用更强的一阶零斜率平直正则 `lambda1_margin`，彻底消除自由端点翘起或沿转弯斜率线性飞走，
+/// 同时保持观测区间内部 `[first_obs, last_obs]` 的低 `lambda1`（转弯零收缩偏置）。
+fn solve_weighted_whittaker_ex(
+    y: &[f64],
+    w: &[f64],
+    lambda1: f64,
+    lambda1_margin: f64,
+    lambda2: f64,
+    first_obs: usize,
+    last_obs: usize,
+) -> Vec<f64> {
     let n = y.len();
     if n == 0 {
         return Vec::new();
@@ -854,7 +877,8 @@ pub fn solve_weighted_whittaker(y: &[f64], w: &[f64], lambda1: f64, lambda2: f64
         return y.to_vec();
     }
 
-    let l1 = lambda1.max(1e-6);
+    let l1_in = lambda1.max(1e-6);
+    let l1_out = lambda1_margin.max(l1_in);
     let l2 = lambda2.max(0.0);
 
     let mut d0 = vec![0.0_f64; n];
@@ -872,12 +896,19 @@ pub fn solve_weighted_whittaker(y: &[f64], w: &[f64], lambda1: f64, lambda2: f64
         rhs[i] = wi * y[i];
     }
     for i in 0..(n - 1) {
+        let l1 = if i < first_obs || i >= last_obs {
+            l1_out
+        } else {
+            l1_in
+        };
         d0[i] += l1;
         d0[i + 1] += l1;
         d1[i] -= l1;
     }
-    if n >= 3 && l2 > 0.0 {
-        for k in 1..(n - 1) {
+    let k_start = first_obs.max(1);
+    let k_end = last_obs.min(n - 1);
+    if n >= 3 && l2 > 0.0 && k_start < k_end {
+        for k in k_start..k_end {
             d0[k - 1] += l2;
             d0[k] += 4.0 * l2;
             d0[k + 1] += l2;
@@ -941,7 +972,51 @@ pub fn solve_weighted_whittaker(y: &[f64], w: &[f64], lambda1: f64, lambda2: f64
     x
 }
 
-/// 剔除时间上孤立的异常 FOE 观测（例如单帧迎面驶过的大型前景车辆占满画面）。
+/// Huber-IRLS 鲁棒加权 Whittaker 样条：对孤立大残差观测自动降权，避免单帧干扰拉扯偏航抽搐。
+///
+/// `protected` 标记的静止边界保持锚点不参与野值降权；首尾无观测区自动施加零斜率平直正则，
+/// 彻底避免自由端点翘起或沿转弯斜率线性飞走。
+#[allow(clippy::too_many_arguments)]
+fn solve_robust_whittaker(
+    y: &[f64],
+    base_w: &[f64],
+    protected: &[bool],
+    lam1: f64,
+    lam1_margin: f64,
+    lam2: f64,
+    first_obs: usize,
+    last_obs: usize,
+    huber_deg: f64,
+    iters: usize,
+) -> Vec<f64> {
+    let mut w = base_w.to_vec();
+    let mut x = solve_weighted_whittaker_ex(y, &w, lam1, lam1_margin, lam2, first_obs, last_obs);
+    for _ in 0..iters {
+        let mut changed = false;
+        for i in 0..y.len() {
+            if base_w[i] > 0.0 && !protected.get(i).copied().unwrap_or(false) {
+                let res = (y[i] - x[i]).abs();
+                let factor = if res <= huber_deg {
+                    1.0
+                } else {
+                    (huber_deg / res).max(0.05)
+                };
+                let nw = base_w[i] * factor;
+                if (nw - w[i]).abs() > 1e-6 {
+                    w[i] = nw;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        x = solve_weighted_whittaker_ex(y, &w, lam1, lam1_margin, lam2, first_obs, last_obs);
+    }
+    x
+}
+
+/// 剔除时间上孤立的异常 FOE 观测（例如单帧迎面驶过的大型前景车辆/行人遮挡占满画面）。
 fn filter_temporal_outliers(obs: &[VelocityObservation]) -> Vec<VelocityObservation> {
     if obs.len() < 3 {
         return obs.to_vec();
@@ -956,16 +1031,24 @@ fn filter_temporal_outliers(obs: &[VelocityObservation]) -> Vec<VelocityObservat
                 neighbors.push(obs[j as usize]);
             }
         }
-        // 计算与邻域加权平均方向的夹角；孤立跳变 > 75° 且自身置信度不占压倒优势时剔除。
         let mut avg = [0.0_f32; 3];
+        let mut nb_w_sum = 0.0_f32;
         for nb in &neighbors {
             avg[0] += nb.dir[0] * nb.confidence;
             avg[1] += nb.dir[1] * nb.confidence;
             avg[2] += nb.dir[2] * nb.confidence;
+            nb_w_sum += nb.confidence;
         }
-        if let Some(avg_hat) = normalize3(avg) {
+        let avg_norm = norm3(avg);
+        if avg_norm > 1e-6 && nb_w_sum > 1e-6 {
+            let avg_hat = [avg[0] / avg_norm, avg[1] / avg_norm, avg[2] / avg_norm];
+            let nb_coherence = (avg_norm / nb_w_sum).clamp(0.0, 1.0);
             let cos_ang = dot3(cur.dir, avg_hat).clamp(-1.0, 1.0);
-            if cos_ang < 0.25 && cur.confidence < 0.85 {
+            // 1) 极端跳变 > 75°（cos < 0.25）直接剔除；
+            // 2) 当两侧邻域高度一致（coherence > 0.88，即非急转弯拐点）而当前单点偏离 > 35°（cos < 0.82）时剔除。
+            if (cos_ang < 0.25 && cur.confidence < 0.90)
+                || (neighbors.len() >= 2 && nb_coherence > 0.88 && cos_ang < 0.82)
+            {
                 continue;
             }
         }
@@ -974,43 +1057,54 @@ fn filter_temporal_outliers(obs: &[VelocityObservation]) -> Vec<VelocityObservat
     if kept.len() >= 2 { kept } else { obs.to_vec() }
 }
 
-/// 在无观测的首尾静止段末端施加柔和边界保持锚点，彻底避免二阶样条沿边界斜率线性飞走，
-/// 同时无需大 λ₁ 从而保持转弯段零收缩偏置。
-fn anchor_stationary_boundaries(y: &mut [f64], w: &mut [f64]) {
+/// 在真正较长的无观测首尾静止段（而非常规采样半步长）施加均匀柔和边界保持锚点，
+/// 彻底避免二阶样条沿转弯末端斜率线性飞走，同时不放大首尾单帧观测噪声。
+fn anchor_stationary_boundaries(
+    y: &mut [f64],
+    w: &mut [f64],
+    fps: f32,
+    mean_gap: f64,
+    w_density: f64,
+) -> Vec<bool> {
     let n = y.len();
+    let mut protected = vec![false; n];
     if n < 2 {
-        return;
+        return protected;
     }
     let Some(first) = w.iter().position(|&v| v > 0.0) else {
-        return;
+        return protected;
     };
     let Some(last) = w.iter().rposition(|&v| v > 0.0) else {
-        return;
+        return protected;
     };
-    if first > 0 {
-        // 首段静止：在起点及首段中点放置与首观测一致的保持锚点。
+    let min_stationary_gap = (mean_gap * 1.25).max(f64::from(fps) * 0.5).round() as usize;
+    let hold_w = (w_density * 0.65).max(0.015);
+    let max_cushion = ((f64::from(fps) * 0.35).round() as usize).max(2);
+
+    if first > min_stationary_gap {
+        // 首段真实静止：留出平滑过渡缓冲后，将静止段柔顺锚定在起步方向。
         let val = y[first];
-        let bw = (w[first] * 0.5).max(0.25);
-        y[0] = val;
-        w[0] = bw;
-        if first >= 8 {
-            let mid = first / 2;
-            y[mid] = val;
-            w[mid] = bw * 0.5;
+        let cushion = (first / 3).min(max_cushion);
+        let end = first.saturating_sub(cushion);
+        for i in 0..end {
+            y[i] = val;
+            w[i] = hold_w;
+            protected[i] = true;
         }
     }
-    if last + 1 < n {
-        // 尾段静止：在终点及尾段中点放置与末观测一致的保持锚点。
+    let tail_gap = n.saturating_sub(1).saturating_sub(last);
+    if tail_gap > min_stationary_gap {
+        // 尾段真实静止：留出平滑圆角缓冲后，将静止段柔顺锚定在停止方向。
         let val = y[last];
-        let bw = (w[last] * 0.5).max(0.25);
-        y[n - 1] = val;
-        w[n - 1] = bw;
-        if n - 1 - last >= 8 {
-            let mid = last + (n - 1 - last) / 2;
-            y[mid] = val;
-            w[mid] = bw * 0.5;
+        let cushion = (tail_gap / 3).min(max_cushion);
+        let start = (last + 1 + cushion).min(n - 1);
+        for i in start..n {
+            y[i] = val;
+            w[i] = hold_w;
+            protected[i] = true;
         }
     }
+    protected
 }
 
 /// 将稀疏的 3D 视觉 FOE 速度观测与逐帧 IMU 姿态轨迹做自适应传感器融合。
@@ -1064,6 +1158,17 @@ pub fn fuse_visual_and_imu(
     let resultant = (sum_cos.hypot(sum_sin) / sum_w.max(1e-6)).clamp(0.0, 1.0);
     let mean_delta_deg = sum_sin.atan2(sum_cos).to_degrees() as f32;
 
+    // 按实际观测稀疏密度（平均帧间距 mean_gap 与每帧等效权重密度 w_density）精确标定
+    // 二阶 Whittaker 截止周期 T_c（频域传递函数 |H(ω)| = 1 / (1 + (ω·τ_rad)^4)，τ_rad = T_c / 2π），
+    // 确保稀疏 1Hz 观测与密集 3Hz 观测都获得精确一致的平滑截止尺度，绝不逐点过拟合抽搐也不过度僵硬。
+    let first_frame = obs.first().map_or(0, |o| o.frame.min(n - 1));
+    let last_frame = obs.last().map_or(first_frame, |o| o.frame.min(n - 1));
+    let obs_span = last_frame.saturating_sub(first_frame).max(1) as f64;
+    let mean_gap = (obs_span / obs.len().saturating_sub(1).max(1) as f64).max(1.0);
+    let w_obs_avg = (sum_w / obs.len() as f64).clamp(0.1, 1.0);
+    let w_density = (w_obs_avg / mean_gap).clamp(1e-3, 1.0);
+    let two_pi = std::f64::consts::TAU;
+
     // 俯仰角始终基于真实 3D 速度仰角（爬坡/下坡），而不是机身上仰/低头倾角。
     let mut pitch_y = vec![0.0_f64; n];
     let mut pitch_w = vec![0.0_f64; n];
@@ -1078,10 +1183,25 @@ pub fn fuse_visual_and_imu(
             pitch_y[i] /= pitch_w[i];
         }
     }
-    anchor_stationary_boundaries(&mut pitch_y, &mut pitch_w);
-    let tau_frames = f64::from(fps) * 0.45;
-    let lam2_pitch = tau_frames.powi(4) * 0.05;
-    let fused_pitch_f64 = solve_weighted_whittaker(&pitch_y, &pitch_w, 0.25, lam2_pitch);
+    let pitch_prot =
+        anchor_stationary_boundaries(&mut pitch_y, &mut pitch_w, fps, mean_gap, w_density);
+    let tc_pitch = (f64::from(fps) * 2.0).max(mean_gap * 3.5);
+    let tau_pitch = tc_pitch / two_pi;
+    let lam2_pitch = w_density * tau_pitch.powi(4);
+    let lam1_pitch = (0.35 * w_density * tau_pitch.powi(2)).max(0.1);
+    let lam1_pitch_margin = (lam1_pitch * 4.0).max(25.0);
+    let fused_pitch_f64 = solve_robust_whittaker(
+        &pitch_y,
+        &pitch_w,
+        &pitch_prot,
+        lam1_pitch,
+        lam1_pitch_margin,
+        lam2_pitch,
+        first_frame,
+        last_frame,
+        6.0,
+        3,
+    );
     let fused_pitch: Vec<f32> = fused_pitch_f64
         .into_iter()
         .map(|v| (v as f32).clamp(-85.0, 85.0))
@@ -1103,11 +1223,26 @@ pub fn fuse_visual_and_imu(
                 off_y[i] /= off_w[i];
             }
         }
-        anchor_stationary_boundaries(&mut off_y, &mut off_w);
-        // 安装偏角随时间极慢变化，施加强平滑（~2.5s 时间常数）。
-        let tau_off = f64::from(fps) * 2.5;
-        let lam2_off = tau_off.powi(4) * 0.12;
-        let smooth_off = solve_weighted_whittaker(&off_y, &off_w, 1.0, lam2_off);
+        let off_prot =
+            anchor_stationary_boundaries(&mut off_y, &mut off_w, fps, mean_gap, w_density);
+        // 安装偏角随时间极慢变化，施加强平滑（~6s 截止周期 + Huber-IRLS 抗野值）。
+        let tc_off = (f64::from(fps) * 6.0).max(mean_gap * 5.0);
+        let tau_off = tc_off / two_pi;
+        let lam2_off = w_density * tau_off.powi(4);
+        let lam1_off = (0.5 * w_density * tau_off.powi(2)).max(0.2);
+        let lam1_off_margin = (lam1_off * 4.0).max(35.0);
+        let smooth_off = solve_robust_whittaker(
+            &off_y,
+            &off_w,
+            &off_prot,
+            lam1_off,
+            lam1_off_margin,
+            lam2_off,
+            first_frame,
+            last_frame,
+            6.0,
+            3,
+        );
         let fused_yaw: Vec<f32> = (0..n).map(|i| imu_yaw[i] + smooth_off[i] as f32).collect();
 
         let track = ImuHeadingTrack::from_unwrapped(
@@ -1124,7 +1259,7 @@ pub fn fuse_visual_and_imu(
         };
     }
 
-    // 非刚性手持（机身转动与平移方向解耦）：沿视觉 FOE 速度锚点展开并做加权 Whittaker 样条。
+    // 非刚性手持（机身转动与平移方向解耦）：沿视觉 FOE 速度锚点展开并做 Huber-IRLS 加权 Whittaker 样条。
     let mut yaw_y = vec![0.0_f64; n];
     let mut yaw_w = vec![0.0_f64; n];
     let mut prev_yaw = wrap_angle_180(obs[0].yaw_deg);
@@ -1141,10 +1276,24 @@ pub fn fuse_visual_and_imu(
             yaw_y[i] /= yaw_w[i];
         }
     }
-    anchor_stationary_boundaries(&mut yaw_y, &mut yaw_w);
-    let tau_vis = f64::from(fps) * 0.35;
-    let lam2_vis = tau_vis.powi(4) * 0.04;
-    let fused_yaw_f64 = solve_weighted_whittaker(&yaw_y, &yaw_w, 0.25, lam2_vis);
+    let yaw_prot = anchor_stationary_boundaries(&mut yaw_y, &mut yaw_w, fps, mean_gap, w_density);
+    let tc_vis = (f64::from(fps) * 2.5).max(mean_gap * 5.0);
+    let tau_vis = tc_vis / two_pi;
+    let lam2_vis = w_density * tau_vis.powi(4);
+    let lam1_vis = (0.75 * w_density * tau_vis.powi(2)).max(0.1);
+    let lam1_vis_margin = (lam1_vis * 4.0).max(25.0);
+    let fused_yaw_f64 = solve_robust_whittaker(
+        &yaw_y,
+        &yaw_w,
+        &yaw_prot,
+        lam1_vis,
+        lam1_vis_margin,
+        lam2_vis,
+        first_frame,
+        last_frame,
+        8.0,
+        3,
+    );
     let fused_yaw: Vec<f32> = fused_yaw_f64.into_iter().map(|v| v as f32).collect();
 
     let track = ImuHeadingTrack::from_unwrapped(
@@ -1320,10 +1469,11 @@ pub fn analyze_clip_velocity(
     let fps = imu_track.fps().clamp(1.0, 240.0);
     let total_frames = rotations.len();
     let pair_gap = ((fps * 0.14).round() as usize).clamp(2, 6);
+    let max_pair_gap = pair_gap + 4;
     // 每个采样 GOP 仅解前 burst_len 帧（留 B 帧重排余量），其余帧直接跳过。
     let burst_len = pair_gap + 5;
-    // 长 GOP 或短素材退回连续流式采样步长（约每 0.45s 一对，总计约 65 对上限）。
-    let seq_stride = ((total_frames / 65).max((fps * 0.45).round() as usize)).max(pair_gap + 2);
+    // 连续流式采样步长（约每 0.35s 一对，总计约 80 对上限），中短素材获得 ~3Hz 密集锚点。
+    let seq_stride = ((total_frames / 80).max((fps * 0.35).round() as usize)).max(pair_gap + 2);
 
     let mut observations: Vec<VelocityObservation> = Vec::new();
     let mut gray_a = vec![0u8; FLOW_ERP_WIDTH * FLOW_ERP_HEIGHT];
@@ -1349,7 +1499,14 @@ pub fn analyze_clip_velocity(
         let Some((fa, pair_a)) = frames.front() else {
             return;
         };
-        let Some((fb, pair_b)) = frames.iter().rev().find(|(f, _)| *f >= *fa + 2) else {
+        // 严格限制基线在 [2, pair_gap + 4] 帧内，并择优选最接近 pair_gap 的配对帧，
+        // 彻底杜绝跨 GOP 残帧错配（基线 > 1s 超出 ±12° 光流搜索窗产生野值跳变）。
+        let Some((fb, pair_b)) = frames
+            .iter()
+            .skip(1)
+            .filter(|(f, _)| *f >= *fa + 2 && *f <= *fa + max_pair_gap)
+            .min_by_key(|(f, _)| f.abs_diff(*fa + pair_gap))
+        else {
             frames.clear();
             return;
         };
@@ -1396,8 +1553,9 @@ pub fn analyze_clip_velocity(
             if eye == 0 && detected_gop_len.is_none() {
                 let glen = in_gop[0];
                 detected_gop_len = Some(glen);
-                // 常见闭合短 GOP（<= 75 帧）且素材 > 8 秒时启用 GOP 跳跃加速。
-                if glen >= burst_len && glen <= 75 && total_frames > (fps * 8.0) as usize {
+                // 常见闭合短 GOP（<= 75 帧）且长素材（> 25 秒）时启用 GOP 跳跃加速；
+                // 25 秒内中短素材走连续硬解以获得更高密度的 ~3Hz 视觉 FOE 采样。
+                if glen >= burst_len && glen <= 75 && total_frames > (fps * 25.0) as usize {
                     let est_gops = (total_frames / glen.max(1)).max(1);
                     gop_stride = (est_gops / 60).max(1);
                     use_gop_skip = true;
@@ -1444,6 +1602,11 @@ pub fn analyze_clip_velocity(
             }
 
             if use_gop_skip {
+                if let Some(&(fa, _)) = burst_frames.front() {
+                    if frame_idx > fa + max_pair_gap {
+                        process_burst(&mut burst_frames, &mut observations);
+                    }
+                }
                 burst_frames.push_back((frame_idx, pair));
             } else {
                 // 连续模式：每隔 seq_stride 帧采集一个长度为 pair_gap 的帧对。
@@ -1454,13 +1617,25 @@ pub fn analyze_clip_velocity(
                         burst_frames.push_back((frame_idx, pair));
                     }
                 } else if let Some(&(fa, _)) = burst_frames.front() {
-                    if frame_idx >= fa + pair_gap {
+                    if frame_idx > fa + max_pair_gap {
+                        burst_frames.clear();
+                        if start_new {
+                            burst_frames.push_back((frame_idx, pair));
+                        }
+                    } else if frame_idx >= fa + pair_gap {
                         burst_frames.push_back((frame_idx, pair));
                         last_sampled_frame = Some(fa);
                         process_burst(&mut burst_frames, &mut observations);
                     }
                 }
             }
+        }
+
+        if use_gop_skip && gop_flushed[0] && gop_flushed[1] {
+            if !burst_frames.is_empty() {
+                process_burst(&mut burst_frames, &mut observations);
+            }
+            decoder.clear_queues();
         }
     }
 
@@ -1758,6 +1933,94 @@ mod tests {
         assert!(
             shortest_delta_deg(60.0, end_yaw).abs() < 6.0,
             "stationary tail drifted away from 60°: got {end_yaw}°"
+        );
+    }
+
+    #[test]
+    fn sparse_noisy_foe_with_outlier_spike_produces_smooth_no_twitch_yaw() {
+        // 对抗测试：模拟 12 秒 30fps 非刚性手持，每秒仅 1 次稀疏 FOE 观测（间距 30 帧），
+        // 叠加 ±8° 交替观测抖动，并在中间插入一次 +48° 孤立野值跳变（如迎面驶过卡车）：
+        // 密度归一化 Huber-IRLS Whittaker 样条必须完全压平 1Hz 抽搐并免疫孤立野值。
+        let n = 360usize;
+        let imu_samples: Vec<(f32, f32, bool)> = (0..n)
+            .map(|i| {
+                let spin = ((i as f32) * 0.17).sin() * 120.0;
+                (wrap_angle_180(spin), 0.0, true)
+            })
+            .collect();
+        let imu_track = ImuHeadingTrack::from_raw_angles(&imu_samples, n as u32, 30.0).unwrap();
+
+        let mut obs = Vec::new();
+        for k in 0..12usize {
+            let f = k * 30 + 10;
+            let alt_noise = if k % 2 == 0 { 8.0_f32 } else { -8.0_f32 };
+            let y = wrap_angle_180(15.0 + alt_noise);
+            obs.push(VelocityObservation {
+                frame: f,
+                dir: yaw_pitch_deg_to_dir(y, 0.0),
+                yaw_deg: y,
+                pitch_deg: 0.0,
+                confidence: 0.85,
+                median_flow_rad: 0.025,
+                inlier_ratio: 0.80,
+            });
+            if k == 5 {
+                // 在第 5–6 秒之间注入一帧 +48° 极端野值观测。
+                let spike_y = wrap_angle_180(15.0 + 48.0);
+                obs.push(VelocityObservation {
+                    frame: f + 15,
+                    dir: yaw_pitch_deg_to_dir(spike_y, 0.0),
+                    yaw_deg: spike_y,
+                    pitch_deg: 0.0,
+                    confidence: 0.85,
+                    median_flow_rad: 0.025,
+                    inlier_ratio: 0.80,
+                });
+            }
+        }
+
+        let fused = fuse_visual_and_imu(&imu_track, &obs);
+        assert_eq!(fused.source, TrackSourceKind::VisualFoe);
+        let smoothed = fused.track.smoothed(60.0);
+
+        let mut max_err = 0.0_f32;
+        let mut max_err_frame = 0usize;
+        let mut max_interior_err = 0.0_f32;
+        let mut max_interior_frame = 0usize;
+        let mut max_step = 0.0_f32;
+        let mut max_step_frame = 0usize;
+        let mut prev = smoothed.sample_at_frame(0, false, false).0;
+        for f in 0..n {
+            let (cur, _) = smoothed.sample_at_frame(f as u32, false, false);
+            let err = shortest_delta_deg(15.0, cur).abs();
+            if err > max_err {
+                max_err = err;
+                max_err_frame = f;
+            }
+            if (45..(n - 45)).contains(&f) && err > max_interior_err {
+                max_interior_err = err;
+                max_interior_frame = f;
+            }
+            if f > 0 {
+                let step = shortest_delta_deg(prev, cur).abs();
+                if step > max_step {
+                    max_step = step;
+                    max_step_frame = f;
+                }
+            }
+            prev = cur;
+        }
+        assert!(
+            max_interior_err < 2.0,
+            "interior sparse noisy FOE + 48° outlier caused yaw excursion {max_interior_err:.2}° at frame {max_interior_frame} (expected < 2.0°)"
+        );
+        assert!(
+            max_err < 4.5,
+            "endpoint sparse noisy FOE caused yaw excursion {max_err:.2}° at frame {max_err_frame} (expected < 4.5°)"
+        );
+        assert!(
+            max_step < 0.20,
+            "frame-to-frame yaw twitch {max_step:.3}°/frame at frame {max_step_frame} (expected < 0.20°/frame)"
         );
     }
 }

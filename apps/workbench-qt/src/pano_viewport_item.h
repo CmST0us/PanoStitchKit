@@ -81,7 +81,13 @@ signals:
     void paramsChanged();
 
 private:
+    void bindWindow(QQuickWindow *win);
+    void onFrameSwapped();
+
     PanoController *m_controller = nullptr;
+    QMetaObject::Connection m_trackConn;
+    QMetaObject::Connection m_playConn;
+    QMetaObject::Connection m_winConn;
     int m_renderMode = 0;
     double m_yaw = 18.0;
     double m_pitch = -3.0;
