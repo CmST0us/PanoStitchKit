@@ -217,6 +217,7 @@ const VIDEO_TOOLBOX: Group = Group {
         "kVTEncodeInfo_FrameDropped",
         "kVTDecodeInfo_FrameDropped",
         "kVTDecodeFrame_EnableAsynchronousDecompression",
+        "kVTDecodeFrame_DoNotOutputFrame",
         "kVTProfileLevel_HEVC_Main10_AutoLevel",
         "kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder",
         "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder",

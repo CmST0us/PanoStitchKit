@@ -313,6 +313,9 @@ public:
     double trimmedDurationSecs() const;
     QString trimRangeText() const;
     QVariantList keyframesVariant() const;
+    bool hasAnimatedKeyframes() const { return m_reframeTrackMode == 0 && m_keyframes.size() >= 2; }
+    bool evalKeyframesAtFramePos(
+        double framePos, double &outYaw, double &outPitch, double &outRoll, double &outFov) const;
     bool onKeyframe() const { return m_activeKfIndex >= 0; }
     int activeKeyframeIndex() const { return m_activeKfIndex; }
     bool canUndo() const { return !m_undoStack.isEmpty(); }

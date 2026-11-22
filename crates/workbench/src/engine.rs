@@ -3,7 +3,7 @@
 //! 真实全景工作台核心引擎：OSV 硬件流式双目解码、实时 2:1 等距/接缝/双鱼眼/成片预览、
 //! IMU 姿态角速度曲线提取、实时 RGB 直方图计算、缩略图生成与生产硬件导出调度。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use pano_assembly::{
     make_oq101_frame_attitudes, make_oq101_geometry_sources, studio1211_eye_roles_swapped,
 };
 use pano_camera_dji::{VideoMetadata, read_video_metadata};
-use pano_container_osv::{Camera, CameraVideoPacket, DemuxedPacket, Demuxer};
+use pano_container_osv::{Camera, DemuxedPacket, Demuxer, TimeBase};
 use pano_contracts::GlobalRotation3;
 use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
 use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
@@ -35,12 +35,12 @@ use crate::imu_track::{
     ImuHeadingTrack, ImuKeyframePoint, SmoothedImuTrack, TrackSourceKind,
     front_lens_angles_from_global, primary_imu_frames,
 };
-use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions, RgbImage};
+use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions};
 use crate::velocity_track::analyze_clip_velocity;
 
-/// 实时预览等距纹理尺寸（2:1，供 GPU 视口 120fps 重投影）。
-const PREVIEW_WIDTH: u32 = 1280;
-const PREVIEW_HEIGHT: u32 = 640;
+/// 实时预览等距纹理尺寸（2560×1280 2.5K 2:1，4× 于旧 1280×640，供 GPU 视口做 Catmull-Rom 双三次重投影）。
+const PREVIEW_WIDTH: u32 = 2560;
+const PREVIEW_HEIGHT: u32 = 1280;
 
 /// 时间轴 IMU 曲线采样点数。
 pub const IMU_CURVE_SAMPLES: usize = 96;
@@ -391,6 +391,7 @@ pub struct WorkbenchEngine {
     epoch: Instant,
     frame_slot: Arc<Mutex<FrameBufferSlot>>,
     frame_gen: Arc<AtomicU64>,
+    seek_gen: Arc<AtomicU64>,
     frame_published_ns: Arc<AtomicU64>,
     histogram: Arc<Mutex<HistogramSnapshot>>,
     state: Arc<Mutex<PlaybackSnapshot>>,
@@ -419,6 +420,7 @@ impl WorkbenchEngine {
             rgba: Vec::new(),
         }));
         let frame_gen = Arc::new(AtomicU64::new(0));
+        let seek_gen = Arc::new(AtomicU64::new(0));
         let frame_published_ns = Arc::new(AtomicU64::new(0));
         let histogram = Arc::new(Mutex::new(HistogramSnapshot::default()));
         let last_error = Arc::new(Mutex::new(String::new()));
@@ -443,6 +445,7 @@ impl WorkbenchEngine {
         let (tx, rx) = channel::<WorkerCommand>();
         let slot_w = Arc::clone(&frame_slot);
         let gen_w = Arc::clone(&frame_gen);
+        let seek_gen_w = Arc::clone(&seek_gen);
         let pub_ns_w = Arc::clone(&frame_published_ns);
         let hist_w = Arc::clone(&histogram);
         let state_w = Arc::clone(&state);
@@ -451,7 +454,7 @@ impl WorkbenchEngine {
             .name("pano-qt-engine".into())
             .spawn(move || {
                 run_worker_loop(
-                    rx, epoch, slot_w, gen_w, pub_ns_w, hist_w, state_w, err_w, notify,
+                    rx, epoch, slot_w, gen_w, seek_gen_w, pub_ns_w, hist_w, state_w, err_w, notify,
                 );
             })
             .ok();
@@ -461,6 +464,7 @@ impl WorkbenchEngine {
             epoch,
             frame_slot,
             frame_gen,
+            seek_gen,
             frame_published_ns,
             histogram,
             state,
@@ -551,16 +555,14 @@ impl WorkbenchEngine {
             {
                 let mut pe = PreviewEngine::new(thumb_w, thumb_h);
                 pe.set_decoded_frame(Some(pair));
-                let rgb = pe.render_preview_buffer(
+                (tw, th) = pe.render_preview_rgba_into(
                     Some(&metadata),
                     0.0,
                     PreviewMode::Equirectangular,
                     0,
                     PreviewRenderOptions::default(),
+                    &mut thumb_rgba,
                 );
-                rgb_to_rgba(&rgb, &mut thumb_rgba);
-                tw = rgb.width();
-                th = rgb.height();
             }
         }
 
@@ -846,8 +848,9 @@ impl WorkbenchEngine {
         let _ = self.sender.send(WorkerCommand::TogglePlay);
     }
 
-    /// 跳转帧号。
+    /// 跳转帧号（无锁递增 `seek_gen`，使后台进行中的旧 GOP 追帧可立即中断让位于最新鼠标拖动位置）。
     pub fn seek_frame(&self, frame_index: u32) {
+        self.seek_gen.fetch_add(1, Ordering::Release);
         let _ = self.sender.send(WorkerCommand::Seek(frame_index));
     }
 
@@ -1097,12 +1100,12 @@ fn extract_imu_motion_curve(metadata: &VideoMetadata) -> [f32; IMU_CURVE_SAMPLES
     curve
 }
 
-/// 计算当前帧的真实 64-bin RGB 直方图（下采样步长 8，单帧 <0.2ms）。
+/// 计算当前帧的真实 64-bin RGB 直方图（2560×1280 下采样步长 16，单帧 <0.1ms）。
 fn compute_histogram(rgba: &[u8]) -> HistogramSnapshot {
     let mut r_cnt = [0u32; HISTOGRAM_BINS];
     let mut g_cnt = [0u32; HISTOGRAM_BINS];
     let mut b_cnt = [0u32; HISTOGRAM_BINS];
-    let step = 8 * 4;
+    let step = if rgba.len() >= 1024 { 16 * 4 } else { 4 };
     let mut i = 0;
     while i + 3 < rgba.len() {
         r_cnt[(rgba[i] as usize) >> 2] += 1;
@@ -1127,22 +1130,33 @@ fn compute_histogram(rgba: &[u8]) -> HistogramSnapshot {
     out
 }
 
-struct DecodeSession {
+pub(crate) struct DecodeSession {
     path: PathBuf,
     swap_eyes: bool,
     demuxer: Option<Demuxer>,
     decoder: Option<DualEyeDecoder>,
-    replay_pkts: VecDeque<CameraVideoPacket>,
+    seek_stream_index: i32,
+    time_base: TimeBase,
+    stream_fps_f64: f64,
+    first_pts_secs: Option<f64>,
+    await_keyframe: [bool; 2],
 }
 
 impl DecodeSession {
-    fn new(path: PathBuf, swap_eyes: bool) -> Self {
+    pub(crate) fn new(path: PathBuf, swap_eyes: bool) -> Self {
         let mut s = Self {
             path,
             swap_eyes,
             demuxer: None,
             decoder: None,
-            replay_pkts: VecDeque::new(),
+            seek_stream_index: 0,
+            time_base: TimeBase {
+                numerator: 1,
+                denominator: 30_000,
+            },
+            stream_fps_f64: 30_000.0 / 1001.0,
+            first_pts_secs: None,
+            await_keyframe: [true, true],
         };
         s.reset();
         s
@@ -1151,19 +1165,46 @@ impl DecodeSession {
     fn reset(&mut self) {
         self.demuxer = None;
         self.decoder = None;
-        self.replay_pkts.clear();
+        self.await_keyframe = [true, true];
         let path_str = self.path.to_string_lossy();
-        let Ok(demuxer) = Demuxer::open(&path_str) else {
+        let Ok(mut demuxer) = Demuxer::open(&path_str) else {
             return;
         };
-        let info = demuxer.info();
-        let Some(decoder) = DualEyeDecoder::new_with_swap(
-            &info.camera_streams[1],
-            &info.camera_streams[0],
-            self.swap_eyes,
-        ) else {
+        let s0_idx = demuxer.info().camera_streams[0].stream_index;
+        let s1_idx = demuxer.info().camera_streams[1].stream_index;
+        let tb = demuxer.info().camera_streams[0].time_base;
+        let fps_f64 = {
+            let r = demuxer.info().camera_streams[0].average_frame_rate;
+            if r.valid() {
+                r.numerator as f64 / r.denominator as f64
+            } else {
+                let r2 = demuxer.info().camera_streams[0].r_frame_rate;
+                if r2.valid() {
+                    r2.numerator as f64 / r2.denominator as f64
+                } else {
+                    30_000.0 / 1001.0
+                }
+            }
+        }
+        .clamp(1.0, 240.0);
+
+        let decoder = {
+            let info = demuxer.info();
+            DualEyeDecoder::new_with_swap(
+                &info.camera_streams[1],
+                &info.camera_streams[0],
+                self.swap_eyes,
+            )
+        };
+        let Some(decoder) = decoder else {
             return;
         };
+        // 丢弃音频 / djmd / dbgi / 缩略图等非视频轨数据包读取，消除解复用无谓拷贝开销。
+        demuxer.retain_streams(&[s0_idx, s1_idx]);
+
+        self.seek_stream_index = s0_idx.min(s1_idx);
+        self.time_base = tb;
+        self.stream_fps_f64 = fps_f64;
         self.decoder = Some(decoder);
         self.demuxer = Some(demuxer);
     }
@@ -1172,117 +1213,210 @@ impl DecodeSession {
         self.decoder.as_ref().map_or(0, DualEyeDecoder::pair_count)
     }
 
-    fn next_frame_pair(&mut self) -> Option<DecodedFramePair> {
+    fn stamp_pair(&mut self, mut pair: DecodedFramePair) -> DecodedFramePair {
+        let pts_s = pair.presentation_time.approximate_seconds();
+        let base_s = *self.first_pts_secs.get_or_insert(pts_s);
+        let exact_idx = ((pts_s - base_s).max(0.0) * self.stream_fps_f64).round() as usize;
+        pair.frame_index = exact_idx;
+        if let Some(dec) = self.decoder.as_mut() {
+            dec.set_pair_count(exact_idx + 1);
+        }
+        pair
+    }
+
+    pub(crate) fn next_frame_pair(&mut self) -> Option<DecodedFramePair> {
+        self.next_frame_pair_internal(None, false)
+    }
+
+    fn next_frame_pair_internal(
+        &mut self,
+        min_output_pts_secs: Option<f64>,
+        flush_on_keyframe: bool,
+    ) -> Option<DecodedFramePair> {
+        let mut pushed_keyframe = [false; 2];
         loop {
-            if let Some(decoder) = self.decoder.as_mut() {
-                if let Some(pair) = decoder.next_pair() {
-                    return Some(pair);
-                }
-            } else {
-                return None;
+            let popped = self.decoder.as_mut().and_then(DualEyeDecoder::next_pair);
+            if let Some(pair) = popped {
+                return Some(self.stamp_pair(pair));
             }
-            if let Some(pkt) = self.replay_pkts.pop_front() {
+            self.decoder.as_ref()?;
+            if flush_on_keyframe && pushed_keyframe[0] && pushed_keyframe[1] {
                 if let Some(decoder) = self.decoder.as_mut() {
-                    decoder.push(&pkt);
+                    decoder.flush_all();
+                    if let Some(pair) = decoder.next_pair() {
+                        return Some(self.stamp_pair(pair));
+                    }
                 }
-                continue;
+                pushed_keyframe = [false, false];
             }
             let read = self.demuxer.as_mut()?.read_packet();
             match read {
                 Ok(Some(DemuxedPacket::Camera(pkt))) => {
+                    let eye = match pkt.camera {
+                        Camera::Camera00Master => 0usize,
+                        Camera::Camera01Slave => 1usize,
+                    };
+                    if self.await_keyframe[eye] {
+                        if !pkt.sample.keyframe {
+                            continue;
+                        }
+                        self.await_keyframe[eye] = false;
+                    }
+                    let emit = match min_output_pts_secs {
+                        Some(min_pts) => {
+                            pkt.sample.keyframe
+                                || pkt.sample.presentation_time.approximate_seconds() >= min_pts
+                        }
+                        None => true,
+                    };
                     if let Some(decoder) = self.decoder.as_mut() {
-                        decoder.push(&pkt);
+                        if emit {
+                            decoder.push(&pkt);
+                            if pkt.sample.keyframe {
+                                pushed_keyframe[eye] = true;
+                            }
+                        } else {
+                            decoder.push_skip_output(&pkt);
+                        }
                     }
                 }
                 Ok(Some(_)) => {}
                 _ => {
-                    self.reset();
+                    if let Some(decoder) = self.decoder.as_mut() {
+                        decoder.flush_all();
+                        if let Some(pair) = decoder.next_pair() {
+                            return Some(self.stamp_pair(pair));
+                        }
+                    }
+                    if self
+                        .demuxer
+                        .as_mut()
+                        .is_some_and(|d| d.seek_before_pts(self.seek_stream_index, 0).is_ok())
+                    {
+                        if let Some(decoder) = self.decoder.as_mut() {
+                            decoder.reset_for_seek(0);
+                        }
+                        self.await_keyframe = [true, true];
+                    } else {
+                        self.reset();
+                    }
                     return None;
                 }
             }
         }
     }
 
-    fn seek_to(&mut self, target: usize) -> Option<DecodedFramePair> {
-        if target >= self.pair_count() && target <= self.pair_count().saturating_add(45) {
+    /// O(1) 容器索引级 `av_seek_frame` + 持久 `VTDecompressionSession` 复用 + `DoNotOutputFrame` 硬件零拷贝跳帧。
+    pub(crate) fn seek_to_interruptible(
+        &mut self,
+        target: usize,
+        is_interrupted: impl Fn() -> bool,
+    ) -> Option<DecodedFramePair> {
+        if self.demuxer.is_none() || self.decoder.is_none() {
+            self.reset();
+        }
+        if self.first_pts_secs.is_none() && target == 0 {
+            return self.next_frame_pair();
+        }
+        if self.first_pts_secs.is_none() {
+            let _ = self.next_frame_pair();
+        }
+
+        let current = self.pair_count();
+        if target >= current && target <= current.saturating_add(12) {
+            let base_s = self.first_pts_secs.unwrap_or(0.0);
+            let min_pts = base_s + (target as f64 - 0.35) / self.stream_fps_f64;
             let mut last = None;
             while self.pair_count() <= target {
-                match self.next_frame_pair() {
-                    Some(pair) => last = Some(pair),
+                match self.next_frame_pair_internal(Some(min_pts), false) {
+                    Some(pair) => {
+                        let reached = pair.frame_index >= target;
+                        last = Some(pair);
+                        if reached || is_interrupted() {
+                            break;
+                        }
+                    }
                     None => break,
                 }
             }
             return last;
         }
 
-        // GOP 级快速定位：仅解复用扫描到目标帧前最近一对同步 IDR 关键帧，再硬解最后 <=1 个 GOP，
-        // 将 2 分钟 8K 素材远距跳转从 10~25s 缩短至 ~50ms，且后续连续播放无缝衔接。
-        self.reset();
-        if target == 0 {
-            return self.next_frame_pair();
-        }
-        let mut pkt_idx = [0usize; 2];
-        let mut gop_start = [0usize; 2];
-        let mut gop_pkts: [VecDeque<CameraVideoPacket>; 2] = [VecDeque::new(), VecDeque::new()];
-        if let Some(demux) = self.demuxer.as_mut() {
-            while let Ok(Some(pkt)) = demux.read_packet() {
-                let DemuxedPacket::Camera(cam_pkt) = pkt else {
-                    continue;
-                };
-                let eye = match cam_pkt.camera {
-                    Camera::Camera00Master => 0usize,
-                    Camera::Camera01Slave => 1usize,
-                };
-                let idx = pkt_idx[eye];
-                pkt_idx[eye] += 1;
-                if cam_pkt.sample.keyframe && idx <= target {
-                    gop_pkts[eye].clear();
-                    gop_start[eye] = idx;
-                }
-                gop_pkts[eye].push_back(cam_pkt);
-                if pkt_idx[0] > target + 8 && pkt_idx[1] > target + 8 {
+        let base_s = self.first_pts_secs.unwrap_or(0.0);
+        let num = f64::from(self.time_base.numerator.max(1));
+        let den = f64::from(self.time_base.denominator.max(1));
+
+        for backstep in 0..2usize {
+            let back_secs = if backstep == 0 { 0.0 } else { 2.05 };
+            let target_secs = if target == 0 {
+                0.0
+            } else {
+                (base_s + (target as f64 + 0.15) / self.stream_fps_f64 - back_secs).max(0.0)
+            };
+            let target_ticks = if target == 0 {
+                0
+            } else {
+                ((target_secs * den) / num).floor() as i64
+            };
+
+            let seek_ok = self.demuxer.as_mut().is_some_and(|d| {
+                d.seek_before_pts(self.seek_stream_index, target_ticks)
+                    .is_ok()
+            });
+            if !seek_ok {
+                self.reset();
+                break;
+            }
+            if let Some(dec) = self.decoder.as_mut() {
+                dec.reset_for_seek(0);
+            }
+            self.await_keyframe = [true, true];
+
+            if is_interrupted() {
+                return self.next_frame_pair_internal(None, true);
+            }
+
+            let min_pts = base_s + (target as f64 - 0.35) / self.stream_fps_f64;
+            let Some(first_pair) = self.next_frame_pair_internal(Some(min_pts), false) else {
+                break;
+            };
+            if first_pair.frame_index > target && backstep == 0 && target > 0 {
+                continue;
+            }
+            if first_pair.frame_index >= target || is_interrupted() {
+                return Some(first_pair);
+            }
+
+            let mut last = Some(first_pair);
+            while let Some(pair) = self.next_frame_pair_internal(Some(min_pts), false) {
+                let reached = pair.frame_index >= target;
+                last = Some(pair);
+                if reached || is_interrupted() {
                     break;
                 }
             }
+            return last;
         }
 
-        if gop_start[0] == gop_start[1] && !gop_pkts[0].is_empty() && !gop_pkts[1].is_empty() {
-            if let Some(dec) = self.decoder.as_mut() {
-                dec.set_pair_count(gop_start[0]);
-            }
-            while !gop_pkts[0].is_empty() || !gop_pkts[1].is_empty() {
-                if let Some(p) = gop_pkts[0].pop_front() {
-                    self.replay_pkts.push_back(p);
-                }
-                if let Some(p) = gop_pkts[1].pop_front() {
-                    self.replay_pkts.push_back(p);
-                }
-            }
-        } else {
-            self.reset();
-        }
-
+        let min_pts = base_s + (target as f64 - 0.35) / self.stream_fps_f64;
         let mut last = None;
         while self.pair_count() <= target {
-            match self.next_frame_pair() {
-                Some(pair) => last = Some(pair),
+            match self.next_frame_pair_internal(Some(min_pts), false) {
+                Some(pair) => {
+                    let reached = pair.frame_index >= target;
+                    last = Some(pair);
+                    if reached || is_interrupted() {
+                        break;
+                    }
+                }
                 None => break,
             }
         }
         last
     }
-}
 
-fn rgb_to_rgba(rgb: &RgbImage, out: &mut Vec<u8>) {
-    let src = rgb.as_bytes();
-    let px_count = (rgb.width() as usize) * (rgb.height() as usize);
-    out.resize(px_count * 4, 255);
-    for (i, chunk) in src.chunks_exact(3).enumerate() {
-        let o = i * 4;
-        out[o] = chunk[0];
-        out[o + 1] = chunk[1];
-        out[o + 2] = chunk[2];
-        out[o + 3] = 255;
+    pub(crate) fn seek_to(&mut self, target: usize) -> Option<DecodedFramePair> {
+        self.seek_to_interruptible(target, || false)
     }
 }
 
@@ -1298,21 +1432,22 @@ fn publish_frame(
     width: u32,
     height: u32,
     source_kind: FrameSourceKind,
-    rgba: Vec<u8>,
-    frame_index: u32,
+    rgba: &mut Vec<u8>,
+    video_frame_index: u32,
+    playhead_frame_index: u32,
     is_loading: bool,
 ) {
-    let hist = compute_histogram(&rgba);
+    let hist = compute_histogram(rgba);
     let now_ns = epoch.elapsed().as_nanos() as u64;
     let next_gen = gen_atomic.fetch_add(1, Ordering::AcqRel) + 1;
     {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         guard.generation = next_gen;
-        guard.frame_index = frame_index;
+        guard.frame_index = video_frame_index;
         guard.width = width;
         guard.height = height;
         guard.source_kind = source_kind;
-        guard.rgba = rgba;
+        std::mem::swap(&mut guard.rgba, rgba);
     }
     published_ns.store(now_ns.max(1), Ordering::Release);
     *histogram.lock().unwrap_or_else(|e| e.into_inner()) = hist;
@@ -1322,7 +1457,7 @@ fn publish_frame(
         st.frame_width = width;
         st.frame_height = height;
         st.source_kind = source_kind as u32;
-        st.frame_index = frame_index;
+        st.frame_index = playhead_frame_index;
         st.is_loading = is_loading;
     }
     notify.fire();
@@ -1334,6 +1469,7 @@ fn run_worker_loop(
     epoch: Instant,
     frame_slot: Arc<Mutex<FrameBufferSlot>>,
     frame_gen: Arc<AtomicU64>,
+    seek_gen: Arc<AtomicU64>,
     frame_published_ns: Arc<AtomicU64>,
     histogram: Arc<Mutex<HistogramSnapshot>>,
     state: Arc<Mutex<PlaybackSnapshot>>,
@@ -1351,18 +1487,20 @@ fn run_worker_loop(
 
     let mut is_playing = false;
     let mut current_frame: u32 = 0;
+    let mut current_video_frame: u32 = 0;
     let mut total_frames: u32 = 0;
     let mut frame_period = Duration::from_secs_f32(1.0 / 30.0);
     let mut last_tick = Instant::now();
     let mut next_frame_at = Instant::now();
-    let mut rgba_scratch = Vec::new();
-    let mut prefetched: Option<(u32, u32, FrameSourceKind, Vec<u8>, u32)> = None;
+    let mut rgba_work = Vec::with_capacity((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize);
+    let mut rgba_prefetch = Vec::with_capacity((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize);
+    let mut prefetched_meta: Option<(u32, u32, FrameSourceKind, u32)> = None;
 
-    let render_fast = |preview: &mut PreviewEngine,
-                       meta: Option<&VideoMetadata>,
-                       opts: StitchOptions,
-                       frame_idx: u32,
-                       scratch: &mut Vec<u8>| {
+    let render_fast_into = |preview: &mut PreviewEngine,
+                            meta: Option<&VideoMetadata>,
+                            opts: StitchOptions,
+                            frame_idx: u32,
+                            out_rgba: &mut Vec<u8>| {
         let (mode, kind) = match opts.inspect_mode {
             1 => (PreviewMode::SeamBlend, FrameSourceKind::SeamInspect),
             2 => (PreviewMode::DualFisheye, FrameSourceKind::DualFisheye),
@@ -1381,9 +1519,15 @@ fn run_worker_loop(
             undistort_slave: false,
             undistort: true,
         };
-        let rgb = preview.render_preview_buffer(meta, 0.0, mode, frame_idx as usize, render_opts);
-        rgb_to_rgba(&rgb, scratch);
-        (rgb.width(), rgb.height(), kind, scratch.clone())
+        let (w, h) = preview.render_preview_rgba_into(
+            meta,
+            0.0,
+            mode,
+            frame_idx as usize,
+            render_opts,
+            out_rgba,
+        );
+        (w, h, kind)
     };
 
     loop {
@@ -1402,7 +1546,7 @@ fn run_worker_loop(
                 }
                 WorkerCommand::ClearSource => {
                     is_playing = false;
-                    prefetched = None;
+                    prefetched_meta = None;
                     session = None;
                     stitched_stream = None;
                     stitched_target = None;
@@ -1410,6 +1554,7 @@ fn run_worker_loop(
                     metadata = None;
                     preview.set_decoded_frame(None);
                     current_frame = 0;
+                    current_video_frame = 0;
                     total_frames = 0;
                     frame_gen.store(0, Ordering::Release);
                     frame_published_ns.store(0, Ordering::Release);
@@ -1461,13 +1606,14 @@ fn run_worker_loop(
                     fps,
                 } => {
                     is_playing = false;
-                    prefetched = None;
+                    prefetched_meta = None;
                     stitched_stream = None;
                     stitched_target = None;
                     total_frames = tf.max(1);
                     let content_fps = fps.clamp(1.0, 240.0);
                     frame_period = Duration::from_secs_f32(1.0 / content_fps);
                     current_frame = 0;
+                    current_video_frame = 0;
                     current_path = Some(path.clone());
                     metadata = Some(*meta);
                     last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1503,12 +1649,12 @@ fn run_worker_loop(
                         let first = sess.seek_to(0);
                         preview.set_decoded_frame(first);
                         session = Some(sess);
-                        let (w, h, kind, rgba) = render_fast(
+                        let (w, h, kind) = render_fast_into(
                             &mut preview,
                             metadata.as_ref(),
                             opts,
                             0,
-                            &mut rgba_scratch,
+                            &mut rgba_work,
                         );
                         publish_frame(
                             epoch,
@@ -1521,7 +1667,8 @@ fn run_worker_loop(
                             w,
                             h,
                             kind,
-                            rgba,
+                            &mut rgba_work,
+                            0,
                             0,
                             false,
                         );
@@ -1540,13 +1687,13 @@ fn run_worker_loop(
                     if current_path.is_none() {
                         continue;
                     }
-                    prefetched = None;
+                    prefetched_meta = None;
                     current_frame = target.min(total_frames.saturating_sub(1));
                     next_frame_at = Instant::now() + frame_period;
-                    state.lock().unwrap_or_else(|e| e.into_inner()).is_loading = true;
-                    notify.fire();
 
                     if opts.inspect_mode == 4 {
+                        state.lock().unwrap_or_else(|e| e.into_inner()).is_loading = true;
+                        notify.fire();
                         if let Some(path) = &current_path {
                             let need_reopen = stitched_stream
                                 .as_ref()
@@ -1568,17 +1715,32 @@ fn run_worker_loop(
                             stitched_target = Some(current_frame);
                         }
                     } else {
+                        let my_seek_gen = seek_gen.load(Ordering::Acquire);
+                        let mut video_frame = current_frame;
                         if let Some(sess) = session.as_mut() {
-                            if let Some(pair) = sess.seek_to(current_frame as usize) {
+                            if let Some(pair) = sess
+                                .seek_to_interruptible(current_frame as usize, || {
+                                    seek_gen.load(Ordering::Relaxed) != my_seek_gen
+                                })
+                            {
+                                video_frame =
+                                    (pair.frame_index as u32).min(total_frames.saturating_sub(1));
                                 preview.set_decoded_frame(Some(pair));
                             }
                         }
-                        let (w, h, kind, rgba) = render_fast(
+                        current_video_frame = video_frame;
+                        let was_interrupted = seek_gen.load(Ordering::Relaxed) != my_seek_gen;
+                        let playhead_idx = if was_interrupted {
+                            current_frame
+                        } else {
+                            video_frame
+                        };
+                        let (w, h, kind) = render_fast_into(
                             &mut preview,
                             metadata.as_ref(),
                             opts,
-                            current_frame,
-                            &mut rgba_scratch,
+                            video_frame,
+                            &mut rgba_work,
                         );
                         publish_frame(
                             epoch,
@@ -1591,8 +1753,9 @@ fn run_worker_loop(
                             w,
                             h,
                             kind,
-                            rgba,
-                            current_frame,
+                            &mut rgba_work,
+                            video_frame,
+                            playhead_idx,
                             false,
                         );
                         last_tick = Instant::now();
@@ -1605,7 +1768,7 @@ fn run_worker_loop(
                     if !changed || current_path.is_none() {
                         continue;
                     }
-                    prefetched = None;
+                    prefetched_meta = None;
                     last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     if opts.inspect_mode == 4 {
                         stitched_stream = None;
@@ -1635,17 +1798,19 @@ fn run_worker_loop(
                                 });
                                 let mut sess = DecodeSession::new(path.clone(), swap_eyes);
                                 if let Some(pair) = sess.seek_to(current_frame as usize) {
+                                    current_video_frame = (pair.frame_index as u32)
+                                        .min(total_frames.saturating_sub(1));
                                     preview.set_decoded_frame(Some(pair));
                                 }
                                 session = Some(sess);
                             }
                         }
-                        let (w, h, kind, rgba) = render_fast(
+                        let (w, h, kind) = render_fast_into(
                             &mut preview,
                             metadata.as_ref(),
                             opts,
-                            current_frame,
-                            &mut rgba_scratch,
+                            current_video_frame,
+                            &mut rgba_work,
                         );
                         publish_frame(
                             epoch,
@@ -1658,7 +1823,8 @@ fn run_worker_loop(
                             w,
                             h,
                             kind,
-                            rgba,
+                            &mut rgba_work,
+                            current_video_frame,
                             current_frame,
                             false,
                         );
@@ -1675,7 +1841,7 @@ fn run_worker_loop(
                     || (is_playing && last_tick.elapsed() >= frame_period);
                 if want_frame {
                     match stream.frames.try_recv() {
-                        Ok(Ok(pixels)) => {
+                        Ok(Ok(mut pixels)) => {
                             let idx = stream.next_frame;
                             stream.next_frame += 1;
                             if stitched_target.is_some_and(|t| idx < t) {
@@ -1683,6 +1849,7 @@ fn run_worker_loop(
                             }
                             stitched_target = None;
                             current_frame = idx;
+                            current_video_frame = idx;
                             let dt = last_tick.elapsed().as_secs_f32().max(0.001);
                             last_tick = Instant::now();
                             state.lock().unwrap_or_else(|e| e.into_inner()).playback_fps = 1.0 / dt;
@@ -1697,7 +1864,8 @@ fn run_worker_loop(
                                 STITCHED_W as u32,
                                 STITCHED_H as u32,
                                 FrameSourceKind::Equirectangular,
-                                pixels,
+                                &mut pixels,
+                                idx,
                                 idx,
                                 false,
                             );
@@ -1745,20 +1913,20 @@ fn run_worker_loop(
         // 先利用等待窗口提前完成下一帧硬解与全景重映射（预渲染流水线），
         // 再在精确节拍 `next_frame_at`（亚毫秒级精度）上屏发布，彻底消除 18~30ms 渲染耗时抖动跨 VSync 边界引发的 50ms/16ms 抽顿。
         if is_playing && current_path.is_some() {
-            if prefetched.is_none() {
+            if prefetched_meta.is_none() {
                 if let Some(sess) = session.as_mut() {
                     let pair = sess.next_frame_pair().or_else(|| sess.next_frame_pair());
                     if let Some(pair) = pair {
-                        let idx = pair.frame_index as u32;
+                        let idx = (pair.frame_index as u32).min(total_frames.saturating_sub(1));
                         preview.set_decoded_frame(Some(pair));
-                        let (w, h, kind, rgba) = render_fast(
+                        let (w, h, kind) = render_fast_into(
                             &mut preview,
                             metadata.as_ref(),
                             opts,
                             idx,
-                            &mut rgba_scratch,
+                            &mut rgba_prefetch,
                         );
-                        prefetched = Some((w, h, kind, rgba, idx));
+                        prefetched_meta = Some((w, h, kind, idx));
                     }
                 }
             }
@@ -1787,8 +1955,9 @@ fn run_worker_loop(
                     next_frame_at + frame_period
                 };
 
-            if let Some((w, h, kind, rgba, idx)) = prefetched.take() {
+            if let Some((w, h, kind, idx)) = prefetched_meta.take() {
                 current_frame = idx;
+                current_video_frame = idx;
                 state.lock().unwrap_or_else(|e| e.into_inner()).playback_fps = 1.0 / dt;
                 publish_frame(
                     epoch,
@@ -1801,8 +1970,9 @@ fn run_worker_loop(
                     w,
                     h,
                     kind,
-                    rgba,
-                    current_frame,
+                    &mut rgba_prefetch,
+                    idx,
+                    idx,
                     false,
                 );
             }
@@ -1846,6 +2016,129 @@ mod tests {
         let err = WorkbenchEngine::probe_clip(Path::new("/nonexistent/missing.osv"), 160, 80)
             .expect_err("missing file should fail");
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local 8K30 OSV clip via PANO_BENCH_OSV"]
+    fn real_osv_seek_and_2560_render_benchmark() {
+        let Ok(osv_path) = std::env::var("PANO_BENCH_OSV") else {
+            return;
+        };
+        let path = Path::new(&osv_path);
+        if !path.exists() {
+            return;
+        }
+        let Ok(metadata) = read_video_metadata(path) else {
+            return;
+        };
+        let swap = studio1211_eye_roles_swapped(&metadata.product_schema);
+        let mut sess = DecodeSession::new(path.to_path_buf(), swap);
+
+        let t0 = Instant::now();
+        let Some(p0) = sess.seek_to(0) else {
+            panic!("failed to decode frame 0");
+        };
+        eprintln!(
+            "[bench] seek(0) got frame={} in {:.2} ms",
+            p0.frame_index,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!(p0.frame_index, 0);
+
+        for target in [1500usize, 3570, 450, 4200, 1505] {
+            let ts = Instant::now();
+            let Some(pair) = sess.seek_to(target) else {
+                panic!("seek({target}) returned None");
+            };
+            let ms = ts.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[bench] exact seek({target}) -> got frame={} in {ms:.2} ms",
+                pair.frame_index
+            );
+            assert_eq!(pair.frame_index, target);
+        }
+
+        // 模拟鼠标高速拖动（每帧立即中断，仅解目标前最近关键帧对）
+        let mut drag_total_ms = 0.0;
+        let drag_targets = [300usize, 900, 1800, 2700, 3600, 1200];
+        for &target in &drag_targets {
+            let ts = Instant::now();
+            let Some(pair) = sess.seek_to_interruptible(target, || true) else {
+                panic!("drag seek({target}) returned None");
+            };
+            let ms = ts.elapsed().as_secs_f64() * 1000.0;
+            drag_total_ms += ms;
+            eprintln!(
+                "[bench] drag_scrub({target}) -> keyframe={} in {ms:.2} ms",
+                pair.frame_index
+            );
+            assert!(pair.frame_index <= target);
+        }
+        eprintln!(
+            "[bench] drag_scrub mean = {:.2} ms ({:.1} seeks/s)",
+            drag_total_ms / drag_targets.len() as f64,
+            1000.0 / (drag_total_ms / drag_targets.len() as f64)
+        );
+
+        // 实测 2560×1280 全链路连续播放帧耗时（含双目硬解 + 1920×1920 降采样 + EIS + 寄存器 CPST + 2560×1280 重映射）
+        let mut pe = PreviewEngine::new(PREVIEW_WIDTH, PREVIEW_HEIGHT);
+        let mut rgba = Vec::with_capacity((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize);
+        let _ = sess.seek_to(1500);
+        // 预热首帧 remap 表与首帧 CPST
+        if let Some(warm) = sess.next_frame_pair() {
+            let idx = warm.frame_index;
+            pe.set_decoded_frame(Some(warm));
+            let _ = pe.render_preview_rgba_into(
+                Some(&metadata),
+                0.0,
+                PreviewMode::Equirectangular,
+                idx,
+                PreviewRenderOptions::default(),
+                &mut rgba,
+            );
+        }
+
+        let n_frames = 30usize;
+        let mut dec_ms = 0.0;
+        let mut prep_ms = 0.0;
+        let mut rend_ms = 0.0;
+        for _ in 0..n_frames {
+            let td = Instant::now();
+            let Some(pair) = sess.next_frame_pair() else {
+                break;
+            };
+            dec_ms += td.elapsed().as_secs_f64() * 1000.0;
+            let idx = pair.frame_index;
+
+            let tp = Instant::now();
+            pe.set_decoded_frame(Some(pair));
+            prep_ms += tp.elapsed().as_secs_f64() * 1000.0;
+
+            let tr = Instant::now();
+            let (w, h) = pe.render_preview_rgba_into(
+                Some(&metadata),
+                0.0,
+                PreviewMode::Equirectangular,
+                idx,
+                PreviewRenderOptions::default(),
+                &mut rgba,
+            );
+            rend_ms += tr.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!((w, h), (2560, 1280));
+        }
+        let total_mean = (dec_ms + prep_ms + rend_ms) / n_frames as f64;
+        eprintln!(
+            "[bench] 2560x1280 steady playback ({n_frames} frames): decode={:.2}ms + downsample={:.2}ms + stitch_cpst={:.2}ms = {:.2}ms/frame ({:.1} fps capacity)",
+            dec_ms / n_frames as f64,
+            prep_ms / n_frames as f64,
+            rend_ms / n_frames as f64,
+            total_mean,
+            1000.0 / total_mean
+        );
+        assert!(
+            total_mean < 30.0,
+            "expected <30ms per 2560x1280 frame, got {total_mean:.2}ms"
+        );
     }
 
     #[test]

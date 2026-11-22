@@ -577,6 +577,7 @@ impl core::fmt::Debug for Demuxer {
 
 impl Demuxer {
     /// Verify that all chosen tracks have monotonic presentation timestamps.
+    #[must_use]
     pub fn audio_pts_ordered(&self, indices: &[i32]) -> bool {
         let Some(file) = &self.timing_source else {
             return false;
@@ -742,6 +743,35 @@ impl Demuxer {
     #[must_use]
     pub fn info(&self) -> &DemuxInfo {
         &self.info
+    }
+
+    /// 按容器索引 O(1) 定位到指定 `stream_index` 目标时间戳 `timestamp_ticks` 处或其前的最近同步关键帧。
+    ///
+    /// # Errors
+    ///
+    /// `stream_index` 越界返回 [`ErrorCode::InvalidArgument`]；底层容器定位失败返回 [`ErrorCode::IoError`]。
+    pub fn seek_before_pts(&mut self, stream_index: i32, timestamp_ticks: i64) -> Result<()> {
+        if stream_index < 0 || stream_index as usize >= self.camera_slot_by_stream.len() {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                "seek stream_index 超出容器流范围",
+            ));
+        }
+        self.packet.unref();
+        // SAFETY: `self.format.ptr` 由本对象独占且处于已打开状态；`AVSEEK_FLAG_BACKWARD` 仅修改解复用读取游标。
+        let rc = unsafe {
+            ff::av_seek_frame(
+                self.format.ptr.as_ptr(),
+                stream_index,
+                timestamp_ticks,
+                ff::AVSEEK_FLAG_BACKWARD as c_int,
+            )
+        };
+        if rc < 0 {
+            return Err(ffmpeg_status("定位 OSV 关键帧", rc));
+        }
+        self.eof = false;
+        Ok(())
     }
 
     /// 读下一个 packet。成功且为 `None` 表示 EOF。

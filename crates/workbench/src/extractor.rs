@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pano_container_osv::{DemuxedPacket, Demuxer};
-use pano_contracts::P010Buffer;
+use pano_contracts::{ColorSpec, P010Buffer};
 use pano_core::{MediaTime, Result};
 
 use std::collections::VecDeque;
@@ -32,6 +32,8 @@ pub struct DecodedFramePair {
     pub master: Arc<P010Buffer>,
     /// 后眼 / Slave 相机帧
     pub slave: Arc<P010Buffer>,
+    /// 源码流色彩学描述（矩阵与量化范围）
+    pub color: ColorSpec,
     /// 帧呈现时间戳
     #[allow(dead_code)]
     pub presentation_time: MediaTime,
@@ -59,6 +61,7 @@ struct StampedFrame {
 pub struct DualEyeDecoder {
     master: HevcDecoder,
     slave: HevcDecoder,
+    color: ColorSpec,
     swap_eyes: bool,
     master_frames: VecDeque<StampedFrame>,
     slave_frames: VecDeque<StampedFrame>,
@@ -124,6 +127,7 @@ impl DualEyeDecoder {
         Some(Self {
             master,
             slave,
+            color: m_stream.color,
             swap_eyes,
             master_frames: VecDeque::new(),
             slave_frames: VecDeque::new(),
@@ -166,6 +170,15 @@ impl DualEyeDecoder {
 
     /// 喂入一路相机包并把已解出的帧按 PTS 插入对应队列。
     pub fn push(&mut self, cam_pkt: &CameraVideoPacket) {
+        self.push_internal(cam_pkt, true);
+    }
+
+    /// 喂入一路仅更新硬件 DPB 参考帧、不拷出 P010 主机内存的包（供 GOP 内精确追帧提速 5–8×）。
+    pub fn push_skip_output(&mut self, cam_pkt: &CameraVideoPacket) {
+        self.push_internal(cam_pkt, false);
+    }
+
+    fn push_internal(&mut self, cam_pkt: &CameraVideoPacket, emit_output: bool) {
         let is_master = match cam_pkt.camera {
             Camera::Camera00Master => !self.swap_eyes,
             Camera::Camera01Slave => self.swap_eyes,
@@ -184,21 +197,36 @@ impl DualEyeDecoder {
             )
         };
         #[cfg(target_vendor = "apple")]
-        let _ = dec.decode(
-            &cam_pkt.sample.data,
-            cam_pkt.sample.presentation_time,
-            cam_pkt.sample.decode_time,
-            cam_pkt.sample.duration,
-            done,
-        );
+        if emit_output {
+            let _ = dec.decode(
+                &cam_pkt.sample.data,
+                cam_pkt.sample.presentation_time,
+                cam_pkt.sample.decode_time,
+                cam_pkt.sample.duration,
+                done,
+            );
+        } else {
+            let _ = dec.decode_skip_output(
+                &cam_pkt.sample.data,
+                cam_pkt.sample.presentation_time,
+                cam_pkt.sample.decode_time,
+                cam_pkt.sample.duration,
+                done,
+            );
+        }
         #[cfg(not(target_vendor = "apple"))]
-        let _ = dec.decode(
-            &cam_pkt.sample.data,
-            cam_pkt.sample.presentation_time,
-            cam_pkt.sample.duration,
-            cam_pkt.sample.keyframe,
-            done,
-        );
+        {
+            let _ = dec.decode(
+                &cam_pkt.sample.data,
+                cam_pkt.sample.presentation_time,
+                cam_pkt.sample.duration,
+                cam_pkt.sample.keyframe,
+                done,
+            );
+            if !emit_output {
+                done.clear();
+            }
+        }
         Self::ingest_completed(done, queue);
     }
 
@@ -251,6 +279,13 @@ impl DualEyeDecoder {
         self.slave_done.clear();
     }
 
+    /// 复用已有硬件解码会话执行快速跳转重置（避免每次拖动销毁重建 VTDecompressionSession 的 ~18ms 开销）。
+    pub fn reset_for_seek(&mut self, next_pair_index: usize) {
+        self.flush_all();
+        self.clear_queues();
+        self.pair_count = next_pair_index;
+    }
+
     /// 取下一个 PTS 对齐的双目帧对（按时间顺序）；暂无配对时返回 `None`。
     ///
     /// 两路队首 PTS 相等才融合并计一帧；不等则丢弃滞后的一眼（宁可丢帧也不重影）。
@@ -266,6 +301,7 @@ impl DualEyeDecoder {
                 return Some(DecodedFramePair {
                     master: m.buffer,
                     slave: s.buffer,
+                    color: self.color,
                     presentation_time: m.pts,
                     frame_index: idx,
                 });

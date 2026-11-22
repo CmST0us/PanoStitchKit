@@ -59,6 +59,22 @@ impl HevcDecoder {
         Err(unavailable())
     }
 
+    /// 提交仅用于更新硬件 DPB 参考帧、无需拷出图像平面的样本（供快速精确 Seek 跳帧使用）。
+    ///
+    /// # Errors
+    ///
+    /// 总是返回 [`ErrorCode::Unsupported`]。
+    pub fn decode_skip_output(
+        &mut self,
+        _access_unit: &[u8],
+        _presentation_time: MediaTime,
+        _decode_time: MediaTime,
+        _duration: MediaTime,
+        _completed: &mut Vec<DecodedFrame>,
+    ) -> Status {
+        Err(unavailable())
+    }
+
     /// 取走已经解完的帧。
     ///
     /// # Errors

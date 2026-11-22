@@ -20,10 +20,11 @@ namespace {
 constexpr float kDegToRad = 3.14159265359f / 180.0f;
 
 struct alignas(16) PanoUniformBlock {
-    float cam[4];   // yaw_rad, pitch_rad, roll_rad, fov_rad
-    float view[4];  // aspect, mode, ab_split, flip_y
-    float color[4]; // exposure, contrast, saturation, temp_shift
-    float flags[4]; // dlog_lut, show_roi, source_kind, horizon_lock
+    float cam[4];     // yaw_rad, pitch_rad, roll_rad, fov_rad
+    float view[4];    // aspect, mode, ab_split, flip_y
+    float color[4];   // exposure, contrast, saturation, temp_shift
+    float flags[4];   // dlog_lut, show_roi, source_kind, has_frame
+    float texSize[4]; // tex_w, tex_h, 1/tex_w, 1/tex_h
 };
 
 QShader loadShader(const QString &path) {
@@ -101,13 +102,18 @@ public:
             m_hasFrame = false;
         }
 
-        // 移动跟随模式下：
+        // 移动跟随模式 & 关键帧运镜模式统一走 60Hz/120Hz VSync 锁相单调亚帧插值：
         // - 暂停/拖动时严格锁定「即将上屏的真实整数帧号」；
-        // - 播放时基于硬件 VSync 周期均值 + Rust 高精度帧发布时戳驱动 60Hz/120Hz 锁相单调亚帧插值，
-        //   彻底消除 CPU 拷帧耗时差引起的奇偶拍微幅差，实现显示器满帧率等速丝滑转向。
+        // - 播放时基于硬件 VSync 周期均值 + Rust 高精度帧发布时戳驱动亚帧平滑演进，
+        //   让 30fps 视频之上的相机摇摄、俯仰、旋转与缩放达到满显示器刷新率丝滑过渡。
         double yawDeg = item->yaw();
         double pitchDeg = item->pitch();
-        if (m_engine && ctrl && ctrl->reframeTrackMode() == 1 && ctrl->hasImuTrack() && m_hasFrame) {
+        double rollDeg = item->roll();
+        double fovDeg = item->fov();
+        const bool imuFollowActive =
+            ctrl && ctrl->reframeTrackMode() == 1 && ctrl->hasImuTrack();
+        const bool keyframeAnimActive = ctrl && ctrl->hasAnimatedKeyframes();
+        if (m_engine && m_hasFrame && (imuFollowActive || keyframeAnimActive)) {
             const uint32_t activeFrameIndex =
                 m_hasPendingUpload ? m_pendingFrameIndex : m_uploadedFrameIndex;
             double evalFramePos = static_cast<double>(activeFrameIndex);
@@ -115,7 +121,6 @@ public:
                 const double fps = snap.content_fps > 1.0f
                                        ? static_cast<double>(snap.content_fps)
                                        : 29.97003;
-                // 扣除 synchronize 入口后可能发生的 CPU 拷帧耗时，对齐真实 VSync 采样时刻
                 const double copyElapsedSec =
                     std::max(0.0, (m_syncClock.nsecsElapsed() - syncEnterNs) * 1e-9);
                 const double rawAgeSec =
@@ -160,18 +165,22 @@ public:
                 m_smoothFramePos = evalFramePos;
             }
 
-            float baseYaw = 0.0f;
-            float basePitch = 0.0f;
-            if (pano_wb_eval_imu_track_subframe(
-                    m_engine,
-                    evalFramePos,
-                    static_cast<float>(ctrl->imuSmoothness()),
-                    ctrl->imuFollowPitch() ? 1 : 0,
-                    ctrl->imuReverse() ? 1 : 0,
-                    &baseYaw,
-                    &basePitch)) {
-                yawDeg = static_cast<double>(baseYaw) + ctrl->imuOffsetYaw();
-                pitchDeg = static_cast<double>(basePitch) + ctrl->imuOffsetPitch();
+            if (imuFollowActive) {
+                float baseYaw = 0.0f;
+                float basePitch = 0.0f;
+                if (pano_wb_eval_imu_track_subframe(
+                        m_engine,
+                        evalFramePos,
+                        static_cast<float>(ctrl->imuSmoothness()),
+                        ctrl->imuFollowPitch() ? 1 : 0,
+                        ctrl->imuReverse() ? 1 : 0,
+                        &baseYaw,
+                        &basePitch)) {
+                    yawDeg = static_cast<double>(baseYaw) + ctrl->imuOffsetYaw();
+                    pitchDeg = static_cast<double>(basePitch) + ctrl->imuOffsetPitch();
+                }
+            } else if (keyframeAnimActive && snap.is_playing != 0 && snap.is_loading == 0) {
+                ctrl->evalKeyframesAtFramePos(evalFramePos, yawDeg, pitchDeg, rollDeg, fovDeg);
             }
         } else {
             m_wasSmoothPlaying = false;
@@ -180,8 +189,8 @@ public:
 
         m_yawRad = static_cast<float>(yawDeg) * kDegToRad;
         m_pitchRad = static_cast<float>(pitchDeg) * kDegToRad;
-        m_rollRad = static_cast<float>(item->roll()) * kDegToRad;
-        m_fovRad = static_cast<float>(item->fov()) * kDegToRad;
+        m_rollRad = static_cast<float>(rollDeg) * kDegToRad;
+        m_fovRad = static_cast<float>(fovDeg) * kDegToRad;
         m_mode = static_cast<float>(item->renderMode());
         m_abSplit = item->abCompare() ? static_cast<float>(item->abSplit()) : -1.0f;
         m_dlogLut = item->dlogLut() ? 1.0f : 0.0f;
@@ -221,6 +230,8 @@ public:
                                  ? static_cast<float>(outSize.width()) / static_cast<float>(outSize.height())
                                  : 16.0f / 9.0f;
 
+        const float tw = static_cast<float>(std::max<uint32_t>(1, m_texW));
+        const float th = static_cast<float>(std::max<uint32_t>(1, m_texH));
         PanoUniformBlock ub{};
         ub.cam[0] = m_yawRad;
         ub.cam[1] = m_pitchRad;
@@ -238,6 +249,10 @@ public:
         ub.flags[1] = m_showRoi;
         ub.flags[2] = m_sourceKind;
         ub.flags[3] = m_hasFrame ? 1.0f : 0.0f;
+        ub.texSize[0] = tw;
+        ub.texSize[1] = th;
+        ub.texSize[2] = 1.0f / tw;
+        ub.texSize[3] = 1.0f / th;
 
         u->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(PanoUniformBlock), &ub);
 
@@ -366,8 +381,8 @@ void PanoViewportItem::bindWindow(QQuickWindow *win) {
 void PanoViewportItem::onFrameSwapped() {
     if (!isVisible() || !m_controller) return;
     if (m_controller->isPlaying() &&
-        m_controller->reframeTrackMode() == 1 &&
-        m_controller->hasImuTrack()) {
+        ((m_controller->reframeTrackMode() == 1 && m_controller->hasImuTrack()) ||
+         m_controller->hasAnimatedKeyframes())) {
         if (m_renderMode <= 2 || m_renderMode == 6) {
             update();
         }
@@ -380,6 +395,10 @@ void PanoViewportItem::setController(PanoController *c) {
         QObject::disconnect(m_trackConn);
         m_trackConn = {};
     }
+    if (m_kfConn) {
+        QObject::disconnect(m_kfConn);
+        m_kfConn = {};
+    }
     if (m_playConn) {
         QObject::disconnect(m_playConn);
         m_playConn = {};
@@ -388,6 +407,8 @@ void PanoViewportItem::setController(PanoController *c) {
     if (m_controller) {
         m_trackConn = QObject::connect(
             m_controller, &PanoController::reframeTrackChanged, this, &QQuickItem::update);
+        m_kfConn = QObject::connect(
+            m_controller, &PanoController::keyframesChanged, this, &QQuickItem::update);
         m_playConn = QObject::connect(
             m_controller, &PanoController::playbackStateChanged, this, &QQuickItem::update);
     }

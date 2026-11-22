@@ -67,7 +67,7 @@ fn generate() -> Result<(), String> {
         .default_enum_style(bindgen::EnumVariation::Consts)
         .prepend_enum_name(false)
         // 解复用。
-        .allowlist_function("avformat_open_input|avformat_close_input|av_read_frame")
+        .allowlist_function("avformat_open_input|avformat_close_input|av_read_frame|av_seek_frame")
         // 封装。
         .allowlist_function("avformat_alloc_output_context2|avformat_free_context")
         .allowlist_function("avformat_new_stream|avformat_write_header|av_write_trailer")
@@ -87,7 +87,7 @@ fn generate() -> Result<(), String> {
         .allowlist_var("AV_PKT_FLAG_KEY|AV_PKT_FLAG_CORRUPT|AV_PKT_FLAG_DISCARD")
         .allowlist_var("AV_PROFILE_HEVC_MAIN|AV_PROFILE_HEVC_MAIN_10|AV_PROFILE_AAC_LOW")
         .allowlist_var("LIBAVFORMAT_VERSION_MAJOR|LIBAVCODEC_VERSION_MAJOR|LIBAVUTIL_VERSION_MAJOR")
-        .allowlist_var("AVSEEK_SIZE|AVSEEK_FORCE|AVFMT_FLAG_CUSTOM_IO")
+        .allowlist_var("AVSEEK_SIZE|AVSEEK_FORCE|AVSEEK_FLAG_BACKWARD|AVFMT_FLAG_CUSTOM_IO")
         .allowlist_var("PANO_AVERROR_EOF|PANO_AV_NOPTS_VALUE")
         .generate()
         .map_err(|error| format!("bindgen 无法解析 wrapper.h：{error}"))?;

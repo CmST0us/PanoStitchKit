@@ -202,7 +202,7 @@ impl DecoderShared {
 /// 只由 `VideoToolbox` 调用；`refcon` 是创建会话时传入的 `Arc<DecoderShared>` 指针。
 unsafe extern "C" fn output_callback(
     refcon: *mut c_void,
-    _source: *mut c_void,
+    source: *mut c_void,
     status: sys::OSStatus,
     flags: sys::VTDecodeInfoFlags,
     buffer: sys::CVImageBufferRef,
@@ -212,6 +212,11 @@ unsafe extern "C" fn output_callback(
     // SAFETY: `refcon` 是 `Arc::as_ptr` 给出的指针；那份 `Arc` 由 `DecompressionSession`
     // 持有到会话 `Invalidate` 之后，而 `VideoToolbox` 保证失效之后不再回调。
     let shared = unsafe { &*refcon.cast_const().cast::<DecoderShared>() };
+    // `source` 非空标记 `decode_skip_output`（`kVTDecodeFrame_DoNotOutputFrame`）：
+    // 硬件已完成参考帧 DPB 更新，无需锁定 IOSurface 或分配 44MB 主机 P010 缓冲。
+    if !source.is_null() && status == NO_ERR {
+        return;
+    }
     Timeline::event(
         "vt.decode.callback",
         from_cm_time(pts, clocks::PRESENTATION),
@@ -434,6 +439,48 @@ impl HevcDecoder {
         duration: MediaTime,
         completed: &mut Vec<DecodedFrame>,
     ) -> Status {
+        self.decode_internal(
+            access_unit,
+            presentation_time,
+            decode_time,
+            duration,
+            true,
+            completed,
+        )
+    }
+
+    /// 提交仅用于更新硬件 DPB 参考帧、无需拷出 `CVPixelBuffer` / `P010Buffer` 的样本（供 GOP 内精确 Seek 跳帧使用）。
+    ///
+    /// # Errors
+    ///
+    /// 解码器已结束、PTS 无效、access unit 边界非法、`VideoToolbox` 拒绝样本，或之前的回调失败时返回错误。
+    pub fn decode_skip_output(
+        &mut self,
+        access_unit: &[u8],
+        presentation_time: MediaTime,
+        decode_time: MediaTime,
+        duration: MediaTime,
+        completed: &mut Vec<DecodedFrame>,
+    ) -> Status {
+        self.decode_internal(
+            access_unit,
+            presentation_time,
+            decode_time,
+            duration,
+            false,
+            completed,
+        )
+    }
+
+    fn decode_internal(
+        &mut self,
+        access_unit: &[u8],
+        presentation_time: MediaTime,
+        decode_time: MediaTime,
+        duration: MediaTime,
+        emit_output: bool,
+        completed: &mut Vec<DecodedFrame>,
+    ) -> Status {
         if self.finished {
             return Err(Error::new(
                 domain::PLATFORM,
@@ -524,6 +571,18 @@ impl HevcDecoder {
             ));
         };
 
+        let decode_flags = if emit_output {
+            sys::kVTDecodeFrame_EnableAsynchronousDecompression
+        } else {
+            sys::kVTDecodeFrame_EnableAsynchronousDecompression
+                | sys::kVTDecodeFrame_DoNotOutputFrame
+        };
+        let source_refcon = if emit_output {
+            ptr::null_mut()
+        } else {
+            ptr::without_provenance_mut(1)
+        };
+
         let mut flags: sys::VTDecodeInfoFlags = 0;
         let mut submitted = TimelineScope::new(
             "vt.decode.call",
@@ -535,8 +594,8 @@ impl HevcDecoder {
             sys::VTDecompressionSessionDecodeFrame(
                 self.session.raw,
                 sample_buffer.get(),
-                sys::kVTDecodeFrame_EnableAsynchronousDecompression,
-                ptr::null_mut(),
+                decode_flags,
+                source_refcon,
                 &raw mut flags,
             )
         };
@@ -548,7 +607,7 @@ impl HevcDecoder {
                 ErrorCode::IoError,
             ));
         }
-        if flags & sys::kVTDecodeInfo_FrameDropped != 0 {
+        if emit_output && (flags & sys::kVTDecodeInfo_FrameDropped != 0) {
             return Err(Error::new(
                 domain::PLATFORM,
                 ErrorCode::IoError,

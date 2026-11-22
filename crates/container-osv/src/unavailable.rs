@@ -34,6 +34,7 @@ pub struct Demuxer {
 
 impl Demuxer {
     /// A disabled demuxer cannot verify track order.
+    #[must_use]
     pub fn audio_pts_ordered(&self, _indices: &[i32]) -> bool {
         false
     }
@@ -53,6 +54,15 @@ impl Demuxer {
     /// 容器描述。
     #[must_use]
     pub fn info(&self) -> &DemuxInfo {
+        match self.never {}
+    }
+
+    /// 按容器索引定位到目标时间戳前的最近同步关键帧。
+    ///
+    /// # Errors
+    ///
+    /// 本构建总是返回 [`ErrorCode::Unsupported`]。
+    pub fn seek_before_pts(&mut self, _stream_index: i32, _timestamp_ticks: i64) -> Result<()> {
         match self.never {}
     }
 

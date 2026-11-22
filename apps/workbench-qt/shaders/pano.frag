@@ -4,10 +4,11 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragColor;
 
 layout(std140, binding = 0) uniform PanoUniforms {
-    vec4 u_cam;    // x: yaw_rad, y: pitch_rad, z: roll_rad, w: fov_rad
-    vec4 u_view;   // x: aspect, y: mode (0=persp,1=equidist,2=stereo,3=equirect,4=seam,5=fisheye,6=minimap), z: ab_split (<0 off), w: flip_y
-    vec4 u_color;  // x: exposure (-2..2), y: contrast (-0.5..0.5), z: saturation (-0.5..0.5), w: temp (-1..1)
-    vec4 u_flags;  // x: dlog_lut (0/1), y: show_roi (0/1), z: source_kind (0=eq,1=seam,2=fisheye), w: has_frame (0/1)
+    vec4 u_cam;     // x: yaw_rad, y: pitch_rad, z: roll_rad, w: fov_rad
+    vec4 u_view;    // x: aspect, y: mode (0=persp,1=equidist,2=stereo,3=equirect,4=seam,5=fisheye,6=minimap), z: ab_split (<0 off), w: flip_y
+    vec4 u_color;   // x: exposure (-2..2), y: contrast (-0.5..0.5), z: saturation (-0.5..0.5), w: temp (-1..1)
+    vec4 u_flags;   // x: dlog_lut (0/1), y: show_roi (0/1), z: source_kind (0=eq,1=seam,2=fisheye), w: has_frame (0/1)
+    vec4 u_texSize; // x: tex_w, y: tex_h, z: 1.0/tex_w, w: 1.0/tex_h
 };
 
 layout(binding = 1) uniform sampler2D u_tex;
@@ -15,29 +16,82 @@ layout(binding = 1) uniform sampler2D u_tex;
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 
+// 5-tap Jimenez hardware-bilinear Catmull-Rom bicubic filter:
+// leverages QRhiSampler::Linear + Repeat (U) / ClampToEdge (V) to achieve crisp negative-lobe
+// bicubic sharpness across zoomed rectilinear views with zero 360° wrap seam artifacts.
 vec3 sampleEquirect(float lon, float lat) {
     float u = fract(lon / TWO_PI + 0.5);
-    float v = clamp(0.5 - lat / PI, 0.001, 0.999);
-    return texture(u_tex, vec2(u, v)).rgb;
+    float v = clamp(0.5 - lat / PI, 0.0005, 0.9995);
+
+    vec2 texSize = u_texSize.xy;
+    if (texSize.x < 8.0 || texSize.y < 8.0) {
+        return texture(u_tex, vec2(u, v)).rgb;
+    }
+    vec2 invTexSize = u_texSize.zw;
+    vec2 samplePos = vec2(u, v) * texSize;
+    vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - texPos1;
+
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / w12;
+
+    vec2 texPos0 = (texPos1 - 1.0) * invTexSize;
+    vec2 texPos3 = (texPos1 + 2.0) * invTexSize;
+    vec2 texPos12 = (texPos1 + offset12) * invTexSize;
+
+    float k0 = w12.x * w0.y;
+    float k1 = w0.x  * w12.y;
+    float k2 = w12.x * w12.y;
+    float k3 = w3.x  * w12.y;
+    float k4 = w12.x * w3.y;
+    float norm = 1.0 / (k0 + k1 + k2 + k3 + k4);
+
+    vec3 col = (texture(u_tex, vec2(texPos12.x, texPos0.y)).rgb * k0
+              + texture(u_tex, vec2(texPos0.x,  texPos12.y)).rgb * k1
+              + texture(u_tex, vec2(texPos12.x, texPos12.y)).rgb * k2
+              + texture(u_tex, vec2(texPos3.x,  texPos12.y)).rgb * k3
+              + texture(u_tex, vec2(texPos12.x, texPos3.y)).rgb * k4) * norm;
+    return clamp(col, 0.0, 1.0);
 }
 
 vec3 applyGrade(vec3 c, bool isRawSide) {
+    c = clamp(c, 0.0, 1.0);
     if (isRawSide) {
-        return clamp(c, 0.0, 1.0);
+        return c;
     }
     if (u_flags.x > 0.5) {
-        // Subtle D-Log M -> Rec.709 S-curve + saturation lift for preview
-        c = pow(clamp(c, 0.0, 1.0), vec3(0.92));
-        c = clamp((c - 0.5) * 1.12 + 0.5, 0.0, 1.0);
-        float l0 = dot(c, vec3(0.299, 0.587, 0.114));
-        c = mix(vec3(l0), c, 1.14);
+        // Filmic DJI D-Log M -> Rec.709 log-pedestal toe + smooth shoulder & chroma restoration
+        vec3 x = clamp((c - 0.065) / 0.935, 0.0, 1.0);
+        vec3 toe = x * x * (3.0 - 2.0 * x);
+        c = mix(x, toe, 0.42);
+        c = pow(c, vec3(0.90));
+        float l0 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3(l0), c, 1.22), 0.0, 1.0);
     }
-    c *= exp2(u_color.x * 0.65);
-    c = (c - 0.5) * (1.0 + u_color.y) + 0.5;
-    float luma = dot(c, vec3(0.299, 0.587, 0.114));
+    if (abs(u_color.x) > 1e-4) {
+        vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2)) * exp2(u_color.x);
+        if (u_color.x > 0.0) {
+            // Smooth highlight shoulder roll-off to preserve sky/cloud gradations
+            vec3 over = max(lin - vec3(0.75), vec3(0.0));
+            lin = min(lin, vec3(0.75)) + over / (1.0 + over * 0.85);
+        }
+        c = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
+    if (abs(u_color.y) > 1e-4) {
+        c = (c - 0.5) * (1.0 + u_color.y) + 0.5;
+    }
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
     c = mix(vec3(luma), c, 1.0 + u_color.z);
-    c.r += u_color.w * 0.06;
-    c.b -= u_color.w * 0.06;
+    if (abs(u_color.w) > 1e-4) {
+        c.r += u_color.w * 0.065;
+        c.g += u_color.w * 0.012;
+        c.b -= u_color.w * 0.065;
+    }
     return clamp(c, 0.0, 1.0);
 }
 

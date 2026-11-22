@@ -1794,12 +1794,63 @@ void PanoController::refreshImuFollowCurve() {
     }
 }
 
+bool PanoController::evalKeyframesAtFramePos(
+    double framePos, double &outYaw, double &outPitch, double &outRoll, double &outFov) const {
+    if (m_keyframes.size() < 2 || m_totalFrames <= 1) {
+        return false;
+    }
+    const double pos = std::clamp(
+        framePos / static_cast<double>(std::max<uint32_t>(1, m_totalFrames - 1)), 0.0, 1.0);
+    const KeyframeData *a = &m_keyframes.first();
+    const KeyframeData *b = &m_keyframes.last();
+    if (pos <= a->pos) {
+        b = a;
+    } else if (pos >= b->pos) {
+        a = b;
+    } else {
+        for (int i = 0; i < m_keyframes.size() - 1; ++i) {
+            if (pos >= m_keyframes[i].pos && pos <= m_keyframes[i + 1].pos) {
+                a = &m_keyframes[i];
+                b = &m_keyframes[i + 1];
+                break;
+            }
+        }
+    }
+    double t = (b->pos > a->pos + 1e-6) ? (pos - a->pos) / (b->pos - a->pos) : 0.0;
+    t = std::clamp(t, 0.0, 1.0);
+    if (a->easing == 0) {
+        t = 0.5 * (1.0 - std::cos(3.14159265359 * t)); // Matches ReframeInterpolation::Smooth
+    } else if (a->easing == 2) {
+        t = 1.0 - std::pow(1.0 - t, 3.0);
+    }
+
+    const double dy = shortestDeltaDeg(a->yaw, b->yaw);
+    const double dp = shortestDeltaDeg(a->pitch, b->pitch);
+    const double dr = shortestDeltaDeg(a->roll, b->roll);
+
+    outYaw = wrapAngle180(a->yaw + dy * t);
+    outPitch = wrapAngle180(a->pitch + dp * t);
+    outRoll = wrapAngle180(a->roll + dr * t);
+    outFov = a->fov + (b->fov - a->fov) * t;
+    return true;
+}
+
 void PanoController::interpolateAtPlayhead() {
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         applyImuTrackAtPlayhead();
         return;
     }
     if (m_keyframes.size() < 2) return;
+    const double framePos = m_playheadPos * static_cast<double>(std::max<uint32_t>(1, m_totalFrames - 1));
+    double nextYaw = m_yaw, nextPitch = m_pitch, nextRoll = m_roll, nextFov = m_fov;
+    if (!evalKeyframesAtFramePos(framePos, nextYaw, nextPitch, nextRoll, nextFov)) {
+        return;
+    }
+    m_yaw = nextYaw;
+    m_pitch = nextPitch;
+    m_roll = nextRoll;
+    m_fov = nextFov;
+
     const KeyframeData *a = &m_keyframes.first();
     const KeyframeData *b = &m_keyframes.last();
     if (m_playheadPos <= a->pos) {
@@ -1815,22 +1866,9 @@ void PanoController::interpolateAtPlayhead() {
             }
         }
     }
-    double t = (b->pos > a->pos + 1e-6) ? (m_playheadPos - a->pos) / (b->pos - a->pos) : 0.0;
-    t = std::clamp(t, 0.0, 1.0);
-    if (a->easing == 0) {
-        t = 0.5 * (1.0 - std::cos(3.14159265359 * t)); // Matches ReframeInterpolation::Smooth
-    } else if (a->easing == 2) {
-        t = 1.0 - std::pow(1.0 - t, 3.0);
-    }
-
-    const double dy = shortestDeltaDeg(a->yaw, b->yaw);
-    const double dp = shortestDeltaDeg(a->pitch, b->pitch);
-    const double dr = shortestDeltaDeg(a->roll, b->roll);
-
-    m_yaw = wrapAngle180(a->yaw + dy * t);
-    m_pitch = wrapAngle180(a->pitch + dp * t);
-    m_roll = wrapAngle180(a->roll + dr * t);
-    m_fov = a->fov + (b->fov - a->fov) * t;
+    const double t = (b->pos > a->pos + 1e-6)
+                         ? std::clamp((m_playheadPos - a->pos) / (b->pos - a->pos), 0.0, 1.0)
+                         : 0.0;
     const int nextPreset = (t < 0.5) ? a->projectionPreset : b->projectionPreset;
     const bool presetChanged = (nextPreset != m_projectionPreset);
     m_projectionPreset = nextPreset;
