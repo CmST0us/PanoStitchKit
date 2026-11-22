@@ -31,7 +31,8 @@ PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust �
 | `pano_recipe_highprecision` | `pano-recipe-highprecision` | `crates/recipe-highprecision` |
 | `pano_assembly` | `pano-assembly` | `crates/assembly` |
 | `apps/cli` | `pano-cli`（二进制 `pano-export`、`pano-inspect`） | `crates/cli` |
-| 工作台 GUI | `pano-workbench`（基于 Slint 的单素材精细化全景拼接工作台） | `crates/workbench` |
+| 工作台核心库 / FFI | `pano-workbench`（静态库 + C ABI，驱动 Qt 6 工作台） | `crates/workbench` |
+| 工作台 GUI | `pano-workbench-qt`（基于 Qt 6 QML + QRhi 的 16:9 全景视频编辑器） | `apps/workbench-qt` |
 | 原生库绑定 | `pano-sys-*` | `crates/sys-*` |
 
 C++ 中按平台分开的 `_gles`、`_metal` target 合并为同一 crate 的 cargo feature（`gles`、`metal`）。
@@ -92,11 +93,13 @@ C++ 中按平台分开的 `_gles`、`_metal` target 合并为同一 crate 的 ca
 ## 5. 构建
 
 ```sh
-# 编译并构建整个工作区
+# 编译并构建整个 Rust 工作区（含 libpano_workbench.a 静态库）
 cargo build --release
 
-# 运行 Slint 全景素材拼接工作台
-cargo run --release -p pano-workbench
+# 构建并运行 Qt 6 QML 全景视频工作台
+cmake -S apps/workbench-qt -B apps/workbench-qt/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build apps/workbench-qt/build
+./apps/workbench-qt/build/bin/pano-workbench-qt
 
 # 代码静态分析与格式检查
 cargo clippy --all-targets

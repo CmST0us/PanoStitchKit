@@ -46,12 +46,16 @@ NVIDIA 的三个用户态库（`libcuda.so.1`、`libnvcuvid.so.1`、`libnvidia-e
 提供在 `third_party/nvidia/include`（FFmpeg nv-codec-headers，MIT）。bindgen 需要
 libclang；发行版的 `libclang-dev` 即可。
 
-工作台 GUI（`pano-workbench`）额外需要 fontconfig / freetype 的开发文件
-（`libfontconfig-dev`、`libfreetype-dev`，Slint 文本渲染经 fontique 链接它们）：
+工作台 GUI（`apps/workbench-qt`）基于 Qt 6 QML + QRhi 构建，静态链接 `crates/workbench` 产出的 `libpano_workbench.a`：
 
 ```sh
-sudo apt-get install --no-install-recommends libfontconfig-dev libfreetype-dev
-cargo run --release -p pano-workbench
+# 1. 构建 Rust 核心与导出工具
+cargo build --release -p pano-cli -p pano-workbench
+
+# 2. 构建并运行 Qt 6 QML 工作台（macOS 需安装 qtbase/qtdeclarative/qtshadertools；Linux 需 Qt 6 Quick + ShaderTools）
+cmake -S apps/workbench-qt -B apps/workbench-qt/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build apps/workbench-qt/build
+./apps/workbench-qt/build/bin/pano-workbench-qt
 ```
 
 GUI 的导出按钮在探测到 NVENC 时走 `pano-export --ai-flow --seam-width 960` 硬件路径
@@ -61,7 +65,8 @@ GUI 的导出按钮在探测到 NVENC 时走 `pano-export --ai-flow --seam-width
 
 ```sh
 RUSTFLAGS='-C target-cpu=native' cargo build --release -p pano-cli -p pano-workbench
-./target/release/pano-workbench
+cmake --build apps/workbench-qt/build
+./apps/workbench-qt/build/bin/pano-workbench-qt
 ```
 
 该产物面向构建机器的 CPU；分发到其他 CPU 时使用普通 release 构建。

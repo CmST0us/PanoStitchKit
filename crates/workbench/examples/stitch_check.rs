@@ -23,10 +23,7 @@ mod preview;
 
 use pano_camera_dji::read_video_metadata;
 
-fn write_png(
-    path: &str,
-    buffer: &slint::SharedPixelBuffer<slint::Rgb8Pixel>,
-) -> Result<(), Box<dyn Error>> {
+fn write_png(path: &str, buffer: &preview::RgbImage) -> Result<(), Box<dyn Error>> {
     let width = buffer.width();
     let height = buffer.height();
     let file = BufWriter::new(File::create(path)?);

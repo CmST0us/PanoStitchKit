@@ -6,11 +6,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-default-run = "pano-workbench"
 
-[[bin]]
-name = "pano-workbench"
-path = "src/main.rs"
+[lib]
+name = "pano_workbench"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 pano-core = { path = "../core" }
@@ -30,17 +30,9 @@ pano-provider-metal = { path = "../provider-metal" }
 pano-provider-apple-video = { path = "../provider-apple-video" }
 pano-provider-nvidia = { path = "../provider-nvidia" }
 pano-container-hevc = { path = "../container-hevc" }
-
-slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "renderer-femtovg", "backend-winit"] }
-rfd = "0.18.0"
 rayon = "1.10"
 
-[build-dependencies]
-slint-build = "1.18.1"
-
-# 仅供 examples/snapshot.rs 离屏渲染界面截图使用，不进入发布二进制。
 [dev-dependencies]
-slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-systemfonts", "software-renderer-path"] }
 png = "0.18"
 
 [lints]

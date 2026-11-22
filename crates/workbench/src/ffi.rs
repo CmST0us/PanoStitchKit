@@ -1,0 +1,859 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! 供 Qt 6 C++ 壳层静态链接的零开销 C ABI 接口。
+//!
+//! 所有结构体均采用 `#[repr(C)]` POD 布局，与 `apps/workbench-qt/src/pano_ffi.h` 逐字段一致。
+
+use std::ffi::{CStr, c_char, c_void};
+use std::path::Path;
+
+use crate::engine::{HISTOGRAM_BINS, IMU_CURVE_SAMPLES, StitchOptions, WorkbenchEngine};
+use crate::export_task::{ExportTaskConfig, resolve_resource_directory};
+
+/// 唤醒回调类型。
+pub type PanoNotifyFn = Option<extern "C" fn(*mut c_void)>;
+
+/// 播放与帧代次快照（C ABI）。
+#[repr(C)]
+pub struct PanoPlaybackSnapshot {
+    pub frame_generation: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub source_kind: u32,
+    pub frame_index: u32,
+    pub total_frames: u32,
+    pub content_fps: f32,
+    pub playback_fps: f32,
+    pub is_playing: u8,
+    pub is_loading: u8,
+    pub has_real_source: u8,
+    pub gpu_backend: u8,
+}
+
+/// 素材元信息与 IMU 曲线摘要（C ABI）。
+#[repr(C)]
+pub struct PanoMetadataC {
+    pub product_name: [c_char; 128],
+    pub dimensions: [c_char; 64],
+    pub color_space: [c_char; 64],
+    pub bit_depth: [c_char; 64],
+    pub total_frames: u32,
+    pub fps: f32,
+    pub duration_secs: f64,
+    pub imu_samples: u32,
+    pub has_calibration: u8,
+    pub has_imu_track: u8,
+    pub default_yaw_deg: f32,
+    pub default_pitch_deg: f32,
+    pub imu_curve: [f32; IMU_CURVE_SAMPLES],
+    pub error_message: [c_char; 256],
+}
+
+/// IMU 移动跟随轨迹化简后的关键帧（C ABI）。
+#[repr(C)]
+pub struct PanoImuKeyframeC {
+    pub frame: u32,
+    pub pos: f64,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+}
+
+/// 拼接与检视选项（C ABI）。
+#[repr(C)]
+pub struct PanoStitchOptionsC {
+    /// 0 = 传统光流, 1 = AI 光流, 2 = 高精度。
+    pub stitch_mode: i32,
+    pub stabilize: u8,
+    pub horizon_correct: u8,
+    pub achromatization: u8,
+    /// 0 = 实时, 1 = 接缝, 2 = 双鱼眼, 3 = 视锥, 4 = 成片。
+    pub inspect_mode: i32,
+}
+
+/// 导出任务请求（C ABI）。
+#[repr(C)]
+pub struct PanoExportRequestC {
+    pub input_path: *const c_char,
+    pub output_path: *const c_char,
+    pub resource_root: *const c_char,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub bitrate_bps: u32,
+    pub max_frames: u32,
+    pub high_precision: u8,
+    pub ai_flow: u8,
+    pub stabilize: u8,
+    pub horizon_correct: u8,
+    pub achromatization: u8,
+    pub overwrite: u8,
+    pub reframe: u8,
+    pub reframe_yaw_deg: f32,
+    pub reframe_pitch_deg: f32,
+    pub reframe_roll_deg: f32,
+    pub reframe_fov_deg: f32,
+    pub reframe_projection: u32,
+    pub reframe_keyframes: *const c_char,
+    pub no_gop_skip: u8,
+    pub encoder_policy: *const c_char,
+}
+
+/// 导出进度状态（C ABI）。
+#[repr(C)]
+pub struct PanoExportStateC {
+    pub is_exporting: u8,
+    pub is_finished: u8,
+    pub has_error: u8,
+    pub progress_ratio: f32,
+    pub current_frame: u32,
+    pub total_frames: u32,
+    pub fps: f32,
+    pub status: [c_char; 256],
+    pub detail: [c_char; 256],
+}
+
+fn write_c_buf<const N: usize>(dst: &mut [c_char; N], text: &str) {
+    dst.fill(0);
+    let bytes = text.as_bytes();
+    let count = bytes.len().min(N.saturating_sub(1));
+    for (i, &b) in bytes[..count].iter().enumerate() {
+        dst[i] = b as c_char;
+    }
+}
+
+fn write_c_slice(dst: &mut [c_char], text: &str) {
+    if dst.is_empty() {
+        return;
+    }
+    dst.fill(0);
+    let bytes = text.as_bytes();
+    let count = bytes.len().min(dst.len() - 1);
+    for (i, &b) in bytes[..count].iter().enumerate() {
+        dst[i] = b as c_char;
+    }
+}
+
+unsafe fn read_c_str(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: 调用方保证传入有效 NUL 结尾 C 字符串。
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// 创建工作台引擎实例。
+#[unsafe(no_mangle)]
+pub extern "C" fn pano_wb_create(
+    notify_cb: PanoNotifyFn,
+    user_data: *mut c_void,
+) -> *mut WorkbenchEngine {
+    Box::into_raw(Box::new(WorkbenchEngine::new(notify_cb, user_data)))
+}
+
+/// 销毁工作台引擎实例。
+///
+/// # Safety
+/// `wb` 必须为 [`pano_wb_create`] 返回的有效指针或空指针，且不可重复释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_destroy(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 指针来源于 `Box::into_raw`。
+    drop(unsafe { Box::from_raw(wb) });
+}
+
+/// 探测指定 OSV/MP4 的真实元数据、IMU 曲线与首帧缩略图。成功返回 0，失败返回 -1。
+///
+/// # Safety
+/// `path` 为有效 NUL 结尾字符串；非空的输出指针均指向足够大的可写内存。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_probe_clip(
+    path: *const c_char,
+    out_meta: *mut PanoMetadataC,
+    out_thumb_rgba: *mut u8,
+    thumb_w: u32,
+    thumb_h: u32,
+    out_has_thumb: *mut u8,
+) -> i32 {
+    if path.is_null() {
+        return -1;
+    }
+    // SAFETY: 调用方保证 `path` 有效。
+    let path_str = unsafe { read_c_str(path) };
+    let want_w = if out_thumb_rgba.is_null() { 0 } else { thumb_w };
+    let want_h = if out_thumb_rgba.is_null() { 0 } else { thumb_h };
+
+    match WorkbenchEngine::probe_clip(Path::new(&path_str), want_w, want_h) {
+        Ok(probe) => {
+            if !out_meta.is_null() {
+                // SAFETY: 调用方保证 `out_meta` 可写。
+                let out = unsafe { &mut *out_meta };
+                write_c_buf(&mut out.product_name, &probe.product_name);
+                write_c_buf(&mut out.dimensions, &probe.dimensions);
+                write_c_buf(&mut out.color_space, &probe.color_space);
+                write_c_buf(&mut out.bit_depth, &probe.bit_depth);
+                out.total_frames = probe.total_frames;
+                out.fps = probe.fps;
+                out.duration_secs = probe.duration_secs;
+                out.imu_samples = probe.imu_samples;
+                out.has_calibration = u8::from(probe.has_calibration);
+                out.has_imu_track = u8::from(probe.has_imu_track);
+                out.default_yaw_deg = probe.default_yaw_deg;
+                out.default_pitch_deg = probe.default_pitch_deg;
+                out.imu_curve = probe.imu_curve;
+                out.error_message.fill(0);
+            }
+            let copied_thumb = if !out_thumb_rgba.is_null()
+                && probe.thumb_width == thumb_w
+                && probe.thumb_height == thumb_h
+                && probe.thumb_rgba.len() == (thumb_w as usize) * (thumb_h as usize) * 4
+            {
+                // SAFETY: 调用方保证 `out_thumb_rgba` 具有 `thumb_w * thumb_h * 4` 可写字节。
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(out_thumb_rgba, probe.thumb_rgba.len())
+                };
+                dst.copy_from_slice(&probe.thumb_rgba);
+                1u8
+            } else {
+                0u8
+            };
+            if !out_has_thumb.is_null() {
+                // SAFETY: 调用方保证指针可写。
+                unsafe { *out_has_thumb = copied_thumb };
+            }
+            0
+        }
+        Err(err) => {
+            if !out_meta.is_null() {
+                // SAFETY: 调用方保证 `out_meta` 可写。
+                let out = unsafe { &mut *out_meta };
+                write_c_buf(&mut out.error_message, &err);
+            }
+            if !out_has_thumb.is_null() {
+                // SAFETY: 调用方保证指针可写。
+                unsafe { *out_has_thumb = 0 };
+            }
+            -1
+        }
+    }
+}
+
+/// 激活指定素材进入实时解码与预览管线。成功返回 0，失败返回 -1。
+///
+/// # Safety
+/// `wb`、`path` 有效；`out_meta` 可为空或指向有效结构体。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_activate_source(
+    wb: *mut WorkbenchEngine,
+    path: *const c_char,
+    out_meta: *mut PanoMetadataC,
+) -> i32 {
+    if wb.is_null() || path.is_null() {
+        return -1;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证 `path` 有效。
+    let path_str = unsafe { read_c_str(path) };
+    match engine.activate_source(Path::new(&path_str)) {
+        Ok(probe) => {
+            if !out_meta.is_null() {
+                // SAFETY: 调用方保证 `out_meta` 可写。
+                let out = unsafe { &mut *out_meta };
+                write_c_buf(&mut out.product_name, &probe.product_name);
+                write_c_buf(&mut out.dimensions, &probe.dimensions);
+                write_c_buf(&mut out.color_space, &probe.color_space);
+                write_c_buf(&mut out.bit_depth, &probe.bit_depth);
+                out.total_frames = probe.total_frames;
+                out.fps = probe.fps;
+                out.duration_secs = probe.duration_secs;
+                out.imu_samples = probe.imu_samples;
+                out.has_calibration = u8::from(probe.has_calibration);
+                out.has_imu_track = u8::from(probe.has_imu_track);
+                out.default_yaw_deg = probe.default_yaw_deg;
+                out.default_pitch_deg = probe.default_pitch_deg;
+                out.imu_curve = probe.imu_curve;
+                out.error_message.fill(0);
+            }
+            0
+        }
+        Err(err) => {
+            if !out_meta.is_null() {
+                // SAFETY: 调用方保证 `out_meta` 可写。
+                let out = unsafe { &mut *out_meta };
+                write_c_buf(&mut out.error_message, &err);
+            }
+            -1
+        }
+    }
+}
+
+/// 清空当前活动素材。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_clear_source(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.clear_source();
+}
+
+/// 解析并校验算法资源目录；找到返回 1 并写入绝对路径，否则返回 0。
+///
+/// # Safety
+/// `configured` 可为空；`out_path` 若非空至少可写 `out_cap` 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_resolve_resources(
+    configured: *const c_char,
+    out_path: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    // SAFETY: 调用方保证字符串指针有效或为空。
+    let cfg = unsafe { read_c_str(configured) };
+    if let Some(resolved) = resolve_resource_directory(&cfg) {
+        if !out_path.is_null() && out_cap > 0 {
+            // SAFETY: 调用方保证 `out_path` 拥有 `out_cap` 可写字节。
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_path, out_cap) };
+            write_c_slice(dst, &resolved);
+        }
+        1
+    } else {
+        if !out_path.is_null() && out_cap > 0 {
+            // SAFETY: 调用方保证 `out_path` 拥有 `out_cap` 可写字节。
+            unsafe { *out_path = 0 };
+        }
+        0
+    }
+}
+
+/// 更新引擎使用的算法资源目录。
+///
+/// # Safety
+/// `wb` 有效，`root` 为有效 C 字符串或空。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_set_resource_root(wb: *mut WorkbenchEngine, root: *const c_char) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证字符串有效。
+    let r = unsafe { read_c_str(root) };
+    engine.set_resource_root(r);
+}
+
+/// 设置播放状态。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_set_playing(wb: *mut WorkbenchEngine, playing: u8) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.set_playing(playing != 0);
+}
+
+/// 切换播放/暂停。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_toggle_play(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.toggle_play();
+}
+
+/// 定位至指定帧号。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_seek_frame(wb: *mut WorkbenchEngine, frame_index: u32) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.seek_frame(frame_index);
+}
+
+/// 更新拼接与检视选项。
+///
+/// # Safety
+/// `wb` 与 `opts` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_set_stitch_options(
+    wb: *mut WorkbenchEngine,
+    opts: *const PanoStitchOptionsC,
+) {
+    if wb.is_null() || opts.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证指针有效。
+    let o = unsafe { &*opts };
+    engine.set_stitch_options(StitchOptions {
+        stitch_mode: o.stitch_mode,
+        stabilize: o.stabilize != 0,
+        horizon_correct: o.horizon_correct != 0,
+        achromatization: o.achromatization != 0,
+        inspect_mode: o.inspect_mode,
+    });
+}
+
+/// 读取最新播放与帧快照。
+///
+/// # Safety
+/// `wb` 与 `out_snap` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_snapshot(
+    wb: *const WorkbenchEngine,
+    out_snap: *mut PanoPlaybackSnapshot,
+) {
+    if wb.is_null() || out_snap.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let snap = unsafe { &*wb }.snapshot();
+    // SAFETY: 调用方保证指针可写。
+    let out = unsafe { &mut *out_snap };
+    out.frame_generation = snap.frame_generation;
+    out.frame_width = snap.frame_width;
+    out.frame_height = snap.frame_height;
+    out.source_kind = snap.source_kind;
+    out.frame_index = snap.frame_index;
+    out.total_frames = snap.total_frames;
+    out.content_fps = snap.content_fps;
+    out.playback_fps = snap.playback_fps;
+    out.is_playing = u8::from(snap.is_playing);
+    out.is_loading = u8::from(snap.is_loading);
+    out.has_real_source = u8::from(snap.has_real_source);
+    out.gpu_backend = snap.gpu_backend;
+}
+
+/// 读取最新一帧的 64-bin RGB 直方图（0..=1000）。
+///
+/// # Safety
+/// `wb` 有效；`out_r`/`out_g`/`out_b` 各至少有 64 个 `u32` 可写元素。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_histogram(
+    wb: *const WorkbenchEngine,
+    out_r: *mut u32,
+    out_g: *mut u32,
+    out_b: *mut u32,
+) {
+    if wb.is_null() || out_r.is_null() || out_g.is_null() || out_b.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let h = unsafe { &*wb }.histogram();
+    // SAFETY: 调用方保证 `out_r` 至少有 `HISTOGRAM_BINS` 个可写元素。
+    let r_dst = unsafe { std::slice::from_raw_parts_mut(out_r, HISTOGRAM_BINS) };
+    r_dst.copy_from_slice(&h.r);
+    // SAFETY: 调用方保证 `out_g` 至少有 `HISTOGRAM_BINS` 个可写元素。
+    let g_dst = unsafe { std::slice::from_raw_parts_mut(out_g, HISTOGRAM_BINS) };
+    g_dst.copy_from_slice(&h.g);
+    // SAFETY: 调用方保证 `out_b` 至少有 `HISTOGRAM_BINS` 个可写元素。
+    let b_dst = unsafe { std::slice::from_raw_parts_mut(out_b, HISTOGRAM_BINS) };
+    b_dst.copy_from_slice(&h.b);
+}
+
+/// 读取最近一次错误信息。
+///
+/// # Safety
+/// `wb` 有效，`out_buf` 至少可写 `out_cap` 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_error(
+    wb: *const WorkbenchEngine,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) {
+    if wb.is_null() || out_buf.is_null() || out_cap == 0 {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let msg = unsafe { &*wb }.last_error();
+    // SAFETY: 调用方保证缓冲可写。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, out_cap) };
+    write_c_slice(dst, &msg);
+}
+
+/// 若最新帧代次大于 `last_generation`，拷贝 RGBA8 像素并返回新代次号；否则返回 0。
+///
+/// # Safety
+/// `wb` 有效，`dst_rgba` 至少有 `dst_capacity` 可写字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_copy_frame_rgba(
+    wb: *const WorkbenchEngine,
+    last_generation: u64,
+    dst_rgba: *mut u8,
+    dst_capacity: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_source_kind: *mut u32,
+) -> u64 {
+    if wb.is_null() || dst_rgba.is_null() || dst_capacity == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证缓冲可写。
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_rgba, dst_capacity) };
+    let Some((gen_id, w, h, kind)) = engine.copy_frame_if_newer(last_generation, dst) else {
+        return 0;
+    };
+    if !out_w.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_w = w };
+    }
+    if !out_h.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_h = h };
+    }
+    if !out_source_kind.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_source_kind = kind };
+    }
+    gen_id
+}
+
+/// 启动后台硬件导出任务（支持完整 360° ERP 与 DirectReframe 关键帧直出）。
+///
+/// # Safety
+/// `wb`、`req` 及其内嵌字符串指针有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_start_export(
+    wb: *mut WorkbenchEngine,
+    req: *const PanoExportRequestC,
+) -> i32 {
+    if wb.is_null() || req.is_null() {
+        return -1;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证指针有效。
+    let r = unsafe { &*req };
+    // SAFETY: 调用方保证字符串有效。
+    let input_path = unsafe { read_c_str(r.input_path) };
+    // SAFETY: 调用方保证字符串有效。
+    let output_path = unsafe { read_c_str(r.output_path) };
+    // SAFETY: 调用方保证字符串有效。
+    let resource_root = unsafe { read_c_str(r.resource_root) };
+    // SAFETY: 调用方保证字符串有效。
+    let reframe_keyframes = unsafe { read_c_str(r.reframe_keyframes) };
+    // SAFETY: 调用方保证字符串有效。
+    let encoder_policy = unsafe { read_c_str(r.encoder_policy) };
+
+    engine.start_export(ExportTaskConfig {
+        input_path,
+        output_path,
+        resource_root,
+        recipe_index: 0,
+        high_precision: r.high_precision != 0,
+        ai_flow: r.ai_flow != 0,
+        horizon_correct: r.horizon_correct != 0,
+        stabilize: r.stabilize != 0,
+        achromatization: r.achromatization != 0,
+        output_width: r.output_width as usize,
+        output_height: r.output_height as usize,
+        bitrate: r.bitrate_bps,
+        max_frames: r.max_frames as usize,
+        overwrite: r.overwrite != 0,
+        reframe: r.reframe != 0,
+        reframe_yaw_deg: r.reframe_yaw_deg,
+        reframe_pitch_deg: r.reframe_pitch_deg,
+        reframe_roll_deg: r.reframe_roll_deg,
+        reframe_fov_deg: r.reframe_fov_deg,
+        reframe_projection: r.reframe_projection,
+        reframe_keyframes,
+        no_gop_skip: r.no_gop_skip != 0,
+        encoder_policy,
+    });
+    0
+}
+
+/// 取消导出任务。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_cancel_export(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    unsafe { &*wb }.cancel_export();
+}
+
+/// 查询导出任务状态快照。
+///
+/// # Safety
+/// `wb` 与 `out_state` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_export_state(
+    wb: *const WorkbenchEngine,
+    out_state: *mut PanoExportStateC,
+) {
+    if wb.is_null() || out_state.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let st = unsafe { &*wb }.export_state();
+    // SAFETY: 调用方保证指针可写。
+    let out = unsafe { &mut *out_state };
+    out.is_exporting = u8::from(st.is_exporting);
+    out.is_finished = u8::from(st.is_finished);
+    out.has_error = u8::from(st.has_error);
+    out.progress_ratio = st.progress_ratio;
+    out.current_frame = st.current_frame;
+    out.total_frames = st.total_frames;
+    out.fps = st.fps;
+    write_c_buf(&mut out.status, &st.status);
+    write_c_buf(&mut out.detail, &st.detail);
+}
+
+/// 按**真实整数帧号**评估当前素材平滑后的移动速度方向 `(yaw_deg, pitch_deg)`，与预览/导出逐帧 1:1 同步。
+/// 有效返回 1，无轨迹返回 0。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_eval_imu_track_frame(
+    wb: *const WorkbenchEngine,
+    frame_index: u32,
+    smoothness: f32,
+    follow_pitch: u8,
+    reverse: u8,
+    out_yaw_deg: *mut f32,
+    out_pitch_deg: *mut f32,
+) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let Some((yaw, pitch)) =
+        engine.eval_imu_track_at_frame(frame_index, smoothness, follow_pitch != 0, reverse != 0)
+    else {
+        return 0;
+    };
+    if !out_yaw_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_yaw_deg = yaw };
+    }
+    if !out_pitch_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_pitch_deg = pitch };
+    }
+    1
+}
+
+/// 异步启动当前素材的 360° EIS 消旋视觉 FOE + IMU 真实速度方向分析（幂等）。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_start_velocity_analysis(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.start_velocity_analysis();
+}
+
+/// 查询当前素材的视觉-IMU 速度方向分析状态、进度与轨迹修订号。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_velocity_analysis_state(
+    wb: *const WorkbenchEngine,
+    out_status: *mut u8,
+    out_progress: *mut f32,
+    out_revision: *mut u64,
+) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let st = unsafe { &*wb }.velocity_analysis_state();
+    if !out_status.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_status = st.status };
+    }
+    if !out_progress.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_progress = st.progress };
+    }
+    if !out_revision.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_revision = st.track_revision };
+    }
+}
+
+/// 按归一化时间轴位置评估当前素材平滑后的 IMU 移动方向 `(yaw_deg, pitch_deg)`。
+/// 有效返回 1，无 IMU 轨迹返回 0。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_eval_imu_track(
+    wb: *const WorkbenchEngine,
+    normalized_pos: f64,
+    smoothness: f32,
+    follow_pitch: u8,
+    reverse: u8,
+    out_yaw_deg: *mut f32,
+    out_pitch_deg: *mut f32,
+) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let Some((yaw, pitch)) =
+        engine.eval_imu_track(normalized_pos, smoothness, follow_pitch != 0, reverse != 0)
+    else {
+        return 0;
+    };
+    if !out_yaw_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_yaw_deg = yaw };
+    }
+    if !out_pitch_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_pitch_deg = pitch };
+    }
+    1
+}
+
+/// 生成供时间轴 GPU 曲线展示的 IMU 移动方向样点，返回实际写入点数。
+///
+/// # Safety
+/// `wb` 有效；`out_curve_y` 至少可写 `count` 个 `f32`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_imu_track_curve(
+    wb: *const WorkbenchEngine,
+    smoothness: f32,
+    offset_yaw_deg: f32,
+    reverse: u8,
+    out_curve_y: *mut f32,
+    count: u32,
+) -> u32 {
+    if wb.is_null() || out_curve_y.is_null() || count == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let pts = engine.imu_track_curve(smoothness, offset_yaw_deg, reverse != 0, count as usize);
+    let n = pts.len().min(count as usize);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `out_curve_y` 至少有 `count` 个可写元素。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_curve_y, n) };
+    dst.copy_from_slice(&pts[..n]);
+    n as u32
+}
+
+/// 将当前 IMU 移动方向轨迹化简为可编辑关键帧，返回写入条数。
+///
+/// # Safety
+/// `wb` 有效；`out_kfs` 至少可写 `max_count` 条 `PanoImuKeyframeC`。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_bake_imu_keyframes(
+    wb: *const WorkbenchEngine,
+    smoothness: f32,
+    follow_pitch: u8,
+    reverse: u8,
+    offset_yaw_deg: f32,
+    offset_pitch_deg: f32,
+    roll_deg: f32,
+    fov_deg: f32,
+    max_error_deg: f32,
+    max_count: u32,
+    out_kfs: *mut PanoImuKeyframeC,
+) -> u32 {
+    if wb.is_null() || out_kfs.is_null() || max_count == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let kfs = engine.bake_imu_keyframes(
+        smoothness,
+        follow_pitch != 0,
+        reverse != 0,
+        offset_yaw_deg,
+        offset_pitch_deg,
+        roll_deg,
+        fov_deg,
+        max_error_deg,
+        max_count as usize,
+    );
+    let n = kfs.len().min(max_count as usize);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `out_kfs` 至少有 `max_count` 个可写元素。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_kfs, n) };
+    for (slot, kf) in dst.iter_mut().zip(kfs.iter()) {
+        slot.frame = kf.frame;
+        slot.pos = kf.pos;
+        slot.yaw_deg = kf.yaw_deg;
+        slot.pitch_deg = kf.pitch_deg;
+        slot.roll_deg = kf.roll_deg;
+        slot.fov_deg = kf.fov_deg;
+    }
+    n as u32
+}
+
+/// 序列化当前 IMU 移动方向轨迹为 `pano-export --reframe-keyframes` 字符串，返回写入字节数（不含 NUL），无轨迹返回 0。
+///
+/// # Safety
+/// `wb` 有效；`out_buf` 至少可写 `out_cap` 字节。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_format_imu_keyframes(
+    wb: *const WorkbenchEngine,
+    smoothness: f32,
+    follow_pitch: u8,
+    reverse: u8,
+    offset_yaw_deg: f32,
+    offset_pitch_deg: f32,
+    roll_deg: f32,
+    fov_deg: f32,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if wb.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let spec = engine.format_imu_export_keyframes(
+        smoothness,
+        follow_pitch != 0,
+        reverse != 0,
+        offset_yaw_deg,
+        offset_pitch_deg,
+        roll_deg,
+        fov_deg,
+    );
+    // SAFETY: 调用方保证 `out_buf` 至少有 `out_cap` 可写字节。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, out_cap) };
+    write_c_slice(dst, &spec);
+    spec.len().min(out_cap.saturating_sub(1)) as i32
+}

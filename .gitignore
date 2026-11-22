@@ -1,6 +1,7 @@
 # Local build and distribution output
 /build/
 /dist/
+/apps/workbench-qt/build/
 
 # Python bytecode and macOS metadata
 __pycache__/

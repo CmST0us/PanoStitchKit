@@ -3,7 +3,7 @@
 //! 全景检视预览引擎。
 //!
 //! 负责从 OSV 文件中提取元数据与真实解码帧，并根据检视模式（全景等距柱状展开、双鱼眼原图对比、接缝带检视）
-//! 渲染出高保真的 RGB 像素缓冲，送入 Slint 视口组件呈现。
+//! 渲染出高保真的 RGB 像素缓冲，供 Qt 6 QRhi GPU 视口呈现。
 
 use std::f32::consts::PI;
 use std::path::Path;
@@ -16,7 +16,6 @@ use pano_camera_dji::{PanoramaCalibration, VideoMetadata, read_video_metadata};
 use pano_contracts::{GlobalRotation3, ImageDescriptor, P010Buffer};
 use pano_core::Result;
 use pano_core::math::Vector3;
-use pano_recipe_studio1211::projection::{FThetaCalibration, project_f_theta};
 use pano_provider_host::photometric::AiCompensation;
 use pano_provider_host::{CompensationDevice, ImageBuffer, correct_compensation};
 use pano_recipe_studio1211::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
@@ -28,11 +27,53 @@ use pano_recipe_studio1211::pano_mesh::DualLensCalibration;
 use pano_recipe_studio1211::panorama_remap::{
     MASTER_VALID, PanoramaRemap, RemapOptions, SLAVE_VALID, build_panorama_remap,
 };
+use pano_recipe_studio1211::projection::{FThetaCalibration, project_f_theta};
 use pano_recipe_studio1211::view_hold::ViewHoldOptions;
 use rayon::prelude::*;
-use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 
 use super::extractor::DecodedFramePair;
+
+/// 紧凑 8-bit RGB 图像缓冲（无 UI 框架依赖）。
+#[derive(Clone, Debug)]
+pub struct RgbImage {
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+}
+
+impl RgbImage {
+    /// 分配指定宽高的零初始化 RGB8 缓冲。
+    pub fn new(width: u32, height: u32) -> Self {
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(3);
+        Self {
+            width,
+            height,
+            bytes: vec![0; len],
+        }
+    }
+
+    /// 图像宽度（像素）。
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// 图像高度（像素）。
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// 只读 RGB8 字节视图。
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// 可写 RGB8 字节视图。
+    pub fn make_mut_bytes(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
 
 /// remap 表的缓存键：两眼源尺寸 + 输出尺寸 + 标定指纹。
 ///
@@ -126,6 +167,16 @@ fn mat3_vec(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// `A = B1 · R_dji · B2`：把 DJI 全局旋转落到 remap 约定（基变换由探针标定）。
+pub(crate) fn apply_orientation_basis(r: &[f32; 9]) -> Mat3 {
+    let m: Mat3 = [
+        [f64::from(r[0]), f64::from(r[1]), f64::from(r[2])],
+        [f64::from(r[3]), f64::from(r[4]), f64::from(r[5])],
+        [f64::from(r[6]), f64::from(r[7]), f64::from(r[8])],
+    ];
+    mat3_mul(&ORIENT_B1, &mat3_mul(&m, &ORIENT_B2))
+}
+
 /// 预览单目源的最大边长。原片单目（如 3840×3840）降采样到此尺寸再做 remap 采样，
 /// 降低内存带宽、提升缓存命中；**仅预览**，导出链路仍用全分辨率。1080 为偶数，保证
 /// 4:2:0 色度半高/半宽整除。
@@ -199,10 +250,14 @@ fn downsample_p010(buf: &P010Buffer, max_dim: u32) -> P010Buffer {
         .enumerate()
         .for_each(|(cty, row)| {
             let sy0 = cty * src_ch_rows / dst_ch_rows;
-            let sy1 = ((cty + 1) * src_ch_rows / dst_ch_rows).max(sy0 + 1).min(src_ch_rows);
+            let sy1 = ((cty + 1) * src_ch_rows / dst_ch_rows)
+                .max(sy0 + 1)
+                .min(src_ch_rows);
             for ctx in 0..dst_pairs {
                 let sx0 = ctx * src_pairs / dst_pairs;
-                let sx1 = ((ctx + 1) * src_pairs / dst_pairs).max(sx0 + 1).min(src_pairs);
+                let sx1 = ((ctx + 1) * src_pairs / dst_pairs)
+                    .max(sx0 + 1)
+                    .min(src_pairs);
                 let mut sum_cb = 0u64;
                 let mut sum_cr = 0u64;
                 let mut cnt = 0u64;
@@ -400,8 +455,8 @@ impl PreviewEngine {
         mode: PreviewMode,
         frame_idx: usize,
         options: PreviewRenderOptions,
-    ) -> SharedPixelBuffer<Rgb8Pixel> {
-        let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(self.width, self.height);
+    ) -> RgbImage {
+        let mut buffer = RgbImage::new(self.width, self.height);
         let pixels = buffer.make_mut_bytes();
 
         let yaw_rad = yaw_deg * PI / 180.0;
@@ -519,18 +574,6 @@ impl PreviewEngine {
         buffer
     }
 
-    /// 根据当前参数生成全景检视图像
-    pub fn render_preview(
-        &mut self,
-        metadata: Option<&VideoMetadata>,
-        yaw_deg: f32,
-        mode: PreviewMode,
-        frame_idx: usize,
-        options: PreviewRenderOptions,
-    ) -> Image {
-        Image::from_rgb8(self.render_preview_buffer(metadata, yaw_deg, mode, frame_idx, options))
-    }
-
     /// 从 10-bit P010 图像近邻采样并转为 sRGB（双鱼眼原画检视用）。
     #[inline(always)]
     fn sample_p010(buf: &P010Buffer, x: f32, y: f32) -> (u8, u8, u8) {
@@ -633,8 +676,11 @@ impl PreviewEngine {
         };
         // 地平线校准与画面增稳在移植里共用同一条融合 EIS D·E 全局朝向阶段（不可分），
         // 任一关闭都退回相机原生朝向，与导出的 --no-global-rotation 一致。
-        let orientation =
-            self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
+        let orientation = self.compute_orientation(
+            metadata,
+            frame_idx,
+            options.horizon_correct && options.stabilize,
+        );
         let view = view_rotation(orientation, options.pitch_deg);
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             Self::draw_simulated_equirectangular(
@@ -740,8 +786,11 @@ impl PreviewEngine {
         let Some(calib) = metadata.and_then(|m| m.calibration.as_ref()) else {
             return;
         };
-        let orientation =
-            self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
+        let orientation = self.compute_orientation(
+            metadata,
+            frame_idx,
+            options.horizon_correct && options.stabilize,
+        );
         let view = view_rotation(orientation, options.pitch_deg);
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             return;
@@ -801,8 +850,11 @@ impl PreviewEngine {
             );
             return;
         };
-        let orientation =
-            self.compute_orientation(metadata, frame_idx, options.horizon_correct && options.stabilize);
+        let orientation = self.compute_orientation(
+            metadata,
+            frame_idx,
+            options.horizon_correct && options.stabilize,
+        );
         let Some(remap) = self.get_or_build_remap(calib, master, slave, w, h) else {
             Self::draw_simulated_equirectangular(
                 pixels,
@@ -948,8 +1000,16 @@ impl PreviewEngine {
         } else {
             src_last_y
         };
-        let scale_x = if eye.width > 1 { src_last_x / cal_w } else { 1.0 };
-        let scale_y = if eye.height > 1 { src_last_y / cal_h } else { 1.0 };
+        let scale_x = if eye.width > 1 {
+            src_last_x / cal_w
+        } else {
+            1.0
+        };
+        let scale_y = if eye.height > 1 {
+            src_last_y / cal_h
+        } else {
+            1.0
+        };
 
         let m = perspective_matrix(yaw_rad, options.pitch_deg, None);
         let fov = f64::from(options.fov_deg).clamp(20.0, 140.0);
@@ -970,28 +1030,25 @@ impl PreviewEngine {
                     let inv = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
                     let dir = [nx * inv, ny * inv, inv];
                     let ray = mat3_vec(&m, dir);
-                    let (r, g, b) = match project_f_theta(
-                        &ftheta,
-                        Vector3::new(ray[0], ray[1], ray[2]),
-                        1.0,
-                    ) {
-                        Ok(p) => {
-                            let sx = p.x * scale_x;
-                            let sy = p.y * scale_y;
-                            if sx < 0.0 || sy < 0.0 || sx > src_last_x || sy > src_last_y {
-                                (15u8, 17u8, 24u8)
-                            } else {
-                                let (rf, gf, bf) =
-                                    Self::sample_p010_bilinear(eye, sx as f32, sy as f32);
-                                (
-                                    rf.clamp(0.0, 255.0) as u8,
-                                    gf.clamp(0.0, 255.0) as u8,
-                                    bf.clamp(0.0, 255.0) as u8,
-                                )
+                    let (r, g, b) =
+                        match project_f_theta(&ftheta, Vector3::new(ray[0], ray[1], ray[2]), 1.0) {
+                            Ok(p) => {
+                                let sx = p.x * scale_x;
+                                let sy = p.y * scale_y;
+                                if sx < 0.0 || sy < 0.0 || sx > src_last_x || sy > src_last_y {
+                                    (15u8, 17u8, 24u8)
+                                } else {
+                                    let (rf, gf, bf) =
+                                        Self::sample_p010_bilinear(eye, sx as f32, sy as f32);
+                                    (
+                                        rf.clamp(0.0, 255.0) as u8,
+                                        gf.clamp(0.0, 255.0) as u8,
+                                        bf.clamp(0.0, 255.0) as u8,
+                                    )
+                                }
                             }
-                        }
-                        Err(_) => (15, 17, 24),
-                    };
+                            Err(_) => (15, 17, 24),
+                        };
                     let offset = x * 3;
                     row[offset] = r;
                     row[offset + 1] = g;
@@ -1382,35 +1439,51 @@ impl PreviewEngine {
             });
         }
         let cache = self.orientation_cache.as_mut()?;
-        if cache.has_last && cache.last_frame == frame_idx {
+        let primary_len = match metadata.imu_frames.first() {
+            Some(first) => metadata
+                .imu_frames
+                .iter()
+                .take_while(|f| f.metadata_track == first.metadata_track)
+                .count(),
+            None => 0,
+        };
+        if primary_len == 0 {
+            return cache.has_last.then_some(cache.last_matrix);
+        }
+        let safe_idx = frame_idx.min(primary_len - 1);
+        if cache.has_last && cache.last_frame == safe_idx {
             return Some(cache.last_matrix);
         }
-        let attitudes = make_oq101_frame_attitudes(metadata, &cache.sources, frame_idx).ok()?;
-        let eis = compose_eis_and_horizontal_rotation(
-            &attitudes.global_attitude,
-            &cache.sources.setup.fine_tuning,
-        )
-        .ok()?;
-        let studio_view = compose_studio_view_matrix(&cache.sources.setup.direction, &eis);
-        let identity = GlobalRotation3 {
-            values: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-        };
-        let rotation = osmo360_global_rotation(&studio_view, &identity).ok()?;
-        let matrix = Self::apply_orientation_basis(&rotation.values);
-        cache.last_frame = frame_idx;
-        cache.last_matrix = matrix;
-        cache.has_last = true;
-        Some(matrix)
+        let computed = (|| -> Option<Mat3> {
+            let attitudes = make_oq101_frame_attitudes(metadata, &cache.sources, safe_idx).ok()?;
+            let eis = compose_eis_and_horizontal_rotation(
+                &attitudes.global_attitude,
+                &cache.sources.setup.fine_tuning,
+            )
+            .ok()?;
+            let studio_view = compose_studio_view_matrix(&cache.sources.setup.direction, &eis);
+            let identity = GlobalRotation3 {
+                values: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            };
+            let rotation = osmo360_global_rotation(&studio_view, &identity).ok()?;
+            Some(apply_orientation_basis(&rotation.values))
+        })();
+        match computed {
+            Some(matrix) => {
+                cache.last_frame = safe_idx;
+                cache.last_matrix = matrix;
+                cache.has_last = true;
+                Some(matrix)
+            }
+            // 单帧曝光/姿态残缺时沿用上一帧世界系方向，避免退回未增稳原生朝向产生 90°–180° 跳变。
+            None => cache.has_last.then_some(cache.last_matrix),
+        }
     }
 
     /// `A = B1 · R_dji · B2`：把 DJI 全局旋转落到 remap 约定（基变换由探针标定）。
+    #[allow(dead_code)]
     fn apply_orientation_basis(r: &[f32; 9]) -> Mat3 {
-        let m: Mat3 = [
-            [f64::from(r[0]), f64::from(r[1]), f64::from(r[2])],
-            [f64::from(r[3]), f64::from(r[4]), f64::from(r[5])],
-            [f64::from(r[6]), f64::from(r[7]), f64::from(r[8])],
-        ];
-        mat3_mul(&ORIENT_B1, &mat3_mul(&m, &ORIENT_B2))
+        apply_orientation_basis(r)
     }
 
     /// 输出像素 → remap 表下标。无方向矩阵时退化为经度循环平移；有时先按 DJI 旋转
@@ -1536,7 +1609,8 @@ impl PreviewEngine {
         let cr_raw = buf.chroma[chroma_idx + 1] >> 6;
         let y_val = PREVIEW_COLOR_TABLES[0][y_raw as usize];
         let r = (y_val + PREVIEW_COLOR_TABLES[1][cr_raw as usize]).clamp(0.0, 1.0);
-        let g = (y_val - PREVIEW_COLOR_TABLES[2][cb_raw as usize]
+        let g = (y_val
+            - PREVIEW_COLOR_TABLES[2][cb_raw as usize]
             - PREVIEW_COLOR_TABLES[3][cr_raw as usize])
             .clamp(0.0, 1.0);
         let b = (y_val + PREVIEW_COLOR_TABLES[4][cb_raw as usize]).clamp(0.0, 1.0);

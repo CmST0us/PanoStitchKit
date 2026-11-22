@@ -1,0 +1,1722 @@
+// SPDX-License-Identifier: LicenseRef-Proprietary
+
+//! 真实全景工作台核心引擎：OSV 硬件流式双目解码、实时 2:1 等距/接缝/双鱼眼/成片预览、
+//! IMU 姿态角速度曲线提取、实时 RGB 直方图计算、缩略图生成与生产硬件导出调度。
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use pano_assembly::viewport::{HEIGHT as STITCHED_H, WIDTH as STITCHED_W};
+use pano_assembly::{
+    make_oq101_frame_attitudes, make_oq101_geometry_sources, studio1211_eye_roles_swapped,
+};
+use pano_camera_dji::{VideoMetadata, read_video_metadata};
+use pano_container_osv::{DemuxedPacket, Demuxer};
+use pano_contracts::GlobalRotation3;
+use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
+use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
+use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
+use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
+
+use crate::export_task::{
+    ExportTaskConfig, ExportTaskHandle, ProgressUpdate, pipeline_command,
+    resolve_resource_directory, start_export_task,
+};
+use crate::extractor::{DecodedFramePair, DualEyeDecoder, VideoFrameExtractor, probe_color_info};
+use crate::imu_track::{
+    ImuHeadingTrack, ImuKeyframePoint, SmoothedImuTrack, TrackSourceKind,
+    front_lens_angles_from_global, primary_imu_frames,
+};
+use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions, RgbImage};
+use crate::velocity_track::analyze_clip_velocity;
+
+/// 实时预览等距纹理尺寸（2:1，供 GPU 视口 120fps 重投影）。
+const PREVIEW_WIDTH: u32 = 1280;
+const PREVIEW_HEIGHT: u32 = 640;
+
+/// 时间轴 IMU 曲线采样点数。
+pub const IMU_CURVE_SAMPLES: usize = 96;
+
+/// 实时 RGB 直方图分箱数。
+pub const HISTOGRAM_BINS: usize = 64;
+
+/// 帧像素语义。
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSourceKind {
+    /// 2:1 等距柱状全景（供 GPU 做透视/鱼眼/小行星/等距投影）。
+    Equirectangular = 0,
+    /// 2:1 接缝检视全景。
+    SeamInspect = 1,
+    /// 并排原始双鱼眼画面。
+    DualFisheye = 2,
+}
+
+/// 拼接与检视配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StitchOptions {
+    /// 0 = 传统光流, 1 = AI 光流, 2 = 高精度。
+    pub stitch_mode: i32,
+    pub stabilize: bool,
+    pub horizon_correct: bool,
+    pub achromatization: bool,
+    /// 0 = 实时预览, 1 = 接缝检视, 2 = 双鱼眼, 3 = 视锥(等距+ROI), 4 = 成片(生产管线流)。
+    pub inspect_mode: i32,
+}
+
+impl Default for StitchOptions {
+    fn default() -> Self {
+        Self {
+            stitch_mode: 2,
+            stabilize: true,
+            horizon_correct: true,
+            achromatization: true,
+            inspect_mode: 0,
+        }
+    }
+}
+
+/// 探测单个素材后的真实元信息与曲线摘要。
+#[derive(Debug, Clone)]
+pub struct ClipProbeResult {
+    pub product_name: String,
+    pub dimensions: String,
+    pub color_space: String,
+    pub bit_depth: String,
+    pub total_frames: u32,
+    pub fps: f32,
+    pub duration_secs: f64,
+    pub imu_samples: u32,
+    pub has_calibration: bool,
+    pub has_imu_track: bool,
+    pub default_yaw_deg: f32,
+    pub default_pitch_deg: f32,
+    pub imu_curve: [f32; IMU_CURVE_SAMPLES],
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    pub thumb_rgba: Vec<u8>,
+}
+
+/// 共享最新视频帧槽位。
+pub struct FrameBufferSlot {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub source_kind: FrameSourceKind,
+    pub rgba: Vec<u8>,
+}
+
+/// 实时 RGB 直方图快照（归一化到 0..=1000 整数）。
+#[derive(Clone, Copy)]
+pub struct HistogramSnapshot {
+    pub r: [u32; HISTOGRAM_BINS],
+    pub g: [u32; HISTOGRAM_BINS],
+    pub b: [u32; HISTOGRAM_BINS],
+}
+
+impl Default for HistogramSnapshot {
+    fn default() -> Self {
+        Self {
+            r: [0; HISTOGRAM_BINS],
+            g: [0; HISTOGRAM_BINS],
+            b: [0; HISTOGRAM_BINS],
+        }
+    }
+}
+
+/// 播放与帧代次快照。
+#[derive(Debug, Clone, Copy)]
+pub struct PlaybackSnapshot {
+    pub frame_generation: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub source_kind: u32,
+    pub frame_index: u32,
+    pub total_frames: u32,
+    pub content_fps: f32,
+    pub playback_fps: f32,
+    pub is_playing: bool,
+    pub is_loading: bool,
+    pub has_real_source: bool,
+    pub gpu_backend: u8,
+}
+
+/// 导出进度共享状态。
+#[derive(Debug, Clone)]
+pub struct ExportStateSnapshot {
+    pub is_exporting: bool,
+    pub is_finished: bool,
+    pub has_error: bool,
+    pub progress_ratio: f32,
+    pub current_frame: u32,
+    pub total_frames: u32,
+    pub fps: f32,
+    pub status: String,
+    pub detail: String,
+}
+
+impl Default for ExportStateSnapshot {
+    fn default() -> Self {
+        Self {
+            is_exporting: false,
+            is_finished: false,
+            has_error: false,
+            progress_ratio: 0.0,
+            current_frame: 0,
+            total_frames: 0,
+            fps: 0.0,
+            status: "就绪".to_string(),
+            detail: String::new(),
+        }
+    }
+}
+
+enum WorkerCommand {
+    LoadSource {
+        path: PathBuf,
+        metadata: Box<VideoMetadata>,
+        total_frames: u32,
+        fps: f32,
+    },
+    ClearSource,
+    SetResourceRoot(String),
+    SetPlaying(bool),
+    TogglePlay,
+    Seek(u32),
+    SetOptions(StitchOptions),
+    Shutdown,
+}
+
+#[derive(Clone, Copy)]
+struct NotifyCallback {
+    func: Option<extern "C" fn(*mut c_void)>,
+    user_data: usize,
+}
+
+impl NotifyCallback {
+    fn fire(self) {
+        if let Some(f) = self.func {
+            f(self.user_data as *mut c_void);
+        }
+    }
+}
+
+/// 生产级成片预览流（复用 `pano-export --preview-viewport`）。
+struct StitchedViewportStream {
+    child: Child,
+    frames: Receiver<std::io::Result<Vec<u8>>>,
+    error: Arc<Mutex<String>>,
+    next_frame: u32,
+}
+
+impl Drop for StitchedViewportStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl StitchedViewportStream {
+    fn open(path: &Path, resource_root: &str, opts: StitchOptions) -> Result<Self, String> {
+        let resolved = resolve_resource_directory(resource_root)
+            .ok_or_else(|| "未找到算法资源目录".to_string())?;
+        let cfg = ExportTaskConfig {
+            input_path: path.to_string_lossy().into_owned(),
+            output_path: "-".to_string(),
+            resource_root: resolved.clone(),
+            high_precision: opts.stitch_mode == 2,
+            ai_flow: opts.stitch_mode == 1,
+            horizon_correct: opts.horizon_correct,
+            stabilize: opts.stabilize,
+            achromatization: opts.achromatization,
+            reframe: false,
+            ..Default::default()
+        };
+        let mut child = pipeline_command(&cfg, &resolved, "-")
+            .arg("--preview-viewport")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("无法启动成片预览：{e}"))?;
+        let mut stdout = child.stdout.take().ok_or("缺少 stdout 管道")?;
+        let stderr = child.stderr.take().ok_or("缺少 stderr 管道")?;
+        let error = Arc::new(Mutex::new(String::new()));
+        let err_clone = Arc::clone(&error);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    *err_clone.lock().unwrap_or_else(|e| e.into_inner()) = line;
+                }
+            }
+        });
+        let (tx, frames) = sync_channel(1);
+        thread::spawn(move || {
+            loop {
+                let mut pixels = vec![0u8; STITCHED_W * STITCHED_H * 4];
+                match stdout.read(&mut pixels[..1]) {
+                    Ok(0) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+                let res = stdout.read_exact(&mut pixels[1..]).map(|()| pixels);
+                let failed = res.is_err();
+                if tx.send(res).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            frames,
+            error,
+            next_frame: 0,
+        })
+    }
+}
+
+/// 后台视觉-IMU 速度方向分析状态。
+///
+/// 状态码约定（与 `pano_ffi.h` 一致）：
+/// - `0` = 尚未分析（当前使用瞬时 IMU 航向）
+/// - `1` = 正在后台分析 360° 球面 FOE 速度方向
+/// - `2` = 已升级：视觉 FOE + 刚性机位逐帧 IMU 融合
+/// - `3` = 已升级：视觉 FOE 主导（自由手持，与手腕转动解耦）
+/// - `4` = 已完成：素材无显著平移，保留纯 IMU 航向
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VelocityAnalysisState {
+    pub status: u8,
+    pub progress: f32,
+    pub track_revision: u64,
+}
+
+#[derive(Default)]
+struct ImuTrackCache {
+    active_path: Option<PathBuf>,
+    active_metadata: Option<Arc<VideoMetadata>>,
+    raw: Option<ImuHeadingTrack>,
+    smoothness_bits: u32,
+    smoothed: Option<SmoothedImuTrack>,
+    /// 已完成的视觉-IMU 速度分析结果按路径缓存，切回素材瞬时生效不重复解码。
+    analyzed_cache: HashMap<PathBuf, (ImuHeadingTrack, u8)>,
+    analysis_state: VelocityAnalysisState,
+    analysis_cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ImuTrackCache {
+    fn cancel_running(&mut self) {
+        if let Some(flag) = self.analysis_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn set_active(
+        &mut self,
+        path: Option<PathBuf>,
+        metadata: Option<Arc<VideoMetadata>>,
+        imu_track: Option<ImuHeadingTrack>,
+    ) {
+        self.cancel_running();
+        self.active_path = path.clone();
+        self.active_metadata = metadata;
+        self.smoothed = None;
+        self.smoothness_bits = 0;
+
+        if let Some(p) = &path {
+            if let Some((cached_track, cached_status)) = self.analyzed_cache.get(p).cloned() {
+                self.raw = Some(cached_track);
+                self.analysis_state.status = cached_status;
+                self.analysis_state.progress = 1.0;
+                self.analysis_state.track_revision =
+                    self.analysis_state.track_revision.wrapping_add(1);
+                return;
+            }
+        }
+        self.raw = imu_track;
+        self.analysis_state.status = 0;
+        self.analysis_state.progress = 0.0;
+        self.analysis_state.track_revision = self.analysis_state.track_revision.wrapping_add(1);
+    }
+
+    fn apply_analyzed(&mut self, path: &Path, track: ImuHeadingTrack, status: u8) {
+        if self.analyzed_cache.len() >= 16 && !self.analyzed_cache.contains_key(path) {
+            if let Some(first_key) = self.analyzed_cache.keys().next().cloned() {
+                self.analyzed_cache.remove(&first_key);
+            }
+        }
+        self.analyzed_cache
+            .insert(path.to_path_buf(), (track.clone(), status));
+        if self.active_path.as_deref() == Some(path) {
+            self.raw = Some(track);
+            self.smoothed = None;
+            self.smoothness_bits = 0;
+            self.analysis_state.status = status;
+            self.analysis_state.progress = 1.0;
+            self.analysis_state.track_revision = self.analysis_state.track_revision.wrapping_add(1);
+            self.analysis_cancel = None;
+        }
+    }
+
+    fn with_smoothed<R>(
+        &mut self,
+        smoothness: f32,
+        f: impl FnOnce(&SmoothedImuTrack) -> R,
+    ) -> Option<R> {
+        let raw = self.raw.as_ref()?;
+        let clamped = smoothness.clamp(0.0, 100.0);
+        let bits = clamped.to_bits();
+        if self.smoothed.is_none() || self.smoothness_bits != bits {
+            self.smoothed = Some(raw.smoothed(clamped));
+            self.smoothness_bits = bits;
+        }
+        self.smoothed.as_ref().map(f)
+    }
+}
+
+/// 工作台核心引擎。
+pub struct WorkbenchEngine {
+    sender: Sender<WorkerCommand>,
+    frame_slot: Arc<Mutex<FrameBufferSlot>>,
+    frame_gen: Arc<AtomicU64>,
+    histogram: Arc<Mutex<HistogramSnapshot>>,
+    state: Arc<Mutex<PlaybackSnapshot>>,
+    last_error: Arc<Mutex<String>>,
+    imu_track: Arc<Mutex<ImuTrackCache>>,
+    export_state: Arc<Mutex<ExportStateSnapshot>>,
+    active_export: Mutex<Option<ExportTaskHandle>>,
+    notify: NotifyCallback,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WorkbenchEngine {
+    /// 创建引擎（初始无素材、无假数据）并启动后台解码线程。
+    pub fn new(notify_fn: Option<extern "C" fn(*mut c_void)>, user_data: *mut c_void) -> Self {
+        let notify = NotifyCallback {
+            func: notify_fn,
+            user_data: user_data as usize,
+        };
+        let frame_slot = Arc::new(Mutex::new(FrameBufferSlot {
+            generation: 0,
+            width: 0,
+            height: 0,
+            source_kind: FrameSourceKind::Equirectangular,
+            rgba: Vec::new(),
+        }));
+        let frame_gen = Arc::new(AtomicU64::new(0));
+        let histogram = Arc::new(Mutex::new(HistogramSnapshot::default()));
+        let last_error = Arc::new(Mutex::new(String::new()));
+        let gpu_backend = detect_gpu_backend();
+        let state = Arc::new(Mutex::new(PlaybackSnapshot {
+            frame_generation: 0,
+            frame_width: 0,
+            frame_height: 0,
+            source_kind: 0,
+            frame_index: 0,
+            total_frames: 0,
+            content_fps: 30.0,
+            playback_fps: 0.0,
+            is_playing: false,
+            is_loading: false,
+            has_real_source: false,
+            gpu_backend,
+        }));
+        let export_state = Arc::new(Mutex::new(ExportStateSnapshot::default()));
+
+        let (tx, rx) = channel::<WorkerCommand>();
+        let slot_w = Arc::clone(&frame_slot);
+        let gen_w = Arc::clone(&frame_gen);
+        let hist_w = Arc::clone(&histogram);
+        let state_w = Arc::clone(&state);
+        let err_w = Arc::clone(&last_error);
+        let worker = thread::Builder::new()
+            .name("pano-qt-engine".into())
+            .spawn(move || {
+                run_worker_loop(rx, slot_w, gen_w, hist_w, state_w, err_w, notify);
+            })
+            .ok();
+
+        Self {
+            sender: tx,
+            frame_slot,
+            frame_gen,
+            histogram,
+            state,
+            last_error,
+            imu_track: Arc::new(Mutex::new(ImuTrackCache::default())),
+            export_state,
+            active_export: Mutex::new(None),
+            notify,
+            worker,
+        }
+    }
+
+    /// 内部探测实现：一次读取完成元信息、IMU 航向轨迹与缩略图提取。
+    fn probe_clip_internal(
+        path: &Path,
+        thumb_w: u32,
+        thumb_h: u32,
+    ) -> Result<(ClipProbeResult, VideoMetadata, Option<ImuHeadingTrack>), String> {
+        let path_str = path.to_string_lossy();
+        let demuxer = Demuxer::open(&path_str).map_err(|e| format!("无法打开容器：{e}"))?;
+        let dinfo = demuxer.info().clone();
+        let metadata = read_video_metadata(path).map_err(|e| format!("无法解析全景元数据：{e}"))?;
+
+        let stream_fps = {
+            let r = dinfo.camera_streams[0].average_frame_rate;
+            if r.valid() {
+                r.numerator as f32 / r.denominator as f32
+            } else {
+                let r2 = dinfo.camera_streams[0].r_frame_rate;
+                if r2.valid() {
+                    r2.numerator as f32 / r2.denominator as f32
+                } else {
+                    metadata.clip.sensor_frame_rate.unwrap_or(29.97)
+                }
+            }
+        };
+        let fps = metadata
+            .clip
+            .sensor_frame_rate
+            .unwrap_or(stream_fps)
+            .clamp(1.0, 240.0);
+
+        let primary_imu = primary_imu_frames(&metadata);
+        let primary_imu_len = primary_imu.len();
+
+        let duration_secs = dinfo
+            .duration_microseconds
+            .filter(|&us| us > 0)
+            .map(|us| us as f64 / 1_000_000.0)
+            .unwrap_or_else(|| {
+                let samples = primary_imu_len.max(1);
+                samples as f64 / f64::from(stream_fps.clamp(1.0, 240.0))
+            });
+
+        // 视频总帧数优先对齐主轨 IMU 帧数（双 djmd 轨去重后与解码帧对 1:1），
+        // 避免音频尾长或双轨拼接拉大 total_frames 造成时间轴与姿态帧号错位。
+        let est_video_frames =
+            (duration_secs * f64::from(stream_fps.clamp(1.0, 240.0))).round() as u32;
+        let total_frames = if primary_imu_len >= 2 {
+            (primary_imu_len as u32).max(1)
+        } else {
+            est_video_frames.max(1)
+        };
+
+        let (color_space, bit_depth) = probe_color_info(path);
+        let dimensions = format!(
+            "{}×{}",
+            dinfo.camera_streams[0].width, dinfo.camera_streams[0].height
+        );
+        let product_name = if metadata.clip.product_name.is_empty() {
+            "DJI Osmo 360".to_string()
+        } else {
+            metadata.clip.product_name.clone()
+        };
+
+        let imu_curve = extract_imu_motion_curve(&metadata);
+        let imu_track = ImuHeadingTrack::extract(&metadata, total_frames, fps);
+        let has_imu_track = imu_track.is_some();
+        let (default_yaw_deg, default_pitch_deg) = compute_front_lens_default_view(&metadata);
+
+        // 解码第 0 帧渲染真实 2:1 缩略图（适配 oq102 双目角色交换）
+        let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
+        let mut thumb_rgba = Vec::new();
+        let (mut tw, mut th) = (0u32, 0u32);
+        if thumb_w > 0 && thumb_h > 0 {
+            if let Ok(Some(pair)) =
+                VideoFrameExtractor::extract_sample_frame_with_swap(path, 0, swap_eyes)
+            {
+                let mut pe = PreviewEngine::new(thumb_w, thumb_h);
+                pe.set_decoded_frame(Some(pair));
+                let rgb = pe.render_preview_buffer(
+                    Some(&metadata),
+                    0.0,
+                    PreviewMode::Equirectangular,
+                    0,
+                    PreviewRenderOptions::default(),
+                );
+                rgb_to_rgba(&rgb, &mut thumb_rgba);
+                tw = rgb.width();
+                th = rgb.height();
+            }
+        }
+
+        let probe = ClipProbeResult {
+            product_name,
+            dimensions,
+            color_space,
+            bit_depth,
+            total_frames,
+            fps,
+            duration_secs,
+            imu_samples: primary_imu_len as u32,
+            has_calibration: metadata.calibration.is_some(),
+            has_imu_track,
+            default_yaw_deg,
+            default_pitch_deg,
+            imu_curve,
+            thumb_width: tw,
+            thumb_height: th,
+            thumb_rgba,
+        };
+        Ok((probe, metadata, imu_track))
+    }
+
+    /// 探测任意 OSV/MP4 素材的真实元数据、IMU 曲线与首帧 2:1 缩略图。
+    pub fn probe_clip(path: &Path, thumb_w: u32, thumb_h: u32) -> Result<ClipProbeResult, String> {
+        Self::probe_clip_internal(path, thumb_w, thumb_h).map(|(probe, _, _)| probe)
+    }
+
+    /// 激活指定素材进入实时解码与预览管线。
+    pub fn activate_source(&self, path: &Path) -> Result<ClipProbeResult, String> {
+        let (probe, metadata, imu_track) = Self::probe_clip_internal(path, 0, 0)?;
+        let shared_meta = Arc::new(metadata.clone());
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_active(Some(path.to_path_buf()), Some(shared_meta), imu_track);
+        let _ = self.sender.send(WorkerCommand::LoadSource {
+            path: path.to_path_buf(),
+            metadata: Box::new(metadata),
+            total_frames: probe.total_frames,
+            fps: probe.fps,
+        });
+        Ok(probe)
+    }
+
+    /// 清空当前活动素材。
+    pub fn clear_source(&self) {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_active(None, None, None);
+        let _ = self.sender.send(WorkerCommand::ClearSource);
+    }
+
+    /// 异步启动当前活动素材的 360° EIS 消旋球面 FOE 速度方向分析（幂等、可随时取消）。
+    pub fn start_velocity_analysis(&self) {
+        let (path, meta, base_track, cancel) = {
+            let mut guard = self.imu_track.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.analysis_state.status != 0 {
+                // 已在分析中或已分析完成（含命中缓存），不重复启动。
+                return;
+            }
+            let (Some(path), Some(meta), Some(raw)) = (
+                guard.active_path.clone(),
+                guard.active_metadata.clone(),
+                guard.raw.clone(),
+            ) else {
+                return;
+            };
+            if meta.calibration.is_none() {
+                guard.analysis_state.status = 4;
+                guard.analysis_state.progress = 1.0;
+                return;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            guard.analysis_cancel = Some(Arc::clone(&cancel));
+            guard.analysis_state.status = 1;
+            guard.analysis_state.progress = 0.01;
+            (path, meta, raw, cancel)
+        };
+        self.notify.fire();
+
+        let cache_arc = Arc::clone(&self.imu_track);
+        let notify = self.notify;
+        let _ = thread::Builder::new()
+            .name("pano-velocity-foe".into())
+            .spawn(move || {
+                let mut last_reported = -1.0_f32;
+                let result =
+                    analyze_clip_velocity(&path, &meta, &base_track, &cancel, |progress| {
+                        if (progress - last_reported).abs() >= 0.04 || progress >= 0.99 {
+                            last_reported = progress;
+                            let mut g = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.active_path.as_deref() == Some(path.as_path())
+                                && g.analysis_state.status == 1
+                            {
+                                g.analysis_state.progress = progress.clamp(0.0, 1.0);
+                            }
+                            drop(g);
+                            notify.fire();
+                        }
+                    });
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                {
+                    let mut g = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    match result {
+                        Some(res) => {
+                            let status = match res.source {
+                                TrackSourceKind::VisualImuRigid => 2,
+                                TrackSourceKind::VisualFoe => 3,
+                                TrackSourceKind::ImuAttitude => 4,
+                            };
+                            g.apply_analyzed(&path, res.track, status);
+                        }
+                        None => {
+                            g.apply_analyzed(&path, base_track, 4);
+                        }
+                    }
+                }
+                notify.fire();
+            });
+    }
+
+    /// 读取当前活动素材的视觉-IMU 速度方向分析状态与进度。
+    pub fn velocity_analysis_state(&self) -> VelocityAnalysisState {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .analysis_state
+    }
+
+    /// 当前活动素材是否已提取有效移动方向轨迹。
+    pub fn has_imu_track(&self) -> bool {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .raw
+            .is_some()
+    }
+
+    /// 按**真实整数帧号 `frame_index`** 采样平滑后的移动速度方向 `(yaw_deg, pitch_deg)`，
+    /// 与 `preview.rs` 和 `pano-export` 1:1 帧锁对齐。
+    pub fn eval_imu_track_at_frame(
+        &self,
+        frame_index: u32,
+        smoothness: f32,
+        follow_pitch: bool,
+        reverse: bool,
+    ) -> Option<(f32, f32)> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.sample_at_frame(frame_index, follow_pitch, reverse)
+            })
+    }
+
+    /// 按归一化时间轴位置 `pos ∈ [0, 1]` 实时采样平滑后的移动方向 `(yaw_deg, pitch_deg)`。
+    pub fn eval_imu_track(
+        &self,
+        normalized_pos: f64,
+        smoothness: f32,
+        follow_pitch: bool,
+        reverse: bool,
+    ) -> Option<(f32, f32)> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.sample_at_normalized(normalized_pos, follow_pitch, reverse)
+            })
+    }
+
+    /// 生成供时间轴 GPU 曲线展示的 IMU 移动航向轨迹样点。
+    pub fn imu_track_curve(
+        &self,
+        smoothness: f32,
+        offset_yaw: f32,
+        reverse: bool,
+        sample_count: usize,
+    ) -> Vec<f32> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.preview_curve(sample_count, offset_yaw, reverse)
+            })
+            .unwrap_or_default()
+    }
+
+    /// 将当前 IMU 移动航向轨迹化简为可编辑关键帧集合。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_imu_keyframes(
+        &self,
+        smoothness: f32,
+        follow_pitch: bool,
+        reverse: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        roll: f32,
+        fov: f32,
+        max_error_deg: f32,
+        max_count: usize,
+    ) -> Vec<ImuKeyframePoint> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.simplify_keyframes(
+                    follow_pitch,
+                    reverse,
+                    offset_yaw,
+                    offset_pitch,
+                    roll,
+                    fov,
+                    max_error_deg,
+                    max_count,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// 生成供 `pano-export --reframe-keyframes` 使用的高精度 IMU 航向关键帧串。
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_imu_export_keyframes(
+        &self,
+        smoothness: f32,
+        follow_pitch: bool,
+        reverse: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        roll: f32,
+        fov: f32,
+    ) -> String {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.format_export_keyframes(
+                    follow_pitch,
+                    reverse,
+                    offset_yaw,
+                    offset_pitch,
+                    roll,
+                    fov,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// 设置算法资源包根目录（用于成片预览与导出）。
+    pub fn set_resource_root(&self, root: String) {
+        let _ = self.sender.send(WorkerCommand::SetResourceRoot(root));
+    }
+
+    /// 设置播放状态。
+    pub fn set_playing(&self, playing: bool) {
+        let _ = self.sender.send(WorkerCommand::SetPlaying(playing));
+    }
+
+    /// 切换播放/暂停。
+    pub fn toggle_play(&self) {
+        let _ = self.sender.send(WorkerCommand::TogglePlay);
+    }
+
+    /// 跳转帧号。
+    pub fn seek_frame(&self, frame_index: u32) {
+        let _ = self.sender.send(WorkerCommand::Seek(frame_index));
+    }
+
+    /// 更新拼接与检视模式。
+    pub fn set_stitch_options(&self, opts: StitchOptions) {
+        let _ = self.sender.send(WorkerCommand::SetOptions(opts));
+    }
+
+    /// 读取播放状态快照。
+    pub fn snapshot(&self) -> PlaybackSnapshot {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 读取最新 RGB 直方图。
+    pub fn histogram(&self) -> HistogramSnapshot {
+        *self.histogram.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 读取最新错误信息。
+    pub fn last_error(&self) -> String {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 若存在更新的帧代次，拷贝 RGBA8 像素并返回新代次号。
+    pub fn copy_frame_if_newer(
+        &self,
+        last_generation: u64,
+        dst: &mut [u8],
+    ) -> Option<(u64, u32, u32, u32)> {
+        let current_gen = self.frame_gen.load(Ordering::Acquire);
+        if current_gen == 0 || current_gen == last_generation {
+            return None;
+        }
+        let guard = self.frame_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == last_generation
+            || guard.rgba.is_empty()
+            || dst.len() < guard.rgba.len()
+        {
+            return None;
+        }
+        dst[..guard.rgba.len()].copy_from_slice(&guard.rgba);
+        Some((
+            guard.generation,
+            guard.width,
+            guard.height,
+            guard.source_kind as u32,
+        ))
+    }
+
+    /// 启动真实生产导出任务。
+    pub fn start_export(&self, config: ExportTaskConfig) {
+        self.cancel_export();
+        {
+            let mut st = self.export_state.lock().unwrap_or_else(|e| e.into_inner());
+            *st = ExportStateSnapshot {
+                is_exporting: true,
+                is_finished: false,
+                has_error: false,
+                progress_ratio: 0.0,
+                current_frame: 0,
+                total_frames: config.max_frames as u32,
+                fps: 0.0,
+                status: "启动导出…".to_string(),
+                detail: String::new(),
+            };
+        }
+        self.notify.fire();
+
+        let state_arc = Arc::clone(&self.export_state);
+        let notify = self.notify;
+        let handle = start_export_task(config, move |update: ProgressUpdate| {
+            {
+                let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+                st.current_frame = update.current_frame as u32;
+                st.total_frames = update.total_frames as u32;
+                st.progress_ratio = update.progress_ratio.clamp(0.0, 1.0);
+                st.fps = update.fps;
+                st.status = update.status;
+                if !update.detail.is_empty() {
+                    st.detail = update.detail;
+                }
+                st.is_finished = update.is_finished;
+                st.is_exporting = !update.is_finished;
+                st.has_error = update.error_message.is_some();
+            }
+            notify.fire();
+        });
+        *self.active_export.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    /// 取消当前导出任务。
+    pub fn cancel_export(&self) {
+        if let Some(handle) = self
+            .active_export
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.cancel();
+            drop(handle);
+        }
+        let mut st = self.export_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.is_exporting {
+            st.is_exporting = false;
+            st.is_finished = true;
+            st.status = "已取消".to_string();
+        }
+    }
+
+    /// 查询当前导出状态。
+    pub fn export_state(&self) -> ExportStateSnapshot {
+        self.export_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for WorkbenchEngine {
+    fn drop(&mut self) {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_running();
+        self.cancel_export();
+        let _ = self.sender.send(WorkerCommand::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// 运行时探测真实 GPU 硬件后端。
+fn detect_gpu_backend() -> u8 {
+    #[cfg(target_vendor = "apple")]
+    {
+        if pano_provider_metal::probe_device().is_some() {
+            1 // Metal
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        if pano_provider_nvidia::nvdec_available() {
+            2 // CUDA
+        } else {
+            0
+        }
+    }
+}
+
+/// 计算素材打开时的默认视角：始终对准第 0 帧前置主镜头方向；
+/// 相机处于常规水平/微倾姿态（`|pitch| <= 45°`）时保持水平地平线（`pitch = 0°`），
+/// 垂直/大倾角安装时跟随前置镜头俯仰角。
+fn compute_front_lens_default_view(metadata: &VideoMetadata) -> (f32, f32) {
+    let config = Oq101Configuration {
+        input_width: 3840,
+        input_height: 3840,
+        mesh_width: 64,
+        mesh_height: 64,
+        ..Oq101Configuration::default()
+    };
+    let Ok(sources) = make_oq101_geometry_sources(metadata, &config) else {
+        return (0.0, 0.0);
+    };
+    let Ok(attitudes) = make_oq101_frame_attitudes(metadata, &sources, 0) else {
+        return (0.0, 0.0);
+    };
+    let Ok(eis) =
+        compose_eis_and_horizontal_rotation(&attitudes.global_attitude, &sources.setup.fine_tuning)
+    else {
+        return (0.0, 0.0);
+    };
+    let studio_view = compose_studio_view_matrix(&sources.setup.direction, &eis);
+    let identity = GlobalRotation3 {
+        values: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    };
+    let Ok(rot) = osmo360_global_rotation(&studio_view, &identity) else {
+        return (0.0, 0.0);
+    };
+    let (yaw, pitch, _) = front_lens_angles_from_global(&rot);
+    if pitch.abs() <= 45.0 {
+        (yaw, 0.0)
+    } else {
+        (yaw, pitch)
+    }
+}
+
+/// 从真实 `VideoMetadata.imu_frames` 提取归一化角速度波动曲线（96 采样点，0.0=静止 .. 1.0=剧烈转动）。
+fn extract_imu_motion_curve(metadata: &VideoMetadata) -> [f32; IMU_CURVE_SAMPLES] {
+    let mut curve = [0.0f32; IMU_CURVE_SAMPLES];
+    let frames = primary_imu_frames(metadata);
+    if frames.len() < 2 {
+        return curve;
+    }
+
+    let mut quats = Vec::with_capacity(frames.len());
+    for f in frames {
+        if let Some(att) = f.preferred_attitude() {
+            if let Some(q) = att.imu_to_world.first() {
+                quats.push(*q);
+            }
+        }
+    }
+    if quats.len() < 2 {
+        return curve;
+    }
+
+    let mut deltas: Vec<f32> = Vec::with_capacity(quats.len() - 1);
+    let mut max_delta = 1e-4_f32;
+    for pair in quats.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let dot = (a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z)
+            .abs()
+            .clamp(0.0, 1.0);
+        let angle = (2.0 * dot.acos()) as f32;
+        if angle.is_finite() {
+            max_delta = max_delta.max(angle);
+            deltas.push(angle);
+        } else {
+            deltas.push(0.0);
+        }
+    }
+
+    let n = deltas.len();
+    for (bin, slot) in curve.iter_mut().enumerate() {
+        let start = bin * n / IMU_CURVE_SAMPLES;
+        let end = (((bin + 1) * n) / IMU_CURVE_SAMPLES).max(start + 1).min(n);
+        let sum: f32 = deltas[start..end].iter().sum();
+        let mean = sum / (end - start) as f32;
+        *slot = (mean / max_delta).clamp(0.0, 1.0);
+    }
+    curve
+}
+
+/// 计算当前帧的真实 64-bin RGB 直方图（下采样步长 8，单帧 <0.2ms）。
+fn compute_histogram(rgba: &[u8]) -> HistogramSnapshot {
+    let mut r_cnt = [0u32; HISTOGRAM_BINS];
+    let mut g_cnt = [0u32; HISTOGRAM_BINS];
+    let mut b_cnt = [0u32; HISTOGRAM_BINS];
+    let step = 8 * 4;
+    let mut i = 0;
+    while i + 3 < rgba.len() {
+        r_cnt[(rgba[i] as usize) >> 2] += 1;
+        g_cnt[(rgba[i + 1] as usize) >> 2] += 1;
+        b_cnt[(rgba[i + 2] as usize) >> 2] += 1;
+        i += step;
+    }
+    let peak = r_cnt
+        .iter()
+        .chain(g_cnt.iter())
+        .chain(b_cnt.iter())
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut out = HistogramSnapshot::default();
+    for k in 0..HISTOGRAM_BINS {
+        out.r[k] = (u64::from(r_cnt[k]) * 1000 / u64::from(peak)) as u32;
+        out.g[k] = (u64::from(g_cnt[k]) * 1000 / u64::from(peak)) as u32;
+        out.b[k] = (u64::from(b_cnt[k]) * 1000 / u64::from(peak)) as u32;
+    }
+    out
+}
+
+struct DecodeSession {
+    path: PathBuf,
+    swap_eyes: bool,
+    demuxer: Option<Demuxer>,
+    decoder: Option<DualEyeDecoder>,
+}
+
+impl DecodeSession {
+    fn new(path: PathBuf, swap_eyes: bool) -> Self {
+        let mut s = Self {
+            path,
+            swap_eyes,
+            demuxer: None,
+            decoder: None,
+        };
+        s.reset();
+        s
+    }
+
+    fn reset(&mut self) {
+        self.demuxer = None;
+        self.decoder = None;
+        let path_str = self.path.to_string_lossy();
+        let Ok(demuxer) = Demuxer::open(&path_str) else {
+            return;
+        };
+        let info = demuxer.info();
+        let Some(decoder) = DualEyeDecoder::new_with_swap(
+            &info.camera_streams[1],
+            &info.camera_streams[0],
+            self.swap_eyes,
+        ) else {
+            return;
+        };
+        self.decoder = Some(decoder);
+        self.demuxer = Some(demuxer);
+    }
+
+    fn pair_count(&self) -> usize {
+        self.decoder.as_ref().map_or(0, DualEyeDecoder::pair_count)
+    }
+
+    fn next_frame_pair(&mut self) -> Option<DecodedFramePair> {
+        loop {
+            if let Some(decoder) = self.decoder.as_mut() {
+                if let Some(pair) = decoder.next_pair() {
+                    return Some(pair);
+                }
+            } else {
+                return None;
+            }
+            let read = self.demuxer.as_mut()?.read_packet();
+            match read {
+                Ok(Some(DemuxedPacket::Camera(pkt))) => {
+                    if let Some(decoder) = self.decoder.as_mut() {
+                        decoder.push(&pkt);
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => {
+                    self.reset();
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn seek_to(&mut self, target: usize) -> Option<DecodedFramePair> {
+        if target < self.pair_count() {
+            self.reset();
+        }
+        let mut last = None;
+        while self.pair_count() <= target {
+            match self.next_frame_pair() {
+                Some(pair) => last = Some(pair),
+                None => break,
+            }
+        }
+        last
+    }
+}
+
+fn rgb_to_rgba(rgb: &RgbImage, out: &mut Vec<u8>) {
+    let src = rgb.as_bytes();
+    let px_count = (rgb.width() as usize) * (rgb.height() as usize);
+    out.resize(px_count * 4, 255);
+    for (i, chunk) in src.chunks_exact(3).enumerate() {
+        let o = i * 4;
+        out[o] = chunk[0];
+        out[o + 1] = chunk[1];
+        out[o + 2] = chunk[2];
+        out[o + 3] = 255;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_frame(
+    slot: &Arc<Mutex<FrameBufferSlot>>,
+    gen_atomic: &Arc<AtomicU64>,
+    histogram: &Arc<Mutex<HistogramSnapshot>>,
+    state: &Arc<Mutex<PlaybackSnapshot>>,
+    notify: NotifyCallback,
+    width: u32,
+    height: u32,
+    source_kind: FrameSourceKind,
+    rgba: Vec<u8>,
+    frame_index: u32,
+    is_loading: bool,
+) {
+    let hist = compute_histogram(&rgba);
+    let next_gen = gen_atomic.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = next_gen;
+        guard.width = width;
+        guard.height = height;
+        guard.source_kind = source_kind;
+        guard.rgba = rgba;
+    }
+    *histogram.lock().unwrap_or_else(|e| e.into_inner()) = hist;
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.frame_generation = next_gen;
+        st.frame_width = width;
+        st.frame_height = height;
+        st.source_kind = source_kind as u32;
+        st.frame_index = frame_index;
+        st.is_loading = is_loading;
+    }
+    notify.fire();
+}
+
+fn run_worker_loop(
+    rx: Receiver<WorkerCommand>,
+    frame_slot: Arc<Mutex<FrameBufferSlot>>,
+    frame_gen: Arc<AtomicU64>,
+    histogram: Arc<Mutex<HistogramSnapshot>>,
+    state: Arc<Mutex<PlaybackSnapshot>>,
+    last_error: Arc<Mutex<String>>,
+    notify: NotifyCallback,
+) {
+    let mut preview = PreviewEngine::new(PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    let mut session: Option<DecodeSession> = None;
+    let mut stitched_stream: Option<StitchedViewportStream> = None;
+    let mut stitched_target: Option<u32> = None;
+    let mut current_path: Option<PathBuf> = None;
+    let mut metadata: Option<VideoMetadata> = None;
+    let mut resource_root = String::new();
+    let mut opts = StitchOptions::default();
+
+    let mut is_playing = false;
+    let mut current_frame: u32 = 0;
+    let mut total_frames: u32 = 0;
+    let mut frame_period = Duration::from_secs_f32(1.0 / 30.0);
+    let mut last_tick = Instant::now();
+    let mut rgba_scratch = Vec::new();
+
+    let render_fast = |preview: &mut PreviewEngine,
+                       meta: Option<&VideoMetadata>,
+                       opts: StitchOptions,
+                       frame_idx: u32,
+                       scratch: &mut Vec<u8>| {
+        let (mode, kind) = match opts.inspect_mode {
+            1 => (PreviewMode::SeamBlend, FrameSourceKind::SeamInspect),
+            2 => (PreviewMode::DualFisheye, FrameSourceKind::DualFisheye),
+            _ => (
+                PreviewMode::Equirectangular,
+                FrameSourceKind::Equirectangular,
+            ),
+        };
+        let render_opts = PreviewRenderOptions {
+            high_precision: opts.stitch_mode == 2,
+            horizon_correct: opts.horizon_correct,
+            stabilize: opts.stabilize,
+            achromatization: opts.achromatization,
+            pitch_deg: 0.0,
+            fov_deg: 90.0,
+            undistort_slave: false,
+            undistort: true,
+        };
+        let rgb = preview.render_preview_buffer(meta, 0.0, mode, frame_idx as usize, render_opts);
+        rgb_to_rgba(&rgb, scratch);
+        (rgb.width(), rgb.height(), kind, scratch.clone())
+    };
+
+    loop {
+        let active_stitched = opts.inspect_mode == 4 && stitched_stream.is_some();
+        let cmd = if is_playing || active_stitched {
+            rx.try_recv().ok()
+        } else {
+            rx.recv_timeout(Duration::from_millis(50)).ok()
+        };
+
+        if let Some(cmd) = cmd {
+            match cmd {
+                WorkerCommand::Shutdown => break,
+                WorkerCommand::SetResourceRoot(r) => {
+                    resource_root = r;
+                }
+                WorkerCommand::ClearSource => {
+                    is_playing = false;
+                    session = None;
+                    stitched_stream = None;
+                    stitched_target = None;
+                    current_path = None;
+                    metadata = None;
+                    preview.set_decoded_frame(None);
+                    current_frame = 0;
+                    total_frames = 0;
+                    frame_gen.store(0, Ordering::Release);
+                    {
+                        let mut slot = frame_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        slot.generation = 0;
+                        slot.width = 0;
+                        slot.height = 0;
+                        slot.rgba.clear();
+                    }
+                    *histogram.lock().unwrap_or_else(|e| e.into_inner()) =
+                        HistogramSnapshot::default();
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.has_real_source = false;
+                        st.is_playing = false;
+                        st.is_loading = false;
+                        st.frame_generation = 0;
+                        st.frame_width = 0;
+                        st.frame_height = 0;
+                        st.frame_index = 0;
+                        st.total_frames = 0;
+                    }
+                    notify.fire();
+                }
+                WorkerCommand::SetPlaying(p) => {
+                    is_playing = p && current_path.is_some();
+                    last_tick = Instant::now();
+                    state.lock().unwrap_or_else(|e| e.into_inner()).is_playing = is_playing;
+                    notify.fire();
+                }
+                WorkerCommand::TogglePlay => {
+                    is_playing = !is_playing && current_path.is_some();
+                    last_tick = Instant::now();
+                    state.lock().unwrap_or_else(|e| e.into_inner()).is_playing = is_playing;
+                    notify.fire();
+                }
+                WorkerCommand::LoadSource {
+                    path,
+                    metadata: meta,
+                    total_frames: tf,
+                    fps,
+                } => {
+                    is_playing = false;
+                    stitched_stream = None;
+                    stitched_target = None;
+                    total_frames = tf.max(1);
+                    let content_fps = fps.clamp(1.0, 240.0);
+                    frame_period = Duration::from_secs_f32(1.0 / content_fps);
+                    current_frame = 0;
+                    current_path = Some(path.clone());
+                    metadata = Some(*meta);
+                    last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.is_playing = false;
+                        st.is_loading = true;
+                        st.has_real_source = true;
+                        st.total_frames = total_frames;
+                        st.content_fps = content_fps;
+                        st.frame_index = 0;
+                    }
+                    notify.fire();
+
+                    if opts.inspect_mode == 4 {
+                        match StitchedViewportStream::open(&path, &resource_root, opts) {
+                            Ok(stream) => {
+                                stitched_stream = Some(stream);
+                                stitched_target = Some(0);
+                            }
+                            Err(e) => {
+                                *last_error.lock().unwrap_or_else(|e2| e2.into_inner()) = e;
+                                state.lock().unwrap_or_else(|e2| e2.into_inner()).is_loading =
+                                    false;
+                                notify.fire();
+                            }
+                        }
+                    } else {
+                        let swap_eyes = metadata
+                            .as_ref()
+                            .is_some_and(|m| studio1211_eye_roles_swapped(&m.product_schema));
+                        let mut sess = DecodeSession::new(path, swap_eyes);
+                        let first = sess.seek_to(0);
+                        preview.set_decoded_frame(first);
+                        session = Some(sess);
+                        let (w, h, kind, rgba) = render_fast(
+                            &mut preview,
+                            metadata.as_ref(),
+                            opts,
+                            0,
+                            &mut rgba_scratch,
+                        );
+                        publish_frame(
+                            &frame_slot,
+                            &frame_gen,
+                            &histogram,
+                            &state,
+                            notify,
+                            w,
+                            h,
+                            kind,
+                            rgba,
+                            0,
+                            false,
+                        );
+                    }
+                }
+                WorkerCommand::Seek(mut target) => {
+                    while let Ok(next_cmd) = rx.try_recv() {
+                        match next_cmd {
+                            WorkerCommand::Seek(t) => target = t,
+                            WorkerCommand::SetOptions(o) => opts = o,
+                            WorkerCommand::SetPlaying(p) => is_playing = p,
+                            WorkerCommand::Shutdown => return,
+                            _ => break,
+                        }
+                    }
+                    if current_path.is_none() {
+                        continue;
+                    }
+                    current_frame = target.min(total_frames.saturating_sub(1));
+                    state.lock().unwrap_or_else(|e| e.into_inner()).is_loading = true;
+                    notify.fire();
+
+                    if opts.inspect_mode == 4 {
+                        if let Some(path) = &current_path {
+                            let need_reopen = stitched_stream
+                                .as_ref()
+                                .is_none_or(|s| current_frame < s.next_frame);
+                            if need_reopen {
+                                stitched_stream = None;
+                                match StitchedViewportStream::open(path, &resource_root, opts) {
+                                    Ok(s) => stitched_stream = Some(s),
+                                    Err(e) => {
+                                        *last_error.lock().unwrap_or_else(|e2| e2.into_inner()) = e;
+                                        state
+                                            .lock()
+                                            .unwrap_or_else(|e2| e2.into_inner())
+                                            .is_loading = false;
+                                        notify.fire();
+                                    }
+                                }
+                            }
+                            stitched_target = Some(current_frame);
+                        }
+                    } else {
+                        if let Some(sess) = session.as_mut() {
+                            if let Some(pair) = sess.seek_to(current_frame as usize) {
+                                preview.set_decoded_frame(Some(pair));
+                            }
+                        }
+                        let (w, h, kind, rgba) = render_fast(
+                            &mut preview,
+                            metadata.as_ref(),
+                            opts,
+                            current_frame,
+                            &mut rgba_scratch,
+                        );
+                        publish_frame(
+                            &frame_slot,
+                            &frame_gen,
+                            &histogram,
+                            &state,
+                            notify,
+                            w,
+                            h,
+                            kind,
+                            rgba,
+                            current_frame,
+                            false,
+                        );
+                    }
+                }
+                WorkerCommand::SetOptions(new_opts) => {
+                    let changed = opts != new_opts;
+                    opts = new_opts;
+                    if !changed || current_path.is_none() {
+                        continue;
+                    }
+                    last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    if opts.inspect_mode == 4 {
+                        stitched_stream = None;
+                        state.lock().unwrap_or_else(|e| e.into_inner()).is_loading = true;
+                        notify.fire();
+                        if let Some(path) = &current_path {
+                            match StitchedViewportStream::open(path, &resource_root, opts) {
+                                Ok(s) => {
+                                    stitched_stream = Some(s);
+                                    stitched_target = Some(current_frame);
+                                }
+                                Err(e) => {
+                                    *last_error.lock().unwrap_or_else(|e2| e2.into_inner()) = e;
+                                    state.lock().unwrap_or_else(|e2| e2.into_inner()).is_loading =
+                                        false;
+                                    notify.fire();
+                                }
+                            }
+                        }
+                    } else {
+                        stitched_stream = None;
+                        stitched_target = None;
+                        if session.is_none() {
+                            if let Some(path) = &current_path {
+                                let swap_eyes = metadata.as_ref().is_some_and(|m| {
+                                    studio1211_eye_roles_swapped(&m.product_schema)
+                                });
+                                let mut sess = DecodeSession::new(path.clone(), swap_eyes);
+                                if let Some(pair) = sess.seek_to(current_frame as usize) {
+                                    preview.set_decoded_frame(Some(pair));
+                                }
+                                session = Some(sess);
+                            }
+                        }
+                        let (w, h, kind, rgba) = render_fast(
+                            &mut preview,
+                            metadata.as_ref(),
+                            opts,
+                            current_frame,
+                            &mut rgba_scratch,
+                        );
+                        publish_frame(
+                            &frame_slot,
+                            &frame_gen,
+                            &histogram,
+                            &state,
+                            notify,
+                            w,
+                            h,
+                            kind,
+                            rgba,
+                            current_frame,
+                            false,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 生产成片流拉帧（inspect_mode == 4）
+        if opts.inspect_mode == 4 {
+            if let Some(stream) = stitched_stream.as_mut() {
+                let want_frame = stitched_target.is_some()
+                    || (is_playing && last_tick.elapsed() >= frame_period);
+                if want_frame {
+                    match stream.frames.try_recv() {
+                        Ok(Ok(pixels)) => {
+                            let idx = stream.next_frame;
+                            stream.next_frame += 1;
+                            if stitched_target.is_some_and(|t| idx < t) {
+                                continue;
+                            }
+                            stitched_target = None;
+                            current_frame = idx;
+                            let dt = last_tick.elapsed().as_secs_f32().max(0.001);
+                            last_tick = Instant::now();
+                            state.lock().unwrap_or_else(|e| e.into_inner()).playback_fps = 1.0 / dt;
+                            publish_frame(
+                                &frame_slot,
+                                &frame_gen,
+                                &histogram,
+                                &state,
+                                notify,
+                                STITCHED_W as u32,
+                                STITCHED_H as u32,
+                                FrameSourceKind::Equirectangular,
+                                pixels,
+                                idx,
+                                false,
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            *last_error.lock().unwrap_or_else(|e2| e2.into_inner()) =
+                                format!("成片预览失败：{e}");
+                            stitched_stream = None;
+                            stitched_target = None;
+                            is_playing = false;
+                            let mut st = state.lock().unwrap_or_else(|e2| e2.into_inner());
+                            st.is_playing = false;
+                            st.is_loading = false;
+                            notify.fire();
+                        }
+                        Err(TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(4));
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            let err = stream
+                                .error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if !err.is_empty() {
+                                *last_error.lock().unwrap_or_else(|e| e.into_inner()) = err;
+                            }
+                            stitched_stream = None;
+                            stitched_target = None;
+                            is_playing = false;
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.is_playing = false;
+                            st.is_loading = false;
+                            notify.fire();
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(6));
+                }
+            }
+            continue;
+        }
+
+        // 实时硬解流式播放（inspect_mode 0..=3）
+        if is_playing && current_path.is_some() {
+            let elapsed = last_tick.elapsed();
+            if elapsed < frame_period {
+                thread::sleep((frame_period - elapsed).min(Duration::from_millis(6)));
+                continue;
+            }
+            let dt = last_tick.elapsed().as_secs_f32().max(0.001);
+            last_tick = Instant::now();
+            if let Some(sess) = session.as_mut() {
+                if let Some(pair) = sess.next_frame_pair() {
+                    current_frame = pair.frame_index as u32;
+                    preview.set_decoded_frame(Some(pair));
+                    let (w, h, kind, rgba) = render_fast(
+                        &mut preview,
+                        metadata.as_ref(),
+                        opts,
+                        current_frame,
+                        &mut rgba_scratch,
+                    );
+                    state.lock().unwrap_or_else(|e| e.into_inner()).playback_fps = 1.0 / dt;
+                    publish_frame(
+                        &frame_slot,
+                        &frame_gen,
+                        &histogram,
+                        &state,
+                        notify,
+                        w,
+                        h,
+                        kind,
+                        rgba,
+                        current_frame,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_starts_empty_without_demo_frames() {
+        let engine = WorkbenchEngine::new(None, std::ptr::null_mut());
+        let snap = engine.snapshot();
+        assert!(!snap.has_real_source);
+        assert_eq!(snap.frame_generation, 0);
+        assert_eq!(snap.total_frames, 0);
+        assert!(!snap.is_playing);
+        assert!(engine.last_error().is_empty());
+    }
+
+    #[test]
+    fn histogram_normalizes_peak_to_1000() {
+        let mut rgba = vec![0u8; 64 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 252; // bin 63
+            px[1] = 128; // bin 32
+            px[2] = 0; // bin 0
+            px[3] = 255;
+        }
+        let h = compute_histogram(&rgba);
+        assert_eq!(h.r[63], 1000);
+        assert_eq!(h.g[32], 1000);
+        assert_eq!(h.b[0], 1000);
+        assert_eq!(h.r[0], 0);
+    }
+
+    #[test]
+    fn probe_missing_file_returns_error() {
+        let err = WorkbenchEngine::probe_clip(Path::new("/nonexistent/missing.osv"), 160, 80)
+            .expect_err("missing file should fail");
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn front_lens_angles_point_directly_at_master_pole() {
+        use pano_contracts::{ReframeCamera, sphere_direction_to_cylinder_uv};
+
+        // 覆盖标准前向、侧向 90°、反向 180° 与大倾角等多种机身全局旋转矩阵。
+        let cases: [[f32; 9]; 4] = [
+            // Ry(-pi/2): 常规直立，前置主目朝 ERP 中心 yaw=0°
+            [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            // 侧转 90°: 前置主目朝 yaw=+90°
+            [0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+            // 反向 180°: 前置主目朝 yaw=±180°
+            [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+            // 单位矩阵（无全局旋转）: 前置主目在天顶 pitch=+90°
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        ];
+        for values in cases {
+            let global = GlobalRotation3 { values };
+            let (yaw_deg, pitch_deg, _) = front_lens_angles_from_global(&global);
+            let cam = ReframeCamera {
+                yaw_deg,
+                pitch_deg,
+                roll_deg: 0.0,
+                ..ReframeCamera::default()
+            };
+            let m = cam
+                .compose_reframe_matrix(&global)
+                .expect("valid reframe matrix");
+            let r = [m[2], m[5], m[8]]; // M_reframe * [0, 0, 1]
+            let uv = sphere_direction_to_cylinder_uv(r).expect("valid cylinder uv");
+            assert!(
+                (uv[1] - 1.0).abs() < 1e-3,
+                "expected master pole v_cyl=1.0, got {} (yaw={yaw_deg}, pitch={pitch_deg})",
+                uv[1]
+            );
+        }
+    }
+}

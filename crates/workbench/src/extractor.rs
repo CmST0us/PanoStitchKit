@@ -59,6 +59,7 @@ struct StampedFrame {
 pub struct DualEyeDecoder {
     master: HevcDecoder,
     slave: HevcDecoder,
+    swap_eyes: bool,
     master_frames: VecDeque<StampedFrame>,
     slave_frames: VecDeque<StampedFrame>,
     master_done: Vec<DecodedFrame>,
@@ -69,18 +70,32 @@ pub struct DualEyeDecoder {
 impl DualEyeDecoder {
     /// 由两路流信息建解码器；任一创建失败返回 `None`。
     pub fn new(master_stream: &CameraStreamInfo, slave_stream: &CameraStreamInfo) -> Option<Self> {
+        Self::new_with_swap(master_stream, slave_stream, false)
+    }
+
+    /// 由两路流信息建解码器；`swap_eyes = true` 时交换 Master/Slave 逻辑角色（适配 `oq102`）。
+    pub fn new_with_swap(
+        master_stream: &CameraStreamInfo,
+        slave_stream: &CameraStreamInfo,
+        swap_eyes: bool,
+    ) -> Option<Self> {
+        let (m_stream, s_stream) = if swap_eyes {
+            (slave_stream, master_stream)
+        } else {
+            (master_stream, slave_stream)
+        };
         #[cfg(target_vendor = "apple")]
         let master = HevcDecoder::create(&HevcDecoderConfig {
-            parameter_sets: master_stream.parameter_sets.clone(),
-            color: master_stream.color,
+            parameter_sets: m_stream.parameter_sets.clone(),
+            color: m_stream.color,
             require_hardware: false,
             retain_native: false,
         })
         .ok()?;
         #[cfg(target_vendor = "apple")]
         let slave = HevcDecoder::create(&HevcDecoderConfig {
-            parameter_sets: slave_stream.parameter_sets.clone(),
-            color: slave_stream.color,
+            parameter_sets: s_stream.parameter_sets.clone(),
+            color: s_stream.color,
             require_hardware: false,
             retain_native: false,
         })
@@ -93,14 +108,14 @@ impl DualEyeDecoder {
             let master = HevcDecoder::create(
                 context.clone(),
                 &HevcDecoderConfig {
-                    parameter_sets: master_stream.parameter_sets.clone(),
+                    parameter_sets: m_stream.parameter_sets.clone(),
                 },
             )
             .ok()?;
             let slave = HevcDecoder::create(
                 context,
                 &HevcDecoderConfig {
-                    parameter_sets: slave_stream.parameter_sets.clone(),
+                    parameter_sets: s_stream.parameter_sets.clone(),
                 },
             )
             .ok()?;
@@ -109,6 +124,7 @@ impl DualEyeDecoder {
         Some(Self {
             master,
             slave,
+            swap_eyes,
             master_frames: VecDeque::new(),
             slave_frames: VecDeque::new(),
             master_done: Vec::new(),
@@ -122,36 +138,7 @@ impl DualEyeDecoder {
         self.pair_count
     }
 
-    /// 喂入一路相机包并把已解出的帧按 PTS 插入对应队列。
-    pub fn push(&mut self, cam_pkt: &CameraVideoPacket) {
-        let (dec, done, queue) = match cam_pkt.camera {
-            Camera::Camera00Master => (
-                &mut self.master,
-                &mut self.master_done,
-                &mut self.master_frames,
-            ),
-            Camera::Camera01Slave => (
-                &mut self.slave,
-                &mut self.slave_done,
-                &mut self.slave_frames,
-            ),
-        };
-        #[cfg(target_vendor = "apple")]
-        let _ = dec.decode(
-            &cam_pkt.sample.data,
-            cam_pkt.sample.presentation_time,
-            cam_pkt.sample.decode_time,
-            cam_pkt.sample.duration,
-            done,
-        );
-        #[cfg(not(target_vendor = "apple"))]
-        let _ = dec.decode(
-            &cam_pkt.sample.data,
-            cam_pkt.sample.presentation_time,
-            cam_pkt.sample.duration,
-            cam_pkt.sample.keyframe,
-            done,
-        );
+    fn ingest_completed(done: &mut Vec<DecodedFrame>, queue: &mut VecDeque<StampedFrame>) {
         for frame in done.drain(..) {
             #[cfg(target_vendor = "apple")]
             let host = frame.host;
@@ -170,6 +157,85 @@ impl DualEyeDecoder {
                 );
             }
         }
+    }
+
+    /// 喂入一路相机包并把已解出的帧按 PTS 插入对应队列。
+    pub fn push(&mut self, cam_pkt: &CameraVideoPacket) {
+        let is_master = match cam_pkt.camera {
+            Camera::Camera00Master => !self.swap_eyes,
+            Camera::Camera01Slave => self.swap_eyes,
+        };
+        let (dec, done, queue) = if is_master {
+            (
+                &mut self.master,
+                &mut self.master_done,
+                &mut self.master_frames,
+            )
+        } else {
+            (
+                &mut self.slave,
+                &mut self.slave_done,
+                &mut self.slave_frames,
+            )
+        };
+        #[cfg(target_vendor = "apple")]
+        let _ = dec.decode(
+            &cam_pkt.sample.data,
+            cam_pkt.sample.presentation_time,
+            cam_pkt.sample.decode_time,
+            cam_pkt.sample.duration,
+            done,
+        );
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = dec.decode(
+            &cam_pkt.sample.data,
+            cam_pkt.sample.presentation_time,
+            cam_pkt.sample.duration,
+            cam_pkt.sample.keyframe,
+            done,
+        );
+        Self::ingest_completed(done, queue);
+    }
+
+    /// 排空单路当前 GOP 的延迟重排帧，供跳跃 GOP 分析在下一 IDR 恢复。
+    pub fn flush_eye_gop(&mut self, camera: Camera) {
+        let is_master = match camera {
+            Camera::Camera00Master => !self.swap_eyes,
+            Camera::Camera01Slave => self.swap_eyes,
+        };
+        let (dec, done, queue) = if is_master {
+            (
+                &mut self.master,
+                &mut self.master_done,
+                &mut self.master_frames,
+            )
+        } else {
+            (
+                &mut self.slave,
+                &mut self.slave_done,
+                &mut self.slave_frames,
+            )
+        };
+        #[cfg(target_vendor = "apple")]
+        {
+            let _ = dec.flush_gop(done);
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = dec;
+        }
+        Self::ingest_completed(done, queue);
+    }
+
+    /// 排空双路在途解码帧。
+    pub fn flush_all(&mut self) {
+        #[cfg(target_vendor = "apple")]
+        {
+            let _ = self.master.flush_gop(&mut self.master_done);
+            let _ = self.slave.flush_gop(&mut self.slave_done);
+        }
+        Self::ingest_completed(&mut self.master_done, &mut self.master_frames);
+        Self::ingest_completed(&mut self.slave_done, &mut self.slave_frames);
     }
 
     /// 取下一个 PTS 对齐的双目帧对（按时间顺序）；暂无配对时返回 `None`。
@@ -216,6 +282,15 @@ impl VideoFrameExtractor {
         path: &Path,
         target_frame: usize,
     ) -> Result<Option<DecodedFramePair>> {
+        Self::extract_sample_frame_with_swap(path, target_frame, false)
+    }
+
+    /// 同 [`Self::extract_sample_frame`]，支持按机型（`oq102`）交换 Master/Slave 逻辑角色。
+    pub fn extract_sample_frame_with_swap(
+        path: &Path,
+        target_frame: usize,
+        swap_eyes: bool,
+    ) -> Result<Option<DecodedFramePair>> {
         let path_str = path.to_string_lossy();
         let mut demuxer = match Demuxer::open(&path_str) {
             Ok(d) => d,
@@ -223,9 +298,11 @@ impl VideoFrameExtractor {
         };
 
         let info = demuxer.info();
-        let Some(mut decoder) =
-            DualEyeDecoder::new(&info.camera_streams[1], &info.camera_streams[0])
-        else {
+        let Some(mut decoder) = DualEyeDecoder::new_with_swap(
+            &info.camera_streams[1],
+            &info.camera_streams[0],
+            swap_eyes,
+        ) else {
             return Ok(None);
         };
 
