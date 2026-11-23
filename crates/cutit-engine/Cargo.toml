@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
+[package]
+name = "cutit-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "cutit_engine"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+# 架构红线：上层核心引擎只能依赖平台抽象层 cutit-pal，严禁直接依赖任何平台硬件 crate！
+cutit-pal = { path = "../cutit-pal" }
+
+[lints]
+workspace = true

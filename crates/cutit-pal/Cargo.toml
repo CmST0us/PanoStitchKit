@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
+[package]
+name = "cutit-pal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "cutit_pal"
+path = "src/lib.rs"
+
+[dependencies]
+pano-workbench = { path = "../workbench" }
+pano-provider-metal = { path = "../provider-metal" }
+pano-provider-apple-video = { path = "../provider-apple-video" }
+pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
+pano-provider-nvidia = { path = "../provider-nvidia" }
+png = "0.18"
+
+[lints]
+workspace = true

@@ -2,6 +2,7 @@
 /build/
 /dist/
 /apps/workbench-qt/build/
+/apps/cutit/build/
 
 # Python bytecode and macOS metadata
 __pycache__/
