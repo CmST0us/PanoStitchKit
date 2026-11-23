@@ -206,6 +206,139 @@ int32_t pano_wb_format_imu_keyframes(
     char *out_buf,
     size_t out_cap);
 
+typedef struct PanoSubjectTrackRequestC {
+    uint32_t anchor_frame;
+    uint32_t start_frame;
+    uint32_t end_frame;
+    float box_u0;
+    float box_v0;
+    float box_u1;
+    float box_v1;
+    float yaw_deg;
+    float pitch_deg;
+    float roll_deg;
+    float fov_deg;
+    float aspect;
+    int32_t render_mode;
+    int16_t target_class_id; // -1=自动/自定义, 0..79=COCO 类别
+    uint8_t _pad_cls[2];
+} PanoSubjectTrackRequestC;
+
+typedef struct PanoSubjectTrackStateC {
+    uint8_t status; // 0=空闲, 1=跟踪中, 2=已就绪, 3=失败
+    uint8_t used_coreml_reid;
+    int16_t target_class_id;
+    float progress;
+    uint64_t revision;
+    uint32_t anchor_frame;
+    uint32_t tracked_frames;
+    uint32_t total_frames;
+    float lock_ratio;
+    char target_label[32];
+} PanoSubjectTrackStateC;
+
+typedef struct PanoSubjectBoxC {
+    uint8_t visible;
+    uint8_t _pad[3];
+    float x;
+    float y;
+    float width;
+    float height;
+    float confidence;
+} PanoSubjectBoxC;
+
+typedef struct PanoDetectedSubjectC {
+    float x;
+    float y;
+    float width;
+    float height;
+    float confidence;
+    uint8_t class_id;
+    uint8_t _pad[3];
+    char label[32];
+} PanoDetectedSubjectC;
+
+uint8_t pano_wb_coreml_tracking_available(const PanoWorkbench *wb);
+uint32_t pano_wb_detect_viewport_subjects(
+    const PanoWorkbench *wb,
+    float yaw_deg,
+    float pitch_deg,
+    float roll_deg,
+    float fov_deg,
+    float aspect,
+    int32_t render_mode,
+    float conf_thresh,
+    PanoDetectedSubjectC *out_subjects,
+    uint32_t max_count);
+
+uint8_t pano_wb_start_subject_tracking(
+    PanoWorkbench *wb,
+    const PanoSubjectTrackRequestC *req);
+void pano_wb_stop_subject_tracking(PanoWorkbench *wb);
+void pano_wb_clear_subject_track(PanoWorkbench *wb);
+void pano_wb_get_subject_track_state(
+    const PanoWorkbench *wb,
+    PanoSubjectTrackStateC *out_state);
+uint8_t pano_wb_eval_subject_track_subframe(
+    const PanoWorkbench *wb,
+    double frame_pos,
+    float smoothness,
+    uint8_t framing_mode,
+    uint8_t follow_pitch,
+    uint8_t auto_zoom,
+    float base_fov_deg,
+    float aspect,
+    int32_t render_mode,
+    float *out_yaw_deg,
+    float *out_pitch_deg,
+    float *out_fov_deg);
+uint8_t pano_wb_project_subject_box(
+    const PanoWorkbench *wb,
+    double frame_pos,
+    float smoothness,
+    float yaw_deg,
+    float pitch_deg,
+    float roll_deg,
+    float fov_deg,
+    float aspect,
+    int32_t render_mode,
+    PanoSubjectBoxC *out_box);
+uint32_t pano_wb_get_subject_track_curve(
+    const PanoWorkbench *wb,
+    float smoothness,
+    float offset_yaw_deg,
+    float *out_curve_y,
+    uint32_t count);
+uint32_t pano_wb_bake_subject_keyframes(
+    const PanoWorkbench *wb,
+    float smoothness,
+    uint8_t framing_mode,
+    uint8_t follow_pitch,
+    uint8_t auto_zoom,
+    float offset_yaw_deg,
+    float offset_pitch_deg,
+    float roll_deg,
+    float base_fov_deg,
+    float aspect,
+    int32_t render_mode,
+    float max_error_deg,
+    uint32_t max_count,
+    PanoImuKeyframeC *out_kfs);
+int32_t pano_wb_format_subject_keyframes(
+    const PanoWorkbench *wb,
+    float smoothness,
+    uint8_t framing_mode,
+    uint8_t follow_pitch,
+    uint8_t auto_zoom,
+    float offset_yaw_deg,
+    float offset_pitch_deg,
+    float roll_deg,
+    float base_fov_deg,
+    float aspect,
+    int32_t render_mode,
+    char *out_buf,
+    size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

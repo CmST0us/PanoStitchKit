@@ -904,3 +904,459 @@ pub unsafe extern "C" fn pano_wb_format_imu_keyframes(
     write_c_slice(dst, &spec);
     spec.len().min(out_cap.saturating_sub(1)) as i32
 }
+
+/// 视口框选主体跟踪请求（C ABI）。
+#[repr(C)]
+pub struct PanoSubjectTrackRequestC {
+    pub anchor_frame: u32,
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub box_u0: f32,
+    pub box_v0: f32,
+    pub box_u1: f32,
+    pub box_v1: f32,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub fov_deg: f32,
+    pub aspect: f32,
+    pub render_mode: i32,
+    /// 可选 COCO 类别编号（`-1` 自动识别/通用目标，`0..=79` 已知 COCO 类别）。
+    pub target_class_id: i16,
+    pub _pad_cls: [u8; 2],
+}
+
+/// 主体跟踪状态与统计摘要（C ABI）。
+#[repr(C)]
+pub struct PanoSubjectTrackStateC {
+    pub status: u8,
+    pub used_coreml_reid: u8,
+    pub target_class_id: i16,
+    pub progress: f32,
+    pub revision: u64,
+    pub anchor_frame: u32,
+    pub tracked_frames: u32,
+    pub total_frames: u32,
+    pub lock_ratio: f32,
+    pub target_label: [c_char; 32],
+}
+
+/// 视口屏幕空间重投影后的主体跟踪框（C ABI）。
+#[repr(C)]
+pub struct PanoSubjectBoxC {
+    pub visible: u8,
+    pub _pad: [u8; 3],
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub confidence: f32,
+}
+
+/// CoreML 实时检测到的视口候选主体（C ABI）。
+#[repr(C)]
+pub struct PanoDetectedSubjectC {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub confidence: f32,
+    pub class_id: u8,
+    pub _pad: [u8; 3],
+    pub label: [c_char; 32],
+}
+
+/// 检查 CoreML 全类别检测 + Re-ID 模型是否可用。可用返回 1，否则返回 0。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_coreml_tracking_available(wb: *const WorkbenchEngine) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    u8::from(unsafe { &*wb }.coreml_tracking_available())
+}
+
+/// 在当前预览帧视口上即时执行 CoreML 80 类主体检测，返回写入 `out_subjects` 的候选数量。
+///
+/// # Safety
+/// `wb` 有效；`out_subjects` 至少可写 `max_count` 条 `PanoDetectedSubjectC`。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_detect_viewport_subjects(
+    wb: *const WorkbenchEngine,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+    fov_deg: f32,
+    aspect: f32,
+    render_mode: i32,
+    conf_thresh: f32,
+    out_subjects: *mut PanoDetectedSubjectC,
+    max_count: u32,
+) -> u32 {
+    if wb.is_null() || out_subjects.is_null() || max_count == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let cam = crate::subject_track::ViewportCamera {
+        yaw_deg,
+        pitch_deg,
+        roll_deg,
+        fov_deg,
+        aspect,
+        render_mode,
+    };
+    let dets = engine.detect_viewport_subjects(cam, conf_thresh);
+    let n = dets.len().min(max_count as usize);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `out_subjects` 至少有 `max_count` 个可写元素。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_subjects, n) };
+    for (slot, d) in dst.iter_mut().zip(dets.iter()) {
+        slot.x = d.x;
+        slot.y = d.y;
+        slot.width = d.width;
+        slot.height = d.height;
+        slot.confidence = d.confidence;
+        slot.class_id = d.class_id;
+        slot._pad = [0; 3];
+        write_c_buf(
+            &mut slot.label,
+            crate::coreml_track::coco_label_zh(d.class_id),
+        );
+    }
+    n as u32
+}
+
+/// 从视口框选矩形启动后台双向 360° 球面主体跟踪。成功启动返回 1，无效参数返回 0。
+///
+/// # Safety
+/// `wb` 与 `req` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_start_subject_tracking(
+    wb: *mut WorkbenchEngine,
+    req: *const PanoSubjectTrackRequestC,
+) -> u8 {
+    if wb.is_null() || req.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证 `req` 有效。
+    let r = unsafe { &*req };
+    let request = crate::subject_track::SubjectTrackRequest {
+        anchor_frame: r.anchor_frame,
+        start_frame: r.start_frame,
+        end_frame: r.end_frame,
+        box_u0: r.box_u0,
+        box_v0: r.box_v0,
+        box_u1: r.box_u1,
+        box_v1: r.box_v1,
+        camera: crate::subject_track::ViewportCamera {
+            yaw_deg: r.yaw_deg,
+            pitch_deg: r.pitch_deg,
+            roll_deg: r.roll_deg,
+            fov_deg: r.fov_deg,
+            aspect: r.aspect,
+            render_mode: r.render_mode,
+        },
+        target_class_id: r.target_class_id,
+    };
+    u8::from(engine.start_subject_tracking(request))
+}
+
+/// 停止当前进行中的主体跟踪（保留已完成区段的轨迹）。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_stop_subject_tracking(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.stop_subject_tracking();
+}
+
+/// 清空当前活动素材的主体跟踪轨迹。
+///
+/// # Safety
+/// `wb` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_clear_subject_track(wb: *mut WorkbenchEngine) {
+    if wb.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    unsafe { &*wb }.clear_subject_track();
+}
+
+/// 查询当前主体跟踪状态、进度、锁定率与修订号。
+///
+/// # Safety
+/// `wb` 与 `out_state` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_subject_track_state(
+    wb: *const WorkbenchEngine,
+    out_state: *mut PanoSubjectTrackStateC,
+) {
+    if wb.is_null() || out_state.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let st = unsafe { &*wb }.subject_track_state();
+    // SAFETY: 调用方保证 `out_state` 可写。
+    let out = unsafe { &mut *out_state };
+    out.status = st.status;
+    out.used_coreml_reid = u8::from(st.used_coreml_reid);
+    out.target_class_id = st.target_class_id;
+    out.progress = st.progress;
+    out.revision = st.revision;
+    out.anchor_frame = st.anchor_frame;
+    out.tracked_frames = st.tracked_frames;
+    out.total_frames = st.total_frames;
+    out.lock_ratio = st.lock_ratio;
+    let label = if (0..80).contains(&st.target_class_id) {
+        crate::coreml_track::coco_label_zh(st.target_class_id as u8)
+    } else {
+        ""
+    };
+    write_c_buf(&mut out.target_label, label);
+}
+
+/// 按连续浮点帧位评估主体跟随构图相机姿态 `(base_yaw, base_pitch, target_fov)`。
+/// 有效返回 1，无主体轨迹返回 0。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_eval_subject_track_subframe(
+    wb: *const WorkbenchEngine,
+    frame_pos: f64,
+    smoothness: f32,
+    framing_mode: u8,
+    follow_pitch: u8,
+    auto_zoom: u8,
+    base_fov_deg: f32,
+    aspect: f32,
+    render_mode: i32,
+    out_yaw_deg: *mut f32,
+    out_pitch_deg: *mut f32,
+    out_fov_deg: *mut f32,
+) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let Some((yaw, pitch, fov)) = engine.eval_subject_track_subframe(
+        frame_pos,
+        smoothness,
+        crate::subject_track::SubjectFramingMode::from_u8(framing_mode),
+        follow_pitch != 0,
+        auto_zoom != 0,
+        base_fov_deg,
+        aspect,
+        render_mode,
+    ) else {
+        return 0;
+    };
+    if !out_yaw_deg.is_null() {
+        // SAFETY: 调用方保证可写。
+        unsafe { *out_yaw_deg = yaw };
+    }
+    if !out_pitch_deg.is_null() {
+        // SAFETY: 调用方保证可写。
+        unsafe { *out_pitch_deg = pitch };
+    }
+    if !out_fov_deg.is_null() {
+        // SAFETY: 调用方保证可写。
+        unsafe { *out_fov_deg = fov };
+    }
+    1
+}
+
+/// 将当前帧跟踪主体重投影回视口屏幕空间矩形，供 QML 绘制实时角标跟踪框。
+///
+/// # Safety
+/// `wb` 与 `out_box` 有效。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_project_subject_box(
+    wb: *const WorkbenchEngine,
+    frame_pos: f64,
+    smoothness: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+    fov_deg: f32,
+    aspect: f32,
+    render_mode: i32,
+    out_box: *mut PanoSubjectBoxC,
+) -> u8 {
+    if wb.is_null() || out_box.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let cam = crate::subject_track::ViewportCamera {
+        yaw_deg,
+        pitch_deg,
+        roll_deg,
+        fov_deg,
+        aspect,
+        render_mode,
+    };
+    let Some(b) = engine.project_subject_box(frame_pos, smoothness, cam) else {
+        // SAFETY: 调用方保证可写。
+        let out = unsafe { &mut *out_box };
+        out.visible = 0;
+        return 0;
+    };
+    // SAFETY: 调用方保证可写。
+    let out = unsafe { &mut *out_box };
+    out.visible = u8::from(b.visible);
+    out._pad = [0; 3];
+    out.x = b.x;
+    out.y = b.y;
+    out.width = b.width;
+    out.height = b.height;
+    out.confidence = b.confidence;
+    out.visible
+}
+
+/// 生成供时间轴 GPU 曲线展示的主体跟踪偏航样点，返回实际写入点数。
+///
+/// # Safety
+/// `wb` 有效；`out_curve_y` 至少可写 `count` 个 `f32`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_get_subject_track_curve(
+    wb: *const WorkbenchEngine,
+    smoothness: f32,
+    offset_yaw_deg: f32,
+    out_curve_y: *mut f32,
+    count: u32,
+) -> u32 {
+    if wb.is_null() || out_curve_y.is_null() || count == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let pts = engine.subject_track_curve(smoothness, offset_yaw_deg, count as usize);
+    let n = pts.len().min(count as usize);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证可写。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_curve_y, n) };
+    dst.copy_from_slice(&pts[..n]);
+    n as u32
+}
+
+/// 将当前主体跟踪构图轨迹化简为可编辑关键帧，返回写入条数。
+///
+/// # Safety
+/// `wb` 有效；`out_kfs` 至少可写 `max_count` 条 `PanoImuKeyframeC`。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_bake_subject_keyframes(
+    wb: *const WorkbenchEngine,
+    smoothness: f32,
+    framing_mode: u8,
+    follow_pitch: u8,
+    auto_zoom: u8,
+    offset_yaw_deg: f32,
+    offset_pitch_deg: f32,
+    roll_deg: f32,
+    base_fov_deg: f32,
+    aspect: f32,
+    render_mode: i32,
+    max_error_deg: f32,
+    max_count: u32,
+    out_kfs: *mut PanoImuKeyframeC,
+) -> u32 {
+    if wb.is_null() || out_kfs.is_null() || max_count == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let kfs = engine.bake_subject_keyframes(
+        smoothness,
+        crate::subject_track::SubjectFramingMode::from_u8(framing_mode),
+        follow_pitch != 0,
+        auto_zoom != 0,
+        offset_yaw_deg,
+        offset_pitch_deg,
+        roll_deg,
+        base_fov_deg,
+        aspect,
+        render_mode,
+        max_error_deg,
+        max_count as usize,
+    );
+    let n = kfs.len().min(max_count as usize);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证可写。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_kfs, n) };
+    for (slot, kf) in dst.iter_mut().zip(kfs.iter()) {
+        slot.frame = kf.frame;
+        slot.pos = kf.pos;
+        slot.yaw_deg = kf.yaw_deg;
+        slot.pitch_deg = kf.pitch_deg;
+        slot.roll_deg = kf.roll_deg;
+        slot.fov_deg = kf.fov_deg;
+    }
+    n as u32
+}
+
+/// 序列化当前主体跟踪构图轨迹为 `pano-export --reframe-keyframes` 字符串，返回写入字节数（不含 NUL）。
+///
+/// # Safety
+/// `wb` 有效；`out_buf` 至少可写 `out_cap` 字节。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_format_subject_keyframes(
+    wb: *const WorkbenchEngine,
+    smoothness: f32,
+    framing_mode: u8,
+    follow_pitch: u8,
+    auto_zoom: u8,
+    offset_yaw_deg: f32,
+    offset_pitch_deg: f32,
+    roll_deg: f32,
+    base_fov_deg: f32,
+    aspect: f32,
+    render_mode: i32,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if wb.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let spec = engine.format_subject_export_keyframes(
+        smoothness,
+        crate::subject_track::SubjectFramingMode::from_u8(framing_mode),
+        follow_pitch != 0,
+        auto_zoom != 0,
+        offset_yaw_deg,
+        offset_pitch_deg,
+        roll_deg,
+        base_fov_deg,
+        aspect,
+        render_mode,
+    );
+    // SAFETY: 调用方保证可写。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, out_cap) };
+    write_c_slice(dst, &spec);
+    spec.len().min(out_cap.saturating_sub(1)) as i32
+}

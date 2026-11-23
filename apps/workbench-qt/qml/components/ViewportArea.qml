@@ -140,7 +140,7 @@ Rectangle {
                 // Direct 360° Canvas Gestures: Drag=Orbit, Wheel=Zoom FOV, DoubleClick=Recenter
                 MouseArea {
                     id: orbitArea
-                    visible: root.controller && root.controller.hasClips
+                    visible: root.controller && root.controller.hasClips && !root.controller.subjectSelectActive
                     anchors.fill: parent
                     cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     property real lastX: 0
@@ -163,6 +163,319 @@ Rectangle {
                     onWheel: function(wheel) {
                         if (!root.controller) return
                         root.controller.zoomFovBy(wheel.angleDelta.y > 0 ? -3.0 : 3.0)
+                    }
+                }
+
+                // Live Tracked Subject Corner-Bracket Reticle Overlay
+                Item {
+                    id: subjectBoxOverlay
+                    visible: root.controller
+                             && root.controller.hasFrame
+                             && root.controller.reframeTrackMode === 2
+                             && root.controller.showSubjectBox
+                             && root.controller.subjectBoxVisible
+                             && !root.controller.subjectSelectActive
+                    anchors.fill: parent
+                    z: 14
+
+                    readonly property real bx: Math.round((root.controller ? root.controller.subjectBoxX : 0) * width)
+                    readonly property real by: Math.round((root.controller ? root.controller.subjectBoxY : 0) * height)
+                    readonly property real bw: Math.max(24, Math.round((root.controller ? root.controller.subjectBoxW : 0) * width))
+                    readonly property real bh: Math.max(24, Math.round((root.controller ? root.controller.subjectBoxH : 0) * height))
+                    readonly property bool locked: (root.controller ? root.controller.subjectBoxConfidence : 0) >= 0.15
+                    readonly property color boxColor: locked ? "#38bdf8" : "#f59e0b"
+
+                    Item {
+                        x: subjectBoxOverlay.bx
+                        y: subjectBoxOverlay.by
+                        width: subjectBoxOverlay.bw
+                        height: subjectBoxOverlay.bh
+
+                        readonly property real cornerLen: Math.max(10, Math.min(20, Math.min(width, height) * 0.28))
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 3
+                            color: subjectBoxOverlay.locked ? "#1438bdf8" : "#14f59e0b"
+                            border.width: 1
+                            border.color: subjectBoxOverlay.locked ? "#4438bdf8" : "#55f59e0b"
+                        }
+
+                        // 4 Crisp L-Corners
+                        Rectangle { x: 0; y: 0; width: parent.cornerLen; height: 2.5; color: subjectBoxOverlay.boxColor }
+                        Rectangle { x: 0; y: 0; width: 2.5; height: parent.cornerLen; color: subjectBoxOverlay.boxColor }
+
+                        Rectangle { x: parent.width - parent.cornerLen; y: 0; width: parent.cornerLen; height: 2.5; color: subjectBoxOverlay.boxColor }
+                        Rectangle { x: parent.width - 2.5; y: 0; width: 2.5; height: parent.cornerLen; color: subjectBoxOverlay.boxColor }
+
+                        Rectangle { x: 0; y: parent.height - 2.5; width: parent.cornerLen; height: 2.5; color: subjectBoxOverlay.boxColor }
+                        Rectangle { x: 0; y: parent.height - parent.cornerLen; width: 2.5; height: parent.cornerLen; color: subjectBoxOverlay.boxColor }
+
+                        Rectangle { x: parent.width - parent.cornerLen; y: parent.height - 2.5; width: parent.cornerLen; height: 2.5; color: subjectBoxOverlay.boxColor }
+                        Rectangle { x: parent.width - 2.5; y: parent.height - parent.cornerLen; width: 2.5; height: parent.cornerLen; color: subjectBoxOverlay.boxColor }
+
+                        // Center Crosshair Pip
+                        Rectangle { anchors.centerIn: parent; width: 8; height: 1.2; color: subjectBoxOverlay.boxColor; opacity: 0.8 }
+                        Rectangle { anchors.centerIn: parent; width: 1.2; height: 8; color: subjectBoxOverlay.boxColor; opacity: 0.8 }
+
+                        // Micro Lock Badge
+                        Rectangle {
+                            x: 0
+                            y: parent.y > 24 ? -22 : 4
+                            height: 18
+                            width: lockBadgeTxt.implicitWidth + 10
+                            radius: 3
+                            color: "#cc090b10"
+                            border.width: 1
+                            border.color: subjectBoxOverlay.boxColor
+
+                            Text {
+                                id: lockBadgeTxt
+                                anchors.centerIn: parent
+                                text: {
+                                    var cls = (root.controller && root.controller.subjectTargetLabel !== "")
+                                              ? (root.controller.subjectTargetLabel + " · ")
+                                              : ""
+                                    if (root.controller && root.controller.subjectTrackStatus === 1) {
+                                        return cls + "跟踪 " + Math.round(root.controller.subjectTrackProgress * 100) + "%"
+                                    }
+                                    return cls + (subjectBoxOverlay.locked ? "主体锁定" : "遮挡重寻")
+                                }
+                                color: subjectBoxOverlay.boxColor
+                                font.family: Theme.fontSans
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+                }
+
+                // Interactive CoreML 80-Class One-Click + Manual Marquee Subject Selection Mode
+                Item {
+                    id: subjectSelectOverlay
+                    visible: root.controller && root.controller.hasClips && root.controller.subjectSelectActive
+                    anchors.fill: parent
+                    z: 22
+
+                    property bool dragging: false
+                    property real startX: 0
+                    property real startY: 0
+                    property real curX: 0
+                    property real curY: 0
+                    property int hoveredDetIndex: -1
+
+                    readonly property real rectX: Math.min(startX, curX)
+                    readonly property real rectY: Math.min(startY, curY)
+                    readonly property real rectW: Math.abs(curX - startX)
+                    readonly property real rectH: Math.abs(curY - startY)
+                    readonly property var detList: (root.controller && root.controller.detectedSubjects)
+                                                   ? root.controller.detectedSubjects : []
+
+                    function hitTestDetected(mx, my) {
+                        if (width <= 1 || height <= 1 || !detList || detList.length === 0) return -1
+                        var u = mx / width
+                        var v = my / height
+                        var bestIdx = -1
+                        var bestArea = 1e9
+                        for (var i = 0; i < detList.length; ++i) {
+                            var d = detList[i]
+                            if (u >= d.x && u <= d.x + d.width && v >= d.y && v <= d.y + d.height) {
+                                var area = d.width * d.height
+                                if (area < bestArea) {
+                                    bestArea = area
+                                    bestIdx = i
+                                }
+                            }
+                        }
+                        return bestIdx
+                    }
+
+                    // Subtle dark scrim to signal selection mode
+                    Rectangle {
+                        anchors.fill: parent
+                        color: "#2206080d"
+                    }
+
+                    // CoreML 80-Class Detected Candidate Boxes (click to lock instantly, or drag anywhere for custom box)
+                    Repeater {
+                        model: subjectSelectOverlay.detList
+                        delegate: Item {
+                            required property var modelData
+                            required property int index
+                            readonly property bool isHot: subjectSelectOverlay.hoveredDetIndex === index && !subjectSelectOverlay.dragging
+
+                            x: Math.round(modelData.x * subjectSelectOverlay.width)
+                            y: Math.round(modelData.y * subjectSelectOverlay.height)
+                            width: Math.max(24, Math.round(modelData.width * subjectSelectOverlay.width))
+                            height: Math.max(24, Math.round(modelData.height * subjectSelectOverlay.height))
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 4
+                                color: parent.isHot ? "#2c38bdf8" : "#1210b981"
+                                border.width: parent.isHot ? 2 : 1.5
+                                border.color: parent.isHot ? "#38bdf8" : "#9910b981"
+                            }
+
+                            // Category + Confidence Pill
+                            Rectangle {
+                                x: 0
+                                y: parent.y > 22 ? -21 : 4
+                                height: 19
+                                width: detLblRow.implicitWidth + 10
+                                radius: 4
+                                color: parent.isHot ? "#ee0284c7" : "#cc090b10"
+                                border.width: 1
+                                border.color: parent.isHot ? "#7dd3fc" : "#9910b981"
+
+                                Row {
+                                    id: detLblRow
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    Text {
+                                        text: modelData.label
+                                        color: "#f8fafc"
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Text {
+                                        text: Math.round(modelData.confidence * 100) + "%"
+                                        color: parent.parent.parent.isHot ? "#e0f2fe" : "#6ee7b7"
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: 9
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Marquee Rectangle while dragging
+                    Rectangle {
+                        visible: subjectSelectOverlay.dragging && subjectSelectOverlay.rectW > 8 && subjectSelectOverlay.rectH > 8
+                        x: subjectSelectOverlay.rectX
+                        y: subjectSelectOverlay.rectY
+                        width: subjectSelectOverlay.rectW
+                        height: subjectSelectOverlay.rectH
+                        color: "#2438bdf8"
+                        border.width: 2
+                        border.color: "#38bdf8"
+                        radius: 2
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: (subjectSelectOverlay.hoveredDetIndex >= 0 && !subjectSelectOverlay.dragging)
+                                     ? Qt.PointingHandCursor : Qt.CrossCursor
+                        onPressed: function(mouse) {
+                            subjectSelectOverlay.dragging = true
+                            subjectSelectOverlay.startX = Math.max(0, Math.min(width, mouse.x))
+                            subjectSelectOverlay.startY = Math.max(0, Math.min(height, mouse.y))
+                            subjectSelectOverlay.curX = subjectSelectOverlay.startX
+                            subjectSelectOverlay.curY = subjectSelectOverlay.startY
+                        }
+                        onPositionChanged: function(mouse) {
+                            if (subjectSelectOverlay.dragging) {
+                                subjectSelectOverlay.curX = Math.max(0, Math.min(width, mouse.x))
+                                subjectSelectOverlay.curY = Math.max(0, Math.min(height, mouse.y))
+                            } else {
+                                subjectSelectOverlay.hoveredDetIndex = subjectSelectOverlay.hitTestDetected(mouse.x, mouse.y)
+                            }
+                        }
+                        onExited: {
+                            if (!subjectSelectOverlay.dragging) {
+                                subjectSelectOverlay.hoveredDetIndex = -1
+                            }
+                        }
+                        onReleased: function(mouse) {
+                            if (!subjectSelectOverlay.dragging) return
+                            subjectSelectOverlay.dragging = false
+                            var rw = subjectSelectOverlay.rectW
+                            var rh = subjectSelectOverlay.rectH
+                            var aspect = width / Math.max(1, height)
+                            if (rw < 10 && rh < 10) {
+                                var hit = subjectSelectOverlay.hitTestDetected(mouse.x, mouse.y)
+                                if (hit >= 0 && root.controller) {
+                                    root.controller.selectDetectedSubject(hit, aspect)
+                                }
+                            } else if (rw >= 14 && rh >= 14 && root.controller && width > 1 && height > 1) {
+                                root.controller.startSubjectTracking(
+                                    subjectSelectOverlay.rectX / width,
+                                    subjectSelectOverlay.rectY / height,
+                                    (subjectSelectOverlay.rectX + rw) / width,
+                                    (subjectSelectOverlay.rectY + rh) / height,
+                                    aspect,
+                                    -1
+                                )
+                            }
+                        }
+                    }
+
+                    // Top-center floating prompt pill
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top
+                        anchors.topMargin: 14
+                        height: 30
+                        width: selPromptRow.implicitWidth + 24
+                        radius: 15
+                        color: "#dd0b0f18"
+                        border.width: 1
+                        border.color: "#8838bdf8"
+
+                        Row {
+                            id: selPromptRow
+                            anchors.centerIn: parent
+                            spacing: 10
+
+                            Rectangle {
+                                width: 7; height: 7; radius: 3.5
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: subjectSelectOverlay.detList.length > 0 ? "#10b981" : "#38bdf8"
+                            }
+                            Text {
+                                text: subjectSelectOverlay.detList.length > 0
+                                      ? ("点击目标一键锁定，或拖动框选 · 已识别 " + subjectSelectOverlay.detList.length + " 个")
+                                      : "在画面中拖动框选要跟随的主体"
+                                color: "#f8fafc"
+                                font.family: Theme.fontSans
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Text {
+                                visible: root.controller && root.controller.hasCoreMlTracking
+                                text: "重新识别"
+                                color: "#38bdf8"
+                                font.family: Theme.fontSans
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                                anchors.verticalCenter: parent.verticalCenter
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -6
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.controller) {
+                                        root.controller.detectViewportSubjects(
+                                            monitorFrame.width / Math.max(1, monitorFrame.height))
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "取消"
+                                color: "#94a3b8"
+                                font.family: Theme.fontSans
+                                font.pixelSize: 11
+                                anchors.verticalCenter: parent.verticalCenter
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -6
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.controller) root.controller.cancelSubjectSelection()
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -295,6 +608,25 @@ Rectangle {
                             Text {
                                 text: "移动跟随"
                                 color: Theme.success
+                                font.family: Theme.fontSans
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        Row {
+                            visible: root.controller && root.controller.reframeTrackMode === 2
+                            spacing: 5
+                            anchors.verticalCenter: parent.verticalCenter
+                            Rectangle {
+                                width: 6; height: 6; radius: 3
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: "#38bdf8"
+                            }
+                            Text {
+                                text: (root.controller && root.controller.subjectTrackStatus === 1)
+                                      ? ("主体跟踪 " + Math.round(root.controller.subjectTrackProgress * 100) + "%")
+                                      : "主体跟踪"
+                                color: "#38bdf8"
                                 font.family: Theme.fontSans
                                 font.pixelSize: 10
                                 font.weight: Font.DemiBold
@@ -688,6 +1020,133 @@ Rectangle {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: if (root.controller) root.controller.bakeImuTrackToKeyframes()
+                        }
+                    }
+                }
+
+                // Center (Subject Tracking & Follow Composition Mode)
+                Row {
+                    visible: root.controller && root.controller.reframeTrackMode === 2
+                    anchors.centerIn: parent
+                    spacing: 8
+
+                    Rectangle {
+                        height: 30
+                        width: subjPillRow.implicitWidth + 20
+                        radius: Theme.radiusMd
+                        color: "#2038bdf8"
+                        border.width: 1
+                        border.color: "#7a38bdf8"
+
+                        Row {
+                            id: subjPillRow
+                            anchors.centerIn: parent
+                            spacing: 7
+                            Rectangle {
+                                width: 7; height: 7; radius: 3.5
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: "#38bdf8"
+                            }
+                            Text {
+                                text: "主体跟踪"
+                                color: Theme.textPrimary
+                                font.family: Theme.fontSans
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                            Text {
+                                text: root.controller ? root.controller.subjectStatusText : ""
+                                color: Theme.textSecondary
+                                font.family: Theme.fontMono
+                                font.pixelSize: 11
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        readonly property bool isTracking: root.controller && root.controller.subjectTrackStatus === 1
+                        readonly property bool isSelecting: root.controller && root.controller.subjectSelectActive
+                        height: 30
+                        width: bridgeSelTxt.implicitWidth + 18
+                        radius: Theme.radiusMd
+                        color: isTracking ? "#26ef4444" : (bridgeSelMa.containsMouse ? Theme.surfaceHover : Theme.surfaceBg)
+                        border.width: 1
+                        border.color: isTracking ? Theme.danger : (isSelecting ? "#38bdf8" : Theme.hairline)
+
+                        Text {
+                            id: bridgeSelTxt
+                            anchors.centerIn: parent
+                            text: parent.isTracking ? "停止跟踪" : (parent.isSelecting ? "取消选择" : "识别 / 框选")
+                            color: parent.isTracking ? "#fca5a5" : Theme.textPrimary
+                            font.family: Theme.fontSans
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
+                        MouseArea {
+                            id: bridgeSelMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (!root.controller) return
+                                if (parent.isTracking) root.controller.stopSubjectTracking()
+                                else if (parent.isSelecting) root.controller.cancelSubjectSelection()
+                                else root.controller.startSubjectSelection()
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        visible: root.controller && root.controller.hasSubjectOffset
+                        height: 30
+                        width: bridgeSubjRstTxt.implicitWidth + 18
+                        radius: Theme.radiusMd
+                        color: bridgeSubjRstMa.containsMouse ? Theme.surfaceHover : Theme.surfaceBg
+                        border.width: 1
+                        border.color: Theme.hairline
+
+                        Text {
+                            id: bridgeSubjRstTxt
+                            anchors.centerIn: parent
+                            text: "归正"
+                            color: Theme.textSecondary
+                            font.family: Theme.fontSans
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
+                        MouseArea {
+                            id: bridgeSubjRstMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: if (root.controller) root.controller.resetSubjectOffset()
+                        }
+                    }
+
+                    Rectangle {
+                        visible: root.controller && root.controller.hasSubjectTrack
+                        height: 30
+                        width: bridgeSubjBakeTxt.implicitWidth + 18
+                        radius: Theme.radiusMd
+                        color: bridgeSubjBakeMa.containsMouse ? Theme.surfaceHover : Theme.surfaceBg
+                        border.width: 1
+                        border.color: Theme.hairline
+
+                        Text {
+                            id: bridgeSubjBakeTxt
+                            anchors.centerIn: parent
+                            text: "转为关键帧"
+                            color: Theme.textSecondary
+                            font.family: Theme.fontSans
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
+                        MouseArea {
+                            id: bridgeSubjBakeMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: if (root.controller) root.controller.bakeSubjectTrackToKeyframes()
                         }
                     }
                 }

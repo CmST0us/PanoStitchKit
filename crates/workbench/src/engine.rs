@@ -26,6 +26,7 @@ use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
 use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
 use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
 
+use crate::coreml_track::{CoreMlTrackingEngine, DetectedObject, coreml_tracking_available};
 use crate::export_task::{
     ExportTaskConfig, ExportTaskHandle, ProgressUpdate, pipeline_command,
     resolve_resource_directory, start_export_task,
@@ -36,6 +37,11 @@ use crate::imu_track::{
     front_lens_angles_from_global, primary_imu_frames,
 };
 use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions};
+use crate::subject_track::{
+    ProjectedSubjectBox, SUBJECT_STATUS_FAILED, SUBJECT_STATUS_IDLE, SUBJECT_STATUS_READY,
+    SUBJECT_STATUS_TRACKING, SmoothedSubjectTrack, SubjectFramingMode, SubjectTrackData,
+    SubjectTrackRequest, SubjectTrackState, ViewportCamera, analyze_subject_track,
+};
 use crate::velocity_track::analyze_clip_velocity;
 
 /// 实时预览等距纹理尺寸（2560×1280 2.5K 2:1，4× 于旧 1280×640，供 GPU 视口做 Catmull-Rom 双三次重投影）。
@@ -385,6 +391,72 @@ impl ImuTrackCache {
     }
 }
 
+#[derive(Default)]
+struct SubjectTrackCache {
+    active_path: Option<PathBuf>,
+    active_metadata: Option<Arc<VideoMetadata>>,
+    total_frames: u32,
+    fps: f32,
+    raw: Option<SubjectTrackData>,
+    smoothness_bits: u32,
+    smoothed: Option<SmoothedSubjectTrack>,
+    state: SubjectTrackState,
+    cancel: Option<Arc<AtomicBool>>,
+    run_id: u64,
+}
+
+impl SubjectTrackCache {
+    fn cancel_running(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn set_active(
+        &mut self,
+        path: Option<PathBuf>,
+        metadata: Option<Arc<VideoMetadata>>,
+        total_frames: u32,
+        fps: f32,
+    ) {
+        self.cancel_running();
+        self.run_id = self.run_id.wrapping_add(1);
+        self.active_path = path;
+        self.active_metadata = metadata;
+        self.total_frames = total_frames;
+        self.fps = fps.clamp(1.0, 240.0);
+        self.raw = None;
+        self.smoothed = None;
+        self.smoothness_bits = 0;
+        self.state = SubjectTrackState {
+            status: SUBJECT_STATUS_IDLE,
+            used_coreml_reid: false,
+            target_class_id: -1,
+            progress: 0.0,
+            revision: self.state.revision.wrapping_add(1),
+            anchor_frame: 0,
+            tracked_frames: 0,
+            total_frames,
+            lock_ratio: 0.0,
+        };
+    }
+
+    fn with_smoothed<R>(
+        &mut self,
+        smoothness: f32,
+        f: impl FnOnce(&SmoothedSubjectTrack) -> R,
+    ) -> Option<R> {
+        let raw = self.raw.as_ref()?;
+        let clamped = smoothness.clamp(0.0, 100.0);
+        let bits = clamped.to_bits();
+        if self.smoothed.is_none() || self.smoothness_bits != bits {
+            self.smoothed = Some(raw.smoothed(clamped));
+            self.smoothness_bits = bits;
+        }
+        self.smoothed.as_ref().map(f)
+    }
+}
+
 /// 工作台核心引擎。
 pub struct WorkbenchEngine {
     sender: Sender<WorkerCommand>,
@@ -397,6 +469,9 @@ pub struct WorkbenchEngine {
     state: Arc<Mutex<PlaybackSnapshot>>,
     last_error: Arc<Mutex<String>>,
     imu_track: Arc<Mutex<ImuTrackCache>>,
+    subject_track: Arc<Mutex<SubjectTrackCache>>,
+    resource_root: Arc<Mutex<String>>,
+    coreml_detector: Arc<Mutex<Option<CoreMlTrackingEngine>>>,
     export_state: Arc<Mutex<ExportStateSnapshot>>,
     active_export: Mutex<Option<ExportTaskHandle>>,
     notify: NotifyCallback,
@@ -470,6 +545,9 @@ impl WorkbenchEngine {
             state,
             last_error,
             imu_track: Arc::new(Mutex::new(ImuTrackCache::default())),
+            subject_track: Arc::new(Mutex::new(SubjectTrackCache::default())),
+            resource_root: Arc::new(Mutex::new(String::new())),
+            coreml_detector: Arc::new(Mutex::new(None)),
             export_state,
             active_export: Mutex::new(None),
             notify,
@@ -599,7 +677,20 @@ impl WorkbenchEngine {
         self.imu_track
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .set_active(Some(path.to_path_buf()), Some(shared_meta), imu_track);
+            .set_active(
+                Some(path.to_path_buf()),
+                Some(Arc::clone(&shared_meta)),
+                imu_track,
+            );
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_active(
+                Some(path.to_path_buf()),
+                Some(shared_meta),
+                probe.total_frames,
+                probe.fps,
+            );
         let _ = self.sender.send(WorkerCommand::LoadSource {
             path: path.to_path_buf(),
             metadata: Box::new(metadata),
@@ -615,6 +706,10 @@ impl WorkbenchEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_active(None, None, None);
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_active(None, None, 0, 30.0);
         let _ = self.sender.send(WorkerCommand::ClearSource);
     }
 
@@ -833,8 +928,353 @@ impl WorkbenchEngine {
             .unwrap_or_default()
     }
 
-    /// 设置算法资源包根目录（用于成片预览与导出）。
+    /// 启动后台双向 360° 球面任意主体跟踪（自动中断上一轮未完成跟踪）。
+    pub fn start_subject_tracking(&self, req: SubjectTrackRequest) -> bool {
+        if (req.box_u1 - req.box_u0).abs() < 0.015 || (req.box_v1 - req.box_v0).abs() < 0.015 {
+            return false;
+        }
+        let (path, meta, total_frames, fps, cancel, run_id) = {
+            let mut guard = self.subject_track.lock().unwrap_or_else(|e| e.into_inner());
+            let (Some(path), Some(meta)) =
+                (guard.active_path.clone(), guard.active_metadata.clone())
+            else {
+                return false;
+            };
+            if meta.calibration.is_none() {
+                guard.state.status = SUBJECT_STATUS_FAILED;
+                guard.state.progress = 0.0;
+                guard.state.revision = guard.state.revision.wrapping_add(1);
+                return false;
+            }
+            guard.cancel_running();
+            guard.run_id = guard.run_id.wrapping_add(1);
+            let run_id = guard.run_id;
+            let cancel = Arc::new(AtomicBool::new(false));
+            guard.cancel = Some(Arc::clone(&cancel));
+            guard.raw = None;
+            guard.smoothed = None;
+            guard.smoothness_bits = 0;
+            guard.state = SubjectTrackState {
+                status: SUBJECT_STATUS_TRACKING,
+                used_coreml_reid: false,
+                target_class_id: req.target_class_id,
+                progress: 0.01,
+                revision: guard.state.revision.wrapping_add(1),
+                anchor_frame: req.anchor_frame.min(guard.total_frames.saturating_sub(1)),
+                tracked_frames: 0,
+                total_frames: guard.total_frames,
+                lock_ratio: 0.0,
+            };
+            (path, meta, guard.total_frames, guard.fps, cancel, run_id)
+        };
+        self.notify.fire();
+
+        let resource_root = self
+            .resource_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let cache_arc = Arc::clone(&self.subject_track);
+        let notify = self.notify;
+        let _ = thread::Builder::new()
+            .name("pano-subject-track".into())
+            .spawn(move || {
+                let mut last_reported = -1.0_f32;
+                let final_track = analyze_subject_track(
+                    &path,
+                    &meta,
+                    total_frames,
+                    fps,
+                    req,
+                    &resource_root,
+                    &cancel,
+                    |progress, partial| {
+                        let has_partial = partial.is_some();
+                        if !has_partial
+                            && (progress - last_reported).abs() < 0.03
+                            && progress < 0.99
+                        {
+                            return;
+                        }
+                        last_reported = progress;
+                        let mut g = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.run_id != run_id {
+                            return;
+                        }
+                        g.state.progress = progress.clamp(0.0, 1.0);
+                        if let Some(track) = partial {
+                            g.state.tracked_frames = track.tracked_frames;
+                            g.state.lock_ratio = track.lock_ratio;
+                            g.state.anchor_frame = track.anchor_frame;
+                            g.state.target_class_id = track.target_class_id;
+                            g.state.used_coreml_reid = track.used_coreml_reid;
+                            g.raw = Some(track);
+                            g.smoothed = None;
+                            g.smoothness_bits = 0;
+                            g.state.revision = g.state.revision.wrapping_add(1);
+                        }
+                        drop(g);
+                        notify.fire();
+                    },
+                );
+
+                let mut g = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if g.run_id != run_id {
+                    return;
+                }
+                g.cancel = None;
+                match final_track {
+                    Some(track) => {
+                        g.state.status = SUBJECT_STATUS_READY;
+                        g.state.progress = 1.0;
+                        g.state.tracked_frames = track.tracked_frames;
+                        g.state.lock_ratio = track.lock_ratio;
+                        g.state.anchor_frame = track.anchor_frame;
+                        g.state.target_class_id = track.target_class_id;
+                        g.state.used_coreml_reid = track.used_coreml_reid;
+                        g.raw = Some(track);
+                        g.smoothed = None;
+                        g.smoothness_bits = 0;
+                        g.state.revision = g.state.revision.wrapping_add(1);
+                    }
+                    None => {
+                        g.state.status = if g.raw.is_some() {
+                            SUBJECT_STATUS_READY
+                        } else {
+                            SUBJECT_STATUS_FAILED
+                        };
+                        g.state.progress = if g.raw.is_some() { 1.0 } else { 0.0 };
+                        g.state.revision = g.state.revision.wrapping_add(1);
+                    }
+                }
+                drop(g);
+                notify.fire();
+            });
+        true
+    }
+
+    /// 停止进行中的主体跟踪（保留已完成区段轨迹供立即预览）。
+    pub fn stop_subject_tracking(&self) {
+        {
+            let mut g = self.subject_track.lock().unwrap_or_else(|e| e.into_inner());
+            g.cancel_running();
+            if g.state.status == SUBJECT_STATUS_TRACKING {
+                g.state.status = if g.raw.is_some() {
+                    SUBJECT_STATUS_READY
+                } else {
+                    SUBJECT_STATUS_IDLE
+                };
+                g.state.progress = if g.raw.is_some() { 1.0 } else { 0.0 };
+                g.state.revision = g.state.revision.wrapping_add(1);
+            }
+        }
+        self.notify.fire();
+    }
+
+    /// 清除当前素材的主体跟踪轨迹。
+    pub fn clear_subject_track(&self) {
+        {
+            let mut g = self.subject_track.lock().unwrap_or_else(|e| e.into_inner());
+            g.cancel_running();
+            g.run_id = g.run_id.wrapping_add(1);
+            g.raw = None;
+            g.smoothed = None;
+            g.smoothness_bits = 0;
+            g.state.status = SUBJECT_STATUS_IDLE;
+            g.state.used_coreml_reid = false;
+            g.state.target_class_id = -1;
+            g.state.progress = 0.0;
+            g.state.tracked_frames = 0;
+            g.state.lock_ratio = 0.0;
+            g.state.revision = g.state.revision.wrapping_add(1);
+        }
+        self.notify.fire();
+    }
+
+    /// 查询当前主体跟踪状态与进度。
+    pub fn subject_track_state(&self) -> SubjectTrackState {
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+    }
+
+    /// 按连续浮点帧位评估主体跟随构图相机姿态 `(base_yaw, base_pitch, target_fov)`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_subject_track_subframe(
+        &self,
+        frame_pos: f64,
+        smoothness: f32,
+        framing: SubjectFramingMode,
+        follow_pitch: bool,
+        auto_zoom: bool,
+        base_fov_deg: f32,
+        aspect: f32,
+        render_mode: i32,
+    ) -> Option<(f32, f32, f32)> {
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.eval_camera_subframe(
+                    frame_pos,
+                    framing,
+                    follow_pitch,
+                    auto_zoom,
+                    base_fov_deg,
+                    aspect,
+                    render_mode,
+                )
+            })
+    }
+
+    /// 将当前帧跟踪主体重投影回视口屏幕矩形。
+    pub fn project_subject_box(
+        &self,
+        frame_pos: f64,
+        smoothness: f32,
+        cam: ViewportCamera,
+    ) -> Option<ProjectedSubjectBox> {
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| t.project_box_at(frame_pos, cam))
+    }
+
+    /// 生成供时间轴 GPU 曲线展示的主体跟踪偏航曲线样点。
+    pub fn subject_track_curve(
+        &self,
+        smoothness: f32,
+        offset_yaw: f32,
+        sample_count: usize,
+    ) -> Vec<f32> {
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| t.preview_curve(sample_count, offset_yaw))
+            .unwrap_or_default()
+    }
+
+    /// 将当前主体跟踪构图轨迹化简为可编辑关键帧。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_subject_keyframes(
+        &self,
+        smoothness: f32,
+        framing: SubjectFramingMode,
+        follow_pitch: bool,
+        auto_zoom: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        roll: f32,
+        base_fov: f32,
+        aspect: f32,
+        render_mode: i32,
+        max_error_deg: f32,
+        max_count: usize,
+    ) -> Vec<ImuKeyframePoint> {
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.simplify_keyframes(
+                    framing,
+                    follow_pitch,
+                    auto_zoom,
+                    offset_yaw,
+                    offset_pitch,
+                    roll,
+                    base_fov,
+                    aspect,
+                    render_mode,
+                    max_error_deg,
+                    max_count,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// 生成供 `pano-export --reframe-keyframes` 使用的主体跟随关键帧串。
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_subject_export_keyframes(
+        &self,
+        smoothness: f32,
+        framing: SubjectFramingMode,
+        follow_pitch: bool,
+        auto_zoom: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        roll: f32,
+        base_fov: f32,
+        aspect: f32,
+        render_mode: i32,
+    ) -> String {
+        self.subject_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed(smoothness, |t| {
+                t.format_reframe_keyframes(
+                    framing,
+                    follow_pitch,
+                    auto_zoom,
+                    offset_yaw,
+                    offset_pitch,
+                    roll,
+                    base_fov,
+                    aspect,
+                    render_mode,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// 检查当前设备与模型目录是否具备 CoreML 80 类检测 + 1728-D Re-ID 加速能力。
+    pub fn coreml_tracking_available(&self) -> bool {
+        let root = self
+            .resource_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        coreml_tracking_available(&root)
+    }
+
+    /// 在当前最新预览帧的视口视角下运行 CoreML 全 80 类主体即时检测（`< 5ms`）。
+    pub fn detect_viewport_subjects(
+        &self,
+        cam: ViewportCamera,
+        conf_thresh: f32,
+    ) -> Vec<DetectedObject> {
+        let (w, h, rgba) = {
+            let guard = self.frame_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.rgba.is_empty()
+                || guard.width < 8
+                || guard.height < 8
+                || guard.source_kind == FrameSourceKind::DualFisheye
+            {
+                return Vec::new();
+            }
+            (guard.width, guard.height, guard.rgba.clone())
+        };
+        let root = self
+            .resource_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut det_guard = self
+            .coreml_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if det_guard.is_none() {
+            *det_guard = CoreMlTrackingEngine::load(&root);
+        }
+        let Some(engine) = det_guard.as_mut() else {
+            return Vec::new();
+        };
+        engine.detect_in_viewport_erp(&rgba, w, h, cam, conf_thresh.clamp(0.15, 0.90))
+    }
+
+    /// 设置算法资源包根目录（用于成片预览、导出与 CoreML 模型检索）。
     pub fn set_resource_root(&self, root: String) {
+        *self.resource_root.lock().unwrap_or_else(|e| e.into_inner()) = root.clone();
         let _ = self.sender.send(WorkerCommand::SetResourceRoot(root));
     }
 
@@ -984,6 +1424,10 @@ impl WorkbenchEngine {
 impl Drop for WorkbenchEngine {
     fn drop(&mut self) {
         self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_running();
+        self.subject_track
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .cancel_running();

@@ -91,6 +91,7 @@ if(APPLE)
         "-framework CoreMedia"
         "-framework CoreVideo"
         "-framework VideoToolbox"
+        "-framework CoreML"
         "-framework Metal"
         "-framework Security"
         "-liconv"

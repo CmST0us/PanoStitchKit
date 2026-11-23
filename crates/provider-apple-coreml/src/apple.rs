@@ -324,8 +324,8 @@ unsafe fn descriptions_match(descriptions: RawId, expected: &[CoreMlTensor]) -> 
 /// 字段按声明顺序析构：先删 scratch 目录，再释放模型，与 C++ 一致。
 #[derive(Debug)]
 pub(crate) struct State {
-    /// 只为析构时删除临时目录而持有。
-    _scratch: Scratch,
+    /// 只为析构时删除临时目录而持有；直接加载已编译 `.mlmodelc` 目录时为 `None`。
+    _scratch: Option<Scratch>,
     model: Id,
     inputs: Vec<CoreMlTensor>,
     outputs: Vec<CoreMlTensor>,
@@ -375,6 +375,33 @@ pub(crate) fn open(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder
     autoreleasepool(|| open_in_pool(request, decoder))
 }
 
+pub(crate) fn open_compiled_dir(
+    model_dir: &Path,
+    inputs: &[CoreMlTensor],
+    outputs: &[CoreMlTensor],
+    units: crate::CoreMlComputeUnits,
+) -> Result<State> {
+    if !model_dir.is_absolute() || !model_dir.is_dir() {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "Core ML 模型目录必须是存在的绝对路径",
+        ));
+    }
+    if inputs.is_empty() || outputs.is_empty() {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "Core ML 模型必须声明输入与输出张量契约",
+        ));
+    }
+    if !available() {
+        return Err(error(
+            ErrorCode::Unsupported,
+            "Core ML 需要 macOS 13 或更新的系统",
+        ));
+    }
+    autoreleasepool(|| load_compiled_in_pool(model_dir, inputs, outputs, units, None))
+}
+
 fn open_in_pool(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder) -> Result<State> {
     let scratch = Scratch::create()?;
     let decoded = scratch.path.join(&request.package_name);
@@ -391,6 +418,22 @@ fn open_in_pool(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder) -
     }
 
     let root = cache_verified(&decoded);
+    load_compiled_in_pool(
+        &root,
+        &request.inputs,
+        &request.outputs,
+        request.units,
+        Some(scratch),
+    )
+}
+
+fn load_compiled_in_pool(
+    root: &Path,
+    expected_inputs: &[CoreMlTensor],
+    expected_outputs: &[CoreMlTensor],
+    compute_units: crate::CoreMlComputeUnits,
+    scratch: Option<Scratch>,
+) -> Result<State> {
     let load_failed = || failure("Core ML 装不起来这个模型");
     let Some(configuration_class) = Class::get(c"MLModelConfiguration") else {
         return Err(load_failed());
@@ -399,7 +442,7 @@ fn open_in_pool(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder) -
     let Some(configuration) = (unsafe { configuration_class.alloc_init(sel!("init"), ()) }) else {
         return Err(load_failed());
     };
-    let units = request.units as NSInteger;
+    let units = compute_units as NSInteger;
     // SAFETY: `-setComputeUnits:` 的签名是 `(MLComputeUnits) -> void`，`MLComputeUnits` 是
     // `NSInteger`，取值 0…3 与枚举一致。
     unsafe { configuration.send::<(), _>(sel!("setComputeUnits:"), (units,)) };
@@ -432,20 +475,20 @@ fn open_in_pool(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder) -
     // SAFETY: `-inputDescriptionsByName` 的签名是 `() -> NSDictionary *`；向 nil 发送返回 nil。
     let inputs: RawId = unsafe { msg_send(description, sel!("inputDescriptionsByName"), ()) };
     // SAFETY: `inputs` 为 nil 或在当前池内存活的描述字典。
-    if !unsafe { descriptions_match(inputs, &request.inputs) } {
+    if !unsafe { descriptions_match(inputs, expected_inputs) } {
         return Err(failure("模型的输入契约与声明的不符"));
     }
     // SAFETY: `-outputDescriptionsByName` 的签名是 `() -> NSDictionary *`。
     let outputs: RawId = unsafe { msg_send(description, sel!("outputDescriptionsByName"), ()) };
     // SAFETY: `outputs` 为 nil 或在当前池内存活的描述字典。
-    if !unsafe { descriptions_match(outputs, &request.outputs) } {
+    if !unsafe { descriptions_match(outputs, expected_outputs) } {
         return Err(failure("模型的输出契约与声明的不符"));
     }
     Ok(State {
         _scratch: scratch,
         model,
-        inputs: request.inputs.clone(),
-        outputs: request.outputs.clone(),
+        inputs: expected_inputs.to_vec(),
+        outputs: expected_outputs.to_vec(),
         predictions: Cell::new(0),
     })
 }

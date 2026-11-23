@@ -11,6 +11,7 @@
 #include <QtQml/qqmlregistration.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 
 #include "pano_ffi.h"
@@ -18,7 +19,7 @@
 class ThumbnailProvider;
 
 struct KeyframeData {
-    double pos = 0.0;    // 0.0 .. 1.0 timeline normalized
+    double pos = 0.0; // 0.0 .. 1.0 timeline normalized
     double yaw = 0.0;
     double pitch = 0.0;
     double roll = 0.0;
@@ -36,12 +37,20 @@ struct ClipEditState {
     double pitch = 0.0;
     double roll = 0.0;
     double fov = 86.0;
-    int reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU)
+    int reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU), 2=主体跟踪
     bool imuFollowPitch = false;
     bool imuReverse = false;
     int imuSmoothness = 60;
     double imuOffsetYaw = 0.0;
     double imuOffsetPitch = 0.0;
+    int subjectFramingMode = 0; // 0=居中, 1=左三分, 2=右三分
+    int subjectSmoothness = 55;
+    bool subjectFollowPitch = true;
+    bool subjectAutoZoom = false;
+    bool showSubjectBox = true;
+    double subjectOffsetYaw = 0.0;
+    double subjectOffsetPitch = 0.0;
+    double subjectBaseFov = 86.0;
     int projectionPreset = 0;
     int aspectIndex = 0; // 0=16:9, 1=9:16, 2=1:1, 3=360°
     int easingMode = 0;
@@ -117,6 +126,12 @@ struct UndoSnapshot {
     bool imuReverse;
     int imuSmoothness;
     double imuOffsetYaw, imuOffsetPitch;
+    int subjectFramingMode;
+    int subjectSmoothness;
+    bool subjectFollowPitch;
+    bool subjectAutoZoom;
+    double subjectOffsetYaw, subjectOffsetPitch;
+    double subjectBaseFov;
     int projectionPreset;
     double trimIn, trimOut;
     QVector<KeyframeData> keyframes;
@@ -171,6 +186,31 @@ class PanoController : public QObject {
     Q_PROPERTY(bool hasImuOffset READ hasImuOffset NOTIFY reframeTrackChanged)
     Q_PROPERTY(QString imuFollowStatusText READ imuFollowStatusText NOTIFY reframeTrackChanged)
     Q_PROPERTY(QVariantList followCurve READ followCurve NOTIFY reframeTrackChanged)
+
+    // Subject Bounding-Box Tracking & Follow Composition (+ CoreML 80-Class Detection & Re-ID)
+    Q_PROPERTY(bool hasCoreMlTracking READ hasCoreMlTracking NOTIFY resourcesChanged)
+    Q_PROPERTY(QVariantList detectedSubjects READ detectedSubjects NOTIFY detectedSubjectsChanged)
+    Q_PROPERTY(QString subjectTargetLabel READ subjectTargetLabel NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool subjectUsedCoreMl READ subjectUsedCoreMl NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool subjectSelectActive READ subjectSelectActive NOTIFY subjectTrackChanged)
+    Q_PROPERTY(int subjectTrackStatus READ subjectTrackStatus NOTIFY subjectTrackChanged)
+    Q_PROPERTY(double subjectTrackProgress READ subjectTrackProgress NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool hasSubjectTrack READ hasSubjectTrack NOTIFY subjectTrackChanged)
+    Q_PROPERTY(int subjectFramingMode READ subjectFramingMode WRITE setSubjectFramingMode NOTIFY subjectTrackChanged)
+    Q_PROPERTY(int subjectSmoothness READ subjectSmoothness WRITE setSubjectSmoothness NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool subjectFollowPitch READ subjectFollowPitch WRITE setSubjectFollowPitch NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool subjectAutoZoom READ subjectAutoZoom WRITE setSubjectAutoZoom NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool showSubjectBox READ showSubjectBox WRITE setShowSubjectBox NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool hasSubjectOffset READ hasSubjectOffset NOTIFY subjectTrackChanged)
+    Q_PROPERTY(QString subjectStatusText READ subjectStatusText NOTIFY subjectTrackChanged)
+    Q_PROPERTY(double subjectAnchorPos READ subjectAnchorPos NOTIFY subjectTrackChanged)
+    Q_PROPERTY(bool subjectBoxVisible READ subjectBoxVisible NOTIFY subjectBoxChanged)
+    Q_PROPERTY(double subjectBoxX READ subjectBoxX NOTIFY subjectBoxChanged)
+    Q_PROPERTY(double subjectBoxY READ subjectBoxY NOTIFY subjectBoxChanged)
+    Q_PROPERTY(double subjectBoxW READ subjectBoxW NOTIFY subjectBoxChanged)
+    Q_PROPERTY(double subjectBoxH READ subjectBoxH NOTIFY subjectBoxChanged)
+    Q_PROPERTY(double subjectBoxConfidence READ subjectBoxConfidence NOTIFY subjectBoxChanged)
+
     Q_PROPERTY(int projectionPreset READ projectionPreset WRITE setProjectionPreset NOTIFY cameraChanged)
     Q_PROPERTY(int aspectIndex READ aspectIndex WRITE setAspectIndex NOTIFY viewOptionsChanged)
     Q_PROPERTY(int easingMode READ easingMode WRITE setEasingMode NOTIFY keyframeSelectionChanged)
@@ -270,8 +310,16 @@ public:
     double maxFov() const { return (m_projectionPreset >= 2) ? 175.0 : 150.0; }
     double defaultYaw() const;
     double defaultPitch() const;
-    double refYaw() const { return (m_reframeTrackMode == 1 && m_hasImuTrack) ? m_imuBaseYaw : defaultYaw(); }
-    double refPitch() const { return (m_reframeTrackMode == 1 && m_hasImuTrack) ? m_imuBasePitch : defaultPitch(); }
+    double refYaw() const {
+        if (m_reframeTrackMode == 1 && m_hasImuTrack) return m_imuBaseYaw;
+        if (m_reframeTrackMode == 2 && m_hasSubjectTrack) return m_subjectBaseYaw;
+        return defaultYaw();
+    }
+    double refPitch() const {
+        if (m_reframeTrackMode == 1 && m_hasImuTrack) return m_imuBasePitch;
+        if (m_reframeTrackMode == 2 && m_hasSubjectTrack) return m_subjectBasePitch;
+        return defaultPitch();
+    }
     int reframeTrackMode() const { return m_reframeTrackMode; }
     bool imuFollowPitch() const { return m_imuFollowPitch; }
     bool imuReverse() const { return m_imuReverse; }
@@ -282,6 +330,35 @@ public:
     double imuOffsetPitch() const { return m_imuOffsetPitch; }
     QString imuFollowStatusText() const;
     QVariantList followCurve() const { return m_followCurve; }
+
+    bool hasCoreMlTracking() const { return m_hasCoreMlTracking; }
+    QVariantList detectedSubjects() const { return m_detectedSubjects; }
+    QString subjectTargetLabel() const { return m_subjectTargetLabel; }
+    bool subjectUsedCoreMl() const { return m_subjectUsedCoreMl; }
+    bool subjectSelectActive() const { return m_subjectSelectActive; }
+    int subjectTrackStatus() const { return static_cast<int>(m_subjectStatus); }
+    double subjectTrackProgress() const { return static_cast<double>(m_subjectProgress); }
+    bool hasSubjectTrack() const { return m_hasSubjectTrack; }
+    int subjectFramingMode() const { return m_subjectFramingMode; }
+    int subjectSmoothness() const { return m_subjectSmoothness; }
+    bool subjectFollowPitch() const { return m_subjectFollowPitch; }
+    bool subjectAutoZoom() const { return m_subjectAutoZoom; }
+    bool showSubjectBox() const { return m_showSubjectBox; }
+    bool hasSubjectOffset() const {
+        return std::abs(m_subjectOffsetYaw) > 0.5 || std::abs(m_subjectOffsetPitch) > 0.5;
+    }
+    double subjectOffsetYaw() const { return m_subjectOffsetYaw; }
+    double subjectOffsetPitch() const { return m_subjectOffsetPitch; }
+    double subjectBaseFov() const { return m_subjectBaseFov; }
+    QString subjectStatusText() const;
+    double subjectAnchorPos() const;
+    bool subjectBoxVisible() const { return m_subjectBoxVisible; }
+    double subjectBoxX() const { return m_subjectBoxX; }
+    double subjectBoxY() const { return m_subjectBoxY; }
+    double subjectBoxW() const { return m_subjectBoxW; }
+    double subjectBoxH() const { return m_subjectBoxH; }
+    double subjectBoxConfidence() const { return m_subjectBoxConfidence; }
+
     int projectionPreset() const { return m_projectionPreset; }
     int aspectIndex() const { return m_aspectIndex; }
     int easingMode() const { return m_easingMode; }
@@ -337,6 +414,7 @@ public:
     int queueCount() const { return m_renderQueue.size(); }
 
     int effectiveViewportMode() const;
+    double viewportAspectRatio() const;
 
     // Property setters
     void setPlayheadPos(double pos);
@@ -348,6 +426,11 @@ public:
     void setImuFollowPitch(bool v);
     void setImuReverse(bool v);
     void setImuSmoothness(int v);
+    void setSubjectFramingMode(int mode);
+    void setSubjectSmoothness(int v);
+    void setSubjectFollowPitch(bool v);
+    void setSubjectAutoZoom(bool v);
+    void setShowSubjectBox(bool v);
     void setProjectionPreset(int preset);
     void setAspectIndex(int idx);
     void setEasingMode(int mode);
@@ -392,6 +475,16 @@ public:
     Q_INVOKABLE void resetReframe();
     Q_INVOKABLE void resetImuOffset();
     Q_INVOKABLE void bakeImuTrackToKeyframes();
+    Q_INVOKABLE void startSubjectSelection();
+    Q_INVOKABLE void cancelSubjectSelection();
+    Q_INVOKABLE void detectViewportSubjects(double viewAspect = 0.0);
+    Q_INVOKABLE void selectDetectedSubject(int index, double viewAspect = 0.0);
+    Q_INVOKABLE void startSubjectTracking(
+        double u0, double v0, double u1, double v1, double viewAspect, int targetClassId = -1);
+    Q_INVOKABLE void stopSubjectTracking();
+    Q_INVOKABLE void clearSubjectTrack();
+    Q_INVOKABLE void resetSubjectOffset();
+    Q_INVOKABLE void bakeSubjectTrackToKeyframes();
     Q_INVOKABLE void resetColor();
 
     Q_INVOKABLE void toggleKeyframeAtPlayhead();
@@ -422,6 +515,9 @@ signals:
     void resourcesChanged();
     void cameraChanged();
     void reframeTrackChanged();
+    void subjectTrackChanged();
+    void subjectBoxChanged();
+    void detectedSubjectsChanged();
     void viewOptionsChanged();
     void stitchOptionsChanged();
     void colorChanged();
@@ -456,6 +552,9 @@ private:
     void interpolateAtPlayhead();
     void applyImuTrackAtPlayhead();
     void refreshImuFollowCurve();
+    void applySubjectTrackAtPlayhead();
+    void refreshSubjectFollowCurve();
+    void updateSubjectBoxProjection();
     void syncActiveKeyframe();
     void updateActiveKeyframeFromCamera();
     void sortKeyframes();
@@ -485,7 +584,7 @@ private:
     double m_pitch = 0.0;
     double m_roll = 0.0;
     double m_fov = 86.0;
-    int m_reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU)
+    int m_reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU), 2=主体跟踪
     bool m_imuFollowPitch = false;
     bool m_imuReverse = false;
     int m_imuSmoothness = 60;
@@ -498,6 +597,37 @@ private:
     float m_velocityProgress = 0.0f;
     uint64_t m_velocityTrackRev = 0;
     QVariantList m_followCurve;
+
+    bool m_hasCoreMlTracking = false;
+    QVariantList m_detectedSubjects;
+    QString m_subjectTargetLabel;
+    int m_subjectTargetClassId = -1;
+    bool m_subjectUsedCoreMl = false;
+    bool m_subjectSelectActive = false;
+    uint8_t m_subjectStatus = 0; // 0=idle, 1=tracking, 2=ready, 3=failed
+    float m_subjectProgress = 0.0f;
+    uint64_t m_subjectTrackRev = 0;
+    uint32_t m_subjectAnchorFrame = 0;
+    uint32_t m_subjectTrackedFrames = 0;
+    float m_subjectLockRatio = 0.0f;
+    bool m_hasSubjectTrack = false;
+    int m_subjectFramingMode = 0; // 0=居中, 1=左三分, 2=右三分
+    int m_subjectSmoothness = 55;
+    bool m_subjectFollowPitch = true;
+    bool m_subjectAutoZoom = false;
+    bool m_showSubjectBox = true;
+    double m_subjectBaseYaw = 0.0;
+    double m_subjectBasePitch = 0.0;
+    double m_subjectOffsetYaw = 0.0;
+    double m_subjectOffsetPitch = 0.0;
+    double m_subjectBaseFov = 86.0;
+    bool m_subjectBoxVisible = false;
+    double m_subjectBoxX = 0.0;
+    double m_subjectBoxY = 0.0;
+    double m_subjectBoxW = 0.0;
+    double m_subjectBoxH = 0.0;
+    double m_subjectBoxConfidence = 0.0;
+
     int m_projectionPreset = 0; // 0=广角(Persp), 1=线性(Persp), 2=超广(Equidist), 3=小行星(Stereo)
     int m_aspectIndex = 0;      // 0=16:9, 1=9:16, 2=1:1, 3=360°
     int m_easingMode = 0;
@@ -532,9 +662,9 @@ private:
     QVector<UndoSnapshot> m_undoStack;
     QVector<UndoSnapshot> m_redoStack;
 
-    int m_exportType = 0;       // 0=平面取景(DirectReframe), 1=全景 360°
-    int m_exportRes = 1;        // Flat: 0=1080p, 1=4K | 360: 0=4K, 1=8K
-    int m_encoderPolicy = 1;    // 0=默认, 1=速度(默认推荐), 2=实时
+    int m_exportType = 0;    // 0=平面取景(DirectReframe), 1=全景 360°
+    int m_exportRes = 1;     // Flat: 0=1080p, 1=4K | 360: 0=4K, 1=8K
+    int m_encoderPolicy = 1; // 0=默认, 1=速度(默认推荐), 2=实时
     int m_exportBitrateMbps = 80;
     bool m_isExporting = false;
     double m_exportProgress = 0.0;

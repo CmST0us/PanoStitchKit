@@ -51,6 +51,7 @@ Window {
     }
 
     // Global Keyboard Ergonomics
+    Shortcut { sequence: "Escape"; onActivated: pano.cancelSubjectSelection() }
     Shortcut { sequence: "Space"; onActivated: pano.togglePlay() }
     Shortcut { sequence: "K"; onActivated: pano.toggleKeyframeAtPlayhead() }
     Shortcut { sequence: "R"; onActivated: pano.recenterCamera() }

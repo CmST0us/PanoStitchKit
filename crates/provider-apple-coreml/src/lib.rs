@@ -30,6 +30,7 @@
 //! 路，而不是拿到一个会在第一次预测时崩掉的对象。
 
 use core::ffi::c_void;
+use std::path::Path;
 
 use pano_core::{Error, ErrorCode, Result, domain};
 
@@ -295,6 +296,22 @@ impl CoreMlModel {
     /// - 解码器的错误原样返回。
     pub fn open(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder) -> Result<Self> {
         imp::open(request, decoder).map(|state| Self { state })
+    }
+
+    /// 直接打开磁盘上已编译的 `.mlmodelc` 模型目录，并按声明的张量契约校验输入输出描述。
+    ///
+    /// # Errors
+    ///
+    /// - 路径非绝对路径、目录不存在或未声明输入输出张量契约时返回 [`ErrorCode::InvalidArgument`]；
+    /// - 当前平台不支持 Core ML 时返回 [`ErrorCode::Unsupported`]；
+    /// - 模型加载失败或张量描述与契约不符时返回 [`ErrorCode::InvalidFormat`]。
+    pub fn open_compiled_dir(
+        model_dir: &Path,
+        inputs: &[CoreMlTensor],
+        outputs: &[CoreMlTensor],
+        units: CoreMlComputeUnits,
+    ) -> Result<Self> {
+        imp::open_compiled_dir(model_dir, inputs, outputs, units).map(|state| Self { state })
     }
 
     /// 跑一次同步预测。输入按 `request.inputs` 的顺序给，输出按 `request.outputs` 的

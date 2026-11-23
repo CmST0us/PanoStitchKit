@@ -977,7 +977,7 @@ fn solve_weighted_whittaker_ex(
 /// `protected` 标记的静止边界保持锚点不参与野值降权；首尾无观测区自动施加零斜率平直正则，
 /// 彻底避免自由端点翘起或沿转弯斜率线性飞走。
 #[allow(clippy::too_many_arguments)]
-fn solve_robust_whittaker(
+pub(crate) fn solve_robust_whittaker(
     y: &[f64],
     base_w: &[f64],
     protected: &[bool],

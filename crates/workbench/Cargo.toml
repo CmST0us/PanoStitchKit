@@ -27,6 +27,7 @@ pano-recipe-traditional = { path = "../recipe-traditional" }
 pano-container-mp4 = { path = "../container-mp4" }
 pano-video = { path = "../video" }
 pano-provider-metal = { path = "../provider-metal" }
+pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
 pano-provider-apple-video = { path = "../provider-apple-video" }
 pano-provider-nvidia = { path = "../provider-nvidia" }
 pano-container-hevc = { path = "../container-hevc" }

@@ -247,11 +247,43 @@ Rectangle {
                 keyframes: root.controller ? root.controller.keyframes : []
                 imuCurve: root.controller ? root.controller.imuCurve : []
                 followCurve: root.controller ? root.controller.followCurve : []
-                followMode: root.controller ? (root.controller.reframeTrackMode === 1) : false
+                followMode: root.controller ? (root.controller.reframeTrackMode === 1 || root.controller.reframeTrackMode === 2) : false
                 trimIn: root.controller ? root.controller.trimIn : 0.0
                 trimOut: root.controller ? root.controller.trimOut : 1.0
-                curveColor: (root.controller && root.controller.reframeTrackMode === 1) ? Theme.success : Theme.keyframe
-                imuColor: (root.controller && root.controller.reframeTrackMode === 1) ? "#4010b981" : "#8010b981"
+                curveColor: (root.controller && root.controller.reframeTrackMode === 2)
+                            ? "#38bdf8"
+                            : ((root.controller && root.controller.reframeTrackMode === 1) ? Theme.success : Theme.keyframe)
+                imuColor: (root.controller && root.controller.reframeTrackMode >= 1) ? "#4010b981" : "#8010b981"
+            }
+
+            // Subject Tracking Anchor Frame Pin (Mode 2)
+            Item {
+                visible: root.controller && root.controller.reframeTrackMode === 2 && root.controller.hasSubjectTrack
+                x: kfLane.trackLeft + kfLane.trackW * (root.controller ? root.controller.subjectAnchorPos : 0.0) - 5
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: 10
+                z: 5
+
+                Rectangle {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: 1.5
+                    color: "#8038bdf8"
+                }
+
+                Rectangle {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: 6
+                    width: 8
+                    height: 8
+                    radius: 4
+                    color: "#38bdf8"
+                    border.width: 1.5
+                    border.color: "#0a0c12"
+                }
             }
 
             // Draggable Keyframe Diamonds (Keyframe mode only)

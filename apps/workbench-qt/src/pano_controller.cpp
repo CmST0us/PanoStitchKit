@@ -116,6 +116,9 @@ void PanoController::resolveResources(const QString &configured) {
     if (m_engine) {
         const QByteArray resUtf8 = m_resourceRoot.toUtf8();
         pano_wb_set_resource_root(m_engine, resUtf8.constData());
+        m_hasCoreMlTracking = (pano_wb_coreml_tracking_available(m_engine) != 0);
+    } else {
+        m_hasCoreMlTracking = false;
     }
     emit resourcesChanged();
 }
@@ -165,10 +168,46 @@ void PanoController::pollEngine() {
         m_velocityTrackRev = velRev;
         velocityChanged = true;
         if (revChanged && m_hasImuTrack) {
-            refreshImuFollowCurve();
             if (m_reframeTrackMode == 1) {
+                refreshImuFollowCurve();
                 applyImuTrackAtPlayhead();
             }
+        }
+    }
+
+    // Poll background 360° Subject Tracking state & live partial track updates
+    bool subjectChanged = false;
+    PanoSubjectTrackStateC sst{};
+    pano_wb_get_subject_track_state(m_engine, &sst);
+    const bool hasSubjNow = (sst.tracked_frames > 0 && (sst.status == 1 || sst.status == 2));
+    const bool usedMlNow = (sst.used_coreml_reid != 0);
+    const QString labelNow = QString::fromUtf8(sst.target_label);
+    if (sst.status != m_subjectStatus ||
+        std::abs(sst.progress - m_subjectProgress) > 0.015f ||
+        sst.revision != m_subjectTrackRev ||
+        hasSubjNow != m_hasSubjectTrack ||
+        sst.target_class_id != m_subjectTargetClassId ||
+        usedMlNow != m_subjectUsedCoreMl ||
+        labelNow != m_subjectTargetLabel) {
+        const bool revChanged = (sst.revision != m_subjectTrackRev);
+        m_subjectStatus = sst.status;
+        m_subjectProgress = sst.progress;
+        m_subjectTrackRev = sst.revision;
+        m_subjectAnchorFrame = sst.anchor_frame;
+        m_subjectTrackedFrames = sst.tracked_frames;
+        m_subjectLockRatio = sst.lock_ratio;
+        m_subjectTargetClassId = sst.target_class_id;
+        m_subjectUsedCoreMl = usedMlNow;
+        m_subjectTargetLabel = labelNow;
+        m_hasSubjectTrack = hasSubjNow;
+        subjectChanged = true;
+        if (revChanged && m_reframeTrackMode == 2) {
+            refreshSubjectFollowCurve();
+            if (m_hasSubjectTrack) {
+                applySubjectTrackAtPlayhead();
+            }
+            updateSubjectBoxProjection();
+            velocityChanged = true; // 通知时间轴曲线刷新 followCurve
         }
     }
 
@@ -291,7 +330,13 @@ void PanoController::pollEngine() {
     if (velocityChanged) {
         emit reframeTrackChanged();
     }
+    if (subjectChanged) {
+        emit subjectTrackChanged();
+    }
     if (frameChanged) {
+        if (m_subjectSelectActive && m_hasCoreMlTracking && m_frameGen > 0) {
+            detectViewportSubjects(0.0);
+        }
         emit frameUpdated();
     }
     if (playChanged) {
@@ -517,12 +562,83 @@ int PanoController::effectiveViewportMode() const {
     return 0; // Perspective
 }
 
+double PanoController::viewportAspectRatio() const {
+    const int m = effectiveViewportMode();
+    if (m == 3 || m == 4 || m == 5) {
+        return 2.0;
+    }
+    switch (m_aspectIndex) {
+    case 1:
+        return 9.0 / 16.0;
+    case 2:
+        return 1.0;
+    case 3:
+        return 2.0;
+    default:
+        return 16.0 / 9.0;
+    }
+}
+
 double PanoController::defaultYaw() const {
     return (m_currentClip >= 0 && m_currentClip < m_clips.size()) ? m_clips[m_currentClip].defaultYaw : 0.0;
 }
 
 double PanoController::defaultPitch() const {
     return (m_currentClip >= 0 && m_currentClip < m_clips.size()) ? m_clips[m_currentClip].defaultPitch : 0.0;
+}
+
+QString PanoController::subjectStatusText() const {
+    if (m_subjectSelectActive) {
+        if (!m_detectedSubjects.isEmpty()) {
+            return QStringLiteral("识别到 %1 个目标 · 点击或框选").arg(m_detectedSubjects.size());
+        }
+        return QStringLiteral("拖动框选主体…");
+    }
+    if (m_subjectStatus == 1) {
+        const int pct = std::clamp(static_cast<int>(std::round(m_subjectProgress * 100.0f)), 1, 99);
+        if (!m_subjectTargetLabel.isEmpty()) {
+            return QStringLiteral("跟踪 %1 · %2%…").arg(m_subjectTargetLabel).arg(pct);
+        }
+        return QStringLiteral("跟踪中 %1%…").arg(pct);
+    }
+    if (m_subjectStatus == 3) {
+        return QStringLiteral("当前素材缺少标定");
+    }
+    if (!m_hasSubjectTrack) {
+        return m_hasCoreMlTracking ? QStringLiteral("CoreML 就绪 · 待选主体") : QStringLiteral("待框选画面主体");
+    }
+    const int dy = static_cast<int>(std::round(m_subjectOffsetYaw));
+    const int dp = static_cast<int>(std::round(m_subjectOffsetPitch));
+    const int lockPct = std::clamp(static_cast<int>(std::round(m_subjectLockRatio * 100.0f)), 0, 100);
+    const QString clsPrefix = m_subjectTargetLabel.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral("%1 · ").arg(m_subjectTargetLabel);
+    if (dy == 0 && dp == 0) {
+        const QString frameTag = (m_subjectFramingMode == 1)
+                                     ? QStringLiteral("左三分")
+                                     : ((m_subjectFramingMode == 2) ? QStringLiteral("右三分")
+                                                                    : QStringLiteral("居中"));
+        return QStringLiteral("%1已锁定 %2% · %3").arg(clsPrefix).arg(lockPct).arg(frameTag);
+    }
+    auto fmtSigned = [](int v) {
+        return QStringLiteral("%1%2°").arg(v > 0 ? QStringLiteral("+") : QString()).arg(v);
+    };
+    if (dp == 0) {
+        return QStringLiteral("%1偏航 %2").arg(clsPrefix, fmtSigned(dy));
+    }
+    if (dy == 0) {
+        return QStringLiteral("%1俯仰 %2").arg(clsPrefix, fmtSigned(dp));
+    }
+    return QStringLiteral("%1%2/%3").arg(clsPrefix, fmtSigned(dy), fmtSigned(dp));
+}
+
+double PanoController::subjectAnchorPos() const {
+    if (m_totalFrames <= 1) {
+        return 0.0;
+    }
+    return std::clamp(
+        static_cast<double>(m_subjectAnchorFrame) / static_cast<double>(m_totalFrames - 1),
+        0.0, 1.0);
 }
 
 QString PanoController::imuFollowStatusText() const {
@@ -568,6 +684,12 @@ void PanoController::setYaw(double v) {
         m_imuOffsetYaw = wrapAngle180(m_yaw - m_imuBaseYaw);
         refreshImuFollowCurve();
         emit reframeTrackChanged();
+    } else if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        m_subjectOffsetYaw = wrapAngle180(m_yaw - m_subjectBaseYaw);
+        refreshSubjectFollowCurve();
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
+        emit reframeTrackChanged();
     } else {
         updateActiveKeyframeFromCamera();
     }
@@ -582,6 +704,10 @@ void PanoController::setPitch(double v) {
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         m_imuOffsetPitch = wrapAngle180(m_pitch - m_imuBasePitch);
         emit reframeTrackChanged();
+    } else if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        m_subjectOffsetPitch = wrapAngle180(m_pitch - m_subjectBasePitch);
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
     } else {
         updateActiveKeyframeFromCamera();
     }
@@ -594,6 +720,8 @@ void PanoController::setRoll(double v) {
     m_roll = wrapped;
     if (m_reframeTrackMode == 0) {
         updateActiveKeyframeFromCamera();
+    } else if (m_reframeTrackMode == 2) {
+        updateSubjectBoxProjection();
     }
     emit cameraChanged();
 }
@@ -604,13 +732,22 @@ void PanoController::setFov(double v) {
     m_fov = clamped;
     if (m_reframeTrackMode == 0) {
         updateActiveKeyframeFromCamera();
+    } else if (m_reframeTrackMode == 2) {
+        m_subjectBaseFov = clamped;
+        if (m_hasSubjectTrack) {
+            applySubjectTrackAtPlayhead();
+        }
+        updateSubjectBoxProjection();
     }
     emit cameraChanged();
 }
 
 void PanoController::setReframeTrackMode(int mode) {
-    const int c = std::clamp(mode, 0, 1);
+    const int c = std::clamp(mode, 0, 2);
     if (c == 1 && !m_hasImuTrack) {
+        return;
+    }
+    if (c == 2 && !hasClips()) {
         return;
     }
     if (m_reframeTrackMode == c) {
@@ -619,6 +756,11 @@ void PanoController::setReframeTrackMode(int mode) {
     pushUndoState();
     m_reframeTrackMode = c;
     if (m_reframeTrackMode == 1) {
+        m_subjectSelectActive = false;
+        if (!m_detectedSubjects.isEmpty()) {
+            m_detectedSubjects.clear();
+            emit detectedSubjectsChanged();
+        }
         // IMU 移动跟随依赖 EIS 世界系稳定；确保防抖与地平线锁定同步开启，预览与导出 1:1 对齐。
         bool stitchChanged = false;
         if (!m_stabilize) {
@@ -640,12 +782,59 @@ void PanoController::setReframeTrackMode(int mode) {
         }
         refreshImuFollowCurve();
         applyImuTrackAtPlayhead();
+    } else if (m_reframeTrackMode == 2) {
+        // 主体跟踪同样在 EIS 世界系球面执行，确保防抖与地平线锁定开启且视口处于可框选模式。
+        bool stitchChanged = false;
+        bool vpChanged = false;
+        if (!m_stabilize) {
+            m_stabilize = true;
+            stitchChanged = true;
+        }
+        if (!m_horizonLock) {
+            m_horizonLock = true;
+            stitchChanged = true;
+        }
+        if (m_inspectMode == 1 || m_inspectMode == 2) {
+            m_inspectMode = 0;
+            stitchChanged = true;
+            vpChanged = true;
+        }
+        if (stitchChanged) {
+            pushStitchOptions();
+            emit stitchOptionsChanged();
+        }
+        if (vpChanged) {
+            emit viewportModeChanged();
+        }
+        if (m_hasSubjectTrack) {
+            m_subjectSelectActive = false;
+            refreshSubjectFollowCurve();
+            applySubjectTrackAtPlayhead();
+        } else {
+            m_followCurve.clear();
+            if (m_subjectStatus != 1) {
+                if (m_isPlaying && m_engine) {
+                    pano_wb_set_playing(m_engine, 0);
+                }
+                m_subjectSelectActive = true;
+                if (m_hasCoreMlTracking) {
+                    detectViewportSubjects(0.0);
+                }
+            }
+        }
     } else {
+        m_subjectSelectActive = false;
+        if (!m_detectedSubjects.isEmpty()) {
+            m_detectedSubjects.clear();
+            emit detectedSubjectsChanged();
+        }
         if (m_keyframes.size() >= 2) {
             interpolateAtPlayhead();
         }
         syncActiveKeyframe();
     }
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
     emit reframeTrackChanged();
     emit cameraChanged();
 }
@@ -691,6 +880,71 @@ void PanoController::setImuSmoothness(int v) {
     emit reframeTrackChanged();
 }
 
+void PanoController::setSubjectFramingMode(int mode) {
+    const int c = std::clamp(mode, 0, 2);
+    if (m_subjectFramingMode == c) {
+        return;
+    }
+    pushUndoState();
+    m_subjectFramingMode = c;
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+    }
+    emit subjectTrackChanged();
+}
+
+void PanoController::setSubjectSmoothness(int v) {
+    const int c = std::clamp(v, 0, 100);
+    if (m_subjectSmoothness == c) {
+        return;
+    }
+    m_subjectSmoothness = c;
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        refreshSubjectFollowCurve();
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+        emit reframeTrackChanged();
+    }
+    emit subjectTrackChanged();
+}
+
+void PanoController::setSubjectFollowPitch(bool v) {
+    if (m_subjectFollowPitch == v) {
+        return;
+    }
+    m_subjectFollowPitch = v;
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+    }
+    emit subjectTrackChanged();
+}
+
+void PanoController::setSubjectAutoZoom(bool v) {
+    if (m_subjectAutoZoom == v) {
+        return;
+    }
+    m_subjectAutoZoom = v;
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        if (!v) {
+            m_fov = std::clamp(m_subjectBaseFov, 15.0, maxFov());
+        }
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+    }
+    emit subjectTrackChanged();
+}
+
+void PanoController::setShowSubjectBox(bool v) {
+    if (m_showSubjectBox == v) {
+        return;
+    }
+    m_showSubjectBox = v;
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
+}
+
 void PanoController::setProjectionPreset(int preset) {
     pushUndoState();
     m_projectionPreset = std::clamp(preset, 0, 3);
@@ -715,12 +969,21 @@ void PanoController::setProjectionPreset(int preset) {
         if (m_reframeTrackMode == 1 && m_hasImuTrack) {
             m_imuOffsetPitch = wrapAngle180(m_pitch - m_imuBasePitch);
             emit reframeTrackChanged();
+        } else if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+            m_subjectOffsetPitch = wrapAngle180(m_pitch - m_subjectBasePitch);
+            emit subjectTrackChanged();
         }
         break;
     }
     m_fov = std::clamp(m_fov, 15.0, maxFov());
     if (m_reframeTrackMode == 0) {
         updateActiveKeyframeFromCamera();
+    } else if (m_reframeTrackMode == 2) {
+        m_subjectBaseFov = m_fov;
+        if (m_hasSubjectTrack) {
+            applySubjectTrackAtPlayhead();
+        }
+        updateSubjectBoxProjection();
     }
     emit cameraChanged();
     emit viewportModeChanged();
@@ -738,6 +1001,10 @@ void PanoController::setAspectIndex(int idx) {
         emit exportConfigChanged();
     } else {
         emit exportConfigChanged();
+    }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
     }
     emit viewOptionsChanged();
     emit viewportModeChanged();
@@ -770,8 +1037,11 @@ void PanoController::setStitchMode(int mode) {
 void PanoController::setStabilize(bool v) {
     if (m_stabilize == v) return;
     m_stabilize = v;
-    if (!m_stabilize && m_reframeTrackMode == 1) {
+    if (!m_stabilize && (m_reframeTrackMode == 1 || m_reframeTrackMode == 2)) {
         m_reframeTrackMode = 0;
+        m_subjectSelectActive = false;
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
         emit reframeTrackChanged();
     }
     pushStitchOptions();
@@ -780,8 +1050,11 @@ void PanoController::setStabilize(bool v) {
 void PanoController::setHorizonLock(bool v) {
     if (m_horizonLock == v) return;
     m_horizonLock = v;
-    if (!m_horizonLock && m_reframeTrackMode == 1) {
+    if (!m_horizonLock && (m_reframeTrackMode == 1 || m_reframeTrackMode == 2)) {
         m_reframeTrackMode = 0;
+        m_subjectSelectActive = false;
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
         emit reframeTrackChanged();
     }
     pushStitchOptions();
@@ -802,7 +1075,12 @@ void PanoController::setInspectMode(int mode) {
     const int c = std::clamp(mode, 0, 4);
     if (m_inspectMode == c) return;
     m_inspectMode = c;
+    if ((m_inspectMode == 1 || m_inspectMode == 2) && m_subjectSelectActive) {
+        m_subjectSelectActive = false;
+        emit subjectTrackChanged();
+    }
     pushStitchOptions();
+    updateSubjectBoxProjection();
     emit stitchOptionsChanged();
     emit viewportModeChanged();
 }
@@ -869,6 +1147,14 @@ void PanoController::saveCurrentClipEdit() {
     e.imuSmoothness = m_imuSmoothness;
     e.imuOffsetYaw = m_imuOffsetYaw;
     e.imuOffsetPitch = m_imuOffsetPitch;
+    e.subjectFramingMode = m_subjectFramingMode;
+    e.subjectSmoothness = m_subjectSmoothness;
+    e.subjectFollowPitch = m_subjectFollowPitch;
+    e.subjectAutoZoom = m_subjectAutoZoom;
+    e.showSubjectBox = m_showSubjectBox;
+    e.subjectOffsetYaw = m_subjectOffsetYaw;
+    e.subjectOffsetPitch = m_subjectOffsetPitch;
+    e.subjectBaseFov = m_subjectBaseFov;
     e.projectionPreset = m_projectionPreset;
     e.aspectIndex = m_aspectIndex;
     e.easingMode = m_easingMode;
@@ -901,6 +1187,14 @@ void PanoController::loadClipEdit(int index) {
     m_imuSmoothness = e.imuSmoothness;
     m_imuOffsetYaw = e.imuOffsetYaw;
     m_imuOffsetPitch = e.imuOffsetPitch;
+    m_subjectFramingMode = e.subjectFramingMode;
+    m_subjectSmoothness = e.subjectSmoothness;
+    m_subjectFollowPitch = e.subjectFollowPitch;
+    m_subjectAutoZoom = e.subjectAutoZoom;
+    m_showSubjectBox = e.showSubjectBox;
+    m_subjectOffsetYaw = e.subjectOffsetYaw;
+    m_subjectOffsetPitch = e.subjectOffsetPitch;
+    m_subjectBaseFov = e.subjectBaseFov;
     m_projectionPreset = e.projectionPreset;
     m_aspectIndex = e.aspectIndex;
     m_easingMode = e.easingMode;
@@ -921,6 +1215,23 @@ void PanoController::loadClipEdit(int index) {
 }
 
 void PanoController::activateClipAt(int index) {
+    m_subjectSelectActive = false;
+    m_subjectStatus = 0;
+    m_subjectProgress = 0.0f;
+    m_subjectTrackRev = 0;
+    m_subjectAnchorFrame = 0;
+    m_subjectTrackedFrames = 0;
+    m_subjectLockRatio = 0.0f;
+    m_subjectTargetClassId = -1;
+    m_subjectTargetLabel.clear();
+    m_subjectUsedCoreMl = false;
+    m_detectedSubjects.clear();
+    m_hasSubjectTrack = false;
+    m_subjectBaseYaw = 0.0;
+    m_subjectBasePitch = 0.0;
+    m_subjectBoxVisible = false;
+    emit detectedSubjectsChanged();
+
     if (index < 0 || index >= m_clips.size()) {
         m_currentClip = -1;
         m_totalFrames = 0;
@@ -932,6 +1243,8 @@ void PanoController::activateClipAt(int index) {
         m_imuOffsetPitch = 0.0;
         m_imuBaseYaw = 0.0;
         m_imuBasePitch = 0.0;
+        m_subjectOffsetYaw = 0.0;
+        m_subjectOffsetPitch = 0.0;
         m_velocityStatus = 0;
         m_velocityProgress = 0.0f;
         m_velocityTrackRev = 0;
@@ -943,6 +1256,8 @@ void PanoController::activateClipAt(int index) {
         }
         emit currentClipChanged();
         emit reframeTrackChanged();
+        emit subjectTrackChanged();
+        emit subjectBoxChanged();
         emit playheadChanged();
         emit keyframesChanged();
         emit keyframeSelectionChanged();
@@ -954,6 +1269,10 @@ void PanoController::activateClipAt(int index) {
 
     m_currentClip = index;
     loadClipEdit(index);
+    if (m_reframeTrackMode == 2) {
+        // 切换素材后主体轨迹按新素材重新框选
+        m_reframeTrackMode = 0;
+    }
     const auto &clip = m_clips[index];
     m_hasImuTrack = clip.hasImuTrack;
     m_contentFps = static_cast<float>(clip.fps);
@@ -990,6 +1309,8 @@ void PanoController::activateClipAt(int index) {
 
     emit currentClipChanged();
     emit reframeTrackChanged();
+    emit subjectTrackChanged();
+    emit subjectBoxChanged();
     emit cameraChanged();
     emit viewOptionsChanged();
     emit stitchOptionsChanged();
@@ -1189,6 +1510,18 @@ void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
         emit cameraChanged();
         return;
     }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        m_subjectOffsetYaw = wrapAngle180(m_subjectOffsetYaw + deltaYaw);
+        m_subjectOffsetPitch = wrapAngle180(m_subjectOffsetPitch + deltaPitch);
+        m_yaw = wrapAngle180(m_subjectBaseYaw + m_subjectOffsetYaw);
+        m_pitch = wrapAngle180(m_subjectBasePitch + m_subjectOffsetPitch);
+        refreshSubjectFollowCurve();
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
+        emit reframeTrackChanged();
+        emit cameraChanged();
+        return;
+    }
     m_yaw = wrapAngle180(m_yaw + deltaYaw);
     m_pitch = wrapAngle180(m_pitch + deltaPitch);
     updateActiveKeyframeFromCamera();
@@ -1214,6 +1547,18 @@ void PanoController::jumpFromMinimap(double u, double v) {
         emit cameraChanged();
         return;
     }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        m_subjectOffsetYaw = wrapAngle180(targetYaw - m_subjectBaseYaw);
+        m_subjectOffsetPitch = wrapAngle180(targetPitch - m_subjectBasePitch);
+        m_yaw = targetYaw;
+        m_pitch = targetPitch;
+        refreshSubjectFollowCurve();
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
+        emit reframeTrackChanged();
+        emit cameraChanged();
+        return;
+    }
     m_yaw = targetYaw;
     m_pitch = targetPitch;
     updateActiveKeyframeFromCamera();
@@ -1229,6 +1574,16 @@ void PanoController::recenterCamera() {
         m_imuOffsetPitch = 0.0;
         refreshImuFollowCurve();
         applyImuTrackAtPlayhead();
+        emit reframeTrackChanged();
+        return;
+    }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        m_subjectOffsetYaw = 0.0;
+        m_subjectOffsetPitch = 0.0;
+        refreshSubjectFollowCurve();
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
         emit reframeTrackChanged();
         return;
     }
@@ -1249,6 +1604,19 @@ void PanoController::resetReframe() {
         m_imuOffsetPitch = 0.0;
         refreshImuFollowCurve();
         applyImuTrackAtPlayhead();
+        emit reframeTrackChanged();
+        emit viewportModeChanged();
+        return;
+    }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        m_subjectOffsetYaw = 0.0;
+        m_subjectOffsetPitch = 0.0;
+        m_subjectBaseFov = 86.0;
+        m_subjectFramingMode = 0;
+        refreshSubjectFollowCurve();
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+        emit subjectTrackChanged();
         emit reframeTrackChanged();
         emit viewportModeChanged();
         return;
@@ -1317,6 +1685,320 @@ void PanoController::bakeImuTrackToKeyframes() {
     emit cameraChanged();
 }
 
+void PanoController::startSubjectSelection() {
+    if (!hasClips()) return;
+    if (m_isPlaying && m_engine) {
+        pano_wb_set_playing(m_engine, 0);
+    }
+    bool stitchChanged = false;
+    bool vpChanged = false;
+    if (!m_stabilize) {
+        m_stabilize = true;
+        stitchChanged = true;
+    }
+    if (!m_horizonLock) {
+        m_horizonLock = true;
+        stitchChanged = true;
+    }
+    if (m_inspectMode == 1 || m_inspectMode == 2) {
+        m_inspectMode = 0;
+        stitchChanged = true;
+        vpChanged = true;
+    }
+    if (stitchChanged) {
+        pushStitchOptions();
+        emit stitchOptionsChanged();
+    }
+    if (vpChanged) {
+        emit viewportModeChanged();
+    }
+    if (m_reframeTrackMode != 2) {
+        m_reframeTrackMode = 2;
+        emit reframeTrackChanged();
+    }
+    m_subjectSelectActive = true;
+    if (m_hasCoreMlTracking) {
+        detectViewportSubjects(0.0);
+    }
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
+}
+
+void PanoController::cancelSubjectSelection() {
+    if (!m_subjectSelectActive) return;
+    m_subjectSelectActive = false;
+    if (!m_detectedSubjects.isEmpty()) {
+        m_detectedSubjects.clear();
+        emit detectedSubjectsChanged();
+    }
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
+}
+
+void PanoController::detectViewportSubjects(double viewAspect) {
+    m_detectedSubjects.clear();
+    if (!hasClips() || !m_engine || m_frameGen == 0 || !m_hasCoreMlTracking) {
+        emit detectedSubjectsChanged();
+        emit subjectTrackChanged();
+        return;
+    }
+    constexpr uint32_t kMaxDet = 24;
+    std::array<PanoDetectedSubjectC, kMaxDet> buf{};
+    const float aspect = static_cast<float>(viewAspect > 0.2 ? viewAspect : viewportAspectRatio());
+    const uint32_t n = pano_wb_detect_viewport_subjects(
+        m_engine,
+        static_cast<float>(m_yaw),
+        static_cast<float>(m_pitch),
+        static_cast<float>(m_roll),
+        static_cast<float>(m_fov),
+        aspect,
+        effectiveViewportMode(),
+        0.28f,
+        buf.data(),
+        kMaxDet);
+    m_detectedSubjects.reserve(static_cast<int>(n));
+    for (uint32_t i = 0; i < n; ++i) {
+        QVariantMap m;
+        m[QStringLiteral("x")] = static_cast<double>(buf[i].x);
+        m[QStringLiteral("y")] = static_cast<double>(buf[i].y);
+        m[QStringLiteral("width")] = static_cast<double>(buf[i].width);
+        m[QStringLiteral("height")] = static_cast<double>(buf[i].height);
+        m[QStringLiteral("confidence")] = static_cast<double>(buf[i].confidence);
+        m[QStringLiteral("classId")] = static_cast<int>(buf[i].class_id);
+        m[QStringLiteral("label")] = QString::fromUtf8(buf[i].label);
+        m_detectedSubjects.append(m);
+    }
+    emit detectedSubjectsChanged();
+    emit subjectTrackChanged();
+}
+
+void PanoController::selectDetectedSubject(int index, double viewAspect) {
+    if (index < 0 || index >= m_detectedSubjects.size()) {
+        return;
+    }
+    const QVariantMap m = m_detectedSubjects[index].toMap();
+    const double x = m.value(QStringLiteral("x")).toDouble();
+    const double y = m.value(QStringLiteral("y")).toDouble();
+    const double w = m.value(QStringLiteral("width")).toDouble();
+    const double h = m.value(QStringLiteral("height")).toDouble();
+    const int clsId = m.value(QStringLiteral("classId"), -1).toInt();
+    startSubjectTracking(x, y, x + w, y + h, viewAspect, clsId);
+}
+
+void PanoController::startSubjectTracking(
+    double u0, double v0, double u1, double v1, double viewAspect, int targetClassId) {
+    if (!hasClips() || !m_engine || m_totalFrames == 0) {
+        m_subjectSelectActive = false;
+        emit subjectTrackChanged();
+        return;
+    }
+    const double lu = std::clamp(std::min(u0, u1), 0.0, 1.0);
+    const double ru = std::clamp(std::max(u0, u1), 0.0, 1.0);
+    const double tv = std::clamp(std::min(v0, v1), 0.0, 1.0);
+    const double bv = std::clamp(std::max(v0, v1), 0.0, 1.0);
+    if ((ru - lu) < 0.015 || (bv - tv) < 0.015) {
+        return;
+    }
+
+    // 手动框选时自动与当前 AI 检测框做 IoU 匹配，无缝继承 COCO 语义类别
+    int resolvedClassId = targetClassId;
+    if (resolvedClassId < 0 && !m_detectedSubjects.isEmpty()) {
+        double bestIou = 0.42;
+        const double areaA = (ru - lu) * (bv - tv);
+        for (const QVariant &v : m_detectedSubjects) {
+            const QVariantMap m = v.toMap();
+            const double dx0 = m.value(QStringLiteral("x")).toDouble();
+            const double dy0 = m.value(QStringLiteral("y")).toDouble();
+            const double dw = m.value(QStringLiteral("width")).toDouble();
+            const double dh = m.value(QStringLiteral("height")).toDouble();
+            const double dx1 = dx0 + dw;
+            const double dy1 = dy0 + dh;
+            const double iw = std::max(0.0, std::min(ru, dx1) - std::max(lu, dx0));
+            const double ih = std::max(0.0, std::min(bv, dy1) - std::max(tv, dy0));
+            const double inter = iw * ih;
+            const double denom = areaA + dw * dh - inter;
+            const double iou = denom > 1e-6 ? (inter / denom) : 0.0;
+            if (iou > bestIou) {
+                bestIou = iou;
+                resolvedClassId = m.value(QStringLiteral("classId"), -1).toInt();
+            }
+        }
+    }
+
+    pushUndoState();
+    m_subjectSelectActive = false;
+    if (!m_detectedSubjects.isEmpty()) {
+        m_detectedSubjects.clear();
+        emit detectedSubjectsChanged();
+    }
+    m_subjectOffsetYaw = 0.0;
+    m_subjectOffsetPitch = 0.0;
+    m_subjectBaseFov = m_fov;
+    if (m_reframeTrackMode != 2) {
+        m_reframeTrackMode = 2;
+    }
+
+    const uint32_t lastFrame = m_totalFrames > 0 ? (m_totalFrames - 1) : 0;
+    const uint32_t anchor = std::min(m_frameIndex, lastFrame);
+    uint32_t startF = static_cast<uint32_t>(std::llround(m_trimIn * static_cast<double>(lastFrame)));
+    uint32_t endF = static_cast<uint32_t>(std::llround(m_trimOut * static_cast<double>(lastFrame)));
+    startF = std::min(startF, anchor);
+    endF = std::max(endF, anchor);
+    endF = std::min(endF, lastFrame);
+
+    PanoSubjectTrackRequestC req{};
+    req.anchor_frame = anchor;
+    req.start_frame = startF;
+    req.end_frame = endF;
+    req.box_u0 = static_cast<float>(lu);
+    req.box_v0 = static_cast<float>(tv);
+    req.box_u1 = static_cast<float>(ru);
+    req.box_v1 = static_cast<float>(bv);
+    req.yaw_deg = static_cast<float>(m_yaw);
+    req.pitch_deg = static_cast<float>(m_pitch);
+    req.roll_deg = static_cast<float>(m_roll);
+    req.fov_deg = static_cast<float>(m_fov);
+    req.aspect = static_cast<float>(viewAspect > 0.2 ? viewAspect : viewportAspectRatio());
+    req.render_mode = effectiveViewportMode();
+    req.target_class_id = static_cast<int16_t>(resolvedClassId);
+
+    if (pano_wb_start_subject_tracking(m_engine, &req)) {
+        PanoSubjectTrackStateC sst{};
+        pano_wb_get_subject_track_state(m_engine, &sst);
+        m_subjectStatus = sst.status;
+        m_subjectProgress = sst.progress;
+        m_subjectTrackRev = sst.revision;
+        m_subjectAnchorFrame = sst.anchor_frame;
+        m_subjectTrackedFrames = sst.tracked_frames;
+        m_subjectLockRatio = sst.lock_ratio;
+        m_subjectTargetClassId = sst.target_class_id;
+        m_subjectUsedCoreMl = (sst.used_coreml_reid != 0);
+        m_subjectTargetLabel = QString::fromUtf8(sst.target_label);
+        m_hasSubjectTrack = (sst.tracked_frames > 0 && (sst.status == 1 || sst.status == 2));
+    }
+    emit subjectTrackChanged();
+    emit reframeTrackChanged();
+}
+
+void PanoController::stopSubjectTracking() {
+    if (!m_engine) return;
+    pano_wb_stop_subject_tracking(m_engine);
+    PanoSubjectTrackStateC sst{};
+    pano_wb_get_subject_track_state(m_engine, &sst);
+    m_subjectStatus = sst.status;
+    m_subjectProgress = sst.progress;
+    m_subjectTrackRev = sst.revision;
+    m_subjectTrackedFrames = sst.tracked_frames;
+    m_subjectLockRatio = sst.lock_ratio;
+    m_hasSubjectTrack = (sst.tracked_frames > 0 && (sst.status == 1 || sst.status == 2));
+    if (m_reframeTrackMode == 2) {
+        refreshSubjectFollowCurve();
+        if (m_hasSubjectTrack) {
+            applySubjectTrackAtPlayhead();
+        }
+        updateSubjectBoxProjection();
+    }
+    emit subjectTrackChanged();
+    emit reframeTrackChanged();
+}
+
+void PanoController::clearSubjectTrack() {
+    if (m_engine) {
+        pano_wb_clear_subject_track(m_engine);
+    }
+    m_subjectSelectActive = false;
+    m_subjectStatus = 0;
+    m_subjectProgress = 0.0f;
+    m_subjectTrackedFrames = 0;
+    m_subjectLockRatio = 0.0f;
+    m_subjectTargetClassId = -1;
+    m_subjectTargetLabel.clear();
+    m_subjectUsedCoreMl = false;
+    m_hasSubjectTrack = false;
+    m_subjectOffsetYaw = 0.0;
+    m_subjectOffsetPitch = 0.0;
+    m_subjectBoxVisible = false;
+    if (!m_detectedSubjects.isEmpty()) {
+        m_detectedSubjects.clear();
+        emit detectedSubjectsChanged();
+    }
+    if (m_reframeTrackMode == 2) {
+        m_followCurve.clear();
+    }
+    emit subjectBoxChanged();
+    emit subjectTrackChanged();
+    emit reframeTrackChanged();
+}
+
+void PanoController::resetSubjectOffset() {
+    if (!hasClips() || !m_hasSubjectTrack) return;
+    if (!hasSubjectOffset()) return;
+    pushUndoState();
+    m_subjectOffsetYaw = 0.0;
+    m_subjectOffsetPitch = 0.0;
+    refreshSubjectFollowCurve();
+    if (m_reframeTrackMode == 2) {
+        applySubjectTrackAtPlayhead();
+        updateSubjectBoxProjection();
+    }
+    emit subjectTrackChanged();
+    emit reframeTrackChanged();
+}
+
+void PanoController::bakeSubjectTrackToKeyframes() {
+    if (!hasClips() || !m_hasSubjectTrack || !m_engine) return;
+    constexpr uint32_t kMaxBakeCount = 24;
+    std::array<PanoImuKeyframeC, kMaxBakeCount> buf{};
+    const uint32_t count = pano_wb_bake_subject_keyframes(
+        m_engine,
+        static_cast<float>(m_subjectSmoothness),
+        static_cast<uint8_t>(m_subjectFramingMode),
+        m_subjectFollowPitch ? 1 : 0,
+        m_subjectAutoZoom ? 1 : 0,
+        static_cast<float>(m_subjectOffsetYaw),
+        static_cast<float>(m_subjectOffsetPitch),
+        static_cast<float>(m_roll),
+        static_cast<float>(m_subjectBaseFov),
+        static_cast<float>(viewportAspectRatio()),
+        effectiveViewportMode(),
+        2.0f,
+        kMaxBakeCount,
+        buf.data());
+    if (count < 2) {
+        return;
+    }
+    pushUndoState();
+    m_keyframes.clear();
+    m_keyframes.reserve(static_cast<int>(count));
+    for (uint32_t i = 0; i < count; ++i) {
+        KeyframeData kf;
+        kf.pos = std::clamp(buf[i].pos, 0.0, 1.0);
+        kf.yaw = wrapAngle180(static_cast<double>(buf[i].yaw_deg));
+        kf.pitch = wrapAngle180(static_cast<double>(buf[i].pitch_deg));
+        kf.roll = wrapAngle180(static_cast<double>(buf[i].roll_deg));
+        kf.fov = std::clamp(static_cast<double>(buf[i].fov_deg), 15.0, maxFov());
+        kf.projectionPreset = m_projectionPreset;
+        kf.easing = 1; // Linear 保持平滑角速度连续
+        kf.curveY = computeCurveY(kf.yaw, kf.fov);
+        m_keyframes.append(kf);
+    }
+    sortKeyframes();
+    m_reframeTrackMode = 0;
+    m_subjectSelectActive = false;
+    if (!m_detectedSubjects.isEmpty()) {
+        m_detectedSubjects.clear();
+        emit detectedSubjectsChanged();
+    }
+    interpolateAtPlayhead();
+    syncActiveKeyframe();
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
+    emit reframeTrackChanged();
+    emit keyframesChanged();
+    emit keyframeSelectionChanged();
+    emit cameraChanged();
+}
+
 void PanoController::resetColor() {
     m_exposure = 0.0;
     m_contrast = 0.0;
@@ -1326,7 +2008,7 @@ void PanoController::resetColor() {
 }
 
 void PanoController::toggleKeyframeAtPlayhead() {
-    if (!hasClips() || m_reframeTrackMode == 1) return;
+    if (!hasClips() || m_reframeTrackMode != 0) return;
     pushUndoState();
     if (m_activeKfIndex >= 0 && m_activeKfIndex < m_keyframes.size()) {
         m_keyframes.removeAt(m_activeKfIndex);
@@ -1409,25 +2091,39 @@ void PanoController::undo() {
     if (m_undoStack.isEmpty()) return;
     m_redoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
                         m_imuReverse, m_imuSmoothness, m_imuOffsetYaw, m_imuOffsetPitch,
+                        m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
+                        m_subjectAutoZoom, m_subjectOffsetYaw, m_subjectOffsetPitch, m_subjectBaseFov,
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
     const auto s = m_undoStack.takeLast();
     m_yaw = s.yaw; m_pitch = s.pitch; m_roll = s.roll; m_fov = s.fov;
-    m_reframeTrackMode = m_hasImuTrack ? s.reframeTrackMode : 0;
+    m_reframeTrackMode = s.reframeTrackMode;
+    if (m_reframeTrackMode == 1 && !m_hasImuTrack) m_reframeTrackMode = 0;
+    if (m_reframeTrackMode == 2 && !m_hasSubjectTrack) m_reframeTrackMode = 0;
     m_imuFollowPitch = s.imuFollowPitch;
     m_imuReverse = s.imuReverse;
     m_imuSmoothness = s.imuSmoothness;
     m_imuOffsetYaw = s.imuOffsetYaw;
     m_imuOffsetPitch = s.imuOffsetPitch;
+    m_subjectFramingMode = s.subjectFramingMode;
+    m_subjectSmoothness = s.subjectSmoothness;
+    m_subjectFollowPitch = s.subjectFollowPitch;
+    m_subjectAutoZoom = s.subjectAutoZoom;
+    m_subjectOffsetYaw = s.subjectOffsetYaw;
+    m_subjectOffsetPitch = s.subjectOffsetPitch;
+    m_subjectBaseFov = s.subjectBaseFov;
     m_projectionPreset = s.projectionPreset;
     m_trimIn = s.trimIn; m_trimOut = s.trimOut;
     m_keyframes = s.keyframes;
-    if (m_hasImuTrack) {
+    if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         refreshImuFollowCurve();
-        if (m_reframeTrackMode == 1) {
-            applyImuTrackAtPlayhead();
-        }
+        applyImuTrackAtPlayhead();
+    } else if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        refreshSubjectFollowCurve();
+        applySubjectTrackAtPlayhead();
     }
     syncActiveKeyframe();
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
     emit reframeTrackChanged();
     emit cameraChanged();
     emit trimChanged();
@@ -1440,25 +2136,39 @@ void PanoController::redo() {
     if (m_redoStack.isEmpty()) return;
     m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
                         m_imuReverse, m_imuSmoothness, m_imuOffsetYaw, m_imuOffsetPitch,
+                        m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
+                        m_subjectAutoZoom, m_subjectOffsetYaw, m_subjectOffsetPitch, m_subjectBaseFov,
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
     const auto s = m_redoStack.takeLast();
     m_yaw = s.yaw; m_pitch = s.pitch; m_roll = s.roll; m_fov = s.fov;
-    m_reframeTrackMode = m_hasImuTrack ? s.reframeTrackMode : 0;
+    m_reframeTrackMode = s.reframeTrackMode;
+    if (m_reframeTrackMode == 1 && !m_hasImuTrack) m_reframeTrackMode = 0;
+    if (m_reframeTrackMode == 2 && !m_hasSubjectTrack) m_reframeTrackMode = 0;
     m_imuFollowPitch = s.imuFollowPitch;
     m_imuReverse = s.imuReverse;
     m_imuSmoothness = s.imuSmoothness;
     m_imuOffsetYaw = s.imuOffsetYaw;
     m_imuOffsetPitch = s.imuOffsetPitch;
+    m_subjectFramingMode = s.subjectFramingMode;
+    m_subjectSmoothness = s.subjectSmoothness;
+    m_subjectFollowPitch = s.subjectFollowPitch;
+    m_subjectAutoZoom = s.subjectAutoZoom;
+    m_subjectOffsetYaw = s.subjectOffsetYaw;
+    m_subjectOffsetPitch = s.subjectOffsetPitch;
+    m_subjectBaseFov = s.subjectBaseFov;
     m_projectionPreset = s.projectionPreset;
     m_trimIn = s.trimIn; m_trimOut = s.trimOut;
     m_keyframes = s.keyframes;
-    if (m_hasImuTrack) {
+    if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         refreshImuFollowCurve();
-        if (m_reframeTrackMode == 1) {
-            applyImuTrackAtPlayhead();
-        }
+        applyImuTrackAtPlayhead();
+    } else if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        refreshSubjectFollowCurve();
+        applySubjectTrackAtPlayhead();
     }
     syncActiveKeyframe();
+    updateSubjectBoxProjection();
+    emit subjectTrackChanged();
     emit reframeTrackChanged();
     emit cameraChanged();
     emit trimChanged();
@@ -1504,6 +2214,30 @@ QString PanoController::serializeKeyframesForExport(int totalFrames) const {
             static_cast<float>(m_imuOffsetPitch),
             static_cast<float>(m_roll),
             static_cast<float>(m_fov),
+            buf.data(),
+            buf.size());
+        if (written > 0) {
+            return QString::fromUtf8(buf.data(), written);
+        }
+        return QString();
+    }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack && m_engine) {
+        std::vector<char> buf(65536, '\0');
+        uint32_t outW = 1920, outH = 1080;
+        computeOutputDimensions(outW, outH);
+        const float exportAspect = outH > 0 ? static_cast<float>(outW) / static_cast<float>(outH) : 16.0f / 9.0f;
+        const int32_t written = pano_wb_format_subject_keyframes(
+            m_engine,
+            static_cast<float>(m_subjectSmoothness),
+            static_cast<uint8_t>(m_subjectFramingMode),
+            m_subjectFollowPitch ? 1 : 0,
+            m_subjectAutoZoom ? 1 : 0,
+            static_cast<float>(m_subjectOffsetYaw),
+            static_cast<float>(m_subjectOffsetPitch),
+            static_cast<float>(m_roll),
+            static_cast<float>(m_subjectBaseFov),
+            exportAspect,
+            static_cast<int32_t>(presetToReframeProjection(m_projectionPreset)),
             buf.data(),
             buf.size());
         if (written > 0) {
@@ -1559,7 +2293,9 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
     job.encoderPolicy = policyToCliString(m_encoderPolicy);
 
     const QString modeTag = job.reframe
-                                ? (m_reframeTrackMode == 1 ? QStringLiteral("跟随") : QStringLiteral("取景"))
+                                ? (m_reframeTrackMode == 2
+                                       ? QStringLiteral("跟踪")
+                                       : (m_reframeTrackMode == 1 ? QStringLiteral("跟随") : QStringLiteral("取景")))
                                 : QStringLiteral("360°");
     job.spec = QStringLiteral("%1×%2 · %3 · %4M")
                    .arg(job.outputWidth)
@@ -1731,6 +2467,8 @@ void PanoController::revealFile(const QString &path) const {
 void PanoController::pushUndoState() {
     m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
                         m_imuReverse, m_imuSmoothness, m_imuOffsetYaw, m_imuOffsetPitch,
+                        m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
+                        m_subjectAutoZoom, m_subjectOffsetYaw, m_subjectOffsetPitch, m_subjectBaseFov,
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
     if (m_undoStack.size() > 40) {
         m_undoStack.removeFirst();
@@ -1794,6 +2532,99 @@ void PanoController::refreshImuFollowCurve() {
     }
 }
 
+void PanoController::applySubjectTrackAtPlayhead() {
+    if (!m_engine || !m_hasSubjectTrack) {
+        return;
+    }
+    float baseYaw = 0.0f;
+    float basePitch = 0.0f;
+    float targetFov = static_cast<float>(m_subjectBaseFov);
+    const uint8_t ok = pano_wb_eval_subject_track_subframe(
+        m_engine,
+        static_cast<double>(m_frameIndex),
+        static_cast<float>(m_subjectSmoothness),
+        static_cast<uint8_t>(m_subjectFramingMode),
+        m_subjectFollowPitch ? 1 : 0,
+        m_subjectAutoZoom ? 1 : 0,
+        static_cast<float>(m_subjectBaseFov),
+        static_cast<float>(viewportAspectRatio()),
+        effectiveViewportMode(),
+        &baseYaw,
+        &basePitch,
+        &targetFov);
+    if (!ok) {
+        return;
+    }
+    m_subjectBaseYaw = wrapAngle180(static_cast<double>(baseYaw));
+    m_subjectBasePitch = wrapAngle180(static_cast<double>(basePitch));
+    m_yaw = wrapAngle180(m_subjectBaseYaw + m_subjectOffsetYaw);
+    m_pitch = wrapAngle180(m_subjectBasePitch + m_subjectOffsetPitch);
+    if (m_subjectAutoZoom) {
+        m_fov = std::clamp(static_cast<double>(targetFov), 15.0, maxFov());
+    }
+    updateSubjectBoxProjection();
+    emit cameraChanged();
+}
+
+void PanoController::refreshSubjectFollowCurve() {
+    m_followCurve.clear();
+    if (!m_engine || !m_hasSubjectTrack) {
+        return;
+    }
+    constexpr uint32_t kCurveSamples = 128;
+    std::array<float, kCurveSamples> samples{};
+    const uint32_t n = pano_wb_get_subject_track_curve(
+        m_engine,
+        static_cast<float>(m_subjectSmoothness),
+        static_cast<float>(m_subjectOffsetYaw),
+        samples.data(),
+        kCurveSamples);
+    m_followCurve.reserve(static_cast<int>(n));
+    for (uint32_t i = 0; i < n; ++i) {
+        m_followCurve.append(static_cast<double>(samples[i]));
+    }
+}
+
+void PanoController::updateSubjectBoxProjection() {
+    if (m_reframeTrackMode != 2 || !m_hasSubjectTrack || !m_engine || !m_showSubjectBox || m_subjectSelectActive) {
+        if (m_subjectBoxVisible) {
+            m_subjectBoxVisible = false;
+            emit subjectBoxChanged();
+        }
+        return;
+    }
+    PanoSubjectBoxC box{};
+    const uint8_t ok = pano_wb_project_subject_box(
+        m_engine,
+        static_cast<double>(m_frameIndex),
+        static_cast<float>(m_subjectSmoothness),
+        static_cast<float>(m_yaw),
+        static_cast<float>(m_pitch),
+        static_cast<float>(m_roll),
+        static_cast<float>(m_fov),
+        static_cast<float>(viewportAspectRatio()),
+        effectiveViewportMode(),
+        &box);
+    const bool vis = (ok != 0 && box.visible != 0);
+    const bool changed = (vis != m_subjectBoxVisible) ||
+                         std::abs(m_subjectBoxX - box.x) > 1e-4 ||
+                         std::abs(m_subjectBoxY - box.y) > 1e-4 ||
+                         std::abs(m_subjectBoxW - box.width) > 1e-4 ||
+                         std::abs(m_subjectBoxH - box.height) > 1e-4 ||
+                         std::abs(m_subjectBoxConfidence - box.confidence) > 1e-3;
+    m_subjectBoxVisible = vis;
+    if (vis) {
+        m_subjectBoxX = box.x;
+        m_subjectBoxY = box.y;
+        m_subjectBoxW = box.width;
+        m_subjectBoxH = box.height;
+        m_subjectBoxConfidence = box.confidence;
+    }
+    if (changed) {
+        emit subjectBoxChanged();
+    }
+}
+
 bool PanoController::evalKeyframesAtFramePos(
     double framePos, double &outYaw, double &outPitch, double &outRoll, double &outFov) const {
     if (m_keyframes.size() < 2 || m_totalFrames <= 1) {
@@ -1838,6 +2669,10 @@ bool PanoController::evalKeyframesAtFramePos(
 void PanoController::interpolateAtPlayhead() {
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         applyImuTrackAtPlayhead();
+        return;
+    }
+    if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
+        applySubjectTrackAtPlayhead();
         return;
     }
     if (m_keyframes.size() < 2) return;

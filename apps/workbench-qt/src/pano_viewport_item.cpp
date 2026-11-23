@@ -102,7 +102,7 @@ public:
             m_hasFrame = false;
         }
 
-        // 移动跟随模式 & 关键帧运镜模式统一走 60Hz/120Hz VSync 锁相单调亚帧插值：
+        // 移动跟随、主体跟踪 & 关键帧运镜模式统一走 60Hz/120Hz VSync 锁相单调亚帧插值：
         // - 暂停/拖动时严格锁定「即将上屏的真实整数帧号」；
         // - 播放时基于硬件 VSync 周期均值 + Rust 高精度帧发布时戳驱动亚帧平滑演进，
         //   让 30fps 视频之上的相机摇摄、俯仰、旋转与缩放达到满显示器刷新率丝滑过渡。
@@ -112,8 +112,10 @@ public:
         double fovDeg = item->fov();
         const bool imuFollowActive =
             ctrl && ctrl->reframeTrackMode() == 1 && ctrl->hasImuTrack();
+        const bool subjectFollowActive =
+            ctrl && ctrl->reframeTrackMode() == 2 && ctrl->hasSubjectTrack();
         const bool keyframeAnimActive = ctrl && ctrl->hasAnimatedKeyframes();
-        if (m_engine && m_hasFrame && (imuFollowActive || keyframeAnimActive)) {
+        if (m_engine && m_hasFrame && (imuFollowActive || subjectFollowActive || keyframeAnimActive)) {
             const uint32_t activeFrameIndex =
                 m_hasPendingUpload ? m_pendingFrameIndex : m_uploadedFrameIndex;
             double evalFramePos = static_cast<double>(activeFrameIndex);
@@ -178,6 +180,30 @@ public:
                         &basePitch)) {
                     yawDeg = static_cast<double>(baseYaw) + ctrl->imuOffsetYaw();
                     pitchDeg = static_cast<double>(basePitch) + ctrl->imuOffsetPitch();
+                }
+            } else if (subjectFollowActive) {
+                float baseYaw = 0.0f;
+                float basePitch = 0.0f;
+                float targetFov = static_cast<float>(fovDeg);
+                const float aspect = static_cast<float>(ctrl->viewportAspectRatio());
+                if (pano_wb_eval_subject_track_subframe(
+                        m_engine,
+                        evalFramePos,
+                        static_cast<float>(ctrl->subjectSmoothness()),
+                        static_cast<uint8_t>(ctrl->subjectFramingMode()),
+                        ctrl->subjectFollowPitch() ? 1 : 0,
+                        ctrl->subjectAutoZoom() ? 1 : 0,
+                        static_cast<float>(ctrl->subjectBaseFov()),
+                        aspect,
+                        item->renderMode(),
+                        &baseYaw,
+                        &basePitch,
+                        &targetFov)) {
+                    yawDeg = static_cast<double>(baseYaw) + ctrl->subjectOffsetYaw();
+                    pitchDeg = static_cast<double>(basePitch) + ctrl->subjectOffsetPitch();
+                    if (ctrl->subjectAutoZoom()) {
+                        fovDeg = std::clamp(static_cast<double>(targetFov), 15.0, ctrl->maxFov());
+                    }
                 }
             } else if (keyframeAnimActive && snap.is_playing != 0 && snap.is_loading == 0) {
                 ctrl->evalKeyframesAtFramePos(evalFramePos, yawDeg, pitchDeg, rollDeg, fovDeg);
@@ -382,6 +408,7 @@ void PanoViewportItem::onFrameSwapped() {
     if (!isVisible() || !m_controller) return;
     if (m_controller->isPlaying() &&
         ((m_controller->reframeTrackMode() == 1 && m_controller->hasImuTrack()) ||
+         (m_controller->reframeTrackMode() == 2 && m_controller->hasSubjectTrack()) ||
          m_controller->hasAnimatedKeyframes())) {
         if (m_renderMode <= 2 || m_renderMode == 6) {
             update();
@@ -395,6 +422,10 @@ void PanoViewportItem::setController(PanoController *c) {
         QObject::disconnect(m_trackConn);
         m_trackConn = {};
     }
+    if (m_subjectConn) {
+        QObject::disconnect(m_subjectConn);
+        m_subjectConn = {};
+    }
     if (m_kfConn) {
         QObject::disconnect(m_kfConn);
         m_kfConn = {};
@@ -407,6 +438,8 @@ void PanoViewportItem::setController(PanoController *c) {
     if (m_controller) {
         m_trackConn = QObject::connect(
             m_controller, &PanoController::reframeTrackChanged, this, &QQuickItem::update);
+        m_subjectConn = QObject::connect(
+            m_controller, &PanoController::subjectTrackChanged, this, &QQuickItem::update);
         m_kfConn = QObject::connect(
             m_controller, &PanoController::keyframesChanged, this, &QQuickItem::update);
         m_playConn = QObject::connect(

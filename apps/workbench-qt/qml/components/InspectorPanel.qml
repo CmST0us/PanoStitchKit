@@ -137,7 +137,7 @@ Rectangle {
                         Row {
                             width: parent.width
                             spacing: 6
-                            readonly property real bw: (width - 6) / 2
+                            readonly property real bw: (width - 12) / 3
 
                             Rectangle {
                                 readonly property bool act: !root.controller || root.controller.reframeTrackMode === 0
@@ -168,10 +168,10 @@ Rectangle {
                                 border.width: 1; border.color: act ? Theme.success : Theme.hairline
                                 Row {
                                     anchors.centerIn: parent
-                                    spacing: 6
+                                    spacing: 5
                                     Rectangle {
                                         visible: parent.parent.act
-                                        width: 6; height: 6; radius: 3
+                                        width: 5; height: 5; radius: 2.5
                                         anchors.verticalCenter: parent.verticalCenter
                                         color: Theme.success
                                     }
@@ -187,6 +187,337 @@ Rectangle {
                                     anchors.fill: parent
                                     cursorShape: parent.available ? Qt.PointingHandCursor : Qt.ArrowCursor
                                     onClicked: if (parent.available) root.controller.reframeTrackMode = 1
+                                }
+                            }
+
+                            Rectangle {
+                                readonly property bool available: root.controller && root.controller.hasClips
+                                readonly property bool act: root.controller && root.controller.reframeTrackMode === 2
+                                width: parent.bw; height: 32; radius: Theme.radiusMd
+                                opacity: available ? 1.0 : 0.45
+                                color: act ? "#2438bdf8" : Theme.surfaceBg
+                                border.width: 1; border.color: act ? "#38bdf8" : Theme.hairline
+                                Row {
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    Rectangle {
+                                        visible: parent.parent.act
+                                        width: 5; height: 5; radius: 2.5
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: "#38bdf8"
+                                    }
+                                    Text {
+                                        text: "主体跟踪"
+                                        color: parent.parent.act ? Theme.textPrimary : Theme.textSecondary
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 12
+                                        font.weight: parent.parent.act ? Font.DemiBold : Font.Normal
+                                    }
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: parent.available ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: if (parent.available) root.controller.reframeTrackMode = 2
+                                }
+                            }
+                        }
+
+                        // Subject Bounding-Box Tracking & Follow Composition controls (Mode 2)
+                        Column {
+                            visible: root.controller && root.controller.reframeTrackMode === 2
+                            width: parent.width
+                            spacing: 10
+                            topPadding: 2
+
+                            // CoreML 80-Class + Re-ID Capability & Locked Class Pill
+                            Item {
+                                width: parent.width
+                                height: 20
+
+                                Row {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 5
+                                    Rectangle {
+                                        width: 6; height: 6; radius: 3
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: (root.controller && root.controller.hasCoreMlTracking) ? Theme.success : Theme.textMuted
+                                    }
+                                    Text {
+                                        text: (root.controller && root.controller.hasCoreMlTracking)
+                                              ? "CoreML 80类检测 + Re-ID"
+                                              : "通用外观球面跟踪"
+                                        color: (root.controller && root.controller.hasCoreMlTracking) ? "#6ee7b7" : Theme.textMuted
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 10
+                                        font.weight: Font.Medium
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: root.controller && root.controller.hasSubjectTrack && root.controller.subjectTargetLabel !== ""
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    height: 18
+                                    width: subjClsTag.implicitWidth + 10
+                                    radius: 4
+                                    color: "#2238bdf8"
+                                    border.width: 1
+                                    border.color: "#6638bdf8"
+                                    Text {
+                                        id: subjClsTag
+                                        anchors.centerIn: parent
+                                        text: root.controller ? root.controller.subjectTargetLabel : ""
+                                        color: "#7dd3fc"
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                            }
+
+                            // Primary Action Row: Box Select / Stop Tracking / Clear
+                            Row {
+                                width: parent.width
+                                spacing: 6
+
+                                Rectangle {
+                                    readonly property bool tracking: root.controller && root.controller.subjectTrackStatus === 1
+                                    readonly property bool selecting: root.controller && root.controller.subjectSelectActive
+                                    readonly property bool hasTrack: root.controller && root.controller.hasSubjectTrack
+                                    width: hasTrack && !tracking ? (parent.width - 58) : parent.width
+                                    height: 32
+                                    radius: Theme.radiusMd
+                                    color: tracking ? "#24ef4444"
+                                           : (selecting ? "#3038bdf8" : (selBtnMa.containsMouse ? "#2838bdf8" : "#1c38bdf8"))
+                                    border.width: 1
+                                    border.color: tracking ? Theme.danger : "#38bdf8"
+
+                                    // Live tracking progress fill bar
+                                    Rectangle {
+                                        visible: parent.tracking
+                                        anchors.left: parent.left
+                                        anchors.top: parent.top
+                                        anchors.bottom: parent.bottom
+                                        width: parent.width * Math.max(0.04, Math.min(1.0, root.controller ? root.controller.subjectTrackProgress : 0.0))
+                                        radius: Theme.radiusMd
+                                        color: "#2238bdf8"
+                                    }
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: parent.tracking
+                                              ? ("停止跟踪 (" + Math.round((root.controller ? root.controller.subjectTrackProgress : 0) * 100) + "%)")
+                                              : (parent.selecting ? "点击目标或框选… (取消)"
+                                                                  : (parent.hasTrack ? "重新选择主体" : "识别 / 框选主体"))
+                                        color: parent.tracking ? "#fca5a5" : "#e0f2fe"
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    MouseArea {
+                                        id: selBtnMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (!root.controller) return
+                                            if (parent.tracking) {
+                                                root.controller.stopSubjectTracking()
+                                            } else if (parent.selecting) {
+                                                root.controller.cancelSubjectSelection()
+                                            } else {
+                                                root.controller.startSubjectSelection()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: root.controller && root.controller.hasSubjectTrack && root.controller.subjectTrackStatus !== 1
+                                    width: 52
+                                    height: 32
+                                    radius: Theme.radiusMd
+                                    color: clrSubjMa.containsMouse ? Theme.surfaceHover : Theme.surfaceBg
+                                    border.width: 1
+                                    border.color: Theme.hairline
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "清除"
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontSans
+                                        font.pixelSize: 11
+                                    }
+                                    MouseArea {
+                                        id: clrSubjMa
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: if (root.controller) root.controller.clearSubjectTrack()
+                                    }
+                                }
+                            }
+
+                            // Framing Composition Presets: Left-Third / Center / Right-Third
+                            Column {
+                                width: parent.width
+                                spacing: 6
+
+                                Text {
+                                    text: "构图位置"
+                                    color: Theme.textMuted
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: 11
+                                }
+
+                                Row {
+                                    width: parent.width
+                                    spacing: 6
+                                    readonly property real fw: (width - 12) / 3
+
+                                    Repeater {
+                                        model: [
+                                            { label: "左三分", mode: 1 },
+                                            { label: "居中",   mode: 0 },
+                                            { label: "右三分", mode: 2 }
+                                        ]
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            readonly property bool act: root.controller && root.controller.subjectFramingMode === modelData.mode
+                                            width: parent.fw
+                                            height: 28
+                                            radius: Theme.radiusSm
+                                            color: act ? "#2438bdf8" : Theme.surfaceBg
+                                            border.width: 1
+                                            border.color: act ? "#38bdf8" : Theme.hairline
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: modelData.label
+                                                color: parent.act ? Theme.textPrimary : Theme.textSecondary
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: 11
+                                                font.weight: parent.act ? Font.DemiBold : Font.Normal
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (root.controller) root.controller.subjectFramingMode = modelData.mode
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            BipolarSlider {
+                                width: parent.width
+                                label: "平滑度"
+                                from: 0; to: 100
+                                defaultValue: 55
+                                bipolar: false; showSign: false; suffix: "%"
+                                value: root.controller ? root.controller.subjectSmoothness : 55
+                                onMoved: function(v) { if (root.controller) root.controller.subjectSmoothness = Math.round(v) }
+                            }
+
+                            ToggleSwitch {
+                                width: parent.width
+                                label: "跟随俯仰"
+                                checked: root.controller ? root.controller.subjectFollowPitch : true
+                                onToggled: function(c) { if (root.controller) root.controller.subjectFollowPitch = c }
+                            }
+
+                            ToggleSwitch {
+                                width: parent.width
+                                label: "自动变焦"
+                                checked: root.controller ? root.controller.subjectAutoZoom : false
+                                onToggled: function(c) { if (root.controller) root.controller.subjectAutoZoom = c }
+                            }
+
+                            ToggleSwitch {
+                                width: parent.width
+                                label: "显示跟踪框"
+                                checked: root.controller ? root.controller.showSubjectBox : true
+                                onToggled: function(c) { if (root.controller) root.controller.showSubjectBox = c }
+                            }
+
+                            Item {
+                                width: parent.width
+                                height: 26
+
+                                Row {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 6
+                                    Rectangle {
+                                        width: 6; height: 6; radius: 3
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: (root.controller && root.controller.hasSubjectTrack) ? "#38bdf8" : Theme.textMuted
+                                    }
+                                    Text {
+                                        text: root.controller ? root.controller.subjectStatusText : ""
+                                        color: Theme.textSecondary
+                                        font.family: Theme.fontMono
+                                        font.pixelSize: 11
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+
+                                Row {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 6
+
+                                    Rectangle {
+                                        visible: root.controller && root.controller.hasSubjectOffset
+                                        height: 24
+                                        width: rstSubjOffTxt.implicitWidth + 12
+                                        radius: Theme.radiusSm
+                                        color: rstSubjOffMa.containsMouse ? Theme.surfaceHover : Theme.surfaceBg
+                                        border.width: 1
+                                        border.color: Theme.hairline
+                                        Text {
+                                            id: rstSubjOffTxt
+                                            anchors.centerIn: parent
+                                            text: "归正"
+                                            color: Theme.textSecondary
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 11
+                                        }
+                                        MouseArea {
+                                            id: rstSubjOffMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (root.controller) root.controller.resetSubjectOffset()
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        readonly property bool canBake: root.controller && root.controller.hasSubjectTrack
+                                        height: 24
+                                        width: bakeSubjTxt.implicitWidth + 14
+                                        radius: Theme.radiusSm
+                                        opacity: canBake ? 1.0 : 0.45
+                                        color: bakeSubjMa.containsMouse && canBake ? Theme.surfaceHover : Theme.surfaceBg
+                                        border.width: 1
+                                        border.color: Theme.hairline
+                                        Text {
+                                            id: bakeSubjTxt
+                                            anchors.centerIn: parent
+                                            text: "转为关键帧"
+                                            color: Theme.textSecondary
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 11
+                                        }
+                                        MouseArea {
+                                            id: bakeSubjMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: parent.canBake ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            onClicked: if (parent.canBake) root.controller.bakeSubjectTrackToKeyframes()
+                                        }
+                                    }
                                 }
                             }
                         }

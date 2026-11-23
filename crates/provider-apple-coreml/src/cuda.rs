@@ -100,6 +100,18 @@ pub(crate) fn open(request: &CoreMlModelRequest, decoder: &CoreMlResourceDecoder
     })
 }
 
+pub(crate) fn open_compiled_dir(
+    _model_dir: &Path,
+    _inputs: &[crate::CoreMlTensor],
+    _outputs: &[crate::CoreMlTensor],
+    _units: crate::CoreMlComputeUnits,
+) -> Result<State> {
+    Err(error(
+        ErrorCode::Unsupported,
+        "直接加载 .mlmodelc 目录仅在 Apple Core ML 平台可用",
+    ))
+}
+
 /// Load and validate the original MIL program and the SHA-256 fingerprints of its resources.
 /// # Errors
 /// Returns resource, parsing or model contract errors.

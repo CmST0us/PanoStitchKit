@@ -6,9 +6,13 @@
 //! 走别的路，而不是拿到一个会在第一次预测时崩掉的对象。它在非 Apple 平台上编译，正是
 //! 为了让"没有 Core ML 时会发生什么"有一条每次 CI 都走的路径。
 
+use std::path::Path;
+
 use pano_core::{Error, ErrorCode, Result, domain};
 
-use crate::{CoreMlModelRequest, CoreMlOutputReader, CoreMlResourceDecoder};
+use crate::{
+    CoreMlComputeUnits, CoreMlModelRequest, CoreMlOutputReader, CoreMlResourceDecoder, CoreMlTensor,
+};
 
 /// 没有任何资源。
 #[derive(Debug)]
@@ -29,6 +33,15 @@ pub(crate) fn available() -> bool {
 pub(crate) fn open(
     _request: &CoreMlModelRequest,
     _decoder: &CoreMlResourceDecoder,
+) -> Result<State> {
+    Err(unavailable())
+}
+
+pub(crate) fn open_compiled_dir(
+    _model_dir: &Path,
+    _inputs: &[CoreMlTensor],
+    _outputs: &[CoreMlTensor],
+    _units: CoreMlComputeUnits,
 ) -> Result<State> {
     Err(unavailable())
 }
