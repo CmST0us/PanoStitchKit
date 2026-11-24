@@ -21,17 +21,20 @@ use std::collections::VecDeque;
 
 use pano_container_osv::{Camera, CameraStreamInfo, CameraVideoPacket};
 #[cfg(target_vendor = "apple")]
-use pano_provider_apple_video::{DecodedFrame, HevcDecoder, HevcDecoderConfig};
+use pano_provider_apple_video::{DecodedFrame, HevcDecoder, HevcDecoderConfig, NativePixelBuffer};
 #[cfg(not(target_vendor = "apple"))]
 use pano_provider_nvidia::{CudaContext, DecodedFrame, HevcDecoder, HevcDecoderConfig};
 
 /// 单次解出的真实双目画面对
 #[derive(Clone)]
 pub struct DecodedFramePair {
-    /// 前眼 / Master 相机帧
+    /// 前眼 / Master 相机帧（Apple 零拷贝模式下可能为空，按需由 `materialize_p010_eyes` 物化）
     pub master: Arc<P010Buffer>,
-    /// 后眼 / Slave 相机帧
+    /// 后眼 / Slave 相机帧（Apple 零拷贝模式下可能为空，按需由 `materialize_p010_eyes` 物化）
     pub slave: Arc<P010Buffer>,
+    /// Apple VideoToolbox 零拷贝原生 `CVPixelBuffer` 双目句柄（供 Metal 预览直接零拷贝导入）
+    #[cfg(target_vendor = "apple")]
+    pub(crate) native: Option<(NativePixelBuffer, NativePixelBuffer)>,
     /// 源码流色彩学描述（矩阵与量化范围）
     pub color: ColorSpec,
     /// 帧呈现时间戳
@@ -40,6 +43,130 @@ pub struct DecodedFramePair {
     /// 帧序号（按 PTS 对齐的帧对计数，0 起）
     #[allow(dead_code)]
     pub frame_index: usize,
+}
+
+impl DecodedFramePair {
+    /// 获取主机侧双目 P010 缓冲：若帧已驻留主机则零拷贝复用；若为 Apple 原生零拷贝帧，
+    /// 则按需锁读 `CVPixelBuffer` 物化为 P010（供双鱼眼/单目去畸变/CPU 回退路径使用）。
+    pub(crate) fn materialize_p010_eyes(&self) -> Option<(Arc<P010Buffer>, Arc<P010Buffer>)> {
+        if self.master.width > 0 && self.slave.width > 0 && !self.master.luma.is_empty() {
+            return Some((Arc::clone(&self.master), Arc::clone(&self.slave)));
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Some((native_m, native_s)) = &self.native {
+            let m = native_pixel_buffer_to_p010(native_m)?;
+            let s = native_pixel_buffer_to_p010(native_s)?;
+            return Some((Arc::new(m), Arc::new(s)));
+        }
+        None
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn native_pixel_buffer_to_p010(native: &NativePixelBuffer) -> Option<P010Buffer> {
+    use pano_sys_apple as sys;
+    let buf = native.as_ptr().cast::<sys::__CVBuffer>();
+    if buf.is_null() {
+        return None;
+    }
+    // SAFETY: `native` 持有有效的 `CVPixelBufferRef`；只读加锁并在函数退出前成对解锁。
+    let lock_status = unsafe {
+        sys::CVPixelBufferLockBaseAddress(buf, u64::from(sys::kCVPixelBufferLock_ReadOnly))
+    };
+    if lock_status != 0 {
+        return None;
+    }
+    struct UnlockGuard(sys::CVPixelBufferRef);
+    impl Drop for UnlockGuard {
+        fn drop(&mut self) {
+            // SAFETY: 与上方 `CVPixelBufferLockBaseAddress` 成对解锁。
+            unsafe {
+                sys::CVPixelBufferUnlockBaseAddress(
+                    self.0,
+                    u64::from(sys::kCVPixelBufferLock_ReadOnly),
+                );
+            }
+        }
+    }
+    let _unlock = UnlockGuard(buf);
+
+    let width = native.width();
+    let height = native.height();
+    let format = native.pixel_format();
+    let is_p010 = format == sys::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        || format == sys::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+    let is_nv12 = format == sys::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        || format == sys::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    if width < 2 || height < 2 || (!is_p010 && !is_nv12) || native.plane_count() != 2 {
+        return None;
+    }
+
+    // SAFETY: 缓冲已只读加锁且校验过有 2 个平面。
+    let y_ptr = unsafe { sys::CVPixelBufferGetBaseAddressOfPlane(buf, 0) }.cast::<u8>();
+    // SAFETY: 同上。
+    let y_stride = unsafe { sys::CVPixelBufferGetBytesPerRowOfPlane(buf, 0) };
+    // SAFETY: 同上。
+    let uv_ptr = unsafe { sys::CVPixelBufferGetBaseAddressOfPlane(buf, 1) }.cast::<u8>();
+    // SAFETY: 同上。
+    let uv_stride = unsafe { sys::CVPixelBufferGetBytesPerRowOfPlane(buf, 1) };
+    if y_ptr.is_null() || uv_ptr.is_null() {
+        return None;
+    }
+
+    let mut luma = vec![0u16; width * height];
+    let mut chroma = vec![0u16; width * (height / 2)];
+    if is_p010 {
+        if y_stride < width * 2 || uv_stride < width * 2 {
+            return None;
+        }
+        for row in 0..height {
+            let row_ptr = y_ptr.wrapping_add(row * y_stride);
+            // SAFETY: 平面 0 已只读加锁且覆盖 `height * y_stride` 字节。
+            let src = unsafe { core::slice::from_raw_parts(row_ptr, width * 2) };
+            let dst = &mut luma[row * width..(row + 1) * width];
+            for (out, bytes) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                *out = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            }
+        }
+        for row in 0..(height / 2) {
+            let row_ptr = uv_ptr.wrapping_add(row * uv_stride);
+            // SAFETY: 平面 1 已只读加锁且覆盖 `(height / 2) * uv_stride` 字节。
+            let src = unsafe { core::slice::from_raw_parts(row_ptr, width * 2) };
+            let dst = &mut chroma[row * width..(row + 1) * width];
+            for (out, bytes) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                *out = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            }
+        }
+    } else {
+        if y_stride < width || uv_stride < width {
+            return None;
+        }
+        for row in 0..height {
+            let row_ptr = y_ptr.wrapping_add(row * y_stride);
+            // SAFETY: 平面 0 已只读加锁且覆盖 `height * y_stride` 字节。
+            let src = unsafe { core::slice::from_raw_parts(row_ptr, width) };
+            let dst = &mut luma[row * width..(row + 1) * width];
+            for (out, &byte) in dst.iter_mut().zip(src.iter()) {
+                *out = u16::from(byte) << 8;
+            }
+        }
+        for row in 0..(height / 2) {
+            let row_ptr = uv_ptr.wrapping_add(row * uv_stride);
+            // SAFETY: 平面 1 已只读加锁且覆盖 `(height / 2) * uv_stride` 字节。
+            let src = unsafe { core::slice::from_raw_parts(row_ptr, width) };
+            let dst = &mut chroma[row * width..(row + 1) * width];
+            for (out, &byte) in dst.iter_mut().zip(src.iter()) {
+                *out = u16::from(byte) << 8;
+            }
+        }
+    }
+
+    Some(P010Buffer {
+        width: width as u32,
+        height: height as u32,
+        luma,
+        chroma,
+    })
 }
 
 /// 把 PTS 归一化成微秒整数键：两路同步帧同一时刻，键相等即配对；
@@ -52,7 +179,9 @@ fn pts_key_us(pts: MediaTime) -> i64 {
 struct StampedFrame {
     key_us: i64,
     pts: MediaTime,
-    buffer: Arc<P010Buffer>,
+    buffer: Option<Arc<P010Buffer>>,
+    #[cfg(target_vendor = "apple")]
+    native: Option<NativePixelBuffer>,
 }
 
 /// 双目 PTS 对齐解码器：两路各自按 PTS 排序缓存，只有同一时刻的两眼都解出才产出一帧对。
@@ -82,6 +211,18 @@ impl DualEyeDecoder {
         slave_stream: &CameraStreamInfo,
         swap_eyes: bool,
     ) -> Option<Self> {
+        Self::new_with_swap_and_native(master_stream, slave_stream, swap_eyes, false)
+    }
+
+    /// 由两路流信息建解码器；Apple 平台 `retain_native = true` 时零拷贝保留原生 `CVPixelBuffer`。
+    pub(crate) fn new_with_swap_and_native(
+        master_stream: &CameraStreamInfo,
+        slave_stream: &CameraStreamInfo,
+        swap_eyes: bool,
+        retain_native: bool,
+    ) -> Option<Self> {
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = retain_native;
         let (m_stream, s_stream) = if swap_eyes {
             (slave_stream, master_stream)
         } else {
@@ -92,7 +233,7 @@ impl DualEyeDecoder {
             parameter_sets: m_stream.parameter_sets.clone(),
             color: m_stream.color,
             require_hardware: false,
-            retain_native: false,
+            retain_native,
         })
         .ok()?;
         #[cfg(target_vendor = "apple")]
@@ -100,7 +241,7 @@ impl DualEyeDecoder {
             parameter_sets: s_stream.parameter_sets.clone(),
             color: s_stream.color,
             require_hardware: false,
-            retain_native: false,
+            retain_native,
         })
         .ok()?;
         #[cfg(not(target_vendor = "apple"))]
@@ -150,10 +291,16 @@ impl DualEyeDecoder {
     fn ingest_completed(done: &mut Vec<DecodedFrame>, queue: &mut VecDeque<StampedFrame>) {
         for frame in done.drain(..) {
             #[cfg(target_vendor = "apple")]
-            let host = frame.host;
+            let (host, native) = (frame.host, frame.native);
             #[cfg(not(target_vendor = "apple"))]
             let host = Some(frame.host);
-            if let Some(host) = host {
+
+            #[cfg(target_vendor = "apple")]
+            let valid = host.is_some() || native.is_some();
+            #[cfg(not(target_vendor = "apple"))]
+            let valid = host.is_some();
+
+            if valid {
                 let key_us = pts_key_us(frame.presentation_time);
                 let pos = queue.partition_point(|s| s.key_us < key_us);
                 queue.insert(
@@ -162,6 +309,8 @@ impl DualEyeDecoder {
                         key_us,
                         pts: frame.presentation_time,
                         buffer: host,
+                        #[cfg(target_vendor = "apple")]
+                        native,
                     },
                 );
             }
@@ -298,9 +447,19 @@ impl DualEyeDecoder {
                 let s = self.slave_frames.pop_front()?;
                 let idx = self.pair_count;
                 self.pair_count += 1;
+                let empty_buf = || {
+                    Arc::new(P010Buffer {
+                        width: 0,
+                        height: 0,
+                        luma: Vec::new(),
+                        chroma: Vec::new(),
+                    })
+                };
                 return Some(DecodedFramePair {
-                    master: m.buffer,
-                    slave: s.buffer,
+                    master: m.buffer.unwrap_or_else(empty_buf),
+                    slave: s.buffer.unwrap_or_else(empty_buf),
+                    #[cfg(target_vendor = "apple")]
+                    native: m.native.zip(s.native),
                     color: self.color,
                     presentation_time: m.pts,
                     frame_index: idx,

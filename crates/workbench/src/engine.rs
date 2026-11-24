@@ -1634,10 +1634,11 @@ impl DecodeSession {
 
         let decoder = {
             let info = demuxer.info();
-            DualEyeDecoder::new_with_swap(
+            DualEyeDecoder::new_with_swap_and_native(
                 &info.camera_streams[1],
                 &info.camera_streams[0],
                 self.swap_eyes,
+                cfg!(target_vendor = "apple"),
             )
         };
         let Some(decoder) = decoder else {
@@ -1963,6 +1964,7 @@ fn run_worker_loop(
             undistort_slave: false,
             undistort: true,
         };
+        preview.set_stitch_mode(opts.stitch_mode);
         let (w, h) = preview.render_preview_rgba_into(
             meta,
             0.0,
@@ -1986,6 +1988,7 @@ fn run_worker_loop(
             match cmd {
                 WorkerCommand::Shutdown => break,
                 WorkerCommand::SetResourceRoot(r) => {
+                    preview.set_resource_root(&r);
                     resource_root = r;
                 }
                 WorkerCommand::ClearSource => {
@@ -2528,18 +2531,20 @@ mod tests {
         let mut pe = PreviewEngine::new(PREVIEW_WIDTH, PREVIEW_HEIGHT);
         let mut rgba = Vec::with_capacity((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize);
         let _ = sess.seek_to(1500);
-        // 预热首帧 remap 表与首帧 CPST
-        if let Some(warm) = sess.next_frame_pair() {
-            let idx = warm.frame_index;
-            pe.set_decoded_frame(Some(warm));
-            let _ = pe.render_preview_rgba_into(
-                Some(&metadata),
-                0.0,
-                PreviewMode::Equirectangular,
-                idx,
-                PreviewRenderOptions::default(),
-                &mut rgba,
-            );
+        // 预热前 3 帧（触发 Core ML ANE / Metal 管线稳态时钟与首帧 CPST）
+        for _ in 0..3 {
+            if let Some(warm) = sess.next_frame_pair() {
+                let idx = warm.frame_index;
+                pe.set_decoded_frame(Some(warm));
+                let _ = pe.render_preview_rgba_into(
+                    Some(&metadata),
+                    0.0,
+                    PreviewMode::Equirectangular,
+                    idx,
+                    PreviewRenderOptions::default(),
+                    &mut rgba,
+                );
+            }
         }
 
         let n_frames = 30usize;
@@ -2583,6 +2588,64 @@ mod tests {
             total_mean < 30.0,
             "expected <30ms per 2560x1280 frame, got {total_mean:.2}ms"
         );
+
+        // 验证三档真实拼接模式（传统光流 / AI 光流 / 高精度）以及透视 / 接缝 / 双鱼眼（原生 CVPixelBuffer 按需物化）均可正常出图
+        if let Some(sample) = sess.seek_to(1500) {
+            let idx = sample.frame_index;
+            pe.set_decoded_frame(Some(sample));
+            for mode_id in [0i32, 1, 2] {
+                pe.set_stitch_mode(mode_id);
+                let mut buf = Vec::new();
+                let t = Instant::now();
+                let (w, h) = pe.render_preview_rgba_into(
+                    Some(&metadata),
+                    0.0,
+                    PreviewMode::Equirectangular,
+                    idx,
+                    PreviewRenderOptions {
+                        high_precision: mode_id == 2,
+                        ..PreviewRenderOptions::default()
+                    },
+                    &mut buf,
+                );
+                assert_eq!((w, h), (2560, 1280));
+                let non_black = buf.chunks_exact(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count();
+                assert!(
+                    non_black > (2560 * 1280) / 2,
+                    "stitch_mode={mode_id} rendered mostly black ({non_black})"
+                );
+                eprintln!(
+                    "[bench] stitch_mode={mode_id} single frame: {:.2} ms (non_black={non_black})",
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            pe.set_stitch_mode(2);
+            for pmode in [
+                PreviewMode::SeamBlend,
+                PreviewMode::Perspective,
+                PreviewMode::DualFisheye,
+                PreviewMode::Undistort,
+            ] {
+                let mut buf = Vec::new();
+                let (w, h) = pe.render_preview_rgba_into(
+                    Some(&metadata),
+                    15.0,
+                    pmode,
+                    idx,
+                    PreviewRenderOptions {
+                        pitch_deg: 5.0,
+                        ..PreviewRenderOptions::default()
+                    },
+                    &mut buf,
+                );
+                assert_eq!((w, h), (2560, 1280));
+                let non_black = buf.chunks_exact(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count();
+                assert!(
+                    non_black > (2560 * 1280) / 4,
+                    "preview mode {pmode:?} rendered mostly black ({non_black})"
+                );
+            }
+        }
     }
 
     #[test]

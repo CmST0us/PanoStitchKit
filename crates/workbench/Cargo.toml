@@ -33,6 +33,11 @@ pano-provider-nvidia = { path = "../provider-nvidia" }
 pano-container-hevc = { path = "../container-hevc" }
 rayon = "1.10"
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+pano-sys-apple = { path = "../sys-apple" }
+pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["metal"] }
+pano-recipe-traditional = { path = "../recipe-traditional", features = ["metal"] }
+
 [dev-dependencies]
 png = "0.18"
 

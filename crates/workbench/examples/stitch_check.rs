@@ -15,11 +15,7 @@ use std::error::Error;
 use std::fs::File;
 use std::io::BufWriter;
 
-#[path = "../src/extractor.rs"]
-mod extractor;
-
-#[path = "../src/preview.rs"]
-mod preview;
+use pano_workbench::{extractor, preview};
 
 use pano_camera_dji::read_video_metadata;
 

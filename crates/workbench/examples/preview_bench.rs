@@ -6,10 +6,7 @@
 
 use std::{error::Error, path::Path, time::Instant};
 
-#[path = "../src/extractor.rs"]
-mod extractor;
-#[path = "../src/preview.rs"]
-mod preview;
+use pano_workbench::{extractor, preview};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let input = std::env::args().nth(1).ok_or("缺少 OSV 路径")?;

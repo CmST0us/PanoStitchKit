@@ -603,6 +603,7 @@ dependencies = [
  "pano-recipe-studio1211",
  "pano-recipe-traditional",
  "pano-runtime",
+ "pano-sys-apple",
  "pano-video",
  "png",
  "rayon",

@@ -688,8 +688,16 @@ pub struct PreviewEngine {
     width: u32,
     height: u32,
     has_frame: bool,
+    decoded_pair: Option<DecodedFramePair>,
+    eye_rgba_dirty: bool,
     master_eye: Arc<EyeRgbaBuffer>,
     slave_eye: Arc<EyeRgbaBuffer>,
+    resource_root: String,
+    stitch_mode: Option<i32>,
+    #[cfg(target_vendor = "apple")]
+    studio: Option<super::studio_preview::StudioPreviewStitcher>,
+    #[cfg(target_vendor = "apple")]
+    studio_init_failed: bool,
     trig_cache: Option<Arc<TrigTable>>,
     /// 真实全景 remap 表缓存（标定 + 尺寸不变时复用）。Arc 以便补偿渲染持表的同时改补偿缓存。
     remap_cache: Option<(RemapKey, Arc<PanoramaRemap>)>,
@@ -713,8 +721,16 @@ impl PreviewEngine {
             width,
             height,
             has_frame: false,
+            decoded_pair: None,
+            eye_rgba_dirty: false,
             master_eye: empty(),
             slave_eye: empty(),
+            resource_root: String::new(),
+            stitch_mode: None,
+            #[cfg(target_vendor = "apple")]
+            studio: None,
+            #[cfg(target_vendor = "apple")]
+            studio_init_failed: false,
             trig_cache: None,
             remap_cache: None,
             orientation_cache: None,
@@ -722,29 +738,66 @@ impl PreviewEngine {
         }
     }
 
+    /// 配置 DJI Studio 算法资源根目录（未显式设置时自动探测默认资源包）。
+    pub fn set_resource_root(&mut self, root: &str) {
+        self.resource_root = root.to_owned();
+    }
+
+    /// 配置拼接模式（`0` = 传统光流 `PISFlowAB`，`1` = AI 光流 `PISFlowAi`，`2` = 高精度 `HighPrecision`）。
+    pub fn set_stitch_mode(&mut self, mode: i32) {
+        self.stitch_mode = Some(mode);
+    }
+
     /// 设置当前已解码的双目真实画面帧。
     ///
-    /// 预览专用：将双目 3840×3840 P010 一次性融合降采样并转为 1920×1920 4:4:4 RGBA8（原位复用零分配），
-    /// 保留全部原生色度分辨率，消除拼接循环中千万次重复 YCbCr 查表。导出链路不经此引擎，仍用全分辨率。
+    /// Apple Metal + Core ML 实时预览直接零拷贝消费原生 `CVPixelBuffer` 或完整 10-bit `P010Buffer`；
+    /// 仅当渲染双鱼眼 / 单目去畸变 / 缩略图或回退 CPU 路径时才惰性物化 1920×1920 8-bit 眼图。
     pub fn set_decoded_frame(&mut self, frame: Option<DecodedFramePair>) {
         let Some(pair) = frame else {
             self.has_frame = false;
+            self.decoded_pair = None;
+            self.eye_rgba_dirty = false;
             return;
+        };
+        #[cfg(target_vendor = "apple")]
+        let valid = pair.native.is_some()
+            || (pair.master.width > 0 && pair.slave.width > 0 && !pair.master.luma.is_empty());
+        #[cfg(not(target_vendor = "apple"))]
+        let valid = pair.master.width > 0 && pair.slave.width > 0 && !pair.master.luma.is_empty();
+        self.has_frame = valid;
+        self.decoded_pair = if valid { Some(pair) } else { None };
+        self.eye_rgba_dirty = valid;
+    }
+
+    /// 惰性物化主机 1920×1920 8-bit 双目眼图（仅双鱼眼 / 单目去畸变 / CPU 回退使用）。
+    fn ensure_cpu_eyes(&mut self) -> bool {
+        if !self.has_frame {
+            return false;
+        }
+        if !self.eye_rgba_dirty && self.master_eye.width > 0 && self.slave_eye.width > 0 {
+            return true;
+        }
+        let Some(pair) = self.decoded_pair.as_ref() else {
+            return false;
+        };
+        let Some((master_p010, slave_p010)) = pair.materialize_p010_eyes() else {
+            return false;
         };
         let tbl = select_color_table(pair.color);
         convert_p010_to_eye_rgba(
-            &pair.master,
+            &master_p010,
             PREVIEW_MAX_EYE_DIM,
             tbl,
             Arc::make_mut(&mut self.master_eye),
         );
         convert_p010_to_eye_rgba(
-            &pair.slave,
+            &slave_p010,
             PREVIEW_MAX_EYE_DIM,
             tbl,
             Arc::make_mut(&mut self.slave_eye),
         );
-        self.has_frame = self.master_eye.width > 0 && self.slave_eye.width > 0;
+        self.eye_rgba_dirty = false;
+        self.master_eye.width > 0 && self.slave_eye.width > 0
     }
 
     /// 获取当前是否有真实解码帧
@@ -816,6 +869,49 @@ impl PreviewEngine {
         let has_calib = metadata.is_some_and(|m| m.calibration.is_some());
 
         if self.has_frame {
+            #[cfg(target_vendor = "apple")]
+            if self.width >= 640
+                && matches!(
+                    mode,
+                    PreviewMode::Equirectangular | PreviewMode::SeamBlend | PreviewMode::Perspective
+                )
+            {
+                if let (Some(meta), Some(pair)) = (metadata, self.decoded_pair.as_ref()) {
+                    if !self.studio_init_failed && self.studio.is_none() {
+                        match super::studio_preview::StudioPreviewStitcher::create() {
+                            Ok(s) => self.studio = Some(s),
+                            Err(_) => self.studio_init_failed = true,
+                        }
+                    }
+                    if let Some(studio) = self.studio.as_mut() {
+                        let effective_stitch_mode = self
+                            .stitch_mode
+                            .unwrap_or(if options.high_precision { 2 } else { 0 });
+                        if studio
+                            .render_frame::<BPP>(
+                                pair,
+                                meta,
+                                &self.resource_root,
+                                effective_stitch_mode,
+                                mode,
+                                self.width,
+                                self.height,
+                                yaw_rad,
+                                frame_idx,
+                                options,
+                                pixels,
+                            )
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if !self.ensure_cpu_eyes() {
+                return;
+            }
             let master = Arc::clone(&self.master_eye);
             let slave = Arc::clone(&self.slave_eye);
             match mode {

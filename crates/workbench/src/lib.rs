@@ -25,5 +25,6 @@ pub mod extractor;
 pub mod ffi;
 pub mod imu_track;
 pub mod preview;
+pub(crate) mod studio_preview;
 pub mod subject_track;
 pub mod velocity_track;
