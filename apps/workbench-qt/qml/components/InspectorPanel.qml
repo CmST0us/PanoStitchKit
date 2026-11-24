@@ -522,28 +522,107 @@ Rectangle {
                             }
                         }
 
-                        // IMU Movement-Direction Follow controls
+                        // IMU Movement-Direction Follow controls (Per-Axis Yaw / Pitch / Roll Smoothness & Scene Presets)
                         Column {
                             visible: root.controller && root.controller.reframeTrackMode === 1
                             width: parent.width
                             spacing: 10
                             topPadding: 2
 
+                            // Scene Presets: Walk / Cycling Cornering / FPV Lock
+                            Column {
+                                width: parent.width
+                                spacing: 6
+
+                                Text {
+                                    text: "跟随场景预设"
+                                    color: Theme.textMuted
+                                    font.family: Theme.fontSans
+                                    font.pixelSize: 11
+                                }
+
+                                Row {
+                                    width: parent.width
+                                    spacing: 6
+                                    readonly property real pw: (width - 12) / 3
+
+                                    Repeater {
+                                        model: [
+                                            { label: "稳像漫步", id: 0 },
+                                            { label: "骑行过弯", id: 1 },
+                                            { label: "FPV 锁定", id: 2 }
+                                        ]
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            readonly property bool act: root.controller && root.controller.imuPreset === modelData.id
+                                            width: parent.pw
+                                            height: 28
+                                            radius: Theme.radiusSm
+                                            color: act ? "#2410b981" : Theme.surfaceBg
+                                            border.width: 1
+                                            border.color: act ? Theme.success : Theme.hairline
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: modelData.label
+                                                color: parent.act ? Theme.textPrimary : Theme.textSecondary
+                                                font.family: Theme.fontSans
+                                                font.pixelSize: 11
+                                                font.weight: parent.act ? Font.DemiBold : Font.Normal
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: if (root.controller) root.controller.applyImuPreset(modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             BipolarSlider {
                                 width: parent.width
-                                label: "平滑度"
+                                label: "偏航平滑 (Yaw)"
                                 from: 0; to: 100
                                 defaultValue: 60
                                 bipolar: false; showSign: false; suffix: "%"
-                                value: root.controller ? root.controller.imuSmoothness : 60
-                                onMoved: function(v) { if (root.controller) root.controller.imuSmoothness = Math.round(v) }
+                                value: root.controller ? root.controller.imuYawSmoothness : 60
+                                onMoved: function(v) { if (root.controller) root.controller.imuYawSmoothness = Math.round(v) }
                             }
 
                             ToggleSwitch {
                                 width: parent.width
-                                label: "跟随俯仰"
+                                label: "跟随俯仰 (Pitch)"
                                 checked: root.controller ? root.controller.imuFollowPitch : false
                                 onToggled: function(c) { if (root.controller) root.controller.imuFollowPitch = c }
+                            }
+
+                            BipolarSlider {
+                                width: parent.width
+                                opacity: (root.controller && root.controller.imuFollowPitch) ? 1.0 : 0.45
+                                label: "俯仰平滑 (Pitch)"
+                                from: 0; to: 100
+                                defaultValue: 80
+                                bipolar: false; showSign: false; suffix: "%"
+                                value: root.controller ? root.controller.imuPitchSmoothness : 80
+                                onMoved: function(v) { if (root.controller) root.controller.imuPitchSmoothness = Math.round(v) }
+                            }
+
+                            ToggleSwitch {
+                                width: parent.width
+                                label: "跟随横滚 (压弯 Roll)"
+                                checked: root.controller ? root.controller.imuFollowRoll : false
+                                onToggled: function(c) { if (root.controller) root.controller.imuFollowRoll = c }
+                            }
+
+                            BipolarSlider {
+                                width: parent.width
+                                opacity: (root.controller && root.controller.imuFollowRoll) ? 1.0 : 0.45
+                                label: "横滚平滑 (Roll)"
+                                from: 0; to: 100
+                                defaultValue: 85
+                                bipolar: false; showSign: false; suffix: "%"
+                                value: root.controller ? root.controller.imuRollSmoothness : 85
+                                onMoved: function(v) { if (root.controller) root.controller.imuRollSmoothness = Math.round(v) }
                             }
 
                             ToggleSwitch {
@@ -740,7 +819,9 @@ Rectangle {
                         BipolarSlider {
                             width: parent.width
                             label: "滚转"
-                            from: -180; to: 180; defaultValue: 0; bipolar: true; suffix: "°"
+                            from: -180; to: 180
+                            defaultValue: root.controller ? root.controller.refRoll : 0
+                            bipolar: true; suffix: "°"
                             value: root.controller ? root.controller.roll : 0
                             onMoved: function(v) { if (root.controller) root.controller.roll = v }
                         }

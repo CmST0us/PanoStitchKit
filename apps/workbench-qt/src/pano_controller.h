@@ -39,10 +39,14 @@ struct ClipEditState {
     double fov = 86.0;
     int reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU), 2=主体跟踪
     bool imuFollowPitch = false;
+    bool imuFollowRoll = false;
     bool imuReverse = false;
     int imuSmoothness = 60;
+    int imuPitchSmoothness = 80;
+    int imuRollSmoothness = 85;
     double imuOffsetYaw = 0.0;
     double imuOffsetPitch = 0.0;
+    double imuOffsetRoll = 0.0;
     int subjectFramingMode = 0; // 0=居中, 1=左三分, 2=右三分
     int subjectSmoothness = 55;
     bool subjectFollowPitch = true;
@@ -123,9 +127,12 @@ struct UndoSnapshot {
     double yaw, pitch, roll, fov;
     int reframeTrackMode;
     bool imuFollowPitch;
+    bool imuFollowRoll;
     bool imuReverse;
     int imuSmoothness;
-    double imuOffsetYaw, imuOffsetPitch;
+    int imuPitchSmoothness;
+    int imuRollSmoothness;
+    double imuOffsetYaw, imuOffsetPitch, imuOffsetRoll;
     int subjectFramingMode;
     int subjectSmoothness;
     bool subjectFollowPitch;
@@ -178,10 +185,16 @@ class PanoController : public QObject {
     Q_PROPERTY(double defaultPitch READ defaultPitch NOTIFY currentClipChanged)
     Q_PROPERTY(double refYaw READ refYaw NOTIFY cameraChanged)
     Q_PROPERTY(double refPitch READ refPitch NOTIFY cameraChanged)
+    Q_PROPERTY(double refRoll READ refRoll NOTIFY cameraChanged)
     Q_PROPERTY(int reframeTrackMode READ reframeTrackMode WRITE setReframeTrackMode NOTIFY reframeTrackChanged)
     Q_PROPERTY(bool imuFollowPitch READ imuFollowPitch WRITE setImuFollowPitch NOTIFY reframeTrackChanged)
+    Q_PROPERTY(bool imuFollowRoll READ imuFollowRoll WRITE setImuFollowRoll NOTIFY reframeTrackChanged)
     Q_PROPERTY(bool imuReverse READ imuReverse WRITE setImuReverse NOTIFY reframeTrackChanged)
     Q_PROPERTY(int imuSmoothness READ imuSmoothness WRITE setImuSmoothness NOTIFY reframeTrackChanged)
+    Q_PROPERTY(int imuYawSmoothness READ imuYawSmoothness WRITE setImuYawSmoothness NOTIFY reframeTrackChanged)
+    Q_PROPERTY(int imuPitchSmoothness READ imuPitchSmoothness WRITE setImuPitchSmoothness NOTIFY reframeTrackChanged)
+    Q_PROPERTY(int imuRollSmoothness READ imuRollSmoothness WRITE setImuRollSmoothness NOTIFY reframeTrackChanged)
+    Q_PROPERTY(int imuPreset READ imuPreset NOTIFY reframeTrackChanged)
     Q_PROPERTY(bool hasImuTrack READ hasImuTrack NOTIFY currentClipChanged)
     Q_PROPERTY(bool hasImuOffset READ hasImuOffset NOTIFY reframeTrackChanged)
     Q_PROPERTY(QString imuFollowStatusText READ imuFollowStatusText NOTIFY reframeTrackChanged)
@@ -320,14 +333,28 @@ public:
         if (m_reframeTrackMode == 2 && m_hasSubjectTrack) return m_subjectBasePitch;
         return defaultPitch();
     }
+    double refRoll() const {
+        if (m_reframeTrackMode == 1 && m_hasImuTrack) return m_imuBaseRoll;
+        return 0.0;
+    }
     int reframeTrackMode() const { return m_reframeTrackMode; }
     bool imuFollowPitch() const { return m_imuFollowPitch; }
+    bool imuFollowRoll() const { return m_imuFollowRoll; }
     bool imuReverse() const { return m_imuReverse; }
     int imuSmoothness() const { return m_imuSmoothness; }
+    int imuYawSmoothness() const { return m_imuSmoothness; }
+    int imuPitchSmoothness() const { return m_imuPitchSmoothness; }
+    int imuRollSmoothness() const { return m_imuRollSmoothness; }
+    int imuPreset() const;
     bool hasImuTrack() const { return m_hasImuTrack; }
-    bool hasImuOffset() const { return std::abs(m_imuOffsetYaw) > 0.5 || std::abs(m_imuOffsetPitch) > 0.5; }
+    bool hasImuOffset() const {
+        return std::abs(m_imuOffsetYaw) > 0.5 || std::abs(m_imuOffsetPitch) > 0.5 ||
+               std::abs(m_imuOffsetRoll) > 0.5;
+    }
     double imuOffsetYaw() const { return m_imuOffsetYaw; }
     double imuOffsetPitch() const { return m_imuOffsetPitch; }
+    double imuOffsetRoll() const { return m_imuOffsetRoll; }
+    uint64_t velocityTrackRev() const { return m_velocityTrackRev; }
     QString imuFollowStatusText() const;
     QVariantList followCurve() const { return m_followCurve; }
 
@@ -424,8 +451,12 @@ public:
     void setFov(double v);
     void setReframeTrackMode(int mode);
     void setImuFollowPitch(bool v);
+    void setImuFollowRoll(bool v);
     void setImuReverse(bool v);
     void setImuSmoothness(int v);
+    void setImuYawSmoothness(int v);
+    void setImuPitchSmoothness(int v);
+    void setImuRollSmoothness(int v);
     void setSubjectFramingMode(int mode);
     void setSubjectSmoothness(int v);
     void setSubjectFollowPitch(bool v);
@@ -474,6 +505,7 @@ public:
     Q_INVOKABLE void recenterCamera();
     Q_INVOKABLE void resetReframe();
     Q_INVOKABLE void resetImuOffset();
+    Q_INVOKABLE void applyImuPreset(int preset);
     Q_INVOKABLE void bakeImuTrackToKeyframes();
     Q_INVOKABLE void startSubjectSelection();
     Q_INVOKABLE void cancelSubjectSelection();
@@ -586,13 +618,18 @@ private:
     double m_fov = 86.0;
     int m_reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU), 2=主体跟踪
     bool m_imuFollowPitch = false;
+    bool m_imuFollowRoll = false;
     bool m_imuReverse = false;
     int m_imuSmoothness = 60;
+    int m_imuPitchSmoothness = 80;
+    int m_imuRollSmoothness = 85;
     bool m_hasImuTrack = false;
     double m_imuBaseYaw = 0.0;
     double m_imuBasePitch = 0.0;
+    double m_imuBaseRoll = 0.0;
     double m_imuOffsetYaw = 0.0;
     double m_imuOffsetPitch = 0.0;
+    double m_imuOffsetRoll = 0.0;
     uint8_t m_velocityStatus = 0; // 0=idle/imu, 1=analyzing, 2=visual+imu rigid, 3=visual foe, 4=imu fallback
     float m_velocityProgress = 0.0f;
     uint64_t m_velocityTrackRev = 0;

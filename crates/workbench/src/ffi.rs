@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::engine::{HISTOGRAM_BINS, IMU_CURVE_SAMPLES, StitchOptions, WorkbenchEngine};
 use crate::export_task::{ExportTaskConfig, resolve_resource_directory};
+use crate::imu_track::ImuSmoothConfig;
 
 /// 唤醒回调类型。
 pub type PanoNotifyFn = Option<extern "C" fn(*mut c_void)>;
@@ -540,6 +541,58 @@ pub unsafe extern "C" fn pano_wb_copy_frame_rgba(
     gen_id
 }
 
+/// 若最新帧代次大于 `last_generation`，拷贝 RGBA8 像素并原子写出对应帧号与精确发布年龄秒数，返回新代次号。
+///
+/// # Safety
+/// `wb` 有效，`dst_rgba` 至少有 `dst_capacity` 可写字节；非空输出指针可写。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_copy_frame_rgba_timed(
+    wb: *const WorkbenchEngine,
+    last_generation: u64,
+    dst_rgba: *mut u8,
+    dst_capacity: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_source_kind: *mut u32,
+    out_frame_index: *mut u32,
+    out_frame_age_secs: *mut f32,
+) -> u64 {
+    if wb.is_null() || dst_rgba.is_null() || dst_capacity == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证指针有效。
+    let engine = unsafe { &*wb };
+    // SAFETY: 调用方保证缓冲可写。
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_rgba, dst_capacity) };
+    let Some((gen_id, w, h, kind, frame_index, age_secs)) =
+        engine.copy_frame_if_newer_timed(last_generation, dst)
+    else {
+        return 0;
+    };
+    if !out_w.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_w = w };
+    }
+    if !out_h.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_h = h };
+    }
+    if !out_source_kind.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_source_kind = kind };
+    }
+    if !out_frame_index.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_frame_index = frame_index };
+    }
+    if !out_frame_age_secs.is_null() {
+        // SAFETY: 调用方保证指针可写。
+        unsafe { *out_frame_age_secs = age_secs };
+    }
+    gen_id
+}
+
 /// 启动后台硬件导出任务（支持完整 360° ERP 与 DirectReframe 关键帧直出）。
 ///
 /// # Safety
@@ -903,6 +956,226 @@ pub unsafe extern "C" fn pano_wb_format_imu_keyframes(
     let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, out_cap) };
     write_c_slice(dst, &spec);
     spec.len().min(out_cap.saturating_sub(1)) as i32
+}
+
+/// 按真实整数帧号与独立三轴平滑度评估 `(yaw_deg, pitch_deg, roll_deg)`。有效返回 1，无轨迹返回 0。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_eval_imu_track_frame_3axis(
+    wb: *const WorkbenchEngine,
+    frame_index: u32,
+    yaw_smoothness: f32,
+    pitch_smoothness: f32,
+    roll_smoothness: f32,
+    follow_pitch: u8,
+    follow_roll: u8,
+    reverse: u8,
+    out_yaw_deg: *mut f32,
+    out_pitch_deg: *mut f32,
+    out_roll_deg: *mut f32,
+) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let cfg = ImuSmoothConfig {
+        yaw_smoothness,
+        pitch_smoothness,
+        roll_smoothness,
+    };
+    let Some((yaw, pitch, roll)) = engine.eval_imu_track_3axis_at_frame(
+        frame_index,
+        cfg,
+        follow_pitch != 0,
+        follow_roll != 0,
+        reverse != 0,
+    ) else {
+        return 0;
+    };
+    if !out_yaw_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_yaw_deg = yaw };
+    }
+    if !out_pitch_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_pitch_deg = pitch };
+    }
+    if !out_roll_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_roll_deg = roll };
+    }
+    1
+}
+
+/// 按连续浮点帧坐标 `frame_pos` 与独立三轴平滑度 C1 评估 `(yaw_deg, pitch_deg, roll_deg)`。
+///
+/// # Safety
+/// `wb` 有效；非空输出指针可写。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_eval_imu_track_subframe_3axis(
+    wb: *const WorkbenchEngine,
+    frame_pos: f64,
+    yaw_smoothness: f32,
+    pitch_smoothness: f32,
+    roll_smoothness: f32,
+    follow_pitch: u8,
+    follow_roll: u8,
+    reverse: u8,
+    out_yaw_deg: *mut f32,
+    out_pitch_deg: *mut f32,
+    out_roll_deg: *mut f32,
+) -> u8 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let cfg = ImuSmoothConfig {
+        yaw_smoothness,
+        pitch_smoothness,
+        roll_smoothness,
+    };
+    let Some((yaw, pitch, roll)) = engine.eval_imu_track_3axis_at_subframe(
+        frame_pos,
+        cfg,
+        follow_pitch != 0,
+        follow_roll != 0,
+        reverse != 0,
+    ) else {
+        return 0;
+    };
+    if !out_yaw_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_yaw_deg = yaw };
+    }
+    if !out_pitch_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_pitch_deg = pitch };
+    }
+    if !out_roll_deg.is_null() {
+        // SAFETY: 调用方保证输出指针可写。
+        unsafe { *out_roll_deg = roll };
+    }
+    1
+}
+
+/// 按独立三轴平滑度将移动方向轨迹化简为可编辑关键帧，返回写入条数。
+///
+/// # Safety
+/// `wb` 有效；`out_kfs` 至少可写 `max_count` 条 `PanoImuKeyframeC`。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_bake_imu_keyframes_3axis(
+    wb: *const WorkbenchEngine,
+    yaw_smoothness: f32,
+    pitch_smoothness: f32,
+    roll_smoothness: f32,
+    follow_pitch: u8,
+    follow_roll: u8,
+    reverse: u8,
+    offset_yaw_deg: f32,
+    offset_pitch_deg: f32,
+    offset_roll_deg: f32,
+    fov_deg: f32,
+    max_error_deg: f32,
+    max_count: u32,
+    out_kfs: *mut PanoImuKeyframeC,
+) -> u32 {
+    if wb.is_null() || out_kfs.is_null() || max_count == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let cfg = ImuSmoothConfig {
+        yaw_smoothness,
+        pitch_smoothness,
+        roll_smoothness,
+    };
+    let kfs = engine.bake_imu_keyframes_3axis(
+        cfg,
+        follow_pitch != 0,
+        follow_roll != 0,
+        reverse != 0,
+        offset_yaw_deg,
+        offset_pitch_deg,
+        offset_roll_deg,
+        fov_deg,
+        max_error_deg,
+        max_count as usize,
+    );
+    let n = kfs.len().min(max_count as usize);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `out_kfs` 至少有 `max_count` 个可写元素。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_kfs, n) };
+    for (slot, kf) in dst.iter_mut().zip(kfs.iter()) {
+        slot.frame = kf.frame;
+        slot.pos = kf.pos;
+        slot.yaw_deg = kf.yaw_deg;
+        slot.pitch_deg = kf.pitch_deg;
+        slot.roll_deg = kf.roll_deg;
+        slot.fov_deg = kf.fov_deg;
+    }
+    n as u32
+}
+
+/// 按独立三轴平滑度序列化当前移动跟随轨迹为 `pano-export --reframe-keyframes` 规格串。
+///
+/// 返回完整规格串所需的字节长度（不含结尾 NUL；无轨迹返回 0）：
+/// - 若 `out_buf` 为空或 `out_cap == 0`，仅返回完整字节长度供调用方按需精确分配缓冲；
+/// - 若 `out_buf` 非空且 `out_cap > 0`，向 `out_buf` 写入最多 `out_cap - 1` 字节并补 NUL。
+///
+/// # Safety
+/// `wb` 有效；当 `out_buf` 非空且 `out_cap > 0` 时，`out_buf` 至少可写 `out_cap` 字节。
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn pano_wb_format_imu_keyframes_3axis(
+    wb: *const WorkbenchEngine,
+    yaw_smoothness: f32,
+    pitch_smoothness: f32,
+    roll_smoothness: f32,
+    follow_pitch: u8,
+    follow_roll: u8,
+    reverse: u8,
+    offset_yaw_deg: f32,
+    offset_pitch_deg: f32,
+    offset_roll_deg: f32,
+    fov_deg: f32,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if wb.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方保证 `wb` 有效。
+    let engine = unsafe { &*wb };
+    let cfg = ImuSmoothConfig {
+        yaw_smoothness,
+        pitch_smoothness,
+        roll_smoothness,
+    };
+    let spec = engine.format_imu_export_keyframes_3axis(
+        cfg,
+        follow_pitch != 0,
+        follow_roll != 0,
+        reverse != 0,
+        offset_yaw_deg,
+        offset_pitch_deg,
+        offset_roll_deg,
+        fov_deg,
+    );
+    if !out_buf.is_null() && out_cap > 0 {
+        // SAFETY: 调用方保证 `out_buf` 至少有 `out_cap` 可写字节。
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, out_cap) };
+        write_c_slice(dst, &spec);
+    }
+    spec.len().min(i32::MAX as usize) as i32
 }
 
 /// 视口框选主体跟踪请求（C ABI）。

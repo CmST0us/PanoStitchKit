@@ -231,7 +231,13 @@ void PanoController::pollEngine() {
             if (frameIdxChanged || std::abs(clamped - m_playheadPos) > 1e-6) {
                 m_playheadPos = clamped;
                 posChanged = true;
-                interpolateAtPlayhead();
+                // 播放期间主视口已由 120Hz 渲染线程直接采样亚帧轨迹；GUI 侧读数降频至 ~10Hz，
+                // 避免 30Hz QML 文本/滑杆重排阻塞 Qt Quick 渲染线程同步点导致掉帧。
+                const bool highRateFollowPlaying =
+                    m_isPlaying && (m_reframeTrackMode == 1 || m_reframeTrackMode == 2);
+                if (!highRateFollowPlaying || m_frameIndex == 0 || (m_frameIndex % 3) == 0) {
+                    interpolateAtPlayhead();
+                }
                 syncActiveKeyframe();
             }
         }
@@ -641,6 +647,21 @@ double PanoController::subjectAnchorPos() const {
         0.0, 1.0);
 }
 
+int PanoController::imuPreset() const {
+    if (m_imuSmoothness == 60 && !m_imuFollowPitch && !m_imuFollowRoll) {
+        return 0; // 稳像漫步
+    }
+    if (m_imuSmoothness == 10 && m_imuFollowPitch && m_imuPitchSmoothness == 85 &&
+        m_imuFollowRoll && m_imuRollSmoothness == 85) {
+        return 1; // 骑行过弯
+    }
+    if (m_imuSmoothness == 0 && m_imuFollowPitch && m_imuPitchSmoothness == 25 &&
+        m_imuFollowRoll && m_imuRollSmoothness == 25) {
+        return 2; // FPV 锁定
+    }
+    return -1;
+}
+
 QString PanoController::imuFollowStatusText() const {
     if (!m_hasImuTrack) {
         return QStringLiteral("无 IMU 姿态数据");
@@ -655,9 +676,16 @@ QString PanoController::imuFollowStatusText() const {
                                                           : QStringLiteral("IMU 航向"));
     const int dy = static_cast<int>(std::round(m_imuOffsetYaw));
     const int dp = static_cast<int>(std::round(m_imuOffsetPitch));
-    if (dy == 0 && dp == 0) {
+    const int dr = static_cast<int>(std::round(m_imuOffsetRoll));
+    if (dy == 0 && dp == 0 && dr == 0) {
         if (m_imuReverse) {
             return QStringLiteral("%1 · 反向 180°").arg(srcTag);
+        }
+        if (m_imuFollowPitch && m_imuFollowRoll) {
+            return QStringLiteral("%1 · 三轴跟随").arg(srcTag);
+        }
+        if (m_imuFollowRoll) {
+            return QStringLiteral("%1 · 含压弯").arg(srcTag);
         }
         return m_imuFollowPitch ? QStringLiteral("%1 · 含俯仰").arg(srcTag)
                                 : QStringLiteral("%1 · 速度跟随").arg(srcTag);
@@ -665,11 +693,14 @@ QString PanoController::imuFollowStatusText() const {
     auto fmtSigned = [](int v) {
         return QStringLiteral("%1%2°").arg(v > 0 ? QStringLiteral("+") : QString()).arg(v);
     };
-    if (dp == 0) {
+    if (dp == 0 && dr == 0) {
         return QStringLiteral("%1 · 偏航 %2").arg(srcTag, fmtSigned(dy));
     }
-    if (dy == 0) {
+    if (dy == 0 && dr == 0) {
         return QStringLiteral("%1 · 俯仰 %2").arg(srcTag, fmtSigned(dp));
+    }
+    if (dy == 0 && dp == 0) {
+        return QStringLiteral("%1 · 滚转 %2").arg(srcTag, fmtSigned(dr));
     }
     return QStringLiteral("%1 · %2/%3").arg(srcTag, fmtSigned(dy), fmtSigned(dp));
 }
@@ -718,7 +749,10 @@ void PanoController::setRoll(double v) {
     const double wrapped = wrapAngle180(v);
     if (std::abs(wrapped - m_roll) < 1e-4) return;
     m_roll = wrapped;
-    if (m_reframeTrackMode == 0) {
+    if (m_reframeTrackMode == 1 && m_hasImuTrack) {
+        m_imuOffsetRoll = wrapAngle180(m_roll - m_imuBaseRoll);
+        emit reframeTrackChanged();
+    } else if (m_reframeTrackMode == 0) {
         updateActiveKeyframeFromCamera();
     } else if (m_reframeTrackMode == 2) {
         updateSubjectBoxProjection();
@@ -850,6 +884,17 @@ void PanoController::setImuFollowPitch(bool v) {
     emit reframeTrackChanged();
 }
 
+void PanoController::setImuFollowRoll(bool v) {
+    if (m_imuFollowRoll == v) {
+        return;
+    }
+    m_imuFollowRoll = v;
+    if (m_reframeTrackMode == 1 && m_hasImuTrack) {
+        applyImuTrackAtPlayhead();
+    }
+    emit reframeTrackChanged();
+}
+
 void PanoController::setImuReverse(bool v) {
     if (m_imuReverse == v) {
         return;
@@ -866,11 +911,77 @@ void PanoController::setImuReverse(bool v) {
 }
 
 void PanoController::setImuSmoothness(int v) {
+    setImuYawSmoothness(v);
+}
+
+void PanoController::setImuYawSmoothness(int v) {
     const int c = std::clamp(v, 0, 100);
     if (m_imuSmoothness == c) {
         return;
     }
     m_imuSmoothness = c;
+    if (m_hasImuTrack) {
+        refreshImuFollowCurve();
+        if (m_reframeTrackMode == 1) {
+            applyImuTrackAtPlayhead();
+        }
+    }
+    emit reframeTrackChanged();
+}
+
+void PanoController::setImuPitchSmoothness(int v) {
+    const int c = std::clamp(v, 0, 100);
+    const bool changed = (m_imuPitchSmoothness != c) || !m_imuFollowPitch;
+    if (!changed) {
+        return;
+    }
+    m_imuPitchSmoothness = c;
+    m_imuFollowPitch = true;
+    if (m_reframeTrackMode == 1 && m_hasImuTrack) {
+        applyImuTrackAtPlayhead();
+    }
+    emit reframeTrackChanged();
+}
+
+void PanoController::setImuRollSmoothness(int v) {
+    const int c = std::clamp(v, 0, 100);
+    const bool changed = (m_imuRollSmoothness != c) || !m_imuFollowRoll;
+    if (!changed) {
+        return;
+    }
+    m_imuRollSmoothness = c;
+    m_imuFollowRoll = true;
+    if (m_reframeTrackMode == 1 && m_hasImuTrack) {
+        applyImuTrackAtPlayhead();
+    }
+    emit reframeTrackChanged();
+}
+
+void PanoController::applyImuPreset(int preset) {
+    pushUndoState();
+    switch (preset) {
+    case 1: // 骑行过弯：Yaw 实时入弯，俯仰/横滚强平滑滤除颠簸与摇车并保留柔顺坡度/压弯
+        m_imuSmoothness = 10;
+        m_imuFollowPitch = true;
+        m_imuPitchSmoothness = 85;
+        m_imuFollowRoll = true;
+        m_imuRollSmoothness = 85;
+        break;
+    case 2: // FPV 锁定：车把第一视角紧锁
+        m_imuSmoothness = 0;
+        m_imuFollowPitch = true;
+        m_imuPitchSmoothness = 25;
+        m_imuFollowRoll = true;
+        m_imuRollSmoothness = 25;
+        break;
+    default: // 稳像漫步：高平滑偏航 + 水平地平线锁定
+        m_imuSmoothness = 60;
+        m_imuFollowPitch = false;
+        m_imuPitchSmoothness = 80;
+        m_imuFollowRoll = false;
+        m_imuRollSmoothness = 85;
+        break;
+    }
     if (m_hasImuTrack) {
         refreshImuFollowCurve();
         if (m_reframeTrackMode == 1) {
@@ -1143,10 +1254,14 @@ void PanoController::saveCurrentClipEdit() {
     e.fov = m_fov;
     e.reframeTrackMode = m_reframeTrackMode;
     e.imuFollowPitch = m_imuFollowPitch;
+    e.imuFollowRoll = m_imuFollowRoll;
     e.imuReverse = m_imuReverse;
     e.imuSmoothness = m_imuSmoothness;
+    e.imuPitchSmoothness = m_imuPitchSmoothness;
+    e.imuRollSmoothness = m_imuRollSmoothness;
     e.imuOffsetYaw = m_imuOffsetYaw;
     e.imuOffsetPitch = m_imuOffsetPitch;
+    e.imuOffsetRoll = m_imuOffsetRoll;
     e.subjectFramingMode = m_subjectFramingMode;
     e.subjectSmoothness = m_subjectSmoothness;
     e.subjectFollowPitch = m_subjectFollowPitch;
@@ -1183,10 +1298,14 @@ void PanoController::loadClipEdit(int index) {
     m_fov = e.fov;
     m_reframeTrackMode = e.reframeTrackMode;
     m_imuFollowPitch = e.imuFollowPitch;
+    m_imuFollowRoll = e.imuFollowRoll;
     m_imuReverse = e.imuReverse;
     m_imuSmoothness = e.imuSmoothness;
+    m_imuPitchSmoothness = e.imuPitchSmoothness;
+    m_imuRollSmoothness = e.imuRollSmoothness;
     m_imuOffsetYaw = e.imuOffsetYaw;
     m_imuOffsetPitch = e.imuOffsetPitch;
+    m_imuOffsetRoll = e.imuOffsetRoll;
     m_subjectFramingMode = e.subjectFramingMode;
     m_subjectSmoothness = e.subjectSmoothness;
     m_subjectFollowPitch = e.subjectFollowPitch;
@@ -1241,8 +1360,10 @@ void PanoController::activateClipAt(int index) {
         m_reframeTrackMode = 0;
         m_imuOffsetYaw = 0.0;
         m_imuOffsetPitch = 0.0;
+        m_imuOffsetRoll = 0.0;
         m_imuBaseYaw = 0.0;
         m_imuBasePitch = 0.0;
+        m_imuBaseRoll = 0.0;
         m_subjectOffsetYaw = 0.0;
         m_subjectOffsetPitch = 0.0;
         m_velocityStatus = 0;
@@ -1572,6 +1693,7 @@ void PanoController::recenterCamera() {
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         m_imuOffsetYaw = 0.0;
         m_imuOffsetPitch = 0.0;
+        m_imuOffsetRoll = 0.0;
         refreshImuFollowCurve();
         applyImuTrackAtPlayhead();
         emit reframeTrackChanged();
@@ -1602,6 +1724,7 @@ void PanoController::resetReframe() {
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         m_imuOffsetYaw = 0.0;
         m_imuOffsetPitch = 0.0;
+        m_imuOffsetRoll = 0.0;
         refreshImuFollowCurve();
         applyImuTrackAtPlayhead();
         emit reframeTrackChanged();
@@ -1634,6 +1757,7 @@ void PanoController::resetImuOffset() {
     pushUndoState();
     m_imuOffsetYaw = 0.0;
     m_imuOffsetPitch = 0.0;
+    m_imuOffsetRoll = 0.0;
     refreshImuFollowCurve();
     if (m_reframeTrackMode == 1) {
         applyImuTrackAtPlayhead();
@@ -1643,18 +1767,21 @@ void PanoController::resetImuOffset() {
 
 void PanoController::bakeImuTrackToKeyframes() {
     if (!hasClips() || !m_hasImuTrack || !m_engine) return;
-    constexpr uint32_t kMaxBakeCount = 24;
+    constexpr uint32_t kMaxBakeCount = 32;
     std::array<PanoImuKeyframeC, kMaxBakeCount> buf{};
-    const uint32_t count = pano_wb_bake_imu_keyframes(
+    const uint32_t count = pano_wb_bake_imu_keyframes_3axis(
         m_engine,
         static_cast<float>(m_imuSmoothness),
+        static_cast<float>(m_imuPitchSmoothness),
+        static_cast<float>(m_imuRollSmoothness),
         m_imuFollowPitch ? 1 : 0,
+        m_imuFollowRoll ? 1 : 0,
         m_imuReverse ? 1 : 0,
         static_cast<float>(m_imuOffsetYaw),
         static_cast<float>(m_imuOffsetPitch),
-        static_cast<float>(m_roll),
+        static_cast<float>(m_imuOffsetRoll),
         static_cast<float>(m_fov),
-        2.5f,
+        2.0f,
         kMaxBakeCount,
         buf.data());
     if (count < 2) {
@@ -2090,7 +2217,8 @@ void PanoController::moveKeyframe(int index, double normalizedPos) {
 void PanoController::undo() {
     if (m_undoStack.isEmpty()) return;
     m_redoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
-                        m_imuReverse, m_imuSmoothness, m_imuOffsetYaw, m_imuOffsetPitch,
+                        m_imuFollowRoll, m_imuReverse, m_imuSmoothness, m_imuPitchSmoothness,
+                        m_imuRollSmoothness, m_imuOffsetYaw, m_imuOffsetPitch, m_imuOffsetRoll,
                         m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
                         m_subjectAutoZoom, m_subjectOffsetYaw, m_subjectOffsetPitch, m_subjectBaseFov,
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
@@ -2100,10 +2228,14 @@ void PanoController::undo() {
     if (m_reframeTrackMode == 1 && !m_hasImuTrack) m_reframeTrackMode = 0;
     if (m_reframeTrackMode == 2 && !m_hasSubjectTrack) m_reframeTrackMode = 0;
     m_imuFollowPitch = s.imuFollowPitch;
+    m_imuFollowRoll = s.imuFollowRoll;
     m_imuReverse = s.imuReverse;
     m_imuSmoothness = s.imuSmoothness;
+    m_imuPitchSmoothness = s.imuPitchSmoothness;
+    m_imuRollSmoothness = s.imuRollSmoothness;
     m_imuOffsetYaw = s.imuOffsetYaw;
     m_imuOffsetPitch = s.imuOffsetPitch;
+    m_imuOffsetRoll = s.imuOffsetRoll;
     m_subjectFramingMode = s.subjectFramingMode;
     m_subjectSmoothness = s.subjectSmoothness;
     m_subjectFollowPitch = s.subjectFollowPitch;
@@ -2135,7 +2267,8 @@ void PanoController::undo() {
 void PanoController::redo() {
     if (m_redoStack.isEmpty()) return;
     m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
-                        m_imuReverse, m_imuSmoothness, m_imuOffsetYaw, m_imuOffsetPitch,
+                        m_imuFollowRoll, m_imuReverse, m_imuSmoothness, m_imuPitchSmoothness,
+                        m_imuRollSmoothness, m_imuOffsetYaw, m_imuOffsetPitch, m_imuOffsetRoll,
                         m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
                         m_subjectAutoZoom, m_subjectOffsetYaw, m_subjectOffsetPitch, m_subjectBaseFov,
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
@@ -2145,10 +2278,14 @@ void PanoController::redo() {
     if (m_reframeTrackMode == 1 && !m_hasImuTrack) m_reframeTrackMode = 0;
     if (m_reframeTrackMode == 2 && !m_hasSubjectTrack) m_reframeTrackMode = 0;
     m_imuFollowPitch = s.imuFollowPitch;
+    m_imuFollowRoll = s.imuFollowRoll;
     m_imuReverse = s.imuReverse;
     m_imuSmoothness = s.imuSmoothness;
+    m_imuPitchSmoothness = s.imuPitchSmoothness;
+    m_imuRollSmoothness = s.imuRollSmoothness;
     m_imuOffsetYaw = s.imuOffsetYaw;
     m_imuOffsetPitch = s.imuOffsetPitch;
+    m_imuOffsetRoll = s.imuOffsetRoll;
     m_subjectFramingMode = s.subjectFramingMode;
     m_subjectSmoothness = s.subjectSmoothness;
     m_subjectFollowPitch = s.subjectFollowPitch;
@@ -2204,20 +2341,41 @@ QUrl PanoController::suggestedExportFileUrl() const {
 
 QString PanoController::serializeKeyframesForExport(int totalFrames) const {
     if (m_reframeTrackMode == 1 && m_hasImuTrack && m_engine) {
-        std::vector<char> buf(65536, '\0');
-        const int32_t written = pano_wb_format_imu_keyframes(
+        const int32_t needed = pano_wb_format_imu_keyframes_3axis(
             m_engine,
             static_cast<float>(m_imuSmoothness),
+            static_cast<float>(m_imuPitchSmoothness),
+            static_cast<float>(m_imuRollSmoothness),
             m_imuFollowPitch ? 1 : 0,
+            m_imuFollowRoll ? 1 : 0,
             m_imuReverse ? 1 : 0,
             static_cast<float>(m_imuOffsetYaw),
             static_cast<float>(m_imuOffsetPitch),
-            static_cast<float>(m_roll),
+            static_cast<float>(m_imuOffsetRoll),
+            static_cast<float>(m_fov),
+            nullptr,
+            0);
+        if (needed <= 0) {
+            return QString();
+        }
+        std::vector<char> buf(static_cast<size_t>(needed) + 2, '\0');
+        const int32_t written = pano_wb_format_imu_keyframes_3axis(
+            m_engine,
+            static_cast<float>(m_imuSmoothness),
+            static_cast<float>(m_imuPitchSmoothness),
+            static_cast<float>(m_imuRollSmoothness),
+            m_imuFollowPitch ? 1 : 0,
+            m_imuFollowRoll ? 1 : 0,
+            m_imuReverse ? 1 : 0,
+            static_cast<float>(m_imuOffsetYaw),
+            static_cast<float>(m_imuOffsetPitch),
+            static_cast<float>(m_imuOffsetRoll),
             static_cast<float>(m_fov),
             buf.data(),
             buf.size());
         if (written > 0) {
-            return QString::fromUtf8(buf.data(), written);
+            const int32_t actual = std::min<int32_t>(written, static_cast<int32_t>(buf.size() - 1));
+            return QString::fromUtf8(buf.data(), actual);
         }
         return QString();
     }
@@ -2466,7 +2624,8 @@ void PanoController::revealFile(const QString &path) const {
 
 void PanoController::pushUndoState() {
     m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
-                        m_imuReverse, m_imuSmoothness, m_imuOffsetYaw, m_imuOffsetPitch,
+                        m_imuFollowRoll, m_imuReverse, m_imuSmoothness, m_imuPitchSmoothness,
+                        m_imuRollSmoothness, m_imuOffsetYaw, m_imuOffsetPitch, m_imuOffsetRoll,
                         m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
                         m_subjectAutoZoom, m_subjectOffsetYaw, m_subjectOffsetPitch, m_subjectBaseFov,
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
@@ -2494,21 +2653,28 @@ void PanoController::applyImuTrackAtPlayhead() {
     }
     float baseYaw = 0.0f;
     float basePitch = 0.0f;
-    const uint8_t ok = pano_wb_eval_imu_track_frame(
+    float baseRoll = 0.0f;
+    const uint8_t ok = pano_wb_eval_imu_track_frame_3axis(
         m_engine,
         m_frameIndex,
         static_cast<float>(m_imuSmoothness),
+        static_cast<float>(m_imuPitchSmoothness),
+        static_cast<float>(m_imuRollSmoothness),
         m_imuFollowPitch ? 1 : 0,
+        m_imuFollowRoll ? 1 : 0,
         m_imuReverse ? 1 : 0,
         &baseYaw,
-        &basePitch);
+        &basePitch,
+        &baseRoll);
     if (!ok) {
         return;
     }
     m_imuBaseYaw = wrapAngle180(static_cast<double>(baseYaw));
     m_imuBasePitch = wrapAngle180(static_cast<double>(basePitch));
+    m_imuBaseRoll = wrapAngle180(static_cast<double>(baseRoll));
     m_yaw = wrapAngle180(m_imuBaseYaw + m_imuOffsetYaw);
     m_pitch = wrapAngle180(m_imuBasePitch + m_imuOffsetPitch);
+    m_roll = wrapAngle180(m_imuBaseRoll + m_imuOffsetRoll);
     emit cameraChanged();
 }
 

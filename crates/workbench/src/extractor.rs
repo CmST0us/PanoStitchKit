@@ -45,6 +45,71 @@ pub struct DecodedFramePair {
     pub frame_index: usize,
 }
 
+/// 双目帧单眼亮度平面只读视图（同时兼容主机 `P010Buffer` 与零拷贝 `CVPixelBuffer` 10-bit/8-bit 平面）。
+pub(crate) enum LumaPlaneData<'a> {
+    /// 主机侧紧致 `u16` 数组（P010 左对齐高 10 位，步长等于 `width`）。
+    HostP010(&'a [u16]),
+    /// 原生像素缓冲行对齐字节切片（`is_16bit = true` 为小端 P010，`false` 为 8-bit NV12）。
+    NativeBytes {
+        bytes: &'a [u8],
+        bytes_per_row: usize,
+        is_16bit: bool,
+    },
+}
+
+/// 单眼亮度平面双线性采样视图。
+pub(crate) struct LumaPlaneView<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub data: LumaPlaneData<'a>,
+}
+
+impl LumaPlaneView<'_> {
+    /// 读取 `(x, y)` 像素的 `[0, 255]` 浮点亮度值。
+    #[inline]
+    pub fn read_u8_f32(&self, x: usize, y: usize) -> f32 {
+        match self.data {
+            LumaPlaneData::HostP010(luma) => f32::from(luma[y * self.width + x] >> 8),
+            LumaPlaneData::NativeBytes {
+                bytes,
+                bytes_per_row,
+                is_16bit,
+            } => {
+                if is_16bit {
+                    let idx = y * bytes_per_row + x * 2;
+                    let v = u16::from_ne_bytes([bytes[idx], bytes[idx + 1]]);
+                    f32::from(v >> 8)
+                } else {
+                    f32::from(bytes[y * bytes_per_row + x])
+                }
+            }
+        }
+    }
+
+    /// 双线性采样 `(x, y)` 像素坐标处的 `[0, 255]` 亮度。
+    #[inline]
+    pub fn sample_bilinear(&self, x: f32, y: f32) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            return 0.0;
+        }
+        let cx = f64::from(x).clamp(0.0, (self.width - 1) as f64);
+        let cy = f64::from(y).clamp(0.0, (self.height - 1) as f64);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = (cx - x0 as f64) as f32;
+        let ty = (cy - y0 as f64) as f32;
+        let p00 = self.read_u8_f32(x0, y0);
+        let p10 = self.read_u8_f32(x1, y0);
+        let p01 = self.read_u8_f32(x0, y1);
+        let p11 = self.read_u8_f32(x1, y1);
+        let top = p00 + (p10 - p00) * tx;
+        let bot = p01 + (p11 - p01) * tx;
+        top + (bot - top) * ty
+    }
+}
+
 impl DecodedFramePair {
     /// 获取主机侧双目 P010 缓冲：若帧已驻留主机则零拷贝复用；若为 Apple 原生零拷贝帧，
     /// 则按需锁读 `CVPixelBuffer` 物化为 P010（供双鱼眼/单目去畸变/CPU 回退路径使用）。
@@ -60,6 +125,116 @@ impl DecodedFramePair {
         }
         None
     }
+
+    /// 零分配借用双目亮度平面视图（Apple 原生帧直接锁读 Plane 0 而不分配 88MB P010 缓冲）。
+    pub(crate) fn with_luma_plane_views<R>(
+        &self,
+        f: impl FnOnce(&LumaPlaneView<'_>, &LumaPlaneView<'_>) -> R,
+    ) -> Option<R> {
+        if self.master.width > 0
+            && self.slave.width > 0
+            && self.master.luma.len()
+                >= (self.master.width as usize) * (self.master.height as usize)
+            && self.slave.luma.len() >= (self.slave.width as usize) * (self.slave.height as usize)
+        {
+            let mv = LumaPlaneView {
+                width: self.master.width as usize,
+                height: self.master.height as usize,
+                data: LumaPlaneData::HostP010(&self.master.luma),
+            };
+            let sv = LumaPlaneView {
+                width: self.slave.width as usize,
+                height: self.slave.height as usize,
+                data: LumaPlaneData::HostP010(&self.slave.luma),
+            };
+            return Some(f(&mv, &sv));
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Some((nm, ns)) = &self.native {
+            return with_native_luma_pair(nm, ns, f);
+        }
+        None
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn with_native_luma_pair<R>(
+    nm: &NativePixelBuffer,
+    ns: &NativePixelBuffer,
+    f: impl FnOnce(&LumaPlaneView<'_>, &LumaPlaneView<'_>) -> R,
+) -> Option<R> {
+    use pano_sys_apple as sys;
+    let bm = nm.as_ptr().cast::<sys::__CVBuffer>();
+    let bs = ns.as_ptr().cast::<sys::__CVBuffer>();
+    if bm.is_null() || bs.is_null() || nm.plane_count() < 1 || ns.plane_count() < 1 {
+        return None;
+    }
+    let ro = u64::from(sys::kCVPixelBufferLock_ReadOnly);
+    // SAFETY: `bm` 为有效 `CVPixelBufferRef`，成对只读加锁/解锁。
+    if unsafe { sys::CVPixelBufferLockBaseAddress(bm, ro) } != 0 {
+        return None;
+    }
+    struct Guard(sys::CVPixelBufferRef);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: 与上方只读锁配对解锁。
+            unsafe {
+                sys::CVPixelBufferUnlockBaseAddress(
+                    self.0,
+                    u64::from(sys::kCVPixelBufferLock_ReadOnly),
+                );
+            }
+        }
+    }
+    let _gm = Guard(bm);
+    let same_buf = core::ptr::eq(bm, bs);
+    let _gs = if same_buf {
+        None
+    } else {
+        // SAFETY: `bs` 为有效 `CVPixelBufferRef`，成对只读加锁/解锁。
+        if unsafe { sys::CVPixelBufferLockBaseAddress(bs, ro) } != 0 {
+            return None;
+        }
+        Some(Guard(bs))
+    };
+
+    let build_view =
+        |n: &NativePixelBuffer, buf: sys::CVPixelBufferRef| -> Option<LumaPlaneView<'_>> {
+            let width = n.width();
+            let height = n.height();
+            let fmt = n.pixel_format();
+            let is_p010 = fmt == sys::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                || fmt == sys::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+            let is_nv12 = fmt == sys::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || fmt == sys::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            if width < 2 || height < 2 || (!is_p010 && !is_nv12) {
+                return None;
+            }
+            // SAFETY: `buf` 已只读锁定且至少含 1 个平面。
+            let ptr = unsafe { sys::CVPixelBufferGetBaseAddressOfPlane(buf, 0) }.cast::<u8>();
+            // SAFETY: 同上。
+            let stride = unsafe { sys::CVPixelBufferGetBytesPerRowOfPlane(buf, 0) };
+            let min_row = if is_p010 { width * 2 } else { width };
+            if ptr.is_null() || stride < min_row {
+                return None;
+            }
+            let total_len = height.checked_mul(stride)?;
+            // SAFETY: 只读锁存活期间平面 0 连续覆盖 `height * stride` 字节。
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, total_len) };
+            Some(LumaPlaneView {
+                width,
+                height,
+                data: LumaPlaneData::NativeBytes {
+                    bytes,
+                    bytes_per_row: stride,
+                    is_16bit: is_p010,
+                },
+            })
+        };
+
+    let mv = build_view(nm, bm)?;
+    let sv = build_view(ns, bs)?;
+    Some(f(&mv, &sv))
 }
 
 #[cfg(target_vendor = "apple")]

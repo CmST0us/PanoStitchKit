@@ -139,6 +139,16 @@ uint64_t pano_wb_copy_frame_rgba(
     uint32_t *out_h,
     uint32_t *out_source_kind,
     uint32_t *out_frame_index);
+uint64_t pano_wb_copy_frame_rgba_timed(
+    const PanoWorkbench *wb,
+    uint64_t last_generation,
+    uint8_t *dst_rgba,
+    size_t dst_capacity,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_source_kind,
+    uint32_t *out_frame_index,
+    float *out_frame_age_secs);
 
 int32_t pano_wb_start_export(PanoWorkbench *wb, const PanoExportRequestC *req);
 void pano_wb_cancel_export(PanoWorkbench *wb);
@@ -202,6 +212,60 @@ int32_t pano_wb_format_imu_keyframes(
     float offset_yaw_deg,
     float offset_pitch_deg,
     float roll_deg,
+    float fov_deg,
+    char *out_buf,
+    size_t out_cap);
+
+uint8_t pano_wb_eval_imu_track_frame_3axis(
+    const PanoWorkbench *wb,
+    uint32_t frame_index,
+    float yaw_smoothness,
+    float pitch_smoothness,
+    float roll_smoothness,
+    uint8_t follow_pitch,
+    uint8_t follow_roll,
+    uint8_t reverse,
+    float *out_yaw_deg,
+    float *out_pitch_deg,
+    float *out_roll_deg);
+uint8_t pano_wb_eval_imu_track_subframe_3axis(
+    const PanoWorkbench *wb,
+    double frame_pos,
+    float yaw_smoothness,
+    float pitch_smoothness,
+    float roll_smoothness,
+    uint8_t follow_pitch,
+    uint8_t follow_roll,
+    uint8_t reverse,
+    float *out_yaw_deg,
+    float *out_pitch_deg,
+    float *out_roll_deg);
+uint32_t pano_wb_bake_imu_keyframes_3axis(
+    const PanoWorkbench *wb,
+    float yaw_smoothness,
+    float pitch_smoothness,
+    float roll_smoothness,
+    uint8_t follow_pitch,
+    uint8_t follow_roll,
+    uint8_t reverse,
+    float offset_yaw_deg,
+    float offset_pitch_deg,
+    float offset_roll_deg,
+    float fov_deg,
+    float max_error_deg,
+    uint32_t max_count,
+    PanoImuKeyframeC *out_kfs);
+int32_t pano_wb_format_imu_keyframes_3axis(
+    const PanoWorkbench *wb,
+    float yaw_smoothness,
+    float pitch_smoothness,
+    float roll_smoothness,
+    uint8_t follow_pitch,
+    uint8_t follow_roll,
+    uint8_t reverse,
+    float offset_yaw_deg,
+    float offset_pitch_deg,
+    float offset_roll_deg,
     float fov_deg,
     char *out_buf,
     size_t out_cap);

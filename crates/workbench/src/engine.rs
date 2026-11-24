@@ -33,7 +33,7 @@ use crate::export_task::{
 };
 use crate::extractor::{DecodedFramePair, DualEyeDecoder, VideoFrameExtractor, probe_color_info};
 use crate::imu_track::{
-    ImuHeadingTrack, ImuKeyframePoint, SmoothedImuTrack, TrackSourceKind,
+    ImuHeadingTrack, ImuKeyframePoint, ImuSmoothConfig, SmoothedImuTrack, TrackSourceKind,
     front_lens_angles_from_global, primary_imu_frames,
 };
 use crate::preview::{PreviewEngine, PreviewMode, PreviewRenderOptions};
@@ -111,10 +111,11 @@ pub struct ClipProbeResult {
     pub thumb_rgba: Vec<u8>,
 }
 
-/// 共享最新视频帧槽位。
+/// 共享最新视频帧槽位（`published_ns` 与像素/帧号同锁原子读写，杜绝跨锁年龄撕裂引发的亚帧跳变）。
 pub struct FrameBufferSlot {
     pub generation: u64,
     pub frame_index: u32,
+    pub published_ns: u64,
     pub width: u32,
     pub height: u32,
     pub source_kind: FrameSourceKind,
@@ -313,7 +314,7 @@ struct ImuTrackCache {
     active_path: Option<PathBuf>,
     active_metadata: Option<Arc<VideoMetadata>>,
     raw: Option<ImuHeadingTrack>,
-    smoothness_bits: u32,
+    smooth_bits: [u32; 3],
     smoothed: Option<SmoothedImuTrack>,
     /// 已完成的视觉-IMU 速度分析结果按路径缓存，切回素材瞬时生效不重复解码。
     analyzed_cache: HashMap<PathBuf, (ImuHeadingTrack, u8)>,
@@ -338,7 +339,7 @@ impl ImuTrackCache {
         self.active_path = path.clone();
         self.active_metadata = metadata;
         self.smoothed = None;
-        self.smoothness_bits = 0;
+        self.smooth_bits = [0; 3];
 
         if let Some(p) = &path {
             if let Some((cached_track, cached_status)) = self.analyzed_cache.get(p).cloned() {
@@ -367,7 +368,7 @@ impl ImuTrackCache {
         if self.active_path.as_deref() == Some(path) {
             self.raw = Some(track);
             self.smoothed = None;
-            self.smoothness_bits = 0;
+            self.smooth_bits = [0; 3];
             self.analysis_state.status = status;
             self.analysis_state.progress = 1.0;
             self.analysis_state.track_revision = self.analysis_state.track_revision.wrapping_add(1);
@@ -375,18 +376,51 @@ impl ImuTrackCache {
         }
     }
 
+    fn with_smoothed_axes<R>(
+        &mut self,
+        cfg: ImuSmoothConfig,
+        f: impl FnOnce(&SmoothedImuTrack) -> R,
+    ) -> Option<R> {
+        let raw = self.raw.as_ref()?;
+        let bits = cfg.to_bits_key();
+        if self.smoothed.is_none() || self.smooth_bits != bits {
+            self.smoothed = Some(raw.smoothed_axes(cfg));
+            self.smooth_bits = bits;
+        }
+        self.smoothed.as_ref().map(f)
+    }
+
     fn with_smoothed<R>(
         &mut self,
         smoothness: f32,
         f: impl FnOnce(&SmoothedImuTrack) -> R,
     ) -> Option<R> {
+        self.with_smoothed_axes(ImuSmoothConfig::uniform(smoothness), f)
+    }
+
+    /// 仅依赖偏航平滑度读取预览曲线：若当前三轴缓存的 `yaw_smoothness` 已匹配则直接复用，
+    /// 避免在 `Pitch`/`Roll` 独立平滑与 `Yaw` 不同时反复击穿三轴平滑缓存。
+    fn with_yaw_curve<R>(
+        &mut self,
+        yaw_smoothness: f32,
+        f: impl FnOnce(&SmoothedImuTrack) -> R,
+    ) -> Option<R> {
         let raw = self.raw.as_ref()?;
-        let clamped = smoothness.clamp(0.0, 100.0);
-        let bits = clamped.to_bits();
-        if self.smoothed.is_none() || self.smoothness_bits != bits {
-            self.smoothed = Some(raw.smoothed(clamped));
-            self.smoothness_bits = bits;
+        let y_clamped = yaw_smoothness.clamp(0.0, 100.0);
+        let y_bits = y_clamped.to_bits();
+        if let Some(ref sm) = self.smoothed {
+            if self.smooth_bits[0] == y_bits {
+                return Some(f(sm));
+            }
         }
+        let cfg = ImuSmoothConfig {
+            yaw_smoothness: y_clamped,
+            pitch_smoothness: f32::from_bits(self.smooth_bits[1]).clamp(0.0, 100.0),
+            roll_smoothness: f32::from_bits(self.smooth_bits[2]).clamp(0.0, 100.0),
+        };
+        let bits = cfg.to_bits_key();
+        self.smoothed = Some(raw.smoothed_axes(cfg));
+        self.smooth_bits = bits;
         self.smoothed.as_ref().map(f)
     }
 }
@@ -489,6 +523,7 @@ impl WorkbenchEngine {
         let frame_slot = Arc::new(Mutex::new(FrameBufferSlot {
             generation: 0,
             frame_index: 0,
+            published_ns: 0,
             width: 0,
             height: 0,
             source_kind: FrameSourceKind::Equirectangular,
@@ -801,6 +836,23 @@ impl WorkbenchEngine {
             .is_some()
     }
 
+    /// 按真实整数帧号与独立三轴平滑度采样 `(yaw_deg, pitch_deg, roll_deg)`。
+    pub fn eval_imu_track_3axis_at_frame(
+        &self,
+        frame_index: u32,
+        smooth_cfg: ImuSmoothConfig,
+        follow_pitch: bool,
+        follow_roll: bool,
+        reverse: bool,
+    ) -> Option<(f32, f32, f32)> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed_axes(smooth_cfg, |t| {
+                t.sample_3axis_at_frame(frame_index, follow_pitch, follow_roll, reverse)
+            })
+    }
+
     /// 按**真实整数帧号 `frame_index`** 采样平滑后的移动速度方向 `(yaw_deg, pitch_deg)`，
     /// 与 `preview.rs` 和 `pano-export` 1:1 帧锁对齐。
     pub fn eval_imu_track_at_frame(
@@ -815,6 +867,23 @@ impl WorkbenchEngine {
             .unwrap_or_else(|e| e.into_inner())
             .with_smoothed(smoothness, |t| {
                 t.sample_at_frame(frame_index, follow_pitch, reverse)
+            })
+    }
+
+    /// 按连续浮点帧坐标与独立三轴平滑度采样 `(yaw_deg, pitch_deg, roll_deg)`。
+    pub fn eval_imu_track_3axis_at_subframe(
+        &self,
+        frame_pos: f64,
+        smooth_cfg: ImuSmoothConfig,
+        follow_pitch: bool,
+        follow_roll: bool,
+        reverse: bool,
+    ) -> Option<(f32, f32, f32)> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed_axes(smooth_cfg, |t| {
+                t.sample_3axis_at_subframe(frame_pos, follow_pitch, follow_roll, reverse)
             })
     }
 
@@ -851,6 +920,23 @@ impl WorkbenchEngine {
             })
     }
 
+    /// 生成供时间轴 GPU 曲线展示的 IMU 移动航向轨迹样点（使用偏航平滑度）。
+    pub fn imu_track_curve_axes(
+        &self,
+        smooth_cfg: ImuSmoothConfig,
+        offset_yaw: f32,
+        reverse: bool,
+        sample_count: usize,
+    ) -> Vec<f32> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed_axes(smooth_cfg, |t| {
+                t.preview_curve(sample_count, offset_yaw, reverse)
+            })
+            .unwrap_or_default()
+    }
+
     /// 生成供时间轴 GPU 曲线展示的 IMU 移动航向轨迹样点。
     pub fn imu_track_curve(
         &self,
@@ -862,8 +948,42 @@ impl WorkbenchEngine {
         self.imu_track
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .with_smoothed(smoothness, |t| {
+            .with_yaw_curve(smoothness, |t| {
                 t.preview_curve(sample_count, offset_yaw, reverse)
+            })
+            .unwrap_or_default()
+    }
+
+    /// 按独立三轴平滑度将移动航向轨迹化简为可编辑关键帧集合。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake_imu_keyframes_3axis(
+        &self,
+        smooth_cfg: ImuSmoothConfig,
+        follow_pitch: bool,
+        follow_roll: bool,
+        reverse: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        offset_roll: f32,
+        fov: f32,
+        max_error_deg: f32,
+        max_count: usize,
+    ) -> Vec<ImuKeyframePoint> {
+        self.imu_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_smoothed_axes(smooth_cfg, |t| {
+                t.simplify_keyframes_3axis(
+                    follow_pitch,
+                    follow_roll,
+                    reverse,
+                    offset_yaw,
+                    offset_pitch,
+                    offset_roll,
+                    fov,
+                    max_error_deg,
+                    max_count,
+                )
             })
             .unwrap_or_default()
     }
@@ -882,19 +1002,45 @@ impl WorkbenchEngine {
         max_error_deg: f32,
         max_count: usize,
     ) -> Vec<ImuKeyframePoint> {
+        self.bake_imu_keyframes_3axis(
+            ImuSmoothConfig::uniform(smoothness),
+            follow_pitch,
+            false,
+            reverse,
+            offset_yaw,
+            offset_pitch,
+            roll,
+            fov,
+            max_error_deg,
+            max_count,
+        )
+    }
+
+    /// 按独立三轴平滑度生成供 `pano-export --reframe-keyframes` 使用的高精度线性关键帧串。
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_imu_export_keyframes_3axis(
+        &self,
+        smooth_cfg: ImuSmoothConfig,
+        follow_pitch: bool,
+        follow_roll: bool,
+        reverse: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        offset_roll: f32,
+        fov: f32,
+    ) -> String {
         self.imu_track
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .with_smoothed(smoothness, |t| {
-                t.simplify_keyframes(
+            .with_smoothed_axes(smooth_cfg, |t| {
+                t.format_export_keyframes_3axis(
                     follow_pitch,
+                    follow_roll,
                     reverse,
                     offset_yaw,
                     offset_pitch,
-                    roll,
+                    offset_roll,
                     fov,
-                    max_error_deg,
-                    max_count,
                 )
             })
             .unwrap_or_default()
@@ -912,20 +1058,16 @@ impl WorkbenchEngine {
         roll: f32,
         fov: f32,
     ) -> String {
-        self.imu_track
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .with_smoothed(smoothness, |t| {
-                t.format_export_keyframes(
-                    follow_pitch,
-                    reverse,
-                    offset_yaw,
-                    offset_pitch,
-                    roll,
-                    fov,
-                )
-            })
-            .unwrap_or_default()
+        self.format_imu_export_keyframes_3axis(
+            ImuSmoothConfig::uniform(smoothness),
+            follow_pitch,
+            false,
+            reverse,
+            offset_yaw,
+            offset_pitch,
+            roll,
+            fov,
+        )
     }
 
     /// 启动后台双向 360° 球面任意主体跟踪（自动中断上一轮未完成跟踪）。
@@ -1325,12 +1467,12 @@ impl WorkbenchEngine {
             .clone()
     }
 
-    /// 若存在更新的帧代次，拷贝 RGBA8 像素并原子返回 `(代次号, 宽, 高, 帧语义, 真实帧号)`。
-    pub fn copy_frame_if_newer(
+    /// 若存在更新的帧代次，拷贝 RGBA8 像素并在同一把锁内原子返回 `(代次号, 宽, 高, 帧语义, 真实帧号, 帧发布年龄秒数)`。
+    pub fn copy_frame_if_newer_timed(
         &self,
         last_generation: u64,
         dst: &mut [u8],
-    ) -> Option<(u64, u32, u32, u32, u32)> {
+    ) -> Option<(u64, u32, u32, u32, u32, f32)> {
         let current_gen = self.frame_gen.load(Ordering::Acquire);
         if current_gen == 0 || current_gen == last_generation {
             return None;
@@ -1343,13 +1485,30 @@ impl WorkbenchEngine {
             return None;
         }
         dst[..guard.rgba.len()].copy_from_slice(&guard.rgba);
+        let now_ns = self.epoch.elapsed().as_nanos() as u64;
+        let age_secs = if guard.published_ns > 0 {
+            (now_ns.saturating_sub(guard.published_ns) as f64 * 1e-9) as f32
+        } else {
+            0.0
+        };
         Some((
             guard.generation,
             guard.width,
             guard.height,
             guard.source_kind as u32,
             guard.frame_index,
+            age_secs,
         ))
+    }
+
+    /// 若存在更新的帧代次，拷贝 RGBA8 像素并原子返回 `(代次号, 宽, 高, 帧语义, 真实帧号)`。
+    pub fn copy_frame_if_newer(
+        &self,
+        last_generation: u64,
+        dst: &mut [u8],
+    ) -> Option<(u64, u32, u32, u32, u32)> {
+        self.copy_frame_if_newer_timed(last_generation, dst)
+            .map(|(g, w, h, k, idx, _)| (g, w, h, k, idx))
     }
 
     /// 启动真实生产导出任务。
@@ -1883,21 +2042,22 @@ fn publish_frame(
     is_loading: bool,
 ) {
     let hist = compute_histogram(rgba);
-    let now_ns = epoch.elapsed().as_nanos() as u64;
-    let next_gen = gen_atomic.fetch_add(1, Ordering::AcqRel) + 1;
-    {
+    let now_ns = (epoch.elapsed().as_nanos() as u64).max(1);
+    let next_gen = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        guard.generation = next_gen;
+        let g = gen_atomic.fetch_add(1, Ordering::AcqRel) + 1;
+        guard.generation = g;
         guard.frame_index = video_frame_index;
+        guard.published_ns = now_ns;
         guard.width = width;
         guard.height = height;
         guard.source_kind = source_kind;
         std::mem::swap(&mut guard.rgba, rgba);
-    }
-    published_ns.store(now_ns.max(1), Ordering::Release);
-    *histogram.lock().unwrap_or_else(|e| e.into_inner()) = hist;
+        g
+    };
     {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        published_ns.store(now_ns, Ordering::Release);
         st.frame_generation = next_gen;
         st.frame_width = width;
         st.frame_height = height;
@@ -1905,6 +2065,7 @@ fn publish_frame(
         st.frame_index = playhead_frame_index;
         st.is_loading = is_loading;
     }
+    *histogram.lock().unwrap_or_else(|e| e.into_inner()) = hist;
     notify.fire();
 }
 
@@ -2009,6 +2170,7 @@ fn run_worker_loop(
                         let mut slot = frame_slot.lock().unwrap_or_else(|e| e.into_inner());
                         slot.generation = 0;
                         slot.frame_index = 0;
+                        slot.published_ns = 0;
                         slot.width = 0;
                         slot.height = 0;
                         slot.rgba.clear();
@@ -2609,7 +2771,10 @@ mod tests {
                     &mut buf,
                 );
                 assert_eq!((w, h), (2560, 1280));
-                let non_black = buf.chunks_exact(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count();
+                let non_black = buf
+                    .chunks_exact(4)
+                    .filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8)
+                    .count();
                 assert!(
                     non_black > (2560 * 1280) / 2,
                     "stitch_mode={mode_id} rendered mostly black ({non_black})"
@@ -2639,7 +2804,10 @@ mod tests {
                     &mut buf,
                 );
                 assert_eq!((w, h), (2560, 1280));
-                let non_black = buf.chunks_exact(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count();
+                let non_black = buf
+                    .chunks_exact(4)
+                    .filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8)
+                    .count();
                 assert!(
                     non_black > (2560 * 1280) / 4,
                     "preview mode {pmode:?} rendered mostly black ({non_black})"

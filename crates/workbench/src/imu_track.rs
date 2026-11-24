@@ -10,6 +10,8 @@
 //! - 初始瞬时提供基于 DJI EIS 世界系的机身航向轨迹，并在后台由 `velocity_track` 的
 //!   EIS 消旋 360° 球面 FOE 视觉速度估计无缝升级为真实 3D 平移速度方向。
 
+use std::sync::Arc;
+
 use pano_assembly::{
     Oq101GeometrySources, make_oq101_geometry_sources, precompute_oq101_global_rotations,
 };
@@ -34,6 +36,65 @@ pub enum TrackSourceKind {
     VisualImuRigid = 1,
     /// 视觉 3D FOE 速度方向主导（自拍杆自由旋转手持，与手腕转动解耦）。
     VisualFoe = 2,
+}
+
+/// 三轴独立平滑度参数（每轴 `0.0..=100.0`）。
+///
+/// 典型场景：
+/// - 稳像漫步：`yaw = 60, pitch = 80, roll = 85`；
+/// - 骑行过弯：`yaw = 10`（车头转向实时入弯跟随）、`pitch = 85`（滤除颠簸并跟随坡度）、`roll = 85`（柔顺压弯或水平锁定）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImuSmoothConfig {
+    /// 水平偏航平滑度 `0..=100`（`0` = 零滞后实时跟随）。
+    pub yaw_smoothness: f32,
+    /// 垂直俯仰平滑度 `0..=100`。
+    pub pitch_smoothness: f32,
+    /// 横滚/压弯平滑度 `0..=100`。
+    pub roll_smoothness: f32,
+}
+
+impl Default for ImuSmoothConfig {
+    fn default() -> Self {
+        Self {
+            yaw_smoothness: 60.0,
+            pitch_smoothness: 80.0,
+            roll_smoothness: 85.0,
+        }
+    }
+}
+
+impl ImuSmoothConfig {
+    /// 三轴使用相同平滑度构造。
+    #[must_use]
+    pub fn uniform(smoothness: f32) -> Self {
+        let s = smoothness.clamp(0.0, 100.0);
+        Self {
+            yaw_smoothness: s,
+            pitch_smoothness: s,
+            roll_smoothness: s,
+        }
+    }
+
+    /// 夹紧到合法区间 `[0, 100]`。
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            yaw_smoothness: self.yaw_smoothness.clamp(0.0, 100.0),
+            pitch_smoothness: self.pitch_smoothness.clamp(0.0, 100.0),
+            roll_smoothness: self.roll_smoothness.clamp(0.0, 100.0),
+        }
+    }
+
+    /// 用于缓存比较的精确位签名。
+    #[must_use]
+    pub fn to_bits_key(self) -> [u32; 3] {
+        let c = self.clamped();
+        [
+            c.yaw_smoothness.to_bits(),
+            c.pitch_smoothness.to_bits(),
+            c.roll_smoothness.to_bits(),
+        ]
+    }
 }
 
 /// 取主元数据轨道的连续 IMU 帧切片，防止双 `djmd` 轨道同时含姿态时被拼接为 2× 长度。
@@ -118,21 +179,213 @@ pub fn movement_heading_from_global(rot: &GlobalRotation3) -> (f32, f32, bool) {
     (yaw_deg, pitch_deg, yaw_reliable)
 }
 
-/// 原始未平滑的逐帧移动方向轨迹（偏航已做跨 `±180°` 连续展开，下标与视频帧号 1:1 对齐）。
+/// 逐帧 `SO(3)` 机身→稳定世界正交旋转与首帧水平标定正交基 `(u_right, u_down, u_fwd)`。
+///
+/// 物理作用：
+/// 1. 无论相机斜装（如车把 45° 隐形自拍杆）、平放（码表架镜头朝天地，90° 极点奇异）还是侧装，
+///    都在 `SO(3)` 中直接提取水平对齐的真实车体前进轴 `u_fwd` 与右横轴 `u_right`，
+///    彻底消除斜装相机在骑行摇车/压弯横滚（Roll）时向偏航（Yaw）耦合出的 `arctan(sin φ · tan α)` 假抽动；
+/// 2. 当后台视觉 FOE 标定出真实安装偏角 `δ_mount` 后，绕 `u_down` 精确旋转 `(u_right, u_fwd)`，
+///    使车体三轴 `(Yaw, Pitch, Roll)` 全部严格对齐真实行进车头坐标系。
+#[derive(Debug, Clone)]
+struct ChassisGeometry {
+    /// 逐帧行主序 `3×3` 矩阵 `A(t) = (M_global(t) · B)ᵀ`，把柱面体坐标映射为稳定世界坐标。
+    body_to_world: Vec<[f32; 9]>,
+    u_right: [f32; 3],
+    u_fwd: [f32; 3],
+}
+
+#[inline]
+fn dot3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3_f32(v: [f32; 3]) -> Option<[f32; 3]> {
+    let n = dot3_f32(v, v).sqrt();
+    if !n.is_finite() || n <= 1e-7 {
+        None
+    } else {
+        Some([v[0] / n, v[1] / n, v[2] / n])
+    }
+}
+
+#[inline]
+fn mat3_vec_f32(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+#[inline]
+fn mat3_t_vec_f32(m: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * v[0] + m[3] * v[1] + m[6] * v[2],
+        m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
+        m[2] * v[0] + m[5] * v[1] + m[8] * v[2],
+    ]
+}
+
+/// 将 `GlobalRotation3` 转为柱面体坐标系 → 稳定世界相机系（`+X` 右、`+Y` 下、`+Z` 前）的正交矩阵 `A = (M · B)ᵀ`。
+#[inline]
+fn global_rot_to_body_world(rot: &GlobalRotation3) -> [f32; 9] {
+    let m = rot.values;
+    [m[1], m[4], m[7], m[2], m[5], m[8], -m[0], -m[3], -m[6]]
+}
+
+impl ChassisGeometry {
+    fn from_global_rotations(rotations: &[GlobalRotation3]) -> Option<Self> {
+        if rotations.len() < 2 {
+            return None;
+        }
+        let body_to_world: Vec<[f32; 9]> = rotations.iter().map(global_rot_to_body_world).collect();
+        let a0 = &body_to_world[0];
+
+        // 优先以前置主镜头 Master 光轴 `(0, 0, -1)`（与打开素材默认视角一致，避免开启跟随瞬间 180° 翻转）；
+        // 若相机平放安装（如公路车码表架前伸杆，镜头朝天顶/地面导致水平投影 `< 0.45`），
+        // 自动切换至水平投影最强的机身纵轴，彻底规避天顶万向节死锁。
+        let master_w = mat3_vec_f32(a0, [0.0, 0.0, -1.0]);
+        let master_h = master_w[0].hypot(master_w[2]);
+        let ref_w = if master_h >= 0.45 {
+            master_w
+        } else {
+            let c1 = mat3_vec_f32(a0, [1.0, 0.0, 0.0]);
+            let c2 = mat3_vec_f32(a0, [0.0, 1.0, 0.0]);
+            if c1[0].hypot(c1[2]) >= c2[0].hypot(c2[2]) {
+                c1
+            } else {
+                c2
+            }
+        };
+
+        let f_w0 = normalize3_f32([ref_w[0], 0.0, ref_w[2]]).unwrap_or([0.0, 0.0, 1.0]);
+        let d_w0 = [0.0_f32, 1.0, 0.0];
+        let r_w0 = normalize3_f32(cross3_f32(d_w0, f_w0)).unwrap_or([1.0, 0.0, 0.0]);
+
+        let u_fwd = normalize3_f32(mat3_t_vec_f32(a0, f_w0))?;
+        let u_right = normalize3_f32(mat3_t_vec_f32(a0, r_w0))?;
+
+        Some(Self {
+            body_to_world,
+            u_right,
+            u_fwd,
+        })
+    }
+
+    /// 以绕车体下向轴 `u_down` 旋转 `delta_deg` 后的前进/右向基提取全序列展开 `(yaw, pitch, roll)`。
+    fn eval_unwrapped_3axis(&self, delta_deg: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let n = self.body_to_world.len();
+        let (sd, cd) = delta_deg.to_radians().sin_cos();
+        let u_fwd = [
+            cd * self.u_fwd[0] + sd * self.u_right[0],
+            cd * self.u_fwd[1] + sd * self.u_right[1],
+            cd * self.u_fwd[2] + sd * self.u_right[2],
+        ];
+        let u_right = [
+            -sd * self.u_fwd[0] + cd * self.u_right[0],
+            -sd * self.u_fwd[1] + cd * self.u_right[1],
+            -sd * self.u_fwd[2] + cd * self.u_right[2],
+        ];
+
+        let mut raw_samples = Vec::with_capacity(n);
+        for a in &self.body_to_world {
+            let f = mat3_vec_f32(a, u_fwd);
+            let r = mat3_vec_f32(a, u_right);
+            let horiz = f[0].hypot(f[2]);
+            let reliable = horiz > 1e-3;
+            let yaw = if horiz > 1e-5 {
+                f[0].atan2(f[2]).to_degrees()
+            } else {
+                0.0
+            };
+            let pitch = (-f[1]).clamp(-1.0, 1.0).asin().to_degrees();
+            let roll = if reliable {
+                let r0 = [f[2] / horiz, 0.0, -f[0] / horiz];
+                let d0 = cross3_f32(f, r0);
+                let sin_phi = dot3_f32(r, d0);
+                let cos_phi = dot3_f32(r, r0);
+                sin_phi.atan2(cos_phi).to_degrees()
+            } else {
+                0.0
+            };
+            raw_samples.push((yaw, pitch, roll, reliable));
+        }
+        unwrap_3axis_samples(&raw_samples)
+    }
+}
+
+fn unwrap_3axis_samples(samples: &[(f32, f32, f32, bool)]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n = samples.len();
+    let mut yaw_out = Vec::with_capacity(n);
+    let mut pitch_out = Vec::with_capacity(n);
+    let mut roll_out = Vec::with_capacity(n);
+
+    let first_yaw = samples
+        .iter()
+        .find(|s| s.3 && s.0.is_finite())
+        .map_or(0.0, |s| wrap_angle_180(s.0));
+    let first_roll = samples
+        .iter()
+        .find(|s| s.3 && s.2.is_finite())
+        .map_or(0.0, |s| wrap_angle_180(s.2));
+
+    let mut last_yaw = first_yaw;
+    let mut acc_yaw = first_yaw;
+    let mut last_roll = first_roll;
+    let mut acc_roll = first_roll;
+
+    for &(yaw, pitch, roll, reliable) in samples {
+        if reliable && yaw.is_finite() {
+            let wy = wrap_angle_180(yaw);
+            acc_yaw += shortest_delta_deg(last_yaw, wy);
+            last_yaw = wy;
+        }
+        if reliable && roll.is_finite() {
+            let wr = wrap_angle_180(roll);
+            acc_roll += shortest_delta_deg(last_roll, wr);
+            last_roll = wr;
+        }
+        yaw_out.push(acc_yaw);
+        pitch_out.push(if pitch.is_finite() {
+            pitch.clamp(-90.0, 90.0)
+        } else {
+            0.0
+        });
+        roll_out.push(acc_roll);
+    }
+
+    (yaw_out, pitch_out, roll_out)
+}
+
+/// 原始未平滑的逐帧三轴移动方向轨迹（偏航与横滚已做跨 `±180°` 连续展开，下标与视频帧号 1:1 对齐）。
 #[derive(Debug, Clone)]
 pub struct ImuHeadingTrack {
     raw_yaw_unwrapped: Vec<f32>,
     raw_pitch_deg: Vec<f32>,
+    raw_roll_unwrapped: Vec<f32>,
+    chassis: Option<Arc<ChassisGeometry>>,
     fps: f32,
     total_frames: u32,
     source: TrackSourceKind,
 }
 
-/// 经零相位滤波后的移动方向轨迹。
+/// 经三轴独立零相位滤波后的移动方向轨迹。
 #[derive(Debug, Clone)]
 pub struct SmoothedImuTrack {
     yaw_unwrapped: Vec<f32>,
     pitch_deg: Vec<f32>,
+    roll_unwrapped: Vec<f32>,
     total_frames: u32,
     source: TrackSourceKind,
 }
@@ -156,38 +409,50 @@ impl ImuHeadingTrack {
         total_frames: u32,
         fps: f32,
     ) -> Option<Self> {
+        let samples_3: Vec<(f32, f32, f32, bool)> =
+            samples.iter().map(|&(y, p, ok)| (y, p, 0.0, ok)).collect();
+        Self::from_raw_3axis(&samples_3, total_frames, fps)
+    }
+
+    /// 直接从原始 `(yaw, pitch, roll, reliable)` 四元组序列构建三轴轨迹。
+    #[must_use]
+    pub fn from_raw_3axis(
+        samples: &[(f32, f32, f32, bool)],
+        total_frames: u32,
+        fps: f32,
+    ) -> Option<Self> {
         if samples.len() < 2 {
             return None;
         }
-        let mut raw_yaw_unwrapped = Vec::with_capacity(samples.len());
-        let mut raw_pitch_deg = Vec::with_capacity(samples.len());
-
-        let first_valid_yaw = samples
-            .iter()
-            .find(|s| s.2 && s.0.is_finite())
-            .map_or(0.0, |s| wrap_angle_180(s.0));
-        let mut last_raw_yaw = first_valid_yaw;
-        let mut acc_yaw = first_valid_yaw;
-
-        for &(yaw, pitch, reliable) in samples {
-            if reliable && yaw.is_finite() {
-                let wrapped = wrap_angle_180(yaw);
-                acc_yaw += shortest_delta_deg(last_raw_yaw, wrapped);
-                last_raw_yaw = wrapped;
-            }
-            raw_yaw_unwrapped.push(acc_yaw);
-            raw_pitch_deg.push(if pitch.is_finite() {
-                pitch.clamp(-90.0, 90.0)
-            } else {
-                0.0
-            });
-        }
-
+        let (raw_yaw_unwrapped, raw_pitch_deg, raw_roll_unwrapped) = unwrap_3axis_samples(samples);
         Some(Self {
             raw_yaw_unwrapped,
             raw_pitch_deg,
+            raw_roll_unwrapped,
+            chassis: None,
             fps: fps.clamp(1.0, 240.0),
             total_frames: total_frames.max(samples.len() as u32).max(2),
+            source: TrackSourceKind::ImuAttitude,
+        })
+    }
+
+    /// 从 `GlobalRotation3` 序列构造完整 `SO(3)` 水平标定车体三轴轨迹。
+    #[must_use]
+    pub fn from_global_rotations(
+        rotations: &[GlobalRotation3],
+        total_frames: u32,
+        fps: f32,
+    ) -> Option<Self> {
+        let chassis = ChassisGeometry::from_global_rotations(rotations)?;
+        let (raw_yaw_unwrapped, raw_pitch_deg, raw_roll_unwrapped) =
+            chassis.eval_unwrapped_3axis(0.0);
+        Some(Self {
+            raw_yaw_unwrapped,
+            raw_pitch_deg,
+            raw_roll_unwrapped,
+            chassis: Some(Arc::new(chassis)),
+            fps: fps.clamp(1.0, 240.0),
+            total_frames: total_frames.max(rotations.len() as u32).max(2),
             source: TrackSourceKind::ImuAttitude,
         })
     }
@@ -205,13 +470,84 @@ impl ImuHeadingTrack {
         Self {
             raw_yaw_unwrapped: raw_yaw_unwrapped[..len].to_vec(),
             raw_pitch_deg: raw_pitch_deg[..len].to_vec(),
+            raw_roll_unwrapped: vec![0.0; len],
+            chassis: None,
             fps: fps.clamp(1.0, 240.0),
             total_frames: total_frames.max(len as u32).max(2),
             source,
         }
     }
 
-    /// 从真实 DJI `VideoMetadata` 提取逐帧 IMU 机身航向轨迹（作为初始瞬时轨与无平移回退轨）。
+    /// 从已展开的连续偏航、俯仰与横滚三轴序列构造。
+    #[must_use]
+    pub fn from_unwrapped_3axis(
+        raw_yaw_unwrapped: Vec<f32>,
+        raw_pitch_deg: Vec<f32>,
+        raw_roll_unwrapped: Vec<f32>,
+        total_frames: u32,
+        fps: f32,
+        source: TrackSourceKind,
+    ) -> Self {
+        let len = raw_yaw_unwrapped
+            .len()
+            .min(raw_pitch_deg.len())
+            .min(raw_roll_unwrapped.len());
+        Self {
+            raw_yaw_unwrapped: raw_yaw_unwrapped[..len].to_vec(),
+            raw_pitch_deg: raw_pitch_deg[..len].to_vec(),
+            raw_roll_unwrapped: raw_roll_unwrapped[..len].to_vec(),
+            chassis: None,
+            fps: fps.clamp(1.0, 240.0),
+            total_frames: total_frames.max(len as u32).max(2),
+            source,
+        }
+    }
+
+    /// 应用刚性安装水平偏角标定 `delta_deg`（度）：
+    /// - 若具备 `SO(3)` 车体旋转链，直接在 3D 车体坐标系内绕下向轴旋转 `(u_right, u_fwd)`，
+    ///   同时得到零噪声车头 `Yaw`、真实坡度 `Pitch` 与真实压弯倾角 `Roll`；
+    /// - 若由纯角度测试数据构造，则平移 `raw_yaw_unwrapped` 并采用传入的融合俯仰。
+    #[must_use]
+    pub fn with_mount_yaw_offset(
+        &self,
+        delta_deg: f32,
+        fallback_pitch: Option<&[f32]>,
+        source: TrackSourceKind,
+    ) -> Self {
+        if let Some(chassis) = &self.chassis {
+            let (yaw, pitch, roll) = chassis.eval_unwrapped_3axis(delta_deg);
+            return Self {
+                raw_yaw_unwrapped: yaw,
+                raw_pitch_deg: pitch,
+                raw_roll_unwrapped: roll,
+                chassis: Some(Arc::clone(chassis)),
+                fps: self.fps,
+                total_frames: self.total_frames,
+                source,
+            };
+        }
+        let n = self.raw_yaw_unwrapped.len();
+        let yaw: Vec<f32> = self
+            .raw_yaw_unwrapped
+            .iter()
+            .map(|&y| y + delta_deg)
+            .collect();
+        let pitch = match fallback_pitch {
+            Some(fp) if fp.len() >= n => fp[..n].to_vec(),
+            _ => self.raw_pitch_deg.clone(),
+        };
+        Self {
+            raw_yaw_unwrapped: yaw,
+            raw_pitch_deg: pitch,
+            raw_roll_unwrapped: self.raw_roll_unwrapped.clone(),
+            chassis: None,
+            fps: self.fps,
+            total_frames: self.total_frames,
+            source,
+        }
+    }
+
+    /// 从真实 DJI `VideoMetadata` 提取逐帧 IMU 车体三轴航向轨迹（作为初始瞬时轨与无平移回退轨）。
     ///
     /// 优先走与 `pano-export` / `preview.rs` 完全一致的 OQ101/OQ102 EIS 全局旋转链；
     /// 对双 `djmd` 轨自动按主轨去重，避免帧号错位与 2× 漂移。
@@ -235,9 +571,7 @@ impl ImuHeadingTrack {
             if let Ok(rotations) =
                 precompute_oq101_global_rotations(metadata, &sources, primary.len(), &identity)
             {
-                let angles: Vec<(f32, f32, bool)> =
-                    rotations.iter().map(movement_heading_from_global).collect();
-                if let Some(track) = Self::from_raw_angles(&angles, total_frames, fps) {
+                if let Some(track) = Self::from_global_rotations(&rotations, total_frames, fps) {
                     return Some(track);
                 }
             }
@@ -267,6 +601,18 @@ impl ImuHeadingTrack {
     #[must_use]
     pub fn raw_pitch_deg(&self) -> &[f32] {
         &self.raw_pitch_deg
+    }
+
+    /// 原始连续展开横滚数组（逐帧，度）。
+    #[must_use]
+    pub fn raw_roll_unwrapped(&self) -> &[f32] {
+        &self.raw_roll_unwrapped
+    }
+
+    /// 是否具备完整 `SO(3)` 车体旋转链。
+    #[must_use]
+    pub fn has_chassis_geometry(&self) -> bool {
+        self.chassis.is_some()
     }
 
     /// 轨迹来源类型。
@@ -299,24 +645,43 @@ impl ImuHeadingTrack {
         self.raw_yaw_unwrapped.is_empty()
     }
 
-    /// 按 `smoothness`（`0..=100`）执行零相位双向低通滤波，滤除脚步/手部高频抖动且无转向滞后。
+    /// 按统一 `smoothness`（`0..=100`）对三轴执行零相位双向低通滤波。
     #[must_use]
     pub fn smoothed(&self, smoothness: f32) -> SmoothedImuTrack {
-        let yaw_unwrapped = smooth_zero_phase(&self.raw_yaw_unwrapped, self.fps, smoothness);
-        let pitch_deg = smooth_zero_phase(&self.raw_pitch_deg, self.fps, smoothness)
+        self.smoothed_axes(ImuSmoothConfig::uniform(smoothness))
+    }
+
+    /// 按三轴独立平滑度配置 `cfg` 分别对 `Yaw`、`Pitch`、`Roll` 执行零相位抗回抽滤波。
+    ///
+    /// - 即使将 `yaw_smoothness` 设为 `0%`（最灵敏实时跟随），内置零相位对称回差吸收器与
+    ///   `0.16s` 微稳像底噪层也会彻底滤除步态回抽、车把高频震颤与单帧传感器毛刺，
+    ///   同时在真实过弯斜坡上保持严格 `0.0 ms` 零相位滞后；
+    /// - 允许骑行过弯等场景将 `yaw_smoothness` 设为低值（`0..20%` 实时紧跟车头入弯），
+    ///   同时对 `pitch_smoothness` 与 `roll_smoothness` 施加强平滑（`80..95%` 滤除颠簸与摇车抖动）。
+    #[must_use]
+    pub fn smoothed_axes(&self, cfg: ImuSmoothConfig) -> SmoothedImuTrack {
+        let c = cfg.clamped();
+        let yaw_unwrapped = smooth_yaw_follow(&self.raw_yaw_unwrapped, self.fps, c.yaw_smoothness);
+        let pitch_deg = smooth_attitude_follow(&self.raw_pitch_deg, self.fps, c.pitch_smoothness)
             .into_iter()
             .map(|p| p.clamp(-90.0, 90.0))
             .collect();
+        let roll_unwrapped =
+            smooth_attitude_follow(&self.raw_roll_unwrapped, self.fps, c.roll_smoothness);
         SmoothedImuTrack {
             yaw_unwrapped,
             pitch_deg,
+            roll_unwrapped,
             total_frames: self.total_frames,
             source: self.source,
         }
     }
 }
 
-/// 连续展开序列上的 C1 Catmull-Rom 三次样条采样（整数帧处严格等于原样点，跨帧角速度连续无折角）。
+/// 连续展开序列上的 Fritsch-Butland 单调保形 C1 三次 Hermite 样条采样：
+/// - 整数帧处严格等于原样点，匀速转向段退化为精确线性恒速；
+/// - 调和平均切线严格满足 Fritsch-Carlson 单调圆条件（`α, β ∈ [0, 2)`），
+///   彻底根除传统 Catmull-Rom 在急减速/出弯处的帧内过冲回弹（0 反向抽动）。
 #[inline]
 fn sample_catmull_rom(arr: &[f32], frame_pos: f64) -> f32 {
     let n = arr.len();
@@ -327,24 +692,44 @@ fn sample_catmull_rom(arr: &[f32], frame_pos: f64) -> f32 {
         return arr[0];
     }
     let f = frame_pos.clamp(0.0, (n - 1) as f64);
-    let i1 = (f.floor() as usize).min(n - 1);
-    let t = (f - i1 as f64) as f32;
-    if t <= 1e-6 || i1 + 1 >= n {
-        return arr[i1];
+    let i0 = (f.floor() as usize).min(n - 1);
+    let t = f - i0 as f64;
+    if t <= 1e-7 || i0 + 1 >= n {
+        return arr[i0];
     }
-    let p0 = f64::from(arr[i1.saturating_sub(1)]);
-    let p1 = f64::from(arr[i1]);
-    let p2 = f64::from(arr[(i1 + 1).min(n - 1)]);
-    let p3 = f64::from(arr[(i1 + 2).min(n - 1)]);
-    let tf = f64::from(t);
-    let t2 = tf * tf;
-    let t3 = t2 * tf;
-    let val = 0.5
-        * ((2.0 * p1)
-            + (-p0 + p2) * tf
-            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-    val as f32
+    let y0 = f64::from(arr[i0]);
+    let y1 = f64::from(arr[i0 + 1]);
+    let d0 = y1 - y0;
+    if d0.abs() <= 1e-9 {
+        return y0 as f32;
+    }
+    let d_prev = if i0 > 0 {
+        y0 - f64::from(arr[i0 - 1])
+    } else {
+        d0
+    };
+    let d_next = if i0 + 2 < n {
+        f64::from(arr[i0 + 2]) - y1
+    } else {
+        d0
+    };
+    let m0 = if d_prev * d0 > 0.0 {
+        (2.0 * d_prev * d0) / (d_prev + d0)
+    } else {
+        0.0
+    };
+    let m1 = if d0 * d_next > 0.0 {
+        (2.0 * d0 * d_next) / (d0 + d_next)
+    } else {
+        0.0
+    };
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    (h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1) as f32
 }
 
 impl SmoothedImuTrack {
@@ -354,21 +739,22 @@ impl SmoothedImuTrack {
         self.source
     }
 
-    /// 按**真实整数帧号 `frame_index`** O(1) 采样基础 `(yaw_deg, pitch_deg)`，
-    /// 与 `preview.rs` 和 `pano-export` 逐帧 1:1 锁定（零归一化时间轴相位漂移）。
+    /// 按**真实整数帧号 `frame_index`** O(1) 采样基础三轴 `(yaw_deg, pitch_deg, roll_deg)`。
     ///
-    /// 关闭 `follow_pitch` 时基线俯仰严格锁定水平 `0.0°`（不再卡在首帧倾斜角）；
-    /// `reverse = true` 时在 3D 方向上翻转 180°（偏航 `+180°`、俯仰取反）。
+    /// - 关闭 `follow_pitch` 时基线俯仰锁定 `0.0°`；
+    /// - 关闭 `follow_roll` 时基线横滚锁定 `0.0°`（地平线水平锁定）；
+    /// - `reverse = true` 时在 `SO(3)` 上严格翻转 180°（`yaw + 180°`、`pitch` 与 `roll` 同步取反）。
     #[must_use]
-    pub fn sample_at_frame(
+    pub fn sample_3axis_at_frame(
         &self,
         frame_index: u32,
         follow_pitch: bool,
+        follow_roll: bool,
         reverse: bool,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, f32) {
         let n = self.yaw_unwrapped.len();
         if n == 0 {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         let idx = (frame_index as usize).min(n - 1);
         let raw_yaw = self.yaw_unwrapped[idx];
@@ -377,10 +763,67 @@ impl SmoothedImuTrack {
         } else {
             0.0
         };
-        if reverse {
-            (wrap_angle_180(raw_yaw + 180.0), -raw_pitch)
+        let raw_roll = if follow_roll {
+            self.roll_unwrapped.get(idx).copied().unwrap_or(0.0)
         } else {
-            (wrap_angle_180(raw_yaw), raw_pitch)
+            0.0
+        };
+        if reverse {
+            (
+                wrap_angle_180(raw_yaw + 180.0),
+                -raw_pitch,
+                wrap_angle_180(-raw_roll),
+            )
+        } else {
+            (wrap_angle_180(raw_yaw), raw_pitch, wrap_angle_180(raw_roll))
+        }
+    }
+
+    /// 按**真实整数帧号 `frame_index`** O(1) 采样基础 `(yaw_deg, pitch_deg)`，
+    /// 与 `preview.rs` 和 `pano-export` 逐帧 1:1 锁定（零归一化时间轴相位漂移）。
+    #[must_use]
+    pub fn sample_at_frame(
+        &self,
+        frame_index: u32,
+        follow_pitch: bool,
+        reverse: bool,
+    ) -> (f32, f32) {
+        let (y, p, _) = self.sample_3axis_at_frame(frame_index, follow_pitch, false, reverse);
+        (y, p)
+    }
+
+    /// 按**连续浮点帧坐标 `frame_pos`** C1 平滑采样三轴 `(yaw_deg, pitch_deg, roll_deg)`。
+    #[must_use]
+    pub fn sample_3axis_at_subframe(
+        &self,
+        frame_pos: f64,
+        follow_pitch: bool,
+        follow_roll: bool,
+        reverse: bool,
+    ) -> (f32, f32, f32) {
+        let n = self.yaw_unwrapped.len();
+        if n == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let raw_yaw = sample_catmull_rom(&self.yaw_unwrapped, frame_pos);
+        let raw_pitch = if follow_pitch {
+            sample_catmull_rom(&self.pitch_deg, frame_pos).clamp(-90.0, 90.0)
+        } else {
+            0.0
+        };
+        let raw_roll = if follow_roll && !self.roll_unwrapped.is_empty() {
+            sample_catmull_rom(&self.roll_unwrapped, frame_pos)
+        } else {
+            0.0
+        };
+        if reverse {
+            (
+                wrap_angle_180(raw_yaw + 180.0),
+                -raw_pitch,
+                wrap_angle_180(-raw_roll),
+            )
+        } else {
+            (wrap_angle_180(raw_yaw), raw_pitch, wrap_angle_180(raw_roll))
         }
     }
 
@@ -393,21 +836,8 @@ impl SmoothedImuTrack {
         follow_pitch: bool,
         reverse: bool,
     ) -> (f32, f32) {
-        let n = self.yaw_unwrapped.len();
-        if n == 0 {
-            return (0.0, 0.0);
-        }
-        let raw_yaw = sample_catmull_rom(&self.yaw_unwrapped, frame_pos);
-        let raw_pitch = if follow_pitch {
-            sample_catmull_rom(&self.pitch_deg, frame_pos).clamp(-90.0, 90.0)
-        } else {
-            0.0
-        };
-        if reverse {
-            (wrap_angle_180(raw_yaw + 180.0), -raw_pitch)
-        } else {
-            (wrap_angle_180(raw_yaw), raw_pitch)
-        }
+        let (y, p, _) = self.sample_3axis_at_subframe(frame_pos, follow_pitch, false, reverse);
+        (y, p)
     }
 
     /// 按归一化时间轴位置 `pos ∈ [0, 1]` 采样（基于 `total_frames` 映射回连续帧坐标并 C1 插值）。
@@ -462,21 +892,22 @@ impl SmoothedImuTrack {
         out
     }
 
-    /// 使用与 `ReframeInterpolation::Smooth` 对齐的余弦误差度量做自适应 Ramer-Douglas-Peucker 化简。
+    /// 自适应三轴线性误差 Ramer-Douglas-Peucker 化简（支持 `Yaw`、`Pitch`、`Roll` 独立平滑后的联合关键帧生成）。
     ///
     /// 保证：
     /// - 关键帧号严格等于原始轨迹真实帧号 `idx`（与 `precompute_oq101_global_rotations[frame]` 1:1 对齐）；
-    /// - 任意相邻两关键帧偏航跨度 `<= 120°`，杜绝 `lerp_angle_deg` 反向绕行；
+    /// - 任意相邻两关键帧偏航与横滚跨度 `<= 120°`，杜绝 `lerp_angle_deg` 反向绕行；
     /// - 关键帧数不超过 `max_keyframes`（超限时自动放宽角误差容忍度）。
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn simplify_keyframes(
+    pub fn simplify_keyframes_3axis(
         &self,
         follow_pitch: bool,
+        follow_roll: bool,
         reverse: bool,
         offset_yaw: f32,
         offset_pitch: f32,
-        roll: f32,
+        offset_roll: f32,
         fov: f32,
         max_error_deg: f32,
         max_keyframes: usize,
@@ -488,23 +919,29 @@ impl SmoothedImuTrack {
         let target_max = max_keyframes.max(2);
         let total_frames = self.total_frames.max(n as u32).max(2);
         let rev_yaw = if reverse { 180.0_f32 } else { 0.0_f32 };
-        let pitch_sign = if reverse { -1.0_f32 } else { 1.0_f32 };
+        let sign = if reverse { -1.0_f32 } else { 1.0_f32 };
 
         let pitches: Vec<f32> = if follow_pitch {
-            self.pitch_deg.iter().map(|&p| p * pitch_sign).collect()
+            self.pitch_deg.iter().map(|&p| p * sign).collect()
+        } else {
+            vec![0.0_f32; n]
+        };
+        let rolls_unwrapped: Vec<f32> = if follow_roll && self.roll_unwrapped.len() == n {
+            self.roll_unwrapped.iter().map(|&r| r * sign).collect()
         } else {
             vec![0.0_f32; n]
         };
 
-        let mut tol = max_error_deg.max(0.1);
+        let mut tol = max_error_deg.max(0.01);
         let mut chosen_indices = Vec::new();
-        for _ in 0..14 {
+        for _ in 0..16 {
             chosen_indices.clear();
             chosen_indices.push(0);
             if n > 1 {
-                rdp_linear_subdivide(
+                rdp_linear_subdivide_3axis(
                     &self.yaw_unwrapped,
                     &pitches,
+                    &rolls_unwrapped,
                     0,
                     n - 1,
                     tol,
@@ -533,7 +970,6 @@ impl SmoothedImuTrack {
 
         let last_video_frame = total_frames.saturating_sub(1);
         let mut points: Vec<ImuKeyframePoint> = Vec::with_capacity(chosen_indices.len());
-        let wrapped_roll = wrap_angle_180(roll);
         let safe_fov = fov.clamp(5.0, 175.0);
 
         for (k, &idx) in chosen_indices.iter().enumerate() {
@@ -561,6 +997,7 @@ impl SmoothedImuTrack {
 
             let yaw = wrap_angle_180(self.yaw_unwrapped[idx] + rev_yaw + offset_yaw);
             let pitch = wrap_angle_180(pitches[idx] + offset_pitch);
+            let roll = wrap_angle_180(rolls_unwrapped[idx] + offset_roll);
             points.push(ImuKeyframePoint {
                 frame,
                 pos: if last_video_frame == 0 {
@@ -570,7 +1007,7 @@ impl SmoothedImuTrack {
                 },
                 yaw_deg: yaw,
                 pitch_deg: pitch,
-                roll_deg: wrapped_roll,
+                roll_deg: roll,
                 fov_deg: safe_fov,
             });
         }
@@ -578,12 +1015,10 @@ impl SmoothedImuTrack {
         points
     }
 
-    /// 序列化为 `pano-export --reframe-keyframes` 规格字符串（`linear;frame:yaw:pitch:roll:fov;...`）。
-    ///
-    /// 采用线性插值 + `0.08°` 紧容差 RDP 折线逼近，彻底消除 `ReframeInterpolation::Smooth`
-    /// 在连续转向中间关键帧处角速度归零再加速造成的周期性“一顿一抽”。
+    /// 兼容双轴签名的关键帧化简（`follow_roll = false`）。
     #[must_use]
-    pub fn format_export_keyframes(
+    #[allow(clippy::too_many_arguments)]
+    pub fn simplify_keyframes(
         &self,
         follow_pitch: bool,
         reverse: bool,
@@ -591,16 +1026,48 @@ impl SmoothedImuTrack {
         offset_pitch: f32,
         roll: f32,
         fov: f32,
-    ) -> String {
-        let pts = self.simplify_keyframes(
+        max_error_deg: f32,
+        max_keyframes: usize,
+    ) -> Vec<ImuKeyframePoint> {
+        self.simplify_keyframes_3axis(
             follow_pitch,
+            false,
             reverse,
             offset_yaw,
             offset_pitch,
             roll,
             fov,
-            0.08,
-            900,
+            max_error_deg,
+            max_keyframes,
+        )
+    }
+
+    /// 序列化三轴轨迹为 `pano-export --reframe-keyframes` 规格字符串（`linear;frame:yaw:pitch:roll:fov;...`）。
+    ///
+    /// 使用 `0.02°` 亚像素级紧容差与高上限（`32_768` 关键帧），确保即使在长骑行片段且 `Yaw 平滑度 = 0%`
+    /// 实时跟随下也不会因关键帧数封顶而退化为稀疏折线引发角速度跳变抽动。
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_export_keyframes_3axis(
+        &self,
+        follow_pitch: bool,
+        follow_roll: bool,
+        reverse: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        offset_roll: f32,
+        fov: f32,
+    ) -> String {
+        let pts = self.simplify_keyframes_3axis(
+            follow_pitch,
+            follow_roll,
+            reverse,
+            offset_yaw,
+            offset_pitch,
+            offset_roll,
+            fov,
+            0.02,
+            32_768,
         );
         if pts.len() < 2 {
             return String::new();
@@ -620,14 +1087,37 @@ impl SmoothedImuTrack {
         }
         out
     }
+
+    /// 序列化为 `pano-export --reframe-keyframes` 规格字符串（`follow_roll = false` 兼容入口）。
+    #[must_use]
+    pub fn format_export_keyframes(
+        &self,
+        follow_pitch: bool,
+        reverse: bool,
+        offset_yaw: f32,
+        offset_pitch: f32,
+        roll: f32,
+        fov: f32,
+    ) -> String {
+        self.format_export_keyframes_3axis(
+            follow_pitch,
+            false,
+            reverse,
+            offset_yaw,
+            offset_pitch,
+            roll,
+            fov,
+        )
+    }
 }
 
-/// 递归线性误差 RDP 划分（不包含端点 `start`、`end` 本身）。
+/// 递归三轴线性误差 RDP 划分（不包含端点 `start`、`end` 本身）。
 ///
 /// 与 `ReframeInterpolation::Linear` 及时间轴线性关键帧严格对齐，保持匀速/加速转向斜率连续无停顿。
-fn rdp_linear_subdivide(
+fn rdp_linear_subdivide_3axis(
     yaw: &[f32],
     pitch: &[f32],
+    roll: &[f32],
     start: usize,
     end: usize,
     tol: f32,
@@ -640,16 +1130,19 @@ fn rdp_linear_subdivide(
     let y1 = yaw[end];
     let p0 = pitch[start];
     let p1 = pitch[end];
+    let r0 = roll[start];
+    let r1 = roll[end];
     let dy = y1 - y0;
     let dp = p1 - p0;
+    let dr = r1 - r0;
     let span_f = (end - start) as f32;
 
-    // 偏航跨度超过 120° 强制二分，保证 `ReframeTrack::camera_at` 最短弧插值不反转。
-    if dy.abs() > 120.0 {
+    // 偏航或横滚跨度超过 120° 强制二分，保证 `ReframeTrack::camera_at` 最短弧插值不反转。
+    if dy.abs() > 120.0 || dr.abs() > 120.0 {
         let mid = start + (end - start) / 2;
-        rdp_linear_subdivide(yaw, pitch, start, mid, tol, out_interior);
+        rdp_linear_subdivide_3axis(yaw, pitch, roll, start, mid, tol, out_interior);
         out_interior.push(mid);
-        rdp_linear_subdivide(yaw, pitch, mid, end, tol, out_interior);
+        rdp_linear_subdivide_3axis(yaw, pitch, roll, mid, end, tol, out_interior);
         return;
     }
 
@@ -659,7 +1152,11 @@ fn rdp_linear_subdivide(
         let t = (i - start) as f32 / span_f;
         let pred_y = y0 + dy * t;
         let pred_p = p0 + dp * t;
-        let err = (yaw[i] - pred_y).hypot(pitch[i] - pred_p);
+        let pred_r = r0 + dr * t;
+        let ey = yaw[i] - pred_y;
+        let ep = pitch[i] - pred_p;
+        let er = roll[i] - pred_r;
+        let err = (ey * ey + ep * ep + er * er).sqrt();
         if err > max_err {
             max_err = err;
             best_idx = i;
@@ -667,34 +1164,29 @@ fn rdp_linear_subdivide(
     }
 
     if max_err > tol && best_idx > start && best_idx < end {
-        rdp_linear_subdivide(yaw, pitch, start, best_idx, tol, out_interior);
+        rdp_linear_subdivide_3axis(yaw, pitch, roll, start, best_idx, tol, out_interior);
         out_interior.push(best_idx);
-        rdp_linear_subdivide(yaw, pitch, best_idx, end, tol, out_interior);
+        rdp_linear_subdivide_3axis(yaw, pitch, roll, best_idx, end, tol, out_interior);
     }
 }
 
-/// 4 阶零相位双向指数低通滤波（2 次前向+反向对称扫描，点对称线性延拓边界消除端点滞后）。
-///
-/// `smoothness ∈ [0, 100]` 经二次映射到标准差时间窗 `sigma_secs = 2.3 * (s/100)^2`
-/// （默认 60% 时 `σ ≈ 0.83s`，彻底压平 0.8–2Hz 步行步态/手持摆臂回抽与脉冲加速，同时保持转弯零相位响应）。
+/// 按给定时间窗标准差 `sigma_secs`（秒）执行 4 阶零相位双向对称指数低通滤波（奇延拓边界）。
 #[must_use]
-pub fn smooth_zero_phase(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
+fn smooth_zero_phase_sigma(input: &[f32], fps: f32, sigma_secs: f64) -> Vec<f32> {
     let n = input.len();
-    if n <= 2 || smoothness <= 0.5 {
+    if n <= 2 || sigma_secs <= 0.0 {
         return input.to_vec();
     }
-    let s = f64::from(smoothness.clamp(0.0, 100.0)) / 100.0;
-    let sigma_secs = 2.3 * s * s;
     let sigma_frames = sigma_secs * f64::from(fps.clamp(1.0, 240.0));
-    if sigma_frames < 0.25 {
+    if sigma_frames < 0.20 {
         return input.to_vec();
     }
 
     let alpha = 2.0 / (1.0 + (1.0 + sigma_frames * sigma_frames).sqrt());
     let one_minus_alpha = 1.0 - alpha;
 
-    // 点对称（奇延拓）边界填充：同时无偏保持常值与匀速转向斜率。
-    let pad = ((3.0 * sigma_frames).ceil() as usize).clamp(1, n - 1);
+    // 点对称（奇延拓）边界填充：5σ + 4 帧确保 4 极点双向指数扫描在首尾端点完全收敛，匀速转向零边界误差。
+    let pad = ((5.0 * sigma_frames + 4.0).ceil() as usize).clamp(1, n - 1);
     let total = n + pad * 2;
     let mut buf = vec![0.0_f64; total];
     let first = f64::from(input[0]);
@@ -728,6 +1220,71 @@ pub fn smooth_zero_phase(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
     buf[pad..pad + n].iter().map(|&v| v as f32).collect()
 }
 
+/// 高通残差软死区收缩（零相位小波软阈值，严格零直流偏置）：
+/// - 对恒定值与匀速转向斜坡 `a + b·t`，基线误差 `r == 0`，输出在含首尾端点在内的全序列 `0.0000°` 零偏置；
+/// - 对直线微摆、踩踏摇晃与转弯中途 `|r| <= thresh` 的反向步态回抽脉冲 100% 归零；
+/// - 对超高速急甩/急弯（`|r| > thresh`）保留大曲率机动分量，兼顾云台级稳像与零延迟跟手性。
+fn shrink_high_freq_residual(input: &[f32], base: &[f32], thresh: f32) -> Vec<f32> {
+    input
+        .iter()
+        .zip(base.iter())
+        .map(|(&x, &b)| {
+            let r = x - b;
+            let keep = if r.abs() <= thresh {
+                0.0
+            } else {
+                r.signum() * (r.abs() - thresh)
+            };
+            b + keep
+        })
+        .collect()
+}
+
+/// 偏航轴（Yaw）零相位抗回抽云台跟随滤波：
+/// 即使 `smoothness == 0` 也提供 `σ = 0.20s` 微稳像基线与 `±1.10°` 高通回抽软死区抑制，
+/// 彻底消除已消旋画面上重注入原始步态回抽/车把震颤导致的“一抽一抽”感，同时保持入弯零相位滞后。
+fn smooth_yaw_follow(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
+    let n = input.len();
+    if n < 8 {
+        return smooth_zero_phase(input, fps, smoothness);
+    }
+    let s = f64::from(smoothness.clamp(0.0, 100.0)) / 100.0;
+    let sigma_base = 0.20 + 0.25 * s + 1.85 * s * s;
+    let base = smooth_zero_phase_sigma(input, fps, sigma_base);
+    let thresh = (1.10 + 2.50 * s) as f32;
+    let combined = shrink_high_freq_residual(input, &base, thresh);
+    smooth_zero_phase_sigma(&combined, fps, 0.08 + 0.12 * s)
+}
+
+/// 俯仰/横滚轴（Pitch / Roll）零相位跟随滤波：
+/// 在 `smoothness == 0` 时提供 `0.08s` 抗卷帘/路面高频毛刺底噪保护，随平滑度平滑过渡到地平线稳像。
+fn smooth_attitude_follow(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
+    let n = input.len();
+    if n < 8 {
+        return smooth_zero_phase(input, fps, smoothness);
+    }
+    let s = f64::from(smoothness.clamp(0.0, 100.0)) / 100.0;
+    let sigma_base = 0.08 + 0.22 * s + 2.00 * s * s;
+    let base = smooth_zero_phase_sigma(input, fps, sigma_base);
+    let thresh = (0.35 + 1.20 * s) as f32;
+    let combined = shrink_high_freq_residual(input, &base, thresh);
+    smooth_zero_phase_sigma(&combined, fps, 0.04 + 0.08 * s)
+}
+
+/// 4 阶零相位双向指数低通滤波（2 次前向+反向对称扫描，点对称线性延拓边界消除端点滞后）。
+///
+/// `smoothness ∈ [0, 100]` 经二次映射到标准差时间窗 `sigma_secs = 2.3 * (s/100)^2`
+/// （默认 60% 时 `σ ≈ 0.83s`，彻底压平 0.8–2Hz 步行步态/手持摆臂回抽与脉冲加速，同时保持转弯零相位响应）。
+#[must_use]
+pub fn smooth_zero_phase(input: &[f32], fps: f32, smoothness: f32) -> Vec<f32> {
+    let n = input.len();
+    if n <= 2 || smoothness <= 0.5 {
+        return input.to_vec();
+    }
+    let s = f64::from(smoothness.clamp(0.0, 100.0)) / 100.0;
+    smooth_zero_phase_sigma(input, fps, 2.3 * s * s)
+}
+
 fn neighbour_attitude(frames: &[ImuFrame], index: usize, delta: isize) -> Option<&TimedAttitude> {
     let target = (index as isize).checked_add(delta)?;
     if target < 0 || target as usize >= frames.len() {
@@ -743,12 +1300,12 @@ fn extract_eis_resilient(
     fps: f32,
 ) -> Option<ImuHeadingTrack> {
     let identity = GlobalRotation3::default();
-    let mut samples = Vec::with_capacity(frames.len());
-    let mut last_valid = (0.0_f32, 0.0_f32, false);
+    let mut rotations = Vec::with_capacity(frames.len());
+    let mut last_valid = GlobalRotation3::default();
     let mut valid_count = 0usize;
 
     for (frame_index, frame) in frames.iter().enumerate() {
-        let computed = (|| -> Option<(f32, f32, bool)> {
+        let computed = (|| -> Option<GlobalRotation3> {
             let current = frame.preferred_attitude()?;
             if current.imu_to_world.is_empty() {
                 return None;
@@ -787,28 +1344,36 @@ fn extract_eis_resilient(
             if !studio_view.row_major.iter().all(|v| v.is_finite()) {
                 return None;
             }
-            let rot = osmo360_global_rotation(&studio_view, &identity).ok()?;
-            Some(movement_heading_from_global(&rot))
+            osmo360_global_rotation(&studio_view, &identity).ok()
         })();
 
-        if let Some(angles) = computed {
-            last_valid = angles;
+        if let Some(rot) = computed {
+            last_valid = rot;
             valid_count += 1;
-            samples.push(angles);
+            rotations.push(rot);
         } else {
-            samples.push(last_valid);
+            rotations.push(last_valid);
         }
     }
 
     if valid_count < 2 {
         return None;
     }
-    ImuHeadingTrack::from_raw_angles(&samples, total_frames, fps)
+    if let Some(first_valid) = rotations.iter().copied().find(|r| *r != identity) {
+        for r in &mut rotations {
+            if *r == identity {
+                *r = first_valid;
+            } else {
+                break;
+            }
+        }
+    }
+    ImuHeadingTrack::from_global_rotations(&rotations, total_frames, fps)
 }
 
 /// 无工厂标定时的重力水平对齐回退路径：
 /// 严格复用 `build_eis_default_direction` + `compose_eis_and_horizontal_rotation`（单位标定基），
-/// 保证在世界重力水平系内提取航向，不将首帧俯仰/横滚泄漏到后续偏航角中。
+/// 保证在世界重力水平系内提取三轴姿态，不将首帧俯仰/横滚泄漏到后续偏航角中。
 fn extract_quaternion_fallback(
     frames: &[ImuFrame],
     total_frames: u32,
@@ -833,8 +1398,8 @@ fn extract_quaternion_fallback(
     let fine_tuning = EisFineTuningParameters::default();
     let identity = GlobalRotation3::default();
 
-    let mut samples = Vec::with_capacity(quats.len());
-    let mut last_valid = (0.0_f32, 0.0_f32, false);
+    let mut rotations = Vec::with_capacity(quats.len());
+    let mut last_valid = GlobalRotation3::default();
     let mut valid_count = 0usize;
 
     for q_opt in quats {
@@ -844,22 +1409,21 @@ fn extract_quaternion_fallback(
             if !studio_view.row_major.iter().all(|v| v.is_finite()) {
                 return None;
             }
-            let rot = osmo360_global_rotation(&studio_view, &identity).ok()?;
-            Some(movement_heading_from_global(&rot))
+            osmo360_global_rotation(&studio_view, &identity).ok()
         });
-        if let Some(angles) = computed {
-            last_valid = angles;
+        if let Some(rot) = computed {
+            last_valid = rot;
             valid_count += 1;
-            samples.push(angles);
+            rotations.push(rot);
         } else {
-            samples.push(last_valid);
+            rotations.push(last_valid);
         }
     }
 
     if valid_count < 2 {
         return None;
     }
-    ImuHeadingTrack::from_raw_angles(&samples, total_frames, fps)
+    ImuHeadingTrack::from_global_rotations(&rotations, total_frames, fps)
 }
 
 #[cfg(test)]
@@ -1242,5 +1806,254 @@ mod tests {
             );
             prev_exp = cam.yaw_deg;
         }
+    }
+
+    #[test]
+    fn cycling_cornering_decouples_tilted_mount_roll_and_smooths_axes_independently() {
+        // 模拟真实骑行过弯场景：
+        // 1) 相机以 +50° 大仰角斜装在车把隐形杆上（旧单光轴投影会在摇车横滚 ±8° 时产生 ±9.5° 假偏航抽动）；
+        // 2) 全程叠加高频踩踏摇车横滚（±7°）与路面细碎颠簸俯仰（±5°）；
+        // 3) 第 90..150 帧高速压弯右转 +90°（压弯横滚 +22°）。
+        let n = 240usize;
+        let mount_tilt = 50.0_f32.to_radians();
+        let (smt, cmt) = mount_tilt.sin_cos();
+        // 相机斜装基：柱面体前置主镜头 [0,0,-1] 在车体系内朝前上方 (0, -sin50°, +cos50°)，det = +1
+        let r_mount = [-1.0_f32, 0.0, 0.0, 0.0, cmt, smt, 0.0, smt, -cmt];
+        let b_cam_to_erp = [0.0_f32, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+        let mat_mul = |a: &[f32; 9], b: &[f32; 9]| -> [f32; 9] {
+            let mut o = [0.0_f32; 9];
+            for r in 0..3 {
+                for c in 0..3 {
+                    o[r * 3 + c] =
+                        a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+                }
+            }
+            o
+        };
+        let mat_tr =
+            |a: &[f32; 9]| -> [f32; 9] { [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]] };
+
+        let mut rots = Vec::with_capacity(n);
+        let mut true_yaw = Vec::with_capacity(n);
+        for i in 0..n {
+            let turn = if i < 90 {
+                0.0_f32
+            } else if i < 150 {
+                let u = (i - 90) as f32 / 60.0;
+                90.0 * 0.5 * (1.0 - (PI * u).cos())
+            } else {
+                90.0_f32
+            };
+            true_yaw.push(turn);
+
+            // 过弯持续压弯 +22° + 高频踩踏摇车 ±7°（首帧为 0 以建立水平锚点）
+            let bank = if (90..150).contains(&i) {
+                22.0 * (PI * (i - 90) as f32 / 60.0).sin()
+            } else {
+                0.0
+            };
+            let wobble_roll = if i == 0 {
+                0.0
+            } else {
+                7.0 * ((i as f32) * 1.7).sin()
+            };
+            let bump_pitch = if i == 0 {
+                0.0
+            } else {
+                3.0 + 5.0 * ((i as f32) * 2.1).sin()
+            };
+
+            let cam = ReframeCamera {
+                yaw_deg: turn,
+                pitch_deg: bump_pitch,
+                roll_deg: bank + wobble_roll,
+                ..ReframeCamera::default()
+            };
+            // A(t) = R_veh(t) * R_mount, 且 A(t) = (M_global * B)^T => M_global = A(t)^T * B^T
+            let r_veh = cam.view_rotation();
+            let a_t = mat_mul(&r_veh, &r_mount);
+            let m_global = mat_mul(&mat_tr(&a_t), &mat_tr(&b_cam_to_erp));
+            rots.push(GlobalRotation3 { values: m_global });
+        }
+
+        let track = ImuHeadingTrack::from_global_rotations(&rots, n as u32, 30.0).unwrap();
+        // 骑行过弯配置：Yaw 0% 实时跟随，Pitch 85% 强平滑，Roll 85% 强平滑。
+        let smoothed = track.smoothed_axes(ImuSmoothConfig {
+            yaw_smoothness: 0.0,
+            pitch_smoothness: 85.0,
+            roll_smoothness: 85.0,
+        });
+
+        // 1) 直道踩踏摇车段（帧 10..72，远离第 90 帧入弯预平滑区）：即使相机斜装 50° 且 Yaw 平滑 = 0%，偏航必须纹丝不动（< 0.02°）！
+        for f in 10..72 {
+            let (y, _, _) = smoothed.sample_3axis_at_frame(f, true, true, false);
+            assert!(
+                y.abs() < 0.02,
+                "tilted mount roll leaked into yaw at straight frame {f}: got {y}°"
+            );
+        }
+
+        // 2) 过弯段（帧 90..150）：Yaw 0% 紧跟真实车头转向角（中点严格零相位滞后 < 0.25°，全段单调无回抽且误差 < 1.5°）！
+        let (mid_corner_yaw, _, _) = smoothed.sample_3axis_at_frame(120, true, true, false);
+        assert!(
+            shortest_delta_deg(45.0, mid_corner_yaw).abs() < 0.25,
+            "corner midpoint expected zero-phase 45.0°, got {mid_corner_yaw:.3}°"
+        );
+        for f in 90..150usize {
+            let (y, _, _) = smoothed.sample_3axis_at_frame(f as u32, true, true, false);
+            let err = shortest_delta_deg(true_yaw[f], y).abs();
+            assert!(
+                err < 1.5,
+                "cornering frame {f}: expected {:.2}°, got {y:.2}° (err={err:.3}°)",
+                true_yaw[f]
+            );
+            if f > 90 {
+                let (prev_y, _, _) =
+                    smoothed.sample_3axis_at_frame((f - 1) as u32, true, true, false);
+                assert!(
+                    shortest_delta_deg(prev_y, y) >= -1e-4,
+                    "yaw reversed direction at corner frame {f}"
+                );
+            }
+        }
+
+        // 3) 俯仰与横滚高频路面颠簸在 85% 平滑下被显著压平，同时过弯中点保留柔顺压弯正倾角。
+        let mut max_pitch_step = 0.0_f32;
+        let mut max_roll_step = 0.0_f32;
+        for f in 20..80u32 {
+            let (_, p0, r0) = smoothed.sample_3axis_at_frame(f - 1, true, true, false);
+            let (_, p1, r1) = smoothed.sample_3axis_at_frame(f, true, true, false);
+            max_pitch_step = max_pitch_step.max((p1 - p0).abs());
+            max_roll_step = max_roll_step.max(shortest_delta_deg(r0, r1).abs());
+        }
+        assert!(
+            max_pitch_step < 0.25,
+            "expected smooth pitch (<0.25°/f), got {max_pitch_step:.3}°/f"
+        );
+        assert!(
+            max_roll_step < 0.35,
+            "expected smooth roll (<0.35°/f), got {max_roll_step:.3}°/f"
+        );
+        let (_, _, apex_roll) = smoothed.sample_3axis_at_frame(120, true, true, false);
+        assert!(
+            apex_roll > 4.0 && apex_roll < 23.0,
+            "expected smooth positive corner banking at apex, got {apex_roll:.2}°"
+        );
+
+        // 4) 导出线性关键帧在 Yaw=0% 实时跟随下仍与逐帧真值误差 < 0.05°（绝不因封顶退化为抽顿折线）。
+        let spec = smoothed.format_export_keyframes_3axis(true, true, false, 0.0, 0.0, 0.0, 86.0);
+        let exported = parse_keyframes_for_test(&spec);
+        for f in 0..n {
+            let (ty, tp, tr) = smoothed.sample_3axis_at_frame(f as u32, true, true, false);
+            let cam = exported.camera_at(f as u64);
+            assert!(shortest_delta_deg(ty, cam.yaw_deg).abs() < 0.05);
+            assert!((tp - cam.pitch_deg).abs() < 0.05);
+            assert!(shortest_delta_deg(tr, cam.roll_deg).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn flat_out_front_mount_avoids_zenith_gimbal_lock() {
+        // 模拟公路车码表架平放前伸安装：Master 镜头直指天顶（pitch = +90°），车头右转 +75°。
+        let b_cam_to_erp = [0.0_f32, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mat_mul = |a: &[f32; 9], b: &[f32; 9]| -> [f32; 9] {
+            let mut o = [0.0_f32; 9];
+            for r in 0..3 {
+                for c in 0..3 {
+                    o[r * 3 + c] =
+                        a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+                }
+            }
+            o
+        };
+        let mat_tr =
+            |a: &[f32; 9]| -> [f32; 9] { [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]] };
+        // 相机平放基：柱面 [0,0,-1] 指向世界天顶 [0,-1,0]，机身纵轴 [1,0,0] 指向车头前方 [0,0,1]
+        let r_flat = [0.0_f32, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+
+        let mut rots = Vec::new();
+        for deg in [0.0_f32, 25.0, 50.0, 75.0] {
+            let cam = ReframeCamera {
+                yaw_deg: deg,
+                pitch_deg: 0.0,
+                roll_deg: 4.0 * deg.to_radians().sin(),
+                ..ReframeCamera::default()
+            };
+            let a_t = mat_mul(&cam.view_rotation(), &r_flat);
+            let m_global = mat_mul(&mat_tr(&a_t), &mat_tr(&b_cam_to_erp));
+            rots.push(GlobalRotation3 { values: m_global });
+        }
+
+        let track = ImuHeadingTrack::from_global_rotations(&rots, 4, 30.0).unwrap();
+        let smoothed = track.smoothed(0.0);
+        let (y0, _) = smoothed.sample_at_frame(0, false, false);
+        let (y3, _) = smoothed.sample_at_frame(3, false, false);
+        let dy = shortest_delta_deg(y0, y3);
+        assert!(
+            (dy - 75.0).abs() < 0.05,
+            "flat zenith-lens mount expected exact +75° yaw without gimbal lock, got {dy}°"
+        );
+    }
+
+    #[test]
+    fn yaw_zero_smoothness_eliminates_recoil_twitch_without_turn_lag() {
+        // 复现真实手持/骑行素材在 Yaw 平滑 = 0% 时的典型痛点：
+        // - 直道含 ±0.50° 高频车把/步态微摆；
+        // - 第 80..140 帧右转 +90° 途中（第 104..108 帧）叠加一次 -1.0° 步态反向回抽脉冲。
+        // 要求：即使 yaw_smoothness = 0.0，直道微摆必须被压平、过弯中途绝不允许出现反向抽动（dy < 0）或帧内过冲，
+        // 同时弯心第 110 帧严格保持 45° 零相位响应。
+        let n = 220usize;
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = if i < 80 {
+                0.0_f32
+            } else if i < 140 {
+                let u = (i - 80) as f32 / 60.0;
+                90.0 * 0.5 * (1.0 - (PI * u).cos())
+            } else {
+                90.0_f32
+            };
+            let buzz = 0.48 * ((i as f32) * 1.45).sin();
+            let recoil = match i {
+                105 => -0.75,
+                106 => -1.02,
+                107 => -0.65,
+                _ => 0.0,
+            };
+            samples.push((wrap_angle_180(base + buzz + recoil), 0.0, 0.0, true));
+        }
+
+        let track = ImuHeadingTrack::from_raw_3axis(&samples, n as u32, 30.0).unwrap();
+        let sm0 = track.smoothed_axes(ImuSmoothConfig::uniform(0.0));
+
+        // 1) 直道微摆即使在 0% 平滑度下也被压制到 < 0.05°
+        for f in 15..65u32 {
+            let (y, _, _) = sm0.sample_3axis_at_frame(f, false, false, false);
+            assert!(
+                y.abs() < 0.05,
+                "straight buzz leaked at smoothness=0 frame {f}: {y:.3}°"
+            );
+        }
+
+        // 2) 全程 120Hz 亚帧（0.25 帧步进）单调右转无任何一次反向回抽！
+        let mut prev = sm0.sample_3axis_at_subframe(75.0, false, false, false).0;
+        for step in (75 * 4 + 1)..=(145 * 4) {
+            let pos = step as f64 * 0.25;
+            let cur = sm0.sample_3axis_at_subframe(pos, false, false, false).0;
+            let dy = shortest_delta_deg(prev, cur);
+            assert!(
+                dy >= -1e-4,
+                "yaw twitched backward at subframe {pos:.2}: dy={dy:+.4}°"
+            );
+            prev = cur;
+        }
+
+        // 3) 弯心零相位精度：第 110 帧（90° 弯正中心）无滞后紧贴 45°
+        let (mid_y, _, _) = sm0.sample_3axis_at_frame(110, false, false, false);
+        assert!(
+            shortest_delta_deg(45.0, mid_y).abs() < 0.6,
+            "expected zero-phase ~45° at turn center, got {mid_y:.2}°"
+        );
     }
 }

@@ -69,8 +69,10 @@ public:
         m_engine = ctrl ? ctrl->engineHandle() : nullptr;
 
         PanoPlaybackSnapshot snap{};
+        float syncedFrameAgeSec = 0.0f;
         if (m_engine) {
             pano_wb_get_snapshot(m_engine, &snap);
+            syncedFrameAgeSec = snap.frame_age_secs;
             if (snap.frame_generation == 0 || snap.frame_width == 0 || snap.frame_height == 0) {
                 m_hasFrame = false;
                 m_uploadedGen = 0;
@@ -83,29 +85,73 @@ public:
                     m_stagingRgba.resize(need);
                 }
                 uint32_t w = 0, h = 0, kind = 0, frameIdx = 0;
-                const uint64_t gen = pano_wb_copy_frame_rgba(
+                float copiedAgeSec = 0.0f;
+                const uint64_t gen = pano_wb_copy_frame_rgba_timed(
                     m_engine, m_uploadedGen, m_stagingRgba.data(), m_stagingRgba.size(),
-                    &w, &h, &kind, &frameIdx);
+                    &w, &h, &kind, &frameIdx, &copiedAgeSec);
                 if (gen != 0 && w > 0 && h > 0) {
-                    m_pendingGen = gen;
-                    m_pendingW = w;
-                    m_pendingH = h;
+                    syncedFrameAgeSec = copiedAgeSec;
+                    // Minimap (renderMode == 6) 仅约 150×75 像素：8× 步进下采样上传 (200KB vs 13.1MB)，
+                    // 将每帧双份 GPU 纹理上传带宽削减 98%，彻底消除与 Metal 拼接器的总线竞争。
+                    if (item->renderMode() == 6 && w >= 640 && h >= 320) {
+                        const uint32_t mw = w / 8;
+                        const uint32_t mh = h / 8;
+                        m_minimapRgba.resize(static_cast<size_t>(mw) * mh * 4);
+                        for (uint32_t y = 0; y < mh; ++y) {
+                            const uint8_t *srcRow =
+                                m_stagingRgba.data() + static_cast<size_t>(y * 8 + 4) * w * 4;
+                            uint8_t *dstRow = m_minimapRgba.data() + static_cast<size_t>(y) * mw * 4;
+                            for (uint32_t x = 0; x < mw; ++x) {
+                                std::memcpy(dstRow + x * 4, srcRow + (x * 8 + 4) * 4, 4);
+                            }
+                        }
+                        m_pendingGen = gen;
+                        m_pendingW = mw;
+                        m_pendingH = mh;
+                        m_pendingUseMinimap = true;
+                    } else {
+                        m_pendingGen = gen;
+                        m_pendingW = w;
+                        m_pendingH = h;
+                        m_pendingUseMinimap = false;
+                    }
                     m_pendingFrameIndex = frameIdx;
                     m_sourceKind = static_cast<float>(kind);
                     m_hasPendingUpload = true;
                     m_hasFrame = true;
+
+                    const qint64 publishNs =
+                        syncEnterNs -
+                        static_cast<qint64>(static_cast<double>(syncedFrameAgeSec) * 1e9);
+                    if (m_lastNewFrameNs > 0 && frameIdx == m_lastTrackedFrameIndex + 1) {
+                        const double fdt = (publishNs - m_lastNewFrameNs) * 1e-9;
+                        if (fdt >= 0.008 && fdt <= 0.120) {
+                            if (m_avgFramePeriodSec <= 0.0) {
+                                m_avgFramePeriodSec = fdt;
+                            } else {
+                                m_avgFramePeriodSec += (fdt - m_avgFramePeriodSec) * 0.12;
+                            }
+                        }
+                    }
+                    m_lastNewFrameNs = publishNs;
+                    m_lastTrackedFrameIndex = frameIdx;
                 }
             } else {
+                const double copyElapsedSec =
+                    std::max(0.0, (m_syncClock.nsecsElapsed() - syncEnterNs) * 1e-9);
+                syncedFrameAgeSec = static_cast<float>(
+                    std::max(0.0, static_cast<double>(snap.frame_age_secs) - copyElapsedSec));
                 m_hasFrame = true;
             }
         } else {
             m_hasFrame = false;
         }
 
-        // 移动跟随、主体跟踪 & 关键帧运镜模式统一走 60Hz/120Hz VSync 锁相单调亚帧插值：
-        // - 暂停/拖动时严格锁定「即将上屏的真实整数帧号」；
-        // - 播放时基于硬件 VSync 周期均值 + Rust 高精度帧发布时戳驱动亚帧平滑演进，
-        //   让 30fps 视频之上的相机摇摄、俯仰、旋转与缩放达到满显示器刷新率丝滑过渡。
+        // 移动跟随、主体跟踪 & 关键帧运镜模式的恒速锁定单调 VSync 亚帧插值：
+        // 1) 同锁原子读取 `(activeFrameIndex, syncedFrameAgeSec)` 并反推精确发布时刻，消除 VSync 量化抖动；
+        // 2) 以连续比例速率微调 `[0.72, 1.28]` 取代跨帧硬跳 `max(pos, frameBase)` 与 `0.98` 软墙急刹，
+        //    使 120Hz 每帧步长恒定度达 ~1.19×，即使 `Yaw 平滑 = 0` 也丝滑等速推进、零顿挫；
+        // 3) 后台视觉 FOE 完成安装偏角标定升级时自动启用 ~0.5s 指数过渡混合，杜绝播放中途视角瞬跳。
         double yawDeg = item->yaw();
         double pitchDeg = item->pitch();
         double rollDeg = item->roll();
@@ -115,23 +161,27 @@ public:
         const bool subjectFollowActive =
             ctrl && ctrl->reframeTrackMode() == 2 && ctrl->hasSubjectTrack();
         const bool keyframeAnimActive = ctrl && ctrl->hasAnimatedKeyframes();
+        double syncDtSec = 0.0;
         if (m_engine && m_hasFrame && (imuFollowActive || subjectFollowActive || keyframeAnimActive)) {
             const uint32_t activeFrameIndex =
                 m_hasPendingUpload ? m_pendingFrameIndex : m_uploadedFrameIndex;
             double evalFramePos = static_cast<double>(activeFrameIndex);
             if (snap.is_playing != 0 && snap.is_loading == 0) {
-                const double fps = snap.content_fps > 1.0f
-                                       ? static_cast<double>(snap.content_fps)
-                                       : 29.97003;
-                const double copyElapsedSec =
-                    std::max(0.0, (m_syncClock.nsecsElapsed() - syncEnterNs) * 1e-9);
-                const double rawAgeSec =
-                    std::max(0.0, static_cast<double>(snap.frame_age_secs) - copyElapsedSec);
-                const double ageFrames = std::clamp(rawAgeSec * fps, 0.0, 1.5);
-                const double targetFrame = static_cast<double>(activeFrameIndex) + ageFrames;
+                const double nominalFps = snap.content_fps > 1.0f
+                                              ? static_cast<double>(snap.content_fps)
+                                              : 29.97003;
+                if (m_avgFramePeriodSec <= 0.005) {
+                    m_avgFramePeriodSec = 1.0 / nominalFps;
+                }
+                const double effectiveFps = 1.0 / m_avgFramePeriodSec;
+                const double frameBase = static_cast<double>(activeFrameIndex);
+                const double ageFrames =
+                    std::clamp(static_cast<double>(syncedFrameAgeSec) * effectiveFps, 0.0, 1.60);
+                const double targetFrame = frameBase + ageFrames;
                 const double dtSec = (m_lastSyncNs > 0)
                                          ? std::clamp((syncEnterNs - m_lastSyncNs) * 1e-9, 0.0, 0.1)
                                          : 0.0;
+                syncDtSec = dtSec;
                 m_lastSyncNs = syncEnterNs;
 
                 if (dtSec >= 0.004 && dtSec <= 0.040) {
@@ -142,7 +192,11 @@ public:
                     }
                 }
 
-                if (!m_wasSmoothPlaying || std::abs(targetFrame - m_smoothFramePos) > 1.8) {
+                const bool jumpedOrLooped =
+                    !m_wasSmoothPlaying ||
+                    (frameBase + 0.65 < m_smoothFramePos) ||
+                    (frameBase - m_smoothFramePos > 3.5);
+                if (jumpedOrLooped) {
                     m_smoothFramePos = targetFrame;
                     m_wasSmoothPlaying = true;
                 } else if (dtSec > 1e-4) {
@@ -150,67 +204,119 @@ public:
                         (m_avgVsyncSec > 0.0 && std::abs(dtSec - m_avgVsyncSec) < m_avgVsyncSec * 0.45)
                             ? m_avgVsyncSec
                             : dtSec;
-                    const double nominalStep = vsyncSec * fps;
+                    const double nominalStep = vsyncSec * effectiveFps;
                     const double err = targetFrame - m_smoothFramePos;
-                    const double step = std::clamp(
-                        nominalStep + err * 0.06,
-                        nominalStep * 0.40,
-                        std::max(nominalStep * 1.60, 0.02));
+                    const double rateScale = std::clamp(1.0 + err * 0.35, 0.72, 1.28);
+                    const double nextPos = std::clamp(
+                        m_smoothFramePos + nominalStep * rateScale,
+                        frameBase - 0.35,
+                        frameBase + 1.65);
                     const double maxFrame = static_cast<double>(
                         std::max<uint32_t>(1, snap.total_frames) - 1);
-                    m_smoothFramePos = std::clamp(m_smoothFramePos + step, 0.0, maxFrame);
+                    m_smoothFramePos = std::clamp(
+                        std::max(m_smoothFramePos, nextPos), 0.0, maxFrame);
                 }
                 evalFramePos = m_smoothFramePos;
             } else {
                 m_wasSmoothPlaying = false;
                 m_lastSyncNs = 0;
+                m_lastNewFrameNs = 0;
+                m_avgFramePeriodSec = 0.0;
                 m_smoothFramePos = evalFramePos;
+                m_revBlendYaw = 0.0;
+                m_revBlendPitch = 0.0;
+                m_revBlendRoll = 0.0;
             }
 
             if (imuFollowActive) {
                 float baseYaw = 0.0f;
                 float basePitch = 0.0f;
-                if (pano_wb_eval_imu_track_subframe(
+                float baseRoll = 0.0f;
+                if (pano_wb_eval_imu_track_subframe_3axis(
                         m_engine,
                         evalFramePos,
-                        static_cast<float>(ctrl->imuSmoothness()),
+                        static_cast<float>(ctrl->imuYawSmoothness()),
+                        static_cast<float>(ctrl->imuPitchSmoothness()),
+                        static_cast<float>(ctrl->imuRollSmoothness()),
                         ctrl->imuFollowPitch() ? 1 : 0,
+                        ctrl->imuFollowRoll() ? 1 : 0,
                         ctrl->imuReverse() ? 1 : 0,
                         &baseYaw,
-                        &basePitch)) {
-                    yawDeg = static_cast<double>(baseYaw) + ctrl->imuOffsetYaw();
-                    pitchDeg = static_cast<double>(basePitch) + ctrl->imuOffsetPitch();
-                }
-            } else if (subjectFollowActive) {
-                float baseYaw = 0.0f;
-                float basePitch = 0.0f;
-                float targetFov = static_cast<float>(fovDeg);
-                const float aspect = static_cast<float>(ctrl->viewportAspectRatio());
-                if (pano_wb_eval_subject_track_subframe(
-                        m_engine,
-                        evalFramePos,
-                        static_cast<float>(ctrl->subjectSmoothness()),
-                        static_cast<uint8_t>(ctrl->subjectFramingMode()),
-                        ctrl->subjectFollowPitch() ? 1 : 0,
-                        ctrl->subjectAutoZoom() ? 1 : 0,
-                        static_cast<float>(ctrl->subjectBaseFov()),
-                        aspect,
-                        item->renderMode(),
-                        &baseYaw,
                         &basePitch,
-                        &targetFov)) {
-                    yawDeg = static_cast<double>(baseYaw) + ctrl->subjectOffsetYaw();
-                    pitchDeg = static_cast<double>(basePitch) + ctrl->subjectOffsetPitch();
-                    if (ctrl->subjectAutoZoom()) {
-                        fovDeg = std::clamp(static_cast<double>(targetFov), 15.0, ctrl->maxFov());
+                        &baseRoll)) {
+                    const uint64_t curRev = ctrl->velocityTrackRev();
+                    auto shortestDeg = [](double from, double to) {
+                        double d = std::fmod(to - from + 540.0, 360.0);
+                        if (d < 0.0) d += 360.0;
+                        return d - 180.0;
+                    };
+                    if (m_hasLastImuBase && curRev != m_lastVelocityRev &&
+                        snap.is_playing != 0 && snap.is_loading == 0) {
+                        m_revBlendYaw += shortestDeg(static_cast<double>(baseYaw), m_lastImuBaseYaw);
+                        m_revBlendPitch += static_cast<double>(m_lastImuBasePitch) - static_cast<double>(basePitch);
+                        m_revBlendRoll += shortestDeg(static_cast<double>(baseRoll), m_lastImuBaseRoll);
                     }
+                    if (syncDtSec > 0.0) {
+                        const double decay = std::exp(-syncDtSec / 0.22);
+                        m_revBlendYaw *= decay;
+                        m_revBlendPitch *= decay;
+                        m_revBlendRoll *= decay;
+                        if (std::abs(m_revBlendYaw) < 1e-3) m_revBlendYaw = 0.0;
+                        if (std::abs(m_revBlendPitch) < 1e-3) m_revBlendPitch = 0.0;
+                        if (std::abs(m_revBlendRoll) < 1e-3) m_revBlendRoll = 0.0;
+                    }
+                    m_lastVelocityRev = curRev;
+                    m_lastImuBaseYaw = static_cast<double>(baseYaw);
+                    m_lastImuBasePitch = static_cast<double>(basePitch);
+                    m_lastImuBaseRoll = static_cast<double>(baseRoll);
+                    m_hasLastImuBase = true;
+
+                    yawDeg = static_cast<double>(baseYaw) + m_revBlendYaw + ctrl->imuOffsetYaw();
+                    pitchDeg = std::clamp(
+                        static_cast<double>(basePitch) + m_revBlendPitch + ctrl->imuOffsetPitch(),
+                        -89.5, 89.5);
+                    rollDeg = static_cast<double>(baseRoll) + m_revBlendRoll + ctrl->imuOffsetRoll();
                 }
-            } else if (keyframeAnimActive && snap.is_playing != 0 && snap.is_loading == 0) {
-                ctrl->evalKeyframesAtFramePos(evalFramePos, yawDeg, pitchDeg, rollDeg, fovDeg);
+            } else {
+                m_hasLastImuBase = false;
+                m_revBlendYaw = 0.0;
+                m_revBlendPitch = 0.0;
+                m_revBlendRoll = 0.0;
+                if (subjectFollowActive) {
+                    float baseYaw = 0.0f;
+                    float basePitch = 0.0f;
+                    float targetFov = static_cast<float>(fovDeg);
+                    const float aspect = static_cast<float>(ctrl->viewportAspectRatio());
+                    if (pano_wb_eval_subject_track_subframe(
+                            m_engine,
+                            evalFramePos,
+                            static_cast<float>(ctrl->subjectSmoothness()),
+                            static_cast<uint8_t>(ctrl->subjectFramingMode()),
+                            ctrl->subjectFollowPitch() ? 1 : 0,
+                            ctrl->subjectAutoZoom() ? 1 : 0,
+                            static_cast<float>(ctrl->subjectBaseFov()),
+                            aspect,
+                            item->renderMode(),
+                            &baseYaw,
+                            &basePitch,
+                            &targetFov)) {
+                        yawDeg = static_cast<double>(baseYaw) + ctrl->subjectOffsetYaw();
+                        pitchDeg = static_cast<double>(basePitch) + ctrl->subjectOffsetPitch();
+                        if (ctrl->subjectAutoZoom()) {
+                            fovDeg = std::clamp(static_cast<double>(targetFov), 15.0, ctrl->maxFov());
+                        }
+                    }
+                } else if (keyframeAnimActive && snap.is_playing != 0 && snap.is_loading == 0) {
+                    ctrl->evalKeyframesAtFramePos(evalFramePos, yawDeg, pitchDeg, rollDeg, fovDeg);
+                }
             }
         } else {
             m_wasSmoothPlaying = false;
             m_lastSyncNs = 0;
+            m_hasLastImuBase = false;
+            m_revBlendYaw = 0.0;
+            m_revBlendPitch = 0.0;
+            m_revBlendRoll = 0.0;
         }
 
         m_yawRad = static_cast<float>(yawDeg) * kDegToRad;
@@ -242,8 +348,10 @@ public:
 
         QRhiResourceUpdateBatch *u = r->nextResourceUpdateBatch();
         if (m_hasPendingUpload && m_tex) {
+            const uint8_t *uploadSrc =
+                m_pendingUseMinimap ? m_minimapRgba.data() : m_stagingRgba.data();
             QRhiTextureSubresourceUploadDescription sub(
-                m_stagingRgba.data(),
+                uploadSrc,
                 static_cast<int>(static_cast<size_t>(m_pendingW) * m_pendingH * 4));
             u->uploadTexture(m_tex.get(), QRhiTextureUploadDescription({0, 0, sub}));
             m_uploadedGen = m_pendingGen;
@@ -350,12 +458,15 @@ private:
     bool m_srbDirty = true;
 
     std::vector<uint8_t> m_stagingRgba;
+    std::vector<uint8_t> m_minimapRgba;
     uint64_t m_uploadedGen = 0;
     uint64_t m_pendingGen = 0;
     uint32_t m_uploadedFrameIndex = 0;
     uint32_t m_pendingFrameIndex = 0;
+    uint32_t m_lastTrackedFrameIndex = 0;
     uint32_t m_pendingW = 0;
     uint32_t m_pendingH = 0;
+    bool m_pendingUseMinimap = false;
     bool m_hasPendingUpload = false;
 
     float m_yawRad = 0.0f;
@@ -373,10 +484,20 @@ private:
     float m_sourceKind = 0.0f;
     bool m_hasFrame = false;
     bool m_wasSmoothPlaying = false;
+    bool m_hasLastImuBase = false;
+    uint64_t m_lastVelocityRev = 0;
+    double m_lastImuBaseYaw = 0.0;
+    double m_lastImuBasePitch = 0.0;
+    double m_lastImuBaseRoll = 0.0;
+    double m_revBlendYaw = 0.0;
+    double m_revBlendPitch = 0.0;
+    double m_revBlendRoll = 0.0;
     double m_smoothFramePos = 0.0;
     double m_avgVsyncSec = 0.0;
+    double m_avgFramePeriodSec = 0.0;
     QElapsedTimer m_syncClock;
     qint64 m_lastSyncNs = 0;
+    qint64 m_lastNewFrameNs = 0;
 };
 
 } // namespace
@@ -410,7 +531,8 @@ void PanoViewportItem::onFrameSwapped() {
         ((m_controller->reframeTrackMode() == 1 && m_controller->hasImuTrack()) ||
          (m_controller->reframeTrackMode() == 2 && m_controller->hasSubjectTrack()) ||
          m_controller->hasAnimatedKeyframes())) {
-        if (m_renderMode <= 2 || m_renderMode == 6) {
+        // 仅主视口 (renderMode <= 2) 按显示器刷新率重绘；小地图按视频帧刷新即可，避免双倍 120Hz 负载。
+        if (m_renderMode <= 2) {
             update();
         }
     }

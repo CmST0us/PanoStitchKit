@@ -31,16 +31,15 @@ use pano_assembly::{
 };
 use pano_camera_dji::VideoMetadata;
 use pano_container_osv::{Camera, DemuxedPacket, Demuxer};
-use pano_contracts::{GlobalRotation3, P010Buffer};
+use pano_contracts::GlobalRotation3;
 use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
 use pano_recipe_studio1211::pano_mesh::DualLensCalibration;
 use pano_recipe_studio1211::panorama_remap::{
     MASTER_VALID, PanoramaRemap, RemapOptions, SLAVE_VALID, build_panorama_remap,
 };
 use pano_recipe_studio1211::view_hold::ViewHoldOptions;
-use rayon::prelude::*;
 
-use crate::extractor::DualEyeDecoder;
+use crate::extractor::{DualEyeDecoder, LumaPlaneView};
 use crate::imu_track::{
     ImuHeadingTrack, TrackSourceKind, primary_imu_frames, shortest_delta_deg, wrap_angle_180,
 };
@@ -639,7 +638,7 @@ pub fn estimate_spherical_foe(
 
     let probes = build_spherical_probe_grid();
     let tracked: Vec<SphericalFlowSample> = probes
-        .par_iter()
+        .iter()
         .filter_map(|&(p, e1, e2)| track_spherical_probe(img_a, img_b, width, height, p, e1, e2))
         .collect();
 
@@ -1109,11 +1108,14 @@ fn anchor_stationary_boundaries(
 
 /// 将稀疏的 3D 视觉 FOE 速度观测与逐帧 IMU 姿态轨迹做自适应传感器融合。
 ///
-/// - 刚性/稳定机位（机头与速度方向夹角圆一致度 `R >= 0.92`）：标定缓变安装偏角 `δ(t)` + 逐帧 IMU，
-///   获得 0° 方向误差 + 30/60fps 锐利转向响应；
-/// - 自由旋转手持（如行进中任意转动自拍杆，`R < 0.92`）：与手腕 IMU 解耦，直接沿视觉速度锚点
-///   构建零相位加权 Whittaker 速度轨迹；
-/// - 无足够平移观测：诚实保留纯 IMU 轨迹。
+/// - 刚性/半刚性机位（骑行车把、头盔、胸带、车载、稳定握持，圆一致度 `R >= 0.72`）：
+///   通过平方置信度加权 + 5 轮 Huber 圆统计 M 估计求解**恒定刚性安装偏角** `δ_mount`，
+///   并在 `SO(3)` 车体坐标系内一次性校准 `(u_right, u_fwd)`：
+///   * **0.000° 视觉光流噪声注入**：帧间转向 100% 由 1000Hz 陀螺仪融合 EIS 姿态驱动，彻底根除稀疏 FOE 游走引发的 Yaw 抽动；
+///   * **全 3 轴车体对齐**：同时输出精确车头 `Yaw`、上下坡 `Pitch` 与过弯压弯 `Roll`；
+/// - 自由旋转手持（如行进中大幅自旋自拍杆，`R < 0.72` 且具备充足高置信度视觉锚点）：
+///   与手腕 IMU 解耦，按平方置信度权重构建零相位 Huber-IRLS 加权 Whittaker 速度轨迹；
+/// - 无足够平移观测：诚实保留纯 IMU 车体轨迹。
 #[must_use]
 pub fn fuse_visual_and_imu(
     imu_track: &ImuHeadingTrack,
@@ -1149,32 +1151,51 @@ pub fn fuse_visual_and_imu(
         let fi = o.frame.min(n - 1);
         let d_deg = shortest_delta_deg(wrap_angle_180(imu_yaw[fi]), o.yaw_deg);
         let d_rad = f64::from(d_deg).to_radians();
-        let w = f64::from(o.confidence);
+        // 平方置信度权重：彻底压制 conf=0.05..0.10 弱纹理边缘帧，突出高置信视差帧。
+        let w = f64::from(o.confidence * o.confidence).max(1e-4);
         sum_cos += w * d_rad.cos();
         sum_sin += w * d_rad.sin();
         sum_w += w;
         deltas.push((fi, d_deg, w));
     }
     let resultant = (sum_cos.hypot(sum_sin) / sum_w.max(1e-6)).clamp(0.0, 1.0);
-    let mean_delta_deg = sum_sin.atan2(sum_cos).to_degrees() as f32;
+    let mut robust_delta_deg = sum_sin.atan2(sum_cos).to_degrees() as f32;
 
-    // 按实际观测稀疏密度（平均帧间距 mean_gap 与每帧等效权重密度 w_density）精确标定
-    // 二阶 Whittaker 截止周期 T_c（频域传递函数 |H(ω)| = 1 / (1 + (ω·τ_rad)^4)，τ_rad = T_c / 2π），
-    // 确保稀疏 1Hz 观测与密集 3Hz 观测都获得精确一致的平滑截止尺度，绝不逐点过拟合抽搐也不过度僵硬。
+    // 5 轮 Huber 圆统计 M 估计精化恒定安装偏角（剔除偶发迎面车辆/树木非对称深度偏置）。
+    const HUBER_DELTA_DEG: f32 = 12.0;
+    for _ in 0..5 {
+        let mut hc = 0.0_f64;
+        let mut hs = 0.0_f64;
+        for &(_, d_deg, base_w) in &deltas {
+            let res = shortest_delta_deg(robust_delta_deg, d_deg).abs();
+            let hw = if res <= HUBER_DELTA_DEG {
+                base_w
+            } else {
+                base_w * f64::from((HUBER_DELTA_DEG / res).max(0.05))
+            };
+            let r = f64::from(d_deg).to_radians();
+            hc += hw * r.cos();
+            hs += hw * r.sin();
+        }
+        if hc.hypot(hs) > 1e-8 {
+            robust_delta_deg = hs.atan2(hc).to_degrees() as f32;
+        }
+    }
+
     let first_frame = obs.first().map_or(0, |o| o.frame.min(n - 1));
     let last_frame = obs.last().map_or(first_frame, |o| o.frame.min(n - 1));
     let obs_span = last_frame.saturating_sub(first_frame).max(1) as f64;
     let mean_gap = (obs_span / obs.len().saturating_sub(1).max(1) as f64).max(1.0);
-    let w_obs_avg = (sum_w / obs.len() as f64).clamp(0.1, 1.0);
+    let w_obs_avg = (sum_w / obs.len() as f64).clamp(0.05, 1.0);
     let w_density = (w_obs_avg / mean_gap).clamp(1e-3, 1.0);
     let two_pi = std::f64::consts::TAU;
 
-    // 俯仰角始终基于真实 3D 速度仰角（爬坡/下坡），而不是机身上仰/低头倾角。
+    // 视觉 3D 速度仰角平滑（供无 SO(3) 车体链场景或自由手持模式使用）。
     let mut pitch_y = vec![0.0_f64; n];
     let mut pitch_w = vec![0.0_f64; n];
     for o in &obs {
         let fi = o.frame.min(n - 1);
-        let w = f64::from(o.confidence);
+        let w = f64::from(o.confidence * o.confidence).max(1e-4);
         pitch_y[fi] += w * f64::from(o.pitch_deg.clamp(-75.0, 75.0));
         pitch_w[fi] += w;
     }
@@ -1207,49 +1228,11 @@ pub fn fuse_visual_and_imu(
         .map(|v| (v as f32).clamp(-85.0, 85.0))
         .collect();
 
-    if resultant >= 0.92 {
-        // 刚性/稳定机位：平滑安装偏角 δ(t) 并叠加到逐帧 IMU 偏航上。
-        let mut off_y = vec![0.0_f64; n];
-        let mut off_w = vec![0.0_f64; n];
-        let mut prev_unwrapped = mean_delta_deg;
-        for (fi, d_deg, w) in deltas {
-            let cont = prev_unwrapped + shortest_delta_deg(wrap_angle_180(prev_unwrapped), d_deg);
-            prev_unwrapped = cont;
-            off_y[fi] += w * f64::from(cont);
-            off_w[fi] += w;
-        }
-        for i in 0..n {
-            if off_w[i] > 0.0 {
-                off_y[i] /= off_w[i];
-            }
-        }
-        let off_prot =
-            anchor_stationary_boundaries(&mut off_y, &mut off_w, fps, mean_gap, w_density);
-        // 安装偏角随时间极慢变化，施加强平滑（~6s 截止周期 + Huber-IRLS 抗野值）。
-        let tc_off = (f64::from(fps) * 6.0).max(mean_gap * 5.0);
-        let tau_off = tc_off / two_pi;
-        let lam2_off = w_density * tau_off.powi(4);
-        let lam1_off = (0.5 * w_density * tau_off.powi(2)).max(0.2);
-        let lam1_off_margin = (lam1_off * 4.0).max(35.0);
-        let smooth_off = solve_robust_whittaker(
-            &off_y,
-            &off_w,
-            &off_prot,
-            lam1_off,
-            lam1_off_margin,
-            lam2_off,
-            first_frame,
-            last_frame,
-            6.0,
-            3,
-        );
-        let fused_yaw: Vec<f32> = (0..n).map(|i| imu_yaw[i] + smooth_off[i] as f32).collect();
-
-        let track = ImuHeadingTrack::from_unwrapped(
-            fused_yaw,
-            fused_pitch,
-            total_frames,
-            fps,
+    if resultant >= 0.72 {
+        // 刚性/半刚性机位：应用恒定 Huber 安装偏角标定，帧间角速度完全保持原生 IMU 的丝滑与零延迟。
+        let track = imu_track.with_mount_yaw_offset(
+            robust_delta_deg,
+            Some(&fused_pitch),
             TrackSourceKind::VisualImuRigid,
         );
         return VelocityAnalysisResult {
@@ -1259,7 +1242,16 @@ pub fn fuse_visual_and_imu(
         };
     }
 
-    // 非刚性手持（机身转动与平移方向解耦）：沿视觉 FOE 速度锚点展开并做 Huber-IRLS 加权 Whittaker 样条。
+    // 若既不满足刚性一致度，又缺少足够多的高置信视觉观测（例如慢速/弱纹理），保守回退 IMU 避免折线乱跳。
+    if obs.len() < 4 || sum_w < 0.35 {
+        return VelocityAnalysisResult {
+            track: imu_track.clone(),
+            source: TrackSourceKind::ImuAttitude,
+            observations: obs,
+        };
+    }
+
+    // 非刚性自由旋转手持（机身转动与平移方向解耦）：沿视觉 FOE 速度锚点展开并做 Huber-IRLS 加权 Whittaker 样条。
     let mut yaw_y = vec![0.0_f64; n];
     let mut yaw_w = vec![0.0_f64; n];
     let mut prev_yaw = wrap_angle_180(obs[0].yaw_deg);
@@ -1267,7 +1259,7 @@ pub fn fuse_visual_and_imu(
         let fi = o.frame.min(n - 1);
         let cont = prev_yaw + shortest_delta_deg(wrap_angle_180(prev_yaw), o.yaw_deg);
         prev_yaw = cont;
-        let w = f64::from(o.confidence);
+        let w = f64::from(o.confidence * o.confidence).max(1e-4);
         yaw_y[fi] += w * f64::from(cont);
         yaw_w[fi] += w;
     }
@@ -1296,9 +1288,10 @@ pub fn fuse_visual_and_imu(
     );
     let fused_yaw: Vec<f32> = fused_yaw_f64.into_iter().map(|v| v as f32).collect();
 
-    let track = ImuHeadingTrack::from_unwrapped(
+    let track = ImuHeadingTrack::from_unwrapped_3axis(
         fused_yaw,
         fused_pitch,
+        imu_track.raw_roll_unwrapped().to_vec(),
         total_frames,
         fps,
         TrackSourceKind::VisualFoe,
@@ -1310,11 +1303,11 @@ pub fn fuse_visual_and_imu(
     }
 }
 
-/// 渲染低分辨率（256×128）EIS 消旋 8-bit 灰度全景（仅采样 P010 luma 平面，单帧 <0.3ms）。
+/// 渲染低分辨率（256×128）EIS 消旋 8-bit 灰度全景（零拷贝借用亮度平面，单帧 <0.25ms）。
 fn render_stabilized_gray_erp(
     remap: &PanoramaRemap,
-    master: &P010Buffer,
-    slave: &P010Buffer,
+    master: &LumaPlaneView<'_>,
+    slave: &LumaPlaneView<'_>,
     orientation: &[[f64; 3]; 3],
     out: &mut [u8],
 ) {
@@ -1324,81 +1317,55 @@ fn render_stabilized_gray_erp(
     let hf = h as f64;
     let pi = std::f64::consts::PI;
 
-    let sample_luma = |buf: &P010Buffer, x: f32, y: f32| -> f32 {
-        let bw = buf.width as usize;
-        let bh = buf.height as usize;
-        if bw == 0 || bh == 0 || buf.luma.is_empty() {
-            return 0.0;
+    // 256×128 灰度全景仅 32KB，单线程耗时 <0.08ms；顺序执行可避免后台线程抢占前台实时预览的 Rayon 线程池。
+    out.chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let lat = -0.5 * pi + (y as f64 + 0.5) / hf * pi;
+        let (slat, clat) = lat.sin_cos();
+        for (x, dst) in row.iter_mut().enumerate() {
+            let lon = (x as f64 + 0.5) / wf * (2.0 * pi) - pi;
+            let (slon, clon) = lon.sin_cos();
+            let r_out = [clat * slon, slat, clat * clon];
+            let r_in = [
+                orientation[0][0] * r_out[0]
+                    + orientation[0][1] * r_out[1]
+                    + orientation[0][2] * r_out[2],
+                orientation[1][0] * r_out[0]
+                    + orientation[1][1] * r_out[1]
+                    + orientation[1][2] * r_out[2],
+                orientation[2][0] * r_out[0]
+                    + orientation[2][1] * r_out[1]
+                    + orientation[2][2] * r_out[2],
+            ];
+            let lat_in = r_in[1].clamp(-1.0, 1.0).asin();
+            let lon_in = r_in[0].atan2(r_in[2]);
+            let u = ((lon_in + pi) / (2.0 * pi)).rem_euclid(1.0);
+            let v = ((lat_in + 0.5 * pi) / pi).clamp(0.0, 1.0);
+            let xi = ((u * wf - 0.5).round() as i32).rem_euclid(w as i32) as usize;
+            let yi = ((v * hf - 0.5).round() as i32).clamp(0, h as i32 - 1) as usize;
+
+            let pt = &remap.points[yi * w + xi];
+            let mv = (pt.valid & MASTER_VALID) != 0;
+            let sv = (pt.valid & SLAVE_VALID) != 0;
+            let val = if mv && sv {
+                let mw = pt.master_weight;
+                master.sample_bilinear(pt.master_x, pt.master_y) * mw
+                    + slave.sample_bilinear(pt.slave_x, pt.slave_y) * (1.0 - mw)
+            } else if mv {
+                master.sample_bilinear(pt.master_x, pt.master_y)
+            } else if sv {
+                slave.sample_bilinear(pt.slave_x, pt.slave_y)
+            } else {
+                0.0
+            };
+            *dst = val.clamp(0.0, 255.0) as u8;
         }
-        let cx = f64::from(x).clamp(0.0, (bw - 1) as f64);
-        let cy = f64::from(y).clamp(0.0, (bh - 1) as f64);
-        let x0 = cx.floor() as usize;
-        let y0 = cy.floor() as usize;
-        let x1 = (x0 + 1).min(bw - 1);
-        let y1 = (y0 + 1).min(bh - 1);
-        let tx = (cx - x0 as f64) as f32;
-        let ty = (cy - y0 as f64) as f32;
-        let r0 = y0 * bw;
-        let r1 = y1 * bw;
-        // P010 左对齐高 10 位 → 缩放到 [0, 255]
-        let p00 = f32::from(buf.luma[r0 + x0] >> 8);
-        let p10 = f32::from(buf.luma[r0 + x1] >> 8);
-        let p01 = f32::from(buf.luma[r1 + x0] >> 8);
-        let p11 = f32::from(buf.luma[r1 + x1] >> 8);
-        let top = p00 + (p10 - p00) * tx;
-        let bot = p01 + (p11 - p01) * tx;
-        top + (bot - top) * ty
-    };
-
-    out.par_chunks_exact_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let lat = -0.5 * pi + (y as f64 + 0.5) / hf * pi;
-            let (slat, clat) = lat.sin_cos();
-            for (x, dst) in row.iter_mut().enumerate() {
-                let lon = (x as f64 + 0.5) / wf * (2.0 * pi) - pi;
-                let (slon, clon) = lon.sin_cos();
-                let r_out = [clat * slon, slat, clat * clon];
-                let r_in = [
-                    orientation[0][0] * r_out[0]
-                        + orientation[0][1] * r_out[1]
-                        + orientation[0][2] * r_out[2],
-                    orientation[1][0] * r_out[0]
-                        + orientation[1][1] * r_out[1]
-                        + orientation[1][2] * r_out[2],
-                    orientation[2][0] * r_out[0]
-                        + orientation[2][1] * r_out[1]
-                        + orientation[2][2] * r_out[2],
-                ];
-                let lat_in = r_in[1].clamp(-1.0, 1.0).asin();
-                let lon_in = r_in[0].atan2(r_in[2]);
-                let u = ((lon_in + pi) / (2.0 * pi)).rem_euclid(1.0);
-                let v = ((lat_in + 0.5 * pi) / pi).clamp(0.0, 1.0);
-                let xi = ((u * wf - 0.5).round() as i32).rem_euclid(w as i32) as usize;
-                let yi = ((v * hf - 0.5).round() as i32).clamp(0, h as i32 - 1) as usize;
-
-                let pt = &remap.points[yi * w + xi];
-                let mv = (pt.valid & MASTER_VALID) != 0;
-                let sv = (pt.valid & SLAVE_VALID) != 0;
-                let val = if mv && sv {
-                    let mw = pt.master_weight;
-                    sample_luma(master, pt.master_x, pt.master_y) * mw
-                        + sample_luma(slave, pt.slave_x, pt.slave_y) * (1.0 - mw)
-                } else if mv {
-                    sample_luma(master, pt.master_x, pt.master_y)
-                } else if sv {
-                    sample_luma(slave, pt.slave_x, pt.slave_y)
-                } else {
-                    0.0
-                };
-                *dst = val.clamp(0.0, 255.0) as u8;
-            }
-        });
+    });
 }
 
 /// 对真实 `.osv` 素材执行 GOP 跳跃式快速视觉-IMU 速度方向分析。
 ///
-/// - 仅在采样 GOP 解码短帧对（跳过 80%+ 非采样帧硬件解码），1 分钟素材约 0.5–1.5s 完成；
+/// - 仅保留双视频流并启用原生 `CVPixelBuffer` 零拷贝（免除每帧 88.5MB `P010Buffer` 分配拷贝），
+///   仅在采样 GOP 解码短帧对，对前台实时预览近零内存带宽干扰；
 /// - 自动适配 `oq102` 双目角色交换；
 /// - 随时响应 `cancel` 标志中断，并通过 `on_progress` 回调上报 `0.0..=1.0` 进度。
 pub fn analyze_clip_velocity(
@@ -1439,9 +1406,17 @@ pub fn analyze_clip_velocity(
     let path_str = path.to_string_lossy();
     let mut demuxer = Demuxer::open(&path_str).ok()?;
     let info = demuxer.info().clone();
+    demuxer.retain_streams(&[
+        info.camera_streams[0].stream_index,
+        info.camera_streams[1].stream_index,
+    ]);
     let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
-    let mut decoder =
-        DualEyeDecoder::new_with_swap(&info.camera_streams[1], &info.camera_streams[0], swap_eyes)?;
+    let mut decoder = DualEyeDecoder::new_with_swap_and_native(
+        &info.camera_streams[1],
+        &info.camera_streams[0],
+        swap_eyes,
+        cfg!(target_vendor = "apple"),
+    )?;
 
     let master_w = info.camera_streams[1].width as usize;
     let master_h = info.camera_streams[1].height as usize;
@@ -1468,12 +1443,11 @@ pub fn analyze_clip_velocity(
 
     let fps = imu_track.fps().clamp(1.0, 240.0);
     let total_frames = rotations.len();
-    let pair_gap = ((fps * 0.14).round() as usize).clamp(2, 6);
+    let pair_gap = ((fps * 0.18).round() as usize).clamp(3, 7);
     let max_pair_gap = pair_gap + 4;
     // 每个采样 GOP 仅解前 burst_len 帧（留 B 帧重排余量），其余帧直接跳过。
     let burst_len = pair_gap + 5;
-    // 连续流式采样步长（约每 0.35s 一对，总计约 80 对上限），中短素材获得 ~3Hz 密集锚点。
-    let seq_stride = ((total_frames / 80).max((fps * 0.35).round() as usize)).max(pair_gap + 2);
+    let seq_stride = ((total_frames / 60).max((fps * 0.40).round() as usize)).max(pair_gap + 2);
 
     let mut observations: Vec<VelocityObservation> = Vec::new();
     let mut gray_a = vec![0u8; FLOW_ERP_WIDTH * FLOW_ERP_HEIGHT];
@@ -1499,8 +1473,6 @@ pub fn analyze_clip_velocity(
         let Some((fa, pair_a)) = frames.front() else {
             return;
         };
-        // 严格限制基线在 [2, pair_gap + 4] 帧内，并择优选最接近 pair_gap 的配对帧，
-        // 彻底杜绝跨 GOP 残帧错配（基线 > 1s 超出 ±12° 光流搜索窗产生野值跳变）。
         let Some((fb, pair_b)) = frames
             .iter()
             .skip(1)
@@ -1512,25 +1484,23 @@ pub fn analyze_clip_velocity(
         };
         let ia = (*fa).min(orientations.len() - 1);
         let ib = (*fb).min(orientations.len() - 1);
-        render_stabilized_gray_erp(
-            &remap,
-            &pair_a.master,
-            &pair_a.slave,
-            &orientations[ia],
-            &mut gray_a,
-        );
-        render_stabilized_gray_erp(
-            &remap,
-            &pair_b.master,
-            &pair_b.slave,
-            &orientations[ib],
-            &mut gray_b,
-        );
-        let mid = (ia + ib) / 2;
-        if let Some(o) =
-            estimate_spherical_foe(&gray_a, &gray_b, FLOW_ERP_WIDTH, FLOW_ERP_HEIGHT, mid)
-        {
-            obs_out.push(o);
+        let ok_a = pair_a
+            .with_luma_plane_views(|mv, sv| {
+                render_stabilized_gray_erp(&remap, mv, sv, &orientations[ia], &mut gray_a);
+            })
+            .is_some();
+        let ok_b = pair_b
+            .with_luma_plane_views(|mv, sv| {
+                render_stabilized_gray_erp(&remap, mv, sv, &orientations[ib], &mut gray_b);
+            })
+            .is_some();
+        if ok_a && ok_b {
+            let mid = (ia + ib) / 2;
+            if let Some(o) =
+                estimate_spherical_foe(&gray_a, &gray_b, FLOW_ERP_WIDTH, FLOW_ERP_HEIGHT, mid)
+            {
+                obs_out.push(o);
+            }
         }
         frames.clear();
     };
@@ -1553,11 +1523,9 @@ pub fn analyze_clip_velocity(
             if eye == 0 && detected_gop_len.is_none() {
                 let glen = in_gop[0];
                 detected_gop_len = Some(glen);
-                // 常见闭合短 GOP（<= 75 帧）且长素材（> 25 秒）时启用 GOP 跳跃加速；
-                // 25 秒内中短素材走连续硬解以获得更高密度的 ~3Hz 视觉 FOE 采样。
-                if glen >= burst_len && glen <= 75 && total_frames > (fps * 25.0) as usize {
+                if glen >= burst_len && glen <= 75 && total_frames > (fps * 12.0) as usize {
                     let est_gops = (total_frames / glen.max(1)).max(1);
-                    gop_stride = (est_gops / 60).max(1);
+                    gop_stride = (est_gops / 42).max(1);
                     use_gop_skip = true;
                 }
             }
