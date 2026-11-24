@@ -251,7 +251,7 @@ fn make_camera(
 /// 未知机型返回 [`ErrorCode::Unsupported`]。
 pub fn parse_product_model(schema: &str, product_name: &str) -> Result<ProductModel> {
     match schema {
-        "oq101" => Ok(ProductModel::Oq101),
+        "oq101" | "oqb101" => Ok(ProductModel::Oq101),
         "oq102" => Ok(ProductModel::Oq102),
         _ => Err(Error::new(
             domain::CONTRACTS,

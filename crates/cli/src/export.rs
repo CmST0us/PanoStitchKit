@@ -17,21 +17,24 @@ use std::sync::Arc;
 
 use pano_assembly::{
     ClipTransportOptions, GopEyePlan, HighPrecisionAssets, K_HIGH_PRECISION_BLEND_STAGE,
-    K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, Machine, MachineOptions, Studio1211Assets,
-    attach_high_precision_compensation, attach_oq101_compensation, attach_oq101_geometry,
-    build_high_precision_chain_graph, build_traditional_chain_graph,
-    high_precision_attachments_for_session, high_precision_compensation_exchange,
-    make_oq101_geometry_sources, precompute_oq101_global_rotations, register_studio1211,
-    register_traditional, studio1211_eye_roles_swapped, traditional_attachments_with_reframe,
-    transport_clip, upload_oq101_clip_resources,
+    K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, LensMode, Machine, MachineOptions,
+    Studio1211Assets, attach_high_precision_compensation, attach_oq101_compensation,
+    attach_oq101_geometry, build_high_precision_chain_graph, build_traditional_chain_graph,
+    has_full_eis_timing, high_precision_attachments_for_session,
+    high_precision_compensation_exchange, make_oq101_geometry_sources,
+    precompute_oq101_global_rotations, register_studio1211, register_traditional,
+    studio1211_eye_roles_swapped, traditional_attachments_with_reframe, transport_clip,
+    upload_oq101_clip_resources_with_lens_mode,
 };
 use pano_camera_dji::read_video_metadata;
 use pano_camera_dji::video_metadata::VideoMetadata;
-use pano_container_mp4::{HevcMuxer, MuxerConfig, PixelRange, StreamFormat};
-use pano_container_osv::{Demuxer, MediaKind, Rational};
+use pano_container_mp4::{
+    HevcMuxer, MuxerConfig, PixelRange, StreamFormat, is_supported_audio_stream,
+};
+use pano_container_osv::{Demuxer, MediaKind};
 use pano_contracts::{
-    CameraDescriptor, CameraIntrinsics, CameraRig, CaptureDescriptor, ChannelOrder, ColorSpec,
-    GlobalRotation3, ImageDescriptor, InteropKind, LensModel, Rect, ReframeCamera,
+    CameraDescriptor, CameraIntrinsics, CameraRig, CaptureDescriptor, ChannelOrder, ColorRange,
+    ColorSpec, GlobalRotation3, ImageDescriptor, InteropKind, LensModel, Rect, ReframeCamera,
     ReframeInterpolation, ReframeKeyframe, ReframeProjection, ReframeTrack, ResourceDomainId,
     SampleType, Transform, VideoDecoderRequest, VideoEncoderRequest, VisibilityPlanOptions,
     capabilities, domains,
@@ -87,6 +90,7 @@ struct Options {
     no_cuda: bool,
     gpu_p010_input: bool,
     force_nv12: bool,
+    force_10bit: bool,
     serial: bool,
     cpu_compensation: bool,
     cpu_compensation_statistics: bool,
@@ -110,6 +114,7 @@ struct Options {
     reframe_projection: ReframeProjection,
     reframe_keyframes: String,
     no_gop_skip: bool,
+    lens_mode: LensMode,
 }
 
 impl Default for Options {
@@ -140,6 +145,7 @@ impl Default for Options {
             no_cuda: false,
             gpu_p010_input: false,
             force_nv12: false,
+            force_10bit: false,
             serial: false,
             cpu_compensation: false,
             cpu_compensation_statistics: false,
@@ -163,6 +169,7 @@ impl Default for Options {
             reframe_projection: ReframeProjection::Perspective,
             reframe_keyframes: String::new(),
             no_gop_skip: false,
+            lens_mode: LensMode::Default,
         }
     }
 }
@@ -172,6 +179,7 @@ fn print_usage() {
         "用法：pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]\n\n\
         选项：\n  \
         --resources DIR     已提取的算法资源根（遮罩、标定及可选模型）。必须提供。\n  \
+        --lens-mode MODE    镜头配件模式：default / lens-protector / underwater / above-water\n  \
         --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n  \
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
         --ai-flow           显式使用内部 AI 光流链（PISFlowAi）\n  \
@@ -189,7 +197,8 @@ fn print_usage() {
         --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n  \
         --gpu-p010-input     Linux 普通/AI 实验路径：上传 P010 并在 GLES 转色（像素可能有差异）\n  \
         --no-cuda            不探测 NVIDIA CUDA/NVDEC/NVENC 后端\n  \
-        --nv12               强制 8-bit NV12/Main 出口（诊断用，默认 Main10）\n  \
+        --nv12               强制 8-bit NV12/Main 出口（默认跟随源位深）\n  \
+        --10bit              强制 10-bit P010/Main10 出口（默认跟随源位深）\n  \
         --allow-software     允许软件编码器（默认要求硬件加速）\n  \
         --overwrite          覆盖已存在的输出文件\n  \
         --deny-host-transfer 不允许经由主机内存连接两个资源域\n  \
@@ -297,6 +306,22 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
         match arg.as_str() {
             "--preview-viewport" => options.viewport = true,
             "--resources" => options.resource_root = next()?,
+            "--lens-mode" => {
+                let m = next()?;
+                options.lens_mode = match m.as_str() {
+                    "default" => LensMode::Default,
+                    "lens-protector" | "lens_protector" => LensMode::LensProtector,
+                    "underwater" | "under_water" => LensMode::Underwater,
+                    "above-water" | "above_water" => LensMode::AboveWater,
+                    _ => {
+                        return Err(Error::new(
+                            domain::RUNTIME,
+                            ErrorCode::InvalidArgument,
+                            "--lens-mode 仅支持 default / lens-protector / underwater / above-water",
+                        ));
+                    }
+                };
+            }
             "--rknn-model" => options.rknn_model = next()?,
             "--coreml-model" => options.coreml_model = next()?,
             "--ai-flow" => options.ai_flow = true,
@@ -380,7 +405,14 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--host-only" => options.host_only = true,
             "--gpu-p010-input" => options.gpu_p010_input = true,
             "--no-cuda" => options.no_cuda = true,
-            "--nv12" => options.force_nv12 = true,
+            "--nv12" => {
+                options.force_nv12 = true;
+                options.force_10bit = false;
+            }
+            "--10bit" => {
+                options.force_10bit = true;
+                options.force_nv12 = false;
+            }
             "--allow-software" => options.require_hardware_encoder = false,
             "--overwrite" => options.overwrite = true,
             "--deny-host-transfer" => options.allow_host_transfer = false,
@@ -642,6 +674,7 @@ fn facts_of(metadata: &VideoMetadata) -> Oq101MetadataFacts {
         has_eis_timing: metadata.clip.imu_sampling_rate.is_some()
             && metadata.clip.lro_value.is_some()
             && metadata.eis_itd_value.is_some(),
+        allow_static_fallback: true,
     }
 }
 
@@ -855,11 +888,27 @@ fn run(options: &Options) -> Result<()> {
         register_traditional(&mut machine)?;
     }
 
+    let has_eis = has_full_eis_timing(&metadata);
+    let effective_global_rotation = options.global_rotation && has_eis;
+    if !has_eis {
+        report!("提示：素材缺少完整 IMU/EIS 时序，回退到静态出厂标定几何（跳过动态增稳）");
+    }
+
+    let source_bits = slave_stream.bit_depth();
+    let fps_reduced = master_stream.average_frame_rate.reduced();
+    let (fps_num, fps_den) = if fps_reduced.numerator > 0 && fps_reduced.denominator > 0 {
+        (fps_reduced.numerator as u32, fps_reduced.denominator as u32)
+    } else {
+        (30, 1)
+    };
+
     // 探问编码器与解码器
     let mut graph_options = Oq101GraphOptions {
         transcode: true,
         color_adjust: options.color_adjust,
-        global_rotation: options.global_rotation,
+        global_rotation: effective_global_rotation,
+        color: slave_stream.color,
+        decode_bits_per_sample: source_bits,
         ..Default::default()
     };
 
@@ -882,8 +931,8 @@ fn run(options: &Options) -> Result<()> {
             input: *desc,
             input_domain,
             average_bitrate: options.bitrate,
-            frame_rate_numerator: 30,
-            frame_rate_denominator: 1,
+            frame_rate_numerator: fps_num,
+            frame_rate_denominator: fps_den,
             require_hardware: options.require_hardware_encoder,
             ..Default::default()
         };
@@ -900,16 +949,36 @@ fn run(options: &Options) -> Result<()> {
         false
     };
 
-    if options.viewport || (!options.force_nv12 && check_encoder(&p010_desc, domains::HOST)) {
-        graph_options.encode_input = Oq101EncodeInput::P010;
+    let prefer_10bit = options.force_10bit || (!options.force_nv12 && source_bits >= 10);
+    if options.viewport {
+        graph_options.encode_input = if prefer_10bit {
+            Oq101EncodeInput::P010
+        } else {
+            Oq101EncodeInput::Nv12
+        };
+    } else if prefer_10bit {
+        if check_encoder(&p010_desc, domains::HOST) {
+            graph_options.encode_input = Oq101EncodeInput::P010;
+        } else if check_encoder(&nv12_desc, domains::HOST) {
+            graph_options.encode_input = Oq101EncodeInput::Nv12;
+            report!("编码器不接受 P010 输入，出口降级为 NV12 (8-bit)");
+        } else {
+            return Err(Error::new(
+                domain::RUNTIME,
+                ErrorCode::Unsupported,
+                "当前机器没有编码器接受 P010 或 NV12 格式",
+            ));
+        }
     } else if check_encoder(&nv12_desc, domains::HOST) {
         graph_options.encode_input = Oq101EncodeInput::Nv12;
-        report!("编码器不接受 P010 输入，出口降级为 NV12 (8-bit)");
+    } else if check_encoder(&p010_desc, domains::HOST) {
+        graph_options.encode_input = Oq101EncodeInput::P010;
+        report!("编码器不接受 NV12 输入，出口升级为 P010 (10-bit)");
     } else {
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::Unsupported,
-            "当前机器没有编码器接受 P010 或 NV12 格式",
+            "当前机器没有编码器接受 NV12 或 P010 格式",
         ));
     }
 
@@ -935,6 +1004,7 @@ fn run(options: &Options) -> Result<()> {
             codec: "hevc".to_string(),
             configuration: hvcc.to_vec(),
             output_domain: target_domain,
+            color: slave_stream.color,
         };
         for reg in machine.registry().candidates(capabilities::VIDEO_DECODING) {
             if let Ok(factory) = machine
@@ -973,14 +1043,18 @@ fn run(options: &Options) -> Result<()> {
         && decode_domain == pano_provider_metal::METAL_DOMAIN
     {
         graph_options.decode_output = Oq101DecodeOutput::NativeMetalP010;
-        report!("DirectReframe 启用 Apple Metal 零拷贝原生 P010（跳过 P010→RGBA16Float 展开）");
+        let fmt_label = if source_bits == 8 { "NV12" } else { "P010" };
+        report!("DirectReframe 启用 Apple Metal 零拷贝原生 {fmt_label}（跳过 {fmt_label}→RGBA16Float 展开）");
     }
 
     let direct_p010_output = options.reframe
         && cfg!(target_vendor = "apple")
         && !options.host_only
         && !options.viewport
-        && graph_options.encode_input == Oq101EncodeInput::P010
+        && matches!(
+            graph_options.encode_input,
+            Oq101EncodeInput::P010 | Oq101EncodeInput::Nv12
+        )
         && decode_domain == pano_provider_metal::METAL_DOMAIN;
     if options.reframe {
         graph_options.reframe = Some(Oq101ReframeOptions {
@@ -1004,7 +1078,7 @@ fn run(options: &Options) -> Result<()> {
         } else {
             parse_reframe_keyframes(&options.reframe_keyframes, options.reframe_projection)?
         };
-        let rotations = if options.global_rotation {
+        let rotations = if effective_global_rotation {
             let sources = make_oq101_geometry_sources(&metadata, &configuration)?;
             precompute_oq101_global_rotations(
                 &metadata,
@@ -1014,32 +1088,41 @@ fn run(options: &Options) -> Result<()> {
             )?
         } else {
             let total = if options.frame_pairs > 0 {
-                options.frame_pairs.min(metadata.imu_frames.len())
+                options.frame_pairs
             } else {
                 metadata.imu_frames.len()
             };
             vec![GlobalRotation3::default(); total]
         };
-        let plan_options = VisibilityPlanOptions {
-            output_width: effective_output_width as u32,
-            output_height: effective_output_height as u32,
-            stitch_width: stitch_width_ratio,
-            warmup_frames: if options.high_precision { 3 } else { 2 },
-            cpst_ramp_frames: 4,
-            ..VisibilityPlanOptions::default()
+        let schedule = if rotations.is_empty() {
+            Oq101ReframeSchedule::unscheduled(
+                track,
+                effective_output_width as u32,
+                effective_output_height as u32,
+            )?
+        } else {
+            let plan_options = VisibilityPlanOptions {
+                output_width: effective_output_width as u32,
+                output_height: effective_output_height as u32,
+                stitch_width: stitch_width_ratio,
+                warmup_frames: if options.high_precision { 3 } else { 2 },
+                cpst_ramp_frames: 4,
+                ..VisibilityPlanOptions::default()
+            };
+            let s = Oq101ReframeSchedule::build(&rotations, track, &plan_options)?;
+            let summary = s.summary();
+            report!(
+                "DirectReframe 视锥规划：总帧 {} | 单目直出 {}（主目 {} / 副目 {}）| 预热 {} | 跨接缝 {} | 平均接缝弧宽 {:.1}%",
+                summary.total_frames,
+                summary.single_eye_master_frames + summary.single_eye_slave_frames,
+                summary.single_eye_master_frames,
+                summary.single_eye_slave_frames,
+                summary.warmup_frames,
+                summary.partial_seam_frames,
+                summary.average_seam_arc_fraction * 100.0
+            );
+            s
         };
-        let schedule = Oq101ReframeSchedule::build(&rotations, track, &plan_options)?;
-        let summary = schedule.summary();
-        report!(
-            "DirectReframe 视锥规划：总帧 {} | 单目直出 {}（主目 {} / 副目 {}）| 预热 {} | 跨接缝 {} | 平均接缝弧宽 {:.1}%",
-            summary.total_frames,
-            summary.single_eye_master_frames + summary.single_eye_slave_frames,
-            summary.single_eye_master_frames,
-            summary.single_eye_slave_frames,
-            summary.warmup_frames,
-            summary.partial_seam_frames,
-            summary.average_seam_arc_fraction * 100.0
-        );
         Some(schedule)
     } else {
         None
@@ -1302,6 +1385,7 @@ fn run(options: &Options) -> Result<()> {
             codec: "hevc".to_string(),
             configuration: stream.hvcc.clone(),
             output_domain: decode_domain,
+            color: stream.color,
         };
         session.open_decoder(eye_id, &dec_request)?;
     }
@@ -1318,8 +1402,8 @@ fn run(options: &Options) -> Result<()> {
         input: output_format,
         input_domain: enc_domain,
         average_bitrate: options.bitrate,
-        frame_rate_numerator: master_stream.average_frame_rate.numerator as u32,
-        frame_rate_denominator: master_stream.average_frame_rate.denominator as u32,
+        frame_rate_numerator: fps_num,
+        frame_rate_denominator: fps_den,
         require_hardware: options.require_hardware_encoder,
         ..Default::default()
     };
@@ -1336,11 +1420,12 @@ fn run(options: &Options) -> Result<()> {
     };
     let cylinder_device = device_of_stage(prepared.plan(), terminal_stage)?;
 
-    let mut resources = upload_oq101_clip_resources(
+    let mut resources = upload_oq101_clip_resources_with_lens_mode(
         &machine,
         pano_rect_device,
         &resource_root,
         &metadata.product_schema,
+        options.lens_mode,
         K_MASTER,
         K_SLAVE,
     )?;
@@ -1379,7 +1464,7 @@ fn run(options: &Options) -> Result<()> {
     let binding_options = Oq101BindingOptions {
         color_adjust: options.color_adjust && !traditional_flow,
         transcode: true,
-        global_rotation: options.global_rotation,
+        global_rotation: effective_global_rotation,
         encode_input: graph_options.encode_input,
         decode_output: graph_options.decode_output,
         seam_stage: if options.high_precision {
@@ -1523,21 +1608,19 @@ fn run(options: &Options) -> Result<()> {
         return Ok(());
     }
 
-    // 配置 MP4 封装器
+    // 配置 MP4 封装器（保持与源码流一致的色彩空间、量化范围与约分后的帧率/时基）
     let muxer_config = MuxerConfig {
         output_path: options.output.clone(),
         overwrite_existing: options.overwrite,
         width: effective_output_width as u32,
         height: effective_output_height as u32,
-        time_base: Rational::new(
-            master_stream.time_base.numerator,
-            master_stream.time_base.denominator,
-        ),
-        frame_rate: Rational::new(
-            master_stream.average_frame_rate.numerator,
-            master_stream.average_frame_rate.denominator,
-        ),
-        pixel_range: PixelRange::VideoRange,
+        time_base: master_stream.time_base.reduced(),
+        frame_rate: master_stream.average_frame_rate.reduced(),
+        pixel_range: if slave_stream.color.range == ColorRange::Full {
+            PixelRange::FullRange
+        } else {
+            PixelRange::VideoRange
+        },
         color: slave_stream.color,
         stream_format: if graph_options.encode_input == Oq101EncodeInput::P010 {
             StreamFormat::Main10Yuv420
@@ -1546,25 +1629,45 @@ fn run(options: &Options) -> Result<()> {
         },
     };
 
-    let audio_streams: Vec<_> = demuxer
+    let mut audio_streams = Vec::new();
+    for s in demuxer
         .info()
         .opaque_streams
         .iter()
         .filter(|s| s.media_kind == MediaKind::Audio)
-        .cloned()
-        .collect();
+    {
+        if is_supported_audio_stream(s) {
+            audio_streams.push(s.clone());
+        } else {
+            report!(
+                "警告：跳过暂不支持直通的音轨 stream={} codec={} ({} ch, {} Hz)",
+                s.stream_index,
+                s.codec_name,
+                s.channel_count,
+                s.sample_rate
+            );
+        }
+    }
     let audio_indices: Vec<i32> = audio_streams.iter().map(|s| s.stream_index).collect();
     let mut muxer = HevcMuxer::create_with_audio(&muxer_config, &audio_streams)?;
 
     let progress_cb = if options.progress_every > 0 {
         let every = options.progress_every;
-        // 整片导出（未指定 --frames，frame_pairs=0）时用真实视频帧数作进度总数，
-        // 与 capture.frame_count 同源（每视频帧恰有一条 IMU 帧）；否则进度恒为 X/0，
-        // 工作台解析成 X/1、第一帧即 100%，长任务看起来像卡死。
+        // 整片导出（未指定 --frames，frame_pairs=0）时优先用真实 IMU 帧数；无 IMU 延时摄影
+        // 素材按容器时长与帧率估算总帧数。
         let total = if options.frame_pairs > 0 {
             options.frame_pairs
-        } else {
+        } else if !metadata.imu_frames.is_empty() {
             metadata.imu_frames.len()
+        } else {
+            demuxer
+                .info()
+                .duration_microseconds
+                .filter(|&us| us > 0)
+                .map_or(0, |us| {
+                    ((us as f64 / 1_000_000.0) * (f64::from(fps_num) / f64::from(fps_den))).round()
+                        as usize
+                })
         };
         Some(Arc::new(move |done: usize| {
             if done % every == 0 {

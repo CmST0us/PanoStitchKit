@@ -66,16 +66,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pano_contracts::{
-    BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ConstP010Image, ConstPlaneView,
-    GlobalRotation3, ImageDescriptor, ImageSurface, MappedImageView, P010Image, PlaneView,
-    ResourceAccess, ResourceDomainId, ResourceLease, Rgba16FloatSpan, SampleType, TransferFunction,
-    WritableLease, bytes_per_pixel, immediate_completion,
+    BufferSurface, ChannelOrder, ColorRange, ComputeProviding, ComputeRequest, ConstP010Image,
+    ConstPlaneView, GlobalRotation3, ImageDescriptor, ImageSurface, MappedImageView, P010Image,
+    PlaneView, ResourceAccess, ResourceDomainId, ResourceLease, Rgba16FloatSpan, SampleType,
+    TransferFunction, WritableLease, bytes_per_pixel, immediate_completion, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::nv12_bt709::{Nv12Image, convert_rgba16_float_to_nv12};
 use pano_provider_host::p010_bt709::{
-    ConstRgba16FloatImage, Rgba16FloatImage, convert_p010_to_rgba16_float,
-    convert_rgba16_float_to_p010,
+    ConstRgba16FloatImage, Rgba16FloatImage, convert_p010_to_rgba16_float_with_parameters,
+    convert_rgba16_float_to_p010_with_parameters,
 };
 use pano_provider_host::{ImageSpan, render_global_rotation_rgba16_float, view_as_span};
 
@@ -746,6 +746,20 @@ fn plane_words_mut(
     Ok((words, plane.row_stride))
 }
 
+/// 第 `index` 个平面上 `rows` 行的只读字节视图（以及行跨度）。
+fn plane_bytes(
+    view: &dyn MappedImageView,
+    index: usize,
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(&[u8], usize)> {
+    let plane = view.plane(index)?;
+    let extent = plane_extent(plane.data, plane.row_stride, plane.height, rows, row_bytes)?;
+    // SAFETY: 平面在 `view` 存活期间有效，`extent` 字节落在映射内；只读，字节视图无对齐要求。
+    let bytes = unsafe { core::slice::from_raw_parts(plane.data.cast_const(), extent) };
+    Ok((bytes, plane.row_stride))
+}
+
 /// 第 `index` 个平面上 `rows` 行的可写字节视图（以及行跨度）。
 #[expect(
     clippy::mut_from_ref,
@@ -1122,7 +1136,8 @@ impl Studio1211HostCompute {
                     row_stride_bytes: chroma_stride,
                 },
             };
-            convert_rgba16_float_to_p010(&input, &mut converted)?;
+            let ycbcr = ycbcr_parameters(request.output.color, 10);
+            convert_rgba16_float_to_p010_with_parameters(&input, &mut converted, &ycbcr)?;
             // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
         }
         Ok(vec![
@@ -1194,44 +1209,91 @@ impl Studio1211HostCompute {
         // 对，只是两眼各带了另一只的颜色转换舍入。
         for (eye, (image, output)) in images.iter().zip(outputs.iter()).enumerate() {
             let descriptor = image.descriptor();
-            if !is_p010(descriptor) {
+            let nv12_input = is_nv12(descriptor);
+            if !is_p010(descriptor) && !nv12_input {
                 return Err(platform_error(
                     ErrorCode::IncompatibleSurface,
-                    "P010 转换的输入必须是 P010",
+                    "半平面 YUV 转换的输入必须是 P010 或 NV12",
                 )
                 .with("eye", eye));
             }
             if descriptor.width != params.width || descriptor.height != params.height {
                 return Err(platform_error(
                     ErrorCode::IncompatibleSurface,
-                    "P010 输入的尺寸与参数不一致",
+                    "半平面 YUV 输入的尺寸与参数不一致",
                 )
                 .with("eye", eye));
             }
             let view = self.access.map_read(image)?;
-            let (luma, luma_stride) = plane_words(view.as_ref(), 0, height, width * 2)?;
-            let (chroma, chroma_stride) = plane_words(view.as_ref(), 1, height / 2, width * 2)?;
             let target = self.access.map_output(output, &request.output)?;
             let (data, row_stride_bytes) = plane_words_mut(target.as_ref(), 0, height, width * 8)?;
-            let input = ConstP010Image {
-                width: params.width,
-                height: params.height,
-                luma: ConstPlaneView {
-                    data: luma,
-                    row_stride_bytes: luma_stride,
-                },
-                chroma: ConstPlaneView {
-                    data: chroma,
-                    row_stride_bytes: chroma_stride,
-                },
-            };
             let mut converted = Rgba16FloatImage {
                 data,
                 width: params.width,
                 height: params.height,
                 row_stride_bytes,
             };
-            convert_p010_to_rgba16_float(&input, &mut converted)?;
+            let ycbcr = ycbcr_parameters(descriptor.color, 10);
+            if nv12_input {
+                let (luma_bytes, luma_stride) = plane_bytes(view.as_ref(), 0, height, width)?;
+                let (chroma_bytes, chroma_stride) =
+                    plane_bytes(view.as_ref(), 1, height / 2, width)?;
+                let full_range = descriptor.color.range == ColorRange::Full;
+                let promote = |b: u8| -> u16 {
+                    if full_range {
+                        (u16::from(b) << 8) | u16::from(b)
+                    } else {
+                        u16::from(b) << 8
+                    }
+                };
+                let mut luma_u16 = vec![0_u16; width * height];
+                for row in 0..height {
+                    let src = &luma_bytes[row * luma_stride..row * luma_stride + width];
+                    let dst = &mut luma_u16[row * width..(row + 1) * width];
+                    for (out_px, &in_px) in dst.iter_mut().zip(src) {
+                        *out_px = promote(in_px);
+                    }
+                }
+                let chroma_rows = height / 2;
+                let mut chroma_u16 = vec![0_u16; width * chroma_rows];
+                for row in 0..chroma_rows {
+                    let src = &chroma_bytes[row * chroma_stride..row * chroma_stride + width];
+                    let dst = &mut chroma_u16[row * width..(row + 1) * width];
+                    for (out_px, &in_px) in dst.iter_mut().zip(src) {
+                        *out_px = promote(in_px);
+                    }
+                }
+                let input = ConstP010Image {
+                    width: params.width,
+                    height: params.height,
+                    luma: ConstPlaneView {
+                        data: &luma_u16,
+                        row_stride_bytes: width * 2,
+                    },
+                    chroma: ConstPlaneView {
+                        data: &chroma_u16,
+                        row_stride_bytes: width * 2,
+                    },
+                };
+                convert_p010_to_rgba16_float_with_parameters(&input, &mut converted, &ycbcr)?;
+            } else {
+                let (luma, luma_stride) = plane_words(view.as_ref(), 0, height, width * 2)?;
+                let (chroma, chroma_stride) =
+                    plane_words(view.as_ref(), 1, height / 2, width * 2)?;
+                let input = ConstP010Image {
+                    width: params.width,
+                    height: params.height,
+                    luma: ConstPlaneView {
+                        data: luma,
+                        row_stride_bytes: luma_stride,
+                    },
+                    chroma: ConstPlaneView {
+                        data: chroma,
+                        row_stride_bytes: chroma_stride,
+                    },
+                };
+                convert_p010_to_rgba16_float_with_parameters(&input, &mut converted, &ycbcr)?;
+            }
         }
         // host 上算完就是算完了：**已完成**的信号，与这个适配里另外几个 kernel 一致。给
         // 一个永不就绪的 Completion 会让下游一直等一个永远不会到的信号。

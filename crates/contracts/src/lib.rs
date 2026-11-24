@@ -26,7 +26,9 @@ pub mod resource_domain;
 pub mod warp_mesh;
 
 pub use access::Access;
-pub use bt709::{BT709_LIMITED_PARAMETERS, Bt709LimitedParameters, bt709_limited_parameters};
+pub use bt709::{
+    BT709_LIMITED_PARAMETERS, Bt709LimitedParameters, bt709_limited_parameters, ycbcr_parameters,
+};
 pub use buffer::{BufferDescriptor, BufferSurface, MappedBufferView};
 pub use camera::{
     CameraDescriptor, CameraIntrinsics, CameraRig, CaptureDescriptor, LensModel, ReadoutDirection,

@@ -2158,9 +2158,11 @@ impl PreviewEngine {
             None => true,
         };
         if rebuild {
+            let sensor_w = metadata.clip.sensor_width.unwrap_or(3840) as usize;
+            let sensor_h = metadata.clip.sensor_height.unwrap_or(3840) as usize;
             let config = Oq101Configuration {
-                input_width: 3840,
-                input_height: 3840,
+                input_width: sensor_w,
+                input_height: sensor_h,
                 mesh_width: 64,
                 mesh_height: 64,
                 ..Oq101Configuration::default()
@@ -2175,6 +2177,9 @@ impl PreviewEngine {
             });
         }
         let cache = self.orientation_cache.as_mut()?;
+        if cache.sources.static_fallback {
+            return None;
+        }
         let primary_len = match metadata.imu_frames.first() {
             Some(first) => metadata
                 .imu_frames

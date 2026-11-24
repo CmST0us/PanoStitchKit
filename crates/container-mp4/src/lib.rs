@@ -30,9 +30,9 @@ mod ffmpeg;
 mod unavailable;
 
 #[cfg(feature = "ffmpeg")]
-pub use ffmpeg::{HevcMuxer, available};
+pub use ffmpeg::{HevcMuxer, available, is_supported_audio_stream};
 #[cfg(not(feature = "ffmpeg"))]
-pub use unavailable::{HevcMuxer, available};
+pub use unavailable::{HevcMuxer, available, is_supported_audio_stream};
 
 pub use pano_container_osv::{PixelRange, Rational};
 

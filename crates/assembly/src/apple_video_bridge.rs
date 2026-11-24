@@ -63,7 +63,7 @@ mod sys_bridge {
 
     struct BridgeState {
         cache: sys::CVMetalTextureCacheRef,
-        pools: HashMap<(u32, u32), sys::CVPixelBufferPoolRef>,
+        pools: HashMap<(u32, u32, u8, bool), sys::CVPixelBufferPoolRef>,
     }
 
     // SAFETY: 结构内部指针在互斥锁保护下访问或释放。
@@ -106,11 +106,15 @@ mod sys_bridge {
             }
             // SAFETY: buffer 有效。
             let format = unsafe { sys::CVPixelBufferGetPixelFormatType(buffer) };
-            if format != sys::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+            let is_p010 = format == sys::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                || format == sys::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+            let is_nv12 = format == sys::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                || format == sys::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+            if !is_p010 && !is_nv12 {
                 return Err(Error::new(
                     domain::PLATFORM,
                     ErrorCode::IncompatibleSurface,
-                    "CVPixelBuffer 格式不是 10 位 BiPlanar P010",
+                    "CVPixelBuffer 格式不是双平面 P010 或 NV12",
                 ));
             }
             // SAFETY: buffer 有效。
@@ -144,8 +148,14 @@ mod sys_bridge {
             };
 
             for i in 0..2 {
-                // 20 = MTLPixelFormatR16Unorm, 60 = MTLPixelFormatRG16Unorm
-                let pixel_format: usize = if i == 0 { 20 } else { 60 };
+                // P010: 20 = MTLPixelFormatR16Unorm, 60 = MTLPixelFormatRG16Unorm
+                // NV12: 10 = MTLPixelFormatR8Unorm,  30 = MTLPixelFormatRG8Unorm
+                let pixel_format: usize = match (is_nv12, i) {
+                    (false, 0) => 20,
+                    (false, _) => 60,
+                    (true, 0) => 10,
+                    (true, _) => 30,
+                };
                 let plane_w = (desc.width / (i as u32 + 1)) as usize;
                 let plane_h = (desc.height / (i as u32 + 1)) as usize;
                 let mut texture_ref: sys::CVMetalTextureRef = core::ptr::null_mut();
@@ -187,15 +197,16 @@ mod sys_bridge {
             let mut state = self.state.lock().map_err(|_| {
                 Error::new(domain::PLATFORM, ErrorCode::InternalError, "获取锁失败")
             })?;
-            let key = (desc.width, desc.height);
+            let full_range = matches!(desc.color.range, pano_contracts::ColorRange::Full);
+            let key = (desc.width, desc.height, desc.bits_per_sample, full_range);
             let pool_ref = match state.pools.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    // 像素格式与尺寸必须显式写进 pixelBufferAttributes：全 NULL 会让
-                    // CVPixelBufferPoolCreate 直接失败。复用编码器侧的 P010 属性构造器。
-                    let pool_ref = pano_provider_apple_video::create_p010_pixel_buffer_pool(
+                    let pool_ref = pano_provider_apple_video::create_semi_planar_pixel_buffer_pool(
                         desc.width,
                         desc.height,
+                        desc.bits_per_sample,
+                        desc.color.range,
                     )?;
                     *entry.insert(pool_ref)
                 }

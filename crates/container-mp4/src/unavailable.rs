@@ -26,6 +26,12 @@ pub fn available() -> bool {
     false
 }
 
+/// 音轨是否受本 MP4 封装器支持直通。
+#[must_use]
+pub fn is_supported_audio_stream(_stream: &OpaqueStreamInfo) -> bool {
+    false
+}
+
 /// HEVC + AAC 的 MP4 封装器。本构建没有 `FFmpeg`，因此不存在实例。
 #[derive(Debug)]
 pub struct HevcMuxer {

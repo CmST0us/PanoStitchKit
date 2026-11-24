@@ -57,6 +57,8 @@ pub struct HevcEncoderConfig {
     pub frame_rate_denominator: u32,
     /// 颜色学。三项都必须有对应的 `VideoToolbox` 常量，否则创建失败。
     pub color: ColorSpec,
+    /// 有效位深（8 = HEVC Main NV12，10 = HEVC Main10 P010）。默认 10。
+    pub bits_per_sample: u8,
     /// 实时模式。
     pub real_time: bool,
     /// 未设置时完全沿用编码器在给定码率下的默认策略。
@@ -79,6 +81,7 @@ impl Default for HevcEncoderConfig {
             frame_rate_numerator: 30000,
             frame_rate_denominator: 1001,
             color: ColorSpec::default(),
+            bits_per_sample: 10,
             real_time: true,
             quality: None,
             prioritize_speed_over_quality: false,
@@ -119,6 +122,13 @@ pub fn validate_encoder_config(config: &HevcEncoderConfig) -> Status {
             "码率、关键帧间隔与帧率分子分母都必须大于零",
         ));
     }
+    if config.bits_per_sample != 8 && config.bits_per_sample != 10 {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::InvalidArgument,
+            "编码位深只支持 8 (Main/NV12) 或 10 (Main10/P010)",
+        ));
+    }
     if config
         .quality
         .is_some_and(|quality| !quality.is_finite() || !(0.0..=1.0).contains(&quality))
@@ -130,4 +140,184 @@ pub fn validate_encoder_config(config: &HevcEncoderConfig) -> Status {
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod apple_compat_tests {
+    use super::*;
+    use crate::hevc_decoder::{HevcDecoder, HevcDecoderConfig};
+    use pano_contracts::{
+        ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, ConstP010Image, ConstPlaneView,
+        TransferFunction,
+    };
+    use pano_core::{MediaTime, Status, clocks};
+
+    fn roundtrip_p010(width: u32, height: u32, color: ColorSpec) -> Status {
+        let encoder = HevcEncoder::create(&HevcEncoderConfig {
+            width,
+            height,
+            average_bitrate: 10_000_000,
+            frame_rate_numerator: 30,
+            frame_rate_denominator: 1,
+            bits_per_sample: 10,
+            color,
+            require_hardware: true,
+            ..HevcEncoderConfig::default()
+        })?;
+
+        let y_val: u16 = if color.range == ColorRange::Full {
+            512 << 6
+        } else {
+            502 << 6
+        };
+        let luma = vec![y_val; (width * height) as usize];
+        let chroma = vec![512_u16 << 6; (width * height / 2) as usize];
+        let image = ConstP010Image {
+            width,
+            height,
+            luma: ConstPlaneView {
+                data: &luma,
+                row_stride_bytes: (width * 2) as usize,
+            },
+            chroma: ConstPlaneView {
+                data: &chroma,
+                row_stride_bytes: (width * 2) as usize,
+            },
+        };
+        let mut packets = Vec::new();
+        let pts = MediaTime::new_unchecked(0, 30, clocks::PRESENTATION);
+        let dur = MediaTime::new_unchecked(1, 30, clocks::PRESENTATION);
+        encoder.encode(&image, pts, dur, &mut packets)?;
+        encoder.finish(&mut packets)?;
+        assert!(!packets.is_empty());
+
+        let params = packets
+            .iter()
+            .find_map(|p| p.parameter_sets.clone())
+            .ok_or_else(|| {
+                Error::new(domain::PLATFORM, ErrorCode::InternalError, "编码输出缺少参数集")
+            })?;
+        let mut decoder = HevcDecoder::create(&HevcDecoderConfig {
+            parameter_sets: params,
+            color,
+            require_hardware: true,
+            retain_native: false,
+        })?;
+        let mut frames = Vec::new();
+        for pkt in &packets {
+            decoder.decode(
+                &pkt.data,
+                pkt.presentation_time,
+                pkt.decode_time,
+                pkt.duration,
+                &mut frames,
+            )?;
+        }
+        decoder.flush_gop(&mut frames)?;
+        assert_eq!(frames.len(), 1);
+        let host = frames[0].host.as_ref().ok_or_else(|| {
+            Error::new(domain::PLATFORM, ErrorCode::InternalError, "缺少解码主机帧")
+        })?;
+        assert_eq!(host.width, width);
+        assert_eq!(host.height, height);
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_hevc_roundtrip_8bit_nv12_and_10bit_hdr_and_full_range() -> Status {
+        if !video_toolbox_encoder_available() {
+            return Ok(());
+        }
+
+        // 1. 8-bit HEVC Main (NV12) Video Range & Full Range
+        for range in [ColorRange::Limited, ColorRange::Full] {
+            let color = ColorSpec {
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Bt709,
+                matrix: ColorMatrix::Bt709,
+                range,
+            };
+            let (w, h) = (640_u32, 640_u32);
+            let encoder = HevcEncoder::create(&HevcEncoderConfig {
+                width: w,
+                height: h,
+                average_bitrate: 6_000_000,
+                frame_rate_numerator: 30,
+                frame_rate_denominator: 1,
+                bits_per_sample: 8,
+                color,
+                require_hardware: true,
+                ..HevcEncoderConfig::default()
+            })?;
+            let luma = vec![128_u8; (w * h) as usize];
+            let chroma = vec![128_u8; (w * h / 2) as usize];
+            let mut packets = Vec::new();
+            encoder.encode_nv12(
+                &luma,
+                w as usize,
+                &chroma,
+                w as usize,
+                MediaTime::new_unchecked(0, 30, clocks::PRESENTATION),
+                MediaTime::new_unchecked(1, 30, clocks::PRESENTATION),
+                &mut packets,
+            )?;
+            encoder.finish(&mut packets)?;
+            assert!(!packets.is_empty());
+
+            let params = packets
+                .iter()
+                .find_map(|p| p.parameter_sets.clone())
+                .ok_or_else(|| {
+                    Error::new(domain::PLATFORM, ErrorCode::InternalError, "NV12 编码缺少参数集")
+                })?;
+            let mut decoder = HevcDecoder::create(&HevcDecoderConfig {
+                parameter_sets: params,
+                color,
+                require_hardware: true,
+                retain_native: true,
+            })?;
+            let mut frames = Vec::new();
+            for pkt in &packets {
+                decoder.decode(
+                    &pkt.data,
+                    pkt.presentation_time,
+                    pkt.decode_time,
+                    pkt.duration,
+                    &mut frames,
+                )?;
+            }
+            decoder.flush_gop(&mut frames)?;
+            assert_eq!(frames.len(), 1);
+            let native = frames[0].native.as_ref().ok_or_else(|| {
+                Error::new(domain::PLATFORM, ErrorCode::InternalError, "缺少原生 NV12 帧")
+            })?;
+            assert!(native.is_nv12());
+            assert_eq!(native.is_full_range(), range == ColorRange::Full);
+        }
+
+        // 2. 10-bit HEVC Main10 BT.2020 HLG (Limited), BT.2020 PQ (Limited), BT.709 Full Range
+        for color in [
+            ColorSpec {
+                primaries: ColorPrimaries::Bt2020,
+                transfer: TransferFunction::Hlg,
+                matrix: ColorMatrix::Bt2020Ncl,
+                range: ColorRange::Limited,
+            },
+            ColorSpec {
+                primaries: ColorPrimaries::Bt2020,
+                transfer: TransferFunction::Pq,
+                matrix: ColorMatrix::Bt2020Ncl,
+                range: ColorRange::Limited,
+            },
+            ColorSpec {
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Bt709,
+                matrix: ColorMatrix::Bt709,
+                range: ColorRange::Full,
+            },
+        ] {
+            roundtrip_p010(640, 640, color)?;
+        }
+        Ok(())
+    }
 }

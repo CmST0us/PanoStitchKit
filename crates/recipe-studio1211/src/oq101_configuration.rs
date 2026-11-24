@@ -125,14 +125,18 @@ pub struct Oq101Requirements {
 
 /// 调用方从元数据里取出来的事实。配方只看这些，不看容器。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "每个字段对应一项独立的元数据可用性事实或回退许可"
+)]
 pub struct Oq101MetadataFacts {
-    /// 产品 schema。与名字必须成对匹配，见 [`validate_oq101_facts`]。
+    /// 产品 schema。与名字必须兼容，见 [`validate_oq101_facts`]。
     pub product_schema: String,
-    /// 产品名。
+    /// 产品名（允许为空以兼容早期固件或简化封装）。
     pub product_name: String,
-    /// 传感器宽。必须与单眼输入尺寸一致——对不上说明选的素材与选项不是一套。
+    /// 传感器宽（像素；0 表示元数据未写入传感器尺寸，允许缩放/binning 模式与视频分辨率不同）。
     pub sensor_width: usize,
-    /// 传感器高。
+    /// 传感器高（像素）。
     pub sensor_height: usize,
     /// EIS 需要的标定是否齐备。缺一不可，所以合成一个布尔即可；具体缺哪一个由取
     /// 元数据的那一层报告。
@@ -141,6 +145,8 @@ pub struct Oq101MetadataFacts {
     pub has_imu_frames: bool,
     /// EIS 时序字段是否齐备。
     pub has_eis_timing: bool,
+    /// 是否允许在缺少 IMU / EIS 时序（如延时摄影或裁剪素材）时回退到静态出厂标定几何。
+    pub allow_static_fallback: bool,
 }
 
 /// 解析出的几何。
@@ -244,37 +250,73 @@ fn error(code: ErrorCode, message: &str) -> Error {
     Error::new(domain::CONTRACTS, code, message)
 }
 
+fn nearest_high_precision_width(target: usize) -> usize {
+    let mut best = HIGH_PRECISION_OUTPUT_WIDTHS[0];
+    let mut best_dist = target.abs_diff(best);
+    for &candidate in &HIGH_PRECISION_OUTPUT_WIDTHS[1..] {
+        let dist = target.abs_diff(candidate);
+        // 距离相等时倾向保留更高分辨率，避免无谓降采样。
+        if dist < best_dist || (dist == best_dist && candidate > best) {
+            best = candidate;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
 /// 素材事实是否满足这条链的前置条件。
 ///
 /// # Errors
 ///
-/// 产品 schema 与名字不成对匹配返回 [`ErrorCode::Unsupported`]；缺少 EIS 字段返回
-/// [`ErrorCode::InvalidFormat`]；传感器尺寸与输入不一致返回
+/// 产品 schema 与名字不兼容返回 [`ErrorCode::Unsupported`]；缺少标定或（非静态回退下）
+/// 缺少 EIS 字段返回 [`ErrorCode::InvalidFormat`]；传感器尺寸畸形返回
 /// [`ErrorCode::InvalidArgument`]。
 pub fn validate_oq101_facts(
     facts: &Oq101MetadataFacts,
     input_width: usize,
     input_height: usize,
 ) -> Status {
-    // schema 与产品名必须**成对**匹配：只对一个说明素材被改过或拼错了。
-    let oq101 = facts.product_schema == "oq101" && facts.product_name == "Osmo 360";
-    let oq102 = facts.product_schema == "oq102" && facts.product_name == "Osmo 360 II";
+    // 兼容 oq101 / oqb101（早期 Osmo 360 固件）与 oq102（Osmo 360 II），允许空产品名，
+    // 同时继续拦截跨机型混配（例如 oq101 + "Osmo 360 II"）。
+    let oq101 = matches!(facts.product_schema.as_str(), "oq101" | "oqb101")
+        && (facts.product_name.is_empty()
+            || facts.product_name == "Osmo 360"
+            || facts.product_name.eq_ignore_ascii_case("oq101")
+            || facts.product_name.eq_ignore_ascii_case("oqb101"));
+    let oq102 = facts.product_schema == "oq102"
+        && (facts.product_name.is_empty()
+            || facts.product_name == "Osmo 360 II"
+            || facts.product_name.eq_ignore_ascii_case("oq102"));
     if !oq101 && !oq102 {
         return Err(error(
             ErrorCode::Unsupported,
-            "这条链只接受 oq101 / Osmo 360 或 oq102 / Osmo 360 II",
+            "这条链只接受 oq101 / oqb101 (Osmo 360) 或 oq102 (Osmo 360 II)",
         ));
     }
-    if !facts.has_calibration || !facts.has_imu_frames || !facts.has_eis_timing {
+    if !facts.has_calibration {
+        return Err(error(
+            ErrorCode::InvalidFormat,
+            "元数据缺少出厂标定字段",
+        ));
+    }
+    if !facts.allow_static_fallback && (!facts.has_imu_frames || !facts.has_eis_timing) {
         return Err(error(
             ErrorCode::InvalidFormat,
             "元数据缺少 EIS 需要的标定、IMU 或时序字段",
         ));
     }
-    if facts.sensor_width != input_width || facts.sensor_height != input_height {
+    // 兼容传感器尺寸与编码分辨率不同的缩放/binning 模式（例如 3840 传感器录制 6K 3000×3000
+    // 或 4K 1920×1920）；两者同时为 0 表示元数据未写入，只给其一则视为畸形。
+    if (facts.sensor_width == 0) != (facts.sensor_height == 0) {
         return Err(error(
             ErrorCode::InvalidArgument,
-            "输入鱼眼尺寸与元数据记录的传感器尺寸不一致",
+            "元数据记录的传感器宽高不能仅有一项为零",
+        ));
+    }
+    if input_width == 0 || input_height == 0 {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "单颗鱼眼的输入宽高必须非零",
         ));
     }
     Ok(())
@@ -366,12 +408,20 @@ pub fn resolve_oq101_configuration(
         requirements: requested.clone(),
         configuration: Oq101Configuration::default(),
     };
+    let high_precision = resolved.requirements.stitch_mode == Oq101StitchMode::HighPrecision;
+    let traditional_flow = resolved.requirements.stitch_mode == Oq101StitchMode::TraditionalFlow;
     if resolved.requirements.output_width == 0 {
-        let Some(width) = resolved.requirements.input_width.checked_mul(2) else {
+        let Some(default_width) = resolved.requirements.input_width.checked_mul(2) else {
             return Err(error(ErrorCode::OutOfBounds, "默认输出宽度计算溢出"));
         };
-        resolved.requirements.output_width = width;
-        resolved.requirements.output_height = resolved.requirements.input_height;
+        if high_precision && !HIGH_PRECISION_OUTPUT_WIDTHS.contains(&default_width) {
+            let snapped = nearest_high_precision_width(default_width);
+            resolved.requirements.output_width = snapped;
+            resolved.requirements.output_height = snapped / 2;
+        } else {
+            resolved.requirements.output_width = default_width;
+            resolved.requirements.output_height = resolved.requirements.input_height;
+        }
     }
     if resolved.requirements.output_height.checked_mul(2)
         != Some(resolved.requirements.output_width)
@@ -381,8 +431,6 @@ pub fn resolve_oq101_configuration(
             "正式全景输出必须严格是 2:1",
         ));
     }
-    let high_precision = resolved.requirements.stitch_mode == Oq101StitchMode::HighPrecision;
-    let traditional_flow = resolved.requirements.stitch_mode == Oq101StitchMode::TraditionalFlow;
     if requested.fisheye_size != 0
         && (!traditional_flow
             || requested.compute_backend != Oq101ComputeBackend::OpenglEs
@@ -423,11 +471,26 @@ pub fn resolve_oq101_configuration(
             "显式重叠宽度只支持普通 GLES 链的 960/1920/3840/7680",
         ));
     }
-    // seam 的投影宽度跟着**单眼输入宽**，不跟着输出视口。
+    // seam 的投影宽度跟着**单眼输入宽**，不跟着输出视口；HighPrecision 仅随附
+    // 3840/6000/7680 三套 PostProcesser 模型包，非标准单眼宽度（如 5.7K 2880）自动对齐到
+    // 最近的合法模型包宽度。
     let seam_half_size = if requested.seam_width != 0 {
         requested.seam_width as f64 / 2.0
     } else if requested.fisheye_size != 0 {
         requested.fisheye_size as f64
+    } else if high_precision {
+        let natural_seam_width = resolved
+            .requirements
+            .input_width
+            .saturating_mul(2);
+        if limits
+            .high_precision_output_widths
+            .contains(&natural_seam_width)
+        {
+            resolved.requirements.input_width as f64
+        } else {
+            (nearest_high_precision_width(natural_seam_width) / 2) as f64
+        }
     } else {
         resolved.requirements.input_width as f64
     };
@@ -510,4 +573,66 @@ pub fn resolve_oq101_configuration(
     configuration.compute_backend = resolved.requirements.compute_backend;
     configuration.inference_backend = resolved.requirements.inference_backend;
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_facts() -> Oq101MetadataFacts {
+        Oq101MetadataFacts {
+            product_schema: "oq101".to_owned(),
+            product_name: "Osmo 360".to_owned(),
+            sensor_width: 3840,
+            sensor_height: 3840,
+            has_calibration: true,
+            has_imu_frames: true,
+            has_eis_timing: true,
+            allow_static_fallback: false,
+        }
+    }
+
+    #[test]
+    fn accepts_oqb101_and_binned_resolutions_and_rejects_cross_model_mismatch() {
+        let mut oqb = base_facts();
+        oqb.product_schema = "oqb101".to_owned();
+        oqb.product_name.clear();
+        assert!(validate_oq101_facts(&oqb, 1920, 1920).is_ok());
+        assert!(validate_oq101_facts(&oqb, 3000, 3000).is_ok());
+
+        let mut mismatch = base_facts();
+        mismatch.product_schema = "oq101".to_owned();
+        mismatch.product_name = "Osmo 360 II".to_owned();
+        assert!(validate_oq101_facts(&mismatch, 3840, 3840).is_err());
+
+        let mut timelapse = base_facts();
+        timelapse.has_imu_frames = false;
+        timelapse.has_eis_timing = false;
+        assert!(validate_oq101_facts(&timelapse, 3840, 3840).is_err());
+        timelapse.allow_static_fallback = true;
+        assert!(validate_oq101_facts(&timelapse, 3840, 3840).is_ok());
+    }
+
+    #[test]
+    fn high_precision_resolves_4k_6k_8k_and_snaps_5_7k_to_nearest_band() -> Result<()> {
+        let facts = base_facts();
+        for (eye, expected_out, expected_seam) in [
+            (1920_usize, 3840_usize, 3840_usize),
+            (3000, 6000, 6000),
+            (3840, 7680, 7680),
+            (2880, 6000, 6000),
+        ] {
+            let req = Oq101Requirements {
+                input_width: eye,
+                input_height: eye,
+                stitch_mode: Oq101StitchMode::HighPrecision,
+                resource_root: "/tmp".to_owned(),
+                ..Oq101Requirements::default()
+            };
+            let res = resolve_oq101_configuration(&req, &facts)?;
+            assert_eq!(res.configuration.output_width, expected_out);
+            assert_eq!(res.configuration.seam_width, expected_seam);
+        }
+        Ok(())
+    }
 }

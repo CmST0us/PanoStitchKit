@@ -107,9 +107,26 @@ impl NativePixelBuffer {
         unsafe { sys::CVPixelBufferGetPlaneCount(self.raw()) }
     }
 
-    /// 是否是双平面 video-range P010。
+    /// 是否是双平面 10-bit P010（video-range 或 full-range）。
     pub(crate) fn is_p010(&self) -> bool {
-        self.pixel_format() == crate::cf_support::P010_VIDEO_RANGE && self.plane_count() == 2
+        let format = self.pixel_format();
+        (format == crate::cf_support::P010_VIDEO_RANGE
+            || format == crate::cf_support::P010_FULL_RANGE)
+            && self.plane_count() == 2
+    }
+
+    /// 是否是双平面 8-bit NV12（video-range 或 full-range）。
+    pub(crate) fn is_nv12(&self) -> bool {
+        let format = self.pixel_format();
+        (format == crate::cf_support::NV12_VIDEO_RANGE
+            || format == crate::cf_support::NV12_FULL_RANGE)
+            && self.plane_count() == 2
+    }
+
+    /// 是否为 full-range 半平面像素格式。
+    pub(crate) fn is_full_range(&self) -> bool {
+        let format = self.pixel_format();
+        format == crate::cf_support::P010_FULL_RANGE || format == crate::cf_support::NV12_FULL_RANGE
     }
 }
 

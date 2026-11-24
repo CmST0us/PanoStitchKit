@@ -35,6 +35,7 @@ pano-container-isobmff = { path = "../container-isobmff" }
 pano-container-hevc = { path = "../container-hevc" }
 pano-container-mp4 = { path = "../container-mp4", features = ["ffmpeg"] }
 pano-container-osv = { path = "../container-osv", features = ["ffmpeg"] }
+pano-sys-ffmpeg = { path = "../sys-ffmpeg", features = ["ffmpeg"] }
 pano-camera-dji = { path = "../camera-dji" }
 
 pano-recipe-highprecision = { path = "../recipe-highprecision" }

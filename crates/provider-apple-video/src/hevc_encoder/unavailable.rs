@@ -61,6 +61,25 @@ impl HevcEncoder {
         Err(unavailable())
     }
 
+    /// 提交一帧 host NV12。
+    ///
+    /// # Errors
+    ///
+    /// 总是返回 [`ErrorCode::Unsupported`]。
+    #[expect(clippy::too_many_arguments, reason = "与 Apple 实现签名保持一致")]
+    pub fn encode_nv12(
+        &self,
+        _luma_data: &[u8],
+        _luma_row_stride: usize,
+        _chroma_data: &[u8],
+        _chroma_row_stride: usize,
+        _presentation_time: MediaTime,
+        _duration: MediaTime,
+        _completed: &mut Vec<Sample>,
+    ) -> Status {
+        Err(unavailable())
+    }
+
     /// 提交一帧原生输入。
     ///
     /// # Errors

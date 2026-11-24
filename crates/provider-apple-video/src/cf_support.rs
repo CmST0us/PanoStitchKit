@@ -10,7 +10,7 @@
 
 use core::ffi::c_void;
 
-use pano_contracts::{ColorMatrix, ColorPrimaries, ColorSpec, TransferFunction};
+use pano_contracts::{ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, TransferFunction};
 use pano_core::{ClockId, Error, ErrorCode, MediaTime, domain};
 use pano_sys_apple as sys;
 
@@ -31,10 +31,32 @@ pub(crate) const NO_ERR: sys::OSStatus = 0;
 /// 定义为 0。
 pub(crate) const CV_RETURN_SUCCESS: sys::CVReturn = 0;
 
-/// 只用 video-range P010。full-range 不是不能解，而是产品路径不用它——默默接受会让
-/// "范围标错"的码流一路走到底，颜色整体偏掉且不报错。
+/// 10-bit 4:2:0 半平面 video-range（P010）。
 pub(crate) const P010_VIDEO_RANGE: sys::OSType =
     sys::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+
+/// 10-bit 4:2:0 半平面 full-range（P010 full）。
+pub(crate) const P010_FULL_RANGE: sys::OSType =
+    sys::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+
+/// 8-bit 4:2:0 半平面 video-range（NV12）。
+pub(crate) const NV12_VIDEO_RANGE: sys::OSType =
+    sys::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
+/// 8-bit 4:2:0 半平面 full-range（NV12 full）。
+pub(crate) const NV12_FULL_RANGE: sys::OSType =
+    sys::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+
+/// 按位深（8/10）与范围（Limited/Full）选择 `CoreVideo` 双平面格式。
+pub(crate) const fn semi_planar_pixel_format(bits_per_sample: u8, range: ColorRange) -> sys::OSType {
+    let full = matches!(range, ColorRange::Full);
+    match (bits_per_sample, full) {
+        (8, false) => NV12_VIDEO_RANGE,
+        (8, true) => NV12_FULL_RANGE,
+        (_, true) => P010_FULL_RANGE,
+        (_, false) => P010_VIDEO_RANGE,
+    }
+}
 
 /// 可以作为 CF 对象交给 `CFRetain` / `CFRelease` 的原始指针。
 pub(crate) trait CfPointer: Copy {
@@ -224,16 +246,20 @@ fn set_dictionary_int(
     true
 }
 
-/// P010 video-range、带 `IOSurface` backing 与 Metal 兼容位的 pixel buffer 属性。
-pub(crate) fn p010_pixel_buffer_attributes(
+/// 4:2:0 半平面（8-bit NV12 或 10-bit P010，video/full range）、带 `IOSurface` backing 与 Metal
+/// 兼容位的 pixel buffer 属性。
+pub(crate) fn semi_planar_pixel_buffer_attributes(
     width: u32,
     height: u32,
+    bits_per_sample: u8,
+    range: ColorRange,
 ) -> Option<CfRef<sys::CFMutableDictionaryRef>> {
     let attributes = new_mutable_dictionary()?;
+    let pixel_format = semi_planar_pixel_format(bits_per_sample, range);
     if !set_dictionary_int(
         &attributes,
         sdk_constant!(kCVPixelBufferPixelFormatTypeKey),
-        i64::from(P010_VIDEO_RANGE),
+        i64::from(pixel_format),
     ) || !set_dictionary_int(
         &attributes,
         sdk_constant!(kCVPixelBufferWidthKey),
@@ -264,26 +290,28 @@ pub(crate) fn p010_pixel_buffer_attributes(
     Some(attributes)
 }
 
-/// 创建一个 P010 video-range、`IOSurface` backing、Metal 兼容的 `CVPixelBufferPool`。
+/// 创建一个 4:2:0 半平面（8-bit NV12 或 10-bit P010，Limited/Full）、`IOSurface` backing、
+/// Metal 兼容的 `CVPixelBufferPool`。
 ///
-/// 返回 **+1 引用**的池，调用方负责 `CFRelease`。像素格式与尺寸必须显式写进
-/// `pixelBufferAttributes`：传 NULL 属性会让 `CVPixelBufferPoolCreate` 直接失败
-/// （Metal 编码桥曾因此报“无法创建原生 P010 缓冲池”）。
+/// 返回 **+1 引用**的池，调用方负责 `CFRelease`。
 ///
 /// # Errors
 ///
 /// 属性构造失败或 `CVPixelBufferPoolCreate` 返回非零时返回错误。
-pub fn create_p010_pixel_buffer_pool(
+pub fn create_semi_planar_pixel_buffer_pool(
     width: u32,
     height: u32,
+    bits_per_sample: u8,
+    range: ColorRange,
 ) -> pano_core::Result<sys::CVPixelBufferPoolRef> {
-    let attributes = p010_pixel_buffer_attributes(width, height).ok_or_else(|| {
-        Error::new(
-            domain::PLATFORM,
-            ErrorCode::InternalError,
-            "无法构造 P010 像素缓冲属性",
-        )
-    })?;
+    let attributes = semi_planar_pixel_buffer_attributes(width, height, bits_per_sample, range)
+        .ok_or_else(|| {
+            Error::new(
+                domain::PLATFORM,
+                ErrorCode::InternalError,
+                "无法构造半平面像素缓冲属性",
+            )
+        })?;
     let mut pool: sys::CVPixelBufferPoolRef = core::ptr::null_mut();
     // SAFETY: allocator/poolAttributes 取默认（NULL）；pixelBufferAttributes 是刚构造的
     // 有效 CFDictionary；pool 是出参。成功时返回 +1 引用，由调用方释放。
@@ -299,11 +327,25 @@ pub fn create_p010_pixel_buffer_pool(
         return Err(Error::new(
             domain::PLATFORM,
             ErrorCode::InsufficientMemory,
-            "无法创建原生 P010 缓冲池",
+            "无法创建原生半平面缓冲池",
         )
         .with("CVReturn", status.to_string()));
     }
     Ok(pool)
+}
+
+/// 创建一个 P010 video-range、`IOSurface` backing、Metal 兼容的 `CVPixelBufferPool`。
+///
+/// 返回 **+1 引用**的池，调用方负责 `CFRelease`。
+///
+/// # Errors
+///
+/// 属性构造失败或 `CVPixelBufferPoolCreate` 返回非零时返回错误。
+pub fn create_p010_pixel_buffer_pool(
+    width: u32,
+    height: u32,
+) -> pano_core::Result<sys::CVPixelBufferPoolRef> {
+    create_semi_planar_pixel_buffer_pool(width, height, 10, ColorRange::Limited)
 }
 
 /// 原色对应的 `CoreMedia` 常量。未指定时没有对应值。
@@ -345,9 +387,8 @@ pub(crate) fn matrix_value(value: ColorMatrix) -> Option<sys::CFStringRef> {
     match value {
         ColorMatrix::Bt709 => Some(sdk_constant!(kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)),
         ColorMatrix::Bt2020Ncl => Some(sdk_constant!(kCMFormatDescriptionYCbCrMatrix_ITU_R_2020)),
-        // BT.601 在这条链上没有对应的 Apple 常量，也不该有：产品编的是 BT.709 / BT.2020。
-        // 它存在是为了让 RGA 那条路能如实说出自己在做什么。
-        ColorMatrix::Bt601 | ColorMatrix::Identity | ColorMatrix::Unspecified => None,
+        ColorMatrix::Bt601 => Some(sdk_constant!(kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4)),
+        ColorMatrix::Identity | ColorMatrix::Unspecified => None,
     }
 }
 

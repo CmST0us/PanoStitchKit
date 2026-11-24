@@ -60,12 +60,15 @@ pub struct DirectReframeUniforms {
     pub stitch_params: [f32; 4],
     /// `[cpst_weight, half_fov_rad, stereo_scale, 0.0]`。
     pub blend_params: [f32; 4],
-    /// BT.709 limited 矩阵与量化参数。
+    /// 输入鱼眼解码 YCbCr 矩阵与量化参数（支持 8-bit NV12 / 10-bit P010、BT.709 / BT.2020 / BT.601、Limited / Full）。
     pub bt709: Bt709LimitedParameters,
+    /// 输出半平面编码 YCbCr 矩阵与量化参数。
+    pub encode_ycbcr: Bt709LimitedParameters,
 }
 
-const _: () =
-    assert!(size_of::<DirectReframeUniforms>() == 7 * 16 + size_of::<Bt709LimitedParameters>());
+const _: () = assert!(
+    size_of::<DirectReframeUniforms>() == 7 * 16 + 2 * size_of::<Bt709LimitedParameters>()
+);
 
 /// 传给 Metal `psk_pano_rect_p010` 的标量常量布局（与 MSL `PskDrPanoRectUniforms` 逐字节对齐）。
 #[derive(Clone, Copy, Debug)]
@@ -449,11 +452,41 @@ pub fn make_pano_rect_p010_uniforms(
     col_begin: u32,
     col_end: u32,
 ) -> PanoRectP010Uniforms {
+    make_pano_rect_p010_uniforms_with_parameters(
+        seam_width,
+        seam_height,
+        panorama_height,
+        first_row,
+        mesh_width,
+        mesh_height,
+        col_begin,
+        col_end,
+        *bt709_limited_parameters(),
+    )
+}
+
+/// 按给定 YCbCr 参数块构造 `PanoRectP010Uniforms`（支持 8-bit NV12 / 10-bit P010 及全色彩域）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "直接对应 PanoRectP010Uniforms 的 8 个标量维度参数与色彩参数块"
+)]
+#[must_use]
+pub fn make_pano_rect_p010_uniforms_with_parameters(
+    seam_width: u32,
+    seam_height: u32,
+    panorama_height: u32,
+    first_row: u32,
+    mesh_width: u32,
+    mesh_height: u32,
+    col_begin: u32,
+    col_end: u32,
+    ycbcr: Bt709LimitedParameters,
+) -> PanoRectP010Uniforms {
     PanoRectP010Uniforms {
         output_dims: [seam_width, seam_height, panorama_height, first_row],
         mesh_roi: [mesh_width, mesh_height, col_begin, col_end],
         effect_control: [seam_width as i32, 0, 0, 0],
-        bt709: *bt709_limited_parameters(),
+        bt709: ycbcr,
     }
 }
 
@@ -632,6 +665,7 @@ mod tests {
             stitch_params: [0.2, 1.0, 0.0, 0.0],
             blend_params: [0.0, half_fov, (half_fov * 0.5).tan(), 0.0],
             bt709: *bt709_limited_parameters(),
+            encode_ycbcr: *bt709_limited_parameters(),
         };
         // SAFETY: 所有纹理与缓冲有效且在调用内保活。
         let res = unsafe {

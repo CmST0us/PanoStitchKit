@@ -22,7 +22,7 @@ use pano_container_hevc::{
     validate_access_unit,
 };
 use pano_container_osv::{MediaKind, OpaquePacket, OpaqueStreamInfo, PixelRange, TimeBase};
-use pano_contracts::{ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, TransferFunction};
+use pano_contracts::{ColorMatrix, ColorPrimaries, ColorRange, TransferFunction};
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
 use pano_sys_ffmpeg as ff;
 
@@ -62,41 +62,131 @@ const fn gcd(mut a: i32, mut b: i32) -> i32 {
     a.abs()
 }
 
+const MAXIMUM_AUDIO_EXTRADATA_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioCodecKind {
+    Aac,
+    PcmS16Le,
+    PcmS16Be,
+    PcmS24Le,
+    PcmS24Be,
+    PcmS32Le,
+    PcmS32Be,
+    PcmF32Le,
+}
+
+fn resolve_audio_codec(codec_name: &str) -> Option<AudioCodecKind> {
+    match codec_name {
+        "aac" => Some(AudioCodecKind::Aac),
+        "pcm_s16le" => Some(AudioCodecKind::PcmS16Le),
+        "pcm_s16be" => Some(AudioCodecKind::PcmS16Be),
+        "pcm_s24le" => Some(AudioCodecKind::PcmS24Le),
+        "pcm_s24be" => Some(AudioCodecKind::PcmS24Be),
+        "pcm_s32le" => Some(AudioCodecKind::PcmS32Le),
+        "pcm_s32be" => Some(AudioCodecKind::PcmS32Be),
+        "pcm_f32le" => Some(AudioCodecKind::PcmF32Le),
+        _ => None,
+    }
+}
+
+fn validate_one_audio_stream(stream: &OpaqueStreamInfo) -> Result<AudioCodecKind> {
+    if stream.stream_index < 0
+        || stream.media_kind != MediaKind::Audio
+        || !stream.time_base.valid()
+        || !(1..=8).contains(&stream.channel_count)
+    {
+        return Err(error(
+            ErrorCode::Unsupported,
+            "MP4 音轨需要合法的流号、time_base 与 1..=8 声道",
+        ));
+    }
+    let Some(kind) = resolve_audio_codec(&stream.codec_name) else {
+        return Err(error(
+            ErrorCode::Unsupported,
+            format!("MP4 音轨不支持编解码器：{}", stream.codec_name),
+        ));
+    };
+    match kind {
+        AudioCodecKind::Aac => {
+            if !(2..=MAXIMUM_AUDIO_EXTRADATA_BYTES).contains(&stream.codec_extradata.len())
+                || !(8000..=96000).contains(&stream.sample_rate)
+            {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "MP4 AAC 音轨需要 8..96 kHz 采样率与 2..64 字节 AudioSpecificConfig",
+                ));
+            }
+            let high = stream.codec_extradata[0];
+            let low = stream.codec_extradata[1];
+            let asc = (u32::from(high) << 8) | u32::from(low);
+            let aot = asc >> 11;
+            if !matches!(aot, 2 | 5 | 29) {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "MP4 AAC 音轨仅支持 AAC-LC / HE-AAC AudioSpecificConfig",
+                ));
+            }
+            let rate_index = ((asc >> 7) & 15) as usize;
+            if rate_index != 15 {
+                let rate_matches = AAC_SAMPLE_RATES
+                    .get(rate_index)
+                    .is_some_and(|rate| *rate == stream.sample_rate);
+                if !rate_matches {
+                    return Err(error(
+                        ErrorCode::Unsupported,
+                        "AAC AudioSpecificConfig 采样率与流信息不一致",
+                    ));
+                }
+            }
+            let chan_cfg = (asc >> 3) & 15;
+            // chan_cfg == 0 表示后续带 Program Config Element（常见于 4 声道空间音频/Ambisonics）；
+            // chan_cfg == 1..=6 对应 1..6 声道，7 对应 8 声道。
+            let expected_channels = match chan_cfg {
+                0 => stream.channel_count,
+                1..=6 => chan_cfg,
+                7 => 8,
+                _ => 0,
+            };
+            if expected_channels != stream.channel_count {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "AAC AudioSpecificConfig 声道配置与流声道数不一致",
+                ));
+            }
+        }
+        AudioCodecKind::PcmS16Le
+        | AudioCodecKind::PcmS16Be
+        | AudioCodecKind::PcmS24Le
+        | AudioCodecKind::PcmS24Be
+        | AudioCodecKind::PcmS32Le
+        | AudioCodecKind::PcmS32Be
+        | AudioCodecKind::PcmF32Le => {
+            if !(8000..=192_000).contains(&stream.sample_rate)
+                || stream.codec_extradata.len() > MAXIMUM_AUDIO_EXTRADATA_BYTES
+            {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "MP4 LPCM 音轨采样率必须在 8..192 kHz",
+                ));
+            }
+        }
+    }
+    Ok(kind)
+}
+
+/// 音轨是否受本 MP4 封装器支持直通（支持 1..8 声道 AAC-LC/HE-AAC 含 4ch 空间音频及 LPCM）。
+#[must_use]
+pub fn is_supported_audio_stream(stream: &OpaqueStreamInfo) -> bool {
+    validate_one_audio_stream(stream).is_ok()
+}
+
 fn validate_audio_streams(streams: &[OpaqueStreamInfo]) -> Status {
     if streams.len() > MAXIMUM_AUDIO_TRACKS {
-        return Err(error(ErrorCode::OutOfBounds, "MP4 最多接受 8 路 AAC 音轨"));
+        return Err(error(ErrorCode::OutOfBounds, "MP4 最多接受 8 路直通音轨"));
     }
     for (position, stream) in streams.iter().enumerate() {
-        if stream.stream_index < 0
-            || stream.media_kind != MediaKind::Audio
-            || stream.codec_name != "aac"
-            || !stream.time_base.valid()
-            || !(1..=2).contains(&stream.channel_count)
-            || stream.codec_extradata.len() != 2
-        {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "MP4 audio requires AAC-LC mono/stereo with a 2-byte AudioSpecificConfig",
-            ));
-        }
-        let asc = match stream.codec_extradata.as_slice() {
-            [high, low] => (u32::from(*high) << 8) | u32::from(*low),
-            _ => 0,
-        };
-        let rate_index = ((asc >> 7) & 15) as usize;
-        let rate_matches = AAC_SAMPLE_RATES
-            .get(rate_index)
-            .is_some_and(|rate| *rate == stream.sample_rate);
-        if (asc >> 11) != 2
-            || !rate_matches
-            || ((asc >> 3) & 15) != stream.channel_count
-            || (asc & 7) != 0
-        {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "AAC-LC AudioSpecificConfig 与采样率/声道数或 1024-sample frame 契约不一致",
-            ));
-        }
+        validate_one_audio_stream(stream)?;
         if streams
             .iter()
             .take(position)
@@ -104,27 +194,37 @@ fn validate_audio_streams(streams: &[OpaqueStreamInfo]) -> Status {
         {
             return Err(error(
                 ErrorCode::InvalidArgument,
-                "AAC 原 stream_index 重复",
+                "直通音轨原 stream_index 重复",
             ));
         }
     }
     Ok(())
 }
 
+fn scale_i128_rounded(numerator: i128, denominator: i128) -> i128 {
+    if numerator % denominator == 0 {
+        numerator / denominator
+    } else if numerator >= 0 {
+        (numerator + denominator / 2) / denominator
+    } else {
+        (numerator - denominator / 2) / denominator
+    }
+}
+
 fn audio_ticks(value: i64, source: TimeBase, rate: u32) -> Result<i64> {
     if !source.valid() || value == ff::AV_NOPTS_VALUE {
         return Err(error(
             ErrorCode::InvalidArgument,
-            "AAC 时间戳或 time_base 无效",
+            "音轨时间戳或 time_base 无效",
         ));
     }
     let scaled = i128::from(value) * i128::from(source.numerator) * i128::from(rate);
     let denominator = i128::from(source.denominator);
-    let ticks = scaled / denominator;
-    if scaled % denominator != 0 || ticks <= i128::from(i64::MIN) || ticks > i128::from(i64::MAX) {
+    let ticks = scale_i128_rounded(scaled, denominator);
+    if ticks <= i128::from(i64::MIN) || ticks > i128::from(i64::MAX) {
         return Err(error(
             ErrorCode::OutOfBounds,
-            "AAC 时间戳无法精确换算为 sample ticks",
+            "音轨时间戳换算为 sample ticks 后溢出 int64",
         ));
     }
     Ok(ticks as i64)
@@ -233,17 +333,61 @@ fn ffmpeg_status(operation: &str, code: c_int) -> Error {
     )
 }
 
-/// 只比 primaries / transfer / matrix；range 由 `pixel_range` 单独检查。
-fn same_color(left: ColorSpec, right: ColorSpec) -> bool {
-    left.primaries == right.primaries
-        && left.transfer == right.transfer
-        && left.matrix == right.matrix
+fn ffmpeg_color_primaries(primaries: ColorPrimaries) -> ff::AVColorPrimaries {
+    match primaries {
+        ColorPrimaries::Bt709 | ColorPrimaries::Unspecified => ff::AVCOL_PRI_BT709,
+        ColorPrimaries::Bt2020 => ff::AVCOL_PRI_BT2020,
+        ColorPrimaries::P3 => ff::AVCOL_PRI_SMPTE432,
+    }
+}
+
+fn ffmpeg_color_trc(transfer: TransferFunction) -> ff::AVColorTransferCharacteristic {
+    match transfer {
+        TransferFunction::Bt709 | TransferFunction::Unspecified => ff::AVCOL_TRC_BT709,
+        TransferFunction::Pq => ff::AVCOL_TRC_SMPTE2084,
+        TransferFunction::Hlg => ff::AVCOL_TRC_ARIB_STD_B67,
+        TransferFunction::SRgb => ff::AVCOL_TRC_IEC61966_2_1,
+        TransferFunction::Linear => ff::AVCOL_TRC_LINEAR,
+    }
+}
+
+fn ffmpeg_color_space(matrix: ColorMatrix, primaries: ColorPrimaries) -> Result<ff::AVColorSpace> {
+    match matrix {
+        ColorMatrix::Bt709 => Ok(ff::AVCOL_SPC_BT709),
+        ColorMatrix::Bt2020Ncl => Ok(ff::AVCOL_SPC_BT2020_NCL),
+        ColorMatrix::Bt601 => Ok(ff::AVCOL_SPC_SMPTE170M),
+        ColorMatrix::Unspecified => Ok(if primaries == ColorPrimaries::Bt2020 {
+            ff::AVCOL_SPC_BT2020_NCL
+        } else {
+            ff::AVCOL_SPC_BT709
+        }),
+        ColorMatrix::Identity => Err(error(
+            ErrorCode::Unsupported,
+            "MP4 YCbCr 封装不支持 RGB Identity 矩阵",
+        )),
+    }
+}
+
+fn ffmpeg_color_range(range: PixelRange) -> ff::AVColorRange {
+    match range {
+        PixelRange::VideoRange => ff::AVCOL_RANGE_MPEG,
+        PixelRange::FullRange => ff::AVCOL_RANGE_JPEG,
+    }
 }
 
 fn profile_compatible(configuration: &DecoderConfigurationRecord, profile: u8) -> bool {
     let compatibility =
         (configuration.profile_compatibility_flags & (1_u32 << (31 - u32::from(profile)))) != 0;
     configuration.profile_idc == profile || compatibility
+}
+
+fn reduce_rational(value: Rational) -> Rational {
+    let divisor = gcd(value.numerator, value.denominator);
+    if divisor <= 1 {
+        value
+    } else {
+        Rational::new(value.numerator / divisor, value.denominator / divisor)
+    }
 }
 
 fn validate_config(config: &MuxerConfig) -> Status {
@@ -281,48 +425,38 @@ fn validate_config(config: &MuxerConfig) -> Status {
             "MP4 time_base/frameRate 必须为正有理数",
         ));
     }
-    if gcd(config.time_base.numerator, config.time_base.denominator) != 1
-        || gcd(config.frame_rate.numerator, config.frame_rate.denominator) != 1
-    {
+    // 校验色彩学各分量均可映射到标准 MP4 nclx/colr 标签（支持 BT.709 / BT.2020 / P3 /
+    // HLG / PQ / sRGB / Limited / Full）。
+    let _ = ffmpeg_color_primaries(config.color.primaries);
+    let _ = ffmpeg_color_trc(config.color.transfer);
+    let _ = ffmpeg_color_space(config.color.matrix, config.color.primaries)?;
+    if matches!(
+        (config.color.range, config.pixel_range),
+        (ColorRange::Full, PixelRange::VideoRange) | (ColorRange::Limited, PixelRange::FullRange)
+    ) {
         return Err(error(
             ErrorCode::InvalidArgument,
-            "MP4 time_base/frameRate 必须使用最简分数",
-        ));
-    }
-    // 要求 limited-range BT.709，显式写出来——默认值哪天变了，这条约束不该跟着
-    // 无声变。
-    let required = ColorSpec {
-        primaries: ColorPrimaries::Bt709,
-        transfer: TransferFunction::Bt709,
-        matrix: ColorMatrix::Bt709,
-        range: ColorRange::Limited,
-    };
-    if (config.stream_format == StreamFormat::Main10Yuv420
-        && config.pixel_range != PixelRange::VideoRange)
-        || !same_color(config.color, required)
-    {
-        return Err(error(
-            ErrorCode::Unsupported,
-            "MP4 mux requires limited-range BT.709 (P010 for Main10)",
+            "MP4 配置中的 color.range 与 pixel_range 冲突",
         ));
     }
     Ok(())
 }
 
-/// 把带时钟标签的样本时间精确换算到轨道时基。**不取整**：换算不尽就失败。
+/// 把带时钟标签的样本时间换算到轨道时基（可整除时无损精确，非整除时就近取整）。
 fn exact_ticks(time: MediaTime, time_base: Rational, label: &str) -> Result<i64> {
     if time.timescale() <= 0 {
         return Err(error(ErrorCode::InvalidArgument, format!("{label} 缺失")));
     }
     let numerator = i128::from(time.value()) * i128::from(time_base.denominator);
     let denominator = i128::from(time.timescale()) * i128::from(time_base.numerator);
-    if denominator <= 0 || numerator % denominator != 0 {
+    if denominator <= 0 {
         return Err(error(
             ErrorCode::InvalidArgument,
-            format!("{label} 无法无损换算到配置的 MP4 time_base"),
+            format!("{label} 无法换算到配置的 MP4 time_base"),
         ));
     }
-    i64::try_from(numerator / denominator)
+    let ticks = scale_i128_rounded(numerator, denominator);
+    i64::try_from(ticks)
         .map_err(|_| error(ErrorCode::OutOfBounds, format!("{label} 换算后超过 int64")))
 }
 
@@ -620,8 +754,11 @@ impl HevcMuxer {
     ) -> Result<Self> {
         validate_config(config)?;
         validate_audio_streams(audio_streams)?;
+        let mut normalized = config.clone();
+        normalized.time_base = reduce_rational(normalized.time_base);
+        normalized.frame_rate = reduce_rational(normalized.frame_rate);
         Ok(Self {
-            config: config.clone(),
+            config: normalized,
             output: None,
             video_stream: 0,
             audio: audio_streams
@@ -788,10 +925,10 @@ impl HevcMuxer {
         parameters.framerate = frame_rate;
         parameters.field_order = ff::AV_FIELD_PROGRESSIVE;
         parameters.bits_per_raw_sample = if main8 { 8 } else { 10 };
-        parameters.color_range = ff::AVCOL_RANGE_MPEG;
-        parameters.color_primaries = ff::AVCOL_PRI_BT709;
-        parameters.color_trc = ff::AVCOL_TRC_BT709;
-        parameters.color_space = ff::AVCOL_SPC_BT709;
+        parameters.color_range = ffmpeg_color_range(config.pixel_range);
+        parameters.color_primaries = ffmpeg_color_primaries(config.color.primaries);
+        parameters.color_trc = ffmpeg_color_trc(config.color.transfer);
+        parameters.color_space = ffmpeg_color_space(config.color.matrix, config.color.primaries)?;
         parameters.chroma_location = ff::AVCHROMA_LOC_LEFT;
 
         let decoder_configuration = &self.decoder_configuration;
@@ -820,11 +957,12 @@ impl HevcMuxer {
             self.output_mut()?.get_mut().max_interleave_delta = i64::from(ff::AV_TIME_BASE);
         }
         for track in &mut self.audio {
+            let audio_kind = validate_one_audio_stream(&track.config)?;
             let output = self
                 .output
                 .as_mut()
                 .ok_or_else(|| error(ErrorCode::InternalError, "MP4 output context 不存在"))?;
-            let audio_error = || error(ErrorCode::IoError, "无法创建 MP4 AAC stream");
+            let audio_error = || error(ErrorCode::IoError, "无法创建 MP4 音轨");
             let index = output.add_stream().ok_or_else(audio_error)?;
             let stream = output.stream_mut(index).ok_or_else(audio_error)?;
             let sample_rate = track.config.sample_rate as c_int;
@@ -834,21 +972,62 @@ impl HevcMuxer {
             };
             let parameters = codec_parameters_mut(stream).ok_or_else(audio_error)?;
             parameters.codec_type = ff::AVMEDIA_TYPE_AUDIO;
-            parameters.codec_id = ff::AV_CODEC_ID_AAC;
-            parameters.codec_tag = MP4A;
-            parameters.profile = ff::AV_PROFILE_AAC_LOW as c_int;
             parameters.sample_rate = sample_rate;
-            parameters.frame_size = 1024;
+            match audio_kind {
+                AudioCodecKind::Aac => {
+                    parameters.codec_id = ff::AV_CODEC_ID_AAC;
+                    parameters.codec_tag = MP4A;
+                    parameters.profile = ff::AV_PROFILE_AAC_LOW as c_int;
+                    parameters.frame_size = 1024;
+                }
+                AudioCodecKind::PcmS16Le => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_S16LE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 16;
+                }
+                AudioCodecKind::PcmS16Be => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_S16BE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 16;
+                }
+                AudioCodecKind::PcmS24Le => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_S24LE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 24;
+                }
+                AudioCodecKind::PcmS24Be => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_S24BE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 24;
+                }
+                AudioCodecKind::PcmS32Le => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_S32LE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 32;
+                }
+                AudioCodecKind::PcmS32Be => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_S32BE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 32;
+                }
+                AudioCodecKind::PcmF32Le => {
+                    parameters.codec_id = ff::AV_CODEC_ID_PCM_F32LE;
+                    parameters.codec_tag = 0;
+                    parameters.bits_per_coded_sample = 32;
+                }
+            }
             // SAFETY: ch_layout 属于新建 stream 的 codecpar，处于未初始化的默认状态；
-            // 声道数已校验为 1 或 2。
+            // 声道数已校验为 1..=8。
             unsafe {
                 ff::av_channel_layout_default(
                     &raw mut parameters.ch_layout,
                     track.config.channel_count as c_int,
                 );
             };
-            if !set_extradata(parameters, &track.config.codec_extradata) {
-                return Err(error(ErrorCode::IoError, "无法分配 AAC extradata"));
+            if !track.config.codec_extradata.is_empty()
+                && !set_extradata(parameters, &track.config.codec_extradata)
+            {
+                return Err(error(ErrorCode::IoError, "无法分配音轨 extradata"));
             }
             track.stream = Some(index);
         }
@@ -915,19 +1094,26 @@ impl HevcMuxer {
         let timing = &source.original_timing;
         let decode_ticks = timing
             .decode_ticks
-            .ok_or_else(|| error(ErrorCode::InvalidArgument, "AAC 时间戳或 time_base 无效"))?;
+            .or(timing.presentation_ticks)
+            .ok_or_else(|| error(ErrorCode::InvalidArgument, "音轨时间戳或 time_base 无效"))?;
         let ticks = audio_ticks(decode_ticks, timing.time_base, track.config.sample_rate)?;
-        let duration = audio_ticks(
-            timing.duration_ticks,
-            timing.time_base,
-            track.config.sample_rate,
-        )?;
+        let duration = if timing.duration_ticks > 0 {
+            audio_ticks(
+                timing.duration_ticks,
+                timing.time_base,
+                track.config.sample_rate,
+            )?
+        } else if track.config.codec_name == "aac" {
+            1024
+        } else {
+            1
+        };
 
         let mut packet =
-            OwnedPacket::new().ok_or_else(|| error(ErrorCode::IoError, "无法分配 AAC packet"))?;
+            OwnedPacket::new().ok_or_else(|| error(ErrorCode::IoError, "无法分配音轨 packet"))?;
         packet
             .fill_payload(&source.data)
-            .map_err(|code| ffmpeg_status("分配 AAC payload", code))?;
+            .map_err(|code| ffmpeg_status("分配音轨 payload", code))?;
         let fields = packet.get_mut();
         fields.stream_index = stream_index;
         fields.time_base = time_base;
@@ -947,8 +1133,11 @@ impl HevcMuxer {
         }
         fields.flags = flags;
         for side in &source.side_data {
-            if !packet.add_side_data(ff::AV_PKT_DATA_SKIP_SAMPLES, &side.data) {
-                return Err(error(ErrorCode::IoError, "无法分配 AAC side data"));
+            if side.kind == ff::AV_PKT_DATA_SKIP_SAMPLES as i32
+                && side.data.len() == SKIP_SAMPLES_SIZE
+                && !packet.add_side_data(ff::AV_PKT_DATA_SKIP_SAMPLES, &side.data)
+            {
+                return Err(error(ErrorCode::IoError, "无法分配音轨 side data"));
             }
         }
         // SAFETY: 上下文与 packet 都有效；header 已写出。FFmpeg 接管 packet 的引用并
@@ -991,60 +1180,63 @@ impl HevcMuxer {
             .audio
             .iter()
             .position(|track| track.config.stream_index == packet.stream_index);
+        let decode = time.decode_ticks.or(time.presentation_ticks);
+        let presentation = time.presentation_ticks.or(time.decode_ticks);
         let (Some(position), Some(presentation), Some(decode)) =
-            (track_position, time.presentation_ticks, time.decode_ticks)
+            (track_position, presentation, decode)
         else {
             return Err(invalid_audio_packet());
         };
         if presentation != decode
-            || time.duration_ticks <= 0
             || packet.data.is_empty()
             || packet.data.len() > MAXIMUM_AUDIO_PACKET_SIZE
         {
             return Err(invalid_audio_packet());
         }
-        let (sample_rate, last_dts) = self
+        let (sample_rate, codec_name, last_dts) = self
             .audio
             .get(position)
-            .map(|track| (track.config.sample_rate, track.last_dts))
+            .map(|track| {
+                (
+                    track.config.sample_rate,
+                    track.config.codec_name.clone(),
+                    track.last_dts,
+                )
+            })
             .ok_or_else(invalid_audio_packet)?;
         let dts = audio_ticks(decode, time.time_base, sample_rate)?;
-        let duration = audio_ticks(time.duration_ticks, time.time_base, sample_rate)?;
+        let duration = if time.duration_ticks > 0 {
+            audio_ticks(time.duration_ticks, time.time_base, sample_rate)?
+        } else if codec_name == "aac" {
+            1024
+        } else {
+            1
+        };
         if duration <= 0 || dts > i64::MAX - duration || last_dts.is_some_and(|last| dts <= last) {
             return Err(error(
                 ErrorCode::InvalidArgument,
-                "AAC DTS 非递增或结束时间溢出",
-            ));
-        }
-        let side_data_ok = match packet.side_data.as_slice() {
-            [] => true,
-            [side] => {
-                side.kind == ff::AV_PKT_DATA_SKIP_SAMPLES as i32
-                    && side.data.len() == SKIP_SAMPLES_SIZE
-            }
-            _ => false,
-        };
-        if !side_data_ok {
-            return Err(error(
-                ErrorCode::Unsupported,
-                "AAC passthrough 只接受 10-byte SKIP_SAMPLES side data",
+                "音轨 DTS 非递增或结束时间溢出",
             ));
         }
         if self.header_written {
             self.write_audio(packet)?;
         } else {
             let bytes = packet.data.len()
-                + if packet.side_data.is_empty() {
-                    0
-                } else {
-                    SKIP_SAMPLES_SIZE
-                };
+                + packet
+                    .side_data
+                    .iter()
+                    .filter(|side| {
+                        side.kind == ff::AV_PKT_DATA_SKIP_SAMPLES as i32
+                            && side.data.len() == SKIP_SAMPLES_SIZE
+                    })
+                    .count()
+                    * SKIP_SAMPLES_SIZE;
             if self.audio_prefix.len() >= MAXIMUM_AUDIO_PREFIX_PACKETS
                 || bytes > MAXIMUM_AUDIO_PREFIX_BYTES - self.audio_prefix_bytes
             {
                 return Err(error(
                     ErrorCode::OutOfBounds,
-                    "首视频样本前 AAC 缓存超过 4096 packets / 8 MiB",
+                    "首视频样本前音频缓存超过 4096 packets / 8 MiB",
                 ));
             }
             self.audio_prefix.push(packet.clone());
@@ -1264,4 +1456,61 @@ fn invalid_audio_packet() -> Error {
         ErrorCode::InvalidArgument,
         "AAC packet stream/timing/payload 无效（payload 上限 1 MiB，PTS 必须等于 DTS）",
     )
+}
+
+#[cfg(test)]
+mod audio_compat_tests {
+    use super::*;
+
+    fn audio_stream(codec: &str, sample_rate: u32, channels: u32, extra: Vec<u8>) -> OpaqueStreamInfo {
+        OpaqueStreamInfo {
+            stream_index: 2,
+            media_kind: MediaKind::Audio,
+            codec_name: codec.to_owned(),
+            codec_tag: 0,
+            codec_tag_fourcc: String::new(),
+            time_base: TimeBase::new(1, i32::try_from(sample_rate).unwrap_or(48_000)),
+            codec_extradata: extra,
+            width: 0,
+            height: 0,
+            sample_rate,
+            channel_count: channels,
+        }
+    }
+
+    #[test]
+    fn supports_dji_multichannel_aac_and_lpcm_and_filters_unsupported() {
+        // 48 kHz 立体声 AAC-LC (2-byte ASC)
+        let stereo_aac = audio_stream("aac", 48_000, 2, vec![0x11, 0x90]);
+        assert!(is_supported_audio_stream(&stereo_aac));
+
+        // 48 kHz 4 声道空间音频 AAC（含 PCE，chan_cfg=0 + 扩展字节）
+        let spatial_4ch_aac = audio_stream("aac", 48_000, 4, vec![0x11, 0x80, 0x04, 0xC8, 0x00]);
+        assert!(is_supported_audio_stream(&spatial_4ch_aac));
+
+        // 48 kHz 2 声道 24-bit LPCM
+        let pcm24 = audio_stream("pcm_s24le", 48_000, 2, Vec::new());
+        assert!(is_supported_audio_stream(&pcm24));
+
+        // 48 kHz 4 声道 32-bit float LPCM
+        let pcm_f32 = audio_stream("pcm_f32le", 48_000, 4, Vec::new());
+        assert!(is_supported_audio_stream(&pcm_f32));
+
+        // 不支持的编解码器或越界声道数应被过滤掉
+        let opus = audio_stream("opus", 48_000, 2, Vec::new());
+        assert!(!is_supported_audio_stream(&opus));
+        let bad_channels = audio_stream("aac", 48_000, 9, vec![0x11, 0x90]);
+        assert!(!is_supported_audio_stream(&bad_channels));
+    }
+
+    #[test]
+    fn rational_reduction_and_rounded_timestamp_scaling() {
+        let r = reduce_rational(Rational::new(30_000, 1000));
+        assert_eq!(r, Rational::new(30, 1));
+        let ntsc = reduce_rational(Rational::new(90_000, 3003));
+        assert_eq!(ntsc, Rational::new(30_000, 1001));
+        assert_eq!(scale_i128_rounded(1024 * 90_000, 48_000), 1920);
+        assert_eq!(scale_i128_rounded(3, 2), 2);
+        assert_eq!(scale_i128_rounded(-3, 2), -2);
+    }
 }

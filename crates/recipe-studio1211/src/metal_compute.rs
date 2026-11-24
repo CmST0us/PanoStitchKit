@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pano_contracts::{
     BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ImageDescriptor, ImageSurface,
     ResourceLease, SampleType, TransferFunction, WritableLease, bt709_limited_parameters,
-    immediate_completion,
+    immediate_completion, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_metal::kernels::cylinder::{
@@ -41,13 +41,13 @@ use pano_provider_metal::kernels::cylinder::{
 use pano_provider_metal::kernels::direct_reframe::{
     DirectReframeResources, DirectReframeUniforms, PanoRectP010Resources,
     encode_direct_reframe_p010_into, encode_direct_reframe_rgba16f_into,
-    encode_pano_rect_p010_into, flags as dr_flags, make_pano_rect_p010_uniforms,
+    encode_pano_rect_p010_into, flags as dr_flags, make_pano_rect_p010_uniforms_with_parameters,
 };
 use pano_provider_metal::kernels::global_rotation::{
     GlobalRotation3, encode_global_rotation_into, prepare_global_rotation,
 };
 use pano_provider_metal::kernels::p010_convert::{
-    P010DecodeTarget, decode_p010_batch, encode_p010_into,
+    P010DecodeTarget, decode_p010_batch_with_parameters, encode_p010_into_with_parameters,
 };
 use pano_provider_metal::kernels::pano_rect::{
     PanoRectGeometry, PanoRectResources, encode_pano_rect_into,
@@ -70,7 +70,8 @@ use crate::direct_reframe::{
 };
 use crate::host_compute::{
     CYLINDER_CPST_KERNEL, CYLINDER_KERNEL, CylinderCpstKernelParameters, CylinderKernelParameters,
-    GLOBAL_ROTATION_KERNEL, GlobalRotationKernelParameters, P010_DECODE_KERNEL, P010_ENCODE_KERNEL,
+    GLOBAL_ROTATION_KERNEL, GlobalRotationKernelParameters, NV12_ENCODE_KERNEL,
+    Nv12EncodeKernelParameters, P010_DECODE_KERNEL, P010_ENCODE_KERNEL,
     P010DecodeKernelParameters, P010EncodeKernelParameters, PANO_RECT_KERNEL,
     PanoRectKernelParameters,
 };
@@ -114,6 +115,18 @@ fn is_p010(descriptor: &ImageDescriptor) -> bool {
     descriptor.sample == SampleType::Unorm16
         && descriptor.channels == ChannelOrder::Yuv420SemiPlanar
         && descriptor.bits_per_sample == 10
+}
+
+/// 8 bit 半平面 NV12（Y=`R8Unorm`, `CbCr`=`RG8Unorm`）。
+fn is_nv12(descriptor: &ImageDescriptor) -> bool {
+    descriptor.sample == SampleType::Unorm8
+        && descriptor.channels == ChannelOrder::Yuv420SemiPlanar
+        && descriptor.bits_per_sample == 8
+}
+
+/// 半平面 4:2:0 YUV（10-bit P010 或 8-bit NV12）。
+fn is_semi_planar_yuv(descriptor: &ImageDescriptor) -> bool {
+    is_p010(descriptor) || is_nv12(descriptor)
 }
 
 /// 与 host 实现**逐条相同**的遮罩判据。两边不一致就等于同一个契约有两种解释。
@@ -462,19 +475,26 @@ impl Studio1211MetalCompute {
                 "P010 解码参数必须与输出尺寸一致且宽高为偶数",
             ));
         }
-        // 两只眼都核对完再派发任何一只。
+        // 两只眼都核对完再派发任何一只。支持 10-bit P010 与 8-bit NV12。
         for image in images {
             let source = image.descriptor();
-            if !is_p010(source) || source.width != params.width || source.height != params.height {
+            if !is_semi_planar_yuv(source)
+                || source.width != params.width
+                || source.height != params.height
+            {
                 return Err(platform_error(
                     ErrorCode::IncompatibleSurface,
-                    "P010 解码输入格式或尺寸不匹配",
+                    "半平面 YUV 解码输入格式或尺寸不匹配",
                 ));
             }
         }
         if images.len() != 2 || outputs.len() != 2 {
             return Err(count_mismatch());
         }
+        let ycbcr = ycbcr_parameters(
+            images[0].descriptor().color,
+            images[0].descriptor().bits_per_sample,
+        );
         let mut targets = Vec::with_capacity(2);
         for (image, output) in images.iter().zip(outputs.iter()) {
             let luma = self.pool.texture_for(image.lease().descriptor(), 0)?;
@@ -494,12 +514,13 @@ impl Studio1211MetalCompute {
         };
         let context = &self.context;
         let encode = |command: MetalObject| {
-            // SAFETY: 每个目标的三张纹理都来自池（格式由池按描述符分配，已核对 P010 与
+            // SAFETY: 每个目标的三张纹理都来自池（格式由池按描述符分配，已核对 P010/NV12 与
             // RGBA16Float），由租约保活；`command` 为 nil 或新建链上尚未提交的命令缓冲。
             unsafe {
-                decode_p010_batch(
+                decode_p010_batch_with_parameters(
                     context,
                     &targets,
+                    &ycbcr,
                     params.width as usize,
                     params.height as usize,
                     command,
@@ -572,17 +593,22 @@ impl Studio1211MetalCompute {
             ));
         }
         // **这里不叫 `prepare_p010`**：编码入口自己就会取编码那一条管线，这一步不依赖解码
-        // 管线。**输出是两张纹理**：Y 是 R16Unorm 全分辨率、CbCr 是 RG16Unorm 半分辨率。
+        // 管线。输出为两张纹理：P010 为 R16Unorm/RG16Unorm，NV12 为 R8Unorm/RG8Unorm。
         let rgba = self.texture(input)?;
         let luma = self.pool.texture_for(output.descriptor(), 0)?;
         let chroma = self.pool.texture_for(output.descriptor(), 1)?;
         let width = params.width as usize;
         let height = params.height as usize;
+        let ycbcr = ycbcr_parameters(request.output.color, request.output.bits_per_sample);
         let context = &self.context;
         let encode = |command: MetalObject| {
-            // SAFETY: 三张纹理来自池，格式由池按已核对的描述符分配（RGBA16Float 与 P010 两个
-            // 平面），由租约保活；`command` 为 nil 或链上尚未提交的命令缓冲。
-            unsafe { encode_p010_into(context, luma, chroma, rgba, width, height, command) }
+            // SAFETY: 三张纹理来自池，格式由池按已核对的描述符分配（RGBA16Float 与 P010/NV12
+            // 两个平面），由租约保活；`command` 为 nil 或链上尚未提交的命令缓冲。
+            unsafe {
+                encode_p010_into_with_parameters(
+                    context, luma, chroma, rgba, &ycbcr, width, height, command,
+                )
+            }
         };
 
         let mut batched = false;
@@ -977,10 +1003,10 @@ impl Studio1211MetalCompute {
         let [lower, upper] = &*outputs else {
             return Err(count_mismatch());
         };
-        if !is_p010(master.descriptor()) || !is_p010(slave.descriptor()) {
+        if !is_semi_planar_yuv(master.descriptor()) || !is_semi_planar_yuv(slave.descriptor()) {
             return Err(platform_error(
                 ErrorCode::IncompatibleSurface,
-                "PanoRect P010 的两眼输入必须是原生 P010",
+                "PanoRect P010 的两眼输入必须是原生 P010 或 NV12",
             ));
         }
         if !is_mask(master_mask.descriptor()) || !is_mask(slave_mask.descriptor()) {
@@ -1012,7 +1038,11 @@ impl Studio1211MetalCompute {
         } else {
             params.col_end.min(params.output_width)
         };
-        let uniforms = make_pano_rect_p010_uniforms(
+        let ycbcr = ycbcr_parameters(
+            master.descriptor().color,
+            master.descriptor().bits_per_sample,
+        );
+        let uniforms = make_pano_rect_p010_uniforms_with_parameters(
             params.output_width,
             params.output_height,
             panorama_height,
@@ -1021,6 +1051,7 @@ impl Studio1211MetalCompute {
             params.mesh_height,
             col_begin,
             col_end,
+            ycbcr,
         );
         let resources = PanoRectP010Resources {
             master_y: self.pool.texture_for(master.lease().descriptor(), 0)?,
@@ -1094,6 +1125,7 @@ impl Studio1211MetalCompute {
 
         let mut p010_eyes = (params.flags & reframe_flags::P010_EYES) != 0;
         let mut shader_flags = 0_u32;
+        let mut eye_ycbcr = *bt709_limited_parameters();
 
         let mut resolve_eye =
             |surface: &ImageSurface, bit: u32| -> Result<(MetalObject, MetalObject)> {
@@ -1101,13 +1133,15 @@ impl Studio1211MetalCompute {
                     return Ok((dummy, dummy));
                 }
                 shader_flags |= bit;
-                if is_p010(surface.descriptor()) {
+                let desc = surface.descriptor();
+                if is_semi_planar_yuv(desc) {
                     p010_eyes = true;
+                    eye_ycbcr = ycbcr_parameters(desc.color, desc.bits_per_sample);
                     Ok((
                         self.pool.texture_for(surface.lease().descriptor(), 0)?,
                         self.pool.texture_for(surface.lease().descriptor(), 1)?,
                     ))
-                } else if is_rgba16_float(surface.descriptor()) {
+                } else if is_rgba16_float(desc) {
                     Ok((
                         self.pool.texture_for(surface.lease().descriptor(), 0)?,
                         dummy,
@@ -1115,7 +1149,7 @@ impl Studio1211MetalCompute {
                 } else {
                     Err(platform_error(
                         ErrorCode::IncompatibleSurface,
-                        "DirectReframe 鱼眼输入必须是原生 P010 或 RGBA16Float",
+                        "DirectReframe 鱼眼输入必须是原生 P010/NV12 或 RGBA16Float",
                     ))
                 }
             };
@@ -1186,6 +1220,11 @@ impl Studio1211MetalCompute {
         let stereo_scale = (half_fov * 0.5).tan();
         let m = params.m_reframe;
 
+        let encode_ycbcr = if p010_output {
+            ycbcr_parameters(request.output.color, request.output.bits_per_sample)
+        } else {
+            *bt709_limited_parameters()
+        };
         let uniforms = DirectReframeUniforms {
             m_row0: [m[0], m[1], m[2], tan_half_x],
             m_row1: [m[3], m[4], m[5], tan_half_y],
@@ -1204,7 +1243,8 @@ impl Studio1211MetalCompute {
                 params.edge_ext_alpha_ratio,
             ],
             blend_params: [cpst_weight, half_fov, stereo_scale, 0.0],
-            bt709: *bt709_limited_parameters(),
+            bt709: eye_ycbcr,
+            encode_ycbcr,
         };
 
         let context = &self.context;
@@ -1287,7 +1327,7 @@ impl ComputeProviding for Studio1211MetalCompute {
             DIRECT_REFRAME_P010_KERNEL => {
                 (shape(3, 2, 1, DirectReframeKernelParameters::BYTES)
                     || shape(10, 2, 1, DirectReframeKernelParameters::BYTES))
-                    && is_p010(&request.output)
+                    && is_semi_planar_yuv(&request.output)
             }
             DIRECT_REFRAME_RGBA16F_KERNEL => {
                 (shape(3, 2, 1, DirectReframeKernelParameters::BYTES)
@@ -1302,13 +1342,13 @@ impl ComputeProviding for Studio1211MetalCompute {
                 shape(2, 0, 2, P010DecodeKernelParameters::BYTES)
                     && is_rgba16_float(&request.output)
             }
-            // **P010 编码这一步在 Metal 上，不只是"也能"。** 产品那条路正是在 Metal 上做这
-            // 一步；跨后端不保证逐位相同（见 provider 的 `p010_convert` 抬头）。
+            // P010 与 NV12 编码转换共用参数化 Metal compute kernel（按 `storage.z` 区分 10-bit 与 8-bit）。
             P010_ENCODE_KERNEL => {
                 shape(1, 0, 1, P010EncodeKernelParameters::BYTES) && is_p010(&request.output)
             }
-            // **NV12 那条出口不在这里。** 它是 RK3588 的平台事实（MPP 只出 8 bit），Apple 的
-            // 编码器收 P010。在这里返回 true 就等于承诺一条没有 kernel 会写的路。
+            NV12_ENCODE_KERNEL => {
+                shape(1, 0, 1, Nv12EncodeKernelParameters::BYTES) && is_nv12(&request.output)
+            }
             _ => false,
         }
     }
@@ -1392,7 +1432,9 @@ impl ComputeProviding for Studio1211MetalCompute {
                 | CYLINDER_KERNEL
                 | DIRECT_REFRAME_P010_KERNEL
                 | DIRECT_REFRAME_RGBA16F_KERNEL => incoming = batch_of(2),
-                GLOBAL_ROTATION_KERNEL | P010_ENCODE_KERNEL => incoming = batch_of(0),
+                GLOBAL_ROTATION_KERNEL | P010_ENCODE_KERNEL | NV12_ENCODE_KERNEL => {
+                    incoming = batch_of(0);
+                }
                 _ => {}
             }
         }
@@ -1436,7 +1478,7 @@ impl ComputeProviding for Studio1211MetalCompute {
             GLOBAL_ROTATION_KERNEL => {
                 self.submit_global_rotation(state, request, images, parameters, outputs)
             }
-            P010_ENCODE_KERNEL => {
+            P010_ENCODE_KERNEL | NV12_ENCODE_KERNEL => {
                 self.submit_p010_encode(state, request, images, parameters, outputs)
             }
             P010_DECODE_KERNEL => {

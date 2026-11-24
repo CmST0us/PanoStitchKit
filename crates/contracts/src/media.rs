@@ -11,7 +11,7 @@ use core::any::Any;
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
 
 use crate::buffer::BufferSurface;
-use crate::image::{ImageDescriptor, ImageSurface};
+use crate::image::{ColorSpec, ImageDescriptor, ImageSurface};
 use crate::resource::{ResourceLease, WritableLease};
 use crate::resource_domain::ResourceDomainId;
 
@@ -135,6 +135,8 @@ pub struct VideoDecoderRequest {
     pub configuration: Vec<u8>,
     /// 期望解码结果落在哪个资源域。provider 不满足时如实拒绝，**不要**悄悄换一个。
     pub output_domain: ResourceDomainId,
+    /// 容器声明的色彩学（矩阵、原色、传递函数与范围），供解码器设置输出帧描述与硬件输出范围。
+    pub color: ColorSpec,
 }
 
 /// 开解码器的工厂。

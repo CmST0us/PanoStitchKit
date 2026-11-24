@@ -84,7 +84,8 @@ pub use ordinary_fixed16::{
 };
 pub use p010_bt709::{
     ConstRgba16FloatImage, Rgba16FloatImage, convert_p010_to_rgba16_float,
-    convert_rgba16_float_to_p010,
+    convert_p010_to_rgba16_float_with_parameters, convert_rgba16_float_to_p010,
+    convert_rgba16_float_to_p010_with_parameters,
 };
 pub use parallel_for::{SharedMut, parallel_for_each_row_mut, parallel_for_rows};
 pub use photometric::{AiCompensation, CompensationDevice};

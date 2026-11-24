@@ -419,8 +419,9 @@ impl FlowSeamBlending for MetalBlend {
         }
 
         let safe_mag = f32::MAX / 16.0 / (1.0_f32).max(flow.flow_scale_w.max(flow.flow_scale_h));
+        let row_elems = grid.width * 2;
         for y in 0..grid.height {
-            let row = grid.row(y);
+            let row = &grid.row(y)[..row_elems];
             for &val in row {
                 if !val.is_finite() || val.abs() > safe_mag {
                     return warp_flow_aligned_pair_with_flow(upper, lower, flow);
@@ -454,9 +455,9 @@ impl FlowSeamBlending for MetalBlend {
             core::slice::from_raw_parts_mut(gb.contents.cast::<f32>(), grid.width * grid.height * 2)
         };
         for y in 0..grid.height {
-            let row = grid.row(y);
-            let start = y * grid.width * 2;
-            gb_slice[start..start + grid.width * 2].copy_from_slice(row);
+            let row = &grid.row(y)[..row_elems];
+            let start = y * row_elems;
+            gb_slice[start..start + row_elems].copy_from_slice(row);
         }
 
         // SAFETY: axes 缓冲容量为 (w + h) * 4 字节。

@@ -90,6 +90,15 @@ fn codec_name(codec_id: ff::AVCodecID, codec_tag: u32) -> String {
         ff::AV_CODEC_ID_HEVC => "hevc".to_owned(),
         ff::AV_CODEC_ID_H264 => "h264".to_owned(),
         ff::AV_CODEC_ID_AAC => "aac".to_owned(),
+        ff::AV_CODEC_ID_PCM_S16LE => "pcm_s16le".to_owned(),
+        ff::AV_CODEC_ID_PCM_S16BE => "pcm_s16be".to_owned(),
+        ff::AV_CODEC_ID_PCM_S24LE => "pcm_s24le".to_owned(),
+        ff::AV_CODEC_ID_PCM_S24BE => "pcm_s24be".to_owned(),
+        ff::AV_CODEC_ID_PCM_S32LE => "pcm_s32le".to_owned(),
+        ff::AV_CODEC_ID_PCM_S32BE => "pcm_s32be".to_owned(),
+        ff::AV_CODEC_ID_PCM_F32LE => "pcm_f32le".to_owned(),
+        ff::AV_CODEC_ID_OPUS => "opus".to_owned(),
+        ff::AV_CODEC_ID_FLAC => "flac".to_owned(),
         ff::AV_CODEC_ID_MJPEG => "mjpeg".to_owned(),
         ff::AV_CODEC_ID_MOV_TEXT => "mov_text".to_owned(),
         ff::AV_CODEC_ID_NONE => {
@@ -113,19 +122,35 @@ fn time_base(value: ff::AVRational) -> Result<TimeBase> {
     Ok(Rational::new(value.num, value.den))
 }
 
-fn frame_rate(value: ff::AVRational, label: &str) -> Result<Rational> {
-    if value.num <= 0 || value.den <= 0 {
-        return Err(error(
-            ErrorCode::InvalidFormat,
-            format!("{label} 必须为正有理数"),
-        ));
+fn positive_rational(value: ff::AVRational) -> Option<Rational> {
+    (value.num > 0 && value.den > 0).then(|| Rational::new(value.num, value.den))
+}
+
+fn resolve_frame_rates(stream: &ff::AVStream) -> (Rational, Rational) {
+    let real = positive_rational(stream.r_frame_rate);
+    let avg = positive_rational(stream.avg_frame_rate);
+    match (real, avg) {
+        (Some(r), Some(a)) => (r, a),
+        (Some(r), None) => (r, r),
+        (None, Some(a)) => (a, a),
+        (None, None) => (Rational::new(30, 1), Rational::new(30, 1)),
     }
-    Ok(Rational::new(value.num, value.den))
 }
 
 fn equal_time_base(left: TimeBase, right: TimeBase) -> bool {
     i64::from(left.numerator) * i64::from(right.denominator)
         == i64::from(right.numerator) * i64::from(left.denominator)
+}
+
+/// 帧率允许微小舍入差异（<= 1%），兼容两路末尾 1 tick 差异或 VFR/延时摄影平均帧率。
+fn compatible_frame_rate(left: Rational, right: Rational) -> bool {
+    if equal_time_base(left, right) {
+        return true;
+    }
+    let lhs = f64::from(left.numerator) / f64::from(left.denominator);
+    let rhs = f64::from(right.numerator) / f64::from(right.denominator);
+    let max_rate = lhs.max(rhs);
+    max_rate > 0.0 && (lhs - rhs).abs() / max_rate <= 0.01
 }
 
 /// 只比 primaries / transfer / matrix 三项：range 由 `pixel_range` 单独表达，
@@ -138,45 +163,60 @@ fn equal_color_info(left: ColorSpec, right: ColorSpec) -> bool {
 
 fn pixel_range(range: ff::AVColorRange) -> Result<PixelRange> {
     match range {
-        ff::AVCOL_RANGE_MPEG => Ok(PixelRange::VideoRange),
+        ff::AVCOL_RANGE_MPEG | ff::AVCOL_RANGE_UNSPECIFIED => Ok(PixelRange::VideoRange),
         ff::AVCOL_RANGE_JPEG => Ok(PixelRange::FullRange),
         _ => Err(error(
             ErrorCode::Unsupported,
-            "camera color_range 必须明确为 video/MPEG 或 full/JPEG",
+            "camera color_range 必须为 video/MPEG、full/JPEG 或 unspecified",
         )),
     }
 }
 
 fn color_primaries(primaries: ff::AVColorPrimaries) -> Result<ColorPrimaries> {
     match primaries {
-        ff::AVCOL_PRI_BT709 => Ok(ColorPrimaries::Bt709),
+        ff::AVCOL_PRI_BT709
+        | ff::AVCOL_PRI_UNSPECIFIED
+        | ff::AVCOL_PRI_SMPTE170M
+        | ff::AVCOL_PRI_BT470BG => Ok(ColorPrimaries::Bt709),
         ff::AVCOL_PRI_BT2020 => Ok(ColorPrimaries::Bt2020),
+        ff::AVCOL_PRI_SMPTE432 => Ok(ColorPrimaries::P3),
         _ => Err(error(
             ErrorCode::Unsupported,
-            "camera color_primaries 只支持明确的 BT.709/BT.2020",
+            "camera color_primaries 不受支持",
         )),
     }
 }
 
 fn transfer_function(transfer: ff::AVColorTransferCharacteristic) -> Result<TransferFunction> {
     match transfer {
-        ff::AVCOL_TRC_BT709 => Ok(TransferFunction::Bt709),
+        ff::AVCOL_TRC_BT709
+        | ff::AVCOL_TRC_UNSPECIFIED
+        | ff::AVCOL_TRC_SMPTE170M
+        | ff::AVCOL_TRC_BT2020_10
+        | ff::AVCOL_TRC_BT2020_12 => Ok(TransferFunction::Bt709),
         ff::AVCOL_TRC_SMPTE2084 => Ok(TransferFunction::Pq),
         ff::AVCOL_TRC_ARIB_STD_B67 => Ok(TransferFunction::Hlg),
+        ff::AVCOL_TRC_IEC61966_2_1 => Ok(TransferFunction::SRgb),
         _ => Err(error(
             ErrorCode::Unsupported,
-            "camera color_transfer 只支持明确的 BT.709/PQ/HLG",
+            "camera color_transfer 不受支持",
         )),
     }
 }
 
-fn ycbcr_matrix(matrix: ff::AVColorSpace) -> Result<ColorMatrix> {
+fn ycbcr_matrix(matrix: ff::AVColorSpace, primaries: ColorPrimaries) -> Result<ColorMatrix> {
     match matrix {
         ff::AVCOL_SPC_BT709 => Ok(ColorMatrix::Bt709),
         ff::AVCOL_SPC_BT2020_NCL | ff::AVCOL_SPC_BT2020_CL => Ok(ColorMatrix::Bt2020Ncl),
+        ff::AVCOL_SPC_SMPTE170M | ff::AVCOL_SPC_BT470BG => Ok(ColorMatrix::Bt601),
+        ff::AVCOL_SPC_UNSPECIFIED => Ok(if primaries == ColorPrimaries::Bt2020 {
+            ColorMatrix::Bt2020Ncl
+        } else {
+            ColorMatrix::Bt709
+        }),
         _ => Err(error(
             ErrorCode::Unsupported,
-            "camera color_space 只支持明确的 BT.709/BT.2020",
+            "camera color_space 不受支持",
         )),
     }
 }
@@ -302,12 +342,24 @@ fn is_hevc_sample_entry(codec_tag: u32) -> bool {
     codec_tag == mktag(b'h', b'v', b'c', b'1') || codec_tag == mktag(b'h', b'e', b'v', b'1')
 }
 
-fn main10_profile_compatible(configuration: &DecoderConfigurationRecord) -> bool {
-    const MAIN10_PROFILE_IDC: u8 = 2;
+fn profile_compatible(configuration: &DecoderConfigurationRecord, profile_idc: u8) -> bool {
     let compatibility = (configuration.profile_compatibility_flags
-        & (1_u32 << (31 - u32::from(MAIN10_PROFILE_IDC))))
+        & (1_u32 << (31 - u32::from(profile_idc))))
         != 0;
-    configuration.profile_idc == MAIN10_PROFILE_IDC || compatibility
+    configuration.profile_idc == profile_idc || compatibility
+}
+
+fn supported_hevc_420_configuration(configuration: &DecoderConfigurationRecord) -> bool {
+    if configuration.chroma_format_idc != 1 || configuration.nal_length_size != 4 {
+        return false;
+    }
+    let is_10bit = configuration.bit_depth_luma_minus8 == 2
+        && configuration.bit_depth_chroma_minus8 == 2
+        && profile_compatible(configuration, 2);
+    let is_8bit = configuration.bit_depth_luma_minus8 == 0
+        && configuration.bit_depth_chroma_minus8 == 0
+        && (profile_compatible(configuration, 1) || profile_compatible(configuration, 2));
+    is_10bit || is_8bit
 }
 
 fn codec_parameters(stream: &ff::AVStream) -> Option<&ff::AVCodecParameters> {
@@ -360,25 +412,19 @@ fn parse_camera_stream(stream: &ff::AVStream, camera_order: u32) -> Result<Camer
         )
     }?;
     let configuration = parse_configuration_record(&hvcc)?;
-    if !main10_profile_compatible(&configuration)
-        || configuration.chroma_format_idc != 1
-        || configuration.bit_depth_luma_minus8 != 2
-        || configuration.bit_depth_chroma_minus8 != 2
-        || configuration.nal_length_size != 4
-    {
+    if !supported_hevc_420_configuration(&configuration) {
         return Err(error(
             ErrorCode::Unsupported,
-            "camera hvcC 必须为 Main10 4:2:0 10-bit/4-byte NAL length",
+            "camera hvcC 必须为 HEVC Main 8-bit 或 Main10 10-bit 4:2:0（4 字节 NAL 长度）",
         ));
     }
     let parameter_sets = extract_parameter_sets(&configuration)?;
     let stream_time_base = time_base(stream.time_base)?;
-    let real_frame_rate = frame_rate(stream.r_frame_rate, "rFrameRate")?;
-    let average_frame_rate = frame_rate(stream.avg_frame_rate, "averageFrameRate")?;
+    let (real_frame_rate, average_frame_rate) = resolve_frame_rates(stream);
     let range = pixel_range(parameters.color_range)?;
     let primaries = color_primaries(parameters.color_primaries)?;
     let transfer = transfer_function(parameters.color_trc)?;
-    let matrix = ycbcr_matrix(parameters.color_space)?;
+    let matrix = ycbcr_matrix(parameters.color_space, primaries)?;
 
     Ok(CameraStreamInfo {
         camera: if camera_order == 0 {
@@ -411,6 +457,87 @@ fn parse_camera_stream(stream: &ff::AVStream, camera_order: u32) -> Result<Camer
     })
 }
 
+/// 从 ISO/IEC 14496-3 `AudioSpecificConfig` 提取真实声道数。
+///
+/// ISO BMFF 的 `mp4a` sample entry 按标准常写死 `channelcount = 2`，而多声道 AAC
+/// （包括 Osmo 360 四声道空间音频 / Quad PCE）的真实声道数在 `esds` 的 `AudioSpecificConfig` 里。
+fn aac_channel_count_from_asc(asc: &[u8]) -> Option<u32> {
+    struct BitReader<'a> {
+        bytes: &'a [u8],
+        bit_pos: usize,
+    }
+    impl BitReader<'_> {
+        fn read(&mut self, bits: usize) -> Option<u32> {
+            if bits == 0 || bits > 32 || self.bit_pos + bits > self.bytes.len() * 8 {
+                return None;
+            }
+            let mut val = 0_u32;
+            for _ in 0..bits {
+                let byte = self.bytes[self.bit_pos / 8];
+                let shift = 7 - (self.bit_pos % 8);
+                val = (val << 1) | u32::from((byte >> shift) & 1);
+                self.bit_pos += 1;
+            }
+            Some(val)
+        }
+    }
+
+    let mut r = BitReader {
+        bytes: asc,
+        bit_pos: 0,
+    };
+    let mut aot = r.read(5)?;
+    if aot == 31 {
+        aot = 32 + r.read(6)?;
+    }
+    let freq_idx = r.read(4)?;
+    if freq_idx == 15 {
+        let _ = r.read(24)?;
+    }
+    let chan_cfg = r.read(4)?;
+    match chan_cfg {
+        1..=6 => return Some(chan_cfg),
+        7 => return Some(8),
+        0 => {}
+        _ => return None,
+    }
+    // 仅对标准 GA AAC 对象类型解析随后的 GASpecificConfig + program_config_element。
+    if !matches!(aot, 1..=4 | 6 | 7 | 17 | 19..=23) {
+        return None;
+    }
+    let _frame_length_flag = r.read(1)?;
+    if r.read(1)? != 0 {
+        let _core_coder_delay = r.read(14)?;
+    }
+    let _extension_flag = r.read(1)?;
+    // program_config_element (ISO/IEC 14496-3 Table 4.2)
+    let _elem_tag = r.read(4)?;
+    let _obj_type = r.read(2)?;
+    let _sf_idx = r.read(4)?;
+    let num_front = r.read(4)?;
+    let num_side = r.read(4)?;
+    let num_back = r.read(4)?;
+    let num_lfe = r.read(2)?;
+    let _num_assoc = r.read(3)?;
+    let _num_cc = r.read(4)?;
+    if r.read(1)? != 0 {
+        let _ = r.read(4)?;
+    }
+    if r.read(1)? != 0 {
+        let _ = r.read(4)?;
+    }
+    if r.read(1)? != 0 {
+        let _ = r.read(3)?;
+    }
+    let mut channels = num_lfe;
+    for _ in 0..(num_front + num_side + num_back) {
+        let is_cpe = r.read(1)?;
+        let _tag = r.read(4)?;
+        channels += if is_cpe != 0 { 2 } else { 1 };
+    }
+    (channels > 0).then_some(channels)
+}
+
 fn parse_opaque_stream(stream: &ff::AVStream) -> Result<OpaqueStreamInfo> {
     let parameters = codec_parameters(stream)
         .ok_or_else(|| error(ErrorCode::InvalidFormat, "AVStream 缺少 codec parameters"))?;
@@ -435,10 +562,17 @@ fn parse_opaque_stream(stream: &ff::AVStream) -> Result<OpaqueStreamInfo> {
         )
     }?;
     let positive = |value: c_int| if value > 0 { value as u32 } else { 0 };
+    let codec = codec_name(parameters.codec_id, parameters.codec_tag);
+    let mut channel_count = positive(parameters.ch_layout.nb_channels);
+    if codec == "aac"
+        && let Some(asc_channels) = aac_channel_count_from_asc(&codec_extradata)
+    {
+        channel_count = asc_channels;
+    }
     Ok(OpaqueStreamInfo {
         stream_index: stream.index,
         media_kind: media_type(parameters.codec_type),
-        codec_name: codec_name(parameters.codec_id, parameters.codec_tag),
+        codec_name: codec,
         codec_tag: parameters.codec_tag,
         codec_tag_fourcc: fourcc(parameters.codec_tag),
         time_base: stream_time_base,
@@ -446,7 +580,7 @@ fn parse_opaque_stream(stream: &ff::AVStream) -> Result<OpaqueStreamInfo> {
         width: positive(parameters.width),
         height: positive(parameters.height),
         sample_rate: positive(parameters.sample_rate),
-        channel_count: positive(parameters.ch_layout.nb_channels),
+        channel_count,
     })
 }
 
@@ -676,7 +810,8 @@ impl Demuxer {
         let duration_microseconds =
             (duration != ff::AV_NOPTS_VALUE && duration >= 0).then_some(duration);
 
-        let mut camera_streams: Vec<CameraStreamInfo> = Vec::with_capacity(2);
+        let mut candidate_hevc: Vec<(usize, CameraStreamInfo)> = Vec::with_capacity(2);
+        let mut first_hevc_error: Option<Error> = None;
         let mut opaque_streams = Vec::new();
         for index in 0..stream_count as usize {
             let stream = format
@@ -688,28 +823,101 @@ impl Demuxer {
                     && parameters.codec_id == ff::AV_CODEC_ID_HEVC
             });
             if is_camera {
-                camera_streams.push(parse_camera_stream(stream, camera_streams.len() as u32)?);
+                match parse_camera_stream(stream, candidate_hevc.len() as u32) {
+                    Ok(parsed) => candidate_hevc.push((index, parsed)),
+                    Err(err) => {
+                        if first_hevc_error.is_none() {
+                            first_hevc_error = Some(err);
+                        }
+                        opaque_streams.push(parse_opaque_stream(stream)?);
+                    }
+                }
             } else {
                 opaque_streams.push(parse_opaque_stream(stream)?);
             }
         }
-        let Ok([first, second]) = <[CameraStreamInfo; 2]>::try_from(camera_streams) else {
-            return Err(error(
-                ErrorCode::InvalidFormat,
-                "OSV 必须恰有两路 HEVC Main10 camera stream",
-            ));
+        let (mut first, mut second) = match candidate_hevc.len().cmp(&2) {
+            core::cmp::Ordering::Equal => {
+                let Ok([(_, first), (_, second)]) =
+                    <[(usize, CameraStreamInfo); 2]>::try_from(candidate_hevc)
+                else {
+                    return Err(error(ErrorCode::InternalError, "双路 HEVC 解包失败"));
+                };
+                (first, second)
+            }
+            core::cmp::Ordering::Greater => {
+                // 容器包含额外预览/LRF HEVC 轨时，选出分辨率最大（优先方形鱼眼）的成对主轨，
+                // 其余 HEVC 轨降级为 opaque，避免误拒合法素材。
+                let mut best_pair: Option<(usize, usize, u64, bool)> = None;
+                for i in 0..candidate_hevc.len() {
+                    for j in (i + 1)..candidate_hevc.len() {
+                        let a = &candidate_hevc[i].1;
+                        let b = &candidate_hevc[j].1;
+                        if a.width != b.width
+                            || a.height != b.height
+                            || a.bit_depth() != b.bit_depth()
+                        {
+                            continue;
+                        }
+                        let area = u64::from(a.width) * u64::from(a.height);
+                        let square = a.width == a.height;
+                        let better = match best_pair {
+                            None => true,
+                            Some((_, _, best_area, best_square)) => {
+                                (square, area) > (best_square, best_area)
+                            }
+                        };
+                        if better {
+                            best_pair = Some((i, j, area, square));
+                        }
+                    }
+                }
+                let Some((best_i, best_j, _, _)) = best_pair else {
+                    return Err(error(
+                        ErrorCode::InvalidFormat,
+                        "OSV 包含多路 HEVC 但未找到尺寸一致的双目主轨",
+                    ));
+                };
+                let mut chosen: Vec<CameraStreamInfo> = Vec::with_capacity(2);
+                for (pos, (stream_idx, info)) in candidate_hevc.into_iter().enumerate() {
+                    if pos == best_i || pos == best_j {
+                        chosen.push(info);
+                    } else if let Some(stream) = format.stream(stream_idx) {
+                        opaque_streams.push(parse_opaque_stream(stream)?);
+                    }
+                }
+                opaque_streams.sort_by_key(|s| s.stream_index);
+                let Ok([first, second]) = <[CameraStreamInfo; 2]>::try_from(chosen) else {
+                    return Err(error(ErrorCode::InternalError, "多路 HEVC 主轨选对失败"));
+                };
+                (first, second)
+            }
+            core::cmp::Ordering::Less => {
+                if let Some(err) = first_hevc_error {
+                    return Err(err);
+                }
+                return Err(error(
+                    ErrorCode::InvalidFormat,
+                    "OSV 必须至少包含两路兼容的 HEVC (8-bit Main 或 10-bit Main10) camera stream",
+                ));
+            }
         };
+        first.camera = Camera::Camera01Slave;
+        first.camera_order = 0;
+        second.camera = Camera::Camera00Master;
+        second.camera_order = 1;
         if first.width != second.width
             || first.height != second.height
+            || first.bit_depth() != second.bit_depth()
             || !equal_time_base(first.time_base, second.time_base)
-            || !equal_time_base(first.r_frame_rate, second.r_frame_rate)
-            || !equal_time_base(first.average_frame_rate, second.average_frame_rate)
+            || !compatible_frame_rate(first.r_frame_rate, second.r_frame_rate)
+            || !compatible_frame_rate(first.average_frame_rate, second.average_frame_rate)
             || first.pixel_range != second.pixel_range
             || !equal_color_info(first.color, second.color)
         {
             return Err(error(
                 ErrorCode::InvalidFormat,
-                "两路 camera stream 的尺寸、时间、range 或色彩标签不一致",
+                "两路 camera stream 的尺寸、位深、时间、range 或色彩标签不一致",
             ));
         }
 
@@ -865,5 +1073,194 @@ impl Demuxer {
                 decoder_configuration_record: keyframe.then(|| camera.hvcc.clone()),
             },
         }))
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn ffmpeg_available() -> bool {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn demuxes_8bit_main_with_extra_preview_hevc_and_4ch_aac() -> Result<()> {
+        if !ffmpeg_available() {
+            return Ok(());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "pano_compat_8bit_3hevc_{}.mp4",
+            std::process::id()
+        ));
+        let _guard = TempFile(path.clone());
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x320:rate=30:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x320:rate=30:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x160:rate=30:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.1",
+                "-filter_complex",
+                "[3:a]pan=quad|c0=c0|c1=c0|c2=c0|c3=c0[a4]",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-map",
+                "2:v",
+                "-map",
+                "[a4]",
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hvc1",
+                "-pix_fmt",
+                "yuv420p",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-x265-params",
+                "log-level=error",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path)
+            .status();
+        let Ok(st) = status else {
+            return Ok(());
+        };
+        if !st.success() {
+            return Ok(());
+        }
+        let demuxer = Demuxer::open(&path.to_string_lossy())?;
+        let info = demuxer.info();
+        assert_eq!(info.camera_streams[0].width, 320);
+        assert_eq!(info.camera_streams[0].height, 320);
+        assert_eq!(info.camera_streams[0].bit_depth(), 8);
+        assert_eq!(info.camera_streams[1].width, 320);
+        assert_eq!(info.camera_streams[1].bit_depth(), 8);
+        // 第 3 路低分辨率预览 HEVC 应降级进入 opaque_streams，同时保留 4 声道 AAC。
+        assert!(info
+            .opaque_streams
+            .iter()
+            .any(|s| s.media_kind == MediaKind::Video && s.width == 160));
+        assert!(info
+            .opaque_streams
+            .iter()
+            .any(|s| s.media_kind == MediaKind::Audio && s.codec_name == "aac" && s.channel_count == 4));
+        Ok(())
+    }
+
+    #[test]
+    fn demuxes_10bit_bt2020_hlg_full_range_and_lpcm_audio() -> Result<()> {
+        if !ffmpeg_available() {
+            return Ok(());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "pano_compat_10bit_hlg_{}.mp4",
+            std::process::id()
+        ));
+        let _guard = TempFile(path.clone());
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x320:rate=30:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x320:rate=30:duration=0.1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.1",
+                "-filter_complex",
+                "[0:v]setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=full[v0];[1:v]setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=full[v1]",
+                "-map",
+                "[v0]",
+                "-map",
+                "[v1]",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx265",
+                "-tag:v",
+                "hvc1",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-movflags",
+                "+write_colr",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "arib-std-b67",
+                "-colorspace",
+                "bt2020nc",
+                "-color_range",
+                "pc",
+                "-x265-params",
+                "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=full",
+                "-strict",
+                "-2",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&path)
+            .status();
+        let Ok(st) = status else {
+            return Ok(());
+        };
+        if !st.success() {
+            return Ok(());
+        }
+        let demuxer = Demuxer::open(&path.to_string_lossy())?;
+        let info = demuxer.info();
+        assert_eq!(info.camera_streams[0].bit_depth(), 10);
+        assert_eq!(info.camera_streams[0].color.primaries, ColorPrimaries::Bt2020);
+        assert_eq!(info.camera_streams[0].color.transfer, TransferFunction::Hlg);
+        assert_eq!(info.camera_streams[0].color.matrix, ColorMatrix::Bt2020Ncl);
+        assert_eq!(info.camera_streams[0].color.range, ColorRange::Full);
+        assert_eq!(info.camera_streams[0].pixel_range, PixelRange::FullRange);
+        assert!(info
+            .opaque_streams
+            .iter()
+            .any(|s| s.media_kind == MediaKind::Audio && s.codec_name == "pcm_s16le"));
+        Ok(())
     }
 }

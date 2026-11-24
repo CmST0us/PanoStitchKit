@@ -82,14 +82,13 @@ pub fn validate_decoder_config(config: &HevcDecoderConfig) -> Status {
         ));
     }
     let fields = parse_sps_configuration_fields(&sets.sps)?;
-    if fields.chroma_format_idc != 1
-        || fields.bit_depth_luma_minus8 != 2
-        || fields.bit_depth_chroma_minus8 != 2
-    {
+    let supported_depth = (fields.bit_depth_luma_minus8 == 2 && fields.bit_depth_chroma_minus8 == 2)
+        || (fields.bit_depth_luma_minus8 == 0 && fields.bit_depth_chroma_minus8 == 0);
+    if fields.chroma_format_idc != 1 || !supported_depth {
         return Err(Error::new(
             domain::PLATFORM,
             ErrorCode::Unsupported,
-            "VideoToolbox 解码器只支持 4:2:0 Main10",
+            "VideoToolbox 解码器只支持 4:2:0 8-bit Main 或 10-bit Main10",
         ));
     }
     Ok(())

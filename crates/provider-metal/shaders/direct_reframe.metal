@@ -42,6 +42,7 @@ struct PskDrUniforms {
     // x = cpst_weight, y = half_fov_rad, z = stereo_scale, w = 0
     float4 blend_params;
     PskDrBt709 bt709;
+    PskDrBt709 encode_ycbcr;
 };
 
 struct PskDrPanoRectUniforms {
@@ -93,18 +94,21 @@ inline float2 psk_dr_sample_grid(
     return mix(top, bot, ty);
 }
 
-// 直接从 VideoToolbox 原生 P010 双平面（R16Unorm + RG16Unorm）硬件双线性采样并转 BT.709 RGB。
-// P010 有效 10-bit 码值存在 uint16 高 10 位（word = code << 6），因此 R16Unorm 归一化值
-// word / 65535 与 code 严格成线性关系：硬件线性过滤后再乘 65535/64 精确等价于 10-bit 双线性插值。
+inline float psk_dr_unorm_max(uint4 storage) {
+    return (storage.z != 0u) ? float(storage.z) : 65535.0f;
+}
+
+// 直接从 VideoToolbox 原生半平面（P010: R16Unorm+RG16Unorm 或 NV12: R8Unorm+RG8Unorm）
+// 硬件双线性采样并按给定色彩矩阵/量化范围转 RGB。
 inline float3 psk_dr_sample_p010_linear(
     texture2d<float, access::sample> y_plane,
     texture2d<float, access::sample> cbcr_plane,
     float2 uv,
     constant PskDrBt709& p,
     sampler lin) {
-    constexpr float kUnormToCode10 = 65535.0f / 64.0f;
-    float y_code = clamp(y_plane.sample(lin, uv).r * kUnormToCode10, p.code_limits.x, p.code_limits.y);
-    float2 cbcr_raw = cbcr_plane.sample(lin, uv).rg * kUnormToCode10;
+    float unorm_to_code = psk_dr_unorm_max(p.storage) / float(1u << p.storage.x);
+    float y_code = clamp(y_plane.sample(lin, uv).r * unorm_to_code, p.code_limits.x, p.code_limits.y);
+    float2 cbcr_raw = cbcr_plane.sample(lin, uv).rg * unorm_to_code;
     float cb_code = clamp(cbcr_raw.x, p.code_limits.z, p.code_limits.w);
     float cr_code = clamp(cbcr_raw.y, p.code_limits.z, p.code_limits.w);
 
@@ -338,12 +342,12 @@ inline uint psk_dr_quantize(float value, float offset, float scale, float lo, fl
     return uint(floor(code + 0.5f));
 }
 
-inline float psk_dr_pack_unorm(uint code, uint shift, uint mask) {
-    return float((code & mask) << shift) * (1.0f / 65535.0f);
+inline float psk_dr_pack_unorm(uint code, uint4 storage) {
+    return float((code & storage.y) << storage.x) * (1.0f / psk_dr_unorm_max(storage));
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 1：直接取景并量化写出 P010（2x2 块/线程，零中间 RGBA16F 纹理）
+// Kernel 1：直接取景并量化写出半平面（P010 或 NV12，2x2 块/线程，零中间 RGBA16F 纹理）
 // ---------------------------------------------------------------------------
 kernel void psk_direct_reframe_p010(
     texture2d<float, access::sample> slave_p0 [[texture(0)]],
@@ -372,47 +376,46 @@ kernel void psk_direct_reframe_p010(
     uint2 p10 = p00 + uint2(0u, 1u);
     uint2 p11 = p00 + uint2(1u, 1u);
 
+    constant PskDrBt709& enc = u.encode_ycbcr;
     float3 c00 = psk_dr_rgb_to_ycbcr(psk_dr_sample_reframe_rgb(
         p00, u, slave_p0, slave_p1, master_p0, master_p1, seam_tex,
         factor00, factor01, alpha_lut, edge_factor00, edge_factor01, edge_alpha_lut,
-        master_grid, slave_grid, lin), u.bt709);
+        master_grid, slave_grid, lin), enc);
     float3 c01 = psk_dr_rgb_to_ycbcr(psk_dr_sample_reframe_rgb(
         p01, u, slave_p0, slave_p1, master_p0, master_p1, seam_tex,
         factor00, factor01, alpha_lut, edge_factor00, edge_factor01, edge_alpha_lut,
-        master_grid, slave_grid, lin), u.bt709);
+        master_grid, slave_grid, lin), enc);
     float3 c10 = psk_dr_rgb_to_ycbcr(psk_dr_sample_reframe_rgb(
         p10, u, slave_p0, slave_p1, master_p0, master_p1, seam_tex,
         factor00, factor01, alpha_lut, edge_factor00, edge_factor01, edge_alpha_lut,
-        master_grid, slave_grid, lin), u.bt709);
+        master_grid, slave_grid, lin), enc);
     float3 c11 = psk_dr_rgb_to_ycbcr(psk_dr_sample_reframe_rgb(
         p11, u, slave_p0, slave_p1, master_p0, master_p1, seam_tex,
         factor00, factor01, alpha_lut, edge_factor00, edge_factor01, edge_alpha_lut,
-        master_grid, slave_grid, lin), u.bt709);
+        master_grid, slave_grid, lin), enc);
 
-    uint shift = u.bt709.storage.x;
-    uint mask = u.bt709.storage.y;
     out_luma.write(float4(psk_dr_pack_unorm(
-        psk_dr_quantize(c00.x, u.bt709.encode_code.x, u.bt709.encode_code.y, u.bt709.code_limits.x, u.bt709.code_limits.y),
-        shift, mask), 0.0f, 0.0f, 1.0f), p00);
+        psk_dr_quantize(c00.x, enc.encode_code.x, enc.encode_code.y, enc.code_limits.x, enc.code_limits.y),
+        enc.storage), 0.0f, 0.0f, 1.0f), p00);
     out_luma.write(float4(psk_dr_pack_unorm(
-        psk_dr_quantize(c01.x, u.bt709.encode_code.x, u.bt709.encode_code.y, u.bt709.code_limits.x, u.bt709.code_limits.y),
-        shift, mask), 0.0f, 0.0f, 1.0f), p01);
+        psk_dr_quantize(c01.x, enc.encode_code.x, enc.encode_code.y, enc.code_limits.x, enc.code_limits.y),
+        enc.storage), 0.0f, 0.0f, 1.0f), p01);
     out_luma.write(float4(psk_dr_pack_unorm(
-        psk_dr_quantize(c10.x, u.bt709.encode_code.x, u.bt709.encode_code.y, u.bt709.code_limits.x, u.bt709.code_limits.y),
-        shift, mask), 0.0f, 0.0f, 1.0f), p10);
+        psk_dr_quantize(c10.x, enc.encode_code.x, enc.encode_code.y, enc.code_limits.x, enc.code_limits.y),
+        enc.storage), 0.0f, 0.0f, 1.0f), p10);
     out_luma.write(float4(psk_dr_pack_unorm(
-        psk_dr_quantize(c11.x, u.bt709.encode_code.x, u.bt709.encode_code.y, u.bt709.code_limits.x, u.bt709.code_limits.y),
-        shift, mask), 0.0f, 0.0f, 1.0f), p11);
+        psk_dr_quantize(c11.x, enc.encode_code.x, enc.encode_code.y, enc.code_limits.x, enc.code_limits.y),
+        enc.storage), 0.0f, 0.0f, 1.0f), p11);
 
     float cb = ((c00.y + c01.y) + (c10.y + c11.y)) * 0.25f;
     float cr = ((c00.z + c01.z) + (c10.z + c11.z)) * 0.25f;
     uint cb_code = psk_dr_quantize(
-        cb, u.bt709.encode_code.z, u.bt709.encode_code.w, u.bt709.code_limits.z, u.bt709.code_limits.w);
+        cb, enc.encode_code.z, enc.encode_code.w, enc.code_limits.z, enc.code_limits.w);
     uint cr_code = psk_dr_quantize(
-        cr, u.bt709.encode_code.z, u.bt709.encode_code.w, u.bt709.code_limits.z, u.bt709.code_limits.w);
+        cr, enc.encode_code.z, enc.encode_code.w, enc.code_limits.z, enc.code_limits.w);
     out_chroma.write(float4(
-        psk_dr_pack_unorm(cb_code, shift, mask),
-        psk_dr_pack_unorm(cr_code, shift, mask),
+        psk_dr_pack_unorm(cb_code, enc.storage),
+        psk_dr_pack_unorm(cr_code, enc.storage),
         0.0f, 1.0f), gid);
 }
 

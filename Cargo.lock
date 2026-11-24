@@ -229,6 +229,7 @@ dependencies = [
  "pano-recipe-traditional",
  "pano-runtime",
  "pano-sys-apple",
+ "pano-sys-ffmpeg",
  "pano-sys-gles",
  "pano-sys-libc",
  "pano-sys-nvidia",

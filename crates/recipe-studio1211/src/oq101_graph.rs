@@ -36,8 +36,9 @@
 //! 那一层已经把互相咬合的尺寸校验过。
 
 use pano_contracts::{
-    ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, ComputeRequest, ImageDescriptor,
-    InferenceRequest, Rect, ResourceDomainId, SampleType, TransferFunction, capabilities, domains,
+    ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, ComputeRequest,
+    ImageDescriptor, InferenceRequest, Rect, ResourceDomainId, SampleType, TransferFunction,
+    capabilities, domains,
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_runtime::{StageGraph, StageRequirement};
@@ -174,6 +175,10 @@ pub struct Oq101GraphOptions {
     pub decode_domain: ResourceDomainId,
     /// 取景直出选项。非 `None` 时用单 Pass `DirectReframe` 替换 `Cylinder + GlobalRotation`。
     pub reframe: Option<Oq101ReframeOptions>,
+    /// 半平面 YUV 输入/输出的色彩空间与量化范围（默认 BT.709 Limited）。
+    pub color: ColorSpec,
+    /// 解码端有效位深（`10` 表示 P010，`8` 表示 NV12；默认 `10`）。
+    pub decode_bits_per_sample: u8,
 }
 
 impl Default for Oq101GraphOptions {
@@ -188,6 +193,13 @@ impl Default for Oq101GraphOptions {
             external_seam: false,
             decode_domain: domains::HOST,
             reframe: None,
+            color: ColorSpec {
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Bt709,
+                matrix: ColorMatrix::Bt709,
+                range: ColorRange::Limited,
+            },
+            decode_bits_per_sample: 10,
         }
     }
 }
@@ -241,7 +253,7 @@ fn make_rgba16_float(width: usize, height: usize) -> ImageDescriptor {
 
 /// NV12：8 位半平面。与 [`make_p010`] 只差样本类型与有效位，写两个函数是因为**有效位不是
 /// "参数"**：10 与 8 各自对应一条产品路径。
-fn make_nv12(width: usize, height: usize) -> ImageDescriptor {
+fn make_nv12(width: usize, height: usize, color: ColorSpec) -> ImageDescriptor {
     let mut descriptor = ImageDescriptor {
         width: width as u32,
         height: height as u32,
@@ -251,17 +263,13 @@ fn make_nv12(width: usize, height: usize) -> ImageDescriptor {
         ..ImageDescriptor::default()
     };
     descriptor.valid_region = full_region(descriptor.width, descriptor.height);
-    descriptor.color.primaries = ColorPrimaries::Bt709;
-    descriptor.color.transfer = TransferFunction::Bt709;
-    descriptor.color.matrix = ColorMatrix::Bt709;
-    // **video range**：NV12 的 Y 在 [16,235]。
-    descriptor.color.range = ColorRange::Limited;
+    descriptor.color = color;
     descriptor
 }
 
 /// 硬件解码器交出来的那种面。`bits_per_sample` 是 **10**，不是 16：容器宽度由 `sample`
 /// 说，这一项说的是有效位深。
-fn make_p010(width: usize, height: usize) -> ImageDescriptor {
+fn make_p010(width: usize, height: usize, color: ColorSpec) -> ImageDescriptor {
     let mut descriptor = ImageDescriptor {
         width: width as u32,
         height: height as u32,
@@ -271,12 +279,7 @@ fn make_p010(width: usize, height: usize) -> ImageDescriptor {
         ..ImageDescriptor::default()
     };
     descriptor.valid_region = full_region(descriptor.width, descriptor.height);
-    descriptor.color.primaries = ColorPrimaries::Bt709;
-    descriptor.color.transfer = TransferFunction::Bt709;
-    descriptor.color.matrix = ColorMatrix::Bt709;
-    // **video range**，不是 full：P010 的 Y 在 [64,940]。写成 full 会让转换把黑位当成 0，
-    // 整幅偏亮。
-    descriptor.color.range = ColorRange::Limited;
+    descriptor.color = color;
     descriptor
 }
 
@@ -387,13 +390,26 @@ pub fn build_oq101_stage_graph(
     let mut graph = StageGraph::default();
 
     if options.transcode {
-        // 解码交出的是**一只眼的 P010**。两路各有自己的解码器，所以 output_count 是 1——
-        // 写成 2 会让预算按两倍算。**没有探针**：编解码 stage 由会话按已冻结的计划开出来。
+        // 解码交出的是**一只眼的半平面 YUV**（10-bit P010 或 8-bit NV12）。两路各有自己的
+        // 解码器，所以 output_count 是 1——写成 2 会让预算按两倍算。
+        let decode_output_desc = if options.decode_bits_per_sample == 8 {
+            make_nv12(
+                configuration.input_width,
+                configuration.input_height,
+                options.color,
+            )
+        } else {
+            make_p010(
+                configuration.input_width,
+                configuration.input_height,
+                options.color,
+            )
+        };
         let mut decode = StageRequirement {
             stage: OQ101_DECODE_STAGE,
             name: "OQ101 decode".to_owned(),
             capability: capabilities::VIDEO_DECODING,
-            output: make_p010(configuration.input_width, configuration.input_height),
+            output: decode_output_desc,
             output_count: 1,
             output_domain: Some(options.decode_domain),
             ..StageRequirement::default()
@@ -525,14 +541,17 @@ pub fn build_oq101_stage_graph(
             return Err(invalid("DirectReframe 输出尺寸不能为零"));
         }
         let image_inputs = if options.color_adjust { 10 } else { 3 };
+        let ten_bit = options.encode_input == Oq101EncodeInput::P010;
         let (kernel, output) = if reframe.direct_p010_output {
             if reframe.output_width % 2 != 0 || reframe.output_height % 2 != 0 {
-                return Err(invalid("DirectReframe P010 输出宽高必须为偶数"));
+                return Err(invalid("DirectReframe 半平面 YUV 输出宽高必须为偶数"));
             }
-            (
-                DIRECT_REFRAME_P010_KERNEL,
-                make_p010(reframe.output_width, reframe.output_height),
-            )
+            let out_desc = if ten_bit {
+                make_p010(reframe.output_width, reframe.output_height, options.color)
+            } else {
+                make_nv12(reframe.output_width, reframe.output_height, options.color)
+            };
+            (DIRECT_REFRAME_P010_KERNEL, out_desc)
         } else {
             (
                 DIRECT_REFRAME_RGBA16F_KERNEL,
@@ -542,7 +561,11 @@ pub fn build_oq101_stage_graph(
         graph.stages.push(StageRequirement {
             stage: OQ101_DIRECT_REFRAME_STAGE,
             name: if reframe.direct_p010_output {
-                "OQ101 DirectReframe → P010".to_owned()
+                if ten_bit {
+                    "OQ101 DirectReframe → P010".to_owned()
+                } else {
+                    "OQ101 DirectReframe → NV12".to_owned()
+                }
             } else {
                 "OQ101 DirectReframe".to_owned()
             },
@@ -560,11 +583,10 @@ pub fn build_oq101_stage_graph(
         });
 
         if options.transcode {
-            let ten_bit = options.encode_input == Oq101EncodeInput::P010;
             let encoded = if ten_bit {
-                make_p010(reframe.output_width, reframe.output_height)
+                make_p010(reframe.output_width, reframe.output_height, options.color)
             } else {
-                make_nv12(reframe.output_width, reframe.output_height)
+                make_nv12(reframe.output_width, reframe.output_height, options.color)
             };
             if !reframe.direct_p010_output {
                 let (stage, name, pack_kernel, bytes) = if ten_bit {
@@ -658,9 +680,17 @@ pub fn build_oq101_stage_graph(
     if options.transcode {
         let ten_bit = options.encode_input == Oq101EncodeInput::P010;
         let encoded = if ten_bit {
-            make_p010(configuration.output_width, configuration.output_height)
+            make_p010(
+                configuration.output_width,
+                configuration.output_height,
+                options.color,
+            )
         } else {
-            make_nv12(configuration.output_width, configuration.output_height)
+            make_nv12(
+                configuration.output_width,
+                configuration.output_height,
+                options.color,
+            )
         };
         let (stage, name, kernel, bytes) = if ten_bit {
             (

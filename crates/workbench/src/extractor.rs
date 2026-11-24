@@ -378,21 +378,33 @@ impl VideoFrameExtractor {
 /// 读取既有 `Demuxer::info().camera_streams[].color` 的 primaries 与 hvcC 位深；
 /// 探测失败时返回 `("--", "--")`，绝不编造。
 pub fn probe_color_info(path: &Path) -> (String, String) {
-    use pano_contracts::ColorPrimaries;
+    use pano_contracts::{ColorPrimaries, ColorRange, TransferFunction};
     let path_str = path.to_string_lossy();
     if let Ok(demuxer) = Demuxer::open(&path_str) {
         let stream = &demuxer.info().camera_streams[0];
-        let color_space = match stream.color.primaries {
-            ColorPrimaries::Bt709 => "Rec.709".to_string(),
-            ColorPrimaries::Bt2020 => "Rec.2020".to_string(),
-            ColorPrimaries::P3 => "Display P3".to_string(),
-            ColorPrimaries::Unspecified => "未指定".to_string(),
+        let base = match stream.color.primaries {
+            ColorPrimaries::Bt709 => "Rec.709",
+            ColorPrimaries::Bt2020 => "Rec.2020",
+            ColorPrimaries::P3 => "Display P3",
+            ColorPrimaries::Unspecified => "未指定",
         };
-        let bits = stream.decoder_configuration.bit_depth_luma_minus8 + 8;
-        let bit_depth = if bits == 10 {
-            "10-bit P010".to_string()
+        let trc = match stream.color.transfer {
+            TransferFunction::Hlg => " HLG",
+            TransferFunction::Pq => " PQ",
+            TransferFunction::SRgb => " sRGB",
+            _ => "",
+        };
+        let range = if stream.color.range == ColorRange::Full {
+            " (Full)"
         } else {
-            format!("{bits}-bit")
+            ""
+        };
+        let color_space = format!("{base}{trc}{range}");
+        let bits = stream.bit_depth();
+        let bit_depth = match bits {
+            10 => "10-bit P010".to_string(),
+            8 => "8-bit NV12".to_string(),
+            other => format!("{other}-bit"),
         };
         return (color_space, bit_depth);
     }

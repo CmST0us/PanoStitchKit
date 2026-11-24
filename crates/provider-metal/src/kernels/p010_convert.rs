@@ -133,6 +133,37 @@ pub unsafe fn decode_p010_batch(
     height: usize,
     command_buffer: MetalObject,
 ) -> Status {
+    // SAFETY: 前置条件由调用方保证。
+    unsafe {
+        decode_p010_batch_with_parameters(
+            context,
+            targets,
+            bt709_limited_parameters(),
+            width,
+            height,
+            command_buffer,
+        )
+    }
+}
+
+/// 按给定 [`Bt709LimitedParameters`]（支持 BT.709 / BT.2020 NCL / BT.601、Limited / Full、
+/// 8-bit NV12 / 10-bit P010）批量解码半平面纹理到 `RGBA16Float`。
+///
+/// # Errors
+///
+/// 目标为空或有空纹理、尺寸为零、管线或命令缓冲创建失败、GPU 执行失败时返回错误。
+///
+/// # Safety
+///
+/// 同 [`decode_p010_batch`]。
+pub unsafe fn decode_p010_batch_with_parameters(
+    context: &MetalContext,
+    targets: &[P010DecodeTarget],
+    parameters: &Bt709LimitedParameters,
+    width: usize,
+    height: usize,
+    command_buffer: MetalObject,
+) -> Status {
     if targets.is_empty() || width == 0 || height == 0 {
         return Err(platform_error(
             ErrorCode::InvalidArgument,
@@ -158,7 +189,6 @@ pub unsafe fn decode_p010_batch(
     )?;
     // 两眼解码合并进同一个 concurrent encoder：各眼读写的纹理两两不相交（池保证独立写
     // 租约），去掉串行 encoder 之间的 drain 屏障让驱动交错调度，逐像素算术不变。
-    let parameters = bt709_limited_parameters();
     let texture_sets: Vec<[MetalObject; 3]> = targets
         .iter()
         .map(|target| [target.luma, target.chroma, target.rgba])
@@ -167,8 +197,8 @@ pub unsafe fn decode_p010_batch(
         .iter()
         .map(|textures| parameters_dispatch(pipeline, textures, parameters, width, height))
         .collect();
-    // SAFETY: 命令缓冲存活且未提交；管线来自上下文；纹理由调用方保证且两两不相交；常量
-    // 指向一份 `'static` 的参数表。concurrent 只改 dispatch 间调度，不改任何线程指令序列。
+    // SAFETY: 命令缓冲存活且未提交；管线来自上下文；纹理由调用方保证且两两不相交；`setBytes`
+    // 立即拷贝常量到命令缓冲。
     unsafe { encode_compute_concurrent(command, &dispatches) }?;
     if command_buffer.is_null() {
         // SAFETY: `command` 是本函数取得、尚未提交的命令缓冲。
@@ -365,6 +395,45 @@ pub unsafe fn encode_p010_into(
     height: usize,
     command_buffer: MetalObject,
 ) -> Status {
+    // SAFETY: 前置条件由调用方保证。
+    unsafe {
+        encode_p010_into_with_parameters(
+            context,
+            luma,
+            chroma,
+            source,
+            bt709_limited_parameters(),
+            width,
+            height,
+            command_buffer,
+        )
+    }
+}
+
+/// 按给定 [`Bt709LimitedParameters`]（支持 BT.709 / BT.2020 NCL / BT.601、Limited / Full、
+/// 8-bit NV12 / 10-bit P010）将 `RGBA16Float` 编码为半平面纹理。
+///
+/// # Errors
+///
+/// 同 [`encode_p010_into`]。
+///
+/// # Safety
+///
+/// 同 [`encode_p010_into`]。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "与 encode_p010_into 保持逐参对应，仅增传色彩参数块"
+)]
+pub unsafe fn encode_p010_into_with_parameters(
+    context: &MetalContext,
+    luma: MetalObject,
+    chroma: MetalObject,
+    source: MetalObject,
+    parameters: &Bt709LimitedParameters,
+    width: usize,
+    height: usize,
+    command_buffer: MetalObject,
+) -> Status {
     if luma.is_null() || chroma.is_null() || source.is_null() {
         return Err(platform_error(
             ErrorCode::InvalidArgument,
@@ -389,20 +458,167 @@ pub unsafe fn encode_p010_into(
     let textures = [source, luma, chroma];
     // 按色度平面的尺寸派发：kernel 一次处理一个 2×2 块，越界判断也用色度的宽高。按亮度尺寸
     // 派发结果一样，只是白启动四倍的线程——这是性能上的选择，不是正确性上的。
-    let dispatch = parameters_dispatch(
-        pipeline,
-        &textures,
-        bt709_limited_parameters(),
-        width / 2,
-        height / 2,
-    );
-    // SAFETY: 命令缓冲存活且未提交；管线来自上下文；纹理由调用方保证；常量指向一份 `'static`
-    // 的参数表。
+    let dispatch = parameters_dispatch(pipeline, &textures, parameters, width / 2, height / 2);
+    // SAFETY: 命令缓冲存活且未提交；管线来自上下文；纹理由调用方保证；`setBytes` 拷贝常量。
     unsafe { encode_compute(command, &dispatch) }?;
     if command_buffer.is_null() {
         // SAFETY: `command` 是本函数取得、尚未提交的命令缓冲。
         unsafe { commit_and_wait(command, "Metal P010 编码") }
     } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod metal_compat_tests {
+    use super::*;
+    use crate::objc_runtime::{PIXEL_FORMAT_RGBA16_FLOAT, region_2d, sel, send};
+    use crate::resource_cache::{
+        MetalResourceCache, STORAGE_MODE_SHARED, TEXTURE_USAGE_SHADER_READ,
+        TEXTURE_USAGE_SHADER_WRITE, TextureDescriptor, as_bytes,
+    };
+    use pano_contracts::{
+        ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, TransferFunction, ycbcr_parameters,
+    };
+    use pano_core::half::{decode_binary16, encode_binary16};
+
+    const MTL_R8_UNORM: usize = 10;
+    const MTL_R16_UNORM: usize = 20;
+    const MTL_RG8_UNORM: usize = 30;
+    const MTL_RG16_UNORM: usize = 60;
+
+    #[test]
+    fn metal_p010_and_nv12_roundtrip_bt709_bt2020_and_full_range() -> Status {
+        let context = MetalContext::new();
+        context.initialize(p010_shader_source(), false)?;
+        prepare_p010(&context)?;
+        let mut cache = MetalResourceCache::new(&context);
+        let (w, h) = (16_usize, 16_usize);
+
+        let src_rgb = [0.75_f32, 0.35_f32, 0.2_f32];
+        let mut src_half = vec![0_u16; w * h * 4];
+        for px in src_half.chunks_exact_mut(4) {
+            px[0] = encode_binary16(src_rgb[0]);
+            px[1] = encode_binary16(src_rgb[1]);
+            px[2] = encode_binary16(src_rgb[2]);
+            px[3] = encode_binary16(1.0);
+        }
+
+        let rgba_desc = TextureDescriptor {
+            width: w,
+            height: h,
+            pixel_format: PIXEL_FORMAT_RGBA16_FLOAT,
+            usage: TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE,
+            storage_mode: STORAGE_MODE_SHARED,
+        };
+        let src_bytes = as_bytes(&src_half);
+        // SAFETY: `src_bytes` 覆盖整幅 16×16 RGBA16Float 像素。
+        let src_tex = unsafe {
+            cache.upload_texture(
+                "compat.src",
+                w,
+                h,
+                PIXEL_FORMAT_RGBA16_FLOAT,
+                src_bytes.as_ptr().cast(),
+                w * 8,
+            )?
+        };
+        let dst_tex = cache.texture("compat.dst", &rgba_desc)?;
+
+        let cases = [
+            (ColorMatrix::Bt709, ColorRange::Limited, 10_u8),
+            (ColorMatrix::Bt709, ColorRange::Full, 10_u8),
+            (ColorMatrix::Bt2020Ncl, ColorRange::Limited, 10_u8),
+            (ColorMatrix::Bt709, ColorRange::Limited, 8_u8),
+            (ColorMatrix::Bt709, ColorRange::Full, 8_u8),
+            (ColorMatrix::Bt2020Ncl, ColorRange::Limited, 8_u8),
+        ];
+
+        for (idx, (matrix, range, bits)) in cases.into_iter().enumerate() {
+            let color = ColorSpec {
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Bt709,
+                matrix,
+                range,
+            };
+            let params = ycbcr_parameters(color, bits);
+            let (y_fmt, uv_fmt) = if bits == 8 {
+                (MTL_R8_UNORM, MTL_RG8_UNORM)
+            } else {
+                (MTL_R16_UNORM, MTL_RG16_UNORM)
+            };
+            let y_tex = cache.texture(
+                &format!("compat.y.{idx}"),
+                &TextureDescriptor {
+                    width: w,
+                    height: h,
+                    pixel_format: y_fmt,
+                    usage: TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE,
+                    storage_mode: STORAGE_MODE_SHARED,
+                },
+            )?;
+            let uv_tex = cache.texture(
+                &format!("compat.uv.{idx}"),
+                &TextureDescriptor {
+                    width: w / 2,
+                    height: h / 2,
+                    pixel_format: uv_fmt,
+                    usage: TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE,
+                    storage_mode: STORAGE_MODE_SHARED,
+                },
+            )?;
+            // SAFETY: 三张纹理来自同一 MetalContext 缓存，尺寸/格式匹配。
+            unsafe {
+                encode_p010_into_with_parameters(
+                    &context,
+                    y_tex,
+                    uv_tex,
+                    src_tex,
+                    &params,
+                    w,
+                    h,
+                    core::ptr::null_mut(),
+                )?;
+            }
+            let target = P010DecodeTarget {
+                rgba: dst_tex,
+                luma: y_tex,
+                chroma: uv_tex,
+            };
+            // SAFETY: 三张纹理来自同一 MetalContext 缓存，尺寸/格式匹配。
+            unsafe {
+                decode_p010_batch_with_parameters(
+                    &context,
+                    &[target],
+                    &params,
+                    w,
+                    h,
+                    core::ptr::null_mut(),
+                )?;
+            }
+
+            let mut out_bytes = vec![0_u8; w * h * 8];
+            let region = region_2d(w, h);
+            // SAFETY: `dst_tex` 为 w×h RGBA16Float 共享纹理，`out_bytes` 长度精确等于 w*h*8。
+            unsafe {
+                send::<(), _>(
+                    dst_tex,
+                    sel!("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                    (out_bytes.as_mut_ptr().cast::<core::ffi::c_void>(), w * 8, region, 0_usize),
+                );
+            }
+            let center = ((h / 2) * w + (w / 2)) * 8;
+            let r = decode_binary16(u16::from_ne_bytes([out_bytes[center], out_bytes[center + 1]]));
+            let g = decode_binary16(u16::from_ne_bytes([out_bytes[center + 2], out_bytes[center + 3]]));
+            let b = decode_binary16(u16::from_ne_bytes([out_bytes[center + 4], out_bytes[center + 5]]));
+            let tol = if bits == 8 { 0.015 } else { 0.005 };
+            assert!(
+                (r - src_rgb[0]).abs() <= tol
+                    && (g - src_rgb[1]).abs() <= tol
+                    && (b - src_rgb[2]).abs() <= tol,
+                "Metal roundtrip failed for {matrix:?}/{range:?}/{bits}bit: got [{r},{g},{b}]"
+            );
+        }
         Ok(())
     }
 }

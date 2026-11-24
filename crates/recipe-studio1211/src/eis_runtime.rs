@@ -123,13 +123,12 @@ pub struct EisSamplingFacts {
 
 /// 校验采样时序。
 ///
-/// 这条链对传感器尺寸有**硬要求**：必须是 3840×3840。不是"建议值"——行时间的算式里
-/// 写死了 959/1920 这个比例，换一个传感器尺寸算出的采样位置没有意义。所以这里拒绝，
-/// 而不是按比例缩放。
+/// 校验 IMU 采样率、LRO、传感器尺寸（适配 Osmo 360 8K/6K/5.7K/4K 等正尺寸模式）以及
+/// `ITD × 125` 的 `i32` 范围。
 ///
 /// # Errors
 ///
-/// 时序字段缺失或超范围、传感器尺寸不是 3840×3840、ITD×125 超出 `i32` 时返回错误。
+/// 时序字段缺失或超范围、传感器尺寸无效、ITD×125 超出 `i32` 时返回错误。
 pub fn validate_eis_sampling_facts(
     facts: &EisSamplingFacts,
     sensor_width: u32,
@@ -147,11 +146,15 @@ pub fn validate_eis_sampling_facts(
             "EIS 的采样时序字段缺失或超范围",
         ));
     }
-    if sensor_width != 3840 || sensor_height != 3840 {
+    if sensor_width < 2
+        || sensor_height < 2
+        || sensor_width > i32::MAX.unsigned_abs()
+        || sensor_height > i32::MAX.unsigned_abs()
+    {
         return Err(Error::new(
             domain::CONTRACTS,
             ErrorCode::InvalidFormat,
-            "这条 EIS 链只支持 3840×3840 的传感器",
+            "EIS 传感器尺寸无效（需至少 2×2 且不超过 int32 上限）",
         ));
     }
     let itd = i64::from(facts.itd_value) * 125;

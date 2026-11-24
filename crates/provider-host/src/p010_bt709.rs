@@ -61,14 +61,6 @@ fn quantize_code(value: f32, offset: f32, scale: f32, minimum: f32, maximum: f32
     (code + 0.5).floor() as u32
 }
 
-fn pack_p010(code: u32) -> u16 {
-    ((code & PARAMETERS.storage[1]) << PARAMETERS.storage[0]) as u16
-}
-
-fn unpack_p010(sample: u16) -> u32 {
-    u32::from(sample) >> PARAMETERS.storage[0]
-}
-
 fn dimension_error(what: &str) -> Error {
     Error::new(domain::PLATFORM, ErrorCode::InvalidArgument, what)
 }
@@ -215,6 +207,20 @@ pub fn convert_p010_to_rgba16_float(
     input: &ConstP010Image<'_>,
     output: &mut Rgba16FloatImage<'_>,
 ) -> Status {
+    convert_p010_to_rgba16_float_with_parameters(input, output, PARAMETERS)
+}
+
+/// 按给定 [`Bt709LimitedParameters`]（支持 BT.709 / BT.2020 NCL / BT.601 及 Limited / Full 范围）
+/// 将 P010 转为 `RGBA16Float`。
+///
+/// # Errors
+///
+/// 视图非法或尺寸不一致时返回错误。
+pub fn convert_p010_to_rgba16_float_with_parameters(
+    input: &ConstP010Image<'_>,
+    output: &mut Rgba16FloatImage<'_>,
+    parameters: &Bt709LimitedParameters,
+) -> Status {
     input.validate()?;
     output.validate()?;
     require_even_stride(input.luma.row_stride_bytes)?;
@@ -226,12 +232,13 @@ pub fn convert_p010_to_rgba16_float(
     let luma_stride = input.luma.row_stride_bytes / 2;
     let chroma_stride = input.chroma.row_stride_bytes / 2;
     let output_stride = output.row_stride_bytes / 2;
-    let limits = PARAMETERS.code_limits;
-    let decode = PARAMETERS.decode_code;
+    let limits = parameters.code_limits;
+    let decode = parameters.decode_code;
+    let shift = parameters.storage[0];
     let height = input.height as usize;
     let width = input.width as usize;
     #[cfg(target_arch = "x86_64")]
-    let vectorized = x86::available();
+    let vectorized = x86::available() && parameters == PARAMETERS;
     let destination = SharedMut::new(output.data);
     parallel_for_rows(height, |begin, end| {
         for y in begin..end {
@@ -257,12 +264,13 @@ pub fn convert_p010_to_rgba16_float(
                 vector_end
             };
             for x in vector_end..width {
-                let luma_code = unpack_p010(luma_row[x]).clamp(limits[0] as u32, limits[1] as u32);
+                let luma_code =
+                    (u32::from(luma_row[x]) >> shift).clamp(limits[0] as u32, limits[1] as u32);
                 // 每个交错 CbCr 对直接复制给 2×2 block，不做插值。
                 let chroma_index = (x / 2) * 2;
-                let cb_code =
-                    unpack_p010(chroma_row[chroma_index]).clamp(limits[2] as u32, limits[3] as u32);
-                let cr_code = unpack_p010(chroma_row[chroma_index + 1])
+                let cb_code = (u32::from(chroma_row[chroma_index]) >> shift)
+                    .clamp(limits[2] as u32, limits[3] as u32);
+                let cr_code = (u32::from(chroma_row[chroma_index + 1]) >> shift)
                     .clamp(limits[2] as u32, limits[3] as u32);
 
                 let luma = (luma_code as f32 - decode[0]) * decode[1];
@@ -270,9 +278,9 @@ pub fn convert_p010_to_rgba16_float(
                 let cr = (cr_code as f32 - decode[2]) * decode[3];
 
                 let pixel = &mut destination_row[x * CHANNELS..x * CHANNELS + CHANNELS];
-                pixel[0] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_r, luma, cb, cr)));
-                pixel[1] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_g, luma, cb, cr)));
-                pixel[2] = encode_binary16(clamp_unit(dot3(&PARAMETERS.ycbcr_to_b, luma, cb, cr)));
+                pixel[0] = encode_binary16(clamp_unit(dot3(&parameters.ycbcr_to_r, luma, cb, cr)));
+                pixel[1] = encode_binary16(clamp_unit(dot3(&parameters.ycbcr_to_g, luma, cb, cr)));
+                pixel[2] = encode_binary16(clamp_unit(dot3(&parameters.ycbcr_to_b, luma, cb, cr)));
                 pixel[3] = encode_binary16(1.0);
             }
         }
@@ -295,6 +303,20 @@ pub fn convert_rgba16_float_to_p010(
     input: &ConstRgba16FloatImage<'_>,
     output: &mut P010Image<'_>,
 ) -> Status {
+    convert_rgba16_float_to_p010_with_parameters(input, output, PARAMETERS)
+}
+
+/// 按给定 [`Bt709LimitedParameters`]（支持 BT.709 / BT.2020 NCL / BT.601 及 Limited / Full 范围）
+/// 将 `RGBA16Float` 转为 P010。
+///
+/// # Errors
+///
+/// 视图非法或尺寸不一致时返回错误。
+pub fn convert_rgba16_float_to_p010_with_parameters(
+    input: &ConstRgba16FloatImage<'_>,
+    output: &mut P010Image<'_>,
+    parameters: &Bt709LimitedParameters,
+) -> Status {
     input.validate()?;
     output.validate()?;
     require_even_stride(output.luma.row_stride_bytes)?;
@@ -306,8 +328,11 @@ pub fn convert_rgba16_float_to_p010(
     let input_stride = input.row_stride_bytes / 2;
     let luma_stride = output.luma.row_stride_bytes / 2;
     let chroma_stride = output.chroma.row_stride_bytes / 2;
-    let encode = PARAMETERS.encode_code;
-    let limits = PARAMETERS.code_limits;
+    let encode = parameters.encode_code;
+    let limits = parameters.code_limits;
+    let shift = parameters.storage[0];
+    let mask = parameters.storage[1];
+    let pack = |code: u32| ((code & mask) << shift) as u16;
     let rgb_at = |x: usize, y: usize| {
         let pixel = &input.data[y * input_stride + x * CHANNELS..];
         // alpha 被忽略。
@@ -350,23 +375,23 @@ pub fn convert_rgba16_float_to_p010(
                     for dx in 0..2 {
                         let [r, g, b] = rgb_at(block_x + dx, block_y + dy);
                         // Y 独立量化。
-                        let luma_value = dot3(&PARAMETERS.rgb_to_y, r, g, b);
-                        luma_row[block_x + dx] = pack_p010(quantize_code(
+                        let luma_value = dot3(&parameters.rgb_to_y, r, g, b);
+                        luma_row[block_x + dx] = pack(quantize_code(
                             luma_value, encode[0], encode[1], limits[0], limits[1],
                         ));
                         // Cb/Cr 先收集未量化值，整块平均后再量化。
-                        cb_sum[corner] = dot3(&PARAMETERS.rgb_to_cb, r, g, b);
-                        cr_sum[corner] = dot3(&PARAMETERS.rgb_to_cr, r, g, b);
+                        cb_sum[corner] = dot3(&parameters.rgb_to_cb, r, g, b);
+                        cr_sum[corner] = dot3(&parameters.rgb_to_cr, r, g, b);
                         corner += 1;
                     }
                 }
                 // 求和顺序固定为 ((c00+c01)+(c10+c11))*0.25，换顺序会改变最低位。
                 let cb = ((cb_sum[0] + cb_sum[1]) + (cb_sum[2] + cb_sum[3])) * 0.25;
                 let cr = ((cr_sum[0] + cr_sum[1]) + (cr_sum[2] + cr_sum[3])) * 0.25;
-                chroma_row[block_x] = pack_p010(quantize_code(
+                chroma_row[block_x] = pack(quantize_code(
                     cb, encode[2], encode[3], limits[2], limits[3],
                 ));
-                chroma_row[block_x + 1] = pack_p010(quantize_code(
+                chroma_row[block_x + 1] = pack(quantize_code(
                     cr, encode[2], encode[3], limits[2], limits[3],
                 ));
             }

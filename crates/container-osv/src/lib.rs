@@ -60,6 +60,30 @@ impl Rational {
     pub const fn valid(&self) -> bool {
         self.numerator > 0 && self.denominator > 0
     }
+
+    /// 约分至最简分数（非正值原样返回）。
+    #[must_use]
+    pub const fn reduced(self) -> Self {
+        if !self.valid() {
+            return self;
+        }
+        let mut a = self.numerator;
+        let mut b = self.denominator;
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        let g = a.abs();
+        if g <= 1 {
+            self
+        } else {
+            Self {
+                numerator: self.numerator / g,
+                denominator: self.denominator / g,
+            }
+        }
+    }
 }
 
 /// 容器 stream 的时间基。
@@ -149,6 +173,14 @@ pub struct CameraStreamInfo {
     pub decoder_configuration: DecoderConfigurationRecord,
     /// hvcC 中的 VPS/SPS/PPS。
     pub parameter_sets: ParameterSets,
+}
+
+impl CameraStreamInfo {
+    /// 有效亮度位深（8 = HEVC Main 8-bit, 10 = HEVC Main10 10-bit）。
+    #[must_use]
+    pub const fn bit_depth(&self) -> u8 {
+        self.decoder_configuration.bit_depth_luma_minus8 + 8
+    }
 }
 
 /// 两路主 HEVC 之外的 stream。

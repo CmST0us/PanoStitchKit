@@ -11,8 +11,10 @@ use core::ptr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
-use pano_container_hevc::validate_access_unit;
-use pano_contracts::{ChannelOrder, ColorSpec, ImageDescriptor, P010Buffer, Rect, SampleType};
+use pano_container_hevc::{parse_sps_configuration_fields, validate_access_unit};
+use pano_contracts::{
+    ChannelOrder, ColorRange, ColorSpec, ImageDescriptor, P010Buffer, Rect, SampleType,
+};
 use pano_core::profile::{Timeline, TimelineScope};
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, clocks, domain};
 use pano_sys_apple as sys;
@@ -20,7 +22,7 @@ use pano_sys_apple as sys;
 use super::{DecodedFrame, HevcDecoderConfig, validate_decoder_config};
 use crate::cf_support::{
     CfRef, NO_ERR, default_allocator, dictionary_set, from_cm_time, new_mutable_dictionary,
-    os_status_error, p010_pixel_buffer_attributes, sdk_constant, to_cm_time,
+    os_status_error, sdk_constant, semi_planar_pixel_buffer_attributes, to_cm_time,
 };
 use crate::lock;
 use crate::native::{NativePixelBuffer, PixelBufferLock};
@@ -46,11 +48,13 @@ fn dimensions_are_valid(width: u32, height: u32) -> bool {
 /// host 帧，留住那个 buffer 没有意义——而留住它就要管它的生存期，那是原生那一路的事。
 /// 拷贝的字节与旧实现一致，只是时机不同。
 fn copy_to_host(buffer: &NativePixelBuffer) -> Result<P010Buffer> {
-    if !buffer.is_p010() {
+    let is_p010 = buffer.is_p010();
+    let is_nv12 = buffer.is_nv12();
+    if !is_p010 && !is_nv12 {
         return Err(Error::new(
             domain::PLATFORM,
             ErrorCode::Unsupported,
-            "解码输出不是双平面 video-range P010",
+            "解码输出不是双平面 P010 或 NV12",
         ));
     }
     let width = buffer.width() as u32;
@@ -60,40 +64,65 @@ fn copy_to_host(buffer: &NativePixelBuffer) -> Result<P010Buffer> {
     // 锁是承重的，不是形式：去掉它之后 `CVPixelBufferGetBaseAddressOfPlane` 返回空指针，
     // 整条路径当场失败。
     let locked = PixelBufferLock::new(buffer, true)
-        .map_err(|status| os_status_error("锁定 P010 CVPixelBuffer", status, ErrorCode::IoError))?;
+        .map_err(|status| os_status_error("锁定解码输出 CVPixelBuffer", status, ErrorCode::IoError))?;
     let luma = locked.base_address(0);
     let chroma = locked.base_address(1);
     if luma.is_null() || chroma.is_null() {
         return Err(Error::new(
             domain::PLATFORM,
             ErrorCode::IoError,
-            "P010 CVPixelBuffer 的平面地址为空",
+            "解码输出 CVPixelBuffer 的平面地址为空",
         ));
     }
-    // 两个平面各取各的跨度。对 P010 两者按构造相等（亮度一行 width 个 u16，色度一行是
-    // width/2 对交错 CbCr，也是 width 个 u16），但 `CVPixelBuffer` 并不保证两个平面同样
-    // 对齐。
     let luma_stride = locked.bytes_per_row(0);
     let chroma_stride = locked.bytes_per_row(1);
     let row_samples = width as usize;
-    let row_bytes = row_samples * size_of::<u16>();
-    if luma_stride < row_bytes || chroma_stride < row_bytes {
-        return Err(Error::new(
-            domain::PLATFORM,
-            ErrorCode::OutOfBounds,
-            "P010 平面的行跨度小于行长",
-        ));
-    }
-    for (y, row) in frame.luma.chunks_exact_mut(row_samples).enumerate() {
-        let source = luma.wrapping_add(y * luma_stride);
-        // SAFETY: 缓冲已锁定，亮度平面有 `height` 行、每行至少 `row_bytes` 字节，`y` 小于
-        // `height`；目标行恰有 `row_bytes` 字节；两者属于不同的分配。
-        unsafe { ptr::copy_nonoverlapping(source, row.as_mut_ptr().cast::<u8>(), row_bytes) };
-    }
-    for (y, row) in frame.chroma.chunks_exact_mut(row_samples).enumerate() {
-        let source = chroma.wrapping_add(y * chroma_stride);
-        // SAFETY: 同上；色度平面有 `height / 2` 行，与目标的行数一致。
-        unsafe { ptr::copy_nonoverlapping(source, row.as_mut_ptr().cast::<u8>(), row_bytes) };
+    if is_p010 {
+        let row_bytes = row_samples * size_of::<u16>();
+        if luma_stride < row_bytes || chroma_stride < row_bytes {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::OutOfBounds,
+                "P010 平面的行跨度小于行长",
+            ));
+        }
+        for (y, row) in frame.luma.chunks_exact_mut(row_samples).enumerate() {
+            let source = luma.wrapping_add(y * luma_stride);
+            // SAFETY: 缓冲已锁定，亮度平面有 `height` 行、每行至少 `row_bytes` 字节，`y` 小于
+            // `height`；目标行恰有 `row_bytes` 字节；两者属于不同的分配。
+            unsafe { ptr::copy_nonoverlapping(source, row.as_mut_ptr().cast::<u8>(), row_bytes) };
+        }
+        for (y, row) in frame.chroma.chunks_exact_mut(row_samples).enumerate() {
+            let source = chroma.wrapping_add(y * chroma_stride);
+            // SAFETY: 同上；色度平面有 `height / 2` 行，与目标的行数一致。
+            unsafe { ptr::copy_nonoverlapping(source, row.as_mut_ptr().cast::<u8>(), row_bytes) };
+        }
+    } else {
+        // 8-bit NV12 提升到 10-bit 高位对齐 P010（byte << 8，精确等价于 code10 = byte << 2）：
+        // 8-bit 16..235 → 10-bit 64..940，8-bit 128 → 10-bit 512，零色偏且与 host/preview 链无缝兼容。
+        if luma_stride < row_samples || chroma_stride < row_samples {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::OutOfBounds,
+                "NV12 平面的行跨度小于行长",
+            ));
+        }
+        for (y, row) in frame.luma.chunks_exact_mut(row_samples).enumerate() {
+            // SAFETY: 缓冲已锁定，第 y 行有至少 `row_samples` 字节可读。
+            let src = unsafe { core::slice::from_raw_parts(luma.wrapping_add(y * luma_stride), row_samples) };
+            for (dst, &byte) in row.iter_mut().zip(src) {
+                *dst = u16::from(byte) << 8;
+            }
+        }
+        for (y, row) in frame.chroma.chunks_exact_mut(row_samples).enumerate() {
+            // SAFETY: 缓冲已锁定，色度平面第 y 行有至少 `row_samples` 字节可读。
+            let src = unsafe {
+                core::slice::from_raw_parts(chroma.wrapping_add(y * chroma_stride), row_samples)
+            };
+            for (dst, &byte) in row.iter_mut().zip(src) {
+                *dst = u16::from(byte) << 8;
+            }
+        }
     }
     drop(locked);
     Ok(frame)
@@ -147,25 +176,35 @@ impl DecoderShared {
             ..DecodedFrame::default()
         };
         if self.retain_native {
-            if !buffer.is_p010() {
-                self.fail("Native decoder did not return P010".to_owned());
+            let (sample, bits_per_sample) = if buffer.is_p010() {
+                (SampleType::Unorm16, 10_u8)
+            } else if buffer.is_nv12() {
+                (SampleType::Unorm8, 8_u8)
+            } else {
+                self.fail("Native decoder did not return P010 or NV12".to_owned());
                 return;
-            }
+            };
             let width = buffer.width() as u32;
             let height = buffer.height() as u32;
+            let mut color = self.color;
+            color.range = if buffer.is_full_range() {
+                ColorRange::Full
+            } else {
+                ColorRange::Limited
+            };
             frame.descriptor = ImageDescriptor {
                 width,
                 height,
-                sample: SampleType::Unorm16,
+                sample,
                 channels: ChannelOrder::Yuv420SemiPlanar,
-                bits_per_sample: 10,
+                bits_per_sample,
                 valid_region: Rect {
                     x: 0,
                     y: 0,
                     width,
                     height,
                 },
-                color: self.color,
+                color,
                 ..ImageDescriptor::default()
             };
             frame.native = Some(buffer);
@@ -360,11 +399,22 @@ impl HevcDecoder {
                 "HEVC SPS 给出的尺寸不是有效的偶数尺寸",
             ));
         }
-        let Some(attributes) = p010_pixel_buffer_attributes(width, height) else {
+        let sps_fields = parse_sps_configuration_fields(&sets.sps)?;
+        let bits_per_sample = if sps_fields.bit_depth_luma_minus8 == 0 {
+            8_u8
+        } else {
+            10_u8
+        };
+        let Some(attributes) = semi_planar_pixel_buffer_attributes(
+            width,
+            height,
+            bits_per_sample,
+            config.color.range,
+        ) else {
             return Err(Error::new(
                 domain::PLATFORM,
                 ErrorCode::IoError,
-                "无法创建 P010 的 decode attributes",
+                "无法创建半平面解码器的 decode attributes",
             ));
         };
 

@@ -74,8 +74,8 @@ const PIXEL_FORMAT_RGBA16_FLOAT: usize = 115;
 const PIXEL_FORMAT_RGBA8_UNORM_SRGB: usize = 71;
 const PIXEL_FORMAT_BGRA8_UNORM_SRGB: usize = 81;
 const PIXEL_FORMAT_RGBA32_FLOAT: usize = 125;
-// 半平面的两个平面。Y 单通道 16 位归一化，CbCr 双通道——与 `kernels::p010_convert` 用的
-// 是同两个格式，那边的 MSL 按 `read(gid).r` 与 `.rg` 取，换格式不会报错，只会让色度读错。
+// 半平面的两个平面。10-bit P010 用 R16Unorm/RG16Unorm，8-bit NV12 用 R8Unorm/RG8Unorm。
+const PIXEL_FORMAT_RG8_UNORM: usize = 30;
 const PIXEL_FORMAT_R16_UNORM: usize = 20;
 const PIXEL_FORMAT_RG16_UNORM: usize = 60;
 
@@ -136,16 +136,18 @@ fn planes_for(
     storage_mode: usize,
 ) -> Result<Vec<TextureDescriptor>> {
     if descriptor.channels == ChannelOrder::Yuv420SemiPlanar {
-        // **这个池只装 10 bit 的半平面。** NV12（8 bit）那条出口在 Rockchip 上，Apple 的
-        // 编码器收 P010——在这里顺手支持一个没有 kernel 会写的格式，等于留一条从未被走过
-        // 的路。
-        if descriptor.sample != SampleType::Unorm16 || descriptor.bits_per_sample != 10 {
-            return Err(platform_error(
-                ErrorCode::Unsupported,
-                "Metal 池的半平面只装 10 bit（unorm16 容器）",
-            )
-            .with("descriptor", descriptor.describe()));
-        }
+        let (luma_fmt, chroma_fmt) =
+            if descriptor.sample == SampleType::Unorm16 && descriptor.bits_per_sample == 10 {
+                (PIXEL_FORMAT_R16_UNORM, PIXEL_FORMAT_RG16_UNORM)
+            } else if descriptor.sample == SampleType::Unorm8 && descriptor.bits_per_sample == 8 {
+                (PIXEL_FORMAT_R8_UNORM, PIXEL_FORMAT_RG8_UNORM)
+            } else {
+                return Err(platform_error(
+                    ErrorCode::Unsupported,
+                    "Metal 池的半平面只支持 8-bit NV12 或 10-bit P010",
+                )
+                .with("descriptor", descriptor.describe()));
+            };
         // 色度是半宽半高的样本对。奇数尺寸没有唯一的取整方式，而各处取整不一致的后果是
         // 最后一行或一列错位——那不会报错。
         if descriptor.width % 2 != 0 || descriptor.height % 2 != 0 {
@@ -157,14 +159,14 @@ fn planes_for(
         let luma = TextureDescriptor {
             width: descriptor.width as usize,
             height: descriptor.height as usize,
-            pixel_format: PIXEL_FORMAT_R16_UNORM,
+            pixel_format: luma_fmt,
             usage,
             storage_mode,
         };
         let chroma = TextureDescriptor {
             width: (descriptor.width / 2) as usize,
             height: (descriptor.height / 2) as usize,
-            pixel_format: PIXEL_FORMAT_RG16_UNORM,
+            pixel_format: chroma_fmt,
             ..luma
         };
         return Ok(vec![luma, chroma]);
@@ -661,10 +663,9 @@ impl MetalResourcePool {
         }
         let allocator = self.lock().p010_allocator.clone();
         if let Some(allocator) = allocator {
-            if descriptor.channels == ChannelOrder::Yuv420SemiPlanar
-                && descriptor.sample == SampleType::Unorm16
-                && descriptor.bits_per_sample == 10
-            {
+            let is_p010 = descriptor.sample == SampleType::Unorm16 && descriptor.bits_per_sample == 10;
+            let is_nv12 = descriptor.sample == SampleType::Unorm8 && descriptor.bits_per_sample == 8;
+            if descriptor.channels == ChannelOrder::Yuv420SemiPlanar && (is_p010 || is_nv12) {
                 let external = allocator(descriptor)?;
                 // SAFETY: `set_p010_allocator` 的调用方保证工厂返回的纹理存活并由拥有者保活。
                 return unsafe { self.adopt_image(descriptor, external) };

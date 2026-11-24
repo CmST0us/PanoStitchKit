@@ -85,25 +85,44 @@ fn decoder_config_for(
         parameter_sets: sets,
         ..HevcDecoderConfig::default()
     };
-    // 附件不完整时用它补齐。**必须显式给**——默认 BT.709 会把"调用方没想清楚"变成一个
-    // 看起来正常的结果。产品链上这一路是 BT.2020 / PQ 的 P010。
-    config.color.primaries = ColorPrimaries::Bt2020;
-    config.color.transfer = TransferFunction::Pq;
-    config.color.matrix = ColorMatrix::Bt2020Ncl;
-    config.color.range = ColorRange::Limited;
+    // 优先使用请求携带的容器色彩学；未指定分量时按 BT.709 Limited 补齐，
+    // 防止硬编码 BT.2020/PQ 污染普通 BT.709 或 Full-Range 片段。
+    config.color.primaries = match request.color.primaries {
+        ColorPrimaries::Unspecified => ColorPrimaries::Bt709,
+        other => other,
+    };
+    config.color.transfer = match request.color.transfer {
+        TransferFunction::Unspecified => TransferFunction::Bt709,
+        other => other,
+    };
+    config.color.matrix = match request.color.matrix {
+        ColorMatrix::Unspecified => {
+            if config.color.primaries == ColorPrimaries::Bt2020 {
+                ColorMatrix::Bt2020Ncl
+            } else {
+                ColorMatrix::Bt709
+            }
+        }
+        other => other,
+    };
+    config.color.range = match request.color.range {
+        ColorRange::Unspecified => ColorRange::Limited,
+        other => other,
+    };
     config.require_hardware = true;
     config.retain_native = output_domain != domains::HOST;
-    // 参数集能解析不等于能解码：4:2:0 Main10 之外的东西要在这里就被拒绝，而不是等到
+    // 参数集能解析不等于能解码：4:2:0 Main / Main10 之外的东西要在这里就被拒绝，而不是等到
     // 第一帧。这层校验是纯函数，非 Apple 机器上也给同样的答案。
     validate_decoder_config(&config)?;
     Ok(config)
 }
 
-/// 编码器要的是 P010：`yuv420SemiPlanar`、`unorm16` 容器里的 10 bit。
-fn is_host_p010(descriptor: &ImageDescriptor) -> bool {
+/// 编码器接受 10-bit P010（`unorm16` 10 bit）或 8-bit NV12（`unorm8` 8 bit）半平面输入。
+fn is_supported_encoder_input(descriptor: &ImageDescriptor) -> bool {
+    let p010 = descriptor.sample == SampleType::Unorm16 && descriptor.bits_per_sample == 10;
+    let nv12 = descriptor.sample == SampleType::Unorm8 && descriptor.bits_per_sample == 8;
     descriptor.channels == ChannelOrder::Yuv420SemiPlanar
-        && descriptor.sample == SampleType::Unorm16
-        && descriptor.bits_per_sample == 10
+        && (p010 || nv12)
         && descriptor.width % 2 == 0
         && descriptor.height % 2 == 0
         && descriptor.width > 0
@@ -120,16 +139,17 @@ fn encoder_config_for(
             format!("这个 provider 只编 HEVC：{}", request.codec),
         ));
     }
-    if !is_host_p010(&request.input) {
+    if !is_supported_encoder_input(&request.input) {
         return Err(platform_error(
             ErrorCode::Unsupported,
-            "这个 provider 只接 10 bit 4:2:0 半平面输入",
+            "这个 provider 只接 8-bit NV12 或 10-bit P010 4:2:0 半平面输入",
         ));
     }
     let mut config = HevcEncoderConfig {
         width: request.input.width,
         height: request.input.height,
         average_bitrate: request.average_bitrate,
+        bits_per_sample: request.input.bits_per_sample,
         ..HevcEncoderConfig::default()
     };
     if request.keyframe_interval != 0 {
@@ -547,9 +567,13 @@ impl AppleVideoEncoding {
         let input = ImageDescriptor {
             width: config.width,
             height: config.height,
-            sample: SampleType::Unorm16,
+            sample: if config.bits_per_sample == 8 {
+                SampleType::Unorm8
+            } else {
+                SampleType::Unorm16
+            },
             channels: ChannelOrder::Yuv420SemiPlanar,
-            bits_per_sample: 10,
+            bits_per_sample: config.bits_per_sample,
             valid_region: Rect {
                 x: 0,
                 y: 0,
@@ -602,35 +626,63 @@ impl AppleVideoEncoding {
         let luma = view.plane(0)?;
         let chroma = view.plane(1)?;
 
-        // `ConstPlaneView::data` 的范围必须覆盖到最后一行的行尾，`validate()` 据此在碰内存
-        // 之前就拦下越界。**用行跨度算，不用宽度**：两者可以不等。
         let height = self.input.height as usize;
-        let luma_data = plane_samples(luma.data, luma.row_stride, height)?;
-        let chroma_data = plane_samples(chroma.data, chroma.row_stride, height / 2)?;
-        // SAFETY: 两个平面的地址非空、按 u16 对齐（`plane_samples` 已核对），范围是映射
-        // 声明的行跨度乘行数，映射在 `view` 存活期间有效，而切片只活到本函数结束。
-        let luma_slice = unsafe { core::slice::from_raw_parts(luma_data.0, luma_data.1) };
-        // SAFETY: 同上。
-        let chroma_slice = unsafe { core::slice::from_raw_parts(chroma_data.0, chroma_data.1) };
-        let image = ConstP010Image {
-            width: self.input.width,
-            height: self.input.height,
-            luma: ConstPlaneView {
-                data: luma_slice,
-                row_stride_bytes: luma.row_stride,
-            },
-            chroma: ConstPlaneView {
-                data: chroma_slice,
-                row_stride_bytes: chroma.row_stride,
-            },
-        };
-        image.validate()?;
-        self.encoder.encode(
-            &image,
-            picture.presentation_time,
-            picture.duration,
-            completed,
-        )?;
+        if self.input.bits_per_sample == 8 {
+            let luma_len = luma
+                .row_stride
+                .checked_mul(height)
+                .ok_or_else(|| platform_error(ErrorCode::OutOfBounds, "NV12 亮度平面大小溢出"))?;
+            let chroma_len = chroma
+                .row_stride
+                .checked_mul(height / 2)
+                .ok_or_else(|| platform_error(ErrorCode::OutOfBounds, "NV12 色度平面大小溢出"))?;
+            if luma.data.is_null() || chroma.data.is_null() {
+                return Err(platform_error(
+                    ErrorCode::IncompatibleSurface,
+                    "NV12 平面地址为空",
+                ));
+            }
+            // SAFETY: 平面地址非空，映射范围在 `view` 存活期间有效。
+            let luma_slice = unsafe { core::slice::from_raw_parts(luma.data, luma_len) };
+            // SAFETY: 同上。
+            let chroma_slice = unsafe { core::slice::from_raw_parts(chroma.data, chroma_len) };
+            self.encoder.encode_nv12(
+                luma_slice,
+                luma.row_stride,
+                chroma_slice,
+                chroma.row_stride,
+                picture.presentation_time,
+                picture.duration,
+                completed,
+            )?;
+        } else {
+            let luma_data = plane_samples(luma.data, luma.row_stride, height)?;
+            let chroma_data = plane_samples(chroma.data, chroma.row_stride, height / 2)?;
+            // SAFETY: 两个平面的地址非空、按 u16 对齐（`plane_samples` 已核对），范围是映射
+            // 声明的行跨度乘行数，映射在 `view` 存活期间有效，而切片只活到本函数结束。
+            let luma_slice = unsafe { core::slice::from_raw_parts(luma_data.0, luma_data.1) };
+            // SAFETY: 同上。
+            let chroma_slice = unsafe { core::slice::from_raw_parts(chroma_data.0, chroma_data.1) };
+            let image = ConstP010Image {
+                width: self.input.width,
+                height: self.input.height,
+                luma: ConstPlaneView {
+                    data: luma_slice,
+                    row_stride_bytes: luma.row_stride,
+                },
+                chroma: ConstPlaneView {
+                    data: chroma_slice,
+                    row_stride_bytes: chroma.row_stride,
+                },
+            };
+            image.validate()?;
+            self.encoder.encode(
+                &image,
+                picture.presentation_time,
+                picture.duration,
+                completed,
+            )?;
+        }
         drop(view);
         Ok(())
     }
@@ -684,7 +736,8 @@ impl VideoEncoding for AppleVideoEncoding {
         let descriptor = frame.descriptor();
         if descriptor.width != self.input.width
             || descriptor.height != self.input.height
-            || !is_host_p010(descriptor)
+            || descriptor.bits_per_sample != self.input.bits_per_sample
+            || !is_supported_encoder_input(descriptor)
         {
             return Err(platform_error(
                 ErrorCode::IncompatibleSurface,

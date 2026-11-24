@@ -73,12 +73,16 @@ fn generate() -> Result<(), String> {
         .allowlist_function("avformat_new_stream|avformat_write_header|av_write_trailer")
         .allowlist_function("av_write_frame|av_interleaved_write_frame")
         .allowlist_function("avio_open|avio_closep|avio_alloc_context|avio_context_free|avio_flush")
-        // AVPacket。
+        // AVPacket 与单帧图像解码（PNG/MJPEG 配件遮罩）。
         .allowlist_function("av_packet_alloc|av_packet_free|av_packet_unref")
         .allowlist_function("av_new_packet|av_packet_new_side_data")
+        .allowlist_function("avcodec_find_decoder|avcodec_alloc_context3|avcodec_open2")
+        .allowlist_function("avcodec_send_packet|avcodec_receive_frame|avcodec_free_context")
+        .allowlist_function("av_frame_alloc|av_frame_free")
         // libavutil。
         .allowlist_function("av_strerror|av_mallocz|av_free|av_channel_layout_default")
         .allowlist_type("AVFormatContext|AVStream|AVCodecParameters|AVPacket")
+        .allowlist_type("AVCodec|AVCodecContext|AVFrame")
         .allowlist_type("AVPacketSideData|AVPacketSideDataType|AVRational|AVChannelLayout")
         .allowlist_type("AVCodecID|AVMediaType|AVPixelFormat|AVFieldOrder|AVChromaLocation")
         .allowlist_type("AVColorPrimaries|AVColorTransferCharacteristic|AVColorSpace|AVColorRange")

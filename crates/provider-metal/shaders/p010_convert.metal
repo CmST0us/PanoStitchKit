@@ -29,16 +29,20 @@ inline float psk_clip_unit(float value) {
     return value;
 }
 
+inline float psk_unorm_max(uint4 storage) {
+    return (storage.z != 0u) ? float(storage.z) : 65535.0f;
+}
+
 inline uint psk_unpack_code(float normalized_word,
-                            uint shift,
-                            uint mask,
+                            uint4 storage,
                             float minimum,
                             float maximum) {
-    // R16Unorm/RG16Unorm read 返回 word/65535。先重建 16 位 word，再忽略
-    // P010 低 6 位；+0.5 仅补偿 UNORM->float 的表示误差，不改变整数位型。
-    float reconstructed = floor(fma(normalized_word, 65535.0f, 0.5f));
-    uint word = uint(clamp(reconstructed, 0.0f, 65535.0f));
-    uint code = (word >> shift) & mask;
+    // R16Unorm/RG16Unorm 返回 word/65535，R8Unorm/RG8Unorm 返回 byte/255。
+    // 先重建整型码字再右移；+0.5 仅补偿 UNORM->float 的表示误差，不改变整数位型。
+    float max_val = psk_unorm_max(storage);
+    float reconstructed = floor(fma(normalized_word, max_val, 0.5f));
+    uint word = uint(clamp(reconstructed, 0.0f, max_val));
+    uint code = (word >> storage.x) & storage.y;
     return uint(clamp(float(code), minimum, maximum));
 }
 
@@ -51,9 +55,9 @@ inline uint psk_quantize_code(float value,
     return uint(floor(code + 0.5f));
 }
 
-inline float psk_pack_unorm(uint code, uint shift, uint mask) {
-    uint word = (code & mask) << shift;
-    return float(word) * (1.0f / 65535.0f);
+inline float psk_pack_unorm(uint code, uint4 storage) {
+    uint word = (code & storage.y) << storage.x;
+    return float(word) * (1.0f / psk_unorm_max(storage));
 }
 
 kernel void psk_p010_decode(
@@ -68,21 +72,18 @@ kernel void psk_p010_decode(
 
     uint y_code = psk_unpack_code(
         y_plane.read(gid).r,
-        parameters.storage.x,
-        parameters.storage.y,
+        parameters.storage,
         parameters.code_limits.x,
         parameters.code_limits.y);
     float2 cbcr_word = cbcr_plane.read(gid / 2u).rg;
     uint cb_code = psk_unpack_code(
         cbcr_word.x,
-        parameters.storage.x,
-        parameters.storage.y,
+        parameters.storage,
         parameters.code_limits.z,
         parameters.code_limits.w);
     uint cr_code = psk_unpack_code(
         cbcr_word.y,
-        parameters.storage.x,
-        parameters.storage.y,
+        parameters.storage,
         parameters.code_limits.z,
         parameters.code_limits.w);
 
@@ -149,16 +150,16 @@ kernel void psk_p010_encode(
         c11.x, parameters.encode_code.x, parameters.encode_code.y,
         parameters.code_limits.x, parameters.code_limits.y);
     y_plane.write(float4(
-        psk_pack_unorm(y00, parameters.storage.x, parameters.storage.y),
+        psk_pack_unorm(y00, parameters.storage),
         0.0f, 0.0f, 1.0f), p00);
     y_plane.write(float4(
-        psk_pack_unorm(y01, parameters.storage.x, parameters.storage.y),
+        psk_pack_unorm(y01, parameters.storage),
         0.0f, 0.0f, 1.0f), p01);
     y_plane.write(float4(
-        psk_pack_unorm(y10, parameters.storage.x, parameters.storage.y),
+        psk_pack_unorm(y10, parameters.storage),
         0.0f, 0.0f, 1.0f), p10);
     y_plane.write(float4(
-        psk_pack_unorm(y11, parameters.storage.x, parameters.storage.y),
+        psk_pack_unorm(y11, parameters.storage),
         0.0f, 0.0f, 1.0f), p11);
 
     float cb_average =
@@ -172,8 +173,8 @@ kernel void psk_p010_encode(
         cr_average, parameters.encode_code.z, parameters.encode_code.w,
         parameters.code_limits.z, parameters.code_limits.w);
     cbcr_plane.write(float4(
-        psk_pack_unorm(cb, parameters.storage.x, parameters.storage.y),
-        psk_pack_unorm(cr, parameters.storage.x, parameters.storage.y),
+        psk_pack_unorm(cb, parameters.storage),
+        psk_pack_unorm(cr, parameters.storage),
         0.0f, 1.0f), gid);
 }
 

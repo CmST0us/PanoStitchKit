@@ -28,7 +28,7 @@ use super::{HevcEncoderConfig, validate_encoder_config};
 use crate::cf_support::{
     CV_RETURN_SUCCESS, CfRef, NO_ERR, attach_color_spec, default_allocator, dictionary_set,
     from_cm_time, matrix_value, new_mutable_dictionary, number_f64, number_i64, os_status_error,
-    p010_pixel_buffer_attributes, primaries_value, sdk_constant, to_cm_time, transfer_value,
+    primaries_value, sdk_constant, semi_planar_pixel_buffer_attributes, to_cm_time, transfer_value,
 };
 use crate::lock;
 use crate::native::{NativeEncoderFrame, NativePixelBuffer, PixelBufferLock};
@@ -474,10 +474,15 @@ impl HevcEncoder {
             // SAFETY: 键与值都是 SDK 常量。
             unsafe { dictionary_set(&specification, require_key, enabled) };
         }
-        let Some(attributes) = p010_pixel_buffer_attributes(config.width, config.height) else {
+        let Some(attributes) = semi_planar_pixel_buffer_attributes(
+            config.width,
+            config.height,
+            config.bits_per_sample,
+            config.color.range,
+        ) else {
             return Err(platform_error(
                 ErrorCode::IoError,
-                "无法创建 P010 的 source attributes",
+                "无法创建半平面编码器的 source attributes",
             ));
         };
 
@@ -529,10 +534,14 @@ impl HevcEncoder {
         // 的码流与旧实现不同（其余七个相同）。`VideoToolbox` 会在设置属性的过程中逐步确定
         // 码率控制的初始状态，顺序一变，第一帧的决策就变。
         let profile_key = sdk_constant!(kVTCompressionPropertyKey_ProfileLevel);
-        let profile: sys::CFTypeRef = sdk_constant!(kVTProfileLevel_HEVC_Main10_AutoLevel).cast();
+        let profile: sys::CFTypeRef = if config.bits_per_sample == 8 {
+            sdk_constant!(kVTProfileLevel_HEVC_Main_AutoLevel).cast()
+        } else {
+            sdk_constant!(kVTProfileLevel_HEVC_Main10_AutoLevel).cast()
+        };
         // SAFETY: `raw` 是由 `session` 持有的有效会话；键与值都是 SDK 常量。
         unsafe {
-            set_session_property(raw, profile_key, Some(profile), "设置 HEVC Main10 profile")
+            set_session_property(raw, profile_key, Some(profile), "设置 HEVC profile")
         }?;
         let real_time_key = sdk_constant!(kVTCompressionPropertyKey_RealTime);
         let real_time = cf_bool(config.real_time);
@@ -792,13 +801,18 @@ impl HevcEncoder {
             ));
         }
         let buffer = frame.buffer.raw();
-        if !frame.buffer.is_p010()
+        let format_matches = if self.config.bits_per_sample == 8 {
+            frame.buffer.is_nv12()
+        } else {
+            frame.buffer.is_p010()
+        };
+        if !format_matches
             || frame.buffer.width() != self.config.width as usize
             || frame.buffer.height() != self.config.height as usize
         {
             return Err(platform_error(
                 ErrorCode::IncompatibleSurface,
-                "Native encoder requires matching P010",
+                "Native encoder requires matching P010 or NV12 surface",
             ));
         }
         // SAFETY: 缓冲由 `frame` 持有，有效。
@@ -852,6 +866,116 @@ impl HevcEncoder {
         shared.drain_to(completed)
     }
 
+    /// 提交一帧 host NV12（8-bit 双平面），并取走已经编完的样本。尺寸必须与配置一致。
+    ///
+    /// # Errors
+    ///
+    /// 编码器已结束或非 8-bit、平面非法、时间无效、`VideoToolbox` 拒绝或丢弃这一帧时返回错误。
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "显式传入 NV12 双平面切片、行跨度与帧时间参数，避免额外封装结构体"
+    )]
+    pub fn encode_nv12(
+        &self,
+        luma_data: &[u8],
+        luma_row_stride: usize,
+        chroma_data: &[u8],
+        chroma_row_stride: usize,
+        presentation_time: MediaTime,
+        duration: MediaTime,
+        completed: &mut Vec<Sample>,
+    ) -> Status {
+        self.ensure_running()?;
+        if self.config.bits_per_sample != 8 {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "当前编码器未配置为 8-bit NV12",
+            ));
+        }
+        if !presentation_time.valid() || !duration.valid() || duration.value() <= 0 {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                "编码需要有效的 PTS 与正的 duration",
+            ));
+        }
+        let width = self.config.width as usize;
+        let height = self.config.height as usize;
+        let allocator = default_allocator();
+        let mut raw: sys::CVPixelBufferRef = ptr::null_mut();
+        // SAFETY: 池有效；输出参数指向本栈帧；成功时得到 +1 引用。
+        let created = unsafe {
+            sys::CVPixelBufferPoolCreatePixelBuffer(allocator, self.input_pool.get(), &raw mut raw)
+        };
+        // SAFETY: Create 规则。
+        let pixel_buffer = unsafe { NativePixelBuffer::from_retained(raw.cast()) };
+        let Some(pixel_buffer) = pixel_buffer.filter(|_| created == CV_RETURN_SUCCESS) else {
+            return Err(os_status_error(
+                "从编码器池取 NV12 CVPixelBuffer",
+                created,
+                ErrorCode::IoError,
+            ));
+        };
+        {
+            let locked = PixelBufferLock::new(&pixel_buffer, false).map_err(|status| {
+                os_status_error("锁定 NV12 编码输入 CVPixelBuffer", status, ErrorCode::IoError)
+            })?;
+            let luma = locked.base_address(0);
+            let chroma = locked.base_address(1);
+            let dst_luma_stride = locked.bytes_per_row(0);
+            let dst_chroma_stride = locked.bytes_per_row(1);
+            if luma.is_null()
+                || chroma.is_null()
+                || dst_luma_stride < width
+                || dst_chroma_stride < width
+            {
+                return Err(platform_error(
+                    ErrorCode::InvalidFormat,
+                    "编码器的 NV12 池给出了非法的平面布局",
+                ));
+            }
+            copy_plane_bytes(luma_data, luma_row_stride, luma, dst_luma_stride, width, height)?;
+            copy_plane_bytes(
+                chroma_data,
+                chroma_row_stride,
+                chroma,
+                dst_chroma_stride,
+                width,
+                height / 2,
+            )?;
+        }
+        // SAFETY: 缓冲有效。
+        unsafe { attach_color_spec(pixel_buffer.raw(), &self.config.color) };
+        let pts = to_cm_time(presentation_time);
+        let length = to_cm_time(duration);
+        let mut flags: sys::VTEncodeInfoFlags = 0;
+        // SAFETY: 会话与缓冲有效。
+        let status = unsafe {
+            sys::VTCompressionSessionEncodeFrame(
+                self.session.raw,
+                pixel_buffer.raw(),
+                pts,
+                length,
+                ptr::null(),
+                ptr::null_mut(),
+                &raw mut flags,
+            )
+        };
+        if status != NO_ERR {
+            return Err(os_status_error(
+                "提交 HEVC Main 8-bit 编码帧",
+                status,
+                ErrorCode::IoError,
+            ));
+        }
+        if flags & sys::kVTEncodeInfo_FrameDropped != 0 {
+            return Err(platform_error(
+                ErrorCode::IoError,
+                "VideoToolbox 同步丢弃了编码帧",
+            ));
+        }
+        self.session.target.drain_to(completed)
+    }
+
     /// 取走已经编完的样本。
     ///
     /// # Errors
@@ -886,6 +1010,30 @@ impl HevcEncoder {
         }
         self.session.target.drain_to(completed)
     }
+}
+
+fn copy_plane_bytes(
+    source: &[u8],
+    source_stride: usize,
+    target: *mut u8,
+    target_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Status {
+    for row in 0..rows {
+        let start = row * source_stride;
+        let Some(line) = source.get(start..start + row_bytes) else {
+            return Err(platform_error(
+                ErrorCode::OutOfBounds,
+                "NV12 平面范围不足以容纳全部行",
+            ));
+        };
+        let destination = target.wrapping_add(row * target_stride);
+        // SAFETY: 目标平面在锁定期内有效，第 `row` 行的 `row_bytes` 字节落在平面内；
+        // 源恰有 `row_bytes` 字节；两者属于不同的分配。
+        unsafe { ptr::copy_nonoverlapping(line.as_ptr(), destination, row_bytes) };
+    }
+    Ok(())
 }
 
 /// 把一个 host 平面逐行拷进锁定的 `CVPixelBuffer` 平面。

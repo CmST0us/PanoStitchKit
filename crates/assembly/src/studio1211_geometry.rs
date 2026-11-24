@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex};
 
 use pano_camera_dji::{FactoryLensCalibration, TemperatureTimeline, TimedAttitude, VideoMetadata};
 use pano_contracts::GlobalRotation3;
+use pano_core::math::Quaternion;
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_platform::BackendDeviceId;
 use pano_recipe_studio1211::{
     eis::{oq101_pano_rolling_options, oq102_pano_rolling_options},
     eis_rotation::{
-        build_eis_default_direction, compose_eis_and_horizontal_rotation, oq101_eis_fine_tuning,
-        oq102_eis_fine_tuning,
+        EisRotation3d, build_eis_default_direction, compose_eis_and_horizontal_rotation,
+        oq101_eis_fine_tuning, oq102_eis_fine_tuning,
     },
     eis_runtime::{EisSamplingFacts, compose_studio_view_matrix, sample_oq101_eis_attitude},
     global_rotation::osmo360_global_rotation,
@@ -65,33 +66,32 @@ pub fn to_recipe_lens(lens: &FactoryLensCalibration) -> LensCalibration {
     }
 }
 
-fn require_timing(metadata: &VideoMetadata) -> Result<()> {
+/// 判断片段元数据是否具备完整的逐帧 IMU 与 EIS 卷帘时序。
+///
+/// 延时摄影（Timelapse）、缺少 IMU 或缺失 LRO/ITD 的素材返回 `false`，组合层可回退到
+/// 基于出厂双目鱼眼标定的静态几何（`derolling_level = 2`）。
+#[must_use]
+pub fn has_full_eis_timing(metadata: &VideoMetadata) -> bool {
     let clip = &metadata.clip;
-    if metadata.product_schema != "oq101" && metadata.product_schema != "oq102" {
+    let valid_rate = matches!(clip.imu_sampling_rate, Some(rate) if (1..=1_000_000).contains(&rate));
+    let valid_lro = matches!(clip.lro_value, Some(lro) if lro > 0);
+    let has_anchor = metadata
+        .imu_frames
+        .first()
+        .and_then(|f| f.preferred_attitude())
+        .is_some_and(|a| !a.imu_to_world.is_empty());
+    valid_rate && valid_lro && metadata.eis_itd_value.is_some() && has_anchor
+}
+
+fn require_base_metadata(metadata: &VideoMetadata) -> Result<()> {
+    if !matches!(metadata.product_schema.as_str(), "oq101" | "oqb101" | "oq102") {
         return Err(
-            missing_error("这一层只认 oq101 与 oq102").with("schema", &metadata.product_schema)
+            missing_error("这一层只认 oq101、oqb101 与 oq102")
+                .with("schema", &metadata.product_schema),
         );
-    }
-    match clip.imu_sampling_rate {
-        Some(rate) if (1..=1_000_000).contains(&rate) => {}
-        _ => return Err(missing_error("缺 IMU 采样率，或它不在 1..1000000 Hz")),
-    }
-    if metadata.eis_itd_value.is_none() {
-        return Err(missing_error("缺已修正的 ITD（eisItdValue）"));
-    }
-    match clip.lro_value {
-        Some(lro) if lro > 0 => {}
-        _ => return Err(missing_error("缺 LRO 行读出时间")),
-    }
-    match (clip.sensor_width, clip.sensor_height) {
-        (Some(3840), Some(3840)) => {}
-        _ => return Err(missing_error("这条链要求 3840×3840 的传感器")),
     }
     if metadata.calibration.is_none() {
         return Err(missing_error("缺工厂标定"));
-    }
-    if metadata.imu_frames.is_empty() {
-        return Err(missing_error("没有 IMU 帧"));
     }
     Ok(())
 }
@@ -119,18 +119,25 @@ pub struct Oq101GeometrySources {
     pub master_temperature: TemperatureTimeline,
     /// 从相机温度时间轴。
     pub slave_temperature: TemperatureTimeline,
+    /// 是否运行在无 IMU / 缺 EIS 时序的静态标定回退模式（如延时摄影素材）。
+    pub static_fallback: bool,
 }
 
-/// 校验时序与标定，并将元数据转换为 OQ101 几何驱动所需的片段级事实。
+/// 校验标定与时序，并将元数据转换为 OQ101 几何驱动所需的片段级事实。
+///
+/// 支持 `oq101`、`oqb101`、`oq102` 及任意 Osmo 360 分辨率（8K/6K/5.7K/4K）：
+/// - 网格归一化使用出厂标定自身的像素坐标系 (`calib.image_width × image_height`)，从而使
+///   归一化 UV 在缩放/binning 视频流上自动对齐；
+/// - 缺少 IMU 或 EIS 时序时自动回退到静态标定几何 (`requested_derolling_level = 2`)。
 ///
 /// # Errors
 ///
-/// 当元数据中缺少必要的 IMU 采样率、LRO、ITD 或标定参数时返回格式错误。
+/// 当产品 schema 不受支持、缺少出厂标定或标定参数非法时返回错误。
 pub fn make_oq101_geometry_sources(
     metadata: &VideoMetadata,
     configuration: &Oq101Configuration,
 ) -> Result<Oq101GeometrySources> {
-    require_timing(metadata)?;
+    require_base_metadata(metadata)?;
 
     let calib_raw = metadata
         .calibration
@@ -154,26 +161,43 @@ pub fn make_oq101_geometry_sources(
         oq101_eis_fine_tuning(&calibration)?
     };
 
-    let anchor = metadata
-        .imu_frames
-        .first()
-        .and_then(|f| f.preferred_attitude())
-        .ok_or_else(|| missing_error("第 0 帧没有姿态，方向矩阵无从建立"))?;
-
-    if anchor.imu_to_world.is_empty() {
-        return Err(missing_error("第 0 帧姿态列表为空"));
-    }
-    let is_53_0_0 = metadata.clip.product_proto_version == "53.0.0";
-    let direction = build_eis_default_direction(&anchor.imu_to_world, is_53_0_0)?;
+    let static_fallback = !has_full_eis_timing(metadata);
+    let direction = if static_fallback {
+        EisRotation3d::default()
+    } else {
+        let anchor = metadata
+            .imu_frames
+            .first()
+            .and_then(|f| f.preferred_attitude())
+            .ok_or_else(|| missing_error("第 0 帧没有姿态，方向矩阵无从建立"))?;
+        if anchor.imu_to_world.is_empty() {
+            return Err(missing_error("第 0 帧姿态列表为空"));
+        }
+        let is_53_0_0 = metadata.clip.product_proto_version == "53.0.0";
+        build_eis_default_direction(&anchor.imu_to_world, is_53_0_0)?
+    };
 
     let profile = pano_rolling_slice_profile(0, 0);
+
+    // 标定内参 (fx/fy/cx/cy) 定义在出厂标定的像素坐标系中；使用标定宽高归一化 UV，
+    // 使 4K (1920)/6K (3000)/5.7K (2880) 等缩放模式与 8K (3840) 一样精确投影。
+    let mesh_sensor_w = if calib_raw.master.image_width >= 2 {
+        usize::from(calib_raw.master.image_width)
+    } else {
+        configuration.input_width
+    };
+    let mesh_sensor_h = if calib_raw.master.image_height >= 2 {
+        usize::from(calib_raw.master.image_height)
+    } else {
+        configuration.input_height
+    };
 
     let setup = Oq101GeometrySetup {
         mesh_options: EisCpuMeshOptions {
             grid_width: configuration.mesh_width,
             grid_height: configuration.mesh_height,
-            sensor_width: configuration.input_width,
-            sensor_height: configuration.input_height,
+            sensor_width: mesh_sensor_w,
+            sensor_height: mesh_sensor_h,
             camera_lens_type: EisCameraLensType::FTheta8,
             pano_lens_type: 0,
         },
@@ -185,14 +209,18 @@ pub fn make_oq101_geometry_sources(
         direction,
         temperature_compensation_enabled: calib_raw.master.temperature_compensation_enabled
             && calib_raw.slave.temperature_compensation_enabled,
-        requested_derolling_level: 0,
+        requested_derolling_level: if static_fallback { 2 } else { 0 },
         video_mode: 0,
     };
 
     let imu_rate = metadata.clip.imu_sampling_rate.unwrap_or(0);
     let itd = metadata.eis_itd_value.unwrap_or(0);
     let lro = metadata.clip.lro_value.unwrap_or(0);
-    let sensor_h = metadata.clip.sensor_height.unwrap_or(3840);
+    let sensor_h = metadata
+        .clip
+        .sensor_height
+        .filter(|&h| h >= 2)
+        .unwrap_or(configuration.input_height as u32);
 
     let slice_inputs = SliceSamplingInputs {
         imu_sampling_rate: imu_rate,
@@ -228,45 +256,66 @@ pub fn make_oq101_geometry_sources(
         profile,
         master_temperature: master_timeline,
         slave_temperature: slave_timeline,
+        static_fallback,
     })
 }
 
 /// 采样并生成特定帧的姿态集合。
 ///
+/// 静态回退模式下返回单位四元数姿态；当视频尾帧略多于 IMU 帧时自动钳制到末帧 IMU，
+/// 缺失曝光或超界 vsync 相位回退到安全默认值，保证整片导出不因尾部单帧元数据缺失而中断。
+///
 /// # Errors
 ///
-/// 当帧序号超出 IMU 帧边界或该帧姿态/曝光数据损坏时返回错误。
+/// 当非回退模式下该帧姿态列表为空或姿态数据损坏时返回错误。
 pub fn make_oq101_frame_attitudes(
     metadata: &VideoMetadata,
     sources: &Oq101GeometrySources,
     frame_index: usize,
 ) -> Result<Oq101FrameAttitudes> {
-    if frame_index >= metadata.imu_frames.len() {
-        return Err(Error::new(
-            domain::RUNTIME,
-            ErrorCode::OutOfBounds,
-            "帧号越出 IMU 帧的范围",
-        )
-        .with("frame_index", frame_index.to_string())
-        .with("count", metadata.imu_frames.len().to_string()));
+    let index = frame_index as i64;
+    let master_temp = EisSensorTemperature {
+        valid: sources.master_temperature.valid(),
+        value: sources.master_temperature.at_index(index),
+    };
+    let slave_temp = EisSensorTemperature {
+        valid: sources.slave_temperature.valid(),
+        value: sources.slave_temperature.at_index(index),
+    };
+
+    if sources.static_fallback || metadata.imu_frames.is_empty() {
+        let identity = Quaternion::new(0.0, 0.0, 0.0, 1.0);
+        return Ok(Oq101FrameAttitudes {
+            frame_index: frame_index as i32,
+            slice_attitudes: vec![identity; sources.setup.rolling_indices.slice_count],
+            global_attitude: identity,
+            master_temperature: master_temp,
+            slave_temperature: slave_temp,
+            direction_lock_last_frame_index: 0,
+        });
     }
-    let frame = &metadata.imu_frames[frame_index];
+
+    let effective_idx = frame_index.min(metadata.imu_frames.len() - 1);
+    let frame = &metadata.imu_frames[effective_idx];
     let current = frame.preferred_attitude().ok_or_else(|| {
-        missing_error("这一帧没有姿态").with("frame_index", frame_index.to_string())
+        missing_error("这一帧没有姿态").with("frame_index", effective_idx.to_string())
     })?;
 
     if current.imu_to_world.is_empty() {
         return Err(
-            missing_error("这一帧姿态列表为空").with("frame_index", frame_index.to_string())
+            missing_error("这一帧姿态列表为空").with("frame_index", effective_idx.to_string())
         );
     }
-    if frame.exposure_time.len() < 2 || frame.exposure_time[0] < 0 || frame.exposure_time[1] <= 0 {
-        return Err(
-            missing_error("这一帧的曝光时长无效").with("frame_index", frame_index.to_string())
-        );
-    }
+    let (exp_num, exp_den) = if frame.exposure_time.len() >= 2
+        && frame.exposure_time[0] >= 0
+        && frame.exposure_time[1] > 0
+    {
+        (frame.exposure_time[0], frame.exposure_time[1])
+    } else {
+        (0, 1)
+    };
 
-    let previous_frame = neighbour(metadata, frame_index, -1);
+    let previous_frame = neighbour(metadata, effective_idx, -1);
     let previous = if let Some(mp) = &frame.multi_previous {
         if !mp.imu_to_world.is_empty() {
             &mp.imu_to_world
@@ -300,34 +349,18 @@ pub fn make_oq101_frame_attitudes(
     let combined = combine_attitude_buffers(&buffers, sources.slice_inputs.imu_sampling_rate)?;
 
     let mut slice_inputs = sources.slice_inputs;
-    slice_inputs.vsync_position = frame.vsync_position.unwrap_or(0);
-    slice_inputs.exposure_numerator = i64::from(frame.exposure_time[0]);
-    slice_inputs.exposure_denominator = i64::from(frame.exposure_time[1]);
-
-    if slice_inputs.vsync_position > 7 {
-        return Err(
-            missing_error("vsync 相位超出 0..7").with("frame_index", frame_index.to_string())
-        );
-    }
+    slice_inputs.vsync_position = frame.vsync_position.unwrap_or(0).min(7);
+    slice_inputs.exposure_numerator = i64::from(exp_num);
+    slice_inputs.exposure_denominator = i64::from(exp_den);
 
     let slices = sample_slice_attitudes(&slice_inputs, &sources.profile.timing, &combined)?;
 
     let mut global_facts = sources.global_facts;
     global_facts.vsync_position = slice_inputs.vsync_position;
-    global_facts.exposure_numerator = frame.exposure_time[0];
-    global_facts.exposure_denominator = frame.exposure_time[1];
+    global_facts.exposure_numerator = exp_num;
+    global_facts.exposure_denominator = exp_den;
 
     let global = sample_oq101_eis_attitude(&global_facts, &current.imu_to_world, previous)?;
-
-    let index = frame_index as i64;
-    let master_temp = EisSensorTemperature {
-        valid: sources.master_temperature.valid(),
-        value: sources.master_temperature.at_index(index),
-    };
-    let slave_temp = EisSensorTemperature {
-        valid: sources.slave_temperature.valid(),
-        value: sources.slave_temperature.at_index(index),
-    };
 
     Ok(Oq101FrameAttitudes {
         frame_index: frame_index as i32,
@@ -367,38 +400,42 @@ impl Oq101AttitudeSource for Oq101MetadataAttitudes {
 ///
 /// # Errors
 ///
-/// 某帧缺少姿态或曝光数据、或 `studio_view` 含非有限值时返回错误。
+/// 某帧缺少姿态或 `studio_view` 含非有限值时返回错误。
 pub fn precompute_oq101_global_rotations(
     metadata: &VideoMetadata,
     sources: &Oq101GeometrySources,
     frame_limit: usize,
     user_rotation: &GlobalRotation3,
 ) -> Result<Vec<GlobalRotation3>> {
+    if sources.static_fallback || metadata.imu_frames.is_empty() {
+        return Ok(vec![*user_rotation; frame_limit]);
+    }
     let total = if frame_limit == 0 {
         metadata.imu_frames.len()
     } else {
-        frame_limit.min(metadata.imu_frames.len())
+        frame_limit
     };
     let mut rotations = Vec::with_capacity(total);
     for frame_index in 0..total {
-        let frame = &metadata.imu_frames[frame_index];
+        let effective_idx = frame_index.min(metadata.imu_frames.len() - 1);
+        let frame = &metadata.imu_frames[effective_idx];
         let current = frame.preferred_attitude().ok_or_else(|| {
-            missing_error("这一帧没有姿态").with("frame_index", frame_index.to_string())
+            missing_error("这一帧没有姿态").with("frame_index", effective_idx.to_string())
         })?;
         if current.imu_to_world.is_empty() {
             return Err(
-                missing_error("这一帧姿态列表为空").with("frame_index", frame_index.to_string())
+                missing_error("这一帧姿态列表为空").with("frame_index", effective_idx.to_string())
             );
         }
-        if frame.exposure_time.len() < 2
-            || frame.exposure_time[0] < 0
-            || frame.exposure_time[1] <= 0
+        let (exp_num, exp_den) = if frame.exposure_time.len() >= 2
+            && frame.exposure_time[0] >= 0
+            && frame.exposure_time[1] > 0
         {
-            return Err(
-                missing_error("这一帧的曝光时长无效").with("frame_index", frame_index.to_string())
-            );
-        }
-        let previous_frame = neighbour(metadata, frame_index, -1);
+            (frame.exposure_time[0], frame.exposure_time[1])
+        } else {
+            (0, 1)
+        };
+        let previous_frame = neighbour(metadata, effective_idx, -1);
         let previous = if let Some(mp) = &frame.multi_previous {
             if !mp.imu_to_world.is_empty() {
                 &mp.imu_to_world
@@ -414,9 +451,9 @@ pub fn precompute_oq101_global_rotations(
         };
 
         let mut global_facts = sources.global_facts;
-        global_facts.vsync_position = frame.vsync_position.unwrap_or(0);
-        global_facts.exposure_numerator = frame.exposure_time[0];
-        global_facts.exposure_denominator = frame.exposure_time[1];
+        global_facts.vsync_position = frame.vsync_position.unwrap_or(0).min(7);
+        global_facts.exposure_numerator = exp_num;
+        global_facts.exposure_denominator = exp_den;
 
         let global_attitude =
             sample_oq101_eis_attitude(&global_facts, &current.imu_to_world, previous)?;
@@ -425,7 +462,7 @@ pub fn precompute_oq101_global_rotations(
         let studio_view = compose_studio_view_matrix(&sources.setup.direction, &eis);
         if !studio_view.row_major.iter().all(|v| v.is_finite()) {
             return Err(missing_error("预计算 Studio 视图矩阵含非有限值")
-                .with("frame_index", frame_index.to_string()));
+                .with("frame_index", effective_idx.to_string()));
         }
         let rotation = osmo360_global_rotation(&studio_view, user_rotation)?;
         rotations.push(rotation);
@@ -456,4 +493,122 @@ pub fn attach_oq101_geometry(
     ))));
     resources.geometry_uploader = Some(Arc::new(uploader));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pano_camera_dji::{ClipMetadata, ImuFrame, PanoramaCalibration};
+
+    fn synthetic_lens(width: u16, height: u16, yaw: f64) -> FactoryLensCalibration {
+        FactoryLensCalibration {
+            fx: f64::from(width) * 0.3,
+            fy: f64::from(height) * 0.3,
+            cx: f64::from(width) * 0.5,
+            cy: f64::from(height) * 0.5,
+            xi: 0.0,
+            radial: [0.0; 10],
+            radial_count: 8,
+            tangential: [0.0; 2],
+            tangential_count: 2,
+            yaw,
+            pitch: 0.0,
+            roll: 0.0,
+            image_width: width,
+            image_height: height,
+            camera_extrinsic: Quaternion::new(0.0, 0.0, 0.0, 1.0),
+            camera_imu_extrinsic: Quaternion::new(0.0, 0.0, 0.0, 1.0),
+            camera_imu_calibration_enabled: false,
+            calibration_temperature: 25,
+            temperature_compensation_k: 0.0,
+            temperature_compensation_enabled: false,
+            ..FactoryLensCalibration::default()
+        }
+    }
+
+    fn synthetic_metadata(schema: &str, with_imu: bool) -> VideoMetadata {
+        let mut meta = VideoMetadata {
+            product_schema: schema.to_owned(),
+            clip: ClipMetadata {
+                product_name: "Osmo 360".to_owned(),
+                sensor_width: Some(3840),
+                sensor_height: Some(3840),
+                imu_sampling_rate: with_imu.then_some(1000),
+                lro_value: with_imu.then_some(4321),
+                ..ClipMetadata::default()
+            },
+            eis_itd_value: with_imu.then_some(275),
+            calibration: Some(PanoramaCalibration {
+                master: synthetic_lens(3840, 3840, 0.0),
+                slave: synthetic_lens(3840, 3840, 180.0),
+                ..PanoramaCalibration::default()
+            }),
+            ..VideoMetadata::default()
+        };
+        if with_imu {
+            let attitude = TimedAttitude {
+                timestamp: 0,
+                vsync: 0,
+                offset: 0.0,
+                imu_to_world: vec![Quaternion::new(0.0, 0.0, 0.0, 1.0); 35],
+            };
+            meta.imu_frames.push(ImuFrame {
+                attitude_after_fusion: Some(attitude),
+                // 故意省略 exposure_time 以验证缺失曝光回退。
+                exposure_time: Vec::new(),
+                vsync_position: Some(9),
+                ..ImuFrame::default()
+            });
+        }
+        meta
+    }
+
+    #[test]
+    fn calibration_decouples_from_binned_video_and_supports_oqb101_and_timelapse() -> Result<()> {
+        let cfg_4k = Oq101Configuration {
+            input_width: 1920,
+            input_height: 1920,
+            mesh_width: 16,
+            mesh_height: 8,
+            ..Oq101Configuration::default()
+        };
+
+        // 1. 无 IMU 延时摄影素材回退到静态标定几何
+        let timelapse = synthetic_metadata("oqb101", false);
+        assert!(!has_full_eis_timing(&timelapse));
+        let sources = make_oq101_geometry_sources(&timelapse, &cfg_4k)?;
+        assert!(sources.static_fallback);
+        assert_eq!(sources.setup.requested_derolling_level, 2);
+        // 网格归一化保留出厂标定的 3840×3840 像素坐标系，而不是编码视频的 1920×1920。
+        assert_eq!(sources.setup.mesh_options.sensor_width, 3840);
+        assert_eq!(sources.setup.mesh_options.sensor_height, 3840);
+
+        let att = make_oq101_frame_attitudes(&timelapse, &sources, 5)?;
+        assert_eq!(att.frame_index, 5);
+        assert_eq!(att.slice_attitudes.len(), sources.setup.rolling_indices.slice_count);
+
+        let rots = precompute_oq101_global_rotations(
+            &timelapse,
+            &sources,
+            10,
+            &GlobalRotation3::default(),
+        )?;
+        assert_eq!(rots.len(), 10);
+
+        // 2. 正常 IMU 素材尾部越界钳制 + 缺失曝光回退 + vsync 钳制
+        let short_imu = synthetic_metadata("oq101", true);
+        assert!(has_full_eis_timing(&short_imu));
+        let sources_imu = make_oq101_geometry_sources(&short_imu, &cfg_4k)?;
+        assert!(!sources_imu.static_fallback);
+        let tail_att = make_oq101_frame_attitudes(&short_imu, &sources_imu, 3)?;
+        assert_eq!(tail_att.frame_index, 3);
+        let tail_rots = precompute_oq101_global_rotations(
+            &short_imu,
+            &sources_imu,
+            4,
+            &GlobalRotation3::default(),
+        )?;
+        assert_eq!(tail_rots.len(), 4);
+        Ok(())
+    }
 }

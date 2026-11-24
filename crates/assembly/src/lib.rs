@@ -43,10 +43,11 @@ pub use studio1211::{
     studio1211_eye_roles_swapped,
 };
 pub use studio1211_bindings::{
-    attach_oq101_compensation, upload_oq101_clip_resources, upload_oq101_frame_resources,
+    LensMode, attach_oq101_compensation, upload_oq101_clip_resources,
+    upload_oq101_clip_resources_with_lens_mode, upload_oq101_frame_resources,
 };
 pub use studio1211_geometry::{
-    Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry,
+    Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry, has_full_eis_timing,
     make_oq101_frame_attitudes, make_oq101_geometry_sources, precompute_oq101_global_rotations,
     to_recipe_lens,
 };

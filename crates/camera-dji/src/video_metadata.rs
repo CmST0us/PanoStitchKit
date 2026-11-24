@@ -120,13 +120,20 @@ fn parse_source<S: RandomAccessSource + ?Sized>(source: &S) -> Result<VideoMetad
         out.exposure_frames.extend(sample.exposure_frames);
     }
 
-    // oq101 的 ProductMeta ITD 在 wire 上是负值（实机素材为 -275），但增稳构造之后按
-    // 传感器高度写入真正参与采样的正值。原值留在 clip 里审计。
-    if out.product_schema == "oq101" || out.product_schema == "oq102" {
+    // oq101/oqb101/oq102 的 ProductMeta ITD 在 wire 上常为负值（实机 8K 素材为 -275），
+    // 增稳构造时按传感器高度映射真正参与采样的正值；其余分辨率优先采用 wire 绝对值，
+    // 缺失时按高/低分辨率档位回退，避免 6K（3000）/ 5.7K（2880）等合法素材被拒绝。
+    if matches!(out.product_schema.as_str(), "oq101" | "oqb101" | "oq102") {
+        let wire_abs = out
+            .clip
+            .itd_value
+            .filter(|&value| value != 0)
+            .map(i32::wrapping_abs);
         out.eis_itd_value = match out.clip.sensor_height {
             Some(3840) => Some(275),
             Some(1920) => Some(267),
-            _ => None,
+            Some(height) if height > 0 => wire_abs.or(Some(if height >= 2400 { 275 } else { 267 })),
+            _ => wire_abs,
         };
     }
     Ok(out)
