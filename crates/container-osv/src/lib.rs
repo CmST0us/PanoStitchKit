@@ -25,11 +25,23 @@
 
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg;
+pub mod media_paths;
+#[cfg(feature = "ffmpeg")]
+pub mod single_stream;
 #[cfg(not(feature = "ffmpeg"))]
 mod unavailable;
 
 #[cfg(feature = "ffmpeg")]
 pub use ffmpeg::{Demuxer, available};
+pub use media_paths::{
+    CompanionMediaPaths, canonical_clip_identity, discover_chapter_segments,
+    find_sibling_with_extension, resolve_companion_media,
+};
+#[cfg(feature = "ffmpeg")]
+pub use single_stream::{
+    DecodedSingleFrame, SingleStreamEvent, SingleVideoStreamInfo, SingleVideoStreamReader,
+    p010_to_rgba8_scaled,
+};
 #[cfg(not(feature = "ffmpeg"))]
 pub use unavailable::{Demuxer, available};
 

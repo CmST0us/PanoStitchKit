@@ -365,6 +365,7 @@ QVariantList PanoController::clips() const {
         m[QStringLiteral("index")] = i;
         m[QStringLiteral("id")] = c.id;
         m[QStringLiteral("name")] = c.name;
+        m[QStringLiteral("formatBadge")] = c.formatBadge.isEmpty() ? QStringLiteral("OSV") : c.formatBadge;
         m[QStringLiteral("dimensions")] = c.dimensions;
         m[QStringLiteral("colorSpace")] = c.colorSpace;
         m[QStringLiteral("bitDepth")] = c.bitDepth;
@@ -1495,10 +1496,21 @@ int PanoController::importFileUrls(const QList<QUrl> &fileUrls) {
         if (localPath.isEmpty()) {
             continue;
         }
-        // Avoid duplicating an already-loaded path; select it instead.
+        const QByteArray utf8 = localPath.toUtf8();
+        std::array<char, 2048> canonBuf{};
+        QString canonicalPath = localPath;
+        if (pano_wb_canonical_clip_path(utf8.constData(), canonBuf.data(), canonBuf.size()) == 0) {
+            const QString resolved = QString::fromUtf8(canonBuf.data());
+            if (!resolved.isEmpty()) {
+                canonicalPath = resolved;
+            }
+        }
+
+        // Avoid duplicating an already-loaded path or multi-chapter/LRF sibling; select it instead.
         int existing = -1;
         for (int i = 0; i < m_clips.size(); ++i) {
-            if (m_clips[i].path == localPath) {
+            if (m_clips[i].path == localPath ||
+                (!m_clips[i].canonicalPath.isEmpty() && m_clips[i].canonicalPath == canonicalPath)) {
                 existing = i;
                 break;
             }
@@ -1509,7 +1521,6 @@ int PanoController::importFileUrls(const QList<QUrl> &fileUrls) {
             continue;
         }
 
-        const QByteArray utf8 = localPath.toUtf8();
         PanoMetadataC meta{};
         uint8_t hasThumb = 0;
         const int rc = pano_wb_probe_clip(
@@ -1530,6 +1541,9 @@ int PanoController::importFileUrls(const QList<QUrl> &fileUrls) {
         entry.id = QString::number(m_nextClipId++);
         entry.name = fi.fileName();
         entry.path = localPath;
+        entry.canonicalPath = canonicalPath;
+        const QString extUpper = fi.suffix().toUpper();
+        entry.formatBadge = extUpper.isEmpty() ? QStringLiteral("OSV") : extUpper;
         entry.productName = QString::fromUtf8(meta.product_name);
         entry.dimensions = QString::fromUtf8(meta.dimensions);
         entry.colorSpace = QString::fromUtf8(meta.color_space);
@@ -2448,6 +2462,7 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
     job.reframeProjection = presetToReframeProjection(m_projectionPreset);
     job.reframeKeyframes = job.reframe ? serializeKeyframesForExport(clip.totalFrames) : QString();
     job.gopSkip = m_gopSkip;
+    job.dlogLut = m_dlogLut;
     job.encoderPolicy = policyToCliString(m_encoderPolicy);
 
     const QString modeTag = job.reframe
@@ -2569,6 +2584,7 @@ void PanoController::launchJob(int queueIndex) {
     req.reframe_keyframes = kfUtf8.constData();
     req.no_gop_skip = job.gopSkip ? 0 : 1;
     req.encoder_policy = polUtf8.constData();
+    req.dlog_lut = job.dlogLut ? 1 : 0;
     pano_wb_start_export(m_engine, &req);
 }
 

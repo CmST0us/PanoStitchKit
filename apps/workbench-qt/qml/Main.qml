@@ -31,7 +31,7 @@ Window {
         id: openDialog
         title: "打开全景素材"
         fileMode: FileDialog.OpenFiles
-        nameFilters: ["全景视频 (*.osv *.OSV *.mp4 *.MP4)", "所有文件 (*)"]
+        nameFilters: ["全景视频 (*.osv *.OSV *.lrf *.LRF *.mp4 *.MP4 *.mov *.MOV)", "所有文件 (*)"]
         onAccepted: pano.importFileUrls(selectedFiles)
     }
 

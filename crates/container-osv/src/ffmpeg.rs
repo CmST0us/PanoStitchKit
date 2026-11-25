@@ -694,6 +694,15 @@ pub struct Demuxer {
     camera_slot_by_stream: Vec<Option<usize>>,
     eof: bool,
     timing_source: Option<std::fs::File>,
+    segments: Vec<std::path::PathBuf>,
+    segment_start_us: Vec<i64>,
+    current_segment: usize,
+    retained_streams: Option<Vec<i32>>,
+    stream_pts_offset_ticks: Vec<i64>,
+    stream_dts_offset_ticks: Vec<i64>,
+    stream_next_pts_ticks: Vec<Option<i64>>,
+    stream_next_dts_ticks: Vec<Option<i64>>,
+    segment_pts_rebased: Vec<bool>,
 }
 
 // SAFETY: Demuxer 独占它的 AVFormatContext 与 AVPacket，二者不绑定创建线程；
@@ -713,6 +722,9 @@ impl Demuxer {
     /// Verify that all chosen tracks have monotonic presentation timestamps.
     #[must_use]
     pub fn audio_pts_ordered(&self, indices: &[i32]) -> bool {
+        if self.segments.len() > 1 {
+            return false;
+        }
         let Some(file) = &self.timing_source else {
             return false;
         };
@@ -732,7 +744,12 @@ impl Demuxer {
 
     /// Discard unneeded tracks for the remainder of this demux session.
     pub fn retain_streams(&mut self, indices: &[i32]) {
-        for (index, &stream) in self.format.streams().iter().enumerate() {
+        self.retained_streams = Some(indices.to_vec());
+        Self::apply_retain_streams(&self.format, indices);
+    }
+
+    fn apply_retain_streams(format: &InputContext, indices: &[i32]) {
+        for (index, &stream) in format.streams().iter().enumerate() {
             if !stream.is_null() && !indices.contains(&(index as i32)) {
                 // SAFETY: the demuxer exclusively owns every stream until close.
                 unsafe { (*stream).discard = ff::AVDISCARD_ALL };
@@ -740,7 +757,7 @@ impl Demuxer {
         }
     }
 
-    /// 打开本地 OSV 文件并校验两路 HEVC。
+    /// 打开本地 OSV 文件（若属于 DJI 循环/超长分段章节，自动串联同目录连续章节）。
     ///
     /// # Errors
     ///
@@ -749,6 +766,75 @@ impl Demuxer {
     /// [`ErrorCode::IoError`]；stream 结构不符合 OSV 约定返回
     /// [`ErrorCode::InvalidFormat`]。
     pub fn open(path: &str) -> Result<Self> {
+        if path.is_empty() {
+            return Err(error(ErrorCode::InvalidArgument, "OSV 路径不能为空"));
+        }
+        if path.contains("://") {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "OSV demux 第一版只允许本地文件路径",
+            ));
+        }
+        let discovered = crate::media_paths::discover_chapter_segments(std::path::Path::new(path));
+        if discovered.len() > 1 {
+            return Self::open_segments(&discovered);
+        }
+        Self::open_single(path)
+    }
+
+    /// 显式按章节顺序打开并无缝串联多个 OSV 分段文件。
+    ///
+    /// # Errors
+    ///
+    /// 分段列表为空返回 [`ErrorCode::InvalidArgument`]；任一分段打开失败或分段间双目尺寸/位深
+    /// 不一致返回相应错误。
+    pub fn open_segments(paths: &[std::path::PathBuf]) -> Result<Self> {
+        let Some((first_path, rest_paths)) = paths.split_first() else {
+            return Err(error(ErrorCode::InvalidArgument, "OSV 分段列表不能为空"));
+        };
+        let mut primary = Self::open_single(&first_path.to_string_lossy())?;
+        if rest_paths.is_empty() {
+            return Ok(primary);
+        }
+
+        let mut start_us = Vec::with_capacity(paths.len());
+        let mut accum_us: i64 = 0;
+        let mut all_durations_known = primary.info.duration_microseconds.is_some();
+        start_us.push(0);
+        accum_us = accum_us.saturating_add(primary.info.duration_microseconds.unwrap_or(0));
+
+        let ref_cam = &primary.info.camera_streams[0];
+        for seg_path in rest_paths {
+            let seg = Self::open_single(&seg_path.to_string_lossy())?;
+            let seg_cam = &seg.info.camera_streams[0];
+            if seg_cam.width != ref_cam.width
+                || seg_cam.height != ref_cam.height
+                || seg_cam.bit_depth() != ref_cam.bit_depth()
+                || !equal_time_base(seg_cam.time_base, ref_cam.time_base)
+            {
+                return Err(error(
+                    ErrorCode::InvalidFormat,
+                    "多分段 OSV 章节之间的分辨率、位深或时间基不一致",
+                ));
+            }
+            start_us.push(accum_us);
+            if let Some(d) = seg.info.duration_microseconds {
+                accum_us = accum_us.saturating_add(d);
+            } else {
+                all_durations_known = false;
+            }
+        }
+
+        if all_durations_known {
+            primary.info.duration_microseconds = Some(accum_us);
+        }
+        primary.segments = paths.to_vec();
+        primary.segment_start_us = start_us;
+        primary.current_segment = 0;
+        Ok(primary)
+    }
+
+    fn open_single(path: &str) -> Result<Self> {
         if path.is_empty() {
             return Err(error(ErrorCode::InvalidArgument, "OSV 路径不能为空"));
         }
@@ -930,6 +1016,7 @@ impl Demuxer {
             *entry = Some(slot);
         }
 
+        let stream_slots = stream_count as usize;
         let packet = OwnedPacket::new()
             .ok_or_else(|| error(ErrorCode::IoError, "无法分配 FFmpeg AVPacket"))?;
         Ok(Self {
@@ -944,6 +1031,15 @@ impl Demuxer {
             camera_slot_by_stream,
             eof: false,
             timing_source,
+            segments: Vec::new(),
+            segment_start_us: Vec::new(),
+            current_segment: 0,
+            retained_streams: None,
+            stream_pts_offset_ticks: vec![0; stream_slots],
+            stream_dts_offset_ticks: vec![0; stream_slots],
+            stream_next_pts_ticks: vec![None; stream_slots],
+            stream_next_dts_ticks: vec![None; stream_slots],
+            segment_pts_rebased: vec![true; stream_slots],
         })
     }
 
@@ -951,6 +1047,29 @@ impl Demuxer {
     #[must_use]
     pub fn info(&self) -> &DemuxInfo {
         &self.info
+    }
+
+    fn switch_to_segment(&mut self, seg_idx: usize) -> Result<()> {
+        let seg_path = self
+            .segments
+            .get(seg_idx)
+            .ok_or_else(|| error(ErrorCode::OutOfBounds, "目标分段索引越界"))?
+            .clone();
+        let next = Self::open_single(&seg_path.to_string_lossy())?;
+        if let Some(retained) = &self.retained_streams {
+            Self::apply_retain_streams(&next.format, retained);
+        }
+        self.format = next.format;
+        self.camera_slot_by_stream = next.camera_slot_by_stream;
+        self.current_segment = seg_idx;
+        let slots = self.camera_slot_by_stream.len();
+        self.stream_pts_offset_ticks.resize(slots, 0);
+        self.stream_dts_offset_ticks.resize(slots, 0);
+        self.stream_next_pts_ticks.resize(slots, None);
+        self.stream_next_dts_ticks.resize(slots, None);
+        self.segment_pts_rebased = vec![seg_idx == 0; slots];
+        self.eof = false;
+        Ok(())
     }
 
     /// 按容器索引 O(1) 定位到指定 `stream_index` 目标时间戳 `timestamp_ticks` 处或其前的最近同步关键帧。
@@ -966,6 +1085,67 @@ impl Demuxer {
             ));
         }
         self.packet.unref();
+
+        if self.segments.len() > 1 && self.segment_start_us.len() == self.segments.len() {
+            let stream = self
+                .format
+                .stream(stream_index as usize)
+                .ok_or_else(|| error(ErrorCode::InvalidArgument, "seek stream 不存在"))?;
+            let tb = time_base(stream.time_base)?;
+            let target_us = i64::try_from(
+                (i128::from(timestamp_ticks.max(0))
+                    * i128::from(tb.numerator)
+                    * 1_000_000_i128)
+                    / i128::from(tb.denominator.max(1)),
+            )
+            .unwrap_or(0);
+            let mut target_seg = 0usize;
+            for (idx, &seg_us) in self.segment_start_us.iter().enumerate() {
+                if target_us >= seg_us {
+                    target_seg = idx;
+                } else {
+                    break;
+                }
+            }
+            if target_seg != self.current_segment {
+                self.switch_to_segment(target_seg)?;
+            }
+            let seg_base_us = self.segment_start_us[target_seg];
+            for idx in 0..self.camera_slot_by_stream.len() {
+                if let Some(st) = self.format.stream(idx)
+                    && let Ok(st_tb) = time_base(st.time_base)
+                {
+                    let off = i64::try_from(
+                        (i128::from(seg_base_us) * i128::from(st_tb.denominator))
+                            / (i128::from(st_tb.numerator.max(1)) * 1_000_000_i128),
+                    )
+                    .unwrap_or(0);
+                    self.stream_pts_offset_ticks[idx] = off;
+                    self.stream_dts_offset_ticks[idx] = off;
+                    self.stream_next_pts_ticks[idx] = None;
+                    self.stream_next_dts_ticks[idx] = None;
+                    self.segment_pts_rebased[idx] = true;
+                }
+            }
+            let local_ticks = timestamp_ticks
+                .saturating_sub(self.stream_pts_offset_ticks[stream_index as usize])
+                .max(0);
+            // SAFETY: `self.format.ptr` 由本对象独占且处于已打开状态；`AVSEEK_FLAG_BACKWARD` 仅修改解复用读取游标。
+            let rc = unsafe {
+                ff::av_seek_frame(
+                    self.format.ptr.as_ptr(),
+                    stream_index,
+                    local_ticks,
+                    ff::AVSEEK_FLAG_BACKWARD as c_int,
+                )
+            };
+            if rc < 0 {
+                return Err(ffmpeg_status("定位 OSV 分段关键帧", rc));
+            }
+            self.eof = false;
+            return Ok(());
+        }
+
         // SAFETY: `self.format.ptr` 由本对象独占且处于已打开状态；`AVSEEK_FLAG_BACKWARD` 仅修改解复用读取游标。
         let rc = unsafe {
             ff::av_seek_frame(
@@ -992,24 +1172,40 @@ impl Demuxer {
         if self.eof {
             return Ok(None);
         }
-        self.packet.unref();
-        // SAFETY: 两个指针都由 self 独占且有效；packet 刚被 unref，可以接收新数据。
-        let result =
-            unsafe { ff::av_read_frame(self.format.ptr.as_ptr(), self.packet.ptr.as_ptr()) };
-        if result == ff::AVERROR_EOF {
-            self.eof = true;
-            return Ok(None);
+        loop {
+            self.packet.unref();
+            // SAFETY: 两个指针都由 self 独占且有效；packet 刚被 unref，可以接收新数据。
+            let result =
+                unsafe { ff::av_read_frame(self.format.ptr.as_ptr(), self.packet.ptr.as_ptr()) };
+            if result == ff::AVERROR_EOF {
+                if self.current_segment + 1 < self.segments.len() {
+                    let prev_high_pts = self.stream_next_pts_ticks.clone();
+                    let prev_high_dts = self.stream_next_dts_ticks.clone();
+                    self.switch_to_segment(self.current_segment + 1)?;
+                    for s in 0..self.stream_pts_offset_ticks.len() {
+                        if let Some(Some(hp)) = prev_high_pts.get(s) {
+                            self.stream_pts_offset_ticks[s] = *hp;
+                        }
+                        if let Some(Some(hd)) = prev_high_dts.get(s) {
+                            self.stream_dts_offset_ticks[s] = *hd;
+                        }
+                    }
+                    continue;
+                }
+                self.eof = true;
+                return Ok(None);
+            }
+            if result < 0 {
+                return Err(ffmpeg_status("读取 OSV packet", result));
+            }
+            // 拷出全部内容后立即归还 payload 引用，成功与失败路径都一样。
+            let converted = self.convert_current_packet();
+            self.packet.unref();
+            return converted.map(Some);
         }
-        if result < 0 {
-            return Err(ffmpeg_status("读取 OSV packet", result));
-        }
-        // 拷出全部内容后立即归还 payload 引用，成功与失败路径都一样。
-        let converted = self.convert_current_packet();
-        self.packet.unref();
-        converted.map(Some)
     }
 
-    fn convert_current_packet(&self) -> Result<DemuxedPacket> {
+    fn convert_current_packet(&mut self) -> Result<DemuxedPacket> {
         let packet = self.packet.get();
         let invalid = || error(ErrorCode::InvalidFormat, "OSV packet stream/size/data 非法");
         let stream_index = usize::try_from(packet.stream_index).map_err(|_| invalid())?;
@@ -1024,7 +1220,57 @@ impl Demuxer {
 
         let stream = self.format.stream(stream_index).ok_or_else(invalid)?;
         let stream_time_base = time_base(stream.time_base)?;
-        let timing = packet_timing(packet, stream_time_base)?;
+        let mut timing = packet_timing(packet, stream_time_base)?;
+        if !self.segments.is_empty() {
+            if !self
+                .segment_pts_rebased
+                .get(stream_index)
+                .copied()
+                .unwrap_or(true)
+            {
+                let first_pts = timing.presentation_ticks.unwrap_or(0);
+                let first_dts = timing.decode_ticks.unwrap_or(first_pts);
+                if let Some(off_p) = self.stream_pts_offset_ticks.get_mut(stream_index) {
+                    *off_p = off_p.saturating_sub(first_pts);
+                }
+                if let Some(off_d) = self.stream_dts_offset_ticks.get_mut(stream_index) {
+                    *off_d = off_d.saturating_sub(first_dts);
+                }
+                if let Some(rb) = self.segment_pts_rebased.get_mut(stream_index) {
+                    *rb = true;
+                }
+            }
+            let pts_off = self
+                .stream_pts_offset_ticks
+                .get(stream_index)
+                .copied()
+                .unwrap_or(0);
+            let dts_off = self
+                .stream_dts_offset_ticks
+                .get(stream_index)
+                .copied()
+                .unwrap_or(0);
+            let dur_step = timing.duration_ticks.max(1);
+            if let Some(p) = timing.presentation_ticks.as_mut() {
+                *p = p.saturating_add(pts_off);
+                if let Some(slot_hp) = self.stream_next_pts_ticks.get_mut(stream_index) {
+                    let next = p.saturating_add(dur_step);
+                    *slot_hp = Some(slot_hp.map_or(next, |prev| prev.max(next)));
+                }
+            }
+            if let Some(d) = timing.decode_ticks.as_mut() {
+                let shifted = d.saturating_add(dts_off);
+                let monotonic = self
+                    .stream_next_dts_ticks
+                    .get(stream_index)
+                    .and_then(|v| *v)
+                    .map_or(shifted, |min_next| shifted.max(min_next));
+                *d = monotonic;
+                if let Some(slot_hd) = self.stream_next_dts_ticks.get_mut(stream_index) {
+                    *slot_hd = Some(monotonic.saturating_add(1));
+                }
+            }
+        }
         let side_data = copy_side_data(packet)?;
         // SAFETY: av_read_frame 成功后 data 指向 size 个字节（size 为 0 时不读）；
         // packet 在拷贝完成前不会被 unref。

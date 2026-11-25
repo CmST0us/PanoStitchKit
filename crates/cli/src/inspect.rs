@@ -94,9 +94,9 @@ fn print_lens<W: Write>(
             "false"
         }
     )?;
-    writeln!(
+    write!(
         out,
-        "{indent}  \"temperatureCompensation\": {{\"enabled\": {}, \"k\": {}}}",
+        "{indent}  \"temperatureCompensation\": {{\"enabled\": {}, \"k\": {}, \"kOrder\": [",
         if lens.temperature_compensation_enabled {
             "true"
         } else {
@@ -104,6 +104,18 @@ fn print_lens<W: Write>(
         },
         lens.temperature_compensation_k
     )?;
+    let k_count = usize::from(lens.temperature_compensation_k_order_count)
+        .min(lens.temperature_compensation_k_order.len());
+    for (idx, &k_val) in lens.temperature_compensation_k_order[..k_count]
+        .iter()
+        .enumerate()
+    {
+        if idx != 0 {
+            write!(out, ", ")?;
+        }
+        write!(out, "{k_val}")?;
+    }
+    writeln!(out, "]}}")?;
     write!(out, "{indent}}}")
 }
 
@@ -152,6 +164,49 @@ fn dump_json<W: Write>(out: &mut W, value: &VideoMetadata) -> io::Result<()> {
     writeln!(out, ",")?;
     write!(out, "    \"productName\": ")?;
     print_json_string(out, &value.clip.product_name)?;
+    writeln!(out, ",")?;
+    write!(out, "    \"yltmEnable\": ")?;
+    if let Some(yltm) = value.clip.yltm_enable {
+        write!(out, "{}", if yltm { "true" } else { "false" })?;
+    } else {
+        out.write_all(b"null")?;
+    }
+    writeln!(out, "\n  }},")?;
+
+    writeln!(out, "  \"streamMeta\": {{")?;
+    write!(out, "    \"colorMode\": ")?;
+    if let Some(cm) = value.color_mode() {
+        print_json_string(out, cm.display_name())?;
+    } else {
+        out.write_all(b"null")?;
+    }
+    writeln!(out, ",")?;
+    write!(out, "    \"extriLensMode\": ")?;
+    if let Some(lm) = value.extri_lens_mode() {
+        print_json_string(out, lm.as_str())?;
+    } else {
+        out.write_all(b"null")?;
+    }
+    writeln!(out, ",")?;
+    write!(out, "    \"shadingCalibModeNum\": ")?;
+    print_optional(out, value.stream.shading_calib_mode_num)?;
+    writeln!(out, ",")?;
+    writeln!(
+        out,
+        "    \"lscCalibrated\": {},",
+        if value.lsc_calibrated() { "true" } else { "false" }
+    )?;
+    writeln!(
+        out,
+        "    \"inWaterDetected\": {},",
+        if value.in_water_detected || value.max_underwater_confidence.is_some_and(|c| c >= 50) {
+            "true"
+        } else {
+            "false"
+        }
+    )?;
+    write!(out, "    \"maxUnderwaterConfidence\": ")?;
+    print_optional(out, value.max_underwater_confidence)?;
     writeln!(out, "\n  }},")?;
 
     writeln!(out, "  \"timing\": {{")?;
@@ -191,6 +246,22 @@ fn dump_json<W: Write>(out: &mut W, value: &VideoMetadata) -> io::Result<()> {
         print_lens(out, &calib.slave, "    ")?;
         write!(out, ",\n    \"lensModel\": ")?;
         print_optional(out, value.calibration_lens_model)?;
+        write!(out, ",\n    \"activeSlot\": ")?;
+        if let Some(slot) = value.active_calibration_slot {
+            print_json_string(out, slot.as_str())?;
+        } else {
+            out.write_all(b"null")?;
+        }
+        write!(out, ",\n    \"availableSlots\": [")?;
+        if let Some(set) = &value.calibration_set {
+            for (idx, slot) in set.available_slots().iter().enumerate() {
+                if idx != 0 {
+                    write!(out, ", ")?;
+                }
+                print_json_string(out, slot.as_str())?;
+            }
+        }
+        write!(out, "]")?;
         writeln!(out, "\n  }},")?;
     } else {
         writeln!(out, "null,")?;

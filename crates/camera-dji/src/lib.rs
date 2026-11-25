@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-//! DJI OQ 系列相机 profile 与 djmd 元数据的机型 schema。
+//! DJI OQ / Avata 360 系列相机 profile、色彩还原与 djmd 元数据的机型 schema。
 //!
 //! 机型语义的唯一转换点：字段号的含义按机型不同，这里转换一次，之后整条链路只见
 //! 字段的含义，不见机型。
@@ -10,6 +10,7 @@
 //! 任何机型，只会走盒子树。
 
 pub mod camera_profile;
+pub mod color_grading;
 pub mod factory_calibration;
 pub mod metadata_frames;
 pub mod metadata_schema;
@@ -22,12 +23,15 @@ pub use camera_profile::{
     LensCalibrationInput, ProductModel, ResolvedProfile, RigInput, STREAM0, STREAM1, describe,
     parse_product_model, resolve_profile,
 };
+pub use color_grading::{ColorTransferPreset, CubeLut3D};
 pub use factory_calibration::{
-    FactoryLensCalibration, PanoramaCalibration, parse_dewarp_params, parse_panorama_calibration,
+    CalibrationSlot, FactoryLensCalibration, PanoramaCalibration, PanoramaCalibrationSet,
+    parse_dewarp_params, parse_panorama_calibration, parse_panorama_calibration_set,
 };
 pub use metadata_frames::{
-    ClipMetadata, ExposureFrame, ImuFrame, SampleContents, SensorTemperatureFrame, TimedAttitude,
-    attitude_score, merge_clip_metadata, parse_product_sample,
+    ClipMetadata, ColorMode, ExposureFrame, ExtriLensMode, ImuFrame, SampleContents,
+    SensorTemperatureFrame, StreamMetadata, TimedAttitude, VideoStreamType, attitude_score,
+    merge_clip_metadata, merge_stream_metadata, parse_product_sample,
 };
 pub use metadata_schema::{
     AttitudeKind, MetadataSchema, discover_schema, known_schema_names, schema_for,
@@ -36,7 +40,10 @@ pub use metadata_schema::{
 pub use model_resource::decode_dinfer_resource;
 pub use quaternion::normalized_dji_compatible;
 pub use temperature_timeline::TemperatureTimeline;
-pub use video_metadata::{VideoMetadata, parse_video_metadata, read_video_metadata};
+pub use video_metadata::{
+    VideoMetadata, discover_chapter_segments, parse_video_metadata, read_video_metadata,
+    read_video_metadata_segments,
+};
 
 /// 线格式辅助：按字段号取第一个指定线类型的值。
 mod fields {

@@ -718,6 +718,179 @@ pub fn ordered_audio_tracks(source: &impl RandomAccessSource) -> Result<Vec<u32>
     Ok(ids)
 }
 
+/// Google / ISO BMFF Spherical Video V2 (`sv3d`) 或 XMP `GPano` 声明的球面投影类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SphericalProjection {
+    /// 2:1 等距柱状投影（`equi` 或 `GPano:ProjectionType="equirectangular"`）。
+    Equirectangular,
+    /// 立方体贴图（`cbmp`）。
+    Cubemap,
+    /// 自定义网格（`mshp`）。
+    Mesh,
+}
+
+/// 容器内检测到的球面全景视频元数据摘要。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SphericalMetadata {
+    /// 是否显式携带 `sv3d` 或 `GSpherical` / `GPano` 全景标签。
+    pub is_spherical: bool,
+    /// 球面投影类型。
+    pub projection: Option<SphericalProjection>,
+    /// `st3d` 立体模式（`0 = 单声道/单目 2D`, `1 = 上下`, `2 = 左右`）。
+    pub stereo_mode: Option<u8>,
+}
+
+const SV3D: u32 = fourcc(b's', b'v', b'3', b'd');
+const ST3D: u32 = fourcc(b's', b't', b'3', b'd');
+const PROJ: u32 = fourcc(b'p', b'r', b'o', b'j');
+const EQUI: u32 = fourcc(b'e', b'q', b'u', b'i');
+const CBMP: u32 = fourcc(b'c', b'b', b'm', b'p');
+const MSHP: u32 = fourcc(b'm', b's', b'h', b'p');
+const UUID_BOX: u32 = fourcc(b'u', b'u', b'i', b'd');
+const UDTA: u32 = fourcc(b'u', b'd', b't', b'a');
+
+const GSPHERICAL_UUID: [u8; 16] = [
+    0xff, 0xcc, 0x82, 0x63, 0xf8, 0x55, 0x4a, 0x93, 0x88, 0x14, 0x58, 0x7a, 0x02, 0x52, 0x1f, 0xdd,
+];
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn scan_xmp_spherical(bytes: &[u8], out: &mut SphericalMetadata) {
+    if contains_ascii_case_insensitive(bytes, b"equirectangular")
+        || contains_ascii_case_insensitive(bytes, b"GSpherical:Spherical")
+        || contains_ascii_case_insensitive(bytes, b"GPano:UsePanoramaViewer")
+    {
+        out.is_spherical = true;
+        if out.projection.is_none() && contains_ascii_case_insensitive(bytes, b"equirectangular") {
+            out.projection = Some(SphericalProjection::Equirectangular);
+        }
+    }
+}
+
+/// 扫描 ISO BMFF 容器中的 Spherical Video V2 (`sv3d` / `st3d`) 与 XMP `GSpherical` / `GPano` 标签。
+///
+/// 遇到非标准或截断的扩展盒子时静默跳过而不报错，供上层快速识别已拼接的全景 `.MP4` / `.MOV`。
+#[must_use]
+pub fn detect_spherical_metadata<S: RandomAccessSource + ?Sized>(source: &S) -> SphericalMetadata {
+    let mut out = SphericalMetadata::default();
+    let Ok(top_level) = child_boxes(source, 0, source.size()) else {
+        return out;
+    };
+
+    for top in &top_level {
+        if top.kind == UUID_BOX && top.end - top.payload <= 256 * 1024 {
+            if let Ok(payload) = box_payload(source, top) {
+                if payload.len() >= 16 && payload[..16] == GSPHERICAL_UUID {
+                    out.is_spherical = true;
+                }
+                scan_xmp_spherical(&payload, &mut out);
+            }
+        } else if top.kind == MOOV {
+            let Ok(moov_children) = child_boxes(source, top.payload, top.end) else {
+                continue;
+            };
+            for mc in &moov_children {
+                if (mc.kind == UDTA || mc.kind == UUID_BOX) && mc.end - mc.payload <= 256 * 1024 {
+                    if let Ok(payload) = box_payload(source, mc) {
+                        scan_xmp_spherical(&payload, &mut out);
+                    }
+                } else if mc.kind == TRAK {
+                    if let Ok(trak_children) = child_boxes(source, mc.payload, mc.end) {
+                        for tc in &trak_children {
+                            if tc.kind == UUID_BOX && tc.end - tc.payload <= 256 * 1024 {
+                                if let Ok(payload) = box_payload(source, tc) {
+                                    if payload.len() >= 16 && payload[..16] == GSPHERICAL_UUID {
+                                        out.is_spherical = true;
+                                    }
+                                    scan_xmp_spherical(&payload, &mut out);
+                                }
+                            }
+                        }
+                    }
+                    let Ok(stbl) = find_sample_table(source, mc) else {
+                        continue;
+                    };
+                    let Ok(stbl_children) = child_boxes(source, stbl.payload, stbl.end) else {
+                        continue;
+                    };
+                    let Some(stsd) = first_box(&stbl_children, STSD) else {
+                        continue;
+                    };
+                    if stsd.end - stsd.payload < 16 || stsd.end - stsd.payload > 512 * 1024 {
+                        continue;
+                    }
+                    let Ok(payload) = box_payload(source, stsd) else {
+                        continue;
+                    };
+                    let Some(entry_count) = be32_at(&payload, 4) else {
+                        continue;
+                    };
+                    let mut offset = 8_usize;
+                    for _ in 0..entry_count {
+                        let Some(entry_size) = be32_at(&payload, offset).map(|v| v as usize) else {
+                            break;
+                        };
+                        if entry_size < 86 || offset + entry_size > payload.len() {
+                            break;
+                        }
+                        // VisualSampleEntry 固定头部为 86 字节（8 字节 BoxHeader + 78 字节视觉头），其后为扩展子盒子。
+                        let ext_slice = &payload[offset + 86..offset + entry_size];
+                        let mem = MemorySource::new(ext_slice);
+                        if let Ok(ext_boxes) = child_boxes(&mem, 0, mem.size()) {
+                            for ext in &ext_boxes {
+                                if ext.kind == ST3D && ext.end - ext.payload >= 5 {
+                                    if let Ok(b) = box_payload(&mem, ext) {
+                                        out.stereo_mode = b.get(4).copied();
+                                    }
+                                } else if ext.kind == SV3D {
+                                    out.is_spherical = true;
+                                    if let Ok(sv_children) =
+                                        child_boxes(&mem, ext.payload, ext.end)
+                                    {
+                                        if let Some(proj) = first_box(&sv_children, PROJ) {
+                                            if let Ok(proj_children) =
+                                                child_boxes(&mem, proj.payload, proj.end)
+                                            {
+                                                for pc in &proj_children {
+                                                    match pc.kind {
+                                                        EQUI => {
+                                                            out.projection = Some(
+                                                                SphericalProjection::Equirectangular,
+                                                            );
+                                                        }
+                                                        CBMP => {
+                                                            out.projection =
+                                                                Some(SphericalProjection::Cubemap);
+                                                        }
+                                                        MSHP => {
+                                                            out.projection =
+                                                                Some(SphericalProjection::Mesh);
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        offset += entry_size;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod timing_tests {
     use super::*;

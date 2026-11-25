@@ -125,7 +125,7 @@ Rectangle {
 
                     Text {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: ".OSV / .MP4"
+                        text: ".OSV / .LRF / .MP4 / .MOV"
                         color: Theme.textMuted
                         font.family: Theme.fontMono
                         font.pixelSize: 10
@@ -207,7 +207,7 @@ Rectangle {
                                 anchors.left: parent.left
                                 anchors.bottom: parent.bottom
                                 anchors.margins: 5
-                                text: "OSV"
+                                text: modelData.formatBadge || "OSV"
                                 color: "#f8fafc"
                                 font.family: Theme.fontMono
                                 font.pixelSize: 10

@@ -42,6 +42,10 @@ pub struct ExportTaskConfig {
     pub no_gop_skip: bool,
     /// macOS 硬件编码策略："default" / "speed" / "realtime" / "speed-realtime"。
     pub encoder_policy: String,
+    /// 镜头配件/拼接距离模式（默认 `"auto"`，自动匹配保护镜/潜水壳/拼接距离标定与遮罩）。
+    pub lens_mode: String,
+    /// 色彩传递函数或 `.cube` 3D LUT（空表示保持源曲线；`"dlog-m"` 启用 D-Log M → Rec.709）。
+    pub color_lut: String,
 }
 
 impl Default for ExportTaskConfig {
@@ -70,6 +74,8 @@ impl Default for ExportTaskConfig {
             reframe_keyframes: String::new(),
             no_gop_skip: false,
             encoder_policy: "speed".to_string(),
+            lens_mode: "auto".to_string(),
+            color_lut: String::new(),
         }
     }
 }
@@ -235,10 +241,30 @@ pub fn pipeline_command(
         c
     };
 
-    cmd.arg(&config.input_path);
+    // 若用户输入的是伴生 `.LRF` 预览代理且同目录存在原片 `.OSV`，正式导出自动升级使用全分辨率 `.OSV`。
+    let resolved_input = if output != "-" {
+        pano_container_osv::resolve_companion_media(Path::new(&config.input_path), None)
+            .export_path
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        config.input_path.clone()
+    };
+    cmd.arg(&resolved_input);
     cmd.arg(output);
     cmd.arg("--resources");
     cmd.arg(resolved_resources);
+
+    let lens_mode = config.lens_mode.trim();
+    if !lens_mode.is_empty() {
+        cmd.arg("--lens-mode");
+        cmd.arg(lens_mode);
+    }
+    let color_lut = config.color_lut.trim();
+    if !color_lut.is_empty() && output != "-" {
+        cmd.arg("--color-lut");
+        cmd.arg(color_lut);
+    }
 
     if config.high_precision {
         cmd.arg("--high-precision");

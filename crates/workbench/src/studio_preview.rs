@@ -29,7 +29,8 @@ mod apple {
     use std::sync::{Arc, Mutex};
 
     use pano_assembly::{
-        Oq101GeometrySources, make_oq101_frame_attitudes, make_oq101_geometry_sources,
+        LensMode, Oq101GeometrySources, load_pano_rect_masks_for_schema_and_mode,
+        make_oq101_frame_attitudes, make_oq101_geometry_sources,
     };
     use pano_camera_dji::{PanoramaCalibration, VideoMetadata};
     use pano_contracts::{
@@ -79,9 +80,7 @@ mod apple {
         DJI_STUDIO_101_PANO_RECT_GRID_HEIGHT_1145, DJI_STUDIO_101_PANO_RECT_GRID_WIDTH_1145,
         PanoRectSrgbMask,
     };
-    use pano_recipe_studio1211::resources::{
-        load_oq101_pano_rect_masks, load_oq102_pano_rect_masks, resolve_studio1211_resources,
-    };
+    use pano_recipe_studio1211::resources::resolve_studio1211_resources;
     use pano_recipe_traditional::make_metal_flow_seam_blending;
     use pano_sys_apple as sys;
 
@@ -890,23 +889,20 @@ kernel void psk_preview_fused_p010(
         fn ensure_masks(
             &mut self,
             resource_root: &str,
-            product_schema: &str,
+            metadata: &VideoMetadata,
         ) -> Result<(MetalObject, MetalObject)> {
-            let schema_key = if product_schema == "oq102" {
-                "oq102".to_owned()
-            } else {
-                "oq101".to_owned()
-            };
+            let mask_mode = LensMode::Auto.effective_mask_mode(metadata);
+            let schema_key = format!("{}:{}", metadata.product_schema, mask_mode.as_cli_str());
             if let Some(m) = &self.masks {
                 if m.key.0 == resource_root && m.key.1 == schema_key {
                     return Ok((m.master, m.slave));
                 }
             }
-            let pair = if schema_key == "oq102" {
-                load_oq102_pano_rect_masks(resource_root)?
-            } else {
-                load_oq101_pano_rect_masks(resource_root)?
-            };
+            let pair = load_pano_rect_masks_for_schema_and_mode(
+                resource_root,
+                &metadata.product_schema,
+                mask_mode,
+            )?;
             let master = Self::upload_single_mask(
                 &mut self.cache,
                 "preview.mask.master",
@@ -1057,7 +1053,10 @@ kernel void psk_preview_fused_p010(
             ) {
                 return Err(preview_error("非全景模式由 CPU 路径处理"));
             }
-            if !matches!(metadata.product_schema.as_str(), "oq101" | "oqb101" | "oq102") {
+            if !matches!(
+                metadata.product_schema.as_str(),
+                "oq101" | "oqb101" | "assemble" | "oq102" | "wab530"
+            ) {
                 return Err(preview_error("不支持的产品 schema"));
             }
             let Some(calib) = metadata.calibration.as_ref() else {
@@ -1068,8 +1067,7 @@ kernel void psk_preview_fused_p010(
             };
             let resolved_paths = resolve_studio1211_resources(&resource_root)?;
 
-            let (master_mask, slave_mask) =
-                self.ensure_masks(&resource_root, &metadata.product_schema)?;
+            let (master_mask, slave_mask) = self.ensure_masks(&resource_root, metadata)?;
 
             let _pool = AutoreleasePool::new();
             let t_start = std::time::Instant::now();

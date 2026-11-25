@@ -22,10 +22,12 @@ use crate::quaternion::normalized_dji_compatible;
 /// 已知机型。字符串在这里解析一次，之后领域里不再出现机型名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProductModel {
-    /// 产品版本 10.1.0。
+    /// 产品版本 10.1.0（DJI Osmo 360，`oq101` / `oqb101`）。
     Oq101,
-    /// 产品版本 10.2.0。
+    /// 产品版本 10.2.0（DJI Osmo 360 II，`oq102`）。
     Oq102,
+    /// 产品版本 53.0.0（DJI Avata 360，`wab530`）。
+    Wab530,
 }
 
 /// 机型的稳定名称。
@@ -34,6 +36,7 @@ pub fn describe(model: ProductModel) -> &'static str {
     match model {
         ProductModel::Oq101 => "oq101",
         ProductModel::Oq102 => "oq102",
+        ProductModel::Wab530 => "wab530",
     }
 }
 
@@ -251,8 +254,9 @@ fn make_camera(
 /// 未知机型返回 [`ErrorCode::Unsupported`]。
 pub fn parse_product_model(schema: &str, product_name: &str) -> Result<ProductModel> {
     match schema {
-        "oq101" | "oqb101" => Ok(ProductModel::Oq101),
+        "oq101" | "oqb101" | "assemble" => Ok(ProductModel::Oq101),
         "oq102" => Ok(ProductModel::Oq102),
+        "wab530" => Ok(ProductModel::Wab530),
         _ => Err(Error::new(
             domain::CONTRACTS,
             ErrorCode::Unsupported,
@@ -301,10 +305,10 @@ pub fn resolve_profile(input: &RigInput, clip: ClipId) -> Result<ResolvedProfile
 
     let rig = CameraRig::new(vec![stream0, stream1], imu_to_rig)?;
 
-    // 机型差异到此为止：10.1.0 在原生渲染边界交换两路，10.2.0 不交换。
+    // 机型差异到此为止：10.1.0 与 53.0.0 在原生渲染边界交换两路，10.2.0 不交换。
     let projection_order = match model {
         ProductModel::Oq102 => vec![STREAM0, STREAM1],
-        ProductModel::Oq101 => vec![STREAM1, STREAM0],
+        ProductModel::Oq101 | ProductModel::Wab530 => vec![STREAM1, STREAM0],
     };
 
     let imu_sample_interval = match input.imu_sampling_rate {

@@ -260,6 +260,7 @@ dependencies = [
  "pano-platform",
  "pano-provider-apple-coreml",
  "pano-provider-apple-video",
+ "pano-provider-host",
  "pano-provider-metal",
  "pano-recipe-highprecision",
  "pano-recipe-studio1211",

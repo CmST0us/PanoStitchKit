@@ -9,6 +9,8 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod single_erp_export;
+
 use std::env;
 use std::io::{self, Write};
 use std::path::Path;
@@ -16,22 +18,25 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use pano_assembly::{
-    ClipTransportOptions, GopEyePlan, HighPrecisionAssets, K_HIGH_PRECISION_BLEND_STAGE,
-    K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, LensMode, Machine, MachineOptions,
-    Studio1211Assets, attach_high_precision_compensation, attach_oq101_compensation,
-    attach_oq101_geometry, build_high_precision_chain_graph, build_traditional_chain_graph,
-    has_full_eis_timing, high_precision_attachments_for_session,
-    high_precision_compensation_exchange, make_oq101_geometry_sources,
-    precompute_oq101_global_rotations, register_studio1211, register_traditional,
-    studio1211_eye_roles_swapped, traditional_attachments_with_reframe, transport_clip,
-    upload_oq101_clip_resources_with_lens_mode,
+    ClipTransportOptions, ColorLutStageBinding, GopEyePlan, HighPrecisionAssets, K_COLOR_LUT_STAGE,
+    K_HIGH_PRECISION_BLEND_STAGE, K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, LensMode,
+    LutPackEncodeBinding, Machine, MachineOptions, Studio1211Assets,
+    attach_high_precision_compensation, attach_oq101_compensation, attach_oq101_geometry,
+    build_high_precision_chain_graph, build_traditional_chain_graph, has_full_eis_timing,
+    high_precision_attachments_for_session, high_precision_compensation_exchange,
+    insert_color_lut_stage, make_oq101_geometry_sources, precompute_oq101_global_rotations,
+    register_color_lut, register_studio1211, register_traditional, studio1211_eye_roles_swapped,
+    traditional_attachments_with_reframe, transport_clip, upload_oq101_clip_resources_with_lens_mode,
 };
-use pano_camera_dji::read_video_metadata;
+use pano_camera_dji::{
+    ClipMetadata, ColorTransferPreset, CubeLut3D, FactoryLensCalibration, PanoramaCalibration,
+    read_video_metadata,
+};
 use pano_camera_dji::video_metadata::VideoMetadata;
 use pano_container_mp4::{
     HevcMuxer, MuxerConfig, PixelRange, StreamFormat, is_supported_audio_stream,
 };
-use pano_container_osv::{Demuxer, MediaKind};
+use pano_container_osv::{Demuxer, MediaKind, resolve_companion_media};
 use pano_contracts::{
     CameraDescriptor, CameraIntrinsics, CameraRig, CaptureDescriptor, ChannelOrder, ColorRange,
     ColorSpec, GlobalRotation3, ImageDescriptor, InteropKind, LensModel, Rect, ReframeCamera,
@@ -55,8 +60,8 @@ use pano_recipe_studio1211::oq101_configuration::{
 };
 use pano_recipe_studio1211::oq101_graph::{
     OQ101_AI_COMPOSE_STAGE, OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE,
-    OQ101_PANO_RECT_STAGE, Oq101DecodeOutput, Oq101EncodeInput, Oq101GraphOptions,
-    Oq101ReframeOptions, build_oq101_stage_graph,
+    OQ101_NV12_ENCODE_STAGE, OQ101_P010_ENCODE_STAGE, OQ101_PANO_RECT_STAGE, Oq101DecodeOutput,
+    Oq101EncodeInput, Oq101GraphOptions, Oq101ReframeOptions, build_oq101_stage_graph,
 };
 use pano_runtime::{ExecutionPlan, ExecutionPolicy};
 
@@ -115,6 +120,7 @@ struct Options {
     reframe_keyframes: String,
     no_gop_skip: bool,
     lens_mode: LensMode,
+    color_lut: String,
 }
 
 impl Default for Options {
@@ -169,7 +175,8 @@ impl Default for Options {
             reframe_projection: ReframeProjection::Perspective,
             reframe_keyframes: String::new(),
             no_gop_skip: false,
-            lens_mode: LensMode::Default,
+            lens_mode: LensMode::Auto,
+            color_lut: String::new(),
         }
     }
 }
@@ -178,8 +185,9 @@ fn print_usage() {
     println!(
         "用法：pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]\n\n\
         选项：\n  \
-        --resources DIR     已提取的算法资源根（遮罩、标定及可选模型）。必须提供。\n  \
-        --lens-mode MODE    镜头配件模式：default / lens-protector / underwater / above-water\n  \
+        --resources DIR     已提取的算法资源根（遮罩、标定及可选模型）。\n  \
+        --lens-mode MODE    镜头与拼接距离模式：auto / default / far / lens-protector /\n                      underwater / above-water / 0.7m / 0.9m / 1.1m / 1.25m / 1.4m / 1.6m\n  \
+        --color-lut SPEC    色彩恢复或 3D LUT：auto / none / dlog-m / dlog / hlg / <路径.cube>\n  \
         --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n  \
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
         --ai-flow           显式使用内部 AI 光流链（PISFlowAi）\n  \
@@ -228,7 +236,10 @@ fn print_usage() {
     );
 }
 
-fn parse_reframe_keyframes(spec: &str, projection: ReframeProjection) -> Result<ReframeTrack> {
+    pub(crate) fn parse_reframe_keyframes(
+        spec: &str,
+        projection: ReframeProjection,
+    ) -> Result<ReframeTrack> {
     let trimmed = spec.trim();
     let (interp, body) = if let Some(rest) = trimmed.strip_prefix("linear;") {
         (ReframeInterpolation::Linear, rest)
@@ -308,19 +319,16 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--resources" => options.resource_root = next()?,
             "--lens-mode" => {
                 let m = next()?;
-                options.lens_mode = match m.as_str() {
-                    "default" => LensMode::Default,
-                    "lens-protector" | "lens_protector" => LensMode::LensProtector,
-                    "underwater" | "under_water" => LensMode::Underwater,
-                    "above-water" | "above_water" => LensMode::AboveWater,
-                    _ => {
-                        return Err(Error::new(
-                            domain::RUNTIME,
-                            ErrorCode::InvalidArgument,
-                            "--lens-mode 仅支持 default / lens-protector / underwater / above-water",
-                        ));
-                    }
-                };
+                options.lens_mode = LensMode::parse_cli(&m).ok_or_else(|| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "--lens-mode 仅支持 auto / default / far / lens-protector / underwater / above-water / 0.7m..1.6m",
+                    )
+                })?;
+            }
+            "--color-lut" => {
+                options.color_lut = next()?;
             }
             "--rknn-model" => options.rknn_model = next()?,
             "--coreml-model" => options.coreml_model = next()?,
@@ -644,13 +652,6 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "必须提供输入与输出两个文件路径",
         ));
     }
-    if options.resource_root.is_empty() {
-        return Err(Error::new(
-            domain::RUNTIME,
-            ErrorCode::InvalidArgument,
-            "--resources 必须提供：算法资源根目录无默认搜索路径",
-        ));
-    }
     if options.viewport && positional[1] != "-" {
         return Err(Error::new(
             domain::RUNTIME,
@@ -678,7 +679,7 @@ fn facts_of(metadata: &VideoMetadata) -> Oq101MetadataFacts {
     }
 }
 
-fn semi_planar(width: usize, height: usize, bits: u8, color: ColorSpec) -> ImageDescriptor {
+pub(crate) fn semi_planar(width: usize, height: usize, bits: u8, color: ColorSpec) -> ImageDescriptor {
     ImageDescriptor {
         width: width as u32,
         height: height as u32,
@@ -731,12 +732,92 @@ fn device_of_stage(plan: &ExecutionPlan, stage: StageId) -> Result<BackendDevice
     ))
 }
 
+fn resolve_color_lut(spec: &str, metadata: Option<&VideoMetadata>) -> Result<Option<Arc<CubeLut3D>>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        let preset = ColorTransferPreset::from_color_mode(metadata.and_then(VideoMetadata::color_mode));
+        if preset == ColorTransferPreset::None {
+            return Ok(None);
+        }
+        return Ok(Some(Arc::new(CubeLut3D::from_preset(preset, 33)?)));
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "dlog-m" | "dlog_m" | "d-log-m" | "dlogm"
+    ) {
+        return Ok(Some(Arc::new(CubeLut3D::from_preset(
+            ColorTransferPreset::DLogMToRec709,
+            33,
+        )?)));
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "dlog" | "d-log") {
+        return Ok(Some(Arc::new(CubeLut3D::from_preset(
+            ColorTransferPreset::DLogToRec709,
+            33,
+        )?)));
+    }
+    if trimmed.eq_ignore_ascii_case("hlg") {
+        return Ok(Some(Arc::new(CubeLut3D::from_preset(
+            ColorTransferPreset::HlgToRec709,
+            33,
+        )?)));
+    }
+    let lut = CubeLut3D::load_file(Path::new(trimmed))?;
+    Ok(Some(Arc::new(lut)))
+}
+
+fn synthesize_lrf_self_metadata(width: u32, height: u32) -> VideoMetadata {
+    use pano_core::math::Quaternion;
+    let w16 = width.min(u32::from(u16::MAX)) as u16;
+    let h16 = height.min(u32::from(u16::MAX)) as u16;
+    let make_lens = |yaw: f64| FactoryLensCalibration {
+        fx: f64::from(width) * 0.305,
+        fy: f64::from(height) * 0.305,
+        cx: f64::from(width) * 0.5,
+        cy: f64::from(height) * 0.5,
+        xi: 0.0,
+        radial: [0.0; 10],
+        radial_count: 5,
+        tangential: [0.0; 2],
+        tangential_count: 2,
+        yaw,
+        pitch: 0.0,
+        roll: 0.0,
+        image_width: w16,
+        image_height: h16,
+        camera_extrinsic: Quaternion::new(0.0, 0.0, 0.0, 1.0),
+        camera_imu_extrinsic: Quaternion::new(0.0, 0.0, 0.0, 1.0),
+        calibration_temperature: 25,
+        ..FactoryLensCalibration::default()
+    };
+    VideoMetadata {
+        product_schema: "oq101".to_string(),
+        clip: ClipMetadata {
+            product_name: "Osmo 360".to_string(),
+            sensor_width: Some(width),
+            sensor_height: Some(height),
+            ..ClipMetadata::default()
+        },
+        calibration: Some(PanoramaCalibration {
+            master: make_lens(0.0),
+            slave: make_lens(180.0),
+            ..PanoramaCalibration::default()
+        }),
+        ..VideoMetadata::default()
+    }
+}
+
 fn run(options: &Options) -> Result<()> {
     macro_rules! report {
         ($($arg:tt)*) => { if options.viewport { eprintln!($($arg)*); } else { println!($($arg)*); } }
     }
     report!("打开输入文件：{}", options.input);
-    let mut demuxer = Demuxer::open(&options.input)?;
     let machine_options = MachineOptions {
         enable_gpu: !options.host_only,
         enable_hardware_codec: options.require_hardware_encoder,
@@ -744,9 +825,39 @@ fn run(options: &Options) -> Result<()> {
         apple_encoder_policy: options.apple_encoder_policy,
         ..Default::default()
     };
+
+    let companion = resolve_companion_media(Path::new(&options.input), None);
+    let Ok(mut demuxer) = Demuxer::open(&options.input) else {
+        let mut machine = Machine::probe(machine_options)?;
+        let opt_meta = read_video_metadata(&companion.metadata_path).ok();
+        let active_lut = resolve_color_lut(&options.color_lut, opt_meta.as_ref())?;
+        return single_erp_export::run_single_stream_export(
+            options,
+            &mut machine,
+            active_lut.as_deref(),
+        );
+    };
+
+    if options.resource_root.is_empty() {
+        return Err(Error::new(
+            domain::RUNTIME,
+            ErrorCode::InvalidArgument,
+            "双目鱼眼拼接需要提供 --resources <算法资源根目录>",
+        ));
+    }
+
+    let eye_w = demuxer.info().camera_streams[0].width;
+    let eye_h = demuxer.info().camera_streams[0].height;
+    let metadata_source_path = companion.metadata_path.clone();
+    let is_lrf_standalone = companion.is_lrf_standalone;
+
     // Metadata parsing is independent of driver probing. Keep EGL on the render thread.
-    let (metadata, mut machine) = std::thread::scope(|scope| -> Result<_> {
-        let metadata = scope.spawn(|| read_video_metadata(Path::new(&options.input)));
+    let (mut metadata, mut machine) = std::thread::scope(|scope| -> Result<_> {
+        let metadata = scope.spawn(move || match read_video_metadata(&metadata_source_path) {
+            Ok(m) => Ok(m),
+            Err(_) if is_lrf_standalone => Ok(synthesize_lrf_self_metadata(eye_w, eye_h)),
+            Err(e) => Err(e),
+        });
         let machine = Machine::probe(machine_options)?;
         let metadata = metadata.join().map_err(|_| {
             Error::new(
@@ -757,6 +868,22 @@ fn run(options: &Options) -> Result<()> {
         })??;
         Ok((metadata, machine))
     })?;
+
+    let target_slot = options.lens_mode.resolve_calibration_slot(&metadata);
+    let applied_slot = metadata.select_calibration_slot(target_slot);
+    let effective_mask_mode = options.lens_mode.effective_mask_mode(&metadata);
+    if let Some(slot) = applied_slot {
+        let color_label = metadata
+            .color_mode()
+            .map_or("Rec.709", |cm| cm.display_name());
+        report!(
+            "光学标定槽位：{}（遮罩模式：{}，色彩模式：{}）",
+            slot.as_str(),
+            effective_mask_mode.as_cli_str(),
+            color_label
+        );
+    }
+    let active_lut = resolve_color_lut(&options.color_lut, Some(&metadata))?;
 
     // 资源根规范化为绝对路径：高精度 CoreML 用相对路径加载 `.mlmodelc` 会失败
     // （per-session 工厂造不出实例）。传统资源内部虽会 canonicalize，模型目录不会。
@@ -864,6 +991,9 @@ fn run(options: &Options) -> Result<()> {
         gpu_compensation_statistics: !options.cpu_compensation_statistics && !options.host_only,
     };
     register_studio1211(&mut machine, &assets)?;
+    if let Some(lut) = &active_lut {
+        register_color_lut(&mut machine, Arc::clone(lut))?;
+    }
 
     let hp_assets = options.high_precision.then(|| HighPrecisionAssets {
         model_root: if options.coreml_model.is_empty() {
@@ -1048,6 +1178,7 @@ fn run(options: &Options) -> Result<()> {
     }
 
     let direct_p010_output = options.reframe
+        && active_lut.is_none()
         && cfg!(target_vendor = "apple")
         && !options.host_only
         && !options.viewport
@@ -1135,6 +1266,9 @@ fn run(options: &Options) -> Result<()> {
     } else {
         build_oq101_stage_graph(&configuration, &graph_options)?
     };
+    if active_lut.is_some() && !options.viewport {
+        insert_color_lut_stage(&mut graph, graph_options.require_acceleration)?;
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let resident_hp = if let Some(assets) = hp_assets.as_ref().filter(|_| {
@@ -1425,7 +1559,7 @@ fn run(options: &Options) -> Result<()> {
         pano_rect_device,
         &resource_root,
         &metadata.product_schema,
-        options.lens_mode,
+        effective_mask_mode,
         K_MASTER,
         K_SLAVE,
     )?;
@@ -1502,6 +1636,15 @@ fn run(options: &Options) -> Result<()> {
         {
             session.bind_stage(attachment.stage, attachment.binding.clone())?;
         }
+    }
+    if active_lut.is_some() && !options.viewport {
+        session.bind_stage(K_COLOR_LUT_STAGE, Arc::new(ColorLutStageBinding))?;
+        let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {
+            OQ101_P010_ENCODE_STAGE
+        } else {
+            OQ101_NV12_ENCODE_STAGE
+        };
+        session.bind_stage(pack_stage, Arc::new(LutPackEncodeBinding))?;
     }
 
     if traditional_flow {

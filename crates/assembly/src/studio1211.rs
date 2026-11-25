@@ -329,7 +329,7 @@ pub fn register_studio1211(machine: &mut Machine, assets: &Studio1211Assets) -> 
             if let Ok(metal) =
                 pano_recipe_studio1211::metal_compensation::MetalCompensation::create(false, true)
             {
-                pool.set_linear_bgra_image_limit(7680, 768);
+                pool.set_linear_bgra_image_limit(15360, 1536);
                 gpu_statistics = Some(metal.shared_statistics());
                 metal_compensation_handle = Some(metal.clone());
                 correction_into = Some(Arc::new(move |a, b, g, dst, strides| {

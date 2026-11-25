@@ -30,6 +30,7 @@ pano-recipe-studio1211 = { path = "../recipe-studio1211" }
 pano-recipe-highprecision = { path = "../recipe-highprecision" }
 pano-recipe-traditional = { path = "../recipe-traditional" }
 pano-assembly = { path = "../assembly" }
+pano-provider-host = { path = "../provider-host" }
 pano-provider-apple-video = { path = "../provider-apple-video" }
 pano-provider-apple-coreml = { path = "../provider-apple-coreml" }
 pano-provider-metal = { path = "../provider-metal" }

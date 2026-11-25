@@ -51,6 +51,15 @@ impl Demuxer {
         Err(unavailable_error())
     }
 
+    /// 打开多分段 OSV 章节文件序列。
+    ///
+    /// # Errors
+    ///
+    /// 本构建总是返回 [`ErrorCode::Unsupported`]。
+    pub fn open_segments(_paths: &[std::path::PathBuf]) -> Result<Self> {
+        Err(unavailable_error())
+    }
+
     /// 容器描述。
     #[must_use]
     pub fn info(&self) -> &DemuxInfo {

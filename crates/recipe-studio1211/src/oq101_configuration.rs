@@ -246,6 +246,16 @@ pub fn oq101_limits() -> Oq101Limits {
     }
 }
 
+/// 按目标输出全景尺寸返回自适应设备内存预算的几何限制（支持 `15360×7680` 16K 全景延时摄影）。
+#[must_use]
+pub fn oq101_limits_for_output(output_width: usize, output_height: usize) -> Oq101Limits {
+    let mut limits = oq101_limits();
+    if output_width > 7680 || output_height > 3840 {
+        limits.device_memory_budget_bytes = 3 * 1024 * 1024 * 1024;
+    }
+    limits
+}
+
 fn error(code: ErrorCode, message: &str) -> Error {
     Error::new(domain::CONTRACTS, code, message)
 }
@@ -276,21 +286,29 @@ pub fn validate_oq101_facts(
     input_width: usize,
     input_height: usize,
 ) -> Status {
-    // 兼容 oq101 / oqb101（早期 Osmo 360 固件）与 oq102（Osmo 360 II），允许空产品名，
-    // 同时继续拦截跨机型混配（例如 oq101 + "Osmo 360 II"）。
-    let oq101 = matches!(facts.product_schema.as_str(), "oq101" | "oqb101")
+    // 兼容 oq101 / oqb101 / assemble（Osmo 360）、oq102（Osmo 360 II）与 wab530（DJI Avata 360），
+    // 允许空产品名，同时继续拦截跨机型混配（例如 oq101 + "Osmo 360 II"）。
+    let oq101 = matches!(facts.product_schema.as_str(), "oq101" | "oqb101" | "assemble")
         && (facts.product_name.is_empty()
             || facts.product_name == "Osmo 360"
+            || facts.product_name == "DJI Osmo 360"
             || facts.product_name.eq_ignore_ascii_case("oq101")
-            || facts.product_name.eq_ignore_ascii_case("oqb101"));
+            || facts.product_name.eq_ignore_ascii_case("oqb101")
+            || facts.product_name.eq_ignore_ascii_case("assemble"));
     let oq102 = facts.product_schema == "oq102"
         && (facts.product_name.is_empty()
             || facts.product_name == "Osmo 360 II"
+            || facts.product_name == "DJI Osmo 360 II"
             || facts.product_name.eq_ignore_ascii_case("oq102"));
-    if !oq101 && !oq102 {
+    let wab530 = facts.product_schema == "wab530"
+        && (facts.product_name.is_empty()
+            || facts.product_name == "DJI Avata 360"
+            || facts.product_name == "Avata 360"
+            || facts.product_name.eq_ignore_ascii_case("wab530"));
+    if !oq101 && !oq102 && !wab530 {
         return Err(error(
             ErrorCode::Unsupported,
-            "这条链只接受 oq101 / oqb101 (Osmo 360) 或 oq102 (Osmo 360 II)",
+            "这条链只接受 oq101/oqb101/assemble (Osmo 360)、oq102 (Osmo 360 II) 或 wab530 (DJI Avata 360)",
         ));
     }
     if !facts.has_calibration {
@@ -633,6 +651,36 @@ mod tests {
             assert_eq!(res.configuration.output_width, expected_out);
             assert_eq!(res.configuration.seam_width, expected_seam);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_wab530_and_16k_timelapse_geometry() -> Result<()> {
+        let mut wab = base_facts();
+        wab.product_schema = "wab530".to_owned();
+        wab.product_name = "DJI Avata 360".to_owned();
+        assert!(validate_oq101_facts(&wab, 3840, 3840).is_ok());
+
+        let mut tl16k = base_facts();
+        tl16k.has_imu_frames = false;
+        tl16k.has_eis_timing = false;
+        tl16k.allow_static_fallback = true;
+        let req = Oq101Requirements {
+            input_width: 7680,
+            input_height: 7680,
+            stitch_mode: Oq101StitchMode::TraditionalFlow,
+            resource_root: "/tmp".to_owned(),
+            ..Oq101Requirements::default()
+        };
+        let res = resolve_oq101_configuration(&req, &tl16k)?;
+        assert_eq!(res.configuration.output_width, 15360);
+        assert_eq!(res.configuration.output_height, 7680);
+        assert_eq!(res.configuration.seam_width, 15360);
+        let lim = oq101_limits_for_output(
+            res.configuration.output_width,
+            res.configuration.output_height,
+        );
+        assert!(lim.device_memory_budget_bytes >= 3 * 1024 * 1024 * 1024);
         Ok(())
     }
 }

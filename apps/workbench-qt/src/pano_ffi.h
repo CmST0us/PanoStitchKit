@@ -88,6 +88,7 @@ typedef struct PanoExportRequestC {
     const char *reframe_keyframes;
     uint8_t no_gop_skip;
     const char *encoder_policy;
+    uint8_t dlog_lut;
 } PanoExportRequestC;
 
 typedef struct PanoExportStateC {
@@ -114,6 +115,7 @@ int32_t pano_wb_probe_clip(
     uint8_t *out_has_thumb);
 int32_t pano_wb_activate_source(PanoWorkbench *wb, const char *path, PanoMetadataC *out_meta);
 void pano_wb_clear_source(PanoWorkbench *wb);
+int32_t pano_wb_canonical_clip_path(const char *path, char *out_path, size_t out_cap);
 int32_t pano_wb_resolve_resources(const char *configured, char *out_path, size_t out_cap);
 void pano_wb_set_resource_root(PanoWorkbench *wb, const char *root);
 

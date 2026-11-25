@@ -126,7 +126,7 @@ impl Viewport {
                 let value = unsafe {
                     plane
                         .data
-                        .add(y * plane.row_stride + x * 8 + channel * 2)
+                        .wrapping_add(y * plane.row_stride + x * 8 + channel * 2)
                         .cast::<u16>()
                         .read_unaligned()
                 };

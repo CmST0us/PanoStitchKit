@@ -8,6 +8,7 @@
 
 pub mod apple_video_bridge;
 pub mod clip_transport;
+pub mod color_lut;
 pub mod high_precision;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod high_precision_gpu;
@@ -25,6 +26,10 @@ pub mod viewport;
 
 pub use apple_video_bridge::register_apple_metal_video;
 pub use clip_transport::{ClipTransportOptions, ClipTransportReport, GopEyePlan, transport_clip};
+pub use color_lut::{
+    ColorLutCompute, ColorLutStageBinding, K_COLOR_LUT_HOST_PROVIDER, K_COLOR_LUT_KERNEL,
+    K_COLOR_LUT_STAGE, LutPackEncodeBinding, insert_color_lut_stage, register_color_lut,
+};
 pub use high_precision::{
     HighPrecisionAssets, HighPrecisionAttachment, K_HIGH_PRECISION_BLEND_STAGE,
     K_HIGH_PRECISION_COMPENSATE_STAGE, K_HIGH_PRECISION_MODELS, K_HIGH_PRECISION_WARP_STAGE,
@@ -43,8 +48,9 @@ pub use studio1211::{
     studio1211_eye_roles_swapped,
 };
 pub use studio1211_bindings::{
-    LensMode, attach_oq101_compensation, upload_oq101_clip_resources,
-    upload_oq101_clip_resources_with_lens_mode, upload_oq101_frame_resources,
+    LensMode, attach_oq101_compensation, load_pano_rect_masks_for_schema_and_mode,
+    upload_oq101_clip_resources, upload_oq101_clip_resources_with_lens_mode,
+    upload_oq101_frame_resources,
 };
 pub use studio1211_geometry::{
     Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry, has_full_eis_timing,

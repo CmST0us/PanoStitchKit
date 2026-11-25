@@ -75,6 +75,8 @@ struct ClipEntry {
     QString id;
     QString name;
     QString path;
+    QString canonicalPath;
+    QString formatBadge;
     QString productName;
     QString dimensions;
     QString colorSpace;
@@ -113,6 +115,7 @@ struct RenderJob {
     uint32_t reframeProjection = 0; // 0=perspective, 1=equidistant, 2=stereographic
     QString reframeKeyframes;
     bool gopSkip = true;
+    bool dlogLut = false;
     QString encoderPolicy = QStringLiteral("speed");
 
     // 0=等待, 1=导出中, 2=已完成, 3=失败, 4=已取消

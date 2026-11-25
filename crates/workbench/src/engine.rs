@@ -18,9 +18,16 @@ use pano_assembly::viewport::{HEIGHT as STITCHED_H, WIDTH as STITCHED_W};
 use pano_assembly::{
     make_oq101_frame_attitudes, make_oq101_geometry_sources, studio1211_eye_roles_swapped,
 };
-use pano_camera_dji::{VideoMetadata, read_video_metadata};
-use pano_container_osv::{Camera, DemuxedPacket, Demuxer, TimeBase};
+use pano_camera_dji::{
+    ClipMetadata, ColorTransferPreset, CubeLut3D, FactoryLensCalibration, PanoramaCalibration,
+    VideoMetadata, read_video_metadata,
+};
+use pano_container_osv::{
+    Camera, DemuxedPacket, Demuxer, SingleVideoStreamReader, TimeBase, p010_to_rgba8_scaled,
+    resolve_companion_media,
+};
 use pano_contracts::GlobalRotation3;
+use pano_core::math::Quaternion;
 use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
 use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
 use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
@@ -31,7 +38,9 @@ use crate::export_task::{
     ExportTaskConfig, ExportTaskHandle, ProgressUpdate, pipeline_command,
     resolve_resource_directory, start_export_task,
 };
-use crate::extractor::{DecodedFramePair, DualEyeDecoder, VideoFrameExtractor, probe_color_info};
+use crate::extractor::{
+    DecodedFramePair, DualEyeDecoder, VideoFrameExtractor, probe_color_info_with_metadata,
+};
 use crate::imu_track::{
     ImuHeadingTrack, ImuKeyframePoint, ImuSmoothConfig, SmoothedImuTrack, TrackSourceKind,
     front_lens_angles_from_global, primary_imu_frames,
@@ -191,6 +200,7 @@ impl Default for ExportStateSnapshot {
 enum WorkerCommand {
     LoadSource {
         path: PathBuf,
+        preview_path: PathBuf,
         metadata: Box<VideoMetadata>,
         total_frames: u32,
         fps: f32,
@@ -591,91 +601,225 @@ impl WorkbenchEngine {
     }
 
     /// 内部探测实现：一次读取完成元信息、IMU 航向轨迹与缩略图提取。
+    ///
+    /// 同时兼容：
+    /// 1. 双目鱼眼 `.OSV`（含循环录影多分段 `_001/_002` 自动合并）；
+    /// 2. `.LRF` 伴生代理（自动关联同目录 `.OSV` 元数据与全分辨率导出；无 `.OSV` 时启用 `lrf_self`）；
+    /// 3. `16K` 超高清延时摄影（存在伴生 `.LRF` 时自动使用 `.LRF` 流畅预览）；
+    /// 4. 外部已拼接的 2:1 等距柱状全景 `.MP4` / `.MOV`（`sv3d` / `GSpherical` / `GPano` / 2:1 直通）。
     fn probe_clip_internal(
         path: &Path,
         thumb_w: u32,
         thumb_h: u32,
-    ) -> Result<(ClipProbeResult, VideoMetadata, Option<ImuHeadingTrack>), String> {
-        let path_str = path.to_string_lossy();
-        let demuxer = Demuxer::open(&path_str).map_err(|e| format!("无法打开容器：{e}"))?;
-        let dinfo = demuxer.info().clone();
-        let metadata = read_video_metadata(path).map_err(|e| format!("无法解析全景元数据：{e}"))?;
+    ) -> Result<(ClipProbeResult, VideoMetadata, Option<ImuHeadingTrack>, PathBuf), String> {
+        let initial_companion = resolve_companion_media(path, None);
+        let export_path_str = initial_companion.export_path.to_string_lossy();
 
-        let stream_fps = {
-            let r = dinfo.camera_streams[0].average_frame_rate;
-            if r.valid() {
-                r.numerator as f32 / r.denominator as f32
-            } else {
-                let r2 = dinfo.camera_streams[0].r_frame_rate;
-                if r2.valid() {
-                    r2.numerator as f32 / r2.denominator as f32
+        if let Ok(demuxer) = Demuxer::open(&export_path_str) {
+            let dinfo = demuxer.info().clone();
+            let eye_w = dinfo.camera_streams[0].width;
+            let eye_h = dinfo.camera_streams[0].height;
+            let companion = resolve_companion_media(path, Some(eye_w));
+
+            let mut metadata = match read_video_metadata(&companion.metadata_path) {
+                Ok(m) => m,
+                Err(_) if companion.is_lrf_standalone => synthesize_lrf_self_metadata(eye_w, eye_h),
+                Err(e) => return Err(format!("无法解析全景元数据：{e}")),
+            };
+            let _ = metadata.select_calibration_slot(metadata.recommended_calibration_slot());
+
+            let stream_fps = {
+                let r = dinfo.camera_streams[0].average_frame_rate;
+                if r.valid() {
+                    r.numerator as f32 / r.denominator as f32
                 } else {
-                    metadata.clip.sensor_frame_rate.unwrap_or(29.97)
+                    let r2 = dinfo.camera_streams[0].r_frame_rate;
+                    if r2.valid() {
+                        r2.numerator as f32 / r2.denominator as f32
+                    } else {
+                        metadata.clip.sensor_frame_rate.unwrap_or(29.97)
+                    }
+                }
+            };
+            let fps = metadata
+                .clip
+                .sensor_frame_rate
+                .unwrap_or(stream_fps)
+                .clamp(1.0, 240.0);
+
+            let primary_imu = primary_imu_frames(&metadata);
+            let primary_imu_len = primary_imu.len();
+
+            let duration_secs = dinfo
+                .duration_microseconds
+                .filter(|&us| us > 0)
+                .map(|us| us as f64 / 1_000_000.0)
+                .unwrap_or_else(|| {
+                    let samples = primary_imu_len.max(1);
+                    samples as f64 / f64::from(stream_fps.clamp(1.0, 240.0))
+                });
+
+            let est_video_frames =
+                (duration_secs * f64::from(stream_fps.clamp(1.0, 240.0))).round() as u32;
+            let total_frames = if primary_imu_len >= 2 {
+                (primary_imu_len as u32).max(1)
+            } else {
+                est_video_frames.max(1)
+            };
+
+            let (color_space, bit_depth) =
+                probe_color_info_with_metadata(&companion.export_path, Some(&metadata));
+            let dimensions = format!("{eye_w}×{eye_h}");
+            let product_name = if !metadata.clip.product_name.is_empty() {
+                metadata.clip.product_name.clone()
+            } else if metadata.product_schema == "wab530" {
+                "DJI Avata 360".to_string()
+            } else if metadata.product_schema == "oq102" {
+                "DJI Osmo 360 II".to_string()
+            } else {
+                "DJI Osmo 360".to_string()
+            };
+
+            let imu_curve = extract_imu_motion_curve(&metadata);
+            let imu_track = ImuHeadingTrack::extract(&metadata, total_frames, fps);
+            let has_imu_track = imu_track.is_some();
+            let (default_yaw_deg, default_pitch_deg) = compute_front_lens_default_view(&metadata);
+
+            let effective_preview_path = if companion.preview_path != companion.export_path
+                && (Demuxer::open(&companion.preview_path.to_string_lossy()).is_ok()
+                    || SingleVideoStreamReader::open(&companion.preview_path.to_string_lossy())
+                        .is_ok())
+            {
+                companion.preview_path.clone()
+            } else {
+                companion.export_path.clone()
+            };
+
+            let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
+            let mut thumb_rgba = Vec::new();
+            let (mut tw, mut th) = (0u32, 0u32);
+            if thumb_w > 0 && thumb_h > 0 {
+                if let Ok(Some(pair)) = VideoFrameExtractor::extract_sample_frame_with_swap(
+                    &effective_preview_path,
+                    0,
+                    swap_eyes,
+                ) {
+                    let mut pe = PreviewEngine::new(thumb_w, thumb_h);
+                    pe.set_decoded_frame(Some(pair));
+                    (tw, th) = pe.render_preview_rgba_into(
+                        Some(&metadata),
+                        0.0,
+                        PreviewMode::Equirectangular,
+                        0,
+                        PreviewRenderOptions::default(),
+                        &mut thumb_rgba,
+                    );
+                } else if let Ok(mut single) =
+                    SingleVideoStreamReader::open(&effective_preview_path.to_string_lossy())
+                    && let Ok(Some(frame)) = single.read_next_video_frame()
+                {
+                    p010_to_rgba8_scaled(
+                        &frame.p010,
+                        frame.color,
+                        thumb_w,
+                        thumb_h,
+                        &mut thumb_rgba,
+                    );
+                    tw = thumb_w;
+                    th = thumb_h;
+                }
+                let transfer = ColorTransferPreset::from_color_mode(metadata.color_mode());
+                if transfer != ColorTransferPreset::None
+                    && !thumb_rgba.is_empty()
+                    && let Ok(lut) = CubeLut3D::from_preset(transfer, 17)
+                {
+                    lut.apply_rgba8_in_place(&mut thumb_rgba);
                 }
             }
+
+            let probe = ClipProbeResult {
+                product_name,
+                dimensions,
+                color_space,
+                bit_depth,
+                total_frames,
+                fps,
+                duration_secs,
+                imu_samples: primary_imu_len as u32,
+                has_calibration: metadata.calibration.is_some(),
+                has_imu_track,
+                default_yaw_deg,
+                default_pitch_deg,
+                imu_curve,
+                thumb_width: tw,
+                thumb_height: th,
+                thumb_rgba,
+            };
+            return Ok((probe, metadata, imu_track, effective_preview_path));
+        }
+
+        // 回退路径：单轨 2:1 等距柱状全景 `.MP4`/`.MOV`（含 `sv3d`/`GSpherical`/`GPano`）或单轨 `.LRF` 独立代理。
+        let path_str = path.to_string_lossy();
+        let mut single = SingleVideoStreamReader::open(&path_str)
+            .map_err(|e| format!("无法作为双目 OSV 或 2:1 全景视频打开：{e}"))?;
+        let sinfo = single.info().clone();
+        if !sinfo.is_equirectangular_2_to_1
+            && sinfo.spherical.is_none()
+            && !initial_companion.is_lrf_standalone
+        {
+            return Err(format!(
+                "单轨视频 {}×{} 既不是 2:1 等距柱状全景，也不含球面投影元数据 (sv3d/GPano)",
+                sinfo.width, sinfo.height
+            ));
+        }
+
+        let mut metadata =
+            read_video_metadata(&initial_companion.metadata_path).unwrap_or_default();
+        metadata.product_schema = "erp_single".to_string();
+
+        let stream_fps = if sinfo.average_frame_rate.valid() {
+            sinfo.average_frame_rate.numerator as f32 / sinfo.average_frame_rate.denominator as f32
+        } else if sinfo.r_frame_rate.valid() {
+            sinfo.r_frame_rate.numerator as f32 / sinfo.r_frame_rate.denominator as f32
+        } else {
+            metadata.clip.sensor_frame_rate.unwrap_or(29.97)
         };
-        let fps = metadata
-            .clip
-            .sensor_frame_rate
-            .unwrap_or(stream_fps)
-            .clamp(1.0, 240.0);
-
-        let primary_imu = primary_imu_frames(&metadata);
-        let primary_imu_len = primary_imu.len();
-
-        let duration_secs = dinfo
+        let fps = stream_fps.clamp(1.0, 240.0);
+        let duration_secs = sinfo
             .duration_microseconds
             .filter(|&us| us > 0)
-            .map(|us| us as f64 / 1_000_000.0)
-            .unwrap_or_else(|| {
-                let samples = primary_imu_len.max(1);
-                samples as f64 / f64::from(stream_fps.clamp(1.0, 240.0))
-            });
+            .map_or(1.0 / f64::from(fps), |us| us as f64 / 1_000_000.0);
+        let primary_imu_len = primary_imu_frames(&metadata).len();
+        let total_frames = ((duration_secs * f64::from(fps)).round() as u32).max(1);
 
-        // 视频总帧数优先对齐主轨 IMU 帧数（双 djmd 轨去重后与解码帧对 1:1），
-        // 避免音频尾长或双轨拼接拉大 total_frames 造成时间轴与姿态帧号错位。
-        let est_video_frames =
-            (duration_secs * f64::from(stream_fps.clamp(1.0, 240.0))).round() as u32;
-        let total_frames = if primary_imu_len >= 2 {
-            (primary_imu_len as u32).max(1)
-        } else {
-            est_video_frames.max(1)
-        };
-
-        let (color_space, bit_depth) = probe_color_info(path);
-        let dimensions = format!(
-            "{}×{}",
-            dinfo.camera_streams[0].width, dinfo.camera_streams[0].height
-        );
-        let product_name = if metadata.clip.product_name.is_empty() {
-            "DJI Osmo 360".to_string()
-        } else {
+        let (color_space, bit_depth) = probe_color_info_with_metadata(path, Some(&metadata));
+        let dimensions = format!("{}×{}", sinfo.width, sinfo.height);
+        let product_name = if !metadata.clip.product_name.is_empty() {
             metadata.clip.product_name.clone()
+        } else if initial_companion.is_lrf_standalone {
+            "DJI 独立预览代理 (LRF)".to_string()
+        } else {
+            "360° 全景视频 (ERP)".to_string()
         };
 
         let imu_curve = extract_imu_motion_curve(&metadata);
         let imu_track = ImuHeadingTrack::extract(&metadata, total_frames, fps);
         let has_imu_track = imu_track.is_some();
-        let (default_yaw_deg, default_pitch_deg) = compute_front_lens_default_view(&metadata);
 
-        // 解码第 0 帧渲染真实 2:1 缩略图（适配 oq102 双目角色交换）
-        let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
         let mut thumb_rgba = Vec::new();
         let (mut tw, mut th) = (0u32, 0u32);
         if thumb_w > 0 && thumb_h > 0 {
-            if let Ok(Some(pair)) =
-                VideoFrameExtractor::extract_sample_frame_with_swap(path, 0, swap_eyes)
-            {
-                let mut pe = PreviewEngine::new(thumb_w, thumb_h);
-                pe.set_decoded_frame(Some(pair));
-                (tw, th) = pe.render_preview_rgba_into(
-                    Some(&metadata),
-                    0.0,
-                    PreviewMode::Equirectangular,
-                    0,
-                    PreviewRenderOptions::default(),
-                    &mut thumb_rgba,
-                );
+            single.retain_video_only();
+            if let Ok(Some(frame)) = single.read_next_video_frame() {
+                p010_to_rgba8_scaled(&frame.p010, frame.color, thumb_w, thumb_h, &mut thumb_rgba);
+                let transfer = ColorTransferPreset::from_color_mode(metadata.color_mode());
+                if transfer != ColorTransferPreset::None
+                    && let Ok(lut) = CubeLut3D::from_preset(transfer, 17)
+                {
+                    lut.apply_rgba8_in_place(&mut thumb_rgba);
+                }
+                tw = thumb_w;
+                th = thumb_h;
             }
         }
 
@@ -688,26 +832,26 @@ impl WorkbenchEngine {
             fps,
             duration_secs,
             imu_samples: primary_imu_len as u32,
-            has_calibration: metadata.calibration.is_some(),
+            has_calibration: false,
             has_imu_track,
-            default_yaw_deg,
-            default_pitch_deg,
+            default_yaw_deg: 0.0,
+            default_pitch_deg: 0.0,
             imu_curve,
             thumb_width: tw,
             thumb_height: th,
             thumb_rgba,
         };
-        Ok((probe, metadata, imu_track))
+        Ok((probe, metadata, imu_track, path.to_path_buf()))
     }
 
-    /// 探测任意 OSV/MP4 素材的真实元数据、IMU 曲线与首帧 2:1 缩略图。
+    /// 探测任意 OSV/LRF/MP4/MOV 素材的真实元数据、IMU 曲线与首帧 2:1 缩略图。
     pub fn probe_clip(path: &Path, thumb_w: u32, thumb_h: u32) -> Result<ClipProbeResult, String> {
-        Self::probe_clip_internal(path, thumb_w, thumb_h).map(|(probe, _, _)| probe)
+        Self::probe_clip_internal(path, thumb_w, thumb_h).map(|(probe, _, _, _)| probe)
     }
 
     /// 激活指定素材进入实时解码与预览管线。
     pub fn activate_source(&self, path: &Path) -> Result<ClipProbeResult, String> {
-        let (probe, metadata, imu_track) = Self::probe_clip_internal(path, 0, 0)?;
+        let (probe, metadata, imu_track, preview_path) = Self::probe_clip_internal(path, 0, 0)?;
         let shared_meta = Arc::new(metadata.clone());
         self.imu_track
             .lock()
@@ -721,13 +865,14 @@ impl WorkbenchEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_active(
-                Some(path.to_path_buf()),
+                Some(preview_path.clone()),
                 Some(shared_meta),
                 probe.total_frames,
                 probe.fps,
             );
         let _ = self.sender.send(WorkerCommand::LoadSource {
             path: path.to_path_buf(),
+            preview_path,
             metadata: Box::new(metadata),
             total_frames: probe.total_frames,
             fps: probe.fps,
@@ -1733,6 +1878,183 @@ fn compute_histogram(rgba: &[u8]) -> HistogramSnapshot {
     out
 }
 
+/// 为无内嵌 `djmd` 元数据的独立双目 `.LRF`（`lrf_self` 模式）合成标准 190° 等距鱼眼标定。
+fn synthesize_lrf_self_metadata(width: u32, height: u32) -> VideoMetadata {
+    let w16 = width.min(u32::from(u16::MAX)) as u16;
+    let h16 = height.min(u32::from(u16::MAX)) as u16;
+    let make_lens = |yaw: f64| FactoryLensCalibration {
+        fx: f64::from(width) * 0.305,
+        fy: f64::from(height) * 0.305,
+        cx: f64::from(width) * 0.5,
+        cy: f64::from(height) * 0.5,
+        xi: 0.0,
+        radial: [0.0; 10],
+        radial_count: 5,
+        tangential: [0.0; 2],
+        tangential_count: 2,
+        yaw,
+        pitch: 0.0,
+        roll: 0.0,
+        image_width: w16,
+        image_height: h16,
+        camera_extrinsic: Quaternion::new(0.0, 0.0, 0.0, 1.0),
+        camera_imu_extrinsic: Quaternion::new(0.0, 0.0, 0.0, 1.0),
+        calibration_temperature: 25,
+        ..FactoryLensCalibration::default()
+    };
+    VideoMetadata {
+        product_schema: "oq101".to_string(),
+        clip: ClipMetadata {
+            product_name: "DJI 预览代理 (LRF)".to_string(),
+            sensor_width: Some(width),
+            sensor_height: Some(height),
+            ..ClipMetadata::default()
+        },
+        calibration: Some(PanoramaCalibration {
+            master: make_lens(0.0),
+            slave: make_lens(180.0),
+            ..PanoramaCalibration::default()
+        }),
+        ..VideoMetadata::default()
+    }
+}
+
+/// 单轨 2:1 等距柱状全景 `.MP4`/`.MOV` 与单轨 `.LRF` 的流式解码与随机跳转会话。
+struct SingleErpSession {
+    path: PathBuf,
+    reader: Option<SingleVideoStreamReader>,
+    time_base: TimeBase,
+    stream_fps_f64: f64,
+    first_pts_secs: Option<f64>,
+}
+
+impl SingleErpSession {
+    fn new(path: PathBuf) -> Self {
+        let mut s = Self {
+            path,
+            reader: None,
+            time_base: TimeBase {
+                numerator: 1,
+                denominator: 30_000,
+            },
+            stream_fps_f64: 30_000.0 / 1001.0,
+            first_pts_secs: None,
+        };
+        s.reset();
+        s
+    }
+
+    fn reset(&mut self) {
+        self.reader = None;
+        let Ok(mut reader) = SingleVideoStreamReader::open(&self.path.to_string_lossy()) else {
+            return;
+        };
+        reader.retain_video_only();
+        let info = reader.info();
+        self.time_base = info.time_base;
+        self.stream_fps_f64 = if info.average_frame_rate.valid() {
+            f64::from(info.average_frame_rate.numerator)
+                / f64::from(info.average_frame_rate.denominator)
+        } else if info.r_frame_rate.valid() {
+            f64::from(info.r_frame_rate.numerator) / f64::from(info.r_frame_rate.denominator)
+        } else {
+            30_000.0 / 1001.0
+        }
+        .clamp(1.0, 240.0);
+        self.reader = Some(reader);
+    }
+
+    fn stamp_index(&mut self, pts_s: f64) -> usize {
+        let base_s = *self.first_pts_secs.get_or_insert(pts_s);
+        let idx = ((pts_s - base_s).max(0.0) * self.stream_fps_f64).round() as usize;
+        if let Some(r) = self.reader.as_mut() {
+            r.set_decoded_count(idx + 1);
+        }
+        idx
+    }
+
+    fn next_rgba(&mut self, dst_w: u32, dst_h: u32, out_rgba: &mut Vec<u8>) -> Option<usize> {
+        let reader = self.reader.as_mut()?;
+        match reader.read_next_video_frame() {
+            Ok(Some(frame)) => {
+                let idx = self.stamp_index(frame.presentation_time.approximate_seconds());
+                p010_to_rgba8_scaled(&frame.p010, frame.color, dst_w, dst_h, out_rgba);
+                Some(idx)
+            }
+            _ => {
+                if reader.seek_before_pts(0).is_ok() {
+                    reader.set_decoded_count(0);
+                } else {
+                    self.reset();
+                }
+                None
+            }
+        }
+    }
+
+    fn seek_to_interruptible(
+        &mut self,
+        target: usize,
+        dst_w: u32,
+        dst_h: u32,
+        out_rgba: &mut Vec<u8>,
+        is_interrupted: impl Fn() -> bool,
+    ) -> Option<usize> {
+        if self.reader.is_none() {
+            self.reset();
+        }
+        if self.first_pts_secs.is_none() && target == 0 {
+            return self.next_rgba(dst_w, dst_h, out_rgba);
+        }
+        if self.first_pts_secs.is_none() {
+            let _ = self.next_rgba(dst_w, dst_h, out_rgba);
+        }
+        let current = self.reader.as_ref().map_or(0, SingleVideoStreamReader::decoded_count);
+        let base_s = self.first_pts_secs.unwrap_or(0.0);
+
+        if !(target >= current && target <= current.saturating_add(10)) {
+            let num = f64::from(self.time_base.numerator.max(1));
+            let den = f64::from(self.time_base.denominator.max(1));
+            let target_secs = if target == 0 {
+                0.0
+            } else {
+                (base_s + (target as f64 + 0.1) / self.stream_fps_f64).max(0.0)
+            };
+            let ticks = if target == 0 {
+                0
+            } else {
+                ((target_secs * den) / num).floor() as i64
+            };
+            if let Some(r) = self.reader.as_mut() {
+                if r.seek_before_pts(ticks).is_err() {
+                    self.reset();
+                } else {
+                    r.set_decoded_count(0);
+                }
+            }
+        }
+
+        let mut last_frame = None;
+        loop {
+            let Some(r) = self.reader.as_mut() else {
+                break;
+            };
+            let Ok(Some(frame)) = r.read_next_video_frame() else {
+                break;
+            };
+            let idx = self.stamp_index(frame.presentation_time.approximate_seconds());
+            let reached = idx >= target;
+            last_frame = Some((idx, frame));
+            if reached || is_interrupted() {
+                break;
+            }
+        }
+        let (idx, frame) = last_frame?;
+        p010_to_rgba8_scaled(&frame.p010, frame.color, dst_w, dst_h, out_rgba);
+        Some(idx)
+    }
+}
+
 pub(crate) struct DecodeSession {
     path: PathBuf,
     swap_eyes: bool,
@@ -2084,9 +2406,11 @@ fn run_worker_loop(
 ) {
     let mut preview = PreviewEngine::new(PREVIEW_WIDTH, PREVIEW_HEIGHT);
     let mut session: Option<DecodeSession> = None;
+    let mut erp_session: Option<SingleErpSession> = None;
     let mut stitched_stream: Option<StitchedViewportStream> = None;
     let mut stitched_target: Option<u32> = None;
     let mut current_path: Option<PathBuf> = None;
+    let mut current_preview_path: Option<PathBuf> = None;
     let mut metadata: Option<VideoMetadata> = None;
     let mut resource_root = String::new();
     let mut opts = StitchOptions::default();
@@ -2156,9 +2480,11 @@ fn run_worker_loop(
                     is_playing = false;
                     prefetched_meta = None;
                     session = None;
+                    erp_session = None;
                     stitched_stream = None;
                     stitched_target = None;
                     current_path = None;
+                    current_preview_path = None;
                     metadata = None;
                     preview.set_decoded_frame(None);
                     current_frame = 0;
@@ -2210,12 +2536,15 @@ fn run_worker_loop(
                 }
                 WorkerCommand::LoadSource {
                     path,
+                    preview_path,
                     metadata: meta,
                     total_frames: tf,
                     fps,
                 } => {
                     is_playing = false;
                     prefetched_meta = None;
+                    session = None;
+                    erp_session = None;
                     stitched_stream = None;
                     stitched_target = None;
                     total_frames = tf.max(1);
@@ -2224,6 +2553,9 @@ fn run_worker_loop(
                     current_frame = 0;
                     current_video_frame = 0;
                     current_path = Some(path.clone());
+                    current_preview_path = Some(preview_path.clone());
+                    let is_single_erp = meta.product_schema == "erp_single"
+                        || Demuxer::open(&preview_path.to_string_lossy()).is_err();
                     metadata = Some(*meta);
                     last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     {
@@ -2237,7 +2569,33 @@ fn run_worker_loop(
                     }
                     notify.fire();
 
-                    if opts.inspect_mode == 4 {
+                    if is_single_erp {
+                        let mut erp = SingleErpSession::new(preview_path);
+                        let _ = erp.seek_to_interruptible(
+                            0,
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            &mut rgba_work,
+                            || false,
+                        );
+                        erp_session = Some(erp);
+                        publish_frame(
+                            epoch,
+                            &frame_slot,
+                            &frame_gen,
+                            &frame_published_ns,
+                            &histogram,
+                            &state,
+                            notify,
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            FrameSourceKind::Equirectangular,
+                            &mut rgba_work,
+                            0,
+                            0,
+                            false,
+                        );
+                    } else if opts.inspect_mode == 4 {
                         match StitchedViewportStream::open(&path, &resource_root, opts) {
                             Ok(stream) => {
                                 stitched_stream = Some(stream);
@@ -2254,7 +2612,7 @@ fn run_worker_loop(
                         let swap_eyes = metadata
                             .as_ref()
                             .is_some_and(|m| studio1211_eye_roles_swapped(&m.product_schema));
-                        let mut sess = DecodeSession::new(path, swap_eyes);
+                        let mut sess = DecodeSession::new(preview_path, swap_eyes);
                         let first = sess.seek_to(0);
                         preview.set_decoded_frame(first);
                         session = Some(sess);
@@ -2300,7 +2658,44 @@ fn run_worker_loop(
                     current_frame = target.min(total_frames.saturating_sub(1));
                     next_frame_at = Instant::now() + frame_period;
 
-                    if opts.inspect_mode == 4 {
+                    if let Some(erp) = erp_session.as_mut() {
+                        let my_seek_gen = seek_gen.load(Ordering::Acquire);
+                        let mut video_frame = current_frame;
+                        if let Some(idx) = erp.seek_to_interruptible(
+                            current_frame as usize,
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            &mut rgba_work,
+                            || seek_gen.load(Ordering::Relaxed) != my_seek_gen,
+                        ) {
+                            video_frame = (idx as u32).min(total_frames.saturating_sub(1));
+                        }
+                        current_video_frame = video_frame;
+                        let was_interrupted = seek_gen.load(Ordering::Relaxed) != my_seek_gen;
+                        let playhead_idx = if was_interrupted {
+                            current_frame
+                        } else {
+                            video_frame
+                        };
+                        publish_frame(
+                            epoch,
+                            &frame_slot,
+                            &frame_gen,
+                            &frame_published_ns,
+                            &histogram,
+                            &state,
+                            notify,
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            FrameSourceKind::Equirectangular,
+                            &mut rgba_work,
+                            video_frame,
+                            playhead_idx,
+                            false,
+                        );
+                        last_tick = Instant::now();
+                        next_frame_at = last_tick + frame_period;
+                    } else if opts.inspect_mode == 4 {
                         state.lock().unwrap_or_else(|e| e.into_inner()).is_loading = true;
                         notify.fire();
                         if let Some(path) = &current_path {
@@ -2379,7 +2774,44 @@ fn run_worker_loop(
                     }
                     prefetched_meta = None;
                     last_error.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    if opts.inspect_mode == 4 {
+                    if let Some(erp) = erp_session.as_mut() {
+                        let my_seek_gen = seek_gen.load(Ordering::Acquire);
+                        let mut video_frame = current_frame;
+                        if let Some(idx) = erp.seek_to_interruptible(
+                            current_frame as usize,
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            &mut rgba_work,
+                            || seek_gen.load(Ordering::Relaxed) != my_seek_gen,
+                        ) {
+                            video_frame = (idx as u32).min(total_frames.saturating_sub(1));
+                        }
+                        current_video_frame = video_frame;
+                        let was_interrupted = seek_gen.load(Ordering::Relaxed) != my_seek_gen;
+                        let playhead_idx = if was_interrupted {
+                            current_frame
+                        } else {
+                            video_frame
+                        };
+                        publish_frame(
+                            epoch,
+                            &frame_slot,
+                            &frame_gen,
+                            &frame_published_ns,
+                            &histogram,
+                            &state,
+                            notify,
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            FrameSourceKind::Equirectangular,
+                            &mut rgba_work,
+                            video_frame,
+                            playhead_idx,
+                            false,
+                        );
+                        last_tick = Instant::now();
+                        next_frame_at = last_tick + frame_period;
+                    } else if opts.inspect_mode == 4 {
                         stitched_stream = None;
                         state.lock().unwrap_or_else(|e| e.into_inner()).is_loading = true;
                         notify.fire();
@@ -2401,7 +2833,9 @@ fn run_worker_loop(
                         stitched_stream = None;
                         stitched_target = None;
                         if session.is_none() {
-                            if let Some(path) = &current_path {
+                            if let Some(path) =
+                                current_preview_path.as_ref().or(current_path.as_ref())
+                            {
                                 let swap_eyes = metadata.as_ref().is_some_and(|m| {
                                     studio1211_eye_roles_swapped(&m.product_schema)
                                 });
@@ -2523,7 +2957,20 @@ fn run_worker_loop(
         // 再在精确节拍 `next_frame_at`（亚毫秒级精度）上屏发布，彻底消除 18~30ms 渲染耗时抖动跨 VSync 边界引发的 50ms/16ms 抽顿。
         if is_playing && current_path.is_some() {
             if prefetched_meta.is_none() {
-                if let Some(sess) = session.as_mut() {
+                if let Some(erp) = erp_session.as_mut() {
+                    let next_idx = erp
+                        .next_rgba(PREVIEW_WIDTH, PREVIEW_HEIGHT, &mut rgba_prefetch)
+                        .or_else(|| erp.next_rgba(PREVIEW_WIDTH, PREVIEW_HEIGHT, &mut rgba_prefetch));
+                    if let Some(idx) = next_idx {
+                        let clamped = (idx as u32).min(total_frames.saturating_sub(1));
+                        prefetched_meta = Some((
+                            PREVIEW_WIDTH,
+                            PREVIEW_HEIGHT,
+                            FrameSourceKind::Equirectangular,
+                            clamped,
+                        ));
+                    }
+                } else if let Some(sess) = session.as_mut() {
                     let pair = sess.next_frame_pair().or_else(|| sess.next_frame_pair());
                     if let Some(pair) = pair {
                         let idx = (pair.frame_index as u32).min(total_frames.saturating_sub(1));

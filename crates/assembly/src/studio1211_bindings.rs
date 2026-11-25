@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use pano_camera_dji::{CalibrationSlot, VideoMetadata};
 use pano_contracts::{
     ChannelOrder, ColorSpec, ColumnCompensationView, ComputeProviding, ImageDescriptor,
     ImageSurface, Rect, SampleType, TransferFunction,
@@ -27,29 +28,124 @@ use pano_recipe_studio1211::{
 };
 use pano_sys_ffmpeg as ff;
 
-/// 镜头配件遮罩模式（对齐 DJI Studio 1.2.11 配件选项）。
+/// 镜头配件与拼接距离模式（对齐 DJI Studio 1.2.30 全部 12 套光学标定槽位与配件遮罩）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LensMode {
-    /// 裸机默认遮罩。
+    /// 按素材 `StreamMeta.extri_lens_mode` 与水下检测自动选择光学标定与对应配件遮罩。
+    Auto,
+    /// 裸机默认（`NativeRefine` + `masks/default`）。
     #[default]
     Default,
-    /// 透明镜头保护镜（`masks/lens_protector`）。
+    /// 裸机远景（`NativeRefineFar` + 裸机遮罩）。
+    Far,
+    /// 透明镜头保护镜（`LensGuards` + `masks/lens_protector`）。
     LensProtector,
-    /// 隐形潜水壳水下模式（`masks/under_water`）。
+    /// 隐形潜水壳水下模式（`WaterProofUnderWater` + `masks/under_water`）。
     Underwater,
-    /// 隐形潜水壳水上模式（`masks/above_water`）。
+    /// 隐形潜水壳水上模式（`WaterProofAboveWater` + `masks/above_water`）。
     AboveWater,
+    /// 0.7 米拼接距离标定（`Distance0_7m` + 裸机遮罩）。
+    Distance0_7m,
+    /// 0.9 米拼接距离标定（`Distance0_9m` + 裸机遮罩）。
+    Distance0_9m,
+    /// 1.1 米拼接距离标定（`Distance1_1m` + 裸机遮罩）。
+    Distance1_1m,
+    /// 1.25 米拼接距离标定（`Distance1_25m` + 裸机遮罩）。
+    Distance1_25m,
+    /// 1.4 米拼接距离标定（`Distance1_4m` + 裸机遮罩）。
+    Distance1_4m,
+    /// 1.6 米拼接距离标定（`Distance1_6m` + 裸机遮罩）。
+    Distance1_6m,
 }
 
 impl LensMode {
+    /// 从 CLI 参数字符串解析镜头/距离模式。
+    #[must_use]
+    pub fn parse_cli(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "default" | "native" | "native-refine" => Some(Self::Default),
+            "far" | "native-refine-far" => Some(Self::Far),
+            "lens-protector" | "lens_protector" | "lens-guards" | "lens_guards" => {
+                Some(Self::LensProtector)
+            }
+            "underwater" | "under_water" | "waterproof-underwater" => Some(Self::Underwater),
+            "above-water" | "above_water" | "waterproof-above-water" => Some(Self::AboveWater),
+            "0.7m" | "0.7" | "distance-0.7m" => Some(Self::Distance0_7m),
+            "0.9m" | "0.9" | "distance-0.9m" => Some(Self::Distance0_9m),
+            "1.1m" | "1.1" | "distance-1.1m" => Some(Self::Distance1_1m),
+            "1.25m" | "1.25" | "distance-1.25m" => Some(Self::Distance1_25m),
+            "1.4m" | "1.4" | "distance-1.4m" => Some(Self::Distance1_4m),
+            "1.6m" | "1.6" | "distance-1.6m" => Some(Self::Distance1_6m),
+            _ => None,
+        }
+    }
+
+    /// 规范化 CLI 参数名。
+    #[must_use]
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Default => "default",
+            Self::Far => "far",
+            Self::LensProtector => "lens-protector",
+            Self::Underwater => "underwater",
+            Self::AboveWater => "above-water",
+            Self::Distance0_7m => "0.7m",
+            Self::Distance0_9m => "0.9m",
+            Self::Distance1_1m => "1.1m",
+            Self::Distance1_25m => "1.25m",
+            Self::Distance1_4m => "1.4m",
+            Self::Distance1_6m => "1.6m",
+        }
+    }
+
     /// 对应 `Stitcher-Mac.bundle/case_00/masks/` 下的子目录名。
     #[must_use]
     pub const fn mask_subdir(self) -> &'static str {
         match self {
-            Self::Default => "default",
             Self::LensProtector => "lens_protector",
             Self::Underwater => "under_water",
             Self::AboveWater => "above_water",
+            Self::Auto
+            | Self::Default
+            | Self::Far
+            | Self::Distance0_7m
+            | Self::Distance0_9m
+            | Self::Distance1_1m
+            | Self::Distance1_25m
+            | Self::Distance1_4m
+            | Self::Distance1_6m => "default",
+        }
+    }
+
+    /// 结合素材元数据解析实际使用的光学标定槽位。
+    #[must_use]
+    pub fn resolve_calibration_slot(self, metadata: &VideoMetadata) -> CalibrationSlot {
+        match self {
+            Self::Auto => metadata.recommended_calibration_slot(),
+            Self::Default => CalibrationSlot::NativeRefine,
+            Self::Far => CalibrationSlot::NativeRefineFar,
+            Self::LensProtector => CalibrationSlot::LensGuards,
+            Self::Underwater => CalibrationSlot::WaterProofUnderWater,
+            Self::AboveWater => CalibrationSlot::WaterProofAboveWater,
+            Self::Distance0_7m => CalibrationSlot::Distance0_7m,
+            Self::Distance0_9m => CalibrationSlot::Distance0_9m,
+            Self::Distance1_1m => CalibrationSlot::Distance1_1m,
+            Self::Distance1_25m => CalibrationSlot::Distance1_25m,
+            Self::Distance1_4m => CalibrationSlot::Distance1_4m,
+            Self::Distance1_6m => CalibrationSlot::Distance1_6m,
+        }
+    }
+
+    /// 将 `Auto` 解析为具体的配件遮罩模式（供遮罩加载与缓存键使用）。
+    #[must_use]
+    pub fn effective_mask_mode(self, metadata: &VideoMetadata) -> Self {
+        match self.resolve_calibration_slot(metadata) {
+            CalibrationSlot::LensGuards => Self::LensProtector,
+            CalibrationSlot::WaterProofUnderWater => Self::Underwater,
+            CalibrationSlot::WaterProofAboveWater => Self::AboveWater,
+            _ => Self::Default,
         }
     }
 }
@@ -325,6 +421,48 @@ fn load_oq101_accessory_masks(resource_root: &str, mode: LensMode) -> Result<Pan
     })
 }
 
+fn load_wab530_masks(resource_root: &str) -> Result<PanoRectMaskPair> {
+    let paths = resolve_studio1211_resources(resource_root)?;
+    let case_dir = Path::new(&paths.stitcher_case_root);
+    let master_path = case_dir.join("default-mask-master.png");
+    let slave_path = case_dir.join("default-mask-slave.png");
+    if master_path.is_file() && slave_path.is_file() {
+        let master = decode_mask_image(&master_path)?;
+        let slave = decode_mask_image(&slave_path)?;
+        return Ok(PanoRectMaskPair {
+            camera_0_master: master,
+            camera_1_slave: slave,
+        });
+    }
+    load_oq101_pano_rect_masks(resource_root)
+}
+
+/// 按产品 Schema 与镜头配件模式从资源根加载双目遮罩（供生产管线与工作台预览共用）。
+///
+/// # Errors
+///
+/// 当产品 Schema 不受支持、资源目录缺失或遮罩文件损坏时返回错误。
+pub fn load_pano_rect_masks_for_schema_and_mode(
+    resource_root: &str,
+    product_schema: &str,
+    lens_mode: LensMode,
+) -> Result<PanoRectMaskPair> {
+    match product_schema {
+        "oq101" | "oqb101" | "assemble" => match lens_mode.mask_subdir() {
+            "default" => load_oq101_pano_rect_masks(resource_root),
+            _ => load_oq101_accessory_masks(resource_root, lens_mode),
+        },
+        "oq102" => load_oq102_pano_rect_masks(resource_root),
+        "wab530" => load_wab530_masks(resource_root),
+        _ => Err(Error::new(
+            domain::RUNTIME,
+            ErrorCode::Unsupported,
+            "这条配方只认 oq101、oqb101、assemble、oq102 与 wab530 几种 schema",
+        )
+        .with("schema", product_schema)),
+    }
+}
+
 /// 片段级：从资源根加载两张遮罩并上传到目标设备域（默认裸机遮罩）。
 ///
 /// # Errors
@@ -371,21 +509,7 @@ pub fn upload_oq101_clip_resources_with_lens_mode(
         ));
     }
 
-    let masks = match product_schema {
-        "oq101" | "oqb101" => match lens_mode {
-            LensMode::Default => load_oq101_pano_rect_masks(resource_root)?,
-            other => load_oq101_accessory_masks(resource_root, other)?,
-        },
-        "oq102" => load_oq102_pano_rect_masks(resource_root)?,
-        _ => {
-            return Err(Error::new(
-                domain::RUNTIME,
-                ErrorCode::Unsupported,
-                "这条配方只认 oq101、oqb101 与 oq102 几种 schema",
-            )
-            .with("schema", product_schema));
-        }
-    };
+    let masks = load_pano_rect_masks_for_schema_and_mode(resource_root, product_schema, lens_mode)?;
 
     let uploader = machine.uploader_for(device)?;
     let master = upload_mask(&uploader, &masks.camera_0_master)?;

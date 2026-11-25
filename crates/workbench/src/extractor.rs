@@ -13,13 +13,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use pano_container_osv::{DemuxedPacket, Demuxer};
+use pano_camera_dji::{ColorMode, VideoMetadata};
+use pano_container_osv::{
+    Camera, CameraStreamInfo, CameraVideoPacket, DemuxedPacket, Demuxer, SingleVideoStreamReader,
+};
 use pano_contracts::{ColorSpec, P010Buffer};
 use pano_core::{MediaTime, Result};
 
 use std::collections::VecDeque;
-
-use pano_container_osv::{Camera, CameraStreamInfo, CameraVideoPacket};
 #[cfg(target_vendor = "apple")]
 use pano_provider_apple_video::{DecodedFrame, HevcDecoder, HevcDecoderConfig, NativePixelBuffer};
 #[cfg(not(target_vendor = "apple"))]
@@ -707,40 +708,61 @@ impl VideoFrameExtractor {
     }
 }
 
-/// 探测素材真实色彩域与位深（供元数据面板显示，避免凭空填充硬编码值）。
-///
-/// 读取既有 `Demuxer::info().camera_streams[].color` 的 primaries 与 hvcC 位深；
-/// 探测失败时返回 `("--", "--")`，绝不编造。
-pub fn probe_color_info(path: &Path) -> (String, String) {
+/// 探测素材真实色彩域与位深（结合容器色彩标签与 DJI `StreamMeta.color_mode`，如 `D-Log M` / `HLG`）。
+pub fn probe_color_info_with_metadata(
+    path: &Path,
+    metadata: Option<&VideoMetadata>,
+) -> (String, String) {
     use pano_contracts::{ColorPrimaries, ColorRange, TransferFunction};
-    let path_str = path.to_string_lossy();
-    if let Ok(demuxer) = Demuxer::open(&path_str) {
-        let stream = &demuxer.info().camera_streams[0];
-        let base = match stream.color.primaries {
+
+    let format_color_and_bits = |color: ColorSpec, bits: u8| -> (String, String) {
+        let base = match color.primaries {
             ColorPrimaries::Bt709 => "Rec.709",
             ColorPrimaries::Bt2020 => "Rec.2020",
             ColorPrimaries::P3 => "Display P3",
-            ColorPrimaries::Unspecified => "未指定",
+            ColorPrimaries::Unspecified => "Rec.709",
         };
-        let trc = match stream.color.transfer {
+        let trc = match color.transfer {
             TransferFunction::Hlg => " HLG",
             TransferFunction::Pq => " PQ",
             TransferFunction::SRgb => " sRGB",
             _ => "",
         };
-        let range = if stream.color.range == ColorRange::Full {
+        let range = if color.range == ColorRange::Full {
             " (Full)"
         } else {
             ""
         };
-        let color_space = format!("{base}{trc}{range}");
-        let bits = stream.bit_depth();
+        let mode_prefix = match metadata.and_then(VideoMetadata::color_mode) {
+            Some(ColorMode::DLogM) => "D-Log M · ",
+            Some(ColorMode::DLog) => "D-Log · ",
+            Some(ColorMode::DLog2) => "D-Log 2 · ",
+            Some(ColorMode::DCinelike) => "D-Cinelike · ",
+            Some(ColorMode::Hlg) if trc.is_empty() => "HLG · ",
+            _ => "",
+        };
+        let color_space = format!("{mode_prefix}{base}{trc}{range}");
         let bit_depth = match bits {
             10 => "10-bit P010".to_string(),
             8 => "8-bit NV12".to_string(),
             other => format!("{other}-bit"),
         };
-        return (color_space, bit_depth);
+        (color_space, bit_depth)
+    };
+
+    let path_str = path.to_string_lossy();
+    if let Ok(demuxer) = Demuxer::open(&path_str) {
+        let stream = &demuxer.info().camera_streams[0];
+        return format_color_and_bits(stream.color, stream.bit_depth());
+    }
+    if let Ok(single) = SingleVideoStreamReader::open(&path_str) {
+        let info = single.info();
+        return format_color_and_bits(info.color, info.bit_depth);
     }
     ("--".to_string(), "--".to_string())
+}
+
+/// 探测素材真实色彩域与位深（供元数据面板显示，避免凭空填充硬编码值）。
+pub fn probe_color_info(path: &Path) -> (String, String) {
+    probe_color_info_with_metadata(path, None)
 }

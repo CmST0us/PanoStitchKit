@@ -104,6 +104,7 @@ impl MaskView<'_> {
 }
 
 /// 一条水平因子记录（Studio `HOR_FACTORS` 的一个元素）。
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExposureGain {
     /// Y 增益。
@@ -134,6 +135,9 @@ impl Default for ExposureGain {
 /// - 1：内部重叠区的 upper/imageL 像素
 /// - 2：内部重叠区的 lower/imageR 像素
 /// - 3：全部有效的 lower/imageR 像素
+///
+/// 布局与 Metal `ColorStatistics`（`int4 count; float4 y, cr, cb;`）逐字节对齐。
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExposureColumnStatistics {
     /// 每条 lane 的样本数。
@@ -145,6 +149,8 @@ pub struct ExposureColumnStatistics {
     /// 每条 lane 的 Cb 累加。
     pub sum_cb: [f32; 4],
 }
+
+const _: () = assert!(core::mem::size_of::<ExposureColumnStatistics>() == 64);
 
 /// 统计 shader 读取的逐块直方图记录。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -177,6 +183,9 @@ pub struct ExposureHistogramAnalysis {
 }
 
 /// 直方图前置的逐列统计。
+///
+/// 布局与 Metal `pisHistogram` 的 55-uint 紧凑标量布局逐字段一致。
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExposureHistogramColumnStatistics {
     /// 上路 alpha 有效行数。
@@ -193,6 +202,8 @@ pub struct ExposureHistogramColumnStatistics {
     /// 下路 24-bin 亮度直方图。
     pub lower_histogram: [i32; 24],
 }
+
+const _: () = assert!(core::mem::size_of::<ExposureHistogramColumnStatistics>() == 55 * 4);
 
 /// 直方图前置的比较阈值。
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -61,6 +61,8 @@ pub fn to_recipe_lens(lens: &FactoryLensCalibration) -> LensCalibration {
         image_height: lens.image_height,
         calibration_temperature: lens.calibration_temperature,
         temperature_compensation_k: lens.temperature_compensation_k,
+        temperature_compensation_k_order: lens.temperature_compensation_k_order,
+        temperature_compensation_k_order_count: lens.temperature_compensation_k_order_count,
         camera_imu_calibration_enabled: lens.camera_imu_calibration_enabled,
         camera_imu_extrinsic: lens.camera_imu_extrinsic,
     }
@@ -75,18 +77,28 @@ pub fn has_full_eis_timing(metadata: &VideoMetadata) -> bool {
     let clip = &metadata.clip;
     let valid_rate = matches!(clip.imu_sampling_rate, Some(rate) if (1..=1_000_000).contains(&rate));
     let valid_lro = matches!(clip.lro_value, Some(lro) if lro > 0);
+    let valid_itd = metadata
+        .eis_itd_value
+        .is_some_and(|itd| i32::try_from(i64::from(itd) * 125).is_ok());
+    let is_53_0_0 =
+        clip.product_proto_version == "53.0.0" || metadata.product_schema == "wab530";
+    let valid_fps =
+        !is_53_0_0 || clip.sensor_frame_rate.is_some_and(|r| r.is_finite() && r > 0.0);
     let has_anchor = metadata
         .imu_frames
         .first()
         .and_then(|f| f.preferred_attitude())
         .is_some_and(|a| !a.imu_to_world.is_empty());
-    valid_rate && valid_lro && metadata.eis_itd_value.is_some() && has_anchor
+    valid_rate && valid_lro && valid_itd && valid_fps && has_anchor
 }
 
 fn require_base_metadata(metadata: &VideoMetadata) -> Result<()> {
-    if !matches!(metadata.product_schema.as_str(), "oq101" | "oqb101" | "oq102") {
+    if !matches!(
+        metadata.product_schema.as_str(),
+        "oq101" | "oqb101" | "oq102" | "wab530" | "assemble"
+    ) {
         return Err(
-            missing_error("这一层只认 oq101、oqb101 与 oq102")
+            missing_error("这一层只认 oq101、oqb101、assemble、oq102 与 wab530")
                 .with("schema", &metadata.product_schema),
         );
     }
@@ -161,6 +173,8 @@ pub fn make_oq101_geometry_sources(
         oq101_eis_fine_tuning(&calibration)?
     };
 
+    let is_53_0_0 =
+        metadata.clip.product_proto_version == "53.0.0" || metadata.product_schema == "wab530";
     let static_fallback = !has_full_eis_timing(metadata);
     let direction = if static_fallback {
         EisRotation3d::default()
@@ -173,7 +187,6 @@ pub fn make_oq101_geometry_sources(
         if anchor.imu_to_world.is_empty() {
             return Err(missing_error("第 0 帧姿态列表为空"));
         }
-        let is_53_0_0 = metadata.clip.product_proto_version == "53.0.0";
         build_eis_default_direction(&anchor.imu_to_world, is_53_0_0)?
     };
 
@@ -228,7 +241,7 @@ pub fn make_oq101_geometry_sources(
         lro_value: lro,
         sensor_height: sensor_h,
         sensor_frame_rate: metadata.clip.sensor_frame_rate,
-        special_product: metadata.clip.product_proto_version == "53.0.0",
+        special_product: is_53_0_0,
         vsync_position: 0,
         exposure_numerator: 0,
         exposure_denominator: 1,

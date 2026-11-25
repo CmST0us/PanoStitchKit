@@ -67,16 +67,16 @@ fn generate() -> Result<(), String> {
         .default_enum_style(bindgen::EnumVariation::Consts)
         .prepend_enum_name(false)
         // 解复用。
-        .allowlist_function("avformat_open_input|avformat_close_input|av_read_frame|av_seek_frame")
+        .allowlist_function("avformat_open_input|avformat_close_input|avformat_find_stream_info|av_read_frame|av_seek_frame")
         // 封装。
         .allowlist_function("avformat_alloc_output_context2|avformat_free_context")
         .allowlist_function("avformat_new_stream|avformat_write_header|av_write_trailer")
         .allowlist_function("av_write_frame|av_interleaved_write_frame")
         .allowlist_function("avio_open|avio_closep|avio_alloc_context|avio_context_free|avio_flush")
-        // AVPacket 与单帧图像解码（PNG/MJPEG 配件遮罩）。
+        // AVPacket 与图像/单轨视频解码（PNG/MJPEG 配件遮罩、2:1 ERP 直通及单轨 LRF）。
         .allowlist_function("av_packet_alloc|av_packet_free|av_packet_unref")
         .allowlist_function("av_new_packet|av_packet_new_side_data")
-        .allowlist_function("avcodec_find_decoder|avcodec_alloc_context3|avcodec_open2")
+        .allowlist_function("avcodec_find_decoder|avcodec_alloc_context3|avcodec_parameters_to_context|avcodec_open2|avcodec_flush_buffers")
         .allowlist_function("avcodec_send_packet|avcodec_receive_frame|avcodec_free_context")
         .allowlist_function("av_frame_alloc|av_frame_free")
         // libavutil。

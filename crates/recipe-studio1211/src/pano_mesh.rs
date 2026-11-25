@@ -65,8 +65,12 @@ pub struct LensCalibration {
     pub image_height: u16,
     /// 标定温度。
     pub calibration_temperature: i16,
-    /// 温度补偿系数。
+    /// 温度补偿一阶标量系数。
     pub temperature_compensation_k: f64,
+    /// 高阶温度补偿多项式系数（`DewarpParams.temp_compen_k_order`，按阶次升序）。
+    pub temperature_compensation_k_order: [f32; 8],
+    /// 有效的高阶温度补偿系数项数（`0` 表示退回使用标量 `temperature_compensation_k`）。
+    pub temperature_compensation_k_order_count: u8,
     /// 是否启用相机-IMU 标定。
     ///
     /// EIS 的全局校准会用到：10.2.0 按这个布尔决定是否采用相机-IMU 四元数，10.1.0 则按
@@ -976,11 +980,24 @@ fn validate_camera(
 fn focal_temperature_scale(intrinsic: &EisCameraIntrinsic, sensor_temperature: f32) -> f64 {
     let delta_float = sensor_temperature - intrinsic.calibration_temperature;
     let delta = f64::from(delta_float);
-    if let [k0, k1, ..] = intrinsic.temperature_compensation_k1.as_slice() {
-        let quadratic = delta * delta * f64::from(*k1);
-        return 1.0 + delta.mul_add(f64::from(*k0), quadratic);
+    match intrinsic.temperature_compensation_k1.as_slice() {
+        [] => delta.mul_add(f64::from(intrinsic.temperature_compensation_k), 1.0),
+        [k0] => delta.mul_add(f64::from(*k0), 1.0),
+        [k0, k1] => {
+            let quadratic = delta * delta * f64::from(*k1);
+            1.0 + delta.mul_add(f64::from(*k0), quadratic)
+        }
+        [k0, k1, rest @ ..] => {
+            let quadratic = delta * delta * f64::from(*k1);
+            let mut scale = 1.0 + delta.mul_add(f64::from(*k0), quadratic);
+            let mut power = delta * delta;
+            for &ki in rest {
+                power *= delta;
+                scale += power * f64::from(ki);
+            }
+            scale
+        }
     }
-    delta.mul_add(f64::from(intrinsic.temperature_compensation_k), 1.0)
 }
 
 fn apply_extrinsic(ray: &PanoMeshVertex, extrinsic: &EisExtrinsicMatrix3) -> PanoMeshVertex {
@@ -2046,19 +2063,32 @@ pub fn build_pano_rect_cpu_grid(width: usize, height: usize) -> Result<PanoCpuGr
 ///
 /// 畸变系数计数越界时返回 [`ErrorCode::InvalidFormat`]。
 pub fn eis_cpu_camera_parameters(calibration: &LensCalibration) -> Result<EisCpuCameraParameters> {
-    let (Some(radial), Some(tangential)) = (
+    let (Some(radial), Some(tangential), Some(k_order)) = (
         calibration
             .radial
             .get(..usize::from(calibration.radial_count)),
         calibration
             .tangential
             .get(..usize::from(calibration.tangential_count)),
+        calibration
+            .temperature_compensation_k_order
+            .get(..usize::from(calibration.temperature_compensation_k_order_count)),
     ) else {
         return Err(contracts_error(
             ErrorCode::InvalidFormat,
-            "innate 相机标定的畸变系数计数越界",
+            "innate 相机标定的畸变或高阶温补系数计数越界",
         ));
     };
+    // Proto3 编码下尾随 0.0 系数可能在总线上被省略（如切向系数全 0 或仅编码前 4 项径向系数）；
+    // 补齐 0.0 至 FTheta8 所需的最小长度（5 项径向、2 项切向），数学投影逐位等价。
+    let mut radial_vec = radial.to_vec();
+    if radial_vec.len() < 5 {
+        radial_vec.resize(5, 0.0);
+    }
+    let mut tangential_vec = tangential.to_vec();
+    if tangential_vec.len() < 2 {
+        tangential_vec.resize(2, 0.0);
+    }
     let calibration_temperature = f32::from(calibration.calibration_temperature);
 
     // 原生构造器先除以 180 度，再乘它自己截断过的 π（0x1.921fb542fe938p+1）。
@@ -2074,13 +2104,13 @@ pub fn eis_cpu_camera_parameters(calibration: &LensCalibration) -> Result<EisCpu
             fy: calibration.fy,
             cx: calibration.cx,
             cy: calibration.cy,
-            radial: radial.to_vec(),
-            tangential: tangential.to_vec(),
+            radial: radial_vec,
+            tangential: tangential_vec,
             xi: calibration.xi,
             skew: 0.0,
             calibration_temperature,
             temperature_compensation_k: calibration.temperature_compensation_k as f32,
-            temperature_compensation_k1: Vec::new(),
+            temperature_compensation_k1: k_order.to_vec(),
         },
         extrinsic: EisExtrinsicMatrix3 {
             row_major: extrinsic.values,

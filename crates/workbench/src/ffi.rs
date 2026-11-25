@@ -100,6 +100,7 @@ pub struct PanoExportRequestC {
     pub reframe_keyframes: *const c_char,
     pub no_gop_skip: u8,
     pub encoder_policy: *const c_char,
+    pub dlog_lut: u8,
 }
 
 /// 导出进度状态（C ABI）。
@@ -644,7 +645,35 @@ pub unsafe extern "C" fn pano_wb_start_export(
         reframe_keyframes,
         no_gop_skip: r.no_gop_skip != 0,
         encoder_policy,
+        lens_mode: "auto".to_string(),
+        color_lut: if r.dlog_lut != 0 {
+            "dlog-m".to_string()
+        } else {
+            String::new()
+        },
     });
+    0
+}
+
+/// 将任意章节分段（`_001.OSV`/`_002.OSV`）或伴生代理（`.LRF`）路径归一化为逻辑主素材路径。
+///
+/// # Safety
+/// `path` 为有效 NUL 结尾字符串；`out_path` 至少可写 `out_cap` 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_canonical_clip_path(
+    path: *const c_char,
+    out_path: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if path.is_null() || out_path.is_null() || out_cap == 0 {
+        return -1;
+    }
+    // SAFETY: 调用方保证 `path` 有效。
+    let raw = unsafe { read_c_str(path) };
+    let canonical = pano_container_osv::canonical_clip_identity(Path::new(&raw));
+    // SAFETY: 调用方保证 `out_path` 至少有 `out_cap` 可写字节。
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_path, out_cap) };
+    write_c_slice(dst, &canonical.to_string_lossy());
     0
 }
 
