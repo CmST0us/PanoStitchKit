@@ -829,7 +829,7 @@ Rectangle {
                         BipolarSlider {
                             width: parent.width
                             label: "视场"
-                            from: 15; to: root.controller ? root.controller.maxFov : 150
+                            from: 15; to: root.controller ? root.controller.maxFov : 165
                             defaultValue: 86; bipolar: false; showSign: false; suffix: "°"
                             value: root.controller ? root.controller.fov : 86
                             onMoved: function(v) { if (root.controller) root.controller.fov = v }

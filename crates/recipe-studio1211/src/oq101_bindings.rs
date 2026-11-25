@@ -1181,6 +1181,7 @@ impl StageBinding for DirectReframeBinding {
             ext_alpha_ratio,
             edge_ext_alpha_ratio,
             cpst_weight,
+            eyez: camera.eyez,
             m_reframe,
         };
         Ok(StageInputs {

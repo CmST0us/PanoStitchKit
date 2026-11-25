@@ -34,9 +34,9 @@ pub struct ExportTaskConfig {
     pub reframe_pitch_deg: f32,
     pub reframe_roll_deg: f32,
     pub reframe_fov_deg: f32,
-    /// 0 = perspective, 1 = equidistant, 2 = stereographic。
+    /// 0 = perspective, 1 = equidistant, 2 = stereographic, 3 = natural (自动平衡畸变与防拉伸)。
     pub reframe_projection: u32,
-    /// 关键帧轨道字符串：`frame:yaw:pitch:roll:fov;...`（空表示静态视角）。
+    /// 关键帧轨道字符串：`frame:yaw:pitch:roll:fov[:eyez];...`（空表示静态视角）。
     pub reframe_keyframes: String,
     /// 是否关闭 GOP 级单目跳眼解码加速。
     pub no_gop_skip: bool,
@@ -70,7 +70,7 @@ impl Default for ExportTaskConfig {
             reframe_pitch_deg: 0.0,
             reframe_roll_deg: 0.0,
             reframe_fov_deg: 90.0,
-            reframe_projection: 0,
+            reframe_projection: 3,
             reframe_keyframes: String::new(),
             no_gop_skip: false,
             encoder_policy: "speed".to_string(),
@@ -291,9 +291,11 @@ pub fn pipeline_command(
     if config.reframe && output != "-" {
         cmd.arg("--reframe");
         let proj = match config.reframe_projection {
+            0 => "perspective",
             1 => "equidistant",
             2 => "stereographic",
-            _ => "perspective",
+            4 => "linear",
+            _ => "natural",
         };
         cmd.arg("--reframe-projection");
         cmd.arg(proj);

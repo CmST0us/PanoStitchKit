@@ -3,10 +3,12 @@
 layout(location = 0) out vec2 v_uv;
 
 layout(std140, binding = 0) uniform PanoUniforms {
-    vec4 u_cam;    // yaw_rad, pitch_rad, roll_rad, fov_rad
-    vec4 u_view;   // aspect, mode, ab_split, flip_y
-    vec4 u_color;  // exposure, contrast, saturation, temp_shift
-    vec4 u_flags;  // dlog_lut, show_roi_box, source_kind, reserved
+    vec4 u_cam;     // yaw_rad, pitch_rad, roll_rad, fov_rad
+    vec4 u_view;    // aspect, mode, ab_split, flip_y
+    vec4 u_color;   // exposure, contrast, saturation, temp_shift
+    vec4 u_flags;   // dlog_lut, show_roi_box, source_kind, has_frame
+    vec4 u_texSize; // tex_w, tex_h, 1/tex_w, 1/tex_h
+    vec4 u_lens;    // eyez (0..1), roi_aspect, reserved, reserved
 };
 
 void main() {

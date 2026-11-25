@@ -1398,6 +1398,7 @@ impl WorkbenchEngine {
         base_fov_deg: f32,
         aspect: f32,
         render_mode: i32,
+        eyez_mode: f32,
     ) -> Option<(f32, f32, f32)> {
         self.subject_track
             .lock()
@@ -1411,6 +1412,7 @@ impl WorkbenchEngine {
                     base_fov_deg,
                     aspect,
                     render_mode,
+                    eyez_mode,
                 )
             })
     }
@@ -1456,6 +1458,7 @@ impl WorkbenchEngine {
         base_fov: f32,
         aspect: f32,
         render_mode: i32,
+        eyez_mode: f32,
         max_error_deg: f32,
         max_count: usize,
     ) -> Vec<ImuKeyframePoint> {
@@ -1473,6 +1476,7 @@ impl WorkbenchEngine {
                     base_fov,
                     aspect,
                     render_mode,
+                    eyez_mode,
                     max_error_deg,
                     max_count,
                 )
@@ -1494,6 +1498,7 @@ impl WorkbenchEngine {
         base_fov: f32,
         aspect: f32,
         render_mode: i32,
+        eyez_mode: f32,
     ) -> String {
         self.subject_track
             .lock()
@@ -1509,6 +1514,7 @@ impl WorkbenchEngine {
                     base_fov,
                     aspect,
                     render_mode,
+                    eyez_mode,
                 )
             })
             .unwrap_or_default()

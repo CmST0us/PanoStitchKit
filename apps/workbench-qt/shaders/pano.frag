@@ -5,10 +5,11 @@ layout(location = 0) out vec4 fragColor;
 
 layout(std140, binding = 0) uniform PanoUniforms {
     vec4 u_cam;     // x: yaw_rad, y: pitch_rad, z: roll_rad, w: fov_rad
-    vec4 u_view;    // x: aspect, y: mode (0=persp,1=equidist,2=stereo,3=equirect,4=seam,5=fisheye,6=minimap), z: ab_split (<0 off), w: flip_y
+    vec4 u_view;    // x: aspect, y: mode (0=persp/gen_persp,1=equidist,2=stereo,3=equirect,4=seam,5=fisheye,6=minimap), z: ab_split (<0 off), w: flip_y
     vec4 u_color;   // x: exposure (-2..2), y: contrast (-0.5..0.5), z: saturation (-0.5..0.5), w: temp (-1..1)
     vec4 u_flags;   // x: dlog_lut (0/1), y: show_roi (0/1), z: source_kind (0=eq,1=seam,2=fisheye), w: has_frame (0/1)
     vec4 u_texSize; // x: tex_w, y: tex_h, z: 1.0/tex_w, w: 1.0/tex_h
+    vec4 u_lens;    // x: eyez (0..1 spherical offset anti-stretch), y: roi_aspect, zw: reserved
 };
 
 layout(binding = 1) uniform sampler2D u_tex;
@@ -103,9 +104,16 @@ vec3 overlayRoiBox(vec3 rgb, vec2 uv, float borderPx) {
     float lat = asin(clamp(-fwd.y, -1.0, 1.0));
     float cx = fract(lon / TWO_PI + 0.5);
     float cy = clamp(0.5 - lat / PI, 0.05, 0.95);
-    float fovDeg = degrees(u_cam.w);
-    float bw = clamp((fovDeg / 360.0) * max(1.0, u_view.x), 0.10, 0.94);
-    float bh = clamp(fovDeg / 180.0, 0.10, 0.92);
+    float halfFovRoi = clamp(u_cam.w, radians(10.0), radians(175.0)) * 0.5;
+    float ezRoi = clamp(u_lens.x, 0.0, 1.0);
+    float roiAspect = u_lens.y > 0.1 ? u_lens.y : max(0.2, u_view.x);
+    float scaleYRoi = sin(halfFovRoi) / max(1e-5, cos(halfFovRoi) + ezRoi);
+    float pxRoi = roiAspect * scaleYRoi;
+    float r2Roi = pxRoi * pxRoi;
+    float sRoi = (ezRoi + sqrt(max(0.0, 1.0 + r2Roi * (1.0 - ezRoi * ezRoi)))) / (1.0 + r2Roi);
+    float hfovRad = 2.0 * atan(sRoi * pxRoi, sRoi - ezRoi);
+    float bw = clamp(hfovRad / TWO_PI, 0.06, 0.96);
+    float bh = clamp(u_cam.w / PI, 0.08, 0.92);
 
     float dx = abs(uv.x - cx);
     dx = min(dx, 1.0 - dx);
@@ -202,9 +210,20 @@ void main() {
         float denom = 1.0 + r2;
         dCam = vec3(2.0 * px / denom, 2.0 * py / denom, (1.0 - r2) / denom);
     } else {
-        // Perspective (rectilinear)
-        float tanY = tan(min(halfFov, radians(78.0)));
-        dCam = normalize(vec3(ndc_x * tanY * aspect, ndc_y * tanY, 1.0));
+        // General Perspective (eyez == 0: Rectilinear, eyez in (0,1]: Spherical Offset Anti-Stretch, aligned with ReframeCamera::camera_ray)
+        float ez = clamp(u_lens.x, 0.0, 1.0);
+        if (ez <= 1e-6) {
+            float tanY = tan(min(halfFov, radians(78.0)));
+            dCam = normalize(vec3(ndc_x * tanY * aspect, ndc_y * tanY, 1.0));
+        } else {
+            float scaleY = sin(halfFov) / max(1e-5, cos(halfFov) + ez);
+            float px = ndc_x * aspect * scaleY;
+            float py = ndc_y * scaleY;
+            float r2 = px * px + py * py;
+            float disc = max(0.0, 1.0 + r2 * (1.0 - ez * ez));
+            float s = (ez + sqrt(disc)) / (1.0 + r2);
+            dCam = normalize(vec3(s * px, s * py, s - ez));
+        }
     }
 
     // R_view = R_yaw * R_pitch * R_roll (matches ReframeCamera::view_rotation)

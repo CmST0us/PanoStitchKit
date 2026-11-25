@@ -1447,7 +1447,10 @@ mod tests {
             .filter(|s| !s.trim().is_empty())
             .map(|entry| {
                 let p: Vec<&str> = entry.split(':').collect();
-                assert_eq!(p.len(), 5, "malformed keyframe entry: {entry}");
+                assert!(
+                    p.len() == 5 || p.len() == 6,
+                    "malformed keyframe entry: {entry}"
+                );
                 ReframeKeyframe {
                     frame: p[0].parse().unwrap(),
                     camera: ReframeCamera {
@@ -1456,6 +1459,7 @@ mod tests {
                         roll_deg: p[3].parse().unwrap(),
                         fov_deg: p[4].parse().unwrap(),
                         projection: ReframeProjection::Perspective,
+                        eyez: p.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0),
                     },
                 }
             })

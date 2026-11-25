@@ -46,9 +46,9 @@ pub mod flags {
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct DirectReframeUniforms {
-    /// `M_reframe` 第 0 行，`.w = tan(fov_y/2) * aspect`。
+    /// `M_reframe` 第 0 行，`.w = scale_y * aspect`。
     pub m_row0: [f32; 4],
-    /// `M_reframe` 第 1 行，`.w = tan(fov_y/2)`。
+    /// `M_reframe` 第 1 行，`.w = scale_y`（`sin(fov_y/2) / (cos(fov_y/2) + eyez)`）。
     pub m_row1: [f32; 4],
     /// `M_reframe` 第 2 行，`.w = aspect`。
     pub m_row2: [f32; 4],
@@ -58,7 +58,7 @@ pub struct DirectReframeUniforms {
     pub mesh_dims: [u32; 4],
     /// `[stitch_width, texture_scale, ext_alpha_ratio, edge_ext_alpha_ratio]`。
     pub stitch_params: [f32; 4],
-    /// `[cpst_weight, half_fov_rad, stereo_scale, 0.0]`。
+    /// `[cpst_weight, half_fov_rad, stereo_scale, eyez]`。
     pub blend_params: [f32; 4],
     /// 输入鱼眼解码 YCbCr 矩阵与量化参数（支持 8-bit NV12 / 10-bit P010、BT.709 / BT.2020 / BT.601、Limited / Full）。
     pub bt709: Bt709LimitedParameters,

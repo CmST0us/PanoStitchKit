@@ -20,13 +20,17 @@ use crate::global_rotation::{GlobalRotation3, finite_non_degenerate_rotation};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum ReframeProjection {
-    /// 矩形透视投影（Rectilinear / Pinhole）。
+    /// 广义透视投影（General Perspective / 球面偏置针孔相机，`eyez = 0` 为纯直线透视，`eyez = 1` 退化为共形球极投影）。
     #[default]
     Perspective = 0,
     /// 等距鱼眼投影（Equidistant，角度随像面半径线性增长）。
     Equidistant = 1,
-    /// 球极平面投影（Stereographic / 小行星视角）。
+    /// 球极平面投影（Stereographic / 小行星视角，局部共形零拉伸）。
     Stereographic = 2,
+    /// 自适应防拉伸广角透视（对齐 DJI Studio 动态 `eyez` 曲线：窄视场保持直线透视，大视场平滑过渡至共形球面透视，消除边缘拉扯）。
+    Natural = 3,
+    /// 直线优先去畸变透视（对齐 DJI Studio `dewarping` / 线性模式：微球心后移抑制广角边缘拉伸，同时将直线弯曲控制在人眼感知阈值内）。
+    Linear = 4,
 }
 
 impl ReframeProjection {
@@ -37,6 +41,8 @@ impl ReframeProjection {
             0 => Some(Self::Perspective),
             1 => Some(Self::Equidistant),
             2 => Some(Self::Stereographic),
+            3 => Some(Self::Natural),
+            4 => Some(Self::Linear),
             _ => None,
         }
     }
@@ -48,8 +54,75 @@ impl ReframeProjection {
             Self::Perspective => "perspective",
             Self::Equidistant => "equidistant",
             Self::Stereographic => "stereographic",
+            Self::Natural => "natural",
+            Self::Linear => "linear",
         }
     }
+}
+
+/// 根据垂直视场角 `fov_deg` 与输出画面宽高比 `aspect = width / height`，求取「边缘拉伸」与「直线桶形弯曲」的帕累托最优球心后移量 `eyez ∈ [0.0, 0.82]`。
+///
+/// 几何与视觉感知推导：
+/// 1. 球面偏置广义透视下，偏轴角 `θ` 处的径向/切向局部各向异性拉伸比为
+///    `α(θ, e) = (1 + e·cosθ) / (cosθ + e)`，离轴大圆直线的像面弦高弯曲率正比于 `e·sinφ·tan(ψ/2) / (cosφ + e)`；
+/// 2. 以宽高比无关的球极对角参考半角 `θ_p = 2·atan(tan(fov_y/4) · 0.88 · √(1 + aspect²))` 统一横屏 `16:9`、方画幅 `1:1` 与竖屏 `9:16`：
+///    - 窄视场（`θ_p <= 22°`，如竖屏中焦/特写）：各向异性拉伸低于人眼感知阈值（`< 1.08×`），保持 `eyez = 0.0` 纯直线零弯曲；
+///    - 标准广角（`16:9 @ 86°`，`θ_p ≈ 70.5°`）：`eyez ≈ 0.555`（边角拉伸由 `2.08×` 压至自然阈值 `1.32×`，同时直线弯曲较球极投影降低近一半）；
+///    - 竖屏广角（`9:16 @ 86°`，`θ_p ≈ 43.4°`）：自动收敛至 `eyez ≈ 0.358`，避免套用横屏强矫正导致竖直墙柱过度外鼓（弯曲仅 `1.6%`）；
+///    - 超广角（`16:9 @ 115°`，`θ_p ≈ 89.1°`）：`eyez ≈ 0.610`（边角拉伸由 `3.23×` 降至 `1.52×`，同时避免 `eyez → 1.0` 退化成鱼眼/小行星圆碗感）；
+///    - 极限大视场（`> 125°`）：平滑抬升至 `<= 0.82` 以远离透视赤道奇点，保留 `1.00` 专供小行星（`Stereographic`）。
+#[must_use]
+pub fn optimal_eyez(fov_deg: f32, aspect: f32) -> f32 {
+    if !fov_deg.is_finite() || !aspect.is_finite() {
+        return 0.0;
+    }
+    let fov_clamped = fov_deg.clamp(5.0, 179.0);
+    let asp = aspect.clamp(0.25, 4.0);
+    let half_y = fov_clamped.to_radians() * 0.5;
+    let diag = 1.0_f32.hypot(asp);
+    let theta_p_deg = (2.0 * ((half_y * 0.5).tan() * 0.88 * diag).atan()).to_degrees();
+    if theta_p_deg <= 22.0 {
+        return 0.0;
+    }
+    let u = (theta_p_deg - 22.0) / 19.0;
+    let u2 = u * u;
+    let base = 0.64 * u2 / (1.0 + u2);
+    let extra_t = ((theta_p_deg - 78.0) / 36.0).clamp(0.0, 1.0);
+    (base + 0.18 * extra_t * extra_t).clamp(0.0, 0.82)
+}
+
+/// 按默认 `16:9` 横屏画幅计算自适应防拉伸球心后移系数 `eyez`（已知宽高比时优先调用 [`optimal_eyez`]）。
+#[must_use]
+pub fn auto_eyez_for_fov(fov_deg: f32) -> f32 {
+    optimal_eyez(fov_deg, 16.0 / 9.0)
+}
+
+/// 直线优先（`线性` / `Dewarping`）模式的球心微偏置系数 `eyez ∈ [0.0, 0.38]`。
+///
+/// 纯数学针孔透视（`eyez = 0`）在水平视场角超过 `~80°` 时，径向放大率按 `sec²θ` 急剧膨胀，
+/// 会导致边缘物体被显著拉长（对角半角 `54°` 即产生 `1.7×` 拉伸与 `2.2×` 面积膨胀）。
+/// 对齐 DJI Studio `dewarping`（`eyez ≈ 0.20`）的光学折中：
+/// - 窄视场（`θ_p <= 24°`）保持 `eyez = 0.0` 严格针孔透视；
+/// - 标准线性视场（`16:9 @ 54°`，水平视场 `≈ 87°` / 等效 `22mm` 镜头）：`eyez ≈ 0.219`，
+///   直线弦高弯曲仅 `~1.1%`（低于人眼游标弯曲感知阈值 `~1.5%`，建筑墙线与地平线视觉完全笔直），
+///   同时将边角各向异性拉伸压至 `<= 1.23×`；
+/// - 线性上限视场（`<= 78°`，等效 `14mm` 超广角定焦极限）：边角拉伸始终 `<= 1.41×`（超出拉伸较纯针孔砍半），保持直线优先观感。
+#[must_use]
+pub fn optimal_linear_eyez(fov_deg: f32, aspect: f32) -> f32 {
+    if !fov_deg.is_finite() || !aspect.is_finite() {
+        return 0.0;
+    }
+    let fov_clamped = fov_deg.clamp(5.0, 160.0);
+    let asp = aspect.clamp(0.25, 4.0);
+    let half_y = fov_clamped.to_radians() * 0.5;
+    let diag = 1.0_f32.hypot(asp);
+    let theta_p_deg = (2.0 * ((half_y * 0.5).tan() * 0.88 * diag).atan()).to_degrees();
+    if theta_p_deg <= 24.0 {
+        return 0.0;
+    }
+    let u = (theta_p_deg - 24.0) / 21.0;
+    let u2 = u * u;
+    (0.38 * u2 / (0.85 + u2)).clamp(0.0, 0.38)
 }
 
 /// 单帧虚拟取景相机参数。
@@ -67,10 +140,12 @@ pub struct ReframeCamera {
     pub pitch_deg: f32,
     /// 滚转角（度）。
     pub roll_deg: f32,
-    /// 垂直视场角（度）。透视投影下必须落在 `(5, 160)`；鱼眼与小行星可到 `(5, 320)`。
+    /// 垂直视场角（度）。纯直线透视下落在 `[5, 160]`；防拉伸透视落在 `[5, 175]`；鱼眼与小行星可到 `[5, 320]`。
     pub fov_deg: f32,
     /// 投影模型。
     pub projection: ReframeProjection,
+    /// 球面偏置透视后移量 `eyez ∈ [0.0, 1.0]`（仅在 `Perspective` 下读取；`0.0` 为纯直线针孔透视，`1.0` 为共形球极透视）。
+    pub eyez: f32,
 }
 
 impl Default for ReframeCamera {
@@ -81,6 +156,7 @@ impl Default for ReframeCamera {
             roll_deg: 0.0,
             fov_deg: 90.0,
             projection: ReframeProjection::Perspective,
+            eyez: 0.0,
         }
     }
 }
@@ -130,6 +206,24 @@ fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 impl ReframeCamera {
+    /// 按给定画面宽高比 `aspect = width / height` 返回当前相机实际生效的球心偏置后移系数 `eyez ∈ [0.0, 1.0]`。
+    #[must_use]
+    pub fn effective_eyez_for_aspect(&self, aspect: f32) -> f32 {
+        match self.projection {
+            ReframeProjection::Perspective => self.eyez.clamp(0.0, 1.0),
+            ReframeProjection::Equidistant => 0.0,
+            ReframeProjection::Stereographic => 1.0,
+            ReframeProjection::Natural => optimal_eyez(self.fov_deg, aspect),
+            ReframeProjection::Linear => optimal_linear_eyez(self.fov_deg, aspect),
+        }
+    }
+
+    /// 按默认 `16:9` 画幅返回当前相机实际生效的球心偏置后移系数 `eyez ∈ [0.0, 1.0]`。
+    #[must_use]
+    pub fn effective_eyez(&self) -> f32 {
+        self.effective_eyez_for_aspect(16.0 / 9.0)
+    }
+
     /// 校验相机角度与视场角合法性。
     ///
     /// # Errors
@@ -140,11 +234,20 @@ impl ReframeCamera {
             || !self.pitch_deg.is_finite()
             || !self.roll_deg.is_finite()
             || !self.fov_deg.is_finite()
+            || !self.eyez.is_finite()
         {
             return Err(invalid_reframe("取景相机参数包含非有限值"));
         }
+        if !(0.0_f32..=1.0_f32).contains(&self.eyez) {
+            return Err(invalid_reframe(format!(
+                "取景防拉伸球心后移系数 eyez ({:.3}) 必须落在 [0, 1] 区间内",
+                self.eyez
+            )));
+        }
         let max_fov = match self.projection {
-            ReframeProjection::Perspective => 160.0_f32,
+            ReframeProjection::Perspective if self.eyez <= 1e-4 => 160.0_f32,
+            ReframeProjection::Linear => 160.0_f32,
+            ReframeProjection::Perspective | ReframeProjection::Natural => 175.0_f32,
             ReframeProjection::Equidistant | ReframeProjection::Stereographic => 320.0_f32,
         };
         if !(5.0_f32..=max_fov).contains(&self.fov_deg) {
@@ -193,11 +296,24 @@ impl ReframeCamera {
     pub fn camera_ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> [f32; 3] {
         let half_fov = self.fov_deg.to_radians() * 0.5;
         match self.projection {
-            ReframeProjection::Perspective => {
-                let tan_y = half_fov.tan();
-                let x = ndc_x * tan_y * aspect;
-                let y = ndc_y * tan_y;
-                normalize3([x, y, 1.0]).unwrap_or([0.0, 0.0, 1.0])
+            ReframeProjection::Perspective
+            | ReframeProjection::Natural
+            | ReframeProjection::Linear => {
+                let ez = self.effective_eyez_for_aspect(aspect);
+                if ez <= 1e-6 {
+                    let tan_y = half_fov.tan();
+                    let x = ndc_x * tan_y * aspect;
+                    let y = ndc_y * tan_y;
+                    return normalize3([x, y, 1.0]).unwrap_or([0.0, 0.0, 1.0]);
+                }
+                let (sh, ch) = half_fov.sin_cos();
+                let scale_y = sh / (ch + ez).max(1e-5);
+                let px = ndc_x * aspect * scale_y;
+                let py = ndc_y * scale_y;
+                let r_sq = px * px + py * py;
+                let disc = (1.0 + r_sq * (1.0 - ez * ez)).max(0.0);
+                let s = (ez + disc.sqrt()) / (1.0 + r_sq);
+                normalize3([s * px, s * py, s - ez]).unwrap_or([0.0, 0.0, 1.0])
             }
             ReframeProjection::Equidistant => {
                 let px = ndc_x * aspect;
@@ -227,13 +343,22 @@ impl ReframeCamera {
     pub fn contains_camera_ray(&self, d_cam: [f32; 3], aspect: f32) -> bool {
         let half_fov = self.fov_deg.to_radians() * 0.5;
         match self.projection {
-            ReframeProjection::Perspective => {
-                if d_cam[2] <= 1e-6 {
+            ReframeProjection::Perspective
+            | ReframeProjection::Natural
+            | ReframeProjection::Linear => {
+                let ez = self.effective_eyez_for_aspect(aspect);
+                let denom = d_cam[2] + ez;
+                if denom <= 1e-5 {
                     return false;
                 }
-                let tan_y = half_fov.tan();
-                let ndc_x = d_cam[0] / (d_cam[2] * tan_y * aspect);
-                let ndc_y = d_cam[1] / (d_cam[2] * tan_y);
+                let scale_y = if ez <= 1e-6 {
+                    half_fov.tan().max(1e-6)
+                } else {
+                    let (sh, ch) = half_fov.sin_cos();
+                    (sh / (ch + ez).max(1e-5)).max(1e-6)
+                };
+                let ndc_x = d_cam[0] / (denom * scale_y * aspect);
+                let ndc_y = d_cam[1] / (denom * scale_y);
                 ndc_x.abs() <= 1.0 && ndc_y.abs() <= 1.0
             }
             ReframeProjection::Equidistant => {
@@ -396,12 +521,32 @@ impl ReframeTrack {
             ReframeInterpolation::Linear => raw_t,
             ReframeInterpolation::Smooth => 0.5 * (1.0 - (PI * raw_t).cos()),
         };
+        let (projection, eyez) = if a.camera.projection == b.camera.projection {
+            (
+                a.camera.projection,
+                (a.camera.eyez + (b.camera.eyez - a.camera.eyez) * t).clamp(0.0, 1.0),
+            )
+        } else if a.camera.projection != ReframeProjection::Equidistant
+            && b.camera.projection != ReframeProjection::Equidistant
+        {
+            let ez_a = a.camera.effective_eyez();
+            let ez_b = b.camera.effective_eyez();
+            (
+                ReframeProjection::Perspective,
+                (ez_a + (ez_b - ez_a) * t).clamp(0.0, 1.0),
+            )
+        } else if t < 0.5 {
+            (a.camera.projection, a.camera.eyez)
+        } else {
+            (b.camera.projection, b.camera.eyez)
+        };
         ReframeCamera {
             yaw_deg: lerp_angle_deg(a.camera.yaw_deg, b.camera.yaw_deg, t),
             pitch_deg: a.camera.pitch_deg + (b.camera.pitch_deg - a.camera.pitch_deg) * t,
             roll_deg: lerp_angle_deg(a.camera.roll_deg, b.camera.roll_deg, t),
             fov_deg: a.camera.fov_deg + (b.camera.fov_deg - a.camera.fov_deg) * t,
-            projection: a.camera.projection,
+            projection,
+            eyez,
         }
     }
 }
@@ -1193,5 +1338,195 @@ mod tests {
                 assert!(summary.average_seam_arc_fraction < 0.6);
             }
         }
+    }
+
+    #[test]
+    fn natural_and_general_perspective_eliminate_corner_stretch_and_roundtrip() {
+        let aspect = 16.0_f32 / 9.0_f32;
+
+        // 1) eyez = 1.0 的广义透视应与 Stereographic 在任意像素上严格等价 (< 1e-6)
+        let gen_stereo = ReframeCamera {
+            fov_deg: 134.0,
+            projection: ReframeProjection::Perspective,
+            eyez: 1.0,
+            ..ReframeCamera::default()
+        };
+        let pure_stereo = ReframeCamera {
+            fov_deg: 134.0,
+            projection: ReframeProjection::Stereographic,
+            ..ReframeCamera::default()
+        };
+        for &ny in &[-1.0_f32, -0.45, 0.0, 0.65, 1.0] {
+            for &nx in &[-1.0_f32, -0.5, 0.0, 0.7, 1.0] {
+                let a = gen_stereo.camera_ray(nx, ny, aspect);
+                let b = pure_stereo.camera_ray(nx, ny, aspect);
+                let diff =
+                    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                assert!(diff < 1e-6, "eyez=1.0 vs stereographic diff={diff}");
+            }
+        }
+
+        // 2) Natural 与显式 eyez 的正向/反向视锥边界精确吻合，且上下边缘中心保持真实垂直视场角
+        for cam in [
+            ReframeCamera {
+                fov_deg: 86.0,
+                projection: ReframeProjection::Natural,
+                ..ReframeCamera::default()
+            },
+            ReframeCamera {
+                fov_deg: 118.0,
+                projection: ReframeProjection::Natural,
+                ..ReframeCamera::default()
+            },
+            ReframeCamera {
+                fov_deg: 142.0,
+                projection: ReframeProjection::Perspective,
+                eyez: 0.72,
+                ..ReframeCamera::default()
+            },
+        ] {
+            assert!(cam.validate().is_ok());
+            let top = cam.camera_ray(0.0, -1.0, aspect);
+            let top_deg = top[2].clamp(-1.0, 1.0).acos().to_degrees() * 2.0;
+            assert!(
+                (top_deg - cam.fov_deg).abs() < 1e-3,
+                "vertical FOV drifted: expected {}, got {top_deg}",
+                cam.fov_deg
+            );
+            assert!(cam.contains_camera_ray(cam.camera_ray(0.998, -0.998, aspect), aspect));
+            assert!(!cam.contains_camera_ray(cam.camera_ray(1.015, 0.0, aspect), aspect));
+            assert!(!cam.contains_camera_ray(cam.camera_ray(0.0, 1.015, aspect), aspect));
+        }
+
+        // 3) 畸变与边缘拉伸帕累托平衡验证（涵盖 16:9 横屏、1:1 方画幅与 9:16 竖屏）：
+        //    既显著抑制大视场四角拉伸，又严格限制离轴建筑直线的桶形弯曲（拒绝退化为鱼眼圆碗）
+        let corner_anisotropy = |cam: &ReframeCamera, asp: f32| -> f32 {
+            let eps = 1e-3_f32;
+            let cx = 0.88_f32;
+            let cy = 0.88_f32;
+            let dx0 = cam.camera_ray(cx - eps, cy, asp);
+            let dx1 = cam.camera_ray(cx + eps, cy, asp);
+            let dy0 = cam.camera_ray(cx, cy - eps, asp);
+            let dy1 = cam.camera_ray(cx, cy + eps, asp);
+            let jx = [
+                (dx1[0] - dx0[0]) / (2.0 * eps * asp),
+                (dx1[1] - dx0[1]) / (2.0 * eps * asp),
+                (dx1[2] - dx0[2]) / (2.0 * eps * asp),
+            ];
+            let jy = [
+                (dy1[0] - dy0[0]) / (2.0 * eps),
+                (dy1[1] - dy0[1]) / (2.0 * eps),
+                (dy1[2] - dy0[2]) / (2.0 * eps),
+            ];
+            let g_xx = jx[0] * jx[0] + jx[1] * jx[1] + jx[2] * jx[2];
+            let g_yy = jy[0] * jy[0] + jy[1] * jy[1] + jy[2] * jy[2];
+            let g_xy = jx[0] * jy[0] + jx[1] * jy[1] + jx[2] * jy[2];
+            let tr = g_xx + g_yy;
+            let disc = ((g_xx - g_yy).powi(2) + 4.0 * g_xy * g_xy).sqrt();
+            let s_max = (0.5 * (tr + disc)).sqrt();
+            let s_min = (0.5 * (tr - disc)).max(1e-12).sqrt();
+            s_max / s_min
+        };
+
+        let line_bow_ratio = |cam: &ReframeCamera, asp: f32| -> f32 {
+            let ez = cam.effective_eyez_for_aspect(asp);
+            let (sh, ch) = (cam.fov_deg.to_radians() * 0.5).sin_cos();
+            let sy = if ez <= 1e-6 {
+                (cam.fov_deg.to_radians() * 0.5).tan()
+            } else {
+                sh / (ch + ez)
+            };
+            let dl = cam.camera_ray(-0.85, 0.72, asp);
+            let dr = cam.camera_ray(0.85, 0.72, asp);
+            let dm = normalize3([dl[0] + dr[0], dl[1] + dr[1], dl[2] + dr[2]]).unwrap();
+            let ny_mid = dm[1] / ((dm[2] + ez) * sy);
+            (ny_mid - 0.72).abs() / (1.70 * asp)
+        };
+
+        for (fov, max_aniso, max_bow) in [
+            (86.0_f32, 1.32_f32, 0.075_f32),
+            (115.0_f32, 1.48_f32, 0.175_f32),
+        ] {
+            let rect_cam = ReframeCamera {
+                fov_deg: fov,
+                projection: ReframeProjection::Perspective,
+                eyez: 0.0,
+                ..ReframeCamera::default()
+            };
+            let nat_cam = ReframeCamera {
+                fov_deg: fov,
+                projection: ReframeProjection::Natural,
+                ..ReframeCamera::default()
+            };
+            let stereo_cam = ReframeCamera {
+                fov_deg: fov,
+                projection: ReframeProjection::Stereographic,
+                ..ReframeCamera::default()
+            };
+            let aniso_rect = corner_anisotropy(&rect_cam, aspect);
+            let aniso_nat = corner_anisotropy(&nat_cam, aspect);
+            let bow_nat = line_bow_ratio(&nat_cam, aspect);
+            let bow_stereo = line_bow_ratio(&stereo_cam, aspect);
+            assert!(
+                aniso_nat < max_aniso && aniso_nat < aniso_rect * 0.68,
+                "fov={fov}° expected Natural corner anisotropy < {max_aniso}, got nat={aniso_nat:.3} vs rect={aniso_rect:.3}"
+            );
+            assert!(
+                bow_nat < max_bow && bow_nat < bow_stereo * 0.70,
+                "fov={fov}° expected Natural line bow < {max_bow} and < 70% of stereographic, got nat={bow_nat:.4} vs stereo={bow_stereo:.4}"
+            );
+        }
+
+        // 竖屏 9:16 在 86° 下对角张角更窄，optimal_eyez 自动收敛以保护竖直建筑直线
+        let ez_16_9 = optimal_eyez(86.0, 16.0 / 9.0);
+        let ez_1_1 = optimal_eyez(86.0, 1.0);
+        let ez_9_16 = optimal_eyez(86.0, 9.0 / 16.0);
+        assert!(ez_9_16 < ez_1_1 && ez_1_1 < ez_16_9);
+        assert_eq!(optimal_eyez(35.0, 9.0 / 16.0), 0.0);
+
+        // 4) 线性模式（ReframeProjection::Linear）验证：
+        //    默认 54° (16:9 ≈ 22mm 镜头) 边角拉伸 < 1.25× 且直线弯曲 < 1.2%（视觉笔直无边缘拉扯）；
+        //    拉大至 68°/86° 时仍严格比 Natural 更直，同时显著消除纯针孔 eyez=0 的边缘拉扯
+        let lin_54 = ReframeCamera {
+            fov_deg: 54.0,
+            projection: ReframeProjection::Linear,
+            ..ReframeCamera::default()
+        };
+        assert!(lin_54.validate().is_ok());
+        let ez_lin_54 = lin_54.effective_eyez_for_aspect(aspect);
+        assert!(
+            (0.18..=0.24).contains(&ez_lin_54),
+            "expected Linear@54° eyez near DJI 0.20, got {ez_lin_54:.3}"
+        );
+        let aniso_lin_54 = corner_anisotropy(&lin_54, aspect);
+        let bow_lin_54 = line_bow_ratio(&lin_54, aspect);
+        assert!(
+            aniso_lin_54 < 1.25 && bow_lin_54 < 0.012,
+            "Linear@54° expected stretch < 1.25 and bow < 1.2%, got stretch={aniso_lin_54:.3}, bow={bow_lin_54:.4}"
+        );
+
+        let lin_78 = ReframeCamera {
+            fov_deg: 78.0,
+            projection: ReframeProjection::Linear,
+            ..ReframeCamera::default()
+        };
+        let rect_78 = ReframeCamera {
+            fov_deg: 78.0,
+            projection: ReframeProjection::Perspective,
+            eyez: 0.0,
+            ..ReframeCamera::default()
+        };
+        let nat_78 = ReframeCamera {
+            fov_deg: 78.0,
+            projection: ReframeProjection::Natural,
+            ..ReframeCamera::default()
+        };
+        let aniso_lin_78 = corner_anisotropy(&lin_78, aspect);
+        let aniso_rect_78 = corner_anisotropy(&rect_78, aspect);
+        assert!(
+            aniso_lin_78 < 1.42 && (aniso_lin_78 - 1.0) < (aniso_rect_78 - 1.0) * 0.55,
+            "Linear@78° expected stretch < 1.42 and excess stretch cut by ~half, got lin={aniso_lin_78:.3} vs rect={aniso_rect_78:.3}"
+        );
+        assert!(line_bow_ratio(&lin_78, aspect) < line_bow_ratio(&nat_78, aspect) * 0.65);
     }
 }

@@ -84,7 +84,7 @@ typedef struct PanoExportRequestC {
     float reframe_pitch_deg;
     float reframe_roll_deg;
     float reframe_fov_deg;
-    uint32_t reframe_projection; // 0 = perspective, 1 = equidistant, 2 = stereographic
+    uint32_t reframe_projection; // 0 = perspective, 1 = equidistant, 2 = stereographic, 3 = natural
     const char *reframe_keyframes;
     uint8_t no_gop_skip;
     const char *encoder_policy;
@@ -286,6 +286,7 @@ typedef struct PanoSubjectTrackRequestC {
     float fov_deg;
     float aspect;
     int32_t render_mode;
+    float eyez;
     int16_t target_class_id; // -1=自动/自定义, 0..79=COCO 类别
     uint8_t _pad_cls[2];
 } PanoSubjectTrackRequestC;
@@ -333,6 +334,7 @@ uint32_t pano_wb_detect_viewport_subjects(
     float fov_deg,
     float aspect,
     int32_t render_mode,
+    float eyez,
     float conf_thresh,
     PanoDetectedSubjectC *out_subjects,
     uint32_t max_count);
@@ -355,6 +357,7 @@ uint8_t pano_wb_eval_subject_track_subframe(
     float base_fov_deg,
     float aspect,
     int32_t render_mode,
+    float eyez_mode,
     float *out_yaw_deg,
     float *out_pitch_deg,
     float *out_fov_deg);
@@ -368,6 +371,7 @@ uint8_t pano_wb_project_subject_box(
     float fov_deg,
     float aspect,
     int32_t render_mode,
+    float eyez,
     PanoSubjectBoxC *out_box);
 uint32_t pano_wb_get_subject_track_curve(
     const PanoWorkbench *wb,
@@ -387,6 +391,7 @@ uint32_t pano_wb_bake_subject_keyframes(
     float base_fov_deg,
     float aspect,
     int32_t render_mode,
+    float eyez_mode,
     float max_error_deg,
     uint32_t max_count,
     PanoImuKeyframeC *out_kfs);
@@ -402,6 +407,7 @@ int32_t pano_wb_format_subject_keyframes(
     float base_fov_deg,
     float aspect,
     int32_t render_mode,
+    float eyez_mode,
     char *out_buf,
     size_t out_cap);
 

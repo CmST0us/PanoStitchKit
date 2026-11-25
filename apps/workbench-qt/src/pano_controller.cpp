@@ -58,15 +58,73 @@ QString formatMinSec(double secs) {
         .arg(rem, 4, 'f', 1, QLatin1Char('0'));
 }
 
-uint32_t presetToReframeProjection(int preset) {
-    switch (preset) {
-    case 2:
-        return 1; // Equidistant
-    case 3:
-        return 2; // Stereographic
-    default:
-        return 0; // Perspective
+// 与 crates/contracts/src/reframe.rs::optimal_eyez 逐项严格一致：
+// 按垂直视场角 fovDeg 与取景画幅宽高比 aspect 自动求解边缘拉伸与直线桶形弯曲的帕累托最优点。
+double optimalEyez(double fovDeg, double aspect) {
+    if (!std::isfinite(fovDeg) || !std::isfinite(aspect)) {
+        return 0.0;
     }
+    const double fovClamped = std::clamp(fovDeg, 5.0, 179.0);
+    const double asp = std::clamp(aspect, 0.25, 4.0);
+    const double halfY = fovClamped * (3.14159265358979323846 / 180.0) * 0.5;
+    const double diag = std::hypot(1.0, asp);
+    const double thetaPDeg =
+        2.0 * std::atan(std::tan(halfY * 0.5) * 0.88 * diag) * (180.0 / 3.14159265358979323846);
+    if (thetaPDeg <= 22.0) {
+        return 0.0;
+    }
+    const double u = (thetaPDeg - 22.0) / 19.0;
+    const double u2 = u * u;
+    const double base = 0.64 * u2 / (1.0 + u2);
+    const double extraT = std::clamp((thetaPDeg - 78.0) / 36.0, 0.0, 1.0);
+    return std::clamp(base + 0.18 * extraT * extraT, 0.0, 0.82);
+}
+
+// 与 crates/contracts/src/reframe.rs::optimal_linear_eyez 逐项严格一致：
+// 线性去畸变（Dewarping）微球心后移曲线，在人眼直线弯曲阈值内消除广角边缘拉伸。
+double optimalLinearEyez(double fovDeg, double aspect) {
+    if (!std::isfinite(fovDeg) || !std::isfinite(aspect)) {
+        return 0.0;
+    }
+    const double fovClamped = std::clamp(fovDeg, 5.0, 160.0);
+    const double asp = std::clamp(aspect, 0.25, 4.0);
+    const double halfY = fovClamped * (3.14159265358979323846 / 180.0) * 0.5;
+    const double diag = std::hypot(1.0, asp);
+    const double thetaPDeg =
+        2.0 * std::atan(std::tan(halfY * 0.5) * 0.88 * diag) * (180.0 / 3.14159265358979323846);
+    if (thetaPDeg <= 24.0) {
+        return 0.0;
+    }
+    const double u = (thetaPDeg - 24.0) / 21.0;
+    const double u2 = u * u;
+    return std::clamp(0.38 * u2 / (0.85 + u2), 0.0, 0.38);
+}
+
+double presetEyez(int preset, double fovDeg, double aspect) {
+    if (preset == 1) {
+        return optimalLinearEyez(fovDeg, aspect); // 线性：直线优先微球心偏置（消除边缘拉伸）
+    }
+    if (preset == 3) {
+        return 1.0; // 小行星：共形球极投影
+    }
+    return optimalEyez(fovDeg, aspect); // 广角 / 超广：帕累托最优自动平衡
+}
+
+int presetToReframeRenderMode(int preset) {
+    if (preset == 3) {
+        return 2; // Stereographic / 小行星
+    }
+    return 0; // General Perspective (线性 optimalLinearEyez, 广角/超广 optimalEyez)
+}
+
+uint32_t presetToExportReframeProjection(int preset) {
+    if (preset == 1) {
+        return 4; // Linear (optimal_linear_eyez(fov, aspect))
+    }
+    if (preset == 3) {
+        return 2; // Stereographic
+    }
+    return 3; // Natural (optimal_eyez(fov, aspect))
 }
 
 QString policyToCliString(int policy) {
@@ -550,6 +608,37 @@ QVariantList PanoController::renderQueue() const {
     return out;
 }
 
+double PanoController::effectiveEyezForFov(double fovDeg) const {
+    return presetEyez(m_projectionPreset, fovDeg, reframeAspectRatio());
+}
+
+double PanoController::eyez() const {
+    if (hasAnimatedKeyframes() && m_interpEyez >= 0.0) {
+        return std::clamp(m_interpEyez, 0.0, 1.0);
+    }
+    return effectiveEyezForFov(m_fov);
+}
+
+float PanoController::eyezMode() const {
+    if (m_projectionPreset == 1) {
+        return -2.0f; // Rust 端自动调用 optimal_linear_eyez(fov, aspect)
+    }
+    if (m_projectionPreset == 3) {
+        return 1.0f;
+    }
+    return -1.0f; // Rust 端自动调用 optimal_eyez(fov, aspect)
+}
+
+double PanoController::maxFov() const {
+    if (m_projectionPreset == 1) {
+        return 78.0; // 线性模式限定物理直线定焦视场范围 [15°, 78°]（等效 >=14mm 镜头），更大视场归属广角/超广
+    }
+    if (m_projectionPreset >= 2) {
+        return 175.0;
+    }
+    return 165.0;
+}
+
 int PanoController::effectiveViewportMode() const {
     if (m_inspectMode == 1) {
         return 4; // Seam inspect
@@ -560,13 +649,21 @@ int PanoController::effectiveViewportMode() const {
     if (m_inspectMode == 3 || m_aspectIndex == 3) {
         return 3; // Equirectangular (with ROI box if inspectMode == 3 or aspectIndex == 3)
     }
-    if (m_projectionPreset == 2) {
-        return 1; // Equidistant
+    if (hasAnimatedKeyframes()) {
+        return 0; // General Perspective smoothly interpolates eyez across 0..1 (including Stereographic=1.0)
     }
-    if (m_projectionPreset == 3) {
-        return 2; // Stereographic / Tiny Planet
+    return presetToReframeRenderMode(m_projectionPreset);
+}
+
+double PanoController::reframeAspectRatio() const {
+    switch (m_aspectIndex) {
+    case 1:
+        return 9.0 / 16.0;
+    case 2:
+        return 1.0;
+    default:
+        return 16.0 / 9.0;
     }
-    return 0; // Perspective
 }
 
 double PanoController::viewportAspectRatio() const {
@@ -574,16 +671,7 @@ double PanoController::viewportAspectRatio() const {
     if (m == 3 || m == 4 || m == 5) {
         return 2.0;
     }
-    switch (m_aspectIndex) {
-    case 1:
-        return 9.0 / 16.0;
-    case 2:
-        return 1.0;
-    case 3:
-        return 2.0;
-    default:
-        return 16.0 / 9.0;
-    }
+    return reframeAspectRatio();
 }
 
 double PanoController::defaultYaw() const {
@@ -765,6 +853,7 @@ void PanoController::setFov(double v) {
     const double clamped = std::clamp(v, 15.0, maxFov());
     if (std::abs(clamped - m_fov) < 1e-4) return;
     m_fov = clamped;
+    m_interpEyez = -1.0;
     if (m_reframeTrackMode == 0) {
         updateActiveKeyframeFromCamera();
     } else if (m_reframeTrackMode == 2) {
@@ -1065,17 +1154,18 @@ void PanoController::setProjectionPreset(int preset) {
         pushStitchOptions();
         emit stitchOptionsChanged();
     }
+    m_interpEyez = -1.0;
     switch (m_projectionPreset) {
-    case 0: // 广角 Perspective
+    case 0: // 广角 (帕累托最优自动平衡畸变与防拉伸)
         m_fov = 86.0;
         break;
-    case 1: // 线性 Perspective
-        m_fov = 68.0;
+    case 1: // 线性 (对齐 DJI Studio dewarping: ~22mm 标准广角线性视场 + 微球心偏置消除边缘拉伸)
+        m_fov = 54.0;
         break;
-    case 2: // 超广 Equidistant
+    case 2: // 超广 (帕累托最优防拉伸超广角，拒绝鱼眼圆碗畸变)
         m_fov = 115.0;
         break;
-    case 3: // 小行星 Stereographic
+    case 3: // 小行星 Stereographic (eyez=1.0)
         m_fov = 134.0;
         m_pitch = -58.0;
         if (m_reframeTrackMode == 1 && m_hasImuTrack) {
@@ -1117,7 +1207,10 @@ void PanoController::setAspectIndex(int idx) {
     if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
         applySubjectTrackAtPlayhead();
         updateSubjectBoxProjection();
+    } else if (m_reframeTrackMode == 0 && m_keyframes.size() >= 2) {
+        interpolateAtPlayhead();
     }
+    emit cameraChanged();
     emit viewOptionsChanged();
     emit viewportModeChanged();
 }
@@ -1297,6 +1390,7 @@ void PanoController::loadClipEdit(int index) {
     m_pitch = e.pitch;
     m_roll = e.roll;
     m_fov = e.fov;
+    m_interpEyez = -1.0;
     m_reframeTrackMode = e.reframeTrackMode;
     m_imuFollowPitch = e.imuFollowPitch;
     m_imuFollowRoll = e.imuFollowRoll;
@@ -1316,6 +1410,7 @@ void PanoController::loadClipEdit(int index) {
     m_subjectOffsetPitch = e.subjectOffsetPitch;
     m_subjectBaseFov = e.subjectBaseFov;
     m_projectionPreset = e.projectionPreset;
+    m_fov = std::clamp(e.fov, 15.0, maxFov());
     m_aspectIndex = e.aspectIndex;
     m_easingMode = e.easingMode;
     m_stitchMode = e.stitchMode;
@@ -1735,6 +1830,7 @@ void PanoController::resetReframe() {
     m_roll = 0.0;
     m_fov = 86.0;
     m_projectionPreset = 0;
+    m_interpEyez = -1.0;
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         m_imuOffsetYaw = 0.0;
         m_imuOffsetPitch = 0.0;
@@ -1824,6 +1920,7 @@ void PanoController::bakeImuTrackToKeyframes() {
     emit keyframesChanged();
     emit keyframeSelectionChanged();
     emit cameraChanged();
+    emit viewportModeChanged();
 }
 
 void PanoController::startSubjectSelection() {
@@ -1894,6 +1991,7 @@ void PanoController::detectViewportSubjects(double viewAspect) {
         static_cast<float>(m_fov),
         aspect,
         effectiveViewportMode(),
+        static_cast<float>(eyez()),
         0.28f,
         buf.data(),
         kMaxDet);
@@ -2001,6 +2099,7 @@ void PanoController::startSubjectTracking(
     req.fov_deg = static_cast<float>(m_fov);
     req.aspect = static_cast<float>(viewAspect > 0.2 ? viewAspect : viewportAspectRatio());
     req.render_mode = effectiveViewportMode();
+    req.eyez = static_cast<float>(eyez());
     req.target_class_id = static_cast<int16_t>(resolvedClassId);
 
     if (pano_wb_start_subject_tracking(m_engine, &req)) {
@@ -2102,6 +2201,7 @@ void PanoController::bakeSubjectTrackToKeyframes() {
         static_cast<float>(m_subjectBaseFov),
         static_cast<float>(viewportAspectRatio()),
         effectiveViewportMode(),
+        eyezMode(),
         2.0f,
         kMaxBakeCount,
         buf.data());
@@ -2138,6 +2238,7 @@ void PanoController::bakeSubjectTrackToKeyframes() {
     emit keyframesChanged();
     emit keyframeSelectionChanged();
     emit cameraChanged();
+    emit viewportModeChanged();
 }
 
 void PanoController::resetColor() {
@@ -2151,6 +2252,7 @@ void PanoController::resetColor() {
 void PanoController::toggleKeyframeAtPlayhead() {
     if (!hasClips() || m_reframeTrackMode != 0) return;
     pushUndoState();
+    const int prevMode = effectiveViewportMode();
     if (m_activeKfIndex >= 0 && m_activeKfIndex < m_keyframes.size()) {
         m_keyframes.removeAt(m_activeKfIndex);
         m_activeKfIndex = -1;
@@ -2169,6 +2271,9 @@ void PanoController::toggleKeyframeAtPlayhead() {
     }
     syncActiveKeyframe();
     emit keyframesChanged();
+    if (effectiveViewportMode() != prevMode) {
+        emit viewportModeChanged();
+    }
 }
 
 void PanoController::jumpPrevKeyframe() {
@@ -2206,6 +2311,7 @@ void PanoController::selectKeyframe(int index) {
     m_fov = k.fov;
     m_easingMode = k.easing;
     m_projectionPreset = k.projectionPreset;
+    m_interpEyez = -1.0;
     if (m_engine && m_totalFrames > 0) {
         m_frameIndex = static_cast<uint32_t>(std::round(m_playheadPos * std::max<uint32_t>(1, m_totalFrames - 1)));
         pano_wb_seek_frame(m_engine, m_frameIndex);
@@ -2230,7 +2336,8 @@ void PanoController::moveKeyframe(int index, double normalizedPos) {
 
 void PanoController::undo() {
     if (m_undoStack.isEmpty()) return;
-    m_redoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
+    m_redoStack.append({m_yaw, m_pitch, m_roll, m_fov,
+                        m_reframeTrackMode, m_imuFollowPitch,
                         m_imuFollowRoll, m_imuReverse, m_imuSmoothness, m_imuPitchSmoothness,
                         m_imuRollSmoothness, m_imuOffsetYaw, m_imuOffsetPitch, m_imuOffsetRoll,
                         m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
@@ -2238,6 +2345,7 @@ void PanoController::undo() {
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
     const auto s = m_undoStack.takeLast();
     m_yaw = s.yaw; m_pitch = s.pitch; m_roll = s.roll; m_fov = s.fov;
+    m_interpEyez = -1.0;
     m_reframeTrackMode = s.reframeTrackMode;
     if (m_reframeTrackMode == 1 && !m_hasImuTrack) m_reframeTrackMode = 0;
     if (m_reframeTrackMode == 2 && !m_hasSubjectTrack) m_reframeTrackMode = 0;
@@ -2280,7 +2388,8 @@ void PanoController::undo() {
 
 void PanoController::redo() {
     if (m_redoStack.isEmpty()) return;
-    m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
+    m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov,
+                        m_reframeTrackMode, m_imuFollowPitch,
                         m_imuFollowRoll, m_imuReverse, m_imuSmoothness, m_imuPitchSmoothness,
                         m_imuRollSmoothness, m_imuOffsetYaw, m_imuOffsetPitch, m_imuOffsetRoll,
                         m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
@@ -2288,6 +2397,7 @@ void PanoController::redo() {
                         m_projectionPreset, m_trimIn, m_trimOut, m_keyframes});
     const auto s = m_redoStack.takeLast();
     m_yaw = s.yaw; m_pitch = s.pitch; m_roll = s.roll; m_fov = s.fov;
+    m_interpEyez = -1.0;
     m_reframeTrackMode = s.reframeTrackMode;
     if (m_reframeTrackMode == 1 && !m_hasImuTrack) m_reframeTrackMode = 0;
     if (m_reframeTrackMode == 2 && !m_hasSubjectTrack) m_reframeTrackMode = 0;
@@ -2398,6 +2508,7 @@ QString PanoController::serializeKeyframesForExport(int totalFrames) const {
         uint32_t outW = 1920, outH = 1080;
         computeOutputDimensions(outW, outH);
         const float exportAspect = outH > 0 ? static_cast<float>(outW) / static_cast<float>(outH) : 16.0f / 9.0f;
+        const int32_t reframeRenderMode = presetToReframeRenderMode(m_projectionPreset);
         const int32_t written = pano_wb_format_subject_keyframes(
             m_engine,
             static_cast<float>(m_subjectSmoothness),
@@ -2409,7 +2520,8 @@ QString PanoController::serializeKeyframesForExport(int totalFrames) const {
             static_cast<float>(m_roll),
             static_cast<float>(m_subjectBaseFov),
             exportAspect,
-            static_cast<int32_t>(presetToReframeProjection(m_projectionPreset)),
+            reframeRenderMode,
+            eyezMode(),
             buf.data(),
             buf.size());
         if (written > 0) {
@@ -2420,6 +2532,20 @@ QString PanoController::serializeKeyframesForExport(int totalFrames) const {
     if (m_keyframes.size() < 2 || totalFrames <= 1) {
         return QString();
     }
+    uint32_t outW = 1920, outH = 1080;
+    computeOutputDimensions(outW, outH);
+    const double exportAspect = outH > 0 ? static_cast<double>(outW) / static_cast<double>(outH) : 16.0 / 9.0;
+    const bool allAuto = std::all_of(m_keyframes.begin(), m_keyframes.end(), [](const KeyframeData &k) {
+        return k.projectionPreset == 0 || k.projectionPreset == 2;
+    });
+    const bool allLinear = std::all_of(m_keyframes.begin(), m_keyframes.end(), [](const KeyframeData &k) {
+        return k.projectionPreset == 1;
+    });
+    const bool allStereo = std::all_of(m_keyframes.begin(), m_keyframes.end(), [](const KeyframeData &k) {
+        return k.projectionPreset == 3;
+    });
+    const bool emitExplicitEyez = !(allAuto || allLinear || allStereo);
+
     QStringList items;
     items.reserve(m_keyframes.size());
     int64_t lastFrame = -1;
@@ -2429,12 +2555,23 @@ QString PanoController::serializeKeyframesForExport(int totalFrames) const {
             f = lastFrame + 1;
         }
         lastFrame = f;
-        items.append(QStringLiteral("%1:%2:%3:%4:%5")
-                         .arg(f)
-                         .arg(k.yaw, 0, 'f', 2)
-                         .arg(k.pitch, 0, 'f', 2)
-                         .arg(k.roll, 0, 'f', 2)
-                         .arg(k.fov, 0, 'f', 2));
+        if (emitExplicitEyez) {
+            const double kfEyez = presetEyez(k.projectionPreset, k.fov, exportAspect);
+            items.append(QStringLiteral("%1:%2:%3:%4:%5:%6")
+                             .arg(f)
+                             .arg(k.yaw, 0, 'f', 2)
+                             .arg(k.pitch, 0, 'f', 2)
+                             .arg(k.roll, 0, 'f', 2)
+                             .arg(k.fov, 0, 'f', 2)
+                             .arg(std::clamp(kfEyez, 0.0, 1.0), 0, 'f', 4));
+        } else {
+            items.append(QStringLiteral("%1:%2:%3:%4:%5")
+                             .arg(f)
+                             .arg(k.yaw, 0, 'f', 2)
+                             .arg(k.pitch, 0, 'f', 2)
+                             .arg(k.roll, 0, 'f', 2)
+                             .arg(k.fov, 0, 'f', 2));
+        }
     }
     return items.join(QLatin1Char(';'));
 }
@@ -2459,8 +2596,18 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
     job.reframePitchDeg = static_cast<float>(m_pitch);
     job.reframeRollDeg = static_cast<float>(m_roll);
     job.reframeFovDeg = static_cast<float>(m_fov);
-    job.reframeProjection = presetToReframeProjection(m_projectionPreset);
     job.reframeKeyframes = job.reframe ? serializeKeyframesForExport(clip.totalFrames) : QString();
+    if (m_reframeTrackMode == 0 && m_keyframes.size() >= 2) {
+        const bool allLinear = std::all_of(m_keyframes.begin(), m_keyframes.end(), [](const KeyframeData &k) {
+            return k.projectionPreset == 1;
+        });
+        const bool allStereo = std::all_of(m_keyframes.begin(), m_keyframes.end(), [](const KeyframeData &k) {
+            return k.projectionPreset == 3;
+        });
+        job.reframeProjection = allLinear ? 4 : (allStereo ? 2 : 3);
+    } else {
+        job.reframeProjection = presetToExportReframeProjection(m_projectionPreset);
+    }
     job.gopSkip = m_gopSkip;
     job.dlogLut = m_dlogLut;
     job.encoderPolicy = policyToCliString(m_encoderPolicy);
@@ -2639,7 +2786,8 @@ void PanoController::revealFile(const QString &path) const {
 }
 
 void PanoController::pushUndoState() {
-    m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov, m_reframeTrackMode, m_imuFollowPitch,
+    m_undoStack.append({m_yaw, m_pitch, m_roll, m_fov,
+                        m_reframeTrackMode, m_imuFollowPitch,
                         m_imuFollowRoll, m_imuReverse, m_imuSmoothness, m_imuPitchSmoothness,
                         m_imuRollSmoothness, m_imuOffsetYaw, m_imuOffsetPitch, m_imuOffsetRoll,
                         m_subjectFramingMode, m_subjectSmoothness, m_subjectFollowPitch,
@@ -2731,6 +2879,7 @@ void PanoController::applySubjectTrackAtPlayhead() {
         static_cast<float>(m_subjectBaseFov),
         static_cast<float>(viewportAspectRatio()),
         effectiveViewportMode(),
+        eyezMode(),
         &baseYaw,
         &basePitch,
         &targetFov);
@@ -2786,6 +2935,7 @@ void PanoController::updateSubjectBoxProjection() {
         static_cast<float>(m_fov),
         static_cast<float>(viewportAspectRatio()),
         effectiveViewportMode(),
+        static_cast<float>(eyez()),
         &box);
     const bool vis = (ok != 0 && box.visible != 0);
     const bool changed = (vis != m_subjectBoxVisible) ||
@@ -2808,7 +2958,12 @@ void PanoController::updateSubjectBoxProjection() {
 }
 
 bool PanoController::evalKeyframesAtFramePos(
-    double framePos, double &outYaw, double &outPitch, double &outRoll, double &outFov) const {
+    double framePos,
+    double &outYaw,
+    double &outPitch,
+    double &outRoll,
+    double &outFov,
+    double *outEyez) const {
     if (m_keyframes.size() < 2 || m_totalFrames <= 1) {
         return false;
     }
@@ -2845,6 +3000,22 @@ bool PanoController::evalKeyframesAtFramePos(
     outPitch = wrapAngle180(a->pitch + dp * t);
     outRoll = wrapAngle180(a->roll + dr * t);
     outFov = a->fov + (b->fov - a->fov) * t;
+    if (outEyez) {
+        const double aspect = reframeAspectRatio();
+        const bool autoA = (a->projectionPreset == 0 || a->projectionPreset == 2);
+        const bool autoB = (b->projectionPreset == 0 || b->projectionPreset == 2);
+        const bool linA = (a->projectionPreset == 1);
+        const bool linB = (b->projectionPreset == 1);
+        if (autoA && autoB) {
+            *outEyez = optimalEyez(outFov, aspect);
+        } else if (linA && linB) {
+            *outEyez = optimalLinearEyez(outFov, aspect);
+        } else {
+            const double ezA = presetEyez(a->projectionPreset, a->fov, aspect);
+            const double ezB = presetEyez(b->projectionPreset, b->fov, aspect);
+            *outEyez = std::clamp(ezA + (ezB - ezA) * t, 0.0, 1.0);
+        }
+    }
     return true;
 }
 
@@ -2857,16 +3028,22 @@ void PanoController::interpolateAtPlayhead() {
         applySubjectTrackAtPlayhead();
         return;
     }
-    if (m_keyframes.size() < 2) return;
-    const double framePos = m_playheadPos * static_cast<double>(std::max<uint32_t>(1, m_totalFrames - 1));
-    double nextYaw = m_yaw, nextPitch = m_pitch, nextRoll = m_roll, nextFov = m_fov;
-    if (!evalKeyframesAtFramePos(framePos, nextYaw, nextPitch, nextRoll, nextFov)) {
+    if (m_keyframes.size() < 2) {
+        m_interpEyez = -1.0;
         return;
     }
+    const double framePos = m_playheadPos * static_cast<double>(std::max<uint32_t>(1, m_totalFrames - 1));
+    double nextYaw = m_yaw, nextPitch = m_pitch, nextRoll = m_roll, nextFov = m_fov;
+    double nextEyez = eyez();
+    if (!evalKeyframesAtFramePos(framePos, nextYaw, nextPitch, nextRoll, nextFov, &nextEyez)) {
+        return;
+    }
+    const int prevMode = effectiveViewportMode();
     m_yaw = nextYaw;
     m_pitch = nextPitch;
     m_roll = nextRoll;
     m_fov = nextFov;
+    m_interpEyez = nextEyez;
 
     const KeyframeData *a = &m_keyframes.first();
     const KeyframeData *b = &m_keyframes.last();
@@ -2890,7 +3067,7 @@ void PanoController::interpolateAtPlayhead() {
     const bool presetChanged = (nextPreset != m_projectionPreset);
     m_projectionPreset = nextPreset;
     emit cameraChanged();
-    if (presetChanged) {
+    if (presetChanged || effectiveViewportMode() != prevMode) {
         emit viewportModeChanged();
     }
 }
@@ -2924,6 +3101,7 @@ void PanoController::updateActiveKeyframeFromCamera() {
         k.curveY = computeCurveY(m_yaw, m_fov);
         emit keyframesChanged();
     } else if (m_autoKeyframe && !m_keyframes.isEmpty()) {
+        const int prevMode = effectiveViewportMode();
         KeyframeData kf;
         kf.pos = m_playheadPos;
         kf.yaw = m_yaw;
@@ -2937,6 +3115,9 @@ void PanoController::updateActiveKeyframeFromCamera() {
         sortKeyframes();
         syncActiveKeyframe();
         emit keyframesChanged();
+        if (effectiveViewportMode() != prevMode) {
+            emit viewportModeChanged();
+        }
     }
 }
 

@@ -139,6 +139,8 @@ pub struct DirectReframeKernelParameters {
     pub edge_ext_alpha_ratio: f32,
     /// CPST 过渡淡入权重 `[0, 1]`。
     pub cpst_weight: f32,
+    /// 球面偏置透视后移系数 `eyez ∈ [0, 1]`（仅 `Perspective` 读取；`Natural` 由 `fov_deg` 自动推导）。
+    pub eyez: f32,
     /// 合成取景旋转矩阵 `M_reframe = M_global · B · R_view`（行主序 9 个 f32）。
     pub m_reframe: [f32; 9],
 }
@@ -158,14 +160,15 @@ impl Default for DirectReframeKernelParameters {
             ext_alpha_ratio: 0.0,
             edge_ext_alpha_ratio: 0.0,
             cpst_weight: 0.0,
+            eyez: 0.0,
             m_reframe: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
         }
     }
 }
 
 impl DirectReframeKernelParameters {
-    /// 参数块总字节数（21 个 4 字节标量）。
-    pub const BYTES: usize = 21 * 4;
+    /// 参数块总字节数（22 个 4 字节标量）。
+    pub const BYTES: usize = 22 * 4;
 
     /// 序列化为本机字节序。
     #[must_use]
@@ -188,6 +191,7 @@ impl DirectReframeKernelParameters {
             self.ext_alpha_ratio,
             self.edge_ext_alpha_ratio,
             self.cpst_weight,
+            self.eyez,
         ] {
             out.extend_from_slice(&f.to_ne_bytes());
         }
@@ -225,9 +229,10 @@ impl DirectReframeKernelParameters {
         let ext_alpha_ratio = read_f32(9)?;
         let edge_ext_alpha_ratio = read_f32(10)?;
         let cpst_weight = read_f32(11)?;
+        let eyez = read_f32(12)?;
         let mut m_reframe = [0.0_f32; 9];
         for (i, slot) in m_reframe.iter_mut().enumerate() {
-            *slot = read_f32(12 + i)?;
+            *slot = read_f32(13 + i)?;
         }
         Some(Self {
             output_width,
@@ -242,6 +247,7 @@ impl DirectReframeKernelParameters {
             ext_alpha_ratio,
             edge_ext_alpha_ratio,
             cpst_weight,
+            eyez,
             m_reframe,
         })
     }
@@ -490,6 +496,7 @@ pub fn render_direct_reframe_rgba16f_host(
     let camera = ReframeCamera {
         fov_deg: params.fov_deg,
         projection,
+        eyez: params.eyez,
         ..ReframeCamera::default()
     };
     let aspect = out_w as f32 / out_h as f32;
@@ -595,6 +602,7 @@ mod tests {
             ext_alpha_ratio: 0.05,
             edge_ext_alpha_ratio: 0.01,
             cpst_weight: 0.75,
+            eyez: 0.65,
             m_reframe: [0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         };
         let encoded = dr.to_bytes();
@@ -879,17 +887,20 @@ mod tests {
             ..ImageDescriptor::default()
         };
 
-        for projection in [
-            ReframeProjection::Perspective,
-            ReframeProjection::Equidistant,
-            ReframeProjection::Stereographic,
+        for (projection, fov_deg, eyez) in [
+            (ReframeProjection::Perspective, 95.0_f32, 0.0_f32),
+            (ReframeProjection::Perspective, 122.0_f32, 0.65_f32),
+            (ReframeProjection::Natural, 120.0_f32, 0.0_f32),
+            (ReframeProjection::Equidistant, 95.0_f32, 0.0_f32),
+            (ReframeProjection::Stereographic, 95.0_f32, 0.0_f32),
         ] {
             let camera = ReframeCamera {
                 yaw_deg: 25.0,
                 pitch_deg: 5.0,
                 roll_deg: -10.0,
-                fov_deg: 95.0,
+                fov_deg,
                 projection,
+                eyez,
             };
             let Ok(m_reframe) = camera.compose_reframe_matrix(&GlobalRotation3::default()) else {
                 return;
@@ -909,6 +920,7 @@ mod tests {
                 ext_alpha_ratio: 0.0,
                 edge_ext_alpha_ratio: 0.0,
                 cpst_weight: 0.0,
+                eyez: camera.eyez,
                 m_reframe,
             };
 

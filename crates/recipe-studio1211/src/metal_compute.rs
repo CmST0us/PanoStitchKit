@@ -1215,8 +1215,22 @@ impl Studio1211MetalCompute {
 
         let aspect = params.output_width as f32 / params.output_height as f32;
         let half_fov = params.fov_deg.to_radians() * 0.5;
-        let tan_half_y = half_fov.tan();
-        let tan_half_x = tan_half_y * aspect;
+        let proj = pano_contracts::ReframeProjection::from_u32(params.projection)
+            .unwrap_or(pano_contracts::ReframeProjection::Perspective);
+        let ez = pano_contracts::ReframeCamera {
+            fov_deg: params.fov_deg,
+            projection: proj,
+            eyez: params.eyez,
+            ..pano_contracts::ReframeCamera::default()
+        }
+        .effective_eyez_for_aspect(aspect);
+        let scale_y = if ez <= 1e-6 {
+            half_fov.tan()
+        } else {
+            let (sh, ch) = half_fov.sin_cos();
+            sh / (ch + ez).max(1e-5)
+        };
+        let scale_x = scale_y * aspect;
         let stereo_scale = (half_fov * 0.5).tan();
         let m = params.m_reframe;
 
@@ -1226,8 +1240,8 @@ impl Studio1211MetalCompute {
             *bt709_limited_parameters()
         };
         let uniforms = DirectReframeUniforms {
-            m_row0: [m[0], m[1], m[2], tan_half_x],
-            m_row1: [m[3], m[4], m[5], tan_half_y],
+            m_row0: [m[0], m[1], m[2], scale_x],
+            m_row1: [m[3], m[4], m[5], scale_y],
             m_row2: [m[6], m[7], m[8], aspect],
             dims_proj: [
                 params.output_width,
@@ -1242,7 +1256,7 @@ impl Studio1211MetalCompute {
                 params.ext_alpha_ratio,
                 params.edge_ext_alpha_ratio,
             ],
-            blend_params: [cpst_weight, half_fov, stereo_scale, 0.0],
+            blend_params: [cpst_weight, half_fov, stereo_scale, ez],
             bt709: eye_ycbcr,
             encode_ycbcr,
         };

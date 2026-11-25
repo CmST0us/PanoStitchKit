@@ -69,6 +69,7 @@ Rectangle {
                     pitch: root.controller ? root.controller.pitch : 0
                     roll: root.controller ? root.controller.roll : 0
                     fov: root.controller ? root.controller.fov : 86
+                    eyez: root.controller ? root.controller.eyez : 0.5549
                     abCompare: root.controller ? root.controller.abCompare : false
                     abSplit: root.controller ? root.controller.abSplit : 0.5
                     dlogLut: root.controller ? root.controller.dlogLut : false
@@ -681,6 +682,7 @@ Rectangle {
                         yaw: root.controller ? root.controller.yaw : 0
                         pitch: root.controller ? root.controller.pitch : 0
                         fov: root.controller ? root.controller.fov : 86
+                        eyez: root.controller ? root.controller.eyez : 0.5549
                         frameGeneration: minimapBox.visible && root.controller ? root.controller.frameGeneration : 0
                     }
 

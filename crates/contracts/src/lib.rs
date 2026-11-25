@@ -67,7 +67,7 @@ pub use reframe::{
     EyeRole, FrameStitchDirective, FrustumVisibilityPlanner, GopDecodeEntry, RawFrameVisibility,
     ReframeCamera, ReframeInterpolation, ReframeKeyframe, ReframeProjection, ReframeTrack,
     RequiredEyes, SeamArc, SeamColumnRoi, VisibilityPlanOptions, VisibilitySummary,
-    sphere_direction_to_cylinder_uv,
+    auto_eyez_for_fov, optimal_eyez, optimal_linear_eyez, sphere_direction_to_cylinder_uv,
 };
 pub use resource::{
     AllocationId, Generation, ResourceDescriptor, ResourceLease, ResourceOwner, WritableLease,

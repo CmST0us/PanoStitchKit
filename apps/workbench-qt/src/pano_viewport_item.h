@@ -16,6 +16,7 @@ class PanoViewportItem : public QQuickRhiItem {
     Q_PROPERTY(double pitch READ pitch WRITE setPitch NOTIFY paramsChanged)
     Q_PROPERTY(double roll READ roll WRITE setRoll NOTIFY paramsChanged)
     Q_PROPERTY(double fov READ fov WRITE setFov NOTIFY paramsChanged)
+    Q_PROPERTY(double eyez READ eyez WRITE setEyez NOTIFY paramsChanged)
     Q_PROPERTY(bool abCompare READ abCompare WRITE setAbCompare NOTIFY paramsChanged)
     Q_PROPERTY(double abSplit READ abSplit WRITE setAbSplit NOTIFY paramsChanged)
     Q_PROPERTY(bool dlogLut READ dlogLut WRITE setDlogLut NOTIFY paramsChanged)
@@ -48,6 +49,9 @@ public:
 
     double fov() const { return m_fov; }
     void setFov(double v);
+
+    double eyez() const { return m_eyez; }
+    void setEyez(double v);
 
     bool abCompare() const { return m_abCompare; }
     void setAbCompare(bool v);
@@ -95,6 +99,7 @@ private:
     double m_pitch = -3.0;
     double m_roll = 0.0;
     double m_fov = 86.0;
+    double m_eyez = 0.6122;
     bool m_abCompare = false;
     double m_abSplit = 0.5;
     bool m_dlogLut = true;

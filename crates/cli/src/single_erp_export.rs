@@ -114,6 +114,7 @@ pub(crate) fn run_single_stream_export(
                 roll_deg: options.reframe_roll_deg,
                 fov_deg: options.reframe_fov_deg,
                 projection: options.reframe_projection,
+                eyez: 0.0,
             })?
         } else {
             parse_reframe_keyframes(&options.reframe_keyframes, options.reframe_projection)?

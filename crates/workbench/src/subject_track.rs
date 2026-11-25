@@ -107,8 +107,10 @@ pub struct ViewportCamera {
     pub roll_deg: f32,
     pub fov_deg: f32,
     pub aspect: f32,
-    /// `0=Perspective, 1=Equidistant, 2=Stereographic, 3=Equirectangular`
+    /// `0=Perspective/GeneralPerspective, 1=Equidistant, 2=Stereographic, 3=Equirectangular`
     pub render_mode: i32,
+    /// 球面偏置透视防拉伸系数 `eyez ∈ [0.0, 1.0]`（当 `render_mode == 0` 时生效）。
+    pub eyez: f32,
 }
 
 impl Default for ViewportCamera {
@@ -120,7 +122,24 @@ impl Default for ViewportCamera {
             fov_deg: 86.0,
             aspect: 16.0 / 9.0,
             render_mode: 0,
+            eyez: 0.0,
         }
+    }
+}
+
+/// 根据 `eyez_mode` 求取实际 `eyez ∈ [0.0, 1.0]`：
+/// - `<= -1.5`（`-2.0`）：线性去畸变模式，调用 [`pano_contracts::optimal_linear_eyez`]；
+/// - `< 0.0`（`-1.0`）：广角/超广模式，调用 [`pano_contracts::optimal_eyez`]；
+/// - `>= 0.0`：显式预设值（如小行星 `1.0` 或纯针孔 `0.0`）。
+#[inline]
+#[must_use]
+pub fn resolve_eyez_for_mode(fov_deg: f32, aspect: f32, eyez_mode: f32) -> f32 {
+    if eyez_mode <= -1.5 {
+        pano_contracts::optimal_linear_eyez(fov_deg, aspect)
+    } else if eyez_mode < 0.0 {
+        pano_contracts::optimal_eyez(fov_deg, aspect)
+    } else {
+        eyez_mode.clamp(0.0, 1.0)
     }
 }
 
@@ -289,7 +308,14 @@ fn world_ray_to_cam(d_world: [f32; 3], yaw_deg: f32, pitch_deg: f32, roll_deg: f
 
 /// 视口屏幕坐标 `(u, v) ∈ [0, 1]²` → 相机本地单位射线（仅适用于 `render_mode ∈ {0, 1, 2}`）。
 #[must_use]
-pub fn unproject_cam_ray(u: f32, v: f32, fov_deg: f32, aspect: f32, render_mode: i32) -> [f32; 3] {
+pub fn unproject_cam_ray(
+    u: f32,
+    v: f32,
+    fov_deg: f32,
+    aspect: f32,
+    render_mode: i32,
+    eyez: f32,
+) -> [f32; 3] {
     let half_fov = fov_deg.clamp(10.0, 175.0).to_radians() * 0.5;
     let asp = aspect.max(0.2);
     let ndc_x = u * 2.0 - 1.0;
@@ -319,9 +345,21 @@ pub fn unproject_cam_ray(u: f32, v: f32, fov_deg: f32, aspect: f32, render_mode:
             [2.0 * px / denom, 2.0 * py / denom, (1.0 - r2) / denom]
         }
         _ => {
-            // Perspective (rectilinear)
-            let tan_y = half_fov.min(78.0_f32.to_radians()).tan();
-            normalize3([ndc_x * tan_y * asp, ndc_y * tan_y, 1.0]).unwrap_or([0.0, 0.0, 1.0])
+            // General Perspective (eyez == 0 为纯直线针孔透视，eyez > 0 为球面偏置防拉伸透视)
+            let ez = eyez.clamp(0.0, 1.0);
+            if ez <= 1e-6 {
+                let tan_y = half_fov.min(78.0_f32.to_radians()).tan();
+                return normalize3([ndc_x * tan_y * asp, ndc_y * tan_y, 1.0])
+                    .unwrap_or([0.0, 0.0, 1.0]);
+            }
+            let (sh, ch) = half_fov.sin_cos();
+            let scale_y = sh / (ch + ez).max(1e-5);
+            let px = ndc_x * asp * scale_y;
+            let py = ndc_y * scale_y;
+            let r2 = px * px + py * py;
+            let disc = (1.0 + r2 * (1.0 - ez * ez)).max(0.0);
+            let s = (ez + disc.sqrt()) / (1.0 + r2);
+            normalize3([s * px, s * py, s - ez]).unwrap_or([0.0, 0.0, 1.0])
         }
     }
 }
@@ -336,7 +374,7 @@ pub fn unproject_viewport_uv(u: f32, v: f32, cam: ViewportCamera) -> [f32; 3] {
         let (slat, clat) = lat.sin_cos();
         return [slon * clat, -slat, clon * clat];
     }
-    let d_cam = unproject_cam_ray(u, v, cam.fov_deg, cam.aspect, cam.render_mode);
+    let d_cam = unproject_cam_ray(u, v, cam.fov_deg, cam.aspect, cam.render_mode, cam.eyez);
     cam_ray_to_world(d_cam, cam.yaw_deg, cam.pitch_deg, cam.roll_deg)
 }
 
@@ -383,15 +421,29 @@ pub fn project_sphere_to_viewport_uv(d_world: [f32; 3], cam: ViewportCamera) -> 
             (px / (asp * scale), py / scale)
         }
         _ => {
-            // Perspective
-            if d_cam[2] <= 0.04 {
-                return None;
+            // General Perspective
+            let ez = cam.eyez.clamp(0.0, 1.0);
+            if ez <= 1e-6 {
+                if d_cam[2] <= 0.04 {
+                    return None;
+                }
+                let tan_y = half_fov.min(78.0_f32.to_radians()).tan().max(1e-5);
+                (
+                    (d_cam[0] / d_cam[2]) / (tan_y * asp),
+                    (d_cam[1] / d_cam[2]) / tan_y,
+                )
+            } else {
+                let denom = d_cam[2] + ez;
+                if denom <= 0.02 {
+                    return None;
+                }
+                let (sh, ch) = half_fov.sin_cos();
+                let scale_y = (sh / (ch + ez).max(1e-5)).max(1e-5);
+                (
+                    d_cam[0] / (denom * scale_y * asp),
+                    d_cam[1] / (denom * scale_y),
+                )
             }
-            let tan_y = half_fov.min(78.0_f32.to_radians()).tan().max(1e-5);
-            (
-                (d_cam[0] / d_cam[2]) / (tan_y * asp),
-                (d_cam[1] / d_cam[2]) / tan_y,
-            )
         }
     };
 
@@ -413,6 +465,7 @@ pub fn solve_framing_camera_angles(
     fov_deg: f32,
     aspect: f32,
     render_mode: i32,
+    eyez: f32,
 ) -> (f32, f32) {
     if framing == SubjectFramingMode::Center || render_mode >= 3 {
         return (
@@ -422,7 +475,7 @@ pub fn solve_framing_camera_angles(
     }
 
     let (u_t, v_t) = framing.target_uv();
-    let d_cam = unproject_cam_ray(u_t, v_t, fov_deg, aspect, render_mode);
+    let d_cam = unproject_cam_ray(u_t, v_t, fov_deg, aspect, render_mode, eyez);
     let p = yaw_pitch_deg_to_dir(subj_yaw_deg, subj_pitch_deg);
 
     // 解 R_pitch(theta) * d_cam 的 y 分量等于 p[1]：
@@ -2008,6 +2061,7 @@ impl SmoothedSubjectTrack {
         base_fov_deg: f32,
         aspect: f32,
         render_mode: i32,
+        eyez_mode: f32,
     ) -> (f32, f32, f32) {
         let (subj_yaw, subj_pitch, aw, ah, _) = self.sample_subject_subframe(frame_pos);
         let use_pitch = if follow_pitch {
@@ -2024,6 +2078,7 @@ impl SmoothedSubjectTrack {
         } else {
             base_fov_deg.clamp(15.0, 175.0)
         };
+        let eyez = resolve_eyez_for_mode(target_fov, aspect, eyez_mode);
 
         let (cam_yaw, cam_pitch) = solve_framing_camera_angles(
             subj_yaw,
@@ -2032,6 +2087,7 @@ impl SmoothedSubjectTrack {
             target_fov,
             aspect,
             render_mode,
+            eyez,
         );
         (cam_yaw, cam_pitch, target_fov)
     }
@@ -2090,6 +2146,7 @@ impl SmoothedSubjectTrack {
         base_fov_deg: f32,
         aspect: f32,
         render_mode: i32,
+        eyez_mode: f32,
         max_error_deg: f32,
         max_count: usize,
     ) -> Vec<ImuKeyframePoint> {
@@ -2110,6 +2167,7 @@ impl SmoothedSubjectTrack {
                 base_fov_deg,
                 aspect,
                 render_mode,
+                eyez_mode,
             );
             let y_w = wrap_angle_180(by + offset_yaw_deg);
             let y_cont = if i == 0 {
@@ -2179,7 +2237,7 @@ impl SmoothedSubjectTrack {
             .collect()
     }
 
-    /// 序列化为 `pano-export --reframe-keyframes` 所需的 `frame:yaw:pitch:roll:fov;...` 格式。
+    /// 序列化为 `pano-export --reframe-keyframes` 所需的 `frame:yaw:pitch:roll:fov:eyez;...` 格式。
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn format_reframe_keyframes(
@@ -2193,6 +2251,7 @@ impl SmoothedSubjectTrack {
         base_fov_deg: f32,
         aspect: f32,
         render_mode: i32,
+        eyez_mode: f32,
     ) -> String {
         let kfs = self.simplify_keyframes(
             framing,
@@ -2204,22 +2263,28 @@ impl SmoothedSubjectTrack {
             base_fov_deg,
             aspect,
             render_mode,
+            eyez_mode,
             0.35,
             240,
         );
         if kfs.len() < 2 {
             return String::new();
         }
-        let mut out = String::with_capacity(kfs.len() * 34);
+        let mut out = String::with_capacity(kfs.len() * 42);
         for (i, kf) in kfs.iter().enumerate() {
             if i > 0 {
                 out.push(';');
             }
+            let ez = match render_mode {
+                1 => 0.0,
+                2 => 1.0,
+                _ => resolve_eyez_for_mode(kf.fov_deg, aspect, eyez_mode),
+            };
             use std::fmt::Write as _;
             let _ = write!(
                 out,
-                "{}:{:.2}:{:.2}:{:.2}:{:.2}",
-                kf.frame, kf.yaw_deg, kf.pitch_deg, kf.roll_deg, kf.fov_deg
+                "{}:{:.2}:{:.2}:{:.2}:{:.2}:{:.4}",
+                kf.frame, kf.yaw_deg, kf.pitch_deg, kf.roll_deg, kf.fov_deg, ez
             );
         }
         out
@@ -2767,6 +2832,16 @@ mod tests {
                 fov_deg: 86.0,
                 aspect: 16.0 / 9.0,
                 render_mode: 0,
+                eyez: 0.0,
+            },
+            ViewportCamera {
+                yaw_deg: -54.0,
+                pitch_deg: 14.0,
+                roll_deg: -6.0,
+                fov_deg: 122.0,
+                aspect: 16.0 / 9.0,
+                render_mode: 0,
+                eyez: 0.88,
             },
             ViewportCamera {
                 yaw_deg: -125.0,
@@ -2775,6 +2850,7 @@ mod tests {
                 fov_deg: 115.0,
                 aspect: 16.0 / 9.0,
                 render_mode: 1,
+                eyez: 0.0,
             },
             ViewportCamera {
                 yaw_deg: 168.0,
@@ -2783,6 +2859,7 @@ mod tests {
                 fov_deg: 134.0,
                 aspect: 1.0,
                 render_mode: 2,
+                eyez: 1.0,
             },
             ViewportCamera {
                 yaw_deg: 0.0,
@@ -2791,6 +2868,7 @@ mod tests {
                 fov_deg: 90.0,
                 aspect: 2.0,
                 render_mode: 3,
+                eyez: 0.0,
             },
         ];
 
@@ -2802,8 +2880,9 @@ mod tests {
                         project_sphere_to_viewport_uv(ray, cam).expect("projected point visible");
                     assert!(
                         (pu - u).abs() < 1e-3 && (pv - v).abs() < 1e-3,
-                        "mode={} ({u},{v}) -> ({pu},{pv})",
-                        cam.render_mode
+                        "mode={} eyez={} ({u},{v}) -> ({pu},{pv})",
+                        cam.render_mode,
+                        cam.eyez
                     );
                 }
             }
@@ -2824,10 +2903,14 @@ mod tests {
                 (-165.0, -35.0),
                 (48.0, 44.0),
             ] {
-                for &mode in &[0i32, 1i32] {
-                    let fov = if mode == 0 { 86.0 } else { 115.0 };
+                for &(mode, fov, eyez) in &[
+                    (0i32, 86.0_f32, 0.0_f32),
+                    (0i32, 118.0_f32, 0.88_f32),
+                    (1i32, 115.0_f32, 0.0_f32),
+                ] {
                     let aspect = 16.0 / 9.0;
-                    let (cy, cp) = solve_framing_camera_angles(sy, sp, framing, fov, aspect, mode);
+                    let (cy, cp) =
+                        solve_framing_camera_angles(sy, sp, framing, fov, aspect, mode, eyez);
                     let cam = ViewportCamera {
                         yaw_deg: cy,
                         pitch_deg: cp,
@@ -2835,6 +2918,7 @@ mod tests {
                         fov_deg: fov,
                         aspect,
                         render_mode: mode,
+                        eyez,
                     };
                     let subj_dir = yaw_pitch_deg_to_dir(sy, sp);
                     let (pu, pv) =
@@ -2977,6 +3061,7 @@ mod tests {
             86.0,
             16.0 / 9.0,
             0,
+            -1.0,
             1.5,
             24,
         );
@@ -2991,6 +3076,7 @@ mod tests {
             86.0,
             16.0 / 9.0,
             0,
+            -1.0,
         );
         assert!(formatted.contains(';'));
     }

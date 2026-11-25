@@ -112,7 +112,7 @@ struct RenderJob {
     float reframePitchDeg = 0.0f;
     float reframeRollDeg = 0.0f;
     float reframeFovDeg = 86.0f;
-    uint32_t reframeProjection = 0; // 0=perspective, 1=equidistant, 2=stereographic
+    uint32_t reframeProjection = 3; // 0=perspective, 1=equidistant, 2=stereographic, 3=natural, 4=linear
     QString reframeKeyframes;
     bool gopSkip = true;
     bool dlogLut = false;
@@ -183,6 +183,7 @@ class PanoController : public QObject {
     Q_PROPERTY(double pitch READ pitch WRITE setPitch NOTIFY cameraChanged)
     Q_PROPERTY(double roll READ roll WRITE setRoll NOTIFY cameraChanged)
     Q_PROPERTY(double fov READ fov WRITE setFov NOTIFY cameraChanged)
+    Q_PROPERTY(double eyez READ eyez NOTIFY cameraChanged)
     Q_PROPERTY(double maxFov READ maxFov NOTIFY viewportModeChanged)
     Q_PROPERTY(double defaultYaw READ defaultYaw NOTIFY currentClipChanged)
     Q_PROPERTY(double defaultPitch READ defaultPitch NOTIFY currentClipChanged)
@@ -323,7 +324,10 @@ public:
     double pitch() const { return m_pitch; }
     double roll() const { return m_roll; }
     double fov() const { return m_fov; }
-    double maxFov() const { return (m_projectionPreset >= 2) ? 175.0 : 150.0; }
+    double eyez() const;
+    double effectiveEyezForFov(double fovDeg) const;
+    float eyezMode() const;
+    double maxFov() const;
     double defaultYaw() const;
     double defaultPitch() const;
     double refYaw() const {
@@ -422,7 +426,12 @@ public:
     QVariantList keyframesVariant() const;
     bool hasAnimatedKeyframes() const { return m_reframeTrackMode == 0 && m_keyframes.size() >= 2; }
     bool evalKeyframesAtFramePos(
-        double framePos, double &outYaw, double &outPitch, double &outRoll, double &outFov) const;
+        double framePos,
+        double &outYaw,
+        double &outPitch,
+        double &outRoll,
+        double &outFov,
+        double *outEyez = nullptr) const;
     bool onKeyframe() const { return m_activeKfIndex >= 0; }
     int activeKeyframeIndex() const { return m_activeKfIndex; }
     bool canUndo() const { return !m_undoStack.isEmpty(); }
@@ -445,6 +454,7 @@ public:
 
     int effectiveViewportMode() const;
     double viewportAspectRatio() const;
+    double reframeAspectRatio() const;
 
     // Property setters
     void setPlayheadPos(double pos);
@@ -619,6 +629,7 @@ private:
     double m_pitch = 0.0;
     double m_roll = 0.0;
     double m_fov = 86.0;
+    double m_interpEyez = -1.0; // >= 0 only during cross-preset keyframe transition
     int m_reframeTrackMode = 0; // 0=关键帧, 1=移动跟随(IMU), 2=主体跟踪
     bool m_imuFollowPitch = false;
     bool m_imuFollowRoll = false;

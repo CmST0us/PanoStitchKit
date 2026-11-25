@@ -24,11 +24,12 @@ struct PskDrBt709 {
 };
 
 struct PskDrUniforms {
-    // 行主序 M_reframe = M_global * B * R_view；w 分量分别打包 tan_half_x、tan_half_y、aspect。
+    // 行主序 M_reframe = M_global * B * R_view；w 分量分别打包 scale_x、scale_y、aspect。
     float4 m_row0;
     float4 m_row1;
     float4 m_row2;
-    // x = out_width, y = out_height, z = projection (0=Perspective, 1=Equidistant, 2=Stereographic),
+    // x = out_width, y = out_height,
+    // z = projection (0=Perspective/GeneralPerspective, 1=Equidistant, 2=Stereographic, 3=Natural),
     // w = flags:
     //   bit 0 (1): has_seam（本帧是否采样 seam）
     //   bit 1 (2): p010_eyes（输入双眼是否为原生 P010 双平面）
@@ -39,7 +40,7 @@ struct PskDrUniforms {
     uint4  mesh_dims;
     // x = stitch_width, y = texture_scale, z = ext_alpha_ratio, w = edge_ext_alpha_ratio
     float4 stitch_params;
-    // x = cpst_weight, y = half_fov_rad, z = stereo_scale, w = 0
+    // x = cpst_weight, y = half_fov_rad, z = stereo_scale, w = eyez (0..1)
     float4 blend_params;
     PskDrBt709 bt709;
     PskDrBt709 encode_ycbcr;
@@ -199,10 +200,6 @@ inline float3 psk_dr_apply_cpst(
 inline float3 psk_dr_camera_ray(uint2 px, constant PskDrUniforms& u) {
     float2 ndc = (float2(px) + 0.5f) / float2(u.dims_proj.xy) * 2.0f - 1.0f;
     uint proj = u.dims_proj.z;
-    if (proj == 0u) {
-        float3 d = float3(ndc.x * u.m_row0.w, ndc.y * u.m_row1.w, 1.0f);
-        return normalize(d);
-    }
     if (proj == 1u) {
         float px_a = ndc.x * u.m_row2.w;
         float py_a = ndc.y;
@@ -215,13 +212,26 @@ inline float3 psk_dr_camera_ray(uint2 px, constant PskDrUniforms& u) {
         }
         return float3(0.0f, 0.0f, 1.0f);
     }
-    // Stereographic / 小行星
-    float scale = u.blend_params.z;
-    float px_s = ndc.x * u.m_row2.w * scale;
-    float py_s = ndc.y * scale;
-    float r_sq = px_s * px_s + py_s * py_s;
-    float inv = 1.0f / (1.0f + r_sq);
-    return float3(2.0f * px_s * inv, 2.0f * py_s * inv, (1.0f - r_sq) * inv);
+    if (proj == 2u) {
+        // Stereographic / 小行星
+        float scale = u.blend_params.z;
+        float px_s = ndc.x * u.m_row2.w * scale;
+        float py_s = ndc.y * scale;
+        float r_sq = px_s * px_s + py_s * py_s;
+        float inv = 1.0f / (1.0f + r_sq);
+        return float3(2.0f * px_s * inv, 2.0f * py_s * inv, (1.0f - r_sq) * inv);
+    }
+    // Perspective (proj == 0) / Natural (proj == 3) / Linear (proj == 4): General Perspective 球面偏置防拉伸模型
+    float ez = clamp(u.blend_params.w, 0.0f, 1.0f);
+    float px_p = ndc.x * u.m_row0.w;
+    float py_p = ndc.y * u.m_row1.w;
+    if (ez <= 1e-6f) {
+        return normalize(float3(px_p, py_p, 1.0f));
+    }
+    float r_sq = px_p * px_p + py_p * py_p;
+    float disc = max(0.0f, 1.0f + r_sq * (1.0f - ez * ez));
+    float s = (ez + sqrt(disc)) / (1.0f + r_sq);
+    return normalize(float3(s * px_p, s * py_p, s - ez));
 }
 
 inline float3 psk_dr_sample_reframe_rgb(

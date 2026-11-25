@@ -1223,6 +1223,7 @@ pub struct PanoSubjectTrackRequestC {
     pub fov_deg: f32,
     pub aspect: f32,
     pub render_mode: i32,
+    pub eyez: f32,
     /// 可选 COCO 类别编号（`-1` 自动识别/通用目标，`0..=79` 已知 COCO 类别）。
     pub target_class_id: i16,
     pub _pad_cls: [u8; 2],
@@ -1295,6 +1296,7 @@ pub unsafe extern "C" fn pano_wb_detect_viewport_subjects(
     fov_deg: f32,
     aspect: f32,
     render_mode: i32,
+    eyez: f32,
     conf_thresh: f32,
     out_subjects: *mut PanoDetectedSubjectC,
     max_count: u32,
@@ -1311,6 +1313,7 @@ pub unsafe extern "C" fn pano_wb_detect_viewport_subjects(
         fov_deg,
         aspect,
         render_mode,
+        eyez,
     };
     let dets = engine.detect_viewport_subjects(cam, conf_thresh);
     let n = dets.len().min(max_count as usize);
@@ -1366,6 +1369,7 @@ pub unsafe extern "C" fn pano_wb_start_subject_tracking(
             fov_deg: r.fov_deg,
             aspect: r.aspect,
             render_mode: r.render_mode,
+            eyez: r.eyez,
         },
         target_class_id: r.target_class_id,
     };
@@ -1448,6 +1452,7 @@ pub unsafe extern "C" fn pano_wb_eval_subject_track_subframe(
     base_fov_deg: f32,
     aspect: f32,
     render_mode: i32,
+    eyez_mode: f32,
     out_yaw_deg: *mut f32,
     out_pitch_deg: *mut f32,
     out_fov_deg: *mut f32,
@@ -1466,6 +1471,7 @@ pub unsafe extern "C" fn pano_wb_eval_subject_track_subframe(
         base_fov_deg,
         aspect,
         render_mode,
+        eyez_mode,
     ) else {
         return 0;
     };
@@ -1500,6 +1506,7 @@ pub unsafe extern "C" fn pano_wb_project_subject_box(
     fov_deg: f32,
     aspect: f32,
     render_mode: i32,
+    eyez: f32,
     out_box: *mut PanoSubjectBoxC,
 ) -> u8 {
     if wb.is_null() || out_box.is_null() {
@@ -1514,6 +1521,7 @@ pub unsafe extern "C" fn pano_wb_project_subject_box(
         fov_deg,
         aspect,
         render_mode,
+        eyez,
     };
     let Some(b) = engine.project_subject_box(frame_pos, smoothness, cam) else {
         // SAFETY: 调用方保证可写。
@@ -1579,6 +1587,7 @@ pub unsafe extern "C" fn pano_wb_bake_subject_keyframes(
     base_fov_deg: f32,
     aspect: f32,
     render_mode: i32,
+    eyez_mode: f32,
     max_error_deg: f32,
     max_count: u32,
     out_kfs: *mut PanoImuKeyframeC,
@@ -1599,6 +1608,7 @@ pub unsafe extern "C" fn pano_wb_bake_subject_keyframes(
         base_fov_deg,
         aspect,
         render_mode,
+        eyez_mode,
         max_error_deg,
         max_count as usize,
     );
@@ -1637,6 +1647,7 @@ pub unsafe extern "C" fn pano_wb_format_subject_keyframes(
     base_fov_deg: f32,
     aspect: f32,
     render_mode: i32,
+    eyez_mode: f32,
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> i32 {
@@ -1656,6 +1667,7 @@ pub unsafe extern "C" fn pano_wb_format_subject_keyframes(
         base_fov_deg,
         aspect,
         render_mode,
+        eyez_mode,
     );
     // SAFETY: 调用方保证可写。
     let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, out_cap) };

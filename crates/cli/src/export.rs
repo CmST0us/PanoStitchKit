@@ -172,7 +172,7 @@ impl Default for Options {
             reframe_pitch_deg: 0.0,
             reframe_roll_deg: 0.0,
             reframe_fov_deg: 90.0,
-            reframe_projection: ReframeProjection::Perspective,
+            reframe_projection: ReframeProjection::Natural,
             reframe_keyframes: String::new(),
             no_gop_skip: false,
             lens_mode: LensMode::Auto,
@@ -197,7 +197,7 @@ fn print_usage() {
         --reframe-pitch DEG  虚拟相机俯仰角（度，默认 0）\n  \
         --reframe-roll DEG   虚拟相机滚转角（度，默认 0）\n  \
         --reframe-fov DEG    虚拟相机垂直视场角（度，默认 90）\n  \
-        --reframe-projection <perspective|equidistant|stereographic> 取景投影（默认 perspective）\n  \
+        --reframe-projection <natural|linear|perspective|equidistant|stereographic> 取景投影（默认 natural 自动平衡畸变与防拉伸）\n  \
         --reframe-keyframes SPEC 关键帧轨道 frame:yaw:pitch:roll:fov[;...]\n  \
         --no-gop-skip        关闭 GOP 级单目解码跳过（诊断对比用）\n  \
         --no-color-adjust    不做逐列颜色补偿（默认启用）\n  \
@@ -236,10 +236,10 @@ fn print_usage() {
     );
 }
 
-    pub(crate) fn parse_reframe_keyframes(
-        spec: &str,
-        projection: ReframeProjection,
-    ) -> Result<ReframeTrack> {
+pub(crate) fn parse_reframe_keyframes(
+    spec: &str,
+    projection: ReframeProjection,
+) -> Result<ReframeTrack> {
     let trimmed = spec.trim();
     let (interp, body) = if let Some(rest) = trimmed.strip_prefix("linear;") {
         (ReframeInterpolation::Linear, rest)
@@ -249,7 +249,7 @@ fn print_usage() {
     let mut keyframes = Vec::new();
     for entry in body.split(';').filter(|s| !s.trim().is_empty()) {
         let parts: Vec<&str> = entry.split(':').collect();
-        if parts.len() != 5 {
+        if parts.len() != 5 && parts.len() != 6 {
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::InvalidArgument,
@@ -272,12 +272,24 @@ fn print_usage() {
                 format!("关键帧 `{entry}` 的帧号无效"),
             )
         })?;
+        let (kf_proj, kf_eyez) = if parts.len() == 6 {
+            let ez = parse_f32(parts[5], "eyez")?;
+            let p = if projection == ReframeProjection::Equidistant {
+                ReframeProjection::Equidistant
+            } else {
+                ReframeProjection::Perspective
+            };
+            (p, ez)
+        } else {
+            (projection, 0.0)
+        };
         let camera = ReframeCamera {
             yaw_deg: parse_f32(parts[1], "yaw")?,
             pitch_deg: parse_f32(parts[2], "pitch")?,
             roll_deg: parse_f32(parts[3], "roll")?,
             fov_deg: parse_f32(parts[4], "fov")?,
-            projection,
+            projection: kf_proj,
+            eyez: kf_eyez,
         };
         keyframes.push(ReframeKeyframe { frame, camera });
     }
@@ -391,14 +403,16 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
                 options.reframe = true;
                 let p = next()?;
                 options.reframe_projection = match p.as_str() {
-                    "perspective" => ReframeProjection::Perspective,
-                    "equidistant" => ReframeProjection::Equidistant,
-                    "stereographic" => ReframeProjection::Stereographic,
+                    "natural" | "auto" => ReframeProjection::Natural,
+                    "linear" | "dewarp" => ReframeProjection::Linear,
+                    "perspective" | "rectilinear" => ReframeProjection::Perspective,
+                    "equidistant" | "fisheye" => ReframeProjection::Equidistant,
+                    "stereographic" | "planet" => ReframeProjection::Stereographic,
                     _ => {
                         return Err(Error::new(
                             domain::RUNTIME,
                             ErrorCode::InvalidArgument,
-                            "--reframe-projection 仅支持 perspective、equidistant 或 stereographic",
+                            "--reframe-projection 仅支持 natural、linear、perspective、equidistant 或 stereographic",
                         ));
                     }
                 };
@@ -1205,6 +1219,7 @@ fn run(options: &Options) -> Result<()> {
                 roll_deg: options.reframe_roll_deg,
                 fov_deg: options.reframe_fov_deg,
                 projection: options.reframe_projection,
+                eyez: 0.0,
             })?
         } else {
             parse_reframe_keyframes(&options.reframe_keyframes, options.reframe_projection)?

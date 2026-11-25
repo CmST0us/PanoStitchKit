@@ -25,6 +25,7 @@ struct alignas(16) PanoUniformBlock {
     float color[4];   // exposure, contrast, saturation, temp_shift
     float flags[4];   // dlog_lut, show_roi, source_kind, has_frame
     float texSize[4]; // tex_w, tex_h, 1/tex_w, 1/tex_h
+    float lens[4];    // eyez (0..1), roi_aspect, reserved, reserved
 };
 
 QShader loadShader(const QString &path) {
@@ -156,6 +157,7 @@ public:
         double pitchDeg = item->pitch();
         double rollDeg = item->roll();
         double fovDeg = item->fov();
+        double eyezVal = item->eyez();
         const bool imuFollowActive =
             ctrl && ctrl->reframeTrackMode() == 1 && ctrl->hasImuTrack();
         const bool subjectFollowActive =
@@ -297,6 +299,7 @@ public:
                             static_cast<float>(ctrl->subjectBaseFov()),
                             aspect,
                             item->renderMode(),
+                            ctrl->eyezMode(),
                             &baseYaw,
                             &basePitch,
                             &targetFov)) {
@@ -305,9 +308,11 @@ public:
                         if (ctrl->subjectAutoZoom()) {
                             fovDeg = std::clamp(static_cast<double>(targetFov), 15.0, ctrl->maxFov());
                         }
+                        eyezVal = ctrl->effectiveEyezForFov(fovDeg);
                     }
                 } else if (keyframeAnimActive && snap.is_playing != 0 && snap.is_loading == 0) {
-                    ctrl->evalKeyframesAtFramePos(evalFramePos, yawDeg, pitchDeg, rollDeg, fovDeg);
+                    ctrl->evalKeyframesAtFramePos(
+                        evalFramePos, yawDeg, pitchDeg, rollDeg, fovDeg, &eyezVal);
                 }
             }
         } else {
@@ -323,6 +328,8 @@ public:
         m_pitchRad = static_cast<float>(pitchDeg) * kDegToRad;
         m_rollRad = static_cast<float>(rollDeg) * kDegToRad;
         m_fovRad = static_cast<float>(fovDeg) * kDegToRad;
+        m_eyez = static_cast<float>(std::clamp(eyezVal, 0.0, 1.0));
+        m_roiAspect = ctrl ? static_cast<float>(ctrl->reframeAspectRatio()) : 16.0f / 9.0f;
         m_mode = static_cast<float>(item->renderMode());
         m_abSplit = item->abCompare() ? static_cast<float>(item->abSplit()) : -1.0f;
         m_dlogLut = item->dlogLut() ? 1.0f : 0.0f;
@@ -387,6 +394,10 @@ public:
         ub.texSize[1] = th;
         ub.texSize[2] = 1.0f / tw;
         ub.texSize[3] = 1.0f / th;
+        ub.lens[0] = m_eyez;
+        ub.lens[1] = m_roiAspect > 0.1f ? m_roiAspect : aspect;
+        ub.lens[2] = 0.0f;
+        ub.lens[3] = 0.0f;
 
         u->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(PanoUniformBlock), &ub);
 
@@ -473,6 +484,8 @@ private:
     float m_pitchRad = 0.0f;
     float m_rollRad = 0.0f;
     float m_fovRad = 86.0f * kDegToRad;
+    float m_eyez = 0.5549f;
+    float m_roiAspect = 16.0f / 9.0f;
     float m_mode = 0.0f;
     float m_abSplit = -1.0f;
     float m_dlogLut = 1.0f;
@@ -576,6 +589,7 @@ void PanoViewportItem::setYaw(double v) { if (m_yaw != v) { m_yaw = v; emit para
 void PanoViewportItem::setPitch(double v) { if (m_pitch != v) { m_pitch = v; emit paramsChanged(); update(); } }
 void PanoViewportItem::setRoll(double v) { if (m_roll != v) { m_roll = v; emit paramsChanged(); update(); } }
 void PanoViewportItem::setFov(double v) { if (m_fov != v) { m_fov = v; emit paramsChanged(); update(); } }
+void PanoViewportItem::setEyez(double v) { if (std::abs(m_eyez - v) > 1e-5) { m_eyez = v; emit paramsChanged(); update(); } }
 void PanoViewportItem::setAbCompare(bool v) { if (m_abCompare != v) { m_abCompare = v; emit paramsChanged(); update(); } }
 void PanoViewportItem::setAbSplit(double v) { if (m_abSplit != v) { m_abSplit = v; emit paramsChanged(); update(); } }
 void PanoViewportItem::setDlogLut(bool v) { if (m_dlogLut != v) { m_dlogLut = v; emit paramsChanged(); update(); } }

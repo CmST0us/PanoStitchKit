@@ -945,6 +945,7 @@ mod tests {
                 fov_deg: 86.0,
                 aspect: 16.0 / 9.0,
                 render_mode: 0,
+                ..ViewportCamera::default()
             };
             let t0 = Instant::now();
             let dets = engine.detect_in_viewport_erp(&rgba0, w0, h0, cam, 0.28);
@@ -1006,6 +1007,7 @@ mod tests {
                 fov_deg: 86.0,
                 aspect: 16.0 / 9.0,
                 render_mode: 0,
+                ..ViewportCamera::default()
             };
             let dets30 = engine.detect_in_viewport_erp(&rgba30, w30, h30, cam, 0.25);
             let active_h = (DET_INPUT_SIZE as f32 / cam.aspect).round();
