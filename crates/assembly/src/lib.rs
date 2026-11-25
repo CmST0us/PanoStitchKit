@@ -55,7 +55,7 @@ pub use studio1211_bindings::{
 pub use studio1211_geometry::{
     Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry, has_full_eis_timing,
     make_oq101_frame_attitudes, make_oq101_geometry_sources, precompute_oq101_global_rotations,
-    to_recipe_lens,
+    resolve_camera_lens_type, to_recipe_lens,
 };
 pub use traditional::{
     K_TRADITIONAL_FLOW_STAGE, K_TRADITIONAL_HOST_FLOW, TraditionalAttachment,

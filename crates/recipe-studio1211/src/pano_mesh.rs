@@ -2079,11 +2079,12 @@ pub fn eis_cpu_camera_parameters(calibration: &LensCalibration) -> Result<EisCpu
             "innate 相机标定的畸变或高阶温补系数计数越界",
         ));
     };
-    // Proto3 编码下尾随 0.0 系数可能在总线上被省略（如切向系数全 0 或仅编码前 4 项径向系数）；
-    // 补齐 0.0 至 FTheta8 所需的最小长度（5 项径向、2 项切向），数学投影逐位等价。
+    // 对齐 DJI Studio `MetaHelper::fetchMetadata` (`mov w3, #0x9` / `mov w3, #0x2`)：
+    // 无条件将 `Intrinsic.radial` 零扩展至 9 项 (`k1..k9`)、`tangential` 零扩展至 2 项 (`p1, p2`)，
+    // 同时满足 `FTheta8` (至少 5 项) 与 `UnifiedCentral5` (`compute_fr5` `<= 9` 项快路径) 的精确求值顺序。
     let mut radial_vec = radial.to_vec();
-    if radial_vec.len() < 5 {
-        radial_vec.resize(5, 0.0);
+    if radial_vec.len() < 9 {
+        radial_vec.resize(9, 0.0);
     }
     let mut tangential_vec = tangential.to_vec();
     if tangential_vec.len() < 2 {

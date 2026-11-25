@@ -53,7 +53,9 @@ pub struct VideoMetadata {
     pub stream: StreamMetadata,
     /// 当前激活的双目光学标定（默认根据 `ExtriLensMode` 与入水状态自动选定）。
     pub calibration: Option<PanoramaCalibration>,
-    /// 当前激活的光学标定槽位。
+    /// 上层或自动策略请求的光学标定槽位（用于判断固件缺失专用配件槽位时是否回退启用 `pano_lens_type` 折射表）。
+    pub requested_calibration_slot: Option<CalibrationSlot>,
+    /// 当前实际激活的光学标定槽位。
     pub active_calibration_slot: Option<CalibrationSlot>,
     /// `PanoDewarpParams` 中包含的全部 12 组可选标定集合。
     pub calibration_set: Option<PanoramaCalibrationSet>,
@@ -107,13 +109,17 @@ impl VideoMetadata {
             .is_some_and(|n| (n & !2) == 8)
     }
 
-    /// 根据机内 `ExtriLensMode`、水下置信度与气压计状态推导推荐的光学标定槽位。
+    /// 根据机内 `ExtriLensMode`、水下置信度、气压计与 `library_proto_version` 推导推荐的光学标定槽位。
+    ///
+    /// 对齐 DJI Studio `MetaAsyncWorker::buildMetaHelperOut0`：
+    /// - 保护镜 / 潜水壳模式优先请求对应配件槽位；
+    /// - 裸机模式下，`oq101/oqb101` 若 `library_proto_version < 02.01.07` 采用 `NativeRefine`，
+    ///   否则（`>= 02.01.07` 或新机型）优先采用 `1.1m` 标准拼接距离（缺槽位时自动按 `1.1m -> Far -> NativeRefine` 回退）。
     #[must_use]
     pub fn recommended_calibration_slot(&self) -> CalibrationSlot {
         match self.stream.extri_lens_mode {
             Some(ExtriLensMode::LensGuards) => CalibrationSlot::LensGuards,
             Some(ExtriLensMode::WaterProofUnderWater) => {
-                // 若水下置信度明确为 0 且气压计未报入水，且存在水上潜水壳槽位，则优先采用水上潜水壳标定。
                 if !self.in_water_detected
                     && self.max_underwater_confidence == Some(0)
                     && self
@@ -132,15 +138,62 @@ impl VideoMetadata {
                     || self.max_underwater_confidence.is_some_and(|c| c >= 60)
                 {
                     CalibrationSlot::WaterProofUnderWater
-                } else {
+                } else if self.uses_legacy_pre_020107_bare_slot() {
                     CalibrationSlot::NativeRefine
+                } else {
+                    CalibrationSlot::Distance1_1m
                 }
             }
         }
     }
 
+    fn uses_legacy_pre_020107_bare_slot(&self) -> bool {
+        if !matches!(self.product_schema.as_str(), "oq101" | "oqb101") {
+            return false;
+        }
+        let ver = self.clip.library_proto_version.trim();
+        if ver.is_empty() {
+            return false;
+        }
+        let mut parts = [0u32; 3];
+        let mut count = 0usize;
+        for seg in ver.split('.') {
+            if count >= 3 {
+                break;
+            }
+            let Ok(num) = seg.trim().parse::<u32>() else {
+                return false;
+            };
+            parts[count] = num;
+            count += 1;
+        }
+        count > 0 && (parts[0], parts[1], parts[2]) < (2, 1, 7)
+    }
+
+    /// 返回 EIS 网格构建所需的配件折射表编号（`pano_lens_type`：`0`=无附加表，`1`=保护镜，`2`=潜水壳水上，`3`=潜水壳水下）。
+    ///
+    /// 对齐 DJI Studio `CreateLegacyPanoContext` 与 `MetaAsyncWorker`：
+    /// - 当固件在 `PanoDewarpParams` 中已提供该配件专属标定槽位时返回 `0`（避免双重折射修正）；
+    /// - 当固件未填配件专属槽位（如量产 Osmo 360 字段 `5..10` `fx=0` 回退至 `NativeRefine`）时，返回 `1/2/3` 启用对应射线折射表。
+    #[must_use]
+    pub fn effective_pano_lens_type(&self) -> i32 {
+        let Some(req) = self.requested_calibration_slot else {
+            return 0;
+        };
+        if self.active_calibration_slot == Some(req) {
+            return 0;
+        }
+        match req {
+            CalibrationSlot::LensGuards => 1,
+            CalibrationSlot::WaterProofAboveWater => 2,
+            CalibrationSlot::WaterProofUnderWater => 3,
+            _ => 0,
+        }
+    }
+
     /// 切换当前激活的光学标定槽位（若该槽位未在固件写入则自动回退），返回实际生效的槽位。
     pub fn select_calibration_slot(&mut self, requested: CalibrationSlot) -> Option<CalibrationSlot> {
+        self.requested_calibration_slot = Some(requested);
         let set = self.calibration_set.as_ref()?;
         let (resolved_slot, calib) = set.resolve_or_fallback(requested)?;
         let cloned = calib.clone();

@@ -39,6 +39,26 @@ fn missing_error(message: impl Into<String>) -> Error {
     Error::new(domain::RUNTIME, ErrorCode::InvalidFormat, message)
 }
 
+/// 根据出厂标定的 `lens_model`（`DewarpParams` 字段 24）与 `xi` 解析 EIS 相机镜头投影模型。
+///
+/// 对齐 DJI Studio `MetaCollector::getInnateMeta` → `InnateMeta.camLensType`：
+/// - `5`（或未写模型号但 `xi != 0`）：统一球面中心模型 [`EisCameraLensType::UnifiedCentral5`]（2~4 项径向系数）；
+/// - `8`（默认）：f-theta 多项式模型 [`EisCameraLensType::FTheta8`]（5+ 项径向系数）。
+#[must_use]
+pub fn resolve_camera_lens_type(
+    calib: &pano_camera_dji::PanoramaCalibration,
+) -> EisCameraLensType {
+    if (calib.lens_model - 5.0).abs() < 0.5 {
+        EisCameraLensType::UnifiedCentral5
+    } else if (calib.lens_model - 8.0).abs() < 0.5 {
+        EisCameraLensType::FTheta8
+    } else if calib.master.xi.abs() > 1.0e-6 || calib.slave.xi.abs() > 1.0e-6 {
+        EisCameraLensType::UnifiedCentral5
+    } else {
+        EisCameraLensType::FTheta8
+    }
+}
+
 /// 把相机插件解出的出厂标定搬成配方层的镜头标定（逐字段，不做任何近似）。
 ///
 /// 组合层与工作台预览共用这一份转换，避免两处各写一遍导致几何漂移。
@@ -205,14 +225,16 @@ pub fn make_oq101_geometry_sources(
         configuration.input_height
     };
 
+    let camera_lens_type = resolve_camera_lens_type(calib_raw);
+    let pano_lens_type = metadata.effective_pano_lens_type();
     let setup = Oq101GeometrySetup {
         mesh_options: EisCpuMeshOptions {
             grid_width: configuration.mesh_width,
             grid_height: configuration.mesh_height,
             sensor_width: mesh_sensor_w,
             sensor_height: mesh_sensor_h,
-            camera_lens_type: EisCameraLensType::FTheta8,
-            pano_lens_type: 0,
+            camera_lens_type,
+            pano_lens_type,
         },
         master: cameras.master,
         slave: cameras.slave,
@@ -622,6 +644,39 @@ mod tests {
             &GlobalRotation3::default(),
         )?;
         assert_eq!(tail_rots.len(), 4);
+
+        // 3. UnifiedCentral5 (lens_model = 5, 仅 4 项径向系数且 xi != 0) 正确路由至 UnifiedCentral5
+        let mut uc5 = synthetic_metadata("oq101", false);
+        if let Some(cal) = uc5.calibration.as_mut() {
+            cal.lens_model = 5.0;
+            cal.master.xi = 1.65;
+            cal.master.radial_count = 4;
+            cal.slave.xi = 1.65;
+            cal.slave.radial_count = 4;
+        }
+        let sources_uc5 = make_oq101_geometry_sources(&uc5, &cfg_4k)?;
+        assert_eq!(
+            sources_uc5.setup.mesh_options.camera_lens_type,
+            EisCameraLensType::UnifiedCentral5
+        );
+        let _driver = Oq101GeometryDriver::create(sources_uc5.setup)?;
+
+        // 4. 固件缺失配件专属槽位时自动启用 pano_lens_type (1/2/3) 射线折射表；若存在专属槽位则保持 0
+        let mut guard_fallback = synthetic_metadata("oq101", false);
+        let mut set = pano_camera_dji::PanoramaCalibrationSet::default();
+        if let Some(cal) = guard_fallback.calibration.clone() {
+            set.insert(pano_camera_dji::CalibrationSlot::NativeRefine, cal);
+        }
+        guard_fallback.calibration_set = Some(set);
+        let _ = guard_fallback.select_calibration_slot(pano_camera_dji::CalibrationSlot::LensGuards);
+        let sources_guard = make_oq101_geometry_sources(&guard_fallback, &cfg_4k)?;
+        assert_eq!(sources_guard.setup.mesh_options.pano_lens_type, 1);
+
+        let _ = guard_fallback
+            .select_calibration_slot(pano_camera_dji::CalibrationSlot::WaterProofUnderWater);
+        let sources_uw = make_oq101_geometry_sources(&guard_fallback, &cfg_4k)?;
+        assert_eq!(sources_uw.setup.mesh_options.pano_lens_type, 3);
+        let _driver_uw = Oq101GeometryDriver::create(sources_uw.setup)?;
         Ok(())
     }
 }

@@ -797,7 +797,48 @@ pub fn remap_camera_coordinate(
     source_height: usize,
 ) -> Result<Vector2> {
     let raw_ray = panorama_to_raw.apply(panorama_ray);
-    let coordinate = project_f_theta(&to_f_theta(camera), raw_ray, 1.0)?;
+    let coordinate = if camera.xi.abs() > 1.0e-6 {
+        // UnifiedCentral5 (Mei 统一球面中心相机模型)：与 `pano_mesh::project_unified_central5` 一致。
+        let norm = (raw_ray.x * raw_ray.x + raw_ray.y * raw_ray.y + raw_ray.z * raw_ray.z).sqrt();
+        if !norm.is_finite() || norm <= 1.0e-12 {
+            return Err(error(ErrorCode::OutOfBounds, "投影射线退化为零向量"));
+        }
+        let ux = raw_ray.x / norm;
+        let uy = raw_ray.y / norm;
+        let uz = raw_ray.z / norm;
+        let denom = camera.xi + uz;
+        if !denom.is_finite() || denom <= 0.0 {
+            return Err(error(ErrorCode::OutOfBounds, "射线落在统一球面模型背面"));
+        }
+        let x = ux / denom;
+        let y = uy / denom;
+        let r2 = x * x + y * y;
+        let mut fr = 1.0_f64;
+        let mut power = r2;
+        let r_cnt = usize::from(camera.radial_count).min(camera.radial.len());
+        for &k in &camera.radial[..r_cnt] {
+            fr += k * power;
+            power *= r2;
+        }
+        let p0 = if camera.tangential_count >= 1 {
+            camera.tangential[0]
+        } else {
+            0.0
+        };
+        let p1 = if camera.tangential_count >= 2 {
+            camera.tangential[1]
+        } else {
+            0.0
+        };
+        let xd = fr * x + 2.0 * p0 * x * y + p1 * (r2 + 2.0 * x * x);
+        let yd = fr * y + p0 * (r2 + 2.0 * y * y) + 2.0 * p1 * x * y;
+        Vector2 {
+            x: camera.fx * xd + camera.cx,
+            y: camera.fy * yd + camera.cy,
+        }
+    } else {
+        project_f_theta(&to_f_theta(camera), raw_ray, 1.0)?
+    };
 
     // C++ 的 size_t 减法在尺寸为 0 时回绕；这里用 wrapping_sub 保持同一语义。
     let source_last_x = source_width.wrapping_sub(1) as f64;

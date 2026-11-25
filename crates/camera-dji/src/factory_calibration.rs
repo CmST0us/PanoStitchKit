@@ -444,6 +444,20 @@ pub fn parse_dewarp_params(data: &[u8]) -> Result<FactoryLensCalibration> {
         read_repeated_f64_into(&fields, tangent_field, &mut out.tangential, "tangent_coeff/p")?;
     out.tangential_count = tangential_count as u8;
 
+    // 对齐 DJI Studio `getDewarpParamsFromProto @ 0x00fa6428`：
+    // 早期固件按 OpenCV `[k1, k2, p1, p2]` 布局把切向系数写在字段 7/8（`k3/k4`）且 `p` 为空/全零；
+    // 当切向系数为全零且 `k3/k4` 非零时，将 `k3, k4` 迁移至 `tangential[0..2]` 并清零原槽位。
+    if out.tangential[0] == 0.0
+        && out.tangential[1] == 0.0
+        && (out.radial[2] != 0.0 || out.radial[3] != 0.0)
+    {
+        out.tangential[0] = out.radial[2];
+        out.tangential[1] = out.radial[3];
+        out.tangential_count = 2;
+        out.radial[2] = 0.0;
+        out.radial[3] = 0.0;
+    }
+
     read_repeated_f64_into(&fields, 22, &mut out.occlusion_x, "occlusion_pt_x")?;
     read_repeated_f64_into(&fields, 23, &mut out.occlusion_y, "occlusion_pt_y")?;
 
@@ -702,6 +716,18 @@ mod tests {
             .expect("fallback");
         assert_eq!(resolved_slot, CalibrationSlot::NativeRefine);
         assert!((fallback_cal.master.fx - 1102.0).abs() < 1e-4);
+
+        // Legacy OpenCV [k1, k2, p1, p2] in fields 5..8 with empty p(20)/tangent_coeff(27)
+        let mut legacy = build_dewarp(1050.0, 3840.0, 0.0, &[]);
+        push_f32(&mut legacy, 5, 0.07);
+        push_f32(&mut legacy, 6, -0.015);
+        push_f32(&mut legacy, 7, 0.0004);
+        push_f32(&mut legacy, 8, -0.0006);
+        let parsed_legacy = parse_dewarp_params(&legacy)?;
+        assert!((parsed_legacy.tangential[0] - 0.0004).abs() < 1e-7);
+        assert!((parsed_legacy.tangential[1] + 0.0006).abs() < 1e-7);
+        assert_eq!(parsed_legacy.radial[2], 0.0);
+        assert_eq!(parsed_legacy.radial[3], 0.0);
         Ok(())
     }
 }
