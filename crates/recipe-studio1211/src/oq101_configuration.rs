@@ -274,6 +274,16 @@ fn nearest_high_precision_width(target: usize) -> usize {
     best
 }
 
+fn normalize_product_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if !ch.is_ascii_whitespace() && ch != '-' && ch != '_' {
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+    normalized
+}
+
 /// 素材事实是否满足这条链的前置条件。
 ///
 /// # Errors
@@ -287,24 +297,24 @@ pub fn validate_oq101_facts(
     input_height: usize,
 ) -> Status {
     // 兼容 oq101 / oqb101 / assemble（Osmo 360）、oq102（Osmo 360 II）与 wab530（DJI Avata 360），
-    // 允许空产品名，同时继续拦截跨机型混配（例如 oq101 + "Osmo 360 II"）。
+    // 同时兼容早期/预发布固件无空格命名（如 "DJI Osmo360"、"Osmo360"）与空产品名，
+    // 并继续拦截跨机型混配（例如 oq101 + "Osmo 360 II" / "DJI Osmo360 II"）。
+    let normalized_name = normalize_product_name(&facts.product_name);
     let oq101 = matches!(facts.product_schema.as_str(), "oq101" | "oqb101" | "assemble")
-        && (facts.product_name.is_empty()
-            || facts.product_name == "Osmo 360"
-            || facts.product_name == "DJI Osmo 360"
-            || facts.product_name.eq_ignore_ascii_case("oq101")
-            || facts.product_name.eq_ignore_ascii_case("oqb101")
-            || facts.product_name.eq_ignore_ascii_case("assemble"));
+        && matches!(
+            normalized_name.as_str(),
+            "" | "osmo360" | "djiosmo360" | "oq101" | "oqb101" | "assemble"
+        );
     let oq102 = facts.product_schema == "oq102"
-        && (facts.product_name.is_empty()
-            || facts.product_name == "Osmo 360 II"
-            || facts.product_name == "DJI Osmo 360 II"
-            || facts.product_name.eq_ignore_ascii_case("oq102"));
+        && matches!(
+            normalized_name.as_str(),
+            "" | "osmo360ii" | "djiosmo360ii" | "oq102"
+        );
     let wab530 = facts.product_schema == "wab530"
-        && (facts.product_name.is_empty()
-            || facts.product_name == "DJI Avata 360"
-            || facts.product_name == "Avata 360"
-            || facts.product_name.eq_ignore_ascii_case("wab530"));
+        && matches!(
+            normalized_name.as_str(),
+            "" | "djiavata360" | "avata360" | "wab530"
+        );
     if !oq101 && !oq102 && !wab530 {
         return Err(error(
             ErrorCode::Unsupported,
@@ -618,9 +628,20 @@ mod tests {
         assert!(validate_oq101_facts(&oqb, 1920, 1920).is_ok());
         assert!(validate_oq101_facts(&oqb, 3000, 3000).is_ok());
 
+        for early_name in ["DJI Osmo360", "Osmo360", "DJI_Osmo_360", "DJI-Osmo360"] {
+            let mut early = base_facts();
+            early.product_name = early_name.to_owned();
+            assert!(
+                validate_oq101_facts(&early, 3000, 3000).is_ok(),
+                "expected {early_name} to be accepted for oq101"
+            );
+        }
+
         let mut mismatch = base_facts();
         mismatch.product_schema = "oq101".to_owned();
         mismatch.product_name = "Osmo 360 II".to_owned();
+        assert!(validate_oq101_facts(&mismatch, 3840, 3840).is_err());
+        mismatch.product_name = "DJI Osmo360 II".to_owned();
         assert!(validate_oq101_facts(&mismatch, 3840, 3840).is_err());
 
         let mut timelapse = base_facts();

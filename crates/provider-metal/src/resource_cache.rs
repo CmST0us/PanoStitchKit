@@ -15,6 +15,7 @@
 
 use core::ffi::c_void;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 use pano_core::{ErrorCode, Result, Status};
 
@@ -100,10 +101,65 @@ fn page_size() -> usize {
     0
 }
 
-/// 仅在统一内存设备上、数据是**完整对齐的页**时，返回一个借用这段内存的 autoreleased
-/// `MTLBuffer`（不归调用方所有）；返回 nil 表示走拷贝的回退路径。
+pub(crate) fn page_size_bytes() -> usize {
+    page_size()
+}
+
+#[derive(Clone, Copy)]
+struct PoolSharedEntry {
+    base_addr: usize,
+    device_addr: usize,
+    buffer_addr: usize,
+    capacity: usize,
+}
+
+static POOL_SHARED_BUFFERS: Mutex<Vec<PoolSharedEntry>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_pool_shared_buffer(
+    base_addr: usize,
+    device: MetalObject,
+    buffer: MetalObject,
+    capacity: usize,
+) {
+    if base_addr == 0 || device.is_null() || buffer.is_null() || capacity == 0 {
+        return;
+    }
+    let mut guard = POOL_SHARED_BUFFERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|e| e.buffer_addr != buffer.addr() && e.base_addr != base_addr);
+    guard.push(PoolSharedEntry {
+        base_addr,
+        device_addr: device.addr(),
+        buffer_addr: buffer.addr(),
+        capacity,
+    });
+}
+
+pub(crate) fn unregister_pool_shared_buffer(buffer: MetalObject) {
+    if buffer.is_null() {
+        return;
+    }
+    let target = buffer.addr();
+    let mut guard = POOL_SHARED_BUFFERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|e| e.buffer_addr != target);
+}
+
+fn lookup_pool_shared_buffer(base_addr: usize) -> Option<PoolSharedEntry> {
+    let guard = POOL_SHARED_BUFFERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.iter().copied().find(|e| e.base_addr == base_addr)
+}
+
+/// 仅在统一内存设备上、数据来自池共享缓冲或是**完整对齐的页**时，返回一个借用这段内存的
+/// autoreleased `MTLBuffer`（不归调用方所有）；返回 nil 表示走拷贝的回退路径。
 ///
-/// 不做指针取整，也不读超出给定范围的字节。
+/// 对 `MetalResourcePool` 已按页补齐分配的线性纹理（例如 `6000×600` BGRA8 = `14,400,000` 字节，
+/// 逻辑长度非 `16384` 整数倍但底层 `MTLBuffer` 已页对齐分配），同设备直接零开销复用原 `MTLBuffer`，
+/// 跨设备上下文按底层真实页对齐容量零拷贝借用；对外部任意指针绝不越界取整。
 ///
 /// # Safety
 ///
@@ -114,11 +170,36 @@ pub unsafe fn borrow_shared_buffer(
     data: *const c_void,
     bytes: usize,
 ) -> MetalObject {
-    if cfg!(not(target_vendor = "apple")) {
+    if cfg!(not(target_vendor = "apple")) || device.is_null() || data.is_null() || bytes == 0 {
         return core::ptr::null_mut();
     }
+    let mut effective_bytes = bytes;
+    if let Some(entry) = lookup_pool_shared_buffer(data.addr()) {
+        if bytes <= entry.capacity {
+            if entry.device_addr == device.addr() {
+                let raw_buf = entry.buffer_addr as MetalObject;
+                // SAFETY: `raw_buf` 在 `MetalResourcePool` 存活期间有效；`retain` 返回 +1 引用。
+                let retained: MetalObject = unsafe { send(raw_buf, sel!("retain"), ()) };
+                // SAFETY: `retained` 是刚获取的 +1 引用，交给当前自动释放池管理生命周期。
+                let _: MetalObject = unsafe { send(retained, sel!("autorelease"), ()) };
+                if pano_core::profile::profile_enabled() {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "PANO_SHARED_BUFFER\t{bytes}");
+                }
+                return retained;
+            }
+            let page = page_size();
+            if page > 0 {
+                let padded = bytes.div_ceil(page).saturating_mul(page);
+                if padded <= entry.capacity {
+                    effective_bytes = padded;
+                }
+            }
+        }
+    }
+
     let page = page_size();
-    if data.is_null() || bytes == 0 || page == 0 || data.addr() % page != 0 || bytes % page != 0 {
+    if page == 0 || data.addr() % page != 0 || effective_bytes % page != 0 {
         return core::ptr::null_mut();
     }
     // SAFETY: `device` 是存活的 MTLDevice；`hasUnifiedMemory` 返回 BOOL。
@@ -126,15 +207,15 @@ pub unsafe fn borrow_shared_buffer(
     if !truthy(unified) {
         return core::ptr::null_mut();
     }
-    // SAFETY: 调用方保证 `data` 覆盖 `bytes` 字节且活到工作完成；options 为 0（shared），
-    // deallocator 为 nil（不接管内存）；返回 +1 的 MTLBuffer 或 nil。
+    // SAFETY: 调用方（或池注册表）保证 `data` 覆盖 `effective_bytes` 字节且活到工作完成；
+    // options 为 0（shared），deallocator 为 nil（不接管内存）；返回 +1 的 MTLBuffer 或 nil。
     let buffer: MetalObject = unsafe {
         send(
             device,
             sel!("newBufferWithBytesNoCopy:length:options:deallocator:"),
             (
                 data.cast_mut(),
-                bytes,
+                effective_bytes,
                 0_usize,
                 core::ptr::null_mut::<c_void>(),
             ),

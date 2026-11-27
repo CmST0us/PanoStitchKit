@@ -548,15 +548,39 @@ impl MetalResourcePool {
                 };
                 block.row_stride = row_stride;
                 block.byte_size = total as u64;
+                let page = crate::resource_cache::page_size_bytes();
+                let alloc_total = if page > 0 {
+                    let Some(padded) = total.div_ceil(page).checked_mul(page) else {
+                        release_block(&block);
+                        return Err(platform_error(
+                            ErrorCode::OutOfBounds,
+                            "线性纹理页对齐字节数溢出",
+                        ));
+                    };
+                    padded
+                } else {
+                    total
+                };
                 // SAFETY: `device` 存活；返回 +1 的 shared MTLBuffer 或 nil。
                 block.backing_buffer = unsafe {
                     send(
                         device,
                         sel!("newBufferWithLength:options:"),
-                        (total, 0_usize),
+                        (alloc_total, 0_usize),
                     )
                 };
                 if !block.backing_buffer.is_null() {
+                    // SAFETY: backing 缓冲存活；`contents` 返回 shared 首地址。
+                    let contents: *mut u8 =
+                        unsafe { send(block.backing_buffer, sel!("contents"), ()) };
+                    if !contents.is_null() {
+                        crate::resource_cache::register_pool_shared_buffer(
+                            contents.addr(),
+                            device,
+                            block.backing_buffer,
+                            alloc_total,
+                        );
+                    }
                     // SAFETY: backing 缓冲存活；描述符、偏移与行跨度满足线性纹理的对齐；
                     // 返回 +1 的纹理或 nil。
                     object = unsafe {
@@ -1036,6 +1060,7 @@ fn linear_layout(
 
 /// 释放一个尚未入表（或正在销毁）的 block 持有的对象。
 fn release_block(block: &Block) {
+    crate::resource_cache::unregister_pool_shared_buffer(block.backing_buffer);
     // SAFETY: 非外部 block 拥有 backing 缓冲与各平面对象的一份引用，这里归还。
     unsafe { release(block.backing_buffer) };
     for &object in &block.objects {

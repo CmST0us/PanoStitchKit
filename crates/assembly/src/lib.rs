@@ -30,7 +30,8 @@ pub use apple_video_bridge::register_apple_metal_video;
 pub use clip_transport::{ClipTransportOptions, ClipTransportReport, GopEyePlan, transport_clip};
 pub use color_lut::{
     ColorLutCompute, ColorLutStageBinding, K_COLOR_LUT_HOST_PROVIDER, K_COLOR_LUT_KERNEL,
-    K_COLOR_LUT_STAGE, LutPackEncodeBinding, insert_color_lut_stage, register_color_lut,
+    K_COLOR_LUT_METAL_PROVIDER, K_COLOR_LUT_STAGE, LutPackEncodeBinding, MetalColorLutCompute,
+    insert_color_lut_stage, register_color_lut,
 };
 pub use denoise::{
     DENOISE_PARAM_BYTES, DenoiseFrameSchedule, DenoisePackEncodeBinding, DenoiseStageBinding,
@@ -64,7 +65,7 @@ pub use studio1211_bindings::{
 pub use studio1211_geometry::{
     Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry, has_full_eis_timing,
     make_oq101_frame_attitudes, make_oq101_geometry_sources, precompute_oq101_global_rotations,
-    resolve_camera_lens_type, to_recipe_lens,
+    primary_imu_len, resolve_camera_lens_type, to_recipe_lens,
 };
 pub use traditional::{
     K_TRADITIONAL_FLOW_STAGE, K_TRADITIONAL_HOST_FLOW, TraditionalAttachment,

@@ -1336,8 +1336,31 @@ fn extract_eis_resilient(
                 global_facts.exposure_numerator = 1;
                 global_facts.exposure_denominator = 1000;
             }
-            let global_att =
+            let raw_global =
                 sample_oq101_eis_attitude(&global_facts, &current.imu_to_world, previous).ok()?;
+            let global_att = if let Some(c) = sources.gravity_drift_corrections.get(frame_index) {
+                let p = Quaternion::new(
+                    raw_global.w * c.x + raw_global.x * c.w + raw_global.y * c.z
+                        - raw_global.z * c.y,
+                    raw_global.w * c.y - raw_global.x * c.z + raw_global.y * c.w
+                        + raw_global.z * c.x,
+                    raw_global.w * c.z + raw_global.x * c.y - raw_global.y * c.x
+                        + raw_global.z * c.w,
+                    raw_global.w * c.w
+                        - raw_global.x * c.x
+                        - raw_global.y * c.y
+                        - raw_global.z * c.z,
+                );
+                let n2 = p.x * p.x + p.y * p.y + p.z * p.z + p.w * p.w;
+                if n2.is_finite() && n2 > 1.0e-24 {
+                    let inv = n2.sqrt().recip();
+                    Quaternion::new(p.x * inv, p.y * inv, p.z * inv, p.w * inv)
+                } else {
+                    raw_global
+                }
+            } else {
+                raw_global
+            };
             let eis = compose_eis_and_horizontal_rotation(&global_att, &sources.setup.fine_tuning)
                 .ok()?;
             let studio_view = compose_studio_view_matrix(&sources.setup.direction, &eis);

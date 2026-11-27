@@ -1260,12 +1260,15 @@ void PanoController::setStitchMode(int mode) {
 void PanoController::setStabilize(bool v) {
     if (m_stabilize == v) return;
     m_stabilize = v;
-    if (!m_stabilize && (m_reframeTrackMode == 1 || m_reframeTrackMode == 2)) {
-        m_reframeTrackMode = 0;
-        m_subjectSelectActive = false;
-        updateSubjectBoxProjection();
-        emit subjectTrackChanged();
-        emit reframeTrackChanged();
+    if (!m_stabilize) {
+        m_horizonLock = false;
+        if (m_reframeTrackMode == 1 || m_reframeTrackMode == 2) {
+            m_reframeTrackMode = 0;
+            m_subjectSelectActive = false;
+            updateSubjectBoxProjection();
+            emit subjectTrackChanged();
+            emit reframeTrackChanged();
+        }
     }
     pushStitchOptions();
     emit stitchOptionsChanged();
@@ -1273,6 +1276,9 @@ void PanoController::setStabilize(bool v) {
 void PanoController::setHorizonLock(bool v) {
     if (m_horizonLock == v) return;
     m_horizonLock = v;
+    if (m_horizonLock && !m_stabilize) {
+        m_stabilize = true;
+    }
     if (!m_horizonLock && (m_reframeTrackMode == 1 || m_reframeTrackMode == 2)) {
         m_reframeTrackMode = 0;
         m_subjectSelectActive = false;
@@ -1776,13 +1782,21 @@ void PanoController::scrubTo(double normalizedPos) {
 
 void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
     if (!hasClips()) return;
-    // 拖动取景基于世界地平线坐标系：仅沿世界水平面平移 yaw 与调节 pitch，绝不引入 roll 滚转。
-    // 若用户越过天顶/天底使相机倒置（cos(pitch) < 0），翻转水平拖动符号以维持直观方向。
+    // 拖动取景基于地平线与当前屏幕正交基：
+    // - 当 roll == 0 时严格沿世界水平面平移 yaw 与调节 pitch，绝不引入 roll 滚转；
+    // - 当用户手动设定了非零 roll 或开启了骑行压弯横滚跟随时，先将鼠标水平/垂直拖动向量逆旋回未滚转基，
+    //   确保视口内左右拖动始终沿画面水平方向移动，而不会发生斜向串轴。
     constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
-    const double effDeltaYaw = (std::cos(m_pitch * kDegToRad) < 0.0) ? -deltaYaw : deltaYaw;
+    const double rollRad = m_roll * kDegToRad;
+    const double cr = std::cos(rollRad);
+    const double sr = std::sin(rollRad);
+    const double unrolledYaw = cr * deltaYaw + sr * deltaPitch;
+    const double unrolledPitch = -sr * deltaYaw + cr * deltaPitch;
+    const double effDeltaYaw =
+        (std::cos(m_pitch * kDegToRad) < 0.0) ? -unrolledYaw : unrolledYaw;
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
         m_imuOffsetYaw = wrapAngle180(m_imuOffsetYaw + effDeltaYaw);
-        m_imuOffsetPitch = wrapAngle180(m_imuOffsetPitch + deltaPitch);
+        m_imuOffsetPitch = wrapAngle180(m_imuOffsetPitch + unrolledPitch);
         m_yaw = wrapAngle180(m_imuBaseYaw + m_imuOffsetYaw);
         m_pitch = wrapAngle180(m_imuBasePitch + m_imuOffsetPitch);
         refreshImuFollowCurve();
@@ -1792,7 +1806,7 @@ void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
     }
     if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
         m_subjectOffsetYaw = wrapAngle180(m_subjectOffsetYaw + effDeltaYaw);
-        m_subjectOffsetPitch = wrapAngle180(m_subjectOffsetPitch + deltaPitch);
+        m_subjectOffsetPitch = wrapAngle180(m_subjectOffsetPitch + unrolledPitch);
         m_yaw = wrapAngle180(m_subjectBaseYaw + m_subjectOffsetYaw);
         m_pitch = wrapAngle180(m_subjectBasePitch + m_subjectOffsetPitch);
         refreshSubjectFollowCurve();
@@ -1803,7 +1817,7 @@ void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
         return;
     }
     m_yaw = wrapAngle180(m_yaw + effDeltaYaw);
-    m_pitch = wrapAngle180(m_pitch + deltaPitch);
+    m_pitch = wrapAngle180(m_pitch + unrolledPitch);
     updateActiveKeyframeFromCamera();
     emit cameraChanged();
 }

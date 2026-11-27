@@ -26,9 +26,10 @@ use pano_assembly::{
     build_high_precision_chain_graph, build_traditional_chain_graph, has_full_eis_timing,
     high_precision_attachments_for_session, high_precision_compensation_exchange,
     insert_color_lut_stage, insert_denoise_stage, make_oq101_geometry_sources,
-    precompute_oq101_global_rotations, register_color_lut, register_denoise, register_studio1211,
-    register_traditional, studio1211_eye_roles_swapped, traditional_attachments_with_reframe,
-    transport_clip, upload_oq101_clip_resources_with_lens_mode,
+    precompute_oq101_global_rotations, primary_imu_len, register_color_lut, register_denoise,
+    register_studio1211, register_traditional, studio1211_eye_roles_swapped,
+    traditional_attachments_with_reframe, transport_clip,
+    upload_oq101_clip_resources_with_lens_mode,
 };
 use pano_camera_dji::{
     ClipMetadata, ColorTransferPreset, CubeLut3D, DenoiseEngineKind, DenoiseLevel,
@@ -1021,9 +1022,11 @@ fn run(options: &Options) -> Result<()> {
         gpu_compensation_statistics: !options.cpu_compensation_statistics && !options.host_only,
     };
     register_studio1211(&mut machine, &assets)?;
-    if let Some(lut) = &active_lut {
-        register_color_lut(&mut machine, Arc::clone(lut))?;
-    }
+    let metal_lut_available = if let Some(lut) = &active_lut {
+        register_color_lut(&mut machine, Arc::clone(lut), !options.host_only)?
+    } else {
+        false
+    };
 
     let hp_assets = options.high_precision.then(|| HighPrecisionAssets {
         model_root: if options.coreml_model.is_empty() {
@@ -1049,6 +1052,7 @@ fn run(options: &Options) -> Result<()> {
     }
 
     let has_eis = has_full_eis_timing(&metadata);
+    let primary_imu_count = primary_imu_len(&metadata);
     let effective_global_rotation = options.global_rotation && has_eis;
     if !has_eis {
         report!("提示：素材缺少完整 IMU/EIS 时序，回退到静态出厂标定几何（跳过动态增稳）");
@@ -1254,7 +1258,7 @@ fn run(options: &Options) -> Result<()> {
             let total = if options.frame_pairs > 0 {
                 options.frame_pairs
             } else {
-                metadata.imu_frames.len()
+                primary_imu_count
             };
             vec![GlobalRotation3::default(); total]
         };
@@ -1299,18 +1303,24 @@ fn run(options: &Options) -> Result<()> {
     } else {
         build_oq101_stage_graph(&configuration, &graph_options)?
     };
-    if active_lut.is_some() && !options.viewport {
-        insert_color_lut_stage(&mut graph, graph_options.require_acceleration)?;
-    }
+    let lut_fused_yuv = if active_lut.is_some() && !options.viewport {
+        let can_fuse_lut_yuv = metal_lut_available
+            && !options.host_only
+            && matches!(
+                graph_options.encode_input,
+                Oq101EncodeInput::P010 | Oq101EncodeInput::Nv12
+            );
+        insert_color_lut_stage(&mut graph, can_fuse_lut_yuv)?
+    } else {
+        false
+    };
     let denoise_fused_yuv = if denoise_active {
         let fps_f32 = (fps_num as f32) / (fps_den.max(1) as f32);
         let sched_frames = if options.frame_pairs > 0 {
             options.frame_pairs
         } else {
-            metadata
-                .camera_exposure_frames
-                .len()
-                .max(metadata.imu_frames.len())
+            primary_imu_count
+                .max(metadata.camera_exposure_frames.len().min(primary_imu_count.max(1)))
                 .max(1)
         };
         let iso_adrc: Vec<_> = (0..sched_frames)
@@ -1507,9 +1517,9 @@ fn run(options: &Options) -> Result<()> {
         clip: ClipId::new(1),
         product_schema: metadata.product_schema.clone(),
         timescale: master_stream.time_base.denominator,
-        frame_count: metadata.imu_frames.len() as u64,
+        frame_count: primary_imu_count as u64,
         has_calibration: true,
-        has_imu_samples: !metadata.imu_frames.is_empty(),
+        has_imu_samples: primary_imu_count > 0,
     };
     let asset = Asset::new(capture, rig);
 
@@ -1724,7 +1734,7 @@ fn run(options: &Options) -> Result<()> {
     bindings.set_frame_parameters(&frame_param)?;
 
     for attachment in bindings.attachments() {
-        if (!options.viewport && !denoise_fused_yuv)
+        if (!options.viewport && !denoise_fused_yuv && !lut_fused_yuv)
             || prepared
                 .plan()
                 .stages()
@@ -1739,12 +1749,14 @@ fn run(options: &Options) -> Result<()> {
     }
     if active_lut.is_some() && !options.viewport {
         session.bind_stage(K_COLOR_LUT_STAGE, Arc::new(ColorLutStageBinding))?;
-        let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {
-            OQ101_P010_ENCODE_STAGE
-        } else {
-            OQ101_NV12_ENCODE_STAGE
-        };
-        session.bind_stage(pack_stage, Arc::new(LutPackEncodeBinding))?;
+        if !lut_fused_yuv {
+            let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {
+                OQ101_P010_ENCODE_STAGE
+            } else {
+                OQ101_NV12_ENCODE_STAGE
+            };
+            session.bind_stage(pack_stage, Arc::new(LutPackEncodeBinding))?;
+        }
     } else if denoise_active && !denoise_fused_yuv {
         let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {
             OQ101_P010_ENCODE_STAGE
@@ -1903,21 +1915,24 @@ fn run(options: &Options) -> Result<()> {
 
     let progress_cb = if options.progress_every > 0 {
         let every = options.progress_every;
-        // 整片导出（未指定 --frames，frame_pairs=0）时优先用真实 IMU 帧数；无 IMU 延时摄影
-        // 素材按容器时长与帧率估算总帧数。
+        // 整片导出（未指定 --frames，frame_pairs=0）时优先对齐容器真实视频帧数与主轨 IMU 帧数
+        // （避免双 djmd 轨道素材将 imu_frames.len() 翻倍为 2×）。
+        let est_video_frames = demuxer
+            .info()
+            .duration_microseconds
+            .filter(|&us| us > 0)
+            .map_or(0, |us| {
+                ((us as f64 / 1_000_000.0) * (f64::from(fps_num) / f64::from(fps_den))).round()
+                    as usize
+            });
         let total = if options.frame_pairs > 0 {
             options.frame_pairs
-        } else if !metadata.imu_frames.is_empty() {
-            metadata.imu_frames.len()
+        } else if est_video_frames > 0
+            && (primary_imu_count == 0 || est_video_frames.abs_diff(primary_imu_count) <= 180)
+        {
+            est_video_frames
         } else {
-            demuxer
-                .info()
-                .duration_microseconds
-                .filter(|&us| us > 0)
-                .map_or(0, |us| {
-                    ((us as f64 / 1_000_000.0) * (f64::from(fps_num) / f64::from(fps_den))).round()
-                        as usize
-                })
+            primary_imu_count
         };
         Some(Arc::new(move |done: usize| {
             if done % every == 0 {

@@ -203,7 +203,7 @@ struct PrefetchTools {
 
 struct MutableState {
     backbone: BackboneModel,
-    post: PostModels,
+    post: Option<PostModels>,
     compensated_blend: Option<CompensatedBlend>,
     history: FlowHistory,
     pending_frame: Option<Frame>,
@@ -316,7 +316,11 @@ impl HighPrecisionInference {
             None
         };
 
-        let post = PostModels::open(model_root, width, height, post_units)?;
+        let post = if config.native_metal_post {
+            None
+        } else {
+            Some(PostModels::open(model_root, width, height, post_units)?)
+        };
         let backbone = BackboneModel::open(model_root, cnn_units)?;
         let flow = FlowModel::open(
             model_root,
@@ -917,6 +921,13 @@ impl InferenceProviding for HighPrecisionInference {
                     [host_images[0].as_slice(), host_images[1].as_slice()]
                 };
 
+                let Some(ref post_models) = state.post else {
+                    return Err(Error::new(
+                        domain::CONTRACTS,
+                        ErrorCode::InternalError,
+                        "Missing PostModels when native_metal_post is disabled",
+                    ));
+                };
                 let warped = if self.metal_tensor_io {
                     let Some(ref mp) = self.prepare else {
                         return Err(Error::new(
@@ -949,14 +960,12 @@ impl InferenceProviding for HighPrecisionInference {
                         mp_clone.unpack_to(view, dst, row_stride)?;
                         Ok(Vec::new())
                     };
-                    let res = state
-                        .post
-                        .warp_views(image_views, &flows, &masks, Some(&reader));
+                    let res = post_models.warp_views(image_views, &flows, &masks, Some(&reader));
                     drop(m1);
                     drop(m0);
                     res?
                 } else {
-                    state.post.warp_views(image_views, &flows, &masks, None)?
+                    post_models.warp_views(image_views, &flows, &masks, None)?
                 };
 
                 let mut published = Vec::with_capacity(2);
@@ -1048,6 +1057,13 @@ impl InferenceProviding for HighPrecisionInference {
                 [host_images[0].as_slice(), host_images[1].as_slice()]
             };
 
+            let Some(ref post_models) = state.post else {
+                return Err(Error::new(
+                    domain::CONTRACTS,
+                    ErrorCode::InternalError,
+                    "Missing PostModels when native_metal_post is disabled",
+                ));
+            };
             let blended = if self.metal_tensor_io {
                 let Some(ref mp) = self.prepare else {
                     return Err(Error::new(
@@ -1069,15 +1085,12 @@ impl InferenceProviding for HighPrecisionInference {
                     mp_clone.unpack_to(view, dst, row_stride)?;
                     Ok(Vec::new())
                 };
-                let res = state
-                    .post
-                    .blend_views(image_views, &pending_frame.masks, Some(&reader));
+                let res =
+                    post_models.blend_views(image_views, &pending_frame.masks, Some(&reader));
                 drop(m0);
                 res?
             } else {
-                state
-                    .post
-                    .blend_views(image_views, &pending_frame.masks, None)?
+                post_models.blend_views(image_views, &pending_frame.masks, None)?
             };
 
             let lease = if self.metal_tensor_io {
