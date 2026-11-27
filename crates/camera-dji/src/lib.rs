@@ -11,6 +11,8 @@
 
 pub mod camera_profile;
 pub mod color_grading;
+pub mod denoise_config;
+pub mod denoise_tables;
 pub mod factory_calibration;
 pub mod metadata_frames;
 pub mod metadata_schema;
@@ -24,14 +26,25 @@ pub use camera_profile::{
     parse_product_model, resolve_profile,
 };
 pub use color_grading::{ColorTransferPreset, CubeLut3D};
+pub use denoise_config::{
+    BasicFrameParams, DenoiseLevel, DenoiseMetaInput, FT_DENOISE_AES128_KEY, LightFrameParams,
+    blind_noise_estimation, decrypt_ft_denoise_bin, device_version_for_schema, fps_bucket_for,
+    load_external_basic_preset, load_external_light_preset, resolve_basic_params,
+    resolve_basic_params_from_bundle, resolve_light_params, resolve_light_params_from_bundle,
+};
+pub use denoise_tables::{
+    BasicMulTable, BasicPresetBundle, BasicSpeDrcEntry, KfCommonTable, LightKfTable,
+    LightMulTable, LightPresetBundle, LightSpeDrcEntry, NrSettingTable, TplDrcEntry,
+    embedded_basic_preset, embedded_light_preset,
+};
 pub use factory_calibration::{
     CalibrationSlot, FactoryLensCalibration, PanoramaCalibration, PanoramaCalibrationSet,
     parse_dewarp_params, parse_panorama_calibration, parse_panorama_calibration_set,
 };
 pub use metadata_frames::{
-    ClipMetadata, ColorMode, ExposureFrame, ExtriLensMode, ImuFrame, SampleContents,
-    SensorTemperatureFrame, StreamMetadata, TimedAttitude, VideoStreamType, attitude_score,
-    merge_clip_metadata, merge_stream_metadata, parse_product_sample,
+    CameraExposureMetaFrame, ClipMetadata, ColorMode, ExposureFrame, ExtriLensMode, ImuFrame,
+    SampleContents, SensorTemperatureFrame, StreamMetadata, TimedAttitude, VideoStreamType,
+    attitude_score, merge_clip_metadata, merge_stream_metadata, parse_product_sample,
 };
 pub use metadata_schema::{
     AttitudeKind, MetadataSchema, discover_schema, known_schema_names, schema_for,

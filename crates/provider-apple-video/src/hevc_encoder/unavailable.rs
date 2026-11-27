@@ -80,6 +80,25 @@ impl HevcEncoder {
         Err(unavailable())
     }
 
+    /// 仅提交一帧原生输入。
+    ///
+    /// # Errors
+    ///
+    /// 总是返回 [`ErrorCode::Unsupported`]。
+    pub fn submit_native(
+        &self,
+        frame: NativeEncoderFrame,
+        _presentation_time: MediaTime,
+        _duration: MediaTime,
+    ) -> Status {
+        drop(frame);
+        Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::Unsupported,
+            "VideoToolbox unavailable",
+        ))
+    }
+
     /// 提交一帧原生输入。
     ///
     /// # Errors
@@ -109,6 +128,9 @@ impl HevcEncoder {
     pub fn drain(&self, _completed: &mut Vec<Sample>) -> Status {
         Err(unavailable())
     }
+
+    /// 非 Apple 平台占位。
+    pub fn wait_for_output(&self, _timeout: core::time::Duration) {}
 
     /// 编完全部已提交的帧并取走输出。
     ///

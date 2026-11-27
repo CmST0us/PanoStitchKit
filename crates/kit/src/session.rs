@@ -1729,11 +1729,15 @@ impl PanoramaSession {
         self.executor.bypassed_count()
     }
 
-    /// 当输入提交受背压且暂无可取输出时，阻塞等待解码/预取流水线状态推进或超时，
-    /// 避免搬运主循环空转自旋。
+    /// 当输入提交受背压且暂无可取输出时，阻塞等待解码/编码/预取流水线状态推进或超时，
+    /// 避免搬运主循环空转自旋或固定 1ms 轮询睡眠。
     pub fn wait_for_progress(&self, timeout: Duration) {
         if self.pending_picture.is_some() {
-            std::thread::sleep(timeout.min(Duration::from_micros(250)));
+            if let Some(encoder) = &self.encoder {
+                encoder.wait_for_progress(timeout);
+            } else {
+                std::thread::yield_now();
+            }
             return;
         }
         if let Some(pipeline) = &self.pipeline {

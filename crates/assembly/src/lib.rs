@@ -9,6 +9,8 @@
 pub mod apple_video_bridge;
 pub mod clip_transport;
 pub mod color_lut;
+pub mod denoise;
+pub mod dis_flow;
 pub mod high_precision;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod high_precision_gpu;
@@ -30,6 +32,13 @@ pub use color_lut::{
     ColorLutCompute, ColorLutStageBinding, K_COLOR_LUT_HOST_PROVIDER, K_COLOR_LUT_KERNEL,
     K_COLOR_LUT_STAGE, LutPackEncodeBinding, insert_color_lut_stage, register_color_lut,
 };
+pub use denoise::{
+    DENOISE_PARAM_BYTES, DenoiseFrameSchedule, DenoisePackEncodeBinding, DenoiseStageBinding,
+    HostDenoiseCompute, HostVideoDenoiser, K_DENOISE_HOST_PROVIDER, K_DENOISE_KERNEL,
+    K_DENOISE_METAL_PROVIDER, K_DENOISE_STAGE, MetalDenoiseCompute, insert_denoise_stage,
+    register_denoise,
+};
+pub use dis_flow::DisOpticalFlow;
 pub use high_precision::{
     HighPrecisionAssets, HighPrecisionAttachment, K_HIGH_PRECISION_BLEND_STAGE,
     K_HIGH_PRECISION_COMPENSATE_STAGE, K_HIGH_PRECISION_MODELS, K_HIGH_PRECISION_WARP_STAGE,

@@ -101,6 +101,7 @@ pub struct PanoExportRequestC {
     pub no_gop_skip: u8,
     pub encoder_policy: *const c_char,
     pub dlog_lut: u8,
+    pub denoise: u8,
 }
 
 /// 导出进度状态（C ABI）。
@@ -651,6 +652,7 @@ pub unsafe extern "C" fn pano_wb_start_export(
         } else {
             String::new()
         },
+        denoise: r.denoise,
     });
     0
 }

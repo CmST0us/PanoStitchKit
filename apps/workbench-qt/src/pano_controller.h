@@ -116,6 +116,7 @@ struct RenderJob {
     QString reframeKeyframes;
     bool gopSkip = true;
     bool dlogLut = false;
+    int denoise = 0; // 0=关闭, 1=轻度, 2=标准
     QString encoderPolicy = QStringLiteral("speed");
 
     // 0=等待, 1=导出中, 2=已完成, 3=失败, 4=已取消
@@ -272,6 +273,9 @@ class PanoController : public QObject {
     Q_PROPERTY(int exportType READ exportType WRITE setExportType NOTIFY exportConfigChanged)
     Q_PROPERTY(int exportRes READ exportRes WRITE setExportRes NOTIFY exportConfigChanged)
     Q_PROPERTY(int encoderPolicy READ encoderPolicy WRITE setEncoderPolicy NOTIFY exportConfigChanged)
+    Q_PROPERTY(bool exportDenoiseChecked READ exportDenoiseChecked WRITE setExportDenoiseChecked NOTIFY exportConfigChanged)
+    Q_PROPERTY(int exportDenoiseType READ exportDenoiseType WRITE setExportDenoiseType NOTIFY exportConfigChanged)
+    Q_PROPERTY(int exportDenoise READ exportDenoise WRITE setExportDenoise NOTIFY exportConfigChanged)
     Q_PROPERTY(int exportBitrateMbps READ exportBitrateMbps WRITE setExportBitrateMbps NOTIFY exportConfigChanged)
     Q_PROPERTY(QString exportOutputDimText READ exportOutputDimText NOTIFY exportConfigChanged)
     Q_PROPERTY(int estimatedSizeMb READ estimatedSizeMb NOTIFY exportConfigChanged)
@@ -440,6 +444,9 @@ public:
     int exportType() const { return m_exportType; }
     int exportRes() const { return m_exportRes; }
     int encoderPolicy() const { return m_encoderPolicy; }
+    bool exportDenoiseChecked() const { return (m_exportType == 1) ? m_panoDenoiseChecked : m_flatDenoiseChecked; }
+    int exportDenoiseType() const { return (m_exportType == 1) ? m_panoDenoiseType : m_flatDenoiseType; }
+    int exportDenoise() const { return exportDenoiseChecked() ? (exportDenoiseType() + 1) : 0; }
     int exportBitrateMbps() const { return m_exportBitrateMbps; }
     QString exportOutputDimText() const;
     int estimatedSizeMb() const;
@@ -499,6 +506,9 @@ public:
     void setExportType(int v);
     void setExportRes(int v);
     void setEncoderPolicy(int v);
+    void setExportDenoiseChecked(bool checked);
+    void setExportDenoiseType(int type);
+    void setExportDenoise(int v);
     void setExportBitrateMbps(int v);
 
     // Invokable actions for QML
@@ -582,6 +592,8 @@ private slots:
 private:
     static void onEngineNotify(void *userData);
     void resolveResources(const QString &configured);
+    void loadDenoiseSettings();
+    void saveDenoiseSettings() const;
     void setError(const QString &err);
     void saveCurrentClipEdit();
     void loadClipEdit(int index);
@@ -716,6 +728,10 @@ private:
     int m_exportType = 0;    // 0=平面取景(DirectReframe), 1=全景 360°
     int m_exportRes = 1;     // Flat: 0=1080p, 1=4K | 360: 0=4K, 1=8K
     int m_encoderPolicy = 1; // 0=默认, 1=速度(默认推荐), 2=实时
+    bool m_flatDenoiseChecked = false;
+    int m_flatDenoiseType = 0; // 0=轻度(light), 1=标准(basic)
+    bool m_panoDenoiseChecked = false;
+    int m_panoDenoiseType = 0; // 0=轻度(light), 1=标准(basic)
     int m_exportBitrateMbps = 80;
     bool m_isExporting = false;
     double m_exportProgress = 0.0;

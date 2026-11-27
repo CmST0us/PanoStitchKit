@@ -452,7 +452,7 @@ fn transport(
         if submitted_ok || moved != 0 {
             stall_rounds = 0;
         } else {
-            session.wait_for_progress(std::time::Duration::from_millis(1));
+            session.wait_for_progress(std::time::Duration::from_millis(5));
             stall_rounds += 1;
             report.stalls += 1;
             if options.max_stall_rounds != 0 && stall_rounds > options.max_stall_rounds {

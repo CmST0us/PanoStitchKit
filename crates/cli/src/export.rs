@@ -18,19 +18,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use pano_assembly::{
-    ClipTransportOptions, ColorLutStageBinding, GopEyePlan, HighPrecisionAssets, K_COLOR_LUT_STAGE,
+    ClipTransportOptions, ColorLutStageBinding, DenoiseFrameSchedule, DenoisePackEncodeBinding,
+    DenoiseStageBinding, GopEyePlan, HighPrecisionAssets, K_COLOR_LUT_STAGE, K_DENOISE_STAGE,
     K_HIGH_PRECISION_BLEND_STAGE, K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, LensMode,
     LutPackEncodeBinding, Machine, MachineOptions, Studio1211Assets,
     attach_high_precision_compensation, attach_oq101_compensation, attach_oq101_geometry,
     build_high_precision_chain_graph, build_traditional_chain_graph, has_full_eis_timing,
     high_precision_attachments_for_session, high_precision_compensation_exchange,
-    insert_color_lut_stage, make_oq101_geometry_sources, precompute_oq101_global_rotations,
-    register_color_lut, register_studio1211, register_traditional, studio1211_eye_roles_swapped,
-    traditional_attachments_with_reframe, transport_clip, upload_oq101_clip_resources_with_lens_mode,
+    insert_color_lut_stage, insert_denoise_stage, make_oq101_geometry_sources,
+    precompute_oq101_global_rotations, register_color_lut, register_denoise, register_studio1211,
+    register_traditional, studio1211_eye_roles_swapped, traditional_attachments_with_reframe,
+    transport_clip, upload_oq101_clip_resources_with_lens_mode,
 };
 use pano_camera_dji::{
-    ClipMetadata, ColorTransferPreset, CubeLut3D, FactoryLensCalibration, PanoramaCalibration,
-    read_video_metadata,
+    ClipMetadata, ColorTransferPreset, CubeLut3D, DenoiseLevel, FactoryLensCalibration,
+    PanoramaCalibration, read_video_metadata,
 };
 use pano_camera_dji::video_metadata::VideoMetadata;
 use pano_container_mp4::{
@@ -121,6 +123,7 @@ struct Options {
     no_gop_skip: bool,
     lens_mode: LensMode,
     color_lut: String,
+    denoise: DenoiseLevel,
 }
 
 impl Default for Options {
@@ -177,6 +180,7 @@ impl Default for Options {
             no_gop_skip: false,
             lens_mode: LensMode::Auto,
             color_lut: String::new(),
+            denoise: DenoiseLevel::Off,
         }
     }
 }
@@ -188,6 +192,7 @@ fn print_usage() {
         --resources DIR     已提取的算法资源根（遮罩、标定及可选模型）。\n  \
         --lens-mode MODE    镜头与拼接距离模式：auto / default / far / lens-protector /\n                      underwater / above-water / 0.7m / 0.9m / 1.1m / 1.25m / 1.4m / 1.6m\n  \
         --color-lut SPEC    色彩恢复或 3D LUT：auto / none / dlog-m / dlog / hlg / <路径.cube>\n  \
+        --denoise LEVEL     视频空时域降噪：off / light（轻度） / basic（标准），默认 off\n  \
         --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n  \
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
         --ai-flow           显式使用内部 AI 光流链（PISFlowAi）\n  \
@@ -341,6 +346,16 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             }
             "--color-lut" => {
                 options.color_lut = next()?;
+            }
+            "--denoise" => {
+                let d = next()?;
+                options.denoise = DenoiseLevel::parse_cli(&d).ok_or_else(|| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "--denoise 仅支持 off / light / basic",
+                    )
+                })?;
             }
             "--rknn-model" => options.rknn_model = next()?,
             "--coreml-model" => options.coreml_model = next()?,
@@ -848,6 +863,7 @@ fn run(options: &Options) -> Result<()> {
         return single_erp_export::run_single_stream_export(
             options,
             &mut machine,
+            opt_meta.as_ref(),
             active_lut.as_deref(),
         );
     };
@@ -1191,8 +1207,10 @@ fn run(options: &Options) -> Result<()> {
         report!("DirectReframe 启用 Apple Metal 零拷贝原生 {fmt_label}（跳过 {fmt_label}→RGBA16Float 展开）");
     }
 
+    let denoise_active = options.denoise != DenoiseLevel::Off && !options.viewport;
     let direct_p010_output = options.reframe
         && active_lut.is_none()
+        && !denoise_active
         && cfg!(target_vendor = "apple")
         && !options.host_only
         && !options.viewport
@@ -1284,6 +1302,63 @@ fn run(options: &Options) -> Result<()> {
     if active_lut.is_some() && !options.viewport {
         insert_color_lut_stage(&mut graph, graph_options.require_acceleration)?;
     }
+    let denoise_fused_yuv = if denoise_active {
+        let fps_f32 = (fps_num as f32) / (fps_den.max(1) as f32);
+        let sched_frames = if options.frame_pairs > 0 {
+            options.frame_pairs
+        } else {
+            metadata
+                .camera_exposure_frames
+                .len()
+                .max(metadata.imu_frames.len())
+                .max(1)
+        };
+        let iso_adrc: Vec<_> = (0..sched_frames)
+            .map(|i| metadata.frame_iso_and_adrc(i))
+            .collect();
+        let fov_eyez: Vec<(f32, f32)> = if let Some(sched) = &reframe_schedule {
+            (0..sched_frames)
+                .map(|i| {
+                    let cam = sched.camera_at(i as u64);
+                    let ez = match cam.projection {
+                        ReframeProjection::Linear => 0.15,
+                        ReframeProjection::Perspective => cam.eyez.clamp(0.0, 1.0),
+                        ReframeProjection::Equidistant | ReframeProjection::Natural => 0.85,
+                        ReframeProjection::Stereographic => 1.0,
+                    };
+                    (cam.fov_deg, ez)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ext_ft = DenoiseFrameSchedule::discover_external_dir(&resource_root);
+        let dn_schedule = Arc::new(DenoiseFrameSchedule::new(
+            options.denoise,
+            &metadata.product_schema,
+            fps_f32,
+            effective_output_width as u32,
+            iso_adrc,
+            fov_eyez,
+            (60.0, 1.0),
+            ext_ft.as_deref(),
+        ));
+        register_denoise(&mut machine, dn_schedule, !options.host_only)?;
+        let can_fuse_yuv = cfg!(target_vendor = "apple")
+            && !options.host_only
+            && !options.viewport
+            && active_lut.is_none();
+        let fused = insert_denoise_stage(&mut graph, can_fuse_yuv)?;
+        report!(
+            "启用导出视频空时域降噪：{}（{}）{}",
+            options.denoise.display_zh(),
+            options.denoise.as_cli_str(),
+            if fused { " [融合直出 P010/NV12]" } else { "" }
+        );
+        fused
+    } else {
+        false
+    };
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let resident_hp = if let Some(assets) = hp_assets.as_ref().filter(|_| {
@@ -1642,7 +1717,7 @@ fn run(options: &Options) -> Result<()> {
     bindings.set_frame_parameters(&frame_param)?;
 
     for attachment in bindings.attachments() {
-        if !options.viewport
+        if (!options.viewport && !denoise_fused_yuv)
             || prepared
                 .plan()
                 .stages()
@@ -1652,6 +1727,9 @@ fn run(options: &Options) -> Result<()> {
             session.bind_stage(attachment.stage, attachment.binding.clone())?;
         }
     }
+    if denoise_active {
+        session.bind_stage(K_DENOISE_STAGE, Arc::new(DenoiseStageBinding))?;
+    }
     if active_lut.is_some() && !options.viewport {
         session.bind_stage(K_COLOR_LUT_STAGE, Arc::new(ColorLutStageBinding))?;
         let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {
@@ -1660,6 +1738,13 @@ fn run(options: &Options) -> Result<()> {
             OQ101_NV12_ENCODE_STAGE
         };
         session.bind_stage(pack_stage, Arc::new(LutPackEncodeBinding))?;
+    } else if denoise_active && !denoise_fused_yuv {
+        let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {
+            OQ101_P010_ENCODE_STAGE
+        } else {
+            OQ101_NV12_ENCODE_STAGE
+        };
+        session.bind_stage(pack_stage, Arc::new(DenoisePackEncodeBinding))?;
     }
 
     if traditional_flow {

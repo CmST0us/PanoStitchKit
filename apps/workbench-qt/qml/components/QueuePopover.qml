@@ -156,6 +156,8 @@ Rectangle {
                     }
 
                     Text {
+                        width: parent.width
+                        elide: Text.ElideRight
                         text: modelData.fps > 0
                               ? (modelData.spec + " · " + Math.round(modelData.fps) + " fps")
                               : modelData.spec

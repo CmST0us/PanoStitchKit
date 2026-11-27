@@ -27,8 +27,8 @@ use crate::render_pass::commit_and_wait;
 const STATUS_COMPLETED: u64 = 4;
 /// `MTLCommandBufferStatusError`。
 const STATUS_ERROR: u64 = 5;
-/// 一条链最多追加的级数。
-const MAX_STAGES: usize = 4;
+/// 一条链最多追加的级数（允许 Stitch/DirectReframe + 降噪 + P010 同批提交）。
+const MAX_STAGES: usize = 6;
 
 /// 批次的完成信号：批次还活着时查询会推进它（提交、轮询或等待）。
 struct Signal {
@@ -178,6 +178,19 @@ impl MetalCommandBatch {
     pub fn finish(&self) -> Status {
         let mut state = self.lock();
         self.complete_locked(&mut state)
+    }
+
+    /// 异步提交命令缓冲（若尚未提交且未关闭），不等待 GPU 完成。
+    ///
+    /// 用于在下一帧编码依赖同一跨帧状态纹理（如时域降噪历史帧）的新批次前，保证上一帧批次
+    /// 先按 FIFO 顺序进入同一个 `MTLCommandQueue`，避免 CPU 阻塞等待。
+    pub fn commit(&self) {
+        let mut state = self.lock();
+        if !state.closed && !state.submitted && !state.command.get().is_null() {
+            // SAFETY: 命令缓冲由批次持有且尚未提交；`commit` 无返回值。
+            unsafe { send::<(), _>(state.command.get(), sel!("commit"), ()) };
+            state.submitted = true;
+        }
     }
 
     fn poll(&self) -> CompletionState {

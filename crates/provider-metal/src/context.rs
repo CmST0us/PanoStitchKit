@@ -263,6 +263,172 @@ impl MetalContext {
         self.lock().libraries.keys().cloned().collect()
     }
 
+    /// 运行时从 MSL 源码编译并按名称注册一个着色器库（同名同源码幂等复用）。
+    ///
+    /// # Errors
+    ///
+    /// 上下文未就绪、源码为空、同名已被不同源码占用或 Metal 编译失败时返回错误。
+    pub fn add_library_from_source(
+        &self,
+        name: &str,
+        shader_source: &str,
+        fast_math: bool,
+    ) -> Status {
+        if cfg!(not(target_vendor = "apple")) {
+            return Err(unavailable());
+        }
+        let mut state = self.lock();
+        if state.status != ContextState::Ready {
+            return Err(not_ready());
+        }
+        if shader_source.is_empty() {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                format!("着色器库 {name} 的 MSL 源码为空"),
+            ));
+        }
+        let fingerprint = fingerprint_of(shader_source.as_bytes());
+        if let Some(existing) = state.libraries.get(name) {
+            if existing.fingerprint != fingerprint {
+                return Err(platform_error(
+                    ErrorCode::ResourceMismatch,
+                    format!("着色器库名字 {name} 已被另一份源码占用"),
+                ));
+            }
+            return Ok(());
+        }
+
+        let _pool = AutoreleasePool::new();
+        let string_class = class(c"NSString");
+        let options_class = class(c"MTLCompileOptions");
+        if string_class.is_null() || options_class.is_null() {
+            return Err(platform_error(
+                ErrorCode::Unsupported,
+                "Metal 运行期缺少 NSString 或 MTLCompileOptions",
+            ));
+        }
+        let source = ns_string(shader_source);
+        // SAFETY: `MTLCompileOptions` 响应 `+alloc`。
+        let allocated: MetalObject = unsafe { send(options_class, sel!("alloc"), ()) };
+        let mut options = Retained::null();
+        // SAFETY: `init` 消耗 `alloc` 的引用并返回 +1 引用。
+        let initialized: MetalObject = unsafe { send(allocated, sel!("init"), ()) };
+        // SAFETY: `initialized` 是 +1 引用，转交给 `options`。
+        unsafe { options.reset(initialized) };
+        if !fast_math {
+            // SAFETY: `options` 是存活的 MTLCompileOptions；`setFastMathEnabled:` 接受 BOOL。
+            unsafe {
+                send::<(), _>(
+                    options.get(),
+                    sel!("setFastMathEnabled:"),
+                    (crate::objc_runtime::no(),),
+                );
+            };
+        }
+        let device = State::object(state.device.as_ref());
+        let mut error: MetalObject = core::ptr::null_mut();
+        // SAFETY: `device` 存活；参数依次是 NSString、MTLCompileOptions 与 NSError** 出参。
+        let library: MetalObject = unsafe {
+            send(
+                device,
+                sel!("newLibraryWithSource:options:error:"),
+                (source, options.get(), &raw mut error),
+            )
+        };
+        if library.is_null() {
+            // SAFETY: `error` 是 Metal 写回的 NSError 或 nil。
+            let description = unsafe { error_description(error) };
+            return Err(platform_error(
+                ErrorCode::InternalError,
+                format!("编译着色器库 {name} 失败：{description}"),
+            ));
+        }
+        state.libraries.insert(
+            name.to_owned(),
+            Library {
+                // SAFETY: `newLibraryWithSource:options:error:` 返回 +1 引用。
+                object: unsafe { Retained::adopt(library) },
+                fingerprint,
+            },
+        );
+        Ok(())
+    }
+
+    /// 按指定着色器库名与函数名获取计算管线（`library_name` 为空时走默认库），自动缓存。
+    ///
+    /// # Errors
+    ///
+    /// 上下文未就绪、指定库不存在、函数缺失或管线创建失败时返回错误。
+    pub fn compute_pipeline_in_library(
+        &self,
+        library_name: &str,
+        function_name: &str,
+    ) -> Result<MetalObject> {
+        if library_name.is_empty() {
+            return self.compute_pipeline(function_name);
+        }
+        if cfg!(not(target_vendor = "apple")) {
+            return Err(unavailable());
+        }
+        let mut state = self.lock();
+        if state.status != ContextState::Ready {
+            return Err(not_ready());
+        }
+        let cache_key = format!("{library_name}::{function_name}");
+        if let Some(cached) = state.pipelines.get(&cache_key) {
+            return Ok(cached.get());
+        }
+        let Some(found) = state.libraries.get(library_name) else {
+            return Err(platform_error(
+                ErrorCode::InvalidArgument,
+                format!("没有名为 {library_name} 的着色器库"),
+            ));
+        };
+        let library = found.object.get();
+        if library.is_null() {
+            return Err(platform_error(
+                ErrorCode::NotReady,
+                format!("着色器库 {library_name} 句柄为空"),
+            ));
+        }
+
+        let _pool = AutoreleasePool::new();
+        let name = ns_string(function_name);
+        let mut function = Retained::null();
+        // SAFETY: `library` 为存活的 MTLLibrary；`newFunctionWithName:` 返回 +1 引用或 nil。
+        let created: MetalObject = unsafe { send(library, sel!("newFunctionWithName:"), (name,)) };
+        // SAFETY: `created` 是 `new…` 方法返回的 +1 引用。
+        unsafe { function.reset(created) };
+        if function.get().is_null() {
+            return Err(platform_error(
+                ErrorCode::Unsupported,
+                format!("着色器库 {library_name} 里没有函数 {function_name}"),
+            ));
+        }
+        let mut error: MetalObject = core::ptr::null_mut();
+        let device = State::object(state.device.as_ref());
+        // SAFETY: `device` 是存活的 MTLDevice；参数是存活的 MTLFunction 与 NSError** 出参。
+        let pipeline: MetalObject = unsafe {
+            send(
+                device,
+                sel!("newComputePipelineStateWithFunction:error:"),
+                (function.get(), &raw mut error),
+            )
+        };
+        if pipeline.is_null() {
+            // SAFETY: `error` 是 Metal 写回的 NSError 或 nil。
+            let description = unsafe { error_description(error) };
+            return Err(platform_error(
+                ErrorCode::InternalError,
+                format!("创建计算管线 {cache_key} 失败：{description}"),
+            ));
+        }
+        // SAFETY: `new…` 方法返回的 +1 引用转交给缓存。
+        let retained = unsafe { Retained::adopt(pipeline) };
+        state.pipelines.insert(cache_key, retained);
+        Ok(pipeline)
+    }
+
     /// 按函数名取计算管线，缓存命中时不重新编译。用默认库。返回的对象归上下文所有。
     ///
     /// # Errors

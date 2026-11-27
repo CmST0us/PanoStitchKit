@@ -8,6 +8,7 @@
 #include <QImage>
 #include <QMetaObject>
 #include <QProcess>
+#include <QSettings>
 #include <QUrl>
 
 #include <algorithm>
@@ -142,6 +143,7 @@ QString policyToCliString(int policy) {
 
 PanoController::PanoController(QObject *parent)
     : QObject(parent) {
+    loadDenoiseSettings();
     m_engine = pano_wb_create(&PanoController::onEngineNotify, this);
     resolveResources(QString());
     pollEngine();
@@ -179,6 +181,22 @@ void PanoController::resolveResources(const QString &configured) {
         m_hasCoreMlTracking = false;
     }
     emit resourcesChanged();
+}
+
+void PanoController::loadDenoiseSettings() {
+    QSettings settings;
+    m_flatDenoiseChecked = settings.value(QStringLiteral("key_export_denoise_checked"), false).toBool();
+    m_flatDenoiseType = std::clamp(settings.value(QStringLiteral("key_export_denoise_type"), 0).toInt(), 0, 1);
+    m_panoDenoiseChecked = settings.value(QStringLiteral("key_export_pano_denoise_checked"), false).toBool();
+    m_panoDenoiseType = std::clamp(settings.value(QStringLiteral("key_export_pano_denoise_type"), 0).toInt(), 0, 1);
+}
+
+void PanoController::saveDenoiseSettings() const {
+    QSettings settings;
+    settings.setValue(QStringLiteral("key_export_denoise_checked"), m_flatDenoiseChecked);
+    settings.setValue(QStringLiteral("key_export_denoise_type"), m_flatDenoiseType);
+    settings.setValue(QStringLiteral("key_export_pano_denoise_checked"), m_panoDenoiseChecked);
+    settings.setValue(QStringLiteral("key_export_pano_denoise_type"), m_panoDenoiseType);
 }
 
 void PanoController::setError(const QString &err) {
@@ -1327,6 +1345,35 @@ void PanoController::setEncoderPolicy(int v) {
     const int c = std::clamp(v, 0, 2);
     if (m_encoderPolicy == c) return;
     m_encoderPolicy = c;
+    emit exportConfigChanged();
+}
+void PanoController::setExportDenoiseChecked(bool checked) {
+    bool &slot = (m_exportType == 1) ? m_panoDenoiseChecked : m_flatDenoiseChecked;
+    if (slot == checked) return;
+    slot = checked;
+    saveDenoiseSettings();
+    emit exportConfigChanged();
+}
+void PanoController::setExportDenoiseType(int type) {
+    const int c = std::clamp(type, 0, 1);
+    int &slot = (m_exportType == 1) ? m_panoDenoiseType : m_flatDenoiseType;
+    if (slot == c) return;
+    slot = c;
+    saveDenoiseSettings();
+    emit exportConfigChanged();
+}
+void PanoController::setExportDenoise(int v) {
+    const int c = std::clamp(v, 0, 2);
+    if (exportDenoise() == c) return;
+    bool &chkSlot = (m_exportType == 1) ? m_panoDenoiseChecked : m_flatDenoiseChecked;
+    int &typeSlot = (m_exportType == 1) ? m_panoDenoiseType : m_flatDenoiseType;
+    if (c == 0) {
+        chkSlot = false;
+    } else {
+        chkSlot = true;
+        typeSlot = c - 1;
+    }
+    saveDenoiseSettings();
     emit exportConfigChanged();
 }
 void PanoController::setExportBitrateMbps(int v) {
@@ -2610,6 +2657,7 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
     }
     job.gopSkip = m_gopSkip;
     job.dlogLut = m_dlogLut;
+    job.denoise = exportDenoise();
     job.encoderPolicy = policyToCliString(m_encoderPolicy);
 
     const QString modeTag = job.reframe
@@ -2622,6 +2670,11 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
                    .arg(job.outputHeight)
                    .arg(modeTag)
                    .arg(m_exportBitrateMbps);
+    if (job.denoise == 1) {
+        job.spec += QStringLiteral(" · 轻度降噪");
+    } else if (job.denoise == 2) {
+        job.spec += QStringLiteral(" · 标准降噪");
+    }
     job.state = 0;
     job.statusText = QStringLiteral("等待");
     return job;
@@ -2732,6 +2785,7 @@ void PanoController::launchJob(int queueIndex) {
     req.no_gop_skip = job.gopSkip ? 0 : 1;
     req.encoder_policy = polUtf8.constData();
     req.dlog_lut = job.dlogLut ? 1 : 0;
+    req.denoise = static_cast<uint8_t>(job.denoise);
     pano_wb_start_export(m_engine, &req);
 }
 

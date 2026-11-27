@@ -504,12 +504,9 @@ fn run_submission(shared: &SubmissionShared, encoder: &HevcEncoder) {
             state.active = true;
             job
         };
-        let mut output = Vec::new();
-        let status =
-            encoder.encode_native(job.frame, job.presentation_time, job.duration, &mut output);
+        let status = encoder.submit_native(job.frame, job.presentation_time, job.duration);
         {
             let mut state = lock(&shared.state);
-            state.completed.append(&mut output);
             if let Err(error) = status {
                 state.error = Some(error);
                 state.jobs.clear();
@@ -773,13 +770,12 @@ impl VideoEncoding for AppleVideoEncoding {
     }
 
     fn receive(&mut self, output: &mut EncodedSample) -> Result<ReceiveOutcome> {
-        let mut submission_idle = true;
         if let Some(native) = &self.native {
-            submission_idle = native.submission.collect(&mut self.ready, false)?;
+            let _ = native.submission.collect(&mut self.ready, false)?;
         }
-        if self.native.is_some() && submission_idle && self.ready.is_empty() && !self.draining {
-            // 原生回调可能在拼接下一帧时完成。即使 submit 正处在背压中也要轮询它们，否则
-            // 额度永远回不来。
+        if self.native.is_some() && self.ready.is_empty() && !self.draining {
+            // 原生提交线程只负责调用 `submit_native`，由消费侧独占 `encoder.drain()` 严格按序取样，
+            // 即使提交线程正在提交下一帧，也能在回调到达的瞬间立即取走编码样本并释放背压额度。
             let mut completed = Vec::new();
             self.encoder.drain(&mut completed)?;
             self.ready.extend(completed);
@@ -822,6 +818,20 @@ impl VideoEncoding for AppleVideoEncoding {
 
     fn accepted_input_format(&self) -> Result<ImageDescriptor> {
         Ok(self.input)
+    }
+
+    fn wait_for_progress(&self, timeout: core::time::Duration) {
+        if !self.ready.is_empty() {
+            return;
+        }
+        if let Some(native) = &self.native {
+            let state = lock(&native.submission.shared.state);
+            if !state.completed.is_empty() || state.error.is_some() {
+                return;
+            }
+            drop(state);
+        }
+        self.encoder.wait_for_output(timeout);
     }
 }
 

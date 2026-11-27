@@ -24,6 +24,7 @@ use pano_recipe_studio1211::{
 };
 use pano_runtime::{FrameSet, StageBinding, StageGraph, StageInputs, StageOutputs, StageRequirement};
 
+use crate::denoise::K_DENOISE_STAGE;
 use crate::machine::Machine;
 
 /// 3D LUT 转换阶段 ID。
@@ -327,14 +328,17 @@ pub fn insert_color_lut_stage(graph: &mut StageGraph, _require_acceleration: boo
     Ok(())
 }
 
-/// 读取上游成图（`DirectReframe` / `GlobalRotation` / `Cylinder`）送入 `K_COLOR_LUT_STAGE` 的绑定。
+/// 读取上游成图（`Denoise` / `DirectReframe` / `GlobalRotation` / `Cylinder`）送入 `K_COLOR_LUT_STAGE` 的绑定。
 pub struct ColorLutStageBinding;
 
 impl StageBinding for ColorLutStageBinding {
     fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
+        let denoised = produced.of(K_DENOISE_STAGE);
         let reframed = produced.of(OQ101_DIRECT_REFRAME_STAGE);
         let rotated = produced.of(OQ101_GLOBAL_ROTATION_STAGE);
-        let src = if !reframed.is_empty() {
+        let src = if !denoised.is_empty() {
+            denoised
+        } else if !reframed.is_empty() {
             reframed
         } else if !rotated.is_empty() {
             rotated

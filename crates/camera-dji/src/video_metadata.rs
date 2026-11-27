@@ -24,9 +24,9 @@ use crate::factory_calibration::{
     CalibrationSlot, PanoramaCalibration, PanoramaCalibrationSet, parse_panorama_calibration_set,
 };
 use crate::metadata_frames::{
-    ClipMetadata, ColorMode, ExposureFrame, ExtriLensMode, ImuFrame, SensorTemperatureFrame,
-    StreamMetadata, VideoStreamType, merge_clip_metadata, merge_stream_metadata,
-    parse_product_sample,
+    CameraExposureMetaFrame, ClipMetadata, ColorMode, ExposureFrame, ExtriLensMode, ImuFrame,
+    SensorTemperatureFrame, StreamMetadata, VideoStreamType, merge_clip_metadata,
+    merge_stream_metadata, parse_product_sample,
 };
 use crate::metadata_schema::{discover_schema, schema_for};
 
@@ -73,6 +73,8 @@ pub struct VideoMetadata {
     pub temperature_frames: Vec<SensorTemperatureFrame>,
     /// 曝光记录。
     pub exposure_frames: Vec<ExposureFrame>,
+    /// 逐帧 ISO / ADRC 曝光增益记录（供导出降噪使用）。
+    pub camera_exposure_frames: Vec<CameraExposureMetaFrame>,
     /// 增稳采样使用的 ITD 值（`oq101/oq102` 为按传感器高度映射的正值，`wab530` 为原始有符号 `1/32000s` 单位）。
     pub eis_itd_value: Option<i32>,
     /// 全片观察到的最大水下置信度（0..=100）。
@@ -210,6 +212,35 @@ impl VideoMetadata {
         let actual = copy.select_calibration_slot(requested);
         (actual, copy)
     }
+
+    /// 按帧序号读取该帧记录的 `(ISO, ADRC Gain)`（优先主视频流记录，超出末尾时取末帧回退）。
+    #[must_use]
+    pub fn frame_iso_and_adrc(&self, frame_index: usize) -> (Option<f32>, Option<f32>) {
+        if !self.camera_exposure_frames.is_empty() {
+            let seq = frame_index as u64;
+            if let Some(hit) = self
+                .camera_exposure_frames
+                .get(frame_index)
+                .filter(|f| f.frame_sequence == seq)
+            {
+                return (hit.iso, hit.adrc_gain);
+            }
+            if let Ok(idx) = self
+                .camera_exposure_frames
+                .binary_search_by_key(&seq, |f| f.frame_sequence)
+            {
+                let hit = &self.camera_exposure_frames[idx];
+                return (hit.iso, hit.adrc_gain);
+            }
+            let clamped =
+                &self.camera_exposure_frames[frame_index.min(self.camera_exposure_frames.len() - 1)];
+            return (clamped.iso, clamped.adrc_gain);
+        }
+        if let Some(imu) = self.imu_frames.get(frame_index).or_else(|| self.imu_frames.last()) {
+            return (imu.iso, imu.adrc_gain);
+        }
+        (None, None)
+    }
 }
 
 fn finalize_metadata(out: &mut VideoMetadata) {
@@ -332,6 +363,8 @@ fn parse_source<S: RandomAccessSource + ?Sized>(source: &S) -> Result<VideoMetad
         out.imu_frames.extend(sample.imu_frames);
         out.temperature_frames.extend(sample.temperature_frames);
         out.exposure_frames.extend(sample.exposure_frames);
+        out.camera_exposure_frames
+            .extend(sample.camera_exposure_frames);
     }
 
     finalize_metadata(&mut out);
@@ -460,6 +493,16 @@ pub fn read_video_metadata_segments<P: AsRef<Path>>(paths: &[P]) -> Result<Video
                 e.frame_timestamp = ts_base.saturating_add(e.frame_timestamp.saturating_sub(seg_first_ts));
             }
             combined.exposure_frames.push(e);
+        }
+        for mut ce in seg.camera_exposure_frames {
+            if ce.frame_sequence < seq_base {
+                ce.frame_sequence = seq_base.saturating_add(ce.frame_sequence);
+            }
+            if ce.frame_timestamp <= ts_base {
+                ce.frame_timestamp =
+                    ts_base.saturating_add(ce.frame_timestamp.saturating_sub(seg_first_ts));
+            }
+            combined.camera_exposure_frames.push(ce);
         }
     }
     finalize_metadata(&mut combined);

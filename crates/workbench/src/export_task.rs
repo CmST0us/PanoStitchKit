@@ -46,6 +46,8 @@ pub struct ExportTaskConfig {
     pub lens_mode: String,
     /// 色彩传递函数或 `.cube` 3D LUT（空表示保持源曲线；`"dlog-m"` 启用 D-Log M → Rec.709）。
     pub color_lut: String,
+    /// 视频导出降噪档位（`0 = off`, `1 = light`, `2 = basic`）。
+    pub denoise: u8,
 }
 
 impl Default for ExportTaskConfig {
@@ -76,6 +78,7 @@ impl Default for ExportTaskConfig {
             encoder_policy: "speed".to_string(),
             lens_mode: "auto".to_string(),
             color_lut: String::new(),
+            denoise: 0,
         }
     }
 }
@@ -264,6 +267,19 @@ pub fn pipeline_command(
     if !color_lut.is_empty() && output != "-" {
         cmd.arg("--color-lut");
         cmd.arg(color_lut);
+    }
+    if output != "-" {
+        match config.denoise {
+            1 => {
+                cmd.arg("--denoise");
+                cmd.arg("light");
+            }
+            2 => {
+                cmd.arg("--denoise");
+                cmd.arg("basic");
+            }
+            _ => {}
+        }
     }
 
     if config.high_precision {
@@ -746,6 +762,29 @@ mod tests {
         assert!(args.contains(&"--no-global-rotation".to_string()));
         assert!(!args.contains(&"--reframe".to_string()));
         assert!(args.contains(&"7680x3840".to_string()));
+    }
+
+    #[test]
+    fn pipeline_command_emits_denoise_light_and_basic() {
+        let cfg_light = ExportTaskConfig {
+            input_path: "/tmp/in.osv".to_string(),
+            output_path: "/tmp/out.mp4".to_string(),
+            resource_root: "/tmp/res".to_string(),
+            denoise: 1,
+            ..Default::default()
+        };
+        let args_light = args_vec(&pipeline_command(&cfg_light, "/tmp/res", "/tmp/out.mp4"));
+        assert!(args_light.windows(2).any(|w| w == ["--denoise", "light"]));
+
+        let cfg_basic = ExportTaskConfig {
+            denoise: 2,
+            ..cfg_light
+        };
+        let args_basic = args_vec(&pipeline_command(&cfg_basic, "/tmp/res", "/tmp/out.mp4"));
+        assert!(args_basic.windows(2).any(|w| w == ["--denoise", "basic"]));
+
+        let args_preview = args_vec(&pipeline_command(&cfg_basic, "/tmp/res", "-"));
+        assert!(!args_preview.contains(&"--denoise".to_string()));
     }
 
     #[test]

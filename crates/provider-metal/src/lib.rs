@@ -33,6 +33,7 @@
 pub mod command_batch;
 pub mod compute_pass;
 pub mod context;
+pub mod denoise;
 pub mod device_services;
 pub mod discovery;
 pub mod domain_interop;
@@ -48,6 +49,11 @@ pub mod transfer;
 pub use command_batch::MetalCommandBatch;
 pub use compute_pass::{ComputeDispatch, encode_compute};
 pub use context::{ContextState, MetalContext, RenderPipelineRequest};
+pub use denoise::{
+    DENOISE_LIBRARY_NAME, MetalBasicDenoiseParams, MetalDenoiseOutput, MetalLightDenoiseParams,
+    MetalVideoDenoiser,
+    SPATIAL_WARMUP_FRAMES, denoise_shader_source,
+};
 pub use device_services::{MetalAllocator, MetalDeviceServices, MetalExecutor};
 pub use discovery::{DeviceProbe, probe_device};
 pub use domain_interop::MetalDomainInterop;

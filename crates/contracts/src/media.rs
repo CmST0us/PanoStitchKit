@@ -186,6 +186,11 @@ pub trait VideoEncoding: Send {
     ///
     /// 编码器尚未配置时返回错误。
     fn accepted_input_format(&self) -> Result<ImageDescriptor>;
+
+    /// 当编码器队列满导致上游背压时，阻塞等待编码输出就绪或超时。
+    ///
+    /// 默认空实现；支持事件通知的硬件编码器应覆写为 `Condvar` 等待以消除轮询睡眠。
+    fn wait_for_progress(&self, _timeout: core::time::Duration) {}
 }
 
 /// 开一路编码器要的事实。码率、GOP、帧率**不是**设备的性质而是这一次会话的事。

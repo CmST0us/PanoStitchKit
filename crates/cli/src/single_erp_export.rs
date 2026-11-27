@@ -6,8 +6,8 @@ use core::f32::consts::{PI, TAU};
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use pano_assembly::Machine;
-use pano_camera_dji::CubeLut3D;
+use pano_assembly::{DenoiseFrameSchedule, HostVideoDenoiser, Machine};
+use pano_camera_dji::{CubeLut3D, DenoiseLevel, VideoMetadata};
 use pano_container_mp4::{
     HevcMuxer, MuxerConfig, PixelRange, Rational, StreamFormat, VideoSample as HevcSample,
     is_supported_audio_stream,
@@ -31,6 +31,7 @@ use crate::{Options, parse_reframe_keyframes, semi_planar};
 pub(crate) fn run_single_stream_export(
     options: &Options,
     machine: &mut Machine,
+    metadata: Option<&VideoMetadata>,
     color_lut: Option<&CubeLut3D>,
 ) -> Result<()> {
     macro_rules! report {
@@ -265,6 +266,36 @@ pub(crate) fn run_single_stream_export(
             })
     };
 
+    let mut host_denoiser = if options.denoise != DenoiseLevel::Off && !options.viewport {
+        let fps_f32 = (fps_num as f32) / (fps_den.max(1) as f32);
+        let schema = metadata.map_or("oq101", |m| m.product_schema.as_str());
+        let iso_adrc = if let Some(m) = metadata {
+            let count = total_est.max(m.camera_exposure_frames.len()).max(1);
+            (0..count).map(|i| m.frame_iso_and_adrc(i)).collect()
+        } else {
+            Vec::new()
+        };
+        let ext_ft = DenoiseFrameSchedule::discover_external_dir(&options.resource_root);
+        let sched = Arc::new(DenoiseFrameSchedule::new(
+            options.denoise,
+            schema,
+            fps_f32,
+            out_w as u32,
+            iso_adrc,
+            Vec::new(),
+            (60.0, 1.0),
+            ext_ft.as_deref(),
+        ));
+        report!(
+            "单轨全景启用空时域降噪：{}（{}）",
+            options.denoise.display_zh(),
+            options.denoise.as_cli_str()
+        );
+        Some(HostVideoDenoiser::new(sched))
+    } else {
+        None
+    };
+
     let host_pool = machine
         .host_pool()
         .cloned()
@@ -332,6 +363,8 @@ pub(crate) fn run_single_stream_export(
                     &frame.p010,
                     frame.color,
                     camera,
+                    video_in as u32,
+                    host_denoiser.as_mut(),
                     color_lut,
                 )?;
                 let mut pic = Some(TimedPicture {
@@ -405,6 +438,8 @@ fn render_erp_frame_to_semi_planar(
     src_p010: &P010Buffer,
     src_color: ColorSpec,
     reframe: Option<ReframeCamera>,
+    frame_index: u32,
+    denoiser: Option<&mut HostVideoDenoiser>,
     lut: Option<&CubeLut3D>,
 ) -> Result<ImageSurface> {
     let out_w = out_desc.width as usize;
@@ -418,7 +453,7 @@ fn render_erp_frame_to_semi_planar(
     };
     let aspect = (out_w as f32) / (out_h.max(1) as f32);
 
-    // 1. 行并行球面重投影/双线性采样 + 可选 3D LUT。
+    // 1. 行并行球面重投影/双线性采样。
     let rgb_ptr = rgb_planar.as_mut_ptr() as usize;
     parallel_for_rows(out_h, |row_begin, row_end| {
         for dy in row_begin..row_end {
@@ -448,14 +483,34 @@ fn render_erp_frame_to_semi_planar(
                 } else {
                     ((dx as f32 + 0.5) / (out_w as f32), vv_direct)
                 };
-                let mut rgb = sample_erp_p010_rgb(src_p010, src_color, u_erp, v_erp);
-                if let Some(l) = lut {
-                    rgb = l.sample_trilinear(rgb);
-                }
-                *dst_px = rgb;
+                *dst_px = sample_erp_p010_rgb(src_p010, src_color, u_erp, v_erp);
             }
         }
     });
+
+    // 1.5 可选空时域视频降噪（严格在 3D LUT 色彩转换之前执行，对齐 DJI Studio 管线顺序）。
+    if let Some(dn) = denoiser {
+        dn.process_rgb_in_place(&mut rgb_planar, out_w, out_h, frame_index);
+    }
+
+    // 1.6 可选 3D LUT 色彩映射。
+    if let Some(l) = lut {
+        let lut_ptr = rgb_planar.as_mut_ptr() as usize;
+        parallel_for_rows(out_h, |row_begin, row_end| {
+            for dy in row_begin..row_end {
+                // SAFETY: 行区间互不重叠。
+                let dst_row = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (lut_ptr as *mut [f32; 3]).wrapping_add(dy * out_w),
+                        out_w,
+                    )
+                };
+                for px in dst_row {
+                    *px = l.sample_trilinear(*px);
+                }
+            }
+        });
+    }
 
     // 2. 打包进主机域 P010 / NV12 双平面租约（BT.709 Limited）。
     let lease = allocator.allocate_image(out_desc, Access::HOST_MAPPABLE)?;

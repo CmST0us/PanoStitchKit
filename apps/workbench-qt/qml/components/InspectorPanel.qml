@@ -1231,6 +1231,53 @@ Rectangle {
                                 }
                             }
                         }
+
+                        Column {
+                            width: parent.width
+                            spacing: 8
+
+                            ToggleSwitch {
+                                width: parent.width
+                                label: "视频降噪"
+                                checked: root.controller ? root.controller.exportDenoiseChecked : false
+                                onToggled: function(c) { if (root.controller) root.controller.exportDenoiseChecked = c }
+                            }
+
+                            Row {
+                                id: denoiseTypeRow
+                                visible: root.controller ? root.controller.exportDenoiseChecked : false
+                                width: parent.width
+                                spacing: 6
+                                readonly property real bw: (width - 6) / 2
+                                Repeater {
+                                    model: ["轻度", "标准"]
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        required property int index
+                                        readonly property bool act: root.controller && root.controller.exportDenoiseType === index
+                                        width: denoiseTypeRow.bw
+                                        height: 30
+                                        radius: Theme.radiusMd
+                                        color: act ? Theme.primarySoft : Theme.surfaceBg
+                                        border.width: 1
+                                        border.color: act ? Theme.primary : Theme.hairline
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData
+                                            color: act ? Theme.textPrimary : Theme.textSecondary
+                                            font.family: Theme.fontSans
+                                            font.pixelSize: 11
+                                            font.weight: act ? Font.DemiBold : Font.Normal
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (root.controller) root.controller.exportDenoiseType = index
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Rectangle { width: parent.width; height: 1; color: Theme.hairlineSubtle }

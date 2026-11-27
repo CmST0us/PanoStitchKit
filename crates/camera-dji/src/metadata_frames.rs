@@ -236,6 +236,10 @@ pub struct ImuFrame {
     /// `FrameMetaOfCamera.sensor_temperature`。保留 message presence：空的 `SensorTemperature`
     /// 消息表示 0 度。
     pub sensor_temperature: Option<f32>,
+    /// 当前帧感光度 ISO（来自 `FrameMetaOfCamera` 字段 `3`）。
+    pub iso: Option<f32>,
+    /// 当前帧 ADRC 动态范围增益（来自 `AecAe` 内层字段 `6` 或 `AecEagle.GacGainInfo` 回退）。
+    pub adrc_gain: Option<f32>,
     /// 当前帧的水下置信度（0..=100）。
     pub underwater_confidence: Option<u32>,
     /// 气压计入水检测标志（`Barometer.is_in_water`）。
@@ -303,6 +307,25 @@ pub struct ExposureFrame {
     pub exposure_time: Vec<i32>,
 }
 
+/// 一帧的降噪曝光增益元数据（ISO 与 ADRC Gain）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraExposureMetaFrame {
+    /// 帧序号。
+    pub frame_sequence: u64,
+    /// 帧时间戳（微秒）。
+    pub frame_timestamp: u64,
+    /// stream 标识。
+    pub stream_id: u32,
+    /// 元数据轨道。
+    pub metadata_track: usize,
+    /// 轨道内样本序号。
+    pub metadata_sample: usize,
+    /// 感光度 ISO。
+    pub iso: Option<f32>,
+    /// ADRC 动态范围增益。
+    pub adrc_gain: Option<f32>,
+}
+
 /// 整段不变的常量。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipMetadata {
@@ -351,6 +374,8 @@ pub struct SampleContents {
     pub temperature_frames: Vec<SensorTemperatureFrame>,
     /// 曝光记录。
     pub exposure_frames: Vec<ExposureFrame>,
+    /// 逐帧 ISO / ADRC 曝光增益记录（供导出降噪使用）。
+    pub camera_exposure_frames: Vec<CameraExposureMetaFrame>,
     /// 该样本内观察到的最大水下置信度。
     pub max_underwater_confidence: Option<u32>,
     /// 该样本内气压计是否报告入水。
@@ -597,6 +622,23 @@ fn camera_active_size_field(schema_name: &str) -> u32 {
     }
 }
 
+fn camera_aec_ae_field(schema_name: &str) -> u32 {
+    match schema_name {
+        "oq101" | "oqb101" | "oq102" | "" => 15,
+        "wab530" => 27,
+        "assemble" => 26,
+        _ => 0,
+    }
+}
+
+fn camera_aec_eagle_field(schema_name: &str) -> u32 {
+    match schema_name {
+        "wab530" => 19,
+        "assemble" => 28,
+        _ => 0,
+    }
+}
+
 fn parse_frame_camera(
     frame: &[Field<'_>],
     exposure_field: u32,
@@ -607,6 +649,40 @@ fn parse_frame_camera(
         return Ok(());
     };
     let camera_fields = decode_fields(camera)?;
+
+    if let Some(iso_val) = nested_float(&camera_fields, 3)? {
+        if iso_val > 0.0 {
+            output.iso = Some(iso_val);
+        }
+    }
+
+    let aec_field = camera_aec_ae_field(schema_name);
+    if aec_field != 0 {
+        if let Some(aec_bytes) = fields::bytes(&camera_fields, aec_field) {
+            let aec_fields = decode_fields(aec_bytes)?;
+            if let Some(gain) =
+                fields::fixed32(&aec_fields, 6).filter(|v| v.is_finite() && *v > 0.0)
+            {
+                output.adrc_gain = Some(gain);
+            }
+        }
+    }
+    if output.adrc_gain.is_none() {
+        let eagle_field = camera_aec_eagle_field(schema_name);
+        if eagle_field != 0 {
+            if let Some(eagle_bytes) = fields::bytes(&camera_fields, eagle_field) {
+                let eagle_fields = decode_fields(eagle_bytes)?;
+                if let Some(gac_bytes) = fields::bytes(&eagle_fields, 3) {
+                    let gac_fields = decode_fields(gac_bytes)?;
+                    if let Some(gain) =
+                        fields::fixed32(&gac_fields, 5).filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        output.adrc_gain = Some(gain);
+                    }
+                }
+            }
+        }
+    }
 
     let temp_field = camera_temperature_field(schema_name);
     if temp_field != 0 {
@@ -1220,6 +1296,17 @@ pub fn parse_product_sample(
                 metadata_track: track,
                 metadata_sample: sample_index,
                 exposure_time: frame.exposure_time.clone(),
+            });
+        }
+        if frame.frame_header_present && (frame.iso.is_some() || frame.adrc_gain.is_some()) {
+            out.camera_exposure_frames.push(CameraExposureMetaFrame {
+                frame_sequence: frame.frame_sequence,
+                frame_timestamp: frame.frame_timestamp,
+                stream_id: frame.stream_id,
+                metadata_track: track,
+                metadata_sample: sample_index,
+                iso: frame.iso,
+                adrc_gain: frame.adrc_gain,
             });
         }
         // 没有任何姿态的帧不保留。

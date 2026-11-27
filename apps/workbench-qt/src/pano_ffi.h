@@ -84,11 +84,12 @@ typedef struct PanoExportRequestC {
     float reframe_pitch_deg;
     float reframe_roll_deg;
     float reframe_fov_deg;
-    uint32_t reframe_projection; // 0 = perspective, 1 = equidistant, 2 = stereographic, 3 = natural
+    uint32_t reframe_projection; // 0 = perspective, 1 = equidistant, 2 = stereographic, 3 = natural, 4 = linear
     const char *reframe_keyframes;
     uint8_t no_gop_skip;
     const char *encoder_policy;
     uint8_t dlog_lut;
+    uint8_t denoise; // 0 = off, 1 = light, 2 = basic
 } PanoExportRequestC;
 
 typedef struct PanoExportStateC {

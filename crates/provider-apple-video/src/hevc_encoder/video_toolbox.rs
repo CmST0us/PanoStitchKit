@@ -14,7 +14,8 @@ use core::ptr;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use pano_container_hevc::{
     Sample, extract_parameter_sets, parse_configuration_record, validate_access_unit,
@@ -239,6 +240,7 @@ struct EncoderState {
 struct EncoderShared {
     allow_frame_reordering: bool,
     state: Mutex<EncoderState>,
+    changed: Condvar,
 }
 
 impl EncoderShared {
@@ -251,6 +253,8 @@ impl EncoderShared {
         if state.failure.is_none() {
             state.failure = Some(reason);
         }
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// # Safety
@@ -352,7 +356,11 @@ impl EncoderShared {
             self.fail(error.message().to_owned());
             return;
         }
-        lock(&self.state).queue.push(sample);
+        {
+            let mut state = lock(&self.state);
+            state.queue.push(sample);
+        }
+        self.changed.notify_all();
     }
 
     fn drain_to(&self, completed: &mut Vec<Sample>) -> Status {
@@ -362,6 +370,14 @@ impl EncoderShared {
         }
         completed.append(&mut state.queue);
         Ok(())
+    }
+
+    fn wait_for_output(&self, timeout: Duration) {
+        let state = lock(&self.state);
+        if !state.queue.is_empty() || state.failure.is_some() {
+            return;
+        }
+        let _ = self.changed.wait_timeout(state, timeout);
     }
 }
 
@@ -494,6 +510,7 @@ impl HevcEncoder {
                 next_native: 1,
                 native_frames: HashMap::new(),
             }),
+            changed: Condvar::new(),
         });
         let allocator = default_allocator();
         let mut raw_session: sys::VTCompressionSessionRef = ptr::null_mut();
@@ -775,20 +792,18 @@ impl HevcEncoder {
         self.session.target.drain_to(completed)
     }
 
-    /// 提交一帧原生输入，并取走已经编完的样本。
+    /// 仅向 `VideoToolbox` 提交原生输入帧，不顺带排空已完成样本队列。
     ///
-    /// `frame` 连同它的生产者资源被留到这一帧的编码回调完成（包括丢帧与出错的回调）。
+    /// 专供独立提交线程使用，使消费侧可无竞争、严格按序地通过 [`Self::drain`] 实时取走回调样本。
     ///
     /// # Errors
     ///
-    /// 编码器已结束、时间无效、缓冲不是与配置同尺寸的 P010、`VideoToolbox` 拒绝或丢弃
-    /// 这一帧，或之前的回调失败时返回错误。
-    pub fn encode_native(
+    /// 编码器已结束、时间无效、缓冲格式/尺寸不匹配、`VideoToolbox` 拒绝或丢弃该帧时返回错误。
+    pub fn submit_native(
         &self,
         frame: NativeEncoderFrame,
         presentation_time: MediaTime,
         duration: MediaTime,
-        completed: &mut Vec<Sample>,
     ) -> Status {
         if self.finished.load(Ordering::Acquire)
             || !presentation_time.valid()
@@ -863,7 +878,26 @@ impl HevcEncoder {
                 "VideoToolbox dropped native frame",
             ));
         }
-        shared.drain_to(completed)
+        Ok(())
+    }
+
+    /// 提交一帧原生输入，并取走已经编完的样本。
+    ///
+    /// `frame` 连同它的生产者资源被留到这一帧的编码回调完成（包括丢帧与出错的回调）。
+    ///
+    /// # Errors
+    ///
+    /// 编码器已结束、时间无效、缓冲格式/尺寸不匹配、`VideoToolbox` 拒绝或丢弃
+    /// 这一帧，或之前的回调失败时返回错误。
+    pub fn encode_native(
+        &self,
+        frame: NativeEncoderFrame,
+        presentation_time: MediaTime,
+        duration: MediaTime,
+        completed: &mut Vec<Sample>,
+    ) -> Status {
+        self.submit_native(frame, presentation_time, duration)?;
+        self.session.target.drain_to(completed)
     }
 
     /// 提交一帧 host NV12（8-bit 双平面），并取走已经编完的样本。尺寸必须与配置一致。
@@ -983,6 +1017,11 @@ impl HevcEncoder {
     /// 之前的回调失败时返回错误。
     pub fn drain(&self, completed: &mut Vec<Sample>) -> Status {
         self.session.target.drain_to(completed)
+    }
+
+    /// 阻塞等待至少一个编码样本到达（或出错、或超时），用于消除背压轮询睡眠。
+    pub fn wait_for_output(&self, timeout: Duration) {
+        self.session.target.wait_for_output(timeout);
     }
 
     /// 编完全部已提交的帧并取走输出。重复调用只取输出。
