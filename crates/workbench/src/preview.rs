@@ -22,17 +22,17 @@ use pano_core::Result;
 use pano_core::math::Vector3;
 use pano_provider_host::ImageBuffer;
 use pano_provider_host::photometric::AiCompensation;
-use pano_recipe_studio1211::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
-use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
-use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
-use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
-use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
-use pano_recipe_studio1211::pano_mesh::DualLensCalibration;
-use pano_recipe_studio1211::panorama_remap::{
+use pano_recipe_studio::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
+use pano_recipe_studio::eis_rotation::compose_eis_and_horizontal_rotation;
+use pano_recipe_studio::eis_runtime::compose_studio_view_matrix;
+use pano_recipe_studio::global_rotation::osmo360_global_rotation;
+use pano_recipe_studio::oq101_configuration::Oq101Configuration;
+use pano_recipe_studio::pano_mesh::DualLensCalibration;
+use pano_recipe_studio::panorama_remap::{
     MASTER_VALID, PanoramaRemap, RemapOptions, SLAVE_VALID, build_panorama_remap,
 };
-use pano_recipe_studio1211::projection::{FThetaCalibration, project_f_theta};
-use pano_recipe_studio1211::view_hold::ViewHoldOptions;
+use pano_recipe_studio::projection::{FThetaCalibration, project_f_theta};
+use pano_recipe_studio::view_hold::ViewHoldOptions;
 use rayon::prelude::*;
 
 use super::extractor::DecodedFramePair;
@@ -1107,12 +1107,12 @@ impl PreviewEngine {
     /// 无整数除法快速双线性插值 [`RemapPoint`]（针对 `u ∈ [0, 1)` 产生的 `gx ∈ [-0.5, rw - 0.5)` 零分支求模）。
     #[inline(always)]
     fn interp_remap_fast(
-        points: &[pano_recipe_studio1211::panorama_remap::RemapPoint],
+        points: &[pano_recipe_studio::panorama_remap::RemapPoint],
         gx: f32,
         gy: f32,
         w: u32,
         h: u32,
-    ) -> pano_recipe_studio1211::panorama_remap::RemapPoint {
+    ) -> pano_recipe_studio::panorama_remap::RemapPoint {
         let width = w as usize;
         let height = h as usize;
         let x0f = gx.floor();
@@ -1176,7 +1176,7 @@ impl PreviewEngine {
             } else {
                 (0.0, 0.0)
             };
-            return pano_recipe_studio1211::panorama_remap::RemapPoint {
+            return pano_recipe_studio::panorama_remap::RemapPoint {
                 master_x: mx,
                 master_y: my,
                 slave_x: sx,
@@ -1746,13 +1746,13 @@ impl PreviewEngine {
     /// 对 >99.4% 四角有效性一致的内部网格点走无分支、无除法的纯 FMA 快速路径。
     #[inline(always)]
     fn interp_remap_point(
-        points: &[pano_recipe_studio1211::panorama_remap::RemapPoint],
+        points: &[pano_recipe_studio::panorama_remap::RemapPoint],
         gx: f32,
         gy: f32,
         w: u32,
         h: u32,
-    ) -> pano_recipe_studio1211::panorama_remap::RemapPoint {
-        use pano_recipe_studio1211::panorama_remap::RemapPoint;
+    ) -> pano_recipe_studio::panorama_remap::RemapPoint {
+        use pano_recipe_studio::panorama_remap::RemapPoint;
         let width = w as usize;
         let x0f = gx.floor();
         let y0f = gy.floor();
@@ -2022,7 +2022,7 @@ impl PreviewEngine {
 
     #[inline(always)]
     fn blend_remap_cpst(
-        point: &pano_recipe_studio1211::panorama_remap::RemapPoint,
+        point: &pano_recipe_studio::panorama_remap::RemapPoint,
         master: &EyeRgbaBuffer,
         slave: &EyeRgbaBuffer,
         cpst: Option<(&AiCompensation, f32, f32, usize, usize)>,

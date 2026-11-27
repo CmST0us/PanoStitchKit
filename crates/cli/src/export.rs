@@ -20,14 +20,14 @@ use std::sync::Arc;
 use pano_assembly::{
     ClipTransportOptions, ColorLutStageBinding, DenoiseFrameSchedule, DenoisePackEncodeBinding,
     DenoiseStageBinding, GopEyePlan, HighPrecisionAssets, K_COLOR_LUT_STAGE, K_DENOISE_STAGE,
-    K_HIGH_PRECISION_BLEND_STAGE, K_STUDIO1211_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, LensMode,
-    LutPackEncodeBinding, Machine, MachineOptions, Studio1211Assets,
+    K_HIGH_PRECISION_BLEND_STAGE, K_STUDIO_HOST_MODEL, K_TRADITIONAL_FLOW_STAGE, LensMode,
+    LutPackEncodeBinding, Machine, MachineOptions, StudioAssets,
     attach_high_precision_compensation, attach_oq101_compensation, attach_oq101_geometry,
     build_high_precision_chain_graph, build_traditional_chain_graph, has_full_eis_timing,
     high_precision_attachments_for_session, high_precision_compensation_exchange,
     insert_color_lut_stage, insert_denoise_stage, make_oq101_geometry_sources,
     precompute_oq101_global_rotations, primary_imu_len, register_color_lut, register_denoise,
-    register_studio1211, register_traditional, studio1211_eye_roles_swapped,
+    register_studio, register_traditional, studio_eye_roles_swapped,
     traditional_attachments_with_reframe, transport_clip,
     upload_oq101_clip_resources_with_lens_mode,
 };
@@ -53,15 +53,15 @@ use pano_kit::session::Asset;
 use pano_platform::BackendDeviceId;
 use pano_provider_apple_coreml::CoreMlComputeUnits;
 use pano_provider_apple_video::AppleEncoderPolicy;
-use pano_recipe_studio1211::direct_reframe::Oq101ReframeSchedule;
-use pano_recipe_studio1211::oq101_bindings::{
+use pano_recipe_studio::direct_reframe::Oq101ReframeSchedule;
+use pano_recipe_studio::oq101_bindings::{
     Oq101BindingOptions, Oq101Bindings, Oq101FrameParameters,
 };
-use pano_recipe_studio1211::oq101_configuration::{
+use pano_recipe_studio::oq101_configuration::{
     Oq101ComputeBackend, Oq101MetadataFacts, Oq101Requirements, Oq101StitchMode,
     resolve_oq101_configuration,
 };
-use pano_recipe_studio1211::oq101_graph::{
+use pano_recipe_studio::oq101_graph::{
     OQ101_AI_COMPOSE_STAGE, OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE,
     OQ101_NV12_ENCODE_STAGE, OQ101_P010_ENCODE_STAGE, OQ101_PANO_RECT_STAGE, Oq101DecodeOutput,
     Oq101EncodeInput, Oq101GraphOptions, Oq101ReframeOptions, build_oq101_stage_graph,
@@ -926,7 +926,7 @@ fn run(options: &Options) -> Result<()> {
     let slave_stream = demuxer.info().camera_streams[0].clone();
     let master_stream = demuxer.info().camera_streams[1].clone();
 
-    let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
+    let swap_eyes = studio_eye_roles_swapped(&metadata.product_schema);
     let facts = facts_of(&metadata);
 
     let stitch_mode = if options.high_precision {
@@ -1007,8 +1007,8 @@ fn run(options: &Options) -> Result<()> {
     );
 
     // 探测硬件机器
-    // 注册 studio1211 配方
-    let assets = Studio1211Assets {
+    // 注册 studio 配方
+    let assets = StudioAssets {
         resource_root: resource_root.clone(),
         rknn_model: options.rknn_model.clone(),
         coreml_model_directory: options.coreml_model.clone(),
@@ -1021,7 +1021,7 @@ fn run(options: &Options) -> Result<()> {
         gpu_p010_input: options.gpu_p010_input && !options.high_precision,
         gpu_compensation_statistics: !options.cpu_compensation_statistics && !options.host_only,
     };
-    register_studio1211(&mut machine, &assets)?;
+    register_studio(&mut machine, &assets)?;
     let metal_lut_available = if let Some(lut) = &active_lut {
         register_color_lut(&mut machine, Arc::clone(lut), !options.host_only)?
     } else {
@@ -1418,8 +1418,8 @@ fn run(options: &Options) -> Result<()> {
             )
         } else {
             (
-                pano_recipe_studio1211::oq101_graph::OQ101_AI_COMPOSE_STAGE,
-                pano_recipe_studio1211::ai_compute::AI_TEXTURE_COMPOSE_KERNEL,
+                pano_recipe_studio::oq101_graph::OQ101_AI_COMPOSE_STAGE,
+                pano_recipe_studio::ai_compute::AI_TEXTURE_COMPOSE_KERNEL,
             )
         };
         if let Some(stage) = graph.stages.iter_mut().find(|s| s.stage == stage_id)
@@ -1442,7 +1442,7 @@ fn run(options: &Options) -> Result<()> {
         let convert = graph
             .stages
             .iter_mut()
-            .find(|s| s.stage == pano_recipe_studio1211::oq101_graph::OQ101_P010_DECODE_STAGE)
+            .find(|s| s.stage == pano_recipe_studio::oq101_graph::OQ101_P010_DECODE_STAGE)
             .ok_or_else(|| {
                 Error::new(
                     domain::RUNTIME,
@@ -1466,7 +1466,7 @@ fn run(options: &Options) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     if gpu_output {
-        use pano_recipe_studio1211::oq101_graph::{OQ101_ENCODE_STAGE, OQ101_P010_ENCODE_STAGE};
+        use pano_recipe_studio::oq101_graph::{OQ101_ENCODE_STAGE, OQ101_P010_ENCODE_STAGE};
         for stage in &mut graph.stages {
             if stage.stage == OQ101_P010_ENCODE_STAGE {
                 stage
@@ -1491,7 +1491,7 @@ fn run(options: &Options) -> Result<()> {
         && assets.gpu_p010_input
         && decode_domain == domains::HOST
         && let Some(stage) = graph.stages.iter_mut().find(|stage| {
-            stage.stage == pano_recipe_studio1211::oq101_graph::OQ101_P010_DECODE_STAGE
+            stage.stage == pano_recipe_studio::oq101_graph::OQ101_P010_DECODE_STAGE
         })
     {
         stage.input_device = Some(machine.host_device());
@@ -1536,7 +1536,7 @@ fn run(options: &Options) -> Result<()> {
 
     let composition = Composition {
         recipe: RecipeId {
-            name: "studio1211".to_string(),
+            name: "studio".to_string(),
             major: 1,
             minor: 0,
         },
@@ -1555,7 +1555,7 @@ fn run(options: &Options) -> Result<()> {
             disabled_providers: if options.ai_flow
                 && (!options.rknn_model.is_empty() || !assets.coreml_model_directory.is_empty())
             {
-                vec![K_STUDIO1211_HOST_MODEL.to_string()]
+                vec![K_STUDIO_HOST_MODEL.to_string()]
             } else {
                 Vec::new()
             },
@@ -1566,7 +1566,7 @@ fn run(options: &Options) -> Result<()> {
 
     if options.viewport {
         // Retain the same decoder, stitch stages, compensation and global rotation.
-        use pano_recipe_studio1211::oq101_graph::{
+        use pano_recipe_studio::oq101_graph::{
             OQ101_ENCODE_STAGE, OQ101_NV12_ENCODE_STAGE, OQ101_P010_ENCODE_STAGE,
         };
         graph.stages.retain(|s| {

@@ -20,20 +20,20 @@ use pano_provider_metal::{
     AutoreleasePool, ComputeDispatch, METAL_DOMAIN, MappedBuffer, MetalCommandBatch, MetalContext,
     MetalObject, MetalResourceCache, MetalResourcePool, encode_compute,
 };
-use pano_recipe_studio1211::ab_sun_glare::{
+use pano_recipe_studio::ab_sun_glare::{
     AbLowImagePair, AbLowImagePreparing, prepare_ab_low_images,
 };
-use pano_recipe_studio1211::exposure_field::{
+use pano_recipe_studio::exposure_field::{
     ExposureColumnStatistics, ExposureGainField, ExposureHistogramColumnStatistics,
     ExposureHistogramPrepass, ExposureHistogramPrepassOptions, ExposureStatisticsComputing,
     ExposureStatisticsOptions, MaskView, compute_exposure_column_statistics,
     compute_exposure_histogram_prepass,
 };
-use pano_recipe_studio1211::flow_stitch::{
+use pano_recipe_studio::flow_stitch::{
     FlowSeamBlending, FlowSeamComposition, FlowSeamStitchResult, FlowStitchOptions,
     stitch_flow_seams,
 };
-use pano_recipe_studio1211::optical_flow::{
+use pano_recipe_studio::optical_flow::{
     BidirectionalFlow, FlowWarpedPair, warp_flow_aligned_pair_with_flow,
 };
 

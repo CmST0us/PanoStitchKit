@@ -18,12 +18,12 @@ use pano_assembly::{
 use pano_camera_dji::{ImuFrame, TimedAttitude, VideoMetadata};
 use pano_contracts::GlobalRotation3;
 use pano_core::math::Quaternion;
-use pano_recipe_studio1211::eis_rotation::{
+use pano_recipe_studio::eis_rotation::{
     EisFineTuningParameters, build_eis_default_direction, compose_eis_and_horizontal_rotation,
 };
-use pano_recipe_studio1211::eis_runtime::{compose_studio_view_matrix, sample_oq101_eis_attitude};
-use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
-use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
+use pano_recipe_studio::eis_runtime::{compose_studio_view_matrix, sample_oq101_eis_attitude};
+use pano_recipe_studio::global_rotation::osmo360_global_rotation;
+use pano_recipe_studio::oq101_configuration::Oq101Configuration;
 
 /// 移动跟随轨迹的数据来源。
 #[repr(u8)]
@@ -1455,8 +1455,8 @@ mod tests {
     use pano_contracts::{
         ReframeCamera, ReframeInterpolation, ReframeKeyframe, ReframeProjection, ReframeTrack,
     };
-    use pano_recipe_studio1211::eis_rotation::oq101_eis_fine_tuning;
-    use pano_recipe_studio1211::pano_mesh::{DualLensCalibration, LensCalibration};
+    use pano_recipe_studio::eis_rotation::oq101_eis_fine_tuning;
+    use pano_recipe_studio::pano_mesh::{DualLensCalibration, LensCalibration};
     use std::f32::consts::PI;
 
     fn parse_keyframes_for_test(spec: &str) -> ReframeTrack {

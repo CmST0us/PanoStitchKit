@@ -46,7 +46,17 @@ NVIDIA 的三个用户态库（`libcuda.so.1`、`libnvcuvid.so.1`、`libnvidia-e
 提供在 `third_party/nvidia/include`（FFmpeg nv-codec-headers，MIT）。bindgen 需要
 libclang；发行版的 `libclang-dev` 即可。
 
-工作台 GUI（`apps/workbench-qt`）基于 Qt 6 QML + QRhi 构建，静态链接 `crates/workbench` 产出的 `libpano_workbench.a`：
+工作台 GUI（`apps/workbench-qt`）基于 Qt 6 QML + QRhi 构建，静态链接 `crates/workbench` 产出的 `libpano_workbench.a`。可直接通过一键脚本完成构建与清理：
+
+```sh
+# 一键校验资源并构建 CLI（pano-export / pano-inspect）与 Qt 6 工作台 GUI
+./scripts/build.sh
+
+# 一键清理编译缓存（支持 --dry-run 预览、--qt-only 或 --rust-only）
+./scripts/clean.sh
+```
+
+也可以分步手动执行：
 
 ```sh
 # 1. 构建 Rust 核心与导出工具
@@ -61,7 +71,7 @@ cmake --build apps/workbench-qt/build
 GUI 的导出按钮在探测到 NVENC 时走 `pano-export --ai-flow --seam-width 960` 硬件路径
 （NVDEC 解码 + NVENC Main10 编码）；预览/播放器的双目解码在 NVIDIA 上走 NVDEC。
 
-在 NVIDIA 上导出普通和 AI Main10 视频时，执行计划中的 `nvidia.nvdec.decode` 可直接交出 CUDA P010 面，`studio1211.cuda_p010_to_gles` 将双眼转换为 RGBA16F 纹理。输出端由 `studio1211.gles_cuda_p010` 将全景转为 NVENC 所需的 CUDA P010。普通模式在 GPU 上准备光流小图、变形并校正曝光，再把纹理交给多频段融合。AI 模式在 GPU 上复用变形纹理做统计和补偿融合。普通光流求解、AI 动态接缝和时序处理仍能从本机 CPU 指令集优化中受益。
+在 NVIDIA 上导出普通和 AI Main10 视频时，执行计划中的 `nvidia.nvdec.decode` 可直接交出 CUDA P010 面，`studio.cuda_p010_to_gles` 将双眼转换为 RGBA16F 纹理。输出端由 `studio.gles_cuda_p010` 将全景转为 NVENC 所需的 CUDA P010。普通模式在 GPU 上准备光流小图、变形并校正曝光，再把纹理交给多频段融合。AI 模式在 GPU 上复用变形纹理做统计和补偿融合。普通光流求解、AI 动态接缝和时序处理仍能从本机 CPU 指令集优化中受益。
 
 ```sh
 RUSTFLAGS='-C target-cpu=native' cargo build --release -p pano-cli -p pano-workbench
@@ -138,7 +148,7 @@ open build/macos-xcode/PanoStitchKit.xcodeproj
 | `PANOSTITCHKIT_USE_BUNDLED_ROCKCHIP` | `rk3588` 时为 ON | 使用 `third_party/rockchip` 中的运行库 |
 | `PANOSTITCHKIT_{MPP,RGA,RKNN}_INCLUDE_DIR` / `_LIBRARY` | 随仓库提供的路径 | 手动指定 Rockchip 头文件与库 |
 | `PANOSTITCHKIT_INSTALL_RESOURCES` | ON | 安装算法数据与模型 |
-| `PANOSTITCHKIT_DJI_1211_RESOURCE_ROOT` | `resources/dji-studio/1.2.11-build28782` | 算法数据目录 |
+| `PANOSTITCHKIT_STUDIO_RESOURCE_ROOT` | `resources/studio` | 算法数据目录 |
 | `PANOSTITCHKIT_MODEL_ROOT` | `resources/models` | Linux 转换模型目录 |
 | `PANOSTITCHKIT_MODULES_ONLY` | OFF | 仅构建平台中立模块 |
 
@@ -172,7 +182,7 @@ cmake --install build/macos --prefix /path/to/PanoStitchKit
 | `include/` | 公开头文件 |
 | `lib/` | 静态库与 CMake 包配置 |
 | `lib/PanoStitchKit/` | Rockchip 用户态库（仅 RK3588；CLI 通过相对 RPATH 加载） |
-| `share/PanoStitchKit/1.2.11-build28782/` | 算法数据 |
+| `share/PanoStitchKit/studio/` | 算法数据 |
 | `share/PanoStitchKit/models/` | RKNN 模型（仅 Linux） |
 
 安装包可以整体移动到其他目录，资源路径由包配置根据安装位置计算。以下运行时依赖由目标系统提供：

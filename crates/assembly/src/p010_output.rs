@@ -9,7 +9,7 @@ use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_gles::GlesResourcePool;
 use pano_provider_gles::context::TextureWorkerContext;
 use pano_provider_nvidia::{CudaModule, CudaResourcePool, texture_writer::GlTextureSurfaces};
-use pano_recipe_studio1211::{
+use pano_recipe_studio::{
     gles_compute::SharedGlesContext, host_compute::P010EncodeKernelParameters,
 };
 use std::sync::{
@@ -18,7 +18,7 @@ use std::sync::{
 };
 
 /// GLES 全景纹理到连续 CUDA P010 两平面。
-pub const KERNEL: &str = "studio1211.gles_cuda_p010";
+pub const KERNEL: &str = "studio.gles_cuda_p010";
 pub use pano_provider_nvidia::CUDA_DOMAIN;
 pub(crate) struct P010Output {
     jobs: Option<SyncSender<Conversion>>,

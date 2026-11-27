@@ -2,7 +2,7 @@
 
 //! DJI Studio “传统光流拼接”（PISFlowAB）产品链组合根。
 //!
-//! PanoRect、Cylinder、全局旋转与硬件编解码复用 studio1211 配方；
+//! PanoRect、Cylinder、全局旋转与硬件编解码复用 studio 配方；
 //! 中间接缝由 traditional 配方的 `PISFlowAB` 产出。
 
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ use pano_contracts::{
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_provider_metal::METAL_DOMAIN;
-use pano_recipe_studio1211::{
+use pano_recipe_studio::{
     direct_reframe::SharedOq101ReframeSchedule,
     flow_stitch::FlowSeamBlending,
     oq101_configuration::Oq101Configuration,

@@ -19,10 +19,10 @@ use std::f32::consts::PI;
 use pano_assembly::{make_oq101_frame_attitudes, make_oq101_geometry_sources};
 use pano_camera_dji::read_video_metadata;
 use pano_contracts::GlobalRotation3;
-use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
-use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
-use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
-use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
+use pano_recipe_studio::eis_rotation::compose_eis_and_horizontal_rotation;
+use pano_recipe_studio::eis_runtime::compose_studio_view_matrix;
+use pano_recipe_studio::global_rotation::osmo360_global_rotation;
+use pano_recipe_studio::oq101_configuration::Oq101Configuration;
 
 type M = [[f32; 3]; 3];
 

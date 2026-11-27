@@ -53,9 +53,9 @@ Metal、GLES 和 Rockchip 的 provider 在任何平台上都能编译：原生�
 
 | 目录 | 内容 |
 | --- | --- |
-| `recipes/studio1211` | 普通 AI 光流配方：PanoRect、光流、动态接缝、颜色补偿、增稳、柱面渲染 |
-| `recipes/studio1211-traditional` | 传统光流（PISFlowAB）配方，复用 studio1211 的数值实现 |
-| `recipes/studio1211-highprecision` | 高精度配方：Core ML 的 Backbone、NNFlow、Warp/Blend |
+| `recipes/studio` | 普通 AI 光流配方：PanoRect、光流、动态接缝、颜色补偿、增稳、柱面渲染 |
+| `recipes/studio-traditional` | 传统光流（PISFlowAB）配方，复用 studio 的数值实现 |
+| `recipes/studio-highprecision` | 高精度配方：Core ML 的 Backbone、NNFlow、Warp/Blend |
 | `containers/osv` | OSV 解复用（基于 FFmpeg） |
 | `containers/mp4` | HEVC 视频与 AAC 直通的 MP4 封装（基于 FFmpeg） |
 | `containers/hevc` | hvcC 记录、Annex-B 与长度前缀格式转换、SPS 解析 |
@@ -70,9 +70,9 @@ Metal、GLES 和 Rockchip 的 provider 在任何平台上都能编译：原生�
 | 头文件 | 作用 |
 | --- | --- |
 | `machine.hpp` | 探测本机设备、登记 provider，并生成后端报告 |
-| `studio1211.hpp` | 普通与传统配方的装配入口 |
-| `studio1211_bindings.hpp` | 每个 stage 的输入面绑定 |
-| `studio1211_geometry.hpp` | 输出尺寸、接缝宽度等互相关联的几何量 |
+| `studio.hpp` | 普通与传统配方的装配入口 |
+| `studio_bindings.hpp` | 每个 stage 的输入面绑定 |
+| `studio_geometry.hpp` | 输出尺寸、接缝宽度等互相关联的几何量 |
 | `high_precision.hpp` | 高精度链：唯一同时连接两个配方的位置 |
 | `traditional.hpp` | 传统光流链 |
 | `clip_transport.hpp` | 把一段视频送入会话并封装为 MP4 |

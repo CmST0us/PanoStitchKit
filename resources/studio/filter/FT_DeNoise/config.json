@@ -1,0 +1,13 @@
+{
+  "objectType": "filter",
+  "version": 0,
+  "filter": {
+    "slug": "FT_DeNoise",
+    "service": "mika.noise_reduction",
+    "properties": {
+      "kf": "kf.bin",
+      "mul": "mul.bin",
+      "setting":"nr_setting.bin"
+    }
+  }
+}

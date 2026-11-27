@@ -26,18 +26,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pano_assembly::{
-    make_oq101_geometry_sources, precompute_oq101_global_rotations, studio1211_eye_roles_swapped,
+    make_oq101_geometry_sources, precompute_oq101_global_rotations, studio_eye_roles_swapped,
     to_recipe_lens,
 };
 use pano_camera_dji::VideoMetadata;
 use pano_container_osv::{Camera, DemuxedPacket, Demuxer};
 use pano_contracts::GlobalRotation3;
-use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
-use pano_recipe_studio1211::pano_mesh::DualLensCalibration;
-use pano_recipe_studio1211::panorama_remap::{
+use pano_recipe_studio::oq101_configuration::Oq101Configuration;
+use pano_recipe_studio::pano_mesh::DualLensCalibration;
+use pano_recipe_studio::panorama_remap::{
     MASTER_VALID, PanoramaRemap, RemapOptions, SLAVE_VALID, build_panorama_remap,
 };
-use pano_recipe_studio1211::view_hold::ViewHoldOptions;
+use pano_recipe_studio::view_hold::ViewHoldOptions;
 
 use crate::extractor::{DualEyeDecoder, LumaPlaneView};
 use crate::imu_track::{
@@ -1410,7 +1410,7 @@ pub fn analyze_clip_velocity(
         info.camera_streams[0].stream_index,
         info.camera_streams[1].stream_index,
     ]);
-    let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
+    let swap_eyes = studio_eye_roles_swapped(&metadata.product_schema);
     let mut decoder = DualEyeDecoder::new_with_swap_and_native(
         &info.camera_streams[1],
         &info.camera_streams[0],

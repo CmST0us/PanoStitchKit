@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | `ordinary-fp16.rknn` | RK3588 NPU，RKNN 2.3.2 | 从 `abc023476389def0.mlmodelc` 经 ONNX 转换生成，FP16 |
 
-源模型位于 `../dji-studio/1.2.11-build28782/Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc023476389def0.mlmodelc`。文件内容由 `SHA256SUMS` 锁定。
+源模型位于 `../studio/Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc023476389def0.mlmodelc`。文件内容由 `SHA256SUMS` 锁定。
 
 ## 上采样写法
 

@@ -7,8 +7,8 @@ use pano_contracts::{
     BufferSurface, ComputeProviding, ComputeRequest, ImageSurface, ResourceLease, WritableLease,
 };
 use pano_provider_gles::{GLES_DOMAIN, GlesResourcePool, publish_fence};
-use pano_recipe_studio1211::optical_flow::PIS_DEFAULT_FLOW_HEIGHT;
-use pano_recipe_studio1211::warped_blend::BlendMode;
+use pano_recipe_studio::optical_flow::PIS_DEFAULT_FLOW_HEIGHT;
+use pano_recipe_studio::warped_blend::BlendMode;
 
 /// Compute kernel for compensated texture-to-texture PIS composition.
 pub const KERNEL: &str = "traditional.gles.compensated_flow";

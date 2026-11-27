@@ -2,7 +2,7 @@
 
 PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust 实现，按 Cargo workspace 组织。输入为 DJI OQ101/OQ102 录制的 OSV 文件，输出为等距柱状投影的 HEVC MP4。处理链包括 OSV 解复用、硬件解码、光流拼接、逐列颜色补偿、增稳旋转、硬件编码和 MP4 封装。
 
-算法与运行资源以 DJI Studio 1.2.11 build 28782 为基准，资源随仓库提供，运行时不需要安装 DJI Studio。
+算法与运行资源与 DJI Studio 对齐，纯数据资源随仓库提供，运行时不需要安装 DJI Studio。
 
 ## 1. Crate 架构对照
 
@@ -26,7 +26,7 @@ PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust �
 | （NVIDIA 原生绑定） | `pano-sys-nvidia` | `crates/sys-nvidia` |
 | `pano_container_*` | `pano-container-*` | `crates/container-*` |
 | `pano_camera_dji` | `pano-camera-dji` | `crates/camera-dji` |
-| `pano_recipe_studio1211`（含 `_gles`、`_metal`） | `pano-recipe-studio1211` | `crates/recipe-studio1211` |
+| `pano_recipe_studio`（含 `_gles`、`_metal`） | `pano-recipe-studio` | `crates/recipe-studio` |
 | `pano_recipe_traditional`（含 `_gles`、`_metal`） | `pano-recipe-traditional` | `crates/recipe-traditional` |
 | `pano_recipe_highprecision` | `pano-recipe-highprecision` | `crates/recipe-highprecision` |
 | `pano_assembly` | `pano-assembly` | `crates/assembly` |

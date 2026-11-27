@@ -13,9 +13,9 @@ use pano_platform::{BackendDeviceId, ProviderRegistry};
 use pano_provider_gles::{GlesContext, GlesResourcePool};
 
 /// 原生 NV12 打包 Kernel 标识符。
-pub const K_NATIVE_PACK: &str = "studio1211.gles_rga_nv12";
+pub const K_NATIVE_PACK: &str = "studio.gles_rga_nv12";
 /// 原生 NV12 生产者注册标识符。
-pub const K_PROVIDER: &str = "studio1211.gles.rga.output";
+pub const K_PROVIDER: &str = "studio.gles.rga.output";
 
 /// 注册 Rockchip GLES+RGA 输出加速 provider。
 ///

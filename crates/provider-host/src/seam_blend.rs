@@ -36,7 +36,7 @@ pub struct WarpedMaskBoundaries {
     pub second_image_first_valid_row: Vec<i32>,
 }
 
-/// 过渡带的几何。常量来自 studio1211 的着色器，逐字保留。
+/// 过渡带的几何。常量来自 studio 的着色器，逐字保留。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeamBlendProfile {
     /// 过渡带从 `seam + seam_offset` 处向上展开 `ramp_rows` 行。
@@ -49,13 +49,13 @@ pub struct SeamBlendProfile {
 
 impl Default for SeamBlendProfile {
     fn default() -> Self {
-        studio1211_seam_blend()
+        studio_seam_blend()
     }
 }
 
 /// 纯混合的默认配置。
 #[must_use]
-pub const fn studio1211_seam_blend() -> SeamBlendProfile {
+pub const fn studio_seam_blend() -> SeamBlendProfile {
     SeamBlendProfile {
         seam_offset: 55,
         ramp_rows: 110.0,
@@ -65,7 +65,7 @@ pub const fn studio1211_seam_blend() -> SeamBlendProfile {
 
 /// 补偿混合的默认配置。余量比例比 0.05 大 3 个 ulp：这是两个着色器各自烘焙的常量。
 #[must_use]
-pub const fn studio1211_compensated_seam_blend() -> SeamBlendProfile {
+pub const fn studio_compensated_seam_blend() -> SeamBlendProfile {
     SeamBlendProfile {
         seam_offset: 55,
         ramp_rows: 110.0,

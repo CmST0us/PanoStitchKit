@@ -21,12 +21,12 @@ use pano_provider_gles::{
 };
 use pano_provider_nvidia::texture_writer::GlTextureSurfaces;
 use pano_provider_nvidia::{CUDA_DOMAIN, CudaFunction, CudaModule, CudaResourcePool};
-use pano_recipe_studio1211::{
+use pano_recipe_studio::{
     gles_compute::SharedGlesContext, host_compute::P010DecodeKernelParameters,
 };
 
 /// NVIDIA device-domain P010 to GLES RGBA16F conversion.
-pub const KERNEL: &str = "studio1211.cuda_p010_to_gles";
+pub const KERNEL: &str = "studio.cuda_p010_to_gles";
 
 pub(crate) struct P010Input {
     worker: Mutex<Option<(GlTextureSurfaces, TextureWorkerContext)>>,

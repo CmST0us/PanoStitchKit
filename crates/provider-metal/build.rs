@@ -26,22 +26,30 @@ fn main() -> Result<(), String> {
     for stage in STAGES {
         println!("cargo:rerun-if-changed=shaders/global_rotation_{stage}.air.ll");
     }
+    println!("cargo:rerun-if-changed=shaders/psk_global_rotation.metallib");
 
     if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() != Ok("apple") {
         return Ok(());
     }
+    let out = PathBuf::from(env::var("OUT_DIR").map_err(|error| error.to_string())?);
+    let sources = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|error| error.to_string())?)
+        .join("shaders");
+    let out_metallib = out.join("psk_global_rotation.metallib");
+
     let developers = candidate_developer_dirs();
     let (Some(assembler), Some(linker)) = (
         find_tool("air-as", &developers),
         find_tool("metallib", &developers),
     ) else {
-        // 与 CMake 的 `message(STATUS ...)` 一样只是一条信息，不是警告。
+        let prebuilt = sources.join("psk_global_rotation.metallib");
+        if prebuilt.is_file() {
+            std::fs::copy(&prebuilt, &out_metallib)
+                .map_err(|error| format!("无法复制预构建 metallib：{error}"))?;
+            println!("cargo:rustc-cfg=pano_metal_embedded_global_rotation_air");
+        }
         return Ok(());
     };
 
-    let out = PathBuf::from(env::var("OUT_DIR").map_err(|error| error.to_string())?);
-    let sources = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|error| error.to_string())?)
-        .join("shaders");
     let mut objects = Vec::new();
     for stage in STAGES {
         let object = out.join(format!("{stage}.air"));
@@ -54,7 +62,7 @@ fn main() -> Result<(), String> {
     run(Command::new(&linker)
         .args(&objects)
         .arg("-o")
-        .arg(out.join("psk_global_rotation.metallib")))?;
+        .arg(&out_metallib))?;
     println!("cargo:rustc-cfg=pano_metal_embedded_global_rotation_air");
     Ok(())
 }

@@ -119,7 +119,7 @@ pub struct GpuHandles {
 /// 机器装配实体（组合根）。
 pub struct Machine {
     #[cfg(target_os = "linux")]
-    pub(crate) shared_gles: Option<pano_recipe_studio1211::gles_compute::SharedGlesContext>,
+    pub(crate) shared_gles: Option<pano_recipe_studio::gles_compute::SharedGlesContext>,
     options: MachineOptions,
     catalog: DeviceCatalog,
     registry: ProviderRegistry,

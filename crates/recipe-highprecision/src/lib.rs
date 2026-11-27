@@ -2,7 +2,7 @@
 
 //! `HighPrecision` 配方（C++ 的 `pano_recipe_highprecision`）。
 //!
-//! 与 `pano-recipe-studio1211`（ordinary）是**两个独立的配方**：共用 `pano-core`、
+//! 与 `pano-recipe-studio`（ordinary）是**两个独立的配方**：共用 `pano-core`、
 //! `pano-contracts`、`pano-runtime` 与 `pano-provider-host`，但各自拥有独立的 kernel、
 //! 数值链与模型契约。
 

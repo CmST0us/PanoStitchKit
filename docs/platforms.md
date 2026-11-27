@@ -15,7 +15,7 @@
 
 ### Apple Silicon 路径（macOS arm64）
 
-- **全链路统一内存零拷贝（`METAL_DOMAIN`）**：启用 `MetalResourcePool::set_linear_bgra_image_limit(7680, 768)`，使 `HighPrecision` 推理与 `Studio1211PairCompensation` 直接在 `METAL_DOMAIN` 上借用 shared `MTLBuffer` 线性纹理，与 `VideoToolbox`（`CVPixelBuffer` shared Metal planes）、`PanoRectP010` 及 `DirectReframeP010` 构成 0 字节主机中转的全 GPU/ANE 链路。
+- **全链路统一内存零拷贝（`METAL_DOMAIN`）**：启用 `MetalResourcePool::set_linear_bgra_image_limit(7680, 768)`，使 `HighPrecision` 推理与 `StudioPairCompensation` 直接在 `METAL_DOMAIN` 上借用 shared `MTLBuffer` 线性纹理，与 `VideoToolbox`（`CVPixelBuffer` shared Metal planes）、`PanoRectP010` 及 `DirectReframeP010` 构成 0 字节主机中转的全 GPU/ANE 链路。
 - **DirectReframe 取景直出**：单 Pass 反向投射融合 `Cylinder + GlobalRotation + Reframe + P010Encode`，配合全轨视锥可见性规划：
   - 单镜头帧通过 `StageDirective::Skip` 整段跳过接缝管线，整段单目闭合 GOP 自动跳过闲置眼的 `VideoToolbox` 解码；
   - 跨接缝帧仅对视锥覆盖的局部列弧（含 `±16px` 安全余量）派发高分辨补偿校正与融合，预热帧跳过高分辨像素写出；
@@ -36,8 +36,8 @@
 - **几何核走 GLES**：PanoRect、Cylinder（含 CPST）、全局旋转、AI 降采样与 motion 图都在
   GPU 上；补偿统计前置也走 GLES（GLSL 5×5 显式核 + GPU 归约），与 RK3588 同一份实现。
   软件光栅化（llvmpipe 等）如实拒绝注册，不会假装成加速后端。
-- **AI 模型走 GLES 计算着色器**（`studio1211.gpu.model`）：跑的是 PISFlowAi 固定图本体，
-  权重与 host 复刻共用 `data/recipe-studio1211/ai_flow_model_*.bin` 同一份解码结果。
+- **AI 模型走 GLES 计算着色器**（`studio.gpu.model`）：跑的是 PISFlowAi 固定图本体，
+  权重与 host 复刻共用 `data/recipe-studio/ai_flow_model_*.bin` 同一份解码结果。
   与解密出的 DJI MNN 模型对拍：相关系数 0.99999996、平均绝对误差 7.8e-4（host 复刻对
   同一个 MNN 参考是 7.7e-4，两者同一量级）。见 §3。
 - 仍在 host 上的三步：P010 ↔ RGBA16Float 转换（已按行/块行并行，逐位不变）、AI 合成
@@ -82,7 +82,7 @@
 
 | 比较对象 | 结论 |
 | --- | --- |
-| 与 DJI Studio 1.2.11 | 算法以其为基准，但不保证所有平台逐像素一致 |
+| 与 DJI Studio | 算法以其为基准，但不保证所有平台逐像素一致 |
 | macOS 与 RK3588 | RKNN、GLES 与 Core ML、Metal 的运算精度不同，输出存在差异 |
 | NVIDIA GLES 模型与 DJI MNN 模型 | 同一份权重、同一张图。960×96 真实输入下相关系数 0.99999996、平均绝对误差 7.8e-4、最大 1.8e-2（流场量级约 3.1）。差异来自 GLSL 允许的驱动重排与 fma，不是模型或图的差异 |
 | NVIDIA CUDA MIL 执行器与 MIL 参考执行 | 同一份 model.mil 与 weight.bin。NNBackbone corr 0.99999998、NNFlow corr 0.999996、warp max 9.7e-4、blend max 1.2e-7（fp16 存储 / float 累加，逐算子求值顺序固定，驱动 JIT 调度差异在最低有效位级） |
@@ -91,7 +91,7 @@
 | 普通 AI 长序列 | 多次运行之间有少量差异，原因尚未查明 |
 | 高精度长序列 | 尚未覆盖所有输入 |
 
-在 RK3588 上，以下七组补偿相关运算与 Apple 参考值存在固定的逐位差异：compensation_alpha、compensation_curve、compensation_frame、compensation_gains、compensation_postprocess、dynamic_seam_1211、edge_compensation。
+在 RK3588 上，以下七组补偿相关运算与 Apple 参考值存在固定的逐位差异：compensation_alpha、compensation_curve、compensation_frame、compensation_gains、compensation_postprocess、dynamic_seam_studio、edge_compensation。
 
 ## 4. 已知限制
 

@@ -3,7 +3,7 @@
 //! 机器与配方组合根（C++ 的 `assembly` 模块）。
 //!
 //! 将这台机器上**真实存在**的硬件后端（CPU、GPU、DMA-BUF、编解码器等）探测组装为可用的
-//! 执行环境，并将高层拼接配方（`studio1211`、`traditional`、`highprecision`）与端到端
+//! 执行环境，并将高层拼接配方（`studio`、`traditional`、`highprecision`）与端到端
 //! 容器流搬运连接起来。
 
 pub mod apple_video_bridge;
@@ -20,9 +20,9 @@ pub mod p010_input;
 #[cfg(target_os = "linux")]
 pub mod p010_output;
 pub mod rga_output;
-pub mod studio1211;
-pub mod studio1211_bindings;
-pub mod studio1211_geometry;
+pub mod studio;
+pub mod studio_bindings;
+pub mod studio_geometry;
 pub mod traditional;
 pub mod viewport;
 
@@ -51,18 +51,18 @@ pub use high_precision::{
 pub use machine::{
     BackendReport, DMA_BUF_DEVICE, GPU_DEVICE, GpuHandles, HOST_DEVICE, Machine, MachineOptions,
 };
-pub use studio1211::{
-    K_STUDIO1211_CORE_ML_MODEL, K_STUDIO1211_GPU_KERNELS, K_STUDIO1211_HOST_AI,
-    K_STUDIO1211_HOST_KERNELS, K_STUDIO1211_HOST_MODEL, K_STUDIO1211_METAL_AI,
-    K_STUDIO1211_NPU_MODEL, K_STUDIO1211_PAIR_COMPENSATION, Studio1211Assets, register_studio1211,
-    studio1211_eye_roles_swapped,
+pub use studio::{
+    K_STUDIO_CORE_ML_MODEL, K_STUDIO_GPU_KERNELS, K_STUDIO_HOST_AI,
+    K_STUDIO_HOST_KERNELS, K_STUDIO_HOST_MODEL, K_STUDIO_METAL_AI,
+    K_STUDIO_NPU_MODEL, K_STUDIO_PAIR_COMPENSATION, StudioAssets, register_studio,
+    studio_eye_roles_swapped,
 };
-pub use studio1211_bindings::{
+pub use studio_bindings::{
     LensMode, attach_oq101_compensation, load_pano_rect_masks_for_schema_and_mode,
     upload_oq101_clip_resources, upload_oq101_clip_resources_with_lens_mode,
     upload_oq101_frame_resources,
 };
-pub use studio1211_geometry::{
+pub use studio_geometry::{
     Oq101GeometrySources, Oq101MetadataAttitudes, attach_oq101_geometry, has_full_eis_timing,
     make_oq101_frame_attitudes, make_oq101_geometry_sources, precompute_oq101_global_rotations,
     primary_imu_len, resolve_camera_lens_type, to_recipe_lens,

@@ -42,7 +42,7 @@ target_link_libraries(my_stitcher PRIVATE PanoStitchKit::Assembly)
 | --- | --- | --- |
 | 1. 读取元数据 | `pano::cameras::dji::readVideoMetadata()` | 标定、IMU、时序 |
 | 2. 探测本机 | `pano::assembly::Machine::probe()` | 可用 provider 与后端报告 `report()` |
-| 3. 解析配置 | `pano::recipes::studio1211::resolveOq101Configuration()`，然后调用 `registerStudio1211()` | 已校验的尺寸配置，并登记配方的 provider |
+| 3. 解析配置 | `pano::recipes::studio::resolveOq101Configuration()`，然后调用 `registerStudio()` | 已校验的尺寸配置，并登记配方的 provider |
 | 4. 构建 stage 图 | `buildOq101StageGraph()`；高精度链用 `pano::assembly::buildHighPrecisionChainGraph()` | 线性 stage 链 |
 | 5. 编译计划 | `Machine::makeContext()`，然后调用 `Context::prepare()` | `ExecutionPlan`：每个 stage 的 provider、设备和资源域 |
 | 6. 绑定输入 | `Oq101Bindings::create()`，然后交给 `PanoramaSession` | 会话 |
@@ -50,7 +50,7 @@ target_link_libraries(my_stitcher PRIVATE PanoStitchKit::Assembly)
 
 ### 2.1 双眼角色
 
-OSV 中两路视频的顺序固定为：第一路是 Camera01（slave），第二路是 Camera00（master）。OQ102 的几何角色与此相反。应调用 `pano::assembly::studio1211EyeRolesSwapped()` 来判断，不要在调用处自己写分支。
+OSV 中两路视频的顺序固定为：第一路是 Camera01（slave），第二路是 Camera00（master）。OQ102 的几何角色与此相反。应调用 `pano::assembly::studioEyeRolesSwapped()` 来判断，不要在调用处自己写分支。
 
 ### 2.2 资源域的传递
 
@@ -96,14 +96,14 @@ OSV 中两路视频的顺序固定为：第一路是 Camera01（slave），第�
 
 ## 4. macOS 加速选项
 
-以下选项通过 `Studio1211Assets` 和 `HighPrecisionAssets` 设置，CLI 中有对应的参数（见 [命令行工具](cli.md)）。
+以下选项通过 `StudioAssets` 和 `HighPrecisionAssets` 设置，CLI 中有对应的参数（见 [命令行工具](cli.md)）。
 
 ### 4.1 普通链
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `Studio1211Assets::gpuCompensation` | true | 颜色补偿的裁剪、缩放、σ=1.5 模糊和逐像素校正由 Metal 执行；统计归约、增益求解和跨帧历史仍在主机上完成 |
-| `Studio1211Assets::residentOrdinaryImages` | false | 普通 AI 链的 prepare、warp、融合大图保留在 GPU 上。适用于标准普通 CPST 图，要求页对齐的共享 Metal 缓冲 |
+| `StudioAssets::gpuCompensation` | true | 颜色补偿的裁剪、缩放、σ=1.5 模糊和逐像素校正由 Metal 执行；统计归约、增益求解和跨帧历史仍在主机上完成 |
+| `StudioAssets::residentOrdinaryImages` | false | 普通 AI 链的 prepare、warp、融合大图保留在 GPU 上。适用于标准普通 CPST 图，要求页对齐的共享 Metal 缓冲 |
 
 Metal 补偿编译时禁用快速数学，用显式 fma、half 量化和整数舍入来复现主机的数值路径。
 

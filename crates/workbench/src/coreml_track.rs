@@ -893,7 +893,7 @@ mod tests {
             return;
         }
         let metadata = pano_camera_dji::read_video_metadata(path).expect("read metadata");
-        let swap_eyes = pano_assembly::studio1211_eye_roles_swapped(&metadata.product_schema);
+        let swap_eyes = pano_assembly::studio_eye_roles_swapped(&metadata.product_schema);
         let pair0 = crate::extractor::VideoFrameExtractor::extract_sample_frame_with_swap(
             path, 0, swap_eyes,
         )

@@ -15,7 +15,7 @@
 //!
 //! 原生那条此前是拒绝的，理由是「出的是 DMA-BUF，那需要一个 DMA-BUF 资源域——与 GLES
 //! 域的导入是同一件事的两端。先不摆空壳」。**那个前提现在满足了**：DMA-BUF 资源域
-//! 有了，[`AdoptedDmaBufTable`] 能把解码器的缓冲登记成租约，`Studio1211GlesCompute`
+//! 有了，[`AdoptedDmaBufTable`] 能把解码器的缓冲登记成租约，`StudioGlesCompute`
 //! 也能直接采一块 DMA-BUF 的两眼。
 //!
 //! 于是板子上的链才是端到端零拷贝：MPP 解码 → DMA-BUF(AFBC/NV15) → GLES `PanoRect`。

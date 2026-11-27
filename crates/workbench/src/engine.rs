@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use pano_assembly::viewport::{HEIGHT as STITCHED_H, WIDTH as STITCHED_W};
 use pano_assembly::{
-    make_oq101_frame_attitudes, make_oq101_geometry_sources, studio1211_eye_roles_swapped,
+    make_oq101_frame_attitudes, make_oq101_geometry_sources, studio_eye_roles_swapped,
 };
 use pano_camera_dji::{
     ClipMetadata, ColorTransferPreset, CubeLut3D, FactoryLensCalibration, PanoramaCalibration,
@@ -28,10 +28,10 @@ use pano_container_osv::{
 };
 use pano_contracts::GlobalRotation3;
 use pano_core::math::Quaternion;
-use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
-use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
-use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
-use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
+use pano_recipe_studio::eis_rotation::compose_eis_and_horizontal_rotation;
+use pano_recipe_studio::eis_runtime::compose_studio_view_matrix;
+use pano_recipe_studio::global_rotation::osmo360_global_rotation;
+use pano_recipe_studio::oq101_configuration::Oq101Configuration;
 
 use crate::coreml_track::{CoreMlTrackingEngine, DetectedObject, coreml_tracking_available};
 use crate::export_task::{
@@ -695,7 +695,7 @@ impl WorkbenchEngine {
                 companion.export_path.clone()
             };
 
-            let swap_eyes = studio1211_eye_roles_swapped(&metadata.product_schema);
+            let swap_eyes = studio_eye_roles_swapped(&metadata.product_schema);
             let mut thumb_rgba = Vec::new();
             let (mut tw, mut th) = (0u32, 0u32);
             if thumb_w > 0 && thumb_h > 0 {
@@ -2633,7 +2633,7 @@ fn run_worker_loop(
                     } else {
                         let swap_eyes = metadata
                             .as_ref()
-                            .is_some_and(|m| studio1211_eye_roles_swapped(&m.product_schema));
+                            .is_some_and(|m| studio_eye_roles_swapped(&m.product_schema));
                         let mut sess = DecodeSession::new(preview_path, swap_eyes);
                         let first = sess.seek_to(0);
                         preview.set_decoded_frame(first);
@@ -2859,7 +2859,7 @@ fn run_worker_loop(
                                 current_preview_path.as_ref().or(current_path.as_ref())
                             {
                                 let swap_eyes = metadata.as_ref().is_some_and(|m| {
-                                    studio1211_eye_roles_swapped(&m.product_schema)
+                                    studio_eye_roles_swapped(&m.product_schema)
                                 });
                                 let mut sess = DecodeSession::new(path.clone(), swap_eyes);
                                 if let Some(pair) = sess.seek_to(current_frame as usize) {
@@ -3109,7 +3109,7 @@ mod tests {
         let Ok(metadata) = read_video_metadata(path) else {
             return;
         };
-        let swap = studio1211_eye_roles_swapped(&metadata.product_schema);
+        let swap = studio_eye_roles_swapped(&metadata.product_schema);
         let mut sess = DecodeSession::new(path.to_path_buf(), swap);
 
         let t0 = Instant::now();

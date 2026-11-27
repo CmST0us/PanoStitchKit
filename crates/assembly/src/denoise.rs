@@ -37,7 +37,7 @@ use pano_provider_metal::{
     MetalDenoiseOutput, MetalLightDenoiseParams, MetalResourcePool, MetalVideoDenoiser,
     SPATIAL_WARMUP_FRAMES,
 };
-use pano_recipe_studio1211::{
+use pano_recipe_studio::{
     host_compute::P010EncodeKernelParameters,
     oq101_graph::{
         OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE, OQ101_GLOBAL_ROTATION_STAGE,
@@ -55,11 +55,11 @@ use crate::machine::Machine;
 /// 视频降噪阶段 ID（紧接在 `K_COLOR_LUT_STAGE = 98` 之前）。
 pub const K_DENOISE_STAGE: StageId = StageId::new(97);
 /// 视频降噪计算 Kernel 名。
-pub const K_DENOISE_KERNEL: &str = "studio1211.denoise";
+pub const K_DENOISE_KERNEL: &str = "studio.denoise";
 /// Metal GPU 视频降噪提供者注册名。
-pub const K_DENOISE_METAL_PROVIDER: &str = "studio1211.metal.denoise";
+pub const K_DENOISE_METAL_PROVIDER: &str = "studio.metal.denoise";
 /// 主机 CPU 视频降噪提供者注册名。
-pub const K_DENOISE_HOST_PROVIDER: &str = "studio1211.host.denoise";
+pub const K_DENOISE_HOST_PROVIDER: &str = "studio.host.denoise";
 /// 单帧参数字节数（小端 `u32` `frame_index`）。
 pub const DENOISE_PARAM_BYTES: usize = 4;
 

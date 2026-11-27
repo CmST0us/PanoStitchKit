@@ -2,7 +2,7 @@
 
 use super::*;
 use pano_contracts::ImageDescriptor;
-use pano_recipe_studio1211::exposure_field::{
+use pano_recipe_studio::exposure_field::{
     ExposureColumnStatistics, ExposureHistogramColumnStatistics, ExposurePipelineOptions,
     solve_exposure_from_columns,
 };

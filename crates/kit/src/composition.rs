@@ -30,7 +30,7 @@ impl RecipeId {
         !self.name.is_empty()
     }
 
-    /// 形如 `studio1211 v1.2`。
+    /// 形如 `studio`。
     #[must_use]
     pub fn describe(&self) -> String {
         self.to_string()

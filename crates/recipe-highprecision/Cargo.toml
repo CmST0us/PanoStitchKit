@@ -1,6 +1,6 @@
 [package]
 name = "pano-recipe-highprecision"
-description = "studio1211 HighPrecision 配方：高精度双鱼眼全景拼接的数值复刻与推理适配"
+description = "studio HighPrecision 配方：高精度双鱼眼全景拼接的数值复刻与推理适配"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

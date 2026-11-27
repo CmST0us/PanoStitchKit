@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-//! DJI Studio 1.2.11 对齐的实时预览硬件拼接引擎（Apple Metal + Core ML ANE）。
+//! DJI Studio 对齐的实时预览硬件拼接引擎（Apple Metal + Core ML ANE）。
 //!
 //! 将工作台实时预览（`Equirectangular` / `SeamBlend` / `Perspective`）从旧的静态 CPU 线性羽化
-//! 升级为与 DJI Studio 1.2.11 / `pano-export` 同源的真实拼接链路：
+//! 升级为与 DJI Studio / `pano-export` 同源的真实拼接链路：
 //! 1. **全链路零拷贝直采原生 10-bit P010 / 8-bit NV12**：直接经 `CVMetalTextureCache` 将
 //!    VideoToolbox `CVPixelBuffer` 映射为 Metal 双平面纹理（兼容主机 `P010Buffer` 上传），
 //!    彻底跳过双 4K `RGBA16Float` 解码落地与 8-bit 降采样，单次硬件双线性直采输出；
@@ -58,29 +58,29 @@ mod apple {
     use pano_recipe_highprecision::{
         BackboneModel, FlowHistory, FlowModel, MetalPost, MetalPrepare,
     };
-    use pano_recipe_studio1211::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
-    use pano_recipe_studio1211::ai_flow::{AiFlowOptions, AiTemporalState};
-    use pano_recipe_studio1211::ai_stitch::{AiFlowStitchOptions, stitch_ai_flow_seams};
-    use pano_recipe_studio1211::compensation_pipeline::ColumnCompensationStorage;
-    use pano_recipe_studio1211::dynamic_seam::DynamicSeamFinder;
-    use pano_recipe_studio1211::eis::build_eis_pano_rolling_rotations;
-    use pano_recipe_studio1211::eis_rotation::compose_eis_and_horizontal_rotation;
-    use pano_recipe_studio1211::eis_runtime::compose_studio_view_matrix;
-    use pano_recipe_studio1211::flow_stitch::{FlowSeamBlending, FlowStitchOptions, stitch_flow_seams};
-    use pano_recipe_studio1211::global_rotation::osmo360_global_rotation;
-    use pano_recipe_studio1211::metal_compensation::MetalCompensation;
-    use pano_recipe_studio1211::optical_flow::PisTemporalState;
-    use pano_recipe_studio1211::oq101_configuration::Oq101Configuration;
-    use pano_recipe_studio1211::pano_mesh::{
+    use pano_recipe_studio::ai_compensation::{AiCompensationAnalyzing, AiCompensationSession};
+    use pano_recipe_studio::ai_flow::{AiFlowOptions, AiTemporalState};
+    use pano_recipe_studio::ai_stitch::{AiFlowStitchOptions, stitch_ai_flow_seams};
+    use pano_recipe_studio::compensation_pipeline::ColumnCompensationStorage;
+    use pano_recipe_studio::dynamic_seam::DynamicSeamFinder;
+    use pano_recipe_studio::eis::build_eis_pano_rolling_rotations;
+    use pano_recipe_studio::eis_rotation::compose_eis_and_horizontal_rotation;
+    use pano_recipe_studio::eis_runtime::compose_studio_view_matrix;
+    use pano_recipe_studio::flow_stitch::{FlowSeamBlending, FlowStitchOptions, stitch_flow_seams};
+    use pano_recipe_studio::global_rotation::osmo360_global_rotation;
+    use pano_recipe_studio::metal_compensation::MetalCompensation;
+    use pano_recipe_studio::optical_flow::PisTemporalState;
+    use pano_recipe_studio::oq101_configuration::Oq101Configuration;
+    use pano_recipe_studio::pano_mesh::{
         EisCpuTemperatureFrame, EisCpuTemperatureState, EisDualCameraCpuMesh,
         EisPanoRollingCpuMeshState, reset_eis_cpu_temperature_state, update_eis_cpu_temperatures,
         update_eis_pano_rolling_cpu_mesh,
     };
-    use pano_recipe_studio1211::pano_rect::{
-        DJI_STUDIO_101_PANO_RECT_GRID_HEIGHT_1145, DJI_STUDIO_101_PANO_RECT_GRID_WIDTH_1145,
+    use pano_recipe_studio::pano_rect::{
+        STUDIO_101_PANO_RECT_GRID_HEIGHT, STUDIO_101_PANO_RECT_GRID_WIDTH,
         PanoRectSrgbMask,
     };
-    use pano_recipe_studio1211::resources::resolve_studio1211_resources;
+    use pano_recipe_studio::resources::resolve_studio_resources;
     use pano_recipe_traditional::make_metal_flow_seam_blending;
     use pano_sys_apple as sys;
 
@@ -559,8 +559,8 @@ kernel void psk_preview_fused_p010(
             let config = Oq101Configuration {
                 input_width: input_w,
                 input_height: input_h,
-                mesh_width: DJI_STUDIO_101_PANO_RECT_GRID_WIDTH_1145,
-                mesh_height: DJI_STUDIO_101_PANO_RECT_GRID_HEIGHT_1145,
+                mesh_width: STUDIO_101_PANO_RECT_GRID_WIDTH,
+                mesh_height: STUDIO_101_PANO_RECT_GRID_HEIGHT,
                 ..Oq101Configuration::default()
             };
             let sources = make_oq101_geometry_sources(metadata, &config)?;
@@ -716,7 +716,7 @@ kernel void psk_preview_fused_p010(
         last_clip_key: u64,
         last_mode: i32,
         last_seam_dims: (usize, usize),
-        cached_frame: Option<pano_recipe_studio1211::ai_compensation::AiCompensationFrame>,
+        cached_frame: Option<pano_recipe_studio::ai_compensation::AiCompensationFrame>,
     }
 
     impl CompensationState {
@@ -775,7 +775,7 @@ kernel void psk_preview_fused_p010(
         slave: MetalObject,
     }
 
-    /// DJI Studio 1.2.11 实时硬件拼接预览引擎。
+    /// DJI Studio 实时硬件拼接预览引擎。
     pub(crate) struct StudioPreviewStitcher {
         context: MetalContext,
         cache: MetalResourceCache,
@@ -872,7 +872,7 @@ kernel void psk_preview_fused_p010(
             for (dst, &code) in bgra.chunks_exact_mut(4).zip(mask.encoded_red.iter()) {
                 dst.copy_from_slice(&[code, code, code, 255]);
             }
-            // 1.2.11 遮罩全部按 UNORM 采样（不过 sRGB EOTF）。
+            // Studio 遮罩全部按 UNORM 采样（不过 sRGB EOTF）。
             // SAFETY: `bgra` 恰好含 `width * height * 4` 字节。
             unsafe {
                 cache.upload_texture(
@@ -1031,7 +1031,7 @@ kernel void psk_preview_fused_p010(
             }
         }
 
-        /// 使用 DJI Studio 1.2.11 完整硬件管线（零拷贝直采 P010）渲染当前帧到 `out_pixels`。
+        /// 使用 DJI Studio 完整硬件管线（零拷贝直采 P010）渲染当前帧到 `out_pixels`。
         #[expect(clippy::too_many_arguments, reason = "预览渲染入口需传入全部帧与视口参数")]
         pub(crate) fn render_frame<const BPP: usize>(
             &mut self,
@@ -1063,9 +1063,9 @@ kernel void psk_preview_fused_p010(
                 return Err(preview_error("缺少出厂标定"));
             };
             let Some(resource_root) = resolve_resource_directory(configured_resource_root) else {
-                return Err(preview_error("未找到 DJI Studio 1.2.11 资源目录"));
+                return Err(preview_error("未找到 DJI Studio 算法资源目录"));
             };
-            let resolved_paths = resolve_studio1211_resources(&resource_root)?;
+            let resolved_paths = resolve_studio_resources(&resource_root)?;
 
             let (master_mask, slave_mask) = self.ensure_masks(&resource_root, metadata)?;
 
@@ -1234,8 +1234,8 @@ kernel void psk_preview_fused_p010(
             );
             let seam_hit = self.cached_seam_key == Some(seam_cache_key);
             let ycbcr_params = ycbcr_parameters(pair.color, bits);
-            let mesh_w = DJI_STUDIO_101_PANO_RECT_GRID_WIDTH_1145 as u32;
-            let mesh_h = DJI_STUDIO_101_PANO_RECT_GRID_HEIGHT_1145 as u32;
+            let mesh_w = STUDIO_101_PANO_RECT_GRID_WIDTH as u32;
+            let mesh_h = STUDIO_101_PANO_RECT_GRID_HEIGHT as u32;
 
             let t_b1 = std::time::Instant::now();
             // 3. 命令缓冲 #1：直采原生 P010/NV12 的 PanoRect Compute Pass（仅 2560×256，零 4K 中间纹理）
@@ -1777,7 +1777,7 @@ kernel void psk_preview_fused_p010(
                             &mut self,
                             first: &ImageSpan<'_>,
                             second: &ImageSpan<'_>,
-                        ) -> Result<pano_recipe_studio1211::ai_compensation::AiCompensationFrame>
+                        ) -> Result<pano_recipe_studio::ai_compensation::AiCompensationFrame>
                         {
                             let frame = self.inner.analyze(first, second)?;
                             *self.tables = Some(frame.tables.clone());

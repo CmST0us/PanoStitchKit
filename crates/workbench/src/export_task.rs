@@ -156,9 +156,13 @@ pub fn locate_export_binary() -> Option<PathBuf> {
 }
 
 fn is_resource_root(path: &Path) -> bool {
-    path.join("Stitcher-Mac.bundle/case_00/remap_0.bin")
+    let case_ok = path
+        .join("Stitcher-Mac.bundle/case_00/mask_list.json")
         .is_file()
-        && path.join("ml_fis.framework/Resources").is_dir()
+        || path
+            .join("Stitcher-Mac.bundle/case_00/remap_0.bin")
+            .is_file();
+    case_ok && path.join("ml_fis.framework/Resources/model").is_dir()
 }
 
 fn canonical_root(path: &Path) -> Option<String> {
@@ -192,9 +196,9 @@ pub fn resolve_resource_directory(configured: &str) -> Option<String> {
         }
     }
     for root in search_bases {
-        let pack = root.join("resources/dji-studio/1.2.11-build28782");
-        if is_resource_root(&pack) {
-            return canonical_root(&pack);
+        let studio_dir = root.join("resources/studio");
+        if is_resource_root(&studio_dir) {
+            return canonical_root(&studio_dir);
         }
     }
     None
@@ -792,7 +796,7 @@ mod tests {
         let res = resolve_resource_directory("");
         assert!(
             res.is_some(),
-            "expected workspace resources/dji-studio/1.2.11-build28782 to resolve"
+            "expected workspace resources/studio to resolve"
         );
         let bin = locate_export_binary();
         assert!(

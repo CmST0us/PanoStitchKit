@@ -102,7 +102,7 @@ pub struct CoverageMaskView<'a> {
     /// 每像素一个字节。长度必须精确等于 width*height——不接受行尾 padding，因为遮罩是
     /// 解压产物，多出来的字节意味着解压出错而不是对齐。
     pub samples: &'a [u8],
-    /// 为真时码值是 sRGB 编码的，采样必须先做 EOTF 再在线性域滤波。1.2.11 的 PNG 回退
+    /// 为真时码值是 sRGB 编码的，采样必须先做 EOTF 再在线性域滤波。Studio 的 PNG 回退
     /// 是**直接按码值采样**，两者不同，混用会让接缝亮度错。
     pub srgb_encoded: bool,
 }

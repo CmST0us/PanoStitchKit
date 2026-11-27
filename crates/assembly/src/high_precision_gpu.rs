@@ -18,7 +18,7 @@ use pano_provider_gles::{
     publish_fence,
 };
 use pano_provider_nvidia::{CudaContext, context::RegisteredGlBuffer};
-use pano_recipe_studio1211::{
+use pano_recipe_studio::{
     ai_compensation::{AiCompensationSession, CompensationTableExchange},
     gles_compensation_statistics::GlesStatistics,
     gles_compute::SharedGlesContext,

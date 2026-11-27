@@ -26,7 +26,7 @@ pano-kit = { path = "../kit" }
 pano-camera-dji = { path = "../camera-dji" }
 pano-container-osv = { path = "../container-osv" }
 pano-container-mp4 = { path = "../container-mp4" }
-pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-recipe-studio = { path = "../recipe-studio" }
 pano-recipe-highprecision = { path = "../recipe-highprecision" }
 pano-recipe-traditional = { path = "../recipe-traditional" }
 pano-assembly = { path = "../assembly" }

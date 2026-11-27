@@ -20,7 +20,7 @@ pano-runtime = { path = "../runtime" }
 pano-camera-dji = { path = "../camera-dji" }
 pano-container-osv = { path = "../container-osv" }
 pano-assembly = { path = "../assembly" }
-pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-recipe-studio = { path = "../recipe-studio" }
 pano-provider-host = { path = "../provider-host" }
 pano-recipe-highprecision = { path = "../recipe-highprecision" }
 pano-recipe-traditional = { path = "../recipe-traditional" }
@@ -35,7 +35,7 @@ rayon = "1.10"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 pano-sys-apple = { path = "../sys-apple" }
-pano-recipe-studio1211 = { path = "../recipe-studio1211", features = ["metal"] }
+pano-recipe-studio = { path = "../recipe-studio", features = ["metal"] }
 pano-recipe-traditional = { path = "../recipe-traditional", features = ["metal"] }
 
 [dev-dependencies]

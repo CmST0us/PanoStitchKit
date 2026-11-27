@@ -2,10 +2,10 @@
 
 //! 传统（PISFlowAB）那条链的 kernel 与 stage 图。
 //!
-//! 它与 `studio1211`（AI 重叠）的区别不只是换了个估流器：融合方式、滤波、
+//! 它与 `studio`（AI 重叠）的区别不只是换了个估流器：融合方式、滤波、
 //! warp 时的垂直位移限制都不同。所以它是另一条数值链、另一个配方，而不是同一条链上的一个开关。
 //!
-//! 传统链的接缝那一步就是 `stitch_flow_seams`——DJI Studio 1.2.11 的 `PISFlowAB`，
+//! 传统链的接缝那一步就是 `stitch_flow_seams`——DJI Studio 的 `PISFlowAB`，
 //! 它与 AI 那条链共用去眩光、曝光补偿、覆盖扫描、融合的同一批入口。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,17 +18,17 @@ use pano_contracts::{
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_provider_host::{ImageSpan, publish_reordered, view_as_span};
-use pano_recipe_studio1211::flow_stitch::{
+use pano_recipe_studio::flow_stitch::{
     FlowSeamBlending, FlowSeamStitchResult, FlowStitchOptions, stitch_flow_seams,
 };
-use pano_recipe_studio1211::host_compute::{
+use pano_recipe_studio::host_compute::{
     CYLINDER_KERNEL, CylinderKernelParameters, PANO_RECT_KERNEL, PanoRectKernelParameters,
 };
-use pano_recipe_studio1211::optical_flow::PisTemporalState;
-use pano_recipe_studio1211::warped_blend::BlendMode;
+use pano_recipe_studio::optical_flow::PisTemporalState;
+use pano_recipe_studio::warped_blend::BlendMode;
 use pano_runtime::{StageGraph, StageRequirement};
 
-/// kernel 名。与 `studio1211.*` / `highprecision.*` 分属不同命名空间。
+/// kernel 名。与 `studio.*` / `highprecision.*` 分属不同命名空间。
 pub const FLOW_SEAM_KERNEL: &str = "traditional.flow_seam";
 
 /// stage 的稳定标识。

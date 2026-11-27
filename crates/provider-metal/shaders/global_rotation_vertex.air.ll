@@ -1,4 +1,4 @@
-; Source-level AIR translation of the 1.2.11 global rotation algorithm.
+; Source-level AIR translation of the Studio global rotation algorithm.
 ; Built with the system Metal toolchain; no DJI library is needed.
 ; Preserve operation order and helper call boundaries for binary16 parity.
 source_filename = "psk_global_rotation_vertex"

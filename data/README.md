@@ -14,15 +14,15 @@ C++ 实现以 `.inc` 形式嵌入的数据表与着色器原文，转换后放�
 | `provider-host/metal_integer_reciprocals.bin` | `platforms/providers/host/src/metal_integer_reciprocals.inc`（`metalIntegerReciprocal` 内的 `bits[]`） | `u32` LE（`f32` 位模式） | 16384 | 65536 | `941a6f9f9c6301360029ba9cbee1b765ddb484439aa468d4e77c049259481c94` |
 | `provider-host/metal_reciprocal_corrections.bin` | `platforms/providers/host/src/metal_reciprocal_corrections.inc`（`corrections()` 内的 `compressed[]`，已展开） | `u8` | 2097152 | 2097152 | `1179295ab6d7e532ae566aa6bab2c8aac12a6a5b35250f1b305d387df14edde0` |
 | `provider-host/metal_reciprocal_corrections.zlib` | 同上，未展开的 `compressed[]` 原样 | `u8`（zlib 流） | 105292 | 105292 | `06249b5126fe4b6c0397089de3e2b5f6183d3833057ce5fd6cf9e31ed93291a6` |
-| `recipe-studio1211/ai_flow_model_parameters.bin` | `plugins/recipes/studio1211/src/ai_flow_model_data.inc`（`kPisFlowAiParameterBits`） | `u32` LE（`f32` 位模式） | 716076 | 2864304 | `ffeac4a6930658a4c6bebab3b24ccc7dbd83986086064f7fdbb31d8c4c1ec10b` |
-| `recipe-studio1211/ai_flow_model_convs.bin` | 同上（`kPisFlowAiConvs`，`PisFlowAiEmbeddedConv`） | 88 字节记录，见 §2.1 | 79 | 6952 | `6e9808cb30d2f7ecbc68a32acf090e378545d72660bf77ad9f1ac071b8b64183` |
-| `recipe-studio1211/nn_color_model_parameters.bin` | `plugins/recipes/studio1211/src/nn_color_model_data.inc`（`kNnColorParameterBits`） | `u32` LE（`f32` 位模式） | 49996 | 199984 | `e0afd5239e12cc148fce76213c9f94d06e2ab62d1c7a4e78b60bd1c6e8780a5a` |
-| `recipe-studio1211/nn_color_model_convs.bin` | 同上（`kNnColorConvs`，`NnColorEmbeddedConv`） | 64 字节记录，见 §2.2 | 26 | 1664 | `71bf61ca790e7593343738460b932c311be89359890cb380b65a744ea8765205` |
-| `recipe-studio1211/shaders/gles_statistics.glsl` | `plugins/recipes/studio1211/src/gles_statistics_shader.inc`（`kStatisticsShader`） | UTF-8 文本 | — | 6643 | `b9300ed75d264f8b886433b66a8b6f7414f013736bc77b83d0a0078034a7287b` |
-| `recipe-studio1211/shaders/metal_compensation_statistics.metal` | `plugins/recipes/studio1211/src/metal_compensation_statistics.inc` | UTF-8 文本 | — | 8530 | `a3503ad15685d2292ff59dc3a2c39c7a8e98baac2f4d5a6c40f22b428f394a92` |
-| `recipe-highprecision/shaders/flow_resample.mil` | `plugins/recipes/studio1211-highprecision/src/flow_resample_mil.inc`（`replacement`） | UTF-8 文本（Core ML MIL） | — | 43102 | `09d6500e2b4b75a47bd3fffe7c4beda44f7b4146ab9fd894de86b91e0e10a807` |
+| `recipe-studio/ai_flow_model_parameters.bin` | `plugins/recipes/studio/src/ai_flow_model_data.inc`（`kPisFlowAiParameterBits`） | `u32` LE（`f32` 位模式） | 716076 | 2864304 | `ffeac4a6930658a4c6bebab3b24ccc7dbd83986086064f7fdbb31d8c4c1ec10b` |
+| `recipe-studio/ai_flow_model_convs.bin` | 同上（`kPisFlowAiConvs`，`PisFlowAiEmbeddedConv`） | 88 字节记录，见 §2.1 | 79 | 6952 | `6e9808cb30d2f7ecbc68a32acf090e378545d72660bf77ad9f1ac071b8b64183` |
+| `recipe-studio/nn_color_model_parameters.bin` | `plugins/recipes/studio/src/nn_color_model_data.inc`（`kNnColorParameterBits`） | `u32` LE（`f32` 位模式） | 49996 | 199984 | `e0afd5239e12cc148fce76213c9f94d06e2ab62d1c7a4e78b60bd1c6e8780a5a` |
+| `recipe-studio/nn_color_model_convs.bin` | 同上（`kNnColorConvs`，`NnColorEmbeddedConv`） | 64 字节记录，见 §2.2 | 26 | 1664 | `71bf61ca790e7593343738460b932c311be89359890cb380b65a744ea8765205` |
+| `recipe-studio/shaders/gles_statistics.glsl` | `plugins/recipes/studio/src/gles_statistics_shader.inc`（`kStatisticsShader`） | UTF-8 文本 | — | 6643 | `b9300ed75d264f8b886433b66a8b6f7414f013736bc77b83d0a0078034a7287b` |
+| `recipe-studio/shaders/metal_compensation_statistics.metal` | `plugins/recipes/studio/src/metal_compensation_statistics.inc` | UTF-8 文本 | — | 8530 | `a3503ad15685d2292ff59dc3a2c39c7a8e98baac2f4d5a6c40f22b428f394a92` |
+| `recipe-highprecision/shaders/flow_resample.mil` | `plugins/recipes/studio-highprecision/src/flow_resample_mil.inc`（`replacement`） | UTF-8 文本（Core ML MIL） | — | 43102 | `09d6500e2b4b75a47bd3fffe7c4beda44f7b4146ab9fd894de86b91e0e10a807` |
 
-`plugins/recipes/studio1211/src/gles_statistics_reduction.inc` 是 C++ 代码片段（`GpuStatisticsFrame`），不是数据，随 `gles_compensation_statistics.cpp` 一起移植，不在此处。
+`plugins/recipes/studio/src/gles_statistics_reduction.inc` 是 C++ 代码片段（`GpuStatisticsFrame`），不是数据，随 `gles_compensation_statistics.cpp` 一起移植，不在此处。
 
 ## 2. 记录布局
 

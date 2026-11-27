@@ -225,7 +225,7 @@ dependencies = [
  "pano-provider-rockchip-rga",
  "pano-provider-rockchip-rknn",
  "pano-recipe-highprecision",
- "pano-recipe-studio1211",
+ "pano-recipe-studio",
  "pano-recipe-traditional",
  "pano-runtime",
  "pano-sys-apple",
@@ -263,7 +263,7 @@ dependencies = [
  "pano-provider-host",
  "pano-provider-metal",
  "pano-recipe-highprecision",
- "pano-recipe-studio1211",
+ "pano-recipe-studio",
  "pano-recipe-traditional",
  "pano-runtime",
 ]
@@ -488,7 +488,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pano-recipe-studio1211"
+name = "pano-recipe-studio"
 version = "0.1.0"
 dependencies = [
  "pano-camera-dji",
@@ -515,7 +515,7 @@ dependencies = [
  "pano-provider-host",
  "pano-provider-metal",
  "pano-provider-nvidia",
- "pano-recipe-studio1211",
+ "pano-recipe-studio",
  "pano-runtime",
 ]
 
@@ -601,7 +601,7 @@ dependencies = [
  "pano-provider-metal",
  "pano-provider-nvidia",
  "pano-recipe-highprecision",
- "pano-recipe-studio1211",
+ "pano-recipe-studio",
  "pano-recipe-traditional",
  "pano-runtime",
  "pano-sys-apple",

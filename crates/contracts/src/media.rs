@@ -299,7 +299,7 @@ pub trait ImageProcessing: Send + Sync {
 /// 调用方点名后端。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeRequest {
-    /// 形如 `"studio1211.pano_rect"`。配方与 provider 对这个名字达成一致。
+    /// 形如 `"studio.pano_rect"`。配方与 provider 对这个名字达成一致。
     pub kernel: String,
     /// 图像输入的数量。
     pub image_input_count: usize,
@@ -428,7 +428,7 @@ pub trait ComputeProviding: Send + Sync {
 /// 传路径就等于让它替 provider 选后端。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferenceRequest {
-    /// 形如 `"studio1211.ai_overlap"`。
+    /// 形如 `"studio.ai_overlap"`。
     pub model: String,
     /// 输入描述。
     pub input: ImageDescriptor,

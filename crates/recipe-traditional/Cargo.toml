@@ -1,6 +1,6 @@
 [package]
 name = "pano-recipe-traditional"
-description = "studio1211 Traditional（PISFlowAB）配方：传统光流拼接的数值复刻与加速实现"
+description = "studio Traditional（PISFlowAB）配方：传统光流拼接的数值复刻与加速实现"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,7 @@ pano-core = { path = "../core" }
 pano-contracts = { path = "../contracts" }
 pano-runtime = { path = "../runtime" }
 pano-provider-host = { path = "../provider-host" }
-pano-recipe-studio1211 = { path = "../recipe-studio1211" }
+pano-recipe-studio = { path = "../recipe-studio" }
 pano-provider-nvidia = { path = "../provider-nvidia", optional = true }
 pano-provider-gles = { path = "../provider-gles", optional = true }
 pano-provider-metal = { path = "../provider-metal", optional = true }

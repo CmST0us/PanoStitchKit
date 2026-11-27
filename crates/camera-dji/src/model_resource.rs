@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-//! DJI Studio 1.2.11 dInfer 的 Core ML 资源解码。
+//! DJI Studio dInfer 的 Core ML 资源解码。
 //!
 //! 这些字节是**模型的图与权重，不是可执行的 DJI 库**。固定的 16 字节 key 与被锁定
-//! 版本里 `CoremlExecutorWrapper::LoadEncryptModel` 的那把一致，并且在 1.2.11 八个
+//! 版本里 `CoremlExecutorWrapper::LoadEncryptModel` 的那把一致，并且在 Studio 八个
 //! `HighPrecision` 模型包的全部 40 个文件（解出 33,646,611 字节）上核对过。
 //!
 //! 它住在 DJI 这个插件里而不是平台层：资源的封装格式属于产出它的那个产品，而

@@ -2,12 +2,13 @@
 
 | 路径 | 内容 | 使用平台 |
 | --- | --- | --- |
-| `dji-studio/1.2.11-build28782/` | 模型图与权重、标定配置、遮罩等算法数据 | 全部 |
+| `studio/` | 拼接模型图与权重、标定配置、双目遮罩、`FT_DeNoise` 降噪模型与参数、官方 3D LUT | 全部 |
 | `models/ordinary-fp16.rknn` | 普通 AI 光流的 RKNN FP16 模型 | RK3588 |
+| `models/tracking/` | 全景主体目标检测（YOLO11n）与 Re-ID（MobileNetV3）Core ML 模型 | macOS |
 
-## 校验
+## 更新与校验
 
-每个目录都有 `SHA256SUMS`。配置和编译阶段都会按它校验，文件缺失或内容不符时构建中断。
+可通过 `python3 scripts/update_studio_resources.py` 从本机安装的 `DJI Studio.app` 同步提取纯数据算法资源并重新生成 `SHA256SUMS`。每个目录均包含 `SHA256SUMS` 供完整性校验。
 
 ## 存储
 

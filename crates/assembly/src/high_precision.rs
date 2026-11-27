@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-//! `HighPrecision` 配方组合根：将 studio1211 与 highprecision 两个独立配方拼接为端到端产品链。
+//! `HighPrecision` 配方组合根：将 studio 与 highprecision 两个独立配方拼接为端到端产品链。
 //!
-//! 解码、PanoRect、Cylinder、全局旋转与编码来自 studio1211，
+//! 解码、PanoRect、Cylinder、全局旋转与编码来自 studio，
 //! 中间接缝的 warp 与 blend 阶段来自 highprecision（基于 Core ML 神经网络推理）。
 
 use std::sync::Arc;
@@ -18,8 +18,8 @@ use pano_recipe_highprecision::{
     COMPENSATED_BLEND_MODEL, HighPrecisionInference, HighPrecisionInferenceConfig,
     build_high_precision_stage_graph,
 };
-use pano_recipe_studio1211::{
-    compensate_pair::{COMPENSATE_PAIR_KERNEL, Studio1211PairCompensation},
+use pano_recipe_studio::{
+    compensate_pair::{COMPENSATE_PAIR_KERNEL, StudioPairCompensation},
     direct_reframe::SharedOq101ReframeSchedule,
     oq101_bindings::{Oq101BindingResources, SharedCompensationTableExchange},
     oq101_configuration::Oq101Configuration,
@@ -33,7 +33,7 @@ use pano_runtime::{
 };
 
 use crate::machine::Machine;
-use crate::studio1211::K_STUDIO1211_PAIR_COMPENSATION;
+use crate::studio::K_STUDIO_PAIR_COMPENSATION;
 
 /// `HighPrecision` 神经网络提供者注册名。
 pub const K_HIGH_PRECISION_MODELS: &str = "highprecision.coreml.models";
@@ -585,7 +585,7 @@ pub fn high_precision_attachments_for_session(
 ) -> Vec<HighPrecisionAttachment> {
     let comp_provider = session
         .providers()
-        .acquire_named::<dyn ComputeProviding>(K_STUDIO1211_PAIR_COMPENSATION)
+        .acquire_named::<dyn ComputeProviding>(K_STUDIO_PAIR_COMPENSATION)
         .ok();
     let hp_provider = session
         .providers()
@@ -596,7 +596,7 @@ pub fn high_precision_attachments_for_session(
         Arc::new(move |roi: SeamColumnRoi| {
             if let Some(comp) = provider
                 .as_any()
-                .and_then(|any| any.downcast_ref::<Studio1211PairCompensation>())
+                .and_then(|any| any.downcast_ref::<StudioPairCompensation>())
             {
                 comp.set_column_roi(roi);
             }
@@ -675,7 +675,7 @@ pub fn attach_high_precision_compensation(
 ) -> Result<()> {
     let provider = session
         .providers()
-        .acquire_named::<dyn ComputeProviding>(K_STUDIO1211_PAIR_COMPENSATION)?;
+        .acquire_named::<dyn ComputeProviding>(K_STUDIO_PAIR_COMPENSATION)?;
 
     let any_ref = provider.as_any().ok_or_else(|| {
         Error::new(
@@ -685,12 +685,12 @@ pub fn attach_high_precision_compensation(
         )
     })?;
     let comp = any_ref
-        .downcast_ref::<Studio1211PairCompensation>()
+        .downcast_ref::<StudioPairCompensation>()
         .ok_or_else(|| {
             Error::new(
                 domain::RUNTIME,
                 ErrorCode::Unsupported,
-                "提供者不是 Studio1211PairCompensation 实现",
+                "提供者不是 StudioPairCompensation 实现",
             )
         })?;
 
@@ -727,12 +727,12 @@ pub fn attach_high_precision_compensation(
             hp.set_compensated_blend(Box::new(move |post, eyes, masks, dst, stride| {
                 let comp_ref = comp_provider
                     .as_any()
-                    .and_then(|any| any.downcast_ref::<Studio1211PairCompensation>())
+                    .and_then(|any| any.downcast_ref::<StudioPairCompensation>())
                     .ok_or_else(|| {
                         Error::new(
                             domain::RUNTIME,
                             ErrorCode::InternalError,
-                            "无法取回 Studio1211PairCompensation 实例",
+                            "无法取回 StudioPairCompensation 实例",
                         )
                     })?;
                 let gains = comp_ref.analyze_pair(&eyes[0], &eyes[1])?;
@@ -774,9 +774,9 @@ pub fn high_precision_compensation_exchange(
 ) -> Option<SharedCompensationTableExchange> {
     let provider = session
         .providers()
-        .acquire_named::<dyn ComputeProviding>(K_STUDIO1211_PAIR_COMPENSATION)
+        .acquire_named::<dyn ComputeProviding>(K_STUDIO_PAIR_COMPENSATION)
         .ok()?;
     let any_ref = provider.as_any()?;
-    let comp = any_ref.downcast_ref::<Studio1211PairCompensation>()?;
+    let comp = any_ref.downcast_ref::<StudioPairCompensation>()?;
     Some(comp.compensation_tables().clone())
 }

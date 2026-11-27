@@ -1,0 +1,15 @@
+{
+  "objectType": "filter",
+  "version": 0,
+  "filter": [
+    {
+      "service": "mika.lut2",
+      "input": "DJI Osmo 360 D-Log M to Rec.709 V1.cube",
+      "file": 1,
+      "properties": {
+        "priority": 2600,
+        "color_restore_target": "sdr"
+      }
+    }
+  ]
+}

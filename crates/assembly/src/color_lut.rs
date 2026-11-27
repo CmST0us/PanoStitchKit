@@ -26,7 +26,7 @@ use pano_provider_metal::{
     ComputeDispatch, METAL_DOMAIN, MetalCommandBatch, MetalContext, MetalObject,
     MetalResourceCache, MetalResourcePool, encode_compute, resource_cache::as_bytes,
 };
-use pano_recipe_studio1211::{
+use pano_recipe_studio::{
     host_compute::P010EncodeKernelParameters,
     oq101_graph::{
         OQ101_CYLINDER_STAGE, OQ101_DIRECT_REFRAME_STAGE, OQ101_GLOBAL_ROTATION_STAGE,
@@ -43,11 +43,11 @@ use crate::machine::Machine;
 /// 3D LUT 转换阶段 ID。
 pub const K_COLOR_LUT_STAGE: StageId = StageId::new(98);
 /// 3D LUT 计算 Kernel 名。
-pub const K_COLOR_LUT_KERNEL: &str = "studio1211.color_lut_3d";
+pub const K_COLOR_LUT_KERNEL: &str = "studio.color_lut_3d";
 /// Metal GPU 3D LUT 提供者注册名。
-pub const K_COLOR_LUT_METAL_PROVIDER: &str = "studio1211.metal.color_lut_3d";
+pub const K_COLOR_LUT_METAL_PROVIDER: &str = "studio.metal.color_lut_3d";
 /// 主机域 3D LUT 提供者注册名。
-pub const K_COLOR_LUT_HOST_PROVIDER: &str = "studio1211.host.color_lut_3d";
+pub const K_COLOR_LUT_HOST_PROVIDER: &str = "studio.host.color_lut_3d";
 
 const COLOR_LUT_LIBRARY_NAME: &str = "pano.color_lut";
 const COLOR_LUT_RGBA16F_FN: &str = "psk_color_lut_rgba16f";

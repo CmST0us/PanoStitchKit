@@ -23,12 +23,12 @@ use pano_provider_gles::{
     CurrentBinding, GlApi, GlesContext, GlesResourceCache, TextureDescriptor, check_gl_error,
 };
 use pano_provider_host::{ImageBuffer, ImageSpan, WarpedMaskBoundaries};
-use pano_recipe_studio1211::ab_sun_glare::{
+use pano_recipe_studio::ab_sun_glare::{
     AbLowImagePair, AbLowImagePreparing, prepare_ab_low_images,
 };
-use pano_recipe_studio1211::exposure_field::{ExposureGainField, apply_exposure_compensation};
-use pano_recipe_studio1211::flow_stitch::{FlowSeamBlending, FlowSeamComposition};
-use pano_recipe_studio1211::optical_flow::{
+use pano_recipe_studio::exposure_field::{ExposureGainField, apply_exposure_compensation};
+use pano_recipe_studio::flow_stitch::{FlowSeamBlending, FlowSeamComposition};
+use pano_recipe_studio::optical_flow::{
     BidirectionalFlow, FlowWarpedPair, update_warped_mask_boundaries,
     warp_flow_aligned_pair_with_flow,
 };
@@ -446,7 +446,7 @@ impl FlowSeamBlending for GlesBlend {
         upper: &ImageSpan<'_>,
         lower: &ImageSpan<'_>,
         flow: &BidirectionalFlow,
-        exposure: &mut pano_recipe_studio1211::exposure_field::ExposurePipelineOptions<'_>,
+        exposure: &mut pano_recipe_studio::exposure_field::ExposurePipelineOptions<'_>,
         coverage: f32,
         step: i32,
     ) -> Result<FlowSeamComposition> {
@@ -1039,7 +1039,7 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA GLES"]
     fn exposure_feeds_multiband_with_reference_values() -> Result<()> {
-        use pano_recipe_studio1211::exposure_field::ExposureGain;
+        use pano_recipe_studio::exposure_field::ExposureGain;
         let helper = make_gles_flow_seam_blending()?;
         let mut blend = helper.lock().unwrap();
         assert!(blend.low_image_preparer().is_some());

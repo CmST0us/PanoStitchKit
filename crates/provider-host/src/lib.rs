@@ -97,7 +97,7 @@ pub use rgba16_warp::{
 };
 pub use seam_blend::{
     SeamBlendProfile, WarpedMaskBoundaries, blend_compensated_seam, blend_seam,
-    studio1211_compensated_seam_blend, studio1211_seam_blend,
+    studio_compensated_seam_blend, studio_seam_blend,
 };
 pub use sun_glare::{SunGlareOptions, SunGlarePass, SunGlareResult, apply_sun_glare};
 pub use worker_pool::HostWorkerPool;
