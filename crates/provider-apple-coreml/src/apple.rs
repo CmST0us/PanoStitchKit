@@ -25,7 +25,7 @@ use pano_objc::{Class, Id, RawId, autoreleasepool, msg_send, sel};
 // `-framework CoreML -framework Foundation` 一致；这一行确保它参与链接。
 use pano_sys_apple as _;
 
-use crate::tensor_read::all_finite;
+use crate::tensor_read::{all_finite, all_finite_f16};
 use crate::{
     CoreMlDataType, CoreMlModelRequest, CoreMlOutputReader, CoreMlOutputView,
     CoreMlResourceDecoder, CoreMlTensor,
@@ -116,7 +116,7 @@ fn read_verified(path: &Path, expected: &str, decoder: &CoreMlResourceDecoder) -
             format!("模型资源没有被完整读出：{shown}"),
         ));
     }
-    if hex_digest(&bytes) != expected {
+    if !expected.is_empty() && hex_digest(&bytes) != expected {
         return Err(failure(format!("模型资源的指纹不认识：{shown}")));
     }
     decoder(&bytes)
@@ -705,4 +705,203 @@ unsafe fn read_output(
         Some(reader) => reader(&view),
         None => view.copy(),
     }
+}
+
+pub(crate) fn predict_f16(
+    state: &State,
+    inputs: &[&[u16]],
+    outputs: &mut [&mut [u16]],
+) -> Result<()> {
+    let _total = NamedProfileScope::new(state.outputs.first().map_or("", |tensor| &tensor.name));
+    let mut input_profile = ProfileScope::new("coreml.inputs_f16");
+    if inputs.len() != state.inputs.len() || outputs.len() != state.outputs.len() {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "提交的 Float16 输入或输出路数与模型声明的不一致",
+        ));
+    }
+    for (tensor, input) in state.inputs.iter().zip(inputs) {
+        if tensor.data_type != CoreMlDataType::Float16 {
+            return Err(error(
+                ErrorCode::Unsupported,
+                format!("predict_f16 仅支持声明为 Float16 的输入张量：{}", tensor.name),
+            ));
+        }
+        if tensor.element_count() != Some(input.len()) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                format!("Float16 输入张量的元素数与声明不符：{}", tensor.name),
+            ));
+        }
+        if !tensor.trusted_finite && !all_finite_f16(input) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                format!("Float16 输入张量里有非有限值：{}", tensor.name),
+            ));
+        }
+    }
+    for (tensor, output) in state.outputs.iter().zip(outputs.iter()) {
+        if tensor.data_type != CoreMlDataType::Float16 {
+            return Err(error(
+                ErrorCode::Unsupported,
+                format!("predict_f16 仅支持声明为 Float16 的输出张量：{}", tensor.name),
+            ));
+        }
+        if tensor.element_count() != Some(output.len()) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                format!("Float16 输出缓冲长度与声明不符：{}", tensor.name),
+            ));
+        }
+    }
+
+    autoreleasepool(|| {
+        let mut detail: RawId = ptr::null_mut();
+        let Some(features) = foundation::mutable_dictionary() else {
+            return Err(failure("建不出模型输入"));
+        };
+        let Some(multi_array_class) = Class::get(c"MLMultiArray") else {
+            return Err(failure("建不出模型输入"));
+        };
+        let Some(feature_value_class) = Class::get(c"MLFeatureValue") else {
+            return Err(failure("建不出模型输入"));
+        };
+        let mut arrays = Vec::with_capacity(inputs.len());
+        for (tensor, input) in state.inputs.iter().zip(inputs) {
+            let input_failed = || failure(format!("包不出 Float16 输入张量：{}", tensor.name));
+            let (Some(shape), Some(strides), Some(key)) = (
+                shape_array(&tensor.shape),
+                dense_strides(&tensor.shape),
+                foundation::string(&tensor.name),
+            ) else {
+                return Err(input_failed());
+            };
+            // SAFETY: `input` 为同步调用期间存活且对齐的 `u16`（IEEE 754 binary16）切片，
+            // 元素数已与 `tensor.shape` 核对；Core ML 不修改输入缓冲；deallocator 为空。
+            let array = unsafe {
+                multi_array_class.alloc_init(
+                    sel!("initWithDataPointer:shape:dataType:strides:deallocator:error:"),
+                    (
+                        input.as_ptr().cast_mut().cast::<c_void>(),
+                        shape.as_ptr(),
+                        ML_MULTI_ARRAY_DATA_TYPE_FLOAT16,
+                        strides.as_ptr(),
+                        ptr::null_mut::<c_void>(),
+                        &raw mut detail,
+                    ),
+                )
+            };
+            let Some(array) = array else {
+                // SAFETY: `detail` 为 nil 或当前池内存活的 NSError。
+                return Err(unsafe {
+                    failure_with(format!("包不出 Float16 输入张量：{}", tensor.name), detail)
+                });
+            };
+            // SAFETY: `array` 存活。
+            let value: RawId = unsafe {
+                feature_value_class.send(sel!("featureValueWithMultiArray:"), (array.as_ptr(),))
+            };
+            if value.is_null() {
+                return Err(input_failed());
+            }
+            // SAFETY: `features`、`key`、`value` 均非 nil 且存活。
+            unsafe { dictionary_set(features.as_ptr(), key.as_ptr(), value) };
+            arrays.push(array);
+        }
+        let Some(provider_class) = Class::get(c"MLDictionaryFeatureProvider") else {
+            return Err(failure("建不出模型输入"));
+        };
+        // SAFETY: `features` 存活，`detail` 可写出参。
+        let provider = unsafe {
+            provider_class.alloc_init(
+                sel!("initWithDictionary:error:"),
+                (features.as_ptr(), &raw mut detail),
+            )
+        };
+        let Some(provider) = provider else {
+            // SAFETY: `detail` 为 nil 或当前池内存活的 NSError。
+            return Err(unsafe { failure_with("建不出模型输入", detail) });
+        };
+
+        input_profile.finish();
+        let mut prediction_profile = ProfileScope::new("coreml.prediction_f16");
+        // SAFETY: `provider` 与各输入存储切片在同步调用期间有效。
+        let predicted: RawId = unsafe {
+            state.model.send(
+                sel!("predictionFromFeatures:error:"),
+                (provider.as_ptr(), &raw mut detail),
+            )
+        };
+        if predicted.is_null() {
+            // SAFETY: `detail` 为 nil 或当前池内存活的 NSError。
+            return Err(unsafe { failure_with("Core ML Float16 预测失败", detail) });
+        }
+
+        prediction_profile.finish();
+        let _output_profile = ProfileScope::new("coreml.outputs_f16");
+        for (tensor, dst) in state.outputs.iter().zip(outputs.iter_mut()) {
+            // SAFETY: `predicted` 在当前池内存活。
+            unsafe { read_output_f16(predicted, tensor, dst) }?;
+        }
+        state.predictions.set(state.predictions.get() + 1);
+        Ok(())
+    })
+}
+
+/// 取出一路 `Float16` 输出并按 stride 拷入 `dst`。
+///
+/// # Safety
+///
+/// `predicted` 指向当前自动释放池中存活的 `MLFeatureProvider`。
+unsafe fn read_output_f16(predicted: RawId, tensor: &CoreMlTensor, dst: &mut [u16]) -> Result<()> {
+    let mismatch = || failure(format!("输出张量的形状与声明不符：{}", tensor.name));
+    let Some(key) = foundation::string(&tensor.name) else {
+        return Err(mismatch());
+    };
+    // SAFETY: `-featureValueForName:` 返回 MLFeatureValue 或 nil。
+    let value: RawId =
+        unsafe { msg_send(predicted, sel!("featureValueForName:"), (key.as_ptr(),)) };
+    // SAFETY: `-multiArrayValue` 返回 MLMultiArray 或 nil。
+    let array: RawId = unsafe { msg_send(value, sel!("multiArrayValue"), ()) };
+    if array.is_null() {
+        return Err(mismatch());
+    }
+    // SAFETY: `array` 为存活的 MLMultiArray。
+    let data_type: NSInteger = unsafe { msg_send(array, sel!("dataType"), ()) };
+    // SAFETY: 同上。
+    let shape: RawId = unsafe { msg_send(array, sel!("shape"), ()) };
+    // SAFETY: 同上。
+    let strides_array: RawId = unsafe { msg_send(array, sel!("strides"), ()) };
+    let Some(declared) = shape_array(&tensor.shape) else {
+        return Err(mismatch());
+    };
+    // SAFETY: `shape` 与 `declared` 为 NSArray 或 nil。
+    let same_shape = unsafe { arrays_equal(shape, declared.as_ptr()) };
+    // SAFETY: `strides_array` 为 NSArray 或 nil。
+    let stride_count = unsafe { array_count(strides_array) };
+    if data_type != ML_MULTI_ARRAY_DATA_TYPE_FLOAT16
+        || !same_shape
+        || stride_count != tensor.shape.len()
+    {
+        return Err(mismatch());
+    }
+    let mut strides = Vec::with_capacity(tensor.shape.len());
+    for axis in 0..tensor.shape.len() {
+        // SAFETY: `axis < stride_count`。
+        let number = unsafe { array_object_at(strides_array, axis) };
+        // SAFETY: 元素是 NSNumber。
+        let stride = unsafe { long_long_value(number) };
+        let Some(stride) = usize::try_from(stride).ok().filter(|&s| s > 0) else {
+            return Err(failure(format!("输出张量的跨度不合法：{}", tensor.name)));
+        };
+        strides.push(stride);
+    }
+    // SAFETY: `-dataPointer` 返回内部存储。
+    let raw: *mut c_void = unsafe { msg_send(array, sel!("dataPointer"), ()) };
+    if raw.is_null() {
+        return Err(failure(format!("输出张量没有数据：{}", tensor.name)));
+    }
+    // SAFETY: `raw` 在当前池内、函数返回前存活且按 `u16` 对齐，覆盖 `strides` 布局。
+    let view = unsafe { CoreMlOutputView::from_raw_parts(raw.cast_const(), tensor, &strides) };
+    view.copy_f16_into(dst)
 }

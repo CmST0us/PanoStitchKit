@@ -12,9 +12,10 @@
 use std::path::Path;
 
 use crate::denoise_tables::{
-    BasicMulTable, BasicPresetBundle, BasicSpeDrcEntry, KfCommonTable, LightKfTable,
-    LightMulTable, LightPresetBundle, LightSpeDrcEntry, NrSettingTable, TplDrcEntry,
-    embedded_basic_preset, embedded_light_preset,
+    AiDrcEntry, AiPresetBundle, BasicMulTable, BasicPresetBundle, BasicSpeDrcEntry, KfCommonTable,
+    LightKfTable, LightMulTable, LightPresetBundle, LightSpeDrcEntry, NrSettingTable, TplDrcEntry,
+    embedded_ai_basic_preset, embedded_ai_light_preset, embedded_basic_preset,
+    embedded_light_preset,
 };
 
 /// `FT_DeNoise` 外部 `.bin` 参数文件的 `AES-128-ECB` 密钥。
@@ -1496,6 +1497,7 @@ pub fn decrypt_ft_denoise_bin(bytes: &[u8]) -> Option<String> {
 enum JsonVal {
     Bool(bool),
     Num(f64),
+    Str(String),
     Arr(Vec<JsonVal>),
     Obj(Vec<(String, JsonVal)>),
 }
@@ -1528,6 +1530,24 @@ impl JsonVal {
             Self::Num(n) => Some(n.round() as i32),
             _ => None,
         }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_str_vec(&self) -> Option<Vec<String>> {
+        let Self::Arr(items) = self else {
+            return None;
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(item.as_str()?.to_owned());
+        }
+        Some(out)
     }
 
     fn as_f32_arr<const N: usize>(&self) -> Option<[f32; N]> {
@@ -1601,10 +1621,7 @@ impl<'a> JsonParser<'a> {
         match *self.src.get(self.pos)? {
             b'{' => self.parse_obj(),
             b'[' => self.parse_arr(),
-            b'"' => {
-                let _ = self.parse_str()?;
-                Some(JsonVal::Num(0.0))
-            }
+            b'"' => Some(JsonVal::Str(self.parse_str()?)),
             b't' if self.src.get(self.pos..self.pos + 4) == Some(b"true") => {
                 self.pos += 4;
                 Some(JsonVal::Bool(true))
@@ -1919,6 +1936,563 @@ pub fn load_external_basic_preset(
     })
 }
 
+// ============================================================================
+// AI Neural Video Denoiser Strategy, Superparameters & Resource Hashes
+// ============================================================================
+
+/// 视频导出实际选用的降噪算法引擎（1:1 对齐 DJI Studio `[NOVA][DENOISE]` 路由策略）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DenoiseEngineKind {
+    /// Apple Silicon 硬件神经网络降噪（`ai_video_denoiser`，`CoreML` FP16 + Metal 拉普拉斯金字塔后处理）。
+    AiNn,
+    /// 传统多尺度双边/NLM + 光流卡尔曼空时域降噪（`video_denoiser`）。
+    Traditional,
+}
+
+/// Apple Silicon 神经网络降噪的 Core ML 计算单元策略提示（对齐 `AINNDenoiserApple` 芯片分流）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AiComputeUnitsHint {
+    /// `MLComputeUnitsAll`（M1 全系，以及 M2/M3/M4 Pro / Max / Ultra）。
+    All,
+    /// `MLComputeUnitsCPUAndNeuralEngine`（基础款 M2 / M3 / M4 及 M5 系列，释放 GPU 给拼接与后处理）。
+    CpuAndNeuralEngine,
+}
+
+/// 判断当前 Apple Silicon 芯片与 macOS 主版本号是否满足 DJI Studio AI 降噪启用条件（`M1+` 且 `macOS >= 13`）。
+#[must_use]
+pub fn is_apple_silicon_nn_denoise_supported(cpu_brand: &str, macos_major: u32) -> bool {
+    if macos_major < 13 {
+        return false;
+    }
+    let brand = cpu_brand.trim();
+    if let Some(rest) = brand.strip_prefix("Apple M") {
+        rest.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() && *b != b'0')
+    } else {
+        brand.contains("Apple M1")
+            || brand.contains("Apple M2")
+            || brand.contains("Apple M3")
+            || brand.contains("Apple M4")
+            || brand.contains("Apple M5")
+    }
+}
+
+/// 按芯片型号选择 `CoreMlComputeUnits`（1:1 对齐 `AINNDenoiserApple::createCoreMLInfer`）。
+#[must_use]
+pub fn select_ai_compute_units_for_chip(cpu_brand: &str) -> AiComputeUnitsHint {
+    let b = cpu_brand.trim();
+    let is_pro_max_ultra = b.contains("Pro") || b.contains("Max") || b.contains("Ultra");
+    let is_base_m2_to_m4 =
+        (b.contains("Apple M2") || b.contains("Apple M3") || b.contains("Apple M4"))
+            && !is_pro_max_ultra;
+    if b.contains("Apple M5") || is_base_m2_to_m4 {
+        AiComputeUnitsHint::CpuAndNeuralEngine
+    } else {
+        AiComputeUnitsHint::All
+    }
+}
+
+/// `AISuperparameters` 跨帧 `ISO` / `ADRC` 平滑状态（对齐 `AISuperparameters::calcSuperparameters`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AiTemporalMetaState {
+    prev_iso: Option<i32>,
+    prev_drc: Option<f32>,
+}
+
+impl AiTemporalMetaState {
+    /// 构造初始平滑状态。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            prev_iso: None,
+            prev_drc: None,
+        }
+    }
+
+    /// 重置跨帧平滑历史（如分辨率切换或回到第 0 帧时）。
+    pub fn reset(&mut self) {
+        self.prev_iso = None;
+        self.prev_drc = None;
+    }
+
+    /// 输入当前帧原始 `(iso, drc)`，返回平滑后的 `(iso_f32, drc_f32)` 并推进状态。
+    pub fn step(&mut self, raw_iso: f32, raw_drc: f32, is_first_frame: bool) -> (f32, f32) {
+        let curr_iso = if raw_iso.is_finite() && raw_iso >= 1.0 {
+            raw_iso.round() as i32
+        } else {
+            100
+        };
+        let curr_drc = if raw_drc.is_finite() && raw_drc >= -1.0 {
+            raw_drc.max(1.0)
+        } else {
+            1.0
+        };
+        let smoothed_iso = match self.prev_iso {
+            Some(prev) if !is_first_frame => (prev + curr_iso) / 2,
+            _ => curr_iso,
+        };
+        let smoothed_drc = match self.prev_drc {
+            Some(prev) if !is_first_frame => f32::midpoint(prev, curr_drc),
+            _ => curr_drc,
+        };
+        self.prev_iso = Some(curr_iso);
+        self.prev_drc = Some(curr_drc);
+        (smoothed_iso as f32, smoothed_drc)
+    }
+}
+
+/// 解算后的单帧 AI 神经网络降噪超参数（对应 DJI Studio `AISuperparameters` 输出结构）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AiFrameParams {
+    /// 9 段亮度调制 `alpha1` 权重表（已乘入 `fov_ratio * distortion_ctrl_ratio * sn_ratio * be_ratio`）。
+    pub luma_weight: [f32; 9],
+    /// `frame >= 1` 高频拉普拉斯细节增强倍率（`enhance_ratio`）。
+    pub enhance_ratio: f32,
+    /// `frame >= 1` `model_b` 的 `alpha2` 参数（`refine_ratio`）。
+    pub refine_ratio: f32,
+    /// `frame == 0` 高频拉普拉斯细节增强倍率（`enhance_ff_ratio`）。
+    pub enhance_ff_ratio: f32,
+    /// `frame == 0` `model_b` 的 `alpha2` 参数（已乘入 `sn_ff_ratio`）。
+    pub refine_ff_ratio: f32,
+    /// `frame >= 1` 拉普拉斯时域融合高频倍率（`hf_ratio`）。
+    pub hf_ratio: f32,
+    /// `model_a` 输出 `gamma` 下限截断（`clip0_ratio`）。
+    pub clip0_ratio: f32,
+    /// `model_a` 输出 `gamma` 上限截断（`clip1_ratio`）。
+    pub clip1_ratio: f32,
+    /// 光流二次稳像阈值 `A`（`flow_sq_a`）。
+    pub flow_sq_a: f32,
+    /// 光流二次稳像阈值 `B`（`flow_sq_b`）。
+    pub flow_sq_b: f32,
+    /// 全局光流运动门控开关（`flow_gate`）。
+    pub flow_gate: bool,
+    /// 光流幅值平方统计阈值 `[th_low, th_high]`（`flow_th`）。
+    pub flow_th: [f32; 2],
+    /// 光流门控像素占比阈值 `[frac_low, frac_high]`（`flow_frac_ratio`）。
+    pub flow_frac_ratio: [f32; 2],
+    /// 光流异常收缩阈值（`flow_shrink`）。
+    pub flow_shrink: f32,
+    /// 光流计算降采样倍率（`align_ratio = 4`）。
+    pub align_ratio: u32,
+    /// 差分融合开关（`diff_fusion_enable`）。
+    pub diff_fusion_enable: bool,
+}
+
+/// 根据源全景宽度与视频帧率生成 DJI Studio 档位匹配标签（如 `"8k30"`, `"8k50"`, `"6k30"`, `"4k120"`）。
+#[must_use]
+pub fn ai_source_mode_tag(source_width: u32, fps: f32) -> String {
+    let fps_i = if fps.is_finite() && fps > 0.0 {
+        fps.round() as i32
+    } else {
+        30
+    };
+    let res_tag = if source_width >= 7000 {
+        "8k"
+    } else if source_width >= 5000 {
+        "6k"
+    } else {
+        "4k"
+    };
+    format!("{res_tag}{fps_i}")
+}
+
+fn interp_scalar_2d_pair(
+    iso_keys: &[f32; 7],
+    drc_keys: [f32; 2],
+    arrs: [&[f32; 7]; 2],
+    iso: f32,
+    drc: f32,
+) -> f32 {
+    let by_drc = [
+        interp_f32(iso_keys, arrs[0], iso),
+        interp_f32(iso_keys, arrs[1], iso),
+    ];
+    interp_f32(&drc_keys, &by_drc, drc)
+}
+
+fn interp_lut9_2d_pair(
+    iso_keys: &[f32; 7],
+    drc_keys: [f32; 2],
+    mats: [&[[f32; 9]; 7]; 2],
+    iso: f32,
+    drc: f32,
+) -> [f32; 9] {
+    let l0 = interp_lut9_1d(iso_keys, mats[0], iso);
+    let l1 = interp_lut9_1d(iso_keys, mats[1], iso);
+    let mut out = [0.0_f32; 9];
+    for k in 0..9 {
+        out[k] = interp_f32(&drc_keys, &[l0[k], l1[k]], drc);
+    }
+    out
+}
+
+/// 从 [`AiPresetBundle`] 解算单帧 AI 神经网络降噪超参数（1:1 对齐 `AISuperparameters::calcSuperparameters`）。
+#[must_use]
+pub fn resolve_ai_params_from_bundle(
+    bundle: &AiPresetBundle,
+    meta: &DenoiseMetaInput,
+    source_width: u32,
+    has_explicit_iso: bool,
+    is_first_frame: bool,
+    smooth_state: Option<&mut AiTemporalMetaState>,
+) -> AiFrameParams {
+    let (iso_f, drc) = if let Some(st) = smooth_state {
+        st.step(meta.iso, meta.adrc_gain, is_first_frame)
+    } else {
+        let mut tmp = AiTemporalMetaState::new();
+        tmp.step(meta.iso, meta.adrc_gain, true)
+    };
+    let fov = if meta.fov_deg.is_finite() && meta.fov_deg > 0.0 {
+        meta.fov_deg
+    } else {
+        60.0
+    };
+    let eyez = if meta.eyez.is_finite() && meta.eyez >= 0.0 {
+        meta.eyez
+    } else {
+        1.0
+    };
+
+    let eff_src_w = if source_width > 0 {
+        source_width
+    } else {
+        meta.res_width
+    };
+    let mode_tag = ai_source_mode_tag(eff_src_w, meta.fps);
+    let use_strong = bundle
+        .strong_list
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&mode_tag));
+    let entries = if use_strong {
+        &bundle.drcgain_strong
+    } else {
+        &bundle.drcgain_weak
+    };
+
+    let mut luma_weight = interp_lut9_2d_pair(
+        &bundle.iso_list,
+        bundle.drcgain_list,
+        [&entries[0].luma_weight, &entries[1].luma_weight],
+        iso_f,
+        drc,
+    );
+    let fov_r = interp_f32(&bundle.fov_list, &bundle.fov_ratio, fov);
+    let dist_r = interp_f32(&bundle.distortion_ctrl_list, &bundle.distortion_ctrl_ratio, eyez);
+    let be_mul = if has_explicit_iso {
+        1.0
+    } else {
+        bundle.be_ratio
+    };
+    let sn_mul = if meta.idp_exp {
+        interp_f32(&bundle.iso_list, &bundle.sn_ratio, iso_f)
+    } else {
+        1.0
+    };
+    let lw_scale = fov_r * dist_r * be_mul * sn_mul;
+    for v in &mut luma_weight {
+        *v *= lw_scale;
+    }
+
+    let enhance_ratio = interp_scalar_2d_pair(
+        &bundle.iso_list,
+        bundle.drcgain_list,
+        [&entries[0].enhance_ratio, &entries[1].enhance_ratio],
+        iso_f,
+        drc,
+    );
+    let refine_ratio = interp_scalar_2d_pair(
+        &bundle.iso_list,
+        bundle.drcgain_list,
+        [&entries[0].refine_ratio, &entries[1].refine_ratio],
+        iso_f,
+        drc,
+    );
+    let enhance_ff_ratio = interp_scalar_2d_pair(
+        &bundle.iso_list,
+        bundle.drcgain_list,
+        [&entries[0].enhance_ff_ratio, &entries[1].enhance_ff_ratio],
+        iso_f,
+        drc,
+    );
+    let refine_ff_base = interp_scalar_2d_pair(
+        &bundle.iso_list,
+        bundle.drcgain_list,
+        [&entries[0].refine_ff_ratio, &entries[1].refine_ff_ratio],
+        iso_f,
+        drc,
+    );
+    let refine_ff_ratio = if meta.idp_exp {
+        refine_ff_base * bundle.sn_ff_ratio
+    } else {
+        refine_ff_base
+    };
+    let hf_ratio = interp_scalar_2d_pair(
+        &bundle.iso_list,
+        bundle.drcgain_list,
+        [&entries[0].hf_ratio, &entries[1].hf_ratio],
+        iso_f,
+        drc,
+    );
+
+    AiFrameParams {
+        luma_weight,
+        enhance_ratio,
+        refine_ratio,
+        enhance_ff_ratio,
+        refine_ff_ratio,
+        hf_ratio,
+        clip0_ratio: interp_f32(&bundle.iso_list, &bundle.clip0_ratio, iso_f),
+        clip1_ratio: interp_f32(&bundle.iso_list, &bundle.clip1_ratio, iso_f),
+        flow_sq_a: interp_f32(&bundle.iso_list, &bundle.flow_sq_a_list, iso_f),
+        flow_sq_b: interp_f32(&bundle.iso_list, &bundle.flow_sq_b_list, iso_f),
+        flow_gate: bundle.flow_gate,
+        flow_th: bundle.flow_th,
+        flow_frac_ratio: bundle.flow_frac_ratio,
+        flow_shrink: bundle.flow_shrink,
+        align_ratio: bundle.align_ratio.max(1),
+        diff_fusion_enable: bundle.diff_fusion_enable,
+    }
+}
+
+fn camera_type_key_for_device_version(device_version: &str) -> &'static str {
+    match device_version {
+        "10.1.0" => "1",
+        "00.1.0" => "3",
+        "16.0.0" => "4",
+        _ => "2",
+    }
+}
+
+fn parse_ai_drc_entry(e: &JsonVal) -> Option<AiDrcEntry> {
+    Some(AiDrcEntry {
+        luma_weight: e.get("luma_weight")?.as_f32_mat7x9()?,
+        enhance_ratio: e.get("enhance_ratio")?.as_f32_arr()?,
+        refine_ratio: e.get("refine_ratio")?.as_f32_arr()?,
+        enhance_ff_ratio: e.get("enhance_ff_ratio")?.as_f32_arr()?,
+        refine_ff_ratio: e.get("refine_ff_ratio")?.as_f32_arr()?,
+        hf_ratio: e
+            .get("hf_ratio")
+            .and_then(JsonVal::as_f32_arr)
+            .unwrap_or([1.0_f32; 7]),
+    })
+}
+
+/// 从外部 `FT_DeNoise` 目录（读取 `nnres/para.bin` 或 `nnres/para_lightnr.bin`）加载 [`AiPresetBundle`]。
+#[must_use]
+pub fn load_external_ai_preset(
+    ft_denoise_root: &Path,
+    level: DenoiseLevel,
+    device_version: &str,
+) -> Option<AiPresetBundle> {
+    let filename = match level {
+        DenoiseLevel::Basic => "para.bin",
+        DenoiseLevel::Light => "para_lightnr.bin",
+        DenoiseLevel::Off => return None,
+    };
+    let root_v = read_json_bin(&ft_denoise_root.join("nnres").join(filename))?;
+    let nr_mode = root_v.get("nr_mode").and_then(JsonVal::as_i32).unwrap_or(1);
+    let flow_gate = root_v
+        .get("flow_gate")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(true);
+    let flow_th = root_v
+        .get("flow_th")
+        .and_then(JsonVal::as_f32_arr)
+        .unwrap_or([0.25, 1.0]);
+    let flow_frac_ratio = root_v
+        .get("flow_frac_ratio")
+        .and_then(JsonVal::as_f32_arr)
+        .unwrap_or([0.6, 0.3]);
+    let flow_shrink = root_v
+        .get("flow_shrink")
+        .and_then(JsonVal::as_f32)
+        .unwrap_or(1.0);
+
+    let cam_obj = root_v.get("camera_type")?;
+    let cam_key = camera_type_key_for_device_version(device_version);
+    let cam_v = cam_obj.get(cam_key).or_else(|| cam_obj.get("2")).or_else(|| cam_obj.get("1"))?;
+
+    let JsonVal::Arr(weak_arr) = cam_v.get("drcgain_weak")? else {
+        return None;
+    };
+    let JsonVal::Arr(strong_arr) = cam_v.get("drcgain_strong")? else {
+        return None;
+    };
+    if weak_arr.len() < 2 || strong_arr.len() < 2 {
+        return None;
+    }
+
+    Some(AiPresetBundle {
+        nr_mode,
+        flow_gate,
+        flow_th,
+        flow_frac_ratio,
+        flow_shrink,
+        weak_list: cam_v.get("weak_list")?.as_str_vec()?,
+        strong_list: cam_v.get("strong_list")?.as_str_vec()?,
+        drcgain_list: cam_v.get("drcgain_list")?.as_f32_arr()?,
+        iso_list: cam_v.get("iso_list")?.as_f32_arr()?,
+        fov_list: cam_v.get("fov_list")?.as_f32_arr()?,
+        distortion_ctrl_list: cam_v.get("distortion_ctrl_list")?.as_f32_arr()?,
+        be_ratio: cam_v.get("be_ratio").and_then(JsonVal::as_f32).unwrap_or(1.0),
+        sn_ratio: cam_v
+            .get("sn_ratio")
+            .and_then(JsonVal::as_f32_arr)
+            .unwrap_or([1.0; 7]),
+        flow_sq_a_list: cam_v
+            .get("flow_sq_a_list")
+            .and_then(JsonVal::as_f32_arr)
+            .unwrap_or([1.0; 7]),
+        flow_sq_b_list: cam_v
+            .get("flow_sq_b_list")
+            .and_then(JsonVal::as_f32_arr)
+            .unwrap_or([1.0; 7]),
+        sn_ff_ratio: cam_v
+            .get("sn_ff_ratio")
+            .and_then(JsonVal::as_f32)
+            .unwrap_or(1.0),
+        align_ratio: cam_v
+            .get("align_ratio")
+            .or_else(|| cam_v.get("align_ratio_odd"))
+            .and_then(JsonVal::as_i32)
+            .unwrap_or(4)
+            .max(1) as u32,
+        diff_fusion_enable: cam_v
+            .get("diff_fusion_enable")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(true),
+        fov_ratio: cam_v.get("fov_ratio")?.as_f32_arr()?,
+        distortion_ctrl_ratio: cam_v.get("distortion_ctrl_ratio")?.as_f32_arr()?,
+        clip0_ratio: cam_v
+            .get("clip0_ratio")
+            .and_then(JsonVal::as_f32_arr)
+            .unwrap_or([0.0; 7]),
+        clip1_ratio: cam_v
+            .get("clip1_ratio")
+            .and_then(JsonVal::as_f32_arr)
+            .unwrap_or([1.0; 7]),
+        drcgain_weak: [parse_ai_drc_entry(&weak_arr[0])?, parse_ai_drc_entry(&weak_arr[1])?],
+        drcgain_strong: [
+            parse_ai_drc_entry(&strong_arr[0])?,
+            parse_ai_drc_entry(&strong_arr[1])?,
+        ],
+    })
+}
+
+/// 解算单帧 AI 神经网络降噪超参数（优先尝试外部 `FT_DeNoise/nnres/*.bin`，否则回退内嵌表）。
+#[must_use]
+pub fn resolve_ai_params(
+    level: DenoiseLevel,
+    meta: &DenoiseMetaInput,
+    source_width: u32,
+    has_explicit_iso: bool,
+    is_first_frame: bool,
+    smooth_state: Option<&mut AiTemporalMetaState>,
+    external_ft_denoise_dir: Option<&Path>,
+) -> AiFrameParams {
+    let dev = device_version_for_schema(meta.product_schema);
+    if let Some(dir) = external_ft_denoise_dir
+        && let Some(bundle) = load_external_ai_preset(dir, level, dev)
+    {
+        return resolve_ai_params_from_bundle(
+            &bundle,
+            meta,
+            source_width,
+            has_explicit_iso,
+            is_first_frame,
+            smooth_state,
+        );
+    }
+    let embedded = match level {
+        DenoiseLevel::Light => embedded_ai_light_preset(),
+        DenoiseLevel::Basic | DenoiseLevel::Off => embedded_ai_basic_preset(),
+    };
+    resolve_ai_params_from_bundle(
+        &embedded,
+        meta,
+        source_width,
+        has_explicit_iso,
+        is_first_frame,
+        smooth_state,
+    )
+}
+
+/// `FT_DeNoise/nnres/*.mlmodelc` 单个 `.eng.enc` 模型资源文件的路径与 `v1.2.30` SHA-256 指纹。
+pub type AiModelResourceEntry = (&'static str, &'static str);
+
+/// `FT_DeNoise/nnres/model_a.mlmodelc` 的加密资源清单与 SHA-256。
+pub const AI_MODEL_A_RESOURCES: [AiModelResourceEntry; 5] = [
+    (
+        "coremldata.bin",
+        "1ce1441f128442dd2ef607d27f61f10bb1c48138427f057a970c5eb49ac580cd",
+    ),
+    (
+        "metadata.json",
+        "a92b2f08bc97fbbcd56f205808edba5b2ece32c360970050a8fe43f5c08b7dc3",
+    ),
+    (
+        "model.mil",
+        "847f3869e7a495a6ca7fbac532363f8a107d2a78edea803a7f62def4e987f093",
+    ),
+    (
+        "analytics/coremldata.bin",
+        "f50613908f1da4fa8c80fce88db79ff091dbe0717e3709f27b3114f9f61cce79",
+    ),
+    (
+        "weights/weight.bin",
+        "c71d0267a290cd679d0710a347e32ccb262843fede828fa1e863c41c34487049",
+    ),
+];
+
+/// `FT_DeNoise/nnres/model_a_light.mlmodelc` 的加密资源清单与 SHA-256。
+pub const AI_MODEL_A_LIGHT_RESOURCES: [AiModelResourceEntry; 5] = [
+    (
+        "coremldata.bin",
+        "a4f9a30bc7c5924358e01fda9b986d9961128e0af74512752fd22b69160ea72c",
+    ),
+    (
+        "metadata.json",
+        "52c93f1e34b12cc90ed350bc68441d5285fb5ed59172315b55ed8037a5b64fc1",
+    ),
+    (
+        "model.mil",
+        "b8abbbd51cc76cfd11badb873d41ac67cf7e7bb15f5fd7f4696e8f4bba71f697",
+    ),
+    (
+        "analytics/coremldata.bin",
+        "9340a2c2975bd575f067d3a6805d4358b3ff7fa34ab9b2ace06d738fe9174271",
+    ),
+    (
+        "weights/weight.bin",
+        "2c061069b0f55fdf4bfb0cc903722c16772835f9532a84bfd06f750c53c30c92",
+    ),
+];
+
+/// `FT_DeNoise/nnres/model_b.mlmodelc` 的加密资源清单与 SHA-256。
+pub const AI_MODEL_B_RESOURCES: [AiModelResourceEntry; 5] = [
+    (
+        "coremldata.bin",
+        "d0240025d270ac34a4ee5873ee830b1a413779b1eacc5ce83ad03451f1233980",
+    ),
+    (
+        "metadata.json",
+        "51832ffdf544adc6c7680f4eaa5660b07dbd687529b45b5de17c1c1b04d171a0",
+    ),
+    (
+        "model.mil",
+        "e395513ca1b7ab18fd6bef50291db0836de7d57bdbab4714e8631319dbbc2db1",
+    ),
+    (
+        "analytics/coremldata.bin",
+        "396543353b85a877a771ed3a4a8d3d5cbf7b324c5142938d49cf5105ccbd6c93",
+    ),
+    (
+        "weights/weight.bin",
+        "dca65cd7cc2e5c1c5e05b552e148e2e1012a056265873c8ce40fdd27b63857b2",
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1997,5 +2571,90 @@ mod tests {
         ];
         let rk = aes128_expand_key(&key);
         assert_eq!(aes128_decrypt_block(&ct, &rk), expected_pt);
+    }
+
+    #[test]
+    fn ai_chip_policy_and_superparameters_match_dji_studio() {
+        assert!(is_apple_silicon_nn_denoise_supported("Apple M1 Max", 14));
+        assert!(is_apple_silicon_nn_denoise_supported("Apple M4", 15));
+        assert!(!is_apple_silicon_nn_denoise_supported("Apple M3", 12));
+        assert!(!is_apple_silicon_nn_denoise_supported("Intel(R) Core(TM) i9", 15));
+
+        assert_eq!(
+            select_ai_compute_units_for_chip("Apple M1 Pro"),
+            AiComputeUnitsHint::All
+        );
+        assert_eq!(
+            select_ai_compute_units_for_chip("Apple M3"),
+            AiComputeUnitsHint::CpuAndNeuralEngine
+        );
+        assert_eq!(
+            select_ai_compute_units_for_chip("Apple M4 Max"),
+            AiComputeUnitsHint::All
+        );
+        assert_eq!(
+            select_ai_compute_units_for_chip("Apple M5 Pro"),
+            AiComputeUnitsHint::CpuAndNeuralEngine
+        );
+
+        let mut smooth = AiTemporalMetaState::new();
+        let meta_8k30 = DenoiseMetaInput {
+            product_schema: "oq101",
+            fps: 29.97,
+            res_width: 3840,
+            iso: 800.0,
+            adrc_gain: 1.0,
+            fov_deg: 60.0,
+            eyez: 1.0,
+            idp_exp: true,
+        };
+        let p0 = resolve_ai_params(
+            DenoiseLevel::Basic,
+            &meta_8k30,
+            7680,
+            true,
+            true,
+            Some(&mut smooth),
+            None,
+        );
+        assert!((p0.luma_weight[0] - 1.1 * 1.5).abs() < 1.0e-5);
+        assert!((p0.refine_ratio - 0.2).abs() < 1.0e-5);
+        assert!((p0.refine_ff_ratio - 0.5).abs() < 1.0e-5);
+        assert!((p0.enhance_ratio - 1.0).abs() < 1.0e-5);
+
+        // Next frame jumps to ISO 1600 -> smoothed ISO is (800 + 1600) / 2 = 1200.
+        let meta_f1 = DenoiseMetaInput {
+            iso: 1600.0,
+            ..meta_8k30
+        };
+        let p1 = resolve_ai_params(
+            DenoiseLevel::Basic,
+            &meta_f1,
+            7680,
+            true,
+            false,
+            Some(&mut smooth),
+            None,
+        );
+        assert!(p1.refine_ratio > 0.2 && p1.refine_ratio < 0.3);
+
+        // Strong mode ("8k60") at high ISO boosts enhance_ratio > 1.0.
+        let meta_8k60 = DenoiseMetaInput {
+            fps: 59.94,
+            iso: 9000.0,
+            ..meta_8k30
+        };
+        let ps = resolve_ai_params(DenoiseLevel::Basic, &meta_8k60, 7680, true, true, None, None);
+        assert!((ps.enhance_ratio - 1.5).abs() < 1.0e-5);
+
+        let app_ft = Path::new("/Applications/DJI Studio.app/Contents/Resources/filter/FT_DeNoise");
+        if app_ft.is_dir() {
+            let ext_b = load_external_ai_preset(app_ft, DenoiseLevel::Basic, "10.1.0")
+                .expect("para.bin must decrypt and parse");
+            let ext_l = load_external_ai_preset(app_ft, DenoiseLevel::Light, "10.1.0")
+                .expect("para_lightnr.bin must decrypt and parse");
+            assert_eq!(ext_b, embedded_ai_basic_preset());
+            assert_eq!(ext_l, embedded_ai_light_preset());
+        }
     }
 }

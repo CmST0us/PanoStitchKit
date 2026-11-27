@@ -4095,3 +4095,249 @@ pub const fn embedded_basic_preset(device_version: &str, fps_bucket: i32) -> &'s
         &BASIC_10_1_0_30FPS
     }
 }
+
+/// Per-ADRC-gain AI neural denoise parameter entry (`drcgain_weak[i]` / `drcgain_strong[i]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AiDrcEntry {
+    /// Luma-dependent `alpha1` temporal fusion weight LUT (`[iso][9]`).
+    pub luma_weight: [[f32; 9]; 7],
+    /// Laplacian high-frequency enhancement ratio for `frame >= 1` (`[iso]`).
+    pub enhance_ratio: [f32; 7],
+    /// `model_b` `alpha2` refine ratio for `frame >= 1` (`[iso]`).
+    pub refine_ratio: [f32; 7],
+    /// Laplacian high-frequency enhancement ratio for `frame == 0` (`[iso]`).
+    pub enhance_ff_ratio: [f32; 7],
+    /// `model_b` `alpha2` refine ratio for `frame == 0` (`[iso]`).
+    pub refine_ff_ratio: [f32; 7],
+    /// High-frequency Laplacian temporal blend multiplier (`[iso]`).
+    pub hf_ratio: [f32; 7],
+}
+
+/// Complete AI neural video denoise parameter bundle (`FT_DeNoise/nnres/{para,para_lightnr}.bin`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AiPresetBundle {
+    /// Neural denoise mode (`1` = Basic, `2` = Light).
+    pub nr_mode: i32,
+    /// Global optical-flow motion gating enable (`flow_gate != 0`).
+    pub flow_gate: bool,
+    /// Squared flow magnitude thresholds `[th_low, th_high]` (`flow_th`).
+    pub flow_th: [f32; 2],
+    /// Pixel fraction thresholds `[frac_low, frac_high]` (`flow_frac_ratio`).
+    pub flow_frac_ratio: [f32; 2],
+    /// Flow outlier stabilization threshold (`flow_shrink`).
+    pub flow_shrink: f32,
+    /// Source clip mode tags selecting `drcgain_weak` (e.g. `"8k30"`, `"6k30"`, `"4k120"`).
+    pub weak_list: Vec<String>,
+    /// Source clip mode tags selecting `drcgain_strong` (e.g. `"8k48"`, `"8k50"`, `"8k60"`).
+    pub strong_list: Vec<String>,
+    /// 2-point ADRC gain axis (`[1.0, 4.0]`).
+    pub drcgain_list: [f32; 2],
+    /// 7-point ISO axis.
+    pub iso_list: [f32; 7],
+    /// 7-point FOV axis (`[15, 30, 45, 60, 100, 120, 150]`).
+    pub fov_list: [f32; 7],
+    /// 7-point distortion-control (`eyez`) axis (`[0, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0]`).
+    pub distortion_ctrl_list: [f32; 7],
+    /// Blind-estimation luma-weight multiplier (`be_ratio`).
+    pub be_ratio: f32,
+    /// Per-ISO `alpha1` multiplier (`sn_ratio`, applied when `idp_exp == true`).
+    pub sn_ratio: [f32; 7],
+    /// Flow quadratic stabilization lower threshold per ISO (`flow_sq_a_list`).
+    pub flow_sq_a_list: [f32; 7],
+    /// Flow quadratic stabilization upper threshold per ISO (`flow_sq_b_list`).
+    pub flow_sq_b_list: [f32; 7],
+    /// First-frame `model_b` `alpha2` multiplier (`sn_ff_ratio`, applied when `idp_exp == true`).
+    pub sn_ff_ratio: f32,
+    /// Optical-flow alignment downsample divisor (`align_ratio = 4`).
+    pub align_ratio: u32,
+    /// Differential Laplacian fusion flag (`diff_fusion_enable`).
+    pub diff_fusion_enable: bool,
+    /// FOV scaling curve (`fov_ratio`).
+    pub fov_ratio: [f32; 7],
+    /// Distortion-control scaling curve (`distortion_ctrl_ratio`).
+    pub distortion_ctrl_ratio: [f32; 7],
+    /// Lower clamp on `model_a` `gamma` output (`clip0_ratio`).
+    pub clip0_ratio: [f32; 7],
+    /// Upper clamp on `model_a` `gamma` output (`clip1_ratio`).
+    pub clip1_ratio: [f32; 7],
+    /// Per-ADRC-gain weak entries (`[drcgain = 1, 4]`).
+    pub drcgain_weak: [AiDrcEntry; 2],
+    /// Per-ADRC-gain strong entries (`[drcgain = 1, 4]`).
+    pub drcgain_strong: [AiDrcEntry; 2],
+}
+
+/// Embedded AI Basic preset (`FT_DeNoise/nnres/para.bin`, `nr_mode = 1`).
+#[must_use]
+pub fn embedded_ai_basic_preset() -> AiPresetBundle {
+    let strong_entry = AiDrcEntry {
+        luma_weight: [
+            [1.0_f32; 9],
+            [1.0_f32; 9],
+            [1.0_f32; 9],
+            [1.0_f32; 9],
+            [1.0_f32; 9],
+            [1.1_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+            [1.1_f32, 1.2_f32, 1.2_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+        ],
+        enhance_ratio: [1.0_f32, 1.0_f32, 1.0_f32, 1.2_f32, 1.5_f32, 1.6_f32, 1.2_f32],
+        refine_ratio: [0.1_f32, 0.2_f32, 0.3_f32, 0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32],
+        enhance_ff_ratio: [1.0_f32; 7],
+        refine_ff_ratio: [0.5_f32, 0.5_f32, 0.6_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+        hf_ratio: [1.0_f32; 7],
+    };
+    AiPresetBundle {
+        nr_mode: 1,
+        flow_gate: true,
+        flow_th: [0.25_f32, 1.0_f32],
+        flow_frac_ratio: [0.6_f32, 0.3_f32],
+        flow_shrink: 1.0_f32,
+        weak_list: ["8k24", "8k25", "8k30", "6k24", "6k25", "6k30", "4k100", "4k120"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        strong_list: ["8k48", "8k50", "8k60"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        drcgain_list: [1.0_f32, 4.0_f32],
+        iso_list: [
+            100.0_f32, 800.0_f32, 3000.0_f32, 6000.0_f32, 9000.0_f32, 12800.0_f32, 25600.0_f32,
+        ],
+        fov_list: [15.0_f32, 30.0_f32, 45.0_f32, 60.0_f32, 100.0_f32, 120.0_f32, 150.0_f32],
+        distortion_ctrl_list: [0.0_f32, 0.1_f32, 0.2_f32, 0.4_f32, 0.6_f32, 0.8_f32, 1.0_f32],
+        be_ratio: 1.0_f32,
+        sn_ratio: [1.5_f32; 7],
+        flow_sq_a_list: [1.0_f32; 7],
+        flow_sq_b_list: [1.0_f32; 7],
+        sn_ff_ratio: 1.0_f32,
+        align_ratio: 4,
+        diff_fusion_enable: true,
+        fov_ratio: [1.0_f32; 7],
+        distortion_ctrl_ratio: [1.0_f32; 7],
+        clip0_ratio: [0.1_f32, 0.1_f32, 0.1_f32, 0.15_f32, 0.20_f32, 0.25_f32, 0.30_f32],
+        clip1_ratio: [1.0_f32; 7],
+        drcgain_weak: [
+            AiDrcEntry {
+                luma_weight: [
+                    [1.2_f32, 1.2_f32, 1.2_f32, 1.3_f32, 1.3_f32, 1.3_f32, 1.3_f32, 1.3_f32, 1.3_f32],
+                    [1.1_f32, 1.2_f32, 1.2_f32, 1.3_f32, 1.3_f32, 1.3_f32, 1.3_f32, 1.3_f32, 1.3_f32],
+                    [1.1_f32, 1.1_f32, 1.1_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.1_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                ],
+                enhance_ratio: [1.0_f32; 7],
+                refine_ratio: [0.1_f32, 0.2_f32, 0.3_f32, 0.6_f32, 0.7_f32, 0.7_f32, 0.5_f32],
+                enhance_ff_ratio: [1.0_f32; 7],
+                refine_ff_ratio: [0.5_f32, 0.5_f32, 0.6_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                hf_ratio: [1.0_f32; 7],
+            },
+            AiDrcEntry {
+                luma_weight: [
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.1_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                ],
+                enhance_ratio: [1.0_f32; 7],
+                refine_ratio: [0.1_f32, 0.2_f32, 0.3_f32, 0.6_f32, 0.7_f32, 0.7_f32, 0.5_f32],
+                enhance_ff_ratio: [1.0_f32; 7],
+                refine_ff_ratio: [0.5_f32, 0.5_f32, 0.6_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                hf_ratio: [1.0_f32; 7],
+            },
+        ],
+        drcgain_strong: [strong_entry, strong_entry],
+    }
+}
+
+/// Embedded AI Light preset (`FT_DeNoise/nnres/para_lightnr.bin`, `nr_mode = 2`).
+#[must_use]
+pub fn embedded_ai_light_preset() -> AiPresetBundle {
+    let weak_entry = AiDrcEntry {
+        luma_weight: [
+            [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32],
+            [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32],
+            [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32],
+            [1.0_f32; 9],
+            [1.0_f32; 9],
+            [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+            [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+        ],
+        enhance_ratio: [1.0_f32; 7],
+        refine_ratio: [1.0_f32; 7],
+        enhance_ff_ratio: [1.0_f32; 7],
+        refine_ff_ratio: [0.5_f32, 0.5_f32, 0.6_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+        hf_ratio: [1.0_f32; 7],
+    };
+    AiPresetBundle {
+        nr_mode: 2,
+        flow_gate: true,
+        flow_th: [0.25_f32, 3.0_f32],
+        flow_frac_ratio: [0.6_f32, 0.3_f32],
+        flow_shrink: 1.0_f32,
+        weak_list: ["8k24", "8k25", "8k30", "6k24", "6k25", "6k30", "4k100", "4k120"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        strong_list: ["8k48", "8k50", "8k60"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        drcgain_list: [1.0_f32, 4.0_f32],
+        iso_list: [
+            100.0_f32, 800.0_f32, 3000.0_f32, 6000.0_f32, 9000.0_f32, 12000.0_f32, 25600.0_f32,
+        ],
+        fov_list: [15.0_f32, 30.0_f32, 45.0_f32, 60.0_f32, 100.0_f32, 120.0_f32, 150.0_f32],
+        distortion_ctrl_list: [0.0_f32, 0.1_f32, 0.2_f32, 0.4_f32, 0.6_f32, 0.8_f32, 1.0_f32],
+        be_ratio: 1.0_f32,
+        sn_ratio: [1.2_f32; 7],
+        flow_sq_a_list: [1.0_f32; 7],
+        flow_sq_b_list: [1.0_f32; 7],
+        sn_ff_ratio: 1.0_f32,
+        align_ratio: 4,
+        diff_fusion_enable: true,
+        fov_ratio: [1.0_f32; 7],
+        distortion_ctrl_ratio: [1.0_f32; 7],
+        clip0_ratio: [0.15_f32, 0.1_f32, 0.1_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32],
+        clip1_ratio: [1.0_f32; 7],
+        drcgain_weak: [weak_entry, weak_entry],
+        drcgain_strong: [
+            AiDrcEntry {
+                luma_weight: [
+                    [1.2_f32, 1.2_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.2_f32, 1.2_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.1_f32, 1.1_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.1_f32, 1.1_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                ],
+                enhance_ratio: [1.0_f32; 7],
+                refine_ratio: [1.0_f32; 7],
+                enhance_ff_ratio: [1.0_f32; 7],
+                refine_ff_ratio: [0.5_f32, 0.5_f32, 0.6_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                hf_ratio: [1.0_f32; 7],
+            },
+            AiDrcEntry {
+                luma_weight: [
+                    [1.2_f32, 1.2_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.2_f32, 1.2_f32, 1.1_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.0_f32; 9],
+                    [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                    [1.2_f32, 1.2_f32, 1.2_f32, 1.2_f32, 1.1_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                ],
+                enhance_ratio: [1.0_f32; 7],
+                refine_ratio: [1.0_f32; 7],
+                enhance_ff_ratio: [1.0_f32; 7],
+                refine_ff_ratio: [0.5_f32, 0.5_f32, 0.6_f32, 1.0_f32, 1.0_f32, 1.0_f32, 1.0_f32],
+                hf_ratio: [1.0_f32; 7],
+            },
+        ],
+    }
+}

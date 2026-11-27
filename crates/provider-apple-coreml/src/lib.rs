@@ -231,6 +231,71 @@ impl<'a> CoreMlOutputView<'a> {
         }
         Ok(values)
     }
+
+    /// 按跨度将 `Float16` 输出张量直接拷入调用方提供的密集行主序 `u16` 切片（零 `f16 <-> f32` 转换）。
+    ///
+    /// # Errors
+    ///
+    /// - 声明类型非 `Float16`、视图为空、跨度/形状不合法或 `dst` 长度不匹配时返回 [`ErrorCode::InvalidArgument`]；
+    /// - 跨度范围溢出时返回 [`ErrorCode::OutOfBounds`]；
+    /// - 输出包含非有限半精度值时返回 [`ErrorCode::InvalidFormat`]。
+    pub fn copy_f16_into(&self, dst: &mut [u16]) -> Result<()> {
+        let shape = &self.tensor.shape;
+        if self.tensor.data_type != CoreMlDataType::Float16
+            || self.data.is_null()
+            || shape.is_empty()
+            || self.strides.len() != shape.len()
+        {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::InvalidArgument,
+                "Invalid Float16 tensor view",
+            ));
+        }
+        let mut count = 1_usize;
+        let mut extent = 1_usize;
+        let maximum = usize::MAX / size_of::<u16>();
+        for (&size, &stride) in shape.iter().zip(self.strides) {
+            if stride == 0 || size == 0 {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InvalidArgument,
+                    "Invalid tensor stride/shape",
+                ));
+            }
+            if size > maximum / count || (size - 1) > (maximum - extent) / stride {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::OutOfBounds,
+                    "Tensor extent overflow",
+                ));
+            }
+            count *= size;
+            extent += (size - 1) * stride;
+        }
+        if dst.len() != count {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Float16 output buffer length mismatch for {}: expected {count}, got {}",
+                    self.tensor.name,
+                    dst.len()
+                ),
+            ));
+        }
+        // SAFETY: 已校验 `Float16` 类型、形状与跨度范围不溢出，且 `dst.len() == count`。
+        let finite =
+            unsafe { tensor_read::read_tensor_f16(self.data, shape, self.strides, dst) };
+        if !finite {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::InvalidFormat,
+                format!("Non-finite Float16 model output: {}", self.tensor.name),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// 自定义的输出读取方式。不给时使用 [`CoreMlOutputView::copy`]。
@@ -335,6 +400,20 @@ impl CoreMlModel {
         reader: Option<&CoreMlOutputReader>,
     ) -> Result<Vec<Vec<f32>>> {
         imp::predict(&self.state, inputs, reader)
+    }
+
+    /// 以原生 IEEE 754 `Float16`（`u16` 位型）执行一次零转换同步预测，并将输出直接写入 `outputs`。
+    ///
+    /// 专为全半精度 ANE/GPU 模型（如视频降噪网络）设计：调用方可直接传入 Metal `STORAGE_MODE_SHARED`
+    /// 缓冲的 `&[u16]` / `&mut [u16]` 切片，避免每帧数 MB 的主机侧 `f16 <-> f32` 往返与堆分配。
+    ///
+    /// # Errors
+    ///
+    /// - 输入/输出路数或长度不符、含非有限值时返回 [`ErrorCode::InvalidArgument`]；
+    /// - 张量契约非 `Float16` 或当前平台无可用后端时返回 [`ErrorCode::Unsupported`]；
+    /// - 推理失败或输出含非有限值时返回 [`ErrorCode::InvalidFormat`]。
+    pub fn predict_f16(&self, inputs: &[&[u16]], outputs: &mut [&mut [u16]]) -> Result<()> {
+        imp::predict_f16(&self.state, inputs, outputs)
     }
 
     /// 已成功完成的预测次数。

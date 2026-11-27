@@ -42,6 +42,13 @@ inline int dn_clamp_i(int v, int hi) {
     return clamp(v, 0, max(hi - 1, 0));
 }
 
+inline int dn_mirror_i(int v, int n) {
+    if (n <= 1) return 0;
+    if (v < 0) v = -v;
+    if (v >= n) v = 2 * n - 2 - v;
+    return clamp(v, 0, n - 1);
+}
+
 struct DnScaleParams {
     float scale;
 };
@@ -112,6 +119,7 @@ struct DnBasicNlmParams {
     int patch_half;
     float min_scale_value;
     float sig_noise;
+    float mini_sim;
     float std_lut[4];
     float sigma_lut[4];
     float sig_h[9];
@@ -225,6 +233,58 @@ struct DnLightTemporalYuvParams {
     uint _pad1;
     uint _pad2;                     // +12 = 240 bytes (16-byte aligned)
     DnP010Parameters yuv;           // +160 = 400 bytes
+};
+
+struct AiPackParams {
+    uint ml_w;
+    uint ml_h;
+    uint is_portrait;
+    uint _pad;
+};
+
+struct AiSigmaPackParams {
+    uint ml_w;
+    uint ml_h;
+    uint is_portrait;
+    float luma_weight[9];
+};
+
+struct AiUnpackGammaParams {
+    uint ml_w;
+    uint ml_h;
+    uint is_portrait;
+    float clip0;
+    float clip1;
+};
+
+struct AiFlowStatsParams {
+    float th_low;
+    float th_high;
+    uint ds_w;
+    uint ds_h;
+};
+
+struct AiFlowStabParams {
+    uint flow_gate;
+    uint ds_w;
+    uint ds_h;
+    float frac_low_thr;
+    float frac_high_thr;
+    float flow_sq_a;
+    float flow_sq_b;
+    float flow_shrink;
+};
+
+struct AiCombineParams {
+    float enhance_ratio;
+    float hf_ratio;
+    float flow_scale_x;
+    float flow_scale_y;
+};
+
+struct AiCombineYuvParams {
+    AiCombineParams comb; // 16 bytes
+    DnP010Parameters yuv; // +160 = 176 bytes
 };
 
 inline float dn_dot3(float4 row, float first, float second, float third) {
@@ -824,7 +884,7 @@ kernel void dn_light_fusion_rgb(
     float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
     float2 step_s = 1.0f / float2(float(smallRgb.get_width()), float(smallRgb.get_height()));
 
-    float sigma = ((1.0f - min(g_c, 127.5f / 255.0f) * (256.0f / 127.5f)) * p.p1 + 0.01f) * g_c;
+    float sigma = ((1.0f - min(g_c, 127.0f / 255.0f) * (255.0f / 127.0f)) * p.p1 + 0.01f) * g_c;
     float sigma2 = sigma * sigma;
     float k_exp = -100.0f * p.p2;
 
@@ -958,7 +1018,7 @@ kernel void dn_light_motion_detect(
             uint2 q = uint2(dn_clamp_i(x + dx, w), yy);
             float3 s = srcSmall.read(q).xyz * 255.0f;
             float3 r = remapSmall.read(q).xyz * 255.0f;
-            float3 dt = abs(s - r);
+            float3 dt = abs(center - r);
             float3 ds = abs(s - center);
             sad_t += (dt.x + dt.y + dt.z) * (1.0f / 3.0f);
             sad_s += (ds.x + ds.y + ds.z) * (1.0f / 3.0f);
@@ -1070,8 +1130,8 @@ kernel void dn_light_fusion_2d(
     float w_max = dn_eval_lut9_01(p.w_max_lut, sp.y);
     float w_g = clamp((w_max > w_min) ? (w_min + motion * (w_max - w_min)) : w_min, 0.0f, 1.0f);
 
-    float uv_min = clamp(w_min * p.uv_ratio_min, 0.0f, 1.0f);
-    float uv_max = clamp(w_max * p.uv_ratio_max, 0.0f, 1.0f);
+    float uv_min = w_min * p.uv_ratio_min;
+    float uv_max = w_max * p.uv_ratio_max;
     float w_rb = clamp((uv_max > uv_min) ? (uv_min + motion * (uv_max - uv_min)) : uv_min, 0.0f, 1.0f);
 
     float3 blended = clamp(mix(tp.xyz, sp.xyz, float3(w_rb, w_g, w_rb)), 0.0f, 1.0f);
@@ -1178,7 +1238,7 @@ kernel void dn_light_temporal_fused(
     float b_c = tp.z;
 
     float2 step_s = 1.0f / float2(float(smallRgb.get_width()), float(smallRgb.get_height()));
-    float sigma = ((1.0f - min(g_c, 127.5f / 255.0f) * (256.0f / 127.5f)) * p.p1 + 0.01f) * g_c;
+    float sigma = ((1.0f - min(g_c, 127.0f / 255.0f) * (255.0f / 127.0f)) * p.p1 + 0.01f) * g_c;
     float sigma2 = sigma * sigma;
     float k_exp = -100.0f * p.p2;
 
@@ -1229,8 +1289,8 @@ kernel void dn_light_temporal_fused(
     float w2_max = dn_eval_lut9_01(p.w2d_max_lut, sp_g);
     float w_g = clamp((w2_max > w2_min) ? (w2_min + motion * (w2_max - w2_min)) : w2_min, 0.0f, 1.0f);
 
-    float uv_min = clamp(w2_min * p.uv_ratio_min, 0.0f, 1.0f);
-    float uv_max = clamp(w2_max * p.uv_ratio_max, 0.0f, 1.0f);
+    float uv_min = w2_min * p.uv_ratio_min;
+    float uv_max = w2_max * p.uv_ratio_max;
     float w_rb = clamp((uv_max > uv_min) ? (uv_min + motion * (uv_max - uv_min)) : uv_min, 0.0f, 1.0f);
 
     float3 final_rgb = clamp(mix(tp, float3(sp_r, sp_g, sp_b), float3(w_rb, w_g, w_rb)), 0.0f, 1.0f);
@@ -1252,7 +1312,7 @@ inline float3 dn_light_spatial_px(
     float g_c = rgb.y;
     float b_c = rgb.z;
 
-    float sigma = ((1.0f - min(g_c, 127.5f / 255.0f) * (256.0f / 127.5f)) * p.p1 + 0.01f) * g_c;
+    float sigma = ((1.0f - min(g_c, 127.0f / 255.0f) * (255.0f / 127.0f)) * p.p1 + 0.01f) * g_c;
     float sigma2 = sigma * sigma;
     float k_exp = -100.0f * p.p2;
 
@@ -1378,7 +1438,7 @@ inline float3 dn_light_temporal_px(
     float g_c = tp.y;
     float b_c = tp.z;
 
-    float sigma = ((1.0f - min(g_c, 127.5f / 255.0f) * (256.0f / 127.5f)) * p.p1 + 0.01f) * g_c;
+    float sigma = ((1.0f - min(g_c, 127.0f / 255.0f) * (255.0f / 127.0f)) * p.p1 + 0.01f) * g_c;
     float sigma2 = sigma * sigma;
     float k_exp = -100.0f * p.p2;
 
@@ -1427,8 +1487,8 @@ inline float3 dn_light_temporal_px(
     float w2_max = dn_eval_lut9_01(p.w2d_max_lut, sp_g);
     float w_g = clamp((w2_max > w2_min) ? (w2_min + motion * (w2_max - w2_min)) : w2_min, 0.0f, 1.0f);
 
-    float uv_min = clamp(w2_min * p.uv_ratio_min, 0.0f, 1.0f);
-    float uv_max = clamp(w2_max * p.uv_ratio_max, 0.0f, 1.0f);
+    float uv_min = w2_min * p.uv_ratio_min;
+    float uv_max = w2_max * p.uv_ratio_max;
     float w_rb = clamp((uv_max > uv_min) ? (uv_min + motion * (uv_max - uv_min)) : uv_min, 0.0f, 1.0f);
 
     return clamp(mix(tp, float3(sp_r, sp_g, sp_b), float3(w_rb, w_g, w_rb)), 0.0f, 1.0f);
@@ -1638,8 +1698,10 @@ inline float dn_eval_nlm_sigma_mul(float std_val, constant const float* std_lut,
 
 kernel void dn_basic_nlm_y(
     texture2d<float, access::read> srcY [[texture(0)]],
-    texture2d<float, access::read> stdTex [[texture(1)]],
-    texture2d<float, access::write> dstY [[texture(2)]],
+    texture2d<float, access::read> boxIn [[texture(1)]],
+    texture2d<float, access::read> stdTex [[texture(2)]],
+    texture2d<float, access::sample> edgeHalf [[texture(3)]],
+    texture2d<float, access::write> dstY [[texture(4)]],
     constant DnBasicNlmParams& p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -1649,13 +1711,19 @@ kernel void dn_basic_nlm_y(
     int y = int(gid.y);
     if (x >= w || y >= h) return;
 
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
     float yc = srcY.read(gid).x;
+    float yc255 = yc * 255.0f;
+    float box_c = boxIn.read(gid).x;
     float std_val = stdTex.read(gid).x;
-    float sigma_mul = max(dn_eval_nlm_sigma_mul(std_val, p.std_lut, p.sigma_lut), p.min_scale_value);
-    float h_lut = dn_eval_lut9_01(p.sig_h, yc);
-    float h_eff = max(p.sig_noise * sigma_mul * h_lut, 0.05f);
-    float inv_2h2 = -1.0f / (2.0f * h_eff * h_eff);
-    float noise_floor = 2.0f * p.sig_noise * p.sig_noise;
+    float edge = edgeHalf.sample(kLinearClamp, uv).x;
+
+    float sigma_mul = dn_eval_nlm_sigma_mul(std_val, p.std_lut, p.sigma_lut);
+    float h_lut = dn_eval_lut9_255(p.sig_h, box_c);
+    float s_n = p.sig_noise * (1.5f - edge) * max(min(yc255, 127.5f) * (1.0f / 256.0f), p.min_scale_value);
+    float h_eff = sigma_mul * (edge + 0.5f) * h_lut * max(min(yc255, 255.0f) * (1.0f / 256.0f), p.min_scale_value);
+    float inv_h2 = -1.0f / max(h_eff * h_eff, 1.0e-5f);
+    float noise_floor = 2.0f * s_n * s_n;
 
     int S = clamp(p.search_half, 1, 3);
     int P = clamp(p.patch_half, 1, 2);
@@ -1669,20 +1737,22 @@ kernel void dn_basic_nlm_y(
             if (sx == 0 && sy == 0) continue;
             float dist2 = 0.0f;
             for (int py = -P; py <= P; ++py) {
-                int y0 = dn_clamp_i(y + py, h);
-                int y1 = dn_clamp_i(y + sy + py, h);
+                int y0 = dn_mirror_i(y + py, h);
+                int y1 = dn_mirror_i(y + sy + py, h);
                 for (int px = -P; px <= P; ++px) {
-                    float a = srcY.read(uint2(dn_clamp_i(x + px, w), y0)).x * 255.0f;
-                    float b = srcY.read(uint2(dn_clamp_i(x + sx + px, w), y1)).x * 255.0f;
+                    float a = srcY.read(uint2(dn_mirror_i(x + px, w), y0)).x * 255.0f;
+                    float b = srcY.read(uint2(dn_mirror_i(x + sx + px, w), y1)).x * 255.0f;
                     float d = a - b;
                     dist2 += d * d;
                 }
             }
             dist2 *= inv_patch;
-            float wt = exp(max(dist2 - noise_floor, 0.0f) * inv_2h2);
-            float yq = srcY.read(uint2(dn_clamp_i(x + sx, w), dn_clamp_i(y + sy, h))).x;
-            sum_w += wt;
-            sum_y += wt * yq;
+            float wt = exp(max(dist2 - noise_floor, 0.0f) * inv_h2);
+            if (wt >= sum_w * p.mini_sim) {
+                float yq = srcY.read(uint2(dn_mirror_i(x + sx, w), dn_mirror_i(y + sy, h))).x;
+                sum_w += wt;
+                sum_y += wt * yq;
+            }
         }
     }
     dstY.write(float4(clamp(sum_y / sum_w, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
@@ -1760,7 +1830,7 @@ kernel void dn_basic_scale_fusion(
     float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
     float2 step_y = 1.0f / float2(float(coarseY.get_width()), float(coarseY.get_height()));
 
-    float sigma = ((1.0f - min(yc, 127.5f / 255.0f) * (256.0f / 127.5f)) * p.p1 + 0.01f) * yc;
+    float sigma = ((1.0f - min(yc, 127.0f / 255.0f) * (255.0f / 127.0f)) * p.p1 + 0.01f) * yc;
     float sigma2 = sigma * sigma;
     float k_exp = -100.0f * p.p2;
 
@@ -1977,7 +2047,7 @@ kernel void dn_basic_motion_kalman_gain(
             float2 q = clamp(uv + float2(float(dx), float(dy)) * step, 0.0f, 1.0f);
             float sy = srcY.sample(kLinearClamp, q).x * 255.0f;
             float py = xPredY.sample(kLinearClamp, q).x;
-            sad_t += abs(sy - py);
+            sad_t += abs(center255 - py);
             sad_s += abs(sy - center255);
             box255 += sy;
         }
@@ -2143,11 +2213,12 @@ kernel void dn_basic_sfus_kblend(
     texture2d<float, access::read> xHatInY [[texture(2)]],
     texture2d<float, access::read> xHatInUV [[texture(3)]],
     texture2d<float, access::sample> edgeTex [[texture(4)]],
-    texture2d<float, access::sample> motionMaskY [[texture(5)]],
-    texture2d<float, access::write> dstY [[texture(6)]],
-    texture2d<float, access::write> dstUV [[texture(7)]],
-    texture2d<float, access::write> xHatOutY [[texture(8)]],
-    texture2d<float, access::write> xHatOutUV [[texture(9)]],
+    texture2d<float, access::sample> kGainY [[texture(5)]],
+    texture2d<float, access::read> kGainUV [[texture(6)]],
+    texture2d<float, access::write> dstY [[texture(7)]],
+    texture2d<float, access::write> dstUV [[texture(8)]],
+    texture2d<float, access::write> xHatOutY [[texture(9)]],
+    texture2d<float, access::write> xHatOutUV [[texture(10)]],
     constant DnBasicSfusKblendParams& p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -2159,7 +2230,7 @@ kernel void dn_basic_sfus_kblend(
     float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
     float2 step_y = 1.0f / float2(float(coarseY.get_width()), float(coarseY.get_height()));
 
-    float sigma = ((1.0f - min(yc, 127.5f / 255.0f) * (256.0f / 127.5f)) * p.p1 + 0.01f) * yc;
+    float sigma = ((1.0f - min(yc, 127.0f / 255.0f) * (255.0f / 127.0f)) * p.p1 + 0.01f) * yc;
     float sigma2 = sigma * sigma;
     float k_exp = -100.0f * p.p2;
 
@@ -2195,10 +2266,11 @@ kernel void dn_basic_sfus_kblend(
     float edge = edgeTex.sample(kLinearClamp, uv).x;
     float sy = clamp(mix(yc, mix(den_y, yc, clamp(edge * p.edge_prot, 0.0f, 1.0f)), cof_y), 0.0f, 1.0f);
 
-    float m = motionMaskY.sample(kLinearClamp, uv).x;
+    float ky = kGainY.sample(kLinearClamp, uv).x;
+    float kmap_y = 1.0f / (1.0f + exp(5.0f - 10.0f * ky));
     float w2_min = dn_eval_lut9_01(p.w2d_min, sy);
     float w2_max = dn_eval_lut9_01(p.w2d_max, sy);
-    float wy = clamp((w2_max > w2_min) ? (w2_min + m * (w2_max - w2_min)) : w2_min, 0.0f, 1.0f);
+    float wy = clamp((w2_max > w2_min) ? (w2_min + kmap_y * (w2_max - w2_min)) : w2_min, 0.0f, 1.0f);
 
     float out_y = clamp(mix(yc, sy, wy), 0.0f, 1.0f);
     dstY.write(float4(out_y, 0.0f, 0.0f, 1.0f), gid);
@@ -2223,9 +2295,15 @@ kernel void dn_basic_sfus_kblend(
             float edge_uv = clamp(edge * p.edge_prot_uv, 0.0f, 1.0f);
             float2 spa_uv = clamp(mix(uvc, mix(den_uv, uvc, edge_uv), p.scale_weight_uv), float2(0.0f), float2(1.0f));
 
-            float uv_min = clamp(w2_min * p.uv_ratio_min, 0.0f, 1.0f);
-            float uv_max = clamp(w2_max * p.uv_ratio_max, 0.0f, 1.0f);
-            float wuv = clamp((uv_max > uv_min) ? (uv_min + m * (uv_max - uv_min)) : uv_min, 0.0f, 1.0f);
+            float2 kuv = kGainUV.read(cp).xy;
+            float2 kmap_uv = 1.0f / (1.0f + exp(5.0f - 10.0f * kuv));
+            float uv_min = w2_min * p.uv_ratio_min;
+            float uv_max = w2_max * p.uv_ratio_max;
+            float2 wuv = clamp(
+                (uv_max > uv_min) ? (float2(uv_min) + kmap_uv * float2(uv_max - uv_min)) : float2(uv_min),
+                float2(0.0f),
+                float2(1.0f)
+            );
             float2 out_uv = clamp(mix(uvc, spa_uv, wuv), float2(0.0f), float2(1.0f));
             dstUV.write(float4(out_uv.x, out_uv.y, 0.0f, 1.0f), cp);
             float2 xnuv = out_uv * 255.0f;
@@ -2267,8 +2345,8 @@ kernel void dn_basic_kalman_blend(
     if ((gid.x & 1u) == 0u && (gid.y & 1u) == 0u) {
         uint2 cp = gid >> 1u;
         if (cp.x < dstUV.get_width() && cp.y < dstUV.get_height()) {
-            float uv_min = clamp(w2_min * p.uv_ratio_min, 0.0f, 1.0f);
-            float uv_max = clamp(w2_max * p.uv_ratio_max, 0.0f, 1.0f);
+            float uv_min = w2_min * p.uv_ratio_min;
+            float uv_max = w2_max * p.uv_ratio_max;
             float wuv = clamp((uv_max > uv_min) ? (uv_min + m * (uv_max - uv_min)) : uv_min, 0.0f, 1.0f);
             float2 tuv = xHatInUV.read(cp).xy * (1.0f / 255.0f);
             float2 suv = spaOutUV.read(cp).xy;
@@ -2278,4 +2356,500 @@ kernel void dn_basic_kalman_blend(
             xHatOutUV.write(float4(xnuv.x, xnuv.y, 0.0f, 1.0f), cp);
         }
     }
+}
+
+// ============================================================================
+// Direct RGBA16Float -> P010/NV12 Passthrough Quad & AI NN Post-Process Kernels
+// ============================================================================
+
+kernel void dn_rgba_to_yuv_quad(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> yPlane [[texture(1)]],
+    texture2d<float, access::write> cbcrPlane [[texture(2)]],
+    constant DnP010Parameters& yuv [[buffer(0)]],
+    uint2 qid [[thread_position_in_grid]]
+) {
+    uint qw = cbcrPlane.get_width();
+    uint qh = cbcrPlane.get_height();
+    if (qid.x >= qw || qid.y >= qh) return;
+    uint2 p00 = qid * 2u;
+    float3 rgb00 = src.read(p00).xyz;
+    float3 rgb01 = src.read(p00 + uint2(1u, 0u)).xyz;
+    float3 rgb10 = src.read(p00 + uint2(0u, 1u)).xyz;
+    float3 rgb11 = src.read(p00 + uint2(1u, 1u)).xyz;
+    dn_write_yuv_quad(rgb00, rgb01, rgb10, rgb11, qid, yPlane, cbcrPlane, yuv);
+}
+
+kernel void ai_extract_bt601_u8(
+    texture2d<float, access::sample> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dst.get_width();
+    uint h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float3 rgb = clamp(src.sample(kLinearClamp, uv).xyz, 0.0f, 1.0f);
+    float y = clamp(0.299f * rgb.x + 0.587f * rgb.y + 0.114f * rgb.z, 0.0f, 1.0f);
+    dst.write(float4(y, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void ai_laplacian_residual(
+    texture2d<float, access::read> fullTex [[texture(0)]],
+    texture2d<float, access::sample> lowTex [[texture(1)]],
+    texture2d<float, access::write> lapOut [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = lapOut.get_width();
+    uint h = lapOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float3 hi = fullTex.read(gid).xyz;
+    float3 lo = lowTex.sample(kLinearClamp, uv).xyz;
+    float3 lap = (hi - lo + 1.0f) * 0.5f;
+    lapOut.write(float4(lap, 1.0f), gid);
+}
+
+kernel void ai_flow_clear_counts(
+    device uint* counts [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x == 0u && gid.y == 0u) {
+        counts[0] = 0u;
+        counts[1] = 0u;
+    }
+}
+
+kernel void ai_flow_count_stats(
+    texture2d<float, access::read> flowIn [[texture(0)]],
+    constant AiFlowStatsParams& p [[buffer(0)]],
+    device atomic_uint* counts [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint gw = flowIn.get_width();
+    uint gh = flowIn.get_height();
+    if (gid.x >= gw || gid.y >= gh) return;
+    float2 f = flowIn.read(gid).xy;
+    float mag2 = dot(f, f);
+    if (mag2 < p.th_low) {
+        atomic_fetch_add_explicit(&counts[0], 1u, memory_order_relaxed);
+    }
+    if (mag2 > p.th_high) {
+        atomic_fetch_add_explicit(&counts[1], 1u, memory_order_relaxed);
+    }
+}
+
+kernel void ai_flow_ratio_prepare_tex(
+    texture2d<float, access::read> flowIn [[texture(0)]],
+    texture2d<float, access::write> magErodeOut [[texture(1)]],
+    constant AiFlowStatsParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.ds_w || gid.y >= p.ds_h) return;
+    uint gw = max(flowIn.get_width(), 1u);
+    uint gh = max(flowIn.get_height(), 1u);
+    int dx = int(gid.x);
+    int dy = int(gid.y);
+    int ds_w = int(p.ds_w);
+    int ds_h = int(p.ds_h);
+
+    float center_m = 0.0f;
+    float eroded = 1.0e30f;
+    for (int oy = -1; oy <= 1; ++oy) {
+        int ny = clamp(dy + oy, 0, max(ds_h - 1, 0));
+        uint fy_i = min(uint(ny) * 4u, gh - 1u);
+        for (int ox = -1; ox <= 1; ++ox) {
+            int nx = clamp(dx + ox, 0, max(ds_w - 1, 0));
+            uint fx_i = min(uint(nx) * 4u, gw - 1u);
+            float2 fv = flowIn.read(uint2(fx_i, fy_i)).xy;
+            float m = sqrt(dot(fv, fv));
+            if (ox == 0 && oy == 0) {
+                center_m = m;
+            }
+            eroded = min(eroded, m);
+        }
+    }
+    magErodeOut.write(float4(center_m, eroded, 0.0f, 1.0f), gid);
+}
+
+kernel void ai_flow_stabilize_tex(
+    texture2d<float, access::read> flowIn [[texture(0)]],
+    texture2d<float, access::read> magErodeDs [[texture(1)]],
+    texture2d<float, access::write> flowOut [[texture(2)]],
+    constant AiFlowStabParams& p [[buffer(0)]],
+    device const uint* counts [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint gw = flowOut.get_width();
+    uint gh = flowOut.get_height();
+    if (gid.x >= gw || gid.y >= gh) return;
+
+    float total = max(float(gw * gh), 1.0f);
+    float frac_low = float(counts[0]) / total;
+    float frac_high = float(counts[1]) / total;
+
+    bool gate_sq = (p.flow_gate != 0u) && (frac_low >= p.frac_low_thr);
+    bool apply_ratio = (p.flow_gate != 0u) && (frac_high < p.frac_high_thr);
+    float A = p.flow_sq_a;
+    float B = p.flow_sq_b;
+    bool do_sq = gate_sq && (B > 0.0f) && (B <= 1.0f);
+    bool hard = do_sq && ((B - A) <= 1.0e-6f);
+    float a2 = A * A;
+    float b2 = B * B;
+    float denom = max(1.0f - B, 1.0e-6f);
+
+    float2 f = flowIn.read(gid).xy;
+    float mag2 = dot(f, f);
+    float mag = (apply_ratio || do_sq) ? sqrt(mag2) : 0.0f;
+
+    if (do_sq) {
+        if (hard) {
+            if (mag2 < b2) {
+                f = float2(0.0f);
+            }
+        } else if (a2 > 0.0f && mag2 < a2) {
+            f = float2(0.0f);
+        } else if (mag2 < b2) {
+            f *= mag;
+        } else if (mag2 < 1.0f) {
+            float numer = b2 + ((mag - B) * (1.0f - b2)) / denom;
+            f *= numer / max(mag, 1.0e-6f);
+        }
+    }
+
+    if (apply_ratio && mag > p.flow_shrink) {
+        uint2 ds_coord = uint2(
+            min(gid.x >> 2u, max(p.ds_w, 1u) - 1u),
+            min(gid.y >> 2u, max(p.ds_h, 1u) - 1u)
+        );
+        float2 me = magErodeDs.read(ds_coord).xy;
+        float r = me.y / (me.x + 1.0e-6f);
+        float r2 = r * r;
+        float r4 = r2 * r2;
+        float r8 = r4 * r4;
+        float scale = min(max(r8, (me.y * 0.3f) / max(mag, 1.0e-6f)), 1.0f);
+        f *= scale;
+    }
+
+    flowOut.write(float4(f.x, f.y, 0.0f, 1.0f), gid);
+}
+
+kernel void ai_sigma_map_pack_fp16(
+    texture2d<float, access::read> currLow [[texture(0)]],
+    constant AiSigmaPackParams& p [[buffer(0)]],
+    device half* dstBuf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.ml_w || gid.y >= p.ml_h) return;
+
+    uint sx = (p.is_portrait == 0u)
+        ? (gid.x << 1u)
+        : ((p.ml_h - 1u - gid.y) << 1u);
+    uint sy = (p.is_portrait == 0u)
+        ? (gid.y << 1u)
+        : (gid.x << 1u);
+
+    float g = clamp(currLow.read(uint2(sx, sy)).y, 0.0f, 1.0f);
+    float u = g * 8.0f;
+    int i0 = clamp(int(floor(u)), 0, 8);
+    int i1 = min(i0 + 1, 8);
+    float frac = u - float(i0);
+    float w = mix(p.luma_weight[i0], p.luma_weight[i1], frac);
+    float q = floor(clamp(w * 32.0f, 0.0f, 255.0f)) * 0.03125f;
+    dstBuf[gid.y * p.ml_w + gid.x] = half(q);
+}
+
+kernel void ai_pack_rgb_s2d_fp16(
+    texture2d<float, access::read> srcLow [[texture(0)]],
+    constant AiPackParams& p [[buffer(0)]],
+    device half* dstBuf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.ml_w || gid.y >= p.ml_h) return;
+
+    uint plane = p.ml_w * p.ml_h;
+    uint base = gid.y * p.ml_w + gid.x;
+
+    for (uint py = 0u; py < 2u; ++py) {
+        for (uint px = 0u; px < 2u; ++px) {
+            uint sub = (py << 1u) | px;
+            uint sx = (p.is_portrait == 0u)
+                ? ((gid.x << 1u) | px)
+                : ((p.ml_h << 1u) - 1u - ((gid.y << 1u) + py));
+            uint sy = (p.is_portrait == 0u)
+                ? ((gid.y << 1u) | py)
+                : ((gid.x << 1u) | px);
+            float3 rgb = clamp(srcLow.read(uint2(sx, sy)).xyz, 0.0f, 1.0f);
+            dstBuf[(0u + sub) * plane + base] = half(rgb.x);
+            dstBuf[(4u + sub) * plane + base] = half(rgb.y);
+            dstBuf[(8u + sub) * plane + base] = half(rgb.z);
+        }
+    }
+}
+
+kernel void ai_unpack_rgb12_d2s_fp16(
+    texture2d<float, access::write> dstTex0 [[texture(0)]],
+    texture2d<float, access::write> dstTex1 [[texture(1)]],
+    constant AiPackParams& p [[buffer(0)]],
+    device const half* srcBuf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint low_w = dstTex0.get_width();
+    uint low_h = dstTex0.get_height();
+    if (gid.x >= low_w || gid.y >= low_h) return;
+
+    uint ml_x;
+    uint ml_y;
+    uint sub;
+    if (p.is_portrait == 0u) {
+        ml_x = gid.x >> 1u;
+        ml_y = gid.y >> 1u;
+        sub = ((gid.y & 1u) << 1u) | (gid.x & 1u);
+    } else {
+        uint inv_x = low_w - 1u - gid.x;
+        ml_y = inv_x >> 1u;
+        ml_x = gid.y >> 1u;
+        sub = ((inv_x & 1u) << 1u) | (gid.y & 1u);
+    }
+
+    uint plane = p.ml_w * p.ml_h;
+    uint base = ml_y * p.ml_w + ml_x;
+    float r = clamp(float(srcBuf[(0u + sub) * plane + base]), 0.0f, 1.0f);
+    float g = clamp(float(srcBuf[(4u + sub) * plane + base]), 0.0f, 1.0f);
+    float b = clamp(float(srcBuf[(8u + sub) * plane + base]), 0.0f, 1.0f);
+    float4 px = float4(r, g, b, 1.0f);
+    dstTex0.write(px, gid);
+    dstTex1.write(px, gid);
+}
+
+kernel void ai_unpack_gamma_fp16(
+    texture2d<float, access::write> weightOut [[texture(0)]],
+    constant AiUnpackGammaParams& p [[buffer(0)]],
+    device const half* srcBuf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w_w = weightOut.get_width();
+    uint w_h = weightOut.get_height();
+    if (gid.x >= w_w || gid.y >= w_h) return;
+
+    uint idx = (p.is_portrait == 0u)
+        ? (gid.y * p.ml_w + gid.x)
+        : ((p.ml_h - 1u - gid.x) * p.ml_w + gid.y);
+    float w = clamp(float(srcBuf[idx]), p.clip0, p.clip1);
+    weightOut.write(float4(w, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void ai_final_combine(
+    texture2d<float, access::read> currLap [[texture(0)]],
+    texture2d<float, access::sample> resultLow [[texture(1)]],
+    texture2d<float, access::read> srcFull [[texture(2)]],
+    texture2d<float, access::write> dstFull [[texture(3)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(4)]],
+    constant AiCombineParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstFull.get_width();
+    uint h = dstFull.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float3 base = resultLow.sample(kLinearClamp, uv).xyz;
+    float3 lap = currLap.read(gid).xyz * 2.0f - 1.0f;
+    float a = srcFull.read(gid).w;
+    float3 enh = clamp(base + lap * p.enhance_ratio, 0.0f, 1.0f);
+    float3 unenh = clamp(base + lap, 0.0f, 1.0f);
+    dstFull.write(float4(enh, a), gid);
+    prevUnenhOut.write(float4(unenh, a), gid);
+}
+
+kernel void ai_final_combine_yuv(
+    texture2d<float, access::read> currLap [[texture(0)]],
+    texture2d<float, access::sample> resultLow [[texture(1)]],
+    texture2d<float, access::write> yPlane [[texture(2)]],
+    texture2d<float, access::write> cbcrPlane [[texture(3)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(4)]],
+    constant AiCombineYuvParams& p [[buffer(0)]],
+    uint2 qid [[thread_position_in_grid]]
+) {
+    uint qw = cbcrPlane.get_width();
+    uint qh = cbcrPlane.get_height();
+    if (qid.x >= qw || qid.y >= qh) return;
+
+    float2 inv_full = 1.0f / float2(float(yPlane.get_width()), float(yPlane.get_height()));
+    uint2 p00 = qid * 2u;
+    uint2 p01 = p00 + uint2(1u, 0u);
+    uint2 p10 = p00 + uint2(0u, 1u);
+    uint2 p11 = p00 + uint2(1u, 1u);
+
+    float3 b00 = resultLow.sample(kLinearClamp, (float2(p00) + 0.5f) * inv_full).xyz;
+    float3 b01 = resultLow.sample(kLinearClamp, (float2(p01) + 0.5f) * inv_full).xyz;
+    float3 b10 = resultLow.sample(kLinearClamp, (float2(p10) + 0.5f) * inv_full).xyz;
+    float3 b11 = resultLow.sample(kLinearClamp, (float2(p11) + 0.5f) * inv_full).xyz;
+
+    float3 l00 = currLap.read(p00).xyz * 2.0f - 1.0f;
+    float3 l01 = currLap.read(p01).xyz * 2.0f - 1.0f;
+    float3 l10 = currLap.read(p10).xyz * 2.0f - 1.0f;
+    float3 l11 = currLap.read(p11).xyz * 2.0f - 1.0f;
+
+    float er = p.comb.enhance_ratio;
+    float3 o00 = clamp(b00 + l00 * er, 0.0f, 1.0f);
+    float3 o01 = clamp(b01 + l01 * er, 0.0f, 1.0f);
+    float3 o10 = clamp(b10 + l10 * er, 0.0f, 1.0f);
+    float3 o11 = clamp(b11 + l11 * er, 0.0f, 1.0f);
+
+    prevUnenhOut.write(float4(clamp(b00 + l00, 0.0f, 1.0f), 1.0f), p00);
+    prevUnenhOut.write(float4(clamp(b01 + l01, 0.0f, 1.0f), 1.0f), p01);
+    prevUnenhOut.write(float4(clamp(b10 + l10, 0.0f, 1.0f), 1.0f), p10);
+    prevUnenhOut.write(float4(clamp(b11 + l11, 0.0f, 1.0f), 1.0f), p11);
+
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+}
+
+kernel void ai_lap_blend_combine(
+    texture2d<float, access::read> alignedLap [[texture(0)]],
+    texture2d<float, access::read> currLap [[texture(1)]],
+    texture2d<float, access::sample> weightLow [[texture(2)]],
+    texture2d<float, access::sample> resultLow [[texture(3)]],
+    texture2d<float, access::read> srcFull [[texture(4)]],
+    texture2d<float, access::write> dstFull [[texture(5)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(6)]],
+    constant AiCombineParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstFull.get_width();
+    uint h = dstFull.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float wt = clamp(weightLow.sample(kLinearClamp, uv).x * p.hf_ratio, 0.0f, 1.0f);
+    float3 lap_prev = alignedLap.read(gid).xyz * 2.0f - 1.0f;
+    float3 lap_curr = currLap.read(gid).xyz * 2.0f - 1.0f;
+    float3 lap = mix(lap_prev, lap_curr, wt);
+    float3 base = resultLow.sample(kLinearClamp, uv).xyz;
+    float a = srcFull.read(gid).w;
+
+    dstFull.write(float4(clamp(base + lap * p.enhance_ratio, 0.0f, 1.0f), a), gid);
+    prevUnenhOut.write(float4(clamp(base + lap, 0.0f, 1.0f), a), gid);
+}
+
+kernel void ai_lap_blend_combine_yuv(
+    texture2d<float, access::read> alignedLap [[texture(0)]],
+    texture2d<float, access::read> currLap [[texture(1)]],
+    texture2d<float, access::sample> weightLow [[texture(2)]],
+    texture2d<float, access::sample> resultLow [[texture(3)]],
+    texture2d<float, access::write> yPlane [[texture(4)]],
+    texture2d<float, access::write> cbcrPlane [[texture(5)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(6)]],
+    constant AiCombineYuvParams& p [[buffer(0)]],
+    uint2 qid [[thread_position_in_grid]]
+) {
+    uint qw = cbcrPlane.get_width();
+    uint qh = cbcrPlane.get_height();
+    if (qid.x >= qw || qid.y >= qh) return;
+
+    float2 inv_full = 1.0f / float2(float(yPlane.get_width()), float(yPlane.get_height()));
+    float2 uv_q = (float2(qid) + 0.5f) / float2(float(qw), float(qh));
+    float wt = clamp(weightLow.sample(kLinearClamp, uv_q).x * p.comb.hf_ratio, 0.0f, 1.0f);
+
+    uint2 p00 = qid * 2u;
+    uint2 p01 = p00 + uint2(1u, 0u);
+    uint2 p10 = p00 + uint2(0u, 1u);
+    uint2 p11 = p00 + uint2(1u, 1u);
+
+    float3 b00 = resultLow.sample(kLinearClamp, (float2(p00) + 0.5f) * inv_full).xyz;
+    float3 b01 = resultLow.sample(kLinearClamp, (float2(p01) + 0.5f) * inv_full).xyz;
+    float3 b10 = resultLow.sample(kLinearClamp, (float2(p10) + 0.5f) * inv_full).xyz;
+    float3 b11 = resultLow.sample(kLinearClamp, (float2(p11) + 0.5f) * inv_full).xyz;
+
+    float3 l00 = mix(alignedLap.read(p00).xyz * 2.0f - 1.0f, currLap.read(p00).xyz * 2.0f - 1.0f, wt);
+    float3 l01 = mix(alignedLap.read(p01).xyz * 2.0f - 1.0f, currLap.read(p01).xyz * 2.0f - 1.0f, wt);
+    float3 l10 = mix(alignedLap.read(p10).xyz * 2.0f - 1.0f, currLap.read(p10).xyz * 2.0f - 1.0f, wt);
+    float3 l11 = mix(alignedLap.read(p11).xyz * 2.0f - 1.0f, currLap.read(p11).xyz * 2.0f - 1.0f, wt);
+
+    float er = p.comb.enhance_ratio;
+    float3 o00 = clamp(b00 + l00 * er, 0.0f, 1.0f);
+    float3 o01 = clamp(b01 + l01 * er, 0.0f, 1.0f);
+    float3 o10 = clamp(b10 + l10 * er, 0.0f, 1.0f);
+    float3 o11 = clamp(b11 + l11 * er, 0.0f, 1.0f);
+
+    prevUnenhOut.write(float4(clamp(b00 + l00, 0.0f, 1.0f), 1.0f), p00);
+    prevUnenhOut.write(float4(clamp(b01 + l01, 0.0f, 1.0f), 1.0f), p01);
+    prevUnenhOut.write(float4(clamp(b10 + l10, 0.0f, 1.0f), 1.0f), p10);
+    prevUnenhOut.write(float4(clamp(b11 + l11, 0.0f, 1.0f), 1.0f), p11);
+
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+}
+
+kernel void ai_light_blend(
+    texture2d<float, access::sample> prevFull [[texture(0)]],
+    texture2d<float, access::sample> flowTex [[texture(1)]],
+    texture2d<float, access::read> currFull [[texture(2)]],
+    texture2d<float, access::sample> weightLow [[texture(3)]],
+    texture2d<float, access::write> dstFull [[texture(4)]],
+    texture2d<float, access::write> prevFullOut [[texture(5)]],
+    constant AiCombineParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstFull.get_width();
+    uint h = dstFull.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float2 f = flowTex.sample(kLinearClamp, uv).xy;
+    float2 uv_prev = clamp(uv + float2(f.x * p.flow_scale_x, f.y * p.flow_scale_y), 0.0f, 1.0f);
+    float3 prev_rgb = prevFull.sample(kLinearClamp, uv_prev).xyz;
+    float4 curr_px = currFull.read(gid);
+    float wt = clamp(weightLow.sample(kLinearClamp, uv).x, 0.0f, 1.0f);
+    float4 out = float4(clamp(mix(prev_rgb, curr_px.xyz, wt), 0.0f, 1.0f), curr_px.w);
+    dstFull.write(out, gid);
+    prevFullOut.write(out, gid);
+}
+
+kernel void ai_light_blend_yuv(
+    texture2d<float, access::sample> prevFull [[texture(0)]],
+    texture2d<float, access::sample> flowTex [[texture(1)]],
+    texture2d<float, access::read> currFull [[texture(2)]],
+    texture2d<float, access::sample> weightLow [[texture(3)]],
+    texture2d<float, access::write> yPlane [[texture(4)]],
+    texture2d<float, access::write> cbcrPlane [[texture(5)]],
+    texture2d<float, access::write> prevFullOut [[texture(6)]],
+    constant AiCombineYuvParams& p [[buffer(0)]],
+    uint2 qid [[thread_position_in_grid]]
+) {
+    uint qw = cbcrPlane.get_width();
+    uint qh = cbcrPlane.get_height();
+    if (qid.x >= qw || qid.y >= qh) return;
+
+    float2 inv_full = 1.0f / float2(float(yPlane.get_width()), float(yPlane.get_height()));
+    float2 uv_q = (float2(qid) + 0.5f) / float2(float(qw), float(qh));
+    float2 f = flowTex.sample(kLinearClamp, uv_q).xy;
+    float2 flow_delta = float2(f.x * p.comb.flow_scale_x, f.y * p.comb.flow_scale_y);
+    float wt = clamp(weightLow.sample(kLinearClamp, uv_q).x, 0.0f, 1.0f);
+
+    uint2 p00 = qid * 2u;
+    uint2 p01 = p00 + uint2(1u, 0u);
+    uint2 p10 = p00 + uint2(0u, 1u);
+    uint2 p11 = p00 + uint2(1u, 1u);
+
+    float4 c00 = currFull.read(p00);
+    float4 c01 = currFull.read(p01);
+    float4 c10 = currFull.read(p10);
+    float4 c11 = currFull.read(p11);
+
+    float3 r00 = prevFull.sample(kLinearClamp, clamp((float2(p00) + 0.5f) * inv_full + flow_delta, 0.0f, 1.0f)).xyz;
+    float3 r01 = prevFull.sample(kLinearClamp, clamp((float2(p01) + 0.5f) * inv_full + flow_delta, 0.0f, 1.0f)).xyz;
+    float3 r10 = prevFull.sample(kLinearClamp, clamp((float2(p10) + 0.5f) * inv_full + flow_delta, 0.0f, 1.0f)).xyz;
+    float3 r11 = prevFull.sample(kLinearClamp, clamp((float2(p11) + 0.5f) * inv_full + flow_delta, 0.0f, 1.0f)).xyz;
+
+    float3 o00 = clamp(mix(r00, c00.xyz, wt), 0.0f, 1.0f);
+    float3 o01 = clamp(mix(r01, c01.xyz, wt), 0.0f, 1.0f);
+    float3 o10 = clamp(mix(r10, c10.xyz, wt), 0.0f, 1.0f);
+    float3 o11 = clamp(mix(r11, c11.xyz, wt), 0.0f, 1.0f);
+
+    prevFullOut.write(float4(o00, c00.w), p00);
+    prevFullOut.write(float4(o01, c01.w), p01);
+    prevFullOut.write(float4(o10, c10.w), p10);
+    prevFullOut.write(float4(o11, c11.w), p11);
+
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
 }

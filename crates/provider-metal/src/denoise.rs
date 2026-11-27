@@ -27,8 +27,8 @@ use crate::resource_cache::{
 /// 注册到 [`MetalContext`] 的降噪着色器库名。
 pub const DENOISE_LIBRARY_NAME: &str = "pano.denoise";
 
-/// 空域预热帧数（帧 `0..20` 仅执行空域降噪，帧 `19` 初始化时域状态，帧 `>= 20` 启用时域滤波）。
-pub const SPATIAL_WARMUP_FRAMES: u32 = 20;
+/// 空域预热帧数（帧 `0` 执行空域降噪并初始化时域历史/卡尔曼状态，帧 `>= 1` 立即启用空时域滤波）。
+pub const SPATIAL_WARMUP_FRAMES: u32 = 1;
 
 const PIXEL_FORMAT_R8_UNORM: usize = 10;
 const PIXEL_FORMAT_R16_FLOAT: usize = 25;
@@ -266,6 +266,43 @@ pub struct MetalBasicDenoiseParams {
     pub tpl_ratioy: [f32; 4],
 }
 
+/// 传给 [`MetalVideoDenoiser::run_ai_frame`] 的单帧 AI 神经网络降噪超参数。
+#[derive(Clone, Copy, Debug)]
+pub struct MetalAiDenoiseParams {
+    /// 是否为 `Light`（轻度）AI 降噪档位（帧 `>= 1` 走 `model_a_light` `384×216` 分支）。
+    pub is_light_mode: bool,
+    /// 绿通道 9 段 `alpha1` 调制曲线。
+    pub luma_weight: [f32; 9],
+    /// 帧 `>= 1` 拉普拉斯高频增强系数。
+    pub enhance_ratio: f32,
+    /// 帧 `>= 1` `model_b` `alpha2` 输入标量。
+    pub refine_ratio: f32,
+    /// 首帧拉普拉斯高频增强系数。
+    pub enhance_ff_ratio: f32,
+    /// 首帧 `model_b` `alpha2` 输入标量。
+    pub refine_ff_ratio: f32,
+    /// 高频残差时域融合缩放系数。
+    pub hf_ratio: f32,
+    /// `gamma` 下界裁剪。
+    pub clip0_ratio: f32,
+    /// `gamma` 上界裁剪。
+    pub clip1_ratio: f32,
+    /// 小光流抑制下阈值 `A`。
+    pub flow_sq_a: f32,
+    /// 小光流抑制上阈值 `B`。
+    pub flow_sq_b: f32,
+    /// 是否启用光流门控与腐蚀比值收缩。
+    pub flow_gate: bool,
+    /// 低/高光流平方幅值统计阈值 `[th_low, th_high]`。
+    pub flow_th: [f32; 2],
+    /// 低/高光流像素占比门限 `[frac_low_thr, frac_high_thr]`。
+    pub flow_frac_ratio: [f32; 2],
+    /// 触发大运动边缘光流收缩的幅值门限。
+    pub flow_shrink: f32,
+    /// 光流降采样倍率（默认 `4`）。
+    pub align_ratio: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DnScaleParams {
@@ -347,6 +384,7 @@ struct DnBasicNlmParams {
     patch_half: i32,
     min_scale_value: f32,
     sig_noise: f32,
+    mini_sim: f32,
     std_lut: [f32; 4],
     sigma_lut: [f32; 4],
     sig_h: [f32; 9],
@@ -459,9 +497,75 @@ struct DnLightTemporalYuvParams {
     yuv: Bt709LimitedParameters,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiPackParams {
+    ml_w: u32,
+    ml_h: u32,
+    is_portrait: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiSigmaPackParams {
+    ml_w: u32,
+    ml_h: u32,
+    is_portrait: u32,
+    luma_weight: [f32; 9],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiUnpackGammaParams {
+    ml_w: u32,
+    ml_h: u32,
+    is_portrait: u32,
+    clip0: f32,
+    clip1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiFlowStatsParams {
+    th_low: f32,
+    th_high: f32,
+    ds_w: u32,
+    ds_h: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiFlowStabParams {
+    flow_gate: u32,
+    ds_w: u32,
+    ds_h: u32,
+    frac_low_thr: f32,
+    frac_high_thr: f32,
+    flow_sq_a: f32,
+    flow_sq_b: f32,
+    flow_shrink: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiCombineParams {
+    enhance_ratio: f32,
+    hf_ratio: f32,
+    flow_scale_x: f32,
+    flow_scale_y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AiCombineYuvParams {
+    comb: AiCombineParams,
+    yuv: Bt709LimitedParameters,
+}
+
 const _: () = assert!(size_of::<DnSobelThrParams>() == 40);
 const _: () = assert!(size_of::<DnLightFusionParams>() == 64);
-const _: () = assert!(size_of::<DnBasicNlmParams>() == 84);
+const _: () = assert!(size_of::<DnBasicNlmParams>() == 88);
 const _: () = assert!(size_of::<DnBasicScaleFusionParams>() == 68);
 const _: () = assert!(size_of::<DnBasicKalmanGainParams>() == 108);
 const _: () = assert!(size_of::<DnFlowLevelParams>() == 16);
@@ -470,6 +574,13 @@ const _: () = assert!(size_of::<DnLightFusedTemporalParams>() == 228);
 const _: () = assert!(size_of::<DnBasicSfusKblendParams>() == 144);
 const _: () = assert!(size_of::<DnLightSpatialYuvParams>() == 240);
 const _: () = assert!(size_of::<DnLightTemporalYuvParams>() == 400);
+const _: () = assert!(size_of::<AiPackParams>() == 16);
+const _: () = assert!(size_of::<AiSigmaPackParams>() == 48);
+const _: () = assert!(size_of::<AiUnpackGammaParams>() == 20);
+const _: () = assert!(size_of::<AiFlowStatsParams>() == 16);
+const _: () = assert!(size_of::<AiFlowStabParams>() == 32);
+const _: () = assert!(size_of::<AiCombineParams>() == 16);
+const _: () = assert!(size_of::<AiCombineYuvParams>() == 176);
 
 /// 复用单个串行 `MTLComputeCommandEncoder` 连续编码多级降噪 dispatch，
 /// 避免每级重复创建/结束 encoder 的 Obj-C 与驱动开销。
@@ -504,6 +615,18 @@ impl ComputeStream {
         width: usize,
         height: usize,
     ) -> Status {
+        self.dispatch_with_buffers(pipeline, textures, &[], params, width, height)
+    }
+
+    fn dispatch_with_buffers<P>(
+        &self,
+        pipeline: MetalObject,
+        textures: &[MetalObject],
+        buffers: &[MetalObject],
+        params: Option<&P>,
+        width: usize,
+        height: usize,
+    ) -> Status {
         if pipeline.is_null() {
             return Err(platform_error(
                 ErrorCode::InvalidArgument,
@@ -533,6 +656,16 @@ impl ComputeStream {
                         (core::ptr::from_ref(p).cast::<c_void>(), size, 0_usize),
                     );
                 }
+            }
+        }
+        for (index, &buffer) in buffers.iter().enumerate() {
+            // SAFETY: `self.encoder` 与 `buffer` 均存活，偏移与下标均为 NSUInteger。
+            unsafe {
+                send::<(), _>(
+                    self.encoder,
+                    sel!("setBuffer:offset:atIndex:"),
+                    (buffer, 0_usize, index + 1),
+                );
             }
         }
         // SAFETY: `pipeline` 存活，`maxTotalThreadsPerThreadgroup` 返回 NSUInteger。
@@ -760,8 +893,6 @@ impl MetalVideoDenoiser {
             coarsest += 1;
         }
         let finest = if min_dim >= 360 {
-            2.min(coarsest)
-        } else if min_dim >= 160 {
             1.min(coarsest)
         } else {
             0
@@ -1694,11 +1825,22 @@ impl MetalVideoDenoiser {
                 patch_half: p.nlm_patch_half,
                 min_scale_value: p.nlm_min_scale_value,
                 sig_noise: p.nlm_sig_noise,
+                mini_sim: if is_temporal_step {
+                    p.mini_sim_t
+                } else {
+                    p.mini_sim
+                },
                 std_lut: p.nlm_std_lut,
                 sigma_lut: p.nlm_sigma_lut,
                 sig_h: p.nlm_sig_h,
             };
-            stream.dispatch(p_nlm, &[pyr_src_y0, std0, pyr_out_y0], Some(&nlm_c), w16, h16)?;
+            stream.dispatch(
+                p_nlm,
+                &[pyr_src_y0, box0, std0, edge_half, pyr_out_y0],
+                Some(&nlm_c),
+                w16,
+                h16,
+            )?;
         } else {
             stream.dispatch(p_res_y, &[pyr_src_y0, pyr_out_y0], Some(&unit_s), w16, h16)?;
         }
@@ -2212,7 +2354,8 @@ impl MetalVideoDenoiser {
                     xhat_y1,
                     xhat_uv1,
                     final_edge,
-                    motion_y,
+                    kgain_y,
+                    kgain_uv,
                     out_y,
                     out_uv,
                     xhat_y0,
@@ -2286,4 +2429,866 @@ impl MetalVideoDenoiser {
         // SAFETY: `cmd` 存活且未提交。
         unsafe { commit_and_wait(cmd, "Metal basic denoise") }
     }
+
+    fn encode_passthrough_output(
+        &self,
+        stream: &ComputeStream,
+        src_rgba16f: MetalObject,
+        dst: MetalDenoiseOutput,
+        width: usize,
+        height: usize,
+    ) -> Status {
+        match dst {
+            MetalDenoiseOutput::Rgba16Float(dst_rgba16f) => {
+                let p_copy = self.pipe("dn_copy_rgba")?;
+                stream.dispatch::<u32>(p_copy, &[src_rgba16f, dst_rgba16f], None, width, height)
+            }
+            MetalDenoiseOutput::Yuv420SemiPlanar {
+                luma,
+                chroma,
+                params,
+            } => {
+                let p_yuv = self.pipe("dn_rgba_to_yuv_quad")?;
+                stream.dispatch(
+                    p_yuv,
+                    &[src_rgba16f, luma, chroma],
+                    Some(&params),
+                    (width / 2).max(1),
+                    (height / 2).max(1),
+                )
+            }
+        }
+    }
+
+    /// 执行一帧 AI 神经网络降噪（对齐 DJI Studio `AINNDenoiserApple` + `AIPostProcessMetal`）：
+    /// 1. 在内部预热命令缓冲上完成下采样、光流门控稳定、拉普拉斯金字塔与零拷贝 `Float16` 张量打包；
+    /// 2. 通过回调调用 `CoreML` `model_a` / `model_a_light` 与 `model_b`（ANE/GPU FP16 推理）；
+    /// 3. 将后处理解包、高频残差融合及可选 `P010`/`NV12` 双平面直出**异步**编码进外部 `post_cmd`。
+    ///
+    /// # Errors
+    ///
+    /// Metal 资源分配、命令缓冲执行或 `CoreML` 推理失败时返回错误。
+    ///
+    /// # Safety
+    ///
+    /// `post_cmd` 必须是尚未提交的存活 `MTLCommandBuffer`；`src_rgba16f` 在调用前必须已由上游命令缓冲产出或提交到同一队列，
+    /// 且 `src_rgba16f` 与 `dst` 纹理在 `post_cmd` 完成前保持存活。
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub unsafe fn run_ai_frame<FA, FB>(
+        &mut self,
+        post_cmd: MetalObject,
+        src_rgba16f: MetalObject,
+        dst: MetalDenoiseOutput,
+        width: usize,
+        height: usize,
+        p: &MetalAiDenoiseParams,
+        predict_a: FA,
+        predict_b: FB,
+    ) -> Status
+    where
+        FA: FnOnce(&[u16], &[u16], &[u16], &mut [u16], &mut [u16]) -> Result<()>,
+        FB: FnOnce(&[u16], &[u16], &mut [u16]) -> Result<()>,
+    {
+        if cfg!(not(target_vendor = "apple")) {
+            return Err(unavailable());
+        }
+        let _pool = AutoreleasePool::new();
+
+        // 对齐 DJI Studio `< 720p` 旁路策略：短边小于 720 时原样直通且不污染跨帧时域状态。
+        if width.min(height) < 720 {
+            let post_stream = ComputeStream::new(post_cmd)?;
+            return self.encode_passthrough_output(&post_stream, src_rgba16f, dst, width, height);
+        }
+
+        if width != self.last_width || height != self.last_height {
+            self.reset_temporal_state();
+            self.last_width = width;
+            self.last_height = height;
+        }
+
+        let is_portrait = height > width;
+        let is_portrait_u32 = u32::from(is_portrait);
+        let f_idx = self.seq_frame;
+        self.seq_frame = self.seq_frame.saturating_add(1);
+
+        let (gw, gh) = if width.max(height) >= 1080 {
+            let ar = (p.align_ratio.max(1) as usize).max(2);
+            ((width / ar).max(16), (height / ar).max(16))
+        } else if is_portrait {
+            (270usize, 480usize)
+        } else {
+            (480usize, 270usize)
+        };
+
+        let basic_low_dims = if is_portrait {
+            (656usize, 1152usize)
+        } else {
+            (1152usize, 656usize)
+        };
+        let light_low_dims = if is_portrait {
+            (432usize, 768usize)
+        } else {
+            (768usize, 432usize)
+        };
+
+        let p_resize = self.pipe("dn_resize_rgba")?;
+        let p_copy = self.pipe("dn_copy_rgba")?;
+        let p_ext_y = self.pipe("ai_extract_bt601_u8")?;
+        let p_lap = self.pipe("ai_laplacian_residual")?;
+        let p_pack_s2d = self.pipe("ai_pack_rgb_s2d_fp16")?;
+        let p_sigma_pack = self.pipe("ai_sigma_map_pack_fp16")?;
+        let p_unpack_d2s = self.pipe("ai_unpack_rgb12_d2s_fp16")?;
+        let p_unpack_gamma = self.pipe("ai_unpack_gamma_fp16")?;
+
+        // ---- 帧 0：首帧单帧空间精修（Basic 与 Light 均走 576x328 model_b + 首帧拉普拉斯增强）----
+        if f_idx == 0 || !self.primed || gw != self.guide_width || gh != self.guide_height {
+            let (low_w, low_h) = basic_low_dims;
+            let ml_w = 576usize;
+            let ml_h = 328usize;
+            let plane_u16 = ml_w * ml_h;
+            let rgb12_u16 = 12 * plane_u16;
+
+            let curr_low = self
+                .cache
+                .texture("ai.curr_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let curr_lap = self
+                .cache
+                .texture("ai.curr_lap", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let result_low = self
+                .cache
+                .texture("ai.res_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let prev_low_b = self
+                .cache
+                .texture("ai.prev_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let prev_full0 = self
+                .cache
+                .texture("ai.prev_full0", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let guide_prev = self
+                .cache
+                .texture("ai.guide_prev", &priv_tex(gw, gh, PIXEL_FORMAT_R8_UNORM))?;
+
+            let buf_curr = self.cache.buffer("ai.buf_curr_b", rgb12_u16 * 2)?;
+            let buf_den = self.cache.buffer("ai.buf_den_b", rgb12_u16 * 2)?;
+
+            {
+                let pre_cmd = self.new_cmd()?;
+                {
+                    let pre = ComputeStream::new(pre_cmd)?;
+                    pre.dispatch::<u32>(p_resize, &[src_rgba16f, curr_low], None, low_w, low_h)?;
+                    pre.dispatch::<u32>(p_lap, &[src_rgba16f, curr_low, curr_lap], None, width, height)?;
+                    pre.dispatch::<u32>(p_ext_y, &[src_rgba16f, guide_prev], None, gw, gh)?;
+                    let pack_c = AiPackParams {
+                        ml_w: ml_w as u32,
+                        ml_h: ml_h as u32,
+                        is_portrait: is_portrait_u32,
+                        _pad: 0,
+                    };
+                    pre.dispatch_with_buffers(
+                        p_pack_s2d,
+                        &[curr_low],
+                        &[buf_curr.buffer],
+                        Some(&pack_c),
+                        ml_w,
+                        ml_h,
+                    )?;
+                }
+                // SAFETY: `pre_cmd` 是刚编码完成的未提交命令缓冲。
+                unsafe { commit_and_wait(pre_cmd, "Metal AI denoise frame0 pre") }?;
+            }
+
+            let alpha2 = [f32_to_f16_bits(p.refine_ff_ratio)];
+            // SAFETY: `pre_cmd` 已完成，`buf_curr` 持有 `rgb12_u16` 个可读 `u16`。
+            let curr_slice =
+                unsafe { core::slice::from_raw_parts(buf_curr.contents.cast::<u16>(), rgb12_u16) };
+            // SAFETY: `pre_cmd` 已完成，`buf_den` 持有 `rgb12_u16` 个独占可写 `u16`。
+            let den_slice = unsafe {
+                core::slice::from_raw_parts_mut(buf_den.contents.cast::<u16>(), rgb12_u16)
+            };
+            predict_b(curr_slice, &alpha2, den_slice)?;
+
+            let post = ComputeStream::new(post_cmd)?;
+            let pack_c = AiPackParams {
+                ml_w: ml_w as u32,
+                ml_h: ml_h as u32,
+                is_portrait: is_portrait_u32,
+                _pad: 0,
+            };
+            post.dispatch_with_buffers(
+                p_unpack_d2s,
+                &[result_low, prev_low_b],
+                &[buf_den.buffer],
+                Some(&pack_c),
+                low_w,
+                low_h,
+            )?;
+            if p.is_light_mode {
+                let (ll_w, ll_h) = light_low_dims;
+                let prev_low_l = self
+                    .cache
+                    .texture("ai.prev_low_l", &priv_tex(ll_w, ll_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+                post.dispatch::<u32>(p_resize, &[result_low, prev_low_l], None, ll_w, ll_h)?;
+            }
+            let comb_c = AiCombineParams {
+                enhance_ratio: p.enhance_ff_ratio,
+                hf_ratio: p.hf_ratio,
+                flow_scale_x: 0.0,
+                flow_scale_y: 0.0,
+            };
+            match dst {
+                MetalDenoiseOutput::Rgba16Float(dst_rgba16f) => {
+                    let p_fc = self.pipe("ai_final_combine")?;
+                    post.dispatch(
+                        p_fc,
+                        &[curr_lap, result_low, src_rgba16f, dst_rgba16f, prev_full0],
+                        Some(&comb_c),
+                        width,
+                        height,
+                    )?;
+                }
+                MetalDenoiseOutput::Yuv420SemiPlanar {
+                    luma,
+                    chroma,
+                    params,
+                } => {
+                    let p_fcy = self.pipe("ai_final_combine_yuv")?;
+                    let yuv_c = AiCombineYuvParams {
+                        comb: comb_c,
+                        yuv: params,
+                    };
+                    post.dispatch(
+                        p_fcy,
+                        &[curr_lap, result_low, luma, chroma, prev_full0],
+                        Some(&yuv_c),
+                        (width / 2).max(1),
+                        (height / 2).max(1),
+                    )?;
+                }
+            }
+
+            self.guide_width = gw;
+            self.guide_height = gh;
+            self.hist_toggle = false;
+            self.primed = true;
+            return Ok(());
+        }
+
+        // ---- 帧 >= 1：公共历史纹理与光流门控稳定准备 ----
+        let prev_full0 = self
+            .cache
+            .texture("ai.prev_full0", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let prev_full1 = self
+            .cache
+            .texture("ai.prev_full1", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let (prev_full_in, prev_full_out) = if self.hist_toggle {
+            (prev_full1, prev_full0)
+        } else {
+            (prev_full0, prev_full1)
+        };
+        self.hist_toggle = !self.hist_toggle;
+
+        let guide_curr = self
+            .cache
+            .texture("ai.guide_curr", &priv_tex(gw, gh, PIXEL_FORMAT_R8_UNORM))?;
+        let guide_prev = self
+            .cache
+            .texture("ai.guide_prev", &priv_tex(gw, gh, PIXEL_FORMAT_R8_UNORM))?;
+        let flow_stab = self
+            .cache
+            .texture("ai.flow_stab", &priv_tex(gw, gh, PIXEL_FORMAT_RG16_FLOAT))?;
+        let ds_w = gw.div_ceil(4).max(1);
+        let ds_h = gh.div_ceil(4).max(1);
+        let mag_erode = self
+            .cache
+            .texture("ai.mag_erode", &priv_tex(ds_w, ds_h, PIXEL_FORMAT_RG16_FLOAT))?;
+        let counts_buf = self.cache.buffer("ai.flow_counts", 8)?;
+
+        let p_fclear = self.pipe("ai_flow_clear_counts")?;
+        let p_fstats = self.pipe("ai_flow_count_stats")?;
+        let p_fratio = self.pipe("ai_flow_ratio_prepare_tex")?;
+        let p_fstab = self.pipe("ai_flow_stabilize_tex")?;
+        let p_remap = self.pipe("dn_light_remap_rgba")?;
+
+        let flow_scale_x = 1.0 / (gw as f32);
+        let flow_scale_y = 1.0 / (gh as f32);
+
+        // ---- 帧 >= 1 Light 分支（384x216 model_a_light + 奇数帧光流复用 + 直接历史融合）----
+        if p.is_light_mode {
+            let (low_w, low_h) = light_low_dims;
+            let ml_w = 384usize;
+            let ml_h = 216usize;
+            let (w_w, w_h) = if is_portrait {
+                (ml_h, ml_w)
+            } else {
+                (ml_w, ml_h)
+            };
+            let plane_u16 = ml_w * ml_h;
+            let rgb12_u16 = 12 * plane_u16;
+
+            let curr_low = self
+                .cache
+                .texture("ai.curr_low_l", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let prev_low = self
+                .cache
+                .texture("ai.prev_low_l", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let aligned_prev_low = self
+                .cache
+                .texture("ai.aln_low_l", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let dummy_low = self
+                .cache
+                .texture("ai.dummy_low_l", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+            let weight_low = self
+                .cache
+                .texture("ai.weight_l", &priv_tex(w_w, w_h, PIXEL_FORMAT_R16_FLOAT))?;
+
+            let buf_curr = self.cache.buffer("ai.buf_curr_l", rgb12_u16 * 2)?;
+            let buf_prev = self.cache.buffer("ai.buf_prev_l", rgb12_u16 * 2)?;
+            let buf_a1 = self.cache.buffer("ai.buf_a1_l", plane_u16 * 2)?;
+            let buf_fus = self.cache.buffer("ai.buf_fus_l", rgb12_u16 * 2)?;
+            let buf_gam = self.cache.buffer("ai.buf_gam_l", plane_u16 * 2)?;
+
+            {
+                let pre_cmd = self.new_cmd()?;
+                {
+                    let pre = ComputeStream::new(pre_cmd)?;
+                    pre.dispatch::<u32>(p_ext_y, &[src_rgba16f, guide_curr], None, gw, gh)?;
+                    // 对齐 DJI Studio Light 模式：奇数帧更新光流，偶数帧复用上一奇数帧光流。
+                    if f_idx % 2 == 1 {
+                        let use_init = f_idx >= 3;
+                        let flow_raw = self.encode_gpu_optical_flow(
+                            &pre, "ai", guide_curr, guide_prev, gw, gh, use_init,
+                        )?;
+                        let st_c = AiFlowStatsParams {
+                            th_low: p.flow_th[0],
+                            th_high: p.flow_th[1],
+                            ds_w: ds_w as u32,
+                            ds_h: ds_h as u32,
+                        };
+                        pre.dispatch_with_buffers::<u32>(
+                            p_fclear,
+                            &[],
+                            &[counts_buf.buffer],
+                            None,
+                            1,
+                            1,
+                        )?;
+                        pre.dispatch_with_buffers(
+                            p_fstats,
+                            &[flow_raw],
+                            &[counts_buf.buffer],
+                            Some(&st_c),
+                            gw,
+                            gh,
+                        )?;
+                        pre.dispatch(p_fratio, &[flow_raw, mag_erode], Some(&st_c), ds_w, ds_h)?;
+                        let sb_c = AiFlowStabParams {
+                            flow_gate: u32::from(p.flow_gate),
+                            ds_w: ds_w as u32,
+                            ds_h: ds_h as u32,
+                            frac_low_thr: p.flow_frac_ratio[0],
+                            frac_high_thr: p.flow_frac_ratio[1],
+                            flow_sq_a: p.flow_sq_a,
+                            flow_sq_b: p.flow_sq_b,
+                            flow_shrink: p.flow_shrink,
+                        };
+                        pre.dispatch_with_buffers(
+                            p_fstab,
+                            &[flow_raw, mag_erode, flow_stab],
+                            &[counts_buf.buffer],
+                            Some(&sb_c),
+                            gw,
+                            gh,
+                        )?;
+                    }
+                    let p_copy_r8 = self.pipe("dn_resize_r16f")?;
+                    pre.dispatch(
+                        p_copy_r8,
+                        &[guide_curr, guide_prev],
+                        Some(&DnScaleParams { scale: 1.0 }),
+                        gw,
+                        gh,
+                    )?;
+
+                    pre.dispatch::<u32>(p_resize, &[src_rgba16f, curr_low], None, low_w, low_h)?;
+                    let rem_c = DnRemapParams {
+                        flow_scale_x,
+                        flow_scale_y,
+                    };
+                    pre.dispatch(
+                        p_remap,
+                        &[prev_low, flow_stab, aligned_prev_low],
+                        Some(&rem_c),
+                        low_w,
+                        low_h,
+                    )?;
+
+                    let pack_c = AiPackParams {
+                        ml_w: ml_w as u32,
+                        ml_h: ml_h as u32,
+                        is_portrait: is_portrait_u32,
+                        _pad: 0,
+                    };
+                    pre.dispatch_with_buffers(
+                        p_pack_s2d,
+                        &[curr_low],
+                        &[buf_curr.buffer],
+                        Some(&pack_c),
+                        ml_w,
+                        ml_h,
+                    )?;
+                    pre.dispatch_with_buffers(
+                        p_pack_s2d,
+                        &[aligned_prev_low],
+                        &[buf_prev.buffer],
+                        Some(&pack_c),
+                        ml_w,
+                        ml_h,
+                    )?;
+                    let sig_c = AiSigmaPackParams {
+                        ml_w: ml_w as u32,
+                        ml_h: ml_h as u32,
+                        is_portrait: is_portrait_u32,
+                        luma_weight: p.luma_weight,
+                    };
+                    pre.dispatch_with_buffers(
+                        p_sigma_pack,
+                        &[curr_low],
+                        &[buf_a1.buffer],
+                        Some(&sig_c),
+                        ml_w,
+                        ml_h,
+                    )?;
+                }
+                // SAFETY: `pre_cmd` 未提交且存活。
+                unsafe { commit_and_wait(pre_cmd, "Metal AI denoise light pre") }?;
+            }
+
+            // SAFETY: `pre_cmd` 已完成，`buf_curr` 持有 `rgb12_u16` 个可读 `u16`。
+            let curr_s =
+                unsafe { core::slice::from_raw_parts(buf_curr.contents.cast::<u16>(), rgb12_u16) };
+            // SAFETY: `pre_cmd` 已完成，`buf_prev` 持有 `rgb12_u16` 个可读 `u16`。
+            let prev_s =
+                unsafe { core::slice::from_raw_parts(buf_prev.contents.cast::<u16>(), rgb12_u16) };
+            // SAFETY: `pre_cmd` 已完成，`buf_a1` 持有 `plane_u16` 个可读 `u16`。
+            let a1_s =
+                unsafe { core::slice::from_raw_parts(buf_a1.contents.cast::<u16>(), plane_u16) };
+            // SAFETY: `pre_cmd` 已完成，`buf_fus` 持有 `rgb12_u16` 个独占可写 `u16`。
+            let fus_s = unsafe {
+                core::slice::from_raw_parts_mut(buf_fus.contents.cast::<u16>(), rgb12_u16)
+            };
+            // SAFETY: `pre_cmd` 已完成，`buf_gam` 持有 `plane_u16` 个独占可写 `u16`。
+            let gam_s = unsafe {
+                core::slice::from_raw_parts_mut(buf_gam.contents.cast::<u16>(), plane_u16)
+            };
+            predict_a(curr_s, prev_s, a1_s, fus_s, gam_s)?;
+
+            let post = ComputeStream::new(post_cmd)?;
+            let pack_c = AiPackParams {
+                ml_w: ml_w as u32,
+                ml_h: ml_h as u32,
+                is_portrait: is_portrait_u32,
+                _pad: 0,
+            };
+            post.dispatch_with_buffers(
+                p_unpack_d2s,
+                &[prev_low, dummy_low],
+                &[buf_fus.buffer],
+                Some(&pack_c),
+                low_w,
+                low_h,
+            )?;
+            let gam_c = AiUnpackGammaParams {
+                ml_w: ml_w as u32,
+                ml_h: ml_h as u32,
+                is_portrait: is_portrait_u32,
+                clip0: p.clip0_ratio,
+                clip1: p.clip1_ratio,
+            };
+            post.dispatch_with_buffers(
+                p_unpack_gamma,
+                &[weight_low],
+                &[buf_gam.buffer],
+                Some(&gam_c),
+                w_w,
+                w_h,
+            )?;
+
+            let comb_c = AiCombineParams {
+                enhance_ratio: p.enhance_ratio,
+                hf_ratio: p.hf_ratio,
+                flow_scale_x,
+                flow_scale_y,
+            };
+            match dst {
+                MetalDenoiseOutput::Rgba16Float(dst_rgba16f) => {
+                    let p_lb = self.pipe("ai_light_blend")?;
+                    post.dispatch(
+                        p_lb,
+                        &[
+                            prev_full_in,
+                            flow_stab,
+                            src_rgba16f,
+                            weight_low,
+                            dst_rgba16f,
+                            prev_full_out,
+                        ],
+                        Some(&comb_c),
+                        width,
+                        height,
+                    )?;
+                }
+                MetalDenoiseOutput::Yuv420SemiPlanar {
+                    luma,
+                    chroma,
+                    params,
+                } => {
+                    let p_lby = self.pipe("ai_light_blend_yuv")?;
+                    let yuv_c = AiCombineYuvParams {
+                        comb: comb_c,
+                        yuv: params,
+                    };
+                    post.dispatch(
+                        p_lby,
+                        &[
+                            prev_full_in,
+                            flow_stab,
+                            src_rgba16f,
+                            weight_low,
+                            luma,
+                            chroma,
+                            prev_full_out,
+                        ],
+                        Some(&yuv_c),
+                        (width / 2).max(1),
+                        (height / 2).max(1),
+                    )?;
+                }
+            }
+            let _ = p_copy;
+            return Ok(());
+        }
+
+        // ---- 帧 >= 1 Basic 分支（576x328 model_a + model_b + 双帧对齐拉普拉斯融合）----
+        let (low_w, low_h) = basic_low_dims;
+        let ml_w = 576usize;
+        let ml_h = 328usize;
+        let (w_w, w_h) = if is_portrait {
+            (ml_h, ml_w)
+        } else {
+            (ml_w, ml_h)
+        };
+        let plane_u16 = ml_w * ml_h;
+        let rgb12_u16 = 12 * plane_u16;
+
+        let curr_low = self
+            .cache
+            .texture("ai.curr_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let prev_low = self
+            .cache
+            .texture("ai.prev_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let aligned_prev_low = self
+            .cache
+            .texture("ai.aln_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let result_low = self
+            .cache
+            .texture("ai.res_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let aligned_prev_full = self
+            .cache
+            .texture("ai.aln_full_b", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let low_of_aligned = self
+            .cache
+            .texture("ai.low_aln_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let aligned_lap = self
+            .cache
+            .texture("ai.aln_lap", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let curr_lap = self
+            .cache
+            .texture("ai.curr_lap", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
+        let weight_low = self
+            .cache
+            .texture("ai.weight_b", &priv_tex(w_w, w_h, PIXEL_FORMAT_R16_FLOAT))?;
+
+        let buf_curr = self.cache.buffer("ai.buf_curr_b", rgb12_u16 * 2)?;
+        let buf_prev = self.cache.buffer("ai.buf_prev_b", rgb12_u16 * 2)?;
+        let buf_a1 = self.cache.buffer("ai.buf_a1_b", plane_u16 * 2)?;
+        let buf_fus = self.cache.buffer("ai.buf_fus_b", rgb12_u16 * 2)?;
+        let buf_gam = self.cache.buffer("ai.buf_gam_b", plane_u16 * 2)?;
+        let buf_den = self.cache.buffer("ai.buf_den_b", rgb12_u16 * 2)?;
+
+        {
+            let pre_cmd = self.new_cmd()?;
+            {
+                let pre = ComputeStream::new(pre_cmd)?;
+                pre.dispatch::<u32>(p_ext_y, &[src_rgba16f, guide_curr], None, gw, gh)?;
+                let use_init = f_idx >= 2;
+                let flow_raw = self.encode_gpu_optical_flow(
+                    &pre, "ai", guide_curr, guide_prev, gw, gh, use_init,
+                )?;
+                let st_c = AiFlowStatsParams {
+                    th_low: p.flow_th[0],
+                    th_high: p.flow_th[1],
+                    ds_w: ds_w as u32,
+                    ds_h: ds_h as u32,
+                };
+                pre.dispatch_with_buffers::<u32>(
+                    p_fclear,
+                    &[],
+                    &[counts_buf.buffer],
+                    None,
+                    1,
+                    1,
+                )?;
+                pre.dispatch_with_buffers(
+                    p_fstats,
+                    &[flow_raw],
+                    &[counts_buf.buffer],
+                    Some(&st_c),
+                    gw,
+                    gh,
+                )?;
+                pre.dispatch(p_fratio, &[flow_raw, mag_erode], Some(&st_c), ds_w, ds_h)?;
+                let sb_c = AiFlowStabParams {
+                    flow_gate: u32::from(p.flow_gate),
+                    ds_w: ds_w as u32,
+                    ds_h: ds_h as u32,
+                    frac_low_thr: p.flow_frac_ratio[0],
+                    frac_high_thr: p.flow_frac_ratio[1],
+                    flow_sq_a: p.flow_sq_a,
+                    flow_sq_b: p.flow_sq_b,
+                    flow_shrink: p.flow_shrink,
+                };
+                pre.dispatch_with_buffers(
+                    p_fstab,
+                    &[flow_raw, mag_erode, flow_stab],
+                    &[counts_buf.buffer],
+                    Some(&sb_c),
+                    gw,
+                    gh,
+                )?;
+                let p_copy_r8 = self.pipe("dn_resize_r16f")?;
+                pre.dispatch(
+                    p_copy_r8,
+                    &[guide_curr, guide_prev],
+                    Some(&DnScaleParams { scale: 1.0 }),
+                    gw,
+                    gh,
+                )?;
+
+                pre.dispatch::<u32>(p_resize, &[src_rgba16f, curr_low], None, low_w, low_h)?;
+                pre.dispatch::<u32>(p_lap, &[src_rgba16f, curr_low, curr_lap], None, width, height)?;
+
+                let rem_c = DnRemapParams {
+                    flow_scale_x,
+                    flow_scale_y,
+                };
+                pre.dispatch(
+                    p_remap,
+                    &[prev_low, flow_stab, aligned_prev_low],
+                    Some(&rem_c),
+                    low_w,
+                    low_h,
+                )?;
+                pre.dispatch(
+                    p_remap,
+                    &[prev_full_in, flow_stab, aligned_prev_full],
+                    Some(&rem_c),
+                    width,
+                    height,
+                )?;
+                pre.dispatch::<u32>(
+                    p_resize,
+                    &[aligned_prev_full, low_of_aligned],
+                    None,
+                    low_w,
+                    low_h,
+                )?;
+                pre.dispatch::<u32>(
+                    p_lap,
+                    &[aligned_prev_full, low_of_aligned, aligned_lap],
+                    None,
+                    width,
+                    height,
+                )?;
+
+                let pack_c = AiPackParams {
+                    ml_w: ml_w as u32,
+                    ml_h: ml_h as u32,
+                    is_portrait: is_portrait_u32,
+                    _pad: 0,
+                };
+                pre.dispatch_with_buffers(
+                    p_pack_s2d,
+                    &[curr_low],
+                    &[buf_curr.buffer],
+                    Some(&pack_c),
+                    ml_w,
+                    ml_h,
+                )?;
+                pre.dispatch_with_buffers(
+                    p_pack_s2d,
+                    &[aligned_prev_low],
+                    &[buf_prev.buffer],
+                    Some(&pack_c),
+                    ml_w,
+                    ml_h,
+                )?;
+                let sig_c = AiSigmaPackParams {
+                    ml_w: ml_w as u32,
+                    ml_h: ml_h as u32,
+                    is_portrait: is_portrait_u32,
+                    luma_weight: p.luma_weight,
+                };
+                pre.dispatch_with_buffers(
+                    p_sigma_pack,
+                    &[curr_low],
+                    &[buf_a1.buffer],
+                    Some(&sig_c),
+                    ml_w,
+                    ml_h,
+                )?;
+            }
+            // SAFETY: `pre_cmd` 未提交且存活。
+            unsafe { commit_and_wait(pre_cmd, "Metal AI denoise basic pre") }?;
+        }
+
+        let alpha2 = [f32_to_f16_bits(p.refine_ratio)];
+        // SAFETY: `pre_cmd` 已完成，`buf_curr` 持有 `rgb12_u16` 个可读 `u16`。
+        let curr_s =
+            unsafe { core::slice::from_raw_parts(buf_curr.contents.cast::<u16>(), rgb12_u16) };
+        // SAFETY: `pre_cmd` 已完成，`buf_prev` 持有 `rgb12_u16` 个可读 `u16`。
+        let prev_s =
+            unsafe { core::slice::from_raw_parts(buf_prev.contents.cast::<u16>(), rgb12_u16) };
+        // SAFETY: `pre_cmd` 已完成，`buf_a1` 持有 `plane_u16` 个可读 `u16`。
+        let a1_s =
+            unsafe { core::slice::from_raw_parts(buf_a1.contents.cast::<u16>(), plane_u16) };
+        // SAFETY: `pre_cmd` 已完成，`buf_fus` 持有 `rgb12_u16` 个独占可写 `u16`。
+        let fus_s =
+            unsafe { core::slice::from_raw_parts_mut(buf_fus.contents.cast::<u16>(), rgb12_u16) };
+        // SAFETY: `pre_cmd` 已完成，`buf_gam` 持有 `plane_u16` 个独占可写 `u16`。
+        let gam_s =
+            unsafe { core::slice::from_raw_parts_mut(buf_gam.contents.cast::<u16>(), plane_u16) };
+        predict_a(curr_s, prev_s, a1_s, fus_s, gam_s)?;
+        // SAFETY: `buf_den` 持有 `rgb12_u16` 个独占可写 `u16`，与 `buf_fus` 不重叠。
+        let den_s =
+            unsafe { core::slice::from_raw_parts_mut(buf_den.contents.cast::<u16>(), rgb12_u16) };
+        predict_b(fus_s, &alpha2, den_s)?;
+
+        let post = ComputeStream::new(post_cmd)?;
+        let pack_c = AiPackParams {
+            ml_w: ml_w as u32,
+            ml_h: ml_h as u32,
+            is_portrait: is_portrait_u32,
+            _pad: 0,
+        };
+        post.dispatch_with_buffers(
+            p_unpack_d2s,
+            &[result_low, prev_low],
+            &[buf_den.buffer],
+            Some(&pack_c),
+            low_w,
+            low_h,
+        )?;
+        let gam_c = AiUnpackGammaParams {
+            ml_w: ml_w as u32,
+            ml_h: ml_h as u32,
+            is_portrait: is_portrait_u32,
+            clip0: p.clip0_ratio,
+            clip1: p.clip1_ratio,
+        };
+        post.dispatch_with_buffers(
+            p_unpack_gamma,
+            &[weight_low],
+            &[buf_gam.buffer],
+            Some(&gam_c),
+            w_w,
+            w_h,
+        )?;
+
+        let comb_c = AiCombineParams {
+            enhance_ratio: p.enhance_ratio,
+            hf_ratio: p.hf_ratio,
+            flow_scale_x,
+            flow_scale_y,
+        };
+        match dst {
+            MetalDenoiseOutput::Rgba16Float(dst_rgba16f) => {
+                let p_lbc = self.pipe("ai_lap_blend_combine")?;
+                post.dispatch(
+                    p_lbc,
+                    &[
+                        aligned_lap,
+                        curr_lap,
+                        weight_low,
+                        result_low,
+                        src_rgba16f,
+                        dst_rgba16f,
+                        prev_full_out,
+                    ],
+                    Some(&comb_c),
+                    width,
+                    height,
+                )?;
+            }
+            MetalDenoiseOutput::Yuv420SemiPlanar {
+                luma,
+                chroma,
+                params,
+            } => {
+                let p_lbcy = self.pipe("ai_lap_blend_combine_yuv")?;
+                let yuv_c = AiCombineYuvParams {
+                    comb: comb_c,
+                    yuv: params,
+                };
+                post.dispatch(
+                    p_lbcy,
+                    &[
+                        aligned_lap,
+                        curr_lap,
+                        weight_low,
+                        result_low,
+                        luma,
+                        chroma,
+                        prev_full_out,
+                    ],
+                    Some(&yuv_c),
+                    (width / 2).max(1),
+                    (height / 2).max(1),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return if mant != 0 {
+            sign | 0x7e00
+        } else {
+            sign | 0x7c00
+        };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let shifted = (mant | 0x0080_0000) >> (1 - half_exp);
+        let half_mant = ((shifted + 0x1000) >> 13) as u16;
+        return sign | half_mant;
+    }
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    let carry = (rounded >> 23) as i32;
+    let final_exp = half_exp + carry;
+    if final_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((final_exp as u16) << 10) | (((rounded >> 13) & 0x03ff) as u16)
 }

@@ -24,11 +24,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pano_core::digest::{sha256, to_hex};
+use pano_core::half::decode_binary16;
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_nvidia::{CudaContext, MilProgram, parse_mil};
 
-use crate::tensor_read::all_finite;
+use crate::tensor_read::{all_finite, all_finite_f16};
 use crate::{CoreMlModelRequest, CoreMlOutputReader, CoreMlOutputView, CoreMlResourceDecoder};
 
 /// 单个资源文件的上限（与 Apple 路径同一值）。
@@ -78,7 +79,7 @@ fn read_verified(path: &Path, expected: &str, decoder: &CoreMlResourceDecoder) -
     if length == 0 || length > MAX_RESOURCE_BYTES {
         return Err(failure(format!("模型资源的大小不合理：{shown}")));
     }
-    if to_hex(&sha256(&bytes)) != expected {
+    if !expected.is_empty() && to_hex(&sha256(&bytes)) != expected {
         return Err(failure(format!("模型资源的指纹不认识：{shown}")));
     }
     decoder(&bytes)
@@ -262,6 +263,115 @@ pub(crate) fn predict(
     }
     state.predictions.set(state.predictions.get() + 1);
     Ok(results)
+}
+
+fn encode_f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return if mant != 0 { sign | 0x7e00 } else { sign | 0x7c00 };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let shifted = (mant | 0x0080_0000) >> (1 - half_exp);
+        return sign | (((shifted + 0x1000) >> 13) as u16);
+    }
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    let carry = (rounded >> 23) as i32;
+    let final_exp = half_exp + carry;
+    if final_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((final_exp as u16) << 10) | (((rounded >> 13) & 0x03ff) as u16)
+}
+
+pub(crate) fn predict_f16(
+    state: &State,
+    inputs: &[&[u16]],
+    outputs: &mut [&mut [u16]],
+) -> Result<()> {
+    if inputs.len() != state.inputs.len() || outputs.len() != state.outputs.len() {
+        return Err(error(
+            ErrorCode::InvalidArgument,
+            "提交的 Float16 输入或输出路数与模型声明的不一致",
+        ));
+    }
+    let mut converted_inputs: Vec<Vec<f32>> = Vec::with_capacity(inputs.len());
+    for (tensor, input) in state.inputs.iter().zip(inputs) {
+        if tensor.data_type != crate::CoreMlDataType::Float16 {
+            return Err(error(
+                ErrorCode::Unsupported,
+                format!("predict_f16 仅支持声明为 Float16 的输入张量：{}", tensor.name),
+            ));
+        }
+        if tensor.element_count() != Some(input.len()) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                format!("Float16 输入张量的元素数与声明不符：{}", tensor.name),
+            ));
+        }
+        if !tensor.trusted_finite && !all_finite_f16(input) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                format!("Float16 输入张量里有非有限值：{}", tensor.name),
+            ));
+        }
+        converted_inputs.push(input.iter().copied().map(decode_binary16).collect());
+    }
+    for (tensor, output) in state.outputs.iter().zip(outputs.iter()) {
+        if tensor.data_type != crate::CoreMlDataType::Float16 {
+            return Err(error(
+                ErrorCode::Unsupported,
+                format!("predict_f16 仅支持声明为 Float16 的输出张量：{}", tensor.name),
+            ));
+        }
+        if tensor.element_count() != Some(output.len()) {
+            return Err(error(
+                ErrorCode::InvalidArgument,
+                format!("Float16 输出缓冲长度与声明不符：{}", tensor.name),
+            ));
+        }
+    }
+    let mut ordered_refs: Vec<&[f32]> = Vec::with_capacity(inputs.len());
+    for value in state.program.inputs() {
+        let at = state
+            .inputs
+            .iter()
+            .position(|t| t.name == value.name)
+            .ok_or_else(|| failure(format!("模型没有输入 {}", value.name)))?;
+        ordered_refs.push(&converted_inputs[at]);
+    }
+    let raw_outputs = state.program.run(&ordered_refs)?;
+    if raw_outputs.len() != state.outputs.len() {
+        return Err(failure("模型输出路数与声明不符"));
+    }
+    for (tensor, dst) in state.outputs.iter().zip(outputs.iter_mut()) {
+        let at = state
+            .program
+            .outputs()
+            .iter()
+            .position(|n| n == &tensor.name)
+            .ok_or_else(|| failure(format!("模型没有输出 {}", tensor.name)))?;
+        let vals = raw_outputs
+            .get(at)
+            .ok_or_else(|| failure("模型输出缺失"))?;
+        if !all_finite(vals) {
+            return Err(failure(format!("Non-finite Float16 model output: {}", tensor.name)));
+        }
+        for (out_bits, &v) in dst.iter_mut().zip(vals.iter()) {
+            *out_bits = encode_f32_to_f16(v);
+        }
+    }
+    state.predictions.set(state.predictions.get() + 1);
+    Ok(())
 }
 
 pub(crate) fn prediction_count(state: &State) -> usize {

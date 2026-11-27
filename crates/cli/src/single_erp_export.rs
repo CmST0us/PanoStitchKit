@@ -276,16 +276,19 @@ pub(crate) fn run_single_stream_export(
             Vec::new()
         };
         let ext_ft = DenoiseFrameSchedule::discover_external_dir(&options.resource_root);
-        let sched = Arc::new(DenoiseFrameSchedule::new(
-            options.denoise,
-            schema,
-            fps_f32,
-            out_w as u32,
-            iso_adrc,
-            Vec::new(),
-            (60.0, 1.0),
-            ext_ft.as_deref(),
-        ));
+        let sched = Arc::new(
+            DenoiseFrameSchedule::new(
+                options.denoise,
+                schema,
+                fps_f32,
+                out_w as u32,
+                iso_adrc,
+                Vec::new(),
+                (60.0, 1.0),
+                ext_ft.as_deref(),
+            )
+            .with_source_width(info.width),
+        );
         report!(
             "单轨全景启用空时域降噪：{}（{}）",
             options.denoise.display_zh(),

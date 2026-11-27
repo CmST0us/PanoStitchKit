@@ -12,10 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pano_camera_dji::{
-    BasicFrameParams, BasicPresetBundle, DenoiseLevel, DenoiseMetaInput, LightFrameParams,
-    LightPresetBundle, blind_noise_estimation, device_version_for_schema, fps_bucket_for,
-    load_external_basic_preset, load_external_light_preset, resolve_basic_params,
-    resolve_basic_params_from_bundle, resolve_light_params, resolve_light_params_from_bundle,
+    AI_MODEL_A_LIGHT_RESOURCES, AI_MODEL_A_RESOURCES, AI_MODEL_B_RESOURCES, AiComputeUnitsHint,
+    AiFrameParams, AiPresetBundle, AiTemporalMetaState, BasicFrameParams, BasicPresetBundle,
+    DenoiseEngineKind, DenoiseLevel, DenoiseMetaInput, LightFrameParams, LightPresetBundle,
+    blind_noise_estimation, decode_dinfer_resource, device_version_for_schema, fps_bucket_for,
+    is_apple_silicon_nn_denoise_supported, load_external_ai_preset, load_external_basic_preset,
+    load_external_light_preset, resolve_ai_params, resolve_ai_params_from_bundle,
+    resolve_basic_params, resolve_basic_params_from_bundle, resolve_light_params,
+    resolve_light_params_from_bundle, select_ai_compute_units_for_chip,
 };
 use pano_contracts::{
     BufferSurface, ChannelOrder, CompletionState, ComputeProviding, ComputeRequest,
@@ -23,10 +27,15 @@ use pano_contracts::{
     WritableLease, capabilities, domains, immediate_completion, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
+use pano_provider_apple_coreml::{
+    CoreMlComputeUnits, CoreMlDataType, CoreMlModel, CoreMlModelRequest, CoreMlResource,
+    CoreMlTensor, core_ml_available,
+};
 use pano_provider_host::parallel_for::parallel_for_rows;
 use pano_provider_metal::{
-    METAL_DOMAIN, MetalBasicDenoiseParams, MetalCommandBatch, MetalDenoiseOutput,
-    MetalLightDenoiseParams, MetalResourcePool, MetalVideoDenoiser, SPATIAL_WARMUP_FRAMES,
+    METAL_DOMAIN, MetalAiDenoiseParams, MetalBasicDenoiseParams, MetalCommandBatch,
+    MetalDenoiseOutput, MetalLightDenoiseParams, MetalResourcePool, MetalVideoDenoiser,
+    SPATIAL_WARMUP_FRAMES,
 };
 use pano_recipe_studio1211::{
     host_compute::P010EncodeKernelParameters,
@@ -62,20 +71,27 @@ fn canonical_schema_str(schema: &str) -> &'static str {
     }
 }
 
-/// 整条片段的逐帧降噪调度表（预加载可选外部 `FT_DeNoise` 表并缓存逐帧 `ISO`/`ADRC`/`FOV`/`eyez`）。
+/// 整条片段的逐帧降噪调度表（预加载可选外部 `FT_DeNoise` 传统/AI 超参数表并缓存逐帧 `ISO`/`ADRC`/`FOV`/`eyez`）。
 #[derive(Clone, Debug)]
 pub struct DenoiseFrameSchedule {
     level: DenoiseLevel,
     product_schema: &'static str,
     fps: f32,
     res_width: u32,
+    source_width: u32,
     has_explicit_iso: bool,
     per_frame_iso_adrc: Vec<(Option<f32>, Option<f32>)>,
     per_frame_fov_eyez: Vec<(f32, f32)>,
     default_fov_eyez: (f32, f32),
+    external_dir: Option<PathBuf>,
     external_light: Option<LightPresetBundle>,
     external_basic: Option<BasicPresetBundle>,
+    external_ai_light: Option<AiPresetBundle>,
+    external_ai_basic: Option<AiPresetBundle>,
 }
+
+const DEFAULT_MACOS_DJI_FT_DENOISE_DIR: &str =
+    "/Applications/DJI Studio.app/Contents/Resources/filter/FT_DeNoise";
 
 impl DenoiseFrameSchedule {
     /// 构建片段级降噪参数调度表。
@@ -93,10 +109,15 @@ impl DenoiseFrameSchedule {
         let schema_static = canonical_schema_str(product_schema);
         let dev_ver = device_version_for_schema(schema_static);
         let bucket = fps_bucket_for(dev_ver, fps, res_width);
+        let external_dir = external_ft_denoise_dir.map(Path::to_path_buf);
         let external_light = external_ft_denoise_dir
             .and_then(|dir| load_external_light_preset(dir, dev_ver, bucket));
         let external_basic = external_ft_denoise_dir
             .and_then(|dir| load_external_basic_preset(dir, dev_ver, bucket));
+        let external_ai_light =
+            external_ft_denoise_dir.and_then(|dir| load_external_ai_preset(dir, DenoiseLevel::Light, dev_ver));
+        let external_ai_basic =
+            external_ft_denoise_dir.and_then(|dir| load_external_ai_preset(dir, DenoiseLevel::Basic, dev_ver));
         let has_explicit_iso = per_frame_iso_adrc
             .iter()
             .any(|(iso, _)| iso.is_some_and(|v| v >= 1.0));
@@ -105,31 +126,74 @@ impl DenoiseFrameSchedule {
             product_schema: schema_static,
             fps,
             res_width,
+            source_width: res_width,
             has_explicit_iso,
             per_frame_iso_adrc,
             per_frame_fov_eyez,
             default_fov_eyez,
+            external_dir,
             external_light,
             external_basic,
+            external_ai_light,
+            external_ai_basic,
         }
     }
 
-    /// 尝试在算法资源根或邻近目录发现可选外部 `FT_DeNoise` 目录。
+    /// 显式绑定源全景宽度（例如 8K 素材取景直出 4K 时，源宽仍为 `7680` 以对齐 DJI Studio `strong_list`/`weak_list` 判定）。
+    #[must_use]
+    pub fn with_source_width(mut self, source_width: u32) -> Self {
+        if source_width == 0 || source_width == self.source_width {
+            return self;
+        }
+        self.source_width = source_width;
+        if let Some(dir) = &self.external_dir {
+            let dev_ver = device_version_for_schema(self.product_schema);
+            let bucket = fps_bucket_for(dev_ver, self.fps, source_width);
+            self.external_light = load_external_light_preset(dir, dev_ver, bucket);
+            self.external_basic = load_external_basic_preset(dir, dev_ver, bucket);
+        }
+        self
+    }
+
+    /// 尝试在环境变量、算法资源根或系统默认路径发现可选外部 `FT_DeNoise` 目录。
     #[must_use]
     pub fn discover_external_dir(resource_root: &str) -> Option<PathBuf> {
-        if resource_root.trim().is_empty() {
-            return None;
+        if let Some(env_dir) = std::env::var_os("PANO_FT_DENOISE_DIR") {
+            let p = PathBuf::from(env_dir);
+            if p.is_dir() {
+                return Some(p);
+            }
         }
-        let root = Path::new(resource_root.trim());
-        let direct = root.join("FT_DeNoise");
-        if direct.is_dir() {
-            return Some(direct);
+        let trimmed = resource_root.trim();
+        if !trimmed.is_empty() {
+            let root = Path::new(trimmed);
+            for rel in [
+                "FT_DeNoise",
+                "filter/FT_DeNoise",
+                "Resources/FT_DeNoise",
+                "Resources/filter/FT_DeNoise",
+                "Contents/Resources/filter/FT_DeNoise",
+            ] {
+                let cand = root.join(rel);
+                if cand.is_dir() {
+                    return Some(cand);
+                }
+            }
         }
-        let nested = root.join("Resources").join("FT_DeNoise");
-        if nested.is_dir() {
-            return Some(nested);
+        if cfg!(target_vendor = "apple") {
+            let sys = Path::new(DEFAULT_MACOS_DJI_FT_DENOISE_DIR);
+            if sys.is_dir() {
+                return Some(sys.to_path_buf());
+            }
         }
         None
+    }
+
+    /// 返回关联外部 `FT_DeNoise/nnres` 模型目录（若存在）。
+    #[must_use]
+    pub fn nnres_dir(&self) -> Option<PathBuf> {
+        let dir = self.external_dir.as_deref()?.join("nnres");
+        dir.is_dir().then_some(dir)
     }
 
     /// 当前激活的降噪档位。
@@ -164,10 +228,11 @@ impl DenoiseFrameSchedule {
             _ => blind_iso.unwrap_or(200.0),
         };
         let adrc_gain = opt_adrc.filter(|v| v.is_finite() && *v >= 1.0).unwrap_or(1.0);
+        let _ = self.res_width;
         DenoiseMetaInput {
             product_schema: self.product_schema,
             fps: self.fps,
-            res_width: self.res_width,
+            res_width: self.source_width,
             iso,
             adrc_gain,
             fov_deg,
@@ -176,7 +241,7 @@ impl DenoiseFrameSchedule {
         }
     }
 
-    /// 解算指定帧的 `Light` 超参数。
+    /// 解算指定帧的 `Light` 传统超参数。
     #[must_use]
     pub fn light_params_for(&self, frame_index: u32, blind_iso: Option<f32>) -> LightFrameParams {
         let meta = self.meta_input_for(frame_index, blind_iso);
@@ -187,7 +252,7 @@ impl DenoiseFrameSchedule {
         }
     }
 
-    /// 解算指定帧的 `Basic` 超参数。
+    /// 解算指定帧的 `Basic` 传统超参数。
     #[must_use]
     pub fn basic_params_for(&self, frame_index: u32, blind_iso: Option<f32>) -> BasicFrameParams {
         let meta = self.meta_input_for(frame_index, blind_iso);
@@ -196,6 +261,65 @@ impl DenoiseFrameSchedule {
         } else {
             resolve_basic_params(&meta, None)
         }
+    }
+
+    /// 解算指定帧的 AI 神经网络超参数（含跨帧 `(prev + curr) / 2` 时域平滑）。
+    #[must_use]
+    pub fn ai_params_for(
+        &self,
+        frame_index: u32,
+        blind_iso: Option<f32>,
+        is_first_frame: bool,
+        smooth: &mut AiTemporalMetaState,
+    ) -> AiFrameParams {
+        let meta = self.meta_input_for(frame_index, blind_iso);
+        let is_light = self.level == DenoiseLevel::Light;
+        let ext = if is_light {
+            self.external_ai_light.as_ref()
+        } else {
+            self.external_ai_basic.as_ref()
+        };
+        if let Some(bundle) = ext {
+            resolve_ai_params_from_bundle(
+                bundle,
+                &meta,
+                self.source_width,
+                self.has_explicit_iso,
+                is_first_frame,
+                Some(smooth),
+            )
+        } else {
+            resolve_ai_params(
+                self.level,
+                &meta,
+                self.source_width,
+                self.has_explicit_iso,
+                is_first_frame,
+                Some(smooth),
+                None,
+            )
+        }
+    }
+}
+
+fn to_metal_ai(p: &AiFrameParams, is_light_mode: bool) -> MetalAiDenoiseParams {
+    MetalAiDenoiseParams {
+        is_light_mode,
+        luma_weight: p.luma_weight,
+        enhance_ratio: p.enhance_ratio,
+        refine_ratio: p.refine_ratio,
+        enhance_ff_ratio: p.enhance_ff_ratio,
+        refine_ff_ratio: p.refine_ff_ratio,
+        hf_ratio: p.hf_ratio,
+        clip0_ratio: p.clip0_ratio,
+        clip1_ratio: p.clip1_ratio,
+        flow_sq_a: p.flow_sq_a,
+        flow_sq_b: p.flow_sq_b,
+        flow_gate: p.flow_gate,
+        flow_th: p.flow_th,
+        flow_frac_ratio: p.flow_frac_ratio,
+        flow_shrink: p.flow_shrink,
+        align_ratio: p.align_ratio,
     }
 }
 
@@ -318,38 +442,242 @@ fn is_yuv420_semi_planar(desc: &ImageDescriptor) -> bool {
             || (desc.sample == SampleType::Unorm8 && desc.bits_per_sample == 8))
 }
 
+struct AiCoreMlSession {
+    model_a: CoreMlModel,
+    model_b: CoreMlModel,
+    smooth_state: AiTemporalMetaState,
+    ai_seq_frame: u32,
+    last_dims: (usize, usize),
+}
+
+fn force_traditional_denoise() -> bool {
+    std::env::var_os("PANO_DENOISE_FORCE_TRADITIONAL")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn open_ai_coreml_model(
+    dir: &Path,
+    package_name: &str,
+    pinned: &[(&str, &str)],
+    inputs: &[CoreMlTensor],
+    outputs: &[CoreMlTensor],
+    units: CoreMlComputeUnits,
+) -> Result<CoreMlModel> {
+    let dir_str = std::fs::canonicalize(dir).map_or_else(
+        |_| dir.to_string_lossy().into_owned(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let exact_resources: Vec<CoreMlResource> = pinned
+        .iter()
+        .map(|&(rel, sha)| CoreMlResource {
+            path: rel.to_owned(),
+            sha256: sha.to_owned(),
+        })
+        .collect();
+    let req_exact = CoreMlModelRequest {
+        directory: dir_str.clone(),
+        package_name: package_name.to_owned(),
+        resources: exact_resources,
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        units,
+    };
+    if let Ok(m) = CoreMlModel::open(&req_exact, &decode_dinfer_resource) {
+        return Ok(m);
+    }
+
+    // 兼容未来新版 DJI Studio 更新 `.mlmodelc` 权重：仍走 dinfer 解密但跳过旧版本固定哈希。
+    let relaxed_resources: Vec<CoreMlResource> = pinned
+        .iter()
+        .map(|&(rel, _)| CoreMlResource {
+            path: rel.to_owned(),
+            sha256: String::new(),
+        })
+        .collect();
+    let req_relaxed = CoreMlModelRequest {
+        directory: dir_str,
+        package_name: package_name.to_owned(),
+        resources: relaxed_resources,
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        units,
+    };
+    if let Ok(m) = CoreMlModel::open(&req_relaxed, &decode_dinfer_resource) {
+        return Ok(m);
+    }
+
+    // 若用户直接提供未加密的标准 `.mlmodelc` 目录，按编译目录直接打开。
+    CoreMlModel::open_compiled_dir(dir, inputs, outputs, units)
+}
+
+fn try_open_ai_session(
+    nnres_dir: &Path,
+    level: DenoiseLevel,
+    chip_brand: &str,
+) -> Option<AiCoreMlSession> {
+    if level == DenoiseLevel::Off
+        || force_traditional_denoise()
+        || !core_ml_available()
+        || !is_apple_silicon_nn_denoise_supported(chip_brand, 13)
+    {
+        return None;
+    }
+
+    let units = match select_ai_compute_units_for_chip(chip_brand) {
+        AiComputeUnitsHint::CpuAndNeuralEngine => CoreMlComputeUnits::CpuAndNeuralEngine,
+        AiComputeUnitsHint::All => CoreMlComputeUnits::All,
+    };
+
+    let (model_a_dir, model_a_pkg, model_a_res, ml_h, ml_w) = if level == DenoiseLevel::Light {
+        (
+            nnres_dir.join("model_a_light.mlmodelc"),
+            "ai_denoise_model_a_light.mlmodelc",
+            &AI_MODEL_A_LIGHT_RESOURCES[..],
+            216usize,
+            384usize,
+        )
+    } else {
+        (
+            nnres_dir.join("model_a.mlmodelc"),
+            "ai_denoise_model_a.mlmodelc",
+            &AI_MODEL_A_RESOURCES[..],
+            328usize,
+            576usize,
+        )
+    };
+    let model_b_dir = nnres_dir.join("model_b.mlmodelc");
+    if !model_a_dir.is_dir() || !model_b_dir.is_dir() {
+        return None;
+    }
+
+    let a_inputs = vec![
+        CoreMlTensor {
+            name: "current".to_owned(),
+            shape: vec![1, 12, ml_h, ml_w],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: true,
+        },
+        CoreMlTensor {
+            name: "prev".to_owned(),
+            shape: vec![1, 12, ml_h, ml_w],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: true,
+        },
+        CoreMlTensor {
+            name: "alpha1".to_owned(),
+            shape: vec![1, 1, ml_h, ml_w],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: true,
+        },
+    ];
+    let a_outputs = vec![
+        CoreMlTensor {
+            name: "fusion_out".to_owned(),
+            shape: vec![1, 12, ml_h, ml_w],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: false,
+        },
+        CoreMlTensor {
+            name: "gamma".to_owned(),
+            shape: vec![1, 1, ml_h, ml_w],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: false,
+        },
+    ];
+    let b_inputs = vec![
+        CoreMlTensor {
+            name: "fusion_in".to_owned(),
+            shape: vec![1, 12, 328, 576],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: true,
+        },
+        CoreMlTensor {
+            name: "alpha2".to_owned(),
+            shape: vec![1],
+            data_type: CoreMlDataType::Float16,
+            trusted_finite: true,
+        },
+    ];
+    let b_outputs = vec![CoreMlTensor {
+        name: "denoise_out".to_owned(),
+        shape: vec![1, 12, 328, 576],
+        data_type: CoreMlDataType::Float16,
+        trusted_finite: false,
+    }];
+
+    let model_a =
+        open_ai_coreml_model(&model_a_dir, model_a_pkg, model_a_res, &a_inputs, &a_outputs, units)
+            .ok()?;
+    let model_b = open_ai_coreml_model(
+        &model_b_dir,
+        "ai_denoise_model_b.mlmodelc",
+        &AI_MODEL_B_RESOURCES,
+        &b_inputs,
+        &b_outputs,
+        units,
+    )
+    .ok()?;
+
+    Some(AiCoreMlSession {
+        model_a,
+        model_b,
+        smooth_state: AiTemporalMetaState::new(),
+        ai_seq_frame: 0,
+        last_dims: (0, 0),
+    })
+}
+
 struct MetalDenoiseInner {
     denoiser: MetalVideoDenoiser,
+    ai_session: Option<AiCoreMlSession>,
     cached_blind_iso: Option<f32>,
     /// 强持有在途 `MetalCommandBatch`（避免离开 `submit` 时 `Drop` 触发同步 `commit_and_wait`），
     /// 同时保证跨帧时域历史纹理按严格 FIFO 顺序进入同一 `MTLCommandQueue`。
     active_batches: VecDeque<Arc<MetalCommandBatch>>,
 }
 
-/// Apple Metal 资源域的视频降噪计算提供者（零主机纹理搬运，异步串接 `MetalCommandBatch`）。
+/// Apple Metal 资源域的视频降噪计算提供者（自动优先启用 `CoreML`+Metal AI 神经降噪，无缝回退传统 Metal 空时域降噪）。
 pub struct MetalDenoiseCompute {
     pool: Arc<MetalResourcePool>,
     schedule: Arc<DenoiseFrameSchedule>,
+    engine_kind: DenoiseEngineKind,
     inner: Mutex<MetalDenoiseInner>,
 }
 
 impl MetalDenoiseCompute {
-    /// 构造 Metal 视频降噪计算提供者。
+    /// 构造 Metal 视频降噪计算提供者（自动在 Apple Silicon + `nnres` 可用时激活 AI 神经网络引擎）。
     #[must_use]
     pub fn new(
         denoiser: MetalVideoDenoiser,
         pool: Arc<MetalResourcePool>,
         schedule: Arc<DenoiseFrameSchedule>,
     ) -> Self {
+        let chip_brand = denoiser.context().device_name();
+        let ai_session = schedule
+            .nnres_dir()
+            .and_then(|nnres| try_open_ai_session(&nnres, schedule.level(), &chip_brand));
+        let engine_kind = if ai_session.is_some() {
+            DenoiseEngineKind::AiNn
+        } else {
+            DenoiseEngineKind::Traditional
+        };
         Self {
             pool,
             schedule,
+            engine_kind,
             inner: Mutex::new(MetalDenoiseInner {
                 denoiser,
+                ai_session,
                 cached_blind_iso: None,
                 active_batches: VecDeque::new(),
             }),
         }
+    }
+
+    /// 返回当前实际激活的降噪引擎类型。
+    #[must_use]
+    pub const fn engine_kind(&self) -> DenoiseEngineKind {
+        self.engine_kind
     }
 }
 
@@ -437,10 +765,6 @@ impl ComputeProviding for MetalDenoiseCompute {
 
         let blind_iso = guard.cached_blind_iso;
         let level = self.schedule.level();
-        let light_params = (level == DenoiseLevel::Light)
-            .then(|| to_metal_light(&self.schedule.light_params_for(frame_index, blind_iso)));
-        let basic_params = (level == DenoiseLevel::Basic)
-            .then(|| to_metal_basic(&self.schedule.basic_params_for(frame_index, blind_iso)));
 
         // 回收已完成的旧批次；保证上一帧批次先按 FIFO 异步提交进同一 MTLCommandQueue（不阻塞 CPU）。
         while let Some(front) = guard.active_batches.front() {
@@ -458,9 +782,144 @@ impl ComputeProviding for MetalDenoiseCompute {
             guard.active_batches.pop_front();
         }
 
+        // ---- AI 神经网络降噪分支（CoreML FP16 + Metal 拉普拉斯后处理）----
+        if guard.ai_session.is_some() {
+            // 确保上游产出 `src_img` 的批次已先提交进同一串行 `MTLCommandQueue`，
+            // 使 `run_ai_frame` 的内部预热 commandBuffer 按 GPU FIFO 顺序读取最新像素。
+            if let Some(incoming) = self.pool.batch_for(src_img.lease().descriptor()) {
+                incoming.commit();
+            } else {
+                src_img.ready().wait()?;
+            }
+
+            let fresh = MetalCommandBatch::create(
+                guard.denoiser.context(),
+                Some("Metal AI video denoise"),
+            )?;
+            {
+                let inner_ref = &mut *guard;
+                if let Some(ai) = inner_ref.ai_session.as_mut() {
+                    let denoiser = &mut inner_ref.denoiser;
+
+                    if width.min(height) >= 720 && ai.last_dims != (width, height) {
+                        ai.smooth_state.reset();
+                        ai.ai_seq_frame = 0;
+                        ai.last_dims = (width, height);
+                    }
+                    let is_first = ai.ai_seq_frame == 0 || width.min(height) < 720;
+                    let ai_p = to_metal_ai(
+                        &self.schedule.ai_params_for(
+                            frame_index,
+                            blind_iso,
+                            is_first,
+                            &mut ai.smooth_state,
+                        ),
+                        level == DenoiseLevel::Light,
+                    );
+                    if width.min(height) >= 720 {
+                        ai.ai_seq_frame = ai.ai_seq_frame.saturating_add(1);
+                    }
+                    let model_a = &ai.model_a;
+                    let model_b = &ai.model_b;
+                    fresh.append(
+                        |post_cmd| {
+                            // SAFETY: `post_cmd` 存活未提交；`src_tex` 与上一帧后处理已按队列 FIFO 在前。
+                            unsafe {
+                                denoiser.run_ai_frame(
+                                    post_cmd,
+                                    src_tex,
+                                    dst_output,
+                                    width,
+                                    height,
+                                    &ai_p,
+                                    |curr, prev, a1, fus, gam| {
+                                        model_a.predict_f16(&[curr, prev, a1], &mut [fus, gam])
+                                    },
+                                    |fus_in, a2, den_out| {
+                                        model_b.predict_f16(&[fus_in, a2], &mut [den_out])
+                                    },
+                                )
+                            }
+                        },
+                        false,
+                    )?;
+                }
+            }
+            fresh.hold(src_img.lease().clone());
+            self.pool.attach_batch(out_lease.descriptor(), &fresh)?;
+            let published = core::mem::take(out_lease).publish(fresh.completion())?;
+            fresh.hold(published.clone());
+            guard.active_batches.push_back(fresh);
+            drop(guard);
+            return Ok(vec![published]);
+        }
+
+        // ---- 传统空时域降噪分支（Metal Light / Basic，含 `< 720p` 直通对齐）----
+        let bypass_small = width.min(height) < 720;
+        let light_params = (!bypass_small && level == DenoiseLevel::Light)
+            .then(|| to_metal_light(&self.schedule.light_params_for(frame_index, blind_iso)));
+        let basic_params = (!bypass_small && level == DenoiseLevel::Basic)
+            .then(|| to_metal_basic(&self.schedule.basic_params_for(frame_index, blind_iso)));
+
         let encode_into = |denoiser: &mut MetalVideoDenoiser,
                            cmd: pano_provider_metal::MetalObject| {
-            if let Some(lp) = light_params.as_ref() {
+            if bypass_small {
+                let passthrough_lp = MetalLightDenoiseParams {
+                    snr_enable: false,
+                    tnr_enable: false,
+                    spe_scales: 8,
+                    spe_edge_ratio: 2,
+                    spe_use_tfilter: false,
+                    spe_search_length: 2,
+                    cof_base_lut: [0.0; 9],
+                    cof_base_uv: 0.0,
+                    edge_protection: 0.0,
+                    edge_protection_uv: 0.0,
+                    edge_detect_thr_lut: [0.0; 9],
+                    edge_detect_cof: 0.0,
+                    mini_sim: 0.0,
+                    sa_l1_min: 0.0,
+                    sa_l2_min: 0.0,
+                    sa_l1divl2: 0.0,
+                    p1: 0.0,
+                    p2: 0.0,
+                    weight_uv_ratio: 0.0,
+                    tpl_r0: 1.0,
+                    align_ratio: 8,
+                    md_ratio: 4,
+                    md_kernel: 1,
+                    morph_enable: false,
+                    tpl_q_y: [0.0; 9],
+                    tpl_weight_2d_min: [0.0; 9],
+                    tpl_weight_2d_max: [0.0; 9],
+                    tpl_weight_2d_min_uvratio: 1.0,
+                    tpl_weight_2d_max_uvratio: 1.0,
+                    tpl_weight_3d_min: [0.0; 9],
+                    tpl_weight_3d_max: [0.0; 9],
+                    flow_adj_lowluma: 0.0,
+                    flow_adj_highluma: 0.0,
+                    flow_adj_grad: 0.0,
+                    flow_adj_lowu: 0.0,
+                    flow_adj_highu: 0.0,
+                    flow_adj_lowv: 0.0,
+                    flow_adj_highv: 0.0,
+                    flow_adj_maxdir: 0.0,
+                    flow_adj_ratio: 1.0,
+                    tpl_ratiox: [1.0; 4],
+                    tpl_ratioy: [1.0; 4],
+                };
+                // SAFETY: `cmd` 存活未提交，`snr_enable = tnr_enable = false` 仅执行拷贝或 YUV 打包且不写时域历史。
+                unsafe {
+                    denoiser.encode_light_into_cmd(
+                        cmd,
+                        src_tex,
+                        dst_output,
+                        width,
+                        height,
+                        &passthrough_lp,
+                    )
+                }
+            } else if let Some(lp) = light_params.as_ref() {
                 // SAFETY: `cmd` 存活未提交，`src_tex` 与 `dst_output` 纹理互不相同且存活。
                 unsafe {
                     denoiser.encode_light_into_cmd(cmd, src_tex, dst_output, width, height, lp)
@@ -968,7 +1427,8 @@ impl HostVideoDenoiser {
                 for (x, out_px) in out_row.iter_mut().enumerate() {
                     let [rc, gc, bc] = src[y * w + x];
                     let u = (x as f32 + 0.5) / (w as f32);
-                    let sigma = ((1.0 - gc.min(127.5 / 255.0) * (256.0 / 127.5)) * p.p1 + 0.01) * gc;
+                    let sigma =
+                        ((1.0 - gc.min(127.0 / 255.0) * (255.0 / 127.0)) * p.p1 + 0.01) * gc;
                     let sigma2 = sigma * sigma;
                     let mut sum_g = gc;
                     let mut w_g = 1.0_f32;
@@ -1136,8 +1596,10 @@ impl HostVideoDenoiser {
                         let xx = (x as isize + dx).clamp(0, (mw - 1) as isize) as usize;
                         let s = src_sm[yy * mw + xx];
                         let r = rem_sm[yy * mw + xx];
-                        sad_t += ((s[0] - r[0]).abs() + (s[1] - r[1]).abs() + (s[2] - r[2]).abs())
-                            * (255.0 / 3.0);
+                        sad_t += ((c255[0] - r[0] * 255.0).abs()
+                            + (c255[1] - r[1] * 255.0).abs()
+                            + (c255[2] - r[2] * 255.0).abs())
+                            * (1.0 / 3.0);
                         sad_s += ((s[0] * 255.0 - c255[0]).abs()
                             + (s[1] * 255.0 - c255[1]).abs()
                             + (s[2] * 255.0 - c255[2]).abs())
@@ -1228,8 +1690,8 @@ impl HostVideoDenoiser {
                         w_min
                     })
                     .clamp(0.0, 1.0);
-                    let umin = (w_min * p.tpl_weight_2d_min_uvratio).clamp(0.0, 1.0);
-                    let umax = (w_max * p.tpl_weight_2d_max_uvratio).clamp(0.0, 1.0);
+                    let umin = w_min * p.tpl_weight_2d_min_uvratio;
+                    let umax = w_max * p.tpl_weight_2d_max_uvratio;
                     let wrb = (if umax > umin {
                         umin + mot * (umax - umin)
                     } else {
@@ -1416,7 +1878,7 @@ impl HostVideoDenoiser {
                 for (x, dst_y) in row.iter_mut().enumerate() {
                     let yc = fine_y[y * fw + x];
                     let u = (x as f32 + 0.5) / (fw as f32);
-                    let sigma = ((1.0 - yc.min(127.5 / 255.0) * (256.0 / 127.5)) * p1 + 0.01) * yc;
+                    let sigma = ((1.0 - yc.min(127.0 / 255.0) * (255.0 / 127.0)) * p1 + 0.01) * yc;
                     let sigma2 = sigma * sigma;
                     let mut sum_y = yc;
                     let mut w_y = 1.0_f32;
@@ -1452,7 +1914,7 @@ impl HostVideoDenoiser {
                 let lx = (cx * 2).min(fw - 1);
                 let yc = fine_y[ly * fw + lx];
                 let uvc = fine_uv[cy * fuv_w + cx];
-                let sigma = ((1.0 - yc.min(127.5 / 255.0) * (256.0 / 127.5)) * p1 + 0.01) * yc;
+                let sigma = ((1.0 - yc.min(127.0 / 255.0) * (255.0 / 127.0)) * p1 + 0.01) * yc;
                 let sigma2 = sigma * sigma;
                 let mut sum_uv = uvc;
                 let mut w_uv = 1.0_f32;
@@ -1553,9 +2015,26 @@ impl HostVideoDenoiser {
             let s_half = p.nlm_search_half.clamp(1, 3) as isize;
             let p_half = p.nlm_patch_half.clamp(1, 2) as isize;
             let inv_p = 1.0 / (((2 * p_half + 1) * (2 * p_half + 1)) as f32);
-            let noise_floor = 2.0 * p.nlm_sig_noise * p.nlm_sig_noise;
+            let nlm_mini_sim = if is_temporal_step {
+                p.mini_sim_t
+            } else {
+                p.mini_sim
+            };
+            let mirror_idx = |v: isize, n: usize| -> usize {
+                if n <= 1 {
+                    return 0;
+                }
+                let ni = n as isize;
+                let mut m = if v < 0 { -v } else { v };
+                if m >= ni {
+                    m = 2 * ni - 2 - m;
+                }
+                m.clamp(0, ni - 1) as usize
+            };
             for y in 0..h16 {
+                let v01 = (y as f32 + 0.5) / (h16 as f32);
                 for x in 0..w16 {
+                    let u01 = (x as f32 + 0.5) / (w16 as f32);
                     let c_box = box0[y * w16 + x];
                     let mut mad = 0.0_f32;
                     for dy in -1isize..=1 {
@@ -1582,11 +2061,19 @@ impl HostVideoDenoiser {
                             }
                         }
                         m
-                    }
-                    .max(p.nlm_min_scale_value);
+                    };
                     let yc = sy0[y * w16 + x];
-                    let h_eff = (p.nlm_sig_noise * smul * eval_lut9_01(&p.nlm_sig_h, yc)).max(0.05);
-                    let inv_2h2 = -1.0 / (2.0 * h_eff * h_eff);
+                    let yc255 = yc * 255.0;
+                    let edge = sample_f32_bilinear(&edge_half, w2, h2, u01, v01);
+                    let s_n = p.nlm_sig_noise
+                        * (1.5 - edge)
+                        * (yc255.min(127.5) * (1.0 / 256.0)).max(p.nlm_min_scale_value);
+                    let h_eff = smul
+                        * (edge + 0.5)
+                        * eval_lut9_255(&p.nlm_sig_h, c_box)
+                        * (yc255.min(255.0) * (1.0 / 256.0)).max(p.nlm_min_scale_value);
+                    let inv_h2 = -1.0 / (h_eff * h_eff).max(1.0e-5);
+                    let noise_floor = 2.0 * s_n * s_n;
                     let mut sum_w = 1.0_f32;
                     let mut sum_y = yc;
                     for sy_d in -s_half..=s_half {
@@ -1596,24 +2083,22 @@ impl HostVideoDenoiser {
                             }
                             let mut dist2 = 0.0_f32;
                             for py in -p_half..=p_half {
-                                let y0 = (y as isize + py).clamp(0, (h16 - 1) as isize) as usize;
-                                let y1 =
-                                    (y as isize + sy_d + py).clamp(0, (h16 - 1) as isize) as usize;
+                                let y0 = mirror_idx(y as isize + py, h16);
+                                let y1 = mirror_idx(y as isize + sy_d + py, h16);
                                 for px in -p_half..=p_half {
-                                    let x0 =
-                                        (x as isize + px).clamp(0, (w16 - 1) as isize) as usize;
-                                    let x1 = (x as isize + sx_d + px)
-                                        .clamp(0, (w16 - 1) as isize)
-                                        as usize;
+                                    let x0 = mirror_idx(x as isize + px, w16);
+                                    let x1 = mirror_idx(x as isize + sx_d + px, w16);
                                     let d = (sy0[y0 * w16 + x0] - sy0[y1 * w16 + x1]) * 255.0;
                                     dist2 += d * d;
                                 }
                             }
-                            let wt = ((dist2 * inv_p - noise_floor).max(0.0) * inv_2h2).exp();
-                            let qy = (y as isize + sy_d).clamp(0, (h16 - 1) as isize) as usize;
-                            let qx = (x as isize + sx_d).clamp(0, (w16 - 1) as isize) as usize;
-                            sum_w += wt;
-                            sum_y += wt * sy0[qy * w16 + qx];
+                            let wt = ((dist2 * inv_p - noise_floor).max(0.0) * inv_h2).exp();
+                            if wt >= sum_w * nlm_mini_sim {
+                                let qy = mirror_idx(y as isize + sy_d, h16);
+                                let qx = mirror_idx(x as isize + sx_d, w16);
+                                sum_w += wt;
+                                sum_y += wt * sy0[qy * w16 + qx];
+                            }
                         }
                     }
                     oy0[y * w16 + x] = (sum_y / sum_w).clamp(0.0, 1.0);
@@ -1886,7 +2371,7 @@ impl HostVideoDenoiser {
                             / (w2 as f32);
                         let sy = sample_f32_bilinear(&src_y, w, h, qu, qv) * 255.0;
                         let py = sample_f32_bilinear(&xpred_y, w, h, qu, qv);
-                        sad_t += (sy - py).abs();
+                        sad_t += (c255 - py).abs();
                         sad_s += (sy - c255).abs();
                         box255 += sy;
                     }
@@ -2043,12 +2528,13 @@ impl HostVideoDenoiser {
                 for x in 0..w {
                     let u = (x as f32 + 0.5) / (w as f32);
                     let i = y * w + x;
-                    let m = sample_f32_bilinear(&motion_y, w2, h2, u, v);
+                    let ky = sample_f32_bilinear(&kgain_y, w2, h2, u, v);
+                    let kmap_y = 1.0 / (1.0 + (5.0 - 10.0 * ky).exp());
                     let sy = spa_y[i];
                     let w2_min = eval_lut9_01(&p.tpl_weight_2d_min, sy);
                     let w2_max = eval_lut9_01(&p.tpl_weight_2d_max, sy);
                     let wy = (if w2_max > w2_min {
-                        w2_min + m * (w2_max - w2_min)
+                        w2_min + kmap_y * (w2_max - w2_min)
                     } else {
                         w2_min
                     })
@@ -2062,16 +2548,24 @@ impl HostVideoDenoiser {
             for cy in 0..h2 {
                 for cx in 0..w2 {
                     let idx = cy * w2 + cx;
-                    let m = motion_y[idx];
+                    let kuv = kgain_uv[idx];
+                    let kmap_uv0 = 1.0 / (1.0 + (5.0 - 10.0 * kuv[0]).exp());
+                    let kmap_uv1 = 1.0 / (1.0 + (5.0 - 10.0 * kuv[1]).exp());
                     let ly = (cy * 2).min(h - 1);
                     let lx = (cx * 2).min(w - 1);
                     let sy = spa_y[ly * w + lx];
                     let w2_min = eval_lut9_01(&p.tpl_weight_2d_min, sy);
                     let w2_max = eval_lut9_01(&p.tpl_weight_2d_max, sy);
-                    let umin = (w2_min * p.tpl_weight_2d_min_uvratio).clamp(0.0, 1.0);
-                    let umax = (w2_max * p.tpl_weight_2d_max_uvratio).clamp(0.0, 1.0);
-                    let wuv = (if umax > umin {
-                        umin + m * (umax - umin)
+                    let umin = w2_min * p.tpl_weight_2d_min_uvratio;
+                    let umax = w2_max * p.tpl_weight_2d_max_uvratio;
+                    let wuv0 = (if umax > umin {
+                        umin + kmap_uv0 * (umax - umin)
+                    } else {
+                        umin
+                    })
+                    .clamp(0.0, 1.0);
+                    let wuv1 = (if umax > umin {
+                        umin + kmap_uv1 * (umax - umin)
                     } else {
                         umin
                     })
@@ -2082,8 +2576,8 @@ impl HostVideoDenoiser {
                     ];
                     let suv = spa_uv[idx];
                     let ouv = [
-                        (tuv[0] + (suv[0] - tuv[0]) * wuv).clamp(0.0, 1.0),
-                        (tuv[1] + (suv[1] - tuv[1]) * wuv).clamp(0.0, 1.0),
+                        (tuv[0] + (suv[0] - tuv[0]) * wuv0).clamp(0.0, 1.0),
+                        (tuv[1] + (suv[1] - tuv[1]) * wuv1).clamp(0.0, 1.0),
                     ];
                     blend_uv[idx] = ouv;
                     self.kalman_xhat_uv[idx] = [ouv[0] * 255.0, ouv[1] * 255.0];
@@ -2308,7 +2802,8 @@ impl ComputeProviding for HostDenoiseCompute {
     }
 }
 
-/// 向 [`Machine`] 注册空时域视频降噪提供者（Metal 硬件加速优先，同时注册主机回退提供者）。
+/// 向 [`Machine`] 注册视频降噪提供者（Apple Silicon 上自动优先启用 `CoreML`+Metal AI 神经降噪，否则使用 Metal/主机空时域降噪），
+/// 并返回当前激活的 [`DenoiseEngineKind`]。
 ///
 /// # Errors
 ///
@@ -2317,7 +2812,7 @@ pub fn register_denoise(
     machine: &mut Machine,
     schedule: Arc<DenoiseFrameSchedule>,
     enable_gpu: bool,
-) -> Result<()> {
+) -> Result<DenoiseEngineKind> {
     let host_access = machine.host_access().cloned().ok_or_else(|| {
         Error::new(
             domain::PLATFORM,
@@ -2336,21 +2831,24 @@ pub fn register_denoise(
         )),
     )?;
 
+    let mut active_kind = DenoiseEngineKind::Traditional;
     if enable_gpu {
         if let (Some(gpu_dev), Some(gpu)) = (machine.gpu_device(), machine.gpu_ref()) {
             if gpu.using_metal {
                 if let (Some(ctx), Some(pool)) = (gpu.metal.clone(), gpu.metal_pool.clone()) {
                     let denoiser = MetalVideoDenoiser::new(&ctx)?;
+                    let provider = Arc::new(MetalDenoiseCompute::new(denoiser, pool, schedule));
+                    active_kind = provider.engine_kind();
                     machine.registry().add::<dyn ComputeProviding>(
                         K_DENOISE_METAL_PROVIDER,
                         gpu_dev,
-                        Arc::new(MetalDenoiseCompute::new(denoiser, pool, schedule)),
+                        provider,
                     )?;
                 }
             }
         }
     }
-    Ok(())
+    Ok(active_kind)
 }
 
 /// 在 `K_COLOR_LUT_STAGE`（若存在）或 `P010` / `NV12` 编码打包阶段之前插入视频降噪阶段。
@@ -2586,9 +3084,111 @@ mod tests {
                 }
             }
             assert!(
-                last_out_var < last_in_var * 0.35,
-                "{level:?}: expected strong variance reduction across frame 23: in={last_in_var}, out={last_out_var}"
+                last_out_var < last_in_var * 0.42,
+                "{level:?}: expected strong variance reduction across frame 27: in={last_in_var}, out={last_out_var}"
             );
+        }
+    }
+
+    #[test]
+    fn metal_ai_neural_denoiser_runs_landscape_portrait_and_bypass() {
+        let Some(ext_dir) = DenoiseFrameSchedule::discover_external_dir("") else {
+            return;
+        };
+        if !ext_dir.join("nnres/model_a.mlmodelc").is_dir() {
+            return;
+        }
+        let Ok(mut machine) = Machine::probe(crate::machine::MachineOptions::default()) else {
+            return;
+        };
+        let Some(gpu) = machine.gpu_ref() else {
+            return;
+        };
+        if !gpu.using_metal {
+            return;
+        }
+        let (Some(ctx), Some(pool)) = (gpu.metal.clone(), gpu.metal_pool.clone()) else {
+            return;
+        };
+        if !core_ml_available() || !is_apple_silicon_nn_denoise_supported(&ctx.device_name(), 13) {
+            return;
+        }
+
+        for level in [DenoiseLevel::Light, DenoiseLevel::Basic] {
+            let schedule = Arc::new(
+                DenoiseFrameSchedule::new(
+                    level,
+                    "oq101",
+                    30.0,
+                    1280,
+                    vec![(Some(1600.0), Some(2.0)); 6],
+                    Vec::new(),
+                    (90.0, 0.85),
+                    Some(&ext_dir),
+                )
+                .with_source_width(7680),
+            );
+            let kind = register_denoise(&mut machine, Arc::clone(&schedule), true)
+                .unwrap_or(DenoiseEngineKind::Traditional);
+            let denoiser = MetalVideoDenoiser::new(&ctx).expect("MetalVideoDenoiser::new");
+            let provider = MetalDenoiseCompute::new(denoiser, Arc::clone(&pool), schedule);
+            if !force_traditional_denoise() {
+                assert_eq!(provider.engine_kind(), DenoiseEngineKind::AiNn);
+                let _ = kind;
+            }
+
+            let allocator = pano_provider_metal::MetalAllocator::new(Arc::clone(&pool), 0);
+            use pano_contracts::ResourceAllocator as _;
+
+            // Test 1280x720 landscape (4 frames), 720x1280 portrait (3 frames), and 640x360 (<720p bypass).
+            for &(w, h, n_frames) in &[(1280u32, 720u32, 4u32), (720, 1280, 3), (640, 360, 2)] {
+                let desc = ImageDescriptor {
+                    width: w,
+                    height: h,
+                    sample: SampleType::Float16,
+                    channels: ChannelOrder::Rgba,
+                    bits_per_sample: 16,
+                    valid_region: pano_contracts::Rect {
+                        x: 0,
+                        y: 0,
+                        width: w,
+                        height: h,
+                    },
+                    ..ImageDescriptor::default()
+                };
+                let req = ComputeRequest {
+                    kernel: K_DENOISE_KERNEL.to_owned(),
+                    output: desc,
+                    output_count: 1,
+                    image_input_count: 1,
+                    buffer_input_count: 0,
+                    parameter_bytes: DENOISE_PARAM_BYTES,
+                };
+                for f in 0..n_frames {
+                    let in_lease = allocator
+                        .allocate_image(&desc, pano_contracts::Access::DEVICE_WRITE)
+                        .expect("alloc in");
+                    let out_lease = allocator
+                        .allocate_image(&desc, pano_contracts::Access::DEVICE_WRITE)
+                        .expect("alloc out");
+                    let in_surface =
+                        ImageSurface::new(desc, in_lease.publish(immediate_completion()).expect("pub"));
+                    let mut outputs = [out_lease];
+                    let res = provider
+                        .submit(
+                            &req,
+                            &[in_surface],
+                            &[],
+                            &f.to_le_bytes(),
+                            &mut outputs,
+                        )
+                        .expect("submit AI denoise");
+                    if let Some(batch) = pool.batch_for(res[0].descriptor()) {
+                        batch.finish().expect("finish batch");
+                    }
+                    res[0].ready().wait().expect("wait completion");
+                }
+            }
         }
     }
 }

@@ -54,6 +54,14 @@ pub(crate) fn predict(
     Err(unavailable())
 }
 
+pub(crate) fn predict_f16(
+    _state: &State,
+    _inputs: &[&[u16]],
+    _outputs: &mut [&mut [u16]],
+) -> Result<()> {
+    Err(unavailable())
+}
+
 pub(crate) fn prediction_count(_state: &State) -> usize {
     0
 }

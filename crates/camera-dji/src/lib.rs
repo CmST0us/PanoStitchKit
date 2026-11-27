@@ -27,15 +27,20 @@ pub use camera_profile::{
 };
 pub use color_grading::{ColorTransferPreset, CubeLut3D};
 pub use denoise_config::{
-    BasicFrameParams, DenoiseLevel, DenoiseMetaInput, FT_DENOISE_AES128_KEY, LightFrameParams,
+    AI_MODEL_A_LIGHT_RESOURCES, AI_MODEL_A_RESOURCES, AI_MODEL_B_RESOURCES, AiComputeUnitsHint,
+    AiFrameParams, AiModelResourceEntry, AiTemporalMetaState, BasicFrameParams, DenoiseEngineKind,
+    DenoiseLevel, DenoiseMetaInput, FT_DENOISE_AES128_KEY, LightFrameParams, ai_source_mode_tag,
     blind_noise_estimation, decrypt_ft_denoise_bin, device_version_for_schema, fps_bucket_for,
-    load_external_basic_preset, load_external_light_preset, resolve_basic_params,
-    resolve_basic_params_from_bundle, resolve_light_params, resolve_light_params_from_bundle,
+    is_apple_silicon_nn_denoise_supported, load_external_ai_preset, load_external_basic_preset,
+    load_external_light_preset, resolve_ai_params, resolve_ai_params_from_bundle,
+    resolve_basic_params, resolve_basic_params_from_bundle, resolve_light_params,
+    resolve_light_params_from_bundle, select_ai_compute_units_for_chip,
 };
 pub use denoise_tables::{
-    BasicMulTable, BasicPresetBundle, BasicSpeDrcEntry, KfCommonTable, LightKfTable,
-    LightMulTable, LightPresetBundle, LightSpeDrcEntry, NrSettingTable, TplDrcEntry,
-    embedded_basic_preset, embedded_light_preset,
+    AiDrcEntry, AiPresetBundle, BasicMulTable, BasicPresetBundle, BasicSpeDrcEntry, KfCommonTable,
+    LightKfTable, LightMulTable, LightPresetBundle, LightSpeDrcEntry, NrSettingTable, TplDrcEntry,
+    embedded_ai_basic_preset, embedded_ai_light_preset, embedded_basic_preset,
+    embedded_light_preset,
 };
 pub use factory_calibration::{
     CalibrationSlot, FactoryLensCalibration, PanoramaCalibration, PanoramaCalibrationSet,

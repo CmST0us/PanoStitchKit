@@ -31,8 +31,8 @@ use pano_assembly::{
     transport_clip, upload_oq101_clip_resources_with_lens_mode,
 };
 use pano_camera_dji::{
-    ClipMetadata, ColorTransferPreset, CubeLut3D, DenoiseLevel, FactoryLensCalibration,
-    PanoramaCalibration, read_video_metadata,
+    ClipMetadata, ColorTransferPreset, CubeLut3D, DenoiseEngineKind, DenoiseLevel,
+    FactoryLensCalibration, PanoramaCalibration, read_video_metadata,
 };
 use pano_camera_dji::video_metadata::VideoMetadata;
 use pano_container_mp4::{
@@ -1333,24 +1333,31 @@ fn run(options: &Options) -> Result<()> {
             Vec::new()
         };
         let ext_ft = DenoiseFrameSchedule::discover_external_dir(&resource_root);
-        let dn_schedule = Arc::new(DenoiseFrameSchedule::new(
-            options.denoise,
-            &metadata.product_schema,
-            fps_f32,
-            effective_output_width as u32,
-            iso_adrc,
-            fov_eyez,
-            (60.0, 1.0),
-            ext_ft.as_deref(),
-        ));
-        register_denoise(&mut machine, dn_schedule, !options.host_only)?;
+        let dn_schedule = Arc::new(
+            DenoiseFrameSchedule::new(
+                options.denoise,
+                &metadata.product_schema,
+                fps_f32,
+                effective_output_width as u32,
+                iso_adrc,
+                fov_eyez,
+                (60.0, 1.0),
+                ext_ft.as_deref(),
+            )
+            .with_source_width(configuration.output_width as u32),
+        );
+        let engine_kind = register_denoise(&mut machine, dn_schedule, !options.host_only)?;
         let can_fuse_yuv = cfg!(target_vendor = "apple")
             && !options.host_only
             && !options.viewport
             && active_lut.is_none();
         let fused = insert_denoise_stage(&mut graph, can_fuse_yuv)?;
+        let engine_zh = match engine_kind {
+            DenoiseEngineKind::AiNn => "AI 神经网络降噪 (CoreML+Metal)",
+            DenoiseEngineKind::Traditional => "空时域降噪",
+        };
         report!(
-            "启用导出视频空时域降噪：{}（{}）{}",
+            "启用导出视频{engine_zh}：{}（{}）{}",
             options.denoise.display_zh(),
             options.denoise.as_cli_str(),
             if fused { " [融合直出 P010/NV12]" } else { "" }
