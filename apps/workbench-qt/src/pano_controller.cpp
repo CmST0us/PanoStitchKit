@@ -1776,9 +1776,12 @@ void PanoController::scrubTo(double normalizedPos) {
 
 void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
     if (!hasClips()) return;
-    // 拖动取景仅调节 yaw / pitch（无移动上限，连续 360° 环绕），不调节 roll。
+    // 拖动取景基于世界地平线坐标系：仅沿世界水平面平移 yaw 与调节 pitch，绝不引入 roll 滚转。
+    // 若用户越过天顶/天底使相机倒置（cos(pitch) < 0），翻转水平拖动符号以维持直观方向。
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double effDeltaYaw = (std::cos(m_pitch * kDegToRad) < 0.0) ? -deltaYaw : deltaYaw;
     if (m_reframeTrackMode == 1 && m_hasImuTrack) {
-        m_imuOffsetYaw = wrapAngle180(m_imuOffsetYaw + deltaYaw);
+        m_imuOffsetYaw = wrapAngle180(m_imuOffsetYaw + effDeltaYaw);
         m_imuOffsetPitch = wrapAngle180(m_imuOffsetPitch + deltaPitch);
         m_yaw = wrapAngle180(m_imuBaseYaw + m_imuOffsetYaw);
         m_pitch = wrapAngle180(m_imuBasePitch + m_imuOffsetPitch);
@@ -1788,7 +1791,7 @@ void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
         return;
     }
     if (m_reframeTrackMode == 2 && m_hasSubjectTrack) {
-        m_subjectOffsetYaw = wrapAngle180(m_subjectOffsetYaw + deltaYaw);
+        m_subjectOffsetYaw = wrapAngle180(m_subjectOffsetYaw + effDeltaYaw);
         m_subjectOffsetPitch = wrapAngle180(m_subjectOffsetPitch + deltaPitch);
         m_yaw = wrapAngle180(m_subjectBaseYaw + m_subjectOffsetYaw);
         m_pitch = wrapAngle180(m_subjectBasePitch + m_subjectOffsetPitch);
@@ -1799,7 +1802,7 @@ void PanoController::orbitBy(double deltaYaw, double deltaPitch) {
         emit cameraChanged();
         return;
     }
-    m_yaw = wrapAngle180(m_yaw + deltaYaw);
+    m_yaw = wrapAngle180(m_yaw + effDeltaYaw);
     m_pitch = wrapAngle180(m_pitch + deltaPitch);
     updateActiveKeyframeFromCamera();
     emit cameraChanged();

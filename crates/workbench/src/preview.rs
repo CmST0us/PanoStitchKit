@@ -1221,7 +1221,7 @@ impl PreviewEngine {
         let orientation = self.compute_orientation(
             metadata,
             frame_idx,
-            options.horizon_correct && options.stabilize,
+            options.horizon_correct,
         );
         let view = view_rotation(orientation, options.pitch_deg);
         let rw = w.min(REMAP_MAX_W);
@@ -1467,7 +1467,7 @@ impl PreviewEngine {
         let orientation = self.compute_orientation(
             metadata,
             frame_idx,
-            options.horizon_correct && options.stabilize,
+            options.horizon_correct,
         );
         let view = view_rotation(orientation, options.pitch_deg);
         let rw = w.min(REMAP_MAX_W);
@@ -1553,7 +1553,7 @@ impl PreviewEngine {
         let orientation = self.compute_orientation(
             metadata,
             frame_idx,
-            options.horizon_correct && options.stabilize,
+            options.horizon_correct,
         );
         let rw = w.min(REMAP_MAX_W);
         let rh = h.min(REMAP_MAX_H);

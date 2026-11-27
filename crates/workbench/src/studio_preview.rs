@@ -1440,7 +1440,7 @@ kernel void psk_preview_fused_p010(
                 .seam
                 .texture;
 
-            let base_rot = if options.horizon_correct && options.stabilize {
+            let base_rot = if options.horizon_correct {
                 raw_global_rot
             } else {
                 GlobalRotation3::default()

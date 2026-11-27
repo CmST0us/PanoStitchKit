@@ -1769,9 +1769,30 @@ fn detect_gpu_backend() -> u8 {
     }
 }
 
-/// 计算素材打开时的默认视角：始终对准第 0 帧前置主镜头方向；
-/// 相机处于常规水平/微倾姿态（`|pitch| <= 45°`）时保持水平地平线（`pitch = 0°`），
-/// 垂直/大倾角安装时跟随前置镜头俯仰角。
+/// 计算素材打开时的默认视角：无论相机拍摄摆放姿态如何（斜装、平放、倒装），
+/// 均先经 `osmo360_global_rotation` 变换到地平线水平的世界坐标系，默认俯仰严格锁定在
+/// 水平地平线（`pitch = 0°`），偏航对准前置主镜头在世界水平面上的投影方向（当主镜头近垂直
+/// 朝向天顶/天底时回退到机身副轴在世界水平面上的投影），保证预览左右平移始终沿世界地平线进行、无滚转耦合。
+fn default_horizon_view_from_global(rot: &GlobalRotation3) -> (f32, f32) {
+    let (yaw, _pitch, yaw_reliable) = front_lens_angles_from_global(rot);
+    if yaw_reliable {
+        return (yaw, 0.0);
+    }
+    // 相机近垂直平放（主镜头朝天顶/天底）：投影机身 +Y / +X 轴到世界水平面以获得确定偏航。
+    let m = rot.values;
+    // r_cyl = (0, 1, 0) -> d_cam = B^T * M^T * (0, 1, 0) = (m[4], m[5], -m[3])
+    let (dx1, dz1) = (m[4], -m[3]);
+    if dx1.hypot(dz1) > 1e-3 {
+        return (dx1.atan2(dz1).to_degrees(), 0.0);
+    }
+    // r_cyl = (1, 0, 0) -> d_cam = B^T * M^T * (1, 0, 0) = (m[1], m[2], -m[0])
+    let (dx2, dz2) = (m[1], -m[0]);
+    if dx2.hypot(dz2) > 1e-3 {
+        return (dx2.atan2(dz2).to_degrees(), 0.0);
+    }
+    (0.0, 0.0)
+}
+
 fn compute_front_lens_default_view(metadata: &VideoMetadata) -> (f32, f32) {
     let config = Oq101Configuration {
         input_width: 3840,
@@ -1798,12 +1819,7 @@ fn compute_front_lens_default_view(metadata: &VideoMetadata) -> (f32, f32) {
     let Ok(rot) = osmo360_global_rotation(&studio_view, &identity) else {
         return (0.0, 0.0);
     };
-    let (yaw, pitch, _) = front_lens_angles_from_global(&rot);
-    if pitch.abs() <= 45.0 {
-        (yaw, 0.0)
-    } else {
-        (yaw, pitch)
-    }
+    default_horizon_view_from_global(&rot)
 }
 
 /// 从真实 `VideoMetadata.imu_frames` 提取归一化角速度波动曲线（96 采样点，0.0=静止 .. 1.0=剧烈转动）。
@@ -3303,6 +3319,26 @@ mod tests {
                 "expected master pole v_cyl=1.0, got {} (yaw={yaw_deg}, pitch={pitch_deg})",
                 uv[1]
             );
+        }
+    }
+
+    #[test]
+    fn default_horizon_view_stays_level_for_tilted_and_flat_mounts() {
+        // 60° 斜装与 90° 平放（主镜头朝天顶）均必须落到世界地平线（pitch = 0°）
+        let t = 60.0_f32.to_radians();
+        let (s, c) = t.sin_cos();
+        let cases: [[f32; 9]; 3] = [
+            // 标准直立
+            [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            // 斜装 60°（大倾角）
+            [c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c],
+            // 90° 平放（主镜头直指天顶，yaw_reliable == false）
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        ];
+        for values in cases {
+            let (yaw, pitch) = default_horizon_view_from_global(&GlobalRotation3 { values });
+            assert!(yaw.is_finite(), "expected finite yaw, got {yaw}");
+            assert_eq!(pitch, 0.0, "default view must stay on world horizon");
         }
     }
 }
