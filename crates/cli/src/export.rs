@@ -26,8 +26,8 @@ use pano_assembly::{
     build_high_precision_chain_graph, build_traditional_chain_graph, has_full_eis_timing,
     high_precision_attachments_for_session, high_precision_compensation_exchange,
     insert_color_lut_stage, insert_denoise_stage, make_oq101_geometry_sources,
-    precompute_oq101_global_rotations, primary_imu_len, register_color_lut, register_denoise,
-    register_studio, register_traditional, studio_eye_roles_swapped,
+    precompute_oq101_global_rotations, primary_imu_len, register_color_lut,
+    register_denoise_with_lut, register_studio, register_traditional, studio_eye_roles_swapped,
     traditional_attachments_with_reframe, transport_clip,
     upload_oq101_clip_resources_with_lens_mode,
 };
@@ -1303,7 +1303,22 @@ fn run(options: &Options) -> Result<()> {
     } else {
         build_oq101_stage_graph(&configuration, &graph_options)?
     };
-    let lut_fused_yuv = if active_lut.is_some() && !options.viewport {
+    let metal_denoise_fuses_lut_and_yuv = denoise_active
+        && cfg!(target_vendor = "apple")
+        && !options.host_only
+        && !options.viewport
+        && matches!(
+            graph_options.encode_input,
+            Oq101EncodeInput::P010 | Oq101EncodeInput::Nv12
+        )
+        && machine
+            .gpu_ref()
+            .is_some_and(|g| g.using_metal && g.metal.is_some() && g.metal_pool.is_some());
+
+    let lut_fused_yuv = if active_lut.is_some()
+        && !options.viewport
+        && !metal_denoise_fuses_lut_and_yuv
+    {
         let can_fuse_lut_yuv = metal_lut_available
             && !options.host_only
             && matches!(
@@ -1356,21 +1371,37 @@ fn run(options: &Options) -> Result<()> {
             )
             .with_source_width(configuration.output_width as u32),
         );
-        let engine_kind = register_denoise(&mut machine, dn_schedule, !options.host_only)?;
+        let fused_lut_for_denoise = if metal_denoise_fuses_lut_and_yuv {
+            active_lut.as_deref()
+        } else {
+            None
+        };
+        let engine_kind = register_denoise_with_lut(
+            &mut machine,
+            dn_schedule,
+            !options.host_only,
+            fused_lut_for_denoise,
+        )?;
         let can_fuse_yuv = cfg!(target_vendor = "apple")
             && !options.host_only
             && !options.viewport
-            && active_lut.is_none();
+            && (active_lut.is_none() || metal_denoise_fuses_lut_and_yuv);
         let fused = insert_denoise_stage(&mut graph, can_fuse_yuv)?;
         let engine_zh = match engine_kind {
             DenoiseEngineKind::AiNn => "AI 神经网络降噪 (CoreML+Metal)",
             DenoiseEngineKind::Traditional => "空时域降噪",
         };
+        let suffix_zh = if fused && fused_lut_for_denoise.is_some() {
+            " [异步融合 3D LUT + P010/NV12]"
+        } else if fused {
+            " [融合直出 P010/NV12]"
+        } else {
+            ""
+        };
         report!(
-            "启用导出视频{engine_zh}：{}（{}）{}",
+            "启用导出视频{engine_zh}：{}（{}）{suffix_zh}",
             options.denoise.display_zh(),
             options.denoise.as_cli_str(),
-            if fused { " [融合直出 P010/NV12]" } else { "" }
         );
         fused
     } else {
@@ -1747,7 +1778,7 @@ fn run(options: &Options) -> Result<()> {
     if denoise_active {
         session.bind_stage(K_DENOISE_STAGE, Arc::new(DenoiseStageBinding))?;
     }
-    if active_lut.is_some() && !options.viewport {
+    if active_lut.is_some() && !options.viewport && !metal_denoise_fuses_lut_and_yuv {
         session.bind_stage(K_COLOR_LUT_STAGE, Arc::new(ColorLutStageBinding))?;
         if !lut_fused_yuv {
             let pack_stage = if graph_options.encode_input == Oq101EncodeInput::P010 {

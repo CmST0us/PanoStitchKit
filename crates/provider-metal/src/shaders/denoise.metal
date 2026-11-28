@@ -218,13 +218,24 @@ struct DnP010Parameters {
     uint4 storage;
 };
 
+struct DnLutParams {
+    float4 domain_min;      // xyz = domain_min, w = float(lut_size - 1)
+    float4 inv_domain_span; // xyz = 1.0f / (domain_max - domain_min), w = 0
+    uint4 lut_info;         // x = lut_size (0 = disabled), yzw = 0
+};
+
+struct DnYuvOutParams {
+    DnP010Parameters yuv; // 160 bytes
+    DnLutParams lut;      // +48 = 208 bytes (16-byte aligned)
+};
+
 struct DnLightSpatialYuvParams {
     DnLightFusionParams fus; // 64 bytes
     uint snr_enable;
     uint write_hist;
     uint _pad0;
     uint _pad1;              // +16 = 80 bytes (16-byte aligned)
-    DnP010Parameters yuv;    // +160 = 240 bytes
+    DnYuvOutParams out;      // +208 = 288 bytes
 };
 
 struct DnLightTemporalYuvParams {
@@ -232,7 +243,7 @@ struct DnLightTemporalYuvParams {
     uint _pad0;
     uint _pad1;
     uint _pad2;                     // +12 = 240 bytes (16-byte aligned)
-    DnP010Parameters yuv;           // +160 = 400 bytes
+    DnYuvOutParams out;             // +208 = 448 bytes
 };
 
 struct AiPackParams {
@@ -284,7 +295,7 @@ struct AiCombineParams {
 
 struct AiCombineYuvParams {
     AiCombineParams comb; // 16 bytes
-    DnP010Parameters yuv; // +160 = 176 bytes
+    DnYuvOutParams out;   // +208 = 224 bytes
 };
 
 inline float dn_dot3(float4 row, float first, float second, float third) {
@@ -320,6 +331,49 @@ inline float3 dn_rgb_to_ycbcr(float3 rgb, constant DnP010Parameters& yuv) {
     );
 }
 
+inline float3 dn_sample_lut_3d(
+    float3 rgb_in,
+    constant DnLutParams& lut,
+    device const float4* table
+) {
+    float3 rgb = float3(float(half(rgb_in.x)), float(half(rgb_in.y)), float(half(rgb_in.z)));
+    uint n = lut.lut_info.x;
+    uint max_i = n - 1u;
+    float3 norm = clamp((rgb - lut.domain_min.xyz) * lut.inv_domain_span.xyz, 0.0f, 1.0f);
+    float3 pos = norm * lut.domain_min.w;
+
+    float3 fl = floor(pos);
+    uint r0 = min(uint(max(fl.x, 0.0f)), max_i);
+    uint g0 = min(uint(max(fl.y, 0.0f)), max_i);
+    uint b0 = min(uint(max(fl.z, 0.0f)), max_i);
+    uint r1 = min(r0 + 1u, max_i);
+    uint g1 = min(g0 + 1u, max_i);
+    uint b1 = min(b0 + 1u, max_i);
+
+    float fr = pos.x - float(r0);
+    float fg = pos.y - float(g0);
+    float fb = pos.z - float(b0);
+
+    uint b0n = b0 * n;
+    uint b1n = b1 * n;
+    float3 c000 = table[(b0n + g0) * n + r0].xyz;
+    float3 c100 = table[(b0n + g0) * n + r1].xyz;
+    float3 c010 = table[(b0n + g1) * n + r0].xyz;
+    float3 c110 = table[(b0n + g1) * n + r1].xyz;
+    float3 c001 = table[(b1n + g0) * n + r0].xyz;
+    float3 c101 = table[(b1n + g0) * n + r1].xyz;
+    float3 c011 = table[(b1n + g1) * n + r0].xyz;
+    float3 c111 = table[(b1n + g1) * n + r1].xyz;
+
+    float3 c00 = c000 + (c100 - c000) * fr;
+    float3 c10 = c010 + (c110 - c010) * fr;
+    float3 c01 = c001 + (c101 - c001) * fr;
+    float3 c11 = c011 + (c111 - c011) * fr;
+    float3 c0 = c00 + (c10 - c00) * fg;
+    float3 c1 = c01 + (c11 - c01) * fg;
+    return c0 + (c1 - c0) * fb;
+}
+
 inline void dn_write_yuv_quad(
     float3 rgb00,
     float3 rgb01,
@@ -328,33 +382,41 @@ inline void dn_write_yuv_quad(
     uint2 qid,
     texture2d<float, access::write> y_plane,
     texture2d<float, access::write> cbcr_plane,
-    constant DnP010Parameters& yuv
+    constant DnYuvOutParams& out,
+    device const float4* lut_table
 ) {
+    if (out.lut.lut_info.x > 1u) {
+        rgb00 = dn_sample_lut_3d(rgb00, out.lut, lut_table);
+        rgb01 = dn_sample_lut_3d(rgb01, out.lut, lut_table);
+        rgb10 = dn_sample_lut_3d(rgb10, out.lut, lut_table);
+        rgb11 = dn_sample_lut_3d(rgb11, out.lut, lut_table);
+    }
+
     uint2 p00 = qid * 2u;
     uint2 p01 = p00 + uint2(1u, 0u);
     uint2 p10 = p00 + uint2(0u, 1u);
     uint2 p11 = p00 + uint2(1u, 1u);
 
-    float3 c00 = dn_rgb_to_ycbcr(rgb00, yuv);
-    float3 c01 = dn_rgb_to_ycbcr(rgb01, yuv);
-    float3 c10 = dn_rgb_to_ycbcr(rgb10, yuv);
-    float3 c11 = dn_rgb_to_ycbcr(rgb11, yuv);
+    float3 c00 = dn_rgb_to_ycbcr(rgb00, out.yuv);
+    float3 c01 = dn_rgb_to_ycbcr(rgb01, out.yuv);
+    float3 c10 = dn_rgb_to_ycbcr(rgb10, out.yuv);
+    float3 c11 = dn_rgb_to_ycbcr(rgb11, out.yuv);
 
-    uint y00 = dn_quantize_code(c00.x, yuv.encode_code.x, yuv.encode_code.y, yuv.code_limits.x, yuv.code_limits.y);
-    uint y01 = dn_quantize_code(c01.x, yuv.encode_code.x, yuv.encode_code.y, yuv.code_limits.x, yuv.code_limits.y);
-    uint y10 = dn_quantize_code(c10.x, yuv.encode_code.x, yuv.encode_code.y, yuv.code_limits.x, yuv.code_limits.y);
-    uint y11 = dn_quantize_code(c11.x, yuv.encode_code.x, yuv.encode_code.y, yuv.code_limits.x, yuv.code_limits.y);
+    uint y00 = dn_quantize_code(c00.x, out.yuv.encode_code.x, out.yuv.encode_code.y, out.yuv.code_limits.x, out.yuv.code_limits.y);
+    uint y01 = dn_quantize_code(c01.x, out.yuv.encode_code.x, out.yuv.encode_code.y, out.yuv.code_limits.x, out.yuv.code_limits.y);
+    uint y10 = dn_quantize_code(c10.x, out.yuv.encode_code.x, out.yuv.encode_code.y, out.yuv.code_limits.x, out.yuv.code_limits.y);
+    uint y11 = dn_quantize_code(c11.x, out.yuv.encode_code.x, out.yuv.encode_code.y, out.yuv.code_limits.x, out.yuv.code_limits.y);
 
-    y_plane.write(float4(dn_pack_unorm(y00, yuv.storage), 0.0f, 0.0f, 1.0f), p00);
-    y_plane.write(float4(dn_pack_unorm(y01, yuv.storage), 0.0f, 0.0f, 1.0f), p01);
-    y_plane.write(float4(dn_pack_unorm(y10, yuv.storage), 0.0f, 0.0f, 1.0f), p10);
-    y_plane.write(float4(dn_pack_unorm(y11, yuv.storage), 0.0f, 0.0f, 1.0f), p11);
+    y_plane.write(float4(dn_pack_unorm(y00, out.yuv.storage), 0.0f, 0.0f, 1.0f), p00);
+    y_plane.write(float4(dn_pack_unorm(y01, out.yuv.storage), 0.0f, 0.0f, 1.0f), p01);
+    y_plane.write(float4(dn_pack_unorm(y10, out.yuv.storage), 0.0f, 0.0f, 1.0f), p10);
+    y_plane.write(float4(dn_pack_unorm(y11, out.yuv.storage), 0.0f, 0.0f, 1.0f), p11);
 
     float cb_avg = ((c00.y + c01.y) + (c10.y + c11.y)) * 0.25f;
     float cr_avg = ((c00.z + c01.z) + (c10.z + c11.z)) * 0.25f;
-    uint cb = dn_quantize_code(cb_avg, yuv.encode_code.z, yuv.encode_code.w, yuv.code_limits.z, yuv.code_limits.w);
-    uint cr = dn_quantize_code(cr_avg, yuv.encode_code.z, yuv.encode_code.w, yuv.code_limits.z, yuv.code_limits.w);
-    cbcr_plane.write(float4(dn_pack_unorm(cb, yuv.storage), dn_pack_unorm(cr, yuv.storage), 0.0f, 1.0f), qid);
+    uint cb = dn_quantize_code(cb_avg, out.yuv.encode_code.z, out.yuv.encode_code.w, out.yuv.code_limits.z, out.yuv.code_limits.w);
+    uint cr = dn_quantize_code(cr_avg, out.yuv.encode_code.z, out.yuv.encode_code.w, out.yuv.code_limits.z, out.yuv.code_limits.w);
+    cbcr_plane.write(float4(dn_pack_unorm(cb, out.yuv.storage), dn_pack_unorm(cr, out.yuv.storage), 0.0f, 1.0f), qid);
 }
 
 // ============================================================================
@@ -1359,7 +1421,7 @@ inline float3 dn_light_spatial_px(
     return float3(out_r, out_g, out_b);
 }
 
-// Fused Light spatial -> direct P010/NV12 output (2x2 quad per thread, optional histOut prime).
+// Fused Light spatial -> direct P010/NV12 output (2x2 quad per thread, optional histOut prime + 3D LUT).
 kernel void dn_light_spatial_fused_yuv(
     texture2d<float, access::sample> smallRgb [[texture(0)]],
     texture2d<float, access::read> src [[texture(1)]],
@@ -1368,6 +1430,7 @@ kernel void dn_light_spatial_fused_yuv(
     texture2d<float, access::write> cbcrPlane [[texture(4)]],
     texture2d<float, access::write> histOut [[texture(5)]],
     constant DnLightSpatialYuvParams& p [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -1407,7 +1470,7 @@ kernel void dn_light_spatial_fused_yuv(
         histOut.write(float4(o10, s10.w), p10);
         histOut.write(float4(o11, s11.w), p11);
     }
-    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.out, lutTable);
 }
 
 // Helper: fused temporal 3D + spatial bilateral + 2D blend for one pixel.
@@ -1507,6 +1570,7 @@ kernel void dn_light_temporal_fused_yuv(
     texture2d<float, access::write> cbcrPlane [[texture(7)]],
     texture2d<float, access::write> historyOut [[texture(8)]],
     constant DnLightTemporalYuvParams& p [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -1543,7 +1607,7 @@ kernel void dn_light_temporal_fused_yuv(
     historyOut.write(float4(o10, s10.w), p10);
     historyOut.write(float4(o11, s11.w), p11);
 
-    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.out, lutTable);
 }
 
 // ============================================================================
@@ -1609,7 +1673,8 @@ kernel void dn_basic_nv12f_to_yuv(
     texture2d<float, access::read> srcUV [[texture(1)]],
     texture2d<float, access::write> yPlane [[texture(2)]],
     texture2d<float, access::write> cbcrPlane [[texture(3)]],
-    constant DnP010Parameters& yuv [[buffer(0)]],
+    constant DnYuvOutParams& out [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -1638,7 +1703,7 @@ kernel void dn_basic_nv12f_to_yuv(
     float3 rgb10 = clamp(float3(y10 + dr, y10 + dg, y10 + db), 0.0f, 1.0f);
     float3 rgb11 = clamp(float3(y11 + dr, y11 + dg, y11 + db), 0.0f, 1.0f);
 
-    dn_write_yuv_quad(rgb00, rgb01, rgb10, rgb11, qid, yPlane, cbcrPlane, yuv);
+    dn_write_yuv_quad(rgb00, rgb01, rgb10, rgb11, qid, yPlane, cbcrPlane, out, lutTable);
 }
 
 kernel void dn_box3_255_r16f(
@@ -2366,7 +2431,8 @@ kernel void dn_rgba_to_yuv_quad(
     texture2d<float, access::read> src [[texture(0)]],
     texture2d<float, access::write> yPlane [[texture(1)]],
     texture2d<float, access::write> cbcrPlane [[texture(2)]],
-    constant DnP010Parameters& yuv [[buffer(0)]],
+    constant DnYuvOutParams& out [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -2377,7 +2443,7 @@ kernel void dn_rgba_to_yuv_quad(
     float3 rgb01 = src.read(p00 + uint2(1u, 0u)).xyz;
     float3 rgb10 = src.read(p00 + uint2(0u, 1u)).xyz;
     float3 rgb11 = src.read(p00 + uint2(1u, 1u)).xyz;
-    dn_write_yuv_quad(rgb00, rgb01, rgb10, rgb11, qid, yPlane, cbcrPlane, yuv);
+    dn_write_yuv_quad(rgb00, rgb01, rgb10, rgb11, qid, yPlane, cbcrPlane, out, lutTable);
 }
 
 kernel void ai_extract_bt601_u8(
@@ -2640,7 +2706,7 @@ kernel void ai_unpack_gamma_fp16(
 }
 
 kernel void ai_final_combine(
-    texture2d<float, access::read> currLap [[texture(0)]],
+    texture2d<float, access::sample> currLow [[texture(0)]],
     texture2d<float, access::sample> resultLow [[texture(1)]],
     texture2d<float, access::read> srcFull [[texture(2)]],
     texture2d<float, access::write> dstFull [[texture(3)]],
@@ -2653,22 +2719,24 @@ kernel void ai_final_combine(
     if (gid.x >= w || gid.y >= h) return;
 
     float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float4 src_px = srcFull.read(gid);
     float3 base = resultLow.sample(kLinearClamp, uv).xyz;
-    float3 lap = currLap.read(gid).xyz * 2.0f - 1.0f;
-    float a = srcFull.read(gid).w;
+    float3 lap = src_px.xyz - currLow.sample(kLinearClamp, uv).xyz;
     float3 enh = clamp(base + lap * p.enhance_ratio, 0.0f, 1.0f);
     float3 unenh = clamp(base + lap, 0.0f, 1.0f);
-    dstFull.write(float4(enh, a), gid);
-    prevUnenhOut.write(float4(unenh, a), gid);
+    dstFull.write(float4(enh, src_px.w), gid);
+    prevUnenhOut.write(float4(unenh, src_px.w), gid);
 }
 
 kernel void ai_final_combine_yuv(
-    texture2d<float, access::read> currLap [[texture(0)]],
-    texture2d<float, access::sample> resultLow [[texture(1)]],
-    texture2d<float, access::write> yPlane [[texture(2)]],
-    texture2d<float, access::write> cbcrPlane [[texture(3)]],
-    texture2d<float, access::write> prevUnenhOut [[texture(4)]],
+    texture2d<float, access::read> srcFull [[texture(0)]],
+    texture2d<float, access::sample> currLow [[texture(1)]],
+    texture2d<float, access::sample> resultLow [[texture(2)]],
+    texture2d<float, access::write> yPlane [[texture(3)]],
+    texture2d<float, access::write> cbcrPlane [[texture(4)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(5)]],
     constant AiCombineYuvParams& p [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -2681,15 +2749,25 @@ kernel void ai_final_combine_yuv(
     uint2 p10 = p00 + uint2(0u, 1u);
     uint2 p11 = p00 + uint2(1u, 1u);
 
-    float3 b00 = resultLow.sample(kLinearClamp, (float2(p00) + 0.5f) * inv_full).xyz;
-    float3 b01 = resultLow.sample(kLinearClamp, (float2(p01) + 0.5f) * inv_full).xyz;
-    float3 b10 = resultLow.sample(kLinearClamp, (float2(p10) + 0.5f) * inv_full).xyz;
-    float3 b11 = resultLow.sample(kLinearClamp, (float2(p11) + 0.5f) * inv_full).xyz;
+    float2 uv00 = (float2(p00) + 0.5f) * inv_full;
+    float2 uv01 = (float2(p01) + 0.5f) * inv_full;
+    float2 uv10 = (float2(p10) + 0.5f) * inv_full;
+    float2 uv11 = (float2(p11) + 0.5f) * inv_full;
 
-    float3 l00 = currLap.read(p00).xyz * 2.0f - 1.0f;
-    float3 l01 = currLap.read(p01).xyz * 2.0f - 1.0f;
-    float3 l10 = currLap.read(p10).xyz * 2.0f - 1.0f;
-    float3 l11 = currLap.read(p11).xyz * 2.0f - 1.0f;
+    float4 s00 = srcFull.read(p00);
+    float4 s01 = srcFull.read(p01);
+    float4 s10 = srcFull.read(p10);
+    float4 s11 = srcFull.read(p11);
+
+    float3 b00 = resultLow.sample(kLinearClamp, uv00).xyz;
+    float3 b01 = resultLow.sample(kLinearClamp, uv01).xyz;
+    float3 b10 = resultLow.sample(kLinearClamp, uv10).xyz;
+    float3 b11 = resultLow.sample(kLinearClamp, uv11).xyz;
+
+    float3 l00 = s00.xyz - currLow.sample(kLinearClamp, uv00).xyz;
+    float3 l01 = s01.xyz - currLow.sample(kLinearClamp, uv01).xyz;
+    float3 l10 = s10.xyz - currLow.sample(kLinearClamp, uv10).xyz;
+    float3 l11 = s11.xyz - currLow.sample(kLinearClamp, uv11).xyz;
 
     float er = p.comb.enhance_ratio;
     float3 o00 = clamp(b00 + l00 * er, 0.0f, 1.0f);
@@ -2697,22 +2775,24 @@ kernel void ai_final_combine_yuv(
     float3 o10 = clamp(b10 + l10 * er, 0.0f, 1.0f);
     float3 o11 = clamp(b11 + l11 * er, 0.0f, 1.0f);
 
-    prevUnenhOut.write(float4(clamp(b00 + l00, 0.0f, 1.0f), 1.0f), p00);
-    prevUnenhOut.write(float4(clamp(b01 + l01, 0.0f, 1.0f), 1.0f), p01);
-    prevUnenhOut.write(float4(clamp(b10 + l10, 0.0f, 1.0f), 1.0f), p10);
-    prevUnenhOut.write(float4(clamp(b11 + l11, 0.0f, 1.0f), 1.0f), p11);
+    prevUnenhOut.write(float4(clamp(b00 + l00, 0.0f, 1.0f), s00.w), p00);
+    prevUnenhOut.write(float4(clamp(b01 + l01, 0.0f, 1.0f), s01.w), p01);
+    prevUnenhOut.write(float4(clamp(b10 + l10, 0.0f, 1.0f), s10.w), p10);
+    prevUnenhOut.write(float4(clamp(b11 + l11, 0.0f, 1.0f), s11.w), p11);
 
-    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.out, lutTable);
 }
 
 kernel void ai_lap_blend_combine(
-    texture2d<float, access::read> alignedLap [[texture(0)]],
-    texture2d<float, access::read> currLap [[texture(1)]],
-    texture2d<float, access::sample> weightLow [[texture(2)]],
-    texture2d<float, access::sample> resultLow [[texture(3)]],
-    texture2d<float, access::read> srcFull [[texture(4)]],
-    texture2d<float, access::write> dstFull [[texture(5)]],
-    texture2d<float, access::write> prevUnenhOut [[texture(6)]],
+    texture2d<float, access::sample> prevFull [[texture(0)]],
+    texture2d<float, access::sample> flowTex [[texture(1)]],
+    texture2d<float, access::sample> lowOfAligned [[texture(2)]],
+    texture2d<float, access::sample> currLow [[texture(3)]],
+    texture2d<float, access::sample> weightLow [[texture(4)]],
+    texture2d<float, access::sample> resultLow [[texture(5)]],
+    texture2d<float, access::read> srcFull [[texture(6)]],
+    texture2d<float, access::write> dstFull [[texture(7)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(8)]],
     constant AiCombineParams& p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -2721,26 +2801,33 @@ kernel void ai_lap_blend_combine(
     if (gid.x >= w || gid.y >= h) return;
 
     float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
+    float2 f = flowTex.sample(kLinearClamp, uv).xy;
+    float2 uv_prev = clamp(uv + float2(f.x * p.flow_scale_x, f.y * p.flow_scale_y), 0.0f, 1.0f);
+
+    float4 src_px = srcFull.read(gid);
     float wt = clamp(weightLow.sample(kLinearClamp, uv).x * p.hf_ratio, 0.0f, 1.0f);
-    float3 lap_prev = alignedLap.read(gid).xyz * 2.0f - 1.0f;
-    float3 lap_curr = currLap.read(gid).xyz * 2.0f - 1.0f;
+    float3 lap_prev = prevFull.sample(kLinearClamp, uv_prev).xyz - lowOfAligned.sample(kLinearClamp, uv).xyz;
+    float3 lap_curr = src_px.xyz - currLow.sample(kLinearClamp, uv).xyz;
     float3 lap = mix(lap_prev, lap_curr, wt);
     float3 base = resultLow.sample(kLinearClamp, uv).xyz;
-    float a = srcFull.read(gid).w;
 
-    dstFull.write(float4(clamp(base + lap * p.enhance_ratio, 0.0f, 1.0f), a), gid);
-    prevUnenhOut.write(float4(clamp(base + lap, 0.0f, 1.0f), a), gid);
+    dstFull.write(float4(clamp(base + lap * p.enhance_ratio, 0.0f, 1.0f), src_px.w), gid);
+    prevUnenhOut.write(float4(clamp(base + lap, 0.0f, 1.0f), src_px.w), gid);
 }
 
 kernel void ai_lap_blend_combine_yuv(
-    texture2d<float, access::read> alignedLap [[texture(0)]],
-    texture2d<float, access::read> currLap [[texture(1)]],
-    texture2d<float, access::sample> weightLow [[texture(2)]],
-    texture2d<float, access::sample> resultLow [[texture(3)]],
-    texture2d<float, access::write> yPlane [[texture(4)]],
-    texture2d<float, access::write> cbcrPlane [[texture(5)]],
-    texture2d<float, access::write> prevUnenhOut [[texture(6)]],
+    texture2d<float, access::sample> prevFull [[texture(0)]],
+    texture2d<float, access::sample> flowTex [[texture(1)]],
+    texture2d<float, access::sample> lowOfAligned [[texture(2)]],
+    texture2d<float, access::sample> currLow [[texture(3)]],
+    texture2d<float, access::sample> weightLow [[texture(4)]],
+    texture2d<float, access::sample> resultLow [[texture(5)]],
+    texture2d<float, access::read> srcFull [[texture(6)]],
+    texture2d<float, access::write> yPlane [[texture(7)]],
+    texture2d<float, access::write> cbcrPlane [[texture(8)]],
+    texture2d<float, access::write> prevUnenhOut [[texture(9)]],
     constant AiCombineYuvParams& p [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -2749,6 +2836,8 @@ kernel void ai_lap_blend_combine_yuv(
 
     float2 inv_full = 1.0f / float2(float(yPlane.get_width()), float(yPlane.get_height()));
     float2 uv_q = (float2(qid) + 0.5f) / float2(float(qw), float(qh));
+    float2 f = flowTex.sample(kLinearClamp, uv_q).xy;
+    float2 flow_delta = float2(f.x * p.comb.flow_scale_x, f.y * p.comb.flow_scale_y);
     float wt = clamp(weightLow.sample(kLinearClamp, uv_q).x * p.comb.hf_ratio, 0.0f, 1.0f);
 
     uint2 p00 = qid * 2u;
@@ -2756,15 +2845,30 @@ kernel void ai_lap_blend_combine_yuv(
     uint2 p10 = p00 + uint2(0u, 1u);
     uint2 p11 = p00 + uint2(1u, 1u);
 
-    float3 b00 = resultLow.sample(kLinearClamp, (float2(p00) + 0.5f) * inv_full).xyz;
-    float3 b01 = resultLow.sample(kLinearClamp, (float2(p01) + 0.5f) * inv_full).xyz;
-    float3 b10 = resultLow.sample(kLinearClamp, (float2(p10) + 0.5f) * inv_full).xyz;
-    float3 b11 = resultLow.sample(kLinearClamp, (float2(p11) + 0.5f) * inv_full).xyz;
+    float2 uv00 = (float2(p00) + 0.5f) * inv_full;
+    float2 uv01 = (float2(p01) + 0.5f) * inv_full;
+    float2 uv10 = (float2(p10) + 0.5f) * inv_full;
+    float2 uv11 = (float2(p11) + 0.5f) * inv_full;
 
-    float3 l00 = mix(alignedLap.read(p00).xyz * 2.0f - 1.0f, currLap.read(p00).xyz * 2.0f - 1.0f, wt);
-    float3 l01 = mix(alignedLap.read(p01).xyz * 2.0f - 1.0f, currLap.read(p01).xyz * 2.0f - 1.0f, wt);
-    float3 l10 = mix(alignedLap.read(p10).xyz * 2.0f - 1.0f, currLap.read(p10).xyz * 2.0f - 1.0f, wt);
-    float3 l11 = mix(alignedLap.read(p11).xyz * 2.0f - 1.0f, currLap.read(p11).xyz * 2.0f - 1.0f, wt);
+    float4 s00 = srcFull.read(p00);
+    float4 s01 = srcFull.read(p01);
+    float4 s10 = srcFull.read(p10);
+    float4 s11 = srcFull.read(p11);
+
+    float3 b00 = resultLow.sample(kLinearClamp, uv00).xyz;
+    float3 b01 = resultLow.sample(kLinearClamp, uv01).xyz;
+    float3 b10 = resultLow.sample(kLinearClamp, uv10).xyz;
+    float3 b11 = resultLow.sample(kLinearClamp, uv11).xyz;
+
+    float3 lp00 = prevFull.sample(kLinearClamp, clamp(uv00 + flow_delta, 0.0f, 1.0f)).xyz - lowOfAligned.sample(kLinearClamp, uv00).xyz;
+    float3 lp01 = prevFull.sample(kLinearClamp, clamp(uv01 + flow_delta, 0.0f, 1.0f)).xyz - lowOfAligned.sample(kLinearClamp, uv01).xyz;
+    float3 lp10 = prevFull.sample(kLinearClamp, clamp(uv10 + flow_delta, 0.0f, 1.0f)).xyz - lowOfAligned.sample(kLinearClamp, uv10).xyz;
+    float3 lp11 = prevFull.sample(kLinearClamp, clamp(uv11 + flow_delta, 0.0f, 1.0f)).xyz - lowOfAligned.sample(kLinearClamp, uv11).xyz;
+
+    float3 l00 = mix(lp00, s00.xyz - currLow.sample(kLinearClamp, uv00).xyz, wt);
+    float3 l01 = mix(lp01, s01.xyz - currLow.sample(kLinearClamp, uv01).xyz, wt);
+    float3 l10 = mix(lp10, s10.xyz - currLow.sample(kLinearClamp, uv10).xyz, wt);
+    float3 l11 = mix(lp11, s11.xyz - currLow.sample(kLinearClamp, uv11).xyz, wt);
 
     float er = p.comb.enhance_ratio;
     float3 o00 = clamp(b00 + l00 * er, 0.0f, 1.0f);
@@ -2772,12 +2876,12 @@ kernel void ai_lap_blend_combine_yuv(
     float3 o10 = clamp(b10 + l10 * er, 0.0f, 1.0f);
     float3 o11 = clamp(b11 + l11 * er, 0.0f, 1.0f);
 
-    prevUnenhOut.write(float4(clamp(b00 + l00, 0.0f, 1.0f), 1.0f), p00);
-    prevUnenhOut.write(float4(clamp(b01 + l01, 0.0f, 1.0f), 1.0f), p01);
-    prevUnenhOut.write(float4(clamp(b10 + l10, 0.0f, 1.0f), 1.0f), p10);
-    prevUnenhOut.write(float4(clamp(b11 + l11, 0.0f, 1.0f), 1.0f), p11);
+    prevUnenhOut.write(float4(clamp(b00 + l00, 0.0f, 1.0f), s00.w), p00);
+    prevUnenhOut.write(float4(clamp(b01 + l01, 0.0f, 1.0f), s01.w), p01);
+    prevUnenhOut.write(float4(clamp(b10 + l10, 0.0f, 1.0f), s10.w), p10);
+    prevUnenhOut.write(float4(clamp(b11 + l11, 0.0f, 1.0f), s11.w), p11);
 
-    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.out, lutTable);
 }
 
 kernel void ai_light_blend(
@@ -2814,6 +2918,7 @@ kernel void ai_light_blend_yuv(
     texture2d<float, access::write> cbcrPlane [[texture(5)]],
     texture2d<float, access::write> prevFullOut [[texture(6)]],
     constant AiCombineYuvParams& p [[buffer(0)]],
+    device const float4* lutTable [[buffer(1)]],
     uint2 qid [[thread_position_in_grid]]
 ) {
     uint qw = cbcrPlane.get_width();
@@ -2851,5 +2956,5 @@ kernel void ai_light_blend_yuv(
     prevFullOut.write(float4(o10, c10.w), p10);
     prevFullOut.write(float4(o11, c11.w), p11);
 
-    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.yuv);
+    dn_write_yuv_quad(o00, o01, o10, o11, qid, yPlane, cbcrPlane, p.out, lutTable);
 }

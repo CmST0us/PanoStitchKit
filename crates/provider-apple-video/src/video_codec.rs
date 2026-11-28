@@ -30,10 +30,10 @@ use std::thread::JoinHandle;
 
 use pano_container_hevc::{Sample, extract_parameter_sets, parse_configuration_record};
 use pano_contracts::{
-    ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, ConstP010Image, ConstPlaneView,
-    DecodedPicture, EncodedSample, ImageDescriptor, ImageSurface, ReceiveOutcome, Rect,
-    ResourceAccess, ResourceDomainId, SampleType, SubmitOutcome, TimedPicture, TransferFunction,
-    VideoDecoderFactory, VideoDecoderRequest, VideoDecoding, VideoEncoderFactory,
+    ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, Completion, ConstP010Image,
+    ConstPlaneView, DecodedPicture, EncodedSample, ImageDescriptor, ImageSurface, ReceiveOutcome,
+    Rect, ResourceAccess, ResourceDomainId, SampleType, SubmitOutcome, TimedPicture,
+    TransferFunction, VideoDecoderFactory, VideoDecoderRequest, VideoDecoding, VideoEncoderFactory,
     VideoEncoderRequest, VideoEncoding, domains,
 };
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
@@ -395,6 +395,7 @@ impl VideoDecoderFactory for AppleVideoDecoderFactory {
 
 /// 提交线程上的一项工作。
 struct Job {
+    ready: Completion,
     frame: NativeEncoderFrame,
     presentation_time: MediaTime,
     duration: MediaTime,
@@ -504,7 +505,15 @@ fn run_submission(shared: &SubmissionShared, encoder: &HevcEncoder) {
             state.active = true;
             job
         };
-        let status = encoder.submit_native(job.frame, job.presentation_time, job.duration);
+        let Job {
+            ready,
+            frame,
+            presentation_time,
+            duration,
+        } = job;
+        let status = ready
+            .wait()
+            .and_then(|()| encoder.submit_native(frame, presentation_time, duration));
         {
             let mut state = lock(&shared.state);
             if let Err(error) = status {
@@ -741,9 +750,6 @@ impl VideoEncoding for AppleVideoEncoding {
                 "输入帧的尺寸或格式与这一路编码器声明的不一致",
             ));
         }
-        // 持有句柄不等于可以读。
-        frame.ready().wait()?;
-
         let mut completed = Vec::new();
         if let Some(native) = &mut self.native {
             let exported = (native.exporter)(frame)?;
@@ -757,12 +763,15 @@ impl VideoEncoding for AppleVideoEncoding {
                 ));
             }
             native.submission.push(Job {
+                ready: frame.ready().clone(),
                 frame: exported,
                 presentation_time: picture.presentation_time,
                 duration: picture.duration,
             })?;
             native.pending += 1;
         } else {
+            // 主机映射路径在当前线程直接读取平面字节，必须先等生产完成。
+            frame.ready().wait()?;
             self.encode_host(&picture, &mut completed)?;
         }
         self.ready.extend(completed);

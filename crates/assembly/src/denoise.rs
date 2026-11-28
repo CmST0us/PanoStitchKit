@@ -9,22 +9,25 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use pano_camera_dji::{
     AI_MODEL_A_LIGHT_RESOURCES, AI_MODEL_A_RESOURCES, AI_MODEL_B_RESOURCES, AiComputeUnitsHint,
     AiFrameParams, AiPresetBundle, AiTemporalMetaState, BasicFrameParams, BasicPresetBundle,
-    DenoiseEngineKind, DenoiseLevel, DenoiseMetaInput, LightFrameParams, LightPresetBundle,
-    blind_noise_estimation, decode_dinfer_resource, device_version_for_schema, fps_bucket_for,
-    is_apple_silicon_nn_denoise_supported, load_external_ai_preset, load_external_basic_preset,
-    load_external_light_preset, resolve_ai_params, resolve_ai_params_from_bundle,
-    resolve_basic_params, resolve_basic_params_from_bundle, resolve_light_params,
-    resolve_light_params_from_bundle, select_ai_compute_units_for_chip,
+    CubeLut3D, DenoiseEngineKind, DenoiseLevel, DenoiseMetaInput, LightFrameParams,
+    LightPresetBundle, blind_noise_estimation, decode_dinfer_resource, device_version_for_schema,
+    fps_bucket_for, is_apple_silicon_nn_denoise_supported, load_external_ai_preset,
+    load_external_basic_preset, load_external_light_preset, resolve_ai_params,
+    resolve_ai_params_from_bundle, resolve_basic_params, resolve_basic_params_from_bundle,
+    resolve_light_params, resolve_light_params_from_bundle, select_ai_compute_units_for_chip,
 };
 use pano_contracts::{
-    BufferSurface, ChannelOrder, CompletionState, ComputeProviding, ComputeRequest,
-    ImageDescriptor, ImageSurface, ResourceAccess, ResourceDomainId, ResourceLease, SampleType,
-    WritableLease, capabilities, domains, immediate_completion, ycbcr_parameters,
+    BufferSurface, ChannelOrder, Completion, CompletionSignal, CompletionSource, CompletionState,
+    ComputeProviding, ComputeRequest, ImageDescriptor, ImageSurface, ResourceAccess,
+    ResourceDomainId, ResourceLease, SampleType, WritableLease, capabilities, domains,
+    immediate_completion, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_provider_apple_coreml::{
@@ -32,10 +35,11 @@ use pano_provider_apple_coreml::{
     CoreMlTensor, core_ml_available,
 };
 use pano_provider_host::parallel_for::parallel_for_rows;
+use pano_provider_metal::resource_cache::as_bytes;
 use pano_provider_metal::{
     METAL_DOMAIN, MetalAiDenoiseParams, MetalBasicDenoiseParams, MetalCommandBatch,
-    MetalDenoiseOutput, MetalLightDenoiseParams, MetalResourcePool, MetalVideoDenoiser,
-    SPATIAL_WARMUP_FRAMES,
+    MetalContext, MetalDenoiseLutParams, MetalDenoiseOutput, MetalLightDenoiseParams,
+    MetalObject, MetalResourceCache, MetalResourcePool, MetalVideoDenoiser, SPATIAL_WARMUP_FRAMES,
 };
 use pano_recipe_studio::{
     host_compute::P010EncodeKernelParameters,
@@ -627,21 +631,289 @@ fn try_open_ai_session(
     })
 }
 
+struct FusedLutState {
+    params: MetalDenoiseLutParams,
+    _cache: MetalResourceCache,
+    buffer: MetalObject,
+}
+
+// SAFETY: `buffer` 由同一结构体的 `_cache` 独占持有并保活，且仅作为只读常量表绑定进同一 `MetalContext`。
+unsafe impl Send for FusedLutState {}
+// SAFETY: 同上，只读 `MTLBuffer` 跨线程并发绑定安全。
+unsafe impl Sync for FusedLutState {}
+
+fn build_fused_lut_state(ctx: &MetalContext, lut: &CubeLut3D) -> Result<Arc<FusedLutState>> {
+    if lut.size < 2 || lut.table.len() != lut.size * lut.size * lut.size {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InvalidArgument,
+            "融合降噪的 3D LUT 尺寸与表项数量不匹配",
+        ));
+    }
+    let mut flat = Vec::with_capacity(lut.table.len() * 4);
+    for &[r, g, b] in &lut.table {
+        flat.push(r);
+        flat.push(g);
+        flat.push(b);
+        flat.push(0.0_f32);
+    }
+    let mut cache = MetalResourceCache::new(ctx);
+    let raw_bytes = as_bytes(&flat);
+    cache.upload_buffer("dn.fused_lut_3d", raw_bytes)?;
+    let buffer = cache.buffer("dn.fused_lut_3d", raw_bytes.len())?.buffer;
+
+    let span_r = (lut.domain_max[0] - lut.domain_min[0]).max(1.0e-12);
+    let span_g = (lut.domain_max[1] - lut.domain_min[1]).max(1.0e-12);
+    let span_b = (lut.domain_max[2] - lut.domain_min[2]).max(1.0e-12);
+    let params = MetalDenoiseLutParams {
+        domain_min: [
+            lut.domain_min[0],
+            lut.domain_min[1],
+            lut.domain_min[2],
+            (lut.size - 1) as f32,
+        ],
+        inv_domain_span: [1.0 / span_r, 1.0 / span_g, 1.0 / span_b, 0.0],
+        lut_info: [lut.size as u32, 0, 0, 0],
+    };
+    Ok(Arc::new(FusedLutState {
+        params,
+        _cache: cache,
+        buffer,
+    }))
+}
+
+struct AiPostWaitJob {
+    batch: Arc<MetalCommandBatch>,
+    done: Option<Arc<CompletionSource>>,
+}
+
+impl Drop for AiPostWaitJob {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            if done.state() == CompletionState::Pending {
+                done.signal_failed(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::Cancelled,
+                    "AI 降噪后处理等待线程在完成前退出",
+                ));
+            }
+        }
+    }
+}
+
+struct AiDenoiseJob {
+    src_img: ImageSurface,
+    out_lease: ResourceLease,
+    output_desc: ImageDescriptor,
+    frame_index: u32,
+    done: Option<Arc<CompletionSource>>,
+}
+
+impl Drop for AiDenoiseJob {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            if done.state() == CompletionState::Pending {
+                done.signal_failed(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::Cancelled,
+                    "AI 降噪工作线程在完成前退出",
+                ));
+            }
+        }
+    }
+}
+
+struct AiDenoisePipeline {
+    sender: Option<SyncSender<AiDenoiseJob>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for AiDenoisePipeline {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn spawn_ai_denoise_pipeline(
+    mut denoiser: MetalVideoDenoiser,
+    mut ai: AiCoreMlSession,
+    pool: Arc<MetalResourcePool>,
+    schedule: Arc<DenoiseFrameSchedule>,
+    fused_lut: Option<Arc<FusedLutState>>,
+) -> std::result::Result<AiDenoisePipeline, MetalVideoDenoiser> {
+    let (post_tx, post_rx) = sync_channel::<AiPostWaitJob>(2);
+    let Ok(wait_worker) = std::thread::Builder::new()
+        .name("pano-metal-ai-denoise-wait".to_owned())
+        .spawn(move || {
+            for mut post_job in post_rx {
+                let res = post_job.batch.completion().wait();
+                if let Some(done) = post_job.done.take() {
+                    match res {
+                        Ok(()) => done.signal_ready(),
+                        Err(err) => done.signal_failed(err),
+                    }
+                }
+            }
+        })
+    else {
+        return Err(denoiser);
+    };
+
+    let (tx, rx) = sync_channel::<AiDenoiseJob>(1);
+    let worker_ctx = denoiser.context().clone();
+    let Ok(worker) = std::thread::Builder::new()
+        .name("pano-metal-ai-denoise".to_owned())
+        .spawn(move || {
+            let mut cached_blind_iso: Option<f32> = None;
+            let level = schedule.level();
+
+            for mut job in rx {
+                let run_res = (|| -> Result<Arc<MetalCommandBatch>> {
+                    let src_tex = pool.texture_for(job.src_img.lease().descriptor(), 0)?;
+                    let dst_output = if is_yuv420_semi_planar(&job.output_desc) {
+                        let luma = pool.texture_for(job.out_lease.descriptor(), 0)?;
+                        let chroma = pool.texture_for(job.out_lease.descriptor(), 1)?;
+                        let params =
+                            ycbcr_parameters(job.output_desc.color, job.output_desc.bits_per_sample);
+                        let lut = fused_lut.as_ref().map(|f| (f.params, f.buffer));
+                        MetalDenoiseOutput::Yuv420SemiPlanar {
+                            luma,
+                            chroma,
+                            params,
+                            lut,
+                        }
+                    } else {
+                        let dst_tex = pool.texture_for(job.out_lease.descriptor(), 0)?;
+                        MetalDenoiseOutput::Rgba16Float(dst_tex)
+                    };
+
+                    let width = job.output_desc.width as usize;
+                    let height = job.output_desc.height as usize;
+
+                    let need_blind_probe = !schedule.has_explicit_iso()
+                        && (cached_blind_iso.is_none() || job.frame_index % 30 == 0);
+                    if need_blind_probe {
+                        if pool.batch_for(job.src_img.lease().descriptor()).is_none() {
+                            job.src_img.ready().wait()?;
+                        }
+                        // SAFETY: `src_tex` 由 `job.src_img` 租约保活，上游批次已先提交进同一串行 `MTLCommandQueue`。
+                        let (q4, qw, qh) =
+                            unsafe { denoiser.extract_quarter_luma_u8(src_tex, width, height)? };
+                        cached_blind_iso = Some(blind_noise_estimation(&q4, qw, qh));
+                    } else if pool.batch_for(job.src_img.lease().descriptor()).is_none() {
+                        job.src_img.ready().wait()?;
+                    }
+
+                    if width.min(height) >= 720 && ai.last_dims != (width, height) {
+                        ai.smooth_state.reset();
+                        ai.ai_seq_frame = 0;
+                        ai.last_dims = (width, height);
+                    }
+                    let is_first = ai.ai_seq_frame == 0 || width.min(height) < 720;
+                    let ai_p = to_metal_ai(
+                        &schedule.ai_params_for(
+                            job.frame_index,
+                            cached_blind_iso,
+                            is_first,
+                            &mut ai.smooth_state,
+                        ),
+                        level == DenoiseLevel::Light,
+                    );
+                    if width.min(height) >= 720 {
+                        ai.ai_seq_frame = ai.ai_seq_frame.saturating_add(1);
+                    }
+
+                    let fresh = MetalCommandBatch::create(
+                        denoiser.context(),
+                        Some("Metal AI video denoise"),
+                    )?;
+                    let model_a = &ai.model_a;
+                    let model_b = &ai.model_b;
+                    fresh.append(
+                        |post_cmd| {
+                            // SAFETY: `post_cmd` 存活未提交；`src_tex` 与上一帧后处理已按队列 FIFO 在前。
+                            unsafe {
+                                denoiser.run_ai_frame(
+                                    post_cmd,
+                                    src_tex,
+                                    dst_output,
+                                    width,
+                                    height,
+                                    &ai_p,
+                                    |curr, prev, a1, fus, gam| {
+                                        model_a.predict_f16(&[curr, prev, a1], &mut [fus, gam])
+                                    },
+                                    |fus_in, a2, den_out| {
+                                        model_b.predict_f16(&[fus_in, a2], &mut [den_out])
+                                    },
+                                )
+                            }
+                        },
+                        false,
+                    )?;
+                    fresh.hold(job.src_img.lease().clone());
+                    fresh.hold(job.out_lease.clone());
+                    fresh.commit();
+                    Ok(fresh)
+                })();
+
+                match run_res {
+                    Ok(fresh) => {
+                        let done = job.done.take();
+                        if let Err(unsent) = post_tx.send(AiPostWaitJob { batch: fresh, done }) {
+                            let mut pj = unsent.0;
+                            let res = pj.batch.completion().wait();
+                            if let Some(d) = pj.done.take() {
+                                match res {
+                                    Ok(()) => d.signal_ready(),
+                                    Err(err) => d.signal_failed(err),
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(done) = job.done.take() {
+                            done.signal_failed(err);
+                        }
+                    }
+                }
+            }
+
+            drop(post_tx);
+            let _ = wait_worker.join();
+        })
+    else {
+        return MetalVideoDenoiser::new(&worker_ctx).map_or_else(
+            |_| Err(MetalVideoDenoiser::new(&MetalContext::default()).unwrap_or_else(|_| loop {})),
+            Err,
+        );
+    };
+
+    Ok(AiDenoisePipeline {
+        sender: Some(tx),
+        worker: Some(worker),
+    })
+}
+
 struct MetalDenoiseInner {
     denoiser: MetalVideoDenoiser,
-    ai_session: Option<AiCoreMlSession>,
     cached_blind_iso: Option<f32>,
     /// 强持有在途 `MetalCommandBatch`（避免离开 `submit` 时 `Drop` 触发同步 `commit_and_wait`），
     /// 同时保证跨帧时域历史纹理按严格 FIFO 顺序进入同一 `MTLCommandQueue`。
     active_batches: VecDeque<Arc<MetalCommandBatch>>,
 }
 
-/// Apple Metal 资源域的视频降噪计算提供者（自动优先启用 `CoreML`+Metal AI 神经降噪，无缝回退传统 Metal 空时域降噪）。
+/// Apple Metal 资源域的视频降噪计算提供者（自动优先启用异步流水线 `CoreML`+Metal AI 神经降噪，无缝回退传统 Metal 空时域降噪）。
 pub struct MetalDenoiseCompute {
     pool: Arc<MetalResourcePool>,
     schedule: Arc<DenoiseFrameSchedule>,
     engine_kind: DenoiseEngineKind,
-    inner: Mutex<MetalDenoiseInner>,
+    fused_lut: Option<Arc<FusedLutState>>,
+    ai_pipeline: Option<AiDenoisePipeline>,
+    inner: Mutex<Option<MetalDenoiseInner>>,
 }
 
 impl MetalDenoiseCompute {
@@ -652,25 +924,72 @@ impl MetalDenoiseCompute {
         pool: Arc<MetalResourcePool>,
         schedule: Arc<DenoiseFrameSchedule>,
     ) -> Self {
+        Self::with_fused_lut_state(denoiser, pool, schedule, None)
+    }
+
+    /// 构造带可选同 Pass 3D LUT 融合的 Metal 视频降噪计算提供者。
+    ///
+    /// # Errors
+    ///
+    /// 3D LUT 尺寸不合法或 GPU 缓冲分配失败时返回错误。
+    pub fn new_with_lut(
+        denoiser: MetalVideoDenoiser,
+        pool: Arc<MetalResourcePool>,
+        schedule: Arc<DenoiseFrameSchedule>,
+        lut: Option<&CubeLut3D>,
+    ) -> Result<Self> {
+        let fused_lut = match lut {
+            Some(l) => Some(build_fused_lut_state(denoiser.context(), l)?),
+            None => None,
+        };
+        Ok(Self::with_fused_lut_state(
+            denoiser, pool, schedule, fused_lut,
+        ))
+    }
+
+    fn with_fused_lut_state(
+        denoiser: MetalVideoDenoiser,
+        pool: Arc<MetalResourcePool>,
+        schedule: Arc<DenoiseFrameSchedule>,
+        fused_lut: Option<Arc<FusedLutState>>,
+    ) -> Self {
         let chip_brand = denoiser.context().device_name();
         let ai_session = schedule
             .nnres_dir()
             .and_then(|nnres| try_open_ai_session(&nnres, schedule.level(), &chip_brand));
-        let engine_kind = if ai_session.is_some() {
-            DenoiseEngineKind::AiNn
-        } else {
-            DenoiseEngineKind::Traditional
+        let denoiser = match ai_session {
+            Some(ai) => match spawn_ai_denoise_pipeline(
+                denoiser,
+                ai,
+                Arc::clone(&pool),
+                Arc::clone(&schedule),
+                fused_lut.clone(),
+            ) {
+                Ok(ai_pipeline) => {
+                    return Self {
+                        pool,
+                        schedule,
+                        engine_kind: DenoiseEngineKind::AiNn,
+                        fused_lut,
+                        ai_pipeline: Some(ai_pipeline),
+                        inner: Mutex::new(None),
+                    };
+                }
+                Err(dn) => dn,
+            },
+            None => denoiser,
         };
         Self {
             pool,
             schedule,
-            engine_kind,
-            inner: Mutex::new(MetalDenoiseInner {
+            engine_kind: DenoiseEngineKind::Traditional,
+            fused_lut,
+            ai_pipeline: None,
+            inner: Mutex::new(Some(MetalDenoiseInner {
                 denoiser,
-                ai_session,
                 cached_blind_iso: None,
                 active_batches: VecDeque::new(),
-            }),
+            })),
         }
     }
 
@@ -725,22 +1044,6 @@ impl ComputeProviding for MetalDenoiseCompute {
             ));
         }
 
-        let src_tex = self.pool.texture_for(src_img.lease().descriptor(), 0)?;
-        let dst_output = if is_yuv420_semi_planar(&request.output) {
-            let luma = self.pool.texture_for(out_lease.descriptor(), 0)?;
-            let chroma = self.pool.texture_for(out_lease.descriptor(), 1)?;
-            let params = ycbcr_parameters(request.output.color, request.output.bits_per_sample);
-            MetalDenoiseOutput::Yuv420SemiPlanar {
-                luma,
-                chroma,
-                params,
-            }
-        } else {
-            let dst_tex = self.pool.texture_for(out_lease.descriptor(), 0)?;
-            MetalDenoiseOutput::Rgba16Float(dst_tex)
-        };
-        let width = request.output.width as usize;
-        let height = request.output.height as usize;
         let frame_index = u32::from_le_bytes([
             parameters[0],
             parameters[1],
@@ -748,7 +1051,70 @@ impl ComputeProviding for MetalDenoiseCompute {
             parameters[3],
         ]);
 
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // ---- 异步流水线 AI 神经网络降噪分支（主拼接线程 0 阻塞，ANE/GPU 多级重叠）----
+        if let Some(ai_pipe) = &self.ai_pipeline {
+            // 先在主线程按严格帧序提交上游拼接批次到同一串行 `MTLCommandQueue`，
+            // 确保后台工作线程编码的 `pre_cmd` 在 GPU 上严格读取已完成的当前帧像素。
+            if let Some(incoming) = self.pool.batch_for(src_img.lease().descriptor()) {
+                incoming.commit();
+            }
+            let sender = ai_pipe.sender.as_ref().ok_or_else(|| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::DeviceLost,
+                    "AI 降噪流水线通道已关闭",
+                )
+            })?;
+            let done = Arc::new(CompletionSource::new());
+            let completion =
+                Completion::new(Arc::clone(&done) as Arc<dyn CompletionSignal>);
+            let published = core::mem::take(out_lease).publish(completion)?;
+            sender
+                .send(AiDenoiseJob {
+                    src_img: src_img.clone(),
+                    out_lease: published.clone(),
+                    output_desc: request.output,
+                    frame_index,
+                    done: Some(done),
+                })
+                .map_err(|_| {
+                    Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::DeviceLost,
+                        "AI 降噪后台工作线程已终止",
+                    )
+                })?;
+            return Ok(vec![published]);
+        }
+
+        // ---- 传统空时域降噪分支（Metal Light / Basic，含 `< 720p` 直通对齐）----
+        let src_tex = self.pool.texture_for(src_img.lease().descriptor(), 0)?;
+        let dst_output = if is_yuv420_semi_planar(&request.output) {
+            let luma = self.pool.texture_for(out_lease.descriptor(), 0)?;
+            let chroma = self.pool.texture_for(out_lease.descriptor(), 1)?;
+            let params = ycbcr_parameters(request.output.color, request.output.bits_per_sample);
+            let lut = self.fused_lut.as_ref().map(|f| (f.params, f.buffer));
+            MetalDenoiseOutput::Yuv420SemiPlanar {
+                luma,
+                chroma,
+                params,
+                lut,
+            }
+        } else {
+            let dst_tex = self.pool.texture_for(out_lease.descriptor(), 0)?;
+            MetalDenoiseOutput::Rgba16Float(dst_tex)
+        };
+        let width = request.output.width as usize;
+        let height = request.output.height as usize;
+
+        let mut opt_guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = opt_guard.as_mut().ok_or_else(|| {
+            Error::new(
+                domain::PLATFORM,
+                ErrorCode::NotReady,
+                "传统 Metal 降噪状态未初始化",
+            )
+        })?;
         let need_blind_probe = !self.schedule.has_explicit_iso()
             && (guard.cached_blind_iso.is_none() || frame_index % 30 == 0);
 
@@ -766,7 +1132,6 @@ impl ComputeProviding for MetalDenoiseCompute {
         let blind_iso = guard.cached_blind_iso;
         let level = self.schedule.level();
 
-        // 回收已完成的旧批次；保证上一帧批次先按 FIFO 异步提交进同一 MTLCommandQueue（不阻塞 CPU）。
         while let Some(front) = guard.active_batches.front() {
             if front.completion().state() != CompletionState::Pending {
                 guard.active_batches.pop_front();
@@ -777,84 +1142,10 @@ impl ComputeProviding for MetalDenoiseCompute {
         if let Some(prev) = guard.active_batches.back() {
             prev.commit();
         }
-        // 限制同时强持有的在途批次数，防止极慢编码器下无限堆积。
         if guard.active_batches.len() >= 4 {
             guard.active_batches.pop_front();
         }
 
-        // ---- AI 神经网络降噪分支（CoreML FP16 + Metal 拉普拉斯后处理）----
-        if guard.ai_session.is_some() {
-            // 确保上游产出 `src_img` 的批次已先提交进同一串行 `MTLCommandQueue`，
-            // 使 `run_ai_frame` 的内部预热 commandBuffer 按 GPU FIFO 顺序读取最新像素。
-            if let Some(incoming) = self.pool.batch_for(src_img.lease().descriptor()) {
-                incoming.commit();
-            } else {
-                src_img.ready().wait()?;
-            }
-
-            let fresh = MetalCommandBatch::create(
-                guard.denoiser.context(),
-                Some("Metal AI video denoise"),
-            )?;
-            {
-                let inner_ref = &mut *guard;
-                if let Some(ai) = inner_ref.ai_session.as_mut() {
-                    let denoiser = &mut inner_ref.denoiser;
-
-                    if width.min(height) >= 720 && ai.last_dims != (width, height) {
-                        ai.smooth_state.reset();
-                        ai.ai_seq_frame = 0;
-                        ai.last_dims = (width, height);
-                    }
-                    let is_first = ai.ai_seq_frame == 0 || width.min(height) < 720;
-                    let ai_p = to_metal_ai(
-                        &self.schedule.ai_params_for(
-                            frame_index,
-                            blind_iso,
-                            is_first,
-                            &mut ai.smooth_state,
-                        ),
-                        level == DenoiseLevel::Light,
-                    );
-                    if width.min(height) >= 720 {
-                        ai.ai_seq_frame = ai.ai_seq_frame.saturating_add(1);
-                    }
-                    let model_a = &ai.model_a;
-                    let model_b = &ai.model_b;
-                    fresh.append(
-                        |post_cmd| {
-                            // SAFETY: `post_cmd` 存活未提交；`src_tex` 与上一帧后处理已按队列 FIFO 在前。
-                            unsafe {
-                                denoiser.run_ai_frame(
-                                    post_cmd,
-                                    src_tex,
-                                    dst_output,
-                                    width,
-                                    height,
-                                    &ai_p,
-                                    |curr, prev, a1, fus, gam| {
-                                        model_a.predict_f16(&[curr, prev, a1], &mut [fus, gam])
-                                    },
-                                    |fus_in, a2, den_out| {
-                                        model_b.predict_f16(&[fus_in, a2], &mut [den_out])
-                                    },
-                                )
-                            }
-                        },
-                        false,
-                    )?;
-                }
-            }
-            fresh.hold(src_img.lease().clone());
-            self.pool.attach_batch(out_lease.descriptor(), &fresh)?;
-            let published = core::mem::take(out_lease).publish(fresh.completion())?;
-            fresh.hold(published.clone());
-            guard.active_batches.push_back(fresh);
-            drop(guard);
-            return Ok(vec![published]);
-        }
-
-        // ---- 传统空时域降噪分支（Metal Light / Basic，含 `< 720p` 直通对齐）----
         let bypass_small = width.min(height) < 720;
         let light_params = (!bypass_small && level == DenoiseLevel::Light)
             .then(|| to_metal_light(&self.schedule.light_params_for(frame_index, blind_iso)));
@@ -962,7 +1253,7 @@ impl ComputeProviding for MetalDenoiseCompute {
         let published = core::mem::take(out_lease).publish(batch.completion())?;
         batch.hold(published.clone());
         guard.active_batches.push_back(batch);
-        drop(guard);
+        drop(opt_guard);
 
         Ok(vec![published])
     }
@@ -2813,6 +3104,20 @@ pub fn register_denoise(
     schedule: Arc<DenoiseFrameSchedule>,
     enable_gpu: bool,
 ) -> Result<DenoiseEngineKind> {
+    register_denoise_with_lut(machine, schedule, enable_gpu, None)
+}
+
+/// 向 [`Machine`] 注册带可选同 Pass 3D LUT 融合的视频降噪提供者，并返回当前激活的 [`DenoiseEngineKind`]。
+///
+/// # Errors
+///
+/// 主机资源访问器缺失、3D LUT 尺寸不合法或 Metal 着色器编译失败时返回错误。
+pub fn register_denoise_with_lut(
+    machine: &mut Machine,
+    schedule: Arc<DenoiseFrameSchedule>,
+    enable_gpu: bool,
+    fused_lut: Option<&CubeLut3D>,
+) -> Result<DenoiseEngineKind> {
     let host_access = machine.host_access().cloned().ok_or_else(|| {
         Error::new(
             domain::PLATFORM,
@@ -2837,7 +3142,8 @@ pub fn register_denoise(
             if gpu.using_metal {
                 if let (Some(ctx), Some(pool)) = (gpu.metal.clone(), gpu.metal_pool.clone()) {
                     let denoiser = MetalVideoDenoiser::new(&ctx)?;
-                    let provider = Arc::new(MetalDenoiseCompute::new(denoiser, pool, schedule));
+                    let provider =
+                        Arc::new(MetalDenoiseCompute::new_with_lut(denoiser, pool, schedule, fused_lut)?);
                     active_kind = provider.engine_kind();
                     machine.registry().add::<dyn ComputeProviding>(
                         K_DENOISE_METAL_PROVIDER,

@@ -261,6 +261,9 @@ mod sys_bridge {
             let target = self.pool.upgrade().ok_or_else(|| {
                 Error::new(domain::PLATFORM, ErrorCode::DeviceLost, "Metal 池已失效")
             })?;
+            if let Some(batch) = target.batch_for(image.lease().descriptor()) {
+                batch.commit();
+            }
             let external = target.external_owner_for(image.lease().descriptor(), BACKING_TYPE)?;
             let backing = external.downcast::<Backing>().map_err(|_| {
                 Error::new(

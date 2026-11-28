@@ -50,8 +50,9 @@ pub use command_batch::MetalCommandBatch;
 pub use compute_pass::{ComputeDispatch, encode_compute};
 pub use context::{ContextState, MetalContext, RenderPipelineRequest};
 pub use denoise::{
-    DENOISE_LIBRARY_NAME, MetalAiDenoiseParams, MetalBasicDenoiseParams, MetalDenoiseOutput,
-    MetalLightDenoiseParams, MetalVideoDenoiser, SPATIAL_WARMUP_FRAMES, denoise_shader_source,
+    DENOISE_LIBRARY_NAME, MetalAiDenoiseParams, MetalBasicDenoiseParams, MetalDenoiseLutParams,
+    MetalDenoiseOutput, MetalLightDenoiseParams, MetalVideoDenoiser, SPATIAL_WARMUP_FRAMES,
+    denoise_shader_source,
 };
 pub use device_services::{MetalAllocator, MetalDeviceServices, MetalExecutor};
 pub use discovery::{DeviceProbe, probe_device};

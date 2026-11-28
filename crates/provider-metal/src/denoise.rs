@@ -43,9 +43,22 @@ pub const fn denoise_shader_source() -> &'static str {
     include_str!("shaders/denoise.metal")
 }
 
+/// 融合进降噪 `P010` / `NV12` 输出阶段的 3D LUT 参数（`lut_info[0] <= 1` 表示未启用）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalDenoiseLutParams {
+    /// `xyz = domain_min`，`w = (lut_size - 1) as f32`。
+    pub domain_min: [f32; 4],
+    /// `xyz = 1.0 / (domain_max - domain_min)`，`w = 0.0`。
+    pub inv_domain_span: [f32; 4],
+    /// `x = lut_size`（`0` 表示禁用），`yzw = 0`。
+    pub lut_info: [u32; 4],
+}
+
 /// Metal 降噪输出目标：支持常规 `RGBA16Float`（供后续 3D LUT / 预览），
-/// 以及零拷贝融合直出 `P010` / `NV12` 双平面编码纹理（跳过独立的 `RGBA16Float → P010/NV12` Pass）。
+/// 以及零拷贝融合直出 `P010` / `NV12` 双平面编码纹理（可选同 Pass 融合 3D LUT）。
 #[derive(Clone, Copy, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum MetalDenoiseOutput {
     /// 输出到 `RGBA16Float` 纹理。
     Rgba16Float(MetalObject),
@@ -57,6 +70,8 @@ pub enum MetalDenoiseOutput {
         chroma: MetalObject,
         /// 色彩矩阵、范围与量化打包参数（与 `p010_convert.metal` 逐位一致）。
         params: Bt709LimitedParameters,
+        /// 可选同 Pass 融合 3D LUT（参数与常驻 `float4` 表 `MTLBuffer`）。
+        lut: Option<(MetalDenoiseLutParams, MetalObject)>,
     },
 }
 
@@ -478,13 +493,20 @@ struct DnBasicSfusKblendParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct DnYuvOutParams {
+    yuv: Bt709LimitedParameters,
+    lut: MetalDenoiseLutParams,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct DnLightSpatialYuvParams {
     fus: DnLightFusionParams,
     snr_enable: u32,
     write_hist: u32,
     _pad0: u32,
     _pad1: u32,
-    yuv: Bt709LimitedParameters,
+    out: DnYuvOutParams,
 }
 
 #[repr(C)]
@@ -494,7 +516,7 @@ struct DnLightTemporalYuvParams {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
-    yuv: Bt709LimitedParameters,
+    out: DnYuvOutParams,
 }
 
 #[repr(C)]
@@ -560,9 +582,11 @@ struct AiCombineParams {
 #[derive(Clone, Copy)]
 struct AiCombineYuvParams {
     comb: AiCombineParams,
-    yuv: Bt709LimitedParameters,
+    out: DnYuvOutParams,
 }
 
+const _: () = assert!(size_of::<MetalDenoiseLutParams>() == 48);
+const _: () = assert!(size_of::<DnYuvOutParams>() == 208);
 const _: () = assert!(size_of::<DnSobelThrParams>() == 40);
 const _: () = assert!(size_of::<DnLightFusionParams>() == 64);
 const _: () = assert!(size_of::<DnBasicNlmParams>() == 88);
@@ -572,15 +596,15 @@ const _: () = assert!(size_of::<DnFlowLevelParams>() == 16);
 const _: () = assert!(size_of::<DnFlowUpsampleParams>() == 8);
 const _: () = assert!(size_of::<DnLightFusedTemporalParams>() == 228);
 const _: () = assert!(size_of::<DnBasicSfusKblendParams>() == 144);
-const _: () = assert!(size_of::<DnLightSpatialYuvParams>() == 240);
-const _: () = assert!(size_of::<DnLightTemporalYuvParams>() == 400);
+const _: () = assert!(size_of::<DnLightSpatialYuvParams>() == 288);
+const _: () = assert!(size_of::<DnLightTemporalYuvParams>() == 448);
 const _: () = assert!(size_of::<AiPackParams>() == 16);
 const _: () = assert!(size_of::<AiSigmaPackParams>() == 48);
 const _: () = assert!(size_of::<AiUnpackGammaParams>() == 20);
 const _: () = assert!(size_of::<AiFlowStatsParams>() == 16);
 const _: () = assert!(size_of::<AiFlowStabParams>() == 32);
 const _: () = assert!(size_of::<AiCombineParams>() == 16);
-const _: () = assert!(size_of::<AiCombineYuvParams>() == 176);
+const _: () = assert!(size_of::<AiCombineYuvParams>() == 224);
 
 /// 复用单个串行 `MTLComputeCommandEncoder` 连续编码多级降噪 dispatch，
 /// 避免每级重复创建/结束 encoder 的 Obj-C 与驱动开销。
@@ -1104,6 +1128,28 @@ impl MetalVideoDenoiser {
         )
     }
 
+    fn resolve_yuv_out(
+        &mut self,
+        params: Bt709LimitedParameters,
+        lut: Option<(MetalDenoiseLutParams, MetalObject)>,
+    ) -> Result<(DnYuvOutParams, MetalObject)> {
+        match lut {
+            Some((lut_p, buf)) if !buf.is_null() && lut_p.lut_info[0] > 1 => {
+                Ok((DnYuvOutParams { yuv: params, lut: lut_p }, buf))
+            }
+            _ => {
+                let dummy = self.cache.buffer("dn.dummy_lut", 16)?.buffer;
+                Ok((
+                    DnYuvOutParams {
+                        yuv: params,
+                        lut: MetalDenoiseLutParams::default(),
+                    },
+                    dummy,
+                ))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_light_spatial_yuv(
         &mut self,
@@ -1117,6 +1163,7 @@ impl MetalVideoDenoiser {
         height: usize,
         p: &MetalLightDenoiseParams,
         yuv: Bt709LimitedParameters,
+        lut: Option<(MetalDenoiseLutParams, MetalObject)>,
     ) -> Status {
         let sw = (width / (p.spe_scales.max(1) as usize)).max(1);
         let sh = (height / (p.spe_scales.max(1) as usize)).max(1);
@@ -1134,6 +1181,7 @@ impl MetalVideoDenoiser {
             (sr, ef)
         };
         let p_yuv = self.pipe("dn_light_spatial_fused_yuv")?;
+        let (out_params, lut_buf) = self.resolve_yuv_out(yuv, lut)?;
         let params = DnLightSpatialYuvParams {
             fus: DnLightFusionParams {
                 p1: p.p1,
@@ -1149,11 +1197,12 @@ impl MetalVideoDenoiser {
             write_hist: u32::from(write_hist),
             _pad0: 0,
             _pad1: 0,
-            yuv,
+            out: out_params,
         };
-        stream.dispatch(
+        stream.dispatch_with_buffers(
             p_yuv,
             &[small_rgb, src, edge_final, luma, chroma, hist_out],
+            &[lut_buf],
             Some(&params),
             w2,
             h2,
@@ -1256,6 +1305,7 @@ impl MetalVideoDenoiser {
                     luma,
                     chroma,
                     params,
+                    lut,
                 } => {
                     let hist0 = self.cache.texture(
                         "lt.hist0",
@@ -1272,6 +1322,7 @@ impl MetalVideoDenoiser {
                         height,
                         p,
                         params,
+                        lut,
                     )?;
                     if prime_now {
                         let motion0 = self
@@ -1330,6 +1381,7 @@ impl MetalVideoDenoiser {
                     luma,
                     chroma,
                     params,
+                    lut,
                 } => {
                     let hist0 = self.cache.texture(
                         "lt.hist0",
@@ -1346,6 +1398,7 @@ impl MetalVideoDenoiser {
                         height,
                         p,
                         params,
+                        lut,
                     )?;
                 }
             }
@@ -1583,16 +1636,18 @@ impl MetalVideoDenoiser {
                 luma,
                 chroma,
                 params,
+                lut,
             } => {
                 let p_fused_yuv = self.pipe("dn_light_temporal_fused_yuv")?;
+                let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
                 let yuv_c = DnLightTemporalYuvParams {
                     tmp: fused_c,
                     _pad0: 0,
                     _pad1: 0,
                     _pad2: 0,
-                    yuv: params,
+                    out: out_params,
                 };
-                stream.dispatch(
+                stream.dispatch_with_buffers(
                     p_fused_yuv,
                     &[
                         src_rgba16f,
@@ -1605,6 +1660,7 @@ impl MetalVideoDenoiser {
                         chroma,
                         hist_next,
                     ],
+                    &[lut_buf],
                     Some(&yuv_c),
                     w2,
                     h2,
@@ -2031,11 +2087,14 @@ impl MetalVideoDenoiser {
                         luma,
                         chroma,
                         params,
+                        lut,
                     } => {
-                        stream.dispatch(
+                        let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
+                        stream.dispatch_with_buffers(
                             p_to_yuv,
                             &[out_y, out_uv, luma, chroma],
-                            Some(&params),
+                            &[lut_buf],
+                            Some(&out_params),
                             w2,
                             h2,
                         )?;
@@ -2057,11 +2116,14 @@ impl MetalVideoDenoiser {
                         luma,
                         chroma,
                         params,
+                        lut,
                     } => {
-                        stream.dispatch(
+                        let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
+                        stream.dispatch_with_buffers(
                             p_to_yuv,
                             &[src_y, src_uv, luma, chroma],
-                            Some(&params),
+                            &[lut_buf],
+                            Some(&out_params),
                             w2,
                             h2,
                         )?;
@@ -2380,9 +2442,18 @@ impl MetalVideoDenoiser {
                 luma,
                 chroma,
                 params,
+                lut,
             } => {
                 let p_to_yuv = self.pipe("dn_basic_nv12f_to_yuv")?;
-                stream.dispatch(p_to_yuv, &[final_y, final_uv, luma, chroma], Some(&params), w2, h2)?;
+                let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
+                stream.dispatch_with_buffers(
+                    p_to_yuv,
+                    &[final_y, final_uv, luma, chroma],
+                    &[lut_buf],
+                    Some(&out_params),
+                    w2,
+                    h2,
+                )?;
             }
         }
         stream.dispatch(p_ext_y, &[final_y, guide_prev], Some(&s1), gw, gh)?;
@@ -2431,7 +2502,7 @@ impl MetalVideoDenoiser {
     }
 
     fn encode_passthrough_output(
-        &self,
+        &mut self,
         stream: &ComputeStream,
         src_rgba16f: MetalObject,
         dst: MetalDenoiseOutput,
@@ -2447,12 +2518,15 @@ impl MetalVideoDenoiser {
                 luma,
                 chroma,
                 params,
+                lut,
             } => {
                 let p_yuv = self.pipe("dn_rgba_to_yuv_quad")?;
-                stream.dispatch(
+                let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
+                stream.dispatch_with_buffers(
                     p_yuv,
                     &[src_rgba16f, luma, chroma],
-                    Some(&params),
+                    &[lut_buf],
+                    Some(&out_params),
                     (width / 2).max(1),
                     (height / 2).max(1),
                 )
@@ -2534,13 +2608,12 @@ impl MetalVideoDenoiser {
         let p_resize = self.pipe("dn_resize_rgba")?;
         let p_copy = self.pipe("dn_copy_rgba")?;
         let p_ext_y = self.pipe("ai_extract_bt601_u8")?;
-        let p_lap = self.pipe("ai_laplacian_residual")?;
         let p_pack_s2d = self.pipe("ai_pack_rgb_s2d_fp16")?;
         let p_sigma_pack = self.pipe("ai_sigma_map_pack_fp16")?;
         let p_unpack_d2s = self.pipe("ai_unpack_rgb12_d2s_fp16")?;
         let p_unpack_gamma = self.pipe("ai_unpack_gamma_fp16")?;
 
-        // ---- 帧 0：首帧单帧空间精修（Basic 与 Light 均走 576x328 model_b + 首帧拉普拉斯增强）----
+        // ---- 帧 0：首帧单帧空间精修（Basic 与 Light 均走 576x328 model_b + 首帧寄存器拉普拉斯增强）----
         if f_idx == 0 || !self.primed || gw != self.guide_width || gh != self.guide_height {
             let (low_w, low_h) = basic_low_dims;
             let ml_w = 576usize;
@@ -2551,9 +2624,6 @@ impl MetalVideoDenoiser {
             let curr_low = self
                 .cache
                 .texture("ai.curr_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
-            let curr_lap = self
-                .cache
-                .texture("ai.curr_lap", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
             let result_low = self
                 .cache
                 .texture("ai.res_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
@@ -2575,7 +2645,6 @@ impl MetalVideoDenoiser {
                 {
                     let pre = ComputeStream::new(pre_cmd)?;
                     pre.dispatch::<u32>(p_resize, &[src_rgba16f, curr_low], None, low_w, low_h)?;
-                    pre.dispatch::<u32>(p_lap, &[src_rgba16f, curr_low, curr_lap], None, width, height)?;
                     pre.dispatch::<u32>(p_ext_y, &[src_rgba16f, guide_prev], None, gw, gh)?;
                     let pack_c = AiPackParams {
                         ml_w: ml_w as u32,
@@ -2639,7 +2708,7 @@ impl MetalVideoDenoiser {
                     let p_fc = self.pipe("ai_final_combine")?;
                     post.dispatch(
                         p_fc,
-                        &[curr_lap, result_low, src_rgba16f, dst_rgba16f, prev_full0],
+                        &[curr_low, result_low, src_rgba16f, dst_rgba16f, prev_full0],
                         Some(&comb_c),
                         width,
                         height,
@@ -2649,15 +2718,18 @@ impl MetalVideoDenoiser {
                     luma,
                     chroma,
                     params,
+                    lut,
                 } => {
                     let p_fcy = self.pipe("ai_final_combine_yuv")?;
+                    let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
                     let yuv_c = AiCombineYuvParams {
                         comb: comb_c,
-                        yuv: params,
+                        out: out_params,
                     };
-                    post.dispatch(
+                    post.dispatch_with_buffers(
                         p_fcy,
-                        &[curr_lap, result_low, luma, chroma, prev_full0],
+                        &[src_rgba16f, curr_low, result_low, luma, chroma, prev_full0],
+                        &[lut_buf],
                         Some(&yuv_c),
                         (width / 2).max(1),
                         (height / 2).max(1),
@@ -2940,13 +3012,15 @@ impl MetalVideoDenoiser {
                     luma,
                     chroma,
                     params,
+                    lut,
                 } => {
                     let p_lby = self.pipe("ai_light_blend_yuv")?;
+                    let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
                     let yuv_c = AiCombineYuvParams {
                         comb: comb_c,
-                        yuv: params,
+                        out: out_params,
                     };
-                    post.dispatch(
+                    post.dispatch_with_buffers(
                         p_lby,
                         &[
                             prev_full_in,
@@ -2957,6 +3031,7 @@ impl MetalVideoDenoiser {
                             chroma,
                             prev_full_out,
                         ],
+                        &[lut_buf],
                         Some(&yuv_c),
                         (width / 2).max(1),
                         (height / 2).max(1),
@@ -2967,7 +3042,7 @@ impl MetalVideoDenoiser {
             return Ok(());
         }
 
-        // ---- 帧 >= 1 Basic 分支（576x328 model_a + model_b + 双帧对齐拉普拉斯融合）----
+        // ---- 帧 >= 1 Basic 分支（576x328 model_a + model_b + 零全幅中间纹理融合）----
         let (low_w, low_h) = basic_low_dims;
         let ml_w = 576usize;
         let ml_h = 328usize;
@@ -2991,18 +3066,9 @@ impl MetalVideoDenoiser {
         let result_low = self
             .cache
             .texture("ai.res_low_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
-        let aligned_prev_full = self
-            .cache
-            .texture("ai.aln_full_b", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
         let low_of_aligned = self
             .cache
             .texture("ai.low_aln_b", &priv_tex(low_w, low_h, PIXEL_FORMAT_RGBA16_FLOAT))?;
-        let aligned_lap = self
-            .cache
-            .texture("ai.aln_lap", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
-        let curr_lap = self
-            .cache
-            .texture("ai.curr_lap", &priv_tex(width, height, PIXEL_FORMAT_RGBA16_FLOAT))?;
         let weight_low = self
             .cache
             .texture("ai.weight_b", &priv_tex(w_w, w_h, PIXEL_FORMAT_R16_FLOAT))?;
@@ -3013,6 +3079,11 @@ impl MetalVideoDenoiser {
         let buf_fus = self.cache.buffer("ai.buf_fus_b", rgb12_u16 * 2)?;
         let buf_gam = self.cache.buffer("ai.buf_gam_b", plane_u16 * 2)?;
         let buf_den = self.cache.buffer("ai.buf_den_b", rgb12_u16 * 2)?;
+
+        let rem_c = DnRemapParams {
+            flow_scale_x,
+            flow_scale_y,
+        };
 
         {
             let pre_cmd = self.new_cmd()?;
@@ -3074,39 +3145,12 @@ impl MetalVideoDenoiser {
                 )?;
 
                 pre.dispatch::<u32>(p_resize, &[src_rgba16f, curr_low], None, low_w, low_h)?;
-                pre.dispatch::<u32>(p_lap, &[src_rgba16f, curr_low, curr_lap], None, width, height)?;
-
-                let rem_c = DnRemapParams {
-                    flow_scale_x,
-                    flow_scale_y,
-                };
                 pre.dispatch(
                     p_remap,
                     &[prev_low, flow_stab, aligned_prev_low],
                     Some(&rem_c),
                     low_w,
                     low_h,
-                )?;
-                pre.dispatch(
-                    p_remap,
-                    &[prev_full_in, flow_stab, aligned_prev_full],
-                    Some(&rem_c),
-                    width,
-                    height,
-                )?;
-                pre.dispatch::<u32>(
-                    p_resize,
-                    &[aligned_prev_full, low_of_aligned],
-                    None,
-                    low_w,
-                    low_h,
-                )?;
-                pre.dispatch::<u32>(
-                    p_lap,
-                    &[aligned_prev_full, low_of_aligned, aligned_lap],
-                    None,
-                    width,
-                    height,
                 )?;
 
                 let pack_c = AiPackParams {
@@ -3173,6 +3217,13 @@ impl MetalVideoDenoiser {
         predict_b(fus_s, &alpha2, den_s)?;
 
         let post = ComputeStream::new(post_cmd)?;
+        post.dispatch(
+            p_remap,
+            &[prev_full_in, flow_stab, low_of_aligned],
+            Some(&rem_c),
+            low_w,
+            low_h,
+        )?;
         let pack_c = AiPackParams {
             ml_w: ml_w as u32,
             ml_h: ml_h as u32,
@@ -3215,8 +3266,10 @@ impl MetalVideoDenoiser {
                 post.dispatch(
                     p_lbc,
                     &[
-                        aligned_lap,
-                        curr_lap,
+                        prev_full_in,
+                        flow_stab,
+                        low_of_aligned,
+                        curr_low,
                         weight_low,
                         result_low,
                         src_rgba16f,
@@ -3232,23 +3285,29 @@ impl MetalVideoDenoiser {
                 luma,
                 chroma,
                 params,
+                lut,
             } => {
                 let p_lbcy = self.pipe("ai_lap_blend_combine_yuv")?;
+                let (out_params, lut_buf) = self.resolve_yuv_out(params, lut)?;
                 let yuv_c = AiCombineYuvParams {
                     comb: comb_c,
-                    yuv: params,
+                    out: out_params,
                 };
-                post.dispatch(
+                post.dispatch_with_buffers(
                     p_lbcy,
                     &[
-                        aligned_lap,
-                        curr_lap,
+                        prev_full_in,
+                        flow_stab,
+                        low_of_aligned,
+                        curr_low,
                         weight_low,
                         result_low,
+                        src_rgba16f,
                         luma,
                         chroma,
                         prev_full_out,
                     ],
+                    &[lut_buf],
                     Some(&yuv_c),
                     (width / 2).max(1),
                     (height / 2).max(1),

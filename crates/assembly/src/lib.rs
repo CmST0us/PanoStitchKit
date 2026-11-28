@@ -37,7 +37,7 @@ pub use denoise::{
     DENOISE_PARAM_BYTES, DenoiseFrameSchedule, DenoisePackEncodeBinding, DenoiseStageBinding,
     HostDenoiseCompute, HostVideoDenoiser, K_DENOISE_HOST_PROVIDER, K_DENOISE_KERNEL,
     K_DENOISE_METAL_PROVIDER, K_DENOISE_STAGE, MetalDenoiseCompute, insert_denoise_stage,
-    register_denoise,
+    register_denoise, register_denoise_with_lut,
 };
 pub use dis_flow::DisOpticalFlow;
 pub use high_precision::{
