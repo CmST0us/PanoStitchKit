@@ -59,6 +59,16 @@ d5b7d97a424f23079658162ffb6ec2c1f6c96e1a3da3519f79474fa400e2a3b9  ./Stitcher-Mac
 c7996bac04a8ca8dac227af8dd64d32c5a9ebd12bcabe94aa5163f8e0a9d16e3  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223406389def0.mlmodelc/model.mil
 c6906efff41be9a02d5a990d536e214f28bbbc082e78df61f4da34487a64e528  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223406389def0.mlmodelc/analytics/coremldata.bin
 5f0019c76a885ab195d89ed35eda8b402b6063965bcb2db7560a09f0841d87ed  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223406389def0.mlmodelc/weights/weight.bin
+ff5045b41c4ccf502742f17b0466444e6245946b5cfcbb221ebb6cbd79b9d888  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223486389def0.mlmodelc/coremldata.bin.eng.enc
+5aff6eb895c4e0f9366c0789af3674c102f6f02541b7401ee562d2d11cd64ee0  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223486389def0.mlmodelc/metadata.json.eng.enc
+a74c54f070ad03f23c69907543ccf85939f78decc4fd77ad92578b158e1570c1  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223486389def0.mlmodelc/model.mil.eng.enc
+959c8bb937924786451365d430ef293150b9c5bf678c9e808c0b314eec14418b  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223486389def0.mlmodelc/analytics/coremldata.bin.eng.enc
+72b6d99d1971631c63b3a5d80e555509371e5d3d0cc0872c53bf39b358a136fc  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223486389def0.mlmodelc/weights/weight.bin.eng.enc
+e6e96ea6fe43a360eb91da4bb5d3ad5637d230ff0c63eb8bc703fea4e5c03313  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223496389def0.mlmodelc/coremldata.bin.eng.enc
+5b2d7e33e3da6aca647458bf09fb00be532b667f9f429ca03dbdd047e7fa4cf9  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223496389def0.mlmodelc/metadata.json.eng.enc
+1c47edeaf31e9d5913c72b56bffacda3415518366e61fb3fb206e8549c578049  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223496389def0.mlmodelc/model.mil.eng.enc
+9d51f9b3a73554ff0e6f303abc26c08c93b1bc65fd76bdc3990792c74e697c63  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223496389def0.mlmodelc/analytics/coremldata.bin.eng.enc
+35ba7c42c93fcaea6a52726350ea52fca49b21f88c10b356f4085c213a80ebf3  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc223496389def0.mlmodelc/weights/weight.bin.eng.enc
 5f6a1ff1a29baa6532a1f3b05c7e8392a49248e2755bef8656ea0e5cafcf27d7  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc323476389def0.mlmodelc/coremldata.bin.eng.enc
 95677aee2ddcb44d83e2dbd69b636455f2bf434e038d59c6670dac05874bfa35  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc323476389def0.mlmodelc/analytics/coremldata.bin.eng.enc
 20dfbb8cb168605f3c68e1679082df2c20ef2b19784211176c6b901c246bd3dd  ./Stitcher-Mac.bundle/case_00/ai_stitcher_model/abc323476389def0.mlmodelc/model0/coremldata.bin.eng.enc
@@ -215,3 +225,10 @@ c7bb625bc145158193cc84cbc53230a420e68c5f2f853df0c6f0a3e3d0dc1af1  ./ml_fis.frame
 b5cab6e44466208d014c2c3f9a3fbdfa3fd64d3233bf63e68ecd3b4b3838acfb  ./ml_fis.framework/Resources/model/PostProcesser+WithoutBlending_768x7680.mlmodelc/model.mil.eng.enc
 24ea2fc98aaff03cdf3d2ba542d1ac885ceae504a3bc7652e822ac79be491b80  ./ml_fis.framework/Resources/model/PostProcesser+WithoutBlending_768x7680.mlmodelc/analytics/coremldata.bin.eng.enc
 26ac14e622a19dfc745bee37e4c95dc6de49fba2664419df1747276edc9872aa  ./ml_fis.framework/Resources/model/PostProcesser+WithoutBlending_768x7680.mlmodelc/weights/weight.bin.eng.enc
+3e5da7590ade6602f597a42cf29439e33e0626dd1886439bda74247aa266e01c  ./nnhdr.framework/Resources/abc0234f6689def0.bin
+ddc5403b35ecbc372b631cdbb40f88fe8ff932d9f836acc000e17d06ecfa9148  ./nnhdr.framework/Resources/abc0234f6789def0.bin
+3f1e5483b0eeb198fa698d53f3c40b59d75e760d62cd7c67facefcbc5a443429  ./nnhdr.framework/Resources/abc0234f6389d549.mlmodelc/coremldata.bin.eng.enc
+598ccdf89704c2ffe05546e6638ad7f5d997c9e88e65151b8e213d99444ec117  ./nnhdr.framework/Resources/abc0234f6389d549.mlmodelc/metadata.json.eng.enc
+856fc7fbffd130825ec0c7a326be28a7f09082d7f4d0ebaba6fc17c97266fad3  ./nnhdr.framework/Resources/abc0234f6389d549.mlmodelc/model.mil.eng.enc
+66a69eb34021b91214779cff45dff6ffc2163cc5244fe5560bb2b4c68c235024  ./nnhdr.framework/Resources/abc0234f6389d549.mlmodelc/analytics/coremldata.bin.eng.enc
+45e7d0222edb4eeb186a4fc047d9f20667927cf28e6880eb28bf19ba01c894d3  ./nnhdr.framework/Resources/abc0234f6389d549.mlmodelc/weights/weight.bin.eng.enc

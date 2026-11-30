@@ -7,8 +7,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import plistlib
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+MANIFEST_1241 = "93bddbb70728afa0553fd23367162f490065ca53bbb11753122643303bbdcebd"
+BUNDLED = Path(__file__).resolve().parents[1] / "resources" / "studio"
 
 DERIVED_MASKS = [
     (
@@ -44,6 +49,8 @@ def sha256_file(path: Path) -> str:
 
 
 def copy_clean_tree(src: Path, dst: Path, skip_dirs: set[str], skip_files: set[str]) -> int:
+    if not src.is_dir():
+        raise FileNotFoundError(f"Missing resource directory: {src}")
     count = 0
     src_real = src.resolve()
     for walk_root, dirs, files in os.walk(src_real):
@@ -85,7 +92,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path(__file__).resolve().parents[1] / "resources" / "studio",
+        default=BUNDLED,
         help="Destination directory (resources/studio)",
     )
     args = parser.parse_args()
@@ -94,21 +101,42 @@ def main() -> None:
     if not (contents / "Info.plist").is_file():
         raise FileNotFoundError(f"Missing Info.plist under {contents}")
 
-    out_dir = args.output_dir
+    with (contents / "Info.plist").open("rb") as plist:
+        info = plistlib.load(plist)
+    version = info["CFBundleShortVersionString"]
+    build = info["CFBundleVersion"]
+    if (version, build) != ("1.2.41", "34717"):
+        parser.error(f"Expected DJI Studio 1.2.41 (34717), found {version} ({build})")
 
-    # Preserve existing derived PanoRect gzipped mask planes in memory before refreshing out_dir.
-    preserved_derived: dict[str, tuple[str, bytes]] = {}
-    if out_dir.is_dir():
-        for gz_rel, png_rel in DERIVED_MASKS:
-            prev_gz = out_dir / gz_rel
-            prev_png = out_dir / png_rel
-            if prev_gz.is_file() and prev_png.is_file():
-                preserved_derived[gz_rel] = (sha256_file(prev_png), prev_gz.read_bytes())
+    destination = args.output_dir.resolve()
+    if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
+        manifest = destination / "SHA256SUMS"
+        if not manifest.is_file() or not (destination / "Stitcher-Mac.bundle").is_dir():
+            parser.error(f"Destination contains unrelated files: {destination}")
+        known = {line.split("  ", 1)[1].removeprefix("./") for line in manifest.read_text().splitlines()}
+        known.update({"SHA256SUMS", "README.md", ".DS_Store"})
+        for path in destination.rglob("*"):
+            if path.is_file() and path.name != ".DS_Store" and path.relative_to(destination).as_posix() not in known:
+                parser.error(f"Unmanaged file in destination: {path}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as work:
+        staged = Path(work) / "studio"
+        staged.mkdir()
+        extract(contents, staged, version, build)
+        if sha256_file(staged / "SHA256SUMS") != MANIFEST_1241:
+            raise ValueError("Extracted resources differ from the verified Studio 1.2.41 (34717) manifest")
+        backup = Path(work) / "previous"
+        if destination.exists():
+            destination.rename(backup)
+        try:
+            staged.rename(destination)
+        except OSError:
+            if backup.exists():
+                backup.rename(destination)
+            raise
 
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
+def extract(contents: Path, out_dir: Path, version: str, build: str) -> None:
     stitcher_src = locate_stitcher_bundle(contents)
     ml_fis_src = contents / "Frameworks/ml_fis.framework/Resources"
     ft_denoise_src = contents / "Resources/filter/FT_DeNoise"
@@ -129,48 +157,47 @@ def main() -> None:
             skip_files=set(),
         )
 
-    n_denoise = 0
-    if ft_denoise_src.is_dir():
-        n_denoise = copy_clean_tree(
-            ft_denoise_src,
-            out_dir / "filter" / "FT_DeNoise",
-            skip_dirs={"win-nnres"},
-            skip_files={"denoise.metallib"},
-        )
+    n_denoise = copy_clean_tree(
+        ft_denoise_src, out_dir / "filter/FT_DeNoise",
+        skip_dirs={"win-nnres"}, skip_files={"denoise.metallib"},
+    )
+    n_lut = sum(
+        copy_clean_tree(lut_src / sub, out_dir / "filter/LUT" / sub, set(), set())
+        for sub in PANO_LUT_DIRS
+    )
 
-    n_lut = 0
-    if lut_src.is_dir():
-        for lut_sub in PANO_LUT_DIRS:
-            cand = lut_src / lut_sub
-            if cand.is_dir():
-                n_lut += copy_clean_tree(
-                    cand,
-                    out_dir / "filter" / "LUT" / lut_sub,
-                    skip_dirs=set(),
-                    skip_files=set(),
-                )
+    hdr_src = contents / "Frameworks/nnhdr.framework/Resources"
+    hdr_dst = out_dir / "nnhdr.framework/Resources"
+    hdr_dst.mkdir(parents=True)
+    hdr_model = "abc0234f6389d549.mlmodelc"
+    copy_clean_tree(hdr_src / hdr_model, hdr_dst / hdr_model, set(), set())
+    for name in ("abc0234f6689def0.bin", "abc0234f6789def0.bin"):
+        shutil.copy2(hdr_src / name, hdr_dst / name)
 
-    carried = 0
+    # 这三个模型包都是五文件的 dInfer 封装，缺包时保留原资源树。
+    flow_root = out_dir / "Stitcher-Mac.bundle/case_00/ai_stitcher_model"
+    for model in (hdr_dst / hdr_model, flow_root / "abc223486389def0.mlmodelc",
+                  flow_root / "abc223496389def0.mlmodelc"):
+        for name in ("coremldata.bin", "analytics/coremldata.bin", "metadata.json",
+                     "model.mil", "weights/weight.bin"):
+            if not (model / (name + ".eng.enc")).is_file():
+                raise FileNotFoundError(f"Incomplete model {model}: {name}")
+
+    # 派生平面来自仓库，仅在原版遮罩逐字节一致时才能沿用。
     for gz_rel, png_rel in DERIVED_MASKS:
-        new_png = out_dir / png_rel
-        if not new_png.is_file():
-            raise FileNotFoundError(f"Expected source mask PNG missing: {new_png}")
-        new_png_hash = sha256_file(new_png)
-        item = preserved_derived.get(gz_rel)
-        if item is not None and item[0] == new_png_hash:
-            dst_gz = out_dir / gz_rel
-            dst_gz.write_bytes(item[1])
-            carried += 1
-    if carried != len(DERIVED_MASKS):
-        raise RuntimeError(
-            f"Expected {len(DERIVED_MASKS)} derived mask planes with matching source PNGs, got {carried}"
-        )
+        if sha256_file(BUNDLED / png_rel) != sha256_file(out_dir / png_rel):
+            raise ValueError(f"Source mask has changed, regenerate its derived plane: {png_rel}")
+        shutil.copy2(BUNDLED / gz_rel, out_dir / gz_rel)
 
-    readme = """# Studio 算法数据
+    readme = f"""# Studio 算法数据
+
+数据来源为 macOS DJI Studio {version}（构建 {build}）。
 
 | 内容 | 说明 |
 | --- | --- |
 | `Stitcher-Mac.bundle/` | 普通拼接的模型、标定配置与遮罩（含 `00.1.0` / Avata 360 保护镜遮罩） |
+| `case_00/ai_stitcher_model/abc223496389def0.mlmodelc`、`abc223486389def0.mlmodelc` | Stitcher 包中的 Phase 3 双层光流和接缝色彩模型 |
+| `nnhdr.framework/Resources/` | SDR → BT.2020 / ST.2084 PQ 的 Core ML、MNN 模型与配套数据 |
 | `ml_fis.framework/` | 高精度拼接的模型与配置 |
 | `filter/FT_DeNoise/` | 视频空时域与 AI 神经网络降噪参数表及模型数据（`10.1.0` / `53.0.0` / `nnres`） |
 | `filter/LUT/` | DJI Osmo 360 与 Avata 360 官方 `D-Log M → Rec.709` `.cube` 3D LUT |
@@ -178,9 +205,9 @@ def main() -> None:
 
 ## 说明
 
-- 模型与配置仅包含纯数据资源并由 SDK 自行解码，不收录任何 DJI 私有可执行文件或预编译 `metallib`。
+- SDK 运行智能增强时从本目录加载两个 Phase 3 模型。HDR 模型和配套数据已同步，SDR → PQ 渲染尚未接入导出。
 - OQ101、OQ102 的 `PanoRect` 遮罩平面（`*.mtk-*.bin.gz`）是派生数据，源 PNG 与哈希记录在 `SHA256SUMS` 中。
-- 未使用的音频高光分类器与已废弃的静态 `remap_{0,1}.bin` 不收录。
+- 未使用的音频高光分类器与已废弃的静态 `remap_{{0,1}}.bin` 不收录。
 - Linux 转换模型单独存放在 `resources/models/`。
 """
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
@@ -197,8 +224,8 @@ def main() -> None:
     (out_dir / "SHA256SUMS").write_text("\n".join(entries) + "\n", encoding="utf-8")
 
     print(
-        f"Extracted studio resources: stitcher={n_stitcher} (+{carried} derived), "
-        f"ml_fis={n_fis}, ft_denoise={n_denoise}, lut={n_lut}, total_hashed={len(entries)}"
+        f"Extracted studio resources: stitcher={n_stitcher} (+{len(DERIVED_MASKS)} derived), "
+        f"ml_fis={n_fis}, ft_denoise={n_denoise}, lut={n_lut}, hdr=7, total_hashed={len(entries)}"
     )
 
 

@@ -15,6 +15,16 @@ pano-export <输入.osv> <输出.mp4> --resources <DIR> [选项]
 | （不加） | 传统光流 PISFlowAB，不调用模型，对应 DJI Studio 的"普通拼接" | 全部 |
 | `--ai-flow` | 内部 AI 光流（PISFlowAi） | 全部 |
 | `--high-precision` | 高精度：Backbone、NNFlow、Warp/Blend（macOS 走 Core ML；Linux x86_64 走 CUDA 上的同一份 MIL 模型） | macOS / Linux x86_64+NVIDIA |
+| `--smart-stitch` | Studio 1.2.41 智能增强。双层光流分别对齐上下目，融合后补偿接缝及其两侧的色差 | macOS / Apple Silicon |
+
+```sh
+pano-export input.osv output.mp4 --resources resources/studio --smart-stitch
+```
+
+三个显式模式互斥。智能增强默认启用接缝颜色模型，`--no-color-adjust` 可单独关闭。工作台的“智能增强”使用相同的模型。SDK 调用方可使用 `pano_recipe_studio::phase3::Phase3Stitcher`，切换片段或跳帧时调用 `reset()`。
+
+**与 1.2.41 的对照范围**　在 M4 上，将同一对 BGRA8 重叠带分别交给本库和原版 Phase 3。使用 1920、3840、6000、7680 四种宽度，按 10∶1 的宽高比测试连续三帧，分别开启和关闭补偿。关闭时所有 RGB 值一致。开启时四种宽度合计有 3 个 RGB 值相差 1 级。另取真实 8K 双目 OSV 的三个连续帧，启用补偿后，53,084,160 个 RGB 值中有 8 个相差 1 级。在 1920×192 测试首帧，两张接缝外逐列 RGB 增益表与原版一致。仓库回归测试保留了原版接缝和增益表的采样值。整幅成片与 Studio 导出尚未做逐像素验证。
+
 
 ### 1.2 输入与资源
 

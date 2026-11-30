@@ -1251,7 +1251,7 @@ void PanoController::setAbSplit(double v) { const double c = std::clamp(v, 0.12,
 void PanoController::setAutoKeyframe(bool v) { if (m_autoKeyframe != v) { m_autoKeyframe = v; emit viewOptionsChanged(); } }
 
 void PanoController::setStitchMode(int mode) {
-    const int c = std::clamp(mode, 0, 2);
+    const int c = std::clamp(mode, 0, 3);
     if (m_stitchMode == c) return;
     m_stitchMode = c;
     pushStitchOptions();
@@ -2786,8 +2786,6 @@ void PanoController::launchJob(int queueIndex) {
     req.output_height = job.outputHeight;
     req.bitrate_bps = job.bitrateBps;
     req.max_frames = job.maxFrames;
-    req.high_precision = (job.stitchMode == 2) ? 1 : 0;
-    req.ai_flow = (job.stitchMode == 1) ? 1 : 0;
     req.stabilize = job.stabilize ? 1 : 0;
     req.horizon_correct = job.horizonLock ? 1 : 0;
     req.achromatization = job.achromatization ? 1 : 0;
@@ -2803,7 +2801,7 @@ void PanoController::launchJob(int queueIndex) {
     req.encoder_policy = polUtf8.constData();
     req.dlog_lut = job.dlogLut ? 1 : 0;
     req.denoise = static_cast<uint8_t>(job.denoise);
-    pano_wb_start_export(m_engine, &req);
+    pano_wb_start_export_with_mode(m_engine, &req, job.stitchMode);
 }
 
 void PanoController::cancelExport() {

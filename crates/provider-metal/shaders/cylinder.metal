@@ -37,6 +37,7 @@ vertex CylinderRasterData panostitchkit_cylinder_vertex(
 }
 
 struct CpstCylinderParams {
+    uint phase3;
     float stitch_width;
     float texture_scale;
     float ext_alpha_ratio;
@@ -188,6 +189,11 @@ fragment float4 panostitchkit_cpst_cylinder_fragment(
 
     // mean-gray 是正式 texture 3，但该 fragment 不读取；保持绑定槽位，
     // payload 仍在 Host 侧完整校验和上传。
+    if (params.phase3) {
+        color.rgb = psk_phase3_transition(color.rgb, input.model_uv, params.stitch_width,
+            params.ext_alpha_ratio, factor00, factor01, alpha, 1.0f);
+        return color;
+    }
     (void)mean_gray;
     if (params.ext_alpha_ratio > 0.0f &&
         model_v > upper &&

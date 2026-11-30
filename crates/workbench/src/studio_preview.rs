@@ -16,6 +16,7 @@
 //!    - `stitch_mode == 2`（高精度，默认）：`2560×256`（或 `>2560` 视口升至 `3840×384`）
 //!      `MetalPrepare` + Core ML ANE `NNBackbone` / `NNFlow` + `MetalPost::warp` +
 //!      `MetalCompensation`（7 表 CPST）+ 融合 `MetalPost::blend_produced`；
+//!    - `stitch_mode == 3`（智能增强）使用 Phase 3 双层光流与可选接缝颜色模型；
 //!    - `stitch_mode == 0`（传统光流）：`1920×192` `PISFlowAB` (`stitch_flow_seams`) + Metal 多频段融合；
 //!    - `stitch_mode == 1`（AI 光流）：`1920×192` `PISFlowAi` (`stitch_ai_flow_seams`) + `MetalCompensation` 7 表 CPST；
 //! 5. **单 Pass 融合直出**：将 `Cylinder`（完整 7 表延展 alpha CPST，零边缘色阶）+ `GlobalRotation`
@@ -238,7 +239,10 @@ kernel void psk_preview_fused_p010(
             }
         }
 
-        if (u.mesh_flags.z != 0u && ext_alpha_ratio > 0.0f) {
+        if (u.mesh_flags.w != 0u) {
+            rgb = psk_phase3_transition(rgb, float2(u_cyl,v_cyl), stitch_width, ext_alpha_ratio,
+                factor00, factor01, alpha_lut, 1.0f);
+        } else if (u.mesh_flags.z != 0u && ext_alpha_ratio > 0.0f) {
             if (v_cyl > upper && v_cyl < upper + ext_alpha_ratio) {
                 float alpha_pos = 1.0f - (v_cyl - upper) / ext_alpha_ratio;
                 bool apply_edge = edge_ext_alpha_ratio > 0.0f && v_cyl < upper + edge_ext_alpha_ratio;
@@ -788,6 +792,7 @@ kernel void psk_preview_fused_p010(
         bank: Option<SeamSurfaceBank>,
         hp: Option<HighPrecisionState>,
         hp_failed_root: Option<String>,
+        phase3: Option<pano_recipe_studio::phase3::Phase3Stitcher>,
         traditional: Option<TraditionalFlowState>,
         ai_flow: Option<AiFlowState>,
         compensation: Option<CompensationState>,
@@ -854,6 +859,7 @@ kernel void psk_preview_fused_p010(
                 bank: None,
                 hp: None,
                 hp_failed_root: None,
+                phase3: None,
                 traditional: None,
                 ai_flow: None,
                 compensation: None,
@@ -1285,11 +1291,46 @@ kernel void psk_preview_fused_p010(
             // 4. 接缝对齐、光度补偿与融合（暂停调视角时零开销复用）
             if !seam_hit {
                 let cpst_tables = match effective_mode {
-                    2 => self.run_high_precision_seam(
-                        clip_key,
-                        frame_idx,
-                        options.achromatization,
-                    )?,
+                    3 => {
+                        if self.phase3.is_none() {
+                            self.phase3 = Some(pano_recipe_studio::phase3::Phase3Stitcher::open(
+                                std::path::Path::new(&resolved_paths.root),
+                            )?);
+                        }
+                        let stitch = self
+                            .phase3
+                            .as_mut()
+                            .ok_or_else(|| preview_error("增强拼接未初始化"))?;
+                        if self
+                            .cached_seam_key
+                            .is_none_or(|(clip, frame, mode, _, w, h)| {
+                                clip != clip_key
+                                    || frame.checked_add(1) != Some(frame_idx)
+                                    || mode != 3
+                                    || (w, h) != (seam_w, seam_h)
+                            })
+                        {
+                            stitch.reset();
+                        }
+                        let bank = self
+                            .bank
+                            .as_mut()
+                            .ok_or_else(|| preview_error("缺少接缝缓冲"))?;
+                        let image = stitch.stitch(
+                            &bank.upper.span(),
+                            &bank.lower.span(),
+                            options.achromatization,
+                        )?;
+                        let (dst, stride) = bank.seam.as_mut_slice();
+                        for y in 0..seam_h {
+                            dst[y * stride..y * stride + seam_w * 4]
+                                .copy_from_slice(&image.span().row(y)[..seam_w * 4]);
+                        }
+                        stitch.take_transition()
+                    }
+                    2 => {
+                        self.run_high_precision_seam(clip_key, frame_idx, options.achromatization)?
+                    }
                     1 => self.run_ai_flow_seam(clip_key, frame_idx, options.achromatization)?,
                     _ => {
                         self.run_traditional_flow_seam(
@@ -1472,7 +1513,12 @@ kernel void psk_preview_fused_p010(
                 m_row1: [rv[3], rv[4], rv[5], tan_y],
                 m_row2: [rv[6], rv[7], rv[8], aspect],
                 dims_mode: [out_w, out_h, BPP as u32, fused_mode],
-                mesh_flags: [mesh_w, mesh_h, u32::from(apply_cpst), 0],
+                mesh_flags: [
+                    mesh_w,
+                    mesh_h,
+                    u32::from(apply_cpst),
+                    u32::from(apply_cpst && effective_mode == 3),
+                ],
                 stitch_params: [
                     STITCH_WIDTH_RATIO,
                     1.0,

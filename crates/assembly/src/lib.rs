@@ -19,6 +19,7 @@ pub mod machine;
 pub mod p010_input;
 #[cfg(target_os = "linux")]
 pub mod p010_output;
+pub mod phase3;
 pub mod rga_output;
 pub mod studio;
 pub mod studio_bindings;

@@ -86,6 +86,11 @@ pub mod oq101_graph;
 pub mod pano_mesh;
 pub mod pano_rect;
 pub mod panorama_remap;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod phase3;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "phase3/unavailable.rs"]
+pub mod phase3;
 pub mod projection;
 pub mod quaternion_slerp;
 pub mod resources;

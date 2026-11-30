@@ -913,13 +913,14 @@ Rectangle {
                         Text { text: "算法"; color: Theme.textSecondary; font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.DemiBold }
                         Row {
                             width: parent.width; spacing: 6
-                            readonly property real bw: (width - 12) / 3
+                            readonly property real bw: (width - spacing * (stitchModes.count - 1)) / Math.max(1, stitchModes.count)
                             Repeater {
-                                model: [
+                                id: stitchModes
+                                model: (root.controller && root.controller.smartStitchAvailable ? [{ label: "智能增强", mode: 3 }] : []).concat([
                                     { label: "高精度", mode: 2 },
                                     { label: "AI 光流", mode: 1 },
                                     { label: "光流", mode: 0 }
-                                ]
+                                ])
                                 delegate: Rectangle {
                                     required property var modelData
                                     readonly property bool act: root.controller && root.controller.stitchMode === modelData.mode

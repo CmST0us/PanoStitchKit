@@ -41,6 +41,12 @@ const HIGH_PRECISION_FLOW_HEIGHT: usize = 96;
 const SEAM_WIDTHS: [usize; 4] = [960, 1920, 3840, 7680];
 const HIGH_PRECISION_OUTPUT_WIDTHS: [usize; 3] = [3840, 6000, 7680];
 
+/// 智能增强在接缝两侧各延伸的校色行数。与原版构建 34717 的几何舍入一致。
+#[must_use]
+pub fn phase3_transition_rows(seam_height: usize) -> usize {
+    (seam_height as f64 * 0.83073).round_ties_even() as usize
+}
+
 /// 计算后端。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -89,6 +95,8 @@ pub enum Oq101StitchMode {
     AiFlow,
     /// 高精度。
     HighPrecision,
+    /// Studio 1.2.41 双层光流。
+    SmartStitch,
 }
 
 /// 调用方的选项。
@@ -555,7 +563,9 @@ pub fn resolve_oq101_configuration(
             "解出的 seam 几何与目标全景不咬合",
         ));
     }
+    let smart = requested.stitch_mode == Oq101StitchMode::SmartStitch;
     if !high_precision
+        && !smart
         && !traditional_flow
         && geometry
             .width
@@ -583,7 +593,10 @@ pub fn resolve_oq101_configuration(
     configuration.seam_first_row = (configuration.seam_width / 2 - configuration.seam_height) / 2;
     configuration.high_precision = high_precision;
     configuration.traditional_flow = traditional_flow;
-    if configuration.high_precision {
+    if smart {
+        configuration.flow_width = 960;
+        configuration.flow_height = 96;
+    } else if configuration.high_precision {
         // 高精度那条链的光流几何是另一组固定值，不由 seam 推导。
         configuration.flow_width = HIGH_PRECISION_FLOW_WIDTH;
         configuration.flow_height = HIGH_PRECISION_FLOW_HEIGHT;

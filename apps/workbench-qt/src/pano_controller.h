@@ -58,7 +58,7 @@ struct ClipEditState {
     int projectionPreset = 0;
     int aspectIndex = 0; // 0=16:9, 1=9:16, 2=1:1, 3=360°
     int easingMode = 0;
-    int stitchMode = 2; // 0=光流, 1=AI光流, 2=高精度
+    int stitchMode = 2; // 0=光流, 1=AI光流, 2=高精度, 3=智能增强
     bool stabilize = true;
     bool horizonLock = true;
     bool achromatization = true;
@@ -241,6 +241,7 @@ class PanoController : public QObject {
     Q_PROPERTY(bool autoKeyframe READ autoKeyframe WRITE setAutoKeyframe NOTIFY viewOptionsChanged)
 
     // Stitch & Diagnostics
+    Q_PROPERTY(bool smartStitchAvailable READ smartStitchAvailable CONSTANT)
     Q_PROPERTY(int stitchMode READ stitchMode WRITE setStitchMode NOTIFY stitchOptionsChanged)
     Q_PROPERTY(bool stabilize READ stabilize WRITE setStabilize NOTIFY stitchOptionsChanged)
     Q_PROPERTY(bool horizonLock READ horizonLock WRITE setHorizonLock NOTIFY stitchOptionsChanged)
@@ -407,6 +408,13 @@ public:
     double abSplit() const { return m_abSplit; }
     bool autoKeyframe() const { return m_autoKeyframe; }
 
+    static bool smartStitchAvailable() {
+#if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
+        return true;
+#else
+        return false;
+#endif
+    }
     int stitchMode() const { return m_stitchMode; }
     bool stabilize() const { return m_stabilize; }
     bool horizonLock() const { return m_horizonLock; }
@@ -701,7 +709,7 @@ private:
     double m_abSplit = 0.5;
     bool m_autoKeyframe = true;
 
-    int m_stitchMode = 2; // 0=光流, 1=AI光流, 2=高精度
+    int m_stitchMode = 2; // 0=光流, 1=AI光流, 2=高精度, 3=智能增强
     bool m_stabilize = true;
     bool m_horizonLock = true;
     bool m_achromatization = true;

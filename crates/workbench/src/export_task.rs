@@ -20,6 +20,8 @@ pub struct ExportTaskConfig {
     pub recipe_index: i32,
     pub high_precision: bool,
     pub ai_flow: bool,
+    /// DJI Studio 1.2.41 分层拼接。
+    pub smart_stitch: bool,
     pub horizon_correct: bool,
     pub stabilize: bool,
     pub achromatization: bool,
@@ -59,6 +61,7 @@ impl Default for ExportTaskConfig {
             recipe_index: 0,
             high_precision: true,
             ai_flow: false,
+            smart_stitch: false,
             horizon_correct: true,
             stabilize: true,
             achromatization: true,
@@ -286,7 +289,9 @@ pub fn pipeline_command(
         }
     }
 
-    if config.high_precision {
+    if config.smart_stitch {
+        cmd.arg("--smart-stitch");
+    } else if config.high_precision {
         cmd.arg("--high-precision");
         #[cfg(target_vendor = "apple")]
         {
@@ -682,6 +687,7 @@ mod tests {
             resource_root: "/tmp/res".to_string(),
             high_precision: true,
             ai_flow: false,
+            smart_stitch: false,
             horizon_correct: true,
             stabilize: true,
             achromatization: false,

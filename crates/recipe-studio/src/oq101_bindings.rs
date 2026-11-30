@@ -1137,6 +1137,9 @@ impl StageBinding for DirectReframeBinding {
         }
 
         let mut flags = 0_u32;
+        if state.color_adjust && state.seam_stage == crate::oq101_graph::OQ101_PHASE3_STAGE {
+            flags |= reframe_flags::PHASE3_COLOR;
+        }
         if displays_seam {
             flags |= reframe_flags::HAS_SEAM;
         }

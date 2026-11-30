@@ -15,7 +15,11 @@ use crate::context::MetalContext;
 use crate::objc_runtime::{AutoreleasePool, MetalObject, platform_error, unavailable};
 use crate::render_pass::commit_and_wait;
 
-const DIRECT_REFRAME_SHADER: &str = include_str!("../../shaders/direct_reframe.metal");
+const DIRECT_REFRAME_SHADER: &str = concat!(
+    include_str!("../../shaders/phase3_transition.metal"),
+    "\n",
+    include_str!("../../shaders/direct_reframe.metal")
+);
 
 /// `DirectReframe` + Direct-P010 `PanoRect` 着色器源码。
 #[must_use]
@@ -40,6 +44,8 @@ pub mod flags {
     pub const HAS_SLAVE: u32 = 1 << 2;
     /// 主目输入有效。
     pub const HAS_MASTER: u32 = 1 << 3;
+    /// 使用 Phase 3 的 RGB 加性校色。
+    pub const PHASE3_COLOR: u32 = 1 << 4;
 }
 
 /// 传给 Metal `psk_direct_reframe_*` 的标量常量布局（与 MSL `PskDrUniforms` 逐字节对齐）。

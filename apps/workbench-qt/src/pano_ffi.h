@@ -58,7 +58,7 @@ typedef struct PanoImuKeyframeC {
 } PanoImuKeyframeC;
 
 typedef struct PanoStitchOptionsC {
-    int32_t stitch_mode; // 0 = 光流, 1 = AI 光流, 2 = 高精度
+    int32_t stitch_mode; // 0 = 光流, 1 = AI 光流, 2 = 高精度, 3 = 智能增强
     uint8_t stabilize;
     uint8_t horizon_correct;
     uint8_t achromatization;
@@ -154,6 +154,7 @@ uint64_t pano_wb_copy_frame_rgba_timed(
     float *out_frame_age_secs);
 
 int32_t pano_wb_start_export(PanoWorkbench *wb, const PanoExportRequestC *req);
+int32_t pano_wb_start_export_with_mode(PanoWorkbench *wb, const PanoExportRequestC *req, int32_t stitch_mode);
 void pano_wb_cancel_export(PanoWorkbench *wb);
 void pano_wb_get_export_state(const PanoWorkbench *wb, PanoExportStateC *out_state);
 

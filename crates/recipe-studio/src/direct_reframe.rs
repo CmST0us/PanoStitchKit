@@ -41,6 +41,8 @@ pub mod reframe_flags {
     pub const HAS_SLAVE: u32 = 1 << 2;
     /// 主目输入有效。
     pub const HAS_MASTER: u32 = 1 << 3;
+    /// 使用 Phase 3 的 RGB 加性校色。
+    pub const PHASE3_COLOR: u32 = 1 << 4;
 }
 
 /// [`PANO_RECT_P010_KERNEL`] 参数块（逐字段 4 字节，无填充）。

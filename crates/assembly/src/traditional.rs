@@ -316,29 +316,27 @@ pub fn build_traditional_chain_graph(
     flow.name = "OQ101 普通 PISFlowAB".to_string();
     flow.depends_on = vec![OQ101_PANO_RECT_STAGE];
 
-    let mut combined = StageGraph::default();
-    let mut inserted = false;
+    insert_seam_stage(base, flow)
+}
 
-    for mut stage in base.stages {
-        if !inserted
-            && (stage.stage == OQ101_CYLINDER_STAGE || stage.stage == OQ101_DIRECT_REFRAME_STAGE)
-        {
-            combined.stages.push(flow.clone());
-            stage.depends_on = vec![K_TRADITIONAL_FLOW_STAGE];
-            inserted = true;
-        }
-        combined.stages.push(stage);
-    }
-
-    if !inserted {
-        return Err(Error::new(
-            domain::RUNTIME,
-            ErrorCode::InvalidArgument,
-            "图里没有 Cylinder 或 DirectReframe，插不进传统光流",
-        ));
-    }
-
-    Ok(combined)
+pub(crate) fn insert_seam_stage(
+    mut base: StageGraph,
+    flow: StageRequirement,
+) -> Result<StageGraph> {
+    let at = base
+        .stages
+        .iter()
+        .position(|s| s.stage == OQ101_CYLINDER_STAGE || s.stage == OQ101_DIRECT_REFRAME_STAGE)
+        .ok_or_else(|| {
+            Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "图里没有 Cylinder 或 DirectReframe",
+            )
+        })?;
+    base.stages[at].depends_on = vec![flow.stage];
+    base.stages.insert(at, flow);
+    Ok(base)
 }
 
 /// 传统光流阶段挂接项。

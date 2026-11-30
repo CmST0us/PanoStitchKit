@@ -66,7 +66,7 @@ pub struct PanoImuKeyframeC {
 /// 拼接与检视选项（C ABI）。
 #[repr(C)]
 pub struct PanoStitchOptionsC {
-    /// 0 = 传统光流, 1 = AI 光流, 2 = 高精度。
+    /// 0 = 传统光流, 1 = AI 光流, 2 = 高精度, 3 = 智能增强。
     pub stitch_mode: i32,
     pub stabilize: u8,
     pub horizon_correct: u8,
@@ -604,7 +604,25 @@ pub unsafe extern "C" fn pano_wb_start_export(
     wb: *mut WorkbenchEngine,
     req: *const PanoExportRequestC,
 ) -> i32 {
-    if wb.is_null() || req.is_null() {
+    if req.is_null() {
+        return -1;
+    }
+    // SAFETY: 调用方保证 req 指向有效的旧版请求结构。
+    let r = unsafe { &*req };
+    let mode = if r.high_precision != 0 { 2 } else { i32::from(r.ai_flow != 0) };
+    // SAFETY: 传递原始指针，生命周期与本次调用一致。
+    unsafe { pano_wb_start_export_with_mode(wb, req, mode) }
+}
+
+/// 使用显式拼接模式启动导出。模式编号同 `PanoStitchOptionsC::stitch_mode`。
+///
+/// # Safety
+/// `wb`、`req` 及其内嵌字符串指针有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_start_export_with_mode(
+    wb: *mut WorkbenchEngine, req: *const PanoExportRequestC, mode: i32,
+) -> i32 {
+    if wb.is_null() || req.is_null() || !(0..=3).contains(&mode) {
         return -1;
     }
     // SAFETY: 调用方保证指针有效。
@@ -627,8 +645,9 @@ pub unsafe extern "C" fn pano_wb_start_export(
         output_path,
         resource_root,
         recipe_index: 0,
-        high_precision: r.high_precision != 0,
-        ai_flow: r.ai_flow != 0,
+        high_precision: mode == 2,
+        ai_flow: mode == 1,
+        smart_stitch: mode == 3,
         horizon_correct: r.horizon_correct != 0,
         stabilize: r.stabilize != 0,
         achromatization: r.achromatization != 0,

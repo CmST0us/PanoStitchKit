@@ -39,7 +39,11 @@ const ORDINARY_FRAGMENT: &str = "panostitchkit_ordinary_cylinder_fragment";
 //
 // `panostitchkit_valid_uv` 带包含保护，**因为组合根会把这份源码与 PanoRect 那份拼进同一个
 // Metal 默认库**：一个 `MetalContext` 只有一个默认库，而两个 kernel 各有自己的源码。
-const CYLINDER_SHADER: &str = include_str!("../../shaders/cylinder.metal");
+const CYLINDER_SHADER: &str = concat!(
+    include_str!("../../shaders/phase3_transition.metal"),
+    "\n",
+    include_str!("../../shaders/cylinder.metal")
+);
 
 /// 这个 kernel 自带的着色器源码。
 #[must_use]
@@ -254,6 +258,8 @@ impl CylinderResources {
 /// 逐列补偿的两个标量。它们不在纹理里，也推不出来。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CylinderCompensationScalars {
+    /// 使用智能增强的加性 RGB 过渡表。
+    pub phase3: bool,
     /// alpha 扩展高度。
     pub ext_alpha_height: i32,
     /// 边缘 alpha 扩展高度。
@@ -262,6 +268,7 @@ pub struct CylinderCompensationScalars {
 
 #[repr(C)]
 struct CpstCylinderParams {
+    phase3: u32,
     stitch_width: f32,
     texture_scale: f32,
     ext_alpha_ratio: f32,
@@ -442,6 +449,7 @@ pub unsafe fn encode_cylinder_into(
     }
 
     let params = CpstCylinderParams {
+        phase3: u32::from(scalars.phase3),
         stitch_width: options.stitch_width,
         texture_scale: options.texture_scale,
         ext_alpha_ratio: if options.apply_compensation {
@@ -691,6 +699,7 @@ pub unsafe fn encode_cylinder(
     };
 
     let scalars = CylinderCompensationScalars {
+        phase3: false,
         ext_alpha_height: compensation.ext_alpha_height,
         edge_ext_alpha_height: compensation.edge_ext_alpha_height,
     };

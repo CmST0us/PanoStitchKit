@@ -253,6 +253,7 @@ impl StitchedViewportStream {
             resource_root: resolved.clone(),
             high_precision: opts.stitch_mode == 2,
             ai_flow: opts.stitch_mode == 1,
+            smart_stitch: opts.stitch_mode == 3,
             horizon_correct: opts.horizon_correct,
             stabilize: opts.stabilize,
             achromatization: opts.achromatization,
@@ -2480,6 +2481,9 @@ fn run_worker_loop(
             render_opts,
             out_rgba,
         );
+        if let Some(error) = preview.take_render_error() {
+            *last_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+        }
         (w, h, kind)
     };
 
@@ -3094,6 +3098,44 @@ mod tests {
         let err = WorkbenchEngine::probe_clip(Path::new("/nonexistent/missing.osv"), 160, 80)
             .expect_err("missing file should fail");
         assert!(!err.is_empty());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "需要通过 PANO_BENCH_OSV 提供双目 OSV"]
+    fn smart_stitch_preview_with_real_osv() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let path = PathBuf::from(std::env::var("PANO_BENCH_OSV")?);
+        let metadata = read_video_metadata(&path)?;
+        let mut decoder =
+            DecodeSession::new(path, studio_eye_roles_swapped(&metadata.product_schema));
+        let pair = decoder.seek_to(0).ok_or("未解出双目首帧")?;
+        let mut preview = PreviewEngine::new(960, 480);
+        preview.set_decoded_frame(Some(pair));
+        preview.set_stitch_mode(3);
+        let mut output = Vec::new();
+        let mut uncompensated = Vec::new();
+        for compensate in [false, true] {
+            let options = PreviewRenderOptions {
+                achromatization: compensate,
+                ..Default::default()
+            };
+            preview.render_preview_rgba_into(
+                Some(&metadata),
+                0.0,
+                PreviewMode::Equirectangular,
+                0,
+                options,
+                &mut output,
+            );
+            assert_eq!(preview.take_render_error(), None);
+            assert!(output.chunks_exact(4).any(|p| p[0] > 16));
+            if compensate {
+                assert!(output != uncompensated);
+            } else {
+                uncompensated.clone_from(&output);
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -68,6 +68,7 @@ use crate::direct_reframe::{
     DIRECT_REFRAME_P010_KERNEL, DIRECT_REFRAME_RGBA16F_KERNEL, DirectReframeKernelParameters,
     PANO_RECT_P010_KERNEL, PanoRectP010KernelParameters, reframe_flags,
 };
+use crate::oq101_graph::PHASE3_CYLINDER_KERNEL;
 use crate::host_compute::{
     CYLINDER_CPST_KERNEL, CYLINDER_KERNEL, CylinderCpstKernelParameters, CylinderKernelParameters,
     GLOBAL_ROTATION_KERNEL, GlobalRotationKernelParameters, NV12_ENCODE_KERNEL,
@@ -763,7 +764,10 @@ impl StudioMetalCompute {
         outputs: &mut [WritableLease],
     ) -> Result<Vec<ResourceLease>> {
         // 顺序：slave 原图、master 原图、AI seam，然后七张逐列补偿表。
-        let cpst = request.kernel == CYLINDER_CPST_KERNEL;
+        let cpst = matches!(
+            request.kernel.as_str(),
+            CYLINDER_CPST_KERNEL | PHASE3_CYLINDER_KERNEL
+        );
         let (Some(slave), Some(master), Some(seam)) =
             (images.first(), images.get(1), images.get(2))
         else {
@@ -926,6 +930,7 @@ impl StudioMetalCompute {
             source_height: params.cpst_source_height as f32,
         };
         let scalars = CylinderCompensationScalars {
+            phase3: request.kernel == PHASE3_CYLINDER_KERNEL,
             ext_alpha_height: params.ext_alpha_height,
             edge_ext_alpha_height: params.edge_ext_alpha_height,
         };
@@ -1124,7 +1129,11 @@ impl StudioMetalCompute {
         let dummy = Self::dummy_texture(state)?;
 
         let mut p010_eyes = (params.flags & reframe_flags::P010_EYES) != 0;
-        let mut shader_flags = 0_u32;
+        let mut shader_flags = if params.flags & reframe_flags::PHASE3_COLOR != 0 {
+            dr_flags::PHASE3_COLOR
+        } else {
+            0
+        };
         let mut eye_ycbcr = *bt709_limited_parameters();
 
         let mut resolve_eye =
@@ -1334,7 +1343,7 @@ impl ComputeProviding for StudioMetalCompute {
             CYLINDER_KERNEL => {
                 shape(3, 2, 1, CylinderKernelParameters::BYTES) && is_rgba16_float(&request.output)
             }
-            CYLINDER_CPST_KERNEL => {
+            CYLINDER_CPST_KERNEL | PHASE3_CYLINDER_KERNEL => {
                 shape(10, 2, 1, CylinderCpstKernelParameters::BYTES)
                     && is_rgba16_float(&request.output)
             }
@@ -1442,7 +1451,8 @@ impl ComputeProviding for StudioMetalCompute {
                         incoming = None;
                     }
                 }
-                CYLINDER_CPST_KERNEL
+                PHASE3_CYLINDER_KERNEL
+                | CYLINDER_CPST_KERNEL
                 | CYLINDER_KERNEL
                 | DIRECT_REFRAME_P010_KERNEL
                 | DIRECT_REFRAME_RGBA16F_KERNEL => incoming = batch_of(2),
@@ -1480,7 +1490,7 @@ impl ComputeProviding for StudioMetalCompute {
 
         let state = &mut *state;
         match kernel {
-            CYLINDER_CPST_KERNEL | CYLINDER_KERNEL => {
+            PHASE3_CYLINDER_KERNEL | CYLINDER_CPST_KERNEL | CYLINDER_KERNEL => {
                 self.submit_cylinder(state, request, images, buffers, parameters, outputs)
             }
             DIRECT_REFRAME_P010_KERNEL | DIRECT_REFRAME_RGBA16F_KERNEL => {

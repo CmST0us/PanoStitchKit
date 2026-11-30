@@ -98,6 +98,11 @@ pub const OQ101_NV12_ENCODE_STAGE: StageId = StageId::new(12);
 /// 取景直出 stage（替代 Cylinder + `GlobalRotation` [+ `P010Encode`]）。
 pub const OQ101_DIRECT_REFRAME_STAGE: StageId = StageId::new(13);
 
+/// 智能增强的分层接缝阶段。
+pub const OQ101_PHASE3_STAGE: StageId = StageId::new(31);
+/// 使用 Phase 3 两侧 RGB 增益的柱面投影。
+pub const PHASE3_CYLINDER_KERNEL: &str = "studio.cylinder_phase3";
+
 /// 转码那条图的**出口格式**。
 ///
 /// 两条不是一条的降级：Apple 的硬件编码器收 P010、出 HEVC Main10；RK3588 的硬件编码器只出

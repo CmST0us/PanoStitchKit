@@ -80,6 +80,7 @@ struct Options {
     coreml_model: String,
     high_precision: bool,
     ai_flow: bool,
+    smart_stitch: bool,
     cpu_ordinary_images: bool,
     host_ordinary_stages: bool,
     cpu_preparation: bool,
@@ -137,6 +138,7 @@ impl Default for Options {
             coreml_model: String::new(),
             high_precision: false,
             ai_flow: false,
+            smart_stitch: false,
             cpu_ordinary_images: false,
             host_ordinary_stages: false,
             cpu_preparation: false,
@@ -197,6 +199,7 @@ fn print_usage() {
         --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n  \
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
         --ai-flow           显式使用内部 AI 光流链（PISFlowAi）\n  \
+        --smart-stitch       Studio 1.2.41 分层智能拼接（Apple Silicon）\n  \
         --high-precision     走高精度链（原版 Core ML 模型包，支持 Apple 和 Linux x86_64 NVIDIA）\n  \
         --reframe            启用 DirectReframe 取景直出与按需拼接（跳过整幅 8K ERP）\n  \
         --reframe-yaw DEG    虚拟相机偏航角（度，默认 0）\n  \
@@ -360,6 +363,7 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             }
             "--rknn-model" => options.rknn_model = next()?,
             "--coreml-model" => options.coreml_model = next()?,
+            "--smart-stitch" => options.smart_stitch = true,
             "--ai-flow" => options.ai_flow = true,
             "--high-precision" => options.high_precision = true,
             "--reframe" => options.reframe = true,
@@ -640,11 +644,20 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--flow-compute 需要 --high-precision",
         ));
     }
-    if options.ai_flow && options.high_precision {
+    if [
+        options.ai_flow,
+        options.high_precision,
+        options.smart_stitch,
+    ]
+    .into_iter()
+    .filter(|mode| *mode)
+    .count()
+        > 1
+    {
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::InvalidArgument,
-            "--ai-flow 与 --high-precision 不能同时提供",
+            "--ai-flow、--high-precision 和 --smart-stitch 只能选择一种",
         ));
     }
     if (!options.rknn_model.is_empty() || !options.coreml_model.is_empty()) && !options.ai_flow {
@@ -858,6 +871,9 @@ fn run(options: &Options) -> Result<()> {
 
     let companion = resolve_companion_media(Path::new(&options.input), None);
     let Ok(mut demuxer) = Demuxer::open(&options.input) else {
+        if options.smart_stitch {
+            report!("单视频轨导出跳过双目智能增强拼接");
+        }
         let mut machine = Machine::probe(machine_options)?;
         let opt_meta = read_video_metadata(&companion.metadata_path).ok();
         let active_lut = resolve_color_lut(&options.color_lut, opt_meta.as_ref())?;
@@ -929,7 +945,9 @@ fn run(options: &Options) -> Result<()> {
     let swap_eyes = studio_eye_roles_swapped(&metadata.product_schema);
     let facts = facts_of(&metadata);
 
-    let stitch_mode = if options.high_precision {
+    let stitch_mode = if options.smart_stitch {
+        Oq101StitchMode::SmartStitch
+    } else if options.high_precision {
         Oq101StitchMode::HighPrecision
     } else if options.ai_flow {
         Oq101StitchMode::AiFlow
@@ -1046,7 +1064,14 @@ fn run(options: &Options) -> Result<()> {
         gather_flow_resamples: options.gather_flow_resamples,
     });
 
-    let traditional_flow = !options.ai_flow && !options.high_precision;
+    let traditional_flow = !options.ai_flow && !options.high_precision && !options.smart_stitch;
+    if options.smart_stitch {
+        pano_assembly::phase3::register(
+            &mut machine,
+            resource_root.clone().into(),
+            options.color_adjust,
+        )?;
+    }
     if traditional_flow {
         register_traditional(&mut machine)?;
     }
@@ -1269,7 +1294,7 @@ fn run(options: &Options) -> Result<()> {
                 effective_output_height as u32,
             )?
         } else {
-            let plan_options = VisibilityPlanOptions {
+            let mut plan_options = VisibilityPlanOptions {
                 output_width: effective_output_width as u32,
                 output_height: effective_output_height as u32,
                 stitch_width: stitch_width_ratio,
@@ -1277,6 +1302,13 @@ fn run(options: &Options) -> Result<()> {
                 cpst_ramp_frames: 4,
                 ..VisibilityPlanOptions::default()
             };
+            if options.smart_stitch && options.color_adjust {
+                // 只看到校色过渡区的视锥也需要双目推理；实际投影仍按原始 seam 宽度采样。
+                let outer = pano_recipe_studio::oq101_configuration::phase3_transition_rows(
+                    configuration.seam_height,
+                );
+                plan_options.seam_margin_v += outer as f32 / (configuration.seam_width / 2) as f32;
+            }
             let s = Oq101ReframeSchedule::build(&rotations, track, &plan_options)?;
             let summary = s.summary();
             report!(
@@ -1296,7 +1328,9 @@ fn run(options: &Options) -> Result<()> {
         None
     };
 
-    let mut graph = if options.high_precision {
+    let mut graph = if options.smart_stitch {
+        pano_assembly::phase3::graph(&configuration, graph_options)?
+    } else if options.high_precision {
         build_high_precision_chain_graph(&configuration, graph_options, options.fuse_metal_post)?
     } else if traditional_flow {
         build_traditional_chain_graph(&configuration, graph_options)?
@@ -1710,8 +1744,17 @@ fn run(options: &Options) -> Result<()> {
         &mut resources,
     )?;
 
+    let phase3_exchange = if options.smart_stitch && options.color_adjust {
+        Some(pano_assembly::phase3::exchange(&session)?)
+    } else {
+        None
+    };
     if options.color_adjust && !traditional_flow {
-        if resident_hp {
+        if let Some(tables) = &phase3_exchange {
+            resources.compensation_exchange = Some(tables.clone());
+            resources.compensation_uploader =
+                Some(Arc::new(machine.uploader_for(cylinder_device)?));
+        } else if resident_hp {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
                 resources.compensation_exchange =
@@ -1739,7 +1782,9 @@ fn run(options: &Options) -> Result<()> {
         global_rotation: effective_global_rotation,
         encode_input: graph_options.encode_input,
         decode_output: graph_options.decode_output,
-        seam_stage: if options.high_precision {
+        seam_stage: if options.smart_stitch {
+            pano_assembly::phase3::STAGE
+        } else if options.high_precision {
             K_HIGH_PRECISION_BLEND_STAGE
         } else if traditional_flow {
             K_TRADITIONAL_FLOW_STAGE
@@ -1795,6 +1840,16 @@ fn run(options: &Options) -> Result<()> {
             OQ101_NV12_ENCODE_STAGE
         };
         session.bind_stage(pack_stage, Arc::new(DenoisePackEncodeBinding))?;
+    }
+
+    if options.smart_stitch {
+        session.bind_stage(
+            pano_assembly::phase3::STAGE,
+            Arc::new(pano_assembly::phase3::Binding {
+                schedule: reframe_schedule.clone(),
+                exchange: phase3_exchange,
+            }),
+        )?;
     }
 
     if traditional_flow {

@@ -314,7 +314,10 @@ inline float3 psk_dr_sample_reframe_rgb(
     }
 
     float cpst_weight = u.blend_params.x;
-    if (cpst_weight > 0.0f && ext_alpha_ratio > 0.0f) {
+    if ((u.dims_proj.w & 16u) && cpst_weight > 0.0f) {
+        rgb = psk_phase3_transition(rgb, float2(u_cyl, v_cyl), stitch_width, ext_alpha_ratio,
+            factor00, factor01, alpha_lut, cpst_weight);
+    } else if (cpst_weight > 0.0f && ext_alpha_ratio > 0.0f) {
         if (v_cyl > upper && v_cyl < upper + ext_alpha_ratio) {
             float alpha_pos = 1.0f - (v_cyl - upper) / ext_alpha_ratio;
             bool apply_edge = edge_ext_alpha_ratio > 0.0f && v_cyl < upper + edge_ext_alpha_ratio;

@@ -2,7 +2,7 @@
 
 PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust 实现，按 Cargo workspace 组织。输入为 DJI OQ101/OQ102 录制的 OSV 文件，输出为等距柱状投影的 HEVC MP4。处理链包括 OSV 解复用、硬件解码、光流拼接、逐列颜色补偿、增稳旋转、硬件编码和 MP4 封装。
 
-算法与运行资源与 DJI Studio 对齐，纯数据资源随仓库提供，运行时不需要安装 DJI Studio。
+算法资源取自 macOS DJI Studio 1.2.41（34717）。Apple Silicon 可在工作台选择“智能增强”，或用 CLI 的 `--smart-stitch` 启用双层光流和接缝色彩补偿。模型随仓库提供，运行时无需安装 DJI Studio。拼接模式与验证范围见 [CLI 文档](docs/cli.md#11-拼接模式)。
 
 ## 1. Crate 架构对照
 

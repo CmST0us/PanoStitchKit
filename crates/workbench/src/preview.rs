@@ -694,6 +694,7 @@ pub struct PreviewEngine {
     slave_eye: Arc<EyeRgbaBuffer>,
     resource_root: String,
     stitch_mode: Option<i32>,
+    render_error: Option<String>,
     #[cfg(target_vendor = "apple")]
     studio: Option<super::studio_preview::StudioPreviewStitcher>,
     #[cfg(target_vendor = "apple")]
@@ -727,6 +728,7 @@ impl PreviewEngine {
             slave_eye: empty(),
             resource_root: String::new(),
             stitch_mode: None,
+            render_error: None,
             #[cfg(target_vendor = "apple")]
             studio: None,
             #[cfg(target_vendor = "apple")]
@@ -740,12 +742,24 @@ impl PreviewEngine {
 
     /// 配置 DJI Studio 算法资源根目录（未显式设置时自动探测默认资源包）。
     pub fn set_resource_root(&mut self, root: &str) {
-        self.resource_root = root.to_owned();
+        if self.resource_root != root {
+            self.resource_root = root.to_owned();
+            #[cfg(target_vendor = "apple")]
+            {
+                self.studio = None;
+                self.studio_init_failed = false;
+            }
+        }
     }
 
     /// 配置拼接模式（`0` = 传统光流 `PISFlowAB`，`1` = AI 光流 `PISFlowAi`，`2` = 高精度 `HighPrecision`）。
     pub fn set_stitch_mode(&mut self, mode: i32) {
         self.stitch_mode = Some(mode);
+    }
+
+    /// 获取最近一次预览的拼接错误。
+    pub(crate) fn take_render_error(&mut self) -> Option<String> {
+        self.render_error.take()
     }
 
     /// 设置当前已解码的双目真实画面帧。
@@ -863,6 +877,7 @@ impl PreviewEngine {
         options: PreviewRenderOptions,
         pixels: &mut [u8],
     ) {
+        self.render_error = None;
         let yaw_rad = yaw_deg * PI / 180.0;
         let sensor_w = metadata.and_then(|m| m.clip.sensor_width).unwrap_or(3840) as f32;
         let sensor_h = metadata.and_then(|m| m.clip.sensor_height).unwrap_or(3840) as f32;
@@ -870,7 +885,7 @@ impl PreviewEngine {
 
         if self.has_frame {
             #[cfg(target_vendor = "apple")]
-            if self.width >= 640
+            if (self.width >= 640 || self.stitch_mode == Some(3))
                 && matches!(
                     mode,
                     PreviewMode::Equirectangular | PreviewMode::SeamBlend | PreviewMode::Perspective
@@ -880,35 +895,54 @@ impl PreviewEngine {
                     if !self.studio_init_failed && self.studio.is_none() {
                         match super::studio_preview::StudioPreviewStitcher::create() {
                             Ok(s) => self.studio = Some(s),
-                            Err(_) => self.studio_init_failed = true,
+                            Err(e) => {
+                                self.studio_init_failed = true;
+                                if self.stitch_mode == Some(3) {
+                                    self.render_error = Some(e.to_string());
+                                }
+                            }
                         }
                     }
                     if let Some(studio) = self.studio.as_mut() {
                         let effective_stitch_mode = self
                             .stitch_mode
                             .unwrap_or(if options.high_precision { 2 } else { 0 });
-                        if studio
-                            .render_frame::<BPP>(
-                                pair,
-                                meta,
-                                &self.resource_root,
-                                effective_stitch_mode,
-                                mode,
-                                self.width,
-                                self.height,
-                                yaw_rad,
-                                frame_idx,
-                                options,
-                                pixels,
-                            )
-                            .is_ok()
-                        {
-                            return;
+                        match studio.render_frame::<BPP>(
+                            pair,
+                            meta,
+                            &self.resource_root,
+                            effective_stitch_mode,
+                            mode,
+                            self.width,
+                            self.height,
+                            yaw_rad,
+                            frame_idx,
+                            options,
+                            pixels,
+                        ) {
+                            Ok(()) => return,
+                            Err(e) if effective_stitch_mode == 3 => {
+                                self.render_error = Some(e.to_string())
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
             }
 
+            if self.stitch_mode == Some(3)
+                && matches!(
+                    mode,
+                    PreviewMode::Equirectangular
+                        | PreviewMode::SeamBlend
+                        | PreviewMode::Perspective
+                )
+            {
+                self.render_error
+                    .get_or_insert_with(|| "智能增强预览需要 Apple Silicon、标定和双目帧".into());
+                pixels.fill(0);
+                return;
+            }
             if !self.ensure_cpu_eyes() {
                 return;
             }
