@@ -4,6 +4,8 @@ PanoStitchKit 是一个高性能双鱼眼全景视频拼接 SDK，使用 Rust �
 
 算法资源取自 macOS DJI Studio 1.2.41（34717）。Apple Silicon 可在工作台选择“智能增强”，或用 CLI 的 `--smart-stitch` 启用双层光流和接缝色彩补偿。模型随仓库提供，运行时无需安装 DJI Studio。拼接模式与验证范围见 [CLI 文档](docs/cli.md#11-拼接模式)。
 
+工作台与 CLI 支持机型专用 D-Log M 还原、Rec.709/HLG/PQ 显示变换，以及 Apple Silicon 的智能 HDR 增强。参数与 PQ 参考亮度见[色彩管理](docs/cli.md#色彩管理)。
+
 ## 1. Crate 架构对照
 
 | C++ target | crate | 目录 |

@@ -54,6 +54,28 @@ host 实现上；`--ai-flow --seam-width 960` 是已部署的性能配置。后�
 | `--frames N` | 0（整段） | 只导出前 N 帧 |
 | `--progress-every N` | — | 每 N 帧向 stderr 输出一次进度 |
 
+### 色彩管理
+
+默认导出保留源素材的原色、传递函数、YCbCr 矩阵和量化范围。工作台在「调色 → 色彩空间」选择输出，预览窗口以 SDR 显示 HDR 成片的映射效果。HLG 和 PQ 文件使用 10-bit HEVC。
+
+| 参数 | 用途 |
+| --- | --- |
+| `--color-lut auto` | 根据 DJI 拍摄模式和视频色彩标签还原到 Rec.709。Osmo 360 和 Avata 360 分别使用各自的官方 D-Log M LUT |
+| `--color-lut SPEC` | 可选 `none`、`dlog-m`、`dlog`、`hlg`、`pq` 或自定义 `.cube`。自定义 LUT 沿用输入信号描述 |
+| `--output-color SPACE` | 可选 `source`、`rec709`、`hlg`、`pq1000`、`pq2000`、`pq4000`。可用 `pq` 选择 Studio 的默认 PQ 工程（4000 nit）。静态转换使用从 1.2.41 实际导出标定的 33³ LUT |
+| `--hdr-style STYLE` | SDR 素材进入 HDR 工程时可选 `bright`（明亮，默认）、`accurate`（准确）或 `professional`（专业）。明亮使用 Apple Silicon 的逐帧神经模型 |
+| `--hdr-enhance` | Apple Silicon 上将 Rec.709 SDR 经 Studio 原版 Core ML 模型映射至 BT.2020/PQ。此模式自带输出空间 |
+| `--grade EV,C,S,K` | 依次指定曝光、对比度、饱和度、色温。默认值为 `0,0,0,5200`。工作台在加入导出队列时保存四项设置 |
+
+显式选择输出视图或 HDR 增强时，导出会先还原元数据已识别的 Log 素材。曝光等四项调整在输入恢复后、输出显示变换或神经 HDR 之前执行。工作台与 CLI 共用调色表。D-Log 和 D-Log 2 沿用库已有的解析曲线。直接预览使用 `--preview-viewport` 并把输出路径设为 `-`。
+
+Studio 在 macOS 上以不同解码路径处理 `hvc1` 与 `hev1` 的 HDR 素材。导出 Rec.709 时，库按 HEVC 轨道的封装标识选择对应曲线。HDR 转 SDR 的 LUT 使用四面体插值以保留中性灰。PQ 工程写入与 Studio 成片一致的 MaxCLL 1600、MaxFALL 400。HLG 工程在支持的 FFmpeg 版本写入环境光描述；Apple 编码器产生 Dolby Vision 8.4 时，MP4 同时保留其配置记录与逐帧 RPU。项目 LUT 的标定和打包步骤见 `scripts/studio_color_charts.py`。
+
+```sh
+pano-export input.OSV rec709.mp4 --resources resources/studio --output-color rec709
+pano-export sdr.mp4 hdr.mp4 --resources resources/studio --hdr-enhance
+```
+
 ### 1.4 画质与几何
 
 | 参数 | 说明 |

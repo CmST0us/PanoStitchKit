@@ -166,6 +166,32 @@ pub struct ColorSpec {
     pub range: ColorRange,
 }
 
+impl ColorSpec {
+    /// H.273 (H.265 VUI / MP4 nclx) primaries, transfer characteristics and matrix coefficients.
+    pub const fn h273(self) -> (u8, u8, u8) {
+        let primaries = match self.primaries {
+            ColorPrimaries::Bt2020 => 9,
+            ColorPrimaries::P3 => 12,
+            _ => 1,
+        };
+        let transfer = match self.transfer {
+            TransferFunction::Pq => 16,
+            TransferFunction::Hlg => 18,
+            TransferFunction::Linear => 8,
+            TransferFunction::SRgb => 13,
+            _ => 1,
+        };
+        let matrix = match self.matrix {
+            ColorMatrix::Identity => 0,
+            ColorMatrix::Bt601 => 6,
+            ColorMatrix::Bt2020Ncl => 9,
+            ColorMatrix::Unspecified if primaries == 9 => 9,
+            _ => 1,
+        };
+        (primaries, transfer, matrix)
+    }
+}
+
 /// 像素矩形。原点在左上，像素中心为 n + 0.5。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {

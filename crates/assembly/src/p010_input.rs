@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use pano_contracts::{
     Access, BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ImageSurface,
-    ResourceAllocator, ResourceLease, SampleType, WritableLease, bt709_limited_parameters,
-    immediate_completion,
+    ResourceAllocator, ResourceLease, SampleType, WritableLease, immediate_completion,
+    ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_gles::context::TextureWorkerContext;
@@ -118,7 +118,7 @@ impl P010Input {
         }
         let mut stride = u32::try_from(planes.luma.row_stride / 2).map_err(|_| incompatible())?;
         let (mut width, mut height) = (d.width, d.height);
-        let mut matrix = *bt709_limited_parameters();
+        let mut matrix = ycbcr_parameters(d.color, d.bits_per_sample);
         let mut y = planes.luma.pointer;
         let mut uv = planes.chroma.pointer;
         let mut args = [

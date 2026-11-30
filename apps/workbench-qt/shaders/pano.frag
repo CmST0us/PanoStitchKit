@@ -7,12 +7,20 @@ layout(std140, binding = 0) uniform PanoUniforms {
     vec4 u_cam;     // x: yaw_rad, y: pitch_rad, z: roll_rad, w: fov_rad
     vec4 u_view;    // x: aspect, y: mode (0=persp/gen_persp,1=equidist,2=stereo,3=equirect,4=seam,5=fisheye,6=minimap), z: ab_split (<0 off), w: flip_y
     vec4 u_color;   // x: exposure (-2..2), y: contrast (-0.5..0.5), z: saturation (-0.5..0.5), w: temp (-1..1)
-    vec4 u_flags;   // x: dlog_lut (0/1), y: show_roi (0/1), z: source_kind (0=eq,1=seam,2=fisheye), w: has_frame (0/1)
+    vec4 u_flags;   // x: 0 raw, 1 trilinear, 2 tetrahedral, 3 neural, y: show_roi (0/1), z: source_kind (0=eq,1=seam,2=fisheye), w: has_frame (0/1)
     vec4 u_texSize; // x: tex_w, y: tex_h, z: 1.0/tex_w, w: 1.0/tex_h
     vec4 u_lens;    // x: eyez (0..1 spherical offset anti-stretch), y: roi_aspect, zw: reserved
 };
 
 layout(binding = 1) uniform sampler2D u_tex;
+layout(binding = 2) uniform sampler2D u_grade;
+layout(binding = 3) uniform sampler2D u_hdr;
+
+vec4 sampleFrame(vec2 uv) {
+    if (u_flags.x > 2.5 && (u_view.z < 0.0 || v_uv.x >= u_view.z))
+        return texture(u_hdr, uv);
+    return texture(u_tex, uv);
+}
 
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
@@ -26,7 +34,7 @@ vec3 sampleEquirect(float lon, float lat) {
 
     vec2 texSize = u_texSize.xy;
     if (texSize.x < 8.0 || texSize.y < 8.0) {
-        return texture(u_tex, vec2(u, v)).rgb;
+        return sampleFrame(vec2(u, v)).rgb;
     }
     vec2 invTexSize = u_texSize.zw;
     vec2 samplePos = vec2(u, v) * texSize;
@@ -52,12 +60,16 @@ vec3 sampleEquirect(float lon, float lat) {
     float k4 = w12.x * w3.y;
     float norm = 1.0 / (k0 + k1 + k2 + k3 + k4);
 
-    vec3 col = (texture(u_tex, vec2(texPos12.x, texPos0.y)).rgb * k0
-              + texture(u_tex, vec2(texPos0.x,  texPos12.y)).rgb * k1
-              + texture(u_tex, vec2(texPos12.x, texPos12.y)).rgb * k2
-              + texture(u_tex, vec2(texPos3.x,  texPos12.y)).rgb * k3
-              + texture(u_tex, vec2(texPos12.x, texPos3.y)).rgb * k4) * norm;
+    vec3 col = (sampleFrame(vec2(texPos12.x, texPos0.y)).rgb * k0
+              + sampleFrame(vec2(texPos0.x,  texPos12.y)).rgb * k1
+              + sampleFrame(vec2(texPos12.x, texPos12.y)).rgb * k2
+              + sampleFrame(vec2(texPos3.x,  texPos12.y)).rgb * k3
+              + sampleFrame(vec2(texPos12.x, texPos3.y)).rgb * k4) * norm;
     return clamp(col, 0.0, 1.0);
+}
+
+vec3 gradeNode(ivec3 p) {
+    return texture(u_grade, (vec2(p.z * 33 + p.x, p.y) + 0.5) / vec2(1089.0, 33.0)).rgb;
 }
 
 vec3 applyGrade(vec3 c, bool isRawSide) {
@@ -65,35 +77,22 @@ vec3 applyGrade(vec3 c, bool isRawSide) {
     if (isRawSide) {
         return c;
     }
-    if (u_flags.x > 0.5) {
-        // Filmic DJI D-Log M -> Rec.709 log-pedestal toe + smooth shoulder & chroma restoration
-        vec3 x = clamp((c - 0.065) / 0.935, 0.0, 1.0);
-        vec3 toe = x * x * (3.0 - 2.0 * x);
-        c = mix(x, toe, 0.42);
-        c = pow(c, vec3(0.90));
-        float l0 = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        c = clamp(mix(vec3(l0), c, 1.22), 0.0, 1.0);
+    if (u_flags.x < 0.5 || u_flags.x > 2.5) return c;
+    vec3 p = c * 32.0;
+    if (u_flags.x > 1.5) {
+        ivec3 lo = min(ivec3(p), ivec3(31));
+        vec3 w = p - vec3(lo);
+        ivec3 order = w.r > w.g ? (w.g > w.b ? ivec3(0,1,2) : w.r > w.b ? ivec3(0,2,1) : ivec3(2,0,1))
+                                : (w.r > w.b ? ivec3(1,0,2) : w.g > w.b ? ivec3(1,2,0) : ivec3(2,1,0));
+        ivec3 first = lo; first[order.x] += 1;
+        ivec3 second = first; second[order.y] += 1;
+        return (1.0-w[order.x])*gradeNode(lo) + (w[order.x]-w[order.y])*gradeNode(first)
+             + (w[order.y]-w[order.z])*gradeNode(second) + w[order.z]*gradeNode(lo+ivec3(1));
     }
-    if (abs(u_color.x) > 1e-4) {
-        vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2)) * exp2(u_color.x);
-        if (u_color.x > 0.0) {
-            // Smooth highlight shoulder roll-off to preserve sky/cloud gradations
-            vec3 over = max(lin - vec3(0.75), vec3(0.0));
-            lin = min(lin, vec3(0.75)) + over / (1.0 + over * 0.85);
-        }
-        c = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
-    }
-    if (abs(u_color.y) > 1e-4) {
-        c = (c - 0.5) * (1.0 + u_color.y) + 0.5;
-    }
-    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    c = mix(vec3(luma), c, 1.0 + u_color.z);
-    if (abs(u_color.w) > 1e-4) {
-        c.r += u_color.w * 0.065;
-        c.g += u_color.w * 0.012;
-        c.b -= u_color.w * 0.065;
-    }
-    return clamp(c, 0.0, 1.0);
+    float slice = floor(p.z);
+    vec2 uv = (vec2(slice * 33.0 + p.x, p.y) + 0.5) / vec2(1089.0, 33.0);
+    vec2 next = uv + vec2(min(1.0, 32.0 - slice) / 33.0, 0.0);
+    return mix(texture(u_grade, uv).rgb, texture(u_grade, next).rgb, fract(p.z));
 }
 
 vec3 overlayRoiBox(vec3 rgb, vec2 uv, float borderPx) {
@@ -145,7 +144,7 @@ void main() {
 
     // Mode 6: 360 Minimap (equirectangular + live amber FOV rectangle)
     if (mode == 6) {
-        vec3 col = texture(u_tex, uv).rgb;
+        vec3 col = sampleFrame(uv).rgb;
         col = overlayRoiBox(col, uv, 0.028);
         fragColor = vec4(col, 1.0);
         return;
@@ -153,14 +152,14 @@ void main() {
 
     // Mode 5: Raw Dual-Fisheye texture from Rust
     if (mode == 5) {
-        vec3 col = texture(u_tex, uv).rgb;
+        vec3 col = sampleFrame(uv).rgb;
         fragColor = vec4(col, 1.0);
         return;
     }
 
     // Mode 3: Equirectangular (+ optional ROI box) | Mode 4: Seam Inspect
     if (mode == 3 || mode == 4) {
-        vec3 col = texture(u_tex, uv).rgb;
+        vec3 col = sampleFrame(uv).rgb;
         if (mode == 4 && srcKind != 1) {
             float dSeam = min(abs(uv.x - 0.25), abs(uv.x - 0.75));
             if (dSeam < 0.024) {

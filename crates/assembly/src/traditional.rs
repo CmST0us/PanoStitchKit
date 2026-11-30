@@ -321,7 +321,7 @@ pub fn build_traditional_chain_graph(
 
 pub(crate) fn insert_seam_stage(
     mut base: StageGraph,
-    flow: StageRequirement,
+    mut flow: StageRequirement,
 ) -> Result<StageGraph> {
     let at = base
         .stages
@@ -334,6 +334,22 @@ pub(crate) fn insert_seam_stage(
                 "图里没有 Cylinder 或 DirectReframe",
             )
         })?;
+    let seam = base
+        .stages
+        .iter()
+        .find(|s| s.stage == OQ101_PANO_RECT_STAGE)
+        .ok_or_else(|| {
+            Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "missing PanoRect",
+            )
+        })?
+        .output;
+    flow.output = seam;
+    if let Some(probe) = &mut flow.compute_probe {
+        probe.output = seam;
+    }
     base.stages[at].depends_on = vec![flow.stage];
     base.stages.insert(at, flow);
     Ok(base)

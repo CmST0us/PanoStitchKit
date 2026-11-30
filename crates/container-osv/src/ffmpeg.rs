@@ -1317,6 +1317,7 @@ impl Demuxer {
                 keyframe,
                 parameter_sets: keyframe.then(|| camera.parameter_sets.clone()),
                 decoder_configuration_record: keyframe.then(|| camera.hvcc.clone()),
+                dolby_vision_configuration: None,
             },
         }))
     }

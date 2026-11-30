@@ -3,7 +3,7 @@
 //! 将 GLES 全景纹理量化至 NVENC 可注册的 CUDA P010 分配。
 use pano_contracts::{
     BufferSurface, ChannelOrder, Completion, CompletionSource, ComputeProviding, ComputeRequest,
-    ImageSurface, ResourceLease, SampleType, WritableLease, bt709_limited_parameters,
+    ImageSurface, ResourceLease, SampleType, WritableLease, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_gles::GlesResourcePool;
@@ -33,6 +33,7 @@ struct Conversion {
     texture: u32,
     pointer: u64,
     pitch: u32,
+    color: pano_contracts::ColorSpec,
 }
 impl Drop for Conversion {
     fn drop(&mut self) {
@@ -96,7 +97,7 @@ impl P010Output {
                             let d = job.image.descriptor();
                             let (mut width, mut height) = (d.width, d.height);
                             let (mut dst, mut pitch) = (job.pointer, job.pitch);
-                            let mut matrix = *bt709_limited_parameters();
+                            let mut matrix = ycbcr_parameters(job.color, 10);
                             // SAFETY: both leases and the registered storage remain live through the stream drain.
                             unsafe {
                                 mapped.with_mapped([job.texture], |[mut surface], stream| {
@@ -202,6 +203,7 @@ impl ComputeProviding for P010Output {
             _output: result.clone(),
             done: done.clone(),
             texture,
+            color: r.output.color,
             pointer: y.pointer,
             pitch,
         };

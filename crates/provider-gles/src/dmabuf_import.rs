@@ -113,6 +113,8 @@ pub struct ImportedTexture {
 /// 导入选项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImportOptions {
+    /// Matrix and range used by the external texture sampler.
+    pub color: pano_contracts::ColorSpec,
     /// 缓存是否自己 dup 一份 fd 并按分配身份匹配。见模块文档。
     pub retain_allocation: bool,
     /// 每个槽保留多少张导入好的纹理。
@@ -123,6 +125,7 @@ impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             retain_allocation: false,
+            color: Default::default(),
             capacity: 3,
         }
     }
@@ -230,7 +233,11 @@ fn format_name(format: PixelFormat) -> &'static str {
 }
 
 /// 构造 `eglCreateImageKHR` 的属性表。
-fn make_attributes(image: &Image, import_fd: i32) -> Result<Vec<EglInt>> {
+fn make_attributes(
+    image: &Image,
+    import_fd: i32,
+    color: pano_contracts::ColorSpec,
+) -> Result<Vec<EglInt>> {
     let afbc = image.format == PixelFormat::AfbcYuv420_10bit;
     let target = target_for(image.format);
     // AFBC 用**存储**尺寸，不是可见尺寸：可见矩形由 crop 字段单独描述。
@@ -290,12 +297,21 @@ fn make_attributes(image: &Image, import_fd: i32) -> Result<Vec<EglInt>> {
         ]);
     }
     if target == GL_TEXTURE_EXTERNAL_OES {
-        // 产品约定：BT.709 limited。不是可调项，所以不在参数里。
+        use pano_contracts::{ColorMatrix, ColorRange};
+        let matrix = match color.matrix {
+            ColorMatrix::Bt601 => sys::EGL_ITU_REC601_EXT,
+            ColorMatrix::Bt2020Ncl => sys::EGL_ITU_REC2020_EXT,
+            _ => EGL_ITU_REC709_EXT,
+        };
         attributes.extend_from_slice(&[
             EGL_YUV_COLOR_SPACE_HINT_EXT,
-            EGL_ITU_REC709_EXT,
+            matrix,
             EGL_SAMPLE_RANGE_HINT_EXT,
-            EGL_YUV_NARROW_RANGE_EXT,
+            if color.range == ColorRange::Full {
+                sys::EGL_YUV_FULL_RANGE_EXT
+            } else {
+                EGL_YUV_NARROW_RANGE_EXT
+            },
         ]);
     }
     attributes.push(EGL_NONE);
@@ -324,6 +340,7 @@ pub fn query_dma_buf_import_support(context: &GlesContextHandle) -> DmaBufImport
 }
 
 struct Cached {
+    color: pano_contracts::ColorSpec,
     texture: GlUint,
     image: EglHandle,
     descriptor: Image,
@@ -495,7 +512,10 @@ impl DmaBufImportCache {
 
         let cached_slot = self.slots.entry(slot.to_owned()).or_default();
         let found = cached_slot.iter().position(|candidate| {
-            if candidate.texture == 0 || candidate.target != target {
+            if candidate.texture == 0
+                || candidate.target != target
+                || candidate.color != options.color
+            {
                 return false;
             }
             // 两种匹配方式对应两种生存期约定，不能混：
@@ -547,7 +567,7 @@ impl DmaBufImportCache {
             allocation = Some(retained);
         }
 
-        let attributes = make_attributes(image, import_fd)?;
+        let attributes = make_attributes(image, import_fd, options.color)?;
         let Some(create) = self.entries.create else {
             return Err(Error::new(
                 domain::PLATFORM,
@@ -610,6 +630,7 @@ impl DmaBufImportCache {
             descriptor.lease = None;
         }
         cached_slot.push_front(Cached {
+            color: options.color,
             texture,
             image: egl_image,
             descriptor,

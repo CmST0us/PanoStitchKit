@@ -34,6 +34,8 @@ pub struct EncodedSample {
     /// 解码的片段。用 `Option` 而不是空 `Vec`：非同步帧是**根本没有**配置，与"有一个
     /// 长度为零的配置"不是一回事，后者是坏数据。它是**不透明字节**，Contracts 不解析。
     pub decoder_configuration: Option<Vec<u8>>,
+    /// Optional Dolby Vision configuration atom supplied by the encoder on sync frames.
+    pub dolby_vision_configuration: Option<Vec<u8>>,
 }
 
 /// 提交的结果。队列满是背压信号，不是错误：调用方应等 credit 后重试，而不是把样本

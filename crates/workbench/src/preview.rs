@@ -382,28 +382,29 @@ const REMAP_MAX_H: u32 = 640;
 
 type ColorTable = [[f32; 1024]; 5];
 
-const fn build_preview_color_table(bt2020: bool, full_range: bool) -> ColorTable {
-    let (kr_c, cb_g, cr_g, kb_c) = if bt2020 {
-        (1.4746_f32, 0.164_553_f32, 0.571_353_f32, 1.8814_f32)
-    } else {
-        (1.5748_f32, 0.187_324_f32, 0.468_124_f32, 1.8556_f32)
+const fn build_preview_color_table(matrix: ColorMatrix, full_range: bool) -> ColorTable {
+    let spec = ColorSpec {
+        matrix,
+        range: if full_range {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        },
+        primaries: pano_contracts::ColorPrimaries::Unspecified,
+        transfer: pano_contracts::TransferFunction::Unspecified,
     };
+    let p = pano_contracts::ycbcr_parameters(spec, 10);
+    let (kr_c, cb_g, cr_g, kb_c) = (
+        p.ycbcr_to_r[2],
+        -p.ycbcr_to_g[1],
+        -p.ycbcr_to_g[2],
+        p.ycbcr_to_b[1],
+    );
     let mut tables = [[0.0; 1024]; 5];
     let mut code = 0;
     while code < 1024 {
-        tables[0][code] = if full_range {
-            code as f32 / 1023.0
-        } else if code > 64 {
-            let v = (code as f32 - 64.0) / 876.0;
-            if v > 1.0 { 1.0 } else { v }
-        } else {
-            0.0
-        };
-        let chroma = if full_range {
-            (code as f32 - 512.0) / 1023.0
-        } else {
-            (code as f32 - 512.0) / 896.0
-        };
+        tables[0][code] = (code as f32 - p.decode_code[0]) * p.decode_code[1];
+        let chroma = (code as f32 - p.decode_code[2]) * p.decode_code[3];
         tables[1][code] = kr_c * chroma;
         tables[2][code] = cb_g * chroma;
         tables[3][code] = cr_g * chroma;
@@ -413,20 +414,22 @@ const fn build_preview_color_table(bt2020: bool, full_range: bool) -> ColorTable
     tables
 }
 
-static COLOR_BT709_LIMITED: ColorTable = build_preview_color_table(false, false);
-static COLOR_BT709_FULL: ColorTable = build_preview_color_table(false, true);
-static COLOR_BT2020_LIMITED: ColorTable = build_preview_color_table(true, false);
-static COLOR_BT2020_FULL: ColorTable = build_preview_color_table(true, true);
+static COLOR_BT709_LIMITED: ColorTable = build_preview_color_table(ColorMatrix::Bt709, false);
+static COLOR_BT709_FULL: ColorTable = build_preview_color_table(ColorMatrix::Bt709, true);
+static COLOR_BT2020_LIMITED: ColorTable = build_preview_color_table(ColorMatrix::Bt2020Ncl, false);
+static COLOR_BT2020_FULL: ColorTable = build_preview_color_table(ColorMatrix::Bt2020Ncl, true);
+static COLOR_BT601_LIMITED: ColorTable = build_preview_color_table(ColorMatrix::Bt601, false);
+static COLOR_BT601_FULL: ColorTable = build_preview_color_table(ColorMatrix::Bt601, true);
 
 #[inline(always)]
 fn select_color_table(spec: ColorSpec) -> &'static ColorTable {
-    let bt2020 = matches!(spec.matrix, ColorMatrix::Bt2020Ncl);
-    let full = matches!(spec.range, ColorRange::Full);
-    match (bt2020, full) {
-        (false, false) => &COLOR_BT709_LIMITED,
-        (false, true) => &COLOR_BT709_FULL,
-        (true, false) => &COLOR_BT2020_LIMITED,
-        (true, true) => &COLOR_BT2020_FULL,
+    match (spec.matrix, spec.range) {
+        (ColorMatrix::Bt601, ColorRange::Full) => &COLOR_BT601_FULL,
+        (ColorMatrix::Bt601, _) => &COLOR_BT601_LIMITED,
+        (ColorMatrix::Bt2020Ncl, ColorRange::Full) => &COLOR_BT2020_FULL,
+        (ColorMatrix::Bt2020Ncl, _) => &COLOR_BT2020_LIMITED,
+        (_, ColorRange::Full) => &COLOR_BT709_FULL,
+        _ => &COLOR_BT709_LIMITED,
     }
 }
 

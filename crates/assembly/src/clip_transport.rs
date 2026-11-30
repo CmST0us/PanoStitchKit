@@ -241,6 +241,7 @@ fn to_encoded_sample(sample: &Sample) -> EncodedSample {
         duration: sample.duration,
         keyframe: sample.keyframe,
         decoder_configuration: sample.decoder_configuration_record.clone(),
+        dolby_vision_configuration: sample.dolby_vision_configuration.clone(),
     }
 }
 
@@ -253,6 +254,7 @@ fn to_muxer_sample(sample: EncodedSample) -> Sample {
         keyframe: sample.keyframe,
         parameter_sets: None,
         decoder_configuration_record: sample.decoder_configuration,
+        dolby_vision_configuration: sample.dolby_vision_configuration,
     }
 }
 
@@ -545,6 +547,7 @@ mod tests {
                 keyframe,
                 parameter_sets: None,
                 decoder_configuration_record: None,
+                dolby_vision_configuration: None,
             },
             original_timing: PacketTiming::default(),
             side_data: Vec::new(),

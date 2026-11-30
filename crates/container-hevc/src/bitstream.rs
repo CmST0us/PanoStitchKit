@@ -401,6 +401,8 @@ pub struct Sample {
     /// 用 `Option` 而不是空 `Vec` 表示"没有"：非同步帧是**根本没有** hvcC，
     /// 与"有一个长度为零的 hvcC"不是一回事，后者是坏数据。
     pub decoder_configuration_record: Option<Vec<u8>>,
+    /// Optional Dolby Vision configuration atom supplied by the encoder on sync frames.
+    pub dolby_vision_configuration: Option<Vec<u8>>,
 }
 
 /// 用 VPS/SPS/PPS 组装 hvcC。

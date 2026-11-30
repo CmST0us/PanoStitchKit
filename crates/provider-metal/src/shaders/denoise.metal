@@ -221,7 +221,7 @@ struct DnP010Parameters {
 struct DnLutParams {
     float4 domain_min;      // xyz = domain_min, w = float(lut_size - 1)
     float4 inv_domain_span; // xyz = 1.0f / (domain_max - domain_min), w = 0
-    uint4 lut_info;         // x = lut_size (0 = disabled), yzw = 0
+    uint4 lut_info;         // x = lut_size (0 = disabled), y = tetrahedral, zw = 0
 };
 
 struct DnYuvOutParams {
@@ -341,6 +341,18 @@ inline float3 dn_sample_lut_3d(
     uint max_i = n - 1u;
     float3 norm = clamp((rgb - lut.domain_min.xyz) * lut.inv_domain_span.xyz, 0.0f, 1.0f);
     float3 pos = norm * lut.domain_min.w;
+
+    if (lut.lut_info.y != 0u) {
+        uint3 cell = min(uint3(pos), uint3(n-2u));
+        float3 w = pos - float3(cell);
+        uint3 order = w.r > w.g ? (w.g > w.b ? uint3(0,1,2) : w.r > w.b ? uint3(0,2,1) : uint3(2,0,1))
+                                : (w.r > w.b ? uint3(1,0,2) : w.g > w.b ? uint3(1,2,0) : uint3(2,1,0));
+        uint3 stride = uint3(1,n,n*n);
+        uint base = (cell.z*n + cell.y)*n + cell.x;
+        uint first = base + stride[order.x], second = first + stride[order.y];
+        return (1-w[order.x])*table[base].rgb + (w[order.x]-w[order.y])*table[first].rgb
+             + (w[order.y]-w[order.z])*table[second].rgb + w[order.z]*table[base+1+n+n*n].rgb;
+    }
 
     float3 fl = floor(pos);
     uint r0 = min(uint(max(fl.x, 0.0f)), max_i);

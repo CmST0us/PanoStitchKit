@@ -180,6 +180,15 @@ fn initialize_session(
     unsafe {
         let hevc = &mut encode_config.encodeCodecConfig.hevcConfig;
         hevc.set_chromaFormatIDC(1);
+        let (primaries, transfer, matrix) = config.color.h273();
+        let vui = &mut hevc.hevcVUIParameters;
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFormat = 5;
+        vui.videoFullRangeFlag = u32::from(config.color.range == pano_contracts::ColorRange::Full);
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries = primaries.into();
+        vui.transferCharacteristics = transfer.into();
+        vui.colourMatrix = matrix.into();
         // API 13 起位深是显式字段（旧版的 pixelBitDepthMinus8 位域已移除）：不写它
         // 驱动按 8 bit 会话初始化，10 bit 输入缓冲一律拒绝。
         let depth = if config.ten_bit {

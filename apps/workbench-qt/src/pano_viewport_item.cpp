@@ -53,6 +53,11 @@ public:
                 QRhiSampler::Repeat, QRhiSampler::ClampToEdge));
             m_sampler->create();
         }
+        if (!m_gradeTex) {
+            m_gradeTex.reset(r->newTexture(QRhiTexture::RGBA32F, QSize(33*33, 33), 1));
+            m_gradeTex->create();
+            m_gradeDirty = true;
+        }
         if (!m_tex) {
             createTexture(r, 4, 4);
         }
@@ -67,6 +72,7 @@ public:
 
         auto *item = static_cast<PanoViewportItem *>(baseItem);
         auto *ctrl = item->controller();
+        m_controller = ctrl;
         m_engine = ctrl ? ctrl->engineHandle() : nullptr;
 
         PanoPlaybackSnapshot snap{};
@@ -119,6 +125,7 @@ public:
                     m_pendingFrameIndex = frameIdx;
                     m_sourceKind = static_cast<float>(kind);
                     m_hasPendingUpload = true;
+                    if (!m_hasFrame) m_gradeDirty = true;
                     m_hasFrame = true;
 
                     const qint64 publishNs =
@@ -330,13 +337,26 @@ public:
         m_fovRad = static_cast<float>(fovDeg) * kDegToRad;
         m_eyez = static_cast<float>(std::clamp(eyezVal, 0.0, 1.0));
         m_roiAspect = ctrl ? static_cast<float>(ctrl->reframeAspectRatio()) : 16.0f / 9.0f;
-        m_mode = static_cast<float>(item->renderMode());
+        const float nextMode = static_cast<float>(item->renderMode());
+        if ((m_mode >= 5) != (nextMode >= 5)) m_gradeDirty = true;
+        m_mode = nextMode;
         m_abSplit = item->abCompare() ? static_cast<float>(item->abSplit()) : -1.0f;
-        m_dlogLut = item->dlogLut() ? 1.0f : 0.0f;
-        m_exposure = static_cast<float>(item->exposure());
-        m_contrast = static_cast<float>(item->contrast()) / 100.0f;
-        m_saturation = static_cast<float>(item->saturation()) / 100.0f;
-        m_tempShift = static_cast<float>(item->temperature() - 5200) / 2300.0f;
+        const int recovery = ctrl ? ctrl->previewRecovery(item->dlogLut()) : 0;
+        const bool avata = ctrl && ctrl->currentAvata();
+        const PanoColorGrade grade{float(item->exposure()), float(item->contrast()),
+                                   float(item->saturation()), float(item->temperature())};
+        const int output = ctrl ? ctrl->colorOutput() : 0;
+        const int clip = ctrl ? ctrl->currentClipIndex() : -1;
+        const QString root = ctrl ? ctrl->resourceRoot() : QString();
+        if (m_output != output || m_clip != clip || m_root != root || m_recovery != recovery || avata != m_avata || std::memcmp(&grade, &m_grade, sizeof(grade)) != 0) {
+            m_output = output;
+            m_clip = clip;
+            m_root = root;
+            m_recovery = recovery;
+            m_avata = avata;
+            m_grade = grade;
+            m_gradeDirty = true;
+        }
         m_showRoi = item->showRoiBox() ? 1.0f : 0.0f;
     }
 
@@ -350,10 +370,58 @@ public:
                 m_srbDirty = true;
             }
         }
+        const bool brightSdr = m_output >= 3 && m_output <= 6
+            && (m_recovery == 0 || m_recovery == 1 || m_recovery == 4);
+        const bool neural = m_output == 2 || brightSdr;
+        const bool wantsHdr = neural && m_mode < 5 && m_hasFrame;
+        if (wantsHdr && (!m_hdrTex || m_hdrTex->pixelSize() != m_tex->pixelSize())) {
+            m_hdrTex.reset(r->newTexture(QRhiTexture::RGBA8, m_tex->pixelSize(), 1));
+            m_hdrTex->create();
+            m_srbDirty = true;
+        } else if (!wantsHdr && m_hdrTex) {
+            m_hdrTex.reset();
+            m_srbDirty = true;
+        }
         rebuildPipelineIfNeeded(r);
         if (!m_pipeline || !m_srb) return;
 
         QRhiResourceUpdateBatch *u = r->nextResourceUpdateBatch();
+        const bool refreshColor = m_gradeDirty;
+        if (m_gradeDirty) {
+            m_gradeDirty = false;
+            m_hdrReady = false;
+            m_hdr.reset();
+            if (wantsHdr) {
+                m_hdr.reset(pano_wb_hdr_monitor_new(m_root.toUtf8().constData(), m_recovery, m_avata, m_grade, m_output));
+                if (!m_hdr) reportHdrError();
+            }
+            m_gradeMode = 0;
+            const bool gradeActive = !neural && (m_output > 0 || m_recovery > 0 || m_grade.exposure != 0 || m_grade.contrast != 0
+                || m_grade.saturation != 0 || m_grade.temperature != 5200);
+            if (gradeActive) {
+                m_gradePixels.resize(33*33*33*4);
+                m_gradeMode = pano_wb_color_table(m_recovery, m_avata, m_grade, m_output,
+                                                    m_gradePixels.data(), m_gradePixels.size());
+                if (m_gradeMode) {
+                    QRhiTextureSubresourceUploadDescription sub(m_gradePixels.data(), int(m_gradePixels.size()*sizeof(float)));
+                    u->uploadTexture(m_gradeTex.get(), QRhiTextureUploadDescription({0, 0, sub}));
+                }
+            }
+        }
+        if (m_hdr && m_hasFrame && (m_hasPendingUpload || refreshColor)) {
+            const size_t bytes = size_t(m_pendingW) * m_pendingH * 4;
+            const auto &raw = m_pendingUseMinimap ? m_minimapRgba : m_stagingRgba;
+            m_hdrPixels.assign(raw.begin(), raw.begin() + bytes);
+            m_hdrReady = pano_wb_hdr_monitor_render(m_hdr.get(), m_pendingW, m_pendingH, m_pendingFrameIndex,
+                                                   m_hdrPixels.data(), bytes);
+            if (m_hdrReady) {
+                QRhiTextureSubresourceUploadDescription sub(m_hdrPixels.data(), int(bytes));
+                u->uploadTexture(m_hdrTex.get(), QRhiTextureUploadDescription({0, 0, sub}));
+            } else {
+                reportHdrError();
+                m_hdr.reset();
+            }
+        }
         if (m_hasPendingUpload && m_tex) {
             const uint8_t *uploadSrc =
                 m_pendingUseMinimap ? m_minimapRgba.data() : m_stagingRgba.data();
@@ -382,11 +450,7 @@ public:
         ub.view[1] = m_mode;
         ub.view[2] = m_abSplit;
         ub.view[3] = r->isYUpInNDC() ? 1.0f : 0.0f;
-        ub.color[0] = m_exposure;
-        ub.color[1] = m_contrast;
-        ub.color[2] = m_saturation;
-        ub.color[3] = m_tempShift;
-        ub.flags[0] = m_dlogLut;
+        ub.flags[0] = m_hdrReady ? 3.0f : float(m_gradeMode);
         ub.flags[1] = m_showRoi;
         ub.flags[2] = m_sourceKind;
         ub.flags[3] = m_hasFrame ? 1.0f : 0.0f;
@@ -432,6 +496,10 @@ private:
                     QRhiShaderResourceBinding::FragmentStage,
                     m_tex.get(),
                     m_sampler.get()),
+                QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage,
+                                                          m_gradeTex.get(), m_sampler.get()),
+                QRhiShaderResourceBinding::sampledTexture(3, QRhiShaderResourceBinding::FragmentStage,
+                                                          m_hdrTex ? m_hdrTex.get() : m_tex.get(), m_sampler.get()),
             });
             m_srb->create();
             m_srbDirty = false;
@@ -456,6 +524,18 @@ private:
         }
     }
 
+    void reportHdrError() {
+        if (m_controller) QMetaObject::invokeMethod(m_controller, "reportHdrPreviewError", Qt::QueuedConnection);
+    }
+
+    QPointer<PanoController> m_controller;
+    int m_output = 0;
+    int m_clip = -1;
+    QString m_root;
+    std::unique_ptr<PanoHdrPreview, decltype(&pano_wb_hdr_monitor_free)> m_hdr{nullptr, pano_wb_hdr_monitor_free};
+    std::unique_ptr<QRhiTexture> m_hdrTex;
+    std::vector<uint8_t> m_hdrPixels;
+    bool m_hdrReady = false;
     PanoWorkbench *m_engine = nullptr;
     std::unique_ptr<QRhiBuffer> m_ubuf;
     std::unique_ptr<QRhiTexture> m_tex;
@@ -488,11 +568,13 @@ private:
     float m_roiAspect = 16.0f / 9.0f;
     float m_mode = 0.0f;
     float m_abSplit = -1.0f;
-    float m_dlogLut = 1.0f;
-    float m_exposure = 0.0f;
-    float m_contrast = 0.0f;
-    float m_saturation = 0.0f;
-    float m_tempShift = 0.0f;
+    std::unique_ptr<QRhiTexture> m_gradeTex;
+    std::vector<float> m_gradePixels;
+    PanoColorGrade m_grade{0, 0, 0, 5200};
+    int m_recovery = 0;
+    bool m_avata = false;
+    uint32_t m_gradeMode = 0;
+    bool m_gradeDirty = true;
     float m_showRoi = 0.0f;
     float m_sourceKind = 0.0f;
     bool m_hasFrame = false;
@@ -569,8 +651,10 @@ void PanoViewportItem::setController(PanoController *c) {
         QObject::disconnect(m_playConn);
         m_playConn = {};
     }
+    QObject::disconnect(m_colorConn);
     m_controller = c;
     if (m_controller) {
+        m_colorConn = QObject::connect(m_controller, &PanoController::colorChanged, this, &QQuickItem::update);
         m_trackConn = QObject::connect(
             m_controller, &PanoController::reframeTrackChanged, this, &QQuickItem::update);
         m_subjectConn = QObject::connect(

@@ -42,6 +42,8 @@ typedef struct PanoMetadataC {
     uint32_t imu_samples;
     uint8_t has_calibration;
     uint8_t has_imu_track;
+    uint8_t avata;
+    uint8_t software_sdr;
     float default_yaw_deg;
     float default_pitch_deg;
     float imu_curve[PANO_IMU_CURVE_SAMPLES];
@@ -154,6 +156,13 @@ uint64_t pano_wb_copy_frame_rgba_timed(
     float *out_frame_age_secs);
 
 int32_t pano_wb_start_export(PanoWorkbench *wb, const PanoExportRequestC *req);
+typedef struct { float exposure, contrast, saturation, temperature; } PanoColorGrade;
+int32_t pano_wb_start_color_export(PanoWorkbench *wb, const PanoExportRequestC *req, int32_t mode, PanoColorGrade grade, uint32_t output_mode);
+typedef struct PanoHdrPreview PanoHdrPreview;
+PanoHdrPreview *pano_wb_hdr_monitor_new(const char *root, uint32_t recovery, bool avata, PanoColorGrade grade, uint32_t output_mode);
+bool pano_wb_hdr_monitor_render(PanoHdrPreview *handle, uint32_t w, uint32_t h, uint64_t frame, uint8_t *rgba, size_t count);
+void pano_wb_hdr_monitor_free(PanoHdrPreview *handle);
+uint32_t pano_wb_color_table(uint32_t recovery, bool avata, PanoColorGrade grade, uint32_t output_mode, float *dst, size_t count);
 int32_t pano_wb_start_export_with_mode(PanoWorkbench *wb, const PanoExportRequestC *req, int32_t stitch_mode);
 void pano_wb_cancel_export(PanoWorkbench *wb);
 void pano_wb_get_export_state(const PanoWorkbench *wb, PanoExportStateC *out_state);

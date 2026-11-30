@@ -11,9 +11,7 @@ use std::path::Path;
 use pano_contracts::{ChannelOrder, SampleType};
 use pano_core::half::{decode_binary16 as decode, encode_binary16 as encode};
 use pano_core::{Error, ErrorCode, Result, domain};
-use pano_provider_apple_coreml::{
-    CoreMlDataType, CoreMlModel, CoreMlModelRequest, CoreMlResource, CoreMlTensor,
-};
+use pano_provider_apple_coreml::{CoreMlDataType, CoreMlModel, CoreMlTensor};
 use pano_provider_host::{ImageBuffer, ImageSpan, channel_index};
 
 const INPUT_W: usize = 1920;
@@ -49,30 +47,13 @@ fn model(
     inputs: Vec<CoreMlTensor>,
     outputs: Vec<CoreMlTensor>,
 ) -> Result<CoreMlModel> {
-    let relative = format!("Stitcher-Mac.bundle/case_00/ai_stitcher_model/{name}");
-    let prefix = format!("./{relative}/");
-    let resources = include_str!("../../../resources/studio/SHA256SUMS")
-        .lines()
-        .filter_map(|line| {
-            let (sha, path) = line.split_once("  ")?;
-            Some(CoreMlResource {
-                path: path
-                    .strip_prefix(&prefix)?
-                    .strip_suffix(".eng.enc")?
-                    .to_owned(),
-                sha256: sha.to_owned(),
-            })
-        })
-        .collect();
-    let request = CoreMlModelRequest {
-        directory: root.join(relative).to_string_lossy().into_owned(),
-        package_name: name.into(),
-        resources,
+    crate::studio_model::open(
+        root,
+        &format!("Stitcher-Mac.bundle/case_00/ai_stitcher_model/{name}"),
+        name,
         inputs,
         outputs,
-        ..Default::default()
-    };
-    CoreMlModel::open(&request, &pano_camera_dji::decode_dinfer_resource)
+    )
 }
 
 fn predict(model: &CoreMlModel, input: &[Vec<u16>], sizes: &[usize]) -> Result<Vec<Vec<f32>>> {

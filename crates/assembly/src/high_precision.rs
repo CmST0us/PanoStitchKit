@@ -450,6 +450,25 @@ pub fn build_high_precision_chain_graph(
     let mut warp = stages_vec[0].clone();
     let mut blend = stages_vec[1].clone();
 
+    let seam = base
+        .stages
+        .iter()
+        .find(|s| s.stage == OQ101_PANO_RECT_STAGE)
+        .ok_or_else(|| {
+            Error::new(
+                domain::RUNTIME,
+                ErrorCode::InvalidArgument,
+                "missing PanoRect",
+            )
+        })?
+        .output;
+    for stage in [&mut warp, &mut blend] {
+        stage.output.color = seam.color;
+        if let Some(probe) = &mut stage.inference_probe {
+            probe.input.color = seam.color;
+            probe.output.color = seam.color;
+        }
+    }
     warp.stage = K_HIGH_PRECISION_WARP_STAGE;
     warp.depends_on = vec![OQ101_PANO_RECT_STAGE];
     blend.stage = K_HIGH_PRECISION_BLEND_STAGE;

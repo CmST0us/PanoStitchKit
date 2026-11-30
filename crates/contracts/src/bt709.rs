@@ -44,6 +44,18 @@ pub struct Bt709LimitedParameters {
     pub storage: [u32; 4],
 }
 
+impl Bt709LimitedParameters {
+    /// Decode Y, Cb and Cr code values to normalized signal RGB with the configured matrix and range.
+    pub fn decode_rgb(&self, y: f32, cb: f32, cr: f32) -> [f32; 3] {
+        let [black, luma_scale, neutral, chroma_scale] = self.decode_code;
+        let y = (y - black) * luma_scale;
+        let cb = (cb - neutral) * chroma_scale;
+        let cr = (cr - neutral) * chroma_scale;
+        [self.ycbcr_to_r, self.ycbcr_to_g, self.ycbcr_to_b]
+            .map(|k| (k[0] * y + k[1] * cb + k[2] * cr).clamp(0., 1.))
+    }
+}
+
 /// 唯一的参数取值。第四项只用于 float4 对齐。
 #[expect(
     clippy::excessive_precision,

@@ -66,10 +66,12 @@ pub struct MuxerConfig {
     pub frame_rate: Rational,
     /// 取值范围。封装器不关心像素布局，只把 range 写进容器。
     pub pixel_range: PixelRange,
-    /// 颜色学。当前只接受 limited-range BT.709。
+    /// Output primaries, transfer, matrix and range.
     pub color: ColorSpec,
     /// 码流格式。
     pub stream_format: StreamFormat,
+    /// Include the static viewing metadata of the selected Studio HDR project.
+    pub studio_hdr_metadata: bool,
 }
 
 impl Default for MuxerConfig {
@@ -84,6 +86,7 @@ impl Default for MuxerConfig {
             pixel_range: PixelRange::VideoRange,
             color: ColorSpec::default(),
             stream_format: StreamFormat::Main10Yuv420,
+            studio_hdr_metadata: false,
         }
     }
 }

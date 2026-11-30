@@ -182,6 +182,8 @@ pub struct Oq101GraphOptions {
     pub reframe: Option<Oq101ReframeOptions>,
     /// 半平面 YUV 输入/输出的色彩空间与量化范围（默认 BT.709 Limited）。
     pub color: ColorSpec,
+    /// Encoded output after color management. An absent override preserves the input.
+    pub output_color: Option<ColorSpec>,
     /// 解码端有效位深（`10` 表示 P010，`8` 表示 NV12；默认 `10`）。
     pub decode_bits_per_sample: u8,
 }
@@ -204,6 +206,7 @@ impl Default for Oq101GraphOptions {
                 matrix: ColorMatrix::Bt709,
                 range: ColorRange::Limited,
             },
+            output_color: None,
             decode_bits_per_sample: 10,
         }
     }
@@ -218,7 +221,7 @@ fn full_region(width: u32, height: u32) -> Rect {
     }
 }
 
-fn make_bgra8(width: usize, height: usize) -> ImageDescriptor {
+fn make_bgra8(width: usize, height: usize, source: ColorSpec) -> ImageDescriptor {
     let mut descriptor = ImageDescriptor {
         width: width as u32,
         height: height as u32,
@@ -229,14 +232,14 @@ fn make_bgra8(width: usize, height: usize) -> ImageDescriptor {
         ..ImageDescriptor::default()
     };
     descriptor.valid_region = full_region(descriptor.width, descriptor.height);
-    descriptor.color.primaries = ColorPrimaries::Bt709;
-    descriptor.color.transfer = TransferFunction::Bt709;
+    descriptor.color.primaries = source.primaries;
+    descriptor.color.transfer = source.transfer;
     descriptor.color.matrix = ColorMatrix::Identity;
     descriptor.color.range = ColorRange::Full;
     descriptor
 }
 
-fn make_rgba16_float(width: usize, height: usize) -> ImageDescriptor {
+fn make_rgba16_float(width: usize, height: usize, source: ColorSpec) -> ImageDescriptor {
     let mut descriptor = ImageDescriptor {
         width: width as u32,
         height: height as u32,
@@ -247,10 +250,8 @@ fn make_rgba16_float(width: usize, height: usize) -> ImageDescriptor {
         ..ImageDescriptor::default()
     };
     descriptor.valid_region = full_region(descriptor.width, descriptor.height);
-    descriptor.color.primaries = ColorPrimaries::Bt709;
-    // 中间与输出面都在**线性光**里，这一项必须显式标出来——混合与补偿是否在线性域进行
-    // 不能靠约定俗成。
-    descriptor.color.transfer = TransferFunction::Linear;
+    descriptor.color.primaries = source.primaries;
+    descriptor.color.transfer = source.transfer;
     descriptor.color.matrix = ColorMatrix::Identity;
     descriptor.color.range = ColorRange::Full;
     descriptor
@@ -392,6 +393,7 @@ pub fn build_oq101_stage_graph(
         ));
     }
 
+    let output_color = options.output_color.unwrap_or(options.color);
     let mut graph = StageGraph::default();
 
     if options.transcode {
@@ -436,7 +438,11 @@ pub fn build_oq101_stage_graph(
                 stage: OQ101_P010_DECODE_STAGE,
                 name: "OQ101 P010 → RGBA16Float".to_owned(),
                 capability: capabilities::COMPUTE_PROVIDING,
-                output: make_rgba16_float(configuration.input_width, configuration.input_height),
+                output: make_rgba16_float(
+                    configuration.input_width,
+                    configuration.input_height,
+                    options.color,
+                ),
                 output_count: 2,
                 compute_probe: Some(compute_probe(
                     P010_DECODE_KERNEL,
@@ -464,7 +470,11 @@ pub fn build_oq101_stage_graph(
         stage: OQ101_PANO_RECT_STAGE,
         name: "OQ101 PanoRect".to_owned(),
         capability: capabilities::COMPUTE_PROVIDING,
-        output: make_bgra8(configuration.seam_width, configuration.seam_height),
+        output: make_bgra8(
+            configuration.seam_width,
+            configuration.seam_height,
+            options.color,
+        ),
         output_count: 2,
         compute_probe: Some(compute_probe(pano_rect_kernel, 4, 2, pano_rect_param_bytes)),
         requires_acceleration: require_acceleration,
@@ -529,7 +539,11 @@ pub fn build_oq101_stage_graph(
             stage: OQ101_AI_COMPOSE_STAGE,
             name: "OQ101 AI 合成".to_owned(),
             capability: capabilities::COMPUTE_PROVIDING,
-            output: make_bgra8(configuration.seam_width, configuration.seam_height),
+            output: make_bgra8(
+                configuration.seam_width,
+                configuration.seam_height,
+                options.color,
+            ),
             compute_probe: Some(compute_probe(
                 AI_COMPOSE_KERNEL,
                 6,
@@ -552,15 +566,15 @@ pub fn build_oq101_stage_graph(
                 return Err(invalid("DirectReframe 半平面 YUV 输出宽高必须为偶数"));
             }
             let out_desc = if ten_bit {
-                make_p010(reframe.output_width, reframe.output_height, options.color)
+                make_p010(reframe.output_width, reframe.output_height, output_color)
             } else {
-                make_nv12(reframe.output_width, reframe.output_height, options.color)
+                make_nv12(reframe.output_width, reframe.output_height, output_color)
             };
             (DIRECT_REFRAME_P010_KERNEL, out_desc)
         } else {
             (
                 DIRECT_REFRAME_RGBA16F_KERNEL,
-                make_rgba16_float(reframe.output_width, reframe.output_height),
+                make_rgba16_float(reframe.output_width, reframe.output_height, options.color),
             )
         };
         graph.stages.push(StageRequirement {
@@ -589,9 +603,9 @@ pub fn build_oq101_stage_graph(
 
         if options.transcode {
             let encoded = if ten_bit {
-                make_p010(reframe.output_width, reframe.output_height, options.color)
+                make_p010(reframe.output_width, reframe.output_height, output_color)
             } else {
-                make_nv12(reframe.output_width, reframe.output_height, options.color)
+                make_nv12(reframe.output_width, reframe.output_height, output_color)
             };
             if !reframe.direct_p010_output {
                 let (stage, name, pack_kernel, bytes) = if ten_bit {
@@ -637,9 +651,17 @@ pub fn build_oq101_stage_graph(
     // 对拍上就是整幅的宽带差异（真素材十帧 mse_y ≈ 300 → 改后 13.8–60）。关掉全局旋转时
     // 没有人再放大，柱面只能直接渲在输出尺寸上（诊断路径）。
     let cylinder_output = if options.global_rotation {
-        make_rgba16_float(configuration.cylinder_width, configuration.cylinder_height)
+        make_rgba16_float(
+            configuration.cylinder_width,
+            configuration.cylinder_height,
+            options.color,
+        )
     } else {
-        make_rgba16_float(configuration.output_width, configuration.output_height)
+        make_rgba16_float(
+            configuration.output_width,
+            configuration.output_height,
+            options.color,
+        )
     };
     // 两块缓冲：网格的 master / slave texcoord 表。两个变体都要。
     let cylinder_probe = Some(if options.color_adjust {
@@ -669,7 +691,11 @@ pub fn build_oq101_stage_graph(
             stage: OQ101_GLOBAL_ROTATION_STAGE,
             name: "OQ101 global rotation".to_owned(),
             capability: capabilities::COMPUTE_PROVIDING,
-            output: make_rgba16_float(configuration.output_width, configuration.output_height),
+            output: make_rgba16_float(
+                configuration.output_width,
+                configuration.output_height,
+                options.color,
+            ),
             output_count: 1,
             compute_probe: Some(compute_probe(
                 GLOBAL_ROTATION_KERNEL,
@@ -688,13 +714,13 @@ pub fn build_oq101_stage_graph(
             make_p010(
                 configuration.output_width,
                 configuration.output_height,
-                options.color,
+                output_color,
             )
         } else {
             make_nv12(
                 configuration.output_width,
                 configuration.output_height,
-                options.color,
+                output_color,
             )
         };
         let (stage, name, kernel, bytes) = if ten_bit {

@@ -64,6 +64,7 @@ struct ClipEditState {
     bool achromatization = true;
     bool gopSkip = true;
     bool dlogLut = false;
+    int colorOutput = 0;
     double exposure = 0.0;
     double contrast = 0.0;
     double saturation = 0.0;
@@ -72,6 +73,8 @@ struct ClipEditState {
 };
 
 struct ClipEntry {
+    bool avata = false;
+    bool softwareSdr = false;
     QString id;
     QString name;
     QString path;
@@ -116,6 +119,8 @@ struct RenderJob {
     QString reframeKeyframes;
     bool gopSkip = true;
     bool dlogLut = false;
+    PanoColorGrade grade{};
+    int colorOutput = 0;
     int denoise = 0; // 0=关闭, 1=轻度, 2=标准
     QString encoderPolicy = QStringLiteral("speed");
 
@@ -304,6 +309,12 @@ public:
     bool hasClips() const { return !m_clips.isEmpty(); }
     int currentClipIndex() const { return m_currentClip; }
     QString currentClipName() const;
+    int previewRecovery(bool recoverLog) const;
+    bool currentAvata() const;
+    Q_PROPERTY(int colorOutput READ colorOutput WRITE setColorOutput NOTIFY colorChanged)
+    int colorOutput() const { return m_colorOutput; }
+    void setColorOutput(int mode);
+    Q_INVOKABLE void reportHdrPreviewError() { setError(QStringLiteral("智能 HDR 预览需要 Rec.709 输入、完整的 HDR 模型和 Apple Silicon Metal 设备。")); }
     QString currentClipSpecs() const;
     QString currentProductName() const;
     QString currentDimensions() const;
@@ -716,6 +727,7 @@ private:
     bool m_gopSkip = true;
     int m_inspectMode = 0; // 0=实时, 1=接缝, 2=双鱼眼, 3=视锥, 4=成片
 
+    int m_colorOutput = 0;
     bool m_dlogLut = false;
     double m_exposure = 0.0;
     double m_contrast = 0.0;

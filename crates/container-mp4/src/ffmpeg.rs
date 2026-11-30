@@ -729,6 +729,91 @@ impl Drop for HevcMuxer {
     }
 }
 
+/// Transfer a libavutil allocation to the stream's side-data array.
+fn add_hdr_data<T>(
+    par: &mut ff::AVCodecParameters,
+    kind: ff::AVPacketSideDataType,
+    alloc: unsafe extern "C" fn(*mut usize) -> *mut T,
+    fill: impl FnOnce(&mut T),
+) -> Status {
+    let mut size = 0;
+    // SAFETY: allocator returns initialized storage for T and fills the byte length.
+    let p = unsafe { alloc(&mut size) };
+    let mut p = NonNull::new(p).ok_or_else(|| error(ErrorCode::IoError, "无法分配 HDR 元数据"))?;
+    // SAFETY: this function owns the allocation until it transfers it to FFmpeg.
+    fill(unsafe { p.as_mut() });
+    // SAFETY: FFmpeg takes ownership of the allocation only when this call succeeds.
+    let added = unsafe {
+        ff::av_packet_side_data_add(
+            &raw mut par.coded_side_data,
+            &raw mut par.nb_coded_side_data,
+            kind,
+            p.as_ptr().cast(),
+            size,
+            0,
+        )
+    };
+    if added.is_null() {
+        // SAFETY: the allocation still belongs to us on failure.
+        unsafe { ff::av_free(p.as_ptr().cast()) };
+        return Err(error(ErrorCode::IoError, "无法写入 HDR 元数据"));
+    }
+    Ok(())
+}
+
+fn set_hdr_metadata(
+    par: &mut ff::AVCodecParameters,
+    config: &MuxerConfig,
+    dolby: Option<&[u8]>,
+) -> Status {
+    if let Some(record) = dolby {
+        if record.len() < 5 {
+            return Err(error(ErrorCode::InvalidFormat, "Dolby Vision 配置过短"));
+        }
+        add_hdr_data(par, ff::AV_PKT_DATA_DOVI_CONF, ff::av_dovi_alloc, |m| {
+            m.dv_version_major = record[0];
+            m.dv_version_minor = record[1];
+            m.dv_profile = record[2] >> 1;
+            m.dv_level = ((record[2] & 1) << 5) | (record[3] >> 3);
+            m.rpu_present_flag = (record[3] >> 2) & 1;
+            m.el_present_flag = (record[3] >> 1) & 1;
+            m.bl_present_flag = record[3] & 1;
+            m.dv_bl_signal_compatibility_id = record[4] >> 4;
+        })?;
+    }
+    if config.studio_hdr_metadata {
+        match config.color.transfer {
+            TransferFunction::Pq => add_hdr_data(
+                par,
+                ff::AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+                ff::av_content_light_metadata_alloc,
+                |m| {
+                    m.MaxCLL = 1600;
+                    m.MaxFALL = 400;
+                },
+            )?,
+            TransferFunction::Hlg if ff::PANO_AMBIENT_SIDE_DATA >= 0 => add_hdr_data(
+                par,
+                ff::PANO_AMBIENT_SIDE_DATA as _,
+                ff::av_ambient_viewing_environment_alloc,
+                |m| {
+                    m.ambient_illuminance = ff::AVRational { num: 314, den: 1 };
+                    m.ambient_light_x = ff::AVRational {
+                        num: 15635,
+                        den: 50000,
+                    };
+                    m.ambient_light_y = ff::AVRational {
+                        num: 16450,
+                        den: 50000,
+                    };
+                },
+            )?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl HevcMuxer {
     /// 创建只有视频轨的封装器。只验证配置与目标存在性，**不提前创建文件**。
     ///
@@ -848,7 +933,11 @@ impl HevcMuxer {
             .ok_or_else(|| error(ErrorCode::InternalError, "MP4 output context 不存在"))
     }
 
-    fn initialize_output(&mut self, parsed: &DecoderConfigurationRecord) -> Status {
+    fn initialize_output(
+        &mut self,
+        parsed: &DecoderConfigurationRecord,
+        dolby: Option<&[u8]>,
+    ) -> Status {
         let (temporary, file) = create_temporary_output(&self.config.output_path)?;
         self.temporary_path = Some(temporary);
         let output_name = CString::new(self.config.output_path.as_str())
@@ -890,6 +979,10 @@ impl HevcMuxer {
         output.get_mut().avoid_negative_ts = ff::AVFMT_AVOID_NEG_TS_DISABLED as c_int;
 
         let stream_error = || error(ErrorCode::IoError, "无法创建 MP4 HEVC stream");
+        // FFmpeg's MP4 muxer requires unofficial extensions enabled for a genuine dvvC record.
+        if dolby.is_some() {
+            output.get_mut().strict_std_compliance = ff::FF_COMPLIANCE_UNOFFICIAL;
+        }
         let video_stream = output.add_stream().ok_or_else(stream_error)?;
         let stream = output.stream_mut(video_stream).ok_or_else(stream_error)?;
         let time_base = ff::AVRational {
@@ -930,6 +1023,7 @@ impl HevcMuxer {
         parameters.color_trc = ffmpeg_color_trc(config.color.transfer);
         parameters.color_space = ffmpeg_color_space(config.color.matrix, config.color.primaries)?;
         parameters.chroma_location = ff::AVCHROMA_LOC_LEFT;
+        set_hdr_metadata(parameters, &config, dolby)?;
 
         let decoder_configuration = &self.decoder_configuration;
         if decoder_configuration.len()
@@ -1337,7 +1431,7 @@ impl HevcMuxer {
             }
             self.decoder_configuration.clone_from(record);
             self.parameter_sets = parameter_sets;
-            self.initialize_output(&parsed)?;
+            self.initialize_output(&parsed, sample.dolby_vision_configuration.as_deref())?;
         } else {
             if let Some(record) = &sample.decoder_configuration_record {
                 validate_decoder_configuration(record, self.config.stream_format)?;

@@ -72,7 +72,7 @@ use pano_contracts::{
     TransferFunction, WritableLease, bytes_per_pixel, immediate_completion, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, Status, domain};
-use pano_provider_host::nv12_bt709::{Nv12Image, convert_rgba16_float_to_nv12};
+use pano_provider_host::nv12_bt709::{Nv12Image, convert_rgba16_float_to_nv12_with_color};
 use pano_provider_host::p010_bt709::{
     ConstRgba16FloatImage, Rgba16FloatImage, convert_p010_to_rgba16_float_with_parameters,
     convert_rgba16_float_to_p010_with_parameters,
@@ -1180,7 +1180,7 @@ impl StudioHostCompute {
                 luma_row_stride,
                 chroma_row_stride,
             };
-            convert_rgba16_float_to_nv12(&input, &mut converted)?;
+            convert_rgba16_float_to_nv12_with_color(&input, &mut converted, request.output.color)?;
             // 映射视图必须在 publish 之前销毁：发布之后这块内存就是只读的了。
         }
         Ok(vec![

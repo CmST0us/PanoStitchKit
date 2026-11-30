@@ -48,6 +48,14 @@ pub struct ExportTaskConfig {
     pub lens_mode: String,
     /// 色彩传递函数或 `.cube` 3D LUT（空表示保持源曲线；`"dlog-m"` 启用 D-Log M → Rec.709）。
     pub color_lut: String,
+    /// ACES output view, or preserve the working signal.
+    pub output_display: Option<pano_camera_dji::DisplayTarget>,
+    /// Apply the learned SDR to PQ mapper.
+    pub hdr_enhance: bool,
+    /// SDR-to-HDR project style.
+    pub hdr_style: pano_camera_dji::HdrStyle,
+    /// Creative corrections copied when the job is enqueued.
+    pub grade: pano_camera_dji::ColorGrade,
     /// 视频导出降噪档位（`0 = off`, `1 = light`, `2 = basic`）。
     pub denoise: u8,
 }
@@ -81,6 +89,10 @@ impl Default for ExportTaskConfig {
             encoder_policy: "speed".to_string(),
             lens_mode: "auto".to_string(),
             color_lut: String::new(),
+            grade: Default::default(),
+            output_display: None,
+            hdr_enhance: false,
+            hdr_style: Default::default(),
             denoise: 0,
         }
     }
@@ -269,6 +281,27 @@ pub fn pipeline_command(
     if !lens_mode.is_empty() {
         cmd.arg("--lens-mode");
         cmd.arg(lens_mode);
+    }
+    if output != "-" && config.grade != Default::default() {
+        let g = config.grade;
+        cmd.arg("--grade").arg(format!(
+            "{},{},{},{}",
+            g.exposure, g.contrast, g.saturation, g.temperature
+        ));
+    }
+    if output != "-" {
+        if let Some(display) = config.output_display {
+            cmd.arg("--output-color").arg(display.as_str());
+        }
+        if config
+            .output_display
+            .is_some_and(|view| view != pano_camera_dji::DisplayTarget::Rec709)
+        {
+            cmd.arg("--hdr-style").arg(config.hdr_style.as_str());
+        }
+        if config.hdr_enhance {
+            cmd.arg("--hdr-enhance");
+        }
     }
     let color_lut = config.color_lut.trim();
     if !color_lut.is_empty() && output != "-" {
@@ -677,6 +710,34 @@ mod tests {
         cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn queued_exports_keep_the_grade_and_mastering_view() {
+        let mut cfg = ExportTaskConfig {
+            grade: pano_camera_dji::ColorGrade {
+                exposure: 1.,
+                contrast: 10.,
+                saturation: -20.,
+                temperature: 6000.,
+            },
+            output_display: Some(pano_camera_dji::DisplayTarget::Pq4000),
+            ..Default::default()
+        };
+        let args = args_vec(&pipeline_command(&cfg, "resources", "out.mp4"));
+        assert!(args.windows(2).any(|p| p == ["--grade", "1,10,-20,6000"]));
+        assert!(args.windows(2).any(|p| p == ["--output-color", "pq4000"]));
+        cfg.output_display = None;
+        cfg.hdr_enhance = true;
+        assert!(
+            args_vec(&pipeline_command(&cfg, "resources", "out.mp4"))
+                .contains(&"--hdr-enhance".to_owned())
+        );
+        assert!(
+            !args_vec(&pipeline_command(&cfg, "resources", "-"))
+                .iter()
+                .any(|a| matches!(a.as_str(), "--grade" | "--hdr-enhance" | "--output-color"))
+        );
     }
 
     #[test]

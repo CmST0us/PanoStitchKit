@@ -4,11 +4,8 @@
 //!
 //! DJI 全景与运动相机在 `D-Log M`（`COLOR_MODE_CAM_MLG_M = 19`）模式下往往仍在容器
 //! VUI 中写入 `BT.709` 色彩标签，仅靠容器层无法识别 Log 灰片；`HLG`（`COLOR_MODE_HLG = 9`）
-//! 则运行在 `BT.2020 + ARIB STD-B67` 混合对数伽马域。本模块提供：
-//! 1. 内置无外部文件依赖的 `D-Log M → Rec.709`、`D-Log → Rec.709` 与 `HLG (BT.2020) → Rec.709`
-//!    精确传递函数与色域矩阵；
-//! 2. 标准 Iridas/Adobe `.cube` 3D LUT 文本解析器与三线性插值器；
-//! 3. 可将任意内置曲线烘焙为常驻 L1/L2 缓存的 `33³` 3D LUT，用于实时缩略图、预览与导出转码。
+//! 则使用 BT.2020 / ARIB STD-B67。D-Log M 采用机型对应的 Studio 3D LUT；HLG 和 PQ 的
+//! SDR 还原采用从 Studio 1.2.41 实际工程导出采样的显示变换。D-Log 沿用已有的解析曲线。
 
 use std::fs;
 use std::path::Path;
@@ -33,6 +30,8 @@ pub enum ColorTransferPreset {
     DLogToRec709,
     /// BT.2020 HLG (ARIB STD-B67) → Rec.709 SDR 色调映射。
     HlgToRec709,
+    /// BT.2020 PQ → Rec.709 SDR.
+    PqToRec709,
 }
 
 impl ColorTransferPreset {
@@ -55,6 +54,7 @@ impl ColorTransferPreset {
             Self::DLogMToRec709 => "dlog-m",
             Self::DLogToRec709 => "dlog",
             Self::HlgToRec709 => "hlg",
+            Self::PqToRec709 => "pq",
         }
     }
 
@@ -69,7 +69,8 @@ impl ColorTransferPreset {
             ],
             Self::DLogMToRec709 => eval_dlog_m_to_rec709(rgb),
             Self::DLogToRec709 => eval_dlog_to_rec709(rgb),
-            Self::HlgToRec709 => eval_hlg_bt2020_to_rec709(rgb),
+            Self::HlgToRec709 => eval_hdr_to_rec709(crate::DisplayTarget::Hlg, rgb),
+            Self::PqToRec709 => eval_hdr_to_rec709(crate::DisplayTarget::Pq1000, rgb),
         }
     }
 }
@@ -110,22 +111,8 @@ fn dlog_to_linear(t: f32) -> f32 {
 /// DJI D-Log M → Rec.709：消除黑位抬升、恢复暗部对比度与高光柔和滚降并还原色度。
 #[inline]
 fn eval_dlog_m_to_rec709(rgb: [f32; 3]) -> [f32; 3] {
-    let lift = |c: f32| -> f32 {
-        let x = ((c.clamp(0.0, 1.0) - 0.065) / 0.935).clamp(0.0, 1.0);
-        let toe = x * x * (3.0 - 2.0 * x);
-        let blended = x * 0.58 + toe * 0.42;
-        blended.powf(0.90)
-    };
-    let r0 = lift(rgb[0]);
-    let g0 = lift(rgb[1]);
-    let b0 = lift(rgb[2]);
-    let luma = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
-    let sat = 1.22_f32;
-    [
-        (luma + (r0 - luma) * sat).clamp(0.0, 1.0),
-        (luma + (g0 - luma) * sat).clamp(0.0, 1.0),
-        (luma + (b0 - luma) * sat).clamp(0.0, 1.0),
-    ]
+    // Embedded Studio LUT has been validated when creating the resource manifest.
+    crate::color_pipeline::dlog_m_lut(false).map_or(rgb, |lut| lut.sample(rgb))
 }
 
 /// DJI D-Log (D-Gamut) → Rec.709。
@@ -145,38 +132,9 @@ fn eval_dlog_to_rec709(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// ARIB STD-B67 HLG (BT.2020) → Rec.709 SDR（ITU-R BT.2100 系统伽马 1.2 + BT.2020→BT.709 矩阵）。
-#[inline]
-fn eval_hlg_bt2020_to_rec709(rgb: [f32; 3]) -> [f32; 3] {
-    const A: f32 = 0.178_832_77;
-    const B: f32 = 1.0 - 4.0 * A;
-    const C: f32 = 0.559_910_7; // 0.5 - A * ln(4 * A)
-    let inv_oetf = |e: f32| -> f32 {
-        let x = e.clamp(0.0, 1.0);
-        if x <= 0.5 {
-            (x * x) / 3.0
-        } else {
-            (((x - C) / A).exp() + B) / 12.0
-        }
-    };
-    let sr = inv_oetf(rgb[0]);
-    let sg = inv_oetf(rgb[1]);
-    let sb = inv_oetf(rgb[2]);
-    // BT.2100 HLG OOTF (gamma = 1.2 on BT.2020 luminance)
-    let ys = (0.2627 * sr + 0.6780 * sg + 0.0593 * sb).max(1.0e-7);
-    let ootf_gain = ys.powf(0.2);
-    let dr = sr * ootf_gain;
-    let dg = sg * ootf_gain;
-    let db = sb * ootf_gain;
-    // BT.2020 → BT.709 线性色域转换矩阵 + 高光软滚降
-    let r709 = soft_shoulder_tonemap(1.6605 * dr - 0.5876 * dg - 0.0728 * db);
-    let g709 = soft_shoulder_tonemap(-0.1246 * dr + 1.1329 * dg - 0.0083 * db);
-    let b709 = soft_shoulder_tonemap(-0.0182 * dr - 0.1006 * dg + 1.1187 * db);
-    [
-        linear_to_rec709_oetf(r709),
-        linear_to_rec709_oetf(g709),
-        linear_to_rec709_oetf(b709),
-    ]
+fn eval_hdr_to_rec709(source: crate::DisplayTarget, rgb: [f32; 3]) -> [f32; 3] {
+    crate::color_pipeline::cached_display_lut(source, crate::DisplayTarget::Rec709)
+        .map_or(rgb, |lut| lut.sample(rgb))
 }
 
 /// 标准 `.cube` 3D 查找表（R 轴最快递增、G 次之、B 最慢，即 `idx = (b * N + g) * N + r`）。
@@ -186,6 +144,8 @@ pub struct CubeLut3D {
     pub title: String,
     /// 每维采样阶数 `N`（合法范围 `2..=129`）。
     pub size: usize,
+    /// Preserve the neutral axis of calibrated HDR-to-SDR project views.
+    pub tetrahedral: bool,
     /// 输入定义域下界。
     pub domain_min: [f32; 3],
     /// 输入定义域上界。
@@ -222,6 +182,10 @@ impl CubeLut3D {
             }
         }
         Ok(Self {
+            tetrahedral: matches!(
+                preset,
+                ColorTransferPreset::HlgToRec709 | ColorTransferPreset::PqToRec709
+            ),
             title: preset.as_str().to_owned(),
             size,
             domain_min: [0.0, 0.0, 0.0],
@@ -302,6 +266,7 @@ impl CubeLut3D {
             )));
         }
         Ok(Self {
+            tetrahedral: false,
             title,
             size: n,
             domain_min,
@@ -325,6 +290,35 @@ impl CubeLut3D {
             )
         })?;
         Self::parse_str(&text)
+    }
+
+    /// Sample with the interpolation selected for this table. Custom cubes retain trilinear sampling.
+    #[must_use]
+    pub fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
+        if !self.tetrahedral {
+            return self.sample_trilinear(rgb);
+        }
+        let n = self.size;
+        let pos: [f32; 3] = std::array::from_fn(|i| {
+            let signal = (rgb[i] - self.domain_min[i]) / (self.domain_max[i] - self.domain_min[i]);
+            signal.clamp(0., 1.) * (n - 1) as f32
+        });
+        let cell = pos.map(|p| (p as usize).min(n - 2));
+        let weight: [f32; 3] = std::array::from_fn(|i| pos[i] - cell[i] as f32);
+        let mut order = [0, 1, 2];
+        order.sort_unstable_by(|&a, &b| weight[b].total_cmp(&weight[a]));
+        let [large, middle, small] = order.map(|i| weight[i]);
+        let stride = [1, n, n * n];
+        let base = (cell[2] * n + cell[1]) * n + cell[0];
+        let first = base + stride[order[0]];
+        let second = first + stride[order[1]];
+        let last = base + 1 + n + n * n;
+        std::array::from_fn(|i| {
+            (1. - large) * self.table[base][i]
+                + (large - middle) * self.table[first][i]
+                + (middle - small) * self.table[second][i]
+                + small * self.table[last][i]
+        })
     }
 
     /// 对输入 RGB 三元组执行三线性插值采样。
@@ -376,7 +370,7 @@ impl CubeLut3D {
     pub fn apply_rgba8_in_place(&self, rgba: &mut [u8]) {
         const INV_255: f32 = 1.0 / 255.0;
         for px in rgba.chunks_exact_mut(4) {
-            let out = self.sample_trilinear([
+            let out = self.sample([
                 f32::from(px[0]) * INV_255,
                 f32::from(px[1]) * INV_255,
                 f32::from(px[2]) * INV_255,

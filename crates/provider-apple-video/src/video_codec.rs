@@ -808,6 +808,7 @@ impl VideoEncoding for AppleVideoEncoding {
         // **hvcC 随样本走。** 只有同步帧上有，所以这里照搬 `Option` 而不是"没有就给个空
         // Vec"——后者是坏数据，不是"没有"。
         output.decoder_configuration = sample.decoder_configuration_record;
+        output.dolby_vision_configuration = sample.dolby_vision_configuration;
         Ok(ReceiveOutcome::Produced)
     }
 

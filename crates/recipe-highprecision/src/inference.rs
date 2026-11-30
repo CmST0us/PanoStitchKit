@@ -437,7 +437,10 @@ impl InferenceProviding for HighPrecisionInference {
         if request.batch != 1 {
             return false;
         }
-        let expected = chain_descriptor(self.width, self.height);
+        let mut expected = chain_descriptor(self.width, self.height);
+        // Warp and blend preserve the signal carried by the incoming RGB seam.
+        expected.color.primaries = request.input.color.primaries;
+        expected.color.transfer = request.input.color.transfer;
         if request.input != expected || request.output != expected {
             return false;
         }

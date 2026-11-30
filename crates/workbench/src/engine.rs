@@ -19,7 +19,7 @@ use pano_assembly::{
     make_oq101_frame_attitudes, make_oq101_geometry_sources, studio_eye_roles_swapped,
 };
 use pano_camera_dji::{
-    ClipMetadata, ColorTransferPreset, CubeLut3D, FactoryLensCalibration, PanoramaCalibration,
+    ClipMetadata, ColorGrade, ColorPipeline, FactoryLensCalibration, PanoramaCalibration,
     VideoMetadata, read_video_metadata,
 };
 use pano_container_osv::{
@@ -102,6 +102,8 @@ impl Default for StitchOptions {
 /// 探测单个素材后的真实元信息与曲线摘要。
 #[derive(Debug, Clone)]
 pub struct ClipProbeResult {
+    pub avata: bool,
+    pub software_sdr: bool,
     pub product_name: String,
     pub dimensions: String,
     pub color_space: String,
@@ -261,7 +263,7 @@ impl StitchedViewportStream {
             ..Default::default()
         };
         let mut child = pipeline_command(&cfg, &resolved, "-")
-            .arg("--preview-viewport")
+            .arg("--preview-source")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -618,6 +620,7 @@ impl WorkbenchEngine {
 
         if let Ok(demuxer) = Demuxer::open(&export_path_str) {
             let dinfo = demuxer.info().clone();
+            let software_sdr = dinfo.camera_streams[0].codec_tag_fourcc == "hev1";
             let eye_w = dinfo.camera_streams[0].width;
             let eye_h = dinfo.camera_streams[0].height;
             let companion = resolve_companion_media(path, Some(eye_w));
@@ -729,16 +732,24 @@ impl WorkbenchEngine {
                     tw = thumb_w;
                     th = thumb_h;
                 }
-                let transfer = ColorTransferPreset::from_color_mode(metadata.color_mode());
-                if transfer != ColorTransferPreset::None
-                    && !thumb_rgba.is_empty()
-                    && let Ok(lut) = CubeLut3D::from_preset(transfer, 17)
+                if !thumb_rgba.is_empty()
+                    && let Ok(color) = ColorPipeline::resolve_for_clip(
+                        "auto",
+                        metadata.color_mode(),
+                        metadata.is_avata_360(),
+                        dinfo.camera_streams[0].color,
+                        ColorGrade::default(),
+                        software_sdr,
+                    )
+                    && let Some(lut) = color.lut
                 {
                     lut.apply_rgba8_in_place(&mut thumb_rgba);
                 }
             }
 
             let probe = ClipProbeResult {
+                software_sdr,
+                avata: metadata.is_avata_360(),
                 product_name,
                 dimensions,
                 color_space,
@@ -776,6 +787,8 @@ impl WorkbenchEngine {
 
         let mut metadata =
             read_video_metadata(&initial_companion.metadata_path).unwrap_or_default();
+        let avata = metadata.is_avata_360();
+        let software_sdr = sinfo.codec_tag_fourcc == "hev1";
         metadata.product_schema = "erp_single".to_string();
 
         let stream_fps = if sinfo.average_frame_rate.valid() {
@@ -813,9 +826,14 @@ impl WorkbenchEngine {
             single.retain_video_only();
             if let Ok(Some(frame)) = single.read_next_video_frame() {
                 p010_to_rgba8_scaled(&frame.p010, frame.color, thumb_w, thumb_h, &mut thumb_rgba);
-                let transfer = ColorTransferPreset::from_color_mode(metadata.color_mode());
-                if transfer != ColorTransferPreset::None
-                    && let Ok(lut) = CubeLut3D::from_preset(transfer, 17)
+                if let Ok(color) = ColorPipeline::resolve_for_clip(
+                    "auto",
+                    metadata.color_mode(),
+                    avata,
+                    frame.color,
+                    ColorGrade::default(),
+                    software_sdr,
+                ) && let Some(lut) = color.lut
                 {
                     lut.apply_rgba8_in_place(&mut thumb_rgba);
                 }
@@ -825,6 +843,8 @@ impl WorkbenchEngine {
         }
 
         let probe = ClipProbeResult {
+            software_sdr,
+            avata,
             product_name,
             dimensions,
             color_space,

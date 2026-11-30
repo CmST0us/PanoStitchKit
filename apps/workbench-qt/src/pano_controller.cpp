@@ -1314,6 +1314,28 @@ void PanoController::setInspectMode(int mode) {
     emit viewportModeChanged();
 }
 
+void PanoController::setColorOutput(int mode) {
+    if (mode < 0 || mode > 14 || m_colorOutput == mode) return;
+    m_colorOutput = mode;
+    emit colorChanged();
+}
+
+bool PanoController::currentAvata() const {
+    return m_currentClip >= 0 && m_currentClip < m_clips.size() && m_clips[m_currentClip].avata;
+}
+
+int PanoController::previewRecovery(bool recoverLog) const {
+    if (m_currentClip < 0 || m_currentClip >= m_clips.size()) return 0;
+    const auto &cs = m_clips[m_currentClip].colorSpace;
+    if (recoverLog) return 1;
+    if (cs.contains(QStringLiteral("HLG"), Qt::CaseInsensitive)) return m_clips[m_currentClip].softwareSdr ? 5 : 2;
+    if (cs.contains(QStringLiteral("PQ"), Qt::CaseInsensitive)) return m_clips[m_currentClip].softwareSdr ? 6 : 3;
+    if (m_colorOutput != 0 && cs.contains(QStringLiteral("D-Log"), Qt::CaseInsensitive))
+        return cs.contains(QStringLiteral("D-Log M"), Qt::CaseInsensitive) ? 1 : 4;
+    if (m_colorOutput != 0 && cs.contains(QStringLiteral("D-Cinelike"))) return 1;
+    return 0;
+}
+
 void PanoController::setDlogLut(bool v) { if (m_dlogLut != v) { m_dlogLut = v; emit colorChanged(); } }
 void PanoController::setExposure(double v) { const double c = std::clamp(v, -2.0, 2.0); if (std::abs(m_exposure - c) > 1e-4) { m_exposure = c; emit colorChanged(); } }
 void PanoController::setContrast(double v) { const double c = std::clamp(v, -50.0, 50.0); if (std::abs(m_contrast - c) > 1e-4) { m_contrast = c; emit colorChanged(); } }
@@ -1425,6 +1447,7 @@ void PanoController::saveCurrentClipEdit() {
     e.horizonLock = m_horizonLock;
     e.achromatization = m_achromatization;
     e.gopSkip = m_gopSkip;
+    e.colorOutput = m_colorOutput;
     e.dlogLut = m_dlogLut;
     e.exposure = m_exposure;
     e.contrast = m_contrast;
@@ -1471,6 +1494,7 @@ void PanoController::loadClipEdit(int index) {
     m_horizonLock = e.horizonLock;
     m_achromatization = e.achromatization;
     m_gopSkip = e.gopSkip;
+    m_colorOutput = e.colorOutput;
     m_dlogLut = e.dlogLut;
     m_exposure = e.exposure;
     m_contrast = e.contrast;
@@ -1692,6 +1716,8 @@ int PanoController::importFileUrls(const QList<QUrl> &fileUrls) {
         entry.canonicalPath = canonicalPath;
         const QString extUpper = fi.suffix().toUpper();
         entry.formatBadge = extUpper.isEmpty() ? QStringLiteral("OSV") : extUpper;
+        entry.avata = meta.avata != 0;
+        entry.softwareSdr = meta.software_sdr != 0;
         entry.productName = QString::fromUtf8(meta.product_name);
         entry.dimensions = QString::fromUtf8(meta.dimensions);
         entry.colorSpace = QString::fromUtf8(meta.color_space);
@@ -2674,6 +2700,8 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
     }
     job.gopSkip = m_gopSkip;
     job.dlogLut = m_dlogLut;
+    job.colorOutput = m_colorOutput;
+    job.grade = {float(m_exposure), float(m_contrast), float(m_saturation), float(m_temperature)};
     job.denoise = exportDenoise();
     job.encoderPolicy = policyToCliString(m_encoderPolicy);
 
@@ -2801,7 +2829,7 @@ void PanoController::launchJob(int queueIndex) {
     req.encoder_policy = polUtf8.constData();
     req.dlog_lut = job.dlogLut ? 1 : 0;
     req.denoise = static_cast<uint8_t>(job.denoise);
-    pano_wb_start_export_with_mode(m_engine, &req, job.stitchMode);
+    pano_wb_start_color_export(m_engine, &req, job.stitchMode, job.grade, job.colorOutput);
 }
 
 void PanoController::cancelExport() {

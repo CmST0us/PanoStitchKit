@@ -54,6 +54,8 @@ pub struct SingleVideoStreamInfo {
     pub stream_index: i32,
     /// 视频编码器名（如 `"hevc"`、`"h264"`）。
     pub codec_name: String,
+    /// Container sample entry, e.g. hvc1 or hev1.
+    pub codec_tag_fourcc: String,
     /// 视频宽（像素）。
     pub width: u32,
     /// 视频高（像素）。
@@ -351,6 +353,7 @@ impl SingleVideoStreamReader {
                 duration_microseconds,
                 stream_index: video_st.index,
                 codec_name,
+                codec_tag_fourcc: fourcc_string(video_par.codec_tag),
                 width,
                 height,
                 bit_depth,
@@ -611,6 +614,7 @@ fn extract_color_spec(par: &ff::AVCodecParameters) -> (ColorSpec, PixelRange) {
         m if m == ff::AVCOL_SPC_BT2020_NCL || m == ff::AVCOL_SPC_BT2020_CL => {
             ColorMatrix::Bt2020Ncl
         }
+        m if m == ff::AVCOL_SPC_BT470BG || m == ff::AVCOL_SPC_SMPTE170M => ColorMatrix::Bt601,
         _ => ColorMatrix::Bt709,
     };
     let is_full = par.color_range == ff::AVCOL_RANGE_JPEG
@@ -995,19 +999,7 @@ pub fn p010_to_rgba8_scaled(
     }
     let csh = sh / 2;
     let csw = sw / 2;
-    let full_range = color.range == ColorRange::Full;
-    let bt2020 = color.matrix == ColorMatrix::Bt2020Ncl;
-
-    let (kr, kb) = if bt2020 {
-        (0.2627_f32, 0.0593_f32)
-    } else {
-        (0.2126_f32, 0.0722_f32)
-    };
-    let kg = 1.0 - kr - kb;
-    let cb_to_b = 2.0 * (1.0 - kb);
-    let cr_to_r = 2.0 * (1.0 - kr);
-    let cb_to_g = -2.0 * kb * (1.0 - kb) / kg;
-    let cr_to_g = -2.0 * kr * (1.0 - kr) / kg;
+    let decode = pano_contracts::ycbcr_parameters(color, 10);
 
     for dy in 0..dh {
         let fy = ((dy as f32 + 0.5) * (sh as f32) / (dh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
@@ -1055,23 +1047,7 @@ pub fn p010_to_rgba8_scaled(
             let cr_10 =
                 (cr00 + (cr10 - cr00) * ctx) * (1.0 - cty) + (cr01 + (cr11 - cr01) * ctx) * cty;
 
-            let (y_norm, cb_norm, cr_norm) = if full_range {
-                (
-                    y_10 / 1023.0,
-                    (cb_10 - 512.0) / 1023.0,
-                    (cr_10 - 512.0) / 1023.0,
-                )
-            } else {
-                (
-                    (y_10 - 64.0) / 876.0,
-                    (cb_10 - 512.0) / 896.0,
-                    (cr_10 - 512.0) / 896.0,
-                )
-            };
-
-            let r = (y_norm + cr_to_r * cr_norm).clamp(0.0, 1.0);
-            let g = (y_norm + cb_to_g * cb_norm + cr_to_g * cr_norm).clamp(0.0, 1.0);
-            let b = (y_norm + cb_to_b * cb_norm).clamp(0.0, 1.0);
+            let [r, g, b] = decode.decode_rgb(y_10, cb_10, cr_10);
 
             let out_px = &mut dst_row[dx * 4..dx * 4 + 4];
             out_px[0] = (r * 255.0 + 0.5) as u8;

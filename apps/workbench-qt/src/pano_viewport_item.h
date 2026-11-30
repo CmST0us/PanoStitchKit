@@ -90,6 +90,7 @@ private:
 
     PanoController *m_controller = nullptr;
     QMetaObject::Connection m_trackConn;
+    QMetaObject::Connection m_colorConn;
     QMetaObject::Connection m_subjectConn;
     QMetaObject::Connection m_kfConn;
     QMetaObject::Connection m_playConn;

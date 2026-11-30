@@ -11,6 +11,7 @@ pub mod clip_transport;
 pub mod color_lut;
 pub mod denoise;
 pub mod dis_flow;
+pub mod hdr;
 pub mod high_precision;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod high_precision_gpu;

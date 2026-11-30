@@ -156,7 +156,7 @@ unsafe fn is_sync_sample(sample_buffer: sys::CMSampleBufferRef) -> bool {
     unsafe { sys::CFBooleanGetValue(not_sync.cast()) == 0 }
 }
 
-/// 从 format description 取完整 hvcC。
+/// Read an encoder-provided HEVC sample-description atom.
 ///
 /// **不从 VPS/SPS/PPS 重新组装**：那要猜 profile compatibility、constraint、level 与
 /// temporal-layer 字段，猜错了要到播放端才发现。
@@ -164,7 +164,10 @@ unsafe fn is_sync_sample(sample_buffer: sys::CMSampleBufferRef) -> bool {
 /// # Safety
 ///
 /// `format` 为空，或是在本调用期间有效的 `CMFormatDescription`。
-unsafe fn extract_hvcc(format: sys::CMFormatDescriptionRef) -> Result<Vec<u8>> {
+unsafe fn description_atom(
+    format: sys::CMFormatDescriptionRef,
+    name: &std::ffi::CStr,
+) -> Result<Option<Vec<u8>>> {
     if format.is_null() {
         return Err(platform_error(
             ErrorCode::InvalidArgument,
@@ -188,23 +191,26 @@ unsafe fn extract_hvcc(format: sys::CMFormatDescriptionRef) -> Result<Vec<u8>> {
     let raw_key = unsafe {
         sys::CFStringCreateWithCString(
             allocator,
-            c"hvcC".as_ptr(),
+            name.as_ptr(),
             sys::kCFStringEncodingUTF8 as sys::CFStringEncoding,
         )
     };
     // SAFETY: Create 规则。
-    let Some(hvcc_key) = (unsafe { CfRef::from_create(raw_key) }) else {
-        return Err(platform_error(ErrorCode::IoError, "无法创建 hvcC 键"));
+    let Some(atom_key) = (unsafe { CfRef::from_create(raw_key) }) else {
+        return Err(platform_error(ErrorCode::IoError, "无法创建 HEVC atom 键"));
     };
     // SAFETY: `extension` 已确认是字典；键有效；返回值不归调用方所有。
-    let value = unsafe { sys::CFDictionaryGetValue(extension.cast(), hvcc_key.get().cast()) };
+    let value = unsafe { sys::CFDictionaryGetValue(extension.cast(), atom_key.get().cast()) };
     // SAFETY: 纯查询。
     let data_type = unsafe { sys::CFDataGetTypeID() };
     // SAFETY: 非空时 `value` 是有效的 CF 对象。
-    if value.is_null() || unsafe { sys::CFGetTypeID(value) } != data_type {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if unsafe { sys::CFGetTypeID(value) } != data_type {
         return Err(platform_error(
             ErrorCode::InvalidFormat,
-            "HEVC format description 缺少 hvcC atom",
+            "HEVC sample-description atom 类型错误",
         ));
     }
     let data: sys::CFDataRef = value.cast();
@@ -213,7 +219,7 @@ unsafe fn extract_hvcc(format: sys::CMFormatDescriptionRef) -> Result<Vec<u8>> {
     if size <= 0 || size > MAXIMUM_HVCC_BYTES {
         return Err(platform_error(
             ErrorCode::InvalidFormat,
-            "hvcC atom 的长度不合理",
+            "HEVC sample-description atom 长度不合理",
         ));
     }
     let mut bytes = vec![0_u8; size as usize];
@@ -223,7 +229,7 @@ unsafe fn extract_hvcc(format: sys::CMFormatDescriptionRef) -> Result<Vec<u8>> {
     };
     // SAFETY: 目标恰有 `size` 字节，范围不超出 `data`。
     unsafe { sys::CFDataGetBytes(data, range, bytes.as_mut_ptr()) };
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// 回调与同步调用之间共享的状态。
@@ -335,13 +341,18 @@ impl EncoderShared {
             // SAFETY: 样本有效；返回值不归调用方所有，生存期跟随样本。
             let format = unsafe { sys::CMSampleBufferGetFormatDescription(sample_buffer) };
             // SAFETY: `format` 为空或有效。
-            let configuration = unsafe { extract_hvcc(format) }.and_then(|hvcc| {
+            let configuration = unsafe { description_atom(format, c"hvcC") }.and_then(|atom| {
+                let hvcc =
+                    atom.ok_or_else(|| platform_error(ErrorCode::InvalidFormat, "HEVC 缺少 hvcC"))?;
+                // SAFETY: format is retained by the current sample until the callback returns.
+                let dolby = unsafe { description_atom(format, c"dvvC") }?;
                 let record = parse_configuration_record(&hvcc)?;
                 let sets = extract_parameter_sets(&record)?;
-                Ok((hvcc, sets))
+                Ok((hvcc, sets, dolby))
             });
             match configuration {
-                Ok((hvcc, sets)) => {
+                Ok((hvcc, sets, dolby)) => {
+                    sample.dolby_vision_configuration = dolby;
                     sample.parameter_sets = Some(sets);
                     sample.decoder_configuration_record = Some(hvcc);
                 }

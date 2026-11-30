@@ -41,6 +41,7 @@ pub mod compensation_tables;
 pub mod compensation_validation;
 pub mod coreml_inference;
 pub mod direct_reframe;
+pub mod display_preview;
 pub mod dynamic_seam;
 pub mod edge_compensation;
 pub mod eis;
@@ -60,6 +61,11 @@ pub mod gles_compute;
 #[cfg(feature = "gles")]
 pub mod gles_inference;
 pub mod global_rotation;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod hdr;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "hdr_unavailable.rs"]
+pub mod hdr;
 pub mod heading_math;
 pub mod host_compute;
 pub mod host_inference;
@@ -98,6 +104,8 @@ pub mod seam;
 pub mod slice_sampling;
 pub mod stitch;
 pub mod studio_dispatch;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod studio_model;
 pub mod studio_stitch;
 pub mod view_hold;
 pub mod view_hold_builder;

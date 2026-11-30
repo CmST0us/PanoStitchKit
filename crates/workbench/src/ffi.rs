@@ -10,6 +10,47 @@ use std::path::Path;
 use crate::engine::{HISTOGRAM_BINS, IMU_CURVE_SAMPLES, StitchOptions, WorkbenchEngine};
 use crate::export_task::{ExportTaskConfig, resolve_resource_directory};
 use crate::imu_track::ImuSmoothConfig;
+use pano_camera_dji::{ColorGrade, ColorPipeline, DisplayTarget, HdrStyle};
+use pano_recipe_studio::display_preview::{HdrPreview, monitor_table};
+
+fn color_output(mode: u32) -> Option<(Option<DisplayTarget>, bool, HdrStyle)> {
+    let (base, style) = match mode {
+        0..=6 => (mode, HdrStyle::Bright),
+        7..=10 => (mode - 4, HdrStyle::Accurate),
+        11..=14 => (mode - 8, HdrStyle::Professional),
+        _ => return None,
+    };
+    let view = match base {
+        0 | 2 => None,
+        1 => Some(DisplayTarget::Rec709),
+        3 => Some(DisplayTarget::Hlg),
+        4 => Some(DisplayTarget::Pq1000),
+        5 => Some(DisplayTarget::Pq2000),
+        6 => Some(DisplayTarget::Pq4000),
+        _ => return None,
+    };
+    Some((view, base == 2, style))
+}
+
+fn preview_input(recovery: u32, avata: bool, grade: ColorGrade) -> Option<ColorPipeline> {
+    let (spec, input) = match recovery {
+        0 => ("none", DisplayTarget::Rec709),
+        1 => ("dlog-m", DisplayTarget::Rec709),
+        2 | 5 => ("none", DisplayTarget::Hlg),
+        3 | 6 => ("none", DisplayTarget::Pq1000),
+        4 => ("dlog", DisplayTarget::Rec709),
+        _ => return None,
+    };
+    ColorPipeline::resolve_for_clip(
+        spec,
+        None,
+        avata,
+        input.color(),
+        grade,
+        matches!(recovery, 5 | 6),
+    )
+    .ok()
+}
 
 /// 唤醒回调类型。
 pub type PanoNotifyFn = Option<extern "C" fn(*mut c_void)>;
@@ -46,6 +87,8 @@ pub struct PanoMetadataC {
     pub imu_samples: u32,
     pub has_calibration: u8,
     pub has_imu_track: u8,
+    pub avata: u8,
+    pub software_sdr: u8,
     pub default_yaw_deg: f32,
     pub default_pitch_deg: f32,
     pub imu_curve: [f32; IMU_CURVE_SAMPLES],
@@ -205,6 +248,8 @@ pub unsafe extern "C" fn pano_wb_probe_clip(
                 out.fps = probe.fps;
                 out.duration_secs = probe.duration_secs;
                 out.imu_samples = probe.imu_samples;
+                out.avata = u8::from(probe.avata);
+                out.software_sdr = u8::from(probe.software_sdr);
                 out.has_calibration = u8::from(probe.has_calibration);
                 out.has_imu_track = u8::from(probe.has_imu_track);
                 out.default_yaw_deg = probe.default_yaw_deg;
@@ -277,6 +322,8 @@ pub unsafe extern "C" fn pano_wb_activate_source(
                 out.fps = probe.fps;
                 out.duration_secs = probe.duration_secs;
                 out.imu_samples = probe.imu_samples;
+                out.avata = u8::from(probe.avata);
+                out.software_sdr = u8::from(probe.software_sdr);
                 out.has_calibration = u8::from(probe.has_calibration);
                 out.has_imu_track = u8::from(probe.has_imu_track);
                 out.default_yaw_deg = probe.default_yaw_deg;
@@ -622,6 +669,28 @@ pub unsafe extern "C" fn pano_wb_start_export(
 pub unsafe extern "C" fn pano_wb_start_export_with_mode(
     wb: *mut WorkbenchEngine, req: *const PanoExportRequestC, mode: i32,
 ) -> i32 {
+    // SAFETY: Same lifetime and validity requirements as this entry point.
+    unsafe { pano_wb_start_color_export(wb, req, mode, pano_camera_dji::ColorGrade::default(), 0) }
+}
+
+/// Start a graded export, preserving the ABI of older request structures.
+///
+/// # Safety
+/// The request and embedded strings are valid for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_start_color_export(
+    wb: *mut WorkbenchEngine,
+    req: *const PanoExportRequestC,
+    mode: i32,
+    grade: pano_camera_dji::ColorGrade,
+    output_mode: u32,
+) -> i32 {
+    let Some((output_display, hdr_enhance, hdr_style)) = color_output(output_mode) else {
+        return -1;
+    };
+    if grade.validate().is_err() {
+        return -1;
+    }
     if wb.is_null() || req.is_null() || !(0..=3).contains(&mode) {
         return -1;
     }
@@ -666,6 +735,10 @@ pub unsafe extern "C" fn pano_wb_start_export_with_mode(
         no_gop_skip: r.no_gop_skip != 0,
         encoder_policy,
         lens_mode: "auto".to_string(),
+        grade,
+        output_display,
+        hdr_enhance,
+        hdr_style,
         color_lut: if r.dlog_lut != 0 {
             "dlog-m".to_string()
         } else {
@@ -674,6 +747,115 @@ pub unsafe extern "C" fn pano_wb_start_export_with_mode(
         denoise: r.denoise,
     });
     0
+}
+
+/// Fill 33 horizontal blue slices. Return 0 for no table, 1 for trilinear, 2 for tetrahedral.
+///
+/// # Safety
+/// `dst` has room for `count` floats. Each texel is RGBA32F.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_color_table(
+    recovery: u32,
+    avata: bool,
+    grade: pano_camera_dji::ColorGrade,
+    output_mode: u32,
+    dst: *mut f32,
+    count: usize,
+) -> u32 {
+    const N: usize = 33;
+    if dst.is_null() || count < N * N * N * 4 {
+        return 0;
+    }
+    let Some((target, false, style)) = color_output(output_mode) else {
+        return 0;
+    };
+    let Some(mut color) = preview_input(recovery, avata, grade) else {
+        return 0;
+    };
+    if let Some(target) = target {
+        let Ok(converted) = color.to_display_with_style(target, style) else {
+            return 0;
+        };
+        color = converted;
+    }
+    let Ok(Some(lut)) = monitor_table(color, target) else {
+        return 0;
+    };
+    // SAFETY: Caller supplies space for all entries and the length was checked above.
+    let pixels = unsafe { core::slice::from_raw_parts_mut(dst, N * N * N * 4) };
+    for b in 0..N {
+        for g in 0..N {
+            for r in 0..N {
+                let i = 4 * ((g * N + b) * N + r);
+                let [red, green, blue] = lut.table[(b * N + g) * N + r];
+                pixels[i..i + 4].copy_from_slice(&[red, green, blue, 1.]);
+            }
+        }
+    }
+    if lut.tetrahedral { 2 } else { 1 }
+}
+
+/// Open a clip-local neural HDR monitor for the Qt render thread.
+///
+/// # Safety
+/// `root` points to a NUL-terminated path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_hdr_monitor_new(
+    root: *const c_char,
+    recovery: u32,
+    avata: bool,
+    grade: ColorGrade,
+    output_mode: u32,
+) -> *mut HdrPreview {
+    let Some((target, _, _)) = color_output(output_mode) else {
+        return std::ptr::null_mut();
+    };
+    let Some(color) = preview_input(recovery, avata, grade) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the Qt renderer keeps its UTF-8 path alive throughout the call.
+    let root = unsafe { read_c_str(root) };
+    HdrPreview::for_display(Path::new(&root), color, target)
+        .map_or(std::ptr::null_mut(), |monitor| {
+            Box::into_raw(Box::new(monitor))
+        })
+}
+
+/// Render the SDR soft proof of a neural HDR frame.
+///
+/// # Safety
+/// The handle is exclusively owned by the caller and `rgba` contains `count` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_hdr_monitor_render(
+    handle: *mut HdrPreview,
+    w: u32,
+    h: u32,
+    frame: u64,
+    rgba: *mut u8,
+    count: usize,
+) -> bool {
+    if handle.is_null() || rgba.is_null() || count > isize::MAX as usize {
+        return false;
+    }
+    // SAFETY: the renderer owns this session exclusively.
+    let monitor = unsafe { &mut *handle };
+    // SAFETY: the renderer supplies a live mutable frame of the indicated length.
+    let pixels = unsafe { core::slice::from_raw_parts_mut(rgba, count) };
+    monitor
+        .render(w as usize, h as usize, frame, pixels)
+        .is_ok()
+}
+
+/// Release a Qt HDR session on its owning render thread.
+///
+/// # Safety
+/// The handle was returned by `pano_wb_hdr_monitor_new` and has not been released.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_hdr_monitor_free(handle: *mut HdrPreview) {
+    if !handle.is_null() {
+        // SAFETY: ownership is returned exactly once by the renderer.
+        drop(unsafe { Box::from_raw(handle) });
+    }
 }
 
 /// 将任意章节分段（`_001.OSV`/`_002.OSV`）或伴生代理（`.LRF`）路径归一化为逻辑主素材路径。

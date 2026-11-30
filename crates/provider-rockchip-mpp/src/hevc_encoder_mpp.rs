@@ -133,24 +133,16 @@ impl Encoder {
         set(c"prep:hor_stride", row_stride as i32)?;
         set(c"prep:ver_stride", storage_height as i32)?;
         set(c"prep:format", format as i32)?;
-        // limited range BT.709——**显式写出来**。让它保持默认会让下游的转换各自猜，而
-        // 猜错不报错。
-        set(
-            c"prep:range",
-            mpp::MppFrameColorRange::MPP_FRAME_RANGE_MPEG as i32,
-        )?;
-        set(
-            c"prep:colorprim",
-            mpp::MppFrameColorPrimaries::MPP_FRAME_PRI_BT709 as i32,
-        )?;
-        set(
-            c"prep:colortrc",
-            mpp::MppFrameColorTransferCharacteristic::MPP_FRAME_TRC_BT709 as i32,
-        )?;
-        set(
-            c"prep:colorspace",
-            mpp::MppFrameColorSpace::MPP_FRAME_SPC_BT709 as i32,
-        )?;
+        let (primaries, transfer, matrix) = config.color.h273();
+        let range = if config.color.range == pano_contracts::ColorRange::Full {
+            mpp::MppFrameColorRange::MPP_FRAME_RANGE_JPEG
+        } else {
+            mpp::MppFrameColorRange::MPP_FRAME_RANGE_MPEG
+        };
+        set(c"prep:range", range as i32)?;
+        set(c"prep:colorprim", primaries.into())?;
+        set(c"prep:colortrc", transfer.into())?;
+        set(c"prep:colorspace", matrix.into())?;
         // 固定 QP：导出要的是可复现的输出，而 ABR 的码率决策依赖运行时间。
         set(
             c"rc:mode",

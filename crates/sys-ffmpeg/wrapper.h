@@ -6,6 +6,14 @@
 #include <libavcodec/version_major.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/ambient_viewing_environment.h>
+#include <libavutil/dovi_meta.h>
+#include <libavutil/mastering_display_metadata.h>
+#if LIBAVCODEC_VERSION_MAJOR >= 61
+static const int PANO_AMBIENT_SIDE_DATA = AV_PKT_DATA_AMBIENT_VIEWING_ENVIRONMENT;
+#else
+static const int PANO_AMBIENT_SIDE_DATA = -1;
+#endif
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/mem.h>

@@ -366,12 +366,13 @@ impl StudioGlesCompute {
                 luma: plane(0, d.height as usize)?,
                 chroma: plane(1, d.height as usize / 2)?,
             };
-            pano_provider_gles::kernels::p010_convert::upload_p010_into(
+            pano_provider_gles::kernels::p010_convert::upload_p010_into_with_parameters(
                 &mut context,
                 &mut state.cache,
                 "studio.decode",
                 &input,
                 self.output_texture(output)?,
+                &pano_contracts::ycbcr_parameters(d.color, d.bits_per_sample),
             )?;
         }
         let fence = self.completion(&context)?;
@@ -574,11 +575,13 @@ impl StudioGlesCompute {
         };
         let first = source.image_for(images[0].lease().descriptor())?;
         let second = source.image_for(images[1].lease().descriptor())?;
-        let options = ImportOptions {
+        let mut options = ImportOptions {
+            color: images[0].descriptor().color,
             retain_allocation: true,
             ..ImportOptions::default()
         };
         let first_texture = state.imports.import(slots[0], &first, &options)?.texture;
+        options.color = images[1].descriptor().color;
         let second_texture = state.imports.import(slots[1], &second, &options)?.texture;
         Ok(([first, second], [first_texture, second_texture]))
     }

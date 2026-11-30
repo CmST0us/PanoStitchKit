@@ -14,11 +14,10 @@ use pano_container_mp4::{
 };
 use pano_container_osv::{SingleStreamEvent, SingleVideoStreamReader, p010_to_rgba8_scaled};
 use pano_contracts::{
-    Access, ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, EncodedSample, GlobalRotation3,
-    ImageDescriptor, ImageSurface, P010Buffer, ReceiveOutcome, ReframeCamera, ReframeTrack,
-    ResourceAccess, ResourceAllocator, SubmitOutcome, TimedPicture, TransferFunction,
-    VideoEncoderFactory, VideoEncoderRequest, VideoEncoding, capabilities, domains,
-    immediate_completion,
+    Access, ColorRange, ColorSpec, EncodedSample, GlobalRotation3, ImageDescriptor, ImageSurface,
+    P010Buffer, ReceiveOutcome, ReframeCamera, ReframeTrack, ResourceAccess, ResourceAllocator,
+    SubmitOutcome, TimedPicture, VideoEncoderFactory, VideoEncoderRequest, VideoEncoding,
+    capabilities, domains, immediate_completion,
 };
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_host::{
@@ -29,10 +28,9 @@ use pano_provider_host::{
 use crate::{Options, parse_reframe_keyframes, semi_planar};
 
 pub(crate) fn run_single_stream_export(
-    options: &Options,
+    options: &mut Options,
     machine: &mut Machine,
     metadata: Option<&VideoMetadata>,
-    color_lut: Option<&CubeLut3D>,
 ) -> Result<()> {
     macro_rules! report {
         ($($arg:tt)*) => { if options.viewport { eprintln!($($arg)*); } else { println!($($arg)*); } }
@@ -40,6 +38,9 @@ pub(crate) fn run_single_stream_export(
 
     let mut reader = SingleVideoStreamReader::open(&options.input)?;
     let info = reader.info().clone();
+    let color = crate::resolve_color(options, metadata, info.color, &info.codec_tag_fourcc)?;
+    let out_color = crate::encoded_color(options, color.output)?;
+    let color_lut = color.lut.as_ref();
     let is_standalone_lrf = std::path::Path::new(&options.input)
         .extension()
         .and_then(|e| e.to_str())
@@ -126,6 +127,7 @@ pub(crate) fn run_single_stream_export(
     };
 
     if options.viewport {
+        let mut preview = crate::preview_color(options, color_lut, color.output)?;
         reader.retain_video_only();
         let mut stdout = io::stdout().lock();
         let mut rgba = Vec::with_capacity(out_w * out_h * 4);
@@ -141,9 +143,7 @@ pub(crate) fn run_single_stream_export(
                 out_h as u32,
                 &mut rgba,
             );
-            if let Some(lut) = color_lut {
-                lut.apply_rgba8_in_place(&mut rgba);
-            }
+            preview.render(out_w, out_h, count as u64, &mut rgba)?;
             stdout.write_all(&rgba).map_err(|e| {
                 Error::new(
                     domain::RUNTIME,
@@ -155,15 +155,6 @@ pub(crate) fn run_single_stream_export(
         }
         return Ok(());
     }
-
-    // HevcMuxer 要求标准 BT.709 Limited 封装规范；若叠加了 Rec.709 LUT 或输入为 Full/BT.2020，
-    // 统一在重采样打包阶段准确转换至 BT.709 Limited 输出。
-    let out_color = ColorSpec {
-        primaries: ColorPrimaries::Bt709,
-        transfer: TransferFunction::Bt709,
-        matrix: ColorMatrix::Bt709,
-        range: ColorRange::Limited,
-    };
 
     let fps_reduced = if info.average_frame_rate.valid() {
         info.average_frame_rate.reduced()
@@ -203,11 +194,15 @@ pub(crate) fn run_single_stream_export(
             None
         };
 
-    let prefer_10bit = options.force_10bit || (!options.force_nv12 && info.bit_depth >= 10);
+    let prefer_10bit = crate::is_hdr(out_color)
+        || options.force_10bit
+        || (!options.force_nv12 && info.bit_depth >= 10);
     let (mut encoder, out_desc, ten_bit) = if prefer_10bit {
         if let Some(enc) = open_encoder(machine, p010_desc) {
             (enc, p010_desc, true)
-        } else if let Some(enc) = open_encoder(machine, nv12_desc) {
+        } else if !crate::is_hdr(out_color)
+            && let Some(enc) = open_encoder(machine, nv12_desc)
+        {
             (enc, nv12_desc, false)
         } else {
             return Err(Error::new(
@@ -239,13 +234,18 @@ pub(crate) fn run_single_stream_export(
     }
 
     let muxer_config = MuxerConfig {
+        studio_hdr_metadata: options.hdr_enhance || options.output_display.is_some(),
         output_path: options.output.clone(),
         overwrite_existing: options.overwrite,
         width: out_w as u32,
         height: out_h as u32,
         time_base: info.time_base.reduced(),
         frame_rate: fps_reduced,
-        pixel_range: PixelRange::VideoRange,
+        pixel_range: if out_color.range == ColorRange::Full {
+            PixelRange::FullRange
+        } else {
+            PixelRange::VideoRange
+        },
         color: out_color,
         stream_format: if ten_bit {
             StreamFormat::Main10Yuv420
@@ -266,6 +266,14 @@ pub(crate) fn run_single_stream_export(
             })
     };
 
+    let mut hdr = if options.hdr_enhance {
+        let mut mapper =
+            pano_recipe_studio::hdr::HdrMapper::open(std::path::Path::new(&options.resource_root))?;
+        mapper.set_output_view(options.output_display)?;
+        Some(mapper)
+    } else {
+        None
+    };
     let mut host_denoiser = if options.denoise != DenoiseLevel::Off && !options.viewport {
         let fps_f32 = (fps_num as f32) / (fps_den.max(1) as f32);
         let schema = metadata.map_or("oq101", |m| m.product_schema.as_str());
@@ -329,6 +337,7 @@ pub(crate) fn run_single_stream_export(
                         keyframe: encoded.keyframe,
                         parameter_sets: None,
                         decoder_configuration_record: encoded.decoder_configuration.take(),
+                        dolby_vision_configuration: encoded.dolby_vision_configuration.take(),
                     };
                     muxer.write_sample(&sample)?;
                     *samples_out += 1;
@@ -368,6 +377,7 @@ pub(crate) fn run_single_stream_export(
                     camera,
                     video_in as u32,
                     host_denoiser.as_mut(),
+                    hdr.as_mut(),
                     color_lut,
                 )?;
                 let mut pic = Some(TimedPicture {
@@ -443,6 +453,7 @@ fn render_erp_frame_to_semi_planar(
     reframe: Option<ReframeCamera>,
     frame_index: u32,
     denoiser: Option<&mut HostVideoDenoiser>,
+    hdr: Option<&mut pano_recipe_studio::hdr::HdrMapper>,
     lut: Option<&CubeLut3D>,
 ) -> Result<ImageSurface> {
     let out_w = out_desc.width as usize;
@@ -457,6 +468,7 @@ fn render_erp_frame_to_semi_planar(
     let aspect = (out_w as f32) / (out_h.max(1) as f32);
 
     // 1. 行并行球面重投影/双线性采样。
+    let decode = pano_contracts::ycbcr_parameters(src_color, 10);
     let rgb_ptr = rgb_planar.as_mut_ptr() as usize;
     parallel_for_rows(out_h, |row_begin, row_end| {
         for dy in row_begin..row_end {
@@ -486,7 +498,7 @@ fn render_erp_frame_to_semi_planar(
                 } else {
                     ((dx as f32 + 0.5) / (out_w as f32), vv_direct)
                 };
-                *dst_px = sample_erp_p010_rgb(src_p010, src_color, u_erp, v_erp);
+                *dst_px = sample_erp_p010_rgb(src_p010, &decode, u_erp, v_erp);
             }
         }
     });
@@ -509,13 +521,17 @@ fn render_erp_frame_to_semi_planar(
                     )
                 };
                 for px in dst_row {
-                    *px = l.sample_trilinear(*px);
+                    *px = l.sample(*px);
                 }
             }
         });
     }
 
-    // 2. 打包进主机域 P010 / NV12 双平面租约（BT.709 Limited）。
+    if let Some(hdr) = hdr {
+        hdr.render_rgb(out_w, out_h, &mut rgb_planar)?;
+    }
+
+    // 2. 打包进主机域 P010 / NV12 双平面租约，使用目标矩阵与范围。
     let lease = allocator.allocate_image(out_desc, Access::HOST_MAPPABLE)?;
     {
         let view = access.map_output(&lease, out_desc)?;
@@ -542,69 +558,40 @@ fn render_erp_frame_to_semi_planar(
         // SAFETY: 同上。
         let uv_bytes = unsafe { core::slice::from_raw_parts_mut(uv_plane.data, uv_extent) };
 
-        for row in 0..out_h {
-            let src_row = &rgb_planar[row * out_w..(row + 1) * out_w];
+        let p = pano_contracts::ycbcr_parameters(out_desc.color, out_desc.bits_per_sample);
+        let quantize = |rgb: [f32; 3], weights: [f32; 4], chroma: bool| {
+            let k = usize::from(chroma) * 2;
+            let value = rgb[0] * weights[0] + rgb[1] * weights[1] + rgb[2] * weights[2];
+            (value * p.encode_code[k + 1] + p.encode_code[k])
+                .round()
+                .clamp(p.code_limits[k], p.code_limits[k + 1]) as u16
+        };
+        let store = |row: &mut [u8], x: usize, code: u16| {
             if ten_bit {
-                let dst_y = &mut y_bytes[row * y_stride..row * y_stride + out_w * 2];
-                for (x, &[r, g, b]) in src_row.iter().enumerate() {
-                    let y_val = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-                    let code10 = (64.0 + y_val * 876.0 + 0.5).clamp(64.0, 940.0) as u16;
-                    let bytes = (code10 << 6).to_le_bytes();
-                    dst_y[x * 2] = bytes[0];
-                    dst_y[x * 2 + 1] = bytes[1];
-                }
+                row[2 * x..2 * x + 2].copy_from_slice(&(code << 6).to_le_bytes());
             } else {
-                let dst_y = &mut y_bytes[row * y_stride..row * y_stride + out_w];
-                for (x, &[r, g, b]) in src_row.iter().enumerate() {
-                    let y_val = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-                    dst_y[x] = (16.0 + y_val * 219.0 + 0.5).clamp(16.0, 235.0) as u8;
-                }
+                row[x] = code as u8;
+            }
+        };
+        for (row, source) in rgb_planar.chunks_exact(out_w).enumerate() {
+            let dst = &mut y_bytes[row * y_stride..row * y_stride + min_row];
+            for (x, &rgb) in source.iter().enumerate() {
+                store(dst, x, quantize(rgb, p.rgb_to_y, false));
             }
         }
-
-        let ch = out_h / 2;
-        let cw = out_w / 2;
-        for crow in 0..ch {
-            let r0 = &rgb_planar[(crow * 2) * out_w..(crow * 2 + 1) * out_w];
-            let r1 = &rgb_planar[(crow * 2 + 1) * out_w..(crow * 2 + 2) * out_w];
-            if ten_bit {
-                let dst_uv = &mut uv_bytes[crow * uv_stride..crow * uv_stride + out_w * 2];
-                for cx in 0..cw {
-                    let p00 = r0[cx * 2];
-                    let p10 = r0[cx * 2 + 1];
-                    let p01 = r1[cx * 2];
-                    let p11 = r1[cx * 2 + 1];
-                    let r = 0.25 * (p00[0] + p10[0] + p01[0] + p11[0]);
-                    let g = 0.25 * (p00[1] + p10[1] + p01[1] + p11[1]);
-                    let b = 0.25 * (p00[2] + p10[2] + p01[2] + p11[2]);
-                    let y_val = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    let cb = ((b - y_val) / 1.8556).clamp(-0.5, 0.5);
-                    let cr = ((r - y_val) / 1.5748).clamp(-0.5, 0.5);
-                    let cb10 = (512.0 + cb * 896.0 + 0.5).clamp(64.0, 960.0) as u16;
-                    let cr10 = (512.0 + cr * 896.0 + 0.5).clamp(64.0, 960.0) as u16;
-                    let cb_b = (cb10 << 6).to_le_bytes();
-                    let cr_b = (cr10 << 6).to_le_bytes();
-                    dst_uv[cx * 4] = cb_b[0];
-                    dst_uv[cx * 4 + 1] = cb_b[1];
-                    dst_uv[cx * 4 + 2] = cr_b[0];
-                    dst_uv[cx * 4 + 3] = cr_b[1];
-                }
-            } else {
-                let dst_uv = &mut uv_bytes[crow * uv_stride..crow * uv_stride + out_w];
-                for cx in 0..cw {
-                    let p00 = r0[cx * 2];
-                    let p10 = r0[cx * 2 + 1];
-                    let p01 = r1[cx * 2];
-                    let p11 = r1[cx * 2 + 1];
-                    let r = 0.25 * (p00[0] + p10[0] + p01[0] + p11[0]);
-                    let g = 0.25 * (p00[1] + p10[1] + p01[1] + p11[1]);
-                    let b = 0.25 * (p00[2] + p10[2] + p01[2] + p11[2]);
-                    let y_val = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    let cb = ((b - y_val) / 1.8556).clamp(-0.5, 0.5);
-                    let cr = ((r - y_val) / 1.5748).clamp(-0.5, 0.5);
-                    dst_uv[cx * 2] = (128.0 + cb * 224.0 + 0.5).clamp(16.0, 240.0) as u8;
-                    dst_uv[cx * 2 + 1] = (128.0 + cr * 224.0 + 0.5).clamp(16.0, 240.0) as u8;
-                }
+        for row in 0..out_h / 2 {
+            let dst = &mut uv_bytes[row * uv_stride..row * uv_stride + min_row];
+            for x in (0..out_w).step_by(2) {
+                let i = 2 * row * out_w + x;
+                let rgb = [0, 1, 2].map(|c| {
+                    (rgb_planar[i][c]
+                        + rgb_planar[i + 1][c]
+                        + rgb_planar[i + out_w][c]
+                        + rgb_planar[i + out_w + 1][c])
+                        * 0.25
+                });
+                store(dst, x, quantize(rgb, p.rgb_to_cb, true));
+                store(dst, x + 1, quantize(rgb, p.rgb_to_cr, true));
             }
         }
     }
@@ -613,7 +600,12 @@ fn render_erp_frame_to_semi_planar(
 }
 
 #[inline]
-fn sample_erp_p010_rgb(p010: &P010Buffer, color: ColorSpec, u: f32, v: f32) -> [f32; 3] {
+fn sample_erp_p010_rgb(
+    p010: &P010Buffer,
+    decode: &pano_contracts::Bt709LimitedParameters,
+    u: f32,
+    v: f32,
+) -> [f32; 3] {
     let sw = p010.width as usize;
     let sh = p010.height as usize;
     if sw < 2 || sh < 2 {
@@ -663,31 +655,5 @@ fn sample_erp_p010_rgb(p010: &P010Buffer, color: ColorSpec, u: f32, v: f32) -> [
     let cr11 = f32::from(p010.chroma[cy1 * sw + cx1 * 2 + 1] >> 6);
     let cr_10 = (cr00 + (cr10 - cr00) * ctx) * (1.0 - cty) + (cr01 + (cr11 - cr01) * ctx) * cty;
 
-    let (y_norm, cb_norm, cr_norm) = if color.range == ColorRange::Full {
-        (
-            y_10 / 1023.0,
-            (cb_10 - 512.0) / 1023.0,
-            (cr_10 - 512.0) / 1023.0,
-        )
-    } else {
-        (
-            (y_10 - 64.0) / 876.0,
-            (cb_10 - 512.0) / 896.0,
-            (cr_10 - 512.0) / 896.0,
-        )
-    };
-
-    let (kr, kb) = if color.matrix == ColorMatrix::Bt2020Ncl {
-        (0.2627_f32, 0.0593_f32)
-    } else {
-        (0.2126_f32, 0.0722_f32)
-    };
-    let kg = 1.0 - kr - kb;
-    let r = (y_norm + 2.0 * (1.0 - kr) * cr_norm).clamp(0.0, 1.0);
-    let g = (y_norm
-        - (2.0 * kb * (1.0 - kb) / kg) * cb_norm
-        - (2.0 * kr * (1.0 - kr) / kg) * cr_norm)
-        .clamp(0.0, 1.0);
-    let b = (y_norm + 2.0 * (1.0 - kb) * cb_norm).clamp(0.0, 1.0);
-    [r, g, b]
+    decode.decode_rgb(y_10, cb_10, cr_10)
 }

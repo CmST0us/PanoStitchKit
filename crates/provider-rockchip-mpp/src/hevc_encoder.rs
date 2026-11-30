@@ -82,6 +82,8 @@ impl EncoderInput {
 /// 编码器配置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HevcEncoderConfig {
+    /// YCbCr signal encoded into the HEVC VUI.
+    pub color: pano_contracts::ColorSpec,
     /// 宽。
     pub width: u32,
     /// 高。
@@ -102,6 +104,7 @@ pub struct HevcEncoderConfig {
 impl Default for HevcEncoderConfig {
     fn default() -> Self {
         Self {
+            color: Default::default(),
             width: 0,
             height: 0,
             frame_rate_numerator: 30,

@@ -114,7 +114,7 @@ impl CudaContext {
             unsafe { api.cuda.cuDriverGetVersion(&raw mut driver_version) },
             "cuDriverGetVersion",
         )?;
-        let mut name = [0_i8; 256];
+        let mut name = [0 as core::ffi::c_char; 256];
         check_cuda(
             &api.cuda,
             // SAFETY: name 是 256 字节的本地缓冲，长度参数与它一致；驱动保证 NUL 结尾。

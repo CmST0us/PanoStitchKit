@@ -84,6 +84,17 @@ pub struct VideoMetadata {
 }
 
 impl VideoMetadata {
+    /// Detect the Avata 360 family, including single-track derivatives with preserved camera names.
+    #[must_use]
+    pub fn is_avata_360(&self) -> bool {
+        self.product_schema == "wab530"
+            || self
+                .clip
+                .product_name
+                .to_ascii_lowercase()
+                .contains("avata 360")
+    }
+
     /// 机内记录的色彩模式快捷读取。
     #[must_use]
     pub fn color_mode(&self) -> Option<ColorMode> {

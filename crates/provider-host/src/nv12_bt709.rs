@@ -112,6 +112,15 @@ pub fn convert_rgba16_float_to_nv12(
     input: &ConstRgba16FloatImage<'_>,
     output: &mut Nv12Image<'_>,
 ) -> Status {
+    convert_rgba16_float_to_nv12_with_color(input, output, pano_contracts::ColorSpec::default())
+}
+
+/// Quantize to NV12 with the specified matrix and range.
+pub fn convert_rgba16_float_to_nv12_with_color(
+    input: &ConstRgba16FloatImage<'_>,
+    output: &mut Nv12Image<'_>,
+    color: pano_contracts::ColorSpec,
+) -> Status {
     input.validate()?;
     output.validate()?;
     if input.width != output.width || input.height != output.height {
@@ -131,8 +140,12 @@ pub fn convert_rgba16_float_to_nv12(
     let chroma_stride = output.chroma_row_stride;
     let luma = SharedMut::new(&mut *output.luma);
     let chroma = SharedMut::new(&mut *output.chroma);
-    let cb_scale = 1.0f32 / 1.8556;
-    let cr_scale = 1.0f32 / 1.5748;
+    let matrix = pano_contracts::ycbcr_parameters(color, 8);
+    let [y_min, y_max, c_min, c_max] = matrix.code_limits.map(|x| x as i32);
+    let [y_offset, y_scale, c_offset, c_scale] = matrix.encode_code;
+    let cb_scale = matrix.ycbcr_to_b[1].recip();
+    let cr_scale = matrix.ycbcr_to_r[2].recip();
+    let [kr, kg, kb, _] = matrix.rgb_to_y;
     // 逐 2×2 块。行并行按**块行**切，否则两条线程会写同一个色度对。
     parallel_for_rows(output.height as usize / 2, |begin, end| {
         for block in begin..end {
@@ -152,15 +165,15 @@ pub fn convert_rgba16_float_to_nv12(
                         let red = table[pixel[0] as usize];
                         let green = table[pixel[1] as usize];
                         let blue = table[pixel[2] as usize];
-                        let luma_value = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+                        let luma_value = kr * red + kg * green + kb * blue;
                         luma_rows[dy * luma_stride + x + dx] =
-                            code(16.0 + 219.0 * luma_value, 16, 235);
+                            code(y_offset + y_scale * luma_value, y_min, y_max);
                         cb += (blue - luma_value) * cb_scale;
                         cr += (red - luma_value) * cr_scale;
                     }
                 }
-                pairs[x] = code(128.0 + 56.0 * cb, 16, 240);
-                pairs[x + 1] = code(128.0 + 56.0 * cr, 16, 240);
+                pairs[x] = code(c_offset + (c_scale * 0.25) * cb, c_min, c_max);
+                pairs[x + 1] = code(c_offset + (c_scale * 0.25) * cr, c_min, c_max);
             }
         }
     });

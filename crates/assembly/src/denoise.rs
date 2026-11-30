@@ -673,7 +673,7 @@ fn build_fused_lut_state(ctx: &MetalContext, lut: &CubeLut3D) -> Result<Arc<Fuse
             (lut.size - 1) as f32,
         ],
         inv_domain_span: [1.0 / span_r, 1.0 / span_g, 1.0 / span_b, 0.0],
-        lut_info: [lut.size as u32, 0, 0, 0],
+        lut_info: [lut.size as u32, u32::from(lut.tetrahedral), 0, 0],
     };
     Ok(Arc::new(FusedLutState {
         params,

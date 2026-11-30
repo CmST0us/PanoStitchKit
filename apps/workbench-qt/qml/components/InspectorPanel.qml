@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Shapes
 import PanoWorkbench
@@ -1066,6 +1067,9 @@ Rectangle {
                 // ================= PANE 2: COLOR =================
                 Column {
                     id: colorPane
+                    readonly property int outputMode: root.controller ? root.controller.colorOutput : 0
+                    readonly property int displayIndex: outputMode < 3 ? outputMode : 3 + (outputMode - 3) % 4
+                    readonly property int styleIndex: outputMode < 3 ? 0 : Math.floor((outputMode - 3) / 4)
                     visible: root.activeTab === 2
                     width: parent.width
                     spacing: 16
@@ -1074,6 +1078,20 @@ Rectangle {
                         width: parent.width
                         spacing: 8
                         Text { text: "色彩空间"; color: Theme.textSecondary; font.family: Theme.fontSans; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        ComboBox {
+                            width: parent.width
+                            model: ["保留源色彩", "Rec.709 SDR", "智能 HDR 增强 · PQ", "Rec.2100 HLG", "Rec.2100 PQ · 1000 nit", "Rec.2100 PQ · 2000 nit", "Rec.2100 PQ · 4000 nit"]
+                            currentIndex: colorPane.displayIndex
+                            onActivated: if (root.controller) root.controller.colorOutput = currentIndex < 3 ? currentIndex : currentIndex + 4 * colorPane.styleIndex
+                        }
+                        Text { visible: colorPane.displayIndex >= 3; text: "SDR 转 HDR 风格"; color: Theme.textSecondary; font.family: Theme.fontSans; font.pixelSize: 11 }
+                        ComboBox {
+                            visible: colorPane.displayIndex >= 3
+                            width: parent.width
+                            model: ["明亮", "准确", "专业"]
+                            currentIndex: colorPane.styleIndex
+                            onActivated: if (root.controller) root.controller.colorOutput = colorPane.displayIndex + 4 * currentIndex
+                        }
                         ToggleSwitch {
                             width: parent.width; label: "D-Log M → Rec.709"
                             checked: root.controller ? root.controller.dlogLut : false

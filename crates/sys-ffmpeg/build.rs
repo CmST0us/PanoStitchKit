@@ -75,7 +75,8 @@ fn generate() -> Result<(), String> {
         .allowlist_function("avio_open|avio_closep|avio_alloc_context|avio_context_free|avio_flush")
         // AVPacket 与图像/单轨视频解码（PNG/MJPEG 配件遮罩、2:1 ERP 直通及单轨 LRF）。
         .allowlist_function("av_packet_alloc|av_packet_free|av_packet_unref")
-        .allowlist_function("av_new_packet|av_packet_new_side_data")
+        .allowlist_function("av_new_packet|av_packet_new_side_data|av_packet_side_data_add")
+        .allowlist_function("av_dovi_alloc|av_content_light_metadata_alloc|av_ambient_viewing_environment_alloc")
         .allowlist_function("avcodec_find_decoder|avcodec_alloc_context3|avcodec_parameters_to_context|avcodec_open2|avcodec_flush_buffers")
         .allowlist_function("avcodec_send_packet|avcodec_receive_frame|avcodec_free_context")
         .allowlist_function("av_frame_alloc|av_frame_free")
@@ -92,7 +93,7 @@ fn generate() -> Result<(), String> {
         .allowlist_var("AV_PROFILE_HEVC_MAIN|AV_PROFILE_HEVC_MAIN_10|AV_PROFILE_AAC_LOW")
         .allowlist_var("LIBAVFORMAT_VERSION_MAJOR|LIBAVCODEC_VERSION_MAJOR|LIBAVUTIL_VERSION_MAJOR")
         .allowlist_var("AVSEEK_SIZE|AVSEEK_FORCE|AVSEEK_FLAG_BACKWARD|AVFMT_FLAG_CUSTOM_IO")
-        .allowlist_var("PANO_AVERROR_EOF|PANO_AV_NOPTS_VALUE")
+        .allowlist_var("PANO_AVERROR_EOF|PANO_AV_NOPTS_VALUE|PANO_AMBIENT_SIDE_DATA|FF_COMPLIANCE_UNOFFICIAL")
         .generate()
         .map_err(|error| format!("bindgen 无法解析 wrapper.h：{error}"))?;
 

@@ -79,6 +79,7 @@ fn config_for(request: &VideoEncoderRequest) -> Result<HevcEncoderConfig> {
         ));
     }
     let mut config = HevcEncoderConfig {
+        color: request.input.color,
         width: request.input.width,
         height: request.input.height,
         ..HevcEncoderConfig::default()
@@ -340,6 +341,7 @@ impl Worker {
                         duration: unit.duration,
                         keyframe: unit.keyframe,
                         decoder_configuration: unit.configuration,
+                        dolby_vision_configuration: None,
                     });
                     shared.changed.notify_all();
                 }

@@ -32,8 +32,8 @@ use pano_assembly::{
     upload_oq101_clip_resources_with_lens_mode,
 };
 use pano_camera_dji::{
-    ClipMetadata, ColorTransferPreset, CubeLut3D, DenoiseEngineKind, DenoiseLevel,
-    FactoryLensCalibration, PanoramaCalibration, read_video_metadata,
+    ClipMetadata, ColorGrade, ColorPipeline, DenoiseEngineKind, DenoiseLevel, DisplayTarget,
+    FactoryLensCalibration, HdrStyle, PanoramaCalibration, read_video_metadata,
 };
 use pano_camera_dji::video_metadata::VideoMetadata;
 use pano_container_mp4::{
@@ -115,6 +115,7 @@ struct Options {
     frame_pairs: usize,
     progress_every: usize,
     viewport: bool,
+    source_viewport: bool,
     reframe: bool,
     reframe_yaw_deg: f32,
     reframe_pitch_deg: f32,
@@ -125,6 +126,11 @@ struct Options {
     no_gop_skip: bool,
     lens_mode: LensMode,
     color_lut: String,
+    grade: ColorGrade,
+    hdr_enhance: bool,
+    output_display: Option<DisplayTarget>,
+    hdr_style: HdrStyle,
+    software_sdr: bool,
     denoise: DenoiseLevel,
 }
 
@@ -173,6 +179,7 @@ impl Default for Options {
             frame_pairs: 0,
             progress_every: 0,
             viewport: false,
+            source_viewport: false,
             reframe: false,
             reframe_yaw_deg: 0.0,
             reframe_pitch_deg: 0.0,
@@ -183,6 +190,11 @@ impl Default for Options {
             no_gop_skip: false,
             lens_mode: LensMode::Auto,
             color_lut: String::new(),
+            grade: ColorGrade::default(),
+            hdr_enhance: false,
+            output_display: None,
+            hdr_style: HdrStyle::default(),
+            software_sdr: false,
             denoise: DenoiseLevel::Off,
         }
     }
@@ -194,7 +206,11 @@ fn print_usage() {
         选项：\n  \
         --resources DIR     已提取的算法资源根（遮罩、标定及可选模型）。\n  \
         --lens-mode MODE    镜头与拼接距离模式：auto / default / far / lens-protector /\n                      underwater / above-water / 0.7m / 0.9m / 1.1m / 1.25m / 1.4m / 1.6m\n  \
-        --color-lut SPEC    色彩恢复或 3D LUT：auto / none / dlog-m / dlog / hlg / <路径.cube>\n  \
+        --output-color SPACE   source / rec709 / hlg / pq1000 / pq2000 / pq4000（Studio 工程输出）\n  \
+        --hdr-style STYLE    bright / accurate / professional（SDR 转 HDR，默认 bright）\n  \
+        --hdr-enhance        Studio 场景自适应 SDR → BT.2020/PQ（Apple Silicon，10-bit）\n  \
+        --grade EV,C,S,K    工作台调色（曝光、对比度%、饱和度%、色温 K）\n  \
+        --color-lut SPEC    色彩恢复或 3D LUT：auto / none / dlog-m / dlog / hlg / pq / <路径.cube>\n  \
         --denoise LEVEL     视频空时域降噪：off / light（轻度） / basic（标准），默认 off\n  \
         --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n  \
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
@@ -337,6 +353,10 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
 
         match arg.as_str() {
             "--preview-viewport" => options.viewport = true,
+            "--preview-source" => {
+                options.viewport = true;
+                options.source_viewport = true;
+            }
             "--resources" => options.resource_root = next()?,
             "--lens-mode" => {
                 let m = next()?;
@@ -347,6 +367,66 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
                         "--lens-mode 仅支持 auto / default / far / lens-protector / underwater / above-water / 0.7m..1.6m",
                     )
                 })?;
+            }
+            "--output-color" => {
+                options.output_display = match next()?.to_ascii_lowercase().as_str() {
+                    "source" => None,
+                    "rec709" => Some(DisplayTarget::Rec709),
+                    "hlg" => Some(DisplayTarget::Hlg),
+                    "pq1000" => Some(DisplayTarget::Pq1000),
+                    "pq2000" => Some(DisplayTarget::Pq2000),
+                    "pq" | "pq4000" => Some(DisplayTarget::Pq4000),
+                    _ => {
+                        return Err(Error::new(
+                            domain::CONTRACTS,
+                            ErrorCode::InvalidArgument,
+                            "未知输出色彩空间",
+                        ));
+                    }
+                };
+            }
+            "--hdr-style" => {
+                options.hdr_style = match next()?.as_str() {
+                    "bright" => HdrStyle::Bright,
+                    "accurate" => HdrStyle::Accurate,
+                    "professional" => HdrStyle::Professional,
+                    _ => {
+                        return Err(Error::new(
+                            domain::CONTRACTS,
+                            ErrorCode::InvalidArgument,
+                            "未知 SDR 转 HDR 风格",
+                        ));
+                    }
+                }
+            }
+            "--hdr-enhance" => options.hdr_enhance = true,
+            "--grade" => {
+                let values = next()?;
+                let v: Vec<f32> = values
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| {
+                        Error::new(
+                            domain::RUNTIME,
+                            ErrorCode::InvalidArgument,
+                            "调色参数必须为四个数字",
+                        )
+                    })?;
+                let [exposure, contrast, saturation, temperature] = v[..] else {
+                    return Err(Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InvalidArgument,
+                        "--grade 需要 EV,对比度%,饱和度%,色温K",
+                    ));
+                };
+                options.grade = ColorGrade {
+                    exposure,
+                    contrast,
+                    saturation,
+                    temperature,
+                };
+                options.grade.validate()?;
             }
             "--color-lut" => {
                 options.color_lut = next()?;
@@ -775,44 +855,107 @@ fn device_of_stage(plan: &ExecutionPlan, stage: StageId) -> Result<BackendDevice
     ))
 }
 
-fn resolve_color_lut(spec: &str, metadata: Option<&VideoMetadata>) -> Result<Option<Arc<CubeLut3D>>> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("off")
+fn is_hdr(color: ColorSpec) -> bool {
+    matches!(
+        color.transfer,
+        pano_contracts::TransferFunction::Hlg | pano_contracts::TransferFunction::Pq
+    )
+}
+
+fn preview_color(
+    options: &Options,
+    lut: Option<&pano_camera_dji::CubeLut3D>,
+    signal: ColorSpec,
+) -> Result<pano_recipe_studio::display_preview::PreviewColor> {
+    use pano_recipe_studio::display_preview::PreviewColor;
+    if options.source_viewport {
+        return Ok(PreviewColor::Static(None));
+    }
+    PreviewColor::new(
+        std::path::Path::new(&options.resource_root),
+        lut,
+        signal,
+        options.output_display,
+        options.hdr_enhance,
+        options.software_sdr && options.output_display.is_none(),
+    )
+}
+
+fn encoded_color(options: &Options, working: ColorSpec) -> Result<ColorSpec> {
+    use pano_contracts::{ColorPrimaries, TransferFunction};
+    if options.force_nv12 && is_hdr(working) {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InvalidArgument,
+            "HLG/PQ 导出需要 10-bit P010，请移除 --nv12",
+        ));
+    }
+    if !options.hdr_enhance {
+        return Ok(working);
+    }
+    if options.force_nv12
+        || options.host_only
+        || working.primaries != ColorPrimaries::Bt709
+        || working.transfer != TransferFunction::Bt709
     {
-        return Ok(None);
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InvalidArgument,
+            "HDR 增强需要 Rec.709 SDR 输入及 10-bit Metal 输出",
+        ));
     }
-    if trimmed.eq_ignore_ascii_case("auto") {
-        let preset = ColorTransferPreset::from_color_mode(metadata.and_then(VideoMetadata::color_mode));
-        if preset == ColorTransferPreset::None {
-            return Ok(None);
+    Ok(options
+        .output_display
+        .unwrap_or(DisplayTarget::Pq4000)
+        .color())
+}
+
+fn resolve_color(
+    options: &mut Options,
+    meta: Option<&VideoMetadata>,
+    source: ColorSpec,
+    sample_entry: &str,
+) -> Result<ColorPipeline> {
+    if options.hdr_enhance && options.output_display.is_some() {
+        return Err(Error::new(
+            domain::CONTRACTS,
+            ErrorCode::InvalidArgument,
+            "HDR 增强直接输出 PQ，请仅选择一种输出变换",
+        ));
+    }
+    let spec = if options.color_lut.is_empty()
+        && (options.output_display.is_some() || options.hdr_enhance)
+        && meta.and_then(VideoMetadata::color_mode).is_some_and(|m| {
+            matches!(
+                m,
+                pano_camera_dji::ColorMode::DLogM
+                    | pano_camera_dji::ColorMode::DLog
+                    | pano_camera_dji::ColorMode::DLog2
+                    | pano_camera_dji::ColorMode::DCinelike
+            )
+        }) {
+        "auto"
+    } else {
+        &options.color_lut
+    };
+    options.software_sdr = sample_entry == "hev1";
+    let pipeline = ColorPipeline::resolve_for_clip(
+        spec,
+        meta.and_then(VideoMetadata::color_mode),
+        meta.is_some_and(VideoMetadata::is_avata_360),
+        source,
+        options.grade,
+        options.software_sdr,
+    )?;
+    if let Some(target) = options.output_display {
+        if options.hdr_style.needs_neural(pipeline.output, target) {
+            options.hdr_enhance = true;
+            return Ok(pipeline);
         }
-        return Ok(Some(Arc::new(CubeLut3D::from_preset(preset, 33)?)));
+        pipeline.to_display_with_style(target, options.hdr_style)
+    } else {
+        Ok(pipeline)
     }
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "dlog-m" | "dlog_m" | "d-log-m" | "dlogm"
-    ) {
-        return Ok(Some(Arc::new(CubeLut3D::from_preset(
-            ColorTransferPreset::DLogMToRec709,
-            33,
-        )?)));
-    }
-    if matches!(trimmed.to_ascii_lowercase().as_str(), "dlog" | "d-log") {
-        return Ok(Some(Arc::new(CubeLut3D::from_preset(
-            ColorTransferPreset::DLogToRec709,
-            33,
-        )?)));
-    }
-    if trimmed.eq_ignore_ascii_case("hlg") {
-        return Ok(Some(Arc::new(CubeLut3D::from_preset(
-            ColorTransferPreset::HlgToRec709,
-            33,
-        )?)));
-    }
-    let lut = CubeLut3D::load_file(Path::new(trimmed))?;
-    Ok(Some(Arc::new(lut)))
 }
 
 fn synthesize_lrf_self_metadata(width: u32, height: u32) -> VideoMetadata {
@@ -856,7 +999,7 @@ fn synthesize_lrf_self_metadata(width: u32, height: u32) -> VideoMetadata {
     }
 }
 
-fn run(options: &Options) -> Result<()> {
+fn run(options: &mut Options) -> Result<()> {
     macro_rules! report {
         ($($arg:tt)*) => { if options.viewport { eprintln!($($arg)*); } else { println!($($arg)*); } }
     }
@@ -876,12 +1019,10 @@ fn run(options: &Options) -> Result<()> {
         }
         let mut machine = Machine::probe(machine_options)?;
         let opt_meta = read_video_metadata(&companion.metadata_path).ok();
-        let active_lut = resolve_color_lut(&options.color_lut, opt_meta.as_ref())?;
         return single_erp_export::run_single_stream_export(
             options,
             &mut machine,
             opt_meta.as_ref(),
-            active_lut.as_deref(),
         );
     };
 
@@ -930,7 +1071,6 @@ fn run(options: &Options) -> Result<()> {
             color_label
         );
     }
-    let active_lut = resolve_color_lut(&options.color_lut, Some(&metadata))?;
 
     // 资源根规范化为绝对路径：高精度 CoreML 用相对路径加载 `.mlmodelc` 会失败
     // （per-session 工厂造不出实例）。传统资源内部虽会 canonicalize，模型目录不会。
@@ -941,6 +1081,15 @@ fn run(options: &Options) -> Result<()> {
 
     let slave_stream = demuxer.info().camera_streams[0].clone();
     let master_stream = demuxer.info().camera_streams[1].clone();
+
+    let color = resolve_color(
+        options,
+        Some(&metadata),
+        slave_stream.color,
+        &slave_stream.codec_tag_fourcc,
+    )?;
+    let output_color = encoded_color(options, color.output)?;
+    let active_lut = color.lut.map(Arc::new);
 
     let swap_eyes = studio_eye_roles_swapped(&metadata.product_schema);
     let facts = facts_of(&metadata);
@@ -1097,6 +1246,7 @@ fn run(options: &Options) -> Result<()> {
         color_adjust: options.color_adjust,
         global_rotation: effective_global_rotation,
         color: slave_stream.color,
+        output_color: Some(output_color),
         decode_bits_per_sample: source_bits,
         ..Default::default()
     };
@@ -1105,13 +1255,13 @@ fn run(options: &Options) -> Result<()> {
         effective_output_width,
         effective_output_height,
         10,
-        slave_stream.color,
+        output_color,
     );
     let nv12_desc = semi_planar(
         effective_output_width,
         effective_output_height,
         8,
-        slave_stream.color,
+        output_color,
     );
 
     let mut check_encoder = |desc: &ImageDescriptor, input_domain| -> bool {
@@ -1138,7 +1288,9 @@ fn run(options: &Options) -> Result<()> {
         false
     };
 
-    let prefer_10bit = options.force_10bit || (!options.force_nv12 && source_bits >= 10);
+    let prefer_10bit = crate::is_hdr(output_color)
+        || options.force_10bit
+        || (!options.force_nv12 && source_bits >= 10);
     if options.viewport {
         graph_options.encode_input = if prefer_10bit {
             Oq101EncodeInput::P010
@@ -1148,7 +1300,7 @@ fn run(options: &Options) -> Result<()> {
     } else if prefer_10bit {
         if check_encoder(&p010_desc, domains::HOST) {
             graph_options.encode_input = Oq101EncodeInput::P010;
-        } else if check_encoder(&nv12_desc, domains::HOST) {
+        } else if !crate::is_hdr(output_color) && check_encoder(&nv12_desc, domains::HOST) {
             graph_options.encode_input = Oq101EncodeInput::Nv12;
             report!("编码器不接受 P010 输入，出口降级为 NV12 (8-bit)");
         } else {
@@ -1238,6 +1390,7 @@ fn run(options: &Options) -> Result<()> {
 
     let denoise_active = options.denoise != DenoiseLevel::Off && !options.viewport;
     let direct_p010_output = options.reframe
+        && !options.hdr_enhance
         && active_lut.is_none()
         && !denoise_active
         && cfg!(target_vendor = "apple")
@@ -1338,6 +1491,7 @@ fn run(options: &Options) -> Result<()> {
         build_oq101_stage_graph(&configuration, &graph_options)?
     };
     let metal_denoise_fuses_lut_and_yuv = denoise_active
+        && !options.hdr_enhance
         && cfg!(target_vendor = "apple")
         && !options.host_only
         && !options.viewport
@@ -1349,20 +1503,19 @@ fn run(options: &Options) -> Result<()> {
             .gpu_ref()
             .is_some_and(|g| g.using_metal && g.metal.is_some() && g.metal_pool.is_some());
 
-    let lut_fused_yuv = if active_lut.is_some()
-        && !options.viewport
-        && !metal_denoise_fuses_lut_and_yuv
-    {
-        let can_fuse_lut_yuv = metal_lut_available
-            && !options.host_only
-            && matches!(
-                graph_options.encode_input,
-                Oq101EncodeInput::P010 | Oq101EncodeInput::Nv12
-            );
-        insert_color_lut_stage(&mut graph, can_fuse_lut_yuv)?
-    } else {
-        false
-    };
+    let lut_fused_yuv =
+        if active_lut.is_some() && !options.viewport && !metal_denoise_fuses_lut_and_yuv {
+            let can_fuse_lut_yuv = metal_lut_available
+                && !options.hdr_enhance
+                && !options.host_only
+                && matches!(
+                    graph_options.encode_input,
+                    Oq101EncodeInput::P010 | Oq101EncodeInput::Nv12
+                );
+            insert_color_lut_stage(&mut graph, can_fuse_lut_yuv)?
+        } else {
+            false
+        };
     let denoise_fused_yuv = if denoise_active {
         let fps_f32 = (fps_num as f32) / (fps_den.max(1) as f32);
         let sched_frames = if options.frame_pairs > 0 {
@@ -1417,6 +1570,7 @@ fn run(options: &Options) -> Result<()> {
             fused_lut_for_denoise,
         )?;
         let can_fuse_yuv = cfg!(target_vendor = "apple")
+            && !options.hdr_enhance
             && !options.host_only
             && !options.viewport
             && (active_lut.is_none() || metal_denoise_fuses_lut_and_yuv);
@@ -1440,6 +1594,18 @@ fn run(options: &Options) -> Result<()> {
         fused
     } else {
         false
+    };
+
+    let hdr_bindings = if options.hdr_enhance && !options.viewport {
+        pano_assembly::hdr::insert(
+            &mut machine,
+            &mut graph,
+            Path::new(&resource_root),
+            color.output,
+            options.output_display,
+        )?
+    } else {
+        Vec::new()
     };
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1596,7 +1762,7 @@ fn run(options: &Options) -> Result<()> {
         } else {
             8
         },
-        slave_stream.color,
+        output_color,
     );
 
     let composition = Composition {
@@ -1842,6 +2008,9 @@ fn run(options: &Options) -> Result<()> {
         session.bind_stage(pack_stage, Arc::new(DenoisePackEncodeBinding))?;
     }
 
+    for (stage, binding) in hdr_bindings {
+        session.bind_stage(stage, binding)?;
+    }
     if options.smart_stitch {
         session.bind_stage(
             pano_assembly::phase3::STAGE,
@@ -1925,7 +2094,7 @@ fn run(options: &Options) -> Result<()> {
         overwrite_existing: options.overwrite,
         width: effective_output_width as u32,
         height: effective_output_height as u32,
-        color: Some(slave_stream.color),
+        color: Some(output_color),
         master_camera: if swap_eyes { K_SLAVE } else { K_MASTER },
         slave_camera: if swap_eyes { K_MASTER } else { K_SLAVE },
         max_stall_rounds: 0,
@@ -1937,20 +2106,37 @@ fn run(options: &Options) -> Result<()> {
     if options.viewport {
         let mut viewport = pano_assembly::viewport::Viewport::default();
         let mut stream = io::stdout().lock();
+        let mut preview = preview_color(options, active_lut.as_deref(), color.output)?;
+        let mut graded = Vec::new();
         pano_assembly::clip_transport::preview_clip(
             &mut demuxer,
             &mut session,
             &transport_options,
             |frame| {
-                stream
-                    .write_all(viewport.render(&machine, &frame.output)?)
-                    .map_err(|e| {
-                        Error::new(
-                            domain::RUNTIME,
-                            ErrorCode::IoError,
-                            format!("预览输出中断：{e}"),
-                        )
-                    })
+                let pixels = viewport.render(&machine, &frame.output)?;
+                let output = if matches!(
+                    preview,
+                    pano_recipe_studio::display_preview::PreviewColor::Static(None)
+                ) {
+                    pixels
+                } else {
+                    graded.clear();
+                    graded.extend_from_slice(pixels);
+                    preview.render(
+                        pano_assembly::viewport::WIDTH,
+                        pano_assembly::viewport::HEIGHT,
+                        frame.frame.sequence,
+                        &mut graded,
+                    )?;
+                    &graded
+                };
+                stream.write_all(output).map_err(|e| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::IoError,
+                        format!("预览输出中断：{e}"),
+                    )
+                })
             },
         )?;
         return Ok(());
@@ -1958,18 +2144,19 @@ fn run(options: &Options) -> Result<()> {
 
     // 配置 MP4 封装器（保持与源码流一致的色彩空间、量化范围与约分后的帧率/时基）
     let muxer_config = MuxerConfig {
+        studio_hdr_metadata: options.hdr_enhance || options.output_display.is_some(),
         output_path: options.output.clone(),
         overwrite_existing: options.overwrite,
         width: effective_output_width as u32,
         height: effective_output_height as u32,
         time_base: master_stream.time_base.reduced(),
         frame_rate: master_stream.average_frame_rate.reduced(),
-        pixel_range: if slave_stream.color.range == ColorRange::Full {
+        pixel_range: if output_color.range == ColorRange::Full {
             PixelRange::FullRange
         } else {
             PixelRange::VideoRange
         },
-        color: slave_stream.color,
+        color: output_color,
         stream_format: if graph_options.encode_input == Oq101EncodeInput::P010 {
             StreamFormat::Main10Yuv420
         } else {
@@ -2059,7 +2246,7 @@ fn run(options: &Options) -> Result<()> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    let options = match parse_options(&args) {
+    let mut options = match parse_options(&args) {
         Ok(Some(opts)) => opts,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -2069,7 +2256,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(&options) {
+    match run(&mut options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // 用完整的 Display：它带上 stage、frame 与 provider 附加的上下文键值。

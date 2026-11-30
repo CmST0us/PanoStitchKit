@@ -73,7 +73,7 @@ struct P010Parameters {
 struct ColorLutUniforms {
     float4 domain_min;      // xyz = domain_min, w = float(lut_size - 1)
     float4 inv_domain_span; // xyz = 1.0f / (domain_max - domain_min), w = 0.0f
-    uint4 lut_info;         // x = lut_size, yzw = 0
+    uint4 lut_info;         // x = lut_size, y = tetrahedral, zw = 0
     P010Parameters p010;
 };
 
@@ -120,6 +120,18 @@ inline float3 psk_sample_lut_3d(
     uint max_i = n - 1u;
     float3 norm = clamp((rgb - u.domain_min.xyz) * u.inv_domain_span.xyz, 0.0f, 1.0f);
     float3 pos = norm * u.domain_min.w;
+
+    if (u.lut_info.y != 0u) {
+        uint3 cell = min(uint3(pos), uint3(n-2u));
+        float3 w = pos - float3(cell);
+        uint3 order = w.r > w.g ? (w.g > w.b ? uint3(0,1,2) : w.r > w.b ? uint3(0,2,1) : uint3(2,0,1))
+                                : (w.r > w.b ? uint3(1,0,2) : w.g > w.b ? uint3(1,2,0) : uint3(2,1,0));
+        uint3 stride = uint3(1,n,n*n);
+        uint base = (cell.z*n + cell.y)*n + cell.x;
+        uint first = base + stride[order.x], second = first + stride[order.y];
+        return (1-w[order.x])*table[base].rgb + (w[order.x]-w[order.y])*table[first].rgb
+             + (w[order.y]-w[order.z])*table[second].rgb + w[order.z]*table[base+1+n+n*n].rgb;
+    }
 
     float3 fl = floor(pos);
     uint r0 = min(uint(max(fl.x, 0.0f)), max_i);
@@ -392,7 +404,7 @@ impl MetalColorLutCompute {
                 (lut.size - 1) as f32,
             ],
             inv_domain_span: [1.0 / span_r, 1.0 / span_g, 1.0 / span_b, 0.0],
-            lut_info: [lut.size as u32, 0, 0, 0],
+            lut_info: [lut.size as u32, u32::from(lut.tetrahedral), 0, 0],
             inner: Mutex::new(MetalColorLutInner {
                 cache,
                 lut_buffer,
@@ -678,7 +690,7 @@ impl ComputeProviding for ColorLutCompute {
                     let r = f16_bits_to_f32(u16::from_le_bytes([src_px[0], src_px[1]]));
                     let g = f16_bits_to_f32(u16::from_le_bytes([src_px[2], src_px[3]]));
                     let b = f16_bits_to_f32(u16::from_le_bytes([src_px[4], src_px[5]]));
-                    let [ro, go, bo] = lut.sample_trilinear([r, g, b]);
+                    let [ro, go, bo] = lut.sample([r, g, b]);
                     let rb = f32_to_f16_bits(ro).to_le_bytes();
                     let gb = f32_to_f16_bits(go).to_le_bytes();
                     let bb = f32_to_f16_bits(bo).to_le_bytes();
@@ -805,9 +817,12 @@ pub fn insert_color_lut_stage(graph: &mut StageGraph, fuse_yuv_output: bool) -> 
         ));
     }
     let upstream_stage = graph.stages[pack_idx - 1].stage;
-    let upstream_desc = graph.stages[pack_idx - 1].output;
+    let mut upstream_desc = graph.stages[pack_idx - 1].output;
     let target_stage = graph.stages[pack_idx].stage;
     let target_desc = graph.stages[pack_idx].output;
+
+    upstream_desc.color.primaries = target_desc.color.primaries;
+    upstream_desc.color.transfer = target_desc.color.transfer;
 
     if fuse_yuv_output {
         let label = if target_stage == OQ101_P010_ENCODE_STAGE {

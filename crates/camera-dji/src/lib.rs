@@ -11,6 +11,7 @@
 
 pub mod camera_profile;
 pub mod color_grading;
+pub mod color_pipeline;
 pub mod denoise_config;
 pub mod denoise_tables;
 pub mod factory_calibration;
@@ -26,6 +27,7 @@ pub use camera_profile::{
     parse_product_model, resolve_profile,
 };
 pub use color_grading::{ColorTransferPreset, CubeLut3D};
+pub use color_pipeline::{ColorGrade, ColorPipeline, DisplayTarget, HdrStyle};
 pub use denoise_config::{
     AI_MODEL_A_LIGHT_RESOURCES, AI_MODEL_A_RESOURCES, AI_MODEL_B_RESOURCES, AiComputeUnitsHint,
     AiFrameParams, AiModelResourceEntry, AiTemporalMetaState, BasicFrameParams, DenoiseEngineKind,

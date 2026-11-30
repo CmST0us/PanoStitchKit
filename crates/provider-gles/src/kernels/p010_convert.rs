@@ -129,6 +129,25 @@ pub fn upload_p010_into(
     input: &ConstP010Image<'_>,
     destination: GlUint,
 ) -> Status {
+    upload_p010_into_with_parameters(
+        context,
+        cache,
+        slot,
+        input,
+        destination,
+        bt709_limited_parameters(),
+    )
+}
+
+/// Decode P010 using the input signal's matrix and range.
+pub fn upload_p010_into_with_parameters(
+    context: &mut GlesContext,
+    cache: &mut GlesResourceCache,
+    slot: &str,
+    input: &ConstP010Image<'_>,
+    destination: GlUint,
+    parameters: &pano_contracts::Bt709LimitedParameters,
+) -> Status {
     input.validate()?;
     context.make_current()?;
     let program = context.compute_program(PROGRAM_NAME, P010_COMPUTE)?;
@@ -176,7 +195,6 @@ pub fn upload_p010_into(
     )?;
 
     // 参数块按容量复用，取值与 CPU 路径同一份。
-    let parameters = bt709_limited_parameters();
     let parameters_slot = format!("{slot}.parameters");
     cache.upload_buffer(
         &parameters_slot,
