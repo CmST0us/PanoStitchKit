@@ -83,6 +83,7 @@ fn decoder_config_for(
 
     let mut config = HevcDecoderConfig {
         parameter_sets: sets,
+        output_color: request.output_color,
         ..HevcDecoderConfig::default()
     };
     // 优先使用请求携带的容器色彩学；未指定分量时按 BT.709 Limited 补齐，
@@ -178,6 +179,7 @@ fn to_host_frames(frames: Vec<DecodedFrame>) -> Vec<QueuedDecodedFrame> {
             presentation_time: frame.presentation_time,
             duration: frame.duration,
             host: frame.host,
+            host_color: Some(frame.descriptor.color),
             ..QueuedDecodedFrame::default()
         })
         .collect()

@@ -408,6 +408,7 @@ impl DualEyeDecoder {
         let master = HevcDecoder::create(&HevcDecoderConfig {
             parameter_sets: m_stream.parameter_sets.clone(),
             color: m_stream.color,
+            output_color: None,
             require_hardware: false,
             retain_native,
         })
@@ -416,6 +417,7 @@ impl DualEyeDecoder {
         let slave = HevcDecoder::create(&HevcDecoderConfig {
             parameter_sets: s_stream.parameter_sets.clone(),
             color: s_stream.color,
+            output_color: None,
             require_hardware: false,
             retain_native,
         })

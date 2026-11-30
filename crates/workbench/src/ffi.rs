@@ -39,6 +39,8 @@ fn preview_input(recovery: u32, avata: bool, grade: ColorGrade) -> Option<ColorP
         2 | 5 => ("none", DisplayTarget::Hlg),
         3 | 6 => ("none", DisplayTarget::Pq1000),
         4 => ("dlog", DisplayTarget::Rec709),
+        7 => ("dlog2", DisplayTarget::Rec709),
+        8 => ("dlog-mavic3", DisplayTarget::Rec709),
         _ => return None,
     };
     ColorPipeline::resolve_for_clip(
@@ -739,11 +741,14 @@ pub unsafe extern "C" fn pano_wb_start_color_export(
         output_display,
         hdr_enhance,
         hdr_style,
-        color_lut: if r.dlog_lut != 0 {
-            "dlog-m".to_string()
-        } else {
-            String::new()
-        },
+        color_lut: match r.dlog_lut {
+            0 => "",
+            4 => "dlog",
+            7 => "dlog2",
+            8 => "dlog-mavic3",
+            _ => "dlog-m",
+        }
+        .to_string(),
         denoise: r.denoise,
     });
     0
@@ -766,19 +771,7 @@ pub unsafe extern "C" fn pano_wb_color_table(
     if dst.is_null() || count < N * N * N * 4 {
         return 0;
     }
-    let Some((target, false, style)) = color_output(output_mode) else {
-        return 0;
-    };
-    let Some(mut color) = preview_input(recovery, avata, grade) else {
-        return 0;
-    };
-    if let Some(target) = target {
-        let Ok(converted) = color.to_display_with_style(target, style) else {
-            return 0;
-        };
-        color = converted;
-    }
-    let Ok(Some(lut)) = monitor_table(color, target) else {
+    let Some(lut) = preview_table(recovery, avata, grade, output_mode) else {
         return 0;
     };
     // SAFETY: Caller supplies space for all entries and the length was checked above.
@@ -787,8 +780,67 @@ pub unsafe extern "C" fn pano_wb_color_table(
         for g in 0..N {
             for r in 0..N {
                 let i = 4 * ((g * N + b) * N + r);
-                let [red, green, blue] = lut.table[(b * N + g) * N + r];
+                let [red, green, blue] = lut.sample([r, g, b].map(|v| v as f32 / (N - 1) as f32));
                 pixels[i..i + 4].copy_from_slice(&[red, green, blue, 1.]);
+            }
+        }
+    }
+    if lut.tetrahedral { 2 } else { 1 }
+}
+
+fn preview_table(
+    recovery: u32,
+    avata: bool,
+    grade: ColorGrade,
+    output_mode: u32,
+) -> Option<pano_camera_dji::CubeLut3D> {
+    let (target, false, style) = color_output(output_mode)? else {
+        return None;
+    };
+    let mut color = preview_input(recovery, avata, grade)?;
+    if let Some(target) = target {
+        color = color.to_display_with_style(target, style).ok()?;
+    }
+    monitor_table(color, target).ok()?
+}
+
+/// Pack the native 33³ or 64³ LUT into eight columns of blue slices.
+///
+/// # Safety
+/// The Qt caller supplies a 512 × 512 RGBA32F atlas and a writable LUT size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pano_wb_color_atlas(
+    recovery: u32,
+    avata: bool,
+    grade: ColorGrade,
+    output: u32,
+    dst: *mut f32,
+    count: usize,
+    size: *mut u32,
+) -> u32 {
+    const WIDTH: usize = 8 * 64;
+    const COUNT: usize = WIDTH * 8 * 64 * 4;
+    if dst.is_null() || size.is_null() || count < COUNT {
+        return 0;
+    }
+    let Some(lut) = preview_table(recovery, avata, grade, output) else {
+        return 0;
+    };
+    let n = lut.size;
+    if n > 64 {
+        return 0;
+    }
+    // SAFETY: pointers and required length have been checked above.
+    unsafe {
+        *size = n as u32;
+    }
+    // SAFETY: dst covers COUNT floats by the caller contract.
+    let pixels = unsafe { core::slice::from_raw_parts_mut(dst, COUNT) };
+    for (b, slice) in lut.table.chunks_exact(n * n).enumerate() {
+        for (g, row) in slice.chunks_exact(n).enumerate() {
+            let offset = 4 * ((b / 8 * n + g) * WIDTH + b % 8 * n);
+            for (dst, &[r, g, b]) in pixels[offset..offset + 4 * n].chunks_exact_mut(4).zip(row) {
+                dst.copy_from_slice(&[r, g, b, 1.]);
             }
         }
     }

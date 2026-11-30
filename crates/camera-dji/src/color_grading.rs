@@ -5,7 +5,7 @@
 //! DJI 全景与运动相机在 `D-Log M`（`COLOR_MODE_CAM_MLG_M = 19`）模式下往往仍在容器
 //! VUI 中写入 `BT.709` 色彩标签，仅靠容器层无法识别 Log 灰片；`HLG`（`COLOR_MODE_HLG = 9`）
 //! 则使用 BT.2020 / ARIB STD-B67。D-Log M 采用机型对应的 Studio 3D LUT；HLG 和 PQ 的
-//! SDR 还原采用从 Studio 1.2.41 实际工程导出采样的显示变换。D-Log 沿用已有的解析曲线。
+//! SDR 还原采用从 Studio 1.2.41 实际工程导出采样的显示变换。D-Log 和 D-Log2 使用 Studio 对应机型的还原资源。
 
 use std::fs;
 use std::path::Path;
@@ -28,6 +28,10 @@ pub enum ColorTransferPreset {
     DLogMToRec709,
     /// DJI D-Log → Rec.709 SDR 还原。
     DLogToRec709,
+    /// DJI Mavic 3 family D-Log recovery.
+    Mavic3DLogToRec709,
+    /// DJI Pocket 4P D-Log2 standard recovery.
+    DLog2ToRec709,
     /// BT.2020 HLG (ARIB STD-B67) → Rec.709 SDR 色调映射。
     HlgToRec709,
     /// BT.2020 PQ → Rec.709 SDR.
@@ -40,7 +44,8 @@ impl ColorTransferPreset {
     pub const fn from_color_mode(mode: Option<ColorMode>) -> Self {
         match mode {
             Some(ColorMode::DLogM | ColorMode::DCinelike) => Self::DLogMToRec709,
-            Some(ColorMode::DLog | ColorMode::DLog2) => Self::DLogToRec709,
+            Some(ColorMode::DLog) => Self::DLogToRec709,
+            Some(ColorMode::DLog2) => Self::DLog2ToRec709,
             Some(ColorMode::Hlg) => Self::HlgToRec709,
             _ => Self::None,
         }
@@ -53,6 +58,8 @@ impl ColorTransferPreset {
             Self::None => "none",
             Self::DLogMToRec709 => "dlog-m",
             Self::DLogToRec709 => "dlog",
+            Self::Mavic3DLogToRec709 => "dlog-mavic3",
+            Self::DLog2ToRec709 => "dlog2",
             Self::HlgToRec709 => "hlg",
             Self::PqToRec709 => "pq",
         }
@@ -68,68 +75,18 @@ impl ColorTransferPreset {
                 rgb[2].clamp(0.0, 1.0),
             ],
             Self::DLogMToRec709 => eval_dlog_m_to_rec709(rgb),
-            Self::DLogToRec709 => eval_dlog_to_rec709(rgb),
+            Self::DLogToRec709 | Self::Mavic3DLogToRec709 | Self::DLog2ToRec709 => {
+                crate::color_pipeline::log_lut(self).map_or(rgb, |lut| lut.sample(rgb))
+            }
             Self::HlgToRec709 => eval_hdr_to_rec709(crate::DisplayTarget::Hlg, rgb),
             Self::PqToRec709 => eval_hdr_to_rec709(crate::DisplayTarget::Pq1000, rgb),
         }
     }
 }
 
-#[inline]
-fn linear_to_rec709_oetf(v: f32) -> f32 {
-    let x = v.clamp(0.0, 1.0);
-    if x < 0.018 {
-        4.5 * x
-    } else {
-        1.099 * x.powf(0.45) - 0.099
-    }
-}
-
-#[inline]
-fn soft_shoulder_tonemap(x: f32) -> f32 {
-    let v = x.max(0.0);
-    if v <= 0.65 {
-        v
-    } else {
-        let over = v - 0.65;
-        0.65 + 0.35 * (over / (over + 0.35))
-    }
-}
-
-/// DJI D-Log 逆光电转换（D-Log 白皮书标准分段式）。
-#[inline]
-fn dlog_to_linear(t: f32) -> f32 {
-    let x = t.clamp(0.0, 1.0);
-    if x <= 0.14 {
-        (x - 0.0929) / 6.025
-    } else {
-        (10.0_f32.powf(3.89616 * x - 2.27752) - 0.0108) / 0.9892
-    }
-    .max(0.0)
-}
-
-/// DJI D-Log M → Rec.709：消除黑位抬升、恢复暗部对比度与高光柔和滚降并还原色度。
-#[inline]
 fn eval_dlog_m_to_rec709(rgb: [f32; 3]) -> [f32; 3] {
     // Embedded Studio LUT has been validated when creating the resource manifest.
     crate::color_pipeline::dlog_m_lut(false).map_or(rgb, |lut| lut.sample(rgb))
-}
-
-/// DJI D-Log (D-Gamut) → Rec.709。
-#[inline]
-fn eval_dlog_to_rec709(rgb: [f32; 3]) -> [f32; 3] {
-    let lr = dlog_to_linear(rgb[0]);
-    let lg = dlog_to_linear(rgb[1]);
-    let lb = dlog_to_linear(rgb[2]);
-    // D-Gamut → Rec.709 线性主色度矩阵
-    let r_lin = soft_shoulder_tonemap(1.4257 * lr - 0.3095 * lg - 0.1162 * lb);
-    let g_lin = soft_shoulder_tonemap(-0.1456 * lr + 1.2582 * lg - 0.1126 * lb);
-    let b_lin = soft_shoulder_tonemap(-0.0419 * lr - 0.2289 * lg + 1.2708 * lb);
-    [
-        linear_to_rec709_oetf(r_lin),
-        linear_to_rec709_oetf(g_lin),
-        linear_to_rec709_oetf(b_lin),
-    ]
 }
 
 fn eval_hdr_to_rec709(source: crate::DisplayTarget, rgb: [f32; 3]) -> [f32; 3] {

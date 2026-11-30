@@ -180,9 +180,18 @@ dca65cd7cc2e5c1c5e05b552e148e2e1012a056265873c8ce40fdd27b63857b2  ./filter/FT_De
 f00d2f8621d8fe3edcfc77a4d4969a8361aaf0a5804196df7d37dcaa2e925fed  ./filter/LUT/LOG_Avata360_DLogM/DJI Avata 360 D-Log M to Rec.709 V1.cube
 622ff54bc25fc22095cc365b3882c05bd2780ca950112fa350b00df0010101ee  ./filter/LUT/LOG_Avata360_DLogM/config.json
 46ea01be0f123d11076d78a7920f2db27cd4b7efff642dff14b4758876478bd4  ./filter/LUT/LOG_Avata360_DLogM/filter.json
+5e21b78dc23af8287b14301ec2c3803e6707385681ad348f4754aae2fd4562ee  ./filter/LUT/LOG_Mavic3_DLog/DJI Mavic 3 D-Log to Rec.709 V1.cube
+7777ad6b0ae635de41ae58eac5a8a5f0f921b0fcb85c1a25458122e8d1bc6ea3  ./filter/LUT/LOG_Mavic3_DLog/config.json
+d84bd7aa8244da8dd587df76042fdb2eb1eb9dee62e809d9ea0318aba81be3f2  ./filter/LUT/LOG_Mavic3_DLog/filter.json
 b18162854ab47702068410c33afa98a8cb6eef159fc5a04ce0e65fad0fd8947e  ./filter/LUT/LOG_Osmo360_DLogM/DJI Osmo 360 D-Log M to Rec.709 V1.cube
 2678beab986f7afabcffb41968869a7b0968c30d25dc02a5c5bf55cf27463a9e  ./filter/LUT/LOG_Osmo360_DLogM/config.json
 27efef7df8286f6135f0abcbbaed5f05017af51fb39064bf907db8290335fb5e  ./filter/LUT/LOG_Osmo360_DLogM/filter.json
+ca8bc7d3bf382512ed9501137c8b88d1829ae9b22a84965d7d2e1339f615de72  ./filter/LUT/LOG_Pocket4P_DLog/DJI OSMO Pocket 4P D-Log to Rec.709 V1.0 size33.cube
+1dfad090cd81379e4af9565eb5bb1badc2a4abcc52cfcc5921b0019710f411d3  ./filter/LUT/LOG_Pocket4P_DLog/config.json
+48e04aca3351f7ba025afc43d37d97b1dfe32adafe3cd52272a8d0675a9b54a5  ./filter/LUT/LOG_Pocket4P_DLog/filter.json
+fa6537da3235c281da6e361806d3e9ee93f5532ad95471878c5d6c05157caa9c  ./filter/LUT/LOG_Pocket4P_DLog2/DJI OSMO Pocket 4P D-Log2 to Rec.709 V1.0 size65.cube
+245fa539606333cee719cbe1ebe2ad5cbf07ae637d5537023f7c6e96b036fcd4  ./filter/LUT/LOG_Pocket4P_DLog2/config.json
+cae0a3de09e5668ceadde7280d3c8c1b5e0b6be88b7dd394068baa5e924db376  ./filter/LUT/LOG_Pocket4P_DLog2/filter.json
 d4fd3284fad3210c1162836cf0964ef2f050ef02331baf249b436366921c93f5  ./ml_fis.framework/Resources/cfg/fis_cfg.json.eng.enc
 74e95ba63c9b535e1563e2d34564b70e29bc433cd35545ac2d7398e73527de02  ./ml_fis.framework/Resources/cfg/vpf_cfg.json.eng.enc
 f2a71b8d422a3a7f4a44421c56fa28019ae14da00d4351aaee32021b0bd91a26  ./ml_fis.framework/Resources/cfg/vpf_storage.json

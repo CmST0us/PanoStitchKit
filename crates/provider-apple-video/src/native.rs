@@ -185,6 +185,18 @@ impl<'a> PixelBufferLock<'a> {
         Ok(Self { buffer, flags })
     }
 
+    pub(crate) fn packed_half_layout(&self) -> (*mut u16, usize) {
+        // SAFETY: both queries borrow the retained buffer under the live lock.
+        let base = unsafe { sys::CVPixelBufferGetBaseAddress(self.buffer.raw()) };
+        // SAFETY: the buffer remains live and locked.
+        let stride = unsafe { sys::CVPixelBufferGetBytesPerRow(self.buffer.raw()) };
+        let pixels = base.cast::<u16>();
+        if !pixels.is_aligned() || stride % size_of::<u16>() != 0 {
+            return (core::ptr::null_mut(), 0);
+        }
+        (pixels, stride / size_of::<u16>())
+    }
+
     /// 第 `plane` 个平面的基址；锁存活期间有效。可能为空。
     pub(crate) fn base_address(&self, plane: usize) -> *mut u8 {
         // SAFETY: 缓冲有效且已锁定。

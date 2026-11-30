@@ -131,6 +131,8 @@ struct Options {
     output_display: Option<DisplayTarget>,
     hdr_style: HdrStyle,
     software_sdr: bool,
+    decoder_output: Option<ColorSpec>,
+    studio_log_rgb: bool,
     denoise: DenoiseLevel,
 }
 
@@ -195,6 +197,8 @@ impl Default for Options {
             output_display: None,
             hdr_style: HdrStyle::default(),
             software_sdr: false,
+            decoder_output: None,
+            studio_log_rgb: false,
             denoise: DenoiseLevel::Off,
         }
     }
@@ -210,7 +214,7 @@ fn print_usage() {
         --hdr-style STYLE    bright / accurate / professional（SDR 转 HDR，默认 bright）\n  \
         --hdr-enhance        Studio 场景自适应 SDR → BT.2020/PQ（Apple Silicon，10-bit）\n  \
         --grade EV,C,S,K    工作台调色（曝光、对比度%、饱和度%、色温 K）\n  \
-        --color-lut SPEC    色彩恢复或 3D LUT：auto / none / dlog-m / dlog / hlg / pq / <路径.cube>\n  \
+        --color-lut SPEC    色彩恢复或 3D LUT：auto / none / dlog-m / dlog / dlog-mavic3 / dlog2 / hlg / pq / <路径.cube>\n  \
         --denoise LEVEL     视频空时域降噪：off / light（轻度） / basic（标准），默认 off\n  \
         --rknn-model FILE    RK3588 上的 NPU 模型（.rknn）\n  \
         --coreml-model DIR   macOS 上的 Core ML 模型包（.mlmodelc）\n  \
@@ -939,13 +943,34 @@ fn resolve_color(
         &options.color_lut
     };
     options.software_sdr = sample_entry == "hev1";
-    let pipeline = ColorPipeline::resolve_for_clip(
-        spec,
-        meta.and_then(VideoMetadata::color_mode),
+    let recovery = spec.trim().to_ascii_lowercase();
+    let wants_pq_recovery = matches!(recovery.as_str(), "auto" | "pq")
+        || (matches!(recovery.as_str(), "" | "off" | "none")
+            && options.output_display == Some(DisplayTarget::Rec709));
+    let native_pq = cfg!(target_os = "macos")
+        && sample_entry == "hvc1"
+        && source.transfer == pano_contracts::TransferFunction::Pq
+        && source.matrix == pano_contracts::ColorMatrix::Bt2020Ncl
+        && source.primaries == pano_contracts::ColorPrimaries::Bt2020
+        && wants_pq_recovery
+        && !options.source_viewport;
+    options.decoder_output = native_pq.then(|| DisplayTarget::Rec709.color());
+    let mode = meta.and_then(VideoMetadata::color_mode);
+    let product = meta.map_or("", |m| m.clip.product_name.as_str());
+    options.studio_log_rgb = sample_entry == "hvc1"
+        && !options.source_viewport
+        && DisplayTarget::from_signal(source).ok() == Some(DisplayTarget::Rec709)
+        && source.matrix == pano_contracts::ColorMatrix::Bt709
+        && pano_camera_dji::ColorTransferPreset::for_clip(spec, mode, source, product)
+            .is_some_and(pano_camera_dji::ColorTransferPreset::uses_log_working_rgb);
+    let pipeline = ColorPipeline::resolve_for_camera(
+        if native_pq { "none" } else { spec },
+        mode,
         meta.is_some_and(VideoMetadata::is_avata_360),
-        source,
+        options.decoder_output.unwrap_or(source),
         options.grade,
         options.software_sdr,
+        product,
     )?;
     if let Some(target) = options.output_display {
         if options.hdr_style.needs_neural(pipeline.output, target) {
@@ -1232,7 +1257,11 @@ fn run(options: &mut Options) -> Result<()> {
         report!("提示：素材缺少完整 IMU/EIS 时序，回退到静态出厂标定几何（跳过动态增稳）");
     }
 
-    let source_bits = slave_stream.bit_depth();
+    let source_bits = if options.decoder_output.is_some() {
+        10
+    } else {
+        slave_stream.bit_depth()
+    };
     let fps_reduced = master_stream.average_frame_rate.reduced();
     let (fps_num, fps_den) = if fps_reduced.numerator > 0 && fps_reduced.denominator > 0 {
         (fps_reduced.numerator as u32, fps_reduced.denominator as u32)
@@ -1245,7 +1274,7 @@ fn run(options: &mut Options) -> Result<()> {
         transcode: true,
         color_adjust: options.color_adjust,
         global_rotation: effective_global_rotation,
-        color: slave_stream.color,
+        color: options.decoder_output.unwrap_or(slave_stream.color),
         output_color: Some(output_color),
         decode_bits_per_sample: source_bits,
         ..Default::default()
@@ -1346,6 +1375,7 @@ fn run(options: &mut Options) -> Result<()> {
             configuration: hvcc.to_vec(),
             output_domain: target_domain,
             color: slave_stream.color,
+            output_color: options.decoder_output,
         };
         for reg in machine.registry().candidates(capabilities::VIDEO_DECODING) {
             if let Ok(factory) = machine
@@ -1858,6 +1888,7 @@ fn run(options: &mut Options) -> Result<()> {
             configuration: stream.hvcc.clone(),
             output_domain: decode_domain,
             color: stream.color,
+            output_color: options.decoder_output,
         };
         session.open_decoder(eye_id, &dec_request)?;
     }

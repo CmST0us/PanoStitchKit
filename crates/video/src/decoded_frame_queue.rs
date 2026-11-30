@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use pano_contracts::{
     ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, Completion, DecodedPicture,
-    ImageDescriptor, ImageSurface, P010Buffer, ReceiveOutcome, Rect, ResourceAccess,
-    ResourceDomainId, SampleType, TransferFunction,
+    ImageDescriptor, ImageSurface, P010Buffer, ReceiveOutcome, Rect, ResourceDomainId, SampleType,
+    TransferFunction,
 };
 use pano_core::{Error, ErrorCode, MediaTime, Result, domain};
 use pano_interop_dmabuf::{AdoptedDmaBufTable, Image, describe_image};
@@ -36,6 +36,8 @@ pub struct QueuedDecodedFrame {
     pub duration: MediaTime,
     /// 主机 P010 载荷。
     pub host: Option<Arc<P010Buffer>>,
+    /// Signal carried by the decoded host frame, when supplied by its decoder.
+    pub host_color: Option<pano_contracts::ColorSpec>,
     /// 原生 DMA-BUF 载荷。
     pub native: Option<Arc<Image>>,
     /// 已发布的面。
@@ -272,44 +274,10 @@ impl DecodedFrameQueue {
         let (Payload::Host(pool), Some(host)) = (&self.payload, &frame.host) else {
             return Err(internal("hostP010 配置却拿到一帧没有主机存储的输出"));
         };
-        // 载荷自己声明的尺寸必须与它的存储对得上，否则下面按行拷贝会越界。
-        host.view().validate()?;
-        let descriptor = p010_descriptor(host.width, host.height);
+        let descriptor = descriptor_of(frame)?;
         let lease = pool.acquire_image(&descriptor)?;
-        {
-            let access = HostResourceAccess::new(Arc::clone(pool));
-            let view = access.map_output(&lease, &descriptor)?;
-            let luma = view.plane(0)?;
-            let chroma = view.plane(1)?;
-
-            // **逐行拷。** 当前的主机池行跨度总是紧密排列，与整块拷贝语义相同；但那是池的
-            // 实现细节而不是契约。
-            let width = descriptor.width as usize;
-            let row_bytes = width * size_of::<u16>();
-            if luma.row_stride < row_bytes || chroma.row_stride < row_bytes {
-                return Err(internal("主机池的行跨度小于 P010 一行的字节数"));
-            }
-            for row in 0..descriptor.height as usize {
-                let source = host.luma[row * width..(row + 1) * width]
-                    .as_ptr()
-                    .cast::<u8>();
-                let target = luma.data.wrapping_add(row * luma.row_stride);
-                // SAFETY: 映射在本块内有效，`map_output` 已核对描述不超出分配，所以第 `row`
-                // 行的 `row_bytes` 字节落在映射内；源切片恰有 `row_bytes` 字节；两者属于
-                // 不同的分配。
-                unsafe { core::ptr::copy_nonoverlapping(source, target, row_bytes) };
-            }
-            for row in 0..chroma.height as usize {
-                let source = host.chroma[row * width..(row + 1) * width]
-                    .as_ptr()
-                    .cast::<u8>();
-                let target = chroma.data.wrapping_add(row * chroma.row_stride);
-                // SAFETY: 同上；色度平面有 `chroma.height` 行，每行 `row_bytes` 字节。
-                unsafe { core::ptr::copy_nonoverlapping(source, target, row_bytes) };
-            }
-        }
-        let published = lease.publish(Completion::immediate())?;
-        Ok(ImageSurface::new(descriptor, published))
+        let access = HostResourceAccess::new(Arc::clone(pool));
+        pano_provider_host::image_view::publish_p010(host, &descriptor, &access, lease)
     }
 }
 
@@ -319,7 +287,11 @@ fn descriptor_of(frame: &QueuedDecodedFrame) -> Result<ImageDescriptor> {
         return Ok(*frame.surface.descriptor());
     }
     if let Some(host) = &frame.host {
-        return Ok(p010_descriptor(host.width, host.height));
+        let mut descriptor = p010_descriptor(host.width, host.height);
+        if let Some(color) = frame.host_color {
+            descriptor.color = color;
+        }
+        return Ok(descriptor);
     }
     if let Some(native) = &frame.native {
         // 原生帧的描述由那块缓冲说：`describe_image` 是唯一的翻译处。

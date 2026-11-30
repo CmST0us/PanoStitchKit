@@ -32,6 +32,8 @@ mod video_toolbox;
 #[cfg(not(target_vendor = "apple"))]
 pub use unavailable::{HevcDecoder, video_toolbox_available};
 #[cfg(target_vendor = "apple")]
+pub(crate) use video_toolbox::copy_to_host;
+#[cfg(target_vendor = "apple")]
 pub use video_toolbox::{HevcDecoder, video_toolbox_available};
 
 /// 解码器配置。
@@ -42,6 +44,8 @@ pub struct HevcDecoderConfig {
     /// 解码输出的附件不完整时用它补齐。必须显式给，不默认 BT.709——默认值会把
     /// "调用方没想清楚"变成一个看起来正常的结果。
     pub color: ColorSpec,
+    /// Optional color conversion before publishing decoded frames.
+    pub output_color: Option<ColorSpec>,
     /// 为 false 时允许软件解码器。产品路径应保持 true。
     pub require_hardware: bool,
     /// 为 true 时保留 `CVPixelBuffer`，不拷到主机。
@@ -53,6 +57,7 @@ impl Default for HevcDecoderConfig {
         Self {
             parameter_sets: ParameterSets::default(),
             color: ColorSpec::default(),
+            output_color: None,
             require_hardware: true,
             retain_native: false,
         }

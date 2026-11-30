@@ -162,6 +162,7 @@ typedef struct PanoHdrPreview PanoHdrPreview;
 PanoHdrPreview *pano_wb_hdr_monitor_new(const char *root, uint32_t recovery, bool avata, PanoColorGrade grade, uint32_t output_mode);
 bool pano_wb_hdr_monitor_render(PanoHdrPreview *handle, uint32_t w, uint32_t h, uint64_t frame, uint8_t *rgba, size_t count);
 void pano_wb_hdr_monitor_free(PanoHdrPreview *handle);
+uint32_t pano_wb_color_atlas(uint32_t recovery, bool avata, PanoColorGrade grade, uint32_t output_mode, float *dst, size_t count, uint32_t *size);
 uint32_t pano_wb_color_table(uint32_t recovery, bool avata, PanoColorGrade grade, uint32_t output_mode, float *dst, size_t count);
 int32_t pano_wb_start_export_with_mode(PanoWorkbench *wb, const PanoExportRequestC *req, int32_t stitch_mode);
 void pano_wb_cancel_export(PanoWorkbench *wb);

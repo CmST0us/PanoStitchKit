@@ -203,10 +203,10 @@ unsafe fn description_atom(
     let value = unsafe { sys::CFDictionaryGetValue(extension.cast(), atom_key.get().cast()) };
     // SAFETY: 纯查询。
     let data_type = unsafe { sys::CFDataGetTypeID() };
-    // SAFETY: 非空时 `value` 是有效的 CF 对象。
     if value.is_null() {
         return Ok(None);
     }
+    // SAFETY: 非空时 `value` 是有效的 CF 对象。
     if unsafe { sys::CFGetTypeID(value) } != data_type {
         return Err(platform_error(
             ErrorCode::InvalidFormat,

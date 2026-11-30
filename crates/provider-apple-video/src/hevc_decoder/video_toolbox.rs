@@ -47,7 +47,7 @@ fn dimensions_are_valid(width: u32, height: u32) -> bool {
 /// **在回调里就拷**，而不是像旧实现那样留住 `CVPixelBuffer` 之后再拷。主机这一路只交出
 /// host 帧，留住那个 buffer 没有意义——而留住它就要管它的生存期，那是原生那一路的事。
 /// 拷贝的字节与旧实现一致，只是时机不同。
-fn copy_to_host(buffer: &NativePixelBuffer) -> Result<P010Buffer> {
+pub(crate) fn copy_to_host(buffer: &NativePixelBuffer) -> Result<P010Buffer> {
     let is_p010 = buffer.is_p010();
     let is_nv12 = buffer.is_nv12();
     if !is_p010 && !is_nv12 {
@@ -138,6 +138,7 @@ struct CallbackState {
 
 /// 回调的 refcon 指向的共享状态。
 struct DecoderShared {
+    transfer: Option<Mutex<crate::pixel_transfer::PixelTransfer>>,
     color: ColorSpec,
     retain_native: bool,
     state: Mutex<CallbackState>,
@@ -169,6 +170,17 @@ impl DecoderShared {
         let Some(buffer) = retained.filter(|_| flags & sys::kVTDecodeInfo_FrameDropped == 0) else {
             self.fail("VideoToolbox 丢弃了解码帧".to_owned());
             return;
+        };
+        let buffer = if let Some(transfer) = &self.transfer {
+            match lock(transfer).convert(&buffer) {
+                Ok(converted) => converted,
+                Err(error) => {
+                    self.fail(error.message().to_owned());
+                    return;
+                }
+            }
+        } else {
+            buffer
         };
         let mut frame = DecodedFrame {
             presentation_time: from_cm_time(pts, clocks::PRESENTATION),
@@ -209,6 +221,7 @@ impl DecoderShared {
             };
             frame.native = Some(buffer);
         } else {
+            frame.descriptor.color = self.color;
             match copy_to_host(&buffer) {
                 Ok(host) => frame.host = Some(Arc::new(host)),
                 Err(error) => {
@@ -419,7 +432,14 @@ impl HevcDecoder {
         };
 
         let shared = Arc::new(DecoderShared {
-            color: config.color,
+            transfer: config
+                .output_color
+                .map(|target| {
+                    crate::pixel_transfer::PixelTransfer::through_rgb_half(width, height, config.color, target)
+                        .map(Mutex::new)
+                })
+                .transpose()?,
+            color: config.output_color.unwrap_or(config.color),
             retain_native: config.retain_native,
             state: Mutex::new(CallbackState::default()),
         });

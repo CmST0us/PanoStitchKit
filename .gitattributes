@@ -1,5 +1,7 @@
 # Required runtime payloads are ordinary Git blobs, never LFS pointers.
 resources/** -filter
+# Preserve the vendor LUT bytes used by the resource manifest.
+resources/studio/filter/LUT/**/*.cube -text -whitespace
 resources/**/*.bin binary
 resources/**/*.eng.enc binary
 resources/models/*.rknn binary

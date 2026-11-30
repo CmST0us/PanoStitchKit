@@ -1,0 +1,24 @@
+{
+  "objectType": "filter",
+  "version": 0,
+  "filter": {
+    "slug": "LOG_Pocket4P_DLog",
+    "service": "mika.style_json",
+    "input": "filter.json",
+    "file": 1,
+    "parameters": [
+      {
+        "identifier": "style_factor",
+        "title": "Strength",
+        "type": "float",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 1,
+        "mutable": 0
+      }
+    ],
+    "properties": {
+      "priority": 2600
+    }
+  }
+}

@@ -6,7 +6,7 @@ layout(location = 0) out vec4 fragColor;
 layout(std140, binding = 0) uniform PanoUniforms {
     vec4 u_cam;     // x: yaw_rad, y: pitch_rad, z: roll_rad, w: fov_rad
     vec4 u_view;    // x: aspect, y: mode (0=persp/gen_persp,1=equidist,2=stereo,3=equirect,4=seam,5=fisheye,6=minimap), z: ab_split (<0 off), w: flip_y
-    vec4 u_color;   // x: exposure (-2..2), y: contrast (-0.5..0.5), z: saturation (-0.5..0.5), w: temp (-1..1)
+    vec4 u_color;   // x: color LUT edge length
     vec4 u_flags;   // x: 0 raw, 1 trilinear, 2 tetrahedral, 3 neural, y: show_roi (0/1), z: source_kind (0=eq,1=seam,2=fisheye), w: has_frame (0/1)
     vec4 u_texSize; // x: tex_w, y: tex_h, z: 1.0/tex_w, w: 1.0/tex_h
     vec4 u_lens;    // x: eyez (0..1 spherical offset anti-stretch), y: roi_aspect, zw: reserved
@@ -68,8 +68,12 @@ vec3 sampleEquirect(float lon, float lat) {
     return clamp(col, 0.0, 1.0);
 }
 
+vec2 gradeUv(vec2 rg, float slice) {
+    vec2 tile = vec2(mod(slice, 8.0), floor(slice / 8.0));
+    return (tile * u_color.x + rg + 0.5) / vec2(512.0, 512.0);
+}
 vec3 gradeNode(ivec3 p) {
-    return texture(u_grade, (vec2(p.z * 33 + p.x, p.y) + 0.5) / vec2(1089.0, 33.0)).rgb;
+    return texture(u_grade, gradeUv(vec2(p.xy), float(p.z))).rgb;
 }
 
 vec3 applyGrade(vec3 c, bool isRawSide) {
@@ -78,9 +82,9 @@ vec3 applyGrade(vec3 c, bool isRawSide) {
         return c;
     }
     if (u_flags.x < 0.5 || u_flags.x > 2.5) return c;
-    vec3 p = c * 32.0;
+    vec3 p = c * (u_color.x - 1.0);
     if (u_flags.x > 1.5) {
-        ivec3 lo = min(ivec3(p), ivec3(31));
+        ivec3 lo = min(ivec3(p), ivec3(int(u_color.x) - 2));
         vec3 w = p - vec3(lo);
         ivec3 order = w.r > w.g ? (w.g > w.b ? ivec3(0,1,2) : w.r > w.b ? ivec3(0,2,1) : ivec3(2,0,1))
                                 : (w.r > w.b ? ivec3(1,0,2) : w.g > w.b ? ivec3(1,2,0) : ivec3(2,1,0));
@@ -90,8 +94,8 @@ vec3 applyGrade(vec3 c, bool isRawSide) {
              + (w[order.y]-w[order.z])*gradeNode(second) + w[order.z]*gradeNode(lo+ivec3(1));
     }
     float slice = floor(p.z);
-    vec2 uv = (vec2(slice * 33.0 + p.x, p.y) + 0.5) / vec2(1089.0, 33.0);
-    vec2 next = uv + vec2(min(1.0, 32.0 - slice) / 33.0, 0.0);
+    vec2 uv = gradeUv(p.xy, slice);
+    vec2 next = gradeUv(p.xy, min(slice + 1.0, u_color.x - 1.0));
     return mix(texture(u_grade, uv).rgb, texture(u_grade, next).rgb, fract(p.z));
 }
 

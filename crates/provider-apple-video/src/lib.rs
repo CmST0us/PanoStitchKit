@@ -29,6 +29,8 @@
 pub mod hevc_decoder;
 pub mod hevc_encoder;
 pub mod native;
+#[cfg(target_vendor = "apple")]
+pub mod pixel_transfer;
 pub mod video_codec;
 
 #[cfg(target_vendor = "apple")]

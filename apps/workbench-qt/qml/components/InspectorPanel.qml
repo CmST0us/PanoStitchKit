@@ -1093,7 +1093,7 @@ Rectangle {
                             onActivated: if (root.controller) root.controller.colorOutput = colorPane.displayIndex + 4 * currentIndex
                         }
                         ToggleSwitch {
-                            width: parent.width; label: "D-Log M → Rec.709"
+                            width: parent.width; label: "Log 色彩还原 → Rec.709"
                             checked: root.controller ? root.controller.dlogLut : false
                             onToggled: function(c) { if (root.controller) root.controller.dlogLut = c }
                         }

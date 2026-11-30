@@ -200,6 +200,7 @@ mod apple_compat_tests {
         let mut decoder = HevcDecoder::create(&HevcDecoderConfig {
             parameter_sets: params,
             color,
+            output_color: None,
             require_hardware: true,
             retain_native: false,
         })?;
@@ -273,6 +274,7 @@ mod apple_compat_tests {
             let mut decoder = HevcDecoder::create(&HevcDecoderConfig {
                 parameter_sets: params,
                 color,
+                output_color: None,
                 require_hardware: true,
                 retain_native: true,
             })?;

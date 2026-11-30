@@ -733,13 +733,14 @@ impl WorkbenchEngine {
                     th = thumb_h;
                 }
                 if !thumb_rgba.is_empty()
-                    && let Ok(color) = ColorPipeline::resolve_for_clip(
+                    && let Ok(color) = ColorPipeline::resolve_for_camera(
                         "auto",
                         metadata.color_mode(),
                         metadata.is_avata_360(),
                         dinfo.camera_streams[0].color,
                         ColorGrade::default(),
                         software_sdr,
+                        &metadata.clip.product_name,
                     )
                     && let Some(lut) = color.lut
                 {
@@ -826,13 +827,14 @@ impl WorkbenchEngine {
             single.retain_video_only();
             if let Ok(Some(frame)) = single.read_next_video_frame() {
                 p010_to_rgba8_scaled(&frame.p010, frame.color, thumb_w, thumb_h, &mut thumb_rgba);
-                if let Ok(color) = ColorPipeline::resolve_for_clip(
+                if let Ok(color) = ColorPipeline::resolve_for_camera(
                     "auto",
                     metadata.color_mode(),
                     avata,
                     frame.color,
                     ColorGrade::default(),
                     software_sdr,
+                    &metadata.clip.product_name,
                 ) && let Some(lut) = color.lut
                 {
                     lut.apply_rgba8_in_place(&mut thumb_rgba);

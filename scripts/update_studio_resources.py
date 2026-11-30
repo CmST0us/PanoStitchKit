@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MANIFEST_1241 = "29d30955c0880015badc11c9eb6ab31be3c1ffe4dfe5d55f7dcf07e64ec1e695"
+MANIFEST_1241 = "ba7377b0757a49a197126515af73d71ba1e3398b0b1c8385e4f8b51cb4345beb"
 BUNDLED = Path(__file__).resolve().parents[1] / "resources" / "studio"
 
 DERIVED_MASKS = [
@@ -37,6 +37,9 @@ DERIVED_MASKS = [
 PANO_LUT_DIRS = [
     "LOG_Osmo360_DLogM",
     "LOG_Avata360_DLogM",
+    "LOG_Mavic3_DLog",
+    "LOG_Pocket4P_DLog",
+    "LOG_Pocket4P_DLog2",
 ]
 
 
@@ -208,7 +211,7 @@ def extract(contents: Path, out_dir: Path, version: str, build: str) -> None:
 | `nnhdr.framework/Resources/` | SDR → BT.2020 / ST.2084 PQ 的 Core ML、MNN 模型与配套数据 |
 | `ml_fis.framework/` | 高精度拼接的模型与配置 |
 | `filter/FT_DeNoise/` | 视频空时域与 AI 神经网络降噪参数表及模型数据（`10.1.0` / `53.0.0` / `nnres`） |
-| `filter/LUT/` | DJI Osmo 360 与 Avata 360 官方 `D-Log M → Rec.709` `.cube` 3D LUT |
+| `filter/LUT/` | Studio 原版 D-Log M、两种机型 D-Log 与 Pocket 4P D-Log2 的 Rec.709 还原 LUT |
 | `filter/ColorManagement/project_33.rgb16le` | 用 Studio 原版 10-bit HEVC 工程导出标定的 20 张 33³ 色彩变换，16-bit RGB |
 | `SHA256SUMS` | 本目录全部运行文件的校验值 |
 

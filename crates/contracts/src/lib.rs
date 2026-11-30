@@ -48,7 +48,7 @@ pub use global_rotation::{
     GlobalRotation3, finite_non_degenerate_rotation, validate_global_rotation,
 };
 pub use image::{
-    ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, ImageDescriptor,
+    ChannelOrder, ChromaLocation, ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, ImageDescriptor,
     ImageSurface, MappedImageView, MappedPlane, Rect, SampleType, TransferFunction,
     bytes_per_pixel, image_byte_size,
 };

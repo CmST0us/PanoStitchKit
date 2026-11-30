@@ -31,6 +31,96 @@ pub fn dlog_m_lut(avata: bool) -> Result<&'static CubeLut3D> {
         .map_err(Clone::clone)
 }
 
+/// Canonical LUTs shared by the identically calibrated Studio camera packages.
+pub(crate) fn log_lut(preset: ColorTransferPreset) -> Result<&'static CubeLut3D> {
+    const POCKET: &str = include_str!(
+        "../../../resources/studio/filter/LUT/LOG_Pocket4P_DLog/DJI OSMO Pocket 4P D-Log to Rec.709 V1.0 size33.cube"
+    );
+    const MAVIC3: &str = include_str!(
+        "../../../resources/studio/filter/LUT/LOG_Mavic3_DLog/DJI Mavic 3 D-Log to Rec.709 V1.cube"
+    );
+    const LOG2: &str = include_str!(
+        "../../../resources/studio/filter/LUT/LOG_Pocket4P_DLog2/DJI OSMO Pocket 4P D-Log2 to Rec.709 V1.0 size65.cube"
+    );
+    static TABLES: [OnceLock<Result<CubeLut3D>>; 3] = [const { OnceLock::new() }; 3];
+    let (index, text) = match preset {
+        ColorTransferPreset::DLogToRec709 => (0, POCKET),
+        ColorTransferPreset::Mavic3DLogToRec709 => (1, MAVIC3),
+        ColorTransferPreset::DLog2ToRec709 => (2, LOG2),
+        _ => return Err(invalid_display()),
+    };
+    TABLES[index]
+        .get_or_init(|| {
+            let mut cube = CubeLut3D::parse_str(text)?;
+            cube.tetrahedral = true;
+            // Studio's recovery filter interpolates a 64³ texture. Its nodes are sampled
+            // tetrahedrally from each camera cube, including the 65³ D-Log 2 package.
+            let size = 64;
+            let mut table = Vec::with_capacity(size * size * size);
+            for b in 0..size {
+                for g in 0..size {
+                    for r in 0..size {
+                        table.push(cube.sample([r, g, b].map(|v| v as f32 / (size - 1) as f32)));
+                    }
+                }
+            }
+            Ok(CubeLut3D {
+                size,
+                table,
+                tetrahedral: false,
+                ..cube
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Select the Mavic 3 family recovery package from the camera's product name.
+pub fn uses_mavic3_dlog(product: &str) -> bool {
+    let model = product.to_ascii_lowercase().replace([' ', '-'], "");
+    model.trim_start_matches("dji").starts_with("mavic3")
+}
+
+impl ColorTransferPreset {
+    /// Resolve an explicit or automatic camera recovery. Custom cube paths have no preset.
+    pub fn for_clip(
+        spec: &str,
+        mode: Option<ColorMode>,
+        source: ColorSpec,
+        product: &str,
+    ) -> Option<Self> {
+        let preset = match spec.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" => Some(ColorTransferPreset::None),
+            "dlog-m" | "dlog_m" | "d-log-m" | "dlogm" => Some(ColorTransferPreset::DLogMToRec709),
+            "dlog2" | "d-log2" | "d-log 2" => Some(ColorTransferPreset::DLog2ToRec709),
+            "dlog-mavic3" => Some(ColorTransferPreset::Mavic3DLogToRec709),
+            "dlog" | "d-log" => Some(ColorTransferPreset::DLogToRec709),
+            "hlg" => Some(ColorTransferPreset::HlgToRec709),
+            "pq" => Some(ColorTransferPreset::PqToRec709),
+            "auto" => Some(match source.transfer {
+                TransferFunction::Hlg => ColorTransferPreset::HlgToRec709,
+                TransferFunction::Pq => ColorTransferPreset::PqToRec709,
+                _ => ColorTransferPreset::from_color_mode(mode),
+            }),
+            _ => None,
+        };
+        match preset {
+            Some(ColorTransferPreset::DLogToRec709) if uses_mavic3_dlog(product) => {
+                Some(ColorTransferPreset::Mavic3DLogToRec709)
+            }
+            other => other,
+        }
+    }
+
+    /// Whether Studio applies a standard D-Log recovery in its RGB-half working space.
+    pub fn uses_log_working_rgb(self) -> bool {
+        matches!(
+            self,
+            Self::DLogToRec709 | Self::Mavic3DLogToRec709 | Self::DLog2ToRec709
+        )
+    }
+}
+
 /// Workbench grade in its UI units (EV, percent, percent, kelvin).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -123,21 +213,22 @@ impl ColorPipeline {
         grade: ColorGrade,
         software_sdr: bool,
     ) -> Result<Self> {
+        Self::resolve_for_camera(spec, mode, avata, source, grade, software_sdr, "")
+    }
+
+    /// Resolve a clip including its camera-specific D-Log calibration.
+    pub fn resolve_for_camera(
+        spec: &str,
+        mode: Option<ColorMode>,
+        avata: bool,
+        source: ColorSpec,
+        grade: ColorGrade,
+        software_sdr: bool,
+        product: &str,
+    ) -> Result<Self> {
         grade.validate()?;
         let spec = spec.trim();
-        let preset = match spec.to_ascii_lowercase().as_str() {
-            "" | "none" | "off" => Some(ColorTransferPreset::None),
-            "dlog-m" | "dlog_m" | "d-log-m" | "dlogm" => Some(ColorTransferPreset::DLogMToRec709),
-            "dlog" | "d-log" => Some(ColorTransferPreset::DLogToRec709),
-            "hlg" => Some(ColorTransferPreset::HlgToRec709),
-            "pq" => Some(ColorTransferPreset::PqToRec709),
-            "auto" => Some(match source.transfer {
-                TransferFunction::Hlg => ColorTransferPreset::HlgToRec709,
-                TransferFunction::Pq => ColorTransferPreset::PqToRec709,
-                _ => ColorTransferPreset::from_color_mode(mode),
-            }),
-            _ => None,
-        };
+        let preset = ColorTransferPreset::for_clip(spec, mode, source, product);
         let mut lut = match preset {
             Some(ColorTransferPreset::None) => None,
             Some(ColorTransferPreset::DLogMToRec709) => Some(dlog_m_lut(avata)?.clone()),
@@ -159,7 +250,7 @@ impl ColorPipeline {
                 )?
                 .clone(),
             ),
-            Some(other) => Some(CubeLut3D::from_preset(other, 33)?),
+            Some(log) => Some(log_lut(log)?.clone()),
             None => Some(CubeLut3D::load_file(Path::new(spec))?),
         };
         if grade != ColorGrade::default() {
@@ -396,6 +487,40 @@ impl ColorPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_modes_select_the_standard_camera_package() -> Result<()> {
+        let signal = DisplayTarget::Rec709.color();
+        use ColorTransferPreset::{DLog2ToRec709, DLogToRec709, Mavic3DLogToRec709};
+        for (name, mode, product, expected) in [
+            (
+                "auto",
+                Some(ColorMode::DLog),
+                "DJI Mavic 3 Classic",
+                Mavic3DLogToRec709,
+            ),
+            ("dlog", None, "Mavic 3 Pro Cine", Mavic3DLogToRec709),
+            ("dlog", None, "DJI Mavic 4 Pro", DLogToRec709),
+            ("dlog", None, "", DLogToRec709),
+            ("dlog-mavic3", None, "", Mavic3DLogToRec709),
+            (
+                "auto",
+                Some(ColorMode::DLog2),
+                "Osmo Pocket 4P",
+                DLog2ToRec709,
+            ),
+            ("dlog2", None, "", DLog2ToRec709),
+        ] {
+            assert_eq!(
+                ColorTransferPreset::for_clip(name, mode, signal, product),
+                Some(expected)
+            );
+            let lut = log_lut(expected)?;
+            assert_eq!(lut.size, 64);
+            assert!(!lut.tetrahedral);
+        }
+        Ok(())
+    }
 
     #[test]
     fn auto_recovers_from_the_camera_specific_official_cube_before_grading() -> Result<()> {

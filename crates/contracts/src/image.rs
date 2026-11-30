@@ -150,6 +150,26 @@ pub enum ColorRange {
     Full,
 }
 
+/// Location of a 4:2:0 chroma sample relative to its luma block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChromaLocation {
+    /// The decoder supplied no location.
+    #[default]
+    Unspecified,
+    /// Co-sited with the left column, vertically centered.
+    Left,
+    /// Centered on both axes.
+    Center,
+    /// Co-sited with the top-left luma sample.
+    TopLeft,
+    /// Centered on the top row.
+    Top,
+    /// Co-sited with the bottom-left luma sample.
+    BottomLeft,
+    /// Centered on the bottom row.
+    Bottom,
+}
+
 /// 颜色学。
 ///
 /// 四项分别声明，不用一个"色彩空间"枚举打包——BT.709 的 primaries 配 linear transfer

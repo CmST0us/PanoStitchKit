@@ -25,6 +25,9 @@ use pano_provider_host::{
     resource_pool::HostResourcePool,
 };
 
+#[cfg(target_os = "macos")]
+use pano_provider_apple_video::pixel_transfer::PixelTransfer;
+
 use crate::{Options, parse_reframe_keyframes, semi_planar};
 
 pub(crate) fn run_single_stream_export(
@@ -131,11 +134,29 @@ pub(crate) fn run_single_stream_export(
         reader.retain_video_only();
         let mut stdout = io::stdout().lock();
         let mut rgba = Vec::with_capacity(out_w * out_h * 4);
+        #[cfg(target_os = "macos")]
+        let mut transfer = options
+            .decoder_output
+            .map(|target| {
+                PixelTransfer::through_rgb_half(info.width, info.height, info.color, target)
+            })
+            .transpose()?;
         let mut count = 0usize;
         while let Some(frame) = reader.read_next_video_frame()? {
             if options.frame_pairs > 0 && count >= options.frame_pairs {
                 break;
             }
+            #[cfg(target_os = "macos")]
+            let frame =
+                if let (Some(transfer), Some(target)) = (&mut transfer, options.decoder_output) {
+                    pano_container_osv::DecodedSingleFrame {
+                        p010: transfer.convert_host(&frame.p010, frame.chroma_location)?,
+                        color: target,
+                        ..frame
+                    }
+                } else {
+                    frame
+                };
             p010_to_rgba8_scaled(
                 &frame.p010,
                 frame.color,
@@ -274,6 +295,20 @@ pub(crate) fn run_single_stream_export(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let working_signal = options
+        .decoder_output
+        .or(options.studio_log_rgb.then_some(info.color));
+    #[cfg(target_os = "macos")]
+    let mut rgb_input = working_signal
+        .map(|target| PixelTransfer::to_rgb_half(info.width, info.height, info.color, target))
+        .transpose()?;
+    #[cfg(target_os = "macos")]
+    let mut rgb_output = (working_signal.is_some()
+        && ten_bit
+        && out_color == pano_camera_dji::DisplayTarget::Rec709.color())
+    .then(|| PixelTransfer::new(out_desc.width, out_desc.height, out_color, out_color))
+    .transpose()?;
     let mut host_denoiser = if options.denoise != DenoiseLevel::Off && !options.viewport {
         let fps_f32 = (fps_num as f32) / (fps_den.max(1) as f32);
         let schema = metadata.map_or("oq101", |m| m.product_schema.as_str());
@@ -364,15 +399,23 @@ pub(crate) fn run_single_stream_export(
                 if options.frame_pairs > 0 && video_in >= options.frame_pairs {
                     break;
                 }
-                let camera = reframe_track
-                    .as_ref()
-                    .map(|t| t.camera_at(video_in as u64));
+                let camera = reframe_track.as_ref().map(|t| t.camera_at(video_in as u64));
+                #[cfg(target_os = "macos")]
+                let working_rgb = rgb_input
+                    .as_mut()
+                    .map(|t| t.decode_rgb(&frame.p010, frame.chroma_location))
+                    .transpose()?;
+                #[cfg(not(target_os = "macos"))]
+                let working_rgb: Option<Vec<[f32; 3]>> = None;
                 let surface = render_erp_frame_to_semi_planar(
                     &allocator,
                     &access,
                     &out_desc,
                     ten_bit,
                     &frame.p010,
+                    working_rgb,
+                    #[cfg(target_os = "macos")]
+                    rgb_output.as_mut(),
                     frame.color,
                     camera,
                     video_in as u32,
@@ -449,6 +492,8 @@ fn render_erp_frame_to_semi_planar(
     out_desc: &ImageDescriptor,
     ten_bit: bool,
     src_p010: &P010Buffer,
+    working_rgb: Option<Vec<[f32; 3]>>,
+    #[cfg(target_os = "macos")] rgb_output: Option<&mut PixelTransfer>,
     src_color: ColorSpec,
     reframe: Option<ReframeCamera>,
     frame_index: u32,
@@ -458,7 +503,18 @@ fn render_erp_frame_to_semi_planar(
 ) -> Result<ImageSurface> {
     let out_w = out_desc.width as usize;
     let out_h = out_desc.height as usize;
-    let mut rgb_planar = vec![[0.0_f32; 3]; out_w * out_h];
+    if ten_bit
+        && working_rgb.is_none()
+        && src_color == out_desc.color
+        && reframe.is_none()
+        && denoiser.is_none()
+        && hdr.is_none()
+        && lut.is_none()
+        && (src_p010.width, src_p010.height) == (out_desc.width, out_desc.height)
+    {
+        let lease = allocator.allocate_image(out_desc, Access::HOST_MAPPABLE)?;
+        return pano_provider_host::image_view::publish_p010(src_p010, out_desc, access, lease);
+    }
 
     let reframe_mat = if let Some(cam) = &reframe {
         Some(cam.compose_reframe_matrix(&GlobalRotation3::default())?)
@@ -469,39 +525,59 @@ fn render_erp_frame_to_semi_planar(
 
     // 1. 行并行球面重投影/双线性采样。
     let decode = pano_contracts::ycbcr_parameters(src_color, 10);
-    let rgb_ptr = rgb_planar.as_mut_ptr() as usize;
-    parallel_for_rows(out_h, |row_begin, row_end| {
-        for dy in row_begin..row_end {
-            // SAFETY: 每行 `[dy * out_w .. (dy + 1) * out_w]` 严格不重叠，由行区间独占写。
-            let dst_row = unsafe {
-                core::slice::from_raw_parts_mut(
-                    (rgb_ptr as *mut [f32; 3]).wrapping_add(dy * out_w),
-                    out_w,
-                )
-            };
-            let ndc_y = ((dy as f32 + 0.5) / (out_h as f32)) * 2.0 - 1.0;
-            let vv_direct = (dy as f32 + 0.5) / (out_h as f32);
-            for (dx, dst_px) in dst_row.iter_mut().enumerate() {
-                let (u_erp, v_erp) = if let (Some(cam), Some(m)) = (&reframe, &reframe_mat) {
-                    let ndc_x = ((dx as f32 + 0.5) / (out_w as f32)) * 2.0 - 1.0;
-                    let d_cam = cam.camera_ray(ndc_x, ndc_y, aspect);
-                    let rx = m[0] * d_cam[0] + m[1] * d_cam[1] + m[2] * d_cam[2];
-                    let ry = m[3] * d_cam[0] + m[4] * d_cam[1] + m[5] * d_cam[2];
-                    let rz = m[6] * d_cam[0] + m[7] * d_cam[1] + m[8] * d_cam[2];
-                    let inv_len = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-8).recip();
-                    let (nx, ny, nz) = (rx * inv_len, ry * inv_len, rz * inv_len);
-                    let lon = ny.atan2(-nx);
-                    let lat = (-nz).clamp(-1.0, 1.0).asin();
-                    let u = (lon / TAU + 0.5).rem_euclid(1.0);
-                    let v = (0.5 - lat / PI).clamp(0.0, 1.0);
-                    (u, v)
-                } else {
-                    ((dx as f32 + 0.5) / (out_w as f32), vv_direct)
+    let direct_rgb =
+        reframe.is_none() && (out_desc.width, out_desc.height) == (src_p010.width, src_p010.height);
+    let mut working_rgb = working_rgb;
+    let mut rgb_planar = if let Some(rgb) = working_rgb.take_if(|_| direct_rgb) {
+        rgb
+    } else {
+        let mut rgb_planar = vec![[0.0_f32; 3]; out_w * out_h];
+        let rgb_ptr = rgb_planar.as_mut_ptr() as usize;
+        parallel_for_rows(out_h, |row_begin, row_end| {
+            for dy in row_begin..row_end {
+                // SAFETY: 每行 `[dy * out_w .. (dy + 1) * out_w]` 严格不重叠，由行区间独占写。
+                let dst_row = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (rgb_ptr as *mut [f32; 3]).wrapping_add(dy * out_w),
+                        out_w,
+                    )
                 };
-                *dst_px = sample_erp_p010_rgb(src_p010, &decode, u_erp, v_erp);
+                let ndc_y = ((dy as f32 + 0.5) / (out_h as f32)) * 2.0 - 1.0;
+                let vv_direct = (dy as f32 + 0.5) / (out_h as f32);
+                for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+                    let (u_erp, v_erp) = if let (Some(cam), Some(m)) = (&reframe, &reframe_mat) {
+                        let ndc_x = ((dx as f32 + 0.5) / (out_w as f32)) * 2.0 - 1.0;
+                        let d_cam = cam.camera_ray(ndc_x, ndc_y, aspect);
+                        let rx = m[0] * d_cam[0] + m[1] * d_cam[1] + m[2] * d_cam[2];
+                        let ry = m[3] * d_cam[0] + m[4] * d_cam[1] + m[5] * d_cam[2];
+                        let rz = m[6] * d_cam[0] + m[7] * d_cam[1] + m[8] * d_cam[2];
+                        let inv_len = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-8).recip();
+                        let (nx, ny, nz) = (rx * inv_len, ry * inv_len, rz * inv_len);
+                        let lon = ny.atan2(-nx);
+                        let lat = (-nz).clamp(-1.0, 1.0).asin();
+                        let u = (lon / TAU + 0.5).rem_euclid(1.0);
+                        let v = (0.5 - lat / PI).clamp(0.0, 1.0);
+                        (u, v)
+                    } else {
+                        ((dx as f32 + 0.5) / (out_w as f32), vv_direct)
+                    };
+                    *dst_px = if let Some(rgb) = &working_rgb {
+                        sample_erp_rgb(
+                            rgb,
+                            src_p010.width as usize,
+                            src_p010.height as usize,
+                            u_erp,
+                            v_erp,
+                        )
+                    } else {
+                        sample_erp_p010_rgb(src_p010, &decode, u_erp, v_erp)
+                    };
+                }
             }
-        }
-    });
+        });
+
+        rgb_planar
+    };
 
     // 1.5 可选空时域视频降噪（严格在 3D LUT 色彩转换之前执行，对齐 DJI Studio 管线顺序）。
     if let Some(dn) = denoiser {
@@ -529,6 +605,13 @@ fn render_erp_frame_to_semi_planar(
 
     if let Some(hdr) = hdr {
         hdr.render_rgb(out_w, out_h, &mut rgb_planar)?;
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(transfer) = rgb_output {
+        let frame = transfer.encode_rgb(&rgb_planar)?;
+        let lease = allocator.allocate_image(out_desc, Access::HOST_MAPPABLE)?;
+        return pano_provider_host::image_view::publish_p010(&frame, out_desc, access, lease);
     }
 
     // 2. 打包进主机域 P010 / NV12 双平面租约，使用目标矩阵与范围。
@@ -599,6 +682,29 @@ fn render_erp_frame_to_semi_planar(
     Ok(ImageSurface::new(*out_desc, published))
 }
 
+fn sample_erp_rgb(pixels: &[[f32; 3]], width: usize, height: usize, u: f32, v: f32) -> [f32; 3] {
+    let x = u.rem_euclid(1.) * width as f32 - 0.5;
+    let y = (v * height as f32 - 0.5).clamp(0., (height - 1) as f32);
+    let x0 = (x.floor() as isize).rem_euclid(width as isize) as usize;
+    let x1 = (x0 + 1) % width;
+    let y0 = y as usize;
+    let y1 = (y0 + 1).min(height - 1);
+    let mix = |a, b, t| a + (b - a) * t;
+    std::array::from_fn(|i| {
+        let top = mix(
+            pixels[y0 * width + x0][i],
+            pixels[y0 * width + x1][i],
+            x - x.floor(),
+        );
+        let bottom = mix(
+            pixels[y1 * width + x0][i],
+            pixels[y1 * width + x1][i],
+            x - x.floor(),
+        );
+        mix(top, bottom, y - y.floor())
+    })
+}
+
 #[inline]
 fn sample_erp_p010_rgb(
     p010: &P010Buffer,
@@ -656,4 +762,138 @@ fn sample_erp_p010_rgb(
     let cr_10 = (cr00 + (cr10 - cr00) * ctx) * (1.0 - cty) + (cr01 + (cr11 - cr01) * ctx) * cty;
 
     decode.decode_rgb(y_10, cb_10, cr_10)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod color_tests {
+    use super::*;
+    use pano_camera_dji::DisplayTarget;
+
+    // Centers of uniform BT.709 patches in DJI Studio 1.2.41 (34717) full-strength
+    // mika.lut2 exports. Includes the saturated Mavic 3 patch sensitive to LUT interpolation.
+    const SDR: [[u16; 3]; 4] = [
+        [398, 512, 512],
+        [552, 324, 518],
+        [478, 563, 782],
+        [784, 552, 483],
+    ];
+    fn chart(codes: &[[u16; 3]]) -> Result<P010Buffer> {
+        // VideoToolbox can choose a different precision path for thumbnail-sized buffers.
+        // Recreate the export chart's 1024×512 working surface.
+        let width = 1024;
+        let stripe = width / codes.len();
+        let mut frame = P010Buffer::allocate(width as u32, 512)?;
+        for (i, y) in frame.luma.iter_mut().enumerate() {
+            *y = codes[(i % width / stripe).min(codes.len() - 1)][0] << 6;
+        }
+        for (i, uv) in frame.chroma.chunks_exact_mut(2).enumerate() {
+            let code = codes[((2 * i) % width / stripe).min(codes.len() - 1)];
+            uv.copy_from_slice(&[code[1] << 6, code[2] << 6]);
+        }
+        Ok(frame)
+    }
+
+    fn check_centers(frame: &P010Buffer, expected: &[[u16; 3]], tolerance: u16) {
+        let width = frame.width as usize;
+        for (n, &reference) in expected.iter().enumerate() {
+            let x = (2 * n + 1) * width / (2 * expected.len()) & !1;
+            let actual = [
+                frame.luma[32 * width + x],
+                frame.chroma[16 * width + x],
+                frame.chroma[16 * width + x + 1],
+            ]
+            .map(|v| v >> 6);
+            assert!(
+                actual
+                    .into_iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.abs_diff(b) <= tolerance),
+                "patch {n}: {actual:?} vs {reference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_log_matches_studio_sdr10_exports() -> Result<()> {
+        let signal = DisplayTarget::Rec709.color();
+        let source = chart(&SDR)?;
+        let mut read = PixelTransfer::to_rgb_half(source.width, source.height, signal, signal)?;
+        let mut write = PixelTransfer::new(source.width, source.height, signal, signal)?;
+        let input = read.decode_rgb(&source, pano_contracts::ChromaLocation::Left)?;
+        for (spec, reference) in [
+            (
+                "dlog",
+                [
+                    [387, 512, 512],
+                    [684, 190, 498],
+                    [443, 675, 834],
+                    [916, 524, 495],
+                ],
+            ),
+            (
+                "dlog-mavic3",
+                [
+                    [385, 512, 510],
+                    [699, 162, 526],
+                    [258, 467, 954],
+                    [910, 522, 484],
+                ],
+            ),
+            (
+                "dlog2",
+                [
+                    [571, 512, 512],
+                    [874, 267, 485],
+                    [936, 511, 514],
+                    [937, 513, 511],
+                ],
+            ),
+        ] {
+            let mut options = Options {
+                color_lut: spec.to_owned(),
+                output_display: Some(DisplayTarget::Rec709),
+                ..Options::default()
+            };
+            let pipeline = crate::resolve_color(&mut options, None, signal, "hvc1")?;
+            assert!(options.studio_log_rgb);
+            let lut = pipeline.lut.ok_or_else(|| {
+                Error::new(domain::RUNTIME, ErrorCode::InternalError, "missing Log LUT")
+            })?;
+            let rgb: Vec<_> = input.iter().map(|v| lut.sample(*v)).collect();
+            check_centers(&write.encode_rgb(&rgb)?, &reference, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq_decoder_selects_studio_hvc1_transfer() -> Result<()> {
+        let signal = DisplayTarget::Pq1000.color();
+        let mut options = Options {
+            output_display: Some(DisplayTarget::Rec709),
+            ..Options::default()
+        };
+        let color = crate::resolve_color(&mut options, None, signal, "hvc1")?;
+        assert_eq!(options.decoder_output, Some(DisplayTarget::Rec709.color()));
+        assert!(color.lut.is_none());
+        let input = chart(&[[328, 678, 657], [322, 474, 892], [781, 553, 483]])?;
+        let mut transfer =
+            PixelTransfer::through_rgb_half(input.width, input.height, signal, color.output)?;
+        check_centers(
+            &transfer.convert_host(&input, pano_contracts::ChromaLocation::Left)?,
+            &[[312, 858, 915], [250, 410, 960], [858, 557, 317]],
+            0,
+        );
+        // Adjacent PQ patches from the Studio export expose a half-pixel chroma shift.
+        let edge = chart(&[[295, 554, 860], [568, 457, 400]])?;
+        let edge = transfer.convert_host(&edge, pano_contracts::ChromaLocation::Left)?;
+        let boundary = 144 * edge.width as usize + 512;
+        for (&value, reference) in edge.luma[boundary - 2..boundary + 2]
+            .iter()
+            .zip([250, 215, 712, 712]) {
+            assert!((value >> 6).abs_diff(reference) <= 2);
+        }
+        let software = crate::resolve_color(&mut options, None, signal, "hev1")?;
+        assert!(options.decoder_output.is_none() && software.lut.is_some());
+        Ok(())
+    }
 }

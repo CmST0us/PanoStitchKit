@@ -254,8 +254,19 @@ pub(crate) fn semi_planar_pixel_buffer_attributes(
     bits_per_sample: u8,
     range: ColorRange,
 ) -> Option<CfRef<sys::CFMutableDictionaryRef>> {
+    pixel_buffer_attributes(
+        width,
+        height,
+        semi_planar_pixel_format(bits_per_sample, range),
+    )
+}
+
+fn pixel_buffer_attributes(
+    width: u32,
+    height: u32,
+    pixel_format: sys::OSType,
+) -> Option<CfRef<sys::CFMutableDictionaryRef>> {
     let attributes = new_mutable_dictionary()?;
-    let pixel_format = semi_planar_pixel_format(bits_per_sample, range);
     if !set_dictionary_int(
         &attributes,
         sdk_constant!(kCVPixelBufferPixelFormatTypeKey),
@@ -304,14 +315,25 @@ pub fn create_semi_planar_pixel_buffer_pool(
     bits_per_sample: u8,
     range: ColorRange,
 ) -> pano_core::Result<sys::CVPixelBufferPoolRef> {
-    let attributes = semi_planar_pixel_buffer_attributes(width, height, bits_per_sample, range)
-        .ok_or_else(|| {
-            Error::new(
-                domain::PLATFORM,
-                ErrorCode::InternalError,
-                "无法构造半平面像素缓冲属性",
-            )
-        })?;
+    create_pixel_buffer_pool(
+        width,
+        height,
+        semi_planar_pixel_format(bits_per_sample, range),
+    )
+}
+
+pub(crate) fn create_pixel_buffer_pool(
+    width: u32,
+    height: u32,
+    format: sys::OSType,
+) -> pano_core::Result<sys::CVPixelBufferPoolRef> {
+    let attributes = pixel_buffer_attributes(width, height, format).ok_or_else(|| {
+        Error::new(
+            domain::PLATFORM,
+            ErrorCode::InternalError,
+            "无法构造半平面像素缓冲属性",
+        )
+    })?;
     let mut pool: sys::CVPixelBufferPoolRef = core::ptr::null_mut();
     // SAFETY: allocator/poolAttributes 取默认（NULL）；pixelBufferAttributes 是刚构造的
     // 有效 CFDictionary；pool 是出参。成功时返回 +1 引用，由调用方释放。

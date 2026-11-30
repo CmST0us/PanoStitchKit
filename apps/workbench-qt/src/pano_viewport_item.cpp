@@ -54,7 +54,7 @@ public:
             m_sampler->create();
         }
         if (!m_gradeTex) {
-            m_gradeTex.reset(r->newTexture(QRhiTexture::RGBA32F, QSize(33*33, 33), 1));
+            m_gradeTex.reset(r->newTexture(QRhiTexture::RGBA32F, QSize(512, 512), 1));
             m_gradeTex->create();
             m_gradeDirty = true;
         }
@@ -371,7 +371,7 @@ public:
             }
         }
         const bool brightSdr = m_output >= 3 && m_output <= 6
-            && (m_recovery == 0 || m_recovery == 1 || m_recovery == 4);
+            && (m_recovery == 0 || m_recovery == 1 || m_recovery == 4 || m_recovery == 7 || m_recovery == 8);
         const bool neural = m_output == 2 || brightSdr;
         const bool wantsHdr = neural && m_mode < 5 && m_hasFrame;
         if (wantsHdr && (!m_hdrTex || m_hdrTex->pixelSize() != m_tex->pixelSize())) {
@@ -399,9 +399,9 @@ public:
             const bool gradeActive = !neural && (m_output > 0 || m_recovery > 0 || m_grade.exposure != 0 || m_grade.contrast != 0
                 || m_grade.saturation != 0 || m_grade.temperature != 5200);
             if (gradeActive) {
-                m_gradePixels.resize(33*33*33*4);
-                m_gradeMode = pano_wb_color_table(m_recovery, m_avata, m_grade, m_output,
-                                                    m_gradePixels.data(), m_gradePixels.size());
+                m_gradePixels.resize(512 * 512 * 4);
+                m_gradeMode = pano_wb_color_atlas(m_recovery, m_avata, m_grade, m_output,
+                                                    m_gradePixels.data(), m_gradePixels.size(), &m_gradeSize);
                 if (m_gradeMode) {
                     QRhiTextureSubresourceUploadDescription sub(m_gradePixels.data(), int(m_gradePixels.size()*sizeof(float)));
                     u->uploadTexture(m_gradeTex.get(), QRhiTextureUploadDescription({0, 0, sub}));
@@ -450,6 +450,7 @@ public:
         ub.view[1] = m_mode;
         ub.view[2] = m_abSplit;
         ub.view[3] = r->isYUpInNDC() ? 1.0f : 0.0f;
+        ub.color[0] = float(m_gradeSize);
         ub.flags[0] = m_hdrReady ? 3.0f : float(m_gradeMode);
         ub.flags[1] = m_showRoi;
         ub.flags[2] = m_sourceKind;
@@ -574,6 +575,7 @@ private:
     int m_recovery = 0;
     bool m_avata = false;
     uint32_t m_gradeMode = 0;
+    uint32_t m_gradeSize = 33;
     bool m_gradeDirty = true;
     float m_showRoi = 0.0f;
     float m_sourceKind = 0.0f;

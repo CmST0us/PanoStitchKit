@@ -1326,12 +1326,18 @@ bool PanoController::currentAvata() const {
 
 int PanoController::previewRecovery(bool recoverLog) const {
     if (m_currentClip < 0 || m_currentClip >= m_clips.size()) return 0;
-    const auto &cs = m_clips[m_currentClip].colorSpace;
+    const auto &clip = m_clips[m_currentClip];
+    const auto &cs = clip.colorSpace;
+    if ((recoverLog || m_colorOutput != 0) && cs.contains(QStringLiteral("D-Log"), Qt::CaseInsensitive)) {
+        if (cs.contains(QStringLiteral("D-Log M"), Qt::CaseInsensitive)) return 1;
+        if (cs.contains(QStringLiteral("D-Log 2"), Qt::CaseInsensitive)) return 7;
+        auto model = clip.productName.toLower().remove(' ').remove('-');
+        if (model.startsWith(QStringLiteral("dji"))) model.remove(0, 3);
+        return model.startsWith(QStringLiteral("mavic3")) ? 8 : 4;
+    }
     if (recoverLog) return 1;
-    if (cs.contains(QStringLiteral("HLG"), Qt::CaseInsensitive)) return m_clips[m_currentClip].softwareSdr ? 5 : 2;
-    if (cs.contains(QStringLiteral("PQ"), Qt::CaseInsensitive)) return m_clips[m_currentClip].softwareSdr ? 6 : 3;
-    if (m_colorOutput != 0 && cs.contains(QStringLiteral("D-Log"), Qt::CaseInsensitive))
-        return cs.contains(QStringLiteral("D-Log M"), Qt::CaseInsensitive) ? 1 : 4;
+    if (cs.contains(QStringLiteral("HLG"), Qt::CaseInsensitive)) return clip.softwareSdr ? 5 : 2;
+    if (cs.contains(QStringLiteral("PQ"), Qt::CaseInsensitive)) return clip.softwareSdr ? 6 : 3;
     if (m_colorOutput != 0 && cs.contains(QStringLiteral("D-Cinelike"))) return 1;
     return 0;
 }
@@ -2699,7 +2705,7 @@ RenderJob PanoController::buildJobForCurrentClip(const QString &outputPath) cons
         job.reframeProjection = presetToExportReframeProjection(m_projectionPreset);
     }
     job.gopSkip = m_gopSkip;
-    job.dlogLut = m_dlogLut;
+    job.logRecovery = m_dlogLut ? previewRecovery(true) : 0;
     job.colorOutput = m_colorOutput;
     job.grade = {float(m_exposure), float(m_contrast), float(m_saturation), float(m_temperature)};
     job.denoise = exportDenoise();
@@ -2827,7 +2833,7 @@ void PanoController::launchJob(int queueIndex) {
     req.reframe_keyframes = kfUtf8.constData();
     req.no_gop_skip = job.gopSkip ? 0 : 1;
     req.encoder_policy = polUtf8.constData();
-    req.dlog_lut = job.dlogLut ? 1 : 0;
+    req.dlog_lut = job.logRecovery;
     req.denoise = static_cast<uint8_t>(job.denoise);
     pano_wb_start_color_export(m_engine, &req, job.stitchMode, job.grade, job.colorOutput);
 }

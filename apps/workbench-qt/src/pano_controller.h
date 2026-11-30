@@ -118,7 +118,7 @@ struct RenderJob {
     uint32_t reframeProjection = 3; // 0=perspective, 1=equidistant, 2=stereographic, 3=natural, 4=linear
     QString reframeKeyframes;
     bool gopSkip = true;
-    bool dlogLut = false;
+    uint8_t logRecovery = 0;
     PanoColorGrade grade{};
     int colorOutput = 0;
     int denoise = 0; // 0=关闭, 1=轻度, 2=标准

@@ -1,0 +1,15 @@
+{
+  "objectType": "filter",
+  "version": 0,
+  "filter": [
+    {
+      "service": "mika.lut2",
+      "input": "DJI OSMO Pocket 4P D-Log2 to Rec.709 V1.0 size65.cube",
+      "file": 1,
+      "properties": {
+        "priority": 2600,
+        "color_restore_target": "sdr"
+      }
+    }
+  ]
+}

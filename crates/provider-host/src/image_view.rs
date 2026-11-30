@@ -376,3 +376,57 @@ pub fn publish_reordered(
     }
     lease.publish(Completion::immediate())
 }
+
+/// Publish a decoded host P010 frame while preserving its stored luma and chroma codes.
+///
+/// # Errors
+/// The descriptor, source storage and writable mapped planes must agree on the P010 layout.
+pub fn publish_p010(
+    host: &pano_contracts::P010Buffer,
+    descriptor: &ImageDescriptor,
+    access: &dyn ResourceAccess,
+    lease: WritableLease,
+) -> Result<pano_contracts::ImageSurface> {
+    host.view().validate()?;
+    if (descriptor.width, descriptor.height) != (host.width, host.height)
+        || descriptor.channels != ChannelOrder::Yuv420SemiPlanar
+        || descriptor.bits_per_sample != 10
+        || descriptor.sample != SampleType::Unorm16
+    {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::InvalidFormat,
+            "incompatible P010 output descriptor",
+        ));
+    }
+    {
+        let view = access.map_output(&lease, descriptor)?;
+        let width = host.width as usize;
+        let row_bytes = width * size_of::<u16>();
+        for (p, source) in [&host.luma, &host.chroma].into_iter().enumerate() {
+            let plane = view.plane(p)?;
+            let rows = host.height as usize >> p;
+            if plane.data.is_null()
+                || plane.row_stride < row_bytes
+                || (plane.height as usize) < rows
+            {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InvalidFormat,
+                    "invalid mapped P010 plane",
+                ));
+            }
+            for (y, row) in source.chunks_exact(width).take(rows).enumerate() {
+                let target = plane.data.wrapping_add(y * plane.row_stride);
+                // SAFETY: the checked mapped row and the independent source row each span row_bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), target, row_bytes);
+                }
+            }
+        }
+    }
+    Ok(pano_contracts::ImageSurface::new(
+        *descriptor,
+        lease.publish(Completion::immediate())?,
+    ))
+}

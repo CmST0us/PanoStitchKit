@@ -95,6 +95,8 @@ pub struct DecodedSingleFrame {
     pub frame_index: usize,
     /// 色彩学描述。
     pub color: ColorSpec,
+    /// Chroma sample position reported by the decoder.
+    pub chroma_location: pano_contracts::ChromaLocation,
     /// 4:2:0 半平面亮度与色度缓冲。
     pub p010: P010Buffer,
 }
@@ -785,7 +787,18 @@ fn avframe_to_decoded_frame(
     };
     let duration = ticks_to_media_time(dur_ticks, tb, clocks::PRESENTATION)?;
 
+    use pano_contracts::ChromaLocation;
+    let chroma_location = match f.chroma_location {
+        ff::AVCHROMA_LOC_LEFT => ChromaLocation::Left,
+        ff::AVCHROMA_LOC_CENTER => ChromaLocation::Center,
+        ff::AVCHROMA_LOC_TOPLEFT => ChromaLocation::TopLeft,
+        ff::AVCHROMA_LOC_TOP => ChromaLocation::Top,
+        ff::AVCHROMA_LOC_BOTTOMLEFT => ChromaLocation::BottomLeft,
+        ff::AVCHROMA_LOC_BOTTOM => ChromaLocation::Bottom,
+        _ => ChromaLocation::Unspecified,
+    };
     Ok(DecodedSingleFrame {
+        chroma_location,
         width: w as u32,
         height: h as u32,
         presentation_time,

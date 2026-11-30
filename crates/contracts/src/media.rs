@@ -139,6 +139,8 @@ pub struct VideoDecoderRequest {
     pub output_domain: ResourceDomainId,
     /// 容器声明的色彩学（矩阵、原色、传递函数与范围），供解码器设置输出帧描述与硬件输出范围。
     pub color: ColorSpec,
+    /// Optional decoded-frame color conversion requested from the provider.
+    pub output_color: Option<ColorSpec>,
 }
 
 /// 开解码器的工厂。

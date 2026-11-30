@@ -61,15 +61,17 @@ host 实现上；`--ai-flow --seam-width 960` 是已部署的性能配置。后�
 | 参数 | 用途 |
 | --- | --- |
 | `--color-lut auto` | 根据 DJI 拍摄模式和视频色彩标签还原到 Rec.709。Osmo 360 和 Avata 360 分别使用各自的官方 D-Log M LUT |
-| `--color-lut SPEC` | 可选 `none`、`dlog-m`、`dlog`、`hlg`、`pq` 或自定义 `.cube`。自定义 LUT 沿用输入信号描述 |
-| `--output-color SPACE` | 可选 `source`、`rec709`、`hlg`、`pq1000`、`pq2000`、`pq4000`。可用 `pq` 选择 Studio 的默认 PQ 工程（4000 nit）。静态转换使用从 1.2.41 实际导出标定的 33³ LUT |
+| `--color-lut SPEC` | 可选 `none`、`dlog-m`、`dlog`、`dlog-mavic3`、`dlog2`、`hlg`、`pq` 或自定义 `.cube`。自定义 LUT 沿用输入信号描述 |
+| `--output-color SPACE` | 可选 `source`、`rec709`、`hlg`、`pq1000`、`pq2000`、`pq4000`。可用 `pq` 选择 Studio 的默认 PQ 工程（4000 nit）。工程视图按信号和解码路径选择转换 |
 | `--hdr-style STYLE` | SDR 素材进入 HDR 工程时可选 `bright`（明亮，默认）、`accurate`（准确）或 `professional`（专业）。明亮使用 Apple Silicon 的逐帧神经模型 |
 | `--hdr-enhance` | Apple Silicon 上将 Rec.709 SDR 经 Studio 原版 Core ML 模型映射至 BT.2020/PQ。此模式自带输出空间 |
 | `--grade EV,C,S,K` | 依次指定曝光、对比度、饱和度、色温。默认值为 `0,0,0,5200`。工作台在加入导出队列时保存四项设置 |
 
-显式选择输出视图或 HDR 增强时，导出会先还原元数据已识别的 Log 素材。曝光等四项调整在输入恢复后、输出显示变换或神经 HDR 之前执行。工作台与 CLI 共用调色表。D-Log 和 D-Log 2 沿用库已有的解析曲线。直接预览使用 `--preview-viewport` 并把输出路径设为 `-`。
+显式选择输出视图或 HDR 增强时，导出会先还原元数据已识别的 Log 素材。曝光等四项调整在输入恢复后、输出显示变换或神经 HDR 之前执行。工作台与 CLI 共用调色表。标准 D-Log 和 D-Log 2 读取 1.2.41 原版资源，在 64³ 工作纹理上采样。`dlog` 会根据机型选取 Mavic 3 系列或 Pocket 4 / Mavic 4 Pro 的标准 LUT。缺少机型信息时默认使用后者，可用 `dlog-mavic3` 强制选择 Mavic 3。Pocket 4P 的标准 D-Log 2 使用独立的 65³ 源 LUT。直接预览使用 `--preview-viewport` 并把输出路径设为 `-`。
 
-Studio 在 macOS 上以不同解码路径处理 `hvc1` 与 `hev1` 的 HDR 素材。导出 Rec.709 时，库按 HEVC 轨道的封装标识选择对应曲线。HDR 转 SDR 的 LUT 使用四面体插值以保留中性灰。PQ 工程写入与 Studio 成片一致的 MaxCLL 1600、MaxFALL 400。HLG 工程在支持的 FFmpeg 版本写入环境光描述；Apple 编码器产生 Dolby Vision 8.4 时，MP4 同时保留其配置记录与逐帧 RPU。项目 LUT 的标定和打包步骤见 `scripts/studio_color_charts.py`。
+Studio 在 macOS 上以不同解码路径处理 `hvc1` 与 `hev1` 的 HDR 素材。macOS 从 BT.2020/PQ 的 `hvc1` 导出 Rec.709 时，用 VideoToolbox 把解码后的 P010 转入 Rec.709 的 RGB 半精度工作空间，再从该空间生成 SDR 成片。单轨 `hvc1` 的标准 Log 导出通过 VideoToolbox 读入 RGB 半精度工作空间，10-bit Rec.709 成片使用同一路径编码回 P010。其他平台和 `hev1` 的 HDR 转 SDR 使用对应的标定 LUT。HDR 转 SDR 的 LUT 使用四面体插值以保留中性灰。PQ 工程写入与 Studio 成片一致的 MaxCLL 1600、MaxFALL 400。HLG 工程在支持的 FFmpeg 版本写入环境光描述；Apple 编码器产生 Dolby Vision 8.4 时，MP4 同时保留其配置记录与逐帧 RPU。项目 LUT 的标定和打包步骤见 `scripts/studio_color_charts.py`。
+
+单轨导出的色彩回归使用 Studio 1.2.41（34717）的 SDR10 成片作为参考。在 macOS 的 `hvc1` 路径上，分别导出 24 色块和两组各 512 个色块的测试片，解码后比较色块中心的 10-bit Y、Cb、Cr。Pocket 系列 D-Log、Mavic 3 D-Log 和 Pocket 4P 标准 D-Log 2 的最大绝对误差为 1 个码值。PQ 转 Rec.709 在原 24 色块和第一组 512 色块上逐分量相等，第二组仅 1 个分量相差 1 码值（合计 3,144 个分量）。另用相同分辨率（1024×512）和目标码率（80 Mbps）导出，逐点比较第一组 512 色块的完整首帧。PQ 成片的平均绝对误差为 0.074 个码值，最大为 10；此项比较也覆盖高反差边缘及 HEVC 编码差异。
 
 ```sh
 pano-export input.OSV rec709.mp4 --resources resources/studio --output-color rec709
