@@ -235,11 +235,51 @@ unsafe fn description_atom(
 /// 回调与同步调用之间共享的状态。
 struct EncoderState {
     queue: Vec<Sample>,
+    decode_clock: DecodeClock,
     /// 回调里第一次失败的原因。
     failure: Option<String>,
     next_native: usize,
     /// 已提交、回调尚未结束的原生输入。
     native_frames: HashMap<usize, NativeEncoderFrame>,
+}
+
+// VideoToolbox 在此 HEVC 路径上最多重排两帧，返回的 DTS 从首帧 PTS 开始。
+// MP4 的解码时间需要提前两个显示时隙；保留实际时隙以支持非整数和可变帧率。
+enum DecodeClock {
+    Passthrough,
+    Priming,
+    Delayed([MediaTime; 2]),
+}
+
+impl DecodeClock {
+    // 至少三帧才可能出现 B 帧。短片排空时可直接交出已有的 I/P 帧。
+    fn prepare(&mut self, samples: &mut [Sample], finished: bool) -> Result<bool> {
+        if matches!(self, Self::Priming) {
+            if samples.len() < 3 {
+                return Ok(finished);
+            }
+            let first = samples[0].decode_time;
+            let pts = samples[0].presentation_time;
+            let start = MediaTime::new_unchecked(pts.value(), pts.timescale(), clocks::DECODE);
+            if first.compare(start)?.is_lt() {
+                *self = Self::Passthrough;
+            } else {
+                let preroll = samples[2].decode_time.checked_sub(start)?;
+                *self = Self::Delayed([
+                    first.checked_sub(preroll)?,
+                    samples[1].decode_time.checked_sub(preroll)?,
+                ]);
+            }
+        }
+        if let Self::Delayed(history) = self {
+            for sample in samples {
+                let [older, newer] = *history;
+                *history = [newer, sample.decode_time];
+                sample.decode_time = older;
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// 回调的 refcon 指向的共享状态。
@@ -374,18 +414,28 @@ impl EncoderShared {
         self.changed.notify_all();
     }
 
-    fn drain_to(&self, completed: &mut Vec<Sample>) -> Status {
+    fn drain_to(&self, completed: &mut Vec<Sample>, finished: bool) -> Status {
         let mut state = lock(&self.state);
         if let Some(failure) = &state.failure {
             return Err(platform_error(ErrorCode::IoError, failure.clone()));
         }
-        completed.append(&mut state.queue);
+        let EncoderState {
+            decode_clock, queue, ..
+        } = &mut *state;
+        if decode_clock.prepare(queue, finished)? {
+            completed.append(queue);
+        }
         Ok(())
     }
 
     fn wait_for_output(&self, timeout: Duration) {
         let state = lock(&self.state);
-        if !state.queue.is_empty() || state.failure.is_some() {
+        let ready = if matches!(state.decode_clock, DecodeClock::Priming) {
+            state.queue.len() >= 3
+        } else {
+            !state.queue.is_empty()
+        };
+        if ready || state.failure.is_some() {
             return;
         }
         let _ = self.changed.wait_timeout(state, timeout);
@@ -517,6 +567,11 @@ impl HevcEncoder {
             allow_frame_reordering: config.allow_frame_reordering,
             state: Mutex::new(EncoderState {
                 queue: Vec::new(),
+                decode_clock: if config.allow_frame_reordering {
+                    DecodeClock::Priming
+                } else {
+                    DecodeClock::Passthrough
+                },
                 failure: None,
                 next_native: 1,
                 native_frames: HashMap::new(),
@@ -604,11 +659,13 @@ impl HevcEncoder {
         let keyframe_interval = i64::from(config.keyframe_interval);
         // SAFETY: 会话有效；键是 SDK 常量。
         unsafe { set_session_int(raw, keyframe_key, keyframe_interval, "设置关键帧间隔") }?;
-        let frame_rate_key = sdk_constant!(kVTCompressionPropertyKey_ExpectedFrameRate);
-        let frame_rate =
-            f64::from(config.frame_rate_numerator) / f64::from(config.frame_rate_denominator);
-        // SAFETY: 会话有效；键是 SDK 常量。
-        unsafe { set_session_double(raw, frame_rate_key, frame_rate, "设置期望帧率") }?;
+        if config.use_frame_rate_hint {
+            let frame_rate_key = sdk_constant!(kVTCompressionPropertyKey_ExpectedFrameRate);
+            let frame_rate =
+                f64::from(config.frame_rate_numerator) / f64::from(config.frame_rate_denominator);
+            // SAFETY: 会话有效；键是 SDK 常量。
+            unsafe { set_session_double(raw, frame_rate_key, frame_rate, "设置期望帧率") }?;
+        }
         let primaries_key = sdk_constant!(kVTCompressionPropertyKey_ColorPrimaries);
         let primaries = primaries_value(config.color.primaries).map(<*const _>::cast);
         // SAFETY: 会话有效；键与值（若有）都是 SDK 常量。
@@ -800,7 +857,7 @@ impl HevcEncoder {
                 "VideoToolbox 同步丢弃了编码帧",
             ));
         }
-        self.session.target.drain_to(completed)
+        self.session.target.drain_to(completed, false)
     }
 
     /// 仅向 `VideoToolbox` 提交原生输入帧，不顺带排空已完成样本队列。
@@ -908,7 +965,7 @@ impl HevcEncoder {
         completed: &mut Vec<Sample>,
     ) -> Status {
         self.submit_native(frame, presentation_time, duration)?;
-        self.session.target.drain_to(completed)
+        self.session.target.drain_to(completed, false)
     }
 
     /// 提交一帧 host NV12（8-bit 双平面），并取走已经编完的样本。尺寸必须与配置一致。
@@ -1018,7 +1075,7 @@ impl HevcEncoder {
                 "VideoToolbox 同步丢弃了编码帧",
             ));
         }
-        self.session.target.drain_to(completed)
+        self.session.target.drain_to(completed, false)
     }
 
     /// 取走已经编完的样本。
@@ -1027,7 +1084,7 @@ impl HevcEncoder {
     ///
     /// 之前的回调失败时返回错误。
     pub fn drain(&self, completed: &mut Vec<Sample>) -> Status {
-        self.session.target.drain_to(completed)
+        self.session.target.drain_to(completed, false)
     }
 
     /// 阻塞等待至少一个编码样本到达（或出错、或超时），用于消除背压轮询睡眠。
@@ -1058,7 +1115,7 @@ impl HevcEncoder {
             let leftover = core::mem::take(&mut lock(&self.session.target.state).native_frames);
             drop(leftover);
         }
-        self.session.target.drain_to(completed)
+        self.session.target.drain_to(completed, true)
     }
 }
 
@@ -1116,4 +1173,42 @@ fn copy_plane(
         unsafe { ptr::copy_nonoverlapping(line.as_ptr(), destination, row_bytes) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    fn sample(pts: i64, dts: i64) -> Sample {
+        Sample {
+            presentation_time: MediaTime::new_unchecked(pts, 30_000, clocks::PRESENTATION),
+            decode_time: MediaTime::new_unchecked(dts, 30_000, clocks::DECODE),
+            ..Sample::default()
+        }
+    }
+
+    #[test]
+    fn b_frames_use_previous_decode_slots_across_callback_batches() -> Status {
+        let mut clock = DecodeClock::Priming;
+        let mut first = [sample(100, 100), sample(5100, 1101), sample(2102, 2102)];
+        assert!(!clock.prepare(&mut first[..2], false)?);
+        assert!(clock.prepare(&mut first, false)?);
+        assert_eq!(first.map(|s| s.decode_time.value()), [-1902, -901, 100]);
+
+        let mut next = [sample(1101, 3300), sample(3300, 5100)];
+        assert!(clock.prepare(&mut next, true)?);
+        assert_eq!(next.map(|s| s.decode_time.value()), [1101, 2102]);
+        Ok(())
+    }
+
+    #[test]
+    fn short_or_already_shifted_streams_keep_decoder_timestamps() -> Status {
+        let mut short = [sample(0, 0), sample(1, 1)];
+        assert!(DecodeClock::Priming.prepare(&mut short, true)?);
+        assert_eq!(short.map(|s| s.decode_time.value()), [0, 1]);
+        let mut shifted = [sample(0, -2), sample(2, -1), sample(1, 0)];
+        assert!(DecodeClock::Priming.prepare(&mut shifted, false)?);
+        assert_eq!(shifted.map(|s| s.decode_time.value()), [-2, -1, 0]);
+        Ok(())
+    }
 }

@@ -71,6 +71,14 @@ use pano_runtime::{ExecutionPlan, ExecutionPolicy};
 const K_MASTER: CameraId = CameraId::new(1);
 const K_SLAVE: CameraId = CameraId::new(2);
 
+#[derive(Clone, Copy)]
+enum EncoderPolicy {
+    Default,
+    Speed,
+    Realtime,
+    SpeedRealtime,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 struct Options {
     input: String,
@@ -107,7 +115,7 @@ struct Options {
     overwrite: bool,
     allow_host_transfer: bool,
     bitrate: u32,
-    apple_encoder_policy: AppleEncoderPolicy,
+    encoder_policy: EncoderPolicy,
     output_width: usize,
     output_height: usize,
     seam_width: usize,
@@ -173,7 +181,7 @@ impl Default for Options {
             overwrite: false,
             allow_host_transfer: true,
             bitrate: 60_000_000,
-            apple_encoder_policy: AppleEncoderPolicy::default(),
+            encoder_policy: EncoderPolicy::Default,
             output_width: 0,
             output_height: 0,
             seam_width: 0,
@@ -544,27 +552,11 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--deny-host-transfer" => options.allow_host_transfer = false,
             "--encoder-policy" => {
                 let p = next()?;
-                match p.as_str() {
-                    "default" => options.apple_encoder_policy = AppleEncoderPolicy::default(),
-                    "speed" => {
-                        options.apple_encoder_policy = AppleEncoderPolicy {
-                            prioritize_speed_over_quality: true,
-                            ..Default::default()
-                        };
-                    }
-                    "realtime" => {
-                        options.apple_encoder_policy = AppleEncoderPolicy {
-                            real_time: true,
-                            ..Default::default()
-                        };
-                    }
-                    "speed-realtime" => {
-                        options.apple_encoder_policy = AppleEncoderPolicy {
-                            real_time: true,
-                            prioritize_speed_over_quality: true,
-                            ..Default::default()
-                        };
-                    }
+                options.encoder_policy = match p.as_str() {
+                    "default" => EncoderPolicy::Default,
+                    "speed" => EncoderPolicy::Speed,
+                    "realtime" => EncoderPolicy::Realtime,
+                    "speed-realtime" => EncoderPolicy::SpeedRealtime,
                     _ => {
                         return Err(Error::new(
                             domain::RUNTIME,
@@ -572,7 +564,7 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
                             format!("未知的编码器策略：{p}"),
                         ));
                     }
-                }
+                };
             }
             "--bitrate" => {
                 let b = next()?;
@@ -1024,31 +1016,43 @@ fn synthesize_lrf_self_metadata(width: u32, height: u32) -> VideoMetadata {
     }
 }
 
+fn export_machine_options(options: &Options, source: ColorSpec) -> MachineOptions {
+    let apple_encoder_policy = AppleEncoderPolicy {
+        prioritize_speed_over_quality: matches!(
+            options.encoder_policy,
+            EncoderPolicy::Speed | EncoderPolicy::SpeedRealtime
+        ),
+        studio_sdr10: cfg!(target_os = "macos")
+            && matches!(
+                options.encoder_policy,
+                EncoderPolicy::Default | EncoderPolicy::Speed
+            )
+            && options.require_hardware_encoder
+            && !options.viewport
+            && source.transfer == pano_contracts::TransferFunction::Pq,
+        ..Default::default()
+    };
+    MachineOptions {
+        enable_gpu: !options.host_only,
+        enable_hardware_codec: options.require_hardware_encoder,
+        enable_cuda: !options.no_cuda && !options.host_only,
+        apple_encoder_policy,
+        ..Default::default()
+    }
+}
+
 fn run(options: &mut Options) -> Result<()> {
     macro_rules! report {
         ($($arg:tt)*) => { if options.viewport { eprintln!($($arg)*); } else { println!($($arg)*); } }
     }
     report!("打开输入文件：{}", options.input);
-    let machine_options = MachineOptions {
-        enable_gpu: !options.host_only,
-        enable_hardware_codec: options.require_hardware_encoder,
-        enable_cuda: !options.no_cuda && !options.host_only,
-        apple_encoder_policy: options.apple_encoder_policy,
-        ..Default::default()
-    };
-
     let companion = resolve_companion_media(Path::new(&options.input), None);
     let Ok(mut demuxer) = Demuxer::open(&options.input) else {
         if options.smart_stitch {
             report!("单视频轨导出跳过双目智能增强拼接");
         }
-        let mut machine = Machine::probe(machine_options)?;
         let opt_meta = read_video_metadata(&companion.metadata_path).ok();
-        return single_erp_export::run_single_stream_export(
-            options,
-            &mut machine,
-            opt_meta.as_ref(),
-        );
+        return single_erp_export::run_single_stream_export(options, opt_meta.as_ref());
     };
 
     if options.resource_root.is_empty() {
@@ -1063,6 +1067,9 @@ fn run(options: &mut Options) -> Result<()> {
     let eye_h = demuxer.info().camera_streams[0].height;
     let metadata_source_path = companion.metadata_path.clone();
     let is_lrf_standalone = companion.is_lrf_standalone;
+
+    let stream = &demuxer.info().camera_streams[0];
+    let machine_options = export_machine_options(options, stream.color);
 
     // Metadata parsing is independent of driver probing. Keep EGL on the render thread.
     let (mut metadata, mut machine) = std::thread::scope(|scope| -> Result<_> {

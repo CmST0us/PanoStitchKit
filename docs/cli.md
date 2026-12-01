@@ -46,7 +46,7 @@ host 实现上；`--ai-flow --seam-width 960` 是已部署的性能配置。后�
 | --- | --- | --- |
 | `--output WxH` | macOS 7680×3840，RK3588 3840×1920 | 输出全景尺寸 |
 | `--bitrate BPS` | 60000000 | 平均码率 |
-| `--encoder-policy P` | `default` | macOS 编码策略：`default` 或 `speed` |
+| `--encoder-policy P` | `default` | macOS 支持 `default`、`speed`、`realtime` 和 `speed-realtime`。前两项在 PQ 转 10-bit Rec.709 时采用 Studio 的离线 HEVC 参数，后两项显式启用实时编码 |
 | `--allow-software` | 关闭 | 允许使用软件编码器 |
 | `--nv12` | 关闭 | 强制 8-bit NV12/Main 出口（诊断用；默认 Main10） |
 | `--no-cuda` | 关闭 | 不探测 NVIDIA CUDA/NVDEC/NVENC 后端 |
@@ -71,7 +71,11 @@ host 实现上；`--ai-flow --seam-width 960` 是已部署的性能配置。后�
 
 Studio 在 macOS 上以不同解码路径处理 `hvc1` 与 `hev1` 的 HDR 素材。macOS 从 BT.2020/PQ 的 `hvc1` 导出 Rec.709 时，用 VideoToolbox 把解码后的 P010 转入 Rec.709 的 RGB 半精度工作空间，再从该空间生成 SDR 成片。单轨 `hvc1` 的标准 Log 导出通过 VideoToolbox 读入 RGB 半精度工作空间，10-bit Rec.709 成片使用同一路径编码回 P010。其他平台和 `hev1` 的 HDR 转 SDR 使用对应的标定 LUT。HDR 转 SDR 的 LUT 使用四面体插值以保留中性灰。PQ 工程写入与 Studio 成片一致的 MaxCLL 1600、MaxFALL 400。HLG 工程在支持的 FFmpeg 版本写入环境光描述；Apple 编码器产生 Dolby Vision 8.4 时，MP4 同时保留其配置记录与逐帧 RPU。项目 LUT 的标定和打包步骤见 `scripts/studio_color_charts.py`。
 
-单轨导出的色彩回归使用 Studio 1.2.41（34717）的 SDR10 成片作为参考。在 macOS 的 `hvc1` 路径上，分别导出 24 色块和两组各 512 个色块的测试片，解码后比较色块中心的 10-bit Y、Cb、Cr。Pocket 系列 D-Log、Mavic 3 D-Log 和 Pocket 4P 标准 D-Log 2 的最大绝对误差为 1 个码值。PQ 转 Rec.709 在原 24 色块和第一组 512 色块上逐分量相等，第二组仅 1 个分量相差 1 码值（合计 3,144 个分量）。另用相同分辨率（1024×512）和目标码率（80 Mbps）导出，逐点比较第一组 512 色块的完整首帧。PQ 成片的平均绝对误差为 0.074 个码值，最大为 10；此项比较也覆盖高反差边缘及 HEVC 编码差异。
+单轨导出的色彩回归使用 Studio 1.2.41（34717）的 SDR10 成片作为参考。在 macOS 的 `hvc1` 路径上，分别导出 24 色块和两组各 512 个色块的测试片，解码后比较色块中心的 10-bit Y、Cb、Cr。Pocket 系列 D-Log、Mavic 3 D-Log 和 Pocket 4P 标准 D-Log 2 的最大绝对误差为 1 个码值。
+
+PQ 转 Rec.709 的整帧对照使用 Apple M4、1024×512、HEVC Main10 和相同导出帧数。在第一组 512 色块上，送入两边编码器的 P010 完全相同。原先首帧的最大差异出现在亮度坐标 (574, 318)。编码前两边均为 732，解码后本库为 733、Studio 为 723。只开启 VideoToolbox 的速度优先选项，首帧最大误差就从 10 降至 0。
+
+工作台的「速度」与 CLI 默认策略在此路径均使用离线编码、速度优先和 B 帧。关键帧间隔取每秒帧数的整数部分，帧率由输入时间戳给出。原 24 色块中心的 PQ 转 Rec.709 最大误差为 0。两组各 512 色块在 80 Mbps 的等长导出中，完整 Y、Cb、Cr 平面逐帧一致。另用 24、30000/1001、30 fps 运动素材分别验证 52、64、76 帧，80 Mbps 下解码后逐帧一致，30 fps 的 12 Mbps 导出也得到相同结果。
 
 ```sh
 pano-export input.OSV rec709.mp4 --resources resources/studio --output-color rec709

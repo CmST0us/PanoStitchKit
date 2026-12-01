@@ -55,6 +55,8 @@ pub struct HevcEncoderConfig {
     pub frame_rate_numerator: u32,
     /// 帧率分母。
     pub frame_rate_denominator: u32,
+    /// 将名义帧率作为 `ExpectedFrameRate` 提示传给 `VideoToolbox`。
+    pub use_frame_rate_hint: bool,
     /// 颜色学。三项都必须有对应的 `VideoToolbox` 常量，否则创建失败。
     pub color: ColorSpec,
     /// 有效位深（8 = HEVC Main NV12，10 = HEVC Main10 P010）。默认 10。
@@ -80,6 +82,7 @@ impl Default for HevcEncoderConfig {
             keyframe_interval: 60,
             frame_rate_numerator: 30000,
             frame_rate_denominator: 1001,
+            use_frame_rate_hint: true,
             color: ColorSpec::default(),
             bits_per_sample: 10,
             real_time: true,

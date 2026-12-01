@@ -32,7 +32,6 @@ use crate::{Options, parse_reframe_keyframes, semi_planar};
 
 pub(crate) fn run_single_stream_export(
     options: &mut Options,
-    machine: &mut Machine,
     metadata: Option<&VideoMetadata>,
 ) -> Result<()> {
     macro_rules! report {
@@ -41,6 +40,7 @@ pub(crate) fn run_single_stream_export(
 
     let mut reader = SingleVideoStreamReader::open(&options.input)?;
     let info = reader.info().clone();
+    let mut machine = Machine::probe(crate::export_machine_options(options, info.color))?;
     let color = crate::resolve_color(options, metadata, info.color, &info.codec_tag_fourcc)?;
     let out_color = crate::encoded_color(options, color.output)?;
     let color_lut = color.lut.as_ref();
@@ -219,10 +219,10 @@ pub(crate) fn run_single_stream_export(
         || options.force_10bit
         || (!options.force_nv12 && info.bit_depth >= 10);
     let (mut encoder, out_desc, ten_bit) = if prefer_10bit {
-        if let Some(enc) = open_encoder(machine, p010_desc) {
+        if let Some(enc) = open_encoder(&mut machine, p010_desc) {
             (enc, p010_desc, true)
         } else if !crate::is_hdr(out_color)
-            && let Some(enc) = open_encoder(machine, nv12_desc)
+            && let Some(enc) = open_encoder(&mut machine, nv12_desc)
         {
             (enc, nv12_desc, false)
         } else {
@@ -232,9 +232,9 @@ pub(crate) fn run_single_stream_export(
                 "当前机器没有硬件/软件编码器接受 P010 或 NV12 输入",
             ));
         }
-    } else if let Some(enc) = open_encoder(machine, nv12_desc) {
+    } else if let Some(enc) = open_encoder(&mut machine, nv12_desc) {
         (enc, nv12_desc, false)
-    } else if let Some(enc) = open_encoder(machine, p010_desc) {
+    } else if let Some(enc) = open_encoder(&mut machine, p010_desc) {
         (enc, p010_desc, true)
     } else {
         return Err(Error::new(
@@ -863,6 +863,26 @@ mod color_tests {
             check_centers(&write.encode_rgb(&rgb)?, &reference, 1);
         }
         Ok(())
+    }
+
+    #[test]
+    fn pq_export_uses_studio_policy_for_cli_and_workbench_defaults() {
+        use crate::{EncoderPolicy, export_machine_options};
+        let pq = DisplayTarget::Pq1000.color();
+        let studio = |options: &Options| {
+            export_machine_options(options, pq).apple_encoder_policy.studio_sdr10
+        };
+        let mut options = Options::default();
+        for policy in [EncoderPolicy::Default, EncoderPolicy::Speed] {
+            options.encoder_policy = policy;
+            assert!(studio(&options));
+            let sdr = export_machine_options(&options, DisplayTarget::Rec709.color());
+            assert!(!sdr.apple_encoder_policy.studio_sdr10);
+        }
+        for policy in [EncoderPolicy::Realtime, EncoderPolicy::SpeedRealtime] {
+            options.encoder_policy = policy;
+            assert!(!studio(&options));
+        }
     }
 
     #[test]

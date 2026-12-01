@@ -153,9 +153,6 @@ fn encoder_config_for(
         bits_per_sample: request.input.bits_per_sample,
         ..HevcEncoderConfig::default()
     };
-    if request.keyframe_interval != 0 {
-        config.keyframe_interval = request.keyframe_interval;
-    }
     if request.frame_rate_numerator != 0 && request.frame_rate_denominator != 0 {
         config.frame_rate_numerator = request.frame_rate_numerator;
         config.frame_rate_denominator = request.frame_rate_denominator;
@@ -165,6 +162,23 @@ fn encoder_config_for(
     config.real_time = policy.real_time;
     config.prioritize_speed_over_quality = policy.prioritize_speed_over_quality;
     config.quality = policy.quality;
+    if policy.studio_sdr10
+        && config.bits_per_sample == 10
+        && config.color.primaries == ColorPrimaries::Bt709
+        && config.color.transfer == TransferFunction::Bt709
+        && config.color.matrix == ColorMatrix::Bt709
+    {
+        config.real_time = false;
+        config.prioritize_speed_over_quality = true;
+        config.allow_frame_reordering = true;
+        config.use_frame_rate_hint = false;
+        // Studio 1.2.41 取一秒帧数的整数部分，30000/1001 的 GOP 为 29。
+        config.keyframe_interval =
+            (config.frame_rate_numerator / config.frame_rate_denominator).max(1);
+    }
+    if request.keyframe_interval != 0 {
+        config.keyframe_interval = request.keyframe_interval;
+    }
     // 配置是否可用是**纯函数**，不碰 `VideoToolbox`——所以 `supports()` 在任何机器上都给
     // 同样的答案，而不是"这台机器上能开起来吗"。
     validate_encoder_config(&config)?;
@@ -855,6 +869,8 @@ pub struct AppleEncoderPolicy {
     pub prioritize_speed_over_quality: bool,
     /// 实时模式。
     pub real_time: bool,
+    /// 对 10-bit Rec.709 成片使用 Studio 的离线 HEVC 编码参数。
+    pub studio_sdr10: bool,
     /// 质量（0..1）；未设置时沿用编码器默认策略。
     pub quality: Option<f64>,
 }
@@ -865,6 +881,7 @@ impl Default for AppleEncoderPolicy {
             prioritize_speed_over_quality: false,
             real_time: true,
             quality: None,
+            studio_sdr10: false,
         }
     }
 }
@@ -933,5 +950,61 @@ impl VideoEncoderFactory for AppleVideoEncoderFactory {
             self.exporter.clone(),
         )?;
         Ok(Box::new(encoder))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pano_contracts::ColorSpec;
+
+    #[test]
+    fn studio_sdr10_selects_offline_encoding_for_rec709_p010() -> Status {
+        let policy = AppleEncoderPolicy {
+            studio_sdr10: true,
+            ..Default::default()
+        };
+        let mut request = VideoEncoderRequest {
+            codec: "hevc".to_owned(),
+            average_bitrate: 80_000_000,
+            input: ImageDescriptor {
+                width: 1024,
+                height: 512,
+                channels: ChannelOrder::Yuv420SemiPlanar,
+                sample: SampleType::Unorm16,
+                bits_per_sample: 10,
+                color: ColorSpec {
+                    primaries: ColorPrimaries::Bt709,
+                    transfer: TransferFunction::Bt709,
+                    matrix: ColorMatrix::Bt709,
+                    range: ColorRange::Limited,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (num, den, gop) in [(24, 1, 24), (30, 1, 30), (30_000, 1001, 29)] {
+            request.frame_rate_numerator = num;
+            request.frame_rate_denominator = den;
+            let config = encoder_config_for(&request, &policy)?;
+            assert_eq!(config.keyframe_interval, gop);
+            assert!(config.prioritize_speed_over_quality && config.allow_frame_reordering);
+            assert!(!config.real_time && !config.use_frame_rate_hint);
+        }
+        request.keyframe_interval = 12;
+        assert_eq!(encoder_config_for(&request, &policy)?.keyframe_interval, 12);
+        request.input.color.transfer = TransferFunction::Pq;
+        assert_eq!(
+            encoder_config_for(&request, &policy)?,
+            encoder_config_for(&request, &AppleEncoderPolicy::default())?
+        );
+        request.input.color.transfer = TransferFunction::Bt709;
+        request.input.bits_per_sample = 8;
+        request.input.sample = SampleType::Unorm8;
+        assert_eq!(
+            encoder_config_for(&request, &policy)?,
+            encoder_config_for(&request, &AppleEncoderPolicy::default())?
+        );
+        Ok(())
     }
 }

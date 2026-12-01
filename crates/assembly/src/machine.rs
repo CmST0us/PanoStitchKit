@@ -149,10 +149,7 @@ impl Machine {
     /// 当主机域内存分配器初始化失败，或者选项与当前操作系统平台不相符时返回错误。
     #[allow(clippy::if_not_else)]
     pub fn probe(options: MachineOptions) -> Result<Self> {
-        let tuned_apple_encoder = options.apple_encoder_policy.real_time
-            != AppleEncoderPolicy::default().real_time
-            || options.apple_encoder_policy.prioritize_speed_over_quality
-            || options.apple_encoder_policy.quality.is_some();
+        let tuned_apple_encoder = options.apple_encoder_policy != AppleEncoderPolicy::default();
         if tuned_apple_encoder && !options.enable_hardware_codec {
             return Err(Error::new(
                 domain::PLATFORM,
