@@ -16,6 +16,7 @@ use crate::context::MetalContext;
 use crate::objc_runtime::{
     AutoreleasePool, MetalObject, platform_error, region_2d, sel, send, unavailable,
 };
+use crate::resource_cache::PlainData;
 
 /// 按 `RGBA16Float` 把纹理读回调用方给的缓冲。
 ///
@@ -37,6 +38,53 @@ pub unsafe fn read_back_rgba16_float(
     destination: &mut [u16],
     destination_row_stride_bytes: usize,
 ) -> Status {
+    // SAFETY: 纹理格式由调用方保证，每个像素包含四个 u16。
+    unsafe {
+        read_back_four_channels(
+            texture,
+            width,
+            height,
+            destination,
+            destination_row_stride_bytes,
+        )
+    }
+}
+
+/// 从已同步的 shared RGBA8 / BGRA8 纹理读回原始通道字节。
+///
+/// # Errors
+///
+/// 纹理为空、尺寸为零或目标缓冲装不下时返回错误。
+///
+/// # Safety
+///
+/// `texture` 为 nil 或存活的四通道 8 位 shared 纹理，尺寸不小于 `width × height`。
+pub unsafe fn read_back_rgba8(
+    texture: MetalObject,
+    width: usize,
+    height: usize,
+    destination: &mut [u8],
+    destination_row_stride_bytes: usize,
+) -> Status {
+    // SAFETY: 纹理格式由调用方保证，每个像素包含四个 u8。
+    unsafe {
+        read_back_four_channels(
+            texture,
+            width,
+            height,
+            destination,
+            destination_row_stride_bytes,
+        )
+    }
+}
+
+unsafe fn read_back_four_channels<T: PlainData>(
+    texture: MetalObject,
+    width: usize,
+    height: usize,
+    destination: &mut [T],
+    destination_row_stride_bytes: usize,
+) -> Status {
     if cfg!(not(target_vendor = "apple")) {
         return Err(unavailable());
     }
@@ -46,7 +94,7 @@ pub unsafe fn read_back_rgba16_float(
             "读回需要非空纹理与非零尺寸",
         ));
     }
-    let row_bytes = width.checked_mul(4 * size_of::<u16>());
+    let row_bytes = width.checked_mul(4 * size_of::<T>());
     let required = row_bytes.and_then(|row| {
         destination_row_stride_bytes
             .checked_mul(height - 1)?

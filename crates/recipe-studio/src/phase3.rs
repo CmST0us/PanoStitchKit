@@ -8,11 +8,12 @@ mod temporal;
 use crate::column_compensation_build::ColumnCompensationStorage;
 use std::path::Path;
 
-use pano_contracts::{ChannelOrder, SampleType};
+use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};
 use pano_core::half::{decode_binary16 as decode, encode_binary16 as encode};
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_apple_coreml::{CoreMlDataType, CoreMlModel, CoreMlTensor};
-use pano_provider_host::{ImageBuffer, ImageSpan, channel_index};
+use pano_provider_host::{ImageBuffer, ImageSpan};
+use pano_provider_metal::{AutoreleasePool, MetalContext, MetalObject};
 
 const INPUT_W: usize = 1920;
 const INPUT_H: usize = 192;
@@ -56,65 +57,16 @@ fn model(
     )
 }
 
-fn predict(model: &CoreMlModel, input: &[Vec<u16>], sizes: &[usize]) -> Result<Vec<Vec<f32>>> {
-    let mut output: Vec<_> = sizes.iter().map(|&size| vec![0; size]).collect();
-    model.predict_f16(
-        &input.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        &mut output.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(),
-    )?;
-    Ok(output
-        .into_iter()
-        .map(|data| data.into_iter().map(decode).collect())
-        .collect())
-}
-
-fn pack_eye(image: &ImageSpan<'_>) -> (Vec<u16>, Vec<u16>) {
-    let (w, h) = (
-        image.descriptor.width as usize,
-        image.descriptor.height as usize,
-    );
-    let mut rgb = vec![0; 3 * INPUT_H * INPUT_W];
-    let mut mask = vec![0; INPUT_H * INPUT_W];
-    let channels = [0, 1, 2].map(|c| channel_index(image.descriptor.channels, c));
-    for y in 0..INPUT_H {
-        let y0 = y * h;
-        let y1 = y0 + h;
-        for x in 0..INPUT_W {
-            let x0 = x * w;
-            let x1 = x0 + w;
-            let p = y * INPUT_W + x;
-            let alpha = image.row(y0 / INPUT_H)[x0 / INPUT_W * 4 + 3];
-            mask[p] = if alpha > 128 { encode(1.0) } else { 0 };
-            if alpha == 0 {
-                continue;
-            }
-            // 整数坐标表示覆盖面积，非整比（如 6000→1920）也保留两端分数。
-            let mut sum = [0_u64; 3];
-            for sy in y0 / INPUT_H..y1.div_ceil(INPUT_H) {
-                let row = image.row(sy);
-                let wy = y1.min((sy + 1) * INPUT_H) - y0.max(sy * INPUT_H);
-                for sx in x0 / INPUT_W..x1.div_ceil(INPUT_W) {
-                    let wx = x1.min((sx + 1) * INPUT_W) - x0.max(sx * INPUT_W);
-                    for c in 0..3 {
-                        sum[c] += (wx * wy) as u64 * u64::from(row[sx * 4 + channels[c]]);
-                    }
-                }
-            }
-            for c in 0..3 {
-                rgb[c * INPUT_H * INPUT_W + p] =
-                    encode((sum[c] as f64 / (w * h) as f64).round_ties_even() as f32);
-            }
-        }
-    }
-    (rgb, mask)
-}
-
 /// 处理连续帧的双层拼接器。输入顺序为上、下接缝。
 pub struct Phase3Stitcher {
     renderer: metal::Renderer,
     flow: CoreMlModel,
     chroma: CoreMlModel,
-    history: Option<temporal::History>,
+    last_size: Option<(u32, u32)>,
+    history: Vec<temporal::HalfField>,
+    fields: Vec<temporal::Field>,
+    flow_output: [Vec<u16>; 9],
+    chroma_output: [Vec<u16>; 2],
     transition: Option<ColumnCompensationStorage>,
 }
 
@@ -125,11 +77,26 @@ impl Phase3Stitcher {
     ///
     /// 当前后端不支持 FP16 推理、资源缺失或指纹不符时返回错误。
     pub fn open(root: &Path) -> Result<Self> {
+        let context = MetalContext::new();
+        context.initialize("", true)?;
+        Self::with_context(root, &context)
+    }
+
+    /// 在现有 Metal 设备上创建每段素材独立的拼接会话。
+    ///
+    /// # Errors
+    ///
+    /// 加载模型或编译着色器失败时返回错误。
+    pub fn with_context(root: &Path, context: &MetalContext) -> Result<Self> {
         let flow = model(
             root,
             FLOW,
+            // pack_eyes 由 UNORM8 生成 0–255 的整数 RGB 与二值遮罩。
             [("image1", 3), ("image2", 3), ("mask1", 1), ("mask2", 1)]
-                .map(|(n, c)| tensor(n, c, INPUT_H, INPUT_W))
+                .map(|(n, c)| CoreMlTensor {
+                    trusted_finite: true,
+                    ..tensor(n, c, INPUT_H, INPUT_W)
+                })
                 .to_vec(),
             FLOW_OUTPUTS.map(|(n, c)| tensor(n, c, H, W)).to_vec(),
         )?;
@@ -144,15 +111,19 @@ impl Phase3Stitcher {
         Ok(Self {
             flow,
             chroma,
-            history: None,
+            last_size: None,
+            history: vec![[0; 11]; W * H],
+            fields: vec![[0.0; 11]; W * H],
+            flow_output: FLOW_OUTPUTS.map(|(_, c)| vec![0; c * W * H]),
+            chroma_output: std::array::from_fn(|_| vec![0; 3 * 29 * 192]),
             transition: None,
-            renderer: metal::Renderer::open()?,
+            renderer: metal::Renderer::new(context)?,
         })
     }
 
     /// 跳帧、换素材或切换接缝几何时清空历史。
     pub fn reset(&mut self) {
-        self.history = None;
+        self.last_size = None;
         self.transition = None;
     }
 
@@ -172,49 +143,115 @@ impl Phase3Stitcher {
         lower: &ImageSpan<'_>,
         compensate: bool,
     ) -> Result<ImageBuffer> {
-        self.transition = None;
-        let previous = self.history.take();
-        upper.validate()?;
-        lower.validate()?;
+        let _pool = AutoreleasePool::new();
+        upper
+            .validate()
+            .and_then(|()| lower.validate())
+            .inspect_err(|_| self.reset())?;
         let d = &upper.descriptor;
-        if d != &lower.descriptor
+        let previous = self.begin_frame(d)?;
+        if d != &lower.descriptor {
+            return Err(incompatible());
+        }
+        let mut image = ImageBuffer::allocate(*d)?;
+        let (eyes, dst) = self.renderer.host_textures([upper, lower])?;
+        self.render(eyes, dst, (d.width, d.height), compensate, previous)?;
+        // SAFETY: host_textures 分配同尺寸的 shared 输出，融合已同步完成。
+        let readback = unsafe {
+            pano_provider_metal::transfer::read_back_rgba8(
+                dst,
+                d.width as usize,
+                d.height as usize,
+                &mut image.pixels,
+                image.row_stride,
+            )
+        };
+        readback.inspect_err(|_| self.reset())?;
+        Ok(image)
+    }
+
+    /// 直接融合两张已就绪的 Metal 接缝纹理，返回时输出可读。
+    ///
+    /// # Safety
+    ///
+    /// 三张纹理须属于会话设备、与描述符尺寸和 `RGBA8Unorm` / `BGRA8Unorm` 格式一致，
+    /// 并在调用期间存活。输入可采样，输出可写且独占，与输入分离。
+    ///
+    /// # Errors
+    ///
+    /// 描述无效、推理或 GPU 派发失败时返回错误并中断连续帧历史。
+    pub unsafe fn stitch_textures(
+        &mut self,
+        eyes: [MetalObject; 2],
+        dst: MetalObject,
+        desc: &ImageDescriptor,
+        compensate: bool,
+    ) -> Result<()> {
+        let _pool = AutoreleasePool::new();
+        let previous = self.begin_frame(desc)?;
+        self.render(eyes, dst, (desc.width, desc.height), compensate, previous)
+    }
+
+    fn begin_frame(&mut self, d: &ImageDescriptor) -> Result<bool> {
+        self.transition = None;
+        let previous = self.last_size.take();
+        if !d.valid()
             || d.sample != SampleType::Unorm8
             || !d.has_alpha
             || d.bits_per_sample != 8
             || !matches!(d.channels, ChannelOrder::Bgra | ChannelOrder::Rgba)
             || d.width > 16384
-            || d.height < 2
-            || d.height > 4096
+            || !(2..=4096).contains(&d.height)
         {
-            return Err(Error::new(
-                domain::CONTRACTS,
-                ErrorCode::IncompatibleSurface,
-                "Phase 3 需要相同尺寸的四通道 8 位接缝",
-            ));
+            return Err(incompatible());
         }
-        let (a, ma) = pack_eye(upper);
-        let (b, mb) = pack_eye(lower);
-        let input = [a, b, ma, mb];
-        let raw = predict(&self.flow, &input, &FLOW_OUTPUTS.map(|(_, c)| c * W * H))?;
-        let previous = previous.filter(|h| h.size == (d.width, d.height));
-        let (fields, state) = temporal::filter(&input, &raw, previous.as_ref());
-        let fields = self.renderer.upload_fields(&fields)?;
-        let gains = if compensate {
-            let samples = self.renderer.chroma_input(&input, &fields)?;
-            Some(predict(&self.chroma, &samples, &[3 * 29 * 192; 2])?)
-        } else {
-            None
-        };
-        let (out, transition) = self
-            .renderer
-            .blend([upper, lower], &fields, gains.as_deref())?;
-        self.transition = transition;
-        let [a, b, _, _] = input;
-        self.history = Some(temporal::History {
-            size: (d.width, d.height),
-            images: [a, b],
-            fields: state,
-        });
-        Ok(out)
+        Ok(previous == Some((d.width, d.height)))
     }
+
+    fn render(
+        &mut self,
+        eyes: [MetalObject; 2],
+        dst: MetalObject,
+        size: (u32, u32),
+        compensate: bool,
+        has_previous: bool,
+    ) -> Result<()> {
+        let packed = self.renderer.pack_eyes(eyes, size, has_previous)?;
+        self.flow.predict_f16(
+            &packed.inputs,
+            &mut self.flow_output.each_mut().map(Vec::as_mut_slice),
+        )?;
+        temporal::filter_into(
+            [packed.inputs[0], packed.inputs[1]],
+            &self.flow_output,
+            packed.previous,
+            &mut self.fields,
+            &mut self.history,
+        );
+        let fields = self.renderer.upload_fields(&self.fields)?;
+        if compensate {
+            let samples = self.renderer.chroma_input(&fields)?;
+            self.chroma.predict_f16(
+                &samples,
+                &mut self.chroma_output.each_mut().map(Vec::as_mut_slice),
+            )?;
+        }
+        self.transition = self.renderer.blend(
+            eyes,
+            dst,
+            size,
+            &fields,
+            compensate.then_some(&self.chroma_output),
+        )?;
+        self.last_size = Some(size);
+        Ok(())
+    }
+}
+
+fn incompatible() -> Error {
+    Error::new(
+        domain::CONTRACTS,
+        ErrorCode::IncompatibleSurface,
+        "Phase 3 需要相同尺寸的四通道 8 位接缝",
+    )
 }

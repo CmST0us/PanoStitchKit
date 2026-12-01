@@ -296,9 +296,24 @@ pub(crate) fn run_single_stream_export(
         None
     };
     #[cfg(target_os = "macos")]
+    let mut direct_transfer = options
+        .decoder_output
+        .filter(|&target| {
+            ten_bit
+                && target == out_color
+                && (info.width, info.height) == (out_desc.width, out_desc.height)
+                && reframe_track.is_none()
+                && options.denoise == DenoiseLevel::Off
+                && hdr.is_none()
+                && color_lut.is_none()
+        })
+        .map(|target| PixelTransfer::through_rgb_half(info.width, info.height, info.color, target))
+        .transpose()?;
+    #[cfg(target_os = "macos")]
     let working_signal = options
         .decoder_output
-        .or(options.studio_log_rgb.then_some(info.color));
+        .or(options.studio_log_rgb.then_some(info.color))
+        .filter(|_| direct_transfer.is_none());
     #[cfg(target_os = "macos")]
     let mut rgb_input = working_signal
         .map(|target| PixelTransfer::to_rgb_half(info.width, info.height, info.color, target))
@@ -400,6 +415,17 @@ pub(crate) fn run_single_stream_export(
                     break;
                 }
                 let camera = reframe_track.as_ref().map(|t| t.camera_at(video_in as u64));
+                // 原尺寸、无滤镜的 PQ → SDR10 可把两次 VT 转换之间的 RGBA-half 留在原生表面。
+                #[cfg(target_os = "macos")]
+                let frame = if let Some(transfer) = &mut direct_transfer {
+                    pano_container_osv::DecodedSingleFrame {
+                        p010: transfer.convert_host(&frame.p010, frame.chroma_location)?,
+                        color: out_color,
+                        ..frame
+                    }
+                } else {
+                    frame
+                };
                 #[cfg(target_os = "macos")]
                 let working_rgb = rgb_input
                     .as_mut()
@@ -796,7 +822,7 @@ mod color_tests {
     fn check_centers(frame: &P010Buffer, expected: &[[u16; 3]], tolerance: u16) {
         let width = frame.width as usize;
         for (n, &reference) in expected.iter().enumerate() {
-            let x = (2 * n + 1) * width / (2 * expected.len()) & !1;
+            let x = ((2 * n + 1) * width / (2 * expected.len())) & !1;
             let actual = [
                 frame.luma[32 * width + x],
                 frame.chroma[16 * width + x],
@@ -914,6 +940,30 @@ mod color_tests {
         }
         let software = crate::resolve_color(&mut options, None, signal, "hev1")?;
         assert!(options.decoder_output.is_none() && software.lut.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_pq_transfer_matches_rgb_roundtrip_across_frames() -> Result<()> {
+        use pano_contracts::ChromaLocation;
+        let pq = DisplayTarget::Pq4000.color();
+        let sdr = DisplayTarget::Rec709.color();
+        let mut frame = chart(&[[295, 554, 860], [568, 457, 400]])?;
+        let (w, h) = (frame.width, frame.height);
+        let mut direct = PixelTransfer::through_rgb_half(w, h, pq, sdr)?;
+        let mut read = PixelTransfer::to_rgb_half(w, h, pq, sdr)?;
+        let mut write = PixelTransfer::new(w, h, sdr, sdr)?;
+        for location in [
+            ChromaLocation::Left,
+            ChromaLocation::Center,
+            ChromaLocation::Unspecified,
+        ] {
+            frame.chroma.rotate_left(w as usize + 2);
+            let reference = write.encode_rgb(&read.decode_rgb(&frame, location)?)?;
+            let actual = direct.convert_host(&frame, location)?;
+            assert!(actual.luma == reference.luma, "luma at {location:?}");
+            assert!(actual.chroma == reference.chroma, "chroma at {location:?}");
+        }
         Ok(())
     }
 }

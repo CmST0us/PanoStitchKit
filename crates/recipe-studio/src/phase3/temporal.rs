@@ -2,29 +2,35 @@
 
 //! Studio 的场间平滑、首尾列周期修补和上下边界衰减。
 
+use std::sync::OnceLock;
+
+use pano_provider_host::parallel_for::parallel_for_each_row_mut;
+
 use super::{H, W, decode, encode};
 
 /// 两层的上目 xy、下目 xy、上目权重，最后一路是层间 alpha。
 pub(super) type Field = [f32; 11];
 const AREA: usize = W * H;
 
-pub(super) struct History {
-    pub size: (u32, u32),
-    pub images: [Vec<u16>; 2],
-    pub fields: Vec<Field>,
+pub(super) type HalfField = [u16; 11];
+
+fn f16_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(decode).collect())
 }
 
-fn motion(input: &[Vec<u16>], previous: &History, x: usize, y: usize) -> f32 {
+#[inline]
+fn motion(lut: &[f32], input: [&[u16]; 2], previous: [&[u16]; 2], x: usize, y: usize) -> f32 {
     let mut motion = 0.0;
     for dy in 0..2 {
         for dx in 0..2 {
             let i = (2 * y + dy) * 2 * W + 2 * x + dx;
             let mut largest = 0_f32;
-            for (eye, prev) in input.iter().zip(&previous.images) {
+            for (eye, prev) in input.into_iter().zip(previous) {
                 let delta: f32 = (0..3)
                     .map(|c| {
                         let p = c * 4 * AREA + i;
-                        (decode(eye[p]) - decode(prev[p])).abs()
+                        (lut[eye[p] as usize] - lut[prev[p] as usize]).abs()
                     })
                     .sum();
                 largest = largest.max(delta);
@@ -35,80 +41,85 @@ fn motion(input: &[Vec<u16>], previous: &History, x: usize, y: usize) -> f32 {
     motion * 0.5
 }
 
-fn half(x: f32) -> f32 {
-    decode(encode(x))
-}
-
-pub(super) fn filter(
-    input: &[Vec<u16>],
-    raw: &[Vec<f32>],
-    previous: Option<&History>,
-) -> (Vec<Field>, Vec<Field>) {
-    let mut state = Vec::with_capacity(AREA);
-    for i in 0..AREA {
-        let mut value = [
-            raw[0][i],
-            raw[0][AREA + i],
-            raw[1][i],
-            raw[1][AREA + i],
-            raw[2][i],
-            raw[3][i],
-            raw[3][AREA + i],
-            raw[4][i],
-            raw[4][AREA + i],
-            raw[5][i],
-            raw[6][i],
-        ];
-        if let Some(prev) = previous {
-            let (x, y) = (i % W, i / W);
-            let above = y.saturating_sub(3) * W + x;
-            let below = (y + 3).min(H - 1) * W + x;
-            let gradient = raw[7..9]
-                .iter()
-                .map(|b| (b[AREA + above] - b[AREA + below]).abs())
-                .fold(5.0, f32::max);
-            let flow_weight = (1.0 - motion(input, prev, x, y) * gradient).clamp(0.0, 0.8);
-            let old = &prev.fields[i];
-            let confidence = |a: f32, b: f32| 2.0 * (a - 0.5).abs().max((b - 0.5).abs());
-            let alpha_gradient = (raw[6][above] - raw[6][below])
-                .abs()
-                .max((prev.fields[above][10] - prev.fields[below][10]).abs());
-            let alpha_weight =
-                1.6 * (0.5 - confidence(value[10], old[10]).max(alpha_gradient)).max(0.0);
-            for (k, v) in value.iter_mut().enumerate() {
-                let weight = match k {
-                    4 | 9 => (0.8 - confidence(*v, old[k])).max(0.0),
-                    10 => alpha_weight,
-                    _ => flow_weight,
-                };
-                *v = weight.mul_add(old[k] - *v, *v);
+pub(super) fn filter_into(
+    input: [&[u16]; 2],
+    raw: &[Vec<u16>; 9],
+    previous: Option<[&[u16]; 2]>,
+    fields: &mut [Field],
+    history: &mut [HalfField],
+) {
+    let lut = f16_table();
+    let sample = |band: usize, i: usize| lut[usize::from(raw[band][i])];
+    parallel_for_each_row_mut(fields, W, H, |y, row| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let i = y * W + x;
+            let mut value = [
+                sample(0, i),
+                sample(0, AREA + i),
+                sample(1, i),
+                sample(1, AREA + i),
+                sample(2, i),
+                sample(3, i),
+                sample(3, AREA + i),
+                sample(4, i),
+                sample(4, AREA + i),
+                sample(5, i),
+                sample(6, i),
+            ];
+            if let Some(prev) = previous {
+                let above = y.saturating_sub(3) * W + x;
+                let below = (y + 3).min(H - 1) * W + x;
+                let gradient = (7..9)
+                    .map(|band| (sample(band, AREA + above) - sample(band, AREA + below)).abs())
+                    .fold(5.0, f32::max);
+                let flow_weight = (1.0 - motion(lut, input, prev, x, y) * gradient).clamp(0.0, 0.8);
+                let old = history[i].map(|bits| lut[usize::from(bits)]);
+                let confidence = |a: f32, b: f32| 2.0 * (a - 0.5).abs().max((b - 0.5).abs());
+                let alpha_gradient = (sample(6, above) - sample(6, below)).abs().max(
+                    (lut[usize::from(history[above][10])] - lut[usize::from(history[below][10])])
+                        .abs(),
+                );
+                let alpha_weight =
+                    1.6 * (0.5 - confidence(value[10], old[10]).max(alpha_gradient)).max(0.0);
+                for (k, v) in value.iter_mut().enumerate() {
+                    let weight = match k {
+                        4 | 9 => (0.8 - confidence(*v, old[k])).max(0.0),
+                        10 => alpha_weight,
+                        _ => flow_weight,
+                    };
+                    *v = weight.mul_add(old[k] - *v, *v);
+                }
+            }
+            *dst = value;
+        }
+    });
+    // 历史保留边界修补前的 half 值；本帧纹理在修补后由 upload_fields 舍入。
+    parallel_for_each_row_mut(history, W, H, |y, row| {
+        for (v, field) in row.iter_mut().zip(&fields[y * W..]) {
+            *v = field.map(encode);
+        }
+    });
+    patch_longitude(fields);
+    for (y, row) in fields.chunks_exact_mut(W).enumerate() {
+        if (5..H - 5).contains(&y) {
+            continue;
+        }
+        let top = (y as f32 * 0.2).min(1.0);
+        let bottom = ((H - 1 - y) as f32 * 0.2).min(1.0);
+        for v in row {
+            for offset in [0, 5] {
+                v[offset] *= top;
+                v[offset + 1] *= top;
+                v[offset + 2] *= bottom;
+                v[offset + 3] *= bottom;
+                if y < 5 {
+                    v[offset + 4] = 1.0 - top * (1.0 - v[offset + 4]);
+                } else {
+                    v[offset + 4] *= bottom;
+                }
             }
         }
-        state.push(value);
     }
-    let mut fields = state.clone();
-    patch_longitude(&mut fields);
-    for (i, v) in fields.iter_mut().enumerate() {
-        let row = i / W;
-        let top = (row as f32 * 0.2).min(1.0);
-        let bottom = ((H - 1 - row) as f32 * 0.2).min(1.0);
-        for offset in [0, 5] {
-            v[offset] *= top;
-            v[offset + 1] *= top;
-            v[offset + 2] *= bottom;
-            v[offset + 3] *= bottom;
-            if row < 5 {
-                v[offset + 4] = 1.0 - top * (1.0 - v[offset + 4]);
-            } else if H - 1 - row < 5 {
-                v[offset + 4] *= bottom;
-            }
-        }
-        *v = v.map(half);
-    }
-    for v in &mut state {
-        *v = v.map(half);
-    }
-    (fields, state)
 }
 
 fn reflect(i: isize, len: usize) -> usize {

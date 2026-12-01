@@ -3,21 +3,15 @@
 //! Apple Silicon 双层光流接缝的装配。模型与时域历史归属单次导出会话。
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use crate::machine::Machine;
-use pano_contracts::{
-    BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ImageSurface, ResourceAccess,
-    ResourceLease, SampleType, WritableLease, capabilities,
-};
+use pano_contracts::{ComputeRequest, capabilities};
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
 use pano_kit::PanoramaSession;
-use pano_provider_host::{publish_reordered, view_as_span};
 use pano_recipe_studio::{
     direct_reframe::SharedOq101ReframeSchedule,
     oq101_configuration::Oq101Configuration,
     oq101_graph::{OQ101_PANO_RECT_STAGE, Oq101GraphOptions, build_oq101_stage_graph},
-    phase3::Phase3Stitcher,
 };
 use pano_recipe_studio::{
     oq101_bindings::SharedCompensationTableExchange,
@@ -119,128 +113,181 @@ impl StageBinding for Binding {
     }
 }
 
-struct Compute {
-    access: Arc<dyn ResourceAccess>,
-    root: PathBuf,
-    compensate: bool,
-    state: Mutex<Option<(Phase3Stitcher, Option<u64>)>>,
-    tables: SharedCompensationTableExchange,
-}
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use apple::{exchange, register};
 
-impl ComputeProviding for Compute {
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
-    }
-    fn supports(&self, r: &ComputeRequest) -> bool {
-        r.kernel == KERNEL
-            && r.image_input_count == 2
-            && r.output_count == 1
-            && r.buffer_input_count == 0
-            && r.parameter_bytes == 8
-            && r.output.sample == SampleType::Unorm8
-            && matches!(r.output.channels, ChannelOrder::Rgba | ChannelOrder::Bgra)
-            && r.output.has_alpha
-    }
-    fn requires_per_session_instance(&self) -> bool {
-        true
-    }
-    fn submit(
-        &self,
-        r: &ComputeRequest,
-        images: &[ImageSurface],
-        buffers: &[BufferSurface],
-        params: &[u8],
-        outputs: &mut [WritableLease],
-    ) -> Result<Vec<ResourceLease>> {
-        let invalid = || {
-            Error::new(
-                domain::RUNTIME,
-                ErrorCode::InvalidArgument,
-                "Phase 3 输入与图描述不符",
-            )
-        };
-        let ([upper, lower], [dst]) = (images, outputs) else {
-            return Err(invalid());
-        };
-        if !self.supports(r)
-            || !buffers.is_empty()
-            || upper.descriptor() != &r.output
-            || lower.descriptor() != &r.output
-        {
-            return Err(invalid());
-        }
-        let seq = u64::from_le_bytes(params.try_into().map_err(|_| invalid())?);
-        let a = self.access.map_read(upper)?;
-        let b = self.access.map_read(lower)?;
-        let upper = view_as_span(a.as_ref(), upper.descriptor())?;
-        let lower = view_as_span(b.as_ref(), lower.descriptor())?;
-        let mut state = self.state.lock().map_err(|_| {
-            Error::new(
-                domain::RUNTIME,
-                ErrorCode::InternalError,
-                "Phase 3 会话锁失效",
-            )
-        })?;
-        if state.is_none() {
-            *state = Some((Phase3Stitcher::open(&self.root)?, None));
-        }
-        let (stitch, next) = state.as_mut().ok_or_else(invalid)?;
-        if *next != Some(seq) {
-            stitch.reset();
-        }
-        *next = None;
-        let image = stitch.stitch(&upper, &lower, self.compensate)?;
-        let lease = publish_reordered(
-            self.access.as_ref(),
-            std::mem::take(dst),
-            &r.output,
-            &image.span(),
-            false,
-        )?;
-        if let Some(tables) = stitch.take_transition() {
-            self.tables
-                .lock()
-                .map_err(|_| invalid_exchange())?
-                .publish(tables)?;
-        }
-        *next = seq.checked_add(1);
-        Ok(vec![lease])
-    }
-}
-
-/// 为增强拼接注册每会话独立的模型与时域历史。
-///
-/// # Errors
-///
-/// 后端不可用或注册失败时返回错误。
-pub fn register(machine: &mut Machine, root: PathBuf, compensate: bool) -> Result<()> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(Error::new(
-            domain::PLATFORM,
-            ErrorCode::Unsupported,
-            "增强拼接需要 Apple Silicon",
-        ));
-    }
-    let (Some(access), Some(device)) = (machine.gpu_access().cloned(), machine.gpu_device()) else {
-        return Err(Error::new(
-            domain::PLATFORM,
-            ErrorCode::Unsupported,
-            "智能增强需要启用 Metal 设备",
-        ));
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple {
+    use super::{
+        ComputeRequest, Error, ErrorCode, KERNEL, Machine, PanoramaSession, PathBuf, Result,
+        SharedCompensationTableExchange, domain, invalid_exchange,
     };
-    machine
-        .registry()
-        .add_per_session(KERNEL, device, move || {
-            Some(Arc::new(Compute {
-                access: access.clone(),
-                root: root.clone(),
-                compensate,
-                state: Mutex::new(None),
-                tables: Default::default(),
-            }) as Arc<dyn ComputeProviding>)
-        })?;
-    machine.note_backend(KERNEL, true, "Phase 3 分层光流与色彩模型（Core ML）");
-    Ok(())
+    use pano_contracts::{
+        BufferSurface, ChannelOrder, ComputeProviding, ImageSurface, ResourceDescriptor,
+        ResourceLease, SampleType, TransferFunction, WritableLease, immediate_completion,
+    };
+    use pano_provider_metal::objc_runtime::{PIXEL_FORMAT_BGRA8_UNORM, PIXEL_FORMAT_RGBA8_UNORM};
+    use pano_provider_metal::{METAL_DOMAIN, MetalContext, MetalResourcePool};
+    use pano_recipe_studio::phase3::Phase3Stitcher;
+    use std::sync::{Arc, Mutex};
+
+    struct Compute {
+        context: MetalContext,
+        pool: Arc<MetalResourcePool>,
+        root: PathBuf,
+        compensate: bool,
+        state: Mutex<Option<(Phase3Stitcher, Option<u64>)>>,
+        tables: SharedCompensationTableExchange,
+    }
+
+    impl ComputeProviding for Compute {
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+        fn supports(&self, r: &ComputeRequest) -> bool {
+            r.kernel == KERNEL
+                && r.image_input_count == 2
+                && r.output_count == 1
+                && r.buffer_input_count == 0
+                && r.parameter_bytes == 8
+                && r.output.sample == SampleType::Unorm8
+                && matches!(r.output.channels, ChannelOrder::Rgba | ChannelOrder::Bgra)
+                && r.output.has_alpha
+                && r.output.bits_per_sample == 8
+                && r.output.color.transfer != TransferFunction::SRgb
+        }
+        fn requires_per_session_instance(&self) -> bool {
+            true
+        }
+        fn submit(
+            &self,
+            r: &ComputeRequest,
+            images: &[ImageSurface],
+            buffers: &[BufferSurface],
+            params: &[u8],
+            outputs: &mut [WritableLease],
+        ) -> Result<Vec<ResourceLease>> {
+            let invalid = || {
+                Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InvalidArgument,
+                    "Phase 3 输入与图描述不符",
+                )
+            };
+            let ([upper, lower], [dst]) = (images, outputs) else {
+                return Err(invalid());
+            };
+            if !self.supports(r)
+                || !buffers.is_empty()
+                || upper.descriptor() != &r.output
+                || lower.descriptor() != &r.output
+                || upper.domain() != METAL_DOMAIN
+                || lower.domain() != METAL_DOMAIN
+                || dst.descriptor().domain != METAL_DOMAIN
+            {
+                return Err(invalid());
+            }
+            let seq = u64::from_le_bytes(params.try_into().map_err(|_| invalid())?);
+            upper.ready().wait()?;
+            lower.ready().wait()?;
+            let format = if r.output.channels == ChannelOrder::Bgra {
+                PIXEL_FORMAT_BGRA8_UNORM
+            } else {
+                PIXEL_FORMAT_RGBA8_UNORM
+            };
+            let texture = |resource: &ResourceDescriptor| {
+                let plane = self.pool.plane_descriptor_for(resource, 0)?;
+                if (plane.width, plane.height, plane.pixel_format)
+                    != (r.output.width as usize, r.output.height as usize, format)
+                {
+                    return Err(invalid());
+                }
+                self.pool.texture_for(resource, 0)
+            };
+            let eyes = [
+                texture(upper.lease().descriptor())?,
+                texture(lower.lease().descriptor())?,
+            ];
+            let output = texture(dst.descriptor())?;
+            let mut state = self.state.lock().map_err(|_| {
+                Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InternalError,
+                    "Phase 3 会话锁失效",
+                )
+            })?;
+            if state.is_none() {
+                *state = Some((
+                    Phase3Stitcher::with_context(&self.root, &self.context)?,
+                    None,
+                ));
+            }
+            let (stitch, next) = state.as_mut().ok_or_else(invalid)?;
+            if *next != Some(seq) {
+                stitch.reset();
+            }
+            *next = None;
+            // SAFETY: 输入租约均已就绪，三张同格式纹理由会话设备持有，独占输出在同步融合后发布。
+            unsafe { stitch.stitch_textures(eyes, output, &r.output, self.compensate) }?;
+            let lease = std::mem::take(dst).publish(immediate_completion())?;
+            if let Some(tables) = stitch.take_transition() {
+                self.tables
+                    .lock()
+                    .map_err(|_| invalid_exchange())?
+                    .publish(tables)?;
+            }
+            *next = seq.checked_add(1);
+            Ok(vec![lease])
+        }
+    }
+
+    /// 为增强拼接注册每会话独立的模型与时域历史。
+    ///
+    /// # Errors
+    ///
+    /// 后端不可用或注册失败时返回错误。
+    pub fn register(machine: &mut Machine, root: PathBuf, compensate: bool) -> Result<()> {
+        let metal = machine
+            .gpu_ref()
+            .and_then(|g| g.metal.clone().zip(g.metal_pool.clone()));
+        let (Some((context, pool)), Some(device)) = (metal, machine.gpu_device()) else {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::Unsupported,
+                "智能增强需要启用 Metal 设备",
+            ));
+        };
+        machine
+            .registry()
+            .add_per_session(KERNEL, device, move || {
+                Some(Arc::new(Compute {
+                    context: context.clone(),
+                    pool: pool.clone(),
+                    root: root.clone(),
+                    compensate,
+                    state: Mutex::new(None),
+                    tables: Arc::default(),
+                }) as Arc<dyn ComputeProviding>)
+            })?;
+        machine.note_backend(KERNEL, true, "Phase 3 分层光流与色彩模型（Core ML）");
+        Ok(())
+    }
+
+    /// 获取本次会话的色彩补偿交接口。
+    ///
+    /// # Errors
+    ///
+    /// 会话缺少智能增强阶段时返回错误。
+    pub fn exchange(session: &PanoramaSession) -> Result<SharedCompensationTableExchange> {
+        let provider = session
+            .providers()
+            .acquire_named::<dyn ComputeProviding>(KERNEL)?;
+        provider
+            .as_any()
+            .and_then(|p| p.downcast_ref::<Compute>())
+            .map(|p| p.tables.clone())
+            .ok_or_else(invalid_exchange)
+    }
 }
 
 fn invalid_exchange() -> Error {
@@ -251,18 +298,29 @@ fn invalid_exchange() -> Error {
     )
 }
 
-/// 获取本次会话的色彩补偿交接口。
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+/// 当前平台不支持增强拼接。
 ///
 /// # Errors
 ///
-/// 会话缺少智能增强阶段时返回错误。
+/// 返回 `Unsupported`。
+pub fn register(_: &mut Machine, _: PathBuf, _: bool) -> Result<()> {
+    Err(Error::new(
+        domain::PLATFORM,
+        ErrorCode::Unsupported,
+        "增强拼接需要 Apple Silicon",
+    ))
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+/// 当前平台无法取得增强拼接增益。
+///
+/// # Errors
+///
+/// 返回会话缺少增强拼接提供者或增益表的错误。
 pub fn exchange(session: &PanoramaSession) -> Result<SharedCompensationTableExchange> {
-    let provider = session
+    session
         .providers()
-        .acquire_named::<dyn ComputeProviding>(KERNEL)?;
-    provider
-        .as_any()
-        .and_then(|p| p.downcast_ref::<Compute>())
-        .map(|p| p.tables.clone())
-        .ok_or_else(invalid_exchange)
+        .acquire_named::<dyn pano_contracts::ComputeProviding>(KERNEL)?;
+    Err(invalid_exchange())
 }
