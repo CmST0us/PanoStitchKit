@@ -560,7 +560,7 @@ pub fn make_oq101_geometry_sources(
     let static_fallback = !has_full_eis_timing(metadata);
     let imu_rate = metadata.clip.imu_sampling_rate.unwrap_or(0);
     let primary_len = primary_imu_len(metadata);
-    let gravity_drift_corrections = if static_fallback {
+    let gravity_drift_corrections = if static_fallback || !configuration.vibration_compensation {
         Vec::new()
     } else {
         compute_vibration_gravity_drift_corrections(
@@ -1093,6 +1093,7 @@ mod tests {
             input_height: 3840,
             mesh_width: 16,
             mesh_height: 8,
+            vibration_compensation: true,
             ..Oq101Configuration::default()
         };
         let q_mount = axis_angle_quat(1.0, 0.0, 0.0, 76.0_f64.to_radians());
@@ -1131,6 +1132,14 @@ mod tests {
                 ..ImuFrame::default()
             });
         }
+        let studio_sources = make_oq101_geometry_sources(
+            &burst_clip,
+            &Oq101Configuration {
+                vibration_compensation: false,
+                ..cfg
+            },
+        )?;
+        assert!(studio_sources.gravity_drift_corrections.is_empty());
         let burst_sources = make_oq101_geometry_sources(&burst_clip, &cfg)?;
         let burst_rots = precompute_oq101_global_rotations(
             &burst_clip,

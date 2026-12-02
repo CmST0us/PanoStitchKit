@@ -133,6 +133,8 @@ pub enum Oq101DecodeOutput {
     NativeDmaBuf,
     /// Apple Metal 零拷贝 P010 双平面（跳过 `P010Decode`，直接喂给 `PanoRectP010` 与 `DirectReframe`）。
     NativeMetalP010,
+    /// Apple 解码器直接交付 BGR10A2 双目纹理，供全景投影采样。
+    NativeMetalRgb10,
 }
 
 /// 取景直出（DirectReframe）的图构建选项。
@@ -397,9 +399,25 @@ pub fn build_oq101_stage_graph(
     let mut graph = StageGraph::default();
 
     if options.transcode {
-        // 解码交出的是**一只眼的半平面 YUV**（10-bit P010 或 8-bit NV12）。两路各有自己的
-        // 解码器，所以 output_count 是 1——写成 2 会让预算按两倍算。
-        let decode_output_desc = if options.decode_bits_per_sample == 8 {
+        // 两个解码器各交出一张图，按单眼计入预算。
+        if options.decode_output == Oq101DecodeOutput::NativeMetalRgb10
+            && (options.decode_bits_per_sample != 10
+                || options.reframe.is_some()
+                || options.decode_domain != pano_contracts::ResourceDomainId::new("metal"))
+        {
+            return Err(invalid("BGR10A2 需要 10 位 Metal 全景解码"));
+        }
+        let decode_output_desc = if options.decode_output == Oq101DecodeOutput::NativeMetalRgb10 {
+            ImageDescriptor {
+                sample: SampleType::Unorm10A2,
+                bits_per_sample: 10,
+                ..make_bgra8(
+                    configuration.input_width,
+                    configuration.input_height,
+                    options.color,
+                )
+            }
+        } else if options.decode_bits_per_sample == 8 {
             make_nv12(
                 configuration.input_width,
                 configuration.input_height,
@@ -423,9 +441,7 @@ pub fn build_oq101_stage_graph(
         };
         // **零拷贝那条入口没有转换这一步。** 插一步 host 转换会让那条路多走一次 8K 搬运，
         // 而且**换掉数值**。
-        if options.decode_output == Oq101DecodeOutput::NativeDmaBuf
-            || options.decode_output == Oq101DecodeOutput::NativeMetalP010
-        {
+        if options.decode_output != Oq101DecodeOutput::HostP010 {
             // 域必须显式给，而且不能是主机域：零拷贝那条的整个意义就是帧不落在主机上。
             if !options.decode_domain.valid() || options.decode_domain == domains::HOST {
                 return Err(invalid("零拷贝那条入口要一个非主机的解码输出域"));
@@ -463,6 +479,8 @@ pub fn build_oq101_stage_graph(
     let (pano_rect_kernel, pano_rect_param_bytes) =
         if options.decode_output == Oq101DecodeOutput::NativeMetalP010 {
             (PANO_RECT_P010_KERNEL, PanoRectP010KernelParameters::BYTES)
+        } else if options.decode_output == Oq101DecodeOutput::NativeMetalRgb10 {
+            (PANO_RECT_KERNEL, PanoRectKernelParameters::BAND_BYTES)
         } else {
             (PANO_RECT_KERNEL, PanoRectKernelParameters::BYTES)
         };

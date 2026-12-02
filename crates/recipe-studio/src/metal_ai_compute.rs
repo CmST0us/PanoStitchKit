@@ -29,8 +29,8 @@ use crate::ai_compute::{
     AiPrepareKernelParameters, supports_ai_compute_request,
 };
 use crate::ai_flow::{
-    AI_FLOW_MINIMUM_OVERLAP, AI_FLOW_OUTPUT_HEIGHT, AI_FLOW_OUTPUT_WIDTH, AiFlowOptions,
-    AiModelOutput, AiTemporalState, ai_flow_computation_size, compose_ai_flow_with_thresholds,
+    AI_FLOW_OUTPUT_HEIGHT, AI_FLOW_OUTPUT_WIDTH, AiFlowOptions, AiModelOutput, AiTemporalState,
+    ai_flow_computation_size, compose_ai_flow_with_thresholds, threshold_from_bounds,
 };
 use crate::ai_images::AiWarpedViews;
 use crate::dynamic_seam::{DynamicSeamFinder, MaskSpan};
@@ -43,11 +43,6 @@ use crate::seam::upscale_seam_precise;
 
 fn platform_error(code: ErrorCode, message: impl Into<String>) -> Error {
     Error::new(domain::PLATFORM, code, message)
-}
-
-/// C++ `std::min(a, b)`：`b < a ? b : a`。
-fn cpp_min(a: f32, b: f32) -> f32 {
-    if b < a { b } else { a }
 }
 
 #[derive(Clone, Debug)]
@@ -531,27 +526,15 @@ impl StudioMetalAiCompute {
             };
 
             let width_usize = request.output.width as usize;
-            let mut thresholds = vec![0.0_f32; width_usize];
-            let height = request.output.height as f32;
-            let epsilon = 1.0e-6_f32;
-            let min_overlap_i32 = AI_FLOW_MINIMUM_OVERLAP as i32;
-            let min_overlap_f32 = AI_FLOW_MINIMUM_OVERLAP as f32;
-            for (x, threshold_slot) in thresholds.iter_mut().enumerate() {
-                let bottom = initial.bounds.first_image_last_valid_row[x];
-                let top = initial.bounds.second_image_first_valid_row[x];
-                if bottom - top < min_overlap_i32 {
-                    continue;
-                }
-                let half = ((bottom - top) as f32 - min_overlap_f32) * 0.5_f32;
-                let he = height + epsilon;
-                *threshold_slot = cpp_min(
-                    cpp_min(
-                        half / (1.0_f32 - ((bottom as f32) - half) / he) + epsilon,
-                        he * half / ((top as f32) + half) + epsilon,
-                    ),
-                    height,
-                );
-            }
+            let thresholds = initial
+                .bounds
+                .first_image_last_valid_row
+                .iter()
+                .zip(&initial.bounds.second_image_first_valid_row)
+                .map(|(&upper, &lower)| {
+                    threshold_from_bounds(upper, lower, width_usize, request.output.height as i32)
+                })
+                .collect();
 
             let options = AiFlowOptions {
                 materialize_diagnostic_flows: false,

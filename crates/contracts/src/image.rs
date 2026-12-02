@@ -27,6 +27,8 @@ pub enum SampleType {
     Float16,
     /// IEEE 754 binary32。
     Float32,
+    /// 三个 10 位颜色分量与 2 位 alpha 打包在一个 32 位字中。
+    Unorm10A2,
 }
 
 impl SampleType {
@@ -36,6 +38,7 @@ impl SampleType {
         match self {
             Self::Unorm8 => "unorm8",
             Self::Unorm16 => "unorm16",
+            Self::Unorm10A2 => "unorm10a2",
             Self::Float16 => "float16",
             Self::Float32 => "float32",
         }
@@ -46,6 +49,7 @@ impl SampleType {
     pub const fn container_bits(self) -> u8 {
         match self {
             Self::Unorm8 => 8,
+            Self::Unorm10A2 => 10,
             Self::Unorm16 | Self::Float16 => 16,
             Self::Float32 => 32,
         }
@@ -270,6 +274,14 @@ impl Default for ImageDescriptor {
 }
 
 impl ImageDescriptor {
+    /// Packed B, G and R in bits 0..30 of a little-endian word, followed by alpha.
+    #[must_use]
+    pub fn is_bgr10a2(&self) -> bool {
+        self.sample == SampleType::Unorm10A2
+            && self.channels == ChannelOrder::Bgra
+            && self.bits_per_sample == 10
+    }
+
     /// 尺寸、位深、alpha 与有效区域都自洽。
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -277,6 +289,12 @@ impl ImageDescriptor {
             return false;
         }
         if self.bits_per_sample == 0 {
+            return false;
+        }
+        if self.sample == SampleType::Unorm10A2
+            && (self.bits_per_sample != 10
+                || !matches!(self.channels, ChannelOrder::Rgba | ChannelOrder::Bgra))
+        {
             return false;
         }
         // 有效位深不能超过容器：10 bit 装进 unorm16 合法，18 bit 不合法。
@@ -443,6 +461,13 @@ pub const fn bytes_per_pixel(sample: SampleType, order: ChannelOrder) -> usize {
     };
     match sample {
         SampleType::Unorm8 => channels,
+        SampleType::Unorm10A2 => {
+            if channels == 4 {
+                4
+            } else {
+                0
+            }
+        }
         SampleType::Unorm16 | SampleType::Float16 => channels * 2,
         SampleType::Float32 => channels * 4,
     }
@@ -461,7 +486,7 @@ pub const fn image_byte_size(descriptor: &ImageDescriptor) -> u64 {
         let sample_bytes: u64 = match descriptor.sample {
             SampleType::Unorm8 => 1,
             SampleType::Unorm16 => 2,
-            SampleType::Float16 | SampleType::Float32 => return 0,
+            SampleType::Unorm10A2 | SampleType::Float16 | SampleType::Float32 => return 0,
         };
         if descriptor.height % 2 != 0 {
             return 0;

@@ -201,11 +201,12 @@ mod apple_compat_tests {
                 Error::new(domain::PLATFORM, ErrorCode::InternalError, "编码输出缺少参数集")
             })?;
         let mut decoder = HevcDecoder::create(&HevcDecoderConfig {
-            parameter_sets: params,
+            parameter_sets: params.clone(),
             color,
             output_color: None,
             require_hardware: true,
             retain_native: false,
+            packed_rgb10: false,
         })?;
         let mut frames = Vec::new();
         for pkt in &packets {
@@ -224,6 +225,37 @@ mod apple_compat_tests {
         })?;
         assert_eq!(host.width, width);
         assert_eq!(host.height, height);
+        if color.transfer == TransferFunction::Bt709 && color.range == ColorRange::Limited {
+            let mut config = HevcDecoderConfig {
+                parameter_sets: params,
+                color,
+                packed_rgb10: true,
+                ..Default::default()
+            };
+            assert!(crate::hevc_decoder::validate_decoder_config(&config).is_err());
+            config.retain_native = true;
+            let mut packed = HevcDecoder::create(&config)?;
+            let mut decoded = Vec::new();
+            for packet in &packets {
+                packed.decode(
+                    &packet.data,
+                    packet.presentation_time,
+                    packet.decode_time,
+                    packet.duration,
+                    &mut decoded,
+                )?;
+            }
+            packed.flush_gop(&mut decoded)?;
+            assert_eq!(decoded.len(), 1);
+            let frame = &decoded[0];
+            assert!(frame.native.is_some() && frame.descriptor.is_bgr10a2());
+            assert_eq!(frame.descriptor.color.matrix, ColorMatrix::Identity);
+            assert_eq!(frame.descriptor.color.range, ColorRange::Full);
+            assert_eq!(
+                pano_contracts::image_byte_size(&frame.descriptor),
+                u64::from(width) * u64::from(height) * 4
+            );
+        }
         Ok(())
     }
 
@@ -280,6 +312,7 @@ mod apple_compat_tests {
                 output_color: None,
                 require_hardware: true,
                 retain_native: true,
+                packed_rgb10: false,
             })?;
             let mut frames = Vec::new();
             for pkt in &packets {
@@ -302,6 +335,12 @@ mod apple_compat_tests {
 
         // 2. 10-bit HEVC Main10 BT.2020 HLG (Limited), BT.2020 PQ (Limited), BT.709 Full Range
         for color in [
+            ColorSpec {
+                primaries: ColorPrimaries::Bt709,
+                transfer: TransferFunction::Bt709,
+                matrix: ColorMatrix::Bt709,
+                range: ColorRange::Limited,
+            },
             ColorSpec {
                 primaries: ColorPrimaries::Bt2020,
                 transfer: TransferFunction::Hlg,

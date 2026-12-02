@@ -141,6 +141,8 @@ pub struct VideoDecoderRequest {
     pub color: ColorSpec,
     /// Optional decoded-frame color conversion requested from the provider.
     pub output_color: Option<ColorSpec>,
+    /// Request a native packed 10-bit BGR texture for direct sampling.
+    pub packed_rgb10: bool,
 }
 
 /// 开解码器的工厂。

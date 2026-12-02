@@ -9,7 +9,7 @@
 //! 它与 AI 那条链共用去眩光、曝光补偿、覆盖扫描、融合的同一批入口。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pano_contracts::{
     ChannelOrder, ColorMatrix, ColorPrimaries, ColorRange, ColorSpec, ComputeProviding,
@@ -17,7 +17,12 @@ use pano_contracts::{
     ResourceLease, SampleType, TransferFunction, WritableLease, capabilities,
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
-use pano_provider_host::{ImageSpan, publish_reordered, view_as_span};
+use pano_provider_host::{
+    ImageSpan, compensation_correct::correct_optical_flow_compensation, publish_reordered,
+    view_as_span,
+};
+use pano_recipe_studio::ai_compensation::{AiCompensationDriver, SharedAiCompensationStatistics};
+use pano_recipe_studio::compensate_pair::PairCorrection;
 use pano_recipe_studio::flow_stitch::{
     FlowSeamBlending, FlowSeamStitchResult, FlowStitchOptions, stitch_flow_seams,
 };
@@ -25,6 +30,7 @@ use pano_recipe_studio::host_compute::{
     CYLINDER_KERNEL, CylinderKernelParameters, PANO_RECT_KERNEL, PanoRectKernelParameters,
 };
 use pano_recipe_studio::optical_flow::PisTemporalState;
+use pano_recipe_studio::oq101_bindings::SharedCompensationTableExchange;
 use pano_recipe_studio::warped_blend::BlendMode;
 use pano_runtime::{StageGraph, StageRequirement};
 
@@ -211,6 +217,9 @@ pub struct TraditionalHostCompute {
     access: Arc<dyn ResourceAccess>,
     domain: ResourceDomainId,
     temporal: Mutex<PisTemporalState>,
+    compensation: Mutex<Option<AiCompensationDriver>>,
+    tables: SharedCompensationTableExchange,
+    acceleration: OnceLock<(SharedAiCompensationStatistics, PairCorrection)>,
     blend: Option<Arc<Mutex<dyn FlowSeamBlending + Send>>>,
     stitch_fn: Option<TraditionalStitchFn>,
     dispatches: AtomicUsize,
@@ -229,6 +238,9 @@ impl TraditionalHostCompute {
             domain,
             temporal: Mutex::new(PisTemporalState::default()),
             blend,
+            compensation: Mutex::default(),
+            tables: Arc::default(),
+            acceleration: OnceLock::new(),
             stitch_fn: None,
             dispatches: AtomicUsize::new(0),
         }
@@ -243,19 +255,36 @@ impl TraditionalHostCompute {
         stitch_fn: TraditionalStitchFn,
     ) -> Self {
         Self {
-            access,
-            domain,
-            temporal: Mutex::new(PisTemporalState::default()),
-            blend,
             stitch_fn: Some(stitch_fn),
-            dispatches: AtomicUsize::new(0),
+            ..Self::new(access, domain, blend)
         }
+    }
+
+    /// 本会话的接缝与柱面共享这一帧的颜色补偿表。
+    #[must_use]
+    pub fn compensation_tables(&self) -> &SharedCompensationTableExchange {
+        &self.tables
+    }
+
+    /// 在绑定本次导出的柱面补偿时安装可选的图像统计与校正后端。
+    pub fn set_compensation_acceleration(
+        &self,
+        statistics: SharedAiCompensationStatistics,
+        correct: PairCorrection,
+    ) {
+        self.acceleration.get_or_init(|| (statistics, correct));
     }
 
     /// 重置时序历史。
     pub fn reset(&self) {
         if let Ok(mut lock) = self.temporal.lock() {
             lock.reset();
+        }
+        if let Ok(mut driver) = self.compensation.lock() {
+            *driver = None;
+        }
+        if let Ok(mut tables) = self.tables.lock() {
+            tables.clear();
         }
     }
 
@@ -267,6 +296,10 @@ impl TraditionalHostCompute {
 }
 
 impl ComputeProviding for TraditionalHostCompute {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn supports(&self, request: &ComputeRequest) -> bool {
         if request.kernel != FLOW_SEAM_KERNEL {
             return false;
@@ -408,7 +441,42 @@ impl ComputeProviding for TraditionalHostCompute {
             None => None,
         };
 
+        let poisoned = || {
+            Error::new(
+                domain::PLATFORM,
+                ErrorCode::InternalError,
+                "传统光流补偿锁已失效",
+            )
+        };
+        let expected = self.tables.lock().map_err(|_| poisoned())?.expecting();
+        let mut correction = |upper: &ImageSpan<'_>, lower: &ImageSpan<'_>| {
+            let mut driver = self.compensation.lock().map_err(|_| poisoned())?;
+            if driver.is_none() {
+                *driver = Some(AiCompensationDriver::for_optical_flow(
+                    upper.descriptor.width as usize,
+                    upper.descriptor.height as usize,
+                    self.acceleration.get().map(|(stats, _)| stats.clone()),
+                )?);
+            }
+            let analyzed = driver
+                .as_mut()
+                .ok_or_else(poisoned)?
+                .analyze_with_preparation(upper, lower, None)?;
+            let corrected = if let Some((_, correct)) = self.acceleration.get() {
+                correct(upper, lower, &analyzed.parameters)?
+            } else {
+                correct_optical_flow_compensation(upper, lower, &analyzed.parameters)?
+            };
+            self.tables
+                .lock()
+                .map_err(|_| poisoned())?
+                .publish(analyzed.tables)?;
+            Ok(corrected)
+        };
         let mut options = FlowStitchOptions::default();
+        if params.compensate != 0 && expected {
+            options.column_correction = Some(&mut correction);
+        }
         options.flow.materialize_diagnostic_fields = false;
         options.accelerated_blend = blend_guard
             .as_deref_mut()

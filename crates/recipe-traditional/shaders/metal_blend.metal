@@ -2,85 +2,7 @@
 using namespace metal;
 #pragma clang fp contract(off)
 struct Params { uint w, h; int step; uint red, eye; int deviceType;
- float threshold, validDifference, maskedDifference;
- uint gridW,gridH;float scaleW,scaleH; };
-uint4 pisLowSample(device const uchar4* image,uint w,uint h,float x,float y) {
- float2 pos=float2(x,y),base=floor(pos);
- int2 a=clamp(int2(base),int2(0),int2(w-1,h-1));
- int2 b=clamp(int2(base)+1,int2(0),int2(w-1,h-1));
- float2 f=floor((pos-base)*256.0f+0.5f)*(1.0f/256.0f);
- float4 tl=float4(image[a.y*w+a.x]),tr=float4(image[a.y*w+b.x]);
- float4 bl=float4(image[b.y*w+a.x]),br=float4(image[b.y*w+b.x]);
- float4 top=fma(tr-tl,f.x,tl),bottom=fma(br-bl,f.x,bl);
- return uint4(floor(fma(fma(bottom-top,f.y,top),16.0f,0.5f)));
-}
-float4 pisLowNormalized(uint4 i,constant float* table) {
- return float4(table[i.r],table[i.g],table[i.b],table[i.a]);
-}
-constant float lowWeights[25]={
- .0144195556640625f,.0280914306640625f,.035064697265625f,.0280914306640625f,.0144195556640625f,
- .0280914306640625f,.0546875f,.06829833984375f,.0546875f,.0280914306640625f,
- .035064697265625f,.06829833984375f,.0853271484375f,.06829833984375f,.035064697265625f,
- .0280914306640625f,.0546875f,.06829833984375f,.0546875f,.0280914306640625f,
- .0144195556640625f,.0280914306640625f,.035064697265625f,.0280914306640625f,.0144195556640625f};
-kernel void pisLowResize(constant Params& p [[buffer(0)]],
- device const uchar4* input [[buffer(1)]],device uchar4* output [[buffer(2)]],
- device const float* axes [[buffer(3)]],constant float* table [[buffer(4)]],
- uint2 g [[thread_position_in_grid]]) {
- if(g.x>=p.w || g.y>=p.h)return;
- float4 value=pisLowNormalized(pisLowSample(input,p.gridW,p.gridH,axes[g.x],axes[p.w+g.y]),table);
- output[g.y*p.w+g.x]=uchar4(rint(clamp(float4(half4(value)),0.0f,1.0f)*255.0f));
-}
-kernel void pisLowGaussian(constant Params& p [[buffer(0)]],
- device const uchar4* input [[buffer(1)]],device uchar4* output [[buffer(2)]],
- device const float* axes [[buffer(3)]],constant float* table [[buffer(4)]],
- uint2 g [[thread_position_in_grid]]) {
- if(g.x>=p.w || g.y>=p.h)return;
- float3 sum=0;
- for(uint y=0;y<5;++y)for(uint x=0;x<5;++x){
-  float4 value=pisLowNormalized(pisLowSample(input,p.gridW,p.gridH,
-    axes[g.x*6+x],axes[p.w*6+g.y*6+y]),table);
-  sum=fma(value.rgb,lowWeights[y*5+x],sum);
- }
- float4 center=pisLowNormalized(pisLowSample(input,p.gridW,p.gridH,
-   axes[g.x*6+5],axes[p.w*6+g.y*6+5]),table);
- output[g.y*p.w+g.x]=uchar4(rint(clamp(float4(sum,center.a),0.0f,1.0f)*255.0f));
-}
-float4 pisWarpSample(device const uchar4* image, uint w,uint h,float x,float y) {
- float2 p=clamp(float2(x,y)-0.5f,float2(0),float2(w-1,h-1));
- uint2 a=uint2(floor(p)),b=min(a+1,uint2(w-1,h-1));float2 f=p-float2(a);
- float4 tl=float4(image[a.y*w+a.x]),tr=float4(image[a.y*w+b.x]);
- float4 bl=float4(image[b.y*w+a.x]),br=float4(image[b.y*w+b.x]);
- float4 top=fma(tr-tl,f.x,tl),bottom=fma(br-bl,f.x,bl);
- return fma(bottom-top,f.y,top);
-}
-kernel void pisWarp(constant Params& p [[buffer(0)]],
- device const uchar4* upper [[buffer(1)]],device const uchar4* lower [[buffer(2)]],
- device const float2* grid [[buffer(3)]],device const float* axes [[buffer(4)]],
- device uchar4* outUpper [[buffer(5)]],device uchar4* outLower [[buffer(6)]],
- uint2 g [[thread_position_in_grid]]) {
- if(g.x>=p.w || g.y>=p.h)return;
- float u=axes[g.x],t=axes[p.w+g.y],w=float(p.w),h=float(p.h);
- float2 pos=clamp(fma(float2(u,t),float2(p.gridW,p.gridH),-0.5f),
-                   float2(0),float2(p.gridW-1,p.gridH-1));
- uint2 a=uint2(floor(pos)),b=min(a+1,uint2(p.gridW-1,p.gridH-1));
- float2 f=pos-float2(a);
- float2 tl=grid[a.y*p.gridW+a.x],tr=grid[a.y*p.gridW+b.x];
- float2 bl=grid[b.y*p.gridW+a.x],br=grid[b.y*p.gridW+b.x];
- float2 top=fma(tr-tl,f.x,tl),bottom=fma(br-bl,f.x,bl);
- float2 flow=fma(bottom-top,f.y,top);
- float uy=fma(-p.scaleH,flow.y,h)*t;
- // Match the host compiler's contraction: fuse w*u with the already-rounded
- // displacement, not displacement*t with an already-rounded w*u.
- float ux=fma(w,u,(p.scaleH*flow.x)*(-t));
- float ly=fma(h,t,(p.scaleW*flow.y)*(1.0f-t));
- float lx=fma(w,u,(p.scaleW*flow.x)*(1.0f-t));
- if(ux<0)ux+=w;if(ux>=w)ux-=w;
- if(lx<0)lx+=w;if(lx>=w)lx-=w;
- uint i=g.y*p.w+g.x;
- outUpper[i]=uy>=0 && uy<h?uchar4(round(clamp(pisWarpSample(upper,p.w,p.h,ux,uy),0.0f,255.0f))):uchar4(0);
- outLower[i]=ly>=0 && ly<h?uchar4(round(clamp(pisWarpSample(lower,p.w,p.h,lx,ly),0.0f,255.0f))):uchar4(0);
-}
+ float threshold, validDifference, maskedDifference; };
 float4 pisNormalized(uchar4 value, constant float* table) {
  return float4(table[value.r],table[value.g],table[value.b],table[value.a]);
 }
@@ -233,13 +155,16 @@ kernel void pisBounds(constant Params& p [[buffer(0)]],
   if(table[a[y*p.w+g.x].a]<p.threshold){l=y?int(y)-1:0;break;}
  last[g.x]=l;first[g.x]=r;
 }
-constant float weights[25] = {
- .002969f,.013306f,.021938f,.013306f,.002969f,
- .013306f,.059634f,.098320f,.059634f,.013306f,
- .021938f,.098320f,.162103f,.098320f,.021938f,
- .013306f,.059634f,.098320f,.059634f,.013306f,
- .002969f,.013306f,.021938f,.013306f,.002969f
-};
+// Store both corrected eyes as UNorm8 for the MPS convolution.
+kernel void pisPackBlendEyes(constant Params& p [[buffer(0)]],
+ device const uchar4* a [[buffer(1)]], device const uchar4* b [[buffer(2)]],
+ texture2d<float, access::write> upper [[texture(0)]],
+ texture2d<float, access::write> lower [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
+ if(g.x>=p.w || g.y>=p.h)return;
+ uint i=g.y*p.w+g.x;
+ upper.write(float4(a[i]) / 255.0f,g);
+ lower.write(float4(b[i]) / 255.0f,g);
+}
 float4 pisBlendLimits(float l,float r,constant Params& p) {
  float delta=l-r,halfFloor=floor(delta*0.5f);
  float loMargin=(delta-min(halfFloor,110.0f))*0.5f;
@@ -250,17 +175,6 @@ float4 pisBlendLimits(float l,float r,constant Params& p) {
  if(!(hiEnd>hiBegin))hiEnd=hiBegin+1.0f;
  return float4(loBegin,loEnd,hiBegin,hiEnd);
 }
-uchar4 pisGaussianAt(constant Params& p, device const uchar4* image,
- constant float* table, uint2 g) {
- float4 sum=0; uint k=0;
- for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x) {
-  uint sx=uint(clamp(int(g.x)+x,0,int(p.w)-1));
-  uint sy=uint(clamp(int(g.y)+y,0,int(p.h)-1));
-  float4 value=pisNormalized(image[sy*p.w+sx],table);
-  sum=fma(value,weights[k++],sum);
- }
- return uchar4(round(clamp(sum,0.0f,1.0f)*255.0f));
-}
 float rightWeight(float y,float begin,float end) {
  if(y<begin)return 0; if(y>end)return 1;
  return precise::divide(clamp(y,begin,end)-begin,end-begin);
@@ -268,7 +182,9 @@ float rightWeight(float y,float begin,float end) {
 kernel void pisBlend(constant Params& p [[buffer(0)]],
  device const uchar4* a [[buffer(1)]],device const uchar4* b [[buffer(2)]],
  device const int* last [[buffer(3)]],device const int* first [[buffer(4)]],
- device uchar4* out [[buffer(5)]],constant float* table [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+ device uchar4* out [[buffer(5)]],constant float* table [[buffer(6)]],
+ texture2d<float, access::read> upperLow [[texture(0)]],
+ texture2d<float, access::read> lowerLow [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
  if(g.x>=p.w || g.y>=p.h)return;
  float4 limits=pisBlendLimits(float(last[g.x]),float(first[g.x]),p);
  float loBegin=limits.x,loEnd=limits.y,hiBegin=limits.z,hiEnd=limits.w;
@@ -276,10 +192,8 @@ kernel void pisBlend(constant Params& p [[buffer(0)]],
  float center=float(p.h)*0.5f;
  float scale=1.0f+(y<center?precise::divide(y,center):precise::divide(float(p.h)-y,center))*0.5f;
  uint i=g.y*p.w+g.x;
- // Keep the original UNorm8 boundary even though no intermediate image is
- // stored. Omit a blur only when both low/high weights exclude that eye.
- float4 al=y>=max(limits.y,limits.w)?float4(0):pisNormalized(pisGaussianAt(p,a,table,g),table);
- float4 bl=y<=min(limits.x,limits.z)?float4(0):pisNormalized(pisGaussianAt(p,b,table,g),table);
+ float4 al=pisNormalized(uchar4(rint(upperLow.read(g)*255.0f)),table);
+ float4 bl=pisNormalized(uchar4(rint(lowerLow.read(g)*255.0f)),table);
  float4 ah=pisNormalized(a[i],table)-al;
  float4 bh=pisNormalized(b[i],table)-bl;
  float4 low=fma(al,1.0f-lo,bl*lo),high=fma(ah,1.0f-hi,bh*hi);

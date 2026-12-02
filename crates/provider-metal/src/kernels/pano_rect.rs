@@ -353,8 +353,32 @@ pub unsafe fn encode_pano_rect_into(
     geometry: &PanoRectGeometry,
     command_buffer: MetalObject,
 ) -> Status {
+    // SAFETY: the caller owns all resources through command completion.
+    unsafe { encode_pano_rect_with_band(context, resources, geometry, None, command_buffer) }
+}
+
+/// 将中央接缝的浮点投影高度与输出纹理的整数行数分别传给 Metal。
+///
+/// # Errors
+/// 投影比例、资源或几何无效，或 Metal 编码失败时返回错误。
+///
+/// # Safety
+/// 资源和命令缓冲的生命周期要求与 [`encode_pano_rect_into`] 相同。
+pub unsafe fn encode_pano_rect_with_band(
+    context: &MetalContext,
+    resources: &PanoRectResources,
+    geometry: &PanoRectGeometry,
+    band_height: Option<f32>,
+    command_buffer: MetalObject,
+) -> Status {
     resources.validate()?;
     geometry.validate()?;
+    if band_height.is_some_and(|height| !height.is_finite() || height <= 0.0 || height > 1.0) {
+        return Err(platform_error(
+            ErrorCode::InvalidArgument,
+            "接缝投影高度必须在 (0, 1] 内",
+        ));
+    }
 
     let pipeline = context.render_pipeline(&request())?;
 
@@ -385,13 +409,17 @@ pub unsafe fn encode_pano_rect_into(
     }
     // SAFETY: `encoder` 存活；`pipeline` 是上下文缓存的渲染管线。
     unsafe { send::<(), _>(encoder, sel!("setRenderPipelineState:"), (pipeline,)) };
-    // 原点 y = -first_row 把全幅第 first_row 行落到 attachment 的第 0 行；高度仍是完整的
-    // output_height，否则网格会被压缩到请求的行数里。
+    // Studio 在顶点着色器中按浮点比例投影中央带，再使用整张接缝纹理作 viewport。
+    let (origin_y, height) = if band_height.is_some() {
+        (0.0, geometry.row_count as f64)
+    } else {
+        (-(geometry.first_row as f64), geometry.output_height as f64)
+    };
     let viewport = MtlViewport {
         origin_x: 0.0,
-        origin_y: -(geometry.first_row as f64),
+        origin_y,
         width: geometry.output_width as f64,
-        height: geometry.output_height as f64,
+        height,
         near_z: 0.0,
         far_z: 1.0,
     };
@@ -410,6 +438,19 @@ pub unsafe fn encode_pano_rect_into(
     set_vertex_buffer(resources.positions, 0);
     set_vertex_buffer(resources.master_uv, 1);
     set_vertex_buffer(resources.slave_uv, 2);
+    let band_height = band_height.unwrap_or(1.0);
+    // SAFETY: Metal copies the scalar before returning.
+    unsafe {
+        send::<(), _>(
+            encoder,
+            sel!("setVertexBytes:length:atIndex:"),
+            (
+                (&raw const band_height).cast::<core::ffi::c_void>(),
+                size_of::<f32>(),
+                3_usize,
+            ),
+        );
+    }
     let set_fragment_texture = |texture: MetalObject, index: usize| {
         // SAFETY: `encoder` 存活；纹理由调用方保证存活；下标是 NSUInteger。
         unsafe {

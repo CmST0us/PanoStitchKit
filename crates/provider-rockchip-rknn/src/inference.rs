@@ -68,7 +68,7 @@ const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
 /// 而不是上一帧的残留。host 那份复刻用的是同一个阈值（`ai_flow` 的
 /// `kValidAlphaThreshold`）——同一个模型的两个 provider 在预处理上必须一致，否则换后端
 /// 就换了结果。两处各写一份是有意的：platforms 不引 plugins。
-const VALID_ALPHA_THRESHOLD: u8 = 129;
+const VALID_ALPHA_THRESHOLD: u8 = 128;
 
 /// 这台机器上有没有 RKNN 运行时。
 ///

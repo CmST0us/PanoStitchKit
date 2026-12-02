@@ -121,6 +121,8 @@ pub const PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
 pub const PIXEL_FORMAT_BGRA8_UNORM_SRGB: usize = 81;
 /// `MTLPixelFormatRGBA16Float`。
 pub const PIXEL_FORMAT_RGBA16_FLOAT: usize = 115;
+/// MTLPixelFormatBGR10A2Unorm, the view of Core Video's 'l10r'.
+pub const PIXEL_FORMAT_BGR10A2_UNORM: usize = 94;
 /// `MTLPixelFormatRG32Float`。
 pub const PIXEL_FORMAT_RG32_FLOAT: usize = 105;
 /// `MTLPixelFormatRGBA32Float`。

@@ -22,6 +22,8 @@ use crate::seam::find_horizontal_seam;
 
 /// 开方前加上的小量，避免零运动处的导数发散。
 const SQRT_EPSILON: f32 = 1.0e-6;
+/// Studio 在裁剪缩放后的网格上检查上眼的纵向位移。
+const EXTREME_VERTICAL_FLOW: f32 = 11.0;
 
 fn invalid_argument(message: &str) -> Error {
     Error::new(domain::CONTRACTS, ErrorCode::InvalidArgument, message)
@@ -121,7 +123,7 @@ impl Default for DynamicSeamOptions {
             seam_width: 120,
             seam_height: 36,
             center_weight: 0.15,
-            bad_flow_penalty: 6.0,
+            bad_flow_penalty: 60.0,
             temporal_weight: 5.0,
             temporal_radius: 1,
             bad_mask_dilation: 2,
@@ -689,7 +691,7 @@ impl DynamicSeamFinder {
         for index in 0..count {
             gradient_cost[index] = 0.5 * (upper_gradient[index] + lower_gradient[index]);
             let flow_outlier = flow_difference[index] >= options.bad_flow_difference_threshold;
-            // Studio 1.1.45 虽然计算了 gradient_cost>=2 的掩码，
+            // Studio 计算了 gradient_cost>=2 的掩码，
             // buildCostMapHorizontalSeamUnion 随后的 OR 却接入了 invalid-region 掩码。
             // 这一产品级连线特性必须保留：bad penalty 实际覆盖光流异常与无效区的纵向膨胀。
             // C++ 写作 (flow_outlier && valid) || !valid，与下式逻辑等价。
@@ -699,7 +701,21 @@ impl DynamicSeamFinder {
                 0
             };
         }
-        let bad = vertical_dilate_mask(&bad, width, height, options.bad_mask_dilation);
+        let mut bad = vertical_dilate_mask(&bad, width, height, options.bad_mask_dilation);
+        // addExtremeFlowCondition 保留两条中央行原有的掩码值，对该列其余行施加坏区代价。
+        let center_rows = (height / 2).saturating_sub(1)..=height / 2;
+        for x in 0..width {
+            if upper_flow
+                .chunks_exact(width * 2)
+                .any(|row| row[x * 2 + 1].abs() > EXTREME_VERTICAL_FLOW)
+            {
+                for (y, row) in bad.chunks_exact_mut(width).enumerate() {
+                    if !center_rows.contains(&y) {
+                        row[x] = 255;
+                    }
+                }
+            }
+        }
         let mut cost = vec![0.0_f32; count];
         let center = (height - 1) as f32 * 0.5;
         let center_denominator = std_max(height as f32 * 0.5, SQRT_EPSILON);
@@ -808,5 +824,63 @@ impl DynamicSeamFinder {
         }
         self.previous_small_seam = seam.to_vec();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_upper_vertical_flow_penalizes_only_outside_the_two_center_rows() {
+        let (width, height) = (5, 10);
+        let mut upper = vec![0.0; width * height * 2];
+        let mut lower = upper.clone();
+        upper[1] = 11.0;
+        upper[3] = -11.25;
+        upper[4] = 20.0;
+        lower[7] = 20.0;
+        upper[9] = 11.25;
+        let field = FlowSpan {
+            values: &upper,
+            width,
+            height,
+            row_stride: width * 2,
+        };
+        let visible = vec![255; width * height];
+        let mask = MaskSpan {
+            data: &visible,
+            width,
+            height,
+            row_stride: width,
+        };
+        let options = DynamicSeamOptions {
+            crop_y0: 0,
+            crop_y1: height,
+            seam_width: width,
+            seam_height: height,
+            gradient_weight: 0.0,
+            ..DynamicSeamOptions::default()
+        };
+        let result = DynamicSeamFinder::new(options)
+            .compute(
+                &field,
+                &FlowSpan {
+                    values: &lower,
+                    ..field
+                },
+                &mask,
+                &mask,
+            )
+            .unwrap();
+        for y in 2..height - 2 {
+            let row = &result.cost[y * width..(y + 1) * width];
+            let expected = if (4..=5).contains(&y) {
+                row[0]
+            } else {
+                row[0] + 60.0
+            };
+            assert_eq!(row, [row[0], expected, row[0], row[0], expected]);
+        }
     }
 }

@@ -15,12 +15,11 @@
 //! 右 Y/Cr/Cb」，而边缘补偿那条路的六个平面是「左 Y、右 Y、左 Cr、右 Cr、左 Cb、右 Cb」——
 //! 两种顺序都存在，接错不报错。
 //!
-//! ## 这条路**没有**边缘表，那不是还没做
+//! ## AI 与传统光流的边缘表
 //!
 //! 参考实现 `ai_compensateWarpedSeams 0x4ed98..0x4ed9c` 把 load 出来的 s0 当 d0 存，高 32
 //! 位清掉了 Stitcher +0x14c，于是那个 getter **省略全部 edge key**。所以
-//! `edge_ext_alpha_height` 恒为 0，边缘那三张表是 1 宽占位。哪天有证据说某条路要带边缘
-//! 表，那是给这里加一个入口，不是改这一个。
+//! AI 的边缘表用 1 宽占位。传统光流另外交出两眼的边缘因子和 alpha。
 
 use pano_contracts::column_compensation::{ColumnAlphas, ColumnCompensationView, ColumnFactors};
 use pano_core::{Error, ErrorCode, Result, domain};
@@ -34,9 +33,7 @@ use crate::compensation_pipeline::{
     initialize_compensation,
 };
 use crate::compensation_postprocess::CompensationSmoothedColumns;
-use crate::compensation_statistics::{
-    CompensationCollectedStatistics, CompensationPixelStatistics,
-};
+use crate::compensation_statistics::{CompensationCollectedStatistics, CompensationPixelStatistics};
 use crate::compensation_validation::cpp_max;
 
 fn shape_error(what: &str) -> Error {
@@ -56,6 +53,10 @@ pub struct ColumnCompensationStorage {
     pub gray: [Vec<f32>; 2],
     /// 两路的 alpha 帽。长度即 `ext_alpha_height`。
     pub alphas: [Vec<f32>; 2],
+    /// 传统光流的边缘六平面，按左 Y、右 Y、左 Cr、右 Cr、左 Cb、右 Cb 排列。
+    pub edge_gains: [Vec<f32>; 6],
+    /// 接缝以外逐行衰减的边缘权重；AI 模式为空。
+    pub edge_alphas: [Vec<f32>; 2],
 }
 
 impl ColumnCompensationStorage {
@@ -67,11 +68,21 @@ impl ColumnCompensationStorage {
             chroma_red: &self.factors[offset + 1],
             chroma_blue: &self.factors[offset + 2],
         };
+        let edge = |eye: usize| ColumnFactors {
+            luma: &self.edge_gains[eye],
+            chroma_red: &self.edge_gains[2 + eye],
+            chroma_blue: &self.edge_gains[4 + eye],
+        };
         ColumnCompensationView {
             factor_width: self.factor_width,
             ext_alpha_height: self.ext_alpha_height,
-            // 这条路没有边缘表。见模块文档里那段原因。
-            edge_ext_alpha_height: 0,
+            edge_ext_alpha_height: self.edge_alphas[0].len() as i32,
+            edge_master: edge(0),
+            edge_slave: edge(1),
+            edge_alphas: ColumnAlphas {
+                master: &self.edge_alphas[0],
+                slave: &self.edge_alphas[1],
+            },
             master: factors(0),
             slave: factors(3),
             alphas: ColumnAlphas {
@@ -82,7 +93,6 @@ impl ColumnCompensationStorage {
                 master: &self.gray[0],
                 slave: &self.gray[1],
             },
-            ..ColumnCompensationView::default()
         }
     }
 }
@@ -149,6 +159,7 @@ pub fn build_column_compensation(
         factors: columns.gains.clone(),
         gray: columns.gray.clone(),
         alphas: alpha.caps.clone(),
+        ..Default::default()
     };
     // 组装完就过一遍契约：长度、有限性都在那里查。这里再查一遍等于两份说法。
     storage.view().validate()?;
@@ -170,6 +181,13 @@ pub struct CompensationAdvancedFrame {
     /// `CompensationColumnGains::render[0..1]`，也就是 host provider
     /// `AiCompensation::horizontal_factors`。
     pub render_factors: [Vec<f32>; 2],
+}
+
+/// 先提供本帧 DSP 增益，待边缘分析也成功后再同时推进历史。
+pub(crate) struct PendingCompensationFrame {
+    pub frame: CompensationAdvancedFrame,
+    pub dsp_factors: [Vec<f32>; 2],
+    pub next_state: CompensationImageState,
 }
 
 /// 一条片段的逐帧补偿驱动。
@@ -266,6 +284,18 @@ impl CompensationFrameDriver {
         statistics: Option<&mut dyn CompensationPixelStatistics>,
         collected: Option<&CompensationCollectedStatistics>,
     ) -> Result<CompensationAdvancedFrame> {
+        let pending = self.prepare_frame(first, second, statistics, collected)?;
+        self.commit(pending.next_state);
+        Ok(pending.frame)
+    }
+
+    pub(crate) fn prepare_frame(
+        &self,
+        first: &ImageSpan<'_>,
+        second: &ImageSpan<'_>,
+        statistics: Option<&mut dyn CompensationPixelStatistics>,
+        collected: Option<&CompensationCollectedStatistics>,
+    ) -> Result<PendingCompensationFrame> {
         let analyzed = analyze_compensation_images(
             first,
             second,
@@ -294,9 +324,17 @@ impl CompensationFrameDriver {
             storage,
             render_factors: [first_factors, second_factors],
         };
-        self.state = analyzed.state;
+        let [left_dsp, right_dsp, _, _] = analyzed.frame.output.columns.columns.dsp;
+        Ok(PendingCompensationFrame {
+            frame,
+            dsp_factors: [left_dsp, right_dsp],
+            next_state: analyzed.state,
+        })
+    }
+
+    pub(crate) fn commit(&mut self, next: CompensationImageState) {
+        self.state = next;
         self.frames += 1;
-        Ok(frame)
     }
 
     /// 等价于重建一个分析器：清掉历史与首帧标志。

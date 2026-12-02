@@ -33,10 +33,11 @@ use pano_provider_host::{CompensationDevice, ImageBuffer, ImageSpan};
 
 use crate::ai_compensation::{AiCompensationAnalyzing, AiCompensationFrame};
 use crate::ai_flow::{
-    AiFlowOptions, AiFlowResult, AiTemporalState, estimate_ai_flow, warp_ai_result_aligned_pair,
+    AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH, AiFlowOptions, AiFlowResult, AiTemporalState,
+    estimate_ai_flow, warp_ai_result_aligned_pair,
 };
 use crate::ai_images::{AiImageProcessing, owned_ai_warped_views};
-use crate::dynamic_seam::{DynamicSeamFinder, MaskSpan, resize_mask_channel};
+use crate::dynamic_seam::{DynamicSeamFinder, MaskSpan};
 use crate::exposure_field::{
     ExposureGainField, ExposurePipelineOptions, apply_exposure_compensation,
     compute_exposure_gain_field,
@@ -177,13 +178,94 @@ fn resize_validity_mask(source: &ImageSpan<'_>, width: usize, height: usize) -> 
     ) {
         return Ok(vec![255u8; width * height]);
     }
-    let view = MaskSpan {
-        data: &source.data[3..],
-        width: source.descriptor.width as usize,
-        height: source.descriptor.height as usize,
-        row_stride: source.row_stride,
+    source.validate()?;
+    let mut w = source.descriptor.width as usize;
+    let mut h = source.descriptor.height as usize;
+    let mut alpha = (0..h)
+        .flat_map(|y| source.row(y)[..w * 4].chunks_exact(4).map(|p| p[3]))
+        .collect::<Vec<_>>();
+    // The seam finder receives the alpha plane from the model-input pyramid.
+    // Each Metal render pass quantizes its output before the next pass samples it.
+    if h > 4 * AI_FLOW_INPUT_HEIGHT {
+        while h >= 4 * AI_FLOW_INPUT_HEIGHT {
+            let (dw, dh) = ((w / 2).max(1), h / 2);
+            alpha = resample_seam_alpha(&alpha, w, h, dw, dh, true);
+            (w, h) = (dw, dh);
+        }
+    }
+    let model = resample_seam_alpha(
+        &alpha,
+        w,
+        h,
+        AI_FLOW_INPUT_WIDTH,
+        AI_FLOW_INPUT_HEIGHT,
+        false,
+    );
+    Ok(resample_seam_alpha(
+        &model,
+        AI_FLOW_INPUT_WIDTH,
+        AI_FLOW_INPUT_HEIGHT,
+        width,
+        height,
+        true,
+    ))
+}
+
+fn resample_seam_alpha(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    dw: usize,
+    dh: usize,
+    half: bool,
+) -> Vec<u8> {
+    use pano_core::half::{decode_binary16, encode_binary16};
+    let quantize = |v: f32| {
+        let normalized = v / 255.0;
+        let sampled = if half {
+            decode_binary16(encode_binary16(normalized))
+        } else {
+            normalized
+        };
+        // A UNorm8 attachment rounds the normalized sample directly. A float32
+        // product can turn a value just above or below a half-code into an exact tie.
+        (f64::from(sampled) * 255.0).round_ties_even() as u8
     };
-    resize_mask_channel::<4>(&view, width, height)
+    let mut output = vec![0; dw * dh];
+    if w == dw * 2 && h == dh * 2 {
+        let lut: [u8; 1021] = std::array::from_fn(|sum| quantize(sum as f32 * 0.25));
+        pano_provider_host::parallel_for_each_row_mut(&mut output, dw, dh, |y, row| {
+            let a = &src[2 * y * w..];
+            let b = &a[w..];
+            for (x, dst) in row.iter_mut().enumerate() {
+                let i = 2 * x;
+                *dst = lut[usize::from(a[i])
+                    + usize::from(a[i + 1])
+                    + usize::from(b[i])
+                    + usize::from(b[i + 1])];
+            }
+        });
+    } else {
+        let axis = |i: usize, from: usize, to: usize| {
+            let v =
+                ((i as f32 + 0.5) * (from as f32 / to as f32) - 0.5).clamp(0.0, (from - 1) as f32);
+            let a = v as usize;
+            (a, (a + 1).min(from - 1), v - a as f32)
+        };
+        let xs: Vec<_> = (0..dw).map(|x| axis(x, w, dw)).collect();
+        pano_provider_host::parallel_for_each_row_mut(&mut output, dw, dh, |y, row| {
+            let (j, k, t) = axis(y, h, dh);
+            for (dst, &(a, b, u)) in row.iter_mut().zip(&xs) {
+                let sample = |iy| {
+                    let left = f32::from(src[iy * w + a]);
+                    left + u * (f32::from(src[iy * w + b]) - left)
+                };
+                let top = sample(j);
+                *dst = quantize(top + t * (sample(k) - top));
+            }
+        });
+    }
+    output
 }
 
 #[expect(
@@ -768,4 +850,51 @@ pub fn stitch_dual_fisheye_with_ai_flow(
         seam_crop_y: crop.first_row,
         seam_crop_height: crop.height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pano_contracts::ImageDescriptor;
+
+    #[test]
+    fn seam_alpha_rounds_float_and_half_samples_to_unorm8() {
+        let row = [0, 1, 24, 25, 127, 128, 128, 129, 129, 130, 254, 255];
+        let pixels = row.repeat(2);
+        assert_eq!(
+            resample_seam_alpha(&pixels, 12, 2, 6, 1, false),
+            [1, 25, 128, 128, 129, 254]
+        );
+        assert_eq!(
+            resample_seam_alpha(&pixels, 12, 2, 6, 1, true),
+            [0, 24, 128, 128, 129, 255]
+        );
+    }
+
+    #[test]
+    fn seam_mask_preserves_coverage_across_model_pyramid() -> Result<()> {
+        let width = 2 * AI_FLOW_INPUT_WIDTH;
+        let height = 2 * AI_FLOW_INPUT_HEIGHT;
+        let stride = width * 4 + 16;
+        let mut pixels = vec![0; stride * height];
+        for row in pixels.chunks_exact_mut(stride) {
+            for x in (0..width).step_by(4) {
+                row[x * 4 + 3] = 255;
+            }
+        }
+        let span = ImageSpan {
+            data: &pixels,
+            descriptor: ImageDescriptor {
+                width: width as u32,
+                height: height as u32,
+                has_alpha: true,
+                ..ImageDescriptor::default()
+            },
+            row_stride: stride,
+        };
+        // A single bilinear lookup at this reduction would miss every opaque pixel.
+        let mask = resize_validity_mask(&span, width / 4, height / 4)?;
+        assert!(mask.iter().all(|&alpha| alpha == 64));
+        Ok(())
+    }
 }

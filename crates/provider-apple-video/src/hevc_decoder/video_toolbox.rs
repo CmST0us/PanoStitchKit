@@ -22,7 +22,7 @@ use pano_sys_apple as sys;
 use super::{DecodedFrame, HevcDecoderConfig, validate_decoder_config};
 use crate::cf_support::{
     CfRef, NO_ERR, default_allocator, dictionary_set, from_cm_time, new_mutable_dictionary,
-    os_status_error, sdk_constant, semi_planar_pixel_buffer_attributes, to_cm_time,
+    os_status_error, pixel_buffer_attributes, sdk_constant, semi_planar_pixel_format, to_cm_time,
 };
 use crate::lock;
 use crate::native::{NativePixelBuffer, PixelBufferLock};
@@ -188,18 +188,24 @@ impl DecoderShared {
             ..DecodedFrame::default()
         };
         if self.retain_native {
-            let (sample, bits_per_sample) = if buffer.is_p010() {
+            let packed = buffer.pixel_format() == sys::kCVPixelFormatType_ARGB2101010LEPacked;
+            let (sample, bits_per_sample) = if packed {
+                (SampleType::Unorm10A2, 10_u8)
+            } else if buffer.is_p010() {
                 (SampleType::Unorm16, 10_u8)
             } else if buffer.is_nv12() {
                 (SampleType::Unorm8, 8_u8)
             } else {
-                self.fail("Native decoder did not return P010 or NV12".to_owned());
+                self.fail("Unsupported native decoder pixel format".to_owned());
                 return;
             };
             let width = buffer.width() as u32;
             let height = buffer.height() as u32;
             let mut color = self.color;
-            color.range = if buffer.is_full_range() {
+            if packed {
+                color.matrix = pano_contracts::ColorMatrix::Identity;
+            }
+            color.range = if packed || buffer.is_full_range() {
                 ColorRange::Full
             } else {
                 ColorRange::Limited
@@ -208,8 +214,13 @@ impl DecoderShared {
                 width,
                 height,
                 sample,
-                channels: ChannelOrder::Yuv420SemiPlanar,
+                channels: if packed {
+                    ChannelOrder::Bgra
+                } else {
+                    ChannelOrder::Yuv420SemiPlanar
+                },
                 bits_per_sample,
+                has_alpha: packed,
                 valid_region: Rect {
                     x: 0,
                     y: 0,
@@ -418,12 +429,12 @@ impl HevcDecoder {
         } else {
             10_u8
         };
-        let Some(attributes) = semi_planar_pixel_buffer_attributes(
-            width,
-            height,
-            bits_per_sample,
-            config.color.range,
-        ) else {
+        let pixel_format = if config.packed_rgb10 {
+            sys::kCVPixelFormatType_ARGB2101010LEPacked
+        } else {
+            semi_planar_pixel_format(bits_per_sample, config.color.range)
+        };
+        let Some(attributes) = pixel_buffer_attributes(width, height, pixel_format) else {
             return Err(Error::new(
                 domain::PLATFORM,
                 ErrorCode::IoError,

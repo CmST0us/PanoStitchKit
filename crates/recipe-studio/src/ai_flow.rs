@@ -2,9 +2,8 @@
 
 //! AI 路径的 `PISFlowAi` 光流。
 //!
-//! 与传统路径的区别不只是"用不用模型"：融合方式（先按 maxclip 限制反向候选，再按绝对值
-//! 取强者，而不是简单求平均）、5×5 卷积保留完整二维累加而不拆成两次可分离滤波、以及 warp
-//! 时按逐列阈值限制垂直位移，都是这条路径独有的。
+//! AI 路径先按 maxclip 限制反向候选，再按绝对值选择流场分量。时序融合后，网格经过
+//! 横向与纵向两遍 5 点卷积，warp 时按逐列阈值限制垂直位移。
 //!
 //! 模型推理是**无运行时依赖的 CPU 实现**：不 dlopen 任何厂商库，权重作为提取出来的数据
 //! 资产随仓库提供（`data/recipe-studio/ai_flow_model_*.bin`，首次使用时解码并校验
@@ -24,9 +23,9 @@
 //! 边界接合与 [`pano_provider_host::wrap_flow_edges`] 数值完全相同，直接复用；其余看似
 //! 重复的核**语义不同**，不能替换：
 //!
-//! - `flow_resample::calculate_warp_thresholds` 用 Metal 的快速倒数与 fma，这里是普通除法；
-//! - `flow_temporal::FusedTemporalFilter` 的 alpha 与混合写成 fma、归一化用除法，这里是普通
-//!   乘加、归一化乘倒数，且状态还记录两张图各自的格式；
+//! - 传统形变阈值使用固定重叠行数，AI 按原始 core 宽度缩放最小重叠；
+//! - 时序滤波与 `flow_temporal::FusedTemporalFilter` 都对 alpha 与历史加权使用融合乘加，
+//!   这里的状态还记录两张图各自的格式；
 //! - `flow_resample::resize_flow` 用实测整数倒数表定位采样点，这里是普通 `f32` 除法；
 //! - `ordinary_fixed16` 是定点卷积，这里的模型是 `f32` 卷积。
 
@@ -63,7 +62,7 @@ pub const AI_FLOW_FUSION_MAX_CLIP: i32 = 7;
 pub const AI_FLOW_EDGE_WIDTH: usize = 10;
 /// 边界接合的核边长。
 pub const AI_FLOW_EDGE_KERNEL: usize = 5;
-/// 阈值计算要求的最小重叠行数。
+/// 7680 像素宽的 AI core 对应的标称最小重叠行数。
 pub const AI_FLOW_MINIMUM_OVERLAP: usize = 45;
 
 const INPUT_WIDTH: usize = AI_FLOW_INPUT_WIDTH;
@@ -72,7 +71,7 @@ const OUTPUT_WIDTH: usize = AI_FLOW_OUTPUT_WIDTH;
 const OUTPUT_HEIGHT: usize = AI_FLOW_OUTPUT_HEIGHT;
 #[expect(clippy::excessive_precision, reason = "常量与 C++ 源码逐字一致")]
 const INPUT_SCALE: f32 = 0.007_842_999_882_996_082;
-const VALID_ALPHA_THRESHOLD: u8 = 129;
+const VALID_ALPHA_THRESHOLD: u8 = 128;
 #[expect(clippy::excessive_precision, reason = "常量与 C++ 源码逐字一致")]
 const MOTION_SCALE: f32 = 0.637_499_988_079_071;
 #[expect(clippy::excessive_precision, reason = "常量与 C++ 源码逐字一致")]
@@ -1339,20 +1338,27 @@ fn filter_ai_flow_box5x5_from_views(source: &FlowView<'_>) -> Result<Flow> {
         row_stride,
         values: vec![0.0; row_stride * source.height],
     };
-    let last_x = (source.width - 1) as i64;
-    let last_y = (source.height - 1) as i64;
-    for y in 0..source.height {
-        for x in 0..source.width {
-            for channel in 0..2 {
-                let mut sum = 0.0f32;
-                for dy in -2i64..=2 {
-                    let sy = (y as i64 + dy).clamp(0, last_y) as usize;
-                    for dx in -2i64..=2 {
-                        let sx = (x as i64 + dx).clamp(0, last_x) as usize;
-                        sum += source.data[sy * source.row_stride + sx * 2 + channel] * BOX_WEIGHT;
-                    }
-                }
-                output.values[y * row_stride + x * 2 + channel] = sum;
+    // MPS 把 0.04f 的二维核按这两个 f32 因子分解。纵向系数比 0.2f 低一个 ULP。
+    const HORIZONTAL_WEIGHT: f32 = 1.0 / 5.0;
+    const VERTICAL_WEIGHT: f32 = BOX_WEIGHT / HORIZONTAL_WEIGHT;
+    let mut horizontal = vec![0.0; row_stride * source.height];
+    for (y, row) in horizontal.chunks_exact_mut(row_stride).enumerate() {
+        let start = y * source.row_stride;
+        let input = &source.data[start..start + row_stride];
+        for (x, pair) in row.chunks_exact_mut(2).enumerate() {
+            for dx in -2..=2 {
+                let sx = x.saturating_add_signed(dx).min(source.width - 1);
+                pair[0] = HORIZONTAL_WEIGHT.mul_add(input[sx * 2], pair[0]);
+                pair[1] = HORIZONTAL_WEIGHT.mul_add(input[sx * 2 + 1], pair[1]);
+            }
+        }
+    }
+    for (y, row) in output.values.chunks_exact_mut(row_stride).enumerate() {
+        for dy in -2..=2 {
+            let sy = y.saturating_add_signed(dy).min(source.height - 1);
+            let input = &horizontal[sy * row_stride..(sy + 1) * row_stride];
+            for (value, &sample) in row.iter_mut().zip(input) {
+                *value = VERTICAL_WEIGHT.mul_add(sample, *value);
             }
         }
     }
@@ -1432,24 +1438,30 @@ fn calculate_ai_flow_thresholds_from_views(
                 }
             }
 
-            output[x - begin] = threshold_from_bounds(bottom, top, height);
+            output[x - begin] = threshold_from_bounds(bottom, top, first.width, height);
         }
     });
     Ok(output)
 }
 
-pub(crate) fn threshold_from_bounds(bottom: i32, top: i32, height: i32) -> f32 {
-    let height_f = height as f32;
-    let minimum_overlap = AI_FLOW_MINIMUM_OVERLAP as i32;
-    let overlap = bottom - top;
-    if overlap < minimum_overlap {
+pub(crate) fn threshold_from_bounds(
+    upper_last: i32,
+    lower_first: i32,
+    width: usize,
+    height: i32,
+) -> f32 {
+    // calFlowThreAdaptiveShader scales the minimum overlap by core width.
+    let minimum = (width as f32) * f32::from_bits(0x3bc0_0001);
+    let overlap = (upper_last - lower_first) as f32;
+    if overlap < minimum {
         return 0.0;
     }
-    let half = (overlap as f32 - AI_FLOW_MINIMUM_OVERLAP as f32) * 0.5;
-    let height_epsilon = height_f + THRESHOLD_EPSILON;
-    let first_limit = half / (1.0 - (bottom as f32 - half) / height_epsilon) + THRESHOLD_EPSILON;
-    let second_limit = height_epsilon * half / (top as f32 + half) + THRESHOLD_EPSILON;
-    cpp_min(cpp_min(first_limit, second_limit), height_f)
+    let half = (overlap - minimum) * 0.5;
+    let h = height as f32 + THRESHOLD_EPSILON;
+    let denominator = (half - upper_last as f32).mul_add(h.recip(), 1.0);
+    let upper = half.mul_add(denominator.recip(), THRESHOLD_EPSILON);
+    let lower = (h * half).mul_add((lower_first as f32 + half).recip(), THRESHOLD_EPSILON);
+    cpp_min(cpp_min(upper, lower), height as f32)
 }
 
 /// 每个 RGBA8 字节对的归一化 half 差值的绝对值，`[a * 256 + b]`。
@@ -1569,13 +1581,17 @@ fn apply_ai_temporal_filter_from_views(
             } else {
                 TEMPORAL_CENTER_CAP
             };
-            let alpha = (1.0 - (motion * 4.0) * vertical.abs()).clamp(TEMPORAL_MINIMUM_ALPHA, cap);
+            let alpha = (-(motion * 4.0))
+                .mul_add(vertical.abs(), 1.0)
+                .clamp(TEMPORAL_MINIMUM_ALPHA, cap);
             let output_offset = y * output.row_stride + x * 2;
             let previous_offset = y * state.previous_fusion.row_stride + x * 2;
             for channel in 0..2 {
-                output.values[output_offset + channel] = (1.0 - alpha)
-                    * current_fusion.data[offset + channel]
-                    + alpha * state.previous_fusion.values[previous_offset + channel];
+                let current = (1.0 - alpha) * current_fusion.data[offset + channel];
+                output.values[output_offset + channel] = alpha.mul_add(
+                    state.previous_fusion.values[previous_offset + channel],
+                    current,
+                );
             }
         }
     }
@@ -2366,7 +2382,7 @@ pub fn resample_ai_flow_motion(
 /// 无运行时依赖的 CPU 推理。
 ///
 /// 两张输入必须同为 960×96 且格式相同，支持 R8、RGB8、RGBA8 与 BGRA8。四通道输入 alpha
-/// 小于 129 时对应 RGB 按有效性规则清零；其余输入按处处有效处理。
+/// 小于 128 时对应 RGB 按有效性规则清零；其余输入按处处有效处理。
 ///
 /// # Errors
 ///
@@ -2437,7 +2453,7 @@ pub fn fuse_ai_flows(
 
 /// 5×5 卷积，每项 0.04，边界夹取。
 ///
-/// 保留完整的 25 次二维累加顺序，不改写成两次可分离滤波——那会换一种舍入。
+/// 先按横向、再按纵向做融合乘加，每遍均保留单精度中间值。
 ///
 /// # Errors
 ///
@@ -2657,4 +2673,63 @@ pub fn warp_ai_result_aligned_pair(
     let b = to_view(lower)?;
     let warped = warp_ai_result_aligned_pair_from_views(&a, &b, flow)?;
     Ok(to_public_pair(warped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporal_motion_and_history_use_fused_products() {
+        let black = View {
+            data: &[0, 0, 0, 255],
+            width: 1,
+            height: 1,
+            row_stride: 4,
+            format: PixelFormat::Rgba,
+        };
+        let red = View {
+            data: &[9, 0, 0, 255],
+            ..black
+        };
+        let history = FlowView {
+            data: &[1.1, 0.0],
+            width: 1,
+            height: 1,
+            row_stride: 2,
+        };
+        let current = FlowView {
+            data: &[-1.1, 2.75],
+            ..history
+        };
+        let mut state = AiTemporalState::new();
+        apply_ai_temporal_filter_from_views(&black, &black, &history, &mut state).unwrap();
+        let output =
+            apply_ai_temporal_filter_from_views(&red, &black, &current, &mut state).unwrap();
+        assert_eq!(output.values[0].to_bits(), 0x3f0e_265d);
+    }
+
+    #[test]
+    fn box5_preserves_separable_rounding_for_opposing_impulses() {
+        let mut input = FlowBuffer::zeroed(5, 5);
+        // x 分量的脉冲分属两行，y 分量的脉冲在同一行。
+        let pulse = 16_777_216.0;
+        input.values[0] = pulse;
+        input.values[10] = -pulse;
+        input.values[1] = pulse;
+        input.values[3] = -pulse;
+        let output = filter_ai_flow_box5x5(&input.span()).unwrap();
+        assert_eq!(output.span().at(2, 2, 0), 0.015_000_001);
+        assert_eq!(output.span().at(2, 2, 1), 0.0);
+
+        let input = FlowSpan {
+            values: &[1.0, -1.0],
+            width: 1,
+            height: 1,
+            row_stride: 2,
+        };
+        let output = filter_ai_flow_box5x5(&input).unwrap();
+        let rounded = f32::from_bits(1.0f32.to_bits() - 1);
+        assert_eq!(output.values, [rounded, -rounded]);
+    }
 }

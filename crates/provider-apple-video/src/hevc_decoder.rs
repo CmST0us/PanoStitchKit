@@ -50,6 +50,8 @@ pub struct HevcDecoderConfig {
     pub require_hardware: bool,
     /// 为 true 时保留 `CVPixelBuffer`，不拷到主机。
     pub retain_native: bool,
+    /// Decode directly to BGR10A2 for Metal panorama sampling.
+    pub packed_rgb10: bool,
 }
 
 impl Default for HevcDecoderConfig {
@@ -60,6 +62,7 @@ impl Default for HevcDecoderConfig {
             output_color: None,
             require_hardware: true,
             retain_native: false,
+            packed_rgb10: false,
         }
     }
 }
@@ -87,7 +90,19 @@ pub fn validate_decoder_config(config: &HevcDecoderConfig) -> Status {
         ));
     }
     let fields = parse_sps_configuration_fields(&sets.sps)?;
-    let supported_depth = (fields.bit_depth_luma_minus8 == 2 && fields.bit_depth_chroma_minus8 == 2)
+    if config.packed_rgb10
+        && (!config.retain_native
+            || config.output_color.is_some()
+            || fields.bit_depth_luma_minus8 != 2)
+    {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::Unsupported,
+            "BGR10A2 decode requires native Main10 output without a color transform",
+        ));
+    }
+    let supported_depth = (fields.bit_depth_luma_minus8 == 2
+        && fields.bit_depth_chroma_minus8 == 2)
         || (fields.bit_depth_luma_minus8 == 0 && fields.bit_depth_chroma_minus8 == 0);
     if fields.chroma_format_idc != 1 || !supported_depth {
         return Err(Error::new(

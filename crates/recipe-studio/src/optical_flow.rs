@@ -19,8 +19,8 @@
 //!
 //! ## 浮点
 //!
-//! C++ 源文件没有关闭浮点收缩：这里按源码写普通算术，C++ 显式的 `std::fma` 写成
-//! `mul_add`，允许最低有效位级别的差异。C++ 中 `std::clamp` / `std::min` / `std::max`
+//! patch 采样、误差累加和邻域加权使用 `mul_add` 复现 Studio arm64 的浮点收缩顺序。
+//! 在位移阈值处，末位舍入会改变候选能否进入下一轮搜索。C++ 中 `std::clamp` / `std::min` / `std::max`
 //! 的比较语义（NaN 时的取舍）由本模块的小工具函数逐字保留。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -321,6 +321,7 @@ const SCALE_ZERO_CANDIDATES: [f32; 4] = [-0.2, 0.2, 0.5, 0.8];
 const SCALE_ZERO_LOW_RELIABILITY_CANDIDATES: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0];
 /// 尺度 1 的垂直探针。
 const SCALE_ONE_CANDIDATES: [f32; 5] = [-0.4, 0.5, 1.0, 1.5, 2.0];
+const SCALE_ONE_RELIABLE_CANDIDATES: [f32; 3] = [-0.2, 0.2, 0.4];
 #[expect(
     clippy::excessive_precision,
     reason = "逐字保留 C++ 的 float 字面量（1.001F 的精确十进制展开）"
@@ -479,6 +480,17 @@ impl SparseFlow {
             vertical: vec![0.0; width * height],
         }
     }
+
+    fn average_panorama_edges(&mut self) {
+        for component in [&mut self.horizontal, &mut self.vertical] {
+            for row in component.chunks_exact_mut(self.width) {
+                let last = row.len() - 1;
+                let displacement = (row[0] + row[last]) * 0.5;
+                row[0] = displacement;
+                row[last] = displacement;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -521,80 +533,8 @@ struct PatchBox {
 
 // ---- 半精度舍入 ----
 
-fn float_to_half_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = (bits >> 16) & 0x8000;
-    let exponent = (bits >> 23) & 0xff;
-    let mantissa = bits & 0x007f_ffff;
-
-    if exponent == 0xff {
-        if mantissa == 0 {
-            return (sign | 0x7c00) as u16;
-        }
-        return (sign | 0x7e00) as u16;
-    }
-
-    let mut half_exponent = exponent as i32 - 127 + 15;
-    if half_exponent >= 31 {
-        return (sign | 0x7c00) as u16;
-    }
-    if half_exponent <= 0 {
-        if half_exponent < -10 {
-            return sign as u16;
-        }
-        let significand = mantissa | 0x0080_0000;
-        let shift = (14 - half_exponent) as u32;
-        let mut rounded = significand >> shift;
-        let remainder = significand & ((1_u32 << shift) - 1);
-        let halfway = 1_u32 << (shift - 1);
-        if remainder > halfway || (remainder == halfway && (rounded & 1) != 0) {
-            rounded += 1;
-        }
-        return (sign | rounded) as u16;
-    }
-
-    let mut rounded_mantissa = mantissa >> 13;
-    let remainder = mantissa & 0x1fff;
-    if remainder > 0x1000 || (remainder == 0x1000 && (rounded_mantissa & 1) != 0) {
-        rounded_mantissa += 1;
-        if rounded_mantissa == 0x400 {
-            rounded_mantissa = 0;
-            half_exponent += 1;
-            if half_exponent >= 31 {
-                return (sign | 0x7c00) as u16;
-            }
-        }
-    }
-    (sign | ((half_exponent as u32) << 10) | rounded_mantissa) as u16
-}
-
-fn half_bits_to_float(value: u16) -> f32 {
-    let sign = u32::from(value & 0x8000) << 16;
-    let mut exponent = u32::from((value >> 10) & 0x1f);
-    let mut mantissa = u32::from(value & 0x3ff);
-    let bits = if exponent == 0 {
-        if mantissa == 0 {
-            sign
-        } else {
-            let mut unbiased: i32 = -14;
-            while (mantissa & 0x400) == 0 {
-                mantissa <<= 1;
-                unbiased -= 1;
-            }
-            mantissa &= 0x3ff;
-            sign | (((unbiased + 127) as u32) << 23) | (mantissa << 13)
-        }
-    } else if exponent == 0x1f {
-        sign | 0x7f80_0000 | (mantissa << 13)
-    } else {
-        exponent = exponent - 15 + 127;
-        sign | (exponent << 23) | (mantissa << 13)
-    };
-    f32::from_bits(bits)
-}
-
 fn half_round(value: f32) -> f32 {
-    half_bits_to_float(float_to_half_bits(value))
+    pano_core::half::decode_binary16(pano_core::half::encode_binary16(value))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -805,9 +745,11 @@ fn convert_downsampled_color(color: &DownsampledColor, use_alpha_mask: bool) -> 
     let mut output = GrayMask::from_planes(Plane::new(width, height), Plane::new(width, height));
     for y in 0..height {
         for x in 0..width {
-            let gray = color.channels[0].at(x, y) * GRAY_RED
-                + color.channels[1].at(x, y) * GRAY_GREEN
-                + color.channels[2].at(x, y) * GRAY_BLUE;
+            // CvtGrayAlphaWithXBorder samples half and accumulates B, G, R in that order.
+            let blue = half_round(half_round(color.channels[2].at(x, y)) * GRAY_BLUE);
+            let green =
+                half_round(half_round(color.channels[1].at(x, y)).mul_add(GRAY_GREEN, blue));
+            let gray = half_round(half_round(color.channels[0].at(x, y)).mul_add(GRAY_RED, green));
             // CvtGrayWithXBorder 写入 R8Unorm CVMetalTexture。字节转换发生在这里，早于 Sobel
             // 和金字塔缩放。
             output
@@ -895,12 +837,13 @@ fn filter_temporal_component(current: &mut Plane, previous: &mut Plane, motion: 
     for y in 0..current.height {
         let row = y as f32;
         for x in 0..current.width {
-            let mut alpha = clamp_f32(1.0 - motion.at(x, y) * 4.0, 0.1, 0.8);
+            let mut history_weight = clamp_f32(1.0 - motion.at(x, y) * 4.0, 0.1, 0.8);
             if row < height * 0.25 || row > height * 0.75 {
-                alpha = clamp_f32(alpha, 0.1, 0.5);
+                history_weight = clamp_f32(history_weight, 0.1, 0.5);
             }
             let old_value = previous.at(x, y);
-            let filtered = old_value + (current.at(x, y) - old_value) * alpha;
+            let new_value = current.at(x, y);
+            let filtered = (old_value - new_value).mul_add(history_weight, new_value);
             current.set(x, y, filtered);
             previous.set(x, y, filtered);
         }
@@ -979,6 +922,37 @@ fn gray_byte(value: f32) -> f32 {
     ((clamp_f32(value, 0.0, 1.0) * 255.0).round() as i64).clamp(0, 255) as f32
 }
 
+// ResizeTextureSep samples R8 with eight fractional coordinate bits, rounds the
+// interpolated code to four fractional bits, then writes a half value to R8.
+fn resize_pyramid_r8(source: &Plane, width: usize, height: usize) -> Plane {
+    let axis = |index: usize, src: usize, dst: usize| {
+        let uv = (index as f32 + 0.5) / dst as f32;
+        let at = (uv * src as f32 - 0.5).clamp(0.0, (src - 1) as f32);
+        let left = at as usize;
+        (
+            left,
+            (left + 1).min(src - 1),
+            ((at - left as f32) * 256.0).round() / 256.0,
+        )
+    };
+    let xs: Vec<_> = (0..width).map(|x| axis(x, source.width, width)).collect();
+    let mut output = Plane::new(width, height);
+    for y in 0..height {
+        let (y0, y1, fy) = axis(y, source.height, height);
+        for (x, &(x0, x1, fx)) in xs.iter().enumerate() {
+            let row = |iy| {
+                let a = gray_byte(source.at(x0, iy));
+                a + (gray_byte(source.at(x1, iy)) - a) * fx
+            };
+            let top = row(y0);
+            let code = top + (row(y1) - top) * fy;
+            let sample = half_round((code * 16.0).round() / (16.0 * 255.0));
+            output.set(x, y, (sample * 255.0).round_ties_even() / 255.0);
+        }
+    }
+    output
+}
+
 fn build_pyramid(finest: GrayMask, coarsest_scale: i32) -> Vec<GrayMask> {
     let mut levels: Vec<GrayMask> = Vec::with_capacity(coarsest_scale as usize + 1);
     levels.push(finest);
@@ -991,8 +965,8 @@ fn build_pyramid(finest: GrayMask, coarsest_scale: i32) -> Vec<GrayMask> {
         // prepareBuffers 把每一级灰度图和掩码都分配为 L008/R8Unorm；因此 ResizeTextureSep
         // 会在每次双线性缩放后执行量化。
         let level = GrayMask::from_planes(
-            resize_plane(&previous.gray, width, height, PlaneQuantization::Unorm8),
-            resize_plane(&previous.mask, width, height, PlaneQuantization::Unorm8),
+            resize_pyramid_r8(&previous.gray, width, height),
+            resize_pyramid_r8(&previous.mask, width, height),
         );
         levels.push(level);
     }
@@ -1247,19 +1221,22 @@ fn accumulate_patch<const CHECK_MASKS: bool>(
                 {
                     continue;
                 }
-                sampled = target.byte_at(tx, ty) * weight_00
-                    + target.byte_at(tx + 1, ty) * weight_10
-                    + target.byte_at(tx, ty + 1) * weight_01
-                    + target.byte_at(tx + 1, ty + 1) * weight_11;
+                let top = weight_00.mul_add(
+                    target.byte_at(tx, ty),
+                    weight_10 * target.byte_at(tx + 1, ty),
+                );
+                let left = weight_01.mul_add(target.byte_at(tx, ty + 1), top);
+                sampled = weight_11.mul_add(target.byte_at(tx + 1, ty + 1), left);
             }
             let difference = sampled - source.byte_at(sx, sy);
             let gx = context.gradient_x.at(sx, sy);
             let gy = context.gradient_y.at(sx, sy);
             sums.count += 1.0;
             sums.sum_difference += difference;
-            sums.sum_squared_difference += difference * difference;
-            sums.sum_gradient_x_difference += gx * difference;
-            sums.sum_gradient_y_difference += gy * difference;
+            sums.sum_squared_difference =
+                difference.mul_add(difference, sums.sum_squared_difference);
+            sums.sum_gradient_x_difference = difference.mul_add(gx, sums.sum_gradient_x_difference);
+            sums.sum_gradient_y_difference = difference.mul_add(gy, sums.sum_gradient_y_difference);
         }
     }
     sums
@@ -1274,7 +1251,6 @@ fn evaluate_patch(
     vertical: f32,
 ) -> PatchStatistics {
     let source = context.source;
-    let target = context.target;
     let patch_height = (source.gray.height - PIS_PATCH_SIZE) / PIS_PATCH_STRIDE + 1;
     let Some((source_box, target_box)) = compute_product_patch_boxes(
         patch_x,
@@ -1309,10 +1285,20 @@ fn evaluate_patch(
         fraction_x * fraction_y,
     ];
 
-    let sums = if all_valid(source, &source_box) && all_valid(target, &target_box) {
-        accumulate_patch::<false>(context, &source_box, &target_box, weights)
+    measure_patch(context, tensor, &source_box, &target_box, weights)
+}
+
+fn measure_patch(
+    context: &PatchContext<'_>,
+    tensor: &PatchTensor,
+    source_box: &PatchBox,
+    target_box: &PatchBox,
+    weights: [f32; 4],
+) -> PatchStatistics {
+    let sums = if all_valid(context.source, source_box) && all_valid(context.target, target_box) {
+        accumulate_patch::<false>(context, source_box, target_box, weights)
     } else {
-        accumulate_patch::<true>(context, &source_box, &target_box, weights)
+        accumulate_patch::<true>(context, source_box, target_box, weights)
     };
 
     let mut statistics = PatchStatistics::default();
@@ -1329,6 +1315,41 @@ fn evaluate_patch(
     statistics.raw_error = sums.sum_squared_difference / count;
     statistics.valid = statistics.error < PATCH_VALIDITY_ERROR;
     statistics
+}
+
+// A large vertical probe clips the top patch. Compare zero displacement over the same
+// surviving rows so a smaller sample cannot win simply by dropping mismatched pixels.
+fn zero_matches_clipped_patch(
+    context: &PatchContext<'_>,
+    tensor: &PatchTensor,
+    patch_x: usize,
+    patch_height: usize,
+    vertical: f32,
+    best: &PatchStatistics,
+    last_probe_error: f32,
+) -> bool {
+    let gray = &context.source.gray;
+    let Some((source, target)) = compute_product_patch_boxes(
+        patch_x,
+        0,
+        patch_height,
+        gray.width,
+        gray.height,
+        0.0,
+        vertical,
+    ) else {
+        return false;
+    };
+    let overlap = if context.direction < 0 {
+        source
+    } else {
+        target
+    };
+    let zero = measure_patch(context, tensor, &overlap, &overlap, [1.0, 0.0, 0.0, 0.0]);
+    zero.valid
+        && zero.raw_error < best.raw_error
+        && zero.error < best.error
+        && (last_probe_error <= 500.0 || (zero.raw_error < 500.0 && zero.error < 250.0))
 }
 
 #[expect(
@@ -1371,9 +1392,13 @@ fn descend_patch(
             candidate_vertical,
         );
         let next_horizontal = candidate_horizontal
-            - (statistics.gradient_x * inverse_xx + statistics.gradient_y * inverse_xy);
+            - statistics
+                .gradient_x
+                .mul_add(inverse_xx, statistics.gradient_y * inverse_xy);
         let next_vertical = candidate_vertical
-            - (statistics.gradient_x * inverse_xy + statistics.gradient_y * inverse_yy);
+            - statistics
+                .gradient_x
+                .mul_add(inverse_xy, statistics.gradient_y * inverse_yy);
         let invalid_update = !statistics.valid
             || next_horizontal.abs() > horizontal_limit
             || context.direction as f32 * next_vertical < -horizontal_limit;
@@ -1438,12 +1463,13 @@ impl ForwardCandidates {
         horizontal_limit: f32,
         candidate_horizontal: f32,
         candidate_vertical: f32,
+        maximum_raw_error: f32,
     ) {
         if candidate_horizontal.abs() > horizontal_limit {
             return;
         }
         let candidate = evaluate(candidate_horizontal, candidate_vertical);
-        if !candidate.valid {
+        if !candidate.valid || candidate.raw_error > maximum_raw_error {
             return;
         }
         let difference = candidate.error - self.error;
@@ -1465,12 +1491,67 @@ impl ForwardCandidates {
     }
 }
 
+// The fine pass reads the coarse confidence mask using half its own patch-row stride.
+// For odd geometries the packed mask can end before the last lookup. The padding is zero.
+fn reliable_coarse_match(mask: &[u8], x: usize, y: usize, width: usize, height: usize) -> bool {
+    let row = (y.saturating_sub(1) / 2).min((height / 2).saturating_sub(1));
+    let row_sum = |r: usize| {
+        let offset = width * r / 2;
+        let sample = |i: usize| u16::from(mask.get(offset + i).copied().unwrap_or(0));
+        sample(x.saturating_sub(1) / 2) + sample(x / 2)
+    };
+    if y == 2 {
+        row_sum(row) + row_sum(row + 1) > 4 * 200
+    } else {
+        row_sum(row) > 2 * 200
+    }
+}
+
+// Adding a half-precision product to a half accumulator rounds only once on the GPU.
+// Round to odd for the f64-to-f32 intermediate so a value just off a binary16 midpoint
+// stays on the same side of it when half_round converts to nearest-even.
+fn accumulate_half_product(accumulator: f32, product: f32) -> f32 {
+    let exact = f64::from(accumulator) + f64::from(product);
+    let nearest = exact as f32;
+    let rounded = if nearest.to_bits() & 1 == 0 && f64::from(nearest) != exact {
+        if f64::from(nearest) < exact {
+            nearest.next_up()
+        } else {
+            nearest.next_down()
+        }
+    } else {
+        nearest
+    };
+    half_round(rounded)
+}
+
+// The optical-flow seed shader forms four FP16 weights and sums in FP16.
+fn sample_coarse_seed(plane: &Plane, x: usize, y: usize, width: usize, height: usize) -> f32 {
+    let axis = |i: usize, src: usize, dst: usize| {
+        let scale = src as f32 * (1.0 / dst as f32);
+        let coordinate = ((i as f32 + 0.5) * scale - 0.5).max(0.0);
+        let lo = coordinate as usize;
+        (lo, (lo + 1).min(src - 1), coordinate - lo as f32)
+    };
+    let (x0, x1, fx) = axis(x, plane.width, width);
+    let (y0, y1, fy) = axis(y, plane.height, height);
+    let rounded_product = |px, py, w| half_round(plane.at(px, py)) * half_round(w);
+    let tl = rounded_product(x0, y0, (1.0 - fx) * (1.0 - fy));
+    let tr = rounded_product(x1, y0, fx * (1.0 - fy));
+    let bl = rounded_product(x0, y1, (1.0 - fx) * fy);
+    let br = rounded_product(x1, y1, fx * fy);
+    let top = accumulate_half_product(half_round(tl), tr);
+    let left = accumulate_half_product(top, bl);
+    2.0 * accumulate_half_product(left, br)
+}
+
 fn product_forward_search(
     context: &PatchContext<'_>,
     tensors: &[PatchTensor],
     initial: &DenseFlow,
     patch_width: usize,
     patch_height: usize,
+    coarse_confidence: &mut [u8],
 ) -> SparseFlow {
     let direction = context.direction;
     let scale = context.scale;
@@ -1482,11 +1563,7 @@ fn product_forward_search(
     for patch_x in 0..patch_width {
         for patch_y in 0..patch_height {
             let index = patch_y * patch_width + patch_x;
-            let mut tensor = tensors[index];
-
-            // arm64 调用点按 sumY、sumX 的顺序把一阶梯度和传给 processPatchMeanNorm_AB；
-            // 二次张量分量仍保持自然的 xx/yy/xy 顺序。
-            core::mem::swap(&mut tensor.sum_x, &mut tensor.sum_y);
+            let tensor = tensors[index];
             let evaluate = |candidate_horizontal: f32, candidate_vertical: f32| {
                 evaluate_patch(
                     context,
@@ -1503,15 +1580,31 @@ fn product_forward_search(
             if scale > 0 {
                 let center_x = patch_x * PIS_PATCH_STRIDE + PIS_PATCH_SIZE / 2;
                 let center_y = patch_y * PIS_PATCH_STRIDE + PIS_PATCH_SIZE / 2;
-                horizontal = initial.horizontal.at(center_x, center_y);
-                vertical = initial.vertical.at(center_x, center_y);
+                let sample = |plane: &Plane| {
+                    sample_coarse_seed(
+                        plane,
+                        center_x,
+                        center_y,
+                        context.source.gray.width,
+                        context.source.gray.height,
+                    )
+                };
+                horizontal = sample(&initial.horizontal);
+                vertical = sample(&initial.vertical);
             }
 
-            let mut error = evaluate(horizontal, vertical).error;
+            let initial_match = evaluate(horizontal, vertical);
+            if scale == 0 {
+                coarse_confidence[index] =
+                    if initial_match.error <= 80.0 && initial_match.raw_error <= 80.0 {
+                        255
+                    } else {
+                        0
+                    };
+            }
+            let mut error = initial_match.error;
 
-            // 尺度 0 仅在可靠度 exp((500-error)/1000) 不小于一时启用短向量。尺度 1 从稀疏
-            // 状态邻域选择常规的五项向量；新建的产品缓冲区为零，因而可观察的独立路径只额外
-            // 要求初始 patch 有效且种子垂直幅值小于 2.2。
+            // A reliable coarse match limits the fine search around zero disparity.
             let mut candidates: &[f32] = &[];
             let mut low_reliability_search = false;
             if scale == 0 && error <= 500.0 {
@@ -1520,9 +1613,22 @@ fn product_forward_search(
                 candidates = &SCALE_ZERO_LOW_RELIABILITY_CANDIDATES;
                 low_reliability_search = true;
             } else if scale == 1 && error < PATCH_VALIDITY_ERROR && vertical.abs() < 2.2 {
-                candidates = &SCALE_ONE_CANDIDATES;
+                candidates = if reliable_coarse_match(
+                    coarse_confidence,
+                    patch_x,
+                    patch_y,
+                    patch_width,
+                    patch_height,
+                ) {
+                    &SCALE_ONE_RELIABLE_CANDIDATES
+                } else {
+                    &SCALE_ONE_CANDIDATES
+                };
             }
+            let mut first_rejected_probe = None;
             if low_reliability_search {
+                let mut best = initial_match;
+                let mut last_probe_error = initial_match.error;
                 let mut reliability = ((500.0 - error) / 1000.0).exp();
                 let mut search_stopped = false;
                 let mut large_rise_seen = false;
@@ -1530,7 +1636,11 @@ fn product_forward_search(
                 for &candidate_value in candidates {
                     let candidate_vertical = candidate_value * direction as f32;
                     let candidate = evaluate(0.0, candidate_vertical);
+                    last_probe_error = candidate.error;
                     let difference = candidate.error - error;
+                    if difference > 1000.0 || (error < 1000.0 && difference > 700.0) {
+                        first_rejected_probe.get_or_insert(candidate_value);
+                    }
                     let candidate_reliability = ((500.0 - candidate.error) / 1000.0).exp();
                     let improves = !search_stopped
                         && candidate.valid
@@ -1543,13 +1653,15 @@ fn product_forward_search(
                     // 显式保留该分支也保留了 arm64 产品的状态机顺序。
                     let exceptional_recovery = search_stopped
                         && !large_rise_seen
-                        && candidate_reliability < 1.0
+                        && reliability < 1.0
                         && error > 1000.0
                         && candidate.error < 125.0
                         && candidate.raw_error < 8000.0;
                     let blocks_commit = reliable_candidate_committed && difference > 50.0;
                     let commit = (improves || exceptional_recovery) && !blocks_commit;
                     if commit {
+                        first_rejected_probe = None;
+                        best = candidate;
                         horizontal = 0.0;
                         vertical = candidate_vertical;
                         error = candidate.error;
@@ -1570,6 +1682,21 @@ fn product_forward_search(
                             || difference > error * 0.1
                             || reliability_stop;
                     }
+                }
+                if patch_y == 0
+                    && vertical != 0.0
+                    && zero_matches_clipped_patch(
+                        context,
+                        &tensor,
+                        patch_x,
+                        patch_height,
+                        vertical,
+                        &best,
+                        last_probe_error,
+                    )
+                {
+                    // The score still determines the weight of this patch during propagation.
+                    vertical = 0.0;
                 }
             } else {
                 for (candidate_index, &candidate_value) in candidates.iter().enumerate() {
@@ -1595,28 +1722,37 @@ fn product_forward_search(
                 vertical_values: vec![vertical],
             };
 
-            if patch_x > 0 {
-                let left = index - 1;
-                neighborhood.consider_neighbor(
-                    evaluate,
-                    horizontal_limit,
-                    output.horizontal[left],
-                    output.vertical[left],
-                );
-            } else {
-                // arm64 代码在检查首列之前先计算左侧槽位。x==0 时，它会寻址前一稠密缓冲行
-                // 未使用的尾部；首行则寻址分配区前缀。Studio 已清零的缓冲区会把该位置呈现为
-                // 零光流候选。
-                neighborhood.consider_neighbor(evaluate, horizontal_limit, 0.0, 0.0);
-            }
-            if patch_y > 0 {
-                let top = index - patch_width;
-                neighborhood.consider_neighbor(
-                    evaluate,
-                    horizontal_limit,
-                    output.horizontal[top],
-                    output.vertical[top],
-                );
+            // If the seed has too few valid pixels, preserve its disparity. Propagating a
+            // better-scoring neighbor here can drag subsequent patches across a masked edge.
+            if initial_match.valid {
+                // The first column's left candidate comes from the zero-padded row stride.
+                let (left_x, left_y) = if patch_x > 0 {
+                    (output.horizontal[index - 1], output.vertical[index - 1])
+                } else {
+                    (0.0, 0.0)
+                };
+                // Only horizontal propagation checks the uncentered photometric error.
+                // Vertically adjacent patches can differ in exposure across the lens overlap.
+                // A rejected coarse probe bounds how far the preceding column can propagate.
+                if first_rejected_probe.is_none_or(|probe| left_y.abs() - probe < 0.5) {
+                    neighborhood.consider_neighbor(
+                        evaluate,
+                        horizontal_limit,
+                        left_x,
+                        left_y,
+                        8000.0,
+                    );
+                }
+                if patch_y > 0 {
+                    let top = index - patch_width;
+                    neighborhood.consider_neighbor(
+                        evaluate,
+                        horizontal_limit,
+                        output.horizontal[top],
+                        output.vertical[top],
+                        f32::INFINITY,
+                    );
+                }
             }
 
             let mut weight_sum = 0.0_f32;
@@ -1629,8 +1765,8 @@ fn product_forward_search(
                 .zip(&neighborhood.vertical_values)
             {
                 weight_sum += weight;
-                weighted_horizontal += weight * candidate_horizontal;
-                weighted_vertical += weight * candidate_vertical;
+                weighted_horizontal = weight.mul_add(candidate_horizontal, weighted_horizontal);
+                weighted_vertical = weight.mul_add(candidate_vertical, weighted_vertical);
             }
             if weight_sum >= NEIGHBORHOOD_WEIGHT_EPSILON {
                 horizontal = weighted_horizontal / weight_sum;
@@ -1664,10 +1800,12 @@ fn densify(source: &GrayMask, target: &GrayMask, sparse: &SparseFlow) -> DenseFl
     let maximum_y = source.gray.height as f32 - DENSIFICATION_EDGE;
     let patch_size = PIS_PATCH_SIZE as i32;
     for y in 0..source.gray.height {
-        let start_y = ceil_divide_by_stride(y as i32 + 1 - patch_size).max(0);
+        // The remaining rows and columns beyond the final full patch inherit its displacement.
+        let start_y = ceil_divide_by_stride(y as i32 + 1 - patch_size).clamp(0, sparse_height - 1);
         let end_y = (sparse_height - 1).min((y / PIS_PATCH_STRIDE) as i32);
         for x in 0..source.gray.width {
-            let start_x = ceil_divide_by_stride(x as i32 + 1 - patch_size).max(0);
+            let start_x =
+                ceil_divide_by_stride(x as i32 + 1 - patch_size).clamp(0, sparse_width - 1);
             let end_x = (sparse_width - 1).min((x / PIS_PATCH_STRIDE) as i32);
             let mut weighted_horizontal = 0.0_f32;
             let mut weighted_vertical = 0.0_f32;
@@ -1773,8 +1911,7 @@ fn product_backward_search(
     for patch_y in (0..flow.height).rev() {
         for patch_x in (0..flow.width).rev() {
             let index = patch_y * flow.width + patch_x;
-            let mut tensor = tensors[index];
-            core::mem::swap(&mut tensor.sum_x, &mut tensor.sum_y);
+            let tensor = tensors[index];
             let evaluate = |candidate_horizontal: f32, candidate_vertical: f32| {
                 evaluate_patch(
                     context,
@@ -1828,8 +1965,14 @@ fn product_backward_search(
             for candidate_index in 0..candidates.count {
                 let weight = candidates.weights[candidate_index];
                 weight_sum += weight;
-                weighted_horizontal += weight * candidates.horizontal_values[candidate_index];
-                weighted_vertical += weight * candidates.vertical_values[candidate_index];
+                weighted_horizontal = weight.mul_add(
+                    candidates.horizontal_values[candidate_index],
+                    weighted_horizontal,
+                );
+                weighted_vertical = weight.mul_add(
+                    candidates.vertical_values[candidate_index],
+                    weighted_vertical,
+                );
             }
             if weight_sum >= NEIGHBORHOOD_WEIGHT_EPSILON {
                 flow.horizontal[index] = weighted_horizontal / weight_sum;
@@ -1845,15 +1988,9 @@ fn estimate_one_direction(
     direction: i32,
 ) -> DenseFlow {
     let mut dense = DenseFlow::default();
-    for (scale, (source, target)) in source_pyramid.iter().zip(target_pyramid).enumerate().rev() {
-        if dense.horizontal.values.is_empty() {
-            dense = DenseFlow {
-                horizontal: Plane::new(source.gray.width, source.gray.height),
-                vertical: Plane::new(source.gray.width, source.gray.height),
-            };
-        } else {
-            dense = resize_flow(&dense, source.gray.width, source.gray.height, 2.0, 2.0);
-        }
+    let mut coarse_confidence = Vec::new();
+    // PIS numbers the initial coarse search zero. Every finer pass samples the upscaled seed.
+    for (scale, (source, target)) in source_pyramid.iter().zip(target_pyramid).rev().enumerate() {
         let (gradient_x, gradient_y) = sobel_gradient(source);
         let patch_width = (source.gray.width - PIS_PATCH_SIZE) / PIS_PATCH_STRIDE + 1;
         let patch_height = (source.gray.height - PIS_PATCH_SIZE) / PIS_PATCH_STRIDE + 1;
@@ -1866,9 +2003,22 @@ fn estimate_one_direction(
             direction,
             scale: scale as i32,
         };
-        let mut sparse =
-            product_forward_search(&context, &tensors, &dense, patch_width, patch_height);
+        if scale == 0 {
+            coarse_confidence.resize(patch_width * patch_height, 0);
+        }
+        let mut sparse = product_forward_search(
+            &context,
+            &tensors,
+            &dense,
+            patch_width,
+            patch_height,
+            &mut coarse_confidence,
+        );
         product_backward_search(&context, &tensors, &mut sparse);
+        if scale + 1 == source_pyramid.len() {
+            // The two ends of each finest-level patch row cover the same panorama seam.
+            sparse.average_panorama_edges();
+        }
         dense = densify(source, target, &sparse);
     }
     dense
@@ -1891,7 +2041,7 @@ fn box_reflect_coordinate(mut coordinate: isize, length: usize) -> usize {
     let size = length as isize;
     while coordinate < 0 || coordinate >= size {
         coordinate = if coordinate < 0 {
-            -coordinate
+            -coordinate - 1
         } else {
             coordinate
         };
@@ -1940,7 +2090,7 @@ fn merge_and_filter_component(
         }
     }
 
-    // boxfilterY 使用 DJI 的不对称重复反射：-1 映射到 1，height 映射到 height-1。
+    // The vertical filter repeats the edge sample on both sides.
     for y in 0..first_to_second.height {
         for x in 0..first_to_second.width {
             let mut sum = 0.0_f32;
@@ -2633,4 +2783,249 @@ pub fn update_warped_mask_boundaries(
     let a = to_view(upper)?;
     let b = to_view(lower)?;
     update_warped_mask_boundaries_from_views(&a, &b, coverage_threshold)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DownsampledColor, GrayMask, Plane, SparseFlow, convert_downsampled_color, densify,
+    };
+
+    #[test]
+    fn gray_conversion_rounds_each_half_precision_accumulation() {
+        let row = |value: u8| Plane {
+            width: 1,
+            height: 1,
+            values: vec![f32::from(value) / 255.0],
+        };
+        let color = DownsampledColor {
+            channels: [row(78), row(88), row(22), row(255)],
+        };
+        let converted = convert_downsampled_color(&color, true);
+        assert_eq!(converted.gray.at(0, 0), 78.0 / 255.0);
+    }
+
+    #[test]
+    fn static_seam_keeps_history_and_moving_seam_tracks_current_flow() {
+        let mut current = Plane::new(2, 4);
+        current.values.fill(1.0);
+        let mut history = Plane::new(2, 4);
+        let mut motion = Plane::new(2, 4);
+        motion.set(1, 2, 1.0);
+        super::filter_temporal_component(&mut current, &mut history, &motion);
+        assert!((current.at(0, 2) - 0.2).abs() < 1e-6);
+        assert!((current.at(1, 2) - 0.9).abs() < 1e-6);
+        assert_eq!(history.values, current.values);
+    }
+
+    #[test]
+    fn coarse_gray_sample_uses_the_r8_sampler_precision() {
+        let mut image = Plane::new(805, 2);
+        for (x, y, code) in [(72, 0, 48u8), (73, 0, 43), (72, 1, 42), (73, 1, 42)] {
+            image.set(x, y, f32::from(code) / 255.0);
+        }
+        assert_eq!(
+            super::resize_pyramid_r8(&image, 402, 1).at(36, 0),
+            43.0 / 255.0
+        );
+    }
+
+    #[test]
+    fn coarse_flow_interpolates_seed_in_half_precision() {
+        let coarse = Plane {
+            width: 2,
+            height: 2,
+            values: vec![0.13, 0.57, -0.22, 1.31],
+        };
+        assert_eq!(super::sample_coarse_seed(&coarse, 1, 1, 4, 4), 0.440_917_97);
+    }
+
+    #[test]
+    fn coarse_seed_forms_the_resize_ratio_before_sampling() {
+        let mut coarse = Plane::new(402, 1);
+        coarse.set(68, 0, 1.0);
+        assert_eq!(
+            super::sample_coarse_seed(&coarse, 135, 0, 805, 1),
+            0.331_542_97
+        );
+    }
+
+    #[test]
+    fn half_accumulation_rounds_once_at_a_binary16_midpoint() {
+        let product = 0.513_671_9 - 2.0 * f32::EPSILON;
+        assert_eq!(
+            super::accumulate_half_product(5.515_625, product),
+            6.027_343_8
+        );
+    }
+
+    #[test]
+    fn fine_search_requires_confidence_in_each_coarse_neighbor() {
+        let mut matches = vec![255; 8];
+        matches[5] = 0;
+        assert!(super::reliable_coarse_match(&matches, 2, 1, 8, 5));
+        assert!(!super::reliable_coarse_match(&matches, 2, 2, 8, 5));
+        assert!(!super::reliable_coarse_match(&matches, 2, 3, 8, 5));
+    }
+
+    #[test]
+    fn masked_seed_preserves_disparity_during_forward_search() {
+        let mut visible = Plane::new(18, 18);
+        visible.values.fill(1.0);
+        let level = |mask| super::build_pyramid(GrayMask::from_planes(Plane::new(18, 18), mask), 0);
+        let source = level(visible.clone());
+        visible.values[..9 * 18].fill(0.0);
+        let target = level(visible);
+        let zero = Plane::new(18, 18);
+        let context = super::PatchContext {
+            source: &source[0],
+            target: &target[0],
+            gradient_x: &zero,
+            gradient_y: &zero,
+            direction: -1,
+            scale: 1,
+        };
+        let mut seed = super::DenseFlow {
+            horizontal: Plane::new(9, 9),
+            vertical: Plane::new(9, 9),
+        };
+        seed.vertical.values.fill(-2.0);
+        let tensor = super::PatchTensor::default();
+        assert!(!super::evaluate_patch(&context, &tensor, 0, 1, 0.0, -4.0).valid);
+        assert!(super::evaluate_patch(&context, &tensor, 0, 1, 0.0, 0.0).valid);
+        let sparse = super::product_forward_search(&context, &[tensor; 9], &seed, 3, 3, &mut [0]);
+        assert_eq!(sparse.vertical[3], -4.0);
+    }
+
+    #[test]
+    fn panorama_patch_rows_share_one_displacement_at_the_wrap() {
+        let mut sparse = SparseFlow::new(3, 2);
+        sparse
+            .horizontal
+            .copy_from_slice(&[1.0, 8.0, 3.0, -2.0, 5.0, 0.0]);
+        sparse
+            .vertical
+            .copy_from_slice(&[2.0, 1.0, -4.0, 0.0, 3.0, 2.0]);
+        sparse.average_panorama_edges();
+        assert_eq!(sparse.horizontal, [2.0, 8.0, 2.0, -1.0, 5.0, -1.0]);
+        assert_eq!(sparse.vertical, [-1.0, 1.0, -1.0, 1.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn vertical_propagation_accepts_matching_texture_with_an_exposure_offset() {
+        let mut visible = Plane::new(18, 18);
+        visible.values.fill(1.0);
+        let scene = |shift: usize, brightness: f32| {
+            let mut gray = Plane::new(18, 18);
+            for y in 0..18 {
+                for x in 0..18 {
+                    let value = (((y + shift) * 37 + x * 19) % 96) as f32;
+                    gray.set(x, y, (value + brightness) / 255.0);
+                }
+            }
+            super::build_pyramid(GrayMask::from_planes(gray, visible.clone()), 0)
+        };
+        let source = scene(0, 0.0);
+        let target = scene(1, 100.0);
+        let zero = Plane::new(18, 18);
+        let context = super::PatchContext {
+            source: &source[0],
+            target: &target[0],
+            gradient_x: &zero,
+            gradient_y: &zero,
+            direction: -1,
+            scale: 1,
+        };
+        let mut seed = super::DenseFlow {
+            horizontal: Plane::new(9, 9),
+            vertical: Plane::new(9, 9),
+        };
+        // The top row supplies the correct one-pixel displacement to the next row.
+        // Its two-pixel initial error keeps it outside the fine search's smallest probes.
+        seed.vertical.values.fill(-1.5);
+        seed.vertical.values[..4 * 9].fill(-0.5);
+        let tensor = super::PatchTensor::default();
+        let propagated = super::evaluate_patch(&context, &tensor, 0, 1, 0.0, -1.0);
+        assert!(propagated.valid && propagated.raw_error > 8000.0);
+        let sparse = super::product_forward_search(&context, &[tensor; 9], &seed, 3, 3, &mut [0]);
+        assert_eq!(sparse.vertical[3], -1.0);
+    }
+
+    fn coarse_vertical_displacements(
+        width: usize,
+        height: usize,
+        pixels: impl Fn(usize, usize) -> (u8, u8),
+    ) -> Vec<f32> {
+        let mut source = Plane::new(width, height);
+        let mut target = Plane::new(width, height);
+        let mut visible = Plane::new(width, height);
+        visible.values.fill(1.0);
+        for y in 0..height {
+            for x in 0..width {
+                let (a, b) = pixels(x, y);
+                source.set(x, y, f32::from(a) / 255.0);
+                target.set(x, y, f32::from(b) / 255.0);
+            }
+        }
+        let source = super::build_pyramid(GrayMask::from_planes(source, visible.clone()), 0);
+        let target = super::build_pyramid(GrayMask::from_planes(target, visible), 0);
+        let zero = Plane::new(width, height);
+        let context = super::PatchContext {
+            source: &source[0],
+            target: &target[0],
+            gradient_x: &zero,
+            gradient_y: &zero,
+            direction: -1,
+            scale: 0,
+        };
+        let seed = super::DenseFlow {
+            horizontal: zero.clone(),
+            vertical: zero.clone(),
+        };
+        let patch_width = (width - super::PIS_PATCH_SIZE) / super::PIS_PATCH_STRIDE + 1;
+        let patch_height = (height - super::PIS_PATCH_SIZE) / super::PIS_PATCH_STRIDE + 1;
+        let count = patch_width * patch_height;
+        super::product_forward_search(
+            &context,
+            &vec![super::PatchTensor::default(); count],
+            &seed,
+            patch_width,
+            patch_height,
+            &mut vec![0; count],
+        )
+        .vertical
+    }
+
+    #[test]
+    fn clipped_probe_checks_zero_displacement_over_the_same_rows() {
+        // Only exposure changes in the top eight rows. A displacement of -8 crops them away.
+        let flow = coarse_vertical_displacements(8, 15, |x, y| {
+            let texture = 45 + ((y + x * 13) % 23) as u8;
+            (texture + 9 * 8usize.saturating_sub(y) as u8, texture)
+        });
+        assert_eq!(flow[0], 0.0);
+    }
+
+    #[test]
+    fn rejected_coarse_probe_stops_disparity_from_crossing_a_motion_boundary() {
+        let flow = coarse_vertical_displacements(23, 15, |x, y| {
+            let texture =
+                |row: usize| ((row * row * 14 + (row + 1) * (x + 19) + x * x * 3) % 171 + 36) as u8;
+            (texture(y), texture(if x < 12 { y + 6 } else { y }))
+        });
+        assert_eq!(flow[5], -6.0);
+        assert_eq!(flow[6], 0.0);
+    }
+
+    #[test]
+    fn densification_extends_last_patch_to_image_edges() {
+        let image = GrayMask::from_planes(Plane::new(15, 15), Plane::new(15, 15));
+        let mut sparse = SparseFlow::new(2, 2);
+        sparse.horizontal.copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        sparse.vertical.copy_from_slice(&[-1.0, -2.0, -3.0, -4.0]);
+        let dense = densify(&image, &image, &sparse);
+        assert_eq!(dense.horizontal.at(14, 0), 2.0);
+        assert_eq!(dense.vertical.at(0, 14), -3.0);
+        assert_eq!(dense.vertical.at(14, 14), -4.0);
+    }
 }

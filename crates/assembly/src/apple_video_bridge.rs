@@ -14,25 +14,29 @@ use pano_platform::{BackendDeviceId, ProviderRegistry};
 use pano_provider_apple_video::AppleEncoderPolicy;
 use pano_provider_metal::{MetalContext, MetalResourcePool};
 
+/// Core Video's RGB-half to P010 conversion for a Studio panorama export.
+pub const NATIVE_P010_PACK: &str = "apple.videotoolbox.metal.rgb_half_to_p010";
+
 #[cfg(target_vendor = "apple")]
 mod sys_bridge {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, Weak};
 
     use pano_contracts::{
-        ImageDescriptor, ImageSurface, VideoDecoderFactory, VideoEncoderFactory,
-        immediate_completion,
+        BufferSurface, ChannelOrder, ColorSpec, ComputeProviding, ComputeRequest, ImageDescriptor,
+        ImageSurface, ResourceDescriptor, ResourceLease, SampleType, VideoDecoderFactory,
+        VideoEncoderFactory, WritableLease, immediate_completion,
     };
     use pano_core::{Error, ErrorCode, Result, domain};
     use pano_platform::{BackendDeviceId, ProviderRegistry};
     use pano_provider_apple_video::{
         AppleEncoderPolicy, AppleVideoDecoderFactory, AppleVideoEncoderFactory, DecodedFrame,
-        NativeEncoderFrame, NativePixelBuffer,
+        NativeEncoderFrame, NativePixelBuffer, pixel_transfer::PixelTransfer,
     };
     use pano_provider_metal::{ExternalTextures, METAL_DOMAIN, MetalContext, MetalResourcePool};
     use pano_sys_apple as sys;
 
-    const BACKING_TYPE: &str = "apple.cv-p010";
+    const BACKING_TYPE: &str = "apple.cv-pixel-buffer";
 
     struct Backing {
         buffer: sys::CVPixelBufferRef,
@@ -110,13 +114,25 @@ mod sys_bridge {
                 || format == sys::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
             let is_nv12 = format == sys::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 || format == sys::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-            if !is_p010 && !is_nv12 {
+            let packed = format == sys::kCVPixelFormatType_ARGB2101010LEPacked && desc.is_bgr10a2();
+            let half = format == sys::kCVPixelFormatType_64RGBAHalf
+                && desc.sample == SampleType::Float16
+                && desc.channels == ChannelOrder::Rgba;
+            let formats: &[usize] = if packed {
+                &[pano_provider_metal::objc_runtime::PIXEL_FORMAT_BGR10A2_UNORM]
+            } else if half {
+                &[pano_provider_metal::objc_runtime::PIXEL_FORMAT_RGBA16_FLOAT]
+            } else if is_p010 {
+                &[20, 60] // R16Unorm, RG16Unorm
+            } else if is_nv12 {
+                &[10, 30] // R8Unorm, RG8Unorm
+            } else {
                 return Err(Error::new(
                     domain::PLATFORM,
                     ErrorCode::IncompatibleSurface,
-                    "CVPixelBuffer 格式不是双平面 P010 或 NV12",
+                    "无法导入此 CVPixelBuffer 像素格式",
                 ));
-            }
+            };
             // SAFETY: buffer 有效。
             let plane_count = unsafe { sys::CVPixelBufferGetPlaneCount(buffer) };
             // SAFETY: buffer 有效。
@@ -124,7 +140,10 @@ mod sys_bridge {
             // SAFETY: buffer 有效。
             let height = unsafe { sys::CVPixelBufferGetHeight(buffer) as u32 };
 
-            if plane_count != 2 || width != desc.width || height != desc.height {
+            if plane_count != (if formats.len() == 1 { 0 } else { 2 })
+                || width != desc.width
+                || height != desc.height
+            {
                 return Err(Error::new(
                     domain::PLATFORM,
                     ErrorCode::IncompatibleSurface,
@@ -147,15 +166,7 @@ mod sys_bridge {
                 backing_bytes: unsafe { sys::CVPixelBufferGetDataSize(buffer) as u64 },
             };
 
-            for i in 0..2 {
-                // P010: 20 = MTLPixelFormatR16Unorm, 60 = MTLPixelFormatRG16Unorm
-                // NV12: 10 = MTLPixelFormatR8Unorm,  30 = MTLPixelFormatRG8Unorm
-                let pixel_format: usize = match (is_nv12, i) {
-                    (false, 0) => 20,
-                    (false, _) => 60,
-                    (true, 0) => 10,
-                    (true, _) => 30,
-                };
+            for (i, &pixel_format) in formats.iter().enumerate() {
                 let plane_w = (desc.width / (i as u32 + 1)) as usize;
                 let plane_h = (desc.height / (i as u32 + 1)) as usize;
                 let mut texture_ref: sys::CVMetalTextureRef = core::ptr::null_mut();
@@ -202,12 +213,22 @@ mod sys_bridge {
             let pool_ref = match state.pools.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let pool_ref = pano_provider_apple_video::create_semi_planar_pixel_buffer_pool(
-                        desc.width,
-                        desc.height,
-                        desc.bits_per_sample,
-                        desc.color.range,
-                    )?;
+                    let pool_ref = if desc.sample == SampleType::Float16
+                        && desc.channels == ChannelOrder::Rgba
+                    {
+                        pano_provider_apple_video::create_pixel_buffer_pool(
+                            desc.width,
+                            desc.height,
+                            sys::kCVPixelFormatType_64RGBAHalf,
+                        )?
+                    } else {
+                        pano_provider_apple_video::create_semi_planar_pixel_buffer_pool(
+                            desc.width,
+                            desc.height,
+                            desc.bits_per_sample,
+                            desc.color.range,
+                        )?
+                    };
                     *entry.insert(pool_ref)
                 }
             };
@@ -225,7 +246,7 @@ mod sys_bridge {
                 return Err(Error::new(
                     domain::PLATFORM,
                     ErrorCode::InsufficientMemory,
-                    "无法分配原生 P010 缓冲区",
+                    "无法分配原生视频缓冲区",
                 ));
             }
 
@@ -257,14 +278,11 @@ mod sys_bridge {
             Ok(ImageSurface::new(frame.descriptor, ready))
         }
 
-        fn export_image(&self, image: &ImageSurface) -> Result<NativeEncoderFrame> {
+        fn buffer(&self, resource: &ResourceDescriptor) -> Result<NativePixelBuffer> {
             let target = self.pool.upgrade().ok_or_else(|| {
                 Error::new(domain::PLATFORM, ErrorCode::DeviceLost, "Metal 池已失效")
             })?;
-            if let Some(batch) = target.batch_for(image.lease().descriptor()) {
-                batch.commit();
-            }
-            let external = target.external_owner_for(image.lease().descriptor(), BACKING_TYPE)?;
+            let external = target.external_owner_for(resource, BACKING_TYPE)?;
             let backing = external.downcast::<Backing>().map_err(|_| {
                 Error::new(
                     domain::PLATFORM,
@@ -274,19 +292,108 @@ mod sys_bridge {
             })?;
 
             // SAFETY: backing.buffer 为有效 CVPixelBufferRef。
-            let native =
-                unsafe { NativePixelBuffer::retain(backing.buffer.cast()) }.ok_or_else(|| {
-                    Error::new(
-                        domain::PLATFORM,
-                        ErrorCode::InternalError,
-                        "无法保留 CVPixelBuffer",
-                    )
-                })?;
+            unsafe { NativePixelBuffer::retain(backing.buffer.cast()) }.ok_or_else(|| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InternalError,
+                    "无法保留 CVPixelBuffer",
+                )
+            })
+        }
+
+        fn export_image(&self, image: &ImageSurface) -> Result<NativeEncoderFrame> {
+            if let Some(batch) = self
+                .pool
+                .upgrade()
+                .and_then(|pool| pool.batch_for(image.lease().descriptor()))
+            {
+                batch.commit();
+            }
+            let native = self.buffer(image.lease().descriptor())?;
 
             Ok(NativeEncoderFrame::new(
                 native,
                 Some(Box::new(image.clone())),
             ))
+        }
+    }
+
+    struct NativeP010Pack {
+        bridge: Arc<Bridge>,
+        session: Mutex<Option<((u32, u32, ColorSpec), PixelTransfer)>>,
+    }
+
+    impl ComputeProviding for NativeP010Pack {
+        fn supports(&self, r: &ComputeRequest) -> bool {
+            r.kernel == super::NATIVE_P010_PACK
+                && r.image_input_count == 1
+                && r.buffer_input_count == 0
+                && r.output_count == 1
+                && r.output.width % 2 == 0
+                && r.output.height % 2 == 0
+                && r.output.color == pano_camera_dji::DisplayTarget::Rec709.color()
+                && r.output.sample == SampleType::Unorm16
+                && r.output.bits_per_sample == 10
+                && r.output.channels == ChannelOrder::Yuv420SemiPlanar
+                && r.output.valid()
+                && r.parameter_bytes
+                    == pano_recipe_studio::host_compute::P010EncodeKernelParameters::BYTES
+        }
+
+        fn submit(
+            &self,
+            r: &ComputeRequest,
+            images: &[ImageSurface],
+            buffers: &[BufferSurface],
+            params: &[u8],
+            outputs: &mut [WritableLease],
+        ) -> Result<Vec<ResourceLease>> {
+            let invalid = || {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::IncompatibleSurface,
+                    "invalid native P010 packing surfaces",
+                )
+            };
+            let ([input], [output]) = (images, outputs) else {
+                return Err(invalid());
+            };
+            let p =
+                pano_recipe_studio::host_compute::P010EncodeKernelParameters::from_bytes(params)
+                    .ok_or_else(invalid)?;
+            if !self.supports(r)
+                || !buffers.is_empty()
+                || (p.width, p.height) != (r.output.width, r.output.height)
+                || input.domain() != METAL_DOMAIN
+                || output.descriptor().domain != METAL_DOMAIN
+                || (input.descriptor().width, input.descriptor().height) != (p.width, p.height)
+                || input.descriptor().sample != SampleType::Float16
+                || input.descriptor().channels != ChannelOrder::Rgba
+            {
+                return Err(invalid());
+            }
+            input.lease().ready().wait()?;
+            let src = self.bridge.buffer(input.lease().descriptor())?;
+            let dst = self.bridge.buffer(output.descriptor())?;
+            let key = (p.width, p.height, r.output.color);
+            let mut cached = self.session.lock().map_err(|_| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InternalError,
+                    "原生 P010 转换会话锁已失效",
+                )
+            })?;
+            if cached.as_ref().is_none_or(|(k, _)| *k != key) {
+                *cached = Some((
+                    key,
+                    PixelTransfer::new(p.width, p.height, r.output.color, r.output.color)?,
+                ));
+            }
+            let (_, session) = cached.as_ref().ok_or_else(invalid)?;
+            session.transfer_image(&src, &dst, r.output.color)?;
+            Ok(vec![
+                std::mem::take(output).publish(immediate_completion())?,
+            ])
         }
     }
 
@@ -349,6 +456,14 @@ mod sys_bridge {
             encoder,
         )?;
 
+        registry.add::<dyn ComputeProviding>(
+            super::NATIVE_P010_PACK,
+            device,
+            Arc::new(NativeP010Pack {
+                bridge: bridge.clone(),
+                session: Mutex::new(None),
+            }),
+        )?;
         let bridge_alloc = bridge;
         // SAFETY: bridge 持有纹理缓存与像素缓冲池，在 Metal 池存活期间保证分配安全。
         unsafe {

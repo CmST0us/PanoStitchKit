@@ -103,6 +103,7 @@ struct Options {
     unbatched_metal: bool,
     color_adjust: bool,
     global_rotation: bool,
+    vibration_compensation: bool,
     host_only: bool,
     no_cuda: bool,
     gpu_p010_input: bool,
@@ -169,6 +170,7 @@ impl Default for Options {
             unbatched_metal: false,
             color_adjust: true,
             global_rotation: true,
+            vibration_compensation: false,
             host_only: false,
             no_cuda: false,
             gpu_p010_input: false,
@@ -239,6 +241,7 @@ fn print_usage() {
         --no-gop-skip        关闭 GOP 级单目解码跳过（诊断对比用）\n  \
         --no-color-adjust    不做逐列颜色补偿（默认启用）\n  \
         --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n  \
+        --vibration-compensation 对刚性机位启用额外的重力漂移校正\n  \
         --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n  \
         --gpu-p010-input     Linux 普通/AI 实验路径：上传 P010 并在 GLES 转色（像素可能有差异）\n  \
         --no-cuda            不探测 NVIDIA CUDA/NVDEC/NVENC 后端\n  \
@@ -536,6 +539,7 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--no-gop-skip" => options.no_gop_skip = true,
             "--no-color-adjust" => options.color_adjust = false,
             "--no-global-rotation" => options.global_rotation = false,
+            "--vibration-compensation" => options.vibration_compensation = true,
             "--host-only" => options.host_only = true,
             "--gpu-p010-input" => options.gpu_p010_input = true,
             "--no-cuda" => options.no_cuda = true,
@@ -1016,7 +1020,7 @@ fn synthesize_lrf_self_metadata(width: u32, height: u32) -> VideoMetadata {
     }
 }
 
-fn export_machine_options(options: &Options, source: ColorSpec) -> MachineOptions {
+fn export_machine_options(options: &Options) -> MachineOptions {
     let apple_encoder_policy = AppleEncoderPolicy {
         prioritize_speed_over_quality: matches!(
             options.encoder_policy,
@@ -1028,8 +1032,7 @@ fn export_machine_options(options: &Options, source: ColorSpec) -> MachineOption
                 EncoderPolicy::Default | EncoderPolicy::Speed
             )
             && options.require_hardware_encoder
-            && !options.viewport
-            && source.transfer == pano_contracts::TransferFunction::Pq,
+            && !options.viewport,
         ..Default::default()
     };
     MachineOptions {
@@ -1068,8 +1071,7 @@ fn run(options: &mut Options) -> Result<()> {
     let metadata_source_path = companion.metadata_path.clone();
     let is_lrf_standalone = companion.is_lrf_standalone;
 
-    let stream = &demuxer.info().camera_streams[0];
-    let machine_options = export_machine_options(options, stream.color);
+    let machine_options = export_machine_options(options);
 
     // Metadata parsing is independent of driver probing. Keep EGL on the render thread.
     let (mut metadata, mut machine) = std::thread::scope(|scope| -> Result<_> {
@@ -1151,6 +1153,7 @@ fn run(options: &mut Options) -> Result<()> {
             options.output_height
         },
         stitch_mode,
+        vibration_compensation: options.vibration_compensation,
         // 计算后端是平台事实：Apple 上是 Metal，其余平台（RK3588 与桌面 NVIDIA）走
         // GLES。默认值 Metal 会让 seam-width / fisheye 的 GLES 限制在 Linux 上误拒。
         compute_backend: if cfg!(target_vendor = "apple") {
@@ -1210,7 +1213,16 @@ fn run(options: &mut Options) -> Result<()> {
     let assets = StudioAssets {
         resource_root: resource_root.clone(),
         rknn_model: options.rknn_model.clone(),
-        coreml_model_directory: options.coreml_model.clone(),
+        coreml_model_directory: if cfg!(target_os = "macos")
+            && options.ai_flow
+            && !options.host_only
+            && options.coreml_model.is_empty()
+        {
+            pano_recipe_studio::resources::resolve_studio_ordinary_model(&resource_root)
+                .unwrap_or_default()
+        } else {
+            options.coreml_model.clone()
+        },
         enable_ai_flow: options.ai_flow,
         fisheye_size: configuration.input_width as u32,
         gpu_compensation: !options.cpu_compensation && !options.host_only,
@@ -1246,6 +1258,12 @@ fn run(options: &mut Options) -> Result<()> {
     });
 
     let traditional_flow = !options.ai_flow && !options.high_precision && !options.smart_stitch;
+    let traditional_columns = cfg!(target_os = "macos")
+        && traditional_flow
+        && options.color_adjust
+        && !options.reframe
+        && !options.viewport
+        && !options.host_only;
     if options.smart_stitch {
         pano_assembly::phase3::register(
             &mut machine,
@@ -1369,6 +1387,14 @@ fn run(options: &mut Options) -> Result<()> {
             .iter()
             .any(|provider| provider.id == pano_assembly::p010_output::KERNEL);
     let mut decode_domain = domains::HOST;
+    let studio_rgb10_eyes = cfg!(target_os = "macos")
+        && !options.host_only
+        && !options.reframe
+        && !options.viewport
+        && options.decoder_output.is_none()
+        && [&master_stream, &slave_stream]
+            .iter()
+            .all(|s| s.bit_depth() == 10 && s.color == DisplayTarget::Rec709.color());
     #[cfg(target_os = "linux")]
     let resident_input = !assets.gpu_p010_input
         && machine
@@ -1383,6 +1409,7 @@ fn run(options: &mut Options) -> Result<()> {
             output_domain: target_domain,
             color: slave_stream.color,
             output_color: options.decoder_output,
+            packed_rgb10: studio_rgb10_eyes && target_domain == pano_provider_metal::METAL_DOMAIN,
         };
         for reg in machine.registry().candidates(capabilities::VIDEO_DECODING) {
             if let Ok(factory) = machine
@@ -1413,7 +1440,9 @@ fn run(options: &mut Options) -> Result<()> {
         decode_domain = pano_assembly::p010_output::CUDA_DOMAIN;
     }
     graph_options.decode_domain = decode_domain;
-    if decode_domain == pano_interop_dmabuf::DMABUF_DOMAIN {
+    if studio_rgb10_eyes && decode_domain == pano_provider_metal::METAL_DOMAIN {
+        graph_options.decode_output = Oq101DecodeOutput::NativeMetalRgb10;
+    } else if decode_domain == pano_interop_dmabuf::DMABUF_DOMAIN {
         graph_options.decode_output = Oq101DecodeOutput::NativeDmaBuf;
         report!("解码走零拷贝 DMA-BUF 直接输入 PanoRect");
     } else if options.reframe
@@ -1446,8 +1475,7 @@ fn run(options: &mut Options) -> Result<()> {
         });
     }
 
-    let stitch_width_ratio =
-        (configuration.seam_height as f32) / ((configuration.seam_width / 2) as f32);
+    let stitch_width_ratio = configuration.stitch_width_ratio();
     let reframe_schedule = if options.reframe {
         let track = if options.reframe_keyframes.is_empty() {
             ReframeTrack::constant(ReframeCamera {
@@ -1522,6 +1550,8 @@ fn run(options: &mut Options) -> Result<()> {
         pano_assembly::phase3::graph(&configuration, graph_options)?
     } else if options.high_precision {
         build_high_precision_chain_graph(&configuration, graph_options, options.fuse_metal_post)?
+    } else if traditional_columns {
+        pano_assembly::traditional::graph_with_column_compensation(&configuration, graph_options)?
     } else if traditional_flow {
         build_traditional_chain_graph(&configuration, graph_options)?
     } else {
@@ -1704,6 +1734,22 @@ fn run(options: &mut Options) -> Result<()> {
                 *probe = native;
             }
         }
+    }
+    if graph_options.decode_output == Oq101DecodeOutput::NativeMetalRgb10
+        && output_color == DisplayTarget::Rec709.color()
+        && let Some(stage) = graph
+            .stages
+            .iter_mut()
+            .find(|s| s.stage == OQ101_P010_ENCODE_STAGE)
+        && let Some(probe) = stage.compute_probe.as_mut()
+        && let Some(pool) = machine.gpu_ref().and_then(|gpu| gpu.metal_pool.as_ref())
+    {
+        // The Apple codec bridge imports these render targets as RGBA-half IOSurfaces.
+        // SAFETY: NativeMetalRgb10 is chosen only with the Apple Metal video bridge installed.
+        unsafe {
+            pool.set_native_rgba_video_size(stage.output.width, stage.output.height);
+        }
+        probe.kernel = pano_assembly::apple_video_bridge::NATIVE_P010_PACK.into();
     }
     #[cfg(target_os = "linux")]
     if decode_domain == pano_assembly::p010_output::CUDA_DOMAIN {
@@ -1896,6 +1942,7 @@ fn run(options: &mut Options) -> Result<()> {
             output_domain: decode_domain,
             color: stream.color,
             output_color: options.decoder_output,
+            packed_rgb10: graph_options.decode_output == Oq101DecodeOutput::NativeMetalRgb10,
         };
         session.open_decoder(eye_id, &dec_request)?;
     }
@@ -1953,8 +2000,21 @@ fn run(options: &mut Options) -> Result<()> {
     } else {
         None
     };
-    if options.color_adjust && !traditional_flow {
-        if let Some(tables) = &phase3_exchange {
+    let traditional_compensation = if traditional_columns {
+        Some(pano_assembly::traditional::compensation_binding(
+            &session,
+            reframe_schedule.clone(),
+            !options.cpu_compensation,
+            !options.cpu_compensation_statistics,
+        )?)
+    } else {
+        None
+    };
+    if options.color_adjust && (!traditional_flow || traditional_columns) {
+        if let Some(tables) = phase3_exchange
+            .as_ref()
+            .or_else(|| traditional_compensation.as_ref().map(|(_, tables)| tables))
+        {
             resources.compensation_exchange = Some(tables.clone());
             resources.compensation_uploader =
                 Some(Arc::new(machine.uploader_for(cylinder_device)?));
@@ -1981,7 +2041,7 @@ fn run(options: &mut Options) -> Result<()> {
     }
 
     let binding_options = Oq101BindingOptions {
-        color_adjust: options.color_adjust && !traditional_flow,
+        color_adjust: options.color_adjust && (!traditional_flow || traditional_columns),
         transcode: true,
         global_rotation: effective_global_rotation,
         encode_input: graph_options.encode_input,
@@ -2059,7 +2119,9 @@ fn run(options: &mut Options) -> Result<()> {
         )?;
     }
 
-    if traditional_flow {
+    if let Some((binding, _)) = traditional_compensation {
+        session.bind_stage(K_TRADITIONAL_FLOW_STAGE, Arc::new(binding))?;
+    } else if traditional_flow {
         for attachment in
             traditional_attachments_with_reframe(options.color_adjust, reframe_schedule.clone())
         {

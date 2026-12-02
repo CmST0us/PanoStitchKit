@@ -262,17 +262,26 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
                     .add_per_session(AI_TEXTURE_COMPOSE_KERNEL, gpu, factory)?;
             }
         }
+        #[cfg(target_vendor = "apple")]
+        let use_metal_preprocessing = assets.gpu_ordinary_images
+            && machine.gpu_ref().is_some_and(|gpu| gpu.metal.is_some());
         let acc_ai = host_access.clone();
         machine
             .registry()
             .add_per_session(K_STUDIO_HOST_AI, host_device, move || {
+                #[cfg(target_vendor = "apple")]
+                let images = use_metal_preprocessing
+                    .then(pano_recipe_traditional::metal_blend::make_metal_ai_preprocessing)
+                    .and_then(Result::ok);
+                #[cfg(not(target_vendor = "apple"))]
+                let images = None;
                 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                 let mut provider = pano_recipe_studio::ai_compute::StudioAiCompute::new(
                     acc_ai.clone(),
                     domains::HOST,
                     false,
                     ai_statistics.clone(),
-                    None,
+                    images,
                 );
                 #[cfg(target_os = "linux")]
                 if let Some(context) = &compose_context {

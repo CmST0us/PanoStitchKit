@@ -11,7 +11,7 @@ uniform int publish_flow;
 uniform float scale, zero;
 vec3 normalized(vec4 texel) {
     vec4 bytes=roundEven(texel*255.0);
-    return bytes.a<129.0 ? vec3(0) : fma(bytes.rgb,vec3(scale),vec3(zero))-1.0;
+    return bytes.a<128.0 ? vec3(0) : fma(bytes.rgb,vec3(scale),vec3(zero))-1.0;
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);

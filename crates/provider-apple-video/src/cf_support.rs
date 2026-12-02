@@ -261,7 +261,7 @@ pub(crate) fn semi_planar_pixel_buffer_attributes(
     )
 }
 
-fn pixel_buffer_attributes(
+pub(crate) fn pixel_buffer_attributes(
     width: u32,
     height: u32,
     pixel_format: sys::OSType,
@@ -322,7 +322,12 @@ pub fn create_semi_planar_pixel_buffer_pool(
     )
 }
 
-pub(crate) fn create_pixel_buffer_pool(
+/// Create a Metal-compatible IOSurface pixel buffer pool for the given Core Video format.
+/// The caller owns the returned reference.
+///
+/// # Errors
+/// Returns an error if Core Video rejects the requested pool.
+pub fn create_pixel_buffer_pool(
     width: u32,
     height: u32,
     format: sys::OSType,

@@ -338,6 +338,9 @@ impl PanoRectKernelParameters {
     /// 参数块的字节数（C++ 的 `sizeof`）。
     pub const BYTES: usize = 40;
 
+    /// Metal 原生中央带在公共参数块后追加一个归一化投影高度。
+    pub const BAND_BYTES: usize = Self::BYTES + size_of::<f32>();
+
     fn fields(&self) -> [u32; 10] {
         [
             self.output_width,

@@ -11,7 +11,9 @@ use pano_contracts::{
     ChannelOrder, ComputeProviding, ComputeRequest, ImageSurface, ResourceAccess, domains,
 };
 use pano_core::{Error, ErrorCode, Result, StageId, domain};
+use pano_kit::PanoramaSession;
 use pano_provider_metal::METAL_DOMAIN;
+use pano_recipe_studio::oq101_bindings::SharedCompensationTableExchange;
 use pano_recipe_studio::{
     direct_reframe::SharedOq101ReframeSchedule,
     flow_stitch::FlowSeamBlending,
@@ -61,6 +63,13 @@ impl SharedTraditionalCompute {
 }
 
 impl ComputeProviding for SharedTraditionalCompute {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.base.as_any()
+    }
+    fn requires_per_session_instance(&self) -> bool {
+        true
+    }
+
     fn supports(&self, request: &ComputeRequest) -> bool {
         request.output.channels == ChannelOrder::Bgra
             && request.output.width <= 16384
@@ -91,6 +100,7 @@ impl ComputeProviding for SharedTraditionalCompute {
 pub struct TraditionalFlowBinding {
     compensate: bool,
     reframe: Option<SharedOq101ReframeSchedule>,
+    tables: Option<SharedCompensationTableExchange>,
 }
 
 impl TraditionalFlowBinding {
@@ -100,6 +110,7 @@ impl TraditionalFlowBinding {
         Self {
             compensate,
             reframe: None,
+            tables: None,
         }
     }
 
@@ -109,6 +120,7 @@ impl TraditionalFlowBinding {
         Self {
             compensate,
             reframe,
+            tables: None,
         }
     }
 }
@@ -127,7 +139,7 @@ impl StageBinding for TraditionalFlowBinding {
         })
     }
 
-    fn bind(&self, _frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
+    fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
         let seams = produced.of(OQ101_PANO_RECT_STAGE);
         if seams.len() != 2 {
             return Err(Error::new(
@@ -137,6 +149,18 @@ impl StageBinding for TraditionalFlowBinding {
             ));
         }
 
+        if let Some(tables) = &self.tables {
+            tables
+                .lock()
+                .map_err(|_| {
+                    Error::new(
+                        domain::RUNTIME,
+                        ErrorCode::InternalError,
+                        "无法交接传统光流补偿表",
+                    )
+                })?
+                .expect(frames.id());
+        }
         let parameters = FlowSeamKernelParameters {
             compensate: u32::from(self.compensate),
             ..FlowSeamKernelParameters::default()
@@ -276,6 +300,18 @@ pub fn build_traditional_chain_graph(
     configuration: &Oq101Configuration,
     mut options: Oq101GraphOptions,
 ) -> Result<StageGraph> {
+    options.color_adjust = false;
+    graph_with_column_compensation(configuration, options)
+}
+
+/// 构建由本帧接缝向柱面交接补偿表的光流图，配合 `compensation_binding` 使用。
+///
+/// # Errors
+/// 配方或几何不支持时返回图构建错误。
+pub fn graph_with_column_compensation(
+    configuration: &Oq101Configuration,
+    mut options: Oq101GraphOptions,
+) -> Result<StageGraph> {
     if !configuration.traditional_flow || configuration.high_precision {
         return Err(Error::new(
             domain::CONTRACTS,
@@ -284,7 +320,6 @@ pub fn build_traditional_chain_graph(
         ));
     }
 
-    options.color_adjust = false;
     options.external_seam = true;
     let base = build_oq101_stage_graph(configuration, &options)?;
 
@@ -353,6 +388,55 @@ pub(crate) fn insert_seam_stage(
     base.stages[at].depends_on = vec![flow.stage];
     base.stages.insert(at, flow);
     Ok(base)
+}
+
+/// 根据实际选中的光流 provider 绑定本会话的逐帧补偿表。
+///
+/// # Errors
+/// 会话缺少光流阶段或对应的补偿接口时返回错误。
+pub fn compensation_binding(
+    session: &PanoramaSession,
+    reframe: Option<SharedOq101ReframeSchedule>,
+    gpu_correction: bool,
+    gpu_statistics: bool,
+) -> Result<(TraditionalFlowBinding, SharedCompensationTableExchange)> {
+    let missing = || {
+        Error::new(
+            domain::RUNTIME,
+            ErrorCode::NotReady,
+            "传统光流会话缺少柱面补偿表",
+        )
+    };
+    let stage = session
+        .plan()
+        .stages()
+        .iter()
+        .find(|s| s.stage == K_TRADITIONAL_FLOW_STAGE)
+        .ok_or_else(missing)?;
+    let provider = session
+        .providers()
+        .acquire_named::<dyn ComputeProviding>(&stage.provider)?;
+    let stitch = provider
+        .as_any()
+        .and_then(|p| p.downcast_ref::<TraditionalHostCompute>())
+        .ok_or_else(missing)?;
+    #[cfg(target_vendor = "apple")]
+    if stage.domain == METAL_DOMAIN
+        && gpu_correction
+        && let Ok(metal) =
+            pano_recipe_studio::metal_compensation::MetalCompensation::create(false, gpu_statistics)
+    {
+        stitch.set_compensation_acceleration(
+            metal.shared_statistics(),
+            Arc::new(move |a, b, gains| metal.correct_optical_flow(a, b, gains)),
+        );
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = (gpu_correction, gpu_statistics);
+    let tables = stitch.compensation_tables().clone();
+    let mut binding = TraditionalFlowBinding::with_reframe(true, reframe);
+    binding.tables = Some(tables.clone());
+    Ok((binding, tables))
 }
 
 /// 传统光流阶段挂接项。

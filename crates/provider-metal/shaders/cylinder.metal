@@ -44,11 +44,12 @@ struct CpstCylinderParams {
     float edge_ext_alpha_ratio;
 };
 
-fragment half4 panostitchkit_ordinary_cylinder_fragment(
+// Sample in float through the blend. The half-float render target performs the final rounding.
+fragment float4 panostitchkit_ordinary_cylinder_fragment(
     CylinderRasterData input [[stage_in]],
-    texture2d<half, access::sample> slave [[texture(0)]],
-    texture2d<half, access::sample> master [[texture(1)]],
-    texture2d<half, access::sample> seam [[texture(2)]],
+    texture2d<float, access::sample> slave [[texture(0)]],
+    texture2d<float, access::sample> master [[texture(1)]],
+    texture2d<float, access::sample> seam [[texture(2)]],
     constant CpstCylinderParams& params [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     const float lower = 0.5f - params.stitch_width * 0.5f;
@@ -56,14 +57,14 @@ fragment half4 panostitchkit_ordinary_cylinder_fragment(
     const float v = input.model_uv.y;
     if (v < lower) {
         const float2 uv = (input.slave_uv - 0.5f) / params.texture_scale + 0.5f;
-        return panostitchkit_valid_uv(uv) ? slave.sample(s, uv) : half4(0, 0, 0, 1);
+        return panostitchkit_valid_uv(uv) ? slave.sample(s, uv) : float4(0, 0, 0, 1);
     }
     if (v > upper) {
         const float2 uv = (input.master_uv - 0.5f) / params.texture_scale + 0.5f;
-        return panostitchkit_valid_uv(uv) ? master.sample(s, uv) : half4(0, 0, 0, 1);
+        return panostitchkit_valid_uv(uv) ? master.sample(s, uv) : float4(0, 0, 0, 1);
     }
     const float2 uv(input.model_uv.x, (v - 0.5f) / params.stitch_width + 0.5f);
-    return panostitchkit_valid_uv(uv) ? seam.sample(s, uv) : half4(0, 0, 0, 1);
+    return panostitchkit_valid_uv(uv) ? seam.sample(s, uv) : float4(0, 0, 0, 1);
 }
 
 inline float4 panostitchkit_apply_cpst(
@@ -149,9 +150,9 @@ inline float4 panostitchkit_apply_cpst(
 
 fragment float4 panostitchkit_cpst_cylinder_fragment(
     CylinderRasterData input [[stage_in]],
-    texture2d<half, access::sample> slave [[texture(0)]],
-    texture2d<half, access::sample> master [[texture(1)]],
-    texture2d<half, access::sample> seam [[texture(2)]],
+    texture2d<float, access::sample> slave [[texture(0)]],
+    texture2d<float, access::sample> master [[texture(1)]],
+    texture2d<float, access::sample> seam [[texture(2)]],
     texture2d<float, access::sample> factor00 [[texture(3)]],
     texture2d<float, access::sample> factor01 [[texture(4)]],
     texture2d<float, access::sample> alpha [[texture(5)]],

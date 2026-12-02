@@ -174,6 +174,10 @@ pub trait FlowSeamBlending {
     }
 }
 
+/// 根据本帧对齐后的重叠带，校正两眼并交接柱面补偿表。
+pub type FlowColorCorrection<'a> =
+    dyn FnMut(&ImageSpan<'_>, &ImageSpan<'_>) -> Result<[ImageBuffer; 2]> + 'a;
+
 /// 光流拼接选项。
 #[expect(
     clippy::struct_excessive_bools,
@@ -202,6 +206,8 @@ pub struct FlowStitchOptions<'a> {
     pub exposure_gains: Option<&'a ExposureGainField>,
     /// 是否在内部求解并应用曝光补偿。
     pub compensate: bool,
+    /// 同一次分析同时用于接缝内外的色彩补偿。
+    pub column_correction: Option<&'a mut FlowColorCorrection<'a>>,
     /// 曝光增益场求解选项。
     pub exposure: ExposurePipelineOptions<'a>,
     /// AI 颜色那条路由仍把自己当作"已补偿"并用 0.99 重扫边界，但它跳过普通的曝光补偿。只供上层
@@ -231,6 +237,7 @@ impl Default for FlowStitchOptions<'_> {
             update_dynamic_boundaries: true,
             exposure_gains: None,
             compensate: false,
+            column_correction: None,
             exposure: ExposurePipelineOptions::default(),
             compensated_coverage_without_exposure_gains: false,
             accelerated_blend: None,
@@ -394,6 +401,7 @@ pub fn stitch_flow_seams(
         && options.update_dynamic_boundaries
         && options.exposure_gains.is_none()
         && options.compensate
+        && options.column_correction.is_none()
         && let Some(blend) = options.accelerated_blend.as_deref_mut()
     {
         let composed = blend.warp_and_compose_with_exposure(
@@ -422,13 +430,25 @@ pub fn stitch_flow_seams(
         warped?
     };
 
+    let corrected_columns = if let Some(correct) = options.column_correction.as_deref_mut() {
+        [fusion_views.upper, fusion_views.lower] =
+            correct(&fusion_views.upper.span(), &fusion_views.lower.span())?;
+        true
+    } else {
+        false
+    };
     let computed_gains;
-    let mut active_gains = options.exposure_gains;
+    let mut active_gains = if corrected_columns {
+        None
+    } else {
+        options.exposure_gains
+    };
     if accelerate_blend
         && options.update_dynamic_boundaries
         && let Some(blend) = options.accelerated_blend.as_deref_mut()
     {
         let threshold = if active_gains.is_none()
+            && !corrected_columns
             && !options.compensate
             && !options.compensated_coverage_without_exposure_gains
         {
@@ -451,7 +471,7 @@ pub fn stitch_flow_seams(
         });
     }
 
-    if active_gains.is_none() && options.compensate {
+    if active_gains.is_none() && options.compensate && !corrected_columns {
         let _profile = ProfileScope::new("PISFlowAB exposure statistics");
         computed_gains = if options.exposure.statistics_computer.is_some() {
             compute_exposure_gain_field(
@@ -493,12 +513,14 @@ pub fn stitch_flow_seams(
     let boundaries = if options.update_dynamic_boundaries {
         let _profile = ProfileScope::new("PISFlowAB boundaries");
         // AI 颜色那条路由没跑普通补偿，却仍要按"已补偿"用 0.99 重扫。
-        let coverage_threshold =
-            if active_gains.is_none() && !options.compensated_coverage_without_exposure_gains {
-                0.5
-            } else {
-                0.99
-            };
+        let coverage_threshold = if active_gains.is_none()
+            && !corrected_columns
+            && !options.compensated_coverage_without_exposure_gains
+        {
+            0.5
+        } else {
+            0.99
+        };
         update_warped_mask_boundaries(
             &fusion_views.upper.span(),
             &fusion_views.lower.span(),

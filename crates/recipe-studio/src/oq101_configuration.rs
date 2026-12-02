@@ -113,6 +113,8 @@ pub struct Oq101Requirements {
     pub output_height: usize,
     /// 拼接模式。默认就是 DJI Studio UI 的"普通/光流拼接"。
     pub stitch_mode: Oq101StitchMode,
+    /// 对刚性机位额外估计振动造成的重力漂移。Studio 导出默认使用相机姿态。
+    pub vibration_compensation: bool,
     /// 计算后端。
     pub compute_backend: Oq101ComputeBackend,
     /// 推理后端。
@@ -190,10 +192,24 @@ pub struct Oq101Configuration {
     pub high_precision: bool,
     /// 是否传统光流链。
     pub traditional_flow: bool,
+    /// 对相机姿态应用额外的振动漂移校正。
+    pub vibration_compensation: bool,
     /// 计算后端。
     pub compute_backend: Oq101ComputeBackend,
     /// 推理后端。
     pub inference_backend: Oq101InferenceBackend,
+}
+
+impl Oq101Configuration {
+    /// 柱面与中央带投影使用的归一化高度。普通光流的纹理行数经过偶数舍入。
+    #[must_use]
+    pub fn stitch_width_ratio(&self) -> f32 {
+        if self.traditional_flow {
+            2.0 * SeamGeometryOptions::default().seam_overlap_ratio
+        } else {
+            self.seam_height as f32 / (self.seam_width / 2) as f32
+        }
+    }
 }
 
 /// 这条配方**声明出来**的几何限制。
@@ -593,6 +609,7 @@ pub fn resolve_oq101_configuration(
     configuration.seam_first_row = (configuration.seam_width / 2 - configuration.seam_height) / 2;
     configuration.high_precision = high_precision;
     configuration.traditional_flow = traditional_flow;
+    configuration.vibration_compensation = requested.vibration_compensation;
     if smart {
         configuration.flow_width = 960;
         configuration.flow_height = 96;

@@ -13,9 +13,15 @@
 use core::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use pano_contracts::{ChannelOrder, ImageDescriptor, ImageSurface, Rect, SampleType};
+use pano_contracts::{ChannelOrder, ImageSurface, SampleType};
+#[cfg(target_vendor = "apple")]
+use pano_contracts::{ImageDescriptor, Rect};
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::{ImageBuffer, ImageSpan, WarpedMaskBoundaries};
+use pano_provider_metal::objc_runtime::PIXEL_FORMAT_RGBA8_UNORM;
+use pano_provider_metal::resource_cache::{
+    STORAGE_MODE_PRIVATE, TEXTURE_USAGE_SHADER_READ, TEXTURE_USAGE_SHADER_WRITE, TextureDescriptor,
+};
 use pano_provider_metal::{
     AutoreleasePool, ComputeDispatch, METAL_DOMAIN, MappedBuffer, MetalCommandBatch, MetalContext,
     MetalObject, MetalResourceCache, MetalResourcePool, encode_compute,
@@ -33,9 +39,14 @@ use pano_recipe_studio::flow_stitch::{
     FlowSeamBlending, FlowSeamComposition, FlowSeamStitchResult, FlowStitchOptions,
     stitch_flow_seams,
 };
+#[cfg(target_vendor = "apple")]
 use pano_recipe_studio::optical_flow::{
     BidirectionalFlow, FlowWarpedPair, warp_flow_aligned_pair_with_flow,
 };
+
+#[cfg(target_vendor = "apple")]
+#[link(name = "MetalPerformanceShaders", kind = "framework")]
+unsafe extern "C" {}
 
 const SOURCE: &str = include_str!("../shaders/metal_blend.metal");
 
@@ -51,10 +62,6 @@ struct Params {
     threshold: f32,
     valid_difference: f32,
     masked_difference: f32,
-    grid_w: u32,
-    grid_h: u32,
-    scale_w: f32,
-    scale_h: f32,
 }
 
 #[repr(C)]
@@ -74,6 +81,119 @@ fn supported(image: &ImageSpan<'_>) -> bool {
             || image.descriptor.channels == ChannelOrder::Bgra)
         && image.descriptor.width <= 16384
         && image.descriptor.height <= 16384
+}
+
+#[cfg(target_vendor = "apple")]
+fn texture_upload_rows<T: Copy>(
+    data: &[T],
+    row_stride: usize,
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> (std::borrow::Cow<'_, [T]>, usize) {
+    use std::borrow::Cow;
+
+    let tight = width * channels;
+    // Metal requires bytesPerRow to be a whole number of pixels. Host spans
+    // also permit padding after a partial pixel and no padding on the last row.
+    if height == 1 {
+        return (Cow::Borrowed(data), tight * size_of::<T>());
+    }
+    if row_stride % channels == 0 {
+        return (Cow::Borrowed(data), row_stride * size_of::<T>());
+    }
+    let mut packed = Vec::with_capacity(tight * height);
+    for row in data.chunks(row_stride).take(height) {
+        packed.extend_from_slice(&row[..tight]);
+    }
+    (Cow::Owned(packed), tight * size_of::<T>())
+}
+
+#[cfg(target_vendor = "apple")]
+fn upload_eye_texture(
+    cache: &mut MetalResourceCache,
+    slot: &str,
+    eye: &ImageSpan<'_>,
+) -> Result<MetalObject> {
+    let w = eye.descriptor.width as usize;
+    let h = eye.descriptor.height as usize;
+    let (data, stride) = texture_upload_rows(eye.data, eye.row_stride, w, h, 4);
+    // SAFETY: supported spans have four 8-bit channels and the packed stride covers each row.
+    unsafe {
+        cache.upload_texture(
+            slot,
+            w,
+            h,
+            PIXEL_FORMAT_RGBA8_UNORM,
+            data.as_ptr().cast(),
+            stride,
+        )
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn render_eye_pair(
+    command: MetalObject,
+    pipeline: MetalObject,
+    inputs: &[MetalObject],
+    outputs: &[MetalObject; 2],
+    constants: &[f32],
+    thresholds: Option<MetalObject>,
+) -> Status {
+    use pano_objc::{msg_send, sel};
+    // SAFETY: the synchronous caller retains the pipeline and textures from the command's device.
+    unsafe {
+        let pass = pano_provider_metal::make_color_render_pass(outputs)?;
+        let encoder: pano_objc::RawId = msg_send(
+            command.cast(),
+            sel!("renderCommandEncoderWithDescriptor:"),
+            (pass,),
+        );
+        if encoder.is_null() {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::IoError,
+                "could not create eye-pair render encoder",
+            ));
+        }
+        msg_send::<(), _>(encoder, sel!("setRenderPipelineState:"), (pipeline,));
+        for (index, &texture) in inputs.iter().enumerate() {
+            msg_send::<(), _>(
+                encoder,
+                sel!("setFragmentTexture:atIndex:"),
+                (texture, index),
+            );
+        }
+        if !constants.is_empty() {
+            msg_send::<(), _>(
+                encoder,
+                sel!("setFragmentBytes:length:atIndex:"),
+                (
+                    constants.as_ptr().cast::<c_void>(),
+                    size_of_val(constants),
+                    0_usize,
+                ),
+            );
+        }
+        if let Some(buffer) = thresholds {
+            msg_send::<(), _>(
+                encoder,
+                sel!("setFragmentBuffer:offset:atIndex:"),
+                (buffer, 0_usize, 1_usize),
+            );
+        }
+        msg_send::<(), _>(
+            encoder,
+            sel!("drawPrimitives:vertexStart:vertexCount:"),
+            (
+                pano_provider_metal::render_pass::PRIMITIVE_TYPE_TRIANGLE,
+                0_usize,
+                6_usize,
+            ),
+        );
+        msg_send::<(), _>(encoder, sel!("endEncoding"), ());
+    }
+    Ok(())
 }
 
 fn run_command(
@@ -118,6 +238,16 @@ fn dispatch_compute_named(
 pub struct MetalBlend {
     context: MetalContext,
     cache: Option<MetalResourceCache>,
+    #[cfg(target_vendor = "apple")]
+    convolution: Option<pano_objc::Id>,
+    #[cfg(target_vendor = "apple")]
+    warp_pipeline: MetalObject,
+    #[cfg(target_vendor = "apple")]
+    ai_warp_pipeline: MetalObject,
+    #[cfg(target_vendor = "apple")]
+    low_resize_pipeline: MetalObject,
+    #[cfg(target_vendor = "apple")]
+    low_gaussian_pipeline: MetalObject,
 }
 
 // SAFETY: MetalBlend 内部在调用前由互斥锁保护，无跨线程数据竞争。
@@ -143,16 +273,63 @@ impl MetalBlend {
         }
 
         for name in [
+            "pisPackBlendEyes",
             "pisBlend",
             "pisCompensate",
             "pisBounds",
             "pisHistogram",
             "pisColorStatistics",
-            "pisWarp",
-            "pisLowResize",
-            "pisLowGaussian",
         ] {
             self.context.compute_pipeline(name)?;
+        }
+
+        #[cfg(target_vendor = "apple")]
+        {
+            // The render passes use interpolated fragment UVs and normalized texture filtering.
+            self.context.add_library_from_source(
+                "warp",
+                include_str!("../shaders/metal_warp.metal"),
+                true,
+            )?;
+            let eye_pipeline = |fragment: &str| {
+                self.context
+                    .render_pipeline(&pano_provider_metal::RenderPipelineRequest {
+                        cache_name: fragment.to_owned(),
+                        vertex_function: "pisWarpVertex".into(),
+                        fragment_function: fragment.to_owned(),
+                        color_formats: vec![PIXEL_FORMAT_RGBA8_UNORM; 2],
+                        library_name: "warp".into(),
+                    })
+            };
+            self.warp_pipeline = eye_pipeline("pisWarp")?;
+            self.ai_warp_pipeline = eye_pipeline("pisAiWarp")?;
+            self.low_resize_pipeline = eye_pipeline("pisLowResize")?;
+            self.low_gaussian_pipeline = eye_pipeline("pisLowGaussian")?;
+            use pano_objc::{Class, sel};
+            let unavailable = || {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::Unsupported,
+                    "MPSImageConvolution unavailable",
+                )
+            };
+            let class = Class::get(c"MPSImageConvolution").ok_or_else(unavailable)?;
+            // SAFETY: the device belongs to this context and the 5×5 weights have static storage.
+            let kernel = unsafe {
+                class.alloc_init(
+                    sel!("initWithDevice:kernelWidth:kernelHeight:weights:"),
+                    (
+                        self.context.device(),
+                        5_usize,
+                        5_usize,
+                        pano_recipe_studio::multiband::DJI_GAUSSIAN_5X5.as_ptr(),
+                    ),
+                )
+            }
+            .ok_or_else(unavailable)?;
+            // SAFETY: 1 is MPSImageEdgeModeClamp.
+            unsafe { kernel.send::<(), _>(sel!("setEdgeMode:"), (1_usize,)) };
+            self.convolution = Some(kernel);
         }
 
         self.cache = Some(cache);
@@ -278,10 +455,6 @@ impl MetalBlend {
             threshold,
             valid_difference: 0.22,
             masked_difference: 0.18,
-            grid_w: 0,
-            grid_h: 0,
-            scale_w: 1.0,
-            scale_h: 1.0,
         };
 
         let mut gain_buf_opt = None;
@@ -330,6 +503,22 @@ impl MetalBlend {
             alpha_buf_opt = Some(alpha_buf);
         }
 
+        let desc = TextureDescriptor {
+            width: w as usize,
+            height: h as usize,
+            pixel_format: PIXEL_FORMAT_RGBA8_UNORM,
+            usage: TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_WRITE,
+            storage_mode: STORAGE_MODE_PRIVATE,
+        };
+        let eyes = [
+            cache.texture("blend-upper", &desc)?,
+            cache.texture("blend-lower", &desc)?,
+        ];
+        let low = [
+            cache.texture("lowpass-upper", &desc)?,
+            cache.texture("lowpass-lower", &desc)?,
+        ];
+
         let context = &self.context;
         run_command(context, "PISFlowAB multiband", |cmd| {
             if let (Some(gb), Some(ab)) = (gain_buf_opt, alpha_buf_opt) {
@@ -361,7 +550,46 @@ impl MetalBlend {
                 result_buf.buffer,
                 norm_buf.buffer,
             ];
-            dispatch_compute_named(context, cmd, "pisBlend", &p, &blend_buffers, None)?;
+            let pack = ComputeDispatch {
+                pipeline: context.compute_pipeline("pisPackBlendEyes")?,
+                textures: &eyes,
+                constants: core::ptr::from_ref(&p).cast(),
+                constants_size: size_of::<Params>(),
+                buffers: &[buf_a.buffer, buf_b.buffer],
+                width: w as usize,
+                height: h as usize,
+            };
+            // SAFETY: cache owns both buffers and the matching writable RGBA8 textures.
+            unsafe { encode_compute(cmd, &pack)? };
+            #[cfg(target_vendor = "apple")]
+            {
+                let kernel = self.convolution.as_ref().ok_or_else(|| {
+                    Error::new(
+                        domain::PLATFORM,
+                        ErrorCode::NotReady,
+                        "missing MPS convolution",
+                    )
+                })?;
+                for (input, output) in eyes.into_iter().zip(low) {
+                    // SAFETY: the two textures have matching geometry and belong to the command buffer's device.
+                    unsafe {
+                        kernel.send::<(), _>(
+                            pano_objc::sel!(
+                                "encodeToCommandBuffer:sourceTexture:destinationTexture:"
+                            ),
+                            (cmd, input, output),
+                        )
+                    };
+                }
+            }
+            let blend = ComputeDispatch {
+                pipeline: context.compute_pipeline("pisBlend")?,
+                textures: &low,
+                buffers: &blend_buffers,
+                ..pack
+            };
+            // SAFETY: the two filtered textures are produced earlier in this command buffer.
+            unsafe { encode_compute(cmd, &blend)? };
             Ok(())
         })?;
 
@@ -393,6 +621,7 @@ impl FlowSeamBlending for MetalBlend {
         Some(self)
     }
 
+    #[cfg(target_vendor = "apple")]
     fn warp(
         &mut self,
         upper: &ImageSpan<'_>,
@@ -400,130 +629,19 @@ impl FlowSeamBlending for MetalBlend {
         flow: &BidirectionalFlow,
     ) -> Result<FlowWarpedPair> {
         let grid = flow.alignment_grid.span();
-        if !supported(upper)
-            || !supported(lower)
-            || grid.validate().is_err()
-            || upper.descriptor.width != lower.descriptor.width
-            || upper.descriptor.height != lower.descriptor.height
-            || upper.descriptor.channels != lower.descriptor.channels
-            || grid.width != flow.computation_width
-            || grid.height != flow.computation_height
-            || grid.width > 16384
-            || grid.height > 16384
-            || !flow.flow_scale_w.is_finite()
-            || !flow.flow_scale_h.is_finite()
-            || flow.flow_scale_w <= 0.0
-            || flow.flow_scale_h <= 0.0
+        if grid.width == flow.computation_width
+            && grid.height == flow.computation_height
+            && let Some(pair) = self.render_warp(
+                upper,
+                lower,
+                grid,
+                [flow.flow_scale_w, flow.flow_scale_h],
+                None,
+            )?
         {
-            return warp_flow_aligned_pair_with_flow(upper, lower, flow);
+            return Ok(pair);
         }
-
-        let safe_mag = f32::MAX / 16.0 / (1.0_f32).max(flow.flow_scale_w.max(flow.flow_scale_h));
-        let row_elems = grid.width * 2;
-        for y in 0..grid.height {
-            let row = &grid.row(y)[..row_elems];
-            for &val in row {
-                if !val.is_finite() || val.abs() > safe_mag {
-                    return warp_flow_aligned_pair_with_flow(upper, lower, flow);
-                }
-            }
-        }
-
-        let _pool = AutoreleasePool::new();
-        let w = upper.descriptor.width;
-        let h = upper.descriptor.height;
-        let bytes = w as usize * h as usize * 4;
-
-        let a = self.upload("upper", upper)?;
-        let b = self.upload("lower", lower)?;
-
-        let cache = self.cache.as_mut().ok_or_else(|| {
-            Error::new(
-                domain::PLATFORM,
-                ErrorCode::NotReady,
-                "Metal cache uninitialized",
-            )
-        })?;
-
-        let gb = cache.buffer("warp-grid", grid.width * grid.height * 2 * 4)?;
-        let axes = cache.buffer("warp-axes", (w as usize + h as usize) * 4)?;
-        let oa = cache.buffer("warp-upper", bytes)?;
-        let ob = cache.buffer("warp-lower", bytes)?;
-
-        // SAFETY: gb 缓冲足够大，按照行拷贝网格点。
-        let gb_slice = unsafe {
-            core::slice::from_raw_parts_mut(gb.contents.cast::<f32>(), grid.width * grid.height * 2)
-        };
-        for y in 0..grid.height {
-            let row = &grid.row(y)[..row_elems];
-            let start = y * row_elems;
-            gb_slice[start..start + row_elems].copy_from_slice(row);
-        }
-
-        // SAFETY: axes 缓冲容量为 (w + h) * 4 字节。
-        let axes_slice = unsafe {
-            core::slice::from_raw_parts_mut(axes.contents.cast::<f32>(), w as usize + h as usize)
-        };
-        for (x, axis) in axes_slice[..w as usize].iter_mut().enumerate() {
-            *axis = (x as f32 + 0.5) / w as f32;
-        }
-        for (y, axis) in axes_slice[w as usize..].iter_mut().enumerate() {
-            *axis = (y as f32 + 0.5) / h as f32;
-        }
-
-        let p = Params {
-            w,
-            h,
-            step: 2,
-            grid_w: grid.width as u32,
-            grid_h: grid.height as u32,
-            scale_w: flow.flow_scale_w,
-            scale_h: flow.flow_scale_h,
-            ..Params::default()
-        };
-
-        let context = &self.context;
-        run_command(context, "PISFlowAB warp", |cmd| {
-            let buffers = [
-                a.buffer,
-                b.buffer,
-                gb.buffer,
-                axes.buffer,
-                oa.buffer,
-                ob.buffer,
-            ];
-            dispatch_compute_named(context, cmd, "pisWarp", &p, &buffers, None)
-        })?;
-
-        let descriptor = ImageDescriptor {
-            width: w,
-            height: h,
-            sample: SampleType::Unorm8,
-            channels: upper.descriptor.channels,
-            bits_per_sample: 8,
-            has_alpha: true,
-            valid_region: Rect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            },
-            color: upper.descriptor.color,
-        };
-
-        let mut out_upper = ImageBuffer::allocate(descriptor)?;
-        let mut out_lower = ImageBuffer::allocate(descriptor)?;
-        // SAFETY: oa 与 ob 包含完整的 warp 后图像字节。
-        let oa_slice = unsafe { core::slice::from_raw_parts(oa.contents.cast::<u8>(), bytes) };
-        out_upper.pixels.copy_from_slice(oa_slice);
-        // SAFETY: 同上。
-        let ob_slice = unsafe { core::slice::from_raw_parts(ob.contents.cast::<u8>(), bytes) };
-        out_lower.pixels.copy_from_slice(ob_slice);
-
-        Ok(FlowWarpedPair {
-            upper: out_upper,
-            lower: out_lower,
-        })
+        warp_flow_aligned_pair_with_flow(upper, lower, flow)
     }
 
     fn exposure_statistics_computer(&mut self) -> Option<&mut dyn ExposureStatisticsComputing> {
@@ -553,7 +671,200 @@ impl FlowSeamBlending for MetalBlend {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+impl MetalBlend {
+    fn ai_warp_thresholds(
+        &mut self,
+        upper: &ImageSpan<'_>,
+        lower: &ImageSpan<'_>,
+    ) -> Result<Vec<f32>> {
+        if !supported(upper)
+            || !supported(lower)
+            || upper.descriptor.width != lower.descriptor.width
+            || upper.descriptor.height != lower.descriptor.height
+            || upper.descriptor.channels != lower.descriptor.channels
+        {
+            return pano_recipe_studio::ai_flow::calculate_ai_flow_thresholds(upper, lower);
+        }
+        let _pool = AutoreleasePool::new();
+        let width = upper.descriptor.width as usize;
+        let cache = self.cache.as_mut().ok_or_else(|| {
+            Error::new(
+                domain::PLATFORM,
+                ErrorCode::NotReady,
+                "Metal cache uninitialized",
+            )
+        })?;
+        let textures = [
+            upload_eye_texture(cache, "warp-source-upper", upper)?,
+            upload_eye_texture(cache, "warp-source-lower", lower)?,
+        ];
+        let limits = cache.buffer("ai-warp-thresholds", width * size_of::<f32>())?;
+        let pipeline = self
+            .context
+            .compute_pipeline_in_library("warp", "pisAiWarpThresholds")?;
+        run_command(&self.context, "PISFlowAi warp thresholds", |cmd| {
+            let dispatch = ComputeDispatch {
+                pipeline,
+                textures: &textures,
+                buffers: &[limits.buffer],
+                width,
+                height: 1,
+                ..Default::default()
+            };
+            // SAFETY: both input textures and the width-element output buffer belong to the command's device.
+            unsafe { encode_compute(cmd, &dispatch) }
+        })?;
+        // SAFETY: the completed dispatch initialized every output float in this shared buffer.
+        Ok(unsafe { std::slice::from_raw_parts(limits.contents.cast::<f32>(), width) }.to_vec())
+    }
+
+    fn render_warp(
+        &mut self,
+        upper: &ImageSpan<'_>,
+        lower: &ImageSpan<'_>,
+        grid: pano_provider_host::FlowSpan<'_>,
+        scale: [f32; 2],
+        thresholds: Option<&[f32]>,
+    ) -> Result<Option<FlowWarpedPair>> {
+        if !supported(upper)
+            || !supported(lower)
+            || grid.validate().is_err()
+            || upper.descriptor.width != lower.descriptor.width
+            || upper.descriptor.height != lower.descriptor.height
+            || upper.descriptor.channels != lower.descriptor.channels
+            || grid.width > 16384
+            || grid.height > 16384
+            || !scale[0].is_finite()
+            || !scale[1].is_finite()
+            || scale[0] <= 0.0
+            || scale[1] <= 0.0
+        {
+            return Ok(None);
+        }
+
+        let safe_mag = f32::MAX / 16.0 / (1.0_f32).max(scale[0].max(scale[1]));
+        let row_elems = grid.width * 2;
+        for y in 0..grid.height {
+            let row = &grid.row(y)[..row_elems];
+            for &val in row {
+                if !val.is_finite() || val.abs() > safe_mag {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let _pool = AutoreleasePool::new();
+        let w = upper.descriptor.width;
+        let h = upper.descriptor.height;
+        let cache = self.cache.as_mut().ok_or_else(|| {
+            Error::new(
+                domain::PLATFORM,
+                ErrorCode::NotReady,
+                "Metal cache uninitialized",
+            )
+        })?;
+        let texture_desc = TextureDescriptor {
+            width: w as usize,
+            height: h as usize,
+            pixel_format: PIXEL_FORMAT_RGBA8_UNORM,
+            usage: pano_provider_metal::resource_cache::TEXTURE_USAGE_RENDER_TARGET,
+            ..TextureDescriptor::default()
+        };
+        // Preserve the input byte order: both textures are sampled and stored
+        // component-wise, so the same pipeline serves RGBA and BGRA spans.
+        // SAFETY: the validated spans include every pixel and may have padded rows.
+        let textures = unsafe {
+            let grid_texture = {
+                let (data, stride) =
+                    texture_upload_rows(grid.values, grid.row_stride, grid.width, grid.height, 2);
+                cache.upload_texture(
+                    "warp-grid",
+                    grid.width,
+                    grid.height,
+                    pano_provider_metal::objc_runtime::PIXEL_FORMAT_RG32_FLOAT,
+                    data.as_ptr().cast(),
+                    stride,
+                )?
+            };
+            [
+                grid_texture,
+                upload_eye_texture(cache, "warp-source-upper", upper)?,
+                upload_eye_texture(cache, "warp-source-lower", lower)?,
+            ]
+        };
+        let outputs = [
+            cache.texture("warp-upper", &texture_desc)?,
+            cache.texture("warp-lower", &texture_desc)?,
+        ];
+        let (pipeline, limits) = if let Some(thresholds) = thresholds {
+            let buffer = cache.buffer("ai-warp-thresholds", size_of_val(thresholds))?;
+            // SAFETY: the shared buffer holds all thresholds and is idle between synchronous calls.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    thresholds.as_ptr(),
+                    buffer.contents.cast::<f32>(),
+                    thresholds.len(),
+                );
+            }
+            (self.ai_warp_pipeline, Some(buffer.buffer))
+        } else {
+            (self.warp_pipeline, None)
+        };
+        run_command(&self.context, "PISFlow warp", |cmd| {
+            render_eye_pair(cmd, pipeline, &textures, &outputs, &scale, limits)
+        })?;
+
+        let descriptor = ImageDescriptor {
+            width: w,
+            height: h,
+            sample: SampleType::Unorm8,
+            channels: upper.descriptor.channels,
+            bits_per_sample: 8,
+            has_alpha: true,
+            valid_region: Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            color: upper.descriptor.color,
+        };
+
+        let mut out_upper = ImageBuffer::allocate(descriptor)?;
+        let mut out_lower = ImageBuffer::allocate(descriptor)?;
+        for (texture, image) in outputs.into_iter().zip([&mut out_upper, &mut out_lower]) {
+            // SAFETY: the completed render pass wrote shared four-channel 8-bit textures.
+            unsafe {
+                pano_provider_metal::transfer::read_back_rgba8(
+                    texture,
+                    w as usize,
+                    h as usize,
+                    &mut image.pixels,
+                    image.row_stride,
+                )?;
+            }
+        }
+        Ok(Some(FlowWarpedPair {
+            upper: out_upper,
+            lower: out_lower,
+        }))
+    }
+}
+
 impl AbLowImagePreparing for MetalBlend {
+    #[cfg(not(target_vendor = "apple"))]
+    fn prepare_low(
+        &mut self,
+        upper: ImageSpan<'_>,
+        lower: ImageSpan<'_>,
+        width: usize,
+        height: usize,
+    ) -> Result<AbLowImagePair> {
+        prepare_ab_low_images(upper, lower, width, height)
+    }
+
+    #[cfg(target_vendor = "apple")]
     fn prepare_low(
         &mut self,
         upper: ImageSpan<'_>,
@@ -574,10 +885,39 @@ impl AbLowImagePreparing for MetalBlend {
             return prepare_ab_low_images(upper, lower, width, height);
         }
 
-        let _pool = AutoreleasePool::new();
-        let a = self.upload("low-source-upper", &upper)?;
-        let b = self.upload("low-source-lower", &lower)?;
+        let mut levels = Vec::new();
+        let (mut w, mut h) = (
+            upper.descriptor.width as usize,
+            upper.descriptor.height as usize,
+        );
+        if h / 2 >= height * 4 {
+            loop {
+                w /= 2;
+                h /= 2;
+                if w == 0 {
+                    return prepare_ab_low_images(upper, lower, width, height);
+                }
+                levels.push((w, h));
+                if h <= height * 4 {
+                    break;
+                }
+            }
+        }
+        self.render_low_levels(upper, lower, &levels, (width, height), "ab-low")
+    }
+}
 
+#[cfg(target_vendor = "apple")]
+impl MetalBlend {
+    fn render_low_levels(
+        &mut self,
+        upper: ImageSpan<'_>,
+        lower: ImageSpan<'_>,
+        levels: &[(usize, usize)],
+        final_size: (usize, usize),
+        slot: &'static str,
+    ) -> Result<AbLowImagePair> {
+        let _pool = AutoreleasePool::new();
         let cache = self.cache.as_mut().ok_or_else(|| {
             Error::new(
                 domain::PLATFORM,
@@ -585,105 +925,35 @@ impl AbLowImagePreparing for MetalBlend {
                 "Metal cache uninitialized",
             )
         })?;
-
-        let table = cache.buffer("low-normalization", 4081 * 4)?;
-        // SAFETY: table 容纳 4081 个 f32。
-        let table_slice =
-            unsafe { core::slice::from_raw_parts_mut(table.contents.cast::<f32>(), 4081) };
-        for (i, v) in table_slice.iter_mut().enumerate() {
-            *v = i as f32 / 4080.0;
-        }
-
-        let mut levels = Vec::new();
-        let mut sw = upper.descriptor.width as usize;
-        let mut sh = upper.descriptor.height as usize;
-        if sh / 2 >= height * 4 {
-            let mut w = sw;
-            let mut h = sh;
-            loop {
-                w /= 2;
-                h /= 2;
-                levels.push((w, h));
-                if h <= height * 4 {
-                    break;
-                }
-            }
-        }
-        levels.push((width, height));
-
-        let mut first = a;
-        let mut second = b;
-
-        let context = &self.context;
-        run_command(context, "PISFlowAB low images", |cmd| {
-            for (level, &(w, h)) in levels.iter().enumerate() {
-                let gaussian = level + 1 == levels.len();
-                let suffix = level.to_string();
-                let oa = cache.buffer(&format!("low-upper-{suffix}"), w * h * 4)?;
-                let ob = cache.buffer(&format!("low-lower-{suffix}"), w * h * 4)?;
-                let mult = if gaussian { 6 } else { 1 };
-                let axes = cache.buffer(&format!("low-axes-{suffix}"), (w + h) * mult * 4)?;
-
-                // SAFETY: axes 容纳 (w + h) * mult 个 f32。
-                let values = unsafe {
-                    core::slice::from_raw_parts_mut(axes.contents.cast::<f32>(), (w + h) * mult)
+        let mut eyes = [
+            upload_eye_texture(cache, &format!("{slot}-source-upper"), &upper)?,
+            upload_eye_texture(cache, &format!("{slot}-source-lower"), &lower)?,
+        ];
+        run_command(&self.context, slot, |cmd| {
+            for (level, (w, h)) in levels.iter().copied().chain([final_size]).enumerate() {
+                let desc = TextureDescriptor {
+                    width: w,
+                    height: h,
+                    pixel_format: PIXEL_FORMAT_RGBA8_UNORM,
+                    usage: TEXTURE_USAGE_SHADER_READ
+                        | pano_provider_metal::resource_cache::TEXTURE_USAGE_RENDER_TARGET,
+                    ..TextureDescriptor::default()
                 };
-                for i in 0..w {
-                    let texture = (i as f32 + 0.5) / w as f32;
-                    if gaussian {
-                        for k in -2_isize..=2 {
-                            let offset = (k + 2) as usize;
-                            values[i * 6 + offset] =
-                                (k as f32 / sw as f32 + texture) * sw as f32 - 0.5;
-                        }
-                        values[i * 6 + 5] = texture * sw as f32 - 0.5;
-                    } else {
-                        values[i] = texture * sw as f32 - 0.5;
-                    }
-                }
-                let y_base = &mut values[w * mult..];
-                for i in 0..h {
-                    let texture = (i as f32 + 0.5) / h as f32;
-                    if gaussian {
-                        for k in -2_isize..=2 {
-                            let offset = (k + 2) as usize;
-                            y_base[i * 6 + offset] =
-                                (k as f32 / sh as f32 + texture) * sh as f32 - 0.5;
-                        }
-                        y_base[i * 6 + 5] = texture * sh as f32 - 0.5;
-                    } else {
-                        y_base[i] = texture * sh as f32 - 0.5;
-                    }
-                }
-
-                let p = Params {
-                    w: w as u32,
-                    h: h as u32,
-                    step: 2,
-                    grid_w: sw as u32,
-                    grid_h: sh as u32,
-                    ..Params::default()
-                };
-
-                let first_buffers = [first.buffer, oa.buffer, axes.buffer, table.buffer];
-                let second_buffers = [second.buffer, ob.buffer, axes.buffer, table.buffer];
-                let kernel = if gaussian {
-                    "pisLowGaussian"
+                let outputs = [
+                    cache.texture(&format!("{slot}-upper-{level}"), &desc)?,
+                    cache.texture(&format!("{slot}-lower-{level}"), &desc)?,
+                ];
+                let pipeline = if level == levels.len() {
+                    self.low_gaussian_pipeline
                 } else {
-                    "pisLowResize"
+                    self.low_resize_pipeline
                 };
-
-                dispatch_compute_named(context, cmd, kernel, &p, &first_buffers, None)?;
-                dispatch_compute_named(context, cmd, kernel, &p, &second_buffers, None)?;
-
-                first = oa;
-                second = ob;
-                sw = w;
-                sh = h;
+                render_eye_pair(cmd, pipeline, &eyes, &outputs, &[], None)?;
+                eyes = outputs;
             }
             Ok(())
         })?;
-
+        let (width, height) = final_size;
         let descriptor = ImageDescriptor {
             width: width as u32,
             height: height as u32,
@@ -702,16 +972,18 @@ impl AbLowImagePreparing for MetalBlend {
 
         let mut out_a = ImageBuffer::allocate(descriptor)?;
         let mut out_b = ImageBuffer::allocate(descriptor)?;
-        let total_low = width * height * 4;
-        // SAFETY: first 包含 total_low 字节。
-        let first_slice =
-            unsafe { core::slice::from_raw_parts(first.contents.cast::<u8>(), total_low) };
-        out_a.pixels.copy_from_slice(first_slice);
-        // SAFETY: second 包含 total_low 字节。
-        let second_slice =
-            unsafe { core::slice::from_raw_parts(second.contents.cast::<u8>(), total_low) };
-        out_b.pixels.copy_from_slice(second_slice);
-
+        for (texture, image) in eyes.into_iter().zip([&mut out_a, &mut out_b]) {
+            // SAFETY: the completed render pass wrote a shared RGBA8 texture with this extent.
+            unsafe {
+                pano_provider_metal::transfer::read_back_rgba8(
+                    texture,
+                    width,
+                    height,
+                    &mut image.pixels,
+                    image.row_stride,
+                )?;
+            }
+        }
         Ok((out_a, out_b))
     }
 }
@@ -934,13 +1206,186 @@ impl ExposureStatisticsComputing for MetalBlend {
 ///
 /// 当 Metal 上下文初始化失败时返回错误。
 pub fn make_metal_flow_seam_blending() -> Result<Arc<Mutex<dyn FlowSeamBlending + Send>>> {
+    Ok(Arc::new(Mutex::new(make_metal_blend()?)))
+}
+
+fn make_metal_blend() -> Result<MetalBlend> {
     let mut helper = MetalBlend {
         context: MetalContext::new(),
         cache: None,
+        #[cfg(target_vendor = "apple")]
+        convolution: None,
+        #[cfg(target_vendor = "apple")]
+        warp_pipeline: core::ptr::null_mut(),
+        #[cfg(target_vendor = "apple")]
+        ai_warp_pipeline: core::ptr::null_mut(),
+        #[cfg(target_vendor = "apple")]
+        low_resize_pipeline: core::ptr::null_mut(),
+        #[cfg(target_vendor = "apple")]
+        low_gaussian_pipeline: core::ptr::null_mut(),
     };
     helper.initialize()?;
-    Ok(Arc::new(Mutex::new(helper)))
+    Ok(helper)
 }
+
+#[cfg(target_vendor = "apple")]
+mod ai_low {
+    use super::{MetalBlend, make_metal_blend, supported};
+    use pano_contracts::ChannelOrder;
+    use pano_core::{Error, ErrorCode, Result, domain};
+    use pano_provider_host::{ImageBuffer, ImageSpan};
+    use pano_recipe_studio::ai_flow::{
+        AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH, AiFlowResult, AiPreparedModelInputs,
+        prepare_ai_flow_model_inputs, resample_ai_flow_motion, warp_ai_result_aligned_pair,
+    };
+    use pano_recipe_studio::ai_images::AiImageProcessing;
+    use pano_recipe_studio::optical_flow::FlowWarpedPair;
+    use std::sync::{Arc, Mutex};
+
+    struct MetalAiPreprocessing(Mutex<MetalBlend>);
+
+    impl MetalAiPreprocessing {
+        fn lock(&self) -> Result<std::sync::MutexGuard<'_, MetalBlend>> {
+            self.0.lock().map_err(|_| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::NotReady,
+                    "AI image renderer lock poisoned",
+                )
+            })
+        }
+    }
+
+    // Host model and motion stages publish RGBA. The shared sampler preserves channel order.
+    fn into_rgba(mut image: ImageBuffer) -> ImageBuffer {
+        if image.descriptor.channels == ChannelOrder::Bgra {
+            for pixel in image.pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            image.descriptor.channels = ChannelOrder::Rgba;
+        }
+        image
+    }
+
+    impl AiImageProcessing for MetalAiPreprocessing {
+        fn prepare(
+            &self,
+            first: ImageSpan<'_>,
+            second: ImageSpan<'_>,
+            filter_edges: bool,
+        ) -> Result<AiPreparedModelInputs> {
+            if filter_edges
+                || !supported(&first)
+                || !supported(&second)
+                || first.descriptor.width != second.descriptor.width
+                || first.descriptor.height != second.descriptor.height
+                || first.descriptor.channels != second.descriptor.channels
+            {
+                return prepare_ai_flow_model_inputs(&first, &second, filter_edges);
+            }
+            let (mut w, mut h) = (
+                first.descriptor.width as usize,
+                first.descriptor.height as usize,
+            );
+            let mut levels = Vec::new();
+            // PISFlowAi starts above four model heights and stops strictly below four.
+            if h > 4 * AI_FLOW_INPUT_HEIGHT {
+                loop {
+                    w /= 2;
+                    h /= 2;
+                    if w == 0 {
+                        return prepare_ai_flow_model_inputs(&first, &second, false);
+                    }
+                    levels.push((w, h));
+                    if h < 4 * AI_FLOW_INPUT_HEIGHT {
+                        break;
+                    }
+                }
+            }
+            let (upper, lower) = self.lock()?.render_low_levels(
+                first,
+                second,
+                &levels,
+                (AI_FLOW_INPUT_WIDTH, AI_FLOW_INPUT_HEIGHT),
+                "ai-model",
+            )?;
+            Ok(AiPreparedModelInputs {
+                first_model: into_rgba(upper),
+                second_model: into_rgba(lower),
+            })
+        }
+
+        fn motion(
+            &self,
+            source: ImageSpan<'_>,
+            width: usize,
+            height: usize,
+        ) -> Result<ImageBuffer> {
+            if !supported(&source)
+                || !(1..=16384).contains(&width)
+                || !(1..=16384).contains(&height)
+            {
+                return resample_ai_flow_motion(&source, width, height);
+            }
+            let (motion, _) = self.lock()?.render_low_levels(
+                source,
+                source,
+                &[],
+                (width, height),
+                "ai-motion",
+            )?;
+            Ok(into_rgba(motion))
+        }
+
+        fn warp_thresholds(
+            &self,
+            first: &ImageSpan<'_>,
+            second: &ImageSpan<'_>,
+        ) -> Result<Vec<f32>> {
+            self.lock()?.ai_warp_thresholds(first, second)
+        }
+
+        fn warp(
+            &self,
+            first: ImageSpan<'_>,
+            second: ImageSpan<'_>,
+            flow: &AiFlowResult,
+        ) -> Result<FlowWarpedPair> {
+            let grid = flow.alignment_grid.span();
+            let width = first.descriptor.width as usize;
+            if !flow.filtered_vertical_alpha_edges
+                && grid.width == flow.computation_width
+                && grid.height == flow.computation_height
+                && let Some(thresholds) = flow.flow_thresholds.get(..width)
+                && thresholds.iter().all(|v| v.is_finite() && *v >= 0.0)
+                && let Some(warped) = self.lock()?.render_warp(
+                    &first,
+                    &second,
+                    grid,
+                    [flow.flow_scale_w, flow.flow_scale_h],
+                    Some(thresholds),
+                )?
+            {
+                return Ok(warped);
+            }
+            warp_ai_result_aligned_pair(&first, &second, flow)
+        }
+    }
+
+    /// Prepare AI model and motion images, compute column limits, and warp both eyes for blending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Metal device or its render pipelines cannot be initialized.
+    pub fn make_metal_ai_preprocessing() -> Result<Arc<dyn AiImageProcessing>> {
+        Ok(Arc::new(MetalAiPreprocessing(Mutex::new(
+            make_metal_blend()?,
+        ))))
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub use ai_low::make_metal_ai_preprocessing;
 
 /// 使用 Metal 共享线性图像面执行同步光流接缝缝合。
 ///
@@ -986,4 +1431,233 @@ pub fn stitch_metal_flow_seams(
     };
 
     stitch_flow_seams(&first, &second, options, None)
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use super::*;
+    use pano_provider_host::FlowBuffer;
+
+    #[test]
+    fn low_images_match_studio_single_and_multilevel_sampling() -> Status {
+        // Studio's two BGRA8 attachments at filtered texels and alpha rounding boundaries.
+        let cases = [
+            (
+                45,
+                23,
+                11,
+                7,
+                (7, 1, [118, 135, 119, 173]),
+                (2, 3, [139, 139, 156, 189]),
+            ),
+            (
+                241,
+                61,
+                37,
+                7,
+                (9, 0, [126, 125, 127, 119]),
+                (17, 1, [133, 131, 127, 147]),
+            ),
+        ];
+        let blend = make_metal_flow_seam_blending()?;
+        let mut blend = blend.lock().unwrap();
+        let prepare = blend.low_image_preparer().unwrap();
+        for (w, h, low_w, low_h, upper_sample, lower_sample) in cases {
+            let descriptor = ImageDescriptor {
+                width: w as u32,
+                height: h as u32,
+                channels: ChannelOrder::Bgra,
+                has_alpha: true,
+                ..ImageDescriptor::default()
+            };
+            let stride = w * 4 + 3;
+            let source = |eye: usize| {
+                let mut image = vec![0; stride * (h - 1) + w * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..4 {
+                            image[y * stride + x * 4 + c] =
+                                (x * 37 + y * 61 + c * 17 + eye * 97 + x * y % 101 + (x >> 3))
+                                    as u8;
+                        }
+                    }
+                }
+                image
+            };
+            let upper = source(0);
+            let lower = source(1);
+            let view = |data| ImageSpan {
+                descriptor,
+                row_stride: stride,
+                data,
+            };
+            let (upper, lower) = prepare.prepare_low(view(&upper), view(&lower), low_w, low_h)?;
+            for (image, (x, y, expected)) in [(upper, upper_sample), (lower, lower_sample)] {
+                assert_eq!(image.span().pixel(x, y), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ai_model_uses_two_half_levels_at_eight_model_heights() -> Status {
+        let backend = make_metal_ai_preprocessing()?;
+        let width = 32;
+        for height in [384, 768] {
+            let descriptor = ImageDescriptor {
+                width,
+                height,
+                channels: ChannelOrder::Bgra,
+                has_alpha: true,
+                ..ImageDescriptor::default()
+            };
+            let mut upper = ImageBuffer::allocate(descriptor)?;
+            let mut lower = ImageBuffer::allocate(descriptor)?;
+            for (i, pixel) in upper.pixels.chunks_exact_mut(4).enumerate() {
+                // The second half pass averages adjacent opaque/transparent stripes to 128.
+                pixel.copy_from_slice(&[21, 104, 219, if i % 4 < 2 { 255 } else { 0 }]);
+            }
+            for pixel in lower.pixels.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[195, 33, 10, 255]);
+            }
+            let model = backend.prepare(upper.span(), lower.span(), false)?;
+            assert_eq!(model.first_model.descriptor.channels, ChannelOrder::Rgba);
+            let alpha = if height == 768 { 128 } else { 255 };
+            assert_eq!(model.first_model.span().pixel(0, 0), &[219, 104, 21, alpha]);
+            assert_eq!(model.second_model.span().pixel(0, 0), &[10, 33, 195, 255]);
+            let motion = backend.motion(model.first_model.span(), 480, 48)?;
+            assert_eq!(motion.span().pixel(0, 0), &[219, 104, 21, alpha]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ai_warp_thresholds_scale_the_overlap_with_core_width() -> Status {
+        let renderer = make_metal_ai_preprocessing()?;
+        for width in [3840, 7680] {
+            let descriptor = ImageDescriptor {
+                width,
+                height: 64,
+                channels: ChannelOrder::Rgba,
+                has_alpha: true,
+                ..ImageDescriptor::default()
+            };
+            let mut upper = ImageBuffer::allocate(descriptor)?;
+            let mut lower = ImageBuffer::allocate(descriptor)?;
+            for y in 0..64 {
+                for pixel in upper.row_mut(y)[..width as usize * 4].chunks_exact_mut(4) {
+                    pixel[3] = if y <= 50 { 128 } else { 127 };
+                }
+                for pixel in lower.row_mut(y)[..width as usize * 4].chunks_exact_mut(4) {
+                    pixel[3] = if y >= 20 { 128 } else { 127 };
+                }
+            }
+            let values = renderer.warp_thresholds(&upper.span(), &lower.span())?;
+            // A 30-row overlap is usable at 4K (22.5 minimum), and too narrow at 8K (45 minimum).
+            if width == 3840 {
+                assert!(values.iter().all(|&v| (v - 10.10526).abs() < 0.0001));
+            } else {
+                assert!(values.iter().all(|&v| v == 0.0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ai_warp_uses_column_limits_and_asymmetric_horizontal_edges() -> Status {
+        use pano_recipe_studio::ai_flow::AiFlowResult;
+        let mut eye = ImageBuffer::allocate(ImageDescriptor {
+            width: 8,
+            height: 4,
+            channels: ChannelOrder::Rgba,
+            has_alpha: true,
+            ..ImageDescriptor::default()
+        })?;
+        for y in 0..4 {
+            for (x, pixel) in eye.row_mut(y)[..32].chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[(x * 16) as u8, (y * 16) as u8, 87, 255]);
+            }
+        }
+        let mut limits = vec![0.0; 8];
+        limits[6] = 4.0;
+        let flow = AiFlowResult {
+            alignment_grid: FlowBuffer {
+                width: 1,
+                height: 1,
+                row_stride: 2,
+                values: vec![4.0, -1.0],
+            },
+            computation_width: 1,
+            computation_height: 1,
+            flow_scale_w: 2.0,
+            flow_scale_h: 4.0,
+            flow_thresholds: limits,
+            ..AiFlowResult::default()
+        };
+        let renderer = make_metal_ai_preprocessing()?;
+        let warped = renderer.warp(eye.span(), eye.span(), &flow)?;
+        let upper = warped.upper.span();
+        let lower = warped.lower.span();
+        assert_eq!(upper.pixel(0, 1), [0, 16, 87, 255]); // left edge clamps
+        assert_eq!(lower.pixel(7, 1), [80, 16, 87, 255]); // right edge wraps by width - 1
+        assert_eq!(upper.pixel(6, 1), [48, 40, 87, 255]);
+        assert_eq!(lower.pixel(6, 1), [0; 4]);
+        assert_eq!(upper.pixel(6, 3), [0; 4]);
+        assert_eq!(upper.pixel(7, 3), [0, 48, 87, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn warp_matches_studio_sampling_and_vertical_clipping() -> Status {
+        let descriptor = ImageDescriptor {
+            width: 9,
+            height: 5,
+            has_alpha: true,
+            channels: ChannelOrder::Bgra,
+            ..ImageDescriptor::default()
+        };
+        let source = |eye: usize| {
+            let mut image = ImageBuffer {
+                descriptor,
+                row_stride: 41,
+                pixels: vec![0; 41 * 5],
+            };
+            for y in 0..5 {
+                for (x, value) in image.row_mut(y)[..36].iter_mut().enumerate() {
+                    *value = ((36 * y + x) * 31 + 47 * eye) as u8;
+                }
+            }
+            image
+        };
+        let upper = source(1);
+        let lower = source(2);
+        let flow = BidirectionalFlow {
+            alignment_grid: FlowBuffer {
+                width: 2,
+                height: 2,
+                row_stride: 5,
+                values: vec![0.35, -1.5, -0.7, 2.45, 0.0, 1.2, -2.0, -2.2, 1.78],
+            },
+            computation_width: 2,
+            computation_height: 2,
+            flow_scale_w: 2.0,
+            flow_scale_h: 3.0,
+            ..BidirectionalFlow::default()
+        };
+        let blend = make_metal_flow_seam_blending()?;
+        let result = blend
+            .lock()
+            .unwrap()
+            .warp(&upper.span(), &lower.span(), &flow)?;
+        // Raw BGRA8 color attachment values from Studio's ordinary warp for this fixture.
+        let upper = result.upper.span();
+        let lower = result.lower.span();
+        assert_eq!(upper.pixel(3, 0), [172, 172, 203, 14]);
+        assert_eq!(upper.pixel(2, 1), [166, 197, 91, 105]);
+        assert_eq!(upper.pixel(8, 4), [0; 4]);
+        assert_eq!(lower.pixel(0, 0), [0; 4]);
+        assert_eq!(lower.pixel(8, 0), [85, 116, 147, 111]);
+        assert_eq!(lower.pixel(3, 1), [147, 178, 62, 83]);
+        Ok(())
+    }
 }

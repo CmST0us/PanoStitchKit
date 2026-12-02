@@ -25,6 +25,17 @@ use crate::multiband_internal::{
     to_image_buffer, to_view,
 };
 
+/// 字面值来自 `FlowBlender` 的 `MPSImageConvolution` 构造器。这里刻意不从 sigma 重新生成：
+/// Studio 保存的是已舍入十进制系数，其和为 0.9999949988，并非 1。
+#[rustfmt::skip]
+pub const DJI_GAUSSIAN_5X5: [f32; 25] = [
+    0.002_969, 0.013_306, 0.021_938, 0.013_306, 0.002_969,
+    0.013_306, 0.059_634, 0.098_320, 0.059_634, 0.013_306,
+    0.021_938, 0.098_320, 0.162_103, 0.098_320, 0.021_938,
+    0.013_306, 0.059_634, 0.098_320, 0.059_634, 0.013_306,
+    0.002_969, 0.013_306, 0.021_938, 0.013_306, 0.002_969,
+];
+
 /// `FlowBlender::MultiBandBlendLowHighFrequOpt` 使用的精确非 seam 权重构造的选项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiBandOptions {

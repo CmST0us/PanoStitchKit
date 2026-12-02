@@ -52,7 +52,8 @@ use crate::ai_compensation::{
 use crate::ai_flow::{
     AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH, AI_FLOW_OUTPUT_HEIGHT, AI_FLOW_OUTPUT_WIDTH,
     AiFlowOptions, AiFlowResult, AiModelOutput, AiTemporalState, ai_flow_computation_size,
-    compose_ai_flow, prepare_ai_flow_model_inputs, resample_ai_flow_motion,
+    compose_ai_flow, compose_ai_flow_with_thresholds, prepare_ai_flow_model_inputs,
+    resample_ai_flow_motion,
 };
 use crate::ai_images::AiImageProcessing;
 use crate::ai_stitch::{AiFlowStitchOptions, stitch_ai_flow_seams_with_flow};
@@ -748,19 +749,32 @@ impl StudioAiCompute {
 
         let flow = {
             let _flow_profile = ProfileScope::new("ordinary.flow_post");
-            compose_ai_flow(
-                &upper,
-                &lower,
-                &first_motion_span,
-                &second_motion_span,
-                &model,
-                flow_options,
-                if params.use_temporal != 0 {
-                    Some(&mut state.temporal)
-                } else {
-                    None
-                },
-            )?
+            let temporal = (params.use_temporal != 0).then_some(&mut state.temporal);
+            if let Some(backend) = self.images.as_deref()
+                && !flow_options.filter_vertical_alpha_edges
+            {
+                let thresholds = backend.warp_thresholds(&upper, &lower)?;
+                compose_ai_flow_with_thresholds(
+                    upper.descriptor.width as usize,
+                    upper.descriptor.height as usize,
+                    &first_motion_span,
+                    &second_motion_span,
+                    &model,
+                    thresholds,
+                    flow_options,
+                    temporal,
+                )?
+            } else {
+                compose_ai_flow(
+                    &upper,
+                    &lower,
+                    &first_motion_span,
+                    &second_motion_span,
+                    &model,
+                    flow_options,
+                    temporal,
+                )?
+            }
         };
 
         let (seam, analyzed) =

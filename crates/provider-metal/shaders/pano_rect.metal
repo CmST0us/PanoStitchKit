@@ -12,9 +12,11 @@ vertex PanoRectRasterData panostitchkit_pano_rect_vertex(
     device const float4* positions [[buffer(0)]],
     device const float2* master_uv [[buffer(1)]],
     device const float2* slave_uv [[buffer(2)]],
+    constant float& band_height [[buffer(3)]],
     uint vertex_id [[vertex_id]]) {
     PanoRectRasterData output;
     output.position = positions[vertex_id];
+    output.position.y /= band_height;
     output.master_uv = master_uv[vertex_id];
     output.slave_uv = slave_uv[vertex_id];
     return output;

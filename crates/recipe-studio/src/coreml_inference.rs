@@ -51,7 +51,7 @@ const OUTPUT_ELEMENTS: usize = 2 * AI_FLOW_OUTPUT_HEIGHT * AI_FLOW_OUTPUT_WIDTH;
 /// 与 `ai_flow` 的有效 alpha 阈值是同一个值，理由与 RKNN 那边逐字相同：**这不是某个
 /// 后端的细节，是模型的输入约定**，同一个模型的几个 provider 在预处理上必须一致，否则
 /// 换后端就换了结果。
-const VALID_ALPHA_THRESHOLD: u8 = 129;
+const VALID_ALPHA_THRESHOLD: u8 = 128;
 
 const MODEL_RESOURCES_PRIMARY: [(&str, &str); 5] = [
     (

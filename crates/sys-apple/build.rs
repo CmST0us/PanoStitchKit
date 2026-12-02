@@ -126,6 +126,7 @@ const CORE_VIDEO: Group = Group {
     vars: &[
         "kCVReturnSuccess",
         "kCVPixelFormatType_64RGBAHalf",
+        "kCVPixelFormatType_ARGB2101010LEPacked",
         "kCVAttachmentMode_ShouldPropagate",
         "kCVPixelBufferLock_ReadOnly",
         "kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange",

@@ -185,6 +185,13 @@ impl VideoDecoding for MppVideoDecoding {
 
 /// 把请求翻译成解码器配置。**不认识的 codec 如实拒绝**，不去猜。
 fn config_for(request: &VideoDecoderRequest) -> Result<HevcDecoderConfig> {
+    if request.packed_rgb10 {
+        return Err(Error::new(
+            domain::PLATFORM,
+            ErrorCode::Unsupported,
+            "packed RGB decode unavailable",
+        ));
+    }
     if request.output_color.is_some() {
         return Err(Error::new(
             domain::PLATFORM,

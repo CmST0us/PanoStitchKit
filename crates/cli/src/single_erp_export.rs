@@ -40,7 +40,7 @@ pub(crate) fn run_single_stream_export(
 
     let mut reader = SingleVideoStreamReader::open(&options.input)?;
     let info = reader.info().clone();
-    let mut machine = Machine::probe(crate::export_machine_options(options, info.color))?;
+    let mut machine = Machine::probe(crate::export_machine_options(options))?;
     let color = crate::resolve_color(options, metadata, info.color, &info.codec_tag_fourcc)?;
     let out_color = crate::encoded_color(options, color.output)?;
     let color_lut = color.lut.as_ref();
@@ -892,23 +892,28 @@ mod color_tests {
     }
 
     #[test]
-    fn pq_export_uses_studio_policy_for_cli_and_workbench_defaults() {
+    fn offline_hardware_export_selects_studio_sdr10_policy() {
         use crate::{EncoderPolicy, export_machine_options};
-        let pq = DisplayTarget::Pq1000.color();
         let studio = |options: &Options| {
-            export_machine_options(options, pq).apple_encoder_policy.studio_sdr10
+            export_machine_options(options)
+                .apple_encoder_policy
+                .studio_sdr10
         };
         let mut options = Options::default();
         for policy in [EncoderPolicy::Default, EncoderPolicy::Speed] {
             options.encoder_policy = policy;
             assert!(studio(&options));
-            let sdr = export_machine_options(&options, DisplayTarget::Rec709.color());
-            assert!(!sdr.apple_encoder_policy.studio_sdr10);
         }
         for policy in [EncoderPolicy::Realtime, EncoderPolicy::SpeedRealtime] {
             options.encoder_policy = policy;
             assert!(!studio(&options));
         }
+        options.encoder_policy = EncoderPolicy::Default;
+        options.viewport = true;
+        assert!(!studio(&options));
+        options.viewport = false;
+        options.require_hardware_encoder = false;
+        assert!(!studio(&options));
     }
 
     #[test]

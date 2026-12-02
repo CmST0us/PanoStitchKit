@@ -84,6 +84,7 @@ fn decoder_config_for(
     let mut config = HevcDecoderConfig {
         parameter_sets: sets,
         output_color: request.output_color,
+        packed_rgb10: request.packed_rgb10,
         ..HevcDecoderConfig::default()
     };
     // 优先使用请求携带的容器色彩学；未指定分量时按 BT.709 Limited 补齐，

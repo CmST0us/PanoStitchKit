@@ -6,7 +6,7 @@ struct P {
     uint w, h, sw, sh, top, roi, eye, red;
     float iw, ih, ish, ie;
     float offsets[4], factors[4];
-    uint col_begin, col_count;
+    uint col_begin, col_count, optical_flow;
 };
 // Exact round-to-even of float32 * 255, without Metal double support. A float
 // multiplication would first round the product and create false byte ties.
@@ -130,6 +130,19 @@ kernel void blurH(constant P &p [[buffer(0)]], device const float4 *input [[buff
     }
     output[g.y * p.w + g.x] = out;
 }
+// Same coordinate-seeded noise as edge_compensation_random_texel.
+static uint noiseRound(uint s) {
+    uint a = (((s << 13) ^ s) >> 19) ^ ((s << 12) & 0x99999000u);
+    uint b = (((s << 2) ^ s) >> 25) | ((s << 4) & 0xffffff80u);
+    uint c = (((s << 3) ^ s) >> 11) ^ ((s << 17) & 0x2fb00000u);
+    return a ^ b ^ c ^ (s * 1664525u + 1013904223u);
+}
+static float opticalFlowNoise(uint x, uint y) {
+    constexpr uint k = 1099087573u;
+    uint seed = noiseRound(x*k) ^ (y*k);
+    seed = noiseRound(seed) ^ (x*(y/10)*k);
+    return float(noiseRound(seed)) * 0x1p-32f - 0.5f;
+}
 kernel void correct(constant P &p [[buffer(0)]], device const uchar4 *input [[buffer(1)]],
                     device uchar4 *output [[buffer(2)]], device const float *alpha [[buffer(3)]],
                     device const float *factors [[buffer(4)]],
@@ -151,9 +164,17 @@ kernel void correct(constant P &p [[buffer(0)]], device const uchar4 *input [[bu
     float color[3] = {luma, fma(r - luma, 0.713f, 0.5f), fma(b - luma, 0.564f, 0.5f)};
     float weight = p.eye ? clamp(fma(-float(p.roi - p.h + g.y), p.ie, 1.0f), 0.0f, 1.0f)
                          : clamp(float(g.y) * p.ie, 0.0f, 1.0f);
+    float t = float(g.y) * p.ie;
+    if (p.optical_flow)
+        weight = fma(weight, 0.7f, 0.3f);
     for (uint k = 0; k < 3; k++) {
         float adjusted = clamp((factors[x * 4 + k] * 100.0f) * color[k], 0.0f, 100.0f) * 0.01f;
         float mixed = fma(adjusted, alpha[g.y], fma(-color[k], alpha[g.y], color[k]));
+        if (p.optical_flow && k == 0) {
+            float noise = opticalFlowNoise(x, g.y);
+            float amplitude = (1.0f-mixed)*(1.0f-mixed) * (1.0f/64.0f) * min(t, 1.0f-t);
+            mixed = saturate(fma(amplitude, mixed > 0.5f ? noise : -noise, mixed));
+        }
         color[k] = clamp(fma(weight, edges[x * 3 + k], mixed), 0.0f, 1.0f);
     }
     b = fma(color[2] - 0.5f, 1.7730495929718018f, color[0]);

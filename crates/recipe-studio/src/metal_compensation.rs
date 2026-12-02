@@ -81,6 +81,7 @@ struct Params {
     factors: [f32; 4],
     col_begin: u32,
     col_count: u32,
+    optical_flow: u32,
 }
 
 fn platform_error(code: ErrorCode, message: impl Into<String>) -> Error {
@@ -1232,6 +1233,7 @@ impl MetalCompensation {
             gains,
             Some((destinations, row_strides)),
             None,
+            false,
         )
     }
 
@@ -1247,7 +1249,7 @@ impl MetalCompensation {
         gains: &AiCompensation,
         consume: &mut CorrectedConsumer<'_>,
     ) -> Status {
-        self.correct_impl(first, second, gains, None, Some(consume))
+        self.correct_impl(first, second, gains, None, Some(consume), false)
     }
 
     /// 校正两路，交出两张自有存储的图。
@@ -1261,6 +1263,29 @@ impl MetalCompensation {
         second: &ImageSpan<'_>,
         gains: &AiCompensation,
     ) -> Result<[ImageBuffer; 2]> {
+        self.correct_owned(first, second, gains, false)
+    }
+
+    /// 普通光流使用整条重叠带的边缘权重与亮度抖动。
+    ///
+    /// # Errors
+    /// 同 [`MetalCompensation::correct`]。
+    pub fn correct_optical_flow(
+        &self,
+        first: &ImageSpan<'_>,
+        second: &ImageSpan<'_>,
+        gains: &AiCompensation,
+    ) -> Result<[ImageBuffer; 2]> {
+        self.correct_owned(first, second, gains, true)
+    }
+
+    fn correct_owned(
+        &self,
+        first: &ImageSpan<'_>,
+        second: &ImageSpan<'_>,
+        gains: &AiCompensation,
+        optical_flow: bool,
+    ) -> Result<[ImageBuffer; 2]> {
         validate(first, second)?;
         let mut out = [
             ImageBuffer::allocate(first.descriptor)?,
@@ -1268,12 +1293,13 @@ impl MetalCompensation {
         ];
         let [x, y] = &mut out;
         let strides = [x.row_stride, y.row_stride];
-        self.correct_into(
+        self.correct_impl(
             first,
             second,
             gains,
-            [x.pixels.as_mut_slice(), y.pixels.as_mut_slice()],
-            strides,
+            Some(([x.pixels.as_mut_slice(), y.pixels.as_mut_slice()], strides)),
+            None,
+            optical_flow,
         )?;
         Ok(out)
     }
@@ -1285,6 +1311,7 @@ impl MetalCompensation {
         gains: &AiCompensation,
         destinations: Option<([&mut [u8]; 2], [usize; 2])>,
         mut consume: Option<&mut CorrectedConsumer<'_>>,
+        optical_flow: bool,
     ) -> Status {
         validate(first, second)?;
         let width = first.descriptor.width;
@@ -1336,9 +1363,10 @@ impl MetalCompensation {
             red: red_index(&first.descriptor),
             col_begin,
             col_count,
+            optical_flow: u32::from(optical_flow),
             ..Params::default()
         };
-        p.roi = if width as f32 * 0.038 < height as f32 {
+        p.roi = if !optical_flow && width as f32 * 0.038 < height as f32 {
             (height as f32 * 0.5 + ((width as f32 * 0.019) as u32) as f32) as u32
         } else {
             height

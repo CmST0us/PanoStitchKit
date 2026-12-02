@@ -177,12 +177,26 @@ impl PixelTransfer {
         Ok(out)
     }
 
-    fn transfer_image(
+    /// Convert one native image into a caller-owned output buffer of the configured dimensions.
+    ///
+    /// # Errors
+    /// Returns the VideoToolbox transfer error or a size mismatch.
+    pub fn transfer_image(
         &self,
         input: &NativePixelBuffer,
         out: &NativePixelBuffer,
         source: ColorSpec,
     ) -> Result<()> {
+        if input.as_ptr() == out.as_ptr()
+            || input.width() != self.width as usize
+            || input.height() != self.height as usize
+            || out.width() != input.width()
+            || out.height() != input.height()
+        {
+            return Err(invalid(
+                "native color transfer requires distinct, matching buffers",
+            ));
+        }
         // SAFETY: the two retained buffers have matching dimensions and distinct storage.
         unsafe { attach_color_spec(input.raw(), &source) };
         // SAFETY: out owns the destination buffer.

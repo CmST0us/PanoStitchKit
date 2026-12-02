@@ -332,7 +332,7 @@ impl GlesAiCompose {
         };
         let thresholds = words[..w]
             .iter()
-            .map(|&v| threshold_from_bounds((v & 65535) as i32, (v >> 16) as i32, h as i32))
+            .map(|&v| threshold_from_bounds((v & 65535) as i32, (v >> 16) as i32, w, h as i32))
             .collect();
         let masks: [Vec<u8>; 2] = std::array::from_fn(|eye| {
             words[w..w + n]

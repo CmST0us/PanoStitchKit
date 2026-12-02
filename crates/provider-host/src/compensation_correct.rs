@@ -37,6 +37,23 @@ fn invalid(message: &str) -> Error {
     Error::new(domain::PLATFORM, ErrorCode::InvalidArgument, message)
 }
 
+/// Studio `intiRndShader` 的一个 `R32Float` texel。
+///
+/// 坐标作为原生三轮 Loki 生成器的种子；**u32 运算的回绕是有意的**，不是溢出缺陷。
+#[must_use]
+pub const fn edge_compensation_random_texel(x: u32, y: u32) -> f32 {
+    const fn round(s: u32) -> u32 {
+        let a = (((s << 13) ^ s) >> 19) ^ ((s << 12) & 0x9999_9000);
+        let b = (((s << 2) ^ s) >> 25) | ((s << 4) & 0xffff_ff80);
+        let c = (((s << 3) ^ s) >> 11) ^ ((s << 17) & 0x2fb0_0000);
+        a ^ b ^ c ^ s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+    }
+    let mut seed = round(x.wrapping_mul(1_099_087_573)) ^ y.wrapping_mul(1_099_087_573);
+    seed = round(seed) ^ x.wrapping_mul(y / 10).wrapping_mul(1_099_087_573);
+    // 0x1p-32f
+    round(seed) as f32 * (1.0 / 4_294_967_296.0)
+}
+
 /// 对两路各自施加补偿，不混合。输入必须同尺寸、同格式、带 alpha。
 ///
 /// alpha 低于抑制阈值的样本整像素跳过：输出保持初始的全零，包括 alpha。
@@ -50,6 +67,28 @@ pub fn correct_compensation(
     second: &ImageSpan<'_>,
     compensation: &AiCompensation,
     device: CompensationDevice,
+) -> Result<[ImageBuffer; 2]> {
+    let _ = device;
+    correct_pair(first, second, compensation, false)
+}
+
+/// 普通光流在整幅接缝带内施加边缘增益和逐像素亮度抖动。
+///
+/// # Errors
+/// 输入和增益必须满足 [`correct_compensation`] 的要求。
+pub fn correct_optical_flow_compensation(
+    first: &ImageSpan<'_>,
+    second: &ImageSpan<'_>,
+    compensation: &AiCompensation,
+) -> Result<[ImageBuffer; 2]> {
+    correct_pair(first, second, compensation, true)
+}
+
+fn correct_pair(
+    first: &ImageSpan<'_>,
+    second: &ImageSpan<'_>,
+    compensation: &AiCompensation,
+    optical_flow: bool,
 ) -> Result<[ImageBuffer; 2]> {
     first.validate()?;
     second.validate()?;
@@ -79,15 +118,13 @@ pub fn correct_compensation(
             "补偿的图像超出支持的最大边长",
         ));
     }
-    // 枚举在 Rust 里只有两个取值，C++ 的取值校验在这里由类型保证。
-    let _ = device;
 
     let width = a.width as usize;
     let height = a.height as usize;
 
     // 水平项先截成整数再与 h*0.5 相加。这个截断是着色器的写法，不是笔误。
     let mut effective = height as u32;
-    if width as f32 * 0.038 < height as f32 {
+    if !optical_flow && width as f32 * 0.038 < height as f32 {
         effective = (height as f32 * 0.5 + ((width as f32 * 0.019) as u32) as f32) as u32;
     }
     if effective == 0 {
@@ -120,6 +157,12 @@ pub fn correct_compensation(
             } else {
                 saturate(y as f32 * inverse_effective)
             };
+            let t = y as f32 * inverse_effective;
+            let weight = if optical_flow {
+                weight.mul_add(0.7, 0.3)
+            } else {
+                weight
+            };
             let vertical_alpha = alphas[y];
 
             for x in 0..width {
@@ -138,10 +181,16 @@ pub fn correct_compensation(
                     let adjusted =
                         ((factors[x * 4 + k] * 100.0) * color[k]).clamp(0.0, 100.0) * 0.01;
                     // Metal 的 mix 降解成两次 fma。
-                    let mixed = adjusted.mul_add(
+                    let mut mixed = adjusted.mul_add(
                         vertical_alpha,
                         (-color[k]).mul_add(vertical_alpha, color[k]),
                     );
+                    if optical_flow && k == 0 {
+                        let noise = edge_compensation_random_texel(x as u32, y as u32) - 0.5;
+                        let signed_noise = if mixed > 0.5 { noise } else { -noise };
+                        let amplitude = (1.0 - mixed).powi(2) * (1.0 / 64.0) * t.min(1.0 - t);
+                        mixed = saturate(amplitude.mul_add(signed_noise, mixed));
+                    }
                     color[k] = saturate(weight.mul_add(gains[x * 3 + k], mixed));
                 }
                 let [red, green, blue] = ycrcb_to_rgb(color);

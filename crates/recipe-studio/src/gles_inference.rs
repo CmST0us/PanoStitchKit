@@ -70,7 +70,7 @@ const READBACK_SHADER: &str = include_str!("../shaders/gles_ai_flow_readback.gls
 const INPUT_SCALE: f32 = 0.007_842_999_882_996_082;
 
 /// alpha 低于这个值的像素按黑色喂给模型。与 host / RKNN 两侧同一个阈值。
-const VALID_ALPHA_THRESHOLD: u8 = 129;
+const VALID_ALPHA_THRESHOLD: u8 = 128;
 
 fn platform_error(code: ErrorCode, message: impl Into<String>) -> Error {
     Error::new(domain::PLATFORM, code, message)

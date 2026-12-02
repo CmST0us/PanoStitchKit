@@ -80,6 +80,9 @@ const PIXEL_FORMAT_R16_UNORM: usize = 20;
 const PIXEL_FORMAT_RG16_UNORM: usize = 60;
 
 fn pixel_format_for(descriptor: &ImageDescriptor) -> Result<usize> {
+    if descriptor.is_bgr10a2() {
+        return Ok(crate::objc_runtime::PIXEL_FORMAT_BGR10A2_UNORM);
+    }
     if descriptor.sample == SampleType::Unorm8 && descriptor.channels == ChannelOrder::R {
         return Ok(PIXEL_FORMAT_R8_UNORM);
     }
@@ -274,6 +277,7 @@ struct PoolState {
     reuse_count: u64,
     alive: bool,
     p010_allocator: Option<P010Allocator>,
+    rgba_video_size: Option<(u32, u32)>,
     linear_width: usize,
     linear_height: usize,
     linear_bgra_width: usize,
@@ -373,6 +377,7 @@ impl MetalResourcePool {
                 reuse_count: 0,
                 alive: true,
                 p010_allocator: None,
+                rgba_video_size: None,
                 linear_width: 0,
                 linear_height: 0,
                 linear_bgra_width: 0,
@@ -399,6 +404,14 @@ impl MetalResourcePool {
     /// 的前置条件。
     pub unsafe fn set_p010_allocator(&self, allocator: Option<P010Allocator>) {
         self.lock().p010_allocator = allocator;
+    }
+
+    /// Also allocate matching RGBA-half render targets through the native video allocator.
+    ///
+    /// # Safety
+    /// The installed allocator must accept RGBA-half and keep its returned textures alive.
+    pub unsafe fn set_native_rgba_video_size(&self, width: u32, height: u32) {
+        self.lock().rgba_video_size = Some((width, height));
     }
 
     /// 在会话开始前启用：不超过这个尺寸的 `RGBA8` / `RG32Float` 图像用 shared 缓冲作真实
@@ -685,11 +698,21 @@ impl MetalResourcePool {
                 "图像描述非法，不能分配",
             ));
         }
-        let allocator = self.lock().p010_allocator.clone();
+        let (allocator, rgba_size) = {
+            let state = self.lock();
+            (state.p010_allocator.clone(), state.rgba_video_size)
+        };
         if let Some(allocator) = allocator {
-            let is_p010 = descriptor.sample == SampleType::Unorm16 && descriptor.bits_per_sample == 10;
-            let is_nv12 = descriptor.sample == SampleType::Unorm8 && descriptor.bits_per_sample == 8;
-            if descriptor.channels == ChannelOrder::Yuv420SemiPlanar && (is_p010 || is_nv12) {
+            let is_p010 =
+                descriptor.sample == SampleType::Unorm16 && descriptor.bits_per_sample == 10;
+            let is_nv12 =
+                descriptor.sample == SampleType::Unorm8 && descriptor.bits_per_sample == 8;
+            let video_rgb = rgba_size == Some((descriptor.width, descriptor.height))
+                && descriptor.sample == SampleType::Float16
+                && descriptor.channels == ChannelOrder::Rgba;
+            if video_rgb
+                || (descriptor.channels == ChannelOrder::Yuv420SemiPlanar && (is_p010 || is_nv12))
+            {
                 let external = allocator(descriptor)?;
                 // SAFETY: `set_p010_allocator` 的调用方保证工厂返回的纹理存活并由拥有者保活。
                 return unsafe { self.adopt_image(descriptor, external) };

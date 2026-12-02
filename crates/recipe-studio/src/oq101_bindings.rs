@@ -701,7 +701,7 @@ impl StageBinding for PanoRectBinding {
         } else {
             // **这一步只渲染全景中央的一条带。** 全幅高度是 `seam_width / 2`，首行是
             // `seam_first_row`。
-            PanoRectKernelParameters {
+            let mut bytes = PanoRectKernelParameters {
                 output_width: configuration.seam_width as u32,
                 output_height: configuration.seam_height as u32,
                 panorama_height: (configuration.seam_width / 2) as u32,
@@ -713,7 +713,11 @@ impl StageBinding for PanoRectBinding {
                 slave_row_begin,
                 slave_row_end,
             }
-            .to_bytes()
+            .to_bytes();
+            if state.decode_output == Oq101DecodeOutput::NativeMetalRgb10 {
+                bytes.extend_from_slice(&configuration.stitch_width_ratio().to_ne_bytes());
+            }
+            bytes
         };
 
         let [master, slave] = eyes;
@@ -847,6 +851,7 @@ struct FrameTables {
     images: Vec<ImageSurface>,
     /// alpha 帽的长度**来自分析**，不来自调用方写的每帧参数。
     ext_alpha_height: i32,
+    edge_ext_alpha_height: i32,
 }
 
 /// 本帧的七张表：从交接口取分析结果 → 打包 → 上传到柱面/DirectReframe 所在的域。
@@ -878,7 +883,8 @@ fn build_frame_tables(state: &State, frames: &FrameSet) -> Result<FrameTables> {
         };
         taken
     };
-    let packed = pack_compensation_tables(&taken.view())?;
+    let view = taken.view();
+    let packed = pack_compensation_tables(&view)?;
     let mut images = Vec::with_capacity(COMPENSATION_TABLE_COUNT);
     for (slot, (descriptor, values)) in CompensationTableSlot::ALL
         .into_iter()
@@ -895,7 +901,8 @@ fn build_frame_tables(state: &State, frames: &FrameSet) -> Result<FrameTables> {
     }
     Ok(FrameTables {
         images,
-        ext_alpha_height: taken.ext_alpha_height,
+        ext_alpha_height: view.ext_alpha_height,
+        edge_ext_alpha_height: view.edge_ext_alpha_height,
     })
 }
 
@@ -965,23 +972,23 @@ impl StageBinding for CylinderBinding {
         if state.color_adjust {
             // 两条来路：有交接口时七张表是**本帧**分析出来的；没有时用写死的那七张。alpha 帽
             // 的长度跟着表走。
-            let (tables, ext_alpha_height) = if state.resources.compensation_exchange.is_some() {
-                let built = self.build_frame_tables(frames)?;
-                (built.images, built.ext_alpha_height)
+            let tables = if state.resources.compensation_exchange.is_some() {
+                self.build_frame_tables(frames)?
             } else {
-                (
-                    state.resources.compensation_tables.clone(),
-                    frame.ext_alpha_height,
-                )
+                FrameTables {
+                    images: state.resources.compensation_tables.clone(),
+                    ext_alpha_height: frame.ext_alpha_height,
+                    edge_ext_alpha_height: frame.edge_ext_alpha_height,
+                }
             };
-            if tables.len() != COMPENSATION_TABLE_COUNT {
+            if tables.images.len() != COMPENSATION_TABLE_COUNT {
                 return Err(runtime_error(
                     ErrorCode::InvalidArgument,
                     "colorAdjust 需要七张逐列补偿表",
                 )
-                .with("count", tables.len()));
+                .with("count", tables.images.len()));
             }
-            images.extend(tables);
+            images.extend(tables.images);
             // **柱面的目标尺寸与计划里那一步的输出描述必须是同一个数。**
             let params = CylinderCpstKernelParameters {
                 output_width,
@@ -995,8 +1002,8 @@ impl StageBinding for CylinderBinding {
                 stitch_width: frame.stitch_width,
                 mesh_contains_intra_frame_stabilization: stabilized,
                 cpst_source_height: frame.cpst_source_height,
-                ext_alpha_height,
-                edge_ext_alpha_height: frame.edge_ext_alpha_height,
+                ext_alpha_height: tables.ext_alpha_height,
+                edge_ext_alpha_height: tables.edge_ext_alpha_height,
                 ..CylinderCpstKernelParameters::default()
             };
             return Ok(StageInputs {
@@ -1104,6 +1111,7 @@ impl StageBinding for DirectReframeBinding {
         // 图像顺序契约：`[0]=slave, [1]=master, [2]=seam`（与 Cylinder 一致）。
         let mut images = vec![slave, master, seam];
         let mut ext_alpha_height = frame.ext_alpha_height;
+        let mut edge_ext_alpha_height = frame.edge_ext_alpha_height;
 
         if state.color_adjust {
             if needs_seam {
@@ -1111,6 +1119,7 @@ impl StageBinding for DirectReframeBinding {
                     if displays_seam {
                         let built = build_frame_tables(state, frames)?;
                         ext_alpha_height = built.ext_alpha_height;
+                        edge_ext_alpha_height = built.edge_ext_alpha_height;
                         images.extend(built.images);
                     } else {
                         // WarmupSeam 帧：上游补偿分析已产出，必须取走避免滞留交接口，但
@@ -1164,8 +1173,8 @@ impl StageBinding for DirectReframeBinding {
         } else {
             0.0
         };
-        let edge_ext_alpha_ratio = if src_h > 0.0 && frame.edge_ext_alpha_height > 0 {
-            frame.edge_ext_alpha_height as f32 / src_h
+        let edge_ext_alpha_ratio = if src_h > 0.0 && edge_ext_alpha_height > 0 {
+            edge_ext_alpha_height as f32 / src_h
         } else {
             0.0
         };

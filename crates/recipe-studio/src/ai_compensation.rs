@@ -34,14 +34,11 @@ use pano_core::ident::FrameId;
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_provider_host::{
-    AiCompensation, CompensationPreparedImages, EdgeFrameInput, ImageSpan,
-    prepare_compensation_images,
+    AiCompensation, CompensationPreparedImages, ImageSpan, prepare_compensation_images,
 };
 
 use crate::compensation_pipeline::{ColumnCompensationStorage, CompensationFrameDriver};
-use crate::compensation_statistics::{
-    CompensationCollectedStatistics, CompensationPixelStatistics,
-};
+use crate::compensation_statistics::{CompensationCollectedStatistics, CompensationPixelStatistics};
 use crate::edge_compensation::{
     EdgeFrameOptions, EdgeFrameState, analyze_edge_frame, initialize_edge_compensation,
 };
@@ -285,6 +282,8 @@ pub struct AiCompensationDriver {
     edge_threshold: f32,
     render_width: usize,
     render_height: usize,
+    edge_caps: [Vec<f32>; 2],
+    correct_statistics_before_edge: bool,
     roi_height: u32,
     dsp_width: usize,
     dsp_height: usize,
@@ -327,6 +326,39 @@ impl AiCompensationDriver {
         preceding_overlap: i32,
         statistics: Option<SharedAiCompensationStatistics>,
     ) -> Result<Self> {
+        let roi = ((render_height as f32 * OVERLAP_FRACTION) as u32) & !1;
+        Self::with_roi(
+            render_width,
+            render_height,
+            roi,
+            false,
+            use_lsc,
+            preceding_overlap,
+            statistics,
+        )
+    }
+
+    /// 传统光流在整张重叠带上分析，并把边缘补偿延伸到柱面两侧。
+    ///
+    /// # Errors
+    /// 尺寸或补偿几何无效时返回错误。
+    pub fn for_optical_flow(
+        width: usize,
+        height: usize,
+        statistics: Option<SharedAiCompensationStatistics>,
+    ) -> Result<Self> {
+        Self::with_roi(width, height, height as u32, true, false, 0, statistics)
+    }
+
+    fn with_roi(
+        render_width: usize,
+        render_height: usize,
+        roi: u32,
+        exterior_edge: bool,
+        use_lsc: bool,
+        preceding_overlap: i32,
+        statistics: Option<SharedAiCompensationStatistics>,
+    ) -> Result<Self> {
         if render_width == 0 || render_height == 0 || render_width > 16384 || render_height > 16384
         {
             return Err(invalid("AI 补偿的渲染几何不合法"));
@@ -334,7 +366,6 @@ impl AiCompensationDriver {
         if !(0..=1).contains(&preceding_overlap) {
             return Err(invalid("前一条重叠带的编号只能是 0 或 1"));
         }
-        let roi = ((render_height as f32 * OVERLAP_FRACTION) as u32) & !1u32;
         if roi == 0 {
             return Err(invalid("AI 补偿的重叠窗口是空的"));
         }
@@ -355,6 +386,17 @@ impl AiCompensationDriver {
         // 两边各自算 `ceil(roi × 1920 / width)`，给对了参数时相等。给错了两个数就会分叉，
         // 而**没有谁会报错**：prepare 按其中一个缩，两条分析都照着跑，结果只是整段增益
         // 错位。所以在这里核对，而不是相信两处算式。
+        let edge_caps = if exterior_edge && edge.options.extent > 1.0 {
+            let rows = ((edge.options.extent - 1.0) * render_height as f32).ceil() as usize;
+            // Studio 的边缘 alpha 独立于主补偿曲线，第一行从 0 开始。
+            let ascending: Vec<_> = (0..rows)
+                .map(|y| 0.3 * (y as f32 / rows as f32).powf(2.5))
+                .collect();
+            let descending = ascending.iter().rev().copied().collect();
+            [ascending, descending]
+        } else {
+            Default::default()
+        };
         let dsp_width = edge.dsp_width;
         let dsp_height = edge.options.height;
         if ordinary.dsp_width() != dsp_width || ordinary.dsp_height() != dsp_height {
@@ -376,6 +418,8 @@ impl AiCompensationDriver {
             edge_threshold: edge.image_difference_threshold,
             render_width,
             render_height,
+            edge_caps,
+            correct_statistics_before_edge: exterior_edge,
             roi_height: roi,
             dsp_width,
             dsp_height,
@@ -401,11 +445,26 @@ impl AiCompensationDriver {
         first.validate()?;
         second.validate()?;
         let stats = self.statistics.clone();
+        let corrected_edge = self.correct_statistics_before_edge;
         self.analyze_prepared(
             first.descriptor,
             second.descriptor,
             &mut |window, thresholds| match preparation.as_deref_mut() {
                 Some(prepare) => prepare(window, thresholds),
+                None if corrected_edge => {
+                    let mut stats = stats.lock().map_err(|_| lock_poisoned())?;
+                    let prepared = stats.prepare_views(first, second, window)?;
+                    let [left, right] = prepared.statistics();
+                    let histogram =
+                        stats.histogram(&left, &right, thresholds.masked, thresholds.valid)?;
+                    Ok(AiCompensationAnalysisInputs {
+                        prepared,
+                        collected: CompensationCollectedStatistics {
+                            histogram,
+                            ..Default::default()
+                        },
+                    })
+                }
                 None => stats
                     .lock()
                     .map_err(|_| lock_poisoned())?
@@ -462,36 +521,65 @@ impl AiCompensationDriver {
             prepared,
             mut collected,
         } = prepared;
-        // **两条分析喂同一张缩放图**（模糊之后那一张）。各自再缩一次会引入新的舍入。
+        // 常规增益与后续边缘分析共享这一帧的缩放和模糊结果。
         let [left, right] = prepared.statistics();
 
-        // **边缘那条先算、后提交。** 它是纯函数（状态在返回值里），所以失败时常规那条还
-        // 没被推进；反过来常规那条一成功就把自己的状态换掉了，放在前面会让边缘失败的
-        // 那一帧留下一份错开一帧的历史。
-        let edge_input: EdgeFrameInput = std::mem::take(&mut collected.edge);
-        let mut edge_profile = ProfileScope::new("compensation.edge_solve");
-        let edge = analyze_edge_frame(&edge_input, &self.edge_state, &self.edge_options);
-        edge_profile.finish();
-        let edge = edge?;
-        let ordinary = {
-            let mut statistics = self.statistics.lock().map_err(|_| lock_poisoned())?;
-            let collector: &mut dyn CompensationPixelStatistics = &mut *statistics;
+        // 普通光流先将同一帧的常规增益施加到 DSP 图，再统计两路的残余色差。
+        let pending = {
+            let mut stats = self.statistics.lock().map_err(|_| lock_poisoned())?;
             self.ordinary
-                .advance(&left, &right, Some(collector), Some(&collected))?
+                .prepare_frame(&left, &right, Some(&mut *stats), Some(&collected))?
         };
+        let edge_input = if self.correct_statistics_before_edge {
+            use crate::exposure_field::{ExposureGain, ExposureGainField, apply_exposure_compensation};
+            let [upper, lower] = pending.dsp_factors.map(|factors| {
+                factors
+                    .chunks_exact(4)
+                    .map(|p| ExposureGain {
+                        y_gain: p[0],
+                        cr_gain: p[1],
+                        cb_gain: p[2],
+                        mean_gray: p[3],
+                    })
+                    .collect()
+            });
+            let field = ExposureGainField {
+                upper,
+                lower,
+                device_type: 1,
+                ..Default::default()
+            };
+            let corrected = apply_exposure_compensation(&left, &right, &field)?;
+            self.statistics.lock().map_err(|_| lock_poisoned())?.edge(
+                &corrected.upper.span(),
+                &corrected.lower.span(),
+                thresholds.edge,
+            )?
+        } else {
+            std::mem::take(&mut collected.edge)
+        };
+        let mut edge_profile = ProfileScope::new("compensation.edge_solve");
+        let edge = analyze_edge_frame(&edge_input, &self.edge_state, &self.edge_options)?;
+        edge_profile.finish();
+        let ordinary = pending.frame;
 
         // 逐行 alpha 是**片段级**的那一份：它只由几何与 extent 决定，参考实现每帧重建
         // 一次得到的是同一串数。
         let [first_factors, second_factors] = ordinary.render_factors;
         let [first_edge, second_edge, _, _] = edge.postprocessed.columns.filtered;
         let alpha = self.ordinary.alpha();
+        let mut tables = ordinary.storage;
+        if !self.edge_caps[0].is_empty() {
+            tables.edge_alphas.clone_from(&self.edge_caps);
+            tables.edge_gains = edge.postprocessed.columns.gains;
+        }
         let out = AiCompensationFrame {
             parameters: AiCompensation {
                 vertical_alpha: alpha.main.clone(),
                 horizontal_factors: [first_factors, second_factors],
                 edge_gains: [first_edge, second_edge],
             },
-            tables: ordinary.storage,
+            tables,
         };
 
         // 三组缓冲的长度是融合那一步的硬约束（融合会逐条查）。在这里再查一遍不是重复：
@@ -509,6 +597,7 @@ impl AiCompensationDriver {
         }
 
         // 两条都成了才提交边缘的历史，并推进帧计数。
+        self.ordinary.commit(pending.next_state);
         self.edge_state = edge.next;
         self.frames += 1;
         Ok(out)
@@ -746,5 +835,135 @@ impl CompensationTableExchange {
     pub fn clear(&mut self) {
         self.tables = None;
         self.expecting = false;
+    }
+}
+
+#[cfg(test)]
+mod optical_flow_tests {
+    use super::*;
+
+    #[test]
+    fn optical_flow_measures_edges_after_correcting_the_statistics_images() -> Result<()> {
+        use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};
+        use pano_provider_host::{EdgeFrameInput, HalfRounding, ImageBuffer, collect_edge_frame_input};
+
+        struct Statistics;
+        impl CompensationPixelStatistics for Statistics {
+            fn edge(
+                &mut self,
+                a: &ImageSpan<'_>,
+                b: &ImageSpan<'_>,
+                threshold: f32,
+            ) -> Result<EdgeFrameInput> {
+                for eye in [a, b] {
+                    // The ordinary DSP pass removes translucent texels before the edge solver.
+                    assert_eq!(eye.pixel(0, 4), &[0, 0, 0, 0]);
+                    assert_eq!(eye.pixel(100, 4)[3], 255);
+                }
+                collect_edge_frame_input(a, b, threshold, HalfRounding::Portable)
+            }
+        }
+        impl AiCompensationStatistics for Statistics {
+            fn prepare(
+                &mut self,
+                a: &ImageSpan<'_>,
+                b: &ImageSpan<'_>,
+                w: &AiCompensationWindow,
+            ) -> Result<CompensationPreparedImages> {
+                HostAiCompensationStatistics.prepare(a, b, w)
+            }
+        }
+        let (w, h) = (1920, 24);
+        let mut input = ImageBuffer::allocate(ImageDescriptor {
+            width: w,
+            height: h,
+            sample: SampleType::Unorm8,
+            bits_per_sample: 8,
+            channels: ChannelOrder::Bgra,
+            has_alpha: true,
+            ..Default::default()
+        })?;
+        for (i, p) in input.pixels.chunks_exact_mut(4).enumerate() {
+            let alpha = if i % (w as usize) < 32 { 128 } else { 255 };
+            p.copy_from_slice(&[64, 72, 80, alpha]);
+        }
+        let mut driver = AiCompensationDriver::for_optical_flow(
+            w as usize,
+            h as usize,
+            Some(Arc::new(Mutex::new(Statistics))),
+        )?;
+        driver.analyze(&input.span(), &input.span())?;
+        assert_eq!(driver.frame_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_correction_matches_studio_at_the_band_edge_and_in_a_shadow() -> Result<()> {
+        use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};
+        use pano_provider_host::{ImageBuffer, compensation_correct::correct_optical_flow_compensation};
+
+        let (w, h) = (32, 292);
+        let desc = ImageDescriptor {
+            width: w as u32,
+            height: h as u32,
+            channels: ChannelOrder::Bgra,
+            sample: SampleType::Unorm8,
+            bits_per_sample: 8,
+            has_alpha: true,
+            ..Default::default()
+        };
+        let mut eyes = [ImageBuffer::allocate(desc)?, ImageBuffer::allocate(desc)?];
+        let mut gains = AiCompensation {
+            vertical_alpha: [vec![1.; h], vec![1.; h]],
+            horizontal_factors: std::array::from_fn(|_| [1., 1., 1., 0.].repeat(w)),
+            edge_gains: [vec![0.; w * 3], vec![0.; w * 3]],
+        };
+        // Two dark pixels and their correction factors from the same Studio frame.
+        let (x, y) = (27, 132);
+        let sample = (y * w + x) * 4;
+        let input = [[14, 10, 10, 255], [5, 8, 13, 255]];
+        let factors = [
+            [0.98045474, 0.9999995, 0.9999995, 0.20406651],
+            [1.0147446, 1.000001, 1.000001, 0.18686539],
+        ];
+        for eye in 0..2 {
+            eyes[eye].pixels[sample..sample + 4].copy_from_slice(&input[eye]);
+            eyes[eye].pixels[..4].copy_from_slice(&[100, 100, 100, 255]);
+            gains.horizontal_factors[eye][4 * x..4 * x + 4].copy_from_slice(&factors[eye]);
+            gains.vertical_alpha[eye][y] = [0.9990545, 0.99949646][eye];
+            gains.edge_gains[eye][3 * x] = [4.477021e-6, 5.022825e-6][eye];
+            gains.edge_gains[eye][0] = 0.1;
+        }
+        let check = |out: &[ImageBuffer; 2]| {
+            assert_eq!(&out[0].pixels[..4], &[108, 108, 108, 255]);
+            assert_eq!(&out[0].pixels[sample..sample + 4], &[13, 9, 9, 255]);
+            assert_eq!(&out[1].pixels[sample..sample + 4], &[4, 7, 12, 255]);
+        };
+        check(&correct_optical_flow_compensation(
+            &eyes[0].span(),
+            &eyes[1].span(),
+            &gains,
+        )?);
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        check(
+            &crate::metal_compensation::MetalCompensation::create(false, true)?
+                .correct_optical_flow(&eyes[0].span(), &eyes[1].span(), &gains)?,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_overlap_exports_both_studio_edge_caps() -> Result<()> {
+        let optical = AiCompensationDriver::for_optical_flow(7680, 292, None)?;
+        assert_eq!(optical.roi_height(), 292);
+        let [left, right] = &optical.edge_caps;
+        assert_eq!(left.len(), 146);
+        assert!(left.iter().eq(right.iter().rev()));
+        assert!((left[73] - 0.05303301).abs() < 1e-7);
+        // AI samples the center of its larger stitched band.
+        let ai = AiCompensationDriver::create(7680, 768, false, 0, None)?;
+        assert_eq!(ai.roi_height(), 292);
+        assert!(ai.edge_caps[0].is_empty());
+        Ok(())
     }
 }

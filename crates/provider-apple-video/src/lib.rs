@@ -37,7 +37,9 @@ pub mod video_codec;
 mod cf_support;
 
 #[cfg(target_vendor = "apple")]
-pub use cf_support::{create_p010_pixel_buffer_pool, create_semi_planar_pixel_buffer_pool};
+pub use cf_support::{
+    create_p010_pixel_buffer_pool, create_pixel_buffer_pool, create_semi_planar_pixel_buffer_pool,
+};
 
 pub use hevc_decoder::{
     DecodedFrame, HevcDecoder, HevcDecoderConfig, validate_decoder_config, video_toolbox_available,

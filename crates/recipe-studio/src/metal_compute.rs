@@ -50,7 +50,7 @@ use pano_provider_metal::kernels::p010_convert::{
     P010DecodeTarget, decode_p010_batch_with_parameters, encode_p010_into_with_parameters,
 };
 use pano_provider_metal::kernels::pano_rect::{
-    PanoRectGeometry, PanoRectResources, encode_pano_rect_into,
+    PanoRectGeometry, PanoRectResources, encode_pano_rect_with_band,
 };
 use pano_provider_metal::objc_runtime::PIXEL_FORMAT_RGBA8_UNORM;
 use pano_provider_metal::resource_cache::{
@@ -108,6 +108,10 @@ fn is_rgba16_float(descriptor: &ImageDescriptor) -> bool {
     descriptor.sample == SampleType::Float16
         && descriptor.channels == ChannelOrder::Rgba
         && descriptor.bits_per_sample == 16
+}
+
+fn is_fisheye_texture(descriptor: &ImageDescriptor) -> bool {
+    is_rgba16_float(descriptor) || descriptor.is_bgr10a2()
 }
 
 /// 与 host 实现**逐条相同**的判据：10 bit 的半平面。容器宽度由 `sample` 说，
@@ -648,10 +652,10 @@ impl StudioMetalCompute {
         let [master_uv, slave_uv] = buffers else {
             return Err(count_mismatch());
         };
-        if !is_rgba16_float(master.descriptor()) || !is_rgba16_float(slave.descriptor()) {
+        if !is_fisheye_texture(master.descriptor()) || !is_fisheye_texture(slave.descriptor()) {
             return Err(platform_error(
                 ErrorCode::IncompatibleSurface,
-                "PanoRect 的两眼输入必须是 RGBA16Float",
+                "PanoRect 的两眼输入必须是 RGBA16Float 或 BGR10A2",
             ));
         }
         if !is_mask(master_mask.descriptor()) || !is_mask(slave_mask.descriptor()) {
@@ -660,7 +664,18 @@ impl StudioMetalCompute {
                 "PanoRect 的两张遮罩必须是 4 通道 8 位，且显式标明 sRGB 或线性编码",
             ));
         }
-        let params = decode(parameters, PanoRectKernelParameters::from_bytes)?;
+        let (base, band_height) = if parameters.len() == PanoRectKernelParameters::BAND_BYTES {
+            let (base, band) = parameters.split_at(PanoRectKernelParameters::BYTES);
+            (
+                base,
+                Some(decode(band, |b| {
+                    Some(f32::from_ne_bytes(b.try_into().ok()?))
+                })?),
+            )
+        } else {
+            (parameters, None)
+        };
+        let params = decode(base, PanoRectKernelParameters::from_bytes)?;
         if params.output_width != request.output.width
             || params.output_height != request.output.height
         {
@@ -728,7 +743,9 @@ impl StudioMetalCompute {
             // SAFETY: 资源都来自池或缓存（类型与着色器绑定一致），在这次调用内由租约与缓存
             // 保活；链上追加时立即提交并等待，所以返回前 GPU 已用完它们。`command` 为 nil
             // 或链上尚未提交的命令缓冲。
-            unsafe { encode_pano_rect_into(context, &resources, &geometry, command) }
+            unsafe {
+                encode_pano_rect_with_band(context, &resources, &geometry, band_height, command)
+            }
         };
         let mut appended = false;
         if let Some(pending) = &state.pending_batch {
@@ -780,10 +797,10 @@ impl StudioMetalCompute {
             return Err(count_mismatch());
         };
         // **与 PanoRect 相反**——柱面 framebuffer 顶部用 slave/Camera01。
-        if !is_rgba16_float(slave.descriptor()) || !is_rgba16_float(master.descriptor()) {
+        if !is_fisheye_texture(slave.descriptor()) || !is_fisheye_texture(master.descriptor()) {
             return Err(platform_error(
                 ErrorCode::IncompatibleSurface,
-                "Cylinder 的两眼原图必须是 RGBA16Float",
+                "Cylinder 的两眼原图必须是 RGBA16Float 或 BGR10A2",
             ));
         }
         if !is_bgra8(seam.descriptor()) {
@@ -1335,7 +1352,9 @@ impl ComputeProviding for StudioMetalCompute {
         };
         match request.kernel.as_str() {
             PANO_RECT_KERNEL => {
-                shape(4, 2, 2, PanoRectKernelParameters::BYTES) && is_bgra8(&request.output)
+                (shape(4, 2, 2, PanoRectKernelParameters::BYTES)
+                    || shape(4, 2, 2, PanoRectKernelParameters::BAND_BYTES))
+                    && is_bgra8(&request.output)
             }
             PANO_RECT_P010_KERNEL => {
                 shape(4, 2, 2, PanoRectP010KernelParameters::BYTES) && is_bgra8(&request.output)

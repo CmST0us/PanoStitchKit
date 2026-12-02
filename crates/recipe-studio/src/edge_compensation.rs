@@ -41,22 +41,7 @@ fn invalid(message: &str) -> Error {
     Error::new(domain::CONTRACTS, ErrorCode::InvalidArgument, message)
 }
 
-/// Studio `intiRndShader` 的一个 `R32Float` texel。
-///
-/// 坐标作为原生三轮 Loki 生成器的种子；**u32 运算的回绕是有意的**，不是溢出缺陷。
-#[must_use]
-pub const fn edge_compensation_random_texel(x: u32, y: u32) -> f32 {
-    const fn round(s: u32) -> u32 {
-        let a = (((s << 13) ^ s) >> 19) ^ ((s << 12) & 0x9999_9000);
-        let b = (((s << 2) ^ s) >> 25) | ((s << 4) & 0xffff_ff80);
-        let c = (((s << 3) ^ s) >> 11) ^ ((s << 17) & 0x2fb0_0000);
-        a ^ b ^ c ^ s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
-    }
-    let mut seed = round(x.wrapping_mul(1_099_087_573)) ^ y.wrapping_mul(1_099_087_573);
-    seed = round(seed) ^ x.wrapping_mul(y / 10).wrapping_mul(1_099_087_573);
-    // 0x1p-32f
-    round(seed) as f32 * (1.0 / 4_294_967_296.0)
-}
+pub use pano_provider_host::compensation_correct::edge_compensation_random_texel;
 
 /// 块级偏移。
 #[derive(Clone, Debug, Default, PartialEq)]

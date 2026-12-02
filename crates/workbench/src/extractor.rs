@@ -411,6 +411,7 @@ impl DualEyeDecoder {
             output_color: None,
             require_hardware: false,
             retain_native,
+            packed_rgb10: false,
         })
         .ok()?;
         #[cfg(target_vendor = "apple")]
@@ -420,6 +421,7 @@ impl DualEyeDecoder {
             output_color: None,
             require_hardware: false,
             retain_native,
+            packed_rgb10: false,
         })
         .ok()?;
         #[cfg(not(target_vendor = "apple"))]

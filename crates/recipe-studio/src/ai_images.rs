@@ -118,6 +118,15 @@ pub trait AiImageProcessing: Send + Sync {
         height: usize,
     ) -> Result<ImageBuffer>;
 
+    /// 从两眼有效覆盖区计算每列允许的垂直位移。
+    ///
+    /// # Errors
+    ///
+    /// 输入几何或像素格式无效、后端计算失败时返回错误。
+    fn warp_thresholds(&self, first: &ImageSpan<'_>, second: &ImageSpan<'_>) -> Result<Vec<f32>> {
+        crate::ai_flow::calculate_ai_flow_thresholds(first, second)
+    }
+
     /// 按光流结果 warp 两路。
     ///
     /// # Errors
