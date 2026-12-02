@@ -19,7 +19,7 @@
 - **DirectReframe 取景直出**：单 Pass 反向投射融合 `Cylinder + GlobalRotation + Reframe + P010Encode`，配合全轨视锥可见性规划：
   - 单镜头帧通过 `StageDirective::Skip` 整段跳过接缝管线，整段单目闭合 GOP 自动跳过闲置眼的 `VideoToolbox` 解码；
   - 跨接缝帧仅对视锥覆盖的局部列弧（含 `±16px` 安全余量）派发高分辨补偿校正与融合，预热帧跳过高分辨像素写出；
-  - `--fuse-metal-post` 将光度校正与融合合并至单次 Metal 命令缓冲提交。
+  - `--fuse-metal-post` 在同一阶段统计两眼的光度并融合原始变形图，补偿表供 Cylinder 使用。
 - **三引擎硬件并发流水线（`--inference-prefetch`）**：
   - 阶段 1（`pano-decode`）：`VideoToolbox` 硬件解码 + CPU 滚动网格 + `PanoRectP010` + 双目合批 `MetalPrepare::prepare_pair`；
   - 阶段 2（`pano-prefetch`）：纯 ANE（`NNBackbone + NNFlow`）；

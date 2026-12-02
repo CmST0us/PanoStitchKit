@@ -27,8 +27,8 @@ use pano_assembly::{
     high_precision_attachments_for_session, high_precision_compensation_exchange,
     insert_color_lut_stage, insert_denoise_stage, make_oq101_geometry_sources,
     precompute_oq101_global_rotations, primary_imu_len, register_color_lut,
-    register_denoise_with_lut, register_studio, register_traditional, studio_eye_roles_swapped,
-    traditional_attachments_with_reframe, transport_clip,
+    register_denoise_with_lut, register_studio_with_seam_size, register_traditional,
+    studio_eye_roles_swapped, traditional_attachments_with_reframe, transport_clip,
     upload_oq101_clip_resources_with_lens_mode,
 };
 use pano_camera_dji::{
@@ -259,7 +259,7 @@ fn print_usage() {
         --flow-resample-gather 实验性 NNFlow 大批量采样改写\n  \
         --cpu-compensation-statistics 普通拼接仅统计扫描用 CPU\n  \
         --inference-prefetch 跨帧预处理与 NN 推理流水线\n  \
-        --fuse-metal-post    合并 Metal 颜色校正与 Blend 提交\n  \
+        --fuse-metal-post    在 Metal 融合阶段计算 Cylinder 补偿表\n  \
         --native-metal-post  实验性 Metal Warp/Blend\n  \
         --serial-model-preparation 等待 NNFlow 后再打包\n  \
         --flow-compute <all|gpu|ane|cpu> NNFlow 计算策略（默认 all）\n  \
@@ -1228,11 +1228,15 @@ fn run(options: &mut Options) -> Result<()> {
         gpu_compensation: !options.cpu_compensation && !options.host_only,
         gpu_ordinary_images: !options.cpu_ordinary_images && !options.host_only,
         batch_metal_commands: !options.unbatched_metal,
-        resident_ordinary_images: true,
+        resident_ordinary_images: !options.host_ordinary_stages,
         gpu_p010_input: options.gpu_p010_input && !options.high_precision,
         gpu_compensation_statistics: !options.cpu_compensation_statistics && !options.host_only,
     };
-    register_studio(&mut machine, &assets)?;
+    register_studio_with_seam_size(
+        &mut machine,
+        &assets,
+        Some((configuration.seam_width, configuration.seam_height)),
+    )?;
     let metal_lut_available = if let Some(lut) = &active_lut {
         register_color_lut(&mut machine, Arc::clone(lut), !options.host_only)?
     } else {
@@ -2156,11 +2160,14 @@ fn run(options: &mut Options) -> Result<()> {
     }
 
     // 解码流水线与推理预取不依赖 Metal：NVDEC 路径同样受益（解码线程与拼接重叠）。
-    // 预取要求第一个推理 stage 支持隔离预备——HighPrecision 的 WARP 支持；
-    // 普通 AI 链的第一个推理是模型 stage（不支持预备），跳过预取只开解码流水线。
+    // Core ML 光流的输入准备和模型推理只依赖当前帧，可与上一帧的时序合成重叠。
     // DirectReframe 下 `StageExecutor` 支持跳过预备边界并保持逐帧几何严格递增。
     if !options.serial {
-        if options.inference_prefetch && options.high_precision {
+        let coreml_flow = options.ai_flow
+            && session.plan().stages().iter().any(|stage| {
+                stage.provider == pano_assembly::K_STUDIO_CORE_ML_MODEL
+            });
+        if coreml_flow || (options.inference_prefetch && options.high_precision) {
             session.enable_inference_prefetch()?;
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

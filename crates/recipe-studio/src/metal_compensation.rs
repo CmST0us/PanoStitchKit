@@ -1674,7 +1674,28 @@ impl MetalCompensation {
         };
         let first = locked.upload(shared, "blend.first", a, false)?;
         let second = locked.upload(shared, "blend.second", b, false)?;
-        let out = locked.cache.buffer("blend.output", w * h * 4)?;
+        let mut result = if consuming {
+            ImageBuffer::default()
+        } else {
+            ImageBuffer::allocate(a.descriptor)?
+        };
+        // The owned output lives through synchronous completion. If Metal can borrow its
+        // full pages, write straight into it and skip a full-resolution readback.
+        let destination = result.pixels.as_mut_ptr().cast::<c_void>();
+        let direct = if consuming {
+            ptr::null_mut()
+        } else {
+            // SAFETY: nothing accesses these initialized pixels until the command completes.
+            unsafe { borrow_shared_buffer(context.device(), destination, result.pixels.len()) }
+        };
+        let out = if direct.is_null() {
+            locked.cache.buffer("blend.output", w * h * 4)?
+        } else {
+            MappedBuffer {
+                buffer: direct,
+                contents: destination,
+            }
+        };
         let mut normalized = [0.0_f32; 256];
         for (i, value) in normalized.iter_mut().enumerate() {
             *value = i as f32 / 255.0;
@@ -1713,13 +1734,13 @@ impl MetalCompensation {
             Some(command) => encode(command)?,
             None => run_command(context, "ordinary Metal compensated blend", encode)?,
         }
-        if consuming {
-            return Ok(ImageBuffer::default());
+        if !consuming && direct.is_null() {
+            // SAFETY: the completed dispatch wrote this packed RGBA8 buffer. The cache
+            // lock keeps it alive and prevents reuse while copying into the owned result.
+            let pixels =
+                unsafe { std::slice::from_raw_parts(out.contents.cast::<u8>(), w * h * 4) };
+            result.pixels.copy_from_slice(pixels);
         }
-        let mut result = ImageBuffer::allocate(a.descriptor)?;
-        // SAFETY: 输出缓冲至少 `w * h * 4` 字节，命令已完成。
-        let pixels: Vec<u8> = unsafe { read_buffer(out.contents, w * h * 4) };
-        result.pixels.copy_from_slice(&pixels);
         Ok(result)
     }
 }

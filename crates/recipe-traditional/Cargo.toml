@@ -11,7 +11,7 @@ publish.workspace = true
 default = []
 cuda = ["gles", "dep:pano-provider-nvidia"]
 gles = ["dep:pano-provider-gles"]
-metal = ["dep:pano-provider-metal", "dep:pano-objc"]
+metal = ["dep:pano-provider-metal", "dep:pano-objc", "pano-recipe-studio/metal"]
 
 [dependencies]
 pano-core = { path = "../core" }

@@ -94,6 +94,12 @@ pub fn owned_ai_warped_views(value: Result<FlowWarpedPair>) -> Result<AiWarpedVi
 /// 实现可能在多个持有者之间共享（C++ 的 `shared_ptr<AiImageProcessing>`），因此方法收
 /// `&self`，需要可变状态的后端自行加锁。
 pub trait AiImageProcessing: Send + Sync {
+    /// Whether warp and compensated blend can operate directly on BGRA8 seam inputs,
+    /// preserving their channel order throughout both operations.
+    fn supports_bgra_composition(&self) -> bool {
+        false
+    }
+
     /// 准备模型输入。
     ///
     /// # Errors

@@ -4476,7 +4476,7 @@ $L__BB15_59:
 {
 	.reg .pred 	%p<4>;
 	.reg .b16 	%rs<3>;
-	.reg .f32 	%f<11>;
+	.reg .f32 	%f<13>;
 	.reg .b32 	%r<26>;
 	.reg .b64 	%rd<47>;
 
@@ -4544,16 +4544,18 @@ $L__BB16_6:
 $L__BB16_7:
 	cvt.u32.u64 	%r18, %rd46;
 	cvt.rn.f32.s32 	%f5, %r18;
-	div.rn.f32 	%f6, %f5, %f1;
-	cvt.rmi.f32.f32 	%f7, %f6;
-	cvt.rzi.s32.f32 	%r19, %f7;
+	add.f32 	%f6, %f5, 0f3F000000;
+	div.rn.f32 	%f7, %f6, %f1;
+	cvt.rmi.f32.f32 	%f8, %f7;
+	cvt.rzi.s32.f32 	%r19, %f8;
 	add.s32 	%r20, %r1, -1;
 	min.s32 	%r21, %r19, %r20;
 	cvt.u32.u64 	%r22, %rd44;
-	cvt.rn.f32.s32 	%f8, %r22;
-	div.rn.f32 	%f9, %f8, %f2;
-	cvt.rmi.f32.f32 	%f10, %f9;
-	cvt.rzi.s32.f32 	%r23, %f10;
+	cvt.rn.f32.s32 	%f9, %r22;
+	add.f32 	%f10, %f9, 0f3F000000;
+	div.rn.f32 	%f11, %f10, %f2;
+	cvt.rmi.f32.f32 	%f12, %f11;
+	cvt.rzi.s32.f32 	%r23, %f12;
 	add.s32 	%r24, %r2, -1;
 	min.s32 	%r25, %r23, %r24;
 	cvt.s64.s32 	%rd28, %rd45;
@@ -11853,7 +11855,7 @@ $L__BB42_59:
 )
 {
 	.reg .pred 	%p<4>;
-	.reg .f32 	%f<10>;
+	.reg .f32 	%f<12>;
 	.reg .b32 	%r<26>;
 	.reg .b64 	%rd<47>;
 
@@ -11921,16 +11923,18 @@ $L__BB43_6:
 $L__BB43_7:
 	cvt.u32.u64 	%r18, %rd46;
 	cvt.rn.f32.s32 	%f3, %r18;
-	div.rn.f32 	%f4, %f3, %f1;
-	cvt.rmi.f32.f32 	%f5, %f4;
-	cvt.rzi.s32.f32 	%r19, %f5;
+	add.f32 	%f4, %f3, 0f3F000000;
+	div.rn.f32 	%f5, %f4, %f1;
+	cvt.rmi.f32.f32 	%f6, %f5;
+	cvt.rzi.s32.f32 	%r19, %f6;
 	add.s32 	%r20, %r1, -1;
 	min.s32 	%r21, %r19, %r20;
 	cvt.u32.u64 	%r22, %rd44;
-	cvt.rn.f32.s32 	%f6, %r22;
-	div.rn.f32 	%f7, %f6, %f2;
-	cvt.rmi.f32.f32 	%f8, %f7;
-	cvt.rzi.s32.f32 	%r23, %f8;
+	cvt.rn.f32.s32 	%f7, %r22;
+	add.f32 	%f8, %f7, 0f3F000000;
+	div.rn.f32 	%f9, %f8, %f2;
+	cvt.rmi.f32.f32 	%f10, %f9;
+	cvt.rzi.s32.f32 	%r23, %f10;
 	add.s32 	%r24, %r2, -1;
 	min.s32 	%r25, %r23, %r24;
 	cvt.s64.s32 	%rd28, %rd45;
@@ -11945,11 +11949,11 @@ $L__BB43_7:
 	cvta.to.global.u64 	%rd37, %rd16;
 	shl.b64 	%rd38, %rd36, 2;
 	add.s64 	%rd39, %rd37, %rd38;
-	ld.global.f32 	%f9, [%rd39];
+	ld.global.f32 	%f11, [%rd39];
 	cvta.to.global.u64 	%rd40, %rd17;
 	shl.b64 	%rd41, %rd1, 2;
 	add.s64 	%rd42, %rd40, %rd41;
-	st.global.f32 	[%rd42], %f9;
+	st.global.f32 	[%rd42], %f11;
 
 $L__BB43_8:
 	ret;

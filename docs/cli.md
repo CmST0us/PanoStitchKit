@@ -145,10 +145,10 @@ pano-export <输入.osv> <输出.mp4> \
 | `--cpu-preparation` | 高精度前处理使用主机实现 |
 | `--cpu-model-io` | 高精度模型张量转换使用主机实现 |
 | `--serial-model-preparation` | 等 NNFlow 完成后再打包下一批输入 |
-| `--inference-prefetch` | 跨帧预取预处理与推理，需要同时开启高精度和解码流水线；在 Apple 平台上自动拆分为三引擎异步流水线（`pano-decode` 解码+PanoRect+成对 Prepare → `pano-prefetch` 纯 ANE 推理 → 主线程 GPU 后处理+编码），同时兼容 `--reframe` 单目跳过 |
+| `--inference-prefetch` | 开启高精度跨帧预取，使下一帧的解码、预处理和模型推理与当前帧的合成、编码重叠。使用 Core ML 的 AI 光流默认开启预取，支持 `--reframe`。可用 `--serial` 关闭流水线 |
 | `--flow-compute <all\|gpu\|ane\|cpu>` | 高精度 NNFlow 使用的计算单元，默认 `all`。`gpu` 与 ANE 的结果不逐位一致 |
 | `--native-metal-post` | 高精度 Warp/Blend 改用原生 Metal 实现。结果与默认路径不同 |
-| `--fuse-metal-post` | 把颜色校正与 Blend 合并为单次 Metal 命令缓冲提交，需要 `--native-metal-post` 且开启颜色补偿 |
+| `--fuse-metal-post` | 在同一高精度阶段统计两眼的亮度与颜色、融合原始变形图，并将补偿表交给 Cylinder。需要 `--native-metal-post` 和 GPU 颜色补偿 |
 | `--flow-resample-gather` | 把 NNFlow 中的大批量相关采样改写为有界 gather（Apple Silicon 上会触发 ANE 回退，不推荐） |
 
 ### 1.6 诊断

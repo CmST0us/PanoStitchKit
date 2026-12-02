@@ -298,8 +298,8 @@ extern "C" __global__ void upsample_nearest_##suffix(const void* x, void* out, i
     if(i>=total) return; \
     int ow=i%OW; i64 r=i/OW; \
     int oh=r%OH; int nc=r/OH; \
-    int ih=min((int)floorf(oh/sh),Hh-1); \
-    int iw=min((int)floorf(ow/sw),W-1); \
+    int ih=min((int)floorf((oh+0.5f)/sh),Hh-1); \
+    int iw=min((int)floorf((ow+0.5f)/sw),W-1); \
     st((T*)out,i,ld((const T*)x,((i64)nc*Hh+ih)*W+iw)); \
 } \
 extern "C" __global__ void upsample_bilinear_##suffix(const void* x, void* out, int NC, int Hh, int W, \

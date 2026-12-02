@@ -105,8 +105,6 @@ impl Provider {
             include_str!("high_precision_gpu/post.glsl"),
         )?;
         let mut cache = GlesResourceCache::new(gl.loaded_api()?);
-        let table: Vec<f32> = (0..256).map(|i| i as f32 / 255.).collect();
-        cache.upload_buffer("byte_normalization", GL_SHADER_STORAGE_BUFFER, &table)?;
         let axis: Vec<f32> = (0..7680)
             .map(|x| x as f32 * 767. / 7679.)
             .chain((0..768).map(|y| y as f32 * 95. / 767.))
@@ -303,36 +301,19 @@ impl ComputeProviding for Provider {
         let frame = stats.analyze_texture_pair(compensation, r.output, warped)?;
         let gl = self.ctx.lock().map_err(|_| poisoned())?;
         gl.make_current()?;
-        let mut gains = Vec::with_capacity(2 * (h + 7 * w) as usize);
-        for i in 0..2 {
-            gains.extend_from_slice(&frame.parameters.vertical_alpha[i]);
-            gains.extend_from_slice(&frame.parameters.horizontal_factors[i]);
-            gains.extend_from_slice(&frame.parameters.edge_gains[i]);
-        }
+        // Step B consumes the original warped textures. The solved gains are
+        // published below for the cylinder projection.
         api.use_program(*post);
-        cache.upload_buffer("gains", GL_SHADER_STORAGE_BUFFER, &gains)?;
-        buffer(&api, cache, "gains", 2, gains.len() * 4)?;
-        buffer(&api, cache, "byte_normalization", 3, 1024)?;
         buffer(&api, cache, "align_corners", 1, (w + h) as usize * 4)?;
         mask.transfer(&[models.tensor("blend_mask")?])?;
         api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 0, mask.buffer());
         api.uniform_1i(api.get_uniform_location(*post, "field_start"), 0);
-        let effective = if w as f32 * 0.038 < h as f32 {
-            (h as f32 * 0.5 + (w as f32 * 0.019) as u32 as f32) as i32
-        } else {
-            h as i32
-        };
         bind_sampler(&api, *post, "first_image", 0, warped[0]);
         bind_sampler(&api, *post, "second_image", 1, warped[1]);
         api.uniform_1i(api.get_uniform_location(*post, "stage"), 1);
-        api.uniform_1i(api.get_uniform_location(*post, "effective"), effective);
-        api.uniform_1f(
-            api.get_uniform_location(*post, "inverse_height"),
-            pano_provider_host::metal_fast_reciprocal(effective as f32),
-        );
         target(&api, dest);
         dispatch(&api, w, h);
-        check_gl_error(&api, "high precision corrected blend")?;
+        check_gl_error(&api, "high precision blend")?;
         let ready = publish_fence(&api, gl.display())?;
         self.tables
             .lock()
@@ -458,7 +439,7 @@ pub fn exchange(session: &PanoramaSession) -> Result<SharedCompensationTableExch
 struct Binding(SharedCompensationTableExchange);
 impl StageBinding for Binding {
     fn bind(&self, frames: &FrameSet, produced: &StageOutputs) -> Result<StageInputs> {
-        let input = crate::high_precision::WarpBinding.bind(frames, produced)?;
+        let input = crate::high_precision::WarpBinding::default().bind(frames, produced)?;
         self.0.lock().map_err(|_| poisoned())?.expect(frames.id());
         Ok(input)
     }

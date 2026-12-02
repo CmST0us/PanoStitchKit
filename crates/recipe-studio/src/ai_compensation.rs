@@ -842,6 +842,56 @@ impl CompensationTableExchange {
 mod optical_flow_tests {
     use super::*;
 
+    #[cfg(all(target_vendor = "apple", feature = "metal"))]
+    #[test]
+    fn metal_ai_flow_statistics_preserve_compensation_across_frames() -> Result<()> {
+        use crate::metal_compensation::MetalCompensation;
+        use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};
+        use pano_provider_host::ImageBuffer;
+
+        let (w, h) = (1920, 64);
+        let desc = ImageDescriptor {
+            width: w,
+            height: h,
+            channels: ChannelOrder::Bgra,
+            sample: SampleType::Unorm8,
+            bits_per_sample: 8,
+            has_alpha: true,
+            ..Default::default()
+        };
+        let mut eyes = [ImageBuffer::allocate(desc)?, ImageBuffer::allocate(desc)?];
+        let mut host = AiCompensationDriver::create(w as usize, h as usize, false, 0, None)?;
+        let stats = MetalCompensation::create(false, true)?.shared_statistics();
+        let mut metal = AiCompensationDriver::create(w as usize, h as usize, false, 0, Some(stats))?;
+        for frame in 0..3 {
+            for (eye, image) in eyes.iter_mut().enumerate() {
+                for (i, pixel) in image.pixels.chunks_exact_mut(4).enumerate() {
+                    let (x, y) = (i % w as usize, i / w as usize);
+                    let phase = x / 8 + y * 3 + frame * 7;
+                    let delta = (eye * (1 + x / 200)) as u8;
+                    let alpha = match (x + y + eye * 3) % 160 {
+                        0..=9 => 0,
+                        10..=11 => 128,
+                        12..=15 => 252,
+                        16..=19 => 253,
+                        _ => 255,
+                    };
+                    pixel.copy_from_slice(&[
+                        ((phase * 3) as u8).saturating_sub(delta),
+                        phase as u8,
+                        ((phase / 2 + y) as u8).saturating_add(delta),
+                        alpha,
+                    ]);
+                }
+            }
+            let expected = host.analyze(&eyes[0].span(), &eyes[1].span())?;
+            let actual = metal.analyze(&eyes[0].span(), &eyes[1].span())?;
+            assert!(actual.parameters == expected.parameters, "blend gains at frame {frame}");
+            assert!(actual.tables == expected.tables, "cylinder tables at frame {frame}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn optical_flow_measures_edges_after_correcting_the_statistics_images() -> Result<()> {
         use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};

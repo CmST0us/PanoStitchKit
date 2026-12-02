@@ -5,7 +5,7 @@
 //! 复刻 `PostProcesser+WithoutBlending` 与 `PostProcesser+OnlyBlending` 算子图的全部数值细节：
 //! - 四次低分辨 `resample` 使用 `align_corners = false` + `GridSamplePadding::Border`；
 //! - 两次全尺寸 `resample` 使用 `align_corners = true` + `GridSamplePadding::Reflection`；
-//! - 9 抽头修补核（`σ = 1.7`）与 3 抽头融合核（`σ = 0.8`）由归一化高斯公式算出。
+//! - 修补遮罩使用 9 抽头高斯核，融合遮罩使用模型原始的 3×3 卷积权重。
 
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_host::{GridSampleOptions, GridSamplePadding, grid_sample_bilinear};
@@ -37,6 +37,16 @@ const FLOW_HALF: f32 = 0.5;
 
 const RAMP_ZERO_ROW: usize = 57;
 const RAMP_STEPS: usize = 18;
+
+// FP32 coefficients shared by the three OnlyBlending model packages.
+const CORNER: f32 = f32::from_bits(0x3d69_f4d5);
+const EDGE: f32 = f32::from_bits(0x3dff_80fc);
+const CENTER: f32 = f32::from_bits(0x3e8b_8497);
+pub(crate) const BLEND_KERNEL: [[f32; 3]; 3] = [
+    [CORNER, EDGE, CORNER],
+    [EDGE, CENTER, EDGE],
+    [CORNER, EDGE, CORNER],
+];
 
 /// [`warp_post_process`] 的输入请求。
 #[derive(Clone, Copy, Debug)]
@@ -111,7 +121,7 @@ pub fn repair_kernel_taps() -> [f32; 9] {
     gaussian_taps::<9>(1.7)
 }
 
-/// 融合阶段 `3×3` 深度可分离卷积核的一维因子（`σ = 0.8` 的归一化高斯，3 抽头）。
+/// 融合高斯的一维参考系数（`σ = 0.8`，3 抽头）。模型卷积使用独立舍入的二维权重。
 #[must_use]
 pub fn blend_kernel_taps() -> [f32; 3] {
     gaussian_taps::<3>(0.8)
@@ -230,10 +240,11 @@ fn min_filter_and_upsample(source: &[f32], channels: usize) -> Vec<f32> {
         let input = &pooled
             [channel * pooled_height * pooled_width..(channel + 1) * pooled_height * pooled_width];
         let out = &mut eroded[channel * PLANE..(channel + 1) * PLANE];
+        // Core ML nearest-neighbor upsampling samples at the destination pixel center.
         for row in 0..HEIGHT {
-            let source_row = (row * pooled_height / HEIGHT).min(pooled_height - 1);
+            let source_row = (2 * row + 1) * pooled_height / (2 * HEIGHT);
             for column in 0..WIDTH {
-                let source_column = (column * pooled_width / WIDTH).min(pooled_width - 1);
+                let source_column = (2 * column + 1) * pooled_width / (2 * WIDTH);
                 out[row * WIDTH + column] = input[source_row * pooled_width + source_column];
             }
         }
@@ -298,6 +309,28 @@ fn separable_blur(source: &[f32], channels: usize, taps: &[f32]) -> Vec<f32> {
         }
     }
     result
+}
+
+fn blur_blend_weights(source: &[f32]) -> Vec<f32> {
+    let mut output = vec![0.0; source.len()];
+    for (src, dst) in source
+        .chunks_exact(PLANE)
+        .zip(output.chunks_exact_mut(PLANE))
+    {
+        for (i, pixel) in dst.iter_mut().enumerate() {
+            let (x, y) = ((i % WIDTH) as isize, (i / WIDTH) as isize);
+            for (dy, taps) in BLEND_KERNEL.iter().enumerate() {
+                let row = reflect_coord(y + dy as isize - 1, HEIGHT as isize) * WIDTH;
+                let mut sum = 0.0;
+                for (dx, &tap) in taps.iter().enumerate() {
+                    let col = reflect_coord(x + dx as isize - 1, WIDTH as isize);
+                    sum = tap.mul_add(src[row + col], sum);
+                }
+                *pixel += sum;
+            }
+        }
+    }
+    output
 }
 
 fn close_seam(flow: &mut [f32]) {
@@ -524,8 +557,7 @@ pub fn blend_post_process(request: &BlendRequest<'_>) -> Result<Vec<f32>> {
         }
     }
 
-    let taps = blend_kernel_taps();
-    let blurred = separable_blur(&weight, 3, &taps);
+    let blurred = blur_blend_weights(&weight);
 
     let mut stitched = vec![0.0f32; 3 * high_plane];
     for channel in 0..3 {
@@ -543,4 +575,84 @@ pub fn blend_post_process(request: &BlendRequest<'_>) -> Result<Vec<f32>> {
         }
     }
     Ok(stitched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_blend_weight_matches_the_only_blending_model() {
+        // Core ML's convolution of ones differs by two ULP from 1.0. This
+        // rounds differently when the resulting blend is converted to bytes.
+        let weights = blur_blend_weights(&vec![1.0; PLANE]);
+        assert!(weights.iter().all(|v| v.to_bits() == 0x3f7f_fffe));
+    }
+
+    #[test]
+    fn eroded_mask_resamples_pixel_centers_at_holes_and_borders() {
+        let mut mask = vec![1.0; PLANE];
+        mask[7 * WIDTH + 7] = 0.0;
+        mask[PLANE - 1] = 0.0;
+        let eroded = min_filter_and_upsample(&mask, 1);
+        // The first hole affects pooled columns and rows 1..=7. At the
+        // 762×90 → 768×96 resize this covers output columns 1..=7, rows 1..=8.
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let interior_hole = (1..=7).contains(&x) && (1..=8).contains(&y);
+                let last_pixel = x == WIDTH - 1 && y == HEIGHT - 1;
+                assert_eq!(eroded[y * WIDTH + x] == 0.0, interior_hole || last_pixel);
+            }
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn metal_blend_samples_the_same_mask_edges_as_the_host() -> Result<()> {
+        use crate::{MetalPost, pack_tensor, unpack_tensor};
+        use pano_contracts::{ChannelOrder, ImageDescriptor};
+        use pano_provider_host::ImageBuffer;
+
+        let (width, height) = (769, HEIGHT);
+        let descriptor = ImageDescriptor {
+            width: width as u32,
+            height: height as u32,
+            channels: ChannelOrder::Bgra,
+            has_alpha: true,
+            ..ImageDescriptor::default()
+        };
+        let mut upper = ImageBuffer::allocate(descriptor)?;
+        let mut lower = ImageBuffer::allocate(descriptor)?;
+        upper.pixels.fill(255);
+        lower.pixels.fill(0);
+        for pixel in lower.pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let masks = [
+            (0..3 * PLANE)
+                .map(|i| if i % PLANE == 7 * WIDTH + 7 { 0.0 } else { 1.0 })
+                .collect(),
+            vec![1.0; 3 * PLANE],
+        ];
+        let images = [upper.span(), lower.span()];
+        let mut actual = ImageBuffer::allocate(descriptor)?;
+        MetalPost::create()?.blend(&images, &masks, &mut actual.pixels, actual.row_stride)?;
+        let reference = blend_post_process(&BlendRequest {
+            warped_image_00: &pack_tensor(&images[0], false)?,
+            warped_image_01: &pack_tensor(&images[1], false)?,
+            warped_mask_00: &masks[0],
+            warped_mask_01: &masks[1],
+            width,
+            height,
+        })?;
+        let reference = unpack_tensor(&reference, width, height, ChannelOrder::Bgra)?;
+        assert!(
+            actual
+                .pixels
+                .iter()
+                .zip(reference.pixels)
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        );
+        Ok(())
+    }
 }

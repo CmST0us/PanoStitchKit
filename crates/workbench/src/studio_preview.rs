@@ -713,7 +713,6 @@ kernel void psk_preview_fused_p010(
 
     /// 光度补偿（7 表 CPST）会话状态。
     struct CompensationState {
-        metal: MetalCompensation,
         session: AiCompensationSession,
         last_frame: Option<usize>,
         last_analyze_frame: Option<usize>,
@@ -730,7 +729,6 @@ kernel void psk_preview_fused_p010(
             let metal = MetalCompensation::create(true, true)?;
             let session = AiCompensationSession::new(false, 0, Some(metal.shared_statistics()));
             Ok(Self {
-                metal,
                 session,
                 last_frame: None,
                 last_analyze_frame: None,
@@ -1638,7 +1636,7 @@ kernel void psk_preview_fused_p010(
             let warped_spans = [bank.warped_upper.span(), bank.warped_lower.span()];
             let (seam_slice, seam_stride) = bank.seam.as_mut_slice();
 
-            // 4. 光度补偿（7 表 CPST）+ 原生 Metal 融合（单命令缓冲零拷贝）
+            // 4. 分析逐列柱面补偿表；模型使用原始 warp 图像融合。
             if achromatization {
                 if self.compensation.is_none() {
                     self.compensation = Some(CompensationState::create()?);
@@ -1660,27 +1658,7 @@ kernel void psk_preview_fused_p010(
                     }
                     if let Some(analyzed) = comp.cached_frame.as_ref() {
                         let t5 = std::time::Instant::now();
-                        let metal_comp = comp.metal.clone();
-                        let params = &analyzed.parameters;
-                        hp.post.blend_produced(
-                            &warped_spans,
-                            &warped_masks,
-                            seam_slice,
-                            seam_stride,
-                            &|consume| {
-                                let mut adapter = |ctx: &MetalContext,
-                                                   cmd: MetalObject,
-                                                   bufs: [MetalObject; 2]| {
-                                    consume(ctx, cmd, &bufs)
-                                };
-                                metal_comp.correct_and_consume(
-                                    &warped_spans[0],
-                                    &warped_spans[1],
-                                    params,
-                                    &mut adapter,
-                                )
-                            },
-                        )?;
+                        hp.post.blend(&warped_spans, &warped_masks, seam_slice, seam_stride)?;
                         if profile_enabled() {
                             eprintln!(
                                 "[studio_hp] prep={:.2}ms backbone={:.2}ms flow={:.2}ms warp={:.2}ms cpst_analyze={:.2}ms(re={need_analyze}) blend={:.2}ms",

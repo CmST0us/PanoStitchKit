@@ -21,7 +21,7 @@
 //! 产品的 `aiStitchSeams` 每次都在 AI warp 之后刷新边界，没有静态边界那条路。这里照样不
 //! 提供——加一个“沿用上次边界”的开关等于发明产品没有的行为。
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use pano_contracts::{ChannelOrder, bytes_per_pixel};
 use pano_core::profile::ProfileScope;
@@ -179,70 +179,116 @@ fn resize_validity_mask(source: &ImageSpan<'_>, width: usize, height: usize) -> 
         return Ok(vec![255u8; width * height]);
     }
     source.validate()?;
-    let mut w = source.descriptor.width as usize;
-    let mut h = source.descriptor.height as usize;
-    let mut alpha = (0..h)
-        .flat_map(|y| source.row(y)[..w * 4].chunks_exact(4).map(|p| p[3]))
-        .collect::<Vec<_>>();
-    // The seam finder receives the alpha plane from the model-input pyramid.
-    // Each Metal render pass quantizes its output before the next pass samples it.
-    if h > 4 * AI_FLOW_INPUT_HEIGHT {
-        while h >= 4 * AI_FLOW_INPUT_HEIGHT {
-            let (dw, dh) = ((w / 2).max(1), h / 2);
-            alpha = resample_seam_alpha(&alpha, w, h, dw, dh, true);
-            (w, h) = (dw, dh);
-        }
-    }
-    let model = resample_seam_alpha(
-        &alpha,
-        w,
-        h,
-        AI_FLOW_INPUT_WIDTH,
-        AI_FLOW_INPUT_HEIGHT,
-        false,
+    let (mut w, mut h) = (
+        source.descriptor.width as usize,
+        source.descriptor.height as usize,
     );
-    Ok(resample_seam_alpha(
-        &model,
-        AI_FLOW_INPUT_WIDTH,
-        AI_FLOW_INPUT_HEIGHT,
-        width,
-        height,
+    let interleaved_alpha = MaskSpan {
+        data: &source.data[3..],
+        width: w,
+        height: h,
+        row_stride: source.row_stride,
+    };
+    let model_size = (AI_FLOW_INPUT_WIDTH, AI_FLOW_INPUT_HEIGHT);
+    // Each render pass quantizes to UNorm8 before the next pass samples it.
+    let model = if h > 4 * AI_FLOW_INPUT_HEIGHT {
+        let mut level = if h >= 8 * AI_FLOW_INPUT_HEIGHT && w % 4 == 0 && h % 4 == 0 {
+            w /= 4;
+            h /= 4;
+            quarter_seam_alpha(source, w, h)
+        } else {
+            w = (w / 2).max(1);
+            h /= 2;
+            resample_seam_alpha::<4>(interleaved_alpha, (w, h), true)
+        };
+        while h >= 4 * AI_FLOW_INPUT_HEIGHT {
+            let next = ((w / 2).max(1), h / 2);
+            level = resample_seam_alpha::<1>(packed_mask(&level, w, h), next, true);
+            (w, h) = next;
+        }
+        resample_seam_alpha::<1>(packed_mask(&level, w, h), model_size, false)
+    } else {
+        resample_seam_alpha::<4>(interleaved_alpha, model_size, false)
+    };
+    Ok(resample_seam_alpha::<1>(
+        packed_mask(&model, model_size.0, model_size.1),
+        (width, height),
         true,
     ))
 }
 
-fn resample_seam_alpha(
-    src: &[u8],
-    w: usize,
-    h: usize,
-    dw: usize,
-    dh: usize,
+fn packed_mask(data: &[u8], width: usize, height: usize) -> MaskSpan<'_> {
+    MaskSpan {
+        data,
+        width,
+        height,
+        row_stride: width,
+    }
+}
+
+fn quantize_seam_alpha(v: f32, half: bool) -> u8 {
+    use pano_core::half::{decode_binary16, encode_binary16};
+    let normalized = v / 255.0;
+    let sampled = if half {
+        decode_binary16(encode_binary16(normalized))
+    } else {
+        normalized
+    };
+    // Use the exact UNorm8 rounding, including values slightly to either side of a tie.
+    (f64::from(sampled) * 255.0).round_ties_even() as u8
+}
+
+fn alpha_quad_lut(half: bool) -> &'static [u8; 1021] {
+    static HALF: LazyLock<[u8; 1021]> =
+        LazyLock::new(|| std::array::from_fn(|i| quantize_seam_alpha(i as f32 * 0.25, true)));
+    static FLOAT: LazyLock<[u8; 1021]> =
+        LazyLock::new(|| std::array::from_fn(|i| quantize_seam_alpha(i as f32 * 0.25, false)));
+    if half { &HALF } else { &FLOAT }
+}
+
+// Reduce 4×4 RGBA/BGRA tiles with the same two half-precision quantizations as separate
+// render passes. This reads each source row once and avoids two full intermediate planes.
+fn quarter_seam_alpha(source: &ImageSpan<'_>, width: usize, height: usize) -> Vec<u8> {
+    let lut = alpha_quad_lut(true);
+    let mut output = vec![0; width * height];
+    pano_provider_host::parallel_for_each_row_mut(&mut output, width, height, |y, row| {
+        let tiles = |dy| source.row(4 * y + dy)[..width * 16].chunks_exact(16);
+        let pair = |a: &[u8], b: &[u8], x: usize| {
+            usize::from(
+                lut[usize::from(a[x])
+                    + usize::from(a[x + 4])
+                    + usize::from(b[x])
+                    + usize::from(b[x + 4])],
+            )
+        };
+        for (dst, ((a, b), (c, d))) in row
+            .iter_mut()
+            .zip(tiles(0).zip(tiles(1)).zip(tiles(2).zip(tiles(3))))
+        {
+            *dst = lut[pair(a, b, 3) + pair(a, b, 11) + pair(c, d, 3) + pair(c, d, 11)];
+        }
+    });
+    output
+}
+
+fn resample_seam_alpha<const STEP: usize>(
+    src: MaskSpan<'_>,
+    (dw, dh): (usize, usize),
     half: bool,
 ) -> Vec<u8> {
-    use pano_core::half::{decode_binary16, encode_binary16};
-    let quantize = |v: f32| {
-        let normalized = v / 255.0;
-        let sampled = if half {
-            decode_binary16(encode_binary16(normalized))
-        } else {
-            normalized
-        };
-        // A UNorm8 attachment rounds the normalized sample directly. A float32
-        // product can turn a value just above or below a half-code into an exact tie.
-        (f64::from(sampled) * 255.0).round_ties_even() as u8
-    };
+    let (w, h) = (src.width, src.height);
     let mut output = vec![0; dw * dh];
     if w == dw * 2 && h == dh * 2 {
-        let lut: [u8; 1021] = std::array::from_fn(|sum| quantize(sum as f32 * 0.25));
+        let lut = alpha_quad_lut(half);
         pano_provider_host::parallel_for_each_row_mut(&mut output, dw, dh, |y, row| {
-            let a = &src[2 * y * w..];
-            let b = &a[w..];
+            let a = &src.data[2 * y * src.row_stride..];
+            let b = &a[src.row_stride..];
             for (x, dst) in row.iter_mut().enumerate() {
-                let i = 2 * x;
+                let i = 2 * x * STEP;
                 *dst = lut[usize::from(a[i])
-                    + usize::from(a[i + 1])
+                    + usize::from(a[i + STEP])
                     + usize::from(b[i])
-                    + usize::from(b[i + 1])];
+                    + usize::from(b[i + STEP])];
             }
         });
     } else {
@@ -257,11 +303,12 @@ fn resample_seam_alpha(
             let (j, k, t) = axis(y, h, dh);
             for (dst, &(a, b, u)) in row.iter_mut().zip(&xs) {
                 let sample = |iy| {
-                    let left = f32::from(src[iy * w + a]);
-                    left + u * (f32::from(src[iy * w + b]) - left)
+                    let row = &src.data[iy * src.row_stride..];
+                    let left = f32::from(row[a * STEP]);
+                    left + u * (f32::from(row[b * STEP]) - left)
                 };
                 let top = sample(j);
-                *dst = quantize(top + t * (sample(k) - top));
+                *dst = quantize_seam_alpha(top + t * (sample(k) - top), half);
             }
         });
     }
@@ -436,6 +483,27 @@ pub fn compose_ai_seam_with_caps(
     Ok(output)
 }
 
+// Called after both wide images and the runtime geometry have been validated. Without
+// caps, a tightly packed core with matching metadata is already the final output.
+fn finish_ai_seam(
+    upper: &ImageSpan<'_>,
+    lower: &ImageSpan<'_>,
+    core: ImageBuffer,
+    geometry: &AiRuntimeSeamGeometry,
+) -> Result<ImageBuffer> {
+    let descriptor = upper.descriptor;
+    let row_bytes =
+        descriptor.width as usize * bytes_per_pixel(descriptor.sample, descriptor.channels);
+    if geometry.cap_height == 0
+        && core.descriptor == descriptor
+        && core.row_stride == row_bytes
+        && core.pixels.len() == row_bytes * descriptor.height as usize
+    {
+        return Ok(core);
+    }
+    compose_ai_seam_with_caps(upper, lower, &core.span(), geometry)
+}
+
 pub(crate) fn find_flow_seam(
     upper_core: &ImageSpan<'_>,
     lower_core: &ImageSpan<'_>,
@@ -568,7 +636,9 @@ pub fn stitch_ai_flow_seams_with_flow(
     }
     if upper.descriptor.sample != lower.descriptor.sample
         || upper.descriptor.channels != lower.descriptor.channels
-        || upper.descriptor.channels != ChannelOrder::Rgba
+        || !(upper.descriptor.channels == ChannelOrder::Rgba
+            || upper.descriptor.channels == ChannelOrder::Bgra
+                && options.column_compensation.is_some())
     {
         return Err(make_error(
             ErrorCode::Unsupported,
@@ -680,8 +750,7 @@ pub fn stitch_ai_flow_seams_with_flow(
                 )?
             }
         };
-        let composed_seam =
-            compose_ai_seam_with_caps(upper, lower, &blended_core.span(), &geometry)?;
+        let composed_seam = finish_ai_seam(upper, lower, blended_core, &geometry)?;
         translate_mask_boundaries(
             &mut compensated_bounds,
             cap_height,
@@ -736,7 +805,7 @@ pub fn stitch_ai_flow_seams_with_flow(
         blend.seam_row.clone_from(&seam_row);
     }
     let blended_core = blend_warped_by_mode(&first_warped, &second_warped, &boundaries, &blend)?;
-    let composed = compose_ai_seam_with_caps(upper, lower, &blended_core.span(), &geometry)?;
+    let composed = finish_ai_seam(upper, lower, blended_core, &geometry)?;
 
     translate_mask_boundaries(
         &mut boundaries,
@@ -858,17 +927,172 @@ mod tests {
     use pano_contracts::ImageDescriptor;
 
     #[test]
+    fn compensated_bgra_matches_swizzled_rgba_on_padded_seams() -> Result<()> {
+        use crate::ai_compensation::AiCompensationDriver;
+        use pano_provider_host::{FlowBuffer, reorder_red_blue};
+
+        let (width, height) = (1921, 193);
+        let grid = FlowBuffer {
+            width: 480,
+            height: 48,
+            row_stride: 960,
+            values: [0.25, -0.5].repeat(480 * 48),
+        };
+        let flow = AiFlowResult {
+            source_width: width,
+            source_height: height,
+            computation_width: grid.width,
+            computation_height: grid.height,
+            flow_scale_w: width as f32 / grid.width as f32,
+            flow_scale_h: height as f32 / grid.height as f32,
+            first_to_second_grid: grid.clone(),
+            second_to_first_grid: grid.clone(),
+            alignment_grid: grid,
+            flow_thresholds: vec![2.0; width],
+            ..AiFlowResult::default()
+        };
+        let stride = width * 4 + 7;
+        let eyes = [0, 1].map(|eye| {
+            let mut buffer = ImageBuffer {
+                descriptor: ImageDescriptor {
+                    width: width as u32,
+                    height: height as u32,
+                    channels: ChannelOrder::Bgra,
+                    has_alpha: true,
+                    ..ImageDescriptor::default()
+                },
+                pixels: vec![17; stride * (height - 1) + width * 4],
+                row_stride: stride,
+            };
+            for y in 0..height {
+                for (x, pixel) in buffer.row_mut(y)[..width * 4]
+                    .chunks_exact_mut(4)
+                    .enumerate()
+                {
+                    pixel.copy_from_slice(&[
+                        (x + y + 7 * eye) as u8,
+                        (x / 8 + 3 * y) as u8,
+                        (x / 2 + 22 * eye) as u8,
+                        if y < x % 7 || y + x % 5 >= height {
+                            0
+                        } else {
+                            255
+                        },
+                    ]);
+                }
+            }
+            buffer
+        });
+        let render = |upper: &ImageSpan<'_>, lower: &ImageSpan<'_>| {
+            let mut compensation = AiCompensationDriver::create(width, height, false, 0, None)?;
+            stitch_ai_flow_seams_with_flow(
+                upper,
+                lower,
+                flow.clone(),
+                &mut AiFlowStitchOptions {
+                    column_compensation: Some(&mut compensation),
+                    ..Default::default()
+                },
+            )
+        };
+        let bgra = render(&eyes[0].span(), &eyes[1].span())?;
+        let rgba = render(
+            &reorder_red_blue(&eyes[0].span(), ChannelOrder::Rgba)?.span(),
+            &reorder_red_blue(&eyes[1].span(), ChannelOrder::Rgba)?.span(),
+        )?;
+        assert_eq!(rgba.seam_row, bgra.seam_row);
+        assert_eq!(rgba.boundaries, bgra.boundaries);
+        assert!(rgba.compensation == bgra.compensation);
+        assert!(rgba.seam == reorder_red_blue(&bgra.seam.span(), ChannelOrder::Rgba)?);
+        Ok(())
+    }
+
+    #[test]
+    fn no_cap_output_reuses_only_matching_packed_storage() -> Result<()> {
+        let descriptor = ImageDescriptor {
+            width: 3,
+            height: 2,
+            has_alpha: true,
+            ..ImageDescriptor::default()
+        };
+        let upper = ImageBuffer::allocate(descriptor)?;
+        let mut core = ImageBuffer::allocate(descriptor)?;
+        core.pixels.fill(42);
+        let address = core.pixels.as_ptr();
+        let geometry = calculate_ai_runtime_seam_geometry(2, 1.0, 1.0)?;
+        let out = finish_ai_seam(&upper.span(), &upper.span(), core, &geometry)?;
+        assert_eq!(out.pixels.as_ptr(), address);
+        let padded = ImageBuffer {
+            descriptor,
+            row_stride: 16,
+            pixels: [vec![42; 12], vec![9; 4], vec![42; 12]].concat(),
+        };
+        assert_eq!(
+            finish_ai_seam(&upper.span(), &upper.span(), padded, &geometry)?,
+            out
+        );
+        Ok(())
+    }
+
+    #[test]
     fn seam_alpha_rounds_float_and_half_samples_to_unorm8() {
         let row = [0, 1, 24, 25, 127, 128, 128, 129, 129, 130, 254, 255];
         let pixels = row.repeat(2);
         assert_eq!(
-            resample_seam_alpha(&pixels, 12, 2, 6, 1, false),
+            resample_seam_alpha::<1>(packed_mask(&pixels, 12, 2), (6, 1), false),
             [1, 25, 128, 128, 129, 254]
         );
         assert_eq!(
-            resample_seam_alpha(&pixels, 12, 2, 6, 1, true),
+            resample_seam_alpha::<1>(packed_mask(&pixels, 12, 2), (6, 1), true),
             [0, 24, 128, 128, 129, 255]
         );
+    }
+
+    #[test]
+    fn interleaved_masks_match_separate_alpha_pyramid() -> Result<()> {
+        // Exercise the cutoff, odd sizes, and two exact 2×2 passes. Split planes serve
+        // as the reference, including UNorm8 quantization between every pair of passes.
+        for (width, height) in [(93, 384), (95, 385), (94, 767), (96, 768), (96, 1536)] {
+            let stride = width * 4 + 19;
+            let mut pixels = vec![17; stride * (height - 1) + width * 4];
+            let mut alpha = vec![0; width * height];
+            for (i, value) in alpha.iter_mut().enumerate() {
+                let (x, y) = (i % width, i / width);
+                *value = ((43 * x + 73 * y + (x ^ y) * 11) % 256) as u8;
+                pixels[y * stride + x * 4 + 3] = *value;
+            }
+            let source = ImageSpan {
+                data: &pixels,
+                descriptor: ImageDescriptor {
+                    width: width as u32,
+                    height: height as u32,
+                    channels: ChannelOrder::Bgra,
+                    has_alpha: true,
+                    ..ImageDescriptor::default()
+                },
+                row_stride: stride,
+            };
+            let (mut w, mut h) = (width, height);
+            if h > 4 * AI_FLOW_INPUT_HEIGHT {
+                while h >= 4 * AI_FLOW_INPUT_HEIGHT {
+                    let next = ((w / 2).max(1), h / 2);
+                    alpha = resample_seam_alpha::<1>(packed_mask(&alpha, w, h), next, true);
+                    (w, h) = next;
+                }
+            }
+            let model = resample_seam_alpha::<1>(
+                packed_mask(&alpha, w, h),
+                (AI_FLOW_INPUT_WIDTH, AI_FLOW_INPUT_HEIGHT),
+                false,
+            );
+            let expected = resample_seam_alpha::<1>(
+                packed_mask(&model, AI_FLOW_INPUT_WIDTH, AI_FLOW_INPUT_HEIGHT),
+                (480, 48),
+                true,
+            );
+            assert_eq!(resize_validity_mask(&source, 480, 48)?, expected);
+        }
+        Ok(())
     }
 
     #[test]

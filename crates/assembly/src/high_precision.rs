@@ -19,7 +19,7 @@ use pano_recipe_highprecision::{
     build_high_precision_stage_graph,
 };
 use pano_recipe_studio::{
-    compensate_pair::{COMPENSATE_PAIR_KERNEL, StudioPairCompensation},
+    compensate_pair::{ANALYZE_PAIR_KERNEL, StudioPairCompensation},
     direct_reframe::SharedOq101ReframeSchedule,
     oq101_bindings::{Oq101BindingResources, SharedCompensationTableExchange},
     oq101_configuration::Oq101Configuration,
@@ -42,7 +42,7 @@ pub const K_HIGH_PRECISION_MODELS: &str = "highprecision.coreml.models";
 pub const K_HIGH_PRECISION_WARP_STAGE: StageId = StageId::new(20);
 /// 组合链中 Blend 步骤的 Stage ID。
 pub const K_HIGH_PRECISION_BLEND_STAGE: StageId = StageId::new(21);
-/// 组合链中逐路光度补偿步骤的 Stage ID。
+/// 组合链中用于柱面补偿的双眼统计阶段 ID。
 pub const K_HIGH_PRECISION_COMPENSATE_STAGE: StageId = StageId::new(22);
 
 /// `HighPrecision` 配方素材与参数选项。
@@ -250,7 +250,7 @@ const SEAM_COLUMN_ROI_HALO_PX: u32 = 16;
 /// 每帧高分辨局部接缝列窗口下发回调。
 pub type SeamColumnRoiSink = Arc<dyn Fn(SeamColumnRoi) + Send + Sync>;
 
-/// 逐路光度补偿阶段绑定。
+/// 为两路 warp 图像的光度统计绑定输入和帧号。
 pub struct CompensateBinding {
     exchange: Option<SharedCompensationTableExchange>,
     reframe: Option<SharedOq101ReframeSchedule>,
@@ -475,7 +475,7 @@ pub fn build_high_precision_chain_graph(
     blend.depends_on = vec![K_HIGH_PRECISION_WARP_STAGE];
 
     if fuse_metal_post {
-        blend.name = "HighPrecision Metal compensation + Blend".to_string();
+        blend.name = "HighPrecision Metal analysis + Blend".to_string();
         if let Some(probe) = &mut blend.inference_probe {
             probe.model = COMPENSATED_BLEND_MODEL.to_string();
         }
@@ -484,7 +484,7 @@ pub fn build_high_precision_chain_graph(
     let mut compensate: Option<StageRequirement> = None;
     if options.color_adjust && !fuse_metal_post {
         let probe = ComputeRequest {
-            kernel: COMPENSATE_PAIR_KERNEL.to_string(),
+            kernel: ANALYZE_PAIR_KERNEL.to_string(),
             image_input_count: 2,
             buffer_input_count: 0,
             parameter_bytes: 0,
@@ -493,7 +493,7 @@ pub fn build_high_precision_chain_graph(
 
         let comp = StageRequirement {
             stage: K_HIGH_PRECISION_COMPENSATE_STAGE,
-            name: "HighPrecision 逐路补偿".to_string(),
+            name: "HighPrecision 柱面补偿分析".to_string(),
             capability: capabilities::COMPUTE_PROVIDING,
             output: warp.output,
             output_count: 2,
@@ -602,26 +602,12 @@ pub fn high_precision_attachments_for_session(
     fuse_metal_post: bool,
     reframe: Option<SharedOq101ReframeSchedule>,
 ) -> Vec<HighPrecisionAttachment> {
-    let comp_provider = session
-        .providers()
-        .acquire_named::<dyn ComputeProviding>(K_STUDIO_PAIR_COMPENSATION)
-        .ok();
     let hp_provider = session
         .providers()
         .acquire_named::<dyn InferenceProviding>(K_HIGH_PRECISION_MODELS)
         .ok();
 
-    let comp_roi_sink: Option<SeamColumnRoiSink> = comp_provider.clone().map(|provider| {
-        Arc::new(move |roi: SeamColumnRoi| {
-            if let Some(comp) = provider
-                .as_any()
-                .and_then(|any| any.downcast_ref::<StudioPairCompensation>())
-            {
-                comp.set_column_roi(roi);
-            }
-        }) as SeamColumnRoiSink
-    });
-    let blend_roi_sink: Option<SeamColumnRoiSink> = hp_provider.clone().map(|provider| {
+    let blend_roi_sink: Option<SeamColumnRoiSink> = hp_provider.map(|provider| {
         Arc::new(move |roi: SeamColumnRoi| {
             if let Some(hp) = provider
                 .as_any()
@@ -638,19 +624,10 @@ pub fn high_precision_attachments_for_session(
         binding: Arc::new(WarpBinding::new(reframe.clone())),
     });
     if fuse_metal_post {
-        let fused_sink: Option<SeamColumnRoiSink> = match (comp_roi_sink, blend_roi_sink) {
-            (Some(c), Some(b)) => Some(Arc::new(move |roi: SeamColumnRoi| {
-                c(roi);
-                b(roi);
-            })),
-            (Some(c), None) => Some(c),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
         entries.push(HighPrecisionAttachment {
             stage: K_HIGH_PRECISION_BLEND_STAGE,
             binding: Arc::new(CompensateBinding::with_reframe_and_roi(
-                exchange, reframe, fused_sink,
+                exchange, reframe, blend_roi_sink,
             )),
         });
         return entries;
@@ -658,11 +635,7 @@ pub fn high_precision_attachments_for_session(
     if let Some(ex) = &exchange {
         entries.push(HighPrecisionAttachment {
             stage: K_HIGH_PRECISION_COMPENSATE_STAGE,
-            binding: Arc::new(CompensateBinding::with_reframe_and_roi(
-                Some(ex.clone()),
-                reframe.clone(),
-                comp_roi_sink,
-            )),
+            binding: Arc::new(CompensateBinding::with_reframe(Some(ex.clone()), reframe.clone())),
         });
     }
     entries.push(HighPrecisionAttachment {
@@ -680,11 +653,11 @@ pub fn high_precision_attachments_for_session(
     entries
 }
 
-/// 挂接 `HighPrecision` 逐路补偿表（并在启用 `fuse_metal_post` 时挂载融合补偿回调）。
+/// 为柱面挂接高精度统计表；融合模式在模型 Blend 前收集同一份统计。
 ///
 /// # Errors
 ///
-/// 当会话中找不到逐路补偿提供者、融合模式缺少原生 Metal 句柄或获取失败时返回错误。
+/// 当会话中找不到逐路补偿提供者、融合推理提供者获取失败时返回错误。
 pub fn attach_high_precision_compensation(
     machine: &Machine,
     device: BackendDeviceId,
@@ -716,13 +689,6 @@ pub fn attach_high_precision_compensation(
     if fuse_metal_post {
         #[cfg(target_vendor = "apple")]
         {
-            let metal_comp = comp.metal_compensation().cloned().ok_or_else(|| {
-                Error::new(
-                    domain::RUNTIME,
-                    ErrorCode::NotReady,
-                    "融合补偿需要原生 Metal 光度补偿后端",
-                )
-            })?;
             let inf_provider = session
                 .providers()
                 .acquire_named::<dyn InferenceProviding>(K_HIGH_PRECISION_MODELS)?;
@@ -754,19 +720,13 @@ pub fn attach_high_precision_compensation(
                             "无法取回 StudioPairCompensation 实例",
                         )
                     })?;
-                let gains = comp_ref.analyze_pair(&eyes[0], &eyes[1])?;
+                // Studio analyzes the warped pair on its reduced statistics images.
+                // Step B receives the original Step A pixels; the gains go to Cylinder.
+                comp_ref.analyze_pair(&eyes[0], &eyes[1])?;
                 if post.column_roi().is_skip() {
                     return Ok(());
                 }
-                post.blend_produced(eyes, masks, dst, stride, &|consume| {
-                    let mut adapter =
-                        |ctx: &pano_provider_metal::MetalContext,
-                         cmd: pano_provider_metal::MetalObject,
-                         bufs: [pano_provider_metal::MetalObject; 2]| {
-                            consume(ctx, cmd, &bufs)
-                        };
-                    metal_comp.correct_and_consume(&eyes[0], &eyes[1], &gains, &mut adapter)
-                })
+                post.blend(eyes, masks, dst, stride)
             }))?;
         }
         #[cfg(not(target_vendor = "apple"))]

@@ -21,7 +21,9 @@ kernel void sampleMask(constant P& p [[buffer(0)]],device const float* flow [[bu
  for(uint c=0;c<3;++c){float v=samplePlane(mask+c*N,q,W,H);out[c*N+i]=p.axis?clamp(ceil(v),0.0f,1.0f):v;}
 }
 kernel void erode(constant P& p [[buffer(0)]],device const float* a [[buffer(1)]],device float* out [[buffer(2)]],uint2 g [[thread_position_in_grid]]) {
- if(g.x>=W||g.y>=H)return;uint x=g.x*762/W,y=g.y*90/H;
+ if(g.x>=W||g.y>=H)return;
+ // Core ML selects the nearest pooled texel at the destination pixel center.
+ uint x=(2*g.x+1)*(W-6)/(2*W), y=(2*g.y+1)*(H-6)/(2*H);
  for(uint c=0;c<3;++c){float v=INFINITY;for(uint dy=0;dy<7;++dy)for(uint dx=0;dx<7;++dx)v=min(v,a[c*N+(y+dy)*W+x+dx]);out[c*N+g.y*W+g.x]=v;}
 }
 kernel void repair(constant P& p [[buffer(0)]],device const float* a [[buffer(1)]],device const float* b [[buffer(2)]],device const float* m [[buffer(3)]],device float* out [[buffer(4)]],uint2 g [[thread_position_in_grid]]) {
@@ -48,6 +50,26 @@ kernel void warpImage(constant P& p [[buffer(0)]],device const float* flow [[buf
 kernel void weight(constant P& p [[buffer(0)]],device const float* a [[buffer(1)]],device const float* b [[buffer(2)]],device const float* ramp [[buffer(3)]],device float* out [[buffer(4)]],uint2 g [[thread_position_in_grid]]){
  if(g.x>=W||g.y>=H)return;for(uint c=0;c<3;++c){uint i=c*N+g.y*W+g.x;float v=clamp(ramp[g.y]+(1-b[i]),0.0f,1.0f);float removed=v*(1-a[i]);out[i]=clamp(v-removed,0.0f,1.0f);}
 }
+
+kernel void blurBlendWeight(constant P& p [[buffer(0)]], device const float* weight [[buffer(1)]],
+                            constant float* taps [[buffer(2)]], device float* output [[buffer(3)]],
+                            uint2 g [[thread_position_in_grid]]) {
+    if (g.x >= W || g.y >= H) return;
+    for (uint channel = 0; channel < 3; ++channel) {
+        float total = 0;
+        for (int dy = 0; dy < 3; ++dy) {
+            uint row = channel * N + reflectIndex(int(g.y) + dy - 1, H) * W;
+            float sum = 0;
+            for (int dx = 0; dx < 3; ++dx) {
+                uint x = reflectIndex(int(g.x) + dx - 1, W);
+                sum = fma(taps[dy * 3 + dx], weight[row + x], sum);
+            }
+            total += sum;
+        }
+        output[channel * N + g.y * W + g.x] = total;
+    }
+}
+
 kernel void blendImage(constant P& p [[buffer(0)]],device const float* weight [[buffer(1)]],device const uchar4* a [[buffer(2)]],device const uchar4* b [[buffer(3)]],device uchar4* out [[buffer(4)]],uint2 g [[thread_position_in_grid]]){
  uint cols=p.col_count?p.col_count:p.w;if(g.x>=cols||g.y>=p.h)return;uint x=(p.col_begin+g.x)%p.w;uint i=g.y*p.w+x;float2 q=float2(float(x),float(g.y))*float2(767.0f/float(p.w-1),95.0f/float(p.h-1));float3 va=color(a[i]),vb=color(b[i]);uchar4 pixel(0,0,0,255);for(uint c=0;c<3;++c){float w=samplePlane(weight+(2-c)*N,q,W,H);pixel[c]=quantize(va[c]*w+vb[c]*(1-w));}out[i]=pixel;
 }

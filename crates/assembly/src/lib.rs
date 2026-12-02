@@ -56,7 +56,7 @@ pub use machine::{
 pub use studio::{
     K_STUDIO_CORE_ML_MODEL, K_STUDIO_GPU_KERNELS, K_STUDIO_HOST_AI,
     K_STUDIO_HOST_KERNELS, K_STUDIO_HOST_MODEL, K_STUDIO_METAL_AI,
-    K_STUDIO_NPU_MODEL, K_STUDIO_PAIR_COMPENSATION, StudioAssets, register_studio,
+    K_STUDIO_NPU_MODEL, K_STUDIO_PAIR_COMPENSATION, StudioAssets, register_studio, register_studio_with_seam_size,
     studio_eye_roles_swapped,
 };
 pub use studio_bindings::{

@@ -120,6 +120,19 @@ impl Default for StudioAssets {
 ///
 /// 当主机资源访问器不可用、提供者注册冲突或关键后端加载失败时返回错误。
 pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<()> {
+    register_studio_with_seam_size(machine, assets, None)
+}
+
+/// Register the Studio providers for a clip with a known seam size. On Apple this
+/// allows the projection, AI stages and cylinder to share the same Metal allocations.
+///
+/// # Errors
+/// Propagates resource-access and provider registration failures.
+pub fn register_studio_with_seam_size(
+    machine: &mut Machine,
+    assets: &StudioAssets,
+    seam_size: Option<(usize, usize)>,
+) -> Result<()> {
     let host_access = machine.host_access().cloned().ok_or_else(|| {
         Error::new(
             domain::PLATFORM,
@@ -207,6 +220,27 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
         )),
     )?;
 
+    #[cfg(target_vendor = "apple")]
+    let ai_metal = seam_size
+        .filter(|_| {
+            cfg!(target_arch = "aarch64")
+                && assets.enable_ai_flow
+                && assets.resident_ordinary_images
+                && assets.gpu_ordinary_images
+        })
+        .and_then(|(width, height)| {
+            use pano_recipe_studio::ai_flow::{AI_FLOW_INPUT_HEIGHT, AI_FLOW_INPUT_WIDTH};
+
+            let gpu = machine.gpu_ref().filter(|gpu| gpu.using_metal)?;
+            let pool = gpu.metal_pool.as_ref()?;
+            let device = machine.gpu_device()?;
+            let access = machine.gpu_access()?.clone();
+            pool.set_linear_image_limit(AI_FLOW_INPUT_WIDTH, AI_FLOW_INPUT_HEIGHT);
+            pool.set_linear_bgra_image_limit(width, height);
+            Some((device, access, pano_provider_metal::METAL_DOMAIN))
+        });
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = seam_size;
     // 2. 登记 AI Flow 提供者
     if assets.enable_ai_flow {
         // 统计前置口：GLES 那份的 σ=1.5 模糊是**平台事实**（GLSL 显式 5×5 核），与 host
@@ -221,7 +255,7 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
             }
             _ => None,
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let ai_statistics: Option<
             pano_recipe_studio::ai_compensation::SharedAiCompensationStatistics,
         > = None;
@@ -265,20 +299,50 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
         #[cfg(target_vendor = "apple")]
         let use_metal_preprocessing = assets.gpu_ordinary_images
             && machine.gpu_ref().is_some_and(|gpu| gpu.metal.is_some());
-        let acc_ai = host_access.clone();
-        machine
-            .registry()
-            .add_per_session(K_STUDIO_HOST_AI, host_device, move || {
+        #[cfg(target_vendor = "apple")]
+        let use_metal_compensation = assets.gpu_compensation
+            && (use_metal_preprocessing || assets.gpu_compensation_statistics)
+            && machine.gpu_ref().is_some_and(|gpu| gpu.using_metal);
+        #[cfg(target_vendor = "apple")]
+        let gpu_statistics = assets.gpu_compensation_statistics;
+        let host = (K_STUDIO_HOST_AI, host_device, host_access.clone(), domains::HOST);
+        #[cfg(target_vendor = "apple")]
+        let providers = std::iter::once(host).chain(
+            ai_metal.clone().map(|(device, access, domain)| {
+                (K_STUDIO_METAL_AI, device, access, domain)
+            }),
+        );
+        #[cfg(not(target_vendor = "apple"))]
+        let providers = std::iter::once(host);
+        for (name, device, acc_ai, domain) in providers {
+            #[cfg(target_os = "linux")]
+            let (ai_statistics, compose_context) = (ai_statistics.clone(), compose_context.clone());
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            let ai_statistics = ai_statistics.clone();
+            machine.registry().add_per_session(name, device, move || {
                 #[cfg(target_vendor = "apple")]
-                let images = use_metal_preprocessing
-                    .then(pano_recipe_traditional::metal_blend::make_metal_ai_preprocessing)
-                    .and_then(Result::ok);
+                let (images, ai_statistics) = {
+                    use pano_recipe_studio::metal_compensation::MetalCompensation;
+                    use pano_recipe_traditional::metal_blend::make_metal_ai_preprocessing_with_compensation;
+                    // 同一光流会话的统计与融合同用一个 Metal 上下文和缓冲缓存。
+                    let metal = use_metal_compensation
+                        .then(|| MetalCompensation::create(false, gpu_statistics))
+                        .and_then(Result::ok);
+                    let statistics = metal
+                        .as_ref()
+                        .filter(|_| gpu_statistics)
+                        .map(MetalCompensation::shared_statistics);
+                    let images = use_metal_preprocessing
+                        .then(|| make_metal_ai_preprocessing_with_compensation(metal))
+                        .and_then(Result::ok);
+                    (images, statistics)
+                };
                 #[cfg(not(target_vendor = "apple"))]
                 let images = None;
                 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                 let mut provider = pano_recipe_studio::ai_compute::StudioAiCompute::new(
                     acc_ai.clone(),
-                    domains::HOST,
+                    domain,
                     false,
                     ai_statistics.clone(),
                     images,
@@ -289,6 +353,7 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
                 }
                 Some(Arc::new(provider) as Arc<dyn ComputeProviding>)
             })?;
+        }
 
         machine.registry().add::<dyn InferenceProviding>(
             K_STUDIO_HOST_MODEL,
@@ -338,7 +403,8 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
             if let Ok(metal) =
                 pano_recipe_studio::metal_compensation::MetalCompensation::create(false, true)
             {
-                pool.set_linear_bgra_image_limit(15360, 1536);
+                let (w, h) = seam_size.unwrap_or_default();
+                pool.set_linear_bgra_image_limit(15360.max(w), 1536.max(h));
                 gpu_statistics = Some(metal.shared_statistics());
                 metal_compensation_handle = Some(metal.clone());
                 correction_into = Some(Arc::new(move |a, b, g, dst, strides| {
@@ -483,15 +549,17 @@ pub fn register_studio(machine: &mut Machine, assets: &StudioAssets) -> Result<(
         } else if assets.coreml_model_directory.is_empty() {
             machine.note_backend("recipe.inference", false, "没有给 Core ML 模型目录");
         } else {
+            let (device, access, domain) =
+                ai_metal.unwrap_or_else(|| (host_device, host_access.clone(), domains::HOST));
             match pano_recipe_studio::coreml_inference::StudioCoreMlInference::create(
                 &assets.coreml_model_directory,
-                host_access.clone(),
-                domains::HOST,
+                access,
+                domain,
             ) {
                 Ok(inference) => {
                     machine.registry().add::<dyn InferenceProviding>(
                         K_STUDIO_CORE_ML_MODEL,
-                        host_device,
+                        device,
                         Arc::new(inference),
                     )?;
                     machine.note_backend("recipe.inference", true, "Core ML");

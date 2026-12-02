@@ -163,8 +163,8 @@ fn lookup_pool_shared_buffer(base_addr: usize) -> Option<PoolSharedEntry> {
 ///
 /// # Safety
 ///
-/// `device` 是存活的 `id<MTLDevice>`；`data` 指向至少 `bytes` 个可读写字节，并且在所有
-/// 已编码的工作完成之前保持有效；调用方持有一个自动释放池。
+/// `device` 是存活的 `id<MTLDevice>`；`data` 指向至少 `bytes` 个可读字节，并且在所有
+/// 已编码的工作完成前保持有效。GPU 写入时，该内存必须可写并由 GPU 独占。调用方持有一个自动释放池。
 pub unsafe fn borrow_shared_buffer(
     device: MetalObject,
     data: *const c_void,

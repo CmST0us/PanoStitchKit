@@ -16,7 +16,7 @@ use pano_provider_metal::{
 };
 
 use crate::models::ImageTensors;
-use crate::post_process::{blend_kernel_taps, blend_row_ramp, repair_kernel_taps};
+use crate::post_process::{BLEND_KERNEL, blend_row_ramp, repair_kernel_taps};
 use crate::temporal::Flows;
 
 const SOURCE: &str = include_str!("../shaders/metal_post.metal");
@@ -571,12 +571,10 @@ impl MetalPost {
                     }
                 }
                 let weight = s.buffer("blend.weight", PLANE * 3 * 4)?;
-                let mid = s.buffer("blend.mid", PLANE * 3 * 4)?;
                 let blur = s.buffer("blend.blur", PLANE * 3 * 4)?;
                 let ramp = blend_row_ramp();
                 let r = s.upload_f32("blend.ramp", &ramp)?;
-                let taps = blend_kernel_taps();
-                let t = s.upload_f32("blend.taps", &taps)?;
+                let t = s.upload_f32("blend.kernel", BLEND_KERNEL.as_flattened())?;
                 s.dispatch(
                     cmd,
                     "weight",
@@ -585,29 +583,9 @@ impl MetalPost {
                 )?;
                 s.dispatch(
                     cmd,
-                    "blur",
-                    Params {
-                        w: 768,
-                        h: 96,
-                        slot: 3,
-                        axis: 0,
-                        taps: 3,
-                        ..Params::default()
-                    },
-                    &[weight.buffer, t, mid.buffer],
-                )?;
-                s.dispatch(
-                    cmd,
-                    "blur",
-                    Params {
-                        w: 768,
-                        h: 96,
-                        slot: 3,
-                        axis: 1,
-                        taps: 3,
-                        ..Params::default()
-                    },
-                    &[mid.buffer, t, blur.buffer],
+                    "blurBlendWeight",
+                    Params::default(),
+                    &[weight.buffer, t, blur.buffer],
                 )?;
                 s.dispatch(
                     cmd,

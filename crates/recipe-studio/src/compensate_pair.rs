@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 
-//! 对**已经对齐的一对**施加光度补偿：分析一次、两路各自输出、七张表交给柱面。
+//! 已对齐双眼的光度分析与柱面补偿表交接。
 //!
-//! ## 为什么它是单独一步，而 ordinary 那条链里不是
-//!
-//! ordinary 的 `studio.ai_compose` 一步里同时做 warp、覆盖扫描、补偿分析与补偿融合——那是
-//! 参考实现的形状，中间那一对只在它内部存在。高精度那条链不一样：对齐由**另一个配方**的 warp 完成
-//! （Core ML 的 PostProcesser），而融合由它的 blend 完成，补偿要发生在两者之间。于是那一对在这里是
-//! 真的 stage 边界上的两张面，补偿因此能、也必须成为独立一步。
-//!
-//! 旧实现的同一条路是 `DjiHighPrecisionPipeline::stitchWithCompensationParameters`：stepA →
-//! 分析 → **两路各自纠正** → stepB，并把同一次分析的七张表交给柱面。这里逐条对应，包括那个值：
-//! `correct_compensation(..., CompensationDevice::KeepTranslucent)`（旧实现写的是字面量 2）。
+//! Studio 1.2.41 的高精度分支在缩小的 DSP 图上统计和校正，再将逐列增益交给柱面。
+//! 原始全尺寸 warp 对直接进入模型融合。`ANALYZE_PAIR_KERNEL` 保留其输入租约；
+//! 显式请求 `COMPENSATE_PAIR_KERNEL` 的调用者仍获得两张逐路校正的图。
 //!
 //! ## 它带跨帧状态
 //!
@@ -47,6 +40,8 @@ use crate::oq101_bindings::SharedCompensationTableExchange;
 /// **没有参数字节**是刻意的：采样策略在这条路上是参考实现写死的 2，而输出尺寸就在输出描述里。再传
 /// 一遍就是给同一件事留两份可以分叉的事实。
 pub const COMPENSATE_PAIR_KERNEL: &str = "studio.compensate_pair";
+/// 发布柱面增益，同时将原始两路图像交给高精度融合。
+pub const ANALYZE_PAIR_KERNEL: &str = "studio.analyze_pair";
 
 /// 两路校正回调（返回各自拥有存储的两张输出缓冲）。
 pub type PairCorrection = Arc<
@@ -264,7 +259,10 @@ impl StudioPairCompensation {
 
 impl ComputeProviding for StudioPairCompensation {
     fn supports(&self, request: &ComputeRequest) -> bool {
-        if request.kernel != COMPENSATE_PAIR_KERNEL {
+        if !matches!(
+            request.kernel.as_str(),
+            COMPENSATE_PAIR_KERNEL | ANALYZE_PAIR_KERNEL
+        ) {
             return false;
         }
         // 两进两出。少一张不会"只补偿一路"——那一对是同一次分析的两侧。
@@ -342,6 +340,9 @@ impl ComputeProviding for StudioPairCompensation {
                 analyze_start.elapsed().as_secs_f64() * 1000.0
             );
         }
+        if request.kernel == ANALYZE_PAIR_KERNEL {
+            return Ok(images.iter().map(|image| image.lease().clone()).collect());
+        }
         // **采样策略是参考实现写死的 2**（`KeepTranslucent`）：旧实现那一行是
         // `correctDjiAiSeamImages(..., 2)`。见模块文档。
         if let Some(correction_into) = &self.correction_into {
@@ -411,5 +412,72 @@ impl ComputeProviding for StudioPairCompensation {
             published.push(lease);
         }
         Ok(published)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pano_contracts::domains;
+    use pano_core::ident::FrameId;
+    use pano_provider_host::{HostResourceAccess, HostResourcePool};
+
+    #[test]
+    fn high_precision_analysis_publishes_tables_and_preserves_warped_inputs() -> Status {
+        let descriptor = ImageDescriptor {
+            width: 1920,
+            height: 192,
+            has_alpha: true,
+            channels: ChannelOrder::Bgra,
+            ..ImageDescriptor::default()
+        };
+        let pool = HostResourcePool::create();
+        let access = Arc::new(HostResourceAccess::new(pool.clone()));
+        let provider =
+            StudioPairCompensation::new(access.clone(), domains::HOST, false, None, None, None);
+        let mut images = Vec::new();
+        for luma in [67, 149] {
+            let mut image = ImageBuffer::allocate(descriptor)?;
+            for pixel in image.pixels.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[luma, luma, luma, 255]);
+            }
+            let lease = publish_image(
+                &*access,
+                pool.acquire_image(&descriptor)?,
+                &descriptor,
+                &image.span(),
+            )?;
+            images.push(ImageSurface::new(descriptor, lease));
+        }
+        let request = ComputeRequest {
+            kernel: ANALYZE_PAIR_KERNEL.into(),
+            image_input_count: 2,
+            output_count: 2,
+            output: descriptor,
+            ..ComputeRequest::default()
+        };
+        let frame = FrameId::default();
+        provider
+            .compensation_tables()
+            .lock()
+            .unwrap()
+            .expect(&frame);
+        let mut targets = [
+            pool.acquire_image(&descriptor)?,
+            pool.acquire_image(&descriptor)?,
+        ];
+        let outputs = provider.submit(&request, &images, &[], &[], &mut targets)?;
+        for (output, image) in outputs.iter().zip(&images) {
+            assert_eq!(output.descriptor(), image.lease().descriptor());
+        }
+        assert!(
+            provider
+                .compensation_tables()
+                .lock()
+                .unwrap()
+                .take(&frame)
+                .is_some()
+        );
+        Ok(())
     }
 }

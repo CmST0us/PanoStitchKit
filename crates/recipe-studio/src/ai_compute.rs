@@ -832,9 +832,24 @@ impl StudioAiCompute {
                 return Ok((blended, Some(analyzed)));
             }
         }
-        // 下游的 AI 拼接链要求 `Rgba`，而 PanoRect 的 MRT 是 BGRA8。
-        let upper_rgba = reorder_red_blue(upper, ChannelOrder::Rgba)?;
-        let lower_rgba = reorder_red_blue(lower, ChannelOrder::Rgba)?;
+        // PanoRect produces BGRA. The compensated path can preserve that layout
+        // through warp, statistics and blend, including the published output.
+        let rgba;
+        let (upper, lower) = if upper.descriptor.channels == ChannelOrder::Bgra
+            && (params.column_compensation == 0
+                || self
+                    .images
+                    .as_ref()
+                    .is_some_and(|backend| !backend.supports_bgra_composition()))
+        {
+            rgba = [
+                reorder_red_blue(upper, ChannelOrder::Rgba)?,
+                reorder_red_blue(lower, ChannelOrder::Rgba)?,
+            ];
+            (rgba[0].span(), rgba[1].span())
+        } else {
+            (*upper, *lower)
+        };
 
         let AiComputeState {
             compensation,
@@ -860,12 +875,7 @@ impl StudioAiCompute {
             },
             ..AiFlowStitchOptions::default()
         };
-        let stitched = stitch_ai_flow_seams_with_flow(
-            &upper_rgba.span(),
-            &lower_rgba.span(),
-            flow,
-            &mut stitch_options,
-        )?;
+        let stitched = stitch_ai_flow_seams_with_flow(&upper, &lower, flow, &mut stitch_options)?;
         Ok((stitched.seam, stitched.compensation))
     }
 }
