@@ -515,16 +515,25 @@ pub(crate) fn find_flow_seam(
     let _seam_profile = ProfileScope::new("ordinary.seam");
     let upper_mask = resize_validity_mask(upper_core, flow_width, flow_height)?;
     let lower_mask = resize_validity_mask(lower_core, flow_width, flow_height)?;
-    seam_from_masks(flow, finder, &upper_mask, &lower_mask)
+    seam_from_masks(
+        [flow.source_width, flow.source_height],
+        [flow_width, flow_height],
+        [
+            flow.first_to_second_grid.span(),
+            flow.second_to_first_grid.span(),
+        ],
+        finder,
+        [&upper_mask, &lower_mask],
+    )
 }
 
 pub(crate) fn seam_from_masks(
-    flow: &AiFlowResult,
+    source: [usize; 2],
+    [flow_width, flow_height]: [usize; 2],
+    flows: [pano_provider_host::FlowSpan<'_>; 2],
     finder: &mut DynamicSeamFinder,
-    upper_mask: &[u8],
-    lower_mask: &[u8],
+    [upper_mask, lower_mask]: [&[u8]; 2],
 ) -> Result<Vec<i32>> {
-    let (flow_width, flow_height) = (flow.computation_width, flow.computation_height);
     let upper_mask_view = MaskSpan {
         data: upper_mask,
         width: flow_width,
@@ -537,18 +546,13 @@ pub(crate) fn seam_from_masks(
         height: flow_height,
         row_stride: flow_width,
     };
-    let dynamic_seam = finder.compute(
-        &flow.first_to_second_grid.span(),
-        &flow.second_to_first_grid.span(),
-        &upper_mask_view,
-        &lower_mask_view,
-    )?;
+    let dynamic_seam = finder.compute(&flows[0], &flows[1], &upper_mask_view, &lower_mask_view)?;
     upscale_seam_precise(
         &dynamic_seam.seam_y,
         dynamic_seam.seam_y.len(),
         flow_height,
-        flow.source_width,
-        flow.source_height,
+        source[0],
+        source[1],
     )
 }
 

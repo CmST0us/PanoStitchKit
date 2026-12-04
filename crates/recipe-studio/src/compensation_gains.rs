@@ -14,6 +14,8 @@
 //! `mul_add`，`std::clamp` / `std::min` 用跟随 C++ 语义的辅助函数，float 与 double 的
 //! 比较边界逐字保留。
 
+#[cfg(target_arch = "nvptx64")]
+use crate::device_prelude::*;
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, domain};
 
@@ -99,10 +101,6 @@ pub fn trusted_color_blocks(
     blocks: &CompensationBlocks,
 ) -> Result<[bool; 64]> {
     let _profile = ProfileScope::new("cpu.trustedColorBlocks");
-    // metadata 是 uint32 缓冲，前 384 项按平面存 float 位型，之后是分类。
-    let plane =
-        |index: usize, block: usize| f32::from_bits(gray.metadata[128 + index * 64 + block]);
-
     let mut trusted = [false; 64];
     let mut checked = [false; 64];
     for &block in &blocks.column_blocks {
@@ -117,30 +115,38 @@ pub fn trusted_color_blocks(
         if checked[block] {
             continue;
         }
-        if gray.metadata[384 + block] > 4 {
+        trusted[block] = trusted_color_block(gray, block)?;
+        checked[block] = true;
+    }
+    Ok(trusted)
+}
+
+pub(crate) fn trusted_color_block(gray: &CompensationGrayStatistics, block: usize) -> Result<bool> {
+    // metadata 是 uint32 缓冲，前 384 项按平面存 float 位型，之后是分类。
+    let plane =
+        |index: usize, block: usize| f32::from_bits(gray.metadata[128 + index * 64 + block]);
+
+    if gray.metadata[384 + block] > 4 {
+        return Err(Error::new(
+            domain::RUNTIME,
+            ErrorCode::InvalidFormat,
+            "块分类超出 0..4",
+        ));
+    }
+    for index in 0..4 {
+        let value = plane(index, block);
+        if !value.is_finite() || value < 0.0 {
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::InvalidFormat,
-                "块分类超出 0..4",
+                "块统计不是有限的非负值",
             ));
         }
-        for index in 0..4 {
-            let value = plane(index, block);
-            if !value.is_finite() || value < 0.0 {
-                return Err(Error::new(
-                    domain::RUNTIME,
-                    ErrorCode::InvalidFormat,
-                    "块统计不是有限的非负值",
-                ));
-            }
-        }
-        checked[block] = true;
-        trusted[block] = plane(1, block) >= 0.99
-            && plane(0, block) >= 0.75
-            && (plane(2, block) - plane(3, block)).abs() < 0.3
-            && gray.metadata[384 + block] != 4;
     }
-    Ok(trusted)
+    Ok(plane(1, block) >= 0.99
+        && plane(0, block) >= 0.75
+        && (plane(2, block) - plane(3, block)).abs() < 0.3
+        && gray.metadata[384 + block] != 4)
 }
 
 /// 颜色统计。

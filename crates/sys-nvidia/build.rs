@@ -33,6 +33,8 @@ const CUDA_FUNCTIONS: &[&str] = &[
     "tcuCtxPushCurrent_v2",
     "tcuCtxPopCurrent_v2",
     "tcuCtxSynchronize",
+    "tcuCtxSetLimit",
+    "tcuCtxGetLimit",
     "tcuMemAlloc_v2",
     "tcuMemFree_v2",
     "tcuMemcpyHtoD_v2",
@@ -54,6 +56,12 @@ const CUDA_FUNCTIONS: &[&str] = &[
     "tcuStreamCreate",
     "tcuStreamDestroy_v2",
     "tcuStreamSynchronize",
+    "tcuStreamWaitEvent",
+    "tcuEventCreate",
+    "tcuEventDestroy_v2",
+    "tcuEventRecord",
+    "tcuEventQuery",
+    "tcuEventSynchronize",
     "tcuModuleLoadData",
     "tcuModuleUnload",
     "tcuModuleGetFunction",
@@ -97,7 +105,9 @@ const TYPES: &[&str] = &[
     "CUdevice",
     "CUdeviceptr",
     "CUcontext",
+    "CUlimit",
     "CUstream",
+    "CUevent",
     "CUdevice_attribute",
     "CUgraphicsResource",
     "CUgraphicsRegisterFlags",
@@ -167,6 +177,9 @@ const TYPES: &[&str] = &[
 const VARS: &[&str] = &[
     // CUDA。
     "CUDA_SUCCESS",
+    "CUDA_ERROR_NOT_READY",
+    "CU_EVENT_DISABLE_TIMING",
+    "CU_EVENT_BLOCKING_SYNC",
     "CU_CTX_SCHED_BLOCKING_SYNC",
     "CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR",
     "CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR",
@@ -262,6 +275,10 @@ fn base_builder(include: &Path) -> bindgen::Builder {
 /// 写进 `OUT_DIR` 的 shim 头，不改动随仓库提供的上游头文件。
 fn ensure_prototypes(out: &Path, functions: &[&str]) -> Option<PathBuf> {
     let mut text = String::from("#include \"wrapper.h\"\n");
+    // The bundled FFmpeg dynlink header declares the setter only.
+    if functions.contains(&"tcuCtxGetLimit") {
+        text.push_str("typedef CUresult CUDAAPI tcuCtxGetLimit(size_t *, CUlimit);\n");
+    }
     for function in functions {
         // NVENC 的入口是真正的函数声明，不需要补原型。
         if let Some(symbol) = function.strip_prefix('t') {

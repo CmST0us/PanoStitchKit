@@ -186,7 +186,7 @@ pub struct EncodedAccessUnit {
 
 /// 交给实现的一帧输入。
 pub(crate) enum EncodeInput<'a> {
-    Device(crate::resource_pool::CudaPlanes),
+    Device(crate::resource_pool::EncoderSurface),
     Nv12(&'a HostNv12Frame<'a>),
     P010(&'a HostP010EncodeFrame<'a>),
 }
@@ -224,15 +224,19 @@ impl HevcEncoder {
         imp::Encoder::create(context, config).map(|inner| Self { inner })
     }
 
+    pub(crate) fn device_input_stream(&mut self) -> Result<pano_sys_nvidia::CUstream> {
+        self.inner.device_input_stream()
+    }
+
     pub(crate) fn encode_device(
         &mut self,
-        planes: crate::resource_pool::CudaPlanes,
+        surface: crate::resource_pool::EncoderSurface,
         pts: MediaTime,
         duration: MediaTime,
         last: bool,
     ) -> Result<EncodedAccessUnit> {
         self.inner
-            .encode(&EncodeInput::Device(planes), pts, duration, last)
+            .encode(&EncodeInput::Device(surface), pts, duration, last)
     }
 
     /// 主机 NV12。配置成 P010 时拒绝——不要替调用方做位深转换。
@@ -321,5 +325,66 @@ impl HevcEncoder {
     #[must_use]
     pub fn finished(&self) -> bool {
         self.inner.done()
+    }
+}
+
+#[cfg(test)]
+mod host_input_tests {
+    use super::*;
+    use pano_core::ClockId;
+
+    #[test]
+    #[ignore = "requires NVENC with HEVC Main10"]
+    fn first_host_frame_supplies_the_pitch_for_nv12_and_p010() -> Result<()> {
+        let context = Arc::new(CudaContext::initialize(0)?);
+        let clock = ClockId::new(1);
+        let duration = MediaTime::new(1, 25, clock)?;
+        for ten_bit in [false, true] {
+            let config = HevcEncoderConfig {
+                width: 256,
+                height: 256,
+                ten_bit,
+                ..Default::default()
+            };
+            let mut encoder = HevcEncoder::create(context.clone(), &config)?;
+            let stride = 272;
+            let bytes = vec![128u8; stride * 256];
+            let words = vec![512u16 << 6; stride * 256];
+            for index in 0..2 {
+                let pts = MediaTime::new(index, 25, clock)?;
+                let encoded = if ten_bit {
+                    encoder.encode_host_p010(
+                        &HostP010EncodeFrame {
+                            width: 256,
+                            height: 256,
+                            luma: &words,
+                            chroma: &words[..stride * 128],
+                            luma_row_stride_bytes: 2 * stride,
+                            chroma_row_stride_bytes: 2 * stride,
+                        },
+                        pts,
+                        duration,
+                        index == 1,
+                    )?
+                } else {
+                    encoder.encode_host(
+                        &HostNv12Frame {
+                            width: 256,
+                            height: 256,
+                            luma: &bytes,
+                            chroma: &bytes[..stride * 128],
+                            luma_row_stride: stride,
+                            chroma_row_stride: stride,
+                        },
+                        pts,
+                        duration,
+                        index == 1,
+                    )?
+                };
+                assert_eq!(encoded.presentation_time, pts);
+                assert!(!encoded.data.is_empty());
+            }
+        }
+        Ok(())
     }
 }

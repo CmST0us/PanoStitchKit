@@ -118,50 +118,24 @@ impl RbspBitReader {
 /// RBSP 时的事，原样保留才能再封回容器。
 #[must_use]
 pub fn split_annex_b_nal_units(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut nal_units = Vec::new();
-    if data.len() < 4 {
-        return nal_units;
-    }
+    annex_b_nal_units(data).map(<[u8]>::to_vec).collect()
+}
 
-    let start_code_length = |index: usize| -> usize {
-        let at = |offset: usize| data.get(index + offset).copied();
-        if at(0) == Some(0) && at(1) == Some(0) && at(2) == Some(1) {
-            return 3;
-        }
-        if at(0) == Some(0) && at(1) == Some(0) && at(2) == Some(0) && at(3) == Some(1) {
-            return 4;
-        }
-        0
-    };
-
-    let size = data.len();
-    let mut cursor = 0_usize;
-    while cursor < size && start_code_length(cursor) == 0 {
-        cursor += 1;
-    }
-    while cursor < size {
-        let prefix = start_code_length(cursor);
-        if prefix == 0 {
-            break;
-        }
-        let payload_begin = cursor + prefix;
-        let mut next = payload_begin;
-        while next < size && start_code_length(next) == 0 {
-            next += 1;
-        }
-        let mut payload_end = next;
-        // 起始码前可能有作为分隔填充的尾随零字节，不属于 NAL 载荷。
-        while payload_end > payload_begin && data.get(payload_end - 1) == Some(&0) {
-            payload_end -= 1;
-        }
-        if let Some(payload) = data.get(payload_begin..payload_end) {
-            if !payload.is_empty() {
-                nal_units.push(payload.to_vec());
+/// Borrow NAL payloads from an Annex-B access unit while its backing packet is locked.
+pub fn annex_b_nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    // A four-byte start code ends with the same three bytes. The extra zero
+    // belongs to the padding stripped from the preceding payload.
+    let mut starts = memchr::memmem::find_iter(data, b"\0\0\x01").peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let begin = starts.next()? + 3;
+            let end = starts.peek().copied().unwrap_or(data.len());
+            let payload = &data[begin..end];
+            if let Some(last) = payload.iter().rposition(|&byte| byte != 0) {
+                return Some(&payload[..=last]);
             }
         }
-        cursor = next;
-    }
-    nal_units
+    })
 }
 
 /// 拼成 4 字节大端长度前缀的 access unit。
@@ -465,4 +439,20 @@ pub fn build_configuration_from_parameter_sets(
             array(NAL_PPS, pps),
         ],
     })
+}
+
+#[cfg(test)]
+mod annex_b_tests {
+    use super::*;
+
+    #[test]
+    fn borrows_mixed_prefixes_and_preserves_emulation_prevention() {
+        let data = b"junk\0\0\x01\0\0\0\x01\x26\0\0\x03\x01\0\0\0\0\x01\x4e\xff\0\0";
+        let nals: Vec<_> = annex_b_nal_units(data).collect();
+        assert_eq!(nals, [&data[11..16], &data[21..23]]);
+        assert_eq!(nals[0].as_ptr(), data[11..].as_ptr());
+        assert_eq!(split_annex_b_nal_units(data), nals);
+        assert_eq!(annex_b_nal_units(b"no prefix").count(), 0);
+        assert_eq!(annex_b_nal_units(b"\0\0\x01\0\0\0").count(), 0);
+    }
 }

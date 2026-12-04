@@ -34,8 +34,17 @@ pub enum CompletionState {
     Cancelled,
 }
 
+/// Identity of a single ordered GPU command stream. A recreated stream gets a fresh identity.
+#[derive(Clone, Debug, Default)]
+pub struct CommandQueueId(Arc<()>);
+
 /// provider 侧信号源的查询面。
-pub trait CompletionSignal: Send + Sync {
+pub trait CompletionSignal: core::any::Any + Send + Sync {
+    /// The queue in which this fence was issued, if later commands in it are already ordered.
+    fn command_queue(&self) -> Option<&CommandQueueId> {
+        None
+    }
+
     /// 当前状态。
     fn state(&self) -> CompletionState;
 
@@ -192,6 +201,26 @@ impl Completion {
     #[must_use]
     pub fn ready(&self) -> bool {
         self.state() == CompletionState::Ready
+    }
+
+    /// Access the native signal when a consumer can enqueue its dependency on a device stream.
+    #[must_use]
+    pub fn native_signal<S: CompletionSignal>(&self) -> Option<&S> {
+        self.source
+            .as_deref()
+            .and_then(|s| (s as &dyn core::any::Any).downcast_ref())
+    }
+
+    /// True for synchronous results and fences already ordered before this queue's next command.
+    /// A host reader must always use `wait` or `ready`.
+    #[must_use]
+    pub fn ordered_before(&self, queue: Option<&CommandQueueId>) -> bool {
+        self.source.as_ref().is_none_or(|source| {
+            source
+                .command_queue()
+                .zip(queue)
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a.0, &b.0))
+        })
     }
 
     /// 阻塞直到进入终态。

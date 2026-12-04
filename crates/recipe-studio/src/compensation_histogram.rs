@@ -13,6 +13,8 @@
 //! C++ 在这些函数里关闭了浮点收缩，这里逐位一致：显式的 `fma` 写成 `mul_add`，float 与
 //! double 的比较边界逐字保留。
 
+#[cfg(target_arch = "nvptx64")]
+use crate::device_prelude::*;
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 
@@ -175,6 +177,26 @@ pub fn adjust_blocks(
     centers: &[i32],
     sorted_peaks: &[i32],
 ) -> Result<CompensationBlocks> {
+    let mut out = adjust_block_boundaries(width, block_width, centers, sorted_peaks)?;
+    out.column_blocks.resize(width, 0);
+    let n = centers.len();
+    let mut x = 0;
+    for block in 0..n {
+        let end = (out.ends[block].max(0) as usize).min(width);
+        while x < end {
+            out.column_blocks[x] = block as i32;
+            x += 1;
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn adjust_block_boundaries(
+    width: usize,
+    block_width: usize,
+    centers: &[i32],
+    sorted_peaks: &[i32],
+) -> Result<CompensationBlocks> {
     let n = centers.len();
     if width == 0
         || width > 16384
@@ -207,7 +229,7 @@ pub fn adjust_blocks(
             })
             .collect(),
         peak_groups: vec![0; n],
-        column_blocks: vec![0; width],
+        column_blocks: Vec::new(),
     };
     if !sorted_peaks.is_empty() {
         let mut desired = out.ends.clone();
@@ -246,14 +268,6 @@ pub fn adjust_blocks(
                     break;
                 }
             }
-        }
-    }
-    let mut x = 0;
-    for block in 0..n {
-        let end = (out.ends[block].max(0) as usize).min(width);
-        while x < end {
-            out.column_blocks[x] = block as i32;
-            x += 1;
         }
     }
     Ok(out)
@@ -300,6 +314,27 @@ pub fn evaluate_areas(
     {
         return Err(invalid("Invalid compensation column count"));
     }
+    Ok(areas_from_columns(block_ends, |x| {
+        area_column(valid_left[x], valid_right[x], matches[x], height_i32)
+    }))
+}
+
+#[inline]
+pub(crate) fn area_column(left: i32, right: i32, matches: i32, height: i32) -> (i32, f32, f32) {
+    let h = height as f32;
+    let overlap = clamp_i32(left + right - height, 0, height) as f32;
+    (
+        i32::from(overlap / h >= 0.7),
+        overlap / (h + 1e-6),
+        1.0 - (matches as f32 + 1e-4) / (overlap + 1e-4),
+    )
+}
+
+pub(crate) fn areas_from_columns(
+    block_ends: &[i32],
+    column: impl Fn(usize) -> (i32, f32, f32),
+) -> CompensationAreas {
+    let n = block_ends.len();
     let mut out = CompensationAreas {
         overlap_valid: vec![0; n],
         usable: vec![1; n],
@@ -311,15 +346,13 @@ pub fn evaluate_areas(
     let mut mismatch = 0.0f32;
     let mut coverage = 0.0f32;
     let mut start = 0i32;
-    let h = height as f32;
     for block in 0..n {
         let mut valid = 0i32;
         for x in start as usize..block_ends[block] as usize {
-            let overlap =
-                clamp_i32(valid_left[x] + valid_right[x] - height_i32, 0, height_i32) as f32;
-            valid += i32::from(overlap / h >= 0.7);
-            coverage += overlap / (h + 1e-6);
-            mismatch += 1.0 - (matches[x] as f32 + 1e-4) / (overlap + 1e-4);
+            let (good, fraction, delta) = column(x);
+            valid += good;
+            coverage += fraction;
+            mismatch += delta;
         }
         let size = (f64::from(block_ends[block] - start) + 1e-6) as f32;
         mismatch /= size;
@@ -361,7 +394,7 @@ pub fn evaluate_areas(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// 完整边界搜索的结果。
@@ -399,6 +432,17 @@ pub fn search_boundary(
     adjust_blocks(w, block_width, centers, &[])?;
     let mut filtered = summary.clone();
     filter_gray_curves(&mut filtered, alpha)?;
+    boundary_from_filtered(filtered, partial, height, block_width, centers)
+}
+
+pub(crate) fn boundary_from_filtered(
+    filtered: CompensationHistogramSummary,
+    partial: &CompensationHistogram,
+    height: usize,
+    block_width: usize,
+    centers: &[i32],
+) -> Result<CompensationBoundary> {
+    let w = filtered.gray[0].len();
     let mut candidates: Vec<(i32, f32)> = Vec::new();
     for i in 0..w.saturating_sub(1) {
         let strength = (filtered.gray[0][i + 1] - filtered.gray[0][i]).abs();
@@ -406,6 +450,30 @@ pub fn search_boundary(
             candidates.push((i as i32, strength));
         }
     }
+    let peaks = select_boundary_peaks(w, block_width, candidates);
+    let blocks = adjust_blocks(w, block_width, centers, &peaks)?;
+    let areas = evaluate_areas(
+        height,
+        &partial.valid_left,
+        &partial.valid_right,
+        &partial.matches,
+        &blocks.ends,
+    )?;
+    Ok(CompensationBoundary {
+        filtered,
+        peaks,
+        blocks,
+        areas,
+    })
+}
+
+/// Suppress peaks in the reference sort order. Equal strengths retain the
+/// comparator's original libc++ tie behavior, including candidates from adjacent tiles.
+pub(crate) fn select_boundary_peaks(
+    w: usize,
+    block_width: usize,
+    mut candidates: Vec<(i32, f32)>,
+) -> Vec<i32> {
     // 原生比较器没有坐标平局键；等强度候选的次序就是 libc++ sort 给出的次序。
     libcxx_sort(&mut candidates, &|a: &(i32, f32), b: &(i32, f32)| a.1 > b.1);
     let mut peaks = Vec::new();
@@ -423,20 +491,7 @@ pub fn search_boundary(
         }
     }
     peaks.sort_unstable();
-    let blocks = adjust_blocks(w, block_width, centers, &peaks)?;
-    let areas = evaluate_areas(
-        height,
-        &partial.valid_left,
-        &partial.valid_right,
-        &partial.matches,
-        &blocks.ends,
-    )?;
-    Ok(CompensationBoundary {
-        filtered,
-        peaks,
-        blocks,
-        areas,
-    })
+    peaks
 }
 
 fn invalid_gray_inputs() -> Error {
@@ -544,6 +599,124 @@ pub fn calculate_gray_statistics(
         previous_means,
         spread_threshold,
     )?;
+    Ok(gray_from_shapes(
+        summary,
+        blocks,
+        areas,
+        block_width,
+        previous_means,
+        w,
+        n,
+        |b| {
+            let from = b * 24;
+            let to = from + 24;
+            block_histogram_shape(
+                [
+                    &summary.histogram[0][from..to],
+                    &summary.histogram[1][from..to],
+                ],
+                spread_threshold,
+            )
+        },
+    ))
+}
+
+/// Normalized fixed-grid histogram and its per-block descriptors.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BlockHistogramShape {
+    pub(crate) histogram: [[f32; 24]; 2],
+    pub(crate) similarity: f32,
+    pub(crate) peak_mass: f32,
+    pub(crate) spread: f32,
+}
+
+pub(crate) fn block_histogram_shape(
+    inputs: [&[i32]; 2],
+    spread_threshold: f32,
+) -> BlockHistogramShape {
+    let mut out = BlockHistogramShape::default();
+    for eye in 0..2 {
+        let counts = inputs[eye];
+        let mut sum = 0.0f32;
+        for &count in counts {
+            sum += count as f32;
+        }
+        for (b, &count) in counts.iter().enumerate() {
+            out.histogram[eye][b] = if f64::from(sum.abs()) > 0.0001 {
+                count as f32 / sum
+            } else {
+                0.0
+            };
+        }
+    }
+    let l = &out.histogram[0];
+    let r = &out.histogram[1];
+    let mut dot = 0.0f32;
+    let mut ll = 1e-5f32;
+    let mut rr = 1e-5f32;
+    for b in 0..24 {
+        dot = l[b].mul_add(r[b], dot);
+        ll = l[b].mul_add(l[b], ll);
+        rr = r[b].mul_add(r[b], rr);
+    }
+    ll = ll.sqrt();
+    rr = rr.sqrt();
+    out.similarity = if ll < 1e-4 || rr < 1e-4 {
+        1e-5
+    } else {
+        (f64::from(dot / (ll * rr)) + 1e-5) as f32
+    };
+    let mut modes = [0i32; 2];
+    let mut mass = [0.0f32; 2];
+    let mut spread = [0.0f32; 2];
+    for eye in 0..2 {
+        let h = &out.histogram[eye];
+        for b in 0..22 {
+            let sum = (h[b] + h[b + 1]) + h[b + 2];
+            if f64::from(sum - mass[eye]) > 1e-5 {
+                mass[eye] = sum;
+                modes[eye] = b as i32 + 1;
+            }
+        }
+        for b in 0..24 {
+            let distance = (b as i32 - modes[eye]).abs();
+            if distance <= 1 {
+                continue;
+            }
+            let weight = if distance == 2 {
+                0.5
+            } else {
+                1.0 + clamp(((distance - 1) as f32 + -2.0) / 23.0, 0.0, 1.0)
+            };
+            spread[eye] = weight.mul_add(h[b], spread[eye]);
+        }
+    }
+    let mass_min = mass[0].min(mass[1]);
+    out.peak_mass = mass_min;
+    let spread_max = spread[0].max(spread[1]);
+    out.spread = spread_max;
+    if spread_max < spread_threshold && out.similarity < 0.8 {
+        let m = (mass[0] + mass[1]).mul_add(0.5, 1e-5);
+        let s = (spread[0] + spread[1]).mul_add(0.5, 1e-5);
+        let mut score = m / (m + s);
+        let mode_distance = f64::from((modes[0] - modes[1]).abs()).min(12.0) as f32;
+        score = ((24.0 - mode_distance) * score) / 24.0;
+        out.similarity = clamp(score, 0.0, 1.0).max(out.similarity);
+    }
+    out
+}
+
+pub(crate) fn gray_from_shapes(
+    summary: &CompensationHistogramSummary,
+    blocks: &CompensationBlocks,
+    areas: &CompensationAreas,
+    block_width: usize,
+    previous_means: &[Vec<f32>; 2],
+    w: usize,
+    n: usize,
+    block_shape: impl Fn(usize) -> BlockHistogramShape,
+) -> CompensationGrayStatistics {
     let mut out = CompensationGrayStatistics {
         means: previous_means.clone(),
         classes: areas.usable.clone(),
@@ -574,74 +747,16 @@ pub fn calculate_gray_statistics(
         for eye in 0..2 {
             out.means[eye][i] = clamp(out.means[eye][i] / (end - begin) as f32, 0.0, 255.0) / 255.0;
         }
+        let shape = block_shape(i);
         for eye in 0..2 {
-            let counts = &summary.histogram[eye][i * 24..i * 24 + 24];
-            let mut sum = 0.0f32;
-            for &count in counts {
-                sum += count as f32;
-            }
-            for (b, &count) in counts.iter().enumerate() {
-                out.normalized_histogram[eye][i * 24 + b] = if f64::from(sum.abs()) > 0.0001 {
-                    count as f32 / sum
-                } else {
-                    0.0
-                };
-            }
+            out.normalized_histogram[eye][i * 24..(i + 1) * 24]
+                .copy_from_slice(&shape.histogram[eye]);
         }
-        let l = &out.normalized_histogram[0][i * 24..i * 24 + 24];
-        let r = &out.normalized_histogram[1][i * 24..i * 24 + 24];
-        let mut dot = 0.0f32;
-        let mut ll = 1e-5f32;
-        let mut rr = 1e-5f32;
-        for b in 0..24 {
-            dot = l[b].mul_add(r[b], dot);
-            ll = l[b].mul_add(l[b], ll);
-            rr = r[b].mul_add(r[b], rr);
-        }
-        ll = ll.sqrt();
-        rr = rr.sqrt();
-        out.similarity[i] = if ll < 1e-4 || rr < 1e-4 {
-            1e-5
-        } else {
-            (f64::from(dot / (ll * rr)) + 1e-5) as f32
-        };
-        let mut modes = [0i32; 2];
-        let mut mass = [0.0f32; 2];
-        let mut spread = [0.0f32; 2];
-        for eye in 0..2 {
-            let h = &out.normalized_histogram[eye][i * 24..i * 24 + 24];
-            for b in 0..22 {
-                let sum = (h[b] + h[b + 1]) + h[b + 2];
-                if f64::from(sum - mass[eye]) > 1e-5 {
-                    mass[eye] = sum;
-                    modes[eye] = b as i32 + 1;
-                }
-            }
-            for b in 0..24 {
-                let distance = (b as i32 - modes[eye]).abs();
-                if distance <= 1 {
-                    continue;
-                }
-                let weight = if distance == 2 {
-                    0.5
-                } else {
-                    1.0 + clamp(((distance - 1) as f32 + -2.0) / 23.0, 0.0, 1.0)
-                };
-                spread[eye] = weight.mul_add(h[b], spread[eye]);
-            }
-        }
-        let mass_min = mass[0].min(mass[1]);
+        let mass_min = shape.peak_mass;
+        let spread_max = shape.spread;
         out.peak_mass[i] = mass_min;
-        let spread_max = spread[0].max(spread[1]);
         out.spread[i] = spread_max;
-        if spread_max < spread_threshold && out.similarity[i] < 0.8 {
-            let m = (mass[0] + mass[1]).mul_add(0.5, 1e-5);
-            let s = (spread[0] + spread[1]).mul_add(0.5, 1e-5);
-            let mut score = m / (m + s);
-            let mode_distance = f64::from((modes[0] - modes[1]).abs()).min(12.0) as f32;
-            score = ((24.0 - mode_distance) * score) / 24.0;
-            out.similarity[i] = clamp(score, 0.0, 1.0).max(out.similarity[i]);
-        }
+        out.similarity[i] = shape.similarity;
         let similarity = out.similarity[i];
         // 保留原生的分支顺序与 float/double 比较边界。
         let mut usable = out.classes[i];
@@ -715,7 +830,7 @@ pub fn calculate_gray_statistics(
         out.metadata[320 + i] = out.means[1][i].to_bits();
         out.metadata[384 + i] = out.classes[i] as u32;
     }
-    Ok(out)
+    out
 }
 
 // ---------------------------------------------------------------------------

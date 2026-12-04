@@ -22,5 +22,5 @@ pub use plan_compiler::{ExecutionPolicy, PlanCompiler, PlanFailure, StageGraph, 
 pub use session::{SessionCoordinator, SessionState, StageStateCandidate};
 pub use stage_executor::{
     Attachment, PreparedCompute, PreparedExecution, StageBinding, StageDirective, StageExecutor,
-    StageInputs, StageOutputs, StageTiming, TransferredImage,
+    StageInputs, StageOutputs, StageTiming,
 };

@@ -26,6 +26,7 @@
 
 use core::ffi::{CStr, c_char, c_void};
 use std::ffi::CString;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pano_contracts::Bt709LimitedParameters;
@@ -77,6 +78,12 @@ pub struct CurrentBinding {
     pub context: EglContext,
 }
 
+struct CurrentBindingQueries {
+    display: unsafe extern "C" fn() -> EglDisplay,
+    context: unsafe extern "C" fn() -> EglContext,
+    surface: unsafe extern "C" fn(EglInt) -> EglSurface,
+}
+
 /// EGL 与 GLES 的入口表。
 ///
 /// 不可复制。它是一张纯句柄表，以 `Arc` 在上下文与引用它的对象之间共享。
@@ -90,6 +97,7 @@ pub struct GlApi {
     gles: sys::GlesLibrary,
     egl: sys::EglLibrary,
     loaded: AtomicBool,
+    binding_queries: OnceLock<Option<CurrentBindingQueries>>,
 }
 
 impl core::fmt::Debug for GlApi {
@@ -107,10 +115,15 @@ fn unsupported(message: impl Into<String>) -> Error {
 #[cfg(unix)]
 fn open_first(names: &[&str]) -> Option<sys::libloading::os::unix::Library> {
     use sys::libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+    let flags = RTLD_NOW | RTLD_LOCAL;
+    // GLVND registers per-thread cleanup callbacks. A rendering thread can exit
+    // after the final context drops its loader, so keep their code mapped on Linux.
+    #[cfg(target_os = "linux")]
+    let flags = flags | pano_sys_libc::RTLD_NODELETE as i32;
     names.iter().find_map(|name| {
         // SAFETY: 打开平台的图形栈会运行它的初始化代码，与 C++ 的 `dlopen` 相同；这些
         // 初始化不依赖调用方的任何状态。
-        unsafe { Library::open(Some(name), RTLD_NOW | RTLD_LOCAL) }.ok()
+        unsafe { Library::open(Some(name), flags) }.ok()
     })
 }
 
@@ -143,6 +156,7 @@ impl GlApi {
             gles,
             egl,
             loaded: AtomicBool::new(true),
+            binding_queries: OnceLock::new(),
         })
     }
 
@@ -183,6 +197,30 @@ impl GlApi {
     /// 返回 `None`。
     #[must_use]
     pub fn current_binding(&self) -> Option<CurrentBinding> {
+        if !self.loaded() {
+            return None;
+        }
+        let queries = self
+            .binding_queries
+            .get_or_init(|| self.load_binding_queries())
+            .as_ref()?;
+        // SAFETY: 无参数的查询。
+        let display = unsafe { (queries.display)() };
+        // SAFETY: 无参数的查询。
+        let context = unsafe { (queries.context)() };
+        // SAFETY: 参数是合法的枚举值。
+        let draw = unsafe { (queries.surface)(crate::gl_types::EGL_DRAW) };
+        // SAFETY: 同上。
+        let read = unsafe { (queries.surface)(crate::gl_types::EGL_READ) };
+        Some(CurrentBinding {
+            display,
+            draw,
+            read,
+            context,
+        })
+    }
+
+    fn load_binding_queries(&self) -> Option<CurrentBindingQueries> {
         let display = self.proc_address(c"eglGetCurrentDisplay")?;
         let context = self.proc_address(c"eglGetCurrentContext")?;
         let surface = self.proc_address(c"eglGetCurrentSurface")?;
@@ -205,19 +243,10 @@ impl GlApi {
                 surface,
             )
         };
-        // SAFETY: 无参数的查询。
-        let display = unsafe { display() };
-        // SAFETY: 无参数的查询。
-        let context = unsafe { context() };
-        // SAFETY: 参数是合法的枚举值。
-        let draw = unsafe { surface(crate::gl_types::EGL_DRAW) };
-        // SAFETY: 同上。
-        let read = unsafe { surface(crate::gl_types::EGL_READ) };
-        Some(CurrentBinding {
+        Some(CurrentBindingQueries {
             display,
-            draw,
-            read,
             context,
+            surface,
         })
     }
 
@@ -836,6 +865,7 @@ impl GlApi {
         length: GlSizeiptr,
         access: GlBitfield,
     ) -> *mut c_void {
+        let _profile = pano_core::profile::ProfileScope::new("wait.gl.map");
         // SAFETY: 数值参数；返回指针的使用由调用方负责。
         unsafe { self.gles.glMapBufferRange(target, offset, length, access) }
     }
@@ -983,6 +1013,7 @@ impl GlApi {
 
     /// `glFinish`。
     pub fn finish(&self) {
+        let _profile = pano_core::profile::ProfileScope::new("wait.gl.finish");
         // SAFETY: 无参数。
         unsafe { self.gles.glFinish() };
     }

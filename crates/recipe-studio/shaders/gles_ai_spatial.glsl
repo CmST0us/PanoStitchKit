@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
-// IN_CHANNELS, STRIDE and PAD are constants of this 3x3 dense convolution.
+// Channel layout and kernel geometry are constant for each layer.
 precision highp float;
 precision highp int;
 layout(local_size_x=8,local_size_y=8) in;
@@ -15,8 +15,20 @@ void main() {
     int block=int(gl_GlobalInvocationID.z), lane=block*4;
     vec4 sum=vec4(0);
     for (int k=0;k<4;++k) if (lane+k<output_channels) sum[k]=biases[bias_base+lane+k];
-    int base=weight_base+block*IN_CHANNELS*9;
     ivec2 origin=p*STRIDE-PAD;
+#if DEPTHWISE
+    int base=weight_base+block*KERNEL_SIZE*KERNEL_SIZE;
+    for (int y=0;y<KERNEL_SIZE;++y) {
+        for (int x=0;x<KERNEL_SIZE;++x) {
+            ivec2 q=origin+ivec2(x,y);
+            if (all(greaterThanEqual(q,ivec2(0))) && all(lessThan(q,source_size))) {
+                vec4 v=imageLoad(src,q+ivec2(block*source_size.x,0));
+                sum+=v*weights[base+y*KERNEL_SIZE+x];
+            }
+        }
+    }
+#else
+    int base=weight_base+block*IN_CHANNELS*9;
     // Fetch each input tile once per four input lanes and four output channels.
     for (int group=0;group<(IN_CHANNELS+3)/4;++group) {
         vec4 tile[9];
@@ -30,6 +42,7 @@ void main() {
             for (int i=0;i<9;++i) if (valid[i]) sum+=tile[i][c]*weights[base+(group*4+c)*9+i];
         }
     }
+#endif
     if (activation==2) sum=clamp(sum,vec4(0),vec4(6));
     if (activation==1) sum=max(sum,vec4(0));
     imageStore(dst,ivec2(p.x+block*size.x,p.y),sum);

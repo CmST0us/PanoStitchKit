@@ -136,6 +136,8 @@ const TYPES: &[&str] = &[
     "__eglMustCastToProperFunctionPointerType",
     // 平台 display（surfaceless / device / GBM）。
     "PFNEGLGETPLATFORMDISPLAYEXTPROC",
+    "PFNEGLQUERYDEVICESEXTPROC",
+    "PFNEGLQUERYDEVICEATTRIBEXTPROC",
     // 当前绑定（配方在借用上下文前后保存与恢复它）。
     "PFNEGLGETCURRENTDISPLAYPROC",
     "PFNEGLGETCURRENTCONTEXTPROC",
@@ -143,6 +145,8 @@ const TYPES: &[&str] = &[
     // 原生 fence（EGL_KHR_fence_sync / EGL_ANDROID_native_fence_sync）。
     "PFNEGLCREATESYNCKHRPROC",
     "PFNEGLDESTROYSYNCKHRPROC",
+    "PFNEGLCLIENTWAITSYNCKHRPROC",
+    "PFNEGLWAITSYNCKHRPROC",
     "PFNEGLDUPNATIVEFENCEFDANDROIDPROC",
     // DMA-BUF 导入（EGL_KHR_image_base、GL_OES_EGL_image、GL_EXT_EGL_image_storage）。
     "PFNEGLCREATEIMAGEKHRPROC",
@@ -175,9 +179,13 @@ const VARS: &[&str] = &[
     // 平台扩展。
     "EGL_PLATFORM_SURFACELESS_MESA",
     "EGL_PLATFORM_DEVICE_EXT",
+    "EGL_CUDA_DEVICE_NV",
     "EGL_PLATFORM_GBM_KHR",
     // 原生 fence。
     "EGL_SYNC_NATIVE_FENCE_ANDROID",
+    "EGL_SYNC_FENCE_KHR",
+    "EGL_CONDITION_SATISFIED_KHR",
+    "EGL_TIMEOUT_EXPIRED_KHR",
     "EGL_NO_NATIVE_FENCE_FD_ANDROID",
     // DMA-BUF 导入。
     "EGL_LINUX_DMA_BUF_EXT",

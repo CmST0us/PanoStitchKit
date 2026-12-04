@@ -5,20 +5,21 @@
 //! 处理以下核心机制：
 //! 1. **背压与重试**：会话或编码队列满载（`WouldBlock`）时触发暂避重试，避免过早报错中断；
 //! 2. **音频前缀直写**：音频包原样写入封装器，不积压在内存中导致溢出；
-//! 3. **会话排空（Drain）**：输入结束（EOF）后，先令会话 `finish()`，排干内部在途处理的剩余视频帧，再使封装器收尾；
+//! 3. **会话排空（Drain）**：输入结束后边排空边写出剩余视频帧，最后使封装器收尾；
 //! 4. **双路映射**：根据调用方配置确定 master/slave 相机 ID。
 
 mod packets;
 use packets::ClipReader;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use pano_container_hevc::Sample;
 use pano_container_mp4::HevcMuxer;
 use pano_container_osv::{Camera, CameraVideoPacket, DemuxedPacket, Demuxer};
 use pano_contracts::{ColorSpec, EncodedSample, RequiredEyes};
-use pano_core::{CameraId, Error, ErrorCode, MediaTime, Result, domain};
-use pano_kit::session::{FrameResult, PanoramaSession};
+use pano_core::profile::{Timeline, TimelineScope};
+use pano_core::{CameraId, Error, ErrorCode, MediaTime, Result, Status, domain};
+use pano_kit::session::{FrameResult, PanoramaSession, SessionOutput};
 
 /// 单相机 GOP 缓冲上限（防止极端长 GOP 导致内存无界增长）。
 const MAX_GOP_BUFFER: usize = 256;
@@ -175,7 +176,7 @@ impl EyeGopBuffer {
             for pkt in self.gop_accum.drain(..) {
                 self.ready.push_back(ReadyCameraItem::Encoded {
                     camera: self.camera,
-                    sample: to_encoded_sample(&pkt.sample),
+                    sample: to_encoded_sample(pkt.sample),
                 });
             }
         }
@@ -233,15 +234,15 @@ impl<'a> GopTransportScheduler<'a> {
     }
 }
 
-fn to_encoded_sample(sample: &Sample) -> EncodedSample {
+fn to_encoded_sample(sample: Sample) -> EncodedSample {
     EncodedSample {
-        data: sample.data.clone(),
+        data: sample.data,
         presentation_time: sample.presentation_time,
         decode_time: sample.decode_time,
         duration: sample.duration,
         keyframe: sample.keyframe,
-        decoder_configuration: sample.decoder_configuration_record.clone(),
-        dolby_vision_configuration: sample.dolby_vision_configuration.clone(),
+        decoder_configuration: sample.decoder_configuration_record,
+        dolby_vision_configuration: sample.dolby_vision_configuration,
     }
 }
 
@@ -285,11 +286,66 @@ pub fn transport_clip(
     audio_stream_indices: &[i32],
     options: &ClipTransportOptions,
 ) -> Result<ClipTransportReport> {
-    let mut sink = ClipSink::Export(muxer);
+    let muxer = Mutex::new(muxer);
+    let mut sink = ClipSink::Export(&muxer);
     let reader = ClipReader::new(demuxer, audio_stream_indices, options.max_frame_pairs);
-    packets::with_read_ahead(reader, |next| {
-        transport(next, session, &mut sink, audio_stream_indices, options)
-    })
+    let drive = |session: &mut PanoramaSession| {
+        packets::with_read_ahead(reader, |next| {
+            transport(next, session, &mut sink, audio_stream_indices, options)
+        })
+    };
+    let report = std::thread::scope(|scope| -> Result<ClipTransportReport> {
+        let (result, consumer) = session.with_encoded_output_reader(|session, reader| {
+            let consumer = reader
+                .map(|mut reader| {
+                    let muxer = &muxer;
+                    std::thread::Builder::new()
+                        .name("pano-mux-video".into())
+                        .spawn_scoped(scope, move || {
+                            let mut count = 0;
+                            while let Some(sample) = reader.next_sample()? {
+                                Timeline::event(
+                                    "encoder.received",
+                                    sample.presentation_time,
+                                    0,
+                                    0,
+                                    'I',
+                                );
+                                write_video(muxer, sample)?;
+                                count += 1;
+                                if let Some(progress) = &options.progress {
+                                    progress(count);
+                                }
+                            }
+                            Ok::<_, Error>(count)
+                        })
+                })
+                .transpose()
+                .map_err(|error| {
+                    Error::new(domain::RUNTIME, ErrorCode::InternalError, error.to_string())
+                })?;
+            Ok::<_, Error>((drive(session), consumer))
+        })?;
+        let count = match consumer {
+            Some(worker) => worker.join().map_err(|_| {
+                Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InternalError,
+                    "Video mux worker stopped",
+                )
+            })??,
+            None => 0,
+        };
+        result.map(|mut report| {
+            report.samples_out += count;
+            report
+        })
+    })?;
+    muxer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .finish()?;
+    Ok(report)
 }
 
 /// Deliver the fully projected, stabilized frames in presentation order to a display sink.
@@ -313,8 +369,44 @@ pub fn preview_clip(
 }
 
 enum ClipSink<'a> {
-    Export(&'a mut HevcMuxer),
+    Export(&'a Mutex<&'a mut HevcMuxer>),
     Preview(&'a mut dyn FnMut(FrameResult) -> Result<()>),
+}
+
+fn write_video(muxer: &Mutex<&mut HevcMuxer>, sample: EncodedSample) -> Status {
+    let _write = TimelineScope::new("muxer.write_video", sample.presentation_time, 0);
+    muxer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .write_sample(&to_muxer_sample(sample))
+}
+
+impl ClipSink<'_> {
+    fn deliver(
+        &mut self,
+        output: SessionOutput,
+        report: &mut ClipTransportReport,
+        progress: Option<&Arc<dyn Fn(usize) + Send + Sync>>,
+    ) -> Status {
+        match (self, output) {
+            (Self::Export(muxer), SessionOutput::Sample(sample)) => {
+                write_video(muxer, sample)?;
+            }
+            (Self::Preview(display), SessionOutput::Frame(frame)) => display(frame)?,
+            _ => {
+                return Err(Error::new(
+                    domain::RUNTIME,
+                    ErrorCode::InternalError,
+                    "会话输出与目标不匹配",
+                ));
+            }
+        }
+        report.samples_out += 1;
+        if let Some(cb) = progress {
+            cb(report.samples_out);
+        }
+        Ok(())
+    }
 }
 
 fn transport(
@@ -361,7 +453,10 @@ fn transport(
                             if let ClipSink::Export(muxer) = sink
                                 && is_audio
                             {
-                                muxer.write_audio_packet(&opaque)?;
+                                muxer
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .write_audio_packet(&opaque)?;
                                 report.audio_packets_in += 1;
                             } else {
                                 report.dropped_opaque_packets += 1;
@@ -387,7 +482,7 @@ fn transport(
                         };
                         pending = Some(ReadyCameraItem::Encoded {
                             camera,
-                            sample: to_encoded_sample(&video.sample),
+                            sample: to_encoded_sample(video.sample),
                         });
                         report.video_packets_in += 1;
                     }
@@ -396,7 +491,10 @@ fn transport(
                         if let ClipSink::Export(muxer) = sink
                             && is_audio
                         {
-                            muxer.write_audio_packet(&opaque)?;
+                            muxer
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .write_audio_packet(&opaque)?;
                             report.audio_packets_in += 1;
                         } else {
                             report.dropped_opaque_packets += 1;
@@ -407,12 +505,12 @@ fn transport(
             }
         }
 
-        let item = pending.as_ref().ok_or_else(|| {
+        let item = pending.as_mut().ok_or_else(|| {
             Error::new(domain::RUNTIME, ErrorCode::InternalError, "丢失视频包状态")
         })?;
         let (camera_id, submit_res) = match item {
             ReadyCameraItem::Encoded { camera, sample } => {
-                (*camera, session.submit_sample(*camera, sample.clone()))
+                (*camera, session.try_submit_sample(*camera, sample))
             }
             ReadyCameraItem::Skipped {
                 camera,
@@ -444,6 +542,7 @@ fn transport(
             stall_rounds = 0;
             continue;
         }
+        let committed_before = session.committed_count();
         let moved = drain_session_samples(
             session,
             sink,
@@ -451,7 +550,7 @@ fn transport(
             options.progress.as_ref(),
             if prefetch { 1 } else { usize::MAX },
         )?;
-        if submitted_ok || moved != 0 {
+        if submitted_ok || moved != 0 || session.committed_count() != committed_before {
             stall_rounds = 0;
         } else {
             session.wait_for_progress(std::time::Duration::from_millis(5));
@@ -470,22 +569,9 @@ fn transport(
         }
     }
 
-    session.finish()?;
-    loop {
-        let moved = drain_session_samples(
-            session,
-            sink,
-            &mut report,
-            options.progress.as_ref(),
-            usize::MAX,
-        )?;
-        if moved == 0 {
-            break;
-        }
-    }
-    if let ClipSink::Export(muxer) = sink {
-        muxer.finish()?;
-    }
+    session.finish_with_output(|output| {
+        sink.deliver(output, &mut report, options.progress.as_ref())
+    })?;
 
     Ok(report)
 }
@@ -504,25 +590,13 @@ fn drain_session_samples(
 ) -> Result<usize> {
     let mut moved = 0;
     while moved < limit {
-        match sink {
-            ClipSink::Export(muxer) => {
-                let Some(sample) = session.try_receive_sample()? else {
-                    break;
-                };
-                muxer.write_sample(&to_muxer_sample(sample))?;
-            }
-            ClipSink::Preview(display) => {
-                let Some(frame) = session.try_receive()? else {
-                    break;
-                };
-                display(frame)?;
-            }
-        }
+        let output = match sink {
+            ClipSink::Export(_) => session.try_receive_sample()?.map(SessionOutput::Sample),
+            ClipSink::Preview(_) => session.try_receive()?.map(SessionOutput::Frame),
+        };
+        let Some(output) = output else { break };
+        sink.deliver(output, report, progress)?;
         moved += 1;
-        report.samples_out += 1;
-        if let Some(cb) = progress {
-            cb(report.samples_out);
-        }
     }
     Ok(moved)
 }

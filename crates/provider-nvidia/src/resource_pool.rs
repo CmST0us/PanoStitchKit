@@ -21,14 +21,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pano_contracts::{
-    Access, AllocationId, BufferDescriptor, ChannelOrder, ImageDescriptor, NativeLayoutToken,
-    ResourceDescriptor, ResourceDomainId, ResourceOwner, SampleType, WritableLease,
-    image_byte_size,
+    Access, AllocationId, BufferDescriptor, ChannelOrder, Completion, CompletionSignal,
+    ImageDescriptor, NativeLayoutToken, ResourceDescriptor, ResourceDomainId, ResourceLease,
+    ResourceOwner, SampleType, WritableLease, image_byte_size,
 };
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_sys_nvidia as sys;
 
-use crate::context::CudaContext;
+use crate::context::{CudaContext, CudaEvent};
 
 /// CUDA 的资源域标识。
 pub const CUDA_DOMAIN: ResourceDomainId = ResourceDomainId::new("cuda");
@@ -70,6 +70,12 @@ pub struct CudaPlanes {
     pub chroma: CudaPlane,
 }
 
+/// Only pool allocations have a stable address after a picture lease is returned.
+pub(crate) struct EncoderSurface {
+    pub(crate) planes: CudaPlanes,
+    pub(crate) storage: Option<Arc<CudaResourcePool>>,
+}
+
 #[derive(Debug)]
 struct Block {
     planes: CudaPlanes,
@@ -78,9 +84,25 @@ struct Block {
     in_use: bool,
 }
 
-#[derive(Debug, Default)]
+struct MappedImage {
+    planes: CudaPlanes,
+    ready: Arc<CudaEvent>,
+    // 析构时将解码面交还给 NVDEC。
+    _mapping: Box<dyn Send + Sync>,
+}
+
+impl Drop for MappedImage {
+    fn drop(&mut self) {
+        // An unused or cancelled frame still owns its NVDEC mapping until postprocessing
+        // finishes. On the normal path the converting stream has already passed this event.
+        let _ = self.ready.wait();
+    }
+}
+
+#[derive(Default)]
 struct PoolState {
     blocks: BTreeMap<u64, Block>,
+    mapped: BTreeMap<u64, MappedImage>,
     next_allocation: u64,
     reuse_count: u64,
     live_bytes: u64,
@@ -318,16 +340,124 @@ impl CudaResourcePool {
         ))
     }
 
+    /// 发布借用的只读设备面。最后一份租约析构时释放映射，池不释放其显存。
+    ///
+    /// # Safety
+    /// 事件必须标记此 CUDA 上下文写完两个平面的位置。平面在 mapping 析构前有效。
+    pub(crate) unsafe fn publish_mapped(
+        self: &Arc<Self>,
+        planes: CudaPlanes,
+        ready: Arc<CudaEvent>,
+        mapping: impl Send + Sync + 'static,
+    ) -> Result<ResourceLease> {
+        let mapped = MappedImage {
+            planes,
+            ready: Arc::clone(&ready),
+            _mapping: Box::new(mapping),
+        };
+        let mut state = self.lock();
+        if !state.alive {
+            return Err(Error::new(
+                domain::PLATFORM,
+                ErrorCode::DeviceLost,
+                "CUDA 资源池已失效",
+            ));
+        }
+        let id = state.next_allocation;
+        state.next_allocation += 1;
+        state.mapped.insert(id, mapped);
+        let descriptor = ResourceDescriptor {
+            domain: CUDA_DOMAIN,
+            allocation: AllocationId::new(id),
+            generation: 1,
+            size_in_bytes: (planes.luma.bytes + planes.chroma.bytes) as u64,
+            access: Access::DEVICE_READ,
+            layout: NativeLayoutToken::linear_layout(),
+        };
+        Ok(ResourceLease::new(
+            descriptor,
+            self.clone(),
+            Completion::new(ready),
+        ))
+    }
+
     /// 取一次分配的平面布局。仅供同域的 adapter 与协议胶水使用。
     ///
     /// # Errors
     ///
     /// 描述符不属于 CUDA 域、分配不存在或代次过期时返回 [`ErrorCode::InvalidArgument`]。
     pub fn planes_for(&self, resource: &ResourceDescriptor) -> Result<CudaPlanes> {
+        self.lookup_planes(resource).map(|(planes, _)| planes)
+    }
+
+    /// Make the source ready on a CUDA consumer stream, then return its planes.
+    ///
+    /// # Safety
+    /// The stream must be live in this pool's context. Retain the lease through the last read.
+    /// # Errors
+    /// Reports stale leases, producer failures, or an invalid CUDA stream.
+    pub unsafe fn planes_for_stream(
+        &self,
+        lease: &ResourceLease,
+        stream: sys::CUstream,
+    ) -> Result<CudaPlanes> {
+        // SAFETY: the public caller supplies a stream in this pool's context.
+        unsafe { self.stream_planes(lease, stream) }.map(|(planes, _)| planes)
+    }
+
+    pub(crate) unsafe fn encoder_surface(
+        self: &Arc<Self>,
+        lease: &ResourceLease,
+        stream: sys::CUstream,
+    ) -> Result<EncoderSurface> {
+        // SAFETY: the encoder consumes this lease on its configured input stream.
+        let (planes, owned) = unsafe { self.stream_planes(lease, stream) }?;
+        Ok(EncoderSurface {
+            planes,
+            storage: owned.then(|| self.clone()),
+        })
+    }
+
+    unsafe fn stream_planes(
+        &self,
+        lease: &ResourceLease,
+        stream: sys::CUstream,
+    ) -> Result<(CudaPlanes, bool)> {
+        if !lease
+            .owner()
+            .is_some_and(|owner| core::ptr::addr_eq(Arc::as_ptr(owner), self))
+        {
+            return Err(invalid("CUDA lease belongs to another pool"));
+        }
+        let (planes, event) = self.lookup_planes(lease.descriptor())?;
+        let owned = event.is_none();
+        if let Some(event) = event {
+            event.wait_on(stream)?;
+        } else if let Some(submission) = lease
+            .ready()
+            .native_signal::<crate::texture_writer::CudaSubmission>()
+        {
+            submission.wait_on(stream)?;
+        } else {
+            lease.ready().wait()?;
+        }
+        Ok((planes, owned))
+    }
+
+    fn lookup_planes(
+        &self,
+        resource: &ResourceDescriptor,
+    ) -> Result<(CudaPlanes, Option<Arc<CudaEvent>>)> {
         if resource.domain != CUDA_DOMAIN {
             return Err(invalid("这个租约不在 CUDA 域上"));
         }
         let state = self.lock();
+        if let Some(mapped) = state.mapped.get(&resource.allocation.value()) {
+            if resource.generation != 1 {
+                return Err(invalid("借用的 CUDA 面代次不匹配"));
+            }
+            return Ok((mapped.planes, Some(Arc::clone(&mapped.ready))));
+        }
         let Some(block) = state
             .blocks
             .get(&resource.allocation.value())
@@ -338,7 +468,7 @@ impl CudaResourcePool {
         if block.generation != resource.generation {
             return Err(invalid("租约的代次与当前分配不符：这块已经被复用"));
         }
-        Ok(block.planes)
+        Ok((block.planes, None))
     }
 
     /// 设备丢失：之后所有分配失败，已发出的租约不再回池。
@@ -350,6 +480,13 @@ impl CudaResourcePool {
 impl ResourceOwner for CudaResourcePool {
     fn on_lease_released(&self, descriptor: &ResourceDescriptor) {
         let mut state = self.lock();
+        if descriptor.generation == 1
+            && let Some(mapped) = state.mapped.remove(&descriptor.allocation.value())
+        {
+            drop(state);
+            drop(mapped);
+            return;
+        }
         if let Some(block) = state.blocks.get_mut(&descriptor.allocation.value()) {
             // 代次对不上说明这是旧租约迟到的析构，那块已经是别人的了——不能动它。
             if block.generation == descriptor.generation && block.in_use {
@@ -369,5 +506,85 @@ impl Drop for CudaResourcePool {
         for block in state.blocks.values() {
             self.context.free(block.planes.luma.pointer);
         }
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use crate::{DeviceBuffer, cuda_api::check_cuda};
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn mapped_frame_orders_a_second_stream_and_retires_unused_frames() -> Result<()> {
+        let ctx = Arc::new(CudaContext::initialize(0)?);
+        let _current = ctx.enter()?;
+        let pool = CudaResourcePool::create(Arc::clone(&ctx));
+        let producer = ctx.create_stream()?;
+        let consumer = ctx.create_stream()?;
+        let result = (|| {
+            let api = &ctx.api().cuda;
+            let bytes = 1 << 20;
+            for consume in [true, false] {
+                let image = DeviceBuffer::alloc(&ctx, bytes)?;
+                check_cuda(
+                    api,
+                    // SAFETY: bytes/4 words fit the allocation; the mapping below owns it.
+                    unsafe {
+                        api.cuMemsetD32Async(image.pointer(), 0x3737_3737, bytes / 4, producer)
+                    },
+                    "test source",
+                )?;
+                let marker = CudaEvent::record(&ctx, producer)?;
+                let plane = CudaPlane {
+                    pointer: image.pointer(),
+                    row_stride: bytes,
+                    height: 1,
+                    bytes,
+                };
+                // SAFETY: image owns the allocation and marker follows its final write.
+                let lease = unsafe {
+                    pool.publish_mapped(
+                        CudaPlanes {
+                            luma: plane,
+                            ..Default::default()
+                        },
+                        marker,
+                        image,
+                    )
+                }?;
+                let desc = lease.descriptor().clone();
+                let completion = lease.ready().clone();
+                if consume {
+                    let destination = DeviceBuffer::alloc(&ctx, bytes)?;
+                    // SAFETY: consumer belongs to ctx; the lease stays live through its final read.
+                    let view = unsafe { pool.planes_for_stream(&lease, consumer) }?;
+                    check_cuda(
+                        api,
+                        // SAFETY: both allocations cover bytes and are live on consumer.
+                        unsafe {
+                            api.cuMemcpyDtoDAsync_v2(
+                                destination.pointer(),
+                                view.luma.pointer,
+                                bytes,
+                                consumer,
+                            )
+                        },
+                        "test consumer",
+                    )?;
+                    ctx.synchronize_stream(consumer)?;
+                    let mut output = vec![0; bytes];
+                    destination.read(&mut output)?;
+                    assert!(output.iter().all(|&b| b == 0x37));
+                }
+                drop(lease);
+                assert!(completion.ready());
+                assert!(pool.planes_for(&desc).is_err());
+            }
+            Ok(())
+        })();
+        ctx.destroy_stream(consumer);
+        ctx.destroy_stream(producer);
+        result
     }
 }

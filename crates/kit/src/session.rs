@@ -13,10 +13,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use pano_contracts::{
-    CameraRig, CaptureDescriptor, ComputeProviding, DeviceResourceServices, EncodedSample,
-    ImageDescriptor, ImageSurface, InferenceProviding, ReceiveOutcome, ResourceDomainId,
-    ResourceInterop, SubmitOutcome, TimedPicture, VideoDecoderFactory, VideoDecoderRequest,
-    VideoDecoding, VideoEncoderFactory, VideoEncoderRequest, VideoEncoding, capabilities,
+    CameraRig, CaptureDescriptor, ComputeProviding, DeviceResourceServices, EncodedOutputReader,
+    EncodedSample, ImageDescriptor, ImageSurface, InferenceProviding, ReceiveOutcome,
+    ResourceDomainId, ResourceInterop, SubmitOutcome, TimedPicture, VideoDecoderFactory,
+    VideoDecoderRequest, VideoDecoding, VideoEncoderFactory, VideoEncoderRequest, VideoEncoding,
+    capabilities,
 };
 use pano_core::profile::{Timeline, TimelineScope};
 use pano_core::{
@@ -81,6 +82,15 @@ pub struct FrameResult {
     pub presentation_time: MediaTime,
     /// 这一帧的时长。
     pub duration: MediaTime,
+}
+
+/// A completed output from the session's selected preview or encoding path.
+#[derive(Debug)]
+pub enum SessionOutput {
+    /// A stitched device frame ready for the display sink.
+    Frame(FrameResult),
+    /// A compressed access unit ready for the muxer.
+    Sample(EncodedSample),
 }
 
 // ---------------------------------------------------------------------------
@@ -329,15 +339,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 const MAX_PACKETS: usize = 4;
-/// 三级流水线（独立解码 + 独立预取）下的压缩包输入队列深度，防止主线程渲染期间解码线程断粮。
-const SPLIT_MAX_PACKETS: usize = 16;
+/// Feed the decoder while the render thread consumes a prepared frame. The byte limit still applies.
+const PREFETCH_PACKETS: usize = 16;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAMES: usize = 2;
 /// 推理预取拆分时，解码线程与预取线程之间的有界帧队列深度：
 /// 让硬件解码（VideoToolbox）与推理预取（ANE）真正并行，同时将驻留显存帧数严格封顶。
 const DECODED_FRAMES: usize = 2;
-/// 预取时输出队列的深度：给 worker 两帧的提前量，让它的主干 ANE 与主线程的 GPU 重叠，
-/// 而不是被编码器背压逼停（深度 1 时 worker 取走一帧就得等主线程消化）。
+/// Two prepared frames let conversion or inference overlap the current render.
 const PREFETCH_FRAMES: usize = 2;
 const MAX_RETRIES: usize = 4096;
 
@@ -354,11 +363,13 @@ struct Packet {
     payload: PacketPayload,
 }
 
+fn encoded_packet_bytes(sample: &EncodedSample) -> usize {
+    sample.data.len() + sample.decoder_configuration.as_ref().map_or(0, Vec::len)
+}
+
 fn packet_bytes(payload: &PacketPayload) -> usize {
     match payload {
-        PacketPayload::Encoded(sample) => {
-            sample.data.len() + sample.decoder_configuration.as_ref().map_or(0, Vec::len)
-        }
+        PacketPayload::Encoded(sample) => encoded_packet_bytes(sample),
         PacketPayload::Skipped { .. } => 0,
     }
 }
@@ -392,7 +403,7 @@ struct PipelineShared {
     packet_limit: usize,
     /// 拆分出独立预取线程时的中间已解码帧队列上限（0 表示未拆分）。
     decoded_limit: usize,
-    // 输出队列上限：推理预取给 2 帧提前量，计算预取保留 1 帧防止显存积压。
+    // Bounds the number of completed frames waiting for the render thread.
     frame_limit: usize,
 }
 
@@ -441,8 +452,11 @@ impl PipelineShared {
         self.changed.notify_all();
     }
 
-    fn push(&self, camera: CameraId, sample: EncodedSample) -> Status {
-        self.push_payload(camera, PacketPayload::Encoded(sample))
+    fn push(&self, camera: CameraId, sample: &mut EncodedSample) -> Status {
+        let size = encoded_packet_bytes(sample);
+        self.push_payload(camera, size, || {
+            PacketPayload::Encoded(std::mem::take(sample))
+        })
     }
 
     fn push_skipped(
@@ -451,16 +465,18 @@ impl PipelineShared {
         presentation_time: MediaTime,
         duration: MediaTime,
     ) -> Status {
-        self.push_payload(
-            camera,
-            PacketPayload::Skipped {
-                presentation_time,
-                duration,
-            },
-        )
+        self.push_payload(camera, 0, || PacketPayload::Skipped {
+            presentation_time,
+            duration,
+        })
     }
 
-    fn push_payload(&self, camera: CameraId, payload: PacketPayload) -> Status {
+    fn push_payload(
+        &self,
+        camera: CameraId,
+        size: usize,
+        payload: impl FnOnce() -> PacketPayload,
+    ) -> Status {
         let mut state = lock(&self.state);
         if let Some(failure) = &state.failure {
             return Err(failure.clone());
@@ -472,7 +488,6 @@ impl PipelineShared {
                 "解码流水线已停止接收",
             ));
         }
-        let size = packet_bytes(&payload);
         if size > MAX_BYTES {
             return Err(Error::new(
                 domain::KIT,
@@ -488,7 +503,10 @@ impl PipelineShared {
             ));
         }
         state.bytes += size;
-        state.packets.push_back(Packet { camera, payload });
+        state.packets.push_back(Packet {
+            camera,
+            payload: payload(),
+        });
         self.changed.notify_all();
         Ok(())
     }
@@ -1119,15 +1137,13 @@ impl PanoramaSession {
         let shared = Arc::new(PipelineShared {
             state: Mutex::new(PipelineState::default()),
             changed: Condvar::new(),
-            packet_limit: if split_prefetch {
-                SPLIT_MAX_PACKETS
+            packet_limit: if prefetch.is_some() {
+                PREFETCH_PACKETS
             } else {
                 MAX_PACKETS
             },
             decoded_limit: if split_prefetch { DECODED_FRAMES } else { 0 },
-            frame_limit: if is_compute_prefetch {
-                1
-            } else if prefetch.is_some() {
+            frame_limit: if prefetch.is_some() {
                 PREFETCH_FRAMES
             } else {
                 MAX_FRAMES
@@ -1273,13 +1289,13 @@ impl PanoramaSession {
     ///
     /// 解码器满载或流水线队列满返回 [`ErrorCode::WouldBlock`]；计划不从解码开始返回
     /// [`ErrorCode::InvalidArgument`]；终态或没开解码器返回 [`ErrorCode::NotReady`]。
-    pub fn submit_sample(&mut self, camera: CameraId, sample: EncodedSample) -> Status {
+    pub fn submit_sample(&mut self, camera: CameraId, mut sample: EncodedSample) -> Status {
         // 配置一旦启用就冻结；输入线程不能读协调器，它只属于输出线程。
         if let Some(pipeline) = &self.pipeline {
             if !pipeline.cameras.contains(&camera) {
                 return Err(decoder_not_open());
             }
-            return pipeline.shared.push(camera, sample);
+            return pipeline.shared.push(camera, &mut sample);
         }
         if !self.decodes {
             return Err(Error::new(
@@ -1307,6 +1323,23 @@ impl PanoramaSession {
             ready: &mut self.ready,
         };
         side.decode_sample(camera, sample, &mut sink)
+    }
+
+    /// Submit a demuxed packet, leaving it available for retry on backpressure.
+    /// The decode pipeline takes ownership of its bytes only after reserving queue credit.
+    ///
+    /// # Errors
+    /// Returns the same submission errors as [`Self::submit_sample`].
+    pub fn try_submit_sample(&mut self, camera: CameraId, sample: &mut EncodedSample) -> Status {
+        if let Some(pipeline) = &self.pipeline {
+            if !pipeline.cameras.contains(&camera) {
+                return Err(decoder_not_open());
+            }
+            return pipeline.shared.push(camera, sample);
+        }
+        self.submit_sample(camera, sample.clone())?;
+        *sample = EncodedSample::default();
+        Ok(())
     }
 
     /// 按需跳过一路相机的该帧解码（用于 GOP 级单镜头直出），仅向配对器登记时间戳占位。
@@ -1396,6 +1429,35 @@ impl PanoramaSession {
             .acquire_named::<dyn VideoEncoderFactory>(&self.encoder_provider)?;
         self.encoder = Some(factory.open(request)?);
         Ok(())
+    }
+
+    /// Give a pipelined export exclusive access to completed packets while it feeds frames.
+    /// The reader is woken on every exit, including a failed or unwinding producer.
+    pub fn with_encoded_output_reader<T>(
+        &mut self,
+        drive: impl FnOnce(&mut Self, Option<Box<dyn EncodedOutputReader>>) -> T,
+    ) -> T {
+        let reader = if self.frame_preparation_enabled() {
+            self.encoder
+                .as_mut()
+                .and_then(|encoder| encoder.take_output_reader())
+        } else {
+            None
+        };
+        let Some(reader) = reader else {
+            return drive(self, None);
+        };
+
+        struct OutputScope<'a>(&'a mut PanoramaSession);
+        impl Drop for OutputScope<'_> {
+            fn drop(&mut self) {
+                if let Some(encoder) = &mut self.0.encoder {
+                    encoder.close_output_reader();
+                }
+            }
+        }
+        let scope = OutputScope(self);
+        drive(scope.0, Some(reader))
     }
 
     /// 取一帧已完成的结果。尚未就绪时返回 `None`。**只在 `encodes_output()` 为假时有效。**
@@ -1554,7 +1616,7 @@ impl PanoramaSession {
     }
 
     /// 流水线模式下的排空：边消费边等工作线程排空，否则两帧的队列满时会死锁。
-    fn finish_pipeline(&mut self) -> Status {
+    fn finish_pipeline(&mut self, emit: &mut dyn FnMut(SessionOutput) -> Status) -> Status {
         let Some(shared) = self.pipeline.as_ref().map(|p| Arc::clone(&p.shared)) else {
             return Ok(());
         };
@@ -1562,22 +1624,16 @@ impl PanoramaSession {
         let mut idle_rounds = 0usize;
         loop {
             let committed_before = self.coordinator.committed_count();
-            let produced = if self.encodes {
-                let sample = self.receive_sample_from_encoder()?;
-                let produced = sample.is_some();
-                if let Some(sample) = sample {
-                    self.finished_samples.push_back(sample);
-                }
-                produced
+            let output = if self.encodes {
+                self.receive_sample_from_encoder()?
+                    .map(SessionOutput::Sample)
             } else {
-                let frame = self.run_frame()?;
-                let produced = frame.is_some();
-                if let Some(frame) = frame {
-                    self.finished_frames.push_back(frame);
-                }
-                produced
+                self.run_frame()?.map(SessionOutput::Frame)
             };
-            if produced || self.coordinator.committed_count() != committed_before {
+            if let Some(output) = output {
+                emit(output)?;
+                idle_rounds = 0;
+            } else if self.coordinator.committed_count() != committed_before {
                 idle_rounds = 0;
             } else if self.pending_picture.is_some() {
                 idle_rounds += 1;
@@ -1610,8 +1666,42 @@ impl PanoramaSession {
     ///
     /// 解码器排空、配对 EOS、编码器排空、设备排空或状态转换失败时透传。
     pub fn finish(&mut self) -> Status {
+        let mut samples = std::mem::take(&mut self.finished_samples);
+        let mut frames = std::mem::take(&mut self.finished_frames);
+        let result = self.finish_to(&mut |output| {
+            match output {
+                SessionOutput::Frame(frame) => frames.push_back(frame),
+                SessionOutput::Sample(sample) => samples.push_back(sample),
+            }
+            Ok(())
+        });
+        self.finished_samples = samples;
+        self.finished_frames = frames;
+        result
+    }
+
+    /// Close input and deliver each remaining output to the sink as soon as it is ready.
+    /// The callback runs on the calling thread in the same order as normal receives.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first pipeline or sink error and stops further delivery.
+    pub fn finish_with_output(&mut self, mut emit: impl FnMut(SessionOutput) -> Status) -> Status {
+        let result = self.finish_to(&mut emit);
+        if let Err(error) = &result {
+            if let Some(pipeline) = &mut self.pipeline {
+                pipeline.stop();
+            }
+            if !self.coordinator.state().is_terminal() {
+                let _ = self.coordinator.fail(&FrameId::default(), error.clone());
+            }
+        }
+        result
+    }
+
+    fn finish_to(&mut self, emit: &mut dyn FnMut(SessionOutput) -> Status) -> Status {
         if self.pipeline.is_some() {
-            self.finish_pipeline()?;
+            self.finish_pipeline(emit)?;
         } else {
             // **先把解码器排空。** 这一步必须在 `begin_drain()` 之前——之后再提交观测会被
             // 协调器如实拒绝。
@@ -1635,8 +1725,7 @@ impl PanoramaSession {
                 let mut budget = self.ready.len() + 16;
                 while !self.ready.is_empty() || self.pending_picture.is_some() {
                     if let Some(sample) = self.receive_sample_from_encoder()? {
-                        // **留下它。** 丢掉就是丢帧，而丢帧不报错。
-                        self.finished_samples.push_back(sample);
+                        emit(SessionOutput::Sample(sample))?;
                         continue;
                     }
                     if budget == 0 {
@@ -1652,9 +1741,9 @@ impl PanoramaSession {
                     encoder.drain()?;
                 }
                 self.encoder_drained = true;
-                // 排空之后把重排序窗口里剩下的样本取干净——同样**留下**。
+                // Deliver the encoder's remaining reorder window in provider order.
                 while let Some(sample) = self.receive_sample_from_encoder()? {
-                    self.finished_samples.push_back(sample);
+                    emit(SessionOutput::Sample(sample))?;
                 }
             }
         } else {
@@ -1662,8 +1751,7 @@ impl PanoramaSession {
                 let Some(frame) = self.run_frame()? else {
                     break;
                 };
-                // **留下它。** EOS 之后配对器才配出来的那一帧只在这里出现过一次。
-                self.finished_frames.push_back(frame);
+                emit(SessionOutput::Frame(frame))?;
             }
         }
         self.services.drain_all()?;
@@ -1915,5 +2003,160 @@ impl<'a> Context<'a> {
     #[must_use]
     pub fn last_failure(&self) -> &PlanFailure {
         self.compiler.last_failure()
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    struct TailEncoder {
+        produced: Arc<AtomicU8>,
+        drained: bool,
+    }
+
+    impl VideoEncoding for TailEncoder {
+        fn submit(&mut self, _: TimedPicture) -> Result<SubmitOutcome> {
+            Ok(SubmitOutcome::Accepted)
+        }
+
+        fn receive(&mut self, output: &mut EncodedSample) -> Result<ReceiveOutcome> {
+            let produced = self.produced.load(Ordering::Relaxed);
+            if produced == 3 {
+                return Ok(ReceiveOutcome::EndOfStream);
+            }
+            if produced == 1 && !self.drained {
+                return Ok(ReceiveOutcome::NotReady);
+            }
+            output.data = vec![produced + 1];
+            self.produced.store(produced + 1, Ordering::Relaxed);
+            Ok(ReceiveOutcome::Produced)
+        }
+
+        fn drain(&mut self) -> Status {
+            self.drained = true;
+            Ok(())
+        }
+
+        fn accepted_input_format(&self) -> Result<ImageDescriptor> {
+            Ok(ImageDescriptor::default())
+        }
+    }
+
+    fn tail_session() -> (PanoramaSession, Arc<AtomicU8>) {
+        let mut session = PanoramaSession::new(
+            ClipId::new(1),
+            Epoch::new(1),
+            vec![CameraId::new(1)],
+            DeviceServicesSet::new(),
+            Arc::new(ExecutionPlan::default()),
+            ProviderRegistry::new(),
+        );
+        let produced = Arc::new(AtomicU8::new(0));
+        session.encodes = true;
+        session.encoder = Some(Box::new(TailEncoder {
+            produced: Arc::clone(&produced),
+            drained: false,
+        }));
+        // Simulate the decoder worker having just reached EOF with its output queue empty.
+        session.pipeline = Some(DecodePipeline {
+            shared: Arc::new(PipelineShared {
+                state: Mutex::new(PipelineState {
+                    done: true,
+                    ..PipelineState::default()
+                }),
+                changed: Condvar::new(),
+                packet_limit: 1,
+                decoded_limit: 1,
+                frame_limit: 1,
+            }),
+            worker: None,
+            prefetch_worker: None,
+            cameras: vec![CameraId::new(1)],
+        });
+        (session, produced)
+    }
+
+    #[test]
+    fn backpressure_retains_packet_bytes_until_queue_admission() -> Status {
+        let (mut session, _) = tail_session();
+        let camera = CameraId::new(1);
+        let mut packet = EncodedSample {
+            data: vec![17, 19],
+            ..Default::default()
+        };
+        session.try_submit_sample(camera, &mut packet)?;
+        assert!(packet.data.is_empty());
+
+        packet.data = vec![23, 29];
+        let allocation = packet.data.as_ptr();
+        assert_eq!(
+            session
+                .try_submit_sample(camera, &mut packet)
+                .unwrap_err()
+                .code(),
+            ErrorCode::WouldBlock
+        );
+        assert_eq!(packet.data, [23, 29]);
+        let shared = Arc::clone(&session.pipeline.as_ref().unwrap().shared);
+        {
+            let mut state = lock(&shared.state);
+            state.packets.pop_front();
+            state.bytes = 0;
+        }
+        session.try_submit_sample(camera, &mut packet)?;
+        let state = lock(&shared.state);
+        let PacketPayload::Encoded(admitted) = &state.packets[0].payload else {
+            unreachable!()
+        };
+        assert_eq!(admitted.data.as_ptr(), allocation);
+        assert_eq!(state.bytes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_delivers_before_polling_the_next_tail_sample() -> Status {
+        let (mut session, produced) = tail_session();
+        let mut received = Vec::new();
+        session.finish_with_output(|output| {
+            let SessionOutput::Sample(sample) = output else {
+                unreachable!()
+            };
+            assert_eq!(sample.data, [produced.load(Ordering::Relaxed)]);
+            received.extend(sample.data);
+            Ok(())
+        })?;
+        assert_eq!(received, [1, 2, 3]);
+        assert_eq!(session.state(), SessionState::Completed);
+        assert!(session.try_receive_sample()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sink_failure_stops_tail_delivery_and_legacy_finish_preserves_order() -> Status {
+        let (mut session, produced) = tail_session();
+        let error = Error::new(domain::KIT, ErrorCode::IoError, "mux write failed");
+        let mut calls = 0;
+        let result = session.finish_with_output(|_| {
+            calls += 1;
+            if calls == 2 {
+                Err(error.clone())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.as_ref().err().map(Error::code), Some(error.code()));
+        assert_eq!(produced.load(Ordering::Relaxed), 2);
+        assert_eq!(session.state(), SessionState::Failing);
+
+        let (mut legacy, _) = tail_session();
+        legacy.finish()?;
+        let mut received = Vec::new();
+        while let Some(sample) = legacy.try_receive_sample()? {
+            received.extend(sample.data);
+        }
+        assert_eq!(received, [1, 2, 3]);
+        Ok(())
     }
 }

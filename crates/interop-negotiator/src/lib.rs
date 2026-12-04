@@ -10,15 +10,7 @@
 //! 同一块 GPU 上的 CUDA 域与 VAAPI 域也不能默认互通。名字只用于诊断。它也不链接任何
 //! provider：各域的 adapter 由各自的 provider 提供，由组合层登记。
 //!
-//! ## 四种结论，三种都要计入预算
-//!
-//! - `NativeShare`：两端都说能直连，且布局对得上。零字节。
-//! - `DeviceCopy`：同一台设备内复制。有带宽成本，不过 CPU。
-//! - `HostTransfer`：经由主机内存。最贵，且**必须由策略显式允许**。
-//! - `Unsupported`：没有合法路径。诊断里写明是哪一端拒绝的。
-//!
-//! 顺序是固定的：先问原生共享，再问设备内复制，最后才是主机搬运。反过来会让一条本可
-//! 零拷贝的边悄悄退化成一次 8K 回读，而那不报错，只是慢十倍。
+//! 同域直接传递租约。跨域要求两端都能按原布局共享；其他连接在规划时失败。
 
 use std::sync::Arc;
 
@@ -193,55 +185,13 @@ impl ResourceInterop for Negotiator {
             });
         }
 
-        // ---- 设备内复制 ----
-        if source.can_device_copy_to(request.target, &request.image) {
-            // 复制之后目标按自己的布局存放，所以结果布局是线性（由目标解释）。
-            return Ok(InteropEdge {
-                kind: InteropKind::DeviceCopy,
-                estimated_bytes: source.host_transfer_bytes(&request.image),
-                result_layout: NativeLayoutToken::default(),
-                reason: String::new(),
-            });
-        }
-
-        // ---- 主机搬运：**必须由策略显式允许** ----
-        let readable = source.can_read_to_host(&request.image);
-        let writable = target.can_write_from_host(&request.image);
-        if !request.allow_host_transfer {
-            return Ok(InteropEdge {
-                kind: InteropKind::Unsupported,
-                reason: format!(
-                    "没有原生共享或设备内复制的路径，而策略不允许经由主机内存（源{}，目标{}）",
-                    if exports { "可导出" } else { "不可导出" },
-                    if imports { "可导入" } else { "不可导入" }
-                ),
-                ..InteropEdge::default()
-            });
-        }
-        if !readable || !writable {
-            return Ok(InteropEdge {
-                kind: InteropKind::Unsupported,
-                reason: format!(
-                    "连主机搬运也不可行：{}{}{}",
-                    if readable {
-                        ""
-                    } else {
-                        "源读不到主机内存"
-                    },
-                    if !readable && !writable { "，且" } else { "" },
-                    if writable { "" } else { "目标写不进去" }
-                ),
-                ..InteropEdge::default()
-            });
-        }
-        // **一次搬运算两遍字节**：读出来一遍、写进去一遍。
         Ok(InteropEdge {
-            kind: InteropKind::HostTransfer,
-            estimated_bytes: source
-                .host_transfer_bytes(&request.image)
-                .saturating_add(target.host_transfer_bytes(&request.image)),
-            result_layout: NativeLayoutToken::default(),
-            reason: String::new(),
+            reason: format!(
+                "无法零拷贝共享图像（源{}，目标{}）",
+                if exports { "可导出" } else { "不可导出" },
+                if imports { "可导入" } else { "不可导入" }
+            ),
+            ..InteropEdge::default()
         })
     }
 }

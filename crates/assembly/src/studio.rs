@@ -50,11 +50,13 @@ fn shared_gles(
     pano_recipe_studio::gles_compute::SharedGlesContext,
     Arc<pano_provider_gles::GlesResourcePool>,
 )> {
-    let pool = machine.gpu_ref()?.gles_pool.clone()?;
-    let context = machine.take_gles_context()?;
-    if context.device_info().software_rasterizer {
+    let gpu = machine.gpu_ref()?;
+    // 软件后端排空队列时仍要使用已注册的上下文。
+    if gpu.gles.as_ref()?.device_info().software_rasterizer {
         return None;
     }
+    let pool = gpu.gles_pool.clone()?;
+    let context = machine.take_gles_context()?;
     let shared = Arc::new(std::sync::Mutex::new(context));
     machine.shared_gles = Some(shared.clone());
     Some((shared, pool))

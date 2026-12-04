@@ -38,7 +38,9 @@ use pano_provider_host::{
 };
 
 use crate::compensation_pipeline::{ColumnCompensationStorage, CompensationFrameDriver};
-use crate::compensation_statistics::{CompensationCollectedStatistics, CompensationPixelStatistics};
+use crate::compensation_statistics::{
+    CompensationCollectedStatistics, CompensationPixelStatistics,
+};
 use crate::edge_compensation::{
     EdgeFrameOptions, EdgeFrameState, analyze_edge_frame, initialize_edge_compensation,
 };
@@ -46,7 +48,9 @@ use crate::edge_compensation::{
 /// 重叠区在源图上占的比例。逐位取自参考实现（`DjiAiCompensationAnalyzer::initialize`：
 /// `float(height)*0.3802083432674408f` 再 `& ~1u`）。**取偶不是对齐要求**：4:2:0 的色度
 /// 按 2×2 取，奇数高度会让最后一行没有配对的色度行。
-const OVERLAP_FRACTION: f32 = 0.380_208_34;
+pub(crate) fn overlap_height(render_height: usize) -> u32 {
+    ((render_height as f32 * 0.380_208_34) as u32) & !1
+}
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(domain::CONTRACTS, ErrorCode::InvalidArgument, message)
@@ -326,7 +330,7 @@ impl AiCompensationDriver {
         preceding_overlap: i32,
         statistics: Option<SharedAiCompensationStatistics>,
     ) -> Result<Self> {
-        let roi = ((render_height as f32 * OVERLAP_FRACTION) as u32) & !1;
+        let roi = overlap_height(render_height);
         Self::with_roi(
             render_width,
             render_height,
@@ -531,7 +535,9 @@ impl AiCompensationDriver {
                 .prepare_frame(&left, &right, Some(&mut *stats), Some(&collected))?
         };
         let edge_input = if self.correct_statistics_before_edge {
-            use crate::exposure_field::{ExposureGain, ExposureGainField, apply_exposure_compensation};
+            use crate::exposure_field::{
+                ExposureGain, ExposureGainField, apply_exposure_compensation,
+            };
             let [upper, lower] = pending.dsp_factors.map(|factors| {
                 factors
                     .chunks_exact(4)
@@ -653,6 +659,8 @@ impl AiCompensationAnalyzing for AiCompensationDriver {
 /// 跳变，不是报错。
 #[derive(Debug, Default)]
 pub struct AiCompensationSession {
+    #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+    device_frames: usize,
     driver: Option<AiCompensationDriver>,
     use_lsc: bool,
     preceding_overlap: i32,
@@ -674,6 +682,8 @@ impl AiCompensationSession {
         statistics: Option<SharedAiCompensationStatistics>,
     ) -> Self {
         Self {
+            #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+            device_frames: 0,
             driver: None,
             use_lsc,
             preceding_overlap,
@@ -723,8 +733,22 @@ impl AiCompensationSession {
             .ok_or_else(|| invalid("Missing compensation driver"))
     }
 
+    #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+    pub(crate) fn device_configuration(&self) -> (bool, i32) {
+        (self.use_lsc, self.preceding_overlap)
+    }
+
+    #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+    pub(crate) fn commit_device_frame(&mut self) {
+        self.device_frames += 1;
+    }
+
     /// 清跨帧历史，**保留几何**。seek 之后用它。
     pub fn reset(&mut self) {
+        #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+        {
+            self.device_frames = 0;
+        }
         if let Some(driver) = &mut self.driver {
             driver.reset();
         }
@@ -733,12 +757,20 @@ impl AiCompensationSession {
     /// 驱动是否已经建好。
     #[must_use]
     pub fn ready(&self) -> bool {
+        #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+        if self.device_frames > 0 {
+            return true;
+        }
         self.driver.is_some()
     }
 
     /// 已成功分析的帧数。
     #[must_use]
     pub fn frame_count(&self) -> usize {
+        #[cfg(all(feature = "gles", feature = "cuda", target_os = "linux"))]
+        if self.device_frames > 0 {
+            return self.device_frames;
+        }
         self.driver
             .as_ref()
             .map_or(0, AiCompensationDriver::frame_count)
@@ -752,6 +784,25 @@ impl AiCompensationAnalyzing for AiCompensationSession {
         second: &ImageSpan<'_>,
     ) -> Result<AiCompensationFrame> {
         self.analyze_with_preparation(first, second, None)
+    }
+}
+
+/// Published render-domain tables retain their leases until the matching consumer takes them.
+#[derive(Clone, Debug)]
+pub(crate) struct ResidentCompensationTables {
+    pub(crate) images:
+        [pano_contracts::ImageSurface; crate::compensation_tables::COMPENSATION_TABLE_COUNT],
+    pub(crate) ext_alpha_height: i32,
+}
+
+impl PartialEq for ResidentCompensationTables {
+    fn eq(&self, other: &Self) -> bool {
+        self.ext_alpha_height == other.ext_alpha_height
+            && self
+                .images
+                .iter()
+                .zip(&other.images)
+                .all(|(a, b)| a.lease().same_publication(b.lease()))
     }
 }
 
@@ -775,6 +826,7 @@ impl AiCompensationAnalyzing for AiCompensationSession {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompensationTableExchange {
     tables: Option<ColumnCompensationStorage>,
+    resident: Option<ResidentCompensationTables>,
     frame: FrameId,
     expecting: bool,
 }
@@ -785,6 +837,7 @@ impl CompensationTableExchange {
         self.frame = *frame;
         self.expecting = true;
         self.tables = None;
+        self.resident = None;
     }
 
     /// 交出本帧的七张表。
@@ -800,8 +853,30 @@ impl CompensationTableExchange {
                 "没有谁声明过本帧，七张补偿表无处交接",
             ));
         }
+        self.resident = None;
         self.tables = Some(tables);
         Ok(())
+    }
+
+    #[cfg(feature = "gles")]
+    pub(crate) fn publish_resident(&mut self, tables: ResidentCompensationTables) -> Status {
+        if !self.expecting {
+            return Err(invalid(
+                "Resident compensation tables have no matching frame",
+            ));
+        }
+        self.tables = None;
+        self.resident = Some(tables);
+        Ok(())
+    }
+
+    pub(crate) fn take_resident(&mut self, frame: &FrameId) -> Option<ResidentCompensationTables> {
+        if self.frame != *frame || !self.expecting {
+            return None;
+        }
+        let tables = self.resident.take()?;
+        self.expecting = false;
+        Some(tables)
     }
 
     /// 取走本帧的七张表，取走即清空。帧号不符或还没交出来时返回 `None`。
@@ -822,7 +897,7 @@ impl CompensationTableExchange {
     /// 是否有已交出、未取走的表。
     #[must_use]
     pub fn pending(&self) -> bool {
-        self.tables.is_some()
+        self.tables.is_some() || self.resident.is_some()
     }
 
     /// 声明的帧。
@@ -834,6 +909,7 @@ impl CompensationTableExchange {
     /// 清掉声明与未取走的表。
     pub fn clear(&mut self) {
         self.tables = None;
+        self.resident = None;
         self.expecting = false;
     }
 }
@@ -862,7 +938,8 @@ mod optical_flow_tests {
         let mut eyes = [ImageBuffer::allocate(desc)?, ImageBuffer::allocate(desc)?];
         let mut host = AiCompensationDriver::create(w as usize, h as usize, false, 0, None)?;
         let stats = MetalCompensation::create(false, true)?.shared_statistics();
-        let mut metal = AiCompensationDriver::create(w as usize, h as usize, false, 0, Some(stats))?;
+        let mut metal =
+            AiCompensationDriver::create(w as usize, h as usize, false, 0, Some(stats))?;
         for frame in 0..3 {
             for (eye, image) in eyes.iter_mut().enumerate() {
                 for (i, pixel) in image.pixels.chunks_exact_mut(4).enumerate() {
@@ -886,8 +963,14 @@ mod optical_flow_tests {
             }
             let expected = host.analyze(&eyes[0].span(), &eyes[1].span())?;
             let actual = metal.analyze(&eyes[0].span(), &eyes[1].span())?;
-            assert!(actual.parameters == expected.parameters, "blend gains at frame {frame}");
-            assert!(actual.tables == expected.tables, "cylinder tables at frame {frame}");
+            assert!(
+                actual.parameters == expected.parameters,
+                "blend gains at frame {frame}"
+            );
+            assert!(
+                actual.tables == expected.tables,
+                "cylinder tables at frame {frame}"
+            );
         }
         Ok(())
     }
@@ -895,7 +978,9 @@ mod optical_flow_tests {
     #[test]
     fn optical_flow_measures_edges_after_correcting_the_statistics_images() -> Result<()> {
         use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};
-        use pano_provider_host::{EdgeFrameInput, HalfRounding, ImageBuffer, collect_edge_frame_input};
+        use pano_provider_host::{
+            EdgeFrameInput, HalfRounding, ImageBuffer, collect_edge_frame_input,
+        };
 
         struct Statistics;
         impl CompensationPixelStatistics for Statistics {
@@ -950,7 +1035,9 @@ mod optical_flow_tests {
     #[test]
     fn ordinary_correction_matches_studio_at_the_band_edge_and_in_a_shadow() -> Result<()> {
         use pano_contracts::{ChannelOrder, ImageDescriptor, SampleType};
-        use pano_provider_host::{ImageBuffer, compensation_correct::correct_optical_flow_compensation};
+        use pano_provider_host::{
+            ImageBuffer, compensation_correct::correct_optical_flow_compensation,
+        };
 
         let (w, h) = (32, 292);
         let desc = ImageDescriptor {

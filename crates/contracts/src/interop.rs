@@ -6,7 +6,7 @@
 //! 证明。每一条边都要由两端的 adapter 各自确认：源域能导出这种布局吗？目标域能按这种
 //! 布局导入吗？用途和同步要求满足吗？
 //!
-//! 协商的结果只有四种，其中三种都要计入预算和诊断——没有一种叫"应该可以"。
+//! 拼接只接受零字节的原生共享。复制类型可用于描述不兼容的第三方 adapter。
 
 use core::fmt;
 
@@ -26,7 +26,7 @@ pub enum InteropKind {
     NativeShare,
     /// 设备内复制。有带宽成本，但不经过 CPU。
     DeviceCopy,
-    /// 经由主机内存传输。成本最高，必须由策略显式允许。
+    /// 经由主机内存传输，拼接无法直接使用。
     HostTransfer,
     /// 没有合法路径。
     #[default]
@@ -65,8 +65,6 @@ pub struct InteropRequest {
     pub layout: NativeLayoutToken,
     /// 目标端打算怎么用它。只读采样与作为 render target 的要求不同。
     pub intended_use: Access,
-    /// 策略是否允许经由主机内存。禁止时，没有原生共享或设备内复制就是失败。
-    pub allow_host_transfer: bool,
 }
 
 impl Default for InteropRequest {
@@ -77,7 +75,6 @@ impl Default for InteropRequest {
             image: ImageDescriptor::default(),
             layout: NativeLayoutToken::default(),
             intended_use: Access::DEVICE_READ,
-            allow_host_transfer: false,
         }
     }
 }
@@ -102,7 +99,7 @@ impl InteropEdge {
     /// 存在合法路径。
     #[must_use]
     pub fn usable(&self) -> bool {
-        self.kind != InteropKind::Unsupported
+        self.kind == InteropKind::NativeShare && self.estimated_bytes == 0
     }
 
     /// 这条边需要复制。
@@ -217,4 +214,27 @@ pub trait ResourceAccess: Send + Sync {
         destination: &WritableLease,
         descriptor: &BufferDescriptor,
     ) -> Status;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InteropEdge, InteropKind};
+
+    #[test]
+    fn only_zero_byte_native_shares_can_connect_stages() {
+        for (kind, bytes, usable) in [
+            (InteropKind::NativeShare, 0, true),
+            (InteropKind::NativeShare, 1, false),
+            (InteropKind::DeviceCopy, 0, false),
+            (InteropKind::HostTransfer, 0, false),
+            (InteropKind::Unsupported, 0, false),
+        ] {
+            let edge = InteropEdge {
+                kind,
+                estimated_bytes: bytes,
+                ..Default::default()
+            };
+            assert_eq!(edge.usable(), usable, "{kind} ({bytes} bytes)");
+        }
+    }
 }

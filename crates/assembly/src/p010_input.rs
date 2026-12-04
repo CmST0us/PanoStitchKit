@@ -6,19 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use pano_contracts::{
     Access, BufferSurface, ChannelOrder, ComputeProviding, ComputeRequest, ImageSurface,
-    ResourceAllocator, ResourceLease, SampleType, WritableLease, immediate_completion,
-    ycbcr_parameters,
+    ResourceAllocator, ResourceLease, SampleType, WritableLease, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, domain};
+use pano_provider_gles::GlesResourcePool;
 use pano_provider_gles::context::TextureWorkerContext;
-use pano_provider_gles::{
-    GlesResourceCache, GlesResourcePool, check_gl_error,
-    gl_types::{
-        GL_ARRAY_BUFFER, GL_HALF_FLOAT, GL_RGBA, GL_TEXTURE_2D, GL_UNPACK_ALIGNMENT,
-        GL_UNPACK_ROW_LENGTH,
-    },
-    publish_fence,
-};
 use pano_provider_nvidia::texture_writer::GlTextureSurfaces;
 use pano_provider_nvidia::{CUDA_DOMAIN, CudaFunction, CudaModule, CudaResourcePool};
 use pano_recipe_studio::{
@@ -31,11 +23,9 @@ pub const KERNEL: &str = "studio.cuda_p010_to_gles";
 pub(crate) struct P010Input {
     worker: Mutex<Option<(GlTextureSurfaces, TextureWorkerContext)>>,
     convert_surface: CudaFunction,
-    convert: CudaFunction,
     _module: CudaModule,
     pool: Arc<CudaResourcePool>,
     textures: Arc<GlesResourcePool>,
-    cache: Mutex<GlesResourceCache>,
     context: SharedGlesContext,
 }
 
@@ -54,27 +44,23 @@ impl P010Input {
         pool: Arc<CudaResourcePool>,
     ) -> Result<Self> {
         let module = CudaModule::load(pool.context(), include_bytes!("p010_decode.ptx"))?;
-        let convert = module.function("p010_decode")?;
-        let cache = Mutex::new(GlesResourceCache::new(textures.api().clone()));
         Ok(Self {
             worker: Mutex::default(),
             convert_surface: module.function("p010_decode_surface")?,
-            convert,
             _module: module,
             pool,
             textures,
-            cache,
             context,
         })
     }
 
-    fn eye_bytes(
+    fn validate_inputs(
         &self,
         r: &ComputeRequest,
         images: &[ImageSurface],
         buffers: &[BufferSurface],
         params: &[u8],
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let size = P010DecodeKernelParameters::from_bytes(params).ok_or_else(incompatible)?;
         if !self.supports(r)
             || images.len() != 2
@@ -83,15 +69,48 @@ impl P010Input {
         {
             return Err(incompatible());
         }
-        (size.width as usize)
-            .checked_mul(size.height as usize)
-            .and_then(|p| p.checked_mul(8))
-            .ok_or_else(incompatible)
+        Ok(())
+    }
+
+    fn write_eyes(
+        &self,
+        r: &ComputeRequest,
+        images: &[ImageSurface],
+        outputs: impl FnOnce(&mut GlTextureSurfaces, bool) -> Result<[WritableLease; 2]>,
+    ) -> Result<Vec<ResourceLease>> {
+        let mut state = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let first = state.is_none();
+        if first {
+            *state = Some((
+                GlTextureSurfaces::new(self.pool.context())?,
+                TextureWorkerContext::new(&self.context)?,
+            ));
+        }
+        let (writer, gl) = state.as_mut().expect("initialized worker");
+        gl.with_current(|gl| {
+            let outputs = outputs(writer, first)?;
+            let names = [
+                self.textures.texture_for(outputs[0].descriptor())?,
+                self.textures.texture_for(outputs[1].descriptor())?,
+            ];
+            let leases = images.iter().map(|eye| eye.lease().clone()).collect();
+            // SAFETY: the writer holds both decoder inputs and both GL output allocations
+            // until the two kernels and their stream-ordered unmap have completed.
+            let access = unsafe {
+                writer.submit_mapped(names, leases, |surfaces, stream| {
+                    for (image, surface) in images.iter().zip(surfaces) {
+                        self.decode_eye(image, r, surface, stream)?;
+                    }
+                    Ok(())
+                })
+            }?;
+            let ready = gl.completion_after_unmap(access.completion());
+            access.publish_outputs(outputs, ready)
+        })
     }
 
     fn decode_eye(
         &self,
-        kernel: &CudaFunction,
         image: &ImageSurface,
         r: &ComputeRequest,
         mut dest: u64,
@@ -106,8 +125,9 @@ impl P010Input {
         {
             return Err(incompatible());
         }
-        image.ready().wait()?;
-        let planes = self.pool.planes_for(image.lease().descriptor())?;
+        // SAFETY: submit_mapped provides this context's stream and retains both input leases
+        // until the conversion kernels have finished reading the mapped decoder surfaces.
+        let planes = unsafe { self.pool.planes_for_stream(image.lease(), stream) }?;
         if planes.luma.height != d.height
             || planes.chroma.height != d.height / 2
             || planes.chroma.row_stride != planes.luma.row_stride
@@ -130,20 +150,11 @@ impl P010Input {
             (&raw mut height).cast(),
             (&raw mut matrix).cast(),
         ];
-        // SAFETY: both callers allocate a full width*height half4 output, retain both
-        // input planes and drain the submission before releasing their allocations.
+        // SAFETY: 映射的目标纹理匹配完整输出尺寸，输入租约保持到本帧转换完成。
         unsafe {
-            kernel.launch_on(
+            self.convert_surface.launch_on(
                 stream,
-                [
-                    width.div_ceil(32),
-                    if stream.is_null() {
-                        height.div_ceil(16)
-                    } else {
-                        1
-                    },
-                    1,
-                ],
+                [width.div_ceil(64), height.div_ceil(16), 1],
                 [32, 8, 1],
                 0,
                 &mut args,
@@ -174,54 +185,13 @@ impl ComputeProviding for P010Input {
         params: &[u8],
         outputs: &mut [WritableLease],
     ) -> Result<Vec<ResourceLease>> {
-        let bytes = self.eye_bytes(r, images, buffers, params)?;
-        if outputs.len() != 2 {
+        self.validate_inputs(r, images, buffers, params)?;
+        let [left, right] = outputs else {
             return Err(incompatible());
-        }
-        let (width, height) = (r.output.width, r.output.height);
-        let context = self.context.lock().unwrap_or_else(|e| e.into_inner());
-        context.make_current()?;
-        let api = context.loaded_api()?;
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let cuda = self.pool.context();
-        for ((image, out), slot) in images.iter().zip(outputs.iter()).zip(["master", "slave"]) {
-            let texture = self.textures.texture_for(out.descriptor())?;
-            let buffer = cache.buffer(slot, GL_ARRAY_BUFFER, bytes)?;
-            let operation = |dest, capacity| {
-                if bytes > capacity {
-                    return Err(incompatible());
-                }
-                self.decode_eye(&self.convert, image, r, dest, std::ptr::null_mut())
-            };
-            // SAFETY: current GL context and cache lock keep the PBO exclusively accessible.
-            unsafe { cuda.with_mapped_gl_buffer(buffer, true, operation) }?;
-            api.bind_texture(GL_TEXTURE_2D, texture);
-            api.pixel_store_i(GL_UNPACK_ALIGNMENT, 1);
-            api.pixel_store_i(GL_UNPACK_ROW_LENGTH, 0);
-            api.bind_buffer(pano_sys_gles::GL_PIXEL_UNPACK_BUFFER, buffer);
-            // SAFETY: offset zero in the bound PBO, width*height packed half4 pixels.
-            unsafe {
-                api.tex_sub_image_2d(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    width as i32,
-                    height as i32,
-                    GL_RGBA,
-                    GL_HALF_FLOAT,
-                    std::ptr::null(),
-                )
-            };
-            api.bind_buffer(pano_sys_gles::GL_PIXEL_UNPACK_BUFFER, 0);
-            api.bind_texture(GL_TEXTURE_2D, 0);
-            check_gl_error(&api, KERNEL)?;
-        }
-        let ready = publish_fence(&api, context.display())?;
-        outputs
-            .iter_mut()
-            .map(|out| std::mem::take(out).publish(ready.clone()))
-            .collect()
+        };
+        self.write_eyes(r, images, |_, _| {
+            Ok([std::mem::take(left), std::mem::take(right)])
+        })
     }
     fn supports_preparation(&self, request: &ComputeRequest) -> bool {
         self.supports(request)
@@ -236,39 +206,30 @@ impl ComputeProviding for P010Input {
         allocator: &dyn ResourceAllocator,
     ) -> Result<Vec<ResourceLease>> {
         let _profile = pano_core::profile::ProfileScope::new("hp.prepare_eyes");
-        self.eye_bytes(r, images, buffers, params)?;
-        let mut state = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_none() {
-            *state = Some((
-                GlTextureSurfaces::new(self.pool.context())?,
-                TextureWorkerContext::new(&self.context)?,
-            ));
-        }
-        let (writer, gl) = state.as_mut().expect("initialized worker");
-        gl.with_current(|| {
+        self.validate_inputs(r, images, buffers, params)?;
+        self.write_eyes(r, images, |writer, first| {
             let access = Access::DEVICE_READ | Access::DEVICE_WRITE;
-            let outputs = [
+            let pair = [
                 allocator.allocate_image(&r.output, access)?,
                 allocator.allocate_image(&r.output, access)?,
             ];
-            let names = [
-                self.textures.texture_for(outputs[0].descriptor())?,
-                self.textures.texture_for(outputs[1].descriptor())?,
-            ];
-            // SAFETY: these leases own separate immutable RGBA16F images in the shared
-            // pool. The writer drops before the pool and drains both kernels before publication.
-            unsafe {
-                writer.with_mapped(names, |surfaces, stream| {
-                    for (image, surface) in images.iter().zip(surfaces) {
-                        self.decode_eye(&self.convert_surface, image, r, surface, stream)?;
-                    }
-                    Ok(())
-                })
-            }?;
-            outputs
-                .into_iter()
-                .map(|out| out.publish(immediate_completion()))
-                .collect()
+            if first {
+                // One pair is rendered while up to two prepared pairs are queued. Retaining
+                // the spare leases through registration gives each slot distinct pool storage.
+                let mut spares = Vec::with_capacity(4);
+                let mut names = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    let Ok(lease) = allocator.allocate_image(&r.output, access) else {
+                        break;
+                    };
+                    names.push(self.textures.texture_for(lease.descriptor())?);
+                    spares.push(lease);
+                }
+                // SAFETY: the pool owns immutable storage until after the interop writer drops.
+                // Required frames still register on demand if speculative registration runs out of memory.
+                let _ = unsafe { writer.register_textures(&names) };
+            }
+            Ok(pair)
         })
     }
 }

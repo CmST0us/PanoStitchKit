@@ -471,10 +471,7 @@ impl StudioAiCompute {
 
     fn lock_state(&self) -> Result<MutexGuard<'_, AiComputeState>> {
         self.state.lock().map_err(|_| {
-            platform_error(
-                ErrorCode::InternalError,
-                "StudioAiCompute 状态互斥量已中毒",
-            )
+            platform_error(ErrorCode::InternalError, "StudioAiCompute 状态互斥量已中毒")
         })
     }
 
@@ -503,6 +500,13 @@ impl StudioAiCompute {
     pub fn reset(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.reset(&self.tables);
+            #[cfg(feature = "gles")]
+            if let Some(backend) = &self.gles_compose {
+                backend
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset_history();
+            }
         }
     }
 
@@ -683,15 +687,13 @@ impl StudioAiCompute {
                 })?
                 .submit_textures(pool, images, &outputs[0], &params, &mut state)?;
             if let Some(frame) = frame {
-                self.tables
-                    .lock()
-                    .map_err(|_| {
-                        platform_error(
-                            ErrorCode::InternalError,
-                            "Compensation exchange lock poisoned",
-                        )
-                    })?
-                    .publish(frame.tables)?;
+                let mut exchange = self.tables.lock().map_err(|_| {
+                    platform_error(
+                        ErrorCode::InternalError,
+                        "Compensation exchange lock poisoned",
+                    )
+                })?;
+                exchange.publish_resident(frame)?;
             }
             let output = core::mem::take(&mut outputs[0]).publish(ready)?;
             state.dispatches += 1;

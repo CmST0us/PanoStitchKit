@@ -163,6 +163,15 @@ pub trait VideoDecoderFactory: Send + Sync {
     fn open(&self, request: &VideoDecoderRequest) -> Result<Box<dyn VideoDecoding>>;
 }
 
+/// Exclusive consumer of an encoder's bounded output queue.
+pub trait EncodedOutputReader: Send {
+    /// Wait for the next packet in decode order. End of stream follows the last accepted frame.
+    ///
+    /// # Errors
+    /// Returns any encoding failure encountered while producing this output.
+    fn next_sample(&mut self) -> Result<Option<EncodedSample>>;
+}
+
 /// 一路编码器。每路一个，由 [`VideoEncoderFactory`] 打开。
 pub trait VideoEncoding: Send {
     /// 提交一帧**和它的时间**。队列满时返回 `WouldBlock`——与解码侧同一种背压信号。
@@ -192,6 +201,15 @@ pub trait VideoEncoding: Send {
     ///
     /// 编码器尚未配置时返回错误。
     fn accepted_input_format(&self) -> Result<ImageDescriptor>;
+
+    /// Claim the output queue before feeding the encoder. The submission thread can then
+    /// keep working while a separate thread receives completed packets and releases credit.
+    fn take_output_reader(&mut self) -> Option<Box<dyn EncodedOutputReader>> {
+        None
+    }
+
+    /// Wake the reader once production ends, including when the producer exits early.
+    fn close_output_reader(&mut self) {}
 
     /// 当编码器队列满导致上游背压时，阻塞等待编码输出就绪或超时。
     ///

@@ -8,6 +8,7 @@ layout(std430,binding=0) readonly buffer Source { uint pixels[]; };
 layout(std430,binding=1) readonly buffer Flow { vec2 grid[]; };
 // CPU divisions preserve the normalized pixel centers of the reference.
 layout(std430,binding=2) readonly buffer Geometry { float axis[]; };
+layout(std430,binding=3) readonly buffer Limits { float threshold[]; };
 layout(rgba8,binding=0) writeonly uniform highp image2D warped;
 uniform ivec2 size, grid_size;
 uniform vec2 scale;
@@ -42,7 +43,7 @@ vec4 image_sample(vec2 center) {
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p,size))) return;
-    float u = axis[p.x], t = axis[size.x+p.y], limit = axis[size.x+size.y+p.x];
+    float u = axis[p.x], t = axis[size.x+p.y], limit = threshold[p.x];
     precise vec2 pos = clamp(fma(vec2(u,t),vec2(grid_size),vec2(zero))-0.5,vec2(0),vec2(grid_size-1));
     ivec2 lo = ivec2(pos), hi = min(lo+1,grid_size-1);
     precise vec2 f = pos-vec2(lo);

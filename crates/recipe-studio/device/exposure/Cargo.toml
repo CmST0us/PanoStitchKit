@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "studio-exposure-device"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "solver.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+libm = { version = "=0.2.16", default-features = false }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "fat"

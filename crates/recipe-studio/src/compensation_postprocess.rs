@@ -16,6 +16,8 @@
 //! 一帧补偿的完整求解（[`solve_compensation_frame`]）在 C++ 里单独放在
 //! `compensation_frame.cpp`，这里由 [`crate::compensation_frame`] 实现并在本模块重新导出。
 
+#[cfg(target_arch = "nvptx64")]
+use crate::device_prelude::*;
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 
@@ -26,6 +28,7 @@ use crate::compensation_gains::{
 use crate::compensation_histogram::CompensationHistogramSummary;
 use crate::compensation_validation::{clamp, cpp_min, valid_gain_columns};
 
+#[cfg(not(target_arch = "nvptx64"))]
 pub use crate::compensation_frame::solve_compensation_frame;
 
 fn invalid(message: &str) -> Error {
@@ -162,65 +165,10 @@ pub fn interpolate_invalid_gains(
         means: gray.means.clone(),
     };
     for i in 0..n {
-        let classification = gains.classes[i];
-        if classification == 1 {
-            continue;
-        }
-        let mut left = i;
-        let mut right = i;
-        for _ in 0..n {
-            if gains.classes[left] != 1 || areas.initial_flags[left] == 0 {
-                left = (left + n - 1) % n;
-            }
-            if gains.classes[right] != 1 || areas.initial_flags[right] == 0 {
-                right = (right + 1) % n;
-            }
-        }
-        let mut weight = 0.5f32;
-        let mut similarity = [[1.0f32; 2]; 2];
-        let mut target = [1.0f32; 2];
-        if left != i && right != i {
-            let mut dl = blocks.centers[i] - blocks.centers[left];
-            let mut dr = blocks.centers[right] - blocks.centers[i];
-            if dl < 0 {
-                dl += width as i32;
-            }
-            if dr < 0 {
-                dr += width as i32;
-            }
-            weight = (dr + 1) as f32 / ((dl + dr + 2) as f32 + 1e-6);
-            for eye in 0..2 {
-                let hist = &gray.normalized_histogram[eye];
-                similarity[eye][0] = interpolation_similarity(bins(hist, i), bins(hist, left));
-                similarity[eye][1] = interpolation_similarity(bins(hist, i), bins(hist, right));
-                let y = &out.gains.values[eye * 3];
-                let a = similarity[eye][0].mul_add(y[left] + -1.0, 1.0);
-                let b = similarity[eye][1].mul_add(y[right] + -1.0, 1.0);
-                target[eye] = weight.mul_add(a - b, b);
-            }
-        }
+        let (y, means) = interpolated_block(gains, gray, blocks, areas, width, i);
         for eye in 0..2 {
-            let value = &mut out.gains.values[eye * 3][i];
-            if classification == 0 {
-                *value = target[eye];
-            } else {
-                let keep = match classification {
-                    2 => 0.45f32,
-                    3 => 0.85,
-                    _ => 0.75,
-                };
-                *value = (*value - target[eye]).mul_add(keep, target[eye]);
-            }
-        }
-        if areas.mismatch[i] > 0.8 {
-            let [l, r] = &mut out.means;
-            let a = similarity[0][0].mul_add(l[left] - l[i], l[i]);
-            let b = similarity[0][1].mul_add(l[right] - l[i], l[i]);
-            l[i] = weight.mul_add(a - b, b);
-            // 原生实现在这一步读的是**左路**的邻居均值，以及**刚更新过**的左路均值。
-            let a = similarity[1][0].mul_add(l[left] - l[i], r[i]);
-            let b = similarity[1][1].mul_add(l[right] - l[i], r[i]);
-            r[i] = weight.mul_add(a - b, b);
+            out.gains.values[3 * eye][i] = y[eye];
+            out.means[eye][i] = means[eye];
         }
     }
     for eye in 0..2 {
@@ -229,6 +177,91 @@ pub fn interpolate_invalid_gains(
         y[n - 1] = y[1].mul_add(0.35, y[n - 2] * 0.65);
     }
     Ok(out)
+}
+
+/// Interpolation reads only anchor blocks, or the current block when no anchor exists.
+pub(crate) fn interpolated_block(
+    gains: &CompensationBlockGains,
+    gray: &CompensationGrayStatistics,
+    blocks: &CompensationBlocks,
+    areas: &CompensationAreas,
+    width: usize,
+    i: usize,
+) -> ([f32; 2], [f32; 2]) {
+    let n = gains.classes.len();
+    let classification = gains.classes[i];
+    let mut y = [gains.values[0][i], gains.values[3][i]];
+    let mut means = [gray.means[0][i], gray.means[1][i]];
+    if classification == 1 {
+        return (y, means);
+    }
+    let mut left = i;
+    let mut right = i;
+    for _ in 0..n {
+        if gains.classes[left] == 1
+            && areas.initial_flags[left] != 0
+            && gains.classes[right] == 1
+            && areas.initial_flags[right] != 0
+        {
+            break;
+        }
+        if gains.classes[left] != 1 || areas.initial_flags[left] == 0 {
+            left = (left + n - 1) % n;
+        }
+        if gains.classes[right] != 1 || areas.initial_flags[right] == 0 {
+            right = (right + 1) % n;
+        }
+    }
+    let mut weight = 0.5f32;
+    let mut similarity = [[1.0f32; 2]; 2];
+    let mut target = [1.0f32; 2];
+    if left != i && right != i {
+        let mut dl = blocks.centers[i] - blocks.centers[left];
+        let mut dr = blocks.centers[right] - blocks.centers[i];
+        if dl < 0 {
+            dl += width as i32;
+        }
+        if dr < 0 {
+            dr += width as i32;
+        }
+        weight = (dr + 1) as f32 / ((dl + dr + 2) as f32 + 1e-6);
+        for eye in 0..2 {
+            let hist = &gray.normalized_histogram[eye];
+            similarity[eye][0] = interpolation_similarity(bins(hist, i), bins(hist, left));
+            similarity[eye][1] = interpolation_similarity(bins(hist, i), bins(hist, right));
+            let y = &gains.values[eye * 3];
+            let a = similarity[eye][0].mul_add(y[left] + -1.0, 1.0);
+            let b = similarity[eye][1].mul_add(y[right] + -1.0, 1.0);
+            target[eye] = weight.mul_add(a - b, b);
+        }
+    }
+    for eye in 0..2 {
+        let value = &mut y[eye];
+        if classification == 0 {
+            *value = target[eye];
+        } else {
+            let keep = match classification {
+                2 => 0.45f32,
+                3 => 0.85,
+                _ => 0.75,
+            };
+            *value = (*value - target[eye]).mul_add(keep, target[eye]);
+        }
+    }
+    if areas.mismatch[i] > 0.8 {
+        let l = &gray.means[0];
+        let r = gray.means[1][i];
+        let a = similarity[0][0].mul_add(l[left] - l[i], l[i]);
+        let b = similarity[0][1].mul_add(l[right] - l[i], l[i]);
+        means[0] = weight.mul_add(a - b, b);
+        // 原生实现在这一步读的是**左路**的邻居均值，以及**刚更新过**的左路均值。
+        let a =
+            similarity[1][0].mul_add((if left == i { means[0] } else { l[left] }) - means[0], r);
+        let b =
+            similarity[1][1].mul_add((if right == i { means[0] } else { l[right] }) - means[0], r);
+        means[1] = weight.mul_add(a - b, b);
+    }
+    (y, means)
 }
 
 /// 剔除离群增益。
@@ -263,62 +296,81 @@ pub fn remove_gain_outliers(
         }
     }
     let mut out = gains.clone();
-    let count = n as i32;
     for i in 0..n {
-        if gains.classes[i] == 0 {
-            continue;
-        }
-        let overlap = areas.overlap_valid[i] != 0;
-        let radius: i32 = if overlap { 4 } else { 6 };
-        let strength = if overlap { 0.9f32 } else { 0.98 };
-        let denominator = (radius as f32).mul_add(2.0, 1e-4);
-        let before = |d: i32| ((i as i32 - d + count) % count) as usize;
-        let after = |d: i32| (i + d as usize) % n;
-        let mut mean = [0.0f32; 6];
-        let mut deviation = [0.0f32; 6];
-        for c in 0..6 {
-            let v = &gains.values[c];
-            for d in 1..=radius {
-                mean[c] += v[before(d)];
-            }
-            for d in 1..=radius {
-                mean[c] += v[after(d)];
-            }
-            mean[c] /= denominator;
-            for d in 1..=radius {
-                let delta = v[before(d)] - mean[c];
-                deviation[c] += delta * delta;
-            }
-            for d in 1..=radius {
-                let delta = v[after(d)] - mean[c];
-                deviation[c] += delta * delta;
-            }
-            deviation[c] = (deviation[c] / denominator).sqrt() + 0.02;
-        }
-        let scale = (deviation[0].max(deviation[3]).max(0.025) + -0.05) / 0.100_000_01_f32;
-        let y_width = if scale < 0.5 {
-            0.5
-        } else {
-            1.0 - cpp_min(1.0, scale)
-        };
-        for c in 0..6 {
-            let value = gains.values[c][i];
-            let width = if c % 3 == 0 { y_width } else { 0.5 };
-            let mut bound = width.mul_add(deviation[c], mean[c]);
-            let mut replace = value > bound && (value + -1.0).abs() > (bound + -1.0).abs();
-            if !replace {
-                bound = (-width).mul_add(deviation[c], mean[c]);
-                replace = value < bound && (value + -1.0).abs() > (bound + -1.0).abs();
-            }
-            if replace {
-                if c % 3 != 0 {
-                    bound = (1.0 - bound).mul_add(0.65, bound);
-                }
-                out.values[c][i] = strength.mul_add(bound - value, value);
-            }
+        let block = gain_outlier_block(
+            &gains.values,
+            gains.classes[i],
+            areas.overlap_valid[i] != 0,
+            i,
+        );
+        for (plane, v) in out.values.iter_mut().zip(block) {
+            plane[i] = v;
         }
     }
     Ok(out)
+}
+
+pub(crate) fn gain_outlier_block<V: AsRef<[f32]>>(
+    values: &[V; 6],
+    class: i32,
+    overlap: bool,
+    i: usize,
+) -> [f32; 6] {
+    let n = values[0].as_ref().len();
+    let mut output = core::array::from_fn(|c| values[c].as_ref()[i]);
+    if class == 0 {
+        return output;
+    }
+    let count = n as i32;
+    let radius: i32 = if overlap { 4 } else { 6 };
+    let strength = if overlap { 0.9f32 } else { 0.98 };
+    let denominator = (radius as f32).mul_add(2.0, 1e-4);
+    let before = |d: i32| ((i as i32 - d + count) % count) as usize;
+    let after = |d: i32| (i + d as usize) % n;
+    let mut mean = [0.0f32; 6];
+    let mut deviation = [0.0f32; 6];
+    for c in 0..6 {
+        let v = values[c].as_ref();
+        for d in 1..=radius {
+            mean[c] += v[before(d)];
+        }
+        for d in 1..=radius {
+            mean[c] += v[after(d)];
+        }
+        mean[c] /= denominator;
+        for d in 1..=radius {
+            let delta = v[before(d)] - mean[c];
+            deviation[c] += delta * delta;
+        }
+        for d in 1..=radius {
+            let delta = v[after(d)] - mean[c];
+            deviation[c] += delta * delta;
+        }
+        deviation[c] = (deviation[c] / denominator).sqrt() + 0.02;
+    }
+    let scale = (deviation[0].max(deviation[3]).max(0.025) + -0.05) / 0.100_000_01_f32;
+    let y_width = if scale < 0.5 {
+        0.5
+    } else {
+        1.0 - cpp_min(1.0, scale)
+    };
+    for c in 0..6 {
+        let value = values[c].as_ref()[i];
+        let width = if c % 3 == 0 { y_width } else { 0.5 };
+        let mut bound = width.mul_add(deviation[c], mean[c]);
+        let mut replace = value > bound && (value + -1.0).abs() > (bound + -1.0).abs();
+        if !replace {
+            bound = (-width).mul_add(deviation[c], mean[c]);
+            replace = value < bound && (value + -1.0).abs() > (bound + -1.0).abs();
+        }
+        if replace {
+            if c % 3 != 0 {
+                bound = (1.0 - bound).mul_add(0.65, bound);
+            }
+            output[c] = strength.mul_add(bound - value, value);
+        }
+    }
+    output
 }
 
 /// 时域平滑的选项。
@@ -408,53 +460,72 @@ pub fn smooth_temporal_gains(
     }
     let mut out = gains.clone();
     for i in 0..n {
-        let mut selected = i;
-        let mut best = [0.0f32; 2];
-        // 原生实现只扫描 i-1 与 i，平局保留先出现的候选。
-        for candidate in [(i + n - 1) % n, i] {
-            let mut score = [0.0f32; 2];
-            for eye in 0..2 {
-                score[eye] = histogram_similarity(
-                    bins(&gray.normalized_histogram[eye], i),
-                    bins(&previous_histogram[eye], candidate),
-                );
-            }
-            if best[1] + best[0] < score[0] + score[1] {
-                selected = candidate;
-                best = score;
-            }
-        }
-        if best[0] < 0.5 || best[1] < 0.5 {
-            for c in [0, 3] {
-                out.values[c][i] =
-                    (previous.values[c][i] - gains.values[c][i]).mul_add(0.5, gains.values[c][i]);
-            }
-            continue;
-        }
-        let similarity = best[0].max(best[1]);
-        let mut y_weight = (similarity * options.y_scale).max(if areas.overlap_valid[i] != 0 {
-            0.2
-        } else {
-            0.5
-        });
-        let chroma_weight;
-        let peak = &gray.peak_mass;
-        let low = peak[selected] < 0.8;
-        if low != (peak[(selected + n - 1) % n] < 0.8) || low != (peak[(selected + 1) % n] < 0.8) {
-            y_weight = y_weight.min(0.7);
-            chroma_weight = 0.0;
-        } else {
-            chroma_weight = (similarity * options.chroma_scale).min(0.35);
-        }
-        for c in 0..6 {
-            let weight = if c % 3 != 0 { chroma_weight } else { y_weight };
-            out.values[c][i] = weight.mul_add(
-                previous.values[c][selected] - gains.values[c][i],
-                gains.values[c][i],
-            );
+        let current = core::array::from_fn(|c| gains.values[c][i]);
+        let row = temporal_block(
+            current,
+            gray,
+            areas.overlap_valid[i] != 0,
+            previous,
+            previous_histogram,
+            *options,
+            i,
+        );
+        for (p, v) in out.values.iter_mut().zip(row) {
+            p[i] = v;
         }
     }
     Ok(out)
+}
+
+pub(crate) fn temporal_block(
+    current: [f32; 6],
+    gray: &CompensationGrayStatistics,
+    overlap: bool,
+    previous: &CompensationBlockGains,
+    previous_histogram: &[Vec<f32>; 2],
+    options: CompensationTemporalOptions,
+    i: usize,
+) -> [f32; 6] {
+    let n = previous.classes.len();
+    let mut output = current;
+    let mut selected = i;
+    let mut best = [0.0f32; 2];
+    // 原生实现只扫描 i-1 与 i，平局保留先出现的候选。
+    for candidate in [(i + n - 1) % n, i] {
+        let mut score = [0.0f32; 2];
+        for eye in 0..2 {
+            score[eye] = histogram_similarity(
+                bins(&gray.normalized_histogram[eye], i),
+                bins(&previous_histogram[eye], candidate),
+            );
+        }
+        if best[1] + best[0] < score[0] + score[1] {
+            selected = candidate;
+            best = score;
+        }
+    }
+    if best[0] < 0.5 || best[1] < 0.5 {
+        for c in [0, 3] {
+            output[c] = (previous.values[c][i] - current[c]).mul_add(0.5, current[c]);
+        }
+        return output;
+    }
+    let similarity = best[0].max(best[1]);
+    let mut y_weight = (similarity * options.y_scale).max(if overlap { 0.2 } else { 0.5 });
+    let chroma_weight;
+    let peak = &gray.peak_mass;
+    let low = peak[selected] < 0.8;
+    if low != (peak[(selected + n - 1) % n] < 0.8) || low != (peak[(selected + 1) % n] < 0.8) {
+        y_weight = y_weight.min(0.7);
+        chroma_weight = 0.0;
+    } else {
+        chroma_weight = (similarity * options.chroma_scale).min(0.35);
+    }
+    for c in 0..6 {
+        let weight = if c % 3 != 0 { chroma_weight } else { y_weight };
+        output[c] = weight.mul_add(previous.values[c][selected] - current[c], current[c]);
+    }
+    output
 }
 
 /// 跨帧的补偿历史。
@@ -804,6 +875,67 @@ pub struct CompensationSmoothedColumns {
     pub gray: [Vec<f32>; 2],
 }
 
+// One sweep uses the preceding filtered column, including at the panorama seam.
+// Carry its channels in registers across the run.
+pub(crate) fn smooth_column_run<const N: usize>(
+    values: &mut [f32],
+    begin: usize,
+    end: usize,
+    reverse: bool,
+    weight: f32,
+) {
+    if begin >= end {
+        return;
+    }
+    let width = values.len() / N;
+    let neighbor = if reverse {
+        end % width
+    } else {
+        (begin + width - 1) % width
+    };
+    let mut previous = [0.0; N];
+    previous.copy_from_slice(&values[neighbor * N..(neighbor + 1) * N]);
+    let region = &mut values[begin * N..end * N];
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU and operating system support FMA.
+        unsafe { smooth_run_fma(region, previous, reverse, weight) };
+        return;
+    }
+    smooth_run(region, previous, reverse, weight);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn smooth_run_fma<const N: usize>(
+    region: &mut [f32],
+    previous: [f32; N],
+    reverse: bool,
+    weight: f32,
+) {
+    smooth_run(region, previous, reverse, weight);
+}
+
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+fn smooth_run<const N: usize>(
+    region: &mut [f32],
+    mut previous: [f32; N],
+    reverse: bool,
+    weight: f32,
+) {
+    let update = |column: &mut [f32]| {
+        for (sample, prior) in column.iter_mut().zip(&mut previous) {
+            *sample = weight.mul_add(*prior - *sample, *sample);
+            *prior = *sample;
+        }
+    };
+    if reverse {
+        region.rchunks_exact_mut(N).for_each(update);
+    } else {
+        region.chunks_exact_mut(N).for_each(update);
+    }
+}
+
 /// 列平滑。平滑权重由各自的宽度导出。
 ///
 /// # Errors
@@ -908,29 +1040,19 @@ pub fn smooth_column_gains(
             };
             let begin = if b != 0 { end(b - 1) } else { 0 };
             let finish = end(b);
-            let mut apply = |x: i32| {
-                let x = x as usize;
-                let adjacent = if reverse {
-                    (x + 1) % output_width
-                } else {
-                    (x + output_width - 1) % output_width
-                };
-                for eye in 0..2 {
-                    let v = &mut buffers[eye + if reverse { 2 } else { 0 }];
-                    for c in 0..4 {
-                        let i = x * 4 + c;
-                        v[i] = weight.mul_add(v[adjacent * 4 + c] - v[i], v[i]);
-                    }
-                }
-            };
-            if reverse {
-                for x in (begin..finish).rev() {
-                    apply(x);
-                }
+            let eyes = if reverse {
+                &mut buffers[2..]
             } else {
-                for x in begin..finish {
-                    apply(x);
-                }
+                &mut buffers[..2]
+            };
+            for values in eyes {
+                smooth_column_run::<4>(
+                    &mut values[..output_width * 4],
+                    begin as usize,
+                    finish as usize,
+                    reverse,
+                    weight,
+                );
             }
         };
         for b in 0..n {
@@ -1053,4 +1175,45 @@ pub struct CompensationSolvedFrame {
     pub gray: CompensationGrayStatistics,
     /// 刷新后的直方图归约（已用的直方图清零）。
     pub summary: CompensationHistogramSummary,
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::smooth_column_run;
+
+    #[test]
+    fn filtered_columns_match_the_scalar_wrapping_recurrence_bit_for_bit() {
+        for width in [1, 3, 17] {
+            let seed: Vec<f32> = (0..4 * width)
+                .map(|i| ((i * 17) % 29) as f32 / 19.0)
+                .collect();
+            for (begin, end) in [(0, width), (0, 1), (1, width), (width, width)] {
+                for reverse in [false, true] {
+                    let mut expected = seed.clone();
+                    let weight = 0.913_147_6_f32;
+                    for i in 0..end - begin {
+                        let x = if reverse { end - 1 - i } else { begin + i };
+                        let prior = if reverse {
+                            (x + 1) % width
+                        } else {
+                            (x + width - 1) % width
+                        };
+                        for c in 0..4 {
+                            let value = expected[4 * x + c];
+                            expected[4 * x + c] =
+                                weight.mul_add(expected[4 * prior + c] - value, value);
+                        }
+                    }
+                    let mut actual = seed.clone();
+                    smooth_column_run::<4>(&mut actual, begin, end, reverse, weight);
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
+            }
+        }
+    }
 }

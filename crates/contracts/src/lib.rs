@@ -38,7 +38,9 @@ pub use capability::{
 };
 pub use column_compensation::{ColumnAlphas, ColumnCompensationView, ColumnFactors};
 pub use completion::immediate_completion;
-pub use completion::{Completion, CompletionSignal, CompletionSource, CompletionState};
+pub use completion::{
+    CommandQueueId, Completion, CompletionSignal, CompletionSource, CompletionState,
+};
 pub use device_services::{DeviceResourceServices, Executor, ExecutorWork, ResourceAllocator};
 pub use geometry::{
     CameraOpticalFrame, ImuFrame, PIXEL_CENTER_OFFSET, RigFrame, Transform, WorldFrame,
@@ -55,8 +57,8 @@ pub use image::{
 pub use image16::{Rgba16Buffer, Rgba16FloatBuffer, Rgba16FloatSpan, Rgba16Span, Rgba16WarpedPair};
 pub use interop::{InteropEdge, InteropKind, InteropRequest, ResourceAccess, ResourceInterop};
 pub use media::{
-    ComputePreparation, ComputeProviding, ComputeRequest, DecodedPicture, EncodedSample,
-    ImageOperation, ImageOperationRequest, ImageProcessing, InferencePreparation,
+    ComputePreparation, ComputeProviding, ComputeRequest, DecodedPicture, EncodedOutputReader,
+    EncodedSample, ImageOperation, ImageOperationRequest, ImageProcessing, InferencePreparation,
     InferenceProviding, InferenceRequest, ReceiveOutcome, SubmitOutcome, TimedPicture,
     VideoDecoderFactory, VideoDecoderRequest, VideoDecoding, VideoEncoderFactory,
     VideoEncoderRequest, VideoEncoding,

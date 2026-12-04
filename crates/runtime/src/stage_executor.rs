@@ -24,14 +24,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use pano_contracts::{
-    Access, BufferSurface, ChannelOrder, ComputePreparation, ComputeProviding, ImageDescriptor,
-    ImageProcessing, ImageSurface, InferencePreparation, InferenceProviding, InteropKind,
-    ResourceDomainId, ResourceLease, SampleType, WritableLease, capabilities, domains,
+    Access, BufferSurface, ComputePreparation, ComputeProviding, ImageProcessing, ImageSurface,
+    InferencePreparation, InferenceProviding, InteropKind, ResourceDomainId, ResourceLease,
+    WritableLease, capabilities,
 };
 use pano_core::cpu_affinity::HighCapacityCpuScope;
 use pano_core::profile::{Timeline, profile_enabled, timeline_enabled};
 use pano_core::{Error, ErrorCode, FrameId, MediaTime, Result, StageId, Status, domain};
-use pano_platform::{BackendDeviceId, DeviceServicesSet, DomainTransfer, ProviderRegistry};
+use pano_platform::{DeviceServicesSet, ProviderRegistry};
 
 use crate::execution_plan::{ExecutionPlan, PlannedStage};
 use crate::frame_set::FrameSet;
@@ -154,6 +154,14 @@ pub trait StageBinding: Send + Sync {
     fn prepare_frame(&self, _frames: &FrameSet, _produced: &StageOutputs) -> Status {
         Ok(())
     }
+    /// Prepare data for subsequent stages after this frame's independent device work is queued.
+    /// Runs in frame order on the preparation thread, including for a bypassed boundary.
+    ///
+    /// # Errors
+    /// Propagates preparation errors before publishing the frame to its consumer.
+    fn prepare_following_stages(&self, _frames: &FrameSet, _produced: &StageOutputs) -> Status {
+        Ok(())
+    }
 }
 
 /// 一个 stage 本帧花了多久（墙钟）。
@@ -167,17 +175,6 @@ pub struct StageTiming {
     pub provider: String,
     /// 毫秒。
     pub milliseconds: f64,
-}
-
-/// 一帧内已搬过的图像缓存项。
-#[derive(Clone, Debug)]
-pub struct TransferredImage {
-    /// 源面。
-    pub source: ImageSurface,
-    /// 搬到目标域后的面。
-    pub destination: ImageSurface,
-    /// 目标设备。
-    pub device: BackendDeviceId,
 }
 
 /// 前缀 provider 交出的帧局部状态。
@@ -206,8 +203,6 @@ pub struct PreparedExecution {
     pub frame: FrameId,
     /// 到目前为止的输出。
     pub produced: StageOutputs,
-    /// 一帧内的搬运缓存。只属于这个续体，完成或失败时释放，不跨帧、不跨 seek。
-    pub transferred_images: Vec<TransferredImage>,
     /// 下一个要跑的 stage 下标。
     pub next: usize,
     /// 前缀已处理的可执行 stage 数（含派发与按需跳过）。
@@ -218,8 +213,6 @@ pub struct PreparedExecution {
     pub boundary_bypassed: bool,
     /// 是否处于两级预备中间态（前缀与输入预处理已完成，等待第二级工作线程运行模型主体推理）。
     pub split_boundary_pending: bool,
-    /// 前缀搬运的字节数。
-    pub transferred_bytes: u64,
     /// 前缀的耗时。
     pub prefix_timings: Vec<StageTiming>,
     /// 预备那一步已绑定的输入。
@@ -321,12 +314,10 @@ pub struct StageExecutor {
     plan: Arc<ExecutionPlan>,
     registry: Arc<ProviderRegistry>,
     services: DeviceServicesSet,
-    transfer: Option<DomainTransfer>,
     bindings: HashMap<u32, Arc<dyn StageBinding>>,
     timings: Vec<StageTiming>,
     dispatches: usize,
     bypassed: usize,
-    prepared_transfer_bytes: u64,
 }
 
 impl fmt::Debug for StageExecutor {
@@ -350,12 +341,10 @@ impl StageExecutor {
             plan,
             registry,
             services,
-            transfer: None,
             bindings: HashMap::new(),
             timings: Vec::new(),
             dispatches: 0,
             bypassed: 0,
-            prepared_transfer_bytes: 0,
         }
     }
 
@@ -398,124 +387,20 @@ impl StageExecutor {
         result
     }
 
-    /// 跨域搬运。按需建（第一次遇到不同域的输入时），因为单域的计划一次都不需要。
-    fn transfer(&mut self) -> Result<&mut DomainTransfer> {
-        if self.transfer.is_none() {
-            let made = self.make_transfer()?;
-            self.transfer = Some(made);
-        }
-        self.transfer.as_mut().ok_or_else(|| {
-            Error::new(
-                domain::RUNTIME,
-                ErrorCode::InternalError,
-                "跨域搬运器构造后缺失",
-            )
-        })
-    }
-
-    fn make_transfer(&self) -> Result<DomainTransfer> {
-        // 主机那台设备是每条跨域路径的中转站。**按域找，不按下标**。
-        //
-        // **不是"第一个落在主机域上的 stage 的设备"。** 一台设备可以同时提供主机域与
-        // 它自己的设备域：NVDEC/NVENC 的解码输出与编码输入就是主机 P010/NV12，而它们
-        // 登记在 CUDA 设备上。取到那台设备时，中转面会向 CUDA 分配器申请
-        // `HOST_MAPPABLE`——设备内存给不了这一位，于是每一次跨域搬运都失败。
-        //
-        // 中转站的判据是**它真的能给出可映射的主机中转面**，所以逐个候选问一次分配器。
-        let staging_access =
-            Access::from_bits(Access::HOST_MAPPABLE.bits() | Access::DEVICE_COPY_SOURCE.bits());
-        let mut candidates = self
-            .plan
-            .stages()
-            .iter()
-            .filter(|stage| stage.domain == domains::HOST)
-            .map(|stage| stage.device)
-            .collect::<Vec<_>>();
-        // 计划里一步也不在主机域上时仍然要给出可解释的失败，而不是空列表上的 unwrap。
-        candidates.dedup();
-        let host_device = candidates.into_iter().find(|device| {
-            let Ok(services) = self.services.for_device(*device) else {
-                return false;
-            };
-            if self.services.access_for(*device).is_err() {
-                return false;
-            }
-            // 一张 1×1 的 R8：只为问"这台设备给得出可映射的主机面吗"，用完即弃。
-            let probe = ImageDescriptor {
-                width: 1,
-                height: 1,
-                sample: SampleType::Unorm8,
-                channels: ChannelOrder::R,
-                bits_per_sample: 8,
-                ..ImageDescriptor::default()
-            };
-            services
-                .allocator()
-                .allocate_image(&probe, staging_access)
-                .is_ok()
-        });
-        let Some(host_device) = host_device else {
-            // 计划里一步也不在主机域上，却出现了跨域的输入——两个设备域之间需要直连，
-            // 而这一层只实现了经主机那条。
-            return Err(Error::new(
-                domain::RUNTIME,
-                ErrorCode::Unsupported,
-                "计划里没有能给出可映射主机中转面的设备，无处中转跨域搬运",
-            ));
-        };
-        let mut transfer = DomainTransfer::create(&self.services, host_device)?;
-        // (设备, 域) 的对应关系**只从计划里来**。编解码 stage 排在后面，且只登记尚未
-        // 登记过的域。
-        let mut mapped: Vec<ResourceDomainId> = Vec::new();
-        for codecs in [false, true] {
-            for stage in self.plan.stages() {
-                let is_codec = stage.capability == capabilities::VIDEO_DECODING
-                    || stage.capability == capabilities::VIDEO_ENCODING;
-                if is_codec != codecs {
-                    continue;
-                }
-                if codecs && mapped.contains(&stage.domain) {
-                    continue;
-                }
-                transfer
-                    .map_domain(stage.domain, stage.device)
-                    .map_err(|error| error.with("stage", &stage.name))?;
-                mapped.push(stage.domain);
-                if stage.input_device.is_some() {
-                    transfer.map_domain(stage.consuming_domain(), stage.consuming_device())?;
-                    mapped.push(stage.consuming_domain());
-                }
-            }
-        }
-        Ok(transfer)
-    }
-
-    /// 这两个域之间是不是原生共享。**判据取自计划**，不在这里第二次问协商方。
-    ///
-    /// 按**域对**问而不是按"这一步的入边"问：一个 stage 的输入不一定来自它的前一步。
-    /// 计划里只要有**任意一条**边说这两个域原生共享，就说明目标域的 adapter 能导入源域
-    /// 的面——那是域的性质，与是哪两步无关。
-    fn natively_shared(&self, source: ResourceDomainId, target: ResourceDomainId) -> bool {
-        if !source.valid() || !target.valid() {
-            return false;
-        }
-        let domain_of = |stage: StageId, input: bool| {
-            self.plan
-                .stages()
-                .iter()
-                .find(|planned| planned.stage == stage)
-                .map_or(ResourceDomainId::default(), |planned| {
-                    if input {
-                        planned.consuming_domain()
-                    } else {
-                        planned.domain
-                    }
-                })
-        };
+    /// 非相邻绑定也必须有针对该图像描述的共享协议。
+    fn natively_shared(&self, image: &ImageSurface, target: ResourceDomainId) -> bool {
+        let stages = self.plan.stages();
         self.plan.transfers().iter().any(|edge| {
             edge.kind == InteropKind::NativeShare
-                && domain_of(edge.from, false) == source
-                && domain_of(edge.to, true) == target
+                && edge.bytes == 0
+                && stages.iter().any(|s| {
+                    s.stage == edge.from
+                        && s.domain == image.domain()
+                        && s.output == *image.descriptor()
+                })
+                && stages
+                    .iter()
+                    .any(|s| s.stage == edge.to && s.consuming_domain() == target)
         })
     }
 
@@ -627,7 +512,6 @@ impl StageExecutor {
             frame: *frames.id(),
             ..PreparedExecution::default()
         });
-        let before = self.transferred_bytes();
         let result = self.run_range(frames, &mut prepared, mode);
         // 每个前缀 provider 一份，归这一帧所有（包括取消）。
         let mut captured: Vec<&str> = Vec::new();
@@ -650,7 +534,6 @@ impl StageExecutor {
         }
         // 失败时取走的状态随 `prepared` 一起释放。
         result?;
-        prepared.transferred_bytes = self.transferred_bytes().saturating_sub(before);
         prepared.prefix_timings.clone_from(&self.timings);
         if let Some(last) = prepared.prefix_timings.last_mut() {
             if matches!(mode, PrepareMode::Full(_)) {
@@ -706,9 +589,6 @@ impl StageExecutor {
             .dispatches
             .saturating_add(prepared.dispatched.saturating_sub(prepared.bypassed));
         self.bypassed = self.bypassed.saturating_add(prepared.bypassed);
-        self.prepared_transfer_bytes = self
-            .prepared_transfer_bytes
-            .saturating_add(prepared.transferred_bytes);
         self.run_range(frames, &mut prepared, PrepareMode::None)
     }
 
@@ -817,29 +697,22 @@ impl StageExecutor {
             .with("executable", self.executable_stage_count()));
         }
 
-        let mut outputs = execution.produced.previous().to_vec();
-
-        // ---- 交给下一位之前，把面搬到**它的**域上 ----
-        //
-        // 计划里最后一条边常常是"最后一个计算 stage → 编码"，而编码那一步由会话驱动。
-        // 搬运只能由这里做：会话既没有搬运器，也没有域→设备那张表。同域时原样返回。
+        let outputs = execution.produced.previous();
         if let Some(consumer) = last_executed.and_then(|index| plan.stages().get(index + 1)) {
-            for surface in &mut outputs {
-                if !surface.valid() || surface.domain() == consumer.consuming_domain() {
-                    continue;
-                }
-                let moved = self
-                    .transfer()?
-                    .image(
-                        surface,
-                        consumer.consuming_device(),
-                        consumer.consuming_domain(),
-                    )
-                    .map_err(|error| error.with("stage", &consumer.name))?;
-                *surface = moved;
+            for image in outputs.iter().filter(|image| image.valid()) {
+                self.require_shared_image(image, consumer)?;
             }
         }
-        Ok(outputs)
+        Ok(outputs.to_vec())
+    }
+
+    fn require_shared_image(&self, image: &ImageSurface, stage: &PlannedStage) -> Status {
+        let source = image.domain();
+        let target = stage.consuming_domain();
+        if source == target || self.natively_shared(image, target) {
+            return Ok(());
+        }
+        Err(incompatible_input(source, stage))
     }
 
     fn run_stage(
@@ -903,6 +776,7 @@ impl StageExecutor {
         {
             if prepare_at.is_some() {
                 binding.prepare_frame(frames, &execution.produced)?;
+                binding.prepare_following_stages(frames, &execution.produced)?;
             }
             execution.produced.record_bypassed(stage.stage);
             if prepare_at == Some(stage_index) {
@@ -914,55 +788,20 @@ impl StageExecutor {
             }
             return Ok(StageStep::Bypassed);
         }
-        let mut inputs = match execution.inputs.take() {
+        let inputs = match execution.inputs.take() {
             Some(inputs) => inputs,
             None => binding.bind(frames, &execution.produced)?,
         };
 
-        // ---- 把不在这一步域上的输入搬过来 ----
-        //
-        // 计划编译会算出"这条边要经主机"、把字节数计进预算，而执行器在这里真的搬。同域
-        // 时原样返回，所以单域的计划不会付任何代价。**只搬有效且不同域的面**；**原生
-        // 共享的那条边不搬**（判据取自计划）。
-        let consuming_domain = stage.consuming_domain();
-        let consuming_device = stage.consuming_device();
-        for image in &mut inputs.images {
-            if !image.valid() || image.domain() == consuming_domain {
-                continue;
-            }
-            if self.natively_shared(image.domain(), consuming_domain) {
-                continue;
-            }
-            let cached = execution.transferred_images.iter().find(|entry| {
-                entry.device == consuming_device
-                    && entry.destination.domain() == consuming_domain
-                    && entry.source.lease().same_publication(image.lease())
-                    && entry.source.descriptor() == image.descriptor()
-            });
-            if let Some(entry) = cached {
-                *image = entry.destination.clone();
-                continue;
-            }
-            let moved = self
-                .transfer()?
-                .image(image, consuming_device, consuming_domain)
-                .map_err(|error| error.with("stage", &stage.name))?;
-            execution.transferred_images.push(TransferredImage {
-                source: image.clone(),
-                destination: moved.clone(),
-                device: consuming_device,
-            });
-            *image = moved;
+        // 绑定也能引用非相邻阶段的输出。实际租约必须与消费端直接兼容。
+        for image in inputs.images.iter().filter(|image| image.valid()) {
+            self.require_shared_image(image, stage)?;
         }
-        for buffer in &mut inputs.buffers {
-            if !buffer.valid() || buffer.domain() == consuming_domain {
-                continue;
+        for buffer in inputs.buffers.iter().filter(|buffer| buffer.valid()) {
+            // 图像共享协议不证明缓冲也可导入。
+            if buffer.domain() != stage.consuming_domain() {
+                return Err(incompatible_input(buffer.domain(), stage));
             }
-            let moved = self
-                .transfer()?
-                .buffer(buffer, consuming_device, consuming_domain)
-                .map_err(|error| error.with("stage", &stage.name))?;
-            *buffer = moved;
         }
 
         if prepare_at == Some(stage_index) {
@@ -983,6 +822,7 @@ impl StageExecutor {
                     &inputs.parameters,
                     services.allocator(),
                 )?);
+                binding.prepare_following_stages(frames, &execution.produced)?;
             } else if is_inference {
                 let provider = self
                     .registry
@@ -1166,16 +1006,18 @@ impl StageExecutor {
     pub fn timings(&self) -> &[StageTiming] {
         &self.timings
     }
+}
 
-    /// 这一趟跨域搬了多少字节。**累计**。
-    #[must_use]
-    pub fn transferred_bytes(&self) -> u64 {
-        self.prepared_transfer_bytes.saturating_add(
-            self.transfer
-                .as_ref()
-                .map_or(0, DomainTransfer::moved_bytes),
-        )
-    }
+fn incompatible_input(source: ResourceDomainId, stage: &PlannedStage) -> Error {
+    Error::new(
+        domain::RUNTIME,
+        ErrorCode::IncompatibleSurface,
+        "阶段输入无法零拷贝共享",
+    )
+    .at_stage(stage.stage)
+    .with("stage", &stage.name)
+    .with("sourceDomain", source.name())
+    .with("targetDomain", stage.consuming_domain().name())
 }
 
 fn cannot_prepare() -> Error {

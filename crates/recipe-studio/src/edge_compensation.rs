@@ -24,14 +24,18 @@
 //! `std::clamp` / `std::min` / `std::max` 用跟随 C++ 语义的辅助函数，float 与 double
 //! 的中间量与比较边界逐字保留。
 
+#[cfg(target_arch = "nvptx64")]
+use crate::device_prelude::*;
 use pano_core::profile::ProfileScope;
 use pano_core::{Error, ErrorCode, Result, Status, domain};
+#[cfg(not(target_arch = "nvptx64"))]
 pub use pano_provider_host::EdgeFrameInput;
+#[cfg(not(target_arch = "nvptx64"))]
 use pano_provider_host::{
     HalfRounding, ImageSpan, collect_edge_frame_input, collect_edge_light, collect_edge_mask,
 };
 
-use crate::compensation_histogram::libcxx_sort;
+use crate::compensation_postprocess::smooth_column_run;
 use crate::compensation_validation::{clamp, cpp_max, cpp_min, valid_light_values};
 
 /// 光度统计的列跨度，与实际宽度无关。
@@ -41,6 +45,7 @@ fn invalid(message: &str) -> Error {
     Error::new(domain::CONTRACTS, ErrorCode::InvalidArgument, message)
 }
 
+#[cfg(not(target_arch = "nvptx64"))]
 pub use pano_provider_host::compensation_correct::edge_compensation_random_texel;
 
 /// 块级偏移。
@@ -161,24 +166,8 @@ pub fn extend_edge_gains(
             };
             let begin = if i != 0 { ends[i - 1] } else { 0 };
             let end = ends[i];
-            for offset in 0..end.saturating_sub(begin) {
-                let x = if reverse != 0 {
-                    end - 1 - offset
-                } else {
-                    begin + offset
-                };
-                let previous = if reverse != 0 {
-                    (x + 1) % width
-                } else {
-                    (x + width - 1) % width
-                };
-                for eye in 0..2 {
-                    let v = &mut out.filtered[eye + reverse * 2];
-                    for c in 0..3 {
-                        v[x * 3 + c] =
-                            weight.mul_add(v[previous * 3 + c] - v[x * 3 + c], v[x * 3 + c]);
-                    }
-                }
+            for columns in &mut out.filtered[reverse * 2..reverse * 2 + 2] {
+                smooth_column_run::<3>(columns, begin, end, reverse != 0, weight);
             }
         }
     }
@@ -242,59 +231,72 @@ pub fn remove_edge_outliers(blocks: &EdgeCompensationBlocks) -> Result<[Vec<f32>
         }
     }
     let mut out = b.gains.clone();
-    for channel in 0..3 {
-        for i in 0..64i32 {
-            let block = i as usize;
-            if b.classes[block] == 0 {
-                continue;
-            }
-            let overlap = b.overlap_valid[block] != 0;
-            let radius: i32 = if overlap { 4 } else { 5 };
-            let width = if overlap { 1.0f32 } else { 0.75 };
-            let strength = if overlap { 0.7f32 } else { 0.85 };
-            let denominator = (radius as f32).mul_add(2.0, 1e-4);
-            // 先向左（i-1 起递减）再向右，求和顺序跟随 C++。
-            let neighbors = || {
-                ((i - radius)..i)
-                    .rev()
-                    .map(|j| ((j + 64) % 64) as usize)
-                    .chain(((i + 1)..=(i + radius)).map(|j| (j % 64) as usize))
-            };
-            for eye in 0..2 {
-                let c = channel * 2 + eye;
-                let original = &b.gains[c];
-                let mut sum = 0.0f32;
-                for j in neighbors() {
-                    sum += original[j];
-                }
-                let mean = sum / denominator;
-                let mut variance = 0.0f32;
-                for j in neighbors() {
-                    let delta = original[j] - mean;
-                    variance += delta * delta;
-                }
-                let deviation = (variance / denominator).sqrt() + 0.02;
-                let current = original[block];
-                let mut bound = width.mul_add(deviation, mean);
-                let mut replace = current > bound && (current - 1.0).abs() > (bound - 1.0).abs();
-                if !replace {
-                    bound = (-width).mul_add(deviation, mean);
-                    replace = current < bound && (current - 1.0).abs() > (bound - 1.0).abs();
-                }
-                if replace {
-                    out[c][block] = strength.mul_add(bound - current, current);
-                }
-            }
-            let l = out[channel * 2][block];
-            let r = out[channel * 2 + 1][block];
-            // 原生偏移在这里仍以 1 为参考；保留这一行为。
-            if (l + r).mul_add(0.5, -1.0).abs() <= 0.01 || (l - 1.0) * (r - 1.0) < 0.0 {
-                out[channel * 2][block] = 0.0;
-                out[channel * 2 + 1][block] = 0.0;
-            }
+    for i in 0..64 {
+        let row = edge_outlier_block(&b.gains, b.classes[i], b.overlap_valid[i] != 0, i);
+        for (p, v) in out.iter_mut().zip(row) {
+            p[i] = v;
         }
     }
     Ok(out)
+}
+
+pub(crate) fn edge_outlier_block<V: AsRef<[f32]>>(
+    gains: &[V; 6],
+    class: i32,
+    overlap: bool,
+    block: usize,
+) -> [f32; 6] {
+    let mut out = core::array::from_fn(|c| gains[c].as_ref()[block]);
+    if class == 0 {
+        return out;
+    }
+    for channel in 0..3 {
+        let i = block as i32;
+        let radius: i32 = if overlap { 4 } else { 5 };
+        let width = if overlap { 1.0f32 } else { 0.75 };
+        let strength = if overlap { 0.7f32 } else { 0.85 };
+        let denominator = (radius as f32).mul_add(2.0, 1e-4);
+        // 先向左（i-1 起递减）再向右，求和顺序跟随 C++。
+        let neighbors = || {
+            ((i - radius)..i)
+                .rev()
+                .map(|j| ((j + 64) % 64) as usize)
+                .chain(((i + 1)..=(i + radius)).map(|j| (j % 64) as usize))
+        };
+        for eye in 0..2 {
+            let c = channel * 2 + eye;
+            let original = gains[c].as_ref();
+            let mut sum = 0.0f32;
+            for j in neighbors() {
+                sum += original[j];
+            }
+            let mean = sum / denominator;
+            let mut variance = 0.0f32;
+            for j in neighbors() {
+                let delta = original[j] - mean;
+                variance += delta * delta;
+            }
+            let deviation = (variance / denominator).sqrt() + 0.02;
+            let current = original[block];
+            let mut bound = width.mul_add(deviation, mean);
+            let mut replace = current > bound && (current - 1.0).abs() > (bound - 1.0).abs();
+            if !replace {
+                bound = (-width).mul_add(deviation, mean);
+                replace = current < bound && (current - 1.0).abs() > (bound - 1.0).abs();
+            }
+            if replace {
+                out[c] = strength.mul_add(bound - current, current);
+            }
+        }
+        let l = out[channel * 2];
+        let r = out[channel * 2 + 1];
+        // 原生偏移在这里仍以 1 为参考；保留这一行为。
+        if (l + r).mul_add(0.5, -1.0).abs() <= 0.01 || (l - 1.0) * (r - 1.0) < 0.0 {
+            out[channel * 2] = 0.0;
+            out[channel * 2 + 1] = 0.0;
+        }
+    }
+    out
 }
 
 /// 空间平滑用的块统计。
@@ -344,6 +346,45 @@ pub fn smooth_edge_blocks(
             return Err(error());
         }
     }
+    Ok(smooth_edge_with_weights(
+        gains,
+        y_strength,
+        chroma_strength,
+        |i, direction| edge_spatial_power(stats, i, direction),
+    ))
+}
+
+pub(crate) fn edge_spatial_power(
+    stats: &EdgeCompensationSpatialStatistics,
+    i: usize,
+    direction: usize,
+) -> f64 {
+    let prev = (i + 63) % 64;
+    let j = 63 - i;
+    let next = (j + 1) % 64;
+    let a = if direction != 0 { next } else { i };
+    let b = if direction != 0 { j } else { prev };
+    let mut similarity = edge_histogram_cosine(
+        block_histogram(&stats.histogram[0], a),
+        block_histogram(&stats.histogram[0], b),
+    )
+    .min(edge_histogram_cosine(
+        block_histogram(&stats.histogram[1], a),
+        block_histogram(&stats.histogram[1], b),
+    ));
+    // 反向一趟比较的是下一块的组号与正向下标 i（原生的 w20）。
+    if stats.groups[if direction != 0 { next } else { prev }] != stats.groups[i] {
+        similarity = similarity.max(0.5);
+    }
+    f64::from(similarity).powf(1.2)
+}
+
+pub(crate) fn smooth_edge_with_weights(
+    gains: &[Vec<f32>; 6],
+    y_strength: f32,
+    chroma_strength: f32,
+    weight: impl Fn(usize, usize) -> f64,
+) -> [Vec<f32>; 6] {
     let mut forward = gains.clone();
     let mut reverse = gains.clone();
     for i in 0..64 {
@@ -351,21 +392,7 @@ pub fn smooth_edge_blocks(
         let j = 63 - i;
         let next = (j + 1) % 64;
         for direction in 0..2 {
-            let a = if direction != 0 { next } else { i };
-            let b = if direction != 0 { j } else { prev };
-            let mut similarity = edge_histogram_cosine(
-                block_histogram(&stats.histogram[0], a),
-                block_histogram(&stats.histogram[0], b),
-            )
-            .min(edge_histogram_cosine(
-                block_histogram(&stats.histogram[1], a),
-                block_histogram(&stats.histogram[1], b),
-            ));
-            // 反向一趟比较的是下一块的组号与正向下标 i（原生的 w20）。
-            if stats.groups[if direction != 0 { next } else { prev }] != stats.groups[i] {
-                similarity = similarity.max(0.5);
-            }
-            let power = f64::from(similarity).powf(1.2);
+            let power = weight(i, direction);
             let x = if direction != 0 { j } else { i };
             let neighbor = if direction != 0 { next } else { prev };
             let values = if direction != 0 {
@@ -385,7 +412,7 @@ pub fn smooth_edge_blocks(
             *value = (*value + other) * 0.5;
         }
     }
-    Ok(forward)
+    forward
 }
 
 /// 时域平滑的历史。
@@ -729,55 +756,77 @@ pub fn interpolate_edge_gains(
     }
     let mut out = b.gains.clone();
     for i in 0..64 {
-        if b.classes[i] != 0 {
-            continue;
-        }
-        let mut left = i;
-        let mut right = i;
-        for _ in 0..64 {
-            if b.classes[left] == 0 || previous[left] == 0 {
-                left = (left + 63) % 64;
-            }
-            if b.classes[right] == 0 || previous[right] == 0 {
-                right = (right + 1) % 64;
-            }
-        }
-        let mut dl = centers[i] - centers[left];
-        let mut dr = centers[right] - centers[i];
-        if dl < 0 {
-            dl += width as i32;
-        }
-        if dr < 0 {
-            dr += width as i32;
-        }
-        dl += 1;
-        dr += 1;
-        let weight = dr as f32 / ((dl + dr) as f32 + 1e-6);
-        let mut sim = [[0.0f32; 2]; 2];
-        for eye in 0..2 {
-            let h = &statistics.histogram[eye];
-            sim[eye][0] = edge_temporal_similarity(block_histogram(h, i), block_histogram(h, left));
-            sim[eye][1] =
-                edge_temporal_similarity(block_histogram(h, i), block_histogram(h, right));
-        }
-        let chroma = dl.max(dr) <= 5 && sim[1][0].min(sim[1][1]) > 0.7;
-        for eye in 0..2 {
-            for channel in 0..3 {
-                let c = channel * 2 + eye;
-                if channel != 0 && !chroma {
-                    out[c][i] = 0.0;
-                    continue;
-                }
-                let a = sim[eye][0].max(0.5) * out[c][left];
-                let z = sim[eye][1].max(0.5) * out[c][right];
-                out[c][i] = weight.mul_add(a - z, z);
-                if !chroma {
-                    out[c][i] *= 0.5;
-                }
-            }
+        let row = interpolated_edge_block(b, statistics, previous, centers, width, i);
+        for (p, v) in out.iter_mut().zip(row) {
+            p[i] = v;
         }
     }
     Ok(out)
+}
+
+pub(crate) fn interpolated_edge_block(
+    b: &EdgeCompensationBlocks,
+    statistics: &EdgeCompensationSpatialStatistics,
+    previous: &[i32],
+    centers: &[i32],
+    width: usize,
+    i: usize,
+) -> [f32; 6] {
+    let mut result = core::array::from_fn(|c| b.gains[c][i]);
+    if b.classes[i] != 0 {
+        return result;
+    }
+    let mut left = i;
+    let mut right = i;
+    for _ in 0..64 {
+        if b.classes[left] != 0
+            && previous[left] != 0
+            && b.classes[right] != 0
+            && previous[right] != 0
+        {
+            break;
+        }
+        if b.classes[left] == 0 || previous[left] == 0 {
+            left = (left + 63) % 64;
+        }
+        if b.classes[right] == 0 || previous[right] == 0 {
+            right = (right + 1) % 64;
+        }
+    }
+    let mut dl = centers[i] - centers[left];
+    let mut dr = centers[right] - centers[i];
+    if dl < 0 {
+        dl += width as i32;
+    }
+    if dr < 0 {
+        dr += width as i32;
+    }
+    dl += 1;
+    dr += 1;
+    let weight = dr as f32 / ((dl + dr) as f32 + 1e-6);
+    let mut sim = [[0.0f32; 2]; 2];
+    for eye in 0..2 {
+        let h = &statistics.histogram[eye];
+        sim[eye][0] = edge_temporal_similarity(block_histogram(h, i), block_histogram(h, left));
+        sim[eye][1] = edge_temporal_similarity(block_histogram(h, i), block_histogram(h, right));
+    }
+    let chroma = dl.max(dr) <= 5 && sim[1][0].min(sim[1][1]) > 0.7;
+    for eye in 0..2 {
+        for channel in 0..3 {
+            let c = channel * 2 + eye;
+            if channel != 0 && !chroma {
+                result[c] = 0.0;
+                continue;
+            }
+            let a = sim[eye][0].max(0.5) * b.gains[c][left];
+            let z = sim[eye][1].max(0.5) * b.gains[c][right];
+            result[c] = weight.mul_add(a - z, z);
+            if !chroma {
+                result[c] *= 0.5;
+            }
+        }
+    }
+    result
 }
 
 /// 后处理的结果。
@@ -812,6 +861,22 @@ pub fn postprocess_edge_gains(
     options: EdgeCompensationTemporalOptions,
 ) -> Result<EdgeCompensationPostprocessed> {
     let _profile = ProfileScope::new("cpu.postprocessEdgeGains");
+    let mut out = postprocess_edge_blocks(
+        blocks, statistics, history, centers, peak_mass, dsp_width, options,
+    )?;
+    out.columns = extend_edge_gains(&out.blocks, dsp_width, render_width, extent)?;
+    Ok(out)
+}
+
+pub(crate) fn postprocess_edge_blocks(
+    blocks: &EdgeCompensationBlocks,
+    statistics: &EdgeCompensationSpatialStatistics,
+    history: &EdgeCompensationHistory,
+    centers: &[i32],
+    peak_mass: &[f32],
+    dsp_width: usize,
+    options: EdgeCompensationTemporalOptions,
+) -> Result<EdgeCompensationPostprocessed> {
     let mut out = EdgeCompensationPostprocessed {
         blocks: blocks.clone(),
         history: history.clone(),
@@ -830,7 +895,6 @@ pub fn postprocess_edge_gains(
         EDGE_SPATIAL_Y_STRENGTH,
         EDGE_SPATIAL_CHROMA_STRENGTH,
     )?;
-    out.columns = extend_edge_gains(&out.blocks, dsp_width, render_width, extent)?;
     Ok(out)
 }
 
@@ -889,25 +953,49 @@ pub fn classify_edge_areas(
             return Err(error());
         }
     }
+    Ok(edge_areas_from_columns(ends, |x| {
+        edge_area_column(
+            columns[0][x],
+            columns[1][x],
+            columns[2][x],
+            height as i32,
+            threshold,
+        )
+    }))
+}
+#[inline]
+pub(crate) fn edge_area_column(
+    left: i32,
+    right: i32,
+    matches: i32,
+    h: i32,
+    threshold: f32,
+) -> (u32, f32) {
+    let invalid = (h - left) as f32 / h as f32 + (h - right) as f32 / h as f32;
+    (
+        u32::from(invalid < threshold),
+        1.0 - matches as f32 / (2 * left - h) as f32,
+    )
+}
+pub(crate) fn edge_areas_from_columns(
+    ends: &[i32],
+    column: impl Fn(usize) -> (u32, f32),
+) -> EdgeCompensationAreas {
     let mut out = EdgeCompensationAreas {
         overlap_valid: vec![0; 64],
         classes: vec![1; 64],
         previous_classes: vec![1; 64],
         mismatch: vec![0.0; 64],
     };
-    let h = height as i32;
     let mut begin = 0i32;
     for i in 0..64 {
         let end = ends[i];
         let mut accepted = 0u32;
         let mut mismatch = 0.0f32;
         for x in begin as usize..end as usize {
-            let left = (h - columns[0][x]) as f32 / height as f32;
-            let right = (h - columns[1][x]) as f32 / height as f32;
-            if left + right < threshold {
-                accepted += 1;
-            }
-            mismatch += 1.0 - columns[2][x] as f32 / (2 * columns[0][x] - h) as f32;
+            let (valid, delta) = column(x);
+            accepted += valid;
+            mismatch += delta;
         }
         let count = (end - begin) as f32;
         let mean = mismatch / count;
@@ -922,7 +1010,7 @@ pub fn classify_edge_areas(
     }
     out.classes[0] = 0;
     out.classes[63] = 0;
-    Ok(out)
+    out
 }
 
 /// 64 块的灰度直方图统计。
@@ -960,57 +1048,77 @@ pub fn calculate_edge_gray_statistics(histogram: &[Vec<i32>; 2]) -> Result<EdgeG
         spread: vec![0.0; 64],
     };
     for i in 0..64 {
-        let mut mass = [0.0f32; 2];
-        let mut spread = [0.0f32; 2];
+        let shape = edge_histogram_shape(core::array::from_fn(|eye| {
+            &input[eye][i * 16..(i + 1) * 16]
+        }));
         for eye in 0..2 {
-            let counts = &input[eye][i * 16..i * 16 + 16];
-            let mut total = 0.0f32;
-            for &count in counts {
-                total += count as f32;
-            }
-            let h = &mut out.histogram[eye][i * 16..i * 16 + 16];
-            for (value, &count) in h.iter_mut().zip(counts) {
-                *value = if f64::from(total.abs()) > 0.0001 {
-                    count as f32 / total
-                } else {
-                    0.0
-                };
-            }
-            let mut peak = 0i32;
-            for j in 0..14 {
-                let sum = (h[j] + h[j + 1]) + h[j + 2];
-                if f64::from(sum - mass[eye]) > 1e-5 {
-                    peak = j as i32 + 1;
-                    mass[eye] = sum;
-                }
-            }
-            let mut deviation = 0.0f32;
-            for j in 0..16i32 {
-                if j >= peak - 1 && j <= peak + 1 {
-                    continue;
-                }
-                let distance = if j < peak - 1 {
-                    peak as f32 - 1.0 - j as f32
-                } else {
-                    (j - peak) as f32 - 1.0
-                };
-                let t = (distance - 2.0) / 15.0;
-                let mut weight = if t < 0.0 { 1.0 } else { t.min(1.0) + 1.0 };
-                if j == peak - 2 || j == peak + 2 {
-                    weight = 0.5;
-                }
-                deviation = weight.mul_add(h[j as usize], deviation);
-            }
-            spread[eye] = deviation;
+            out.histogram[eye][i * 16..(i + 1) * 16].copy_from_slice(&shape.histogram[eye]);
         }
-        out.similarity[i] = edge_temporal_similarity(
-            block_histogram(&out.histogram[0], i),
-            block_histogram(&out.histogram[1], i),
-        );
-        out.peak_mass[i] = mass[0].min(mass[1]);
-        out.spread[i] = spread[0].max(spread[1]);
+        out.similarity[i] = shape.similarity;
+        out.peak_mass[i] = shape.peak_mass;
+        out.spread[i] = shape.spread;
     }
     Ok(out)
+}
+
+pub(crate) struct EdgeHistogramShape {
+    pub(crate) histogram: [[f32; 16]; 2],
+    pub(crate) similarity: f32,
+    pub(crate) peak_mass: f32,
+    pub(crate) spread: f32,
+}
+pub(crate) fn edge_histogram_shape(input: [&[i32]; 2]) -> EdgeHistogramShape {
+    let mut histogram = [[0.0; 16]; 2];
+    let mut mass = [0.0f32; 2];
+    let mut spread = [0.0f32; 2];
+    for eye in 0..2 {
+        let counts = input[eye];
+        let mut total = 0.0f32;
+        for &count in counts {
+            total += count as f32;
+        }
+        let h = &mut histogram[eye];
+        for (value, &count) in h.iter_mut().zip(counts) {
+            *value = if f64::from(total.abs()) > 0.0001 {
+                count as f32 / total
+            } else {
+                0.0
+            };
+        }
+        let mut peak = 0i32;
+        for j in 0..14 {
+            let sum = (h[j] + h[j + 1]) + h[j + 2];
+            if f64::from(sum - mass[eye]) > 1e-5 {
+                peak = j as i32 + 1;
+                mass[eye] = sum;
+            }
+        }
+        let mut deviation = 0.0f32;
+        for j in 0..16i32 {
+            if j >= peak - 1 && j <= peak + 1 {
+                continue;
+            }
+            let distance = if j < peak - 1 {
+                peak as f32 - 1.0 - j as f32
+            } else {
+                (j - peak) as f32 - 1.0
+            };
+            let t = (distance - 2.0) / 15.0;
+            let mut weight = if t < 0.0 { 1.0 } else { t.min(1.0) + 1.0 };
+            if j == peak - 2 || j == peak + 2 {
+                weight = 0.5;
+            }
+            deviation = weight.mul_add(h[j as usize], deviation);
+        }
+        spread[eye] = deviation;
+    }
+    let similarity = edge_temporal_similarity(&histogram[0], &histogram[1]);
+    EdgeHistogramShape {
+        histogram,
+        similarity,
+        peak_mass: mass[0].min(mass[1]),
+        spread: spread[0].max(spread[1]),
+    }
 }
 
 /// 64 块的边界。
@@ -1186,6 +1294,25 @@ pub fn search_edge_boundary(
             a[i] = (a[i] + b[width - 1 - i]) * 0.5;
         }
     }
+    edge_boundary_from_filtered(
+        filtered,
+        columns,
+        previous_centers,
+        height,
+        bw,
+        masked_threshold,
+    )
+}
+
+pub(crate) fn edge_boundary_from_filtered(
+    filtered: [Vec<f32>; 4],
+    columns: &[Vec<i32>; 3],
+    previous_centers: &[i32],
+    height: usize,
+    bw: usize,
+    masked_threshold: f32,
+) -> Result<EdgeSearchedBoundary> {
+    let width = filtered[0].len();
     let mut candidates: Vec<(i32, f32)> = Vec::new();
     for i in 0..width - 1 {
         let delta = (filtered[0][i + 1] - filtered[0][i]).abs();
@@ -1193,21 +1320,7 @@ pub fn search_edge_boundary(
             candidates.push((i as i32, delta));
         }
     }
-    // 比较器没有坐标平局键；等强度候选的次序就是 libc++ sort 给出的次序。
-    libcxx_sort(&mut candidates, &|a: &(i32, f32), b: &(i32, f32)| a.1 > b.1);
-    let mut masked = vec![false; width];
-    let mut peaks = Vec::new();
-    for &(position, _) in &candidates {
-        let i = position as usize;
-        if masked[i] {
-            continue;
-        }
-        peaks.push(position);
-        for flag in &mut masked[i.saturating_sub(bw)..=(width - 1).min(i + bw)] {
-            *flag = true;
-        }
-    }
-    peaks.sort_unstable();
+    let peaks = crate::compensation_histogram::select_boundary_peaks(width, bw, candidates);
     let boundary = update_edge_boundary(&peaks, previous_centers, width, bw)?;
     let areas = classify_edge_areas(columns, &boundary.ends, height, masked_threshold)?;
     Ok(EdgeSearchedBoundary {
@@ -1404,6 +1517,21 @@ pub fn solve_edge_gains(
         height,
         block_width,
     )?;
+    solve_edge_regions(regions, previous, gray, mismatch, options)
+}
+
+#[expect(
+    clippy::needless_range_loop,
+    clippy::manual_midpoint,
+    reason = "Match the reference arithmetic and the order of the six gain planes"
+)]
+pub(crate) fn solve_edge_regions(
+    regions: EdgeRegionStatistics,
+    previous: &EdgeCompensationBlocks,
+    gray: &EdgeGrayStatistics,
+    mismatch: &[f32],
+    options: EdgeSolverOptions,
+) -> Result<EdgeSolved> {
     for v in &previous.gains {
         if v.len() != 64 {
             return Err(invalid("Invalid edge carried gains"));
@@ -1715,6 +1843,7 @@ pub fn solve_edge_gains(
 /// 从同一对预处理图像收集的可选统计。值由调用方持有；几何与阈值必须与消费它的分析器
 /// 一致。
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg(not(target_arch = "nvptx64"))]
 pub struct PreparedEdgeStatistics {
     /// 宽。
     pub width: usize,
@@ -1871,6 +2000,7 @@ pub struct EdgeFrame {
 /// # Errors
 ///
 /// 任一步骤的输入非法返回 [`ErrorCode::InvalidArgument`]。
+#[cfg(not(target_arch = "nvptx64"))]
 pub fn analyze_edge_frame(
     input: &EdgeFrameInput,
     state: &EdgeFrameState,
@@ -1973,6 +2103,7 @@ pub enum EdgeAnalysisRoute {
 ///
 /// DSP 几何不合法返回 [`ErrorCode::InvalidArgument`]；其余返回统计收集或分析步骤的
 /// 错误。
+#[cfg(not(target_arch = "nvptx64"))]
 pub fn analyze_edge_images(
     first: &ImageSpan<'_>,
     second: &ImageSpan<'_>,

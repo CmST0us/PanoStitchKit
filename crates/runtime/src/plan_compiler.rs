@@ -85,8 +85,6 @@ pub struct StageGraph {
 pub struct ExecutionPolicy {
     /// 允许在没有加速实现时使用软件替代。
     pub allow_software_fallback: bool,
-    /// 允许经由主机内存连接两个资源域。
-    pub allow_host_transfer: bool,
     /// 设备偏好。有多个合法候选时优先它；它不能让非法候选变合法。
     pub preferred_device: Option<BackendDeviceId>,
     /// 明确禁用的 provider（按名字）。与偏好是两回事：禁用是硬过滤，并在诊断里写明。
@@ -101,7 +99,6 @@ impl Default for ExecutionPolicy {
     fn default() -> Self {
         Self {
             allow_software_fallback: true,
-            allow_host_transfer: false,
             preferred_device: None,
             disabled_providers: Vec::new(),
             memory_budget_bytes: 0,
@@ -229,7 +226,18 @@ impl<'a> PlanCompiler<'a> {
         // 第二步：筛选合法实现。
         let mut planned: Vec<PlannedStage> = Vec::with_capacity(graph.stages.len());
         for stage in &graph.stages {
-            planned.push(self.select(stage, policy)?);
+            let selected = self.select(stage, policy)?;
+            if selected.domain == domains::HOST || selected.consuming_domain() == domains::HOST {
+                return Err(self
+                    .fail(
+                        "拼接阶段要求主机图像，无法零拷贝执行",
+                        ErrorCode::IncompatibleSurface,
+                    )
+                    .at_stage(selected.stage)
+                    .with("stage", &selected.name)
+                    .with("provider", &selected.provider));
+            }
+            planned.push(selected);
         }
 
         // 第三步：求解边界连接。相邻 stage 的资源域不同时逐边协商，并把结果作为显式节点
@@ -245,7 +253,6 @@ impl<'a> PlanCompiler<'a> {
                 image: from.output,
                 layout: NativeLayoutToken::default(),
                 intended_use: Access::DEVICE_READ,
-                allow_host_transfer: policy.allow_host_transfer,
             };
             let edge = self.interop.negotiate(&request)?;
             if !edge.usable() {
@@ -258,13 +265,11 @@ impl<'a> PlanCompiler<'a> {
                     },
                 });
                 return Err(self
-                    .fail(
-                        "相邻 stage 之间没有合法的资源连接",
-                        ErrorCode::IncompatibleSurface,
-                    )
+                    .fail("相邻阶段无法零拷贝共享资源", ErrorCode::IncompatibleSurface)
                     .at_stage(to.stage)
                     .with("sourceDomain", from.domain.name())
                     .with("targetDomain", to.consuming_domain().name())
+                    .with("interop", edge.kind.name())
                     .with("reason", &edge.reason));
             }
             // **一条边上搬的是上一步的全部输出，不是一张。** 少算比多算危险。

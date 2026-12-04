@@ -279,6 +279,33 @@ fn graph() -> Vec<Step> {
     ]
 }
 
+/// Uniform locations are valid for the entire lifetime of the linked program.
+#[derive(Clone, Copy)]
+struct ConvolutionProgram {
+    object: GlUint,
+    size: GlInt,
+    bias_base: GlInt,
+    weight_base: GlInt,
+    activation: GlInt,
+    source_size: GlInt,
+    output_channels: GlInt,
+}
+
+impl ConvolutionProgram {
+    fn new(api: &GlApi, object: GlUint) -> Self {
+        let uniform = |name| api.get_uniform_location(object, name);
+        Self {
+            object,
+            size: uniform("size"),
+            bias_base: uniform("bias_base"),
+            weight_base: uniform("weight_base"),
+            activation: uniform("activation"),
+            source_size: uniform("source_size"),
+            output_channels: uniform("output_channels"),
+        }
+    }
+}
+
 /// 常驻的 GPU 侧对象：程序、权重/偏置缓冲与每个张量号的纹理槽。
 struct Resident {
     api: Arc<GlApi>,
@@ -286,8 +313,8 @@ struct Resident {
     readback: GlUint,
     weights: GlUint,
     weight_offsets: Vec<usize>,
-    pointwise_programs: std::collections::BTreeMap<usize, GlUint>,
-    spatial_programs: std::collections::BTreeMap<usize, GlUint>,
+    pointwise_programs: std::collections::BTreeMap<usize, ConvolutionProgram>,
+    spatial_programs: std::collections::BTreeMap<usize, ConvolutionProgram>,
     biases: GlUint,
     /// 按张量号索引。纹理按需建、按形状复用——同一张图每帧的形状完全一样。
     tensors: Vec<Tensor>,
@@ -315,31 +342,33 @@ impl Resident {
                         "#version 310 es\n#define INPUT_CHANNELS {channels}\n{}",
                         include_str!("../shaders/gles_ai_pointwise.glsl")
                     );
-                    entry.insert(
-                        context.compute_program(&format!("ai.pointwise.{channels}"), &source)?,
-                    );
+                    let program =
+                        context.compute_program(&format!("ai.pointwise.{channels}"), &source)?;
+                    entry.insert(ConvolutionProgram::new(&api, program));
                 }
             }
         }
         let mut spatial_programs = std::collections::BTreeMap::new();
         if context.device_info().vendor.contains("NVIDIA") {
             for c in view.convolutions().iter().filter(|c| {
-                c.group == 1
-                    && c.kernel_x == 3
-                    && c.kernel_y == 3
+                let depthwise = c.group == c.input_count && c.group == c.output_count;
+                ((c.group == 1 && c.kernel_x == 3) || (depthwise && matches!(c.kernel_x, 3 | 5)))
+                    && c.kernel_y == c.kernel_x
                     && c.dilate_x == 1
                     && c.dilate_y == 1
                     && c.stride_x == c.stride_y
                     && c.pad_x == c.pad_y
             }) {
                 let (channels, stride, pad) = (c.input_count, c.stride_x, c.pad_x);
+                let depthwise = usize::from(c.group == c.input_count && c.group == c.output_count);
+                let kernel = c.kernel_x;
                 let source = format!(
-                    "#version 310 es\n#define IN_CHANNELS {channels}\n#define STRIDE {stride}\n#define PAD {pad}\n{}",
+                    "#version 310 es\n#define IN_CHANNELS {channels}\n#define STRIDE {stride}\n#define PAD {pad}\n#define DEPTHWISE {depthwise}\n#define KERNEL_SIZE {kernel}\n{}",
                     include_str!("../shaders/gles_ai_spatial.glsl")
                 );
-                let program = context
-                    .compute_program(&format!("ai.spatial.{channels}.{stride}.{pad}"), &source)?;
-                spatial_programs.insert(c.operation, program);
+                let key = format!("ai.spatial.{depthwise}.{kernel}.{channels}.{stride}.{pad}");
+                let program = context.compute_program(&key, &source)?;
+                spatial_programs.insert(c.operation, ConvolutionProgram::new(&api, program));
             }
         }
         let mut packed = Vec::new();
@@ -522,10 +551,7 @@ impl StudioGlesInference {
         pool: &pano_provider_gles::GlesResourcePool,
         program: GlUint,
     ) -> Result<Vec<ResourceLease>> {
-        for input in inputs {
-            input.ready().wait()?;
-        }
-        let ctx = lock(&self.context)?;
+        let ctx = GlesContext::lock_after(&self.context, inputs.iter().map(ImageSurface::ready))?;
         ctx.make_current()?;
         let mut resident = lock(&self.resident)?;
         let r = resident
@@ -585,7 +611,7 @@ impl StudioGlesInference {
                 | pano_provider_gles::gl_types::GL_FRAMEBUFFER_BARRIER_BIT,
         );
         check_gl_error(&api, "AI flow texture publication")?;
-        let ready = pano_provider_gles::publish_fence(&api, ctx.display())?;
+        let ready = ctx.publish_completion()?;
         let published = outputs
             .iter_mut()
             .map(|o| core::mem::take(o).publish(ready.clone()))
@@ -842,9 +868,10 @@ fn execute_graph(resident: &mut Resident, input: Tensor) -> Result<[Tensor; 2]> 
     // 布局**，所以它不是一步计算，而是同一块存储的别名。第一个卷积（算子 10）读的是 9。
     resident.tensors[9] = input;
     let view = ai_flow_model_view()?;
-    let steps = resident.steps.clone();
-    for step in steps {
-        match step {
+    api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 3, resident.weights);
+    api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 4, resident.biases);
+    for index in 0..resident.steps.len() {
+        match resident.steps[index] {
             Step::Convolution {
                 destination,
                 source,
@@ -971,8 +998,6 @@ fn bind_step(resident: &Resident, source: Tensor, other: Option<Tensor>, target:
         GL_WRITE_ONLY,
         GL_RGBA32F,
     );
-    api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 3, resident.weights);
-    api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 4, resident.biases);
     check_gl_error(api, "AI 模型绑定").map_err(|error| {
         error
             .with("sourceTexture", source.texture)
@@ -1002,9 +1027,6 @@ fn set_common(resident: &Resident, mode: GlInt, source: Tensor, target: Tensor) 
         location(api, program, "dst_channels"),
         target.channels as GlInt,
     );
-    api.uniform_1i(location(api, program, "activation"), 0);
-    api.uniform_1i(location(api, program, "prior_blocks"), 0);
-    api.uniform_1f(location(api, program, "factor"), 1.0);
 }
 
 fn is_dense_pointwise(c: &AiFlowConvolution) -> bool {
@@ -1062,7 +1084,7 @@ fn dispatch_convolution(
     .copied();
     if let Some(program) = specialized {
         let api = &resident.api;
-        api.use_program(program);
+        api.use_program(program.object);
         api.bind_image_texture(
             0,
             source.texture,
@@ -1073,39 +1095,27 @@ fn dispatch_convolution(
             GL_RGBA32F,
         );
         api.bind_image_texture(2, target.texture, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA32F);
-        api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 3, resident.weights);
-        api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 4, resident.biases);
-        api.uniform_2i(
-            location(api, program, "size"),
-            target.width as GlInt,
-            target.height as GlInt,
-        );
+        api.uniform_2i(program.size, target.width as GlInt, target.height as GlInt);
+        api.uniform_1i(program.bias_base, convolution.bias_offset as GlInt);
         api.uniform_1i(
-            location(api, program, "bias_base"),
-            convolution.bias_offset as GlInt,
-        );
-        api.uniform_1i(
-            location(api, program, "weight_base"),
+            program.weight_base,
             resident.weight_offsets[convolution.operation] as GlInt,
         );
         api.uniform_1i(
-            location(api, program, "activation"),
+            program.activation,
             if convolution.relu6 {
                 2
             } else {
                 i32::from(convolution.relu)
             },
         );
-        if convolution.kernel_x == 3 {
+        if convolution.kernel_x > 1 {
             api.uniform_2i(
-                location(api, program, "source_size"),
+                program.source_size,
                 source.width as i32,
                 source.height as i32,
             );
-            api.uniform_1i(
-                location(api, program, "output_channels"),
-                target.channels as i32,
-            );
+            api.uniform_1i(program.output_channels, target.channels as i32);
         }
         return dispatch(api, target);
     }

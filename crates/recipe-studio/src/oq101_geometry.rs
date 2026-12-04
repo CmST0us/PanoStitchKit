@@ -15,7 +15,7 @@
 //! 1. **逐帧旋转要写进基准相机的副本，不是基准相机本身。** 写回去会让下一帧带着上一
 //!    帧的旋转表进来，而旋转表是整条链上唯一决定画面朝向的东西。
 //! 2. **温度滤波在网格之前。** 有效温度要先写进 `effective_sensor_temperature` 才轮到
-//!    [`update_eis_pano_rolling_cpu_mesh`] 去用它。反过来这一帧用的是上一帧的温度——
+//!    [`update_eis_pano_rolling_cpu_mesh`](crate::pano_mesh::update_eis_pano_rolling_cpu_mesh) 去用它。反过来这一帧用的是上一帧的温度——
 //!    画面只是畸变略有不同。
 //! 3. **两份跨帧状态整份换出去，失败时原封不动。** 温度滤波与 level-2 网格缓存都是
 //!    跨帧的；半帧成功不能污染下一帧。旧实现在这一点上更松（它先更新温度状态，网格
@@ -42,11 +42,11 @@ use crate::eis_rotation::{
 };
 use crate::eis_runtime::{EisRuntimeMatrix3, compose_studio_view_matrix};
 use crate::pano_mesh::{
-    EisCpuCameraParameters, EisCpuMeshOptions, EisCpuTemperatureFrame, EisCpuTemperatureState,
-    EisDualCameraCpuMesh, EisDualCameraEffectiveTemperature, EisPanoRollingCpuMeshState,
-    EisPanoRollingIndexOptions, EisSensorTemperature, reset_eis_cpu_temperature_state,
-    reset_eis_pano_rolling_cpu_mesh_state, update_eis_cpu_temperatures,
-    update_eis_pano_rolling_cpu_mesh,
+    ClipRollingSeed, EisCpuCameraParameters, EisCpuMeshOptions, EisCpuTemperatureFrame,
+    EisCpuTemperatureState, EisDualCameraCpuMesh, EisDualCameraEffectiveTemperature,
+    EisPanoRollingCpuMeshState, EisPanoRollingIndexOptions, EisSensorTemperature,
+    frame_rolling_mesh, reset_eis_cpu_temperature_state, reset_eis_pano_rolling_cpu_mesh_state,
+    resolve_eis_pano_rolling_level, update_eis_cpu_temperatures,
 };
 
 fn setup_error(what: &str) -> Error {
@@ -164,6 +164,7 @@ pub struct Oq101FrameGeometry {
 pub struct Oq101GeometryDriver {
     setup: Oq101GeometrySetup,
     mesh_state: EisPanoRollingCpuMeshState,
+    rolling_seed: ClipRollingSeed,
     temperature_state: EisCpuTemperatureState,
     frames: usize,
 }
@@ -185,6 +186,7 @@ impl Oq101GeometryDriver {
         Ok(Self {
             setup,
             mesh_state: EisPanoRollingCpuMeshState::default(),
+            rolling_seed: ClipRollingSeed::default(),
             temperature_state,
             frames: 0,
         })
@@ -249,14 +251,17 @@ impl Oq101GeometryDriver {
 
         let mut mesh_candidate = self.mesh_state.clone();
         let mut mesh_scope = TimelineScope::new("geometry.mesh", Timeline::current(), 0);
-        let mesh = update_eis_pano_rolling_cpu_mesh(
+        let mesh = frame_rolling_mesh(
             &mut mesh_candidate,
             &self.setup.mesh_options,
             &master,
             &slave,
-            self.setup.requested_derolling_level,
-            self.setup.video_mode,
+            resolve_eis_pano_rolling_level(
+                self.setup.requested_derolling_level,
+                self.setup.video_mode,
+            ),
             &self.setup.rolling_indices,
+            Some(&mut self.rolling_seed),
         );
         mesh_scope.finish();
         let mesh = mesh?;
@@ -294,6 +299,7 @@ impl Oq101GeometryDriver {
     /// `EisBase` 实例生命周期约束。
     pub fn reset(&mut self) {
         reset_eis_pano_rolling_cpu_mesh_state(&mut self.mesh_state);
+        self.rolling_seed = ClipRollingSeed::default();
         // 温度那一份**目前不可观察**：reset 之后帧号必须从 0 重新开始，而
         // `update_eis_cpu_temperatures` 在帧号 0 上直接采用输入、不读上一温度，随后又
         // 无条件覆盖它。

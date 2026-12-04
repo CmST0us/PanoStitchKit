@@ -101,6 +101,7 @@ struct GpuStatisticsFrame {
     context: SharedGlesContext,
     cache: GlesResourceCache,
     descriptor: ImageDescriptor,
+    programs: [Option<GlUint>; 6],
     textures: [GlUint; 2],
     output: GlUint,
     mask: GlUint,
@@ -114,6 +115,7 @@ impl GpuStatisticsFrame {
             context: Arc::clone(context),
             cache: GlesResourceCache::new(api),
             descriptor: ImageDescriptor::default(),
+            programs: [None; 6],
             textures: [0; 2],
             output: 0,
             mask: 0,
@@ -123,7 +125,15 @@ impl GpuStatisticsFrame {
     }
 
     fn initialize(&mut self, descriptor: ImageDescriptor) -> Status {
-        self.descriptor = descriptor;
+        if self.tables != 0
+            && self.descriptor.width == descriptor.width
+            && self.descriptor.height == descriptor.height
+        {
+            self.descriptor = descriptor;
+            return Ok(());
+        }
+        // A failed resize must retry the buffers and their lookup table together.
+        self.descriptor = ImageDescriptor::default();
         let w = descriptor.width as usize;
         let h = descriptor.height as usize;
         self.output = self.cache.buffer(
@@ -166,32 +176,37 @@ impl GpuStatisticsFrame {
             values[514 + i * 4] = metal_fast_reciprocal(row.mul_add(0.4, 1e-5));
         }
         self.cache
-            .upload_buffer("statistics.tables", GL_SHADER_STORAGE_BUFFER, &values)
+            .upload_buffer("statistics.tables", GL_SHADER_STORAGE_BUFFER, &values)?;
+        self.descriptor = descriptor;
+        Ok(())
     }
 
     fn dispatch(
-        &self,
+        &mut self,
         context: &mut GlesContext,
-        mode: i32,
+        output: GlUint,
+        mode: usize,
         masked: f32,
         valid: f32,
         threshold: f32,
     ) -> Status {
-        let shader = match STATISTICS_SHADER.find('\n') {
-            Some(newline) => {
-                let (head, tail) = STATISTICS_SHADER.split_at(newline + 1);
-                format!("{head}#define STAT_MODE {mode}\n{tail}")
-            }
-            None => format!("{STATISTICS_SHADER}#define STAT_MODE {mode}\n"),
+        let program = if let Some(program) = self.programs[mode] {
+            program
+        } else {
+            let (version, body) = STATISTICS_SHADER
+                .split_once('\n')
+                .unwrap_or((STATISTICS_SHADER, ""));
+            let shader = format!("{version}\n#define STAT_MODE {mode}\n{body}");
+            let program =
+                context.compute_program(&format!("compensation.statistics.{mode}"), &shader)?;
+            self.programs[mode] = Some(program);
+            program
         };
-        let program =
-            context.compute_program(&format!("compensation.statistics.{mode}"), &shader)?;
         let api = context.loaded_api()?;
         api.use_program(program);
         let uniform = |name: &str| api.get_uniform_location(program, name);
         api.uniform_1ui(uniform("w"), self.descriptor.width);
         api.uniform_1ui(uniform("h"), self.descriptor.height);
-        api.uniform_1i(uniform("mode"), mode);
         api.uniform_1i(
             uniform("swap_rb"),
             GlInt::from(self.descriptor.channels == ChannelOrder::Rgba),
@@ -209,13 +224,13 @@ impl GpuStatisticsFrame {
         }
         api.uniform_1i(uniform("first_image"), 0);
         api.uniform_1i(uniform("second_image"), 1);
-        let buffers = [self.output, self.mask, self.tables, self.geometry];
+        let buffers = [output, self.mask, self.tables, self.geometry];
         for (index, buffer) in buffers.iter().enumerate() {
             api.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, index as GlUint, *buffer);
         }
         let groups_y = match mode {
             2 => 16,
-            3 => 2,
+            3 | 5 => 2,
             _ => 1,
         };
         api.dispatch_compute(self.descriptor.width.div_ceil(64), groups_y, 1);
@@ -301,7 +316,7 @@ impl GpuStatisticsFrame {
         context.make_current()?;
         self.cache
             .upload_buffer("statistics.geometry", GL_SHADER_STORAGE_BUFFER, &data)?;
-        self.dispatch(&mut context, 4, 0.0, 0.0, 0.0)?;
+        self.dispatch(&mut context, self.output, 4, 0.0, 0.0, 0.0)?;
         let words = self.read(&context, w * COLOR_WORDS_PER_COLUMN)?;
         let floats = |offset: usize| -> Vec<f32> {
             words[offset..offset + 4 * w]
@@ -318,17 +333,17 @@ impl GpuStatisticsFrame {
     }
 
     fn collect(
-        &self,
+        &mut self,
         masked: f32,
         valid: f32,
         threshold: f32,
     ) -> Result<CompensationCollectedStatistics> {
         let _profile = ProfileScope::new("compensation.gles.reduce");
-        let mut context = lock(&self.context)?;
-        self.dispatch(&mut context, 0, masked, valid, 0.0)?;
-        self.dispatch(&mut context, 1, 0.0, 0.0, threshold)?;
-        self.dispatch(&mut context, 2, 0.0, 0.0, 0.0)?;
-        self.dispatch(&mut context, 3, 0.0, 0.0, 0.0)?;
+        let shared = Arc::clone(&self.context);
+        let mut context = lock(&shared)?;
+        self.dispatch(&mut context, self.output, 0, masked, valid, threshold)?;
+        self.dispatch(&mut context, self.output, 2, 0.0, 0.0, 0.0)?;
+        self.dispatch(&mut context, self.output, 3, 0.0, 0.0, 0.0)?;
         let w = self.descriptor.width as usize;
         let words = self.read(&context, w * SUMMARY_WORDS_PER_COLUMN)?;
         drop(context);
@@ -389,15 +404,11 @@ impl GpuStatisticsFrame {
         Ok(CompensationCollectedStatistics {
             histogram,
             edge,
-            ..CompensationCollectedStatistics::default()
+            ..Default::default()
         })
     }
 }
 
-/// 常驻那条路借出的统计图视图：只有描述符，没有像素。
-///
-/// CPU 侧的求解只消费几何；像素访问由 `collect_color` 显式提供。它们**不是**可映射的主机
-/// 视图，持有它只为让那一帧的 GPU 资源活到分析结束。
 struct ResidentStatisticsViews {
     descriptor: ImageDescriptor,
     _frame: Arc<Mutex<GpuStatisticsFrame>>,
@@ -514,7 +525,7 @@ pub(crate) enum WarpSource<'a> {
 }
 
 impl WarpSource<'_> {
-    fn descriptor(self) -> ImageDescriptor {
+    pub(crate) fn descriptor(self) -> ImageDescriptor {
         match self {
             Self::Host(pair) => pair[0].descriptor,
             Self::Textures(d, _) => d,
@@ -749,12 +760,12 @@ impl GlesStatistics {
         })
     }
 
-    pub(crate) fn analysis_from_warp(
+    fn prepare_warp(
         &mut self,
         source: WarpSource<'_>,
         window: &AiCompensationWindow,
         thresholds: &AiCompensationThresholds,
-    ) -> Result<AiCompensationAnalysisInputs> {
+    ) -> Result<(Arc<Mutex<GpuStatisticsFrame>>, ImageDescriptor)> {
         let desc = source.descriptor();
         let (w, h) = (window.width, window.height);
         if !desc.has_alpha
@@ -808,12 +819,46 @@ impl GlesStatistics {
             resident.initialize(descriptor)?;
             descriptor
         };
+        Ok((frame, descriptor))
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn encode_exposure(
+        &mut self,
+        source: WarpSource<'_>,
+        window: &AiCompensationWindow,
+        thresholds: &AiCompensationThresholds,
+        output: GlUint,
+    ) -> Status {
+        let (frame, _) = self.prepare_warp(source, window, thresholds)?;
+        let mut frame = lock(&frame)?;
+        let mut context = lock(&self.context)?;
+        context.make_current()?;
+        frame.dispatch(
+            &mut context,
+            output,
+            0,
+            thresholds.masked,
+            thresholds.valid,
+            thresholds.edge,
+        )?;
+        for mode in [2, 3, 5] {
+            frame.dispatch(&mut context, output, mode, 0.0, 0.0, 0.0)?;
+        }
+        Ok(())
+    }
+
+    fn analysis_from_warp(
+        &mut self,
+        source: WarpSource<'_>,
+        window: &AiCompensationWindow,
+        thresholds: &AiCompensationThresholds,
+    ) -> Result<AiCompensationAnalysisInputs> {
+        let (frame, descriptor) = self.prepare_warp(source, window, thresholds)?;
         let mut collected =
             lock(&frame)?.collect(thresholds.masked, thresholds.valid, thresholds.edge)?;
         let deferred = Arc::clone(&frame);
-        collected.collect_color = Some(Box::new(move |geometry: &ColorColumnGeometry| {
-            lock(&deferred)?.color(geometry)
-        }));
+        collected.collect_color = Some(Box::new(move |geometry| lock(&deferred)?.color(geometry)));
         Ok(AiCompensationAnalysisInputs {
             prepared: AiCompensationPreparedViews {
                 owner: Arc::new(ResidentStatisticsViews {

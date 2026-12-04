@@ -66,7 +66,7 @@ use pano_provider_gles::{
     DmaBufImportCache, GLES_DOMAIN, GlApi, GlesContext, GlesMeshSlot, GlesResourceCache,
     GlesResourcePool, ImportOptions, MASTER_SAMPLER_NAME, MeshTopology, SLAVE_SAMPLER_NAME,
     TextureDescriptor, bind_external_sampling, check_gl_error, external_sampling_source,
-    external_sampling_supported, publish_fence,
+    external_sampling_supported,
 };
 
 use crate::ai_compute::{AI_MOTION_KERNEL, AI_PREPARE_KERNEL, AiPrepareKernelParameters};
@@ -337,8 +337,8 @@ impl StudioGlesCompute {
             .host_input
             .as_ref()
             .ok_or_else(|| platform_error(ErrorCode::Unsupported, "没有主机映射口"))?;
-        let mut state = lock(&self.state)?;
         let mut context = lock(&self.context)?;
+        let mut state = lock(&self.state)?;
         for (image, output) in images.iter().zip(outputs.iter()) {
             let d = image.descriptor();
             if image.domain() != pano_contracts::domains::HOST
@@ -375,7 +375,7 @@ impl StudioGlesCompute {
                 &pano_contracts::ycbcr_parameters(d.color, d.bits_per_sample),
             )?;
         }
-        let fence = self.completion(&context)?;
+        let fence = context.publish_completion()?;
         outputs
             .iter_mut()
             .map(|o| core::mem::take(o).publish(fence.clone()))
@@ -427,15 +427,6 @@ impl StudioGlesCompute {
 
     fn output_texture(&self, lease: &WritableLease) -> Result<GlUint> {
         self.pool.texture_for(lease.descriptor())
-    }
-
-    /// 发布**真的**完成信号，不是"立即就绪"。
-    ///
-    /// GL 的内存屏障只对"同一个 GL 上下文里接着读"的消费者够用。CPU 映射一块 DMA-BUF 背后
-    /// 的纹理、RGA 读同一块 fd、NPU 绑同一个 fd——这三个都不在那个上下文里。拿不到原生
-    /// fence 时 `publish_fence` 退到 glFinish 再给立即就绪——那是真的，只是把等待搬到 CPU 上。
-    fn completion(&self, context: &GlesContext) -> Result<pano_contracts::Completion> {
-        publish_fence(&self.api, context.display())
     }
 
     #[expect(
@@ -699,8 +690,7 @@ impl StudioGlesCompute {
                 "两张 seam 的尺寸必须一致",
             ));
         }
-        let mut published = Vec::with_capacity(outputs.len());
-        for (eye, output) in outputs.iter_mut().enumerate() {
+        self.render_ai_eyes(context, outputs, |context, eye, target| {
             let source = self.texture_for(&images[eye])?;
             let prefix = format!("studio.ai.prepare.{eye}");
             let cascaded = Self::encode_ai_cascade(
@@ -711,7 +701,6 @@ impl StudioGlesCompute {
                 images[eye].descriptor().height as usize,
                 &prefix,
             )?;
-            let target = self.output_texture(output)?;
             // 级联之后到模型尺寸是**一次 5×5 高斯**，与旧实现那一步一字不差。
             Self::encode_resample_into(
                 context,
@@ -721,12 +710,8 @@ impl StudioGlesCompute {
                 request.output.width as usize,
                 request.output.height as usize,
                 ResampleFilter::GaussianSigma15,
-            )?;
-            let completion = self.completion(context)?;
-            published.push(core::mem::take(output).publish(completion)?);
-        }
-        self.dispatches.fetch_add(1, Ordering::Relaxed);
-        Ok(published)
+            )
+        })
     }
 
     fn submit_ai_motion(
@@ -742,10 +727,8 @@ impl StudioGlesCompute {
                 "motion 这一步收的是模型输入，不是 seam",
             ));
         }
-        let mut published = Vec::with_capacity(outputs.len());
-        for (eye, output) in outputs.iter_mut().enumerate() {
+        self.render_ai_eyes(context, outputs, |context, eye, target| {
             let source = self.texture_for(&images[eye])?;
-            let target = self.output_texture(output)?;
             // motion 图完全由模型图决定：同一个 5×5 高斯，换一个目标尺寸。
             //
             // **这一步的源是已发布的模型面，自上而下**，而旧实现那一步的源是倒置的模型纹理
@@ -759,10 +742,33 @@ impl StudioGlesCompute {
                 request.output.width as usize,
                 request.output.height as usize,
                 ResampleFilter::GaussianSigma15,
-            )?;
-            let completion = self.completion(context)?;
-            published.push(core::mem::take(output).publish(completion)?);
+            )
+        })
+    }
+
+    // Both eye textures are consumed together. A single fence covers both ordered dispatches.
+    fn render_ai_eyes(
+        &self,
+        context: &mut GlesContext,
+        outputs: &mut [WritableLease],
+        mut render: impl FnMut(&mut GlesContext, usize, GlUint) -> Status,
+    ) -> Result<Vec<ResourceLease>> {
+        for (eye, output) in outputs.iter().enumerate() {
+            let result = self
+                .output_texture(output)
+                .and_then(|target| render(context, eye, target));
+            if let Err(error) = result {
+                self.api.finish();
+                return Err(error);
+            }
         }
+        let completion = context
+            .publish_completion()
+            .inspect_err(|_| self.api.finish())?;
+        let published = outputs
+            .iter_mut()
+            .map(|output| core::mem::take(output).publish(completion.clone()))
+            .collect::<Result<Vec<_>>>()?;
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         Ok(published)
     }
@@ -805,7 +811,7 @@ impl StudioGlesCompute {
             params.output_height as usize,
         )?;
         // 与 PanoRect / Cylinder 同理：发布**真的**完成信号。
-        let completion = self.completion(context)?;
+        let completion = context.publish_completion()?;
         let lease = core::mem::take(&mut outputs[0]).publish(completion)?;
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         Ok(vec![lease])
@@ -935,7 +941,7 @@ impl StudioGlesCompute {
         encode_pano_rect_into(context, &state.mesh_slot, &bindings, &geometry)?;
 
         // 同一个 fence 交给两张 MRT：它们是同一次绘制的两个附件，就绪时刻相同。
-        let completion = self.completion(context)?;
+        let completion = context.publish_completion()?;
         let mut published = Vec::with_capacity(outputs.len());
         for output in outputs.iter_mut() {
             published.push(core::mem::take(output).publish(completion.clone())?);
@@ -1200,7 +1206,7 @@ impl StudioGlesCompute {
             params.output_height as usize,
         )?;
         // 与 PanoRect 那一侧同理：发布**真的**完成信号。
-        let completion = self.completion(context)?;
+        let completion = context.publish_completion()?;
         let lease = core::mem::take(&mut outputs[0]).publish(completion)?;
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         Ok(vec![lease])
@@ -1395,8 +1401,12 @@ impl ComputeProviding for StudioGlesCompute {
                 ));
             }
         }
+        let dependencies = images
+            .iter()
+            .map(ImageSurface::ready)
+            .chain(buffers.iter().map(BufferSurface::ready));
+        let mut context = GlesContext::lock_after(&self.context, dependencies)?;
         let mut state = lock(&self.state)?;
-        let mut context = lock(&self.context)?;
         context.make_current()?;
         match kernel {
             CYLINDER_CPST_KERNEL | CYLINDER_KERNEL => self.submit_cylinder(

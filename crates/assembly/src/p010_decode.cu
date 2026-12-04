@@ -46,9 +46,33 @@ extern "C" __global__ void p010_decode(const unsigned short* luma, const unsigne
     unsigned long long output, unsigned int stride, unsigned int width, unsigned int height, Params p) {
     decode<false>(luma, chroma, output, stride, width, height, p);
 }
+__device__ ushort2 load_pair(const unsigned short* row, unsigned int pair_x) {
+    const unsigned short* pair = row + 2 * pair_x;
+    if ((reinterpret_cast<unsigned long long>(pair) & 3u) == 0)
+        return *reinterpret_cast<const ushort2*>(pair);
+    return make_ushort2(pair[0], pair[1]);
+}
 extern "C" __global__ void p010_decode_surface(const unsigned short* luma, const unsigned short* chroma,
     unsigned long long output, unsigned int stride, unsigned int width, unsigned int height, Params p) {
-    decode<true>(luma, chroma, output, stride, width, height, p);
+    // One lane owns one chroma sample and its four luma samples.
+    unsigned int pair_x = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int pair_y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (pair_x >= width / 2 || pair_y >= height / 2) return;
+    const ushort2 uv = load_pair(chroma + pair_y * stride, pair_x);
+    float cb = normalized(uv.x, p.limits.z, p.limits.w, p.decode.z, p.decode.w, p);
+    float cr = normalized(uv.y, p.limits.z, p.limits.w, p.decode.z, p.decode.w, p);
+    #pragma unroll
+    for (unsigned int row = 0; row < 2; ++row) {
+        unsigned int y = 2 * pair_y + row;
+        const ushort2 lum = load_pair(luma + y * stride, pair_x);
+        ushort4 left = rgba(lum.x, cb, cr, p);
+        ushort4 right = rgba(lum.y, cb, cr, p);
+        uint4 pixels = make_uint4(left.x | (unsigned(left.y) << 16),
+                                  left.z | (unsigned(left.w) << 16),
+                                  right.x | (unsigned(right.y) << 16),
+                                  right.z | (unsigned(right.w) << 16));
+        surf2Dwrite(pixels, output, pair_x * sizeof(pixels), y);
+    }
 }
 
 __device__ float apply_row(float3 rgb, float4 row) {

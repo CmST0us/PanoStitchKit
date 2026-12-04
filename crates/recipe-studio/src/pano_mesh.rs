@@ -929,6 +929,7 @@ fn validate_camera(
     camera: &EisCpuCameraParameters,
     lens_type: EisCameraLensType,
     count: usize,
+    indices: &[i32],
     label: &str,
 ) -> Result<()> {
     validate_intrinsic(&camera.intrinsic, lens_type, label)?;
@@ -943,7 +944,7 @@ fn validate_camera(
             format!("{label} 的 extrinsic 含非有限值"),
         ));
     }
-    if !camera.rotation_indices.is_empty() && camera.rotation_indices.len() != count {
+    if !indices.is_empty() && indices.len() != count {
         return Err(contracts_error(
             ErrorCode::InvalidArgument,
             format!("{label} 的 rotation index 数量与网格不一致"),
@@ -964,8 +965,7 @@ fn validate_camera(
             format!("{label} 的切片旋转矩阵含非有限值"),
         ));
     }
-    if camera
-        .rotation_indices
+    if indices
         .iter()
         .any(|&index| index < 0 || index as usize >= rotation_count)
     {
@@ -1016,6 +1016,7 @@ fn apply_extrinsic(ray: &PanoMeshVertex, extrinsic: &EisExtrinsicMatrix3) -> Pan
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn apply_slice_rotation(point: &PanoMeshVertex, rotation: &EisMatrix4) -> PanoMeshVertex {
     let (qx, qy, qz) = (point.x, point.y, point.z);
     let r = &rotation.values;
@@ -1036,6 +1037,7 @@ struct Projection<'a> {
     sensor_height_minus_one: f64,
 }
 
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn project_f_theta8(point: &PanoMeshVertex, projection: &Projection<'_>) -> PanoMeshTexCoord {
     let intrinsic = projection.intrinsic;
     let radial = point.x.mul_add(point.x, point.y * point.y).sqrt();
@@ -1074,6 +1076,7 @@ fn project_f_theta8(point: &PanoMeshVertex, projection: &Projection<'_>) -> Pano
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn compute_fr5(coefficients: &[f64], radius_squared: f32) -> f32 {
     match coefficients {
         [] => 1.0,
@@ -1101,6 +1104,7 @@ fn compute_fr5(coefficients: &[f64], radius_squared: f32) -> f32 {
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn project_unified_central5(
     point: &PanoMeshVertex,
     projection: &Projection<'_>,
@@ -1155,29 +1159,78 @@ struct CameraFill<'a> {
 }
 
 impl CameraFill<'_> {
-    fn fill_row(&self, row: usize, output: &mut [PanoMeshTexCoord]) {
-        for (column, slot) in output.iter_mut().enumerate().take(self.width) {
-            let index = row * self.width + column;
-            let rotation = if self.camera.rotations.is_empty() {
-                &IDENTITY_MATRIX4
-            } else {
-                let rotation_index = self
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
+    fn project(&self, ray: &PanoMeshVertex, rotation: &EisMatrix4) -> PanoMeshTexCoord {
+        let point = apply_slice_rotation(ray, rotation);
+        match self.lens_type {
+            EisCameraLensType::FTheta8 => project_f_theta8(&point, &self.projection),
+            EisCameraLensType::UnifiedCentral5 => {
+                project_unified_central5(&point, &self.projection)
+            }
+        }
+    }
+
+    fn fill_row(&self, row: usize, output: &mut [PanoMeshTexCoord], rolling: Option<RollingPass>) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("fma") {
+            // SAFETY: the processor and OS support FMA. Dispatch once for the entire row.
+            unsafe { self.fill_row_fma(row, output, rolling) };
+            return;
+        }
+        self.project_row(row, output, rolling);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "fma")]
+    unsafe fn fill_row_fma(
+        &self,
+        row: usize,
+        output: &mut [PanoMeshTexCoord],
+        rolling: Option<RollingPass>,
+    ) {
+        self.project_row(row, output, rolling);
+    }
+
+    // Keep the original fused operations inside both row kernels. Generic x86_64
+    // otherwise calls libm for every multiply-add in each lens projection.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
+    fn project_row(
+        &self,
+        row: usize,
+        output: &mut [PanoMeshTexCoord],
+        rolling: Option<RollingPass>,
+    ) {
+        let start = row * self.width;
+        let rays = &self.rays[start..start + self.width];
+        if let Some(pass) = rolling {
+            for (uv, ray) in output.iter_mut().zip(rays) {
+                let mut slice = pass.slices.index(uv.v);
+                for _ in 0..pass.iterations {
+                    *uv = self.project(ray, &self.camera.rotations[slice as usize]);
+                    let next = pass.slices.index(uv.v);
+                    // A vertex depends only on its own preceding slice. Once that slice
+                    // repeats, every remaining iteration yields the same UV bits.
+                    if next == slice {
+                        break;
+                    }
+                    slice = next;
+                }
+            }
+        } else {
+            for (column, (uv, ray)) in output.iter_mut().zip(rays).enumerate() {
+                let slice = self
                     .camera
                     .rotation_indices
-                    .get(index)
+                    .get(start + column)
                     .copied()
                     .unwrap_or(0);
-                self.camera
+                let rotation = self
+                    .camera
                     .rotations
-                    .get(rotation_index as usize)
-                    .unwrap_or(&IDENTITY_MATRIX4)
-            };
-            let point = apply_slice_rotation(&self.rays[index], rotation);
-            *slot = if self.lens_type == EisCameraLensType::FTheta8 {
-                project_f_theta8(&point, &self.projection)
-            } else {
-                project_unified_central5(&point, &self.projection)
-            };
+                    .get(slice as usize)
+                    .unwrap_or(&IDENTITY_MATRIX4);
+                *uv = self.project(ray, rotation);
+            }
         }
     }
 }
@@ -1196,6 +1249,7 @@ fn fill_camera_coordinates(
     lens_type: EisCameraLensType,
     camera: &EisCpuCameraParameters,
     output: &mut [PanoMeshTexCoord],
+    rolling: Option<RollingPass>,
 ) {
     let fill = CameraFill {
         rays,
@@ -1216,11 +1270,11 @@ fn fill_camera_coordinates(
     let region = &mut output[begin_row * width..end_row * width];
     if rows * width >= 4096 {
         parallel_for_each_row_mut(region, width, rows, |row, slice| {
-            fill.fill_row(row + begin_row, slice);
+            fill.fill_row(row + begin_row, slice, rolling);
         });
     } else {
         for (row, slice) in region.chunks_exact_mut(width).enumerate() {
-            fill.fill_row(row + begin_row, slice);
+            fill.fill_row(row + begin_row, slice, rolling);
         }
     }
 }
@@ -2235,17 +2289,13 @@ fn active_rows(grid_height: usize) -> (usize, usize) {
     )
 }
 
-fn build_cpu_mesh(
+fn validate_mesh_cameras(
     options: &EisCpuMeshOptions,
     master: &EisCpuCameraParameters,
     slave: &EisCpuCameraParameters,
-    full_static_rows: bool,
-) -> Result<EisDualCameraCpuMesh> {
-    let count = checked_grid_count(
-        options.grid_width,
-        options.grid_height,
-        "EIS CPU texture mesh",
-    )?;
+    count: usize,
+    indexed: bool,
+) -> Result<()> {
     if options.sensor_width < 2
         || options.sensor_height < 2
         || options.sensor_width > I32_MAX
@@ -2263,21 +2313,25 @@ fn build_cpu_mesh(
         ));
     }
     // C++ 还要拒绝 5、8 以外的 CamLensType；Rust 枚举只能取这两个值。
-    validate_camera(master, options.camera_lens_type, count, "master")?;
-    validate_camera(slave, options.camera_lens_type, count, "slave")?;
+    for (camera, label) in [(master, "master"), (slave, "slave")] {
+        let indices = if indexed {
+            camera.rotation_indices.as_slice()
+        } else {
+            &[]
+        };
+        validate_camera(camera, options.camera_lens_type, count, indices, label)?;
+    }
+    Ok(())
+}
 
-    let (master_row_begin, slave_row_end) = active_rows(options.grid_height);
-    let mut output = EisDualCameraCpuMesh {
-        width: options.grid_width,
-        height: options.grid_height,
-        master: vec![PanoMeshTexCoord::default(); count],
-        slave: vec![PanoMeshTexCoord::default(); count],
-        master_row_begin,
-        master_row_end: options.grid_height,
-        slave_row_begin: 0,
-        slave_row_end,
-    };
-
+fn fill_cpu_mesh(
+    options: &EisCpuMeshOptions,
+    master: &EisCpuCameraParameters,
+    slave: &EisCpuCameraParameters,
+    output: &mut EisDualCameraCpuMesh,
+    full_static_rows: bool,
+    rolling: Option<RollingPass>,
+) -> Result<()> {
     // 产品先用 scvtf 写入 float，再提升成 double 参与除法。直接从整数转 double 会在
     // sensor 尺寸超过 2^24 时绕过产品的 binary32 舍入。
     let sensor_width_minus_one = f64::from((options.sensor_width - 1) as f32);
@@ -2298,7 +2352,7 @@ fn build_cpu_mesh(
         options,
         &master.extrinsic,
         &slave.extrinsic,
-        count,
+        output.master.len(),
         |rays| {
             fill_camera_coordinates(
                 &rays.master,
@@ -2310,6 +2364,7 @@ fn build_cpu_mesh(
                 options.camera_lens_type,
                 master,
                 &mut output.master,
+                rolling,
             );
             fill_camera_coordinates(
                 &rays.slave,
@@ -2321,9 +2376,37 @@ fn build_cpu_mesh(
                 options.camera_lens_type,
                 slave,
                 &mut output.slave,
+                rolling,
             );
         },
+    )
+}
+
+fn build_cpu_mesh(
+    options: &EisCpuMeshOptions,
+    master: &EisCpuCameraParameters,
+    slave: &EisCpuCameraParameters,
+    full_static_rows: bool,
+) -> Result<EisDualCameraCpuMesh> {
+    let count = checked_grid_count(
+        options.grid_width,
+        options.grid_height,
+        "EIS CPU texture mesh",
     )?;
+    validate_mesh_cameras(options, master, slave, count, true)?;
+    let (master_row_begin, slave_row_end) = active_rows(options.grid_height);
+    let mut output = EisDualCameraCpuMesh {
+        width: options.grid_width,
+        height: options.grid_height,
+        master: vec![PanoMeshTexCoord::default(); count],
+        slave: vec![PanoMeshTexCoord::default(); count],
+        master_row_begin,
+        master_row_end: options.grid_height,
+        slave_row_begin: 0,
+        slave_row_end,
+    };
+
+    fill_cpu_mesh(options, master, slave, &mut output, full_static_rows, None)?;
     Ok(output)
 }
 
@@ -2363,36 +2446,52 @@ pub fn build_eis_pano_rolling_rotation_indices(
             "Pano rolling 索引输入不能为空",
         ));
     }
-    if options.source_height == 0
-        || options.slice_count == 0
-        || options.source_height > I32_MAX
-        || options.slice_count > I32_MAX
-    {
-        return Err(contracts_error(
-            ErrorCode::InvalidArgument,
-            "Pano rolling source height 与 slice count 必须在产品 32 位范围内",
-        ));
+    let slices = RollingSlices::new(options)?;
+    Ok(projected_uv.iter().map(|uv| slices.index(uv.v)).collect())
+}
+
+#[derive(Clone, Copy)]
+struct RollingSlices {
+    scale: f32,
+    offset: f32,
+    last: i32,
+}
+
+impl RollingSlices {
+    fn new(options: &EisPanoRollingIndexOptions) -> Result<Self> {
+        if options.source_height == 0
+            || options.slice_count == 0
+            || options.source_height > I32_MAX
+            || options.slice_count > I32_MAX
+        {
+            return Err(contracts_error(
+                ErrorCode::InvalidArgument,
+                "Pano rolling source height 与 slice count 必须在产品 32 位范围内",
+            ));
+        }
+        Ok(Self {
+            scale: (options.source_height - 1) as f32,
+            offset: options.slice_offset as f32,
+            last: (options.slice_count - 1) as i32,
+        })
     }
 
-    let source_scale = (options.source_height - 1) as f32;
-    let offset = options.slice_offset as f32;
-    let last = (options.slice_count - 1) as i32;
-    Ok(projected_uv
-        .iter()
-        .map(|uv| {
-            let raw = uv.v.mul_add(source_scale, offset);
-            // AArch64 fcvtzs 对 NaN 产生 0，对溢出值饱和；随后的 max/min clamp 因而得到
-            // 以下结果。
-            if raw.is_nan() || raw <= 0.0 {
-                0
-            } else if raw >= last as f32 {
-                last
-            } else {
-                // raw 已被范围检查约束到 int32 正区间；转换即产品 fcvtzs 的向零截断。
-                raw as i32
-            }
-        })
-        .collect())
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
+    fn index(self, v: f32) -> i32 {
+        let raw = v.mul_add(self.scale, self.offset);
+        if raw >= self.last as f32 {
+            self.last
+        } else {
+            // Rust float-to-int casts saturate and map NaN to zero, matching fcvtzs.
+            (raw as i32).max(0)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RollingPass {
+    slices: RollingSlices,
+    iterations: usize,
 }
 
 /// 从一次静态 `computeMeshData` 的结果开始，复现 Pano rolling 的 1 轮或 3 轮整数索引迭代。
@@ -2413,20 +2512,40 @@ pub fn refine_eis_pano_rolling_cpu_mesh(
     iteration_count: usize,
     index_options: &EisPanoRollingIndexOptions,
 ) -> Result<EisDualCameraCpuMesh> {
+    let mut mesh = static_mesh.clone();
+    refine_rolling_in_place(
+        mesh_options,
+        master,
+        slave,
+        &mut mesh,
+        iteration_count,
+        index_options,
+    )?;
+    Ok(mesh)
+}
+
+fn refine_rolling_in_place(
+    mesh_options: &EisCpuMeshOptions,
+    master: &EisCpuCameraParameters,
+    slave: &EisCpuCameraParameters,
+    mesh: &mut EisDualCameraCpuMesh,
+    iteration_count: usize,
+    index_options: &EisPanoRollingIndexOptions,
+) -> Result<()> {
     let count = checked_grid_count(
         mesh_options.grid_width,
         mesh_options.grid_height,
         "Pano rolling CPU mesh",
     )?;
     let (master_begin, slave_end) = active_rows(mesh_options.grid_height);
-    if static_mesh.width != mesh_options.grid_width
-        || static_mesh.height != mesh_options.grid_height
-        || static_mesh.master.len() != count
-        || static_mesh.slave.len() != count
-        || static_mesh.master_row_begin != master_begin
-        || static_mesh.master_row_end != mesh_options.grid_height
-        || static_mesh.slave_row_begin != 0
-        || static_mesh.slave_row_end != slave_end
+    if mesh.width != mesh_options.grid_width
+        || mesh.height != mesh_options.grid_height
+        || mesh.master.len() != count
+        || mesh.slave.len() != count
+        || mesh.master_row_begin != master_begin
+        || mesh.master_row_end != mesh_options.grid_height
+        || mesh.slave_row_begin != 0
+        || mesh.slave_row_end != slave_end
     {
         return Err(contracts_error(
             ErrorCode::InvalidArgument,
@@ -2448,24 +2567,19 @@ pub fn refine_eis_pano_rolling_cpu_mesh(
         ));
     }
 
-    let width = mesh_options.grid_width;
-    let mut current = static_mesh.clone();
-    let mut rolling_master = master.clone();
-    let mut rolling_slave = slave.clone();
-    for _ in 0..iteration_count {
-        rolling_master.rotation_indices =
-            build_eis_pano_rolling_rotation_indices(&current.master, index_options)?;
-        rolling_slave.rotation_indices =
-            build_eis_pano_rolling_rotation_indices(&current.slave, index_options)?;
-        let next = build_eis_dual_camera_cpu_mesh(mesh_options, &rolling_master, &rolling_slave)?;
-
-        // computeMeshData 每轮只覆盖各相机活动行；范围外保留静态/上一轮 UV。
-        let master_range = master_begin * width..mesh_options.grid_height * width;
-        current.master[master_range.clone()].copy_from_slice(&next.master[master_range]);
-        let slave_range = 0..slave_end * width;
-        current.slave[slave_range.clone()].copy_from_slice(&next.slave[slave_range]);
-    }
-    Ok(current)
+    let slices = RollingSlices::new(index_options)?;
+    validate_mesh_cameras(mesh_options, master, slave, count, false)?;
+    fill_cpu_mesh(
+        mesh_options,
+        master,
+        slave,
+        mesh,
+        false,
+        Some(RollingPass {
+            slices,
+            iterations: iteration_count,
+        }),
+    )
 }
 
 /// 解析实际的 rolling level。
@@ -2513,8 +2627,33 @@ pub fn update_eis_pano_rolling_cpu_mesh(
     video_mode: i32,
     index_options: &EisPanoRollingIndexOptions,
 ) -> Result<EisDualCameraCpuMesh> {
-    let effective_level = resolve_eis_pano_rolling_level(requested_level, video_mode);
+    frame_rolling_mesh(
+        state,
+        mesh_options,
+        master,
+        slave,
+        resolve_eis_pano_rolling_level(requested_level, video_mode),
+        index_options,
+        None,
+    )
+}
 
+/// A clip's calibration and grid are immutable. Only the two effective temperatures
+/// can change the static starting mesh; each frame still applies its own rotations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClipRollingSeed {
+    previous: Option<([u32; 2], EisDualCameraCpuMesh)>,
+}
+
+pub(crate) fn frame_rolling_mesh(
+    state: &mut EisPanoRollingCpuMeshState,
+    mesh_options: &EisCpuMeshOptions,
+    master: &EisCpuCameraParameters,
+    slave: &EisCpuCameraParameters,
+    effective_level: EisPanoRollingLevel,
+    index_options: &EisPanoRollingIndexOptions,
+    seed: Option<&mut ClipRollingSeed>,
+) -> Result<EisDualCameraCpuMesh> {
     if effective_level == EisPanoRollingLevel::StaticCache
         && state.master_static_cached
         && state.slave_static_cached
@@ -2524,15 +2663,30 @@ pub fn update_eis_pano_rolling_cpu_mesh(
         return Ok(state.level2_static_mesh.clone());
     }
 
-    let static_master = static_camera_parameters(master);
-    let static_slave = static_camera_parameters(slave);
-    // rolling 从完整的静态 mesh 开始；level 2 只有活动行。
-    let static_mesh = build_cpu_mesh(
-        mesh_options,
-        &static_master,
-        &static_slave,
-        effective_level != EisPanoRollingLevel::StaticCache,
-    )?;
+    let full_rows = effective_level != EisPanoRollingLevel::StaticCache;
+    let build = || {
+        build_cpu_mesh(
+            mesh_options,
+            &static_camera_parameters(master),
+            &static_camera_parameters(slave),
+            full_rows,
+        )
+    };
+    let mut static_mesh = if let Some(seed) = seed.filter(|_| full_rows) {
+        let temperatures =
+            [master, slave].map(|camera| camera.effective_sensor_temperature.to_bits());
+        if let Some((key, mesh)) = &seed.previous
+            && *key == temperatures
+        {
+            mesh.clone()
+        } else {
+            let mesh = build()?;
+            seed.previous = Some((temperatures, mesh.clone()));
+            mesh
+        }
+    } else {
+        build()?
+    };
 
     if effective_level == EisPanoRollingLevel::StaticCache {
         // 主、从相机在产品中分别占用 +0x680/+0x678。正式 Pano caller 对同一帧依次请求两颗
@@ -2563,12 +2717,162 @@ pub fn update_eis_pano_rolling_cpu_mesh(
     } else {
         3
     };
-    refine_eis_pano_rolling_cpu_mesh(
+    refine_rolling_in_place(
         mesh_options,
         master,
         slave,
-        &static_mesh,
+        &mut static_mesh,
         iteration_count,
         index_options,
-    )
+    )?;
+    Ok(static_mesh)
+}
+
+#[cfg(test)]
+mod rolling_tests {
+    use super::*;
+
+    #[test]
+    fn clip_seed_tracks_both_temperatures_and_uses_current_rotation() -> Result<()> {
+        let options = EisCpuMeshOptions {
+            grid_width: 9,
+            grid_height: 7,
+            sensor_width: 64,
+            sensor_height: 64,
+            camera_lens_type: EisCameraLensType::UnifiedCentral5,
+            pano_lens_type: 0,
+        };
+        let slices = EisPanoRollingIndexOptions {
+            source_height: 64,
+            slice_offset: 0,
+            slice_count: 1,
+        };
+        let mut master = EisCpuCameraParameters {
+            intrinsic: EisCameraIntrinsic {
+                fx: 10.0,
+                fy: 12.0,
+                cx: 32.0,
+                cy: 32.0,
+                xi: 1.5,
+                tangential: vec![0.0; 2],
+                temperature_compensation_k: 0.01,
+                ..Default::default()
+            },
+            rotations: vec![IDENTITY_MATRIX4],
+            ..Default::default()
+        };
+        let mut slave = master.clone();
+        let mut state = EisPanoRollingCpuMeshState::default();
+        let mut seed = ClipRollingSeed::default();
+        for (i, (m, s)) in [(12.0, 8.0), (12.0, 8.0), (14.0, 8.0), (14.0, 6.0)]
+            .into_iter()
+            .enumerate()
+        {
+            master.effective_sensor_temperature = m;
+            slave.effective_sensor_temperature = s;
+            master.rotations[0].values[6] = 0.125 * i as f32;
+            let expected = update_eis_pano_rolling_cpu_mesh(
+                &mut state, &options, &master, &slave, 3, 0, &slices,
+            )?;
+            let actual = frame_rolling_mesh(
+                &mut state,
+                &options,
+                &master,
+                &slave,
+                EisPanoRollingLevel::ThreeIterations,
+                &slices,
+                Some(&mut seed),
+            )?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn per_vertex_refinement_matches_full_mesh_iterations() -> Result<()> {
+        let slices = EisPanoRollingIndexOptions {
+            source_height: 65,
+            slice_offset: -4,
+            slice_count: 64,
+        };
+        let camera = |sign: f32| {
+            let rotations = (0..slices.slice_count)
+                .map(|i| {
+                    let (sin, cos) = (sign * (i as f32 - 31.0) * 0.024).sin_cos();
+                    let mut matrix = IDENTITY_MATRIX4;
+                    matrix.values[5] = cos;
+                    matrix.values[6] = -sin;
+                    matrix.values[9] = sin;
+                    matrix.values[10] = cos;
+                    matrix
+                })
+                .collect();
+            EisCpuCameraParameters {
+                intrinsic: EisCameraIntrinsic {
+                    fx: 22.0,
+                    fy: 29.0,
+                    cx: 31.5,
+                    cy: 32.0,
+                    xi: 1.1,
+                    radial: vec![0.001; 5],
+                    tangential: vec![0.002, -0.001],
+                    ..EisCameraIntrinsic::default()
+                },
+                rotations,
+                ..EisCpuCameraParameters::default()
+            }
+        };
+        let master = camera(1.0);
+        let slave = camera(-1.0);
+        for lens in [
+            EisCameraLensType::FTheta8,
+            EisCameraLensType::UnifiedCentral5,
+        ] {
+            let options = EisCpuMeshOptions {
+                grid_width: 32,
+                grid_height: 16,
+                sensor_width: 64,
+                sensor_height: 65,
+                camera_lens_type: lens,
+                pano_lens_type: 0,
+            };
+            let initial = build_cpu_mesh(
+                &options,
+                &static_camera_parameters(&master),
+                &static_camera_parameters(&slave),
+                true,
+            )?;
+            let mut reference = initial.clone();
+            for iteration in 1..=3 {
+                let mut left = master.clone();
+                left.rotation_indices =
+                    build_eis_pano_rolling_rotation_indices(&reference.master, &slices)?;
+                let mut right = slave.clone();
+                right.rotation_indices =
+                    build_eis_pano_rolling_rotation_indices(&reference.slave, &slices)?;
+                let next = build_eis_dual_camera_cpu_mesh(&options, &left, &right)?;
+                let start = next.master_row_begin * next.width;
+                let end = next.slave_row_end * next.width;
+                reference.master[start..].copy_from_slice(&next.master[start..]);
+                reference.slave[..end].copy_from_slice(&next.slave[..end]);
+                if iteration != 2 {
+                    let actual = refine_eis_pano_rolling_cpu_mesh(
+                        &options, &master, &slave, &initial, iteration, &slices,
+                    )?;
+                    for (a, b) in actual
+                        .master
+                        .iter()
+                        .chain(&actual.slave)
+                        .zip(reference.master.iter().chain(&reference.slave))
+                    {
+                        assert_eq!(
+                            [a.u.to_bits(), a.v.to_bits()],
+                            [b.u.to_bits(), b.v.to_bits()]
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

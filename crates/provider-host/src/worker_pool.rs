@@ -155,8 +155,22 @@ impl Job {
         // 这行之后不得再解引用 `body`。
     }
 
-    fn wait(&self) {
+    fn wait(self: &Arc<Self>, shared: &Shared) {
         let mut state = self.lock();
+        if state.remaining != 0 {
+            // The caller has drained the cursor (or cancelled the job). Workers that
+            // never claimed their ticket cannot have borrowed the callback. Remove
+            // their tickets before waiting for the participants that actually ran.
+            // Workers release the queue lock before entering a job.
+            shared.lock().queue.retain(|entry| {
+                if Arc::ptr_eq(&entry.job, self) {
+                    state.remaining -= entry.tickets;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         while state.remaining != 0 {
             state = self
                 .done
@@ -341,7 +355,7 @@ impl HostWorkerPool {
         self.shared.available.notify_all();
         // 调用方自己也去抢块，而不是空等。
         job.execute();
-        job.wait();
+        job.wait(&self.shared);
     }
 
     /// 进程共享的那一个。不要为每个 stage 各建一个池：常驻线程数会随 stage 数增长，
@@ -372,5 +386,39 @@ impl Drop for HostWorkerPool {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn a_completed_job_does_not_wait_for_an_unscheduled_worker() {
+        let mut pool = HostWorkerPool::new(1);
+        let shared = Arc::clone(&pool.shared);
+        let (resume, paused) = mpsc::channel();
+        pool.workers.push(std::thread::spawn(move || {
+            if paused.recv().is_ok() {
+                shared.worker_loop();
+            }
+        }));
+        pool.concurrency = 2;
+        let rows = AtomicUsize::new(0);
+        let (done, receipt) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                pool.run(128, &|begin, end| {
+                    rows.fetch_add(end - begin, Ordering::Relaxed);
+                });
+                let _ = done.send(());
+            });
+            let finished = receipt.recv_timeout(Duration::from_secs(2)).is_ok();
+            // Allow the worker to exit even if a regression leaves its ticket queued.
+            let _ = resume.send(());
+            assert!(finished);
+        });
+        assert_eq!(rows.load(Ordering::Relaxed), 128);
     }
 }

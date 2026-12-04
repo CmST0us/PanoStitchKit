@@ -2,13 +2,16 @@
 
 //! 将 GLES 全景纹理量化至 NVENC 可注册的 CUDA P010 分配。
 use pano_contracts::{
-    BufferSurface, ChannelOrder, Completion, CompletionSource, ComputeProviding, ComputeRequest,
-    ImageSurface, ResourceLease, SampleType, WritableLease, ycbcr_parameters,
+    BufferSurface, ChannelOrder, Completion, ComputeProviding, ComputeRequest, ImageSurface,
+    ResourceLease, SampleType, WritableLease, ycbcr_parameters,
 };
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_provider_gles::GlesResourcePool;
 use pano_provider_gles::context::TextureWorkerContext;
-use pano_provider_nvidia::{CudaModule, CudaResourcePool, texture_writer::GlTextureSurfaces};
+use pano_provider_nvidia::{
+    CudaFunction, CudaModule, CudaResourcePool,
+    texture_writer::{CudaSubmission, GlTextureSurfaces},
+};
 use pano_recipe_studio::{
     gles_compute::SharedGlesContext, host_compute::P010EncodeKernelParameters,
 };
@@ -29,22 +32,55 @@ pub(crate) struct P010Output {
 struct Conversion {
     image: ImageSurface,
     _output: ResourceLease,
-    done: Arc<CompletionSource>,
+    done: Arc<CudaSubmission>,
     texture: u32,
     pointer: u64,
     pitch: u32,
     color: pano_contracts::ColorSpec,
 }
+impl Conversion {
+    fn convert(
+        &self,
+        gl: &TextureWorkerContext,
+        mapped: &mut GlTextureSurfaces,
+        convert: &CudaFunction,
+    ) -> Result<Completion> {
+        gl.wait_before_cuda_map(self.image.ready())?;
+        let d = self.image.descriptor();
+        let (mut width, mut height) = (d.width, d.height);
+        let (mut dst, mut pitch) = (self.pointer, self.pitch);
+        let mut matrix = ycbcr_parameters(self.color, 10);
+        // SAFETY: the writer retains both leases until the GPU has finished using the surface.
+        unsafe {
+            mapped
+                .submit_mapped(
+                    [self.texture],
+                    vec![self.image.lease().clone(), self._output.clone()],
+                    |[mut surface], stream| {
+                        let mut args = [
+                            (&raw mut surface).cast(),
+                            (&raw mut dst).cast(),
+                            (&raw mut pitch).cast(),
+                            (&raw mut width).cast(),
+                            (&raw mut height).cast(),
+                            (&raw mut matrix).cast(),
+                        ];
+                        convert.launch_on(
+                            stream,
+                            [width.div_ceil(32), height.div_ceil(16), 1],
+                            [16, 8, 1],
+                            0,
+                            &mut args,
+                        )
+                    },
+                )
+                .map(|access| access.completion())
+        }
+    }
+}
 impl Drop for Conversion {
     fn drop(&mut self) {
-        use pano_contracts::{CompletionSignal, CompletionState};
-        if self.done.state() == CompletionState::Pending {
-            self.done.signal_failed(Error::new(
-                domain::PLATFORM,
-                ErrorCode::DeviceLost,
-                "P010 worker stopped before completion",
-            ));
-        }
+        self.done.cancel_unsubmitted();
     }
 }
 impl Drop for P010Output {
@@ -91,38 +127,17 @@ impl P010Output {
             .name("pano-p010-output".into())
             .spawn(move || {
                 let _module = module;
-                for job in work {
-                    let result = job.image.ready().wait().and_then(|()| {
-                        worker_gl.with_current(|| {
-                            let d = job.image.descriptor();
-                            let (mut width, mut height) = (d.width, d.height);
-                            let (mut dst, mut pitch) = (job.pointer, job.pitch);
-                            let mut matrix = ycbcr_parameters(job.color, 10);
-                            // SAFETY: both leases and the registered storage remain live through the stream drain.
-                            unsafe {
-                                mapped.with_mapped([job.texture], |[mut surface], stream| {
-                                    let mut args = [
-                                        (&raw mut surface).cast(),
-                                        (&raw mut dst).cast(),
-                                        (&raw mut pitch).cast(),
-                                        (&raw mut width).cast(),
-                                        (&raw mut height).cast(),
-                                        (&raw mut matrix).cast(),
-                                    ];
-                                    convert.launch_on(
-                                        stream,
-                                        [width.div_ceil(32), height.div_ceil(16), 1],
-                                        [16, 8, 1],
-                                        0,
-                                        &mut args,
-                                    )
-                                })
-                            }
-                        })
-                    });
-                    match result {
-                        Ok(()) => job.done.signal_ready(),
-                        Err(error) => job.done.signal_failed(error),
+                // This thread owns the context for its entire lifetime. Bind before its first job.
+                let bound = worker_gl.with_current(|gl| {
+                    for job in &work {
+                        let result = job.convert(gl, &mut mapped, &convert);
+                        let _ = job.done.resolve(result);
+                    }
+                    Ok(())
+                });
+                if let Err(error) = bound {
+                    for job in work {
+                        let _ = job.done.resolve(Err(error.clone()));
                     }
                 }
             })
@@ -196,7 +211,7 @@ impl ComputeProviding for P010Output {
         }
         let texture = self.textures.texture_for(image.lease().descriptor())?;
         let pitch = u32::try_from(y.row_stride / 4).map_err(|_| invalid())?;
-        let done = Arc::new(CompletionSource::new());
+        let done = Arc::new(CudaSubmission::default());
         let result = std::mem::take(out).publish(Completion::new(done.clone()))?;
         let job = Conversion {
             image: image.clone(),
@@ -213,7 +228,7 @@ impl ComputeProviding for P010Output {
                 ErrorCode::DeviceLost,
                 "P010 conversion worker stopped",
             );
-            done.signal_failed(error.clone());
+            let _ = done.resolve(Err(error.clone()));
             return Err(error);
         }
         Ok(vec![result])

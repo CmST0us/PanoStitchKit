@@ -54,6 +54,8 @@ pub mod exposure_rounding;
 pub mod flow_stitch;
 #[cfg(feature = "gles")]
 mod gles_ai_compose;
+#[cfg(all(feature="gles",feature="cuda",target_os="linux"))]
+mod gles_exposure;
 #[cfg(feature = "gles")]
 pub mod gles_compensation_statistics;
 #[cfg(feature = "gles")]

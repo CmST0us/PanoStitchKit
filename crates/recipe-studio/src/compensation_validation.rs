@@ -10,6 +10,8 @@
 
 /// 每个光度值都在 `[0, maximum]` 内。
 #[must_use]
+#[cfg(target_arch = "nvptx64")]
+use crate::device_prelude::*;
 pub fn valid_light_values(values: &[f32], maximum: f32) -> bool {
     let invalid = values.iter().fold(0usize, |invalid, value| {
         invalid + usize::from(!(0.0..=maximum).contains(value))

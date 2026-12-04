@@ -5,7 +5,7 @@
 //! 它是所有 GLES kernel 包共用的那一份状态。拆出来的理由与 Metal provider 相同：**每个
 //! kernel 包都需要它，但没有一个 kernel 包应该拥有它**。
 //!
-//! display 的获取顺序是 surfaceless（Mesa）→ device（无 X 的 NVIDIA）→ 默认 → GBM
+//! display 的获取顺序是 CUDA 对应的 EGL 设备 → surfaceless（Mesa）→ 默认 → GBM
 //! （仅 Linux，专有 Mali），让同一份实现覆盖容器、无头服务器、桌面会话与板子。compute
 //! shader 需要 ES 3.1，不接受降级到 3.0——降级会让 kernel 在链接期才失败，而且错误信息
 //! 毫无线索。
@@ -20,6 +20,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pano_contracts::Completion;
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_sys_gles as sys;
 
@@ -90,6 +91,7 @@ pub struct TextureWorkerContext {
     api: Arc<GlApi>,
     display: EglHandle,
     context: EglHandle,
+    queue: Option<Arc<crate::fence::EglCommandQueue>>,
     _parent: Arc<Mutex<GlesContext>>,
 }
 
@@ -120,6 +122,10 @@ impl TextureWorkerContext {
             ));
         }
         Ok(Self {
+            queue: gl
+                .command_queue
+                .as_ref()
+                .and_then(|_| crate::fence::EglCommandQueue::new(&api, gl.display)),
             api,
             display: gl.display,
             context: EglHandle::from_ptr(child),
@@ -127,24 +133,56 @@ impl TextureWorkerContext {
         })
     }
 
-    /// Run on a worker thread with no other current EGL context, detaching on return.
+    /// Publish a flushed fence on this current worker context after CUDA unmaps the eyes.
+    /// If EGL cannot publish a fence, the consumer waits for the exact CUDA marker.
+    pub fn completion_after_unmap(&self, cuda: Completion) -> Completion {
+        self.queue
+            .as_ref()
+            .and_then(|queue| queue.publish().ok())
+            .unwrap_or(cuda)
+    }
+
+    /// Order the producer's flushed fence before CUDA maps this texture on the current worker.
+    ///
     /// # Errors
-    /// Propagates binding and operation errors.
-    pub fn with_current<T>(&mut self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-        make_current_with(&self.api, self.display, self.context)?;
-        struct Detach<'a>(&'a TextureWorkerContext);
-        impl Drop for Detach<'_> {
-            fn drop(&mut self) {
-                self.0.api.egl_make_current(
-                    self.0.display.ptr(),
-                    EGL_NO_HANDLE,
-                    EGL_NO_HANDLE,
-                    EGL_NO_HANDLE,
-                );
+    /// Propagates producer failures and driver errors inserting a cross-context wait.
+    pub fn wait_before_cuda_map(&self, ready: &Completion) -> Status {
+        if let (Some(queue), Some(fence)) =
+            (&self.queue, ready.native_signal::<crate::fence::EglFence>())
+        {
+            if queue.can_wait(fence) {
+                return queue.wait_on(fence);
             }
         }
-        let _guard = Detach(self);
-        operation()
+        ready.wait()
+    }
+
+    /// 在共享纹理上下文执行，随后恢复本线程原有的 EGL 绑定。
+    ///
+    /// # Errors
+    /// 查询或绑定上下文失败时返回错误。
+    pub fn with_current<T>(&mut self, operation: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        struct Restore<'a>(&'a TextureWorkerContext, crate::gl_api::CurrentBinding);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let binding = self.1;
+                let display = if binding.display.is_null() {
+                    self.0.display.ptr()
+                } else {
+                    binding.display
+                };
+                self.0
+                    .api
+                    .egl_make_current(display, binding.draw, binding.read, binding.context);
+            }
+        }
+        if !self.api.loaded() {
+            return Err(not_initialized());
+        }
+        let previous = self.api.current_binding().ok_or_else(not_initialized)?;
+        make_current_with(&self.api, self.display, self.context)?;
+        let _restore = Restore(self, previous);
+        operation(self)
     }
 }
 
@@ -236,6 +274,15 @@ fn not_initialized() -> Error {
 }
 
 fn make_current_with(api: &GlApi, display: EglHandle, context: EglHandle) -> Status {
+    // Query the thread's actual binding. Other libraries may have changed it.
+    if api.current_binding().is_some_and(|binding| {
+        binding.context == context.ptr()
+            && binding.display == display.ptr()
+            && binding.draw.is_null()
+            && binding.read.is_null()
+    }) {
+        return Ok(());
+    }
     if !api.egl_make_current(display.ptr(), EGL_NO_HANDLE, EGL_NO_HANDLE, context.ptr()) {
         return Err(Error::new(
             domain::PLATFORM,
@@ -267,6 +314,7 @@ struct Program {
 /// 错误线程上调用 GL 是段错误，不是错误码。
 pub struct GlesContext {
     handle: GlesContextHandle,
+    command_queue: Option<Arc<crate::fence::EglCommandQueue>>,
     api: Option<Arc<GlApi>>,
     phase: ContextState,
     config: EglHandle,
@@ -318,8 +366,42 @@ fn try_display(api: &GlApi, candidate: EglDisplay, display: &mut EglHandle) -> b
 
 fn platform_display(get: GetPlatformDisplay, platform: EglInt, native: *mut c_void) -> EglDisplay {
     // SAFETY: 入口来自 `eglGetPlatformDisplayEXT`；属性表为空是允许的，native 是平台
-    // 约定的句柄（surfaceless / device 为空，GBM 为设备指针）。
+    // 约定的句柄（surfaceless 为空，device 和 GBM 传各自的设备指针）。
     unsafe { get(platform as EglEnum, native, core::ptr::null()) }
+}
+
+/// 找到与视频编解码器使用同一 CUDA 序号的 EGL 设备。
+fn cuda_egl_device(api: &GlApi, ordinal: sys::EGLAttrib) -> Option<sys::EGLDeviceEXT> {
+    use crate::gl_api::ProcAddress;
+    // SAFETY: EGL_EXT_device_base 声明了该入口的原型。
+    let enumerate = unsafe {
+        core::mem::transmute::<ProcAddress, sys::PFNEGLQUERYDEVICESEXTPROC>(
+            api.proc_address(c"eglQueryDevicesEXT"),
+        )
+    }?;
+    // SAFETY: 查询的入口名与 PFNEGLQUERYDEVICEATTRIBEXTPROC 一致。
+    let attribute = unsafe {
+        core::mem::transmute::<ProcAddress, sys::PFNEGLQUERYDEVICEATTRIBEXTPROC>(
+            api.proc_address(c"eglQueryDeviceAttribEXT"),
+        )
+    }?;
+    let mut count = 0;
+    // SAFETY: 空数组只查询设备数。
+    if unsafe { enumerate(0, core::ptr::null_mut(), &raw mut count) } == 0 || count <= 0 {
+        return None;
+    }
+    let mut devices = vec![core::ptr::null_mut(); usize::try_from(count).ok()?];
+    // SAFETY: 数组可容纳 count 个句柄，EGL 写回实际数量。
+    if unsafe { enumerate(count, devices.as_mut_ptr(), &raw mut count) } == 0 {
+        return None;
+    }
+    devices.truncate(usize::try_from(count).ok()?);
+    devices.into_iter().find(|&device| {
+        let mut cuda_device = -1;
+        // SAFETY: 设备句柄由 EGL 枚举得到，输出属性占一个 EGLAttrib。
+        let ok = unsafe { attribute(device, sys::EGL_CUDA_DEVICE_NV, &raw mut cuda_device) };
+        ok != 0 && cuda_device == ordinal
+    })
 }
 
 impl GlesContext {
@@ -328,6 +410,7 @@ impl GlesContext {
     pub fn new() -> Self {
         Self {
             handle: GlesContextHandle::default(),
+            command_queue: None,
             api: None,
             phase: ContextState::Idle,
             config: EglHandle::default(),
@@ -391,6 +474,7 @@ impl GlesContext {
     fn release(&mut self) {
         // 先让共享句柄失效：持有者此后不会再拿着即将销毁的上下文去 make-current。
         self.handle.set(None);
+        self.command_queue = None;
         if let Some(api) = &self.api {
             if api.loaded() && !self.display.is_null() {
                 // GL 对象必须在上下文还 current 的时候删；顺序反了就是泄漏。
@@ -465,7 +549,7 @@ impl GlesContext {
         };
         self.api = Some(Arc::clone(&api));
 
-        // 依次尝试 surfaceless（Mesa）、EGL device（无 X 的 NVIDIA）与默认显示。
+        // 有 NVIDIA 硬件的机器上，Mesa 也可能成功初始化 llvmpipe。
         let address = api.proc_address(c"eglGetPlatformDisplayEXT");
         // SAFETY: 这个名字的入口原型就是 `PFNEGLGETPLATFORMDISPLAYEXTPROC`；两边都是
         // 同样大小的可空函数指针。
@@ -475,15 +559,19 @@ impl GlesContext {
             )
         };
         let mut display = EglHandle::default();
+        let mut cuda_display = false;
         if let Some(get) = get_platform_display {
-            if !try_display(
-                &api,
-                platform_display(get, EGL_PLATFORM_SURFACELESS_MESA, EGL_NO_HANDLE),
-                &mut display,
-            ) {
+            if let Some(device) = cuda_egl_device(&api, 0) {
+                cuda_display = try_display(
+                    &api,
+                    platform_display(get, EGL_PLATFORM_DEVICE_EXT, device),
+                    &mut display,
+                );
+            }
+            if display.is_null() {
                 try_display(
                     &api,
-                    platform_display(get, EGL_PLATFORM_DEVICE_EXT, EGL_NO_HANDLE),
+                    platform_display(get, EGL_PLATFORM_SURFACELESS_MESA, EGL_NO_HANDLE),
                     &mut display,
                 );
             }
@@ -579,6 +667,9 @@ impl GlesContext {
         if let Err(error) = self.make_current() {
             return self.fail(error);
         }
+        if cuda_display {
+            self.command_queue = crate::fence::EglCommandQueue::new(&api, display);
+        }
 
         let renderer = api.get_string(GL_RENDERER).unwrap_or_default();
         let vendor = api.get_string(GL_VENDOR).unwrap_or_default();
@@ -616,6 +707,72 @@ impl GlesContext {
             return Err(not_initialized());
         };
         make_current_with(api, self.display, self.context)
+    }
+
+    /// Publish the command stream's current position. Call with this context current.
+    ///
+    /// # Errors
+    /// Reports a missing context or a driver failure creating its fence.
+    pub fn publish_completion(&self) -> Result<Completion> {
+        if let Some(queue) = &self.command_queue {
+            return queue.publish();
+        }
+        crate::fence::publish_fence(
+            self.api.as_ref().ok_or_else(not_initialized)?,
+            self.display(),
+        )
+    }
+
+    /// Acquire the graphics context for a submission. Its own preceding commands are
+    /// ordered by GL. Other producers may need this mutex to finish, so wait outside it.
+    ///
+    /// # Errors
+    /// Propagates producer failures, a poisoned mutex, or a context reset while waiting.
+    pub fn lock_after<'a, 'i>(
+        context: &'a Mutex<Self>,
+        inputs: impl IntoIterator<Item = &'i Completion>,
+    ) -> Result<MutexGuard<'a, Self>> {
+        let lock = || {
+            context.lock().map_err(|_| {
+                Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::InternalError,
+                    "GLES context mutex poisoned",
+                )
+            })
+        };
+        let mut guard = lock()?;
+        let mut waited_fence = None;
+        for input in inputs {
+            if input.ordered_before(guard.command_queue.as_ref().map(|q| &q.id)) {
+                continue;
+            }
+            if let (Some(queue), Some(fence)) = (
+                &guard.command_queue,
+                input.native_signal::<crate::fence::EglFence>(),
+            ) {
+                if queue.can_wait(fence) {
+                    if !waited_fence.is_some_and(|previous| core::ptr::eq(previous, fence)) {
+                        guard.make_current()?;
+                        queue.wait_on(fence)?;
+                        waited_fence = Some(fence);
+                    }
+                    continue;
+                }
+            }
+            let generation = guard.loaded_api()?;
+            drop(guard);
+            input.wait()?;
+            guard = lock()?;
+            if !Arc::ptr_eq(&generation, &guard.loaded_api()?) {
+                return Err(Error::new(
+                    domain::PLATFORM,
+                    ErrorCode::DeviceLost,
+                    "GLES context reset during input wait",
+                ));
+            }
+        }
+        Ok(guard)
     }
 
     /// 已缓存的 program。没编译过时返回 [`ErrorCode::InvalidArgument`]——问一个不存在
@@ -864,4 +1021,69 @@ fn fingerprint_of(sources: &[&str]) -> u64 {
         hash = (hash ^ 0xFF).wrapping_mul(1_099_511_628_211);
     }
     hash
+}
+
+#[cfg(test)]
+mod command_queue_tests {
+    use super::*;
+    use pano_contracts::{CompletionSource, CompletionState};
+
+    #[test]
+    #[ignore = "requires two contexts on the CUDA device EGL display"]
+    fn worker_fence_orders_the_parent_and_the_return_mapping() -> Result<()> {
+        let mut root = GlesContext::new();
+        root.initialize()?;
+        let shared = Arc::new(Mutex::new(root));
+        let mut worker = TextureWorkerContext::new(&shared)?;
+        let input =
+            worker.with_current(|gl| Ok(gl.completion_after_unmap(Completion::immediate())))?;
+        let fence = input
+            .native_signal::<crate::fence::EglFence>()
+            .ok_or_else(not_initialized)?;
+        let parent = shared.lock().unwrap();
+        let queue = parent.command_queue.as_ref().ok_or_else(not_initialized)?;
+        assert!(queue.can_wait(fence));
+        assert!(!input.ordered_before(Some(&queue.id)));
+        drop(parent);
+        let parent = GlesContext::lock_after(&shared, [&input, &input])?;
+        let output = parent.publish_completion()?;
+        drop(parent);
+        worker.with_current(|gl| gl.wait_before_cuda_map(&output))?;
+        output.wait()
+    }
+
+    #[test]
+    #[ignore = "requires the CUDA device EGL display"]
+    fn egl_fence_is_ordered_only_on_its_producer_and_survives_reset() -> Result<()> {
+        let mut context = GlesContext::new();
+        context.initialize()?;
+        let first = context
+            .command_queue
+            .as_ref()
+            .ok_or_else(not_initialized)?
+            .id
+            .clone();
+        let fence = context.publish_completion()?;
+        assert!(fence.ordered_before(Some(&first)));
+        assert!(!fence.ordered_before(None));
+        let host = Arc::new(CompletionSource::new());
+        let unrelated = Completion::new(host.clone());
+        assert!(!unrelated.ordered_before(Some(&first)));
+        host.signal_cancelled();
+        let context = Mutex::new(context);
+        assert!(GlesContext::lock_after(&context, [&unrelated]).is_err());
+        let mut context = GlesContext::lock_after(&context, [&fence])?;
+        context.reset();
+        context.initialize()?;
+        let second = &context
+            .command_queue
+            .as_ref()
+            .ok_or_else(not_initialized)?
+            .id;
+        assert!(!fence.ordered_before(Some(second)));
+        std::thread::scope(|scope| scope.spawn(|| fence.wait()).join())
+            .map_err(|_| not_initialized())??;
+        assert_eq!(fence.state(), CompletionState::Ready);
+        Ok(())
+    }
 }

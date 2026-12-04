@@ -3,11 +3,12 @@
 #extension GL_EXT_gpu_shader5 : require
 precision highp float;
 precision highp int;
-layout(local_size_x=64) in;
-uniform highp sampler2D upper_image, lower_image, motion0, motion1, flow0, flow1;
-uniform ivec2 grid, model_size;
-uniform int temporal;
+layout(local_size_x=32, local_size_y=4) in;
+shared ivec2 bounds[128];
+uniform highp sampler2D upper_image, lower_image;
+uniform ivec2 grid;
 uniform vec2 mask_scale;
+layout(std430,binding=1) readonly buffer ThresholdTable { uint limits[]; };
 layout(std430,binding=0) writeonly buffer Inspection { uint words[]; };
 
 int alphaByte(highp sampler2D image,ivec2 p) {
@@ -27,31 +28,31 @@ uint maskValue(highp sampler2D image,ivec2 p,ivec2 size) {
     return uint((leftValue*wx+rightValue*(128-wx)+64)>>7);
 }
 void main() {
-    int i=int(gl_GlobalInvocationID.x);
     ivec2 size=textureSize(upper_image,0);
-    if (i<size.x) {
-        int top=0,bottom=size.y-1;
-        for (int y=size.y-1;y>=0;--y) {
-            if (texelFetch(lower_image,ivec2(i,y),0).a<.5) { top=y+1; break; }
+    int column=int(gl_GlobalInvocationID.x);
+    int lane=int(gl_LocalInvocationID.y);
+    int slot=int(gl_LocalInvocationIndex);
+    int top=0,bottom=size.y-1;
+    if (column<size.x) {
+        for (int y=size.y-1-lane;y>=0;y-=4) {
+            if (texelFetch(lower_image,ivec2(column,y),0).a<.5) { top=y+1; break; }
         }
-        for (int y=0;y<size.y;++y) {
-            if (texelFetch(upper_image,ivec2(i,y),0).a<.5) { bottom=max(0,y-1); break; }
+        for (int y=lane;y<size.y;y+=4) {
+            if (texelFetch(upper_image,ivec2(column,y),0).a<.5) { bottom=max(0,y-1); break; }
         }
-        words[i]=uint(bottom)|(uint(top)<<16);
     }
-    int n=grid.x*grid.y;
-    if (i<n) {
+    bounds[slot]=ivec2(bottom,top);
+    barrier();
+    if (lane==0 && column<size.x) {
+        for (int v=1;v<4;++v) {
+            bottom=min(bottom,bounds[slot+v*32].x);
+            top=max(top,bounds[slot+v*32].y);
+        }
+        words[column]=limits[bottom*(size.y+1)+top];
+    }
+    int i=int(gl_WorkGroupID.x)*128+slot;
+    if (i<grid.x*grid.y) {
         ivec2 p=ivec2(i%grid.x,i/grid.x);
         words[size.x+i]=maskValue(upper_image,p,size)|(maskValue(lower_image,p,size)<<8);
-        if (temporal!=0) {
-            words[size.x+n+i]=packUnorm4x8(texelFetch(motion0,p,0));
-            words[size.x+2*n+i]=packUnorm4x8(texelFetch(motion1,p,0));
-        }
-    }
-    if (i<model_size.x*model_size.y) {
-        ivec2 p=ivec2(i%model_size.x,i/model_size.x);
-        uvec4 v=floatBitsToUint(vec4(texelFetch(flow0,p,0).rg,texelFetch(flow1,p,0).rg));
-        int base=size.x+(temporal!=0 ? 3 : 1)*n+4*i;
-        for (int k=0;k<4;++k) words[base+k]=v[k];
     }
 }

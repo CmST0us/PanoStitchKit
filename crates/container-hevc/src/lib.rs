@@ -11,7 +11,7 @@ pub mod bitstream;
 pub mod configuration;
 
 pub use bitstream::{
-    NAL_PPS, NAL_SPS, NAL_VPS, Sample, SpsConfigurationFields,
+    NAL_PPS, NAL_SPS, NAL_VPS, Sample, SpsConfigurationFields, annex_b_nal_units,
     build_configuration_from_parameter_sets, build_length_prefixed_access_unit, is_irap_nal_type,
     nal_unit_type, parse_sps_configuration_fields, split_annex_b_nal_units,
 };

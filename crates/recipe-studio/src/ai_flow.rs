@@ -1338,31 +1338,66 @@ fn filter_ai_flow_box5x5_from_views(source: &FlowView<'_>) -> Result<Flow> {
         row_stride,
         values: vec![0.0; row_stride * source.height],
     };
-    // MPS 把 0.04f 的二维核按这两个 f32 因子分解。纵向系数比 0.2f 低一个 ULP。
+    let mut horizontal = vec![0.0; row_stride * source.height];
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("fma") {
+        // SAFETY: FMA and the OS support for the required vector registers were detected.
+        unsafe { box5_fma(source, &mut horizontal, &mut output.values) };
+        return Ok(output);
+    }
+    box5_rows(source, &mut horizontal, &mut output.values);
+    Ok(output)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn box5_fma(source: &FlowView<'_>, horizontal: &mut [f32], output: &mut [f32]) {
+    box5_rows(source, horizontal, output);
+}
+
+// Inline the same arithmetic into the portable and hardware-FMA entry points.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+fn box5_rows(source: &FlowView<'_>, horizontal: &mut [f32], output: &mut [f32]) {
+    // MPS separates its 0.04f kernel into two distinct binary32 factors.
     const HORIZONTAL_WEIGHT: f32 = 1.0 / 5.0;
     const VERTICAL_WEIGHT: f32 = BOX_WEIGHT / HORIZONTAL_WEIGHT;
-    let mut horizontal = vec![0.0; row_stride * source.height];
+    let row_stride = 2 * source.width;
     for (y, row) in horizontal.chunks_exact_mut(row_stride).enumerate() {
         let start = y * source.row_stride;
         let input = &source.data[start..start + row_stride];
-        for (x, pair) in row.chunks_exact_mut(2).enumerate() {
+        let border = |x: usize, pair: &mut [f32]| {
             for dx in -2..=2 {
                 let sx = x.saturating_add_signed(dx).min(source.width - 1);
-                pair[0] = HORIZONTAL_WEIGHT.mul_add(input[sx * 2], pair[0]);
-                pair[1] = HORIZONTAL_WEIGHT.mul_add(input[sx * 2 + 1], pair[1]);
+                pair[0] = HORIZONTAL_WEIGHT.mul_add(input[2 * sx], pair[0]);
+                pair[1] = HORIZONTAL_WEIGHT.mul_add(input[2 * sx + 1], pair[1]);
+            }
+        };
+        let left = source.width.min(2);
+        let right = source.width.saturating_sub(2).max(left);
+        for (x, pair) in row[..2 * left].chunks_exact_mut(2).enumerate() {
+            border(x, pair);
+        }
+        if right > left {
+            let interior = &mut row[2 * left..2 * right];
+            for tap in 0..5 {
+                for (sum, &sample) in interior.iter_mut().zip(&input[2 * tap..]) {
+                    *sum = HORIZONTAL_WEIGHT.mul_add(sample, *sum);
+                }
             }
         }
+        for (i, pair) in row[2 * right..].chunks_exact_mut(2).enumerate() {
+            border(right + i, pair);
+        }
     }
-    for (y, row) in output.values.chunks_exact_mut(row_stride).enumerate() {
+    for (y, row) in output.chunks_exact_mut(row_stride).enumerate() {
         for dy in -2..=2 {
             let sy = y.saturating_add_signed(dy).min(source.height - 1);
             let input = &horizontal[sy * row_stride..(sy + 1) * row_stride];
-            for (value, &sample) in row.iter_mut().zip(input) {
-                *value = VERTICAL_WEIGHT.mul_add(sample, *value);
+            for (sum, &sample) in row.iter_mut().zip(input) {
+                *sum = VERTICAL_WEIGHT.mul_add(sample, *sum);
             }
         }
     }
-    Ok(output)
 }
 
 fn process_ai_flow_wrap_edges_from_views(source: &FlowView<'_>) -> Result<Flow> {
@@ -2707,6 +2742,45 @@ mod tests {
         let output =
             apply_ai_temporal_filter_from_views(&red, &black, &current, &mut state).unwrap();
         assert_eq!(output.values[0].to_bits(), 0x3f0e_265d);
+    }
+
+    #[test]
+    fn box5_matches_scalar_taps_for_padded_rows_and_narrow_images() -> Result<()> {
+        for width in 1..=19 {
+            let height = 7;
+            let stride = 2 * width + 3;
+            let data: Vec<f32> = (0..height * stride)
+                .map(|i| ((71 * i) % 129) as f32 * 0.17 - 7.5)
+                .collect();
+            let source = FlowView {
+                data: &data,
+                width,
+                height,
+                row_stride: stride,
+            };
+            let filtered = filter_ai_flow_box5x5_from_views(&source)?;
+            for y in 0..height {
+                for x in 0..width {
+                    for c in 0..2 {
+                        let mut expected = 0.0;
+                        for dy in -2..=2 {
+                            let sy = y.saturating_add_signed(dy).min(height - 1);
+                            let mut row = 0.0;
+                            for dx in -2..=2 {
+                                let sx = x.saturating_add_signed(dx).min(width - 1);
+                                row = 0.2_f32.mul_add(data[sy * stride + sx * 2 + c], row);
+                            }
+                            expected = (BOX_WEIGHT / 0.2).mul_add(row, expected);
+                        }
+                        assert_eq!(
+                            filtered.values[(y * width + x) * 2 + c].to_bits(),
+                            expected.to_bits()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

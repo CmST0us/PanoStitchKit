@@ -457,7 +457,7 @@ fn sample_bgra8_linear(
 
 /// 可移植 CPU 参考实现：从两路 `RGBA16Float` 鱼眼 + 可选 `BGRA8` 接缝直接渲染取景画面。
 ///
-/// 供 `--host-only` 及与 Metal GPU 的逐像素数值对拍测试使用。
+/// 供与 Metal GPU 的逐像素数值对拍测试使用。
 ///
 /// # Errors
 ///

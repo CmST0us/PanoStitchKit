@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use pano_contracts::{CompletionSignal, CompletionState};
 use pano_core::{Error, ErrorCode, Result, domain};
 use pano_sys_nvidia as sys;
 
@@ -61,6 +62,102 @@ impl core::fmt::Debug for CudaContext {
 unsafe impl Send for CudaContext {}
 // SAFETY: 同上；&CudaContext 暴露的操作各自 push/pop 上下文，驱动内部对上下文切换有锁。
 unsafe impl Sync for CudaContext {}
+
+/// Single recording of a producer stream's position. Never re-recorded while a
+/// consumer might still refer to it.
+pub(crate) struct CudaEvent {
+    context: Arc<CudaContext>,
+    event: sys::CUevent,
+}
+
+// SAFETY: CUDA accepts immutable, recorded events from multiple threads.
+// All operations enter their owning context and the last reference destroys the event.
+unsafe impl Send for CudaEvent {}
+// SAFETY: this event is recorded once before publication and its context is retained.
+unsafe impl Sync for CudaEvent {}
+
+impl CudaEvent {
+    pub(crate) fn record(context: &Arc<CudaContext>, stream: sys::CUstream) -> Result<Arc<Self>> {
+        let _guard = context.enter()?;
+        let api = &context.api().cuda;
+        let mut event = core::ptr::null_mut();
+        let flags = sys::CU_EVENT_BLOCKING_SYNC | sys::CU_EVENT_DISABLE_TIMING;
+        check_cuda(
+            api,
+            // SAFETY: event is an output handle and stream belongs to this context.
+            unsafe { api.cuEventCreate(&raw mut event, flags) },
+            "cuEventCreate",
+        )?;
+        let marker = Arc::new(Self {
+            context: Arc::clone(context),
+            event,
+        });
+        check_cuda(
+            api,
+            // SAFETY: both handles are live. The marker also destroys the event on failure.
+            unsafe { api.cuEventRecord(event, stream) },
+            "cuEventRecord",
+        )?;
+        Ok(marker)
+    }
+
+    pub(crate) fn wait_on(&self, stream: sys::CUstream) -> Result<()> {
+        let _guard = self.context.enter()?;
+        let api = &self.context.api().cuda;
+        check_cuda(
+            api,
+            // SAFETY: the caller's stream is live and the event was recorded before publication.
+            unsafe { api.cuStreamWaitEvent(stream, self.event, 0) },
+            "cuStreamWaitEvent",
+        )
+    }
+
+    fn query(&self) -> Result<CompletionState> {
+        let _guard = self.context.enter()?;
+        let api = &self.context.api().cuda;
+        // SAFETY: self owns the event throughout the query.
+        let result = unsafe { api.cuEventQuery(self.event) };
+        if result == sys::CUDA_ERROR_NOT_READY {
+            return Ok(CompletionState::Pending);
+        }
+        check_cuda(api, result, "cuEventQuery")?;
+        Ok(CompletionState::Ready)
+    }
+}
+
+impl CompletionSignal for CudaEvent {
+    fn state(&self) -> CompletionState {
+        self.query().unwrap_or(CompletionState::Failed)
+    }
+
+    fn wait(&self) -> Result<()> {
+        if self.query()? == CompletionState::Ready {
+            return Ok(());
+        }
+        let _profile = pano_core::profile::ProfileScope::new("wait.cuda.event");
+        let _guard = self.context.enter()?;
+        let api = &self.context.api().cuda;
+        check_cuda(
+            api,
+            // SAFETY: host access and unused-frame retirement wait only for this recording.
+            unsafe { api.cuEventSynchronize(self.event) },
+            "cuEventSynchronize",
+        )
+    }
+
+    fn error(&self) -> Option<Error> {
+        self.query().err()
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        if let Ok(_guard) = self.context.enter() {
+            // SAFETY: the last reference destroys the event; queued device waits retain their dependency.
+            unsafe { self.context.api().cuda.cuEventDestroy_v2(self.event) };
+        }
+    }
+}
 
 /// 一次线程绑定的 RAII 守卫。析构时 pop 回原上下文。
 ///
@@ -213,6 +310,31 @@ impl CudaContext {
     #[must_use]
     pub fn device(&self) -> sys::CUdevice {
         self.device
+    }
+
+    /// Reserve per-thread call-stack space before launching kernels with nested solvers.
+    ///
+    /// # Errors
+    /// Returns the CUDA error if the requested limit cannot be provided.
+    pub fn reserve_stack(&self, bytes: usize) -> Result<()> {
+        let _guard = self.enter()?;
+        let api = &self.api.cuda;
+        let mut current = 0;
+        // SAFETY: limit zero is CU_LIMIT_STACK_SIZE and current is a live output.
+        check_cuda(
+            api,
+            unsafe { api.cuCtxGetLimit(&raw mut current, 0) },
+            "get CUDA stack limit",
+        )?;
+        if current < bytes {
+            // SAFETY: the limit belongs to the current primary context.
+            check_cuda(
+                api,
+                unsafe { api.cuCtxSetLimit(0, bytes) },
+                "reserve CUDA exposure stack",
+            )?;
+        }
+        Ok(())
     }
 
     /// 把上下文绑到当前线程，返回 RAII 守卫。守卫存活期间可以做 CUDA 调用。
@@ -390,6 +512,7 @@ impl CudaContext {
     ///
     /// 上下文绑定或驱动调用失败时返回错误。
     pub fn synchronize_stream(&self, stream: sys::CUstream) -> Result<()> {
+        let _profile = pano_core::profile::ProfileScope::new("wait.cuda.stream");
         let _guard = self.enter()?;
         check_cuda(
             &self.api.cuda,
@@ -564,6 +687,21 @@ impl RegisteredGlBuffer {
     /// GL name for use while unmapped.
     pub fn buffer(&self) -> u32 {
         self.buffer
+    }
+
+    /// Execute CUDA work directly on this GL allocation on the default stream.
+    /// The address is valid only for the duration of `operation`. Unmapping orders
+    /// subsequent GL access after the work submitted by the closure.
+    ///
+    /// # Safety
+    /// The caller must keep the GL context current, exclude GL access during the
+    /// mapping, and respect the registered read/write mode and byte count.
+    pub unsafe fn with_pointer(
+        &mut self,
+        operation: impl FnOnce(u64, usize) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.context.enter()?;
+        self.context.map_registered(self.resource, operation)
     }
 
     /// Copy an ordered group of device tensors on the default stream. Unmapping

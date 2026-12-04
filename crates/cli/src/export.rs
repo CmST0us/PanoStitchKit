@@ -42,7 +42,7 @@ use pano_container_mp4::{
 use pano_container_osv::{Demuxer, MediaKind, resolve_companion_media};
 use pano_contracts::{
     CameraDescriptor, CameraIntrinsics, CameraRig, CaptureDescriptor, ChannelOrder, ColorRange,
-    ColorSpec, GlobalRotation3, ImageDescriptor, InteropKind, LensModel, Rect, ReframeCamera,
+    ColorSpec, GlobalRotation3, ImageDescriptor, LensModel, Rect, ReframeCamera,
     ReframeInterpolation, ReframeKeyframe, ReframeProjection, ReframeTrack, ResourceDomainId,
     SampleType, Transform, VideoDecoderRequest, VideoEncoderRequest, VisibilityPlanOptions,
     capabilities, domains,
@@ -90,7 +90,6 @@ struct Options {
     ai_flow: bool,
     smart_stitch: bool,
     cpu_ordinary_images: bool,
-    host_ordinary_stages: bool,
     cpu_preparation: bool,
     cpu_model_io: bool,
     serial_model_preparation: bool,
@@ -104,9 +103,7 @@ struct Options {
     color_adjust: bool,
     global_rotation: bool,
     vibration_compensation: bool,
-    host_only: bool,
     no_cuda: bool,
-    gpu_p010_input: bool,
     force_nv12: bool,
     force_10bit: bool,
     serial: bool,
@@ -114,7 +111,6 @@ struct Options {
     cpu_compensation_statistics: bool,
     require_hardware_encoder: bool,
     overwrite: bool,
-    allow_host_transfer: bool,
     bitrate: u32,
     encoder_policy: EncoderPolicy,
     output_width: usize,
@@ -157,7 +153,6 @@ impl Default for Options {
             ai_flow: false,
             smart_stitch: false,
             cpu_ordinary_images: false,
-            host_ordinary_stages: false,
             cpu_preparation: false,
             cpu_model_io: false,
             serial_model_preparation: false,
@@ -171,9 +166,7 @@ impl Default for Options {
             color_adjust: true,
             global_rotation: true,
             vibration_compensation: false,
-            host_only: false,
             no_cuda: false,
-            gpu_p010_input: false,
             force_nv12: false,
             force_10bit: false,
             serial: false,
@@ -181,7 +174,6 @@ impl Default for Options {
             cpu_compensation_statistics: false,
             require_hardware_encoder: true,
             overwrite: false,
-            allow_host_transfer: true,
             bitrate: 60_000_000,
             encoder_policy: EncoderPolicy::Default,
             output_width: 0,
@@ -242,14 +234,11 @@ fn print_usage() {
         --no-color-adjust    不做逐列颜色补偿（默认启用）\n  \
         --no-global-rotation 不做 Cylinder 之后那一步全局旋转（诊断用）\n  \
         --vibration-compensation 对刚性机位启用额外的重力漂移校正\n  \
-        --host-only          不用 GPU，整条链跑在主机域上（诊断用）\n  \
-        --gpu-p010-input     Linux 普通/AI 实验路径：上传 P010 并在 GLES 转色（像素可能有差异）\n  \
         --no-cuda            不探测 NVIDIA CUDA/NVDEC/NVENC 后端\n  \
         --nv12               强制 8-bit NV12/Main 出口（默认跟随源位深）\n  \
         --10bit              强制 10-bit P010/Main10 出口（默认跟随源位深）\n  \
         --allow-software     允许软件编码器（默认要求硬件加速）\n  \
         --overwrite          覆盖已存在的输出文件\n  \
-        --deny-host-transfer 不允许经由主机内存连接两个资源域\n  \
         --encoder-policy P   macOS 编码策略: default / speed / realtime / speed-realtime\n  \
         --bitrate BPS        平均码率，默认 60000000\n  \
         --output WxH         输出尺寸（全景默认由元数据推导；--reframe 默认 1920x1080）\n  \
@@ -264,7 +253,6 @@ fn print_usage() {
         --serial-model-preparation 等待 NNFlow 后再打包\n  \
         --flow-compute <all|gpu|ane|cpu> NNFlow 计算策略（默认 all）\n  \
         --cpu-model-io       使用主机模型张量转换\n  \
-        --host-ordinary-stages 普通 AI 阶段放在 host 执行\n  \
         --cpu-ordinary-images 使用主机普通 NN 图像处理\n  \
         --cpu-preparation    使用主机高精度前处理\n  \
         --cpu-compensation   使用主机颜色补偿\n  \
@@ -540,8 +528,6 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--no-color-adjust" => options.color_adjust = false,
             "--no-global-rotation" => options.global_rotation = false,
             "--vibration-compensation" => options.vibration_compensation = true,
-            "--host-only" => options.host_only = true,
-            "--gpu-p010-input" => options.gpu_p010_input = true,
             "--no-cuda" => options.no_cuda = true,
             "--nv12" => {
                 options.force_nv12 = true;
@@ -553,7 +539,6 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             }
             "--allow-software" => options.require_hardware_encoder = false,
             "--overwrite" => options.overwrite = true,
-            "--deny-host-transfer" => options.allow_host_transfer = false,
             "--encoder-policy" => {
                 let p = next()?;
                 options.encoder_policy = match p.as_str() {
@@ -644,7 +629,6 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
                 }
             }
             "--cpu-model-io" => options.cpu_model_io = true,
-            "--host-ordinary-stages" => options.host_ordinary_stages = true,
             "--cpu-ordinary-images" => options.cpu_ordinary_images = true,
             "--cpu-preparation" => options.cpu_preparation = true,
             "--cpu-compensation" => options.cpu_compensation = true,
@@ -701,8 +685,7 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
         && (!options.high_precision
             || !options.native_metal_post
             || !options.color_adjust
-            || options.cpu_compensation
-            || options.host_only)
+            || options.cpu_compensation)
     {
         return Err(Error::new(
             domain::KIT,
@@ -754,7 +737,7 @@ fn parse_options(args: &[String]) -> Result<Option<Options>> {
             "--seam-width 是 AI 重叠带性能选项，需要配合 --ai-flow 提供",
         ));
     }
-    if (options.host_ordinary_stages || options.cpu_ordinary_images) && !options.ai_flow {
+    if options.cpu_ordinary_images && !options.ai_flow {
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::InvalidArgument,
@@ -894,7 +877,6 @@ fn encoded_color(options: &Options, working: ColorSpec) -> Result<ColorSpec> {
         return Ok(working);
     }
     if options.force_nv12
-        || options.host_only
         || working.primaries != ColorPrimaries::Bt709
         || working.transfer != TransferFunction::Bt709
     {
@@ -1036,9 +1018,9 @@ fn export_machine_options(options: &Options) -> MachineOptions {
         ..Default::default()
     };
     MachineOptions {
-        enable_gpu: !options.host_only,
+        enable_gpu: true,
         enable_hardware_codec: options.require_hardware_encoder,
-        enable_cuda: !options.no_cuda && !options.host_only,
+        enable_cuda: !options.no_cuda,
         apple_encoder_policy,
         ..Default::default()
     }
@@ -1215,7 +1197,6 @@ fn run(options: &mut Options) -> Result<()> {
         rknn_model: options.rknn_model.clone(),
         coreml_model_directory: if cfg!(target_os = "macos")
             && options.ai_flow
-            && !options.host_only
             && options.coreml_model.is_empty()
         {
             pano_recipe_studio::resources::resolve_studio_ordinary_model(&resource_root)
@@ -1225,12 +1206,12 @@ fn run(options: &mut Options) -> Result<()> {
         },
         enable_ai_flow: options.ai_flow,
         fisheye_size: configuration.input_width as u32,
-        gpu_compensation: !options.cpu_compensation && !options.host_only,
-        gpu_ordinary_images: !options.cpu_ordinary_images && !options.host_only,
+        gpu_compensation: !options.cpu_compensation,
+        gpu_ordinary_images: !options.cpu_ordinary_images,
         batch_metal_commands: !options.unbatched_metal,
-        resident_ordinary_images: !options.host_ordinary_stages,
-        gpu_p010_input: options.gpu_p010_input && !options.high_precision,
-        gpu_compensation_statistics: !options.cpu_compensation_statistics && !options.host_only,
+        resident_ordinary_images: true,
+        gpu_p010_input: false,
+        gpu_compensation_statistics: !options.cpu_compensation_statistics,
     };
     register_studio_with_seam_size(
         &mut machine,
@@ -1238,7 +1219,7 @@ fn run(options: &mut Options) -> Result<()> {
         Some((configuration.seam_width, configuration.seam_height)),
     )?;
     let metal_lut_available = if let Some(lut) = &active_lut {
-        register_color_lut(&mut machine, Arc::clone(lut), !options.host_only)?
+        register_color_lut(&mut machine, Arc::clone(lut), true)?
     } else {
         false
     };
@@ -1266,8 +1247,7 @@ fn run(options: &mut Options) -> Result<()> {
         && traditional_flow
         && options.color_adjust
         && !options.reframe
-        && !options.viewport
-        && !options.host_only;
+        && !options.viewport;
     if options.smart_stitch {
         pano_assembly::phase3::register(
             &mut machine,
@@ -1346,6 +1326,18 @@ fn run(options: &mut Options) -> Result<()> {
         false
     };
 
+    let native_encoder_domains = [
+        pano_provider_metal::METAL_DOMAIN,
+        pano_interop_dmabuf::DMABUF_DOMAIN,
+        #[cfg(target_os = "linux")]
+        pano_assembly::p010_output::CUDA_DOMAIN,
+    ];
+    let mut accepts_native = |desc: &ImageDescriptor| {
+        native_encoder_domains
+            .iter()
+            .any(|&domain| check_encoder(desc, domain))
+    };
+
     let prefer_10bit = crate::is_hdr(output_color)
         || options.force_10bit
         || (!options.force_nv12 && source_bits >= 10);
@@ -1356,28 +1348,28 @@ fn run(options: &mut Options) -> Result<()> {
             Oq101EncodeInput::Nv12
         };
     } else if prefer_10bit {
-        if check_encoder(&p010_desc, domains::HOST) {
+        if accepts_native(&p010_desc) {
             graph_options.encode_input = Oq101EncodeInput::P010;
-        } else if !crate::is_hdr(output_color) && check_encoder(&nv12_desc, domains::HOST) {
+        } else if !crate::is_hdr(output_color) && accepts_native(&nv12_desc) {
             graph_options.encode_input = Oq101EncodeInput::Nv12;
             report!("编码器不接受 P010 输入，出口降级为 NV12 (8-bit)");
         } else {
             return Err(Error::new(
                 domain::RUNTIME,
                 ErrorCode::Unsupported,
-                "当前机器没有编码器接受 P010 或 NV12 格式",
+                "编码器无法零拷贝接收设备上的 P010 或 NV12 图像",
             ));
         }
-    } else if check_encoder(&nv12_desc, domains::HOST) {
+    } else if accepts_native(&nv12_desc) {
         graph_options.encode_input = Oq101EncodeInput::Nv12;
-    } else if check_encoder(&p010_desc, domains::HOST) {
+    } else if accepts_native(&p010_desc) {
         graph_options.encode_input = Oq101EncodeInput::P010;
         report!("编码器不接受 NV12 输入，出口升级为 P010 (10-bit)");
     } else {
         return Err(Error::new(
             domain::RUNTIME,
             ErrorCode::Unsupported,
-            "当前机器没有编码器接受 NV12 或 P010 格式",
+            "编码器无法零拷贝接收设备上的 NV12 或 P010 图像",
         ));
     }
 
@@ -1392,7 +1384,6 @@ fn run(options: &mut Options) -> Result<()> {
             .any(|provider| provider.id == pano_assembly::p010_output::KERNEL);
     let mut decode_domain = domains::HOST;
     let studio_rgb10_eyes = cfg!(target_os = "macos")
-        && !options.host_only
         && !options.reframe
         && !options.viewport
         && options.decoder_output.is_none()
@@ -1400,12 +1391,11 @@ fn run(options: &mut Options) -> Result<()> {
             .iter()
             .all(|s| s.bit_depth() == 10 && s.color == DisplayTarget::Rec709.color());
     #[cfg(target_os = "linux")]
-    let resident_input = !assets.gpu_p010_input
-        && machine
-            .registry_ref()
-            .registrations()
-            .iter()
-            .any(|provider| provider.id == pano_assembly::p010_input::KERNEL);
+    let resident_input = machine
+        .registry_ref()
+        .registrations()
+        .iter()
+        .any(|provider| provider.id == pano_assembly::p010_input::KERNEL);
     let mut check_decoder_domain = |target_domain: ResourceDomainId, hvcc: &[u8]| -> bool {
         let probe = VideoDecoderRequest {
             codec: "hevc".to_string(),
@@ -1443,6 +1433,13 @@ fn run(options: &mut Options) -> Result<()> {
     {
         decode_domain = pano_assembly::p010_output::CUDA_DOMAIN;
     }
+    if decode_domain == domains::HOST {
+        return Err(Error::new(
+            domain::RUNTIME,
+            ErrorCode::IncompatibleSurface,
+            "解码器无法直接交付设备图像，无法零拷贝拼接",
+        ));
+    }
     graph_options.decode_domain = decode_domain;
     if studio_rgb10_eyes && decode_domain == pano_provider_metal::METAL_DOMAIN {
         graph_options.decode_output = Oq101DecodeOutput::NativeMetalRgb10;
@@ -1450,7 +1447,6 @@ fn run(options: &mut Options) -> Result<()> {
         graph_options.decode_output = Oq101DecodeOutput::NativeDmaBuf;
         report!("解码走零拷贝 DMA-BUF 直接输入 PanoRect");
     } else if options.reframe
-        && !options.host_only
         && decode_domain == pano_provider_metal::METAL_DOMAIN
     {
         graph_options.decode_output = Oq101DecodeOutput::NativeMetalP010;
@@ -1464,7 +1460,6 @@ fn run(options: &mut Options) -> Result<()> {
         && active_lut.is_none()
         && !denoise_active
         && cfg!(target_vendor = "apple")
-        && !options.host_only
         && !options.viewport
         && matches!(
             graph_options.encode_input,
@@ -1564,7 +1559,6 @@ fn run(options: &mut Options) -> Result<()> {
     let metal_denoise_fuses_lut_and_yuv = denoise_active
         && !options.hdr_enhance
         && cfg!(target_vendor = "apple")
-        && !options.host_only
         && !options.viewport
         && matches!(
             graph_options.encode_input,
@@ -1578,7 +1572,6 @@ fn run(options: &mut Options) -> Result<()> {
         if active_lut.is_some() && !options.viewport && !metal_denoise_fuses_lut_and_yuv {
             let can_fuse_lut_yuv = metal_lut_available
                 && !options.hdr_enhance
-                && !options.host_only
                 && matches!(
                     graph_options.encode_input,
                     Oq101EncodeInput::P010 | Oq101EncodeInput::Nv12
@@ -1634,15 +1627,10 @@ fn run(options: &mut Options) -> Result<()> {
         } else {
             None
         };
-        let engine_kind = register_denoise_with_lut(
-            &mut machine,
-            dn_schedule,
-            !options.host_only,
-            fused_lut_for_denoise,
-        )?;
+        let engine_kind =
+            register_denoise_with_lut(&mut machine, dn_schedule, true, fused_lut_for_denoise)?;
         let can_fuse_yuv = cfg!(target_vendor = "apple")
             && !options.hdr_enhance
-            && !options.host_only
             && !options.viewport
             && (active_lut.is_none() || metal_denoise_fuses_lut_and_yuv);
         let fused = insert_denoise_stage(&mut graph, can_fuse_yuv)?;
@@ -1697,6 +1685,15 @@ fn run(options: &mut Options) -> Result<()> {
     };
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let resident_hp = false;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if hp_assets.is_some() && !resident_hp {
+        return Err(Error::new(
+            domain::RUNTIME,
+            ErrorCode::IncompatibleSurface,
+            "当前高精度配置无法在 CUDA 与 GLES 间共享设备图像",
+        ));
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     if let Some(assets) = hp_assets.as_ref().filter(|_| !resident_hp) {
         pano_assembly::high_precision::register_high_precision_inference(&mut machine, assets)?;
     }
@@ -1805,16 +1802,6 @@ fn run(options: &mut Options) -> Result<()> {
             }
         }
     }
-    if cfg!(target_os = "linux")
-        && assets.gpu_p010_input
-        && decode_domain == domains::HOST
-        && let Some(stage) = graph.stages.iter_mut().find(|stage| {
-            stage.stage == pano_recipe_studio::oq101_graph::OQ101_P010_DECODE_STAGE
-        })
-    {
-        stage.input_device = Some(machine.host_device());
-    }
-
     // 构建 Asset 与 Composition
     let _calib = metadata.calibration.as_ref().ok_or_else(|| {
         Error::new(
@@ -1869,7 +1856,7 @@ fn run(options: &mut Options) -> Result<()> {
             format: output_format,
         },
         execution: ExecutionPolicy {
-            allow_host_transfer: options.allow_host_transfer,
+            allow_software_fallback: false,
             disabled_providers: if options.ai_flow
                 && (!options.rknn_model.is_empty() || !assets.coreml_model_directory.is_empty())
             {
@@ -1915,22 +1902,6 @@ fn run(options: &mut Options) -> Result<()> {
         );
     }
 
-    let mut host_bytes = 0u64;
-    for transfer in prepared.plan().transfers() {
-        if transfer.kind == InteropKind::HostTransfer {
-            host_bytes += transfer.bytes;
-            report!(
-                "  经主机的连接：stage {} → {}，每帧 {} 字节",
-                transfer.from.value(),
-                transfer.to.value(),
-                transfer.bytes
-            );
-        }
-    }
-    if host_bytes > 0 {
-        report!("  经主机搬运合计：每帧 {host_bytes} 字节");
-    }
-
     let mut session = prepared.make_frame_session(Epoch::new(1))?;
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1951,12 +1922,13 @@ fn run(options: &mut Options) -> Result<()> {
         session.open_decoder(eye_id, &dec_request)?;
     }
 
-    let mut enc_domain = domains::HOST;
-    for stage in prepared.plan().stages() {
-        if stage.capability == capabilities::VIDEO_ENCODING {
-            enc_domain = stage.domain;
-        }
-    }
+    let enc_domain = prepared
+        .plan()
+        .stages()
+        .iter()
+        .find(|stage| stage.capability == capabilities::VIDEO_ENCODING)
+        .map(|stage| stage.consuming_domain())
+        .unwrap_or_default(); // 预览图没有编码阶段。
 
     let enc_request = VideoEncoderRequest {
         codec: "hevc".to_string(),
@@ -2171,7 +2143,11 @@ fn run(options: &mut Options) -> Result<()> {
             session.enable_inference_prefetch()?;
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if resident_hp && decode_domain == pano_assembly::p010_output::CUDA_DOMAIN {
+        // Both NVIDIA optical-flow chains consume frame-local eye textures. Their
+        // rolling-shutter geometry and CUDA conversion can run one frame ahead.
+        if (resident_hp || options.ai_flow)
+            && decode_domain == pano_assembly::p010_output::CUDA_DOMAIN
+        {
             session.enable_compute_prefetch(pano_assembly::p010_input::KERNEL)?;
         }
         session.enable_decode_pipeline()?;
@@ -2314,9 +2290,11 @@ fn run(options: &mut Options) -> Result<()> {
         } else {
             primary_imu_count
         };
+        let started = std::time::Instant::now();
         Some(Arc::new(move |done: usize| {
             if done % every == 0 {
-                eprintln!("frame={done}/{total}");
+                let wall_us = started.elapsed().as_micros();
+                eprintln!("frame={done}/{total} wall_us={wall_us}");
                 let _ = io::stderr().flush();
             }
         }) as Arc<dyn Fn(usize) + Send + Sync>)

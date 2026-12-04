@@ -279,6 +279,7 @@ dependencies = [
 name = "pano-container-hevc"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "pano-core",
 ]
 

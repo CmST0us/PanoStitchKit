@@ -526,9 +526,16 @@ struct P010DecodeBinding {
 }
 
 impl StageBinding for P010DecodeBinding {
-    fn prepare_frame(&self, frames: &FrameSet, produced: &StageOutputs) -> Status {
+    fn prepare_following_stages(&self, frames: &FrameSet, produced: &StageOutputs) -> Status {
         if self.state.resources.geometry.is_some() {
-            let geometry = advance_geometry(&self.state, frames)?;
+            // The consumer renders the preceding frame while this producer prepares the next.
+            // On a two-CPU host an additional row worker competes with that consumer.
+            let prepare = || advance_geometry(&self.state, frames);
+            let geometry = if pano_provider_host::HostWorkerPool::shared().concurrency() <= 2 {
+                pano_provider_host::worker_pool::run_inline_on_current_thread(prepare)
+            } else {
+                prepare()
+            }?;
             produced.attach(Arc::as_ptr(&self.state).cast(), Arc::new(geometry));
         }
         Ok(())
@@ -867,6 +874,13 @@ fn build_frame_tables(state: &State, frames: &FrameSet) -> Result<FrameTables> {
     };
     let taken = {
         let mut exchange = lock(exchange);
+        if let Some(device) = exchange.take_resident(frames.id()) {
+            return Ok(FrameTables {
+                images: Vec::from(device.images),
+                ext_alpha_height: device.ext_alpha_height,
+                edge_ext_alpha_height: 0,
+            });
+        }
         let Some(taken) = exchange.take(frames.id()) else {
             // 三种情形都到这里：合成那一步没跑、跑了但没交出来、以及交接口里那一份
             // 属于别的帧。诊断里把交接口的状态原样写出来。
@@ -1124,7 +1138,9 @@ impl StageBinding for DirectReframeBinding {
                     } else {
                         // WarmupSeam 帧：上游补偿分析已产出，必须取走避免滞留交接口，但
                         // 无需上传七张纹理到 GPU。
-                        let _ = lock(exchange).take(frames.id());
+                        let mut exchange = lock(exchange);
+                        let _ = exchange.take_resident(frames.id());
+                        let _ = exchange.take(frames.id());
                         images.resize_with(3 + COMPENSATION_TABLE_COUNT, ImageSurface::default);
                     }
                 } else if displays_seam {

@@ -14,11 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use pano_contracts::{
-    ChannelOrder, EncodedSample, ImageDescriptor, MappedPlane, ReceiveOutcome, ResourceAccess,
-    SampleType, SubmitOutcome, TimedPicture, VideoEncoderFactory, VideoEncoderRequest,
-    VideoEncoding, domains,
+    ChannelOrder, EncodedOutputReader, EncodedSample, ImageDescriptor, MappedPlane, ReceiveOutcome,
+    ResourceAccess, SampleType, SubmitOutcome, TimedPicture, VideoEncoderFactory,
+    VideoEncoderRequest, VideoEncoding, domains,
 };
-use pano_core::{Error, ErrorCode, Result, Status, domain};
+use pano_core::{Error, ErrorCode, Result, Status, domain, profile::TimelineScope};
 
 use crate::context::CudaContext;
 use crate::hevc_encoder::{
@@ -94,11 +94,20 @@ fn config_for(request: &VideoEncoderRequest) -> Result<HevcEncoderConfig> {
     Ok(config)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OutputDelivery {
+    #[default]
+    Poll,
+    Reader,
+    Closed,
+}
+
 /// 工作线程与调用方共享的状态。
 #[derive(Default)]
 struct Queue {
     queued: VecDeque<TimedPicture>,
     ready: VecDeque<EncodedSample>,
+    output: OutputDelivery,
     failure: Option<Error>,
     outstanding: usize,
     active: bool,
@@ -127,6 +136,48 @@ impl Shared {
         self.changed
             .wait_while(guard, condition)
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct OutputReader(Arc<Shared>);
+
+impl EncodedOutputReader for OutputReader {
+    fn next_sample(&mut self) -> Result<Option<EncodedSample>> {
+        let mut queue = self.0.wait_while(self.0.lock(), |q| {
+            q.ready.is_empty()
+                && q.failure.is_none()
+                && !q.stopping
+                && q.output == OutputDelivery::Reader
+                && !(q.finished && q.queued.is_empty() && !q.active)
+        });
+        if let Some(error) = &queue.failure {
+            return Err(error.clone());
+        }
+        let sample = queue.ready.pop_front();
+        if sample.is_some() {
+            queue.outstanding -= 1;
+            self.0.changed.notify_all();
+        }
+        Ok(sample)
+    }
+}
+
+impl Drop for OutputReader {
+    fn drop(&mut self) {
+        let mut queue = self.0.lock();
+        if queue.output == OutputDelivery::Reader
+            && !queue.finished
+            && !queue.stopping
+            && queue.failure.is_none()
+        {
+            queue.failure = Some(Error::new(
+                domain::PLATFORM,
+                ErrorCode::Cancelled,
+                "Encoded output reader stopped",
+            ));
+            queue.queued.clear();
+        }
+        self.0.changed.notify_all();
     }
 }
 
@@ -161,14 +212,17 @@ impl Worker {
                 "提交的帧没有有效的面",
             ));
         }
-        // 持有句柄不等于可以读。
-        frame.image.ready().wait()?;
         if frame.image.domain() == crate::CUDA_DOMAIN {
-            let planes = self
+            let pool = self
                 .pool
                 .as_ref()
-                .ok_or_else(|| unsupported("CUDA 输入未配置"))?
-                .planes_for(frame.image.lease().descriptor())?;
+                .ok_or_else(|| unsupported("CUDA 输入未配置"))?;
+            let mut preparing = TimelineScope::new("nvenc.input_ready", frame.presentation_time, 0);
+            let stream = self.encoder.device_input_stream()?;
+            // SAFETY: the encoder reads on this stream and retains the input until bitstream lock.
+            let surface = unsafe { pool.encoder_surface(frame.image.lease(), stream) }?;
+            preparing.finish();
+            let planes = surface.planes;
             let d = frame.image.descriptor();
             if !is_p010(d)
                 || planes.luma.height != d.height
@@ -178,12 +232,13 @@ impl Worker {
                 return Err(unsupported("CUDA P010 布局不匹配"));
             }
             return self.encoder.encode_device(
-                planes,
+                surface,
                 frame.presentation_time,
                 frame.duration,
                 last,
             );
         }
+        frame.image.ready().wait()?;
         if frame.image.domain() != domains::HOST {
             return Err(Error::new(
                 domain::PLATFORM,
@@ -293,6 +348,13 @@ impl Worker {
                     return;
                 }
                 Ok(unit) => {
+                    pano_core::profile::Timeline::event(
+                        "nvenc.output_ready",
+                        unit.presentation_time,
+                        0,
+                        0,
+                        'I',
+                    );
                     // 无 B 帧，DTS == PTS。
                     guard.ready.push_back(EncodedSample {
                         data: unit.data,
@@ -444,6 +506,16 @@ impl VideoEncoding for NvidiaVideoEncoding {
     fn receive(&mut self, output: &mut EncodedSample) -> Result<ReceiveOutcome> {
         let mut guard = self.shared.lock();
         // 满队列时等待一个 credit，避免 session 的有限排空重试预算被忙轮询耗尽。
+        if guard.output != OutputDelivery::Poll {
+            if let Some(failure) = &guard.failure {
+                return Err(failure.clone());
+            }
+            return Ok(if guard.finished {
+                ReceiveOutcome::EndOfStream
+            } else {
+                ReceiveOutcome::NotReady
+            });
+        }
         if guard.outstanding >= MAX_PENDING {
             guard = self.shared.wait_while(guard, |queue| {
                 queue.failure.is_none() && queue.ready.is_empty()
@@ -467,6 +539,7 @@ impl VideoEncoding for NvidiaVideoEncoding {
     fn drain(&mut self) -> Status {
         let mut guard = self.shared.lock();
         guard.finished = true;
+        self.shared.changed.notify_all();
         guard = self.shared.wait_while(guard, |queue| {
             queue.failure.is_none() && (!queue.queued.is_empty() || queue.active)
         });
@@ -474,6 +547,36 @@ impl VideoEncoding for NvidiaVideoEncoding {
             return Err(failure.clone());
         }
         Ok(())
+    }
+
+    fn take_output_reader(&mut self) -> Option<Box<dyn EncodedOutputReader>> {
+        let mut queue = self.shared.lock();
+        if queue.output != OutputDelivery::Poll
+            || queue.outstanding != 0
+            || queue.finished
+            || queue.failure.is_some()
+        {
+            return None;
+        }
+        queue.output = OutputDelivery::Reader;
+        Some(Box::new(OutputReader(Arc::clone(&self.shared))))
+    }
+
+    fn close_output_reader(&mut self) {
+        self.shared.lock().output = OutputDelivery::Closed;
+        self.shared.changed.notify_all();
+    }
+
+    fn wait_for_progress(&self, timeout: std::time::Duration) {
+        let _ = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), timeout, |q| {
+                q.outstanding >= MAX_PENDING
+                    && q.failure.is_none()
+                    && !q.stopping
+                    && (q.output == OutputDelivery::Reader || q.ready.is_empty())
+            });
     }
 
     fn accepted_input_format(&self) -> Result<ImageDescriptor> {
@@ -568,5 +671,63 @@ impl VideoEncoderFactory for NvidiaVideoEncoderFactory {
             pool,
         )?;
         Ok(Box::new(encoder))
+    }
+}
+
+#[cfg(test)]
+mod output_reader_tests {
+    use super::*;
+
+    fn encoder() -> NvidiaVideoEncoding {
+        NvidiaVideoEncoding {
+            input: ImageDescriptor::default(),
+            shared: Arc::new(Shared::default()),
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn reader_owns_packets_and_releases_credit_in_order() -> Status {
+        let mut encoder = encoder();
+        let mut reader = encoder.take_output_reader().unwrap();
+        assert!(encoder.take_output_reader().is_none());
+        {
+            let mut queue = encoder.shared.lock();
+            for value in 1..=MAX_PENDING {
+                queue.ready.push_back(EncodedSample {
+                    data: vec![value as u8],
+                    ..Default::default()
+                });
+            }
+            queue.outstanding = MAX_PENDING;
+        }
+        assert_eq!(
+            encoder.receive(&mut EncodedSample::default())?,
+            ReceiveOutcome::NotReady
+        );
+        assert_eq!(reader.next_sample()?.unwrap().data, [1]);
+        assert_eq!(encoder.pending_count(), MAX_PENDING - 1);
+        encoder.drain()?;
+        encoder.close_output_reader();
+        for value in 2..=MAX_PENDING {
+            assert_eq!(reader.next_sample()?.unwrap().data, [value as u8]);
+        }
+        assert!(reader.next_sample()?.is_none());
+        assert_eq!(encoder.pending_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn producer_and_writer_failures_wake_the_other_side() {
+        let mut producer = encoder();
+        let mut reader = producer.take_output_reader().unwrap();
+        std::thread::scope(|threads| {
+            let consumer = threads.spawn(move || reader.next_sample());
+            producer.close_output_reader();
+            assert!(consumer.join().unwrap().unwrap().is_none());
+        });
+        let mut writer = encoder();
+        drop(writer.take_output_reader().unwrap());
+        assert_eq!(writer.drain().unwrap_err().code(), ErrorCode::Cancelled);
     }
 }

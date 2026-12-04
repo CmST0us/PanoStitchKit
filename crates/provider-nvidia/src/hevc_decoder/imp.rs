@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pano_contracts::P010Buffer;
 use pano_core::{Error, ErrorCode, MediaTime, Result, Status, domain};
@@ -16,13 +17,14 @@ use super::HevcDecoderConfig;
 use crate::CudaResourcePool;
 use crate::context::CudaContext;
 use crate::cuda_api::check_cuda;
-use pano_contracts::{Completion, ImageSurface};
+use crate::resource_pool::{CudaPlane, CudaPlanes};
+use pano_contracts::ImageSurface;
 use pano_video::{QueuedDecodedFrame, p010_descriptor};
 
 /// parser 的重排序窗口上限。HEVC 的 DPB 最多 16 张，这里给驱动足够的周转空间。
 const MAX_DECODE_SURFACES: u32 = 20;
-/// 同时映射的输出面数。display 回调里映射即拷贝即释放，2 已足够。
-const NUM_OUTPUT_SURFACES: u32 = 2;
+/// 容纳已解码队列、重排序窗口和流水线在途的帧。满时在 map 前报错，不能卡在驱动里。
+const OUTPUT_SURFACES: usize = pano_video::MAX_PENDING_FRAMES + MAX_DECODE_SURFACES as usize;
 
 fn io_error(message: impl Into<String>) -> Error {
     Error::new(domain::PLATFORM, ErrorCode::IoError, message)
@@ -38,12 +40,58 @@ struct Timing {
     duration: MediaTime,
 }
 
+/// 已发布的解码面可以比 parser 或解码会话活得更久。
+struct DecodeHandle {
+    context: Arc<CudaContext>,
+    raw: sys::CUvideodecoder,
+    lock: sys::CUvideoctxlock,
+    mapped: AtomicUsize,
+}
+
+// SAFETY: 句柄发布后不可变。NVDEC 的 ctxlock 保护编解码，map/unmap 使用同一个 CUDA 上下文。
+unsafe impl Send for DecodeHandle {}
+// SAFETY: 只有解析线程提交解码，各只读面只由自己的租约 unmap 一次。
+unsafe impl Sync for DecodeHandle {}
+
+impl Drop for DecodeHandle {
+    fn drop(&mut self) {
+        if let Some(cuvid) = &self.context.api().cuvid
+            && let Ok(_guard) = self.context.enter()
+        {
+            if !self.raw.is_null() {
+                // SAFETY: 最后一个映射已释放，且有效句柄只析构一次。
+                unsafe { cuvid.cuvidDestroyDecoder(self.raw) };
+            }
+            if !self.lock.is_null() {
+                // SAFETY: 此锁专属的 decoder 已销毁。
+                unsafe { cuvid.cuvidCtxLockDestroy(self.lock) };
+            }
+        }
+    }
+}
+
+struct MappedFrame {
+    decoder: Arc<DecodeHandle>,
+    pointer: sys::CUdeviceptr,
+}
+
+impl Drop for MappedFrame {
+    fn drop(&mut self) {
+        if let Some(cuvid) = &self.decoder.context.api().cuvid
+            && let Ok(_guard) = self.decoder.context.enter()
+        {
+            // SAFETY: 此守卫独占一次成功的 mapping，decoder 仍由 Arc 持有。
+            unsafe { cuvid.cuvidUnmapVideoFrame64(self.decoder.raw, self.pointer) };
+        }
+        self.decoder.mapped.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// 回调共享的状态。只被提交线程访问（驱动在 `cuvidParseVideoData` 内同步回调）。
 struct CallbackState {
     context: Arc<CudaContext>,
     config: HevcDecoderConfig,
-    decoder: sys::CUvideodecoder,
-    lock: sys::CUvideoctxlock,
+    decoder: Option<Arc<DecodeHandle>>,
     /// 已按码流建立的解码面数。sequence 回调返回值要告诉 parser 实际用了几张。
     decode_surfaces: u32,
     ten_bit: bool,
@@ -89,7 +137,7 @@ impl CallbackState {
             return self.fail("码流的显示尺寸非法");
         }
         let surfaces = u32::from(format.min_num_decode_surfaces).max(1);
-        if self.decoder.is_null() {
+        if self.decoder.is_none() {
             let coded_width = sys::tcu_ulong::from(format.coded_width);
             let coded_height = sys::tcu_ulong::from(format.coded_height);
             let mut info = sys::CUVIDDECODECREATEINFO {
@@ -110,8 +158,11 @@ impl CallbackState {
                 DeinterlaceMode: sys::cudaVideoDeinterlaceMode_Weave,
                 ulTargetWidth: sys::tcu_ulong::from(width),
                 ulTargetHeight: sys::tcu_ulong::from(height),
-                ulNumOutputSurfaces: sys::tcu_ulong::from(NUM_OUTPUT_SURFACES),
-                vidLock: self.lock,
+                ulNumOutputSurfaces: if self.device_pool.is_some() {
+                    OUTPUT_SURFACES as _
+                } else {
+                    2
+                },
                 ..Default::default()
             };
             info.display_area.left = display.left as i16;
@@ -122,11 +173,25 @@ impl CallbackState {
                 Ok(guard) => guard,
                 Err(error) => return self.fail(error.message().to_owned()),
             };
-            // SAFETY: info 按头文件清零并填写；decoder 是本地句柄槽；上下文已绑定。
-            let status = unsafe { cuvid.cuvidCreateDecoder(&raw mut self.decoder, &raw mut info) };
+            let mut handle = DecodeHandle {
+                context: self.context.clone(),
+                raw: core::ptr::null_mut(),
+                lock: core::ptr::null_mut(),
+                mapped: AtomicUsize::new(0),
+            };
+            // SAFETY: 有效 CUDA 上下文及空句柄槽，成功后由 handle 托管。
+            let status =
+                unsafe { cuvid.cuvidCtxLockCreate(&raw mut handle.lock, self.context.raw()) };
+            if let Err(error) = check_cuda(&self.context.api().cuda, status, "cuvidCtxLockCreate") {
+                return self.fail(error.message().to_owned());
+            }
+            info.vidLock = handle.lock;
+            // SAFETY: info 已初始化，decoder 与 ctxlock 一直存活到最后一份映射释放。
+            let status = unsafe { cuvid.cuvidCreateDecoder(&raw mut handle.raw, &raw mut info) };
             if let Err(error) = check_cuda(&self.context.api().cuda, status, "cuvidCreateDecoder") {
                 return self.fail(error.message().to_owned());
             }
+            self.decoder = Some(Arc::new(handle));
             self.decode_surfaces = surfaces;
             self.ten_bit = ten_bit;
             self.width = width;
@@ -140,13 +205,16 @@ impl CallbackState {
         (self.decode_surfaces as i32).max(1)
     }
 
-    /// display 回调：映射 → 拷回主机 → unmap，全部在本函数内闭合。
+    /// 将映射的设备面发布给消费者；主机解码 API 在自己的调用内完成读回。
     fn display(&mut self, info: &sys::CUVIDPARSERDISPINFO) -> i32 {
         let Some(cuvid) = &self.context.api().cuvid else {
             return self.fail("没有 NVDEC");
         };
-        if self.decoder.is_null() {
+        let Some(decoder) = self.decoder.as_ref() else {
             return self.fail("display 回调先于解码器建立");
+        };
+        if decoder.mapped.load(Ordering::Acquire) >= OUTPUT_SURFACES {
+            return self.fail("NVDEC 映射面已用尽，消费者仍持有之前的帧");
         }
         let Some(timing) = self.pending.remove(&info.timestamp) else {
             return self.fail("NVDEC 返回了未知或重复的帧标识");
@@ -168,7 +236,7 @@ impl CallbackState {
         // SAFETY: decoder 有效；params 清零并填写；pointer/pitch 是本地变量。
         let status = unsafe {
             cuvid.cuvidMapVideoFrame64(
-                self.decoder,
+                decoder.raw,
                 info.picture_index,
                 &raw mut pointer,
                 &raw mut pitch,
@@ -178,8 +246,13 @@ impl CallbackState {
         if let Err(error) = check_cuda(&self.context.api().cuda, status, "cuvidMapVideoFrame") {
             return self.fail(error.message().to_owned());
         }
+        decoder.mapped.fetch_add(1, Ordering::Relaxed);
+        let mapped = MappedFrame {
+            decoder: decoder.clone(),
+            pointer,
+        };
         let read = if let Some(pool) = &self.device_pool {
-            self.copy_device_frame(pool, pointer, pitch as usize)
+            self.publish_device_frame(pool, mapped, pitch as usize)
                 .map(|surface| QueuedDecodedFrame {
                     surface,
                     ..Default::default()
@@ -191,14 +264,6 @@ impl CallbackState {
                     ..Default::default()
                 })
         };
-        // SAFETY: pointer 来自上面成功的映射，恰好 unmap 一次。
-        let unmapped = unsafe { cuvid.cuvidUnmapVideoFrame64(self.decoder, pointer) };
-        if let Err(error) = &read {
-            return self.fail(error.message().to_owned());
-        }
-        if let Err(error) = check_cuda(&self.context.api().cuda, unmapped, "cuvidUnmapVideoFrame") {
-            return self.fail(error.message().to_owned());
-        }
         match read {
             Ok(frame) => {
                 self.completed.push(QueuedDecodedFrame {
@@ -212,45 +277,42 @@ impl CallbackState {
         }
     }
 
-    fn copy_device_frame(
+    fn publish_device_frame(
         &self,
         pool: &Arc<CudaResourcePool>,
-        source: sys::CUdeviceptr,
+        mapped: MappedFrame,
         pitch: usize,
     ) -> Result<ImageSurface> {
-        let row_bytes = self.width as usize * 2;
-        if !self.ten_bit || pitch < row_bytes {
-            return Err(io_error("Expected a mapped P016 decode surface"));
+        if !self.ten_bit || pitch < self.width as usize * 2 || self.height > self.coded_height {
+            self.context.synchronize_stream(self.output_stream)?;
+            return Err(io_error("NVDEC P016 映射布局不匹配"));
         }
-        let descriptor = p010_descriptor(self.width, self.height);
-        let lease = pool.acquire_image(&descriptor)?;
-        let planes = pool.planes_for(lease.descriptor())?;
-        let chroma = source + (pitch * self.coded_height as usize) as u64;
-        let api = &self.context.api().cuda;
-        let copies = [(source, planes.luma), (chroma, planes.chroma)]
-            .into_iter()
-            .try_for_each(|(src, plane)| {
-                let copy = sys::CUDA_MEMCPY2D {
-                    srcMemoryType: sys::CU_MEMORYTYPE_DEVICE,
-                    srcDevice: src,
-                    srcPitch: pitch,
-                    dstMemoryType: sys::CU_MEMORYTYPE_DEVICE,
-                    dstDevice: plane.pointer,
-                    dstPitch: plane.row_stride,
-                    WidthInBytes: row_bytes,
-                    Height: plane.height as usize,
-                    ..Default::default()
-                };
-                // SAFETY: display holds the mapped source and the writable lease covers the destination plane.
-                let status = unsafe { api.cuMemcpy2DAsync_v2(&raw const copy, self.output_stream) };
-                check_cuda(api, status, "NVDEC → CUDA P010")
-            });
-        // Keep both plane allocations and the mapping live even if the second submission fails.
-        // Only this decoder's postprocessing and copies must finish before recycling the surface.
-        copies.and(self.context.synchronize_stream(self.output_stream))?;
+        let plane = |pointer, height| CudaPlane {
+            pointer,
+            row_stride: pitch,
+            height,
+            bytes: pitch * height as usize,
+        };
+        let planes = CudaPlanes {
+            luma: plane(mapped.pointer, self.height),
+            chroma: plane(
+                mapped.pointer + (pitch * self.coded_height as usize) as u64,
+                self.height / 2,
+            ),
+        };
+        let ready = crate::context::CudaEvent::record(&self.context, self.output_stream).or_else(
+            |error| {
+                // Without a recorded marker the mapping must be drained before returning it.
+                self.context.synchronize_stream(self.output_stream)?;
+                Err(error)
+            },
+        )?;
+        // SAFETY: ready follows NVDEC postprocessing. The mapping retains the decoder and
+        // its output surface until both this recording and every leased reader have finished.
+        let lease = unsafe { pool.publish_mapped(planes, ready, mapped) }?;
         Ok(ImageSurface::new(
-            descriptor,
-            lease.publish(Completion::immediate())?,
+            p010_descriptor(self.width, self.height),
+            lease,
         ))
     }
 
@@ -357,9 +419,9 @@ unsafe extern "C" fn on_decode(
     }
     // SAFETY: 同 on_sequence。
     let state = unsafe { &mut *user.cast::<CallbackState>() };
-    if state.decoder.is_null() {
+    let Some(decoder) = &state.decoder else {
         return state.fail("decode 回调先于解码器建立");
-    }
+    };
     let Some(cuvid) = &state.context.api().cuvid else {
         return state.fail("没有 NVDEC");
     };
@@ -368,7 +430,7 @@ unsafe extern "C" fn on_decode(
         Err(error) => return state.fail(error.message().to_owned()),
     };
     // SAFETY: decoder 有效，picture 由驱动保证有效。
-    let status = unsafe { cuvid.cuvidDecodePicture(state.decoder, picture) };
+    let status = unsafe { cuvid.cuvidDecodePicture(decoder.raw, picture) };
     match check_cuda(&state.context.api().cuda, status, "cuvidDecodePicture") {
         Ok(()) => 1,
         Err(error) => state.fail(error.message().to_owned()),
@@ -454,8 +516,7 @@ impl Decoder {
         let mut state = Box::new(CallbackState {
             context: Arc::clone(&context),
             config: config.clone(),
-            decoder: core::ptr::null_mut(),
-            lock: core::ptr::null_mut(),
+            decoder: None,
             decode_surfaces: 0,
             ten_bit: false,
             width: 0,
@@ -467,15 +528,6 @@ impl Decoder {
             output_stream: core::ptr::null_mut(),
             failure: None,
         });
-        {
-            let _guard = context.enter()?;
-            check_cuda(
-                &context.api().cuda,
-                // SAFETY: lock 槽在 state 内且活过 ctxlock；context.raw() 有效。
-                unsafe { cuvid.cuvidCtxLockCreate(&raw mut state.lock, context.raw()) },
-                "cuvidCtxLockCreate",
-            )?;
-        }
         let mut params = sys::CUVIDPARSERPARAMS {
             CodecType: sys::cudaVideoCodec_HEVC,
             ulMaxNumDecodeSurfaces: MAX_DECODE_SURFACES,
@@ -494,11 +546,7 @@ impl Decoder {
             // SAFETY: params 清零并填写；pUserData 指向的 state 由本对象持有，析构顺序
             // 保证 parser 先于 state 销毁。
             let status = unsafe { cuvid.cuvidCreateVideoParser(&raw mut parser, &raw mut params) };
-            if let Err(error) = check_cuda(&context.api().cuda, status, "cuvidCreateVideoParser") {
-                // SAFETY: lock 已建立且尚未交给任何存活对象。
-                let _ = unsafe { cuvid.cuvidCtxLockDestroy(state.lock) };
-                return Err(error);
-            }
+            check_cuda(&context.api().cuda, status, "cuvidCreateVideoParser")?;
         }
         Ok(Self {
             context,
@@ -661,16 +709,8 @@ impl Drop for Decoder {
             if let Ok(_guard) = self.context.enter() {
                 // SAFETY: parser 有效且只销毁一次；销毁后不再有回调。
                 let _ = unsafe { cuvid.cuvidDestroyVideoParser(self.parser) };
-                if !self.state.decoder.is_null() {
-                    // SAFETY: decoder 有效且只销毁一次。
-                    let _ = unsafe { cuvid.cuvidDestroyDecoder(self.state.decoder) };
-                }
                 if !self.state.output_stream.is_null() {
                     self.context.destroy_stream(self.state.output_stream);
-                }
-                if !self.state.lock.is_null() {
-                    // SAFETY: lock 有效且只销毁一次。
-                    let _ = unsafe { cuvid.cuvidCtxLockDestroy(self.state.lock) };
                 }
             }
         }

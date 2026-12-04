@@ -26,10 +26,11 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use pano_contracts::{Completion, CompletionSignal, CompletionState};
+use pano_contracts::{CommandQueueId, Completion, CompletionSignal, CompletionState};
 use pano_core::{Error, ErrorCode, Result, Status, domain};
 use pano_sys_gles as sys;
 
+use crate::context::EglHandle;
 use crate::gl_api::{GlApi, ProcAddress};
 use crate::gl_types::{
     EGL_NO_NATIVE_FENCE_FD_ANDROID, EGL_SYNC_NATIVE_FENCE_ANDROID, EglDisplay, EglEnum,
@@ -49,7 +50,18 @@ impl FenceEntryPoints {
     }
 }
 
-fn resolve(api: &GlApi) -> FenceEntryPoints {
+fn resolve(api: &GlApi, display: EglDisplay) -> FenceEntryPoints {
+    // GLVND 在 display 无法导出同步 fd 时也可能返回分发入口。
+    if display.is_null()
+        || !api
+            .egl_query_string(display, crate::gl_types::EGL_EXTENSIONS)
+            .is_some_and(|s| {
+                s.split_ascii_whitespace()
+                    .any(|ext| ext == "EGL_ANDROID_native_fence_sync")
+            })
+    {
+        return FenceEntryPoints::default();
+    }
     let create: ProcAddress = api.proc_address(c"eglCreateSyncKHR");
     let destroy: ProcAddress = api.proc_address(c"eglDestroySyncKHR");
     let dup: ProcAddress = api.proc_address(c"eglDupNativeFenceFDANDROID");
@@ -76,6 +88,164 @@ fn fence_failed() -> Error {
         ErrorCode::DeviceLost,
         "GPU 的原生 fence 报告失败",
     )
+}
+
+/// Fences for the CUDA device's process-wide EGL display. That display is never
+/// terminated by `GlesContext`. Fences can therefore outlive their submitting
+/// context, and retain the dispatch library needed for queries and destruction.
+pub(crate) struct EglCommandQueue {
+    pub(crate) id: CommandQueueId,
+    api: Arc<GlApi>,
+    display: EglHandle,
+    create: sys::PFNEGLCREATESYNCKHRPROC,
+    destroy: sys::PFNEGLDESTROYSYNCKHRPROC,
+    client_wait: sys::PFNEGLCLIENTWAITSYNCKHRPROC,
+    server_wait: sys::PFNEGLWAITSYNCKHRPROC,
+}
+
+impl EglCommandQueue {
+    pub(crate) fn new(api: &Arc<GlApi>, display: EglHandle) -> Option<Arc<Self>> {
+        let extensions = api.egl_query_string(display.ptr(), crate::gl_types::EGL_EXTENSIONS)?;
+        if !extensions
+            .split_ascii_whitespace()
+            .any(|e| e == "EGL_KHR_fence_sync")
+        {
+            return None;
+        }
+        // SAFETY: each symbol uses its corresponding Khronos function prototype.
+        let create = unsafe {
+            core::mem::transmute::<ProcAddress, sys::PFNEGLCREATESYNCKHRPROC>(
+                api.proc_address(c"eglCreateSyncKHR"),
+            )
+        };
+        // SAFETY: the entry has the PFNEGLDESTROYSYNCKHRPROC signature.
+        let destroy = unsafe {
+            core::mem::transmute::<ProcAddress, sys::PFNEGLDESTROYSYNCKHRPROC>(
+                api.proc_address(c"eglDestroySyncKHR"),
+            )
+        };
+        // SAFETY: the entry has the PFNEGLCLIENTWAITSYNCKHRPROC signature.
+        let client_wait = unsafe {
+            core::mem::transmute::<ProcAddress, sys::PFNEGLCLIENTWAITSYNCKHRPROC>(
+                api.proc_address(c"eglClientWaitSyncKHR"),
+            )
+        };
+        let server_wait = if extensions
+            .split_ascii_whitespace()
+            .any(|e| e == "EGL_KHR_wait_sync")
+        {
+            // SAFETY: the Khronos extension defines this entry point and prototype.
+            unsafe {
+                core::mem::transmute::<ProcAddress, sys::PFNEGLWAITSYNCKHRPROC>(
+                    api.proc_address(c"eglWaitSyncKHR"),
+                )
+            }
+        } else {
+            None
+        };
+        (create.is_some() && destroy.is_some() && client_wait.is_some()).then(|| {
+            Arc::new(Self {
+                id: CommandQueueId::default(),
+                api: Arc::clone(api),
+                display,
+                create,
+                destroy,
+                client_wait,
+                server_wait,
+            })
+        })
+    }
+
+    pub(crate) fn can_wait(&self, fence: &EglFence) -> bool {
+        self.server_wait.is_some() && self.display.ptr() == fence.queue.display.ptr()
+    }
+
+    /// Insert a cross-context dependency in the current queue on the same display.
+    pub(crate) fn wait_on(&self, fence: &EglFence) -> Result<()> {
+        let wait = self.server_wait.ok_or_else(fence_failed)?;
+        let _profile = pano_core::profile::ProfileScope::new("submit.egl.server_wait");
+        // SAFETY: both queues own this display and the producer flushed before publication.
+        if unsafe { wait(self.display.ptr(), fence.sync.ptr(), 0) } == sys::EGL_TRUE {
+            Ok(())
+        } else {
+            Err(fence_failed())
+        }
+    }
+
+    pub(crate) fn publish(self: &Arc<Self>) -> Result<Completion> {
+        let create = self.create.ok_or_else(fence_failed)?;
+        // SAFETY: the caller has made this queue current; a fence takes an empty attribute list.
+        let handle = unsafe {
+            create(
+                self.display.ptr(),
+                sys::EGL_SYNC_FENCE_KHR as EglEnum,
+                core::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(fence_failed());
+        }
+        // A CPU or a second context can wait immediately after publication.
+        self.api.flush();
+        Ok(Completion::new(Arc::new(EglFence {
+            queue: Arc::clone(self),
+            sync: EglHandle::from_ptr(handle),
+        })))
+    }
+}
+
+pub(crate) struct EglFence {
+    queue: Arc<EglCommandQueue>,
+    sync: EglHandle,
+}
+
+impl EglFence {
+    fn query(&self, timeout: u64) -> CompletionState {
+        let Some(wait) = self.queue.client_wait else {
+            return CompletionState::Failed;
+        };
+        // SAFETY: EGL permits concurrent client waits without a current context.
+        // An Arc keeps the sync, its display and its driver alive through this call.
+        let status = unsafe { wait(self.queue.display.ptr(), self.sync.ptr(), 0, timeout) };
+        match status {
+            sys::EGL_CONDITION_SATISFIED_KHR => CompletionState::Ready,
+            sys::EGL_TIMEOUT_EXPIRED_KHR => CompletionState::Pending,
+            _ => CompletionState::Failed,
+        }
+    }
+}
+
+impl CompletionSignal for EglFence {
+    fn command_queue(&self) -> Option<&CommandQueueId> {
+        Some(&self.queue.id)
+    }
+
+    fn state(&self) -> CompletionState {
+        self.query(0)
+    }
+
+    fn wait(&self) -> Status {
+        let _profile = pano_core::profile::ProfileScope::new("wait.egl.client");
+        if self.query(u64::MAX) == CompletionState::Ready {
+            Ok(())
+        } else {
+            Err(fence_failed())
+        }
+    }
+
+    fn error(&self) -> Option<Error> {
+        (self.state() == CompletionState::Failed).then(fence_failed)
+    }
+}
+
+impl Drop for EglFence {
+    fn drop(&mut self) {
+        let Some(destroy) = self.queue.destroy else {
+            return;
+        };
+        // SAFETY: this is the last reference. Destroying the observer leaves the queued commands intact.
+        unsafe { destroy(self.queue.display.ptr(), self.sync.ptr()) };
+    }
 }
 
 #[derive(Debug)]
@@ -244,10 +414,7 @@ fn fence_from_fd(_descriptor: i32) -> FenceCompletion {
 /// 这个上下文能不能做原生 fence。**在入口表加载之后问**：它要 `eglGetProcAddress`。
 #[must_use]
 pub fn fence_supported(api: &GlApi, display: EglDisplay) -> bool {
-    if !api.loaded() || display.is_null() {
-        return false;
-    }
-    resolve(api).complete()
+    api.loaded() && resolve(api, display).complete()
 }
 
 /// 插一个 fence 并把它包成 Completion。
@@ -271,7 +438,7 @@ pub fn publish_fence(api: &GlApi, display: EglDisplay) -> Result<Completion> {
             "GL 入口表还没加载",
         ));
     }
-    let points = resolve(api);
+    let points = resolve(api, display);
     let (Some(create), Some(destroy), Some(dup)) = (points.create, points.destroy, points.dup)
     else {
         // 没有原生 fence 这条路。**退到 glFinish**：它是阻塞完成，所以之后的"立即就绪"
@@ -279,11 +446,6 @@ pub fn publish_fence(api: &GlApi, display: EglDisplay) -> Result<Completion> {
         api.finish();
         return Ok(Completion::immediate());
     };
-    if display.is_null() {
-        api.finish();
-        return Ok(Completion::immediate());
-    }
-
     // SAFETY: 入口来自 `eglCreateSyncKHR`；属性表为空是允许的。
     let sync = unsafe {
         create(
